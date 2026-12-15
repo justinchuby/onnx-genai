@@ -522,7 +522,11 @@ pub(crate) fn register_subgraphs(graph: &mut Graph, nid: NodeId) {
                 for i in 0..count {
                     if let Some(Attribute::Graphs(gs)) = graph.node(nid).attributes.get(&key) {
                         let sub = gs[i].clone();
-                        graph.set_subgraph(nid, onnx_runtime_ir::GraphAttribute::element(key.clone(), i), sub);
+                        graph.set_subgraph(
+                            nid,
+                            onnx_runtime_ir::GraphAttribute::element(key.clone(), i),
+                            sub,
+                        );
                     }
                 }
             }
@@ -899,7 +903,8 @@ fn validate_initializer_type(
     {
         return Err(LoaderError::GraphBuild(format!(
             "initializer input {name:?} dtype {} disagrees with default {:?}; align the declaration and initializer",
-            tensor.elem_type, default.dtype()
+            tensor.elem_type,
+            default.dtype()
         )));
     }
     if let Some(shape) = &tensor.shape {

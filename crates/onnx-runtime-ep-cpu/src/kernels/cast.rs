@@ -299,7 +299,9 @@ fn cast_to(
     }
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(byte_len).map_err(|_| {
-        EpError::KernelFailed(format!("{op}: failed to allocate {byte_len} bytes for output"))
+        EpError::KernelFailed(format!(
+            "{op}: failed to allocate {byte_len} bytes for output"
+        ))
     })?;
     if let Some(format) = Float8::of(to) {
         bytes.extend(src.into_iter().map(|n| {
@@ -348,12 +350,15 @@ fn cast_packed_integer(input: &TensorView, output: &mut TensorMut, to: DataType)
         write_packed_integer(output, &values, target)
     } else {
         let out_esize = elem_size(to)?;
-        let byte_len = values.len().checked_mul(out_esize).ok_or_else(|| {
-            EpError::KernelFailed("Cast: output byte length overflow".into())
-        })?;
+        let byte_len = values
+            .len()
+            .checked_mul(out_esize)
+            .ok_or_else(|| EpError::KernelFailed("Cast: output byte length overflow".into()))?;
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(byte_len).map_err(|_| {
-            EpError::KernelFailed(format!("Cast: failed to allocate {byte_len} bytes for output"))
+            EpError::KernelFailed(format!(
+                "Cast: failed to allocate {byte_len} bytes for output"
+            ))
         })?;
         for value in values {
             write_num(&mut bytes, value, to)?;
@@ -949,8 +954,9 @@ fn cast_contiguous(input: &TensorView, output: &mut TensorMut, to: DataType) -> 
     // Using `&mut [MaybeUninit<u8>]` for `dst` keeps uninitialized `HostAllocator`
     // outputs sound.
     let src = unsafe { std::slice::from_raw_parts(input.data_ptr::<u8>(), src_bytes) };
-    let dst =
-        unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<MaybeUninit<u8>>(), dst_bytes) };
+    let dst = unsafe {
+        std::slice::from_raw_parts_mut(output.data_ptr_mut::<MaybeUninit<u8>>(), dst_bytes)
+    };
 
     // The SIMD helpers require element alignment on both pointers; unaligned
     // floating-point views use the byte-based fused loop below.
@@ -1145,9 +1151,9 @@ fn read_src(view: &TensorView) -> Result<Vec<Num>> {
     if n == 0 {
         return Ok(Vec::new());
     }
-    let stage_bytes = n.checked_mul(std::mem::size_of::<Num>()).ok_or_else(|| {
-        EpError::KernelFailed("Cast: staging buffer size overflows usize".into())
-    })?;
+    let stage_bytes = n
+        .checked_mul(std::mem::size_of::<Num>())
+        .ok_or_else(|| EpError::KernelFailed("Cast: staging buffer size overflows usize".into()))?;
     if stage_bytes > isize::MAX as usize {
         return Err(EpError::KernelFailed(format!(
             "Cast: staging buffer ({stage_bytes} bytes) exceeds allocation limit"
@@ -2148,10 +2154,7 @@ mod contiguous_fast_path_tests {
         } else {
             (0..=u16::MAX).collect()
         };
-        let all_f16_bytes: Vec<u8> = all_f16_bits
-            .iter()
-            .flat_map(|b| b.to_le_bytes())
-            .collect();
+        let all_f16_bytes: Vec<u8> = all_f16_bits.iter().flat_map(|b| b.to_le_bytes()).collect();
         let shape_all = [all_f16_bits.len()];
         let f16_view = TensorView::new(
             DevicePtr(all_f16_bytes.as_ptr().cast()),

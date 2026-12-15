@@ -78,14 +78,8 @@ impl Spec {
 
     fn new(node: &Node, opset: u64, rank: usize) -> Result<Self> {
         if opset < 17
-            || !matches!(
-                node.inputs(),
-                [Some(_), Some(_)] | [Some(_), Some(_), _]
-            )
-            || !matches!(
-                node.outputs(),
-                [Some(_)] | [Some(_), _] | [Some(_), _, _]
-            )
+            || !matches!(node.inputs(), [Some(_), Some(_)] | [Some(_), Some(_), _])
+            || !matches!(node.outputs(), [Some(_)] | [Some(_), _] | [Some(_), _, _])
             || node
                 .attributes
                 .keys()
@@ -150,9 +144,7 @@ impl Spec {
             Some(Some(16)) if !simplified => 2,
             _ => return None,
         };
-        let ([Some(_), Some(_)], [Some(_), stats @ ..]) =
-            (node.inputs(), node.outputs())
-        else {
+        let ([Some(_), Some(_)], [Some(_), stats @ ..]) = (node.inputs(), node.outputs()) else {
             return None;
         };
         if stats.len() > usize::from(simplified) || rank == 0 || (simplified && rank > 4) {
@@ -544,8 +536,7 @@ MAIN_FUNCTION($0) {{
     }
 
     pub(super) fn claim_rms(node: &Node, graph: &Graph, opset: u64) -> Option<Self> {
-        let ([Some(x), Some(scale)], [Some(y), stats @ ..]) =
-            (node.inputs(), node.outputs())
+        let ([Some(x), Some(scale)], [Some(y), stats @ ..]) = (node.inputs(), node.outputs())
         else {
             return None;
         };
@@ -620,14 +611,15 @@ MAIN_FUNCTION($0) {{
             }
             _ => return None,
         };
-        let ([Some(x), Some(scale), Some(bias)], [Some(y)]) =
-            (node.inputs(), node.outputs())
+        let ([Some(x), Some(scale), Some(bias)], [Some(y)]) = (node.inputs(), node.outputs())
         else {
             return None;
         };
         let [x, scale, bias, y] = [x, scale, bias, y].map(|&id| graph.value(id));
         if !matches!(storage(x.dtype()), Some(1 | 2))
-            || [scale, bias, y].iter().any(|value| value.dtype() != x.dtype())
+            || [scale, bias, y]
+                .iter()
+                .any(|value| value.dtype() != x.dtype())
         {
             return None;
         }

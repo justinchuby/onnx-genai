@@ -156,7 +156,8 @@ fn gelu_parity_and_fusion_fires() {
     assert_eq!(count(fg, "Mul"), 0, "no standalone Mul should survive");
     let gelu_node = fg.nodes().values().find(|n| n.op_type == "Gelu").unwrap();
     assert_eq!(
-        gelu_node.domain(), "com.microsoft",
+        gelu_node.domain(),
+        "com.microsoft",
         "Gelu must be emitted in the contrib domain"
     );
     assert_eq!(

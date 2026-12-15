@@ -13,7 +13,7 @@ fn graph(kernel_sized: bool) -> Graph {
 fn graph_impl(kernel_sized: bool, canonical_keys: Option<bool>) -> Graph {
     let mut g = Graph::new();
     g.ir_version = Some(11);
-    g.opset_imports.insert(String::new(), 29);
+    g.set_opset_import("", 29);
     let rows = Dim::Symbolic(g.intern_symbol("draft"));
     let history = static_shape([1, HEADS, CAPACITY, WIDTH]);
     let update = vec![1.into(), HEADS.into(), rows, WIDTH.into()];
@@ -194,33 +194,19 @@ fn token_decoder_graph() -> Graph {
     let mut graph = graph_impl(false, Some(true));
     let named = |name| {
         graph
-            .values
+            .values()
             .iter()
             .find_map(|(id, v)| (v.name.as_deref() == Some(name)).then_some(id))
             .unwrap()
     };
     let [query, new_k, new_v, axes, attention] =
         ["q", "new_k", "new_v", "axes", "logits"].map(named);
-    let rows = graph.value(query).shape[2];
-    graph.set_inputs(
-        graph
-            .inputs
-            .iter()
-            .copied()
-            .filter(|id| ![query, new_k, new_v].contains(id))
-            .collect(),
-    );
-    graph.set_outputs(
-        graph
-            .outputs
-            .iter()
-            .copied()
-            .filter(|&id| id != attention)
-            .collect(),
-    );
+    let rows = graph.value(query).shape()[2];
+    graph.retain_inputs(|id| ![query, new_k, new_v].contains(&id));
+    graph.retain_outputs(|id| id != attention);
     let tokens = graph.create_named_value("input_ids", DataType::Int64, vec![1.into(), rows]);
     graph.add_input(tokens);
-    let mut next = graph.nodes.keys().map(|n| n.0).max().unwrap() + 1;
+    let mut next = graph.nodes().keys().map(|n| n.0).max().unwrap() + 1;
     let mut add = |graph: &mut Graph, name, ins: &[ValueId], out, cast: Option<DataType>| {
         let mut node = Node::new(
             NodeId(next),
@@ -329,10 +315,10 @@ fn token_decoder_graph() -> Graph {
         token_sum,
         None,
     );
-    let sum_node = graph.value(token_sum).producer.unwrap();
+    let sum_node = graph.value(token_sum).producer().unwrap();
     graph
         .node_mut(sum_node)
-        .attributes
+        .attributes_mut()
         .insert("keepdims".into(), Attribute::Int(0));
     add(&mut graph, "Add", &[wide_counter, token_sum], updated, None);
     add(
@@ -352,10 +338,10 @@ fn token_decoder_graph() -> Graph {
         summed,
         None,
     );
-    let sum_node = graph.value(summed).producer.unwrap();
+    let sum_node = graph.value(summed).producer().unwrap();
     graph
         .node_mut(sum_node)
-        .attributes
+        .attributes_mut()
         .insert("keepdims".into(), Attribute::Int(0));
     let bias = graph.create_named_value("vocab_bias", DataType::Float64, static_shape([WIDTH]));
     graph.set_initializer(
@@ -399,7 +385,7 @@ const PAIRS: &[(&str, &str)] = &[("past_k", "present_k"), ("past_v", "present_v"
 fn assert_caller_sized_ir(graph: &Graph) {
     let value = |name| {
         graph
-            .values
+            .values()
             .iter()
             .find_map(|(_, v)| (v.name.as_deref() == Some(name)).then_some(v))
             .unwrap_or_else(|| panic!("compiled fixture lost value '{name}'"))
@@ -425,28 +411,28 @@ fn assert_caller_sized_ir(graph: &Graph) {
         ("past_v", "internal_v", "cast_v", "present_v"),
     ] {
         let past = check(past, DataType::Float16, &history);
-        assert!(past.is_graph_input && graph.num_uses(past.id) == 1);
+        assert!(past.is_graph_input() && graph.num_uses(past.id()) == 1);
         let candidate = check(candidate, DataType::Float16, &tail);
-        assert!(candidate.producer.is_some() && !candidate.is_graph_output);
+        assert!(candidate.producer().is_some() && !candidate.is_graph_output());
         let present = check(present, DataType::Float16, &history);
-        assert!(present.is_graph_output && graph.num_uses(present.id) == 1);
+        assert!(present.is_graph_output() && graph.num_uses(present.id()) == 1);
         let cast = check(cast, DataType::Float32, &history);
-        assert!(!cast.is_graph_output && graph.num_uses(cast.id) == 1);
+        assert!(!cast.is_graph_output() && graph.num_uses(cast.id()) == 1);
     }
     check("internal_q", DataType::Float32, &tail);
     check("internal_attention", DataType::Float32, &tail);
-    assert!(check("logits", DataType::Float32, &tail).is_graph_output);
+    assert!(check("logits", DataType::Float32, &tail).is_graph_output());
     let mask_shape = [1.into(), HEADS.into(), rows, CAPACITY.into()];
     let boundary_mask = check("mask", DataType::Bool, &mask_shape);
     let exact_mask = check("internal_mask", DataType::Bool, &mask_shape);
     let mut source = exact_mask;
     for _ in 0..2 {
-        let node = graph.node(source.producer.unwrap());
-        assert_eq!(node.inputs.len(), 1);
-        source = graph.value(node.inputs[0].unwrap());
+        let node = graph.node(source.producer().unwrap());
+        assert_eq!(node.inputs().len(), 1);
+        source = graph.value(node.inputs()[0].unwrap());
     }
-    assert_eq!(source.id, boundary_mask.id);
-    assert!(boundary_mask.is_graph_input);
+    assert_eq!(source.id(), boundary_mask.id());
+    assert!(boundary_mask.is_graph_input());
 }
 
 enum TailRoute<'a> {
@@ -685,15 +671,15 @@ fn mlx_staged_kv_tail_through_native() {
             return session;
         }
         assert_eq!(
-            session.graph().nodes.len(),
+            session.graph().nodes().len(),
             1,
             "{:?}",
-            session.graph().nodes
+            session.graph().nodes()
         );
-        let partition = session.graph().nodes.values().next().unwrap();
+        let partition = session.graph().nodes().values().next().unwrap();
         let compiled_graph = crate::plugin_interop::plugin_shape_graph(partition).unwrap();
         assert_eq!(
-            compiled_graph.nodes.len(),
+            compiled_graph.nodes().len(),
             if canonical {
                 19
             } else if kernel_sized {
@@ -765,17 +751,17 @@ fn mlx_staged_kv_tail_through_native() {
         let session = build(true, false);
         let outer = session.graph();
         let body = outer
-            .nodes
+            .nodes()
             .values()
             .find(|node| {
                 crate::plugin_interop::plugin_shape_graph(node)
-                    .is_some_and(|body| body.nodes.values().any(|op| op.op_type == "Attention"))
+                    .is_some_and(|body| body.nodes().values().any(|op| op.op_type == "Attention"))
             })
             .expect("normal MLX partitioning must claim the token decoder Attention");
         let region = crate::plugin_interop::plugin_shape_graph(body).unwrap();
         let names = |graph: &Graph| {
             graph
-                .nodes
+                .nodes()
                 .values()
                 .map(|n| n.op_type.as_str())
                 .collect::<Vec<_>>()

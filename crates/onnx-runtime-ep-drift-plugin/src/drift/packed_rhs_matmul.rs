@@ -159,9 +159,7 @@ pub(super) fn private_head_sum(graph: &Graph, input: ValueId) -> Option<(NodeId,
         return None;
     };
     let node = graph.node(*id);
-    let ([Some(source), Some(_)], [Some(output)]) =
-        (node.inputs(), node.outputs())
-    else {
+    let ([Some(source), Some(_)], [Some(output)]) = (node.inputs(), node.outputs()) else {
         return None;
     };
     if !plain(node, "ReduceSum")

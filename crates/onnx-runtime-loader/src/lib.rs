@@ -22,12 +22,12 @@
 //!
 //! Use [`load_model_with_weights`] (or [`load_model_bytes_with_weights`]) to
 //! receive both the [`Graph`] and an [`Arc<WeightStore>`]. Then, given any
-//! [`onnx_runtime_ir::WeightRef`] stored in `graph.initializers`, call
+//! [`onnx_runtime_ir::WeightRef`] stored in `graph.initializers()`, call
 //! [`WeightStore::bytes`] to get the raw little-endian byte slice:
 //!
 //! ```ignore
 //! let (graph, store) = load_model_with_weights("model.onnx", &OnnxLoadLimits::default())?;
-//! for (vid, weight_ref) in &graph.initializers {
+//! for (vid, weight_ref) in graph.initializers() {
 //!     let bytes: &[u8] = store.bytes(weight_ref).expect("weight bytes live");
 //!     // ... hand bytes to a kernel
 //! }
@@ -906,7 +906,11 @@ fn validate_shape_only_types(
 ) -> Result<(), LoaderError> {
     use onnx_runtime_ir::DataType;
 
-    for node in graph.nodes().values().filter(|node| node.is_default_domain()) {
+    for node in graph
+        .nodes()
+        .values()
+        .filter(|node| node.is_default_domain())
+    {
         // Pinned ONNX 622adf94: only Reshape has a separate IR9 schema.
         let ir9_since = match node.op_type.as_str() {
             "Reshape" => 19,
@@ -965,12 +969,11 @@ fn validate_topk_nodes(graph: &Graph) -> Result<(), LoaderError> {
                 && let Some(input) = node.inputs().first().copied().flatten()
                 && let Some(value) = graph.values().get(input)
             {
-                onnx_runtime_ir::topk::validate_bfloat16_opset(node, opset, value.dtype()).map_err(
-                    |detail| LoaderError::InvalidTopK {
+                onnx_runtime_ir::topk::validate_bfloat16_opset(node, opset, value.dtype())
+                    .map_err(|detail| LoaderError::InvalidTopK {
                         node: node_label(node),
                         detail,
-                    },
-                )?;
+                    })?;
             }
         }
         for subgraph in graph.subgraphs().values() {
@@ -1244,7 +1247,8 @@ fn validate_einsum_nodes_with_policy(
                         node: node_label(node),
                         detail: format!(
                             "output dtype {:?} does not match known homogeneous input dtype {:?}",
-                            output.dtype(), input_dtype
+                            output.dtype(),
+                            input_dtype
                         ),
                     });
                 }

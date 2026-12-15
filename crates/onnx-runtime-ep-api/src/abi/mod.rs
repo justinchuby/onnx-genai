@@ -989,7 +989,10 @@ impl PluginExecutionPlan {
         if claims.is_empty() {
             if requirement == PluginClaimRequirement::AllowNoNodes
                 || (requirement != PluginClaimRequirement::CompleteTensorBody
-                    && graph.nodes().values().any(|node| node.has_runtime_artifact()))
+                    && graph
+                        .nodes()
+                        .values()
+                        .any(|node| node.has_runtime_artifact()))
             {
                 // Existing opaque nodes remain independently owned. There is
                 // no new Compile work, not an authorization to re-wrap them.

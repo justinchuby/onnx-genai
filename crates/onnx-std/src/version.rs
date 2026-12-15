@@ -223,8 +223,7 @@ impl VersionConverter {
         for attribute_name in attribute_names {
             let converted = {
                 let mut node = graph.node_mut(node_id);
-                let Some(attribute) = node.attributes_mut().get_mut(&attribute_name)
-                else {
+                let Some(attribute) = node.attributes_mut().get_mut(&attribute_name) else {
                     continue;
                 };
                 match attribute {
@@ -687,8 +686,7 @@ mod tests {
             Attribute::Graph(Box::new(branch.clone())),
         );
         let if_node_id = graph.insert_node(if_node);
-        graph
-            .set_subgraph(if_node_id, "then_branch", branch);
+        graph.set_subgraph(if_node_id, "then_branch", branch);
 
         Model::new(graph)
     }

@@ -400,7 +400,8 @@ impl OptimizationPass for FuseCastViews {
                 let data_info = graph.try_value(*data)?;
                 let output_id = cast.output_values().next()?;
                 let output_info = graph.try_value(output_id)?;
-                if data_info.dtype() != DataType::Int64 || output_info.dtype() != DataType::Float32 {
+                if data_info.dtype() != DataType::Int64 || output_info.dtype() != DataType::Float32
+                {
                     return None;
                 }
                 let shape = as_static_shape(data_info.tensor_shape()?)?;
@@ -1557,7 +1558,8 @@ impl Normalization {
             "BatchNormalization" if opset >= 7 => NormKind::Batch,
             _ => return None,
         };
-        let domain_ok = node.is_default_domain() || (simplified && node.domain() == "com.microsoft");
+        let domain_ok =
+            node.is_default_domain() || (simplified && node.domain() == "com.microsoft");
         let output_ok = matches!(node.outputs(), [Some(_)])
             || (simplified && matches!(node.outputs(), [Some(_), _]));
         if !domain_ok

@@ -233,8 +233,7 @@ pub(super) fn prove(
     abi: &DecoderAbi,
     attention: &Node,
 ) -> Result<PrefixWindowProof> {
-    let [Some(q), Some(k), Some(v), Some(mask), Some(pk), Some(pv)] = attention.inputs()
-    else {
+    let [Some(q), Some(k), Some(v), Some(mask), Some(pk), Some(pv)] = attention.inputs() else {
         anyhow::bail!("prefix-window Attention requires six explicit Q/K/V/mask/past operands");
     };
     let [Some(_), Some(ck), Some(cv)] = attention.outputs() else {

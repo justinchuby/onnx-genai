@@ -837,7 +837,8 @@ fn infer_if_outputs(
                 op: "If".to_string(),
                 detail: format!(
                     "branch output element types differ: {:?} != {:?}",
-                    then_value.dtype(), else_value.dtype()
+                    then_value.dtype(),
+                    else_value.dtype()
                 ),
             });
         }

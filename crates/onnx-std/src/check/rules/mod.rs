@@ -160,11 +160,9 @@ mod tests {
             );
         }
         let node_id = graph.insert_node(node);
-        graph
-            .set_subgraph(node_id, "then_branch", subgraph.clone());
+        graph.set_subgraph(node_id, "then_branch", subgraph.clone());
         if include_else_branch {
-            graph
-                .set_subgraph(node_id, "else_branch", subgraph);
+            graph.set_subgraph(node_id, "else_branch", subgraph);
         }
         for output in outputs {
             graph.add_output(output);
@@ -1567,8 +1565,14 @@ mod tests {
         pad_with_axes.graph.set_opset_import(String::new(), 25);
         let pads = pad_with_axes.graph.inputs()[1];
         let axes = pad_with_axes.graph.inputs()[3];
-        pad_with_axes.graph.value_mut(pads).set_dtype(DataType::Int64);
-        pad_with_axes.graph.value_mut(axes).set_dtype(DataType::Int32);
+        pad_with_axes
+            .graph
+            .value_mut(pads)
+            .set_dtype(DataType::Int64);
+        pad_with_axes
+            .graph
+            .value_mut(axes)
+            .set_dtype(DataType::Int32);
         let node = pad_with_axes.graph.nodes().keys().next().unwrap();
         pad_with_axes.graph.replace_input(node, 2, None);
         assert!(
@@ -1601,9 +1605,7 @@ mod tests {
         }
 
         let mut max_pool_indices = one_node_model("MaxPool", 1, 2);
-        max_pool_indices
-            .graph
-            .set_opset_import(String::new(), 25);
+        max_pool_indices.graph.set_opset_import(String::new(), 25);
         let node = max_pool_indices.graph.nodes().keys().next().unwrap();
         max_pool_indices
             .graph
@@ -1611,7 +1613,10 @@ mod tests {
             .attributes_mut()
             .insert("kernel_shape".into(), Attribute::Ints(vec![1]));
         let indices = max_pool_indices.graph.outputs()[1];
-        max_pool_indices.graph.value_mut(indices).set_dtype(DataType::Int64);
+        max_pool_indices
+            .graph
+            .value_mut(indices)
+            .set_dtype(DataType::Int64);
         assert!(max_pool_indices.validate().is_valid());
 
         let mut resize = one_node_model("Resize", 1, 1);
@@ -1705,8 +1710,10 @@ mod tests {
         let mut model = one_node_model("Gemm", 1, 2);
         let node_id = model.graph.nodes().iter().next().unwrap().0;
         let mut node = model.graph.node_mut(node_id);
-        node.attributes_mut().insert("alpha".into(), Attribute::Int(1));
-        node.attributes_mut().insert("unknown".into(), Attribute::Int(1));
+        node.attributes_mut()
+            .insert("alpha".into(), Attribute::Int(1));
+        node.attributes_mut()
+            .insert("unknown".into(), Attribute::Int(1));
         let result = model.validate();
         let messages = result
             .violations

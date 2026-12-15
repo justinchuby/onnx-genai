@@ -155,7 +155,9 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     );
     let check = emit_float_node(graph, "Gather", 13, vec![Some(table), Some(choice)]);
     if let Some(id) = graph.value(check).producer {
-        graph.node_mut(id).set_name("SolveTri A diagonal is zero; use a nonsingular lower triangular matrix");
+        graph
+            .node_mut(id)
+            .set_name("SolveTri A diagonal is zero; use a nonsingular lower triangular matrix");
     }
     let diag = binary(graph, "Add", diag, check);
     // Derive the zero state from a runtime tensor so the plugin can bind it

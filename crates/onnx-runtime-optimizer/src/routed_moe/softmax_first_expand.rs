@@ -130,7 +130,9 @@ fn prepare(source: &Graph, node: &Node) -> std::result::Result<Expansion, String
     let fail = |detail: &str| {
         format!(
             "{} node {:?} '{}': {detail}",
-            node.op_type, node.id(), node.name
+            node.op_type,
+            node.id(),
+            node.name
         )
     };
     if node.op_type != OP
@@ -580,7 +582,8 @@ mod tests {
             for tokens in [Some(0), Some(3), None] {
                 let (mut g, id) = fixture(tokens, packed);
                 g.node_mut(id).set_name("authored_source");
-                g.node_mut(id).set_doc_string(Some("original source description".into()));
+                g.node_mut(id)
+                    .set_doc_string(Some("original source description".into()));
                 let before = g.node(id).clone();
                 let outputs = g.outputs().to_vec();
                 let imports = g.opset_imports().clone();
@@ -612,7 +615,12 @@ mod tests {
                 assert_eq!(projections.len(), 2);
                 assert_eq!(projections[0].inputs()[1], before.inputs()[2]);
                 assert_eq!(projections[1].inputs()[1], before.inputs()[5]);
-                assert!(nodes.iter().all(|n|n.version==Some(if n.domain()==RUNTIME_DOMAIN {1}else{29})));
+                assert!(
+                    nodes
+                        .iter()
+                        .all(|n| n.version
+                            == Some(if n.domain() == RUNTIME_DOMAIN { 1 } else { 29 }))
+                );
                 let count = g.num_nodes();
                 Expand.run(&mut g, &PassContext::default()).unwrap();
                 assert_eq!(g.num_nodes(), count);

@@ -21,8 +21,7 @@ fn failure(reason: impl std::fmt::Display) -> EpError {
 }
 
 fn categories(node: &Node) -> Result<&[i64]> {
-    if !matches!(node.inputs(), [Some(_)]) || !matches!(node.outputs(), [Some(_)])
-    {
+    if !matches!(node.inputs(), [Some(_)]) || !matches!(node.outputs(), [Some(_)]) {
         return Err(failure("expected one input and one output"));
     }
     if let Some(name) = node

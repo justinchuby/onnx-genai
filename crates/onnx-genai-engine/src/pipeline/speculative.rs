@@ -4950,7 +4950,8 @@ impl WorkflowRuntime {
         let dtype = super::device_ops::workflow_value_dtype(info.dtype()).with_context(|| {
             format!(
                 "DFlash output projection '{}' has unsupported element type {:?}",
-                source.initializer, info.dtype()
+                source.initializer,
+                info.dtype()
             )
         })?;
         anyhow::ensure!(

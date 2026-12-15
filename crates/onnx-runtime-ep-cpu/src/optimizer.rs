@@ -819,8 +819,9 @@ impl OptimizationPass for ConvBatchNormActivationFusion {
                 let output = capture_value(matched, "out")?;
                 let relu = if output != bn_output {
                     let relu_id = capture_node(matched, "out")?;
-                    (!graph.outputs().contains(&bn_output) && graph.consumers(bn_output) == [relu_id])
-                        .then_some((relu_id, output))
+                    (!graph.outputs().contains(&bn_output)
+                        && graph.consumers(bn_output) == [relu_id])
+                    .then_some((relu_id, output))
                 } else {
                     None
                 };
@@ -1856,7 +1857,10 @@ mod tests {
     }
 
     fn read_f32_initializer(graph: &Graph, value: ValueId) -> Vec<f32> {
-        let weight = graph.initializers().get(&value).expect("initializer present");
+        let weight = graph
+            .initializers()
+            .get(&value)
+            .expect("initializer present");
         let WeightRef::Inline(tensor) = weight else {
             panic!("expected inline initializer");
         };
@@ -1993,8 +1997,7 @@ mod tests {
                 vec![output],
             ));
             body.add_output(output);
-            graph
-                .set_subgraph(owner, "then_branch", body.clone());
+            graph.set_subgraph(owner, "then_branch", body.clone());
             graph.set_subgraph(owner, "else_branch", body);
             let boundary = graph.outputs().to_vec();
             run_conv_bn_pass(&mut graph);
@@ -2053,7 +2056,8 @@ mod tests {
         let output_name = graph.value(boundary[0]).name.clone();
         run_conv_bn_pass(&mut graph);
         assert_eq!(
-            graph.outputs(), boundary,
+            graph.outputs(),
+            boundary,
             "fusion must preserve boundary value IDs"
         );
         assert_eq!(graph.value(boundary[0]).name, output_name);

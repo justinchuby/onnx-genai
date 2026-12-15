@@ -35,7 +35,12 @@ fn candidate(graph: &Graph, root: &Node) -> std::result::Result<Candidate, &'sta
     let [Some(output)] = root.outputs() else {
         return Err("expected one grouped output");
     };
-    for id in root.inputs().iter().flatten().chain(std::iter::once(output)) {
+    for id in root
+        .inputs()
+        .iter()
+        .flatten()
+        .chain(std::iter::once(output))
+    {
         if graph.try_value(*id).is_none() {
             return Err("grouped input/output is not live; supply a complete graph");
         }

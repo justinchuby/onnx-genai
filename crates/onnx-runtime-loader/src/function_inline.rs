@@ -666,7 +666,10 @@ pub fn bind_ir_function_attributes_with_budget(
                         value => Some(value),
                     };
                 if let Some(replacement) = replacement {
-                    graph.node_mut(node_id).attributes_mut().insert(key, replacement);
+                    graph
+                        .node_mut(node_id)
+                        .attributes_mut()
+                        .insert(key, replacement);
                 } else {
                     graph.node_mut(node_id).attributes_mut().remove(&key);
                 }

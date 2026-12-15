@@ -100,7 +100,8 @@ fn close_immutable_captures(
             let value = body.value(id);
             // required_outer_names already excludes these local definitions;
             // keep the ownership guard explicit at the mutation boundary too.
-            if value.producer().is_some() || body.inputs().contains(&id) || body.is_initializer(id) {
+            if value.producer().is_some() || body.inputs().contains(&id) || body.is_initializer(id)
+            {
                 continue;
             }
             let dtype_conflict = value
@@ -2279,8 +2280,7 @@ mod initializer_capture_tests {
         let (parent, _, payload) = parent();
         let (grandchild, bank) = body();
         let mut middle = Graph::new();
-        middle
-            .set_subgraph(NodeId(0), "body", grandchild);
+        middle.set_subgraph(NodeId(0), "body", grandchild);
         close(&mut middle, &parent, &WeightStore::new()).unwrap();
         assert!(middle.required_outer_names().is_empty());
         let mut grandchild = middle.subgraphs()[&(NodeId(0), "body".into())].clone();

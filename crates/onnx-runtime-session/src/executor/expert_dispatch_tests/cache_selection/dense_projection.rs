@@ -524,11 +524,21 @@ fn dense_projection_independent_dynamic_symbols_validate_actual_rows_before_targ
     let dimensions: Vec<_> = (0..5)
         .map(|i| graph.intern_symbol(&format!("independent_{i}")))
         .collect();
-    graph.value_mut(x).set_dim(0, onnx_runtime_ir::Dim::Symbolic(dimensions[0]));
-    graph.value_mut(routes).set_dim(0, onnx_runtime_ir::Dim::Symbolic(dimensions[1]));
-    graph.value_mut(routes).set_dim(1, onnx_runtime_ir::Dim::Symbolic(dimensions[2]));
-    graph.value_mut(y).set_dim(0, onnx_runtime_ir::Dim::Symbolic(dimensions[3]));
-    graph.value_mut(y).set_dim(1, onnx_runtime_ir::Dim::Symbolic(dimensions[4]));
+    graph
+        .value_mut(x)
+        .set_dim(0, onnx_runtime_ir::Dim::Symbolic(dimensions[0]));
+    graph
+        .value_mut(routes)
+        .set_dim(0, onnx_runtime_ir::Dim::Symbolic(dimensions[1]));
+    graph
+        .value_mut(routes)
+        .set_dim(1, onnx_runtime_ir::Dim::Symbolic(dimensions[2]));
+    graph
+        .value_mut(y)
+        .set_dim(0, onnx_runtime_ir::Dim::Symbolic(dimensions[3]));
+    graph
+        .value_mut(y)
+        .set_dim(1, onnx_runtime_ir::Dim::Symbolic(dimensions[4]));
     let (mut session, observation) = configured(graph, 2 * source.expert_bytes(), 0., 4);
     let original = compare(&mut session, &source, 2, 2, &[0, 1, 1, 2], None, None);
     let x = Tensor::from_f32(&[2, DEPTH], &activation(2)).unwrap();

@@ -224,7 +224,10 @@ fn packed_bias_cpu_passes_keep_streamed_two_input_base_original_add_and_payload_
                     Some(output),
                     "original Add order preserved"
                 );
-                let rewritten = graph.initializers().get(&base.inputs()[1].unwrap()).unwrap();
+                let rewritten = graph
+                    .initializers()
+                    .get(&base.inputs()[1].unwrap())
+                    .unwrap();
                 let (WeightRef::Inline(before), WeightRef::Inline(after)) = (&original, rewritten)
                 else {
                     panic!("actual original inline source");

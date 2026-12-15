@@ -51,8 +51,7 @@ fn graph() -> Graph {
         vec![sum],
     ));
     body.add_output(sum);
-    graph
-        .set_subgraph(conditional, "then_branch", body);
+    graph.set_subgraph(conditional, "then_branch", body);
     let mut body = Graph::new();
     let state = body.create_named_value("state", DataType::Float32, static_shape([]));
     let output = body.create_value(DataType::Float32, static_shape([]));
@@ -63,8 +62,7 @@ fn graph() -> Graph {
         vec![output],
     ));
     body.add_output(output);
-    graph
-        .set_subgraph(conditional, "else_branch", body);
+    graph.set_subgraph(conditional, "else_branch", body);
     graph
 }
 struct Harness {

@@ -61,9 +61,7 @@ pub(super) fn words(value: u64) -> [i32; 2] {
 
 impl Table {
     fn parse(node: &Node, opset: u64) -> Result<Self> {
-        if !matches!(node.inputs(), [Some(_)])
-            || !matches!(node.outputs(), [Some(_)])
-        {
+        if !matches!(node.inputs(), [Some(_)]) || !matches!(node.outputs(), [Some(_)]) {
             return Err(failure("expected one input and one output"));
         }
         let (key_type, keys) = numbers(node, "keys_floats", "keys_int64s")?;

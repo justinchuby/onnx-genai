@@ -1073,7 +1073,8 @@ fn loop_body_records_formal_io_and_inline_initializer_when_attr_type_is_omitted(
     assert_eq!(body.value(body.outputs()[1]).shape(), vec![Dim::Static(2)]);
 
     let bias = find(body, "bias");
-    let WeightRef::Inline(tensor) = body.initializers().get(&bias).expect("body initializer") else {
+    let WeightRef::Inline(tensor) = body.initializers().get(&bias).expect("body initializer")
+    else {
         panic!("body initializer must be inline");
     };
     assert_eq!(tensor.dtype, DataType::Float32);

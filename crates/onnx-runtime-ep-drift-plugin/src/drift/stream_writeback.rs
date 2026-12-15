@@ -690,8 +690,7 @@ pub(super) fn projection_tail(
         replacement = matched;
         (&replacement, chain[0])
     };
-    let ([Some(projected), Some(residual)], [Some(output)]) =
-        (node.inputs(), node.outputs())
+    let ([Some(projected), Some(residual)], [Some(output)]) = (node.inputs(), node.outputs())
     else {
         return None;
     };

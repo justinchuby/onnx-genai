@@ -115,7 +115,10 @@ main (float x) => (float[] y) {
 "#;
     let parsed = assert_print_stable(source);
     assert_eq!(parsed.graph.value(parsed.graph.inputs()[0]).rank(), None);
-    assert_eq!(parsed.graph.value(parsed.graph.outputs()[0]).rank(), Some(0));
+    assert_eq!(
+        parsed.graph.value(parsed.graph.outputs()[0]).rank(),
+        Some(0)
+    );
     let proto = parsed.to_proto().unwrap();
     let model = Model::from_proto(proto.clone()).unwrap();
     assert_eq!(

@@ -133,7 +133,9 @@ impl OptimizationPass for ConstantFolding {
                     continue;
                 }
                 let node = graph.node(nid);
-                let Some(out) = node.outputs()[0] else { continue };
+                let Some(out) = node.outputs()[0] else {
+                    continue;
+                };
                 // Leave unused outputs for DCE without spending fold budget on them.
                 if !graph
                     .try_value(out)
@@ -2550,7 +2552,9 @@ mod tests {
                 if !matches!(node.domain(), "" | "ai.onnx") || node.outputs().len() != 1 {
                     continue;
                 }
-                let Some(out) = node.outputs()[0] else { continue };
+                let Some(out) = node.outputs()[0] else {
+                    continue;
+                };
                 let folded = fold_node(graph, &node, &mut 0);
                 let Some(tensor) = folded else { continue };
                 let needed = graph.outputs().contains(&out)

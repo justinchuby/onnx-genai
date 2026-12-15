@@ -363,9 +363,10 @@ mod tests {
             .insert("value".into(), Attribute::Tensor(text));
         let id = graph.insert_node(node);
         let mut cloned = graph.clone();
-        let (WeightRef::Inline(a), WeightRef::Inline(b)) =
-            (&graph.initializers()[&value], &cloned.initializers()[&value])
-        else {
+        let (WeightRef::Inline(a), WeightRef::Inline(b)) = (
+            &graph.initializers()[&value],
+            &cloned.initializers()[&value],
+        ) else {
             panic!("expected inline tensor")
         };
         assert!(Arc::ptr_eq(&a.data.0, &b.data.0));

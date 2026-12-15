@@ -153,7 +153,8 @@ impl Kernel for ConstantOfShapeKernel {
                 std::ptr::write_bytes(dst, pattern, len);
                 let tail_bits = (n % (8 / bits)) * bits;
                 if tail_bits != 0 {
-                    dst.add(len - 1).write(pattern & (u8::MAX >> (8 - tail_bits)));
+                    dst.add(len - 1)
+                        .write(pattern & (u8::MAX >> (8 - tail_bits)));
                 }
             }
             return Ok(());

@@ -507,7 +507,9 @@ fn declines_layernorm_when_numerator_sub_reversed() {
     OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
 
     assert!(
-        g.nodes().values().all(|n| n.op_type != "LayerNormalization"),
+        g.nodes()
+            .values()
+            .all(|n| n.op_type != "LayerNormalization"),
         "reversed Sub(mean, x) must NOT fuse — sign-flip over-match"
     );
     assert_eq!(g.num_nodes(), 10, "all 10 ops remain (declined)");
@@ -661,7 +663,9 @@ fn declines_layernorm_when_reduce_axes_disagree() {
     assert_eq!(g.num_nodes(), 9);
     OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
     assert!(
-        g.nodes().values().all(|n| n.op_type != "LayerNormalization"),
+        g.nodes()
+            .values()
+            .all(|n| n.op_type != "LayerNormalization"),
         "mismatched mean/variance reduce axes must not fuse"
     );
     assert_eq!(
@@ -693,7 +697,9 @@ fn declines_layernorm_when_reduce_keepdims_zero() {
     assert_eq!(g.num_nodes(), 9);
     OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
     assert!(
-        g.nodes().values().all(|n| n.op_type != "LayerNormalization"),
+        g.nodes()
+            .values()
+            .all(|n| n.op_type != "LayerNormalization"),
         "keepdims = 0 on a reduce must not fuse"
     );
 }
@@ -874,7 +880,11 @@ fn declines_layernorm_when_epsilon_not_constant() {
         9,
         "non-constant epsilon LayerNorm must NOT fuse"
     );
-    assert!(g.nodes().values().all(|n| n.op_type != "LayerNormalization"));
+    assert!(
+        g.nodes()
+            .values()
+            .all(|n| n.op_type != "LayerNormalization")
+    );
     assert!(g.validate().is_ok());
 }
 
@@ -947,7 +957,10 @@ fn fuses_matmul_add_with_trailing_broadcast_bias() {
 
     OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
     assert_eq!(g.num_nodes(), 1, "trailing-broadcast bias must fuse");
-    assert_eq!(g.nodes().values().next().unwrap().op_type, "FusedMatMulBias");
+    assert_eq!(
+        g.nodes().values().next().unwrap().op_type,
+        "FusedMatMulBias"
+    );
     assert!(g.validate().is_ok());
 }
 
@@ -2358,7 +2371,11 @@ fn affected_candidate_starts_revisits_newly_eligible_lower_ids() {
 fn assert_overlapping_structural_candidates(graph: &Graph, patterns: &[FusionPattern]) {
     let mut saw_gemm_overlap = false;
     let mut saw_bias_overlap = false;
-    for (add_id, add) in graph.nodes().iter().filter(|(_, node)| node.op_type == "Add") {
+    for (add_id, add) in graph
+        .nodes()
+        .iter()
+        .filter(|(_, node)| node.op_type == "Add")
+    {
         let starts: Vec<_> = add
             .input_values()
             .filter_map(|value| graph.value(value).producer())
@@ -2439,7 +2456,10 @@ fn resumable_scan_matches_restart_reference_on_randomized_graphs() {
             "invalid result graph on trial {trial}"
         );
         assert!(
-            graph.nodes().values().all(|node| node.op_type != "ChainLink"),
+            graph
+                .nodes()
+                .values()
+                .all(|node| node.op_type != "ChainLink"),
             "resumable chain did not reach its fixpoint on trial {trial}"
         );
         assert_fusion_graphs_byte_identical(graph, reference, trial);
@@ -2498,7 +2518,9 @@ fn layernorm_requires_square_and_scalar_rank_preserving_coefficients() {
             _ => unreachable!(),
         };
         if case != "runtime_power" {
-            graph.value_mut(value).set_shape(dims.iter().copied().map(Into::into).collect());
+            graph
+                .value_mut(value)
+                .set_shape(dims.iter().copied().map(Into::into).collect());
             graph.set_initializer(
                 value,
                 WeightRef::Inline(TensorData::from_raw(DataType::Float32, dims, data).into()),
@@ -2661,7 +2683,9 @@ fn layernorm_affine_fusion_requires_proven_unidirectional_broadcasts() {
                 .find(|(_, v)| v.name.as_deref() == Some(affine))
                 .unwrap()
                 .0;
-            graph.value_mut(value).set_shape(static_shape(shape.iter().copied()));
+            graph
+                .value_mut(value)
+                .set_shape(static_shape(shape.iter().copied()));
             OpFusion::new()
                 .run(&mut graph, &PassContext::new())
                 .unwrap();
@@ -2722,7 +2746,11 @@ fn layernorm_affine_fusion_accepts_equal_symbols_without_guessing_unrelated_ones
             .find(|(_, v)| v.name.as_deref() == Some("scale"))
             .unwrap()
             .0;
-        graph.value_mut(scale).set_shape(vec![Dim::Symbolic(other), Dim::Static(1), Dim::Static(1)]);
+        graph.value_mut(scale).set_shape(vec![
+            Dim::Symbolic(other),
+            Dim::Static(1),
+            Dim::Static(1),
+        ]);
         OpFusion::new()
             .run(&mut graph, &PassContext::new())
             .unwrap();

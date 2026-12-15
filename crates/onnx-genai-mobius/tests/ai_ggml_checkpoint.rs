@@ -126,8 +126,7 @@ fn encode_fused_experts(graph: &mut Graph, fusion: &str, selections: usize) -> O
                 ai_ggml::PACKED_EXPERT_MLP
             } else {
                 ai_ggml::MUL_MAT_ID_SWIGLU
-            }
-            );
+            });
             node.set_version(None);
             node.attributes_mut().remove("output_dtype");
             fused += 1;
@@ -198,7 +197,9 @@ fn compare_checkpoint(
             .values()
             .filter_map(onnx_runtime_session::plugin_interop::plugin_shape_graph)
             .flat_map(|region| region.nodes().values())
-            .filter(|node| node.domain() == onnx_runtime_ir::RUNTIME_DOMAIN && node.op_type == fusion)
+            .filter(|node| {
+                node.domain() == onnx_runtime_ir::RUNTIME_DOMAIN && node.op_type == fusion
+            })
             .count();
         assert_eq!(metal_experts, 28, "Drift must compile every {fusion} node");
     }

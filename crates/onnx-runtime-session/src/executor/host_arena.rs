@@ -620,7 +620,8 @@ impl Executor {
         }
         // One allocation-free eligibility rule is used by readiness and begin.
         for &value in self.graph.initializers().keys() {
-            if self.graph.inputs().contains(&value) || self.graph.value(value).producer().is_some() {
+            if self.graph.inputs().contains(&value) || self.graph.value(value).producer().is_some()
+            {
                 return Err(SessionError::UnsupportedModel {
                     reason: format!(
                         "private Host arena initializer '{}' ({value:?}) is overridable or writable; use ordinary Session execution, or implement complete owned default staging before historical replay",

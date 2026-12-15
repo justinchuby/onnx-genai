@@ -1538,18 +1538,18 @@ pub(crate) fn recurrent_state_bytes_from_graph(
         .map(|pair| pair.input.as_str())
         .collect();
     let mut total = 0_u64;
-    for &input in &graph.inputs {
+    for &input in graph.inputs() {
         let value = graph.value(input);
         let Some(name) = value.name.as_deref() else {
             continue;
         };
-        if !declared.contains(name) || !is_recurrent_state_shape(&value.shape) {
+        if !declared.contains(name) || !is_recurrent_state_shape(value.shape()) {
             continue;
         }
         total = total.saturating_add(recurrent_state_tensor_bytes(
             name,
-            value.dtype,
-            &value.shape,
+            value.dtype(),
+            value.shape(),
         )?);
     }
     Ok(total)

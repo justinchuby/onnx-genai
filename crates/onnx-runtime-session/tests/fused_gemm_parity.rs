@@ -137,7 +137,8 @@ fn fused_gemm_parity_and_fusion_fires() {
         .find(|n| n.op_type == "FusedGemm")
         .unwrap();
     assert_eq!(
-        fused_node.domain(), "com.microsoft",
+        fused_node.domain(),
+        "com.microsoft",
         "FusedGemm must be emitted in the contrib domain"
     );
 

@@ -16,7 +16,7 @@ const MAX_POSITIONS: usize = 512;
 
 pub fn build_synthetic_decoder() -> Graph {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 23);
+    graph.set_opset_import("", 23);
 
     let batch = graph.intern_symbol("batch");
     let sequence = graph.intern_symbol("sequence");
@@ -304,7 +304,9 @@ fn named_input(graph: &mut Graph, name: &str, dtype: DataType, shape: Shape) -> 
 
 fn value(graph: &mut Graph, dtype: DataType, shape: Shape) -> ValueId {
     let value = graph.create_value(dtype, shape);
-    graph.value_mut(value).name = Some(format!("synthetic.v{}", value.0));
+    graph
+        .value_mut(value)
+        .set_name(Some(format!("synthetic.v{}", value.0)));
     value
 }
 
@@ -331,7 +333,7 @@ fn op(
     attributes: &[(&str, Attribute)],
 ) {
     let mut node = Node::new(NodeId(0), op_type, inputs, outputs);
-    node.domain = domain.to_string();
+    node.set_domain(domain);
     for (name, attribute) in attributes {
         node.attributes
             .insert((*name).to_string(), attribute.clone());

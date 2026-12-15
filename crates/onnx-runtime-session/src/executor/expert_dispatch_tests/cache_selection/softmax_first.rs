@@ -72,7 +72,13 @@ fn encoded_fixture(
                 .collect(),
             _ => panic!("unexpected source bank dtype"),
         };
-        graph.remove_input(graph.inputs().iter().position(|&input| input == id).unwrap());
+        graph.remove_input(
+            graph
+                .inputs()
+                .iter()
+                .position(|&input| input == id)
+                .unwrap(),
+        );
         graph.set_initializer(id, aligned_fixture_weight(dtype, shape, &bytes));
     }
     let oracle = unfused_reference(&graph, source.banks);

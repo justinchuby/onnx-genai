@@ -81,8 +81,7 @@ impl OptimizationPass for PackedMatMulFusion {
             }
             graph.replace_node(id, replacement);
             graph.remove_nodes(&removed);
-            graph
-                .ensure_opset_import(RUNTIME_DOMAIN, 1);
+            graph.ensure_opset_import(RUNTIME_DOMAIN, 1);
         }
         Ok(())
     }
@@ -300,7 +299,11 @@ fn sigmoid_product_mean(
     {
         return None;
     }
-    Some(([sigmoid.id(), mul.id(), reshape.id(), mean.id()], *output, *groups))
+    Some((
+        [sigmoid.id(), mul.id(), reshape.id(), mean.id()],
+        *output,
+        *groups,
+    ))
 }
 
 fn slice_swish_chain(
@@ -317,10 +320,9 @@ fn slice_swish_chain(
             && node.attributes.is_empty()
     };
     let (second_nodes, second_packed) = projection(graph, second, captured)?;
-    let ([Some(activated), Some(second_bank)], [Some(output)]) = (
-        second_packed.inputs(),
-        second_packed.outputs(),
-    ) else {
+    let ([Some(activated), Some(second_bank)], [Some(output)]) =
+        (second_packed.inputs(), second_packed.outputs())
+    else {
         return None;
     };
     let swish = producer(*activated)?;
@@ -490,8 +492,7 @@ fn extend_swiglu(
                 .into_iter()
                 .map(|id| graph.node(id))
             {
-                let ([Some(left), Some(right)], [Some(product)]) =
-                    (mul.inputs(), mul.outputs())
+                let ([Some(left), Some(right)], [Some(product)]) = (mul.inputs(), mul.outputs())
                 else {
                     continue;
                 };
@@ -545,13 +546,15 @@ fn extend_swiglu(
                     let mut fused = proposal.replacement.clone();
                     fused.set_id(down.id());
                     fused.push_input(Some(*bank));
-                    fused.set_outputs(siblings
-                        .iter()
-                        .enumerate()
-                        .filter(|(index, _)| *index != gate && *index != up)
-                        .map(|(_, (_, _, value, _, _))| Some(*value))
-                        .chain([Some(*output)])
-                        .collect());
+                    fused.set_outputs(
+                        siblings
+                            .iter()
+                            .enumerate()
+                            .filter(|(index, _)| *index != gate && *index != up)
+                            .map(|(_, (_, _, value, _, _))| Some(*value))
+                            .chain([Some(*output)])
+                            .collect(),
+                    );
                     fused.attributes.insert(
                         "swiglu".into(),
                         Attribute::Ints(vec![
@@ -728,8 +731,7 @@ impl ParallelPackedMatMulFusion {
                 let Some(proposal) = crate::transpose_matmul::recognize(graph, source) else {
                     continue;
                 };
-                let [Some(activation), Some(weight)] = proposal.replacement.inputs()
-                else {
+                let [Some(activation), Some(weight)] = proposal.replacement.inputs() else {
                     continue;
                 };
                 let Some([Dim::Static(width), Dim::Static(depth)]) =
@@ -949,8 +951,7 @@ impl OptimizationPass for ParallelPackedMatMulFusion {
                     .filter(|&id| id != root)
                     .collect::<Vec<_>>(),
             );
-            graph
-                .ensure_opset_import(RUNTIME_DOMAIN, 1);
+            graph.ensure_opset_import(RUNTIME_DOMAIN, 1);
         }
         Ok(())
     }
@@ -1298,7 +1299,10 @@ mod tests {
         PackedMatMulFusion::selecting(|_| true)
             .run(&mut graph, &PassContext::new())
             .unwrap();
-        assert_eq!((graph.inputs().to_vec(), graph.outputs().to_vec()), boundary);
+        assert_eq!(
+            (graph.inputs().to_vec(), graph.outputs().to_vec()),
+            boundary
+        );
         assert_eq!(graph.nodes().len(), 1);
         assert_eq!(
             graph.nodes().values().next().unwrap().op_type,

@@ -1085,8 +1085,10 @@ fn fixture_schemas(graph: &onnx_runtime_ir::Graph) -> Box<[ConformanceOp]> {
                 values
                     .iter()
                     .map(|value| {
-                        graph.value(value.expect("fixture operand")).dtype().to_onnx()
-                            as ort::ONNXTensorElementDataType
+                        graph
+                            .value(value.expect("fixture operand"))
+                            .dtype()
+                            .to_onnx() as ort::ONNXTensorElementDataType
                     })
                     .collect::<Vec<_>>()
             };
@@ -8362,8 +8364,7 @@ fn native_control_flow_runs_routed_moe_with_mutable_captured_banks_in_real_ort()
         ));
         negative.set_outputs(vec![negated]);
         graph.set_subgraph(owner, "then_branch", body);
-        graph
-            .set_subgraph(owner, "else_branch", negative);
+        graph.set_subgraph(owner, "else_branch", negative);
         let file = TemporaryRoutedModel(
             std::env::temp_dir().join(format!("nxrt_{name}_{}.onnx", std::process::id())),
         );
@@ -12088,10 +12089,7 @@ fn native_control_flow_if_runs_in_real_cpu_plugin() {
             )
             .unwrap();
             for body in graph.subgraph_values_mut() {
-                for mut value in body
-                    .values_mut()
-                    .filter(|value| value.producer().is_some())
-                {
+                for mut value in body.values_mut().filter(|value| value.producer().is_some()) {
                     value.set_name(None);
                 }
             }

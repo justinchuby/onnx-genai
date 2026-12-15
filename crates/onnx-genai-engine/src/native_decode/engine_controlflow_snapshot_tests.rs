@@ -27,7 +27,9 @@ fn package() -> anyhow::Result<tempfile::TempDir> {
     let source = tiny_decoder(false);
     let mut graph = source.graph().clone();
     let raw = graph.outputs()[0];
-    graph.value_mut(raw).set_name(Some("unbiased_logits".into()));
+    graph
+        .value_mut(raw)
+        .set_name(Some("unbiased_logits".into()));
     let raw_shape = graph.value(raw).shape().to_vec();
     let past = graph
         .inputs()

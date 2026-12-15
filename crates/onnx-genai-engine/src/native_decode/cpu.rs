@@ -1213,7 +1213,9 @@ pub(crate) fn all_pasts_consumed_by_gqa(
     }
     fn subgraph_mentions_name(graph: &onnx_runtime_ir::Graph, name: &str) -> bool {
         graph.subgraphs().values().any(|sub| {
-            sub.values().values().any(|v| v.name.as_deref() == Some(name))
+            sub.values()
+                .values()
+                .any(|v| v.name.as_deref() == Some(name))
                 || subgraph_mentions_name(sub, name)
         })
     }
@@ -1264,7 +1266,8 @@ pub(crate) fn all_pasts_consumed_by_gqa(
         {
             return Err(format!(
                 "past KV '{past}' is consumed by {}::{} at slot {slot}, which requires logical length",
-                node.domain(), node.op_type
+                node.domain(),
+                node.op_type
             ));
         }
         let expected_output_slot = if slot == 3 { 1 } else { 2 };
@@ -1302,7 +1305,9 @@ fn eligible_storage_attention_kv_pairs(
 ) -> Vec<(String, String)> {
     fn subgraph_mentions_name(graph: &onnx_runtime_ir::Graph, name: &str) -> bool {
         graph.subgraphs().values().any(|sub| {
-            sub.values().values().any(|v| v.name.as_deref() == Some(name))
+            sub.values()
+                .values()
+                .any(|v| v.name.as_deref() == Some(name))
                 || subgraph_mentions_name(sub, name)
         })
     }

@@ -607,7 +607,8 @@ impl MaskConeIndex {
 
     fn is_kv_cache_growth_concat(&self, node: &Node) -> bool {
         ((node.is_default_domain() && node.op_type == "Concat")
-            || (node.domain() == KV_CAPACITY_APPEND_DOMAIN && node.op_type == KV_CAPACITY_APPEND_OP))
+            || (node.domain() == KV_CAPACITY_APPEND_DOMAIN
+                && node.op_type == KV_CAPACITY_APPEND_OP))
             && node
                 .inputs()
                 .first()

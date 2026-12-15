@@ -2096,7 +2096,7 @@ fn build_cuda_decoder_with_fixed_state(
     use prost::Message;
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 13);
+    graph.set_opset_import("", 13);
     let batch = graph.intern_symbol("batch");
     let total = graph.intern_symbol("total");
     let past = graph.intern_symbol("past");
@@ -2396,7 +2396,7 @@ fn build_cuda_recurrent_logits_decoder(max_len: usize) -> anyhow::Result<NativeD
     use prost::Message;
 
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 13);
+    graph.set_opset_import("", 13);
     let total = graph.intern_symbol("total");
     let past = graph.intern_symbol("past");
 
@@ -6727,18 +6727,20 @@ fn automatic_parameter_decoder(
             },
         ))),
     );
-    graph.value_mut(weight).initializer_metadata_props_mut().push(
-        onnx_runtime_ir::onnx::StringStringEntryProto {
+    graph
+        .value_mut(weight)
+        .initializer_metadata_props_mut()
+        .push(onnx_runtime_ir::onnx::StringStringEntryProto {
             key: "explicit.source.axes".into(),
             value: stored_axes.into(),
-        },
-    );
-    graph.value_mut(weight).initializer_metadata_props_mut().push(
-        onnx_runtime_ir::onnx::StringStringEntryProto {
+        });
+    graph
+        .value_mut(weight)
+        .initializer_metadata_props_mut()
+        .push(onnx_runtime_ir::onnx::StringStringEntryProto {
             key: "export.original.parameter".into(),
             value: "模块.投影.weight".into(),
-        },
-    );
+        });
     let projection_weight = if stored_axes == "out_in" {
         let transposed = graph.create_value(dtype, static_shape([2, 2]));
         insert_op(
@@ -7423,18 +7425,20 @@ fn automatic_two_parameter_decoder(
             },
         ))),
     );
-    graph.value_mut(weight).initializer_metadata_props_mut().push(
-        onnx_runtime_ir::onnx::StringStringEntryProto {
+    graph
+        .value_mut(weight)
+        .initializer_metadata_props_mut()
+        .push(onnx_runtime_ir::onnx::StringStringEntryProto {
             key: "explicit.source.axes".into(),
             value: stored_axes.into(),
-        },
-    );
-    graph.value_mut(weight).initializer_metadata_props_mut().push(
-        onnx_runtime_ir::onnx::StringStringEntryProto {
+        });
+    graph
+        .value_mut(weight)
+        .initializer_metadata_props_mut()
+        .push(onnx_runtime_ir::onnx::StringStringEntryProto {
             key: "export.original.parameter".into(),
             value: "模块.投影.weight".into(),
-        },
-    );
+        });
     let projection_weight = if stored_axes == "out_in" {
         let transposed = graph.create_value(dtype, static_shape([2, 2]));
         insert_op(
@@ -7920,7 +7924,9 @@ fn governed_external_file_native_loader_preserves_warm_decoder_values() -> anyho
     let source = tiny_decoder(false);
     let mut graph = source.graph().clone();
     let raw_logits = graph.outputs()[0];
-    graph.value_mut(raw_logits).set_name(Some("unbiased_logits".into()));
+    graph
+        .value_mut(raw_logits)
+        .set_name(Some("unbiased_logits".into()));
     let logits = graph.create_named_value(
         "logits",
         DataType::Float32,

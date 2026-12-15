@@ -71,7 +71,10 @@ pub fn dilated_cases() -> Vec<PoolCase> {
             pads,
             Some(include_pad),
         );
-        graph.set_opset_import(String::new(), if dtype == DataType::BFloat16 { 22 } else { 19 });
+        graph.set_opset_import(
+            String::new(),
+            if dtype == DataType::BFloat16 { 22 } else { 19 },
+        );
         let mut node = graph.node_mut(id);
         node.attributes_mut()
             .insert("dilations".into(), Attribute::Ints(dilations.to_vec()));

@@ -107,7 +107,10 @@ fn signature(graph: &Graph) -> Vec<String> {
         .map(|(id, n)| {
             format!(
                 "{id:?} {}::{} {:?} {:?}",
-                n.domain(), n.op_type, n.inputs(), n.outputs()
+                n.domain(),
+                n.op_type,
+                n.inputs(),
+                n.outputs()
             )
         })
         .collect()

@@ -387,8 +387,7 @@ fn reshape_packed_projection(graph: &mut Graph, mut projection: Node) -> Result<
         .attributes
         .insert("allowzero".into(), Attribute::Int(1));
     result.name.clone_from(&projection.name);
-    graph
-        .ensure_opset_import(crate::RUNTIME_DOMAIN, 1);
+    graph.ensure_opset_import(crate::RUNTIME_DOMAIN, 1);
     graph.insert_node(projection);
     Ok(result)
 }
@@ -450,7 +449,10 @@ fn lower_projection(graph: &Graph, node: &Node) -> Result<Node, String> {
     let check_port = |id, name, dtypes: &[DataType], rank| {
         let value = graph.value(id);
         if value.dtype() != DataType::Undefined && !dtypes.contains(&value.dtype()) {
-            return Err(format!("{name} has {:?}; provide {dtypes:?}", value.dtype()));
+            return Err(format!(
+                "{name} has {:?}; provide {dtypes:?}",
+                value.dtype()
+            ));
         }
         if let Some(shape) = value.tensor_shape()
             && shape.len() != rank
@@ -603,8 +605,7 @@ fn lower_mul_mat_id_ext(graph: &mut Graph, node: &Node) -> Result<Node, String> 
         projection
             .attributes
             .insert(quantized_grouped::SKIP_MINUS_ONE.into(), Attribute::Int(1));
-        graph
-            .ensure_opset_import(RUNTIME_DOMAIN, 1);
+        graph.ensure_opset_import(RUNTIME_DOMAIN, 1);
     }
     graph.insert_node(projection);
 
@@ -703,7 +704,10 @@ fn lower_glu(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         ("output", graph.value(*output)),
     ] {
         if value.dtype() != dtype && !(name == "output" && value.dtype() == DataType::Undefined) {
-            return Err(format!("{name} has type {:?}; bind {dtype:?}", value.dtype()));
+            return Err(format!(
+                "{name} has type {:?}; bind {dtype:?}",
+                value.dtype()
+            ));
         }
         if let (Some(expected), Some(actual)) = (gate.tensor_shape(), value.tensor_shape())
             && (expected.len() != actual.len()

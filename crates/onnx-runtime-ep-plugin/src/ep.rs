@@ -1510,7 +1510,8 @@ fn ep_compile_inner(
                 cleanup_partial_infos(out_infos, i);
                 return fail_status(&format!(
                     "Compile: subgraph {i}, node #{}: {}-{opset} is available only in standalone nxrt; use standalone nxrt or a model using a schema through opset {max}",
-                    node.id().0, node.op_type
+                    node.id().0,
+                    node.op_type
                 ));
             }
 
@@ -1644,7 +1645,8 @@ fn ep_compile_inner(
                                 cleanup_partial_infos(out_infos, i);
                                 return fail_status(&format!(
                                     "Compile: graph node #{} ('{}') has unresolved output shapes; its kernel must implement kernel-sized outputs or metadata-only output shape resolution",
-                                    node.id().0, node.op_type
+                                    node.id().0,
+                                    node.op_type
                                 ));
                             }
                         }

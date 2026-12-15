@@ -29,10 +29,8 @@ fn if_graph(then_branch: Graph, else_branch: Graph) -> (Graph, ValueId) {
     graph.mark_value_type_unknown(output);
     graph.mark_value_shape_unknown(output);
     let if_node = graph.insert_node(node(0, "If", vec![Some(condition)], vec![output]));
-    graph
-        .set_subgraph(if_node, "then_branch", then_branch);
-    graph
-        .set_subgraph(if_node, "else_branch", else_branch);
+    graph.set_subgraph(if_node, "then_branch", then_branch);
+    graph.set_subgraph(if_node, "else_branch", else_branch);
     graph.add_output(output);
     graph.set_opset_import(String::new(), 21);
     (graph, output)
@@ -60,10 +58,8 @@ fn if_graph_with_output_count(
         })
         .collect();
     let if_node = graph.insert_node(node(0, "If", vec![Some(condition)], outputs.clone()));
-    graph
-        .set_subgraph(if_node, "then_branch", then_branch);
-    graph
-        .set_subgraph(if_node, "else_branch", else_branch);
+    graph.set_subgraph(if_node, "then_branch", then_branch);
+    graph.set_subgraph(if_node, "else_branch", else_branch);
     graph.set_opset_import(String::new(), 21);
     (graph, outputs)
 }
@@ -192,8 +188,16 @@ fn nested_if_captures_prior_outer_node_output() {
     graph.mark_value_type_unknown(output);
     graph.mark_value_shape_unknown(output);
     let if_node = graph.insert_node(node(1, "If", vec![Some(condition)], vec![output]));
-    graph.set_subgraph(if_node, "then_branch", nested_captured_if_branch("captured", "condition"));
-    graph.set_subgraph(if_node, "else_branch", nested_captured_if_branch("captured", "condition"));
+    graph.set_subgraph(
+        if_node,
+        "then_branch",
+        nested_captured_if_branch("captured", "condition"),
+    );
+    graph.set_subgraph(
+        if_node,
+        "else_branch",
+        nested_captured_if_branch("captured", "condition"),
+    );
     graph.add_output(output);
     graph.set_opset_import(String::new(), 21);
 
@@ -582,10 +586,8 @@ fn unresolved_if_output_preserves_a_known_declared_dtype() {
     let output = graph.create_named_value("output", DataType::Float8E4M3FN, Shape::new());
     graph.mark_value_shape_unknown(output);
     let if_id = graph.insert_node(node(0, "If", vec![Some(condition)], vec![output]));
-    graph
-        .set_subgraph(if_id, "then_branch", unresolved_branch());
-    graph
-        .set_subgraph(if_id, "else_branch", unresolved_branch());
+    graph.set_subgraph(if_id, "then_branch", unresolved_branch());
+    graph.set_subgraph(if_id, "else_branch", unresolved_branch());
     graph.add_output(output);
     graph.set_opset_import(String::new(), 18);
 
@@ -1069,8 +1071,7 @@ fn build_loop(trip_count: Option<i64>, carried_shape: Shape) -> (Graph, ValueId,
         vec![Some(m), Some(cond), Some(v)],
         vec![carried_out, scan],
     ));
-    graph
-        .set_subgraph(loop_node, "body", loop_passthrough_body());
+    graph.set_subgraph(loop_node, "body", loop_passthrough_body());
     graph.add_output(carried_out);
     graph.add_output(scan);
     graph.set_opset_import(String::new(), 21);
@@ -1155,8 +1156,7 @@ fn loop_preserves_symbolic_carried_dimension_through_the_body() {
         vec![Some(m), Some(cond), Some(v)],
         vec![carried_out, scan],
     ));
-    graph
-        .set_subgraph(loop_node, "body", loop_passthrough_body());
+    graph.set_subgraph(loop_node, "body", loop_passthrough_body());
     graph.add_output(carried_out);
     graph.add_output(scan);
     graph.set_opset_import(String::new(), 21);
@@ -1242,8 +1242,7 @@ fn build_scan(
             .insert("scan_output_axes".into(), Attribute::Ints(axes));
     }
     let scan_id = graph.insert_node(scan_node);
-    graph
-        .set_subgraph(scan_id, "body", scan_passthrough_body());
+    graph.set_subgraph(scan_id, "body", scan_passthrough_body());
     graph.add_output(state_out);
     graph.add_output(scan_out);
     graph.set_opset_import(String::new(), opset);
@@ -1395,8 +1394,7 @@ fn scan_two_scan_inputs_strip_and_reinsert_per_input_axes() {
         .attributes
         .insert("scan_output_axes".into(), Attribute::Ints(vec![0, 1]));
     let scan_id = graph.insert_node(scan_node);
-    graph
-        .set_subgraph(scan_id, "body", scan_two_input_body());
+    graph.set_subgraph(scan_id, "body", scan_two_input_body());
     for out in &outs {
         graph.add_output(*out);
     }
@@ -1487,8 +1485,7 @@ fn loop_multiple_carried_and_scan_outputs_share_one_trip_count() {
         vec![Some(m), Some(cond), Some(v1), Some(v2)],
         outs.clone(),
     ));
-    graph
-        .set_subgraph(loop_node, "body", loop_two_carried_body());
+    graph.set_subgraph(loop_node, "body", loop_two_carried_body());
     for out in &outs {
         graph.add_output(*out);
     }
@@ -1964,7 +1961,11 @@ fn loop_passthrough_preserves_seeded_sequence_dtype() {
         vec![Some(m), Some(cond), Some(seq0)],
         vec![carried_out],
     ));
-    graph.set_subgraph(loop_node, "body", sequence_passthrough_loop_body(DataType::Float16));
+    graph.set_subgraph(
+        loop_node,
+        "body",
+        sequence_passthrough_loop_body(DataType::Float16),
+    );
     graph.add_output(carried_out);
     graph.set_opset_import(String::new(), 21);
 

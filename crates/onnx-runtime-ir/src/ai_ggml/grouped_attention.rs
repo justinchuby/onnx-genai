@@ -24,7 +24,9 @@ fn reshape(graph: &mut Graph, value: ValueId, dims: &[usize]) -> Result<ValueId,
         graph.value(value).dtype(),
         [],
     );
-    graph.value_mut(result).set_shape(static_shape(dims.iter().copied()));
+    graph
+        .value_mut(result)
+        .set_shape(static_shape(dims.iter().copied()));
     graph.mark_value_shape_known(result);
     Ok(result)
 }
@@ -163,7 +165,9 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         return Err("grouped FlashAttnExt requires matching shared K/V cache rows and heads, with Q depth matching K".into());
     }
     let expected = [batch, heads, tokens, value_depth];
-    if graph.value(*y).dtype() != DataType::Undefined && graph.value(*y).dtype() != DataType::Float32 {
+    if graph.value(*y).dtype() != DataType::Undefined
+        && graph.value(*y).dtype() != DataType::Float32
+    {
         return Err("grouped FlashAttnExt output must be FLOAT".into());
     }
     if graph.value(*y).tensor_shape().is_some_and(|s| {
@@ -179,7 +183,10 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
     if graph.value(*q).dtype() != DataType::Float32 {
         return Err("grouped FlashAttnExt Q must be FLOAT".into());
     }
-    if !matches!(graph.value(*rows).dtype(), DataType::Int32 | DataType::Int64) {
+    if !matches!(
+        graph.value(*rows).dtype(),
+        DataType::Int32 | DataType::Int64
+    ) {
         return Err("grouped FlashAttnExt indices must be INT32 or INT64".into());
     }
     let extras = AttentionExtras::parse(extras)?;

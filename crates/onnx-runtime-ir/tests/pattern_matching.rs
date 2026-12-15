@@ -491,7 +491,10 @@ fn builder_domains_and_attribute_captures_share_text_semantics() {
                     ("axes", Attribute::Ints(vec![1, 2])),
                     ("weights", Attribute::Floats(vec![0.5, 1.0])),
                 ] {
-                    graph.node_mut(a).attributes_mut().insert(name.into(), value);
+                    graph
+                        .node_mut(a)
+                        .attributes_mut()
+                        .insert(name.into(), value);
                 }
                 for (node, attr) in [(a, &first), (root, &second)] {
                     if let Some(attr) = attr {
@@ -1397,9 +1400,13 @@ fn inferred_results_do_not_add_constraints_from_other_alternatives() {
         let mut graph = Graph::new();
         let x = input(&mut graph, "x");
         let anonymous = graph.create_symbol(None);
-        graph.value_mut(x).set_shape(vec![onnx_runtime_ir::Dim::Symbolic(anonymous)]);
+        graph
+            .value_mut(x)
+            .set_shape(vec![onnx_runtime_ir::Dim::Symbolic(anonymous)]);
         let (_, y) = op(&mut graph, "Identity", &[Some(x)], 1);
-        graph.value_mut(y[0]).set_shape(vec![onnx_runtime_ir::Dim::Symbolic(anonymous)]);
+        graph
+            .value_mut(y[0])
+            .set_shape(vec![onnx_runtime_ir::Dim::Symbolic(anonymous)]);
         let (root, output) = op(&mut graph, "Sigmoid", &[Some(y[0])], 1);
         graph.set_outputs(output);
         let mut count = 0;
@@ -2154,7 +2161,10 @@ fn invalid_ir_diagnostics_and_budgets_are_not_nonmatches() {
             .kind,
         PatternErrorKind::InvalidGraph
     );
-    let bad_root = graph.node(root).clone().with_inputs(vec![Some(ValueId(999))]);
+    let bad_root = graph
+        .node(root)
+        .clone()
+        .with_inputs(vec![Some(ValueId(999))]);
     graph.replace_node(root, bad_root);
     assert_eq!(
         MatchSession::new(&graph).err().unwrap().kind,
@@ -2443,7 +2453,12 @@ fn descendant_capture_is_a_boundary_use_and_capture_dependencies_cannot_cycle() 
     );
     drop(session);
     // owner -> a -> capture(owner) is an implicit dependency cycle.
-    let replacement = Node::new(NodeId(0), "Identity", vec![graph.node(owner).outputs()[0]], a);
+    let replacement = Node::new(
+        NodeId(0),
+        "Identity",
+        vec![graph.node(owner).outputs()[0]],
+        a,
+    );
     graph.replace_node(NodeId(0), replacement);
     let error = MatchSession::new(&graph).err().unwrap();
     assert_eq!(error.kind, PatternErrorKind::InvalidGraph);

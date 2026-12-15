@@ -178,7 +178,8 @@ fn run_variant(masked: bool) {
         .find(|n| n.op_type == "FusedAttention")
         .unwrap();
     assert_eq!(
-        fa.domain(), "com.microsoft",
+        fa.domain(),
+        "com.microsoft",
         "FusedAttention must be emitted in the contrib domain"
     );
     assert_eq!(

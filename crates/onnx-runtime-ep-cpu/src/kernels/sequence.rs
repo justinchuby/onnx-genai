@@ -170,12 +170,7 @@ impl Kernel for TileKernel {
                 x.shape
             )));
         }
-        for (axis, ((&o, &d), &r)) in out_shape
-            .iter()
-            .zip(x.shape)
-            .zip(&repeats)
-            .enumerate()
-        {
+        for (axis, ((&o, &d), &r)) in out_shape.iter().zip(x.shape).zip(&repeats).enumerate() {
             let expected = d.checked_mul(r).ok_or_else(|| {
                 EpError::KernelFailed(format!(
                     "Tile: output dimension overflow on axis {axis} ({d} * {r}); reduce repeats or input shape"

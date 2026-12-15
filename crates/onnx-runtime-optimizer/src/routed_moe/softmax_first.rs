@@ -409,11 +409,13 @@ fn candidate(
     node.op_type = OP.into();
     node.set_domain(RUNTIME_DOMAIN);
     node.version = Some(1);
-    node.set_inputs([Some(x), Some(probabilities)]
-        .into_iter()
-        .chain(p1.slots)
-        .chain(p2.slots)
-        .collect());
+    node.set_inputs(
+        [Some(x), Some(probabilities)]
+            .into_iter()
+            .chain(p1.slots)
+            .chain(p2.slots)
+            .collect(),
+    );
     onnx_runtime_ir::routed_moe::softmax_first::Attributes {
         k: k.try_into().map_err(|_| "TopK k must be positive")?,
         first: p1.encoding,
@@ -421,12 +423,11 @@ fn candidate(
     }
     .write_attributes(&mut node)
     .map_err(|_| "expert bank attributes exceed canonical FLOAT/INT64 contract")?;
-    if node
-        .inputs()
-        .iter()
-        .flatten()
-        .any(|v| g.value(*v).producer().is_some_and(|id| region.contains(&id)))
-    {
+    if node.inputs().iter().flatten().any(|v| {
+        g.value(*v)
+            .producer()
+            .is_some_and(|id| region.contains(&id))
+    }) {
         return Err("fused input is produced by a removed node");
     }
     Ok(Candidate {

@@ -1393,8 +1393,7 @@ fn discover_in_place_kv_pairs(
             if scatter.op_type != "ScatterElements" {
                 continue;
             }
-            let [Some(data_id), Some(indices_id), Some(_updates_id)] = scatter.inputs()
-            else {
+            let [Some(data_id), Some(indices_id), Some(_updates_id)] = scatter.inputs() else {
                 continue;
             };
             let Some(past_name) = body.value(*data_id).name.as_deref() else {

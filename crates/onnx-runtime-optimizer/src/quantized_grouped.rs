@@ -286,8 +286,7 @@ fn run_selected(graph: &mut Graph, ctx: &PassContext, accepts: fn(&Node) -> bool
             dead.sort_unstable_by_key(|id| Reverse(positions[id]));
             dead.dedup();
             graph.remove_nodes(&dead);
-            graph
-                .ensure_opset_import(RUNTIME_DOMAIN, 1);
+            graph.ensure_opset_import(RUNTIME_DOMAIN, 1);
         }
     }
     Ok(())

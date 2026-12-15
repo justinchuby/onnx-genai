@@ -103,8 +103,8 @@ pub struct LinearAttentionFactory;
 
 impl KernelFactory for LinearAttentionFactory {
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        let opset = matches!(node.domain(), "" | "ai.onnx")
-            .then(|| node.local_opset().unwrap_or(27));
+        let opset =
+            matches!(node.domain(), "" | "ai.onnx").then(|| node.local_opset().unwrap_or(27));
         let heads = Heads::from_node(node, opset)
             .map_err(|detail| EpError::KernelFailed(format!("LinearAttention: {detail}")))?;
 

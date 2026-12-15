@@ -159,7 +159,8 @@ pub fn recognize(
             "only Gather axis 0 can preserve packed row blocks, got axis {axis}"
         ));
     }
-    if graph.outputs().contains(decoded) || decoded_value.consumers.len() != 1 || captured(*decoded) {
+    if graph.outputs().contains(decoded) || decoded_value.consumers.len() != 1 || captured(*decoded)
+    {
         return Err("decoded data has another use, graph output, or subgraph capture".into());
     }
 

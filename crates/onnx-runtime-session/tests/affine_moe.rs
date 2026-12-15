@@ -224,7 +224,13 @@ fn affine_moe_declines_observable_routes_and_changed_topk() {
         }
         let session = InferenceSession::from_graph(graph).unwrap();
         assert!(!session.graph().nodes().values().any(|n| n.op_type == OP));
-        assert!(session.graph().nodes().values().any(|n| n.op_type == "TopK"));
+        assert!(
+            session
+                .graph()
+                .nodes()
+                .values()
+                .any(|n| n.op_type == "TopK")
+        );
     }
 }
 
@@ -310,7 +316,9 @@ fn whole_routed_moe_fuses_all_canonical_formats_and_mixed_banks_through_serializ
             let ids = graph.values().iter().map(|(id, _)| id).collect::<Vec<_>>();
             for id in ids {
                 if graph.value(id).name.is_none() {
-                    graph.value_mut(id).set_name(Some(format!("routed_{}", id.0)));
+                    graph
+                        .value_mut(id)
+                        .set_name(Some(format!("routed_{}", id.0)));
                 }
             }
             let bytes = onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph))
@@ -414,7 +422,13 @@ fn rounded_packed_decoding_and_observable_routes_keep_the_original_graph() {
     graph.add_output(selected);
     let session = InferenceSession::from_graph(graph).unwrap();
     assert!(!session.graph().nodes().values().any(|n| n.op_type == OP));
-    assert!(session.graph().nodes().values().any(|n| n.op_type == "TopK"));
+    assert!(
+        session
+            .graph()
+            .nodes()
+            .values()
+            .any(|n| n.op_type == "TopK")
+    );
 }
 
 #[test]
@@ -459,7 +473,9 @@ fn packed_and_mixed_fusions_use_one_exact_governed_lane_and_trim_it() {
             let ids = graph.values().iter().map(|(id, _)| id).collect::<Vec<_>>();
             for id in ids {
                 if graph.value(id).name.is_none() {
-                    graph.value_mut(id).set_name(Some(format!("budget_{}", id.0)));
+                    graph
+                        .value_mut(id)
+                        .set_name(Some(format!("budget_{}", id.0)));
                 }
             }
             let bytes = onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&graph))
@@ -535,7 +551,13 @@ mod softmax_first {
                 SymbolConstraints::new(SymbolId(id), Some(name.into())),
             );
         }
-        for id in f.graph.values().iter().map(|(id, _)| id).collect::<Vec<_>>() {
+        for id in f
+            .graph
+            .values()
+            .iter()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>()
+        {
             let mut value = f.graph.value_mut(id);
             value
                 .name_mut()
@@ -581,7 +603,9 @@ mod softmax_first {
                         shape.insert(axis, onnx_runtime_ir::Dim::Static(1));
                     }
                     graph.value_mut(graph.inputs()[1]).set_shape(shape.clone());
-                    graph.value_mut(softmax.outputs()[0].unwrap()).set_shape(shape);
+                    graph
+                        .value_mut(softmax.outputs()[0].unwrap())
+                        .set_shape(shape);
                     let mut reference =
                         InferenceSession::from_graph(unfused_reference(&graph, banks)).unwrap();
                     let bytes =
@@ -772,8 +796,7 @@ mod softmax_first {
             vec![output],
         ));
         parent.set_subgraph(owner, "then_branch", body);
-        parent
-            .set_subgraph(owner, "else_branch", alternative);
+        parent.set_subgraph(owner, "else_branch", alternative);
         parent.add_output(output);
         (parent, owner)
     }
@@ -968,9 +991,7 @@ mod softmax_first {
             if missing {
                 parent.clear_subgraphs();
             } else {
-                let alternative = parent
-                    .subgraph_mut(owner, &"else_branch".into())
-                    .unwrap();
+                let alternative = parent.subgraph_mut(owner, &"else_branch".into()).unwrap();
                 let mut node = alternative.nodes().values().next().unwrap().clone();
                 node.op_type = "UnsupportedMoeBranchLeaf".into();
                 alternative.replace_node(node.id(), node);
@@ -1013,7 +1034,9 @@ mod softmax_first {
                         let first_input = graph.inputs()[0];
                         graph.value_mut(first_input).set_dim(0, symbol);
                     }
-                    1 => graph.value_mut(down.inputs()[0].unwrap()).set_dim(0, symbol),
+                    1 => graph
+                        .value_mut(down.inputs()[0].unwrap())
+                        .set_dim(0, symbol),
                     2 => graph
                         .value_mut(down.outputs()[0].unwrap())
                         .set_dim(0, Dim::Static(5 * k)),
@@ -1030,7 +1053,9 @@ mod softmax_first {
                             Dim::Symbolic(SymbolId(0))
                         };
                         graph.value_mut(graph.inputs()[1]).set_dim(0, leading);
-                        graph.value_mut(softmax.outputs()[0].unwrap()).set_dim(0, leading);
+                        graph
+                            .value_mut(softmax.outputs()[0].unwrap())
+                            .set_dim(0, leading);
                     }
                     4 => {
                         let reshape = graph.value(down.inputs()[0].unwrap()).producer().unwrap();
@@ -1132,7 +1157,13 @@ mod softmax_first {
                 fused.graph().nodes().values().any(|n| n.op_type == OP),
                 "T={t} k={k}"
             );
-            assert!(fused.graph().nodes().values().any(|n| n.op_type == "Softmax"));
+            assert!(
+                fused
+                    .graph()
+                    .nodes()
+                    .values()
+                    .any(|n| n.op_type == "Softmax")
+            );
             assert!(!fused.graph().nodes().values().any(|n| n.op_type == "TopK"));
             let bytes =
                 onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(fused.graph()))
@@ -1397,7 +1428,8 @@ mod softmax_first {
             } = softmax_first_fixture(2, 2, 32, 32, 16, [Some(Format::Q4_0); 2]);
             if variant == 0 {
                 let decode = graph.value(banks[0]).producer().unwrap();
-                let rounded = graph.create_value(D::Float16, graph.value(banks[0]).shape().to_vec());
+                let rounded =
+                    graph.create_value(D::Float16, graph.value(banks[0]).shape().to_vec());
                 let mut n = graph.node(decode).clone();
                 n.set_outputs(vec![Some(rounded)]);
                 n.attributes
@@ -1487,7 +1519,13 @@ mod softmax_first {
                 let mut reference =
                     InferenceSession::from_graph(unfused_reference(&graph, banks)).unwrap();
                 let mut fused = InferenceSession::from_graph(graph).unwrap();
-                assert!(fused.graph().nodes().values().any(|node| node.op_type == OP));
+                assert!(
+                    fused
+                        .graph()
+                        .nodes()
+                        .values()
+                        .any(|node| node.op_type == OP)
+                );
                 let bytes = onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(
                     fused.graph(),
                 ))
@@ -1536,7 +1574,13 @@ mod softmax_first {
         }
         let mut reference = InferenceSession::from_graph(unfused_reference(&graph, banks)).unwrap();
         let mut fused = InferenceSession::from_graph(graph).unwrap();
-        assert!(fused.graph().nodes().values().any(|node| node.op_type == OP));
+        assert!(
+            fused
+                .graph()
+                .nodes()
+                .values()
+                .any(|node| node.op_type == OP)
+        );
         let bytes =
             onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(fused.graph()))
                 .unwrap();
@@ -1869,7 +1913,10 @@ mod softmax_first {
                 _ => unreachable!(),
             }
             rewrite(&mut graph);
-            assert!(!graph.nodes().values().any(|n| n.op_type == OP), "{variant}");
+            assert!(
+                !graph.nodes().values().any(|n| n.op_type == OP),
+                "{variant}"
+            );
             for op in ["TopK", "Split", "ReduceSum"] {
                 assert!(
                     graph.nodes().values().any(|n| n.op_type == op),
@@ -1880,7 +1927,12 @@ mod softmax_first {
         let mut reversed_masked = super::fixture(2).graph;
         rewrite(&mut reversed_masked);
         assert!(!reversed_masked.nodes().values().any(|n| n.op_type == OP));
-        assert!(reversed_masked.nodes().values().any(|n| n.op_type == "Where"));
+        assert!(
+            reversed_masked
+                .nodes()
+                .values()
+                .any(|n| n.op_type == "Where")
+        );
     }
 
     #[test]
@@ -1901,7 +1953,11 @@ mod softmax_first {
         // Use the canonical metadata parser just as a packed grouped projection does.
         let mut projection = graph.node(id).clone();
         projection.op_type = onnx_runtime_ir::quantized_grouped::PACKED_OP.into();
-        projection.set_inputs(vec![projection.inputs()[0], Some(codes), projection.inputs()[2]]);
+        projection.set_inputs(vec![
+            projection.inputs()[0],
+            Some(codes),
+            projection.inputs()[2],
+        ]);
         projection.attributes = [
             ("format".into(), A::String(Format::Q8_0.name().into())),
             ("shape".into(), A::Ints(vec![3, 16, 32])),
@@ -1909,7 +1965,9 @@ mod softmax_first {
         .into();
         let metadata =
             onnx_runtime_ir::dequantize_packed::Metadata::from_node(&projection).unwrap();
-        graph.value_mut(codes).set_shape(static_shape([metadata.packed_bytes()]));
+        graph
+            .value_mut(codes)
+            .set_shape(static_shape([metadata.packed_bytes()]));
         graph.replace_node(id, projection);
         Fusion::new(|_, banks| {
             banks.iter().all(|bank| {
@@ -2315,7 +2373,9 @@ fn dynamic_routed_moe_requires_equal_symbols_and_input_shape_provenance() {
         match case {
             0 => {
                 let second_input = graph.inputs()[1];
-                graph.value_mut(second_input).set_dim(0, Dim::Symbolic(SymbolId(2)));
+                graph
+                    .value_mut(second_input)
+                    .set_dim(0, Dim::Symbolic(SymbolId(2)));
             }
             1 => {
                 let shape = graph
@@ -2361,7 +2421,9 @@ fn dynamic_packed_projection_keeps_row_width_and_output_proofs() {
         let routes = root.inputs()[2].unwrap();
         let y = root.outputs()[0].unwrap();
         match case {
-            0 => graph.value_mut(routes).set_dim(0, Dim::Symbolic(SymbolId(2))),
+            0 => graph
+                .value_mut(routes)
+                .set_dim(0, Dim::Symbolic(SymbolId(2))),
             1 => graph.value_mut(y).set_dim(0, Dim::Symbolic(SymbolId(2))),
             2 => graph.value_mut(a).set_dim(1, Dim::Symbolic(SymbolId(2))),
             3 => graph.value_mut(y).set_dim(2, Dim::Static(7)),
@@ -2384,9 +2446,13 @@ fn static_routed_moe_shape_source_keeps_int64_dimension_guard() {
     };
     let mut graph = fixture(1).graph;
     for id in [graph.inputs()[0], graph.outputs()[0]] {
-        graph.value_mut(id).set_shape(static_shape([i64::MAX as usize + 1, 0, 16]));
+        graph
+            .value_mut(id)
+            .set_shape(static_shape([i64::MAX as usize + 1, 0, 16]));
     }
-    graph.value_mut(graph.inputs()[1]).set_shape(static_shape([0, 3]));
+    graph
+        .value_mut(graph.inputs()[1])
+        .set_shape(static_shape([0, 3]));
     let ctx = PassContext::new();
     QuantizedGroupedFusion.run(&mut graph, &ctx).unwrap();
     RoutedMoeFusion.run(&mut graph, &ctx).unwrap();

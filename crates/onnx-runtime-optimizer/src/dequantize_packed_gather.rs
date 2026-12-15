@@ -32,8 +32,7 @@ impl OptimizationPass for DequantizePackedGatherFusion {
             }
         }
         if changed {
-            graph
-                .ensure_opset_import(RUNTIME_DOMAIN, 1);
+            graph.ensure_opset_import(RUNTIME_DOMAIN, 1);
         }
         Ok(())
     }

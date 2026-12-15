@@ -20,7 +20,10 @@ fn port(
 ) -> Result<(), String> {
     let value = graph.value(id);
     if value.dtype() != DataType::Undefined && !types.contains(&value.dtype()) {
-        return Err(format!("{label} has type {:?}; use {types:?}", value.dtype()));
+        return Err(format!(
+            "{label} has type {:?}; use {types:?}",
+            value.dtype()
+        ));
     }
     if let (Some(rank), Some(shape)) = (rank, value.tensor_shape())
         && shape.len() != rank

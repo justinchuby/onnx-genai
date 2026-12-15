@@ -114,8 +114,7 @@ fn nested_scope_names_reserve_explicit_names_and_preserve_indexed_captures() {
             .insert(key.into(), Attribute::Graph(Box::new(branch("Identity"))));
     }
     let id = graph.insert_node(choose);
-    graph
-        .set_subgraph(id, "else_branch", branch("Neg"));
+    graph.set_subgraph(id, "else_branch", branch("Neg"));
     let proto = encode_model_proto(&Model::new(&graph)).unwrap();
     let encoded = proto.graph.as_ref().unwrap();
     assert_eq!(encoded.node[0].output[0], "__nxrt_value_2");
@@ -233,7 +232,13 @@ fn function_anonymous_formals_use_declared_names_and_defaults_remain_intact() {
     );
     let loaded = load_model_ir_bytes(&proto.encode_to_vec(), &Default::default()).unwrap();
     assert_eq!(loaded.model_functions.len(), 1);
-    assert!(function.body.value(function.body.inputs()[0]).name.is_none());
+    assert!(
+        function
+            .body
+            .value(function.body.inputs()[0])
+            .name
+            .is_none()
+    );
 }
 #[test]
 fn invalid_value_bindings_fail_actionably_instead_of_becoming_holes() {
@@ -288,7 +293,10 @@ fn inconsistent_function_formals_are_rejected_before_exporting_invalid_edges() {
             }
             "mismatch" => {
                 let input = function.body.inputs()[0];
-                function.body.value_mut(input).set_name(Some("other".into()));
+                function
+                    .body
+                    .value_mut(input)
+                    .set_name(Some("other".into()));
                 "align declaration and body names"
             }
             _ => {
@@ -322,14 +330,11 @@ fn index_only_graph_attributes_are_exported_with_their_typed_locations() {
     let mut node = Node::new(NodeId(0), "Custom", vec![Some(x)], vec![y]);
     node.set_domain("local");
     let id = graph.insert_node(node);
-    graph
-        .set_subgraph(id, GraphAttribute::single("choice"), branch("Relu"));
+    graph.set_subgraph(id, GraphAttribute::single("choice"), branch("Relu"));
     graph.set_subgraph(id, GraphAttribute::element("bodies", 0), branch("Identity"));
-    graph
-        .set_subgraph(id, GraphAttribute::element("bodies", 1), branch("Neg"));
+    graph.set_subgraph(id, GraphAttribute::element("bodies", 1), branch("Neg"));
     // A bracketed literal name is independent of the list element location.
-    graph
-        .set_subgraph(id, GraphAttribute::single("bodies[0]"), branch("Relu"));
+    graph.set_subgraph(id, GraphAttribute::single("bodies[0]"), branch("Relu"));
     let proto = encode_model_proto(&Model::new(&graph)).unwrap();
     let attrs = &proto.graph.as_ref().unwrap().node[0].attribute;
     assert_eq!(
@@ -376,15 +381,12 @@ fn invalid_body_registrations_fail_without_allocating_for_missing_list_elements(
                     .node_mut(id)
                     .attributes_mut()
                     .insert("body".into(), Attribute::Int(1));
-                graph
-                    .set_subgraph(id, GraphAttribute::single("body"), branch("Identity"));
+                graph.set_subgraph(id, GraphAttribute::single("body"), branch("Identity"));
                 "non-graph attribute"
             }
             "mixed" => {
-                graph
-                    .set_subgraph(id, GraphAttribute::single("body"), branch("Identity"));
-                graph
-                    .set_subgraph(id, GraphAttribute::element("body", 0), branch("Identity"));
+                graph.set_subgraph(id, GraphAttribute::single("body"), branch("Identity"));
+                graph.set_subgraph(id, GraphAttribute::element("body", 0), branch("Identity"));
                 "choose one attribute kind"
             }
             "kind" => {
@@ -392,8 +394,7 @@ fn invalid_body_registrations_fail_without_allocating_for_missing_list_elements(
                     "body".into(),
                     Attribute::Graph(Box::new(branch("Identity"))),
                 );
-                graph
-                    .set_subgraph(id, GraphAttribute::element("body", 0), branch("Identity"));
+                graph.set_subgraph(id, GraphAttribute::element("body", 0), branch("Identity"));
                 "align the declaration"
             }
             "owner" => {
@@ -404,14 +405,20 @@ fn invalid_body_registrations_fail_without_allocating_for_missing_list_elements(
                         branch("Identity"),
                     );
                 }));
-                assert!(err.is_err(), "set_subgraph must reject non-live owner node 999");
+                assert!(
+                    err.is_err(),
+                    "set_subgraph must reject non-live owner node 999"
+                );
                 continue;
             }
             _ => {
-                graph
-                    .set_subgraph(id, GraphAttribute::element("body", 0), branch("Identity"));
+                graph.set_subgraph(id, GraphAttribute::element("body", 0), branch("Identity"));
                 let index = if mode == "gap" { 2 } else { usize::MAX };
-                graph.set_subgraph(id, GraphAttribute::element("body", index), branch("Identity"));
+                graph.set_subgraph(
+                    id,
+                    GraphAttribute::element("body", index),
+                    branch("Identity"),
+                );
                 "missing index 1"
             }
         };

@@ -619,7 +619,11 @@ impl ExecutionProvider for PluginExecutionProvider {
                 claims.push(id);
             }
         }
-        for (id, node) in graph.nodes().iter().filter(|(_, node)| is_plugin_fused(node)) {
+        for (id, node) in graph
+            .nodes()
+            .iter()
+            .filter(|(_, node)| is_plugin_fused(node))
+        {
             if artifact_kernel(node, &self.identity)?.has_kernel_sized_outputs() {
                 claims.push(id);
             }
@@ -1207,8 +1211,7 @@ impl OptimizationPass for PluginFusionPass {
         // contrib fusions already record; our own domain has no such
         // coincidence to rely on, and a graph carrying operators from a domain
         // it never imported is not self-consistent.
-        graph
-            .ensure_opset_import(PLUGIN_FUSED_DOMAIN, 1);
+        graph.ensure_opset_import(PLUGIN_FUSED_DOMAIN, 1);
         graph.replace_node_groups(groups, &graph_outputs);
         Ok(())
     }

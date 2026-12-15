@@ -244,7 +244,9 @@ fn reject_unrepresentable_node_versions(
                 scope,
                 format!(
                     "node #{} {:?} ({}) resolves domain {domain:?} at local opset {local_version}, but the serialized scope imports {graph_version}; align the enclosing model/function imports or preserve this node's intended version explicitly before exporting",
-                    node.id().0, node.name, node.op_type
+                    node.id().0,
+                    node.name,
+                    node.op_type
                 ),
             ));
         }
@@ -897,7 +899,9 @@ fn encode_attribute<'a>(
     let body_path = || {
         format!(
             "{} / node {} ({}) attribute {name:?}",
-            scope.path, node.id().0, node.op_type
+            scope.path,
+            node.id().0,
+            node.op_type
         )
     };
     let attr = match attr {

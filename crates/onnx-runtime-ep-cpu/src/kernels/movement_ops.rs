@@ -145,11 +145,7 @@ pub(super) fn copy_shape_only(op: &str, input: &TensorView, output: &mut TensorM
         // SAFETY: validated host-accessible contiguous views cover `bytes`;
         // `ptr::copy` (`memmove`) remains sound even if input and output alias.
         unsafe {
-            std::ptr::copy(
-                input.data_ptr::<u8>(),
-                output.data_ptr_mut::<u8>(),
-                bytes,
-            );
+            std::ptr::copy(input.data_ptr::<u8>(), output.data_ptr_mut::<u8>(), bytes);
         }
     }
     Ok(())

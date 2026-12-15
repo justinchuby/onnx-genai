@@ -72,7 +72,9 @@ fn wide_graph(nodes: usize, outputs: bool) -> Graph {
             vec![output],
         ));
         if outputs {
-            graph.value_mut(output).set_name(Some(format!("output_{i}")));
+            graph
+                .value_mut(output)
+                .set_name(Some(format!("output_{i}")));
             graph.add_output(output);
         }
     }
@@ -158,7 +160,9 @@ fn reverse_constant_chain_graph(nodes: usize) -> Graph {
             vec![values[i]],
         ));
     }
-    graph.value_mut(values[nodes]).set_name(Some("output".to_string()));
+    graph
+        .value_mut(values[nodes])
+        .set_name(Some("output".to_string()));
     graph.add_output(values[nodes]);
     graph
 }
@@ -342,7 +346,8 @@ fn graph_partition_performance_audit() {
         let elapsed = measure(
             || {
                 let graph = wide_graph(nodes, true);
-                let covered: Vec<Vec<NodeId>> = graph.nodes().keys().map(|node| vec![node]).collect();
+                let covered: Vec<Vec<NodeId>> =
+                    graph.nodes().keys().map(|node| vec![node]).collect();
                 let partitions: Vec<EpContextPartition<'_>> = covered
                     .iter()
                     .map(|nodes| EpContextPartition {

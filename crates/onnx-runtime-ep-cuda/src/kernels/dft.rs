@@ -766,7 +766,8 @@ pub(crate) fn unsupported_reason(
 ) -> Option<String> {
     let reject = || -> std::result::Result<(), String> {
         let max_inputs = if opset >= 20 { 3 } else { 2 };
-        if node.outputs().len() != 1 || node.inputs().is_empty() || node.inputs().len() > max_inputs {
+        if node.outputs().len() != 1 || node.inputs().is_empty() || node.inputs().len() > max_inputs
+        {
             return Err(format!(
                 "opset {opset} requires 1..={max_inputs} inputs and exactly 1 output"
             ));

@@ -110,8 +110,7 @@ impl OptimizationPass for TransposeMatMulFusion {
         if !groups.is_empty() {
             let outputs = graph.outputs().iter().copied().collect();
             graph.replace_node_groups(groups, &outputs);
-            graph
-                .ensure_opset_import("com.microsoft", 1);
+            graph.ensure_opset_import("com.microsoft", 1);
         }
         Ok(())
     }
@@ -165,7 +164,10 @@ mod tests {
         assert_eq!(proposal.replacement.inputs(), [Some(left), Some(raw)]);
         pass.run(&mut graph, &PassContext::new()).unwrap();
         assert_eq!(graph.nodes().len(), 1);
-        assert_eq!(graph.nodes().values().next().unwrap().op_type, "FusedMatMul");
+        assert_eq!(
+            graph.nodes().values().next().unwrap().op_type,
+            "FusedMatMul"
+        );
         graph.validate().unwrap();
     }
 }

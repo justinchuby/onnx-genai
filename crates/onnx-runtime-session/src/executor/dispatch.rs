@@ -18,7 +18,8 @@ pub(super) fn validate_graph_metadata_output_shapes(
     let fail = |detail: String| {
         SessionError::Ep(EpError::KernelFailed(format!(
             "provider '{provider}' graph node #{} ('{}') metadata output shapes: {detail}",
-            node.id().0, node.op_type,
+            node.id().0,
+            node.op_type,
         )))
     };
     if shapes.len() != node.outputs().len() {
@@ -981,7 +982,8 @@ impl Executor {
             } else if info.prepared_unresolved {
                 return Err(SessionError::Internal(format!(
                     "{}:{} kernel did not supply promised immutable override for input {index}",
-                    node.domain(), node.op_type
+                    node.domain(),
+                    node.op_type
                 )));
             }
         }
@@ -1014,7 +1016,11 @@ impl Executor {
                 std::mem::take(&mut self.scratch_materialized_inputs),
             )?;
             let views = kernel_input_views(kernel, in_infos, &materialized, node, external)?;
-            let requested = node.outputs().iter().map(Option::is_some).collect::<Vec<_>>();
+            let requested = node
+                .outputs()
+                .iter()
+                .map(Option::is_some)
+                .collect::<Vec<_>>();
             let declared = node
                 .outputs()
                 .iter()
@@ -2262,7 +2268,8 @@ fn kernel_input_views<'a>(
         } else if info.prepared_unresolved {
             return Err(SessionError::Internal(format!(
                 "{}:{} kernel did not supply promised immutable override for input {index}",
-                node.domain(), node.op_type
+                node.domain(),
+                node.op_type
             )));
         }
     }
@@ -2776,7 +2783,10 @@ impl KernelDispatchContext<'_> {
             let prepared = prepared.as_mut().ok_or_else(|| {
                 EpError::KernelFailed(format!(
                     "node {} (op '{}::{}') reached execution without prepared {:?} workspace",
-                    node.id().0, node.domain(), node.op_type, requirement.lifetime
+                    node.id().0,
+                    node.domain(),
+                    node.op_type,
+                    requirement.lifetime
                 ))
             })?;
             if required > prepared.bytes || requirement.alignment > prepared.alignment {

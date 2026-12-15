@@ -638,7 +638,8 @@ impl<'g> MatchSession<'g> {
                     "duplicate value name {name:?}; make SSA names unique in each scope"
                 )));
             }
-            if value.producer.is_some() || graph.inputs().contains(&id) || graph.is_initializer(id) {
+            if value.producer.is_some() || graph.inputs().contains(&id) || graph.is_initializer(id)
+            {
                 continue;
             }
             if value.consumers.is_empty() && !value.is_graph_output {
@@ -796,7 +797,8 @@ impl<'g> MatchSession<'g> {
                     .filter(|v| !graph.is_initializer(**v))
                     .copied()
                     .collect();
-                if plan.inputs.len() < formals.len() || plan.outputs.len() != graph.outputs().len() {
+                if plan.inputs.len() < formals.len() || plan.outputs.len() != graph.outputs().len()
+                {
                     continue;
                 }
                 let mut valid = true;

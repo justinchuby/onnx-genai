@@ -118,10 +118,8 @@ mod tests {
         );
         let facts = qmoe_metadata(&graph, &node);
         assert_eq!(facts.len(), 2);
-        assert!(
-            facts.iter().all(
-                |fact| Some(fact.value) == node.inputs()[5] || Some(fact.value) == node.inputs()[6]
-            )
-        );
+        assert!(facts.iter().all(
+            |fact| Some(fact.value) == node.inputs()[5] || Some(fact.value) == node.inputs()[6]
+        ));
     }
 }

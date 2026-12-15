@@ -59,7 +59,7 @@ fn run_cuda(bytes: &[u8], feeds: &[(&str, &Tensor)]) -> Vec<Tensor> {
 
 fn sequence_at_model() -> Vec<u8> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import("", 17);
 
     let a = init(
         &mut graph,
@@ -104,7 +104,7 @@ fn sequence_at_model() -> Vec<u8> {
 
 fn scan_body(width: usize) -> Graph {
     let mut body = Graph::new();
-    body.opset_imports.insert(String::new(), 17);
+    body.set_opset_import("", 17);
     let state = body.create_named_value("state", DataType::Float32, static_shape([width]));
     let input = body.create_named_value("input", DataType::Float32, static_shape([width]));
     body.add_input(state);
@@ -125,7 +125,7 @@ fn scan_body(width: usize) -> Graph {
 
 fn scan_model(steps: usize, width: usize) -> Vec<u8> {
     let mut graph = Graph::new();
-    graph.opset_imports.insert(String::new(), 17);
+    graph.set_opset_import("", 17);
     let initial = init(
         &mut graph,
         "initial",
@@ -154,7 +154,7 @@ fn scan_model(steps: usize, width: usize) -> Vec<u8> {
     scan.attributes
         .insert("body".into(), Attribute::Graph(Box::new(body.clone())));
     let scan_id = graph.insert_node(scan);
-    graph.subgraphs.insert((scan_id, "body".into()), body);
+    graph.set_subgraph(scan_id, "body", body);
     graph.add_output(final_state);
     graph.add_output(scan_output);
     encode(&graph)

@@ -1695,10 +1695,8 @@ fn route_residency_boundary_skips_nested_control_flow_runs() {
     ));
     let y = graph.create_named_value("Y", DataType::Float32, static_shape([2]));
     let if_node = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(cond)], vec![y]));
-    graph
-        .set_subgraph(if_node, "then_branch", deferred_branch());
-    graph
-        .set_subgraph(if_node, "else_branch", deferred_branch());
+    graph.set_subgraph(if_node, "then_branch", deferred_branch());
+    graph.set_subgraph(if_node, "else_branch", deferred_branch());
     graph.add_output(top_out);
     graph.add_output(y);
 
@@ -2138,10 +2136,8 @@ fn inplace_capture_if_graph() -> Graph {
     graph.insert_node(Node::new(NodeId(1), "Tanh", vec![Some(h)], vec![t]));
     let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
     graph.insert_node(Node::new(NodeId(2), "If", vec![Some(cond)], vec![y]));
-    graph
-        .set_subgraph(NodeId(2), "then_branch", identity_capture_body());
-    graph
-        .set_subgraph(NodeId(2), "else_branch", identity_capture_body());
+    graph.set_subgraph(NodeId(2), "then_branch", identity_capture_body());
+    graph.set_subgraph(NodeId(2), "else_branch", identity_capture_body());
     graph.add_output(y);
     graph
 }
@@ -2637,7 +2633,10 @@ fn disqualified_control_flow_node_reports_host_seam_not_device_seam() {
 
     // Turn node 0 into a control-flow (`If`) node the EP structural policy
     // classifies as `HostControlFlowOrSequence`.
-    executor.graph.node_mut(executor.plan[0].node_id).set_op_type("If".to_string());
+    executor
+        .graph
+        .node_mut(executor.plan[0].node_id)
+        .set_op_type("If".to_string());
     assert!(
         is_control_flow_op(
             &executor.graph.node(executor.plan[0].node_id).op_type,
@@ -2695,7 +2694,8 @@ fn disqualified_control_flow_node_reports_host_seam_not_device_seam() {
 fn kernel_capture_reason_propagates_into_structured_report() {
     let mut node = Node::new(NodeId(9), "MatMulNBits", vec![], vec![]);
     node.set_domain("com.microsoft");
-    let decline = kernel_capture_decline(node.id(), &node, &CaptureDecliningKernel).expect("decline");
+    let decline =
+        kernel_capture_decline(node.id(), &node, &CaptureDecliningKernel).expect("decline");
     let report = CaptureDeclineReport::one(decline);
 
     assert_eq!(
@@ -2882,7 +2882,10 @@ fn ep_structural_plan_plus_executor_kernel_checks_matches_legacy_declines() {
         })
         .collect::<Vec<_>>();
 
-    executor.graph.node_mut(executor.plan[0].node_id).set_op_type("If".to_string());
+    executor
+        .graph
+        .node_mut(executor.plan[0].node_id)
+        .set_op_type("If".to_string());
     resolved.remove(&executor.plan[0].outputs[0]);
     resolved.remove(&executor.plan[0].inputs[0].expect("present input"));
     resolved.remove(&executor.plan[1].outputs[0]);
@@ -3433,7 +3436,9 @@ fn flatten_derived_growing_symbol_keeps_downstream_consumer_eager() {
         .expect("inference on the flatten-derived graph must succeed");
 
     let growing = compute_capture_growing_symbols(&graph);
-    let flat_dim = graph.try_value(flat).and_then(|v| v.shape().get(1).copied());
+    let flat_dim = graph
+        .try_value(flat)
+        .and_then(|v| v.shape().get(1).copied());
     let Some(Dim::Symbolic(derived)) = flat_dim else {
         panic!("flatten trailing dim must be a derived symbolic dim, got {flat_dim:?}");
     };
@@ -3559,7 +3564,10 @@ fn failsafe_untraceable_minted_symbol_is_eager_but_denylist_admits_it() {
         .infer_graph(&mut graph, &opsets, MergePolicy::Permissive)
         .expect("inference must succeed");
 
-    let unknown = match graph.try_value(added).and_then(|v| v.shape().get(1).copied()) {
+    let unknown = match graph
+        .try_value(added)
+        .and_then(|v| v.shape().get(1).copied())
+    {
         Some(Dim::Symbolic(s)) => s,
         other => panic!("Add output last dim must be an unknown minted symbol, got {other:?}"),
     };
@@ -5103,8 +5111,12 @@ fn shape_kv_growth_concat_as_rank4_axis2(graph: &mut Graph, concat_id: NodeId) {
     let current = node.inputs()[1].expect("KV-growth Concat must have a current operand");
     let present = node.outputs()[0].expect("Concat output must be present");
     graph.value_mut(past).set_shape(static_shape([1, 2, 4, 8]));
-    graph.value_mut(current).set_shape(static_shape([1, 2, 1, 8]));
-    graph.value_mut(present).set_shape(static_shape([1, 2, 4, 8]));
+    graph
+        .value_mut(current)
+        .set_shape(static_shape([1, 2, 1, 8]));
+    graph
+        .value_mut(present)
+        .set_shape(static_shape([1, 2, 4, 8]));
     graph
         .node_mut(concat_id)
         .attributes_mut()
@@ -5149,7 +5161,8 @@ fn rewrite_kv_capacity_appends_rewrites_every_eligible_concat_when_ep_supports_t
     ] {
         let node = graph.node(id);
         assert_eq!(
-            node.domain(), "pkg.nxrt._private",
+            node.domain(),
+            "pkg.nxrt._private",
             "node {id:?} must be re-domained"
         );
         assert_eq!(
@@ -6578,18 +6591,15 @@ fn prepare_reserves_static_nested_qmoe_workspace_and_child_reuses_it() {
 
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 17);
-    graph
-        .set_opset_import(onnx_runtime_ir::RUNTIME_DOMAIN, 1);
+    graph.set_opset_import(onnx_runtime_ir::RUNTIME_DOMAIN, 1);
     let cond = graph.create_named_value("cond", DataType::Bool, static_shape([]));
     graph.add_input(cond);
     let output = graph.create_named_value("output", DataType::Float32, static_shape([4]));
     graph.add_output(output);
     let if_id = NodeId(0);
     graph.insert_node(Node::new(if_id, "If", vec![Some(cond)], vec![output]));
-    graph
-        .set_subgraph(if_id, "then_branch", branch("then"));
-    graph
-        .set_subgraph(if_id, "else_branch", branch("else"));
+    graph.set_subgraph(if_id, "then_branch", branch("then"));
+    graph.set_subgraph(if_id, "else_branch", branch("else"));
 
     let deliveries = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut ep = WeightDeliveryEp::new(false, deliveries);
@@ -6629,8 +6639,7 @@ fn prepare_reserves_static_nested_qmoe_workspace_and_child_reuses_it() {
 #[test]
 fn prepare_reserves_static_index_share_workspace() {
     let mut graph = Graph::new();
-    graph
-        .set_opset_import(onnx_runtime_ir::RUNTIME_DOMAIN, 1);
+    graph.set_opset_import(onnx_runtime_ir::RUNTIME_DOMAIN, 1);
     let q = graph.create_named_value("q", DataType::Float32, static_shape([1, 2, 3, 4]));
     let k = graph.create_named_value("k", DataType::Float32, static_shape([1, 1, 3, 4]));
     let v = graph.create_named_value("v", DataType::Float32, static_shape([1, 1, 3, 4]));
@@ -6706,8 +6715,7 @@ fn prepare_reserves_static_index_share_workspace() {
 #[test]
 fn inference_session_fallback_workspace_grows_retries_and_reuses() {
     let mut graph = Graph::new();
-    graph
-        .set_opset_import(onnx_runtime_ir::RUNTIME_DOMAIN, 1);
+    graph.set_opset_import(onnx_runtime_ir::RUNTIME_DOMAIN, 1);
     let rows = SymbolId(0);
     let shape = vec![Dim::Symbolic(rows)];
     let input = graph.create_named_value("input", DataType::Float32, shape.clone());
@@ -6840,8 +6848,7 @@ fn inference_session_fallback_workspace_grows_retries_and_reuses() {
 #[test]
 fn prepared_session_reprepares_workspace_when_execution_rebuckets() {
     let mut graph = Graph::new();
-    graph
-        .set_opset_import(onnx_runtime_ir::RUNTIME_DOMAIN, 1);
+    graph.set_opset_import(onnx_runtime_ir::RUNTIME_DOMAIN, 1);
     let rows = SymbolId(0);
     let shape = vec![Dim::Symbolic(rows)];
     let input = graph.create_named_value("input", DataType::Float32, shape.clone());

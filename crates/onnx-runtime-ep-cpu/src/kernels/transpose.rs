@@ -521,7 +521,10 @@ fn block_move(
                 .map(|(&i, &s)| i * s)
                 .sum();
             let src_at = src_block * block;
-            copy_to_uninit(&mut dst_chunk[written..written + block], &src[src_at..src_at + block]);
+            copy_to_uninit(
+                &mut dst_chunk[written..written + block],
+                &src[src_at..src_at + block],
+            );
             written += block;
             if written == dst_chunk.len() || !next_index(&out_shape, &mut idx) {
                 break;
@@ -918,7 +921,13 @@ mod tests {
         let mut buffer: Vec<f32> = (0..16).map(|i| i as f32).collect();
         let base = buffer.as_mut_ptr();
         let cpu = DeviceId::cpu();
-        let view = TensorView::new(DevicePtr(base.cast()), DataType::Float32, &shape, &strides, cpu);
+        let view = TensorView::new(
+            DevicePtr(base.cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            cpu,
+        );
         let out = TensorMut::new(
             DevicePtrMut(base.cast()),
             DataType::Float32,

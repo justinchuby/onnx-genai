@@ -139,7 +139,10 @@ impl HostSupportInfo {
                 let node = graph.node(compiled);
                 return Err(EpError::KernelFailed(format!(
                     "GetCapability claim #{index} crosses already compiled runtime node #{} '{}' ({}::{}) and fresh source nodes; split fresh claims at the opaque runtime boundary instead of recompiling its artifact or silently falling back to CPU",
-                    compiled.0, node.name, node.domain(), node.op_type
+                    compiled.0,
+                    node.name,
+                    node.domain(),
+                    node.op_type
                 )));
             }
         }

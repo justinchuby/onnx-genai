@@ -243,7 +243,9 @@ fn inspect_body(
             })
             .collect();
         region.set_inputs(runtime_inputs);
-        region.retain_initializers(|_, weight| matches!(weight, onnx_runtime_ir::WeightRef::Inline(_)));
+        region.retain_initializers(|_, weight| {
+            matches!(weight, onnx_runtime_ir::WeightRef::Inline(_))
+        });
         return compile_region(region, plugin, dimensions);
     }
     let describe = |graph: &Graph, id: ValueId| {

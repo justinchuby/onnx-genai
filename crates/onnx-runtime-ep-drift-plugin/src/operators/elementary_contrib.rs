@@ -122,8 +122,8 @@ impl Spec {
             return None;
         }
         match op {
-            Op::IsAllFinite { .. } if output.dtype() == DataType::Bool && output.shape().is_empty() => {
-            }
+            Op::IsAllFinite { .. }
+                if output.dtype() == DataType::Bool && output.shape().is_empty() => {}
             Op::IsAllFinite { .. } => return None,
             _ if output.dtype() == x.dtype() && compatible(output.shape(), x.shape()) => {}
             _ => return None,

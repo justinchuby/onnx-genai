@@ -210,7 +210,9 @@ fn session(
             .unwrap()
             .outputs()[0]
             .expect("DequantizePacked has its required decoded output");
-        graph.value_mut(decoded).set_name(Some("full_decoded_table_control".into()));
+        graph
+            .value_mut(decoded)
+            .set_name(Some("full_decoded_table_control".into()));
         graph.add_output(decoded);
     }
     InferenceSession::builder()

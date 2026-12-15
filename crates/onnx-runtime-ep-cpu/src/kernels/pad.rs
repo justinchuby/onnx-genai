@@ -314,9 +314,7 @@ impl Kernel for PadKernel {
         }
         let mut out_shape = Vec::with_capacity(rank);
         for d in 0..rank {
-            let dim = i128::from(in_shape[d] as u64)
-                + i128::from(begin[d])
-                + i128::from(end[d]);
+            let dim = i128::from(in_shape[d] as u64) + i128::from(begin[d]) + i128::from(end[d]);
             if dim < 0 {
                 return Err(EpError::KernelFailed(format!(
                     "Pad: WHAT: axis {d} pads {begin:?}/{end:?} crop past extent {}. \
@@ -1058,7 +1056,10 @@ mod tests {
         let alias_pads = Owned::i64(&[4], &[0, 1, 0, 1]);
         let alias_cv = Owned::f32(&[], &[9.0]);
         constant_kernel(None)
-            .execute(&[alias_in, alias_pads.view(), alias_cv.view()], &mut [alias_out])
+            .execute(
+                &[alias_in, alias_pads.view(), alias_cv.view()],
+                &mut [alias_out],
+            )
             .unwrap();
         assert_eq!(buf, [9.0, 1.0, 2.0, 9.0, 9.0, 3.0, 4.0, 9.0]);
 
@@ -1137,7 +1138,10 @@ mod tests {
         let bad_cv = Owned::f32(&[], &[1.0]);
         let mut bad_out = Owned::zeros(DataType::Int32, &[6]);
         let err = constant_kernel(None)
-            .execute(&[wx.view(), sp.view(), bad_cv.view()], &mut [bad_out.view_mut()])
+            .execute(
+                &[wx.view(), sp.view(), bad_cv.view()],
+                &mut [bad_out.view_mut()],
+            )
             .unwrap_err()
             .to_string();
         assert!(err.contains("dtype"), "{err}");
@@ -1154,7 +1158,10 @@ mod tests {
             DeviceId::cpu(),
         );
         constant_kernel(None)
-            .execute(&[ex_in.view(), ex_pads.view(), alias_cv.view()], &mut [strided_out])
+            .execute(
+                &[ex_in.view(), ex_pads.view(), alias_cv.view()],
+                &mut [strided_out],
+            )
             .unwrap();
         assert_eq!([strided_buf[0], strided_buf[2]], [9.0, 9.0]);
     }
