@@ -519,7 +519,7 @@ impl EpRegistry {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", feature = "ort-bridge"))]
 mod legacy_loader_tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;

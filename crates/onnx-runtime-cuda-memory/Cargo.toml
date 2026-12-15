@@ -44,7 +44,6 @@ features = ["std", "driver", "dynamic-loading"]
 
 [dev-dependencies]
 onnx-runtime-memory-governor = { workspace = true }
-onnx-runtime-ep-api = { workspace = true }
 
 [lints]
 workspace = true
