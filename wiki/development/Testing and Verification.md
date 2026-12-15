@@ -11,7 +11,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-18
-updated: 2026-08-19
+updated: 2026-12-15
 ---
 
 # Testing and Verification
@@ -94,8 +94,9 @@ cargo test --locked \
 ```
 
 > [!warning] workspace 不是一套可移植的测试集
-> 不要随意用裸的 `cargo test --workspace` 替换 CI 中显式的包选择。部分成员,
-> 包括 `onnx-genai-ort-sys`,会拉取或构建原生依赖。权威的离线包集合由
+> 不要随意用裸的 `cargo test --workspace` 替换 CI 中显式的包选择。部分成员需要
+> 额外的宿主原生工具链或依赖（例如 `onnx-runtime-ort-sys` 依赖 `libclang` 基于
+> 仓库内头文件生成绑定，部分原生 crate 还会构建 C/C++ 依赖）。权威的离线包集合由
 > `.github/scripts/workspace_test_packages.py` 生成。
 
 裸的 `cargo build` 和 `cargo test` 使用 workspace 的 `default-members`。这仍然
@@ -303,7 +304,7 @@ trace,并通过 [[contracts/Formal Verification with TLA+]] 中描述的独立�
 required 检查全绿;唯一变红的是 advisory 的 `CLI ORT`。当时
 `onnx-genai`、`-capi`、`-cli`、`-engine`、`-ort`、`-server` 这六个 crate 的测试
 不被任何 required 通道执行:`Fast` 的包集合按定义是**整个 workspace 减去**这
-六个(它们会触发 `onnx-genai-ort-sys` 的 ORT 下载),而 `Rust quality` 原有的
+六个(当时会触发 `onnx-genai-ort-sys`——现已重命名为 `onnx-runtime-ort-sys`——的 ORT 下载),而 `Rust quality` 原有的
 三个 `cargo test` 步骤全是 `-p onnx-runtime-ep-cpu`。见 #2015。
 
 上一节那句话在这里的推论是:**一条不能拦住合并的检查,和一条没人及时读的

@@ -8,7 +8,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-17
-updated: 2026-08-19
+updated: 2026-12-15
 ---
 
 # onnx-genai Wiki
@@ -41,6 +41,7 @@ updated: 2026-08-19
 - **CPU EP:** [[execution/CPU Execution Provider]]
 - **CUDA EP:** [[execution/CUDA Execution Provider]]
 - **插件 EP:** [[execution/Plugin Execution Providers]]
+- **动态 CUDA 插件:** [[execution/Dynamic CUDA Plugin Architecture]]
 - **内存:** [[memory/Memory Management for Beginners]]
 - **KV cache 虚拟内存:** [[memory/Virtual Memory for KV Cache]]
 - **MoE 路由倾斜:** [[memory/MoE Router Skew and Always-On Experts]]

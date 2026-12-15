@@ -182,8 +182,7 @@ fn governed_cuda_plugin_denies_then_runs_with_host_funding()
         let mut denied = build(relu_graph(4))?;
         let error = denied
             .run(&[("x", &input)])
-            .err()
-            .expect("zero budget must deny staging");
+            .expect_err("zero budget must deny staging");
         assert!(
             format!("{error:#}").contains("allocator rejected"),
             "{error:#}"
