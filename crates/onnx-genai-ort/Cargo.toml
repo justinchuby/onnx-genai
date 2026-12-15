@@ -85,9 +85,6 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
-[build-dependencies]
-onnx-runtime-cuda-version-guard = { path = "../onnx-runtime-cuda-version-guard", version = "=0.1.0-dev.6" }
-
 [dev-dependencies]
 prost = { workspace = true }
 tempfile = "3"

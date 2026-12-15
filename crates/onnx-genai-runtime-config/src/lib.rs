@@ -37,15 +37,13 @@ impl EpSelection {
     }
 }
 
-/// A single execution-provider plugin fully described inline in the
-/// `ONNX_GENAI_EP` priority list (e.g. `plugin:/path/ep.so|device=GPU`).
+/// A single execution-provider plugin described inline in the `ONNX_GENAI_EP`
+/// priority list (e.g. `plugin:/path/ep.so|device=GPU|opt.k=v`).
 ///
-/// Unlike the bare `plugin` token (which is configured through the scalar
-/// `ONNX_GENAI_EP_LIBRARY`/`_NAME`/`_OPTIONS`/`_DEVICE` variables and can only
-/// appear once), an inline plugin carries its own library, registration name,
+/// Each inline plugin carries its own library, optional registration name,
 /// options, and device class, so several distinct plugins can be composed in
 /// one `ONNX_GENAI_EP` list. Nothing here is provider-specific: the concrete
-/// provider name is still discovered from the plugin at load time.
+/// provider name is discovered from the plugin at load time.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PluginSpec {
     /// Path to the ORT execution-provider plugin shared library.
@@ -68,10 +66,9 @@ pub struct PluginSpec {
 /// provider first, then falls back to later entries for nodes it cannot claim.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ExecutionProviderEntry {
-    /// A built-in provider or the bare `plugin` token (configured through the
-    /// scalar `ONNX_GENAI_EP_*` variables).
+    /// A built-in provider name (`cpu`, `cuda`, `webgpu`, `metal`, `coreml`, `qnn`, ...).
     Builtin(EpSelection),
-    /// A plugin fully described inline in the list.
+    /// A plugin described inline in `ONNX_GENAI_EP` (`plugin:<library>[|attr=val]...`).
     Plugin(PluginSpec),
 }
 
@@ -114,10 +111,10 @@ pub enum IntraOpThreads {
 pub struct RuntimeConfig {
     /// `ONNX_GENAI_EP` (`Vec<ExecutionProviderEntry>`, default: empty): the
     /// ordered execution-provider priority list. Parsed from a comma-separated
-    /// list of tokens (built-ins such as `cuda`/`webgpu`, the bare `plugin`
-    /// token, and/or inline `plugin:<path>|attr=..` plugins). Multiple plugins
-    /// and built-ins can be composed; ORT tries them in order. Empty means no
-    /// override (auto-detect).
+    /// list of built-in names (`cuda`, `webgpu`, `cpu`, ...) and/or inline
+    /// `plugin:<path>[|name=<n>][|device=<class>][|opt.<k>=<v>]...` entries.
+    /// Multiple plugins and built-ins can be composed; ORT tries them in order.
+    /// Empty means no override (auto-detect).
     pub execution_providers: Vec<ExecutionProviderEntry>,
     /// `ONNX_GENAI_CUDA_DEVICE` (`CudaDevice`, default: device 0): selects the CUDA device.
     pub cuda_device: CudaDevice,
@@ -197,27 +194,6 @@ pub struct RuntimeConfig {
     /// empty): generic ORT session config entries, parsed from `key=value,...`
     /// and applied via `AddSessionConfigEntry`.
     pub session_config_entries: Vec<(String, String)>,
-    /// `ONNX_GENAI_EP_LIBRARY` (`PathBuf`, default: unset): points to a generic
-    /// ORT execution-provider plugin shared library (e.g. the
-    /// `onnxruntime-ep-openvino` plugin). Used when `ONNX_GENAI_EP=plugin`.
-    pub ep_library: Option<PathBuf>,
-    /// `ONNX_GENAI_EP_NAME` (`String`, default: unset): optional registration
-    /// name for the plugin library. Only a handle passed to ORT's
-    /// `RegisterExecutionProviderLibrary`; it does NOT need to match the
-    /// provider's internal name. Defaults to one derived from the library file
-    /// name when unset.
-    pub ep_registration_name: Option<String>,
-    /// `ONNX_GENAI_EP_OPTIONS` (`Vec<(String, String)>`, default: empty):
-    /// provider-specific options for the plugin EP, parsed from a
-    /// `key=value,key=value` list and passed straight through to ORT. The keys
-    /// are provider-defined, so nothing here is hardcoded.
-    pub ep_options: Vec<(String, String)>,
-    /// `ONNX_GENAI_EP_DEVICE` (`String`, default: unset): optional hardware
-    /// device class used to narrow a plugin EP that exposes several devices
-    /// (e.g. OpenVINO advertising both GPU and CPU) down to one. Matched against
-    /// ORT's generic `OrtHardwareDeviceType` (`CPU`, `GPU`, `NPU`) — a portable
-    /// class, not a provider-specific device name, so nothing here is hardcoded.
-    pub ep_device: Option<String>,
     /// `ONNX_GENAI_PLUGIN_FUSION_MIN_NET_SCORE` (`i64`, default: 0): minimum
     /// metadata-estimated net benefit required before accepting a plugin EP
     /// subgraph claim. Higher values make plugin fusion more conservative; `0`
@@ -256,17 +232,9 @@ impl RuntimeConfig {
     where
         F: Fn(&str) -> Option<OsString>,
     {
-        let mut execution_providers = env_string(&lookup, "ONNX_GENAI_EP")
+        let execution_providers = env_string(&lookup, "ONNX_GENAI_EP")
             .map(|value| parse_execution_provider_list(&value))
             .unwrap_or_default();
-        let ep_options = env_string(&lookup, "ONNX_GENAI_EP_OPTIONS")
-            .map(|value| parse_key_value_list(&value))
-            .unwrap_or_default();
-        for entry in &mut execution_providers {
-            if let ExecutionProviderEntry::Builtin(selection) = entry {
-                selection.options.extend(ep_options.iter().cloned());
-            }
-        }
         let cuda_device = match env_string(&lookup, "ONNX_GENAI_CUDA_DEVICE") {
             Some(value) => value
                 .trim()
@@ -335,15 +303,6 @@ impl RuntimeConfig {
             session_config_entries: env_string(&lookup, "ONNX_GENAI_ORT_SESSION_OPTIONS")
                 .map(|value| parse_key_value_list(&value))
                 .unwrap_or_default(),
-            ep_library: env_path(&lookup, "ONNX_GENAI_EP_LIBRARY")
-                .filter(|path| !path.as_os_str().is_empty()),
-            ep_registration_name: env_string(&lookup, "ONNX_GENAI_EP_NAME")
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty()),
-            ep_options,
-            ep_device: env_string(&lookup, "ONNX_GENAI_EP_DEVICE")
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty()),
             plugin_fusion_min_net_score: env_i64(
                 &lookup,
                 "ONNX_GENAI_PLUGIN_FUSION_MIN_NET_SCORE",
@@ -649,10 +608,8 @@ fn parse_execution_provider(value: &str) -> EpSelection {
 /// Parse the `ONNX_GENAI_EP` value into an ordered execution-provider priority
 /// list.
 ///
-/// Tokens are comma-separated and tried in order. Each token is one of:
-/// * a built-in provider name (`cpu`, `webgpu`, `cuda`, `metal`, `coreml`),
-/// * the bare `plugin` token (configured through the scalar `ONNX_GENAI_EP_*`
-///   variables — kept for backward compatibility, may appear once), or
+/// Tokens are comma-separated and tried in order. Each token is either:
+/// * a built-in provider name (`cpu`, `webgpu`, `cuda`, `metal`, `coreml`, `qnn`), or
 /// * an inline plugin `plugin:<library>[|name=<n>][|device=<class>][|opt.<k>=<v>]...`.
 ///
 /// Empty tokens are skipped; if the whole value has no usable token (e.g. an
@@ -945,57 +902,6 @@ mod tests {
                 }),
             ]
         );
-    }
-
-    #[test]
-    fn plugin_ep_library_name_and_options_parse() {
-        let actual = config(&[
-            ("ONNX_GENAI_EP", "plugin"),
-            ("ONNX_GENAI_EP_LIBRARY", "/opt/onnxruntime_ep_openvino.so"),
-            ("ONNX_GENAI_EP_NAME", " openvino_ep "),
-            (
-                "ONNX_GENAI_EP_OPTIONS",
-                "device_type=CPU, num_streams=2 ,=skipme, valid=",
-            ),
-            ("ONNX_GENAI_EP_DEVICE", " GPU "),
-        ]);
-        assert_eq!(actual.execution_providers.len(), 1);
-        let ExecutionProviderEntry::Builtin(selection) = &actual.execution_providers[0] else {
-            panic!("expected built-in plugin selection");
-        };
-        assert_eq!(selection.name, "plugin");
-        assert_eq!(
-            selection.options.get("device_type").map(String::as_str),
-            Some("CPU")
-        );
-        assert_eq!(
-            actual.ep_library,
-            Some(PathBuf::from("/opt/onnxruntime_ep_openvino.so"))
-        );
-        assert_eq!(actual.ep_registration_name.as_deref(), Some("openvino_ep"));
-        assert_eq!(actual.ep_device.as_deref(), Some("GPU"));
-        assert_eq!(
-            actual.ep_options,
-            vec![
-                ("device_type".to_owned(), "CPU".to_owned()),
-                ("num_streams".to_owned(), "2".to_owned()),
-                ("valid".to_owned(), String::new()),
-            ]
-        );
-    }
-
-    #[test]
-    fn plugin_ep_library_and_name_reject_empty() {
-        let actual = config(&[
-            ("ONNX_GENAI_EP", "plugin"),
-            ("ONNX_GENAI_EP_LIBRARY", ""),
-            ("ONNX_GENAI_EP_NAME", "   "),
-        ]);
-        assert_eq!(actual.ep_library, None);
-        assert_eq!(actual.ep_registration_name, None);
-        assert!(actual.ep_options.is_empty());
-        assert_eq!(actual.ep_device, None);
-        assert_eq!(actual.plugin_fusion_min_net_score, 0);
     }
 
     #[test]

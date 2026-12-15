@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 pub use onnx_genai_runtime_config::CudaAttentionMode;
 #[cfg(test)]
-use onnx_genai_runtime_config::{EpSelection, ExecutionProviderEntry};
+use onnx_genai_runtime_config::EpSelection;
 
 use crate::thread_affinity::{OwnerThread, ThreadAccess, ThreadAffinity};
 use crate::{Allocator, DataType, Environment, IoBinding, MemoryInfo, OrtError, Result, Value};
