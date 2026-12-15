@@ -2063,9 +2063,15 @@ mod softmax_first {
                         .unwrap_or_else(|e| panic!("upload CUDA input {name}: {e}"));
                     bindings.push(binding);
                 }
+                let output_name = cuda
+                    .graph()
+                    .value(cuda.graph().outputs[0])
+                    .name
+                    .clone()
+                    .expect("softmax-first MoE fixture output must be named");
                 bindings.push(
                     cuda.allocate_device_output_binding(
-                        OUTPUT,
+                        output_name,
                         D::Float32,
                         vec![t, 16],
                         vec![t, 16],
