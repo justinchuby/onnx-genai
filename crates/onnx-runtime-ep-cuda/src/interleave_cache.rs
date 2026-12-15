@@ -1370,7 +1370,11 @@ mod tests {
     // content for Miri to check -- it only makes the Miri run take minutes.
     #[cfg_attr(miri, ignore)]
     fn the_pager_constructors_mark_the_runtime_as_paging() {
-        let source = include_str!("weight_paging.rs");
+        let source = concat!(
+            include_str!("weight_paging/page.rs"),
+            "\n",
+            include_str!("weight_paging/mod.rs"),
+        );
         let code: String = source
             .lines()
             .map(|line| match line.find("//") {
