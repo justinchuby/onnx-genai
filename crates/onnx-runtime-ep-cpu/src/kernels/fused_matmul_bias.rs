@@ -592,7 +592,7 @@ mod route_tests {
             vec![Some(av), Some(bv), Some(cv)],
             vec![yv],
         );
-        node.domain = "com.microsoft".to_string();
+        node.set_domain("com.microsoft");
         graph.insert_node(node);
         graph.add_output(yv);
         for (value, dims) in [(bv, vec![k, n]), (cv, vec![n])] {
