@@ -19,6 +19,11 @@ use super::NativeDecodeSession;
 
 const KV_CODEC_MAGIC: &[u8; 4] = b"NKV1";
 const REC_CODEC_MAGIC: &[u8; 4] = b"NRC1";
+const MAX_CODEC_TENSORS: usize = 8_192;
+const MAX_CODEC_RANK: usize = 16;
+const MAX_CODEC_NAME_BYTES: usize = 4_096;
+/// Minimum serialized bytes per tensor entry: name_len(4) + dtype(1) + rank(1) + trimmed(8) + payload_len(8) = 22.
+const MIN_TENSOR_ENTRY_BYTES: usize = 22;
 
 struct Cursor<'a> {
     bytes: &'a [u8],
@@ -59,7 +64,12 @@ impl<'a> Cursor<'a> {
     }
 
     fn read_string(&mut self) -> anyhow::Result<String> {
-        let len = self.read_u32()? as usize;
+        let len =
+            usize::try_from(self.read_u32()?).context("tensor name length overflows usize")?;
+        anyhow::ensure!(
+            len <= MAX_CODEC_NAME_BYTES,
+            "tiered prefix tensor name length {len} exceeds ceiling {MAX_CODEC_NAME_BYTES}"
+        );
         let raw = self.read_exact(len)?;
         std::str::from_utf8(raw)
             .map(ToOwned::to_owned)
@@ -147,7 +157,18 @@ fn read_tensor_entries<'a>(
         magic == expected_magic,
         "tiered prefix codec magic mismatch"
     );
-    let count = cur.read_u32()? as usize;
+    let count =
+        usize::try_from(cur.read_u32()?).context("tiered prefix tensor count overflows usize")?;
+    anyhow::ensure!(
+        count <= MAX_CODEC_TENSORS,
+        "tiered prefix tensor count {count} exceeds ceiling {MAX_CODEC_TENSORS}"
+    );
+    let max_plausible = bytes.len() / MIN_TENSOR_ENTRY_BYTES;
+    anyhow::ensure!(
+        count <= max_plausible,
+        "tiered prefix tensor count {count} impossible for {}-byte payload",
+        bytes.len()
+    );
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
         let name = cur.read_string()?;
@@ -156,6 +177,10 @@ fn read_tensor_entries<'a>(
             .filter(|d| d.bit_size() > 0)
             .with_context(|| format!("invalid dtype {raw_dtype} for '{name}'"))?;
         let rank = cur.read_u8()? as usize;
+        anyhow::ensure!(
+            rank <= MAX_CODEC_RANK,
+            "tiered prefix tensor '{name}' rank {rank} exceeds ceiling {MAX_CODEC_RANK}"
+        );
         let mut full_shape = Vec::with_capacity(rank);
         for _ in 0..rank {
             full_shape.push(usize::try_from(cur.read_u64()?)?);
@@ -636,5 +661,37 @@ impl NativeDecodeSession {
         self.kv_dirty_rows = usize::MAX;
         self.last_conditioning = None;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_crafted_huge_tensor_count_and_name_len_without_oom() {
+        let mut crafted = Vec::new();
+        crafted.extend_from_slice(KV_CODEC_MAGIC);
+        crafted.extend_from_slice(&u32::MAX.to_le_bytes());
+        let err = read_tensor_entries(&crafted, KV_CODEC_MAGIC)
+            .err()
+            .expect("crafted u32::MAX count must be rejected before allocation");
+        assert!(
+            err.to_string().contains("exceeds ceiling"),
+            "unexpected error: {err:#}"
+        );
+
+        let mut huge_name = Vec::new();
+        huge_name.extend_from_slice(KV_CODEC_MAGIC);
+        huge_name.extend_from_slice(&1u32.to_le_bytes());
+        huge_name.extend_from_slice(&u32::MAX.to_le_bytes());
+        huge_name.resize(64, 0u8);
+        let err = read_tensor_entries(&huge_name, KV_CODEC_MAGIC)
+            .err()
+            .expect("crafted u32::MAX tensor name length must be rejected");
+        assert!(
+            err.to_string().contains("exceeds ceiling"),
+            "unexpected error: {err:#}"
+        );
     }
 }

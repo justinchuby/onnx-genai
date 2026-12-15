@@ -19,7 +19,7 @@
 //!   (promoting SSD hits back into RAM).
 
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,19 +28,23 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::UNIX_EPOCH;
 
+use cap_std::fs::{Dir, DirBuilder, OpenOptions};
 use sha2::{Digest, Sha256};
 
 /// Default block width in tokens for SHA-256 prefix block chaining.
 pub const DEFAULT_PREFIX_BLOCK_TOKENS: usize = 256;
 
-const BLOCK_MAGIC: &[u8; 8] = b"NXKVBLK2";
-const SIDECAR_MAGIC: &[u8; 8] = b"NXRECS01";
+/// Version 3 primary `.nxkv` magic: SHA-256 authenticates
+/// `magic || block_hash || token_len || payload_len || paired_sidecar_sha256 || payload`,
+/// preventing file swapping across hashes, header tampering, and bit-rot.
+const BLOCK_MAGIC: &[u8; 8] = b"NXKVBLK3";
+/// Version 2 sidecar `.nxrec` magic: SHA-256 authenticates
+/// `magic || block_hash || token_len || payload_len || payload`.
+const SIDECAR_MAGIC: &[u8; 8] = b"NXRECS02";
 /// Primary `.nxkv` header: magic(8) + token_len(8) + payload_len(8) +
-/// payload_sha256(32) + paired_sidecar_sha256(32) = 88 bytes.
-/// Embedding `paired_sidecar_sha256` cryptographically binds each `.nxkv` file
-/// to the exact generation of its paired `.nxrec` sidecar.
+/// frame_sha256(32) + paired_sidecar_sha256(32) = 88 bytes.
 const KV_HEADER_LEN: usize = 8 + 8 + 8 + 32 + 32;
-/// Sidecar `.nxrec` header: magic(8) + token_len(8) + payload_len(8) + sha256(32) = 56 bytes.
+/// Sidecar `.nxrec` header: magic(8) + token_len(8) + payload_len(8) + frame_sha256(32) = 56 bytes.
 const SIDECAR_HEADER_LEN: usize = 8 + 8 + 8 + 32;
 const MAX_SINGLE_FRAME_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB hard read cap
 const ORPHAN_SIDECAR_GRACE_SECS: u64 = 60;
@@ -207,8 +211,10 @@ struct RamEntry {
 
 #[derive(Clone, Debug)]
 struct SsdEntry {
-    kv_path: PathBuf,
-    sidecar_path: Option<PathBuf>,
+    /// Relative path confined inside `TieredPrefixStore::ssd_root` (e.g. `ab/<hash>.nxkv`).
+    kv_rel: PathBuf,
+    /// Optional relative path confined inside `ssd_root` (e.g. `_recurrent_sidecars/<sig>/<hash>.nxrec`).
+    sidecar_rel: Option<PathBuf>,
     bytes: u64,
     last_access: u64,
 }
@@ -268,8 +274,8 @@ impl StoreState {
             if let Some(evicted) = self.ssd.remove(&victim) {
                 self.ssd_bytes = self.ssd_bytes.saturating_sub(evicted.bytes);
                 self.stats.ssd_evictions += 1;
-                to_remove.push(evicted.kv_path);
-                if let Some(sc) = evicted.sidecar_path {
+                to_remove.push(evicted.kv_rel);
+                if let Some(sc) = evicted.sidecar_rel {
                     to_remove.push(sc);
                 }
             }
@@ -284,8 +290,8 @@ enum WriterMessage {
         block: Arc<TieredPrefixBlock>,
     },
     Prefetch {
-        kv_path: PathBuf,
-        sidecar_path: Option<PathBuf>,
+        kv_rel: PathBuf,
+        sidecar_rel: Option<PathBuf>,
     },
     Flush(mpsc::Sender<()>),
 }
@@ -293,15 +299,130 @@ enum WriterMessage {
 /// Thread-safe two-tier RAM + SSD content-addressed prefix block store.
 pub struct TieredPrefixStore {
     config: TieredPrefixConfig,
+    /// Capability-confined root directory handle; every SSD read, write, scan,
+    /// prefetch, and unlink operates on relative paths inside this handle so
+    /// symlinks or path traversal can never escape `cache_dir`.
+    ssd_root: Option<Arc<Dir>>,
     state: Arc<Mutex<StoreState>>,
     writer_tx: Option<SyncSender<WriterMessage>>,
     writer_handle: Option<JoinHandle<()>>,
 }
 
+/// Open or create the cache root directory atomically without following a
+/// symlinked root (`O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK` on Unix), enforce
+/// owner-only directory creation (`0o700`), and verify on the opened handle
+/// that the directory is owned by the current effective user and is not
+/// group- or world-writable so untrusted local users cannot poison cached KV.
+fn open_confined_cache_root(dir: &Path) -> std::io::Result<Arc<Dir>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+
+        let open_dir_fd = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(dir)
+        };
+        let file = match open_dir_fd() {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = fs::DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                builder.create(dir)?;
+                open_dir_fd()?
+            }
+            Err(err)
+                if err.raw_os_error() == Some(libc::ELOOP)
+                    || (err.raw_os_error() == Some(libc::ENOTDIR)
+                        && fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink())) =>
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to open symlinked KV cache root '{}'; use a real local directory",
+                        dir.display()
+                    ),
+                ));
+            }
+            Err(err) => return Err(err),
+        };
+        let meta = file.metadata()?;
+        if !meta.file_type().is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("KV cache root '{}' is not a directory", dir.display()),
+            ));
+        }
+        // SAFETY: `geteuid()` is a thread-safe POSIX syscall with no pointer args.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to open KV cache root '{}' owned by uid {} (expected current uid {}); \
+                     use a private directory owned by this service user",
+                    dir.display(),
+                    meta.uid(),
+                    euid
+                ),
+            ));
+        }
+        let mode = meta.mode() & 0o777;
+        if mode & 0o022 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to open group/world-writable KV cache root '{}' (mode {:04o}); \
+                     run `chmod 0700 {}` so other local users cannot poison cached KV checkpoints",
+                    dir.display(),
+                    mode,
+                    dir.display()
+                ),
+            ));
+        }
+        let root = Dir::from_std_file(file);
+        Ok(Arc::new(root))
+    }
+
+    #[cfg(not(unix))]
+    {
+        match fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing to open symlinked KV cache root '{}'; use a real local directory",
+                            dir.display()
+                        ),
+                    ));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "KV cache root '{}' exists but is not a directory",
+                            dir.display()
+                        ),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(dir)?;
+            }
+            Err(err) => return Err(err),
+        }
+        let root = Dir::open_ambient_dir(dir, cap_std::ambient_authority())?;
+        Ok(Arc::new(root))
+    }
+}
+
 impl TieredPrefixStore {
     /// Open or initialize a two-tier prefix store. When `cache_dir` is set and
-    /// `ssd_max_bytes > 0`, scans existing `.nxkv` / `_recurrent_sidecars` files
-    /// so warm prefixes survive process restarts.
+    /// `ssd_max_bytes > 0`, opens a capability-confined directory handle and
+    /// scans existing `.nxkv` / `_recurrent_sidecars` files so warm prefixes
+    /// survive process restarts.
     pub fn open(config: TieredPrefixConfig) -> std::io::Result<Self> {
         let block_tokens = config.block_tokens.max(1);
         let config = TieredPrefixConfig {
@@ -320,31 +441,34 @@ impl TieredPrefixStore {
         };
 
         let ssd_enabled = config.cache_dir.is_some() && config.ssd_max_bytes > 0;
-        if let Some(dir) = config.cache_dir.as_ref().filter(|_| ssd_enabled) {
-            fs::create_dir_all(dir)?;
-            scan_existing_ssd_dir(dir, &mut initial);
+        let ssd_root = if let Some(dir) = config.cache_dir.as_ref().filter(|_| ssd_enabled) {
+            let root = open_confined_cache_root(dir)?;
+            scan_existing_ssd_dir(&root, &mut initial);
             let removed = initial.evict_ssd_to_budget(config.ssd_max_bytes);
-            for path in removed {
-                let _ = fs::remove_file(path);
+            for rel in removed {
+                let _ = root.remove_file(&rel);
             }
-        }
+            Some(root)
+        } else {
+            None
+        };
 
         let state = Arc::new(Mutex::new(initial));
-        let (writer_tx, writer_handle) =
-            if let Some(dir) = config.cache_dir.clone().filter(|_| ssd_enabled) {
-                let (tx, rx) = mpsc::sync_channel::<WriterMessage>(WRITER_QUEUE_CAPACITY);
-                let state_bg = Arc::clone(&state);
-                let ssd_limit = config.ssd_max_bytes;
-                let handle = std::thread::Builder::new()
-                    .name("nxrt-kv-ssd-writer".to_owned())
-                    .spawn(move || writer_loop(dir, ssd_limit, state_bg, rx))?;
-                (Some(tx), Some(handle))
-            } else {
-                (None, None)
-            };
+        let (writer_tx, writer_handle) = if let Some(root) = ssd_root.as_ref().map(Arc::clone) {
+            let (tx, rx) = mpsc::sync_channel::<WriterMessage>(WRITER_QUEUE_CAPACITY);
+            let state_bg = Arc::clone(&state);
+            let ssd_limit = config.ssd_max_bytes;
+            let handle = std::thread::Builder::new()
+                .name("nxrt-kv-ssd-writer".to_owned())
+                .spawn(move || writer_loop(root, ssd_limit, state_bg, rx))?;
+            (Some(tx), Some(handle))
+        } else {
+            (None, None)
+        };
 
         Ok(Self {
             config,
+            ssd_root,
             state,
             writer_tx,
             writer_handle,
@@ -465,38 +589,38 @@ impl TieredPrefixStore {
         };
 
         let entry = ssd_candidate?;
-        let sidecar_path = match require_sidecar_sig {
+        let root = self.ssd_root.as_ref()?;
+        let sidecar_rel = match require_sidecar_sig {
             Some(sig) => {
-                let expected = self
-                    .config
-                    .cache_dir
-                    .as_ref()
-                    .map(|dir| sidecar_file_path(dir, sig, hash));
-                match expected {
-                    Some(p) if p.is_file() => Some(p),
-                    _ => {
-                        // Evict the SSD index entry only when its own paired
-                        // sidecar is gone (incomplete/corrupt entry), NOT when
-                        // a caller queries with a different sidecar signature.
-                        let own_sidecar_missing =
-                            entry.sidecar_path.as_ref().is_some_and(|p| !p.is_file());
-                        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.stats.misses += 1;
-                        if own_sidecar_missing && let Some(removed) = guard.ssd.remove(&hash) {
-                            guard.ssd_bytes = guard.ssd_bytes.saturating_sub(removed.bytes);
-                            let _ = fs::remove_file(&removed.kv_path);
-                        }
-                        return None;
+                let expected = sidecar_rel_path(sig, hash);
+                if is_regular_file_confined(root, &expected) {
+                    Some(expected)
+                } else {
+                    // Evict the SSD index entry only when its own paired
+                    // sidecar is gone (incomplete/corrupt entry), NOT when
+                    // a caller queries with a different sidecar signature.
+                    let own_sidecar_missing = entry
+                        .sidecar_rel
+                        .as_ref()
+                        .is_some_and(|p| !is_regular_file_confined(root, p));
+                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.stats.misses += 1;
+                    if own_sidecar_missing && let Some(removed) = guard.ssd.remove(&hash) {
+                        guard.ssd_bytes = guard.ssd_bytes.saturating_sub(removed.bytes);
+                        let _ = root.remove_file(&removed.kv_rel);
                     }
+                    return None;
                 }
             }
-            None => entry.sidecar_path.clone(),
+            None => entry.sidecar_rel.clone(),
         };
 
         let max_read = self.config.ssd_max_bytes.min(MAX_SINGLE_FRAME_BYTES);
         match read_ssd_block(
-            &entry.kv_path,
-            sidecar_path.as_deref(),
+            root,
+            hash,
+            &entry.kv_rel,
+            sidecar_rel.as_deref(),
             require_sidecar_sig,
             max_read,
         ) {
@@ -511,16 +635,16 @@ impl TieredPrefixStore {
                 tracing::warn!(
                     hash = %hash.to_hex(),
                     error = %err,
-                    "rejecting corrupt or incomplete SSD prefix block"
+                    "rejecting corrupt, symlinked, or incomplete SSD prefix block"
                 );
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 guard.stats.corrupt_rejections += 1;
                 guard.stats.misses += 1;
                 if let Some(removed) = guard.ssd.remove(&hash) {
                     guard.ssd_bytes = guard.ssd_bytes.saturating_sub(removed.bytes);
-                    let _ = fs::remove_file(&removed.kv_path);
-                    if let Some(sc) = removed.sidecar_path {
-                        let _ = fs::remove_file(sc);
+                    let _ = root.remove_file(&removed.kv_rel);
+                    if let Some(sc) = removed.sidecar_rel {
+                        let _ = root.remove_file(&sc);
                     }
                 }
                 None
@@ -563,12 +687,12 @@ impl TieredPrefixStore {
             guard
                 .ssd
                 .get(&hash)
-                .map(|e| (e.kv_path.clone(), e.sidecar_path.clone()))
+                .map(|e| (e.kv_rel.clone(), e.sidecar_rel.clone()))
         };
-        if let Some((kv_path, sidecar_path)) = candidate {
+        if let Some((kv_rel, sidecar_rel)) = candidate {
             let _ = tx.try_send(WriterMessage::Prefetch {
-                kv_path,
-                sidecar_path,
+                kv_rel,
+                sidecar_rel,
             });
         }
     }
@@ -594,9 +718,13 @@ impl Drop for TieredPrefixStore {
     }
 }
 
+fn kv_rel_path(hash: PrefixBlockHash) -> PathBuf {
+    PathBuf::from(hash.shard_prefix()).join(format!("{}.nxkv", hash.to_hex()))
+}
+
+#[cfg(test)]
 fn kv_file_path(dir: &Path, hash: PrefixBlockHash) -> PathBuf {
-    dir.join(hash.shard_prefix())
-        .join(format!("{}.nxkv", hash.to_hex()))
+    dir.join(kv_rel_path(hash))
 }
 
 fn sanitize_sig(sig: &str) -> String {
@@ -612,41 +740,135 @@ fn sanitize_sig(sig: &str) -> String {
     }
 }
 
-fn sidecar_file_path(dir: &Path, sig: &str, hash: PrefixBlockHash) -> PathBuf {
-    dir.join("_recurrent_sidecars")
+fn sidecar_rel_path(sig: &str, hash: PrefixBlockHash) -> PathBuf {
+    PathBuf::from("_recurrent_sidecars")
         .join(sanitize_sig(sig))
         .join(format!("{}.nxrec", hash.to_hex()))
 }
 
+#[cfg(test)]
+fn sidecar_file_path(dir: &Path, sig: &str, hash: PrefixBlockHash) -> PathBuf {
+    dir.join(sidecar_rel_path(sig, hash))
+}
+
+fn is_regular_file_confined(root: &Dir, rel_path: &Path) -> bool {
+    root.symlink_metadata(rel_path)
+        .is_ok_and(|meta| meta.file_type().is_file() && !meta.file_type().is_symlink())
+}
+
+fn create_confined_dir_all(root: &Dir, rel_dir: &Path) -> std::io::Result<()> {
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    root.create_dir_with(rel_dir, &builder)
+}
+
+/// Open an existing regular file confined inside `root` without following
+/// symlinks and without blocking on FIFOs/devices (`O_NOFOLLOW | O_NONBLOCK`
+/// on Unix), then verify on the opened fd that it is a regular file.
+fn open_regular_file_confined(
+    root: &Dir,
+    rel_path: &Path,
+) -> std::io::Result<(cap_std::fs::File, cap_std::fs::Metadata)> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = root.open_with(rel_path, &options)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "refusing to read non-regular file in KV cache directory",
+        ));
+    }
+    Ok((file, meta))
+}
+
+/// Compute the authenticated SHA-256 digest binding the file's magic, expected
+/// block hash, token_len, payload_len, optional paired sidecar commitment, and
+/// payload bytes into one tamper-evident commitment.
+fn compute_frame_digest(
+    magic: &[u8; 8],
+    hash: PrefixBlockHash,
+    token_len: u64,
+    payload_len: u64,
+    paired_sidecar_digest: Option<&[u8; 32]>,
+    payload: &[u8],
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(magic);
+    hasher.update(hash.0);
+    hasher.update(token_len.to_le_bytes());
+    hasher.update(payload_len.to_le_bytes());
+    if let Some(sc_digest) = paired_sidecar_digest {
+        hasher.update(sc_digest);
+    }
+    hasher.update(payload);
+    hasher.finalize().into()
+}
+
 fn write_framed_atomic(
-    path: &Path,
+    root: &Dir,
+    rel_path: &Path,
+    hash: PrefixBlockHash,
     magic: &[u8; 8],
     token_len: usize,
     payload: &[u8],
     paired_sidecar_digest: Option<&[u8; 32]>,
 ) -> std::io::Result<(u64, [u8; 32])> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+    if let Some(parent) = rel_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        create_confined_dir_all(root, parent)?;
     }
     let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
         "{}.tmp.{}.{}",
-        path.file_name().and_then(|s| s.to_str()).unwrap_or("block"),
+        rel_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("block"),
         std::process::id(),
         seq
     );
-    let tmp_path = path.with_file_name(tmp_name);
-    let digest: [u8; 32] = Sha256::digest(payload).into();
+    let tmp_rel = rel_path.with_file_name(tmp_name);
+    let token_len_u64 = token_len as u64;
+    let payload_len_u64 = payload.len() as u64;
+    let digest = compute_frame_digest(
+        magic,
+        hash,
+        token_len_u64,
+        payload_len_u64,
+        paired_sidecar_digest,
+        payload,
+    );
     let header_len = if paired_sidecar_digest.is_some() {
         KV_HEADER_LEN
     } else {
         SIDECAR_HEADER_LEN
     };
     let result = (|| -> std::io::Result<(u64, [u8; 32])> {
-        let mut file = File::create(&tmp_path)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+        }
+        let mut file = root.open_with(&tmp_rel, &options)?;
         file.write_all(magic)?;
-        file.write_all(&(token_len as u64).to_le_bytes())?;
-        file.write_all(&(payload.len() as u64).to_le_bytes())?;
+        file.write_all(&token_len_u64.to_le_bytes())?;
+        file.write_all(&payload_len_u64.to_le_bytes())?;
         file.write_all(&digest)?;
         if let Some(sc_digest) = paired_sidecar_digest {
             file.write_all(sc_digest)?;
@@ -654,11 +876,11 @@ fn write_framed_atomic(
         file.write_all(payload)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&tmp_path, path)?;
+        root.rename(&tmp_rel, root, rel_path)?;
         Ok(((header_len + payload.len()) as u64, digest))
     })();
     if result.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = root.remove_file(&tmp_rel);
     }
     result
 }
@@ -671,13 +893,15 @@ struct DecodedFrame {
 }
 
 fn read_framed_bounded(
-    path: &Path,
+    root: &Dir,
+    rel_path: &Path,
+    expected_hash: PrefixBlockHash,
     expected_magic: &[u8; 8],
     has_paired_digest: bool,
     max_payload_bytes: u64,
 ) -> std::io::Result<DecodedFrame> {
-    let mut file = File::open(path)?;
-    let file_len = file.metadata()?.len();
+    let (mut file, meta) = open_regular_file_confined(root, rel_path)?;
+    let file_len = meta.len();
     let header_len = if has_paired_digest {
         KV_HEADER_LEN
     } else {
@@ -697,10 +921,10 @@ fn read_framed_bounded(
             "invalid prefix block magic header",
         ));
     }
-    let token_len = usize::try_from(u64::from_le_bytes(header[8..16].try_into().unwrap()))
-        .map_err(|_| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "token_len overflows usize")
-        })?;
+    let token_len_u64 = u64::from_le_bytes(header[8..16].try_into().unwrap());
+    let token_len = usize::try_from(token_len_u64).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "token_len overflows usize")
+    })?;
     let payload_len_u64 = u64::from_le_bytes(header[16..24].try_into().unwrap());
     let expected_file_len = (header_len as u64)
         .checked_add(payload_len_u64)
@@ -732,7 +956,22 @@ fn read_framed_bounded(
     })?;
     payload.resize(payload_len, 0u8);
     file.read_exact(&mut payload)?;
-    let actual_digest: [u8; 32] = Sha256::digest(&payload).into();
+    // Reject concurrent growth / trailing bytes beyond the declared frame.
+    let mut extra = [0u8; 1];
+    if file.read(&mut extra)? != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unexpected trailing bytes in prefix block file",
+        ));
+    }
+    let actual_digest = compute_frame_digest(
+        expected_magic,
+        expected_hash,
+        token_len_u64,
+        payload_len_u64,
+        paired_digest.as_ref(),
+        &payload,
+    );
     if actual_digest != expected_digest {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -748,19 +987,35 @@ fn read_framed_bounded(
 }
 
 fn read_ssd_block(
-    kv_path: &Path,
-    sidecar_path: Option<&Path>,
+    root: &Dir,
+    expected_hash: PrefixBlockHash,
+    kv_rel: &Path,
+    sidecar_rel: Option<&Path>,
     sidecar_sig: Option<&str>,
     max_payload_bytes: u64,
 ) -> std::io::Result<TieredPrefixBlock> {
-    let kv_frame = read_framed_bounded(kv_path, BLOCK_MAGIC, true, max_payload_bytes)?;
+    let kv_frame = read_framed_bounded(
+        root,
+        kv_rel,
+        expected_hash,
+        BLOCK_MAGIC,
+        true,
+        max_payload_bytes,
+    )?;
     let token_len = kv_frame.token_len;
     let kv_bytes = kv_frame.payload;
     let expected_sc_digest = kv_frame.paired_digest.unwrap_or([0u8; 32]);
     let has_expected_sc = expected_sc_digest != [0u8; 32];
-    let recurrent_sidecar = match (sidecar_path, has_expected_sc) {
-        (Some(sc_path), true) => {
-            let sc_frame = read_framed_bounded(sc_path, SIDECAR_MAGIC, false, max_payload_bytes)?;
+    let recurrent_sidecar = match (sidecar_rel, has_expected_sc) {
+        (Some(sc_rel), true) => {
+            let sc_frame = read_framed_bounded(
+                root,
+                sc_rel,
+                expected_hash,
+                SIDECAR_MAGIC,
+                false,
+                max_payload_bytes,
+            )?;
             if sc_frame.token_len != token_len {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -801,43 +1056,54 @@ fn read_ssd_block(
 }
 
 fn writer_loop(
-    dir: PathBuf,
+    root: Arc<Dir>,
     ssd_limit: u64,
     state: Arc<Mutex<StoreState>>,
     rx: mpsc::Receiver<WriterMessage>,
 ) {
+    let max_prefetch_bytes = ssd_limit.min(MAX_SINGLE_FRAME_BYTES);
     while let Ok(msg) = rx.recv() {
         match msg {
             WriterMessage::Write { hash, block } => {
-                let kv_path = kv_file_path(&dir, hash);
+                let kv_rel = kv_rel_path(hash);
                 let sidecar_res = if let Some(sc) = &block.recurrent_sidecar {
-                    let sc_path = sidecar_file_path(&dir, &block.sidecar_sig, hash);
-                    write_framed_atomic(&sc_path, SIDECAR_MAGIC, block.token_len, sc, None)
-                        .map(|(n, digest)| (Some(sc_path), n, digest))
+                    let sc_rel = sidecar_rel_path(&block.sidecar_sig, hash);
+                    write_framed_atomic(
+                        &root,
+                        &sc_rel,
+                        hash,
+                        SIDECAR_MAGIC,
+                        block.token_len,
+                        sc,
+                        None,
+                    )
+                    .map(|(n, digest)| (Some(sc_rel), n, digest))
                 } else {
                     Ok((None, 0u64, [0u8; 32]))
                 };
                 // Publish sidecar first, then commit its exact SHA-256 inside
                 // the primary `.nxkv` header so both halves belong to one
                 // cryptographically verified generation.
-                let write_res = sidecar_res.and_then(|(sc_path, sc_bytes, sc_digest)| {
+                let write_res = sidecar_res.and_then(|(sc_rel, sc_bytes, sc_digest)| {
                     write_framed_atomic(
-                        &kv_path,
+                        &root,
+                        &kv_rel,
+                        hash,
                         BLOCK_MAGIC,
                         block.token_len,
                         &block.kv_bytes,
                         Some(&sc_digest),
                     )
-                    .map(|(kv_bytes, _)| (sc_path, kv_bytes.saturating_add(sc_bytes)))
+                    .map(|(kv_bytes, _)| (sc_rel, kv_bytes.saturating_add(sc_bytes)))
                 });
-                let evicted_paths = {
+                let evicted_rels = {
                     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(pending) = guard.pending.remove(&hash) {
                         guard.pending_bytes =
                             guard.pending_bytes.saturating_sub(pending.total_bytes());
                     }
                     match write_res {
-                        Ok((sidecar_path, disk_bytes)) => {
+                        Ok((sidecar_rel, disk_bytes)) => {
                             if let Some(prev) = guard.ssd.remove(&hash) {
                                 guard.ssd_bytes = guard.ssd_bytes.saturating_sub(prev.bytes);
                             }
@@ -845,8 +1111,8 @@ fn writer_loop(
                             guard.ssd.insert(
                                 hash,
                                 SsdEntry {
-                                    kv_path,
-                                    sidecar_path,
+                                    kv_rel,
+                                    sidecar_rel,
                                     bytes: disk_bytes,
                                     last_access: stamp,
                                 },
@@ -866,19 +1132,21 @@ fn writer_loop(
                         }
                     }
                 };
-                for path in evicted_paths {
-                    let _ = fs::remove_file(path);
+                for rel in evicted_rels {
+                    let _ = root.remove_file(&rel);
                 }
             }
             WriterMessage::Prefetch {
-                kv_path,
-                sidecar_path,
+                kv_rel,
+                sidecar_rel,
             } => {
-                // Sequential read into a small scratch buffer warms OS page cache.
+                // Bounded sequential read through a no-follow regular-file fd
+                // warms the OS page cache without risking FIFO hangs or OOM.
                 let mut buf = [0u8; 64 * 1024];
-                for path in std::iter::once(kv_path).chain(sidecar_path) {
-                    if let Ok(mut file) = File::open(&path) {
-                        while let Ok(n) = file.read(&mut buf) {
+                for rel in std::iter::once(kv_rel).chain(sidecar_rel) {
+                    if let Ok((file, _)) = open_regular_file_confined(&root, &rel) {
+                        let mut limited = file.take(max_prefetch_bytes);
+                        while let Ok(n) = limited.read(&mut buf) {
                             if n == 0 {
                                 break;
                             }
@@ -893,34 +1161,52 @@ fn writer_loop(
     }
 }
 
-fn mtime_epoch_ms(meta: &fs::Metadata) -> u64 {
+fn mtime_epoch_ms(meta: &cap_std::fs::Metadata) -> u64 {
     meta.modified()
         .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .and_then(|t| t.into_std().duration_since(UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-fn scan_existing_ssd_dir(dir: &Path, state: &mut StoreState) {
+fn scan_existing_ssd_dir(root: &Dir, state: &mut StoreState) {
     let now_ms = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
     let grace_ms = ORPHAN_SIDECAR_GRACE_SECS * 1000;
 
-    // 1. Index sidecars first so primary KV files attach their paired sidecars.
+    // 1. Index sidecars first (strictly non-symlink directories and regular files).
     // Never unlink `.tmp.*` files here because another concurrent process may
     // actively be staging a write in the same cache directory.
     let mut sidecars: HashMap<PrefixBlockHash, (PathBuf, u64, u64)> = HashMap::new();
-    let sc_root = dir.join("_recurrent_sidecars");
-    if let Ok(sig_dirs) = fs::read_dir(&sc_root) {
+    let sc_root = Path::new("_recurrent_sidecars");
+    if root
+        .symlink_metadata(sc_root)
+        .is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
+        && let Ok(sig_dirs) = root.read_dir(sc_root)
+    {
         for sig_entry in sig_dirs.flatten() {
-            let sig_path = sig_entry.path();
-            if !sig_path.is_dir() {
+            let Ok(sig_ft) = sig_entry.file_type() else {
+                continue;
+            };
+            if !sig_ft.is_dir() || sig_ft.is_symlink() {
                 continue;
             }
-            if let Ok(files) = fs::read_dir(&sig_path) {
+            let Ok(sig_name) = sig_entry.file_name().into_string() else {
+                continue;
+            };
+            if sanitize_sig(&sig_name) != sig_name {
+                continue;
+            }
+            let sig_rel = sc_root.join(&sig_name);
+            if let Ok(files) = root.read_dir(&sig_rel) {
                 for file_entry in files.flatten() {
-                    let path = file_entry.path();
-                    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                    let Ok(ft) = file_entry.file_type() else {
+                        continue;
+                    };
+                    if !ft.is_file() || ft.is_symlink() {
+                        continue;
+                    }
+                    let Ok(name) = file_entry.file_name().into_string() else {
                         continue;
                     };
                     if name.contains(".tmp.") {
@@ -928,32 +1214,47 @@ fn scan_existing_ssd_dir(dir: &Path, state: &mut StoreState) {
                     }
                     if let Some(stem) = name.strip_suffix(".nxrec")
                         && let Some(hash) = PrefixBlockHash::from_hex(stem)
-                        && let Ok(meta) = file_entry.metadata()
                     {
-                        sidecars.insert(hash, (path, meta.len(), mtime_epoch_ms(&meta)));
+                        let rel = sig_rel.join(&name);
+                        if let Ok(meta) = root.symlink_metadata(&rel)
+                            && meta.file_type().is_file()
+                            && !meta.file_type().is_symlink()
+                        {
+                            sidecars.insert(hash, (rel, meta.len(), mtime_epoch_ms(&meta)));
+                        }
                     }
                 }
             }
         }
     }
 
-    // 2. Index two-level sharded `.nxkv` files.
+    // 2. Index two-level sharded `.nxkv` files (strictly non-symlink dirs/files
+    // and matching 2-hex shard prefix).
     let mut discovered: Vec<(u64, PrefixBlockHash, SsdEntry)> = Vec::new();
-    if let Ok(shards) = fs::read_dir(dir) {
+    if let Ok(shards) = root.read_dir(".") {
         for shard_entry in shards.flatten() {
-            let shard_path = shard_entry.path();
-            if !shard_path.is_dir()
-                || shard_path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .is_none_or(|n| n.len() != 2 || !n.chars().all(|c| c.is_ascii_hexdigit()))
-            {
+            let Ok(shard_ft) = shard_entry.file_type() else {
+                continue;
+            };
+            if !shard_ft.is_dir() || shard_ft.is_symlink() {
                 continue;
             }
-            if let Ok(files) = fs::read_dir(&shard_path) {
+            let Ok(shard_name) = shard_entry.file_name().into_string() else {
+                continue;
+            };
+            if shard_name.len() != 2 || !shard_name.chars().all(|c| c.is_ascii_hexdigit()) {
+                continue;
+            }
+            let shard_rel = PathBuf::from(&shard_name);
+            if let Ok(files) = root.read_dir(&shard_rel) {
                 for file_entry in files.flatten() {
-                    let path = file_entry.path();
-                    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                    let Ok(ft) = file_entry.file_type() else {
+                        continue;
+                    };
+                    if !ft.is_file() || ft.is_symlink() {
+                        continue;
+                    }
+                    let Ok(name) = file_entry.file_name().into_string() else {
                         continue;
                     };
                     if name.contains(".tmp.") {
@@ -961,22 +1262,28 @@ fn scan_existing_ssd_dir(dir: &Path, state: &mut StoreState) {
                     }
                     if let Some(stem) = name.strip_suffix(".nxkv")
                         && let Some(hash) = PrefixBlockHash::from_hex(stem)
-                        && let Ok(meta) = file_entry.metadata()
+                        && hash.shard_prefix() == shard_name
                     {
-                        let (sc_path, sc_bytes) = sidecars
-                            .remove(&hash)
-                            .map_or((None, 0), |(p, b, _)| (Some(p), b));
-                        let total = meta.len().saturating_add(sc_bytes);
-                        discovered.push((
-                            mtime_epoch_ms(&meta),
-                            hash,
-                            SsdEntry {
-                                kv_path: path,
-                                sidecar_path: sc_path,
-                                bytes: total,
-                                last_access: 0,
-                            },
-                        ));
+                        let rel = shard_rel.join(&name);
+                        if let Ok(meta) = root.symlink_metadata(&rel)
+                            && meta.file_type().is_file()
+                            && !meta.file_type().is_symlink()
+                        {
+                            let (sc_rel, sc_bytes) = sidecars
+                                .remove(&hash)
+                                .map_or((None, 0), |(p, b, _)| (Some(p), b));
+                            let total = meta.len().saturating_add(sc_bytes);
+                            discovered.push((
+                                mtime_epoch_ms(&meta),
+                                hash,
+                                SsdEntry {
+                                    kv_rel: rel,
+                                    sidecar_rel: sc_rel,
+                                    bytes: total,
+                                    last_access: 0,
+                                },
+                            ));
+                        }
                     }
                 }
             }
@@ -993,9 +1300,9 @@ fn scan_existing_ssd_dir(dir: &Path, state: &mut StoreState) {
 
     // Reclaim only stale orphan sidecars older than the grace window so a
     // concurrent writer publishing sidecar-before-KV is never disturbed.
-    for (_, (orphan, _, mtime)) in sidecars {
+    for (_, (orphan_rel, _, mtime)) in sidecars {
         if now_ms.saturating_sub(mtime) > grace_ms {
-            let _ = fs::remove_file(orphan);
+            let _ = root.remove_file(&orphan_rel);
         }
     }
 }
@@ -1219,8 +1526,9 @@ mod tests {
         store.flush();
 
         // Replace sidecar with a valid-checksummed file from a DIFFERENT generation.
-        let sc_path = sidecar_file_path(&dir, "s1", h0);
-        write_framed_atomic(&sc_path, SIDECAR_MAGIC, 256, &[99u8; 32], None).unwrap();
+        let root = open_confined_cache_root(&dir).unwrap();
+        let sc_rel = sidecar_rel_path("s1", h0);
+        write_framed_atomic(&root, &sc_rel, h0, SIDECAR_MAGIC, 256, &[99u8; 32], None).unwrap();
         assert!(store.get(h0, Some("s1")).is_none());
         assert_eq!(store.stats().corrupt_rejections, 1);
 
@@ -1243,7 +1551,175 @@ mod tests {
         assert!(store.get(h0, None).is_none());
         assert_eq!(store.stats().corrupt_rejections, 2);
 
+        drop(root);
         drop(store);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_swapped_hash_file_and_tampered_token_len_header() {
+        let dir = temp_dir("swap_and_header");
+        let chain = compute_prefix_block_chain(b"ns", &(0..600).collect::<Vec<_>>(), 256);
+        let (_, h0) = chain[0];
+        let (_, h1) = chain[1];
+        let store = TieredPrefixStore::open(TieredPrefixConfig {
+            cache_dir: Some(dir.clone()),
+            ram_max_bytes: 0,
+            ssd_max_bytes: 1024 * 1024,
+            block_tokens: 256,
+            max_pending_write_bytes: 1024 * 1024,
+        })
+        .unwrap();
+        store.put(
+            h0,
+            TieredPrefixBlock {
+                token_len: 256,
+                kv_bytes: vec![11u8; 48],
+                recurrent_sidecar: None,
+                sidecar_sig: String::new(),
+            },
+        );
+        store.put(
+            h1,
+            TieredPrefixBlock {
+                token_len: 512,
+                kv_bytes: vec![22u8; 48],
+                recurrent_sidecar: None,
+                sidecar_sig: String::new(),
+            },
+        );
+        store.flush();
+
+        // 1. Overwrite h1's file with h0's intact bytes: must fail because
+        //    the frame SHA-256 commits to the expected block hash.
+        let p0 = kv_file_path(&dir, h0);
+        let p1 = kv_file_path(&dir, h1);
+        let bytes_h0 = fs::read(&p0).unwrap();
+        fs::write(&p1, &bytes_h0).unwrap();
+        assert!(store.get(h1, None).is_none());
+        assert_eq!(store.stats().corrupt_rejections, 1);
+
+        // 2. Flip token_len in h0's header without touching payload: must fail
+        //    because the frame SHA-256 authenticates header fields too.
+        let mut tampered = bytes_h0;
+        tampered[8..16].copy_from_slice(&512u64.to_le_bytes());
+        fs::write(&p0, &tampered).unwrap();
+        assert!(store.get(h0, None).is_none());
+        assert_eq!(store.stats().corrupt_rejections, 2);
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinks_and_enforces_owner_only_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = temp_dir("symlinks");
+        let outside = temp_dir("outside_target");
+        let secret_file = outside.join("secret.txt");
+        fs::write(&secret_file, b"do-not-read-or-delete").unwrap();
+
+        // 1. Symlinked cache root itself must be refused.
+        let symlink_root = outside.join("cache_link");
+        symlink(&dir, &symlink_root).unwrap();
+        let err = TieredPrefixStore::open(TieredPrefixConfig {
+            cache_dir: Some(symlink_root),
+            ram_max_bytes: 0,
+            ssd_max_bytes: 1024 * 1024,
+            block_tokens: 256,
+            max_pending_write_bytes: 1024 * 1024,
+        })
+        .err()
+        .expect("symlinked cache_dir root must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        // 2. Write a legitimate block and assert owner-only 0o600 permissions.
+        let chain = compute_prefix_block_chain(b"ns", &(0..300).collect::<Vec<_>>(), 256);
+        let (_, h0) = chain[0];
+        let store = TieredPrefixStore::open(TieredPrefixConfig {
+            cache_dir: Some(dir.clone()),
+            ram_max_bytes: 0,
+            ssd_max_bytes: 1024 * 1024,
+            block_tokens: 256,
+            max_pending_write_bytes: 1024 * 1024,
+        })
+        .unwrap();
+        store.put(
+            h0,
+            TieredPrefixBlock {
+                token_len: 256,
+                kv_bytes: vec![5u8; 32],
+                recurrent_sidecar: Some(vec![6u8; 16]),
+                sidecar_sig: "s1".to_owned(),
+            },
+        );
+        store.flush();
+        let kv_path = kv_file_path(&dir, h0);
+        let sc_path = sidecar_file_path(&dir, "s1", h0);
+        assert_eq!(
+            fs::metadata(&kv_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&sc_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // 3. Replace kv_path with a symlink pointing to an outside file: `get`
+        //    must reject it via O_NOFOLLOW and NEVER read or delete `secret_file`!
+        fs::remove_file(&kv_path).unwrap();
+        symlink(&secret_file, &kv_path).unwrap();
+        assert!(store.get(h0, Some("s1")).is_none());
+        assert_eq!(store.stats().corrupt_rejections, 1);
+        assert_eq!(
+            fs::read(&secret_file).unwrap(),
+            b"do-not-read-or-delete",
+            "outside symlink target must remain intact"
+        );
+
+        // 4. Symlinked shard directory inside cache_dir must be ignored by startup scan.
+        let fake_shard_dir = outside.join("fake_shard");
+        fs::create_dir_all(&fake_shard_dir).unwrap();
+        let fake_hash = PrefixBlockHash([0xee; 32]);
+        let fake_file = fake_shard_dir.join(format!("{}.nxkv", fake_hash.to_hex()));
+        fs::write(&fake_file, b"outside-data").unwrap();
+        symlink(&fake_shard_dir, dir.join("ee")).unwrap();
+
+        drop(store);
+        let reopened = TieredPrefixStore::open(TieredPrefixConfig {
+            cache_dir: Some(dir.clone()),
+            ram_max_bytes: 0,
+            ssd_max_bytes: 1024 * 1024,
+            block_tokens: 256,
+            max_pending_write_bytes: 1024 * 1024,
+        })
+        .unwrap();
+        assert_eq!(reopened.stats().ssd_blocks, 0);
+        assert!(
+            fake_file.exists(),
+            "startup scan must not follow or delete outside symlinked shard"
+        );
+
+        // 5. Group/world-writable cache directory must be refused with PermissionDenied.
+        let unsafe_dir = temp_dir("world_writable");
+        fs::set_permissions(&unsafe_dir, fs::Permissions::from_mode(0o777)).unwrap();
+        let err = TieredPrefixStore::open(TieredPrefixConfig {
+            cache_dir: Some(unsafe_dir.clone()),
+            ram_max_bytes: 0,
+            ssd_max_bytes: 1024 * 1024,
+            block_tokens: 256,
+            max_pending_write_bytes: 1024 * 1024,
+        })
+        .err()
+        .expect("world-writable cache root must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("chmod 0700"), "{err}");
+        let _ = fs::remove_dir_all(&unsafe_dir);
+
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
     }
 }
