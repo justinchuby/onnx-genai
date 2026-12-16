@@ -578,33 +578,47 @@ impl GemmKernel {
             && inputs[0].is_contiguous()
             && inputs[1].is_contiguous()
             && outputs[0].is_contiguous()
-            && inputs[0].numel() == k
-            && inputs[1].numel() == k.saturating_mul(n)
-            && outputs[0].numel() == n
             && inputs[0].device.is_host_accessible()
             && inputs[1].device.is_host_accessible()
             && outputs[0].device.is_host_accessible()
-            && inputs[0].data_ptr::<f32>().is_aligned()
-            && inputs[1].data_ptr::<f32>().is_aligned()
-            && outputs[0].data_ptr_mut::<f32>().is_aligned()
+            && inputs[0].validate().is_ok()
+            && inputs[1].validate().is_ok()
+            && outputs[0].validate().is_ok()
+            && inputs[0].numel() == k
+            && inputs[1].numel() == k.checked_mul(n).unwrap_or(0)
+            && outputs[0].numel() == n
         {
-            let out_start = outputs[0].data_ptr_mut::<u8>() as usize;
-            let out_end = out_start.saturating_add(outputs[0].byte_size());
-            let disjoint = inputs[..2].iter().all(|inp| {
-                let s = inp.data_ptr::<u8>() as usize;
-                let e = s.saturating_add(inp.byte_size());
-                !(out_start < e && s < out_end)
-            });
+            let a_ptr = inputs[0].data_ptr::<f32>();
+            let b_ptr = inputs[1].data_ptr::<f32>();
+            let out_ptr = outputs[0].data_ptr_mut::<f32>();
+            let disjoint = !a_ptr.is_null()
+                && !b_ptr.is_null()
+                && !out_ptr.is_null()
+                && a_ptr.is_aligned()
+                && b_ptr.is_aligned()
+                && out_ptr.is_aligned()
+                && n.checked_mul(size_of::<f32>())
+                    .and_then(|ob| (out_ptr as usize).checked_add(ob))
+                    .is_some_and(|out_end| {
+                        let out_start = out_ptr as usize;
+                        [(a_ptr, k), (b_ptr, n * k)].into_iter().all(|(p, len)| {
+                            len.checked_mul(size_of::<f32>())
+                                .and_then(|ib| (p as usize).checked_add(ib))
+                                .is_some_and(|e| !(out_start < e && (p as usize) < out_end))
+                        })
+                    });
             if disjoint {
-                inputs[0].validate()?;
-                inputs[1].validate()?;
-                outputs[0].validate()?;
-                // SAFETY: validated contiguous aligned non-aliasing Float32 slices.
+                // SAFETY: validated contiguous aligned non-aliasing Float32 views.
+                // Writing through `&mut [MaybeUninit<f32>]` stays sound on
+                // uninitialized `HostAllocator` outputs.
                 let (a_slice, b_slice, y_slice) = unsafe {
                     (
-                        std::slice::from_raw_parts(inputs[0].data_ptr::<f32>(), k),
-                        std::slice::from_raw_parts(inputs[1].data_ptr::<f32>(), n * k),
-                        std::slice::from_raw_parts_mut(outputs[0].data_ptr_mut::<f32>(), n),
+                        std::slice::from_raw_parts(a_ptr, k),
+                        std::slice::from_raw_parts(b_ptr, n * k),
+                        std::slice::from_raw_parts_mut(
+                            out_ptr.cast::<std::mem::MaybeUninit<f32>>(),
+                            n,
+                        ),
                     )
                 };
                 gemv_f32_nk_fast(a_slice, b_slice, y_slice, k, n);
@@ -669,22 +683,31 @@ impl GemmKernel {
                 && inputs[1].dtype == DataType::Float32
                 && inputs[0].is_contiguous()
                 && inputs[1].is_contiguous()
-                && inputs[0].numel() == k
-                && inputs[1].numel() == k.saturating_mul(n)
                 && inputs[0].device.is_host_accessible()
                 && inputs[1].device.is_host_accessible()
+                && inputs[0].validate().is_ok()
+                && inputs[1].validate().is_ok()
+                && inputs[0].numel() == k
+                && inputs[1].numel() == k.checked_mul(n).unwrap_or(0)
+                && !inputs[0].data_ptr::<f32>().is_null()
+                && !inputs[1].data_ptr::<f32>().is_null()
+                && inputs[0].data_ptr::<f32>().is_aligned()
+                && inputs[1].data_ptr::<f32>().is_aligned()
             {
-                inputs[0].validate()?;
-                inputs[1].validate()?;
-                // SAFETY: contiguous host Float32 storage with exact validated
-                // extents `k` and `n * k`.
-                let (a_slice, b_slice) = unsafe {
+                // SAFETY: validated contiguous aligned host Float32 storage with
+                // exact extents `k` and `n * k`; `MaybeUninit<f32>` is
+                // `repr(transparent)` over `f32` and every element is written.
+                let (a_slice, b_slice, out_uninit) = unsafe {
                     (
                         std::slice::from_raw_parts(inputs[0].data_ptr::<f32>(), k),
                         std::slice::from_raw_parts(inputs[1].data_ptr::<f32>(), n * k),
+                        std::slice::from_raw_parts_mut(
+                            out.as_mut_ptr().cast::<std::mem::MaybeUninit<f32>>(),
+                            out.len(),
+                        ),
                     )
                 };
-                gemv_f32_nk_fast(a_slice, b_slice, out, k, n);
+                gemv_f32_nk_fast(a_slice, b_slice, out_uninit, k, n);
             } else {
                 // Each operand owns a distinct region until GEMM completes. Binding
                 // checks arithmetic/alignment, not pointer validity: the executor
@@ -796,9 +819,15 @@ impl GemmKernel {
 
 /// Decode (`M == 1`, `transB = 1`) F32 GEMV reading `[N, K]` directly without
 /// transposing B, dispatched across the persistent SPMD pool when available.
-fn gemv_f32_nk_fast(a: &[f32], b: &[f32], out: &mut [f32], k: usize, n: usize) {
-    let compute_chunk = |row_start: usize, dst: &mut [f32]| {
-        #[cfg(target_arch = "aarch64")]
+fn gemv_f32_nk_fast(
+    a: &[f32],
+    b: &[f32],
+    out: &mut [std::mem::MaybeUninit<f32>],
+    k: usize,
+    n: usize,
+) {
+    let compute_chunk = |row_start: usize, dst: &mut [std::mem::MaybeUninit<f32>]| {
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
         if std::arch::is_aarch64_feature_detected!("neon") {
             // SAFETY: NEON detected; row_start + dst.len() <= n and b.len() == n * k.
             unsafe {
@@ -812,32 +841,43 @@ fn gemv_f32_nk_fast(a: &[f32], b: &[f32], out: &mut [f32], k: usize, n: usize) {
             for (&av, &bv) in a.iter().zip(row) {
                 sum = bv.mul_add(av, sum);
             }
-            *slot = sum;
+            slot.write(sum);
         }
     };
-    let work = k.saturating_mul(n);
-    if work >= 32 * 1024 && rayon::current_num_threads() > 1 {
-        if let Some(spmd) = crate::decode_spmd::pools() {
-            spmd.dispatch_output_rows_indexed(out, 4, &|_worker, start, dst| {
-                compute_chunk(start, dst);
-            });
+    #[cfg(not(miri))]
+    {
+        let work = k.saturating_mul(n);
+        if work >= 32 * 1024 && rayon::current_num_threads() > 1 {
+            if let Some(spmd) = crate::decode_spmd::pools() {
+                spmd.dispatch_output_rows_indexed(out, 4, &|_worker, start, dst| {
+                    compute_chunk(start, dst);
+                });
+                return;
+            }
+            use rayon::prelude::*;
+            let stripe = n
+                .div_ceil(rayon::current_num_threads().max(1) * 4)
+                .clamp(8, 128);
+            out.par_chunks_mut(stripe)
+                .enumerate()
+                .for_each(|(tile, dst)| compute_chunk(tile * stripe, dst));
             return;
         }
-        use rayon::prelude::*;
-        let stripe = n
-            .div_ceil(rayon::current_num_threads().max(1) * 4)
-            .clamp(8, 128);
-        out.par_chunks_mut(stripe)
-            .enumerate()
-            .for_each(|(tile, dst)| compute_chunk(tile * stripe, dst));
-    } else {
-        compute_chunk(0, out);
     }
+    #[cfg(miri)]
+    let _ = n;
+    compute_chunk(0, out);
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 #[target_feature(enable = "neon")]
-unsafe fn gemv_f32_nk_neon(a: &[f32], b: &[f32], row_start: usize, dst: &mut [f32], k: usize) {
+unsafe fn gemv_f32_nk_neon(
+    a: &[f32],
+    b: &[f32],
+    row_start: usize,
+    dst: &mut [std::mem::MaybeUninit<f32>],
+    k: usize,
+) {
     use std::arch::aarch64::*;
     let ap = a.as_ptr();
     let bp = b.as_ptr();
@@ -897,10 +937,10 @@ unsafe fn gemv_f32_nk_neon(a: &[f32], b: &[f32], row_start: usize, dst: &mut [f3
                 d3 = (*p3.add(i)).mul_add(av, d3);
                 i += 1;
             }
-            dst[local] = d0;
-            dst[local + 1] = d1;
-            dst[local + 2] = d2;
-            dst[local + 3] = d3;
+            dst[local].write(d0);
+            dst[local + 1].write(d1);
+            dst[local + 2].write(d2);
+            dst[local + 3].write(d3);
         }
         for (offset, slot) in dst[full_rows..].iter_mut().enumerate() {
             let p = bp.add((row_start + full_rows + offset) * k);
@@ -917,7 +957,7 @@ unsafe fn gemv_f32_nk_neon(a: &[f32], b: &[f32], row_start: usize, dst: &mut [f3
                 sum = (*p.add(i)).mul_add(*ap.add(i), sum);
                 i += 1;
             }
-            *slot = sum;
+            slot.write(sum);
         }
     }
 }
@@ -1334,6 +1374,66 @@ mod tests {
                 .to_string()
                 .contains("rank 2 before opset 29")
         );
+    }
+
+    #[test]
+    fn gemm_f32_decode_gemv_fast_path_accepts_uninitialized_output_buffer() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
+        use std::mem::MaybeUninit;
+
+        let (m, k, n) = (1usize, 37usize, 9usize);
+        let a_vals: Vec<f32> = (0..k).map(|i| (i as f32 - 18.0) * 0.125).collect();
+        let b_vals: Vec<f32> = (0..n * k)
+            .map(|i| ((i * 11 % 29) as f32 - 14.0) * 0.0625)
+            .collect();
+        let mut uninit = vec![MaybeUninit::<f32>::uninit(); n];
+        let a_shape = [m, k];
+        let a_strides = [k as i64, 1];
+        let b_shape = [n, k];
+        let b_strides = [k as i64, 1];
+        let o_shape = [m, n];
+        let o_strides = [n as i64, 1];
+        let av = TensorView::new(
+            DevicePtr(a_vals.as_ptr().cast()),
+            DataType::Float32,
+            &a_shape,
+            &a_strides,
+            DeviceId::cpu(),
+        );
+        let bv = TensorView::new(
+            DevicePtr(b_vals.as_ptr().cast()),
+            DataType::Float32,
+            &b_shape,
+            &b_strides,
+            DeviceId::cpu(),
+        );
+        let ov = TensorMut::new(
+            DevicePtrMut(uninit.as_mut_ptr().cast()),
+            DataType::Float32,
+            &o_shape,
+            &o_strides,
+            DeviceId::cpu(),
+        );
+        GemmKernel {
+            backend: crate::backend::CpuBackend::Generic,
+            alpha: 1.0,
+            beta: 1.0,
+            trans_a: false,
+            trans_b: true,
+            nd: false,
+            prepack: MatMulPrepack::default(),
+        }
+        .execute_prepared(&[av, bv], &mut [ov])
+        .unwrap();
+        let got: Vec<f32> = uninit
+            .into_iter()
+            .map(|s| unsafe { s.assume_init() })
+            .collect();
+        let want = reference(1.0, 1.0, false, true, &a_vals, &b_vals, None, m, k, n);
+        for (&g, &w) in got.iter().zip(&want) {
+            assert!((g - w).abs() <= 1e-4, "got {g}, want {w}");
+        }
     }
 
     #[test]

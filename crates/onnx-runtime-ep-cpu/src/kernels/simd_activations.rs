@@ -196,6 +196,7 @@ pub(crate) const NARROW_CHUNK: usize = 8192;
 /// depends on — and we would be holding `&mut` and `&` over the same bytes.
 /// Callers declare those extra ranges here and the direct-write arm is skipped
 /// when any of them overlaps the output.
+#[cfg(test)]
 macro_rules! write_mapped_reading {
     ($op:expr, $out:expr, $x:expr, $also_read:expr, $f:expr $(,)?) => {{
         match ($op, &mut *$out) {
@@ -208,7 +209,6 @@ macro_rules! write_mapped_reading {
         }
     }};
 }
-pub(crate) use write_mapped_reading;
 
 // Overlapping inputs cannot remain function arguments while their backing is
 // written through a raw output pointer: Miri strongly protects those shared
@@ -227,6 +227,292 @@ pub(crate) fn finish_mapped(op: &str, out: &mut TensorMut, prepared: PreparedMap
     }
 }
 
+/// [`write_mapped`] for row-broadcast closures (e.g. `BiasGelu`/`FastGelu`)
+/// whose input consists of independent rows of `width` elements.
+///
+/// Chunks by whole rows into an L1-resident staging buffer (preserving the
+/// `SIMD_MIN_LEN` tail absorption so bit-identity with single-pass execution is
+/// maintained) and copies via raw pointers into `out`, staying sound on
+/// uninitialized `HostAllocator` outputs without whole-tensor allocations.
+macro_rules! write_mapped_rows {
+    ($op:expr, $out:expr, $x:expr, $width:expr, $also_read:expr, $f:expr $(,)?) => {{
+        match ($op, &mut *$out) {
+            (op, out) => $crate::kernels::simd_activations::prepare_mapped_rows(
+                op, out, $x, $width, $also_read, $f,
+            )
+            .and_then(|prepared| {
+                $crate::kernels::simd_activations::finish_mapped(op, out, prepared)
+            }),
+        }
+    }};
+}
+pub(crate) use write_mapped_rows;
+
+/// Plans `(start, len)` task ranges of nominal size `chunk` over `total_len`,
+/// absorbing any trailing remainder shorter than [`SIMD_MIN_LEN`] into the
+/// preceding task so no worker falls back to scalar arithmetic when the full
+/// tensor is above the vector threshold.
+#[cfg(not(miri))]
+fn plan_staged_ranges(total_len: usize, chunk: usize) -> Vec<(usize, usize)> {
+    debug_assert!(chunk > 0 && chunk < total_len);
+    let mut ranges = Vec::with_capacity(total_len.div_ceil(chunk));
+    let mut start = 0usize;
+    while start < total_len {
+        let mut end = (start + chunk).min(total_len);
+        if total_len - end < SIMD_MIN_LEN {
+            end = total_len;
+        }
+        ranges.push((start, end - start));
+        start = end;
+    }
+    ranges
+}
+
+/// Dispatches staged uninitialized writes using the same host-pool (`HOST_MIN_LEN`)
+/// and Rayon (`PAR_MIN_LEN`) split policy as [`run_chunked`], while absorbing
+/// undersized tails via [`plan_staged_ranges`] before handing out slices.
+///
+/// `#[inline(never)]` keeps this cold dispatch machinery out of hot inner loops.
+#[cfg(not(miri))]
+#[inline(never)]
+fn dispatch_staged_uninit<F>(
+    x: &[f32],
+    out_uninit: &mut [std::mem::MaybeUninit<f32>],
+    row_width: Option<usize>,
+    run_range: F,
+) where
+    F: Fn(&[f32], &mut [std::mem::MaybeUninit<f32>]) + Sync,
+{
+    let n = x.len();
+    if n < HOST_MIN_LEN || force_serial() || onnx_runtime_ep_api::host_parallel::in_host_task() {
+        serial_scope(|| run_range(x, out_uninit));
+        return;
+    }
+
+    struct UninitRangeTable<'a> {
+        src: *const f32,
+        dst: *mut std::mem::MaybeUninit<f32>,
+        ranges: &'a [(usize, usize)],
+    }
+    // SAFETY: `ranges` partitions `0..n` into strictly disjoint half-open
+    // intervals; each index runs at most once on one worker.
+    unsafe impl Sync for UninitRangeTable<'_> {}
+
+    impl UninitRangeTable<'_> {
+        unsafe fn run<F>(&self, index: usize, run_range: &F)
+        where
+            F: Fn(&[f32], &mut [std::mem::MaybeUninit<f32>]),
+        {
+            let (start, len) = self.ranges[index];
+            // SAFETY: `(start, len)` is in-bounds and disjoint across indices.
+            let (src, dst) = unsafe {
+                (
+                    core::slice::from_raw_parts(self.src.add(start), len),
+                    core::slice::from_raw_parts_mut(self.dst.add(start), len),
+                )
+            };
+            serial_scope(|| run_range(src, dst));
+        }
+    }
+
+    if let Some(host) = onnx_runtime_ep_api::host_parallel::current()
+        && host.prefer_host()
+    {
+        let split = match row_width {
+            Some(width) => host_chunk_len_rows(n, width),
+            None => host_chunk_len(n),
+        };
+        if let Some((chunk, _)) = split {
+            let ranges = plan_staged_ranges(n, chunk);
+            if ranges.len() >= 2 {
+                let table = UninitRangeTable {
+                    src: x.as_ptr(),
+                    dst: out_uninit.as_mut_ptr(),
+                    ranges: &ranges,
+                };
+                let table = &table;
+                host.run(ranges.len(), &|index| {
+                    // SAFETY: `HostParallel::run` invokes each index in `0..ranges.len()` once.
+                    unsafe { table.run(index, &run_range) };
+                });
+                return;
+            }
+        }
+        serial_scope(|| run_range(x, out_uninit));
+        return;
+    }
+
+    if n >= PAR_MIN_LEN && rayon::current_thread_index().is_none() {
+        let threads = rayon::current_num_threads();
+        let chunk = match row_width {
+            Some(width) => par_chunk_len_rows(n, width, threads),
+            None => par_chunk_len(n, threads),
+        };
+        if let Some(chunk) = chunk {
+            let ranges = plan_staged_ranges(n, chunk);
+            if ranges.len() >= 2 {
+                use rayon::prelude::*;
+                let table = UninitRangeTable {
+                    src: x.as_ptr(),
+                    dst: out_uninit.as_mut_ptr(),
+                    ranges: &ranges,
+                };
+                let table = &table;
+                (0..ranges.len()).into_par_iter().for_each(|index| {
+                    // SAFETY: each parallel index is unique in `0..ranges.len()`.
+                    unsafe { table.run(index, &run_range) };
+                });
+                return;
+            }
+        }
+    }
+
+    serial_scope(|| run_range(x, out_uninit));
+}
+
+/// L1-staged elementwise f32 writer into potentially uninitialized `out_uninit`.
+///
+/// Chunks into `8192`-element L1 buffers (absorbing any trailing `< SIMD_MIN_LEN`
+/// elements so vector/scalar dispatch stays bit-identical to a single pass),
+/// preserves the host-pool (`HOST_MIN_LEN`) and Rayon (`PAR_MIN_LEN`) split
+/// policies with tail-merged task boundaries on non-Miri builds, and copies
+/// each chunk via `copy_nonoverlapping` so `&mut [f32]` is never formed over
+/// uninitialized `HostAllocator` output storage.
+pub(crate) fn write_f32_staged_uninit<F>(
+    x: &[f32],
+    out_uninit: &mut [std::mem::MaybeUninit<f32>],
+    f: F,
+) where
+    F: Fn(&[f32], &mut [f32]) + Sync,
+{
+    assert_eq!(x.len(), out_uninit.len());
+    let n = x.len();
+    if n == 0 {
+        return;
+    }
+    const STAGE_CHUNK: usize = 8192;
+    let run_staged = |src: &[f32], dst: &mut [std::mem::MaybeUninit<f32>]| {
+        let len = src.len();
+        let mut stage = [0.0f32; STAGE_CHUNK + SIMD_MIN_LEN];
+        let mut start = 0usize;
+        while start < len {
+            let mut end = (start + STAGE_CHUNK).min(len);
+            if len - end < SIMD_MIN_LEN {
+                end = len;
+            }
+            let chunk_len = end - start;
+            let buf = &mut stage[..chunk_len];
+            f(&src[start..end], buf);
+            // SAFETY: `dst[start..end]` is disjoint from `buf` and covers
+            // `chunk_len` aligned writable `f32` slots.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    buf.as_ptr(),
+                    dst[start..end].as_mut_ptr().cast::<f32>(),
+                    chunk_len,
+                );
+            }
+            start = end;
+        }
+    };
+
+    #[cfg(not(miri))]
+    {
+        dispatch_staged_uninit(x, out_uninit, None, run_staged);
+    }
+    #[cfg(miri)]
+    {
+        serial_scope(|| run_staged(x, out_uninit));
+    }
+}
+
+pub(crate) fn prepare_mapped_rows<F>(
+    op: &str,
+    out: &mut TensorMut,
+    x: &[f32],
+    width: usize,
+    also_read: &[core::ops::Range<usize>],
+    f: F,
+) -> Result<PreparedMapped>
+where
+    F: Fn(&[f32], &mut [f32]) + Sync,
+{
+    crate::dtype::validate_host_output(op, out)?;
+    let n = x.len();
+    let mut reads = Vec::with_capacity(1 + also_read.len());
+    reads.push(slice_byte_range(x));
+    reads.extend_from_slice(also_read);
+    if output_direct_write_eligible(out, n, &reads) {
+        if n == 0 {
+            return Ok(PreparedMapped::Complete);
+        }
+        if width != 0 && n.is_multiple_of(width) {
+            // SAFETY: `output_direct_write_eligible` confirmed a validated,
+            // aligned, contiguous Host Float32 tensor holding `n` elements
+            // disjoint from `x` and `also_read`. Writing through
+            // `&mut [MaybeUninit<f32>]` stays sound on uninitialized outputs.
+            let out_uninit = unsafe {
+                std::slice::from_raw_parts_mut(out.data_ptr_mut::<std::mem::MaybeUninit<f32>>(), n)
+            };
+            const STAGE_TARGET: usize = 8192;
+            let min_rows_for_simd = SIMD_MIN_LEN.div_ceil(width).max(1);
+            let rows_per_stage = (STAGE_TARGET / width).max(min_rows_for_simd);
+            // Only whole rows whose total elements are strictly `< SIMD_MIN_LEN`
+            // can ever be absorbed into a stage; for `width >= SIMD_MIN_LEN`
+            // this is 0 so common widths like 4096 stay entirely on the stack.
+            let max_absorbed_rows = (SIMD_MIN_LEN - 1) / width;
+            let max_stage_elems_cap = rows_per_stage
+                .saturating_add(max_absorbed_rows)
+                .saturating_mul(width);
+            let run_row_range = |src: &[f32], dst: &mut [std::mem::MaybeUninit<f32>]| {
+                let total_rows = src.len() / width;
+                let needed = max_stage_elems_cap.min(src.len());
+                let mut stack_buf = [0.0f32; STAGE_TARGET + SIMD_MIN_LEN];
+                let mut heap_buf = Vec::new();
+                let stage_storage: &mut [f32] = if needed <= stack_buf.len() {
+                    &mut stack_buf[..needed]
+                } else {
+                    heap_buf.resize(needed, 0.0);
+                    &mut heap_buf
+                };
+                let mut row = 0usize;
+                while row < total_rows {
+                    let mut end_row = (row + rows_per_stage).min(total_rows);
+                    if (total_rows - end_row) * width < SIMD_MIN_LEN {
+                        end_row = total_rows;
+                    }
+                    let start = row * width;
+                    let end = end_row * width;
+                    let len = end - start;
+                    let mid = &mut stage_storage[..len];
+                    f(&src[start..end], mid);
+                    // SAFETY: `dst[start..end]` covers `len` aligned writable slots disjoint from `mid`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            mid.as_ptr(),
+                            dst[start..end].as_mut_ptr().cast::<f32>(),
+                            len,
+                        );
+                    }
+                    row = end_row;
+                }
+            };
+            #[cfg(not(miri))]
+            {
+                dispatch_staged_uninit(x, out_uninit, Some(width), run_row_range);
+            }
+            #[cfg(miri)]
+            {
+                serial_scope(|| run_row_range(x, out_uninit));
+            }
+            return Ok(PreparedMapped::Complete);
+        }
+    }
+    let mut y = vec![0.0f32; n];
+    serial_scope(|| f(x, &mut y));
+    Ok(PreparedMapped::Owned(y))
+}
+
 pub(crate) fn prepare_mapped_reading<F>(
     op: &str,
     out: &mut TensorMut,
@@ -235,7 +521,7 @@ pub(crate) fn prepare_mapped_reading<F>(
     f: F,
 ) -> Result<PreparedMapped>
 where
-    F: Fn(&[f32], &mut [f32]),
+    F: Fn(&[f32], &mut [f32]) + Sync,
 {
     crate::dtype::validate_host_output(op, out)?;
     let n = x.len();
@@ -251,13 +537,17 @@ where
         if n == 0 {
             return Ok(PreparedMapped::Complete);
         }
-        // SAFETY: `output_direct_write_eligible` confirmed a validated,
-        // contiguous, host-accessible Float32 tensor holding exactly `n`
-        // elements, and that its bytes are disjoint from every slice the
-        // closure still reads (`x` plus `also_read`).
-        let dst = unsafe { std::slice::from_raw_parts_mut(out.data_ptr_mut::<f32>(), n) };
-        f(x, dst);
-        return Ok(PreparedMapped::Complete);
+        if also_read.is_empty() {
+            // SAFETY: `output_direct_write_eligible` confirmed a validated,
+            // aligned, contiguous Host Float32 tensor holding `n` elements
+            // disjoint from `x`. Staging through L1 and writing via raw
+            // pointers stays sound on uninitialized `HostAllocator` outputs.
+            let dst_uninit = unsafe {
+                std::slice::from_raw_parts_mut(out.data_ptr_mut::<std::mem::MaybeUninit<f32>>(), n)
+            };
+            write_f32_staged_uninit(x, dst_uninit, f);
+            return Ok(PreparedMapped::Complete);
+        }
     }
     // Fuse the kernel and the narrow for a contiguous 16-bit output, the shape
     // every f16/bf16 activation lands in. Chunking keeps each intermediate in
@@ -4546,6 +4836,93 @@ mod tests {
         assert_eq!(out, want);
     }
 
+    #[test]
+    fn write_mapped_macros_accept_uninitialized_output_buffers() {
+        use std::mem::MaybeUninit;
+
+        let width = 7usize;
+        let n = width * 6;
+        let x: Vec<f32> = (0..n).map(|i| (i as f32 - 20.0) * 0.1).collect();
+        let bias: Vec<f32> = (0..width).map(|i| (i as f32 - 3.0) * 0.25).collect();
+        let shape = [n];
+        let strides = [1i64];
+
+        // 1. `write_mapped!` into uninitialized Float32 output.
+        let mut uninit = vec![MaybeUninit::<f32>::uninit(); n];
+        let mut view = TensorMut::new(
+            onnx_runtime_ep_api::DevicePtrMut(uninit.as_mut_ptr().cast()),
+            onnx_runtime_ir::DataType::Float32,
+            &shape,
+            &strides,
+            onnx_runtime_ir::DeviceId::cpu(),
+        );
+        write_mapped!("Neg", &mut view, &x, neg_f32_slice).unwrap();
+        let got: Vec<f32> = uninit
+            .into_iter()
+            .map(|s| unsafe { s.assume_init() })
+            .collect();
+        let want: Vec<f32> = x.iter().map(|&v| -v).collect();
+        assert_eq!(got, want);
+
+        // 2. `write_mapped_reading!` with non-empty `also_read` into uninitialized output.
+        let mut uninit = vec![MaybeUninit::<f32>::uninit(); n];
+        let mut view = TensorMut::new(
+            onnx_runtime_ep_api::DevicePtrMut(uninit.as_mut_ptr().cast()),
+            onnx_runtime_ir::DataType::Float32,
+            &shape,
+            &strides,
+            onnx_runtime_ir::DeviceId::cpu(),
+        );
+        write_mapped_reading!(
+            "BiasAdd",
+            &mut view,
+            &x,
+            &[crate::dtype::slice_byte_range(&bias)],
+            |src, dst| {
+                for (i, (&v, o)) in src.iter().zip(dst).enumerate() {
+                    *o = v + bias[i % width];
+                }
+            },
+        )
+        .unwrap();
+        let got: Vec<f32> = uninit
+            .into_iter()
+            .map(|s| unsafe { s.assume_init() })
+            .collect();
+        let want: Vec<f32> = x
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| v + bias[i % width])
+            .collect();
+        assert_eq!(got, want);
+
+        // 3. `write_mapped_rows!` into uninitialized Float32 output.
+        let mut uninit = vec![MaybeUninit::<f32>::uninit(); n];
+        let mut view = TensorMut::new(
+            onnx_runtime_ep_api::DevicePtrMut(uninit.as_mut_ptr().cast()),
+            onnx_runtime_ir::DataType::Float32,
+            &shape,
+            &strides,
+            onnx_runtime_ir::DeviceId::cpu(),
+        );
+        write_mapped_rows!(
+            "FastGelu",
+            &mut view,
+            &x,
+            width,
+            &[crate::dtype::slice_byte_range(&bias)],
+            |src, dst| tanh_gelu_bias_f32_slice(src, &bias, width, dst),
+        )
+        .unwrap();
+        let got: Vec<f32> = uninit
+            .into_iter()
+            .map(|s| unsafe { s.assume_init() })
+            .collect();
+        let mut want = vec![0.0f32; n];
+        tanh_gelu_bias_f32_slice(&x, &bias, width, &mut want);
+        assert_eq!(got, want);
+    }
+
     /// A tensor whose length is not a whole number of bias rows must still have
     /// every element written, with the bias broadcast as `bias[i % width]`.
     #[test]
@@ -5882,6 +6259,102 @@ mod host_pool_split {
             host_indices,
             host_chunk_len(N).expect("N is long enough to split").1,
             "every chunk should have been dispatched exactly once"
+        );
+    }
+
+    /// Staged uninitialized writers (`write_f32_staged_uninit` and
+    /// `write_mapped_rows!`) must preserve the host-pool 64K split, merge
+    /// undersized `< SIMD_MIN_LEN` trailing tasks before dispatch, and remain
+    /// bit-identical to `serial_scope` at both host and Rayon scales.
+    #[test]
+    #[cfg(not(miri))]
+    fn staged_uninit_writers_use_host_pool_and_merge_short_tails() {
+        // 1. Flat staged writer at `HOST_MIN_LEN + 1` (1-element remainder) on host pool.
+        let n_flat = HOST_MIN_LEN + 1;
+        let mut x_flat = probe(n_flat);
+        x_flat[n_flat - 1] = -20.0;
+        let mut want_flat = vec![0.0f32; n_flat];
+        serial_scope(|| sigmoid_f32_slice(&x_flat, &mut want_flat));
+
+        let mut got_flat = vec![std::mem::MaybeUninit::<f32>::uninit(); n_flat];
+        reset_dispatched();
+        host_parallel::scope(fake_host(), || {
+            write_f32_staged_uninit(&x_flat, &mut got_flat, sigmoid_f32_slice);
+        });
+        assert!(
+            dispatched() > 1,
+            "flat staged writer must use host pool at 64K+"
+        );
+        let got_flat: Vec<f32> = got_flat
+            .into_iter()
+            .map(|s| unsafe { s.assume_init() })
+            .collect();
+        for (i, (&g, &w)) in got_flat.iter().zip(&want_flat).enumerate() {
+            assert_eq!(g.to_bits(), w.to_bits(), "flat host mismatch at {i}");
+        }
+
+        // 2. Row staged writer (`width = 4096, 64 rows` -> 262,144 elements) on host pool.
+        let width_big = 4096usize;
+        let n_big = width_big * 64;
+        let x_big = probe(n_big);
+        let bias_big: Vec<f32> = (0..width_big).map(|i| (i as f32) * 0.001 - 0.5).collect();
+        let mut want_big = vec![0.0f32; n_big];
+        serial_scope(|| erf_gelu_bias_f32_slice(&x_big, &bias_big, width_big, &mut want_big));
+
+        let mut got_big = vec![std::mem::MaybeUninit::<f32>::uninit(); n_big];
+        let shape_big = [64, width_big];
+        let strides_big = [width_big as i64, 1];
+        let mut view_big = TensorMut::new(
+            onnx_runtime_ep_api::DevicePtrMut(got_big.as_mut_ptr().cast()),
+            onnx_runtime_ir::DataType::Float32,
+            &shape_big,
+            &strides_big,
+            onnx_runtime_ir::DeviceId::cpu(),
+        );
+        reset_dispatched();
+        host_parallel::scope(fake_host(), || {
+            write_mapped_rows!(
+                "BiasGelu",
+                &mut view_big,
+                &x_big,
+                width_big,
+                &[crate::dtype::slice_byte_range(&bias_big)],
+                |s, d| erf_gelu_bias_f32_slice(s, &bias_big, width_big, d),
+            )
+            .unwrap();
+        });
+        assert!(
+            dispatched() > 1,
+            "row staged writer must use host pool at 256K"
+        );
+        let got_big: Vec<f32> = got_big
+            .into_iter()
+            .map(|s| unsafe { s.assume_init() })
+            .collect();
+        for (i, (&g, &w)) in got_big.iter().zip(&want_big).enumerate() {
+            assert_eq!(g.to_bits(), w.to_bits(), "row host mismatch at {i}");
+        }
+
+        // 3. `plan_staged_ranges` never leaves an undersized `< SIMD_MIN_LEN` tail
+        //    at Rayon scale for flat (`1_048_577`) or narrow rows (`width = 7`, `1_048_607`).
+        let flat_ranges = plan_staged_ranges(PAR_MIN_LEN + 1, PAR_MIN_CHUNK);
+        assert!(flat_ranges.iter().all(|&(_, len)| len >= SIMD_MIN_LEN));
+        assert_eq!(
+            flat_ranges.iter().map(|&(_, len)| len).sum::<usize>(),
+            PAR_MIN_LEN + 1
+        );
+
+        let width_narrow = 7usize;
+        let n_narrow = 1_048_607usize; // 149_801 * 7, leaves 7-elem tail without merge
+        assert_eq!(n_narrow % width_narrow, 0);
+        let row_chunk = par_chunk_len_rows(n_narrow, width_narrow, 4).unwrap();
+        let row_ranges = plan_staged_ranges(n_narrow, row_chunk);
+        assert!(row_ranges.iter().all(|&(start, len)| {
+            len >= SIMD_MIN_LEN && start % width_narrow == 0 && len % width_narrow == 0
+        }));
+        assert_eq!(
+            row_ranges.iter().map(|&(_, len)| len).sum::<usize>(),
+            n_narrow
         );
     }
 

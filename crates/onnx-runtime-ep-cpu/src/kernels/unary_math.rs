@@ -204,32 +204,47 @@ impl UnaryMathKernel {
                 }
             }
         };
-        // Zero-copy fast path for contiguous aligned non-aliasing Float32 tensors.
+        // Zero-copy fast path for forward dense aligned non-aliasing Float32 tensors.
         let inp = &inputs[0];
         let out = &mut outputs[0];
         if inp.dtype == DataType::Float32
             && out.dtype == DataType::Float32
             && inp.shape == out.shape
             && inp.strides == out.strides
-            && onnx_runtime_ir::is_dense(inp.shape, inp.strides)
             && inp.device.is_host_accessible()
             && out.device.is_host_accessible()
-            && inp.data_ptr::<f32>().is_aligned()
-            && out.data_ptr_mut::<f32>().is_aligned()
+            && inp.validate().is_ok()
+            && out.validate().is_ok()
+            && onnx_runtime_ir::is_dense(inp.shape, inp.strides)
+            && !inp
+                .shape
+                .iter()
+                .zip(inp.strides)
+                .any(|(&dim, &stride)| dim > 1 && stride < 0)
         {
             let n = out.numel();
-            let bytes = n.saturating_mul(std::mem::size_of::<f32>());
-            let in_start = inp.data_ptr::<f32>() as usize;
-            let in_end = in_start.saturating_add(bytes);
-            let out_start = out.data_ptr_mut::<f32>() as usize;
-            let out_end = out_start.saturating_add(bytes);
-            if !(out_start < in_end && in_start < out_end) {
-                inp.validate()?;
-                out.validate()?;
-                // SAFETY: validated contiguous aligned non-aliasing Float32 slices of length n.
-                let x = unsafe { std::slice::from_raw_parts(inp.data_ptr::<f32>(), n) };
-                let y = unsafe { std::slice::from_raw_parts_mut(out.data_ptr_mut::<f32>(), n) };
-                run_slice(x, y);
+            if n == 0 {
+                return Ok(());
+            }
+            let in_ptr = inp.data_ptr::<f32>();
+            let out_ptr = out.data_ptr_mut::<f32>();
+            if !in_ptr.is_null()
+                && !out_ptr.is_null()
+                && in_ptr.is_aligned()
+                && out_ptr.is_aligned()
+                && let Some(bytes) = n.checked_mul(std::mem::size_of::<f32>())
+                && let Some(in_end) = (in_ptr as usize).checked_add(bytes)
+                && let Some(out_end) = (out_ptr as usize).checked_add(bytes)
+                && !((out_ptr as usize) < in_end && (in_ptr as usize) < out_end)
+            {
+                // SAFETY: validated forward dense aligned non-aliasing Float32 views.
+                // Writing through `&mut [MaybeUninit<f32>]` stays sound on
+                // uninitialized `HostAllocator` outputs.
+                let x = unsafe { std::slice::from_raw_parts(in_ptr, n) };
+                let y = unsafe {
+                    std::slice::from_raw_parts_mut(out_ptr.cast::<std::mem::MaybeUninit<f32>>(), n)
+                };
+                simd_activations::write_f32_staged_uninit(x, y, run_slice);
                 return Ok(());
             }
         }
@@ -660,5 +675,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn unary_math_rejects_reversed_dense_fast_path_and_accepts_uninit_outputs() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
+        use std::mem::MaybeUninit;
+
+        // 1. Reversed dense view (negative strides) must not take the forward
+        //    dense fast path and must compute exact logical results via strided fallback.
+        let src = [-1.0f32, -2.0, 3.0, -4.0];
+        let mut out_rev = [0.0f32; 4];
+        let shape = [4usize];
+        let rev_strides = [-1i64];
+        let iv_rev = TensorView::new(
+            DevicePtr(unsafe { src.as_ptr().add(3).cast() }),
+            DataType::Float32,
+            &shape,
+            &rev_strides,
+            DeviceId::cpu(),
+        );
+        let mut ov_rev = TensorMut::new(
+            DevicePtrMut(unsafe { out_rev.as_mut_ptr().add(3).cast() }),
+            DataType::Float32,
+            &shape,
+            &rev_strides,
+            DeviceId::cpu(),
+        );
+        UnaryMathKernel {
+            op: MathOp::Neg,
+            opset: None,
+        }
+        .execute(&[iv_rev], std::slice::from_mut(&mut ov_rev))
+        .unwrap();
+        assert_eq!(out_rev, [1.0, 2.0, -3.0, 4.0]);
+
+        // 2. Truly uninitialized `MaybeUninit<f32>` output on dense f32 fast path.
+        let mut uninit = vec![MaybeUninit::<f32>::uninit(); 4];
+        let fwd_strides = [1i64];
+        let iv_fwd = TensorView::new(
+            DevicePtr(src.as_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &fwd_strides,
+            DeviceId::cpu(),
+        );
+        let mut ov_uninit = TensorMut::new(
+            DevicePtrMut(uninit.as_mut_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &fwd_strides,
+            DeviceId::cpu(),
+        );
+        UnaryMathKernel {
+            op: MathOp::Abs,
+            opset: None,
+        }
+        .execute(&[iv_fwd], std::slice::from_mut(&mut ov_uninit))
+        .unwrap();
+        let got: Vec<f32> = uninit
+            .into_iter()
+            .map(|s| unsafe { s.assume_init() })
+            .collect();
+        assert_eq!(got, vec![1.0, 2.0, 3.0, 4.0]);
     }
 }
