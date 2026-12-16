@@ -3620,11 +3620,25 @@ impl NativeDecodeSession {
         self.rewind_inner(target_len)
     }
 
-    pub(crate) fn bound_model_source(&self) -> crate::native_model_source::NativeModelSource {
-        crate::native_model_source::NativeModelSource::BoundGraph {
-            graph: Box::new(self.session.graph().clone()),
-            weights: Arc::clone(self.session.initializer_store()),
+    /// Return a `BoundGraph` sharing this session's immutable `WeightStore`
+    /// with a sibling worker only when none of its external mappings carry a
+    /// `ResourceDomain`-bound admission lease. Mappings governed by a
+    /// `ResourceMappingAdmission` belong exclusively to this worker's domain
+    /// and must be mapped independently under each sibling worker's domain.
+    pub(crate) fn shareable_bound_model_source(
+        &self,
+    ) -> Option<crate::native_model_source::NativeModelSource> {
+        let weights = self.session.initializer_store();
+        if weights
+            .retained_external_mappings()
+            .any(|mapping| mapping.admission_lease().is_some())
+        {
+            return None;
         }
+        Some(crate::native_model_source::NativeModelSource::BoundGraph {
+            graph: Box::new(self.session.graph().clone()),
+            weights: Arc::clone(weights),
+        })
     }
 
     pub fn reset(&mut self) -> anyhow::Result<()> {
