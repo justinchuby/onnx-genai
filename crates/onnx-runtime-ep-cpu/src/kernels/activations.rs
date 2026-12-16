@@ -4,9 +4,7 @@ use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, Ten
 use onnx_runtime_ir::{DataType, Node};
 
 use super::check_arity;
-use crate::dtype::{
-    FloatElem, to_dense_f32_widen, to_dense_float, write_dense_f32_narrow, write_dense_float,
-};
+use crate::dtype::{FloatElem, to_dense_f32_widen, to_dense_float, write_dense_float};
 
 const SELU_ALPHA_DEFAULT: f32 = 1.673_263_2;
 const SELU_GAMMA_DEFAULT: f32 = 1.050_701;
@@ -463,9 +461,9 @@ impl Kernel for ActivationKernel {
                     crate::kernels::simd_activations::selu_f32_slice(i, o, alpha, gamma);
                 })
             }
-            // `Swish(alpha)` with alpha != 1 is the only activation left on the
-            // generic path; `SwishFactory` canonicalises alpha == 1 to SiLU.
-            _ => false,
+            // `Swish(alpha)` with alpha != 1 stays on its exact stable formula;
+            // `SwishFactory` canonicalizes alpha == 1 to `Silu`.
+            Activation::Swish { .. } => false,
         };
         if ran {
             return Ok(());
@@ -477,26 +475,87 @@ impl Kernel for ActivationKernel {
                 .collect::<Vec<_>>();
             return write_dense_float::<f64>(&mut outputs[0], &y);
         }
-        let input = to_dense_f32_widen(self.activation.name(), &inputs[0])?;
-        let y = if matches!(self.activation, Activation::Silu) {
-            let mut output = vec![0.0; input.len()];
-            silu_f32_slice(&input, &mut output);
-            output
-        } else if let Activation::Celu { alpha, .. } = self.activation {
-            let mut output = vec![0.0; input.len()];
-            crate::kernels::simd_activations::celu_f32_slice(&input, &mut output, alpha);
-            output
-        } else if matches!(self.activation, Activation::Mish) {
-            let mut output = vec![0.0; input.len()];
-            crate::kernels::simd_activations::mish_f32_slice(&input, &mut output);
-            output
-        } else {
-            input
-                .iter()
-                .map(|x| self.activation.apply(*x))
-                .collect::<Vec<_>>()
+        let op = self.activation.name();
+        let input = to_dense_f32_widen(op, &inputs[0])?;
+        let prepared = match self.activation {
+            Activation::Silu => crate::kernels::simd_activations::prepare_mapped_reading(
+                op,
+                &mut outputs[0],
+                &input,
+                &[],
+                silu_f32_slice,
+            )?,
+            Activation::Celu { alpha, .. } => {
+                crate::kernels::simd_activations::prepare_mapped_reading(
+                    op,
+                    &mut outputs[0],
+                    &input,
+                    &[],
+                    |i, o| crate::kernels::simd_activations::celu_f32_slice(i, o, alpha),
+                )?
+            }
+            Activation::Mish => crate::kernels::simd_activations::prepare_mapped_reading(
+                op,
+                &mut outputs[0],
+                &input,
+                &[],
+                crate::kernels::simd_activations::mish_f32_slice,
+            )?,
+            Activation::Elu { alpha } => crate::kernels::simd_activations::prepare_mapped_reading(
+                op,
+                &mut outputs[0],
+                &input,
+                &[],
+                |i, o| crate::kernels::simd_activations::elu_f32_slice(i, o, alpha),
+            )?,
+            Activation::LeakyRelu { alpha } => {
+                crate::kernels::simd_activations::prepare_mapped_reading(
+                    op,
+                    &mut outputs[0],
+                    &input,
+                    &[],
+                    |i, o| crate::kernels::simd_activations::leaky_relu_f32_slice(i, o, alpha),
+                )?
+            }
+            Activation::HardSigmoid { alpha, beta } => {
+                crate::kernels::simd_activations::prepare_mapped_reading(
+                    op,
+                    &mut outputs[0],
+                    &input,
+                    &[],
+                    |i, o| {
+                        crate::kernels::simd_activations::hard_sigmoid_f32_slice(i, o, alpha, beta)
+                    },
+                )?
+            }
+            Activation::ThresholdedRelu { alpha } => {
+                crate::kernels::simd_activations::prepare_mapped_reading(
+                    op,
+                    &mut outputs[0],
+                    &input,
+                    &[],
+                    |i, o| {
+                        crate::kernels::simd_activations::thresholded_relu_f32_slice(i, o, alpha)
+                    },
+                )?
+            }
+            Activation::Selu { alpha, gamma } => {
+                crate::kernels::simd_activations::prepare_mapped_reading(
+                    op,
+                    &mut outputs[0],
+                    &input,
+                    &[],
+                    |i, o| crate::kernels::simd_activations::selu_f32_slice(i, o, alpha, gamma),
+                )?
+            }
+            Activation::Swish { .. } => {
+                let activation = self.activation;
+                let y = input.iter().map(|x| activation.apply(*x)).collect();
+                crate::kernels::simd_activations::PreparedMapped::Owned(y)
+            }
         };
-        write_dense_f32_narrow(self.activation.name(), &mut outputs[0], &y)
+        drop(input);
+        crate::kernels::simd_activations::finish_mapped(op, &mut outputs[0], prepared)
     }
 
     fn supports_strided_input(&self, _input_idx: usize) -> bool {
@@ -571,52 +630,7 @@ fn contiguous_f32(
     let input = unsafe { std::slice::from_raw_parts(in_ptr, n) };
     let out_uninit =
         unsafe { std::slice::from_raw_parts_mut(out_ptr.cast::<std::mem::MaybeUninit<f32>>(), n) };
-
-    const STAGE_CHUNK: usize = 8192;
-    const MIN_SIMD_TAIL: usize = crate::kernels::simd_activations::SIMD_MIN_LEN;
-    let run_staged = |src: &[f32], dst: &mut [std::mem::MaybeUninit<f32>]| {
-        let len = src.len();
-        let mut stage = [0.0f32; STAGE_CHUNK + MIN_SIMD_TAIL];
-        let mut start = 0;
-        while start < len {
-            let mut end = (start + STAGE_CHUNK).min(len);
-            if len - end < MIN_SIMD_TAIL {
-                end = len;
-            }
-            let chunk_len = end - start;
-            let buf = &mut stage[..chunk_len];
-            kernel(&src[start..end], buf);
-            // SAFETY: `dst[start..end]` is disjoint from `buf` and covers
-            // `chunk_len` aligned writable `f32` slots.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    buf.as_ptr(),
-                    dst[start..end].as_mut_ptr().cast::<f32>(),
-                    chunk_len,
-                );
-            }
-            start = end;
-        }
-    };
-
-    #[cfg(not(miri))]
-    {
-        const PAR_MIN_LEN: usize = crate::kernels::simd_activations::PAR_MIN_LEN;
-        const PAR_CHUNK: usize = 262_144;
-        if n >= PAR_MIN_LEN {
-            crate::task_runtime::chunks_mut(out_uninit, PAR_CHUNK, 1, |chunk, dst_chunk| {
-                let start = chunk * PAR_CHUNK;
-                let end = start + dst_chunk.len();
-                crate::kernels::simd_activations::serial_scope(|| {
-                    run_staged(&input[start..end], dst_chunk);
-                });
-            });
-            return true;
-        }
-    }
-    crate::kernels::simd_activations::serial_scope(|| {
-        run_staged(input, out_uninit);
-    });
+    crate::kernels::simd_activations::write_f32_staged_uninit(input, out_uninit, kernel);
     true
 }
 
@@ -1676,6 +1690,97 @@ mod tests {
         for (&g, &x) in silu_got.iter().zip(&src) {
             let want = silu(x);
             assert!((g - want).abs() <= 1e-5, "silu({x}): {g} vs {want}");
+        }
+    }
+
+    #[test]
+    fn bf16_and_aliased_activations_match_scalar_above_simd_threshold() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
+
+        let n = 64usize;
+        let shape = [n];
+        let strides = [1i64];
+        let xs: Vec<f32> = (0..n).map(|i| -4.0 + i as f32 * 0.13).collect();
+        let activations = [
+            Activation::Silu,
+            Activation::Elu { alpha: 1.2 },
+            Activation::Selu {
+                alpha: SELU_ALPHA_DEFAULT,
+                gamma: SELU_GAMMA_DEFAULT,
+            },
+            Activation::LeakyRelu { alpha: 0.1 },
+            Activation::HardSigmoid {
+                alpha: 0.2,
+                beta: 0.5,
+            },
+            Activation::ThresholdedRelu { alpha: 0.5 },
+            Activation::Celu {
+                alpha: 1.2,
+                require_same_dtype: false,
+            },
+            Activation::Mish,
+            Activation::Swish { alpha: 1.702 },
+            Activation::Swish { alpha: -0.5 },
+        ];
+        for activation in activations {
+            // BF16 fused narrowing onto uninitialized output storage.
+            let x_bf16 = Owned::bf16(&shape, &xs);
+            let rounded = x_bf16.to_bf16_as_f32();
+            let mut uninit = vec![std::mem::MaybeUninit::<u16>::uninit(); n];
+            let mut out_view = TensorMut::new(
+                DevicePtrMut(uninit.as_mut_ptr().cast()),
+                DataType::BFloat16,
+                &shape,
+                &strides,
+                DeviceId::cpu(),
+            );
+            ActivationKernel { activation }
+                .execute(&[x_bf16.view()], std::slice::from_mut(&mut out_view))
+                .unwrap();
+            let got_bf16: Vec<f32> = uninit
+                .into_iter()
+                .map(|slot| half::bf16::from_bits(unsafe { slot.assume_init() }).to_f32())
+                .collect();
+            for (idx, (&x, &g)) in rounded.iter().zip(&got_bf16).enumerate() {
+                let want = half::bf16::from_f32(activation.apply(x)).to_f32();
+                let tol = (want.abs() * 2e-2).max(1e-2);
+                assert!(
+                    (g - want).abs() <= tol,
+                    "{} bf16 idx={idx} x={x}: got={g} want={want}",
+                    activation.name()
+                );
+            }
+
+            // Exact in-place aliased f32 storage.
+            let mut aliased = xs.clone();
+            let ptr = aliased.as_mut_ptr();
+            let iv = TensorView::new(
+                DevicePtr(ptr.cast()),
+                DataType::Float32,
+                &shape,
+                &strides,
+                DeviceId::cpu(),
+            );
+            let mut ov = TensorMut::new(
+                DevicePtrMut(ptr.cast()),
+                DataType::Float32,
+                &shape,
+                &strides,
+                DeviceId::cpu(),
+            );
+            ActivationKernel { activation }
+                .execute(&[iv], std::slice::from_mut(&mut ov))
+                .unwrap();
+            for (idx, (&x, &g)) in xs.iter().zip(&aliased).enumerate() {
+                let want = activation.apply(x);
+                let tol = (want.abs() * 1e-5).max(1e-5);
+                assert!(
+                    (g - want).abs() <= tol,
+                    "{} aliased f32 idx={idx} x={x}: got={g} want={want}",
+                    activation.name()
+                );
+            }
         }
     }
 
