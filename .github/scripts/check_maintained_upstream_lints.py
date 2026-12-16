@@ -15,7 +15,7 @@ import time
 import tomllib
 
 from maintained_lint import (
-    Comparison, PACKAGES, ProvenanceError, stage_originals, digest,
+    Comparison, PACKAGES, ProvenanceError, stage_originals, digest, json_lines,
     records, require, workspace_context, source_inventory, validate_minijinja_pair,
 )
 
@@ -262,13 +262,13 @@ def main():
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     prefix = cargo_parts(command)
     require_serial_collection(command)
-    channel = tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
+    channel = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
     original_env = os.environ.copy()
     original_env.setdefault("RUSTUP_TOOLCHAIN", channel)
     requested = next((value for value in prefix[1:] if value.startswith("+")), None)
     compiler_probe = ["rustc"] + ([requested] if requested else []) + ["-vV"]
-    pinned = subprocess.check_output(["rustc", "+" + channel, "-vV"], cwd=ROOT, env=original_env, text=True)
-    require(subprocess.check_output(compiler_probe, cwd=ROOT, env=original_env, text=True) == pinned, "caller compiler differs from the repository pin; do not silently switch another workspace check to a different toolchain")
+    pinned = subprocess.check_output(["rustc", "+" + channel, "-vV"], cwd=ROOT, env=original_env, text=True, encoding="utf-8")
+    require(subprocess.check_output(compiler_probe, cwd=ROOT, env=original_env, text=True, encoding="utf-8") == pinned, "caller compiler differs from the repository pin; do not silently switch another workspace check to a different toolchain")
     suppression = " ".join([*command, original_env.get("RUSTFLAGS", ""), original_env.get("CARGO_ENCODED_RUSTFLAGS", "").replace("\x1f", " ")])
     require(not re.search(r"--cap-lints|(?<!\S)(?:-A|--allow)(?:=|\s|warnings|clippy::)", suppression), "global lint cap/allow cannot prove new-code lint coverage")
     require(not original_env.get("CLIPPY_ARGS"), "preconfigured CLIPPY_ARGS obscures actual full-graph coverage; pass the explicit strict command")
@@ -285,17 +285,17 @@ def main():
         require(output.is_relative_to(ROOT / "target"), "lint output inside the source tree must live under ignored target/; otherwise it would change the captured source inventory")
         require(subprocess.run(["git", "check-ignore", "--quiet", "--no-index", str(output.relative_to(ROOT) / "receipt.json")], cwd=ROOT).returncode == 0, "lint output is not actually ignored; use external or ignored target output")
     source = source_inventory(ROOT, output)
-    toolchain = subprocess.check_output(compiler_probe, cwd=ROOT, env=original_env, text=True)
+    toolchain = subprocess.check_output(compiler_probe, cwd=ROOT, env=original_env, text=True, encoding="utf-8")
     snapshot = {"source_files": source, "toolchain": toolchain, "channel": channel,
                 "command": command, "scope": receipt["scope"]}
-    (output / "snapshot.json").write_text(json.dumps(snapshot, indent=2) + "\n")
+    (output / "snapshot.json").write_text(json.dumps(snapshot, indent=2) + "\n", encoding="utf-8")
     receipt["snapshot_sha256"] = digest((output / "snapshot.json").read_bytes())
     def save():
-        receipt_path.write_text(json.dumps(receipt, indent=2) + "\n")
+        receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     def guard():
         current_source = source_inventory(ROOT, output)
         require(current_source == source, "complete lint source inventory changed (added/removed/name/type/hash/mode/link); keep the failed receipt and refreeze")
-        require(subprocess.check_output(compiler_probe, cwd=ROOT, env=original_env, text=True) == toolchain, "actual repository toolchain changed during lint execution")
+        require(subprocess.check_output(compiler_probe, cwd=ROOT, env=original_env, text=True, encoding="utf-8") == toolchain, "actual repository toolchain changed during lint execution")
     def run(name, argv, cwd=ROOT, env=collection_env):
         guard()
         log = output / (name + ".log")
@@ -333,17 +333,16 @@ def main():
         for utility, expected in expected_tests.items():
             test_command = prefix + ["test", *base_flags, "--bin", utility]
             discovery = run(utility + "-discovery", test_command + ["--", "--list"], env=helper_env)
-            require(set(re.findall(r"^(.*): test$", discovery.read_text(), re.M)) == set(expected), "host provenance positive discovery changed or selected zero tests")
+            require(set(re.findall(r"^(.*): test$", discovery.read_text(encoding="utf-8"), re.M)) == set(expected), "host provenance positive discovery changed or selected zero tests")
             for index, selector in enumerate(expected):
                 log = run(utility + "-exact-" + str(index), test_command + ["--", selector, "--exact", "--test-threads=1"], env=helper_env)
-                require("test result: ok. 1 passed; 0 failed; 0 ignored;" in log.read_text(), "host provenance control did not execute exactly once")
+                require("test result: ok. 1 passed; 0 failed; 0 ignored;" in log.read_text(encoding="utf-8"), "host provenance control did not execute exactly once")
         extension = ".exe" if os.name == "nt" else ""
         helper = helper_target / host / "debug" / ("maintained_source_context" + extension)
         wrapper = helper_target / host / "debug" / ("maintained_lint_rustc" + extension)
         receipt["host_tool_sha256"] = {str(path): digest(path.read_bytes()) for path in (helper, wrapper)}
         metadata_log = run("current-exact-workspace-targets", prefix + ["metadata", "--locked", "--no-deps", "--format-version=1"] + (["--offline"] if "--offline" in command else []))
-        metadata_rows = [json.loads(line) for line in metadata_log.read_text().splitlines() if line.startswith("{")]
-        metadata_rows = [row for row in metadata_rows if "packages" in row and "workspace_members" in row]
+        metadata_rows = [row for row in json_lines(metadata_log, strict_json=True) if "packages" in row and "workspace_members" in row]
         require(len(metadata_rows) == 1, "Cargo workspace metadata is absent or ambiguous")
         metadata = metadata_rows[0]
         validate_minijinja_pair(metadata, ROOT)
@@ -371,14 +370,14 @@ def main():
             return 0
         baseline = output / "original"
         sources, closure = stage_originals(ROOT, baseline, current_log, metadata)
-        (output / "original-source-proof.json").write_text(json.dumps(sources, indent=2) + "\n")
+        (output / "original-source-proof.json").write_text(json.dumps(sources, indent=2) + "\n", encoding="utf-8")
         baseline_env = collection_env.copy()
         baseline_env["RUSTUP_TOOLCHAIN"] = channel
         baseline_env["CARGO_TARGET_DIR"] = str(output / "original-target")
         original_units = output / "original-units"
         original_units.mkdir()
         baseline_env["NXRT_MAINTAINED_LINT_TRACE_DIR"] = str(original_units)
-        require(subprocess.check_output(["rustc", "-vV"], cwd=baseline, env=baseline_env, text=True) == toolchain, "baseline compiler is not the actual pinned repository compiler")
+        require(subprocess.check_output(["rustc", "-vV"], cwd=baseline, env=baseline_env, text=True, encoding="utf-8") == toolchain, "baseline compiler is not the actual pinned repository compiler")
         # Same entire declared Cargo workspace/targets/features, not a guessed
         # max-feature union. Other source is scaffolding only: every real
         # non-maintained warning was retained above and still fails below.
@@ -402,8 +401,7 @@ def main():
                 cleaned.append(value)
             index += 1
         baseline_metadata_log = run("original-exact-workspace-targets", prefix + ["metadata", "--locked", "--no-deps", "--format-version=1"] + (["--offline"] if "--offline" in command else []), cwd=baseline, env=baseline_env)
-        rows = [json.loads(line) for line in baseline_metadata_log.read_text().splitlines() if line.startswith("{")]
-        rows = [row for row in rows if "packages" in row and "workspace_members" in row]
+        rows = [row for row in json_lines(baseline_metadata_log, strict_json=True) if "packages" in row and "workspace_members" in row]
         require(len(rows) == 1, "baseline workspace target graph is absent or ambiguous")
         validate_minijinja_pair(rows[0], baseline)
         require(workspace_context(metadata, ROOT) == workspace_context(rows[0], baseline), "baseline manifest/dependency/target graph is not exactly the actual current workspace; keep this failure instead of assuming host/target feature roles")
@@ -419,7 +417,7 @@ def main():
         comparison = Comparison(ROOT, baseline, sources, helper).compare(
             current_log, baseline_log, current_units=current_units, original_units=original_units,
             current_metadata=metadata, original_metadata=rows[0])
-        (output / "differential.json").write_text(json.dumps(comparison, indent=2) + "\n")
+        (output / "differential.json").write_text(json.dumps(comparison, indent=2) + "\n", encoding="utf-8")
         receipt["differential_sha256"] = digest((output / "differential.json").read_bytes())
         require_comparison_passed(comparison, output / "differential.json")
         strict, routed = strict_remaining(command)
