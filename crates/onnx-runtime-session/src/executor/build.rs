@@ -79,6 +79,7 @@ pub(super) fn run_ep_scoped_passes(
     graph: &mut Graph,
     weights: &Arc<WeightStore>,
     ep: &dyn ExecutionProvider,
+    preserve_single_opset: bool,
 ) -> Result<()> {
     let mut passes = ep.partition_preparation_passes();
     passes.extend(ep.custom_passes());
@@ -89,7 +90,17 @@ pub(super) fn run_ep_scoped_passes(
     let resolver = Arc::new(WeightStoreInitializerResolver(Arc::clone(weights)));
     let context =
         onnx_runtime_ir::graph_rewrite::PassContext::new().with_initializer_resolver(resolver);
-    onnx_runtime_optimizer::run_passes(graph, &passes, &context)?;
+    if preserve_single_opset && crate::reject_mixed_versions_for_ep_context_export(graph).is_ok() {
+        for pass in passes {
+            let snapshot = graph.clone();
+            onnx_runtime_optimizer::run_passes(graph, &[pass], &context)?;
+            if crate::reject_mixed_versions_for_ep_context_export(graph).is_err() {
+                *graph = snapshot;
+            }
+        }
+    } else {
+        onnx_runtime_optimizer::run_passes(graph, &passes, &context)?;
+    }
 
     // Best-effort shape refresh: the passes may have rewritten nodes whose
     // output shapes downstream reads. A *data-dependent* invalidity (e.g. a
@@ -998,6 +1009,7 @@ struct BuildPlacement {
     log_growing_symbols: bool,
     hetero_enabled: bool,
     ordered_probe: bool,
+    preserve_single_opset: bool,
 }
 
 impl BuildPlacement {
@@ -1231,6 +1243,10 @@ impl Executor {
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Cold construction carries immutable load limits and export constraints independently of execution resources."
+    )]
     pub(crate) fn build_ordered(
         graph: Graph,
         weights: Arc<WeightStore>,
@@ -1240,6 +1256,7 @@ impl Executor {
             std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>,
         >,
         runtime_policy: crate::SessionRuntimePolicy,
+        preserve_single_opset: bool,
         limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> Result<Self> {
         Self::build_ordered_with_policy(
@@ -1248,6 +1265,7 @@ impl Executor {
             providers,
             runtime_policy,
             hetero_placement_env_enabled(),
+            preserve_single_opset,
             fallback_ep,
             execution_resources.clone(),
             limits,
@@ -1277,6 +1295,7 @@ impl Executor {
             providers,
             crate::SessionRuntimePolicy::default().with_require_cuda(require_cuda),
             hetero_enabled,
+            false,
             fallback_ep,
             execution_resources,
             limits,
@@ -1293,6 +1312,7 @@ impl Executor {
         providers: crate::ExecutionProviderOrder,
         runtime_policy: crate::SessionRuntimePolicy,
         hetero_enabled: bool,
+        preserve_single_opset: bool,
         fallback_ep: Option<Arc<dyn ExecutionProvider>>,
         execution_resources: Option<
             std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>,
@@ -1333,6 +1353,7 @@ impl Executor {
                         log_growing_symbols,
                         hetero_enabled,
                         ordered_probe: false,
+                        preserve_single_opset,
                     },
                     fallback_ep,
                     node_state_scope: None,
@@ -1357,6 +1378,7 @@ impl Executor {
                         log_growing_symbols,
                         hetero_enabled: false,
                         ordered_probe: false,
+                        preserve_single_opset,
                     },
                     fallback_ep,
                     node_state_scope: None,
@@ -1379,6 +1401,7 @@ impl Executor {
                     log_growing_symbols,
                     hetero_enabled: false,
                     ordered_probe: true,
+                    preserve_single_opset,
                 },
                 fallback_ep.clone(),
                 None,
@@ -1414,6 +1437,7 @@ impl Executor {
                         log_growing_symbols,
                         hetero_enabled,
                         ordered_probe: false,
+                        preserve_single_opset,
                     },
                     fallback_ep,
                     node_state_scope: None,
@@ -1476,6 +1500,7 @@ impl Executor {
                     log_growing_symbols,
                     hetero_enabled: false,
                     ordered_probe: false,
+                    preserve_single_opset,
                 },
                 fallback_ep,
                 None,
@@ -1494,6 +1519,7 @@ impl Executor {
                         log_growing_symbols,
                         hetero_enabled: false,
                         ordered_probe: false,
+                        preserve_single_opset,
                     },
                     fallback_ep: None,
                     node_state_scope: None,
@@ -1579,6 +1605,7 @@ impl Executor {
                     log_growing_symbols: false,
                     hetero_enabled: true,
                     ordered_probe: false,
+                    preserve_single_opset: false,
                 },
                 fallback_ep: None,
                 node_state_scope: Some(child_scope),
@@ -1613,6 +1640,7 @@ impl Executor {
                     log_growing_symbols: runtime_policy.log_growing_symbols,
                     hetero_enabled,
                     ordered_probe: false,
+                    preserve_single_opset: false,
                 },
                 fallback_ep,
                 node_state_scope: None,
@@ -1672,6 +1700,7 @@ impl Executor {
                     log_growing_symbols: runtime_policy.log_growing_symbols,
                     hetero_enabled: hetero_placement_env_enabled(),
                     ordered_probe: false,
+                    preserve_single_opset: false,
                 },
                 fallback_ep,
                 node_state_scope: Some(state),
@@ -1697,6 +1726,7 @@ impl Executor {
             require_cuda,
             log_growing_symbols,
             hetero_enabled,
+            preserve_single_opset,
             ..
         } = placement_mode;
         if let Some(fallback) = &fallback_ep {
@@ -1751,6 +1781,7 @@ impl Executor {
                 log_growing_symbols,
                 hetero_enabled,
                 ordered_probe: false,
+                preserve_single_opset,
             },
             fallback_ep,
             node_state_scope,
@@ -2451,6 +2482,7 @@ impl Executor {
             log_growing_symbols: _,
             hetero_enabled,
             ordered_probe,
+            preserve_single_opset,
         }: BuildPlacement,
         fallback_ep: Option<&Arc<dyn ExecutionProvider>>,
         limits: &onnx_runtime_loader::OnnxLoadLimits,
@@ -2483,7 +2515,7 @@ impl Executor {
         }
         let graph_before_ep_passes = graph.clone();
         let ep_pass_nodes_before = graph.num_nodes();
-        run_ep_scoped_passes(graph, weights, ep.as_ref())?;
+        run_ep_scoped_passes(graph, weights, ep.as_ref(), preserve_single_opset)?;
         let expanded =
             !exclusive && crate::hetero::legalize_declined_model_functions(graph, ep, limits)?;
         if exclusive || expanded {
@@ -2538,7 +2570,7 @@ impl Executor {
             artifact_transaction.rebind(Arc::clone(&cpu), cpu_artifact_config)?;
             *graph = graph_before_ep_passes;
             *ep = cpu;
-            run_ep_scoped_passes(graph, weights, ep.as_ref())?;
+            run_ep_scoped_passes(graph, weights, ep.as_ref(), preserve_single_opset)?;
             let mut assigned_ops = BTreeSet::new();
             report.assigned_node_count = collect_executable_ops(graph, &mut assigned_ops);
             report.assigned_ops = assigned_ops.into_iter().collect();

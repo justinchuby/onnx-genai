@@ -25,9 +25,9 @@ use onnx_runtime_ir::pattern::{
 use onnx_runtime_ir::{Attribute, DataType, Dim, Graph, Node, NodeId, ValueId};
 
 use super::{
-    OPSET_LINEAR_ATTENTION, all_plain_default, extract_scalar_scale, has_op,
-    insert_inline_initializer, is_all_zero_const, is_plain_default_node, is_supported_float,
-    make_standard_node, region_is_closed,
+    OPSET_LINEAR_ATTENTION, all_plain_default, apply_group_replacements, extract_scalar_scale,
+    has_op, insert_inline_initializer, is_all_zero_const, is_plain_default_node,
+    is_supported_float, make_standard_node, region_is_closed,
 };
 use crate::recognition::capture_value;
 
@@ -261,6 +261,10 @@ fn unwrap_4d_to_packed(
 /// Unwrap `decay_factor` (`[B, H, 1, 1]` or `[B, H, d_k, 1]`) produced by `Exp(g)`
 /// (with optional `Reshape`/`Unsqueeze` before or after `Exp`) to extract the
 /// pre-`Exp` log-decay `g` and adapter nodes.
+///
+/// Validates the exact NumPy right-aligned broadcast axes at `s_dec = Mul(s_prev, decay_factor)`
+/// before peeling any adapters so a gate varying across the value dimension `d_v`
+/// (e.g. `[1, 1, 2]` multiplying `[1, 2, 1, 2]`) or missing the head axis is rejected.
 fn unwrap_exp_decay_single_step(
     graph: &Graph,
     decay_factor: ValueId,
@@ -269,6 +273,28 @@ fn unwrap_exp_decay_single_step(
     d_k: usize,
     dtype: DataType,
 ) -> Option<(ValueId, bool, Vec<NodeId>)> {
+    // Prove broadcast alignment at the Mul against `s_prev` ([B, state_heads, d_k, d_v]).
+    let df_shape = graph.value(decay_factor).tensor_shape()?;
+    if df_shape.len() > 4 {
+        return None;
+    }
+    let mut aligned = [Dim::Static(1); 4];
+    let offset = 4 - df_shape.len();
+    for (i, &d) in df_shape.iter().enumerate() {
+        aligned[offset + i] = d;
+    }
+    if aligned[0] != expected_b
+        || aligned[1].as_static() != Some(state_heads)
+        || aligned[3].as_static() != Some(1)
+    {
+        return None;
+    }
+    let per_key_at_mul = match aligned[2].as_static()? {
+        1 => false,
+        k if k == d_k => true,
+        _ => return None,
+    };
+
     // Walk through optional Reshape/Unsqueeze to find `Exp`.
     let mut cur = decay_factor;
     let mut absorbed = Vec::new();
@@ -306,11 +332,12 @@ fn unwrap_exp_decay_single_step(
     for _ in 0..3 {
         let shape = graph.value(cur).tensor_shape()?;
         if shape.len() == 3 && shape[0] == expected_b && shape[1].as_static() == Some(1) {
-            if shape[2].as_static() == Some(state_heads) {
+            if !per_key_at_mul && shape[2].as_static() == Some(state_heads) {
                 return Some((cur, false, absorbed));
             }
-            if shape[2].as_static() == state_heads.checked_mul(d_k) {
-                return Some((cur, true, absorbed));
+            if (per_key_at_mul || d_k == 1) && shape[2].as_static() == state_heads.checked_mul(d_k)
+            {
+                return Some((cur, per_key_at_mul, absorbed));
             }
         }
         let Some(prod) = graph.value(cur).producer() else {
@@ -328,38 +355,46 @@ fn unwrap_exp_decay_single_step(
 
     // Check if `cur` is 4-D `[B, H, 1, 1]` or `[B, H, d_k, 1]` or 2-D `[B, H]`.
     let shape = graph.value(cur).tensor_shape()?;
-    let per_head = (shape.len() == 4
-        && shape[0] == expected_b
-        && shape[1].as_static() == Some(state_heads)
-        && shape[2].as_static() == Some(1)
-        && shape[3].as_static() == Some(1))
-        || (shape.len() == 3
+    if !per_key_at_mul {
+        let per_head = (shape.len() == 4
             && shape[0] == expected_b
             && shape[1].as_static() == Some(state_heads)
-            && shape[2].as_static() == Some(1))
-        || (shape.len() == 2
-            && shape[0] == expected_b
-            && shape[1].as_static() == Some(state_heads));
-    if per_head {
-        return Some((cur, false, absorbed));
+            && shape[2].as_static() == Some(1)
+            && shape[3].as_static() == Some(1))
+            || (shape.len() == 3
+                && shape[0] == expected_b
+                && shape[1].as_static() == Some(state_heads)
+                && shape[2].as_static() == Some(1))
+            || (shape.len() == 2
+                && shape[0] == expected_b
+                && shape[1].as_static() == Some(state_heads));
+        if per_head {
+            return Some((cur, false, absorbed));
+        }
     }
-    let per_key = (shape.len() == 4
-        && shape[0] == expected_b
-        && shape[1].as_static() == Some(state_heads)
-        && shape[2].as_static() == Some(d_k)
-        && shape[3].as_static() == Some(1))
-        || (shape.len() == 3
+    if per_key_at_mul || d_k == 1 {
+        let per_key = (shape.len() == 4
             && shape[0] == expected_b
             && shape[1].as_static() == Some(state_heads)
-            && shape[2].as_static() == Some(d_k));
-    if per_key {
-        return Some((cur, true, absorbed));
+            && shape[2].as_static() == Some(d_k)
+            && shape[3].as_static() == Some(1))
+            || (shape.len() == 3
+                && shape[0] == expected_b
+                && shape[1].as_static() == Some(state_heads)
+                && shape[2].as_static() == Some(d_k));
+        if per_key {
+            return Some((cur, per_key_at_mul, absorbed));
+        }
     }
     None
 }
 
 /// Unwrap `beta` (`[B, H, 1, 1]` or `[B, 1, 1, 1]`) to `[B, 1, H]` or `[B, 1, 1]`
 /// (or a layout-equivalent tensor we can zero-copy reshape for `T=1`).
+///
+/// Validates the exact right-aligned broadcast axes at `delta = Mul(beta, diff)`
+/// against `diff` (`[B, state_heads, 1, d_v]`) before peeling adapters so a gate
+/// varying over `d_v` is rejected.
 fn unwrap_beta_single_step(
     graph: &Graph,
     beta_val: ValueId,
@@ -367,6 +402,27 @@ fn unwrap_beta_single_step(
     state_heads: usize,
     dtype: DataType,
 ) -> Option<(ValueId, usize, Vec<NodeId>)> {
+    let b_shape = graph.value(beta_val).tensor_shape()?;
+    if b_shape.len() > 4 {
+        return None;
+    }
+    let mut aligned = [Dim::Static(1); 4];
+    let offset = 4 - b_shape.len();
+    for (i, &d) in b_shape.iter().enumerate() {
+        aligned[offset + i] = d;
+    }
+    if aligned[0] != expected_b
+        || aligned[2].as_static() != Some(1)
+        || aligned[3].as_static() != Some(1)
+    {
+        return None;
+    }
+    let beta_heads_at_mul = match aligned[1].as_static()? {
+        h if h == state_heads => state_heads,
+        1 => 1,
+        _ => return None,
+    };
+
     let mut cur = beta_val;
     let mut absorbed = Vec::new();
     for _ in 0..3 {
@@ -374,13 +430,12 @@ fn unwrap_beta_single_step(
             return None;
         }
         let shape = graph.value(cur).tensor_shape()?;
-        if shape.len() == 3 && shape[0] == expected_b && shape[1].as_static() == Some(1) {
-            if shape[2].as_static() == Some(state_heads) {
-                return Some((cur, state_heads, absorbed));
-            }
-            if shape[2].as_static() == Some(1) {
-                return Some((cur, 1, absorbed));
-            }
+        if shape.len() == 3
+            && shape[0] == expected_b
+            && shape[1].as_static() == Some(1)
+            && shape[2].as_static() == Some(beta_heads_at_mul)
+        {
+            return Some((cur, beta_heads_at_mul, absorbed));
         }
         let Some(prod) = graph.value(cur).producer() else {
             break;
@@ -395,33 +450,20 @@ fn unwrap_beta_single_step(
         }
     }
     let shape = graph.value(cur).tensor_shape()?;
-    let is_per_head = (shape.len() == 4
+    let matches_layout = (shape.len() == 4
         && shape[0] == expected_b
-        && shape[1].as_static() == Some(state_heads)
+        && shape[1].as_static() == Some(beta_heads_at_mul)
         && shape[2].as_static() == Some(1)
         && shape[3].as_static() == Some(1))
         || (shape.len() == 3
             && shape[0] == expected_b
-            && shape[1].as_static() == Some(state_heads)
+            && shape[1].as_static() == Some(beta_heads_at_mul)
             && shape[2].as_static() == Some(1))
         || (shape.len() == 2
             && shape[0] == expected_b
-            && shape[1].as_static() == Some(state_heads));
-    if is_per_head {
-        return Some((cur, state_heads, absorbed));
-    }
-    let is_shared = (shape.len() == 4
-        && shape[0] == expected_b
-        && shape[1].as_static() == Some(1)
-        && shape[2].as_static() == Some(1)
-        && shape[3].as_static() == Some(1))
-        || (shape.len() == 3
-            && shape[0] == expected_b
-            && shape[1].as_static() == Some(1)
-            && shape[2].as_static() == Some(1))
-        || (shape.len() == 2 && shape[0] == expected_b && shape[1].as_static() == Some(1));
-    if is_shared {
-        return Some((cur, 1, absorbed));
+            && shape[1].as_static() == Some(beta_heads_at_mul));
+    if matches_layout {
+        return Some((cur, beta_heads_at_mul, absorbed));
     }
     None
 }
@@ -827,8 +869,7 @@ fn apply_single_step_plans(graph: &mut Graph, plans: Vec<PlannedSingleStep>) -> 
         return false;
     }
     let mut counter = 0usize;
-    let mut replacements = Vec::with_capacity(plans.len());
-    let mut post_reshapes: Vec<Node> = Vec::new();
+    let mut groups: Vec<(Vec<NodeId>, Vec<Node>)> = Vec::with_capacity(plans.len());
 
     for plan in plans {
         let q = ensure_3d_t1(
@@ -890,6 +931,7 @@ fn apply_single_step_plans(graph: &mut Graph, plans: Vec<PlannedSingleStep>) -> 
             attrs.insert("v_num_heads".into(), Attribute::Int(vh as i64));
         }
 
+        let mut post_reshape = None;
         let la_y_out = if plan.y_is_3d {
             plan.y_out
         } else {
@@ -916,14 +958,13 @@ fn apply_single_step_plans(graph: &mut Graph, plans: Vec<PlannedSingleStep>) -> 
             counter += 1;
             let shape_val =
                 insert_inline_initializer(graph, shape_name, DataType::Int64, vec![4], bytes);
-            let reshape_back = make_standard_node(
+            post_reshape = Some(make_standard_node(
                 "Reshape",
                 14,
                 vec![Some(tmp_3d), Some(shape_val)],
                 vec![Some(plan.y_out)],
                 HashMap::new(),
-            );
-            post_reshapes.push(reshape_back);
+            ));
             tmp_3d
         };
 
@@ -934,28 +975,14 @@ fn apply_single_step_plans(graph: &mut Graph, plans: Vec<PlannedSingleStep>) -> 
             vec![Some(la_y_out), Some(plan.s_out)],
             attrs,
         );
-        replacements.push((plan.nodes_to_remove, fused));
+        let mut new_nodes = vec![fused];
+        if let Some(reshape) = post_reshape {
+            new_nodes.push(reshape);
+        }
+        groups.push((plan.nodes_to_remove, new_nodes));
     }
 
-    // Apply main replacements, then insert post-reshapes if any.
-    let graph_outputs: HashSet<ValueId> = graph.outputs().iter().copied().collect();
-    if post_reshapes.is_empty() {
-        graph.replace_node_groups(replacements, &graph_outputs);
-    } else {
-        // When a post-reshape owns `plan.y_out`, remove the old nodes and insert
-        // the LinearAttention + post-Reshape directly so `plan.y_out` keeps its
-        // exact producer SSA link.
-        for (old_nodes, fused) in replacements {
-            for &id in &old_nodes {
-                graph.remove_node(id);
-            }
-            graph.insert_node(fused);
-        }
-        for reshape in post_reshapes {
-            graph.insert_node(reshape);
-        }
-    }
-    true
+    apply_group_replacements(graph, groups)
 }
 
 // ─── Multi-step Scan -> LinearAttention collapse ─────────────────────────────
@@ -985,12 +1012,14 @@ fn fuse_scan_linear_attention(graph: &mut Graph, ctx: &PassContext) -> Result<bo
     if replacements.is_empty() {
         return Ok(false);
     }
-    for (scan_id, fused) in replacements {
-        graph.retain_subgraphs(|(owner, _), _| *owner != scan_id);
-        graph.remove_node(scan_id);
-        graph.insert_node(fused);
-    }
-    Ok(true)
+    let groups: Vec<(Vec<NodeId>, Vec<Node>)> = replacements
+        .into_iter()
+        .map(|(scan_id, fused)| {
+            graph.retain_subgraphs(|(owner, _), _| *owner != scan_id);
+            (vec![scan_id], vec![fused])
+        })
+        .collect();
+    Ok(apply_group_replacements(graph, groups))
 }
 
 fn try_match_scan_linear_attention(

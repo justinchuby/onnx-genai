@@ -568,13 +568,165 @@ fn unwrap_gather_by_position_ids(
     Some((*cache, *pos_ids))
 }
 
+/// Prove that an integer index tensor `val` cannot contain negative values
+/// (and when `upper_bound` is known for a constant tensor, stays in bounds).
+/// Required before folding `Gather(cache, pos, axis=0)` into `RotaryEmbedding`
+/// because ONNX `Gather` accepts negative indices whereas `RotaryEmbedding`
+/// rejects negative `position_ids`.
+fn is_provably_nonnegative_indices(
+    graph: &Graph,
+    val: ValueId,
+    ctx: &PassContext,
+    depth: usize,
+) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    let v = graph.value(val);
+    if matches!(
+        v.dtype(),
+        DataType::Uint8 | DataType::Uint16 | DataType::Uint32 | DataType::Uint64
+    ) {
+        return true;
+    }
+    if let Some(elems) = read_all_i64_elements(graph, val, ctx) {
+        return elems.iter().all(|&x| x >= 0);
+    }
+    let Some(prod) = v.producer() else {
+        return false;
+    };
+    let node = graph.node(prod);
+    if !is_plain_default_node(node) {
+        return false;
+    }
+    match node.op_type.as_str() {
+        "Range" => {
+            let [Some(start), _, Some(delta)] = node.inputs() else {
+                return false;
+            };
+            let s = read_i64_vector(graph, *start, ctx);
+            let d = read_i64_vector(graph, *delta, ctx);
+            matches!((s.as_deref(), d.as_deref()), (Some([s0]), Some([d0])) if *s0 >= 0 && *d0 > 0)
+        }
+        "Clip" => {
+            let Some(min_val) = node.inputs().get(1).copied().flatten() else {
+                return false;
+            };
+            read_i64_vector(graph, min_val, ctx).is_some_and(|m| m.len() == 1 && m[0] >= 0)
+        }
+        "Cast" => node
+            .inputs()
+            .first()
+            .copied()
+            .flatten()
+            .is_some_and(|src| is_provably_nonnegative_indices(graph, src, ctx, depth + 1)),
+        "ArgMax" | "ArgMin" | "NonZero" | "Shape" | "Size" => true,
+        "Reshape" | "Unsqueeze" | "Squeeze" | "Slice" | "Expand" | "Tile" | "Identity"
+        | "Transpose" => node
+            .inputs()
+            .first()
+            .copied()
+            .flatten()
+            .is_some_and(|src| is_provably_nonnegative_indices(graph, src, ctx, depth + 1)),
+        _ => false,
+    }
+}
+
+/// Read all elements of a constant N-D Int64/Int32 tensor (from initializer or
+/// `Constant` node) for nonnegativity verification.
+fn read_all_i64_elements(graph: &Graph, value: ValueId, ctx: &PassContext) -> Option<Vec<i64>> {
+    if graph.inputs().contains(&value) {
+        return None;
+    }
+    let decode = |dtype: DataType, dims: &[usize], data: &[u8]| -> Option<Vec<i64>> {
+        let numel = onnx_runtime_ir::checked_numel(dims)?;
+        match dtype {
+            DataType::Int64 => {
+                if data.len() != numel.checked_mul(8)? {
+                    return None;
+                }
+                data.chunks_exact(8)
+                    .map(|c| Some(i64::from_le_bytes(c.try_into().ok()?)))
+                    .collect()
+            }
+            DataType::Int32 => {
+                if data.len() != numel.checked_mul(4)? {
+                    return None;
+                }
+                data.chunks_exact(4)
+                    .map(|c| Some(i64::from(i32::from_le_bytes(c.try_into().ok()?))))
+                    .collect()
+            }
+            _ => None,
+        }
+    };
+    if let Some(weight) = graph.initializers().get(&value) {
+        return decode(
+            weight.dtype(),
+            weight.dims(),
+            ctx.initializer_bytes(weight)?,
+        );
+    }
+    let prod = graph.value(value).producer()?;
+    let node = graph.node(prod);
+    if !is_plain_default_node(node) || node.op_type != "Constant" {
+        return None;
+    }
+    if let Some(Attribute::Tensor(tensor)) = node.attr("value") {
+        return decode(tensor.dtype, &tensor.dims, &tensor.data);
+    }
+    None
+}
+
 #[derive(Clone, Copy, Debug)]
 struct CacheSpec {
+    x_is_4d: bool,
+    has_trailing_unit_dim: bool,
     expected_b: Dim,
     expected_s: Dim,
     half: usize,
     dtype: DataType,
     needs_dedup: bool,
+}
+
+/// Prove that `cache_val`'s shape right-aligned against the `Mul` operand's
+/// shape broadcasts along `[B, 1, S, width]` (for 4-D `X`) or `[B, S, width]`
+/// (for 3-D `X`), never varying along the head axis `H` or broadcasting across
+/// a non-unit batch dimension `B`.
+fn cache_broadcast_aligns_with_rope(graph: &Graph, cache_val: ValueId, spec: CacheSpec) -> bool {
+    let Some(c_shape) = graph.value(cache_val).tensor_shape() else {
+        return false;
+    };
+    let expected_width = if spec.needs_dedup {
+        spec.half * 2
+    } else {
+        spec.half
+    };
+    let base_rank = if spec.x_is_4d { 4 } else { 3 };
+    let target_rank = base_rank + usize::from(spec.has_trailing_unit_dim);
+    if c_shape.len() > target_rank {
+        return false;
+    }
+    let mut aligned = vec![Dim::Static(1); target_rank];
+    let offset = target_rank - c_shape.len();
+    for (i, &d) in c_shape.iter().enumerate() {
+        aligned[offset + i] = d;
+    }
+    if spec.has_trailing_unit_dim && aligned[base_rank].as_static() != Some(1) {
+        return false;
+    }
+    if spec.x_is_4d {
+        // [B, H, S, width]: batch == B, head == 1, seq == S, dim == expected_width.
+        aligned[0] == spec.expected_b
+            && aligned[1].as_static() == Some(1)
+            && aligned[2] == spec.expected_s
+            && aligned[3].as_static() == Some(expected_width)
+    } else {
+        // [B, S, width]: batch == B, seq == S, dim == expected_width.
+        aligned[0] == spec.expected_b
+            && aligned[1] == spec.expected_s
+            && aligned[2].as_static() == Some(expected_width)
+    }
 }
 
 fn resolve_single_cache_3d(
@@ -662,11 +814,22 @@ fn resolve_rotary_cache(
     spec: CacheSpec,
     ctx: &PassContext,
 ) -> Option<ResolvedRotaryCache> {
+    // Prove broadcast axis alignment at the original Mul operands BEFORE
+    // peeling any Unsqueeze/Reshape adapters.
+    if !cache_broadcast_aligns_with_rope(graph, cos_val, spec)
+        || !cache_broadcast_aligns_with_rope(graph, sin_val, spec)
+    {
+        return None;
+    }
+
     let cos_src = resolve_single_cache_3d(graph, cos_val, spec, ctx)?;
     let sin_src = resolve_single_cache_3d(graph, sin_val, spec, ctx)?;
 
-    // Check if BOTH resolved 3D caches come from `Gather(cache_2d, position_ids, axis=0)`
-    // sharing the exact same `position_ids` tensor -> fold into 4-input RotaryEmbedding.
+    // Fold `Gather(cache_2d, position_ids, axis=0)` into RotaryEmbedding's 4th
+    // input ONLY when both tables share identical shapes AND `position_ids` is
+    // proven nonnegative (Gather accepts negative indices like -1, whereas
+    // RotaryEmbedding rejects them). Otherwise keep the Gather nodes and feed
+    // their 3-D outputs to RotaryEmbedding.
     if let (CacheSource::Direct(c3d), CacheSource::Direct(s3d)) = (&cos_src, &sin_src)
         && let (Some((c2d, pos_c)), Some((s2d, pos_s))) = (
             unwrap_gather_by_position_ids(
@@ -687,6 +850,8 @@ fn resolve_rotary_cache(
             ),
         )
         && pos_c == pos_s
+        && graph.value(c2d).tensor_shape() == graph.value(s2d).tensor_shape()
+        && is_provably_nonnegative_indices(graph, pos_c, ctx, 0)
     {
         return Some(ResolvedRotaryCache {
             cos: CacheSource::Direct(c2d),
@@ -1166,11 +1331,17 @@ fn build_rotary_plan(
         (x_rot_shape[0], x_rot_shape[1], Some(1i64))
     };
 
+    let has_trailing_unit_dim = matches!(
+        variant,
+        RopeVariant::InterleavedReshapeSplit { squeezed: false }
+    );
     let Some(cache) = resolve_rotary_cache(
         graph,
         cos_val,
         sin_val,
         CacheSpec {
+            x_is_4d: rank == 4,
+            has_trailing_unit_dim,
             expected_b: batch_dim,
             expected_s: seq_dim,
             half,

@@ -72,11 +72,20 @@ pub use standard_fusion::{StandardOpFusion, StandardOpFusionConfig};
 /// `onnx-torch-importer`), emitting only standard `ai.onnx` operators supported
 /// across execution providers.
 pub fn standard_fusion_passes() -> Vec<Box<dyn OptimizationPass>> {
+    standard_fusion_passes_with_config(StandardOpFusionConfig::default())
+}
+
+/// Same pipeline as [`standard_fusion_passes`] with an explicit
+/// [`StandardOpFusionConfig`] (for example `allow_opset_bump: false` when
+/// exporting a single-opset ONNX/EPContext artifact).
+pub fn standard_fusion_passes_with_config(
+    config: StandardOpFusionConfig,
+) -> Vec<Box<dyn OptimizationPass>> {
     vec![
         Box::new(GroupedMatMulTransposeFusion),
         Box::new(ConstantFolding),
         Box::new(DeadNodeElimination),
-        Box::new(StandardOpFusion::new()),
+        Box::new(StandardOpFusion::with_config(config)),
         Box::new(ConstantFolding),
         Box::new(DeadNodeElimination),
     ]

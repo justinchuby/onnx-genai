@@ -551,8 +551,29 @@ fn parity_4d_attention_unmasked_and_masked() {
             &[1, 2, 3, 5],
         );
         let sm_in = if masked {
-            let mask = g.create_named_value("mask", DataType::Float32, static_shape([1, 1, 3, 5]));
-            g.add_input(mask);
+            // Constant causal/finite mask with at least one finite entry per row.
+            let mask = f32_init(
+                &mut g,
+                "mask",
+                &[1, 1, 3, 5],
+                &[
+                    0.0,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                    0.0,
+                    0.0,
+                    -1.0,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                    0.0,
+                    0.0,
+                    0.0,
+                    -0.5,
+                    -10.0,
+                ],
+            );
             op(
                 &mut g,
                 "Add",
@@ -597,20 +618,8 @@ fn parity_4d_attention_unmasked_and_masked() {
             &(0..40).map(|i| (i as f32) * 0.05 - 1.0).collect::<Vec<_>>(),
         )
         .unwrap();
-        let m_t = Tensor::from_f32(
-            &[1, 1, 3, 5],
-            &[
-                0.0, -1.0, -2.0, -10.0, -10.0, 0.0, 0.0, -1.0, -10.0, -10.0, 0.0, 0.0, 0.0, -0.5,
-                -10.0,
-            ],
-        )
-        .unwrap();
 
-        let feeds: Vec<(&str, &Tensor)> = if masked {
-            vec![("Q", &q_t), ("K", &k_t), ("V", &v_t), ("mask", &m_t)]
-        } else {
-            vec![("Q", &q_t), ("K", &k_t), ("V", &v_t)]
-        };
+        let feeds: Vec<(&str, &Tensor)> = vec![("Q", &q_t), ("K", &k_t), ("V", &v_t)];
         assert_fusion_parity(
             &format!("Attention(masked={masked})"),
             g,
@@ -1498,4 +1507,369 @@ fn negative_unclosed_intermediate_is_not_falsely_fused() {
         0,
         1e-6,
     );
+}
+
+// ─── 9. End-to-end regression tests for PR #3596 soundness fixes ─────────────
+
+/// Bugs #1 + #2 end-to-end:
+/// - Root opset-11 graph has SiLU whose output is consumed ONLY via lexical
+///   capture inside an `If` branch (must NOT be orphaned/deleted by GC).
+/// - Inside the `If` branch, opset-11 `Softmax` (default `axis = 1` on rank 3,
+///   flattening trailing dims) must keep opset-11 semantics after root bumps to 24.
+#[test]
+fn parity_subgraph_lexical_capture_and_opset11_softmax_preserved() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 11);
+    let cond = g.create_named_value("cond", DataType::Bool, static_shape([]));
+    let x = g.create_named_value("x", DataType::Float32, static_shape([1, 2, 3]));
+    g.add_input(cond);
+    g.add_input(x);
+
+    let sig = op(&mut g, "Sigmoid", &[x], DataType::Float32, &[1, 2, 3]);
+    let silu = op(&mut g, "Mul", &[x, sig], DataType::Float32, &[1, 2, 3]);
+    g.value_mut(silu).set_name(Some("silu_cap".into()));
+
+    let mut then_g = Graph::new();
+    let tx = then_g.create_named_value("silu_cap", DataType::Float32, static_shape([1, 2, 3]));
+    // Opset-11 Softmax with default axis=1 (normalizes over 2*3=6 elements, NOT last 3!).
+    let t_out = op(&mut then_g, "Softmax", &[tx], DataType::Float32, &[1, 2, 3]);
+    then_g.add_output(t_out);
+
+    let mut else_g = Graph::new();
+    let ex = else_g.create_named_value("silu_cap", DataType::Float32, static_shape([1, 2, 3]));
+    let e_out = op(
+        &mut else_g,
+        "Identity",
+        &[ex],
+        DataType::Float32,
+        &[1, 2, 3],
+    );
+    else_g.add_output(e_out);
+
+    let out = g.create_named_value("out", DataType::Float32, static_shape([1, 2, 3]));
+    let mut if_node = Node::new(NodeId(0), "If", vec![Some(cond)], vec![out]);
+    if_node.attributes.insert(
+        "then_branch".into(),
+        Attribute::Graph(Box::new(then_g.clone())),
+    );
+    if_node.attributes.insert(
+        "else_branch".into(),
+        Attribute::Graph(Box::new(else_g.clone())),
+    );
+    let if_id = g.insert_node(if_node);
+    g.set_subgraph(if_id, "then_branch", then_g);
+    g.set_subgraph(if_id, "else_branch", else_g);
+    g.add_output(out);
+
+    let cond_t = Tensor::from_raw(DataType::Bool, vec![], &[1u8]).unwrap();
+    let x_t = Tensor::from_f32(&[1, 2, 3], &[0.5, -1.0, 2.0, -0.5, 1.5, 0.25]).unwrap();
+    assert_fusion_parity(
+        "Swish+If(opset11-Softmax)",
+        g,
+        &[("cond", &cond_t), ("x", &x_t)],
+        "Swish",
+        1,
+        1e-5,
+    );
+}
+
+/// Bug #5 end-to-end: RoPE with runtime `position_ids` containing `-1` must
+/// keep `Gather` (which supports negative indexing) while still fusing to a
+/// 3-input `RotaryEmbedding` and matching unfused outputs.
+#[test]
+fn parity_rotary_negative_runtime_position_ids_keeps_gather() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 18);
+    let x = g.create_named_value("x", DataType::Float32, static_shape([1, 2, 3, 8]));
+    let cos_t = g.create_named_value("cos_t", DataType::Float32, static_shape([8, 4]));
+    let sin_t = g.create_named_value("sin_t", DataType::Float32, static_shape([8, 4]));
+    let pos = g.create_named_value("pos", DataType::Int64, static_shape([1, 3]));
+    for inp in [x, cos_t, sin_t, pos] {
+        g.add_input(inp);
+    }
+    let cos3 = op_attrs(
+        &mut g,
+        "Gather",
+        &[cos_t, pos],
+        DataType::Float32,
+        &[1, 3, 4],
+        HashMap::from([("axis".into(), Attribute::Int(0))]),
+    );
+    let sin3 = op_attrs(
+        &mut g,
+        "Gather",
+        &[sin_t, pos],
+        DataType::Float32,
+        &[1, 3, 4],
+        HashMap::from([("axis".into(), Attribute::Int(0))]),
+    );
+    let cos_dup = op_attrs(
+        &mut g,
+        "Concat",
+        &[cos3, cos3],
+        DataType::Float32,
+        &[1, 3, 8],
+        HashMap::from([("axis".into(), Attribute::Int(-1))]),
+    );
+    let sin_dup = op_attrs(
+        &mut g,
+        "Concat",
+        &[sin3, sin3],
+        DataType::Float32,
+        &[1, 3, 8],
+        HashMap::from([("axis".into(), Attribute::Int(-1))]),
+    );
+    let ax1 = i64_init(&mut g, "ax1", &[1]);
+    let cos4 = op(
+        &mut g,
+        "Unsqueeze",
+        &[cos_dup, ax1],
+        DataType::Float32,
+        &[1, 1, 3, 8],
+    );
+    let sin4 = op(
+        &mut g,
+        "Unsqueeze",
+        &[sin_dup, ax1],
+        DataType::Float32,
+        &[1, 1, 3, 8],
+    );
+    let x1 = g.create_value(DataType::Float32, static_shape([1, 2, 3, 4]));
+    let x2 = g.create_value(DataType::Float32, static_shape([1, 2, 3, 4]));
+    let mut split = Node::new(NodeId(0), "Split", vec![Some(x)], vec![x1, x2]);
+    split.attributes.insert("axis".into(), Attribute::Int(-1));
+    g.insert_node(split);
+    let neg_x2 = op(&mut g, "Neg", &[x2], DataType::Float32, &[1, 2, 3, 4]);
+    let rot = op_attrs(
+        &mut g,
+        "Concat",
+        &[neg_x2, x1],
+        DataType::Float32,
+        &[1, 2, 3, 8],
+        HashMap::from([("axis".into(), Attribute::Int(-1))]),
+    );
+    let xc = op(&mut g, "Mul", &[x, cos4], DataType::Float32, &[1, 2, 3, 8]);
+    let rs = op(
+        &mut g,
+        "Mul",
+        &[rot, sin4],
+        DataType::Float32,
+        &[1, 2, 3, 8],
+    );
+    let y = op(&mut g, "Add", &[xc, rs], DataType::Float32, &[1, 2, 3, 8]);
+    g.add_output(y);
+
+    let x_val = Tensor::from_f32(
+        &[1, 2, 3, 8],
+        &(0..48).map(|i| (i as f32 - 24.0) * 0.1).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let angles: Vec<f32> = (0..32).map(|i| (i as f32) * 0.17).collect();
+    let cos_val =
+        Tensor::from_f32(&[8, 4], &angles.iter().map(|a| a.cos()).collect::<Vec<_>>()).unwrap();
+    let sin_val =
+        Tensor::from_f32(&[8, 4], &angles.iter().map(|a| a.sin()).collect::<Vec<_>>()).unwrap();
+    // Negative position index `-1` is valid for ONNX Gather!
+    let pos_val = Tensor::from_i64(&[1, 3], &[-1, 0, -2]).unwrap();
+
+    assert_fusion_parity(
+        "RotaryEmbedding(negative-runtime-pos)",
+        g,
+        &[
+            ("x", &x_val),
+            ("cos_t", &cos_val),
+            ("sin_t", &sin_val),
+            ("pos", &pos_val),
+        ],
+        "RotaryEmbedding",
+        1,
+        1e-5,
+    );
+}
+
+/// Bug #7 end-to-end: Runtime additive mask fed an all-`-inf` row must NOT be
+/// fused into standard `Attention` (which would turn Softmax's `NaN` into `0`).
+#[test]
+fn parity_runtime_all_neg_inf_mask_preserves_softmax_nan() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 24);
+    let q = g.create_named_value("Q", DataType::Float32, static_shape([1, 1, 2, 4]));
+    let k = g.create_named_value("K", DataType::Float32, static_shape([1, 1, 3, 4]));
+    let v = g.create_named_value("V", DataType::Float32, static_shape([1, 1, 3, 4]));
+    let mask = g.create_named_value("mask", DataType::Float32, static_shape([1, 1, 2, 3]));
+    for inp in [q, k, v, mask] {
+        g.add_input(inp);
+    }
+    let scale_c = f32_init(&mut g, "scale_c", &[], &[0.5]);
+    let kt = op_attrs(
+        &mut g,
+        "Transpose",
+        &[k],
+        DataType::Float32,
+        &[1, 1, 4, 3],
+        HashMap::from([("perm".into(), Attribute::Ints(vec![0, 1, 3, 2]))]),
+    );
+    let scores = op(&mut g, "MatMul", &[q, kt], DataType::Float32, &[1, 1, 2, 3]);
+    let scaled = op(
+        &mut g,
+        "Mul",
+        &[scores, scale_c],
+        DataType::Float32,
+        &[1, 1, 2, 3],
+    );
+    let masked = op(
+        &mut g,
+        "Add",
+        &[scaled, mask],
+        DataType::Float32,
+        &[1, 1, 2, 3],
+    );
+    let probs = op_attrs(
+        &mut g,
+        "Softmax",
+        &[masked],
+        DataType::Float32,
+        &[1, 1, 2, 3],
+        HashMap::from([("axis".into(), Attribute::Int(-1))]),
+    );
+    let out = op(
+        &mut g,
+        "MatMul",
+        &[probs, v],
+        DataType::Float32,
+        &[1, 1, 2, 4],
+    );
+    g.add_output(out);
+
+    let q_t = Tensor::from_f32(&[1, 1, 2, 4], &[0.1; 8]).unwrap();
+    let k_t = Tensor::from_f32(&[1, 1, 3, 4], &[0.2; 12]).unwrap();
+    let v_t = Tensor::from_f32(&[1, 1, 3, 4], &[1.0; 12]).unwrap();
+    let m_t = Tensor::from_f32(
+        &[1, 1, 2, 3],
+        &[
+            0.0,
+            0.0,
+            0.0,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        ],
+    )
+    .unwrap();
+
+    let mut session = InferenceSession::from_graph(g).expect("build session");
+    assert_eq!(count_std_op(session.graph(), "Attention"), 0);
+    let outs = session
+        .run(&[("Q", &q_t), ("K", &k_t), ("V", &v_t), ("mask", &m_t)])
+        .expect("run");
+    let vals = outs[0].to_vec_f32();
+    assert!(vals[..4].iter().all(|v| v.is_finite()));
+    assert!(
+        vals[4..].iter().all(|v| v.is_nan()),
+        "all--inf row must remain NaN, got {:?}",
+        &vals[4..]
+    );
+}
+
+/// Bug #8 end-to-end: Mixed-precision FP16 X + native FP32 scale RMSNorm keeps
+/// the trailing Cast so output dtype stays Float16 and matches unfused.
+#[test]
+fn parity_mixed_precision_rmsnorm_fp32_scale_keeps_fp16_output() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 18);
+    let x = g.create_named_value("x", DataType::Float16, static_shape([2, 3, 4]));
+    let w_f32 = g.create_named_value("w_f32", DataType::Float32, static_shape([4]));
+    g.add_input(x);
+    g.add_input(w_f32);
+    let eps = f32_init(&mut g, "eps", &[], &[1e-5]);
+    let axes = i64_init(&mut g, "axes", &[-1]);
+    let x_f32 = op_attrs(
+        &mut g,
+        "Cast",
+        &[x],
+        DataType::Float32,
+        &[2, 3, 4],
+        HashMap::from([("to".into(), Attribute::Int(DataType::Float32 as i64))]),
+    );
+    let sq = op(
+        &mut g,
+        "Mul",
+        &[x_f32, x_f32],
+        DataType::Float32,
+        &[2, 3, 4],
+    );
+    let mean = op_attrs(
+        &mut g,
+        "ReduceMean",
+        &[sq, axes],
+        DataType::Float32,
+        &[2, 3, 1],
+        HashMap::from([("keepdims".into(), Attribute::Int(1))]),
+    );
+    let ve = op(&mut g, "Add", &[mean, eps], DataType::Float32, &[2, 3, 1]);
+    let rms = op(&mut g, "Sqrt", &[ve], DataType::Float32, &[2, 3, 1]);
+    let norm_f32 = op(&mut g, "Div", &[x_f32, rms], DataType::Float32, &[2, 3, 4]);
+    let scaled_f32 = op(
+        &mut g,
+        "Mul",
+        &[norm_f32, w_f32],
+        DataType::Float32,
+        &[2, 3, 4],
+    );
+    let out = op_attrs(
+        &mut g,
+        "Cast",
+        &[scaled_f32],
+        DataType::Float16,
+        &[2, 3, 4],
+        HashMap::from([("to".into(), Attribute::Int(DataType::Float16 as i64))]),
+    );
+    g.add_output(out);
+
+    let x_vals: Vec<f32> = (0..24).map(|i| (i as f32 - 10.0) * 0.25).collect();
+    let x_t = tensor_f16(&[2, 3, 4], &x_vals);
+    let w_t = Tensor::from_f32(&[4], &[1.1, 0.9, 1.3, 0.7]).unwrap();
+    assert_fusion_parity(
+        "RMSNormalization(f16-x,f32-scale)",
+        g,
+        &[("x", &x_t), ("w_f32", &w_t)],
+        "RMSNormalization",
+        1,
+        3e-3,
+    );
+}
+
+/// Bug #10 end-to-end: Exporting EPContext on an opset-17 graph containing SiLU
+/// with default optimization must succeed without mixed-node-version failures.
+#[test]
+fn ep_context_export_succeeds_on_opset17_graph_with_silu() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 17);
+    let x = g.create_named_value("x", DataType::Float32, static_shape([2, 4]));
+    g.add_input(x);
+    let r = op(&mut g, "Relu", &[x], DataType::Float32, &[2, 4]);
+    let sig = op(&mut g, "Sigmoid", &[r], DataType::Float32, &[2, 4]);
+    let y = op(&mut g, "Mul", &[r, sig], DataType::Float32, &[2, 4]);
+    g.add_output(y);
+
+    let bytes = encode_model(&Model::new(&g)).expect("encode opset-17 SiLU model");
+    let temp = std::env::temp_dir().join(format!(
+        "nxrt_epctx_opset17_silu_{}.onnx",
+        std::process::id()
+    ));
+    let temp_str = temp.to_string_lossy().into_owned();
+
+    let session = InferenceSession::builder()
+        .model_bytes(bytes)
+        .option("ep.context_enable", "1")
+        .option("ep.context_file_path", &temp_str)
+        .build()
+        .expect("build session with ep.context_enable=1");
+
+    let exported = session
+        .export_ep_context(std::path::Path::new("model.onnx"), &[])
+        .expect("export_ep_context must succeed without mixed node versions");
+    assert_eq!(exported, temp);
+    assert!(temp.exists());
+    let _ = std::fs::remove_file(&temp);
 }

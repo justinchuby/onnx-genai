@@ -162,14 +162,47 @@ impl OptimizationPass for StandardOpFusion {
     }
 }
 
+/// Recursively pin default-domain nodes without an explicit `version` inside
+/// any subgraph that inherits its default-domain opset import from an enclosing
+/// graph whose opset is being bumped. Subgraphs that declare their own `""`
+/// opset import have an independent scope and are left untouched.
+fn pin_inheriting_subgraph_nodes(subgraph: &mut Graph, inherited_opset: u64) {
+    if subgraph.opset_imports().contains_key("") {
+        return;
+    }
+    let ids: Vec<NodeId> = subgraph.nodes().keys().collect();
+    for id in ids {
+        if subgraph.node(id).is_default_domain() && subgraph.node(id).version.is_none() {
+            subgraph
+                .node_mut(id)
+                .set_version(Some(inherited_opset as i64));
+        }
+        for attr in subgraph.node_mut(id).attributes_mut().values_mut() {
+            match attr {
+                Attribute::Graph(body) => pin_inheriting_subgraph_nodes(body, inherited_opset),
+                Attribute::Graphs(bodies) => {
+                    for body in bodies {
+                        pin_inheriting_subgraph_nodes(body, inherited_opset);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for child in subgraph.subgraph_values_mut() {
+        pin_inheriting_subgraph_nodes(child, inherited_opset);
+    }
+}
+
 /// Upgrade `graph.opset_imports[""]` to `max(initial_opset, highest_emitted)`.
 ///
 /// When bumping above a declared lower `initial_opset`, stamp pre-existing
-/// default-domain nodes (those without an explicit `version`) with
-/// `Some(initial_opset)` so legacy ops like opset-11 `Softmax` or opset-13
-/// `ReduceMean` keep their exact original revision semantics. Newly emitted
-/// fused nodes have `version` set to their required opset during construction
-/// and are cleared back to `None` once the graph opset covers them.
+/// default-domain nodes (those without an explicit `version`) — both in the
+/// root graph and recursively in every inheriting subgraph (`If`/`Loop`/`Scan`)
+/// — with `Some(initial_opset)` so legacy ops like opset-11 `Softmax` or
+/// opset-13 `ReduceMean` keep their exact original revision semantics. Newly
+/// emitted fused nodes have `version` set to their required opset during
+/// construction and are cleared back to `None` once the graph opset covers them.
 fn apply_default_opset_bump(graph: &mut Graph, initial_opset: Option<u64>, highest_emitted: u64) {
     let target_opset = initial_opset.map_or(highest_emitted, |old| old.max(highest_emitted));
     let bumped = initial_opset.is_some_and(|old| target_opset > old);
@@ -177,18 +210,37 @@ fn apply_default_opset_bump(graph: &mut Graph, initial_opset: Option<u64>, highe
     let ids: Vec<NodeId> = graph.nodes().keys().collect();
     for id in ids {
         let node = graph.node(id);
-        if !node.is_default_domain() {
-            continue;
-        }
+        let is_default = node.is_default_domain();
         let current_version = node.version;
-        if current_version.is_none() && bumped {
-            if let Some(old) = initial_opset {
-                graph.node_mut(id).set_version(Some(old as i64));
+        if is_default {
+            if current_version.is_none() && bumped {
+                if let Some(old) = initial_opset {
+                    graph.node_mut(id).set_version(Some(old as i64));
+                }
+            } else if let Some(v) = current_version
+                && v as u64 == target_opset
+            {
+                graph.node_mut(id).set_version(None);
             }
-        } else if let Some(v) = current_version
-            && v as u64 == target_opset
-        {
-            graph.node_mut(id).set_version(None);
+        }
+        if bumped && let Some(old) = initial_opset {
+            for attr in graph.node_mut(id).attributes_mut().values_mut() {
+                match attr {
+                    Attribute::Graph(body) => pin_inheriting_subgraph_nodes(body, old),
+                    Attribute::Graphs(bodies) => {
+                        for body in bodies {
+                            pin_inheriting_subgraph_nodes(body, old);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if bumped && let Some(old) = initial_opset {
+        for child in graph.subgraph_values_mut() {
+            pin_inheriting_subgraph_nodes(child, old);
         }
     }
 
@@ -304,20 +356,92 @@ pub(crate) fn read_scalar_const_float(
     None
 }
 
-/// Compare a scalar constant value against `expected`, using a tight tolerance
-/// matched to the constant's storage precision.
-pub(crate) fn approx_const(actual: f64, dtype: DataType, expected: f64) -> bool {
+/// Exact comparison for integer exponents (`2`, `3`) and exact algebraic
+/// constants (`0.5`, `1.0`, `2.0`). Never uses tolerant matching.
+pub(crate) fn exact_const(actual: f64, expected: f64) -> bool {
+    actual.is_finite() && actual == expected
+}
+
+fn f32_to_bf16_bits(x: f32) -> u16 {
+    let bits = x.to_bits();
+    if x.is_nan() {
+        return ((bits >> 16) as u16) | 0x0040;
+    }
+    let lsb = (bits >> 16) & 1;
+    let rounding_bias = 0x7fff + lsb;
+    (bits.wrapping_add(rounding_bias) >> 16) as u16
+}
+
+fn f32_to_f16_bits(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 255 {
+        return if mant == 0 {
+            sign | 0x7c00
+        } else {
+            sign | 0x7e00 | ((mant >> 13) as u16)
+        };
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        return sign | 0x7c00;
+    }
+    if new_exp <= 0 {
+        if new_exp < -10 {
+            return sign;
+        }
+        let m = mant | 0x0080_0000;
+        let shift = (14 - new_exp) as u32;
+        let half = 1u32 << (shift - 1);
+        let lsb = (m >> shift) & 1;
+        let rounded = (m + half - 1 + lsb) >> shift;
+        return sign | (rounded as u16);
+    }
+    let lsb = (mant >> 13) & 1;
+    let rounded = mant + 0x0fff + lsb;
+    if (rounded & 0x0080_0000) != 0 {
+        sign | (((new_exp + 1) as u16) << 10)
+    } else {
+        sign | ((new_exp as u16) << 10) | ((rounded >> 13) as u16)
+    }
+}
+
+/// Compare an irrational/decimal constant (`sqrt(2)`, `sqrt(2/pi)`, `0.044715`)
+/// against `expected` rounded to the constant's own storage dtype (allowing at
+/// most 1 ULP in that storage format).
+pub(crate) fn rounded_const(actual: f64, dtype: DataType, expected: f64) -> bool {
     if !actual.is_finite() {
         return false;
     }
-    let rel_tol = match dtype {
-        DataType::Float64 => 1e-6,
-        DataType::Float32 => 1e-5,
-        DataType::Float16 => 2e-3,
-        DataType::BFloat16 => 1e-2,
-        _ => return false,
-    };
-    (actual - expected).abs() <= rel_tol * expected.abs().max(1.0)
+    match dtype {
+        DataType::Float64 => {
+            if actual.is_sign_negative() != expected.is_sign_negative() {
+                return false;
+            }
+            actual.to_bits().abs_diff(expected.to_bits()) <= 1
+        }
+        DataType::Float32 => {
+            let a = actual as f32;
+            let e = expected as f32;
+            if a.is_sign_negative() != e.is_sign_negative() {
+                return false;
+            }
+            a.to_bits().abs_diff(e.to_bits()) <= 1
+        }
+        DataType::Float16 => {
+            let a = f32_to_f16_bits(actual as f32);
+            let e = f32_to_f16_bits(expected as f32);
+            (a & 0x8000) == (e & 0x8000) && a.abs_diff(e) <= 1
+        }
+        DataType::BFloat16 => {
+            let a = f32_to_bf16_bits(actual as f32);
+            let e = f32_to_bf16_bits(expected as f32);
+            (a & 0x8000) == (e & 0x8000) && a.abs_diff(e) <= 1
+        }
+        _ => false,
+    }
 }
 
 /// Read an immutable 1-D integer vector (Int64 or Int32) from an initializer
@@ -475,8 +599,33 @@ pub(crate) fn make_standard_node(
 }
 
 /// Helper: check if `node` is `Mul(x, c) | Mul(c, x)` matching `factor` or
-/// `Div(x, c)` matching `divisor`.
-fn scaled_matches(
+/// `Div(x, c)` matching `divisor`, using `pred` to test the scalar constant.
+fn scaled_matches_with(
+    graph: &Graph,
+    node: &Node,
+    x: ValueId,
+    divisor: f64,
+    factor: f64,
+    ctx: &PassContext,
+    pred: fn(f64, DataType, f64) -> bool,
+) -> bool {
+    match node.inputs() {
+        [Some(a), Some(b)] if node.op_type == "Div" && *a == x => {
+            read_scalar_const_float(graph, *b, x, ctx).is_some_and(|(v, dt)| pred(v, dt, divisor))
+        }
+        [Some(a), Some(b)] if node.op_type == "Mul" => {
+            (*a == x
+                && read_scalar_const_float(graph, *b, x, ctx)
+                    .is_some_and(|(v, dt)| pred(v, dt, factor)))
+                || (*b == x
+                    && read_scalar_const_float(graph, *a, x, ctx)
+                        .is_some_and(|(v, dt)| pred(v, dt, factor)))
+        }
+        _ => false,
+    }
+}
+
+fn scaled_matches_exact(
     graph: &Graph,
     node: &Node,
     x: ValueId,
@@ -484,21 +633,20 @@ fn scaled_matches(
     factor: f64,
     ctx: &PassContext,
 ) -> bool {
-    match node.inputs() {
-        [Some(a), Some(b)] if node.op_type == "Div" && *a == x => {
-            read_scalar_const_float(graph, *b, x, ctx)
-                .is_some_and(|(v, dt)| approx_const(v, dt, divisor))
-        }
-        [Some(a), Some(b)] if node.op_type == "Mul" => {
-            (*a == x
-                && read_scalar_const_float(graph, *b, x, ctx)
-                    .is_some_and(|(v, dt)| approx_const(v, dt, factor)))
-                || (*b == x
-                    && read_scalar_const_float(graph, *a, x, ctx)
-                        .is_some_and(|(v, dt)| approx_const(v, dt, factor)))
-        }
-        _ => false,
-    }
+    scaled_matches_with(graph, node, x, divisor, factor, ctx, |v, _, e| {
+        exact_const(v, e)
+    })
+}
+
+fn scaled_matches_rounded(
+    graph: &Graph,
+    node: &Node,
+    x: ValueId,
+    divisor: f64,
+    factor: f64,
+    ctx: &PassContext,
+) -> bool {
+    scaled_matches_with(graph, node, x, divisor, factor, ctx, rounded_const)
 }
 
 /// Check if `node` is `Cast` to `target_dtype`.
@@ -561,17 +709,49 @@ pub(crate) fn region_is_closed(
         .is_none()
 }
 
+/// Apply a list of disjoint `(old_nodes, new_nodes)` replacements while
+/// pinning all retained outputs so `Graph::gc_value_if_orphan` cannot delete a
+/// `ValueId` whose only consumer is a lexical capture in a descendant subgraph.
+pub(crate) fn apply_group_replacements(
+    graph: &mut Graph,
+    groups: Vec<(Vec<NodeId>, Vec<Node>)>,
+) -> bool {
+    if groups.is_empty() {
+        return false;
+    }
+    let saved_outputs = graph.outputs().to_vec();
+    let mut pinned: HashSet<ValueId> = saved_outputs.iter().copied().collect();
+    for (_, new_nodes) in &groups {
+        for node in new_nodes {
+            for out in node.output_values() {
+                if pinned.insert(out) {
+                    graph.add_output(out);
+                }
+            }
+        }
+    }
+    for (old_nodes, new_nodes) in groups {
+        for id in old_nodes {
+            graph.remove_node(id);
+        }
+        for node in new_nodes {
+            graph.insert_node(node);
+        }
+    }
+    graph.set_outputs(saved_outputs);
+    true
+}
+
 /// Apply a list of disjoint `(old_nodes, new_node)` replacements in one batch.
 pub(crate) fn apply_batch_replacements(
     graph: &mut Graph,
     replacements: Vec<(Vec<NodeId>, Node)>,
 ) -> bool {
-    if replacements.is_empty() {
-        return false;
-    }
-    let graph_outputs: HashSet<ValueId> = graph.outputs().iter().copied().collect();
-    graph.replace_node_groups(replacements, &graph_outputs);
-    true
+    let groups = replacements
+        .into_iter()
+        .map(|(old_nodes, new_node)| (old_nodes, vec![new_node]))
+        .collect();
+    apply_group_replacements(graph, groups)
 }
 
 /// Helper: check `node` has all inputs/outputs with matching dtype.
@@ -962,15 +1142,15 @@ fn validate_erf_gelu_match(
     let half_node = graph.node(capture_node(matched, half_node_name)?);
     let half_operand = capture_value(matched, half_operand_name)?;
 
-    if !scaled_matches(graph, inner_node, x, SQRT_2, FRAC_1_SQRT_2, ctx)
-        || !scaled_matches(graph, half_node, half_operand, 2.0, 0.5, ctx)
+    if !scaled_matches_rounded(graph, inner_node, x, SQRT_2, FRAC_1_SQRT_2, ctx)
+        || !scaled_matches_exact(graph, half_node, half_operand, 2.0, 0.5, ctx)
     {
         return Ok(None);
     }
-    let Some((one_val, one_dt)) = read_scalar_const_float(graph, one_c, erf_out, ctx) else {
+    let Some((one_val, _)) = read_scalar_const_float(graph, one_c, erf_out, ctx) else {
         return Ok(None);
     };
-    if !approx_const(one_val, one_dt, 1.0) {
+    if !exact_const(one_val, 1.0) {
         return Ok(None);
     }
     Ok(Some((x, out)))
@@ -994,10 +1174,10 @@ fn validate_tanh_gelu_inner(
     }
     if has_pow {
         let three_c = capture_value(matched, "three_c")?;
-        let Some((three_val, three_dt)) = read_scalar_const_float(graph, three_c, x, ctx) else {
+        let Some((three_val, _)) = read_scalar_const_float(graph, three_c, x, ctx) else {
             return Ok(None);
         };
-        if !approx_const(three_val, three_dt, 3.0) {
+        if !exact_const(three_val, 3.0) {
             return Ok(None);
         }
     }
@@ -1011,8 +1191,8 @@ fn validate_tanh_gelu_inner(
     let Some((k_val, k_dt)) = read_scalar_const_float(graph, k_c, poly, ctx) else {
         return Ok(None);
     };
-    if !approx_const(coeff_val, coeff_dt, TANH_GELU_CUBIC_COEFF)
-        || !approx_const(k_val, k_dt, SQRT_2_OVER_PI)
+    if !rounded_const(coeff_val, coeff_dt, TANH_GELU_CUBIC_COEFF)
+        || !rounded_const(k_val, k_dt, SQRT_2_OVER_PI)
     {
         return Ok(None);
     }
@@ -1111,14 +1291,13 @@ fn fuse_gelu(graph: &mut Graph, ctx: &PassContext) -> Result<bool> {
                         continue;
                     }
                     let one_c = capture_value(&outer_m, "one_c")?;
-                    let Some((one_val, one_dt)) = read_scalar_const_float(graph, one_c, t, ctx)
-                    else {
+                    let Some((one_val, _)) = read_scalar_const_float(graph, one_c, t, ctx) else {
                         continue;
                     };
                     let half_node = graph.node(capture_node(&outer_m, half_node_name)?);
                     let half_operand = capture_value(&outer_m, half_operand_name)?;
-                    if !approx_const(one_val, one_dt, 1.0)
-                        || !scaled_matches(graph, half_node, half_operand, 2.0, 0.5, ctx)
+                    if !exact_const(one_val, 1.0)
+                        || !scaled_matches_exact(graph, half_node, half_operand, 2.0, 0.5, ctx)
                     {
                         continue;
                     }
@@ -1318,10 +1497,10 @@ fn validate_layernorm_match(
         let Some(power_val) = square_node.inputs().get(1).copied().flatten() else {
             return Ok(None);
         };
-        let Some((p, dt)) = read_scalar_const_float(graph, power_val, diff, ctx) else {
+        let Some((p, _)) = read_scalar_const_float(graph, power_val, diff, ctx) else {
             return Ok(None);
         };
-        if !approx_const(p, dt, 2.0) {
+        if !exact_const(p, 2.0) {
             return Ok(None);
         }
     }
@@ -1629,8 +1808,12 @@ fn validate_rmsnorm_match(
                     }
                 }
             }
-            let scale_dtype = graph.value(scale).dtype();
-            if scale_dtype != x_dtype && scale_dtype != DataType::Float32 {
+            // Standard `ai.onnx::RMSNormalization` derives output dtype from
+            // `scale`, so only absorb the trailing downcast when `scale` also
+            // has `x_dtype` (natively or after unwrapping `Cast(raw_scale -> f32)`).
+            // When `scale` is natively Float32, decline here so the FP32 rules
+            // fuse the inner FP32 subgraph while keeping the trailing downcast.
+            if graph.value(scale).dtype() != x_dtype {
                 return Ok(None);
             }
         }
@@ -1641,10 +1824,10 @@ fn validate_rmsnorm_match(
         let Some(power_val) = sq_node.inputs().get(1).copied().flatten() else {
             return Ok(None);
         };
-        let Some((p, dt)) = read_scalar_const_float(graph, power_val, sq_in, ctx) else {
+        let Some((p, _)) = read_scalar_const_float(graph, power_val, sq_in, ctx) else {
             return Ok(None);
         };
-        if !approx_const(p, dt, 2.0) {
+        if !exact_const(p, 2.0) {
             return Ok(None);
         }
     }
@@ -1652,10 +1835,10 @@ fn validate_rmsnorm_match(
     if has_one_div {
         let one_val = capture_value(matched, "one")?;
         let rms_val = capture_value(matched, "rms")?;
-        let Some((one, dt)) = read_scalar_const_float(graph, one_val, rms_val, ctx) else {
+        let Some((one, _)) = read_scalar_const_float(graph, one_val, rms_val, ctx) else {
             return Ok(None);
         };
-        if !approx_const(one, dt, 1.0) {
+        if !exact_const(one, 1.0) {
             return Ok(None);
         }
     }
@@ -1827,16 +2010,94 @@ fn is_4d_last2_transpose(node: &Node) -> bool {
             .is_some_and(|perm| perm == [0, 1, 3, 2])
 }
 
+/// Prove that an additive attention mask is a constant float tensor whose
+/// rows along the last axis each contain at least one finite entry (and no
+/// `NaN` or `+inf`). Required because standard `ai.onnx::Attention` returns `0`
+/// for an all-`-inf` row whereas standalone `Softmax` returns `NaN`.
+fn constant_mask_has_no_all_neg_inf_rows(
+    graph: &Graph,
+    mask: ValueId,
+    expected_dtype: DataType,
+    ctx: &PassContext,
+) -> bool {
+    if graph.inputs().contains(&mask) {
+        return false;
+    }
+    let (dtype, dims, bytes): (DataType, Vec<usize>, &[u8]) =
+        if let Some(weight) = graph.initializers().get(&mask) {
+            let Some(data) = ctx.initializer_bytes(weight) else {
+                return false;
+            };
+            (weight.dtype(), weight.dims().to_vec(), data)
+        } else {
+            let Some(prod) = graph.value(mask).producer() else {
+                return false;
+            };
+            let node = graph.node(prod);
+            if !is_plain_default_node(node) || node.op_type != "Constant" {
+                return false;
+            }
+            let Some(Attribute::Tensor(t)) = node.attr("value") else {
+                return false;
+            };
+            (t.dtype, t.dims.clone(), t.data.as_slice())
+        };
+    if dtype != expected_dtype {
+        return false;
+    }
+    let Some(&row_len) = dims.last() else {
+        return false;
+    };
+    if row_len == 0 {
+        return false;
+    }
+    let Some(numel) = onnx_runtime_ir::checked_numel(&dims) else {
+        return false;
+    };
+    let elem_bytes = dtype.byte_size();
+    if elem_bytes == 0 || bytes.len() != numel.saturating_mul(elem_bytes) {
+        return false;
+    }
+    let decode_f32 = |chunk: &[u8]| -> Option<f32> {
+        match dtype {
+            DataType::Float32 => Some(f32::from_le_bytes(chunk.try_into().ok()?)),
+            DataType::Float16 => Some(f16_to_f32(u16::from_le_bytes(chunk.try_into().ok()?))),
+            DataType::BFloat16 => Some(bf16_to_f32(u16::from_le_bytes(chunk.try_into().ok()?))),
+            _ => None,
+        }
+    };
+    let row_bytes = row_len * elem_bytes;
+    for row in bytes.chunks_exact(row_bytes) {
+        let mut has_finite = false;
+        for elem in row.chunks_exact(elem_bytes) {
+            let Some(v) = decode_f32(elem) else {
+                return false;
+            };
+            if v.is_nan() || v == f32::INFINITY {
+                return false;
+            }
+            if v.is_finite() {
+                has_finite = true;
+            }
+        }
+        if !has_finite {
+            return false;
+        }
+    }
+    true
+}
+
 /// Validate that an additive 4-D SDPA mask has semantics identical to
 /// `ai.onnx::Attention`'s `attn_mask` input (note: `Attention` pads a mask
 /// whose last dim is shorter than `total_seq` with `-inf` rather than
-/// broadcasting size-1, so require the mask's trailing axis to match `kv_seq`).
+/// broadcasting size-1, and zeroes all-`-inf` rows instead of emitting `NaN`).
 fn attention_mask_compatible(
     graph: &Graph,
     mask: ValueId,
     dtype: DataType,
     q_shape: &[Dim],
     k_shape: &[Dim],
+    ctx: &PassContext,
 ) -> bool {
     let val = graph.value(mask);
     if val.dtype() != dtype {
@@ -1863,7 +2124,7 @@ fn attention_mask_compatible(
             return false;
         }
     }
-    true
+    constant_mask_has_no_all_neg_inf_rows(graph, mask, dtype, ctx)
 }
 
 fn validate_attention_match(
@@ -1871,6 +2132,7 @@ fn validate_attention_match(
     matched: &Match<'_>,
     scale: f32,
     scores_name: &str,
+    ctx: &PassContext,
 ) -> Result<Option<Node>> {
     let nodes = matched.nodes();
     if !all_plain_default(graph, nodes) || !scale.is_finite() || scale <= 0.0 {
@@ -1942,7 +2204,7 @@ fn validate_attention_match(
             return Ok(None);
         };
         let mask = mask_cap.id();
-        if !attention_mask_compatible(graph, mask, dtype, q_shape, k_shape) {
+        if !attention_mask_compatible(graph, mask, dtype, q_shape, k_shape, ctx) {
             return Ok(None);
         }
         inputs.push(Some(mask));
@@ -1980,7 +2242,7 @@ fn fuse_attention(graph: &mut Graph, ctx: &PassContext) -> Result<bool> {
                 let Some(scale) = extract_scalar_scale(graph, scores, scaled_node, ctx) else {
                     continue;
                 };
-                let Some(fused) = validate_attention_match(graph, &matched, scale, "scaled")?
+                let Some(fused) = validate_attention_match(graph, &matched, scale, "scaled", ctx)?
                 else {
                     continue;
                 };
@@ -2010,7 +2272,7 @@ fn fuse_attention(graph: &mut Graph, ctx: &PassContext) -> Result<bool> {
                 let Some(scale) = extract_scalar_scale(graph, q, q_scaled_node, ctx) else {
                     continue;
                 };
-                let Some(fused) = validate_attention_match(graph, &matched, scale, "scores")?
+                let Some(fused) = validate_attention_match(graph, &matched, scale, "scores", ctx)?
                 else {
                     continue;
                 };
@@ -2035,7 +2297,8 @@ fn fuse_attention(graph: &mut Graph, ctx: &PassContext) -> Result<bool> {
                 if nodes.iter().any(|n| claimed.contains(n)) {
                     continue;
                 }
-                let Some(fused) = validate_attention_match(graph, &matched, 1.0, "scores")? else {
+                let Some(fused) = validate_attention_match(graph, &matched, 1.0, "scores", ctx)?
+                else {
                     continue;
                 };
                 claimed.extend(nodes.iter().copied());

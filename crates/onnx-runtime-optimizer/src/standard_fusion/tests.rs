@@ -295,10 +295,32 @@ fn fuses_4d_sdpa_and_rejects_invalid_mask_or_3d() {
     let q = g.create_named_value("q", DataType::Float32, static_shape([1, 2, 3, 4]));
     let k = g.create_named_value("k", DataType::Float32, static_shape([1, 2, 5, 4]));
     let v = g.create_named_value("v", DataType::Float32, static_shape([1, 2, 5, 4]));
-    let mask = g.create_named_value("mask", DataType::Float32, static_shape([1, 1, 3, 5]));
-    for inp in [q, k, v, mask] {
+    for inp in [q, k, v] {
         g.add_input(inp);
     }
+    // Constant causal/finite additive mask with at least one finite entry per row.
+    let mask = f32_init(
+        &mut g,
+        "mask",
+        &[1, 1, 3, 5],
+        &[
+            0.0,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            0.0,
+            0.0,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            0.0,
+            0.0,
+            0.0,
+            -1.0,
+            f32::NEG_INFINITY,
+        ],
+    );
     let scale_c = f32_init(&mut g, "scale_c", &[], &[0.5]);
     let kt = op_attrs(
         &mut g,
@@ -419,10 +441,19 @@ fn fuses_rotary_neox_shared_q_k_with_position_ids_and_cleans_adapters() {
     let k = g.create_named_value("k", DataType::Float32, static_shape([1, 2, 3, 8]));
     let cos_table = g.create_named_value("cos_table", DataType::Float32, static_shape([16, 4]));
     let sin_table = g.create_named_value("sin_table", DataType::Float32, static_shape([16, 4]));
-    let pos_ids = g.create_named_value("pos_ids", DataType::Int64, static_shape([1, 3]));
-    for inp in [q, k, cos_table, sin_table, pos_ids] {
+    // Provably nonnegative position_ids (cast from Uint32) with equal table shapes -> folds Gather!
+    let pos_u32 = g.create_named_value("pos_u32", DataType::Uint32, static_shape([1, 3]));
+    for inp in [q, k, cos_table, sin_table, pos_u32] {
         g.add_input(inp);
     }
+    let pos_ids = op_attrs(
+        &mut g,
+        "Cast",
+        &[pos_u32],
+        DataType::Int64,
+        &[1, 3],
+        HashMap::from([("to".into(), Attribute::Int(DataType::Int64 as i64))]),
+    );
 
     let cos_3d = op_attrs(
         &mut g,
@@ -499,8 +530,8 @@ fn fuses_rotary_neox_shared_q_k_with_position_ids_and_cleans_adapters() {
     run_passes(&mut g, &standard_fusion_passes(), &PassContext::new()).unwrap();
 
     assert_eq!(count_op(&g, "RotaryEmbedding"), 2);
-    // Shared Gather/Concat/Unsqueeze became dead after both Q and K fused!
-    assert_eq!(g.num_nodes(), 2);
+    // Shared Gather/Concat/Unsqueeze became dead after both Q and K fused (Cast + 2 RotaryEmbedding remain)!
+    assert_eq!(g.num_nodes(), 3);
     assert_eq!(g.opset_imports().get("").copied(), Some(23));
     let q_node = g.node(g.value(q_out).producer().unwrap());
     assert_eq!(
@@ -1178,4 +1209,573 @@ fn opset_bump_preserves_legacy_node_versions() {
     let swish_node = g.node(g.value(y).producer().unwrap());
     assert_eq!(swish_node.op_type, "Swish");
     assert_eq!(swish_node.version, None);
+}
+
+// ─── Regression Tests for PR #3596 Soundness Findings ────────────────────────
+
+/// Bug #1: Bumping root opset must recursively pin default-domain nodes inside
+/// inheriting subgraphs (`If`, `Loop`, `Scan`), while preserving explicit node
+/// versions and leaving subgraphs with independent `""` opset imports untouched.
+#[test]
+fn opset_bump_pins_inheriting_subgraphs_and_preserves_independent_scopes() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 11);
+    let cond = g.create_named_value("cond", DataType::Bool, static_shape([]));
+    let x = g.create_named_value("x", DataType::Float32, static_shape([1, 2, 3]));
+    g.add_input(cond);
+    g.add_input(x);
+
+    // Root SiLU triggers bump 11 -> 24.
+    let sig = op(&mut g, "Sigmoid", &[x], DataType::Float32, &[1, 2, 3]);
+    let silu = op(&mut g, "Mul", &[x, sig], DataType::Float32, &[1, 2, 3]);
+    g.value_mut(silu).set_name(Some("silu".into()));
+
+    // Inheriting `then_branch` (no own opset import): Softmax (version None)
+    // plus an explicit-version Relu (version Some(10)).
+    let mut then_g = Graph::new();
+    let tx = then_g.create_named_value("silu", DataType::Float32, static_shape([1, 2, 3]));
+    let t_sm = op(&mut then_g, "Softmax", &[tx], DataType::Float32, &[1, 2, 3]);
+    let t_relu = op(&mut then_g, "Relu", &[t_sm], DataType::Float32, &[1, 2, 3]);
+    let t_relu_id = then_g.value(t_relu).producer().unwrap();
+    then_g.node_mut(t_relu_id).set_version(Some(10));
+    then_g.add_output(t_relu);
+
+    // Independently scoped `else_branch` (declares its own `""` opset 13).
+    let mut else_g = Graph::new();
+    else_g.set_opset_import("", 13);
+    let ex = else_g.create_named_value("silu", DataType::Float32, static_shape([1, 2, 3]));
+    let e_sm = op(&mut else_g, "Softmax", &[ex], DataType::Float32, &[1, 2, 3]);
+    else_g.add_output(e_sm);
+
+    let out = g.create_named_value("out", DataType::Float32, static_shape([1, 2, 3]));
+    let mut if_node = Node::new(NodeId(0), "If", vec![Some(cond)], vec![out]);
+    if_node.attributes.insert(
+        "then_branch".into(),
+        Attribute::Graph(Box::new(then_g.clone())),
+    );
+    if_node.attributes.insert(
+        "else_branch".into(),
+        Attribute::Graph(Box::new(else_g.clone())),
+    );
+    let if_id = g.insert_node(if_node);
+    g.set_subgraph(if_id, "then_branch", then_g);
+    g.set_subgraph(if_id, "else_branch", else_g);
+    g.add_output(out);
+
+    StandardOpFusion::new()
+        .run(&mut g, &PassContext::new())
+        .unwrap();
+
+    assert_eq!(g.opset_imports().get("").copied(), Some(24));
+    assert_eq!(count_op(&g, "Swish"), 1);
+    // Bug #2 check simultaneously: `silu` was ONLY consumed via lexical capture inside `If`!
+    assert!(g.try_value(silu).is_some());
+    assert_eq!(g.node(g.value(silu).producer().unwrap()).op_type, "Swish");
+
+    // Inheriting subgraph: Softmax pinned to 11, explicit Relu kept at 10.
+    let then_sub = g.subgraph(if_id, &"then_branch".into()).unwrap();
+    let then_sm = then_sub
+        .nodes()
+        .values()
+        .find(|n| n.op_type == "Softmax")
+        .unwrap();
+    let then_relu = then_sub
+        .nodes()
+        .values()
+        .find(|n| n.op_type == "Relu")
+        .unwrap();
+    assert_eq!(then_sm.version, Some(11));
+    assert_eq!(then_relu.version, Some(10));
+
+    // Independently scoped subgraph: Softmax untouched (`version == None`).
+    let else_sub = g.subgraph(if_id, &"else_branch".into()).unwrap();
+    let else_sm = else_sub
+        .nodes()
+        .values()
+        .find(|n| n.op_type == "Softmax")
+        .unwrap();
+    assert_eq!(else_sm.version, None);
+    assert_eq!(else_sub.opset_imports().get("").copied(), Some(13));
+}
+
+/// Bug #4: Reject RoPE cache whose shape broadcasts over head `H` instead of
+/// batch `B` (`X = [2, 2, 1, 4]`, cache `[2, 1, 2]` right-aligns to `[1, 2, 1, 2]`).
+#[test]
+fn rejects_rotary_cache_broadcasting_over_heads_instead_of_batch() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 23);
+    let x = g.create_named_value("x", DataType::Float32, static_shape([2, 2, 1, 4]));
+    let cos = g.create_named_value("cos", DataType::Float32, static_shape([2, 1, 2]));
+    let sin = g.create_named_value("sin", DataType::Float32, static_shape([2, 1, 2]));
+    for inp in [x, cos, sin] {
+        g.add_input(inp);
+    }
+    let x1 = g.create_value(DataType::Float32, static_shape([2, 2, 1, 2]));
+    let x2 = g.create_value(DataType::Float32, static_shape([2, 2, 1, 2]));
+    let mut split = Node::new(NodeId(0), "Split", vec![Some(x)], vec![x1, x2]);
+    split.attributes.insert("axis".into(), Attribute::Int(-1));
+    g.insert_node(split);
+    let x1c = op(&mut g, "Mul", &[x1, cos], DataType::Float32, &[2, 2, 1, 2]);
+    let x2s = op(&mut g, "Mul", &[x2, sin], DataType::Float32, &[2, 2, 1, 2]);
+    let real = op(&mut g, "Sub", &[x1c, x2s], DataType::Float32, &[2, 2, 1, 2]);
+    let x1s = op(&mut g, "Mul", &[x1, sin], DataType::Float32, &[2, 2, 1, 2]);
+    let x2c = op(&mut g, "Mul", &[x2, cos], DataType::Float32, &[2, 2, 1, 2]);
+    let imag = op(&mut g, "Add", &[x1s, x2c], DataType::Float32, &[2, 2, 1, 2]);
+    let out = op_attrs(
+        &mut g,
+        "Concat",
+        &[real, imag],
+        DataType::Float32,
+        &[2, 2, 1, 4],
+        HashMap::from([("axis".into(), Attribute::Int(-1))]),
+    );
+    g.add_output(out);
+
+    StandardOpFusion::new()
+        .run(&mut g, &PassContext::new())
+        .unwrap();
+    assert_eq!(count_op(&g, "RotaryEmbedding"), 0);
+}
+
+/// Bug #5: Do not fold `Gather(cos_table, pos)` when `pos` may be negative
+/// (opaque runtime input) or when cos/sin tables have different row counts;
+/// keep the `Gather`s and still fuse 3-input `RotaryEmbedding`.
+#[test]
+fn rotary_keeps_gathers_when_pos_unproven_or_tables_mismatched() {
+    for mismatched_tables in [false, true] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 23);
+        let x = g.create_named_value("x", DataType::Float32, static_shape([1, 2, 3, 8]));
+        let cos_table = g.create_named_value("cos_table", DataType::Float32, static_shape([8, 4]));
+        let sin_rows = if mismatched_tables { 16 } else { 8 };
+        let sin_table =
+            g.create_named_value("sin_table", DataType::Float32, static_shape([sin_rows, 4]));
+        // Even with constant nonnegative pos, mismatched table lengths must keep Gather!
+        let pos_ids = if mismatched_tables {
+            let bytes: Vec<u8> = [0i64, 1, 2].iter().flat_map(|v| v.to_le_bytes()).collect();
+            let v = g.create_named_value("pos_ids", DataType::Int64, static_shape([1, 3]));
+            g.set_initializer(
+                v,
+                WeightRef::Inline(TensorData::from_raw(DataType::Int64, vec![1, 3], bytes).into()),
+            );
+            v
+        } else {
+            let v = g.create_named_value("pos_ids", DataType::Int64, static_shape([1, 3]));
+            g.add_input(v);
+            v
+        };
+        for inp in [x, cos_table, sin_table] {
+            g.add_input(inp);
+        }
+        let cos_3d = op_attrs(
+            &mut g,
+            "Gather",
+            &[cos_table, pos_ids],
+            DataType::Float32,
+            &[1, 3, 4],
+            HashMap::from([("axis".into(), Attribute::Int(0))]),
+        );
+        let sin_3d = op_attrs(
+            &mut g,
+            "Gather",
+            &[sin_table, pos_ids],
+            DataType::Float32,
+            &[1, 3, 4],
+            HashMap::from([("axis".into(), Attribute::Int(0))]),
+        );
+        let cos_dup = op_attrs(
+            &mut g,
+            "Concat",
+            &[cos_3d, cos_3d],
+            DataType::Float32,
+            &[1, 3, 8],
+            HashMap::from([("axis".into(), Attribute::Int(-1))]),
+        );
+        let sin_dup = op_attrs(
+            &mut g,
+            "Concat",
+            &[sin_3d, sin_3d],
+            DataType::Float32,
+            &[1, 3, 8],
+            HashMap::from([("axis".into(), Attribute::Int(-1))]),
+        );
+        let ax1 = i64_init(&mut g, "ax1", &[1]);
+        let cos_4d = op(
+            &mut g,
+            "Unsqueeze",
+            &[cos_dup, ax1],
+            DataType::Float32,
+            &[1, 1, 3, 8],
+        );
+        let sin_4d = op(
+            &mut g,
+            "Unsqueeze",
+            &[sin_dup, ax1],
+            DataType::Float32,
+            &[1, 1, 3, 8],
+        );
+        let x1 = g.create_value(DataType::Float32, static_shape([1, 2, 3, 4]));
+        let x2 = g.create_value(DataType::Float32, static_shape([1, 2, 3, 4]));
+        let mut split = Node::new(NodeId(0), "Split", vec![Some(x)], vec![x1, x2]);
+        split.attributes.insert("axis".into(), Attribute::Int(-1));
+        g.insert_node(split);
+        let neg_x2 = op(&mut g, "Neg", &[x2], DataType::Float32, &[1, 2, 3, 4]);
+        let rot = op_attrs(
+            &mut g,
+            "Concat",
+            &[neg_x2, x1],
+            DataType::Float32,
+            &[1, 2, 3, 8],
+            HashMap::from([("axis".into(), Attribute::Int(-1))]),
+        );
+        let xc = op(
+            &mut g,
+            "Mul",
+            &[x, cos_4d],
+            DataType::Float32,
+            &[1, 2, 3, 8],
+        );
+        let rs = op(
+            &mut g,
+            "Mul",
+            &[rot, sin_4d],
+            DataType::Float32,
+            &[1, 2, 3, 8],
+        );
+        let out = op(&mut g, "Add", &[xc, rs], DataType::Float32, &[1, 2, 3, 8]);
+        g.add_output(out);
+
+        run_passes(&mut g, &standard_fusion_passes(), &PassContext::new()).unwrap();
+
+        assert_eq!(count_op(&g, "RotaryEmbedding"), 1);
+        assert_eq!(
+            count_op(&g, "Gather"),
+            2,
+            "mismatched_tables={mismatched_tables}: Gather nodes must be preserved"
+        );
+        let rope = g.node(g.value(out).producer().unwrap());
+        assert_eq!(rope.inputs(), &[Some(x), Some(cos_3d), Some(sin_3d)]);
+    }
+}
+
+/// Bug #6: Reject LinearAttention decay/beta gates that broadcast across `d_v`
+/// instead of heads (`state = [1, 2, 1, 2]`, `g = [1, 1, 2]` right-aligns to `[1, 1, 1, 2]`).
+#[test]
+fn rejects_linear_attention_gate_broadcasting_over_value_dim() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    // B=1, H=2, d_k=1, d_v=2
+    let q = g.create_named_value("q", DataType::Float32, static_shape([1, 2, 1, 1]));
+    let k = g.create_named_value("k", DataType::Float32, static_shape([1, 2, 1, 1]));
+    let v = g.create_named_value("v", DataType::Float32, static_shape([1, 2, 1, 2]));
+    let s_prev = g.create_named_value("s_prev", DataType::Float32, static_shape([1, 2, 1, 2]));
+    // Shape [1, 1, 2] right-aligned to [1, 2, 1, 2] gates d_v=2, NOT H=2!
+    let bad_g = g.create_named_value("bad_g", DataType::Float32, static_shape([1, 1, 2]));
+    let bad_beta = g.create_named_value("bad_beta", DataType::Float32, static_shape([1, 1, 2]));
+    for inp in [q, k, v, s_prev, bad_g, bad_beta] {
+        g.add_input(inp);
+    }
+    let decay = op(&mut g, "Exp", &[bad_g], DataType::Float32, &[1, 1, 2]);
+    let s_dec = op(
+        &mut g,
+        "Mul",
+        &[s_prev, decay],
+        DataType::Float32,
+        &[1, 2, 1, 2],
+    );
+    let pred = op(
+        &mut g,
+        "MatMul",
+        &[k, s_dec],
+        DataType::Float32,
+        &[1, 2, 1, 2],
+    );
+    let diff = op(&mut g, "Sub", &[v, pred], DataType::Float32, &[1, 2, 1, 2]);
+    let delta = op(
+        &mut g,
+        "Mul",
+        &[bad_beta, diff],
+        DataType::Float32,
+        &[1, 2, 1, 2],
+    );
+    let kt = op_attrs(
+        &mut g,
+        "Transpose",
+        &[k],
+        DataType::Float32,
+        &[1, 2, 1, 1],
+        HashMap::from([("perm".into(), Attribute::Ints(vec![0, 1, 3, 2]))]),
+    );
+    let upd = op(
+        &mut g,
+        "MatMul",
+        &[kt, delta],
+        DataType::Float32,
+        &[1, 2, 1, 2],
+    );
+    let s_out = op(
+        &mut g,
+        "Add",
+        &[s_dec, upd],
+        DataType::Float32,
+        &[1, 2, 1, 2],
+    );
+    let y = op(
+        &mut g,
+        "MatMul",
+        &[q, s_out],
+        DataType::Float32,
+        &[1, 2, 1, 2],
+    );
+    g.add_output(y);
+    g.add_output(s_out);
+
+    StandardOpFusion::new()
+        .run(&mut g, &PassContext::new())
+        .unwrap();
+    // Must NOT absorb either the bad decay or bad beta!
+    assert_eq!(count_op(&g, "Exp"), 1);
+    for node in g.nodes().values() {
+        if node.op_type == "LinearAttention" {
+            assert_eq!(
+                node.attr("update_rule").and_then(Attribute::as_str),
+                Some("linear")
+            );
+        }
+    }
+}
+
+/// Bug #7: Reject additive-mask Attention fusion on runtime masks and on
+/// constant masks with an all-`-inf` row (Softmax emits NaN; Attention emits 0).
+#[test]
+fn rejects_attention_on_runtime_or_all_neg_inf_row_mask() {
+    for runtime_mask in [true, false] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 24);
+        let q = g.create_named_value("q", DataType::Float32, static_shape([1, 2, 2, 4]));
+        let k = g.create_named_value("k", DataType::Float32, static_shape([1, 2, 3, 4]));
+        let v = g.create_named_value("v", DataType::Float32, static_shape([1, 2, 3, 4]));
+        for inp in [q, k, v] {
+            g.add_input(inp);
+        }
+        let mask = if runtime_mask {
+            let m = g.create_named_value("mask", DataType::Float32, static_shape([1, 1, 2, 3]));
+            g.add_input(m);
+            m
+        } else {
+            // Row 1 is all -inf -> must NOT fuse!
+            f32_init(
+                &mut g,
+                "mask",
+                &[1, 1, 2, 3],
+                &[
+                    0.0,
+                    0.0,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                ],
+            )
+        };
+        let scale_c = f32_init(&mut g, "scale_c", &[], &[0.5]);
+        let kt = op_attrs(
+            &mut g,
+            "Transpose",
+            &[k],
+            DataType::Float32,
+            &[1, 2, 4, 3],
+            HashMap::from([("perm".into(), Attribute::Ints(vec![0, 1, 3, 2]))]),
+        );
+        let scores = op(&mut g, "MatMul", &[q, kt], DataType::Float32, &[1, 2, 2, 3]);
+        let scaled = op(
+            &mut g,
+            "Mul",
+            &[scores, scale_c],
+            DataType::Float32,
+            &[1, 2, 2, 3],
+        );
+        let masked = op(
+            &mut g,
+            "Add",
+            &[scaled, mask],
+            DataType::Float32,
+            &[1, 2, 2, 3],
+        );
+        let probs = op_attrs(
+            &mut g,
+            "Softmax",
+            &[masked],
+            DataType::Float32,
+            &[1, 2, 2, 3],
+            HashMap::from([("axis".into(), Attribute::Int(-1))]),
+        );
+        let out = op(
+            &mut g,
+            "MatMul",
+            &[probs, v],
+            DataType::Float32,
+            &[1, 2, 2, 4],
+        );
+        g.add_output(out);
+
+        StandardOpFusion::new()
+            .run(&mut g, &PassContext::new())
+            .unwrap();
+        assert_eq!(
+            count_op(&g, "Attention"),
+            0,
+            "runtime_mask={runtime_mask}: must not fuse unverified/all--inf additive mask"
+        );
+    }
+}
+
+/// Bug #8: Mixed-precision RMSNorm with native FP32 `scale` and FP16 output
+/// must keep the trailing Cast to FP16 (fusing only the inner FP32 RMSNorm).
+#[test]
+fn mixed_precision_rmsnorm_with_fp32_scale_keeps_trailing_cast() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 18);
+    let x = g.create_named_value("x", DataType::Float16, static_shape([2, 3, 4]));
+    let scale_f32 = g.create_named_value("scale_f32", DataType::Float32, static_shape([4]));
+    g.add_input(x);
+    g.add_input(scale_f32);
+    let eps = f32_init(&mut g, "eps", &[], &[1e-5]);
+    let axes = i64_init(&mut g, "axes", &[-1]);
+
+    let x_f32 = op_attrs(
+        &mut g,
+        "Cast",
+        &[x],
+        DataType::Float32,
+        &[2, 3, 4],
+        HashMap::from([("to".into(), Attribute::Int(DataType::Float32 as i64))]),
+    );
+    let sq = op(
+        &mut g,
+        "Mul",
+        &[x_f32, x_f32],
+        DataType::Float32,
+        &[2, 3, 4],
+    );
+    let mean = op_attrs(
+        &mut g,
+        "ReduceMean",
+        &[sq, axes],
+        DataType::Float32,
+        &[2, 3, 1],
+        HashMap::from([("keepdims".into(), Attribute::Int(1))]),
+    );
+    let ve = op(&mut g, "Add", &[mean, eps], DataType::Float32, &[2, 3, 1]);
+    let rms = op(&mut g, "Sqrt", &[ve], DataType::Float32, &[2, 3, 1]);
+    let norm_f32 = op(&mut g, "Div", &[x_f32, rms], DataType::Float32, &[2, 3, 4]);
+    let scaled_f32 = op(
+        &mut g,
+        "Mul",
+        &[norm_f32, scale_f32],
+        DataType::Float32,
+        &[2, 3, 4],
+    );
+    let out = op_attrs(
+        &mut g,
+        "Cast",
+        &[scaled_f32],
+        DataType::Float16,
+        &[2, 3, 4],
+        HashMap::from([("to".into(), Attribute::Int(DataType::Float16 as i64))]),
+    );
+    g.add_output(out);
+
+    run_passes(&mut g, &standard_fusion_passes(), &PassContext::new()).unwrap();
+
+    assert_eq!(count_op(&g, "RMSNormalization"), 1);
+    assert_eq!(count_op(&g, "Cast"), 2);
+    assert_eq!(g.value(out).dtype(), DataType::Float16);
+    assert_eq!(g.node(g.value(out).producer().unwrap()).op_type, "Cast");
+}
+
+/// Bug #9: Integer exponents (2, 3) and exact algebraic constants (0.5, 1.0)
+/// must require exact equality, rejecting near-misses like 2.00001 / 3.00001.
+#[test]
+fn rejects_inexact_integer_exponents_and_algebraic_constants() {
+    // 1. Tanh GELU with Pow(x, 3.00001)
+    {
+        let mut g = Graph::new();
+        g.set_opset_import("", 20);
+        let x = g.create_named_value("x", DataType::Float32, static_shape([2, 4]));
+        g.add_input(x);
+        let bad_three = f32_init(&mut g, "three", &[], &[3.00001]);
+        let c = f32_init(&mut g, "c", &[], &[0.044715]);
+        let k = f32_init(&mut g, "k", &[], &[0.797_884_6]);
+        let one = f32_init(&mut g, "one", &[], &[1.0]);
+        let half = f32_init(&mut g, "half", &[], &[0.5]);
+        let x3 = op(&mut g, "Pow", &[x, bad_three], DataType::Float32, &[2, 4]);
+        let cx3 = op(&mut g, "Mul", &[c, x3], DataType::Float32, &[2, 4]);
+        let poly = op(&mut g, "Add", &[x, cx3], DataType::Float32, &[2, 4]);
+        let arg = op(&mut g, "Mul", &[k, poly], DataType::Float32, &[2, 4]);
+        let t = op(&mut g, "Tanh", &[arg], DataType::Float32, &[2, 4]);
+        let tp1 = op(&mut g, "Add", &[one, t], DataType::Float32, &[2, 4]);
+        let hx = op(&mut g, "Mul", &[half, x], DataType::Float32, &[2, 4]);
+        let y = op(&mut g, "Mul", &[hx, tp1], DataType::Float32, &[2, 4]);
+        g.add_output(y);
+
+        StandardOpFusion::new()
+            .run(&mut g, &PassContext::new())
+            .unwrap();
+        assert_eq!(count_op(&g, "Gelu"), 0);
+    }
+
+    // 2. RMSNorm with Pow(x, 2.00001)
+    {
+        let mut g = Graph::new();
+        g.set_opset_import("", 23);
+        let x = g.create_named_value("x", DataType::Float32, static_shape([2, 3, 4]));
+        let w = g.create_named_value("w", DataType::Float32, static_shape([4]));
+        g.add_input(x);
+        g.add_input(w);
+        let bad_two = f32_init(&mut g, "two", &[], &[2.00001]);
+        let eps = f32_init(&mut g, "eps", &[], &[1e-5]);
+        let axes = i64_init(&mut g, "axes", &[-1]);
+        let sq = op(&mut g, "Pow", &[x, bad_two], DataType::Float32, &[2, 3, 4]);
+        let mean = op_attrs(
+            &mut g,
+            "ReduceMean",
+            &[sq, axes],
+            DataType::Float32,
+            &[2, 3, 1],
+            HashMap::from([("keepdims".into(), Attribute::Int(1))]),
+        );
+        let ve = op(&mut g, "Add", &[mean, eps], DataType::Float32, &[2, 3, 1]);
+        let rms = op(&mut g, "Sqrt", &[ve], DataType::Float32, &[2, 3, 1]);
+        let norm = op(&mut g, "Div", &[x, rms], DataType::Float32, &[2, 3, 4]);
+        let out = op(&mut g, "Mul", &[norm, w], DataType::Float32, &[2, 3, 4]);
+        g.add_output(out);
+
+        StandardOpFusion::new()
+            .run(&mut g, &PassContext::new())
+            .unwrap();
+        assert_eq!(count_op(&g, "RMSNormalization"), 0);
+    }
+
+    // 3. Exact GELU with 0.500001 instead of 0.5
+    {
+        let mut g = Graph::new();
+        g.set_opset_import("", 20);
+        let x = g.create_named_value("x", DataType::Float32, static_shape([2, 4]));
+        g.add_input(x);
+        let sqrt2 = f32_init(&mut g, "sqrt2", &[], &[std::f32::consts::SQRT_2]);
+        let one = f32_init(&mut g, "one", &[], &[1.0]);
+        let bad_half = f32_init(&mut g, "half", &[], &[0.500001]);
+        let inner = op(&mut g, "Div", &[x, sqrt2], DataType::Float32, &[2, 4]);
+        let erf = op(&mut g, "Erf", &[inner], DataType::Float32, &[2, 4]);
+        let p1 = op(&mut g, "Add", &[erf, one], DataType::Float32, &[2, 4]);
+        let hx = op(&mut g, "Mul", &[x, bad_half], DataType::Float32, &[2, 4]);
+        let y = op(&mut g, "Mul", &[hx, p1], DataType::Float32, &[2, 4]);
+        g.add_output(y);
+
+        StandardOpFusion::new()
+            .run(&mut g, &PassContext::new())
+            .unwrap();
+        assert_eq!(count_op(&g, "Gelu"), 0);
+    }
 }

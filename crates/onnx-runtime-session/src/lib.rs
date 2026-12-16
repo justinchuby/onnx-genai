@@ -647,14 +647,25 @@ impl OptimizationLevel {
         }
     }
 
-    /// The optimizer passes this level enables, in pipeline order. Empty for
-    /// [`OptimizationLevel::None`].
-    fn passes(self) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
-        use onnx_runtime_optimizer::{ConstantFolding, DeadNodeElimination};
+    /// The optimizer passes this level enables, optionally disabling opset
+    /// bumping (e.g. when EPContext export requires one serializable opset per
+    /// domain). Empty for [`OptimizationLevel::None`].
+    fn passes_for(
+        self,
+        allow_opset_bump: bool,
+    ) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
+        use onnx_runtime_optimizer::{
+            ConstantFolding, DeadNodeElimination, StandardOpFusionConfig,
+        };
         match self {
             Self::None => Vec::new(),
             Self::Basic => vec![Box::new(ConstantFolding), Box::new(DeadNodeElimination)],
-            Self::All => onnx_runtime_optimizer::standard_fusion_passes(),
+            Self::All => {
+                onnx_runtime_optimizer::standard_fusion_passes_with_config(StandardOpFusionConfig {
+                    allow_opset_bump,
+                    ..StandardOpFusionConfig::default()
+                })
+            }
         }
     }
 }
@@ -1308,7 +1319,9 @@ impl SessionBuilder {
         }
 
         // Optimize stage (defaults to OptimizationLevel::All; "none" is a no-op).
-        optimize_graph(&mut graph, &weights, level)?;
+        // When EPContext export is enabled, keep the graph at one serializable
+        // opset per domain so export_ep_context never sees mixed Node.version values.
+        optimize_graph(&mut graph, &weights, level, !ep_context_config.enable)?;
 
         let original_weights = std::sync::Arc::clone(&weights);
         let mut session = InferenceSession::from_parts(
@@ -1536,8 +1549,9 @@ fn optimize_graph(
     graph: &mut onnx_runtime_ir::Graph,
     weights: &std::sync::Arc<onnx_runtime_loader::WeightStore>,
     level: OptimizationLevel,
+    allow_opset_bump: bool,
 ) -> Result<()> {
-    let passes = level.passes();
+    let passes = level.passes_for(allow_opset_bump);
     if passes.is_empty() {
         return Ok(());
     }
@@ -1884,7 +1898,7 @@ impl InferenceSession {
     /// constructed graphs and tests.
     pub fn from_graph(mut graph: onnx_runtime_ir::Graph) -> Result<Self> {
         let weights = std::sync::Arc::new(onnx_runtime_loader::WeightStore::new());
-        optimize_graph(&mut graph, &weights, OptimizationLevel::All)?;
+        optimize_graph(&mut graph, &weights, OptimizationLevel::All, true)?;
         // No on-disk model: `embed_mode=0` external EPContext blobs resolve
         // relative to the current directory (consistent with the loader's
         // in-memory `base_dir` default).
@@ -1943,7 +1957,7 @@ impl InferenceSession {
         providers: ExecutionProviderOrder,
         fallback: Option<Provider>,
     ) -> Result<Self> {
-        optimize_graph(&mut graph, &weights, OptimizationLevel::All)?;
+        optimize_graph(&mut graph, &weights, OptimizationLevel::All, true)?;
         Self::from_parts(
             graph,
             weights,
@@ -2042,6 +2056,7 @@ impl InferenceSession {
                 fallback_provider,
                 execution_resources,
                 runtime_policy,
+                ep_context_config.enable,
                 &load_limits,
             )?;
             if let Some(span) = span.as_mut() {
@@ -2958,7 +2973,9 @@ impl InferenceSession {
     }
 }
 
-fn reject_mixed_versions_for_ep_context_export(graph: &onnx_runtime_ir::Graph) -> Result<()> {
+pub(crate) fn reject_mixed_versions_for_ep_context_export(
+    graph: &onnx_runtime_ir::Graph,
+) -> Result<()> {
     for node in graph.nodes().values() {
         // A version no reader honours is not lost by an export that drops it,
         // so judge representability with the same rule everything else uses.
@@ -3688,7 +3705,7 @@ mod option_tests {
         ));
 
         let weights = std::sync::Arc::new(onnx_runtime_loader::WeightStore::new());
-        optimize_graph(&mut graph, &weights, OptimizationLevel::Basic).unwrap();
+        optimize_graph(&mut graph, &weights, OptimizationLevel::Basic, true).unwrap();
 
         let WeightRef::Inline(output_data) = &graph.initializers()[&output] else {
             panic!("expected an inline output for Shape(Slice(...))");
@@ -3813,10 +3830,10 @@ mod option_tests {
 
     #[test]
     fn optimization_level_selects_expected_passes() {
-        assert!(OptimizationLevel::None.passes().is_empty());
-        assert_eq!(OptimizationLevel::Basic.passes().len(), 2);
+        assert!(OptimizationLevel::None.passes_for(true).is_empty());
+        assert_eq!(OptimizationLevel::Basic.passes_for(true).len(), 2);
         assert_eq!(
-            OptimizationLevel::All.passes().len(),
+            OptimizationLevel::All.passes_for(true).len(),
             onnx_runtime_optimizer::standard_fusion_passes().len()
         );
     }
