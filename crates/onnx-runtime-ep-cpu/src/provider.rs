@@ -1282,11 +1282,16 @@ impl ExecutionProvider for CpuExecutionProvider {
     }
 
     fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
-        let mut passes = if self.expert_target.is_some() {
-            Vec::new()
-        } else {
-            self.expert_boundary_passes()
-        };
+        let mut passes: Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> =
+            vec![Box::new(
+                onnx_runtime_ep_nxrt_ops::gguf::SpecializeGgufFunctions::selecting(|node| {
+                    node.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
+                        || (node.is_default_domain() && node.op_type == "DequantizePacked")
+                }),
+            )];
+        if self.expert_target.is_none() {
+            passes.extend(self.expert_boundary_passes());
+        }
         passes.extend(cpu_compute_optimization_passes());
         if self.context.registry.supports(
             onnx_runtime_ir::routed_moe::OP,

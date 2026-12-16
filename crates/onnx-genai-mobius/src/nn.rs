@@ -583,7 +583,9 @@ impl Module for XIeluMlp {
 }
 
 mod routed;
-pub(crate) use routed::{ExpertActivation, ExpertGroupRouting, ExpertWeightPlacement, RouterScore};
+pub(crate) use routed::{
+    ExpertActivation, ExpertGroupRouting, ExpertGroupScoring, ExpertWeightPlacement, RouterScore,
+};
 pub use routed::{
     ExpertGateUp, ExpertLinear, GateUpValues, RoutedMlp, Routing, SelectedNormalization,
 };

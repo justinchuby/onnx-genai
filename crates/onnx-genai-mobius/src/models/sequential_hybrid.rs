@@ -536,12 +536,6 @@ impl Mla {
         let q_pe_flat = op.reshape_to(&q_pe, &[0, 0, heads * rope])?;
         let q_pe_rot = self.rotary.rotate(op, &q_pe_flat, &cos, &sin, self.heads)?;
         let q_pe_rot = op.reshape_to(&q_pe_rot, &[0, 0, heads, rope])?;
-        let q_full = op.onnx(
-            "Concat",
-            &[Input::Value(&q_nope), Input::Value(&q_pe_rot)],
-            &[("axis", Attribute::Int(-1))],
-        )?;
-        let q_full = op.reshape_to(&q_full, &[0, 0, heads * qk_head])?;
 
         let kv_a = self.kv_a_mqa.forward(op, hidden)?;
         let kv_lora = self.kv_lora_rank as i64;
@@ -566,15 +560,85 @@ impl Mla {
             &[],
         )?;
         let k_pe = self.rotary.rotate(op, &k_pe, &cos, &sin, 1)?;
-        let k_pe_4d = op.onnx("Unsqueeze", &[Input::Value(&k_pe), Input::Ints(&[2])], &[])?;
-        let k_pe_heads = op.onnx(
-            "Tile",
-            &[Input::Value(&k_pe_4d), Input::Ints(&[1, 1, heads, 1])],
-            &[],
-        )?;
         let c_kv = self.kv_a_norm.forward(op, c_kv)?;
-        let (k_nope, v) = match &self.kv_b {
+
+        match &self.kv_b {
+            MlaKvB::Split {
+                k_b,
+                k_b_transposed,
+                v_b,
+            } => {
+                // Compressed latent KV cache (`llama.cpp` MLA absorption):
+                // Absorb W_uk (`attn_k_b`) into q_nope so attention runs MQA (kv_heads=1)
+                // directly over cached `[c_kv, k_pe]` (key) and `c_kv` (value), then project
+                // the attended latent output through W_uv (`attn_v_b`).
+                let q_nope_bh = op.transpose(&q_nope, &[0, 2, 1, 3])?;
+                let k_b_f32 = read_parameter(op, k_b, DataType::Float32)?;
+                let k_b_mat = if *k_b_transposed {
+                    // [H, kv_lora, d_nope] -> [H, d_nope, kv_lora]
+                    op.transpose(&k_b_f32, &[0, 2, 1])?
+                } else {
+                    // Already [H, d_nope, kv_lora]
+                    k_b_f32
+                };
+                let q_absorbed_bh = op.matmul(&q_nope_bh, &k_b_mat)?;
+                let q_absorbed = op.transpose(&q_absorbed_bh, &[0, 2, 1, 3])?;
+                let q_full = op.onnx(
+                    "Concat",
+                    &[Input::Value(&q_absorbed), Input::Value(&q_pe_rot)],
+                    &[("axis", Attribute::Int(-1))],
+                )?;
+                let q_full = op.reshape_to(&q_full, &[0, 0, heads * (kv_lora + rope)])?;
+                let k_latent = op.onnx(
+                    "Concat",
+                    &[Input::Value(&c_kv), Input::Value(&k_pe)],
+                    &[("axis", Attribute::Int(-1))],
+                )?;
+                // Preserve exact 1 / sqrt(d_nope + d_rope) scale since latent Q/K width is kv_lora + rope.
+                let scale = self
+                    .attention_scale
+                    .unwrap_or_else(|| 1.0 / ((self.nope_width + self.rope_width) as f32).sqrt());
+                let (context_latent, cache) = dense::causal_attention(
+                    op,
+                    q_full,
+                    k_latent,
+                    c_kv,
+                    cache,
+                    dense::CausalAttentionOptions {
+                        query_heads: self.heads,
+                        kv_heads: 1,
+                        cache_dtype: DataType::Float32,
+                        scale: Some(scale),
+                        softcap: None,
+                        sinks: None,
+                        mask: dense::CausalAttentionMask::AppendOrder { window: None },
+                    },
+                )?;
+                let v_w = self.value_width as i64;
+                let ctx_4d = op.reshape_to(&context_latent, &[0, 0, heads, kv_lora])?;
+                let ctx_bh = op.transpose(&ctx_4d, &[0, 2, 1, 3])?;
+                let v_b_f32 = read_parameter(op, v_b, DataType::Float32)?;
+                // [H, v_w, kv_lora] -> [H, kv_lora, v_w]
+                let v_b_t = op.transpose(&v_b_f32, &[0, 2, 1])?;
+                let ctx_v_bh = op.matmul(&ctx_bh, &v_b_t)?;
+                let ctx_v = op.transpose(&ctx_v_bh, &[0, 2, 1, 3])?;
+                let context = op.reshape_to(&ctx_v, &[0, 0, heads * v_w])?;
+                Ok((self.output.forward(op, context)?, cache))
+            }
             MlaKvB::Fused(proj) => {
+                let q_full = op.onnx(
+                    "Concat",
+                    &[Input::Value(&q_nope), Input::Value(&q_pe_rot)],
+                    &[("axis", Attribute::Int(-1))],
+                )?;
+                let q_full = op.reshape_to(&q_full, &[0, 0, heads * qk_head])?;
+                let k_pe_4d =
+                    op.onnx("Unsqueeze", &[Input::Value(&k_pe), Input::Ints(&[2])], &[])?;
+                let k_pe_heads = op.onnx(
+                    "Tile",
+                    &[Input::Value(&k_pe_4d), Input::Ints(&[1, 1, heads, 1])],
+                    &[],
+                )?;
                 let kv = proj.forward(op, c_kv)?;
                 let v_w = self.value_width as i64;
                 let kv_4d = op.reshape_to(&kv, &[0, 0, heads, nope + v_w])?;
@@ -599,57 +663,31 @@ impl Mla {
                     &[],
                 )?;
                 let v = op.reshape_to(&v_4d, &[0, 0, heads * v_w])?;
-                (k_nope, v)
+                let k_full = op.onnx(
+                    "Concat",
+                    &[Input::Value(&k_nope), Input::Value(&k_pe_heads)],
+                    &[("axis", Attribute::Int(-1))],
+                )?;
+                let k_full = op.reshape_to(&k_full, &[0, 0, heads * qk_head])?;
+                let (context, cache) = dense::causal_attention(
+                    op,
+                    q_full,
+                    k_full,
+                    v,
+                    cache,
+                    dense::CausalAttentionOptions {
+                        query_heads: self.heads,
+                        kv_heads: self.heads,
+                        cache_dtype: DataType::Float32,
+                        scale: self.attention_scale,
+                        softcap: None,
+                        sinks: None,
+                        mask: dense::CausalAttentionMask::AppendOrder { window: None },
+                    },
+                )?;
+                Ok((self.output.forward(op, context)?, cache))
             }
-            MlaKvB::Split {
-                k_b,
-                k_b_transposed,
-                v_b,
-            } => {
-                let k_b_f32 = read_parameter(op, k_b, DataType::Float32)?;
-                let k_b_2d = if *k_b_transposed {
-                    // [H, kv_lora, d_nope] -> [kv_lora, H, d_nope] -> [kv_lora, H * d_nope]
-                    let t = op.transpose(&k_b_f32, &[1, 0, 2])?;
-                    op.reshape_to(&t, &[kv_lora, heads * nope])?
-                } else {
-                    // [H, d_nope, kv_lora] -> [H * d_nope, kv_lora] -> [kv_lora, H * d_nope]
-                    let flat = op.reshape_to(&k_b_f32, &[heads * nope, kv_lora])?;
-                    op.transpose(&flat, &[1, 0])?
-                };
-                let k_nope_flat = op.matmul(&c_kv, &k_b_2d)?;
-                let k_nope = op.reshape_to(&k_nope_flat, &[0, 0, heads, nope])?;
-
-                let v_w = self.value_width as i64;
-                let v_b_f32 = read_parameter(op, v_b, DataType::Float32)?;
-                let v_b_flat = op.reshape_to(&v_b_f32, &[heads * v_w, kv_lora])?;
-                let v_b_2d = op.transpose(&v_b_flat, &[1, 0])?;
-                let v = op.matmul(&c_kv, &v_b_2d)?;
-                (k_nope, v)
-            }
-        };
-        let k_full = op.onnx(
-            "Concat",
-            &[Input::Value(&k_nope), Input::Value(&k_pe_heads)],
-            &[("axis", Attribute::Int(-1))],
-        )?;
-        let k_full = op.reshape_to(&k_full, &[0, 0, heads * qk_head])?;
-        let (context, cache) = dense::causal_attention(
-            op,
-            q_full,
-            k_full,
-            v,
-            cache,
-            dense::CausalAttentionOptions {
-                query_heads: self.heads,
-                kv_heads: self.heads,
-                cache_dtype: DataType::Float32,
-                scale: self.attention_scale,
-                softcap: None,
-                sinks: None,
-                mask: dense::CausalAttentionMask::AppendOrder { window: None },
-            },
-        )?;
-        Ok((self.output.forward(op, context)?, cache))
+        }
     }
 }
 #[derive(Clone)]
@@ -708,7 +746,7 @@ enum Mixer {
 #[derive(Clone)]
 enum Ffn {
     Dense(FeedForwardModule),
-    Shared(RoutedWithShared),
+    Shared(Box<RoutedWithShared>),
 }
 impl Module for Ffn {
     type Inputs = Value;
@@ -1247,10 +1285,17 @@ impl SequentialHybrid {
                             1.,
                         )?
                     };
-                    let carry = CarryKind::Kv {
-                        heads: m.heads,
-                        key_width: qk_head,
-                        value_width: m.value_width,
+                    let carry = match &kv_b {
+                        MlaKvB::Split { .. } => CarryKind::Kv {
+                            heads: 1,
+                            key_width: m.kv_lora_rank + m.rope_width,
+                            value_width: m.kv_lora_rank,
+                        },
+                        MlaKvB::Fused(_) => CarryKind::Kv {
+                            heads: m.heads,
+                            key_width: qk_head,
+                            value_width: m.value_width,
+                        },
                     };
                     (
                         Some(Mixer::Mla(Box::new(Mla {
@@ -1440,7 +1485,7 @@ impl SequentialHybrid {
                         } else {
                             RoutedWithShared::ungated(route, module, DataType::Float32)?
                         };
-                        Ffn::Shared(with_shared)
+                        Ffn::Shared(Box::new(with_shared))
                     } else {
                         Ffn::Dense(FeedForwardModule::Routed(Box::new(route)))
                     };

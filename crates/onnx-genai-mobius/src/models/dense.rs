@@ -163,6 +163,8 @@ pub struct RoutedCustomWeights {
     pub weight_placement: ExpertWeightPlacement,
     pub activation: ExpertActivation,
     pub shared: Option<DenseSharedWeights>,
+    pub latent_down: Option<LinearWeights>,
+    pub latent_up: Option<LinearWeights>,
 }
 /// Source for xIELU `alpha_p` / `alpha_n`: either an explicit tensor name or a scalar metadata value.
 #[doc(hidden)]
@@ -193,6 +195,7 @@ pub(crate) struct AttentionTempTuning {
 pub(crate) struct LayerAttentionExtensions {
     pub rotary: LayerRotary,
     pub temp_tuning: Option<AttentionTempTuning>,
+    pub post_rotary_qk_norm_epsilon: Option<f32>,
     pub sinks: Option<String>,
     pub attn_gate: Option<LinearWeights>,
 }
@@ -726,6 +729,16 @@ pub(crate) fn feed_forward(
                 "router input width must match the actual residual hidden width",
             )?;
             let width = gate_up.intermediate_width();
+            let latent_down = weights
+                .latent_down
+                .as_ref()
+                .map(|w| source_affine(tensors, w, used))
+                .transpose()?;
+            let latent_up = weights
+                .latent_up
+                .as_ref()
+                .map(|w| source_affine(tensors, w, used))
+                .transpose()?;
             let routed = RoutedMlp::with_full_options(
                 router,
                 gate_up,
@@ -736,6 +749,8 @@ pub(crate) fn feed_forward(
                 selection_bias,
                 weights.group_routing,
                 weights.weight_placement,
+                latent_down,
+                latent_up,
             )?;
             if let Some(shared) = &weights.shared {
                 let shared_up = source_affine(tensors, &shared.up, used)?;
@@ -2188,6 +2203,7 @@ struct CausalBlock {
     query_key_normalizer: Option<QueryKeyNormalizer>,
     rotary: Option<RotarySpec>,
     temp_tuning: Option<AttentionTempTuning>,
+    post_rotary_qk_norm_epsilon: Option<f32>,
     sinks: Option<Parameter>,
     attn_gate: Option<Linear>,
     query_heads: usize,
@@ -2236,6 +2252,38 @@ impl CausalBlock {
                     let query = rotary.rotate(op, &query, &cos, &sin, self.query_heads)?;
                     let key = rotary.rotate(op, &key, &cos, &sin, self.kv_heads)?;
                     Ok((query, key))
+                })?;
+            }
+            if let Some(eps) = self.post_rotary_qk_norm_epsilon {
+                (query, key) = op.with_scope("post_rotary_qk_norm", |op| {
+                    let rms_per_head =
+                        |op: &mut OpBuilder<'_>, val: Value, heads: usize| -> Result<Value> {
+                            let reshaped = op.reshape_to(
+                                &val,
+                                &[0, 0, heads as i64, self.width as i64],
+                            )?;
+                            let sq = op.mul(&reshaped, &reshaped)?;
+                            let mean_sq = op.onnx(
+                                "ReduceMean",
+                                &[Input::Value(&sq), Input::Ints(&[-1])],
+                                &[("keepdims", Attribute::Int(1))],
+                            )?;
+                            let var_eps = op.onnx(
+                                "Add",
+                                &[Input::Value(&mean_sq), Input::F32(eps)],
+                                &[],
+                            )?;
+                            let denom = op.unary("Sqrt", &var_eps)?;
+                            let normed = op.onnx(
+                                "Div",
+                                &[Input::Value(&reshaped), Input::Value(&denom)],
+                                &[],
+                            )?;
+                            op.reshape_to(&normed, &[0, 0, -1])
+                        };
+                    let q = rms_per_head(op, query, self.query_heads)?;
+                    let k = rms_per_head(op, key, self.kv_heads)?;
+                    Ok((q, k))
                 })?;
             }
             if let Some(tuning) = self.temp_tuning {
@@ -2726,6 +2774,7 @@ impl DenseDecoder {
                         query_key_normalizer,
                         rotary,
                         temp_tuning: causal.extensions.temp_tuning,
+                        post_rotary_qk_norm_epsilon: causal.extensions.post_rotary_qk_norm_epsilon,
                         sinks: causal
                             .extensions
                             .sinks

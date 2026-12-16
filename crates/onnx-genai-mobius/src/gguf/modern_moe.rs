@@ -16,13 +16,13 @@ use crate::models::dense::{
     self, AttentionDefinition, AttentionTempTuning, CausalAttentionDefinition, CausalMaskPolicy,
     DenseDefinition, DenseLayerDefinition, DenseSharedWeights, DenseWeights, FeedForwardWeights,
     FinishDefinition, LayerAttentionExtensions, LayerRotary, NormalizationKind, PositionEncoding,
-    ResidualKind, ResolvedDenseModel, RotaryLayout, RoutedCustomWeights,
+    QueryKeyNorm, ResidualKind, ResolvedDenseModel, RotaryLayout, RoutedCustomWeights,
 };
 use crate::nn::{
-    Activation, ExpertActivation, ExpertGroupRouting, ExpertWeightPlacement, RouterScore, Routing,
-    SelectedNormalization,
+    Activation, ExpertActivation, ExpertGroupRouting, ExpertGroupScoring, ExpertWeightPlacement,
+    RouterScore, Routing, SelectedNormalization,
 };
-use onnx_runtime_loader::GgufIndex;
+use onnx_runtime_loader::{GgufIndex, GgufMetadataValue as M};
 use std::collections::BTreeMap;
 
 /// Parse `expert_gating_func` per `llama.cpp` enum:
@@ -80,9 +80,13 @@ pub(super) fn resolve_moe_ffn(
     {
         let selected_groups =
             opt_usize(index, &format!("{prefix}.expert_group_used_count"))?.unwrap_or(groups);
+        // Upstream `llama.cpp` (`src/llama-graph.cpp`) ranks expert groups by the
+        // sum of the top-2 scores per group regardless of router activation
+        // (`ExpertGroupScoring::TopK2Sum` falls back to max when group_size < 2).
         Some(ExpertGroupRouting {
             groups,
             selected_groups,
+            scoring: ExpertGroupScoring::TopK2Sum,
         })
     } else {
         None
@@ -147,6 +151,13 @@ pub(super) fn resolve_moe_ffn(
         None
     };
 
+    let latent_down = tensors
+        .contains_key(&format!("{stem}.ffn_latent_down.weight"))
+        .then(|| projection(tensors, &format!("{stem}.ffn_latent_down")));
+    let latent_up = tensors
+        .contains_key(&format!("{stem}.ffn_latent_up.weight"))
+        .then(|| projection(tensors, &format!("{stem}.ffn_latent_up")));
+
     Ok(FeedForwardWeights::RoutedCustom(Box::new(
         RoutedCustomWeights {
             router: projection(tensors, &format!("{stem}.ffn_gate_inp")),
@@ -164,6 +175,8 @@ pub(super) fn resolve_moe_ffn(
             weight_placement,
             activation: expert_activation,
             shared,
+            latent_down,
+            latent_up,
         },
     )))
 }
@@ -188,6 +201,8 @@ struct ModernMoeProfile {
     nope_on_global_layers: bool,
     /// Default Llama 4 attention temperature tuning on NoPE layers.
     default_temp_tuning: Option<(f32, f32)>,
+    /// Default Llama 4 post-RoPE weightless per-head Q/K RMSNorm (`use_kq_norm`).
+    default_use_kq_norm: bool,
     /// GPT-OSS clamped SwiGLU `(alpha, default_limit, up_offset)`.
     clamped_swiglu: Option<(f32, f32, f32)>,
     /// Arctic parallel residual dense FFN alongside routed experts.
@@ -211,6 +226,7 @@ fn profile_for(arch: &str) -> Option<ModernMoeProfile> {
         default_nope_step: None,
         nope_on_global_layers: false,
         default_temp_tuning: None,
+        default_use_kq_norm: false,
         clamped_swiglu: None,
         allow_dense_fallback_shared: false,
         reciprocal_logit_scale: false,
@@ -226,6 +242,7 @@ fn profile_for(arch: &str) -> Option<ModernMoeProfile> {
             chunked_attention_default: Some(8192),
             default_nope_step: Some(4),
             default_temp_tuning: Some((0.1, 8192.0)),
+            default_use_kq_norm: true,
             ..base
         },
         "gpt-oss" => ModernMoeProfile {
@@ -361,21 +378,42 @@ pub(super) fn resolve(
             .or(profile.chunked_attention_default)
             .filter(|&w| w > 0)
     };
-    let nope_step = if swa_disabled && profile.chunked_attention_default.is_some() {
-        // `llama4.cpp`: explicit `sliding_window = 0` disables both chunked attention and NoPE.
+    let explicit_nope_step = opt_usize(index, &key("rope.no_rope_layer_step"))?
+        .or(opt_usize(index, &key("attention.no_rope_layer_step"))?)
+        .filter(|&n| n > 0);
+    let rope_pattern_key = key("attention.rope_pattern");
+    let rope_pattern_scalar = match index.metadata.get(rope_pattern_key.as_str()) {
+        Some(M::Array(_)) | None => None,
+        Some(_) => opt_usize(index, &rope_pattern_key)?,
+    };
+    let rope_pattern_is_array = matches!(
+        index.metadata.get(rope_pattern_key.as_str()),
+        Some(M::Array(_))
+    );
+    let nope_layers_key = key("rope.no_rope_layers");
+    let has_explicit_rope_schedule = explicit_nope_step.is_some()
+        || rope_pattern_scalar.is_some()
+        || rope_pattern_is_array
+        || index.metadata.contains_key(nope_layers_key.as_str());
+    let nope_step = if let Some(step) = explicit_nope_step {
+        Some(step)
+    } else if let Some(step) = rope_pattern_scalar {
+        (step > 0).then_some(step)
+    } else if rope_pattern_is_array || (swa_disabled && profile.chunked_attention_default.is_some())
+    {
+        // `llama4.cpp`: explicit `sliding_window = 0` disables implicit default chunked attention
+        // and default NoPE unless an explicit rope/no-rope schedule was provided.
         None
     } else {
-        opt_usize(index, &key("rope.no_rope_layer_step"))?
-            .or(opt_usize(index, &key("attention.no_rope_layer_step"))?)
-            .filter(|&n| n > 0)
-            .or(profile.default_nope_step)
+        profile.default_nope_step
     };
     let swa_flags = if swa_window.is_some() {
         resolve_swa_layer_flags(index, p, count, profile.even_layers_swa, None, nope_step)?
     } else {
         vec![false; count]
     };
-    let nope_layers_key = key("rope.no_rope_layers");
+    let use_kq_norm = opt_bool(index, &key("attention.use_kq_norm"))?
+        .unwrap_or(profile.default_use_kq_norm && !(arch == "llama4" && experts == 128));
 
     let embedding_gain = opt_f64(index, &key("embedding_scale"))?
         .map(|v| v as f32)
@@ -446,12 +484,17 @@ pub(super) fn resolve(
 
         let explicit_nope = if index.metadata.contains_key(nope_layers_key.as_str()) {
             layer_integer(index, &nope_layers_key, i, count, Some(0))? != 0
+        } else if rope_pattern_is_array {
+            layer_integer(index, &rope_pattern_key, i, count, Some(1))? == 0
         } else {
             false
         };
-        let is_nope = explicit_nope
-            || (profile.nope_on_global_layers && swa_window.is_some() && !is_swa_layer)
-            || nope_step.is_some_and(|step| (i + 1).is_multiple_of(step));
+        let is_nope = if has_explicit_rope_schedule {
+            explicit_nope || nope_step.is_some_and(|step| (i + 1).is_multiple_of(step))
+        } else {
+            (profile.nope_on_global_layers && swa_window.is_some() && !is_swa_layer)
+                || nope_step.is_some_and(|step| (i + 1).is_multiple_of(step))
+        };
 
         let rotary_width = if is_nope {
             None
@@ -517,6 +560,8 @@ pub(super) fn resolve(
             (_, window) => CausalMaskPolicy::AppendOrder { window },
         };
 
+        let post_rotary_qk_norm_epsilon =
+            (!is_nope && use_kq_norm && matches!(qk_norm, QueryKeyNorm::None)).then_some(epsilon);
         layers.push(DenseLayerDefinition {
             residual: ResidualKind::Sequential,
             attention: AttentionDefinition::Causal(Box::new(CausalAttentionDefinition {
@@ -547,6 +592,7 @@ pub(super) fn resolve(
                 LayerRotary::Default
             },
             temp_tuning: if is_nope { temp_tuning } else { None },
+            post_rotary_qk_norm_epsilon,
             sinks,
             attn_gate,
         });

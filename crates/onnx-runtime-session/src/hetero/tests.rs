@@ -2457,3 +2457,32 @@ fn preserved_function_legalization_obeys_shared_load_limits_and_can_retry() {
     assert_eq!(op_count(legalized, "InnerFusedAddRelu"), 0);
     assert_eq!(op_count(legalized, "Add"), 1);
 }
+
+#[test]
+fn expand_model_function_nodes_inlines_declined_call_and_refreshes_shapes() {
+    let mut graph = kept_fused_add_relu_graph(false);
+    let call_id = graph
+        .nodes()
+        .iter()
+        .find_map(|(id, node)| (node.op_type == "FusedAddRelu").then_some(id))
+        .expect("preserved model-local function call");
+    assert!(contains_model_function_calls(&graph));
+
+    let changed = expand_model_function_nodes(&mut graph, &[call_id], &OnnxLoadLimits::default())
+        .expect("expand declined model-local function node");
+    assert!(changed);
+    assert!(!contains_model_function_calls(&graph));
+    assert_eq!(op_count(&graph, "FusedAddRelu"), 0);
+    assert_eq!(op_count(&graph, "Add"), 1);
+    assert_eq!(op_count(&graph, "Relu"), 1);
+
+    // Non-function nodes are ignored without mutating the graph.
+    let add_id = graph
+        .nodes()
+        .iter()
+        .find_map(|(id, node)| (node.op_type == "Add").then_some(id))
+        .expect("inlined Add node");
+    assert!(
+        !expand_model_function_nodes(&mut graph, &[add_id], &OnnxLoadLimits::default()).unwrap()
+    );
+}

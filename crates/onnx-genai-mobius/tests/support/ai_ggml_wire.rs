@@ -2,17 +2,130 @@
 // fixture changes only equivalent packed operators in the generated graph.
 pub fn encode_packed_ops(graph: &mut onnx_runtime_ir::Graph) -> (usize, usize, usize) {
     use onnx_runtime_ir::{
-        Attribute, Node, ai_ggml, dequantize_packed::Format, packed_matmul::PackedMatMul,
+        Attribute, Dim, Node, ai_ggml,
+        dequantize_packed::Format,
+        gguf_functions::{VerifiedGgufOp, parse_verified},
+        packed_matmul::PackedMatMul,
         quantized_grouped,
     };
     use std::collections::BTreeSet;
+
+    let mut dense = 0;
+    let mut grouped = 0;
+    let mut decoded = 0;
+
+    // Rewrite already-packaged `pkg.gguf` packed calls to `ai.ggml` wire ops.
+    for id in graph.nodes().keys().collect::<Vec<_>>() {
+        if !graph.nodes().contains(id) {
+            continue;
+        }
+        let node = graph.node(id).clone();
+        let Some(op) = parse_verified(&node) else {
+            continue;
+        };
+        match op {
+            VerifiedGgufOp::PackedMulMat(spec) => {
+                let mut wire = Node::new(
+                    id,
+                    ai_ggml::MUL_MAT,
+                    node.inputs().to_vec(),
+                    node.output_values().collect(),
+                );
+                wire.set_domain(ai_ggml::DOMAIN);
+                wire.name = node.name.clone();
+                wire.attributes.extend([
+                    (
+                        "format".into(),
+                        Attribute::String(spec.format.name().as_bytes().to_vec()),
+                    ),
+                    (
+                        "shape".into(),
+                        Attribute::Ints(vec![spec.width, spec.depth]),
+                    ),
+                ]);
+                graph.replace_node(id, wire);
+                dense += 1;
+            }
+            VerifiedGgufOp::PackedRouted { config, .. } if config.up.is_none() => {
+                let mut wire = Node::new(
+                    id,
+                    ai_ggml::MUL_MAT_ID,
+                    node.inputs().to_vec(),
+                    node.output_values().collect(),
+                );
+                wire.set_domain(ai_ggml::DOMAIN);
+                wire.name = node.name.clone();
+                wire.attributes.extend([
+                    (
+                        "format".into(),
+                        Attribute::String(config.gate.name().as_bytes().to_vec()),
+                    ),
+                    ("shape".into(), Attribute::Ints(config.shape.to_vec())),
+                ]);
+                graph.replace_node(id, wire);
+                grouped += 1;
+            }
+            VerifiedGgufOp::PackedDequantize(spec) => {
+                let mut wire = Node::new(
+                    id,
+                    ai_ggml::DEQUANTIZE,
+                    node.inputs().to_vec(),
+                    node.output_values().collect(),
+                );
+                wire.set_domain(ai_ggml::DOMAIN);
+                wire.name = node.name.clone();
+                wire.attributes.extend([
+                    (
+                        "format".into(),
+                        Attribute::String(spec.format.name().as_bytes().to_vec()),
+                    ),
+                    ("shape".into(), Attribute::Ints(spec.shape)),
+                ]);
+                graph.replace_node(id, wire);
+                decoded += 1;
+            }
+            VerifiedGgufOp::PackedGetRows(spec) => {
+                if let ([Some(w), Some(ids)], [Some(out)]) = (node.inputs(), node.outputs()) {
+                    let deq_val = graph.create_value(
+                        spec.output_dtype,
+                        spec.shape
+                            .iter()
+                            .map(|&d| Dim::Static(d as usize))
+                            .collect(),
+                    );
+                    let mut deq = Node::new(id, ai_ggml::DEQUANTIZE, vec![Some(*w)], vec![deq_val]);
+                    deq.set_domain(ai_ggml::DOMAIN);
+                    deq.attributes.extend([
+                        (
+                            "format".into(),
+                            Attribute::String(spec.format.name().as_bytes().to_vec()),
+                        ),
+                        ("shape".into(), Attribute::Ints(spec.shape)),
+                    ]);
+                    let mut gather = Node::new(
+                        onnx_runtime_ir::NodeId(0),
+                        "Gather",
+                        vec![Some(deq_val), Some(*ids)],
+                        vec![*out],
+                    );
+                    gather.attributes.insert("axis".into(), Attribute::Int(0));
+                    gather.name = node.name.clone();
+                    graph.replace_node(id, deq);
+                    graph.insert_node(gather);
+                    decoded += 1;
+                }
+            }
+            VerifiedGgufOp::HalfMulMat(_)
+            | VerifiedGgufOp::PackedRouted { .. }
+            | VerifiedGgufOp::PackedExpertMlp { .. } => {}
+        }
+    }
 
     let captured: std::collections::HashSet<_> = graph
         .captured_inputs_by_node()
         .into_values()
         .flatten()
         .collect();
-    let mut grouped = 0;
     let mut candidates = BTreeSet::new();
     for id in graph.nodes().keys().collect::<Vec<_>>() {
         let root = graph.node(id);
@@ -35,7 +148,6 @@ pub fn encode_packed_ops(graph: &mut onnx_runtime_ir::Graph) -> (usize, usize, u
             graph.remove_node(id);
         }
     }
-    let mut dense = 0;
     for id in graph.nodes().keys().collect::<Vec<_>>() {
         if !graph.nodes().contains(id) {
             continue;
@@ -67,7 +179,6 @@ pub fn encode_packed_ops(graph: &mut onnx_runtime_ir::Graph) -> (usize, usize, u
         }
         dense += 1;
     }
-    let mut decoded = 0;
     for id in graph.nodes().keys().collect::<Vec<_>>() {
         let node = graph.node(id);
         if node.op_type == "DequantizePacked" && node.is_default_domain() {

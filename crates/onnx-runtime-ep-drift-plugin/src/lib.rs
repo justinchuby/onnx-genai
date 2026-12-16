@@ -952,6 +952,22 @@ impl DriftProvider {
     }
 }
 
+fn accepts_specialized_gguf(is_metal: bool, specialized: &Node, dtypes: &[DataType]) -> bool {
+    if packed_matmul::matches(specialized) {
+        return is_metal && packed_matmul::accepts_dtypes(specialized, dtypes);
+    }
+    if packed_grouped::matches(specialized) {
+        return is_metal && packed_grouped::accepts_dtypes(specialized, dtypes);
+    }
+    if packed_codecs::is_dequantize_gather(specialized, 1) {
+        return packed_codecs::dequantize_gather_retains(specialized, dtypes);
+    }
+    if packed_codecs::is_dequantize(specialized, 29) {
+        return packed_codecs::dequantize_retains(specialized, dtypes);
+    }
+    false
+}
+
 impl ExecutionProvider for DriftProvider {
     fn name(&self) -> &str {
         "ml_drift"
@@ -981,6 +997,16 @@ impl ExecutionProvider for DriftProvider {
             && let Some(specialized) =
                 onnx_runtime_ep_nxrt_ops::gguf::specialize_for_function(node, function)
         {
+            if accepts_specialized_gguf(self.backend.name == "metal", &specialized, dtypes) {
+                return true;
+            }
+            if packed_matmul::matches(&specialized)
+                || packed_grouped::matches(&specialized)
+                || packed_codecs::is_dequantize_gather(&specialized, 1)
+                || packed_codecs::is_dequantize(&specialized, 29)
+            {
+                return false;
+            }
             let specialized_opset = if specialized.is_default_domain() {
                 29
             } else {
@@ -996,6 +1022,12 @@ impl ExecutionProvider for DriftProvider {
 
     fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
         let mut passes: Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> = Vec::new();
+        let is_metal = self.backend.name == "metal";
+        passes.push(Box::new(
+            onnx_runtime_ep_nxrt_ops::gguf::SpecializeGgufFunctions::selecting_with_dtypes(
+                move |node, dtypes| accepts_specialized_gguf(is_metal, node, dtypes),
+            ),
+        ));
         if self.backend.name == "metal" {
             passes.push(Box::new(
                 onnx_runtime_optimizer::linear_attention_readout::StreamAttentionFusion,
@@ -3279,6 +3311,72 @@ pub unsafe extern "C" fn ReleaseEpFactory(factory: *mut ort::OrtEpFactory) -> *m
 mod tests {
     use super::*;
     use onnx_runtime_ir::{Attribute, NodeId, ValueId};
+
+    #[test]
+    fn drift_specialized_gguf_gate_rejects_non_fp32_half_matmul_activation_or_output() {
+        let make_half = |output_dtype: Option<DataType>| {
+            let mut node = Node::new(
+                NodeId(0),
+                onnx_runtime_ir::packed_matmul::HALF_OP,
+                vec![Some(ValueId(0)), Some(ValueId(1))],
+                vec![ValueId(2)],
+            );
+            node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
+            node.version = Some(1);
+            node.attributes
+                .insert("shape".into(), Attribute::Ints(vec![16, 16]));
+            node.attributes.insert(
+                "weight_dtype".into(),
+                Attribute::Int(i64::from(DataType::Float16.to_onnx())),
+            );
+            if let Some(out) = output_dtype {
+                node.attributes.insert(
+                    "output_dtype".into(),
+                    Attribute::Int(i64::from(out.to_onnx())),
+                );
+            }
+            node
+        };
+
+        // FP32 activation + FP32 output (omitted or explicit) -> accepted on Metal only.
+        let fp32_default = make_half(None);
+        assert!(accepts_specialized_gguf(
+            true,
+            &fp32_default,
+            &[DataType::Float32, DataType::Float16]
+        ));
+        assert!(!accepts_specialized_gguf(
+            false,
+            &fp32_default,
+            &[DataType::Float32, DataType::Float16]
+        ));
+
+        // Non-FP32 activation dtype -> rejected so portable ONNX lowering runs.
+        assert!(!accepts_specialized_gguf(
+            true,
+            &fp32_default,
+            &[DataType::Float16, DataType::Float16]
+        ));
+        assert!(!accepts_specialized_gguf(
+            true,
+            &fp32_default,
+            &[DataType::BFloat16, DataType::Float16]
+        ));
+
+        // Non-FP32 output dtype -> rejected even when activation is FP32.
+        let fp16_out = make_half(Some(DataType::Float16));
+        assert!(!accepts_specialized_gguf(
+            true,
+            &fp16_out,
+            &[DataType::Float32, DataType::Float16]
+        ));
+        let bf16_out = make_half(Some(DataType::BFloat16));
+        assert!(!accepts_specialized_gguf(
+            true,
+            &bf16_out,
+            &[DataType::Float32, DataType::Float16]
+        ));
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

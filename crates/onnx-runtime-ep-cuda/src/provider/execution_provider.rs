@@ -4,8 +4,38 @@ fn specialized_opset(node: &Node) -> u64 {
     if node.domain().is_empty() { 29 } else { 1 }
 }
 
+fn specialize_cuda_gguf_op(
+    op: &Node,
+    spec: onnx_runtime_ir::gguf_functions::VerifiedGgufOp,
+) -> Node {
+    if let onnx_runtime_ir::gguf_functions::VerifiedGgufOp::PackedMulMat(cfg) = spec
+        && cfg.activation_dtype == DataType::Float32
+        && cfg.output_dtype == DataType::Float32
+        && crate::kernels::block_quantized_matmul::packed_matmul_layout(cfg.format.name()).is_some()
+    {
+        let mut lowered = op.clone();
+        lowered.overload.clear();
+        lowered.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
+        lowered.op_type = "BlockQuantizedMatMul".into();
+        lowered.version = Some(1);
+        lowered.attributes.insert(
+            "format".into(),
+            onnx_runtime_ir::Attribute::String(cfg.format.name().into()),
+        );
+        lowered
+            .attributes
+            .insert("N".into(), onnx_runtime_ir::Attribute::Int(cfg.width));
+        lowered
+            .attributes
+            .insert("K".into(), onnx_runtime_ir::Attribute::Int(cfg.depth));
+        return lowered;
+    }
+    onnx_runtime_ep_nxrt_ops::gguf::specialize_op(op, spec)
+}
+
 fn specialized_gguf_node(op: &Node) -> Option<(Node, u64)> {
-    let specialized = onnx_runtime_ep_nxrt_ops::gguf::specialize_verified(op)?;
+    let spec = onnx_runtime_ir::gguf_functions::parse_verified(op)?;
+    let specialized = specialize_cuda_gguf_op(op, spec);
     let opset = specialized_opset(&specialized);
     Some((specialized, opset))
 }
@@ -325,9 +355,8 @@ impl ExecutionProvider for CudaExecutionProvider {
         function: &onnx_runtime_ir::onnx::FunctionProto,
         _has_local_calls: bool,
     ) -> bool {
-        if let Some(specialized) =
-            onnx_runtime_ep_nxrt_ops::gguf::specialize_for_function(node, function)
-        {
+        if let Some(spec) = onnx_runtime_ir::gguf_functions::parse_for_function(node, function) {
+            let specialized = specialize_cuda_gguf_op(node, spec);
             let spec_opset = specialized_opset(&specialized);
             return self
                 .supports_op(&specialized, spec_opset, &[], dtypes, &[])

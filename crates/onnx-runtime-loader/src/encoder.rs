@@ -445,6 +445,7 @@ pub fn encode_gguf_model(model: &Model) -> Result<Vec<u8>, LoaderError> {
                         gate: format("format")?,
                         up,
                         shape,
+                        skip_minus_one: true,
                     }
                     .function_typed(x_dtype, y_dtype)
                 }

@@ -353,7 +353,25 @@ pub(super) fn resolve_qkv(
     k_width: usize,
     v_width: usize,
 ) -> Result<QkvWeights> {
-    qkv_projection::qkv(tensors, stem, [qh * k_width, kh * k_width, kh * v_width])
+    let q_width = qh.checked_mul(k_width).ok_or_else(|| {
+        invalid(
+            stem,
+            format!("attention Q width overflow for head_count={qh}, key_length={k_width}"),
+        )
+    })?;
+    let k_proj = kh.checked_mul(k_width).ok_or_else(|| {
+        invalid(
+            stem,
+            format!("attention K width overflow for head_count_kv={kh}, key_length={k_width}"),
+        )
+    })?;
+    let v_proj = kh.checked_mul(v_width).ok_or_else(|| {
+        invalid(
+            stem,
+            format!("attention V width overflow for head_count_kv={kh}, value_length={v_width}"),
+        )
+    })?;
+    qkv_projection::qkv(tensors, stem, [q_width, k_proj, v_proj])
 }
 
 fn parse_bool_flag_array(index: &GgufIndex<'_>, key: &str, count: usize) -> Result<Vec<bool>> {
@@ -497,29 +515,39 @@ fn resolve_xielu_metadata(
     prefix: &str,
     count: usize,
 ) -> Result<Option<PerLayerXIelu>> {
-    let k_ap = format!("{prefix}.xielu.alpha_p");
-    let k_an = format!("{prefix}.xielu.alpha_n");
-    let k_beta = format!("{prefix}.xielu.beta");
-    let k_eps = format!("{prefix}.xielu.eps");
-    let ap = opt_layer_f32_array(index, &k_ap, count)?;
-    let an = opt_layer_f32_array(index, &k_an, count)?;
-    let beta = opt_layer_f32_array(index, &k_beta, count)?;
-    let eps = opt_layer_f32_array(index, &k_eps, count)?;
-    match (ap, an, beta, eps) {
-        (None, None, None, None) => Ok(None),
-        (Some(alpha_p), Some(alpha_n), Some(beta), Some(eps)) => Ok(Some(PerLayerXIelu {
-            alpha_p,
-            alpha_n,
-            beta,
-            eps,
-        })),
-        _ => Err(invalid(
-            &format!("{prefix}.xielu.*"),
-            format!(
-                "incomplete xIELU metadata: require all four keys ({k_ap}, {k_an}, {k_beta}, {k_eps})"
-            ),
-        )),
+    // Upstream `llama.cpp` (`gguf-py/gguf/constants.py`) writes unprefixed
+    // `xielu.{alpha_p,alpha_n,beta,eps}` metadata keys for Apertus. Accept
+    // those canonically and fall back to `{prefix}.xielu.*` only when no
+    // unprefixed keys are present.
+    let read_group = |stem: &str| -> Result<Option<PerLayerXIelu>> {
+        let k_ap = format!("{stem}.alpha_p");
+        let k_an = format!("{stem}.alpha_n");
+        let k_beta = format!("{stem}.beta");
+        let k_eps = format!("{stem}.eps");
+        let ap = opt_layer_f32_array(index, &k_ap, count)?;
+        let an = opt_layer_f32_array(index, &k_an, count)?;
+        let beta = opt_layer_f32_array(index, &k_beta, count)?;
+        let eps = opt_layer_f32_array(index, &k_eps, count)?;
+        match (ap, an, beta, eps) {
+            (None, None, None, None) => Ok(None),
+            (Some(alpha_p), Some(alpha_n), Some(beta), Some(eps)) => Ok(Some(PerLayerXIelu {
+                alpha_p,
+                alpha_n,
+                beta,
+                eps,
+            })),
+            _ => Err(invalid(
+                &format!("{stem}.*"),
+                format!(
+                    "incomplete xIELU metadata: require all four keys ({k_ap}, {k_an}, {k_beta}, {k_eps})"
+                ),
+            )),
+        }
+    };
+    if let Some(meta) = read_group("xielu")? {
+        return Ok(Some(meta));
     }
+    read_group(&format!("{prefix}.xielu"))
 }
 
 pub(super) fn resolve_dense_ffn(
@@ -612,12 +640,8 @@ fn profile_for(arch: &str) -> Option<ModernDenseProfile> {
         half_head_rotary_default: false,
     };
     Some(match arch {
-        "gemma3" | "gemma3n" => ModernDenseProfile {
-            prefix: if arch == "gemma3n" {
-                "gemma3n"
-            } else {
-                "gemma3"
-            },
+        "gemma3" => ModernDenseProfile {
+            prefix: "gemma3",
             activation: Activation::GeluTanh,
             default_rope_base: 1_000_000.0,
             scale_embeddings_by_sqrt_hidden: true,
@@ -741,13 +765,31 @@ pub(super) fn resolve(
     let tensors = bindings(index);
     let rope = parse_rope(index, p, context, &tensors, profile.default_rope_base)?;
 
-    let swa_window = opt_usize(index, &key("attention.sliding_window"))?.filter(|&w| w > 0);
-    let swa_flags = if swa_window.is_some() {
-        resolve_swa_layer_flags(index, p, count, false, profile.default_swa_pattern, None)?
+    let raw_swa = opt_usize(index, &key("attention.sliding_window"))?;
+    let (swa_window, default_swa_pattern) = if arch == "exaone4" && count == 64 {
+        // `llama.cpp` EXAONE 4 32B (64 layers): 3 sliding layers + 1 global NoPE layer,
+        // defaulting to window=4096 when `attention.sliding_window` is absent.
+        (raw_swa.or(Some(4096)).filter(|&w| w > 0), Some(4))
+    } else {
+        (raw_swa.filter(|&w| w > 0), profile.default_swa_pattern)
+    };
+    let has_swa_schedule = swa_window.is_some()
+        || default_swa_pattern.is_some()
+        || index
+            .metadata
+            .contains_key(key("attention.sliding_window_pattern").as_str());
+    let swa_flags = if has_swa_schedule {
+        resolve_swa_layer_flags(index, p, count, false, default_swa_pattern, None)?
     } else {
         vec![false; count]
     };
-    let rope_base_swa = opt_f64(index, &key("rope.freq_base_swa"))?.unwrap_or(10_000.0);
+    let rope_base_swa = opt_f64(index, &key("rope.freq_base_swa"))?.unwrap_or_else(|| {
+        if arch == "exaone4" {
+            rope.base
+        } else {
+            10_000.0
+        }
+    });
     let nope_step = opt_usize(index, &key("rope.no_rope_layer_step"))?
         .or(opt_usize(index, &key("attention.no_rope_layer_step"))?)
         .filter(|&n| n > 0)
@@ -779,6 +821,18 @@ pub(super) fn resolve(
         && q > 0.0
     {
         Some(1.0 / (q as f32).sqrt())
+    } else if arch == "gemma3" && count == 62 {
+        // `llama.cpp` Gemma 3 27B (62 layers): `1 / sqrt(n_embd / n_head(0))`.
+        let qh0 = layer_integer(index, &key("attention.head_count"), 0, count, None)?;
+        if qh0 == 0 || hidden < qh0 {
+            return Err(invalid(
+                &key("attention.head_count"),
+                format!(
+                    "Gemma 3 27B requires 0 < attention.head_count <= embedding_length ({hidden}), got {qh0}"
+                ),
+            ));
+        }
+        Some(1.0 / ((hidden / qh0) as f32).sqrt())
     } else {
         None
     };
@@ -806,10 +860,58 @@ pub(super) fn resolve(
         let stem = format!("blk.{i}");
         let qh = layer_integer(index, &key("attention.head_count"), i, count, None)?;
         let kh = layer_integer(index, &key("attention.head_count_kv"), i, count, Some(qh))?;
+        if qh == 0 || kh == 0 {
+            return Err(invalid(
+                &key("attention.head_count"),
+                format!(
+                    "layer {i} requires positive attention head counts, got head_count={qh}, head_count_kv={kh}"
+                ),
+            ));
+        }
         let declared_k = optional_layer_integer(index, &key("attention.key_length"), i, count)?;
         let declared_v = optional_layer_integer(index, &key("attention.value_length"), i, count)?;
         let k_width = infer_head_width(&tensors, &stem, hidden, qh, declared_k);
         let v_width = declared_v.unwrap_or(k_width);
+        if alibi_bias_max.is_some() {
+            let expected_q_rows = qh.checked_mul(k_width);
+            let expected_qkv_rows = expected_q_rows
+                .and_then(|q_rows| {
+                    kh.checked_mul(k_width)
+                        .and_then(|k_rows| q_rows.checked_add(k_rows))
+                })
+                .and_then(|qk_rows| {
+                    kh.checked_mul(v_width)
+                        .and_then(|v_rows| qk_rows.checked_add(v_rows))
+                });
+            if let Some(q_binding) = tensors.get(&format!("{stem}.attn_q.weight")) {
+                let q_rows = q_binding.logical_shape.first().copied().unwrap_or(0);
+                if q_rows == 0 || expected_q_rows != Some(q_rows) {
+                    return Err(invalid(
+                        &key("attention.head_count"),
+                        format!(
+                            "layer {i} ALiBi head_count={qh} (k_width={k_width}) does not match attn_q.weight output width {q_rows}"
+                        ),
+                    ));
+                }
+            } else if let Some(qkv_binding) = tensors.get(&format!("{stem}.attn_qkv.weight")) {
+                let qkv_rows = qkv_binding.logical_shape.first().copied().unwrap_or(0);
+                if qkv_rows == 0 || expected_qkv_rows != Some(qkv_rows) {
+                    return Err(invalid(
+                        &key("attention.head_count"),
+                        format!(
+                            "layer {i} ALiBi head_count={qh}, head_count_kv={kh} (k_width={k_width}, v_width={v_width}) does not match attn_qkv.weight output width {qkv_rows}"
+                        ),
+                    ));
+                }
+            } else {
+                return Err(invalid(
+                    &key("attention.head_count"),
+                    format!(
+                        "layer {i} ALiBi requires {stem}.attn_q.weight or {stem}.attn_qkv.weight to validate head_count={qh}"
+                    ),
+                ));
+            }
+        }
 
         // Determine per-layer sliding window.
         let is_swa_layer = swa_flags[i];
@@ -823,7 +925,7 @@ pub(super) fn resolve(
         };
         let is_nope = explicit_nope
             || alibi_bias_max.is_some()
-            || (profile.nope_on_global_layers && swa_window.is_some() && !is_swa_layer)
+            || (profile.nope_on_global_layers && has_swa_schedule && !is_swa_layer)
             || nope_step.is_some_and(|step| (i + 1).is_multiple_of(step));
 
         let layer_rotary = if is_nope {
@@ -964,6 +1066,7 @@ pub(super) fn resolve(
         extensions.push(LayerAttentionExtensions {
             rotary: layer_rotary,
             temp_tuning: if is_nope { temp_tuning } else { None },
+            post_rotary_qk_norm_epsilon: None,
             sinks,
             attn_gate,
         });
@@ -1023,6 +1126,9 @@ pub(super) fn resolve(
 }
 
 fn alibi_slopes(heads: usize, max_bias: f32) -> Vec<f32> {
+    if heads == 0 {
+        return Vec::new();
+    }
     let closest_pow2 = 1usize << (usize::BITS - 1 - heads.leading_zeros());
     let base = 2.0f32.powf(-max_bias / closest_pow2 as f32);
     let mut slopes = Vec::with_capacity(heads);

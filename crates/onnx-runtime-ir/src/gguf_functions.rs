@@ -532,6 +532,11 @@ pub struct PackedRouted {
     pub gate: Format,
     pub up: Option<Format>,
     pub shape: [i64; 3],
+    /// When `true`, route IDs equal to `-1` are masked and produce zero output
+    /// (matching `ai.ggml::MulMatId` skip semantics). When `false`, route IDs
+    /// pass directly to `GroupedMatMul` so negative routes keep standard ONNX
+    /// out-of-bounds validation semantics.
+    pub skip_minus_one: bool,
 }
 
 impl PackedRouted {
@@ -576,16 +581,21 @@ impl PackedRouted {
             );
             "x_f32"
         };
-        push("Cast", &["Ids"], "ids", vec![int_attr("to", 7)]);
-        push(
-            "Constant",
-            &[],
-            "minus_one",
-            vec![int_attr("value_int", -1)],
-        );
-        push("Constant", &[], "zero_id", vec![int_attr("value_int", 0)]);
-        push("Equal", &["ids", "minus_one"], "skipped", vec![]);
-        push("Where", &["skipped", "zero_id", "ids"], "routes", vec![]);
+        let routes_input = if self.skip_minus_one {
+            push("Cast", &["Ids"], "ids", vec![int_attr("to", 7)]);
+            push(
+                "Constant",
+                &[],
+                "minus_one",
+                vec![int_attr("value_int", -1)],
+            );
+            push("Constant", &[], "zero_id", vec![int_attr("value_int", 0)]);
+            push("Equal", &["ids", "minus_one"], "skipped", vec![]);
+            push("Where", &["skipped", "zero_id", "ids"], "routes", vec![]);
+            "routes"
+        } else {
+            "Ids"
+        };
         for (input, bank, result, format) in [
             ("W", "gate_bank", "gate", Some(self.gate)),
             ("Up", "up_bank", "up", self.up),
@@ -600,43 +610,75 @@ impl PackedRouted {
                         ints("shape", self.shape.to_vec()),
                     ],
                 );
+                let out_name = if !self.skip_minus_one
+                    && self.up.is_none()
+                    && output_dtype == DataType::Float32
+                {
+                    "Y"
+                } else {
+                    result
+                };
                 push(
                     "GroupedMatMul",
-                    &[x_eff, bank, "routes"],
-                    result,
+                    &[x_eff, bank, routes_input],
+                    out_name,
                     vec![int_attr("transB", 1)],
                 );
             }
         }
-        let selected = if self.up.is_some() {
-            push("SwiGLU", &["gate", "up"], "activated", vec![]);
-            "activated"
-        } else {
-            "gate"
-        };
-        push("Constant", &[], "axis", vec![ints("value_ints", vec![-1])]);
-        push("Unsqueeze", &["skipped", "axis"], "skip_mask", vec![]);
-        push(
-            "Constant",
-            &[],
-            "zero",
-            vec![AttributeProto {
-                name: "value_float".into(),
-                r#type: attribute_proto::AttributeType::Float as i32,
-                f: 0.,
-                ..Default::default()
-            }],
-        );
-        let where_out = if output_dtype == DataType::Float32 {
-            "Y"
-        } else {
-            "y_f32"
-        };
-        push("Where", &["skip_mask", "zero", selected], where_out, vec![]);
-        if output_dtype != DataType::Float32 {
+        if self.skip_minus_one {
+            let selected = if self.up.is_some() {
+                push("SwiGLU", &["gate", "up"], "activated", vec![]);
+                "activated"
+            } else {
+                "gate"
+            };
+            push("Constant", &[], "axis", vec![ints("value_ints", vec![-1])]);
+            push("Unsqueeze", &["skipped", "axis"], "skip_mask", vec![]);
+            push(
+                "Constant",
+                &[],
+                "zero",
+                vec![AttributeProto {
+                    name: "value_float".into(),
+                    r#type: attribute_proto::AttributeType::Float as i32,
+                    f: 0.,
+                    ..Default::default()
+                }],
+            );
+            let where_out = if output_dtype == DataType::Float32 {
+                "Y"
+            } else {
+                "y_f32"
+            };
+            push("Where", &["skip_mask", "zero", selected], where_out, vec![]);
+            if output_dtype != DataType::Float32 {
+                push(
+                    "Cast",
+                    &["y_f32"],
+                    "Y",
+                    vec![int_attr("to", i64::from(output_dtype.to_onnx()))],
+                );
+            }
+        } else if self.up.is_some() {
+            let out_name = if output_dtype == DataType::Float32 {
+                "Y"
+            } else {
+                "activated"
+            };
+            push("SwiGLU", &["gate", "up"], out_name, vec![]);
+            if output_dtype != DataType::Float32 {
+                push(
+                    "Cast",
+                    &["activated"],
+                    "Y",
+                    vec![int_attr("to", i64::from(output_dtype.to_onnx()))],
+                );
+            }
+        } else if output_dtype != DataType::Float32 {
             push(
                 "Cast",
-                &["y_f32"],
+                &["gate"],
                 "Y",
                 vec![int_attr("to", i64::from(output_dtype.to_onnx()))],
             );
@@ -645,18 +687,18 @@ impl PackedRouted {
         if self.up.is_some() {
             input.push("Up".into());
         }
+        let base = format!(
+            "{}__{}__{experts}__{width}__{depth}",
+            self.gate.name(),
+            self.up.map_or("-", Format::name)
+        );
+        let mode_suffix = if self.skip_minus_one { "" } else { "__strict" };
         let overload = if activation_dtype == DataType::Float32 && output_dtype == DataType::Float32
         {
-            format!(
-                "{}__{}__{experts}__{width}__{depth}",
-                self.gate.name(),
-                self.up.map_or("-", Format::name)
-            )
+            format!("{base}{mode_suffix}")
         } else {
             format!(
-                "{}__{}__{experts}__{width}__{depth}__{}__{}",
-                self.gate.name(),
-                self.up.map_or("-", Format::name),
+                "{base}{mode_suffix}__{}__{}",
                 dtype_tag(activation_dtype)?,
                 dtype_tag(output_dtype)?,
             )
@@ -683,15 +725,34 @@ impl PackedRouted {
 
     fn parse_typed(overload: &str) -> Option<(Self, DataType, DataType)> {
         let parts: Vec<_> = overload.split("__").collect();
-        let ([gate, up, experts, width, depth], act, out) = match parts.as_slice() {
-            [a, b, c, d, e] => ([*a, *b, *c, *d, *e], DataType::Float32, DataType::Float32),
+        let ([gate, up, experts, width, depth], skip_minus_one, act, out) = match parts.as_slice() {
+            [a, b, c, d, e] => (
+                [*a, *b, *c, *d, *e],
+                true,
+                DataType::Float32,
+                DataType::Float32,
+            ),
+            [a, b, c, d, e, "strict"] => (
+                [*a, *b, *c, *d, *e],
+                false,
+                DataType::Float32,
+                DataType::Float32,
+            ),
             [a, b, c, d, e, act, out] => {
                 let act = parse_float_compute_tag(act)?;
                 let out = parse_float_compute_tag(out)?;
                 if act == DataType::Float32 && out == DataType::Float32 {
                     return None;
                 }
-                ([*a, *b, *c, *d, *e], act, out)
+                ([*a, *b, *c, *d, *e], true, act, out)
+            }
+            [a, b, c, d, e, "strict", act, out] => {
+                let act = parse_float_compute_tag(act)?;
+                let out = parse_float_compute_tag(out)?;
+                if act == DataType::Float32 && out == DataType::Float32 {
+                    return None;
+                }
+                ([*a, *b, *c, *d, *e], false, act, out)
             }
             _ => return None,
         };
@@ -708,6 +769,7 @@ impl PackedRouted {
                     width.parse().ok()?,
                     depth.parse().ok()?,
                 ],
+                skip_minus_one,
             },
             act,
             out,
@@ -1306,56 +1368,61 @@ mod tests {
         let q6k = Format::Q6K;
         let q8_0 = Format::Q8_0;
 
-        // Routed MulMatId, MulMatIdSwiGLU, and PackedExpertMlp across all 9 (X, Y) combos.
+        // Routed MulMatId, MulMatIdSwiGLU, and PackedExpertMlp across all 9 (X, Y) combos
+        // and both skip_minus_one modes.
         for act in COMPUTE_DTYPES {
             for out in COMPUTE_DTYPES {
-                let routed_cfg = PackedRouted {
-                    gate: q4k,
-                    up: None,
-                    shape: [4, 64, 256],
-                };
-                let routed = routed_cfg
-                    .function_typed(act, out)
-                    .expect("MulMatId should build");
-                assert_eq!(verify_tag(&routed), Some(PACKED_ROUTED_TAG));
-                let call = make_call(
-                    crate::ai_ggml::MUL_MAT_ID,
-                    &routed.overload,
-                    3,
-                    PACKED_ROUTED_TAG,
-                );
-                assert_eq!(
-                    parse_verified(&call),
-                    Some(VerifiedGgufOp::PackedRouted {
-                        config: routed_cfg,
-                        activation_dtype: act,
-                        output_dtype: out,
-                    })
-                );
+                for skip_minus_one in [true, false] {
+                    let routed_cfg = PackedRouted {
+                        gate: q4k,
+                        up: None,
+                        shape: [4, 64, 256],
+                        skip_minus_one,
+                    };
+                    let routed = routed_cfg
+                        .function_typed(act, out)
+                        .expect("MulMatId should build");
+                    assert_eq!(verify_tag(&routed), Some(PACKED_ROUTED_TAG));
+                    let call = make_call(
+                        crate::ai_ggml::MUL_MAT_ID,
+                        &routed.overload,
+                        3,
+                        PACKED_ROUTED_TAG,
+                    );
+                    assert_eq!(
+                        parse_verified(&call),
+                        Some(VerifiedGgufOp::PackedRouted {
+                            config: routed_cfg,
+                            activation_dtype: act,
+                            output_dtype: out,
+                        })
+                    );
 
-                let swiglu_cfg = PackedRouted {
-                    gate: q4k,
-                    up: Some(q6k),
-                    shape: [4, 64, 256],
-                };
-                let swiglu = swiglu_cfg
-                    .function_typed(act, out)
-                    .expect("MulMatIdSwiGLU should build");
-                assert_eq!(verify_tag(&swiglu), Some(PACKED_ROUTED_TAG));
-                let call = make_call(
-                    crate::ai_ggml::MUL_MAT_ID_SWIGLU,
-                    &swiglu.overload,
-                    4,
-                    PACKED_ROUTED_TAG,
-                );
-                assert_eq!(
-                    parse_verified(&call),
-                    Some(VerifiedGgufOp::PackedRouted {
-                        config: swiglu_cfg,
-                        activation_dtype: act,
-                        output_dtype: out,
-                    })
-                );
+                    let swiglu_cfg = PackedRouted {
+                        gate: q4k,
+                        up: Some(q6k),
+                        shape: [4, 64, 256],
+                        skip_minus_one,
+                    };
+                    let swiglu = swiglu_cfg
+                        .function_typed(act, out)
+                        .expect("MulMatIdSwiGLU should build");
+                    assert_eq!(verify_tag(&swiglu), Some(PACKED_ROUTED_TAG));
+                    let call = make_call(
+                        crate::ai_ggml::MUL_MAT_ID_SWIGLU,
+                        &swiglu.overload,
+                        4,
+                        PACKED_ROUTED_TAG,
+                    );
+                    assert_eq!(
+                        parse_verified(&call),
+                        Some(VerifiedGgufOp::PackedRouted {
+                            config: swiglu_cfg,
+                            activation_dtype: act,
+                            output_dtype: out,
+                        })
+                    );
+                }
 
                 let mlp_cfg = PackedExpertMlp {
                     formats: [q4k, q4k, q6k],

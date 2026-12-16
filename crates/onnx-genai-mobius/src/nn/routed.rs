@@ -29,9 +29,18 @@ pub enum RouterScore {
 }
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpertGroupScoring {
+    /// DeepSeek-V3 / R1 `noaux_tc` (sigmoid): sum top-2 scores per group.
+    TopK2Sum,
+    /// DeepSeek-V2 group-limited routing (softmax): max score per group.
+    Max,
+}
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExpertGroupRouting {
     pub groups: usize,
     pub selected_groups: usize,
+    pub scoring: ExpertGroupScoring,
 }
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -267,6 +276,8 @@ pub struct RoutedMlp {
     selection_bias: Option<Parameter>,
     group_routing: Option<ExpertGroupRouting>,
     weight_placement: ExpertWeightPlacement,
+    latent_down: Option<Linear>,
+    latent_up: Option<Linear>,
 }
 impl RoutedMlp {
     /// Actual hidden width shared by router input and routed output.
@@ -335,6 +346,8 @@ impl RoutedMlp {
             selection_bias,
             None,
             ExpertWeightPlacement::Output,
+            None,
+            None,
         )
     }
 
@@ -349,19 +362,37 @@ impl RoutedMlp {
         selection_bias: Option<Parameter>,
         group_routing: Option<ExpertGroupRouting>,
         weight_placement: ExpertWeightPlacement,
+        latent_down: Option<Linear>,
+        latent_up: Option<Linear>,
     ) -> Result<Self> {
         let experts = gate_up.experts();
+        let latent_in_ok = match &latent_down {
+            Some(ld) => {
+                ld.dtype == DataType::Float32
+                    && ld.input_width() == router.input_width()
+                    && ld.output_width() == gate_up.input_width()
+            }
+            None => router.input_width() == gate_up.input_width(),
+        };
+        let latent_out_ok = match &latent_up {
+            Some(lu) => {
+                lu.dtype == DataType::Float32
+                    && lu.input_width() == down.output_width()
+                    && lu.output_width() == router.input_width()
+            }
+            None => down.output_width() == router.input_width(),
+        };
+        let latent_ok = latent_in_ok && latent_out_ok;
         if router.dtype != DataType::Float32
             || routing.selected == 0
             || routing.selected > experts
             || router.output_width() != experts
             || down.experts() != experts
-            || router.input_width() != gate_up.input_width()
             || down.input_width() != gate_up.intermediate_width()
-            || down.output_width() != gate_up.input_width()
+            || !latent_ok
         {
             return Err(invalid(
-                "routed MLP requires F32 router [experts,hidden], matching gate/up [experts,intermediate,hidden], down [experts,hidden,intermediate], and selected count in 1..=experts",
+                "routed MLP requires F32 router [experts,hidden], matching gate/up [experts,intermediate,expert_in], down [experts,expert_out,intermediate], matching optional latent down/up projections, and selected count in 1..=experts",
             ));
         }
         if !routing.output_scale.is_finite()
@@ -412,6 +443,8 @@ impl RoutedMlp {
             selection_bias,
             group_routing,
             weight_placement,
+            latent_down,
+            latent_up,
         })
     }
 
@@ -425,33 +458,36 @@ impl RoutedMlp {
         let experts = self.gate_up.experts();
         let group_size = experts / gr.groups;
         let grouped = op.reshape_to(&scores, &[-1, gr.groups as i64, group_size as i64])?;
-        let group_scores = if self.selection_bias.is_some() && group_size >= 2 {
-            // DeepSeek-V3/R1 noaux_tc: sum top-2 scores per group.
-            let top2 = op.onnx_multi(
-                "TopK",
-                2,
-                &[Input::Value(&grouped), Input::Ints(&[2])],
-                &[
-                    ("axis", Attribute::Int(-1)),
-                    ("largest", Attribute::Int(1)),
-                    ("sorted", Attribute::Int(1)),
-                ],
-            )?;
-            let [top2_vals, _]: [Value; 2] = top2
-                .try_into()
-                .map_err(|_| invalid("canonical TopK must return values and IDs"))?;
-            op.onnx(
-                "ReduceSum",
-                &[Input::Value(&top2_vals), Input::Ints(&[-1])],
-                &[("keepdims", Attribute::Int(0))],
-            )?
-        } else {
-            // DeepSeek-V2 group-limited routing: max score per group.
-            op.onnx(
-                "ReduceMax",
-                &[Input::Value(&grouped), Input::Ints(&[-1])],
-                &[("keepdims", Attribute::Int(0))],
-            )?
+        let group_scores = match gr.scoring {
+            ExpertGroupScoring::TopK2Sum if group_size >= 2 => {
+                // DeepSeek-V3/R1 noaux_tc: sum top-2 scores per group.
+                let top2 = op.onnx_multi(
+                    "TopK",
+                    2,
+                    &[Input::Value(&grouped), Input::Ints(&[2])],
+                    &[
+                        ("axis", Attribute::Int(-1)),
+                        ("largest", Attribute::Int(1)),
+                        ("sorted", Attribute::Int(1)),
+                    ],
+                )?;
+                let [top2_vals, _]: [Value; 2] = top2
+                    .try_into()
+                    .map_err(|_| invalid("canonical TopK must return values and IDs"))?;
+                op.onnx(
+                    "ReduceSum",
+                    &[Input::Value(&top2_vals), Input::Ints(&[-1])],
+                    &[("keepdims", Attribute::Int(0))],
+                )?
+            }
+            ExpertGroupScoring::Max | ExpertGroupScoring::TopK2Sum => {
+                // DeepSeek-V2 group-limited routing: max score per group.
+                op.onnx(
+                    "ReduceMax",
+                    &[Input::Value(&grouped), Input::Ints(&[-1])],
+                    &[("keepdims", Attribute::Int(0))],
+                )?
+            }
         };
         let top_groups = op.onnx_multi(
             "TopK",
@@ -633,19 +669,31 @@ impl Module for RoutedMlp {
         };
         let intermediate = i64::try_from(self.gate_up.intermediate_width())
             .map_err(|_| invalid("expert intermediate width exceeds INT64"))?;
-        let hidden = i64::try_from(self.down.output_width())
+        let expert_in = i64::try_from(self.gate_up.input_width())
+            .map_err(|_| invalid("expert input width exceeds INT64"))?;
+        let expert_out = i64::try_from(self.down.output_width())
             .map_err(|_| invalid("expert output width exceeds INT64"))?;
+        let expert_flat = if let Some(latent_down) = &self.latent_down {
+            latent_down.forward(op, flat)?
+        } else {
+            flat
+        };
         let flat_ids = op.reshape_to(&ids, &[-1, 1])?;
         let pair = match self.weight_placement {
-            ExpertWeightPlacement::Output => self.gate_up.forward(op, (flat, ids.clone()))?,
+            ExpertWeightPlacement::Output => {
+                self.gate_up.forward(op, (expert_flat, ids.clone()))?
+            }
             ExpertWeightPlacement::Input => {
                 // Llama 4 MoE multiplies each selected expert's input activation by its
                 // routing weight before the nonlinear gate/up projection.
-                let flat_3d =
-                    op.onnx("Unsqueeze", &[Input::Value(&flat), Input::Ints(&[1])], &[])?;
+                let flat_3d = op.onnx(
+                    "Unsqueeze",
+                    &[Input::Value(&expert_flat), Input::Ints(&[1])],
+                    &[],
+                )?;
                 let weights_3d = op.reshape_to(&weights, &[-1, selected, 1])?;
                 let scaled_in = op.mul(&flat_3d, &weights_3d)?;
-                let scaled_2d = op.reshape_to(&scaled_in, &[-1, hidden])?;
+                let scaled_2d = op.reshape_to(&scaled_in, &[-1, expert_in])?;
                 self.gate_up.forward(op, (scaled_2d, flat_ids.clone()))?
             }
         };
@@ -685,7 +733,7 @@ impl Module for RoutedMlp {
         };
         let product = op.reshape_to(&product, &[-1, intermediate])?;
         let down = self.down.forward(op, (product, flat_ids))?;
-        let down = op.reshape_to(&down, &[-1, selected, hidden])?;
+        let down = op.reshape_to(&down, &[-1, selected, expert_out])?;
         let combined = match self.weight_placement {
             ExpertWeightPlacement::Output => {
                 let weights = op.reshape_to(&weights, &[-1, selected, 1])?;
@@ -698,6 +746,11 @@ impl Module for RoutedMlp {
             &[(&combined).into(), Input::Ints(&[1])],
             &[("keepdims", Attribute::Int(0))],
         )?;
+        let output = if let Some(latent_up) = &self.latent_up {
+            latent_up.forward(op, output)?
+        } else {
+            output
+        };
         op.reshape(&output, &original_shape)
     }
 }

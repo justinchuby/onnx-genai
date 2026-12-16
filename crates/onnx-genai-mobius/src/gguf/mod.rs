@@ -510,6 +510,7 @@ impl ResolvedDecoder {
             }
             built.graph.model_metadata_props = props.into();
         }
+        package_functions::package_gguf_functions(&mut built.graph)?;
         Ok(built)
     }
 }
@@ -903,6 +904,12 @@ fn resolve_dense(
         Some(GgufMetadataValue::String(arch)) if modern_moe::supports(arch) => {
             model::DenseDecoder::new(modern_moe::resolve(index, arch, options)?, options.max_inline_bytes)
         }
+        Some(GgufMetadataValue::String("gemma3n")) => Err(MobiusError::InvalidArgument(
+            "GGUF architecture \"gemma3n\" is not compatible with the standard Gemma 3 dense builder (it requires AltUp, Laurel, per-layer embeddings, and KV-cache sharing); use a Gemma 3 dense GGUF or add a dedicated Gemma 3n builder".into(),
+        )),
+        Some(GgufMetadataValue::String("jamba")) => Err(MobiusError::InvalidArgument(
+            "GGUF architecture \"jamba\" uses Mamba-1 SSM layers (ssm_x.weight, 2*d_inner in_proj, [d_state, d_inner] A) and is not compatible with the Mamba-2 hybrid builder; implement a dedicated Mamba-1 recurrence builder rather than routing Jamba through Mamba-2".into(),
+        )),
         Some(GgufMetadataValue::String(architecture)) => Err(MobiusError::InvalidArgument(format!(
             "GGUF architecture {architecture:?} has no direct typed builder in this revision; implement its complete declared topology, tensor transforms and state contract rather than treating it as LLAMA"
         ))),

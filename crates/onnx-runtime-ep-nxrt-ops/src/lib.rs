@@ -335,11 +335,13 @@ pub mod gguf {
                         Attribute::String(config.gate.name().into()),
                     ),
                     ("shape".into(), Attribute::Ints(config.shape.to_vec())),
-                    (
+                ]);
+                if config.skip_minus_one {
+                    lowered.attributes.insert(
                         onnx_runtime_ir::quantized_grouped::SKIP_MINUS_ONE.into(),
                         Attribute::Int(1),
-                    ),
-                ]);
+                    );
+                }
                 if output_dtype != DataType::Float32 {
                     lowered.attributes.insert(
                         "output_dtype".into(),
@@ -447,6 +449,89 @@ pub mod gguf {
         match gguf_functions::parse_verified(node)? {
             spec @ VerifiedGgufOp::PackedDequantize(_) => Some(specialize_op(node, spec)),
             _ => None,
+        }
+    }
+
+    type SpecializedNodePredicate = Box<dyn Fn(&Node, &[DataType]) -> bool + Send + Sync>;
+
+    /// EP-scoped optimization pass that specializes verified `pkg.gguf` model-local
+    /// function calls into private `pkg.nxrt._private` (or standard `DequantizePacked`)
+    /// nodes *inside* an EP's `custom_passes()` pipeline so downstream EP fusions
+    /// (`ParallelPackedMatMulFusion`, `PackedGroupedSwiGluFusion`, `RoutedMoeFusion`)
+    /// see the canonical private ops without ever emitting `pkg.nxrt._private`
+    /// outside the EP boundary.
+    pub struct SpecializeGgufFunctions {
+        accepts: SpecializedNodePredicate,
+    }
+
+    impl SpecializeGgufFunctions {
+        /// Create a pass that specializes every verified `pkg.gguf` call whose
+        /// specialized dispatch node satisfies `accepts`.
+        pub fn selecting<F>(accepts: F) -> Self
+        where
+            F: Fn(&Node) -> bool + Send + Sync + 'static,
+        {
+            Self {
+                accepts: Box::new(move |node, _| accepts(node)),
+            }
+        }
+
+        /// Create a pass that specializes every verified `pkg.gguf` call whose
+        /// specialized dispatch node and input dtypes satisfy `accepts`.
+        pub fn selecting_with_dtypes<F>(accepts: F) -> Self
+        where
+            F: Fn(&Node, &[DataType]) -> bool + Send + Sync + 'static,
+        {
+            Self {
+                accepts: Box::new(accepts),
+            }
+        }
+    }
+
+    impl onnx_runtime_ir::graph_rewrite::OptimizationPass for SpecializeGgufFunctions {
+        fn name(&self) -> &str {
+            "specialize_gguf_functions"
+        }
+
+        fn run(
+            &self,
+            graph: &mut onnx_runtime_ir::Graph,
+            _ctx: &onnx_runtime_ir::graph_rewrite::PassContext,
+        ) -> onnx_runtime_ir::graph_rewrite::Result<()> {
+            let node_ids: Vec<_> = graph.nodes().keys().collect();
+            for nid in node_ids {
+                let Some(node) = graph.try_node(nid) else {
+                    continue;
+                };
+                if node.domain() != gguf_functions::DOMAIN {
+                    continue;
+                }
+                let Some(specialized) = specialize_verified(node) else {
+                    continue;
+                };
+                let input_dtypes: Vec<DataType> = node
+                    .inputs()
+                    .iter()
+                    .map(|opt| {
+                        opt.map(|vid| graph.value(vid).dtype())
+                            .unwrap_or(DataType::Undefined)
+                    })
+                    .collect();
+                if !(self.accepts)(&specialized, &input_dtypes) {
+                    continue;
+                }
+                let opset = if specialized.is_default_domain() {
+                    29
+                } else {
+                    1
+                };
+                let domain = specialized.domain().to_string();
+                if graph.opset_import(&domain).unwrap_or(0) < opset {
+                    graph.set_opset_import(&domain, opset);
+                }
+                graph.replace_node(nid, specialized);
+            }
+            Ok(())
         }
     }
 }
@@ -581,37 +666,49 @@ mod tests {
 
         for act in COMPUTE_DTYPES {
             for out in COMPUTE_DTYPES {
-                let routed = PackedRouted {
-                    gate: Format::Q4K,
-                    up: None,
-                    shape: [4, 64, 256],
-                }
-                .function_typed(act, out)
-                .unwrap();
-                let tag = gguf_functions::verify_tag(&routed).unwrap();
-                let call = make_call(MUL_MAT_ID, &routed.overload, 3, tag);
-                let lowered = gguf::specialize_packed_routed(&call).unwrap();
-                assert_eq!(lowered.domain(), RUNTIME_DOMAIN);
-                assert_eq!(
-                    lowered.op_type,
-                    onnx_runtime_ir::quantized_grouped::PACKED_OP
-                );
+                for skip_minus_one in [true, false] {
+                    let routed = PackedRouted {
+                        gate: Format::Q4K,
+                        up: None,
+                        shape: [4, 64, 256],
+                        skip_minus_one,
+                    }
+                    .function_typed(act, out)
+                    .unwrap();
+                    let tag = gguf_functions::verify_tag(&routed).unwrap();
+                    let call = make_call(MUL_MAT_ID, &routed.overload, 3, tag);
+                    let lowered = gguf::specialize_packed_routed(&call).unwrap();
+                    assert_eq!(lowered.domain(), RUNTIME_DOMAIN);
+                    assert_eq!(
+                        lowered.op_type,
+                        onnx_runtime_ir::quantized_grouped::PACKED_OP
+                    );
+                    assert_eq!(
+                        onnx_runtime_ir::quantized_grouped::skips_negative_one(&lowered),
+                        skip_minus_one
+                    );
 
-                let swiglu = PackedRouted {
-                    gate: Format::Q4K,
-                    up: Some(Format::Q6K),
-                    shape: [4, 64, 256],
+                    let swiglu = PackedRouted {
+                        gate: Format::Q4K,
+                        up: Some(Format::Q6K),
+                        shape: [4, 64, 256],
+                        skip_minus_one,
+                    }
+                    .function_typed(act, out)
+                    .unwrap();
+                    let tag = gguf_functions::verify_tag(&swiglu).unwrap();
+                    let call = make_call(MUL_MAT_ID_SWIGLU, &swiglu.overload, 4, tag);
+                    let lowered = gguf::specialize_packed_routed(&call).unwrap();
+                    assert_eq!(lowered.domain(), RUNTIME_DOMAIN);
+                    assert_eq!(
+                        lowered.op_type,
+                        onnx_runtime_ir::quantized_grouped::PACKED_SWIGLU_OP
+                    );
+                    assert_eq!(
+                        onnx_runtime_ir::quantized_grouped::skips_negative_one(&lowered),
+                        skip_minus_one
+                    );
                 }
-                .function_typed(act, out)
-                .unwrap();
-                let tag = gguf_functions::verify_tag(&swiglu).unwrap();
-                let call = make_call(MUL_MAT_ID_SWIGLU, &swiglu.overload, 4, tag);
-                let lowered = gguf::specialize_packed_routed(&call).unwrap();
-                assert_eq!(lowered.domain(), RUNTIME_DOMAIN);
-                assert_eq!(
-                    lowered.op_type,
-                    onnx_runtime_ir::quantized_grouped::PACKED_SWIGLU_OP
-                );
 
                 let mlp = PackedExpertMlp {
                     formats: [Format::Q4K, Format::Q4K, Format::Q6K],

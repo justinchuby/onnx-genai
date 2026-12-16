@@ -2,7 +2,7 @@
 //! Property-driven GGUF frontends for modern 2024-2026 ShortConv, Mamba-2, and
 //! SSM/Attention hybrid architectures:
 //! LFM2, LFM2-MoE, Mamba-2, Nemotron-H, Nemotron-H-MoE (Nemotron-3-Nano),
-//! Granite Hybrid (Granite 4.0 H), Falcon-H1, Bamba, and Jamba.
+//! Granite Hybrid (Granite 4.0 H), Falcon-H1, and Bamba.
 use super::BuildOptions;
 use super::dense::{bindings, layer_integer, optional_layer_integer, projection, scalar};
 use super::modern_dense::{
@@ -91,11 +91,6 @@ fn profile_for(arch: &str) -> Option<HybridProfile> {
         },
         "bamba" => HybridProfile {
             prefix: "bamba",
-            ..base
-        },
-        "jamba" => HybridProfile {
-            prefix: "jamba",
-            nope_when_no_rope_metadata: true,
             ..base
         },
         _ => return None,
@@ -197,6 +192,12 @@ fn build_mamba2_sources(
     hidden: usize,
     epsilon: f32,
 ) -> Result<Mamba2Sources> {
+    if tensors.contains_key(&format!("{stem}.ssm_x.weight")) {
+        return Err(invalid(
+            &format!("{stem}.ssm_x.weight"),
+            "Mamba-1 SSM layer (ssm_x.weight) is not compatible with the Mamba-2 hybrid mixer; Mamba-1 requires dedicated ssm_x/ssm_dt projections and [d_state, d_inner] diagonal A recurrence",
+        ));
+    }
     let p = profile.prefix;
     let key = |s: &str| format!("{p}.{s}");
     let d_inner = opt_usize(index, &key("ssm.inner_size"))?.unwrap_or(hidden * 2);
@@ -289,9 +290,6 @@ pub(super) fn resolve(
     let tensors = bindings(index);
     let rope = parse_rope(index, p, context, &tensors, profile.default_rope_base)?;
 
-    let experts = opt_usize(index, &key("expert_count"))?.unwrap_or(0);
-    let selected = opt_usize(index, &key("expert_used_count"))?.unwrap_or(0);
-
     let embedding_gain = opt_f64(index, &key("embedding_scale"))?
         .map(|v| v as f32)
         .unwrap_or(1.0);
@@ -377,6 +375,26 @@ pub(super) fn resolve(
         };
 
         let (ffn, declared_ffn) = if has_moe {
+            let layer_experts = tensors
+                .get(&format!("{stem}.ffn_gate_inp.weight"))
+                .and_then(|t| t.logical_shape.first().copied())
+                .or(optional_layer_integer(
+                    index,
+                    &key("expert_count"),
+                    i,
+                    count,
+                )?)
+                .unwrap_or(0);
+            let layer_selected =
+                optional_layer_integer(index, &key("expert_used_count"), i, count)?.unwrap_or(0);
+            if layer_experts == 0 || layer_selected == 0 || layer_selected > layer_experts {
+                return Err(invalid(
+                    &key("expert_used_count"),
+                    format!(
+                        "layer {i} MoE requires 1 <= expert_used_count <= expert_count, got selected={layer_selected}, experts={layer_experts}"
+                    ),
+                ));
+            }
             let exp_act = if profile.plain_relu2_experts {
                 ExpertActivation::Plain(Activation::ReluSquared)
             } else {
@@ -387,8 +405,8 @@ pub(super) fn resolve(
                 p,
                 &tensors,
                 &stem,
-                experts,
-                selected,
+                layer_experts,
+                layer_selected,
                 RouterScore::Softmax,
                 true,
                 crate::nn::ExpertWeightPlacement::Output,
@@ -398,7 +416,8 @@ pub(super) fn resolve(
             )?;
             (
                 Some(FfnSources::Dense(routed)),
-                opt_usize(index, &key("expert_feed_forward_length"))?,
+                optional_layer_integer(index, &key("expert_feed_forward_length"), i, count)?
+                    .filter(|&w| w > 0),
             )
         } else if has_dense_ffn {
             (

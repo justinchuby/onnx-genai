@@ -63,7 +63,6 @@ impl PreparedModel {
                     }
                     return out;
                 }
-                #[cfg(feature = "native-backend")]
                 if self.directory.model_path.is_file()
                     && self
                         .directory
@@ -71,8 +70,10 @@ impl PreparedModel {
                         .extension()
                         .and_then(|e| e.to_str())
                         .is_some_and(|e| e.eq_ignore_ascii_case("onnx"))
-                    && let Ok(props) =
-                        onnx_runtime_loader::read_model_metadata_props(&self.directory.model_path)
+                    && let Ok(props) = onnx_runtime_loader::read_model_metadata_props_with_prefix(
+                        &self.directory.model_path,
+                        PREFIX,
+                    )
                 {
                     for (k, v) in props {
                         if let Some(stripped) = k.strip_prefix(PREFIX) {

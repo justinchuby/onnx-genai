@@ -497,6 +497,9 @@ impl OpBuilder<'_> {
             }
         }
     }
+    fn is_integer_shape_dtype(dtype: DataType) -> bool {
+        dtype == DataType::Int64
+    }
     /// Extract a rank-1 integer target shape vector from a `Reshape` shape operand
     /// when statically or symbolically known via `ShapeData`.
     fn reshape_target_elems(&self, shape_input: Input<'_>) -> Option<Vec<DimExpr>> {
@@ -506,12 +509,27 @@ impl OpBuilder<'_> {
                 .builder
                 .facts
                 .get(&sv.id)
+                .filter(|f| {
+                    f.type_info
+                        .as_ref()
+                        .is_some_and(|ty| Self::is_integer_shape_dtype(ty.dtype))
+                })
                 .and_then(|f| f.shape_data.as_ref())
                 .filter(|sd| sd.dims.len() == 1 && sd.float_elems.is_none())
                 .map(|sd| sd.elems.clone()),
-            Input::Tensor(t) => ShapeData::from_tensor(t.dtype, &t.dims, &t.data)
-                .filter(|sd| sd.dims.len() == 1 && sd.float_elems.is_none())
-                .map(|sd| sd.elems),
+            Input::Tensor(t) if Self::is_integer_shape_dtype(t.dtype) => {
+                let expected_bytes = t
+                    .dims
+                    .iter()
+                    .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                    .and_then(|elems| t.dtype.checked_storage_bytes(elems));
+                if expected_bytes != Some(t.data.len()) {
+                    return None;
+                }
+                ShapeData::from_tensor(t.dtype, &t.dims, &t.data)
+                    .filter(|sd| sd.dims.len() == 1 && sd.float_elems.is_none())
+                    .map(|sd| sd.elems)
+            }
             _ => None,
         }
     }
@@ -595,6 +613,11 @@ impl OpBuilder<'_> {
             .builder
             .facts
             .get(&prev_shape_id)
+            .filter(|f| {
+                f.type_info
+                    .as_ref()
+                    .is_some_and(|ty| Self::is_integer_shape_dtype(ty.dtype))
+            })
             .and_then(|f| f.shape_data.as_ref())
             .filter(|sd| sd.dims.len() == 1 && sd.float_elems.is_none())
             .map(|sd| sd.elems.as_slice())
@@ -604,8 +627,14 @@ impl OpBuilder<'_> {
         if prev_target_elems.len() != data_shape.len() {
             return false;
         }
-        // Check that `-1` (if any) appears at most once and all other resolved
-        // dims are provably positive so `-1` cannot divide by zero.
+        let prev_allowzero = prev_node
+            .attr("allowzero")
+            .and_then(|a| a.as_int())
+            .is_some_and(|v| v != 0);
+        // Check that `-1` (if any) appears at most once, all other resolved
+        // dims are provably positive when `-1` is present (no divide by zero),
+        // and `allowzero=0` cannot trigger an invalid or mismatched copy-axis
+        // when a target element is `0` or a symbolic dim that may evaluate to `0`.
         let mut neg_one_idx = None;
         for (idx, elem) in prev_target_elems.iter().enumerate() {
             match elem.as_const() {
@@ -616,6 +645,8 @@ impl OpBuilder<'_> {
                     neg_one_idx = Some(idx);
                 }
                 Some(c) if c < -1 => return false,
+                Some(0) if !prev_allowzero && idx >= upstream_shape.len() => return false,
+                None if !prev_allowzero && upstream_shape.get(idx) != Some(elem) => return false,
                 _ => {}
             }
         }
@@ -905,6 +936,30 @@ impl OpBuilder<'_> {
         }
         // Eliminate no-op Reshapes and collapse consecutive Reshape(Reshape(a, s1), s2)
         // when ONNX allowzero/copy-dim semantics remain provably identical.
+        // Validate bounds, operator registry contract, and attribute uniqueness
+        // before any no-op Reshape fold so invalid operator calls can never slip
+        // through unvalidated.
+        if self.builder.graph.num_nodes() >= self.builder.limits.max_nodes
+            || operator.outputs == 0
+            || operator.outputs > u32::MAX as usize
+        {
+            return Err(invalid(format!(
+                "{}::{} exceeds node/output construction bounds; reduce graph expansion or correct output arity",
+                operator.domain, operator.name
+            )));
+        }
+        if operator.version == 0
+            || self
+                .builder
+                .registry
+                .get(operator.domain, operator.name, operator.version)
+                .is_none()
+        {
+            return Err(invalid(format!(
+                "no canonical inference contract for {}::{} at opset {}; register its real contract instead of guessing output type/shape",
+                operator.domain, operator.name, operator.version
+            )));
+        }
         let mut reshape_override: Option<(ValueId, Option<Vec<i64>>, Option<NodeId>)> = None;
         if operator.domain.is_empty()
             && operator.name == "Reshape"
@@ -913,9 +968,15 @@ impl OpBuilder<'_> {
             && let Input::Value(data_val) = inputs[0]
         {
             let mut allowzero = false;
+            let mut seen_allowzero = false;
             let mut attrs_ok = true;
             for &(attr_name, ref attr_val) in attributes {
                 if attr_name == "allowzero" {
+                    if seen_allowzero {
+                        attrs_ok = false;
+                        break;
+                    }
+                    seen_allowzero = true;
                     match attr_val {
                         Attribute::Int(0) => allowzero = false,
                         Attribute::Int(1) => allowzero = true,
@@ -951,27 +1012,6 @@ impl OpBuilder<'_> {
             }
         }
         let dead_prev_reshape = reshape_override.as_ref().and_then(|(_, _, dead)| *dead);
-        if self.builder.graph.num_nodes() >= self.builder.limits.max_nodes
-            || operator.outputs == 0
-            || operator.outputs > u32::MAX as usize
-        {
-            return Err(invalid(format!(
-                "{}::{} exceeds node/output construction bounds; reduce graph expansion or correct output arity",
-                operator.domain, operator.name
-            )));
-        }
-        if operator.version == 0
-            || self
-                .builder
-                .registry
-                .get(operator.domain, operator.name, operator.version)
-                .is_none()
-        {
-            return Err(invalid(format!(
-                "no canonical inference contract for {}::{} at opset {}; register its real contract instead of guessing output type/shape",
-                operator.domain, operator.name, operator.version
-            )));
-        }
         let mut node = Node::new(
             NodeId(0),
             operator.name,
@@ -1878,6 +1918,115 @@ mod tests {
             reshapes.len(),
             3,
             "risky [0,-1] and unproven intermediate Reshape [2,6] must not be folded"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reshape_folding_preserves_zero_dim_allowzero_false_copy_semantics() -> Result<()> {
+        // `[N, 2] -> [2, N] -> [1, -1]` with default `allowzero=0`: when `N == 0`,
+        // the intermediate `[2, N]` copies `upstream[1] == 2` into axis 1, making
+        // `[2, 2]` (4 elements != 0) a runtime error. Folding `[2, N]` away would
+        // silently accept `N == 0`, so both Reshape nodes must be preserved.
+        let mut graph = builder();
+        let n_sym = graph.symbol("N")?;
+        let x = graph.input("x", DataType::Float32, vec![n_sym, 2.into()])?;
+        let mut op = graph.ops();
+        let shape_x = op.shape(&x)?;
+        let n_dim = op.onnx(
+            "Gather",
+            &[(&shape_x).into(), Input::I64(0)],
+            &[("axis", Attribute::Int(0))],
+        )?;
+        let n_1d = op.onnx("Unsqueeze", &[(&n_dim).into(), Input::Ints(&[0])], &[])?;
+        let target_2n = op.onnx(
+            "Concat",
+            &[Input::Ints(&[2]), (&n_1d).into()],
+            &[("axis", Attribute::Int(0))],
+        )?;
+        let mid = op.reshape(&x, &target_2n)?;
+        let out = op.reshape_to(&mid, &[1, -1])?;
+        graph.output("out", &out)?;
+        let g = graph.finish()?;
+        let reshapes: Vec<_> = g
+            .nodes()
+            .values()
+            .filter(|n| n.op_type == "Reshape")
+            .collect();
+        assert_eq!(
+            reshapes.len(),
+            2,
+            "[N, 2] -> [2, N] -> [1, -1] (allowzero=0) must NOT fold away intermediate Reshape"
+        );
+        assert_eq!(reshapes[0].inputs()[0], Some(x.id));
+        assert_eq!(reshapes[1].inputs()[0], Some(mid.id));
+        Ok(())
+    }
+
+    #[test]
+    fn reshape_folding_rejects_bool_shape_and_duplicate_allowzero_attribute() -> Result<()> {
+        // 1. A Bool shape operand `[true, true]` (shape [2]) must never be treated as
+        // an integer target shape `[1, 1]` and folded away as a no-op!
+        let mut graph = builder();
+        let x = graph.input("x", DataType::Float32, vec![1.into(), 1.into()])?;
+        let bool_shape = graph.ops().constant(&TensorData::from_raw(
+            DataType::Bool,
+            vec![2],
+            vec![1u8, 1u8],
+        ))?;
+        if let Ok(out) = graph
+            .ops()
+            .onnx("Reshape", &[(&x).into(), (&bool_shape).into()], &[])
+        {
+            assert_ne!(
+                out.id, x.id,
+                "Reshape with Bool shape operand must not be folded away as a no-op"
+            );
+            assert_eq!(
+                graph
+                    .graph
+                    .nodes()
+                    .values()
+                    .filter(|n| n.op_type == "Reshape")
+                    .count(),
+                1,
+                "Reshape with Bool shape operand must remain in the graph"
+            );
+        }
+
+        // 2. Duplicate `allowzero` attributes must fail validation rather than folding.
+        let mut graph2 = builder();
+        let x2 = graph2.input("x", DataType::Float32, vec![2.into(), 3.into()])?;
+        assert!(
+            graph2
+                .ops()
+                .onnx(
+                    "Reshape",
+                    &[(&x2).into(), Input::Ints(&[2, 3])],
+                    &[
+                        ("allowzero", Attribute::Int(0)),
+                        ("allowzero", Attribute::Int(1)),
+                    ],
+                )
+                .is_err(),
+            "Reshape with duplicate allowzero attributes must be rejected rather than folded"
+        );
+
+        // 3. Malformed inline INT64 shape literal (extra trailing bytes) must be rejected
+        // rather than folded away as a no-op before literal validation runs.
+        let mut graph3 = builder();
+        let x3 = graph3.input("x", DataType::Float32, vec![2.into(), 3.into()])?;
+        let mut bad_bytes = Vec::with_capacity(20);
+        bad_bytes.extend_from_slice(&2i64.to_le_bytes());
+        bad_bytes.extend_from_slice(&3i64.to_le_bytes());
+        bad_bytes.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+        let bad_shape = TensorData::from_raw(DataType::Int64, vec![2], bad_bytes);
+        assert!(
+            graph3
+                .ops()
+                .onnx("Reshape", &[(&x3).into(), Input::Tensor(&bad_shape)], &[])
+                .is_err(),
+            "Reshape with malformed INT64 literal byte length must be rejected rather than folded"
         );
         Ok(())
     }

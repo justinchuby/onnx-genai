@@ -4,12 +4,15 @@
 //! while keeping `pkg.nxrt._private` strictly inside the EP layer.
 
 use half::{bf16, f16};
+use onnx_runtime_ep_api::ExecutionProvider;
+use onnx_runtime_ep_cpu::CpuExecutionProvider;
 use onnx_runtime_ir::{
     Attribute, DataType, Dim, Graph, Node, NodeId, ValueId, ai_ggml, dequantize_packed::Format,
     gguf_functions,
 };
 use onnx_runtime_loader::{
-    Model, OnnxLoadLimits, encode_gguf_model, load_model_bytes_with_weights, proto::onnx,
+    Model, OnnxLoadLimits, encode_gguf_model, load_model_bytes_with_weights,
+    load_model_bytes_with_weights_filtered, proto::onnx,
 };
 use onnx_runtime_session::{InferenceSession, Tensor};
 use prost::Message;
@@ -229,7 +232,35 @@ fn run_direct_and_inlined(
     inputs: &[(&str, &Tensor)],
     expected_retained_op: &str,
 ) -> (Vec<f32>, Vec<f32>) {
-    // 1. Direct EP execution: retain pkg.gguf call node without optimization.
+    // 1. Pre-EP loader boundary: CPU EP retains the portable `pkg.gguf` call
+    // without eagerly materializing EP-private `pkg.nxrt._private` ops.
+    let cpu = CpuExecutionProvider::new().expect("create CPU EP");
+    let (loaded_graph, _) = load_model_bytes_with_weights_filtered(
+        bytes,
+        Path::new("."),
+        &|node, opset, dtypes, func, has_local| {
+            cpu.retains_model_function(node, opset, dtypes, func, has_local)
+        },
+        &OnnxLoadLimits::default(),
+    )
+    .expect("load portable graph with CPU EP function retention");
+    assert!(
+        loaded_graph
+            .nodes()
+            .values()
+            .all(|n| n.domain() != onnx_runtime_ir::RUNTIME_DOMAIN),
+        "portable loaded graph must not eagerly materialize pkg.nxrt._private nodes"
+    );
+    assert!(
+        loaded_graph
+            .nodes()
+            .values()
+            .any(|n| n.domain() == gguf_functions::DOMAIN && n.op_type == expected_retained_op),
+        "CPU EP must retain pkg.gguf::{expected_retained_op} at the loader boundary"
+    );
+
+    // 2. Direct EP execution: EP-scoped `custom_passes()` specializes `pkg.gguf`
+    // strictly inside the EP boundary without inlining its opset-29 fallback.
     let mut direct_session = InferenceSession::builder()
         .model_bytes(bytes.to_vec())
         .option("optimization", "none")
@@ -237,23 +268,15 @@ fn run_direct_and_inlined(
         .expect("build direct CPU EP session");
 
     assert!(
-        direct_session
-            .graph()
-            .nodes()
-            .values()
-            .all(|n| n.domain() != onnx_runtime_ir::RUNTIME_DOMAIN),
-        "portable session graph must not eagerly materialize pkg.nxrt._private nodes"
-    );
-    assert!(
-        direct_session
-            .graph()
-            .nodes()
-            .values()
-            .any(|n| { n.domain() == gguf_functions::DOMAIN && n.op_type == expected_retained_op }),
-        "CPU EP must retain pkg.gguf::{expected_retained_op} for direct execution"
+        direct_session.graph().nodes().values().any(|n| {
+            n.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
+                || (n.is_default_domain() && n.op_type == "DequantizePacked")
+                || (n.domain() == gguf_functions::DOMAIN && n.op_type == expected_retained_op)
+        }),
+        "CPU EP must execute pkg.gguf::{expected_retained_op} directly or via EP-private specialization"
     );
 
-    // 2. Portable inlined reference: force function inlining (no EP retention).
+    // 3. Portable inlined reference: force function inlining (no EP retention).
     let (inlined_graph, inlined_weights) =
         load_model_bytes_with_weights(bytes, Path::new("."), &OnnxLoadLimits::default())
             .expect("load inlined portable opset-29 graph");

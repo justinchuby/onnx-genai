@@ -292,12 +292,27 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
                     .copied()
                     .flatten()
                     .is_some_and(|input| {
+                        let source = model.input_embedding.name.as_str();
+                        let is_source_init = |raw| {
+                            model.graph.initializers().contains_key(&raw)
+                                && model.graph.value(raw).name.as_deref() == Some(source)
+                        };
                         model.graph.nodes().values().any(|producer| {
+                            if producer.domain() == onnx_runtime_ir::gguf_functions::DOMAIN
+                                && producer.op_type == "GetRows"
+                                && producer.outputs().contains(&Some(input))
+                            {
+                                return producer
+                                    .inputs()
+                                    .first()
+                                    .copied()
+                                    .flatten()
+                                    .is_some_and(is_source_init);
+                            }
                             producer.op_type == "Gather"
                                 && producer.outputs().contains(&Some(input))
                                 && producer.inputs().first().copied().flatten().is_some_and(
                                     |table| {
-                                        let source = model.input_embedding.name.as_str();
                                         model.graph.value(table).name.as_deref() == Some(source)
                                             || model.graph.value(table).producer().is_some_and(
                                                 |id| {
@@ -310,18 +325,7 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
                                                         .first()
                                                         .copied()
                                                         .flatten()
-                                                        .is_some_and(|raw| {
-                                                            model
-                                                                .graph
-                                                                .initializers()
-                                                                .contains_key(&raw)
-                                                                && model
-                                                                    .graph
-                                                                    .value(raw)
-                                                                    .name
-                                                                    .as_deref()
-                                                                    == Some(source)
-                                                        })
+                                                        .is_some_and(is_source_init)
                                                 },
                                             )
                                     },

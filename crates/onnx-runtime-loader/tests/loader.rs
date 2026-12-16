@@ -1426,4 +1426,70 @@ fn read_model_metadata_props_streams_past_large_graph_payload() {
             ),
         ]
     );
+
+    let filtered = onnx_runtime_loader::read_model_metadata_props_with_prefix(
+        &model_path,
+        "ai.ggml.gguf.general.file_",
+    )
+    .expect("read_model_metadata_props_with_prefix");
+    assert_eq!(
+        filtered,
+        vec![(
+            "ai.ggml.gguf.general.file_type".to_string(),
+            "15".to_string()
+        )]
+    );
+}
+
+#[test]
+fn read_model_metadata_props_enforces_cumulative_byte_budget() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let model_path = dir.path().join("meta_budget.onnx");
+    let big_value = "a".repeat(11 * 1024 * 1024); // 11 MiB (< 16 MiB per-entry cap; 3x = 33 MiB > 32 MiB total cap)
+    let bytes = onnx::ModelProto {
+        ir_version: 9,
+        producer_name: "test".into(),
+        opset_import: vec![onnx::OperatorSetIdProto {
+            domain: String::new(),
+            version: 21,
+        }],
+        metadata_props: vec![
+            onnx::StringStringEntryProto {
+                key: "k1".into(),
+                value: big_value.clone(),
+            },
+            onnx::StringStringEntryProto {
+                key: "k2".into(),
+                value: big_value.clone(),
+            },
+            onnx::StringStringEntryProto {
+                key: "k3".into(),
+                value: big_value,
+            },
+        ],
+        ..Default::default()
+    }
+    .encode_to_vec();
+    std::fs::write(&model_path, &bytes).expect("write onnx");
+
+    let err = onnx_runtime_loader::read_model_metadata_props(&model_path)
+        .expect_err("cumulative >32 MiB metadata_props must be rejected");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("total size"),
+        "expected cumulative byte budget error, got: {msg}"
+    );
+
+    // Prefix-filtered reads must also charge non-matching entries against the same
+    // 32 MiB cumulative budget so an attacker cannot bypass the cap with unrelated keys.
+    let err =
+        onnx_runtime_loader::read_model_metadata_props_with_prefix(&model_path, "ai.ggml.gguf.")
+            .expect_err(
+                "prefix-filtered read must still enforce cumulative >32 MiB metadata budget",
+            );
+    let msg = err.to_string();
+    assert!(
+        msg.contains("total size"),
+        "expected cumulative byte budget error on prefix-filtered read, got: {msg}"
+    );
 }

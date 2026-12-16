@@ -423,6 +423,13 @@ fn assert_plain(storage: Storage, qwen3: bool, tied: bool) {
                     )
             })
         };
+        let packaged_half_mulmat = |source| {
+            model.graph.nodes().values().any(|n| {
+                n.domain() == onnx_runtime_ir::gguf_functions::DOMAIN
+                    && n.op_type == "MulMat"
+                    && n.inputs().get(1) == Some(&Some(source))
+            })
+        };
         if *kind != 0 {
             if name == "token_embd.weight" {
                 let rows = model
@@ -433,9 +440,9 @@ fn assert_plain(storage: Storage, qwen3: bool, tied: bool) {
                     .and_then(|n| n.outputs()[0])
                     .expect("gather original narrow rows before casting");
                 assert!(casts_to_f32(rows));
-                assert_eq!(casts_to_f32(id), tied);
+                assert_eq!(casts_to_f32(id) || packaged_half_mulmat(id), tied);
             } else {
-                assert!(casts_to_f32(id));
+                assert!(casts_to_f32(id) || packaged_half_mulmat(id));
             }
         }
     }

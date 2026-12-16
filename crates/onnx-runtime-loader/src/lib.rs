@@ -625,10 +625,27 @@ fn parse_model(
 /// unrelated fields (such as field 7 `graph`), decoding only field 14
 /// (`metadata_props`).
 pub fn read_model_metadata_props(path: &Path) -> Result<Vec<(String, String)>, LoaderError> {
+    read_model_metadata_props_filtered(path, None)
+}
+
+/// Stream-scan an ONNX `ModelProto` file and return only `metadata_props`
+/// entries whose key starts with `key_prefix`.
+pub fn read_model_metadata_props_with_prefix(
+    path: &Path,
+    key_prefix: &str,
+) -> Result<Vec<(String, String)>, LoaderError> {
+    read_model_metadata_props_filtered(path, Some(key_prefix))
+}
+
+fn read_model_metadata_props_filtered(
+    path: &Path,
+    key_prefix: Option<&str>,
+) -> Result<Vec<(String, String)>, LoaderError> {
     use prost::Message as _;
     use std::io::{BufReader, Read, Seek, SeekFrom};
 
     const MAX_METADATA_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_METADATA_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
     const MAX_METADATA_ENTRIES: usize = 65_536;
 
     let file = std::fs::File::open(path).map_err(|source| LoaderError::Io {
@@ -690,6 +707,8 @@ pub fn read_model_metadata_props(path: &Path) -> Result<Vec<(String, String)>, L
     };
 
     let mut props = Vec::new();
+    let mut total_metadata_bytes: u64 = 0;
+    let mut seen_metadata_entries: usize = 0;
     while let Some(key) = read_varint(&mut reader)? {
         let wire_type = (key & 0x7) as u8;
         let field_number = key >> 3;
@@ -708,7 +727,7 @@ pub fn read_model_metadata_props(path: &Path) -> Result<Vec<(String, String)>, L
                 let len = read_varint(&mut reader)?
                     .ok_or_else(|| parse_err("unexpected EOF in length prefix".into()))?;
                 if field_number == 14 {
-                    if props.len() >= MAX_METADATA_ENTRIES {
+                    if seen_metadata_entries >= MAX_METADATA_ENTRIES {
                         return Err(parse_err(format!(
                             "metadata_props exceeds maximum entry count {MAX_METADATA_ENTRIES}"
                         )));
@@ -718,6 +737,16 @@ pub fn read_model_metadata_props(path: &Path) -> Result<Vec<(String, String)>, L
                             "metadata_props entry size {len} exceeds {MAX_METADATA_ENTRY_BYTES} bytes"
                         )));
                     }
+                    let next_total = total_metadata_bytes.checked_add(len).ok_or_else(|| {
+                        parse_err(format!(
+                            "metadata_props total size exceeds {MAX_METADATA_TOTAL_BYTES} bytes"
+                        ))
+                    })?;
+                    if next_total > MAX_METADATA_TOTAL_BYTES {
+                        return Err(parse_err(format!(
+                            "metadata_props total size {next_total} exceeds {MAX_METADATA_TOTAL_BYTES} bytes"
+                        )));
+                    }
                     let pos = reader.stream_position().map_err(io_err)?;
                     if pos.checked_add(len).is_none_or(|end| end > file_len) {
                         return Err(parse_err(format!(
@@ -725,11 +754,15 @@ pub fn read_model_metadata_props(path: &Path) -> Result<Vec<(String, String)>, L
                             file_len.saturating_sub(pos)
                         )));
                     }
+                    total_metadata_bytes = next_total;
                     let mut entry_bytes = vec![0u8; len as usize];
                     reader.read_exact(&mut entry_bytes).map_err(io_err)?;
+                    seen_metadata_entries += 1;
                     let entry = proto::onnx::StringStringEntryProto::decode(entry_bytes.as_slice())
                         .map_err(|e| parse_err(e.to_string()))?;
-                    props.push((entry.key, entry.value));
+                    if key_prefix.is_none_or(|prefix| entry.key.starts_with(prefix)) {
+                        props.push((entry.key, entry.value));
+                    }
                 } else {
                     skip_bytes(&mut reader, len)?;
                 }

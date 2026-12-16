@@ -86,6 +86,16 @@ impl GgufBuilder {
         self.facts.push((key.to_owned(), 9, buf));
     }
 
+    fn u32_array(&mut self, key: &str, vals: &[u32]) {
+        let mut buf = Vec::with_capacity(4 + 8 + vals.len() * 4);
+        buf.extend_from_slice(&4u32.to_le_bytes()); // GGUF_TYPE_UINT32
+        buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for &v in vals {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        self.facts.push((key.to_owned(), 9, buf));
+    }
+
     fn add_f32(&mut self, name: &str, shape: &[usize], seed: usize, scale: f32) {
         let n: usize = shape.iter().product();
         let data: Vec<f32> = (0..n)
@@ -1092,11 +1102,16 @@ fn package_gguf_functions_executes_directly_on_cpu_ep_with_optimization_none() {
     g.add_q4_0("blk.0.ffn_down_exps.weight", &[E, D, FF], 9);
     let bytes = g.finish();
 
-    let (_dir1, policy1, source1, ref_graph) = build_graph_from_gguf(&bytes);
-    let (_dir2, policy2, source2, mut pkg_graph) = build_graph_from_gguf(&bytes);
+    let (_dir1, policy1, source1, mut pkg_graph) = build_graph_from_gguf(&bytes);
+    let (_dir2, policy2, source2, ref_pkg_graph) = build_graph_from_gguf(&bytes);
 
-    let packaged = gguf::package_gguf_functions(&mut pkg_graph).expect("package_gguf_functions");
-    assert!(packaged >= 8, "expected >=8 pkg.gguf calls, got {packaged}");
+    // `gguf::build` packages `pkg.gguf` calls by default; calling the pass again is idempotent.
+    let repackaged =
+        gguf::package_gguf_functions(&mut pkg_graph).expect("idempotent package_gguf_functions");
+    assert_eq!(
+        repackaged, 0,
+        "default GGUF build should already be packaged"
+    );
 
     let mut mul_mat_calls = 0usize;
     let mut get_rows_calls = 0usize;
@@ -1139,9 +1154,100 @@ fn package_gguf_functions_executes_directly_on_cpu_ep_with_optimization_none() {
         );
     }
 
+    // Round-trip `ref_pkg_graph` through ONNX protobuf with `retain = false` so
+    // every `pkg.gguf` model-local function inlines to pure standard ONNX opset 29,
+    // then verify numerical parity against direct CPU EP execution (`optimization=none`).
+    let (bound_ref_graph, bound_weights) = onnx_runtime_loader::bind_graph_keyed_weights(
+        ref_pkg_graph,
+        &[KeyedWeightFile::gguf_source(source2.clone())],
+        Some(policy2.clone()),
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
+    )
+    .expect("bind keyed weights for reference export");
+    let model_bytes = onnx_runtime_loader::encode_model(
+        &onnx_runtime_loader::Model::new(&bound_ref_graph).with_weights(&bound_weights),
+    )
+    .expect("encode packaged pkg.gguf model");
+    let (ref_graph, ref_weights) =
+        onnx_runtime_loader::load_model_bytes_with_keyed_weights_filtered(
+            &model_bytes,
+            _dir2.path(),
+            &[],
+            &|_, _, _, _, _| false,
+            Some(policy2.clone()),
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
+        )
+        .expect("inline pkg.gguf model-local functions to opset 29");
+    assert!(
+        ref_graph
+            .nodes()
+            .values()
+            .all(|n| n.domain() != onnx_runtime_ir::gguf_functions::DOMAIN),
+        "inlined reference graph must contain zero pkg.gguf nodes"
+    );
+
     let steps = vec![vec![1i64, 5, 12], vec![3i64]];
-    let ref_out = run_session_tokens(ref_graph, source1, policy1, &steps);
-    let pkg_out = run_session_tokens(pkg_graph, source2, policy2, &steps);
+    let mut ref_session = InferenceSession::builder()
+        .model_graph(ref_graph, ref_weights)
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .expect("build inlined opset-29 reference session");
+    let mut ref_out = Vec::new();
+    let mut cache: BTreeMap<String, Tensor> = BTreeMap::new();
+    let mut offset = 0usize;
+    for chunk in &steps {
+        let tokens = Tensor::from_i64(&[1, chunk.len()], chunk).unwrap();
+        let positions = Tensor::from_i64(
+            &[1, chunk.len()],
+            &(offset..offset + chunk.len())
+                .map(|p| p as i64)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let mut owned_inputs: Vec<(String, Tensor)> = Vec::new();
+        for input in ref_session.inputs() {
+            if input.name == "input_ids" || input.name == "position_ids" {
+                continue;
+            }
+            if let Some(prev) = cache.get(&input.name) {
+                owned_inputs.push((input.name.clone(), prev.clone()));
+            } else {
+                let shape: Vec<usize> = input
+                    .shape
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, d)| d.as_static().unwrap_or(if idx == 0 { 1 } else { 0 }))
+                    .collect();
+                owned_inputs.push((
+                    input.name.clone(),
+                    Tensor::zeros(input.dtype, shape).unwrap(),
+                ));
+            }
+        }
+        let mut feed: Vec<(&str, &Tensor)> =
+            vec![("input_ids", &tokens), ("position_ids", &positions)];
+        for (name, tensor) in &owned_inputs {
+            feed.push((name.as_str(), tensor));
+        }
+        let out_names: Vec<String> = ref_session
+            .outputs()
+            .iter()
+            .map(|o| o.name.clone())
+            .collect();
+        let results = ref_session.run(&feed).unwrap();
+        let mut next_cache = BTreeMap::new();
+        for (name, tensor) in out_names.into_iter().zip(results) {
+            if name == "logits" {
+                ref_out.push(tensor.to_vec_f32());
+            } else if let Some(rest) = name.strip_prefix("present.") {
+                next_cache.insert(format!("past_key_values.{rest}"), tensor);
+            }
+        }
+        cache = next_cache;
+        offset += chunk.len();
+    }
+    let pkg_out = run_session_tokens(pkg_graph, source1, policy1, &steps);
     for (step_idx, (r, p)) in ref_out.iter().zip(&pkg_out).enumerate() {
         assert_eq!(r.len(), p.len());
         let max_diff = r
@@ -1236,14 +1342,17 @@ fn deepseek_mla_respects_mla_projection_widths_and_decoupled_yarn_mscale() {
 }
 
 #[test]
-fn deepseek_grouped_moe_distinguishes_group_max_noaux_top2_sum_and_global_topk() {
+fn deepseek_grouped_moe_uses_top2_group_sum_for_softmax_and_sigmoid() {
     // 4 experts split into 2 groups of 2:
-    // Group 0 router logits = [10.0, -5.0] -> max=10.0, top2_sum=5.0
-    // Group 1 router logits = [4.0, 3.0]   -> max=4.0,  top2_sum=7.0
-    // Under global TopK (k=2): picks experts {0, 2}
-    // Under Softmax group-max (n_group=2, topk_group=1): picks group 0 -> experts {0, 1}
-    // Under Sigmoid noaux_tc top2-sum (n_group=2, topk_group=1): sigmoid([10,-5]) ~ [1.0, 0.0067] sum=1.007,
-    //   sigmoid([4,3]) ~ [0.982, 0.953] sum=1.935 -> picks group 1 -> experts {2, 3}!
+    // Router logits = [2.5, -5.0, 2.0, 1.9]:
+    //   softmax probs ~ [0.464, 0.0003, 0.281, 0.255]
+    //     Group 0: max=0.464, top2_sum=0.464
+    //     Group 1: max=0.281, top2_sum=0.536  (> 0.464!)
+    //   - Global TopK (k=2): picks experts {0, 2}
+    //   - Softmax grouped top2-sum (`llama.cpp` contract): picks Group 1 -> experts {2, 3}
+    //   - Sigmoid grouped top2-sum: also picks Group 1 -> experts {2, 3}, with sigmoid weights.
+    // Using distinct expert weights for each expert verifies both grouped modes differ from
+    // global TopK and that Softmax vs Sigmoid grouped modes produce distinct mixture weights.
     const V: usize = 8;
     const D: usize = 8;
     const H: usize = 2;
@@ -1277,14 +1386,20 @@ fn deepseek_grouped_moe_distinguishes_group_max_noaux_top2_sum_and_global_topk()
         g.u32("deepseek2.rope.dimension_count", 2);
         g.f32("deepseek2.attention.layer_norm_rms_epsilon", 1e-5);
 
-        // Make token 1 have embedding [1, 0, 0, ...] so attention zero-weights leave residual [1, 0, ...]
         let mut emb = vec![0.0f32; V * D];
-        emb[D] = 1.0; // token 1
+        for v in 0..V {
+            for d in 0..D {
+                emb[v * D + d] = ((((v * 3 + d * 5) % 11) as f32) - 5.0) * 0.1;
+            }
+        }
+        // Token 1 has a clean [1, 0, ...] embedding so router logits are exact.
+        for d in 0..D {
+            emb[D + d] = if d == 0 { 1.0 } else { 0.0 };
+        }
         g.add_f32_exact("token_embd.weight", &[V, D], &emb);
         g.add_ones("output_norm.weight", &[D]);
         g.add_ones("blk.0.attn_norm.weight", &[D]);
         g.add_ones("blk.0.ffn_norm.weight", &[D]);
-        // Zero attention output projection so FFN input equals normalized [1, 0, ...]
         g.add_f32_exact("blk.0.attn_q.weight", &[H * HD, D], &[0.0; H * HD * D]);
         g.add_f32_exact("blk.0.attn_kv_a_mqa.weight", &[6, D], &[0.0; 6 * D]);
         g.add_ones("blk.0.attn_kv_a_norm.weight", &[4]);
@@ -1292,35 +1407,53 @@ fn deepseek_grouped_moe_distinguishes_group_max_noaux_top2_sum_and_global_topk()
         g.add_f32_exact("blk.0.attn_v_b.weight", &[H, HD, 4], &[0.0; H * HD * 4]);
         g.add_f32_exact("blk.0.attn_output.weight", &[D, H * HD], &[0.0; D * H * HD]);
 
-        // Router weights: first column gives logits [10, -5, 4, 3] for input [sqrt(D), 0, ...]
-        // RMSNorm([1,0,..0]) has element 0 = sqrt(8) ~ 2.8284, scale down by 1/sqrt(8).
+        // Router logits [2.5, -5.0, 2.0, 1.9] after RMSNorm([1, 0, ...]) = [sqrt(D), 0, ...].
         let inv = 1.0 / (D as f32).sqrt();
         let mut router = vec![0.0f32; E * D];
-        router[0] = 10.0 * inv;
+        router[0] = 2.5 * inv;
         router[D] = -5.0 * inv;
-        router[2 * D] = 4.0 * inv;
-        router[3 * D] = 3.0 * inv;
+        router[2 * D] = 2.0 * inv;
+        router[3 * D] = 1.9 * inv;
         g.add_f32_exact("blk.0.ffn_gate_inp.weight", &[E, D], &router);
-        // Distinct expert outputs per expert index so routing selection changes logits unmistakably.
-        g.add_f32("blk.0.ffn_gate_exps.weight", &[E, FF, D], 11, 0.08);
-        g.add_f32("blk.0.ffn_up_exps.weight", &[E, FF, D], 23, 0.08);
-        g.add_f32("blk.0.ffn_down_exps.weight", &[E, D, FF], 37, 0.08);
+        let mut gate_exps = vec![0.0f32; E * FF * D];
+        let mut up_exps = vec![0.0f32; E * FF * D];
+        let mut down_exps = vec![0.0f32; E * D * FF];
+        for e in 0..E {
+            let scale = match e {
+                0 => 1.0,
+                1 => -1.0,
+                2 => 0.4,
+                _ => -0.8,
+            };
+            for j in 0..(FF * D) {
+                gate_exps[e * FF * D + j] = scale * (((j % 7) as f32) - 2.5) * 0.25;
+                up_exps[e * FF * D + j] = scale * (((j % 5) as f32) - 1.5) * 0.25;
+                down_exps[e * D * FF + j] = scale * (((j % 11) as f32) - 4.5) * 0.2;
+            }
+        }
+        g.add_f32_exact("blk.0.ffn_gate_exps.weight", &[E, FF, D], &gate_exps);
+        g.add_f32_exact("blk.0.ffn_up_exps.weight", &[E, FF, D], &up_exps);
+        g.add_f32_exact("blk.0.ffn_down_exps.weight", &[E, D, FF], &down_exps);
         g.finish()
     };
 
-    // Use Mixtral/Qwen3MoE style modern_moe (deepseek2.rs uses modern_moe::resolve_moe_ffn)
-    // Test through qwen3moe? Wait: deepseek2.rs calls resolve_moe_ffn with expert_group_count!
-    // Wait: let's check both Softmax global vs Softmax group-max vs Sigmoid noaux_tc group top2-sum!
     let b_global = build_moe(1, None, None);
-    let b_group_max = build_moe(1, Some(2), Some(1));
-    let b_noaux = build_moe(2, Some(2), Some(1));
+    let b_softmax_group = build_moe(1, Some(2), Some(1));
+    let b_sigmoid_group = build_moe(2, Some(2), Some(1));
 
     let (_d1, p1, s1, g1) = build_graph_from_gguf(&b_global);
-    let (_d2, p2, s2, g2) = build_graph_from_gguf(&b_group_max);
-    let (_d3, p3, s3, g3) = build_graph_from_gguf(&b_noaux);
+    let (_d2, p2, s2, g2) = build_graph_from_gguf(&b_softmax_group);
+    let (_d3, p3, s3, g3) = build_graph_from_gguf(&b_sigmoid_group);
+
+    // Verify Softmax grouped MoE emits TopK-2 + ReduceSum for group scoring (matching llama.cpp).
+    let has_group_topk = g2.nodes().values().filter(|n| n.op_type == "TopK").count();
+    assert_eq!(
+        has_group_topk, 3,
+        "Softmax grouped MoE must run TopK-2 per group + TopK groups + final TopK experts"
+    );
 
     let o_global = run_session_tokens(g1, s1, p1, &[vec![1i64]])[0].clone();
-    let o_gmax = run_session_tokens(g2, s2, p2, &[vec![1i64]])[0].clone();
+    let o_sgroup = run_session_tokens(g2, s2, p2, &[vec![1i64]])[0].clone();
     let o_noaux = run_session_tokens(g3, s3, p3, &[vec![1i64]])[0].clone();
 
     let diff = |a: &[f32], b: &[f32]| -> f32 {
@@ -1330,16 +1463,16 @@ fn deepseek_grouped_moe_distinguishes_group_max_noaux_top2_sum_and_global_topk()
             .fold(0.0, f32::max)
     };
     assert!(
-        diff(&o_global, &o_gmax) > 1e-3,
-        "group-max routing must differ from global TopK"
+        diff(&o_global, &o_sgroup) > 1e-3,
+        "Softmax top2-sum group routing must pick Group 1 instead of global TopK {{0, 2}}"
     );
     assert!(
-        diff(&o_gmax, &o_noaux) > 1e-3,
-        "noaux_tc top2-sum group routing must differ from group-max routing"
+        diff(&o_sgroup, &o_noaux) > 1e-4,
+        "Softmax vs Sigmoid grouped routing must differ in mixture weights"
     );
     assert!(
         diff(&o_global, &o_noaux) > 1e-3,
-        "noaux_tc group routing must differ from global TopK"
+        "Sigmoid noaux_tc group routing must differ from global TopK"
     );
 }
 
@@ -1683,11 +1816,11 @@ fn swa_array_pattern_and_mamba2_converter_layouts_and_apertus_xielu_metadata_wor
             g.u32("apertus.attention.head_count_kv", 1);
             g.f32("apertus.attention.layer_norm_rms_epsilon", 1e-5);
             if include_alpha_p {
-                g.f32_array("apertus.xielu.alpha_p", &[0.8]);
+                g.f32_array("xielu.alpha_p", &[0.8]);
             }
-            g.f32_array("apertus.xielu.alpha_n", &[0.6]);
-            g.f32_array("apertus.xielu.beta", &[0.5]);
-            g.f32_array("apertus.xielu.eps", &[-1e-6]);
+            g.f32_array("xielu.alpha_n", &[0.6]);
+            g.f32_array("xielu.beta", &[0.5]);
+            g.f32_array("xielu.eps", &[-1e-6]);
             g.add_f32("token_embd.weight", &[V, D], 1, 0.15);
             g.add_ones("output_norm.weight", &[D]);
             g.add_ones("blk.0.attn_norm.weight", &[D]);
@@ -1747,4 +1880,783 @@ fn swa_array_pattern_and_mamba2_converter_layouts_and_apertus_xielu_metadata_wor
             "unexpected error: {err}"
         );
     }
+}
+
+#[test]
+fn llama4_weightless_post_rope_qk_norm_and_rope_pattern_affect_logits() {
+    // Llama 4 applies weightless per-head post-RoPE Q/K RMSNorm on RoPE layers
+    // (`use_kq_norm=true` by default) and respects `attention.rope_pattern`
+    // (`[1, 0]` => layer 0 RoPE + weightless QK norm, layer 1 NoPE without QK norm).
+    const V: usize = 16;
+    const D: usize = 16;
+    const H: usize = 2;
+    const HD: usize = 8;
+    const FF: usize = 16;
+
+    let build = |use_kq_norm: bool, rope_pattern: &[u32]| {
+        let mut g = GgufBuilder::new("llama4", "llama4-kq-norm-test", 0);
+        g.u32("llama4.block_count", 2);
+        g.u32("llama4.embedding_length", D as u32);
+        g.u32("llama4.context_length", 32);
+        g.u32("llama4.vocab_size", V as u32);
+        g.u32("llama4.feed_forward_length", FF as u32);
+        g.u32("llama4.expert_feed_forward_length", FF as u32);
+        g.u32("llama4.expert_count", 2);
+        g.u32("llama4.expert_used_count", 1);
+        g.u32("llama4.attention.head_count", H as u32);
+        g.u32("llama4.attention.head_count_kv", 1);
+        g.bool("llama4.attention.use_kq_norm", use_kq_norm);
+        g.u32_array("llama4.attention.rope_pattern", rope_pattern);
+        g.f32("llama4.attention.layer_norm_rms_epsilon", 1e-5);
+        g.add_f32("token_embd.weight", &[V, D], 1, 0.25);
+        g.add_ones("output_norm.weight", &[D]);
+        for i in 0..2 {
+            g.add_ones(&format!("blk.{i}.attn_norm.weight"), &[D]);
+            g.add_ones(&format!("blk.{i}.ffn_norm.weight"), &[D]);
+            g.add_f32(&format!("blk.{i}.attn_q.weight"), &[H * HD, D], 2 + i, 0.25);
+            g.add_f32(&format!("blk.{i}.attn_k.weight"), &[HD, D], 4 + i, 0.25);
+            g.add_f32(&format!("blk.{i}.attn_v.weight"), &[HD, D], 6 + i, 0.15);
+            g.add_f32(
+                &format!("blk.{i}.attn_output.weight"),
+                &[D, H * HD],
+                8 + i,
+                0.15,
+            );
+            g.add_f32(
+                &format!("blk.{i}.ffn_gate_inp.weight"),
+                &[2, D],
+                10 + i,
+                0.1,
+            );
+            g.add_f32(
+                &format!("blk.{i}.ffn_gate_exps.weight"),
+                &[2, FF, D],
+                12 + i,
+                0.08,
+            );
+            g.add_f32(
+                &format!("blk.{i}.ffn_up_exps.weight"),
+                &[2, FF, D],
+                14 + i,
+                0.08,
+            );
+            g.add_f32(
+                &format!("blk.{i}.ffn_down_exps.weight"),
+                &[2, D, FF],
+                16 + i,
+                0.08,
+            );
+        }
+        g.finish()
+    };
+
+    let b_kq_on = build(true, &[1, 0]);
+    let b_kq_off = build(false, &[1, 0]);
+    let b_all_nope = build(true, &[0, 0]);
+
+    let (_d1, p1, s1, g1) = build_graph_from_gguf(&b_kq_on);
+    let (_d2, p2, s2, g2) = build_graph_from_gguf(&b_kq_off);
+    let (_d3, p3, s3, g3) = build_graph_from_gguf(&b_all_nope);
+
+    // Layer 0 has RotaryEmbedding and post-RoPE weightless QK norm when rope_pattern=[1,0];
+    // when rope_pattern=[0,0], neither layer has RotaryEmbedding.
+    let count_rotary = |graph: &Graph| {
+        graph
+            .nodes()
+            .values()
+            .filter(|n| n.op_type == "RotaryEmbedding")
+            .count()
+    };
+    assert!(
+        count_rotary(&g1) > 0,
+        "rope_pattern=[1,0] must emit RotaryEmbedding on layer 0"
+    );
+    assert_eq!(
+        count_rotary(&g3),
+        0,
+        "rope_pattern=[0,0] must disable RoPE on both layers"
+    );
+
+    let o_on = run_session_tokens(g1, s1, p1, &[vec![1i64, 3, 5]]);
+    let o_off = run_session_tokens(g2, s2, p2, &[vec![1i64, 3, 5]]);
+    let o_nope = run_session_tokens(g3, s3, p3, &[vec![1i64, 3, 5]]);
+    assert!(o_on[0].iter().all(|v| v.is_finite()));
+
+    let diff_kq: f32 = o_on[0]
+        .iter()
+        .zip(&o_off[0])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f32::max);
+    assert!(
+        diff_kq > 1e-4,
+        "Llama 4 weightless post-RoPE QK norm (use_kq_norm=true) must change attention logits (diff={diff_kq})"
+    );
+    let diff_nope: f32 = o_on[0]
+        .iter()
+        .zip(&o_nope[0])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f32::max);
+    assert!(
+        diff_nope > 1e-4,
+        "rope_pattern=[1,0] must differ from [0,0] (diff={diff_nope})"
+    );
+}
+
+#[test]
+fn exaone4_64_layer_defaults_apply_sliding_window_and_global_nope() {
+    // EXAONE 4 32B (64 layers) defaults to 3 SWA layers + 1 global NoPE layer (every 4th layer)
+    // when `attention.sliding_window` is omitted (default 4096), explicitly positive, or explicitly 0
+    // (where 0 disables numeric window masking while preserving the RoPE/NoPE schedule).
+    for explicit_window in [None, Some(2048u32), Some(0u32)] {
+        const V: usize = 8;
+        const D: usize = 8;
+        const H: usize = 2;
+        const HD: usize = 4;
+        const FF: usize = 8;
+        const LAYERS: usize = 64;
+
+        let mut g = GgufBuilder::new("exaone4", "exaone4-64l-defaults", 0);
+        g.u32("exaone4.block_count", LAYERS as u32);
+        g.u32("exaone4.embedding_length", D as u32);
+        g.u32("exaone4.context_length", 32);
+        g.u32("exaone4.vocab_size", V as u32);
+        g.u32("exaone4.feed_forward_length", FF as u32);
+        g.u32("exaone4.attention.head_count", H as u32);
+        g.u32("exaone4.attention.head_count_kv", 1);
+        if let Some(w) = explicit_window {
+            g.u32("exaone4.attention.sliding_window", w);
+        }
+        g.f32("exaone4.attention.layer_norm_rms_epsilon", 1e-5);
+        g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
+        g.add_ones("output_norm.weight", &[D]);
+        for i in 0..LAYERS {
+            g.add_ones(&format!("blk.{i}.attn_norm.weight"), &[D]);
+            g.add_ones(&format!("blk.{i}.ffn_norm.weight"), &[D]);
+            g.add_f32(&format!("blk.{i}.attn_q.weight"), &[H * HD, D], 2 + i, 0.02);
+            g.add_f32(&format!("blk.{i}.attn_k.weight"), &[HD, D], 3 + i, 0.02);
+            g.add_f32(&format!("blk.{i}.attn_v.weight"), &[HD, D], 4 + i, 0.02);
+            g.add_f32(
+                &format!("blk.{i}.attn_output.weight"),
+                &[D, H * HD],
+                5 + i,
+                0.02,
+            );
+            g.add_f32(&format!("blk.{i}.ffn_gate.weight"), &[FF, D], 6 + i, 0.02);
+            g.add_f32(&format!("blk.{i}.ffn_up.weight"), &[FF, D], 7 + i, 0.02);
+            g.add_f32(&format!("blk.{i}.ffn_down.weight"), &[D, FF], 8 + i, 0.02);
+        }
+        let bytes = g.finish();
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("model.gguf"), &bytes).unwrap();
+        let policy = Arc::new(Mapping);
+        let source = OpenedWeightSource::open_confined(dir.path(), "model.gguf", "model.gguf")
+            .unwrap()
+            .admit_and_map(policy, || Ok(()))
+            .unwrap();
+        let group =
+            AdmittedGgufGroup::from_sources(std::slice::from_ref(&source), 1, bytes.len(), || {
+                Ok(())
+            })
+            .unwrap();
+        let opts = BuildOptions {
+            sequence_source: SequenceInputKind::TokenIds,
+            cache_dtype: DataType::Float32,
+            context_limit: None,
+            max_layers: 64,
+            max_tensors: 2048,
+            max_nodes: 32768,
+            max_inline_bytes: 2 * 1024 * 1024,
+        };
+        let module = gguf::resolve(&group, opts, None).expect("resolve 64-layer exaone4");
+        let built = module
+            .build(
+                opts.sequence_source,
+                Limits {
+                    max_nodes: opts.max_nodes,
+                    max_inline_bytes: opts.max_inline_bytes,
+                },
+            )
+            .expect("build 64-layer exaone4");
+
+        let layer_has_rotary = |layer_idx: usize| {
+            let prefix = format!("/model/layers.{layer_idx}/");
+            built
+                .graph
+                .nodes()
+                .values()
+                .any(|n| n.op_type == "RotaryEmbedding" && n.name.starts_with(&prefix))
+        };
+        assert!(layer_has_rotary(0), "EXAONE 4 layer 0 (SWA) must use RoPE");
+        assert!(layer_has_rotary(1), "EXAONE 4 layer 1 (SWA) must use RoPE");
+        assert!(layer_has_rotary(2), "EXAONE 4 layer 2 (SWA) must use RoPE");
+        assert!(
+            !layer_has_rotary(3),
+            "EXAONE 4 layer 3 (global) must be NoPE (explicit_window={explicit_window:?})"
+        );
+        assert!(
+            layer_has_rotary(62),
+            "EXAONE 4 layer 62 (SWA) must use RoPE"
+        );
+        assert!(
+            !layer_has_rotary(63),
+            "EXAONE 4 layer 63 (global) must be NoPE (explicit_window={explicit_window:?})"
+        );
+    }
+}
+
+#[test]
+fn gemma3n_and_jamba_reject_with_actionable_errors() {
+    for (arch, expected_substr) in [("gemma3n", "AltUp"), ("jamba", "Mamba-1")] {
+        let mut g = GgufBuilder::new(arch, &format!("{arch}-reject-test"), 0);
+        g.u32(&format!("{arch}.block_count"), 1);
+        g.u32(&format!("{arch}.embedding_length"), 8);
+        g.u32(&format!("{arch}.context_length"), 16);
+        g.u32(&format!("{arch}.vocab_size"), 8);
+        g.add_f32("token_embd.weight", &[8, 8], 1, 0.05);
+        let bytes = g.finish();
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("model.gguf"), &bytes).unwrap();
+        let policy = Arc::new(Mapping);
+        let source = OpenedWeightSource::open_confined(dir.path(), "model.gguf", "model.gguf")
+            .unwrap()
+            .admit_and_map(policy, || Ok(()))
+            .unwrap();
+        let group =
+            AdmittedGgufGroup::from_sources(std::slice::from_ref(&source), 1, bytes.len(), || {
+                Ok(())
+            })
+            .unwrap();
+        let err = gguf::resolve(
+            &group,
+            BuildOptions {
+                sequence_source: SequenceInputKind::TokenIds,
+                cache_dtype: DataType::Float32,
+                context_limit: None,
+                max_layers: 16,
+                max_tensors: 512,
+                max_nodes: 8192,
+                max_inline_bytes: 262_144,
+            },
+            None,
+        )
+        .err()
+        .unwrap_or_else(|| panic!("{arch} must be rejected"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains(arch) && msg.contains(expected_substr),
+            "expected actionable {arch} error containing {expected_substr:?}, got: {msg}"
+        );
+    }
+}
+
+#[test]
+fn deepseek2_mla_split_compressed_kv_matches_fused_expanded_kv_numerically() {
+    // Prove MLA `Split` (compressed latent KV cache: `[1, 1, seq, kv_lora+rope]` / `[1, 1, seq, kv_lora]`)
+    // is mathematically equivalent to MLA `Fused` (expanded KV cache: `[1, H, seq, nope+rope]` / `[1, H, seq, v_w]`)
+    // across both prefill and multi-step autoregressive decode!
+    const V: usize = 16;
+    const D: usize = 16;
+    const H: usize = 2;
+    const KV_LORA: usize = 6;
+    const NOPE: usize = 4;
+    const ROPE: usize = 4;
+    const V_W: usize = 4;
+    const QK_HEAD: usize = NOPE + ROPE;
+    const FF: usize = 16;
+
+    // Deterministic W_uk [H, NOPE, KV_LORA] and W_uv [H, V_W, KV_LORA]
+    let w_uk: Vec<f32> = (0..(H * NOPE * KV_LORA))
+        .map(|i| (((i * 19 + 5) % 23) as f32 - 11.0) * 0.04)
+        .collect();
+    let w_uv: Vec<f32> = (0..(H * V_W * KV_LORA))
+        .map(|i| (((i * 13 + 7) % 23) as f32 - 11.0) * 0.04)
+        .collect();
+    // Fused attn_kv_b.weight has shape [H * (NOPE + V_W), KV_LORA], concatenating
+    // W_uk[h] (NOPE rows) and W_uv[h] (V_W rows) per head h.
+    let mut w_kv_b = Vec::with_capacity(H * (NOPE + V_W) * KV_LORA);
+    for h in 0..H {
+        let uk_start = h * NOPE * KV_LORA;
+        w_kv_b.extend_from_slice(&w_uk[uk_start..uk_start + NOPE * KV_LORA]);
+        let uv_start = h * V_W * KV_LORA;
+        w_kv_b.extend_from_slice(&w_uv[uv_start..uv_start + V_W * KV_LORA]);
+    }
+
+    let make_model = |split: bool| {
+        let mut g = GgufBuilder::new(
+            "deepseek2",
+            if split { "mla-split" } else { "mla-fused" },
+            0,
+        );
+        g.u32("deepseek2.block_count", 1);
+        g.u32("deepseek2.embedding_length", D as u32);
+        g.u32("deepseek2.context_length", 32);
+        g.u32("deepseek2.vocab_size", V as u32);
+        g.u32("deepseek2.feed_forward_length", FF as u32);
+        g.u32("deepseek2.attention.head_count", H as u32);
+        g.u32("deepseek2.attention.head_count_kv", H as u32);
+        g.u32("deepseek2.attention.key_length_mla", QK_HEAD as u32);
+        g.u32("deepseek2.attention.value_length_mla", V_W as u32);
+        g.u32("deepseek2.attention.kv_lora_rank", KV_LORA as u32);
+        g.u32("deepseek2.rope.dimension_count", ROPE as u32);
+        g.f32("deepseek2.attention.layer_norm_rms_epsilon", 1e-5);
+        g.add_f32("token_embd.weight", &[V, D], 1, 0.08);
+        g.add_ones("output_norm.weight", &[D]);
+        g.add_ones("blk.0.attn_norm.weight", &[D]);
+        g.add_ones("blk.0.ffn_norm.weight", &[D]);
+        g.add_f32("blk.0.attn_q.weight", &[H * QK_HEAD, D], 2, 0.06);
+        g.add_f32("blk.0.attn_kv_a_mqa.weight", &[KV_LORA + ROPE, D], 3, 0.06);
+        g.add_ones("blk.0.attn_kv_a_norm.weight", &[KV_LORA]);
+        if split {
+            g.add_f32_exact("blk.0.attn_k_b.weight", &[H, NOPE, KV_LORA], &w_uk);
+            g.add_f32_exact("blk.0.attn_v_b.weight", &[H, V_W, KV_LORA], &w_uv);
+        } else {
+            g.add_f32_exact(
+                "blk.0.attn_kv_b.weight",
+                &[H * (NOPE + V_W), KV_LORA],
+                &w_kv_b,
+            );
+        }
+        g.add_f32("blk.0.attn_output.weight", &[D, H * V_W], 6, 0.06);
+        g.add_f32("blk.0.ffn_gate.weight", &[FF, D], 7, 0.05);
+        g.add_f32("blk.0.ffn_up.weight", &[FF, D], 8, 0.05);
+        g.add_f32("blk.0.ffn_down.weight", &[D, FF], 9, 0.05);
+        g.finish()
+    };
+
+    let b_split = make_model(true);
+    let b_fused = make_model(false);
+    let (_d1, p1, s1, g_split) = build_graph_from_gguf(&b_split);
+    let (_d2, p2, s2, g_fused) = build_graph_from_gguf(&b_fused);
+
+    // Verify compressed latent KV cache geometry vs expanded KV cache geometry.
+    let kv_dims = |graph: &Graph, name: &str| {
+        let vid = graph
+            .inputs()
+            .iter()
+            .copied()
+            .find(|&id| graph.value(id).name.as_deref() == Some(name))
+            .expect("kv input");
+        let shape = graph.value(vid).shape();
+        (shape[1].as_static(), shape[3].as_static())
+    };
+    assert_eq!(
+        kv_dims(&g_split, "past_key_values.0.key"),
+        (Some(1), Some(KV_LORA + ROPE)),
+        "MLA Split must cache 1 compressed key head of width kv_lora + rope"
+    );
+    assert_eq!(
+        kv_dims(&g_split, "past_key_values.0.value"),
+        (Some(1), Some(KV_LORA)),
+        "MLA Split must cache 1 compressed value head of width kv_lora"
+    );
+    assert_eq!(
+        kv_dims(&g_fused, "past_key_values.0.key"),
+        (Some(H), Some(NOPE + ROPE)),
+        "MLA Fused caches H expanded key heads"
+    );
+    assert_eq!(
+        kv_dims(&g_fused, "past_key_values.0.value"),
+        (Some(H), Some(V_W)),
+        "MLA Fused caches H expanded value heads"
+    );
+
+    let steps = vec![vec![1i64, 4, 7], vec![2i64], vec![5i64]];
+    let out_split = run_session_tokens(g_split, s1, p1, &steps);
+    let out_fused = run_session_tokens(g_fused, s2, p2, &steps);
+    for (step_idx, (a, b)) in out_split.iter().zip(&out_fused).enumerate() {
+        let max_diff = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-4,
+            "MLA Split compressed KV vs Fused expanded KV diverged at step {step_idx}: max_diff={max_diff}"
+        );
+    }
+}
+
+#[test]
+fn gemma3_27b_default_attention_scale_uses_hidden_over_heads() {
+    // Gemma 3 27B (62 layers) without explicit attention.scale or query_pre_attn_scalar
+    // uses `1 / sqrt(hidden / head_count)` (NOT `1 / sqrt(head_dim)`).
+    // Choose hidden=16, head_count=2 (hidden/heads = 8), head_dim=4 -> scale = 1/sqrt(8).
+    const V: usize = 8;
+    const D: usize = 16;
+    const H: usize = 2;
+    const HD: usize = 4;
+    const FF: usize = 8;
+    const LAYERS: usize = 62;
+
+    let mut g = GgufBuilder::new("gemma3", "gemma3-27b-scale-test", 0);
+    g.u32("gemma3.block_count", LAYERS as u32);
+    g.u32("gemma3.embedding_length", D as u32);
+    g.u32("gemma3.context_length", 32);
+    g.u32("gemma3.vocab_size", V as u32);
+    g.u32("gemma3.feed_forward_length", FF as u32);
+    g.u32("gemma3.attention.head_count", H as u32);
+    g.u32("gemma3.attention.head_count_kv", 1);
+    g.u32("gemma3.attention.key_length", HD as u32);
+    g.u32("gemma3.attention.value_length", HD as u32);
+    g.u32("gemma3.attention.sliding_window", 4);
+    g.f32("gemma3.attention.layer_norm_rms_epsilon", 1e-6);
+    g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
+    g.add_ones("output_norm.weight", &[D]);
+    for i in 0..LAYERS {
+        g.add_ones(&format!("blk.{i}.attn_norm.weight"), &[D]);
+        g.add_ones(&format!("blk.{i}.ffn_norm.weight"), &[D]);
+        g.add_f32(&format!("blk.{i}.attn_q.weight"), &[H * HD, D], 2 + i, 0.02);
+        g.add_f32(&format!("blk.{i}.attn_k.weight"), &[HD, D], 3 + i, 0.02);
+        g.add_f32(&format!("blk.{i}.attn_v.weight"), &[HD, D], 4 + i, 0.02);
+        g.add_f32(
+            &format!("blk.{i}.attn_output.weight"),
+            &[D, H * HD],
+            5 + i,
+            0.02,
+        );
+        g.add_f32(&format!("blk.{i}.ffn_gate.weight"), &[FF, D], 6 + i, 0.02);
+        g.add_f32(&format!("blk.{i}.ffn_up.weight"), &[FF, D], 7 + i, 0.02);
+        g.add_f32(&format!("blk.{i}.ffn_down.weight"), &[D, FF], 8 + i, 0.02);
+    }
+    let bytes = g.finish();
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("model.gguf"), &bytes).unwrap();
+    let policy = Arc::new(Mapping);
+    let source = OpenedWeightSource::open_confined(dir.path(), "model.gguf", "model.gguf")
+        .unwrap()
+        .admit_and_map(policy, || Ok(()))
+        .unwrap();
+    let group =
+        AdmittedGgufGroup::from_sources(std::slice::from_ref(&source), 1, bytes.len(), || Ok(()))
+            .unwrap();
+    let opts = BuildOptions {
+        sequence_source: SequenceInputKind::TokenIds,
+        cache_dtype: DataType::Float32,
+        context_limit: None,
+        max_layers: 64,
+        max_tensors: 2048,
+        max_nodes: 32768,
+        max_inline_bytes: 2 * 1024 * 1024,
+    };
+    let module = gguf::resolve(&group, opts, None).expect("resolve 62-layer gemma3");
+    let built = module
+        .build(
+            opts.sequence_source,
+            Limits {
+                max_nodes: opts.max_nodes,
+                max_inline_bytes: opts.max_inline_bytes,
+            },
+        )
+        .expect("build 62-layer gemma3");
+    let expected = 1.0f32 / ((D / H) as f32).sqrt();
+    let attn_nodes: Vec<_> = built
+        .graph
+        .nodes()
+        .values()
+        .filter(|n| n.op_type == "Attention")
+        .collect();
+    assert_eq!(attn_nodes.len(), LAYERS);
+    for node in attn_nodes {
+        let scale = node
+            .attr("scale")
+            .and_then(|a| a.as_float())
+            .expect("Gemma 3 27B Attention must carry explicit scale attribute");
+        assert!(
+            (scale - expected).abs() < 1e-6,
+            "expected Gemma 3 27B scale {expected}, got {scale}"
+        );
+    }
+}
+
+#[test]
+fn nemotron_h_moe_supports_per_layer_expert_counts_and_latent_projections() {
+    // 2-layer Nemotron-H MoE with per-layer array `expert_used_count = [1, 2]`,
+    // heterogeneous router expert counts (layer 0 = 3 experts, layer 1 = 4 experts),
+    // and latent projections (`ffn_latent_down`/`ffn_latent_up`, latent=8 < hidden=16)
+    // plus a full-width shared expert on layer 1.
+    const V: usize = 16;
+    const D: usize = 16;
+    const LATENT: usize = 8;
+    const FF: usize = 12;
+
+    let mut g = GgufBuilder::new("nemotron_h_moe", "nemotron-h-latent-moe-test", 0);
+    g.u32("nemotron_h_moe.block_count", 2);
+    g.u32("nemotron_h_moe.embedding_length", D as u32);
+    g.u32("nemotron_h_moe.context_length", 32);
+    g.u32("nemotron_h_moe.vocab_size", V as u32);
+    g.u32("nemotron_h_moe.feed_forward_length", FF as u32);
+    g.u32("nemotron_h_moe.attention.head_count", 2);
+    g.u32("nemotron_h_moe.attention.head_count_kv", 1);
+    g.u32_array("nemotron_h_moe.expert_used_count", &[1, 2]);
+    g.u32("nemotron_h_moe.expert_feed_forward_length", FF as u32);
+    g.f32("nemotron_h_moe.attention.layer_norm_rms_epsilon", 1e-5);
+    g.add_f32("token_embd.weight", &[V, D], 1, 0.1);
+    g.add_ones("output_norm.weight", &[D]);
+
+    // Layer 0: 3 experts, k=1, no latent projection
+    g.add_ones("blk.0.attn_norm.weight", &[D]);
+    g.add_f32("blk.0.ffn_gate_inp.weight", &[3, D], 2, 0.05);
+    g.add_f32("blk.0.ffn_up_exps.weight", &[3, FF, D], 3, 0.05);
+    g.add_f32("blk.0.ffn_down_exps.weight", &[3, D, FF], 4, 0.05);
+
+    // Layer 1: 4 experts, k=2, latent down/up [8, 16] / [16, 8], plus full-width shared expert
+    g.add_ones("blk.1.attn_norm.weight", &[D]);
+    g.add_f32("blk.1.ffn_gate_inp.weight", &[4, D], 5, 0.05);
+    g.add_f32("blk.1.ffn_latent_down.weight", &[LATENT, D], 6, 0.05);
+    g.add_f32("blk.1.ffn_latent_up.weight", &[D, LATENT], 7, 0.05);
+    g.add_f32("blk.1.ffn_up_exps.weight", &[4, FF, LATENT], 8, 0.05);
+    g.add_f32("blk.1.ffn_down_exps.weight", &[4, LATENT, FF], 9, 0.05);
+    g.add_f32("blk.1.ffn_up_shexp.weight", &[FF, D], 10, 0.05);
+    g.add_f32("blk.1.ffn_down_shexp.weight", &[D, FF], 11, 0.05);
+
+    build_and_run_prefill_decode(
+        &g.finish(),
+        "nemotron-h-latent-moe-test",
+        "nemotron_h_moe",
+        V,
+    );
+}
+
+#[test]
+fn llama4_maverick_128_experts_disables_kq_norm_by_default_and_honors_override() {
+    // Upstream `llama4.cpp`: `use_kq_norm` defaults to false when `expert_count == 128` (Maverick)
+    // and true for other expert counts (e.g. Scout 16 experts), unless explicitly overridden via
+    // `llama4.attention.use_kq_norm`.
+    const V: usize = 8;
+    const D: usize = 8;
+    const H: usize = 2;
+    const HD: usize = 4;
+    const FF: usize = 4;
+
+    let build_maverick = |experts: usize, explicit_use_kq_norm: Option<bool>| {
+        let mut g = GgufBuilder::new("llama4", "llama4-maverick-kq-test", 0);
+        g.u32("llama4.block_count", 1);
+        g.u32("llama4.embedding_length", D as u32);
+        g.u32("llama4.context_length", 16);
+        g.u32("llama4.vocab_size", V as u32);
+        g.u32("llama4.feed_forward_length", FF as u32);
+        g.u32("llama4.expert_feed_forward_length", FF as u32);
+        g.u32("llama4.expert_count", experts as u32);
+        g.u32("llama4.expert_used_count", 1);
+        g.u32("llama4.attention.head_count", H as u32);
+        g.u32("llama4.attention.head_count_kv", 1);
+        if let Some(flag) = explicit_use_kq_norm {
+            g.bool("llama4.attention.use_kq_norm", flag);
+        }
+        g.f32("llama4.attention.layer_norm_rms_epsilon", 1e-5);
+        g.add_f32("token_embd.weight", &[V, D], 1, 0.25);
+        g.add_ones("output_norm.weight", &[D]);
+        g.add_ones("blk.0.attn_norm.weight", &[D]);
+        g.add_ones("blk.0.ffn_norm.weight", &[D]);
+        g.add_f32("blk.0.attn_q.weight", &[H * HD, D], 2, 0.2);
+        g.add_f32("blk.0.attn_k.weight", &[HD, D], 3, 0.2);
+        g.add_f32("blk.0.attn_v.weight", &[HD, D], 4, 0.2);
+        g.add_f32("blk.0.attn_output.weight", &[D, H * HD], 5, 0.2);
+        g.add_f32("blk.0.ffn_gate_inp.weight", &[experts, D], 6, 0.05);
+        g.add_f32("blk.0.ffn_gate_exps.weight", &[experts, FF, D], 7, 0.05);
+        g.add_f32("blk.0.ffn_up_exps.weight", &[experts, FF, D], 8, 0.05);
+        g.add_f32("blk.0.ffn_down_exps.weight", &[experts, D, FF], 9, 0.05);
+        g.finish()
+    };
+
+    let has_kq_norm = |bytes: &[u8]| {
+        let (_d, _p, _s, graph) = build_graph_from_gguf(bytes);
+        graph
+            .nodes()
+            .values()
+            .any(|n| n.name.contains("/post_rotary_qk_norm/"))
+    };
+
+    assert!(
+        !has_kq_norm(&build_maverick(128, None)),
+        "Llama 4 Maverick (128 experts) must disable weightless KQ norm by default"
+    );
+    assert!(
+        has_kq_norm(&build_maverick(16, None)),
+        "Llama 4 Scout (16 experts) must enable weightless KQ norm by default"
+    );
+    assert!(
+        has_kq_norm(&build_maverick(128, Some(true))),
+        "Explicit llama4.attention.use_kq_norm=true must override 128-expert Maverick default"
+    );
+}
+
+#[test]
+fn alibi_fused_qkv_rejects_oversized_head_count_before_slope_allocation() {
+    const V: usize = 8;
+    const D: usize = 8;
+    let mut g = GgufBuilder::new("falcon", "falcon-bad-alibi-qkv", 0);
+    g.u32("falcon.block_count", 1);
+    g.u32("falcon.embedding_length", D as u32);
+    g.u32("falcon.context_length", 16);
+    g.u32("falcon.vocab_size", V as u32);
+    g.u32("falcon.feed_forward_length", 16);
+    g.u32("falcon.attention.head_count", 1_000_000);
+    g.u32("falcon.attention.head_count_kv", 1);
+    g.f32("falcon.attention.max_alibi_bias", 8.0);
+    g.f32("falcon.attention.layer_norm_epsilon", 1e-5);
+    g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
+    g.add_ones("output_norm.weight", &[D]);
+    g.add_ones("blk.0.attn_norm.weight", &[D]);
+    g.add_f32("blk.0.attn_qkv.weight", &[24, D], 2, 0.05);
+    g.add_f32("blk.0.attn_output.weight", &[D, D], 3, 0.05);
+    g.add_f32("blk.0.ffn_up.weight", &[16, D], 4, 0.05);
+    g.add_f32("blk.0.ffn_down.weight", &[D, 16], 5, 0.05);
+    let bytes = g.finish();
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("bad_alibi.gguf"), &bytes).unwrap();
+    let policy = Arc::new(Mapping);
+    let source = OpenedWeightSource::open_confined(dir.path(), "bad_alibi.gguf", "bad_alibi.gguf")
+        .unwrap()
+        .admit_and_map(policy, || Ok(()))
+        .unwrap();
+    let group =
+        AdmittedGgufGroup::from_sources(std::slice::from_ref(&source), 1, bytes.len(), || Ok(()))
+            .unwrap();
+    let err = gguf::resolve(
+        &group,
+        BuildOptions {
+            sequence_source: SequenceInputKind::TokenIds,
+            cache_dtype: DataType::Float32,
+            context_limit: None,
+            max_layers: 16,
+            max_tensors: 512,
+            max_nodes: 8192,
+            max_inline_bytes: 262_144,
+        },
+        None,
+    )
+    .err()
+    .expect("oversized fused-QKV ALiBi head_count must fail cleanly");
+    assert!(
+        err.to_string().contains("ALiBi") && err.to_string().contains("attn_qkv.weight"),
+        "expected actionable ALiBi fused-QKV mismatch error, got: {err}"
+    );
+}
+
+#[test]
+fn nemotron_h_accepts_one_sided_square_latent_projection_and_rejects_mismatched_width() {
+    const V: usize = 8;
+    const D: usize = 8;
+    const FF: usize = 8;
+
+    let build_one_sided = |down_out: usize| {
+        let mut g = GgufBuilder::new("nemotron_h_moe", "nemotron-h-one-sided-latent", 0);
+        g.u32("nemotron_h_moe.block_count", 1);
+        g.u32("nemotron_h_moe.embedding_length", D as u32);
+        g.u32("nemotron_h_moe.context_length", 16);
+        g.u32("nemotron_h_moe.vocab_size", V as u32);
+        g.u32("nemotron_h_moe.feed_forward_length", FF as u32);
+        g.u32("nemotron_h_moe.attention.head_count", 2);
+        g.u32("nemotron_h_moe.attention.head_count_kv", 1);
+        g.u32("nemotron_h_moe.expert_used_count", 1);
+        g.u32("nemotron_h_moe.expert_feed_forward_length", FF as u32);
+        g.f32("nemotron_h_moe.attention.layer_norm_rms_epsilon", 1e-5);
+        g.add_f32("token_embd.weight", &[V, D], 1, 0.1);
+        g.add_ones("output_norm.weight", &[D]);
+        g.add_ones("blk.0.attn_norm.weight", &[D]);
+        g.add_f32("blk.0.ffn_gate_inp.weight", &[2, D], 2, 0.05);
+        g.add_f32("blk.0.ffn_latent_down.weight", &[down_out, D], 3, 0.05);
+        g.add_f32("blk.0.ffn_up_exps.weight", &[2, FF, down_out], 4, 0.05);
+        g.add_f32("blk.0.ffn_down_exps.weight", &[2, down_out, FF], 5, 0.05);
+        g.finish()
+    };
+
+    // Valid: square one-sided `ffn_latent_down` ([D, D]) with no `ffn_latent_up` (down_exps returns D).
+    build_and_run_prefill_decode(
+        &build_one_sided(D),
+        "nemotron-h-one-sided-latent",
+        "nemotron_h_moe",
+        V,
+    );
+
+    // Invalid: non-square `ffn_latent_down` ([4, D]) without `ffn_latent_up` leaves down_exps output width 4 != D.
+    let bad = build_one_sided(4);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("bad_latent.gguf"), &bad).unwrap();
+    let policy = Arc::new(Mapping);
+    let source =
+        OpenedWeightSource::open_confined(dir.path(), "bad_latent.gguf", "bad_latent.gguf")
+            .unwrap()
+            .admit_and_map(policy, || Ok(()))
+            .unwrap();
+    let group =
+        AdmittedGgufGroup::from_sources(std::slice::from_ref(&source), 1, bad.len(), || Ok(()))
+            .unwrap();
+    assert!(
+        gguf::resolve(
+            &group,
+            BuildOptions {
+                sequence_source: SequenceInputKind::TokenIds,
+                cache_dtype: DataType::Float32,
+                context_limit: None,
+                max_layers: 16,
+                max_tensors: 512,
+                max_nodes: 8192,
+                max_inline_bytes: 262_144,
+            },
+            None,
+        )
+        .is_err(),
+        "non-square one-sided latent projection without matching latent_up must be rejected"
+    );
+}
+
+#[test]
+fn alibi_rejects_invalid_head_counts_cleanly() {
+    const V: usize = 8;
+    const D: usize = 8;
+    const FF: usize = 8;
+
+    let mut g = GgufBuilder::new("falcon", "bad-alibi-heads", 0);
+    g.u32("falcon.block_count", 1);
+    g.u32("falcon.embedding_length", D as u32);
+    g.u32("falcon.context_length", 16);
+    g.u32("falcon.vocab_size", V as u32);
+    g.u32("falcon.feed_forward_length", FF as u32);
+    g.u32("falcon.attention.head_count", 3); // does not divide Q width 8
+    g.u32("falcon.attention.head_count_kv", 1);
+    g.f32("falcon.attention.max_alibi_bias", 8.0);
+    g.f32("falcon.attention.layer_norm_epsilon", 1e-5);
+    g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
+    g.add_ones("output_norm.weight", &[D]);
+    g.add_ones("blk.0.attn_norm.weight", &[D]);
+    g.add_f32("blk.0.attn_q.weight", &[D, D], 2, 0.05);
+    g.add_f32("blk.0.attn_k.weight", &[D, D], 3, 0.05);
+    g.add_f32("blk.0.attn_v.weight", &[D, D], 4, 0.05);
+    g.add_f32("blk.0.attn_output.weight", &[D, D], 5, 0.05);
+    g.add_f32("blk.0.ffn_up.weight", &[FF, D], 6, 0.05);
+    g.add_f32("blk.0.ffn_down.weight", &[D, FF], 7, 0.05);
+    let bytes = g.finish();
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("bad.gguf"), &bytes).unwrap();
+    let policy = Arc::new(Mapping);
+    let source = OpenedWeightSource::open_confined(dir.path(), "bad.gguf", "bad.gguf")
+        .unwrap()
+        .admit_and_map(policy, || Ok(()))
+        .unwrap();
+    let group =
+        AdmittedGgufGroup::from_sources(std::slice::from_ref(&source), 1, bytes.len(), || Ok(()))
+            .unwrap();
+    let opts = BuildOptions {
+        sequence_source: SequenceInputKind::TokenIds,
+        cache_dtype: DataType::Float32,
+        context_limit: None,
+        max_layers: 4,
+        max_tensors: 128,
+        max_nodes: 4096,
+        max_inline_bytes: 1024 * 1024,
+    };
+    let err = gguf::resolve(&group, opts, None)
+        .err()
+        .expect("incompatible ALiBi head_count must fail cleanly instead of panicking");
+    assert!(
+        err.to_string().contains("ALiBi head_count"),
+        "expected actionable ALiBi head_count error, got: {err}"
+    );
 }
