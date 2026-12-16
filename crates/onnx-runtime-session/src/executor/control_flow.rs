@@ -642,6 +642,7 @@ impl Executor {
             || self.seq_elem_values.contains_key(&vid)
             || self.shared_buffers.contains_key(&vid)
             || self.pinned.contains(&vid)
+            || self.buffer_logical_lens.contains_key(&vid)
         {
             return Ok(None);
         }
@@ -741,12 +742,15 @@ impl Executor {
             let value_name = || format!("value#{}", vid.0);
             let numel = checked_numel(shape, value_name)?;
             let n = checked_storage_bytes(dtype, numel, value_name, shape)?;
+            let logical_len = self
+                .buffer_logical_lens
+                .get(&view.source)
+                .copied()
+                .unwrap_or_else(|| buf.len());
             // SAFETY: `buf` is a live device buffer owned by this executor's EP
-            // on a host-accessible device, so its `len()` bytes are readable
-            // from `as_ptr()` (ep-api safety invariant #1), and `u8` has no
-            // invalid bit patterns. The gather only reads, and the destination
-            // is a freshly allocated tensor that cannot alias it.
-            let src = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, buf.len()) };
+            // on a host-accessible device, and `logical_len <= buf.len()` covers
+            // only its initialized logical extent.
+            let src = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, logical_len) };
             let tensor = crate::tensor::HostTensorAllocator::new(self.output_host_allocator())?
                 .fill(dtype, shape.to_vec(), |dst| {
                     gather_view_into(
@@ -827,17 +831,21 @@ impl Executor {
                 )));
             }
             if buf.device().is_host_accessible() {
+                let logical_len = self
+                    .buffer_logical_lens
+                    .get(&view.source)
+                    .copied()
+                    .unwrap_or_else(|| buf.len());
                 // The source is already host memory, so staging a full copy of
                 // it just to read it doubles the traffic of every view graph
                 // output -- and the staging buffer is `vec![0u8; ..]`, so the
                 // kernel zeroes pages that are overwritten immediately.
                 //
                 // SAFETY: `buf` is a live device buffer owned by this executor's
-                // EP on a host-accessible device, so its `len()` bytes are
-                // readable from `as_ptr()` (ep-api safety invariant #1), and
-                // `u8` has no invalid bit patterns. `gather_view` only reads.
+                // EP on a host-accessible device, and `logical_len <= buf.len()`
+                // covers only its initialized logical extent.
                 let src =
-                    unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, buf.len()) };
+                    unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, logical_len) };
                 return Ok(gather_view(
                     src,
                     &view.shape,
@@ -846,7 +854,12 @@ impl Executor {
                     esize,
                 ));
             }
-            let mut host = vec![0u8; buf.len()];
+            let logical_len = self
+                .buffer_logical_lens
+                .get(&view.source)
+                .copied()
+                .unwrap_or_else(|| buf.len());
+            let mut host = vec![0u8; logical_len];
             self.ep.copy_to_host(buf, &mut host)?;
             Ok(gather_view(
                 &host,
@@ -2280,10 +2293,11 @@ mod initializer_capture_tests {
         let (parent, _, payload) = parent();
         let (grandchild, bank) = body();
         let mut middle = Graph::new();
-        middle.set_subgraph(NodeId(0), "body", grandchild);
+        let owner = middle.insert_node(Node::new(NodeId(0), "Loop", vec![], vec![]));
+        middle.set_subgraph(owner, "body", grandchild);
         close(&mut middle, &parent, &WeightStore::new()).unwrap();
         assert!(middle.required_outer_names().is_empty());
-        let mut grandchild = middle.subgraphs()[&(NodeId(0), "body".into())].clone();
+        let mut grandchild = middle.subgraphs()[&(owner, "body".into())].clone();
         close(&mut grandchild, &middle, &WeightStore::new()).unwrap();
         let WeightRef::Inline(owner) = &grandchild.initializers()[&bank] else {
             panic!("inline owner")

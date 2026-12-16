@@ -1945,7 +1945,6 @@ graph {
         let mut workflow = lifecycle_workflow();
         workflow.publication_mode =
             onnx_genai_metadata::WorkflowPublicationMode::ProvisionalRevisions;
-        workflow.publication_mode_authored = true;
         workflow.outputs.insert(
             "answer".to_string(),
             onnx_genai_metadata::WorkflowOutput {
@@ -1955,7 +1954,6 @@ graph {
                 family: onnx_genai_metadata::WorkflowOutputFamily::Revisions {
                     version: TYPED_REVISION_PROTOCOL_VERSION.to_string(),
                 },
-                family_authored: true,
                 value_range: None,
                 stage: onnx_genai_metadata::OutputStage::PreAdapter,
                 media: None,
@@ -2379,7 +2377,6 @@ graph {
                 family: onnx_genai_metadata::WorkflowOutputFamily::Revisions {
                     version: TYPED_REVISION_PROTOCOL_VERSION.to_string(),
                 },
-                family_authored: true,
                 value_range: None,
                 stage: onnx_genai_metadata::OutputStage::PreAdapter,
                 media: None,
@@ -2418,6 +2415,7 @@ graph {
                 component: "prefix".to_string(),
                 inputs: BTreeMap::from([("value".to_string(), "seed".to_string())]),
                 outputs: BTreeMap::from([("value".to_string(), "prefix.value".to_string())]),
+                state_groups: Default::default(),
             },
         );
         let onnx_genai_metadata::WorkflowStep::Loop { setup, .. } =
@@ -3090,6 +3088,7 @@ ports:
                 ("owner_rows".to_string(), 2),
             ]),
             &std::collections::HashSet::new(),
+            None,
         );
 
         assert_eq!(shapes.get("packed"), Some(&vec![2]));

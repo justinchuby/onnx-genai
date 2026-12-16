@@ -20,6 +20,7 @@ use onnx_runtime_ep_api::Result;
 pub(super) const QK_K: usize = 256;
 pub(super) const ACTIVATION_BYTES: usize = 4 + QK_K + 32;
 const Q4_K_BYTES: usize = 144;
+const Q5_K_BYTES: usize = 176;
 const Q6_K_BYTES: usize = 210;
 /// Output rows sharing each activation load in the tiled dot.
 pub(super) const TILE: usize = 4;
@@ -52,6 +53,7 @@ const ROWS8_MINS: usize = 128;
 const ROWS8_QUANTS: usize = 192;
 
 pub(super) type Rows8Dot = fn(&[u8], &[u8]) -> [f32; ROWS8];
+pub(super) type Rows16Dot = fn(&[u8], &[u8], &[u8]) -> ([f32; ROWS8], [f32; ROWS8]);
 pub(super) type Rows16Gemm4Dot =
     fn(&[u8], &[u8], [&[u8]; GEMM_ROWS]) -> [[f32; 2 * ROWS8]; GEMM_ROWS];
 pub(super) type Rows16Gemm8Dot =
@@ -92,10 +94,9 @@ pub(super) fn repack_q4_k_rows8(
         return Ok(());
     }
     let stride = blocks * Q4_K_BYTES;
-    for (group_index, group) in target
-        .chunks_exact_mut(blocks * Q4_K_ROWS8_BYTES)
-        .enumerate()
-    {
+    let num_groups = n / ROWS8;
+    let group_stride = blocks * Q4_K_ROWS8_BYTES;
+    let repack_group = |group_index: usize, group: &mut [u8]| {
         for (block, out) in group.chunks_exact_mut(Q4_K_ROWS8_BYTES).enumerate() {
             for lane in 0..ROWS8 {
                 let row = group_index * ROWS8 + lane;
@@ -114,6 +115,33 @@ pub(super) fn repack_q4_k_rows8(
                     }
                 }
             }
+        }
+    };
+    if num_groups >= 16
+        && crate::kernels::decoded_projection::active_projection_pool_width() > 1
+        && !crate::kernels::decoded_projection::in_explicit_rayon_pool()
+    {
+        #[derive(Clone, Copy)]
+        struct SendMutU8(*mut u8);
+        // SAFETY: each group writes strictly disjoint `[g * group_stride..(g + 1) * group_stride]`.
+        unsafe impl Send for SendMutU8 {}
+        unsafe impl Sync for SendMutU8 {}
+
+        let dst_base = SendMutU8(target.as_mut_ptr());
+        let grain = (num_groups / 32).max(1);
+        crate::task_runtime::for_each_range(num_groups, grain, |start, end| {
+            let p = dst_base;
+            for g in start..end {
+                // SAFETY: `g < num_groups` and ranges are disjoint across tasks.
+                let group = unsafe {
+                    std::slice::from_raw_parts_mut(p.0.add(g * group_stride), group_stride)
+                };
+                repack_group(g, group);
+            }
+        });
+    } else {
+        for (group_index, group) in target.chunks_exact_mut(group_stride).enumerate() {
+            repack_group(group_index, group);
         }
     }
     Ok(())
@@ -187,6 +215,14 @@ pub(super) fn rows8_dot() -> Rows8Dot {
     q4_k_rows8_scalar
 }
 
+pub(super) fn rows16_dot() -> Option<Rows16Dot> {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512_vnni() {
+        return Some(q4_k_rows16_avx512_dispatch);
+    }
+    None
+}
+
 /// Scalar reference for the prefill tile: each activation row independently
 /// through [`q4_k_rows8_scalar`].
 pub(super) fn q4_k_rows8_gemm_scalar(
@@ -244,6 +280,7 @@ pub(super) fn rows16_gemm8_dot() -> Option<Rows16Gemm8Dot> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum KFormat {
     Q4K,
+    Q5K,
     Q6K,
 }
 
@@ -252,9 +289,10 @@ impl KFormat {
         use onnx_runtime_ir::dequantize_packed::Format;
         match format {
             BlockFormat::Onnx(Format::Q4K) => Ok(Self::Q4K),
+            BlockFormat::Q5K | BlockFormat::Onnx(Format::Q5K) => Ok(Self::Q5K),
             BlockFormat::Q6K | BlockFormat::Onnx(Format::Q6K) => Ok(Self::Q6K),
             _ => Err(error(format!(
-                "activation_arithmetic='q8_k' does not implement weight format {format:?}; use gguf:q4_k or gguf:q6_k weights, or select activation_arithmetic='float32' with block_layout_version=1"
+                "activation_arithmetic='q8_k' does not implement weight format {format:?}; use gguf:q4_k, gguf:q5_k, or gguf:q6_k weights, or select activation_arithmetic='float32' with block_layout_version=1"
             ))),
         }
     }
@@ -262,6 +300,7 @@ impl KFormat {
     fn bytes(self) -> usize {
         match self {
             Self::Q4K => Q4_K_BYTES,
+            Self::Q5K => Q5_K_BYTES,
             Self::Q6K => Q6_K_BYTES,
         }
     }
@@ -272,12 +311,14 @@ impl KFormat {
             if has_avx512_vnni() {
                 return match self {
                     Self::Q4K => q4_k_row_avx512_dispatch,
+                    Self::Q5K => q5_k_row_scalar,
                     Self::Q6K => q6_k_row_avx512_dispatch,
                 };
             }
             if std::arch::is_x86_feature_detected!("avx2") {
                 return match self {
                     Self::Q4K => q4_k_row_avx2_dispatch,
+                    Self::Q5K => q5_k_row_scalar,
                     Self::Q6K => q6_k_row_avx2_dispatch,
                 };
             }
@@ -288,6 +329,7 @@ impl KFormat {
     pub(super) fn scalar_row_dot(self) -> fn(&[u8], &[u8]) -> f32 {
         match self {
             Self::Q4K => q4_k_row_scalar,
+            Self::Q5K => q5_k_row_scalar,
             Self::Q6K => q6_k_row_scalar,
         }
     }
@@ -298,12 +340,14 @@ impl KFormat {
             if has_avx512_vnni() {
                 return match self {
                     Self::Q4K => q4_k_tile_avx512_dispatch,
+                    Self::Q5K => self.scalar_tile_dot(),
                     Self::Q6K => q6_k_tile_avx512_dispatch,
                 };
             }
             if std::arch::is_x86_feature_detected!("avx2") {
                 return match self {
                     Self::Q4K => q4_k_tile_avx2_dispatch,
+                    Self::Q5K => self.scalar_tile_dot(),
                     Self::Q6K => q6_k_tile_avx2_dispatch,
                 };
             }
@@ -315,10 +359,11 @@ impl KFormat {
         #[cfg(target_arch = "x86_64")]
         {
             if has_avx512_vnni() {
-                return Some(match self {
-                    Self::Q4K => q4_k_tile_gemm4_avx512_dispatch,
-                    Self::Q6K => q6_k_tile_gemm4_avx512_dispatch,
-                });
+                return match self {
+                    Self::Q4K => Some(q4_k_tile_gemm4_avx512_dispatch),
+                    Self::Q5K => None,
+                    Self::Q6K => Some(q6_k_tile_gemm4_avx512_dispatch),
+                };
             }
             if std::arch::is_x86_feature_detected!("avx2") && matches!(self, Self::Q6K) {
                 return Some(q6_k_tile_gemm4_avx2_dispatch);
@@ -330,10 +375,11 @@ impl KFormat {
     pub(super) fn tile_gemm8_dot(self) -> Option<TileGemm8Dot> {
         #[cfg(target_arch = "x86_64")]
         if has_avx512_vnni() {
-            return Some(match self {
-                Self::Q4K => q4_k_tile_gemm8_avx512_dispatch,
-                Self::Q6K => q6_k_tile_gemm8_avx512_dispatch,
-            });
+            return match self {
+                Self::Q4K => Some(q4_k_tile_gemm8_avx512_dispatch),
+                Self::Q5K => None,
+                Self::Q6K => Some(q6_k_tile_gemm8_avx512_dispatch),
+            };
         }
         None
     }
@@ -341,10 +387,11 @@ impl KFormat {
     pub(super) fn tile_gemm16_dot(self) -> Option<TileGemm16Dot> {
         #[cfg(target_arch = "x86_64")]
         if has_avx512_vnni() {
-            return Some(match self {
-                Self::Q4K => q4_k_tile_gemm16_avx512_dispatch,
-                Self::Q6K => q6_k_tile_gemm16_avx512_dispatch,
-            });
+            return match self {
+                Self::Q4K => Some(q4_k_tile_gemm16_avx512_dispatch),
+                Self::Q5K => None,
+                Self::Q6K => Some(q6_k_tile_gemm16_avx512_dispatch),
+            };
         }
         None
     }
@@ -353,6 +400,9 @@ impl KFormat {
         match self {
             Self::Q4K => {
                 |weights, activations| weights.map(|weights| q4_k_row_scalar(weights, activations))
+            }
+            Self::Q5K => {
+                |weights, activations| weights.map(|weights| q5_k_row_scalar(weights, activations))
             }
             Self::Q6K => {
                 |weights, activations| weights.map(|weights| q6_k_row_scalar(weights, activations))
@@ -550,6 +600,37 @@ fn q6_k_block_scalar(weight: &[u8], activation: &[u8]) -> i32 {
         .map(|(&sum, &scale)| sum * i32::from(scale as i8))
         .sum();
     scaled - q6_k_offset(weight, activation)
+}
+
+fn q5_k_block_scalar(weight: &[u8], activation: &[u8]) -> (i32, i32) {
+    let (scales, mins) = q4_k_scales(weight);
+    let high_bits = &weight[16..48];
+    let quants = &weight[48..176];
+    let codes = &activation[4..4 + QK_K];
+    let mut scaled = 0i32;
+    for sub in 0..8 {
+        let q_slice = &quants[sub / 2 * 32..][..32];
+        let shift = 4 * (sub % 2);
+        let dot: i32 = (0..32)
+            .map(|lane| {
+                let low = (q_slice[lane] >> shift) & 15;
+                let high = ((high_bits[lane] >> sub) & 1) << 4;
+                i32::from(low | high) * i32::from(codes[32 * sub + lane] as i8)
+            })
+            .sum();
+        scaled += i32::from(scales[sub]) * dot;
+    }
+    (scaled, q4_k_minimum_sum(activation, &mins))
+}
+
+pub(super) fn q5_k_row_scalar(weights: &[u8], activations: &[u8]) -> f32 {
+    weights
+        .chunks_exact(Q5_K_BYTES)
+        .zip(activations.chunks_exact(ACTIVATION_BYTES))
+        .fold(0., |sum, (weight, activation)| {
+            let (scaled, minimum) = q5_k_block_scalar(weight, activation);
+            sum + q4_k_combine(weight, activation, scaled, minimum)
+        })
 }
 
 pub(super) fn q4_k_row_scalar(weights: &[u8], activations: &[u8]) -> f32 {
@@ -1317,6 +1398,113 @@ mod avx512_vnni {
         out
     }
 
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+    pub(super) unsafe fn q4_k_rows16(
+        g0: &[u8],
+        g1: &[u8],
+        activations: &[u8],
+    ) -> ([f32; ROWS8], [f32; ROWS8]) {
+        let nibbles = _mm256_set1_epi8(0x0f);
+        let ones = _mm256_set1_epi16(1);
+        let zero = _mm512_setzero_si512();
+        let idx: [__m512i; 8] = std::array::from_fn(|t| {
+            let t = t as i32;
+            _mm512_setr_epi32(
+                t,
+                t,
+                t,
+                t,
+                t,
+                t,
+                t,
+                t,
+                t + 8,
+                t + 8,
+                t + 8,
+                t + 8,
+                t + 8,
+                t + 8,
+                t + 8,
+                t + 8,
+            )
+        });
+        let mut sums0 = _mm256_setzero_ps();
+        let mut sums1 = _mm256_setzero_ps();
+        for ((b0, b1), activation) in g0
+            .chunks_exact(Q4_K_ROWS8_BYTES)
+            .zip(g1.chunks_exact(Q4_K_ROWS8_BYTES))
+            .zip(activations.chunks_exact(ACTIVATION_BYTES))
+        {
+            let mut scaled0 = zero;
+            let mut scaled1 = zero;
+            for pair in 0..4 {
+                let mut acc0 = zero;
+                let mut acc1 = zero;
+                let a_raw = unsafe { load512(activation, 4 + 64 * pair) };
+                for (t, &perm) in idx.iter().enumerate() {
+                    let a = _mm512_permutexvar_epi32(perm, a_raw);
+                    let off = ROWS8_QUANTS + (pair * 8 + t) * 32;
+                    let p0 = unsafe { load256(b0, off) };
+                    let q0 = _mm512_inserti64x4::<1>(
+                        _mm512_castsi256_si512(_mm256_and_si256(p0, nibbles)),
+                        _mm256_and_si256(_mm256_srli_epi16::<4>(p0), nibbles),
+                    );
+                    acc0 = _mm512_dpbusd_epi32(acc0, q0, a);
+                    let p1 = unsafe { load256(b1, off) };
+                    let q1 = _mm512_inserti64x4::<1>(
+                        _mm512_castsi256_si512(_mm256_and_si256(p1, nibbles)),
+                        _mm256_and_si256(_mm256_srli_epi16::<4>(p1), nibbles),
+                    );
+                    acc1 = _mm512_dpbusd_epi32(acc1, q1, a);
+                }
+                let s0 = _mm512_cvtepu8_epi32(unsafe {
+                    _mm_loadu_si128(b0.as_ptr().add(ROWS8_SCALES + 16 * pair).cast())
+                });
+                let s1 = _mm512_cvtepu8_epi32(unsafe {
+                    _mm_loadu_si128(b1.as_ptr().add(ROWS8_SCALES + 16 * pair).cast())
+                });
+                scaled0 = _mm512_add_epi32(scaled0, _mm512_mullo_epi32(acc0, s0));
+                scaled1 = _mm512_add_epi32(scaled1, _mm512_mullo_epi32(acc1, s1));
+            }
+            let sc0 = unsafe { fold512_to_256(scaled0) };
+            let sc1 = unsafe { fold512_to_256(scaled1) };
+            let min0 = unsafe {
+                let mp = load_rows8_mins_pairs(b0);
+                rows8_minimum_vnni(&mp, activation, ones)
+            };
+            let min1 = unsafe {
+                let mp = load_rows8_mins_pairs(b1);
+                rows8_minimum_vnni(&mp, activation, ones)
+            };
+            let d_act = _mm256_set1_ps(activation_scale(activation));
+            let d0 = unsafe { _mm256_loadu_ps(b0.as_ptr().cast()) };
+            let dmin0 = unsafe { _mm256_loadu_ps(b0.as_ptr().add(32).cast()) };
+            let d1 = unsafe { _mm256_loadu_ps(b1.as_ptr().cast()) };
+            let dmin1 = unsafe { _mm256_loadu_ps(b1.as_ptr().add(32).cast()) };
+            sums0 = _mm256_add_ps(
+                sums0,
+                _mm256_sub_ps(
+                    _mm256_mul_ps(_mm256_mul_ps(d_act, d0), _mm256_cvtepi32_ps(sc0)),
+                    _mm256_mul_ps(_mm256_mul_ps(d_act, dmin0), _mm256_cvtepi32_ps(min0)),
+                ),
+            );
+            sums1 = _mm256_add_ps(
+                sums1,
+                _mm256_sub_ps(
+                    _mm256_mul_ps(_mm256_mul_ps(d_act, d1), _mm256_cvtepi32_ps(sc1)),
+                    _mm256_mul_ps(_mm256_mul_ps(d_act, dmin1), _mm256_cvtepi32_ps(min1)),
+                ),
+            );
+        }
+        let mut out0 = [0f32; ROWS8];
+        let mut out1 = [0f32; ROWS8];
+        unsafe {
+            _mm256_storeu_ps(out0.as_mut_ptr(), sums0);
+            _mm256_storeu_ps(out1.as_mut_ptr(), sums1);
+        }
+        (out0, out1)
+    }
+
     #[inline]
     #[target_feature(enable = "avx512f,avx512vl,avx2")]
     unsafe fn hsum4_512_to_128(a0: __m512i, a1: __m512i, a2: __m512i, a3: __m512i) -> __m128i {
@@ -1968,6 +2156,17 @@ fn q4_k_tile_avx512_dispatch(weights: [&[u8]; TILE], activations: &[u8]) -> [f32
 }
 
 #[cfg(target_arch = "x86_64")]
+#[cfg(target_arch = "x86_64")]
+fn q4_k_rows16_avx512_dispatch(
+    g0: &[u8],
+    g1: &[u8],
+    activations: &[u8],
+) -> ([f32; ROWS8], [f32; ROWS8]) {
+    // SAFETY: `rows16_dot` verified AVX-512F/BW/VL/VNNI.
+    unsafe { avx512_vnni::q4_k_rows16(g0, g1, activations) }
+}
+
+#[cfg(target_arch = "x86_64")]
 fn q4_k_rows8_avx512_dispatch(group: &[u8], activations: &[u8]) -> [f32; ROWS8] {
     // SAFETY: selected only after runtime AVX-512 VNNI detection.
     unsafe { avx512_vnni::q4_k_rows8(group, activations) }
@@ -2222,11 +2421,16 @@ pub(super) fn project_rows8(
     scratch: &mut ProjectionScratch<'_>,
     output: &mut [f32],
 ) -> Result<()> {
-    if KFormat::from_format(format)? != KFormat::Q4K || q4_k_rows8_bytes(k, n) != Some(rows8.len())
-    {
+    let k_fmt = KFormat::from_format(format)?;
+    let expected_bytes = match k_fmt {
+        KFormat::Q4K => q4_k_rows8_bytes(k, n),
+        KFormat::Q5K => super::q5_k_rows8::q5_k_rows8_bytes(k, n),
+        KFormat::Q6K => super::q6_k_rows8::q6_k_rows8_bytes(k, n),
+    };
+    if expected_bytes != Some(rows8.len()) {
         return Err(error(format!(
-            "q8_k rows8 projection requires a gguf:q4_k weight and its {}-byte repack for K={k}, N={n}, got format {format:?} and {} bytes; repack with repack_q4_k_rows8 or use the original layout",
-            q4_k_rows8_bytes(k, n).unwrap_or(0),
+            "q8_k rows8 projection requires a gguf:q4_k, gguf:q5_k, or gguf:q6_k weight and its {}-byte repack for K={k}, N={n}, got format {format:?} and {} bytes; repack with rows8 or use the original layout",
+            expected_bytes.unwrap_or(0),
             rows8.len()
         )));
     }
@@ -2366,7 +2570,7 @@ mod tests {
                 block[at..at + 2].copy_from_slice(&half::f16::from_f32(value).to_le_bytes())
             };
             match format {
-                KFormat::Q4K => {
+                KFormat::Q4K | KFormat::Q5K => {
                     put(0, 0.003 + 0.01 * rng.unit().abs());
                     put(2, 0.002 + 0.01 * rng.unit().abs());
                 }
@@ -2379,6 +2583,7 @@ mod tests {
     fn decoded(format: KFormat, weights: &[u8]) -> Vec<f32> {
         let block_format = match format {
             KFormat::Q4K => BlockFormat::Onnx(Format::Q4K),
+            KFormat::Q5K => BlockFormat::Q5K,
             KFormat::Q6K => BlockFormat::Q6K,
         };
         let decode = block_format.scalar_decoder();
@@ -2464,7 +2669,7 @@ mod tests {
     fn oracle(format: KFormat, weight: &[u8], q: &[u8], params: &[i32], activation: &[u8]) -> f32 {
         let codes = |i: usize| i64::from(activation[4 + i] as i8);
         match format {
-            KFormat::Q4K => {
+            KFormat::Q4K | KFormat::Q5K => {
                 let (scales, mins) = (&params[..8], &params[8..]);
                 let scaled: i64 = (0..QK_K)
                     .map(|i| i64::from(scales[i / 32]) * i64::from(q[i]) * codes(i))
@@ -2602,7 +2807,7 @@ mod tests {
 
     #[test]
     fn integer_dots_match_decoded_reference_and_avx2_is_bit_identical() {
-        for format in [KFormat::Q4K, KFormat::Q6K] {
+        for format in [KFormat::Q4K, KFormat::Q5K, KFormat::Q6K] {
             for (seed, blocks) in [(1, 1), (2, 3), (3, 8)] {
                 let weights = weight_blocks(format, blocks, seed);
                 let mut rng = Lcg(seed + 100);
@@ -2675,9 +2880,10 @@ mod tests {
         use super::super::{ActivationArithmetic, PackedProjectionPlan};
         let (rows, k, n) = (3usize, 300usize, 11usize);
         let blocks = k.div_ceil(QK_K);
-        for format in [KFormat::Q4K, KFormat::Q6K] {
+        for format in [KFormat::Q4K, KFormat::Q5K, KFormat::Q6K] {
             let block_format = match format {
                 KFormat::Q4K => BlockFormat::Onnx(Format::Q4K),
+                KFormat::Q5K => BlockFormat::Q5K,
                 KFormat::Q6K => BlockFormat::Q6K,
             };
             let packed = weight_blocks(format, n * blocks, 7);

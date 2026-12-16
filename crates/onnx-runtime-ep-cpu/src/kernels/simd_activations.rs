@@ -196,6 +196,7 @@ pub(crate) const NARROW_CHUNK: usize = 8192;
 /// depends on — and we would be holding `&mut` and `&` over the same bytes.
 /// Callers declare those extra ranges here and the direct-write arm is skipped
 /// when any of them overlaps the output.
+#[cfg(test)]
 macro_rules! write_mapped_reading {
     ($op:expr, $out:expr, $x:expr, $also_read:expr, $f:expr $(,)?) => {{
         match ($op, &mut *$out) {
@@ -208,7 +209,6 @@ macro_rules! write_mapped_reading {
         }
     }};
 }
-pub(crate) use write_mapped_reading;
 
 // Overlapping inputs cannot remain function arguments while their backing is
 // written through a raw output pointer: Miri strongly protects those shared
@@ -227,6 +227,317 @@ pub(crate) fn finish_mapped(op: &str, out: &mut TensorMut, prepared: PreparedMap
     }
 }
 
+/// [`write_mapped`] for row-broadcast closures (e.g. `BiasGelu`/`FastGelu`)
+/// whose input consists of independent rows of `width` elements.
+///
+/// Chunks by whole rows into an L1-resident staging buffer (preserving the
+/// `SIMD_MIN_LEN` tail absorption so bit-identity with single-pass execution is
+/// maintained) and copies via raw pointers into `out`, staying sound on
+/// uninitialized `HostAllocator` outputs without whole-tensor allocations.
+macro_rules! write_mapped_rows {
+    ($op:expr, $out:expr, $x:expr, $width:expr, $also_read:expr, $f:expr $(,)?) => {{
+        match ($op, &mut *$out) {
+            (op, out) => $crate::kernels::simd_activations::prepare_mapped_rows(
+                op, out, $x, $width, $also_read, $f,
+            )
+            .and_then(|prepared| {
+                $crate::kernels::simd_activations::finish_mapped(op, out, prepared)
+            }),
+        }
+    }};
+}
+pub(crate) use write_mapped_rows;
+
+/// Zero-allocation partition of `0..total_len` into nominal `chunk`-sized task
+/// ranges, absorbing any trailing remainder shorter than [`SIMD_MIN_LEN`] into
+/// the preceding task so no worker falls back to scalar arithmetic when the
+/// full tensor is above the vector threshold.
+#[cfg(not(miri))]
+struct StagedRanges {
+    total_len: usize,
+    chunk: usize,
+    count: usize,
+}
+
+#[cfg(not(miri))]
+impl StagedRanges {
+    fn new(total_len: usize, chunk: usize) -> Self {
+        debug_assert!(chunk > 0 && chunk < total_len);
+        let mut count = total_len.div_ceil(chunk);
+        if count >= 2 && total_len - (count - 1) * chunk < SIMD_MIN_LEN {
+            count -= 1;
+        }
+        Self {
+            total_len,
+            chunk,
+            count,
+        }
+    }
+
+    #[inline]
+    fn range(&self, index: usize) -> (usize, usize) {
+        let start = index * self.chunk;
+        let end = if index + 1 == self.count {
+            self.total_len
+        } else {
+            start + self.chunk
+        };
+        (start, end - start)
+    }
+}
+
+/// Dispatches staged uninitialized writes using the same host-pool (`HOST_MIN_LEN`)
+/// and native `task_runtime` (`PAR_MIN_LEN`) split policy as [`run_chunked`],
+/// absorbing undersized tails via [`StagedRanges`] without heap allocation.
+///
+/// `#[inline(never)]` keeps this cold dispatch machinery out of hot inner loops.
+#[cfg(not(miri))]
+#[inline(never)]
+fn dispatch_staged_uninit<F>(
+    x: &[f32],
+    out_uninit: &mut [std::mem::MaybeUninit<f32>],
+    row_width: Option<usize>,
+    run_range: F,
+) where
+    F: Fn(&[f32], &mut [std::mem::MaybeUninit<f32>]) + Sync,
+{
+    let n = x.len();
+    if n < HOST_MIN_LEN
+        || force_serial()
+        || onnx_runtime_ep_api::host_parallel::in_host_task()
+        || crate::task_runtime::pool::in_task()
+    {
+        serial_scope(|| run_range(x, out_uninit));
+        return;
+    }
+
+    struct UninitRangeTable {
+        src: *const f32,
+        dst: *mut std::mem::MaybeUninit<f32>,
+        ranges: StagedRanges,
+    }
+    // SAFETY: `ranges` partitions `0..n` into strictly disjoint half-open
+    // intervals; each index runs at most once on one worker.
+    unsafe impl Sync for UninitRangeTable {}
+
+    impl UninitRangeTable {
+        unsafe fn run<F>(&self, index: usize, run_range: &F)
+        where
+            F: Fn(&[f32], &mut [std::mem::MaybeUninit<f32>]),
+        {
+            let (start, len) = self.ranges.range(index);
+            // SAFETY: `(start, len)` is in-bounds and disjoint across indices.
+            let (src, dst) = unsafe {
+                (
+                    core::slice::from_raw_parts(self.src.add(start), len),
+                    core::slice::from_raw_parts_mut(self.dst.add(start), len),
+                )
+            };
+            serial_scope(|| run_range(src, dst));
+        }
+    }
+
+    if let Some(host) = onnx_runtime_ep_api::host_parallel::current() {
+        if host.prefer_host() {
+            let split = match row_width {
+                Some(width) => host_chunk_len_rows(n, width),
+                None => host_chunk_len(n),
+            };
+            if let Some((chunk, _)) = split {
+                let ranges = StagedRanges::new(n, chunk);
+                if ranges.count >= 2 {
+                    let count = ranges.count;
+                    let table = UninitRangeTable {
+                        src: x.as_ptr(),
+                        dst: out_uninit.as_mut_ptr(),
+                        ranges,
+                    };
+                    let table = &table;
+                    host.run(count, &|index| {
+                        // SAFETY: `HostParallel::run` invokes each index in `0..count` once.
+                        unsafe { table.run(index, &run_range) };
+                    });
+                    return;
+                }
+            }
+        }
+        serial_scope(|| run_range(x, out_uninit));
+        return;
+    }
+
+    if n >= PAR_MIN_LEN && rayon::current_thread_index().is_none() {
+        let threads = crate::task_runtime::planning_width();
+        let chunk = match row_width {
+            Some(width) => par_chunk_len_rows(n, width, threads),
+            None => par_chunk_len(n, threads),
+        };
+        if let Some(chunk) = chunk {
+            let ranges = StagedRanges::new(n, chunk);
+            if ranges.count >= 2 {
+                let count = ranges.count;
+                let table = UninitRangeTable {
+                    src: x.as_ptr(),
+                    dst: out_uninit.as_mut_ptr(),
+                    ranges,
+                };
+                let table = &table;
+                crate::task_runtime::for_each_range(count, 1, |start_idx, end_idx| {
+                    for index in start_idx..end_idx {
+                        // SAFETY: `for_each_range` partitions `0..count` into disjoint ranges.
+                        unsafe { table.run(index, &run_range) };
+                    }
+                });
+                return;
+            }
+        }
+    }
+
+    serial_scope(|| run_range(x, out_uninit));
+}
+
+/// L1-staged elementwise f32 writer into potentially uninitialized `out_uninit`.
+///
+/// Chunks into `8192`-element L1 buffers (absorbing any trailing `< SIMD_MIN_LEN`
+/// elements so vector/scalar dispatch stays bit-identical to a single pass),
+/// preserves the host-pool (`HOST_MIN_LEN`) and Rayon (`PAR_MIN_LEN`) split
+/// policies with tail-merged task boundaries on non-Miri builds, and copies
+/// each chunk via `copy_nonoverlapping` so `&mut [f32]` is never formed over
+/// uninitialized `HostAllocator` output storage.
+pub(crate) fn write_f32_staged_uninit<F>(
+    x: &[f32],
+    out_uninit: &mut [std::mem::MaybeUninit<f32>],
+    f: F,
+) where
+    F: Fn(&[f32], &mut [f32]) + Sync,
+{
+    assert_eq!(x.len(), out_uninit.len());
+    let n = x.len();
+    if n == 0 {
+        return;
+    }
+    const STAGE_CHUNK: usize = 8192;
+    let run_staged = |src: &[f32], dst: &mut [std::mem::MaybeUninit<f32>]| {
+        let len = src.len();
+        let mut stage = [0.0f32; STAGE_CHUNK + SIMD_MIN_LEN];
+        let mut start = 0usize;
+        while start < len {
+            let mut end = (start + STAGE_CHUNK).min(len);
+            if len - end < SIMD_MIN_LEN {
+                end = len;
+            }
+            let chunk_len = end - start;
+            let buf = &mut stage[..chunk_len];
+            f(&src[start..end], buf);
+            // SAFETY: `dst[start..end]` is disjoint from `buf` and covers
+            // `chunk_len` aligned writable `f32` slots.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    buf.as_ptr(),
+                    dst[start..end].as_mut_ptr().cast::<f32>(),
+                    chunk_len,
+                );
+            }
+            start = end;
+        }
+    };
+
+    #[cfg(not(miri))]
+    {
+        dispatch_staged_uninit(x, out_uninit, None, run_staged);
+    }
+    #[cfg(miri)]
+    {
+        serial_scope(|| run_staged(x, out_uninit));
+    }
+}
+
+pub(crate) fn prepare_mapped_rows<F>(
+    op: &str,
+    out: &mut TensorMut,
+    x: &[f32],
+    width: usize,
+    also_read: &[core::ops::Range<usize>],
+    f: F,
+) -> Result<PreparedMapped>
+where
+    F: Fn(&[f32], &mut [f32]) + Sync,
+{
+    crate::dtype::validate_host_output(op, out)?;
+    let n = x.len();
+    let mut reads = Vec::with_capacity(1 + also_read.len());
+    reads.push(slice_byte_range(x));
+    reads.extend_from_slice(also_read);
+    if output_direct_write_eligible(out, n, &reads) {
+        if n == 0 {
+            return Ok(PreparedMapped::Complete);
+        }
+        if width != 0 && n.is_multiple_of(width) {
+            // SAFETY: `output_direct_write_eligible` confirmed a validated,
+            // aligned, contiguous Host Float32 tensor holding `n` elements
+            // disjoint from `x` and `also_read`. Writing through
+            // `&mut [MaybeUninit<f32>]` stays sound on uninitialized outputs.
+            let out_uninit = unsafe {
+                std::slice::from_raw_parts_mut(out.data_ptr_mut::<std::mem::MaybeUninit<f32>>(), n)
+            };
+            const STAGE_TARGET: usize = 8192;
+            let min_rows_for_simd = SIMD_MIN_LEN.div_ceil(width).max(1);
+            let rows_per_stage = (STAGE_TARGET / width).max(min_rows_for_simd);
+            // Only whole rows whose total elements are strictly `< SIMD_MIN_LEN`
+            // can ever be absorbed into a stage; for `width >= SIMD_MIN_LEN`
+            // this is 0 so common widths like 4096 stay entirely on the stack.
+            let max_absorbed_rows = (SIMD_MIN_LEN - 1) / width;
+            let max_stage_elems_cap = rows_per_stage
+                .saturating_add(max_absorbed_rows)
+                .saturating_mul(width);
+            let run_row_range = |src: &[f32], dst: &mut [std::mem::MaybeUninit<f32>]| {
+                let total_rows = src.len() / width;
+                let needed = max_stage_elems_cap.min(src.len());
+                let mut stack_buf = [0.0f32; STAGE_TARGET + SIMD_MIN_LEN];
+                let mut heap_buf = Vec::new();
+                let stage_storage: &mut [f32] = if needed <= stack_buf.len() {
+                    &mut stack_buf[..needed]
+                } else {
+                    heap_buf.resize(needed, 0.0);
+                    &mut heap_buf
+                };
+                let mut row = 0usize;
+                while row < total_rows {
+                    let mut end_row = (row + rows_per_stage).min(total_rows);
+                    if (total_rows - end_row) * width < SIMD_MIN_LEN {
+                        end_row = total_rows;
+                    }
+                    let start = row * width;
+                    let end = end_row * width;
+                    let len = end - start;
+                    let mid = &mut stage_storage[..len];
+                    f(&src[start..end], mid);
+                    // SAFETY: `dst[start..end]` covers `len` aligned writable slots disjoint from `mid`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            mid.as_ptr(),
+                            dst[start..end].as_mut_ptr().cast::<f32>(),
+                            len,
+                        );
+                    }
+                    row = end_row;
+                }
+            };
+            #[cfg(not(miri))]
+            {
+                dispatch_staged_uninit(x, out_uninit, Some(width), run_row_range);
+            }
+            #[cfg(miri)]
+            {
+                serial_scope(|| run_row_range(x, out_uninit));
+            }
+            return Ok(PreparedMapped::Complete);
+        }
+    }
+    let mut y = vec![0.0f32; n];
+    serial_scope(|| f(x, &mut y));
+    Ok(PreparedMapped::Owned(y))
+}
+
 pub(crate) fn prepare_mapped_reading<F>(
     op: &str,
     out: &mut TensorMut,
@@ -235,7 +546,7 @@ pub(crate) fn prepare_mapped_reading<F>(
     f: F,
 ) -> Result<PreparedMapped>
 where
-    F: Fn(&[f32], &mut [f32]),
+    F: Fn(&[f32], &mut [f32]) + Sync,
 {
     crate::dtype::validate_host_output(op, out)?;
     let n = x.len();
@@ -251,13 +562,17 @@ where
         if n == 0 {
             return Ok(PreparedMapped::Complete);
         }
-        // SAFETY: `output_direct_write_eligible` confirmed a validated,
-        // contiguous, host-accessible Float32 tensor holding exactly `n`
-        // elements, and that its bytes are disjoint from every slice the
-        // closure still reads (`x` plus `also_read`).
-        let dst = unsafe { std::slice::from_raw_parts_mut(out.data_ptr_mut::<f32>(), n) };
-        f(x, dst);
-        return Ok(PreparedMapped::Complete);
+        if also_read.is_empty() {
+            // SAFETY: `output_direct_write_eligible` confirmed a validated,
+            // aligned, contiguous Host Float32 tensor holding `n` elements
+            // disjoint from `x`. Staging through L1 and writing via raw
+            // pointers stays sound on uninitialized `HostAllocator` outputs.
+            let dst_uninit = unsafe {
+                std::slice::from_raw_parts_mut(out.data_ptr_mut::<std::mem::MaybeUninit<f32>>(), n)
+            };
+            write_f32_staged_uninit(x, dst_uninit, f);
+            return Ok(PreparedMapped::Complete);
+        }
     }
     // Fuse the kernel and the narrow for a contiguous 16-bit output, the shape
     // every f16/bf16 activation lands in. Chunking keeps each intermediate in
@@ -856,7 +1171,7 @@ where
     run_on_task_runtime(input, output, chunk, &body);
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 #[path = "simd_activations_neon.rs"]
 mod neon_erf;
 
@@ -866,10 +1181,8 @@ mod neon_erf;
 
 /// `MlasTanhConstants`, `onnxruntime/core/mlas/lib/tanh.cpp`.
 ///
-/// Consumed exclusively by the AVX2 module below, so it follows that module's
-/// gating: on a non-`x86_64` target these would be unreferenced constants, and
-/// CI builds with `-D warnings`.
-#[cfg(target_arch = "x86_64")]
+/// Shared by the x86 AVX2 and ARM64 NEON implementations.
+#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri))))]
 mod tanh_c {
     pub(super) const LOWER: f32 = -9.0;
     pub(super) const UPPER: f32 = 9.0;
@@ -889,7 +1202,7 @@ mod tanh_c {
 /// `MlasLogisticConstants`, `onnxruntime/core/mlas/lib/logistic.cpp`.
 ///
 /// Shared by the x86 AVX2 and ARM64 NEON implementations.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri))))]
 mod logistic_c {
     pub(super) const LOWER: f32 = -18.0;
     pub(super) const UPPER: f32 = 18.0;
@@ -920,7 +1233,7 @@ mod logistic_c {
 ///   `|x|` (again with the leading `1` folded into `BIG_P6_MINUS_ONE`), and
 ///   `exp` evaluated by the standard range-reduce/`2^k` scheme whose constants
 ///   follow.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri))))]
 mod erf_c {
     /// `erf` is within half an ulp of `±1` past this, so MLAS clamps `|x|` here
     /// and lets the big-branch polynomial return exactly `1`.
@@ -961,13 +1274,12 @@ mod erf_c {
     pub(super) const EXP_C: f32 = 1.25829120e7;
 }
 
-#[cfg(target_arch = "x86_64")]
 /// Cephes `logf` constants.
 ///
 /// These are the same coefficients Eigen's `plog` carries, which is what ORT's
 /// CPU `Log` ultimately evaluates, so matching them is what buys us parity
-/// rather than merely accuracy.
-#[cfg(target_arch = "x86_64")]
+/// rather than merely accuracy. Shared by the x86 AVX2 and ARM64 NEON kernels.
+#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri))))]
 mod log_c {
     /// `sqrt(0.5)`. The mantissa is folded into `[sqrt(0.5), sqrt(2))` around
     /// this point so the polynomial argument `f = m - 1` stays small and
@@ -1002,7 +1314,7 @@ mod log_c {
 /// MLAS uses a separately refined polynomial plus XNNPACK's two-piece exponent
 /// reconstruction, which extends the representable output range down to
 /// `-103.972` (subnormal results) and up to `88.776` (overflow to `+Inf`).
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri))))]
 mod exp_c {
     /// Below this every result is `0`; `-Inf` clamps here.
     pub(super) const LOWER_RANGE: f32 = -103.9720840454;
@@ -1032,6 +1344,28 @@ mod exp_c {
     pub(super) const MAXIMUM_EXPONENT: i32 = 0x3F80_0000;
 }
 
+/// Constants for 4-part Cody-Waite `pi/2` range reduction and Cephes minimax
+/// `sin`/`cos` polynomials on `[-pi/4, pi/4]` (max error `<= 2 ULP` for all
+/// `|x| <= 8192.0`, including multiples of `pi/2`).
+#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri))))]
+pub(super) mod trig_c {
+    pub(super) const RANGE_LIMIT: f32 = 8192.0;
+    pub(super) const FRAC_2_PI: f32 = std::f32::consts::FRAC_2_PI;
+    // c1, c2, c3 each carry 11 leading significand bits (13 trailing zero bits)
+    // so `k * c_i` is exact for every integer `|k| <= 5216` (`|x| <= 8192`).
+    // c4 holds the remaining 24 bits of pi/2 (total residual < 8.4e-20).
+    pub(super) const PIO2_1: f32 = 1.5703125;
+    pub(super) const PIO2_2: f32 = 0.0004837512969970703;
+    pub(super) const PIO2_3: f32 = 7.549533620476723e-08;
+    pub(super) const PIO2_4: f32 = 2.5633440682570896e-12;
+    pub(super) const S1: f32 = -1.666_665_5e-1;
+    pub(super) const S2: f32 = 8.332_161e-3;
+    pub(super) const S3: f32 = -1.951_529_6e-4;
+    pub(super) const C1: f32 = 4.166_664_6e-2;
+    pub(super) const C2: f32 = -1.388_731_6e-3;
+    pub(super) const C3: f32 = 2.443_315_7e-5;
+}
+
 /// `√(2/π)` and the cubic coefficient of the tanh GELU approximation, rounded
 /// to `f32`. Matches ORT's `contrib_ops/cpu/bert/fast_gelu.cc`.
 const GELU_B: f32 = 0.7978845608028654;
@@ -1040,7 +1374,7 @@ const GELU_C: f32 = 0.044715;
 /// `1/√2`, the inner scale of exact GELU, rounded to `f32`. ORT's
 /// `Gelu(approximate="none")` CPU kernel scales by `M_SQRT1_2` in `float`
 /// before calling `MlasComputeErf`, so this matches its evaluation order.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri))))]
 const FRAC_1_SQRT_2_F32: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
 // ---------------------------------------------------------------------------
@@ -1080,7 +1414,7 @@ macro_rules! dispatch {
         dispatch!(@route false, $input, $output, $scalar, $vector)
     };
     (@route $observe:literal, $input:expr, $output:expr, $scalar:expr, $vector:expr, $neon:path) => {{
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
         {
             let input: &[f32] = $input;
             let output: &mut [f32] = $output;
@@ -1153,7 +1487,7 @@ macro_rules! dispatch {
 }
 /// `y = tanh(x)`.
 pub(crate) fn tanh_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(input, output, tanh_scalar, tanh_avx2);
+    dispatch!(input, output, tanh_scalar, tanh_avx2, neon_erf::tanh);
 }
 
 /// `y = √x`.
@@ -1205,7 +1539,7 @@ pub(crate) fn sigmoid_f32_slice(input: &[f32], output: &mut [f32]) {
 /// `88.7762626647950` overflow to `+Inf`, and arguments below
 /// `-103.9720840454` flush to `+0` through the subnormal range.
 pub(crate) fn exp_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(input, output, f32::exp, exp_avx2);
+    dispatch!(input, output, f32::exp, exp_avx2, neon_erf::exp);
 }
 
 /// `y = erf(x)`, the Gauss error function.
@@ -1253,7 +1587,13 @@ pub(crate) fn erf_gelu_f32_slice(input: &[f32], output: &mut [f32]) {
 /// `y = 0.5·x·(1 + tanh(√(2/π)·(x + 0.044715·x³)))`, the tanh GELU
 /// approximation used by `FastGelu`.
 pub(crate) fn tanh_gelu_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(input, output, tanh_gelu_scalar, tanh_gelu_avx2);
+    dispatch!(
+        input,
+        output,
+        tanh_gelu_scalar,
+        tanh_gelu_avx2,
+        neon_erf::tanh_gelu
+    );
 }
 
 /// `y = ln(x)`.
@@ -1261,12 +1601,35 @@ pub(crate) fn tanh_gelu_f32_slice(input: &[f32], output: &mut [f32]) {
 /// Vectorised rather than left to `f32::ln`: `Log` was the last unary op in
 /// this module still taking a `libm` call per element.
 pub(crate) fn log_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(input, output, log_scalar, log_avx2);
+    dispatch!(input, output, log_scalar, log_avx2, neon_erf::log);
 }
 
 /// `y = x·tanh(softplus(x))`, `Mish`.
 pub(crate) fn mish_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(input, output, mish_scalar, mish_avx2);
+    dispatch!(input, output, mish_scalar, mish_avx2, neon_erf::mish);
+}
+
+/// `y = ln(1 + e^x)`, numerically stable `Softplus`.
+pub(crate) fn softplus_f32_slice(input: &[f32], output: &mut [f32]) {
+    dispatch!(
+        input,
+        output,
+        softplus_scalar,
+        softplus_avx2,
+        neon_erf::softplus
+    );
+}
+
+/// `y = sin(x)` with 4-part Cody-Waite reduction on `|x| <= 8192` and exact
+/// scalar repair beyond it.
+pub(crate) fn sin_f32_slice(input: &[f32], output: &mut [f32]) {
+    dispatch!(input, output, f32::sin, sin_avx2, neon_erf::sin);
+}
+
+/// `y = cos(x)` with 4-part Cody-Waite reduction on `|x| <= 8192` and exact
+/// scalar repair beyond it.
+pub(crate) fn cos_f32_slice(input: &[f32], output: &mut [f32]) {
+    dispatch!(input, output, f32::cos, cos_avx2, neon_erf::cos);
 }
 
 /// `y = LeakyRelu(x, alpha)`.
@@ -1340,6 +1703,14 @@ pub(crate) fn selu_f32_slice(input: &[f32], output: &mut [f32], alpha: f32, gamm
             return;
         }
     }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if input.len() >= SIMD_MIN_LEN && std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: runtime NEON detection; map bounds every lane access.
+        run_chunked(input, output, |i, o| unsafe {
+            neon_erf::selu(i, o, alpha, gamma)
+        });
+        return;
+    }
     for (y, x) in output.iter_mut().zip(input) {
         *y = selu_scalar(*x, alpha, gamma);
     }
@@ -1355,6 +1726,12 @@ pub(crate) fn elu_f32_slice(input: &[f32], output: &mut [f32], alpha: f32) {
             run_chunked(input, output, |i, o| unsafe { elu_avx2(i, o, alpha) });
             return;
         }
+    }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if input.len() >= SIMD_MIN_LEN && std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: runtime NEON detection; map bounds every lane access.
+        run_chunked(input, output, |i, o| unsafe { neon_erf::elu(i, o, alpha) });
+        return;
     }
     for (y, x) in output.iter_mut().zip(input) {
         *y = elu_scalar(*x, alpha);
@@ -1376,6 +1753,12 @@ pub(crate) fn celu_f32_slice(input: &[f32], output: &mut [f32], alpha: f32) {
             return;
         }
     }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if input.len() >= SIMD_MIN_LEN && std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: runtime NEON detection; map bounds every lane access.
+        run_chunked(input, output, |i, o| unsafe { neon_erf::celu(i, o, alpha) });
+        return;
+    }
     run_chunked(input, output, |i, o| {
         for (o, &i) in o.iter_mut().zip(i) {
             *o = celu_scalar(i, alpha);
@@ -1395,6 +1778,14 @@ pub(crate) fn quick_gelu_f32_slice(input: &[f32], output: &mut [f32], alpha: f32
             });
             return;
         }
+    }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if input.len() >= SIMD_MIN_LEN && std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: runtime NEON detection; map bounds every lane access.
+        run_chunked(input, output, |i, o| unsafe {
+            neon_erf::quick_gelu(i, o, alpha)
+        });
+        return;
     }
     run_chunked(input, output, |i, o| {
         for (o, &i) in o.iter_mut().zip(i) {
@@ -1442,6 +1833,15 @@ pub(crate) fn tanh_gelu_bias_f32_slice(
             return;
         }
     }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if input.len() >= SIMD_MIN_LEN && std::arch::is_aarch64_feature_detected!("neon") {
+        // Choose on whole tensor length, exactly as the un-biased native op.
+        // SAFETY: runtime NEON detection; the row mapper bounds every tail.
+        run_chunked_rows(input, output, width, |i, o| unsafe {
+            neon_erf::tanh_gelu_bias(i, bias, width, o)
+        });
+        return;
+    }
     run_chunked_rows(input, output, width, |i, o| {
         for (row_in, row_out) in i.chunks(width).zip(o.chunks_mut(width)) {
             for ((o, &v), &b) in row_out.iter_mut().zip(row_in).zip(bias) {
@@ -1476,7 +1876,7 @@ pub(crate) fn erf_gelu_bias_f32_slice(
             return;
         }
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
     if input.len() >= SIMD_MIN_LEN && std::arch::is_aarch64_feature_detected!("neon") {
         // Choose on whole tensor length, exactly as the un-biased native op.
         // SAFETY: runtime NEON detection; the row mapper bounds every tail.
@@ -1688,7 +2088,8 @@ pub(crate) fn selu_scalar(x: f32, alpha: f32, gamma: f32) -> f32 {
 
 /// `Softplus(x) = ln(1 + e^x)`, in the stable form
 /// `max(x, 0) + ln(1 + e^-|x|)`.
-fn softplus_scalar(x: f32) -> f32 {
+#[inline]
+pub(crate) fn softplus_scalar(x: f32) -> f32 {
     x.max(0.0) + (-x.abs()).exp().ln_1p()
 }
 
@@ -2252,7 +2653,9 @@ mod avx2 {
     #[inline]
     #[target_feature(enable = "avx2,fma")]
     pub(super) unsafe fn hard_sigmoid_ps(x: __m256, alpha: __m256, beta: __m256) -> __m256 {
-        let t = _mm256_fmadd_ps(alpha, x, beta);
+        // Use separate mul + add rather than FMA so cancellation matches the
+        // scalar `alpha * x + beta` rounding across the SIMD dispatch threshold.
+        let t = _mm256_add_ps(_mm256_mul_ps(alpha, x), beta);
         let capped = _mm256_min_ps(_mm256_set1_ps(1.0), t);
         _mm256_max_ps(_mm256_setzero_ps(), capped)
     }
@@ -2327,32 +2730,54 @@ mod avx2 {
         }
     }
 
-    /// `Softplus(x) = ln(1 + e^x)` in the stable form `max(x,0) + ln(1+e^-|x|)`.
-    ///
-    /// The `-|x|` argument means the exponential never overflows, so the only
-    /// rounding that matters is `1 + e^-|x|` losing the tail for large `|x|` —
-    /// where the result is dominated by `max(x,0)` anyway.
+    /// `Softplus(x) = max(x, 0) + log1p(exp(-|x|))` using the Sterbenz/Kahan
+    /// cancellation-free `log1p(u) = (s == 1) ? u : log(s) * (u / (s - 1))`
+    /// identity for `u = exp(-|x|) in [0, 1]`. Substitutes `1.0` for zero
+    /// divisors before dividing so finite inputs never raise `FE_DIVBYZERO`
+    /// or `FE_INVALID`.
     #[inline]
     #[target_feature(enable = "avx2,fma")]
     pub(super) unsafe fn softplus_ps(x: __m256) -> __m256 {
-        unsafe {
-            let zero = _mm256_setzero_ps();
-            let abs = _mm256_andnot_ps(_mm256_set1_ps(-0.0), x);
-            let e = exp_full_ps(_mm256_sub_ps(zero, abs));
-            // `max(zero, x)`, not `max(x, zero)`: see `celu_ps`. Here it is
-            // NaN propagation that depends on it.
-            _mm256_add_ps(
-                _mm256_max_ps(zero, x),
-                log_ps(_mm256_add_ps(_mm256_set1_ps(1.0), e)),
-            )
-        }
+        let zero = _mm256_setzero_ps();
+        let one = _mm256_set1_ps(1.0);
+        let neg_abs = _mm256_or_ps(x, _mm256_set1_ps(-0.0));
+        // SAFETY: `avx2,fma` enabled by function attribute.
+        let u = unsafe { exp_full_ps(neg_abs) };
+        let s = _mm256_add_ps(one, u);
+        let d = _mm256_sub_ps(s, one);
+        let d_is_zero = _mm256_cmp_ps(d, zero, _CMP_EQ_OQ);
+        let safe_d = _mm256_blendv_ps(d, one, d_is_zero);
+        // SAFETY: `avx2,fma` enabled by function attribute.
+        let log_s = unsafe { log_ps(s) };
+        let ratio = _mm256_mul_ps(log_s, _mm256_div_ps(u, safe_d));
+        let lp = _mm256_blendv_ps(ratio, u, d_is_zero);
+        // Operand order is load-bearing: `maxps(0, x)` returns `x` when `x` is NaN.
+        let pos = _mm256_max_ps(zero, x);
+        _mm256_add_ps(pos, lp)
     }
 
-    /// `Mish(x) = x * tanh(softplus(x))`.
+    /// `Mish(x) = x * tanh(softplus(x))`, expressed directly in terms of
+    /// `e = exp(-|x|) in [0, 1]` so subnormal negative tails (`x = -100`) do
+    /// not flush prematurely inside `tanh_ps`.
     #[inline]
     #[target_feature(enable = "avx2,fma")]
     pub(super) unsafe fn mish_ps(x: __m256) -> __m256 {
-        unsafe { _mm256_mul_ps(x, tanh_ps(softplus_ps(x))) }
+        let zero = _mm256_setzero_ps();
+        let one = _mm256_set1_ps(1.0);
+        let two = _mm256_set1_ps(2.0);
+        let neg_abs = _mm256_or_ps(x, _mm256_set1_ps(-0.0));
+        // SAFETY: `avx2,fma` enabled by function attribute.
+        let e = unsafe { exp_full_ps(neg_abs) };
+        let u = _mm256_mul_ps(e, _mm256_add_ps(two, e));
+        let den_neg = _mm256_add_ps(two, u);
+
+        let num_pos = _mm256_fmadd_ps(two, e, one);
+        let den_pos = _mm256_fmadd_ps(two, _mm256_mul_ps(e, e), num_pos);
+
+        let is_neg = _mm256_cmp_ps(x, zero, _CMP_LT_OQ);
+        let num = _mm256_blendv_ps(num_pos, u, is_neg);
+        let den = _mm256_blendv_ps(den_pos, den_neg, is_neg);
+        _mm256_mul_ps(x, _mm256_div_ps(num, den))
     }
 
     /// `2^k` for integer-valued `k`, built by biasing and shifting into the
@@ -2382,6 +2807,116 @@ mod avx2 {
             // or all-zeros, so the two are exactly equivalent here.
             let neg_inf = _mm256_cmp_ps(x, _mm256_set1_ps(f32::NEG_INFINITY), _CMP_EQ_OQ);
             _mm256_andnot_ps(neg_inf, y)
+        }
+    }
+
+    /// 8-lane AVX2+FMA `sin` (`IS_COS = false`) or `cos` (`IS_COS = true`)
+    /// using 4-part Cody-Waite `pi/2` reduction on `|x| <= 8192` and exact
+    /// scalar repair for out-of-range or non-finite lanes.
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn trig_slice<const IS_COS: bool>(input: &[f32], output: &mut [f32]) {
+        use super::trig_c;
+        assert_eq!(
+            input.len(),
+            output.len(),
+            "AVX2 trig input/output lengths must match"
+        );
+        let len = input.len();
+        if len == 0 {
+            return;
+        }
+        let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff_u32 as i32));
+        let sign_bit = _mm256_set1_ps(-0.0);
+        let limit = _mm256_set1_ps(trig_c::RANGE_LIMIT);
+        let inv_pio2 = _mm256_set1_ps(trig_c::FRAC_2_PI);
+        let c1 = _mm256_set1_ps(trig_c::PIO2_1);
+        let c2 = _mm256_set1_ps(trig_c::PIO2_2);
+        let c3 = _mm256_set1_ps(trig_c::PIO2_3);
+        let c4 = _mm256_set1_ps(trig_c::PIO2_4);
+        let s1 = _mm256_set1_ps(trig_c::S1);
+        let s2 = _mm256_set1_ps(trig_c::S2);
+        let s3 = _mm256_set1_ps(trig_c::S3);
+        let cp1 = _mm256_set1_ps(trig_c::C1);
+        let cp2 = _mm256_set1_ps(trig_c::C2);
+        let cp3 = _mm256_set1_ps(trig_c::C3);
+        let neg_half = _mm256_set1_ps(-0.5);
+        let one = _mm256_set1_ps(1.0);
+        let one_i = _mm256_set1_epi32(1);
+        let two_i = _mm256_set1_epi32(2);
+
+        let mut i = 0usize;
+        while i < len {
+            let rem = len - i;
+            let (x, live_mask) = if rem >= 8 {
+                // SAFETY: `rem >= 8` proves 8 initialized elements at `input[i..]`.
+                (unsafe { _mm256_loadu_ps(input.as_ptr().add(i)) }, 0xffu32)
+            } else {
+                let mut lanes = [0.0f32; 8];
+                lanes[..rem].copy_from_slice(&input[i..]);
+                // SAFETY: stack buffer has 8 initialized elements.
+                (
+                    unsafe { _mm256_loadu_ps(lanes.as_ptr()) },
+                    (1u32 << rem) - 1,
+                )
+            };
+
+            let abs_x = _mm256_and_ps(x, abs_mask);
+            let in_range = _mm256_cmp_ps(abs_x, limit, _CMP_LE_OQ);
+            let repair_mask = ((_mm256_movemask_ps(in_range) as u32) ^ 0xff) & live_mask;
+
+            let safe_abs = _mm256_and_ps(in_range, abs_x);
+            let k = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+                _mm256_mul_ps(safe_abs, inv_pio2),
+            );
+            let q = _mm256_cvtps_epi32(k);
+            let mut r = _mm256_fnmadd_ps(k, c1, safe_abs);
+            r = _mm256_fnmadd_ps(k, c2, r);
+            r = _mm256_fnmadd_ps(k, c3, r);
+            r = _mm256_fnmadd_ps(k, c4, r);
+
+            let r2 = _mm256_mul_ps(r, r);
+            let s_poly = _mm256_fmadd_ps(r2, _mm256_fmadd_ps(r2, s3, s2), s1);
+            let sin_r = _mm256_fmadd_ps(_mm256_mul_ps(r, r2), s_poly, r);
+
+            let c_poly = _mm256_fmadd_ps(r2, _mm256_fmadd_ps(r2, cp3, cp2), cp1);
+            let cos_r = _mm256_fmadd_ps(r2, _mm256_fmadd_ps(r2, c_poly, neg_half), one);
+
+            let q_eff = if IS_COS {
+                _mm256_add_epi32(q, one_i)
+            } else {
+                q
+            };
+            let use_cos = _mm256_castsi256_ps(_mm256_slli_epi32::<31>(q_eff));
+            let mag = _mm256_blendv_ps(sin_r, cos_r, use_cos);
+            let neg_mask =
+                _mm256_castsi256_ps(_mm256_slli_epi32::<30>(_mm256_and_si256(q_eff, two_i)));
+            let y = if IS_COS {
+                _mm256_xor_ps(mag, neg_mask)
+            } else {
+                let x_sign = _mm256_and_ps(x, sign_bit);
+                _mm256_xor_ps(mag, _mm256_xor_ps(neg_mask, x_sign))
+            };
+
+            if rem >= 8 {
+                // SAFETY: `rem >= 8` proves 8 writable elements at `output[i..]`.
+                unsafe { _mm256_storeu_ps(output.as_mut_ptr().add(i), y) };
+            } else {
+                let mut lanes = [0.0f32; 8];
+                // SAFETY: stack buffer has 8 elements; only live prefix is copied.
+                unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), y) };
+                output[i..].copy_from_slice(&lanes[..rem]);
+            }
+
+            if repair_mask != 0 {
+                let mut m = repair_mask;
+                while m != 0 {
+                    let lane = m.trailing_zeros() as usize;
+                    let v = input[i + lane];
+                    output[i + lane] = if IS_COS { v.cos() } else { v.sin() };
+                    m &= m - 1;
+                }
+            }
+            i += 8;
         }
     }
 
@@ -2450,6 +2985,11 @@ mod avx2 {
         output: &mut [f32],
         kernel: impl Fn(__m256) -> __m256,
     ) {
+        assert_eq!(
+            input.len(),
+            output.len(),
+            "AVX2 activation input/output lengths must match"
+        );
         unsafe {
             let n = input.len();
             let src = input.as_ptr();
@@ -2630,6 +3170,24 @@ unsafe fn log_avx2(input: &[f32], output: &mut [f32]) {
 #[target_feature(enable = "avx2,fma")]
 unsafe fn mish_avx2(input: &[f32], output: &mut [f32]) {
     unsafe { avx2::map_ps(input, output, |v| avx2::mish_ps(v)) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn softplus_avx2(input: &[f32], output: &mut [f32]) {
+    unsafe { avx2::map_ps(input, output, |v| avx2::softplus_ps(v)) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn sin_avx2(input: &[f32], output: &mut [f32]) {
+    unsafe { avx2::trig_slice::<false>(input, output) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn cos_avx2(input: &[f32], output: &mut [f32]) {
+    unsafe { avx2::trig_slice::<true>(input, output) }
 }
 
 /// `LeakyRelu` over a whole slice.
@@ -3194,7 +3752,16 @@ mod tests {
             log_f32_slice(&x, &mut o);
             false
         };
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        let simd_exercised = if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: guarded by the runtime NEON detection above.
+            unsafe { neon_erf::log(&x, &mut o) };
+            true
+        } else {
+            log_f32_slice(&x, &mut o);
+            false
+        };
+        #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri)))))]
         let simd_exercised = {
             log_f32_slice(&x, &mut o);
             false
@@ -3288,6 +3855,20 @@ mod tests {
             let want = hard_sigmoid_scalar(xi, 0.2, 0.5);
             assert!((got - want).abs() <= 1e-7, "hard_sigmoid({xi}) = {got}");
         }
+
+        // Cancellation case where FMA vs separate mul+add flips 0.0 to 1.0:
+        // scalar and vector paths must agree on both sides of SIMD_MIN_LEN.
+        let alpha = 100_000_024.0f32;
+        let beta = -150_000_032.0f32;
+        let short = [1.5f32; 4];
+        let long = [1.5f32; SIMD_MIN_LEN + 5];
+        let mut out_short = [0.0f32; 4];
+        let mut out_long = [0.0f32; SIMD_MIN_LEN + 5];
+        hard_sigmoid_f32_slice(&short, &mut out_short, alpha, beta);
+        hard_sigmoid_f32_slice(&long, &mut out_long, alpha, beta);
+        let want = hard_sigmoid_scalar(1.5, alpha, beta);
+        assert_eq!(out_short[0].to_bits(), want.to_bits());
+        assert!(out_long.iter().all(|&v| v.to_bits() == want.to_bits()));
     }
 
     #[test]
@@ -4546,6 +5127,93 @@ mod tests {
         assert_eq!(out, want);
     }
 
+    #[test]
+    fn write_mapped_macros_accept_uninitialized_output_buffers() {
+        use std::mem::MaybeUninit;
+
+        let width = 7usize;
+        let n = width * 6;
+        let x: Vec<f32> = (0..n).map(|i| (i as f32 - 20.0) * 0.1).collect();
+        let bias: Vec<f32> = (0..width).map(|i| (i as f32 - 3.0) * 0.25).collect();
+        let shape = [n];
+        let strides = [1i64];
+
+        // 1. `write_mapped!` into uninitialized Float32 output.
+        let mut uninit = vec![MaybeUninit::<f32>::uninit(); n];
+        let mut view = TensorMut::new(
+            onnx_runtime_ep_api::DevicePtrMut(uninit.as_mut_ptr().cast()),
+            onnx_runtime_ir::DataType::Float32,
+            &shape,
+            &strides,
+            onnx_runtime_ir::DeviceId::cpu(),
+        );
+        write_mapped!("Neg", &mut view, &x, neg_f32_slice).unwrap();
+        let got: Vec<f32> = uninit
+            .into_iter()
+            .map(|s| unsafe { s.assume_init() })
+            .collect();
+        let want: Vec<f32> = x.iter().map(|&v| -v).collect();
+        assert_eq!(got, want);
+
+        // 2. `write_mapped_reading!` with non-empty `also_read` into uninitialized output.
+        let mut uninit = vec![MaybeUninit::<f32>::uninit(); n];
+        let mut view = TensorMut::new(
+            onnx_runtime_ep_api::DevicePtrMut(uninit.as_mut_ptr().cast()),
+            onnx_runtime_ir::DataType::Float32,
+            &shape,
+            &strides,
+            onnx_runtime_ir::DeviceId::cpu(),
+        );
+        write_mapped_reading!(
+            "BiasAdd",
+            &mut view,
+            &x,
+            &[crate::dtype::slice_byte_range(&bias)],
+            |src, dst| {
+                for (i, (&v, o)) in src.iter().zip(dst).enumerate() {
+                    *o = v + bias[i % width];
+                }
+            },
+        )
+        .unwrap();
+        let got: Vec<f32> = uninit
+            .into_iter()
+            .map(|s| unsafe { s.assume_init() })
+            .collect();
+        let want: Vec<f32> = x
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| v + bias[i % width])
+            .collect();
+        assert_eq!(got, want);
+
+        // 3. `write_mapped_rows!` into uninitialized Float32 output.
+        let mut uninit = vec![MaybeUninit::<f32>::uninit(); n];
+        let mut view = TensorMut::new(
+            onnx_runtime_ep_api::DevicePtrMut(uninit.as_mut_ptr().cast()),
+            onnx_runtime_ir::DataType::Float32,
+            &shape,
+            &strides,
+            onnx_runtime_ir::DeviceId::cpu(),
+        );
+        write_mapped_rows!(
+            "FastGelu",
+            &mut view,
+            &x,
+            width,
+            &[crate::dtype::slice_byte_range(&bias)],
+            |src, dst| tanh_gelu_bias_f32_slice(src, &bias, width, dst),
+        )
+        .unwrap();
+        let got: Vec<f32> = uninit
+            .into_iter()
+            .map(|s| unsafe { s.assume_init() })
+            .collect();
+        let mut want = vec![0.0f32; n];
+        tanh_gelu_bias_f32_slice(&x, &bias, width, &mut want);
+        assert_eq!(got, want);
+    }
+
     /// A tensor whose length is not a whole number of bias rows must still have
     /// every element written, with the bias broadcast as `bias[i % width]`.
     #[test]
@@ -4575,6 +5243,198 @@ mod tests {
                     f64::from((g - w).abs()) / f64::from(scale) <= GELU_BOUND,
                     "n={n} i={i}: {g} vs {w}"
                 );
+            }
+        }
+    }
+
+    fn ulp_distance(a: f32, b: f32) -> u32 {
+        if a == b {
+            return 0;
+        }
+        let to_ordered = |v: f32| -> i64 {
+            let bits = v.to_bits();
+            if (bits & 0x8000_0000) != 0 {
+                -((bits & 0x7fff_ffff) as i64)
+            } else {
+                i64::from(bits)
+            }
+        };
+        (to_ordered(a) - to_ordered(b)).unsigned_abs() as u32
+    }
+
+    #[test]
+    fn softplus_simd_accuracy_and_specials() {
+        // Miri intentionally perturbs host libm transcendentals by several ULPs.
+        let max_ulps = if cfg!(miri) { 16 } else { 4 };
+        let mut x: Vec<f32> = vec![
+            0.0,
+            -0.0,
+            1e-7,
+            -1e-7,
+            -16.0,
+            -17.0,
+            -18.0,
+            -50.0,
+            -87.0,
+            -88.0,
+            -95.0,
+            -103.5,
+            -105.0,
+            16.0,
+            18.0,
+            50.0,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            f32::MAX,
+            f32::MIN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::from_bits(0x7fa0_0001), // signaling NaN
+        ];
+        if !cfg!(miri) {
+            for i in -2000..=2000 {
+                x.push(i as f32 * 0.02);
+            }
+        } else {
+            for i in -20..=20 {
+                x.push(i as f32 * 0.5);
+            }
+        }
+        // Check odd and large lengths across SIMD threshold and tail.
+        for len in [1, 3, 7, 15, 31, 33, x.len()] {
+            let slice = &x[..len];
+            let mut got = vec![f32::NAN; len];
+            softplus_f32_slice(slice, &mut got);
+            for (idx, (&v, &y)) in slice.iter().zip(&got).enumerate() {
+                let want = softplus_scalar(v);
+                if want.is_nan() {
+                    assert!(
+                        y.is_nan() && (cfg!(miri) || (y.to_bits() & 0x0040_0000) != 0),
+                        "len={len} idx={idx} x={v:#x}: expected quiet NaN, got {y:#x}",
+                        v = v.to_bits(),
+                        y = y.to_bits()
+                    );
+                } else if v.is_infinite() || (!cfg!(miri) && want == 0.0) {
+                    assert_eq!(
+                        y.to_bits(),
+                        want.to_bits(),
+                        "len={len} idx={idx} x={v}: got {y} ({:#x}) != {want} ({:#x})",
+                        y.to_bits(),
+                        want.to_bits()
+                    );
+                } else {
+                    let ulps = ulp_distance(y, want);
+                    assert!(
+                        ulps <= max_ulps,
+                        "len={len} idx={idx} x={v}: got {y} vs {want} ({ulps} ULPs)"
+                    );
+                }
+            }
+        }
+
+        // Verify `mish_f32_slice` preserves the negative subnormal tail at x = -100.
+        let mish_in = vec![-100.0f32; 40];
+        let mut mish_out = vec![0.0f32; 40];
+        mish_f32_slice(&mish_in, &mut mish_out);
+        for (idx, &y) in mish_out.iter().enumerate() {
+            assert!(
+                y < 0.0 && y.is_finite(),
+                "mish(-100.0)[{idx}] lost negative subnormal tail: got {y}"
+            );
+        }
+    }
+
+    #[test]
+    fn sin_cos_simd_accuracy_multiples_and_specials() {
+        let max_ulps = if cfg!(miri) { 16 } else { 2 };
+        let mut x: Vec<f32> = vec![
+            0.0,
+            -0.0,
+            1e-30,
+            -1e-30,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            std::f32::consts::FRAC_PI_2,
+            -std::f32::consts::FRAC_PI_2,
+            std::f32::consts::PI,
+            -std::f32::consts::PI,
+            201.187_13,
+            224.748_89,
+            8191.5,
+            -8191.5,
+            8192.0,
+            -8192.0,
+            8192.5,
+            -8192.5,
+            1e6,
+            -1e6,
+            f32::MAX,
+            f32::MIN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::from_bits(0x7fa0_0001), // signaling NaN
+        ];
+        if !cfg!(miri) {
+            // Dense sweep around multiples of pi/2 up to 8192.
+            for m in (-5215..=5215).step_by(19) {
+                if m == 0 {
+                    continue;
+                }
+                let base = (m as f64 * std::f64::consts::FRAC_PI_2) as f32;
+                for delta in -1i32..=1 {
+                    let v = f32::from_bits(base.to_bits().wrapping_add_signed(delta));
+                    if v.is_finite() {
+                        x.push(v);
+                    }
+                }
+            }
+            for i in -1000..=1000 {
+                x.push(i as f32 * 0.01);
+            }
+        } else {
+            for i in -10..=10 {
+                x.push(i as f32 * 0.3);
+            }
+        }
+
+        for len in [1, 3, 7, 15, 31, 33, x.len()] {
+            let slice = &x[..len];
+            let mut got_s = vec![f32::NAN; len];
+            let mut got_c = vec![f32::NAN; len];
+            sin_f32_slice(slice, &mut got_s);
+            cos_f32_slice(slice, &mut got_c);
+
+            for (idx, &v) in slice.iter().enumerate() {
+                let ref_s = (f64::from(v).sin()) as f32;
+                let ref_c = (f64::from(v).cos()) as f32;
+                let ys = got_s[idx];
+                let yc = got_c[idx];
+                if ref_s.is_nan() {
+                    assert!(ys.is_nan(), "sin len={len} idx={idx} x={v}: got {ys}");
+                } else if v == 0.0 {
+                    assert_eq!(
+                        ys.to_bits(),
+                        v.to_bits(),
+                        "sin({v}) must preserve sign of zero"
+                    );
+                } else {
+                    let ulps = ulp_distance(ys, ref_s);
+                    assert!(
+                        ulps <= max_ulps,
+                        "sin len={len} idx={idx} x={v}: got {ys} vs {ref_s} ({ulps} ULPs)"
+                    );
+                }
+                if ref_c.is_nan() {
+                    assert!(yc.is_nan(), "cos len={len} idx={idx} x={v}: got {yc}");
+                } else {
+                    let ulps = ulp_distance(yc, ref_c);
+                    assert!(
+                        ulps <= max_ulps,
+                        "cos len={len} idx={idx} x={v}: got {yc} vs {ref_c} ({ulps} ULPs)"
+                    );
+                }
             }
         }
     }
@@ -5882,6 +6742,106 @@ mod host_pool_split {
             host_indices,
             host_chunk_len(N).expect("N is long enough to split").1,
             "every chunk should have been dispatched exactly once"
+        );
+    }
+
+    /// Staged uninitialized writers (`write_f32_staged_uninit` and
+    /// `write_mapped_rows!`) must preserve the host-pool 64K split, merge
+    /// undersized `< SIMD_MIN_LEN` trailing tasks before dispatch, and remain
+    /// bit-identical to `serial_scope` at both host and Rayon scales.
+    #[test]
+    #[cfg(not(miri))]
+    fn staged_uninit_writers_use_host_pool_and_merge_short_tails() {
+        // 1. Flat staged writer at `HOST_MIN_LEN + 1` (1-element remainder) on host pool.
+        let n_flat = HOST_MIN_LEN + 1;
+        let mut x_flat = probe(n_flat);
+        x_flat[n_flat - 1] = -20.0;
+        let mut want_flat = vec![0.0f32; n_flat];
+        serial_scope(|| sigmoid_f32_slice(&x_flat, &mut want_flat));
+
+        let mut got_flat = vec![std::mem::MaybeUninit::<f32>::uninit(); n_flat];
+        reset_dispatched();
+        host_parallel::scope(fake_host(), || {
+            write_f32_staged_uninit(&x_flat, &mut got_flat, sigmoid_f32_slice);
+        });
+        assert!(
+            dispatched() > 1,
+            "flat staged writer must use host pool at 64K+"
+        );
+        let got_flat: Vec<f32> = got_flat
+            .into_iter()
+            .map(|s| unsafe { s.assume_init() })
+            .collect();
+        for (i, (&g, &w)) in got_flat.iter().zip(&want_flat).enumerate() {
+            assert_eq!(g.to_bits(), w.to_bits(), "flat host mismatch at {i}");
+        }
+
+        // 2. Row staged writer (`width = 4096, 64 rows` -> 262,144 elements) on host pool.
+        let width_big = 4096usize;
+        let n_big = width_big * 64;
+        let x_big = probe(n_big);
+        let bias_big: Vec<f32> = (0..width_big).map(|i| (i as f32) * 0.001 - 0.5).collect();
+        let mut want_big = vec![0.0f32; n_big];
+        serial_scope(|| erf_gelu_bias_f32_slice(&x_big, &bias_big, width_big, &mut want_big));
+
+        let mut got_big = vec![std::mem::MaybeUninit::<f32>::uninit(); n_big];
+        let shape_big = [64, width_big];
+        let strides_big = [width_big as i64, 1];
+        let mut view_big = TensorMut::new(
+            onnx_runtime_ep_api::DevicePtrMut(got_big.as_mut_ptr().cast()),
+            onnx_runtime_ir::DataType::Float32,
+            &shape_big,
+            &strides_big,
+            onnx_runtime_ir::DeviceId::cpu(),
+        );
+        reset_dispatched();
+        host_parallel::scope(fake_host(), || {
+            write_mapped_rows!(
+                "BiasGelu",
+                &mut view_big,
+                &x_big,
+                width_big,
+                &[crate::dtype::slice_byte_range(&bias_big)],
+                |s, d| erf_gelu_bias_f32_slice(s, &bias_big, width_big, d),
+            )
+            .unwrap();
+        });
+        assert!(
+            dispatched() > 1,
+            "row staged writer must use host pool at 256K"
+        );
+        let got_big: Vec<f32> = got_big
+            .into_iter()
+            .map(|s| unsafe { s.assume_init() })
+            .collect();
+        for (i, (&g, &w)) in got_big.iter().zip(&want_big).enumerate() {
+            assert_eq!(g.to_bits(), w.to_bits(), "row host mismatch at {i}");
+        }
+
+        // 3. `StagedRanges` never leaves an undersized `< SIMD_MIN_LEN` tail
+        //    at parallel scale for flat (`1_048_577`) or narrow rows (`width = 7`, `1_048_607`).
+        let flat_ranges = StagedRanges::new(PAR_MIN_LEN + 1, PAR_MIN_CHUNK);
+        let flat_items: Vec<_> = (0..flat_ranges.count)
+            .map(|i| flat_ranges.range(i))
+            .collect();
+        assert!(flat_items.iter().all(|&(_, len)| len >= SIMD_MIN_LEN));
+        assert_eq!(
+            flat_items.iter().map(|&(_, len)| len).sum::<usize>(),
+            PAR_MIN_LEN + 1
+        );
+
+        let width_narrow = 7usize;
+        let n_narrow = 1_048_607usize; // 149_801 * 7, leaves 7-elem tail without merge
+        assert_eq!(n_narrow % width_narrow, 0);
+        let row_chunk = par_chunk_len_rows(n_narrow, width_narrow, 4).unwrap();
+        let row_ranges = StagedRanges::new(n_narrow, row_chunk);
+        let row_items: Vec<_> = (0..row_ranges.count).map(|i| row_ranges.range(i)).collect();
+        assert!(row_items.iter().all(|&(start, len)| {
+            len >= SIMD_MIN_LEN && start % width_narrow == 0 && len % width_narrow == 0
+        }));
+        assert_eq!(
+            row_items.iter().map(|&(_, len)| len).sum::<usize>(),
+            n_narrow
         );
     }
 

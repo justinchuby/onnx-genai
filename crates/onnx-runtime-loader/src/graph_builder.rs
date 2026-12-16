@@ -84,8 +84,10 @@ pub(crate) fn build_graph(
         .graph
         .as_ref()
         .ok_or_else(|| LoaderError::GraphBuild("ModelProto has no graph".into()))?;
+    graph.name = graph_proto.name.clone();
 
     let name_map = build_graph_proto(&mut graph, graph_proto, true)?;
+    onnx_runtime_ir::gguf_functions::stamp_verified_in_graph(&mut graph);
     // The outer loader maps weights from the original ModelProto. Constants
     // introduced by function expansion exist only in the expanded graph.
     for initializer in graph_proto.initializer.iter().skip(source_initializers) {
@@ -95,6 +97,65 @@ pub(crate) fn build_graph(
     }
 
     Ok(BuiltGraph { graph, name_map })
+}
+
+/// Build one IR [`ModelFunction`] from an ONNX `FunctionProto`, validating its
+/// attribute bindings, opset imports, and graph structure.
+pub fn build_model_function(
+    func: &onnx::FunctionProto,
+    ir_version: Option<i64>,
+    model_metadata: Arc<[onnx::StringStringEntryProto]>,
+) -> Result<ModelFunction, LoaderError> {
+    let key = ModelFunctionKey::from_function(func);
+    validate_function_attribute_bindings(func)?;
+    let value_info: HashMap<&str, &onnx::ValueInfoProto> = func
+        .value_info
+        .iter()
+        .map(|value| (value.name.as_str(), value))
+        .collect();
+    let gp = GraphProto {
+        input: func
+            .input
+            .iter()
+            .map(|name| {
+                value_info.get(name.as_str()).map_or_else(
+                    || onnx::ValueInfoProto {
+                        name: name.clone(),
+                        ..Default::default()
+                    },
+                    |value| (*value).clone(),
+                )
+            })
+            .collect(),
+        output: func
+            .output
+            .iter()
+            .map(|name| {
+                value_info.get(name.as_str()).map_or_else(
+                    || onnx::ValueInfoProto {
+                        name: name.clone(),
+                        ..Default::default()
+                    },
+                    |value| (*value).clone(),
+                )
+            })
+            .collect(),
+        value_info: func.value_info.clone(),
+        node: func.node.clone(),
+        ..Default::default()
+    };
+    let mut body = build_subgraph(&gp, ir_version, model_metadata)?;
+    body.set_opset_imports(import_opsets(&func.opset_import, &function_label(&key))?);
+    onnx_runtime_ir::pattern::MatchSession::new(&body).map_err(|error| {
+        LoaderError::GraphBuild(format!(
+            "model-local function {} has invalid graph structure: {error}",
+            function_label(&key)
+        ))
+    })?;
+    Ok(ModelFunction {
+        declaration: func.clone(),
+        body,
+    })
 }
 
 fn build_model_function_catalog(
@@ -111,59 +172,8 @@ fn build_model_function_catalog(
                 overload: key.overload,
             });
         }
-
-        validate_function_attribute_bindings(func)?;
-        let value_info: HashMap<&str, &onnx::ValueInfoProto> = func
-            .value_info
-            .iter()
-            .map(|value| (value.name.as_str(), value))
-            .collect();
-        let gp = GraphProto {
-            input: func
-                .input
-                .iter()
-                .map(|name| {
-                    value_info.get(name.as_str()).map_or_else(
-                        || onnx::ValueInfoProto {
-                            name: name.clone(),
-                            ..Default::default()
-                        },
-                        |value| (*value).clone(),
-                    )
-                })
-                .collect(),
-            output: func
-                .output
-                .iter()
-                .map(|name| {
-                    value_info.get(name.as_str()).map_or_else(
-                        || onnx::ValueInfoProto {
-                            name: name.clone(),
-                            ..Default::default()
-                        },
-                        |value| (*value).clone(),
-                    )
-                })
-                .collect(),
-            value_info: func.value_info.clone(),
-            node: func.node.clone(),
-            ..Default::default()
-        };
-        let mut body = build_subgraph(&gp, Some(model.ir_version), model_metadata.clone())?;
-        body.set_opset_imports(import_opsets(&func.opset_import, &function_label(&key))?);
-        onnx_runtime_ir::pattern::MatchSession::new(&body).map_err(|error| {
-            LoaderError::GraphBuild(format!(
-                "model-local function {} has invalid graph structure: {error}",
-                function_label(&key)
-            ))
-        })?;
-        functions.insert(
-            key,
-            ModelFunction {
-                declaration: func.clone(),
-                body,
-            },
-        );
+        let model_fn = build_model_function(func, Some(model.ir_version), model_metadata.clone())?;
+        functions.insert(key, model_fn);
     }
     Ok(functions)
 }

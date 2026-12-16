@@ -188,18 +188,11 @@ impl Engine {
             return Ok(tokens.eos_token_id.clone());
         }
 
-        let version =
-            onnx_genai_metadata::version::normalize(self.metadata.schema_version.as_deref())
-                .map_err(anyhow::Error::msg)?;
-        if version < onnx_genai_metadata::version::TOKEN_AUTHORITY_SCHEMA_VERSION {
-            return Ok(self
-                .tokenizer
-                .as_deref()
-                .map(|tokenizer| tokenizer.legacy_eos_token_ids().to_vec())
-                .unwrap_or_default());
-        }
-
-        Ok(Vec::new())
+        Ok(self
+            .tokenizer
+            .as_deref()
+            .map(|tokenizer| tokenizer.legacy_eos_token_ids().to_vec())
+            .unwrap_or_default())
     }
 
     pub(crate) fn default_end_token_policy(&self) -> anyhow::Result<EndTokenPolicy> {

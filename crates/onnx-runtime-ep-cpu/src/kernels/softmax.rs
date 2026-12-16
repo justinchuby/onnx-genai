@@ -30,6 +30,7 @@ use onnx_runtime_ep_api::{
     WorkspaceExecutionPreparation, WorkspacePreparation, WorkspaceRequirement, WorkspaceView,
 };
 use onnx_runtime_ir::Node;
+use std::mem::MaybeUninit;
 
 use super::softmax_geometry::SoftmaxGeometry;
 #[cfg(test)]
@@ -273,17 +274,29 @@ fn scale_mask_softmax_serial_with_kernel(
 /// `the_parallel_fan_out_is_bit_identical_to_the_serial_path` test asserts that
 /// equality for the native implementation.
 pub(crate) fn softmax_rows(src: &[f32], dst: &mut [f32], n: usize, d: usize) {
-    softmax_rows_with_kernel(src, dst, n, d, softmax_rows_serial_out);
+    // SAFETY: `MaybeUninit<f32>` is `repr(transparent)` over `f32`, and
+    // `softmax_rows_uninit` writes initialized `f32` values into every element.
+    let dst_uninit = unsafe {
+        std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<MaybeUninit<f32>>(), dst.len())
+    };
+    softmax_rows_uninit(src, dst_uninit, n, d);
+}
+
+/// Uninitialized-output counterpart of [`softmax_rows`]: writes every element
+/// of `dst` from `src` without forming `&mut [f32]` over uninitialized
+/// `HostAllocator` outputs.
+pub(crate) fn softmax_rows_uninit(src: &[f32], dst: &mut [MaybeUninit<f32>], n: usize, d: usize) {
+    softmax_rows_with_kernel_uninit(src, dst, n, d, softmax_rows_serial_out_uninit);
 }
 
 // Production and explicit test-only arithmetic controls share this scheduler.
 // A monomorphized function item keeps the selected row body direct/inlinable.
-fn softmax_rows_with_kernel(
+fn softmax_rows_with_kernel_uninit(
     src: &[f32],
-    dst: &mut [f32],
+    dst: &mut [MaybeUninit<f32>],
     n: usize,
     d: usize,
-    serial: impl Fn(&[f32], &mut [f32], usize) + Sync,
+    serial: impl Fn(&[f32], &mut [MaybeUninit<f32>], usize) + Sync,
 ) {
     debug_assert_eq!(src.len(), n * d);
     debug_assert_eq!(dst.len(), n * d);
@@ -292,9 +305,8 @@ fn softmax_rows_with_kernel(
     }
     if let Some(rows_per_task) = parallel_rows_per_task(n, d) {
         let block = rows_per_task * d;
-        // One `compute_softmax` per task's whole run, not one per chunk: MLAS
-        // re-pays its prologue on every call, and the runtime deliberately
-        // hands out several chunks per task for balance.
+        // One batch per task's whole run, not one per chunk, while letting
+        // the runtime hand out several chunks per task for load balance.
         crate::task_runtime::chunk_runs_mut(dst, block, 1, |first, out| {
             let start = first * block;
             serial(&src[start..start + out.len()], out, d);
@@ -352,19 +364,22 @@ fn softmax_rows_serial(data: &mut [f32], d: usize) {
     }
 }
 
-/// Out-of-place counterpart of [`softmax_rows_serial`]: read `src`, write `dst`,
-/// without copying into the destination before execution.
+/// Out-of-place counterpart of [`softmax_rows_serial`]: read `src`, write
+/// initialized `f32` values into `dst`, without copying into the destination
+/// before execution.
 #[inline]
-fn softmax_rows_serial_out(src: &[f32], dst: &mut [f32], d: usize) {
-    {
-        softmax_rows_serial_out_native(src, dst, d)
-            .expect("Softmax scheduler must supply equal complete rows");
-    }
+fn softmax_rows_serial_out_uninit(src: &[f32], dst: &mut [MaybeUninit<f32>], d: usize) {
+    softmax_rows_serial_out_native_uninit(src, dst, d)
+        .expect("Softmax scheduler must supply equal complete rows");
 }
 
 // One coefficient set for the native AVX2 and NEON exponentials. These are
 // the existing degree-six fit, with exact constant/linear terms of one.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", not(miri))
+))]
 #[allow(clippy::excessive_precision)]
 mod exp_coefficients {
     pub(super) const LN2_HI: f32 = 0.693_359_375_f32;
@@ -378,10 +393,10 @@ mod exp_coefficients {
 
 // Two complete four-lane vectors amortize the polynomial/mask prologue.
 // Measured 4/7-element rows do not benefit; keep their original scalar body.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 const MIN_NEON_SOFTMAX_ROW: usize = 8;
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 #[path = "softmax_neon.rs"]
 mod softmax_neon;
 
@@ -417,6 +432,20 @@ pub fn softmax_rows_serial_native(data: &mut [f32], columns: usize) -> Result<()
 /// Contiguous native Softmax with disjoint source/destination slices.
 /// Row count is derived from the slices; malformed extents fail before writes.
 pub fn softmax_rows_serial_out_native(src: &[f32], dst: &mut [f32], columns: usize) -> Result<()> {
+    // SAFETY: `MaybeUninit<f32>` is `repr(transparent)` over `f32`, and
+    // `softmax_rows_serial_out_native_uninit` writes only initialized `f32` values.
+    let dst_uninit = unsafe {
+        std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<MaybeUninit<f32>>(), dst.len())
+    };
+    softmax_rows_serial_out_native_uninit(src, dst_uninit, columns)
+}
+
+/// Uninitialized-destination counterpart of [`softmax_rows_serial_out_native`].
+fn softmax_rows_serial_out_native_uninit(
+    src: &[f32],
+    dst: &mut [MaybeUninit<f32>],
+    columns: usize,
+) -> Result<()> {
     if src.len() != dst.len() {
         return Err(EpError::KernelFailed(format!(
             "Softmax rows: source has {} elements, destination has {}, columns={columns}; supply equal-length buffers containing complete rows",
@@ -433,8 +462,15 @@ pub fn softmax_rows_serial_out_native(src: &[f32], dst: &mut [f32], columns: usi
         .zip(dst.chunks_exact_mut(width.get()))
     {
         // SAFETY: both complete rows have the same nonzero width and are
-        // disjoint by their Rust borrows. The core extent comes from the slice.
-        isa = unsafe { softmax_row_core(source.as_ptr(), output.as_mut_ptr(), source.len()) };
+        // disjoint by their Rust borrows. `softmax_row_core` writes every lane
+        // of `output` before reading it back for normalization.
+        isa = unsafe {
+            softmax_row_core(
+                source.as_ptr(),
+                output.as_mut_ptr().cast::<f32>(),
+                source.len(),
+            )
+        };
     }
     record_softmax_route(src.len(), isa);
     Ok(())
@@ -510,7 +546,7 @@ unsafe fn softmax_row_core(
             return crate::dispatch_ledger::Isa::Avx2Fma;
         }
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
     if d >= MIN_NEON_SOFTMAX_ROW && std::arch::is_aarch64_feature_detected!("neon") {
         // SAFETY: runtime detection proves NEON; preserve the identical-or-
         // disjoint source/destination contract and the complete row bounds.
@@ -521,6 +557,81 @@ unsafe fn softmax_row_core(
     // identical reads and writes without any SIMD.
     unsafe { softmax_row_scalar(src, dst, d) };
     crate::dispatch_ledger::Isa::Scalar
+}
+
+/// Single row reducer shared by `LogSoftmax` in-place and out-of-place paths:
+/// find the row max, sum `exp(src - max)` in SIMD registers without writing
+/// intermediate exponentials, and store `(src - max) - ln(sum)` into `dst`.
+///
+/// # Safety
+/// `src` must be valid for `d` f32 reads and `dst` for `d` f32 writes. The two
+/// regions must be either identical (`src == dst`) or fully disjoint.
+#[inline]
+pub(super) unsafe fn log_softmax_row_core(src: *const f32, dst: *mut f32, d: usize) {
+    if d == 0 {
+        return;
+    }
+    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), not(miri)))]
+    {
+        if softmax_avx2::available() {
+            // SAFETY: runtime AVX2+FMA check; forwards identical/disjoint row contract.
+            unsafe { softmax_avx2::log_softmax_row(src, dst, d) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if d >= MIN_NEON_SOFTMAX_ROW && std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: runtime NEON check; forwards identical/disjoint row contract.
+        unsafe { softmax_neon::log_softmax_row(src, dst, d) };
+        return;
+    }
+    // SAFETY: forwards identical/disjoint row contract.
+    unsafe { log_softmax_row_scalar(src, dst, d) };
+}
+
+/// Sum `exp(v - max)` over `src` in `f64` using AVX2+FMA / NEON `exp` blocks
+/// (falling back to scalar for short slices or non-SIMD targets).
+#[inline]
+pub(super) fn sum_exp_shifted(src: &[f32], max: f32) -> f64 {
+    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), not(miri)))]
+    {
+        if src.len() >= 16 && softmax_avx2::available() {
+            // SAFETY: runtime AVX2+FMA check; `src` is valid for `src.len()` reads.
+            return unsafe { softmax_avx2::sum_exp_shifted(src.as_ptr(), src.len(), max) };
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if src.len() >= MIN_NEON_SOFTMAX_ROW && std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: runtime NEON check; `src` is valid for `src.len()` reads.
+        return unsafe { softmax_neon::sum_exp_shifted(src.as_ptr(), src.len(), max) };
+    }
+    src.iter()
+        .fold(0.0f64, |acc, &v| acc + f64::from((v - max).exp()))
+}
+
+/// Scalar fallback for [`log_softmax_row_core`].
+///
+/// # Safety
+/// Same contract as [`log_softmax_row_core`].
+unsafe fn log_softmax_row_scalar(src: *const f32, dst: *mut f32, d: usize) {
+    let mut max = f32::NEG_INFINITY;
+    for i in 0..d {
+        // SAFETY: `i < d` and `src` is valid for `d` reads.
+        let v = unsafe { *src.add(i) };
+        if v > max {
+            max = v;
+        }
+    }
+    let mut sum = 0.0f32;
+    for i in 0..d {
+        // SAFETY: `i < d` and `src` is valid for `d` reads.
+        sum += (unsafe { *src.add(i) } - max).exp();
+    }
+    let log_sum = sum.ln();
+    for i in 0..d {
+        // SAFETY: `i < d`; `src` is read before `dst` is written so `src == dst` is sound.
+        unsafe { *dst.add(i) = (*src.add(i) - max) - log_sum };
+    }
 }
 
 /// Scalar reference reducer: one libm `exp` per element. This is the fallback
@@ -794,6 +905,110 @@ mod softmax_avx2 {
         }
     }
 
+    /// Sum `exp(src[i] - max)` in bounded 256-element AVX2 blocks folded into `f64`.
+    ///
+    /// # Safety
+    /// AVX2+FMA must be available and `src` must be valid for `d` `f32` reads.
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn sum_exp_shifted(src: *const f32, d: usize, max: f32) -> f64 {
+        const SUM_BLOCK: usize = 256;
+        let vmaxb = _mm256_set1_ps(max);
+        let mut total_sum = 0.0f64;
+        let mut i = 0usize;
+        // SAFETY: all vector and scalar loads stay within `0..d`.
+        unsafe {
+            while i + 16 <= d {
+                let block_end = (i + SUM_BLOCK).min(d & !15);
+                let mut vsum0 = _mm256_setzero_ps();
+                let mut vsum1 = _mm256_setzero_ps();
+                while i < block_end {
+                    let e0 = exp8(_mm256_sub_ps(_mm256_loadu_ps(src.add(i)), vmaxb));
+                    let e1 = exp8(_mm256_sub_ps(_mm256_loadu_ps(src.add(i + 8)), vmaxb));
+                    vsum0 = _mm256_add_ps(vsum0, e0);
+                    vsum1 = _mm256_add_ps(vsum1, e1);
+                    i += 16;
+                }
+                total_sum += f64::from(hsum(_mm256_add_ps(vsum0, vsum1)));
+            }
+            if i + 8 <= d {
+                let e = exp8(_mm256_sub_ps(_mm256_loadu_ps(src.add(i)), vmaxb));
+                total_sum += f64::from(hsum(e));
+                i += 8;
+            }
+            while i < d {
+                total_sum += f64::from((*src.add(i) - max).exp());
+                i += 1;
+            }
+        }
+        total_sum
+    }
+
+    /// One `LogSoftmax` row: find max, accumulate `sum(exp(src - max))` in
+    /// registers without intermediate `dst` stores, then write `(src - max) - ln(sum)`.
+    ///
+    /// # Safety
+    /// AVX2+FMA must be available. `src` is valid for `d` f32 reads and `dst`
+    /// for `d` f32 writes; the two regions are identical or disjoint.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn log_softmax_row(src: *const f32, dst: *mut f32, d: usize) {
+        unsafe {
+            let ninf = _mm256_set1_ps(f32::NEG_INFINITY);
+            let mut m0 = ninf;
+            let mut m1 = ninf;
+            let mut m2 = ninf;
+            let mut m3 = ninf;
+            let mut i = 0usize;
+            while i + 32 <= d {
+                m0 = _mm256_max_ps(_mm256_loadu_ps(src.add(i)), m0);
+                m1 = _mm256_max_ps(_mm256_loadu_ps(src.add(i + 8)), m1);
+                m2 = _mm256_max_ps(_mm256_loadu_ps(src.add(i + 16)), m2);
+                m3 = _mm256_max_ps(_mm256_loadu_ps(src.add(i + 24)), m3);
+                i += 32;
+            }
+            let mut vmax = _mm256_max_ps(_mm256_max_ps(m0, m1), _mm256_max_ps(m2, m3));
+            while i + 8 <= d {
+                let v = _mm256_loadu_ps(src.add(i));
+                vmax = _mm256_max_ps(v, vmax);
+                i += 8;
+            }
+            let mut max = hmax(vmax);
+            while i < d {
+                let v = *src.add(i);
+                if v > max {
+                    max = v;
+                }
+                i += 1;
+            }
+
+            let vmaxb = _mm256_set1_ps(max);
+            let total_sum = sum_exp_shifted(src, d, max);
+
+            let log_sum = total_sum.ln() as f32;
+            let vlog_sum = _mm256_set1_ps(log_sum);
+            i = 0;
+            while i + 16 <= d {
+                let y0 = _mm256_sub_ps(_mm256_sub_ps(_mm256_loadu_ps(src.add(i)), vmaxb), vlog_sum);
+                let y1 = _mm256_sub_ps(
+                    _mm256_sub_ps(_mm256_loadu_ps(src.add(i + 8)), vmaxb),
+                    vlog_sum,
+                );
+                _mm256_storeu_ps(dst.add(i), y0);
+                _mm256_storeu_ps(dst.add(i + 8), y1);
+                i += 16;
+            }
+            while i + 8 <= d {
+                let y = _mm256_sub_ps(_mm256_sub_ps(_mm256_loadu_ps(src.add(i)), vmaxb), vlog_sum);
+                _mm256_storeu_ps(dst.add(i), y);
+                i += 8;
+            }
+            while i < d {
+                *dst.add(i) = (*src.add(i) - max) - log_sum;
+                i += 1;
+            }
+        }
+    }
+
     /// `exp8` no longer patches its non-finite lanes: `-inf` is caught by the
     /// underflow mask and `NaN` survives the polynomial and the exponent build
     /// on its own. Both are consequences of the arithmetic rather than of an
@@ -955,12 +1170,27 @@ pub(crate) fn softmax_slices(
     axis_dim: usize,
     inner: usize,
 ) {
+    // SAFETY: `MaybeUninit<f32>` is `repr(transparent)` over `f32`, and
+    // `softmax_slices_uninit` writes initialized `f32` values into every element.
+    let out_uninit = unsafe {
+        std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<MaybeUninit<f32>>(), out.len())
+    };
+    softmax_slices_uninit(x, out_uninit, outer, axis_dim, inner);
+}
+
+fn softmax_slices_uninit(
+    x: &[f32],
+    out: &mut [MaybeUninit<f32>],
+    outer: usize,
+    axis_dim: usize,
+    inner: usize,
+) {
     if inner == 1 {
         let len = outer * axis_dim;
-        softmax_rows(&x[..len], &mut out[..len], outer, axis_dim);
+        softmax_rows_uninit(&x[..len], &mut out[..len], outer, axis_dim);
         return;
     }
-    softmax_strided_slices(out, |_, index| x[index], outer, axis_dim, inner);
+    softmax_strided_slices_uninit(x, out, outer, axis_dim, inner);
 }
 
 /// The admitted snapshot is dense; reduction groups are disjoint and finish
@@ -971,6 +1201,40 @@ fn softmax_slices_in_place(data: &mut [f32], outer: usize, axis_dim: usize, inne
         scale_mask_softmax_rows(data, outer, axis_dim, 1.0, None);
     } else {
         softmax_strided_slices(data, |lane, index| lane[index], outer, axis_dim, inner);
+    }
+}
+
+fn softmax_strided_slices_uninit(
+    x: &[f32],
+    out: &mut [MaybeUninit<f32>],
+    outer: usize,
+    axis_dim: usize,
+    inner: usize,
+) {
+    for o in 0..outer {
+        for i in 0..inner {
+            let base = o * axis_dim * inner + i;
+            let mut max = f32::NEG_INFINITY;
+            for a in 0..axis_dim {
+                let v = x[base + a * inner];
+                if v > max {
+                    max = v;
+                }
+            }
+            let mut sum = 0.0f32;
+            for a in 0..axis_dim {
+                let e = (x[base + a * inner] - max).exp();
+                out[base + a * inner].write(e);
+                sum += e;
+            }
+            let inv = 1.0 / sum;
+            for a in 0..axis_dim {
+                // SAFETY: the loop immediately above initialized `out[base + a * inner]`.
+                let slot = &mut out[base + a * inner];
+                let e = unsafe { slot.assume_init_read() };
+                slot.write(e * inv);
+            }
+        }
     }
 }
 
@@ -1095,10 +1359,15 @@ impl SoftmaxKernel {
             let x = to_dense_f32_widen("Softmax", &inputs[0])?;
             // SAFETY: the classifier proves borrowed contiguous aligned f32 X
             // and complete aligned contiguous Host f32 Y, with disjoint ranges.
+            // Writing through `&mut [MaybeUninit<f32>]` stays sound on
+            // uninitialized `HostAllocator` outputs.
             let y = unsafe {
-                std::slice::from_raw_parts_mut(outputs[0].data_ptr_mut::<f32>(), geometry.count)
+                std::slice::from_raw_parts_mut(
+                    outputs[0].data_ptr_mut::<MaybeUninit<f32>>(),
+                    geometry.count,
+                )
             };
-            softmax_slices(&x, y, geometry.outer, geometry.width, geometry.inner);
+            softmax_slices_uninit(&x, y, geometry.outer, geometry.width, geometry.inner);
             Ok(())
         } else {
             // SAFETY: the executor lends exclusive, live, disjoint Host scratch.
@@ -1114,12 +1383,13 @@ impl SoftmaxKernel {
                         to_dense_f32_widen_into("Softmax", &inputs[0], y)?;
                         if output_direct_write_eligible(&outputs[0], geometry.count, &[]) {
                             // SAFETY: the classifier proves complete aligned Host
-                            // f32 Y. Its backing is disjoint from exclusive scratch.
+                            // f32 Y. Its backing is disjoint from exclusive scratch,
+                            // and `&mut [MaybeUninit<f32>]` stays sound on uninit outputs.
                             let output = std::slice::from_raw_parts_mut(
-                                outputs[0].data_ptr_mut::<f32>(),
+                                outputs[0].data_ptr_mut::<MaybeUninit<f32>>(),
                                 geometry.count,
                             );
-                            softmax_slices(
+                            softmax_slices_uninit(
                                 y,
                                 output,
                                 geometry.outer,
@@ -2057,6 +2327,122 @@ mod native_row_boundaries {
         let bytes = unsafe { std::slice::from_raw_parts(base, 40) };
         assert_eq!(bytes[0], 0xa5);
         assert!(bytes[33..].iter().all(|&b| b == 0xa5));
+    }
+
+    #[test]
+    fn softmax_direct_write_accepts_uninitialized_output_buffer() {
+        use crate::kernels::testutil::Owned;
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::{DataType, DeviceId, compute_contiguous_strides};
+
+        // 1. Direct contiguous aligned f32 -> uninit f32 (inner == 1 last axis, width 11).
+        let x_data: Vec<f32> = (0..22).map(|i| (i as f32 - 11.0) * 0.25).collect();
+        let out_shape = [2, 11];
+        let out_strides = [11i64, 1];
+        let x_view = TensorView::new(
+            DevicePtr(x_data.as_ptr().cast()),
+            DataType::Float32,
+            &out_shape,
+            &out_strides,
+            DeviceId::cpu(),
+        );
+        let mut uninit = vec![MaybeUninit::<f32>::uninit(); 22];
+        let mut out_view = TensorMut::new(
+            DevicePtrMut(uninit.as_mut_ptr().cast()),
+            DataType::Float32,
+            &out_shape,
+            &out_strides,
+            DeviceId::cpu(),
+        );
+        SoftmaxKernel {
+            axis: -1,
+            coerce_2d: false,
+        }
+        .execute_in_context(
+            &[x_view],
+            std::slice::from_mut(&mut out_view),
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
+        .unwrap();
+        let got: Vec<f32> = uninit
+            .into_iter()
+            .map(|slot| unsafe { slot.assume_init() })
+            .collect();
+        let mut expected = Owned::zeros_f32(&[2, 11]);
+        SoftmaxKernel {
+            axis: -1,
+            coerce_2d: false,
+        }
+        .execute_prepared(&[x_view], &mut [expected.view_mut()])
+        .unwrap();
+        for (g, w) in got.iter().zip(expected.to_f32()) {
+            assert!((g - w).abs() <= 1e-6, "inner=1: {g} vs {w}");
+        }
+
+        // 2. Direct contiguous aligned f32 -> uninit f32 (inner > 1 interior axis).
+        let x3_data: Vec<f32> = (0..24).map(|i| (i % 5) as f32 - 2.0).collect();
+        let s3 = [2, 3, 4];
+        let st3 = compute_contiguous_strides(&s3).unwrap();
+        let x3_view = TensorView::new(
+            DevicePtr(x3_data.as_ptr().cast()),
+            DataType::Float32,
+            &s3,
+            &st3,
+            DeviceId::cpu(),
+        );
+        let mut uninit3 = vec![MaybeUninit::<f32>::uninit(); 24];
+        let mut out3 = TensorMut::new(
+            DevicePtrMut(uninit3.as_mut_ptr().cast()),
+            DataType::Float32,
+            &s3,
+            &st3,
+            DeviceId::cpu(),
+        );
+        SoftmaxKernel {
+            axis: 1,
+            coerce_2d: false,
+        }
+        .execute_in_context(
+            &[x3_view],
+            std::slice::from_mut(&mut out3),
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(None, None),
+        )
+        .unwrap();
+        let got3: Vec<f32> = uninit3
+            .into_iter()
+            .map(|slot| unsafe { slot.assume_init() })
+            .collect();
+        for o in 0..2 {
+            for i in 0..4 {
+                let sum: f32 = (0..3).map(|a| got3[o * 12 + a * 4 + i]).sum();
+                assert!((sum - 1.0).abs() <= 1e-6, "interior o={o} i={i} sum={sum}");
+            }
+        }
+
+        // 3. Widened bf16 input -> workspace -> direct uninit f32 output.
+        let x_bf16 = Owned::bf16(&[2, 11], &x_data);
+        let mut uninit_bf16 = vec![MaybeUninit::<f32>::uninit(); 22];
+        let mut out_bf16 = TensorMut::new(
+            DevicePtrMut(uninit_bf16.as_mut_ptr().cast()),
+            DataType::Float32,
+            &out_shape,
+            &out_strides,
+            DeviceId::cpu(),
+        );
+        SoftmaxKernel {
+            axis: -1,
+            coerce_2d: false,
+        }
+        .execute_prepared(&[x_bf16.view()], std::slice::from_mut(&mut out_bf16))
+        .unwrap();
+        let got_bf16: Vec<f32> = uninit_bf16
+            .into_iter()
+            .map(|slot| unsafe { slot.assume_init() })
+            .collect();
+        for row in got_bf16.chunks_exact(11) {
+            let sum: f32 = row.iter().sum();
+            assert!((sum - 1.0).abs() <= 1e-5, "bf16->f32 sum={sum}");
+        }
     }
 }
 

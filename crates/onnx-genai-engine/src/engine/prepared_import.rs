@@ -42,8 +42,50 @@ pub struct PreparedModel {
     imported: Option<Arc<PreparedImport>>,
     #[cfg(feature = "native-backend")]
     file_workflow: Option<Arc<crate::pipeline::PreparedFileWorkflow>>,
+    gguf_metadata_cache: std::sync::OnceLock<std::collections::BTreeMap<String, String>>,
 }
 impl PreparedModel {
+    /// Return `ai.ggml.gguf.*` model metadata properties carried by this prepared
+    /// model, reading from the in-memory translated IR graph when imported from
+    /// GGUF or from the ONNX `ModelProto.metadata_props` for file-backed ONNX
+    /// models (cached after the first read, including an empty result).
+    pub fn gguf_model_metadata(&self) -> std::collections::BTreeMap<String, String> {
+        self.gguf_metadata_cache
+            .get_or_init(|| {
+                const PREFIX: &str = "ai.ggml.gguf.";
+                let mut out = std::collections::BTreeMap::new();
+                #[cfg(feature = "native-backend")]
+                if let Some(imported) = &self.imported {
+                    for entry in imported.graph.model_metadata_props.iter() {
+                        if let Some(stripped) = entry.key.strip_prefix(PREFIX) {
+                            out.insert(stripped.to_owned(), entry.value.clone());
+                        }
+                    }
+                    return out;
+                }
+                if self.directory.model_path.is_file()
+                    && self
+                        .directory
+                        .model_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("onnx"))
+                    && let Ok(props) = onnx_runtime_loader::read_model_metadata_props_with_prefix(
+                        &self.directory.model_path,
+                        PREFIX,
+                    )
+                {
+                    for (k, v) in props {
+                        if let Some(stripped) = k.strip_prefix(PREFIX) {
+                            out.insert(stripped.to_owned(), v);
+                        }
+                    }
+                }
+                out
+            })
+            .clone()
+    }
+
     #[cfg(all(test, feature = "native-backend"))]
     pub(crate) fn admitted_gguf_sources_for_test(
         &self,
@@ -146,6 +188,7 @@ impl PreparedModel {
             provider: provider.cloned(),
             imported: None,
             file_workflow: Some(Arc::new(product)),
+            gguf_metadata_cache: std::sync::OnceLock::new(),
         }))
     }
     #[cfg(feature = "native-backend")]
@@ -459,6 +502,7 @@ impl PreparedModel {
             imported: None,
             #[cfg(feature = "native-backend")]
             file_workflow: None,
+            gguf_metadata_cache: std::sync::OnceLock::new(),
         }))
     }
     pub(super) fn resolve_gguf(
@@ -485,6 +529,7 @@ impl PreparedModel {
                 provider: provider.cloned(),
                 imported: Some(imported),
                 file_workflow: None,
+                gguf_metadata_cache: std::sync::OnceLock::new(),
             }))
         }
         #[cfg(not(feature = "native-backend"))]

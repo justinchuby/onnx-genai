@@ -5215,8 +5215,9 @@ fn low_rank_carry_plan(carry_shape: &[usize], aliasing: StateAliasing) -> csa::C
         output: output.to_string(),
     };
     let properties = Some(StateGroupProperties::CompressedAttention {
-        ratio: CompressionRatio::Ratio128,
+        ratio: CompressionRatio::new(128).unwrap(),
         record_format: CompressedRecordFormat::F32,
+        indexed: false,
         recurrence: CompressionRecurrence::Standard,
     });
     let groups = [
@@ -7762,7 +7763,7 @@ fn automatic_sparse_adapter_references_use_actual_factor_count_and_retry_exact_h
     let service = Arc::new(serde_json::from_value(json!({
         "targets":{"kind":"discover","component":"model","source_identity":{"kind":"original_parameter_names","metadata_property":"export.original.parameter"},"source_storage":{"kind":"metadata_property","metadata_property":"explicit.source.axes"}},
         "selection":{"kind":"request","max_adapters":2},"application_capability":"onnx-genai.adapters@1",
-        "artifacts":artifacts,"cache":{"max_entries":2}
+        "artifacts":artifacts
     }))?);
     let authority = std::rc::Rc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,

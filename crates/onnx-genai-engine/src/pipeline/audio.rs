@@ -171,7 +171,6 @@ impl StreamingPcmOutput {
             .with_context(|| format!("audio output '{name}' has no media contract"))?;
         anyhow::ensure!(
             output.role == WorkflowOutputRole::Audio
-                && output.family_authored
                 && output.family == WorkflowOutputFamily::Materialized
                 && output.stage == OutputStage::PreAdapter
                 && output.contract.dtype == "float32",
@@ -946,10 +945,7 @@ mod tests {
     fn speech_delivery_capability_requires_buffered_pcm16_wav_audio() {
         let metadata: InferenceMetadata = serde_yaml::from_str(
             r#"
-schema_version: "1"
-model:
-  kind: pipeline
-  artifacts: []
+schema_version: v1
 pipeline:
   workflow:
     manifest: {}
@@ -990,10 +986,7 @@ pipeline:
         // output by name so the caller can bind exactly one.
         let metadata: InferenceMetadata = serde_yaml::from_str(&format!(
             r#"
-schema_version: "1"
-model:
-  kind: pipeline
-  artifacts: []
+schema_version: v1
 pipeline:
   workflow:
     manifest: {{}}

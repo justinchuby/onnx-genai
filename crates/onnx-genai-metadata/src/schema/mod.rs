@@ -46,8 +46,7 @@ pub use weights::*;
     deny_unknown_fields,
     title = "ONNX Inference Metadata",
     description = "Portable, runtime-agnostic inference metadata for ONNX generative models. The v1 top-level surface is closed; executable composite packages use pipeline.workflow.",
-    extend("$id" = "https://github.com/onnx/onnx/issues/8184"),
-    transform = schema_helpers::inference_metadata_constraints
+    extend("$id" = "https://github.com/onnx/onnx/issues/8184")
 )]
 pub struct InferenceMetadata {
     /// Schema version of this inference-metadata document, e.g. `"v1.1"`.
@@ -235,24 +234,16 @@ mod schema_vocabulary {
     );
 
     extensible_string!(
-        /// Scalar dtype vocabulary with common ONNX and runtime aliases.
+        /// Canonical ONNX scalar dtype vocabulary.
         DType,
         dtype,
         DTYPE,
         [
             "float32",
-            "fp32",
             "float16",
-            "fp16",
-            "half",
             "bfloat16",
-            "bf16",
             "float8_e4m3fn",
-            "fp8_e4m3fn",
-            "float8_e4m3",
-            "fp8_e4m3",
             "float8_e5m2",
-            "fp8_e5m2",
             "int8",
             "uint8",
             "int4",
@@ -261,40 +252,40 @@ mod schema_vocabulary {
     );
 
     extensible_string!(
-        /// Tensor-boundary dtype vocabulary, including non-numeric pipeline values.
+        /// Canonical ONNX tensor-boundary dtype vocabulary, including non-numeric pipeline values.
         TensorDType,
         tensor_dtype,
         TENSOR_DTYPE,
         [
             "float32",
-            "fp32",
             "float16",
-            "fp16",
             "bfloat16",
-            "bf16",
             "float8_e4m3fn",
             "float8_e5m2",
             "int64",
             "int32",
+            "int16",
             "int8",
             "uint8",
+            "uint16",
+            "uint32",
+            "uint64",
+            "int4",
+            "uint4",
             "bool",
             "string"
         ]
     );
 
     extensible_string!(
-        /// Weight precision and quantization-recipe vocabulary.
+        /// Canonical ONNX weight precision and quantization-recipe vocabulary.
         Precision,
         precision,
         PRECISION,
         [
             "float32",
-            "fp32",
             "float16",
-            "fp16",
             "bfloat16",
-            "bf16",
             "float8_e4m3fn",
             "float8_e5m2",
             "int8",
@@ -516,38 +507,6 @@ mod schema_helpers {
     use schemars::Schema;
     use serde_json::json;
 
-    /// Publish the retired `model.io` block's rejection in the JSON schema.
-    ///
-    /// `ModelCapabilities` does not deny unknown fields, so a validator working
-    /// from the schema alone would silently accept `model.io` and a producer
-    /// would not learn it had published an unloadable package until a runtime
-    /// refused it. The constraint therefore forbids the key outright — the same
-    /// rule `parser::reject_retired_model_io` enforces, so the published schema
-    /// and the loader cannot disagree about what is valid.
-    ///
-    /// An earlier revision forbade `model.io` only *beside* a `pipeline`, from
-    /// when the block was still an import-only source. It is not a source at
-    /// all now, so the narrower rule would accept exactly the documents the
-    /// loader rejects.
-    pub(super) fn inference_metadata_constraints(schema: &mut Schema) {
-        schema
-            .ensure_object()
-            .entry("allOf")
-            .or_insert_with(|| json!([]))
-            .as_array_mut()
-            .expect("allOf inserted as an array")
-            .push(json!({
-                "not": {
-                    "required": ["model"],
-                    "properties": {
-                        "model": {
-                            "required": ["io"]
-                        }
-                    }
-                }
-            }));
-    }
-
     pub(super) fn loop_state_pair(schema: &mut Schema) {
         let required = schema
             .ensure_object()
@@ -560,24 +519,6 @@ mod schema_helpers {
                 required.push(json!(property));
             }
         }
-    }
-
-    pub(super) fn proposal_type(schema: &mut Schema) {
-        extensible_string_enum(
-            schema,
-            &[
-                "eagle",
-                "eagle3",
-                "eagle-3",
-                "peagle",
-                "p-eagle",
-                "mtp",
-                "dflash",
-                "d-flash",
-                "shared_kv",
-                "shared-kv",
-            ],
-        );
     }
 
     pub(super) fn attention_type(schema: &mut Schema) {

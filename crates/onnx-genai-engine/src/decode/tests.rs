@@ -8,9 +8,7 @@ use super::metadata::{
 };
 use super::step::{build_position_step, decode_step_layout};
 use super::values::{slice_value_axis, zero_state_value};
-use onnx_genai_metadata::{
-    AttentionConfig, InferenceMetadata, ModelCapabilities, RuntimeConfigurable,
-};
+use onnx_genai_metadata::{AttentionConfig, InferenceMetadata, ModelCapabilities};
 use onnx_genai_model_io::Value;
 use onnx_genai_model_io::{DataType, TensorInfo};
 
@@ -102,14 +100,12 @@ fn gqa_attention() -> AttentionConfig {
 fn model_capabilities(
     attention: AttentionConfig,
     max_sequence_length: Option<usize>,
-    runtime_configurable: Option<RuntimeConfigurable>,
 ) -> ModelCapabilities {
     ModelCapabilities {
         target_verification: Default::default(),
         vocab_size: None,
         attention: Some(attention),
         max_sequence_length,
-        runtime_configurable,
         sharding: None,
         mixture_of_experts: None,
     }
@@ -140,7 +136,7 @@ fn sliding_window_metadata_is_consumed_and_validated() {
     let mut attention = gqa_attention();
     attention.sliding_window = Some(4096);
     let mut metadata = empty_metadata();
-    metadata.model = Some(model_capabilities(attention, Some(131_072), None));
+    metadata.model = Some(model_capabilities(attention, Some(131_072)));
     assert_eq!(sliding_window_from_metadata(&metadata).unwrap(), Some(4096));
 
     let mut invalid = metadata.clone();

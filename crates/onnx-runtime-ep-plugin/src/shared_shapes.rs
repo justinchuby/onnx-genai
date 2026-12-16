@@ -121,15 +121,9 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
     }
     if node.domain() == onnx_runtime_ir::gguf_functions::DOMAIN
         && opset == 1
-        && matches!(
-            node.verified_function_specialization()
-                .map(std::num::NonZeroU8::get),
-            Some(
-                onnx_runtime_ir::gguf_functions::PACKED_MUL_MAT_TAG
-                    | onnx_runtime_ir::gguf_functions::PACKED_EXPERT_MLP_TAG
-                    | onnx_runtime_ir::gguf_functions::PACKED_ROUTED_TAG
-            )
-        )
+        && node
+            .verified_function_specialization()
+            .is_some_and(|tag| onnx_runtime_ir::gguf_functions::is_verified_tag(tag.get()))
     {
         return Some(&[]);
     }
@@ -157,6 +151,12 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
                 | "LinearAttention"
         )
         && opset == 1
+    {
+        return Some(&[]);
+    }
+    if node.domain() == onnx_runtime_ir::linalg_ops::TORCH_ATEN_DOMAIN
+        && onnx_runtime_ir::linalg_ops::OPS.contains(&op)
+        && opset == onnx_runtime_ir::linalg_ops::OPSET
     {
         return Some(&[]);
     }

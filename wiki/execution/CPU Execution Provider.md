@@ -10,7 +10,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-17
-updated: 2026-12-15
+updated: 2026-12-16
 ---
 
 # CPU Execution Provider
@@ -59,6 +59,19 @@ CPU EP 包含:
 - 分块/寄存器分片(register-tiled)的 GEMM 与 SIMD 后端;
 - 量化 matmul 与 MoE kernel;
 - attention、normalization、索引与数据搬移 kernel;
+- 全量超越激活、归约与归一化 SIMD 微核（按算子与布局选择快速路径）：
+  - `simd_activations` / `simd_activations_neon` 与 `activations.rs` 在 x86_64 AVX2+FMA 与 AArch64 NEON 上均覆盖 `erf`、`erf_gelu`、`erf_gelu_bias`、`tanh`、`tanh_gelu`、`tanh_gelu_bias`（`FastGelu`）、`sigmoid`、`exp`、`quick_gelu`、`log`、`mish`、`selu`、`elu`、`celu`、`softplus`（无抵消 Sterbenz/Kahan `log1p`）、`sin`、`cos`（4-part Cody-Waite `pi/2` 归约）与 `silu`（x86_64 按 AVX-512F+FMA -> AVX2+FMA -> scalar 分级）；其中经 `prepare_mapped_reading` 的一元算子在连续 16-bit 输出上支持 L1 分块融合窄化（x86 `Float16` 另需 F16C），而 `BiasGelu`/带偏置 `FastGelu` 按行广播偏置并在满足直写条件的 `Float32` 输出上走按行暂存、16-bit 输出先写入稠密 `f32` 缓冲再窄化；其余三角与双曲一元算子（`Tan`/`Sinh`/`Cosh`/`Asin`/`Acos`/`Atan`/`Asinh`/`Acosh`/`Atanh`）经 `run_chunked_fn` 接入 `task_runtime` 并行；
+  - `where_op.rs`、`logical.rs`、`dense_elementwise.rs` 与 `cast.rs`：
+    - `where_op.rs` 与 `logical.rs` 支持尾轴广播折叠、零拷贝 `Cow` 借用、`MaybeUninit<u8>` 直写、NEON/AVX2 向量化（`1/2/4` 字节 `Where`、`Not`、`And`/`Or`/`Xor`/`Eq`、`f32`/`i32` 比较）与 `task_runtime::chunk_runs_mut` 并行；
+    - `dense_elementwise.rs`（`Relu`/`Clip`）在 x86_64 上具备 32-lane 展开的 AVX2 微核（常量前置以保证与标量 `PartialOrd` 逐比特一致的 NaN 传播与 `-0.0` 语义），内置算子经受控 `DirectUninitOp` 直接写入 `&mut [MaybeUninit<f32>]` 省去栈拷贝，`f16`/`bf16` 统一复用 `dtype.rs` 的 L1 分块编解码，并在大张量（`>= 64 Ki` 元素）上按 1024 元素对齐边界经 `task_runtime::chunk_runs_mut` 并行（受 `FPCR.AH` / `stmxcsr` 标准浮点模式门控）；
+    - `cast.rs` 具备 L1 分块 SIMD `Float16 <-> BFloat16`（x86_64 F16C+AVX2 与小端 AArch64 NEON）、`FPCR` 门控并行 `Cast` 与同类型定宽整数 `copy_to_uninit` 直写；
+  - `softmax` / `softmax_neon` 与 `log_softmax` 共享 `exp4`/`exp8` 多项式，其中 `LogSoftmax` 的连续 AVX2/NEON 行在 256 元素块内以 `f32` 累加再折入 `f64`（标量行与 `inner != 1` 保持 `f32`）、省去中间 `dst` 写回，并在多行 workspace 上支持 `inner == 1` 并行；
+  - `layernorm`、`norm_ops`（`GroupNormalization`/`InstanceNormalization` 覆盖 AVX-512F/AVX2/NEON，`PRelu` 标量斜率覆盖 AVX2/NEON）与统一的连续块 `[outer, red, inner]` 浮点归约引擎（`reduce.rs` + `reduce_ops.rs` 覆盖 `ReduceMean` 与全部 9 个 `Reduce*` 算子）按算子组合 SIMD、`task_runtime` 多线程与数值保护（如 `Sum`/`Mean`/`LogSum` 的 `f64` 溢出恢复、`inner == 1` 的 `f64`-lane `Prod` 以及 `inner > 1` 的栈分块 `f64` `LogSumExp`）；
+  - 量化投影、注意力与运行时调度：
+    - `block_quantized_matmul/fused_fp32.rs`（AVX2+FMA `0 ULP` 比特精确微核）统一覆盖 `rows == 1` / `rows == 2` / `rows >= 3` 及全部合法打包块宽（`qk = 1/32/64/128/256`，含 `F8E4M3`/`Nvfp4`/`Q2_0`/`Q1_0`），经原始指针安全直写未初始化目标并保留无 bias `-0.0` 符号位；
+    - `packed_projection/{q8_0_rows8,q6_k_rows8}.rs` 提供受 `DerivedWeightMemory` 治理的 8 行重排布局、并行 repack、AVX-512BW+VNNI `rows16`/`rows8`/GEMM 与非饱和 AVX2 `Q8_0` 点积、融合 M=1 `SwiGLU` 分条，以及 `simd_quant.rs` 的位精确 NEON（`FRINTA`）/AVX2 `MatMulNBits` 激活量化器；`sdpa/storage.rs` 支持单遍 `kv_head` 分区的 GQA F16 decode（`d=64`/`d=128`）与 AVX-512 decode softmax；
+    - `pkg.gguf` 打包投影与 MoE 路径分工执行：对支持格式且绑定常量权重的 Float32 `pkg.gguf::MulMat`，`AffineMatMulFusion` 将其降级为 `BlockQuantizedMatMul` 并解锁稠密 packed 融合（`parameter_overlay` 的 GGUF LoRA 流式证明则独立准入经校验的 `Q8_0`/`Q4_K` `pkg.gguf::MulMat`）；分组 MoE 则由 `SpecializeGgufFunctions` 直接特化为 `PackedGroupedSwiGLU` / `PackedExpertMlp`，通过零拷贝连续 `f32` 借用、每 worker 复用 scratch、SIMD SiLU 与 `task_runtime`（兼容显式 Rayon 池限流）执行；
+    - `task_runtime/pool.rs` 通过 `SeqCst` 休眠 worker 计数在自旋期间跳过不必要的唤醒系统调用；`onnx-runtime-session` 执行器在 `dispatch.rs` 中对落入 `64 KiB–16 MiB` 区间且非图输出、非私有 host arena 的内部 host 可访问输出按 `64 KiB` / `256 KiB` / `1 MiB` 粒度向上取整分桶，并在容量大于逻辑大小时通过 `buffer_logical_lens` 独立追踪精确逻辑长度；同时在 `materialize_initializers` 中对 host 可访问 EP 上非空、无生产者且不可覆盖的只读内联/外部初始化器按 `host_dtype_alignment` 直接借用，减少不必要的对齐拷贝。
 - EP 专属的融合/优化 pass;
 - host 并行、decode 亲和性与 NUMA 感知支持;
 - 权重卸载(offload)放置与 host-cache 机制。
@@ -93,6 +106,32 @@ CPU 性能可能会使用:
 > 如果它的存活超过一次 kernel 调用,并且随权重或线程数增长,那么它必须在分配
 > 之前声明、按实际占用记账,并在被拒绝时有正确的回退。
 
+## 未初始化输出与直写健全性契约
+
+`HostAllocator` 与 ORT 分配的输出缓冲区默认**未初始化**。CPU EP 所有直接写入
+输出张量的快速路径（elementwise、activations、normalization、RoPE、softmax、
+reduction、pooling、GEMM、MatMul、MatMulNBits、QLinearMatMul、Attention、
+LinearAttention、CausalConv 与 PackedGroupedMatMul）共同遵守核心不变量——
+**绝不在未初始化内存上构造 `&mut [T]`**，具体按路径采用三种机制实现：
+
+1. **类型化未初始化直写**：elementwise、activations、normalization、RoPE、softmax、
+   reduction、GEMM、QLinearMatMul、CausalConv、LinearAttention 等路径直接写入
+   `&mut [MaybeUninit<T>]` 或通过原始指针 `copy_nonoverlapping` 写入；
+2. **延迟初始化提交槽（`OutputSlot`）**：`MatMul`、`FusedMatMulBias`、`FusedGemm`
+   与 `MatMulNBits` 通过 `matmul::operation::OutputSlot` 将 `DirectUninit` 零初始化
+   延迟到全部可失败校验（操作数校验、Host 内存准入、`g_idx` 边界检查）成功之后，
+   保证出错时不污染调用方输出；`PackedGroupedMatMul` 同样在路由校验全部完成后才通过
+   原始指针零初始化直写目标；
+3. **前置校验、保守别名与多输出隔离**：进入直写前先完成 `validate()`、非空/对齐与
+   溢出安全字节区间检查；对可能带负步幅或填充步幅的输入，使用保守包围区间检查
+   `view_may_overlap_output` 决定是否退回 staging，对多输出算子（如 `CausalConvWithState`
+   的 `output` 与 `present_state`）额外检查输出间不重叠。
+
+这些直写路径配套有针对性 Miri 回归测试，在本地均通过 Stacked Borrows 与 Tree Borrows
+检查（CI 工作流 `miri.yml` 运行 workspace Miri 套件并在 `task_runtime` 嵌套测试上
+显式启用 `-Zmiri-tree-borrows`）；跨平台 SIMD/内联汇编与平台加速库（Accelerate/BNNS）
+通过 `not(miri)` 门控，使同一套内存契约可在 Miri 中直接验证。
+
 ## 正确性与性能门槛
 
 一次优化应当保持:
@@ -118,5 +157,6 @@ ORT CPU EP 或另一个强基线。
 ## 相关笔记
 
 - [[execution/Execution Provider Contract]]
+- [[architecture/Quantization and Packed Formats]]
 - [[performance/Performance Engineering Playbook]]
 - [[memory/Memory Management for Beginners]]

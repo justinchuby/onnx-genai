@@ -132,13 +132,13 @@ fn assert_heterogeneous_compressed_fixture(
     for (name, ratio, format, dtype) in [
         (
             "compressed_records.0",
-            CompressionRatio::Ratio4,
+            CompressionRatio::new(4).unwrap(),
             CompressedRecordFormat::Fp8E4m3Block64,
             "uint8",
         ),
         (
             "compressed_records.1",
-            CompressionRatio::Ratio128,
+            CompressionRatio::new(128).unwrap(),
             CompressedRecordFormat::F32,
             "float32",
         ),
@@ -280,8 +280,7 @@ fn rebuilding_each_package_reproduces_its_abi() {
         });
         let mut rebuilt_metadata = onnx_genai_metadata::schema::InferenceMetadata::default();
         if !expected_compressed.is_empty() {
-            rebuilt_metadata.schema_version =
-                Some(onnx_genai_metadata::COMPRESSED_STATE_SCHEMA_VERSION.to_string());
+            rebuilt_metadata.schema_version = Some(onnx_genai_metadata::SCHEMA_VERSION.to_string());
             rebuilt_metadata.package = metadata.package.clone();
         }
         rebuilt_metadata.pipeline = Some(onnx_genai_metadata::schema::PipelineSpec {

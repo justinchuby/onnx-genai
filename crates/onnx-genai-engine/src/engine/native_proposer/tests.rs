@@ -611,7 +611,7 @@ fn draft_directory_with_limit(
     )?;
     let metadata_path = fixture.root.path().join("inference_metadata.json");
     let mut authored = serde_json::json!({
-        "schema_version": "v1.6", "model": {"vocab_size":3,"max_sequence_length":limit},
+        "schema_version": "v1", "model": {"vocab_size":3,"max_sequence_length":limit},
         "package": {"tokenizer":{"special_tokens":{"eos_token_id":[0]}}},
         "pipeline": {"workflow":workflow}
     });

@@ -371,8 +371,23 @@ fn reshape_packed_projection(graph: &mut Graph, mut projection: Node) -> Result<
         )
     };
     let matrix_shape = int64_vector(graph, &[-1, depth]);
-    let matrix = emit_float_node(graph, "Reshape", 14, vec![Some(x), Some(matrix_shape)]);
-    let value = graph.create_value(DataType::Float32, vec![]);
+    let x_dtype = match graph.value(x).dtype() {
+        DataType::Undefined => DataType::Float32,
+        other => other,
+    };
+    let y_dtype = match graph.value(y).dtype() {
+        DataType::Undefined => DataType::Float32,
+        other => other,
+    };
+    let matrix = emit_node(
+        graph,
+        "Reshape",
+        14,
+        vec![Some(x), Some(matrix_shape)],
+        x_dtype,
+        [],
+    );
+    let value = graph.create_value(y_dtype, vec![]);
     graph.mark_value_shape_unknown(value);
     projection.inputs[0] = Some(matrix);
     projection.outputs[0] = Some(value);
@@ -412,10 +427,10 @@ fn lower_projection(graph: &Graph, node: &Node) -> Result<Node, String> {
         }
     };
     let [Some(y)] = node.outputs.as_slice() else {
-        return Err("provide one FLOAT output".into());
+        return Err("provide one floating-point output".into());
     };
     if let Some(key) = node.attributes.keys().find(|key| {
-        !(matches!(key.as_str(), "format" | "shape")
+        !(matches!(key.as_str(), "format" | "shape" | "output_dtype")
             || key.as_str() == crate::packed_arithmetic::ATTRIBUTE)
     }) {
         return Err(format!(
@@ -464,10 +479,22 @@ fn lower_projection(graph: &Graph, node: &Node) -> Result<Node, String> {
         }
         Ok(())
     };
+    const FLOAT_DTYPES: &[DataType] = &[DataType::Float32, DataType::Float16, DataType::BFloat16];
     let x_rank = routes.map_or(Ok(dense_rank), |ids| routed_activation_rank(graph, x, ids))?;
-    check_port(x, "X", &[DataType::Float32], x_rank)?;
+    check_port(x, "X", FLOAT_DTYPES, x_rank)?;
     check_port(bank, "weights", &[DataType::Uint8], 1)?;
-    check_port(*y, "Y", &[DataType::Float32], output_rank)?;
+    check_port(*y, "Y", FLOAT_DTYPES, output_rank)?;
+    let y_dtype = graph.value(*y).dtype();
+    if y_dtype != DataType::Undefined
+        && node.attr("output_dtype").is_some()
+        && y_dtype != metadata.dtype()
+    {
+        return Err(format!(
+            "Y has {:?} but output_dtype is {:?}",
+            y_dtype,
+            metadata.dtype()
+        ));
+    }
 
     let dim = |id, axis: usize| {
         graph
@@ -526,6 +553,15 @@ fn lower_projection(graph: &Graph, node: &Node) -> Result<Node, String> {
     lowered.domain = RUNTIME_DOMAIN.into();
     lowered.op_type = op.into();
     lowered.version = Some(1);
+    if y_dtype != DataType::Undefined
+        && node.attr("output_dtype").is_none()
+        && y_dtype != DataType::Float32
+    {
+        lowered.attributes.insert(
+            "output_dtype".into(),
+            Attribute::Int(i64::from(y_dtype.to_onnx())),
+        );
+    }
     Ok(lowered)
 }
 

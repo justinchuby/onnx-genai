@@ -405,6 +405,8 @@ impl super::weight_cache::WeightCacheKey for Rows8Key {
 fn load_rows8(
     cache: &WeightCache<Rows8Key, Vec<u8>>,
     key: &Rows8Key,
+    arithmetic: ActivationArithmetic,
+    format: BlockFormat,
     packed: &[u8],
     k: usize,
     n: usize,
@@ -413,7 +415,7 @@ fn load_rows8(
         return Ok(Some(weight));
     }
     match cache.load_group(&[WeightSpec::cached(key)?], |_, target| {
-        packed_projection::q8_k_rows8::repack(packed, k, n, target)
+        packed_projection::q8_k_rows8::repack_for(arithmetic, format, packed, k, n, target)
     })? {
         WeightLoad::Ready(mut loaded) => Ok(Some(loaded.weights.remove(0))),
         WeightLoad::Declined(reason) => {
@@ -427,13 +429,14 @@ fn load_rows8(
     }
 }
 
-/// Governed persistent rows8 repack for one explicit-q8_k Q4_K weight slot of
-/// a fused operator bank: the same identity, [`Rows8Key`] and derived-weight
-/// admission as standalone BlockQuantizedMatMul, owned per bank so each
-/// constant bank weight is repacked at most once.
+/// Governed persistent rows8 repack for one explicit integer (`q8_k` / `q8_0`)
+/// weight slot of a fused operator bank: the same identity, [`Rows8Key`] and
+/// derived-weight admission as standalone BlockQuantizedMatMul, owned per bank
+/// so each constant bank weight is repacked at most once.
 pub(super) struct Rows8Bank {
     identity: DenseWeightIdentity,
     cache: WeightCache<Rows8Key, Vec<u8>>,
+    arithmetic: ActivationArithmetic,
     format: BlockFormat,
     k: usize,
     n: usize,
@@ -441,7 +444,9 @@ pub(super) struct Rows8Bank {
 }
 impl Rows8Bank {
     pub(super) fn can_share_with(&self, other: &Self) -> Result<bool> {
-        if (self.format, self.k, self.n) != (other.format, other.k, other.n) {
+        if (self.arithmetic, self.format, self.k, self.n)
+            != (other.arithmetic, other.format, other.k, other.n)
+        {
             return Ok(false);
         }
         if !self.cache.shares_source_with(&other.cache) {
@@ -452,17 +457,19 @@ impl Rows8Bank {
         Ok(true)
     }
 
-    /// `None` unless `format`/`k`/`n` admit the rows8 repack.
+    /// `None` unless `arithmetic`/`format`/`k`/`n` admit the rows8 repack.
     pub(super) fn new(
         memory: crate::DerivedWeightMemory,
+        arithmetic: ActivationArithmetic,
         format: BlockFormat,
         k: usize,
         n: usize,
     ) -> Option<Self> {
-        let bytes = packed_projection::q8_k_rows8::bytes(format, k, n)?;
+        let bytes = packed_projection::q8_k_rows8::bytes_for(arithmetic, format, k, n)?;
         Some(Self {
             identity: Default::default(),
             cache: WeightCache::new(memory, usize::MAX),
+            arithmetic,
             format,
             k,
             n,
@@ -487,7 +494,15 @@ impl Rows8Bank {
                 })?,
             bytes: self.bytes,
         };
-        load_rows8(&self.cache, &key, packed, self.k, self.n)
+        load_rows8(
+            &self.cache,
+            &key,
+            self.arithmetic,
+            self.format,
+            packed,
+            self.k,
+            self.n,
+        )
     }
 
     #[cfg(test)]
@@ -924,10 +939,15 @@ impl BlockQuantizedMatMulKernel {
     fn retains_derived_weights(&self) -> bool {
         match self.arithmetic {
             ActivationArithmetic::Float32 => self.node_state.cache.byte_limit() > 0,
-            ActivationArithmetic::Q8K => {
-                packed_projection::q8_k_rows8::bytes(self.format, self.k, self.n).is_some()
+            ActivationArithmetic::Q8K | ActivationArithmetic::Q8_0 => {
+                packed_projection::q8_k_rows8::bytes_for(
+                    self.arithmetic,
+                    self.format,
+                    self.k,
+                    self.n,
+                )
+                .is_some()
             }
-            ActivationArithmetic::Q8_0 => false,
         }
     }
 
@@ -1308,7 +1328,8 @@ impl BlockQuantizedMatMulKernel {
                             result_elements,
                         )
                     };
-                    packed_projection::q8_k_rows8::project(
+                    packed_projection::q8_k_rows8::project_for(
+                        self.arithmetic,
                         self.format,
                         packed,
                         rows8.as_slice(),
@@ -1324,7 +1345,8 @@ impl BlockQuantizedMatMulKernel {
                     return Ok(());
                 }
                 let result = output_staging.initialized_prefix(result_elements)?;
-                packed_projection::q8_k_rows8::project(
+                packed_projection::q8_k_rows8::project_for(
+                    self.arithmetic,
                     self.format,
                     packed,
                     rows8.as_slice(),
@@ -1401,18 +1423,21 @@ impl BlockQuantizedMatMulKernel {
         write_dense_f32_narrow(OP, &mut outputs[0], result)
     }
 
-    /// The governed persistent rows8 repack for an explicit q8_k Q4_K
-    /// projection with a constant weight, built once per weight identity.
+    /// The governed persistent rows8 repack for an explicit integer
+    /// (`q8_k` / `q8_0`) projection with a constant weight, built once per
+    /// weight identity.
     fn rows8_weight(
         &self,
         view: &TensorView,
         source: &PackedByteSource,
         packed: &[u8],
     ) -> Result<Option<Arc<super::weight_cache::GrantedWeight<Vec<u8>>>>> {
-        if self.arithmetic != ActivationArithmetic::Q8K || !self.packed_b_constant {
+        if !self.packed_b_constant {
             return Ok(None);
         }
-        let Some(bytes) = packed_projection::q8_k_rows8::bytes(self.format, self.k, self.n) else {
+        let Some(bytes) =
+            packed_projection::q8_k_rows8::bytes_for(self.arithmetic, self.format, self.k, self.n)
+        else {
             return Ok(None);
         };
         let key = Rows8Key {
@@ -1427,7 +1452,15 @@ impl BlockQuantizedMatMulKernel {
             )?,
             bytes,
         };
-        load_rows8(&self.node_state.rows8, &key, packed, self.k, self.n)
+        load_rows8(
+            &self.node_state.rows8,
+            &key,
+            self.arithmetic,
+            self.format,
+            packed,
+            self.k,
+            self.n,
+        )
     }
 
     #[cfg(test)]
@@ -1779,7 +1812,7 @@ pub(super) fn linear_packed_prepared(
     scratch: &mut ProjectionScratch<'_>,
     output: &mut [f32],
 ) -> Result<()> {
-    if fused_fp32::available() {
+    if fused_fp32::available_for(format) {
         return fused_fp32::linear_packed_prepared_fused(
             format,
             packed,
@@ -1835,7 +1868,7 @@ fn linear_packed_grouped(
     out_features: usize,
     bias: Option<&[f32]>,
 ) -> Result<Vec<f32>> {
-    if fused_fp32::available() {
+    if fused_fp32::available_for(format) {
         let plan = projection_plan();
         let [cols, dec] = plan.workspace_elements(rows, in_features, out_features)?;
         let mut backing = vec![0.0f32; cols + dec];
@@ -2018,8 +2051,8 @@ pub(super) unsafe fn project_col_strip_serial(
     if rows == 0 || col_len == 0 {
         return Ok(());
     }
-    if fused_fp32::available() {
-        // SAFETY: `fused_fp32::available()` is true and caller verified `dst_ptr` bounds.
+    if fused_fp32::available_for(format) {
+        // SAFETY: `fused_fp32::available_for(format)` is true and caller verified `dst_ptr` bounds.
         unsafe {
             fused_fp32::project_col_strip_avx2(
                 format,
@@ -2040,18 +2073,19 @@ pub(super) unsafe fn project_col_strip_serial(
     }
 
     if in_features == 0 {
+        let bias_strip = bias.map(|b| &b[col_start..col_start + col_len]);
         for r in 0..rows {
-            // SAFETY: caller verified `dst_ptr` bounds.
-            let dst_row = unsafe {
-                std::slice::from_raw_parts_mut(
-                    dst_ptr.add(r * dst_stride + dst_col_offset),
-                    col_len,
-                )
-            };
-            if let Some(b) = bias {
-                dst_row.copy_from_slice(&b[col_start..col_start + col_len]);
-            } else {
-                dst_row.fill(0.0);
+            // SAFETY: caller verified `dst_ptr` owns `dst_col_offset..+col_len` per row;
+            // `bias_strip` is bounds-checked above and raw-pointer writes keep uninit destinations sound.
+            unsafe {
+                let row_ptr = dst_ptr.add(r * dst_stride + dst_col_offset);
+                if let Some(strip) = bias_strip {
+                    std::ptr::copy_nonoverlapping(strip.as_ptr(), row_ptr, col_len);
+                } else {
+                    for c in 0..col_len {
+                        row_ptr.add(c).write(0.0);
+                    }
+                }
             }
         }
         return Ok(());
@@ -2079,12 +2113,13 @@ pub(super) unsafe fn project_col_strip_serial(
         let col = col_start + local_c;
         decode_row(col, w_buf)?;
         super::matmul::gemm_bt_serial(input, w_buf, col_out, rows, in_features, 1)?;
-        let b_val = bias.map_or(0.0, |b| b[col]);
+        let b_val = bias.map(|b| b[col]);
         let dst_c = dst_col_offset + local_c;
         for (r, &val) in col_out.iter().enumerate() {
+            let out = if let Some(b) = b_val { val + b } else { val };
             // SAFETY: caller verified `dst_ptr` owns `r * dst_stride + dst_c`.
             unsafe {
-                *dst_ptr.add(r * dst_stride + dst_c) = val + b_val;
+                dst_ptr.add(r * dst_stride + dst_c).write(out);
             }
         }
     }

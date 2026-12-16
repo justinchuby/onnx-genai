@@ -45,7 +45,7 @@ mod systemone_decisions {
             &std::fs::read_to_string(root.join("inference_metadata.yaml")).unwrap(),
         )
         .unwrap();
-        metadata["schema_version"] = serde_yaml::Value::String("v1.11".into());
+        metadata["schema_version"] = serde_yaml::Value::String("v1".into());
         metadata["profiles"]["decision_head"]["decision"]["input_policy"] = serde_yaml::to_value(json!({
             "state":"payload",
             "instructions":{"kind":"optional","default":"the","payload":"text"},

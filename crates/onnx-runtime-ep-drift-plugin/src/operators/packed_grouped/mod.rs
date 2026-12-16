@@ -188,6 +188,29 @@ pub(super) fn accepts(node: &Node) -> bool {
     matches(node) && projection_metadata(node).is_ok()
 }
 
+pub(super) fn accepts_dtypes(node: &Node, dtypes: &[DataType]) -> bool {
+    let Ok(metadata) = projection_metadata(node) else {
+        return false;
+    };
+    let input_count = metadata.input_count();
+    let bank_count = input_count - usize::from(metadata.mixture.is_some());
+    matches(node)
+        && node.inputs().len() == input_count
+        && node.inputs().iter().all(Option::is_some)
+        && matches!(node.outputs(), [Some(_)])
+        && dtypes.len() == input_count
+        && matches!(
+            dtypes.get(..bank_count),
+            Some([
+                DataType::Float32,
+                DataType::Uint8,
+                DataType::Int32 | DataType::Int64,
+                remaining @ ..
+            ]) if remaining.iter().all(|dtype| *dtype == DataType::Uint8)
+        )
+        && (metadata.mixture.is_none() || dtypes.get(bank_count) == Some(&DataType::Float32))
+}
+
 pub(crate) fn accepts_graph(node: &Node) -> bool {
     accepts(node)
 }

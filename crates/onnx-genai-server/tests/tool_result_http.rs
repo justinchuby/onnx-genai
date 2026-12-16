@@ -55,7 +55,7 @@ fn fixture(vision: bool) -> (tempfile::TempDir, axum::Router) {
     // Tool history is admitted only under an explicit package protocol. This
     // fixture supplies that contract; production must never infer one.
     metadata["package"]["tokenizer"]["special_tokens"]["eos_token_id"] = json!([3]);
-    metadata["schema_version"] = json!("v1.3");
+    metadata["schema_version"] = serde_json::json!("v1");
     metadata["package"]["tool_protocol"] = json!({"identity":"tagged-json","version":"v1"});
     tool_fixture::complete_tokenizer(root.path(), &mut metadata);
     std::fs::write(path, serde_yaml::to_string(&metadata).unwrap()).unwrap();

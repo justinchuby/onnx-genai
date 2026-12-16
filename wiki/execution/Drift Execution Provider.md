@@ -93,8 +93,13 @@ flowchart TB
      initializer 元数据；配合 `src/drift/graph.rs` 中可由 `ConstantFolding` 求值的 `INT64`
      形状/参数子图、`CastLike` 归一化、平铺半精度/整型 `Gather` 与零元素 `Concat` 裁剪，
      基于 initializer 存放形状参数的标准 ONNX Transformer/Diffusion 模型也可整图编译。
-   - 常规 KV 推理应优先使用定容原地 KV；`NXRT_DRIFT_ALLOW_DYNAMIC_KV=1` 仅用于放行遗留
-     动态增长 KV cache 的重新编译路径。
+   - 常规 KV 推理应优先使用定容原地 KV；整图编译器与原生 workflow 原地 KV 发现同时支持
+     `ScatterElements` 与 ONNX opset 24+ `TensorScatter`（`operators/scatter.rs`、`drift/graph.rs`：
+     支持 `linear` 与 `circular` 模式并对非空更新在两种模式下均拒绝负 `write_indices` 以与 CPU EP
+     一致、支持融合紧缩 `Float16`/`Float8E4M3FN` `Cast` 窄化并拒绝非饱和 `Cast(saturate=0)` 的
+     `Float8E4M3FN` 融合、支持共享几何的配对 K+V 双输出 shader 融合，以及带词法捕获与唯一使用守卫的
+     `MetalSharedTensor` 零拷贝原地别名）。`NXRT_DRIFT_ALLOW_DYNAMIC_KV=1` 仅用于放行遗留动态增长
+     KV cache 的重新编译路径。
    - `src/operators/*` 与 `*_shader.rs` 覆盖标准 ONNX 算子与 GenAI 核心内核（`attention`、
      `group_query_attention`、`paged_attention`、`packed_attention`、`linear_attention`、
      `causal_conv`、`packed_ssm`、`matmul_nbits`、`packed_matmul`、`packed_grouped`、
@@ -105,6 +110,17 @@ flowchart TB
      水平方向全部有效 tap 均落在边界内且满足尺寸条件时选用 `simdgroup_float8x8` 隐式 GEMM
      shader，否则选用带边界检查/掩码的 shader 跳过越界填充 tap，避免无效填充位置参与计算引发
      `0 * Inf -> NaN`。
+   - **微小标量算子的 Host 快速路径**：独立的单算子 `Select`（比较/布尔/条件算子，
+     `operators/select.rs`）与 `INT64` 算术（`operators/bitwise.rs` / `operators/elementwise.rs`）
+     在 `self.host` 提供对应 CPU 内核且输出元素数 `<= 64` 时直接于 host 求值，避免 workflow
+     控制流循环条件与位置自增触发逐算子同步 GPU 往返。
+   - **Metal 4 Direct-Device 半精度 GEMM**：在支持 tensor ops 的 Metal 4 设备上，
+     `operators/packed_matmul.rs` 通过 `Builder::pack_half_rowmajor`（在 `Builder` 内按输入
+     张量与 dtype 缓存，跨 Q/K/V 与 Gate/Up 共享）将激活转为扁平行主序半精度缓冲，再经
+     `mpp::tensor_ops::matmul2d` 直接从设备内存计算 `32×32` / `64×32` / `64×64` 分块矩阵乘；
+     当且仅当 `depth >= 8192`（且 `depth` 可被 `3072`、`4096` 或 `2048` 整除以获得 `split_k > 1`）、
+     `rows <= 64`、`columns >= 32` 且 `columns % 32 == 0`，以及
+     `(ceil(rows / 64) * ceil(columns / 32)) <= 256` 时，启用 Split-K 归约路径。
 
 ## 三、设备对象生命周期与共享张量边界
 

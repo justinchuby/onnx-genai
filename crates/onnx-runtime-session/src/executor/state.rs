@@ -549,6 +549,10 @@ pub(crate) struct Executor {
     /// The concrete shape each live buffer in [`Self::buffers`] is currently
     /// sized for — the reuse key for run-scoped buffers.
     pub(super) buffer_shapes: FastMap<ValueId, Vec<usize>>,
+    /// Logical initialized byte length for bucketed internal host buffers whose
+    /// backing allocation exceeds the tensor's logical size. Absent means the
+    /// backing `DeviceBuffer::len()` is the exact logical byte length.
+    pub(super) buffer_logical_lens: FastMap<ValueId, usize>,
     /// Owned input buffers parked for the duration of one run while
     /// [`Self::buffers`] instead holds a read-only *borrowed* handle over the
     /// caller's host tensor (see `prepare_run_buffers`). Always drained back into

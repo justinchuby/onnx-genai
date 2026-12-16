@@ -3330,9 +3330,13 @@ impl SpmdDecodePools {
     /// segments line up byte-for-byte with the caller's pre-built shards; each
     /// worker writes only its own segment, so the concatenated result is
     /// bit-identical to the single-worker path.
-    pub fn dispatch_output_rows_indexed<F>(&self, result: &mut [f32], align: usize, compute: &F)
-    where
-        F: Fn(usize, usize, &mut [f32]) + Sync,
+    pub fn dispatch_output_rows_indexed<T: Send, F>(
+        &self,
+        result: &mut [T],
+        align: usize,
+        compute: &F,
+    ) where
+        F: Fn(usize, usize, &mut [T]) + Sync,
     {
         let n = result.len();
         let segments = self.output_segments_aligned(n, align);
@@ -3640,12 +3644,12 @@ impl Drop for SpmdDecodePools {
 
 /// Row-major output view handed to a dispatched compute job. Disjoint per-worker
 /// segments make the raw base pointer safe to share.
-struct RowTable<'a> {
-    base: *mut f32,
+struct RowTable<'a, T> {
+    base: *mut T,
     segments: &'a [(usize, usize)],
 }
-// SAFETY: each global worker index reads only its own disjoint row segment.
-unsafe impl Sync for RowTable<'_> {}
+// SAFETY: each global worker index writes only its own disjoint row segment.
+unsafe impl<T: Send> Sync for RowTable<'_, T> {}
 
 /// Output view for fixed-width row-block dispatch: `base` is a `[num_rows,
 /// row_len]` row-major buffer, and each worker owns the disjoint row range

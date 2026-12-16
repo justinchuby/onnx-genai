@@ -201,7 +201,7 @@ mod tests {
             let metadata_path = root.path().join("inference_metadata.yaml");
             let mut metadata: serde_yaml::Value =
                 serde_yaml::from_slice(&std::fs::read(&metadata_path)?)?;
-            metadata["schema_version"] = serde_yaml::Value::String("v1.3".into());
+            metadata["schema_version"] = serde_yaml::Value::String("v1".into());
             metadata["package"]["tool_protocol"] =
                 serde_yaml::to_value(serde_json::json!({"identity":"channel-xml","version":"v1"}))?;
             // v1.3 makes the authored generation_eos loop use package token

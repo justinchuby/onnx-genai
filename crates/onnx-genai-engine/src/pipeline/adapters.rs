@@ -398,16 +398,34 @@ struct JsonTarget {
     b: Vec<f32>,
 }
 
-#[derive(Default)]
+const DEFAULT_ADAPTER_CACHE_ENTRIES: usize = 16;
+
 pub(super) struct AdapterCache {
     #[cfg(feature = "native-backend")]
     catalogue: Option<Rc<discovery::NativeAdapterCatalogue>>,
     entries: HashMap<String, LoadedAdapter>,
     authority: Option<Rc<dyn MemoryGovernor>>,
+    max_entries: usize,
     lru: VecDeque<String>,
     previously_loaded: std::collections::HashSet<String>,
     plans: VecDeque<String>,
     diagnostic: AdapterLifecycleDiagnostic,
+}
+
+impl Default for AdapterCache {
+    fn default() -> Self {
+        Self {
+            #[cfg(feature = "native-backend")]
+            catalogue: None,
+            entries: HashMap::new(),
+            authority: None,
+            max_entries: DEFAULT_ADAPTER_CACHE_ENTRIES,
+            lru: VecDeque::new(),
+            previously_loaded: std::collections::HashSet::new(),
+            plans: VecDeque::new(),
+            diagnostic: AdapterLifecycleDiagnostic::default(),
+        }
+    }
 }
 
 /// Resolved adapter composition for each batch row, in row order.
@@ -451,6 +469,11 @@ impl AdapterCache {
             authority: Some(authority),
             ..Self::default()
         }
+    }
+    #[cfg(test)]
+    pub(super) fn with_max_entries(mut self, max_entries: usize) -> Self {
+        self.max_entries = max_entries.max(1);
+        self
     }
     pub(super) fn reserve(&self, bytes: u64, holder: Holder) -> anyhow::Result<MemoryLease> {
         self.authority.as_deref().context("adapter execution has no host-memory authority; reload the package with its model governor")?
@@ -501,11 +524,11 @@ impl AdapterCache {
             .filter(|activation| activation.scale != 0.0)
             .map(|activation| activation.adapter.as_str())
             .collect::<std::collections::HashSet<_>>();
-        if requested.len() > service.cache.max_entries {
+        if requested.len() > self.max_entries {
             anyhow::bail!(
-                "request activates {} distinct adapters but the adapter cache holds only {}; increase adapters.cache.max_entries",
+                "request activates {} distinct adapters but the runtime adapter cache holds only {}; reduce simultaneous adapters or raise the runtime cache limit",
                 requested.len(),
-                service.cache.max_entries
+                self.max_entries
             );
         }
         let mut rows = Vec::with_capacity(selection.rows.len());
@@ -571,7 +594,7 @@ impl AdapterCache {
         if let Some(index) = self.plans.iter().position(|key| key == &plan_key) {
             self.diagnostic.replayed_plans += 1;
             self.plans.remove(index);
-        } else if self.plans.len() >= service.cache.max_entries {
+        } else if self.plans.len() >= self.max_entries {
             self.plans.pop_front();
         }
         self.plans.push_back(plan_key.clone());
@@ -635,15 +658,13 @@ impl AdapterCache {
             self.touch(name);
             return Ok(());
         }
-        if self.entries.len() == service.cache.max_entries
+        if self.entries.len() == self.max_entries
             && let Some(evicted) = self.lru.pop_front()
         {
             self.entries.remove(&evicted);
             self.diagnostic.evictions += 1;
-            if service.planning.invalidate_capture_on_eviction {
-                self.diagnostic.capture_invalidations += 1;
-                self.plans.clear();
-            }
+            self.diagnostic.capture_invalidations += 1;
+            self.plans.clear();
         }
         let authority=self.authority.as_deref().context("adapter weight cache has no host-memory authority; construct the runtime with its model governor")?;
         #[cfg(feature = "native-backend")]
@@ -1140,10 +1161,9 @@ fn load_adapter(
 mod tests {
     use super::*;
     use onnx_genai_metadata::{
-        AdapterCacheContract, AdapterEvictionPolicy, AdapterPlanningContract, AdapterProvenance,
-        AdapterScaleEncoding, AdapterSelectionContract, AdapterTargetBinding, AdapterTargetRequest,
-        AdapterWeightArtifact, AdapterWorkflowSelectionPorts, LoraTargetDescriptor,
-        LoraTargetManifest,
+        AdapterProvenance, AdapterScaleEncoding, AdapterSelectionContract, AdapterTargetBinding,
+        AdapterTargetRequest, AdapterWeightArtifact, AdapterWorkflowSelectionPorts,
+        LoraTargetDescriptor, LoraTargetManifest,
     };
 
     fn test_cache() -> AdapterCache {
@@ -1181,7 +1201,7 @@ mod tests {
         }
     }
 
-    fn service_contract(red: &[u8], blue: &[u8], max_entries: usize) -> AdapterServiceContract {
+    fn service_contract(red: &[u8], blue: &[u8], _max_entries: usize) -> AdapterServiceContract {
         AdapterServiceContract {
             targets: AdapterTargetRequest::Explicit {
                 manifest: LoraTargetManifest {
@@ -1221,11 +1241,6 @@ mod tests {
                     artifact("blue", "adapters/blue/adapter.json", blue),
                 ),
             ]),
-            cache: AdapterCacheContract {
-                max_entries,
-                eviction: AdapterEvictionPolicy::Lru,
-            },
-            planning: AdapterPlanningContract::default(),
         }
     }
 
@@ -1317,7 +1332,7 @@ mod tests {
         let data = br#"{"targets":{"projection":{"a":[1.0,0.0],"b":[1.0,2.0]}}}"#;
         fs::write(root.path().join("adapters/red/adapter.json"), data)?;
         let service = service_contract(data, data, 2);
-        let mut cache = test_cache();
+        let mut cache = test_cache().with_max_entries(2);
         let small = 1e-9_f32;
         for scale in [small, f32::from_bits(small.to_bits() + 1)] {
             cache.prepare(
@@ -1703,7 +1718,7 @@ mod tests {
 
         // A one-entry cache evicts, reloads, and invalidates captured plan variants.
         let service = service_contract(red, blue, 1);
-        let mut cache = test_cache();
+        let mut cache = test_cache().with_max_entries(1);
         for adapter in ["red", "blue", "red"] {
             let selection =
                 AdapterSelection::default().with_row([AdapterActivation::new(adapter, 1.0)]);

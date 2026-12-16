@@ -662,6 +662,72 @@ class WholeComparison(unittest.TestCase):
             self.assertEqual(result["dependency_mismatch"], {})
             self.assertEqual(result["status"], "failed", "the global feature union must not lend a different extern binding to a diagnostic")
 
+    def test_unit_binding_decodes_utf8_diagnostics_under_non_utf8_default_locale(self):
+        from maintained_lint_units import bind_compiler_units
+        with tempfile.TemporaryDirectory() as folder:
+            a = CompilerUnitFixture(Path(folder) / "current")
+            message = warning()
+            span_text = "/// matches ☃ and\u2028line-sep"
+            message["spans"][0]["text"] = [{"text": span_text, "highlight_start": 1, "highlight_end": len(span_text)}]
+            a.write(message=message)
+            # Emit raw UTF-8 JSON (like rustc/clippy-driver) with literal U+2028 and non-UTF-8 plain-text chatter.
+            rows = [json.loads(line) for line in a.log.read_text(encoding="utf-8").splitlines()]
+            a.log.write_bytes(b"plain chatter \xff\n" + ("\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n").encode("utf-8"))
+            stderr_path = a.directory / "unit-1.stderr"
+            stderr_rows = [json.loads(line) for line in stderr_path.read_text(encoding="utf-8").splitlines()]
+            stderr_path.write_bytes(b"compiler chatter \xfe\xff\n" + ("\n".join(json.dumps(row, ensure_ascii=False) for row in stderr_rows) + "\n").encode("utf-8"))
+            unit_path = a.directory / "unit-1.json"
+            unit = json.loads(unit_path.read_text(encoding="utf-8"))
+            unit["environment"]["RUSTFLAGS"] = "--cfg=snowman_☃"
+            unit_path.write_bytes(json.dumps(unit, ensure_ascii=False).encode("utf-8"))
+            real_read_text = Path.read_text
+
+            def windows_cp1252_default(self_path, encoding=None, errors=None, *args, **kwargs):
+                return real_read_text(self_path, encoding=encoding or "cp1252", errors=errors, *args, **kwargs)
+
+            with mock.patch.object(Path, "read_text", windows_cp1252_default):
+                bound, proof = bind_compiler_units(a.directory, a.log, a.root, a.metadata)
+            self.assertTrue(proof["cargo_diagnostic_multiplicities_exact"])
+            self.assertEqual(bound[0]["message"]["spans"][0]["text"][0]["text"], span_text)
+            self.assertEqual(json.loads(bound[0]["unit"])["compiler_control_environment"]["RUSTFLAGS"], "--cfg=snowman_☃")
+
+    def test_corrupted_utf8_in_structured_record_fails_closed(self):
+        from maintained_lint_units import bind_compiler_units
+        with tempfile.TemporaryDirectory() as folder:
+            a = CompilerUnitFixture(Path(folder) / "current")
+            a.write()
+            a.log.write_bytes(a.log.read_bytes() + b'{"reason":"compiler-message","bad":"\xff"}\n')
+            with self.assertRaisesRegex(ProvenanceError, r"invalid UTF-8 in structured log record.*cargo\.jsonl:4"):
+                bind_compiler_units(a.directory, a.log, a.root, a.metadata)
+
+    def test_strict_json_lines_rejects_truncated_metadata_record(self):
+        from maintained_lint import json_lines
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "metadata.log"
+            log.write_bytes(b'{"packages":[],"workspace_members":[]}\n{"packages":[\n')
+            with self.assertRaisesRegex(ProvenanceError, r"malformed JSON in structured log record.*metadata\.log:2"):
+                list(json_lines(log, strict_json=True))
+
+    def test_line_map_matches_rustc_lf_numbering_with_u2028(self):
+        original = "// comment with \u2028 separator\nold\n"
+        current = "// inserted\n// comment with \u2028 separator\nold\n"
+        self.assertEqual(line_map(original, current), {2: 1, 3: 2})
+
+    def test_multiplicity_mismatch_reports_actionable_counts(self):
+        from maintained_lint_units import bind_compiler_units
+        with tempfile.TemporaryDirectory() as folder:
+            a = CompilerUnitFixture(Path(folder) / "current")
+            a.write()
+            stderr_path = a.directory / "unit-1.stderr"
+            rows = [json.loads(line) for line in stderr_path.read_text(encoding="utf-8").splitlines()]
+            stderr_path.write_text(json.dumps(rows[0]) + "\n", encoding="utf-8")
+            with self.assertRaises(ProvenanceError) as ctx:
+                bind_compiler_units(a.directory, a.log, a.root, a.metadata)
+            self.assertIn("cargo=1", str(ctx.exception))
+            self.assertIn("captured=0", str(ctx.exception))
+            self.assertIn("cargo_only=1", str(ctx.exception))
+            self.assertIn("captured_only=0", str(ctx.exception))
+
     def test_transformed_source_authority_is_rejected(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

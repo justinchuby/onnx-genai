@@ -159,15 +159,7 @@ pub(super) fn validate_preprocessing_workflow(
         ),
     ];
     for (kind, abi, program_outputs) in programs {
-        validate_preprocessing_program(
-            workflow,
-            kind,
-            abi,
-            program_outputs,
-            crate::version::normalize(metadata.schema_version.as_deref())
-                .unwrap_or(crate::version::INITIAL_SCHEMA_VERSION),
-            errors,
-        );
+        validate_preprocessing_program(workflow, kind, abi, program_outputs, errors);
     }
 }
 
@@ -176,7 +168,6 @@ pub(super) fn validate_preprocessing_program(
     kind: &str,
     abi: &str,
     program_outputs: Option<Vec<PreprocessingOutputView<'_>>>,
-    version: crate::version::SchemaVersion,
     errors: &mut Vec<String>,
 ) {
     use crate::extensions::PreprocessingOutputScope;
@@ -243,13 +234,6 @@ pub(super) fn validate_preprocessing_program(
             })
             .collect::<Vec<_>>();
         if !bindings.is_empty() {
-            if let Err(error) = crate::version::gate_feature_use(
-                version,
-                crate::version::SchemaFeature::AudioFeatureInputs,
-                "preprocessing.audio feature input binding",
-            ) {
-                errors.push(error);
-            }
             if bindings.len() != 1 {
                 errors.push("preprocessing.audio external feature binding is ambiguous; declare exactly one named float32 rank-3 runtime media input".into());
             }
@@ -453,26 +437,16 @@ pub struct PipelineValidationError {
 /// document that never worked. A rule that instead tightens what a *working*
 /// document must say is scoped to the version that introduced it, so a package
 /// on the shelf keeps loading: see [`validate_emit_axis`].
-pub fn validate_pipeline_spec(
-    spec: &PipelineSpec,
-    version: crate::version::SchemaVersion,
-) -> Result<(), PipelineValidationError> {
+pub fn validate_pipeline_spec(spec: &PipelineSpec) -> Result<(), PipelineValidationError> {
     let mut errors = Vec::new();
-    validate_workflow(&spec.workflow, version, &mut errors);
+    validate_workflow(&spec.workflow, &mut errors);
     if !spec.additional_workflows.is_empty() {
-        if let Err(error) = crate::version::gate_feature_use(
-            version,
-            crate::version::SchemaFeature::NamedWorkflows,
-            "pipeline.additional_workflows",
-        ) {
-            errors.push(error);
-        }
         for name in spec.additional_workflows.keys() {
             match spec.selected_workflow(Some(name)) {
                 Ok(view) => {
                     let resolved = view.resolved_program();
                     let mut named_errors = Vec::new();
-                    validate_workflow(&resolved, version, &mut named_errors);
+                    validate_workflow(&resolved, &mut named_errors);
                     errors.extend(named_errors.into_iter().map(|error| {
                         error.replace(
                             "pipeline.workflow",
@@ -566,9 +540,6 @@ pub(super) fn validate_adapter_service(
             "adapters.application_capability must be {}",
             ADAPTERS_V1.wire_name()
         ));
-    }
-    if service.cache.max_entries == 0 {
-        errors.push("adapters.cache.max_entries must be greater than zero".into());
     }
     if service.selection.max_adapters() == 0 {
         errors.push("adapters.selection.max_adapters must be greater than zero".into());
@@ -1091,11 +1062,7 @@ pub(super) fn validate_adapter_service(
 /// Validate output-level publication semantics before lowering makes the
 /// control-flow sites opaque. A family is declared once per output; a site may
 /// only select one of that family's operations.
-pub(super) fn validate_output_protocols(
-    workflow: &WorkflowSpec,
-    version: crate::version::SchemaVersion,
-    errors: &mut Vec<String>,
-) {
+pub(super) fn validate_output_protocols(workflow: &WorkflowSpec, errors: &mut Vec<String>) {
     if matches!(
         workflow.publication_mode,
         crate::schema::WorkflowPublicationMode::ProvisionalRevisions
@@ -1117,10 +1084,9 @@ pub(super) fn validate_output_protocols(
         }
     }
     for (name, output) in &workflow.outputs {
-        if output.family_authored
-            && let crate::schema::WorkflowOutputFamily::Revisions {
-                version: revision_version,
-            } = &output.family
+        if let crate::schema::WorkflowOutputFamily::Revisions {
+            version: revision_version,
+        } = &output.family
             && revision_version != "1"
         {
             errors.push(format!(
@@ -1131,29 +1097,22 @@ pub(super) fn validate_output_protocols(
         }
     }
 
-    fn walk(
-        steps: &[WorkflowStep],
-        workflow: &WorkflowSpec,
-        version: crate::version::SchemaVersion,
-        path: &str,
-        errors: &mut Vec<String>,
-    ) {
+    fn walk(steps: &[WorkflowStep], workflow: &WorkflowSpec, path: &str, errors: &mut Vec<String>) {
         for (index, step) in steps.iter().enumerate() {
             let site = format!("{path}[{index}]");
             match step {
                 WorkflowStep::Sequence { steps } => {
-                    walk(steps, workflow, version, &format!("{site}.steps"), errors);
+                    walk(steps, workflow, &format!("{site}.steps"), errors);
                 }
                 WorkflowStep::Loop { setup, steps, .. } => {
-                    walk(setup, workflow, version, &format!("{site}.setup"), errors);
-                    walk(steps, workflow, version, &format!("{site}.steps"), errors);
+                    walk(setup, workflow, &format!("{site}.setup"), errors);
+                    walk(steps, workflow, &format!("{site}.steps"), errors);
                 }
                 WorkflowStep::Branch { cases, default, .. } => {
                     for (case, step) in cases {
                         walk(
                             std::slice::from_ref(step),
                             workflow,
-                            version,
                             &format!("{site}.cases.{case}"),
                             errors,
                         );
@@ -1162,7 +1121,6 @@ pub(super) fn validate_output_protocols(
                         walk(
                             std::slice::from_ref(default.as_ref()),
                             workflow,
-                            version,
                             &format!("{site}.default"),
                             errors,
                         );
@@ -1213,29 +1171,23 @@ pub(super) fn validate_output_protocols(
                              and therefore cannot declare `when`, `valid_length`, or `axis`"
                         ));
                     }
-                    let legacy = version < crate::version::OUTPUT_PROTOCOL_SCHEMA_VERSION
-                        && !declared.family_authored;
-                    let legal = if legacy {
-                        true
-                    } else {
-                        matches!(
-                            (&declared.family, mode),
-                            (
-                                crate::schema::WorkflowOutputFamily::Materialized,
-                                crate::schema::WorkflowEmitMode::Replace
-                                    | crate::schema::WorkflowEmitMode::Append,
-                            ) | (
-                                crate::schema::WorkflowOutputFamily::Events,
-                                crate::schema::WorkflowEmitMode::Event,
-                            ) | (
-                                crate::schema::WorkflowOutputFamily::Revisions { .. },
-                                crate::schema::WorkflowEmitMode::Append
-                                    | crate::schema::WorkflowEmitMode::Replace
-                                    | crate::schema::WorkflowEmitMode::Retract
-                                    | crate::schema::WorkflowEmitMode::Finalize,
-                            )
+                    let legal = matches!(
+                        (&declared.family, mode),
+                        (
+                            crate::schema::WorkflowOutputFamily::Materialized,
+                            crate::schema::WorkflowEmitMode::Replace
+                                | crate::schema::WorkflowEmitMode::Append,
+                        ) | (
+                            crate::schema::WorkflowOutputFamily::Events,
+                            crate::schema::WorkflowEmitMode::Event,
+                        ) | (
+                            crate::schema::WorkflowOutputFamily::Revisions { .. },
+                            crate::schema::WorkflowEmitMode::Append
+                                | crate::schema::WorkflowEmitMode::Replace
+                                | crate::schema::WorkflowEmitMode::Retract
+                                | crate::schema::WorkflowEmitMode::Finalize,
                         )
-                    };
+                    );
                     if !legal {
                         errors.push(format!(
                             "{site} selects {mode:?} for output '{output}', but its declared family \
@@ -1243,12 +1195,10 @@ pub(super) fn validate_output_protocols(
                             declared.family
                         ));
                     }
-                    if !legacy
-                        && matches!(
-                            declared.family,
-                            crate::schema::WorkflowOutputFamily::Materialized
-                        )
-                        && stream.is_some()
+                    if matches!(
+                        declared.family,
+                        crate::schema::WorkflowOutputFamily::Materialized
+                    ) && stream.is_some()
                     {
                         errors.push(format!(
                             "{site}.stream names a stream for materialized output '{output}'; \
@@ -1261,11 +1211,5 @@ pub(super) fn validate_output_protocols(
         }
     }
 
-    walk(
-        &workflow.steps,
-        workflow,
-        version,
-        "pipeline.workflow.steps",
-        errors,
-    );
+    walk(&workflow.steps, workflow, "pipeline.workflow.steps", errors);
 }

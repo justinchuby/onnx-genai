@@ -110,6 +110,104 @@ impl Module for SlidingWindowMask {
     }
 }
 
+/// Portable causal chunked-attention mask (Llama 4): query `q` attends to key `k`
+/// iff `k <= q` and `floor(k / chunk_size) == floor(q / chunk_size)`.
+#[derive(Clone)]
+pub struct ChunkedAttentionMask {
+    chunk_size: i64,
+}
+impl ChunkedAttentionMask {
+    pub fn chunk_size(&self) -> usize {
+        self.chunk_size as usize
+    }
+
+    pub fn new(chunk_size: usize) -> Result<Self> {
+        let chunk_size = i64::try_from(chunk_size)
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| {
+                MobiusError::InvalidArgument(
+                    "chunked attention chunk_size must be positive and fit int64".into(),
+                )
+            })?;
+        Ok(Self { chunk_size })
+    }
+}
+impl Module for ChunkedAttentionMask {
+    type Inputs = WindowInputs;
+    type Outputs = Value;
+    fn forward(&self, op: &mut OpBuilder<'_>, input: WindowInputs) -> Result<Value> {
+        let query_rank = op.type_info(&input.query)?.map(|info| info.rank());
+        let past_rank = op.type_info(&input.past_key)?.map(|info| info.rank());
+        let sequence_axis = match query_rank {
+            Some(rank @ (3 | 4)) => (rank - 2) as i64,
+            _ => {
+                return Err(MobiusError::InvalidArgument(
+                    "chunked mask query requires known canonical Attention rank 3 [B,S,Hmerged] or rank 4 [B,H,S,D]".into(),
+                ));
+            }
+        };
+        if past_rank != Some(4) {
+            return Err(MobiusError::InvalidArgument(
+                "chunked mask past key requires known canonical rank 4 [B,H,P,D]".into(),
+            ));
+        }
+        let query_shape = op.shape(&input.query)?;
+        let query_length = op.onnx(
+            "Gather",
+            &[Input::Value(&query_shape), Input::I64(sequence_axis)],
+            &[("axis", Attribute::Int(0))],
+        )?;
+        let past_shape = op.shape(&input.past_key)?;
+        let past_length = op.onnx(
+            "Gather",
+            &[Input::Value(&past_shape), Input::I64(2)],
+            &[("axis", Attribute::Int(0))],
+        )?;
+        let total = op.add(&past_length, &query_length)?;
+        let query = op.onnx(
+            "Range",
+            &[
+                Input::Value(&past_length),
+                Input::Value(&total),
+                Input::I64(1),
+            ],
+            &[],
+        )?;
+        let query = op.onnx("Unsqueeze", &[Input::Value(&query), Input::Ints(&[1])], &[])?;
+        let keys = op.onnx(
+            "Range",
+            &[Input::I64(0), Input::Value(&total), Input::I64(1)],
+            &[],
+        )?;
+        let q_chunk = op.onnx(
+            "Div",
+            &[Input::Value(&query), Input::I64(self.chunk_size)],
+            &[],
+        )?;
+        let k_chunk = op.onnx(
+            "Div",
+            &[Input::Value(&keys), Input::I64(self.chunk_size)],
+            &[],
+        )?;
+        let same_chunk = op.onnx(
+            "Equal",
+            &[Input::Value(&k_chunk), Input::Value(&q_chunk)],
+            &[],
+        )?;
+        let causal = op.onnx(
+            "LessOrEqual",
+            &[Input::Value(&keys), Input::Value(&query)],
+            &[],
+        )?;
+        op.onnx(
+            "And",
+            &[Input::Value(&same_chunk), Input::Value(&causal)],
+            &[],
+        )
+    }
+}
+
 /// Opt-in causal attention over leading token rows and a trailing window.
 /// The mask consumes absolute positions rather than inferring them from cache length.
 #[derive(Clone)]

@@ -359,16 +359,14 @@ impl WorkflowRuntime {
                                 produced,
                                 values,
                                 &mut component_symbols,
-                                &std::collections::HashSet::new(),
+                                &EMPTY_SYMBOL_SET,
                                 request_count,
                             )?;
                             if let Some(contract) = contract {
                                 self.record_contract_execution(contract);
                             }
-                            telemetry.record_stage(
-                                component.clone(),
-                                stage_started.elapsed().as_nanos(),
-                            );
+                            telemetry
+                                .record_stage_ref(component, stage_started.elapsed().as_nanos());
                             return Ok(());
                         }
                         let (
@@ -387,18 +385,24 @@ impl WorkflowRuntime {
                         // Fixed-capacity groups scatter to positions carried in
                         // data. Bounds-check them here, while an illegal write
                         // is still a diagnosable error rather than corruption.
-                        self.enforce_fixed_capacity_writes(
-                            workflow,
-                            selected_component,
-                            &selected_inputs,
-                            values,
-                        )?;
+                        if self
+                            .plan
+                            .fast_index
+                            .component_has_indexed_scatter(selected_component)
+                        {
+                            self.enforce_fixed_capacity_writes(
+                                workflow,
+                                selected_component,
+                                &selected_inputs,
+                                values,
+                            )?;
+                        }
                         // Component dimensions are invocation-local. A decoder, for example, may
                         // bind `sequence` to the prompt length in setup and to one in the loop.
                         // Values crossing the package boundary were already checked there; the
                         // component contract unifies its own ports without conflating equal
                         // spelling in separate contract scopes.
-                        let component_dynamic_symbols = std::collections::HashSet::new();
+                        let component_dynamic_symbols = &*EMPTY_SYMBOL_SET;
                         let prepared = prepare_component_batch_inputs(
                             selected_component,
                             selected_declaration,
@@ -412,13 +416,25 @@ impl WorkflowRuntime {
                         // Concrete output shapes known from the bound input
                         // symbols, so the native CUDA seam can keep resolvable
                         // outputs (a recurring/state tensor in particular)
-                        // device-resident. The ORT path ignores this.
-                        let component_output_shapes = resolve_component_output_shapes(
-                            selected_declaration,
-                            &selected_outputs,
-                            &component_symbols,
-                            &component_dynamic_symbols,
-                        );
+                        // device-resident. The ORT path ignores this, so skip
+                        // allocating the map when not on the native backend.
+                        let component_output_shapes =
+                            if matches!(self.plan.decode_backend, EngineDecodeBackend::Native) {
+                                let precomputed_companions = self
+                                    .plan
+                                    .fast_index
+                                    .component(selected_component)
+                                    .map(|meta| &meta.output_ownership_companions);
+                                resolve_component_output_shapes(
+                                    selected_declaration,
+                                    &selected_outputs,
+                                    &component_symbols,
+                                    component_dynamic_symbols,
+                                    precomputed_companions,
+                                )
+                            } else {
+                                std::collections::BTreeMap::new()
+                            };
                         let observation = telemetry.execution.provider(
                             workflow,
                             (component, selected_component),
@@ -458,7 +474,7 @@ impl WorkflowRuntime {
                             produced,
                             values,
                             &mut component_symbols,
-                            &component_dynamic_symbols,
+                            component_dynamic_symbols,
                             request_count,
                         )?;
                     }
@@ -562,7 +578,7 @@ impl WorkflowRuntime {
                                 produced,
                                 values,
                                 &mut component_symbols,
-                                &std::collections::HashSet::new(),
+                                &EMPTY_SYMBOL_SET,
                                 request_count,
                             )?;
                         } else {
@@ -576,7 +592,7 @@ impl WorkflowRuntime {
                                 produced,
                                 values,
                                 &mut component_symbols,
-                                &std::collections::HashSet::new(),
+                                &EMPTY_SYMBOL_SET,
                                 request_count,
                             )?;
                         }
@@ -621,7 +637,7 @@ impl WorkflowRuntime {
                                 produced,
                                 values,
                                 &mut component_symbols,
-                                &std::collections::HashSet::new(),
+                                &EMPTY_SYMBOL_SET,
                                 request_count,
                             )?;
                         } else {
@@ -632,10 +648,12 @@ impl WorkflowRuntime {
                         }
                     }
                 }
-                telemetry.record_stage(
-                    format!("component:{component}"),
-                    stage_started.elapsed().as_nanos(),
-                );
+                let elapsed = stage_started.elapsed().as_nanos();
+                if let Some(meta) = self.plan.fast_index.component(component) {
+                    telemetry.record_stage_ref(&meta.stage_key, elapsed);
+                } else {
+                    telemetry.record_stage(format!("component:{component}"), elapsed);
+                }
             }
             WorkflowNode::Loop {
                 setup,
@@ -874,20 +892,7 @@ impl WorkflowRuntime {
                     let source = values
                         .get(value)
                         .with_context(|| format!("workflow emit value '{value}' is unavailable"))?;
-                    let is_final_state_writer = self
-                        .plan
-                        .compiled_workflow
-                        .state_plan()
-                        .cells()
-                        .map(|(_, state)| state)
-                        .filter_map(|state| state.final_writer.as_ref())
-                        .any(|writer| {
-                            matches!(
-                                writer,
-                                onnx_genai_metadata::state_plan::StateFinalWriter::Writer(writer)
-                                    if writer.binding == *value
-                            )
-                        });
+                    let is_final_state_writer = self.plan.fast_index.is_final_state_writer(value);
                     if source.is_host_resident()?
                         && self.plan.movable_emit_values.contains(value)
                         && !is_final_state_writer
@@ -1102,13 +1107,20 @@ impl WorkflowRuntime {
                 // Fusing components into one session does not make their writes
                 // safe. The island's fallback still carries the original
                 // bindings, so the same bounds check applies to the fused form.
-                let fused = island.fallback().clone();
-                for (component, inputs) in invoke_bindings(&fused) {
-                    self.enforce_fixed_capacity_writes(workflow, component, inputs, values)?;
+                if self.plan.fast_index.has_indexed_scatter() {
+                    let fused = island.fallback();
+                    for (component, inputs) in invoke_bindings(fused) {
+                        if self
+                            .plan
+                            .fast_index
+                            .component_has_indexed_scatter(component)
+                        {
+                            self.enforce_fixed_capacity_writes(
+                                workflow, component, inputs, values,
+                            )?;
+                        }
+                    }
                 }
-                let island = self.backend.execution_islands.get(*id).with_context(|| {
-                    format!("workflow references unknown execution island {id}")
-                })?;
                 telemetry.component_invocations += island.component_count() as u64;
                 tracing::debug!(
                     island = id,
@@ -1322,7 +1334,7 @@ impl WorkflowRuntime {
             "workflow component '{component}' is not an ONNX component"
         );
         let mut component_symbols = symbol_hints.clone();
-        let component_dynamic_symbols = std::collections::HashSet::new();
+        let component_dynamic_symbols = &*EMPTY_SYMBOL_SET;
         for (port, value) in inputs {
             if let Some(contract) = declaration.ports.inputs.get(*port) {
                 validate_workflow_value(
@@ -1330,7 +1342,7 @@ impl WorkflowRuntime {
                     value,
                     contract,
                     &mut component_symbols,
-                    &component_dynamic_symbols,
+                    component_dynamic_symbols,
                 )?;
             }
         }
@@ -1342,12 +1354,22 @@ impl WorkflowRuntime {
             expected_requests,
             false,
         )?;
-        let output_shapes = resolve_component_output_shapes(
-            declaration,
-            outputs,
-            &component_symbols,
-            &component_dynamic_symbols,
-        );
+        let output_shapes = if matches!(self.plan.decode_backend, EngineDecodeBackend::Native) {
+            let precomputed_companions = self
+                .plan
+                .fast_index
+                .component(component)
+                .map(|meta| &meta.output_ownership_companions);
+            resolve_component_output_shapes(
+                declaration,
+                outputs,
+                &component_symbols,
+                component_dynamic_symbols,
+                precomputed_companions,
+            )
+        } else {
+            std::collections::BTreeMap::new()
+        };
         let produced = self.invoke_onnx_component(
             workflow,
             component,
@@ -1367,7 +1389,7 @@ impl WorkflowRuntime {
                     tensor,
                     contract,
                     &mut component_symbols,
-                    &component_dynamic_symbols,
+                    component_dynamic_symbols,
                 )?;
             }
         }
@@ -1558,22 +1580,31 @@ impl WorkflowRuntime {
                 })
                 .collect();
         }
-        let shared = workflow
-            .serving
-            .as_ref()
-            .map(|serving| {
-                serving
-                    .state_service
-                    .groups
-                    .values()
-                    .filter(|group| group.aliasing != StateAliasing::Forbidden)
-                    .filter_map(|group| group.ports.get(component))
-                    .flat_map(|aliases| aliases.values())
-                    .filter(|alias| alias.access == StatePortAccess::ReadWrite)
-                    .filter_map(|alias| Some((alias.output.clone()?, alias.input.clone())))
-                    .collect::<HashMap<_, _>>()
-            })
-            .unwrap_or_default();
+        let fallback_shared_ports;
+        let fallback_shared_inputs;
+        let (shared, shared_inputs) = if let Some(meta) = self.plan.fast_index.component(component)
+        {
+            (&meta.shared_aliased_ports, &meta.shared_aliased_inputs)
+        } else {
+            fallback_shared_ports = workflow
+                .serving
+                .as_ref()
+                .map(|serving| {
+                    serving
+                        .state_service
+                        .groups
+                        .values()
+                        .filter(|group| group.aliasing != StateAliasing::Forbidden)
+                        .filter_map(|group| group.ports.get(component))
+                        .flat_map(|aliases| aliases.values())
+                        .filter(|alias| alias.access == StatePortAccess::ReadWrite)
+                        .filter_map(|alias| Some((alias.output.clone()?, alias.input.clone())))
+                        .collect::<HashMap<_, _>>()
+                })
+                .unwrap_or_default();
+            fallback_shared_inputs = fallback_shared_ports.values().cloned().collect();
+            (&fallback_shared_ports, &fallback_shared_inputs)
+        };
         let generation = self.worker.current_pass();
         let mut bindings = self.worker.component_bindings.borrow_mut();
         if let Some(stable) = bindings.get_mut(&key) {
@@ -1586,7 +1617,7 @@ impl WorkflowRuntime {
                     .with_context(|| {
                         format!("stable component '{component}' lost input '{name}'")
                     })?;
-                let shared_input = shared.values().any(|input| input == name);
+                let shared_input = shared_inputs.contains(*name);
                 if shared_input && !reset_services {
                     continue;
                 }

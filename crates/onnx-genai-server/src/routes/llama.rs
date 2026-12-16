@@ -174,6 +174,12 @@ pub(crate) async fn props(
     {
         properties["chat_template_tool_use"] = json!(source);
     }
+    if let Some(meta) = build_llama_model_meta(&handle) {
+        if let Some(gguf) = meta.get("gguf").cloned() {
+            properties["gguf"] = gguf;
+        }
+        properties["meta"] = meta;
+    }
     if !handle.engine.runtime_sampling
         && let Some(params) = properties["default_generation_settings"]["params"].as_object_mut()
     {

@@ -1009,6 +1009,41 @@ pub(crate) fn contains_model_function_calls(graph: &Graph) -> bool {
     contains(graph, graph)
 }
 
+/// Expand specific top-level model-local function calls that an exclusive
+/// plugin declined at call-site (for example, a `pkg.gguf` op whose activation
+/// dtype is unsupported by the plugin's fused kernel) so a subsequent plugin
+/// compilation pass can claim the portable standard ONNX lowering on-device.
+pub(crate) fn expand_model_function_nodes(
+    graph: &mut Graph,
+    nodes: &[NodeId],
+    limits: &OnnxLoadLimits,
+) -> Result<bool> {
+    if nodes.is_empty() || graph.model_functions.is_empty() {
+        return Ok(false);
+    }
+    let mut budget = IrFunctionExpansionBudget::new(limits);
+    budget.graph(graph, 0)?;
+    let mut expansion_depths = HashMap::new();
+    let mut changed = false;
+    for &node_id in nodes {
+        let Some(node) = graph.nodes().get(node_id) else {
+            continue;
+        };
+        if !graph
+            .model_functions
+            .contains_key(&model_function_key(node))
+        {
+            continue;
+        }
+        inline_model_function_node(graph, node_id, &mut budget, 0, &mut expansion_depths)?;
+        changed = true;
+    }
+    if changed {
+        refresh_shapes(graph)?;
+    }
+    Ok(changed)
+}
+
 /// Expand model-local calls that did not acquire a kernel in the primary
 /// provider's graph pass. The single-provider path shares the same bounded ONNX
 /// IR legalization used by heterogeneous placement.
@@ -1740,18 +1775,45 @@ impl HeterogeneousExecutor {
         })?);
         let mut destination =
             ResidentValue::allocate(to_ep, source.dtype, source.shape.clone(), owner)?;
-        let bytes = source.buffer().len();
-        if transfer.to.device_type == DeviceType::Cpu && transfer.from != transfer.to {
+        let logical_bytes = source
+            .shape
+            .iter()
+            .try_fold(1usize, |product, &extent| product.checked_mul(extent))
+            .and_then(|elements| source.dtype.checked_storage_bytes(elements))
+            .ok_or_else(|| SessionError::ShapeOverflow {
+                value: format!("heterogeneous boundary value {}", value.0),
+                dims: source.shape.clone(),
+            })?;
+        if logical_bytes == 0 {
+            // Zero-element tensors allocate a 1-byte backing placeholder; do
+            // not read or transfer that uninitialized dummy byte.
+        } else if transfer.to.device_type == DeviceType::Cpu && transfer.from != transfer.to {
             let dst = destination.buffer_mut();
+            if dst.len() < logical_bytes {
+                return Err(SessionError::Internal(format!(
+                    "device-to-host transfer destination has {} bytes, expected at least {logical_bytes}",
+                    dst.len()
+                )));
+            }
+            let ptr = dst.as_mut_ptr().cast::<std::mem::MaybeUninit<u8>>();
+            if ptr.is_null() {
+                return Err(SessionError::Internal(
+                    "device-to-host transfer destination pointer is null".into(),
+                ));
+            }
             // SAFETY: the destination EP allocated `dst`, its device is
-            // host-accessible, and the mutable borrow is exclusive for `bytes`.
-            let host =
-                unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), bytes) };
-            source.owner.copy_to_host(source.buffer(), host)?;
+            // host-accessible, and the mutable borrow is exclusive for
+            // `logical_bytes`. `copy_to_host_uninit` stays sound on
+            // uninitialized `HostAllocator` buffers.
+            let host = unsafe { std::slice::from_raw_parts_mut(ptr, logical_bytes) };
+            source.owner.copy_to_host_uninit(source.buffer(), host)?;
         } else {
             let destination_owner = Arc::clone(&destination.owner);
-            let fence =
-                destination_owner.copy_async(source.buffer(), destination.buffer_mut(), bytes)?;
+            let fence = destination_owner.copy_async(
+                source.buffer(),
+                destination.buffer_mut(),
+                logical_bytes,
+            )?;
             destination_owner.wait_fence(&fence)?;
         }
         residents.insert((value, to_ep), destination);

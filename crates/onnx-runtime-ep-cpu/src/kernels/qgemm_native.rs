@@ -525,7 +525,11 @@ fn accumulate_products_scalar(
             }
         }
     };
-    if m <= 1 || rayon::current_num_threads() <= 1 || m * n * k < PARALLEL_MIN_WORK {
+    if cfg!(miri)
+        || m <= 1
+        || m.saturating_mul(n).saturating_mul(k) < PARALLEL_MIN_WORK
+        || rayon::current_num_threads() <= 1
+    {
         for (row, out) in products.chunks_mut(n).enumerate() {
             row_work(row, out);
         }

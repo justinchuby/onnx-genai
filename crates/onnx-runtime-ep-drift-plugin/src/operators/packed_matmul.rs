@@ -58,6 +58,13 @@ impl Matrix {
     fn from_node(node: &Node) -> Result<Self> {
         if node.op_type == HALF_OP {
             let ([n, k], dtype) = half_metadata(node).map_err(invalid)?;
+            if onnx_runtime_ir::packed_matmul::half_output_dtype(node).map_err(invalid)?
+                != DataType::Float32
+            {
+                return Err(invalid(
+                    "expected FLOAT output for TransposedHalfMatMul on ML Drift",
+                ));
+            }
             return Self::new(n, k, dtype);
         }
         let metadata = Metadata::from_node(node).map_err(invalid)?;
@@ -125,6 +132,16 @@ impl Matrix {
 
 pub(super) fn accepts(node: &Node) -> bool {
     matches(node) && Matrix::from_node(node).is_ok()
+}
+
+pub(super) fn accepts_dtypes(node: &Node, dtypes: &[DataType]) -> bool {
+    let Ok(matrix) = Matrix::from_node(node) else {
+        return false;
+    };
+    matches(node)
+        && matches!(node.inputs(), [Some(_), Some(_)])
+        && matches!(node.outputs(), [Some(_)])
+        && dtypes == [DataType::Float32, matrix.weights]
 }
 
 pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Result<()> {

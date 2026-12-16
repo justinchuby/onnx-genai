@@ -87,18 +87,17 @@ impl PackedProjectionPlan {
     }
 }
 
-/// Persistent-weight rows8 support for explicit q8_k Q4_K projections.
+/// Persistent-weight rows8 support for explicit `q8_k` (`Q4_K`) and `q8_0`
+/// (`Q8_0`, `Q5_0`, `Q4_0`) projections.
 pub(super) mod q8_k_rows8 {
     use super::*;
 
-    /// Repacked byte count when `format`/`n` admit rows8, else `None`.
+    #[cfg(test)]
     pub(in crate::kernels) fn bytes(format: BlockFormat, k: usize, n: usize) -> Option<usize> {
-        (q8_k::KFormat::from_format(format).ok() == Some(q8_k::KFormat::Q4K)
-            && n >= q8_k::ROWS8
-            && k != 0)
-            .then(|| q8_k::q4_k_rows8_bytes(k, n))
-            .flatten()
+        bytes_for(ActivationArithmetic::Q8K, format, k, n)
     }
+
+    #[cfg(test)]
     pub(in crate::kernels) fn repack(
         packed: &[u8],
         k: usize,
@@ -107,8 +106,56 @@ pub(super) mod q8_k_rows8 {
     ) -> Result<()> {
         q8_k::repack_q4_k_rows8(packed, k, n, target)
     }
+
+    /// Repacked byte count when `arithmetic`/`format`/`n` admit rows8, else `None`.
+    pub(in crate::kernels) fn bytes_for(
+        arithmetic: ActivationArithmetic,
+        format: BlockFormat,
+        k: usize,
+        n: usize,
+    ) -> Option<usize> {
+        match arithmetic {
+            ActivationArithmetic::Q8K => match q8_k::KFormat::from_format(format).ok()? {
+                q8_k::KFormat::Q4K => (n >= q8_k::ROWS8 && k != 0)
+                    .then(|| q8_k::q4_k_rows8_bytes(k, n))
+                    .flatten(),
+                q8_k::KFormat::Q5K => q5_k_rows8::q5_k_rows8_bytes(k, n),
+                q8_k::KFormat::Q6K => q6_k_rows8::q6_k_rows8_bytes(k, n),
+            },
+            ActivationArithmetic::Q8_0 => DotFormat::from_format(format)
+                .ok()
+                .and_then(|fmt| q8_0_rows8::rows8_bytes(fmt, k, n)),
+            ActivationArithmetic::Float32 => None,
+        }
+    }
+
+    pub(in crate::kernels) fn repack_for(
+        arithmetic: ActivationArithmetic,
+        format: BlockFormat,
+        packed: &[u8],
+        k: usize,
+        n: usize,
+        target: &mut [u8],
+    ) -> Result<()> {
+        match arithmetic {
+            ActivationArithmetic::Q8K => match q8_k::KFormat::from_format(format)? {
+                q8_k::KFormat::Q4K => q8_k::repack_q4_k_rows8(packed, k, n, target),
+                q8_k::KFormat::Q5K => q5_k_rows8::repack_q5_k_rows8(packed, k, n, target),
+                q8_k::KFormat::Q6K => q6_k_rows8::repack_q6_k_rows8(packed, k, n, target),
+            },
+            ActivationArithmetic::Q8_0 => {
+                let fmt = DotFormat::from_format(format)?;
+                q8_0_rows8::repack(fmt, packed, k, n, target)
+            }
+            ActivationArithmetic::Float32 => Err(error(
+                "rows8 repack requires explicit integer activation arithmetic ('q8_k' or 'q8_0')",
+            )),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::kernels) fn project(
+    pub(in crate::kernels) fn project_for(
+        arithmetic: ActivationArithmetic,
         format: BlockFormat,
         packed: &[u8],
         rows8: &[u8],
@@ -120,9 +167,17 @@ pub(super) mod q8_k_rows8 {
         scratch: &mut ProjectionScratch<'_>,
         output: &mut [f32],
     ) -> Result<()> {
-        q8_k::project_rows8(
-            format, packed, rows8, input, rows, k, n, bias, scratch, output,
-        )
+        match arithmetic {
+            ActivationArithmetic::Q8K => q8_k::project_rows8(
+                format, packed, rows8, input, rows, k, n, bias, scratch, output,
+            ),
+            ActivationArithmetic::Q8_0 => q8_0_rows8::project_rows8(
+                format, packed, rows8, input, rows, k, n, bias, scratch, output,
+            ),
+            ActivationArithmetic::Float32 => Err(error(
+                "rows8 projection requires explicit integer activation arithmetic ('q8_k' or 'q8_0')",
+            )),
+        }
     }
 }
 
@@ -130,6 +185,7 @@ pub(super) mod q8_k_rows8 {
 pub(super) enum DotFormat {
     Q8_0,
     Q4_0,
+    Q5_0,
 }
 impl DotFormat {
     pub(super) fn from_format(format: BlockFormat) -> Result<Self> {
@@ -137,8 +193,9 @@ impl DotFormat {
         match format {
             BlockFormat::Q8_0 | BlockFormat::Onnx(Format::Q8_0) => Ok(Self::Q8_0),
             BlockFormat::Onnx(Format::Q4_0) => Ok(Self::Q4_0),
+            BlockFormat::Onnx(Format::Q5_0) => Ok(Self::Q5_0),
             _ => Err(error(format!(
-                "activation_arithmetic='q8_0' does not implement weight format {format:?}; use Q8_0 or gguf:q4_0 weights, or select activation_arithmetic='float32' with block_layout_version=1"
+                "activation_arithmetic='q8_0' does not implement weight format {format:?}; use Q8_0, gguf:q4_0, or gguf:q5_0 weights, or select activation_arithmetic='float32' with block_layout_version=1"
             ))),
         }
     }
@@ -146,6 +203,7 @@ impl DotFormat {
         match self {
             Self::Q8_0 => 34,
             Self::Q4_0 => 18,
+            Self::Q5_0 => 22,
         }
     }
     fn dot(self, w: &[u8], a: &[u8]) -> i32 {
@@ -163,6 +221,18 @@ impl DotFormat {
                         + (i32::from(w >> 4) - 8) * i32::from(a[18 + i] as i8)
                 })
                 .sum(),
+            Self::Q5_0 => {
+                let qh = u32::from_le_bytes([w[2], w[3], w[4], w[5]]);
+                w[6..]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &byte)| {
+                        let lo = i32::from(byte & 15) + (((qh >> i) & 1) as i32 * 16) - 16;
+                        let hi = i32::from(byte >> 4) + (((qh >> (i + 16)) & 1) as i32 * 16) - 16;
+                        lo * i32::from(a[2 + i] as i8) + hi * i32::from(a[18 + i] as i8)
+                    })
+                    .sum()
+            }
         }
     }
 }
@@ -259,11 +329,50 @@ pub(super) fn quantize_activation_block(
         // reciprocal computed once per block. A division per lane can
         // move values across a rounding boundary.
         let inverse = scale.recip();
+        #[cfg(target_arch = "x86_64")]
+        if values.len() == QK && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 verified above; `values.len() == 32` and `target[2..].len() == 32`.
+            unsafe { quantize_activation_block_32_avx2(values, inverse, &mut target[2..]) };
+            return Ok(());
+        }
         for (target, &value) in target[2..].iter_mut().zip(values) {
             *target = ((value * inverse).round().clamp(-127., 127.) as i8) as u8;
         }
     }
     Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn quantize_activation_block_32_avx2(values: &[f32], inverse: f32, out: &mut [u8]) {
+    use std::arch::x86_64::*;
+    let v_inv = _mm256_set1_ps(inverse);
+    // Exact ties-away-from-zero (`f32::round`) for all finite values in
+    // `[-127.5, 127.5]`: `trunc(x + copysign(0.5 - 1 ULP, x))`.
+    let half_minus_ulp = _mm256_set1_ps(f32::from_bits(0x3eff_ffff));
+    let sign_mask = _mm256_set1_ps(-0.0f32);
+    let min_v = _mm256_set1_ps(-127.0);
+    let max_v = _mm256_set1_ps(127.0);
+    let p = values.as_ptr();
+    let quant8 = |off: usize| -> __m256i {
+        let x = _mm256_mul_ps(unsafe { _mm256_loadu_ps(p.add(off)) }, v_inv);
+        let bias = _mm256_or_ps(_mm256_and_ps(x, sign_mask), half_minus_ulp);
+        let rounded =
+            _mm256_round_ps::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(_mm256_add_ps(x, bias));
+        let clamped = _mm256_min_ps(_mm256_max_ps(rounded, min_v), max_v);
+        _mm256_cvttps_epi32(clamped)
+    };
+    let q0 = quant8(0);
+    let q1 = quant8(8);
+    let q2 = quant8(16);
+    let q3 = quant8(24);
+    let p01 = _mm256_packs_epi32(q0, q1); // [0..4, 8..12 | 4..8, 12..16]
+    let p23 = _mm256_packs_epi32(q2, q3); // [16..20, 24..28 | 20..24, 28..32]
+    let bytes = _mm256_packs_epi16(p01, p23); // [0..4, 8..12, 16..20, 24..28 | 4..8, 12..16, 20..24, 28..32]
+    // Fix cross-lane ordering produced by AVX2 `vpackssdw` + `vpacksswb`:
+    // 32-bit chunks are currently [0, 2, 4, 6 | 1, 3, 5, 7].
+    let fixed = _mm256_permutevar8x32_epi32(bytes, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+    unsafe { _mm256_storeu_si256(out.as_mut_ptr().cast(), fixed) };
 }
 
 /// One output feature: scaled i32 block dots accumulated in block order from
@@ -509,32 +618,70 @@ impl IntegerRowDot {
                                 feature += q8_0_avx2::FEATURES4;
                             }
                         } else {
-                            while feature + q8_0_avx2::FEATURES4 <= features.end {
-                                let w4 = std::array::from_fn(|i| weights(feature + i));
-                                let mut row = 0;
-                                while row + TILE_ROWS <= rows {
-                                    let a4 = std::array::from_fn(|r| activation(row + r));
-                                    let tile =
-                                        q8_0_avx2::rows4_features4_dot(format, feature, w4, a4)?;
-                                    for (r, row_dots) in tile.into_iter().enumerate() {
-                                        for (i, dot) in row_dots.into_iter().enumerate() {
-                                            emit(row + r, feature + i, dot);
+                            const ROW_TILE: usize = 64;
+                            let use_rows8 =
+                                q8_0_avx2::has_rows8_features8() && rows >= q8_0_avx2::ROWS8;
+                            for row_start in (0..rows).step_by(ROW_TILE) {
+                                let row_end = (row_start + ROW_TILE).min(rows);
+                                let mut feat = features.start;
+                                if use_rows8 {
+                                    while feat + q8_0_avx2::FEATURES8 <= features.end {
+                                        let w8 = std::array::from_fn(|i| weights(feat + i));
+                                        let mut row = row_start;
+                                        while row + q8_0_avx2::ROWS8 <= row_end {
+                                            let a8 = std::array::from_fn(|r| activation(row + r));
+                                            let tile = q8_0_avx2::rows8_features8_dot(
+                                                format, feat, w8, a8,
+                                            )?;
+                                            for (r, row_dots) in tile.into_iter().enumerate() {
+                                                for (i, dot) in row_dots.into_iter().enumerate() {
+                                                    emit(row + r, feat + i, dot);
+                                                }
+                                            }
+                                            row += q8_0_avx2::ROWS8;
+                                        }
+                                        for row in row..row_end {
+                                            let dots = q8_0_avx2::features8_dot(
+                                                format,
+                                                feat,
+                                                w8,
+                                                activation(row),
+                                            )?;
+                                            for (i, dot) in dots.into_iter().enumerate() {
+                                                emit(row, feat + i, dot);
+                                            }
+                                        }
+                                        feat += q8_0_avx2::FEATURES8;
+                                    }
+                                }
+                                while feat + q8_0_avx2::FEATURES4 <= features.end {
+                                    let w4 = std::array::from_fn(|i| weights(feat + i));
+                                    let mut row = row_start;
+                                    while row + TILE_ROWS <= row_end {
+                                        let a4 = std::array::from_fn(|r| activation(row + r));
+                                        let tile =
+                                            q8_0_avx2::rows4_features4_dot(format, feat, w4, a4)?;
+                                        for (r, row_dots) in tile.into_iter().enumerate() {
+                                            for (i, dot) in row_dots.into_iter().enumerate() {
+                                                emit(row + r, feat + i, dot);
+                                            }
+                                        }
+                                        row += TILE_ROWS;
+                                    }
+                                    for row in row..row_end {
+                                        let dots = q8_0_avx2::features4_dot(
+                                            format,
+                                            feat,
+                                            w4,
+                                            activation(row),
+                                        )?;
+                                        for (i, dot) in dots.into_iter().enumerate() {
+                                            emit(row, feat + i, dot);
                                         }
                                     }
-                                    row += TILE_ROWS;
+                                    feat += q8_0_avx2::FEATURES4;
                                 }
-                                for row in row..rows {
-                                    let dots = q8_0_avx2::features4_dot(
-                                        format,
-                                        feature,
-                                        w4,
-                                        activation(row),
-                                    )?;
-                                    for (i, dot) in dots.into_iter().enumerate() {
-                                        emit(row, feature + i, dot);
-                                    }
-                                }
-                                feature += q8_0_avx2::FEATURES4;
+                                feature = feat;
                             }
                         }
                     }
@@ -564,6 +711,69 @@ impl IntegerRowDot {
         }
         Ok(())
     }
+    /// Attempt fused M=1 `gate` + `up` + `SiLU(gate) * up` over a contiguous
+    /// 8-aligned column strip using paired `q8_0 rows8` AVX-512 VNNI dots.
+    /// Returns `Ok(true)` if handled, `Ok(false)` to fall back to the generic path.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_swiglu_strip_m1_rows8(
+        self,
+        dot_up: Self,
+        packed_gate: &[u8],
+        rows8_gate: &[u8],
+        packed_up: &[u8],
+        rows8_up: &[u8],
+        row_bytes: usize,
+        n_ff: usize,
+        bias_gate: Option<&[f32]>,
+        bias_up: Option<&[f32]>,
+        activation: &[u8],
+        activation_stride: usize,
+        col_start: usize,
+        col_len: usize,
+        dst: *mut f32,
+    ) -> Result<bool> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            q8_0_rows8::try_swiglu_strip_m1_rows8(
+                self,
+                dot_up,
+                packed_gate,
+                rows8_gate,
+                packed_up,
+                rows8_up,
+                row_bytes,
+                n_ff,
+                bias_gate,
+                bias_up,
+                activation,
+                activation_stride,
+                col_start,
+                col_len,
+                dst,
+            )
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (
+                dot_up,
+                packed_gate,
+                rows8_gate,
+                packed_up,
+                rows8_up,
+                row_bytes,
+                n_ff,
+                bias_gate,
+                bias_up,
+                activation,
+                activation_stride,
+                col_start,
+                col_len,
+                dst,
+            );
+            Ok(false)
+        }
+    }
+
     /// [`Self::strip`] for a q8_k Q4_K weight with its persistent
     /// [`q8_k_rows8::repack`] form `rows8` (`n` total output features): full
     /// 8-aligned groups inside `features` use the rows8 kernel (4-activation-row
@@ -584,6 +794,49 @@ impl IntegerRowDot {
         features: std::ops::Range<usize>,
         mut emit: impl FnMut(usize, usize, f32),
     ) -> Result<()> {
+        if let IntegerKind::Q8_0(format) = self.kind {
+            return q8_0_rows8::strip_rows8(
+                self,
+                format,
+                packed,
+                rows8,
+                row_bytes,
+                n,
+                activations,
+                activation_stride,
+                rows,
+                features,
+                emit,
+            );
+        }
+        if matches!(self.kind, IntegerKind::Q8K(q8_k::KFormat::Q5K)) {
+            return q5_k_rows8::strip_rows8(
+                self,
+                packed,
+                rows8,
+                row_bytes,
+                n,
+                activations,
+                activation_stride,
+                rows,
+                features,
+                emit,
+            );
+        }
+        if matches!(self.kind, IntegerKind::Q8K(q8_k::KFormat::Q6K)) {
+            return q6_k_rows8::strip_rows8(
+                self,
+                packed,
+                rows8,
+                row_bytes,
+                n,
+                activations,
+                activation_stride,
+                rows,
+                features,
+                emit,
+            );
+        }
         use q8_k::{GEMM_ROWS, GEMM_ROWS8, GEMM_ROWS16, ROWS8};
         let blocks = activation_stride / q8_k::ACTIVATION_BYTES;
         let group_stride = blocks * q8_k::Q4_K_ROWS8_BYTES;
@@ -602,6 +855,7 @@ impl IntegerRowDot {
         }
         const ROW_TILE: usize = 64;
         let rows8_dot = q8_k::rows8_dot();
+        let rows16_dot = q8_k::rows16_dot();
         let rows8_gemm_dot = q8_k::rows8_gemm_dot();
         let rows8_gemm8_dot = q8_k::rows8_gemm8_dot();
         let rows8_gemm16_dot = q8_k::rows8_gemm16_dot();
@@ -610,6 +864,48 @@ impl IntegerRowDot {
         let grouped = n / ROWS8 * ROWS8;
         let activation =
             |row: usize| &activations[row * activation_stride..(row + 1) * activation_stride];
+        if rows == 1
+            && let Some(r16) = rows16_dot
+        {
+            let act = activation(0);
+            let mut feature = features.start;
+            while feature < features.end {
+                if feature.is_multiple_of(ROWS8) && feature + 2 * ROWS8 <= features.end.min(grouped)
+                {
+                    let g0 = &rows8[feature / ROWS8 * group_stride..][..group_stride];
+                    let g1 = &rows8[(feature / ROWS8 + 1) * group_stride..][..group_stride];
+                    let (d0, d1) = r16(g0, g1, act);
+                    for (lane, dot) in d0.into_iter().enumerate() {
+                        emit(0, feature + lane, dot);
+                    }
+                    for (lane, dot) in d1.into_iter().enumerate() {
+                        emit(0, feature + ROWS8 + lane, dot);
+                    }
+                    feature += 2 * ROWS8;
+                    continue;
+                }
+                if feature.is_multiple_of(ROWS8) && feature + ROWS8 <= features.end.min(grouped) {
+                    let group = &rows8[feature / ROWS8 * group_stride..][..group_stride];
+                    for (lane, dot) in rows8_dot(group, act).into_iter().enumerate() {
+                        emit(0, feature + lane, dot);
+                    }
+                    feature += ROWS8;
+                    continue;
+                }
+                let stop = features.end.min((feature / ROWS8 + 1) * ROWS8);
+                self.strip(
+                    packed,
+                    row_bytes,
+                    act,
+                    activation_stride,
+                    1,
+                    feature..stop,
+                    &mut emit,
+                )?;
+                feature = stop;
+            }
+            return Ok(());
+        }
         for row_start in (0..rows).step_by(ROW_TILE) {
             let row_end = (row_start + ROW_TILE).min(rows);
             let mut feature = features.start;
@@ -735,7 +1031,12 @@ pub(super) fn dispatch_row_major_columns(
     if width <= 1 || n <= 8 {
         return compute(0, n, output.as_mut_ptr());
     }
-    let per_shard = n.div_ceil(width).next_multiple_of(8).min(n);
+    let target_shards = if n >= 65_536 {
+        width.saturating_mul(4)
+    } else {
+        width
+    };
+    let per_shard = n.div_ceil(target_shards).next_multiple_of(16).min(n);
     let shards = n.div_ceil(per_shard);
     if shards <= 1 {
         return compute(0, n, output.as_mut_ptr());
@@ -837,8 +1138,11 @@ fn project_q8(
 
 #[cfg(test)]
 thread_local! { static ACTIVATION_CONVERSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+mod q5_k_rows8;
+mod q6_k_rows8;
 #[cfg(target_arch = "x86_64")]
 mod q8_0_avx2;
+mod q8_0_rows8;
 mod q8_k;
 
 #[cfg(test)]

@@ -822,6 +822,7 @@ impl Executor {
         for vid in to_free {
             if let Some(buffer) = self.buffers.remove(&vid) {
                 self.buffer_shapes.remove(&vid);
+                self.buffer_logical_lens.remove(&vid);
                 self.pinned.remove(&vid);
                 let _ = self.ep.deallocate(buffer);
             }
@@ -842,6 +843,7 @@ impl Executor {
             }
             self.shared_buffers.remove(&vid);
             self.buffer_shapes.remove(&vid);
+            self.buffer_logical_lens.remove(&vid);
         }
         for &vid in external.outputs.keys() {
             if external.inputs.contains_key(&vid) {
@@ -878,6 +880,7 @@ impl Executor {
             }
             self.shared_buffers.remove(&vid);
             self.buffer_shapes.remove(&vid);
+            self.buffer_logical_lens.remove(&vid);
         }
         {
             let _s = phase_span!("run_scoped.size_buffers");

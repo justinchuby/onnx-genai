@@ -1004,7 +1004,16 @@ fn validate_tensor_layouts(
     require_shape("Y", output_shape, &expected_output_shape)?;
 
     let blocks = checked_div_ceil(k, format.qk(), "block count")?;
-    require_shape("packed_B", packed_shape, &[n, blocks, format.block_bytes()])?;
+    let expected_3d = [n, blocks, format.block_bytes()];
+    let flat_bytes = n
+        .checked_mul(blocks)
+        .and_then(|v| v.checked_mul(format.block_bytes()))
+        .ok_or_else(|| error("packed_B byte count exceeds usize limits"))?;
+    if packed_shape != expected_3d && packed_shape != [flat_bytes] {
+        return Err(error(format!(
+            "packed_B must have shape {expected_3d:?} or [{flat_bytes}], got {packed_shape:?}"
+        )));
+    }
 
     checked_tensor_layout("A", a_shape, DataType::Float32)?;
     checked_tensor_layout("packed_B", packed_shape, DataType::Uint8)?;

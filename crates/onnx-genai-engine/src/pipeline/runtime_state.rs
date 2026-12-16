@@ -123,6 +123,8 @@ pub(crate) struct WorkflowPlan {
     pub(crate) workflow: WorkflowSpec,
     /// The lowered graph, typed contracts and resolved bindings.
     pub(crate) compiled_workflow: CompiledWorkflow,
+    /// Load-time precomputed loop, state-writer, and component fast-path index.
+    pub(crate) fast_index: super::workflow::WorkflowFastIndex,
     /// Outputs this workflow fills one request row at a time, derived once from
     /// the compiled graph so every emit into one output agrees.
     pub(crate) row_wise_outputs: HashSet<String>,

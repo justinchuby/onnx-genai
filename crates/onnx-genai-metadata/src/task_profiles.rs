@@ -180,16 +180,6 @@ pub fn reranking_contract(
 ) -> Result<Option<RerankingContract>, TaskProfileContractError> {
     let mut resolved = None;
     for (name, profile) in &metadata.profiles {
-        if profile.reranking.is_some() || (profile.kind == "reranking" && profile.version == "2") {
-            let version =
-                crate::version::normalize(metadata.schema_version.as_deref()).map_err(invalid)?;
-            crate::version::gate_feature_use(
-                version,
-                crate::version::SchemaFeature::MultimodalReranking,
-                &format!("profiles.{name}.reranking"),
-            )
-            .map_err(invalid)?;
-        }
         if skip_unsupported_version(profile) {
             continue;
         }
@@ -485,7 +475,7 @@ mod tests {
 
     fn multimodal_metadata() -> InferenceMetadata {
         let mut document = metadata();
-        document.schema_version = Some("v1.12".into());
+        document.schema_version = Some("v1".into());
         let profile = document.profiles.get_mut("relevance").unwrap();
         profile.version = "2".into();
         profile.reranking = Some(crate::schema::RerankingSpec {
@@ -635,15 +625,7 @@ mod tests {
     }
 
     #[test]
-    fn reranking_image_contract_has_a_schema_floor_and_profile_version() {
-        let mut document = multimodal_metadata();
-        document.schema_version = Some("v1.11".into());
-        assert!(
-            reranking_contract(&document)
-                .unwrap_err()
-                .to_string()
-                .contains("v1.12")
-        );
+    fn reranking_image_contract_enforces_profile_version_and_skips_ignorable() {
         let mut document = multimodal_metadata();
         document.profiles.get_mut("relevance").unwrap().version = "1".into();
         assert!(

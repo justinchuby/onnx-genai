@@ -2504,7 +2504,7 @@ mod infill_extra_context {
         let path = package.path().join("inference_metadata.yaml");
         let mut metadata: serde_yaml::Value =
             serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        metadata["schema_version"] = serde_yaml::Value::String("1.18".into());
+        metadata["schema_version"] = serde_yaml::Value::String("v1".into());
         metadata["pipeline"]["workflow"]["publication_mode"] =
             serde_yaml::Value::String("commit_only".into());
         metadata["pipeline"]["workflow"]["outputs"]["tokens"]["family"] =

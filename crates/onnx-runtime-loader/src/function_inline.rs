@@ -746,12 +746,25 @@ impl InlineFilter<'_> {
 }
 
 /// Build a claim-view [`Node`] from a proto call node: op type, normalized
-/// domain, and scalar attributes only. Inputs/outputs are left empty because EP
-/// claim gates key on op identity, attributes, and input dtypes — never on the
-/// IR value ids. Tensor/graph-valued attributes are dropped (claim gates never
-/// inspect them), keeping this graph-free.
+/// domain, scalar attributes, and positional input/output slot presence.
+/// Synthetic `ValueId`s preserve arity and optional-slot presence so claim gates
+/// that validate port counts see the same structure as a graph-built node while
+/// keeping this helper graph-free. Tensor/graph-valued attributes are dropped
+/// (claim gates never inspect them).
 fn claim_view_node(np: &NodeProto) -> Node {
-    let mut node = Node::new(NodeId(0), np.op_type.clone(), Vec::new(), Vec::new());
+    let inputs = np
+        .input
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (!s.is_empty()).then_some(onnx_runtime_ir::ValueId(i as u32)))
+        .collect();
+    let outputs = np
+        .output
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (!s.is_empty()).then_some(onnx_runtime_ir::ValueId(i as u32)))
+        .collect();
+    let mut node = Node::new_with_output_slots(NodeId(0), np.op_type.clone(), inputs, outputs);
     node.name = np.name.clone();
     node.set_domain(normalize_domain(&np.domain));
     node.overload = np.overload.clone();

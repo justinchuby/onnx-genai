@@ -22,6 +22,7 @@ use onnx_runtime_ep_api::{
     WorkspacePreparation, WorkspaceView,
 };
 use onnx_runtime_ir::{DataType, Node};
+use std::mem::MaybeUninit;
 
 use super::check_arity;
 use super::typed_workspace::TypedWorkspace;
@@ -340,16 +341,22 @@ impl RmsNormKernel {
         {
             // SAFETY: `output_direct_write_eligible` proved `outputs[0]` is a contiguous,
             // aligned, host-accessible Float32 buffer of `geometry.count` elements disjoint
-            // from both `x` and `scale`. Writing directly skips staging zero-fill and copy-out.
+            // from both `x` and `scale`. Writing through `&mut [MaybeUninit<f32>]` skips
+            // staging zero-fill and copy-out while remaining sound on uninitialized
+            // `HostAllocator` buffers.
             let y_out = unsafe {
-                std::slice::from_raw_parts_mut(outputs[0].data_ptr_mut::<f32>(), geometry.count)
+                std::slice::from_raw_parts_mut(
+                    outputs[0].data_ptr_mut::<MaybeUninit<f32>>(),
+                    geometry.count,
+                )
             };
-            rms_norm_into(
+            rms_norm_into_uninit(
                 &geometry,
                 self.epsilon,
                 [&x, &scale],
                 [inputs[0].shape, inputs[1].shape],
-                [y_out, &mut []],
+                y_out,
+                &mut [],
             );
             return Ok(());
         }
@@ -357,12 +364,19 @@ impl RmsNormKernel {
         // synchronous borrow. The descriptor validates and initializes all regions.
         unsafe {
             geometry.workspace.with_buffers(workspace, |[y, stats]| {
-                rms_norm_into(
+                // SAFETY: `MaybeUninit<f32>` is `repr(transparent)` over `f32`,
+                // and `rms_norm_into_uninit` writes an initialized `f32` to every slot.
+                let y_uninit = std::slice::from_raw_parts_mut(
+                    y.as_mut_ptr().cast::<MaybeUninit<f32>>(),
+                    y.len(),
+                );
+                rms_norm_into_uninit(
                     &geometry,
                     self.epsilon,
                     [&x, &scale],
                     [inputs[0].shape, inputs[1].shape],
-                    [y, stats],
+                    y_uninit,
+                    stats,
                 );
                 // Compute all groups before publishing, preserving X/scale aliasing.
                 write_dense_f32_narrow(op, &mut outputs[0], y)?;
@@ -578,13 +592,15 @@ fn rms_norm_dense_staged(
     Ok(y)
 }
 
-/// Shared f32 arithmetic writes only to the caller's admitted staging regions.
-fn rms_norm_into(
+/// Shared f32 arithmetic writes into every slot of `y` without reading it,
+/// so both direct-write uninitialized outputs and workspace buffers share one path.
+fn rms_norm_into_uninit(
     geometry: &RmsGeometry,
     epsilon: f32,
     [x, scale]: [&[f32]; 2],
     [x_shape, scale_shape]: [&[usize]; 2],
-    [y, stats]: [&mut [f32]; 2],
+    y: &mut [MaybeUninit<f32>],
+    stats: &mut [f32],
 ) {
     let mut stats = stats.iter_mut();
     let RmsGeometry {
@@ -604,7 +620,7 @@ fn rms_norm_into(
                 let mean_sq = crate::kernels::simd_sumsq::sum_of_squares(slice) / norm_size as f32;
                 let inv_rms = 1.0 / (mean_sq + epsilon).sqrt();
                 let scale_base = base % scale.len();
-                crate::kernels::simd_normalize::normalize_and_scale(
+                crate::kernels::simd_normalize::normalize_and_scale_uninit(
                     slice,
                     y_group,
                     inv_rms,
@@ -621,7 +637,7 @@ fn rms_norm_into(
                     *stat = inv_rms;
                 }
                 let scale_base = base % scale.len();
-                crate::kernels::simd_normalize::normalize_and_scale(
+                crate::kernels::simd_normalize::normalize_and_scale_uninit(
                     slice,
                     &mut y[base..base + norm_size],
                     inv_rms,
@@ -662,7 +678,7 @@ fn rms_norm_into(
             }
             for e in 0..norm_size {
                 let idx = base + e;
-                y[idx] = x[idx] * inv_rms * scale[scale_index(idx)];
+                y[idx].write(x[idx] * inv_rms * scale[scale_index(idx)]);
             }
         }
     }
@@ -1286,6 +1302,8 @@ mod tests {
         assert_eq!(stats.to_f32(), expected_stats);
         // The same retained lane can omit stats without touching its old suffix.
         backing[9..].fill(0x7fc0_1234);
+        let ptr = unsafe { backing.as_mut_ptr().add(1).cast::<u8>() };
+        let valid = WorkspaceView::new(DevicePtrMut(ptr.cast()), 40);
         kernel
             .execute_in_context(
                 &[x.view(), scale.view()],
@@ -1704,6 +1722,69 @@ mod tests {
                 want.to_bits(),
                 "0-ULP mismatch at element {idx}: got {got}, want {want}"
             );
+        }
+    }
+
+    #[test]
+    fn rms_direct_write_accepts_uninitialized_output_buffer() {
+        use onnx_runtime_ep_api::DevicePtrMut;
+        use onnx_runtime_ir::DeviceId;
+
+        // Small serial shape (< 16K) keeps this test Miri-portable while exercising
+        // genuinely uninitialized `MaybeUninit<f32>` direct writes across both
+        // contiguous suffix scale and general broadcast scale.
+        let groups = 2usize;
+        let norm_size = 19usize;
+        let count = groups * norm_size;
+        let x_values: Vec<f32> = (0..count).map(|i| (i as f32 - 19.0) * 0.25).collect();
+        let x = Owned::f32(&[groups, norm_size], &x_values);
+        let kernel = RmsNormKernel {
+            kind: RmsKind::Standard,
+            axis: -1,
+            epsilon: 1e-5,
+        };
+        let shape = [groups, norm_size];
+        let strides = [norm_size as i64, 1];
+
+        for (scale_shape, scale_vals) in [
+            (
+                &[norm_size][..],
+                (0..norm_size)
+                    .map(|i| 0.5 + i as f32 * 0.1)
+                    .collect::<Vec<_>>(),
+            ),
+            (&[groups, 1][..], vec![0.75, 1.25]),
+        ] {
+            let scale = Owned::f32(scale_shape, &scale_vals);
+            let mut uninit_out: Vec<MaybeUninit<f32>> = vec![MaybeUninit::uninit(); count];
+            let out_view = TensorMut::new(
+                DevicePtrMut(uninit_out.as_mut_ptr().cast()),
+                DataType::Float32,
+                &shape,
+                &strides,
+                DeviceId::cpu(),
+            );
+            let mut sentinel_ws = vec![0x5a5a_5a5au32; count];
+            let ws = WorkspaceView::new(
+                DevicePtrMut(sentinel_ws.as_mut_ptr().cast()),
+                count * std::mem::size_of::<f32>(),
+            );
+            kernel
+                .execute_in_context(
+                    &[x.view(), scale.view()],
+                    &mut [out_view],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(ws), None),
+                )
+                .unwrap();
+            assert!(sentinel_ws.iter().all(|&word| word == 0x5a5a_5a5a));
+            let got: Vec<f32> = uninit_out
+                .into_iter()
+                .map(|slot| unsafe { slot.assume_init() })
+                .collect();
+            let want = reference_bcast(&x_values, &shape, &scale_vals, scale_shape, 1, 1e-5);
+            for (g, w) in got.iter().zip(&want) {
+                assert!((g - w).abs() < 1e-5, "got {g}, want {w}");
+            }
         }
     }
 }

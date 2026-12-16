@@ -90,51 +90,6 @@ impl MathOp {
             MathOp::Tan => "Tan",
         }
     }
-
-    fn apply(self, x: f32) -> f32 {
-        match self {
-            MathOp::Abs => x.abs(),
-            MathOp::Neg => -x,
-            MathOp::Reciprocal => 1.0 / x,
-            MathOp::Exp => x.exp(),
-            MathOp::Log => x.ln(),
-            MathOp::Sign => simd_activations::sign_scalar(x),
-            MathOp::Floor => x.floor(),
-            MathOp::Ceil => x.ceil(),
-            // ONNX Round is round-half-to-even, unlike Rust's `round` which
-            // rounds half away from zero.
-            MathOp::Round => x.round_ties_even(),
-            MathOp::Sin => x.sin(),
-            MathOp::Cos => x.cos(),
-            MathOp::Sigmoid => sigmoid(x),
-            MathOp::Softplus => softplus(x),
-            MathOp::Softsign => simd_activations::softsign_scalar(x),
-            MathOp::Acos => x.acos(),
-            MathOp::Acosh => x.acosh(),
-            MathOp::Asin => x.asin(),
-            MathOp::Asinh => x.asinh(),
-            MathOp::Atan => x.atan(),
-            MathOp::Atanh => x.atanh(),
-            MathOp::Cosh => x.cosh(),
-            MathOp::Sinh => x.sinh(),
-            MathOp::Tan => x.tan(),
-        }
-    }
-}
-
-/// Numerically stable logistic sigmoid `1/(1+e^-x)`.
-fn sigmoid(x: f32) -> f32 {
-    if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
-    } else {
-        let e = x.exp();
-        e / (1.0 + e)
-    }
-}
-
-/// Numerically stable `Softplus`: `log(1 + e^x) = max(x,0) + log1p(e^-|x|)`.
-fn softplus(x: f32) -> f32 {
-    x.max(0.0) + (-x.abs()).exp().ln_1p()
 }
 
 /// A stateless unary math kernel.
@@ -197,41 +152,60 @@ impl UnaryMathKernel {
             MathOp::Round => simd_activations::round_ties_even_f32_slice(x, y),
             MathOp::Sign => simd_activations::sign_f32_slice(x, y),
             MathOp::Softsign => simd_activations::softsign_f32_slice(x, y),
+            MathOp::Softplus => simd_activations::softplus_f32_slice(x, y),
+            MathOp::Sin => simd_activations::sin_f32_slice(x, y),
+            MathOp::Cos => simd_activations::cos_f32_slice(x, y),
             MathOp::Log => simd_activations::log_f32_slice(x, y),
-            op => {
-                for (o, &v) in y.iter_mut().zip(x.iter()) {
-                    *o = op.apply(v);
+            MathOp::Acos => simd_activations::run_chunked_fn(x, y, |i, o| {
+                for (dst, &v) in o.iter_mut().zip(i) {
+                    *dst = v.acos();
                 }
-            }
+            }),
+            MathOp::Acosh => simd_activations::run_chunked_fn(x, y, |i, o| {
+                for (dst, &v) in o.iter_mut().zip(i) {
+                    *dst = v.acosh();
+                }
+            }),
+            MathOp::Asin => simd_activations::run_chunked_fn(x, y, |i, o| {
+                for (dst, &v) in o.iter_mut().zip(i) {
+                    *dst = v.asin();
+                }
+            }),
+            MathOp::Asinh => simd_activations::run_chunked_fn(x, y, |i, o| {
+                for (dst, &v) in o.iter_mut().zip(i) {
+                    *dst = v.asinh();
+                }
+            }),
+            MathOp::Atan => simd_activations::run_chunked_fn(x, y, |i, o| {
+                for (dst, &v) in o.iter_mut().zip(i) {
+                    *dst = v.atan();
+                }
+            }),
+            MathOp::Atanh => simd_activations::run_chunked_fn(x, y, |i, o| {
+                for (dst, &v) in o.iter_mut().zip(i) {
+                    *dst = v.atanh();
+                }
+            }),
+            MathOp::Cosh => simd_activations::run_chunked_fn(x, y, |i, o| {
+                for (dst, &v) in o.iter_mut().zip(i) {
+                    *dst = v.cosh();
+                }
+            }),
+            MathOp::Sinh => simd_activations::run_chunked_fn(x, y, |i, o| {
+                for (dst, &v) in o.iter_mut().zip(i) {
+                    *dst = v.sinh();
+                }
+            }),
+            MathOp::Tan => simd_activations::run_chunked_fn(x, y, |i, o| {
+                for (dst, &v) in o.iter_mut().zip(i) {
+                    *dst = v.tan();
+                }
+            }),
         };
-        // Zero-copy fast path for contiguous aligned non-aliasing Float32 tensors.
-        let inp = &inputs[0];
-        let out = &mut outputs[0];
-        if inp.dtype == DataType::Float32
-            && out.dtype == DataType::Float32
-            && inp.shape == out.shape
-            && inp.strides == out.strides
-            && onnx_runtime_ir::is_dense(inp.shape, inp.strides)
-            && inp.device.is_host_accessible()
-            && out.device.is_host_accessible()
-            && inp.data_ptr::<f32>().is_aligned()
-            && out.data_ptr_mut::<f32>().is_aligned()
-        {
-            let n = out.numel();
-            let bytes = n.saturating_mul(std::mem::size_of::<f32>());
-            let in_start = inp.data_ptr::<f32>() as usize;
-            let in_end = in_start.saturating_add(bytes);
-            let out_start = out.data_ptr_mut::<f32>() as usize;
-            let out_end = out_start.saturating_add(bytes);
-            if !(out_start < in_end && in_start < out_end) {
-                inp.validate()?;
-                out.validate()?;
-                // SAFETY: validated contiguous aligned non-aliasing Float32 slices of length n.
-                let x = unsafe { std::slice::from_raw_parts(inp.data_ptr::<f32>(), n) };
-                let y = unsafe { std::slice::from_raw_parts_mut(out.data_ptr_mut::<f32>(), n) };
-                run_slice(x, y);
-                return Ok(());
-            }
+        // Zero-copy fast path for forward dense (including unit-dim non-canonical
+        // strides) and 2D row-strided non-aliasing Float32 tensors.
+        if super::activations::contiguous_f32(&inputs[0], &mut outputs[0], run_slice) {
+            return Ok(());
         }
         let x = to_dense_f32_widen(name, &inputs[0])?;
         simd_activations::write_mapped!(name, &mut outputs[0], &x, |x, y| run_slice(x, y))
@@ -613,6 +587,60 @@ mod tests {
     }
 
     #[test]
+    fn unary_math_unit_dim_and_row_strided_slices_match_contiguous_on_uninit_output() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
+        use std::mem::MaybeUninit;
+
+        // Backing [1, 4, 32] with an uninitialized padding half per row to prove
+        // the 2D row-strided fast path never forms a slice over inter-row gaps.
+        let (rows, cols, row_stride) = (4usize, 16usize, 32usize);
+        let mut backing = vec![MaybeUninit::<f32>::uninit(); rows * row_stride];
+        for r in 0..rows {
+            for c in 0..cols {
+                backing[r * row_stride + c].write(((r * cols + c) as f32 - 30.0) * 0.1);
+            }
+        }
+        let shape = [1, rows, cols];
+        let in_strides = [(rows * row_stride) as i64, row_stride as i64, 1];
+        let out_strides = [(rows * cols) as i64, cols as i64, 1];
+
+        let mut out_uninit = vec![MaybeUninit::<f32>::uninit(); rows * cols];
+        let inp = TensorView::new(
+            DevicePtr(backing.as_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &in_strides,
+            DeviceId::cpu(),
+        );
+        let out = TensorMut::new(
+            DevicePtrMut(out_uninit.as_mut_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &out_strides,
+            DeviceId::cpu(),
+        );
+        UnaryMathKernel {
+            op: MathOp::Exp,
+            opset: None,
+        }
+        .execute(&[inp], &mut [out])
+        .unwrap();
+        for r in 0..rows {
+            for c in 0..cols {
+                // SAFETY: initialized above.
+                let x = unsafe { backing[r * row_stride + c].assume_init() };
+                let got = unsafe { out_uninit[r * cols + c].assume_init() };
+                let want = x.exp();
+                assert!(
+                    (got - want).abs() <= 1e-5 * want.abs().max(1.0),
+                    "row={r} col={c}: got {got} != want {want}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn every_unary_math_op_bf16_handles_special_values() {
         const NAN: u16 = 0x7fc0;
         // Inputs are [-inf, -0, +0, +inf, NaN]. Expected values below follow
@@ -660,5 +688,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn unary_math_rejects_reversed_dense_fast_path_and_accepts_uninit_outputs() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
+        use std::mem::MaybeUninit;
+
+        // 1. Reversed dense view (negative strides) must not take the forward
+        //    dense fast path and must compute exact logical results via strided fallback.
+        let src = [-1.0f32, -2.0, 3.0, -4.0];
+        let mut out_rev = [0.0f32; 4];
+        let shape = [4usize];
+        let rev_strides = [-1i64];
+        let iv_rev = TensorView::new(
+            DevicePtr(unsafe { src.as_ptr().add(3).cast() }),
+            DataType::Float32,
+            &shape,
+            &rev_strides,
+            DeviceId::cpu(),
+        );
+        let mut ov_rev = TensorMut::new(
+            DevicePtrMut(unsafe { out_rev.as_mut_ptr().add(3).cast() }),
+            DataType::Float32,
+            &shape,
+            &rev_strides,
+            DeviceId::cpu(),
+        );
+        UnaryMathKernel {
+            op: MathOp::Neg,
+            opset: None,
+        }
+        .execute(&[iv_rev], std::slice::from_mut(&mut ov_rev))
+        .unwrap();
+        assert_eq!(out_rev, [1.0, 2.0, -3.0, 4.0]);
+
+        // 2. Truly uninitialized `MaybeUninit<f32>` output on dense f32 fast path.
+        let mut uninit = vec![MaybeUninit::<f32>::uninit(); 4];
+        let fwd_strides = [1i64];
+        let iv_fwd = TensorView::new(
+            DevicePtr(src.as_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &fwd_strides,
+            DeviceId::cpu(),
+        );
+        let mut ov_uninit = TensorMut::new(
+            DevicePtrMut(uninit.as_mut_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &fwd_strides,
+            DeviceId::cpu(),
+        );
+        UnaryMathKernel {
+            op: MathOp::Abs,
+            opset: None,
+        }
+        .execute(&[iv_fwd], std::slice::from_mut(&mut ov_uninit))
+        .unwrap();
+        let got: Vec<f32> = uninit
+            .into_iter()
+            .map(|s| unsafe { s.assume_init() })
+            .collect();
+        assert_eq!(got, vec![1.0, 2.0, 3.0, 4.0]);
     }
 }

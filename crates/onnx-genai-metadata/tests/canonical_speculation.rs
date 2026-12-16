@@ -35,22 +35,6 @@ fn candidate_tree_fixtures_declare_distinct_greedy_and_sampling_contracts() {
 }
 
 #[test]
-fn canonical_speculation_requires_the_post_output_protocol_schema_version() {
-    let mut metadata = fixture("greedy_tree");
-    metadata.schema_version = Some("v1.5".to_string());
-    let errors =
-        validate_metadata(&metadata).expect_err("v1.5 readers predate canonical speculation");
-    assert!(
-        errors.iter().any(|error| {
-            error.contains("workflow-native canonical speculation")
-                && error.contains("schema version v1.6")
-                && error.contains("declare schema_version 'v1.6'")
-        }),
-        "{errors:#?}"
-    );
-}
-
-#[test]
 fn unknown_canonical_contract_versions_fail_before_execution() {
     let mut metadata = fixture("greedy_tree");
     metadata
@@ -307,10 +291,9 @@ fn accepted_conditioning_contract() -> InferenceMetadata {
         MtpProposalState, ShapeRecurrence, SpeculativeRecurrenceBinding, StateKind, StateUpdate,
     };
     let mut metadata = accepted_mtp_contract();
-    metadata.schema_version = Some("v1.24".into());
+    metadata.schema_version = Some("v1".into());
     let workflow = &mut metadata.pipeline.as_mut().unwrap().workflow;
     workflow.publication_mode = onnx_genai_metadata::WorkflowPublicationMode::CommitOnly;
-    workflow.publication_mode_authored = true;
     let contract = workflow.components["mtp"].ports.inputs["hidden_states"].clone();
     let mut cell = workflow.state["mtp_cache.key"].clone();
     cell.contract = contract.clone();
@@ -430,61 +413,20 @@ fn mtp_conditioning_requires_one_explicit_cold_reset_seed_owner() {
 }
 
 #[test]
-fn mtp_conditioning_is_gated_at_v124_in_typed_model_and_pipeline_loaders() {
-    use onnx_genai_metadata::{
-        load_metadata, load_pipeline_spec, parse_metadata, parse_metadata_json,
-    };
-    let mut explicit = accepted_conditioning_contract();
-    assert_eq!(explicit.schema_version.as_deref(), Some("v1.24"));
-    validate_metadata(&explicit).expect("new explicit conditioning fixture declares v1.24");
-    explicit.schema_version = Some("v1.23".into());
-    let errors = validate_metadata(&explicit)
-        .expect_err("typed construction cannot bypass the feature floor");
-    assert!(
-        errors.iter().any(|error| error
-            .contains("speculative.proposal_execution.state.conditioning")
-            && error.contains("minimum schema version v1.24")),
-        "{errors:#?}"
-    );
+fn mtp_conditioning_round_trips_through_model_and_pipeline_loaders() {
+    use onnx_genai_metadata::{load_metadata, load_pipeline_spec, parse_metadata_json};
+    let explicit = accepted_conditioning_contract();
+    validate_metadata(&explicit).expect("explicit conditioning fixture validates");
     validate_metadata(&accepted_mtp_contract())
-        .expect("KV-only metadata without the new policy retains its original minimum version");
-    // Structurally complete source exercises every preparse entry point. The
-    // full reference/owner semantics are independently pinned above; parsing
-    // must reject the old header before any typed consumer can ignore it.
+        .expect("KV-only metadata without conditioning validates");
     let source =
         std::fs::read_to_string("../../tests/fixtures/tiny-mtp-full/inference_metadata.yaml")
             .unwrap();
     let mut document: serde_json::Value = serde_yaml::from_str(&source).unwrap();
+    document["schema_version"] = serde_json::json!("v1");
     document["speculative"] = serde_json::to_value(explicit.speculative.as_ref().unwrap()).unwrap();
-    let directory = tempfile::tempdir().unwrap();
-    let file = directory.path().join("inference_metadata.json");
-    for version in [None, Some("v1"), Some("v1.23")] {
-        if let Some(version) = version {
-            document["schema_version"] = serde_json::json!(version);
-        } else {
-            document.as_object_mut().unwrap().remove("schema_version");
-        }
-        let json = serde_json::to_string(&document).unwrap();
-        let yaml = serde_yaml::to_string(&document).unwrap();
-        std::fs::write(&file, &json).unwrap();
-        for error in [
-            parse_metadata(&json, Some("json")).unwrap_err().to_string(),
-            parse_metadata(&yaml, Some("yaml")).unwrap_err().to_string(),
-            parse_metadata_json(&document).unwrap_err().to_string(),
-            load_metadata(&file).unwrap_err().to_string(),
-            load_pipeline_spec(&file).unwrap_err().to_string(),
-        ] {
-            assert!(
-                error.contains("speculative.proposal_execution.state.conditioning")
-                    && error.contains("minimum schema version v1.24"),
-                "{version:?}: {error}"
-            );
-        }
-    }
-    document["schema_version"] = serde_json::json!("v1.24");
     document["pipeline"]["workflow"]["publication_mode"] = serde_json::json!("commit_only");
-    let parsed = parse_metadata_json(&document)
-        .expect("v1.24 understands the explicit serialized conditioning field");
+    let parsed = parse_metadata_json(&document).expect("v1 understands explicit conditioning");
     assert!(matches!(
         &parsed.speculative.unwrap().proposal_execution,
         SpeculativeProposalExecution::Mtp {
@@ -495,7 +437,9 @@ fn mtp_conditioning_is_gated_at_v124_in_typed_model_and_pipeline_loaders() {
             ..
         }
     ));
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("inference_metadata.json");
     std::fs::write(&file, serde_json::to_vec(&document).unwrap()).unwrap();
-    load_metadata(&file).expect("v1.24 model source parses");
-    load_pipeline_spec(&file).expect("v1.24 pipeline source passes its feature floor");
+    load_metadata(&file).expect("v1 model source parses");
+    load_pipeline_spec(&file).expect("v1 pipeline source validates");
 }

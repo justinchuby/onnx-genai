@@ -54,8 +54,8 @@ use onnx_runtime_ir::{DataType, Node};
 use super::check_arity;
 use super::sdpa::{
     AttnBias, NoBias, NoMask, QkCapture, QkCaptureStage, ScaleMode, SdpaConfig, SdpaTensors,
-    StoragePlan, StorageTensors, can_use_f16_gqa_outer_avx512, sdpa_f32, sdpa_f32_windowed,
-    sdpa_storage,
+    StoragePlan, StorageTensors, can_use_f16_direct_bshd_avx512, can_use_f16_gqa_outer_avx512,
+    sdpa_f32, sdpa_f32_windowed, sdpa_storage_uninit,
 };
 use crate::dtype::{to_dense_f32_widen, write_dense_f32_narrow};
 
@@ -1062,6 +1062,7 @@ impl AttentionKernel {
             &operands,
             AttentionKv::Storage { key, value, compute }
                 if can_use_f16_gqa_outer_avx512(q_seq, q_heads, key, value, *compute, want_qk)
+                    || can_use_f16_direct_bshd_avx512(key, value, *compute, want_qk)
         );
         if q_is_bshd && !storage_native_bshd {
             q_data = std::borrow::Cow::Owned(transpose_bshd_to_bhsd(
@@ -1077,10 +1078,14 @@ impl AttentionKernel {
             && outputs[0].is_contiguous()
             && outputs[0].device.is_host_accessible()
             && outputs[0].numel() == y_len
-            && (outputs[0].data_ptr_mut::<u8>() as usize).is_multiple_of(align_of::<f32>())
+            && (y_len == 0
+                || (!outputs[0].data_ptr_mut::<f32>().is_null()
+                    && outputs[0].data_ptr_mut::<f32>().is_aligned()))
             && {
                 let out_start = outputs[0].data_ptr_mut::<u8>() as usize;
-                let out_end = out_start.checked_add(y_len.saturating_mul(size_of::<f32>()));
+                let out_end = y_len
+                    .checked_mul(size_of::<f32>())
+                    .and_then(|bytes| out_start.checked_add(bytes));
                 let disjoint_range = |start: usize, bytes: usize| {
                     let (Some(out_end), Some(end)) = (out_end, start.checked_add(bytes)) else {
                         return false;
@@ -1149,15 +1154,42 @@ impl AttentionKernel {
         });
 
         {
-            let y: &mut [f32] = if direct_out {
-                // SAFETY: validated aligned, contiguous, Host Float32 output buffer
-                // disjoint from `q_data` and all inputs.
-                unsafe { std::slice::from_raw_parts_mut(outputs[0].data_ptr_mut::<f32>(), y_len) }
+            let y_uninit: &mut [std::mem::MaybeUninit<f32>] = if direct_out {
+                if y_len == 0 {
+                    &mut []
+                } else {
+                    // SAFETY: validated aligned, non-null, contiguous, Host Float32
+                    // output buffer disjoint from `q_data` and all inputs.
+                    unsafe {
+                        std::slice::from_raw_parts_mut(
+                            outputs[0].data_ptr_mut::<std::mem::MaybeUninit<f32>>(),
+                            y_len,
+                        )
+                    }
+                }
             } else {
-                &mut y_owned
+                // SAFETY: `MaybeUninit<f32>` is `repr(transparent)` over `f32`.
+                let len = y_owned.len();
+                unsafe {
+                    std::slice::from_raw_parts_mut(
+                        y_owned.as_mut_ptr().cast::<std::mem::MaybeUninit<f32>>(),
+                        len,
+                    )
+                }
             };
             match &operands {
                 AttentionKv::Dense { key, value } => {
+                    // SAFETY: dense SDPA is infallible; zero-initialize `y_uninit`
+                    // before forming `&mut [f32]` so uninitialized `HostAllocator`
+                    // outputs stay sound across every SDPA backend.
+                    let len = y_uninit.len();
+                    let y = unsafe {
+                        let ptr = y_uninit.as_mut_ptr().cast::<f32>();
+                        if direct_out && y_len != 0 {
+                            std::ptr::write_bytes(ptr, 0, y_len);
+                        }
+                        std::slice::from_raw_parts_mut(ptr, len)
+                    };
                     let tensors = SdpaTensors {
                         q: &q_data,
                         k: &key.data,
@@ -1198,10 +1230,18 @@ impl AttentionKernel {
                     } else {
                         &bias
                     };
-                    sdpa_storage(&tensors, &cfg, bias, y, qk_cap, &bounds, workspace)?;
+                    sdpa_storage_uninit(
+                        &tensors, &cfg, bias, y_uninit, qk_cap, &bounds, workspace,
+                    )?;
                 }
             }
         }
+
+        // Publish present KV before writing staged `y_owned` into `outputs[0]`:
+        // `AttentionKv::Storage` retains borrowed references into `past_key`/
+        // `past_value`/`k`/`v`, which could alias `outputs[0]` when `!direct_out`.
+        // (`direct_out` already proved `outputs[0]` is disjoint from every input.)
+        operands.write_present(outputs)?;
 
         // Write Y, reshaping back to the rank of Q.
         if direct_out {
@@ -1210,23 +1250,37 @@ impl AttentionKernel {
             // (batch, q_heads, q_seq, v_head_size) → (batch, q_seq, q_heads·v)
             let hidden = q_heads * v_head_size;
             let total_elems = batch * q_seq * hidden;
-            if outputs[0].dtype == DataType::Float32
+            if total_elems != 0
+                && outputs[0].dtype == DataType::Float32
                 && outputs[0].is_contiguous()
                 && outputs[0].device.is_host_accessible()
                 && outputs[0].numel() == total_elems
-                && (outputs[0].data_ptr_mut::<u8>() as usize).is_multiple_of(align_of::<f32>())
+                && !outputs[0].data_ptr_mut::<f32>().is_null()
+                && outputs[0].data_ptr_mut::<f32>().is_aligned()
             {
                 // SAFETY: validated aligned contiguous Host Float32 output buffer.
-                let out_f32 = unsafe {
-                    std::slice::from_raw_parts_mut(outputs[0].data_ptr_mut::<f32>(), total_elems)
+                // Writing via raw `copy_nonoverlapping` into `&mut [MaybeUninit<f32>]`
+                // stays sound on uninitialized `HostAllocator` outputs.
+                let out_uninit = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        outputs[0].data_ptr_mut::<std::mem::MaybeUninit<f32>>(),
+                        total_elems,
+                    )
                 };
                 for b in 0..batch {
                     for s in 0..q_seq {
-                        let dst_row = &mut out_f32[(b * q_seq + s) * hidden..][..hidden];
+                        let dst_row = &mut out_uninit[(b * q_seq + s) * hidden..][..hidden];
                         for h in 0..q_heads {
                             let src = ((b * q_heads + h) * q_seq + s) * v_head_size;
-                            dst_row[h * v_head_size..(h + 1) * v_head_size]
-                                .copy_from_slice(&y_owned[src..src + v_head_size]);
+                            // SAFETY: `y_owned` is distinct from `outputs[0]` (`direct_out == false`)
+                            // and every head slice covers `v_head_size` aligned writable `f32`s.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    y_owned[src..src + v_head_size].as_ptr(),
+                                    dst_row[h * v_head_size..].as_mut_ptr().cast::<f32>(),
+                                    v_head_size,
+                                );
+                            }
                         }
                     }
                 }
@@ -1248,7 +1302,6 @@ impl AttentionKernel {
             write_dense_f32_narrow("Attention", &mut outputs[0], &y_owned)?;
         }
 
-        operands.write_present(outputs)?;
         if want_qk {
             write_dense_f32_narrow("Attention", &mut outputs[3], &qk_out)?;
         }
@@ -3241,6 +3294,115 @@ mod tests {
             let s = probs[i * sk] + probs[i * sk + 1];
             assert!((s - 1.0).abs() < 1e-6, "valid probs must sum to 1: {s}");
         }
+    }
+
+    #[test]
+    fn attention_3d_transpose_writeback_accepts_uninitialized_output_buffer() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::{DeviceId, compute_contiguous_strides};
+        use std::mem::MaybeUninit;
+
+        // 3D Q/K/V with q_seq = 2 and q_heads = 2 forces `direct_layout_ok == false`
+        // so execution exercises the `q_rank == 3` transpose writeback directly into `outputs[0]`.
+        let (b, h, sq, sk, d, dv) = (1usize, 2usize, 2usize, 2usize, 2usize, 2usize);
+        let q: Vec<f32> = (0..b * sq * h * d)
+            .map(|i| (i as f32 - 3.0) * 0.25)
+            .collect();
+        let k: Vec<f32> = (0..b * sk * h * d)
+            .map(|i| (i as f32 - 4.0) * 0.2)
+            .collect();
+        let v: Vec<f32> = (0..b * sk * h * dv)
+            .map(|i| (i as f32 + 1.0) * 0.1)
+            .collect();
+        let q_shape = [b, sq, h * d];
+        let k_shape = [b, sk, h * d];
+        let v_shape = [b, sk, h * dv];
+        let q_st = compute_contiguous_strides(&q_shape).unwrap();
+        let k_st = compute_contiguous_strides(&k_shape).unwrap();
+        let v_st = compute_contiguous_strides(&v_shape).unwrap();
+        let qv = TensorView::new(
+            DevicePtr(q.as_ptr().cast()),
+            DataType::Float32,
+            &q_shape,
+            &q_st,
+            DeviceId::cpu(),
+        );
+        let kv = TensorView::new(
+            DevicePtr(k.as_ptr().cast()),
+            DataType::Float32,
+            &k_shape,
+            &k_st,
+            DeviceId::cpu(),
+        );
+        let vv = TensorView::new(
+            DevicePtr(v.as_ptr().cast()),
+            DataType::Float32,
+            &v_shape,
+            &v_st,
+            DeviceId::cpu(),
+        );
+
+        let mut y_uninit = vec![MaybeUninit::<f32>::uninit(); b * sq * h * dv];
+        let y_out = TensorMut::new(
+            DevicePtrMut(y_uninit.as_mut_ptr().cast()),
+            DataType::Float32,
+            &v_shape,
+            &v_st,
+            DeviceId::cpu(),
+        );
+        kernel(Some(0.5), false, Some(h), Some(h), 0, 0.0)
+            .execute(&[qv, kv, vv], &mut [y_out])
+            .unwrap();
+        let got: Vec<f32> = y_uninit
+            .into_iter()
+            .map(|s| unsafe { s.assume_init() })
+            .collect();
+        assert!(got.iter().all(|v| v.is_finite()));
+
+        // Rank-4 Q/K/V exercises `direct_out == true` into genuinely uninitialized `MaybeUninit<f32>`.
+        let q4_shape = [b, h, sq, d];
+        let k4_shape = [b, h, sk, d];
+        let v4_shape = [b, h, sk, dv];
+        let q4_st = compute_contiguous_strides(&q4_shape).unwrap();
+        let k4_st = compute_contiguous_strides(&k4_shape).unwrap();
+        let v4_st = compute_contiguous_strides(&v4_shape).unwrap();
+        let q4v = TensorView::new(
+            DevicePtr(q.as_ptr().cast()),
+            DataType::Float32,
+            &q4_shape,
+            &q4_st,
+            DeviceId::cpu(),
+        );
+        let k4v = TensorView::new(
+            DevicePtr(k.as_ptr().cast()),
+            DataType::Float32,
+            &k4_shape,
+            &k4_st,
+            DeviceId::cpu(),
+        );
+        let v4v = TensorView::new(
+            DevicePtr(v.as_ptr().cast()),
+            DataType::Float32,
+            &v4_shape,
+            &v4_st,
+            DeviceId::cpu(),
+        );
+        let mut y4_uninit = vec![MaybeUninit::<f32>::uninit(); b * h * sq * dv];
+        let y4_out = TensorMut::new(
+            DevicePtrMut(y4_uninit.as_mut_ptr().cast()),
+            DataType::Float32,
+            &v4_shape,
+            &v4_st,
+            DeviceId::cpu(),
+        );
+        kernel(Some(0.5), false, None, None, 0, 0.0)
+            .execute(&[q4v, k4v, v4v], &mut [y4_out])
+            .unwrap();
+        let got4: Vec<f32> = y4_uninit
+            .into_iter()
+            .map(|s| unsafe { s.assume_init() })
+            .collect();
+        assert!(got4.iter().all(|v| v.is_finite()));
     }
     /// Byte-identical migration guard: runs the kernel over a broad battery of
     /// configurations and writes the raw f32 *bit patterns* of every output to

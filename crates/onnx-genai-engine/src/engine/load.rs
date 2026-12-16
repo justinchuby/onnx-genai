@@ -2217,31 +2217,20 @@ impl Engine {
         }
         // #1362: a prefill forward's activations scale with the tokens in it, so
         // an unchunked prompt makes peak device memory a function of prompt
-        // length. The flat ORT pipeline has read this metadata since chunked
-        // prefill was introduced; the native backend ignored it, so a model that
-        // declared a chunk size got it honored on one backend only.
-        // On Native CPU without an explicit metadata chunk size, default to 1024
-        // tokens (overridable via `ONNX_GENAI_CPU_PREFILL_CHUNK_SIZE`, `0` disables)
-        // so long-context prompts keep intermediate activations bounded while
-        // amortizing weight-streaming and per-chunk overhead.
-        let metadata_chunk = metadata
-            .model
-            .as_ref()
-            .and_then(|model| model.runtime_configurable.as_ref())
-            .and_then(|runtime| runtime.chunked_prefill.as_ref())
-            .and_then(|chunked| chunked.chunk_size);
-        let effective_chunk = match metadata_chunk {
-            Some(size) => Some(size),
-            None if native_session.inference_session().device_id().device_type
-                == onnx_runtime_ir::DeviceType::Cpu
-                && !native_session.has_plugin_fused() =>
-            {
-                match std::env::var("ONNX_GENAI_CPU_PREFILL_CHUNK_SIZE") {
-                    Ok(raw) => raw.trim().parse::<usize>().ok().filter(|&n| n > 0),
-                    Err(_) => Some(1024),
-                }
+        // On Native CPU, default to 1024-token prefill chunks (overridable via
+        // `ONNX_GENAI_CPU_PREFILL_CHUNK_SIZE`, `0` disables) so long-context
+        // prompts keep intermediate activations bounded while amortizing
+        // weight-streaming and per-chunk overhead.
+        let effective_chunk = if native_session.inference_session().device_id().device_type
+            == onnx_runtime_ir::DeviceType::Cpu
+            && !native_session.has_plugin_fused()
+        {
+            match std::env::var("ONNX_GENAI_CPU_PREFILL_CHUNK_SIZE") {
+                Ok(raw) => raw.trim().parse::<usize>().ok().filter(|&n| n > 0),
+                Err(_) => Some(1024),
             }
-            None => None,
+        } else {
+            None
         };
         native_session.set_prefill_chunk_size(effective_chunk);
         #[cfg(feature = "native-cuda")]
@@ -3011,20 +3000,6 @@ pub(super) fn load_inference_metadata(
     if let Some(metadata_path) = &model_directory.metadata_path {
         return onnx_genai_metadata::load_metadata(metadata_path)
             .map_err(|e| anyhow::anyhow!("Failed to load metadata: {e}"));
-    }
-    if let Some(legacy) =
-        onnx_genai_metadata::inspect_legacy_speculator_for_migration(&model_directory.root)
-            .map_err(|error| anyhow::anyhow!("Failed to inspect legacy speculation: {error}"))?
-    {
-        anyhow::bail!(
-            "package '{}' declares legacy speculative sidecar configuration ({:?}) but no \
-             workflow-native `inference_metadata` declaration. Legacy sidecars are importer \
-             input only and are never runtime authority. Re-export the package with \
-             `schema_version: v1.6` and `speculative: {{ identity: onnx-genai.speculative, \
-             version: '1', ... }}`; preserve the legacy descriptor only as migration evidence.",
-            model_directory.root.display(),
-            legacy.proposal_type,
-        );
     }
     anyhow::bail!(
         "model package '{}' has no native inference metadata; provide inference_metadata.yaml, .yml or .json declaring the actual pipeline.workflow before loading the Engine",

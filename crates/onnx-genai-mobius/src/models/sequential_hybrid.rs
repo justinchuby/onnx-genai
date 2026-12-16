@@ -10,19 +10,22 @@ use super::{
 };
 use crate::{
     MobiusError, Result,
-    builder::{GraphBuilder, Limits, Module, OpBuilder, Parameter, Value},
+    builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
     component::{LinearWeights, TensorBinding},
     nn::{
-        Activation, ExpertGateUp, ExpertLinear, GatedDeltaMixer, GatedDeltaMixerConfig,
-        GatedDeltaMixerInputs, GatedDeltaMixerWeights, HeadwiseGateProjection, Linear, Projection3,
-        ProjectionPairWeights, RmsNorm, RoutedMlp, RoutedWithShared, RouterScore, Routing,
+        Activation, CausalDepthwiseConv, ExpertGateUp, ExpertLinear, GatedDeltaMixer,
+        GatedDeltaMixerConfig, GatedDeltaMixerInputs, GatedDeltaMixerWeights,
+        HeadwiseGateProjection, Linear, Mamba2Mixer, Mamba2MixerConfig, Mamba2MixerInputs,
+        Mamba2MixerWeights, Projection3, ProjectionPairWeights, RmsNorm, RoutedMlp,
+        RoutedWithShared, RouterScore, Routing, ShortConvActivation, ShortConvInputs,
+        SlidingWindowMask, Softcap, read_parameter,
     },
 };
 use onnx_genai_metadata::{
     DecoderAbi, KvCacheLayout, KvNamedLayout, SequenceInputKind, StateAliasing, StatePortRole,
     StateUpdate,
 };
-use onnx_runtime_ir::DataType;
+use onnx_runtime_ir::{Attribute, DataType};
 use std::collections::{BTreeMap, BTreeSet};
 fn bad(why: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!("sequential hybrid decoder: {why}"))
@@ -142,14 +145,79 @@ pub(crate) struct DecoderSources {
     pub embedding: String,
     pub output_norm: String,
     pub output: LinearWeights,
+    pub embedding_gain: f32,
+    pub residual_gain: f32,
+    pub logits_gain: f32,
+    pub final_softcap: Option<f32>,
     pub tensors: BTreeMap<String, TensorBinding>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AttentionExtras {
+    pub window: Option<usize>,
+    pub scale: Option<f32>,
+    pub softcap: Option<f32>,
+    pub sinks: Option<String>,
+}
+
+pub(crate) enum MlaQuerySources {
+    Direct(LinearWeights),
+    LowRank {
+        a: LinearWeights,
+        a_norm: String,
+        b: LinearWeights,
+    },
+}
+
+pub(crate) enum MlaKvBSources {
+    Fused(LinearWeights),
+    Split { k_b: String, v_b: String },
+}
+
+pub(crate) struct MlaSources {
+    pub query: MlaQuerySources,
+    pub kv_a_mqa: LinearWeights,
+    pub kv_a_norm: String,
+    pub kv_b: MlaKvBSources,
+    pub output: LinearWeights,
+    pub heads: usize,
+    pub kv_lora_rank: usize,
+    pub nope_width: usize,
+    pub rope_width: usize,
+    pub value_width: usize,
+    pub rotary_base: f64,
+    pub rotary_scale: f32,
+    pub rotary_layout: RotaryLayout,
+    pub yarn: Option<(usize, f32, f32, f32)>,
+    pub attention_scale: Option<f32>,
+}
+
+pub(crate) struct ShortConvSources {
+    pub in_proj: LinearWeights,
+    pub conv: String,
+    pub conv_bias: Option<String>,
+    pub out_proj: LinearWeights,
+}
+
+pub(crate) struct Mamba2Sources {
+    pub config: Mamba2MixerConfig,
+    pub in_proj: LinearWeights,
+    pub conv: String,
+    pub conv_bias: Option<String>,
+    pub dt_bias: String,
+    pub ssm_a: String,
+    pub ssm_d: Option<String>,
+    pub ssm_norm: Option<String>,
+    pub out_proj: LinearWeights,
+}
+
 pub(crate) struct LayerSources {
-    pub mixer_norm: String,
-    pub ffn_norm: String,
-    pub mixer: MixerSources,
-    pub ffn: FfnSources,
+    pub mixer_norm: Option<String>,
+    pub mixer_post_norm: Option<String>,
+    pub ffn_norm: Option<String>,
+    pub ffn_post_norm: Option<String>,
+    pub mixer: Option<MixerSources>,
+    pub ffn: Option<FfnSources>,
     pub declared_ffn: Option<usize>,
 }
 
@@ -157,10 +225,22 @@ pub(crate) enum MixerSources {
     Attention {
         definition: AttentionDefinition,
         output_gate: Option<LinearWeights>,
+        extras: AttentionExtras,
     },
     GatedDelta {
         config: GatedDeltaMixerConfig,
         weights: DeltaWeights,
+    },
+    Mla(Box<MlaSources>),
+    ShortConv(ShortConvSources),
+    Mamba2(Box<Mamba2Sources>),
+    ParallelAttnMamba2 {
+        attention: Box<AttentionDefinition>,
+        attention_output_gate: Option<LinearWeights>,
+        attention_extras: AttentionExtras,
+        attention_scale_out: f32,
+        mamba2: Box<Mamba2Sources>,
+        mamba2_scale_out: f32,
     },
 }
 
@@ -185,18 +265,21 @@ pub(crate) enum FfnSources {
 impl From<LayerDefinition> for LayerSources {
     fn from(layer: LayerDefinition) -> Self {
         Self {
-            mixer_norm: layer.mixer_norm,
-            ffn_norm: layer.ffn_norm,
-            mixer: match layer.mixer {
+            mixer_norm: Some(layer.mixer_norm),
+            mixer_post_norm: None,
+            ffn_norm: Some(layer.ffn_norm),
+            ffn_post_norm: None,
+            mixer: Some(match layer.mixer {
                 MixerDefinition::Attention(definition) => MixerSources::Attention {
                     definition,
                     output_gate: None,
+                    extras: AttentionExtras::default(),
                 },
                 MixerDefinition::GatedDelta { config, weights } => {
                     MixerSources::GatedDelta { config, weights }
                 }
-            },
-            ffn: match layer.ffn {
+            }),
+            ffn: Some(match layer.ffn {
                 FfnDefinition::Dense(weights) => FfnSources::Dense(weights),
                 FfnDefinition::RoutedShared {
                     routed,
@@ -216,18 +299,33 @@ impl From<LayerDefinition> for LayerSources {
                         declared_width: None,
                     })),
                 },
-            },
+            }),
             declared_ffn: layer.declared_ffn,
         }
     }
 }
 #[derive(Clone, Copy, Debug)]
 pub enum CarryKind {
+    None,
     Kv {
         heads: usize,
-        width: usize,
+        key_width: usize,
+        value_width: usize,
+    },
+    ShortConv {
+        channels: usize,
+        history: usize,
     },
     Delta {
+        channels: usize,
+        history: usize,
+        heads: usize,
+        key_width: usize,
+        value_width: usize,
+    },
+    ParallelKvDelta {
+        kv_heads: usize,
+        kv_width: usize,
         channels: usize,
         history: usize,
         heads: usize,
@@ -237,8 +335,15 @@ pub enum CarryKind {
 }
 #[derive(Clone)]
 pub enum Carry {
+    None,
     Kv(KvValues),
+    ShortConv(Value),
     Delta {
+        convolution: Value,
+        recurrent: Value,
+    },
+    ParallelKvDelta {
+        kv: KvValues,
         convolution: Value,
         recurrent: Value,
     },
@@ -274,10 +379,14 @@ enum HeadNorm {
 struct Attention {
     projection: Projection,
     head_norm: HeadNorm,
-    rotary: Rotary,
+    rotary: Option<Rotary>,
     output: Linear,
     heads: usize,
     kv_heads: usize,
+    window: Option<SlidingWindowMask>,
+    scale: Option<f32>,
+    softcap: Option<f32>,
+    sinks: Option<Parameter>,
 }
 impl Attention {
     fn forward(
@@ -318,9 +427,11 @@ impl Attention {
             key = kn.forward(op, key)?;
             key = op.reshape_to(&key, &[0, 0, -1])?;
         }
-        let (cos, sin) = self.rotary.phases(op, positions)?;
-        query = self.rotary.rotate(op, &query, &cos, &sin, self.heads)?;
-        key = self.rotary.rotate(op, &key, &cos, &sin, self.kv_heads)?;
+        if let Some(rotary) = &self.rotary {
+            let (cos, sin) = rotary.phases(op, positions)?;
+            query = rotary.rotate(op, &query, &cos, &sin, self.heads)?;
+            key = rotary.rotate(op, &key, &cos, &sin, self.kv_heads)?;
+        }
         let (mut context, cache) = dense::causal_attention(
             op,
             query,
@@ -331,9 +442,12 @@ impl Attention {
                 query_heads: self.heads,
                 kv_heads: self.kv_heads,
                 cache_dtype: DataType::Float32,
-                scale: None,
-                softcap: None,
-                mask: dense::CausalAttentionMask::AppendOrder { window: None },
+                scale: self.scale,
+                softcap: self.softcap,
+                sinks: self.sinks.as_ref(),
+                mask: dense::CausalAttentionMask::AppendOrder {
+                    window: self.window.as_ref(),
+                },
             },
         )?;
         if let Some(gate) = gate {
@@ -345,14 +459,294 @@ impl Attention {
     }
 }
 #[derive(Clone)]
+enum MlaQuery {
+    Direct(Linear),
+    LowRank {
+        a: Linear,
+        a_norm: RmsNorm,
+        b: Linear,
+    },
+}
+#[derive(Clone)]
+enum MlaKvB {
+    Fused(Linear),
+    Split {
+        k_b: Parameter,
+        k_b_transposed: bool,
+        v_b: Parameter,
+    },
+}
+#[derive(Clone)]
+struct Mla {
+    query: MlaQuery,
+    kv_a_mqa: Linear,
+    kv_a_norm: RmsNorm,
+    kv_b: MlaKvB,
+    output: Linear,
+    rotary: Rotary,
+    heads: usize,
+    kv_lora_rank: usize,
+    nope_width: usize,
+    rope_width: usize,
+    value_width: usize,
+    attention_scale: Option<f32>,
+}
+impl Mla {
+    fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        hidden: Value,
+        positions: &Value,
+        cache: KvValues,
+    ) -> Result<(Value, KvValues)> {
+        let q_raw = match &self.query {
+            MlaQuery::Direct(proj) => proj.forward(op, hidden.clone())?,
+            MlaQuery::LowRank { a, a_norm, b } => {
+                let q_a = a.forward(op, hidden.clone())?;
+                let q_a = a_norm.forward(op, q_a)?;
+                b.forward(op, q_a)?
+            }
+        };
+        let qk_head = (self.nope_width + self.rope_width) as i64;
+        let heads = self.heads as i64;
+        let nope = self.nope_width as i64;
+        let rope = self.rope_width as i64;
+        let q_4d = op.reshape_to(&q_raw, &[0, 0, heads, qk_head])?;
+        let q_nope = op.onnx(
+            "Slice",
+            &[
+                Input::Value(&q_4d),
+                Input::Ints(&[0]),
+                Input::Ints(&[nope]),
+                Input::Ints(&[-1]),
+            ],
+            &[],
+        )?;
+        let q_pe = op.onnx(
+            "Slice",
+            &[
+                Input::Value(&q_4d),
+                Input::Ints(&[nope]),
+                Input::Ints(&[qk_head]),
+                Input::Ints(&[-1]),
+            ],
+            &[],
+        )?;
+        let (cos, sin) = self.rotary.phases(op, positions)?;
+        let q_pe_flat = op.reshape_to(&q_pe, &[0, 0, heads * rope])?;
+        let q_pe_rot = self.rotary.rotate(op, &q_pe_flat, &cos, &sin, self.heads)?;
+        let q_pe_rot = op.reshape_to(&q_pe_rot, &[0, 0, heads, rope])?;
+
+        let kv_a = self.kv_a_mqa.forward(op, hidden)?;
+        let kv_lora = self.kv_lora_rank as i64;
+        let c_kv = op.onnx(
+            "Slice",
+            &[
+                Input::Value(&kv_a),
+                Input::Ints(&[0]),
+                Input::Ints(&[kv_lora]),
+                Input::Ints(&[-1]),
+            ],
+            &[],
+        )?;
+        let k_pe = op.onnx(
+            "Slice",
+            &[
+                Input::Value(&kv_a),
+                Input::Ints(&[kv_lora]),
+                Input::Ints(&[kv_lora + rope]),
+                Input::Ints(&[-1]),
+            ],
+            &[],
+        )?;
+        let k_pe = self.rotary.rotate(op, &k_pe, &cos, &sin, 1)?;
+        let c_kv = self.kv_a_norm.forward(op, c_kv)?;
+
+        match &self.kv_b {
+            MlaKvB::Split {
+                k_b,
+                k_b_transposed,
+                v_b,
+            } => {
+                // Compressed latent KV cache (`llama.cpp` MLA absorption):
+                // Absorb W_uk (`attn_k_b`) into q_nope so attention runs MQA (kv_heads=1)
+                // directly over cached `[c_kv, k_pe]` (key) and `c_kv` (value), then project
+                // the attended latent output through W_uv (`attn_v_b`).
+                let q_nope_bh = op.transpose(&q_nope, &[0, 2, 1, 3])?;
+                let k_b_f32 = read_parameter(op, k_b, DataType::Float32)?;
+                let k_b_mat = if *k_b_transposed {
+                    // [H, kv_lora, d_nope] -> [H, d_nope, kv_lora]
+                    op.transpose(&k_b_f32, &[0, 2, 1])?
+                } else {
+                    // Already [H, d_nope, kv_lora]
+                    k_b_f32
+                };
+                let q_absorbed_bh = op.matmul(&q_nope_bh, &k_b_mat)?;
+                let q_absorbed = op.transpose(&q_absorbed_bh, &[0, 2, 1, 3])?;
+                let q_full = op.onnx(
+                    "Concat",
+                    &[Input::Value(&q_absorbed), Input::Value(&q_pe_rot)],
+                    &[("axis", Attribute::Int(-1))],
+                )?;
+                let q_full = op.reshape_to(&q_full, &[0, 0, heads * (kv_lora + rope)])?;
+                let k_latent = op.onnx(
+                    "Concat",
+                    &[Input::Value(&c_kv), Input::Value(&k_pe)],
+                    &[("axis", Attribute::Int(-1))],
+                )?;
+                // Preserve exact 1 / sqrt(d_nope + d_rope) scale since latent Q/K width is kv_lora + rope.
+                let scale = self
+                    .attention_scale
+                    .unwrap_or_else(|| 1.0 / ((self.nope_width + self.rope_width) as f32).sqrt());
+                let (context_latent, cache) = dense::causal_attention(
+                    op,
+                    q_full,
+                    k_latent,
+                    c_kv,
+                    cache,
+                    dense::CausalAttentionOptions {
+                        query_heads: self.heads,
+                        kv_heads: 1,
+                        cache_dtype: DataType::Float32,
+                        scale: Some(scale),
+                        softcap: None,
+                        sinks: None,
+                        mask: dense::CausalAttentionMask::AppendOrder { window: None },
+                    },
+                )?;
+                let v_w = self.value_width as i64;
+                let ctx_4d = op.reshape_to(&context_latent, &[0, 0, heads, kv_lora])?;
+                let ctx_bh = op.transpose(&ctx_4d, &[0, 2, 1, 3])?;
+                let v_b_f32 = read_parameter(op, v_b, DataType::Float32)?;
+                // [H, v_w, kv_lora] -> [H, kv_lora, v_w]
+                let v_b_t = op.transpose(&v_b_f32, &[0, 2, 1])?;
+                let ctx_v_bh = op.matmul(&ctx_bh, &v_b_t)?;
+                let ctx_v = op.transpose(&ctx_v_bh, &[0, 2, 1, 3])?;
+                let context = op.reshape_to(&ctx_v, &[0, 0, heads * v_w])?;
+                Ok((self.output.forward(op, context)?, cache))
+            }
+            MlaKvB::Fused(proj) => {
+                let q_full = op.onnx(
+                    "Concat",
+                    &[Input::Value(&q_nope), Input::Value(&q_pe_rot)],
+                    &[("axis", Attribute::Int(-1))],
+                )?;
+                let q_full = op.reshape_to(&q_full, &[0, 0, heads * qk_head])?;
+                let k_pe_4d =
+                    op.onnx("Unsqueeze", &[Input::Value(&k_pe), Input::Ints(&[2])], &[])?;
+                let k_pe_heads = op.onnx(
+                    "Tile",
+                    &[Input::Value(&k_pe_4d), Input::Ints(&[1, 1, heads, 1])],
+                    &[],
+                )?;
+                let kv = proj.forward(op, c_kv)?;
+                let v_w = self.value_width as i64;
+                let kv_4d = op.reshape_to(&kv, &[0, 0, heads, nope + v_w])?;
+                let k_nope = op.onnx(
+                    "Slice",
+                    &[
+                        Input::Value(&kv_4d),
+                        Input::Ints(&[0]),
+                        Input::Ints(&[nope]),
+                        Input::Ints(&[-1]),
+                    ],
+                    &[],
+                )?;
+                let v_4d = op.onnx(
+                    "Slice",
+                    &[
+                        Input::Value(&kv_4d),
+                        Input::Ints(&[nope]),
+                        Input::Ints(&[nope + v_w]),
+                        Input::Ints(&[-1]),
+                    ],
+                    &[],
+                )?;
+                let v = op.reshape_to(&v_4d, &[0, 0, heads * v_w])?;
+                let k_full = op.onnx(
+                    "Concat",
+                    &[Input::Value(&k_nope), Input::Value(&k_pe_heads)],
+                    &[("axis", Attribute::Int(-1))],
+                )?;
+                let k_full = op.reshape_to(&k_full, &[0, 0, heads * qk_head])?;
+                let (context, cache) = dense::causal_attention(
+                    op,
+                    q_full,
+                    k_full,
+                    v,
+                    cache,
+                    dense::CausalAttentionOptions {
+                        query_heads: self.heads,
+                        kv_heads: self.heads,
+                        cache_dtype: DataType::Float32,
+                        scale: self.attention_scale,
+                        softcap: None,
+                        sinks: None,
+                        mask: dense::CausalAttentionMask::AppendOrder { window: None },
+                    },
+                )?;
+                Ok((self.output.forward(op, context)?, cache))
+            }
+        }
+    }
+}
+#[derive(Clone)]
+struct ShortConv {
+    in_proj: Linear,
+    conv: CausalDepthwiseConv,
+    out_proj: Linear,
+    channels: usize,
+}
+impl ShortConv {
+    fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        hidden: Value,
+        state: Value,
+    ) -> Result<(Value, Value)> {
+        let proj = self.in_proj.forward(op, hidden)?;
+        let c = self.channels as i64;
+        let parts = op.onnx_multi(
+            "Split",
+            3,
+            &[Input::Value(&proj), Input::Ints(&[c, c, c])],
+            &[("axis", Attribute::Int(-1))],
+        )?;
+        let [b_gate, c_gate, x_in]: [Value; 3] = parts
+            .try_into()
+            .map_err(|_| bad("ShortConv Split must produce 3 chunks"))?;
+        let bx = op.mul(&b_gate, &x_in)?;
+        let bx_ct = op.transpose(&bx, &[0, 2, 1])?;
+        let conv = self.conv.forward(
+            op,
+            ShortConvInputs {
+                input: bx_ct,
+                past: Some(state),
+            },
+        )?;
+        let conv_tc = op.transpose(&conv.output, &[0, 2, 1])?;
+        let y = op.mul(&c_gate, &conv_tc)?;
+        Ok((self.out_proj.forward(op, y)?, conv.present))
+    }
+}
+#[derive(Clone)]
 enum Mixer {
-    Mha(Attention),
-    Delta(GatedDeltaMixer),
+    Mha(Box<Attention>),
+    Delta(Box<GatedDeltaMixer>),
+    Mla(Box<Mla>),
+    ShortConv(Box<ShortConv>),
+    Mamba2(Box<Mamba2Mixer>),
+    ParallelAttnMamba2 {
+        attention: Box<Attention>,
+        attention_scale_out: f32,
+        mamba2: Box<Mamba2Mixer>,
+        mamba2_scale_out: f32,
+    },
 }
 #[derive(Clone)]
 enum Ffn {
     Dense(FeedForwardModule),
-    Shared(RoutedWithShared),
+    Shared(Box<RoutedWithShared>),
 }
 impl Module for Ffn {
     type Inputs = Value;
@@ -366,10 +760,12 @@ impl Module for Ffn {
 }
 #[derive(Clone)]
 struct Layer {
-    pre: RmsNorm,
-    post: RmsNorm,
-    mixer: Mixer,
-    ffn: Ffn,
+    pre: Option<RmsNorm>,
+    mixer_post: Option<RmsNorm>,
+    post: Option<RmsNorm>,
+    ffn_post: Option<RmsNorm>,
+    mixer: Option<Mixer>,
+    ffn: Option<Ffn>,
     carry: CarryKind,
 }
 #[derive(Clone)]
@@ -378,6 +774,10 @@ pub struct SequentialHybrid {
     context: usize,
     input_vocab: usize,
     output_vocab: usize,
+    embedding_gain: f32,
+    residual_gain: f32,
+    logits_gain: f32,
+    final_softcap: Option<Softcap>,
     embedding: Parameter,
     final_norm: RmsNorm,
     output: Linear,
@@ -404,6 +804,10 @@ impl SequentialHybrid {
                 embedding: def.embedding,
                 output_norm: def.output_norm,
                 output: def.output,
+                embedding_gain: 1.,
+                residual_gain: 1.,
+                logits_gain: 1.,
+                final_softcap: None,
                 tensors: def.tensors,
             },
             def.layers,
@@ -429,11 +833,15 @@ impl SequentialHybrid {
             || def.tensors.len() > max_tensors
             || !def.epsilon.is_finite()
             || def.epsilon <= 0.
+            || !def.embedding_gain.is_finite()
+            || !def.residual_gain.is_finite()
+            || !def.logits_gain.is_finite()
         {
             return Err(bad(
-                "positive representable hidden/context, finite positive normalization epsilon and bounded nonempty layers/tensors are required; check source metadata or raise the coarse construction limit",
+                "positive representable hidden/context, finite gains, finite positive normalization epsilon and bounded nonempty layers/tensors are required; check source metadata or raise the coarse construction limit",
             ));
         }
+        let final_softcap = def.final_softcap.map(Softcap::new).transpose()?;
         let source_layers = source_layers
             .into_iter()
             .map(Into::into)
@@ -476,6 +884,175 @@ impl SequentialHybrid {
                 },
             })
         };
+        let resolve_attention = |a: &AttentionDefinition,
+                                 output_gate: &Option<LinearWeights>,
+                                 extras: &AttentionExtras,
+                                 used: &mut BTreeSet<String>|
+         -> Result<Attention> {
+            let q = a
+                .query_heads
+                .checked_mul(a.head_width)
+                .filter(|&v| v > 0 && i64::try_from(v).is_ok())
+                .ok_or_else(|| bad("query extent must be positive and fit int64"))?;
+            let k = a
+                .kv_heads
+                .checked_mul(a.head_width)
+                .filter(|&v| v > 0 && i64::try_from(v).is_ok())
+                .ok_or_else(|| bad("key extent must be positive and fit int64"))?;
+            if a.kv_heads == 0
+                || !a.query_heads.is_multiple_of(a.kv_heads)
+                || a.rotary_width > a.head_width
+            {
+                return Err(bad(
+                    "attention query heads must group over positive KV heads and rotary prefix fit actual head width",
+                ));
+            }
+            let projection = match &a.projection {
+                AttentionProjection::Qkv(weights) => {
+                    let projection = dense::source_projection(&def.tensors, weights, used)?;
+                    if projection.input_width() != def.hidden
+                        || projection.output_widths() != [q, k, k]
+                    {
+                        return Err(bad(
+                            "original QKV projections must match actual residual/query/KV geometry",
+                        ));
+                    }
+                    let output_gate = output_gate
+                        .as_ref()
+                        .map(|gate| dense::source_affine(&def.tensors, gate, used))
+                        .transpose()?;
+                    if let Some(gate) = &output_gate
+                        && (gate.input_width() != def.hidden || gate.output_width() != q)
+                    {
+                        return Err(bad(format!(
+                            "attention output gate must project the residual width {} to query width {q}; restore the matching original gate weight",
+                            def.hidden
+                        )));
+                    }
+                    Projection::Qkv {
+                        weights: projection,
+                        output_gate,
+                    }
+                }
+                AttentionProjection::HeadwiseGate { query, key, value } => {
+                    if output_gate.is_some() {
+                        return Err(bad(
+                            "an attention mixer cannot combine a headwise query gate with a separate output gate; select the source's actual gating layout",
+                        ));
+                    }
+                    let query = dense::source_affine(&def.tensors, query, used)?;
+                    let key = dense::source_affine(&def.tensors, key, used)?;
+                    let value = dense::source_affine(&def.tensors, value, used)?;
+                    if query.input_width() != def.hidden
+                        || key.input_width() != def.hidden
+                        || value.input_width() != def.hidden
+                        || key.output_width() != k
+                        || value.output_width() != k
+                    {
+                        return Err(bad(
+                            "original headwise-gated projections must match actual residual/query/KV geometry",
+                        ));
+                    }
+                    Projection::HeadwiseGate {
+                        query: HeadwiseGateProjection::new(query, a.query_heads, a.head_width)?,
+                        key,
+                        value,
+                    }
+                }
+            };
+            let output = dense::source_affine(&def.tensors, &a.output, used)?;
+            if output.input_width() != q || output.output_width() != def.hidden {
+                return Err(bad(
+                    "original attention output matrix must match query/residual geometry",
+                ));
+            }
+            let head_norm = match &a.head_norm {
+                HeadNormalization::None => HeadNorm::None,
+                HeadNormalization::Rms { query, key } => HeadNorm::Rms {
+                    query: norm(query, a.head_width, used)?,
+                    key: norm(key, a.head_width, used)?,
+                },
+            };
+            let rotary = if a.rotary_width > 0 {
+                Some(Rotary::new(
+                    a.rotary_width,
+                    a.rotary_base,
+                    a.rotary_scale,
+                    a.rotary_layout,
+                    None,
+                    1.,
+                )?)
+            } else {
+                None
+            };
+            let sinks = extras
+                .sinks
+                .as_deref()
+                .map(|name| {
+                    let p = parameter(name, used)?;
+                    if p.binding().logical_shape != [a.query_heads] {
+                        return Err(bad("attention sinks must match query_heads"));
+                    }
+                    Ok(p)
+                })
+                .transpose()?;
+            Ok(Attention {
+                projection,
+                head_norm,
+                output,
+                rotary,
+                heads: a.query_heads,
+                kv_heads: a.kv_heads,
+                window: extras.window.map(SlidingWindowMask::new).transpose()?,
+                scale: extras.scale,
+                softcap: extras.softcap,
+                sinks,
+            })
+        };
+        let resolve_mamba2 = |m: &Mamba2Sources,
+                              used: &mut BTreeSet<String>|
+         -> Result<(Mamba2Mixer, usize, usize)> {
+            let conv = parameter(&m.conv, used)?;
+            let shape = &conv.binding().logical_shape;
+            if !matches!(shape.as_slice(), [_, k] if *k > 0)
+                && !matches!(shape.as_slice(), [_, 1, k] if *k > 0)
+            {
+                return Err(bad(
+                    "Mamba2 convolution requires positive [channels,kernel] or [channels,1,kernel]",
+                ));
+            }
+            let channels = shape[0];
+            let history = *shape.last().ok_or_else(|| bad("conv kernel missing"))? - 1;
+            let in_proj = dense::source_affine(&def.tensors, &m.in_proj, used)?;
+            let out_proj = dense::source_affine(&def.tensors, &m.out_proj, used)?;
+            let conv_bias = m
+                .conv_bias
+                .as_deref()
+                .map(|n| parameter(n, used))
+                .transpose()?;
+            let dt_bias = parameter(&m.dt_bias, used)?;
+            let ssm_a = parameter(&m.ssm_a, used)?;
+            let ssm_d = m.ssm_d.as_deref().map(|n| parameter(n, used)).transpose()?;
+            let ssm_norm = m
+                .ssm_norm
+                .as_deref()
+                .map(|n| parameter(n, used))
+                .transpose()?;
+            let mixer = Mamba2Mixer::new(
+                m.config,
+                Mamba2MixerWeights {
+                    in_proj,
+                    conv_weight: conv,
+                    conv_bias,
+                    dt_bias,
+                    a_neg: ssm_a,
+                    d_skip: ssm_d,
+                    norm: ssm_norm,
+                    out_proj,
+                },
+            )?;
+            Ok((mixer, channels, history))
+        };
         let embedding = parameter(&def.embedding, &mut used)?;
         let e = &embedding.binding().logical_shape;
         if e.len() != 2
@@ -498,17 +1075,21 @@ impl SequentialHybrid {
         let output_vocab = output.output_width();
         let mut total_rotary = 0usize;
         for layer in &source_layers {
-            if let MixerSources::Attention { definition: a, .. } = &layer.mixer {
-                total_rotary = total_rotary
-                    .checked_add(
-                        (a.rotary_width / 2)
-                            .checked_mul(4)
-                            .ok_or_else(|| bad("rotary scratch extent overflow"))?,
-                    )
-                    .ok_or_else(|| {
-                        bad("rotary scratch extent overflow; reduce the declared geometry")
-                    })?;
-            }
+            let rotary_width = match &layer.mixer {
+                Some(MixerSources::Attention { definition: a, .. }) => a.rotary_width,
+                Some(MixerSources::Mla(m)) => m.rope_width,
+                Some(MixerSources::ParallelAttnMamba2 { attention: a, .. }) => a.rotary_width,
+                _ => 0,
+            };
+            total_rotary = total_rotary
+                .checked_add(
+                    (rotary_width / 2)
+                        .checked_mul(4)
+                        .ok_or_else(|| bad("rotary scratch extent overflow"))?,
+                )
+                .ok_or_else(|| {
+                    bad("rotary scratch extent overflow; reduce the declared geometry")
+                })?;
         }
         if total_rotary > max_rotary_bytes {
             return Err(bad(
@@ -517,126 +1098,44 @@ impl SequentialHybrid {
         }
         let mut layers = Vec::with_capacity(source_layers.len());
         for l in &source_layers {
-            let pre = norm(&l.mixer_norm, def.hidden, &mut used)?;
-            let post = norm(&l.ffn_norm, def.hidden, &mut used)?;
+            let pre = l
+                .mixer_norm
+                .as_deref()
+                .map(|n| norm(n, def.hidden, &mut used))
+                .transpose()?;
+            let mixer_post = l
+                .mixer_post_norm
+                .as_deref()
+                .map(|n| norm(n, def.hidden, &mut used))
+                .transpose()?;
+            let post = l
+                .ffn_norm
+                .as_deref()
+                .map(|n| norm(n, def.hidden, &mut used))
+                .transpose()?;
+            let ffn_post = l
+                .ffn_post_norm
+                .as_deref()
+                .map(|n| norm(n, def.hidden, &mut used))
+                .transpose()?;
             let (mixer, carry) = match &l.mixer {
-                MixerSources::Attention {
+                None => (None, CarryKind::None),
+                Some(MixerSources::Attention {
                     definition: a,
                     output_gate,
-                } => {
-                    let q = a
-                        .query_heads
-                        .checked_mul(a.head_width)
-                        .filter(|&v| v > 0 && i64::try_from(v).is_ok())
-                        .ok_or_else(|| bad("query extent must be positive and fit int64"))?;
-                    let k = a
-                        .kv_heads
-                        .checked_mul(a.head_width)
-                        .filter(|&v| v > 0 && i64::try_from(v).is_ok())
-                        .ok_or_else(|| bad("key extent must be positive and fit int64"))?;
-                    if a.kv_heads == 0
-                        || !a.query_heads.is_multiple_of(a.kv_heads)
-                        || a.rotary_width > a.head_width
-                    {
-                        return Err(bad(
-                            "attention query heads must group over positive KV heads and rotary prefix fit actual head width",
-                        ));
-                    }
-                    let projection = match &a.projection {
-                        AttentionProjection::Qkv(weights) => {
-                            let projection =
-                                dense::source_projection(&def.tensors, weights, &mut used)?;
-                            if projection.input_width() != def.hidden
-                                || projection.output_widths() != [q, k, k]
-                            {
-                                return Err(bad(
-                                    "original QKV projections must match actual residual/query/KV geometry",
-                                ));
-                            }
-                            let output_gate = output_gate
-                                .as_ref()
-                                .map(|gate| dense::source_affine(&def.tensors, gate, &mut used))
-                                .transpose()?;
-                            if let Some(gate) = &output_gate
-                                && (gate.input_width() != def.hidden || gate.output_width() != q)
-                            {
-                                return Err(bad(format!(
-                                    "attention output gate must project the residual width {} to query width {q}; restore the matching original gate weight",
-                                    def.hidden
-                                )));
-                            }
-                            Projection::Qkv {
-                                weights: projection,
-                                output_gate,
-                            }
-                        }
-                        AttentionProjection::HeadwiseGate { query, key, value } => {
-                            if output_gate.is_some() {
-                                return Err(bad(
-                                    "an attention mixer cannot combine a headwise query gate with a separate output gate; select the source's actual gating layout",
-                                ));
-                            }
-                            let query = dense::source_affine(&def.tensors, query, &mut used)?;
-                            let key = dense::source_affine(&def.tensors, key, &mut used)?;
-                            let value = dense::source_affine(&def.tensors, value, &mut used)?;
-                            if query.input_width() != def.hidden
-                                || key.input_width() != def.hidden
-                                || value.input_width() != def.hidden
-                                || key.output_width() != k
-                                || value.output_width() != k
-                            {
-                                return Err(bad(
-                                    "original headwise-gated projections must match actual residual/query/KV geometry",
-                                ));
-                            }
-                            Projection::HeadwiseGate {
-                                query: HeadwiseGateProjection::new(
-                                    query,
-                                    a.query_heads,
-                                    a.head_width,
-                                )?,
-                                key,
-                                value,
-                            }
-                        }
-                    };
-                    let output = dense::source_affine(&def.tensors, &a.output, &mut used)?;
-                    if output.input_width() != q || output.output_width() != def.hidden {
-                        return Err(bad(
-                            "original attention output matrix must match query/residual geometry",
-                        ));
-                    }
-                    let head_norm = match &a.head_norm {
-                        HeadNormalization::None => HeadNorm::None,
-                        HeadNormalization::Rms { query, key } => HeadNorm::Rms {
-                            query: norm(query, a.head_width, &mut used)?,
-                            key: norm(key, a.head_width, &mut used)?,
-                        },
-                    };
-                    let m = Attention {
-                        projection,
-                        head_norm,
-                        output,
-                        rotary: Rotary::new(
-                            a.rotary_width,
-                            a.rotary_base,
-                            a.rotary_scale,
-                            a.rotary_layout,
-                            None,
-                            1.,
-                        )?,
-                        heads: a.query_heads,
-                        kv_heads: a.kv_heads,
-                    };
+                    extras,
+                }) => {
+                    let m = resolve_attention(a, output_gate, extras, &mut used)?;
                     (
-                        Mixer::Mha(m),
+                        Some(Mixer::Mha(Box::new(m))),
                         CarryKind::Kv {
                             heads: a.kv_heads,
-                            width: a.head_width,
+                            key_width: a.head_width,
+                            value_width: a.head_width,
                         },
                     )
                 }
-                MixerSources::GatedDelta { config, weights: w } => {
+                Some(MixerSources::GatedDelta { config, weights: w }) => {
                     if config.hidden != def.hidden || config.dtype != DataType::Float32 {
                         return Err(bad(
                             "GDN mixer must declare the actual residual width and explicit F32 computation/state",
@@ -673,11 +1172,235 @@ impl SequentialHybrid {
                             output: parameter(&w.output, &mut used)?,
                         },
                     )?;
-                    (Mixer::Delta(m), carry)
+                    (Some(Mixer::Delta(Box::new(m))), carry)
+                }
+                Some(MixerSources::Mla(m)) => {
+                    if m.heads == 0
+                        || m.kv_lora_rank == 0
+                        || m.nope_width == 0
+                        || m.rope_width == 0
+                        || m.value_width == 0
+                    {
+                        return Err(bad("MLA dimensions must all be positive"));
+                    }
+                    let qk_head = m.nope_width + m.rope_width;
+                    let query = match &m.query {
+                        MlaQuerySources::Direct(w) => {
+                            let proj = dense::source_affine(&def.tensors, w, &mut used)?;
+                            if proj.input_width() != def.hidden
+                                || proj.output_width() != m.heads * qk_head
+                            {
+                                return Err(bad("MLA direct query projection shape mismatch"));
+                            }
+                            MlaQuery::Direct(proj)
+                        }
+                        MlaQuerySources::LowRank { a, a_norm, b } => {
+                            let a_lin = dense::source_affine(&def.tensors, a, &mut used)?;
+                            let q_lora = a_lin.output_width();
+                            let a_norm = norm(a_norm, q_lora, &mut used)?;
+                            let b_lin = dense::source_affine(&def.tensors, b, &mut used)?;
+                            if a_lin.input_width() != def.hidden
+                                || b_lin.input_width() != q_lora
+                                || b_lin.output_width() != m.heads * qk_head
+                            {
+                                return Err(bad("MLA low-rank query projection shape mismatch"));
+                            }
+                            MlaQuery::LowRank {
+                                a: a_lin,
+                                a_norm,
+                                b: b_lin,
+                            }
+                        }
+                    };
+                    let kv_a_mqa = dense::source_affine(&def.tensors, &m.kv_a_mqa, &mut used)?;
+                    if kv_a_mqa.input_width() != def.hidden
+                        || kv_a_mqa.output_width() != m.kv_lora_rank + m.rope_width
+                    {
+                        return Err(bad("MLA kv_a_mqa projection shape mismatch"));
+                    }
+                    let kv_a_norm = norm(&m.kv_a_norm, m.kv_lora_rank, &mut used)?;
+                    let kv_b = match &m.kv_b {
+                        MlaKvBSources::Fused(w) => {
+                            let lin = dense::source_affine(&def.tensors, w, &mut used)?;
+                            if lin.input_width() != m.kv_lora_rank
+                                || lin.output_width() != m.heads * (m.nope_width + m.value_width)
+                            {
+                                return Err(bad("MLA fused kv_b projection shape mismatch"));
+                            }
+                            MlaKvB::Fused(lin)
+                        }
+                        MlaKvBSources::Split { k_b, v_b } => {
+                            let k_p = parameter(k_b, &mut used)?;
+                            let v_p = parameter(v_b, &mut used)?;
+                            let k_s = k_p.binding().logical_shape.as_slice();
+                            let k_b_transposed = if k_s == [m.heads, m.kv_lora_rank, m.nope_width] {
+                                true
+                            } else if k_s == [m.heads, m.nope_width, m.kv_lora_rank] {
+                                false
+                            } else {
+                                return Err(bad(format!(
+                                    "MLA attn_k_b shape {k_s:?} does not match [H={}, kv_lora={}, nope={}]",
+                                    m.heads, m.kv_lora_rank, m.nope_width
+                                )));
+                            };
+                            if v_p.binding().logical_shape
+                                != [m.heads, m.value_width, m.kv_lora_rank]
+                            {
+                                return Err(bad(format!(
+                                    "MLA attn_v_b shape {:?} does not match [H={}, v={}, kv_lora={}]",
+                                    v_p.binding().logical_shape,
+                                    m.heads,
+                                    m.value_width,
+                                    m.kv_lora_rank
+                                )));
+                            }
+                            MlaKvB::Split {
+                                k_b: k_p,
+                                k_b_transposed,
+                                v_b: v_p,
+                            }
+                        }
+                    };
+                    let output = dense::source_affine(&def.tensors, &m.output, &mut used)?;
+                    if output.input_width() != m.heads * m.value_width
+                        || output.output_width() != def.hidden
+                    {
+                        return Err(bad("MLA output projection shape mismatch"));
+                    }
+                    let rotary = if let Some(yarn) = m.yarn {
+                        Rotary::new_yarn(
+                            m.rope_width,
+                            m.rotary_base,
+                            m.rotary_scale,
+                            yarn,
+                            m.rotary_layout,
+                        )?
+                    } else {
+                        Rotary::new(
+                            m.rope_width,
+                            m.rotary_base,
+                            m.rotary_scale,
+                            m.rotary_layout,
+                            None,
+                            1.,
+                        )?
+                    };
+                    let carry = match &kv_b {
+                        MlaKvB::Split { .. } => CarryKind::Kv {
+                            heads: 1,
+                            key_width: m.kv_lora_rank + m.rope_width,
+                            value_width: m.kv_lora_rank,
+                        },
+                        MlaKvB::Fused(_) => CarryKind::Kv {
+                            heads: m.heads,
+                            key_width: qk_head,
+                            value_width: m.value_width,
+                        },
+                    };
+                    (
+                        Some(Mixer::Mla(Box::new(Mla {
+                            query,
+                            kv_a_mqa,
+                            kv_a_norm,
+                            kv_b,
+                            output,
+                            rotary,
+                            heads: m.heads,
+                            kv_lora_rank: m.kv_lora_rank,
+                            nope_width: m.nope_width,
+                            rope_width: m.rope_width,
+                            value_width: m.value_width,
+                            attention_scale: m.attention_scale,
+                        }))),
+                        carry,
+                    )
+                }
+                Some(MixerSources::ShortConv(s)) => {
+                    let in_proj = dense::source_affine(&def.tensors, &s.in_proj, &mut used)?;
+                    let out_proj = dense::source_affine(&def.tensors, &s.out_proj, &mut used)?;
+                    if in_proj.input_width() != def.hidden
+                        || in_proj.output_width() != 3 * def.hidden
+                        || out_proj.input_width() != def.hidden
+                        || out_proj.output_width() != def.hidden
+                    {
+                        return Err(bad("ShortConv in_proj/out_proj shape mismatch"));
+                    }
+                    let conv_w = parameter(&s.conv, &mut used)?;
+                    let conv_b = s
+                        .conv_bias
+                        .as_deref()
+                        .map(|n| parameter(n, &mut used))
+                        .transpose()?;
+                    let conv = CausalDepthwiseConv::new(
+                        conv_w,
+                        conv_b,
+                        DataType::Float32,
+                        ShortConvActivation::None,
+                        1,
+                    )?;
+                    let history = conv.history_width();
+                    (
+                        Some(Mixer::ShortConv(Box::new(ShortConv {
+                            in_proj,
+                            conv,
+                            out_proj,
+                            channels: def.hidden,
+                        }))),
+                        CarryKind::ShortConv {
+                            channels: def.hidden,
+                            history,
+                        },
+                    )
+                }
+                Some(MixerSources::Mamba2(m)) => {
+                    let (mixer, channels, history) = resolve_mamba2(m, &mut used)?;
+                    let carry = CarryKind::Delta {
+                        channels,
+                        history,
+                        heads: m.config.n_heads,
+                        key_width: m.config.d_state,
+                        value_width: m.config.d_head,
+                    };
+                    (Some(Mixer::Mamba2(Box::new(mixer))), carry)
+                }
+                Some(MixerSources::ParallelAttnMamba2 {
+                    attention,
+                    attention_output_gate,
+                    attention_extras,
+                    attention_scale_out,
+                    mamba2,
+                    mamba2_scale_out,
+                }) => {
+                    let attn = resolve_attention(
+                        attention,
+                        attention_output_gate,
+                        attention_extras,
+                        &mut used,
+                    )?;
+                    let (ssm, channels, history) = resolve_mamba2(mamba2, &mut used)?;
+                    let carry = CarryKind::ParallelKvDelta {
+                        kv_heads: attention.kv_heads,
+                        kv_width: attention.head_width,
+                        channels,
+                        history,
+                        heads: mamba2.config.n_heads,
+                        key_width: mamba2.config.d_state,
+                        value_width: mamba2.config.d_head,
+                    };
+                    (
+                        Some(Mixer::ParallelAttnMamba2 {
+                            attention: Box::new(attn),
+                            attention_scale_out: *attention_scale_out,
+                            mamba2: Box::new(ssm),
+                            mamba2_scale_out: *mamba2_scale_out,
+                        }),
+                        carry,
+                    )
                 }
             };
             let (ffn, width) = match &l.ffn {
-                FfnSources::Dense(w) => {
+                None => (None, None),
+                Some(FfnSources::Dense(w)) => {
                     let (m, width) = dense::feed_forward(
                         &def.tensors,
                         w,
@@ -685,14 +1408,14 @@ impl SequentialHybrid {
                         def.hidden,
                         &mut used,
                     )?;
-                    (Ffn::Dense(m), width)
+                    (Some(Ffn::Dense(m)), Some(width))
                 }
-                FfnSources::Routed {
+                Some(FfnSources::Routed {
                     routed,
                     score,
                     selection_bias,
                     shared,
-                } => {
+                }) => {
                     let used = &mut used;
                     let router = dense::source_affine(&def.tensors, &routed.router, used)?;
                     let gate_up = match &routed.gate_up {
@@ -762,21 +1485,25 @@ impl SequentialHybrid {
                         } else {
                             RoutedWithShared::ungated(route, module, DataType::Float32)?
                         };
-                        Ffn::Shared(with_shared)
+                        Ffn::Shared(Box::new(with_shared))
                     } else {
-                        Ffn::Dense(FeedForwardModule::Routed(route))
+                        Ffn::Dense(FeedForwardModule::Routed(Box::new(route)))
                     };
-                    (ffn, width)
+                    (Some(ffn), Some(width))
                 }
             };
-            if l.declared_ffn.is_some_and(|n| n != width) {
+            if let (Some(declared), Some(actual)) = (l.declared_ffn, width)
+                && declared != actual
+            {
                 return Err(bad(
                     "declared routed/dense FFN width differs from actual original expert or affine extent",
                 ));
             }
             layers.push(Layer {
                 pre,
+                mixer_post,
                 post,
+                ffn_post,
                 mixer,
                 ffn,
                 carry,
@@ -794,6 +1521,10 @@ impl SequentialHybrid {
             context: def.context,
             input_vocab,
             output_vocab,
+            embedding_gain: def.embedding_gain,
+            residual_gain: def.residual_gain,
+            logits_gain: def.logits_gain,
+            final_softcap,
             embedding,
             final_norm,
             output,
@@ -806,6 +1537,17 @@ impl Module for SequentialHybrid {
     type Inputs = Inputs;
     type Outputs = Outputs;
     fn forward(&self, op: &mut OpBuilder<'_>, input: Inputs) -> Result<Outputs> {
+        self.forward_with_logits_indices(op, input, None)
+    }
+}
+
+impl SequentialHybrid {
+    fn forward_with_logits_indices(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: Inputs,
+        logits_indices: Option<&Value>,
+    ) -> Result<Outputs> {
         if input.carries.len() != self.layers.len() {
             return Err(bad(
                 "every layer requires exactly its declared KV or convolution/recurrent carry",
@@ -849,16 +1591,31 @@ impl Module for SequentialHybrid {
                 Ok(())
             };
             match (layer.carry, carry) {
-                (CarryKind::Kv { heads, width }, Carry::Kv(kv)) => {
+                (CarryKind::None, Carry::None) => {}
+                (
+                    CarryKind::Kv {
+                        heads,
+                        key_width,
+                        value_width,
+                    },
+                    Carry::Kv(kv),
+                ) => {
                     check(
                         &kv.key,
-                        &[Some(1), Some(heads), None, Some(width)],
+                        &[Some(1), Some(heads), None, Some(key_width)],
                         "past key",
                     )?;
                     check(
                         &kv.value,
-                        &[Some(1), Some(heads), None, Some(width)],
+                        &[Some(1), Some(heads), None, Some(value_width)],
                         "past value",
+                    )?;
+                }
+                (CarryKind::ShortConv { channels, history }, Carry::ShortConv(conv)) => {
+                    check(
+                        conv,
+                        &[Some(1), Some(channels), Some(history)],
+                        "shortconv history",
                     )?;
                 }
                 (
@@ -885,6 +1642,43 @@ impl Module for SequentialHybrid {
                         "recurrent carry",
                     )?;
                 }
+                (
+                    CarryKind::ParallelKvDelta {
+                        kv_heads,
+                        kv_width,
+                        channels,
+                        history,
+                        heads,
+                        key_width,
+                        value_width,
+                    },
+                    Carry::ParallelKvDelta {
+                        kv,
+                        convolution,
+                        recurrent,
+                    },
+                ) => {
+                    check(
+                        &kv.key,
+                        &[Some(1), Some(kv_heads), None, Some(kv_width)],
+                        "parallel past key",
+                    )?;
+                    check(
+                        &kv.value,
+                        &[Some(1), Some(kv_heads), None, Some(kv_width)],
+                        "parallel past value",
+                    )?;
+                    check(
+                        convolution,
+                        &[Some(1), Some(channels), Some(history)],
+                        "parallel convolution history",
+                    )?;
+                    check(
+                        recurrent,
+                        &[Some(1), Some(heads), Some(key_width), Some(value_width)],
+                        "parallel recurrent carry",
+                    )?;
+                }
                 _ => {
                     return Err(bad(
                         "state variant differs from typed layer mixer; bind actual per-layer state ports",
@@ -892,59 +1686,239 @@ impl Module for SequentialHybrid {
                 }
             }
         }
-        let mut hidden = input.embeddings;
+        let mut hidden = if self.embedding_gain == 1. {
+            input.embeddings
+        } else {
+            op.onnx(
+                "Mul",
+                &[
+                    Input::Value(&input.embeddings),
+                    Input::F32(self.embedding_gain),
+                ],
+                &[],
+            )?
+        };
         let mut carries = Vec::with_capacity(self.layers.len());
-        for (layer, carry) in self.layers.iter().zip(input.carries) {
-            let normalized = layer.pre.forward(op, hidden.clone())?;
-            let (branch, carry) = match (&layer.mixer, carry) {
-                (Mixer::Mha(m), Carry::Kv(kv)) => {
-                    let (branch, kv) = m.forward(op, normalized, &input.positions, kv)?;
-                    (branch, Carry::Kv(kv))
-                }
-                (
-                    Mixer::Delta(m),
-                    Carry::Delta {
-                        convolution,
-                        recurrent,
-                    },
-                ) => {
-                    let y = m.forward(
-                        op,
-                        GatedDeltaMixerInputs {
-                            hidden: normalized,
-                            convolution_history: Some(convolution),
-                            recurrent_state: Some(recurrent),
-                        },
-                    )?;
-                    (
-                        y.output,
-                        Carry::Delta {
-                            convolution: y.convolution_history,
-                            recurrent: y.recurrent_state,
-                        },
-                    )
-                }
-                _ => {
-                    return Err(bad(
-                        "preflighted carry changed variant while building graph",
-                    ));
-                }
+        let hidden = op.with_scope("model", |op| {
+            for (layer_idx, (layer, carry)) in self.layers.iter().zip(input.carries).enumerate() {
+                let (next_hidden, next_carry) =
+                    op.with_scope(format!("layers.{layer_idx}"), |op| {
+                        let (branch, carry) = match (&layer.mixer, carry) {
+                            (None, Carry::None) => (None, Carry::None),
+                            (Some(mixer), carry) => {
+                                let normalized = match &layer.pre {
+                                    Some(norm) => op.with_scope("input_layernorm", |op| {
+                                        norm.forward(op, hidden.clone())
+                                    })?,
+                                    None => hidden.clone(),
+                                };
+                                let (branch, next_carry) = match (mixer, carry) {
+                                    (Mixer::Mha(m), Carry::Kv(kv)) => {
+                                        let (b, kv) = op.with_scope("self_attn", |op| {
+                                            m.forward(op, normalized, &input.positions, kv)
+                                        })?;
+                                        (b, Carry::Kv(kv))
+                                    }
+                                    (Mixer::Mla(m), Carry::Kv(kv)) => {
+                                        let (b, kv) = op.with_scope("self_attn", |op| {
+                                            m.forward(op, normalized, &input.positions, kv)
+                                        })?;
+                                        (b, Carry::Kv(kv))
+                                    }
+                                    (Mixer::ShortConv(m), Carry::ShortConv(state)) => {
+                                        let (b, st) = op.with_scope("shortconv", |op| {
+                                            m.forward(op, normalized, state)
+                                        })?;
+                                        (b, Carry::ShortConv(st))
+                                    }
+                                    (
+                                        Mixer::Delta(m),
+                                        Carry::Delta {
+                                            convolution,
+                                            recurrent,
+                                        },
+                                    ) => {
+                                        let y = op.with_scope("linear_attn", |op| {
+                                            m.forward(
+                                                op,
+                                                GatedDeltaMixerInputs {
+                                                    hidden: normalized,
+                                                    convolution_history: Some(convolution),
+                                                    recurrent_state: Some(recurrent),
+                                                },
+                                            )
+                                        })?;
+                                        (
+                                            y.output,
+                                            Carry::Delta {
+                                                convolution: y.convolution_history,
+                                                recurrent: y.recurrent_state,
+                                            },
+                                        )
+                                    }
+                                    (
+                                        Mixer::Mamba2(m),
+                                        Carry::Delta {
+                                            convolution,
+                                            recurrent,
+                                        },
+                                    ) => {
+                                        let y = op.with_scope("mamba2", |op| {
+                                            m.forward(
+                                                op,
+                                                Mamba2MixerInputs {
+                                                    hidden: normalized,
+                                                    convolution_history: Some(convolution),
+                                                    recurrent_state: Some(recurrent),
+                                                },
+                                            )
+                                        })?;
+                                        (
+                                            y.output,
+                                            Carry::Delta {
+                                                convolution: y.convolution_history,
+                                                recurrent: y.recurrent_state,
+                                            },
+                                        )
+                                    }
+                                    (
+                                        Mixer::ParallelAttnMamba2 {
+                                            attention,
+                                            attention_scale_out,
+                                            mamba2,
+                                            mamba2_scale_out,
+                                        },
+                                        Carry::ParallelKvDelta {
+                                            kv,
+                                            convolution,
+                                            recurrent,
+                                        },
+                                    ) => {
+                                        let (mut attn_b, next_kv) =
+                                            op.with_scope("self_attn", |op| {
+                                                attention.forward(
+                                                    op,
+                                                    normalized.clone(),
+                                                    &input.positions,
+                                                    kv,
+                                                )
+                                            })?;
+                                        if *attention_scale_out != 1. {
+                                            attn_b = op.onnx(
+                                                "Mul",
+                                                &[
+                                                    Input::Value(&attn_b),
+                                                    Input::F32(*attention_scale_out),
+                                                ],
+                                                &[],
+                                            )?;
+                                        }
+                                        let y = op.with_scope("mamba2", |op| {
+                                            mamba2.forward(
+                                                op,
+                                                Mamba2MixerInputs {
+                                                    hidden: normalized,
+                                                    convolution_history: Some(convolution),
+                                                    recurrent_state: Some(recurrent),
+                                                },
+                                            )
+                                        })?;
+                                        let mut ssm_b = y.output;
+                                        if *mamba2_scale_out != 1. {
+                                            ssm_b = op.onnx(
+                                                "Mul",
+                                                &[
+                                                    Input::Value(&ssm_b),
+                                                    Input::F32(*mamba2_scale_out),
+                                                ],
+                                                &[],
+                                            )?;
+                                        }
+                                        let b = op.add(&attn_b, &ssm_b)?;
+                                        (
+                                            b,
+                                            Carry::ParallelKvDelta {
+                                                kv: next_kv,
+                                                convolution: y.convolution_history,
+                                                recurrent: y.recurrent_state,
+                                            },
+                                        )
+                                    }
+                                    _ => {
+                                        return Err(bad(
+                                            "preflighted carry changed variant while building graph",
+                                        ));
+                                    }
+                                };
+                                let branch = match &layer.mixer_post {
+                                    Some(norm) => op.with_scope("post_mixer_layernorm", |op| {
+                                        norm.forward(op, branch)
+                                    })?,
+                                    None => branch,
+                                };
+                                (Some(branch), next_carry)
+                            }
+                            _ => {
+                                return Err(bad(
+                                    "preflighted carry changed variant while building graph",
+                                ));
+                            }
+                        };
+                        let next_hidden = match &layer.ffn {
+                            Some(ffn) => dense::sequential_finish(
+                                op,
+                                hidden.clone(),
+                                branch,
+                                dense::SequentialFinish::FeedForward {
+                                    norm: layer.post.as_ref(),
+                                    mlp: ffn,
+                                    post: layer.ffn_post.as_ref(),
+                                },
+                                self.residual_gain,
+                            )?,
+                            None => match branch {
+                                Some(mut b) => {
+                                    if self.residual_gain != 1. {
+                                        b = op.onnx(
+                                            "Mul",
+                                            &[Input::Value(&b), Input::F32(self.residual_gain)],
+                                            &[],
+                                        )?;
+                                    }
+                                    op.add(&hidden, &b)?
+                                }
+                                None => hidden.clone(),
+                            },
+                        };
+                        Ok((next_hidden, carry))
+                    })?;
+                hidden = next_hidden;
+                carries.push(next_carry);
+            }
+            op.with_scope("norm", |op| self.final_norm.forward(op, hidden))
+        })?;
+        let mut logits = op.with_scope("lm_head", |op| {
+            let logits_hidden = if let Some(indices) = logits_indices {
+                op.onnx(
+                    "Gather",
+                    &[(&hidden).into(), indices.into()],
+                    &[("axis", Attribute::Int(1))],
+                )?
+            } else {
+                hidden.clone()
             };
-            hidden = dense::sequential_finish(
-                op,
-                hidden,
-                Some(branch),
-                dense::SequentialFinish::FeedForward {
-                    norm: Some(&layer.post),
-                    mlp: &layer.ffn,
-                    post: None,
-                },
-                1.,
+            self.output.forward(op, logits_hidden)
+        })?;
+        if self.logits_gain != 1. {
+            logits = op.onnx(
+                "Mul",
+                &[Input::Value(&logits), Input::F32(self.logits_gain)],
+                &[],
             )?;
-            carries.push(carry);
         }
-        let hidden = self.final_norm.forward(op, hidden)?;
-        let logits = self.output.forward(op, hidden.clone())?;
+        if let Some(cap) = &self.final_softcap {
+            logits = cap.forward(op, logits)?;
+        }
         Ok(Outputs {
             hidden,
             logits,
@@ -954,6 +1928,15 @@ impl Module for SequentialHybrid {
 }
 impl SequentialHybrid {
     pub fn build(&self, task: TaskOptions, limits: Limits) -> Result<BuiltModel> {
+        self.build_with_logits_indices(task, limits, None)
+    }
+
+    pub fn build_with_logits_indices(
+        &self,
+        task: TaskOptions,
+        limits: Limits,
+        logits_indices_input: Option<&str>,
+    ) -> Result<BuiltModel> {
         let context = task.effective_context(self.context);
         let mut graph = GraphBuilder::new(limits);
         let s = graph.symbol("tokens")?;
@@ -968,16 +1951,29 @@ impl SequentialHybrid {
             )?,
         };
         let positions = graph.input("position_ids", DataType::Int64, vec![1.into(), s])?;
+        let logits_indices = if let Some(name) = logits_indices_input {
+            let rows = graph.symbol("logits_rows")?;
+            Some(graph.input(name, DataType::Int64, vec![rows])?)
+        } else {
+            None
+        };
         let mut carries = Vec::new();
         let mut groups = Vec::new();
         for (i, layer) in self.layers.iter().enumerate() {
             match layer.carry {
-                CarryKind::Kv { heads, width } => {
+                CarryKind::None => {
+                    carries.push(Carry::None);
+                }
+                CarryKind::Kv {
+                    heads,
+                    key_width,
+                    value_width,
+                } => {
                     let (key, k) = port(
                         &mut graph,
                         i,
                         "key",
-                        &[1, heads as i64, 0, width as i64],
+                        &[1, heads as i64, 0, key_width as i64],
                         DataType::Float32,
                         PortMode::Append {
                             max: context,
@@ -988,7 +1984,7 @@ impl SequentialHybrid {
                         &mut graph,
                         i,
                         "value",
-                        &[1, heads as i64, 0, width as i64],
+                        &[1, heads as i64, 0, value_width as i64],
                         DataType::Float32,
                         PortMode::Append {
                             max: context,
@@ -997,6 +1993,18 @@ impl SequentialHybrid {
                     )?;
                     groups.push(group(format!("sequential.{i}.kv"), vec![k, v], true));
                     carries.push(Carry::Kv(KvValues { key, value }));
+                }
+                CarryKind::ShortConv { channels, history } => {
+                    let (conv, c) = port(
+                        &mut graph,
+                        i,
+                        "shortconv",
+                        &[1, channels as i64, history as i64],
+                        DataType::Float32,
+                        PortMode::Fixed(0),
+                    )?;
+                    groups.push(group(format!("sequential.{i}.shortconv"), vec![c], false));
+                    carries.push(Carry::ShortConv(conv));
                 }
                 CarryKind::Delta {
                     channels,
@@ -1027,35 +2035,104 @@ impl SequentialHybrid {
                         recurrent,
                     });
                 }
+                CarryKind::ParallelKvDelta {
+                    kv_heads,
+                    kv_width,
+                    channels,
+                    history,
+                    heads,
+                    key_width,
+                    value_width,
+                } => {
+                    let (key, k) = port(
+                        &mut graph,
+                        i,
+                        "key",
+                        &[1, kv_heads as i64, 0, kv_width as i64],
+                        DataType::Float32,
+                        PortMode::Append {
+                            max: context,
+                            role: StatePortRole::Key,
+                        },
+                    )?;
+                    let (value, v) = port(
+                        &mut graph,
+                        i,
+                        "value",
+                        &[1, kv_heads as i64, 0, kv_width as i64],
+                        DataType::Float32,
+                        PortMode::Append {
+                            max: context,
+                            role: StatePortRole::Value,
+                        },
+                    )?;
+                    groups.push(group(format!("sequential.{i}.kv"), vec![k, v], true));
+                    let (convolution, c) = port(
+                        &mut graph,
+                        i,
+                        "gdn_conv",
+                        &[1, channels as i64, history as i64],
+                        DataType::Float32,
+                        PortMode::Fixed(0),
+                    )?;
+                    let (recurrent, r) = port(
+                        &mut graph,
+                        i,
+                        "gdn_recurrent",
+                        &[1, heads as i64, key_width as i64, value_width as i64],
+                        DataType::Float32,
+                        PortMode::Fixed(0),
+                    )?;
+                    groups.push(group(format!("sequential.{i}.gdn"), vec![c, r], false));
+                    carries.push(Carry::ParallelKvDelta {
+                        kv: KvValues { key, value },
+                        convolution,
+                        recurrent,
+                    });
+                }
             }
         }
         let embeddings = match task.sequence_source {
-            SequenceInputKind::TokenIds => {
-                super::embedding::TokenEmbedding::new(self.embedding.clone())?
-                    .forward(&mut graph.ops(), input)?
-            }
+            SequenceInputKind::TokenIds => graph.ops().with_scope("model/embed_tokens", |op| {
+                super::embedding::TokenEmbedding::new(self.embedding.clone())?.forward(op, input)
+            })?,
             SequenceInputKind::InputsEmbeds => input,
         };
-        let result = self.forward(
+        let result = self.forward_with_logits_indices(
             &mut graph.ops(),
             Inputs {
                 embeddings,
                 positions,
                 carries,
             },
+            logits_indices.as_ref(),
         )?;
         graph.output("logits", &result.logits)?;
         graph.output("last_hidden_state", &result.hidden)?;
         for (i, carry) in result.carries.into_iter().enumerate() {
             match carry {
+                Carry::None => {}
                 Carry::Kv(kv) => {
                     graph.output(&format!("present.{i}.key"), &kv.key)?;
                     graph.output(&format!("present.{i}.value"), &kv.value)?;
+                }
+                Carry::ShortConv(conv) => {
+                    graph.output(&format!("present_state.{i}.shortconv"), &conv)?;
                 }
                 Carry::Delta {
                     convolution,
                     recurrent,
                 } => {
+                    graph.output(&format!("present_state.{i}.gdn_conv"), &convolution)?;
+                    graph.output(&format!("present_state.{i}.gdn_recurrent"), &recurrent)?;
+                }
+                Carry::ParallelKvDelta {
+                    kv,
+                    convolution,
+                    recurrent,
+                } => {
+                    graph.output(&format!("present.{i}.key"), &kv.key)?;
+                    graph.output(&format!("present.{i}.value"), &kv.value)?;
                     graph.output(&format!("present_state.{i}.gdn_conv"), &convolution)?;
                     graph.output(&format!("present_state.{i}.gdn_recurrent"), &recurrent)?;
                 }
@@ -1095,6 +2172,7 @@ impl SequentialHybrid {
             inputs_embeds_input: (task.sequence_source == SequenceInputKind::InputsEmbeds)
                 .then(|| "inputs_embeds".into()),
             position_ids_input: Some("position_ids".into()),
+            logits_indices_input: logits_indices_input.map(str::to_owned),
             logits_output: Some("logits".into()),
             hidden_output: Some("last_hidden_state".into()),
             kv_layout: Some(KvCacheLayout::Named(KvNamedLayout::HeadMajorBnsh)),

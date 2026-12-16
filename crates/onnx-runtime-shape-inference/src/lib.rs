@@ -31,7 +31,7 @@
 //! use onnx_runtime_shape_inference::{InferenceRegistry, MergePolicy};
 //! # fn demo(graph: &mut onnx_runtime_ir::Graph) {
 //! let registry = InferenceRegistry::default_registry();
-//! let opsets = graph.opset_imports.clone();
+//! let opsets = graph.opset_imports().clone();
 //! let report = registry
 //!     .infer_graph(graph, &opsets, MergePolicy::Permissive)
 //!     .expect("inference");

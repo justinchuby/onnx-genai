@@ -71,22 +71,14 @@ pub(crate) fn validate_graph_weights(
 mod tests {
     use super::*;
     #[test]
-    fn graph_weights_require_their_version_and_validate_declared_paths() {
+    fn graph_weights_validate_declared_paths() {
         let declaration = serde_json::json!({"decoder.onnx":[{"path":"weights.gguf","format":"gguf","renames":{"tensor":"projection"}}]});
         let metadata = crate::parse_metadata_json(
-            &serde_json::json!({"schema_version":"v1.17","graph_weights":declaration}),
+            &serde_json::json!({"schema_version":"v1","graph_weights":declaration}),
         )
         .unwrap();
         crate::validate_metadata(&metadata).unwrap();
-        let error = crate::parse_metadata_json(
-            &serde_json::json!({"schema_version":"v1.16","graph_weights":declaration}),
-        )
-        .unwrap_err();
-        assert!(
-            error.to_string().contains("graph_weights") && error.to_string().contains("v1.17"),
-            "{error}"
-        );
-        let bad = crate::parse_metadata_json(&serde_json::json!({"schema_version":"v1.17","graph_weights":{"decoder.onnx":[{"path":"../weights.gguf","format":"gguf"}]}})).unwrap();
+        let bad = crate::parse_metadata_json(&serde_json::json!({"schema_version":"v1","graph_weights":{"decoder.onnx":[{"path":"../weights.gguf","format":"gguf"}]}})).unwrap();
         let errors = crate::validate_metadata(&bad).unwrap_err();
         assert!(
             errors

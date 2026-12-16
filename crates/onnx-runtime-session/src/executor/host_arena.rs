@@ -86,6 +86,7 @@ impl InitializerOwners {
 struct HostArenaStorage {
     buffers: FastMap<ValueId, DeviceBuffer>,
     buffer_shapes: FastMap<ValueId, Vec<usize>>,
+    buffer_logical_lens: FastMap<ValueId, usize>,
     parked_input_buffers: Vec<(ValueId, DeviceBuffer)>,
     capture_deferred_frees: Vec<DeviceBuffer>,
     views: FastMap<ValueId, ValueView>,
@@ -165,6 +166,7 @@ impl HostArenaStorage {
         Ok(Self {
             buffers: Default::default(),
             buffer_shapes: Default::default(),
+            buffer_logical_lens: Default::default(),
             parked_input_buffers: Default::default(),
             capture_deferred_frees: Default::default(),
             views: Default::default(),
@@ -212,6 +214,10 @@ impl HostArenaStorage {
     fn restore_original(&mut self, executor: &mut Executor) {
         swap(&mut self.buffers, &mut executor.buffers);
         swap(&mut self.buffer_shapes, &mut executor.buffer_shapes);
+        swap(
+            &mut self.buffer_logical_lens,
+            &mut executor.buffer_logical_lens,
+        );
         swap(
             &mut self.parked_input_buffers,
             &mut executor.parked_input_buffers,

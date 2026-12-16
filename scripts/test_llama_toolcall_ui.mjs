@@ -100,7 +100,7 @@ try {
   assert(!/^schema_version:|^package:/m.test(metadata));
   await writeFile(
     join(dir, "inference_metadata.yaml"),
-    "schema_version: v1.3\npackage:\n  tokenizer:\n    special_tokens:\n      eos_token_id: [3]\n  tool_protocol:\n    identity: function-key-json\n    version: v1\n" +
+    "schema_version: v1\npackage:\n  tokenizer:\n    special_tokens:\n      eos_token_id: [3]\n  tool_protocol:\n    identity: function-key-json\n    version: v1\n" +
       metadata,
   );
   proof.fixture = {

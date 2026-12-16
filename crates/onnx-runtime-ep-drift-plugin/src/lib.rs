@@ -952,6 +952,22 @@ impl DriftProvider {
     }
 }
 
+fn accepts_specialized_gguf(is_metal: bool, specialized: &Node, dtypes: &[DataType]) -> bool {
+    if packed_matmul::matches(specialized) {
+        return is_metal && packed_matmul::accepts_dtypes(specialized, dtypes);
+    }
+    if packed_grouped::matches(specialized) {
+        return is_metal && packed_grouped::accepts_dtypes(specialized, dtypes);
+    }
+    if packed_codecs::is_dequantize_gather(specialized, 1) {
+        return packed_codecs::dequantize_gather_retains(specialized, dtypes);
+    }
+    if packed_codecs::is_dequantize(specialized, 29) {
+        return packed_codecs::dequantize_retains(specialized, dtypes);
+    }
+    false
+}
+
 impl ExecutionProvider for DriftProvider {
     fn name(&self) -> &str {
         "ml_drift"
@@ -969,8 +985,49 @@ impl ExecutionProvider for DriftProvider {
         Ok(())
     }
 
+    fn retains_model_function(
+        &self,
+        node: &Node,
+        opset: u64,
+        dtypes: &[DataType],
+        function: &onnx_runtime_ir::onnx::FunctionProto,
+        has_local_calls: bool,
+    ) -> bool {
+        if !has_local_calls
+            && let Some(specialized) =
+                onnx_runtime_ep_nxrt_ops::gguf::specialize_for_function(node, function)
+        {
+            if accepts_specialized_gguf(self.backend.name == "metal", &specialized, dtypes) {
+                return true;
+            }
+            if packed_matmul::matches(&specialized)
+                || packed_grouped::matches(&specialized)
+                || packed_codecs::is_dequantize_gather(&specialized, 1)
+                || packed_codecs::is_dequantize(&specialized, 29)
+            {
+                return false;
+            }
+            let specialized_opset = if specialized.is_default_domain() {
+                29
+            } else {
+                1
+            };
+            return self
+                .supports_op(&specialized, specialized_opset, &[], dtypes, &[])
+                .is_supported();
+        }
+        self.supports_op(node, opset, &[], dtypes, &[])
+            .is_supported()
+    }
+
     fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
         let mut passes: Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> = Vec::new();
+        let is_metal = self.backend.name == "metal";
+        passes.push(Box::new(
+            onnx_runtime_ep_nxrt_ops::gguf::SpecializeGgufFunctions::selecting_with_dtypes(
+                move |node, dtypes| accepts_specialized_gguf(is_metal, node, dtypes),
+            ),
+        ));
         if self.backend.name == "metal" {
             passes.push(Box::new(
                 onnx_runtime_optimizer::linear_attention_readout::StreamAttentionFusion,
@@ -1489,7 +1546,7 @@ impl ExecutionProvider for DriftProvider {
                 Err(error) => KernelMatch::unsupported(error.to_string()),
             };
         }
-        let gguf_projection = onnx_runtime_ir::gguf_functions::specialize_packed_mul_mat(node);
+        let gguf_projection = onnx_runtime_ep_nxrt_ops::gguf::specialize_packed_mul_mat(node);
         let packed_node = gguf_projection.as_ref().unwrap_or(node);
         if packed_matmul::matches(packed_node) {
             if self.backend.name != "metal" {
@@ -1500,8 +1557,8 @@ impl ExecutionProvider for DriftProvider {
                 Err(error) => KernelMatch::unsupported(error.to_string()),
             };
         }
-        let gguf_mlp = onnx_runtime_ir::gguf_functions::specialize_packed_expert_mlp(node)
-            .or_else(|| onnx_runtime_ir::gguf_functions::specialize_packed_routed(node));
+        let gguf_mlp = onnx_runtime_ep_nxrt_ops::gguf::specialize_packed_expert_mlp(node)
+            .or_else(|| onnx_runtime_ep_nxrt_ops::gguf::specialize_packed_routed(node));
         let expert_node = gguf_mlp.as_ref().unwrap_or(node);
         if gguf_mlp.is_some() && shapes.first().is_none_or(|shape| shape.len() != 2) {
             return KernelMatch::unsupported(
@@ -1524,8 +1581,11 @@ impl ExecutionProvider for DriftProvider {
                 Err(error) => KernelMatch::unsupported(error.to_string()),
             };
         }
-        if packed_codecs::is_dequantize_gather(node, opset)
-            && packed_codecs::dequantize_gather_admit(node, shapes, dtypes)
+        let gguf_get_rows = onnx_runtime_ep_nxrt_ops::gguf::specialize_packed_get_rows(node);
+        let gather_node = gguf_get_rows.as_ref().unwrap_or(node);
+        let gather_opset = if gguf_get_rows.is_some() { 1 } else { opset };
+        if packed_codecs::is_dequantize_gather(gather_node, gather_opset)
+            && packed_codecs::dequantize_gather_admit(gather_node, shapes, dtypes)
         {
             return contiguous_matmul();
         }
@@ -1542,8 +1602,11 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
-        if packed_codecs::is_dequantize(node, opset) {
-            if !packed_codecs::dequantize_admit(node, shapes, dtypes) {
+        let gguf_dequant = onnx_runtime_ep_nxrt_ops::gguf::specialize_packed_dequantize(node);
+        let dequant_node = gguf_dequant.as_ref().unwrap_or(node);
+        let dequant_opset = if gguf_dequant.is_some() { 29 } else { opset };
+        if packed_codecs::is_dequantize(dequant_node, dequant_opset) {
+            if !packed_codecs::dequantize_admit(dequant_node, shapes, dtypes) {
                 return KernelMatch::unsupported(
                     "ML Drift DequantizePacked needs a supported GGUF format and float output",
                 );
@@ -2408,25 +2471,34 @@ impl ExecutionProvider for DriftProvider {
         if packed_matmul::parallel::matches(node) {
             return packed_matmul::parallel::prepare(node, Arc::clone(&self.backend));
         }
-        let gguf_projection = onnx_runtime_ir::gguf_functions::specialize_packed_mul_mat(node);
+        let gguf_projection = onnx_runtime_ep_nxrt_ops::gguf::specialize_packed_mul_mat(node);
         let packed_node = gguf_projection.as_ref().unwrap_or(node);
         if packed_matmul::matches(packed_node) {
             return packed_matmul::prepare(packed_node, Arc::clone(&self.backend));
         }
-        let gguf_mlp = onnx_runtime_ir::gguf_functions::specialize_packed_expert_mlp(node)
-            .or_else(|| onnx_runtime_ir::gguf_functions::specialize_packed_routed(node));
+        let gguf_mlp = onnx_runtime_ep_nxrt_ops::gguf::specialize_packed_expert_mlp(node)
+            .or_else(|| onnx_runtime_ep_nxrt_ops::gguf::specialize_packed_routed(node));
         let expert_node = gguf_mlp.as_ref().unwrap_or(node);
         if packed_grouped::matches(expert_node) {
             return packed_grouped::prepare(expert_node, Arc::clone(&self.backend));
         }
-        if packed_codecs::is_dequantize_gather(node, opset) {
-            return packed_codecs::prepare_dequantize_gather(node, Arc::clone(&self.backend));
+        let gguf_get_rows = onnx_runtime_ep_nxrt_ops::gguf::specialize_packed_get_rows(node);
+        let gather_node = gguf_get_rows.as_ref().unwrap_or(node);
+        let gather_opset = if gguf_get_rows.is_some() { 1 } else { opset };
+        if packed_codecs::is_dequantize_gather(gather_node, gather_opset) {
+            return packed_codecs::prepare_dequantize_gather(
+                gather_node,
+                Arc::clone(&self.backend),
+            );
         }
         if packed_codecs::is_gather(node, opset) {
             return packed_codecs::prepare_gather(node, Arc::clone(&self.backend));
         }
-        if packed_codecs::is_dequantize(node, opset) {
-            return packed_codecs::prepare_dequantize(node, Arc::clone(&self.backend));
+        let gguf_dequant = onnx_runtime_ep_nxrt_ops::gguf::specialize_packed_dequantize(node);
+        let dequant_node = gguf_dequant.as_ref().unwrap_or(node);
+        let dequant_opset = if gguf_dequant.is_some() { 29 } else { opset };
+        if packed_codecs::is_dequantize(dequant_node, dequant_opset) {
+            return packed_codecs::prepare_dequantize(dequant_node, Arc::clone(&self.backend));
         }
         if layer_normalization::matches(node) && opset >= 17 {
             return layer_normalization::prepare(
@@ -3239,6 +3311,72 @@ pub unsafe extern "C" fn ReleaseEpFactory(factory: *mut ort::OrtEpFactory) -> *m
 mod tests {
     use super::*;
     use onnx_runtime_ir::{Attribute, NodeId, ValueId};
+
+    #[test]
+    fn drift_specialized_gguf_gate_rejects_non_fp32_half_matmul_activation_or_output() {
+        let make_half = |output_dtype: Option<DataType>| {
+            let mut node = Node::new(
+                NodeId(0),
+                onnx_runtime_ir::packed_matmul::HALF_OP,
+                vec![Some(ValueId(0)), Some(ValueId(1))],
+                vec![ValueId(2)],
+            );
+            node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
+            node.version = Some(1);
+            node.attributes
+                .insert("shape".into(), Attribute::Ints(vec![16, 16]));
+            node.attributes.insert(
+                "weight_dtype".into(),
+                Attribute::Int(i64::from(DataType::Float16.to_onnx())),
+            );
+            if let Some(out) = output_dtype {
+                node.attributes.insert(
+                    "output_dtype".into(),
+                    Attribute::Int(i64::from(out.to_onnx())),
+                );
+            }
+            node
+        };
+
+        // FP32 activation + FP32 output (omitted or explicit) -> accepted on Metal only.
+        let fp32_default = make_half(None);
+        assert!(accepts_specialized_gguf(
+            true,
+            &fp32_default,
+            &[DataType::Float32, DataType::Float16]
+        ));
+        assert!(!accepts_specialized_gguf(
+            false,
+            &fp32_default,
+            &[DataType::Float32, DataType::Float16]
+        ));
+
+        // Non-FP32 activation dtype -> rejected so portable ONNX lowering runs.
+        assert!(!accepts_specialized_gguf(
+            true,
+            &fp32_default,
+            &[DataType::Float16, DataType::Float16]
+        ));
+        assert!(!accepts_specialized_gguf(
+            true,
+            &fp32_default,
+            &[DataType::BFloat16, DataType::Float16]
+        ));
+
+        // Non-FP32 output dtype -> rejected even when activation is FP32.
+        let fp16_out = make_half(Some(DataType::Float16));
+        assert!(!accepts_specialized_gguf(
+            true,
+            &fp16_out,
+            &[DataType::Float32, DataType::Float16]
+        ));
+        let bf16_out = make_half(Some(DataType::BFloat16));
+        assert!(!accepts_specialized_gguf(
+            true,
+            &bf16_out,
+            &[DataType::Float32, DataType::Float16]
+        ));
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

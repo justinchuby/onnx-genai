@@ -2,6 +2,7 @@ use super::*;
 
 /// Model-side hardware requirements and distribution-matching hints.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct HardwareRequirements {
     /// Minimum aggregate accelerator or system memory in GiB.
     #[schemars(range(min = 0.0))]
@@ -29,6 +30,7 @@ pub struct HardwareRequirements {
 
 /// Explicit sparse mixture-of-experts structure and graph representation.
 #[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct MixtureOfExpertsSpec {
     /// Expert graph representation: `dense_fallback`, `moe`, or `qmoe`.
     #[schemars(with = "schema_vocabulary::MoERepresentation")]
@@ -64,6 +66,7 @@ pub struct MixtureOfExpertsSpec {
 
 /// Explicit router semantics, kept separate from expert FFN execution.
 #[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[schemars(transform = schema_helpers::moe_router)]
 pub struct MoERouterSpec {
     /// Elementwise score operation applied to router logits.

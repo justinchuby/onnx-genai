@@ -10,15 +10,21 @@ use onnx_runtime_ir::{
     packed_matmul::{HALF_OP, OP, half_metadata},
 };
 
-use super::{half_gemm::HalfFormat, host_rows::Rows, packed_bank, typed_workspace::TypedWorkspace};
+use super::{
+    half_gemm::HalfFormat,
+    host_rows::{Rows, validate_float_host_storage},
+    packed_bank,
+    typed_workspace::TypedWorkspace,
+};
 
+const FLOAT_COMPUTE: &[DataType] = &[DataType::Float32, DataType::Float16, DataType::BFloat16];
 pub(super) const INPUT_DTYPES: &[(usize, &[DataType])] =
-    &[(0, &[DataType::Float32]), (1, &[DataType::Uint8])];
+    &[(0, FLOAT_COMPUTE), (1, &[DataType::Uint8])];
 pub(super) const HALF_INPUT_DTYPES: &[(usize, &[DataType])] = &[
-    (0, &[DataType::Float32]),
+    (0, FLOAT_COMPUTE),
     (1, &[DataType::Float16, DataType::BFloat16]),
 ];
-pub(super) const OUTPUT_DTYPES: &[(usize, &[DataType])] = &[(0, &[DataType::Float32])];
+pub(super) const OUTPUT_DTYPES: &[(usize, &[DataType])] = &[(0, FLOAT_COMPUTE)];
 
 pub(super) struct Factory;
 
@@ -38,9 +44,12 @@ impl KernelFactory for Factory {
         let &[width, depth] = weights.shape() else {
             return Err(invalid("set shape to [output_width, input_width]"));
         };
-        if width == 0 || depth == 0 || weights.dtype() != DataType::Float32 {
+        if width == 0
+            || depth == 0
+            || !onnx_runtime_ir::gguf_functions::is_float_compute_dtype(weights.dtype())
+        {
             return Err(invalid(
-                "use positive weight dimensions and FLOAT projection",
+                "use positive weight dimensions and FLOAT/FLOAT16/BFLOAT16 projection",
             ));
         }
         Ok(Box::new(PackedMatMul {
@@ -52,25 +61,31 @@ impl KernelFactory for Factory {
 }
 
 impl PackedMatMul {
-    fn plan(&self, inputs: &[TensorView], outputs: &[TensorMut]) -> Result<TypedWorkspace<f32, 2>> {
+    fn validate_shapes(&self, inputs: &[TensorView], outputs: &[TensorMut]) -> Result<usize> {
         let [x, packed] = inputs else {
             return Err(invalid("bind activation X and packed weights W"));
         };
-        let &[rows, depth] = x.shape else {
-            return Err(invalid("bind X with shape [rows, input_width]"));
+        let Some((&depth, leading)) = x.shape.split_last() else {
+            return Err(invalid("bind X with rank >= 1 ending with input_width"));
         };
-        if depth != self.depth || x.dtype != DataType::Float32 {
+        if depth != self.depth || !onnx_runtime_ir::gguf_functions::is_float_compute_dtype(x.dtype)
+        {
             return Err(invalid(format!(
-                "bind FLOAT X with input width {}",
+                "bind FLOAT/FLOAT16/BFLOAT16 X ending with input width {}",
                 self.depth
             )));
         }
+        let rows = onnx_runtime_ir::checked_numel(leading)
+            .ok_or_else(|| invalid("X leading row count overflows"))?;
         match outputs {
             [] => {} // Workspace may be requested before allocating Y.
-            [y] if y.shape == [rows, self.width] && y.dtype == DataType::Float32 => {}
+            [y] if onnx_runtime_ir::gguf_functions::is_float_compute_dtype(y.dtype)
+                && y.shape.len() == x.shape.len()
+                && y.shape[..leading.len()] == *leading
+                && y.shape[leading.len()] == self.width => {}
             _ => {
                 return Err(invalid(format!(
-                    "bind FLOAT Y with shape [{rows}, {}]",
+                    "bind FLOAT/FLOAT16/BFLOAT16 Y with leading shape {leading:?} and width {}",
                     self.width
                 )));
             }
@@ -78,13 +93,18 @@ impl PackedMatMul {
         self.weights
             .validate_input(packed.dtype, packed.shape)
             .map_err(invalid)?;
+        Ok(rows)
+    }
+
+    fn plan(&self, inputs: &[TensorView], outputs: &[TensorMut]) -> Result<TypedWorkspace<f32, 2>> {
+        let rows = self.validate_shapes(inputs, outputs)?;
         let elements = rows.checked_mul(self.width).ok_or_else(|| {
             invalid("output element count overflows; reduce projection dimensions")
         })?;
         let scratch = if rows == 0 {
             0
         } else {
-            Rows::new(OP, "X", x)?.scratch_len()
+            Rows::new(OP, "X", &inputs[0])?.scratch_len()
         };
         TypedWorkspace::new(OP, [("Y staging", elements), ("activation row", scratch)])
     }
@@ -123,13 +143,14 @@ impl Kernel for PackedMatMul {
         context: KernelExecutionContext<'_>,
     ) -> Result<()> {
         let [y] = outputs else {
-            return Err(invalid("bind one FLOAT output Y"));
+            return Err(invalid("bind one output Y"));
         };
+        let rows_count = self.validate_shapes(inputs, std::slice::from_ref(y))?;
         let plan = self.plan(inputs, std::slice::from_ref(y))?;
-        let x = &inputs[0];
-        if x.shape[0] == 0 {
+        if rows_count == 0 {
             return Ok(());
         }
+        let x = &inputs[0];
         let view = TensorView::new(
             DevicePtr(y.data.0.cast_const()),
             y.dtype,
@@ -138,7 +159,7 @@ impl Kernel for PackedMatMul {
             y.device,
         )
         .with_byte_offset(y.byte_offset);
-        crate::strided::validate_host_storage::<f32>(OP, "Y", &view)?;
+        validate_float_host_storage(OP, "Y", &view)?;
         let rows = Rows::new(OP, "X", x)?;
         let packed = packed_bank::Prepared::new(OP, "W", &inputs[1], &self.weights)?;
         // SAFETY: execution workspace is exclusively loaned and disjoint from
@@ -149,7 +170,7 @@ impl Kernel for PackedMatMul {
                 for (row, out) in staged.chunks_exact_mut(self.width).enumerate() {
                     bank.project(0, rows.get(row, scratch)?, out);
                 }
-                crate::dtype::write_dense(y, staged)
+                crate::dtype::write_dense_f32_narrow(OP, y, staged)
                     .map_err(|error| invalid(format!("cannot publish Y: {error}")))
             })
         }
@@ -182,14 +203,15 @@ impl KernelFactory for HalfFactory {
 impl HalfWeightMatMul {
     fn validate_shapes(&self, inputs: &[TensorView], outputs: &[TensorMut]) -> Result<usize> {
         let [x, w] = inputs else {
-            return Err(invalid_half("bind FLOAT activation X and half weights W"));
+            return Err(invalid_half("bind activation X and half weights W"));
         };
         let Some((&depth, leading)) = x.shape.split_last() else {
             return Err(invalid_half("X must have rank >= 1 ending with K"));
         };
-        if x.dtype != DataType::Float32 || depth != self.depth {
+        if !onnx_runtime_ir::gguf_functions::is_float_compute_dtype(x.dtype) || depth != self.depth
+        {
             return Err(invalid_half(format!(
-                "bind FLOAT X ending with K={}",
+                "bind FLOAT/FLOAT16/BFLOAT16 X ending with K={}",
                 self.depth
             )));
         }
@@ -206,13 +228,13 @@ impl HalfWeightMatMul {
             .ok_or_else(|| invalid_half("X leading row count overflows"))?;
         match outputs {
             [] => {}
-            [y] if y.dtype == DataType::Float32
+            [y] if onnx_runtime_ir::gguf_functions::is_float_compute_dtype(y.dtype)
                 && y.shape.len() == x.shape.len()
                 && y.shape[..leading.len()] == *leading
                 && y.shape[leading.len()] == self.width => {}
             _ => {
                 return Err(invalid_half(format!(
-                    "bind FLOAT Y with leading shape {leading:?} and N={}",
+                    "bind FLOAT/FLOAT16/BFLOAT16 Y with leading shape {leading:?} and N={}",
                     self.width
                 )));
             }
@@ -270,7 +292,7 @@ impl Kernel for HalfWeightMatMul {
         context: KernelExecutionContext<'_>,
     ) -> Result<()> {
         let [y] = outputs else {
-            return Err(invalid_half("bind one FLOAT output Y"));
+            return Err(invalid_half("bind one output Y"));
         };
         let rows_count = self.validate_shapes(inputs, std::slice::from_ref(y))?;
         let plan = self.plan(inputs, std::slice::from_ref(y))?;
@@ -291,7 +313,7 @@ impl Kernel for HalfWeightMatMul {
             y.device,
         )
         .with_byte_offset(y.byte_offset);
-        crate::strided::validate_host_storage::<f32>(HALF_OP, "Y", &view)?;
+        validate_float_host_storage(HALF_OP, "Y", &view)?;
         crate::dtype::validate_f32_widen_input(HALF_OP, w)?;
         let x_rows = Rows::new(HALF_OP, "X", x)?;
         let format = match self.weight_dtype {
@@ -307,17 +329,28 @@ impl Kernel for HalfWeightMatMul {
         // f32 buffers: avoids staging zero-fill and the final `write_dense` copy.
         let out_elems = rows_count * self.width;
         let x_start = x.data_ptr::<u8>() as usize;
-        let x_range = x_start..x_start.saturating_add(x.byte_size());
         let w_start = w.data_ptr::<u8>() as usize;
-        let w_range = w_start..w_start.saturating_add(w.byte_size());
-        if x_rows.scratch_len() == 0
-            && crate::dtype::output_direct_write_eligible(y, out_elems, &[x_range, w_range])
+        if x.is_contiguous()
+            && x_rows.scratch_len() == 0
+            && let Some(x_end) = x_start.checked_add(x.byte_size())
+            && let Some(w_end) = w_start.checked_add(w.byte_size())
+            && crate::dtype::output_direct_write_eligible(
+                y,
+                out_elems,
+                &[x_start..x_end, w_start..w_end],
+            )
         {
             // SAFETY: `output_direct_write_eligible` proved `y` is a live
-            // contiguous Host f32 buffer of `out_elems` disjoint from `x` and `w`.
-            let direct_out =
-                unsafe { std::slice::from_raw_parts_mut(y.data_ptr_mut::<f32>(), out_elems) };
-            #[cfg(target_arch = "aarch64")]
+            // aligned contiguous Host f32 buffer of `out_elems` disjoint from
+            // `x` and `w`. Writing through `&mut [MaybeUninit<f32>]` stays
+            // sound on uninitialized `HostAllocator` outputs.
+            let direct_out = unsafe {
+                std::slice::from_raw_parts_mut(
+                    y.data_ptr_mut::<std::mem::MaybeUninit<f32>>(),
+                    out_elems,
+                )
+            };
+            #[cfg(all(target_arch = "aarch64", not(miri)))]
             if rows_count >= 2
                 && rows_count
                     .saturating_mul(self.width)
@@ -327,10 +360,10 @@ impl Kernel for HalfWeightMatMul {
             {
                 use rayon::prelude::*;
                 #[derive(Clone, Copy)]
-                struct MutPtr(*mut f32);
+                struct MutPtr(*mut std::mem::MaybeUninit<f32>);
                 impl MutPtr {
                     #[inline]
-                    fn ptr(self) -> *mut f32 {
+                    fn ptr(self) -> *mut std::mem::MaybeUninit<f32> {
                         self.0
                     }
                 }
@@ -338,6 +371,8 @@ impl Kernel for HalfWeightMatMul {
                 unsafe impl Send for MutPtr {}
                 unsafe impl Sync for MutPtr {}
                 let out_ptr = MutPtr(direct_out.as_mut_ptr());
+                // SAFETY: `x.is_contiguous()` and `Rows::new` validated `x` holds
+                // `rows_count * self.depth` aligned Host `f32` elements.
                 let x_flat = unsafe {
                     std::slice::from_raw_parts(x.data_ptr::<f32>(), rows_count * self.depth)
                 };
@@ -360,29 +395,32 @@ impl Kernel for HalfWeightMatMul {
             }
             for (row, out) in direct_out.chunks_exact_mut(self.width).enumerate() {
                 let activation = x_rows.get(row, &mut [])?;
-                #[cfg(target_arch = "aarch64")]
+                #[cfg(all(target_arch = "aarch64", not(miri)))]
                 gemv_half_nk_4row_aarch64(format, activation, w_bits, out, self.depth, self.width);
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                super::half_gemv::gemv_half_nk(
+                super::half_gemv::gemv_half_nk_uninit(
                     format, activation, w_bits, out, self.depth, self.width,
                 );
-                #[cfg(not(any(
-                    target_arch = "x86",
-                    target_arch = "x86_64",
-                    target_arch = "aarch64"
-                )))]
+                #[cfg(any(
+                    miri,
+                    not(any(
+                        target_arch = "x86",
+                        target_arch = "x86_64",
+                        target_arch = "aarch64"
+                    ))
+                ))]
                 {
                     for (col, slot) in out.iter_mut().enumerate() {
                         let w_row = &w_bits[col * self.depth..(col + 1) * self.depth];
                         let mut sum = 0.0f32;
                         for (&a, &bits) in activation.iter().zip(w_row) {
                             let wv = match format {
-                                HalfFormat::F16 => half::f16::from_bits(bits).to_f32(),
+                                HalfFormat::F16 => half::f16::from_bits(bits).to_f32_const(),
                                 HalfFormat::Bf16 => f32::from_bits((bits as u32) << 16),
                             };
                             sum = wv.mul_add(a, sum);
                         }
-                        *slot = sum;
+                        slot.write(sum);
                     }
                 }
             }
@@ -394,26 +432,36 @@ impl Kernel for HalfWeightMatMul {
             plan.with_buffers(context.workspace(), |[staged, scratch]| {
                 for (row, out) in staged.chunks_exact_mut(self.width).enumerate() {
                     let activation = x_rows.get(row, scratch)?;
-                    #[cfg(target_arch = "aarch64")]
-                    gemv_half_nk_4row_aarch64(
-                        format, activation, w_bits, out, self.depth, self.width,
-                    );
+                    #[cfg(all(target_arch = "aarch64", not(miri)))]
+                    {
+                        let len = out.len();
+                        let out_uninit = std::slice::from_raw_parts_mut(
+                            out.as_mut_ptr().cast::<std::mem::MaybeUninit<f32>>(),
+                            len,
+                        );
+                        gemv_half_nk_4row_aarch64(
+                            format, activation, w_bits, out_uninit, self.depth, self.width,
+                        );
+                    }
                     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                     super::half_gemv::gemv_half_nk(
                         format, activation, w_bits, out, self.depth, self.width,
                     );
-                    #[cfg(not(any(
-                        target_arch = "x86",
-                        target_arch = "x86_64",
-                        target_arch = "aarch64"
-                    )))]
+                    #[cfg(any(
+                        miri,
+                        not(any(
+                            target_arch = "x86",
+                            target_arch = "x86_64",
+                            target_arch = "aarch64"
+                        ))
+                    ))]
                     {
                         for (col, slot) in out.iter_mut().enumerate() {
                             let w_row = &w_bits[col * self.depth..(col + 1) * self.depth];
                             let mut sum = 0.0f32;
                             for (&a, &bits) in activation.iter().zip(w_row) {
                                 let wv = match format {
-                                    HalfFormat::F16 => half::f16::from_bits(bits).to_f32(),
+                                    HalfFormat::F16 => half::f16::from_bits(bits).to_f32_const(),
                                     HalfFormat::Bf16 => f32::from_bits((bits as u32) << 16),
                                 };
                                 sum = wv.mul_add(a, sum);
@@ -422,14 +470,14 @@ impl Kernel for HalfWeightMatMul {
                         }
                     }
                 }
-                crate::dtype::write_dense(y, staged)
+                crate::dtype::write_dense_f32_narrow(HALF_OP, y, staged)
                     .map_err(|error| invalid_half(format!("cannot publish Y: {error}")))
             })
         }
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 #[target_feature(enable = "neon")]
 unsafe fn dot_8rows_bf16_neon(a: *const f32, w_base: *const u16, k: usize, out: *mut f32) {
     use std::arch::aarch64::*;
@@ -556,7 +604,7 @@ unsafe fn dot_8rows_bf16_neon(a: *const f32, w_base: *const u16, k: usize, out: 
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 #[target_feature(enable = "neon")]
 unsafe fn dot_4rows_bf16_neon(a: *const f32, w_base: *const u16, k: usize, out: *mut f32) {
     use std::arch::aarch64::*;
@@ -613,7 +661,7 @@ unsafe fn dot_4rows_bf16_neon(a: *const f32, w_base: *const u16, k: usize, out: 
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 #[target_feature(enable = "neon,fp16")]
 unsafe fn dot_4rows_f16_neon(a: *const f32, w_base: *const u16, k: usize, out: *mut f32) {
     use std::arch::aarch64::*;
@@ -693,22 +741,22 @@ unsafe fn dot_4rows_f16_neon(a: *const f32, w_base: *const u16, k: usize, out: *
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 fn gemv_half_nk_4row_aarch64(
     format: HalfFormat,
     a: &[f32],
     w_bits: &[u16],
-    out: &mut [f32],
+    out: &mut [std::mem::MaybeUninit<f32>],
     k: usize,
     n: usize,
 ) {
     let use_neon = std::arch::is_aarch64_feature_detected!("neon")
         && (format == HalfFormat::Bf16 || std::arch::is_aarch64_feature_detected!("fp16"));
     if !use_neon {
-        super::half_gemv::gemv_half_nk(format, a, w_bits, out, k, n);
+        super::half_gemv::gemv_half_nk_uninit(format, a, w_bits, out, k, n);
         return;
     }
-    let compute_chunk = |j0: usize, dst: &mut [f32]| {
+    let compute_chunk = |j0: usize, dst: &mut [std::mem::MaybeUninit<f32>]| {
         let mut local = 0usize;
         if format == HalfFormat::Bf16 {
             let full8 = dst.len() / 8 * 8;
@@ -752,7 +800,7 @@ fn gemv_half_nk_4row_aarch64(
                         a.as_ptr(),
                         w_bits.as_ptr().add(row * k),
                         k,
-                        dst.as_mut_ptr().add(local),
+                        dst.as_mut_ptr().cast::<f32>().add(local),
                     );
                 }
                 local += 8;
@@ -768,13 +816,13 @@ fn gemv_half_nk_4row_aarch64(
                         a.as_ptr(),
                         w_bits.as_ptr().add(row * k),
                         k,
-                        dst.as_mut_ptr().add(local),
+                        dst.as_mut_ptr().cast::<f32>().add(local),
                     ),
                     HalfFormat::F16 => dot_4rows_f16_neon(
                         a.as_ptr(),
                         w_bits.as_ptr().add(row * k),
                         k,
-                        dst.as_mut_ptr().add(local),
+                        dst.as_mut_ptr().cast::<f32>().add(local),
                     ),
                 }
             }
@@ -791,7 +839,7 @@ fn gemv_half_nk_4row_aarch64(
                 };
                 sum = wv.mul_add(av, sum);
             }
-            *slot = sum;
+            slot.write(sum);
         }
     };
     if k.saturating_mul(n) >= 32 * 1024
@@ -810,12 +858,12 @@ fn gemv_half_nk_4row_aarch64(
     compute_chunk(0, out);
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 fn gemv_half_nk_4row_aarch64_serial(
     format: HalfFormat,
     a: &[f32],
     w_bits: &[u16],
-    out: &mut [f32],
+    out: &mut [std::mem::MaybeUninit<f32>],
     k: usize,
     n: usize,
 ) {
@@ -829,7 +877,7 @@ fn gemv_half_nk_4row_aarch64_serial(
                     a.as_ptr(),
                     w_bits.as_ptr().add(local * k),
                     k,
-                    out.as_mut_ptr().add(local),
+                    out.as_mut_ptr().cast::<f32>().add(local),
                 );
             }
             local += 8;
@@ -845,13 +893,13 @@ fn gemv_half_nk_4row_aarch64_serial(
                     a.as_ptr(),
                     w_bits.as_ptr().add(local * k),
                     k,
-                    out.as_mut_ptr().add(local),
+                    out.as_mut_ptr().cast::<f32>().add(local),
                 ),
                 HalfFormat::F16 if f16_hw => dot_4rows_f16_neon(
                     a.as_ptr(),
                     w_bits.as_ptr().add(local * k),
                     k,
-                    out.as_mut_ptr().add(local),
+                    out.as_mut_ptr().cast::<f32>().add(local),
                 ),
                 HalfFormat::F16 => {
                     for off in 0..4 {
@@ -860,7 +908,7 @@ fn gemv_half_nk_4row_aarch64_serial(
                         for (&av, &bits) in a.iter().zip(w_row) {
                             sum = half::f16::from_bits(bits).to_f32().mul_add(av, sum);
                         }
-                        out[local + off] = sum;
+                        out[local + off].write(sum);
                     }
                 }
             }
@@ -877,7 +925,7 @@ fn gemv_half_nk_4row_aarch64_serial(
             };
             sum = wv.mul_add(av, sum);
         }
-        *slot = sum;
+        slot.write(sum);
     }
 }
 
@@ -998,5 +1046,112 @@ mod tests {
                 .map(|n| (n.domain(), &n.op_type))
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn half_weight_matmul_accepts_uninit_output_and_padded_outer_x_stride() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
+        use std::mem::MaybeUninit;
+
+        let (rows, width, depth) = (2usize, 5usize, 8usize);
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            let mut node = Node::new(NodeId(0), HALF_OP, vec![], vec![]);
+            node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
+            node.version = Some(1);
+            node.attributes.insert(
+                "shape".into(),
+                Attribute::Ints(vec![width as i64, depth as i64]),
+            );
+            node.attributes
+                .insert("weight_dtype".into(), Attribute::Int(dtype as i64));
+            let kernel = HalfFactory.create(&node, &[]).unwrap();
+
+            let w_f32: Vec<f32> = (0..width * depth)
+                .map(|i| ((i * 7 % 19) as f32 - 9.0) * 0.125)
+                .collect();
+            let w_bits: Vec<u16> = w_f32
+                .iter()
+                .map(|&v| match dtype {
+                    DataType::Float16 => half::f16::from_f32_const(v).to_bits(),
+                    DataType::BFloat16 => half::bf16::from_f32_const(v).to_bits(),
+                    _ => unreachable!(),
+                })
+                .collect();
+            let w_shape = [width, depth];
+            let w_strides = [depth as i64, 1];
+            let w_view = TensorView::new(
+                DevicePtr(w_bits.as_ptr().cast()),
+                dtype,
+                &w_shape,
+                &w_strides,
+                DeviceId::cpu(),
+            );
+
+            // 1. Contiguous X into genuinely uninitialized `MaybeUninit<f32>` output.
+            let x_vals: Vec<f32> = (0..rows * depth).map(|i| (i as f32 - 7.0) * 0.25).collect();
+            let x_shape = [rows, depth];
+            let x_strides = [depth as i64, 1];
+            let x_view = TensorView::new(
+                DevicePtr(x_vals.as_ptr().cast()),
+                DataType::Float32,
+                &x_shape,
+                &x_strides,
+                DeviceId::cpu(),
+            );
+            let mut y_uninit = vec![MaybeUninit::<f32>::uninit(); rows * width];
+            let y_shape = [rows, width];
+            let y_strides = [width as i64, 1];
+            let y_mut = TensorMut::new(
+                DevicePtrMut(y_uninit.as_mut_ptr().cast()),
+                DataType::Float32,
+                &y_shape,
+                &y_strides,
+                DeviceId::cpu(),
+            );
+            kernel
+                .execute_prepared(&[x_view, w_view], &mut [y_mut])
+                .unwrap();
+            let got_contig: Vec<f32> = y_uninit
+                .into_iter()
+                .map(|s| unsafe { s.assume_init() })
+                .collect();
+
+            // 2. Padded outer-stride X (`[2, 8]` with strides `[12, 1]`): inner rows are
+            //    contiguous (`scratch_len() == 0`), but `X` is non-contiguous and must not
+            //    assume a flat `rows * depth` layout.
+            let mut x_padded = vec![999.0f32; rows * 12];
+            x_padded[..depth].copy_from_slice(&x_vals[..depth]);
+            x_padded[12..12 + depth].copy_from_slice(&x_vals[depth..]);
+            let x_pad_strides = [12i64, 1];
+            let x_pad_view = TensorView::new(
+                DevicePtr(x_padded.as_ptr().cast()),
+                DataType::Float32,
+                &x_shape,
+                &x_pad_strides,
+                DeviceId::cpu(),
+            );
+            let mut y_pad = vec![MaybeUninit::<f32>::uninit(); rows * width];
+            let y_pad_mut = TensorMut::new(
+                DevicePtrMut(y_pad.as_mut_ptr().cast()),
+                DataType::Float32,
+                &y_shape,
+                &y_strides,
+                DeviceId::cpu(),
+            );
+            kernel
+                .execute_prepared(&[x_pad_view, w_view], &mut [y_pad_mut])
+                .unwrap();
+            let got_padded: Vec<f32> = y_pad
+                .into_iter()
+                .map(|s| unsafe { s.assume_init() })
+                .collect();
+            for (i, (&a, &b)) in got_contig.iter().zip(&got_padded).enumerate() {
+                assert!(
+                    (a - b).abs() <= 1e-5,
+                    "{dtype:?} padded mismatch at {i}: {a} vs {b}"
+                );
+            }
+        }
     }
 }

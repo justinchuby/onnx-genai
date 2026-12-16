@@ -347,22 +347,31 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
     }
     let packed = fixture.wire.iter().filter(|t| t.1 == 2).count();
     if packed > 0 {
-        assert_eq!(
-            model
-                .graph
-                .nodes()
-                .iter()
-                .filter(|(_, node)| node.op_type == "DequantizePacked")
-                .count(),
-            packed,
-            "raw modeling declares canonical decoding of each original bank"
+        let gguf_packed_nodes = model
+            .graph
+            .nodes()
+            .iter()
+            .filter(|(_, node)| {
+                node.domain() == onnx_runtime_ir::gguf_functions::DOMAIN
+                    && matches!(
+                        node.op_type.as_str(),
+                        "MulMat" | "MulMatId" | "GetRows" | "Dequantize"
+                    )
+            })
+            .count();
+        assert!(
+            gguf_packed_nodes >= packed,
+            "packed banks are packaged into pkg.gguf ops backed by standard ONNX opset-29 model-local functions (got {gguf_packed_nodes}, expected >= {packed})"
         );
         assert_eq!(
             model
                 .graph
                 .nodes()
                 .iter()
-                .filter(|(_, node)| node.op_type == "GroupedMatMul")
+                .filter(|(_, node)| {
+                    node.domain() == onnx_runtime_ir::gguf_functions::DOMAIN
+                        && node.op_type == "MulMatId"
+                })
                 .count(),
             3 * fixture.head_dims.len()
         );
@@ -371,8 +380,9 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
                 .graph
                 .nodes()
                 .iter()
-                .any(|(_, node)| node.op_type == "PackedGroupedMatMul"),
-            "runtime fusion is not authored by the model"
+                .any(|(_, node)| node.op_type == "PackedGroupedMatMul"
+                    || node.domain().starts_with("pkg.nxrt")),
+            "EP-private runtime fusion is not authored by the model"
         );
     }
     let mut session = InferenceSession::builder()

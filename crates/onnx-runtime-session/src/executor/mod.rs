@@ -1165,6 +1165,7 @@ impl Executor {
         }
         self.workspaces.retire(ep.as_ref(), safe_to_release);
         self.shared_buffers.clear();
+        self.buffer_logical_lens.clear();
         if let Err(error) = cleanup_provider_call(
             ep.as_ref(),
             "settling deferred executor buffer releases",

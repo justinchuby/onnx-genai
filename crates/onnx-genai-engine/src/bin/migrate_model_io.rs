@@ -221,9 +221,7 @@ fn migrate(
         .insert(serde_yaml::Value::String("pipeline".to_string()), pipeline);
     document.as_mapping_mut().expect("metadata mapping").insert(
         serde_yaml::Value::String("schema_version".to_string()),
-        serde_yaml::Value::String(
-            onnx_genai_metadata::version::TOKEN_AUTHORITY_SCHEMA_VERSION.to_string(),
-        ),
+        serde_yaml::Value::String(onnx_genai_metadata::SCHEMA_VERSION.to_string()),
     );
     let mut package = document
         .get("package")

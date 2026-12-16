@@ -10,6 +10,7 @@ use onnx_runtime_ep_api::{
     WorkspaceRequirement, WorkspaceView,
 };
 use onnx_runtime_ir::{DataType, Dim, Node, Shape, broadcast_shapes};
+#[cfg(not(miri))]
 use rayon::prelude::*;
 
 use onnx_runtime_ir::qlinear_matmul::{ScaleSupport, ScaleType};
@@ -45,6 +46,7 @@ thread_local! {
 /// calling thread. A rayon fork costs on the order of microseconds; this is the
 /// point where the accumulation itself is comfortably past that, so the guard
 /// never trades measurable throughput for it.
+#[cfg(not(miri))]
 const PARALLEL_MIN_WORK: usize = 1 << 16;
 
 pub struct QLinearMatMulKernel {
@@ -406,24 +408,30 @@ impl QLinearMatMulKernel {
         let n = geometry.n;
 
         let out_dtype = outputs[0].dtype;
-        let sink: &mut [u8] = if publication.staged() {
+        let sink: &mut [MaybeUninit<u8>] = if publication.staged() {
             #[cfg(test)]
             STAGED_OUTPUT_CALLS.with(|calls| calls.set(calls.get() + 1));
             // SAFETY: the checked complete layout lends an exclusive Host
-            // stage of result_len bytes. Initialize before forming a slice;
-            // no source read can observe this separate workspace region.
+            // stage of result_len bytes; writing through `&mut [MaybeUninit<u8>]`
+            // avoids both a wasted zero-fill pass and uninitialized-slice UB.
             unsafe {
-                let pointer = stage.ptr().as_ptr::<u8>();
-                pointer.write_bytes(0, geometry.result_len);
-                std::slice::from_raw_parts_mut(pointer, geometry.result_len)
+                std::slice::from_raw_parts_mut(
+                    stage.ptr().as_ptr::<MaybeUninit<u8>>(),
+                    geometry.result_len,
+                )
             }
         } else {
             #[cfg(test)]
             DIRECT_OUTPUT_CALLS.with(|calls| calls.set(calls.get() + 1));
             // SAFETY: the plan proves matching byte geometry, a contiguous
             // Host output and disjointness from every validated input span.
+            // Writing through `&mut [MaybeUninit<u8>]` stays sound on
+            // uninitialized `HostAllocator` outputs.
             unsafe {
-                std::slice::from_raw_parts_mut(outputs[0].data_ptr_mut::<u8>(), geometry.result_len)
+                std::slice::from_raw_parts_mut(
+                    outputs[0].data_ptr_mut::<MaybeUninit<u8>>(),
+                    geometry.result_len,
+                )
             }
         };
         let mut batch_index = SmallVec::<[usize; 4]>::new();
@@ -479,7 +487,11 @@ impl QLinearMatMulKernel {
         }
         if publication.staged() {
             // Publish only after every batch has consumed all borrowed sources.
-            write_dense_bytes(&mut outputs[0], sink)?;
+            // SAFETY: every element of `sink` (`geometry.batch_count * geometry.tile_len == geometry.result_len`)
+            // was initialized by `requantize_typed_rows` in the loop above.
+            let sink_init =
+                unsafe { std::slice::from_raw_parts(sink.as_ptr().cast::<u8>(), sink.len()) };
+            write_dense_bytes(&mut outputs[0], sink_init)?;
         }
         Ok(())
     }
@@ -606,7 +618,7 @@ fn requantize_typed_rows(
     y_scale: f32,
     y_zero_point: i32,
     dtype: DataType,
-    destination: &mut [u8],
+    destination: &mut [MaybeUninit<u8>],
     scratch: &mut EpilogueScratch<'_>,
 ) -> Result<()> {
     let (buffer, round_to_scale_type) = match scratch {
@@ -649,11 +661,11 @@ fn requantize_typed_rows(
             let scale =
                 shared_scales.map_or_else(|| combine(a, b_scales[col]), |scales| scales[col]);
             let rounded = (f64::from(sum) * scale).round_ties_even();
-            *byte = if rounded.is_nan() {
+            byte.write(if rounded.is_nan() {
                 0
             } else {
                 saturate_quantized(rounded as i64, y_zero_point, dtype)
-            };
+            });
         }
     });
     Ok(())
@@ -686,7 +698,7 @@ static QLINEAR_ROW_REQUANT_TEST_HITS: std::sync::atomic::AtomicUsize =
 
 /// Directory-level proof counts one real vector dispatch per batch. The local
 /// witnesses below additionally prevent another thread/mode satisfying a test.
-#[cfg(all(test, target_arch = "aarch64"))]
+#[cfg(all(test, target_arch = "aarch64", not(miri)))]
 fn record_requantization_dispatch<const RESCALE: bool>(row: usize, prefix: usize) {
     if row == 0 && prefix > 0 {
         if RESCALE {
@@ -709,7 +721,7 @@ thread_local! {
 /// # Safety
 /// NEON must be available, the three slices must have equal lengths, and zero
 /// must lie in the output dtype's range. The caller validates those properties.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 #[target_feature(enable = "neon")]
 unsafe fn requantize_neon_prefix<const RESCALE: bool>(
     accumulators: &[i32],
@@ -718,7 +730,7 @@ unsafe fn requantize_neon_prefix<const RESCALE: bool>(
     y_scale: f32,
     zero: i32,
     signed: bool,
-    bytes: &mut [u8],
+    bytes: &mut [MaybeUninit<u8>],
 ) -> usize {
     use std::arch::aarch64::*;
     let (minimum, maximum) = if signed { (-128, 127) } else { (0, 255) };
@@ -756,13 +768,47 @@ unsafe fn requantize_neon_prefix<const RESCALE: bool>(
             } else {
                 vqmovun_s16(lanes)
             };
-            vst1_u8(bytes.as_mut_ptr().add(index), packed);
+            vst1_u8(bytes.as_mut_ptr().cast::<u8>().add(index), packed);
         }
         index += 8;
     }
     index
 }
 
+#[inline]
+fn requantize_portable_row_uninit(
+    accumulators: &[i32],
+    scales: &[f32],
+    zero: i32,
+    dtype: DataType,
+    bytes: &mut [MaybeUninit<u8>],
+) {
+    for ((&accumulated, &scale), byte) in accumulators.iter().zip(scales).zip(bytes) {
+        byte.write(requantize_byte(accumulated, scale, zero, dtype));
+    }
+}
+
+#[inline]
+fn requantize_per_row_portable_row_uninit(
+    accumulators: &[i32],
+    b_scales: &[f32],
+    a_scale: f32,
+    y_scale: f32,
+    zero: i32,
+    dtype: DataType,
+    bytes: &mut [MaybeUninit<u8>],
+) {
+    for ((&accumulated, &b_scale), byte) in accumulators.iter().zip(b_scales).zip(bytes) {
+        byte.write(requantize_byte(
+            accumulated,
+            a_scale * b_scale / y_scale,
+            zero,
+            dtype,
+        ));
+    }
+}
+
+#[cfg(test)]
 #[inline]
 fn requantize_portable_row(
     accumulators: &[i32],
@@ -771,11 +817,15 @@ fn requantize_portable_row(
     dtype: DataType,
     bytes: &mut [u8],
 ) {
-    for ((&accumulated, &scale), byte) in accumulators.iter().zip(scales).zip(bytes) {
-        *byte = requantize_byte(accumulated, scale, zero, dtype);
-    }
+    // SAFETY: `MaybeUninit<u8>` is `repr(transparent)` over `u8` and every slot is written.
+    let len = bytes.len();
+    let uninit = unsafe {
+        std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast::<MaybeUninit<u8>>(), len)
+    };
+    requantize_portable_row_uninit(accumulators, scales, zero, dtype, uninit);
 }
 
+#[cfg(all(test, any(not(target_arch = "aarch64"), unix)))]
 #[inline]
 fn requantize_per_row_portable_row(
     accumulators: &[i32],
@@ -786,9 +836,20 @@ fn requantize_per_row_portable_row(
     dtype: DataType,
     bytes: &mut [u8],
 ) {
-    for ((&accumulated, &b_scale), byte) in accumulators.iter().zip(b_scales).zip(bytes) {
-        *byte = requantize_byte(accumulated, a_scale * b_scale / y_scale, zero, dtype);
-    }
+    // SAFETY: `MaybeUninit<u8>` is `repr(transparent)` over `u8` and every slot is written.
+    let len = bytes.len();
+    let uninit = unsafe {
+        std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast::<MaybeUninit<u8>>(), len)
+    };
+    requantize_per_row_portable_row_uninit(
+        accumulators,
+        b_scales,
+        a_scale,
+        y_scale,
+        zero,
+        dtype,
+        uninit,
+    );
 }
 
 #[cfg(all(test, target_arch = "aarch64"))]
@@ -800,7 +861,12 @@ fn requantize_neon_row(
     dtype: DataType,
     bytes: &mut [u8],
 ) {
-    let _ = requantize_neon_row_impl::<false>(accumulators, scales, 1.0, 1.0, zero, dtype, bytes);
+    // SAFETY: `MaybeUninit<u8>` is `repr(transparent)` over `u8` and every slot is written.
+    let len = bytes.len();
+    let uninit = unsafe {
+        std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast::<MaybeUninit<u8>>(), len)
+    };
+    let _ = requantize_neon_row_impl::<false>(accumulators, scales, 1.0, 1.0, zero, dtype, uninit);
 }
 
 #[cfg(all(test, target_arch = "aarch64"))]
@@ -814,6 +880,11 @@ fn requantize_per_row_neon_row(
     dtype: DataType,
     bytes: &mut [u8],
 ) {
+    // SAFETY: `MaybeUninit<u8>` is `repr(transparent)` over `u8` and every slot is written.
+    let len = bytes.len();
+    let uninit = unsafe {
+        std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast::<MaybeUninit<u8>>(), len)
+    };
     let _ = requantize_neon_row_impl::<true>(
         accumulators,
         b_scales,
@@ -821,7 +892,7 @@ fn requantize_per_row_neon_row(
         y_scale,
         zero,
         dtype,
-        bytes,
+        uninit,
     );
 }
 
@@ -833,9 +904,11 @@ fn requantize_neon_row_impl<const RESCALE: bool>(
     y_scale: f32,
     zero: i32,
     dtype: DataType,
-    bytes: &mut [u8],
+    bytes: &mut [MaybeUninit<u8>],
 ) -> usize {
+    #[allow(unused_mut)]
     let mut start = 0;
+    #[cfg(not(miri))]
     if scales.len() == accumulators.len() && bytes.len() == accumulators.len() {
         let valid_zero = match dtype {
             DataType::Int8 => (-128..=127).contains(&zero),
@@ -868,7 +941,7 @@ fn requantize_neon_row_impl<const RESCALE: bool>(
         }
     }
     if RESCALE {
-        requantize_per_row_portable_row(
+        requantize_per_row_portable_row_uninit(
             &accumulators[start..],
             &scales[start..],
             a_scale,
@@ -878,7 +951,7 @@ fn requantize_neon_row_impl<const RESCALE: bool>(
             &mut bytes[start..],
         );
     } else {
-        requantize_portable_row(
+        requantize_portable_row_uninit(
             &accumulators[start..],
             &scales[start..],
             zero,
@@ -913,7 +986,7 @@ fn requantize_rows(
     y_scale: f32,
     y_zero_point: i32,
     dtype: DataType,
-    destination: &mut [u8],
+    destination: &mut [MaybeUninit<u8>],
     buffer: &mut [MaybeUninit<f32>],
 ) -> Result<()> {
     // Both supported dtypes are one byte wide, so the output length is known.
@@ -949,7 +1022,7 @@ fn requantize_rows(
         Some(scales) => {
             // Classify once per batch. Sub-vector rows keep the original
             // portable loop without entering a vector dispatcher per row.
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(all(target_arch = "aarch64", not(miri)))]
             if n >= 8 {
                 apply_requantization_rows(products, destination, n, |row, acc, out| {
                     let prefix = requantize_neon_row_impl::<false>(
@@ -969,11 +1042,11 @@ fn requantize_rows(
                 return Ok(());
             }
             apply_requantization_rows(products, destination, n, |_, acc, out| {
-                requantize_portable_row(acc, scales, y_zero_point, dtype, out);
+                requantize_portable_row_uninit(acc, scales, y_zero_point, dtype, out);
             });
         }
         None => {
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(all(target_arch = "aarch64", not(miri)))]
             if n >= 8 {
                 apply_requantization_rows(products, destination, n, |row, acc, out| {
                     let prefix = requantize_neon_row_impl::<true>(
@@ -993,7 +1066,7 @@ fn requantize_rows(
                 return Ok(());
             }
             apply_requantization_rows(products, destination, n, |row, acc, out| {
-                requantize_per_row_portable_row(
+                requantize_per_row_portable_row_uninit(
                     acc,
                     b_scales,
                     a_quant.at(row).0,
@@ -1011,24 +1084,25 @@ fn requantize_rows(
 #[inline]
 fn apply_requantization_rows(
     products: &[i32],
-    destination: &mut [u8],
+    destination: &mut [MaybeUninit<u8>],
     n: usize,
-    row: impl Fn(usize, &[i32], &mut [u8]) + Sync,
+    row: impl Fn(usize, &[i32], &mut [MaybeUninit<u8>]) + Sync,
 ) {
+    #[cfg(not(miri))]
     if products.len() >= PARALLEL_MIN_WORK {
         destination
             .par_chunks_mut(n)
             .zip(products.par_chunks_exact(n))
             .enumerate()
             .for_each(|(index, (bytes, accumulators))| row(index, accumulators, bytes));
-    } else {
-        for (index, (bytes, accumulators)) in destination
-            .chunks_mut(n)
-            .zip(products.chunks_exact(n))
-            .enumerate()
-        {
-            row(index, accumulators, bytes);
-        }
+        return;
+    }
+    for (index, (bytes, accumulators)) in destination
+        .chunks_mut(n)
+        .zip(products.chunks_exact(n))
+        .enumerate()
+    {
+        row(index, accumulators, bytes);
     }
 }
 
@@ -1301,7 +1375,13 @@ mod tests {
                             requantization_oracle(acc, scale, zero, dtype)
                         })
                         .collect();
-                    let mut actual = vec![0; products.len()];
+                    let mut actual = vec![0u8; products.len()];
+                    let actual_uninit = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            actual.as_mut_ptr().cast::<MaybeUninit<u8>>(),
+                            actual.len(),
+                        )
+                    };
                     pool.install(|| {
                         requantize_rows(
                             &products,
@@ -1311,7 +1391,7 @@ mod tests {
                             0.0625,
                             zero,
                             dtype,
-                            &mut actual,
+                            actual_uninit,
                             &mut vec![MaybeUninit::uninit(); n],
                         )
                     })
@@ -1325,7 +1405,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
     #[test]
     fn shared_requantization_reaches_neon_for_native_rows() {
         use std::sync::atomic::Ordering;
@@ -1340,7 +1420,13 @@ mod tests {
             axis_len: 1,
             per_axis: false,
         };
-        let mut actual = [0; 17];
+        let mut actual = [0u8; 17];
+        let actual_uninit = unsafe {
+            std::slice::from_raw_parts_mut(
+                actual.as_mut_ptr().cast::<MaybeUninit<u8>>(),
+                actual.len(),
+            )
+        };
         requantize_rows(
             &[3; 17],
             &(a_quant).batch(0),
@@ -1349,7 +1435,7 @@ mod tests {
             1.0,
             0,
             DataType::Uint8,
-            &mut actual,
+            actual_uninit,
             &mut [MaybeUninit::uninit(); 17],
         )
         .unwrap();
@@ -1358,7 +1444,7 @@ mod tests {
         assert!(QLINEAR_REQUANT_NEON_TEST_HITS.load(Ordering::Relaxed) > dispatch_before);
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
     #[test]
     fn per_row_requantization_reaches_neon_with_exact_tail_outputs() {
         use std::sync::atomic::Ordering;
@@ -1373,7 +1459,13 @@ mod tests {
             axis_len: 3,
             per_axis: true,
         };
-        let mut backing = [0xa5; 53];
+        let mut backing = [0xa5u8; 53];
+        let backing_uninit = unsafe {
+            std::slice::from_raw_parts_mut(
+                backing[1..52].as_mut_ptr().cast::<MaybeUninit<u8>>(),
+                51,
+            )
+        };
         requantize_rows(
             &[3; 51],
             &(a_quant).batch(0),
@@ -1382,7 +1474,7 @@ mod tests {
             1.,
             127,
             DataType::Uint8,
-            &mut backing[1..52],
+            backing_uninit,
             &mut [MaybeUninit::uninit(); 17],
         )
         .unwrap();
@@ -3045,6 +3137,132 @@ mod tests {
                 first, under_pool,
                 "a {threads}-thread pool produced a different result"
             );
+        }
+    }
+
+    #[test]
+    fn qlinear_matmul_accepts_uninitialized_direct_and_strided_output_buffers() {
+        use onnx_runtime_ep_api::DevicePtr;
+        use std::mem::MaybeUninit;
+
+        let a_vals = [10u8, 14, 7, 20, 3, 11];
+        let b_vals = [3u8, 9, 5, 1];
+        let a_scale = [0.5f32];
+        let a_zero = [8u8];
+        let b_scale = [0.25f32, 0.5];
+        let b_zero = [2u8, 4];
+        let y_scale = [0.125f32];
+        let y_zero = [100u8];
+
+        let a_shape = [3usize, 2];
+        let a_strides = [2i64, 1];
+        let b_shape = [2usize, 2];
+        let b_strides = [2i64, 1];
+        let s_shape: [usize; 0] = [];
+        let s_strides: [i64; 0] = [];
+        let c_shape = [2usize];
+        let c_strides = [1i64];
+
+        let inputs = [
+            TensorView::new(
+                DevicePtr(a_vals.as_ptr().cast()),
+                DataType::Uint8,
+                &a_shape,
+                &a_strides,
+                DeviceId::cpu(),
+            ),
+            TensorView::new(
+                DevicePtr(a_scale.as_ptr().cast()),
+                DataType::Float32,
+                &s_shape,
+                &s_strides,
+                DeviceId::cpu(),
+            ),
+            TensorView::new(
+                DevicePtr(a_zero.as_ptr().cast()),
+                DataType::Uint8,
+                &s_shape,
+                &s_strides,
+                DeviceId::cpu(),
+            ),
+            TensorView::new(
+                DevicePtr(b_vals.as_ptr().cast()),
+                DataType::Uint8,
+                &b_shape,
+                &b_strides,
+                DeviceId::cpu(),
+            ),
+            TensorView::new(
+                DevicePtr(b_scale.as_ptr().cast()),
+                DataType::Float32,
+                &c_shape,
+                &c_strides,
+                DeviceId::cpu(),
+            ),
+            TensorView::new(
+                DevicePtr(b_zero.as_ptr().cast()),
+                DataType::Uint8,
+                &c_shape,
+                &c_strides,
+                DeviceId::cpu(),
+            ),
+            TensorView::new(
+                DevicePtr(y_scale.as_ptr().cast()),
+                DataType::Float32,
+                &s_shape,
+                &s_strides,
+                DeviceId::cpu(),
+            ),
+            TensorView::new(
+                DevicePtr(y_zero.as_ptr().cast()),
+                DataType::Uint8,
+                &s_shape,
+                &s_strides,
+                DeviceId::cpu(),
+            ),
+        ];
+
+        // 1. Direct contiguous write into genuinely uninitialized `MaybeUninit<u8>`.
+        let mut direct_uninit = vec![MaybeUninit::<u8>::uninit(); 6];
+        let out_shape = [3usize, 2];
+        let out_strides = [2i64, 1];
+        let out_direct = TensorMut::new(
+            DevicePtrMut(direct_uninit.as_mut_ptr().cast()),
+            DataType::Uint8,
+            &out_shape,
+            &out_strides,
+            DeviceId::cpu(),
+        );
+        QLinearMatMulKernel::default()
+            .execute_prepared(&inputs, &mut [out_direct])
+            .unwrap();
+        let got_direct: Vec<u8> = direct_uninit
+            .into_iter()
+            .map(|b| unsafe { b.assume_init() })
+            .collect();
+
+        // 2. Staged strided write into genuinely uninitialized `MaybeUninit<u8>`.
+        let mut strided_uninit = vec![MaybeUninit::<u8>::uninit(); 6];
+        let col_strides = [1i64, 3];
+        let out_strided = TensorMut::new(
+            DevicePtrMut(strided_uninit.as_mut_ptr().cast()),
+            DataType::Uint8,
+            &out_shape,
+            &col_strides,
+            DeviceId::cpu(),
+        );
+        QLinearMatMulKernel::default()
+            .execute_prepared(&inputs, &mut [out_strided])
+            .unwrap();
+        let got_strided: Vec<u8> = strided_uninit
+            .into_iter()
+            .map(|b| unsafe { b.assume_init() })
+            .collect();
+
+        for row in 0..3 {
+            for col in 0..2 {
+                assert_eq!(got_strided[row + col * 3], got_direct[row * 2 + col]);
+            }
         }
     }
 }

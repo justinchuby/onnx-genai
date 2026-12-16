@@ -4603,7 +4603,12 @@ fn cuda_decline_warns_and_falls_back_to_cpu_unless_strict() {
     )
     .err()
     .expect("strict CUDA must reject CPU fallback");
-    assert!(strict.to_string().contains("ONNX_GENAI_REQUIRE_CUDA=1"));
+    assert!(
+        strict
+            .to_string()
+            .contains("SessionRuntimePolicy::require_cuda"),
+        "{strict}"
+    );
 }
 
 #[cfg(feature = "gpu-tests")]

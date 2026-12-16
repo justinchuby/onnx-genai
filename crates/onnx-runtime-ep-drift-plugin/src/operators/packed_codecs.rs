@@ -78,6 +78,16 @@ pub(super) fn dequantize_admit(node: &Node, shapes: &[Shape], dtypes: &[DataType
             .is_some_and(|metadata| dequantize_geometry(&metadata, metadata.elements()).is_some())
 }
 
+pub(super) fn dequantize_retains(node: &Node, dtypes: &[DataType]) -> bool {
+    let [dtype] = dtypes else {
+        return false;
+    };
+    Metadata::from_node(node).is_ok_and(|metadata| {
+        metadata.validate_input_dtype(*dtype).is_ok()
+            && dequantize_geometry(&metadata, metadata.elements()).is_some()
+    })
+}
+
 pub(super) fn prepare_dequantize(node: &Node, backend: Arc<Backend>) -> Result<Box<dyn Kernel>> {
     let metadata = Metadata::from_node(node).map_err(EpError::KernelFailed)?;
     let geometry = dequantize_geometry(&metadata, metadata.elements()).ok_or_else(|| {
@@ -226,6 +236,17 @@ pub(super) fn dequantize_gather_admit(node: &Node, shapes: &[Shape], dtypes: &[D
             && packed_gather::row_geometry(&metadata).is_ok_and(|(_, elements)| {
                 dequantize_geometry(&metadata, elements).is_some()
             })
+    })
+}
+
+pub(super) fn dequantize_gather_retains(node: &Node, dtypes: &[DataType]) -> bool {
+    let [dtype, DataType::Int32 | DataType::Int64] = dtypes else {
+        return false;
+    };
+    Metadata::from_node(node).is_ok_and(|metadata| {
+        metadata.validate_input_dtype(*dtype).is_ok()
+            && packed_gather::row_geometry(&metadata)
+                .is_ok_and(|(_, elements)| dequantize_geometry(&metadata, elements).is_some())
     })
 }
 

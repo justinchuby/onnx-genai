@@ -5749,6 +5749,7 @@ fn component_invocation(workflow: &WorkflowSpec, component: &str) -> Option<Comp
                     component: name,
                     inputs,
                     outputs,
+                    ..
                 } if name == component => {
                     if found.is_none() {
                         *found = Some((inputs.clone(), outputs.clone()));

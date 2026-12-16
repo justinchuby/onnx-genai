@@ -37,7 +37,7 @@ fn fixture() -> InferenceMetadata {
         "../../../examples/inference_metadata/catalogue/17-causal-convolution-recurrent.yaml"
     ))
     .expect("causal-convolution catalogue fixture parses");
-    metadata.schema_version = Some("v1.4".to_string());
+    metadata.schema_version = Some("v1".to_string());
     let workflow = &mut metadata
         .pipeline
         .as_mut()
@@ -214,6 +214,7 @@ fn fixture() -> InferenceMetadata {
                 component,
                 inputs,
                 outputs,
+                ..
             } if component == "model" => Some((inputs, outputs)),
             _ => None,
         })
@@ -327,21 +328,6 @@ fn padded_sequence_valid_lengths_follow_the_outer_request_axis() {
 }
 
 #[test]
-fn token_context_requires_new_reader_and_runtime_admission() {
-    let mut old = fixture();
-    old.schema_version = Some("v1.3".to_string());
-    let errors = validate_metadata(&old).expect_err("a v1.3 reader contract cannot carry S12");
-    assert!(
-        errors.iter().any(|error| {
-            error.contains("onnx-genai.token-context")
-                && error.contains("schema version v1.4")
-                && error.contains("silently ignoring")
-        }),
-        "{errors:#?}"
-    );
-}
-
-#[test]
 fn token_context_invoke_rejects_shape_compatible_transformed_position_id_provenance() {
     let mut metadata = fixture();
     let workflow = &mut metadata.pipeline.as_mut().expect("pipeline").workflow;
@@ -377,6 +363,7 @@ fn token_context_invoke_rejects_shape_compatible_transformed_position_id_provena
                 "position_ids".to_string(),
                 "derived.position_ids".to_string(),
             )]),
+            state_groups: Default::default(),
         },
     );
     let model_invoke = workflow
@@ -474,6 +461,7 @@ fn token_context_invoke_rejects_ambiguous_branch_provenance() {
                             "value".to_string(),
                             "branch.token_ids".to_string(),
                         )]),
+                        state_groups: Default::default(),
                     },
                 ),
                 (
@@ -488,6 +476,7 @@ fn token_context_invoke_rejects_ambiguous_branch_provenance() {
                             "value".to_string(),
                             "branch.position_ids".to_string(),
                         )]),
+                        state_groups: Default::default(),
                     },
                 ),
             ]),

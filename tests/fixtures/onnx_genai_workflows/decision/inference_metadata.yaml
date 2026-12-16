@@ -1,4 +1,4 @@
-schema_version: v1.10
+schema_version: v1
 package:
   tokenizer:
     algorithm: word_level

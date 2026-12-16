@@ -1,15 +1,37 @@
-//! Validated borrowed/snapshotted Host f32 rows, independent of an operator.
-use crate::{dtype::to_dense_into, strided::validate_host_storage};
+//! Validated borrowed/snapshotted Host f32 rows (widening f16/bf16 on demand),
+//! independent of an operator.
+use crate::{dtype::to_dense_f32_widen_into, strided::validate_host_storage};
 use onnx_runtime_ep_api::{DevicePtr, EpError, Result, TensorView};
+use onnx_runtime_ir::DataType;
 fn fail(op: &str, detail: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("{op}: {detail}"))
 }
-/// Validated fixed-width rows over rank-two or rank-three input. Borrowing
-/// depends on row contiguity, not contiguity of the complete tensor.
+/// Validate host storage for a float compute tensor (`Float32`, `Float16`, or `BFloat16`).
+pub(super) fn validate_float_host_storage(
+    op: &'static str,
+    name: &'static str,
+    view: &TensorView<'_>,
+) -> Result<()> {
+    match view.dtype {
+        DataType::Float32 => validate_host_storage::<f32>(op, name, view).map(|_| ()),
+        DataType::Float16 => validate_host_storage::<half::f16>(op, name, view).map(|_| ()),
+        DataType::BFloat16 => validate_host_storage::<half::bf16>(op, name, view).map(|_| ()),
+        other => Err(fail(
+            op,
+            format!(
+                "{name} has unsupported dtype {other:?}; bind FLOAT, FLOAT16, or BFLOAT16 storage"
+            ),
+        )),
+    }
+}
+/// Validated fixed-width rows over rank >= 1 input. Borrowing depends on
+/// `Float32` row contiguity, not contiguity of the complete tensor; `Float16`
+/// and `BFloat16` rows widen into caller scratch via `to_dense_into`.
 pub(super) struct Rows<'a> {
     op: &'static str,
     view: &'a TensorView<'a>,
-    origin: *const f32,
+    origin: *const u8,
+    elem_bytes: usize,
     outer: [isize; 2],
     leading_last: usize,
     count: usize,
@@ -24,12 +46,12 @@ impl<'a> Rows<'a> {
         name: &'static str,
         view: &'a TensorView<'a>,
     ) -> Result<Self> {
-        validate_host_storage::<f32>(op, name, view)?;
-        if !(2..=3).contains(&view.shape.len()) || view.shape.contains(&0) {
+        validate_float_host_storage(op, name, view)?;
+        if view.shape.is_empty() || view.shape.contains(&0) {
             return Err(fail(
                 op,
                 format!(
-                    "{name} shape {:?} must have positive rank-two/three row geometry; bind valid activation/router rows",
+                    "{name} shape {:?} must have positive row geometry; bind valid activation/router rows",
                     view.shape
                 ),
             ));
@@ -44,17 +66,33 @@ impl<'a> Rows<'a> {
                 view.strides[axis] as isize
             }
         };
-        let (outer, leading_last) = if rank == 2 {
-            ([step(0), 0], 1)
-        } else {
-            ([step(0), step(1)], view.shape[1])
+        let (outer, leading_last) = match rank {
+            1 => ([0, 0], 1),
+            2 => ([step(0), 0], 1),
+            3 => ([step(0), step(1)], view.shape[1]),
+            _ => {
+                if !view.is_contiguous() {
+                    return Err(fail(
+                        op,
+                        format!(
+                            "{name} shape {:?} with rank {rank} must be contiguous; make leading axes contiguous",
+                            view.shape
+                        ),
+                    ));
+                }
+                ([width as isize, 0], 1)
+            }
         };
-        let origin = view.data_ptr::<f32>();
-        let borrowed = origin.is_aligned() && (width == 1 || view.strides[rank - 1] == 1);
+        let elem_bytes = view.dtype.byte_size();
+        let origin = view.data_ptr::<u8>();
+        let borrowed = view.dtype == DataType::Float32
+            && origin.cast::<f32>().is_aligned()
+            && (width == 1 || view.strides[rank - 1] == 1);
         Ok(Self {
             op,
             view,
             origin,
+            elem_bytes,
             outer,
             leading_last,
             count,
@@ -73,22 +111,22 @@ impl<'a> Rows<'a> {
             return Err(fail(
                 self.op,
                 format!(
-                    "{} row {row} cannot be borrowed within {} rows; use the prepared row snapshot for strided or unaligned inputs",
+                    "{} row {row} cannot be borrowed within {} rows; use the prepared row snapshot for strided, half-precision, or unaligned inputs",
                     self.name, self.count
                 ),
             ));
         }
-        let origin = self.row_origin(row);
-        // SAFETY: validated Host span, row bounds, contiguous last axis and
-        // aligned origin prove this immutable row for the input's lifetime.
+        let origin = self.row_origin(row).cast::<f32>();
+        // SAFETY: validated Host span, Float32 dtype, row bounds, contiguous
+        // last axis and aligned origin prove this immutable row for the input's lifetime.
         Ok(unsafe { std::slice::from_raw_parts(origin, self.shape[0]) })
     }
-    fn row_origin(&self, row: usize) -> *const f32 {
-        let offset = (row / self.leading_last) as isize * self.outer[0]
+    fn row_origin(&self, row: usize) -> *const u8 {
+        let elem_offset = (row / self.leading_last) as isize * self.outer[0]
             + (row % self.leading_last) as isize * self.outer[1];
         // SAFETY: callers check row bounds; Host span validation bounds all
         // row offsets, and the tensor owner supplies live backing.
-        unsafe { self.origin.offset(offset) }
+        unsafe { self.origin.offset(elem_offset * self.elem_bytes as isize) }
     }
     pub(super) fn get<'r>(&'r self, row: usize, scratch: &'r mut [f32]) -> Result<&'r [f32]> {
         if row >= self.count || scratch.len() != self.scratch_len() {
@@ -113,7 +151,7 @@ impl<'a> Rows<'a> {
                 &self.stride,
                 self.view.device,
             );
-            to_dense_into(self.op, &view, scratch)?;
+            to_dense_f32_widen_into(self.op, &view, scratch)?;
             Ok(scratch)
         }
     }

@@ -408,6 +408,59 @@ impl ResultPlan {
         })
     }
 }
+/// Output destination handed to `BoundResult::with_output` and `MatMulNBits`.
+///
+/// Defers zero-initializing a `DirectUninit` buffer until the caller has
+/// finished all fallible operand preparation, memory admission, and validation,
+/// so errors never mutate caller output buffers while uninitialized
+/// `HostAllocator` outputs stay sound.
+pub(crate) enum OutputSlot<'a> {
+    DirectUninit(&'a mut [std::mem::MaybeUninit<f32>]),
+    Initialized(&'a mut [f32]),
+}
+
+impl<'a> OutputSlot<'a> {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::DirectUninit(slice) => slice.len(),
+            Self::Initialized(slice) => slice.len(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Transitions `DirectUninit` -> `Initialized` (zeroing once) and returns
+    /// `&mut [f32]`. Subsequent calls return the live slice without re-zeroing.
+    #[inline]
+    pub(crate) fn initialized(&mut self) -> &mut [f32] {
+        if matches!(self, Self::DirectUninit(_)) {
+            let Self::DirectUninit(uninit) = std::mem::replace(self, Self::Initialized(&mut []))
+            else {
+                unreachable!()
+            };
+            let len = uninit.len();
+            let ptr = uninit.as_mut_ptr().cast::<f32>();
+            // SAFETY: `uninit` holds `len` aligned writable `f32` slots;
+            // all-zero bytes represent valid `0.0f32`.
+            let slice = unsafe {
+                if len != 0 {
+                    std::ptr::write_bytes(ptr, 0, len);
+                }
+                std::slice::from_raw_parts_mut(ptr, len)
+            };
+            *self = Self::Initialized(slice);
+        }
+        match self {
+            Self::Initialized(slice) => slice,
+            Self::DirectUninit(_) => unreachable!(),
+        }
+    }
+}
+
 impl BoundResult<'_, '_> {
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
@@ -420,12 +473,13 @@ impl BoundResult<'_, '_> {
         &mut self,
         op: &str,
         output: &mut TensorMut,
-        compute: impl FnOnce(&mut [f32], &mut BoundOperation<'_, '_>) -> Result<T>,
+        compute: impl FnOnce(&mut OutputSlot<'_>, &mut BoundOperation<'_, '_>) -> Result<T>,
     ) -> Result<T> {
         if let Some(result) = &mut self.result {
             let values = result.zeroed_prefix(self.len)?;
-            let value = compute(values, &mut self.phase)?;
-            crate::dtype::write_dense_f32_narrow(op, output, values)?;
+            let mut slot = OutputSlot::Initialized(values);
+            let value = compute(&mut slot, &mut self.phase)?;
+            crate::dtype::write_dense_f32_narrow(op, output, slot.initialized())?;
             Ok(value)
         } else {
             crate::dtype::validate_host_output(op, output)?;
@@ -437,13 +491,23 @@ impl BoundResult<'_, '_> {
                 )));
             }
             if self.len == 0 {
-                return compute(&mut [], &mut self.phase);
+                let mut slot = OutputSlot::Initialized(&mut []);
+                return compute(&mut slot, &mut self.phase);
+            }
+            let ptr = output.data_ptr_mut::<std::mem::MaybeUninit<f32>>();
+            if ptr.is_null() || !ptr.is_aligned() {
+                return Err(EpError::KernelFailed(format!(
+                    "{op}: direct Host f32 output pointer must be non-null and {}-byte aligned",
+                    std::mem::align_of::<f32>()
+                )));
             }
             // SAFETY: caller's live eligibility proof gives aligned contiguous
             // addressable f32 storage, with no source overlap; count is checked.
-            let values =
-                unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<f32>(), self.len) };
-            compute(values, &mut self.phase)
+            // Defer zero-initialization via `OutputSlot::DirectUninit` so any
+            // error during operand preparation leaves caller outputs untouched.
+            let uninit = unsafe { std::slice::from_raw_parts_mut(ptr, self.len) };
+            let mut slot = OutputSlot::DirectUninit(uninit);
+            compute(&mut slot, &mut self.phase)
         }
     }
 }
@@ -547,5 +611,39 @@ mod tests {
         }
         .unwrap();
         assert_eq!(bound.bytes(), bytes);
+    }
+
+    #[test]
+    fn bound_result_direct_output_accepts_uninitialized_buffer() {
+        use std::mem::MaybeUninit;
+
+        let geom = matmul_geometry_from_shapes(&[2, 3], &[3, 2]).unwrap();
+        let phase = OperationPlan::f32(&geom, crate::backend::CpuBackend::Generic).unwrap();
+        let plan = ResultPlan::new(phase, ResultStorage::Direct(4)).unwrap();
+        let mut bound = unsafe { plan.bind(None) }.unwrap();
+
+        let mut uninit = vec![MaybeUninit::<f32>::uninit(); 4];
+        let shape = [2usize, 2];
+        let strides = [2i64, 1];
+        let mut out = TensorMut::new(
+            DevicePtrMut(uninit.as_mut_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            onnx_runtime_ir::DeviceId::cpu(),
+        );
+        unsafe {
+            bound
+                .with_output("MatMul", &mut out, |slot, _| {
+                    slot.initialized().copy_from_slice(&[1.0, 2.0, 3.0, 4.0]);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let got: Vec<f32> = uninit
+            .into_iter()
+            .map(|s| unsafe { s.assume_init() })
+            .collect();
+        assert_eq!(got, vec![1.0, 2.0, 3.0, 4.0]);
     }
 }

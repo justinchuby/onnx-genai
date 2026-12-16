@@ -1984,8 +1984,8 @@ attribute { name: "else_branch" type: GRAPH g { name: "live_audio" node { input:
             std::fs::read_to_string(root.join("inference_metadata.yaml"))?
                 .replace("vocab_size: 32", "vocab_size: 41")
                 .replace(
-                    "schema_version: v1.13",
-                    "schema_version: v1.13\nmodel: { vocab_size: 41 }",
+                    "schema_version: v1",
+                    "schema_version: v1\nmodel: { vocab_size: 41 }",
                 ),
         )?;
         let graph = std::fs::read_to_string(root.join("model.onnx.textproto"))?

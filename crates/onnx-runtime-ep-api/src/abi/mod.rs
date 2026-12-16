@@ -828,6 +828,30 @@ impl PluginExecutionPlan {
         device_label: impl Into<String>,
         host_provider: Arc<dyn ExecutionProvider>,
     ) -> Result<(Vec<SubgraphClaim>, Self)> {
+        unsafe {
+            Self::compile_plan_with_explicit_device_extents_with_requirement(
+                graph,
+                initializer_resolver,
+                library,
+                registration_name,
+                device_label,
+                host_provider,
+                PluginClaimRequirement::AtLeastOneNode,
+            )
+        }
+    }
+
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn compile_plan_with_explicit_device_extents_with_requirement(
+        graph: &Graph,
+        initializer_resolver: Option<&dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
+        library: &PluginLibrary,
+        registration_name: Option<&CStr>,
+        device_label: impl Into<String>,
+        host_provider: Arc<dyn ExecutionProvider>,
+        requirement: PluginClaimRequirement,
+    ) -> Result<(Vec<SubgraphClaim>, Self)> {
         Self::compile_checked(
             graph,
             initializer_resolver,
@@ -835,7 +859,7 @@ impl PluginExecutionPlan {
             registration_name,
             device_label.into(),
             host_provider,
-            PluginClaimRequirement::AtLeastOneNode,
+            requirement,
             true,
         )
     }

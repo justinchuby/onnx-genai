@@ -720,16 +720,6 @@ pub(crate) mod f16c {
             }
         }
     }
-
-    /// # Safety
-    /// The running CPU must support `f16c` + `avx2` (see [`available`]);
-    /// `src.len() == dst.len()`.
-    #[target_feature(enable = "f16c,avx2")]
-    pub unsafe fn narrow(src: &[f32], dst: &mut [u16]) {
-        debug_assert_eq!(src.len(), dst.len());
-        // SAFETY: `dst` is a valid aligned slice of `src.len()` writable `u16`s disjoint from `src`.
-        unsafe { narrow_ptr(src, dst.as_mut_ptr()) };
-    }
 }
 
 /// AVX2 bulk `bf16` ⇄ `f32` conversion.
@@ -895,16 +885,6 @@ pub(crate) mod bf16x {
                 i += 1;
             }
         }
-    }
-
-    /// # Safety
-    /// The running CPU must support `avx2` (see [`available`]);
-    /// `src.len() == dst.len()`.
-    #[target_feature(enable = "avx2")]
-    pub unsafe fn narrow(src: &[f32], dst: &mut [u16]) {
-        debug_assert_eq!(src.len(), dst.len());
-        // SAFETY: `dst` is a valid aligned slice of `src.len()` writable `u16`s disjoint from `src`.
-        unsafe { narrow_ptr(src, dst.as_mut_ptr()) };
     }
 }
 
@@ -1971,7 +1951,7 @@ mod tests {
             let s = &vals[..len.min(vals.len())];
             let mut simd = vec![0u16; s.len()];
             // SAFETY: guarded by f16c::available(); lengths match.
-            unsafe { f16c::narrow(s, &mut simd) };
+            unsafe { f16c::narrow_ptr(s, simd.as_mut_ptr()) };
             for (i, &v) in s.iter().enumerate() {
                 let want = half::f16::from_f32(v).to_bits();
                 let got = simd[i];
@@ -2512,16 +2492,16 @@ mod tests {
                 &strides,
                 DeviceId::cpu(),
             );
-            let calls = std::cell::RefCell::new(Vec::new());
+            let calls = std::sync::Mutex::new(Vec::new());
             crate::kernels::simd_activations::write_mapped!("test", &mut out, input, |x, y| {
-                calls.borrow_mut().push(x.len());
+                calls.lock().unwrap().push(x.len());
                 for (&x, y) in x.iter().zip(y) {
                     *y = x * 2.;
                 }
             },)
             .unwrap();
             assert_eq!(
-                calls.borrow().as_slice(),
+                calls.lock().unwrap().as_slice(),
                 &[n],
                 "overlap with a later input chunk must use one complete snapshot"
             );
@@ -2600,16 +2580,16 @@ mod tests {
                     && error.contains("transfer"),
                 "{error}"
             );
-            let called = std::cell::Cell::new(false);
+            let called = std::sync::atomic::AtomicBool::new(false);
             let error = crate::kernels::simd_activations::write_mapped!(
                 "mapped probe",
                 &mut out,
                 &[1., 2.],
-                |_, _| called.set(true),
+                |_, _| called.store(true, std::sync::atomic::Ordering::Relaxed),
             )
             .unwrap_err()
             .to_string();
-            assert!(!called.get());
+            assert!(!called.load(std::sync::atomic::Ordering::Relaxed));
             assert!(
                 error.contains("mapped probe") && error.contains("Host-accessible"),
                 "{error}"

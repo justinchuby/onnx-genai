@@ -18,6 +18,7 @@ libloading.workspace = true
 mldrift-sys = { package = "onnx-runtime-mldrift-sys", path = "../onnx-runtime-mldrift-sys" }
 rustfft.workspace = true
 onnx-runtime-ep-api.workspace = true
+onnx-runtime-ep-nxrt-ops.workspace = true
 onnx-runtime-ep-cpu.workspace = true
 onnx-runtime-ir.workspace = true
 onnx-runtime-shape-inference.workspace = true

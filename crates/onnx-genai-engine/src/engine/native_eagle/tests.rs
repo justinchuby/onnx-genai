@@ -622,7 +622,7 @@ fn package(fixture: &Fixture) -> anyhow::Result<onnx_genai_model_io::ModelDirect
             port_contracts: ports,
         },
     )?;
-    let mut metadata = serde_json::json!({"schema_version":"v1.6","model":{"vocab_size":3,"max_sequence_length":64},"package":{"tokenizer":{"special_tokens":{"eos_token_id":[0]}}},"pipeline":{"workflow":workflow}});
+    let mut metadata = serde_json::json!({"schema_version": "v1","model":{"vocab_size":3,"max_sequence_length":64},"package":{"tokenizer":{"special_tokens":{"eos_token_id":[0]}}},"pipeline":{"workflow":workflow}});
     metadata["pipeline"]["workflow"]["outputs"]["tokens"]["family"] =
         serde_json::json!({"kind":"materialized"});
     let metadata_path = fixture.root.path().join("inference_metadata.json");

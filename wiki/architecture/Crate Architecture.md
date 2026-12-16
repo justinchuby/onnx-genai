@@ -10,7 +10,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-17
-updated: 2026-12-15
+updated: 2026-12-16
 ---
 
 # Crate Architecture
@@ -87,6 +87,8 @@ flowchart TB
 | `onnx-runtime-ir` | 带类型的图、节点、值、形状、layout 与设备标注 |
 | `onnx-runtime-loader` | ONNX/模型加载与 external-data 处理 |
 | `onnx-model-package` | 模型包格式与包操作 |
+| `onnx-torch-importer` | 纯 Rust（`#![forbid(unsafe_code)]`）PyTorch 2.15 `.pt2` 归档导入器，直接降级至 ONNX IR 14 / opset 29 并为有状态模型合成 `InferenceMetadata`（见 [[architecture/PyTorch PT2 Pure-Rust Importer]]） |
+| `onnx-genai-mobius` | 原生 ONNX opset 29 模型图构建器与架构配方 |
 | `onnx-runtime-shape-inference` | 形状推理 |
 | `onnx-runtime-optimizer` | 图优化 pass |
 | `onnx-runtime-quantization` | 运行时量化契约与支持 |

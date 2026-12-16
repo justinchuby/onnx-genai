@@ -5,15 +5,23 @@
 //! the population statistics over the normalized axes. The optional `Mean` and
 //! `InvStdDev` outputs are filled when the caller provides those output slots.
 
-use crate::dtype::{to_dense_f32_widen, validate_f32_widen_input, write_dense_f32_narrow};
+use crate::dtype::{
+    output_direct_write_eligible, slice_byte_range, to_dense_f32_widen, validate_f32_widen_input,
+    write_dense_f32_narrow,
+};
 use onnx_runtime_ep_api::{
     EpError, Kernel, KernelFactory, OutputMetadata, Result, TensorMetadata, TensorMut, TensorView,
     WorkspacePreparation, WorkspaceView,
 };
 use onnx_runtime_ir::{DataType, Node};
+use std::mem::MaybeUninit;
 
 use super::check_arity;
 use super::typed_workspace::TypedWorkspace;
+
+/// Element threshold above which multi-group LayerNorm fans out across
+/// `task_runtime`, matching `RmsNormKernel` and `SoftmaxKernel`.
+const MIN_PARALLEL_LAYERNORM_ELEMENTS: usize = 16 * 1024;
 
 #[derive(Clone, Copy)]
 enum LayerNormKind {
@@ -395,87 +403,156 @@ impl LayerNormKernel {
                     )
             });
         }
+        // Validate workspace geometry up front before reading inputs or touching outputs.
+        geometry.workspace.validate_binding(workspace)?;
+        if geometry.count == 0 {
+            return Ok(());
+        }
+
+        let x = to_dense_f32_widen(op, &inputs[0])?;
+        let scale = to_dense_f32_widen(op, &inputs[geometry.scale_slot])?;
+        let beta = inputs
+            .get(geometry.bias_slot)
+            .filter(|input| !input.is_absent())
+            .map(|input| to_dense_f32_widen(op, input))
+            .transpose()?;
+
+        // Zero-copy direct-write fast path for standard LayerNormalization when
+        // no statistics outputs are requested and `outputs[0]` is a contiguous,
+        // aligned Float32 buffer disjoint from all read inputs. Writes through
+        // `MaybeUninit<f32>` so uninitialized `HostAllocator` buffers are sound.
+        if !skip_mode && !geometry.writes[1] && !geometry.writes[2] {
+            let mut read_ranges = [0..0, 0..0, 0..0];
+            read_ranges[0] = slice_byte_range(&x);
+            read_ranges[1] = slice_byte_range(&scale);
+            let range_count = if let Some(b) = beta.as_deref() {
+                read_ranges[2] = slice_byte_range(b);
+                3
+            } else {
+                2
+            };
+            if output_direct_write_eligible(
+                &outputs[0],
+                geometry.count,
+                &read_ranges[..range_count],
+            ) {
+                // SAFETY: `output_direct_write_eligible` proved `outputs[0]` is a
+                // contiguous, aligned, host-accessible Float32 buffer of
+                // `geometry.count` elements disjoint from `x`, `scale`, and `beta`.
+                // Treating it as `&mut [MaybeUninit<f32>]` avoids forming `&mut [f32]`
+                // over potentially uninitialized `HostAllocator` memory.
+                let y_out = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        outputs[0].data_ptr_mut::<MaybeUninit<f32>>(),
+                        geometry.count,
+                    )
+                };
+                run_layer_norm_uninit(
+                    &geometry,
+                    self.epsilon,
+                    &x,
+                    &scale,
+                    beta.as_deref(),
+                    inputs[0].shape,
+                    inputs[geometry.scale_slot].shape,
+                    inputs
+                        .get(geometry.bias_slot)
+                        .map_or(&[][..], |input| input.shape),
+                    y_out,
+                );
+                return Ok(());
+            }
+        }
+
+        let skip = if skip_mode {
+            Some(to_dense_f32_widen(op, &inputs[1])?)
+        } else {
+            None
+        };
+        let bias = if skip_mode {
+            inputs
+                .get(4)
+                .filter(|input| !input.is_absent())
+                .map(|input| to_dense_f32_widen(op, input))
+                .transpose()?
+        } else {
+            None
+        };
+
         // SAFETY: synchronous CPU execution owns exclusive live Host backing;
         // the shared descriptor validates and initializes disjoint regions.
         unsafe {
             geometry
                 .workspace
                 .with_buffers(workspace, |[y, means, invs, sum]| {
-                    if geometry.count == 0 {
-                        return Ok(());
-                    }
-                    let x = to_dense_f32_widen(op, &inputs[0])?;
-                    let scale = to_dense_f32_widen(op, &inputs[geometry.scale_slot])?;
-                    let beta = inputs
-                        .get(geometry.bias_slot)
-                        .filter(|input| !input.is_absent())
-                        .map(|input| to_dense_f32_widen(op, input))
-                        .transpose()?;
-                    let skip = if skip_mode {
-                        Some(to_dense_f32_widen(op, &inputs[1])?)
-                    } else {
-                        None
-                    };
-                    let bias = if skip_mode {
-                        inputs
-                            .get(4)
-                            .filter(|input| !input.is_absent())
-                            .map(|input| to_dense_f32_widen(op, input))
-                            .transpose()?
-                    } else {
-                        None
-                    };
-                    let data = if let Some(skip) = skip.as_deref() {
-                        for (i, ((&a, &b), value)) in
-                            x.iter().zip(skip).zip(sum.iter_mut()).enumerate()
-                        {
-                            // Preserve the final +0.0 when bias is absent, including signed zeros.
-                            *value = a
-                                + b
-                                + bias
-                                    .as_ref()
-                                    .map_or(0.0, |values| values[i % geometry.norm_size]);
+                    let parallel_no_stats = !geometry.writes[1]
+                        && !geometry.writes[2]
+                        && geometry.groups > 1
+                        && geometry.count >= MIN_PARALLEL_LAYERNORM_ELEMENTS;
+                    if let Some(skip) = skip.as_deref() {
+                        if parallel_no_stats {
+                            let norm_size = geometry.norm_size;
+                            let min_groups = MIN_PARALLEL_LAYERNORM_ELEMENTS
+                                .div_ceil(norm_size.max(1))
+                                .max(1);
+                            let bias_ref = bias.as_deref();
+                            crate::task_runtime::chunks_mut(
+                                sum,
+                                norm_size,
+                                min_groups,
+                                |g, sum_row| {
+                                    let base = g * norm_size;
+                                    simd_row::assemble_skip_row(
+                                        &x[base..base + norm_size],
+                                        &skip[base..base + norm_size],
+                                        bias_ref,
+                                        sum_row,
+                                    );
+                                },
+                            );
+                            run_layer_norm_f32(
+                                &geometry,
+                                self.epsilon,
+                                sum,
+                                &scale,
+                                beta.as_deref(),
+                                inputs[0].shape,
+                                inputs[geometry.scale_slot].shape,
+                                inputs
+                                    .get(geometry.bias_slot)
+                                    .map_or(&[][..], |input| input.shape),
+                                [y, means, invs],
+                            );
+                        } else {
+                            // L1-resident row-by-row SkipLayerNormalization: assemble each
+                            // residual row into L1 and immediately run the exact same
+                            // `row_sum` / `row_centered_sum_sq` / `normalize_affine_row_ptr`
+                            // pipeline used by the parallel no-stats path so requesting
+                            // optional stats never changes `Y`.
+                            skip_layer_norm_normalized_serial(
+                                &x,
+                                skip,
+                                bias.as_deref(),
+                                &scale,
+                                beta.as_deref(),
+                                geometry.norm_size,
+                                self.epsilon,
+                                [y, means, invs, sum],
+                            );
                         }
-                        &*sum
                     } else {
-                        x.as_ref()
-                    };
-                    if geometry.affine == [AffineLayout::Normalized; 2] {
-                        // Preserve the complete normalized-parameter inner loop:
-                        // no broadcast coordinate arithmetic on this route.
-                        layer_norm_into(
-                            data,
-                            geometry.norm_size,
+                        run_layer_norm_f32(
+                            &geometry,
                             self.epsilon,
+                            &x,
+                            &scale,
+                            beta.as_deref(),
+                            inputs[0].shape,
+                            inputs[geometry.scale_slot].shape,
+                            inputs
+                                .get(geometry.bias_slot)
+                                .map_or(&[][..], |input| input.shape),
                             [y, means, invs],
-                            |e, _, norm| {
-                                let mut out = norm * scale[e];
-                                if let Some(b) = beta.as_deref() {
-                                    out += b[e];
-                                }
-                                out
-                            },
-                        );
-                    } else {
-                        let shape = inputs[0].shape;
-                        let scale_shape = inputs[geometry.scale_slot].shape;
-                        let beta_shape = inputs
-                            .get(geometry.bias_slot)
-                            .map_or(&[][..], |input| input.shape);
-                        layer_norm_into(
-                            data,
-                            geometry.norm_size,
-                            self.epsilon,
-                            [y, means, invs],
-                            |e, flat, norm| {
-                                let coefficient =
-                                    geometry.affine[0].value(&scale, scale_shape, shape, e, flat);
-                                let mut out = norm * coefficient;
-                                if let Some(b) = beta.as_deref() {
-                                    out += geometry.affine[1].value(b, beta_shape, shape, e, flat);
-                                }
-                                out
-                            },
                         );
                     }
                     // Finish every input read and all computations before publishing outputs.
@@ -523,19 +600,110 @@ impl Kernel for LayerNormKernel {
     }
 }
 
-fn layer_norm_into(
-    x: &[f32],
-    norm_size: usize,
+fn run_layer_norm_uninit(
+    geometry: &LayerNormGeometry,
     epsilon: f32,
-    [y, means, inv_stds]: [&mut [f32]; 3],
-    affine: impl Fn(usize, usize, f32) -> f32,
+    x: &[f32],
+    scale: &[f32],
+    beta: Option<&[f32]>,
+    x_shape: &[usize],
+    scale_shape: &[usize],
+    beta_shape: &[usize],
+    y: &mut [MaybeUninit<f32>],
 ) {
+    let norm_size = geometry.norm_size;
+    let norm_f32 = norm_size as f32;
+    let normalized_affine = geometry.affine == [AffineLayout::Normalized; 2];
+    let parallel = geometry.groups > 1 && geometry.count >= MIN_PARALLEL_LAYERNORM_ELEMENTS;
+
+    let process_group = |g: usize, y_group: &mut [MaybeUninit<f32>]| {
+        let base = g * norm_size;
+        let slice = &x[base..base + norm_size];
+        let mean = simd_row::row_mean(slice, norm_f32);
+        let var = simd_row::row_variance(slice, mean, norm_f32);
+        let inv_std = 1.0 / (var + epsilon).sqrt();
+        if normalized_affine {
+            // SAFETY: `y_group` has `norm_size` writable `f32` slots and
+            // `scale`/`beta` match `norm_size`.
+            unsafe {
+                simd_row::normalize_affine_row_ptr(
+                    slice,
+                    mean,
+                    inv_std,
+                    scale,
+                    beta,
+                    y_group.as_mut_ptr().cast::<f32>(),
+                );
+            }
+        } else {
+            for (e, slot) in y_group.iter_mut().enumerate() {
+                let flat = base + e;
+                let norm = (slice[e] - mean) * inv_std;
+                let coefficient = geometry.affine[0].value(scale, scale_shape, x_shape, e, flat);
+                let mut out = norm * coefficient;
+                if let Some(b) = beta {
+                    out += geometry.affine[1].value(b, beta_shape, x_shape, e, flat);
+                }
+                slot.write(out);
+            }
+        }
+    };
+
+    if parallel {
+        let min_groups = MIN_PARALLEL_LAYERNORM_ELEMENTS
+            .div_ceil(norm_size.max(1))
+            .max(1);
+        crate::task_runtime::chunks_mut(y, norm_size, min_groups, process_group);
+    } else {
+        for (g, y_group) in y.chunks_exact_mut(norm_size).enumerate() {
+            process_group(g, y_group);
+        }
+    }
+}
+
+fn run_layer_norm_f32(
+    geometry: &LayerNormGeometry,
+    epsilon: f32,
+    x: &[f32],
+    scale: &[f32],
+    beta: Option<&[f32]>,
+    x_shape: &[usize],
+    scale_shape: &[usize],
+    beta_shape: &[usize],
+    [y, means, inv_stds]: [&mut [f32]; 3],
+) {
+    if means.is_empty() && inv_stds.is_empty() {
+        // SAFETY: `MaybeUninit<f32>` is `repr(transparent)` over `f32`, and
+        // `run_layer_norm_uninit` only writes initialized `f32` values into every slot.
+        let y_uninit = unsafe {
+            std::slice::from_raw_parts_mut(y.as_mut_ptr().cast::<MaybeUninit<f32>>(), y.len())
+        };
+        run_layer_norm_uninit(
+            geometry,
+            epsilon,
+            x,
+            scale,
+            beta,
+            x_shape,
+            scale_shape,
+            beta_shape,
+            y_uninit,
+        );
+        return;
+    }
+
+    let norm_size = geometry.norm_size;
+    let norm_f32 = norm_size as f32;
+    let normalized_affine = geometry.affine == [AffineLayout::Normalized; 2];
     let mut means = means.iter_mut();
     let mut inv_stds = inv_stds.iter_mut();
-    for (g, slice) in x.chunks_exact(norm_size).enumerate() {
-        let base = g * norm_size;
-        let mean = slice.iter().sum::<f32>() / norm_size as f32;
-        let var = slice.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / norm_size as f32;
+    for (g, (slice, y_group)) in x
+        .chunks_exact(norm_size)
+        .zip(y.chunks_exact_mut(norm_size))
+        .enumerate()
+    {
+        let mean = simd_row::row_mean(slice, norm_f32);
+        let var = simd_row::row_variance(slice, mean, norm_f32);
         let inv_std = 1.0 / (var + epsilon).sqrt();
         if let Some(value) = means.next() {
             *value = mean;
@@ -543,9 +711,874 @@ fn layer_norm_into(
         if let Some(value) = inv_stds.next() {
             *value = inv_std;
         }
-        for e in 0..norm_size {
-            let norm = (slice[e] - mean) * inv_std;
-            y[base + e] = affine(e, base + e, norm);
+        if normalized_affine {
+            // SAFETY: `y_group` has `norm_size` writable `f32` slots.
+            unsafe {
+                simd_row::normalize_affine_row_ptr(
+                    slice,
+                    mean,
+                    inv_std,
+                    scale,
+                    beta,
+                    y_group.as_mut_ptr(),
+                );
+            }
+        } else {
+            let base = g * norm_size;
+            for (e, slot) in y_group.iter_mut().enumerate() {
+                let flat = base + e;
+                let norm = (slice[e] - mean) * inv_std;
+                let coefficient = geometry.affine[0].value(scale, scale_shape, x_shape, e, flat);
+                let mut out = norm * coefficient;
+                if let Some(b) = beta {
+                    out += geometry.affine[1].value(b, beta_shape, x_shape, e, flat);
+                }
+                *slot = out;
+            }
+        }
+    }
+}
+
+fn skip_layer_norm_normalized_serial(
+    x: &[f32],
+    skip: &[f32],
+    bias: Option<&[f32]>,
+    scale: &[f32],
+    beta: Option<&[f32]>,
+    norm_size: usize,
+    epsilon: f32,
+    [y, means, inv_stds, sum]: [&mut [f32]; 4],
+) {
+    let norm_f32 = norm_size as f32;
+    let mut means = means.iter_mut();
+    let mut inv_stds = inv_stds.iter_mut();
+    for (((x_row, skip_row), sum_row), y_row) in x
+        .chunks_exact(norm_size)
+        .zip(skip.chunks_exact(norm_size))
+        .zip(sum.chunks_exact_mut(norm_size))
+        .zip(y.chunks_exact_mut(norm_size))
+    {
+        simd_row::assemble_skip_row(x_row, skip_row, bias, sum_row);
+        let mean = simd_row::row_mean(sum_row, norm_f32);
+        let var = simd_row::row_variance(sum_row, mean, norm_f32);
+        let inv_std = 1.0 / (var + epsilon).sqrt();
+        if let Some(value) = means.next() {
+            *value = mean;
+        }
+        if let Some(value) = inv_stds.next() {
+            *value = inv_std;
+        }
+        // SAFETY: `y_row` has `norm_size` writable `f32` slots.
+        unsafe {
+            simd_row::normalize_affine_row_ptr(
+                sum_row,
+                mean,
+                inv_std,
+                scale,
+                beta,
+                y_row.as_mut_ptr(),
+            );
+        }
+    }
+}
+
+/// Vectorized row reductions and affine normalization for `LayerNormalization`,
+/// `SkipLayerNormalization`, `GroupNormalization`, and `InstanceNormalization`.
+pub(super) mod simd_row {
+    /// Compute the row mean `Σ values[i] / norm_f32`.
+    ///
+    /// Fast path accumulates in `f32` using `-0.0` (the exact IEEE-754 additive
+    /// identity) so all-`-0.0` rows preserve `-0.0`. If intermediate lane
+    /// accumulation overflows to non-finite before opposing large values cancel,
+    /// falls back to `f64` summation so finite means never spuriously turn into
+    /// `NaN`.
+    #[inline]
+    pub(in crate::kernels) fn row_mean(values: &[f32], norm_f32: f32) -> f32 {
+        let total = row_sum(values);
+        if total.is_finite() {
+            total / norm_f32
+        } else {
+            // Preserve `-0.0` identity and exact finite cancellation in `f64`.
+            let total_f64 = values.iter().fold(-0.0f64, |acc, &v| acc + f64::from(v));
+            (total_f64 / f64::from(norm_f32)) as f32
+        }
+    }
+
+    #[inline]
+    pub(in crate::kernels) fn row_sum(values: &[f32]) -> f32 {
+        if values.is_empty() {
+            return 0.0;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                // SAFETY: guarded by runtime `avx512f` detection above.
+                return unsafe { row_sum_avx512(values) };
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: guarded by runtime `avx2` detection above.
+                return unsafe { row_sum_avx2(values) };
+            }
+        }
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        {
+            // SAFETY: NEON is baseline on AArch64 and all loads stay within `values`.
+            unsafe { row_sum_neon(values) }
+        }
+        #[cfg(not(all(target_arch = "aarch64", not(miri))))]
+        row_sum_scalar(values)
+    }
+
+    /// Compute the row variance `Σ (values[i] - mean)^2 / norm_f32`.
+    ///
+    /// Fast path accumulates squared deviations in `f32`. If the intermediate
+    /// sum overflows to non-finite while the true variance is representable,
+    /// falls back to `f64` summation before dividing so valid rows never
+    /// collapse `inv_std` to `0.0`.
+    #[inline]
+    pub(in crate::kernels) fn row_variance(values: &[f32], mean: f32, norm_f32: f32) -> f32 {
+        let sum_sq = row_centered_sum_sq(values, mean);
+        if sum_sq.is_finite() {
+            sum_sq / norm_f32
+        } else {
+            let mean_f64 = f64::from(mean);
+            let total_f64 = values.iter().fold(0.0f64, |acc, &v| {
+                let d = f64::from(v) - mean_f64;
+                acc + d * d
+            });
+            (total_f64 / f64::from(norm_f32)) as f32
+        }
+    }
+
+    #[inline]
+    fn row_centered_sum_sq(values: &[f32], mean: f32) -> f32 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                // SAFETY: guarded by runtime `avx512f` detection above.
+                return unsafe { row_centered_sum_sq_avx512(values, mean) };
+            }
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: guarded by runtime `avx2` + `fma` detection above.
+                return unsafe { row_centered_sum_sq_avx2(values, mean) };
+            }
+        }
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        {
+            // SAFETY: NEON is baseline on AArch64 and all loads stay within `values`.
+            unsafe { row_centered_sum_sq_neon(values, mean) }
+        }
+        #[cfg(not(all(target_arch = "aarch64", not(miri))))]
+        row_centered_sum_sq_scalar(values, mean)
+    }
+
+    /// Writes `sum_out[i] = x[i] + skip[i] + bias.map_or(0.0, |b| b[i])`
+    /// (preserving the unconditional `+ 0.0` signed-zero semantics when `bias`
+    /// is absent).
+    #[inline]
+    pub(super) fn assemble_skip_row(
+        x: &[f32],
+        skip: &[f32],
+        bias: Option<&[f32]>,
+        sum_out: &mut [f32],
+    ) {
+        assert_eq!(x.len(), skip.len());
+        assert_eq!(x.len(), sum_out.len());
+        if let Some(bias) = bias {
+            assert_eq!(bias.len(), x.len());
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                // SAFETY: guarded by runtime `avx512f` detection and equal slice lengths.
+                unsafe { assemble_skip_row_avx512(x, skip, bias, sum_out) };
+                return;
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: guarded by runtime `avx2` detection and equal slice lengths.
+                unsafe { assemble_skip_row_avx2(x, skip, bias, sum_out) };
+                return;
+            }
+        }
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        {
+            // SAFETY: NEON is baseline on AArch64 and equal slice lengths are asserted above.
+            unsafe { assemble_skip_row_neon(x, skip, bias, sum_out) };
+        }
+        #[cfg(not(all(target_arch = "aarch64", not(miri))))]
+        assemble_skip_row_scalar(x, skip, bias, sum_out);
+    }
+
+    /// Writes `((x[i] - mean) * inv_std) * scale[i] (+ beta[i])` through raw
+    /// pointer `dst`, keeping separate sub/mul/add operations so vector lanes
+    /// remain bit-identical to the scalar formula.
+    ///
+    /// # Safety
+    /// `dst` must point to `x.len()` aligned, writable `f32` slots disjoint
+    /// from `x`, `scale`, and `beta`.
+    #[inline]
+    pub(super) unsafe fn normalize_affine_row_ptr(
+        x: &[f32],
+        mean: f32,
+        inv_std: f32,
+        scale: &[f32],
+        beta: Option<&[f32]>,
+        dst: *mut f32,
+    ) {
+        assert_eq!(x.len(), scale.len());
+        if let Some(beta) = beta {
+            assert_eq!(beta.len(), x.len());
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                // SAFETY: guarded by runtime `avx512f` detection and caller pointer contract.
+                unsafe { normalize_affine_row_avx512(x, mean, inv_std, scale, beta, dst) };
+                return;
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: guarded by runtime `avx2` detection and caller pointer contract.
+                unsafe { normalize_affine_row_avx2(x, mean, inv_std, scale, beta, dst) };
+                return;
+            }
+        }
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        {
+            // SAFETY: NEON is baseline on AArch64 and caller guarantees pointer bounds.
+            unsafe { normalize_affine_row_neon(x, mean, inv_std, scale, beta, dst) };
+        }
+        #[cfg(not(all(target_arch = "aarch64", not(miri))))]
+        // SAFETY: caller guarantees `dst` has `x.len()` writable slots.
+        unsafe {
+            normalize_affine_row_scalar(x, mean, inv_std, scale, beta, dst);
+        }
+    }
+
+    #[cfg_attr(all(target_arch = "aarch64", not(miri)), allow(dead_code))]
+    fn row_sum_scalar(values: &[f32]) -> f32 {
+        const LANES: usize = 8;
+        let mut lane_sums = [-0.0f32; LANES];
+        let bulk = values.len() / LANES * LANES;
+        let mut base = 0;
+        while base < bulk {
+            for (lane, lane_sum) in lane_sums.iter_mut().enumerate() {
+                *lane_sum += values[base + lane];
+            }
+            base += LANES;
+        }
+        let mut total = lane_sums.into_iter().fold(-0.0f32, |a, b| a + b);
+        for &value in &values[bulk..] {
+            total += value;
+        }
+        total
+    }
+
+    #[cfg_attr(all(target_arch = "aarch64", not(miri)), allow(dead_code))]
+    fn row_centered_sum_sq_scalar(values: &[f32], mean: f32) -> f32 {
+        const LANES: usize = 8;
+        let mut lane_sums = [0.0f32; LANES];
+        let bulk = values.len() / LANES * LANES;
+        let mut base = 0;
+        while base < bulk {
+            for (lane, lane_sum) in lane_sums.iter_mut().enumerate() {
+                let d = values[base + lane] - mean;
+                *lane_sum += d * d;
+            }
+            base += LANES;
+        }
+        let mut total = lane_sums.into_iter().sum::<f32>();
+        for &value in &values[bulk..] {
+            let d = value - mean;
+            total += d * d;
+        }
+        total
+    }
+
+    #[cfg_attr(all(target_arch = "aarch64", not(miri)), allow(dead_code))]
+    fn assemble_skip_row_scalar(
+        x: &[f32],
+        skip: &[f32],
+        bias: Option<&[f32]>,
+        sum_out: &mut [f32],
+    ) {
+        for index in 0..x.len() {
+            sum_out[index] = x[index] + skip[index] + bias.map_or(0.0, |b| b[index]);
+        }
+    }
+
+    #[cfg_attr(all(target_arch = "aarch64", not(miri)), allow(dead_code))]
+    unsafe fn normalize_affine_row_scalar(
+        x: &[f32],
+        mean: f32,
+        inv_std: f32,
+        scale: &[f32],
+        beta: Option<&[f32]>,
+        dst: *mut f32,
+    ) {
+        if let Some(beta) = beta {
+            for i in 0..x.len() {
+                let out = ((x[i] - mean) * inv_std) * scale[i] + beta[i];
+                // SAFETY: caller guarantees `dst` has `x.len()` writable slots.
+                unsafe { dst.add(i).write(out) };
+            }
+        } else {
+            for i in 0..x.len() {
+                let out = ((x[i] - mean) * inv_std) * scale[i];
+                // SAFETY: caller guarantees `dst` has `x.len()` writable slots.
+                unsafe { dst.add(i).write(out) };
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn hsum_avx2(v: std::arch::x86_64::__m256) -> f32 {
+        use std::arch::x86_64::*;
+
+        let hi = _mm256_extractf128_ps::<1>(v);
+        let lo = _mm256_castps256_ps128(v);
+        let s = _mm_add_ps(lo, hi);
+        let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+        let s = _mm_add_ss(s, _mm_shuffle_ps::<0x55>(s, s));
+        _mm_cvtss_f32(s)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn row_sum_avx512(values: &[f32]) -> f32 {
+        use std::arch::x86_64::*;
+
+        unsafe {
+            let n = values.len();
+            let ptr = values.as_ptr();
+            let neg_zero = _mm512_set1_ps(-0.0);
+            let mut acc0 = neg_zero;
+            let mut acc1 = neg_zero;
+            let mut acc2 = neg_zero;
+            let mut acc3 = neg_zero;
+            let mut i = 0;
+            while i + 64 <= n {
+                acc0 = _mm512_add_ps(acc0, _mm512_loadu_ps(ptr.add(i)));
+                acc1 = _mm512_add_ps(acc1, _mm512_loadu_ps(ptr.add(i + 16)));
+                acc2 = _mm512_add_ps(acc2, _mm512_loadu_ps(ptr.add(i + 32)));
+                acc3 = _mm512_add_ps(acc3, _mm512_loadu_ps(ptr.add(i + 48)));
+                i += 64;
+            }
+            while i + 16 <= n {
+                acc0 = _mm512_add_ps(acc0, _mm512_loadu_ps(ptr.add(i)));
+                i += 16;
+            }
+            let combined = _mm512_add_ps(_mm512_add_ps(acc0, acc1), _mm512_add_ps(acc2, acc3));
+            // Use AVX-512F `_mm512_extractf64x4_pd` rather than AVX-512DQ
+            // `_mm512_extractf32x8_ps` so the reduction only requires `avx512f`.
+            let hi = _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(combined)));
+            let lo = _mm512_castps512_ps256(combined);
+            let mut total = hsum_avx2(_mm256_add_ps(lo, hi));
+            while i < n {
+                total += *ptr.add(i);
+                i += 1;
+            }
+            total
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn row_sum_avx2(values: &[f32]) -> f32 {
+        use std::arch::x86_64::*;
+
+        unsafe {
+            let n = values.len();
+            let ptr = values.as_ptr();
+            let neg_zero = _mm256_set1_ps(-0.0);
+            let mut acc0 = neg_zero;
+            let mut acc1 = neg_zero;
+            let mut acc2 = neg_zero;
+            let mut acc3 = neg_zero;
+            let mut i = 0;
+            while i + 32 <= n {
+                acc0 = _mm256_add_ps(acc0, _mm256_loadu_ps(ptr.add(i)));
+                acc1 = _mm256_add_ps(acc1, _mm256_loadu_ps(ptr.add(i + 8)));
+                acc2 = _mm256_add_ps(acc2, _mm256_loadu_ps(ptr.add(i + 16)));
+                acc3 = _mm256_add_ps(acc3, _mm256_loadu_ps(ptr.add(i + 24)));
+                i += 32;
+            }
+            while i + 8 <= n {
+                acc0 = _mm256_add_ps(acc0, _mm256_loadu_ps(ptr.add(i)));
+                i += 8;
+            }
+            let mut total = hsum_avx2(_mm256_add_ps(
+                _mm256_add_ps(acc0, acc1),
+                _mm256_add_ps(acc2, acc3),
+            ));
+            while i < n {
+                total += *ptr.add(i);
+                i += 1;
+            }
+            total
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    unsafe fn row_sum_neon(values: &[f32]) -> f32 {
+        use std::arch::aarch64::*;
+
+        unsafe {
+            let n = values.len();
+            let ptr = values.as_ptr();
+            let neg_zero = vdupq_n_f32(-0.0);
+            let mut acc0 = neg_zero;
+            let mut acc1 = neg_zero;
+            let mut acc2 = neg_zero;
+            let mut acc3 = neg_zero;
+            let mut i = 0;
+            while i + 16 <= n {
+                acc0 = vaddq_f32(acc0, vld1q_f32(ptr.add(i)));
+                acc1 = vaddq_f32(acc1, vld1q_f32(ptr.add(i + 4)));
+                acc2 = vaddq_f32(acc2, vld1q_f32(ptr.add(i + 8)));
+                acc3 = vaddq_f32(acc3, vld1q_f32(ptr.add(i + 12)));
+                i += 16;
+            }
+            while i + 4 <= n {
+                acc0 = vaddq_f32(acc0, vld1q_f32(ptr.add(i)));
+                i += 4;
+            }
+            let pair = vpaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3));
+            let pair = vpaddq_f32(pair, pair);
+            let mut total = vgetq_lane_f32(pair, 0) + vgetq_lane_f32(pair, 1);
+            while i < n {
+                total += *ptr.add(i);
+                i += 1;
+            }
+            total
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn row_centered_sum_sq_avx512(values: &[f32], mean: f32) -> f32 {
+        use std::arch::x86_64::*;
+
+        unsafe {
+            let n = values.len();
+            let ptr = values.as_ptr();
+            let mean_v = _mm512_set1_ps(mean);
+            let mut acc0 = _mm512_setzero_ps();
+            let mut acc1 = _mm512_setzero_ps();
+            let mut acc2 = _mm512_setzero_ps();
+            let mut acc3 = _mm512_setzero_ps();
+            let mut i = 0;
+            while i + 64 <= n {
+                let d0 = _mm512_sub_ps(_mm512_loadu_ps(ptr.add(i)), mean_v);
+                let d1 = _mm512_sub_ps(_mm512_loadu_ps(ptr.add(i + 16)), mean_v);
+                let d2 = _mm512_sub_ps(_mm512_loadu_ps(ptr.add(i + 32)), mean_v);
+                let d3 = _mm512_sub_ps(_mm512_loadu_ps(ptr.add(i + 48)), mean_v);
+                acc0 = _mm512_fmadd_ps(d0, d0, acc0);
+                acc1 = _mm512_fmadd_ps(d1, d1, acc1);
+                acc2 = _mm512_fmadd_ps(d2, d2, acc2);
+                acc3 = _mm512_fmadd_ps(d3, d3, acc3);
+                i += 64;
+            }
+            while i + 16 <= n {
+                let d = _mm512_sub_ps(_mm512_loadu_ps(ptr.add(i)), mean_v);
+                acc0 = _mm512_fmadd_ps(d, d, acc0);
+                i += 16;
+            }
+            let mut total = _mm512_reduce_add_ps(_mm512_add_ps(
+                _mm512_add_ps(acc0, acc1),
+                _mm512_add_ps(acc2, acc3),
+            ));
+            while i < n {
+                let d = *ptr.add(i) - mean;
+                total += d * d;
+                i += 1;
+            }
+            total
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn row_centered_sum_sq_avx2(values: &[f32], mean: f32) -> f32 {
+        use std::arch::x86_64::*;
+
+        unsafe {
+            let n = values.len();
+            let ptr = values.as_ptr();
+            let mean_v = _mm256_set1_ps(mean);
+            let mut acc0 = _mm256_setzero_ps();
+            let mut acc1 = _mm256_setzero_ps();
+            let mut acc2 = _mm256_setzero_ps();
+            let mut acc3 = _mm256_setzero_ps();
+            let mut i = 0;
+            while i + 32 <= n {
+                let d0 = _mm256_sub_ps(_mm256_loadu_ps(ptr.add(i)), mean_v);
+                let d1 = _mm256_sub_ps(_mm256_loadu_ps(ptr.add(i + 8)), mean_v);
+                let d2 = _mm256_sub_ps(_mm256_loadu_ps(ptr.add(i + 16)), mean_v);
+                let d3 = _mm256_sub_ps(_mm256_loadu_ps(ptr.add(i + 24)), mean_v);
+                acc0 = _mm256_fmadd_ps(d0, d0, acc0);
+                acc1 = _mm256_fmadd_ps(d1, d1, acc1);
+                acc2 = _mm256_fmadd_ps(d2, d2, acc2);
+                acc3 = _mm256_fmadd_ps(d3, d3, acc3);
+                i += 32;
+            }
+            while i + 8 <= n {
+                let d = _mm256_sub_ps(_mm256_loadu_ps(ptr.add(i)), mean_v);
+                acc0 = _mm256_fmadd_ps(d, d, acc0);
+                i += 8;
+            }
+            let mut total = hsum_avx2(_mm256_add_ps(
+                _mm256_add_ps(acc0, acc1),
+                _mm256_add_ps(acc2, acc3),
+            ));
+            while i < n {
+                let d = *ptr.add(i) - mean;
+                total += d * d;
+                i += 1;
+            }
+            total
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    unsafe fn row_centered_sum_sq_neon(values: &[f32], mean: f32) -> f32 {
+        use std::arch::aarch64::*;
+
+        unsafe {
+            let n = values.len();
+            let ptr = values.as_ptr();
+            let mean_v = vdupq_n_f32(mean);
+            let mut acc0 = vdupq_n_f32(0.0);
+            let mut acc1 = vdupq_n_f32(0.0);
+            let mut acc2 = vdupq_n_f32(0.0);
+            let mut acc3 = vdupq_n_f32(0.0);
+            let mut i = 0;
+            while i + 16 <= n {
+                let d0 = vsubq_f32(vld1q_f32(ptr.add(i)), mean_v);
+                let d1 = vsubq_f32(vld1q_f32(ptr.add(i + 4)), mean_v);
+                let d2 = vsubq_f32(vld1q_f32(ptr.add(i + 8)), mean_v);
+                let d3 = vsubq_f32(vld1q_f32(ptr.add(i + 12)), mean_v);
+                acc0 = vfmaq_f32(acc0, d0, d0);
+                acc1 = vfmaq_f32(acc1, d1, d1);
+                acc2 = vfmaq_f32(acc2, d2, d2);
+                acc3 = vfmaq_f32(acc3, d3, d3);
+                i += 16;
+            }
+            while i + 4 <= n {
+                let d = vsubq_f32(vld1q_f32(ptr.add(i)), mean_v);
+                acc0 = vfmaq_f32(acc0, d, d);
+                i += 4;
+            }
+            let mut total = vaddvq_f32(vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3)));
+            while i < n {
+                let d = *ptr.add(i) - mean;
+                total += d * d;
+                i += 1;
+            }
+            total
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn assemble_skip_row_avx512(
+        x: &[f32],
+        skip: &[f32],
+        bias: Option<&[f32]>,
+        sum_out: &mut [f32],
+    ) {
+        use std::arch::x86_64::*;
+
+        unsafe {
+            let n = x.len();
+            let xp = x.as_ptr();
+            let sp = skip.as_ptr();
+            let op = sum_out.as_mut_ptr();
+            let bp = bias.map(|b| b.as_ptr());
+            let zero = _mm512_setzero_ps();
+            let mut i = 0;
+            while i + 32 <= n {
+                let mut v0 = _mm512_add_ps(_mm512_loadu_ps(xp.add(i)), _mm512_loadu_ps(sp.add(i)));
+                let mut v1 = _mm512_add_ps(
+                    _mm512_loadu_ps(xp.add(i + 16)),
+                    _mm512_loadu_ps(sp.add(i + 16)),
+                );
+                if let Some(bp) = bp {
+                    v0 = _mm512_add_ps(v0, _mm512_loadu_ps(bp.add(i)));
+                    v1 = _mm512_add_ps(v1, _mm512_loadu_ps(bp.add(i + 16)));
+                } else {
+                    v0 = _mm512_add_ps(v0, zero);
+                    v1 = _mm512_add_ps(v1, zero);
+                }
+                _mm512_storeu_ps(op.add(i), v0);
+                _mm512_storeu_ps(op.add(i + 16), v1);
+                i += 32;
+            }
+            while i + 16 <= n {
+                let mut v = _mm512_add_ps(_mm512_loadu_ps(xp.add(i)), _mm512_loadu_ps(sp.add(i)));
+                v = if let Some(bp) = bp {
+                    _mm512_add_ps(v, _mm512_loadu_ps(bp.add(i)))
+                } else {
+                    _mm512_add_ps(v, zero)
+                };
+                _mm512_storeu_ps(op.add(i), v);
+                i += 16;
+            }
+            while i < n {
+                *op.add(i) = *xp.add(i) + *sp.add(i) + bp.map_or(0.0, |b| *b.add(i));
+                i += 1;
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn assemble_skip_row_avx2(
+        x: &[f32],
+        skip: &[f32],
+        bias: Option<&[f32]>,
+        sum_out: &mut [f32],
+    ) {
+        use std::arch::x86_64::*;
+
+        unsafe {
+            let n = x.len();
+            let xp = x.as_ptr();
+            let sp = skip.as_ptr();
+            let op = sum_out.as_mut_ptr();
+            let bp = bias.map(|b| b.as_ptr());
+            let zero = _mm256_setzero_ps();
+            let mut i = 0;
+            while i + 16 <= n {
+                let mut v0 = _mm256_add_ps(_mm256_loadu_ps(xp.add(i)), _mm256_loadu_ps(sp.add(i)));
+                let mut v1 = _mm256_add_ps(
+                    _mm256_loadu_ps(xp.add(i + 8)),
+                    _mm256_loadu_ps(sp.add(i + 8)),
+                );
+                if let Some(bp) = bp {
+                    v0 = _mm256_add_ps(v0, _mm256_loadu_ps(bp.add(i)));
+                    v1 = _mm256_add_ps(v1, _mm256_loadu_ps(bp.add(i + 8)));
+                } else {
+                    v0 = _mm256_add_ps(v0, zero);
+                    v1 = _mm256_add_ps(v1, zero);
+                }
+                _mm256_storeu_ps(op.add(i), v0);
+                _mm256_storeu_ps(op.add(i + 8), v1);
+                i += 16;
+            }
+            while i + 8 <= n {
+                let mut v = _mm256_add_ps(_mm256_loadu_ps(xp.add(i)), _mm256_loadu_ps(sp.add(i)));
+                v = if let Some(bp) = bp {
+                    _mm256_add_ps(v, _mm256_loadu_ps(bp.add(i)))
+                } else {
+                    _mm256_add_ps(v, zero)
+                };
+                _mm256_storeu_ps(op.add(i), v);
+                i += 8;
+            }
+            while i < n {
+                *op.add(i) = *xp.add(i) + *sp.add(i) + bp.map_or(0.0, |b| *b.add(i));
+                i += 1;
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    unsafe fn assemble_skip_row_neon(
+        x: &[f32],
+        skip: &[f32],
+        bias: Option<&[f32]>,
+        sum_out: &mut [f32],
+    ) {
+        use std::arch::aarch64::*;
+
+        unsafe {
+            let n = x.len();
+            let xp = x.as_ptr();
+            let sp = skip.as_ptr();
+            let op = sum_out.as_mut_ptr();
+            let bp = bias.map(|b| b.as_ptr());
+            let zero = vdupq_n_f32(0.0);
+            let mut i = 0;
+            while i + 16 <= n {
+                let mut v0 = vaddq_f32(vld1q_f32(xp.add(i)), vld1q_f32(sp.add(i)));
+                let mut v1 = vaddq_f32(vld1q_f32(xp.add(i + 4)), vld1q_f32(sp.add(i + 4)));
+                let mut v2 = vaddq_f32(vld1q_f32(xp.add(i + 8)), vld1q_f32(sp.add(i + 8)));
+                let mut v3 = vaddq_f32(vld1q_f32(xp.add(i + 12)), vld1q_f32(sp.add(i + 12)));
+                if let Some(bp) = bp {
+                    v0 = vaddq_f32(v0, vld1q_f32(bp.add(i)));
+                    v1 = vaddq_f32(v1, vld1q_f32(bp.add(i + 4)));
+                    v2 = vaddq_f32(v2, vld1q_f32(bp.add(i + 8)));
+                    v3 = vaddq_f32(v3, vld1q_f32(bp.add(i + 12)));
+                } else {
+                    v0 = vaddq_f32(v0, zero);
+                    v1 = vaddq_f32(v1, zero);
+                    v2 = vaddq_f32(v2, zero);
+                    v3 = vaddq_f32(v3, zero);
+                }
+                vst1q_f32(op.add(i), v0);
+                vst1q_f32(op.add(i + 4), v1);
+                vst1q_f32(op.add(i + 8), v2);
+                vst1q_f32(op.add(i + 12), v3);
+                i += 16;
+            }
+            while i + 4 <= n {
+                let mut v = vaddq_f32(vld1q_f32(xp.add(i)), vld1q_f32(sp.add(i)));
+                v = if let Some(bp) = bp {
+                    vaddq_f32(v, vld1q_f32(bp.add(i)))
+                } else {
+                    vaddq_f32(v, zero)
+                };
+                vst1q_f32(op.add(i), v);
+                i += 4;
+            }
+            while i < n {
+                *op.add(i) = *xp.add(i) + *sp.add(i) + bp.map_or(0.0, |b| *b.add(i));
+                i += 1;
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn normalize_affine_row_avx512(
+        x: &[f32],
+        mean: f32,
+        inv_std: f32,
+        scale: &[f32],
+        beta: Option<&[f32]>,
+        dst: *mut f32,
+    ) {
+        use std::arch::x86_64::*;
+
+        unsafe {
+            let n = x.len();
+            let xp = x.as_ptr();
+            let sp = scale.as_ptr();
+            let bp = beta.map(|b| b.as_ptr());
+            let mean_v = _mm512_set1_ps(mean);
+            let inv_v = _mm512_set1_ps(inv_std);
+            let mut i = 0;
+            while i + 16 <= n {
+                let norm = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(xp.add(i)), mean_v), inv_v);
+                let mut out = _mm512_mul_ps(norm, _mm512_loadu_ps(sp.add(i)));
+                if let Some(bp) = bp {
+                    out = _mm512_add_ps(out, _mm512_loadu_ps(bp.add(i)));
+                }
+                _mm512_storeu_ps(dst.add(i), out);
+                i += 16;
+            }
+            normalize_affine_row_scalar(
+                &x[i..],
+                mean,
+                inv_std,
+                &scale[i..],
+                beta.map(|b| &b[i..]),
+                dst.add(i),
+            );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn normalize_affine_row_avx2(
+        x: &[f32],
+        mean: f32,
+        inv_std: f32,
+        scale: &[f32],
+        beta: Option<&[f32]>,
+        dst: *mut f32,
+    ) {
+        use std::arch::x86_64::*;
+
+        unsafe {
+            let n = x.len();
+            let xp = x.as_ptr();
+            let sp = scale.as_ptr();
+            let bp = beta.map(|b| b.as_ptr());
+            let mean_v = _mm256_set1_ps(mean);
+            let inv_v = _mm256_set1_ps(inv_std);
+            let mut i = 0;
+            while i + 8 <= n {
+                let norm = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(xp.add(i)), mean_v), inv_v);
+                let mut out = _mm256_mul_ps(norm, _mm256_loadu_ps(sp.add(i)));
+                if let Some(bp) = bp {
+                    out = _mm256_add_ps(out, _mm256_loadu_ps(bp.add(i)));
+                }
+                _mm256_storeu_ps(dst.add(i), out);
+                i += 8;
+            }
+            normalize_affine_row_scalar(
+                &x[i..],
+                mean,
+                inv_std,
+                &scale[i..],
+                beta.map(|b| &b[i..]),
+                dst.add(i),
+            );
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    unsafe fn normalize_affine_row_neon(
+        x: &[f32],
+        mean: f32,
+        inv_std: f32,
+        scale: &[f32],
+        beta: Option<&[f32]>,
+        dst: *mut f32,
+    ) {
+        use std::arch::aarch64::*;
+
+        unsafe {
+            let n = x.len();
+            let xp = x.as_ptr();
+            let sp = scale.as_ptr();
+            let bp = beta.map(|b| b.as_ptr());
+            let mean_v = vdupq_n_f32(mean);
+            let inv_v = vdupq_n_f32(inv_std);
+            let mut i = 0;
+            while i + 16 <= n {
+                let n0 = vmulq_f32(vsubq_f32(vld1q_f32(xp.add(i)), mean_v), inv_v);
+                let n1 = vmulq_f32(vsubq_f32(vld1q_f32(xp.add(i + 4)), mean_v), inv_v);
+                let n2 = vmulq_f32(vsubq_f32(vld1q_f32(xp.add(i + 8)), mean_v), inv_v);
+                let n3 = vmulq_f32(vsubq_f32(vld1q_f32(xp.add(i + 12)), mean_v), inv_v);
+                let mut o0 = vmulq_f32(n0, vld1q_f32(sp.add(i)));
+                let mut o1 = vmulq_f32(n1, vld1q_f32(sp.add(i + 4)));
+                let mut o2 = vmulq_f32(n2, vld1q_f32(sp.add(i + 8)));
+                let mut o3 = vmulq_f32(n3, vld1q_f32(sp.add(i + 12)));
+                if let Some(bp) = bp {
+                    o0 = vaddq_f32(o0, vld1q_f32(bp.add(i)));
+                    o1 = vaddq_f32(o1, vld1q_f32(bp.add(i + 4)));
+                    o2 = vaddq_f32(o2, vld1q_f32(bp.add(i + 8)));
+                    o3 = vaddq_f32(o3, vld1q_f32(bp.add(i + 12)));
+                }
+                vst1q_f32(dst.add(i), o0);
+                vst1q_f32(dst.add(i + 4), o1);
+                vst1q_f32(dst.add(i + 8), o2);
+                vst1q_f32(dst.add(i + 12), o3);
+                i += 16;
+            }
+            while i + 4 <= n {
+                let norm = vmulq_f32(vsubq_f32(vld1q_f32(xp.add(i)), mean_v), inv_v);
+                let mut out = vmulq_f32(norm, vld1q_f32(sp.add(i)));
+                if let Some(bp) = bp {
+                    out = vaddq_f32(out, vld1q_f32(bp.add(i)));
+                }
+                vst1q_f32(dst.add(i), out);
+                i += 4;
+            }
+            while i < n {
+                let mut out = ((*xp.add(i) - mean) * inv_std) * *sp.add(i);
+                if let Some(bp) = bp {
+                    out += *bp.add(i);
+                }
+                dst.add(i).write(out);
+                i += 1;
+            }
         }
     }
 }
@@ -1652,5 +2685,517 @@ mod tests {
             kernel.execute_prepared(&inputs, &mut [out]).unwrap();
             assert_eq!(shared, expected);
         }
+    }
+
+    #[test]
+    fn layernorm_serial_uninit_direct_write_and_numerical_edge_cases() {
+        use onnx_runtime_ep_api::DevicePtrMut;
+        use onnx_runtime_ir::DeviceId;
+
+        // Small serial shape (< MIN_PARALLEL_LAYERNORM_ELEMENTS) exercises
+        // genuinely uninitialized `MaybeUninit<f32>` direct writes without
+        // touching OS topology discovery (Miri-portable on macOS and Linux).
+        let groups = 2usize;
+        let norm_size = 19usize;
+        let count = groups * norm_size;
+        let x_data: Vec<f32> = (0..count).map(|i| (i as f32 - 19.0) * 0.25).collect();
+        let scale_data: Vec<f32> = (0..norm_size).map(|i| 0.5 + i as f32 * 0.1).collect();
+        let beta_data: Vec<f32> = (0..norm_size).map(|i| -0.25 + i as f32 * 0.05).collect();
+        let x = Owned::f32(&[groups, norm_size], &x_data);
+        let scale = Owned::f32(&[norm_size], &scale_data);
+        let beta = Owned::f32(&[norm_size], &beta_data);
+
+        let mut uninit_out: Vec<MaybeUninit<f32>> = vec![MaybeUninit::uninit(); count];
+        let out_shape = [groups, norm_size];
+        let out_strides = [norm_size as i64, 1];
+        let y_uninit_view = TensorMut::new(
+            DevicePtrMut(uninit_out.as_mut_ptr().cast()),
+            DataType::Float32,
+            &out_shape,
+            &out_strides,
+            DeviceId::cpu(),
+        );
+        let poison = 0x7fc0_beef_u32;
+        let mut ws_backing = vec![poison; count];
+        let ws = WorkspaceView::new(
+            DevicePtrMut(ws_backing.as_mut_ptr().cast()),
+            count * size_of::<f32>(),
+        );
+        standard()
+            .execute_in_context(
+                &[x.view(), scale.view(), beta.view()],
+                &mut [y_uninit_view],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(ws), None),
+            )
+            .unwrap();
+        assert!(ws_backing.iter().all(|&v| v == poison));
+        let direct_got: Vec<f32> = uninit_out
+            .into_iter()
+            .map(|slot| unsafe { slot.assume_init() })
+            .collect();
+        let mut y_staged = Owned::zeros_f32(&[groups, norm_size]);
+        let mut mean_out = Owned::zeros_f32(&[groups, 1]);
+        let mut inv_out = Owned::zeros_f32(&[groups, 1]);
+        standard()
+            .execute_prepared(
+                &[x.view(), scale.view(), beta.view()],
+                &mut [y_staged.view_mut(), mean_out.view_mut(), inv_out.view_mut()],
+            )
+            .unwrap();
+        assert_eq!(
+            direct_got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            y_staged
+                .to_f32()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+        );
+
+        // Constant rows across Float32, Float16, and BFloat16 (including prime
+        // widths like 3 and 7) must normalize to exact zero (no reciprocal drift).
+        for (dtype, width, val) in [
+            (DataType::Float32, 3usize, 0.1f32),
+            (DataType::Float16, 7, 60_000.0f32),
+            (DataType::BFloat16, 7, 43_776.0f32),
+        ] {
+            // `half::f16::from_f32` uses inline `fcvt` assembly on AArch64, which
+            // Miri cannot execute; x86_64 Miri and all native runs exercise it.
+            if cfg!(all(target_arch = "aarch64", miri)) && dtype == DataType::Float16 {
+                continue;
+            }
+            let cx = affine_owned(dtype, &[1, width], &vec![val; width]);
+            let cs = affine_owned(dtype, &[width], &vec![1.0; width]);
+            let mut cy = Owned::zeros(dtype, &[1, width]);
+            let mut cm = Owned::zeros_f32(&[1, 1]);
+            let mut ci = Owned::zeros_f32(&[1, 1]);
+            standard()
+                .execute_prepared(
+                    &[cx.view(), cs.view()],
+                    &mut [cy.view_mut(), cm.view_mut(), ci.view_mut()],
+                )
+                .unwrap();
+            assert_eq!(cm.to_f32()[0], val, "{dtype:?} width={width}");
+            assert!(
+                affine_values(&cy).iter().all(|&v| v == 0.0),
+                "{dtype:?} width={width}: constant row produced {:?}",
+                affine_values(&cy)
+            );
+        }
+
+        // Opposing extreme values must cancel in f64 fallback instead of turning
+        // into NaN from intermediate lane overflow.
+        let mut extreme = vec![0.0f32; 32];
+        extreme[0] = 2e38;
+        extreme[1] = -2e38;
+        extreme[16] = 2e38;
+        extreme[17] = -2e38;
+        let ex = Owned::f32(&[1, 32], &extreme);
+        let es = Owned::f32(&[32], &[1.0; 32]);
+        let mut ey = Owned::zeros_f32(&[1, 32]);
+        let mut em = Owned::zeros_f32(&[1, 1]);
+        standard()
+            .execute_prepared(&[ex.view(), es.view()], &mut [ey.view_mut(), em.view_mut()])
+            .unwrap();
+        assert_eq!(em.to_f32()[0], 0.0);
+        assert!(ey.to_f32().iter().all(|v| !v.is_nan()));
+
+        // All-`-0.0` row preserves `Mean = -0.0` and `Y = +0.0` (`(-0.0 - -0.0) * inv_std`).
+        for width in [1usize, 4, 16, 32, 65] {
+            let nx = Owned::f32(&[1, width], &vec![-0.0f32; width]);
+            let ns = Owned::f32(&[width], &vec![1.0f32; width]);
+            let mut ny = Owned::zeros_f32(&[1, width]);
+            let mut nm = Owned::zeros_f32(&[1, 1]);
+            standard()
+                .execute_prepared(&[nx.view(), ns.view()], &mut [ny.view_mut(), nm.view_mut()])
+                .unwrap();
+            assert_eq!(
+                nm.to_f32()[0].to_bits(),
+                (-0.0f32).to_bits(),
+                "width={width}: mean of all -0.0 must be -0.0"
+            );
+            assert!(
+                ny.to_f32().iter().all(|v| v.to_bits() == 0),
+                "width={width}: Y of all -0.0 must be +0.0"
+            );
+        }
+
+        // Absent-bias `-0.0 + -0.0 + 0.0 == +0.0` across SIMD blocks and scalar tails.
+        let skip_kernel = LayerNormKernel::skip(1e-5);
+        for width in [1usize, 4, 7, 16, 19, 33, 67] {
+            let neg = Owned::f32(&[1, width], &vec![-0.0f32; width]);
+            let ones = Owned::f32(&[width], &vec![1.0f32; width]);
+            let mut y = Owned::zeros_f32(&[1, width]);
+            let mut sum = Owned::f32(&[1, width], &vec![-1.0f32; width]);
+            let mut mean = Owned::zeros_f32(&[1, 1]);
+            let mut inv = Owned::zeros_f32(&[1, 1]);
+            skip_kernel
+                .execute_prepared(
+                    &[neg.view(), neg.view(), ones.view()],
+                    &mut [
+                        y.view_mut(),
+                        mean.view_mut().mark_absent(),
+                        inv.view_mut().mark_absent(),
+                        sum.view_mut(),
+                    ],
+                )
+                .unwrap();
+            assert!(
+                sum.to_f32().iter().all(|v| v.to_bits() == 0),
+                "width {width}: absent bias must preserve +0.0 bits"
+            );
+        }
+
+        // NaN propagation across vector and tail lanes.
+        for pos in [0usize, 3, 4, 7, 8, 15, 16, 18] {
+            let mut row = vec![1.0f32; 19];
+            row[pos] = f32::NAN;
+            let x = Owned::f32(&[1, 19], &row);
+            let s = Owned::f32(&[19], &[1.0; 19]);
+            let mut y = Owned::zeros_f32(&[1, 19]);
+            standard()
+                .execute_prepared(&[x.view(), s.view()], &mut [y.view_mut()])
+                .unwrap();
+            assert!(
+                y.to_f32().iter().all(|v| v.is_nan()),
+                "NaN at pos {pos} must propagate across the normalized row"
+            );
+        }
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn layernorm_direct_write_and_parallel_prefill_preserve_uninit_safety_and_untouched_workspace()
+    {
+        use onnx_runtime_ep_api::DevicePtrMut;
+        use onnx_runtime_ir::DeviceId;
+
+        let groups = 64usize;
+        let norm_size = 513usize; // crosses 16K parallel threshold and all SIMD tails
+        let count = groups * norm_size;
+        let x_data: Vec<f32> = (0..count)
+            .map(|i| ((i * 29 % 199) as f32 - 99.0) * 0.03125)
+            .collect();
+        let scale_data: Vec<f32> = (0..norm_size)
+            .map(|i| 0.5 + (i % 17) as f32 * 0.0625)
+            .collect();
+        let beta_data: Vec<f32> = (0..norm_size)
+            .map(|i| ((i % 23) as f32 - 11.0) * 0.03125)
+            .collect();
+
+        let x = Owned::f32(&[groups, norm_size], &x_data);
+        let scale = Owned::f32(&[norm_size], &scale_data);
+        let beta = Owned::f32(&[norm_size], &beta_data);
+
+        // Truly uninitialized output buffer (simulates fresh HostAllocator memory).
+        let mut uninit_out: Vec<MaybeUninit<f32>> = vec![MaybeUninit::uninit(); count];
+        let out_shape = [groups, norm_size];
+        let out_strides = [norm_size as i64, 1];
+        let y_uninit_view = TensorMut::new(
+            DevicePtrMut(uninit_out.as_mut_ptr().cast()),
+            DataType::Float32,
+            &out_shape,
+            &out_strides,
+            DeviceId::cpu(),
+        );
+
+        let poison = 0x7fc0_beef_u32;
+        let mut ws_backing = vec![poison; count];
+        let ws = WorkspaceView::new(
+            DevicePtrMut(ws_backing.as_mut_ptr().cast()),
+            count * size_of::<f32>(),
+        );
+        standard()
+            .execute_in_context(
+                &[x.view(), scale.view(), beta.view()],
+                &mut [y_uninit_view],
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(ws), None),
+            )
+            .unwrap();
+        assert!(
+            ws_backing.iter().all(|&v| v == poison),
+            "direct-write fast path must leave workspace untouched"
+        );
+
+        // SAFETY: `execute_in_context` initialized all `count` slots.
+        let direct_got: Vec<f32> = uninit_out
+            .into_iter()
+            .map(|slot| unsafe { slot.assume_init() })
+            .collect();
+
+        // Compare bit-for-bit against the workspace-staged stats path and closely against f64.
+        let mut y_staged = Owned::zeros_f32(&[groups, norm_size]);
+        let mut mean_out = Owned::zeros_f32(&[groups, 1]);
+        let mut inv_out = Owned::zeros_f32(&[groups, 1]);
+        standard()
+            .execute_prepared(
+                &[x.view(), scale.view(), beta.view()],
+                &mut [y_staged.view_mut(), mean_out.view_mut(), inv_out.view_mut()],
+            )
+            .unwrap();
+        assert_eq!(
+            direct_got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            y_staged
+                .to_f32()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            "parallel direct-write and staged stats paths must be bit-identical"
+        );
+
+        for g in 0..groups {
+            let row = &x_data[g * norm_size..(g + 1) * norm_size];
+            let m = row.iter().map(|&v| f64::from(v)).sum::<f64>() / norm_size as f64;
+            let v = row.iter().map(|&v| (f64::from(v) - m).powi(2)).sum::<f64>() / norm_size as f64;
+            let inv = 1.0 / (v + 1e-5_f64).sqrt();
+            for e in 0..norm_size {
+                let want = (f64::from(row[e]) - m) * inv * f64::from(scale_data[e])
+                    + f64::from(beta_data[e]);
+                let got = f64::from(direct_got[g * norm_size + e]);
+                assert!(
+                    (got - want).abs() < 1e-5,
+                    "group {g} elem {e}: got {got} vs f64 {want}"
+                );
+            }
+        }
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn skip_layernorm_parallel_tail_widths_and_non_finite_values() {
+        let kernel = LayerNormKernel::skip(1e-5);
+        // Parallel path (>16K elements, 64 groups over 32-row min chunks = 2+ worker tasks)
+        // with non-multiple-of-16 width, with/without bias, and with/without output 3 (sum).
+        let groups = 64usize;
+        let norm_size = 515usize;
+        let count = groups * norm_size;
+        let x_data: Vec<f32> = (0..count)
+            .map(|i| ((i * 17 % 101) as f32 - 50.0) * 0.0625)
+            .collect();
+        let skip_data: Vec<f32> = (0..count)
+            .map(|i| ((i * 31 % 89) as f32 - 44.0) * 0.0625)
+            .collect();
+        let scale_data: Vec<f32> = (0..norm_size)
+            .map(|i| 0.75 + (i % 13) as f32 * 0.05)
+            .collect();
+        let beta_data: Vec<f32> = (0..norm_size)
+            .map(|i| ((i % 19) as f32 - 9.0) * 0.03)
+            .collect();
+        let bias_data: Vec<f32> = (0..norm_size)
+            .map(|i| ((i % 11) as f32 - 5.0) * 0.02)
+            .collect();
+
+        let x = Owned::f32(&[groups, norm_size], &x_data);
+        let skip = Owned::f32(&[groups, norm_size], &skip_data);
+        let scale = Owned::f32(&[norm_size], &scale_data);
+        let beta = Owned::f32(&[norm_size], &beta_data);
+        let bias = Owned::f32(&[norm_size], &bias_data);
+
+        for with_bias in [false, true] {
+            let mut y = Owned::zeros_f32(&[groups, norm_size]);
+            let mut y_no_sum = Owned::zeros_f32(&[groups, norm_size]);
+            let mut y_with_stats = Owned::zeros_f32(&[groups, norm_size]);
+            let mut sum = Owned::zeros_f32(&[groups, norm_size]);
+            let mut mean = Owned::zeros_f32(&[groups, 1]);
+            let mut inv = Owned::zeros_f32(&[groups, 1]);
+            let inputs_with = [
+                x.view(),
+                skip.view(),
+                scale.view(),
+                beta.view(),
+                bias.view(),
+            ];
+            let inputs_without = [x.view(), skip.view(), scale.view(), beta.view()];
+            let active_inputs: &[TensorView] = if with_bias {
+                &inputs_with
+            } else {
+                &inputs_without
+            };
+            kernel
+                .execute_prepared(
+                    active_inputs,
+                    &mut [
+                        y.view_mut(),
+                        mean.view_mut().mark_absent(),
+                        inv.view_mut().mark_absent(),
+                        sum.view_mut(),
+                    ],
+                )
+                .unwrap();
+            // Omitting output 3 (`sum`) must produce bit-identical `Y`.
+            kernel
+                .execute_prepared(active_inputs, &mut [y_no_sum.view_mut()])
+                .unwrap();
+            assert_eq!(
+                y.to_f32().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                y_no_sum
+                    .to_f32()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                "with_bias={with_bias}: omitting sum output must not alter Y"
+            );
+            // Requesting optional stats must produce bit-identical `Y`.
+            kernel
+                .execute_prepared(
+                    active_inputs,
+                    &mut [y_with_stats.view_mut(), mean.view_mut(), inv.view_mut()],
+                )
+                .unwrap();
+            assert_eq!(
+                y.to_f32().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                y_with_stats
+                    .to_f32()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                "with_bias={with_bias}: requesting optional stats must not alter Y"
+            );
+            let got_y = y.to_f32();
+            let got_sum = sum.to_f32();
+            for g in 0..groups {
+                let mut row_sum = Vec::with_capacity(norm_size);
+                for (e, &bias_elem) in bias_data.iter().enumerate() {
+                    let idx = g * norm_size + e;
+                    let s = x_data[idx] + skip_data[idx] + if with_bias { bias_elem } else { 0.0 };
+                    assert_eq!(got_sum[idx].to_bits(), s.to_bits());
+                    row_sum.push(s);
+                }
+                let m = row_sum.iter().map(|&v| f64::from(v)).sum::<f64>() / norm_size as f64;
+                let v = row_sum
+                    .iter()
+                    .map(|&v| (f64::from(v) - m).powi(2))
+                    .sum::<f64>()
+                    / norm_size as f64;
+                let r = 1.0 / (v + 1e-5_f64).sqrt();
+                for e in 0..norm_size {
+                    let want = (f64::from(row_sum[e]) - m) * r * f64::from(scale_data[e])
+                        + f64::from(beta_data[e]);
+                    assert!(
+                        (f64::from(got_y[g * norm_size + e]) - want).abs() < 2e-5,
+                        "with_bias={with_bias} g={g} e={e}"
+                    );
+                }
+            }
+        }
+
+        // Absent-bias `-0.0 + -0.0 + 0.0 == +0.0` across SIMD blocks and scalar tails.
+        for width in [1usize, 4, 7, 16, 19, 33, 67] {
+            let neg = Owned::f32(&[1, width], &vec![-0.0f32; width]);
+            let ones = Owned::f32(&[width], &vec![1.0f32; width]);
+            let mut y = Owned::zeros_f32(&[1, width]);
+            let mut sum = Owned::f32(&[1, width], &vec![-1.0f32; width]);
+            let mut mean = Owned::zeros_f32(&[1, 1]);
+            let mut inv = Owned::zeros_f32(&[1, 1]);
+            kernel
+                .execute_prepared(
+                    &[neg.view(), neg.view(), ones.view()],
+                    &mut [
+                        y.view_mut(),
+                        mean.view_mut().mark_absent(),
+                        inv.view_mut().mark_absent(),
+                        sum.view_mut(),
+                    ],
+                )
+                .unwrap();
+            assert!(
+                sum.to_f32().iter().all(|v| v.to_bits() == 0),
+                "width {width}: absent bias must preserve +0.0 bits"
+            );
+        }
+
+        // NaN propagation across vector and tail lanes.
+        for pos in [0usize, 3, 4, 7, 8, 15, 16, 18] {
+            let mut row = vec![1.0f32; 19];
+            row[pos] = f32::NAN;
+            let x = Owned::f32(&[1, 19], &row);
+            let s = Owned::f32(&[19], &[1.0; 19]);
+            let mut y = Owned::zeros_f32(&[1, 19]);
+            standard()
+                .execute_prepared(&[x.view(), s.view()], &mut [y.view_mut()])
+                .unwrap();
+            assert!(
+                y.to_f32().iter().all(|v| v.is_nan()),
+                "NaN at pos {pos} must propagate across the normalized row"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "timing micro-bench; run explicitly"]
+    fn bench_layernorm_row() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let groups = 64usize;
+        let norm_size = 1024usize;
+        let count = groups * norm_size;
+        let x_data: Vec<f32> = (0..count)
+            .map(|i| ((i * 29 % 199) as f32 - 99.0) * 0.03125)
+            .collect();
+        let scale_data: Vec<f32> = (0..norm_size)
+            .map(|i| 0.5 + (i % 17) as f32 * 0.0625)
+            .collect();
+        let beta_data: Vec<f32> = (0..norm_size)
+            .map(|i| ((i % 23) as f32 - 11.0) * 0.03125)
+            .collect();
+        let x = Owned::f32(&[groups, norm_size], &x_data);
+        let scale = Owned::f32(&[norm_size], &scale_data);
+        let beta = Owned::f32(&[norm_size], &beta_data);
+        let mut y = Owned::zeros_f32(&[groups, norm_size]);
+        let mut ws_backing = vec![0.0f32; count];
+        let ws = WorkspaceView::new(
+            onnx_runtime_ep_api::DevicePtrMut(ws_backing.as_mut_ptr().cast()),
+            count * size_of::<f32>(),
+        );
+        let kernel = standard();
+
+        // Scalar serial baseline for direct comparison.
+        let mut y_scalar = vec![0.0f32; count];
+        let run_scalar = |out: &mut [f32]| {
+            for (g, slice) in x_data.chunks_exact(norm_size).enumerate() {
+                let base = g * norm_size;
+                let mean = slice.iter().sum::<f32>() / norm_size as f32;
+                let var =
+                    slice.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / norm_size as f32;
+                let inv_std = 1.0 / (var + 1e-5f32).sqrt();
+                for e in 0..norm_size {
+                    out[base + e] = ((slice[e] - mean) * inv_std) * scale_data[e] + beta_data[e];
+                }
+            }
+        };
+
+        let iters = 2_000;
+        for _ in 0..100 {
+            run_scalar(black_box(&mut y_scalar));
+            kernel
+                .execute_in_context(
+                    black_box(&[x.view(), scale.view(), beta.view()]),
+                    &mut [y.view_mut()],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(ws), None),
+                )
+                .unwrap();
+        }
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            run_scalar(black_box(&mut y_scalar));
+        }
+        let scalar_us = t0.elapsed().as_nanos() as f64 / (iters as f64 * 1000.0);
+
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            kernel
+                .execute_in_context(
+                    black_box(&[x.view(), scale.view(), beta.view()]),
+                    &mut [y.view_mut()],
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(ws), None),
+                )
+                .unwrap();
+        }
+        let fast_us = t1.elapsed().as_nanos() as f64 / (iters as f64 * 1000.0);
+        println!(
+            "LayerNorm([64, 1024]): scalar-serial {scalar_us:.2} us/call, \
+             direct-SIMD-parallel {fast_us:.2} us/call ({:.2}x)",
+            scalar_us / fast_us
+        );
     }
 }

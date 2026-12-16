@@ -57,7 +57,7 @@ pub(super) fn analyze(
         .collect();
     let mut result: HashMap<ValueId, DecodedParameter> = HashMap::new();
     for (_, node) in graph.nodes().iter() {
-        let Ok(pattern) = PackedMatMul::recognize(graph, node, &captured, |format| {
+        let block_layout = |format: &str| {
             crate::dequantize_packed::Format::parse(format).and_then(|format| {
                 matches!(
                     format,
@@ -65,7 +65,10 @@ pub(super) fn analyze(
                 )
                 .then(|| format.block())
             })
-        }) else {
+        };
+        let Ok(pattern) = PackedMatMul::recognize(graph, node, &captured, block_layout)
+            .or_else(|_| PackedMatMul::recognize_verified_gguf(graph, node, block_layout))
+        else {
             continue;
         };
         let Some(name) = selected.get(&pattern.weight) else {
@@ -105,6 +108,7 @@ pub(super) fn analyze(
         if graph
             .model_functions
             .contains_key(&crate::ModelFunctionKey::from_node(node))
+            && crate::packed_matmul::verified_packed_mul_mat(graph, node).is_none()
         {
             return Err(refusal(
                 name,
@@ -522,5 +526,208 @@ mod tests {
                 .err()
                 .expect("crossed application must refuse");
         assert!(error.to_string().contains("same operation"), "{error}");
+    }
+
+    fn canonical_packed_mul_mat_body(
+        format: crate::dequantize_packed::Format,
+        n: usize,
+        k: usize,
+    ) -> Graph {
+        let mut body = Graph::new();
+        body.set_opset_import(String::new(), 29);
+        let x_in = body.create_named_value("X", DataType::Float32, vec![]);
+        let w_in = body.create_named_value("W", DataType::Uint8, vec![]);
+        body.add_input(x_in);
+        body.add_input(w_in);
+        let decoded = body.create_named_value("decoded", DataType::Float32, static_shape([n, k]));
+        let transposed =
+            body.create_named_value("transposed", DataType::Float32, static_shape([k, n]));
+        let y_out = body.create_named_value("Y", DataType::Float32, vec![]);
+        body.add_output(y_out);
+
+        let mut dq = Node::new(
+            NodeId(0),
+            "DequantizePacked",
+            vec![Some(w_in)],
+            vec![decoded],
+        );
+        dq.attributes.insert(
+            "format".into(),
+            Attribute::String(format.name().as_bytes().to_vec()),
+        );
+        dq.attributes
+            .insert("shape".into(), Attribute::Ints(vec![n as i64, k as i64]));
+        body.insert_node(dq);
+
+        let mut tr = Node::new(
+            NodeId(0),
+            "Transpose",
+            vec![Some(decoded)],
+            vec![transposed],
+        );
+        tr.attributes
+            .insert("perm".into(), Attribute::Ints(vec![1, 0]));
+        body.insert_node(tr);
+
+        body.insert_node(Node::new(
+            NodeId(0),
+            "MatMul",
+            vec![Some(x_in), Some(transposed)],
+            vec![y_out],
+        ));
+        body
+    }
+
+    #[test]
+    fn verified_pkg_gguf_mul_mat_is_admitted_and_tampered_function_is_refused() {
+        for format in [
+            crate::dequantize_packed::Format::Q8_0,
+            crate::dequantize_packed::Format::Q4K,
+        ] {
+            let (width, block_bytes) = format.block();
+            let (n, k) = (2usize, width);
+            let packed_bytes = n * (k / width) * block_bytes;
+            let mut graph = Graph::new();
+            graph.ir_version = Some(10);
+            graph.set_opset_import(String::new(), 29);
+            graph.set_opset_import(
+                crate::gguf_functions::DOMAIN,
+                crate::gguf_functions::VERSION as u64,
+            );
+            let activation =
+                graph.create_named_value("activation", DataType::Float32, static_shape([1, k]));
+            graph.add_input(activation);
+            let weight = graph.create_named_value(
+                "original.weight",
+                DataType::Uint8,
+                static_shape([packed_bytes]),
+            );
+            graph.set_initializer(
+                weight,
+                WeightRef::Inline(
+                    TensorData::from_raw(
+                        DataType::Uint8,
+                        vec![packed_bytes],
+                        vec![0; packed_bytes],
+                    )
+                    .into(),
+                ),
+            );
+            let output =
+                graph.create_named_value("projection", DataType::Float32, static_shape([1, n]));
+            graph.add_output(output);
+
+            let func = crate::gguf_functions::packed_mul_mat_typed(
+                format,
+                n as i64,
+                k as i64,
+                DataType::Float32,
+                DataType::Float32,
+            )
+            .unwrap();
+            let key = crate::ModelFunctionKey::from_function(&func);
+            let mut call = Node::new(
+                NodeId(0),
+                func.name.as_str(),
+                vec![Some(activation), Some(weight)],
+                vec![output],
+            );
+            call.set_domain(func.domain.clone());
+            call.overload = func.overload.clone();
+            call.version = Some(crate::gguf_functions::VERSION);
+            graph.insert_node(call);
+            graph.model_functions.insert(
+                key.clone(),
+                crate::ModelFunction {
+                    declaration: func,
+                    body: canonical_packed_mul_mat_body(format, n, k),
+                },
+            );
+            crate::gguf_functions::stamp_verified_in_graph(&mut graph);
+
+            let param = inspect_complete_linear_parameter(&graph, "original.weight").unwrap();
+            assert_eq!(param.rows(), n);
+            assert_eq!(param.columns(), k);
+            assert!(param.streaming.is_some());
+            assert_eq!(param.uses.len(), 1);
+
+            // Tampering with the declaration must fail closed even with a stale tag.
+            let mut tampered_decl = graph.clone();
+            tampered_decl
+                .model_functions
+                .get_mut(&key)
+                .unwrap()
+                .declaration
+                .node
+                .clear();
+            assert!(
+                inspect_complete_linear_parameter(&tampered_decl, "original.weight").is_err(),
+                "tampered pkg.gguf ModelFunction declaration must be rejected"
+            );
+
+            // Tampering with the executable IR body must fail closed.
+            let mut tampered_body = graph.clone();
+            tampered_body.model_functions.get_mut(&key).unwrap().body = Graph::new();
+            assert!(
+                inspect_complete_linear_parameter(&tampered_body, "original.weight").is_err(),
+                "tampered pkg.gguf ModelFunction body must be rejected"
+            );
+
+            // Removing the catalog entry while keeping a stale tag must fail closed.
+            let mut missing_catalog = graph.clone();
+            missing_catalog.model_functions.clear();
+            assert!(
+                inspect_complete_linear_parameter(&missing_catalog, "original.weight").is_err(),
+                "stale tag without catalog entry must be rejected"
+            );
+
+            // Shadowing a primitive op (MatMul) in model_functions must fail closed.
+            let mut shadowed = graph.clone();
+            let shadow_decl = crate::onnx::FunctionProto {
+                domain: String::new(),
+                name: "MatMul".into(),
+                ..Default::default()
+            };
+            let shadow_key = crate::ModelFunctionKey::from_function(&shadow_decl);
+            shadowed.model_functions.insert(
+                shadow_key,
+                crate::ModelFunction {
+                    declaration: shadow_decl,
+                    body: Graph::new(),
+                },
+            );
+            assert!(
+                inspect_complete_linear_parameter(&shadowed, "original.weight").is_err(),
+                "shadowed primitive in model_functions must be rejected"
+            );
+
+            // Contradictory output geometry must fail closed.
+            let mut bad_output = graph.clone();
+            bad_output
+                .value_mut(output)
+                .set_shape(static_shape([1, n + 1]));
+            assert!(
+                inspect_complete_linear_parameter(&bad_output, "original.weight").is_err(),
+                "contradictory output shape must be rejected"
+            );
+
+            // Extra non-linear consumer on the same packed weight must still fail closed.
+            let mut extra_use = graph;
+            let leaked = extra_use.create_named_value(
+                "leaked",
+                DataType::Uint8,
+                static_shape([packed_bytes]),
+            );
+            extra_use.insert_node(Node::new(
+                NodeId(0),
+                "Identity",
+                vec![Some(weight)],
+                vec![leaked],
+            ));
+            assert!(
+                inspect_complete_linear_parameter(&extra_use, "original.weight").is_err(),
+                "extra consumer on packed weight must fail complete-source admission"
+            );
+        }
     }
 }

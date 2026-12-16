@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.18",
+  "schema_version": "v1",
   "package": {
     "infill": {
       "prefix_token": "<P>",

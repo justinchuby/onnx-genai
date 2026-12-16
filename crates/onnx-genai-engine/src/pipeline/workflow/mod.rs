@@ -18,8 +18,8 @@ mod streaming_audio;
 type ResolvedComponentInvocation<'a> = (
     &'a str,
     &'a onnx_genai_metadata::WorkflowComponent,
-    std::collections::BTreeMap<String, String>,
-    std::collections::BTreeMap<String, String>,
+    std::borrow::Cow<'a, std::collections::BTreeMap<String, String>>,
+    std::borrow::Cow<'a, std::collections::BTreeMap<String, String>>,
 );
 
 struct ActiveAdapterContextGuard<'a>(
@@ -51,6 +51,7 @@ pub fn is_missing_required_input(error: &anyhow::Error) -> bool {
 
 mod device_bridge;
 mod execution;
+mod fast_index;
 use device_bridge::*;
 pub(crate) use device_bridge::{
     ComponentBindingKey, ComponentOutputKey, SessionLeaseGuard, StableComponentBinding,
@@ -64,6 +65,9 @@ pub(crate) use execution::WorkflowNodeRequest;
 use execution::{
     ControlledWorkflowHost, abort_workflow_turn, publish_pending_provisional_publications,
     publish_terminal_transaction_outcome, publish_terminal_transaction_outcome_to_host,
+};
+pub(crate) use fast_index::{
+    EMPTY_SYMBOL_SET, WorkflowFastIndex, analyze_loop, upsert_tensor_value,
 };
 
 impl WorkflowRuntime {

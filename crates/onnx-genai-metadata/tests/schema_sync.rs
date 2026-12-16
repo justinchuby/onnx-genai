@@ -31,21 +31,48 @@ fn generated_schema_preserves_all_root_constraints() {
     let schema: serde_json::Value =
         serde_json::from_str(&inference_metadata_schema_json().expect("schema serializes"))
             .expect("generated schema is JSON");
-    let constraints = schema["allOf"].as_array().expect("root allOf array");
 
-    // The published schema must forbid the retired `model.io` key outright, not
-    // merely beside a `pipeline`. `ModelCapabilities` does not deny unknown
-    // fields, so a producer validating against the schema alone would otherwise
-    // be told its package is valid and then find the loader refuses it — the
-    // schema and `parser::reject_retired_model_io` have to agree on what is
-    // loadable.
-    assert!(
-        constraints.iter().any(|constraint| {
-            constraint["not"]["required"] == serde_json::json!(["model"])
-                && constraint["not"]["properties"]["model"]["required"] == serde_json::json!(["io"])
-        }),
-        "the schema must reject model.io wherever it appears: {constraints:#?}"
+    // `ModelCapabilities` denies unknown fields directly, so retired `model.io`
+    // and `model.runtime_configurable` are rejected natively by the schema
+    // without a root `allOf` patch.
+    let model_caps = &schema["$defs"]["ModelCapabilities"];
+    assert_eq!(
+        model_caps["additionalProperties"],
+        serde_json::json!(false),
+        "ModelCapabilities must deny unknown fields directly: {model_caps:#?}"
     );
+    assert!(
+        model_caps["properties"]["io"].is_null(),
+        "retired model.io must not appear in ModelCapabilities"
+    );
+    assert!(
+        model_caps["properties"]["runtime_configurable"].is_null(),
+        "runtime_configurable must not appear in ModelCapabilities"
+    );
+
+    // Every core object definition must deny unknown fields.
+    for core_def in [
+        "ModelCapabilities",
+        "AttentionConfig",
+        "QuantizationIntent",
+        "HardwareRequirements",
+        "MixtureOfExpertsSpec",
+        "MoERouterSpec",
+        "PreprocessingSpec",
+        "VisionPreprocessingProgram",
+        "VisionTransform",
+        "AudioPreprocessingProgram",
+        "AudioTransform",
+        "GenerationDefaults",
+        "AdapterServiceContract",
+        "SessionLeaseContract",
+    ] {
+        assert_eq!(
+            schema["$defs"][core_def]["additionalProperties"],
+            serde_json::json!(false),
+            "core schema definition {core_def} must deny unknown fields"
+        );
+    }
 
     let serialized = serde_json::to_string(&schema).expect("schema serializes");
     for removed in [

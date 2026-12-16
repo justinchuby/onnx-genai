@@ -46,16 +46,7 @@ impl TensorContract {
     /// Whether two graph-visible contracts can share one representation
     /// without an explicit conversion component.
     pub(crate) fn representation_compatible_with(&self, other: &Self) -> bool {
-        fn normalize_dtype(dtype: &str) -> &str {
-            match dtype {
-                "fp32" => "float32",
-                "fp16" => "float16",
-                "bf16" => "bfloat16",
-                other => other,
-            }
-        }
-
-        normalize_dtype(&self.dtype) == normalize_dtype(&other.dtype)
+        self.dtype == other.dtype
             && self.rank() == other.rank()
             && self.batch_layout == other.batch_layout
             && self.padding == other.padding
@@ -424,11 +415,11 @@ pub enum DeviceKind {
 }
 
 /// Sound, component-centric workflow IR. Tensor math lives in invoked components.
-#[derive(Debug, Clone, PartialEq, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowSpec {
     /// Explicit storage lifetime required by private tensor-only invocations.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "workflow_storage_is_reusable")]
     pub storage_policy: WorkflowStoragePolicy,
     pub manifest: WorkflowManifest,
     #[serde(default)]
@@ -442,11 +433,7 @@ pub struct WorkflowSpec {
     /// reconciles every output stream together.
     #[serde(default, skip_serializing_if = "workflow_publication_is_commit_only")]
     pub publication_mode: WorkflowPublicationMode,
-    /// Whether `publication_mode` was explicitly authored rather than supplied
-    /// by the pre-v1.7 compatibility default.
-    #[doc(hidden)]
-    #[schemars(skip)]
-    pub publication_mode_authored: bool,
+    #[serde(default)]
     #[schemars(with = "BTreeMap<String, WorkflowComponent>")]
     pub components: WorkflowRegistry,
     #[serde(default)]
@@ -459,103 +446,12 @@ pub struct WorkflowSpec {
     pub steps: Vec<WorkflowStep>,
 }
 
+fn workflow_storage_is_reusable(policy: &WorkflowStoragePolicy) -> bool {
+    *policy == WorkflowStoragePolicy::Reusable
+}
+
 fn workflow_publication_is_commit_only(mode: &WorkflowPublicationMode) -> bool {
     *mode == WorkflowPublicationMode::CommitOnly
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WorkflowSpecWire {
-    #[serde(default)]
-    storage_policy: WorkflowStoragePolicy,
-    manifest: WorkflowManifest,
-    #[serde(default)]
-    inputs: BTreeMap<String, WorkflowInput>,
-    #[serde(default)]
-    outputs: BTreeMap<String, WorkflowOutput>,
-    #[serde(default)]
-    publication_mode: AuthoredWorkflowPublicationMode,
-    #[serde(default)]
-    components: BTreeMap<String, WorkflowComponent>,
-    #[serde(default)]
-    state: BTreeMap<String, WorkflowStateCell>,
-    #[serde(default)]
-    effects: BTreeMap<String, EffectContract>,
-    #[serde(default)]
-    serving: Option<ServingServiceContract>,
-    steps: Vec<WorkflowStep>,
-}
-
-#[derive(Default)]
-struct AuthoredWorkflowPublicationMode {
-    value: WorkflowPublicationMode,
-    authored: bool,
-}
-
-impl<'de> Deserialize<'de> for AuthoredWorkflowPublicationMode {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        Ok(Self {
-            value: WorkflowPublicationMode::deserialize(deserializer)?,
-            authored: true,
-        })
-    }
-}
-
-impl<'de> Deserialize<'de> for WorkflowSpec {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let wire = WorkflowSpecWire::deserialize(deserializer)?;
-        Ok(Self {
-            storage_policy: wire.storage_policy,
-            manifest: wire.manifest,
-            inputs: wire.inputs,
-            outputs: wire.outputs,
-            publication_mode: wire.publication_mode.value,
-            publication_mode_authored: wire.publication_mode.authored,
-            components: wire.components.into(),
-            state: wire.state,
-            effects: wire.effects,
-            serving: wire.serving,
-            steps: wire.steps,
-        })
-    }
-}
-
-impl Serialize for WorkflowSpec {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        use serde::ser::SerializeStruct as _;
-
-        let fields = 7
-            + usize::from(self.storage_policy != WorkflowStoragePolicy::Reusable)
-            + usize::from(self.publication_mode_authored)
-            + usize::from(self.serving.is_some());
-        let mut workflow = serializer.serialize_struct("WorkflowSpec", fields)?;
-        if self.storage_policy != WorkflowStoragePolicy::Reusable {
-            workflow.serialize_field("storage_policy", &self.storage_policy)?;
-        }
-        workflow.serialize_field("manifest", &self.manifest)?;
-        workflow.serialize_field("inputs", &self.inputs)?;
-        workflow.serialize_field("outputs", &self.outputs)?;
-        if self.publication_mode_authored {
-            workflow.serialize_field("publication_mode", &self.publication_mode)?;
-        }
-        workflow.serialize_field("components", &self.components)?;
-        workflow.serialize_field("state", &self.state)?;
-        workflow.serialize_field("effects", &self.effects)?;
-        if let Some(serving) = &self.serving {
-            workflow.serialize_field("serving", serving)?;
-        }
-        workflow.serialize_field("steps", &self.steps)?;
-        workflow.end()
-    }
 }
 
 /// Publication visibility selected for every output in a workflow turn.
@@ -630,10 +526,6 @@ pub struct AdapterServiceContract {
     pub portable_fallback: bool,
     #[serde(default)]
     pub artifacts: BTreeMap<String, AdapterArtifact>,
-    #[serde(default)]
-    pub cache: AdapterCacheContract,
-    #[serde(default)]
-    pub planning: AdapterPlanningContract,
 }
 
 /// Native request selections do not invent workflow SSA ports.
@@ -936,56 +828,6 @@ pub enum AdapterSourceParameterStorage {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct AdapterCacheContract {
-    #[serde(default = "default_adapter_cache_entries")]
-    pub max_entries: usize,
-    #[serde(default)]
-    pub eviction: AdapterEvictionPolicy,
-}
-
-impl Default for AdapterCacheContract {
-    fn default() -> Self {
-        Self {
-            max_entries: default_adapter_cache_entries(),
-            eviction: AdapterEvictionPolicy::default(),
-        }
-    }
-}
-
-fn default_adapter_cache_entries() -> usize {
-    16
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum AdapterEvictionPolicy {
-    #[default]
-    Lru,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct AdapterPlanningContract {
-    #[serde(default = "default_true")]
-    pub bucket_by_adapter_set: bool,
-    #[serde(default = "default_true")]
-    pub stable_buffers: bool,
-    #[serde(default = "default_true")]
-    pub invalidate_capture_on_eviction: bool,
-}
-
-impl Default for AdapterPlanningContract {
-    fn default() -> Self {
-        Self {
-            bucket_by_adapter_set: true,
-            stable_buffers: true,
-            invalidate_capture_on_eviction: true,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct WorkflowManifest {
     #[serde(default)]
     pub adapter_abis: BTreeMap<String, String>,
@@ -1088,23 +930,19 @@ pub enum WorkflowInputSource {
     Artifact { path: String },
 }
 
-#[derive(Debug, Clone, PartialEq, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowOutput {
     pub contract: TensorContract,
     pub role: WorkflowOutputRole,
     /// The sole publication family for this output boundary.
-    ///
-    /// The default preserves documents authored before output protocols were
-    /// introduced. New schema-versioned documents must state this field; see
-    /// the parser's version gate.
-    #[serde(default)]
+    /// Defaults to `materialized` when omitted.
+    #[serde(
+        default,
+        skip_serializing_if = "workflow_output_family_is_materialized"
+    )]
     pub family: WorkflowOutputFamily,
-    /// Whether `family` was explicitly authored rather than supplied by the
-    /// pre-v1.5 compatibility default.
-    #[doc(hidden)]
-    #[schemars(skip)]
-    pub family_authored: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_range: Option<PixelValueRange>,
     pub stage: OutputStage,
     /// Concrete media delivery contract for a post-processing output.
@@ -1113,90 +951,12 @@ pub struct WorkflowOutput {
     /// nor can it carry the sample rate and channel count required by an audio
     /// serving API. This remains architecture-neutral and intentionally contains
     /// no model-family identifiers or artifact fingerprints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<MediaOutputContract>,
 }
 
-/// Deserialization preserves the pre-output-protocol materialized behavior for
-/// documents whose schema version predates this field. The generated schema
-/// intentionally remains stricter: versioned output-protocol documents must
-/// state their family, which the parser enforces before this compatibility
-/// default is applied.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WorkflowOutputWire {
-    contract: TensorContract,
-    role: WorkflowOutputRole,
-    #[serde(default)]
-    family: AuthoredWorkflowOutputFamily,
-    #[serde(default)]
-    value_range: Option<PixelValueRange>,
-    stage: OutputStage,
-    #[serde(default)]
-    media: Option<MediaOutputContract>,
-}
-
-#[derive(Default)]
-struct AuthoredWorkflowOutputFamily {
-    value: WorkflowOutputFamily,
-    authored: bool,
-}
-
-impl<'de> Deserialize<'de> for AuthoredWorkflowOutputFamily {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        Ok(Self {
-            value: WorkflowOutputFamily::deserialize(deserializer)?,
-            authored: true,
-        })
-    }
-}
-
-impl<'de> Deserialize<'de> for WorkflowOutput {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let wire = WorkflowOutputWire::deserialize(deserializer)?;
-        Ok(Self {
-            contract: wire.contract,
-            role: wire.role,
-            family: wire.family.value,
-            family_authored: wire.family.authored,
-            value_range: wire.value_range,
-            stage: wire.stage,
-            media: wire.media,
-        })
-    }
-}
-
-impl Serialize for WorkflowOutput {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        use serde::ser::SerializeStruct as _;
-
-        let mut fields = 3;
-        fields += usize::from(self.family_authored);
-        fields += usize::from(self.value_range.is_some());
-        fields += usize::from(self.media.is_some());
-        let mut output = serializer.serialize_struct("WorkflowOutput", fields)?;
-        output.serialize_field("contract", &self.contract)?;
-        output.serialize_field("role", &self.role)?;
-        if self.family_authored {
-            output.serialize_field("family", &self.family)?;
-        }
-        if let Some(value_range) = &self.value_range {
-            output.serialize_field("value_range", value_range)?;
-        }
-        output.serialize_field("stage", &self.stage)?;
-        if let Some(media) = &self.media {
-            output.serialize_field("media", media)?;
-        }
-        output.end()
-    }
+fn workflow_output_family_is_materialized(family: &WorkflowOutputFamily) -> bool {
+    *family == WorkflowOutputFamily::Materialized
 }
 
 /// Publication semantics selected once for a workflow output.
@@ -1518,6 +1278,11 @@ pub enum WorkflowStep {
         inputs: BTreeMap<String, String>,
         #[serde(default)]
         outputs: BTreeMap<String, String>,
+        /// State service groups automatically wired to this component's matching
+        /// ports (binding each cell `<c>` on input and `<c>.next` on output for
+        /// read-write aliases). Expanded once at load time into canonical SSA.
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        state_groups: BTreeSet<String>,
     },
     Loop {
         #[serde(default)]
@@ -1531,6 +1296,10 @@ pub enum WorkflowStep {
         iteration: Option<Box<WorkflowLoopIteration>>,
         #[serde(default)]
         carried: Vec<WorkflowCarry>,
+        /// State service groups whose cells are automatically carried across
+        /// iterations (`cell: <c>, next: <c>.next`). Expanded once at load time.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        carried_groups: Vec<String>,
     },
     Branch {
         predicate: String,
@@ -1790,15 +1559,11 @@ pub enum ShapeRecurrence {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SessionLeaseContract {
     #[serde(default)]
     pub policy: SessionMutationPolicy,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ttl_seconds: Option<u64>,
-    #[serde(default)]
-    pub optimistic_metadata_version: bool,
     /// How this cell continues one invocation's work into the next.
     ///
     /// Absent means the lease is opaque: the runtime keeps the cell's value for
@@ -1843,7 +1608,7 @@ pub enum SessionMutationPolicy {
     CopyOnWrite,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ServingServiceContract {
     pub active: String,
@@ -1859,7 +1624,7 @@ pub struct ServingServiceContract {
 /// This declares what the state *means* and which graph ABI facts constrain the
 /// runtime. It never selects paged, shared-buffer, or separate storage, a slot
 /// allocation algorithm, a compaction algorithm, or a device.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StateServiceContract {
     #[serde(default)]
@@ -1867,7 +1632,7 @@ pub struct StateServiceContract {
 }
 
 /// One semantic group of model state sharing a kind, geometry, and graph ABI.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StateGroupContract {
     /// Semantic kind of the state in this group.
@@ -1934,6 +1699,109 @@ pub struct StateGroupContract {
     pub checkpoint: Option<StateCheckpointContract>,
     #[serde(default)]
     pub ports: BTreeMap<String, BTreeMap<String, StatePortAlias>>,
+    /// Compact layer-indexed port templates keyed by component name.
+    ///
+    /// Expanded once at load time into canonical `workflow.state` cells,
+    /// `ports`, and component port contracts (unless the component uses
+    /// graph-inferred ONNX ports).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub port_templates: BTreeMap<String, Vec<StatePortTemplate>>,
+}
+
+/// Layer index selector for a compact [`StatePortTemplate`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LayerIndices {
+    /// Contiguous range `[start, start + count)`.
+    Range {
+        #[serde(default)]
+        start: usize,
+        #[schemars(range(min = 1))]
+        count: usize,
+    },
+    /// Explicit ordered list of physical owner layer indices (e.g. `[4, 9, 14]`).
+    Explicit {
+        #[schemars(length(min = 1))]
+        indices: Vec<usize>,
+    },
+}
+
+impl LayerIndices {
+    /// Resolve layer indices in declared order, rejecting empty or duplicate lists.
+    pub fn resolve(&self, path: &str) -> Result<Vec<usize>, String> {
+        match self {
+            Self::Range { start, count } => {
+                if *count == 0 {
+                    return Err(format!(
+                        "{path}.layers.count must be at least 1; remove empty port templates"
+                    ));
+                }
+                let end = start.checked_add(*count).ok_or_else(|| {
+                    format!("{path}.layers range start={start} count={count} overflows usize")
+                })?;
+                Ok((*start..end).collect())
+            }
+            Self::Explicit { indices } => {
+                if indices.is_empty() {
+                    return Err(format!(
+                        "{path}.layers.indices must not be empty; declare at least one layer index"
+                    ));
+                }
+                let mut seen = BTreeSet::new();
+                for &index in indices {
+                    if !seen.insert(index) {
+                        return Err(format!(
+                            "{path}.layers.indices repeats layer index {index}; each layer must appear once"
+                        ));
+                    }
+                }
+                Ok(indices.clone())
+            }
+        }
+    }
+}
+
+fn default_invocation_scope() -> WorkflowStateScope {
+    WorkflowStateScope::Invocation
+}
+
+fn default_invocation_release_boundary() -> StateReleaseBoundary {
+    StateReleaseBoundary::Invocation
+}
+
+/// Compact layer-indexed state-port template that expands into canonical SSA
+/// state cells and `state_service` aliases at load time.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StatePortTemplate {
+    /// Input port template (substitutes `{layer}` with each selected layer index).
+    #[schemars(length(min = 1))]
+    pub input: String,
+    /// Output port template (substitutes `{layer}` with each selected layer index).
+    /// Required for `read_write` access; optional for `read_only` access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    /// Shared tensor contract for the expanded cells and ports.
+    pub contract: TensorContract,
+    /// Workflow value seeding each expanded state cell.
+    #[schemars(length(min = 1))]
+    pub initializer: String,
+    /// Recurrence discipline for each expanded state cell.
+    pub recurrence: ShapeRecurrence,
+    /// State lifetime scope (defaults to `invocation`).
+    #[serde(default = "default_invocation_scope")]
+    pub scope: WorkflowStateScope,
+    /// Runtime release boundary (defaults to `invocation`).
+    #[serde(default = "default_invocation_release_boundary")]
+    pub release_boundary: StateReleaseBoundary,
+    /// Read-write vs. read-only access for this component's binding.
+    #[serde(default, skip_serializing_if = "StatePortAccess::is_read_write")]
+    pub access: StatePortAccess,
+    /// Optional semantic role (`key`, `value`, `combined`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<StatePortRole>,
+    /// Selected physical layer indices expanded in order.
+    pub layers: LayerIndices,
 }
 
 /// The only portable, cross-build path for a state group's contents.
@@ -1980,34 +1848,44 @@ pub enum StateGroupProperties {
     /// Properties shared by the record and carry groups of one compressed-
     /// attention layer.
     CompressedAttention {
-        /// Number of source tokens accumulated per emitted record.
+        /// Positive number of source tokens accumulated per emitted record.
         ratio: CompressionRatio,
         /// Storage representation of the compressed-KV record stream.
         record_format: CompressedRecordFormat,
+        /// Whether this compressed layer also carries learned index state
+        /// (`index_key` records and `index_carry` state).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        indexed: bool,
         /// Recurrence discipline used by the compressor.
         #[serde(default)]
         recurrence: CompressionRecurrence,
     },
 }
 
-/// Supported token-to-record cadences for compressed attention.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum CompressionRatio {
-    Ratio4,
-    Ratio128,
-}
+/// Positive token-to-record cadence for block-compressed attention.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, JsonSchema,
+)]
+#[serde(transparent)]
+pub struct CompressionRatio(pub std::num::NonZeroUsize);
 
 impl CompressionRatio {
-    pub fn tokens_per_record(self) -> usize {
-        match self {
-            Self::Ratio4 => 4,
-            Self::Ratio128 => 128,
+    /// Construct a compression ratio from a positive token-per-record cadence.
+    pub const fn new(tokens_per_record: usize) -> Option<Self> {
+        match std::num::NonZeroUsize::new(tokens_per_record) {
+            Some(value) => Some(Self(value)),
+            None => None,
         }
     }
 
-    pub fn has_index_state(self) -> bool {
-        matches!(self, Self::Ratio4)
+    pub const fn tokens_per_record(self) -> usize {
+        self.0.get()
+    }
+}
+
+impl std::fmt::Display for CompressionRatio {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.0.get())
     }
 }
 
@@ -2304,6 +2182,14 @@ impl From<BTreeMap<String, WorkflowComponent>> for WorkflowRegistry {
         Self(std::sync::Arc::new(map))
     }
 }
+impl<'de> Deserialize<'de> for WorkflowRegistry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        BTreeMap::<String, WorkflowComponent>::deserialize(deserializer).map(Self::from)
+    }
+}
 impl FromIterator<(String, WorkflowComponent)> for WorkflowRegistry {
     fn from_iter<T: IntoIterator<Item = (String, WorkflowComponent)>>(items: T) -> Self {
         BTreeMap::from_iter(items).into()
@@ -2351,6 +2237,335 @@ impl WorkflowSpec {
             program: self,
             components: &self.components,
         }
+    }
+
+    /// Deterministically expand compact `port_templates`, `invoke.state_groups`,
+    /// and `loop.carried_groups` into canonical SSA state cells, port aliases,
+    /// component port contracts, invoke bindings, and loop carries.
+    ///
+    /// Idempotent: once expanded, the compact sugar fields are drained so every
+    /// downstream validator, state planner, ABI recognizer, and runtime executes
+    /// one canonical representation without duplication or runtime overhead.
+    pub fn expand_state_groups(&mut self) -> Result<(), String> {
+        self.expand_state_groups_with_registry(None)
+    }
+
+    /// Expand compact state-group templates using an optional shared root component
+    /// registry (used by `additional_workflows`, whose local `components` map is empty
+    /// because they share the root workflow's component declarations).
+    pub fn expand_state_groups_with_registry(
+        &mut self,
+        external_components: Option<&mut BTreeMap<String, WorkflowComponent>>,
+    ) -> Result<(), String> {
+        fn render_port(
+            template: &str,
+            layer: usize,
+            multiple: bool,
+            path: &str,
+        ) -> Result<String, String> {
+            if template.is_empty() {
+                return Err(format!("{path} port template must not be empty"));
+            }
+            if multiple && !template.contains("{layer}") {
+                return Err(format!(
+                    "{path} template '{template}' selects multiple layers but does not contain \
+                     the `{{layer}}` placeholder; include `{{layer}}` so each layer binds a distinct port"
+                ));
+            }
+            Ok(template.replace("{layer}", &layer.to_string()))
+        }
+
+        fn role_slug(role: Option<StatePortRole>, index: usize) -> String {
+            match role {
+                Some(StatePortRole::Key) => "key".to_string(),
+                Some(StatePortRole::Value) => "value".to_string(),
+                Some(StatePortRole::Combined) => "combined".to_string(),
+                Some(StatePortRole::CompressedKv) => "compressed_kv".to_string(),
+                Some(StatePortRole::CompressionCarry) => "compression_carry".to_string(),
+                Some(StatePortRole::IndexKey) => "index_key".to_string(),
+                Some(StatePortRole::IndexCarry) => "index_carry".to_string(),
+                None => format!("slot{index}"),
+            }
+        }
+
+        let components = external_components.unwrap_or(&mut self.components);
+
+        // 1. Expand state_service.groups.<g>.port_templates.<component>[]
+        if let Some(serving) = &mut self.serving {
+            for (group_name, group) in &mut serving.state_service.groups {
+                let templates = std::mem::take(&mut group.port_templates);
+                for (component_name, component_templates) in templates {
+                    let component_exists = components.contains_key(&component_name);
+                    if !component_exists {
+                        return Err(format!(
+                            "state_service.groups.{group_name}.port_templates references undeclared \
+                             component '{component_name}'"
+                        ));
+                    }
+                    let inferred_onnx_ports = components.get(&component_name).is_some_and(|decl| {
+                        decl.ports.inputs.is_empty()
+                            && decl.ports.outputs.is_empty()
+                            && matches!(
+                                decl.implementation,
+                                ComponentImplementation::Onnx { .. }
+                                    | ComponentImplementation::Graph
+                            )
+                    });
+                    let aliases = group.ports.entry(component_name.clone()).or_default();
+                    let mut claimed_inputs: BTreeMap<String, String> = aliases
+                        .iter()
+                        .map(|(cell, alias)| (alias.input.clone(), cell.clone()))
+                        .collect();
+                    let mut claimed_outputs: BTreeMap<String, String> = aliases
+                        .iter()
+                        .filter_map(|(cell, alias)| {
+                            alias.output.as_ref().map(|out| (out.clone(), cell.clone()))
+                        })
+                        .collect();
+                    for (template_index, template) in component_templates.into_iter().enumerate() {
+                        let path = format!(
+                            "state_service.groups.{group_name}.port_templates.{component_name}[{template_index}]"
+                        );
+                        let layers = template.layers.resolve(&path)?;
+                        let multiple = layers.len() > 1;
+                        let slug = role_slug(template.role, template_index);
+                        for layer in layers {
+                            let input_port = render_port(
+                                &template.input,
+                                layer,
+                                multiple,
+                                &format!("{path}.input"),
+                            )?;
+                            let output_port = match &template.output {
+                                Some(out) => Some(render_port(
+                                    out,
+                                    layer,
+                                    multiple,
+                                    &format!("{path}.output"),
+                                )?),
+                                None if template.access == StatePortAccess::ReadOnly => None,
+                                None => {
+                                    return Err(format!(
+                                        "{path} has read_write access and requires an `output` port template"
+                                    ));
+                                }
+                            };
+                            let cell_name = format!("{group_name}.{slug}.{layer:04}");
+                            if aliases.contains_key(&cell_name) {
+                                return Err(format!(
+                                    "{path} expanded duplicate state alias '{cell_name}' in group '{group_name}'"
+                                ));
+                            }
+                            if let Some(existing_cell) = claimed_inputs.get(&input_port) {
+                                return Err(format!(
+                                    "{path} expanded conflicting input port '{input_port}' on component \
+                                     '{component_name}': state cell '{cell_name}' conflicts with \
+                                     state cell '{existing_cell}'"
+                                ));
+                            }
+                            if let Some(out) = &output_port
+                                && let Some(existing_cell) = claimed_outputs.get(out)
+                            {
+                                return Err(format!(
+                                    "{path} expanded conflicting output port '{out}' on component \
+                                     '{component_name}': state cell '{cell_name}' conflicts with \
+                                     state cell '{existing_cell}'"
+                                ));
+                            }
+                            claimed_inputs.insert(input_port.clone(), cell_name.clone());
+                            if let Some(out) = &output_port {
+                                claimed_outputs.insert(out.clone(), cell_name.clone());
+                            }
+                            aliases.insert(
+                                cell_name.clone(),
+                                StatePortAlias {
+                                    input: input_port.clone(),
+                                    output: output_port.clone(),
+                                    access: template.access,
+                                    role: template.role,
+                                    layer: Some(layer),
+                                },
+                            );
+                            self.state
+                                .entry(cell_name)
+                                .or_insert_with(|| WorkflowStateCell {
+                                    contract: template.contract.clone(),
+                                    class: WorkflowStateClass::Semantic,
+                                    scope: template.scope.clone(),
+                                    initializer: template.initializer.clone(),
+                                    recurrence: template.recurrence.clone(),
+                                    management: StateManagement::Runtime,
+                                    release_boundary: Some(template.release_boundary),
+                                    service_group: Some(group_name.clone()),
+                                    session: None,
+                                });
+                            if !inferred_onnx_ports
+                                && let Some(decl) = components.get_mut(&component_name)
+                            {
+                                if let Some(existing) = decl.ports.inputs.get(&input_port) {
+                                    if existing != &template.contract {
+                                        return Err(format!(
+                                            "{path} expanded input port '{input_port}' on component \
+                                             '{component_name}' with a contract that conflicts with \
+                                             the existing declared port contract"
+                                        ));
+                                    }
+                                } else {
+                                    decl.ports
+                                        .inputs
+                                        .insert(input_port, template.contract.clone());
+                                }
+                                if let Some(out) = output_port {
+                                    if let Some(existing) = decl.ports.outputs.get(&out) {
+                                        if existing != &template.contract {
+                                            return Err(format!(
+                                                "{path} expanded output port '{out}' on component \
+                                                 '{component_name}' with a contract that conflicts with \
+                                                 the existing declared port contract"
+                                            ));
+                                        }
+                                    } else {
+                                        decl.ports.outputs.insert(out, template.contract.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Collect expanded group -> cells & (component -> [(cell, alias)]) maps.
+        let mut group_cells: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (cell_name, cell) in &self.state {
+            if let Some(group) = &cell.service_group {
+                group_cells
+                    .entry(group.clone())
+                    .or_default()
+                    .push(cell_name.clone());
+            }
+        }
+
+        let serving_groups = self
+            .serving
+            .as_ref()
+            .map(|serving| serving.state_service.groups.clone())
+            .unwrap_or_default();
+
+        fn expand_steps(
+            steps: &mut [WorkflowStep],
+            serving_groups: &BTreeMap<String, StateGroupContract>,
+            group_cells: &BTreeMap<String, Vec<String>>,
+        ) -> Result<(), String> {
+            for step in steps {
+                match step {
+                    WorkflowStep::Sequence { steps } => {
+                        expand_steps(steps, serving_groups, group_cells)?;
+                    }
+                    WorkflowStep::Invoke {
+                        component,
+                        inputs,
+                        outputs,
+                        state_groups,
+                    } => {
+                        let groups = std::mem::take(state_groups);
+                        for group_name in groups {
+                            let group = serving_groups.get(&group_name).ok_or_else(|| {
+                                format!(
+                                    "workflow invoke of '{component}' references unknown state_group '{group_name}'"
+                                )
+                            })?;
+                            let aliases = group.ports.get(component.as_str()).ok_or_else(|| {
+                                format!(
+                                    "workflow invoke of '{component}' binds state_group '{group_name}', \
+                                     but that group declares no ports for component '{component}'"
+                                )
+                            })?;
+                            for (cell, alias) in aliases {
+                                if let Some(existing) = inputs.get(&alias.input) {
+                                    if existing != cell {
+                                        return Err(format!(
+                                            "workflow invoke of '{component}' state_group '{group_name}' \
+                                             conflicts on input port '{}': state cell '{cell}' conflicts \
+                                             with existing binding '{existing}'",
+                                            alias.input
+                                        ));
+                                    }
+                                } else {
+                                    inputs.insert(alias.input.clone(), cell.clone());
+                                }
+                                if alias.access == StatePortAccess::ReadWrite
+                                    && let Some(out_port) = &alias.output
+                                {
+                                    let expected_out = format!("{cell}.next");
+                                    if let Some(existing) = outputs.get(out_port) {
+                                        if existing != &expected_out {
+                                            return Err(format!(
+                                                "workflow invoke of '{component}' state_group '{group_name}' \
+                                                 conflicts on output port '{out_port}': state cell '{cell}' \
+                                                 conflicts with existing binding '{existing}'"
+                                            ));
+                                        }
+                                    } else {
+                                        outputs.insert(out_port.clone(), expected_out);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    WorkflowStep::Loop {
+                        setup,
+                        steps,
+                        carried,
+                        carried_groups,
+                        ..
+                    } => {
+                        expand_steps(setup, serving_groups, group_cells)?;
+                        expand_steps(steps, serving_groups, group_cells)?;
+                        let groups = std::mem::take(carried_groups);
+                        for group_name in groups {
+                            if !serving_groups.contains_key(&group_name) {
+                                return Err(format!(
+                                    "workflow loop carried_groups references unknown state_group '{group_name}'"
+                                ));
+                            }
+                            let cells = group_cells.get(&group_name).ok_or_else(|| {
+                                format!(
+                                    "workflow loop carried_groups references state_group '{group_name}' \
+                                     which has no bound state cells"
+                                )
+                            })?;
+                            for cell in cells {
+                                if !carried.iter().any(|existing| existing.cell == *cell) {
+                                    carried.push(WorkflowCarry {
+                                        cell: cell.clone(),
+                                        initial: None,
+                                        next: format!("{cell}.next"),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    WorkflowStep::Branch { cases, default, .. } => {
+                        for case in cases.values_mut() {
+                            expand_steps(std::slice::from_mut(case), serving_groups, group_cells)?;
+                        }
+                        if let Some(default) = default {
+                            expand_steps(
+                                std::slice::from_mut(default.as_mut()),
+                                serving_groups,
+                                group_cells,
+                            )?;
+                        }
+                    }
+                    WorkflowStep::Emit { .. } => {}
+                }
+            }
+            Ok(())
+        }
+
+        expand_steps(&mut self.steps, &serving_groups, &group_cells)?;
+        Ok(())
     }
 }
 

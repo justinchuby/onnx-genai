@@ -755,9 +755,15 @@ unsafe extern "C" fn transfer_full_copy_tensors(
                             .map_err(|e| format!("copy_from_host failed at index {i}: {e}"))
                     }
                     CopyDirection::DeviceToHost => {
-                        // dst is host memory — safe to write as a byte slice.
+                        // dst is host memory — pass `&mut [MaybeUninit<u8>]` so
+                        // uninitialized ORT host output buffers stay sound
+                        // without a redundant host zero-fill pass when the EP
+                        // overrides `copy_to_host_uninit`.
                         let dst_slice = unsafe {
-                            std::slice::from_raw_parts_mut(dst_data as *mut u8, byte_len)
+                            std::slice::from_raw_parts_mut(
+                                dst_data.cast::<std::mem::MaybeUninit<u8>>(),
+                                byte_len,
+                            )
                         };
                         let src_buf = unsafe {
                             onnx_runtime_ep_api::provider::DeviceBuffer::from_borrowed_parts(
@@ -767,7 +773,7 @@ unsafe extern "C" fn transfer_full_copy_tensors(
                                 1,
                             )
                         };
-                        ep.copy_to_host(&src_buf, dst_slice)
+                        ep.copy_to_host_uninit(&src_buf, dst_slice)
                             .map_err(|e| format!("copy_to_host failed at index {i}: {e}"))
                     }
                     CopyDirection::DeviceToSameDevice => {
@@ -1024,7 +1030,22 @@ mod tests {
         }
 
         fn copy_to_host(&self, src: &DeviceBuffer, dst: &mut [u8]) -> EpResult<()> {
-            // Mock: copy "device" bytes to host.
+            let len = dst.len();
+            let uninit = unsafe {
+                std::slice::from_raw_parts_mut(
+                    dst.as_mut_ptr().cast::<std::mem::MaybeUninit<u8>>(),
+                    len,
+                )
+            };
+            self.copy_to_host_uninit(src, uninit)
+        }
+
+        fn copy_to_host_uninit(
+            &self,
+            src: &DeviceBuffer,
+            dst: &mut [std::mem::MaybeUninit<u8>],
+        ) -> EpResult<()> {
+            // Mock: copy "device" bytes directly into potentially uninitialized host memory.
             if dst.len() > src.len() {
                 return Err(EpError::KernelFailed("copy_to_host: overflow".into()));
             }
@@ -1032,7 +1053,7 @@ mod tests {
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         src.as_ptr().cast::<u8>(),
-                        dst.as_mut_ptr(),
+                        dst.as_mut_ptr().cast::<u8>(),
                         dst.len(),
                     );
                 }
@@ -1527,6 +1548,100 @@ mod tests {
         host.bytes.clear();
         gpu.bytes.clear();
         assert!(copy(&host, &mut gpu).is_null());
+    }
+
+    #[test]
+    fn full_transfer_device_to_host_accepts_uninitialized_host_buffer() {
+        use std::mem::MaybeUninit;
+
+        struct UninitTestValue {
+            bytes: Vec<MaybeUninit<u8>>,
+            device_type: ort::OrtMemoryInfoDeviceType,
+        }
+
+        unsafe extern "C" fn memory_device(
+            value: *const ort::OrtValue,
+        ) -> *const ort::OrtMemoryDevice {
+            value.cast()
+        }
+        unsafe extern "C" fn device_type(
+            device: *const ort::OrtMemoryDevice,
+        ) -> ort::OrtMemoryInfoDeviceType {
+            unsafe { (*device.cast::<UninitTestValue>()).device_type }
+        }
+        unsafe extern "C" fn size(
+            value: *const ort::OrtValue,
+            out: *mut usize,
+        ) -> ort::OrtStatusPtr {
+            unsafe { *out = (*value.cast::<UninitTestValue>()).bytes.len() };
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn data(
+            value: *const ort::OrtValue,
+            out: *mut *const c_void,
+        ) -> ort::OrtStatusPtr {
+            unsafe { *out = (*value.cast::<UninitTestValue>()).bytes.as_ptr().cast() };
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn mutable_data(
+            value: *mut ort::OrtValue,
+            out: *mut *mut c_void,
+        ) -> ort::OrtStatusPtr {
+            unsafe { *out = (*value.cast::<UninitTestValue>()).bytes.as_mut_ptr().cast() };
+            std::ptr::null_mut()
+        }
+
+        let api = ort::OrtApi {
+            GetTensorSizeInBytes: Some(size),
+            GetTensorData: Some(data),
+            GetTensorMutableData: Some(mutable_data),
+            ..Default::default()
+        };
+        let ep_api = ort::OrtEpApi {
+            Value_GetMemoryDevice: Some(memory_device),
+            MemoryDevice_GetDeviceType: Some(device_type),
+            ..Default::default()
+        };
+        let provider =
+            Arc::new(Mutex::new(Box::new(MockDeviceEp::new(DropCounter::new()))
+                as Box<dyn ExecutionProvider + Send>));
+        let transfer = unsafe {
+            DeviceDataTransferFull::new_shared(
+                provider,
+                DeviceSupport::gpu("MockGpu", 0),
+                &api,
+                &ep_api,
+            )
+        };
+        let raw = Box::into_raw(transfer) as *mut ort::OrtDataTransferImpl;
+        let gpu = UninitTestValue {
+            bytes: [0x11u8, 0x22, 0x33, 0x44]
+                .into_iter()
+                .map(MaybeUninit::new)
+                .collect(),
+            device_type: ort::OrtMemoryInfoDeviceType_GPU,
+        };
+        let mut host = UninitTestValue {
+            bytes: vec![MaybeUninit::uninit(); 4],
+            device_type: ort::OrtMemoryInfoDeviceType_CPU,
+        };
+        let status = unsafe {
+            transfer_full_copy_tensors(
+                raw,
+                &mut std::ptr::from_ref(&gpu).cast(),
+                &mut std::ptr::from_mut(&mut host).cast(),
+                std::ptr::null_mut(),
+                1,
+            )
+        };
+        unsafe { transfer_full_release(raw) };
+        assert!(status.is_null());
+        let got: Vec<u8> = host
+            .bytes
+            .into_iter()
+            .map(|b| unsafe { b.assume_init() })
+            .collect();
+        assert_eq!(got, [0x11, 0x22, 0x33, 0x44]);
     }
 
     #[test]

@@ -6,11 +6,7 @@
 //! independently implemented semantic modules whose exact identity and version
 //! a package declares through a typed extension surface.
 
-use crate::version::{
-    CANONICAL_SPECULATION_SCHEMA_VERSION, COMPRESSED_STATE_SCHEMA_VERSION, DFLASH_SCHEMA_VERSION,
-    INITIAL_SCHEMA_VERSION, PUBLICATION_MODE_SCHEMA_VERSION, SchemaVersion,
-    TOKEN_CONTEXT_SCHEMA_VERSION, TOOL_PROTOCOL_SCHEMA_VERSION,
-};
+use crate::version::{SUPPORTED_SCHEMA_VERSION, SchemaVersion};
 
 /// One immutable identifier/version pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -214,7 +210,7 @@ pub enum ExtensionAdmissionError {
     },
 }
 
-const V1: SchemaVersion = INITIAL_SCHEMA_VERSION;
+const V1: SchemaVersion = SUPPORTED_SCHEMA_VERSION;
 
 pub const TAGGED_JSON_V1: ExtensionId = ExtensionId::new("tagged-json", "v1");
 pub const TAGGED_FUNCTION_XML_V1: ExtensionId = ExtensionId::new("tagged-function-xml", "v1");
@@ -287,7 +283,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: AUXILIARY_COMPUTE_V1,
         surface: ExtensionSurface::ComponentContract,
-        schema_floor: PUBLICATION_MODE_SCHEMA_VERSION,
+        schema_floor: V1,
         declaration: "pipeline.workflow.components.<name>.contract + parameters.purpose + optional state_history: empty on state_initialization",
         normative_reference: "§15: logical decoder execution observation",
         admission_consumer: "onnx_genai_metadata::execution_semantics::auxiliary_compute_contract",
@@ -297,7 +293,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: TAGGED_JSON_V1,
         surface: ExtensionSurface::ToolProtocol,
-        schema_floor: TOOL_PROTOCOL_SCHEMA_VERSION,
+        schema_floor: V1,
         declaration: "package.tool_protocol",
         normative_reference: "§4.3a, §15",
         admission_consumer: "onnx_genai_metadata::tool_protocol::resolve",
@@ -307,7 +303,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: TAGGED_FUNCTION_XML_V1,
         surface: ExtensionSurface::ToolProtocol,
-        schema_floor: TOOL_PROTOCOL_SCHEMA_VERSION,
+        schema_floor: V1,
         declaration: "package.tool_protocol",
         normative_reference: "§4.3a, §15",
         admission_consumer: "onnx_genai_metadata::tool_protocol::resolve",
@@ -317,7 +313,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: FUNCTION_KEY_JSON_V1,
         surface: ExtensionSurface::ToolProtocol,
-        schema_floor: TOOL_PROTOCOL_SCHEMA_VERSION,
+        schema_floor: V1,
         declaration: "package.tool_protocol",
         normative_reference: "docs/genai/INFERENCE_METADATA_DECISIONS.md#function-name-as-key-json-function-key-jsonv1",
         admission_consumer: "onnx_genai_metadata::tool_protocol::resolve",
@@ -328,7 +324,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: CHANNEL_XML_V1,
         surface: ExtensionSurface::ToolProtocol,
-        schema_floor: TOOL_PROTOCOL_SCHEMA_VERSION,
+        schema_floor: V1,
         declaration: "package.tool_protocol",
         normative_reference: "docs/genai/INFERENCE_METADATA_DECISIONS.md#channel-xmlv1",
         admission_consumer: "onnx_genai_metadata::tool_protocol::channel_xml::ChannelXmlCursor",
@@ -340,7 +336,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: ATEM_XML_V1,
         surface: ExtensionSurface::ToolProtocol,
-        schema_floor: TOOL_PROTOCOL_SCHEMA_VERSION,
+        schema_floor: V1,
         declaration: "package.tool_protocol",
         normative_reference: "§4.3a, §15",
         admission_consumer: "onnx_genai_metadata::tool_protocol::resolve",
@@ -350,7 +346,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: TOKEN_CONTEXT_V1,
         surface: ExtensionSurface::ComponentContract,
-        schema_floor: TOKEN_CONTEXT_SCHEMA_VERSION,
+        schema_floor: V1,
         declaration: "pipeline.workflow.components.<name>.contract",
         normative_reference: "§12, §15",
         admission_consumer: "onnx_genai_metadata::validate_token_context_component",
@@ -360,7 +356,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: SPECULATIVE_V1,
         surface: ExtensionSurface::Speculative,
-        schema_floor: CANONICAL_SPECULATION_SCHEMA_VERSION,
+        schema_floor: V1,
         declaration: "speculative.identity + speculative.version",
         normative_reference: "§13",
         admission_consumer: "onnx_genai_engine::WorkflowExecutionAdmission",
@@ -370,7 +366,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: DFLASH_FLAT_BLOCK_V1,
         surface: ExtensionSurface::Speculative,
-        schema_floor: DFLASH_SCHEMA_VERSION,
+        schema_floor: V1,
         declaration: "speculative.proposal_execution { kind: dflash_flat_block, version }",
         normative_reference: "§13",
         admission_consumer: "onnx_genai_engine::WorkflowExecutionAdmission",
@@ -380,7 +376,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: DFLASH_FLAT_BLOCK_V2,
         surface: ExtensionSurface::Speculative,
-        schema_floor: DFLASH_SCHEMA_VERSION,
+        schema_floor: V1,
         declaration: "speculative.proposal_execution { kind: dflash_flat_block, version }",
         normative_reference: "§13",
         admission_consumer: "onnx_genai_engine::WorkflowExecutionAdmission",
@@ -430,7 +426,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: IMAGE_PREPROCESS_V2,
         surface: ExtensionSurface::ComponentAdapter,
-        schema_floor: crate::version::MULTIMODAL_RERANKING_SCHEMA_VERSION,
+        schema_floor: V1,
         declaration: "pipeline.workflow.components.<name>.implementation { kind: adapter }",
         normative_reference: "§10.5, §15",
         admission_consumer: "onnx_genai_engine::pipeline::workflow",
@@ -440,7 +436,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: IMAGE_PREPROCESS_V3,
         surface: ExtensionSurface::ComponentAdapter,
-        schema_floor: crate::version::MULTIMODAL_RERANKING_SCHEMA_VERSION,
+        schema_floor: V1,
         declaration: "pipeline.workflow.components.<name>.implementation { kind: adapter }; encoded:uint8[bytes], offsets:int64[images+1]",
         normative_reference: "§10.5, §15",
         admission_consumer: "onnx_genai_engine::pipeline::workflow",
@@ -490,7 +486,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: STREAMING_AUDIO_V1,
         surface: ExtensionSurface::ComponentAdapter,
-        schema_floor: crate::version::REALTIME_SCHEMA_VERSION,
+        schema_floor: V1,
         declaration: "pipeline.workflow.components.<name>.implementation { kind: adapter }",
         normative_reference: "docs/genai/MOBIUS_WORKFLOW_PRODUCER.md#streaming-audio; tensor state and explicit scalar parameters",
         admission_consumer: "onnx_genai_engine::pipeline::workflow::streaming_audio",
@@ -530,7 +526,7 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     ExtensionDescriptor {
         id: ADAPTERS_GGUF_V1,
         surface: ExtensionSurface::AdapterLoader,
-        schema_floor: crate::version::GGUF_ADAPTER_SCHEMA_VERSION,
+        schema_floor: V1,
         declaration: "adapters.artifacts.<name>.weights[].loader_capability",
         normative_reference: "§9",
         admission_consumer: "onnx_genai_metadata::validate_adapter_service",
@@ -569,124 +565,11 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     },
 ];
 
-/// The schema-version obligations a conforming reader owns without negotiation.
-pub const CORE_CONFORMANCE: &[(SchemaVersion, &str)] = &[
-    (
-        V1,
-        "typed workflow SSA/dataflow, tensor shape as the sole rank authority, typed state, effects, and validation invariants",
-    ),
-    (
-        crate::version::BATCHING_SCHEMA_VERSION,
-        "batch layouts, padding/ownership levels, and video preprocessing syntax",
-    ),
-    (
-        crate::version::TOKEN_AUTHORITY_SCHEMA_VERSION,
-        "package-owned numeric token authority and explicit EOS policy",
-    ),
-    (
-        TOOL_PROTOCOL_SCHEMA_VERSION,
-        "the typed tool-protocol declaration surface (the selected protocol remains an extension)",
-    ),
-    (
-        TOKEN_CONTEXT_SCHEMA_VERSION,
-        "the typed token-context declaration surface (the module remains an extension)",
-    ),
-    (
-        crate::version::OUTPUT_PROTOCOL_SCHEMA_VERSION,
-        "output families, stream identities, and typed revision operations",
-    ),
-    (
-        CANONICAL_SPECULATION_SCHEMA_VERSION,
-        "the typed canonical speculative declaration surface (the selected proposer remains an extension)",
-    ),
-    (
-        PUBLICATION_MODE_SCHEMA_VERSION,
-        "the workflow declares `commit_only` or `provisional_revisions`, and the runtime reconciles revisions transactionally with one typed `commit` or `abort_to_baseline` outcome",
-    ),
-    (
-        COMPRESSED_STATE_SCHEMA_VERSION,
-        "typed compressed-attention record/carry groups with explicit cadence, format, roles, batch geometry, and fail-closed validation",
-    ),
-    (
-        crate::version::PREFERRED_ENDING_SCHEMA_VERSION,
-        "preferred `eot_token_id` is a member of the package EOS set, with explicit ending-role inheritance and authoritative request EOS overrides",
-    ),
-    (
-        crate::version::DECISION_SCHEMA_VERSION,
-        "Non-generative decision profiles: explicit prompting, tokenizer inputs, calibrated probability heads and answer policies; no architecture inference.",
-    ),
-    (
-        crate::version::DECISION_INPUT_SCHEMA_VERSION,
-        "Decision request policies declare defaults, payloads, supported question kinds, option/score bounds, ordering and legend semantics explicitly.",
-    ),
-    (
-        crate::version::MULTIMODAL_RERANKING_SCHEMA_VERSION,
-        "Reranking v2 profiles declare ordered query/document encoded-image inputs; reusable image preprocessing v2 names component-local output ports.",
-    ),
-    (
-        crate::version::REALTIME_SCHEMA_VERSION,
-        "Realtime v1 profiles declare session-owned bounded audio/text quanta, native rates, frame bounds, control operations and actual per-quantum usage.",
-    ),
-    (
-        crate::version::MULTIMODAL_DECISION_SCHEMA_VERSION,
-        "Decision v2 profiles declare ordered encoded-image inputs and authoritative text/media token usage; decision v1 remains text-only.",
-    ),
-    (
-        crate::version::DECISION_AUDIO_SCHEMA_VERSION,
-        "Decision v3 profiles declare typed mixed state-media inputs and an explicit spoken-question audio endpoint with authoritative per-variant usage.",
-    ),
-    (
-        crate::version::AUDIO_FEATURE_INPUT_SCHEMA_VERSION,
-        "Externally executed audio programs bind explicitly named float32 feature media inputs; analysis semantics and clip bounds come from the selected program output.",
-    ),
-    (
-        crate::version::GRAPH_WEIGHTS_SCHEMA_VERSION,
-        "Each ONNX graph can declare immutable GGUF/SafeTensors containers with explicit tensor-key mappings; geometry and executable semantics stay in the graph.",
-    ),
-    (
-        crate::version::INFILL_CONTEXT_SCHEMA_VERSION,
-        "Explicit infill control roles, ordering and additional terminators are package facts; native /infill renders authored ordered file context even for an empty list, with no filesystem lookup or guessed separators.",
-    ),
-    (
-        crate::version::GGUF_ADAPTER_SCHEMA_VERSION,
-        "GGUF LoRA sources declare exact source/target bindings, factor storage and explicit alpha/rank composition; the loader is a semantic-required extension and unsupported adapter variants fail closed.",
-    ),
-    (
-        crate::version::GGUF_FACTOR_STORAGE_SCHEMA_VERSION,
-        "Per-binding GGUF A/B storage is explicit, including mixed Q4_0/Q4_1/Q5_0/Q5_1/Q8_0, Q2_K/Q3_K/Q4_K/Q5_K/Q6_K and scalar factors; original decoded geometry, exact encodings, finite F32 normalization and source integrity remain authoritative.",
-    ),
-    (
-        crate::version::SIGNED_ADAPTER_ALPHA_SCHEMA_VERSION,
-        "Ordinary adapter alpha/rank preserves finite nonzero source signs in artifact, binding, target and slice policies; negative alpha requires explicit v1.21, while GGUF zero/missing source alpha requires explicit Baked unity and nonfinite values remain invalid.",
-    ),
-    (
-        SchemaVersion::new(1, 22),
-        concat!(
-            "Adapter targets distinguish explicit mappings from unresolved ordinary-linear discovery intent. Source identity and stored factor axes are explicit, request selections invent no workflow SSA inputs, and only a separately resolved execution catalogue may apply adapters; missing topology, ambiguity and unsupported composites fail closed. ",
-            "Prepared visual decoder inputs declare the image_features PortRole explicitly; tensor geometry and dtype remain runtime facts, while opaque carried state cannot be inferred from port names or treated as image features.",
-        ),
-    ),
-    (
-        crate::version::TOKENIZER_ARTIFACT_FORMAT_SCHEMA_VERSION,
-        "Tokenizer artifact formats explicitly select standalone Hugging Face JSON, GGUF embedded Hugging Face JSON, or GGUF vocabulary without filename inference; omitted format retains standalone JSON semantics, and container formats require v1.23 with unknown formats and selector fields rejected.",
-    ),
-    (
-        crate::version::MTP_CONDITIONING_STATE_SCHEMA_VERSION,
-        "Accepted-prefix MTP recurrence owning target_hidden_input declares exactly one conditioning.state owner and target_hidden_on_cold_or_reset initialization; cold/reset uses the matching-position target seed and aligned steps use actual carried output, while KV-only state cannot imply conditioning ownership. Typed validation and model/pipeline loaders enforce the v1.24 feature floor.",
-    ),
-    (
-        crate::version::DECISION_SET_SCHEMA_VERSION,
-        "Decision v4 decision.set declares joint or packed question sets, independently tokenized recipe pieces, typed spans/roles, attention scopes, actual output-label groups and atomic results; generic workflow storage_policy private_host requires supported synchronous governed Host execution. Existing decision v1-v3 contracts retain their semantics.",
-    ),
-    (
-        SchemaVersion::new(1, 26),
-        "Named workflows share one canonical component and adapter registry, select their actual interfaces explicitly, and retain independent mutable execution state. Prepared Graph components require admitted graph and original weight capabilities rather than fabricated ONNX files; ordinary file packages retain actual artifacts.",
-    ),
-    (
-        crate::version::WORLD_MODEL_WORKFLOW_SCHEMA_VERSION,
-        "World-model, video+audio, and robotics policy workflows declare generic runtime input roles (num_frames, fps, enable_audio, action_input, action_domain_id, action_chunk_size, condition_frame_indices, video_media), observable present_as guards on video_media/action_input, required pixel value_range on video outputs, and the action output role without hardcoding model families.",
-    ),
-];
+/// The unified v1 core conformance obligations a reader owns without negotiation.
+pub const CORE_CONFORMANCE: &[(SchemaVersion, &str)] = &[(
+    V1,
+    "unified v1 core: typed workflow SSA/dataflow, shape-as-rank TensorContract, batch layouts and ownership levels, semantic state groups (dense/sliding/MLA/compressed/recurrent), output families and transactional publication mode, package token/infill/tool-protocol/graph-weights/adapter/speculative/profile declarations, and fail-closed validation",
+)];
 
 /// Look up a built-in extension by its exact declared identity and version.
 pub fn find(identity: &str, version: &str) -> Option<&'static ExtensionDescriptor> {

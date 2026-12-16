@@ -442,6 +442,7 @@ fn validate_workflow_invocations(
                 component,
                 inputs,
                 outputs,
+                ..
             } => {
                 let declaration = workflow.components.get(component).ok_or_else(|| {
                     ModelIoError::InvalidArgument(format!(
