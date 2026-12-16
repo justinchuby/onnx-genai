@@ -11198,7 +11198,10 @@ mod weight_cache_accounting {
             "AffineQuantizedGather" | "DequantizePackedGather" => NoWeightCache(
                 "dequantizes selected codes per call without retaining decoded weights",
             ),
-            "AffineQuantizedGroupedMatMul" | "PackedGroupedMatMul" => NoWeightCache(
+            "AffineQuantizedGroupedMatMul"
+            | "PackedGroupedMatMul"
+            | onnx_runtime_ir::quantized_grouped::PACKED_SWIGLU_OP
+            | onnx_runtime_ir::quantized_grouped::PACKED_EXPERT_MLP_OP => NoWeightCache(
                 "decodes packed weights on demand in the dot product without prepacking",
             ),
             onnx_runtime_ir::routed_moe::OP | onnx_runtime_ir::routed_moe::softmax_first::OP => {
