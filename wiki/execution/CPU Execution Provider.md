@@ -60,9 +60,11 @@ CPU EP 包含:
 - 量化 matmul 与 MoE kernel;
 - attention、normalization、索引与数据搬移 kernel;
 - 全量超越激活、归约与归一化 SIMD 微核（按算子与布局选择快速路径）：
-  - `simd_activations` / `simd_activations_neon` 在 x86_64 AVX2+FMA 与 AArch64 NEON 上均覆盖 `erf`、`erf_gelu`、`erf_gelu_bias`、`tanh`、`tanh_gelu`、`tanh_gelu_bias`（`FastGelu`）、`sigmoid`、`exp`、`quick_gelu`、`log`、`mish`、`selu`、`elu`、`celu`；其中经 `prepare_mapped_reading` 的一元激活在连续 16-bit 输出上支持 L1 分块融合窄化（x86 `Float16` 另需 F16C），而 `BiasGelu`/带偏置 `FastGelu` 的 16-bit 输出走按行广播暂存路径；
+  - `simd_activations` / `simd_activations_neon` 与 `activations.rs` 在 x86_64 AVX2+FMA 与 AArch64 NEON 上均覆盖 `erf`、`erf_gelu`、`erf_gelu_bias`、`tanh`、`tanh_gelu`、`tanh_gelu_bias`（`FastGelu`）、`sigmoid`、`exp`、`quick_gelu`、`log`、`mish`、`selu`、`elu`、`celu`、`softplus`（无抵消 Sterbenz/Kahan `log1p`）、`sin`、`cos`（4-part Cody-Waite `pi/2` 归约）与 `silu`（x86_64 按 AVX-512F+FMA -> AVX2+FMA -> scalar 分级）；其中经 `prepare_mapped_reading` 的一元算子在连续 16-bit 输出上支持 L1 分块融合窄化（x86 `Float16` 另需 F16C），而 `BiasGelu`/带偏置 `FastGelu` 按行广播偏置并在满足直写条件的 `Float32` 输出上走按行暂存、16-bit 输出先写入稠密 `f32` 缓冲再窄化；其余三角与双曲一元算子（`Tan`/`Sinh`/`Cosh`/`Asin`/`Acos`/`Atan`/`Asinh`/`Acosh`/`Atanh`）经 `run_chunked_fn` 接入 `task_runtime` 并行；
+  - `where_op.rs` 与 `logical.rs` 支持尾轴广播折叠、零拷贝 `Cow` 借用、`MaybeUninit<u8>` 直写、NEON/AVX2 向量化（`1/2/4` 字节 `Where`、`Not`、`And`/`Or`/`Xor`/`Eq`、`f32`/`i32` 比较）与 `task_runtime::chunk_runs_mut` 并行；
   - `softmax` / `softmax_neon` 与 `log_softmax` 共享 `exp4`/`exp8` 多项式，其中 `LogSoftmax` 的连续 AVX2/NEON 行在 256 元素块内以 `f32` 累加再折入 `f64`（标量行与 `inner != 1` 保持 `f32`）、省去中间 `dst` 写回，并在多行 workspace 上支持 `inner == 1` 并行；
   - `layernorm`、`norm_ops`（`GroupNormalization`/`InstanceNormalization` 覆盖 AVX-512F/AVX2/NEON，`PRelu` 标量斜率覆盖 AVX2/NEON）与统一的连续块 `[outer, red, inner]` 浮点归约引擎（`reduce.rs` + `reduce_ops.rs` 覆盖 `ReduceMean` 与全部 9 个 `Reduce*` 算子）按算子组合 SIMD、`task_runtime` 多线程与数值保护（如 `Sum`/`Mean`/`LogSum` 的 `f64` 溢出恢复、`inner == 1` 的 `f64`-lane `Prod` 以及 `inner > 1` 的栈分块 `f64` `LogSumExp`）；
+  - `pkg.gguf` 打包投影与 MoE 路径分工执行：对支持格式且绑定常量权重的 Float32 `pkg.gguf::MulMat`，`AffineMatMulFusion` 将其降级为 `BlockQuantizedMatMul` 并解锁稠密 packed 融合（`parameter_overlay` 的 GGUF LoRA 流式证明则独立准入经校验的 `Q8_0`/`Q4_K` `pkg.gguf::MulMat`）；分组 MoE 则由 `SpecializeGgufFunctions` 直接特化为 `PackedGroupedSwiGLU` / `PackedExpertMlp`，通过零拷贝连续 `f32` 借用、每 worker 复用 scratch、SIMD SiLU 与 `task_runtime`（兼容显式 Rayon 池限流）执行；
 - EP 专属的融合/优化 pass;
 - host 并行、decode 亲和性与 NUMA 感知支持;
 - 权重卸载(offload)放置与 host-cache 机制。
