@@ -1872,20 +1872,18 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
                     ctx.bool_arg("descending", 2, Some(false))?,
                 )
             };
-            let x_shape = ctx.builder.shape(x, None, None);
-            let ax_idx = ctx.builder.const_i64_vec(&[dim]);
-            let k = ctx.builder.gather(x_shape, ax_idx, 0);
-            let dt = ctx.builder.dtype(x);
-            Ok(ctx.builder.emit(
-                "TopK",
-                vec![Some(x), Some(k)],
-                &[dt, DataType::Int64],
-                vec![
-                    ("axis", Attribute::Int(dim)),
-                    ("largest", Attribute::Int(i64::from(descending))),
-                    ("sorted", Attribute::Int(1)),
-                ],
-            ))
+            let k = if let Some(sh) = ctx.builder.known_shape(x)
+                && let Ok(norm) = ctx.normalize_axis(dim, sh.len())
+                && let Some(n) = sh[norm as usize].as_static()
+            {
+                ctx.builder.const_i64_vec(&[n as i64])
+            } else {
+                let x_shape = ctx.builder.shape(x, None, None);
+                let ax_idx = ctx.builder.const_i64_vec(&[dim]);
+                ctx.builder.gather(x_shape, ax_idx, 0)
+            };
+            let (vals, inds) = crate::ops::residual::topk_sorted(ctx, x, k, dim, descending);
+            Ok(vec![vals, inds])
         }
         "aten.var.default"
         | "aten.var.dim"

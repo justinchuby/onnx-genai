@@ -1085,8 +1085,13 @@ fn lower_histc(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     )])
 }
 
-/// Run native ONNX `TopK(largest, sorted=1)` preserving exact input dtype (`Int32`, `Int64`, floats, etc.).
-fn topk_sorted(
+/// Run ONNX `TopK(largest, sorted=1)` across all PyTorch dtypes cleanly on CPU EP:
+/// - `Int32` and float dtypes (`Float16`/`BFloat16`/`Float32`/`Float64`) pass directly to `TopK`.
+/// - `Bool` and narrow integers (`Int8`/`Int16`/`Uint8`/`Uint16`) widen losslessly to `Int32`
+///   for `TopK` and convert/gather back to exact original dtype.
+/// - `Int64`/`Uint32`/`Uint64` sort via `Float64` key (CPU EP `TopK` does not yet implement
+///   native `Int64`) and gather exact original-dtype values via `GatherElements`.
+pub(crate) fn topk_sorted(
     ctx: &mut LoweringCtx<'_, '_>,
     x: ValueId,
     k_1d: ValueId,
@@ -1094,17 +1099,39 @@ fn topk_sorted(
     largest: bool,
 ) -> (ValueId, ValueId) {
     let dt = ctx.builder.dtype(x);
+    let attrs = vec![
+        ("axis", Attribute::Int(axis)),
+        ("largest", Attribute::Int(i64::from(largest))),
+        ("sorted", Attribute::Int(1)),
+    ];
+    if dt.is_float() || dt == DataType::Int32 {
+        let outs = ctx.builder.emit(
+            "TopK",
+            vec![Some(x), Some(k_1d)],
+            &[dt, DataType::Int64],
+            attrs,
+        );
+        return (outs[0], outs[1]);
+    }
+    let key_dt = match dt {
+        DataType::Bool | DataType::Int8 | DataType::Int16 | DataType::Uint8 | DataType::Uint16 => {
+            DataType::Int32
+        }
+        _ => DataType::Float64,
+    };
+    let x_key = ctx.builder.cast(x, key_dt);
     let outs = ctx.builder.emit(
         "TopK",
-        vec![Some(x), Some(k_1d)],
-        &[dt, DataType::Int64],
-        vec![
-            ("axis", Attribute::Int(axis)),
-            ("largest", Attribute::Int(i64::from(largest))),
-            ("sorted", Attribute::Int(1)),
-        ],
+        vec![Some(x_key), Some(k_1d)],
+        &[key_dt, DataType::Int64],
+        attrs,
     );
-    (outs[0], outs[1])
+    let exact_vals = if dt == DataType::Bool {
+        ctx.builder.cast(outs[0], DataType::Bool)
+    } else {
+        ctx.builder.gather_elements(x, outs[1], axis)
+    };
+    (exact_vals, outs[1])
 }
 
 /// Lower `aten.kthvalue.default(self, k, dim=-1, keepdim=False) -> (values, indices)`.

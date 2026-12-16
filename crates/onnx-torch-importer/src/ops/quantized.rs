@@ -433,7 +433,8 @@ fn lower_qdq_dequantize_per_channel(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec
 }
 
 /// Lower `quantized_decomposed.choose_qparams(.tensor/.default)` and `choose_qparams_symmetric.tensor`.
-/// Matches PyTorch 2.15 `choose_qparams_tensor`: returns `(scale: Float64[1], zero_point: Int64[1])`.
+/// Matches PyTorch 2.15 `determine_qparams`: computes intermediates in `Float32` with
+/// `qmin - round(min_val / scale)` before returning `(scale: Float64[1], zero_point: Int64[1])`.
 fn lower_choose_qparams_tensor(
     ctx: &mut LoweringCtx<'_, '_>,
     symmetric: bool,
@@ -444,39 +445,47 @@ fn lower_choose_qparams_tensor(
     let eps = ctx.float_arg("eps", 3, Some(f64::from(f32::EPSILON)))?;
     let _dtype = ctx.opt_dtype_arg("dtype", 4)?;
 
-    let x_f64 = ctx.builder.cast(x, DataType::Float64);
-    let zero = ctx.builder.const_f64(0.0);
-    let eps_v = ctx.builder.const_f64(eps);
-    let raw_min = ctx.builder.reduce("ReduceMin", x_f64, None, false, false);
-    let raw_max = ctx.builder.reduce("ReduceMax", x_f64, None, false, false);
+    let compute_dt = match ctx.builder.dtype(x) {
+        DataType::Float64 => DataType::Float64,
+        _ => DataType::Float32,
+    };
+    let x_f = ctx.builder.cast(x, compute_dt);
+    let zero = ctx.builder.const_scalar(0.0, compute_dt)?;
+    let eps_v = ctx.builder.const_scalar(eps, compute_dt)?;
+    let raw_min = ctx.builder.reduce("ReduceMin", x_f, None, false, false);
+    let raw_max = ctx.builder.reduce("ReduceMax", x_f, None, false, false);
     let min_val = ctx.builder.min2(raw_min, zero);
     let max_val = ctx.builder.max2(raw_max, zero);
 
-    let (scale_s, zp_s) = if symmetric {
+    let (scale_f, zp_s) = if symmetric {
         let abs_min = ctx.builder.abs(min_val);
         let abs_max = ctx.builder.abs(max_val);
         let max_abs = ctx.builder.max2(abs_min, abs_max);
-        let half_range = ctx.builder.const_f64(((qmax - qmin) as f64) / 2.0);
+        let half_range = ctx
+            .builder
+            .const_scalar(((qmax - qmin) as f64) / 2.0, compute_dt)?;
         let raw_scale = ctx.builder.div(max_abs, half_range);
         let scale = ctx.builder.max2(raw_scale, eps_v);
         let zp_const = if qmin < 0 { 0 } else { (qmin + qmax + 1) / 2 };
         let zp = ctx.builder.const_i64(zp_const);
         (scale, zp)
     } else {
-        let qrange = ctx.builder.const_f64((qmax - qmin) as f64);
+        let qrange = ctx.builder.const_scalar((qmax - qmin) as f64, compute_dt)?;
         let diff = ctx.builder.sub(max_val, min_val);
         let raw_scale = ctx.builder.div(diff, qrange);
         let scale = ctx.builder.max2(raw_scale, eps_v);
-        let qmin_f = ctx.builder.const_f64(qmin as f64);
-        let qmax_f = ctx.builder.const_f64(qmax as f64);
+        // Exact PyTorch `determine_qparams` rounding order: `clamp(qmin - round(min_val / scale), qmin, qmax)`.
         let min_scaled = ctx.builder.div(min_val, scale);
-        let zp_raw = ctx.builder.sub(qmin_f, min_scaled);
-        let zp_round = ctx.builder.round(zp_raw);
-        let zp_clip = ctx.builder.clip(zp_round, Some(qmin_f), Some(qmax_f));
-        let zp = ctx.builder.cast(zp_clip, DataType::Int64);
+        let rounded_min = ctx.builder.round(min_scaled);
+        let rounded_i64 = ctx.builder.cast(rounded_min, DataType::Int64);
+        let qmin_i = ctx.builder.const_i64(qmin);
+        let qmax_i = ctx.builder.const_i64(qmax);
+        let zp_raw = ctx.builder.sub(qmin_i, rounded_i64);
+        let zp = ctx.builder.clip(zp_raw, Some(qmin_i), Some(qmax_i));
         (scale, zp)
     };
-    let scale = ctx.builder.unsqueeze(scale_s, &[0]);
+    let scale_f64 = ctx.builder.cast(scale_f, DataType::Float64);
+    let scale = ctx.builder.unsqueeze(scale_f64, &[0]);
     let zp = ctx.builder.unsqueeze(zp_s, &[0]);
     Ok(vec![scale, zp])
 }

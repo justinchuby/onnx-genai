@@ -458,25 +458,29 @@ fn lower_split_size(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
 
     if let Some(num_outs) = static_tuple_output_count(ctx) {
         let split_size = ctx.int_arg("split_size", 1, None)?;
-        if split_size <= 0 {
-            return Err(ctx.err(format!(
-                "split requires positive split_size, got {split_size}"
-            )));
-        }
         if let Some(total) = static_axis_extent(ctx, x, dim) {
-            let sizes = if total == 0 {
-                // PyTorch `empty(0).split(k)` returns 1 empty tensor of extent 0.
-                vec![0i64]
-            } else {
-                let mut sizes = Vec::new();
-                let mut rem = total;
-                while rem > 0 {
-                    let take = rem.min(split_size);
-                    sizes.push(take);
-                    rem -= take;
-                }
-                sizes
-            };
+            if total == 0 && split_size >= 0 {
+                // PyTorch `empty(0).split(k)` (including `split(0)`) returns 1 empty tensor of extent 0.
+                let split_t = ctx.builder.const_i64_vec(&[0]);
+                return Ok(ctx.builder.emit(
+                    "Split",
+                    vec![Some(x), Some(split_t)],
+                    &[dt],
+                    vec![("axis", Attribute::Int(dim))],
+                ));
+            }
+            if split_size <= 0 {
+                return Err(ctx.err(format!(
+                    "split requires positive split_size on non-empty axis (extent {total}), got {split_size}"
+                )));
+            }
+            let mut sizes = Vec::new();
+            let mut rem = total;
+            while rem > 0 {
+                let take = rem.min(split_size);
+                sizes.push(take);
+                rem -= take;
+            }
             let split_t = ctx.builder.const_i64_vec(&sizes);
             return Ok(ctx.builder.emit(
                 "Split",
@@ -484,6 +488,11 @@ fn lower_split_size(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
                 &vec![dt; sizes.len()],
                 vec![("axis", Attribute::Int(dim))],
             ));
+        }
+        if split_size <= 0 {
+            return Err(ctx.err(format!(
+                "split requires positive split_size, got {split_size}"
+            )));
         }
 
         // Symbolic extent with statically known output count `n`: compute exact

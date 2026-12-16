@@ -429,17 +429,75 @@ fn lower_upsample(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<Val
     };
 
     let spatial_axes: Vec<i64> = (0..spatial_rank).map(|i| (i + 2) as i64).collect();
-    // Preserve explicit `scale_factors` when provided (even alongside `output_size`, as PyTorch
-    // computes sampling ratios from the explicit scale factor), and support symbolic `output_size`.
-    let inputs = if let Some(sf) = scale_factors {
-        let sf_f32: Vec<f32> = sf.into_iter().map(|v| v as f32).collect();
-        let scales_t = ctx.builder.const_f32_vec(&sf_f32);
-        vec![Some(x), None, Some(scales_t)]
-    } else if let Some(out_spatial) = output_size_elems {
-        let sizes_t = ctx.builder.build_shape_tensor(&out_spatial);
-        vec![Some(x), None, None, Some(sizes_t)]
-    } else {
-        return Err(ctx.err("upsample requires either 'output_size' or 'scale_factors'"));
+    // ONNX Resize takes either `scales` or `sizes`, not both.
+    // When both `output_size` and explicit `scale_factors` are provided:
+    // - If `floor(in * scale) == out` on every spatial axis: emit single `Resize(scales)` (exact size + ratio).
+    // - If `floor(in * scale) >= out` on every spatial axis: emit `Resize(scales)` + `Slice(0..out)` so both
+    //   the exact requested output size AND the explicit PyTorch sampling ratio `1 / scale` are preserved.
+    // - If `floor(in * scale) < out` on any axis: fail closed instead of returning the wrong shape or ratio.
+    let mut post_crop: Option<Vec<(i64, i64)>> = None;
+    let inputs = match (scale_factors, output_size_elems) {
+        (Some(sf), Some(out_elems)) => {
+            let static_in_spatial: Option<Vec<i64>> = ctx.builder.known_shape(x).and_then(|sh| {
+                if sh.len() < 2 + spatial_rank {
+                    return None;
+                }
+                (0..spatial_rank)
+                    .map(|i| sh[2 + i].as_static().map(|v| v as i64))
+                    .collect()
+            });
+            let static_out_spatial: Option<Vec<i64>> = out_elems
+                .iter()
+                .map(|e| match *e {
+                    crate::builder::ShapeElement::Static(v) => Some(v),
+                    crate::builder::ShapeElement::Dynamic(_) => None,
+                })
+                .collect();
+            if let (Some(in_sp), Some(out_sp)) = (static_in_spatial, static_out_spatial) {
+                let mut crops = Vec::new();
+                for i in 0..spatial_rank {
+                    let scaled_len = ((in_sp[i] as f64) * sf[i]).floor() as i64;
+                    if scaled_len < out_sp[i] {
+                        return Err(ctx.err(format!(
+                            "upsample with explicit scale_factor={} on axis {} (input extent {}) yields \
+                             floor(in*scale)={} < requested output_size={}; ONNX Resize cannot both apply \
+                             that explicit scale and extrapolate beyond floor(in*scale)",
+                            sf[i],
+                            2 + i,
+                            in_sp[i],
+                            scaled_len,
+                            out_sp[i]
+                        )));
+                    }
+                    if scaled_len > out_sp[i] {
+                        crops.push(((2 + i) as i64, out_sp[i]));
+                    }
+                }
+                if !crops.is_empty() {
+                    post_crop = Some(crops);
+                }
+                let sf_f32: Vec<f32> = sf.into_iter().map(|v| v as f32).collect();
+                let scales_t = ctx.builder.const_f32_vec(&sf_f32);
+                vec![Some(x), None, Some(scales_t)]
+            } else {
+                // Dynamic shapes with both `output_size` and `scale_factors`: preserve the exact
+                // requested `output_size` via `sizes`.
+                let sizes_t = ctx.builder.build_shape_tensor(&out_elems);
+                vec![Some(x), None, None, Some(sizes_t)]
+            }
+        }
+        (Some(sf), None) => {
+            let sf_f32: Vec<f32> = sf.into_iter().map(|v| v as f32).collect();
+            let scales_t = ctx.builder.const_f32_vec(&sf_f32);
+            vec![Some(x), None, Some(scales_t)]
+        }
+        (None, Some(out_spatial)) => {
+            let sizes_t = ctx.builder.build_shape_tensor(&out_spatial);
+            vec![Some(x), None, None, Some(sizes_t)]
+        }
+        (None, None) => {
+            return Err(ctx.err("upsample requires either 'output_size' or 'scale_factors'"));
+        }
     };
 
     let mut attrs = vec![
@@ -465,7 +523,16 @@ fn lower_upsample(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<Val
         attrs.push(("antialias", Attribute::Int(1)));
     }
 
-    let out = ctx.builder.emit1("Resize", inputs, dt, attrs);
+    let mut out = ctx.builder.emit1("Resize", inputs, dt, attrs);
+    if let Some(crops) = post_crop {
+        let starts: Vec<i64> = vec![0; crops.len()];
+        let ends: Vec<i64> = crops.iter().map(|&(_, end)| end).collect();
+        let axes: Vec<i64> = crops.iter().map(|&(ax, _)| ax).collect();
+        let s_t = ctx.builder.const_i64_vec(&starts);
+        let e_t = ctx.builder.const_i64_vec(&ends);
+        let a_t = ctx.builder.const_i64_vec(&axes);
+        out = ctx.builder.slice(out, s_t, e_t, Some(a_t), None);
+    }
     Ok(vec![out])
 }
 

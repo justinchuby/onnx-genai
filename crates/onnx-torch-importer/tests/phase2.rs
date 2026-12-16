@@ -2754,9 +2754,9 @@ fn self_review_quantized_vision_and_residual_edge_cases() {
                 == Some(i64::from(DataType::Float8E4M3FN.to_onnx()))
     }));
 
-    // Verify Int64 exact preservation into TopK (no Float64 cast!)
-    let i64_topk_pt2 = build_stateless_pt2(
-        &[("x", 5, &[4])],
+    // Verify Int32 exact zero-cast preservation into TopK
+    let i32_topk_pt2 = build_stateless_pt2(
+        &[("x", 4, &[4])],
         &["idx"],
         json!([{
             "target": "torch.ops.aten.argsort.default",
@@ -2766,11 +2766,182 @@ fn self_review_quantized_vision_and_residual_edge_cases() {
                 {"name": "descending", "arg": {"as_bool": false}}
             ],
             "outputs": [{"as_tensor": {"name": "idx"}}],
-            "name": "i64_argsort"
+            "name": "i32_argsort"
         }]),
         vec![("idx", 5, &[4])],
     );
-    let i64_topk_imp = import_pt2_bytes(&i64_topk_pt2, &ImportOptions::default()).unwrap();
-    assert!(has_op(&i64_topk_imp.graph, "TopK"));
-    assert!(!has_op(&i64_topk_imp.graph, "Cast"));
+    let i32_topk_imp = import_pt2_bytes(&i32_topk_pt2, &ImportOptions::default()).unwrap();
+    assert!(has_op(&i32_topk_imp.graph, "TopK"));
+    assert!(!has_op(&i32_topk_imp.graph, "Cast"));
+}
+
+#[test]
+fn re_review_four_fixes_execution() {
+    let pt2 = build_stateless_pt2(
+        &[
+            ("sig", 7, &[1, 1, 4]),
+            ("bvec", 12, &[3]),
+            ("i64vec", 5, &[4]),
+            ("sym_range", 7, &[2]),
+            ("empty0", 7, &[0]),
+        ],
+        &[
+            "rs_3_s2",
+            "bmode_v",
+            "bmode_i",
+            "i64_sort_v",
+            "i64_sort_i",
+            "i64_med",
+            "i64_mode_v",
+            "i64_mode_i",
+            "qp_sc",
+            "qp_zp",
+            "split0_out",
+        ],
+        json!([
+            // 1. upsample_linear1d(len4, [3], False, scales=2.0) -> shape [1,1,3], values [10.0, 12.5, 17.5]
+            {
+                "target": "torch.ops.aten.upsample_linear1d.default",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "sig"}}},
+                    {"name": "output_size", "arg": {"as_ints": [3]}},
+                    {"name": "align_corners", "arg": {"as_bool": false}},
+                    {"name": "scales", "arg": {"as_float": 2.0}}
+                ],
+                "outputs": [{"as_tensor": {"name": "rs_3_s2"}}],
+                "name": "rs_len3_s2"
+            },
+            // 2a. Bool mode([True, False, True]) -> (True, 2)
+            {
+                "target": "torch.ops.aten.mode.default",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "bvec"}}},
+                    {"name": "dim", "arg": {"as_int": 0}},
+                    {"name": "keepdim", "arg": {"as_bool": false}}
+                ],
+                "outputs": [
+                    {"as_tensor": {"name": "bmode_v"}},
+                    {"as_tensor": {"name": "bmode_i"}}
+                ],
+                "name": "bool_mode"
+            },
+            // 2b. Int64 sort, median, mode executing on CPU EP
+            {
+                "target": "torch.ops.aten.sort.default",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "i64vec"}}},
+                    {"name": "dim", "arg": {"as_int": 0}},
+                    {"name": "descending", "arg": {"as_bool": false}}
+                ],
+                "outputs": [
+                    {"as_tensor": {"name": "i64_sort_v"}},
+                    {"as_tensor": {"name": "i64_sort_i"}}
+                ],
+                "name": "i64_sort"
+            },
+            {
+                "target": "torch.ops.aten.median.default",
+                "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "i64vec"}}}],
+                "outputs": [{"as_tensor": {"name": "i64_med"}}],
+                "name": "i64_med_op"
+            },
+            {
+                "target": "torch.ops.aten.mode.default",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "i64vec"}}},
+                    {"name": "dim", "arg": {"as_int": 0}},
+                    {"name": "keepdim", "arg": {"as_bool": false}}
+                ],
+                "outputs": [
+                    {"as_tensor": {"name": "i64_mode_v"}},
+                    {"as_tensor": {"name": "i64_mode_i"}}
+                ],
+                "name": "i64_mode"
+            },
+            // 3. choose_qparams.tensor([-1.0, 1.0], -128, 127) -> zp == -1
+            {
+                "target": "torch.ops.quantized_decomposed.choose_qparams.tensor",
+                "inputs": [
+                    {"name": "input", "arg": {"as_tensor": {"name": "sym_range"}}},
+                    {"name": "quant_min", "arg": {"as_int": -128}},
+                    {"name": "quant_max", "arg": {"as_int": 127}},
+                    {"name": "eps", "arg": {"as_float": 1e-7}},
+                    {"name": "dtype", "arg": {"as_scalar_type": 2}}
+                ],
+                "outputs": [
+                    {"as_tensor": {"name": "qp_sc"}},
+                    {"as_tensor": {"name": "qp_zp"}}
+                ],
+                "name": "qp_sym"
+            },
+            // 4. empty(0).split(0) -> 1 empty tensor of shape [0]
+            {
+                "target": "torch.ops.aten.split.Tensor",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "empty0"}}},
+                    {"name": "split_size", "arg": {"as_int": 0}},
+                    {"name": "dim", "arg": {"as_int": 0}}
+                ],
+                "outputs": [{"as_tensors": [{"name": "split0_out"}]}],
+                "name": "split_zero_empty"
+            }
+        ]),
+        vec![
+            ("rs_3_s2", 7, &[1, 1, 3]),
+            ("bmode_v", 12, &[]),
+            ("bmode_i", 5, &[]),
+            ("i64_sort_v", 5, &[4]),
+            ("i64_sort_i", 5, &[4]),
+            ("i64_med", 5, &[]),
+            ("i64_mode_v", 5, &[]),
+            ("i64_mode_i", 5, &[]),
+            ("qp_sc", 8, &[1]),
+            ("qp_zp", 5, &[1]),
+            ("split0_out", 7, &[0]),
+        ],
+    );
+    let imp = import_pt2_bytes(&pt2, &ImportOptions::default()).unwrap();
+    #[cfg(feature = "session")]
+    {
+        let mut sess = imp
+            .into_session_builder()
+            .device(DevicePreference::Cpu)
+            .build()
+            .unwrap();
+        let sig = t_f32(&[1, 1, 4], &[10.0, 20.0, 30.0, 40.0]);
+        let bvec = t_bool(&[3], &[true, false, true]);
+        let i64vec = t_i64(&[4], &[30, 10, 30, 20]);
+        let sym_range = t_f32(&[2], &[-1.0, 1.0]);
+        let empty0 = t_f32(&[0], &[]);
+
+        let outs = sess
+            .run(&[
+                ("sig", &sig),
+                ("bvec", &bvec),
+                ("i64vec", &i64vec),
+                ("sym_range", &sym_range),
+                ("empty0", &empty0),
+            ])
+            .unwrap();
+
+        // 1. upsample_linear1d(len4, [3], False, 2.0) -> [10.0, 12.5, 17.5]
+        assert_eq!(outs[0].shape, vec![1, 1, 3]);
+        assert_f32_close(&outs[0].to_vec_f32(), &[10.0, 12.5, 17.5], 1e-5);
+        // 2a. Bool mode([True, False, True]) -> (True, 2)
+        assert_eq!(to_vec_bool(&outs[1]), vec![true]);
+        assert_eq!(outs[2].to_vec_i64(), vec![2]);
+        // 2b. Int64 sort, median, mode
+        assert_eq!(outs[3].to_vec_i64(), vec![10, 20, 30, 30]);
+        assert_eq!(outs[4].to_vec_i64(), vec![1, 3, 0, 2]);
+        assert_eq!(outs[5].to_vec_i64(), vec![20]);
+        assert_eq!(outs[6].to_vec_i64(), vec![30]);
+        assert_eq!(outs[7].to_vec_i64(), vec![2]);
+        // 3. choose_qparams([-1.0, 1.0], -128, 127) -> Float64 scale & zp == -1
+        assert_eq!(outs[8].dtype, DataType::Float64);
+        assert_eq!(outs[9].to_vec_i64(), vec![-1]);
+        // 4. empty(0).split(0) -> shape [0]
+        assert_eq!(outs[10].shape, vec![0]);
+    }
+    #[cfg(not(feature = "session"))]
+    let _ = imp;
 }
