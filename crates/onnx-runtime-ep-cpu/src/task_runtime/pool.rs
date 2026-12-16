@@ -240,6 +240,20 @@ thread_local! {
     /// whether or not the wait ever left its pure-spin phase, which is the
     /// phase the fix is about.
     static READY_YIELDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+
+    /// Per-injection observation of the held worker's deaf window. Bound to the
+    /// `Injected` guard (and cloned into only that test's spawned worker) so an
+    /// abandoned worker from an earlier test can never overwrite a later test's
+    /// observation.
+    static DEAF_OBSERVATION: std::cell::RefCell<Option<Arc<DeafObservation>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct DeafObservation {
+    entered: AtomicBool,
+    left: AtomicBool,
 }
 
 /// The part of a task-runtime worker's thread name that survives `/proc`.
@@ -272,22 +286,6 @@ fn ready_yield() {
         }
     }
 }
-
-/// Test observation of the held worker's deaf window, tagged by generation.
-///
-/// Generation-tagged rather than a pair of booleans because a held worker from
-/// an *earlier* test outlives the constructor that abandoned it: it is released
-/// by the shutdown store, but the store recording that it left runs on the
-/// worker's thread and can be descheduled past the next test's reset. Two
-/// booleans would then report the previous test's exit as this one's -- a false
-/// failure no amount of resetting can close. A generation only ever matches the
-/// test that issued it.
-#[cfg(test)]
-static DEAF_GENERATION: AtomicUsize = AtomicUsize::new(0);
-#[cfg(test)]
-static DEAF_ENTERED_GENERATION: AtomicUsize = AtomicUsize::new(0);
-#[cfg(test)]
-static DEAF_LEFT_GENERATION: AtomicUsize = AtomicUsize::new(0);
 
 /// Read on the builder thread only, which is where the barrier runs, so the
 /// thread-local scoping above answers the injecting test's question rather than
@@ -816,11 +814,13 @@ impl TaskPool {
         #[cfg(test)]
         let force_ready_race = FORCE_READY_RACE_AT_DEADLINE.with(std::cell::Cell::get);
         #[cfg(test)]
-        let deaf_generation = DEAF_GENERATION.load(Ordering::SeqCst);
+        let deaf_observation = DEAF_OBSERVATION.with(|cell| cell.borrow().clone());
         #[cfg(test)]
         let ready_delay_ms = DELAY_WORKER_BEFORE_READY_MS.with(std::cell::Cell::get);
         for worker_id in 0..requested {
             let shared = Arc::clone(&shared);
+            #[cfg(test)]
+            let worker_deaf_observation = deaf_observation.clone();
             match thread::Builder::new()
                 .name(format!("{TASK_THREAD_NAME_PREFIX}-{worker_id}"))
                 .spawn(move || {
@@ -844,13 +844,17 @@ impl TaskPool {
                             // returning to the abandon path.
                             let deaf_until =
                                 Instant::now() + Duration::from_millis(hold_ignores_shutdown_ms);
-                            DEAF_ENTERED_GENERATION.store(deaf_generation, Ordering::SeqCst);
+                            if let Some(obs) = worker_deaf_observation.as_ref() {
+                                obs.entered.store(true, Ordering::Release);
+                            }
                             while !shared.shutdown.load(Ordering::Acquire)
                                 || Instant::now() < deaf_until
                             {
                                 thread::sleep(Duration::from_millis(1));
                             }
-                            DEAF_LEFT_GENERATION.store(deaf_generation, Ordering::SeqCst);
+                            if let Some(obs) = worker_deaf_observation.as_ref() {
+                                obs.left.store(true, Ordering::Release);
+                            }
                             return;
                         }
                     }
@@ -888,6 +892,19 @@ impl TaskPool {
         //
         // The deadline is a liveness backstop, not a performance bound; see
         // [`POOL_READY_TIMEOUT`].
+        #[cfg(test)]
+        if hold_ignores_shutdown_ms > 0 && held_worker < workers {
+            // Wait (bounded) for the deaf worker to actually enter its deaf
+            // window before starting the readiness deadline, so OS thread-start
+            // lag on loaded CI hosts cannot expire the deadline before the test
+            // observes the abandon-vs-join path.
+            if let Some(obs) = deaf_observation.as_ref() {
+                let wait_until = Instant::now() + Duration::from_secs(10);
+                while !obs.entered.load(Ordering::Acquire) && Instant::now() < wait_until {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
         let ready_since = Instant::now();
         let mut spins = 0u32;
         while shared.ready.load(Ordering::Acquire) < workers {
@@ -1833,7 +1850,7 @@ mod ready_backstop_tests {
     /// remember.
     struct Injected {
         _serialise: MutexGuard<'static, ()>,
-        generation: usize,
+        deaf: Arc<DeafObservation>,
     }
 
     /// Serialises the readiness-injection tests against each other.
@@ -1857,10 +1874,11 @@ mod ready_backstop_tests {
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             POOL_READY_TIMEOUT_MS.with(|cell| cell.set(ms));
-            let generation = DEAF_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+            let deaf = Arc::new(DeafObservation::default());
+            DEAF_OBSERVATION.with(|cell| *cell.borrow_mut() = Some(Arc::clone(&deaf)));
             Self {
                 _serialise: serialise,
-                generation,
+                deaf,
             }
         }
 
@@ -1908,6 +1926,7 @@ mod ready_backstop_tests {
             DELAY_WORKER_BEFORE_READY_MS.with(|cell| cell.set(0));
             READY_SLOW_YIELD_US.with(|cell| cell.set(0));
             READY_YIELDS.with(|cell| cell.set(0));
+            DEAF_OBSERVATION.with(|cell| *cell.borrow_mut() = None);
         }
     }
 
@@ -2037,15 +2056,13 @@ mod ready_backstop_tests {
             .hold_worker(0)
             .hold_ignores_shutdown_ms(8_000);
         build_expecting_failure(3).expect_err("the injected hold must fail the build");
-        assert_eq!(
-            DEAF_ENTERED_GENERATION.load(Ordering::SeqCst),
-            injected.generation,
+        assert!(
+            injected.deaf.entered.load(Ordering::Acquire),
             "the injected worker never reached its deaf window, so this test \
              observed nothing about the abandon path"
         );
-        assert_ne!(
-            DEAF_LEFT_GENERATION.load(Ordering::SeqCst),
-            injected.generation,
+        assert!(
+            !injected.deaf.left.load(Ordering::Acquire),
             "the constructor returned only after the deaf worker finished, \
              which is the signature of the abandon path joining the handles it \
              must only drop"
