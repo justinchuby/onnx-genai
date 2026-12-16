@@ -1282,17 +1282,46 @@ impl ExecutionProvider for CpuExecutionProvider {
     }
 
     fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
+        // Specialize verified `pkg.gguf` calls early EXCEPT Float32 packed
+        // projections whose format is handled by `BlockQuantizedMatMul`: leave
+        // those in `pkg.gguf::MulMat` form so `AffineMatMulFusion` lowers
+        // constant-weight projections to `BlockQuantizedMatMul` (unlocking
+        // SIMD/multi-threaded execution, downstream Bias/ShortConv/SwiGLU/
+        // Sibling/Epilogue fusions, and GGUF LoRA streaming proofs).
         let mut passes: Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> =
             vec![Box::new(
-                onnx_runtime_ep_nxrt_ops::gguf::SpecializeGgufFunctions::selecting(|node| {
-                    node.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
-                        || (node.is_default_domain() && node.op_type == "DequantizePacked")
-                }),
+                onnx_runtime_ep_nxrt_ops::gguf::SpecializeGgufFunctions::selecting_with_dtypes(
+                    |node, input_dtypes| {
+                        let is_cpu_bqmm_candidate = node.domain()
+                            == onnx_runtime_ir::RUNTIME_DOMAIN
+                            && node.op_type == onnx_runtime_ir::packed_matmul::OP
+                            && input_dtypes.first() == Some(&DataType::Float32)
+                            && node.attr("output_dtype").is_none()
+                            && node
+                                .attr("format")
+                                .and_then(onnx_runtime_ir::Attribute::as_str)
+                                .is_some_and(|f| {
+                                    crate::kernels::block_quantized_matmul::packed_matmul_layout(f)
+                                        .is_some()
+                                });
+                        !is_cpu_bqmm_candidate
+                            && (node.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
+                                || (node.is_default_domain() && node.op_type == "DequantizePacked"))
+                    },
+                ),
             )];
         if self.expert_target.is_none() {
             passes.extend(self.expert_boundary_passes());
         }
         passes.extend(cpu_compute_optimization_passes());
+        // Any remaining `pkg.gguf::MulMat` declined by `AffineMatMulFusion`
+        // (e.g. dynamic non-initializer weights) specializes to `PackedMatMul`.
+        passes.push(Box::new(
+            onnx_runtime_ep_nxrt_ops::gguf::SpecializeGgufFunctions::selecting(|node| {
+                node.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
+                    && node.op_type == onnx_runtime_ir::packed_matmul::OP
+            }),
+        ));
         if self.context.registry.supports(
             onnx_runtime_ir::routed_moe::OP,
             onnx_runtime_ir::RUNTIME_DOMAIN,
