@@ -362,57 +362,6 @@ fn ptr_valid_for_nonempty(ptr: *const u8, align: usize) -> bool {
 /// [`broadcast_apply`] path, which recomputes a multi-axis source index for
 /// every element and allocates an accumulator plus dense staging buffers.
 ///
-#[inline]
-fn strides_match_nonunit(shape: &[usize], a: &[i64], b: &[i64]) -> bool {
-    a.len() == shape.len()
-        && b.len() == shape.len()
-        && shape
-            .iter()
-            .enumerate()
-            .all(|(i, &dim)| dim <= 1 || a[i] == b[i])
-}
-
-#[inline]
-fn row_strided_layout(shape: &[usize], strides: &[i64]) -> Option<(usize, usize, usize)> {
-    if shape.len() != strides.len() || shape.contains(&0) {
-        return None;
-    }
-    let mut cols = 1usize;
-    let mut idx = shape.len();
-    while idx > 0 {
-        idx -= 1;
-        let dim = shape[idx];
-        if dim == 1 {
-            continue;
-        }
-        let stride = usize::try_from(strides[idx]).ok()?;
-        if stride == cols {
-            cols = cols.checked_mul(dim)?;
-        } else {
-            let row_stride = stride;
-            if row_stride < cols {
-                return None;
-            }
-            let mut rows = dim;
-            let mut expected = row_stride.checked_mul(dim)?;
-            while idx > 0 {
-                idx -= 1;
-                let outer_dim = shape[idx];
-                if outer_dim == 1 {
-                    continue;
-                }
-                if usize::try_from(strides[idx]).ok()? != expected {
-                    return None;
-                }
-                rows = rows.checked_mul(outer_dim)?;
-                expected = expected.checked_mul(outer_dim)?;
-            }
-            return Some((rows, cols, row_stride));
-        }
-    }
-    Some((1, cols, cols))
-}
-
 /// Fast path for same-shape Float32 binary ops where one or both inputs are
 /// 2D row-strided (e.g. `Mul(Swish(gate), Slice(ffn_up))` on Phi-4 prefill).
 fn binary_row_strided_f32(op: BinOp, inputs: &[TensorView], output: &mut TensorMut) -> bool {
@@ -429,6 +378,7 @@ fn binary_row_strided_f32(op: BinOp, inputs: &[TensorView], output: &mut TensorM
         || inputs[0].validate().is_err()
         || inputs[1].validate().is_err()
         || !output.is_contiguous()
+        || !matches!(op, BinOp::Sum | BinOp::Sub | BinOp::Mul | BinOp::Div)
     {
         return false;
     }
@@ -436,10 +386,12 @@ fn binary_row_strided_f32(op: BinOp, inputs: &[TensorView], output: &mut TensorM
     if n == 0 {
         return true;
     }
-    let Some((r0, c0, s0)) = row_strided_layout(inputs[0].shape, inputs[0].strides) else {
+    let Some((r0, c0, s0)) = crate::strided::row_strided_layout(inputs[0].shape, inputs[0].strides)
+    else {
         return false;
     };
-    let Some((r1, c1, s1)) = row_strided_layout(inputs[1].shape, inputs[1].strides) else {
+    let Some((r1, c1, s1)) = crate::strided::row_strided_layout(inputs[1].shape, inputs[1].strides)
+    else {
         return false;
     };
     // Align row/col splits: if one operand is fully contiguous (r==1) and the
@@ -489,24 +441,21 @@ fn binary_row_strided_f32(op: BinOp, inputs: &[TensorView], output: &mut TensorM
     {
         return false;
     }
-    let lhs_addr = lhs_ptr as usize;
-    let rhs_addr = rhs_ptr as usize;
-    let out_addr = out_ptr as usize;
-    let run_rows = |start_row: usize, end_row: usize| {
-        for r in start_row..end_row {
-            // SAFETY: disjoint non-overlapping host f32 rows verified above.
-            let lhs = unsafe {
-                std::slice::from_raw_parts((lhs_addr as *const f32).add(r * lhs_stride), cols)
-            };
-            let rhs = unsafe {
-                std::slice::from_raw_parts((rhs_addr as *const f32).add(r * rhs_stride), cols)
-            };
-            let out = unsafe {
-                std::slice::from_raw_parts_mut(
-                    (out_addr as *mut MaybeUninit<f32>).add(r * cols),
-                    cols,
-                )
-            };
+    let lhs_sync = crate::strided::SyncConstPtr(lhs_ptr);
+    let rhs_sync = crate::strided::SyncConstPtr(rhs_ptr);
+    // SAFETY: `output` is a validated contiguous aligned Host Float32 buffer of
+    // `n = rows * cols` elements disjoint from both input spans.
+    let out_uninit =
+        unsafe { std::slice::from_raw_parts_mut(out_ptr.cast::<MaybeUninit<f32>>(), n) };
+    let run_chunk = |first_row: usize, dst_run: &mut [MaybeUninit<f32>]| {
+        let lhs_base = lhs_sync;
+        let rhs_base = rhs_sync;
+        for (rel_r, out) in dst_run.chunks_exact_mut(cols).enumerate() {
+            let r = first_row + rel_r;
+            // SAFETY: disjoint non-overlapping host f32 rows verified above; never
+            // forms a slice over inter-row padding gaps.
+            let lhs = unsafe { std::slice::from_raw_parts(lhs_base.0.add(r * lhs_stride), cols) };
+            let rhs = unsafe { std::slice::from_raw_parts(rhs_base.0.add(r * rhs_stride), cols) };
             match op {
                 BinOp::Sum => {
                     for ((o, &a), &b) in out.iter_mut().zip(lhs).zip(rhs) {
@@ -533,12 +482,16 @@ fn binary_row_strided_f32(op: BinOp, inputs: &[TensorView], output: &mut TensorM
         }
     };
     #[cfg(not(miri))]
-    if rows > 1 && n >= 65_536 && !crate::kernels::decoded_projection::in_explicit_rayon_pool() {
+    if rows > 1
+        && n >= 65_536
+        && !crate::task_runtime::in_task()
+        && !crate::kernels::decoded_projection::in_explicit_rayon_pool()
+    {
         let grain = (16_384 / cols.max(1)).max(1);
-        crate::task_runtime::for_each_range(rows, grain, run_rows);
+        crate::task_runtime::chunk_runs_mut(out_uninit, cols, grain, run_chunk);
         return true;
     }
-    run_rows(0, rows);
+    run_chunk(0, out_uninit);
     true
 }
 
@@ -564,10 +517,15 @@ fn binary_contiguous(op: BinOp, inputs: &[TensorView], output: &mut TensorMut) -
     {
         return false;
     }
-    let same_dense = strides_match_nonunit(output.shape, inputs[0].strides, output.strides)
-        && strides_match_nonunit(output.shape, inputs[1].strides, output.strides)
-        && onnx_runtime_ir::is_dense(output.shape, output.strides)
-        && !has_negative_stride(output.shape, output.strides);
+    let same_dense =
+        crate::strided::strides_match_nonunit(output.shape, inputs[0].strides, output.strides)
+            && crate::strided::strides_match_nonunit(
+                output.shape,
+                inputs[1].strides,
+                output.strides,
+            )
+            && onnx_runtime_ir::is_dense(output.shape, output.strides)
+            && !has_negative_stride(output.shape, output.strides);
     if !same_dense {
         return binary_row_strided_f32(op, inputs, output);
     }

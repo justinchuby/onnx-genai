@@ -1651,7 +1651,9 @@ mod avx2 {
                 let b0 = bias.map(|b| b[c0]);
                 let b1 = bias.map(|b| b[c1]);
                 if tail_len == 0 {
-                    out_ptr.add(local_c).write(apply_opt_bias(reduce_4acc(acc0), b0));
+                    out_ptr
+                        .add(local_c)
+                        .write(apply_opt_bias(reduce_4acc(acc0), b0));
                     out_ptr
                         .add(local_c + 1)
                         .write(apply_opt_bias(reduce_4acc(acc1), b1));
@@ -1708,7 +1710,9 @@ mod avx2 {
                 };
                 let b0 = bias.map(|b| b[c0]);
                 if tail_len == 0 {
-                    out_ptr.add(local_c).write(apply_opt_bias(reduce_4acc(acc0), b0));
+                    out_ptr
+                        .add(local_c)
+                        .write(apply_opt_bias(reduce_4acc(acc0), b0));
                 } else {
                     decode_generic_blocks(
                         w0,
@@ -2169,7 +2173,9 @@ mod avx2 {
                             let out_row = out_ptr.add((row_base + r) * dst_stride + dst_col_base);
                             for (c, acc_rc) in row_accs.iter().take(nc).enumerate() {
                                 let b_val = bias.map(|b| b[col_base + c]);
-                                out_row.add(c).write(apply_opt_bias(reduce_4acc(*acc_rc), b_val));
+                                out_row
+                                    .add(c)
+                                    .write(apply_opt_bias(reduce_4acc(*acc_rc), b_val));
                             }
                         }
                     } else {
@@ -2543,11 +2549,8 @@ mod tests {
 
     #[test]
     fn fused_kernels_are_zero_ulp_bit_identical_across_formats_tails_rows_and_threads() {
-        let mut formats: Vec<BlockFormat> = Format::ALL
-            .iter()
-            .copied()
-            .map(BlockFormat::Onnx)
-            .collect();
+        let mut formats: Vec<BlockFormat> =
+            Format::ALL.iter().copied().map(BlockFormat::Onnx).collect();
         formats.extend([
             BlockFormat::Mxfp4,
             BlockFormat::Iq4Nl,
