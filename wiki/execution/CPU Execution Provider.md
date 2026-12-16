@@ -10,7 +10,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-17
-updated: 2026-08-19
+updated: 2026-12-15
 ---
 
 # CPU Execution Provider
@@ -29,9 +29,14 @@ ONNX node
   ↓ registry + shape/dtype checks
 CPU kernel
   ├── portable Generic/reference path
-  ├── built-in x86 SIMD path when available
-  └── MLAS-backed paths for selected operations/features
+  ├── built-in SIMD paths (x86 AVX2/AVX-512 & AArch64 NEON/dot/i8mm)
+  └── Apple Accelerate GEMM/GEMV path on macOS when available
 ```
+
+`onnx-runtime-ep-cpu` 已完全移除历史上的 `mlas-sys` / vendored MLAS 依赖（并由
+crate 单测硬性约束不允许重新引入），数值与矩阵计算路径均由仓库自研的
+Rust/SIMD 微核与平台原生数学库提供（另有极少数非数值算子如 `RegexFullMatch`
+通过 `build.rs` 静态链接内置 C++ RE2）。
 
 即便存在优化路径,可移植路径依然重要:
 

@@ -102,6 +102,7 @@ flowchart TB
 | `onnx-runtime-ep-api` | 原生 execution-provider 与 kernel 契约（`--no-default-features` 为纯 Rust 契约；可选 `ort-bridge` feature 提供入站 ORT C ABI 宿主桥接） |
 | `onnx-runtime-ep-cpu` | CPU EP 与 kernel（另有动态插件封装 `onnx-runtime-ep-cpu-plugin`） |
 | `onnx-runtime-ep-cuda` | CUDA EP、kernel、graph capture 与设备执行（另有动态插件封装 `onnx-runtime-ep-cuda-plugin`） |
+| `onnx-runtime-ep-drift-plugin` | 基于 MLDrift 的图编译动态插件 EP（支持 `metal` / `opencl` / `opengl_es` / `webgpu` 后端；未认领节点按常规会话分区回退到 CPU EP） |
 | `onnx-runtime-ep-plugin` | ORT 风格 plugin EP 的共享导出适配层（版本化 `nxrt_ep_query_extensions_v1` 契约由 `onnx-runtime-ep-api` 定义与解析，由各具体第一方插件导出） |
 
 ### 基础设施与互操作
@@ -110,13 +111,13 @@ flowchart TB
 |---|---|
 | `onnx-runtime-memory*` | 内存规划、虚拟内存、CUDA 内存（含 GPU 设备能力探测）与治理 |
 | `onnx-runtime-ort-sys` | 底层 ORT C 头文件绑定（`bindgen`/`libclang`）与动态库加载（独占 `OrtSearchEnv`） |
+| `onnx-runtime-mldrift-sys` | MLDrift C/C++ 编译运行时底层绑定（供 `onnx-runtime-ep-drift-plugin` 使用） |
 | `onnx-runtime-cuda-version-guard` | CUDA 绑定版本选择守卫与共享库发现表 |
 | `onnx-runtime-tracer` | 运行时追踪与兼容 Perfetto 的 event |
 | `onnx-runtime-comm` | 分布式通信与 buffer 所有权 |
 | `onnx-runtime-capi` / `python` / `dlpack` | 原生运行时的语言与 tensor 互操作 |
 | `onnx-runtime-protocol-trace` | 协议一致性 trace |
 | `onnx-runtime-cpuinfo` | CPU 能力探测 |
-| `mlas-sys` | CPU 路径使用的 vendored MLAS 绑定 |
 
 ## 依赖的经验法则
 
