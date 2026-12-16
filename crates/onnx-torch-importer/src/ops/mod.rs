@@ -62,12 +62,35 @@ pub struct LoweringCtx<'a, 'g> {
     pub constant_inputs: &'a HashMap<String, ConstantValue>,
     pub static_symints: &'a HashMap<String, i64>,
     pub fx_tensor_values: &'a BTreeMap<String, TensorMeta>,
+    /// Set of FX SSA names that are actually consumed by another non-stripped node or a graph output.
+    pub live_fx_values: &'a HashSet<String>,
     pub node: &'a FxNode,
     pub canonical_target: String,
     pub node_label: String,
 }
 
 impl<'a, 'g> LoweringCtx<'a, 'g> {
+    /// Whether output slot `idx` of `self.node` names a value that is actually consumed downstream
+    /// or exported as a graph/state output (not `None` and not an unused tuple member).
+    pub fn output_slot_is_live(&self, idx: usize) -> bool {
+        let Some(arg) = self.node.outputs.get(idx) else {
+            return false;
+        };
+        match arg {
+            Argument::AsTensor(t)
+            | Argument::AsOptionalTensor(OptionalTensorArgument::AsTensor(t)) => {
+                self.live_fx_values.contains(&t.name)
+            }
+            Argument::AsSymInt(SymIntArgument::AsName(name))
+            | Argument::AsSymFloat(SymFloatArgument::AsName(name))
+            | Argument::AsSymBool(SymBoolArgument::AsName(name)) => {
+                self.live_fx_values.contains(name)
+            }
+            Argument::AsTensors(list) => list.iter().any(|t| self.live_fx_values.contains(&t.name)),
+            _ => false,
+        }
+    }
+
     pub fn err(&self, detail: impl Into<String>) -> ImportError {
         ImportError::Lowering {
             node: self.node_label.clone(),
@@ -585,6 +608,101 @@ impl<'a, 'g> LoweringCtx<'a, 'g> {
     }
 }
 
+fn collect_arg_uses(arg: &Argument, uses: &mut HashSet<String>) {
+    match arg {
+        Argument::AsTensor(t) | Argument::AsOptionalTensor(OptionalTensorArgument::AsTensor(t)) => {
+            uses.insert(t.name.clone());
+        }
+        Argument::AsTensors(list) => {
+            for t in list {
+                uses.insert(t.name.clone());
+            }
+        }
+        Argument::AsOptionalTensors(list) => {
+            for item in list {
+                if let OptionalTensorArgument::AsTensor(t) = item {
+                    uses.insert(t.name.clone());
+                }
+            }
+        }
+        Argument::AsNestedTensors(groups) => {
+            for list in groups {
+                for t in list {
+                    uses.insert(t.name.clone());
+                }
+            }
+        }
+        Argument::AsSymInt(SymIntArgument::AsName(name))
+        | Argument::AsSymFloat(SymFloatArgument::AsName(name))
+        | Argument::AsSymBool(SymBoolArgument::AsName(name)) => {
+            uses.insert(name.clone());
+        }
+        Argument::AsSymInts(list) => {
+            for item in list {
+                if let SymIntArgument::AsName(name) = item {
+                    uses.insert(name.clone());
+                }
+            }
+        }
+        Argument::AsSymFloats(list) => {
+            for item in list {
+                if let SymFloatArgument::AsName(name) = item {
+                    uses.insert(name.clone());
+                }
+            }
+        }
+        Argument::AsSymBools(list) => {
+            for item in list {
+                if let SymBoolArgument::AsName(name) = item {
+                    uses.insert(name.clone());
+                }
+            }
+        }
+        Argument::AsStringToArgument(map) => {
+            for v in map.values() {
+                collect_arg_uses(v, uses);
+            }
+        }
+        Argument::AsGraph(g) => {
+            for node in &g.graph.nodes {
+                if !is_stripped_node(&node.target) {
+                    for inp in &node.inputs {
+                        collect_arg_uses(&inp.arg, uses);
+                    }
+                }
+            }
+            for out in &g.graph.outputs {
+                collect_arg_uses(out, uses);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_live_fx_values(fx_graph: &FxGraph, prepared: &PreparedSignature) -> HashSet<String> {
+    let mut live = HashSet::new();
+    for node in &fx_graph.nodes {
+        if is_stripped_node(&node.target) {
+            continue;
+        }
+        for inp in &node.inputs {
+            collect_arg_uses(&inp.arg, &mut live);
+        }
+    }
+    for out in &fx_graph.outputs {
+        collect_arg_uses(out, &mut live);
+    }
+    for out in &prepared.pending_user_outputs {
+        if let crate::signature::PendingUserOutputSource::Ssa(name) = &out.source {
+            live.insert(name.clone());
+        }
+    }
+    for st in &prepared.pending_state_outputs {
+        live.insert(st.fx_output_name.clone());
+    }
+    live
+}
+
 /// Lower every node in `fx_graph` onto `builder`, collecting ALL unsupported operators across the
 /// entire graph into one diagnostic error if any are encountered.
 pub(crate) fn lower_fx_graph(
@@ -599,6 +717,7 @@ pub(crate) fn lower_fx_graph(
         }
     }
 
+    let live_fx_values = collect_live_fx_values(fx_graph, prepared);
     let mut unsupported: Vec<UnsupportedOp> = Vec::new();
     let mut seen_unsupported_keys: HashSet<(String, String)> = HashSet::new();
 
@@ -622,6 +741,7 @@ pub(crate) fn lower_fx_graph(
                     constant_inputs: &prepared.constant_inputs,
                     static_symints: &prepared.static_symints,
                     fx_tensor_values: &fx_graph.tensor_values,
+                    live_fx_values: &live_fx_values,
                     node: fx_node,
                     canonical_target: target.clone(),
                     node_label: node_label.clone(),
@@ -644,6 +764,7 @@ pub(crate) fn lower_fx_graph(
             constant_inputs: &prepared.constant_inputs,
             static_symints: &prepared.static_symints,
             fx_tensor_values: &fx_graph.tensor_values,
+            live_fx_values: &live_fx_values,
             node: fx_node,
             canonical_target: target.clone(),
             node_label,
@@ -657,6 +778,7 @@ pub(crate) fn lower_fx_graph(
                     fx_node,
                     &outputs,
                     &fx_graph.tensor_values,
+                    &live_fx_values,
                 )?;
             }
             DispatchOutcome::Error(err) => return Err(err),
@@ -817,6 +939,7 @@ fn bind_node_outputs(
     fx_node: &FxNode,
     produced: &[ValueId],
     fx_tensor_values: &BTreeMap<String, TensorMeta>,
+    live_fx_values: &HashSet<String>,
 ) -> Result<()> {
     // Handle single `AsTensors` output (e.g., `split`, `chunk`, `unbind`).
     if fx_node.outputs.len() == 1
@@ -848,11 +971,15 @@ fn bind_node_outputs(
             Argument::AsTensor(t)
             | Argument::AsOptionalTensor(OptionalTensorArgument::AsTensor(t)) => {
                 let Some(&val) = produced.get(idx) else {
+                    if !live_fx_values.contains(&t.name) {
+                        // Dead named tuple output (e.g. flash attention unused slots) — safe to skip.
+                        continue;
+                    }
                     return Err(ImportError::Lowering {
                         node: fx_node.name.clone().unwrap_or_default(),
                         target: fx_node.target.clone(),
                         detail: format!(
-                            "output slot {idx} ('{}') missing; lowering produced only {} value(s)",
+                            "live output slot {idx} ('{}') missing; lowering produced only {} value(s)",
                             t.name,
                             produced.len()
                         ),
@@ -866,6 +993,15 @@ fn bind_node_outputs(
             | Argument::AsSymBool(SymBoolArgument::AsName(name)) => {
                 if let Some(&val) = produced.get(idx) {
                     env.insert(name.clone(), val);
+                } else if live_fx_values.contains(name) {
+                    return Err(ImportError::Lowering {
+                        node: fx_node.name.clone().unwrap_or_default(),
+                        target: fx_node.target.clone(),
+                        detail: format!(
+                            "live symbolic output slot {idx} ('{name}') missing; lowering produced only {} value(s)",
+                            produced.len()
+                        ),
+                    });
                 }
             }
             _ => {}

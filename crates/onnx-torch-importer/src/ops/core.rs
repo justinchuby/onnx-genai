@@ -282,13 +282,15 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
         "aten.add.Tensor" | "aten.add.Scalar" => {
             let a = ctx.scalar_or_tensor_arg("self", 0)?;
             let b = ctx.scalar_or_tensor_arg("other", 1)?;
-            let alpha = ctx.opt_float_arg("alpha", 2)?.unwrap_or(1.0);
+            let alpha = opt_alpha_arg(ctx, 2)?;
             if is_complex_operand(ctx, &a) || is_complex_operand(ctx, &b) {
                 let comp_dt = complex_component_dtype(ctx, &a, &b)?;
                 let a_c = lift_to_complex(ctx, &a, comp_dt)?;
                 let mut b_c = lift_to_complex(ctx, &b, comp_dt)?;
-                if (alpha - 1.0).abs() > f64::EPSILON {
-                    let alpha_v = ctx.builder.const_scalar(alpha, comp_dt)?;
+                if let Some(ref al) = alpha
+                    && !alpha_is_one(al)
+                {
+                    let alpha_v = ctx.materialize_as(al, comp_dt)?;
                     b_c = ctx.builder.mul(b_c, alpha_v);
                 }
                 let out = ctx.builder.add(a_c, b_c);
@@ -297,13 +299,21 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             }
             let (a_v, mut b_v, dt) = ctx.promote_pair_values(&a, &b, PromotionKind::Default)?;
             if dt == DataType::Bool {
-                if alpha == 0.0 {
-                    return Ok(vec![ctx.builder.identity(a_v)]);
+                if let Some(ref al) = alpha {
+                    if alpha_is_zero(al) {
+                        return Ok(vec![ctx.builder.identity(a_v)]);
+                    }
+                    if let ScalarOrTensor::Tensor(al_t) = al {
+                        let al_b = ctx.builder.cast(*al_t, DataType::Bool);
+                        b_v = ctx.builder.and(b_v, al_b);
+                    }
                 }
                 return Ok(vec![ctx.builder.or(a_v, b_v)]);
             }
-            if (alpha - 1.0).abs() > f64::EPSILON {
-                let alpha_v = ctx.builder.const_scalar(alpha, dt)?;
+            if let Some(ref al) = alpha
+                && !alpha_is_one(al)
+            {
+                let alpha_v = ctx.materialize_as(al, dt)?;
                 b_v = ctx.builder.mul(b_v, alpha_v);
             }
             Ok(vec![ctx.builder.add(a_v, b_v)])
@@ -311,13 +321,15 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
         "aten.sub.Tensor" | "aten.sub.Scalar" | "aten.subtract.Tensor" | "aten.subtract.Scalar" => {
             let a = ctx.scalar_or_tensor_arg("self", 0)?;
             let b = ctx.scalar_or_tensor_arg("other", 1)?;
-            let alpha = ctx.opt_float_arg("alpha", 2)?.unwrap_or(1.0);
+            let alpha = opt_alpha_arg(ctx, 2)?;
             if is_complex_operand(ctx, &a) || is_complex_operand(ctx, &b) {
                 let comp_dt = complex_component_dtype(ctx, &a, &b)?;
                 let a_c = lift_to_complex(ctx, &a, comp_dt)?;
                 let mut b_c = lift_to_complex(ctx, &b, comp_dt)?;
-                if (alpha - 1.0).abs() > f64::EPSILON {
-                    let alpha_v = ctx.builder.const_scalar(alpha, comp_dt)?;
+                if let Some(ref al) = alpha
+                    && !alpha_is_one(al)
+                {
+                    let alpha_v = ctx.materialize_as(al, comp_dt)?;
                     b_c = ctx.builder.mul(b_c, alpha_v);
                 }
                 let out = ctx.builder.sub(a_c, b_c);
@@ -325,8 +337,10 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
                 return Ok(vec![out]);
             }
             let (a_v, mut b_v, dt) = ctx.promote_pair_values(&a, &b, PromotionKind::Default)?;
-            if (alpha - 1.0).abs() > f64::EPSILON {
-                let alpha_v = ctx.builder.const_scalar(alpha, dt)?;
+            if let Some(ref al) = alpha
+                && !alpha_is_one(al)
+            {
+                let alpha_v = ctx.materialize_as(al, dt)?;
                 b_v = ctx.builder.mul(b_v, alpha_v);
             }
             Ok(vec![ctx.builder.sub(a_v, b_v)])
@@ -334,10 +348,12 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
         "aten.rsub.Tensor" | "aten.rsub.Scalar" => {
             let a = ctx.scalar_or_tensor_arg("self", 0)?;
             let b = ctx.scalar_or_tensor_arg("other", 1)?;
-            let alpha = ctx.opt_float_arg("alpha", 2)?.unwrap_or(1.0);
+            let alpha = opt_alpha_arg(ctx, 2)?;
             let (mut a_v, b_v, dt) = ctx.promote_pair_values(&a, &b, PromotionKind::Default)?;
-            if (alpha - 1.0).abs() > f64::EPSILON {
-                let alpha_v = ctx.builder.const_scalar(alpha, dt)?;
+            if let Some(ref al) = alpha
+                && !alpha_is_one(al)
+            {
+                let alpha_v = ctx.materialize_as(al, dt)?;
                 a_v = ctx.builder.mul(a_v, alpha_v);
             }
             Ok(vec![ctx.builder.sub(b_v, a_v)])
@@ -757,6 +773,14 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
         }
         "aten.isnan.default" => {
             let x = ctx.tensor_arg("self", 0)?;
+            if !ctx.builder.dtype(x).is_float() {
+                let shape = ctx.builder.shape(x, None, None);
+                return Ok(vec![ctx.builder.constant_of_shape(
+                    shape,
+                    0.0,
+                    DataType::Bool,
+                )?]);
+            }
             Ok(vec![ctx.builder.emit1(
                 "IsNaN",
                 vec![Some(x)],
@@ -766,6 +790,14 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
         }
         "aten.isinf.default" => {
             let x = ctx.tensor_arg("self", 0)?;
+            if !ctx.builder.dtype(x).is_float() {
+                let shape = ctx.builder.shape(x, None, None);
+                return Ok(vec![ctx.builder.constant_of_shape(
+                    shape,
+                    0.0,
+                    DataType::Bool,
+                )?]);
+            }
             Ok(vec![ctx.builder.emit1(
                 "IsInf",
                 vec![Some(x)],
@@ -775,6 +807,14 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
         }
         "aten.isposinf.default" => {
             let x = ctx.tensor_arg("self", 0)?;
+            if !ctx.builder.dtype(x).is_float() {
+                let shape = ctx.builder.shape(x, None, None);
+                return Ok(vec![ctx.builder.constant_of_shape(
+                    shape,
+                    0.0,
+                    DataType::Bool,
+                )?]);
+            }
             Ok(vec![ctx.builder.emit1(
                 "IsInf",
                 vec![Some(x)],
@@ -787,6 +827,14 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
         }
         "aten.isneginf.default" => {
             let x = ctx.tensor_arg("self", 0)?;
+            if !ctx.builder.dtype(x).is_float() {
+                let shape = ctx.builder.shape(x, None, None);
+                return Ok(vec![ctx.builder.constant_of_shape(
+                    shape,
+                    0.0,
+                    DataType::Bool,
+                )?]);
+            }
             Ok(vec![ctx.builder.emit1(
                 "IsInf",
                 vec![Some(x)],
@@ -799,6 +847,14 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
         }
         "aten.isfinite.default" => {
             let x = ctx.tensor_arg("self", 0)?;
+            if !ctx.builder.dtype(x).is_float() {
+                let shape = ctx.builder.shape(x, None, None);
+                return Ok(vec![ctx.builder.constant_of_shape(
+                    shape,
+                    1.0,
+                    DataType::Bool,
+                )?]);
+            }
             let nan = ctx
                 .builder
                 .emit1("IsNaN", vec![Some(x)], DataType::Bool, Vec::new());
@@ -976,9 +1032,26 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
         "aten.copy.default" => {
             let dst = ctx.tensor_arg("self", 0)?;
             let src = ctx.tensor_arg("src", 1)?;
-            let src_cast = ctx.builder.cast_like(src, dst);
+            let dst_complex = ctx.builder.is_complex(dst);
+            let src_complex = ctx.builder.is_complex(src);
+            if !dst_complex && src_complex {
+                return Err(ctx.err(
+                    "aten.copy from complex tensor to real tensor discards the imaginary part; \
+                     extract the real component explicitly via `torch.real()` before copying",
+                ));
+            }
+            let src_ready = if dst_complex && !src_complex {
+                let comp_dt = ctx.builder.dtype(dst);
+                lift_to_complex(ctx, &ScalarOrTensor::Tensor(src), comp_dt)?
+            } else {
+                ctx.builder.cast_like(src, dst)
+            };
             let dst_shape = ctx.builder.shape(dst, None, None);
-            Ok(vec![ctx.builder.expand(src_cast, dst_shape)])
+            let out = ctx.builder.expand(src_ready, dst_shape);
+            if dst_complex {
+                ctx.builder.mark_complex(out);
+            }
+            Ok(vec![out])
         }
         "aten.view_as_real.default" | "aten.view_as_real_copy.default" => {
             // Already represented as `[..., 2]` real tensor in ONNX IR!
@@ -1871,8 +1944,11 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
         }
         "aten.all.dim" | "aten.all.dims" => {
             let raw = ctx.tensor_arg("self", 0)?;
-            let dims = ctx.opt_ints_arg("dim", 1)?.filter(|d| !d.is_empty());
+            let dims = ctx.opt_ints_arg("dim", 1)?;
             let keepdim = ctx.bool_arg("keepdim", 2, Some(false))?;
+            if matches!(dims.as_deref(), Some([])) {
+                return Ok(vec![emit_elementwise_truth(ctx, raw)]);
+            }
             Ok(vec![emit_truth_reduction(
                 ctx,
                 raw,
@@ -1887,8 +1963,11 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
         }
         "aten.any.dim" | "aten.any.dims" => {
             let raw = ctx.tensor_arg("self", 0)?;
-            let dims = ctx.opt_ints_arg("dim", 1)?.filter(|d| !d.is_empty());
+            let dims = ctx.opt_ints_arg("dim", 1)?;
             let keepdim = ctx.bool_arg("keepdim", 2, Some(false))?;
+            if matches!(dims.as_deref(), Some([])) {
+                return Ok(vec![emit_elementwise_truth(ctx, raw)]);
+            }
             Ok(vec![emit_truth_reduction(
                 ctx,
                 raw,
@@ -1994,6 +2073,49 @@ fn unary_float(ctx: &mut LoweringCtx<'_, '_>, op_type: &str) -> Result<Vec<Value
         dt,
         Vec::new(),
     )])
+}
+
+fn opt_alpha_arg(ctx: &LoweringCtx<'_, '_>, pos: usize) -> Result<Option<ScalarOrTensor>> {
+    let Some(arg) = ctx.find_arg("alpha", pos) else {
+        return Ok(None);
+    };
+    if matches!(arg, crate::schema::Argument::AsNone(_)) {
+        return Ok(None);
+    }
+    ctx.arg_to_scalar_or_tensor(arg, "alpha").map(Some)
+}
+
+fn alpha_is_one(alpha: &ScalarOrTensor) -> bool {
+    match alpha {
+        ScalarOrTensor::Bool(true) | ScalarOrTensor::Int(1) => true,
+        ScalarOrTensor::Float(f) => (*f - 1.0).abs() <= f64::EPSILON,
+        _ => false,
+    }
+}
+
+fn alpha_is_zero(alpha: &ScalarOrTensor) -> bool {
+    match alpha {
+        ScalarOrTensor::Bool(false) | ScalarOrTensor::Int(0) => true,
+        ScalarOrTensor::Float(f) => *f == 0.0,
+        _ => false,
+    }
+}
+
+fn emit_elementwise_truth(ctx: &mut LoweringCtx<'_, '_>, raw: ValueId) -> ValueId {
+    let truth = if ctx.builder.dtype(raw) == DataType::Bool {
+        ctx.builder.identity(raw)
+    } else {
+        ctx.builder.cast(raw, DataType::Bool)
+    };
+    let expected_dt = ctx
+        .node
+        .outputs
+        .first()
+        .and_then(|a| a.as_tensor_name())
+        .and_then(|name| ctx.fx_tensor_values.get(name))
+        .and_then(|meta| meta.dtype.to_onnx_storage_dtype("truth reduction").ok())
+        .unwrap_or(DataType::Bool);
+    ctx.builder.cast(truth, expected_dt)
 }
 
 fn is_complex_operand(ctx: &LoweringCtx<'_, '_>, op: &ScalarOrTensor) -> bool {
@@ -2123,22 +2245,14 @@ pub(super) fn emit_floor_div(
     let (av, bv, dt) = ctx.promote_pair_values(a, b, PromotionKind::Default)?;
     if dt.is_float() {
         // PyTorch `c10::div_floor_floating` exact fmod-based quotient correction & special-value handling.
+        // Only zero divisors short-circuit to `a / b` (so `floor_divide(+inf, 2)` yields `NaN` via fmod).
+        // When `div == 0`, `0.0 * (a / b)` preserves IEEE-754 signed zero (`floor_divide(-0.0, 2) == -0.0`).
         let raw_div = ctx.builder.div(av, bv);
         let zero = ctx.builder.const_scalar(0.0, dt)?;
-        let neg_zero = ctx.builder.const_scalar(-0.0, dt)?;
         let one = ctx.builder.const_scalar(1.0, dt)?;
         let half = ctx.builder.const_scalar(0.5, dt)?;
 
         let b_zero = ctx.builder.equal(bv, zero);
-        let a_inf = ctx
-            .builder
-            .emit1("IsInf", vec![Some(av)], DataType::Bool, Vec::new());
-        let b_inf = ctx
-            .builder
-            .emit1("IsInf", vec![Some(bv)], DataType::Bool, Vec::new());
-        let not_b_inf = ctx.builder.not(b_inf);
-        let a_inf_b_fin = ctx.builder.and(a_inf, not_b_inf);
-        let use_raw = ctx.builder.or(b_zero, a_inf_b_fin);
 
         let mod_val = ctx.builder.emit1(
             "Mod",
@@ -2165,10 +2279,9 @@ pub(super) fn emit_floor_div(
         let rounded = ctx.builder.where_op(round_up, fl_plus_1, fl);
 
         let div_eq_0 = ctx.builder.equal(div, zero);
-        let raw_neg = ctx.builder.less(raw_div, zero);
-        let signed_zero = ctx.builder.where_op(raw_neg, neg_zero, zero);
+        let signed_zero = ctx.builder.mul(zero, raw_div);
         let floordiv = ctx.builder.where_op(div_eq_0, signed_zero, rounded);
-        return Ok(vec![ctx.builder.where_op(use_raw, raw_div, floordiv)]);
+        return Ok(vec![ctx.builder.where_op(b_zero, raw_div, floordiv)]);
     }
 
     // Unsigned integers: ONNX integer Div is already exact floor division.
@@ -2501,16 +2614,23 @@ fn emit_scatter_reduce(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
         let sums = ctx
             .builder
             .scatter_elements(base, idx, src, dim, Some("add"));
-        let safe_counts = ctx.builder.max2(counts, one_i);
         let mean_val = if dt.is_float() {
+            let safe_counts = ctx.builder.max2(counts, one_i);
             let cnt_f = ctx.builder.cast(safe_counts, dt);
             ctx.builder.div(sums, cnt_f)
         } else {
-            let cnt_dt = ctx.builder.cast(safe_counts, dt);
+            // Apply zero-to-one guard AFTER narrowing count to `dt` to match PyTorch's narrow
+            // integer scatter_reduce("mean") wrapping without dividing by zero (e.g. 256 int8
+            // updates wrap count to 0 -> guarded to 1).
+            let cnt_dt = ctx.builder.cast(counts, dt);
+            let zero_dt = ctx.builder.const_int_scalar(0, dt)?;
+            let one_dt = ctx.builder.const_int_scalar(1, dt)?;
+            let cnt_is_zero = ctx.builder.equal(cnt_dt, zero_dt);
+            let safe_cnt_dt = ctx.builder.where_op(cnt_is_zero, one_dt, cnt_dt);
             emit_floor_div(
                 ctx,
                 &ScalarOrTensor::Tensor(sums),
-                &ScalarOrTensor::Tensor(cnt_dt),
+                &ScalarOrTensor::Tensor(safe_cnt_dt),
             )?[0]
         };
         return Ok(vec![if include_self {

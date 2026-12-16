@@ -707,7 +707,7 @@ pub(crate) fn finalize_outputs(
         let mut val = match &out.source {
             PendingUserOutputSource::Ssa(name) => resolve_output_value(builder, prepared, name)?,
             PendingUserOutputSource::ConstInt(v) => builder.const_i64(*v),
-            PendingUserOutputSource::ConstFloat(f) => builder.const_f32(*f as f32),
+            PendingUserOutputSource::ConstFloat(f) => builder.const_f64(*f),
             PendingUserOutputSource::ConstBool(b) => builder.const_bool(*b),
         };
         if input_set.contains(&val) || bound_outputs.contains(&val) {

@@ -133,13 +133,7 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             let weight = ctx.opt_tensor_arg("weight", 2)?;
             let bias = ctx.opt_tensor_arg("bias", 3)?;
             let eps = ctx.float_arg("eps", 4, Some(1e-5))?;
-            let need_stats = ctx.node.outputs.len() > 1
-                && ctx
-                    .node
-                    .outputs
-                    .iter()
-                    .skip(1)
-                    .any(|a| !matches!(a, crate::schema::Argument::AsNone(_)));
+            let need_stats = ctx.output_slot_is_live(1) || ctx.output_slot_is_live(2);
             emit_layer_norm(ctx, input, norm_shape.len(), weight, bias, eps, need_stats)
         }
         "aten.rms_norm.default" => {
@@ -216,22 +210,14 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             let bias = ctx.opt_tensor_arg("bias", 2)?;
             let num_groups = ctx.int_arg("group", 6, None)?;
             let eps = ctx.float_arg("eps", 7, Some(1e-5))?;
-            let need_stats = (1..=2).any(|idx| {
-                ctx.node.outputs.get(idx).is_some_and(|a| {
-                    !matches!(
-                        a,
-                        crate::schema::Argument::AsNone(_)
-                            | crate::schema::Argument::AsOptionalTensor(
-                                crate::schema::OptionalTensorArgument::AsNone(_)
-                            )
-                    )
-                })
-            });
+            let need_stats = ctx.output_slot_is_live(1) || ctx.output_slot_is_live(2);
             let y = emit_group_norm(ctx, input, num_groups, weight, bias, eps)?;
             if !need_stats {
                 return Ok(vec![y]);
             }
             // Compute real group mean & rstd of shape [N, num_groups] when consumed.
+            // Compute group element count explicitly (no `-1`) and use allowzero=1 so empty
+            // batches (e.g. [0, 4, 2] with groups=2 -> [0, 2, 4]) succeed cleanly.
             let dt = ctx.builder.dtype(input);
             let stat_dt = if dt == DataType::Float64 {
                 DataType::Float64
@@ -240,10 +226,21 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             };
             let x_up = ctx.builder.cast(input, stat_dt);
             let n_dim = ctx.builder.shape(x_up, Some(0), Some(1));
+            let c_dim = ctx.builder.shape(x_up, Some(1), Some(2));
             let g_dim = ctx.builder.const_i64_vec(&[num_groups]);
-            let neg1 = ctx.builder.const_i64_vec(&[-1]);
-            let g_shape = ctx.builder.concat(&[n_dim, g_dim, neg1], 0);
-            let x_g = ctx.builder.reshape(x_up, g_shape, false);
+            let c_per_g = ctx.builder.div(c_dim, g_dim);
+            let group_elems = if ctx.builder.rank(input).is_none_or(|r| r > 2) {
+                let spatial = ctx.builder.shape(x_up, Some(2), None);
+                let ax0 = ctx.builder.const_i64_vec(&[0]);
+                let spatial_prod =
+                    ctx.builder
+                        .reduce("ReduceProd", spatial, Some(ax0), true, false);
+                ctx.builder.mul(c_per_g, spatial_prod)
+            } else {
+                c_per_g
+            };
+            let g_shape = ctx.builder.concat(&[n_dim, g_dim, group_elems], 0);
+            let x_g = ctx.builder.reshape(x_up, g_shape, true);
             let ax2 = ctx.builder.const_i64_vec(&[2]);
             let mean_keep = ctx
                 .builder

@@ -812,18 +812,6 @@ fn emit_upsample(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<Valu
     Ok(vec![out])
 }
 
-fn output_slot_is_live(ctx: &LoweringCtx<'_, '_>, idx: usize) -> bool {
-    ctx.node.outputs.get(idx).is_some_and(|arg| {
-        !matches!(
-            arg,
-            crate::schema::Argument::AsNone(_)
-                | crate::schema::Argument::AsOptionalTensor(
-                    crate::schema::OptionalTensorArgument::AsNone(_)
-                )
-        )
-    })
-}
-
 #[allow(clippy::too_many_arguments)]
 fn can_use_native_attention_4d(
     ctx: &LoweringCtx<'_, '_>,
@@ -832,10 +820,12 @@ fn can_use_native_attention_4d(
     v: ValueId,
     attn_mask: Option<ValueId>,
     dropout_p: f64,
+    scale: Option<f64>,
     enable_gqa: bool,
     need_logsumexp: bool,
 ) -> bool {
-    if need_logsumexp || dropout_p != 0.0 {
+    // Route negative `scale` away from native `Attention` (whose CPU kernel uses `sqrt(scale)`).
+    if need_logsumexp || dropout_p != 0.0 || scale.is_some_and(|s| s < 0.0) {
         return false;
     }
     let (Some(qs), Some(ks), Some(vs)) = (
@@ -894,31 +884,50 @@ fn emit_sdpa(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>
     let q = ctx.tensor_arg("query", 0)?;
     let k = ctx.tensor_arg("key", 1)?;
     let v = ctx.tensor_arg("value", 2)?;
-    let is_flash = target != "aten.scaled_dot_product_attention.default";
-    let (attn_mask, dropout_p, is_causal, scale, enable_gqa) = if !is_flash {
-        (
+    let is_flash_family = target != "aten.scaled_dot_product_attention.default";
+    let is_cpu_flash = target == "aten._scaled_dot_product_flash_attention_for_cpu.default";
+
+    let (attn_mask, dropout_p, is_causal, scale, enable_gqa) = match target {
+        "aten.scaled_dot_product_attention.default" => (
             ctx.opt_tensor_arg("attn_mask", 3)?,
             ctx.float_arg("dropout_p", 4, Some(0.0))?,
             ctx.bool_arg("is_causal", 5, Some(false))?,
             ctx.opt_float_arg("scale", 6)?,
             ctx.bool_arg("enable_gqa", 7, Some(false))?,
-        )
-    } else {
-        (
-            ctx.find_named("attn_mask")
-                .and_then(|_| ctx.opt_tensor_arg("attn_mask", 99).ok().flatten()),
+        ),
+        // Schema: (query, key, value, attn_bias, compute_log_sumexp, dropout_p=0., is_causal=False, *, scale=None)
+        "aten._scaled_dot_product_efficient_attention.default" => (
+            ctx.opt_tensor_arg("attn_bias", 3)?,
+            ctx.float_arg("dropout_p", 5, Some(0.0))?,
+            ctx.bool_arg("is_causal", 6, Some(false))?,
+            ctx.opt_float_arg("scale", 7)?,
+            false,
+        ),
+        // Schema: (query, key, value, dropout_p=0., is_causal=False, *, attn_mask=None, scale=None)
+        "aten._scaled_dot_product_flash_attention_for_cpu.default" => (
+            ctx.opt_tensor_arg("attn_mask", 5)?,
             ctx.float_arg("dropout_p", 3, Some(0.0))?,
             ctx.bool_arg("is_causal", 4, Some(false))?,
-            ctx.opt_float_arg("scale", 5)?,
-            ctx.bool_arg("enable_gqa", 6, Some(false))?,
-        )
+            ctx.opt_float_arg("scale", 6)?,
+            false,
+        ),
+        // Schema: (query, key, value, dropout_p=0., is_causal=False, return_debug_mask=False, *, scale=None)
+        "aten._scaled_dot_product_flash_attention.default" => (
+            None,
+            ctx.float_arg("dropout_p", 3, Some(0.0))?,
+            ctx.bool_arg("is_causal", 4, Some(false))?,
+            ctx.opt_float_arg("scale", 6)?,
+            false,
+        ),
+        _ => unreachable!(),
     };
 
-    if is_flash {
-        // Output 0 = attention output, Output 1 = logsumexp; reject any live aux output at index >= 2
-        // (e.g. philox RNG state, cum_seq, debug_attn_mask) rather than fabricating dummy zeros.
+    if is_flash_family {
+        // Output 0 = attention output, Output 1 = logsumexp; reject any LIVE aux output at index >= 2
+        // (e.g. philox RNG state, cum_seq, debug_attn_mask) using true graph liveness so dead
+        // named-tuple slots from normal `flash_attention(...)[0]` exports are cleanly skipped.
         for idx in 2..ctx.node.outputs.len() {
-            if output_slot_is_live(ctx, idx) {
+            if ctx.output_slot_is_live(idx) {
                 return Err(ctx.err(format!(
                     "auxiliary output slot #{idx} of '{target}' is live/consumed, which is not supported \
                      in ONNX inference lowering; export in eval/inference mode or use `F.scaled_dot_product_attention`"
@@ -926,7 +935,7 @@ fn emit_sdpa(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>
             }
         }
     }
-    let need_logsumexp = is_flash && output_slot_is_live(ctx, 1);
+    let need_logsumexp = is_flash_family && ctx.output_slot_is_live(1);
     let dt = ctx.builder.dtype(q);
 
     // Emit ONNX opset 23+ native `Attention` directly for eligible 4D zero-dropout MHA/GQA/MQA
@@ -938,6 +947,7 @@ fn emit_sdpa(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>
         v,
         attn_mask,
         dropout_p,
+        scale,
         enable_gqa,
         need_logsumexp,
     ) {
@@ -953,34 +963,44 @@ fn emit_sdpa(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>
         return Ok(vec![y]);
     }
 
-    // Rank-polymorphic / dropout / batch-broadcast / live-logsumexp decomposed SDPA math lowering.
+    // Rank-polymorphic / dropout / negative-scale / batch-broadcast / live-logsumexp fallback.
+    // Compute scores & softmax in opmath precision (`Float32` for `Float16`/`BFloat16`) to avoid
+    // FP16 accumulation overflow, and scale `Q` directly before `MatMul` so negative scales work
+    // without `sqrt(scale)` and small scales avoid pre-scale matmul overflow.
+    let compute_dt = if matches!(dt, DataType::Float16 | DataType::BFloat16) {
+        DataType::Float32
+    } else {
+        dt
+    };
     let (k_eff, v_eff) = if enable_gqa {
         (repeat_kv_gqa(ctx, q, k), repeat_kv_gqa(ctx, q, v))
     } else {
         (k, v)
     };
+    let q_c = ctx.builder.cast(q, compute_dt);
+    let k_c = ctx.builder.cast(k_eff, compute_dt);
+    let v_c = ctx.builder.cast(v_eff, compute_dt);
 
     let scale_val = match scale {
-        Some(sc) => ctx.builder.const_scalar(sc, dt)?,
+        Some(sc) => ctx.builder.const_scalar(sc, compute_dt)?,
         None => {
-            let q_shape = ctx.builder.shape(q, None, None);
+            let q_shape = ctx.builder.shape(q_c, None, None);
             let neg_one = ctx.builder.const_i64(-1);
             let head_dim = ctx.builder.gather(q_shape, neg_one, 0);
-            let head_dim_f = ctx.builder.cast(head_dim, dt);
-            let one = ctx.builder.const_scalar(1.0, dt)?;
+            let head_dim_f = ctx.builder.cast(head_dim, compute_dt);
+            let one = ctx.builder.const_scalar(1.0, compute_dt)?;
             let sq = ctx.builder.sqrt(head_dim_f);
             ctx.builder.div(one, sq)
         }
     };
 
-    // Apply signed `scale` directly to `Q @ K^T` (never `sqrt(scale)`, which fails for negative scale).
-    let k_t = transpose_last_two(ctx, k_eff);
-    let qk = ctx.builder.matmul(q, k_t);
-    let mut scores = ctx.builder.mul(qk, scale_val);
+    let k_t = transpose_last_two(ctx, k_c);
+    let q_scaled = ctx.builder.mul(q_c, scale_val);
+    let mut scores = ctx.builder.matmul(q_scaled, k_t);
 
     if is_causal {
-        let l = ctx.builder.shape(q, Some(-2), Some(-1));
-        let s = ctx.builder.shape(k_eff, Some(-2), Some(-1));
+        let l = ctx.builder.shape(q_c, Some(-2), Some(-1));
+        let s = ctx.builder.shape(k_c, Some(-2), Some(-1));
         let ls = ctx.builder.concat(&[l, s], 0);
         let ones = ctx.builder.constant_of_shape(ls, 1.0, DataType::Float32)?;
         let tril = ctx.builder.trilu(ones, None, false);
@@ -988,24 +1008,39 @@ fn emit_sdpa(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>
         let neg_inf = ctx.builder.const_f32(f32::NEG_INFINITY);
         let eq_zero = ctx.builder.equal(tril, zero_f);
         let causal_mask = ctx.builder.where_op(eq_zero, neg_inf, zero_f);
-        let causal_mask = ctx.builder.cast(causal_mask, dt);
+        let causal_mask = ctx.builder.cast(causal_mask, compute_dt);
         scores = ctx.builder.add(scores, causal_mask);
     } else if let Some(mask) = attn_mask {
         let additive_mask = if ctx.builder.dtype(mask) == DataType::Bool {
-            let zero = ctx.builder.const_scalar(0.0, dt)?;
-            let neg_inf = ctx.builder.const_scalar(f64::NEG_INFINITY, dt)?;
+            let zero = ctx.builder.const_scalar(0.0, compute_dt)?;
+            let neg_inf = ctx.builder.const_scalar(f64::NEG_INFINITY, compute_dt)?;
             ctx.builder.where_op(mask, zero, neg_inf)
         } else {
-            ctx.builder.cast(mask, dt)
+            ctx.builder.cast(mask, compute_dt)
         };
         scores = ctx.builder.add(scores, additive_mask);
     }
 
+    // Explicitly identify fully-masked rows (every entry is -inf) so Softmax never yields NaN
+    // and CPU flash `logsumexp` follows PyTorch's zeroing convention on all-masked rows.
+    let last_ax = ctx.builder.const_i64_vec(&[-1]);
+    let row_max = ctx
+        .builder
+        .reduce("ReduceMax", scores, Some(last_ax), true, false);
+    let neg_inf_c = ctx.builder.const_scalar(f64::NEG_INFINITY, compute_dt)?;
+    let zero_c = ctx.builder.const_scalar(0.0, compute_dt)?;
+    let all_masked = ctx.builder.equal(row_max, neg_inf_c);
+
     let lse_opt = if need_logsumexp {
-        let last_ax = ctx.builder.const_i64_vec(&[-1]);
         let lse_raw = ctx
             .builder
             .reduce("ReduceLogSumExp", scores, Some(last_ax), false, false);
+        let lse_masked = if is_cpu_flash {
+            let all_masked_sq = ctx.builder.squeeze(all_masked, Some(last_ax));
+            ctx.builder.where_op(all_masked_sq, zero_c, lse_raw)
+        } else {
+            lse_raw
+        };
         let lse_dt = ctx
             .node
             .outputs
@@ -1014,23 +1049,14 @@ fn emit_sdpa(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>
             .and_then(|name| ctx.fx_tensor_values.get(name))
             .and_then(|meta| meta.dtype.to_onnx_storage_dtype("sdpa logsumexp").ok())
             .unwrap_or(DataType::Float32);
-        Some(ctx.builder.cast(lse_raw, lse_dt))
+        Some(ctx.builder.cast(lse_masked, lse_dt))
     } else {
         None
     };
 
-    // Explicitly zero out fully-masked rows (where every entry in a row is -inf) so Softmax never
-    // produces NaNs, matching PyTorch SDPA semantics.
-    let last_ax = ctx.builder.const_i64_vec(&[-1]);
-    let row_max = ctx
-        .builder
-        .reduce("ReduceMax", scores, Some(last_ax), true, false);
-    let neg_inf_dt = ctx.builder.const_scalar(f64::NEG_INFINITY, dt)?;
-    let zero_dt = ctx.builder.const_scalar(0.0, dt)?;
-    let all_masked = ctx.builder.equal(row_max, neg_inf_dt);
-    let safe_scores = ctx.builder.where_op(all_masked, zero_dt, scores);
+    let safe_scores = ctx.builder.where_op(all_masked, zero_c, scores);
     let weights_raw = ctx.builder.softmax(safe_scores, -1);
-    let mut weights = ctx.builder.where_op(all_masked, zero_dt, weights_raw);
+    let mut weights = ctx.builder.where_op(all_masked, zero_c, weights_raw);
 
     if dropout_p > 0.0 {
         let ratio = ctx.builder.const_f32(dropout_p as f32);
@@ -1038,11 +1064,12 @@ fn emit_sdpa(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>
         weights = ctx.builder.emit(
             "Dropout",
             vec![Some(weights), Some(ratio), Some(mode)],
-            &[dt, DataType::Bool],
+            &[compute_dt, DataType::Bool],
             Vec::new(),
         )[0];
     }
-    let y = ctx.builder.matmul(weights, v_eff);
+    let y_c = ctx.builder.matmul(weights, v_c);
+    let y = ctx.builder.cast(y_c, dt);
     Ok(match lse_opt {
         Some(lse) => vec![y, lse],
         None => vec![y],
