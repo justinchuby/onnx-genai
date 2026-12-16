@@ -147,28 +147,59 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             let norm_shape = ctx.symints_arg("normalized_shape", 1)?;
             let weight = ctx.opt_tensor_arg("weight", 2)?;
             let dt = ctx.builder.dtype(input);
-            let eps = ctx
+            let eps_f64 = ctx
                 .opt_float_arg("eps", 3)?
-                .map(|v| v as f32)
                 .unwrap_or_else(|| default_eps_for_dtype(dt));
             let axis = -(norm_shape.len() as i64);
+
+            // For Float64 inputs, compute in native Float64 precision so f64::EPSILON (2.22e-16)
+            // and FP64 variance accumulation are not truncated by ONNX's f32 attribute/stash_type.
+            if dt == DataType::Float64 {
+                let rank = ctx
+                    .builder
+                    .rank(input)
+                    .ok_or_else(|| ctx.err("rms_norm requires known input rank for Float64"))?;
+                let start = ctx.normalize_axis(axis, rank)?;
+                let red_axes: Vec<i64> = (start..rank as i64).collect();
+                let axes_t = ctx.builder.const_i64_vec(&red_axes);
+                let sq = ctx.builder.mul(input, input);
+                let mean_sq = ctx
+                    .builder
+                    .reduce("ReduceMean", sq, Some(axes_t), true, false);
+                let eps_v = ctx.builder.const_f64(eps_f64);
+                let mean_eps = ctx.builder.add(mean_sq, eps_v);
+                let denom = ctx.builder.sqrt(mean_eps);
+                let mut norm = ctx.builder.div(input, denom);
+                if let Some(w) = weight {
+                    let w64 = ctx.builder.cast(w, DataType::Float64);
+                    norm = ctx.builder.mul(norm, w64);
+                }
+                return Ok(vec![norm]);
+            }
+
+            // Mixed-precision affine (e.g. FP16/BF16 input with FP32 weight): run fused
+            // RMSNormalization in FP32 to preserve weight precision, then cast back to `dt`.
+            let mixed_fp32 = matches!(dt, DataType::Float16 | DataType::BFloat16)
+                && weight.is_some_and(|w| ctx.builder.dtype(w) == DataType::Float32);
+            let run_dt = if mixed_fp32 { DataType::Float32 } else { dt };
+            let x_run = ctx.builder.cast(input, run_dt);
             let scale = match weight {
-                Some(w) => ctx.builder.cast(w, dt),
+                Some(w) => ctx.builder.cast(w, run_dt),
                 None => {
-                    let s = ctx.builder.shape(input, Some(axis), None);
-                    ctx.builder.constant_of_shape(s, 1.0, dt)?
+                    let s = ctx.builder.shape(x_run, Some(axis), None);
+                    ctx.builder.constant_of_shape(s, 1.0, run_dt)?
                 }
             };
             let out = ctx.builder.emit1(
                 "RMSNormalization",
-                vec![Some(input), Some(scale)],
-                dt,
+                vec![Some(x_run), Some(scale)],
+                run_dt,
                 vec![
                     ("axis", Attribute::Int(axis)),
-                    ("epsilon", Attribute::Float(eps)),
+                    ("epsilon", Attribute::Float(eps_f64 as f32)),
                 ],
             );
-            Ok(vec![out])
+            Ok(vec![ctx.builder.cast(out, dt)])
         }
         "aten.group_norm.default" => {
             let input = ctx.tensor_arg("input", 0)?;
@@ -185,11 +216,56 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             let bias = ctx.opt_tensor_arg("bias", 2)?;
             let num_groups = ctx.int_arg("group", 6, None)?;
             let eps = ctx.float_arg("eps", 7, Some(1e-5))?;
+            let need_stats = (1..=2).any(|idx| {
+                ctx.node.outputs.get(idx).is_some_and(|a| {
+                    !matches!(
+                        a,
+                        crate::schema::Argument::AsNone(_)
+                            | crate::schema::Argument::AsOptionalTensor(
+                                crate::schema::OptionalTensorArgument::AsNone(_)
+                            )
+                    )
+                })
+            });
             let y = emit_group_norm(ctx, input, num_groups, weight, bias, eps)?;
-            // Outputs 1 and 2 are mean and rstd (usually AsNone in inference).
+            if !need_stats {
+                return Ok(vec![y]);
+            }
+            // Compute real group mean & rstd of shape [N, num_groups] when consumed.
             let dt = ctx.builder.dtype(input);
-            let dummy = ctx.builder.const_scalar(0.0, dt)?;
-            Ok(vec![y, dummy, dummy])
+            let stat_dt = if dt == DataType::Float64 {
+                DataType::Float64
+            } else {
+                DataType::Float32
+            };
+            let x_up = ctx.builder.cast(input, stat_dt);
+            let n_dim = ctx.builder.shape(x_up, Some(0), Some(1));
+            let g_dim = ctx.builder.const_i64_vec(&[num_groups]);
+            let neg1 = ctx.builder.const_i64_vec(&[-1]);
+            let g_shape = ctx.builder.concat(&[n_dim, g_dim, neg1], 0);
+            let x_g = ctx.builder.reshape(x_up, g_shape, false);
+            let ax2 = ctx.builder.const_i64_vec(&[2]);
+            let mean_keep = ctx
+                .builder
+                .reduce("ReduceMean", x_g, Some(ax2), true, false);
+            let diff = ctx.builder.sub(x_g, mean_keep);
+            let sq = ctx.builder.mul(diff, diff);
+            let var_g = ctx
+                .builder
+                .reduce("ReduceMean", sq, Some(ax2), false, false);
+            let eps_v = ctx.builder.const_scalar(eps, stat_dt)?;
+            let var_eps = ctx.builder.add(var_g, eps_v);
+            let std_g = ctx.builder.sqrt(var_eps);
+            let one_v = ctx.builder.const_scalar(1.0, stat_dt)?;
+            let rstd_g = ctx.builder.div(one_v, std_g);
+            let mean_g = ctx.builder.squeeze(mean_keep, Some(ax2));
+            let mean_out_dt = fx_output_dtype(ctx, 1).unwrap_or(stat_dt);
+            let rstd_out_dt = fx_output_dtype(ctx, 2).unwrap_or(stat_dt);
+            Ok(vec![
+                y,
+                ctx.builder.cast(mean_g, mean_out_dt),
+                ctx.builder.cast(rstd_g, rstd_out_dt),
+            ])
         }
         "aten.instance_norm.default" => {
             let input = ctx.tensor_arg("input", 0)?;
@@ -410,6 +486,15 @@ fn expand_spatial(vals: &[i64], spatial: usize, default: i64) -> Vec<i64> {
     }
 }
 
+fn fx_output_dtype(ctx: &LoweringCtx<'_, '_>, idx: usize) -> Option<DataType> {
+    ctx.node
+        .outputs
+        .get(idx)
+        .and_then(|a| a.as_tensor_name())
+        .and_then(|name| ctx.fx_tensor_values.get(name))
+        .and_then(|meta| meta.dtype.to_onnx_storage_dtype("norm output").ok())
+}
+
 fn emit_layer_norm(
     ctx: &mut LoweringCtx<'_, '_>,
     input: ValueId,
@@ -421,23 +506,32 @@ fn emit_layer_norm(
 ) -> Result<Vec<ValueId>> {
     let dt = ctx.builder.dtype(input);
     let axis = -(norm_dims as i64);
+
+    // Mixed-precision affine (e.g. FP16/BF16 input with FP32 weight or bias): keep weight/bias
+    // in FP32 and run fused LayerNormalization in FP32 rather than downcasting affine parameters,
+    // then cast Y and stats to their FX-declared output dtypes.
+    let mixed_fp32 = matches!(dt, DataType::Float16 | DataType::BFloat16)
+        && (weight.is_some_and(|w| ctx.builder.dtype(w) == DataType::Float32)
+            || bias.is_some_and(|b| ctx.builder.dtype(b) == DataType::Float32));
+    let run_dt = if mixed_fp32 { DataType::Float32 } else { dt };
+    let x_run = ctx.builder.cast(input, run_dt);
     let scale = match weight {
-        Some(w) => ctx.builder.cast(w, dt),
+        Some(w) => ctx.builder.cast(w, run_dt),
         None => {
-            let s = ctx.builder.shape(input, Some(axis), None);
-            ctx.builder.constant_of_shape(s, 1.0, dt)?
+            let s = ctx.builder.shape(x_run, Some(axis), None);
+            ctx.builder.constant_of_shape(s, 1.0, run_dt)?
         }
     };
-    let mut inputs = vec![Some(input), Some(scale)];
+    let mut inputs = vec![Some(x_run), Some(scale)];
     if let Some(b) = bias {
-        inputs.push(Some(ctx.builder.cast(b, dt)));
+        inputs.push(Some(ctx.builder.cast(b, run_dt)));
     }
     let out_dtypes = if need_stats {
-        vec![dt, DataType::Float32, DataType::Float32]
+        vec![run_dt, DataType::Float32, DataType::Float32]
     } else {
-        vec![dt]
+        vec![run_dt]
     };
-    let mut outs = ctx.builder.emit(
+    let outs = ctx.builder.emit(
         "LayerNormalization",
         inputs,
         &out_dtypes,
@@ -446,12 +540,19 @@ fn emit_layer_norm(
             ("epsilon", Attribute::Float(eps as f32)),
         ],
     );
+    let y_dt = fx_output_dtype(ctx, 0).unwrap_or(dt);
+    let y = ctx.builder.cast(outs[0], y_dt);
     if !need_stats {
-        let dummy = ctx.builder.const_scalar(0.0, DataType::Float32)?;
-        outs.push(dummy);
-        outs.push(dummy);
+        Ok(vec![y])
+    } else {
+        let mean_dt = fx_output_dtype(ctx, 1).unwrap_or(DataType::Float32);
+        let rstd_dt = fx_output_dtype(ctx, 2).unwrap_or(DataType::Float32);
+        Ok(vec![
+            y,
+            ctx.builder.cast(outs[1], mean_dt),
+            ctx.builder.cast(outs[2], rstd_dt),
+        ])
     }
-    Ok(outs)
 }
 
 fn emit_group_norm(

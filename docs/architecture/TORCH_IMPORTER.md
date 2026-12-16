@@ -20,9 +20,10 @@
   │
   ├─ Stage 1: PT2 Archive Reader (src/archive.rs)
   │    • Pure-Rust ZIP32/ZIP64 reader (STORED + DEFLATE via flate2)
+  │    • Checked byte-range arithmetic, bounded deflate decompression, and CRC32 verification
   │    • Detects root prefix (`package/`, `archive/`, or bare root)
   │    • Validates `archive_format == "pt2"`, `archive_version == "0"`, `byteorder`
-  │    • Decodes strided, non-zero `storage_offset`, and big-endian payloads
+  │    • Decodes strided, non-zero `storage_offset`, and big-endian payloads with pre-allocation bounds checks
   │    • Refuses pickled (`use_pickle: true`), `custom_obj_*`, and `opaque_obj_*` payloads
   │
   ├─ Stage 2: ExportedProgram Schema (src/schema.rs)
@@ -30,16 +31,20 @@
   │    • Handles PyTorch `"Infinity"` / `"-Infinity"` / `"NaN"` float encodings
   │
   ├─ Stage 3: Signature & Stateful I/O Analysis (src/signature.rs)
+  │    • Rejects non-functionalized in-place mutating ATen ops (`aten.*_`) with actionable guidance (`ep.run_decompositions({})`)
   │    • Unmutated params / buffers / tensor constants -> constant initializers
   │    • User inputs -> graph inputs (using root `forward_arg_names` when present)
+  │    • Non-tensor user outputs -> materialized scalar outputs or explicit `UserOutputSlot::None` positions
   │    • Mutated buffers & parameters -> IR >= 4 overridable initializer input + state output
   │    • Mutated user inputs -> paired `(user_input, state_out_*)` ports
   │    • Interns `SymInt` symbols & applies `range_constraints` to `SymbolConstraints`
   │    • Unpacks complex tensors to `[..., 2]` real representation; inlines `ConstantInput`
   │
   ├─ Stage 4: ATen / Prims / SymOps Lowering (src/builder.rs, src/promotion.rs, src/ops/)
-  │    • Direct ONNX opset 29 lowering with deduplicated `Constant` cache
+  │    • Direct ONNX opset 29 lowering (`Log1p`, `Expm1`, `Swish`, `CumProd`, `ScatterElements(mean)`,
+  │      4-D MHA/GQA `Attention`, `Celu`, `Mish`, `Range`, `Mod`, `BitShift`, `Bitwise*`, `Einsum`)
   │    • Exact PyTorch dtype promotion (dimensioned > 0-D scalar > Python scalar, fp16+bf16->f32)
+  │    • Exact `int64` scalar encoding and signed/unsigned floor division without float round-trips
   │    • Strips runtime assertion nodes (`aten._assert_*`, `aten.sym_constrain_range*`)
   │    • Collects ALL unsupported ops across the graph in one actionable error
   │
@@ -49,6 +54,7 @@
   │    • Final `Graph::validate()` check
   │
   └─ Stage 6: Stateful I/O -> InferenceMetadata (src/metadata.rs)
+       • Preserves nonzero state initializer defaults losslessly (`Scalar` for uniform, `Elements` for nonuniform)
        • Emits canonical `InferenceMetadata` validated via `parse_metadata_json`
 ```
 

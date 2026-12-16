@@ -163,17 +163,7 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<onnx_runtime_ir:
         "operator.floordiv" | "_operator.floordiv" => {
             let a = ctx.scalar_or_tensor_arg("a", 0)?;
             let b = ctx.scalar_or_tensor_arg("b", 1)?;
-            let (a, b, out_dt) = ctx.promote_pair_values(&a, &b, PromotionKind::Default)?;
-            if out_dt.is_float() {
-                let q = ctx.builder.div(a, b);
-                Ok(ctx.builder.floor(q))
-            } else {
-                let af = ctx.builder.cast(a, DataType::Float64);
-                let bf = ctx.builder.cast(b, DataType::Float64);
-                let q = ctx.builder.div(af, bf);
-                let fl = ctx.builder.floor(q);
-                Ok(ctx.builder.cast(fl, out_dt))
-            }
+            Ok(super::core::emit_floor_div(ctx, &a, &b)?[0])
         }
         "operator.mod" | "_operator.mod" => {
             let a = ctx.scalar_or_tensor_arg("a", 0)?;

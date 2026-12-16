@@ -10,20 +10,15 @@ pub fn supports(target: &str) -> bool {
     matches!(
         target,
         "aten.relu.default"
-            | "aten.relu_.default"
             | "aten.relu6.default"
             | "aten.gelu.default"
             | "aten.silu.default"
-            | "aten.silu_.default"
             | "aten.sigmoid.default"
-            | "aten.sigmoid_.default"
             | "aten.elu.default"
             | "aten.celu.default"
             | "aten.selu.default"
             | "aten.leaky_relu.default"
-            | "aten.leaky_relu_.default"
             | "aten.hardtanh.default"
-            | "aten.hardtanh_.default"
             | "aten.hardsigmoid.default"
             | "aten.hardswish.default"
             | "aten.mish.default"
@@ -95,7 +90,7 @@ pub fn try_lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Option<Dispatch
 
 fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
     match target {
-        "aten.relu.default" | "aten.relu_.default" => {
+        "aten.relu.default" => {
             let x = ctx.tensor_arg("self", 0)?;
             Ok(vec![ctx.builder.relu(x)])
         }
@@ -118,12 +113,25 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             );
             Ok(vec![out])
         }
-        "aten.silu.default" | "aten.silu_.default" => {
+        "aten.silu.default" => {
+            // Native opset 24+ Swish(alpha=1.0) == SiLU.
             let x = ctx.tensor_arg("self", 0)?;
-            let sig = ctx.builder.sigmoid(x);
-            Ok(vec![ctx.builder.mul(x, sig)])
+            let dt = ctx.builder.dtype(x);
+            let xf = if dt.is_float() {
+                x
+            } else {
+                ctx.builder.cast(x, DataType::Float32)
+            };
+            let out_dt = ctx.builder.dtype(xf);
+            let out = ctx.builder.emit1(
+                "Swish",
+                vec![Some(xf)],
+                out_dt,
+                vec![("alpha", Attribute::Float(1.0))],
+            );
+            Ok(vec![out])
         }
-        "aten.sigmoid.default" | "aten.sigmoid_.default" => {
+        "aten.sigmoid.default" => {
             let x = ctx.tensor_arg("self", 0)?;
             let dt = ctx.builder.dtype(x);
             let x_f = if dt.is_float() {
@@ -146,17 +154,23 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             Ok(vec![out])
         }
         "aten.celu.default" => {
+            // Native opset 28+ Celu supports Float16/BFloat16/Float32/Float64 directly.
             let x = ctx.tensor_arg("self", 0)?;
             let alpha = ctx.float_arg("alpha", 1, Some(1.0))?;
             let dt = ctx.builder.dtype(x);
-            let xf = ctx.builder.cast(x, DataType::Float32);
+            let xf = if dt.is_float() {
+                x
+            } else {
+                ctx.builder.cast(x, DataType::Float32)
+            };
+            let out_dt = ctx.builder.dtype(xf);
             let out = ctx.builder.emit1(
                 "Celu",
                 vec![Some(xf)],
-                DataType::Float32,
+                out_dt,
                 vec![("alpha", Attribute::Float(alpha as f32))],
             );
-            Ok(vec![ctx.builder.cast(out, dt)])
+            Ok(vec![out])
         }
         "aten.selu.default" => {
             let x = ctx.tensor_arg("self", 0)?;
@@ -168,7 +182,7 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
                 Vec::new(),
             )])
         }
-        "aten.leaky_relu.default" | "aten.leaky_relu_.default" => {
+        "aten.leaky_relu.default" => {
             let x = ctx.tensor_arg("self", 0)?;
             let alpha = ctx.float_arg("negative_slope", 1, Some(0.01))?;
             let dt = ctx.builder.dtype(x);
@@ -180,7 +194,7 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             );
             Ok(vec![out])
         }
-        "aten.hardtanh.default" | "aten.hardtanh_.default" => {
+        "aten.hardtanh.default" => {
             let x = ctx.tensor_arg("self", 0)?;
             let min_val = ctx.float_arg("min_val", 1, Some(-1.0))?;
             let max_val = ctx.float_arg("max_val", 2, Some(1.0))?;
@@ -216,9 +230,12 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
         "aten.mish.default" => {
             let x = ctx.tensor_arg("self", 0)?;
             let dt = ctx.builder.dtype(x);
-            let sp = ctx.builder.emit1("Softplus", vec![Some(x)], dt, Vec::new());
-            let th = ctx.builder.tanh(sp);
-            Ok(vec![ctx.builder.mul(x, th)])
+            Ok(vec![ctx.builder.emit1(
+                "Mish",
+                vec![Some(x)],
+                dt,
+                Vec::new(),
+            )])
         }
         "aten.softplus.default" => {
             let x = ctx.tensor_arg("self", 0)?;
@@ -795,6 +812,84 @@ fn emit_upsample(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<Valu
     Ok(vec![out])
 }
 
+fn output_slot_is_live(ctx: &LoweringCtx<'_, '_>, idx: usize) -> bool {
+    ctx.node.outputs.get(idx).is_some_and(|arg| {
+        !matches!(
+            arg,
+            crate::schema::Argument::AsNone(_)
+                | crate::schema::Argument::AsOptionalTensor(
+                    crate::schema::OptionalTensorArgument::AsNone(_)
+                )
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn can_use_native_attention_4d(
+    ctx: &LoweringCtx<'_, '_>,
+    q: ValueId,
+    k: ValueId,
+    v: ValueId,
+    attn_mask: Option<ValueId>,
+    dropout_p: f64,
+    enable_gqa: bool,
+    need_logsumexp: bool,
+) -> bool {
+    if need_logsumexp || dropout_p != 0.0 {
+        return false;
+    }
+    let (Some(qs), Some(ks), Some(vs)) = (
+        ctx.builder.known_shape(q),
+        ctx.builder.known_shape(k),
+        ctx.builder.known_shape(v),
+    ) else {
+        return false;
+    };
+    if qs.len() != 4 || ks.len() != 4 || vs.len() != 4 {
+        return false;
+    }
+    // ONNX Attention requires matching batch sizes (no batch broadcasting) and matching K/V sequence lengths.
+    if qs[0] != ks[0] || ks[0] != vs[0] {
+        return false;
+    }
+    if ks[2] != vs[2] {
+        return false;
+    }
+    if qs[3] != ks[3] {
+        return false;
+    }
+    // Head geometry: K and V must have identical head counts; Q heads must match (MHA) or be a
+    // positive multiple of KV heads (GQA/MQA when enable_gqa=true).
+    if ks[1] != vs[1] {
+        return false;
+    }
+    match (qs[1].as_static(), ks[1].as_static()) {
+        (Some(qh), Some(kvh)) => {
+            if kvh == 0 || qh == 0 {
+                return false;
+            }
+            if enable_gqa {
+                if qh < kvh || qh % kvh != 0 {
+                    return false;
+                }
+            } else if qh != kvh {
+                return false;
+            }
+        }
+        _ => {
+            if !enable_gqa && qs[1] != ks[1] {
+                return false;
+            }
+        }
+    }
+    if let Some(mask) = attn_mask
+        && ctx.builder.rank(mask).is_some_and(|r| r > 4)
+    {
+        return false;
+    }
+    true
+}
+
 fn emit_sdpa(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
     let q = ctx.tensor_arg("query", 0)?;
     let k = ctx.tensor_arg("key", 1)?;
@@ -819,11 +914,33 @@ fn emit_sdpa(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>
         )
     };
 
+    if is_flash {
+        // Output 0 = attention output, Output 1 = logsumexp; reject any live aux output at index >= 2
+        // (e.g. philox RNG state, cum_seq, debug_attn_mask) rather than fabricating dummy zeros.
+        for idx in 2..ctx.node.outputs.len() {
+            if output_slot_is_live(ctx, idx) {
+                return Err(ctx.err(format!(
+                    "auxiliary output slot #{idx} of '{target}' is live/consumed, which is not supported \
+                     in ONNX inference lowering; export in eval/inference mode or use `F.scaled_dot_product_attention`"
+                )));
+            }
+        }
+    }
+    let need_logsumexp = is_flash && output_slot_is_live(ctx, 1);
     let dt = ctx.builder.dtype(q);
-    let q_rank = ctx.builder.rank(q);
 
-    // Emit ONNX opset-23 `Attention` directly for standard 4D non-dropout SDPA.
-    if q_rank == Some(4) && dropout_p == 0.0 && !enable_gqa {
+    // Emit ONNX opset 23+ native `Attention` directly for eligible 4D zero-dropout MHA/GQA/MQA
+    // (without repeating K/V for GQA).
+    if can_use_native_attention_4d(
+        ctx,
+        q,
+        k,
+        v,
+        attn_mask,
+        dropout_p,
+        enable_gqa,
+        need_logsumexp,
+    ) {
         let mut attrs = vec![("is_causal", Attribute::Int(i64::from(is_causal)))];
         if let Some(sc) = scale {
             attrs.push(("scale", Attribute::Float(sc as f32)));
@@ -833,15 +950,10 @@ fn emit_sdpa(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>
             inputs.push(Some(mask));
         }
         let y = ctx.builder.emit1("Attention", inputs, dt, attrs);
-        return Ok(if is_flash {
-            let dummy = ctx.builder.const_scalar(0.0, dt)?;
-            vec![y, dummy, dummy, dummy, dummy, dummy, dummy, dummy, dummy]
-        } else {
-            vec![y]
-        });
+        return Ok(vec![y]);
     }
 
-    // Rank-polymorphic / GQA / dropout decomposed SDPA math lowering.
+    // Rank-polymorphic / dropout / batch-broadcast / live-logsumexp decomposed SDPA math lowering.
     let (k_eff, v_eff) = if enable_gqa {
         (repeat_kv_gqa(ctx, q, k), repeat_kv_gqa(ctx, q, v))
     } else {
@@ -861,12 +973,10 @@ fn emit_sdpa(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>
         }
     };
 
-    // Transpose last two axes of K: [..., S, E] -> [..., E, S].
+    // Apply signed `scale` directly to `Q @ K^T` (never `sqrt(scale)`, which fails for negative scale).
     let k_t = transpose_last_two(ctx, k_eff);
-    let sqrt_scale = ctx.builder.sqrt(scale_val);
-    let q_scaled = ctx.builder.mul(q, sqrt_scale);
-    let k_scaled = ctx.builder.mul(k_t, sqrt_scale);
-    let mut scores = ctx.builder.matmul(q_scaled, k_scaled);
+    let qk = ctx.builder.matmul(q, k_t);
+    let mut scores = ctx.builder.mul(qk, scale_val);
 
     if is_causal {
         let l = ctx.builder.shape(q, Some(-2), Some(-1));
@@ -891,7 +1001,37 @@ fn emit_sdpa(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>
         scores = ctx.builder.add(scores, additive_mask);
     }
 
-    let mut weights = ctx.builder.softmax(scores, -1);
+    let lse_opt = if need_logsumexp {
+        let last_ax = ctx.builder.const_i64_vec(&[-1]);
+        let lse_raw = ctx
+            .builder
+            .reduce("ReduceLogSumExp", scores, Some(last_ax), false, false);
+        let lse_dt = ctx
+            .node
+            .outputs
+            .get(1)
+            .and_then(|a| a.as_tensor_name())
+            .and_then(|name| ctx.fx_tensor_values.get(name))
+            .and_then(|meta| meta.dtype.to_onnx_storage_dtype("sdpa logsumexp").ok())
+            .unwrap_or(DataType::Float32);
+        Some(ctx.builder.cast(lse_raw, lse_dt))
+    } else {
+        None
+    };
+
+    // Explicitly zero out fully-masked rows (where every entry in a row is -inf) so Softmax never
+    // produces NaNs, matching PyTorch SDPA semantics.
+    let last_ax = ctx.builder.const_i64_vec(&[-1]);
+    let row_max = ctx
+        .builder
+        .reduce("ReduceMax", scores, Some(last_ax), true, false);
+    let neg_inf_dt = ctx.builder.const_scalar(f64::NEG_INFINITY, dt)?;
+    let zero_dt = ctx.builder.const_scalar(0.0, dt)?;
+    let all_masked = ctx.builder.equal(row_max, neg_inf_dt);
+    let safe_scores = ctx.builder.where_op(all_masked, zero_dt, scores);
+    let weights_raw = ctx.builder.softmax(safe_scores, -1);
+    let mut weights = ctx.builder.where_op(all_masked, zero_dt, weights_raw);
+
     if dropout_p > 0.0 {
         let ratio = ctx.builder.const_f32(dropout_p as f32);
         let mode = ctx.builder.const_bool(true);
@@ -903,11 +1043,9 @@ fn emit_sdpa(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>
         )[0];
     }
     let y = ctx.builder.matmul(weights, v_eff);
-    Ok(if is_flash {
-        let dummy = ctx.builder.const_scalar(0.0, dt)?;
-        vec![y, dummy, dummy, dummy, dummy, dummy, dummy, dummy, dummy]
-    } else {
-        vec![y]
+    Ok(match lse_opt {
+        Some(lse) => vec![y, lse],
+        None => vec![y],
     })
 }
 

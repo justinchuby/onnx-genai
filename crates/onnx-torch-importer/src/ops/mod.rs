@@ -502,10 +502,8 @@ impl<'a, 'g> LoweringCtx<'a, 'g> {
     ) -> Result<ValueId> {
         match item {
             ScalarOrTensor::Tensor(v) => Ok(self.builder.cast(*v, target_dtype)),
-            ScalarOrTensor::Bool(b) => self
-                .builder
-                .const_scalar(if *b { 1.0 } else { 0.0 }, target_dtype),
-            ScalarOrTensor::Int(i) => self.builder.const_scalar(*i as f64, target_dtype),
+            ScalarOrTensor::Bool(b) => self.builder.const_int_scalar(i64::from(*b), target_dtype),
+            ScalarOrTensor::Int(i) => self.builder.const_int_scalar(*i, target_dtype),
             ScalarOrTensor::Float(f) => self.builder.const_scalar(*f, target_dtype),
         }
     }
@@ -704,8 +702,81 @@ impl From<Result<Vec<ValueId>>> for DispatchOutcome {
     }
 }
 
+fn node_has_complex_input(ctx: &LoweringCtx<'_, '_>) -> bool {
+    for named in &ctx.node.inputs {
+        match &named.arg {
+            Argument::AsTensor(t)
+            | Argument::AsOptionalTensor(OptionalTensorArgument::AsTensor(t)) => {
+                if ctx
+                    .env
+                    .get(&t.name)
+                    .is_some_and(|&v| ctx.builder.is_complex(v))
+                {
+                    return true;
+                }
+            }
+            Argument::AsTensors(list) => {
+                if list.iter().any(|t| {
+                    ctx.env
+                        .get(&t.name)
+                        .is_some_and(|&v| ctx.builder.is_complex(v))
+                }) {
+                    return true;
+                }
+            }
+            Argument::AsOptionalTensors(list)
+                if list.iter().any(|opt| match opt {
+                    OptionalTensorArgument::AsTensor(t) => ctx
+                        .env
+                        .get(&t.name)
+                        .is_some_and(|&v| ctx.builder.is_complex(v)),
+                    OptionalTensorArgument::AsNone(_) => false,
+                }) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn supports_complex_target(target: &str) -> bool {
+    matches!(
+        target,
+        "aten.add.Tensor"
+            | "aten.add.Scalar"
+            | "aten.sub.Tensor"
+            | "aten.sub.Scalar"
+            | "aten.subtract.Tensor"
+            | "aten.subtract.Scalar"
+            | "aten.mul.default"
+            | "aten.mul.Tensor"
+            | "aten.mul.Scalar"
+            | "aten.multiply.Tensor"
+            | "aten.multiply.Scalar"
+            | "aten.neg.default"
+            | "aten.clone.default"
+            | "aten.alias.default"
+            | "aten.detach.default"
+            | "aten.detach_.default"
+            | "aten.contiguous.default"
+            | "aten.copy.default"
+            | "aten.view_as_real.default"
+            | "aten.view_as_real_copy.default"
+            | "aten.view_as_complex.default"
+            | "aten.view_as_complex_copy.default"
+    )
+}
+
 fn dispatch_node(ctx: &mut LoweringCtx<'_, '_>) -> DispatchOutcome {
     let target = ctx.canonical_target.clone();
+    if node_has_complex_input(ctx) && !supports_complex_target(&target) {
+        return DispatchOutcome::Error(ctx.err(format!(
+            "complex tensor lowering for '{target}' is not implemented in Phase 1; \
+             convert complex operands explicitly via `torch.view_as_real` before this op"
+        )));
+    }
     if let Some(out) = symops::try_lower(ctx, &target) {
         return out;
     }

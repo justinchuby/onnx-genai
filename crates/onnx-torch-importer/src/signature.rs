@@ -79,6 +79,15 @@ pub struct PortDescriptor {
     pub is_complex: bool,
 }
 
+/// Positional mapping from PyTorch's `forward()` user output tuple onto ONNX graph outputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserOutputSlot {
+    /// Index into [`ProgramSignature::user_outputs`] (and the leading ONNX graph outputs).
+    Port(usize),
+    /// A `None` position returned by PyTorch `forward()` (no ONNX tensor output emitted).
+    None,
+}
+
 /// Summary of the imported program's public I/O and state contract.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProgramSignature {
@@ -86,6 +95,8 @@ pub struct ProgramSignature {
     pub user_inputs: Vec<PortDescriptor>,
     /// Caller-facing user outputs (excluding state mutation outputs).
     pub user_outputs: Vec<PortDescriptor>,
+    /// Exact positional mapping for every `OutputSpec::UserOutput` entry (preserving `None` slots).
+    pub user_output_mapping: Vec<UserOutputSlot>,
     /// Paired stateful `(input, output)` ports discovered from buffer/parameter/user-input mutations.
     pub state_pairs: Vec<StatePortPair>,
     /// Number of unmutated parameters lowered to constant initializers.
@@ -104,9 +115,18 @@ pub(crate) struct PendingStateOutput {
     pub output_port_name: String,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum PendingUserOutputSource {
+    Ssa(String),
+    ConstInt(i64),
+    ConstFloat(f64),
+    ConstBool(bool),
+}
+
 /// Pending user output binding resolved once lowering finishes.
 #[derive(Debug, Clone)]
 pub(crate) struct PendingUserOutput {
+    pub source: PendingUserOutputSource,
     pub fx_name: String,
     pub port_name: String,
     pub is_complex: bool,
@@ -195,6 +215,26 @@ pub(crate) fn analyze_and_prepare<R: Read + Seek>(
     // Stamp ONNX IR version 14 (>= 4 for overridable initializer inputs) and opset 29.
     graph.ir_version = Some(DEFAULT_IMPORT_IR_VERSION);
     graph.set_opset_import("", DEFAULT_IMPORT_OPSET_VERSION);
+
+    // 0. Reject non-functionalized in-place mutating ATen ops up front so buffer/parameter/input
+    //    mutations are never silently dropped or miscompiled as pure out-of-place ops.
+    for (idx, node) in ep.graph_module.graph.nodes.iter().enumerate() {
+        if is_non_functionalized_inplace_op(&node.target) {
+            let label = node
+                .name
+                .as_deref()
+                .map(|n| format!("node '{n}'"))
+                .unwrap_or_else(|| format!("node #{idx}"));
+            return Err(ImportError::InvalidSignature {
+                detail: format!(
+                    "ExportedProgram contains non-functionalized in-place mutating op '{}' ({label}) \
+                     that was not functionalized into BufferMutation/ParameterMutation/UserInputMutation; \
+                     run `ep = ep.run_decompositions({{}})` before calling `torch.export.save(ep, ...)`",
+                    node.target
+                ),
+            });
+        }
+    }
 
     // 1. Register range constraints onto Graph::symbol_constraints.
     for (raw_sym, rc) in &ep.range_constraints {
@@ -521,40 +561,104 @@ pub(crate) fn analyze_and_prepare<R: Read + Seek>(
         }
     }
 
-    // 4. Prepare pending user outputs.
+    // 4. Prepare pending user outputs and preserve positional mapping (including `None` slots).
     let mut pending_user_outputs = Vec::new();
+    let mut user_output_mapping = Vec::new();
     for (idx, out_spec) in sig.output_specs.iter().enumerate() {
         match out_spec {
-            OutputSpec::UserOutput(spec) => {
-                if let Some(fx_name) = spec.arg.as_tensor_name() {
+            OutputSpec::UserOutput(spec) => match &spec.arg {
+                Argument::AsTensor(t)
+                | Argument::AsOptionalTensor(crate::schema::OptionalTensorArgument::AsTensor(t)) => {
                     let is_complex = fx_graph
                         .tensor_values
-                        .get(fx_name)
+                        .get(&t.name)
                         .is_some_and(|m| m.dtype.is_complex());
                     let port_name =
-                        unique_name(&mut used_port_names, &format!("output_{idx}_{fx_name}"));
+                        unique_name(&mut used_port_names, &format!("output_{idx}_{}", t.name));
+                    let slot = pending_user_outputs.len();
                     pending_user_outputs.push(PendingUserOutput {
-                        fx_name: fx_name.to_string(),
+                        source: PendingUserOutputSource::Ssa(t.name.clone()),
+                        fx_name: t.name.clone(),
                         port_name,
                         is_complex,
                     });
-                } else if let Argument::AsSymInt(SymIntArgument::AsName(sym_name)) = &spec.arg {
+                    user_output_mapping.push(UserOutputSlot::Port(slot));
+                }
+                Argument::AsSymInt(SymIntArgument::AsName(sym_name))
+                | Argument::AsSymFloat(crate::schema::SymFloatArgument::AsName(sym_name))
+                | Argument::AsSymBool(crate::schema::SymBoolArgument::AsName(sym_name)) => {
                     let port_name =
                         unique_name(&mut used_port_names, &format!("output_{idx}_{sym_name}"));
+                    let slot = pending_user_outputs.len();
                     pending_user_outputs.push(PendingUserOutput {
+                        source: PendingUserOutputSource::Ssa(sym_name.clone()),
                         fx_name: sym_name.clone(),
                         port_name,
                         is_complex: false,
                     });
+                    user_output_mapping.push(UserOutputSlot::Port(slot));
                 }
-            }
+                Argument::AsInt(v) | Argument::AsSymInt(SymIntArgument::AsInt(v)) => {
+                    let port_name =
+                        unique_name(&mut used_port_names, &format!("output_{idx}_const_int"));
+                    let slot = pending_user_outputs.len();
+                    pending_user_outputs.push(PendingUserOutput {
+                        source: PendingUserOutputSource::ConstInt(*v),
+                        fx_name: format!("const_int_{idx}"),
+                        port_name,
+                        is_complex: false,
+                    });
+                    user_output_mapping.push(UserOutputSlot::Port(slot));
+                }
+                Argument::AsFloat(f)
+                | Argument::AsSymFloat(crate::schema::SymFloatArgument::AsFloat(f)) => {
+                    let port_name =
+                        unique_name(&mut used_port_names, &format!("output_{idx}_const_float"));
+                    let slot = pending_user_outputs.len();
+                    pending_user_outputs.push(PendingUserOutput {
+                        source: PendingUserOutputSource::ConstFloat(f.0),
+                        fx_name: format!("const_float_{idx}"),
+                        port_name,
+                        is_complex: false,
+                    });
+                    user_output_mapping.push(UserOutputSlot::Port(slot));
+                }
+                Argument::AsBool(b)
+                | Argument::AsSymBool(crate::schema::SymBoolArgument::AsBool(b)) => {
+                    let port_name =
+                        unique_name(&mut used_port_names, &format!("output_{idx}_const_bool"));
+                    let slot = pending_user_outputs.len();
+                    pending_user_outputs.push(PendingUserOutput {
+                        source: PendingUserOutputSource::ConstBool(*b),
+                        fx_name: format!("const_bool_{idx}"),
+                        port_name,
+                        is_complex: false,
+                    });
+                    user_output_mapping.push(UserOutputSlot::Port(slot));
+                }
+                Argument::AsNone(_)
+                | Argument::AsOptionalTensor(crate::schema::OptionalTensorArgument::AsNone(_)) => {
+                    user_output_mapping.push(UserOutputSlot::None);
+                }
+                other => {
+                    return Err(ImportError::InvalidSignature {
+                        detail: format!(
+                            "user output #{idx} has unsupported argument variant {other:?}; \
+                             only tensors, scalar ints/floats/bools, SymInt/SymFloat/SymBool, and None are supported as graph outputs"
+                        ),
+                    });
+                }
+            },
             OutputSpec::LossOutput(spec) => {
                 let port_name = unique_name(&mut used_port_names, &spec.arg.name);
+                let slot = pending_user_outputs.len();
                 pending_user_outputs.push(PendingUserOutput {
+                    source: PendingUserOutputSource::Ssa(spec.arg.name.clone()),
                     fx_name: spec.arg.name.clone(),
                     port_name,
                     is_complex: false,
                 });
+                user_output_mapping.push(UserOutputSlot::Port(slot));
             }
             OutputSpec::BufferMutation(_)
             | OutputSpec::ParameterMutation(_)
@@ -574,6 +678,7 @@ pub(crate) fn analyze_and_prepare<R: Read + Seek>(
         signature: ProgramSignature {
             user_inputs,
             user_outputs: Vec::new(),
+            user_output_mapping,
             state_pairs,
             num_parameters,
             num_buffers,
@@ -599,7 +704,12 @@ pub(crate) fn finalize_outputs(
     // Wire user outputs first, then state outputs (deterministic port order).
     let pending_users = std::mem::take(&mut prepared.pending_user_outputs);
     for out in pending_users {
-        let mut val = resolve_output_value(builder, prepared, &out.fx_name)?;
+        let mut val = match &out.source {
+            PendingUserOutputSource::Ssa(name) => resolve_output_value(builder, prepared, name)?,
+            PendingUserOutputSource::ConstInt(v) => builder.const_i64(*v),
+            PendingUserOutputSource::ConstFloat(f) => builder.const_f32(*f as f32),
+            PendingUserOutputSource::ConstBool(b) => builder.const_bool(*b),
+        };
         if input_set.contains(&val) || bound_outputs.contains(&val) {
             val = builder.identity(val);
         }
@@ -607,7 +717,8 @@ pub(crate) fn finalize_outputs(
             .graph
             .value_mut(val)
             .set_name(Some(out.port_name.clone()));
-        if let Some(meta) = fx_tensor_values.get(&out.fx_name)
+        if matches!(out.source, PendingUserOutputSource::Ssa(_))
+            && let Some(meta) = fx_tensor_values.get(&out.fx_name)
             && let Ok((dt, shape, _)) = tensor_meta_to_ir(
                 builder.graph,
                 meta,
@@ -744,6 +855,21 @@ fn unique_name(used: &mut HashSet<String>, base: &str) -> String {
         }
         suffix += 1;
     }
+}
+
+/// Whether `target` is a PyTorch ATen in-place mutating overload (`aten.<op>_.*`) whose
+/// side-effect was not functionalized into an explicit `BufferMutation`/`UserInputMutation`.
+pub fn is_non_functionalized_inplace_op(target: &str) -> bool {
+    let canonical = target.strip_prefix("torch.ops.").unwrap_or(target);
+    let Some(rest) = canonical.strip_prefix("aten.") else {
+        return false;
+    };
+    let op_name = rest.split('.').next().unwrap_or("");
+    // `detach_` only changes autograd metadata and does not mutate tensor values.
+    if op_name.is_empty() || op_name == "detach_" || op_name.starts_with("__") {
+        return false;
+    }
+    op_name.ends_with('_')
 }
 
 /// Helper for translating `ScalarType` arguments inside ATen operators.

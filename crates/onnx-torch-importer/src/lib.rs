@@ -59,7 +59,9 @@ pub const DEFAULT_IMPORT_OPSET_VERSION: u64 = 29;
 pub use archive::{ArchiveInfo, ByteOrder, Pt2Archive};
 pub use error::{ImportError, Result, UnsupportedOp};
 pub use metadata::StateHint;
-pub use signature::{PortDescriptor, ProgramSignature, StatePortPair, StateSourceKind};
+pub use signature::{
+    PortDescriptor, ProgramSignature, StatePortPair, StateSourceKind, UserOutputSlot,
+};
 
 /// Controls when [`ImportedProgram::inference_metadata`] is synthesized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

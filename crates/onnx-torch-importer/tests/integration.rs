@@ -7,18 +7,20 @@ use std::collections::BTreeMap;
 use std::io::{Cursor, Write};
 
 use onnx_genai_metadata::{
-    ShapeRecurrence, StateAliasing, StateKind, StateManagement, StateReleaseBoundary,
-    WorkflowStateScope, parse_metadata,
+    LiteralValue, ScalarValue, ShapeRecurrence, StateAliasing, StateKind, StateManagement,
+    StateReleaseBoundary, WorkflowStateScope, parse_metadata,
 };
 use onnx_runtime_ir::DataType;
+#[cfg(feature = "session")]
 use onnx_runtime_loader::{OnnxLoadLimits, load_model_ir};
+#[cfg(feature = "session")]
 use onnx_runtime_session::{DevicePreference, Tensor};
 use onnx_torch_importer::promotion::{
     PromotionKind, PromotionOperand, ScalarCategory, promote_operands,
 };
 use onnx_torch_importer::{
     DEFAULT_IMPORT_IR_VERSION, DEFAULT_IMPORT_OPSET_VERSION, ImportError, ImportOptions,
-    MetadataPolicy, StateHint, import_pt2_bytes, list_pt2_models_bytes,
+    MetadataPolicy, StateHint, UserOutputSlot, import_pt2_bytes, list_pt2_models_bytes,
 };
 use serde_json::{Value, json};
 use zip::ZipWriter;
@@ -42,6 +44,7 @@ impl Pt2FixtureBuilder {
         }
     }
 
+    #[cfg(feature = "session")]
     fn byteorder(mut self, bo: &str) -> Self {
         self.byteorder = bo.to_string();
         self
@@ -74,7 +77,15 @@ impl Pt2FixtureBuilder {
         );
     }
 
-    fn build(mut self) -> Vec<u8> {
+    fn build(self) -> Vec<u8> {
+        self.build_with_compression(zip::CompressionMethod::Deflated)
+    }
+
+    fn build_stored(self) -> Vec<u8> {
+        self.build_with_compression(zip::CompressionMethod::Stored)
+    }
+
+    fn build_with_compression(mut self, method: zip::CompressionMethod) -> Vec<u8> {
         self.add_bytes("archive_format", b"pt2".to_vec());
         self.add_bytes("archive_version", self.archive_version.clone().into_bytes());
         self.add_bytes(".data/version", b"6".to_vec());
@@ -83,7 +94,7 @@ impl Pt2FixtureBuilder {
         let mut buf = Cursor::new(Vec::new());
         {
             let mut zw = ZipWriter::new(&mut buf);
-            let opts = SimpleFileOptions::default();
+            let opts = SimpleFileOptions::default().compression_method(method);
             for (name, bytes) in self.entries {
                 zw.start_file(name, opts).unwrap();
                 zw.write_all(&bytes).unwrap();
@@ -98,6 +109,7 @@ fn f32_bytes_le(vals: &[f32]) -> Vec<u8> {
     vals.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
+#[cfg(feature = "session")]
 fn f32_bytes_be(vals: &[f32]) -> Vec<u8> {
     vals.iter().flat_map(|v| v.to_be_bytes()).collect()
 }
@@ -157,6 +169,7 @@ fn wrap_ep(graph: Value, signature: Value, forward_arg_names: Option<Vec<&str>>)
     })
 }
 
+#[cfg(feature = "session")]
 fn assert_close(actual: &[f32], expected: &[f32], atol: f32) {
     assert_eq!(
         actual.len(),
@@ -257,6 +270,7 @@ fn archive_prefix_multi_model_and_selection_errors() {
     );
 }
 
+#[cfg(feature = "session")]
 #[test]
 fn big_endian_strided_and_offset_weights_execute_accurately() {
     // Raw storage has 2 padding f32s (storage_offset = 2), followed by column-major 2x3 matrix
@@ -455,6 +469,7 @@ fn aggregates_all_unsupported_ops_across_graph() {
     assert!(msg.contains("run_decompositions"));
 }
 
+#[cfg(feature = "session")]
 #[test]
 fn stateless_mlp_conv_and_transformer_sdpa_execute_with_ir14_opset29_roundtrip() {
     // 1. Stateless MLP: Linear -> Gelu -> LayerNorm
@@ -932,34 +947,47 @@ fn stateful_mutated_buffer_overridable_initializer_and_metadata() {
     let alias = &group.ports["model"]["state_acc"];
     assert_eq!(alias.input, "state_in_acc");
     assert_eq!(alias.output.as_deref(), Some("state_out_acc"));
+    // Nonzero state initializer default must be preserved losslessly (never overwritten with 0.0).
+    let init_wf_input = wf.inputs.get("init_acc").expect("init_acc workflow input");
+    assert_eq!(
+        init_wf_input.default,
+        Some(LiteralValue::Elements(vec![
+            ScalarValue::Float(10.0),
+            ScalarValue::Float(20.0),
+            ScalarValue::Float(30.0),
+        ]))
+    );
     assert!(meta.pipeline.is_some());
 
-    // 3. Verify multi-step execution via InferenceSession:
+    // 3. Verify multi-step execution via InferenceSession (when `session` feature is enabled):
     //    Step 0 omits `state_in_acc` -> uses ONNX IR >= 4 initializer default [10, 20, 30].
     //    Step 1 overrides `state_in_acc` with step 0's mutated `state_out_acc`.
     //    Step 2 omits `state_in_acc` again -> restores immutable default [10, 20, 30].
-    let mut session = imported
-        .into_session_builder()
-        .device(DevicePreference::Cpu)
-        .build()
-        .unwrap();
+    #[cfg(feature = "session")]
+    {
+        let mut session = imported
+            .into_session_builder()
+            .device(DevicePreference::Cpu)
+            .build()
+            .unwrap();
 
-    let x0 = Tensor::from_f32(&[1, 3], &[1.0, 2.0, 3.0]).unwrap();
-    let outs0 = session.run(&[("x", &x0)]).unwrap();
-    assert_close(&outs0[0].to_vec_f32(), &[22.0, 44.0, 66.0], 1e-4);
-    assert_close(&outs0[1].to_vec_f32(), &[11.0, 22.0, 33.0], 1e-4);
+        let x0 = Tensor::from_f32(&[1, 3], &[1.0, 2.0, 3.0]).unwrap();
+        let outs0 = session.run(&[("x", &x0)]).unwrap();
+        assert_close(&outs0[0].to_vec_f32(), &[22.0, 44.0, 66.0], 1e-4);
+        assert_close(&outs0[1].to_vec_f32(), &[11.0, 22.0, 33.0], 1e-4);
 
-    let x1 = Tensor::from_f32(&[1, 3], &[4.0, 5.0, 6.0]).unwrap();
-    let outs1 = session
-        .run(&[("x", &x1), ("state_in_acc", &outs0[1])])
-        .unwrap();
-    assert_close(&outs1[0].to_vec_f32(), &[30.0, 54.0, 78.0], 1e-4);
-    assert_close(&outs1[1].to_vec_f32(), &[15.0, 27.0, 39.0], 1e-4);
+        let x1 = Tensor::from_f32(&[1, 3], &[4.0, 5.0, 6.0]).unwrap();
+        let outs1 = session
+            .run(&[("x", &x1), ("state_in_acc", &outs0[1])])
+            .unwrap();
+        assert_close(&outs1[0].to_vec_f32(), &[30.0, 54.0, 78.0], 1e-4);
+        assert_close(&outs1[1].to_vec_f32(), &[15.0, 27.0, 39.0], 1e-4);
 
-    let x2 = Tensor::from_f32(&[1, 3], &[0.5, 0.5, 0.5]).unwrap();
-    let outs2 = session.run(&[("x", &x2)]).unwrap();
-    assert_close(&outs2[0].to_vec_f32(), &[21.0, 41.0, 61.0], 1e-4);
-    assert_close(&outs2[1].to_vec_f32(), &[10.5, 20.5, 30.5], 1e-4);
+        let x2 = Tensor::from_f32(&[1, 3], &[0.5, 0.5, 0.5]).unwrap();
+        let outs2 = session.run(&[("x", &x2)]).unwrap();
+        assert_close(&outs2[0].to_vec_f32(), &[21.0, 41.0, 61.0], 1e-4);
+        assert_close(&outs2[1].to_vec_f32(), &[10.5, 20.5, 30.5], 1e-4);
+    }
 
     // 4. Verify ImportOptions::state_hints override (Bounded recurrence -> schema v1.26).
     let mut hints = BTreeMap::new();
@@ -1054,6 +1082,7 @@ fn pytorch_dtype_promotion_rules_match_semantics() {
     assert_eq!(p.result, DataType::Float32);
 }
 
+#[cfg(feature = "session")]
 #[test]
 fn handles_omitted_optional_positional_args_before_trailing_kwargs() {
     // Mirrors PyTorch 2.15 ExportedProgram JSON where `aten.arange.start_step` omits default `step=1`
@@ -1096,4 +1125,1017 @@ fn handles_omitted_optional_positional_args_before_trailing_kwargs() {
         .unwrap();
     let outs = session.run(&[]).unwrap();
     assert_eq!(outs[0].to_vec_i64(), vec![0, 1, 2, 3]);
+}
+
+#[test]
+fn rejects_non_functionalized_inplace_mutating_ops() {
+    let ep = wrap_ep(
+        json!({
+            "inputs": [{"as_tensor": {"name": "b_acc"}}, {"as_tensor": {"name": "x"}}],
+            "outputs": [{"as_tensor": {"name": "add_"}}],
+            "nodes": [{
+                "target": "torch.ops.aten.add_.Tensor",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "b_acc"}}, "kind": 1},
+                    {"name": "other", "arg": {"as_tensor": {"name": "x"}}, "kind": 1}
+                ],
+                "outputs": [{"as_tensor": {"name": "add_"}}],
+                "metadata": {},
+                "name": "add_"
+            }],
+            "tensor_values": {
+                "b_acc": dense_meta(7, &[1, 3]),
+                "x": dense_meta(7, &[1, 3]),
+                "add_": dense_meta(7, &[1, 3])
+            },
+            "sym_int_values": {},
+            "sym_bool_values": {}
+        }),
+        json!({
+            "input_specs": [
+                {"buffer": {"arg": {"name": "b_acc"}, "buffer_name": "acc", "persistent": true}},
+                {"user_input": {"arg": {"as_tensor": {"name": "x"}}}}
+            ],
+            "output_specs": [{"user_output": {"arg": {"as_tensor": {"name": "add_"}}}}]
+        }),
+        Some(vec!["x"]),
+    );
+    let mut b = Pt2FixtureBuilder::new("package/");
+    b.add_bytes("data/weights/weight_0", f32_bytes_le(&[1.0, 2.0, 3.0]));
+    b.add_model(
+        "model",
+        &ep,
+        &json!({"config": {"acc": {"path_name": "weight_0", "is_param": false, "use_pickle": false, "tensor_meta": dense_meta(7, &[1, 3])}}}),
+        &json!({"config": {}}),
+    );
+    let err = import_pt2_bytes(&b.build(), &ImportOptions::default())
+        .err()
+        .expect("non-functionalized in-place add_ must be rejected");
+    let msg = err.to_string();
+    assert!(matches!(err, ImportError::InvalidSignature { .. }));
+    assert!(msg.contains("add_.Tensor"), "{msg}");
+    assert!(msg.contains("run_decompositions({})"), "{msg}");
+}
+
+#[test]
+fn rejects_corrupted_weight_crc32_and_non_finite_metadata_state() {
+    let ep = wrap_ep(
+        json!({
+            "inputs": [{"as_tensor": {"name": "b_acc"}}, {"as_tensor": {"name": "x"}}],
+            "outputs": [{"as_tensor": {"name": "new_acc"}}, {"as_tensor": {"name": "new_acc"}}],
+            "nodes": [{
+                "target": "torch.ops.aten.add.Tensor",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "b_acc"}}, "kind": 1},
+                    {"name": "other", "arg": {"as_tensor": {"name": "x"}}, "kind": 1}
+                ],
+                "outputs": [{"as_tensor": {"name": "new_acc"}}],
+                "metadata": {},
+                "name": "add"
+            }],
+            "tensor_values": {
+                "b_acc": dense_meta(7, &[1, 2]),
+                "x": dense_meta(7, &[1, 2]),
+                "new_acc": dense_meta(7, &[1, 2])
+            },
+            "sym_int_values": {},
+            "sym_bool_values": {}
+        }),
+        json!({
+            "input_specs": [
+                {"buffer": {"arg": {"name": "b_acc"}, "buffer_name": "acc", "persistent": true}},
+                {"user_input": {"arg": {"as_tensor": {"name": "x"}}}}
+            ],
+            "output_specs": [
+                {"buffer_mutation": {"arg": {"name": "new_acc"}, "buffer_name": "acc"}},
+                {"user_output": {"arg": {"as_tensor": {"name": "new_acc"}}}}
+            ]
+        }),
+        Some(vec!["x"]),
+    );
+
+    // 1. Corrupt stored weight bytes inside the ZIP archive -> CRC32 failure!
+    let mut b = Pt2FixtureBuilder::new("package/");
+    let sentinel = f32_bytes_le(&[123.5, 456.25]);
+    b.add_bytes("data/weights/weight_0", sentinel.clone());
+    b.add_model(
+        "model",
+        &ep,
+        &json!({"config": {"acc": {"path_name": "weight_0", "is_param": false, "use_pickle": false, "tensor_meta": dense_meta(7, &[1, 2])}}}),
+        &json!({"config": {}}),
+    );
+    let mut archive_bytes = b.build_stored();
+    // Flip a byte inside the stored weight payload (first occurrence of sentinel bytes).
+    let pos = archive_bytes
+        .windows(sentinel.len())
+        .position(|w| w == sentinel.as_slice())
+        .expect("stored weight bytes must be present");
+    archive_bytes[pos] ^= 0xFF;
+    let err = import_pt2_bytes(&archive_bytes, &ImportOptions::default())
+        .err()
+        .expect("corrupted weight bytes must fail CRC32 validation");
+    assert!(matches!(err, ImportError::InvalidArchive { .. }));
+    assert!(err.to_string().contains("CRC32"), "{err}");
+
+    // 2. Non-finite (NaN) state initializer cannot be losslessly represented in JSON metadata.
+    let mut b2 = Pt2FixtureBuilder::new("package/");
+    b2.add_bytes("data/weights/weight_0", f32_bytes_le(&[f32::NAN, 1.0]));
+    b2.add_model(
+        "model",
+        &ep,
+        &json!({"config": {"acc": {"path_name": "weight_0", "is_param": false, "use_pickle": false, "tensor_meta": dense_meta(7, &[1, 2])}}}),
+        &json!({"config": {}}),
+    );
+    let err = import_pt2_bytes(&b2.build(), &ImportOptions::default())
+        .err()
+        .expect("non-finite state must fail metadata synthesis");
+    assert!(matches!(err, ImportError::MetadataSynthesis(_)));
+    assert!(err.to_string().contains("non-finite"), "{err}");
+
+    // 3. Uniform nonzero state collapses cleanly to LiteralValue::Scalar(5.0).
+    let mut b3 = Pt2FixtureBuilder::new("package/");
+    b3.add_bytes("data/weights/weight_0", f32_bytes_le(&[5.0, 5.0]));
+    b3.add_model(
+        "model",
+        &ep,
+        &json!({"config": {"acc": {"path_name": "weight_0", "is_param": false, "use_pickle": false, "tensor_meta": dense_meta(7, &[1, 2])}}}),
+        &json!({"config": {}}),
+    );
+    let imp3 = import_pt2_bytes(&b3.build(), &ImportOptions::default()).unwrap();
+    let wf3 = &imp3.inference_metadata.unwrap().pipeline.unwrap().workflow;
+    assert_eq!(
+        wf3.inputs["init_acc"].default,
+        Some(LiteralValue::Scalar(ScalarValue::Float(5.0)))
+    );
+}
+
+#[test]
+fn handles_non_tensor_user_outputs_and_rejects_unsupported_variants() {
+    let ep = wrap_ep(
+        json!({
+            "inputs": [{"as_tensor": {"name": "x"}}],
+            "outputs": [{"as_tensor": {"name": "x"}}, {"as_none": true}, {"as_int": 42}],
+            "nodes": [],
+            "tensor_values": { "x": dense_meta(7, &[2]) },
+            "sym_int_values": {},
+            "sym_bool_values": {}
+        }),
+        json!({
+            "input_specs": [{"user_input": {"arg": {"as_tensor": {"name": "x"}}}}],
+            "output_specs": [
+                {"user_output": {"arg": {"as_tensor": {"name": "x"}}}},
+                {"user_output": {"arg": {"as_none": true}}},
+                {"user_output": {"arg": {"as_int": 42}}}
+            ]
+        }),
+        Some(vec!["x"]),
+    );
+    let mut b = Pt2FixtureBuilder::new("package/");
+    b.add_model("model", &ep, &json!({"config": {}}), &json!({"config": {}}));
+    let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
+    assert_eq!(
+        imported.signature.user_output_mapping,
+        vec![
+            UserOutputSlot::Port(0),
+            UserOutputSlot::None,
+            UserOutputSlot::Port(1)
+        ]
+    );
+    assert_eq!(imported.signature.user_outputs.len(), 2);
+    assert_eq!(imported.signature.user_outputs[1].dtype, DataType::Int64);
+
+    // Unsupported UserOutput variant (e.g. AsString) fails with output index.
+    let bad_ep = wrap_ep(
+        json!({
+            "inputs": [{"as_tensor": {"name": "x"}}],
+            "outputs": [{"as_string": "unsupported"}],
+            "nodes": [],
+            "tensor_values": { "x": dense_meta(7, &[2]) },
+            "sym_int_values": {},
+            "sym_bool_values": {}
+        }),
+        json!({
+            "input_specs": [{"user_input": {"arg": {"as_tensor": {"name": "x"}}}}],
+            "output_specs": [{"user_output": {"arg": {"as_string": "unsupported"}}}]
+        }),
+        Some(vec!["x"]),
+    );
+    let mut b2 = Pt2FixtureBuilder::new("package/");
+    b2.add_model(
+        "model",
+        &bad_ep,
+        &json!({"config": {}}),
+        &json!({"config": {}}),
+    );
+    let err = import_pt2_bytes(&b2.build(), &ImportOptions::default())
+        .err()
+        .expect("unsupported user output variant must error");
+    assert!(matches!(err, ImportError::InvalidSignature { .. }));
+    assert!(err.to_string().contains("#0"), "{err}");
+}
+
+#[cfg(feature = "session")]
+#[test]
+fn emits_and_executes_native_opset29_ops_and_4d_gqa_attention() {
+    // 1. Native Log1p, Expm1, Swish (from silu), CumProd (plus rank-0 cumprod/cumsum bypass).
+    let ep = wrap_ep(
+        json!({
+            "inputs": [{"as_tensor": {"name": "x"}}, {"as_tensor": {"name": "s"}}],
+            "outputs": [
+                {"as_tensor": {"name": "y_log1p"}},
+                {"as_tensor": {"name": "y_expm1"}},
+                {"as_tensor": {"name": "y_silu"}},
+                {"as_tensor": {"name": "y_cumprod"}},
+                {"as_tensor": {"name": "y_r0_cp"}},
+                {"as_tensor": {"name": "y_r0_cs"}}
+            ],
+            "nodes": [
+                {
+                    "target": "torch.ops.aten.log1p.default",
+                    "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "x"}}, "kind": 1}],
+                    "outputs": [{"as_tensor": {"name": "y_log1p"}}],
+                    "metadata": {},
+                    "name": "log1p"
+                },
+                {
+                    "target": "torch.ops.aten.expm1.default",
+                    "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "x"}}, "kind": 1}],
+                    "outputs": [{"as_tensor": {"name": "y_expm1"}}],
+                    "metadata": {},
+                    "name": "expm1"
+                },
+                {
+                    "target": "torch.ops.aten.silu.default",
+                    "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "x"}}, "kind": 1}],
+                    "outputs": [{"as_tensor": {"name": "y_silu"}}],
+                    "metadata": {},
+                    "name": "silu"
+                },
+                {
+                    "target": "torch.ops.aten.cumprod.default",
+                    "inputs": [
+                        {"name": "self", "arg": {"as_tensor": {"name": "x"}}, "kind": 1},
+                        {"name": "dim", "arg": {"as_int": 0}, "kind": 1}
+                    ],
+                    "outputs": [{"as_tensor": {"name": "y_cumprod"}}],
+                    "metadata": {},
+                    "name": "cumprod"
+                },
+                {
+                    "target": "torch.ops.aten.cumprod.default",
+                    "inputs": [
+                        {"name": "self", "arg": {"as_tensor": {"name": "s"}}, "kind": 1},
+                        {"name": "dim", "arg": {"as_int": 0}, "kind": 1}
+                    ],
+                    "outputs": [{"as_tensor": {"name": "y_r0_cp"}}],
+                    "metadata": {},
+                    "name": "r0_cp"
+                },
+                {
+                    "target": "torch.ops.aten.cumsum.default",
+                    "inputs": [
+                        {"name": "self", "arg": {"as_tensor": {"name": "s"}}, "kind": 1},
+                        {"name": "dim", "arg": {"as_int": -1}, "kind": 1}
+                    ],
+                    "outputs": [{"as_tensor": {"name": "y_r0_cs"}}],
+                    "metadata": {},
+                    "name": "r0_cs"
+                }
+            ],
+            "tensor_values": {
+                "x": dense_meta(7, &[3]),
+                "s": dense_meta(7, &[]),
+                "y_log1p": dense_meta(7, &[3]),
+                "y_expm1": dense_meta(7, &[3]),
+                "y_silu": dense_meta(7, &[3]),
+                "y_cumprod": dense_meta(7, &[3]),
+                "y_r0_cp": dense_meta(7, &[]),
+                "y_r0_cs": dense_meta(7, &[])
+            },
+            "sym_int_values": {},
+            "sym_bool_values": {}
+        }),
+        json!({
+            "input_specs": [
+                {"user_input": {"arg": {"as_tensor": {"name": "x"}}}},
+                {"user_input": {"arg": {"as_tensor": {"name": "s"}}}}
+            ],
+            "output_specs": [
+                {"user_output": {"arg": {"as_tensor": {"name": "y_log1p"}}}},
+                {"user_output": {"arg": {"as_tensor": {"name": "y_expm1"}}}},
+                {"user_output": {"arg": {"as_tensor": {"name": "y_silu"}}}},
+                {"user_output": {"arg": {"as_tensor": {"name": "y_cumprod"}}}},
+                {"user_output": {"arg": {"as_tensor": {"name": "y_r0_cp"}}}},
+                {"user_output": {"arg": {"as_tensor": {"name": "y_r0_cs"}}}}
+            ]
+        }),
+        Some(vec!["x", "s"]),
+    );
+
+    let mut b = Pt2FixtureBuilder::new("package/");
+    b.add_model("model", &ep, &json!({"config": {}}), &json!({"config": {}}));
+    let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
+    let ops: Vec<&str> = imported
+        .graph
+        .nodes()
+        .values()
+        .map(|n| n.op_type.as_str())
+        .collect();
+    assert!(ops.contains(&"Log1p"), "expected native Log1p in {ops:?}");
+    assert!(ops.contains(&"Expm1"), "expected native Expm1 in {ops:?}");
+    assert!(ops.contains(&"Swish"), "expected native Swish in {ops:?}");
+    assert!(
+        ops.contains(&"CumProd"),
+        "expected native CumProd in {ops:?}"
+    );
+
+    let mut session = imported
+        .into_session_builder()
+        .device(DevicePreference::Cpu)
+        .build()
+        .unwrap();
+    let x = Tensor::from_f32(&[3], &[1e-5, 2.0, 3.0]).unwrap();
+    let s = Tensor::from_f32(&[], &[7.5]).unwrap();
+    let outs = session.run(&[("x", &x), ("s", &s)]).unwrap();
+    assert_close(
+        &outs[0].to_vec_f32(),
+        &[1e-5_f32.ln_1p(), 2.0_f32.ln_1p(), 3.0_f32.ln_1p()],
+        1e-6,
+    );
+    assert_close(
+        &outs[1].to_vec_f32(),
+        &[1e-5_f32.exp_m1(), 2.0_f32.exp_m1(), 3.0_f32.exp_m1()],
+        1e-5,
+    );
+    let silu_ref = |v: f32| v / (1.0 + (-v).exp());
+    assert_close(
+        &outs[2].to_vec_f32(),
+        &[silu_ref(1e-5), silu_ref(2.0), silu_ref(3.0)],
+        1e-5,
+    );
+    assert_close(&outs[3].to_vec_f32(), &[1e-5, 2e-5, 6e-5], 1e-6);
+    assert_close(&outs[4].to_vec_f32(), &[7.5], 1e-6);
+    assert_close(&outs[5].to_vec_f32(), &[7.5], 1e-6);
+
+    // 2. 4-D zero-dropout GQA emits native ONNX `Attention` directly (no Expand/Reshape KV repeat!).
+    let gqa_ep = wrap_ep(
+        json!({
+            "inputs": [
+                {"as_tensor": {"name": "q"}},
+                {"as_tensor": {"name": "k"}},
+                {"as_tensor": {"name": "v"}}
+            ],
+            "outputs": [{"as_tensor": {"name": "out"}}],
+            "nodes": [{
+                "target": "torch.ops.aten.scaled_dot_product_attention.default",
+                "inputs": [
+                    {"name": "query", "arg": {"as_tensor": {"name": "q"}}, "kind": 1},
+                    {"name": "key", "arg": {"as_tensor": {"name": "k"}}, "kind": 1},
+                    {"name": "value", "arg": {"as_tensor": {"name": "v"}}, "kind": 1},
+                    {"name": "attn_mask", "arg": {"as_none": true}, "kind": 1},
+                    {"name": "dropout_p", "arg": {"as_float": 0.0}, "kind": 1},
+                    {"name": "is_causal", "arg": {"as_bool": true}, "kind": 1},
+                    {"name": "enable_gqa", "arg": {"as_bool": true}, "kind": 2}
+                ],
+                "outputs": [{"as_tensor": {"name": "out"}}],
+                "metadata": {},
+                "name": "gqa"
+            }],
+            "tensor_values": {
+                "q": dense_meta(7, &[1, 4, 2, 2]),
+                "k": dense_meta(7, &[1, 2, 2, 2]),
+                "v": dense_meta(7, &[1, 2, 2, 2]),
+                "out": dense_meta(7, &[1, 4, 2, 2])
+            },
+            "sym_int_values": {},
+            "sym_bool_values": {}
+        }),
+        json!({
+            "input_specs": [
+                {"user_input": {"arg": {"as_tensor": {"name": "q"}}}},
+                {"user_input": {"arg": {"as_tensor": {"name": "k"}}}},
+                {"user_input": {"arg": {"as_tensor": {"name": "v"}}}}
+            ],
+            "output_specs": [{"user_output": {"arg": {"as_tensor": {"name": "out"}}}}]
+        }),
+        Some(vec!["q", "k", "v"]),
+    );
+    let mut gb = Pt2FixtureBuilder::new("package/");
+    gb.add_model(
+        "model",
+        &gqa_ep,
+        &json!({"config": {}}),
+        &json!({"config": {}}),
+    );
+    let gqa_imp = import_pt2_bytes(&gb.build(), &ImportOptions::default()).unwrap();
+    let gqa_ops: Vec<&str> = gqa_imp
+        .graph
+        .nodes()
+        .values()
+        .map(|n| n.op_type.as_str())
+        .collect();
+    assert_eq!(
+        gqa_ops,
+        vec!["Attention"],
+        "4-D GQA must emit single native Attention node"
+    );
+    let mut gqa_sess = gqa_imp
+        .into_session_builder()
+        .device(DevicePreference::Cpu)
+        .build()
+        .unwrap();
+    let q = Tensor::from_f32(&[1, 4, 2, 2], &[1.0; 16]).unwrap();
+    let k = Tensor::from_f32(&[1, 2, 2, 2], &[1.0; 8]).unwrap();
+    let v = Tensor::from_f32(&[1, 2, 2, 2], &[2.0; 8]).unwrap();
+    let gqa_out = gqa_sess.run(&[("q", &q), ("k", &k), ("v", &v)]).unwrap();
+    assert_close(&gqa_out[0].to_vec_f32(), &[2.0; 16], 1e-4);
+}
+
+#[cfg(feature = "session")]
+#[test]
+fn exact_int64_floor_div_float_rem_complex_mul_and_bool_ops() {
+    let big_i64: i64 = (1i64 << 53) + 1;
+    let ep = wrap_ep(
+        json!({
+            "inputs": [
+                {"as_tensor": {"name": "a_i64"}},
+                {"as_tensor": {"name": "f_a"}},
+                {"as_tensor": {"name": "f_b"}},
+                {"as_tensor": {"name": "c_a"}},
+                {"as_tensor": {"name": "c_b"}},
+                {"as_tensor": {"name": "b_a"}},
+                {"as_tensor": {"name": "b_b"}},
+                {"as_tensor": {"name": "f_truth"}},
+                {"as_tensor": {"name": "empty_f"}}
+            ],
+            "outputs": [
+                {"as_tensor": {"name": "big_sum"}},
+                {"as_tensor": {"name": "signed_fdiv"}},
+                {"as_tensor": {"name": "float_fdiv"}},
+                {"as_tensor": {"name": "float_rem"}},
+                {"as_tensor": {"name": "c_prod"}},
+                {"as_tensor": {"name": "b_add"}},
+                {"as_tensor": {"name": "b_mul"}},
+                {"as_tensor": {"name": "truth_all"}},
+                {"as_tensor": {"name": "empty_all"}},
+                {"as_tensor": {"name": "empty_any"}}
+            ],
+            "nodes": [
+                {
+                    "target": "torch.ops.aten.add.Scalar",
+                    "inputs": [
+                        {"name": "self", "arg": {"as_tensor": {"name": "a_i64"}}, "kind": 1},
+                        {"name": "other", "arg": {"as_int": big_i64}, "kind": 1}
+                    ],
+                    "outputs": [{"as_tensor": {"name": "big_sum"}}],
+                    "metadata": {},
+                    "name": "big_sum"
+                },
+                {
+                    "target": "torch.ops.aten.floor_divide.default",
+                    "inputs": [
+                        {"name": "self", "arg": {"as_tensor": {"name": "a_i64"}}, "kind": 1},
+                        {"name": "other", "arg": {"as_int": 2}, "kind": 1}
+                    ],
+                    "outputs": [{"as_tensor": {"name": "signed_fdiv"}}],
+                    "metadata": {},
+                    "name": "signed_fdiv"
+                },
+                {
+                    "target": "torch.ops.aten.floor_divide.default",
+                    "inputs": [
+                        {"name": "self", "arg": {"as_tensor": {"name": "f_a"}}, "kind": 1},
+                        {"name": "other", "arg": {"as_tensor": {"name": "f_b"}}, "kind": 1}
+                    ],
+                    "outputs": [{"as_tensor": {"name": "float_fdiv"}}],
+                    "metadata": {},
+                    "name": "float_fdiv"
+                },
+                {
+                    "target": "torch.ops.aten.remainder.Tensor",
+                    "inputs": [
+                        {"name": "self", "arg": {"as_tensor": {"name": "f_a"}}, "kind": 1},
+                        {"name": "other", "arg": {"as_tensor": {"name": "f_b"}}, "kind": 1}
+                    ],
+                    "outputs": [{"as_tensor": {"name": "float_rem"}}],
+                    "metadata": {},
+                    "name": "float_rem"
+                },
+                {
+                    "target": "torch.ops.aten.mul.Tensor",
+                    "inputs": [
+                        {"name": "self", "arg": {"as_tensor": {"name": "c_a"}}, "kind": 1},
+                        {"name": "other", "arg": {"as_tensor": {"name": "c_b"}}, "kind": 1}
+                    ],
+                    "outputs": [{"as_tensor": {"name": "c_prod"}}],
+                    "metadata": {},
+                    "name": "c_prod"
+                },
+                {
+                    "target": "torch.ops.aten.add.Tensor",
+                    "inputs": [
+                        {"name": "self", "arg": {"as_tensor": {"name": "b_a"}}, "kind": 1},
+                        {"name": "other", "arg": {"as_tensor": {"name": "b_b"}}, "kind": 1}
+                    ],
+                    "outputs": [{"as_tensor": {"name": "b_add"}}],
+                    "metadata": {},
+                    "name": "b_add"
+                },
+                {
+                    "target": "torch.ops.aten.mul.Tensor",
+                    "inputs": [
+                        {"name": "self", "arg": {"as_tensor": {"name": "b_a"}}, "kind": 1},
+                        {"name": "other", "arg": {"as_tensor": {"name": "b_b"}}, "kind": 1}
+                    ],
+                    "outputs": [{"as_tensor": {"name": "b_mul"}}],
+                    "metadata": {},
+                    "name": "b_mul"
+                },
+                {
+                    "target": "torch.ops.aten.all.default",
+                    "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "f_truth"}}, "kind": 1}],
+                    "outputs": [{"as_tensor": {"name": "truth_all"}}],
+                    "metadata": {},
+                    "name": "truth_all"
+                },
+                {
+                    "target": "torch.ops.aten.all.default",
+                    "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "empty_f"}}, "kind": 1}],
+                    "outputs": [{"as_tensor": {"name": "empty_all"}}],
+                    "metadata": {},
+                    "name": "empty_all"
+                },
+                {
+                    "target": "torch.ops.aten.any.default",
+                    "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "empty_f"}}, "kind": 1}],
+                    "outputs": [{"as_tensor": {"name": "empty_any"}}],
+                    "metadata": {},
+                    "name": "empty_any"
+                }
+            ],
+            "tensor_values": {
+                "a_i64": dense_meta(5, &[2]),
+                "f_a": dense_meta(7, &[2]),
+                "f_b": dense_meta(7, &[2]),
+                "c_a": dense_meta(10, &[1]),
+                "c_b": dense_meta(10, &[1]),
+                "b_a": dense_meta(12, &[2]),
+                "b_b": dense_meta(12, &[2]),
+                "f_truth": dense_meta(7, &[2]),
+                "empty_f": dense_meta(7, &[0]),
+                "big_sum": dense_meta(5, &[2]),
+                "signed_fdiv": dense_meta(5, &[2]),
+                "float_fdiv": dense_meta(7, &[2]),
+                "float_rem": dense_meta(7, &[2]),
+                "c_prod": dense_meta(10, &[1]),
+                "b_add": dense_meta(12, &[2]),
+                "b_mul": dense_meta(12, &[2]),
+                "truth_all": dense_meta(12, &[]),
+                "empty_all": dense_meta(12, &[]),
+                "empty_any": dense_meta(12, &[])
+            },
+            "sym_int_values": {},
+            "sym_bool_values": {}
+        }),
+        json!({
+            "input_specs": [
+                {"user_input": {"arg": {"as_tensor": {"name": "a_i64"}}}},
+                {"user_input": {"arg": {"as_tensor": {"name": "f_a"}}}},
+                {"user_input": {"arg": {"as_tensor": {"name": "f_b"}}}},
+                {"user_input": {"arg": {"as_tensor": {"name": "c_a"}}}},
+                {"user_input": {"arg": {"as_tensor": {"name": "c_b"}}}},
+                {"user_input": {"arg": {"as_tensor": {"name": "b_a"}}}},
+                {"user_input": {"arg": {"as_tensor": {"name": "b_b"}}}},
+                {"user_input": {"arg": {"as_tensor": {"name": "f_truth"}}}},
+                {"user_input": {"arg": {"as_tensor": {"name": "empty_f"}}}}
+            ],
+            "output_specs": [
+                {"user_output": {"arg": {"as_tensor": {"name": "big_sum"}}}},
+                {"user_output": {"arg": {"as_tensor": {"name": "signed_fdiv"}}}},
+                {"user_output": {"arg": {"as_tensor": {"name": "float_fdiv"}}}},
+                {"user_output": {"arg": {"as_tensor": {"name": "float_rem"}}}},
+                {"user_output": {"arg": {"as_tensor": {"name": "c_prod"}}}},
+                {"user_output": {"arg": {"as_tensor": {"name": "b_add"}}}},
+                {"user_output": {"arg": {"as_tensor": {"name": "b_mul"}}}},
+                {"user_output": {"arg": {"as_tensor": {"name": "truth_all"}}}},
+                {"user_output": {"arg": {"as_tensor": {"name": "empty_all"}}}},
+                {"user_output": {"arg": {"as_tensor": {"name": "empty_any"}}}}
+            ]
+        }),
+        Some(vec![
+            "a_i64", "f_a", "f_b", "c_a", "c_b", "b_a", "b_b", "f_truth", "empty_f",
+        ]),
+    );
+    let mut b = Pt2FixtureBuilder::new("package/");
+    b.add_model("model", &ep, &json!({"config": {}}), &json!({"config": {}}));
+    let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
+    let mut session = imported
+        .into_session_builder()
+        .device(DevicePreference::Cpu)
+        .build()
+        .unwrap();
+
+    let a_i64 = Tensor::from_i64(&[2], &[-7, 0]).unwrap();
+    let f_a = Tensor::from_f32(&[2], &[-3.5, 5.5]).unwrap();
+    let f_b = Tensor::from_f32(&[2], &[2.0, -2.0]).unwrap();
+    // (1 + 2i) * (3 + 4i) = (3 - 8) + (4 + 6)i = -5 + 10i
+    let c_a = Tensor::from_f32(&[1, 2], &[1.0, 2.0]).unwrap();
+    let c_b = Tensor::from_f32(&[1, 2], &[3.0, 4.0]).unwrap();
+    let b_a = Tensor::from_raw(DataType::Bool, vec![2], &[1, 0]).unwrap();
+    let b_b = Tensor::from_raw(DataType::Bool, vec![2], &[1, 1]).unwrap();
+    let f_truth = Tensor::from_f32(&[2], &[0.5, -0.25]).unwrap();
+    let empty_f = Tensor::from_f32(&[0], &[]).unwrap();
+
+    let outs = session
+        .run(&[
+            ("a_i64", &a_i64),
+            ("f_a", &f_a),
+            ("f_b", &f_b),
+            ("c_a", &c_a),
+            ("c_b", &c_b),
+            ("b_a", &b_a),
+            ("b_b", &b_b),
+            ("f_truth", &f_truth),
+            ("empty_f", &empty_f),
+        ])
+        .unwrap();
+
+    assert_eq!(outs[0].to_vec_i64(), vec![big_i64 - 7, big_i64]);
+    assert_eq!(outs[1].to_vec_i64(), vec![-4, 0]);
+    assert_close(&outs[2].to_vec_f32(), &[-2.0, -3.0], 1e-5);
+    assert_close(&outs[3].to_vec_f32(), &[0.5, -0.5], 1e-5);
+    assert_close(&outs[4].to_vec_f32(), &[-5.0, 10.0], 1e-5);
+    assert_eq!(outs[5].as_bytes(), &[1, 1]);
+    assert_eq!(outs[6].as_bytes(), &[1, 0]);
+    assert_eq!(outs[7].as_bytes(), &[1]); // all([0.5, -0.25]) == True
+    assert_eq!(outs[8].as_bytes(), &[1]); // all([]) == True
+    assert_eq!(outs[9].as_bytes(), &[0]); // any([]) == False
+}
+
+#[cfg(feature = "session")]
+#[test]
+fn views_negative_indices_scatter_reduce_index_put_and_uint8_mask() {
+    let ep = wrap_ep(
+        json!({
+            "inputs": [
+                {"as_tensor": {"name": "empty3d"}},
+                {"as_tensor": {"name": "vec4"}},
+                {"as_tensor": {"name": "sc_dst"}},
+                {"as_tensor": {"name": "sc_idx"}},
+                {"as_tensor": {"name": "sc_big_src"}},
+                {"as_tensor": {"name": "ip_dst"}},
+                {"as_tensor": {"name": "ip_idx"}},
+                {"as_tensor": {"name": "ip_vals"}},
+                {"as_tensor": {"name": "u8_mask"}}
+            ],
+            "outputs": [
+                {"as_tensor": {"name": "flat_empty"}},
+                {"as_tensor": {"name": "narrow_neg"}},
+                {"as_tensor": {"name": "sel_scat_neg"}},
+                {"as_tensor": {"name": "roll_neg"}},
+                {"as_tensor": {"name": "sc_mean_inc"}},
+                {"as_tensor": {"name": "sc_sum_exc"}},
+                {"as_tensor": {"name": "ip_out"}},
+                {"as_tensor": {"name": "mask_out"}}
+            ],
+            "nodes": [
+                {
+                    "target": "torch.ops.aten.flatten.using_ints",
+                    "inputs": [
+                        {"name": "self", "arg": {"as_tensor": {"name": "empty3d"}}, "kind": 1},
+                        {"name": "start_dim", "arg": {"as_int": 1}, "kind": 1},
+                        {"name": "end_dim", "arg": {"as_int": 2}, "kind": 1}
+                    ],
+                    "outputs": [{"as_tensor": {"name": "flat_empty"}}],
+                    "metadata": {},
+                    "name": "flat_empty"
+                },
+                {
+                    "target": "torch.ops.aten.narrow.default",
+                    "inputs": [
+                        {"name": "self", "arg": {"as_tensor": {"name": "vec4"}}, "kind": 1},
+                        {"name": "dim", "arg": {"as_int": -1}, "kind": 1},
+                        {"name": "start", "arg": {"as_int": -1}, "kind": 1},
+                        {"name": "length", "arg": {"as_int": 1}, "kind": 1}
+                    ],
+                    "outputs": [{"as_tensor": {"name": "narrow_neg"}}],
+                    "metadata": {},
+                    "name": "narrow_neg"
+                },
+                {
+                    "target": "torch.ops.aten.scalar_tensor.default",
+                    "inputs": [
+                        {"name": "s", "arg": {"as_float": 99.0}, "kind": 1},
+                        {"name": "dtype", "arg": {"as_scalar_type": 7}, "kind": 2}
+                    ],
+                    "outputs": [{"as_tensor": {"name": "ninety_nine"}}],
+                    "metadata": {},
+                    "name": "c99"
+                },
+                {
+                    "target": "torch.ops.aten.select_scatter.default",
+                    "inputs": [
+                        {"name": "self", "arg": {"as_tensor": {"name": "vec4"}}, "kind": 1},
+                        {"name": "src", "arg": {"as_tensor": {"name": "ninety_nine"}}, "kind": 1},
+                        {"name": "dim", "arg": {"as_int": -1}, "kind": 1},
+                        {"name": "index", "arg": {"as_int": -1}, "kind": 1}
+                    ],
+                    "outputs": [{"as_tensor": {"name": "sel_scat_neg"}}],
+                    "metadata": {},
+                    "name": "sel_scat_neg"
+                },
+                {
+                    "target": "torch.ops.aten.roll.default",
+                    "inputs": [
+                        {"name": "self", "arg": {"as_tensor": {"name": "vec4"}}, "kind": 1},
+                        {"name": "shifts", "arg": {"as_ints": [1]}, "kind": 1},
+                        {"name": "dims", "arg": {"as_ints": [-1]}, "kind": 1}
+                    ],
+                    "outputs": [{"as_tensor": {"name": "roll_neg"}}],
+                    "metadata": {},
+                    "name": "roll_neg"
+                },
+                {
+                    "target": "torch.ops.aten.scatter_reduce.two",
+                    "inputs": [
+                        {"name": "self", "arg": {"as_tensor": {"name": "sc_dst"}}, "kind": 1},
+                        {"name": "dim", "arg": {"as_int": 0}, "kind": 1},
+                        {"name": "index", "arg": {"as_tensor": {"name": "sc_idx"}}, "kind": 1},
+                        {"name": "src", "arg": {"as_tensor": {"name": "sc_big_src"}}, "kind": 1},
+                        {"name": "reduce", "arg": {"as_string": "mean"}, "kind": 1},
+                        {"name": "include_self", "arg": {"as_bool": true}, "kind": 2}
+                    ],
+                    "outputs": [{"as_tensor": {"name": "sc_mean_inc"}}],
+                    "metadata": {},
+                    "name": "sc_mean_inc"
+                },
+                {
+                    "target": "torch.ops.aten.scatter_reduce.two",
+                    "inputs": [
+                        {"name": "self", "arg": {"as_tensor": {"name": "sc_dst"}}, "kind": 1},
+                        {"name": "dim", "arg": {"as_int": 0}, "kind": 1},
+                        {"name": "index", "arg": {"as_tensor": {"name": "sc_idx"}}, "kind": 1},
+                        {"name": "src", "arg": {"as_tensor": {"name": "sc_big_src"}}, "kind": 1},
+                        {"name": "reduce", "arg": {"as_string": "sum"}, "kind": 1},
+                        {"name": "include_self", "arg": {"as_bool": false}, "kind": 2}
+                    ],
+                    "outputs": [{"as_tensor": {"name": "sc_sum_exc"}}],
+                    "metadata": {},
+                    "name": "sc_sum_exc"
+                },
+                {
+                    "target": "torch.ops.aten.index_put.default",
+                    "inputs": [
+                        {"name": "self", "arg": {"as_tensor": {"name": "ip_dst"}}, "kind": 1},
+                        {"name": "indices", "arg": {"as_optional_tensors": [
+                            {"as_none": true},
+                            {"as_tensor": {"name": "ip_idx"}}
+                        ]}, "kind": 1},
+                        {"name": "values", "arg": {"as_tensor": {"name": "ip_vals"}}, "kind": 1},
+                        {"name": "accumulate", "arg": {"as_bool": false}, "kind": 1}
+                    ],
+                    "outputs": [{"as_tensor": {"name": "ip_out"}}],
+                    "metadata": {},
+                    "name": "ip_out"
+                },
+                {
+                    "target": "torch.ops.aten.index.Tensor",
+                    "inputs": [
+                        {"name": "self", "arg": {"as_tensor": {"name": "vec4"}}, "kind": 1},
+                        {"name": "indices", "arg": {"as_optional_tensors": [
+                            {"as_tensor": {"name": "u8_mask"}}
+                        ]}, "kind": 1}
+                    ],
+                    "outputs": [{"as_tensor": {"name": "mask_out"}}],
+                    "metadata": {},
+                    "name": "mask_out"
+                }
+            ],
+            "tensor_values": {
+                "empty3d": dense_meta(7, &[0, 2, 3]),
+                "vec4": dense_meta(7, &[4]),
+                "sc_dst": dense_meta(7, &[3]),
+                "sc_idx": dense_meta(5, &[2]),
+                "sc_big_src": dense_meta(7, &[4]),
+                "ip_dst": dense_meta(7, &[2, 3]),
+                "ip_idx": dense_meta(5, &[2]),
+                "ip_vals": dense_meta(7, &[2, 2]),
+                "u8_mask": dense_meta(1, &[4]),
+                "ninety_nine": dense_meta(7, &[]),
+                "flat_empty": dense_meta(7, &[0, 6]),
+                "narrow_neg": dense_meta(7, &[1]),
+                "sel_scat_neg": dense_meta(7, &[4]),
+                "roll_neg": dense_meta(7, &[4]),
+                "sc_mean_inc": dense_meta(7, &[3]),
+                "sc_sum_exc": dense_meta(7, &[3]),
+                "ip_out": dense_meta(7, &[2, 3]),
+                "mask_out": dense_meta(7, &[2])
+            },
+            "sym_int_values": {},
+            "sym_bool_values": {}
+        }),
+        json!({
+            "input_specs": [
+                {"user_input": {"arg": {"as_tensor": {"name": "empty3d"}}}},
+                {"user_input": {"arg": {"as_tensor": {"name": "vec4"}}}},
+                {"user_input": {"arg": {"as_tensor": {"name": "sc_dst"}}}},
+                {"user_input": {"arg": {"as_tensor": {"name": "sc_idx"}}}},
+                {"user_input": {"arg": {"as_tensor": {"name": "sc_big_src"}}}},
+                {"user_input": {"arg": {"as_tensor": {"name": "ip_dst"}}}},
+                {"user_input": {"arg": {"as_tensor": {"name": "ip_idx"}}}},
+                {"user_input": {"arg": {"as_tensor": {"name": "ip_vals"}}}},
+                {"user_input": {"arg": {"as_tensor": {"name": "u8_mask"}}}}
+            ],
+            "output_specs": [
+                {"user_output": {"arg": {"as_tensor": {"name": "flat_empty"}}}},
+                {"user_output": {"arg": {"as_tensor": {"name": "narrow_neg"}}}},
+                {"user_output": {"arg": {"as_tensor": {"name": "sel_scat_neg"}}}},
+                {"user_output": {"arg": {"as_tensor": {"name": "roll_neg"}}}},
+                {"user_output": {"arg": {"as_tensor": {"name": "sc_mean_inc"}}}},
+                {"user_output": {"arg": {"as_tensor": {"name": "sc_sum_exc"}}}},
+                {"user_output": {"arg": {"as_tensor": {"name": "ip_out"}}}},
+                {"user_output": {"arg": {"as_tensor": {"name": "mask_out"}}}}
+            ]
+        }),
+        Some(vec![
+            "empty3d",
+            "vec4",
+            "sc_dst",
+            "sc_idx",
+            "sc_big_src",
+            "ip_dst",
+            "ip_idx",
+            "ip_vals",
+            "u8_mask",
+        ]),
+    );
+    let mut b = Pt2FixtureBuilder::new("package/");
+    b.add_model("model", &ep, &json!({"config": {}}), &json!({"config": {}}));
+    let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
+    let mut session = imported
+        .into_session_builder()
+        .device(DevicePreference::Cpu)
+        .build()
+        .unwrap();
+
+    let empty3d = Tensor::from_f32(&[0, 2, 3], &[]).unwrap();
+    let vec4 = Tensor::from_f32(&[4], &[10.0, 20.0, 30.0, 40.0]).unwrap();
+    let sc_dst = Tensor::from_f32(&[3], &[10.0, 20.0, 30.0]).unwrap();
+    let sc_idx = Tensor::from_i64(&[2], &[0, 0]).unwrap();
+    // Oversized src [4] -> first 2 elements [2.0, 6.0] scatter into index 0.
+    let sc_big_src = Tensor::from_f32(&[4], &[2.0, 6.0, 999.0, 999.0]).unwrap();
+    let ip_dst = Tensor::from_f32(&[2, 3], &[0.0; 6]).unwrap();
+    let ip_idx = Tensor::from_i64(&[2], &[0, 2]).unwrap();
+    // Row 0 -> cols (0, 2) = [1, 2]; Row 1 -> cols (0, 2) = [3, 4]
+    let ip_vals = Tensor::from_f32(&[2, 2], &[1.0, 2.0, 3.0, 4.0]).unwrap();
+    let u8_mask = Tensor::from_raw(DataType::Uint8, vec![4], &[0, 1, 0, 1]).unwrap();
+
+    let outs = session
+        .run(&[
+            ("empty3d", &empty3d),
+            ("vec4", &vec4),
+            ("sc_dst", &sc_dst),
+            ("sc_idx", &sc_idx),
+            ("sc_big_src", &sc_big_src),
+            ("ip_dst", &ip_dst),
+            ("ip_idx", &ip_idx),
+            ("ip_vals", &ip_vals),
+            ("u8_mask", &u8_mask),
+        ])
+        .unwrap();
+
+    assert_eq!(outs[0].shape, vec![0, 6]);
+    assert_close(&outs[1].to_vec_f32(), &[40.0], 1e-5);
+    assert_close(&outs[2].to_vec_f32(), &[10.0, 20.0, 30.0, 99.0], 1e-5);
+    assert_close(&outs[3].to_vec_f32(), &[40.0, 10.0, 20.0, 30.0], 1e-5);
+    // mean(include_self=true): idx 0 = (10 + 2 + 6)/3 = 6.0, untouched [20, 30]
+    assert_close(&outs[4].to_vec_f32(), &[6.0, 20.0, 30.0], 1e-5);
+    // sum(include_self=false): idx 0 = 2 + 6 = 8.0, untouched [20, 30]
+    assert_close(&outs[5].to_vec_f32(), &[8.0, 20.0, 30.0], 1e-5);
+    assert_close(&outs[6].to_vec_f32(), &[1.0, 0.0, 2.0, 3.0, 0.0, 4.0], 1e-5);
+    assert_close(&outs[7].to_vec_f32(), &[20.0, 40.0], 1e-5);
+}
+
+#[cfg(feature = "session")]
+#[test]
+fn sdpa_signed_scale_fully_masked_rows_and_live_aux_outputs() {
+    // 1. 3-D SDPA fallback with negative scale + fully masked row + live native_group_norm stats.
+    let ep = wrap_ep(
+        json!({
+            "inputs": [
+                {"as_tensor": {"name": "q"}},
+                {"as_tensor": {"name": "k"}},
+                {"as_tensor": {"name": "v"}},
+                {"as_tensor": {"name": "mask"}},
+                {"as_tensor": {"name": "gn_x"}}
+            ],
+            "outputs": [
+                {"as_tensor": {"name": "sdpa_out"}},
+                {"as_tensor": {"name": "gn_y"}},
+                {"as_tensor": {"name": "gn_mean"}},
+                {"as_tensor": {"name": "gn_rstd"}}
+            ],
+            "nodes": [
+                {
+                    "target": "torch.ops.aten.scaled_dot_product_attention.default",
+                    "inputs": [
+                        {"name": "query", "arg": {"as_tensor": {"name": "q"}}, "kind": 1},
+                        {"name": "key", "arg": {"as_tensor": {"name": "k"}}, "kind": 1},
+                        {"name": "value", "arg": {"as_tensor": {"name": "v"}}, "kind": 1},
+                        {"name": "attn_mask", "arg": {"as_tensor": {"name": "mask"}}, "kind": 1},
+                        {"name": "dropout_p", "arg": {"as_float": 0.0}, "kind": 1},
+                        {"name": "is_causal", "arg": {"as_bool": false}, "kind": 1},
+                        {"name": "scale", "arg": {"as_float": -1.0}, "kind": 2}
+                    ],
+                    "outputs": [{"as_tensor": {"name": "sdpa_out"}}],
+                    "metadata": {},
+                    "name": "sdpa_neg"
+                },
+                {
+                    "target": "torch.ops.aten.native_group_norm.default",
+                    "inputs": [
+                        {"name": "input", "arg": {"as_tensor": {"name": "gn_x"}}, "kind": 1},
+                        {"name": "weight", "arg": {"as_none": true}, "kind": 1},
+                        {"name": "bias", "arg": {"as_none": true}, "kind": 1},
+                        {"name": "N", "arg": {"as_int": 1}, "kind": 1},
+                        {"name": "C", "arg": {"as_int": 2}, "kind": 1},
+                        {"name": "HxW", "arg": {"as_int": 2}, "kind": 1},
+                        {"name": "group", "arg": {"as_int": 1}, "kind": 1},
+                        {"name": "eps", "arg": {"as_float": 0.0}, "kind": 1}
+                    ],
+                    "outputs": [
+                        {"as_tensor": {"name": "gn_y"}},
+                        {"as_tensor": {"name": "gn_mean"}},
+                        {"as_tensor": {"name": "gn_rstd"}}
+                    ],
+                    "metadata": {},
+                    "name": "gn"
+                }
+            ],
+            "tensor_values": {
+                "q": dense_meta(7, &[1, 2, 2]),
+                "k": dense_meta(7, &[1, 2, 2]),
+                "v": dense_meta(7, &[1, 2, 2]),
+                "mask": dense_meta(12, &[2, 2]),
+                "gn_x": dense_meta(7, &[1, 2, 2]),
+                "sdpa_out": dense_meta(7, &[1, 2, 2]),
+                "gn_y": dense_meta(7, &[1, 2, 2]),
+                "gn_mean": dense_meta(7, &[1, 1]),
+                "gn_rstd": dense_meta(7, &[1, 1])
+            },
+            "sym_int_values": {},
+            "sym_bool_values": {}
+        }),
+        json!({
+            "input_specs": [
+                {"user_input": {"arg": {"as_tensor": {"name": "q"}}}},
+                {"user_input": {"arg": {"as_tensor": {"name": "k"}}}},
+                {"user_input": {"arg": {"as_tensor": {"name": "v"}}}},
+                {"user_input": {"arg": {"as_tensor": {"name": "mask"}}}},
+                {"user_input": {"arg": {"as_tensor": {"name": "gn_x"}}}}
+            ],
+            "output_specs": [
+                {"user_output": {"arg": {"as_tensor": {"name": "sdpa_out"}}}},
+                {"user_output": {"arg": {"as_tensor": {"name": "gn_y"}}}},
+                {"user_output": {"arg": {"as_tensor": {"name": "gn_mean"}}}},
+                {"user_output": {"arg": {"as_tensor": {"name": "gn_rstd"}}}}
+            ]
+        }),
+        Some(vec!["q", "k", "v", "mask", "gn_x"]),
+    );
+
+    let mut b = Pt2FixtureBuilder::new("package/");
+    b.add_model("model", &ep, &json!({"config": {}}), &json!({"config": {}}));
+    let imported = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
+    let mut session = imported
+        .into_session_builder()
+        .device(DevicePreference::Cpu)
+        .build()
+        .unwrap();
+
+    let q = Tensor::from_f32(&[1, 2, 2], &[1.0, 0.0, 1.0, 0.0]).unwrap();
+    let k = Tensor::from_f32(&[1, 2, 2], &[1.0, 0.0, 0.0, 1.0]).unwrap();
+    let v = Tensor::from_f32(&[1, 2, 2], &[10.0, 20.0, 30.0, 40.0]).unwrap();
+    // Row 0 fully masked (all false -> zero output, no NaN); Row 1 unmasked (all true, scale=-1.0).
+    let mask = Tensor::from_raw(DataType::Bool, vec![2, 2], &[0, 0, 1, 1]).unwrap();
+    // gn_x = [1, 3, 5, 7] -> mean = 4.0, var = 5.0, rstd = 1/sqrt(5)
+    let gn_x = Tensor::from_f32(&[1, 2, 2], &[1.0, 3.0, 5.0, 7.0]).unwrap();
+
+    let outs = session
+        .run(&[
+            ("q", &q),
+            ("k", &k),
+            ("v", &v),
+            ("mask", &mask),
+            ("gn_x", &gn_x),
+        ])
+        .unwrap();
+    let sdpa_vals = outs[0].to_vec_f32();
+    assert!(
+        sdpa_vals.iter().all(|v| v.is_finite()),
+        "no NaNs: {sdpa_vals:?}"
+    );
+    assert_close(&sdpa_vals[0..2], &[0.0, 0.0], 1e-5);
+    assert_close(&outs[2].to_vec_f32(), &[4.0], 1e-4);
+    assert_close(&outs[3].to_vec_f32(), &[1.0 / 5.0_f32.sqrt()], 1e-4);
 }

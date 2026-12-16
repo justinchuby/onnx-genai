@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use half::{bf16, f16};
 use onnx_genai_metadata::{
     BatchLayout, ComponentImplementation, ComponentPorts, InferenceMetadata, LiteralValue,
     OutputStage, ScalarValue, SemanticInputRole, SessionLeaseContract, SessionMutationPolicy,
@@ -12,8 +13,13 @@ use onnx_genai_metadata::{
     WorkflowOutput, WorkflowOutputFamily, WorkflowOutputRole, WorkflowSpec, WorkflowStateCell,
     WorkflowStateClass, WorkflowStateScope, WorkflowStep, parse_metadata_json,
 };
-use onnx_runtime_ir::{DataType, Dim, Graph};
+use onnx_runtime_ir::{DataType, Dim, Graph, TensorData, WeightRef};
 use serde_json::{Value, json};
+
+/// Maximum element count for embedding a nonuniform state initializer inline as
+/// `LiteralValue::Elements` inside `InferenceMetadata`. Uniform tensors of any size
+/// serialize compactly as a single `LiteralValue::Scalar`.
+const MAX_INLINE_NONUNIFORM_STATE_ELEMENTS: usize = 65_536;
 
 use crate::error::{ImportError, Result};
 use crate::signature::{PortDescriptor, ProgramSignature, StatePortPair, sanitize_ident};
@@ -184,7 +190,16 @@ pub(crate) fn synthesize_inference_metadata(
             }
             app_ssa
         } else {
-            let zero_lit = zero_literal_for_dtype(pair.dtype);
+            let init_lit = match graph.initializer(pair.input_value) {
+                Some(WeightRef::Inline(td)) => decode_initializer_literal(&pair.fqn, td)?,
+                _ => {
+                    return Err(ImportError::MetadataSynthesis(format!(
+                        "stateful input '{}' (fqn '{}') is missing its inline overridable initializer; \
+                         cannot synthesize a lossless workflow state default",
+                        pair.input_name, pair.fqn
+                    )));
+                }
+            };
             wf_inputs.insert(
                 init_name.clone(),
                 WorkflowInput {
@@ -192,7 +207,7 @@ pub(crate) fn synthesize_inference_metadata(
                     role: SemanticInputRole::Opaque,
                     source: WorkflowInputSource::Literal,
                     required: false,
-                    default: Some(zero_lit),
+                    default: Some(init_lit),
                     present_as: None,
                     externally_suppliable: false,
                 },
@@ -453,13 +468,116 @@ fn onnx_dtype_to_metadata_str(dtype: DataType) -> Result<&'static str> {
     })
 }
 
-fn zero_literal_for_dtype(dtype: DataType) -> LiteralValue {
-    if dtype == DataType::Bool {
-        LiteralValue::Scalar(ScalarValue::Bool(false))
-    } else if dtype.is_int() {
-        LiteralValue::Scalar(ScalarValue::Integer(0))
-    } else {
-        LiteralValue::Scalar(ScalarValue::Float(0.0))
+/// Decode an overridable state initializer [`TensorData`] into a lossless `LiteralValue`.
+///
+/// Uniform tensors of any size collapse to `LiteralValue::Scalar`. Nonuniform tensors emit
+/// `LiteralValue::Elements` up to [`MAX_INLINE_NONUNIFORM_STATE_ELEMENTS`], and fail explicitly
+/// when any element cannot be represented losslessly in JSON (`NaN`, `±Inf`, `u64 > i64::MAX`,
+/// FP8, or oversized nonuniform buffers).
+fn decode_initializer_literal(fqn: &str, td: &TensorData) -> Result<LiteralValue> {
+    let numel = td.checked_numel().ok_or_else(|| {
+        ImportError::MetadataSynthesis(format!(
+            "state initializer '{fqn}' shape {:?} overflows element count",
+            td.dims
+        ))
+    })?;
+    if numel == 0 {
+        return Ok(LiteralValue::Elements(Vec::new()));
+    }
+    let bytes = td.data.as_slice();
+    let elem_size = td.dtype.byte_size();
+    if elem_size == 0 || bytes.len() != numel * elem_size {
+        return Err(ImportError::MetadataSynthesis(format!(
+            "state initializer '{fqn}' ({:?}, shape {:?}) has byte length {}, expected {}",
+            td.dtype,
+            td.dims,
+            bytes.len(),
+            numel.saturating_mul(elem_size)
+        )));
+    }
+
+    // Check uniformity on raw bytes first so large uniform nonzero buffers (e.g. ones/constant fill)
+    // collapse directly to a single ScalarValue without allocating an elements vector.
+    let first_chunk = &bytes[..elem_size];
+    let is_uniform = bytes.chunks_exact(elem_size).all(|c| c == first_chunk);
+    if is_uniform {
+        let scalar = decode_single_scalar(fqn, td.dtype, first_chunk)?;
+        return Ok(LiteralValue::Scalar(scalar));
+    }
+
+    if numel > MAX_INLINE_NONUNIFORM_STATE_ELEMENTS {
+        return Err(ImportError::MetadataSynthesis(format!(
+            "nonuniform state initializer '{fqn}' has {numel} elements (limit {MAX_INLINE_NONUNIFORM_STATE_ELEMENTS}), \
+             which cannot be embedded losslessly as an inline workflow literal; initialize the buffer uniformly \
+             or import with `MetadataPolicy::Never`"
+        )));
+    }
+
+    let mut elements = Vec::with_capacity(numel);
+    for chunk in bytes.chunks_exact(elem_size) {
+        elements.push(decode_single_scalar(fqn, td.dtype, chunk)?);
+    }
+    Ok(LiteralValue::Elements(elements))
+}
+
+fn decode_single_scalar(fqn: &str, dtype: DataType, bytes: &[u8]) -> Result<ScalarValue> {
+    let finite_float = |v: f64| -> Result<ScalarValue> {
+        if !v.is_finite() {
+            return Err(ImportError::MetadataSynthesis(format!(
+                "state initializer '{fqn}' contains non-finite value {v} which JSON InferenceMetadata literals cannot represent; \
+                 use finite initial state values or `MetadataPolicy::Never`"
+            )));
+        }
+        Ok(ScalarValue::Float(v))
+    };
+
+    match dtype {
+        DataType::Float32 => {
+            let v = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            finite_float(f64::from(v))
+        }
+        DataType::Float16 => {
+            let v = f16::from_le_bytes([bytes[0], bytes[1]]).to_f64();
+            finite_float(v)
+        }
+        DataType::BFloat16 => {
+            let v = bf16::from_le_bytes([bytes[0], bytes[1]]).to_f64();
+            finite_float(v)
+        }
+        DataType::Int64 => Ok(ScalarValue::Integer(i64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]))),
+        DataType::Int32 => Ok(ScalarValue::Integer(i64::from(i32::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3],
+        ])))),
+        DataType::Int16 => Ok(ScalarValue::Integer(i64::from(i16::from_le_bytes([
+            bytes[0], bytes[1],
+        ])))),
+        DataType::Int8 => Ok(ScalarValue::Integer(i64::from(bytes[0] as i8))),
+        DataType::Uint64 => {
+            let u = u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            let i = i64::try_from(u).map_err(|_| {
+                ImportError::MetadataSynthesis(format!(
+                    "state initializer '{fqn}' contains uint64 value {u} exceeding JSON/i64 range; \
+                     use int64 or values <= i64::MAX for metadata-backed state"
+                ))
+            })?;
+            Ok(ScalarValue::Integer(i))
+        }
+        DataType::Uint32 => Ok(ScalarValue::Integer(i64::from(u32::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3],
+        ])))),
+        DataType::Uint16 => Ok(ScalarValue::Integer(i64::from(u16::from_le_bytes([
+            bytes[0], bytes[1],
+        ])))),
+        DataType::Uint8 => Ok(ScalarValue::Integer(i64::from(bytes[0]))),
+        DataType::Bool => Ok(ScalarValue::Bool(bytes[0] != 0)),
+        other => Err(ImportError::MetadataSynthesis(format!(
+            "state initializer '{fqn}' has dtype {other:?} whose nonzero elements cannot be decoded losslessly \
+             into InferenceMetadata literals; use float32/float16/bfloat16/int*/uint*/bool or `MetadataPolicy::Never`"
+        ))),
     }
 }
 

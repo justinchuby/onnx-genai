@@ -201,9 +201,20 @@ impl<'g> IrBuilder<'g> {
         Ok(self.constant_tensor(tensor))
     }
 
+    /// Exact integer scalar constant encoded directly into `dtype` without an `f64` round-trip.
+    pub fn const_int_scalar(&mut self, value: i64, dtype: DataType) -> Result<ValueId> {
+        let tensor = int_scalar_tensor_data(value, dtype, Vec::new())?;
+        Ok(self.constant_tensor(tensor))
+    }
+
     /// 1-element 1-D tensor constant encoded in `dtype` (for `ConstantOfShape` `value` attribute).
     pub fn scalar_tensor_1d(&self, value: f64, dtype: DataType) -> Result<TensorData> {
         scalar_tensor_data(value, dtype, vec![1])
+    }
+
+    /// 1-element 1-D integer tensor constant encoded directly in `dtype` without `f64` loss.
+    pub fn int_scalar_tensor_1d(&self, value: i64, dtype: DataType) -> Result<TensorData> {
+        int_scalar_tensor_data(value, dtype, vec![1])
     }
 
     /// Emit an ONNX node with explicit output dtypes and optional attributes.
@@ -635,6 +646,21 @@ impl<'g> IrBuilder<'g> {
         ))
     }
 
+    pub fn constant_of_shape_int(
+        &mut self,
+        shape: ValueId,
+        fill_value: i64,
+        dtype: DataType,
+    ) -> Result<ValueId> {
+        let val = self.int_scalar_tensor_1d(fill_value, dtype)?;
+        Ok(self.emit1(
+            "ConstantOfShape",
+            vec![Some(shape)],
+            dtype,
+            vec![("value", Attribute::Tensor(val))],
+        ))
+    }
+
     pub fn matmul(&mut self, a: ValueId, b: ValueId) -> ValueId {
         let dt = self.dtype(a);
         self.emit1("MatMul", vec![Some(a), Some(b)], dt, Vec::new())
@@ -798,12 +824,39 @@ pub fn scalar_tensor_data(value: f64, dtype: DataType, dims: Vec<usize>) -> Resu
     Ok(TensorData::from_raw(dtype, dims, bytes))
 }
 
-/// Convert an ONNX [`DataType`] to a finite floating-point epsilon matching `torch.finfo(dtype).eps`.
-pub fn default_eps_for_dtype(dtype: DataType) -> f32 {
+/// Encode an exact signed 64-bit integer scalar into little-endian bytes for `dtype`
+/// without converting through `f64` (preserving full 64-bit precision for `Int64`/`Uint64`).
+pub fn int_scalar_tensor_data(value: i64, dtype: DataType, dims: Vec<usize>) -> Result<TensorData> {
+    let bytes: Vec<u8> = match dtype {
+        DataType::Int64 => value.to_le_bytes().to_vec(),
+        DataType::Int32 => (value as i32).to_le_bytes().to_vec(),
+        DataType::Int16 => (value as i16).to_le_bytes().to_vec(),
+        DataType::Int8 => (value as i8).to_le_bytes().to_vec(),
+        DataType::Uint64 => (value as u64).to_le_bytes().to_vec(),
+        DataType::Uint32 => (value as u32).to_le_bytes().to_vec(),
+        DataType::Uint16 => (value as u16).to_le_bytes().to_vec(),
+        DataType::Uint8 => (value as u8).to_le_bytes().to_vec(),
+        DataType::Bool => vec![u8::from(value != 0)],
+        DataType::Float32 => (value as f32).to_le_bytes().to_vec(),
+        DataType::Float64 => (value as f64).to_le_bytes().to_vec(),
+        DataType::Float16 => f16::from_f64(value as f64).to_le_bytes().to_vec(),
+        DataType::BFloat16 => bf16::from_f64(value as f64).to_le_bytes().to_vec(),
+        other => {
+            return Err(ImportError::Lowering {
+                node: "<constant>".to_string(),
+                target: "int_scalar_tensor_data".to_string(),
+                detail: format!("cannot encode integer scalar constant {value} as dtype {other:?}"),
+            });
+        }
+    };
+    Ok(TensorData::from_raw(dtype, dims, bytes))
+}
+
+/// Default opmath epsilon for normalization ops when `eps` is omitted (`None`), matching
+/// PyTorch's opmath dtype precision (`f64::EPSILON` for Float64, `f32::EPSILON` for Float16/BFloat16/Float32).
+pub fn default_eps_for_dtype(dtype: DataType) -> f64 {
     match dtype {
-        DataType::Float16 => 9.765_625e-4, // 2^-10
-        DataType::BFloat16 => 7.812_5e-3,  // 2^-7
-        DataType::Float64 => 1e-12,        // f32-representable eps floor for ONNX attr
-        _ => f32::EPSILON,
+        DataType::Float64 => f64::EPSILON,
+        _ => f64::from(f32::EPSILON),
     }
 }

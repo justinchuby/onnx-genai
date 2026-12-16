@@ -24,8 +24,6 @@ pub fn supports(target: &str) -> bool {
             | "aten.full_like.default"
             | "aten.fill.Scalar"
             | "aten.fill.Tensor"
-            | "aten.fill_.Scalar"
-            | "aten.zero_.default"
             | "aten.new_empty.default"
             | "aten.new_empty_strided.default"
             | "aten.new_zeros.default"
@@ -57,9 +55,16 @@ fn is_integral_scalar_or_tensor(ctx: &LoweringCtx<'_, '_>, v: &ScalarOrTensor) -
 }
 
 fn range_supported_dtype(dt: DataType) -> bool {
+    // Opset 27+ Range natively supports Float16, BFloat16, Float32, Float64, Int16, Int32, Int64.
     matches!(
         dt,
-        DataType::Float32 | DataType::Float64 | DataType::Int16 | DataType::Int32 | DataType::Int64
+        DataType::Float16
+            | DataType::BFloat16
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
     )
 }
 
@@ -182,7 +187,7 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<ValueId> {
                 }
                 ScalarOrTensor::Int(i) => {
                     let dt = explicit_dtype.unwrap_or(DataType::Int64);
-                    ctx.builder.constant_of_shape(shape, i as f64, dt)
+                    ctx.builder.constant_of_shape_int(shape, i, dt)
                 }
                 ScalarOrTensor::Float(f) => {
                     let dt = explicit_dtype.unwrap_or(DataType::Float32);
@@ -195,7 +200,7 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<ValueId> {
                 }
             }
         }
-        "aten.zeros_like.default" | "aten.empty_like.default" | "aten.zero_.default" => {
+        "aten.zeros_like.default" | "aten.empty_like.default" => {
             let x = ctx.tensor_arg("self", 0)?;
             let dtype = ctx
                 .opt_dtype_arg("dtype", 1)?
@@ -221,7 +226,7 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<ValueId> {
             let scalar = ctx.materialize_as(&fill, dtype)?;
             Ok(ctx.builder.expand(scalar, shape))
         }
-        "aten.fill.Scalar" | "aten.fill.Tensor" | "aten.fill_.Scalar" => {
+        "aten.fill.Scalar" | "aten.fill.Tensor" => {
             let x = ctx.tensor_arg("self", 0)?;
             let value = ctx.scalar_or_tensor_arg("value", 1)?;
             let dtype = ctx.builder.dtype(x);
@@ -276,7 +281,7 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<ValueId> {
         "aten.tensor.int" => {
             let v = ctx.int_arg("t", 0, None)?;
             let dt = ctx.opt_dtype_arg("dtype", 1)?.unwrap_or(DataType::Int64);
-            ctx.builder.const_scalar(v as f64, dt)
+            ctx.builder.const_int_scalar(v, dt)
         }
         "aten.tensor.float" => {
             let v = ctx.float_arg("t", 0, None)?;

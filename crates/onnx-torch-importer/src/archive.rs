@@ -41,6 +41,7 @@ pub struct ArchiveInfo {
 #[derive(Debug, Clone, Copy)]
 struct ZipEntry {
     compression_method: u16,
+    crc32: u32,
     compressed_size: u64,
     uncompressed_size: u64,
     local_header_offset: u64,
@@ -49,6 +50,7 @@ struct ZipEntry {
 /// Parsed reader over a `.pt2` ZIP archive.
 pub struct Pt2Archive<R: Read + Seek> {
     reader: R,
+    file_len: u64,
     info: ArchiveInfo,
     /// Canonical normalized archive path -> Central Directory entry metadata.
     entries: BTreeMap<String, ZipEntry>,
@@ -76,7 +78,7 @@ impl<'a> Pt2Archive<Cursor<&'a [u8]>> {
 impl<R: Read + Seek> Pt2Archive<R> {
     /// Wrap any seekable reader containing a `.pt2` ZIP archive.
     pub fn new(mut reader: R) -> Result<Self> {
-        let entries = parse_zip_directory(&mut reader)?;
+        let (entries, file_len) = parse_zip_directory(&mut reader)?;
 
         // Locate `<root_prefix>archive_format` (either `archive_format` at bare root or `<dir>/archive_format`).
         let format_entry = entries
@@ -93,7 +95,7 @@ impl<R: Read + Seek> Pt2Archive<R> {
             .unwrap_or("")
             .to_string();
 
-        let format_value = read_entry_string(&mut reader, &entries, &format_entry)?;
+        let format_value = read_entry_string(&mut reader, file_len, &entries, &format_entry)?;
         if format_value.trim() != "pt2" {
             return Err(ImportError::InvalidArchive {
                 reason: format!(
@@ -106,7 +108,7 @@ impl<R: Read + Seek> Pt2Archive<R> {
 
         let version_key = format!("{root_prefix}archive_version");
         let archive_version = if entries.contains_key(&version_key) {
-            read_entry_string(&mut reader, &entries, &version_key)?
+            read_entry_string(&mut reader, file_len, &entries, &version_key)?
                 .trim()
                 .to_string()
         } else {
@@ -122,7 +124,7 @@ impl<R: Read + Seek> Pt2Archive<R> {
         let data_version_key = format!("{root_prefix}.data/version");
         let data_version = if entries.contains_key(&data_version_key) {
             Some(
-                read_entry_string(&mut reader, &entries, &data_version_key)?
+                read_entry_string(&mut reader, file_len, &entries, &data_version_key)?
                     .trim()
                     .to_string(),
             )
@@ -132,7 +134,7 @@ impl<R: Read + Seek> Pt2Archive<R> {
 
         let byteorder_key = format!("{root_prefix}byteorder");
         let byte_order = if entries.contains_key(&byteorder_key) {
-            let raw = read_entry_string(&mut reader, &entries, &byteorder_key)?;
+            let raw = read_entry_string(&mut reader, file_len, &entries, &byteorder_key)?;
             match raw.trim() {
                 "little" => ByteOrder::Little,
                 "big" => ByteOrder::Big,
@@ -163,6 +165,7 @@ impl<R: Read + Seek> Pt2Archive<R> {
 
         Ok(Self {
             reader,
+            file_len,
             info: ArchiveInfo {
                 root_prefix,
                 archive_version,
@@ -218,7 +221,7 @@ impl<R: Read + Seek> Pt2Archive<R> {
     pub fn load_exported_program(&mut self, model_name: &str) -> Result<ExportedProgram> {
         let rel = format!("models/{model_name}.json");
         let key = format!("{}{rel}", self.info.root_prefix);
-        let bytes = read_entry_bytes(&mut self.reader, &self.entries, &key)?;
+        let bytes = read_entry_bytes(&mut self.reader, self.file_len, &self.entries, &key)?;
         serde_json::from_slice(&bytes).map_err(|source| ImportError::SchemaParse {
             model_name: model_name.to_string(),
             path: rel,
@@ -233,7 +236,7 @@ impl<R: Read + Seek> Pt2Archive<R> {
         if !self.entries.contains_key(&key) {
             return Ok(PayloadConfig::default());
         }
-        let bytes = read_entry_bytes(&mut self.reader, &self.entries, &key)?;
+        let bytes = read_entry_bytes(&mut self.reader, self.file_len, &self.entries, &key)?;
         serde_json::from_slice(&bytes).map_err(|source| ImportError::SchemaParse {
             model_name: model_name.to_string(),
             path: rel,
@@ -248,7 +251,7 @@ impl<R: Read + Seek> Pt2Archive<R> {
         if !self.entries.contains_key(&key) {
             return Ok(PayloadConfig::default());
         }
-        let bytes = read_entry_bytes(&mut self.reader, &self.entries, &key)?;
+        let bytes = read_entry_bytes(&mut self.reader, self.file_len, &self.entries, &key)?;
         serde_json::from_slice(&bytes).map_err(|source| ImportError::SchemaParse {
             model_name: model_name.to_string(),
             path: rel,
@@ -291,7 +294,7 @@ impl<R: Read + Seek> Pt2Archive<R> {
                 })?;
 
         let key = format!("{}{rel_path}", self.info.root_prefix);
-        let raw_bytes = read_entry_bytes(&mut self.reader, &self.entries, &key)?;
+        let raw_bytes = read_entry_bytes(&mut self.reader, self.file_len, &self.entries, &key)?;
         decode_raw_tensor(fqn, tensor_meta, &raw_bytes, self.info.byte_order)
     }
 }
@@ -511,19 +514,92 @@ fn materialize_strided(
     elem_bytes: usize,
     numel: usize,
 ) -> Result<Vec<u8>> {
-    let mut out = vec![0u8; numel * elem_bytes];
+    // Validate the exact strided element span and output size with checked i128 arithmetic
+    // BEFORE allocating the dense output buffer.
+    let out_bytes =
+        numel
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| ImportError::InvalidTensorData {
+                fqn: fqn.to_string(),
+                detail: format!("dense output byte count overflows usize for shape {sizes:?}"),
+            })?;
+
+    let mut min_elem: i128 =
+        i128::try_from(storage_offset).map_err(|_| ImportError::InvalidTensorData {
+            fqn: fqn.to_string(),
+            detail: "storage_offset overflows i128".to_string(),
+        })?;
+    let mut max_elem: i128 = min_elem;
+    for (&dim, &stride) in sizes.iter().zip(strides.iter()) {
+        let span = i128::try_from(dim.saturating_sub(1))
+            .ok()
+            .and_then(|extent| extent.checked_mul(stride as i128))
+            .ok_or_else(|| ImportError::InvalidTensorData {
+                fqn: fqn.to_string(),
+                detail: format!("strided span overflows for dim={dim}, stride={stride}"),
+            })?;
+        if span < 0 {
+            min_elem =
+                min_elem
+                    .checked_add(span)
+                    .ok_or_else(|| ImportError::InvalidTensorData {
+                        fqn: fqn.to_string(),
+                        detail: "strided minimum element offset overflow".to_string(),
+                    })?;
+        } else {
+            max_elem =
+                max_elem
+                    .checked_add(span)
+                    .ok_or_else(|| ImportError::InvalidTensorData {
+                        fqn: fqn.to_string(),
+                        detail: "strided maximum element offset overflow".to_string(),
+                    })?;
+        }
+    }
+    if min_elem < 0 {
+        return Err(ImportError::InvalidTensorData {
+            fqn: fqn.to_string(),
+            detail: format!("strided view reaches negative element offset {min_elem}"),
+        });
+    }
+    let max_byte_end = max_elem
+        .checked_add(1)
+        .and_then(|end_elem| end_elem.checked_mul(elem_bytes as i128))
+        .and_then(|b| usize::try_from(b).ok())
+        .ok_or_else(|| ImportError::InvalidTensorData {
+            fqn: fqn.to_string(),
+            detail: "strided byte range overflows usize".to_string(),
+        })?;
+    if max_byte_end > raw_bytes.len() {
+        return Err(ImportError::InvalidTensorData {
+            fqn: fqn.to_string(),
+            detail: format!(
+                "strided view requires up to byte {max_byte_end}, exceeding storage size {}",
+                raw_bytes.len()
+            ),
+        });
+    }
+
+    let mut out = vec![0u8; out_bytes];
     let rank = sizes.len();
     let mut coords = vec![0usize; rank];
 
     for dst_idx in 0..numel {
-        let mut elem_offset = storage_offset as isize;
+        let mut elem_offset = i128::from(storage_offset as u64);
         for d in 0..rank {
-            elem_offset = elem_offset
-                .checked_add((coords[d] as isize).saturating_mul(strides[d]))
+            let term = i128::from(coords[d] as u64)
+                .checked_mul(strides[d] as i128)
                 .ok_or_else(|| ImportError::InvalidTensorData {
                     fqn: fqn.to_string(),
-                    detail: "strided element offset overflow".to_string(),
+                    detail: "strided coordinate multiplication overflow".to_string(),
                 })?;
+            elem_offset =
+                elem_offset
+                    .checked_add(term)
+                    .ok_or_else(|| ImportError::InvalidTensorData {
+                        fqn: fqn.to_string(),
+                        detail: "strided element offset overflow".to_string(),
+                    })?;
         }
         let elem_offset =
             usize::try_from(elem_offset).map_err(|_| ImportError::InvalidTensorData {
@@ -539,18 +615,28 @@ fn materialize_strided(
                     fqn: fqn.to_string(),
                     detail: "source byte offset overflow".to_string(),
                 })?;
-        let src_end = src_start + elem_bytes;
-        if src_end > raw_bytes.len() {
-            return Err(ImportError::InvalidTensorData {
-                fqn: fqn.to_string(),
-                detail: format!(
-                    "strided read at {coords:?} (bytes {src_start}..{src_end}) exceeds storage size {}",
-                    raw_bytes.len()
-                ),
-            });
-        }
-        let dst_start = dst_idx * elem_bytes;
-        out[dst_start..dst_start + elem_bytes].copy_from_slice(&raw_bytes[src_start..src_end]);
+        let src_end =
+            src_start
+                .checked_add(elem_bytes)
+                .ok_or_else(|| ImportError::InvalidTensorData {
+                    fqn: fqn.to_string(),
+                    detail: "source byte end overflow".to_string(),
+                })?;
+        let dst_start =
+            dst_idx
+                .checked_mul(elem_bytes)
+                .ok_or_else(|| ImportError::InvalidTensorData {
+                    fqn: fqn.to_string(),
+                    detail: "destination byte offset overflow".to_string(),
+                })?;
+        let dst_end =
+            dst_start
+                .checked_add(elem_bytes)
+                .ok_or_else(|| ImportError::InvalidTensorData {
+                    fqn: fqn.to_string(),
+                    detail: "destination byte end overflow".to_string(),
+                })?;
+        out[dst_start..dst_end].copy_from_slice(&raw_bytes[src_start..src_end]);
 
         // Increment multi-dimensional coordinates in row-major order.
         for d in (0..rank).rev() {
@@ -590,8 +676,10 @@ fn read_u64_le(buf: &[u8], off: usize) -> u64 {
     ])
 }
 
-/// Parse the ZIP32 / ZIP64 Central Directory from `reader`.
-fn parse_zip_directory<R: Read + Seek>(reader: &mut R) -> Result<BTreeMap<String, ZipEntry>> {
+/// Parse the ZIP32 / ZIP64 Central Directory from `reader`, returning `(entries, file_len)`.
+fn parse_zip_directory<R: Read + Seek>(
+    reader: &mut R,
+) -> Result<(BTreeMap<String, ZipEntry>, u64)> {
     const EOCD_SIG: u32 = 0x0605_4b50;
     const Z64_LOC_SIG: u32 = 0x0706_4b50;
     const Z64_EOCD_SIG: u32 = 0x0606_4b50;
@@ -646,7 +734,10 @@ fn parse_zip_directory<R: Read + Seek>(reader: &mut R) -> Result<BTreeMap<String
             .map_err(|source| ImportError::Io { path: None, source })?;
         if read_u32_le(&loc_buf, 0) == Z64_LOC_SIG {
             let z64_eocd_off = read_u64_le(&loc_buf, 8);
-            if z64_eocd_off + 56 <= file_len {
+            if z64_eocd_off
+                .checked_add(56)
+                .is_some_and(|end| end <= file_len)
+            {
                 let mut z64 = [0u8; 56];
                 reader
                     .seek(SeekFrom::Start(z64_eocd_off))
@@ -690,7 +781,7 @@ fn parse_zip_directory<R: Read + Seek>(reader: &mut R) -> Result<BTreeMap<String
     let mut entries = BTreeMap::new();
     let mut pos = 0usize;
     for idx in 0..cd_entries {
-        if pos + 46 > cd.len() || read_u32_le(&cd, pos) != CD_SIG {
+        if pos.checked_add(46).is_none_or(|end| end > cd.len()) || read_u32_le(&cd, pos) != CD_SIG {
             return Err(ImportError::InvalidArchive {
                 reason: format!(
                     "malformed Central Directory header at entry #{idx} (offset {pos})"
@@ -699,6 +790,7 @@ fn parse_zip_directory<R: Read + Seek>(reader: &mut R) -> Result<BTreeMap<String
             });
         }
         let compression_method = read_u16_le(&cd, pos + 10);
+        let crc32 = read_u32_le(&cd, pos + 16);
         let mut compressed_size = u64::from(read_u32_le(&cd, pos + 20));
         let mut uncompressed_size = u64::from(read_u32_le(&cd, pos + 24));
         let name_len = read_u16_le(&cd, pos + 28) as usize;
@@ -707,8 +799,27 @@ fn parse_zip_directory<R: Read + Seek>(reader: &mut R) -> Result<BTreeMap<String
         let mut local_header_offset = u64::from(read_u32_le(&cd, pos + 42));
 
         let name_start = pos + 46;
-        let extra_start = name_start + name_len;
-        let next_pos = extra_start + extra_len + comment_len;
+        let extra_start =
+            name_start
+                .checked_add(name_len)
+                .ok_or_else(|| ImportError::InvalidArchive {
+                    reason: format!("Central Directory entry #{idx} name length overflow"),
+                    suggestion: "Verify the `.pt2` archive is not corrupted.".to_string(),
+                })?;
+        let comment_start =
+            extra_start
+                .checked_add(extra_len)
+                .ok_or_else(|| ImportError::InvalidArchive {
+                    reason: format!("Central Directory entry #{idx} extra length overflow"),
+                    suggestion: "Verify the `.pt2` archive is not corrupted.".to_string(),
+                })?;
+        let next_pos =
+            comment_start
+                .checked_add(comment_len)
+                .ok_or_else(|| ImportError::InvalidArchive {
+                    reason: format!("Central Directory entry #{idx} comment length overflow"),
+                    suggestion: "Verify the `.pt2` archive is not corrupted.".to_string(),
+                })?;
         if next_pos > cd.len() {
             return Err(ImportError::InvalidArchive {
                 reason: format!("Central Directory entry #{idx} extends past directory end"),
@@ -728,13 +839,16 @@ fn parse_zip_directory<R: Read + Seek>(reader: &mut R) -> Result<BTreeMap<String
             || compressed_size == 0xFFFF_FFFF
             || local_header_offset == 0xFFFF_FFFF
         {
-            let extra = &cd[extra_start..extra_start + extra_len];
+            let extra = &cd[extra_start..comment_start];
             let mut ep = 0usize;
             while ep + 4 <= extra.len() {
                 let id = read_u16_le(extra, ep);
                 let sz = read_u16_le(extra, ep + 2) as usize;
                 let data_start = ep + 4;
-                if data_start + sz > extra.len() {
+                if data_start
+                    .checked_add(sz)
+                    .is_none_or(|end| end > extra.len())
+                {
                     break;
                 }
                 if id == 0x0001 {
@@ -760,6 +874,7 @@ fn parse_zip_directory<R: Read + Seek>(reader: &mut R) -> Result<BTreeMap<String
             normalize_archive_path(raw_name),
             ZipEntry {
                 compression_method,
+                crc32,
                 compressed_size,
                 uncompressed_size,
                 local_header_offset,
@@ -768,11 +883,24 @@ fn parse_zip_directory<R: Read + Seek>(reader: &mut R) -> Result<BTreeMap<String
         pos = next_pos;
     }
 
-    Ok(entries)
+    Ok((entries, file_len))
+}
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+        }
+    }
+    !crc
 }
 
 fn read_entry_bytes<R: Read + Seek>(
     reader: &mut R,
+    file_len: u64,
     entries: &BTreeMap<String, ZipEntry>,
     normalized_key: &str,
 ) -> Result<Vec<u8>> {
@@ -783,6 +911,18 @@ fn read_entry_bytes<R: Read + Seek>(
         .ok_or_else(|| ImportError::InvalidArchive {
             reason: format!("missing required PT2 archive entry '{normalized_key}'"),
             suggestion: "Verify the `.pt2` archive contains all files referenced by its model JSON and payload configs.".to_string(),
+        })?;
+
+    let lfh_end = entry
+        .local_header_offset
+        .checked_add(30)
+        .filter(|&end| end <= file_len)
+        .ok_or_else(|| ImportError::InvalidArchive {
+            reason: format!(
+                "Local File Header for '{normalized_key}' at offset {} exceeds archive size {file_len}",
+                entry.local_header_offset
+            ),
+            suggestion: "Verify the `.pt2` archive is not truncated or corrupted.".to_string(),
         })?;
 
     reader
@@ -803,48 +943,122 @@ fn read_entry_bytes<R: Read + Seek>(
     }
     let lfh_name_len = u64::from(read_u16_le(&lfh, 26));
     let lfh_extra_len = u64::from(read_u16_le(&lfh, 28));
-    let data_offset = entry.local_header_offset + 30 + lfh_name_len + lfh_extra_len;
-    reader
-        .seek(SeekFrom::Start(data_offset))
-        .map_err(|source| ImportError::Io { path: None, source })?;
+    let data_offset = lfh_end
+        .checked_add(lfh_name_len)
+        .and_then(|o| o.checked_add(lfh_extra_len))
+        .ok_or_else(|| ImportError::InvalidArchive {
+            reason: format!("data offset overflow for entry '{normalized_key}'"),
+            suggestion: "Verify the `.pt2` archive is not corrupted.".to_string(),
+        })?;
+    let data_end = data_offset
+        .checked_add(entry.compressed_size)
+        .ok_or_else(|| ImportError::InvalidArchive {
+            reason: format!("data end offset overflow for entry '{normalized_key}'"),
+            suggestion: "Verify the `.pt2` archive is not corrupted.".to_string(),
+        })?;
+    if data_end > file_len {
+        return Err(ImportError::InvalidArchive {
+            reason: format!(
+                "entry '{normalized_key}' byte range [{data_offset}..{data_end}) exceeds archive size {file_len}"
+            ),
+            suggestion: "Verify the `.pt2` archive is not truncated or corrupted.".to_string(),
+        });
+    }
 
     let comp_len =
         usize::try_from(entry.compressed_size).map_err(|_| ImportError::InvalidArchive {
-            reason: format!("entry '{normalized_key}' size exceeds platform usize"),
+            reason: format!("entry '{normalized_key}' compressed size exceeds platform usize"),
             suggestion: "Verify the `.pt2` archive is valid.".to_string(),
         })?;
+
+    reader
+        .seek(SeekFrom::Start(data_offset))
+        .map_err(|source| ImportError::Io { path: None, source })?;
     let mut raw = vec![0u8; comp_len];
     reader
         .read_exact(&mut raw)
         .map_err(|source| ImportError::Io { path: None, source })?;
 
-    match entry.compression_method {
-        0 => Ok(raw),
+    let decoded = match entry.compression_method {
+        0 => {
+            if entry.compressed_size != entry.uncompressed_size {
+                return Err(ImportError::InvalidArchive {
+                    reason: format!(
+                        "STORED entry '{normalized_key}' has mismatched compressed ({}) and uncompressed ({}) sizes",
+                        entry.compressed_size, entry.uncompressed_size
+                    ),
+                    suggestion: "Verify the `.pt2` archive is not corrupted.".to_string(),
+                });
+            }
+            raw
+        }
         8 => {
-            let uncomp_len = usize::try_from(entry.uncompressed_size).unwrap_or(0);
-            let mut out = Vec::with_capacity(uncomp_len);
-            let mut decoder = DeflateDecoder::new(&raw[..]);
-            decoder
+            let expected_len =
+                usize::try_from(entry.uncompressed_size).map_err(|_| ImportError::InvalidArchive {
+                    reason: format!(
+                        "DEFLATE entry '{normalized_key}' uncompressed size {} exceeds platform usize",
+                        entry.uncompressed_size
+                    ),
+                    suggestion: "Verify the `.pt2` archive is not corrupted.".to_string(),
+                })?;
+            // Bound decompression to `uncompressed_size + 1` bytes so malformed/bomb streams fail
+            // cleanly without unbounded allocation.
+            let mut out = Vec::with_capacity(expected_len.min(16 * 1024 * 1024));
+            let decoder = DeflateDecoder::new(&raw[..]);
+            let mut bounded = decoder.take(entry.uncompressed_size.saturating_add(1));
+            bounded
                 .read_to_end(&mut out)
                 .map_err(|source| ImportError::Io { path: None, source })?;
-            Ok(out)
+            if out.len() as u64 != entry.uncompressed_size {
+                return Err(ImportError::InvalidArchive {
+                    reason: format!(
+                        "DEFLATE entry '{normalized_key}' decoded to {} bytes, expected {} bytes",
+                        out.len(),
+                        entry.uncompressed_size
+                    ),
+                    suggestion: "Verify the `.pt2` archive is not corrupted or truncated."
+                        .to_string(),
+                });
+            }
+            out
         }
-        other => Err(ImportError::InvalidArchive {
-            reason: format!(
-                "unsupported ZIP compression method {other} for entry '{normalized_key}'"
-            ),
-            suggestion: "Only uncompressed (STORED=0) and DEFLATE (8) ZIP entries are supported."
-                .to_string(),
-        }),
+        other => {
+            return Err(ImportError::InvalidArchive {
+                reason: format!(
+                    "unsupported ZIP compression method {other} for entry '{normalized_key}'"
+                ),
+                suggestion:
+                    "Only uncompressed (STORED=0) and DEFLATE (8) ZIP entries are supported."
+                        .to_string(),
+            });
+        }
+    };
+
+    if entry.crc32 != 0 {
+        let actual_crc = crc32_ieee(&decoded);
+        if actual_crc != entry.crc32 {
+            return Err(ImportError::InvalidArchive {
+                reason: format!(
+                    "CRC32 checksum mismatch for entry '{normalized_key}': expected 0x{:08x}, computed 0x{actual_crc:08x}",
+                    entry.crc32
+                ),
+                suggestion:
+                    "The `.pt2` archive payload is corrupted; re-export or re-download the archive."
+                        .to_string(),
+            });
+        }
     }
+
+    Ok(decoded)
 }
 
 fn read_entry_string<R: Read + Seek>(
     reader: &mut R,
+    file_len: u64,
     entries: &BTreeMap<String, ZipEntry>,
     normalized_key: &str,
 ) -> Result<String> {
-    let bytes = read_entry_bytes(reader, entries, normalized_key)?;
+    let bytes = read_entry_bytes(reader, file_len, entries, normalized_key)?;
     String::from_utf8(bytes).map_err(|err| ImportError::InvalidArchive {
         reason: format!("entry '{normalized_key}' is not valid UTF-8: {err}"),
         suggestion: "Verify the `.pt2` archive metadata records are UTF-8 text.".to_string(),
