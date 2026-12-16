@@ -93,8 +93,13 @@ flowchart TB
      initializer 元数据；配合 `src/drift/graph.rs` 中可由 `ConstantFolding` 求值的 `INT64`
      形状/参数子图、`CastLike` 归一化、平铺半精度/整型 `Gather` 与零元素 `Concat` 裁剪，
      基于 initializer 存放形状参数的标准 ONNX Transformer/Diffusion 模型也可整图编译。
-   - 常规 KV 推理应优先使用定容原地 KV；`NXRT_DRIFT_ALLOW_DYNAMIC_KV=1` 仅用于放行遗留
-     动态增长 KV cache 的重新编译路径。
+   - 常规 KV 推理应优先使用定容原地 KV；整图编译器与原生 workflow 原地 KV 发现同时支持
+     `ScatterElements` 与 ONNX opset 24+ `TensorScatter`（`operators/scatter.rs`、`drift/graph.rs`：
+     支持 `linear` 与 `circular` 模式并对非空更新在两种模式下均拒绝负 `write_indices` 以与 CPU EP
+     一致、支持融合紧缩 `Float16`/`Float8E4M3FN` `Cast` 窄化并拒绝非饱和 `Cast(saturate=0)` 的
+     `Float8E4M3FN` 融合、支持共享几何的配对 K+V 双输出 shader 融合，以及带词法捕获与唯一使用守卫的
+     `MetalSharedTensor` 零拷贝原地别名）。`NXRT_DRIFT_ALLOW_DYNAMIC_KV=1` 仅用于放行遗留动态增长
+     KV cache 的重新编译路径。
    - `src/operators/*` 与 `*_shader.rs` 覆盖标准 ONNX 算子与 GenAI 核心内核（`attention`、
      `group_query_attention`、`paged_attention`、`packed_attention`、`linear_attention`、
      `causal_conv`、`packed_ssm`、`matmul_nbits`、`packed_matmul`、`packed_grouped`、
