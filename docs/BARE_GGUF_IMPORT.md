@@ -57,7 +57,7 @@ canonical graph casts. Half-sized retained state alone is not a speedup claim.
 Native CPU packed projections default to Float32 activation arithmetic.
 Set `ONNX_GENAI_CPU_PACKED_ACTIVATION_ARITHMETIC=q8_k,q8_0` before starting the
 process to opt into integer activation dots: Q8_K for supported Q4_K/Q6_K
-weights, then Q8_0 for supported Q4_0/Q8_0 weights. Each projection selects
+weights, then Q8_0 for supported Q4_0/Q5_0/Q8_0 weights. Each projection selects
 the first implemented choice; other weight formats retain Float32 arithmetic.
 Invalid or duplicate choices fail admission. This policy is independent of
 `--gguf-kv-storage f16`; both choices can change generated output and must be

@@ -134,7 +134,9 @@ use onnx_runtime_memory_api::{DeviceAllocator, DeviceKey, HostAllocator, MemoryE
 /// [calibrates](calibrate_floor_bytes) against the allocator actually linked in,
 /// which is the only allocator-independent answer. This constant is what that
 /// calibration falls back to.
-pub const FALLBACK_FLOOR_BYTES: usize = if cfg!(target_env = "musl") {
+pub const FALLBACK_FLOOR_BYTES: usize = if cfg!(target_os = "windows") {
+    64 * 1024
+} else if cfg!(target_env = "musl") {
     256 * 1024
 } else if cfg!(target_os = "linux") {
     32 * 1024 * 1024
@@ -362,7 +364,13 @@ pub(crate) const PROBE_BUDGET: std::time::Duration = std::time::Duration::from_m
 
 /// Lowest candidate measured by the probe. With the fallback this bounds every
 /// possible calibrated floor, so smaller requests need no probe to be declined.
-const CALIBRATION_START_BYTES: usize = 256 * 1024;
+/// On Windows, NT's Low Fragmentation Heap handles <= 16 KiB while the backend
+/// heap decommits segments at >= 64 KiB under multi-tensor forward-pass churn.
+const CALIBRATION_START_BYTES: usize = if cfg!(target_os = "windows") {
+    64 * 1024
+} else {
+    256 * 1024
+};
 
 /// Measure the size at which the system allocator stops recycling and starts
 /// costing a fresh kernel mapping.
@@ -417,7 +425,11 @@ pub fn calibrate_floor_bytes() -> usize {
     // Miri interprets every store, so touching a 256 MiB ladder rung page by
     // page would take minutes, and its modelled allocator has none of the
     // adaptive behaviour the probe exists to detect. Report the static floor.
-    if cfg!(miri) {
+    // On Windows, NT's backend heap handles allocations > 16 KiB (above LFH)
+    // and decommits multi-64 KiB segments under multi-tensor working-set churn
+    // (which a short single-size probe cannot reliably trigger), causing severe
+    // demand-zero page-fault stalls during prefill; report the 64 KiB floor.
+    if cfg!(miri) || cfg!(target_os = "windows") {
         return FALLBACK_FLOOR_BYTES;
     }
 
@@ -1345,7 +1357,7 @@ mod tests {
     fn calibration_returns_a_usable_floor() {
         let floor = calibrate_floor_bytes();
         assert!(
-            floor >= 256 * 1024,
+            floor >= CALIBRATION_START_BYTES,
             "a floor of {floor} bytes would put the cache into the small-allocation \
              path this crate measured as best left to the system allocator"
         );

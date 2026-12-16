@@ -130,6 +130,7 @@ pub(super) mod q8_k_rows8 {
 pub(super) enum DotFormat {
     Q8_0,
     Q4_0,
+    Q5_0,
 }
 impl DotFormat {
     pub(super) fn from_format(format: BlockFormat) -> Result<Self> {
@@ -137,8 +138,9 @@ impl DotFormat {
         match format {
             BlockFormat::Q8_0 | BlockFormat::Onnx(Format::Q8_0) => Ok(Self::Q8_0),
             BlockFormat::Onnx(Format::Q4_0) => Ok(Self::Q4_0),
+            BlockFormat::Onnx(Format::Q5_0) => Ok(Self::Q5_0),
             _ => Err(error(format!(
-                "activation_arithmetic='q8_0' does not implement weight format {format:?}; use Q8_0 or gguf:q4_0 weights, or select activation_arithmetic='float32' with block_layout_version=1"
+                "activation_arithmetic='q8_0' does not implement weight format {format:?}; use Q8_0, gguf:q4_0, or gguf:q5_0 weights, or select activation_arithmetic='float32' with block_layout_version=1"
             ))),
         }
     }
@@ -146,6 +148,7 @@ impl DotFormat {
         match self {
             Self::Q8_0 => 34,
             Self::Q4_0 => 18,
+            Self::Q5_0 => 22,
         }
     }
     fn dot(self, w: &[u8], a: &[u8]) -> i32 {
@@ -163,6 +166,18 @@ impl DotFormat {
                         + (i32::from(w >> 4) - 8) * i32::from(a[18 + i] as i8)
                 })
                 .sum(),
+            Self::Q5_0 => {
+                let qh = u32::from_le_bytes([w[2], w[3], w[4], w[5]]);
+                w[6..]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &byte)| {
+                        let lo = i32::from(byte & 15) + (((qh >> i) & 1) as i32 * 16) - 16;
+                        let hi = i32::from(byte >> 4) + (((qh >> (i + 16)) & 1) as i32 * 16) - 16;
+                        lo * i32::from(a[2 + i] as i8) + hi * i32::from(a[18 + i] as i8)
+                    })
+                    .sum()
+            }
         }
     }
 }
@@ -509,32 +524,70 @@ impl IntegerRowDot {
                                 feature += q8_0_avx2::FEATURES4;
                             }
                         } else {
-                            while feature + q8_0_avx2::FEATURES4 <= features.end {
-                                let w4 = std::array::from_fn(|i| weights(feature + i));
-                                let mut row = 0;
-                                while row + TILE_ROWS <= rows {
-                                    let a4 = std::array::from_fn(|r| activation(row + r));
-                                    let tile =
-                                        q8_0_avx2::rows4_features4_dot(format, feature, w4, a4)?;
-                                    for (r, row_dots) in tile.into_iter().enumerate() {
-                                        for (i, dot) in row_dots.into_iter().enumerate() {
-                                            emit(row + r, feature + i, dot);
+                            const ROW_TILE: usize = 64;
+                            let use_rows8 =
+                                q8_0_avx2::has_rows8_features8() && rows >= q8_0_avx2::ROWS8;
+                            for row_start in (0..rows).step_by(ROW_TILE) {
+                                let row_end = (row_start + ROW_TILE).min(rows);
+                                let mut feat = features.start;
+                                if use_rows8 {
+                                    while feat + q8_0_avx2::FEATURES8 <= features.end {
+                                        let w8 = std::array::from_fn(|i| weights(feat + i));
+                                        let mut row = row_start;
+                                        while row + q8_0_avx2::ROWS8 <= row_end {
+                                            let a8 = std::array::from_fn(|r| activation(row + r));
+                                            let tile = q8_0_avx2::rows8_features8_dot(
+                                                format, feat, w8, a8,
+                                            )?;
+                                            for (r, row_dots) in tile.into_iter().enumerate() {
+                                                for (i, dot) in row_dots.into_iter().enumerate() {
+                                                    emit(row + r, feat + i, dot);
+                                                }
+                                            }
+                                            row += q8_0_avx2::ROWS8;
+                                        }
+                                        for row in row..row_end {
+                                            let dots = q8_0_avx2::features8_dot(
+                                                format,
+                                                feat,
+                                                w8,
+                                                activation(row),
+                                            )?;
+                                            for (i, dot) in dots.into_iter().enumerate() {
+                                                emit(row, feat + i, dot);
+                                            }
+                                        }
+                                        feat += q8_0_avx2::FEATURES8;
+                                    }
+                                }
+                                while feat + q8_0_avx2::FEATURES4 <= features.end {
+                                    let w4 = std::array::from_fn(|i| weights(feat + i));
+                                    let mut row = row_start;
+                                    while row + TILE_ROWS <= row_end {
+                                        let a4 = std::array::from_fn(|r| activation(row + r));
+                                        let tile =
+                                            q8_0_avx2::rows4_features4_dot(format, feat, w4, a4)?;
+                                        for (r, row_dots) in tile.into_iter().enumerate() {
+                                            for (i, dot) in row_dots.into_iter().enumerate() {
+                                                emit(row + r, feat + i, dot);
+                                            }
+                                        }
+                                        row += TILE_ROWS;
+                                    }
+                                    for row in row..row_end {
+                                        let dots = q8_0_avx2::features4_dot(
+                                            format,
+                                            feat,
+                                            w4,
+                                            activation(row),
+                                        )?;
+                                        for (i, dot) in dots.into_iter().enumerate() {
+                                            emit(row, feat + i, dot);
                                         }
                                     }
-                                    row += TILE_ROWS;
+                                    feat += q8_0_avx2::FEATURES4;
                                 }
-                                for row in row..rows {
-                                    let dots = q8_0_avx2::features4_dot(
-                                        format,
-                                        feature,
-                                        w4,
-                                        activation(row),
-                                    )?;
-                                    for (i, dot) in dots.into_iter().enumerate() {
-                                        emit(row, feature + i, dot);
-                                    }
-                                }
-                                feature += q8_0_avx2::FEATURES4;
+                                feature = feat;
                             }
                         }
                     }

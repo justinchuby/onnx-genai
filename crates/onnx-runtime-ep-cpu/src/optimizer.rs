@@ -199,6 +199,7 @@ pub(crate) fn cpu_compute_optimization_passes() -> Vec<Box<dyn OptimizationPass>
             max_columns: usize::MAX,
             gguf_layout: crate::kernels::block_quantized_matmul::packed_matmul_layout,
             packed_arithmetic,
+            allow_half_compute: true,
         },
     ));
     // Fuse Cast(F16/BF16 [N,K] weight -> F32) -> Gemm(transB=1)/Transpose+MatMul

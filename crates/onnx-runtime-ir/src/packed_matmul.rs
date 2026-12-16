@@ -264,6 +264,98 @@ impl PackedMatMul {
         Self::recognize_impl(graph, matmul, captured, block_layout, true)
     }
 
+    /// Recognize a `pkg.nxrt._private::PackedMatMul` node specialized from a
+    /// portable `pkg.gguf` packed matmul function so provider-level passes can
+    /// lower it to `BlockQuantizedMatMul` and apply provider fusions.
+    pub fn recognize_packed_node(
+        graph: &Graph,
+        node: &Node,
+        block_layout: impl Fn(&str) -> Option<(usize, usize)>,
+        require_initializer: bool,
+        allow_half_compute: bool,
+    ) -> Result<Self, &'static str> {
+        if node.domain() != crate::RUNTIME_DOMAIN
+            || node.op_type != OP
+            || !node.overload.is_empty()
+            || node.has_runtime_artifact()
+        {
+            return Err("expected pkg.nxrt._private::PackedMatMul");
+        }
+        let [Some(activation), Some(weight)] = node.inputs.as_slice() else {
+            return Err("PackedMatMul requires two inputs");
+        };
+        let [Some(output)] = node.outputs.as_slice() else {
+            return Err("PackedMatMul requires one output");
+        };
+        if !node.attributes.keys().all(|s| {
+            matches!(s.as_str(), "format" | "shape" | "output_dtype")
+                || crate::packed_arithmetic::is_attribute(s)
+        }) {
+            return Err("PackedMatMul carries unrecognized attributes");
+        }
+        let declared_arithmetic = crate::packed_arithmetic::ActivationArithmetic::declared(node)
+            .map_err(|_| "invalid declared packed activation arithmetic")?;
+        let metadata = crate::dequantize_packed::Metadata::from_node(node)
+            .map_err(|_| "invalid PackedMatMul attributes")?;
+        let [n, k] = *metadata.shape() else {
+            return Err("packed GGUF weights must declare [N,K]");
+        };
+        if n == 0 || k == 0 {
+            return Err("packed GGUF fuse requires nonempty [N,K]");
+        }
+        let dtype_ok = |dt: DataType| {
+            dt == DataType::Float32
+                || (allow_half_compute && matches!(dt, DataType::Float16 | DataType::BFloat16))
+        };
+        if !dtype_ok(metadata.dtype()) {
+            return Err("packed GGUF weight output_dtype is unsupported by target");
+        }
+        let format = metadata.format().name();
+        let (width, bytes) =
+            block_layout(format).ok_or("device cannot execute this packed GGUF layout")?;
+        if (width, bytes) != metadata.format().block()
+            || !k.is_multiple_of(width)
+            || graph.value(*weight).dtype() != DataType::Uint8
+            || as_static_shape(graph.value(*weight).shape()).as_deref()
+                != Some(&[metadata.packed_bytes()])
+            || require_initializer && !graph.is_constant_initializer(*weight)
+        {
+            return Err(
+                "packed GGUF weights must be UINT8 with complete blocks along K and, when required, an immutable initializer",
+            );
+        }
+        let a = graph.value(*activation);
+        let y = graph.value(*output);
+        if !graph.value_type_is_known(*activation)
+            || !graph.value_type_is_known(*output)
+            || !dtype_ok(a.dtype())
+            || a.dtype() != y.dtype()
+            || y.dtype() != metadata.dtype()
+        {
+            return Err(
+                "packed GGUF MatMul activation/result/output_dtype must match and be supported by target",
+            );
+        }
+        let Some((Dim::Static(depth), leading)) = a.shape().split_last() else {
+            return Err("activation must have known nonzero rank and K");
+        };
+        if *depth != k {
+            return Err("activation K does not match packed RHS");
+        }
+        Ok(Self {
+            activation: *activation,
+            weight: *weight,
+            output: *output,
+            removed: Vec::new(),
+            k,
+            n,
+            single_row: leading.iter().all(|d| *d == Dim::Static(1)),
+            format: format.to_owned(),
+            packed_shape: [n, k / width, bytes],
+            declared_arithmetic,
+        })
+    }
+
     /// Recognize the same closed region when the packed weight is a runtime input.
     pub fn recognize_dynamic(
         graph: &Graph,
