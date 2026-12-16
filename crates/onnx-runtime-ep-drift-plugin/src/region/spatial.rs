@@ -440,7 +440,155 @@ pub(super) fn convolution_3d_half(
     let valid_in_row_w = if pair_rows { ow + kw - 1 } else { 32 + kw - 1 };
     let row_stride = 48; // bank-conflict-free >= 24 + 23
     let src_slices = (iw + 3) / 4;
-    let code = if pair_rows {
+    // When Metal 3.1+/4.0 is available (`supports_tensor_ops`), `kw <= 3`, and
+    // weights are BFloat16 (same 8-bit exponent range as FP32, so narrowing
+    // FP32 activations to `bfloat` never overflows finite values like `70000.0`
+    // to `inf`), stage activations and all `kw` horizontal weight taps directly
+    // in `bfloat` SRAM (`Ws[kw][32][36]`), eliminating 5 of 6 barriers per
+    // `ic0` step and executing mixed-precision `simdgroup_bfloat8x8` ->
+    // `simdgroup_float8x8` FMAs at 2x throughput. Keep FP32 activations for
+    // Float16 weights to preserve full FP32 dynamic range.
+    let use_native_half_mma =
+        builder.supports_tensor_ops() && kw <= 3 && weight_dtype == DataType::BFloat16;
+    let (sram_ty, mma_ty, zero_sram, cast_in, w_load_sram) = if use_native_half_mma {
+        (
+            "bfloat",
+            "simdgroup_bfloat8x8",
+            "bfloat(0.0bf)",
+            "bfloat",
+            "as_type<bfloat>(w_ptr[w_base + fx])",
+        )
+    } else {
+        (
+            "float",
+            "simdgroup_float8x8",
+            "0.0f",
+            "float",
+            w_load_fx.as_str(),
+        )
+    };
+    let code = if use_native_half_mma && !pair_rows {
+        format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  int tid = ucl::GetLocalId<0>();
+  int sg = tid >> 5;
+  int lane = tid & 31;
+  int group_y = ucl::GetGroupId<1>();
+  int b = group_y / {y_per_batch};
+  int local_y = group_y % {y_per_batch};
+  int y = local_y / {x_tiles};
+  int x_tile = local_y % {x_tiles};
+  int ox0 = x_tile * 32;
+  int oc0 = ucl::GetGroupId<2>() * 32;
+  int od_idx = y / {oh};
+  int oy = y % {oh};
+  int s_first = ox0 >> 2;
+  device const ushort* w_ptr = reinterpret_cast<device const ushort*>(args.weights.GetHandle());
+
+  simdgroup_float8x8 c0 = simdgroup_float8x8(0.0f);
+  simdgroup_float8x8 c1 = simdgroup_float8x8(0.0f);
+  simdgroup_float8x8 c2 = simdgroup_float8x8(0.0f);
+  simdgroup_float8x8 c3 = simdgroup_float8x8(0.0f);
+  threadgroup {sram_ty} InRow[32][44];
+  threadgroup {sram_ty} Ws[{kw}][32][36];
+  threadgroup float OutTile[32][36];
+
+  int ch_local = tid >> 2;
+  int sub = tid & 3;
+  int oc_idx = oc0 + ch_local;
+  bool oc_valid = oc_idx < {oc};
+
+  for (int fz = 0; fz < {kd}; ++fz) {{
+    int iz = od_idx * {sd} + fz * {dd} - {pd};
+    if (iz < 0 || iz >= {id}) continue;
+    int z_src_base = iz * {ih};
+    int z_w_base = fz * {kh};
+    for (int fy = 0; fy < {kh}; ++fy) {{
+      int iy = oy * {sh} + fy * {dh} - {pt};
+      if (iy < 0 || iy >= {ih}) continue;
+      int src_row = z_src_base + iy;
+      int w_row = z_w_base + fy;
+      for (int ic0 = 0; ic0 < {ic}; ic0 += 32) {{
+        int ic_load = ic0 + ch_local;
+        bool ch_valid = ic_load < {ic};
+        #pragma unroll
+        for (int s_step = 0; s_step < 3; ++s_step) {{
+          int sl = s_first + sub + s_step * 4;
+          float4 v = (ch_valid && sl < {src_slices})
+              ? args.src.Read(src_row, ic_load, sl, b)
+              : float4(0.0f);
+          int ix0 = sl * 4;
+          int p0 = ix0 - ox0;
+          if (p0 < {tile_in_row_w}) InRow[ch_local][p0] = (ix0 < {iw}) ? {cast_in}(v.x) : {zero_sram};
+          if (p0 + 1 < {tile_in_row_w}) InRow[ch_local][p0 + 1] = (ix0 + 1 < {iw}) ? {cast_in}(v.y) : {zero_sram};
+          if (p0 + 2 < {tile_in_row_w}) InRow[ch_local][p0 + 2] = (ix0 + 2 < {iw}) ? {cast_in}(v.z) : {zero_sram};
+          if (p0 + 3 < {tile_in_row_w}) InRow[ch_local][p0 + 3] = (ix0 + 3 < {iw}) ? {cast_in}(v.w) : {zero_sram};
+        }}
+        int ic_w = ic0 + lane;
+        bool ic_valid = ic_w < {ic};
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {{
+          int oc_r = oc0 + sg * 8 + r;
+          if (oc_r < {oc} && ic_valid) {{
+            int w_base = ((oc_r * {ic} + ic_w) * {kd_kh} + w_row) * {kw};
+            #pragma unroll
+            for (int fx = 0; fx < {kw}; ++fx) {{
+              Ws[fx][sg * 8 + r][lane] = {w_load_sram};
+            }}
+          }} else {{
+            #pragma unroll
+            for (int fx = 0; fx < {kw}; ++fx) {{
+              Ws[fx][sg * 8 + r][lane] = {zero_sram};
+            }}
+          }}
+        }}
+        ucl::SyncThreads<WorkGroup, Local>();
+        #pragma unroll
+        for (int fx = 0; fx < {kw}; ++fx) {{
+          #pragma unroll
+          for (int kk = 0; kk < 32; kk += 8) {{
+            {mma_ty} w_mat, x0, x1, x2, x3;
+            simdgroup_load(w_mat, &Ws[fx][sg * 8][kk], 36);
+            simdgroup_load(x0, &InRow[kk][fx + 0], 44);
+            simdgroup_load(x1, &InRow[kk][fx + 8], 44);
+            simdgroup_load(x2, &InRow[kk][fx + 16], 44);
+            simdgroup_load(x3, &InRow[kk][fx + 24], 44);
+            simdgroup_multiply_accumulate(c0, w_mat, x0, c0);
+            simdgroup_multiply_accumulate(c1, w_mat, x1, c1);
+            simdgroup_multiply_accumulate(c2, w_mat, x2, c2);
+            simdgroup_multiply_accumulate(c3, w_mat, x3, c3);
+          }}
+        }}
+        ucl::SyncThreads<WorkGroup, Local>();
+      }}
+    }}
+  }}
+
+  simdgroup_store(c0, &OutTile[sg * 8][0], 36);
+  simdgroup_store(c1, &OutTile[sg * 8][8], 36);
+  simdgroup_store(c2, &OutTile[sg * 8][16], 36);
+  simdgroup_store(c3, &OutTile[sg * 8][24], 36);
+  ucl::SyncThreads<WorkGroup, Local>();
+
+  int out_oc = oc_idx;
+  if (oc_valid) {{
+    float b_val = {bias_epilogue};
+    int s0 = (ox0 >> 2) + sub * 2;
+    int p0 = sub * 8;
+    if (s0 < args.output.Slices()) {{
+      float4 v0 = float4(OutTile[ch_local][p0], OutTile[ch_local][p0 + 1], OutTile[ch_local][p0 + 2], OutTile[ch_local][p0 + 3]) + b_val;
+      args.output.Write(v0, y, out_oc, s0, b);
+    }}
+    if (s0 + 1 < args.output.Slices()) {{
+      float4 v1 = float4(OutTile[ch_local][p0 + 4], OutTile[ch_local][p0 + 5], OutTile[ch_local][p0 + 6], OutTile[ch_local][p0 + 7]) + b_val;
+      args.output.Write(v1, y, out_oc, s0 + 1, b);
+    }}
+  }}
+}}
+"#
+        )
+    } else if pair_rows {
         format!(
             r#"
 MAIN_FUNCTION($0) {{
