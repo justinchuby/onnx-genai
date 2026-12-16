@@ -2246,3 +2246,146 @@ fn complex_literal_fx_precision_and_complex_alpha() {
         assert_close(&outs[1].to_vec_f32(), &[-3.0, 5.0], 1e-5);
     }
 }
+
+/// Final 3 polish regressions:
+/// 1. `info`-only `cholesky_ex(check_errors=True)` keeps the checked op alive under DCE (`optimize=true`)
+///    and still errors on non-SPD `diag(1, 0)`.
+/// 2. `torch.full((2,), 1+0j, dtype=torch.float32).relu()` emits a real tensor (not packed complex).
+/// 3. `linalg_cond(zeros(2, 2), p="nuc")` returns `NaN`, while `linalg_cond(diag(1, 0), p="nuc")` returns `+inf`.
+#[test]
+fn review_final_three_fixes_info_only_dce_real_full_and_cond_nuc_zero() {
+    // 1. info-only cholesky_ex(check_errors=True) with optimize=true
+    let chol_info_only = build_stateless_pt2(
+        &[("a", 7, &[2, 2])],
+        &["chol_info"],
+        json!([{
+            "target": "torch.ops.aten.linalg_cholesky_ex.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "a"}}, "kind": 1},
+                {"name": "upper", "arg": {"as_bool": false}, "kind": 1},
+                {"name": "check_errors", "arg": {"as_bool": true}, "kind": 1}
+            ],
+            "outputs": [
+                {"as_tensor": {"name": "chol_l"}},
+                {"as_tensor": {"name": "chol_info"}}
+            ],
+            "metadata": {}
+        }]),
+        vec![("chol_l", 7, &[2, 2]), ("chol_info", 4, &[])],
+    );
+    let chol_prog = import_pt2_bytes(
+        &chol_info_only,
+        &ImportOptions {
+            optimize: true,
+            ..ImportOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        has_op(&chol_prog.graph, TORCH_ATEN_DOMAIN, "linalg_cholesky_ex"),
+        "DCE must keep checked linalg_cholesky_ex alive when only `info` is consumed"
+    );
+
+    // 2. torch.full((2,), 1+0j, dtype=torch.float32).relu() -> real [1.0, 1.0], NOT packed complex!
+    let real_full = build_stateless_pt2(
+        &[],
+        &["y"],
+        json!([
+            {
+                "target": "torch.ops.aten.full.default",
+                "inputs": [
+                    {"name": "size", "arg": {"as_ints": [2]}, "kind": 1},
+                    {"name": "fill_value", "arg": {"as_complex": {"real": 1.0, "imag": 0.0}}, "kind": 1},
+                    {"name": "dtype", "arg": {"as_scalar_type": 7}, "kind": 2}
+                ],
+                "outputs": [{"as_tensor": {"name": "f"}}],
+                "metadata": {}
+            },
+            {
+                "target": "torch.ops.aten.relu.default",
+                "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "f"}}, "kind": 1}],
+                "outputs": [{"as_tensor": {"name": "y"}}],
+                "metadata": {}
+            }
+        ]),
+        vec![("f", 7, &[2]), ("y", 7, &[2])],
+    );
+    let real_full_prog = import_pt2_bytes(&real_full, &ImportOptions::default()).unwrap();
+    let y_out = real_full_prog.graph.outputs()[0];
+    assert_eq!(
+        real_full_prog.graph.value(y_out).dtype(),
+        onnx_runtime_ir::DataType::Float32
+    );
+
+    // 3. linalg_cond(..., p="nuc") on zeros(2, 2) -> NaN, diag(1, 0) -> +inf
+    let cond_nuc_bytes = build_stateless_pt2(
+        &[("z", 7, &[2, 2]), ("s", 7, &[2, 2])],
+        &["c_zero", "c_sing"],
+        json!([
+            {
+                "target": "torch.ops.aten.linalg_cond.p_str",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "z"}}, "kind": 1},
+                    {"name": "p", "arg": {"as_string": "nuc"}, "kind": 1}
+                ],
+                "outputs": [{"as_tensor": {"name": "c_zero"}}],
+                "metadata": {}
+            },
+            {
+                "target": "torch.ops.aten.linalg_cond.p_str",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "s"}}, "kind": 1},
+                    {"name": "p", "arg": {"as_string": "nuc"}, "kind": 1}
+                ],
+                "outputs": [{"as_tensor": {"name": "c_sing"}}],
+                "metadata": {}
+            }
+        ]),
+        vec![("c_zero", 7, &[]), ("c_sing", 7, &[])],
+    );
+    let cond_nuc_prog = import_pt2_bytes(&cond_nuc_bytes, &ImportOptions::default()).unwrap();
+    assert_eq!(cond_nuc_prog.graph.outputs().len(), 2);
+
+    #[cfg(feature = "session")]
+    {
+        // 1. info-only cholesky_ex(check_errors=True): fails on diag(1, 0), returns 0 on SPD.
+        let chol_onnx = encode_model(&chol_prog.to_onnx_model()).unwrap();
+        let mut chol_sess = InferenceSession::builder()
+            .model_bytes(chol_onnx)
+            .device(DevicePreference::Cpu)
+            .build()
+            .unwrap();
+        let spd = Tensor::from_f32(&[2, 2], &[4.0, 2.0, 2.0, 5.0]).unwrap();
+        let ok_info = chol_sess.run(&[("a", &spd)]).unwrap();
+        assert_eq!(read_i32(&ok_info[0]), vec![0]);
+        let non_spd = Tensor::from_f32(&[2, 2], &[1.0, 0.0, 0.0, 0.0]).unwrap();
+        assert!(
+            chol_sess.run(&[("a", &non_spd)]).is_err(),
+            "info-only cholesky_ex(check_errors=True) must still error on diag(1, 0) with optimize=true"
+        );
+
+        // 2. torch.full((2,), 1+0j, dtype=torch.float32).relu() -> [1.0, 1.0] with shape [2]
+        let rf_outs = run_cpu(&real_full, &ImportOptions::default(), &[]);
+        assert_eq!(rf_outs[0].shape.as_slice(), &[2]);
+        assert_close(&rf_outs[0].to_vec_f32(), &[1.0, 1.0], 1e-6);
+
+        // 3. cond(zeros(2, 2), p="nuc") == NaN; cond(diag(1, 0), p="nuc") == +inf
+        let z = Tensor::from_f32(&[2, 2], &[0.0, 0.0, 0.0, 0.0]).unwrap();
+        let s = Tensor::from_f32(&[2, 2], &[1.0, 0.0, 0.0, 0.0]).unwrap();
+        let cond_outs = run_cpu(
+            &cond_nuc_bytes,
+            &ImportOptions::default(),
+            &[("z", &z), ("s", &s)],
+        );
+        assert!(
+            cond_outs[0].to_vec_f32()[0].is_nan(),
+            "cond(zeros(2, 2), p='nuc') must be NaN, got {}",
+            cond_outs[0].to_vec_f32()[0]
+        );
+        let c_sing = cond_outs[1].to_vec_f32()[0];
+        assert!(
+            c_sing.is_infinite() && c_sing.is_sign_positive(),
+            "cond(diag(1, 0), p='nuc') must be +inf, got {c_sing}"
+        );
+    }
+}

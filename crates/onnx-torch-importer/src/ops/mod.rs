@@ -486,7 +486,7 @@ impl<'a, 'g> LoweringCtx<'a, 'g> {
         }
     }
 
-    pub fn opt_dtype_arg(&self, name: &str, pos: usize) -> Result<Option<DataType>> {
+    pub fn opt_scalar_type_arg(&self, name: &str, pos: usize) -> Result<Option<ScalarType>> {
         let Some(arg) = self.find_arg(name, pos) else {
             return Ok(None);
         };
@@ -496,8 +496,7 @@ impl<'a, 'g> LoweringCtx<'a, 'g> {
                 if *st == ScalarType::Unknown {
                     Ok(None)
                 } else {
-                    st.to_onnx_storage_dtype(&format!("{} argument '{name}'", self.node.target))
-                        .map(Some)
+                    Ok(Some(*st))
                 }
             }
             Argument::AsInt(raw) => {
@@ -510,13 +509,24 @@ impl<'a, 'g> LoweringCtx<'a, 'g> {
                         scalar_type: *raw as i32,
                     }
                 })?;
-                st.to_onnx_storage_dtype(&format!("{} argument '{name}'", self.node.target))
-                    .map(Some)
+                if st == ScalarType::Unknown {
+                    Ok(None)
+                } else {
+                    Ok(Some(st))
+                }
             }
             other => Err(self.err(format!(
                 "expected ScalarType for argument '{name}', got {other:?}"
             ))),
         }
+    }
+
+    pub fn opt_dtype_arg(&self, name: &str, pos: usize) -> Result<Option<DataType>> {
+        let Some(st) = self.opt_scalar_type_arg(name, pos)? else {
+            return Ok(None);
+        };
+        st.to_onnx_storage_dtype(&format!("{} argument '{name}'", self.node.target))
+            .map(Some)
     }
 
     /// Convert a [`ScalarOrTensor`] into a [`PromotionOperand`].

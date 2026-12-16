@@ -156,19 +156,23 @@ pub(crate) fn emit_aten_linalg(
     Ok(out_ids)
 }
 
-/// Emit an all-zero `Int32` status (`info`) tensor matching the leading batch shape of `a[..., M, N]`.
-fn emit_zero_info_for_batch(ctx: &mut LoweringCtx<'_, '_>, a: ValueId) -> Result<ValueId> {
-    let rank = ctx
+/// Emit an all-zero `Int32` status (`info`) tensor matching the leading batch shape of
+/// `primary_out[..., M, N]`, data-dependent on `primary_out` so DCE never eliminates the checked
+/// linalg op when only `info` is consumed (and `ConstantFolding` never folds it away).
+fn emit_zero_info_for_batch(
+    ctx: &mut LoweringCtx<'_, '_>,
+    primary_out: ValueId,
+) -> Result<ValueId> {
+    let axes = ctx.builder.const_i64_vec(&[-2, -1]);
+    let reduced = ctx
         .builder
-        .rank(a)
-        .ok_or_else(|| ctx.err("linalg op requires known input rank >= 2"))?;
-    if rank == 2 {
-        ctx.builder.const_int_scalar(0, DataType::Int32)
-    } else {
-        let batch_sh = ctx.builder.shape(a, Some(0), Some((rank - 2) as i64));
-        ctx.builder
-            .constant_of_shape_int(batch_sh, 0, DataType::Int32)
-    }
+        .reduce("ReduceSum", primary_out, Some(axes), false, false);
+    let is_nan = ctx
+        .builder
+        .emit1("IsNaN", vec![Some(reduced)], DataType::Bool, Vec::new());
+    let as_i32 = ctx.builder.cast(is_nan, DataType::Int32);
+    let zero_i32 = ctx.builder.const_int_scalar(0, DataType::Int32)?;
+    Ok(ctx.builder.mul(as_i32, zero_i32))
 }
 
 /// Emit a rank-1 empty tensor `shape=[0]` of `dt` (PyTorch's canonical disabled-factor shape).
@@ -336,11 +340,12 @@ fn lower_inv_ex(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     // error at runtime; if `info` is also live, a succeeding checked call always has `info == 0`.
     if check_errors {
         let outs = emit_aten_linalg(ctx, "linalg_inv", vec![Some(a)], &[Some(dt)], vec![])?;
+        let inv = outs[0].unwrap();
         if info_live {
-            let zero_info = emit_zero_info_for_batch(ctx, a)?;
-            return Ok(vec![outs[0].unwrap(), zero_info]);
+            let zero_info = emit_zero_info_for_batch(ctx, inv)?;
+            return Ok(vec![inv, zero_info]);
         }
-        return Ok(vec![outs[0].unwrap()]);
+        return Ok(vec![inv]);
     }
 
     // `check_errors=false`: bind `info` through `linalg_lu_factor_ex` + `linalg_lu_solve(LU, piv, I)`
@@ -388,11 +393,12 @@ fn lower_cholesky(ctx: &mut LoweringCtx<'_, '_>, is_ex: bool) -> Result<Vec<Valu
             &[Some(dt), None],
             vec![("upper", Attribute::Int(i64::from(upper)))],
         )?;
+        let l = outs[0].unwrap();
         if info_live {
-            let zero_info = emit_zero_info_for_batch(ctx, a)?;
-            return Ok(vec![outs[0].unwrap(), zero_info]);
+            let zero_info = emit_zero_info_for_batch(ctx, l)?;
+            return Ok(vec![l, zero_info]);
         }
-        return Ok(vec![outs[0].unwrap()]);
+        return Ok(vec![l]);
     }
 
     let outs = emit_aten_linalg(
@@ -524,11 +530,13 @@ fn lower_lu_factor_ex(ctx: &mut LoweringCtx<'_, '_>, is_ex: bool) -> Result<Vec<
             &[Some(dt), Some(DataType::Int32), None],
             vec![("pivot", Attribute::Int(i64::from(pivot)))],
         )?;
+        let lu = outs[0].unwrap();
+        let piv = outs[1].unwrap();
         if info_live {
-            let zero_info = emit_zero_info_for_batch(ctx, a)?;
-            return Ok(vec![outs[0].unwrap(), outs[1].unwrap(), zero_info]);
+            let zero_info = emit_zero_info_for_batch(ctx, lu)?;
+            return Ok(vec![lu, piv, zero_info]);
         }
-        return Ok(vec![outs[0].unwrap(), outs[1].unwrap()]);
+        return Ok(vec![lu, piv]);
     }
 
     let outs = emit_aten_linalg(
@@ -836,7 +844,7 @@ fn lower_solve(ctx: &mut LoweringCtx<'_, '_>, is_ex: bool) -> Result<Vec<ValueId
     if is_ex {
         if check_errors {
             if info_live {
-                let zero_info = emit_zero_info_for_batch(ctx, a)?;
+                let zero_info = emit_zero_info_for_batch(ctx, lu_outs[0].unwrap())?;
                 return Ok(vec![x, zero_info]);
             }
             return Ok(vec![x]);
@@ -1400,9 +1408,14 @@ fn lower_cond(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
                 .unwrap();
             let zero = ctx.builder.const_scalar(0.0, dt)?;
             let one = ctx.builder.const_scalar(1.0, dt)?;
+            let nan_v = ctx.builder.const_scalar(f64::NAN, dt)?;
+            let s_max = ctx
+                .builder
+                .reduce("ReduceMax", s, Some(ax_last), false, false);
             let s_min = ctx
                 .builder
                 .reduce("ReduceMin", s, Some(ax_last), false, false);
+            let is_zero_mat = ctx.builder.equal(s_max, zero);
             let is_sing = ctx.builder.equal(s_min, zero);
             let s_is_0 = ctx.builder.equal(s, zero);
             let safe_s = ctx.builder.where_op(s_is_0, one, s);
@@ -1414,7 +1427,8 @@ fn lower_cond(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
                 .builder
                 .reduce("ReduceSum", inv_s, Some(ax_last), false, false);
             let prod = ctx.builder.mul(sum_s, sum_inv_s);
-            return Ok(vec![ctx.builder.where_op(is_sing, pos_inf, prod)]);
+            let sing_or_prod = ctx.builder.where_op(is_sing, pos_inf, prod);
+            return Ok(vec![ctx.builder.where_op(is_zero_mat, nan_v, sing_or_prod)]);
         }
         return Err(ctx.err(format!(
             "aten.linalg_cond unsupported string p={p_str:?}; expected \"fro\" or \"nuc\""

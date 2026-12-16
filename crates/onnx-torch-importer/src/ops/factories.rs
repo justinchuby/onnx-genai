@@ -177,7 +177,10 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<ValueId> {
         "aten.full.default" => {
             let shape_elems = ctx.symints_arg("size", 0)?;
             let fill = ctx.scalar_or_tensor_arg("fill_value", 1)?;
-            let explicit_dtype = ctx.opt_dtype_arg("dtype", 2)?;
+            let explicit_st = ctx.opt_scalar_type_arg("dtype", 2)?;
+            let explicit_dtype = explicit_st
+                .map(|st| st.to_onnx_storage_dtype("aten.full.default argument 'dtype'"))
+                .transpose()?;
             let shape = ctx.builder.build_shape_tensor(&shape_elems);
             match fill {
                 ScalarOrTensor::Bool(b) => {
@@ -194,12 +197,25 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<ValueId> {
                     ctx.builder.constant_of_shape(shape, f, dt)
                 }
                 ScalarOrTensor::Complex(re, im) => {
+                    let output_is_complex = explicit_st.map(|st| st.is_complex()).unwrap_or(true);
                     let dt = explicit_dtype
                         .or_else(|| crate::ops::complex::inferred_output_component_dtype(ctx))
                         .unwrap_or(DataType::Float32);
-                    let r = ctx.builder.constant_of_shape(shape, re, dt)?;
-                    let i = ctx.builder.constant_of_shape(shape, im, dt)?;
-                    Ok(crate::ops::complex::pack_parts(ctx.builder, r, i))
+                    if output_is_complex {
+                        let r = ctx.builder.constant_of_shape(shape, re, dt)?;
+                        let i = ctx.builder.constant_of_shape(shape, im, dt)?;
+                        Ok(crate::ops::complex::pack_parts(ctx.builder, r, i))
+                    } else if dt.is_int() {
+                        ctx.builder.constant_of_shape_int(shape, re as i64, dt)
+                    } else if dt == DataType::Bool {
+                        ctx.builder.constant_of_shape(
+                            shape,
+                            if re != 0.0 || im != 0.0 { 1.0 } else { 0.0 },
+                            DataType::Bool,
+                        )
+                    } else {
+                        ctx.builder.constant_of_shape(shape, re, dt)
+                    }
                 }
                 ScalarOrTensor::Tensor(v) => {
                     let dt = explicit_dtype.unwrap_or_else(|| ctx.builder.dtype(v));
