@@ -8,7 +8,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-17
-updated: 2026-12-15
+updated: 2026-12-16
 ---
 
 # onnx-genai Wiki
@@ -36,6 +36,7 @@ updated: 2026-12-15
 - **从这里开始:** [[start/Repository Map]]
 - **架构:** [[architecture/Crate Architecture]]
 - **图 IR 与模式重写器:** [[architecture/Graph IR and Pattern Rewriter]]
+- **量化与打包格式:** [[architecture/Quantization and Packed Formats]]
 - **运行时流程:** [[architecture/Inference Request Lifecycle]]
 - **多组件工作流编排与零拷贝循环:** [[architecture/Workflow Orchestration and Zero-Copy Loops]]
 - **单轮事务生命周期:** [[architecture/Turn Transaction Lifecycle]]

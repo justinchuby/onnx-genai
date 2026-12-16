@@ -3595,6 +3595,28 @@ impl CudaRuntime {
     /// # Safety
     /// `src` is a live device allocation of at least `dst.len()` bytes.
     pub unsafe fn dtoh(&self, dst: &mut [u8], src: CUdeviceptr) -> Result<()> {
+        // SAFETY: `MaybeUninit<u8>` is `repr(transparent)` over `u8`, and
+        // `dtoh_uninit` writes every byte of `dst` before returning `Ok(())`.
+        let len = dst.len();
+        let uninit = unsafe {
+            std::slice::from_raw_parts_mut(
+                dst.as_mut_ptr().cast::<std::mem::MaybeUninit<u8>>(),
+                len,
+            )
+        };
+        unsafe { self.dtoh_uninit(uninit, src) }
+    }
+
+    /// Copy `dst.len()` bytes device → potentially uninitialized host memory
+    /// without an extra host zero-fill pass.
+    ///
+    /// # Safety
+    /// `src` must be a live device allocation of at least `dst.len()` bytes.
+    pub unsafe fn dtoh_uninit(
+        &self,
+        dst: &mut [std::mem::MaybeUninit<u8>],
+        src: CUdeviceptr,
+    ) -> Result<()> {
         self.bind()?;
         // A stream drain plus a synchronous copy on the null stream; see
         // `alloc_raw`.
@@ -3603,7 +3625,8 @@ impl CudaRuntime {
         // before issuing the synchronous driver copy so the host never observes
         // bytes that were still being produced on that stream.
         self.force_synchronize()?;
-        // SAFETY: bound context; `src` covers `dst.len()` bytes per the contract.
+        // SAFETY: bound context; `src` covers `dst.len()` bytes per the contract,
+        // and `memcpy_dtoh_sync` is generic over `T` and writes all `dst` bytes.
         unsafe { cudarc::driver::result::memcpy_dtoh_sync(dst, src) }
             .map_err(|e| driver_err("cuMemcpyDtoH", e))?;
         self.device_to_host_copies.fetch_add(1, Ordering::Relaxed);

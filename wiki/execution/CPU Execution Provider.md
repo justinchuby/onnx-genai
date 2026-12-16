@@ -10,7 +10,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-17
-updated: 2026-12-15
+updated: 2026-12-16
 ---
 
 # CPU Execution Provider
@@ -93,6 +93,32 @@ CPU 性能可能会使用:
 > 如果它的存活超过一次 kernel 调用,并且随权重或线程数增长,那么它必须在分配
 > 之前声明、按实际占用记账,并在被拒绝时有正确的回退。
 
+## 未初始化输出与直写健全性契约
+
+`HostAllocator` 与 ORT 分配的输出缓冲区默认**未初始化**。CPU EP 所有直接写入
+输出张量的快速路径（elementwise、activations、normalization、RoPE、softmax、
+reduction、pooling、GEMM、MatMul、MatMulNBits、QLinearMatMul、Attention、
+LinearAttention、CausalConv 与 PackedGroupedMatMul）共同遵守核心不变量——
+**绝不在未初始化内存上构造 `&mut [T]`**，具体按路径采用三种机制实现：
+
+1. **类型化未初始化直写**：elementwise、activations、normalization、RoPE、softmax、
+   reduction、GEMM、QLinearMatMul、CausalConv、LinearAttention 等路径直接写入
+   `&mut [MaybeUninit<T>]` 或通过原始指针 `copy_nonoverlapping` 写入；
+2. **延迟初始化提交槽（`OutputSlot`）**：`MatMul`、`FusedMatMulBias`、`FusedGemm`
+   与 `MatMulNBits` 通过 `matmul::operation::OutputSlot` 将 `DirectUninit` 零初始化
+   延迟到全部可失败校验（操作数校验、Host 内存准入、`g_idx` 边界检查）成功之后，
+   保证出错时不污染调用方输出；`PackedGroupedMatMul` 同样在路由校验全部完成后才通过
+   原始指针零初始化直写目标；
+3. **前置校验、保守别名与多输出隔离**：进入直写前先完成 `validate()`、非空/对齐与
+   溢出安全字节区间检查；对可能带负步幅或填充步幅的输入，使用保守包围区间检查
+   `view_may_overlap_output` 决定是否退回 staging，对多输出算子（如 `CausalConvWithState`
+   的 `output` 与 `present_state`）额外检查输出间不重叠。
+
+这些直写路径配套有针对性 Miri 回归测试，在本地均通过 Stacked Borrows 与 Tree Borrows
+检查（CI 工作流 `miri.yml` 运行 workspace Miri 套件并在 `task_runtime` 嵌套测试上
+显式启用 `-Zmiri-tree-borrows`）；跨平台 SIMD/内联汇编与平台加速库（Accelerate/BNNS）
+通过 `not(miri)` 门控，使同一套内存契约可在 Miri 中直接验证。
+
 ## 正确性与性能门槛
 
 一次优化应当保持:
@@ -118,5 +144,6 @@ ORT CPU EP 或另一个强基线。
 ## 相关笔记
 
 - [[execution/Execution Provider Contract]]
+- [[architecture/Quantization and Packed Formats]]
 - [[performance/Performance Engineering Playbook]]
 - [[memory/Memory Management for Beginners]]

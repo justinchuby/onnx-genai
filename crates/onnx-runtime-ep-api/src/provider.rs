@@ -2892,6 +2892,51 @@ pub trait ExecutionProvider: Send + Sync {
         Ok(())
     }
 
+    /// Synchronously download a buffer owned by this EP into a potentially
+    /// uninitialized host buffer.
+    ///
+    /// Host-accessible buffers copy directly without an extra zero-fill pass;
+    /// device providers that overwrite every byte of `dst` should override this
+    /// to avoid the fallback zero-initialization before [`Self::copy_to_host`].
+    fn copy_to_host_uninit(
+        &self,
+        src: &DeviceBuffer,
+        dst: &mut [std::mem::MaybeUninit<u8>],
+    ) -> Result<()> {
+        if dst.len() > src.len() {
+            return Err(EpError::KernelFailed(format!(
+                "{}: host download of {} bytes exceeds source {} bytes",
+                self.name(),
+                dst.len(),
+                src.len()
+            )));
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        if src.device().is_host_accessible() {
+            // SAFETY: host accessibility is checked above, `dst` is uniquely
+            // borrowed, and `src` contains at least `dst.len()` readable bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.as_ptr().cast::<u8>(),
+                    dst.as_mut_ptr().cast::<u8>(),
+                    dst.len(),
+                );
+            }
+            return Ok(());
+        }
+        let len = dst.len();
+        let ptr = dst.as_mut_ptr().cast::<u8>();
+        // SAFETY: `dst` holds `len` writable bytes; zero-initializing before
+        // delegating to `copy_to_host` preserves Rust's `&mut [u8]` invariant.
+        let init = unsafe {
+            std::ptr::write_bytes(ptr, 0, len);
+            std::slice::from_raw_parts_mut(ptr, len)
+        };
+        self.copy_to_host(src, init)
+    }
+
     /// Existing pressure registry for the authority funding workspace backing.
     ///
     /// Executors may publish both completed workspace lifetime peaks to a
