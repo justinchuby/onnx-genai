@@ -146,6 +146,19 @@ pub fn dequantize_gguf_rows(
     Ok(())
 }
 #[inline]
+fn f16_le_to_f32(bytes: [u8; 2]) -> f32 {
+    let val = half::f16::from_le_bytes(bytes);
+    #[cfg(miri)]
+    {
+        val.to_f32_const()
+    }
+    #[cfg(not(miri))]
+    {
+        val.to_f32()
+    }
+}
+
+#[inline]
 fn decode_validated(format: Format, b: &[u8], values: &mut [f32]) {
     if format == Format::Q8_0 {
         crate::dequantize_q8_0_block(
@@ -165,7 +178,7 @@ fn decode_validated(format: Format, b: &[u8], values: &mut [f32]) {
     let affine = matches!(format, Format::Q4_1 | Format::Q5_1);
     let five = matches!(format, Format::Q5_0 | Format::Q5_1);
     let h = if affine { 4 } else { 2 };
-    let d = half::f16::from_le_bytes([b[0], b[1]]).to_f32();
+    let d = f16_le_to_f32([b[0], b[1]]);
     for (j, value) in values.iter_mut().enumerate() {
         // Preserve the original CPU plane order, high-bit placement and
         // multiplication/addition order rather than re-quantizing inputs.
@@ -177,7 +190,7 @@ fn decode_validated(format: Format, b: &[u8], values: &mut [f32]) {
                 0
             };
         *value = if affine {
-            d * q as f32 + half::f16::from_le_bytes([b[2], b[3]]).to_f32()
+            d * q as f32 + f16_le_to_f32([b[2], b[3]])
         } else {
             d * (q - if five { 16 } else { 8 }) as f32
         };

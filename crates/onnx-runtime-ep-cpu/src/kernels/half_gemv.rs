@@ -286,6 +286,23 @@ pub(crate) fn gemv_half_nk(
     k: usize,
     n: usize,
 ) {
+    // SAFETY: `MaybeUninit<f32>` is `repr(transparent)` over `f32`, and
+    // `gemv_half_nk_uninit` writes every element of `out`.
+    let len = out.len();
+    let out_uninit = unsafe {
+        std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<std::mem::MaybeUninit<f32>>(), len)
+    };
+    gemv_half_nk_uninit(format, a, b, out_uninit, k, n);
+}
+
+pub(crate) fn gemv_half_nk_uninit(
+    format: HalfFormat,
+    a: &[f32],
+    b: &[u16],
+    out: &mut [std::mem::MaybeUninit<f32>],
+    k: usize,
+    n: usize,
+) {
     #[cfg(test)]
     NK_GEMV_CALLS.with(|calls| calls.set(calls.get() + 1));
     debug_assert_eq!(a.len(), k);
@@ -303,13 +320,15 @@ pub(crate) fn gemv_half_nk(
         return;
     }
     if k == 0 {
-        out.fill(0.0);
+        for slot in out.iter_mut() {
+            slot.write(0.0);
+        }
         return;
     }
 
-    let simd = simd_available(format);
-    let rows = |j0: usize, acc: &mut [f32]| {
-        #[cfg(target_arch = "aarch64")]
+    let simd = !cfg!(miri) && simd_available(format);
+    let rows = |j0: usize, acc: &mut [std::mem::MaybeUninit<f32>]| {
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
         if simd {
             let mut offset = 0;
             while offset + 2 <= acc.len() {
@@ -321,22 +340,22 @@ pub(crate) fn gemv_half_nk(
                     HalfFormat::F16 => unsafe { dot_2rows_simd_f16(a, r0, r1, k) },
                     HalfFormat::Bf16 => unsafe { dot_2rows_simd_bf16(a, r0, r1, k) },
                 };
-                acc[offset] = v0;
-                acc[offset + 1] = v1;
+                acc[offset].write(v0);
+                acc[offset + 1].write(v1);
                 offset += 2;
             }
             if offset < acc.len() {
                 let row = &b[(j0 + offset) * k..(j0 + offset + 1) * k];
-                acc[offset] = match format {
+                acc[offset].write(match format {
                     HalfFormat::F16 => unsafe { dot_row_simd_f16(a, row, k) },
                     HalfFormat::Bf16 => unsafe { dot_row_simd_bf16(a, row, k) },
-                };
+                });
             }
             return;
         }
         for (offset, slot) in acc.iter_mut().enumerate() {
             let row = &b[(j0 + offset) * k..(j0 + offset) * k + k];
-            *slot = if simd {
+            let val = if simd {
                 // SAFETY: `simd_available(format)` confirmed this format's
                 // feature set -- f16c + avx2 + fma for `f16`, avx2 + fma for
                 // `bf16`, which is why the two arms cannot share one call --
@@ -348,32 +367,44 @@ pub(crate) fn gemv_half_nk(
             } else {
                 dot_row_scalar(format, a, row, k)
             };
+            slot.write(val);
         }
     };
 
-    if weights < PARALLEL_MIN_WORK || rayon::current_num_threads() <= 1 {
+    #[cfg(miri)]
+    {
         for (tile, acc) in out.chunks_mut(ROW_STRIPE).enumerate() {
             rows(tile * ROW_STRIPE, acc);
         }
         return;
     }
 
-    if let Some(spmd) = crate::decode_spmd::pools() {
-        spmd.dispatch_output_rows_indexed(out, 4, &|_worker, j0, acc| {
-            rows(j0, acc);
-        });
-        return;
-    }
+    #[cfg(not(miri))]
+    {
+        if weights < PARALLEL_MIN_WORK || rayon::current_num_threads() <= 1 {
+            for (tile, acc) in out.chunks_mut(ROW_STRIPE).enumerate() {
+                rows(tile * ROW_STRIPE, acc);
+            }
+            return;
+        }
 
-    use rayon::prelude::*;
-    let stripe = n
-        .div_ceil(rayon::current_num_threads().max(1) * 4)
-        .clamp(ROW_STRIPE, 128);
-    out.par_chunks_mut(stripe)
-        .enumerate()
-        .for_each(|(tile, acc)| {
-            rows(tile * stripe, acc);
-        });
+        if let Some(spmd) = crate::decode_spmd::pools() {
+            spmd.dispatch_output_rows_indexed(out, 4, &|_worker, j0, acc| {
+                rows(j0, acc);
+            });
+            return;
+        }
+
+        use rayon::prelude::*;
+        let stripe = n
+            .div_ceil(rayon::current_num_threads().max(1) * 4)
+            .clamp(ROW_STRIPE, 128);
+        out.par_chunks_mut(stripe)
+            .enumerate()
+            .for_each(|(tile, acc)| {
+                rows(tile * stripe, acc);
+            });
+    }
 }
 
 /// Reference for one `[N, K]` row, in the exact order [`gemv_half_nk`] documents.
@@ -776,7 +807,7 @@ stripe_neon_fn!(
 #[cfg(target_arch = "aarch64")]
 stripe_neon_fn!(stripe_simd_bf16, "neon", HalfFormat::Bf16, widen8_bf16_neon);
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 macro_rules! dot_2rows_neon_fn {
     ($name:ident, $features:literal, $format:expr, $widen8:expr) => {
         #[target_feature(enable = $features)]
@@ -855,14 +886,14 @@ dot_row_neon_fn!(
     HalfFormat::Bf16,
     widen8_bf16_neon
 );
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 dot_2rows_neon_fn!(
     dot_2rows_simd_f16,
     "neon,fp16",
     HalfFormat::F16,
     widen8_f16_neon
 );
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 dot_2rows_neon_fn!(
     dot_2rows_simd_bf16,
     "neon",

@@ -273,11 +273,12 @@ impl StoragePlan {
 
 /// Tiled SDPA over borrowed, segmented storage. K/V conversion is bounded by
 /// the tile width and reused across the query rows sharing that KV head.
-pub(crate) fn sdpa_storage(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sdpa_storage_uninit(
     t: &StorageTensors<'_>,
     cfg: &SdpaConfig,
     bias: &dyn AttnBias,
-    y: &mut [f32],
+    y: &mut [std::mem::MaybeUninit<f32>],
     mut capture: Option<QkCapture<'_>>,
     bounds: &[(usize, usize)],
     workspace: Option<WorkspaceView>,
@@ -289,7 +290,36 @@ pub(crate) fn sdpa_storage(
         t.v.shape(),
         capture.is_some(),
     )?;
-    execute_plan(&plan, t, cfg, bias, y, capture.as_mut(), bounds, workspace)
+    let output_len = extent("output", plan.partitions.rows, t.v.shape()[3])?;
+    if y.len() != output_len {
+        return Err(EpError::KernelFailed(format!(
+            "StorageAttention: output has {} values, expected {output_len}; bind the prepared query/value geometry",
+            y.len()
+        )));
+    }
+    // Validate the workspace binding before touching a single byte of `y`, so
+    // missing/short/misaligned workspaces never mutate caller outputs.
+    plan.workspace.validate_binding(workspace)?;
+    // SAFETY: `y` is validated to hold `output_len` writable `f32` slots;
+    // zero-initializing before forming `&mut [f32]` stays sound on
+    // uninitialized `HostAllocator` outputs.
+    let y_init = unsafe {
+        let ptr = y.as_mut_ptr().cast::<f32>();
+        if output_len != 0 {
+            std::ptr::write_bytes(ptr, 0, output_len);
+        }
+        std::slice::from_raw_parts_mut(ptr, output_len)
+    };
+    execute_plan(
+        &plan,
+        t,
+        cfg,
+        bias,
+        y_init,
+        capture.as_mut(),
+        bounds,
+        workspace,
+    )
 }
 
 #[cfg(target_arch = "x86_64")]

@@ -1449,12 +1449,26 @@ impl MatMulNBitsKernel {
             return Ok(());
         }
         let direct_result = prepared.direct_output;
-        let result: &mut [f32] = if direct_result {
+        let mut result_slot = if direct_result {
+            let ptr = outputs[0].data_ptr_mut::<std::mem::MaybeUninit<f32>>();
+            if ptr.is_null() || !ptr.is_aligned() {
+                return Err(error(format!(
+                    "direct Host f32 output pointer must be non-null and {}-byte aligned",
+                    std::mem::align_of::<f32>()
+                )));
+            }
             // SAFETY: preparation proves aligned contiguous Host f32 output,
             // addressable geometry and disjointness from all live input spans.
-            unsafe { std::slice::from_raw_parts_mut(outputs[0].data_ptr_mut::<f32>(), result_len) }
+            // Defer zero-initialization via `OutputSlot::DirectUninit` so any
+            // fallible validation (e.g. `g_idx` checks or weight admission)
+            // leaves caller outputs untouched.
+            crate::kernels::matmul::operation::OutputSlot::DirectUninit(unsafe {
+                std::slice::from_raw_parts_mut(ptr, result_len)
+            })
         } else {
-            output_lane.initialized_prefix(prepared.output_elements)?
+            crate::kernels::matmul::operation::OutputSlot::Initialized(
+                output_lane.initialized_prefix(prepared.output_elements)?,
+            )
         };
         if self.round_affine_weights {
             // A standalone DequantizeLinear rounds each weight before MatMul;
@@ -1464,8 +1478,9 @@ impl MatMulNBitsKernel {
                 &mut decoded_lane,
                 &mut dense_inputs,
                 activations,
-                result,
+                &mut result_slot,
             )?;
+            let result = result_slot.initialized();
             if let Some(bias) = bias {
                 for row in result.chunks_exact_mut(self.n) {
                     for (value, bias) in row.iter_mut().zip(bias) {
@@ -1510,6 +1525,7 @@ impl MatMulNBitsKernel {
             // decode pool measured 2.4x slower purely from the narrower pool.
             #[cfg(target_arch = "x86_64")]
             if let Some(plan) = prepared.quant.as_ref() {
+                let result = result_slot.initialized();
                 plan.run(activations, bias, result, &mut decoded_lane)?;
                 #[cfg(test)]
                 INT4_PREFILL_GEBP_TEST_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -1519,6 +1535,7 @@ impl MatMulNBitsKernel {
                     write_compute_f32(&mut outputs[0], result)
                 };
             }
+            let result = result_slot.initialized();
             // `m == 1` is what makes the deferral provable rather than hopeful.
             // Every kernel reachable from this closure at `m == 1`
             // (`borrowed_affine_int4_matmul_nblock`, `borrowed_affine_int4_matmul`)
@@ -1595,6 +1612,7 @@ impl MatMulNBitsKernel {
             let operand =
                 self.resolve_nbits_operand(&inputs[1], &inputs[2], zero_points, can_prepack)?;
             let packed_weight = operand.view();
+            let result = result_slot.initialized();
             if m == 1 {
                 with_decode_pool_lazy(|| {
                     packed_nbits_gemv(
@@ -1634,6 +1652,7 @@ impl MatMulNBitsKernel {
                     zero_points,
                 )?;
                 let packed_weight = &*prepared_weight;
+                let result = result_slot.initialized();
                 with_decode_pool(|| {
                     kai_sdot_matmul_m1(
                         activations,
@@ -1654,6 +1673,7 @@ impl MatMulNBitsKernel {
                     zero_points,
                 )?;
                 let packed_weight = &*prepared_weight;
+                let result = result_slot.initialized();
                 with_decode_pool(|| {
                     n16_sdot_matmul_m1(
                         activations,
@@ -1674,6 +1694,7 @@ impl MatMulNBitsKernel {
                     None,
                 )?;
                 let packed_weight = &*prepared_weight;
+                let result = result_slot.initialized();
                 with_decode_pool(|| {
                     int4_matmul_m1(
                         activations,
@@ -1701,6 +1722,7 @@ impl MatMulNBitsKernel {
             let operand =
                 self.resolve_nbits_operand(&inputs[1], &inputs[2], zero_points, can_prepack)?;
             let packed_weight = operand.view();
+            let result = result_slot.initialized();
             record_int4_route(Int4Route::PackedNibble);
             with_decode_pool(|| {
                 int4_nibble_matmul(
@@ -1723,6 +1745,7 @@ impl MatMulNBitsKernel {
                 zero_points,
             )?;
             let int8_weight = &*prepared_weight;
+            let result = result_slot.initialized();
             if m == 1 {
                 with_decode_pool(|| {
                     int8_matmul(
@@ -1810,6 +1833,7 @@ impl MatMulNBitsKernel {
                     zero_points,
                 )?;
                 let packed_weight = &*prepared_weight;
+                let result = result_slot.initialized();
                 with_decode_pool(|| {
                     kai_sdot_matmul_m1(
                         activations,
@@ -1833,6 +1857,7 @@ impl MatMulNBitsKernel {
                     zero_points,
                 )?;
                 let packed_weight = &*prepared_weight;
+                let result = result_slot.initialized();
                 with_decode_pool(|| {
                     n16_sdot_u8_i16_matmul_m1(
                         activations,
@@ -1853,6 +1878,7 @@ impl MatMulNBitsKernel {
                     zero_points,
                 )?;
                 let weight_u8 = &*prepared_weight;
+                let result = result_slot.initialized();
                 let int16_activation = reduced_precision_activation_allowed(self.accuracy_level);
                 with_decode_pool(|| {
                     if int16_activation {
@@ -1888,15 +1914,18 @@ impl MatMulNBitsKernel {
             }
         } else if m == 1 {
             match self.load_dense_weight(&mut dense_inputs, can_prepack, WeightLayout::Nk)? {
-                Some(weight) => with_decode_pool_lazy(|| {
-                    gemv_nk(activations, weight.as_slice(), result, self.k, self.n);
-                })?,
+                Some(weight) => {
+                    let result = result_slot.initialized();
+                    with_decode_pool_lazy(|| {
+                        gemv_nk(activations, weight.as_slice(), result, self.k, self.n);
+                    })?
+                }
                 None => decoder_workspace::project(
                     prepared.decoder.as_ref(),
                     &mut decoded_lane,
                     &mut dense_inputs,
                     activations,
-                    result,
+                    &mut result_slot,
                 )?,
             }
         } else {
@@ -1934,11 +1963,12 @@ impl MatMulNBitsKernel {
             let nt_keeps_weight_resident = self.can_retain_dense(can_prepack, &self.dense_key()?);
             #[cfg(target_arch = "x86_64")]
             let used_gebp_first = !nt_keeps_weight_resident
+                && prepared.quant.is_some()
                 && self.try_int8_prefill_gebp(
                     prepared.quant.as_ref(),
                     &mut decoded_lane,
                     activations,
-                    result,
+                    result_slot.initialized(),
                 )?;
             #[cfg(not(target_arch = "x86_64"))]
             let used_gebp_first = false;
@@ -1948,7 +1978,7 @@ impl MatMulNBitsKernel {
                     can_prepack,
                     activations,
                     m,
-                    result,
+                    &mut result_slot,
                 )?;
             if !used_gebp_first && !used_fast_nt {
                 // 8-bit prefill: fuse the dequant into the GEBP's B pack
@@ -1971,12 +2001,13 @@ impl MatMulNBitsKernel {
                 // therefore not gated on `accuracy_level` -- the route it
                 // replaces was full-f32 compute at every level, and so is this.
                 #[cfg(target_arch = "x86_64")]
-                let used_gebp = self.try_int8_prefill_gebp(
-                    prepared.quant.as_ref(),
-                    &mut decoded_lane,
-                    activations,
-                    result,
-                )?;
+                let used_gebp = prepared.quant.is_some()
+                    && self.try_int8_prefill_gebp(
+                        prepared.quant.as_ref(),
+                        &mut decoded_lane,
+                        activations,
+                        result_slot.initialized(),
+                    )?;
                 #[cfg(not(target_arch = "x86_64"))]
                 let used_gebp = false;
                 if !used_gebp {
@@ -1993,20 +2024,24 @@ impl MatMulNBitsKernel {
                         None
                     };
                     match dense_weight {
-                        Some((plan, weight)) => {
-                            plan.run(activations, weight.as_slice(), result, &mut decoded_lane)?
-                        }
+                        Some((plan, weight)) => plan.run(
+                            activations,
+                            weight.as_slice(),
+                            result_slot.initialized(),
+                            &mut decoded_lane,
+                        )?,
                         None => decoder_workspace::project(
                             prepared.decoder.as_ref(),
                             &mut decoded_lane,
                             &mut dense_inputs,
                             activations,
-                            result,
+                            &mut result_slot,
                         )?,
                     }
                 }
             }
         }
+        let result = result_slot.initialized();
         if let Some(bias) = bias {
             for row in result.chunks_exact_mut(self.n) {
                 for (value, bias) in row.iter_mut().zip(bias) {
@@ -2285,7 +2320,7 @@ impl MatMulNBitsKernel {
         can_prepack: bool,
         activations: &[f32],
         m: usize,
-        result: &mut [f32],
+        result: &mut crate::kernels::matmul::operation::OutputSlot<'_>,
     ) -> Result<bool> {
         #[cfg(all(test, any(target_os = "macos", target_os = "ios")))]
         use crate::backend::CpuBackend;
@@ -2316,7 +2351,14 @@ impl MatMulNBitsKernel {
         // backend may reduce f32 products differently from NN. Timed on
         // the same `gemv` phase the `Kn` route reports, so a profile taken
         // across the two routes compares like with like.
-        gemm.run(activations, weight_nk, result, m, self.k, self.n)?;
+        gemm.run(
+            activations,
+            weight_nk,
+            result.initialized(),
+            m,
+            self.k,
+            self.n,
+        )?;
         #[cfg(all(test, any(target_os = "macos", target_os = "ios")))]
         if backend == CpuBackend::Accelerate {
             tests::record_apple_nt_success();
@@ -6367,7 +6409,7 @@ fn borrowed_int4_output_element(
         let scale = scales.get(scale_base + block);
         let zero_point = int4_zero_point(zp_row, block) as f32;
         let mut dot;
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
         if valid == 32 && block_size == 32 {
             // SAFETY: AArch64 guarantees NEON, and both slices contain one full block.
             dot = unsafe {
@@ -12722,6 +12764,77 @@ mod tests {
             bytes_enabled, bytes_disabled,
             "declining the resident cache changed decode output",
         );
+    }
+
+    #[test]
+    fn matmul_nbits_direct_output_accepts_uninitialized_buffer() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
+        use std::mem::MaybeUninit;
+
+        let _probe = lock_dispatch_probe();
+        let (k, n, block_size) = (32usize, 4usize, 32usize);
+        let weights: Vec<f32> = (0..n * k)
+            .map(|i| ((i * 7 % 19) as f32 - 9.0) * 0.125)
+            .collect();
+        let a_vals: Vec<f32> = (0..k).map(|i| (i as f32 - 15.0) * 0.0625).collect();
+        let (packed, scales, _, _) = quantize(&weights, n, k, block_size, false);
+        let blocks = k.div_ceil(block_size);
+
+        let a_shape = [1usize, k];
+        let a_strides = [k as i64, 1];
+        let b_shape = [n, blocks, block_size / 2];
+        let b_strides = [
+            (blocks * (block_size / 2)) as i64,
+            (block_size / 2) as i64,
+            1,
+        ];
+        let s_shape = [n, blocks];
+        let s_strides = [blocks as i64, 1];
+        let y_shape = [1usize, n];
+        let y_strides = [n as i64, 1];
+
+        let av = TensorView::new(
+            DevicePtr(a_vals.as_ptr().cast()),
+            DataType::Float32,
+            &a_shape,
+            &a_strides,
+            DeviceId::cpu(),
+        );
+        let bv = TensorView::new(
+            DevicePtr(packed.as_ptr().cast()),
+            DataType::Uint8,
+            &b_shape,
+            &b_strides,
+            DeviceId::cpu(),
+        );
+        let sv = TensorView::new(
+            DevicePtr(scales.as_ptr().cast()),
+            DataType::Float32,
+            &s_shape,
+            &s_strides,
+            DeviceId::cpu(),
+        );
+        let mut y_uninit = vec![MaybeUninit::<f32>::uninit(); n];
+        let y_mut = TensorMut::new(
+            DevicePtrMut(y_uninit.as_mut_ptr().cast()),
+            DataType::Float32,
+            &y_shape,
+            &y_strides,
+            DeviceId::cpu(),
+        );
+        let kernel = test_kernel(k, n, block_size);
+        kernel
+            .execute_prepared(&[av, bv, sv], &mut [y_mut])
+            .unwrap();
+        let got: Vec<f32> = y_uninit
+            .into_iter()
+            .map(|s| unsafe { s.assume_init() })
+            .collect();
+        let expected = int4_f64_reference(&a_vals, &packed, &scales, None, n, k, block_size);
+        for (&g, &w) in got.iter().zip(&expected) {
+            assert!((f64::from(g) - w).abs() <= 1e-4, "got {g}, want {w}");
+        }
     }
 
     #[test]

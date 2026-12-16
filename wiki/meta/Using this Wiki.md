@@ -181,7 +181,7 @@ updated: YYYY-MM-DD
 
 ## 权威来源
 
-- [来源](../../docs/path.md)
+- [来源](../../docs/memory/MEMORY_ARCHITECTURE.md)
 
 ## 相关笔记
 

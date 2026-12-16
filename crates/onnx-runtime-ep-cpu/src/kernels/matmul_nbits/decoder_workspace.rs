@@ -73,7 +73,7 @@ pub(super) fn project(
     scratch: &mut ProjectionScratch<'_>,
     sources: &mut super::DenseInputWorkspace<'_, '_>,
     input: &[f32],
-    output: &mut [f32],
+    output: &mut crate::kernels::matmul::operation::OutputSlot<'_>,
 ) -> Result<()> {
     let plan = plan.ok_or_else(|| error("row decoder has no live output plan; refine the complete nonempty projection before execution"))?;
     let weights = sources.rows()?;
@@ -114,11 +114,11 @@ pub(super) fn project(
     };
     if plan.n == 1 {
         execute(staging, &mut [])?;
-        output.copy_from_slice(staging);
+        output.initialized().copy_from_slice(staging);
     } else {
         // All shards join successfully before project transposes staging
         // into the actual destination. Errors never publish partial Y.
-        execute(output, staging)?;
+        execute(output.initialized(), staging)?;
     }
     Ok(())
 }

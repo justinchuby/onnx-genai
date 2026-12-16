@@ -1502,3 +1502,101 @@ fn integer_arithmetic_declines_float32_expert_programs() {
             .is_none()
     );
 }
+
+#[test]
+fn packed_grouped_matmul_accepts_uninit_output_and_guards_reversed_strided_input_alias() {
+    use std::mem::MaybeUninit;
+
+    let format = Format::Q4_0;
+    let k = kernel(format, [3, 2, 64]);
+    let f = fixture(format);
+    let x_vals = f[0].to_f32();
+    let bank_vals = f[1].bytes.clone();
+    let route_vals = [2i64, 0, 1, 2];
+
+    let x_shape = [2usize, 64];
+    let x_strides = [64i64, 1];
+    let b_shape = [bank_vals.len()];
+    let b_strides = [1i64];
+    let r_shape = [2usize, 2];
+    let r_strides = [2i64, 1];
+    let y_shape = [2usize, 2, 2];
+    let y_strides = [4i64, 2, 1];
+
+    let xv = TensorView::new(
+        DevicePtr(x_vals.as_ptr().cast()),
+        DataType::Float32,
+        &x_shape,
+        &x_strides,
+        DeviceId::cpu(),
+    );
+    let bv = TensorView::new(
+        DevicePtr(bank_vals.as_ptr().cast()),
+        DataType::Uint8,
+        &b_shape,
+        &b_strides,
+        DeviceId::cpu(),
+    );
+    let rv = TensorView::new(
+        DevicePtr(route_vals.as_ptr().cast()),
+        DataType::Int64,
+        &r_shape,
+        &r_strides,
+        DeviceId::cpu(),
+    );
+
+    let expected = reference(&k, &[xv, bv, rv]);
+
+    // 1. Direct contiguous write into genuinely uninitialized `MaybeUninit<f32>`.
+    let mut y_uninit = vec![MaybeUninit::<f32>::uninit(); 8];
+    let y_mut = TensorMut::new(
+        DevicePtrMut(y_uninit.as_mut_ptr().cast()),
+        DataType::Float32,
+        &y_shape,
+        &y_strides,
+        DeviceId::cpu(),
+    );
+    k.execute_prepared(&[xv, bv, rv], &mut [y_mut]).unwrap();
+    let got: Vec<f32> = y_uninit
+        .into_iter()
+        .map(|s| unsafe { s.assume_init() })
+        .collect();
+    assert_eq!(bits(got), bits(expected));
+
+    // 2. Reversed outer-stride `X` (`strides = [-64, 1]`, origin at row 1) whose
+    //    earlier row 0 overlaps `y[0]`: `view_may_overlap_output` must detect the
+    //    negative-stride overlap and stage instead of corrupting row 0 before reading it.
+    let mut shared = vec![0.0f32; 128];
+    shared[..64].copy_from_slice(&x_vals[64..128]); // logical row 1 (stored at [0..64])
+    shared[64..128].copy_from_slice(&x_vals[..64]); // logical row 0 (stored at [64..128])
+    let x_rev_strides = [-64i64, 1];
+    let x_rev_ref = TensorView::new(
+        DevicePtr(unsafe { shared.as_ptr().add(64) }.cast()),
+        DataType::Float32,
+        &x_shape,
+        &x_rev_strides,
+        DeviceId::cpu(),
+    );
+    let expected_rev = reference(&k, &[x_rev_ref, bv, rv]);
+
+    let shared_ptr = shared.as_mut_ptr();
+    let x_rev = TensorView::new(
+        DevicePtr(unsafe { shared_ptr.add(64) }.cast()),
+        DataType::Float32,
+        &x_shape,
+        &x_rev_strides,
+        DeviceId::cpu(),
+    );
+    // Place output `y` inside `[0..8]`, which overlaps logical row 1 (`[0..64]`)
+    // even though `x_rev.data_ptr()` starts at offset 64!
+    let y_alias = TensorMut::new(
+        DevicePtrMut(shared_ptr.cast()),
+        DataType::Float32,
+        &y_shape,
+        &y_strides,
+        DeviceId::cpu(),
+    );
+    k.execute_prepared(&[x_rev, bv, rv], &mut [y_alias])
+        .unwrap();
+    assert_eq!(bits(shared[..8].to_vec()), bits(expected_rev));
+}

@@ -1572,6 +1572,23 @@ impl ExecutionProvider for CudaExecutionProvider {
     }
 
     fn copy_to_host(&self, src: &DeviceBuffer, dst: &mut [u8]) -> Result<()> {
+        let len = dst.len();
+        // SAFETY: `MaybeUninit<u8>` is `repr(transparent)` over `u8`, and
+        // `copy_to_host_uninit` overwrites every byte of `dst` on success.
+        let uninit = unsafe {
+            std::slice::from_raw_parts_mut(
+                dst.as_mut_ptr().cast::<std::mem::MaybeUninit<u8>>(),
+                len,
+            )
+        };
+        self.copy_to_host_uninit(src, uninit)
+    }
+
+    fn copy_to_host_uninit(
+        &self,
+        src: &DeviceBuffer,
+        dst: &mut [std::mem::MaybeUninit<u8>],
+    ) -> Result<()> {
         assert_eq!(
             src.device(),
             self.device,
@@ -1588,8 +1605,9 @@ impl ExecutionProvider for CudaExecutionProvider {
             return Ok(());
         }
         // SAFETY: `src` is a live allocation on this CUDA device with enough
-        // readable bytes (checked above); `dtoh` synchronizes before returning.
-        unsafe { self.runtime.dtoh(dst, cuptr(src.as_ptr())) }
+        // readable bytes (checked above); `dtoh_uninit` synchronizes and writes
+        // every byte of `dst` directly without an extra host zero-fill pass.
+        unsafe { self.runtime.dtoh_uninit(dst, cuptr(src.as_ptr())) }
     }
 
     fn copy_device_to_device(

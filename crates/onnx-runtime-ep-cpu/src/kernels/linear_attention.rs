@@ -375,63 +375,113 @@ impl Kernel for LinearAttentionKernel {
         // full-state copy on Qwen3.5. If it would alias an input (e.g. an
         // in-place present==past_state binding), fall back to an owned buffer so
         // the copy and the in-place updates stay sound.
-        let parallel_single_step = batch * state_heads > 1
+        let parallel_single_step = !cfg!(miri)
+            && batch * state_heads > 1
             && seq == 1
+            && state_per_head > 0
+            && d_v > 0
             && trajectory.is_none()
             && rayon::current_num_threads() > 1;
 
         let mut owned_state;
-        let (state, state_is_direct, deferred_init): (&mut [f32], bool, bool) =
-            if present_outputs.first_mut().is_some_and(|present| {
-                total_state != 0
-                    && output_direct_write_eligible(present, total_state, &input_ranges)
-            }) {
-                let present = present_outputs.first_mut().unwrap();
-                // SAFETY: the guard proved a host-accessible contiguous Float32
-                // buffer of exactly `total_state` elements that does not alias any
-                // input, so the copy below and the in-place updates cannot corrupt a
-                // live input.
+        let (state, state_is_direct, deferred_init): (
+            &mut [std::mem::MaybeUninit<f32>],
+            bool,
+            bool,
+        ) = if present_outputs.first_mut().is_some_and(|present| {
+            total_state != 0 && output_direct_write_eligible(present, total_state, &input_ranges)
+        }) {
+            let present = present_outputs.first_mut().unwrap();
+            // SAFETY: the guard proved a host-accessible aligned contiguous
+            // Float32 buffer of `total_state` elements disjoint from every
+            // input. Using `&mut [MaybeUninit<f32>]` stays sound on
+            // uninitialized `HostAllocator` outputs.
+            let state_ptr = present.data_ptr_mut::<f32>();
+            if parallel_single_step {
+                // Defer initial state copy/zeroing into each parallel head worker
+                // so it fuses with decay+retrieval without a single-threaded 63 MB memcpy.
                 let state = unsafe {
-                    std::slice::from_raw_parts_mut(present.data_ptr_mut::<f32>(), total_state)
+                    std::slice::from_raw_parts_mut(
+                        state_ptr.cast::<std::mem::MaybeUninit<f32>>(),
+                        total_state,
+                    )
                 };
-                if parallel_single_step {
-                    // Defer initial state copy/zeroing into each parallel head worker
-                    // so it fuses with decay+retrieval without a single-threaded 63 MB memcpy.
-                    (state, true, true)
-                } else {
-                    if let Some(initial) = state_init.as_deref() {
-                        state.copy_from_slice(initial);
-                    } else {
-                        state.fill(0.0);
-                    }
-                    (state, true, false)
-                }
+                (state, true, true)
             } else {
-                owned_state = state_init
-                    .as_deref()
-                    .map(<[f32]>::to_vec)
-                    .unwrap_or_else(|| vec![0.0f32; total_state]);
-                (&mut owned_state, false, false)
+                if let Some(initial) = state_init.as_deref() {
+                    // SAFETY: `initial` is disjoint from `state_ptr` and has `total_state` f32s.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(initial.as_ptr(), state_ptr, total_state);
+                    }
+                } else {
+                    // SAFETY: all-zero bytes represent valid `0.0f32`.
+                    unsafe {
+                        std::ptr::write_bytes(state_ptr, 0, total_state);
+                    }
+                }
+                let state = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        state_ptr.cast::<std::mem::MaybeUninit<f32>>(),
+                        total_state,
+                    )
+                };
+                (state, true, false)
+            }
+        } else {
+            owned_state = state_init
+                .as_deref()
+                .map(<[f32]>::to_vec)
+                .unwrap_or_else(|| vec![0.0f32; total_state]);
+            // SAFETY: `MaybeUninit<f32>` is `repr(transparent)` over `f32`.
+            let slice = unsafe {
+                std::slice::from_raw_parts_mut(
+                    owned_state
+                        .as_mut_ptr()
+                        .cast::<std::mem::MaybeUninit<f32>>(),
+                    total_state,
+                )
             };
+            (slice, false, false)
+        };
 
         // The primary output must additionally not alias the working state,
         // which `readout` reads while each output row is written.
         let direct_output = {
             let mut ranges = input_ranges;
-            ranges.push(slice_byte_range(state));
-            output_len != 0 && output_direct_write_eligible(&primary_output[0], output_len, &ranges)
+            let state_start = state.as_ptr() as usize;
+            if let Some(state_end) = total_state
+                .checked_mul(size_of::<f32>())
+                .and_then(|bytes| state_start.checked_add(bytes))
+            {
+                ranges.push(state_start..state_end);
+                output_len != 0
+                    && output_direct_write_eligible(&primary_output[0], output_len, &ranges)
+            } else {
+                false
+            }
         };
-        let mut owned_output;
-        let output: &mut [f32] = if direct_output {
-            // SAFETY: the guard proved a host-accessible contiguous Float32
-            // buffer of exactly `output_len` elements disjoint from every input
+        let mut owned_output: Vec<f32> = Vec::new();
+        let output: &mut [std::mem::MaybeUninit<f32>] = if direct_output {
+            // SAFETY: the guard proved a host-accessible aligned contiguous
+            // Float32 buffer of `output_len` elements disjoint from every input
             // and the working state.
             unsafe {
-                std::slice::from_raw_parts_mut(primary_output[0].data_ptr_mut::<f32>(), output_len)
+                std::slice::from_raw_parts_mut(
+                    primary_output[0].data_ptr_mut::<std::mem::MaybeUninit<f32>>(),
+                    output_len,
+                )
             }
         } else {
             owned_output = vec![0.0f32; output_len];
-            &mut owned_output
+            // SAFETY: `MaybeUninit<f32>` is `repr(transparent)` over `f32`.
+            unsafe {
+                std::slice::from_raw_parts_mut(
+                    owned_output
+                        .as_mut_ptr()
+                        .cast::<std::mem::MaybeUninit<f32>>(),
+                    output_len,
+                )
+            }
         };
 
         let params = HeadParams {
@@ -459,10 +509,10 @@ impl Kernel for LinearAttentionKernel {
             let init_ref = deferred_init.then_some(state_init.as_deref());
             if let Some(spmd) = crate::decode_spmd::pools() {
                 #[derive(Clone, Copy)]
-                struct MutPtr(*mut f32);
+                struct MutPtr(*mut std::mem::MaybeUninit<f32>);
                 impl MutPtr {
                     #[inline]
-                    fn ptr(self) -> *mut f32 {
+                    fn ptr(self) -> *mut std::mem::MaybeUninit<f32> {
                         self.0
                     }
                 }
@@ -549,24 +599,30 @@ impl Kernel for LinearAttentionKernel {
                         );
                     });
             }
-        } else if batch * state_heads > 1
+        } else if !cfg!(miri)
+            && batch * state_heads > 1
             && (crate::decode_spmd::pools().is_some() || rayon::current_num_threads() > 1)
             && batch * state_heads * seq * d_k * d_v >= 64 * 1024
         {
+            // SAFETY: when `!parallel_single_step`, `state` was fully initialized above.
+            let state_len = state.len();
+            let state_init_slice = unsafe {
+                std::slice::from_raw_parts_mut(state.as_mut_ptr().cast::<f32>(), state_len)
+            };
             use rayon::prelude::*;
             #[derive(Clone, Copy)]
-            struct MutPtr(*mut f32);
-            impl MutPtr {
+            struct MutPtr<T>(*mut T);
+            impl<T> MutPtr<T> {
                 #[inline]
-                fn ptr(self) -> *mut f32 {
+                fn ptr(self) -> *mut T {
                     self.0
                 }
             }
             // SAFETY: each (b, h_kv) task owns its disjoint state slice and
             // writes strictly disjoint head columns of `output` and `trajectory`.
-            unsafe impl Send for MutPtr {}
-            unsafe impl Sync for MutPtr {}
-            let state_ptr = MutPtr(state.as_mut_ptr());
+            unsafe impl<T> Send for MutPtr<T> {}
+            unsafe impl<T> Sync for MutPtr<T> {}
+            let state_ptr = MutPtr(state_init_slice.as_mut_ptr());
             let out_ptr = MutPtr(output.as_mut_ptr());
             let out_len = output.len();
             let traj_ptr = trajectory
@@ -622,13 +678,18 @@ impl Kernel for LinearAttentionKernel {
                 (0..total_heads).into_par_iter().for_each(run_head);
             }
         } else {
+            // SAFETY: when `!parallel_single_step`, `state` was fully initialized above.
+            let state_len = state.len();
+            let state_init_slice = unsafe {
+                std::slice::from_raw_parts_mut(state.as_mut_ptr().cast::<f32>(), state_len)
+            };
             let mut retrieved = vec![0.0f32; d_v];
             for b in 0..batch {
                 for h_kv in 0..state_heads {
                     let h_k = h_kv / kv_per_k_head;
                     let s_off = (b * state_heads + h_kv) * state_per_head;
                     process_head(
-                        &mut state[s_off..s_off + state_per_head],
+                        &mut state_init_slice[s_off..s_off + state_per_head],
                         &q,
                         &k,
                         &v,
@@ -647,10 +708,13 @@ impl Kernel for LinearAttentionKernel {
         }
 
         if !direct_output {
-            write_dense_f32_narrow("LinearAttention", &mut primary_output[0], output)?;
+            write_dense_f32_narrow("LinearAttention", &mut primary_output[0], &owned_output)?;
         }
         if !state_is_direct && let Some(present) = present_outputs.first_mut() {
-            write_dense_f32_narrow("LinearAttention", present, state)?;
+            // SAFETY: every element of `state` (`owned_state`) was initialized above.
+            let state_init =
+                unsafe { std::slice::from_raw_parts(state.as_ptr().cast::<f32>(), state.len()) };
+            write_dense_f32_narrow("LinearAttention", present, state_init)?;
         }
         if let Some(trajectory) = trajectory {
             write_dense_f32_narrow("LinearAttention", &mut present_outputs[1], &trajectory)?;
@@ -680,14 +744,14 @@ struct HeadParams {
 /// disjoint output slice, enabling safe parallel dispatch across all heads.
 #[allow(clippy::too_many_arguments)]
 fn process_head_single_step(
-    state: &mut [f32],
+    state: &mut [std::mem::MaybeUninit<f32>],
     deferred_init: Option<Option<&[f32]>>,
     q: &[f32],
     k: &[f32],
     v: &[f32],
     decay: Option<&[f32]>,
     beta: Option<&[f32]>,
-    head_out: &mut [f32],
+    head_out: &mut [std::mem::MaybeUninit<f32>],
     retrieved: &mut [f32],
     batch_idx: usize,
     h_kv: usize,
@@ -715,10 +779,16 @@ fn process_head_single_step(
         .filter(|_| p.decay_per_key_dim)
         .map(|d| &d[row * (p.state_heads * d_k) + h_kv * d_k..][..d_k]);
 
-    match deferred_init {
+    let state: &mut [f32] = match deferred_init {
         Some(None) => {
             // Initial state is all zeros: decay and retrieval both stay zero.
-            state.fill(0.0);
+            // SAFETY: all-zero bytes represent valid `0.0f32`.
+            let state_len = state.len();
+            unsafe {
+                let ptr = state.as_mut_ptr().cast::<f32>();
+                std::ptr::write_bytes(ptr, 0, state_len);
+                std::slice::from_raw_parts_mut(ptr, state_len)
+            }
         }
         Some(Some(init)) => {
             for i in 0..d_k {
@@ -737,26 +807,41 @@ fn process_head_single_step(
                         for ((s, &src), r) in s_row.iter_mut().zip(i_row).zip(retrieved.iter_mut())
                         {
                             let val = src * g;
-                            *s = val;
+                            s.write(val);
                             *r += val * ki;
                         }
                     } else {
                         for ((s, &src), r) in s_row.iter_mut().zip(i_row).zip(retrieved.iter_mut())
                         {
-                            *s = src;
+                            s.write(src);
                             *r += src * ki;
                         }
                     }
                 } else if p.needs_decay {
                     for (s, &src) in s_row.iter_mut().zip(i_row) {
-                        *s = src * g;
+                        s.write(src * g);
                     }
                 } else {
-                    s_row.copy_from_slice(i_row);
+                    // SAFETY: `i_row` has `d_v` elements disjoint from `s_row`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            i_row.as_ptr(),
+                            s_row.as_mut_ptr().cast::<f32>(),
+                            d_v,
+                        );
+                    }
                 }
             }
+            // SAFETY: all `d_k * d_v == state.len()` elements were initialized above.
+            let state_len = state.len();
+            unsafe { std::slice::from_raw_parts_mut(state.as_mut_ptr().cast::<f32>(), state_len) }
         }
         None => {
+            // SAFETY: caller pre-initialized `state` when `deferred_init` is `None`.
+            let state_len = state.len();
+            let state = unsafe {
+                std::slice::from_raw_parts_mut(state.as_mut_ptr().cast::<f32>(), state_len)
+            };
             for i in 0..d_k {
                 let s_row = &mut state[i * d_v..(i + 1) * d_v];
                 if p.needs_decay {
@@ -779,8 +864,9 @@ fn process_head_single_step(
                     axpy_slice(retrieved, s_row, kt[i]);
                 }
             }
+            state
         }
-    }
+    };
 
     let update_vec: &[f32] = if p.needs_delta {
         let bt = if p.beta_per_head {
@@ -801,8 +887,12 @@ fn process_head_single_step(
     if p.heads_per_group == 1 {
         let h_q = h_kv;
         let qt = &q[row * (p.q_num_heads * d_k) + h_q * d_k..][..d_k];
-        let ot = &mut head_out[..d_v];
-        ot.fill(0.0);
+        // SAFETY: zero-initialize `head_out[..d_v]` before accumulating into `&mut [f32]`.
+        let ot = unsafe {
+            let ptr = head_out.as_mut_ptr().cast::<f32>();
+            std::ptr::write_bytes(ptr, 0, d_v);
+            std::slice::from_raw_parts_mut(ptr, d_v)
+        };
         for i in 0..d_k {
             let ki = kt[i];
             let qi = qt[i];
@@ -827,19 +917,31 @@ fn process_head_single_step(
                 let h_q = h_kv * p.heads_per_group + g;
                 let qt = &q[row * (p.q_num_heads * d_k) + h_q * d_k..][..d_k];
                 let ot = &mut head_out[g * d_v..(g + 1) * d_v];
-                readout_into(qt, state, ot, d_v, p.scale);
+                readout_into_uninit(qt, state, ot, d_v, p.scale);
             }
         } else {
             let h_q = h_kv / (p.state_heads / p.q_num_heads);
             let qt = &q[row * (p.q_num_heads * d_k) + h_q * d_k..][..d_k];
-            readout_into(qt, state, &mut head_out[..d_v], d_v, p.scale);
+            readout_into_uninit(qt, state, &mut head_out[..d_v], d_v, p.scale);
         }
     }
 }
 
 #[inline]
-fn readout_into(qt: &[f32], state: &[f32], ot: &mut [f32], d_v: usize, scale: f32) {
-    ot.fill(0.0);
+fn readout_into_uninit(
+    qt: &[f32],
+    state: &[f32],
+    ot_uninit: &mut [std::mem::MaybeUninit<f32>],
+    d_v: usize,
+    scale: f32,
+) {
+    // SAFETY: zero-initialize all `d_v` elements before converting to `&mut [f32]`.
+    let len = ot_uninit.len();
+    let ot = unsafe {
+        let ptr = ot_uninit.as_mut_ptr().cast::<f32>();
+        std::ptr::write_bytes(ptr, 0, len);
+        std::slice::from_raw_parts_mut(ptr, len)
+    };
     for (i, &qi) in qt.iter().enumerate() {
         axpy_slice(ot, &state[i * d_v..(i + 1) * d_v], qi);
     }
@@ -848,7 +950,7 @@ fn readout_into(qt: &[f32], state: &[f32], ot: &mut [f32], d_v: usize, scale: f3
 
 #[inline]
 fn scale_slice(dst: &mut [f32], factor: f32) {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
     if std::arch::is_aarch64_feature_detected!("neon") {
         // SAFETY: NEON detected; chunked bounds match slice length.
         unsafe {
@@ -863,7 +965,7 @@ fn scale_slice(dst: &mut [f32], factor: f32) {
 
 #[inline]
 fn axpy_slice(dst: &mut [f32], src: &[f32], alpha: f32) {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
     if std::arch::is_aarch64_feature_detected!("neon") {
         // SAFETY: NEON detected; equal-length bounds checked by min len.
         unsafe {
@@ -876,7 +978,7 @@ fn axpy_slice(dst: &mut [f32], src: &[f32], alpha: f32) {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 #[target_feature(enable = "neon")]
 unsafe fn scale_slice_neon(dst: &mut [f32], factor: f32) {
     use std::arch::aarch64::*;
@@ -903,7 +1005,7 @@ unsafe fn scale_slice_neon(dst: &mut [f32], factor: f32) {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 #[target_feature(enable = "neon")]
 unsafe fn axpy_slice_neon(dst: &mut [f32], src: &[f32], alpha: f32) {
     use std::arch::aarch64::*;
@@ -976,7 +1078,7 @@ unsafe fn process_head_raw(
     v: &[f32],
     decay: Option<&[f32]>,
     beta: Option<&[f32]>,
-    output_ptr: *mut f32,
+    output_ptr: *mut std::mem::MaybeUninit<f32>,
     output_len: usize,
     trajectory: Option<(*mut f32, usize)>,
     retrieved: &mut [f32],
@@ -1072,9 +1174,13 @@ unsafe fn process_head_raw(
             let qt = &q[row * (p.q_num_heads * d_k) + inv_q_head * d_k..][..d_k];
             let out_off = row * p.output_hidden + single_out_head * d_v;
             debug_assert!(out_off + d_v <= output_len);
-            // SAFETY: unique (row, single_out_head) slice owned by this head task.
-            let ot = unsafe { std::slice::from_raw_parts_mut(output_ptr.add(out_off), d_v) };
-            ot.fill(0.0);
+            // SAFETY: unique (row, single_out_head) slice owned by this head task;
+            // zero-initialize before forming `&mut [f32]`.
+            let ot = unsafe {
+                let ptr = output_ptr.add(out_off).cast::<f32>();
+                std::ptr::write_bytes(ptr, 0, d_v);
+                std::slice::from_raw_parts_mut(ptr, d_v)
+            };
             for i in 0..d_k {
                 let ki = kt[i];
                 let qi = qt[i];
@@ -1114,8 +1220,13 @@ unsafe fn process_head_raw(
                 let qt = &q[row * (p.q_num_heads * d_k) + h_q * d_k..][..d_k];
                 let out_off = row * p.output_hidden + h_q * d_v;
                 debug_assert!(out_off + d_v <= output_len);
-                let ot = unsafe { std::slice::from_raw_parts_mut(output_ptr.add(out_off), d_v) };
-                ot.fill(0.0);
+                // SAFETY: unique (row, h_q) slice owned by this head task;
+                // zero-initialize before forming `&mut [f32]`.
+                let ot = unsafe {
+                    let ptr = output_ptr.add(out_off).cast::<f32>();
+                    std::ptr::write_bytes(ptr, 0, d_v);
+                    std::slice::from_raw_parts_mut(ptr, d_v)
+                };
                 for (i, &qi) in qt.iter().enumerate() {
                     let s_row = &state[i * d_v..(i + 1) * d_v];
                     for (o, &s) in ot.iter_mut().zip(s_row) {
@@ -1139,7 +1250,7 @@ fn process_head(
     v: &[f32],
     decay: Option<&[f32]>,
     beta: Option<&[f32]>,
-    output: &mut [f32],
+    output: &mut [std::mem::MaybeUninit<f32>],
     mut trajectory: Option<&mut [f32]>,
     retrieved: &mut [f32],
     batch_idx: usize,
@@ -1236,7 +1347,7 @@ fn process_head(
 #[inline]
 fn readout(
     q: &[f32],
-    output: &mut [f32],
+    output: &mut [std::mem::MaybeUninit<f32>],
     state: &[f32],
     row: usize,
     h_q: usize,
@@ -1247,8 +1358,13 @@ fn readout(
     let d_v = p.d_v;
     let out_head = if p.heads_per_group > 0 { h_q } else { h_kv };
     let qt = &q[row * (p.q_num_heads * d_k) + h_q * d_k..][..d_k];
-    let ot = &mut output[row * p.output_hidden + out_head * d_v..][..d_v];
-    ot.fill(0.0);
+    let ot_uninit = &mut output[row * p.output_hidden + out_head * d_v..][..d_v];
+    // SAFETY: zero-initialize all `d_v` elements before converting to `&mut [f32]`.
+    let ot = unsafe {
+        let ptr = ot_uninit.as_mut_ptr().cast::<f32>();
+        std::ptr::write_bytes(ptr, 0, d_v);
+        std::slice::from_raw_parts_mut(ptr, d_v)
+    };
     for (i, &qi) in qt.iter().enumerate() {
         let s_row = &state[i * d_v..(i + 1) * d_v];
         for (o, &s) in ot.iter_mut().zip(s_row) {
@@ -1581,6 +1697,107 @@ mod tests {
                 .unwrap();
             assert_close(&shared_v, &o_ref, "out-aliases-v out");
             assert_close(&present.to_f32(), &present_ref, "out-aliases-v present");
+        }
+    }
+
+    #[test]
+    fn linear_attention_accepts_uninitialized_output_and_present_state_buffers() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::{DeviceId, compute_contiguous_strides};
+        use std::mem::MaybeUninit;
+
+        let q_vals = [0.5f32, -0.25, 1.0, 0.75];
+        let k_vals = [0.25f32, 0.5, -0.5, 0.25];
+        let v_vals = [1.0f32, -1.5, 0.5, 2.0];
+        let st_vals = [0.2f32, 0.3, -0.1, 0.4];
+        let g_vals = [-0.25f32, -0.5];
+        let b_vals = [0.5f32, 0.75];
+
+        let qshape = [1usize, 2, 2];
+        let sshape = [1usize, 1, 2, 2];
+        let gshape = [1usize, 2, 1];
+        let qst = compute_contiguous_strides(&qshape).unwrap();
+        let sst = compute_contiguous_strides(&sshape).unwrap();
+        let gst = compute_contiguous_strides(&gshape).unwrap();
+
+        let qv = TensorView::new(
+            DevicePtr(q_vals.as_ptr().cast()),
+            DataType::Float32,
+            &qshape,
+            &qst,
+            DeviceId::cpu(),
+        );
+        let kv = TensorView::new(
+            DevicePtr(k_vals.as_ptr().cast()),
+            DataType::Float32,
+            &qshape,
+            &qst,
+            DeviceId::cpu(),
+        );
+        let vv = TensorView::new(
+            DevicePtr(v_vals.as_ptr().cast()),
+            DataType::Float32,
+            &qshape,
+            &qst,
+            DeviceId::cpu(),
+        );
+        let sv = TensorView::new(
+            DevicePtr(st_vals.as_ptr().cast()),
+            DataType::Float32,
+            &sshape,
+            &sst,
+            DeviceId::cpu(),
+        );
+        let gv = TensorView::new(
+            DevicePtr(g_vals.as_ptr().cast()),
+            DataType::Float32,
+            &gshape,
+            &gst,
+            DeviceId::cpu(),
+        );
+        let bv = TensorView::new(
+            DevicePtr(b_vals.as_ptr().cast()),
+            DataType::Float32,
+            &gshape,
+            &gst,
+            DeviceId::cpu(),
+        );
+
+        for with_past in [false, true] {
+            let mut y_uninit = vec![MaybeUninit::<f32>::uninit(); 4];
+            let mut p_uninit = vec![MaybeUninit::<f32>::uninit(); 4];
+            let y_out = TensorMut::new(
+                DevicePtrMut(y_uninit.as_mut_ptr().cast()),
+                DataType::Float32,
+                &qshape,
+                &qst,
+                DeviceId::cpu(),
+            );
+            let p_out = TensorMut::new(
+                DevicePtrMut(p_uninit.as_mut_ptr().cast()),
+                DataType::Float32,
+                &sshape,
+                &sst,
+                DeviceId::cpu(),
+            );
+            let past = if with_past {
+                sv
+            } else {
+                TensorView::absent(DataType::Float32)
+            };
+            kernel(1, 1.0)
+                .execute(&[qv, kv, vv, past, gv, bv], &mut [y_out, p_out])
+                .unwrap();
+            let y_got: Vec<f32> = y_uninit
+                .into_iter()
+                .map(|s| unsafe { s.assume_init() })
+                .collect();
+            let p_got: Vec<f32> = p_uninit
+                .into_iter()
+                .map(|s| unsafe { s.assume_init() })
+                .collect();
+            assert!(y_got.iter().all(|v| v.is_finite()));
+            assert!(p_got.iter().all(|v| v.is_finite()));
         }
     }
 }

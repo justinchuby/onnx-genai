@@ -24,7 +24,9 @@ pub struct SdpaTensors<'a> {
 }
 
 mod storage;
-pub(super) use storage::{StoragePlan, StorageTensors, can_use_f16_gqa_outer_avx512, sdpa_storage};
+pub(super) use storage::{
+    StoragePlan, StorageTensors, can_use_f16_gqa_outer_avx512, sdpa_storage_uninit,
+};
 
 /// How the score `scale` is applied to the raw `Q·Kᵀ` dot product.
 #[derive(Clone, Copy, Debug)]
@@ -332,7 +334,7 @@ pub fn sdpa_f32(
     // across Apple Silicon generations (all share 128-bit NEON, same cache line
     // size, and comparable per-core issue width). The element count threshold
     // is independent of core count, frequency, or AMX generation.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(miri)))]
     {
         let non_empty = t.batch > 0
             && t.num_heads > 0
@@ -361,12 +363,12 @@ pub fn sdpa_f32(
     // `axpy_f32` use 4×-unrolled NEON on aarch64 and AVX2+FMA on x86. A
     // `QkCapture` still goes to the scalar reference so captured logits stay
     // bit-identical to the oracle the goldens pin.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
     if qk.is_none() {
         sdpa_f32_simd(t, cfg, bias, mask, y);
         return;
     }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), not(miri)))]
     if qk.is_none() && crate::backend::has_simd_x86() {
         sdpa_f32_simd(t, cfg, bias, mask, y);
         return;
@@ -2712,7 +2714,11 @@ mod tests {
 
     /// Verify the inline NEON decode branch fires for small per-head work
     /// (q_seq=1, kv_seq×head_size ≤ 8192) on macOS, bypassing Accelerate.
-    #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "macos", target_os = "ios"),
+        not(miri)
+    ))]
     #[test]
     fn sdpa_neon_decode_small_dispatch_fires() {
         use std::sync::atomic::Ordering;
@@ -2755,7 +2761,11 @@ mod tests {
 
     /// Numerics parity: inline NEON decode path vs Accelerate and scalar
     /// reference on a Qwen-0.5B-like decode shape (14 heads, 2 KV heads, Dh=64).
-    #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "macos", target_os = "ios"),
+        not(miri)
+    ))]
     #[test]
     fn sdpa_neon_decode_small_vs_accelerate_and_scalar_parity() {
         // Shape that hits the NEON decode path: kv_seq×head_size=64×64=4096 ≤ 8192

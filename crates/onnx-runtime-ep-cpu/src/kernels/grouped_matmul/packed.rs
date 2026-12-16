@@ -146,22 +146,16 @@ impl Packed {
             && self.integer.is_none()
             && !self.skip_minus_one
             && tiled.is_none()
-            && {
-                let r = |v: &TensorView<'_>| {
-                    let s = v.data_ptr::<u8>() as usize;
-                    s..s.saturating_add(v.byte_size())
-                };
-                crate::dtype::output_direct_write_eligible(
-                    &y[0],
-                    l.lanes,
-                    &[r(&x[0]), r(&x[1]), r(&x[2])],
-                )
-            };
+            && crate::dtype::output_direct_write_eligible(&y[0], l.lanes, &[])
+            && !x[..3]
+                .iter()
+                .any(|v| crate::kernels::view_may_overlap_output(v, &y[0]));
         if direct_eligible {
             let rows = rows.expect("checked rows.is_some()");
             // SAFETY: `plan.with_indices_only` validates the complete workspace
             // binding before touching `indices`, and `output_direct_write_eligible`
-            // proved `y[0]` is a live contiguous Host f32 buffer disjoint from
+            // plus `view_may_overlap_output` proved `y[0]` is a live aligned
+            // contiguous Host f32 buffer disjoint from all strided spans of
             // `x[0..3]`. `routes` is validated before writing a byte to `y[0]`.
             return unsafe {
                 plan.with_indices_only(workspace, |indices| {
@@ -170,12 +164,19 @@ impl Packed {
                         .copy_with_skip(l.groups, routes, false)
                         .map_err(|e| error(format!("group_indices input 2: {e}")))?;
                     let bank = bank.read();
-                    let output =
-                        std::slice::from_raw_parts_mut(y[0].data_ptr_mut::<f32>(), l.lanes);
+                    let output = if l.lanes == 0 {
+                        &mut []
+                    } else {
+                        let ptr = y[0].data_ptr_mut::<f32>();
+                        // Zero-initialize after all fallible checks so
+                        // uninitialized `HostAllocator` outputs stay sound.
+                        std::ptr::write_bytes(ptr, 0, l.lanes);
+                        std::slice::from_raw_parts_mut(ptr, l.lanes)
+                    };
                     let mut values = [0f32; 256];
                     if let Some(slots) = slots {
                         let work = routes.len().saturating_mul(l.n).saturating_mul(l.k);
-                        if work >= 64 * 1024 && rayon::current_num_threads() > 1 {
+                        if !cfg!(miri) && work >= 64 * 1024 && rayon::current_num_threads() > 1 {
                             let tokens = routes.len() / l.selections;
                             let unique_count = tokens * slots;
                             let mut unique_acts: smallvec::SmallVec<[&[f32]; 8]> =
@@ -715,8 +716,12 @@ impl Packed {
             .windows(2)
             .any(|pair| routes[pair[0]] == routes[pair[1]]);
         let total_slots = order.len();
-        let pool_width = crate::kernels::decoded_projection::active_projection_pool_width();
         let work = total_slots.saturating_mul(l.n).saturating_mul(l.k);
+        let pool_width = if !cfg!(miri) && total_slots > 1 && l.n > 0 && work >= 64 * 1024 {
+            crate::kernels::decoded_projection::active_projection_pool_width()
+        } else {
+            1
+        };
         if total_slots > 1 && l.n > 0 && pool_width > 1 && work >= 64 * 1024 {
             let num_tokens = total_slots / l.selections;
             let mut stack_rows: [&[f32]; 32] = [&[]; 32];
