@@ -1231,48 +1231,229 @@ pub fn verified_output_dtype(node: &Node) -> Option<DataType> {
     parse_verified(node).map(|op| op.output_dtype())
 }
 
-/// Stamp verified `pkg.gguf` specialization tags on every matching call node in
-/// `graph` and its subgraphs based on `graph.model_functions`.
+fn normalize_proto_domain(domain: &str) -> &str {
+    if domain == "ai.onnx" { "" } else { domain }
+}
+
+fn attribute_matches_proto(attr: &crate::Attribute, proto: &crate::onnx::AttributeProto) -> bool {
+    use crate::Attribute;
+    use crate::onnx::attribute_proto::AttributeType;
+    if !proto.ref_attr_name.is_empty() {
+        return false;
+    }
+    match (AttributeType::try_from(proto.r#type).ok(), attr) {
+        (Some(AttributeType::Int), Attribute::Int(v)) => *v == proto.i,
+        (Some(AttributeType::Ints), Attribute::Ints(v)) => v.as_slice() == proto.ints.as_slice(),
+        (Some(AttributeType::Float), Attribute::Float(v)) => v.to_bits() == proto.f.to_bits(),
+        (Some(AttributeType::Floats), Attribute::Floats(v)) => {
+            v.len() == proto.floats.len()
+                && v.iter()
+                    .zip(&proto.floats)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+        }
+        (Some(AttributeType::String), Attribute::String(v)) => v.as_slice() == proto.s.as_slice(),
+        (Some(AttributeType::Strings), Attribute::Strings(v)) => {
+            v.len() == proto.strings.len()
+                && v.iter()
+                    .zip(&proto.strings)
+                    .all(|(a, b)| a.as_slice() == b.as_slice())
+        }
+        _ => false,
+    }
+}
+
+/// Verify that `func.body` is an exact, unambiguous IR realization of
+/// `func.declaration`: matching opset imports, unique non-empty value names,
+/// exact by-name input/output formal bindings, and identical node op/IO/attr
+/// structure.
+pub fn body_matches_declaration(func: &crate::ModelFunction) -> bool {
+    let decl = &func.declaration;
+    let body = &func.body;
+    if !body.subgraphs().is_empty()
+        || !body.initializers().is_empty()
+        || !body.sparse_initializers().is_empty()
+    {
+        return false;
+    }
+
+    let mut expected_opsets = std::collections::HashMap::with_capacity(decl.opset_import.len());
+    for imp in &decl.opset_import {
+        let Ok(version) = u64::try_from(imp.version) else {
+            return false;
+        };
+        if version == 0 {
+            return false;
+        }
+        let domain = normalize_proto_domain(&imp.domain).to_string();
+        if expected_opsets.insert(domain, version).is_some() {
+            return false;
+        }
+    }
+    if body.opset_imports() != &expected_opsets {
+        return false;
+    }
+
+    let mut seen_names = std::collections::HashSet::with_capacity(body.values().len());
+    for value in body.values().values() {
+        let Some(name) = value.name.as_deref() else {
+            return false;
+        };
+        if name.is_empty() || !seen_names.insert(name) {
+            return false;
+        }
+    }
+
+    if body.inputs().len() != decl.input.len()
+        || !body
+            .inputs()
+            .iter()
+            .zip(&decl.input)
+            .all(|(&id, name)| body.value(id).name.as_deref() == Some(name.as_str()))
+    {
+        return false;
+    }
+    if body.outputs().len() != decl.output.len()
+        || !body
+            .outputs()
+            .iter()
+            .zip(&decl.output)
+            .all(|(&id, name)| body.value(id).name.as_deref() == Some(name.as_str()))
+    {
+        return false;
+    }
+
+    if body.nodes().len() != decl.node.len() {
+        return false;
+    }
+    for (ir_node, proto_node) in body.nodes().values().zip(&decl.node) {
+        if ir_node.domain() != normalize_proto_domain(&proto_node.domain)
+            || ir_node.op_type != proto_node.op_type
+            || ir_node.overload != proto_node.overload
+        {
+            return false;
+        }
+        let expected_opset = expected_opsets.get(ir_node.domain()).copied();
+        if expected_opset.is_none()
+            || ir_node
+                .version
+                .is_some_and(|v| u64::try_from(v).ok() != expected_opset)
+        {
+            return false;
+        }
+        if ir_node.inputs().len() != proto_node.input.len()
+            || !ir_node
+                .inputs()
+                .iter()
+                .zip(&proto_node.input)
+                .all(|(opt, expected)| match opt {
+                    Some(id) => body.value(*id).name.as_deref() == Some(expected.as_str()),
+                    None => expected.is_empty(),
+                })
+        {
+            return false;
+        }
+        if ir_node.outputs().len() != proto_node.output.len()
+            || !ir_node
+                .outputs()
+                .iter()
+                .zip(&proto_node.output)
+                .all(|(opt, expected)| match opt {
+                    Some(id) => body.value(*id).name.as_deref() == Some(expected.as_str()),
+                    None => expected.is_empty(),
+                })
+        {
+            return false;
+        }
+        if ir_node.attributes.len() != proto_node.attribute.len()
+            || !proto_node.attribute.iter().all(|proto_attr| {
+                ir_node
+                    .attr(&proto_attr.name)
+                    .is_some_and(|ir_attr| attribute_matches_proto(ir_attr, proto_attr))
+            })
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Verify that `key` resolves in `catalog` to a canonical `pkg.gguf`
+/// `ModelFunction` with exact key identity, no shadowed primitive calls, and an
+/// executable IR `body` matching `declaration`.
+pub fn verify_model_function_in_catalog<'a>(
+    catalog: &'a std::collections::HashMap<crate::ModelFunctionKey, crate::ModelFunction>,
+    key: &crate::ModelFunctionKey,
+) -> Option<(&'a crate::ModelFunction, NonZeroU8)> {
+    let func = catalog.get(key)?;
+    if func.key() != *key {
+        return None;
+    }
+    if crate::function_has_local_calls(&func.declaration, |domain, name, overload| {
+        catalog.contains_key(&crate::ModelFunctionKey::new(domain, name, overload))
+    }) {
+        return None;
+    }
+    if !body_matches_declaration(func) {
+        return None;
+    }
+    let tag = verify_tag(&func.declaration).and_then(NonZeroU8::new)?;
+    Some((func, tag))
+}
+
+/// Stamp verified `pkg.gguf` specialization tags on every matching call node
+/// and clear stale tags on non-verified `pkg.gguf` calls across `graph` and its
+/// subgraphs, evaluating each scope against its effective model-function catalog.
 pub fn stamp_verified_in_graph(graph: &mut crate::Graph) {
-    if graph.model_functions.is_empty() {
-        return;
-    }
-    let verified: std::collections::HashMap<crate::ModelFunctionKey, NonZeroU8> = graph
-        .model_functions
-        .iter()
-        .filter_map(|(key, func)| {
-            verify_tag(&func.declaration)
-                .and_then(NonZeroU8::new)
-                .map(|tag| (key.clone(), tag))
+    let root_catalog = graph.model_functions.clone();
+    stamp_verified_recursive(graph, &root_catalog);
+}
+
+fn verified_tags_for_catalog(
+    catalog: &std::collections::HashMap<crate::ModelFunctionKey, crate::ModelFunction>,
+) -> std::collections::HashMap<crate::ModelFunctionKey, NonZeroU8> {
+    catalog
+        .keys()
+        .filter_map(|key| {
+            verify_model_function_in_catalog(catalog, key).map(|(_, tag)| (key.clone(), tag))
         })
-        .collect();
-    if verified.is_empty() {
-        return;
-    }
-    stamp_verified_recursive(graph, &verified);
+        .collect()
 }
 
 fn stamp_verified_recursive(
     graph: &mut crate::Graph,
-    verified: &std::collections::HashMap<crate::ModelFunctionKey, NonZeroU8>,
+    inherited: &std::collections::HashMap<crate::ModelFunctionKey, crate::ModelFunction>,
 ) {
-    let matches: Vec<(crate::NodeId, NonZeroU8)> = graph
+    let effective = if graph.model_functions.is_empty() {
+        inherited
+    } else {
+        &graph.model_functions
+    };
+    let verified = verified_tags_for_catalog(effective);
+    let updates: Vec<(crate::NodeId, Option<NonZeroU8>)> = graph
         .nodes()
         .iter()
         .filter_map(|(id, node)| {
+            if node.domain() != DOMAIN {
+                return None;
+            }
             let key = crate::ModelFunctionKey::new(node.domain(), &node.op_type, &node.overload);
-            verified.get(&key).copied().map(|tag| (id, tag))
+            let tag = verified.get(&key).copied();
+            (node.verified_function_specialization() != tag).then_some((id, tag))
         })
         .collect();
-    for (id, tag) in matches {
-        graph
-            .node_mut(id)
-            .set_verified_function_specialization(Some(tag));
+    for (id, tag) in updates {
+        graph.node_mut(id).set_verified_function_specialization(tag);
     }
+    let next_inherited = if graph.model_functions.is_empty() {
+        None
+    } else {
+        Some(graph.model_functions.clone())
+    };
+    let child_catalog = next_inherited.as_ref().unwrap_or(inherited);
     let subgraph_keys: Vec<_> = graph.subgraphs().keys().cloned().collect();
     for (owner, attr) in subgraph_keys {
         if let Some(sub) = graph.subgraph_mut(owner, &attr) {
-            stamp_verified_recursive(sub, verified);
+            stamp_verified_recursive(sub, child_catalog);
         }
     }
 }
@@ -1484,5 +1665,126 @@ mod tests {
                 Some(VerifiedGgufOp::PackedDequantize(deq_cfg))
             );
         }
+    }
+
+    fn canonical_q8_mul_mat_body(n: usize, k: usize) -> crate::Graph {
+        let mut body = crate::Graph::new();
+        body.set_opset_import(String::new(), 29);
+        let x = body.create_named_value("X", DataType::Float32, vec![]);
+        let w = body.create_named_value("W", DataType::Uint8, vec![]);
+        body.add_input(x);
+        body.add_input(w);
+        let decoded = body.create_named_value(
+            "decoded",
+            DataType::Float32,
+            vec![crate::Dim::Static(n), crate::Dim::Static(k)],
+        );
+        let transposed = body.create_named_value(
+            "transposed",
+            DataType::Float32,
+            vec![crate::Dim::Static(k), crate::Dim::Static(n)],
+        );
+        let y = body.create_named_value("Y", DataType::Float32, vec![]);
+        body.add_output(y);
+
+        let mut dq = Node::new(NodeId(0), "DequantizePacked", vec![Some(w)], vec![decoded]);
+        dq.attributes.insert(
+            "format".into(),
+            crate::Attribute::String(Format::Q8_0.name().as_bytes().to_vec()),
+        );
+        dq.attributes.insert(
+            "shape".into(),
+            crate::Attribute::Ints(vec![n as i64, k as i64]),
+        );
+        body.insert_node(dq);
+
+        let mut tr = Node::new(
+            NodeId(0),
+            "Transpose",
+            vec![Some(decoded)],
+            vec![transposed],
+        );
+        tr.attributes
+            .insert("perm".into(), crate::Attribute::Ints(vec![1, 0]));
+        body.insert_node(tr);
+
+        body.insert_node(Node::new(
+            NodeId(0),
+            "MatMul",
+            vec![Some(x), Some(transposed)],
+            vec![y],
+        ));
+        body
+    }
+
+    #[test]
+    fn body_verification_checks_by_name_bindings_and_stamping_uses_child_scope() {
+        let decl = packed_mul_mat_typed(Format::Q8_0, 2, 32, DataType::Float32, DataType::Float32)
+            .unwrap();
+        let canonical = crate::ModelFunction {
+            declaration: decl.clone(),
+            body: canonical_q8_mul_mat_body(2, 32),
+        };
+        assert!(body_matches_declaration(&canonical));
+
+        // Swapping the value names so `Y` names the Transpose output instead of
+        // the MatMul output keeps positional topology identical but changes
+        // name-based legalization semantics; verification must reject it.
+        let mut aliased = canonical.clone();
+        let tr_out = aliased.body.node(NodeId(1)).outputs()[0].unwrap();
+        let mm_out = aliased.body.node(NodeId(2)).outputs()[0].unwrap();
+        aliased.body.value_mut(tr_out).set_name(Some("Y".into()));
+        aliased
+            .body
+            .value_mut(mm_out)
+            .set_name(Some("transposed".into()));
+        assert!(!body_matches_declaration(&aliased));
+
+        // Overriding a body node's local opset version (e.g. DequantizePacked @ 28)
+        // diverges from the declaration's opset import (29) and must be rejected.
+        let mut bad_opset = canonical.clone();
+        bad_opset.body.node_mut(NodeId(0)).set_version(Some(28));
+        assert!(!body_matches_declaration(&bad_opset));
+
+        // Parent graph has canonical definition; child subgraph overrides the
+        // same key with a noncanonical body. Stamping must keep the parent tag
+        // and clear the child tag.
+        let key = crate::ModelFunctionKey::from_function(&decl);
+        let mut root = crate::Graph::new();
+        let rx = root.create_named_value("rx", DataType::Float32, vec![]);
+        let rw = root.create_named_value("rw", DataType::Uint8, vec![]);
+        let ry = root.create_named_value("ry", DataType::Float32, vec![]);
+        let mut root_call = Node::new(NodeId(0), MUL_MAT, vec![Some(rx), Some(rw)], vec![ry]);
+        root_call.set_domain(DOMAIN);
+        root_call.overload = decl.overload.clone();
+        let root_call_id = root.insert_node(root_call);
+        root.model_functions.insert(key.clone(), canonical);
+
+        let owner = root.insert_node(Node::new(NodeId(0), "If", vec![], vec![]));
+        let mut child = crate::Graph::new();
+        let cx = child.create_named_value("cx", DataType::Float32, vec![]);
+        let cw = child.create_named_value("cw", DataType::Uint8, vec![]);
+        let cy = child.create_named_value("cy", DataType::Float32, vec![]);
+        let mut child_call = Node::new(NodeId(0), MUL_MAT, vec![Some(cx), Some(cw)], vec![cy]);
+        child_call.set_domain(DOMAIN);
+        child_call.overload = decl.overload.clone();
+        child_call.set_verified_function_specialization(NonZeroU8::new(PACKED_MUL_MAT_TAG));
+        let child_call_id = child.insert_node(child_call);
+        child.model_functions.insert(key, aliased);
+        let attr = crate::GraphAttribute::from("then_branch");
+        root.set_subgraph(owner, attr.clone(), child);
+
+        stamp_verified_in_graph(&mut root);
+        assert_eq!(
+            root.node(root_call_id).verified_function_specialization(),
+            NonZeroU8::new(PACKED_MUL_MAT_TAG)
+        );
+        let child_after = root.subgraph(owner, &attr).unwrap();
+        assert_eq!(
+            child_after
+                .node(child_call_id)
+                .verified_function_specialization(),
+            None
+        );
     }
 }

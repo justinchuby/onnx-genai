@@ -506,7 +506,13 @@ pub mod gguf {
                 if node.domain() != gguf_functions::DOMAIN {
                     continue;
                 }
-                let Some(specialized) = specialize_verified(node) else {
+                let Some(specialized) = (if graph.model_functions.is_empty() {
+                    specialize_verified(node)
+                } else {
+                    let key = onnx_runtime_ir::ModelFunctionKey::from_node(node);
+                    gguf_functions::verify_model_function_in_catalog(&graph.model_functions, &key)
+                        .and_then(|(func, _)| specialize_for_function(node, &func.declaration))
+                }) else {
                     continue;
                 };
                 let input_dtypes: Vec<DataType> = node
@@ -762,5 +768,47 @@ mod tests {
             assert!(lowered.domain().is_empty());
             assert_eq!(lowered.op_type, "DequantizePacked");
         }
+    }
+
+    #[test]
+    fn specialize_gguf_functions_rejects_tampered_body_even_with_stale_tag() {
+        use onnx_runtime_ir::graph_rewrite::OptimizationPass;
+        let decl = gguf_functions::packed_mul_mat_typed(
+            Format::Q8_0,
+            2,
+            32,
+            DataType::Float32,
+            DataType::Float32,
+        )
+        .unwrap();
+        let tag = gguf_functions::verify_tag(&decl).unwrap();
+        let key = onnx_runtime_ir::ModelFunctionKey::from_function(&decl);
+
+        let mut graph = onnx_runtime_ir::Graph::new();
+        let x = graph.create_named_value("x", DataType::Float32, vec![]);
+        let w = graph.create_named_value("w", DataType::Uint8, vec![]);
+        let y = graph.create_named_value("y", DataType::Float32, vec![]);
+        let mut call = Node::new(NodeId(0), MUL_MAT, vec![Some(x), Some(w)], vec![y]);
+        call.set_domain(DOMAIN);
+        call.overload = decl.overload.clone();
+        call.set_verified_function_specialization(NonZeroU8::new(tag));
+        let call_id = graph.insert_node(call);
+        // Valid declaration, tampered (empty) executable IR body.
+        graph.model_functions.insert(
+            key,
+            onnx_runtime_ir::ModelFunction {
+                declaration: decl,
+                body: onnx_runtime_ir::Graph::new(),
+            },
+        );
+
+        let pass = gguf::SpecializeGgufFunctions::selecting(|_| true);
+        pass.run(
+            &mut graph,
+            &onnx_runtime_ir::graph_rewrite::PassContext::default(),
+        )
+        .unwrap();
+        assert_eq!(graph.node(call_id).domain(), DOMAIN);
+        assert_eq!(graph.node(call_id).op_type, MUL_MAT);
     }
 }
