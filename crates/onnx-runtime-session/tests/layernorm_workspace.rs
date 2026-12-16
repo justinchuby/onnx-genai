@@ -416,6 +416,7 @@ fn cpu_scoped_layernorm_fusion_runs_broadcast_coefficients_with_one_admitted_buf
         let mut session = InferenceSession::builder()
             .model_bytes(bytes.to_vec())
             .execution_provider(Arc::new(provider))
+            .option("optimization", "none")
             .build()
             .unwrap();
         assert_eq!(

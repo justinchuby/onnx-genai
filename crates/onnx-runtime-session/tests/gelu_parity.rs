@@ -157,8 +157,8 @@ fn gelu_parity_and_fusion_fires() {
     let gelu_node = fg.nodes().values().find(|n| n.op_type == "Gelu").unwrap();
     assert_eq!(
         gelu_node.domain(),
-        "com.microsoft",
-        "Gelu must be emitted in the contrib domain"
+        "",
+        "Gelu must be emitted in the standard ai.onnx domain"
     );
     assert_eq!(
         gelu_node.inputs().len(),

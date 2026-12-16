@@ -16,6 +16,7 @@ const GPT2: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]
 const LLAMA3: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const QWEN2: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const GPT4O: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const TEKKEN: &str = r"[^\r\n\p{L}\p{M}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+|[^\r\n\p{L}\p{M}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 struct Profile {
     patterns: &'static [&'static str],
     ignore_merges: bool,
@@ -41,6 +42,7 @@ fn profile(name: &str) -> Result<Profile> {
         "smaug-bpe" => (&[LLAMA3], false, false, true),
         "dbrx" => (&[LLAMA3], false, false, false),
         "gpt-4o" | "o200k_base" => (&[GPT4O], false, false, false),
+        "tekken" => (&[TEKKEN], true, true, false),
         "lfm2" => (&[LLAMA3], true, true, false),
         "qwen2" | "deepseek-r1-qwen" | "kormo" | "f2llmv2" | "domyn-edge" | "hunyuan" => {
             (&[QWEN2], false, false, false)
@@ -628,6 +630,27 @@ mod byte_bpe_profile_tests {
         assert_eq!(gpt4o.patterns, &[super::GPT4O]);
         assert!(!gpt4o.ignore_merges && !gpt4o.add_bos && !gpt4o.clean_spaces);
         assert_eq!(tokenizer("gpt-4o")?.encode("ab")?, vec![0, 1]);
+        let tekken = profile("tekken")?;
+        assert_eq!(tekken.patterns, &[super::TEKKEN]);
+        assert!(tekken.ignore_merges && tekken.add_bos && !tekken.clean_spaces);
+        // `ignore_merges=true` matches whole piece `ab` (id 2), and `add_bos=true` defaults BOS on.
+        assert_eq!(tokenizer("tekken")?.encode("ab")?, vec![2]);
+        // Combining marks stay inside letter runs: `"a\u{0301}b"` stays one pre-tokenized piece.
+        // Byte-level UTF-8 of U+0301 is 0xCC (U+00CC 'Ì') + 0x81 (U+0123 'ģ').
+        let tekken_pre = vec![
+            json!({"type":"Split","pattern":{"Regex":super::TEKKEN},"behavior":"Isolated","invert":false}),
+            json!({"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}),
+        ];
+        let tekken_doc = json!({"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,
+            "pre_tokenizer":{"type":"Sequence","pretokenizers":tekken_pre},
+            "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
+            "post_processor":null,"model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":"","end_of_word_suffix":"","fuse_unk":false,"byte_fallback":false,
+            "ignore_merges":true,"vocab":{"a":0,"b":1,"a\u{00CC}\u{0123}b":7},"merges":[]}});
+        let tekken_tok = Tokenizer::from_json_bytes(
+            &serde_json::to_vec(&tekken_doc).unwrap(),
+            "tekken combining-mark control",
+        )?;
+        assert_eq!(tekken_tok.encode("a\u{0301}b")?, vec![7]);
         Ok(())
     }
 }

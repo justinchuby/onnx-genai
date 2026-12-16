@@ -1346,10 +1346,19 @@ fn eligible_storage_attention_kv_pairs(
             continue;
         };
         let node = graph.node(consumer_id);
-        if node.domain() != onnx_runtime_ir::RUNTIME_DOMAIN
-            || node.op_type != onnx_runtime_ir::storage_attention::OP
-            || !matches!(slot, 4 | 5)
-        {
+        let is_storage_attn = node.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
+            && node.op_type == onnx_runtime_ir::storage_attention::OP;
+        let is_standard_f32_attn = node.is_default_domain()
+            && node.op_type == "Attention"
+            && graph.value(past_id).dtype() == onnx_runtime_ir::DataType::Float32
+            && graph.value(present_id).dtype() == onnx_runtime_ir::DataType::Float32
+            && node
+                .inputs()
+                .first()
+                .copied()
+                .flatten()
+                .is_some_and(|q| graph.value(q).dtype() == onnx_runtime_ir::DataType::Float32);
+        if (!is_storage_attn && !is_standard_f32_attn) || !matches!(slot, 4 | 5) {
             continue;
         }
         let expected_output_slot = if slot == 4 { 1 } else { 2 };
