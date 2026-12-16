@@ -1,12 +1,19 @@
-//! Stage 4: Phase 1 ATen / Prims / SymOps -> ONNX IR lowering.
+//! Stage 4: ATen / Prims / SymOps / HOP / Sequence / Quantized / Vision / Recurrent / Residual
+//! -> ONNX IR (opset 29) lowering.
 
 pub mod core;
 pub mod embedding;
 pub mod factories;
+pub mod hop;
 pub mod nn;
 pub mod normalization;
 pub mod prims;
+pub mod quantized;
+pub mod recurrent;
+pub mod residual;
+pub mod sequences;
 pub mod symops;
+pub mod vision;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -888,16 +895,29 @@ fn supports_complex_target(target: &str) -> bool {
             | "aten.view_as_real_copy.default"
             | "aten.view_as_complex.default"
             | "aten.view_as_complex_copy.default"
+            | "aten.cat.default"
+            | "aten.concat.default"
+            | "aten.concatenate.default"
+            | "aten.stack.default"
+            | "aten.complex.default"
+            | "aten.polar.default"
+            | "higher_order.cond"
+            | "higher_order.while_loop"
+            | "higher_order.scan"
+            | "higher_order.invoke_subgraph"
     )
 }
 
-fn dispatch_node(ctx: &mut LoweringCtx<'_, '_>) -> DispatchOutcome {
+pub(crate) fn dispatch_node(ctx: &mut LoweringCtx<'_, '_>) -> DispatchOutcome {
     let target = ctx.canonical_target.clone();
     if node_has_complex_input(ctx) && !supports_complex_target(&target) {
         return DispatchOutcome::Error(ctx.err(format!(
-            "complex tensor lowering for '{target}' is not implemented in Phase 1; \
+            "complex tensor lowering for '{target}' is not supported; \
              convert complex operands explicitly via `torch.view_as_real` before this op"
         )));
+    }
+    if let Some(out) = hop::try_lower(ctx, &target) {
+        return out;
     }
     if let Some(out) = symops::try_lower(ctx, &target) {
         return out;
@@ -911,10 +931,25 @@ fn dispatch_node(ctx: &mut LoweringCtx<'_, '_>) -> DispatchOutcome {
     if let Some(out) = embedding::try_lower(ctx, &target) {
         return out;
     }
+    if let Some(out) = sequences::try_lower(ctx, &target) {
+        return out;
+    }
+    if let Some(out) = quantized::try_lower(ctx, &target) {
+        return out;
+    }
+    if let Some(out) = vision::try_lower(ctx, &target) {
+        return out;
+    }
+    if let Some(out) = recurrent::try_lower(ctx, &target) {
+        return out;
+    }
     if let Some(out) = normalization::try_lower(ctx, &target) {
         return out;
     }
     if let Some(out) = nn::try_lower(ctx, &target) {
+        return out;
+    }
+    if let Some(out) = residual::try_lower(ctx, &target) {
         return out;
     }
     if let Some(out) = core::try_lower(ctx, &target) {
@@ -924,16 +959,22 @@ fn dispatch_node(ctx: &mut LoweringCtx<'_, '_>) -> DispatchOutcome {
 }
 
 fn is_supported_target(target: &str) -> bool {
-    symops::supports(target)
+    hop::supports(target)
+        || symops::supports(target)
         || prims::supports(target)
         || factories::supports(target)
         || embedding::supports(target)
+        || sequences::supports(target)
+        || quantized::supports(target)
+        || vision::supports(target)
+        || recurrent::supports(target)
         || normalization::supports(target)
         || nn::supports(target)
+        || residual::supports(target)
         || core::supports(target)
 }
 
-fn bind_node_outputs(
+pub(crate) fn bind_node_outputs(
     builder: &mut IrBuilder<'_>,
     env: &mut HashMap<String, ValueId>,
     fx_node: &FxNode,
@@ -1047,6 +1088,9 @@ fn stamp_fx_meta(
     fx_name: &str,
     fx_tensor_values: &BTreeMap<String, TensorMeta>,
 ) -> Result<()> {
+    if builder.is_sequence(val) {
+        return Ok(());
+    }
     if let Some(meta) = fx_tensor_values.get(fx_name) {
         let (dt, shape, is_complex) =
             tensor_meta_to_ir(builder.graph, meta, &format!("node output '{fx_name}'"))?;
