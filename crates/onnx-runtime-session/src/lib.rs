@@ -732,6 +732,7 @@ pub struct PreparedSessionModel {
     graph: onnx_runtime_ir::Graph,
     weights: std::sync::Arc<onnx_runtime_loader::WeightStore>,
     model_dir: PathBuf,
+    model_path: Option<PathBuf>,
     metadata: ModelMetadata,
 }
 
@@ -870,6 +871,7 @@ impl SessionBuilder {
             graph,
             weights,
             model_dir: PathBuf::from("."),
+            model_path: None,
             metadata: ModelMetadata::default(),
         })
     }
@@ -1143,7 +1145,7 @@ impl SessionBuilder {
                           has_local_calls: bool| {
             provider.retains_model_function(node, opset, dtypes, function, has_local_calls)
         };
-        let (graph, weights, model_dir, metadata) = match self.model_source.take() {
+        let (graph, weights, model_dir, model_path, metadata) = match self.model_source.take() {
             Some(ModelSource::Bound(mut model)) => {
                 if !self.keyed_weight_files.is_empty() {
                     return Err(onnx_runtime_loader::LoaderError::GraphBuild(
@@ -1162,7 +1164,13 @@ impl SessionBuilder {
                     &self.load_limits,
                 )?;
                 onnx_runtime_ir::gguf_functions::stamp_verified_in_graph(&mut graph);
-                (graph, weights, PathBuf::from("."), ModelMetadata::default())
+                (
+                    graph,
+                    weights,
+                    PathBuf::from("."),
+                    None,
+                    ModelMetadata::default(),
+                )
             }
             Some(ModelSource::Path(path)) => {
                 // The EPContext load path resolves `embed_mode=0` external blob
@@ -1205,7 +1213,7 @@ impl SessionBuilder {
                         &self.load_limits,
                     )?
                 };
-                (g, w, model_dir, metadata)
+                (g, w, model_dir, Some(path), metadata)
             }
             Some(ModelSource::Bytes(bytes)) => {
                 let metadata = {
@@ -1228,7 +1236,7 @@ impl SessionBuilder {
                     self.external_mapping_admission.clone(),
                     &self.load_limits,
                 )?;
-                (g, w, PathBuf::from("."), metadata)
+                (g, w, PathBuf::from("."), None, metadata)
             }
             None => return Err(SessionError::NoModelSource),
         };
@@ -1236,6 +1244,7 @@ impl SessionBuilder {
             graph,
             weights,
             model_dir,
+            model_path,
             metadata,
         })
     }
@@ -1258,6 +1267,7 @@ impl SessionBuilder {
             mut graph,
             weights,
             model_dir,
+            model_path,
             metadata: model_metadata,
         } = self.load_model_source(&providers.primary)?;
         executor::prepare_execution(&mut graph)?;
@@ -1307,10 +1317,11 @@ impl SessionBuilder {
         optimize_graph(&mut graph, level)?;
 
         let original_weights = std::sync::Arc::clone(&weights);
-        let mut session = InferenceSession::from_parts(
+        let mut session = InferenceSession::from_parts_with_model_path(
             graph,
             weights,
             &model_dir,
+            model_path,
             ep_context_config,
             model_metadata,
             SessionExecutionConfig {
@@ -1930,6 +1941,26 @@ impl InferenceSession {
         model_metadata: ModelMetadata,
         execution: SessionExecutionConfig,
     ) -> Result<Self> {
+        Self::from_parts_with_model_path(
+            graph,
+            weights,
+            model_dir,
+            None,
+            ep_context_config,
+            model_metadata,
+            execution,
+        )
+    }
+
+    fn from_parts_with_model_path(
+        graph: onnx_runtime_ir::Graph,
+        weights: std::sync::Arc<onnx_runtime_loader::WeightStore>,
+        model_dir: &Path,
+        model_path: Option<PathBuf>,
+        ep_context_config: EpContextDumpConfig,
+        model_metadata: ModelMetadata,
+        execution: SessionExecutionConfig,
+    ) -> Result<Self> {
         let SessionExecutionConfig {
             load_limits,
             runtime_policy,
@@ -1978,11 +2009,13 @@ impl InferenceSession {
         // executor then bypasses these nodes (they are pre-compiled, never run
         // as ordinary kernels).
         let ep = &providers.primary;
-        let eps: [(
-            onnx_runtime_ep_api::EpId,
-            &dyn onnx_runtime_ep_api::ExecutionProvider,
-        ); 1] = [(onnx_runtime_ep_api::EpId(0), ep.as_ref())];
-        {
+        if ep.handles_ep_context_in_custom_passes() {
+            epcontext::validate_ep_context_nodes_before_plugin(&graph, model_dir)?;
+        } else {
+            let eps: [(
+                onnx_runtime_ep_api::EpId,
+                &dyn onnx_runtime_ep_api::ExecutionProvider,
+            ); 1] = [(onnx_runtime_ep_api::EpId(0), ep.as_ref())];
             let mut span = trace_span("session.epcontext_restore", "session");
             epcontext::load_ep_context_nodes(&graph, model_dir, &eps)?;
             if let Some(span) = span.as_mut() {
@@ -2004,6 +2037,7 @@ impl InferenceSession {
                 execution_resources,
                 runtime_policy,
                 &load_limits,
+                model_path,
             )?;
             if let Some(span) = span.as_mut() {
                 span.set_args(Args::new().with("cache_entries", exec.cache_stats().entries as u64));

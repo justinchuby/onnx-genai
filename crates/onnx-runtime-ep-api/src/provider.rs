@@ -3007,6 +3007,13 @@ pub trait ExecutionProvider: Send + Sync {
         false
     }
 
+    /// Whether this provider consumes `com.microsoft::EPContext` nodes directly
+    /// inside its `custom_passes()` (as ORT Plugin EPs do via `GetCapability` +
+    /// `Compile`) instead of through the pure-Rust `load_context` trait method.
+    fn handles_ep_context_in_custom_passes(&self) -> bool {
+        false
+    }
+
     /// Normalize boundaries that must remain with this provider before an
     /// enclosing provider partitions the remaining source graph. These passes
     /// must not lower unrelated compute into provider-private operations.

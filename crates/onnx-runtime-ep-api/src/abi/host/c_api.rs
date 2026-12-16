@@ -20,7 +20,63 @@ pub(in crate::abi) fn ort_api_base() -> *const ort::OrtApiBase {
 }
 
 extern "C" fn host_get_version_string() -> *const c_char {
-    c"native-ort-plugin-host".as_ptr()
+    static VERSION: OnceLock<CString> = OnceLock::new();
+    VERSION
+        .get_or_init(|| {
+            CString::new(ort::ORT_VERSION)
+                .expect("pinned ORT_VERSION string contains no interior NUL")
+        })
+        .as_ptr()
+}
+
+#[cfg(windows)]
+pub(in crate::abi) type OrtChar = u16;
+#[cfg(not(windows))]
+pub(in crate::abi) type OrtChar = c_char;
+
+pub(in crate::abi) fn host_default_logger() -> *const ort::OrtLogger {
+    static LOGGER: u8 = 0;
+    ptr::from_ref(&LOGGER).cast()
+}
+
+pub(super) unsafe extern "C" fn host_logger_log_message(
+    logger: *const ort::OrtLogger,
+    severity: ort::OrtLoggingLevel,
+    message: *const c_char,
+    _file_path: *const OrtChar,
+    line_number: std::ffi::c_int,
+    func_name: *const c_char,
+) -> ort::OrtStatusPtr {
+    if logger.is_null() {
+        return status_error("Logger_LogMessage: logger is null; pass a live OrtLogger");
+    }
+    if severity == ort::ORT_LOGGING_LEVEL_FATAL || severity == ort::ORT_LOGGING_LEVEL_ERROR {
+        let msg = if message.is_null() {
+            ""
+        } else {
+            unsafe { CStr::from_ptr(message) }.to_str().unwrap_or("")
+        };
+        let func = if func_name.is_null() {
+            ""
+        } else {
+            unsafe { CStr::from_ptr(func_name) }.to_str().unwrap_or("")
+        };
+        eprintln!("[nxrt-plugin-ep][E] {func}:{line_number}: {msg}");
+    }
+    ptr::null_mut()
+}
+
+pub(super) unsafe extern "C" fn host_logger_get_severity(
+    logger: *const ort::OrtLogger,
+    out: *mut ort::OrtLoggingLevel,
+) -> ort::OrtStatusPtr {
+    if logger.is_null() || out.is_null() {
+        return status_error(
+            "Logger_GetLoggingSeverityLevel: null logger or output; pass live handles",
+        );
+    }
+    unsafe { *out = ort::ORT_LOGGING_LEVEL_WARNING };
+    ptr::null_mut()
 }
 
 pub(super) unsafe extern "C" fn host_get_api(version: u32) -> *const ort::OrtApi {
@@ -41,8 +97,23 @@ pub(in crate::abi) fn ort_api() -> *const ort::OrtApi {
         GetErrorMessage: Some(host_get_error_message),
         ReleaseStatus: Some(host_release_status),
         GetEpApi: Some(host_get_ep_api),
+        GetModelEditorApi: Some(host_get_model_editor_api),
+        GetExperimentalFunction: Some(host_get_experimental_function),
+        Logger_LogMessage: Some(host_logger_log_message),
+        Logger_GetLoggingSeverityLevel: Some(host_logger_get_severity),
+        CreateKeyValuePairs: Some(super::kvp::host_create_kvp),
+        AddKeyValuePair: Some(super::kvp::host_add_kvp),
+        GetKeyValue: Some(super::kvp::host_get_kvp),
+        GetKeyValuePairs: Some(super::kvp::host_get_kvps),
+        RemoveKeyValuePair: Some(super::kvp::host_remove_kvp),
+        ReleaseKeyValuePairs: Some(super::kvp::host_release_kvp),
+        CreateSessionOptions: Some(crate::abi::session_options::create_options),
+        CloneSessionOptions: Some(crate::abi::session_options::clone_options),
+        AddSessionConfigEntry: Some(crate::abi::session_options::add_entry),
+        ReleaseSessionOptions: Some(crate::abi::session_options::release_options),
         HasSessionConfigEntry: Some(crate::abi::session_options::has_entry),
         GetSessionConfigEntry: Some(crate::abi::session_options::get_entry),
+        GetSessionOptionsConfigEntries: Some(crate::abi::session_options::get_config_entries),
         GetExecutionProviderApi: Some(crate::abi::resources::get_api),
         GetOnnxTypeFromTypeInfo: Some(host_get_onnx_type_from_type_info),
         CastTypeInfoToTensorInfo: Some(host_cast_type_info_to_tensor_info),
@@ -73,8 +144,17 @@ pub(in crate::abi) fn ort_api() -> *const ort::OrtApi {
         GetValueInfoName: Some(host_get_value_info_name),
         GetValueInfoTypeInfo: Some(host_get_value_info_type_info),
         ValueInfo_GetInitializerValue: Some(host_value_info_get_initializer_value),
+        ValueInfo_GetExternalInitializerInfo: Some(host_value_info_get_external_initializer_info),
         ValueInfo_IsConstantInitializer: Some(host_value_info_is_constant_initializer),
+        ValueInfo_IsRequiredGraphInput: Some(host_value_info_is_required_graph_input),
+        ValueInfo_IsOptionalGraphInput: Some(host_value_info_is_optional_graph_input),
+        ValueInfo_IsGraphOutput: Some(host_value_info_is_graph_output),
+        ValueInfo_IsFromOuterScope: Some(host_value_info_is_from_outer_scope),
         ValueInfo_GetValueProducer: Some(host_value_info_get_value_producer),
+        ValueInfo_GetValueNumConsumers: Some(host_value_info_get_value_num_consumers),
+        ValueInfo_GetValueConsumers: Some(host_value_info_get_value_consumers),
+        Graph_GetName: Some(host_graph_get_name),
+        Graph_GetModelPath: Some(host_graph_get_model_path),
         Graph_GetOnnxIRVersion: Some(host_graph_ir_version),
         Graph_GetModelMetadata: Some(host_graph_model_metadata),
         ReleaseModelMetadata: Some(host_release_model_metadata),
@@ -96,6 +176,7 @@ pub(in crate::abi) fn ort_api() -> *const ort::OrtApi {
         Node_GetOperatorType: Some(host_node_get_operator_type),
         Node_GetDomain: Some(host_node_get_domain),
         Node_GetSinceVersion: Some(host_node_get_since_version),
+        Node_GetEpName: Some(host_node_get_ep_name),
         Node_GetNumInputs: Some(host_node_get_num_inputs),
         Node_GetInputs: Some(host_node_get_inputs),
         Node_GetNumImplicitInputs: Some(host_node_get_num_implicit_inputs),
@@ -105,6 +186,9 @@ pub(in crate::abi) fn ort_api() -> *const ort::OrtApi {
         Node_GetNumAttributes: Some(host_node_get_num_attributes),
         Node_GetAttributes: Some(host_node_get_attributes),
         Node_GetAttributeByName: Some(host_node_get_attribute_by_name),
+        CreateOpAttr: Some(host_create_op_attr),
+        ReleaseOpAttr: Some(host_release_op_attr),
+        ReleaseNode: Some(host_release_node),
         OpAttr_GetType: Some(host_op_attr_get_type),
         OpAttr_GetName: Some(host_op_attr_get_name),
         ReadOpAttr: Some(host_read_op_attr),
@@ -117,10 +201,12 @@ pub(in crate::abi) fn ort_api() -> *const ort::OrtApi {
         KernelContext_GetOutputCount: Some(host_kernel_context_output_count),
         KernelContext_GetGPUComputeStream: Some(host_kernel_context_gpu_stream),
         KernelContext_GetSyncStream: Some(host_kernel_context_sync_stream),
+        KernelContext_GetLogger: Some(host_kernel_context_get_logger),
         SyncStream_GetHandle: Some(host_sync_stream_handle),
         HardwareDevice_Type: Some(crate::abi::device::hardware_type),
         HardwareDevice_VendorId: Some(crate::abi::device::hardware_vendor),
         HardwareDevice_DeviceId: Some(crate::abi::device::hardware_id),
+        HardwareDevice_Metadata: Some(crate::abi::device::hardware_metadata),
         ..Default::default()
     })
 }
@@ -135,6 +221,12 @@ pub(super) fn ort_ep_api() -> *const ort::OrtEpApi {
         EpDevice_AddAllocatorInfo: Some(crate::abi::device::add_allocator_info),
         NodeComputeContext_NodeName: Some(host_node_compute_context_name),
         EpGraphSupportInfo_AddNodesToFuse: Some(host_ep_graph_support_info_add_nodes_to_fuse),
+        EpGraphSupportInfo_AddSingleNode: Some(host_ep_graph_support_info_add_single_node),
+        GetEnvConfigEntries: Some(super::kvp::host_get_env_config_entries),
+        SessionOptionsGetEpContextConfig: Some(host_session_options_get_ep_context_config),
+        ReleaseEpContextConfig: Some(host_release_ep_context_config),
+        EpContextConfigGetEpContextDataReadFunc: Some(host_ep_context_config_get_read_func),
+        EpContextConfigGetEpContextDataWriteFunc: Some(host_ep_context_config_get_write_func),
         MemoryInfo_GetMemoryDevice: Some(memory_info::device_from_info),
         Value_GetMemoryDevice: Some(host_value_get_memory_device),
         MemoryDevice_AreEqual: Some(memory_info::devices_equal),
@@ -144,6 +236,71 @@ pub(super) fn ort_ep_api() -> *const ort::OrtEpApi {
         MemoryDevice_GetDeviceId: Some(memory_info::device_id),
         ..Default::default()
     })
+}
+
+pub(super) fn ort_model_editor_api() -> *const ort::OrtModelEditorApi {
+    static MODEL_EDITOR_API: OnceLock<ort::OrtModelEditorApi> = OnceLock::new();
+    MODEL_EDITOR_API.get_or_init(|| ort::OrtModelEditorApi {
+        CreateNode: Some(host_model_editor_create_node),
+        ..Default::default()
+    })
+}
+
+pub(super) unsafe extern "C" fn host_get_model_editor_api() -> *const ort::OrtModelEditorApi {
+    ort_model_editor_api()
+}
+
+pub(super) unsafe extern "C" fn host_get_experimental_function(
+    _name: *const c_char,
+) -> ort::OrtExperimentalFnPtr {
+    None
+}
+
+pub(super) unsafe extern "C" fn host_session_options_get_ep_context_config(
+    session_options: *const ort::OrtSessionOptions,
+    config: *mut *mut ort::OrtEpContextConfig,
+) -> ort::OrtStatusPtr {
+    if session_options.is_null() || config.is_null() {
+        return status_error("SessionOptionsGetEpContextConfig: null session_options or config");
+    }
+    static EMPTY_CONFIG: u8 = 0;
+    unsafe { *config = ptr::from_ref(&EMPTY_CONFIG).cast_mut().cast() };
+    ptr::null_mut()
+}
+
+pub(super) unsafe extern "C" fn host_release_ep_context_config(
+    _config: *mut ort::OrtEpContextConfig,
+) {
+}
+
+pub(super) unsafe extern "C" fn host_ep_context_config_get_read_func(
+    config: *const ort::OrtEpContextConfig,
+    read_func: *mut ort::OrtReadNamedBufferFunc,
+    state: *mut *mut c_void,
+) -> ort::OrtStatusPtr {
+    if config.is_null() || read_func.is_null() || state.is_null() {
+        return status_error("EpContextConfigGetEpContextDataReadFunc: null argument");
+    }
+    unsafe {
+        *read_func = None;
+        *state = ptr::null_mut();
+    }
+    ptr::null_mut()
+}
+
+pub(super) unsafe extern "C" fn host_ep_context_config_get_write_func(
+    config: *const ort::OrtEpContextConfig,
+    write_func: *mut ort::OrtWriteNamedBufferFunc,
+    state: *mut *mut c_void,
+) -> ort::OrtStatusPtr {
+    if config.is_null() || write_func.is_null() || state.is_null() {
+        return status_error("EpContextConfigGetEpContextDataWriteFunc: null argument");
+    }
+    unsafe {
+        *write_func = None;
+        *state = ptr::null_mut();
+    }
+    ptr::null_mut()
 }
 
 // ORT's default allocator here serves small ABI metadata strings only.
@@ -1073,9 +1230,127 @@ pub(super) unsafe extern "C" fn host_value_info_get_value_producer(
     unsafe {
         *producer = value.producer.unwrap_or(ptr::null());
         if !producer_output_index.is_null() {
-            *producer_output_index = 0;
+            *producer_output_index = value.producer_output_index;
         }
     }
+    ptr::null_mut()
+}
+
+pub(super) unsafe extern "C" fn host_value_info_get_external_initializer_info(
+    value_info: *const ort::OrtValueInfo,
+    info: *mut *mut ort::OrtExternalInitializerInfo,
+) -> ort::OrtStatusPtr {
+    if value_info.is_null() || info.is_null() {
+        return status_error(
+            "ValueInfo_GetExternalInitializerInfo: null value-info or output pointer",
+        );
+    }
+    unsafe { *info = ptr::null_mut() };
+    ptr::null_mut()
+}
+
+pub(super) unsafe extern "C" fn host_value_info_is_required_graph_input(
+    value_info: *const ort::OrtValueInfo,
+    out: *mut bool,
+) -> ort::OrtStatusPtr {
+    if value_info.is_null() || out.is_null() {
+        return status_error("ValueInfo_IsRequiredGraphInput: null value-info or output pointer");
+    }
+    let v = value_from_ptr(value_info);
+    unsafe { *out = v.is_graph_input && v.initializer.is_none() };
+    ptr::null_mut()
+}
+
+pub(super) unsafe extern "C" fn host_value_info_is_optional_graph_input(
+    value_info: *const ort::OrtValueInfo,
+    out: *mut bool,
+) -> ort::OrtStatusPtr {
+    if value_info.is_null() || out.is_null() {
+        return status_error("ValueInfo_IsOptionalGraphInput: null value-info or output pointer");
+    }
+    let v = value_from_ptr(value_info);
+    unsafe { *out = v.is_graph_input && v.initializer.is_some() };
+    ptr::null_mut()
+}
+
+pub(super) unsafe extern "C" fn host_value_info_is_graph_output(
+    value_info: *const ort::OrtValueInfo,
+    out: *mut bool,
+) -> ort::OrtStatusPtr {
+    if value_info.is_null() || out.is_null() {
+        return status_error("ValueInfo_IsGraphOutput: null value-info or output pointer");
+    }
+    unsafe { *out = value_from_ptr(value_info).is_graph_output };
+    ptr::null_mut()
+}
+
+pub(super) unsafe extern "C" fn host_value_info_is_from_outer_scope(
+    value_info: *const ort::OrtValueInfo,
+    out: *mut bool,
+) -> ort::OrtStatusPtr {
+    if value_info.is_null() || out.is_null() {
+        return status_error("ValueInfo_IsFromOuterScope: null value-info or output pointer");
+    }
+    unsafe { *out = value_from_ptr(value_info).is_from_outer_scope };
+    ptr::null_mut()
+}
+
+pub(super) unsafe extern "C" fn host_value_info_get_value_num_consumers(
+    value_info: *const ort::OrtValueInfo,
+    out: *mut usize,
+) -> ort::OrtStatusPtr {
+    if value_info.is_null() || out.is_null() {
+        return status_error("ValueInfo_GetValueNumConsumers: null value-info or output pointer");
+    }
+    unsafe { *out = value_from_ptr(value_info).consumers.len() };
+    ptr::null_mut()
+}
+
+pub(super) unsafe extern "C" fn host_value_info_get_value_consumers(
+    value_info: *const ort::OrtValueInfo,
+    nodes: *mut *const ort::OrtNode,
+    input_indices: *mut i64,
+    num_consumers: usize,
+) -> ort::OrtStatusPtr {
+    if value_info.is_null() {
+        return status_error("ValueInfo_GetValueConsumers: null value-info pointer");
+    }
+    let consumers = &value_from_ptr(value_info).consumers;
+    if num_consumers < consumers.len()
+        || (!consumers.is_empty() && (nodes.is_null() || input_indices.is_null()))
+    {
+        return status_error(
+            "ValueInfo_GetValueConsumers: null or undersized output buffers; query ValueInfo_GetValueNumConsumers first",
+        );
+    }
+    for (i, &(node_ptr, input_idx)) in consumers.iter().enumerate() {
+        unsafe {
+            *nodes.add(i) = node_ptr;
+            *input_indices.add(i) = input_idx;
+        }
+    }
+    ptr::null_mut()
+}
+
+pub(super) unsafe extern "C" fn host_graph_get_name(
+    graph: *const ort::OrtGraph,
+    out: *mut *const c_char,
+) -> ort::OrtStatusPtr {
+    if graph.is_null() || out.is_null() {
+        return status_error("Graph_GetName: null graph or output pointer");
+    }
+    unsafe { *out = graph_from_ptr(graph).name.as_ptr() };
+    ptr::null_mut()
+}
+
+pub(super) unsafe extern "C" fn host_graph_get_model_path(
+    graph: *const ort::OrtGraph,
+    out: *mut *const OrtChar,
+) -> ort::OrtStatusPtr {
+    if graph.is_null() || out.is_null() {
+        return status_error("Graph_GetModelPath: null graph or output pointer");
+    }
+    unsafe { *out = graph_from_ptr(graph).model_path.as_ptr() };
     ptr::null_mut()
 }
 
@@ -1874,4 +2149,255 @@ pub(super) unsafe extern "C" fn host_ep_graph_support_info_add_nodes_to_fuse(
     });
     support.fused_groups.push((group, owns_initializers));
     ptr::null_mut()
+}
+
+pub(super) unsafe extern "C" fn host_ep_graph_support_info_add_single_node(
+    support: *mut ort::OrtEpGraphSupportInfo,
+    node: *const ort::OrtNode,
+) -> ort::OrtStatusPtr {
+    if support.is_null() || node.is_null() {
+        return status_error(
+            "EpGraphSupportInfo_AddSingleNode: null support or node pointer; pass live handles",
+        );
+    }
+    support_from_ptr(support)
+        .fused_groups
+        .push((vec![node_from_ptr(node).id], false));
+    ptr::null_mut()
+}
+
+pub(super) unsafe extern "C" fn host_node_get_ep_name(
+    node: *const ort::OrtNode,
+    out: *mut *const c_char,
+) -> ort::OrtStatusPtr {
+    if node.is_null() || out.is_null() {
+        return status_error("Node_GetEpName: null node or output pointer");
+    }
+    unsafe { *out = c"".as_ptr() };
+    ptr::null_mut()
+}
+
+pub(super) unsafe extern "C" fn host_kernel_context_get_logger(
+    context: *const ort::OrtKernelContext,
+    out: *mut *const ort::OrtLogger,
+) -> ort::OrtStatusPtr {
+    if context.is_null() || out.is_null() {
+        return status_error("KernelContext_GetLogger: null context or output pointer");
+    }
+    unsafe { *out = host_default_logger() };
+    ptr::null_mut()
+}
+
+pub(super) unsafe extern "C" fn host_create_op_attr(
+    name: *const c_char,
+    data: *const c_void,
+    len: std::ffi::c_int,
+    type_: ort::OrtOpAttrType,
+    out: *mut *mut ort::OrtOpAttr,
+) -> ort::OrtStatusPtr {
+    if name.is_null() || out.is_null() || len < 0 {
+        return status_error("CreateOpAttr: invalid name, output pointer, or negative length");
+    }
+    unsafe { *out = ptr::null_mut() };
+    let name = unsafe { CStr::from_ptr(name) }.to_owned();
+    let count = len as usize;
+    let attr = match type_ {
+        ort::ORT_OP_ATTR_INT => {
+            if data.is_null() || count == 0 {
+                return status_error("CreateOpAttr: null data for INT attribute");
+            }
+            Attribute::Int(unsafe { *(data.cast::<i64>()) })
+        }
+        ort::ORT_OP_ATTR_INTS => {
+            if count > 0 && data.is_null() {
+                return status_error("CreateOpAttr: null data for INTS attribute");
+            }
+            let slice = if count == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(data.cast::<i64>(), count) }
+            };
+            Attribute::Ints(slice.to_vec())
+        }
+        ort::ORT_OP_ATTR_FLOAT => {
+            if data.is_null() || count == 0 {
+                return status_error("CreateOpAttr: null data for FLOAT attribute");
+            }
+            Attribute::Float(unsafe { *(data.cast::<f32>()) })
+        }
+        ort::ORT_OP_ATTR_FLOATS => {
+            if count > 0 && data.is_null() {
+                return status_error("CreateOpAttr: null data for FLOATS attribute");
+            }
+            let slice = if count == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(data.cast::<f32>(), count) }
+            };
+            Attribute::Floats(slice.to_vec())
+        }
+        ort::ORT_OP_ATTR_STRING => {
+            if count > 0 && data.is_null() {
+                return status_error("CreateOpAttr: null data for STRING attribute");
+            }
+            let bytes = if count == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(data.cast::<u8>(), count) }
+            };
+            Attribute::String(bytes.to_vec())
+        }
+        ort::ORT_OP_ATTR_STRINGS => {
+            if count > 0 && data.is_null() {
+                return status_error("CreateOpAttr: null data for STRINGS attribute");
+            }
+            let ptrs = if count == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(data.cast::<*const c_char>(), count) }
+            };
+            let mut strings = Vec::with_capacity(count);
+            for &p in ptrs {
+                if p.is_null() {
+                    strings.push(Vec::new());
+                } else {
+                    strings.push(unsafe { CStr::from_ptr(p) }.to_bytes().to_vec());
+                }
+            }
+            Attribute::Strings(strings)
+        }
+        _ => {
+            return status_error(&format!(
+                "CreateOpAttr: unsupported attribute type {type_:?}"
+            ));
+        }
+    };
+    unsafe {
+        *out = Box::into_raw(Box::new(HostOpAttr { name, attr })).cast();
+    }
+    ptr::null_mut()
+}
+
+pub(super) unsafe extern "C" fn host_release_op_attr(attr: *mut ort::OrtOpAttr) {
+    if !attr.is_null() {
+        unsafe { drop(Box::from_raw(attr.cast::<HostOpAttr>())) };
+    }
+}
+
+pub(super) unsafe extern "C" fn host_model_editor_create_node(
+    operator_name: *const c_char,
+    domain_name: *const c_char,
+    node_name: *const c_char,
+    input_names: *const *const c_char,
+    input_names_len: usize,
+    output_names: *const *const c_char,
+    output_names_len: usize,
+    attributes: *mut *mut ort::OrtOpAttr,
+    attribs_len: usize,
+    out: *mut *mut ort::OrtNode,
+) -> ort::OrtStatusPtr {
+    if operator_name.is_null() || domain_name.is_null() || node_name.is_null() || out.is_null() {
+        return status_error("ModelEditorApi.CreateNode: null required string or output pointer");
+    }
+    unsafe { *out = ptr::null_mut() };
+    if (input_names_len > 0 && input_names.is_null())
+        || (output_names_len > 0 && output_names.is_null())
+        || (attribs_len > 0 && attributes.is_null())
+    {
+        return status_error(
+            "ModelEditorApi.CreateNode: non-zero array length paired with a null array pointer",
+        );
+    }
+    // Validate the full attribute array for duplicate handles before consuming
+    // any entry, matching ORT's CreateNode ownership contract.
+    if attribs_len > 1 {
+        let mut seen = std::collections::HashSet::with_capacity(attribs_len);
+        for i in 0..attribs_len {
+            let attr_ptr = unsafe { *attributes.add(i) };
+            if !attr_ptr.is_null() && !seen.insert(attr_ptr) {
+                return status_error(
+                    "ModelEditorApi.CreateNode: duplicate OrtOpAttr handle in attributes array; pass each attribute handle at most once",
+                );
+            }
+        }
+    }
+    let make_value_info = |name_ptr: *const c_char| -> Box<HostValueInfo<'static>> {
+        let name = if name_ptr.is_null() {
+            CString::default()
+        } else {
+            unsafe { CStr::from_ptr(name_ptr) }.to_owned()
+        };
+        Box::new(HostValueInfo {
+            id: onnx_runtime_ir::ValueId(0),
+            name,
+            type_info: HostTypeInfo {
+                kind: ort::ONNX_TYPE_TENSOR,
+                tensor: HostTensorTypeAndShapeInfo {
+                    dtype: ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED,
+                    dims: None,
+                    symbols: Vec::new(),
+                },
+            },
+            initializer: None,
+            producer: None,
+            producer_output_index: 0,
+            consumers: Vec::new(),
+            is_graph_input: false,
+            is_graph_output: false,
+            is_from_outer_scope: false,
+            is_constant_initializer: false,
+        })
+    };
+    let mut owned_values = Vec::with_capacity(input_names_len + output_names_len);
+    for i in 0..input_names_len {
+        let p = unsafe { *input_names.add(i) };
+        owned_values.push(make_value_info(p));
+    }
+    for i in 0..output_names_len {
+        let p = unsafe { *output_names.add(i) };
+        owned_values.push(make_value_info(p));
+    }
+    let inputs = owned_values[..input_names_len]
+        .iter()
+        .map(|v| (&**v as *const HostValueInfo).cast::<ort::OrtValueInfo>())
+        .collect();
+    let outputs = owned_values[input_names_len..]
+        .iter()
+        .map(|v| (&**v as *const HostValueInfo).cast::<ort::OrtValueInfo>())
+        .collect();
+    let mut attrs = Vec::with_capacity(attribs_len);
+    for i in 0..attribs_len {
+        let slot = unsafe { attributes.add(i) };
+        let attr_ptr = unsafe { *slot };
+        if !attr_ptr.is_null() {
+            // ModelEditorApi::CreateNode takes ownership of each OrtOpAttr and
+            // nulls the caller's slot so cleanup loops never double-free.
+            unsafe { *slot = ptr::null_mut() };
+            let owned = unsafe { Box::from_raw(attr_ptr.cast::<HostOpAttr>()) };
+            attrs.push(*owned);
+        }
+    }
+    let node = Box::new(HostNode::<'static> {
+        id: onnx_runtime_ir::NodeId(0),
+        verified_function_specialization: None,
+        function_overload: CString::default(),
+        name: unsafe { CStr::from_ptr(node_name) }.to_owned(),
+        op_type: unsafe { CStr::from_ptr(operator_name) }.to_owned(),
+        domain: unsafe { CStr::from_ptr(domain_name) }.to_owned(),
+        since_version: 1,
+        inputs,
+        implicit_inputs: Vec::new(),
+        outputs,
+        attrs,
+        subgraphs: Vec::new(),
+        owned_values,
+    });
+    unsafe { *out = Box::into_raw(node).cast() };
+    ptr::null_mut()
+}
+
+pub(super) unsafe extern "C" fn host_release_node(node: *mut ort::OrtNode) {
+    if !node.is_null() {
+        unsafe { drop(Box::from_raw(node.cast::<HostNode<'static>>())) };
+    }
 }

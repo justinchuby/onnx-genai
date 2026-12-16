@@ -79,6 +79,7 @@ pub(super) fn run_ep_scoped_passes(
     graph: &mut Graph,
     weights: &Arc<WeightStore>,
     ep: &dyn ExecutionProvider,
+    model_path: Option<&std::path::Path>,
 ) -> Result<()> {
     let mut passes = ep.partition_preparation_passes();
     passes.extend(ep.custom_passes());
@@ -87,8 +88,11 @@ pub(super) fn run_ep_scoped_passes(
     }
 
     let resolver = Arc::new(WeightStoreInitializerResolver(Arc::clone(weights)));
-    let context =
+    let mut context =
         onnx_runtime_ir::graph_rewrite::PassContext::new().with_initializer_resolver(resolver);
+    if let Some(path) = model_path {
+        context = context.with_model_path(path);
+    }
     onnx_runtime_optimizer::run_passes(graph, &passes, &context)?;
 
     // Best-effort shape refresh: the passes may have rewritten nodes whose
@@ -1145,6 +1149,7 @@ struct BuildEnvironment {
     placement_mode: BuildPlacement,
     fallback_ep: Option<Arc<dyn ExecutionProvider>>,
     execution_resources: Option<Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
+    model_path: Option<std::path::PathBuf>,
 }
 
 fn validate_native_execution_resources(
@@ -1231,6 +1236,10 @@ impl Executor {
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Cold construction carries immutable load limits and optional model path independently of execution resources."
+    )]
     pub(crate) fn build_ordered(
         graph: Graph,
         weights: Arc<WeightStore>,
@@ -1241,6 +1250,7 @@ impl Executor {
         >,
         runtime_policy: crate::SessionRuntimePolicy,
         limits: &onnx_runtime_loader::OnnxLoadLimits,
+        model_path: Option<std::path::PathBuf>,
     ) -> Result<Self> {
         Self::build_ordered_with_policy(
             graph,
@@ -1251,6 +1261,7 @@ impl Executor {
             fallback_ep,
             execution_resources.clone(),
             limits,
+            model_path,
         )
     }
 
@@ -1280,6 +1291,7 @@ impl Executor {
             fallback_ep,
             execution_resources,
             limits,
+            None,
         )
     }
 
@@ -1298,6 +1310,7 @@ impl Executor {
             std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>,
         >,
         limits: &onnx_runtime_loader::OnnxLoadLimits,
+        model_path: Option<std::path::PathBuf>,
     ) -> Result<Self> {
         use crate::hetero::{PlacementDecision, ProviderPlacement};
         use onnx_runtime_ep_api::EpId;
@@ -1337,6 +1350,7 @@ impl Executor {
                     fallback_ep,
                     node_state_scope: None,
                     execution_resources,
+                    model_path,
                 },
             );
         }
@@ -1361,6 +1375,7 @@ impl Executor {
                     fallback_ep,
                     node_state_scope: None,
                     execution_resources,
+                    model_path,
                 },
             );
         }
@@ -1384,6 +1399,7 @@ impl Executor {
                 None,
                 execution_resources.clone(),
                 limits,
+                model_path.clone(),
             ) {
                 Ok(exec) => return Ok(exec),
                 Err(error @ SessionError::OrderedProviderDeclined { .. }) => {
@@ -1418,6 +1434,7 @@ impl Executor {
                     fallback_ep,
                     node_state_scope: None,
                     execution_resources,
+                    model_path,
                 },
             );
         }
@@ -1481,6 +1498,7 @@ impl Executor {
                 None,
                 execution_resources.clone(),
                 limits,
+                model_path,
             )
         } else if let Some(cpu) = fallback_ep {
             Self::build_with_mode_and_state(
@@ -1498,6 +1516,7 @@ impl Executor {
                     fallback_ep: None,
                     node_state_scope: None,
                     execution_resources,
+                    model_path,
                 },
             )
         } else {
@@ -1583,6 +1602,7 @@ impl Executor {
                 fallback_ep: None,
                 node_state_scope: Some(child_scope),
                 execution_resources: None,
+                model_path: None,
             },
         )?;
         Ok((exec, parent_scope.ensure_inventory()))
@@ -1617,6 +1637,7 @@ impl Executor {
                 fallback_ep,
                 node_state_scope: None,
                 execution_resources,
+                model_path: None,
             },
         )
     }
@@ -1676,6 +1697,7 @@ impl Executor {
                 fallback_ep,
                 node_state_scope: Some(state),
                 execution_resources,
+                model_path: None,
             },
         )
     }
@@ -1692,6 +1714,7 @@ impl Executor {
             fallback_ep,
             node_state_scope,
             execution_resources,
+            model_path,
         } = environment;
         let BuildPlacement {
             require_cuda,
@@ -1756,6 +1779,7 @@ impl Executor {
             node_state_scope,
             execution_resources.clone(),
             &load_limits,
+            model_path,
         )
     }
 
@@ -1774,6 +1798,7 @@ impl Executor {
             std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>,
         >,
         limits: &onnx_runtime_loader::OnnxLoadLimits,
+        model_path: Option<std::path::PathBuf>,
     ) -> Result<Self> {
         ensure_provider_supports_initializer_defaults(&graph, ep.as_ref())?;
         let instance_id = issue_executor_instance_id()?;
@@ -1792,6 +1817,7 @@ impl Executor {
                 fallback_ep,
                 execution_resources,
                 node_state_scope,
+                model_path,
             },
         );
         match build {
@@ -1877,6 +1903,7 @@ impl Executor {
             placement_mode,
             fallback_ep,
             execution_resources,
+            model_path,
         } = environment;
         validate_native_execution_resources(ep.as_ref(), execution_resources.as_deref())?;
         // Bind the final loader-owned mappings once at this common cold leaf
@@ -1899,6 +1926,7 @@ impl Executor {
             placement_mode,
             fallback_ep.as_ref(),
             &load_limits,
+            model_path.as_deref(),
         )?;
         validate_native_execution_resources(ep.as_ref(), execution_resources.as_deref())?;
         // Placement and provider passes may change the graph or selected provider.
@@ -2454,6 +2482,7 @@ impl Executor {
         }: BuildPlacement,
         fallback_ep: Option<&Arc<dyn ExecutionProvider>>,
         limits: &onnx_runtime_loader::OnnxLoadLimits,
+        model_path: Option<&std::path::Path>,
     ) -> Result<Option<ExecutionProviderFallbackReport>> {
         let mut placement_span = trace_span("session.node_placement", "session");
         let requested_provider = placement_span.as_ref().map(|_| ep.name().to_string());
@@ -2483,7 +2512,16 @@ impl Executor {
         }
         let graph_before_ep_passes = graph.clone();
         let ep_pass_nodes_before = graph.num_nodes();
-        run_ep_scoped_passes(graph, weights, ep.as_ref())?;
+        run_ep_scoped_passes(graph, weights, ep.as_ref(), model_path)?;
+        if ep.handles_ep_context_in_custom_passes() {
+            let model_dir = model_path
+                .and_then(std::path::Path::parent)
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let eps: [(onnx_runtime_ep_api::EpId, &dyn ExecutionProvider); 1] =
+                [(onnx_runtime_ep_api::EpId(0), ep.as_ref())];
+            crate::epcontext::load_ep_context_nodes(graph, model_dir, &eps)?;
+        }
         let expanded =
             !exclusive && crate::hetero::legalize_declined_model_functions(graph, ep, limits)?;
         if exclusive || expanded {
@@ -2538,7 +2576,7 @@ impl Executor {
             artifact_transaction.rebind(Arc::clone(&cpu), cpu_artifact_config)?;
             *graph = graph_before_ep_passes;
             *ep = cpu;
-            run_ep_scoped_passes(graph, weights, ep.as_ref())?;
+            run_ep_scoped_passes(graph, weights, ep.as_ref(), model_path)?;
             let mut assigned_ops = BTreeSet::new();
             report.assigned_node_count = collect_executable_ops(graph, &mut assigned_ops);
             report.assigned_ops = assigned_ops.into_iter().collect();

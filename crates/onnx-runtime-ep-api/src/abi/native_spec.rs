@@ -201,6 +201,10 @@ impl NativePluginSpec {
     pub fn profile(&self) -> &NativePluginProfile {
         &self.profile
     }
+
+    pub fn options(&self) -> &PluginSessionOptions {
+        &self.options
+    }
 }
 
 /// A Native plugin spec that can only describe strict whole-session Device

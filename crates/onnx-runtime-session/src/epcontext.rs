@@ -164,6 +164,42 @@ pub fn load_ep_context_nodes(
     Ok(EpContextPlacement { handled })
 }
 
+/// Pre-validate `com.microsoft::EPContext` nodes before handing a graph to an
+/// ORT plugin EP's `GetCapability`/`Compile` callbacks: every `main_context=1`
+/// external sidecar path must pass the loader's model-relative containment and
+/// readability checks, and every `main_context=0` reference must resolve to a
+/// sibling primary `(source, partition_name)`.
+pub(crate) fn validate_ep_context_nodes_before_plugin(
+    graph: &Graph,
+    model_dir: &Path,
+) -> Result<()> {
+    let nodes: Vec<EpContextNode<'_>> = ep_context_nodes(graph).collect();
+    if nodes.is_empty() {
+        return Ok(());
+    }
+    let mut primaries: HashSet<PrimaryKey> = HashSet::new();
+    for node in nodes.iter().filter(|n| n.main_context) {
+        let _ = resolve_ep_context(model_dir, node)?;
+        primaries.insert((
+            node.source.map(str::to_owned),
+            node.partition_name.map(str::to_owned),
+        ));
+    }
+    for node in nodes.iter().filter(|n| !n.main_context) {
+        let key = (
+            node.source.map(str::to_owned),
+            node.partition_name.map(str::to_owned),
+        );
+        if !primaries.contains(&key) {
+            return Err(SessionError::DanglingEpContext {
+                source_key: node.source.map(str::to_owned),
+                partition_name: node.partition_name.map(str::to_owned),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Resolve the EP that owns `node` by its `source` key (§55.6). An unclaimed
 /// node is a clear [`EpError::NoEpForContext`] naming the missing source, never
 /// a guess.

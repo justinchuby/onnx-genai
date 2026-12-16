@@ -548,7 +548,7 @@ impl ExecutionProvider for PluginExecutionProvider {
         input_dtypes: &[DataType],
         layouts: &[TensorLayout],
     ) -> KernelMatch {
-        if is_plugin_fused(op) {
+        if is_plugin_fused(op) || (op.op_type == "EPContext" && op.domain() == "com.microsoft") {
             return KernelMatch::Supported {
                 workspace_planning: onnx_runtime_ep_api::WorkspacePlanning::Metadata,
                 cost: onnx_runtime_ep_api::Cost::ZERO,
@@ -795,6 +795,10 @@ impl ExecutionProvider for PluginExecutionProvider {
 
     fn requires_exclusive_graph_claim(&self) -> bool {
         !self.allows_cpu_fallback()
+    }
+
+    fn handles_ep_context_in_custom_passes(&self) -> bool {
+        true
     }
 
     fn custom_passes(&self) -> Vec<Box<dyn OptimizationPass>> {
@@ -1064,6 +1068,10 @@ impl OptimizationPass for PluginFusionPass {
         let min_net_score = self.min_net_score;
 
         let mut final_groups = Vec::new();
+        let mut final_ep_context: Vec<(
+            onnx_runtime_ep_api::abi::SubgraphClaim,
+            onnx_runtime_ep_api::abi::PluginEpContextNode,
+        )> = Vec::new();
         for round in 0..=MAX_EXCLUSIVE_MODEL_FUNCTION_EXPANSION_ROUNDS {
             let has_model_function_calls = crate::hetero::contains_model_function_calls(graph);
             let can_expand_declined_functions = !allow_cpu_fallback
@@ -1101,10 +1109,11 @@ impl OptimizationPass for PluginFusionPass {
                         spec.device_label(),
                         self.cpu.clone(),
                         requirement,
+                        ctx.model_path(),
                     )
                 }
             } else {
-                PluginExecutionPlan::compile_with_device_label(
+                PluginExecutionPlan::compile_with_device_label_and_model_path(
                     plugin_graph,
                     ctx.initializer_resolver(),
                     library,
@@ -1112,11 +1121,13 @@ impl OptimizationPass for PluginFusionPass {
                     spec.device_label(),
                     self.cpu.clone(),
                     requirement,
+                    ctx.model_path(),
                 )
             }
             .map_err(|err| OptimizerError::Fusion(format!("{err}")))?;
 
             let mut groups = Vec::new();
+            let mut staged_ep_context = Vec::new();
             let mut accepted = Vec::new();
             let mut declined = Vec::new();
             for (index, claim) in claims.iter().enumerate() {
@@ -1178,6 +1189,9 @@ impl OptimizationPass for PluginFusionPass {
                 // precedence over the Host profile's default trace ordinal.
                 node.device = Some(DeviceId::new(spec.device_type(), device_index));
                 groups.push((claim.node_ids.clone(), node));
+                if let Some(ctx_node) = plan.ep_context_nodes().get(index).and_then(Clone::clone) {
+                    staged_ep_context.push((claim.clone(), ctx_node));
+                }
                 accepted.push(ClaimDecisionAudit {
                     estimate,
                     reason: if staged_partitions {
@@ -1243,11 +1257,26 @@ impl OptimizationPass for PluginFusionPass {
                 annotate_plugin_fusion_decisions(&accepted, &declined, min_net_score);
             }
             final_groups = groups;
+            final_ep_context = staged_ep_context;
             break;
         }
         let groups = final_groups;
         if groups.is_empty() {
             return Ok(());
+        }
+        // Standard ORT EPContext dump contract: write `*_ctx.onnx` only after
+        // placement accepts the claims, using only accepted partitions.
+        if spec.options().get("ep.context_enable") == Some("1") && !final_ep_context.is_empty() {
+            write_plugin_ep_context_model(
+                graph,
+                &final_ep_context,
+                spec.options().get("ep.context_file_path"),
+                ctx.model_path(),
+                ctx.initializer_resolver(),
+            )
+            .map_err(|err| {
+                OptimizerError::Fusion(format!("write plugin EPContext model: {err}"))
+            })?;
         }
         let graph_outputs = graph.outputs().iter().copied().collect::<HashSet<_>>();
         // Declare the domain these fused nodes live in. While they were
@@ -1286,6 +1315,167 @@ fn boundary_bytes(graph: &Graph, claim: &onnx_runtime_ep_api::abi::SubgraphClaim
             };
             total.checked_add(bytes as u64)
         })
+}
+
+/// Serialize a plugin-compiled `*_ctx.onnx` model using the `EPContext` nodes
+/// emitted by `OrtEp::Compile` for accepted partitions.
+fn write_plugin_ep_context_model(
+    source_graph: &Graph,
+    accepted_ep_context: &[(
+        onnx_runtime_ep_api::abi::SubgraphClaim,
+        onnx_runtime_ep_api::abi::PluginEpContextNode,
+    )],
+    explicit_path: Option<&str>,
+    model_path: Option<&std::path::Path>,
+    initializer_resolver: Option<&dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
+) -> std::result::Result<(), String> {
+    let out_path = if let Some(path) = explicit_path.filter(|p| !p.is_empty()) {
+        std::path::PathBuf::from(path)
+    } else if let Some(orig) = model_path {
+        let stem = orig.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
+        orig.with_file_name(format!("{stem}_ctx.onnx"))
+    } else {
+        std::path::PathBuf::from("model_ctx.onnx")
+    };
+
+    let mut ctx_graph = source_graph.clone();
+    // Map each value name to its live ValueId in ctx_graph so the plugin's
+    // EPContext node binds to the exact boundary values.
+    let mut name_to_id = std::collections::HashMap::new();
+    for (id, value) in ctx_graph.values().iter() {
+        if let Some(name) = value.name.as_deref().filter(|n| !n.is_empty()) {
+            name_to_id.insert(name.to_owned(), id);
+        }
+    }
+
+    let mut has_ms_domain = false;
+    let mut ctx_groups = Vec::new();
+    for (claim, ctx_node) in accepted_ep_context {
+        let non_init_inputs: Vec<onnx_runtime_ir::ValueId> = claim
+            .input_values
+            .iter()
+            .copied()
+            .filter(|id| !ctx_graph.is_constant_initializer(*id))
+            .collect();
+        let resolved_inputs: Vec<Option<onnx_runtime_ir::ValueId>> = if !ctx_node.inputs.is_empty()
+            && ctx_node
+                .inputs
+                .iter()
+                .all(|n| n.is_empty() || name_to_id.contains_key(n))
+        {
+            ctx_node
+                .inputs
+                .iter()
+                .map(|n| {
+                    if n.is_empty() {
+                        None
+                    } else {
+                        name_to_id.get(n).copied()
+                    }
+                })
+                .collect()
+        } else {
+            non_init_inputs.into_iter().map(Some).collect()
+        };
+        let resolved_outputs: Vec<onnx_runtime_ir::ValueId> = if !ctx_node.outputs.is_empty()
+            && ctx_node.outputs.iter().all(|n| name_to_id.contains_key(n))
+        {
+            ctx_node
+                .outputs
+                .iter()
+                .filter_map(|n| name_to_id.get(n).copied())
+                .collect()
+        } else {
+            claim.output_values.clone()
+        };
+
+        let mut replacement = Node::new(
+            NodeId(0),
+            ctx_node.op_type.clone(),
+            resolved_inputs,
+            resolved_outputs,
+        );
+        replacement.set_domain(ctx_node.domain.clone());
+        replacement.name = ctx_node.name.clone();
+        for (k, v) in &ctx_node.attributes {
+            replacement.attributes.insert(k.clone(), v.clone());
+        }
+        // Materialize the com.microsoft::EPContext schema default (`main_context = 1`)
+        // when the plugin omitted it on a primary node, matching ORT Graph::Resolve.
+        if ctx_node.domain == "com.microsoft" && ctx_node.op_type == "EPContext" {
+            has_ms_domain = true;
+            replacement
+                .attributes
+                .entry("main_context".to_string())
+                .or_insert(Attribute::Int(1));
+        } else if ctx_node.domain == "com.microsoft" {
+            has_ms_domain = true;
+        }
+        ctx_groups.push((claim.node_ids.clone(), replacement));
+    }
+    let graph_outputs: HashSet<_> = ctx_graph.outputs().iter().copied().collect();
+    if has_ms_domain {
+        ctx_graph.ensure_opset_import("com.microsoft", 1);
+    }
+    ctx_graph.replace_node_groups(ctx_groups, &graph_outputs);
+
+    // Prune initializers no longer consumed by any remaining node, explicit
+    // output, or lexical capture of a surviving subgraph (weights inside
+    // compiled partitions now live in the EPContext payload / sidecar bin).
+    let mut used_values = HashSet::new();
+    for node in ctx_graph.nodes().values() {
+        used_values.extend(node.input_values());
+    }
+    for captured in ctx_graph.captured_inputs_by_node().values() {
+        used_values.extend(captured.iter().copied());
+    }
+    used_values.extend(ctx_graph.outputs().iter().copied());
+    let unused_inits: Vec<onnx_runtime_ir::ValueId> = ctx_graph
+        .initializers()
+        .keys()
+        .copied()
+        .filter(|id| !used_values.contains(id))
+        .collect();
+    for id in unused_inits {
+        ctx_graph.remove_initializer(id);
+    }
+    // Materialize surviving external initializers (e.g., partial dumps with
+    // retained CPU fallback nodes or captured subgraphs) so encode_model can
+    // serialize them without a separate WeightStore.
+    if let Some(resolver) = initializer_resolver {
+        let external_inits: Vec<(onnx_runtime_ir::ValueId, onnx_runtime_ir::WeightRef)> = ctx_graph
+            .initializers()
+            .iter()
+            .filter(|(_, w)| matches!(w, onnx_runtime_ir::WeightRef::External { .. }))
+            .map(|(&id, w)| (id, w.clone()))
+            .collect();
+        for (id, weight) in external_inits {
+            if let onnx_runtime_ir::WeightRef::External { dtype, dims, .. } = &weight
+                && let Some(bytes) = resolver.retained_bytes(&weight)
+            {
+                let name = ctx_graph.value(id).name.clone();
+                ctx_graph.set_initializer(
+                    id,
+                    onnx_runtime_ir::WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData {
+                        name,
+                        dtype: *dtype,
+                        dims: dims.clone(),
+                        data: bytes,
+                        strings: Arc::new(Vec::new()),
+                    })),
+                );
+            }
+        }
+    }
+
+    let bytes = onnx_runtime_loader::encode_model(&onnx_runtime_loader::Model::new(&ctx_graph))
+        .map_err(|e| format!("encode EPContext model '{}': {e}", out_path.display()))?;
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create dir '{}': {e}", parent.display()))?;
+    }
+    std::fs::write(&out_path, bytes).map_err(|e| format!("write '{}': {e}", out_path.display()))?;
+    Ok(())
 }
 
 fn annotate_plugin_fusion_decisions(

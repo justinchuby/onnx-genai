@@ -386,6 +386,18 @@ pub struct SubgraphClaim {
     pub meta_def: Option<String>,
 }
 
+/// Metadata for a single `com.microsoft::EPContext` node emitted by an ORT
+/// plugin EP during `OrtEp::Compile` when `ep.context_enable=1`.
+#[derive(Clone, Debug)]
+pub struct PluginEpContextNode {
+    pub name: String,
+    pub op_type: String,
+    pub domain: String,
+    pub inputs: Vec<String>,
+    pub outputs: Vec<String>,
+    pub attributes: Vec<(String, onnx_runtime_ir::Attribute)>,
+}
+
 /// A compiled ORT plugin-EP subgraph that can be dispatched by the native executor.
 ///
 /// ORT plugin EPs return opaque `OrtNodeComputeInfo` callbacks instead of native
@@ -397,6 +409,7 @@ pub struct PluginExecutionPlan {
     #[allow(dead_code)]
     inner: Arc<PluginRuntime>,
     kernels: Vec<Arc<PluginKernelShared>>,
+    ep_context_nodes: Vec<Option<PluginEpContextNode>>,
 }
 
 /// A pinned native plugin image shared by one provider's compile and allocation paths.
@@ -768,6 +781,32 @@ impl PluginExecutionPlan {
         host_provider: Arc<dyn ExecutionProvider>,
         requirement: PluginClaimRequirement,
     ) -> Result<(Vec<SubgraphClaim>, Self)> {
+        Self::compile_with_device_label_and_model_path(
+            graph,
+            initializer_resolver,
+            library,
+            registration_name,
+            device_label,
+            host_provider,
+            requirement,
+            None,
+        )
+    }
+
+    /// Like [`Self::compile_with_device_label`], also threading `model_path` to
+    /// `OrtApi::Graph_GetModelPath` so plugin EPs can resolve relative external
+    /// artifacts (such as `embed_mode=0` EPContext binaries).
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_with_device_label_and_model_path(
+        graph: &Graph,
+        initializer_resolver: Option<&dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
+        library: &PluginLibrary,
+        registration_name: Option<&CStr>,
+        device_label: impl Into<String>,
+        host_provider: Arc<dyn ExecutionProvider>,
+        requirement: PluginClaimRequirement,
+        model_path: Option<&Path>,
+    ) -> Result<(Vec<SubgraphClaim>, Self)> {
         Self::compile_checked(
             graph,
             initializer_resolver,
@@ -777,6 +816,7 @@ impl PluginExecutionPlan {
             host_provider,
             requirement,
             false,
+            model_path,
         )
     }
 
@@ -837,6 +877,7 @@ impl PluginExecutionPlan {
                 device_label,
                 host_provider,
                 PluginClaimRequirement::AtLeastOneNode,
+                None,
             )
         }
     }
@@ -851,6 +892,7 @@ impl PluginExecutionPlan {
         device_label: impl Into<String>,
         host_provider: Arc<dyn ExecutionProvider>,
         requirement: PluginClaimRequirement,
+        model_path: Option<&Path>,
     ) -> Result<(Vec<SubgraphClaim>, Self)> {
         Self::compile_checked(
             graph,
@@ -861,6 +903,7 @@ impl PluginExecutionPlan {
             host_provider,
             requirement,
             true,
+            model_path,
         )
     }
 
@@ -884,6 +927,7 @@ impl PluginExecutionPlan {
             host_provider,
             PluginClaimRequirement::CompleteTensorBody,
             false,
+            None,
         )?;
         let kernel = plan.kernel(0).ok_or_else(|| EpError::KernelFailed(
             "complete plugin tensor body has no compiled kernel; rebuild the plugin's compile callbacks".into()
@@ -901,6 +945,7 @@ impl PluginExecutionPlan {
         host_provider: Arc<dyn ExecutionProvider>,
         requirement: PluginClaimRequirement,
         explicit_extents: bool,
+        model_path: Option<&Path>,
     ) -> Result<(Vec<SubgraphClaim>, Self)> {
         if host_provider.device_type() != onnx_runtime_ir::DeviceType::Cpu {
             return Err(EpError::KernelFailed(format!(
@@ -926,10 +971,11 @@ impl PluginExecutionPlan {
             )),
             _ => None,
         };
-        let host = HostGraph::new(
+        let host = HostGraph::new_with_model_path(
             graph,
             host_provider.resource_domain().cloned(),
             initializer_resolver,
+            model_path,
         )
         .map_err(|reason| EpError::EpLoadFailed {
             path: library_path.to_path_buf(),
@@ -1025,6 +1071,7 @@ impl PluginExecutionPlan {
                     Self {
                         inner: Arc::new(runtime),
                         kernels: Vec::new(),
+                        ep_context_nodes: Vec::new(),
                     },
                 ));
             }
@@ -1085,11 +1132,12 @@ impl PluginExecutionPlan {
         let mut input_bindings = Vec::with_capacity(claims.len());
         for (index, claim) in claims.iter_mut().enumerate() {
             let mut compile_claim = claim.clone();
-            let mut subgraph = HostGraph::new_for_claim(
+            let mut subgraph = HostGraph::new_for_claim_with_model_path(
                 graph,
                 claim,
                 host.resource_domain.clone(),
                 initializer_resolver,
+                model_path,
             )
             .map_err(|reason| EpError::EpLoadFailed {
                 path: library_path.to_path_buf(),
@@ -1149,6 +1197,19 @@ impl PluginExecutionPlan {
             .copied()
             .filter(|info| !info.is_null())
             .collect();
+        // Reclaim any plugin-emitted EPContext OrtNodes before checking status
+        // so error paths never leak heap allocations created by ModelEditorApi.
+        let captured_ep_context_nodes: Vec<Option<PluginEpContextNode>> = ep_context_nodes
+            .into_iter()
+            .map(|node_ptr| {
+                if node_ptr.is_null() {
+                    return None;
+                }
+                // SAFETY: non-null entries were allocated by host_model_editor_create_node.
+                let boxed = unsafe { Box::from_raw(node_ptr.cast::<HostNode<'static>>()) };
+                Some(boxed.into_plugin_ep_context_node())
+            })
+            .collect();
         check_status(library_path, "OrtEp.Compile", status)?;
         if infos.iter().any(|info| info.is_null()) {
             return Err(EpError::EpLoadFailed {
@@ -1201,7 +1262,14 @@ impl PluginExecutionPlan {
                 device_contract: contract.cloned(),
             }));
         }
-        Ok((claims, Self { inner, kernels }))
+        Ok((
+            claims,
+            Self {
+                inner,
+                kernels,
+                ep_context_nodes: captured_ep_context_nodes,
+            },
+        ))
     }
 
     /// Return a runnable kernel for the claim at `index`.
@@ -1209,6 +1277,12 @@ impl PluginExecutionPlan {
         self.kernels.get(index).map(|shared| PluginCompiledKernel {
             shared: Arc::clone(shared),
         })
+    }
+
+    /// Plugin-emitted `EPContext` nodes returned by `OrtEp::Compile`, aligned
+    /// with the compiled claims.
+    pub fn ep_context_nodes(&self) -> &[Option<PluginEpContextNode>] {
+        &self.ep_context_nodes
     }
 
     /// Number of fused subgraph compute calls observed through this plan.
