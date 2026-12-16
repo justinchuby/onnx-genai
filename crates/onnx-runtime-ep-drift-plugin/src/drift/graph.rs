@@ -284,6 +284,7 @@ pub(crate) fn diagnose_source_rejection(graph: &Graph) -> String {
                         && crate::linear_attention::Spec::parse(node, version).is_ok())
                     || crate::gather_elements::is_gather_elements(node, version)
                     || crate::scatter::is_scatter_elements(node, version)
+                    || crate::scatter::is_tensor_scatter(node, version)
                     || onnx_runtime_ir::packed_matmul::is_transposed_gemm(graph, node)
                     || (node.op_type == "ConstantOfShape"
                         && matches!(
@@ -376,6 +377,7 @@ pub(crate) fn has_gpu_compute(graph: &Graph) -> bool {
         };
         crate::attention::AttentionSpec::parse(node, version).is_some()
             || crate::scatter::is_scatter_elements(node, version)
+            || crate::scatter::is_tensor_scatter(node, version)
             || crate::causal_conv::matches(node, version)
             || crate::linear_attention::matches(node, version)
             || onnx_runtime_ir::packed_matmul::is_transposed_gemm(graph, node)
@@ -441,6 +443,7 @@ pub(crate) fn admits_source(graph: &Graph) -> bool {
                     && crate::linear_attention::Spec::parse(node, version).is_ok())
                 || crate::gather_elements::is_gather_elements(node, version)
                 || crate::scatter::is_scatter_elements(node, version)
+                || crate::scatter::is_tensor_scatter(node, version)
                 || onnx_runtime_ir::packed_matmul::is_transposed_gemm(graph, node)
                 || (node.op_type == "ConstantOfShape"
                     && matches!(
@@ -948,12 +951,18 @@ fn flat_scatter_cache_layouts(graph: &Graph) -> Result<HashMap<ValueId, Tensor>>
     let mut layouts = HashMap::new();
     for node in graph.nodes().values() {
         let opset = graph.effective_opset(node).unwrap_or(0);
-        let ([Some(data), Some(_), Some(_)], [Some(output)]) = (node.inputs(), node.outputs())
-        else {
+        let is_elements = crate::scatter::is_scatter_elements(node, opset);
+        let is_tensor = crate::scatter::is_tensor_scatter(node, opset);
+        if !is_elements && !is_tensor {
+            continue;
+        }
+        let Some(Some(data)) = node.inputs().first() else {
             continue;
         };
-        if !crate::scatter::is_scatter_elements(node, opset)
-            || !graph.inputs().contains(data)
+        let [Some(output)] = node.outputs() else {
+            continue;
+        };
+        if !graph.inputs().contains(data)
             || graph.outputs().contains(data)
             || graph.consumers(*data).as_slice() != [node.id()]
             || !graph.outputs().contains(output)
@@ -971,7 +980,11 @@ fn flat_scatter_cache_layouts(graph: &Graph) -> Result<HashMap<ValueId, Tensor>>
         if shape != logical_shape(graph, *output)? {
             continue;
         }
-        let axis = crate::scatter::elements_axis(node, shape.len());
+        let axis = if is_tensor {
+            crate::scatter::tensor_scatter_axis_mode(node, shape.len()).map(|(axis, _)| axis)
+        } else {
+            crate::scatter::elements_axis(node, shape.len())
+        };
         let supported = match (shape.as_slice(), axis) {
             ([1, _, _, channels], Some(2)) => {
                 let [Some(query), Some(key), Some(value), Some(mask)] = consumer.inputs() else {
@@ -2356,54 +2369,94 @@ fn compile_graph(
         };
         let prod = graph.node(prod_id);
         let opset = graph.effective_opset(prod).unwrap_or(0);
-        if !crate::scatter::is_scatter_elements(prod, opset)
-            || !prod.overload.is_empty()
-            || prod.has_runtime_artifact()
-            || prod
+        if !prod.overload.is_empty() || prod.has_runtime_artifact() {
+            continue;
+        }
+        let is_tensor_scatter = crate::scatter::is_tensor_scatter(prod, opset);
+        let is_elements = crate::scatter::is_scatter_elements(prod, opset)
+            && !prod
                 .attr("reduction")
                 .and_then(|v| v.as_str())
-                .is_some_and(|r| r != "none")
-        {
+                .is_some_and(|r| r != "none");
+        if !is_tensor_scatter && !is_elements {
             continue;
         }
-        let [Some(data), Some(indices), Some(updates)] = prod.inputs() else {
-            continue;
+        let (data, updates, indices_opt) = if is_tensor_scatter {
+            match prod.inputs() {
+                [Some(data), Some(updates)] => (*data, *updates, None),
+                [Some(data), Some(updates), opt_idx] => (*data, *updates, *opt_idx),
+                _ => continue,
+            }
+        } else {
+            let [Some(data), Some(indices), Some(updates)] = prod.inputs() else {
+                continue;
+            };
+            (*data, *updates, Some(*indices))
         };
-        if !graph.inputs().contains(data)
-            || graph.outputs().contains(data)
-            || graph.consumers(*data).as_slice() != [prod_id]
+        if !graph.inputs().contains(&data)
+            || graph.outputs().contains(&data)
+            || graph.uses(data).as_slice() != [(prod_id, 0)]
         {
             continue;
         }
-        let dtype = graph.value(*data).dtype();
-        let narrow = packed_update_casts.contains_key(updates);
-        if !matches!(
-            (dtype, narrow),
-            (DataType::Float16 | DataType::Float8E4M3FN, true) | (DataType::Float32, false)
-        ) {
+        let dtype = graph.value(data).dtype();
+        let narrow = packed_update_casts.contains_key(&updates);
+        let dtype_ok = if is_tensor_scatter {
+            matches!(
+                (dtype, narrow),
+                (DataType::Float16 | DataType::Float8E4M3FN, _)
+                    | (DataType::Float32 | DataType::BFloat16, false)
+            )
+        } else {
+            matches!(
+                (dtype, narrow),
+                (DataType::Float16 | DataType::Float8E4M3FN, true) | (DataType::Float32, false)
+            )
+        };
+        if !dtype_ok {
             continue;
         }
         let (Ok(shape), Ok(upd_shape)) =
-            (logical_shape(graph, *data), logical_shape(graph, *updates))
+            (logical_shape(graph, data), logical_shape(graph, updates))
         else {
             continue;
         };
-        let Some(axis) = crate::scatter::elements_axis(prod, shape.len()) else {
-            continue;
-        };
-        let idx_src = graph
-            .value(*indices)
-            .producer()
-            .and_then(|pid| {
-                let pn = graph.node(pid);
-                scatter_index_expand(graph, pn, graph.effective_opset(pn).unwrap_or(0))
-                    .map(|(src, _, _)| src)
-            })
-            .unwrap_or(*indices);
-        let Ok(idx_shape) = logical_shape(graph, idx_src) else {
-            continue;
+        let axis = if is_tensor_scatter {
+            let Some((axis, _)) = crate::scatter::tensor_scatter_axis_mode(prod, shape.len())
+            else {
+                continue;
+            };
+            axis
+        } else {
+            let Some(axis) = crate::scatter::elements_axis(prod, shape.len()) else {
+                continue;
+            };
+            axis
         };
         let upd_rows = upd_shape.get(axis).copied().unwrap_or(0);
+        let index_ok = if is_tensor_scatter {
+            upd_rows >= 1
+                && upd_rows <= shape[axis]
+                && indices_opt.is_none_or(|idx| {
+                    graph.value(idx).dtype() == DataType::Int64
+                        && logical_shape(graph, idx).is_ok_and(|s| s == [shape[0]])
+                })
+        } else {
+            let indices = indices_opt.expect("ScatterElements indices");
+            let idx_src = graph
+                .value(indices)
+                .producer()
+                .and_then(|pid| {
+                    let pn = graph.node(pid);
+                    scatter_index_expand(graph, pn, graph.effective_opset(pn).unwrap_or(0))
+                        .map(|(src, _, _)| src)
+                })
+                .unwrap_or(indices);
+            let Ok(idx_shape) = logical_shape(graph, idx_src) else {
+                continue;
+            };
+            upd_rows >= 1 && onnx_runtime_ir::checked_numel(&idx_shape) == Some(upd_rows)
+        };
         let direct_metal_unified = cfg!(all(target_os = "macos", target_arch = "aarch64"))
             && device_info.capabilities
                 & u64::from(
@@ -2423,11 +2476,10 @@ fn compile_graph(
         let flat_output = lowered_output.is_some_and(|t| matches!(t.shape(), [1, 1, 1, _]));
         if direct_metal_unified
             && flat_output
-            && upd_rows >= 1
-            && onnx_runtime_ir::checked_numel(&idx_shape) == Some(upd_rows)
+            && index_ok
             && shape == logical_shape(graph, out_id).unwrap_or_default()
         {
-            aliased_inputs.insert(*data);
+            aliased_inputs.insert(data);
             in_place_scatter_outputs.insert(out_id);
         }
     }
@@ -2749,6 +2801,7 @@ fn compile_graph(
     let mut failed = Vec::new();
     let mut broadcast_indices = HashMap::new();
     let mut checked_scatter_indices = std::collections::HashSet::new();
+    let mut checked_tensor_scatter_indices = std::collections::HashSet::new();
     let mut projection_views = HashMap::new();
     let mut recurrent_value_views = HashMap::new();
     let mut shared_mask_bounds = HashMap::new();
@@ -4258,11 +4311,12 @@ fn compile_graph(
         }
     }
     let mut scatter_pairs: HashMap<NodeId, (NodeId, NodeId)> = HashMap::new();
+    let mut tensor_scatter_pairs: HashMap<NodeId, (NodeId, NodeId)> = HashMap::new();
     {
-        // Pair single-token KV `ScatterElements` nodes sharing identical index,
-        // axis, cache shape, update shape, dtype, and narrow_updates into one
-        // 2-output shader, anchoring on the later node in topological order so
-        // both updates are ready.
+        // Pair single-token KV `ScatterElements` and `TensorScatter` nodes sharing
+        // identical index, axis, cache shape, update shape, dtype, and narrow_updates
+        // into one 2-output shader, anchoring on the later node in topological order
+        // so both updates are ready.
         let order_pos: HashMap<NodeId, usize> = order
             .iter()
             .enumerate()
@@ -4273,18 +4327,94 @@ fn compile_graph(
             (ValueId, usize, Vec<usize>, Vec<usize>, DataType, bool, bool),
             Vec<NodeId>,
         > = HashMap::new();
+        #[allow(clippy::type_complexity)]
+        let mut ts_by_key: HashMap<
+            (
+                Option<ValueId>,
+                usize,
+                bool,
+                Vec<usize>,
+                Vec<usize>,
+                DataType,
+                bool,
+                bool,
+            ),
+            Vec<NodeId>,
+        > = HashMap::new();
         for &nid in &order {
             if skipped_views.contains(&nid) {
                 continue;
             }
             let node = graph.node(nid);
             let version = graph.effective_opset(node).unwrap_or(0);
-            if !node.is_default_domain()
-                || node.op_type != "ScatterElements"
-                || version < 11
-                || !node.overload.is_empty()
-                || node.has_runtime_artifact()
+            if !node.is_default_domain() || !node.overload.is_empty() || node.has_runtime_artifact()
             {
+                continue;
+            }
+            if crate::scatter::is_tensor_scatter(node, version) {
+                let (data, updates, indices_opt) = match node.inputs() {
+                    [Some(data), Some(updates)] => (*data, *updates, None),
+                    [Some(data), Some(updates), opt_idx] => (*data, *updates, *opt_idx),
+                    _ => continue,
+                };
+                let [Some(output)] = node.outputs() else {
+                    continue;
+                };
+                let dtype = graph.value(data).dtype();
+                let narrow = packed_update_casts.contains_key(&updates);
+                if !matches!(
+                    (dtype, narrow),
+                    (DataType::Float16 | DataType::Float8E4M3FN, _)
+                        | (DataType::Float32 | DataType::BFloat16, false)
+                ) {
+                    continue;
+                }
+                let (Ok(shape), Ok(upd_shape)) =
+                    (logical_shape(graph, data), logical_shape(graph, updates))
+                else {
+                    continue;
+                };
+                let Some((axis, circular)) =
+                    crate::scatter::tensor_scatter_axis_mode(node, shape.len())
+                else {
+                    continue;
+                };
+                let align = match dtype {
+                    DataType::Float8E4M3FN => 16,
+                    DataType::Float16 => 8,
+                    _ => 4,
+                };
+                let inner_elems = onnx_runtime_ir::checked_numel(&shape[axis + 1..]).unwrap_or(0);
+                let upd_rows = upd_shape.get(axis).copied().unwrap_or(0);
+                if axis + 1 >= shape.len()
+                    || !inner_elems.is_multiple_of(align)
+                    || upd_rows == 0
+                    || upd_rows > shape[axis]
+                    || shape != logical_shape(graph, *output).unwrap_or_default()
+                    || indices_opt.is_some_and(|idx| {
+                        graph.value(idx).dtype() != DataType::Int64
+                            || logical_shape(graph, idx).ok().as_deref() != Some(&[shape[0]][..])
+                    })
+                {
+                    continue;
+                }
+                let in_place = in_place_scatter_outputs.contains(output);
+                ts_by_key
+                    .entry((
+                        indices_opt,
+                        axis,
+                        circular,
+                        shape,
+                        upd_shape,
+                        dtype,
+                        narrow,
+                        in_place,
+                    ))
+                    .or_default()
+                    .push(nid);
+                continue;
+            }
+            if node.op_type != "ScatterElements" || version < 11 {
                 continue;
             }
             let ([Some(data), Some(indices), Some(updates)], [Some(output)]) =
@@ -4351,7 +4481,7 @@ fn compile_graph(
                 let a_used_before_b = graph
                     .consumers(out_a)
                     .into_iter()
-                    .any(|cid| order_pos.get(&cid).is_some_and(|&p| p < order_pos[&b]));
+                    .any(|cid| order_pos.get(&cid).is_some_and(|&p| p <= order_pos[&b]));
                 if a_used_before_b {
                     continue;
                 }
@@ -4359,8 +4489,26 @@ fn compile_graph(
                 scatter_pairs.insert(b, (a, b));
             }
         }
+        for (_, ids) in ts_by_key {
+            for chunk in ids.chunks_exact(2) {
+                let (a, b) = (chunk[0], chunk[1]);
+                let out_a = graph.node(a).outputs()[0].unwrap();
+                let a_used_before_b = graph
+                    .consumers(out_a)
+                    .into_iter()
+                    .any(|cid| order_pos.get(&cid).is_some_and(|&p| p <= order_pos[&b]));
+                if a_used_before_b {
+                    continue;
+                }
+                skipped_views.insert(a);
+                tensor_scatter_pairs.insert(b, (a, b));
+            }
+        }
         if graph_timer().is_some() {
-            eprintln!("drift-scatter-pairs count={}", scatter_pairs.len());
+            eprintln!(
+                "drift-scatter-pairs count={}",
+                scatter_pairs.len() + tensor_scatter_pairs.len()
+            );
         }
     }
     let mut visibility_bounds = HashMap::new();
@@ -5225,6 +5373,85 @@ MAIN_FUNCTION($0) {{
                 exp_b,
                 report_invalid,
                 packed_update_casts.contains_key(ua),
+            )
+            .map_err(|error| unsupported(nb, error))?;
+            if let Some(status) = status {
+                failed.push(status);
+            }
+            values.insert(out_a, va);
+            values.insert(out_b, vb);
+            continue;
+        }
+        if let Some((sa_id, sb_id)) = tensor_scatter_pairs.remove(&id) {
+            let na = graph.node(sa_id);
+            let nb = graph.node(sb_id);
+            let (da, ua, idx_opt) = match na.inputs() {
+                [Some(d), Some(u)] => (*d, *u, None),
+                [Some(d), Some(u), opt] => (*d, *u, *opt),
+                _ => return Err(unsupported(na, "paired TensorScatter missing inputs")),
+            };
+            let (db, ub) = match nb.inputs() {
+                [Some(d), Some(u)] | [Some(d), Some(u), _] => (*d, *u),
+                _ => return Err(unsupported(nb, "paired TensorScatter missing inputs")),
+            };
+            let out_a = na.outputs()[0].expect("paired tensor_scatter output a");
+            let out_b = nb.outputs()[0].expect("paired tensor_scatter output b");
+            let ua_src = packed_update_casts.get(&ua).copied().unwrap_or(ua);
+            let ub_src = packed_update_casts.get(&ub).copied().unwrap_or(ub);
+            let in_place = in_place_scatter_outputs.contains(&out_a)
+                && in_place_scatter_outputs.contains(&out_b);
+            let data_a = if in_place {
+                None
+            } else {
+                Some(bind_value(graph, &mut builder, &mut values, da)?)
+            };
+            let data_b = if in_place {
+                None
+            } else {
+                Some(bind_value(graph, &mut builder, &mut values, db)?)
+            };
+            let idx_val = idx_opt
+                .map(|i| bind_value(graph, &mut builder, &mut values, i))
+                .transpose()?;
+            let upd_a = bind_value(graph, &mut builder, &mut values, ua_src)?;
+            let upd_b = bind_value(graph, &mut builder, &mut values, ub_src)?;
+            let shape = logical_shape(graph, da)?;
+            let idx_shape = idx_opt.map(|i| logical_shape(graph, i)).transpose()?;
+            let upd_shape = logical_shape(graph, ua)?;
+            let (axis, circular) = crate::scatter::tensor_scatter_axis_mode(na, shape.len())
+                .ok_or_else(|| unsupported(na, "invalid TensorScatter axis or mode"))?;
+            let report_invalid = idx_opt.is_some_and(|idx_id| {
+                checked_tensor_scatter_indices.insert((
+                    idx_id,
+                    circular,
+                    shape[axis],
+                    upd_shape[axis],
+                ))
+            });
+            let exp_a = match flat_cache_layouts.get(&out_a) {
+                Some(wire) => *wire,
+                None => tensor(graph, out_a)?,
+            };
+            let exp_b = match flat_cache_layouts.get(&out_b) {
+                Some(wire) => *wire,
+                None => tensor(graph, out_b)?,
+            };
+            let (va, vb, status) = crate::scatter::emit_tensor_scatter_checked_pair(
+                &mut builder,
+                na,
+                data_a.as_ref(),
+                data_b.as_ref(),
+                idx_val.as_ref(),
+                &upd_a,
+                &upd_b,
+                &shape,
+                &upd_shape,
+                idx_shape.as_deref(),
+                graph.value(da).dtype(),
+                exp_a,
+                exp_b,
+                report_invalid,
+                packed_update_casts.contains_key(&ua),
             )
             .map_err(|error| unsupported(nb, error))?;
             if let Some(status) = status {
@@ -6273,10 +6500,22 @@ MAIN_FUNCTION($0) {{
                 inputs.push(source.clone());
                 continue;
             }
-            if slot.is_none() && node.is_default_domain() && node.op_type == "Clip" {
+            if slot.is_none()
+                && node.is_default_domain()
+                && (node.op_type == "Clip" || (node.op_type == "TensorScatter" && index == 2))
+            {
                 continue;
             }
             let id = slot.ok_or_else(|| unsupported(node, "missing input slot"))?;
+            if index == 1
+                && node.is_default_domain()
+                && node.op_type == "TensorScatter"
+                && logical_shape(graph, id).is_ok_and(|shape| shape.contains(&0))
+            {
+                // Zero-length TensorScatter updates leave `past_cache` unchanged
+                // and have no GPU tensor backing to bind.
+                continue;
+            }
             let index_source = (index == 1 && reads_scatter_index(graph, node, id))
                 .then(|| broadcast_indices.get(&id))
                 .flatten();
@@ -6501,6 +6740,113 @@ MAIN_FUNCTION($0) {{
                     version,
                     &inputs,
                     &[shape, logical_shape(graph, index_source)?, update_shape],
+                    graph.value(*data).dtype(),
+                    expected,
+                    report_invalid,
+                    packed_update_casts.contains_key(updates),
+                )
+            }
+            .map_err(|error| unsupported(node, error))?;
+            if let Some(status) = status {
+                Some((value, status))
+            } else {
+                values.insert(*output, value);
+                continue;
+            }
+        } else if crate::scatter::is_tensor_scatter(node, version)
+            && node.overload.is_empty()
+            && !node.has_runtime_artifact()
+            && let [Some(data), Some(updates)] | [Some(data), Some(updates), _] = node.inputs()
+            && matches!(
+                graph.value(*data).dtype(),
+                DataType::Float32
+                    | DataType::Float16
+                    | DataType::BFloat16
+                    | DataType::Float8E4M3FN
+                    | DataType::Int64
+            )
+            && graph.value(*updates).dtype() == graph.value(*data).dtype()
+            && graph.value(*output).dtype() == graph.value(*data).dtype()
+        {
+            let write_indices_id = node.inputs().get(2).copied().flatten();
+            if write_indices_id.is_some_and(|idx| graph.value(idx).dtype() != DataType::Int64) {
+                return Err(unsupported(
+                    node,
+                    "TensorScatter write_indices must be INT64",
+                ));
+            }
+            let shape = logical_shape(graph, *data)?;
+            if shape != logical_shape(graph, *output)? {
+                return Err(unsupported(
+                    node,
+                    "TensorScatter output shape differs from past_cache",
+                ));
+            }
+            let update_shape = logical_shape(graph, *updates)?;
+            if update_shape.len() != shape.len() {
+                return Err(unsupported(
+                    node,
+                    "TensorScatter update rank must match past_cache rank",
+                ));
+            }
+            let index_shape = write_indices_id
+                .map(|idx| logical_shape(graph, idx))
+                .transpose()?;
+            let (axis, circular) = crate::scatter::tensor_scatter_axis_mode(node, shape.len())
+                .ok_or_else(|| unsupported(node, "invalid TensorScatter axis or mode"))?;
+            if update_shape[axis] == 0 {
+                if shape
+                    .iter()
+                    .zip(&update_shape)
+                    .enumerate()
+                    .any(|(d, (a, b))| d != axis && a != b)
+                    || index_shape.as_deref().is_some_and(|idx| idx != [shape[0]])
+                {
+                    return Err(unsupported(
+                        node,
+                        "TensorScatter zero-length update shape or write_indices mismatch",
+                    ));
+                }
+                values.insert(*output, inputs[0].clone());
+                continue;
+            }
+            let report_invalid = write_indices_id.is_some_and(|idx| {
+                checked_tensor_scatter_indices.insert((
+                    idx,
+                    circular,
+                    shape[axis],
+                    update_shape[axis],
+                ))
+            });
+            let (value, status) = if in_place_scatter_outputs.contains(output) {
+                let upd_val = &inputs[0];
+                let idx_val = write_indices_id.map(|_| &inputs[1]);
+                crate::scatter::emit_tensor_scatter_checked_in_place(
+                    &mut builder,
+                    node,
+                    upd_val,
+                    idx_val,
+                    &shape,
+                    &update_shape,
+                    index_shape.as_deref(),
+                    graph.value(*data).dtype(),
+                    expected,
+                    report_invalid,
+                    packed_update_casts.contains_key(updates),
+                )
+            } else {
+                let data_val = &inputs[0];
+                let upd_val = &inputs[1];
+                let idx_val = write_indices_id.map(|_| &inputs[2]);
+                crate::scatter::emit_tensor_scatter_checked(
+                    &mut builder,
+                    node,
+                    data_val,
+                    upd_val,
+                    idx_val,
+                    &shape,
+                    &update_shape,
+                    index_shape.as_deref(),
                     graph.value(*data).dtype(),
                     expected,
                     report_invalid,
@@ -6798,83 +7144,114 @@ fn is_static_view(node: &Node) -> bool {
 }
 
 // Match the scalar-index, aligned overwrite path before eliding a private
-// Cast. The scatter shader then narrows only the replacement row.
+// Cast. The scatter shader then narrows only the replacement rows.
 fn packed_scatter_casts(graph: &Graph, aliased_outputs: &[bool]) -> HashMap<ValueId, ValueId> {
     graph
         .nodes()
         .values()
         .filter_map(|node| {
             let opset = graph.effective_opset(node)?;
-            if !crate::scatter::is_scatter_elements(node, opset)
-                || node.has_runtime_artifact()
-                || !node.overload.is_empty()
-                || !matches!(
-                    onnx_runtime_ir::scatter::ScatterReduction::parse(node, opset).ok()?,
-                    onnx_runtime_ir::scatter::ScatterReduction::None
-                )
-            {
+            if node.has_runtime_artifact() || !node.overload.is_empty() {
                 return None;
             }
-            let ([Some(data), Some(indices), Some(updates)], [Some(output)]) =
-                (node.inputs(), node.outputs())
-            else {
+            let is_tensor_scatter = crate::scatter::is_tensor_scatter(node, opset);
+            let is_elements = crate::scatter::is_scatter_elements(node, opset)
+                && matches!(
+                    onnx_runtime_ir::scatter::ScatterReduction::parse(node, opset).ok()?,
+                    onnx_runtime_ir::scatter::ScatterReduction::None
+                );
+            if !is_tensor_scatter && !is_elements {
+                return None;
+            }
+            let [Some(output)] = node.outputs() else {
                 return None;
             };
-            let narrow_dtype = graph.value(*data).dtype();
+            let (data, updates, update_slot, indices_opt) = if is_tensor_scatter {
+                match node.inputs() {
+                    [Some(data), Some(updates)] => (*data, *updates, 1u32, None),
+                    [Some(data), Some(updates), opt_idx] => (*data, *updates, 1u32, *opt_idx),
+                    _ => return None,
+                }
+            } else {
+                let [Some(data), Some(indices), Some(updates)] = node.inputs() else {
+                    return None;
+                };
+                (*data, *updates, 2u32, Some(*indices))
+            };
+            let narrow_dtype = graph.value(data).dtype();
             let align = match narrow_dtype {
                 DataType::Float16 => 8,
                 DataType::Float8E4M3FN => 16,
                 _ => return None,
             };
-            if [data, updates, output]
+            if [data, updates, *output]
                 .into_iter()
-                .any(|&id| graph.value(id).dtype() != narrow_dtype)
-                || graph.outputs().contains(updates)
-                || graph.uses(*updates).as_slice() != [(node.id(), 2)]
+                .any(|id| graph.value(id).dtype() != narrow_dtype)
+                || graph.outputs().contains(&updates)
+                || graph.uses(updates).as_slice() != [(node.id(), update_slot)]
             {
                 return None;
             }
-            let cast = graph.node(graph.value(*updates).producer()?);
+            let cast = graph.node(graph.value(updates).producer()?);
             let ([Some(source)], [Some(target)]) = (cast.inputs(), cast.outputs()) else {
                 return None;
             };
-            if target != updates
+            if *target != updates
                 || graph.value(*source).dtype() != DataType::Float32
                 || cast.has_runtime_artifact()
                 || !cast.overload.is_empty()
                 || crate::cast::cast_target(cast, graph.effective_opset(cast)?)
                     != Some(narrow_dtype)
+                || (narrow_dtype == DataType::Float8E4M3FN
+                    && cast.attr("saturate").and_then(|v| v.as_int()).unwrap_or(1) == 0)
             {
                 return None;
             }
-            let data_shape = logical_shape(graph, *data).ok()?;
-            let update_shape = logical_shape(graph, *updates).ok()?;
-            let axis = crate::scatter::elements_axis(node, data_shape.len())?;
+            let data_shape = logical_shape(graph, data).ok()?;
+            let update_shape = logical_shape(graph, updates).ok()?;
+            let axis = if is_tensor_scatter {
+                crate::scatter::tensor_scatter_axis_mode(node, data_shape.len())?.0
+            } else {
+                crate::scatter::elements_axis(node, data_shape.len())?
+            };
             let is_aliased = graph
                 .outputs()
                 .iter()
                 .position(|&id| id == *output)
                 .is_some_and(|slot| aliased_outputs.get(slot).copied().unwrap_or(false));
             let upd_rows = *update_shape.get(axis)?;
+            let inner_elems = onnx_runtime_ir::checked_numel(&data_shape[axis + 1..])?;
             if axis + 1 >= data_shape.len()
                 || data_shape.len() != update_shape.len()
-                || !data_shape
-                    .last()
-                    .is_some_and(|&n| n > 0 && n.is_multiple_of(align))
                 || upd_rows == 0
-                || (!is_aliased && upd_rows != 1)
+                || upd_rows > data_shape[axis]
                 || data_shape
                     .iter()
                     .zip(&update_shape)
                     .enumerate()
                     .any(|(i, (a, b))| i != axis && a != b)
                 || update_shape != logical_shape(graph, *source).ok()?
-                || update_shape != logical_shape(graph, *indices).ok()?
                 || data_shape != logical_shape(graph, *output).ok()?
             {
                 return None;
             }
-            let expand = graph.node(graph.value(*indices).producer()?);
+            if is_tensor_scatter {
+                let idx_ok = indices_opt.is_none_or(|idx| {
+                    graph.value(idx).dtype() == DataType::Int64
+                        && logical_shape(graph, idx).ok().as_deref() == Some(&[data_shape[0]][..])
+                });
+                return (inner_elems.is_multiple_of(align) && idx_ok).then_some((updates, *source));
+            }
+            let indices = indices_opt?;
+            if !data_shape
+                .last()
+                .is_some_and(|&n| n > 0 && n.is_multiple_of(align))
+                || (!is_aliased && upd_rows != 1)
+                || update_shape != logical_shape(graph, indices).ok()?
+            {
+                return None;
+            }
+            let expand = graph.node(graph.value(indices).producer()?);
             let (index_source, _, _) =
                 scatter_index_expand(graph, expand, graph.effective_opset(expand)?)?;
             let index_shape = logical_shape(graph, index_source).ok()?;
@@ -6883,7 +7260,7 @@ fn packed_scatter_casts(graph: &Graph, aliased_outputs: &[bool]) -> HashMap<Valu
                     .iter()
                     .enumerate()
                     .all(|(i, &n)| if i == axis { n == upd_rows } else { n == 1 });
-            index_ok.then_some((*updates, *source))
+            index_ok.then_some((updates, *source))
         })
         .collect()
 }
@@ -9860,8 +10237,9 @@ fn mapped_weight_slots(graph: &Graph) -> Vec<usize> {
         .collect()
 }
 
-/// Discover fixed-capacity axis-2 `ScatterElements` state pairs `(in_slot, out_slot, slot_input)`
-/// in the symbolic partition graph that are safe for single-row in-place host aliasing.
+/// Discover fixed-capacity axis-2 `ScatterElements` / `TensorScatter` state pairs
+/// `(in_slot, out_slot, slot_input)` in the symbolic partition graph that are
+/// safe for in-place host aliasing.
 fn discover_host_alias_pairs(graph: &Graph) -> Vec<(usize, usize, ValueId)> {
     let mut pairs = Vec::new();
     for (out_slot, &out_id) in graph.outputs().iter().enumerate() {
@@ -9870,29 +10248,40 @@ fn discover_host_alias_pairs(graph: &Graph) -> Vec<(usize, usize, ValueId)> {
         };
         let prod = graph.node(prod_id);
         let opset = graph.effective_opset(prod).unwrap_or(0);
-        if !crate::scatter::is_scatter_elements(prod, opset)
-            || !prod.overload.is_empty()
-            || prod.has_runtime_artifact()
-            || prod
-                .attr("reduction")
-                .and_then(|v| v.as_str())
-                .is_some_and(|r| r != "none")
-        {
+        if !prod.overload.is_empty() || prod.has_runtime_artifact() {
             continue;
         }
-        let [Some(data), Some(indices), Some(updates)] = prod.inputs() else {
+        let is_tensor_scatter = crate::scatter::is_tensor_scatter(prod, opset);
+        let is_elements = crate::scatter::is_scatter_elements(prod, opset)
+            && !prod
+                .attr("reduction")
+                .and_then(|v| v.as_str())
+                .is_some_and(|r| r != "none");
+        if !is_tensor_scatter && !is_elements {
             continue;
+        }
+        let (data, indices, updates) = if is_tensor_scatter {
+            let [Some(data), Some(updates), Some(write_indices)] = prod.inputs() else {
+                continue;
+            };
+            (data, write_indices, updates)
+        } else {
+            let [Some(data), Some(indices), Some(updates)] = prod.inputs() else {
+                continue;
+            };
+            (data, indices, updates)
         };
         let Some(in_slot) = graph.inputs().iter().position(|&id| id == *data) else {
             continue;
         };
-        if graph.outputs().contains(data) || graph.consumers(*data).as_slice() != [prod_id] {
+        if graph.outputs().contains(data) || graph.uses(*data).as_slice() != [(prod_id, 0)] {
             continue;
         }
         let dtype = graph.value(*data).dtype();
         let align = match dtype {
             DataType::Float32 => 4usize,
             DataType::Float16 => 8,
+            DataType::BFloat16 if is_tensor_scatter => 8,
             DataType::Float8E4M3FN => 16,
             _ => continue,
         };
@@ -9902,7 +10291,16 @@ fn discover_host_alias_pairs(graph: &Graph) -> Vec<(usize, usize, ValueId)> {
         let Some(shape) = graph.value(*data).tensor_shape() else {
             continue;
         };
-        if shape.len() != 4 || crate::scatter::elements_axis(prod, 4) != Some(2) {
+        let axis_ok = if is_tensor_scatter {
+            shape.len() == 4
+                && matches!(
+                    crate::scatter::tensor_scatter_axis_mode(prod, 4),
+                    Some((2, _))
+                )
+        } else {
+            shape.len() == 4 && crate::scatter::elements_axis(prod, 4) == Some(2)
+        };
+        if !axis_ok {
             continue;
         }
         if !shape[3]
@@ -9911,15 +10309,26 @@ fn discover_host_alias_pairs(graph: &Graph) -> Vec<(usize, usize, ValueId)> {
         {
             continue;
         }
-        // Trace `indices` back through Expand/Unsqueeze/Reshape to its root graph input.
+        // Trace `indices` back through shape/slice view ops to its root graph input.
         let mut cur = *indices;
-        for _ in 0..4 {
+        for _ in 0..6 {
+            if graph.inputs().contains(&cur) {
+                break;
+            }
             let Some(pid) = graph.value(cur).producer() else {
                 break;
             };
             let pn = graph.node(pid);
+            let view_ok = if is_tensor_scatter {
+                matches!(
+                    pn.op_type.as_str(),
+                    "Expand" | "Unsqueeze" | "Squeeze" | "Reshape" | "Slice" | "Gather"
+                )
+            } else {
+                matches!(pn.op_type.as_str(), "Expand" | "Unsqueeze" | "Reshape")
+            };
             if pn.is_default_domain()
-                && matches!(pn.op_type.as_str(), "Expand" | "Unsqueeze" | "Reshape")
+                && view_ok
                 && let Some(Some(src)) = pn.inputs().first()
             {
                 cur = *src;
@@ -10563,17 +10972,23 @@ fn prune_empty_branches(graph: &Graph, output_bytes: &[usize]) -> Option<(Graph,
     // runtime index even when the data/output tensor has zero elements).
     for &id in &dead {
         let node = pruned.node(id);
-        let is_checked_index_op = matches!(
+        let index_slot = if node.op_type == "TensorScatter" {
+            Some(2usize)
+        } else if matches!(
             node.op_type.as_str(),
             "Gather" | "GatherND" | "GatherElements" | "ScatterElements" | "ScatterND"
         ) || crate::packed_codecs::is_dequantize_gather(
             node,
             pruned.effective_opset(node).unwrap_or(0),
-        );
-        if is_checked_index_op
+        ) {
+            Some(1usize)
+        } else {
+            None
+        };
+        if let Some(slot) = index_slot
             && node
                 .inputs()
-                .get(1)
+                .get(slot)
                 .copied()
                 .flatten()
                 .is_some_and(|idx| !is_empty_value(idx))

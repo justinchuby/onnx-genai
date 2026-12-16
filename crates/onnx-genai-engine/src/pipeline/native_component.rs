@@ -1355,8 +1355,8 @@ fn native_device_label(device: &NativeDecodeDevice) -> String {
 }
 
 /// Discover fixed-capacity in-place KV `(past, present)` pairs backed by a
-/// compiled plugin partition's `ScatterElements` along axis 2 indexed by a
-/// `[B, S]` positions input broadcast via `Unsqueeze(axes=[1,3])` + `Expand`.
+/// compiled plugin partition's `TensorScatter` or `ScatterElements` along axis 2
+/// indexed by a positions / write-indices graph input.
 fn discover_in_place_kv_pairs(
     graph: &onnx_runtime_ir::Graph,
     output_names: &[String],
@@ -1375,10 +1375,21 @@ fn discover_in_place_kv_pairs(
     let mut past_counts: HashMap<String, usize> = HashMap::new();
     let mut seen_outputs: std::collections::HashSet<usize> = std::collections::HashSet::new();
 
+    let outer_captured: std::collections::HashSet<onnx_runtime_ir::ValueId> = graph
+        .captured_inputs_by_node()
+        .into_values()
+        .flatten()
+        .collect();
+
     for producer in graph.nodes().values() {
         let Some(body) = onnx_runtime_session::plugin_interop::plugin_shape_graph(producer) else {
             continue;
         };
+        let body_captured: std::collections::HashSet<onnx_runtime_ir::ValueId> = body
+            .captured_inputs_by_node()
+            .into_values()
+            .flatten()
+            .collect();
         for &body_out in body.outputs() {
             let Some(present_name) = body.value(body_out).name.as_deref() else {
                 continue;
@@ -1390,41 +1401,91 @@ fn discover_in_place_kv_pairs(
                 continue;
             };
             let scatter = body.node(scatter_id);
-            if scatter.op_type != "ScatterElements" {
-                continue;
-            }
-            let [Some(data_id), Some(indices_id), Some(_updates_id)] = scatter.inputs() else {
-                continue;
+            let (data_id, indices_id, is_tensor_scatter) = match scatter.op_type.as_str() {
+                "TensorScatter" => {
+                    let [Some(data_id), Some(_updates_id), Some(write_indices_id)] =
+                        scatter.inputs()
+                    else {
+                        continue;
+                    };
+                    (*data_id, *write_indices_id, true)
+                }
+                "ScatterElements" => {
+                    let [Some(data_id), Some(indices_id), Some(_updates_id)] = scatter.inputs()
+                    else {
+                        continue;
+                    };
+                    (*data_id, *indices_id, false)
+                }
+                _ => continue,
             };
-            let Some(past_name) = body.value(*data_id).name.as_deref() else {
+            let Some(past_name) = body.value(data_id).name.as_deref() else {
                 continue;
             };
             let Some(&outer_past_id) = input_by_name.get(past_name) else {
                 continue;
             };
-            // Ensure `outer_past_id` is consumed exclusively by this single partition
-            // and is not directly returned as a graph output.
+            // Ensure `outer_past_id` is consumed exclusively at slot 0 of this
+            // scatter inside this single partition, is not directly returned as
+            // a graph output, and is not lexically captured by any subgraph.
             if graph.outputs().contains(&outer_past_id)
+                || outer_captured.contains(&outer_past_id)
+                || body_captured.contains(&data_id)
                 || graph.consumers(outer_past_id).as_slice() != [producer.id()]
+                || body.uses(data_id).as_slice() != [(scatter_id, 0)]
             {
                 continue;
             }
-            let Some(expand_id) = body.value(*indices_id).producer() else {
-                continue;
-            };
-            let expand = body.node(expand_id);
-            let Some(Some(unsq_id)) = expand.inputs().first() else {
-                continue;
-            };
-            let Some(unsq_node_id) = body.value(*unsq_id).producer() else {
-                continue;
-            };
-            let unsq = body.node(unsq_node_id);
-            let Some(Some(pos_id)) = unsq.inputs().first() else {
-                continue;
-            };
-            let Some(positions_name) = body.value(*pos_id).name.as_deref() else {
-                continue;
+            let positions_name = if is_tensor_scatter {
+                let mut cur = indices_id;
+                for _ in 0..6 {
+                    if body
+                        .value(cur)
+                        .name
+                        .as_deref()
+                        .is_some_and(|n| input_by_name.contains_key(n))
+                    {
+                        break;
+                    }
+                    let Some(pid) = body.value(cur).producer() else {
+                        break;
+                    };
+                    let pn = body.node(pid);
+                    if pn.is_default_domain()
+                        && matches!(
+                            pn.op_type.as_str(),
+                            "Expand" | "Unsqueeze" | "Squeeze" | "Reshape" | "Slice" | "Gather"
+                        )
+                        && let Some(Some(src)) = pn.inputs().first()
+                    {
+                        cur = *src;
+                    } else {
+                        break;
+                    }
+                }
+                let Some(name) = body.value(cur).name.as_deref() else {
+                    continue;
+                };
+                name
+            } else {
+                let Some(expand_id) = body.value(indices_id).producer() else {
+                    continue;
+                };
+                let expand = body.node(expand_id);
+                let Some(Some(unsq_id)) = expand.inputs().first() else {
+                    continue;
+                };
+                let Some(unsq_node_id) = body.value(*unsq_id).producer() else {
+                    continue;
+                };
+                let unsq = body.node(unsq_node_id);
+                let Some(Some(pos_id)) = unsq.inputs().first() else {
+                    continue;
+                };
+                let Some(name) = body.value(*pos_id).name.as_deref() else {
+                    continue;
+                };
+                name
             };
             if !input_by_name.contains_key(positions_name) {
                 continue;
