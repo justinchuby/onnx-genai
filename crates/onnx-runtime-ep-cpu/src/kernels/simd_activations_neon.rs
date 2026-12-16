@@ -3,7 +3,7 @@
 
 use std::arch::aarch64::*;
 
-use super::{FRAC_1_SQRT_2_F32, GELU_B, GELU_C, erf_c, exp_c, log_c, logistic_c, tanh_c};
+use super::{FRAC_1_SQRT_2_F32, GELU_B, GELU_C, erf_c, exp_c, log_c, logistic_c, tanh_c, trig_c};
 
 #[cfg(test)]
 static ERF_NEON_TEST_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -478,6 +478,149 @@ pub(super) unsafe fn quick_gelu(input: &[f32], output: &mut [f32], alpha: f32) {
             vbslq_f32(vceqq_f32(x, vdupq_n_f32(f32::NEG_INFINITY)), zero, y)
         })
     };
+}
+
+/// `Softplus(x) = max(x, 0) + log1p(exp(-|x|))` using the Sterbenz/Kahan
+/// cancellation-free `log1p(u) = (s == 1) ? u : log(s) * (u / (s - 1))`
+/// identity on `u = exp(-|x|) in [0, 1]`. Substitutes `1.0` for zero divisors
+/// before dividing so finite inputs never raise `FE_DIVBYZERO` or `FE_INVALID`.
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn softplus(input: &[f32], output: &mut [f32]) {
+    let zero = vdupq_n_f32(0.0);
+    let one = vdupq_n_f32(1.0);
+    // SAFETY: caller establishes NEON; map checks lengths and bounds all accesses.
+    unsafe {
+        map(input, output, |x| {
+            let u = exp_lanes(vnegq_f32(vabsq_f32(x)));
+            let s = vaddq_f32(one, u);
+            let d = vsubq_f32(s, one);
+            let d_is_zero = vceqq_f32(d, zero);
+            let safe_d = vbslq_f32(d_is_zero, one, d);
+            let ratio = vmulq_f32(log_lanes(s), vdivq_f32(u, safe_d));
+            let lp = vbslq_f32(d_is_zero, u, ratio);
+            // `vmaxq_f32` propagates/quiets NaN (unlike `vmaxnmq_f32`) and yields +0.0 for (-0.0, +0.0).
+            let pos = vmaxq_f32(x, zero);
+            vaddq_f32(pos, lp)
+        })
+    };
+}
+
+/// 4-lane NEON `sin` (`IS_COS = false`) or `cos` (`IS_COS = true`) using
+/// 4-part Cody-Waite `pi/2` reduction on `|x| <= 8192` and exact scalar
+/// repair for out-of-range or non-finite lanes.
+#[target_feature(enable = "neon")]
+unsafe fn trig_neon<const IS_COS: bool>(input: &[f32], output: &mut [f32]) {
+    assert_eq!(
+        input.len(),
+        output.len(),
+        "NEON trig input/output lengths must match"
+    );
+    let len = input.len();
+    if len == 0 {
+        return;
+    }
+    let zero = vdupq_n_f32(0.0);
+    let limit = vdupq_n_f32(trig_c::RANGE_LIMIT);
+    let inv_pio2 = vdupq_n_f32(trig_c::FRAC_2_PI);
+    let c1 = vdupq_n_f32(trig_c::PIO2_1);
+    let c2 = vdupq_n_f32(trig_c::PIO2_2);
+    let c3 = vdupq_n_f32(trig_c::PIO2_3);
+    let c4 = vdupq_n_f32(trig_c::PIO2_4);
+    let s1 = vdupq_n_f32(trig_c::S1);
+    let s2 = vdupq_n_f32(trig_c::S2);
+    let s3 = vdupq_n_f32(trig_c::S3);
+    let cp1 = vdupq_n_f32(trig_c::C1);
+    let cp2 = vdupq_n_f32(trig_c::C2);
+    let cp3 = vdupq_n_f32(trig_c::C3);
+    let neg_half = vdupq_n_f32(-0.5);
+    let one = vdupq_n_f32(1.0);
+    let one_i = vdupq_n_s32(1);
+    let two_i = vdupq_n_s32(2);
+    let sign_bit = vdupq_n_u32(0x8000_0000);
+
+    let eval_lanes = |x: float32x4_t| -> (float32x4_t, uint32x4_t) {
+        let abs_x = vabsq_f32(x);
+        let in_range = vcleq_f32(abs_x, limit);
+        let safe_abs = vbslq_f32(in_range, abs_x, zero);
+        let k = vrndnq_f32(vmulq_f32(safe_abs, inv_pio2));
+        let q = vcvtq_s32_f32(k);
+        let mut r = vfmsq_f32(safe_abs, k, c1);
+        r = vfmsq_f32(r, k, c2);
+        r = vfmsq_f32(r, k, c3);
+        r = vfmsq_f32(r, k, c4);
+
+        let r2 = vmulq_f32(r, r);
+        let s_poly = vfmaq_f32(s1, r2, vfmaq_f32(s2, r2, s3));
+        let sin_r = vfmaq_f32(r, vmulq_f32(r, r2), s_poly);
+
+        let c_poly = vfmaq_f32(cp1, r2, vfmaq_f32(cp2, r2, cp3));
+        let cos_r = vfmaq_f32(one, r2, vfmaq_f32(neg_half, r2, c_poly));
+
+        let q_eff = if IS_COS { vaddq_s32(q, one_i) } else { q };
+        let use_cos = vtstq_s32(q_eff, one_i);
+        let mag = vbslq_f32(use_cos, cos_r, sin_r);
+        let neg_mask = vshlq_n_u32::<30>(vreinterpretq_u32_s32(vandq_s32(q_eff, two_i)));
+        let y = if IS_COS {
+            vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(mag), neg_mask))
+        } else {
+            let x_sign = vandq_u32(vreinterpretq_u32_f32(x), sign_bit);
+            vreinterpretq_f32_u32(veorq_u32(
+                vreinterpretq_u32_f32(mag),
+                veorq_u32(neg_mask, x_sign),
+            ))
+        };
+        (y, in_range)
+    };
+
+    let body = len & !3;
+    let mut i = 0usize;
+    while i < body {
+        // SAFETY: `i + 4 <= len`.
+        let x = unsafe { vld1q_f32(input.as_ptr().add(i)) };
+        let (y, in_range) = eval_lanes(x);
+        // SAFETY: `i + 4 <= len`.
+        unsafe { vst1q_f32(output.as_mut_ptr().add(i), y) };
+        if vminvq_u32(in_range) == 0 {
+            for j in 0..4 {
+                let v = input[i + j];
+                if !v.is_finite() || v.abs() > trig_c::RANGE_LIMIT {
+                    output[i + j] = if IS_COS { v.cos() } else { v.sin() };
+                }
+            }
+        }
+        i += 4;
+    }
+    let tail = len - body;
+    if tail != 0 {
+        let mut lanes = [0.0f32; 4];
+        lanes[..tail].copy_from_slice(&input[body..]);
+        // SAFETY: stack buffer has 4 initialized elements.
+        let x = unsafe { vld1q_f32(lanes.as_ptr()) };
+        let (y, in_range) = eval_lanes(x);
+        // SAFETY: stack buffer has 4 elements; only live prefix is copied.
+        unsafe { vst1q_f32(lanes.as_mut_ptr(), y) };
+        output[body..].copy_from_slice(&lanes[..tail]);
+        if vminvq_u32(in_range) == 0 {
+            for j in 0..tail {
+                let v = input[body + j];
+                if !v.is_finite() || v.abs() > trig_c::RANGE_LIMIT {
+                    output[body + j] = if IS_COS { v.cos() } else { v.sin() };
+                }
+            }
+        }
+    }
+}
+
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn sin(input: &[f32], output: &mut [f32]) {
+    // SAFETY: caller establishes NEON.
+    unsafe { trig_neon::<false>(input, output) };
+}
+
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn cos(input: &[f32], output: &mut [f32]) {
+    // SAFETY: caller establishes NEON.
+    unsafe { trig_neon::<true>(input, output) };
 }
 
 #[target_feature(enable = "neon")]
