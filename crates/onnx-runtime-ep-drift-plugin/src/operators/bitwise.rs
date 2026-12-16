@@ -33,10 +33,15 @@ pub(super) fn integer_arithmetic(node: &Node, opset: u64) -> Option<(u32, u32)> 
     }
 }
 
-pub(super) fn prepare_arithmetic(code: u32, backend: Arc<Backend>) -> Box<dyn Kernel> {
+pub(super) fn prepare_arithmetic(
+    code: u32,
+    backend: Arc<Backend>,
+    host: Option<Box<dyn Kernel>>,
+) -> Box<dyn Kernel> {
     Box::new(IntegerArithmetic {
         code,
         backend,
+        host,
         compiled: Mutex::new(None),
     })
 }
@@ -44,6 +49,7 @@ pub(super) fn prepare_arithmetic(code: u32, backend: Arc<Backend>) -> Box<dyn Ke
 struct IntegerArithmetic {
     code: u32,
     backend: Arc<Backend>,
+    host: Option<Box<dyn Kernel>>,
     compiled: Mutex<Option<BitwiseKernel>>,
 }
 
@@ -71,6 +77,14 @@ impl Kernel for IntegerArithmetic {
         }
         if expected.contains(&0) {
             return Ok(());
+        }
+        // Standalone scalar/index INT64 arithmetic (e.g. position increments)
+        // already lives in host memory; avoid a ~0.4 ms GPU round trip for <= 64 elements.
+        const MAX_HOST_INT64_ELEMENTS: usize = 64;
+        if let Some(host) = &self.host
+            && expected.iter().product::<usize>() <= MAX_HOST_INT64_ELEMENTS
+        {
+            return host.execute(inputs, outputs);
         }
         let mut compiled = self.compiled.lock().map_err(|_| {
             EpError::KernelFailed(

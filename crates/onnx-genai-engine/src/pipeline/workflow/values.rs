@@ -981,6 +981,7 @@ pub(super) fn validate_and_publish_component_outputs(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn validate_state_recurrence(
     cell: &str,
     current: &Value,
@@ -988,15 +989,26 @@ pub(super) fn validate_state_recurrence(
     state: &onnx_genai_metadata::WorkflowStateCell,
     values: &PipelineTensors,
 ) -> anyhow::Result<()> {
-    if current.dtype() != next.dtype() || current.shape().len() != next.shape().len() {
+    validate_state_recurrence_meta(cell, current.dtype(), current.shape(), next, state, values)
+}
+
+pub(super) fn validate_state_recurrence_meta(
+    cell: &str,
+    current_dtype: DataType,
+    current_shape: &[i64],
+    next: &Value,
+    state: &onnx_genai_metadata::WorkflowStateCell,
+    values: &PipelineTensors,
+) -> anyhow::Result<()> {
+    if current_dtype != next.dtype() || current_shape.len() != next.shape().len() {
         anyhow::bail!("workflow state '{cell}' update must preserve dtype and rank");
     }
     match &state.recurrence {
         onnx_genai_metadata::ShapeRecurrence::Invariant => {
-            if current.shape() != next.shape() {
+            if current_shape != next.shape() {
                 anyhow::bail!(
                     "workflow state '{cell}' is invariant but changed shape from {:?} to {:?}",
-                    current.shape(),
+                    current_shape,
                     next.shape()
                 );
             }
@@ -1006,7 +1018,7 @@ pub(super) fn validate_state_recurrence(
             increment,
             max,
         } => {
-            for (index, (before, after)) in current.shape().iter().zip(next.shape()).enumerate() {
+            for (index, (before, after)) in current_shape.iter().zip(next.shape()).enumerate() {
                 if index != *axis && before != after {
                     anyhow::bail!(
                         "workflow state '{cell}' changed non-growing axis {index} from {before} \
@@ -1016,7 +1028,7 @@ pub(super) fn validate_state_recurrence(
             }
             let growth = workflow_usize_rows(values, increment)?;
             let limits = workflow_usize_rows(values, max)?;
-            let before = *current.shape().get(*axis).with_context(|| {
+            let before = *current_shape.get(*axis).with_context(|| {
                 format!("workflow state '{cell}' grows outside its tensor rank")
             })?;
             let after = *next.shape().get(*axis).with_context(|| {
@@ -1064,7 +1076,7 @@ pub(super) fn validate_state_recurrence(
             }
         }
         onnx_genai_metadata::ShapeRecurrence::Bounded { axis, max } => {
-            for (index, (before, after)) in current.shape().iter().zip(next.shape()).enumerate() {
+            for (index, (before, after)) in current_shape.iter().zip(next.shape()).enumerate() {
                 if index != *axis && before != after {
                     anyhow::bail!(
                         "workflow state '{cell}' changed non-bounded axis {index} from {before} \
@@ -1074,7 +1086,7 @@ pub(super) fn validate_state_recurrence(
             }
             let limit = i64::try_from(workflow_scalar_usize(values, max)?)
                 .context("workflow state bounded-axis limit exceeds i64")?;
-            let before = *current.shape().get(*axis).with_context(|| {
+            let before = *current_shape.get(*axis).with_context(|| {
                 format!("workflow state '{cell}' bounded axis is outside its tensor rank")
             })?;
             let after = *next.shape().get(*axis).with_context(|| {

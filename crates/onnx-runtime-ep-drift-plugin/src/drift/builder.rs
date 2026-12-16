@@ -16,6 +16,7 @@ impl Device {
             identity: Rc::new(()),
             inputs: Vec::new(),
             reshapes: std::collections::HashMap::new(),
+            half_rowmajor: std::collections::HashMap::new(),
             poisoned: false,
         })
     }
@@ -145,6 +146,10 @@ pub(crate) struct Builder {
     identity: Rc<()>,
     inputs: Vec<Tensor>,
     reshapes: std::collections::HashMap<(ffi::NxrtDriftValue, [i32; 4]), ffi::NxrtDriftValue>,
+    half_rowmajor: std::collections::HashMap<
+        (ffi::NxrtDriftValue, [i32; 4], onnx_runtime_ir::DataType),
+        Value,
+    >,
     poisoned: bool,
 }
 
@@ -156,6 +161,80 @@ impl Builder {
 
     pub(crate) fn supports_tensor_ops(&self) -> Result<bool> {
         self.device.supports_tensor_ops()
+    }
+
+    /// Convert a `[1, 1, rows, depth]` FP32 BHWC4 activation into a cached flat
+    /// row-major `[rows, depth]` BF16/FP16 device buffer for direct Metal 4
+    /// `mpp::tensor_ops::matmul2d` consumption (shared across Q/K/V and Gate/Up).
+    pub(crate) fn pack_half_rowmajor(
+        &mut self,
+        activation: &Value,
+        dtype: onnx_runtime_ir::DataType,
+        rows: usize,
+        depth: usize,
+    ) -> Result<Option<Value>> {
+        use onnx_runtime_ir::DataType;
+        self.check_value(activation)?;
+        if !matches!(dtype, DataType::BFloat16 | DataType::Float16)
+            || rows == 0
+            || rows > 65535
+            || !depth.is_multiple_of(8)
+        {
+            return Ok(None);
+        }
+        let Some(words) = rows
+            .checked_mul(depth)
+            .and_then(|n| i32::try_from(n / 2).ok())
+        else {
+            return Ok(None);
+        };
+        let key = (activation.id, activation.shape(), dtype);
+        if let Some(cached) = self.half_rowmajor.get(&key) {
+            return Ok(Some(cached.clone()));
+        }
+        let slices = depth / 4;
+        let elem4 = if dtype == DataType::BFloat16 {
+            "bfloat4"
+        } else {
+            "half4"
+        };
+        let wg_threads = if slices >= 256 && self.supports_x_workgroup(256)? {
+            256usize
+        } else if self.supports_x_workgroup(128)? {
+            128usize
+        } else {
+            return Ok(None);
+        };
+        let source = format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  int r = ucl::GetGroupId<1>();
+  int s = ucl::GetGroupId<2>() * {wg_threads} + ucl::GetLocalId<0>();
+  if (r >= {rows} || s >= {slices}) return;
+  device {elem4}* out = reinterpret_cast<device {elem4}*>(args.output.GetHandle());
+  out[ulong(r) * {slices} + s] = {elem4}(args.x.Read(r, 0, s));
+}}
+"#
+        );
+        // SAFETY: `words = rows * depth / 2` is divisible by 4 (`depth % 8 == 0`),
+        // so `[1, 1, 1, words]` is a contiguous flat buffer of `rows * slices`
+        // `bfloat4`/`half4` elements matching `ulong(r) * slices + s`.
+        let packed = unsafe {
+            self.shader(
+                &source,
+                &[(c"x", activation)],
+                &[(c"output", Tensor::new([1, 1, 1, words], Scalar::F32)?)],
+                Some([
+                    wg_threads as u32,
+                    rows as u32,
+                    slices.div_ceil(wg_threads) as u32,
+                ]),
+                Some([wg_threads as u32, 1, 1]),
+            )
+        }?[0]
+            .clone();
+        self.half_rowmajor.insert(key, packed.clone());
+        Ok(Some(packed))
     }
 
     fn check_open(&self) -> Result<()> {
