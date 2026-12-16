@@ -8,8 +8,20 @@ pub(super) fn prepare<F>(name: &'static str, compile: F) -> Box<dyn Kernel>
 where
     F: Fn(&[Vec<usize>]) -> Result<Box<dyn Kernel>> + Send + 'static,
 {
+    prepare_mapped(name, &[], compile)
+}
+
+pub(super) fn prepare_mapped<F>(
+    name: &'static str,
+    mapped_slots: &'static [usize],
+    compile: F,
+) -> Box<dyn Kernel>
+where
+    F: Fn(&[Vec<usize>]) -> Result<Box<dyn Kernel>> + Send + 'static,
+{
     Box::new(RuntimeGeometry {
         name,
+        mapped_slots,
         compile,
         constants: Vec::new(),
         cache: Mutex::new(None),
@@ -20,6 +32,7 @@ type GeometryKernel = (Vec<Vec<usize>>, Box<dyn Kernel>);
 
 struct RuntimeGeometry<F> {
     name: &'static str,
+    mapped_slots: &'static [usize],
     compile: F,
     constants: Vec<bool>,
     cache: Mutex<Option<GeometryKernel>>,
@@ -34,6 +47,10 @@ where
         if let Ok(cache) = self.cache.get_mut() {
             *cache = None;
         }
+    }
+
+    fn mapped_input_slots(&self) -> &[usize] {
+        self.mapped_slots
     }
 
     fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {

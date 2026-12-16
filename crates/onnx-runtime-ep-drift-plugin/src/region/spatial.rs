@@ -310,6 +310,427 @@ pub(super) fn convolution(
 
 /// Fused 3D convolution (+ optional bias) operating directly on contiguous
 /// `[B, C, D, H, W]` tensors viewed as 4D `[B, C, D * H, W]` buffers with zero copy.
+/// Direct zero-copy half-precision (BF16/FP16) 3D convolution reading flat
+/// row-major packed weights from a `[1, 1, 1, numel/2]` I32 port (no FP32
+/// weight copy or C-padding repack). Uses tiled `simdgroup_float8x8` when all
+/// horizontal taps are strictly in-bounds (preserving IEEE-754 `0 * Inf`
+/// semantics on padded borders via a masked scalar fallback).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn convolution_3d_half(
+    builder: &mut Builder<'_>,
+    input: Value,
+    weights: Value,
+    bias: Option<(Value, onnx_runtime_ir::DataType)>,
+    weight_dtype: onnx_runtime_ir::DataType,
+    in_dhw: [i32; 3],
+    k_dhw: [i32; 3],
+    out_dhw: [i32; 3],
+    strides: [i32; 3],
+    dilations: [i32; 3],
+    pads: [i32; 3],
+    oc: i32,
+) -> Result<Value> {
+    use onnx_runtime_ir::DataType;
+    let [batch, ic, _, _] = input.shape();
+    let [id, ih, iw] = in_dhw;
+    let [kd, kh, kw] = k_dhw;
+    let [od, oh, ow] = out_dhw;
+    let [sd, sh, sw] = strides;
+    let [dd, dh, dw] = dilations;
+    let [pd, pt, pl] = pads;
+    let output_shape = [batch, oc, od * oh, ow];
+    let kd_kh = kd * kh;
+    let widen = |expr: &str, dtype: DataType| -> String {
+        match dtype {
+            DataType::BFloat16 => format!("as_type<float>(uint({expr}) << 16u)"),
+            DataType::Float16 => format!("float(as_type<half>({expr}))"),
+            _ => unreachable!("validated half dtype"),
+        }
+    };
+    let w_load_fx = widen("w_ptr[w_base + fx]", weight_dtype);
+    let bias_epilogue = match bias {
+        Some((_, DataType::Float32)) => "args.bias.Read(0, out_oc, 0, 0).x".to_string(),
+        Some((_, dt @ (DataType::BFloat16 | DataType::Float16))) => widen(
+            "reinterpret_cast<device const ushort*>(args.bias.GetHandle())[out_oc]",
+            dt,
+        ),
+        _ => "0.0f".to_string(),
+    };
+
+    // Only use the unmasked simdgroup_float8x8 tile when every horizontal tap
+    // for every valid output pixel lies strictly inside [0, iw), so an Inf/NaN
+    // weight on a padded border tap can never be multiplied by 0.0f.
+    let no_horizontal_pad = pl == 0 && (ow - 1) * sw + (kw - 1) * dw < iw;
+    if !no_horizontal_pad {
+        let bias_scalar = match bias {
+            Some((_, DataType::Float32)) => "args.bias.Read(0, c, 0, 0).x".to_string(),
+            Some((_, dt @ (DataType::BFloat16 | DataType::Float16))) => widen(
+                "reinterpret_cast<device const ushort*>(args.bias.GetHandle())[c]",
+                dt,
+            ),
+            _ => "0.0f".to_string(),
+        };
+        let code = format!(
+            r#"{START}
+  int od_idx = y / {oh};
+  int oy = y % {oh};
+  device const ushort* w_ptr = reinterpret_cast<device const ushort*>(args.weights.GetHandle());
+  float b_val = {bias_scalar};
+  for (int lane = 0; lane < 4; ++lane) {{
+    int ox = slice * 4 + lane;
+    if (ox >= {ow}) continue;
+    float sum = b_val;
+    for (int fz = 0; fz < {kd}; ++fz) {{
+      int iz = od_idx * {sd} + fz * {dd} - {pd};
+      if (iz < 0 || iz >= {id}) continue;
+      int z_src_base = iz * {ih};
+      int z_w_base = fz * {kh};
+      for (int fy = 0; fy < {kh}; ++fy) {{
+        int iy = oy * {sh} + fy * {dh} - {pt};
+        if (iy < 0 || iy >= {ih}) continue;
+        int src_row = z_src_base + iy;
+        int w_row = z_w_base + fy;
+        for (int ic_w = 0; ic_w < {ic}; ++ic_w) {{
+          int w_base = ((c * {ic} + ic_w) * {kd_kh} + w_row) * {kw};
+          for (int fx = 0; fx < {kw}; ++fx) {{
+            int ix = ox * {sw} + fx * {dw} - {pl};
+            if (ix < 0 || ix >= {iw}) continue;
+            float src_val = args.src.Read(src_row, ic_w, ix / 4, b)[ix % 4];
+            float w_val = {w_load_fx};
+            sum += src_val * w_val;
+          }}
+        }}
+      }}
+    }}
+    result[lane] = sum;
+  }}
+  args.output.Write(result, y, c, slice, b);
+}}
+"#
+        );
+        return if let Some((bias_val, _)) = bias {
+            builder.named_shader(
+                [(c"src", input), (c"weights", weights), (c"bias", bias_val)],
+                output_shape,
+                &code,
+            )
+        } else {
+            builder.named_shader(
+                [(c"src", input), (c"weights", weights)],
+                output_shape,
+                &code,
+            )
+        };
+    }
+
+    // When width <= 16 and height is even (e.g. 16x16 mid-block / up_block_0
+    // 1024x1024 Conv3d layers), pack two output rows into one 32-pixel
+    // simdgroup tile so every weight load is reused across 32 active pixels
+    // instead of 16, halving DRAM weight traffic.
+    let pair_rows = ow <= 16 && oh % 2 == 0 && (16 + kw - 1) <= 23;
+    let x_tiles = if pair_rows { 1 } else { (ow + 31) / 32 };
+    let y_tiles_per_d = if pair_rows { oh / 2 } else { oh };
+    let y_per_batch = od * y_tiles_per_d * x_tiles;
+    let y_groups = batch * y_per_batch;
+    let z_groups = (oc + 31) / 32;
+    // Always initialize the full simdgroup_load column span (16 + kw - 1 per
+    // row in pair_rows mode, 32 + kw - 1 in single-row mode) so out-of-bounds
+    // columns are explicitly zeroed and never read uninitialized SRAM.
+    let tile_in_row_w = if pair_rows { 16 + kw - 1 } else { 32 + kw - 1 };
+    let valid_in_row_w = if pair_rows { ow + kw - 1 } else { 32 + kw - 1 };
+    let row_stride = 48; // bank-conflict-free >= 24 + 23
+    let src_slices = (iw + 3) / 4;
+    let code = if pair_rows {
+        format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  int tid = ucl::GetLocalId<0>();
+  int sg = tid >> 5;
+  int lane = tid & 31;
+  int group_y = ucl::GetGroupId<1>();
+  int b = group_y / {y_per_batch};
+  int local_y = group_y % {y_per_batch};
+  int od_idx = local_y / {y_tiles_per_d};
+  int oy0 = (local_y % {y_tiles_per_d}) * 2;
+  int oc0 = ucl::GetGroupId<2>() * 32;
+  device const ushort* w_ptr = reinterpret_cast<device const ushort*>(args.weights.GetHandle());
+
+  simdgroup_float8x8 c0 = simdgroup_float8x8(0.0f);
+  simdgroup_float8x8 c1 = simdgroup_float8x8(0.0f);
+  simdgroup_float8x8 c2 = simdgroup_float8x8(0.0f);
+  simdgroup_float8x8 c3 = simdgroup_float8x8(0.0f);
+  threadgroup float InRow[32][48];
+  threadgroup float Ws[32][36];
+
+  int ch_local = tid >> 2;
+  int sub = tid & 3;
+  int oc_idx = oc0 + ch_local;
+  bool oc_valid = oc_idx < {oc};
+
+  for (int fz = 0; fz < {kd}; ++fz) {{
+    int iz = od_idx * {sd} + fz * {dd} - {pd};
+    if (iz < 0 || iz >= {id}) continue;
+    int z_src_base = iz * {ih};
+    int z_w_base = fz * {kh};
+    for (int fy = 0; fy < {kh}; ++fy) {{
+      int iy0 = oy0 * {sh} + fy * {dh} - {pt};
+      int iy1 = (oy0 + 1) * {sh} + fy * {dh} - {pt};
+      bool y0_valid = iy0 >= 0 && iy0 < {ih};
+      bool y1_valid = iy1 >= 0 && iy1 < {ih};
+      if (!y0_valid && !y1_valid) continue;
+      int src_row0 = z_src_base + iy0;
+      int src_row1 = z_src_base + iy1;
+      int w_row = z_w_base + fy;
+      for (int ic0 = 0; ic0 < {ic}; ic0 += 32) {{
+        int ic_load = ic0 + ch_local;
+        bool ch_valid = ic_load < {ic};
+        // Row 0 -> InRow[ch][0..23], Row 1 -> InRow[ch][24..47]
+        // Initialize every column in [0, tile_in_row_w) so simdgroup_load never
+        // reads uninitialized threadgroup memory even when ow < 16.
+        #pragma unroll
+        for (int s_step = 0; s_step < 2; ++s_step) {{
+          int sl = sub + s_step * 4;
+          int p0 = sl * 4;
+          float4 v0 = (ch_valid && y0_valid && sl < {src_slices})
+              ? args.src.Read(src_row0, ic_load, sl, b)
+              : float4(0.0f);
+          float4 v1 = (ch_valid && y1_valid && sl < {src_slices})
+              ? args.src.Read(src_row1, ic_load, sl, b)
+              : float4(0.0f);
+          if (p0 < {tile_in_row_w}) {{
+            bool ok = p0 < {valid_in_row_w} && p0 < {iw};
+            InRow[ch_local][p0] = ok ? v0.x : 0.0f;
+            InRow[ch_local][24 + p0] = ok ? v1.x : 0.0f;
+          }}
+          if (p0 + 1 < {tile_in_row_w}) {{
+            bool ok = p0 + 1 < {valid_in_row_w} && p0 + 1 < {iw};
+            InRow[ch_local][p0 + 1] = ok ? v0.y : 0.0f;
+            InRow[ch_local][24 + p0 + 1] = ok ? v1.y : 0.0f;
+          }}
+          if (p0 + 2 < {tile_in_row_w}) {{
+            bool ok = p0 + 2 < {valid_in_row_w} && p0 + 2 < {iw};
+            InRow[ch_local][p0 + 2] = ok ? v0.z : 0.0f;
+            InRow[ch_local][24 + p0 + 2] = ok ? v1.z : 0.0f;
+          }}
+          if (p0 + 3 < {tile_in_row_w}) {{
+            bool ok = p0 + 3 < {valid_in_row_w} && p0 + 3 < {iw};
+            InRow[ch_local][p0 + 3] = ok ? v0.w : 0.0f;
+            InRow[ch_local][24 + p0 + 3] = ok ? v1.w : 0.0f;
+          }}
+        }}
+        int ic_w = ic0 + lane;
+        bool ic_valid = ic_w < {ic};
+        float w_reg[8][{kw}];
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {{
+          int oc_r = oc0 + sg * 8 + r;
+          if (oc_r < {oc} && ic_valid) {{
+            int w_base = ((oc_r * {ic} + ic_w) * {kd_kh} + w_row) * {kw};
+            #pragma unroll
+            for (int fx = 0; fx < {kw}; ++fx) {{
+              w_reg[r][fx] = {w_load_fx};
+            }}
+          }} else {{
+            #pragma unroll
+            for (int fx = 0; fx < {kw}; ++fx) {{
+              w_reg[r][fx] = 0.0f;
+            }}
+          }}
+        }}
+        #pragma unroll
+        for (int fx = 0; fx < {kw}; ++fx) {{
+          #pragma unroll
+          for (int r = 0; r < 8; ++r) {{
+            Ws[sg * 8 + r][lane] = w_reg[r][fx];
+          }}
+          ucl::SyncThreads<WorkGroup, Local>();
+          #pragma unroll
+          for (int kk = 0; kk < 32; kk += 8) {{
+            simdgroup_float8x8 w_mat, x0, x1, x2, x3;
+            simdgroup_load(w_mat, &Ws[sg * 8][kk], 36);
+            simdgroup_load(x0, &InRow[kk][fx + 0], {row_stride});
+            simdgroup_load(x1, &InRow[kk][fx + 8], {row_stride});
+            simdgroup_load(x2, &InRow[kk][24 + fx + 0], {row_stride});
+            simdgroup_load(x3, &InRow[kk][24 + fx + 8], {row_stride});
+            simdgroup_multiply_accumulate(c0, w_mat, x0, c0);
+            simdgroup_multiply_accumulate(c1, w_mat, x1, c1);
+            simdgroup_multiply_accumulate(c2, w_mat, x2, c2);
+            simdgroup_multiply_accumulate(c3, w_mat, x3, c3);
+          }}
+          ucl::SyncThreads<WorkGroup, Local>();
+        }}
+      }}
+    }}
+  }}
+
+  simdgroup_store(c0, &Ws[sg * 8][0], 36);
+  simdgroup_store(c1, &Ws[sg * 8][8], 36);
+  simdgroup_store(c2, &Ws[sg * 8][16], 36);
+  simdgroup_store(c3, &Ws[sg * 8][24], 36);
+  ucl::SyncThreads<WorkGroup, Local>();
+
+  int out_oc = oc_idx;
+  if (oc_valid) {{
+    float b_val = {bias_epilogue};
+    int y0_out = od_idx * {oh} + oy0;
+    int y1_out = y0_out + 1;
+    if (sub < args.output.Slices()) {{
+      int p0 = sub * 4;
+      float4 v0 = float4(Ws[ch_local][p0], Ws[ch_local][p0 + 1], Ws[ch_local][p0 + 2], Ws[ch_local][p0 + 3]) + b_val;
+      args.output.Write(v0, y0_out, out_oc, sub, b);
+      float4 v1 = float4(Ws[ch_local][16 + p0], Ws[ch_local][16 + p0 + 1], Ws[ch_local][16 + p0 + 2], Ws[ch_local][16 + p0 + 3]) + b_val;
+      args.output.Write(v1, y1_out, out_oc, sub, b);
+    }}
+  }}
+}}
+"#
+        )
+    } else {
+        format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  int tid = ucl::GetLocalId<0>();
+  int sg = tid >> 5;
+  int lane = tid & 31;
+  int group_y = ucl::GetGroupId<1>();
+  int b = group_y / {y_per_batch};
+  int local_y = group_y % {y_per_batch};
+  int y = local_y / {x_tiles};
+  int x_tile = local_y % {x_tiles};
+  int ox0 = x_tile * 32;
+  int oc0 = ucl::GetGroupId<2>() * 32;
+  int od_idx = y / {oh};
+  int oy = y % {oh};
+  int s_first = ox0 >> 2;
+  device const ushort* w_ptr = reinterpret_cast<device const ushort*>(args.weights.GetHandle());
+
+  simdgroup_float8x8 c0 = simdgroup_float8x8(0.0f);
+  simdgroup_float8x8 c1 = simdgroup_float8x8(0.0f);
+  simdgroup_float8x8 c2 = simdgroup_float8x8(0.0f);
+  simdgroup_float8x8 c3 = simdgroup_float8x8(0.0f);
+  threadgroup float InRow[32][44];
+  threadgroup float Ws[32][36];
+
+  int ch_local = tid >> 2;
+  int sub = tid & 3;
+  int oc_idx = oc0 + ch_local;
+  bool oc_valid = oc_idx < {oc};
+
+  for (int fz = 0; fz < {kd}; ++fz) {{
+    int iz = od_idx * {sd} + fz * {dd} - {pd};
+    if (iz < 0 || iz >= {id}) continue;
+    int z_src_base = iz * {ih};
+    int z_w_base = fz * {kh};
+    for (int fy = 0; fy < {kh}; ++fy) {{
+      int iy = oy * {sh} + fy * {dh} - {pt};
+      if (iy < 0 || iy >= {ih}) continue;
+      int src_row = z_src_base + iy;
+      int w_row = z_w_base + fy;
+      for (int ic0 = 0; ic0 < {ic}; ic0 += 32) {{
+        int ic_load = ic0 + ch_local;
+        bool ch_valid = ic_load < {ic};
+        #pragma unroll
+        for (int s_step = 0; s_step < 3; ++s_step) {{
+          int sl = s_first + sub + s_step * 4;
+          float4 v = (ch_valid && sl < {src_slices})
+              ? args.src.Read(src_row, ic_load, sl, b)
+              : float4(0.0f);
+          int ix0 = sl * 4;
+          int p0 = ix0 - ox0;
+          if (p0 < {tile_in_row_w}) InRow[ch_local][p0] = (ix0 < {iw}) ? v.x : 0.0f;
+          if (p0 + 1 < {tile_in_row_w}) InRow[ch_local][p0 + 1] = (ix0 + 1 < {iw}) ? v.y : 0.0f;
+          if (p0 + 2 < {tile_in_row_w}) InRow[ch_local][p0 + 2] = (ix0 + 2 < {iw}) ? v.z : 0.0f;
+          if (p0 + 3 < {tile_in_row_w}) InRow[ch_local][p0 + 3] = (ix0 + 3 < {iw}) ? v.w : 0.0f;
+        }}
+        int ic_w = ic0 + lane;
+        bool ic_valid = ic_w < {ic};
+        float w_reg[8][{kw}];
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {{
+          int oc_r = oc0 + sg * 8 + r;
+          if (oc_r < {oc} && ic_valid) {{
+            int w_base = ((oc_r * {ic} + ic_w) * {kd_kh} + w_row) * {kw};
+            #pragma unroll
+            for (int fx = 0; fx < {kw}; ++fx) {{
+              w_reg[r][fx] = {w_load_fx};
+            }}
+          }} else {{
+            #pragma unroll
+            for (int fx = 0; fx < {kw}; ++fx) {{
+              w_reg[r][fx] = 0.0f;
+            }}
+          }}
+        }}
+        #pragma unroll
+        for (int fx = 0; fx < {kw}; ++fx) {{
+          #pragma unroll
+          for (int r = 0; r < 8; ++r) {{
+            Ws[sg * 8 + r][lane] = w_reg[r][fx];
+          }}
+          ucl::SyncThreads<WorkGroup, Local>();
+          #pragma unroll
+          for (int kk = 0; kk < 32; kk += 8) {{
+            simdgroup_float8x8 w_mat, x0, x1, x2, x3;
+            simdgroup_load(w_mat, &Ws[sg * 8][kk], 36);
+            simdgroup_load(x0, &InRow[kk][fx + 0], 44);
+            simdgroup_load(x1, &InRow[kk][fx + 8], 44);
+            simdgroup_load(x2, &InRow[kk][fx + 16], 44);
+            simdgroup_load(x3, &InRow[kk][fx + 24], 44);
+            simdgroup_multiply_accumulate(c0, w_mat, x0, c0);
+            simdgroup_multiply_accumulate(c1, w_mat, x1, c1);
+            simdgroup_multiply_accumulate(c2, w_mat, x2, c2);
+            simdgroup_multiply_accumulate(c3, w_mat, x3, c3);
+          }}
+          ucl::SyncThreads<WorkGroup, Local>();
+        }}
+      }}
+    }}
+  }}
+
+  simdgroup_store(c0, &Ws[sg * 8][0], 36);
+  simdgroup_store(c1, &Ws[sg * 8][8], 36);
+  simdgroup_store(c2, &Ws[sg * 8][16], 36);
+  simdgroup_store(c3, &Ws[sg * 8][24], 36);
+  ucl::SyncThreads<WorkGroup, Local>();
+
+  int out_oc = oc_idx;
+  if (oc_valid) {{
+    float b_val = {bias_epilogue};
+    int s0 = (ox0 >> 2) + sub * 2;
+    int p0 = sub * 8;
+    if (s0 < args.output.Slices()) {{
+      float4 v0 = float4(Ws[ch_local][p0], Ws[ch_local][p0 + 1], Ws[ch_local][p0 + 2], Ws[ch_local][p0 + 3]) + b_val;
+      args.output.Write(v0, y, out_oc, s0, b);
+    }}
+    if (s0 + 1 < args.output.Slices()) {{
+      float4 v1 = float4(Ws[ch_local][p0 + 4], Ws[ch_local][p0 + 5], Ws[ch_local][p0 + 6], Ws[ch_local][p0 + 7]) + b_val;
+      args.output.Write(v1, y, out_oc, s0 + 1, b);
+    }}
+  }}
+}}
+"#
+        )
+    };
+    let grid = [128, y_groups, z_groups];
+    if let Some((bias_val, _)) = bias {
+        builder.named_shader_workgroup(
+            [(c"src", input), (c"weights", weights), (c"bias", bias_val)],
+            output_shape,
+            grid,
+            [128, 1, 1],
+            &code,
+        )
+    } else {
+        builder.named_shader_workgroup(
+            [(c"src", input), (c"weights", weights)],
+            output_shape,
+            grid,
+            [128, 1, 1],
+            &code,
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn convolution_3d(
     builder: &mut Builder<'_>,
@@ -361,6 +782,157 @@ pub(super) fn convolution_3d(
             builder.elementwise(ElementwiseOperation::Add, y, bias, output_shape)
         } else {
             Ok(y)
+        };
+    }
+
+    // Tiled Apple Silicon `simdgroup_float8x8` implicit-GEMM 3D convolution
+    // for strictly interior (no horizontal padding) shapes so Inf/NaN weights
+    // on skipped border taps never multiply by 0.0f.
+    if builder.supports_subgroup()
+        && batch == 1
+        && groups == 1
+        && sw == 1
+        && dw == 1
+        && (1..=8).contains(&kw)
+        && pl == 0
+        && (ow - 1) + (kw - 1) < iw
+        && oc >= 8
+        && ow >= 8
+        && let Some(x_tiles) = ow.checked_add(31).map(|v| v / 32)
+        && let Some(y_groups) = od.checked_mul(oh).and_then(|v| v.checked_mul(x_tiles))
+        && let Some(z_groups) = oc.checked_add(31).map(|v| v / 32)
+    {
+        let in_row_w = 32 + kw - 1;
+        let src_slices = (iw + 3) / 4;
+        let bias_epilogue = if bias.is_some() {
+            "args.bias.Read(0, out_oc, 0, 0).x"
+        } else {
+            "0.0f"
+        };
+        let code = format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  int tid = ucl::GetLocalId<0>();
+  int sg = tid >> 5;
+  int group_y = ucl::GetGroupId<1>();
+  int y = group_y / {x_tiles};
+  int x_tile = group_y % {x_tiles};
+  int ox0 = x_tile * 32;
+  int oc0 = ucl::GetGroupId<2>() * 32;
+  int od_idx = y / {oh};
+  int oy = y % {oh};
+  int ix_start = ox0 - {pl};
+  int s_first = ix_start >= 0 ? (ix_start >> 2) : -(((-ix_start) + 3) >> 2);
+
+  simdgroup_float8x8 c0 = simdgroup_float8x8(0.0f);
+  simdgroup_float8x8 c1 = simdgroup_float8x8(0.0f);
+  simdgroup_float8x8 c2 = simdgroup_float8x8(0.0f);
+  simdgroup_float8x8 c3 = simdgroup_float8x8(0.0f);
+  threadgroup float InRow[32][44];
+  threadgroup float Ws[32][36];
+
+  int ch_local = tid >> 2;
+  int sub = tid & 3;
+  int oc_idx = oc0 + ch_local;
+  bool oc_valid = oc_idx < {oc};
+  int k_base = sub * 8;
+
+  for (int fz = 0; fz < {kd}; ++fz) {{
+    int iz = od_idx * {sd} + fz * {dd} - {pd};
+    if (iz < 0 || iz >= {id}) continue;
+    int z_src_base = iz * {ih};
+    int z_w_base = fz * {kh};
+    for (int fy = 0; fy < {kh}; ++fy) {{
+      int iy = oy * {sh} + fy * {dh} - {pt};
+      if (iy < 0 || iy >= {ih}) continue;
+      int src_row = z_src_base + iy;
+      int w_row = z_w_base + fy;
+      for (int ic0 = 0; ic0 < {ic}; ic0 += 32) {{
+        int ic_load = ic0 + ch_local;
+        bool ch_valid = ic_load < {ic};
+        #pragma unroll
+        for (int s_step = 0; s_step < 3; ++s_step) {{
+          int sl = s_first + sub + s_step * 4;
+          float4 v = (ch_valid && sl >= 0 && sl < {src_slices})
+              ? args.src.Read(src_row, ic_load, sl)
+              : float4(0.0f);
+          int ix0 = sl * 4;
+          int p0 = ix0 - ix_start;
+          if (p0 >= 0 && p0 < {in_row_w}) InRow[ch_local][p0] = (ix0 >= 0 && ix0 < {iw}) ? v.x : 0.0f;
+          if (p0 + 1 >= 0 && p0 + 1 < {in_row_w}) InRow[ch_local][p0 + 1] = (ix0 + 1 >= 0 && ix0 + 1 < {iw}) ? v.y : 0.0f;
+          if (p0 + 2 >= 0 && p0 + 2 < {in_row_w}) InRow[ch_local][p0 + 2] = (ix0 + 2 >= 0 && ix0 + 2 < {iw}) ? v.z : 0.0f;
+          if (p0 + 3 >= 0 && p0 + 3 < {in_row_w}) InRow[ch_local][p0 + 3] = (ix0 + 3 >= 0 && ix0 + 3 < {iw}) ? v.w : 0.0f;
+        }}
+        for (int fx = 0; fx < {kw}; ++fx) {{
+          int w_slice = fx >> 2;
+          int w_lane = fx & 3;
+          #pragma unroll
+          for (int j = 0; j < 8; ++j) {{
+            int ic_w = ic0 + k_base + j;
+            Ws[ch_local][k_base + j] = (oc_valid && ic_w < {ic})
+                ? args.weights.Read(w_row, ic_w, w_slice, oc_idx)[w_lane]
+                : 0.0f;
+          }}
+          ucl::SyncThreads<WorkGroup, Local>();
+          #pragma unroll
+          for (int kk = 0; kk < 32; kk += 8) {{
+            simdgroup_float8x8 w_mat, x0, x1, x2, x3;
+            simdgroup_load(w_mat, &Ws[sg * 8][kk], 36);
+            simdgroup_load(x0, &InRow[kk][fx + 0], 44);
+            simdgroup_load(x1, &InRow[kk][fx + 8], 44);
+            simdgroup_load(x2, &InRow[kk][fx + 16], 44);
+            simdgroup_load(x3, &InRow[kk][fx + 24], 44);
+            simdgroup_multiply_accumulate(c0, w_mat, x0, c0);
+            simdgroup_multiply_accumulate(c1, w_mat, x1, c1);
+            simdgroup_multiply_accumulate(c2, w_mat, x2, c2);
+            simdgroup_multiply_accumulate(c3, w_mat, x3, c3);
+          }}
+          ucl::SyncThreads<WorkGroup, Local>();
+        }}
+      }}
+    }}
+  }}
+
+  simdgroup_store(c0, &Ws[sg * 8][0], 36);
+  simdgroup_store(c1, &Ws[sg * 8][8], 36);
+  simdgroup_store(c2, &Ws[sg * 8][16], 36);
+  simdgroup_store(c3, &Ws[sg * 8][24], 36);
+  ucl::SyncThreads<WorkGroup, Local>();
+
+  int out_oc = oc_idx;
+  if (oc_valid) {{
+    float b_val = {bias_epilogue};
+    int s0 = (ox0 >> 2) + sub * 2;
+    int p0 = sub * 8;
+    if (s0 < args.output.Slices()) {{
+      float4 v0 = float4(Ws[ch_local][p0], Ws[ch_local][p0 + 1], Ws[ch_local][p0 + 2], Ws[ch_local][p0 + 3]) + b_val;
+      args.output.Write(v0, y, out_oc, s0);
+    }}
+    if (s0 + 1 < args.output.Slices()) {{
+      float4 v1 = float4(Ws[ch_local][p0 + 4], Ws[ch_local][p0 + 5], Ws[ch_local][p0 + 6], Ws[ch_local][p0 + 7]) + b_val;
+      args.output.Write(v1, y, out_oc, s0 + 1);
+    }}
+  }}
+}}
+"#
+        );
+        let grid = [128, y_groups, z_groups];
+        return if let Some(bias) = bias {
+            builder.named_shader_workgroup(
+                [(c"src", input), (c"weights", weights), (c"bias", bias)],
+                output_shape,
+                grid,
+                [128, 1, 1],
+                &code,
+            )
+        } else {
+            builder.named_shader_workgroup(
+                [(c"src", input), (c"weights", weights)],
+                output_shape,
+                grid,
+                [128, 1, 1],
+                &code,
+            )
         };
     }
 

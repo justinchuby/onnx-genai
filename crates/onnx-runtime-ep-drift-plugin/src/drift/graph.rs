@@ -135,27 +135,215 @@ pub(crate) fn compile(device: &Device, graph: &Graph) -> Result<Executable> {
     Ok(executable)
 }
 
+/// Whether `id` is derivable purely from graph constants and tensor `Shape`
+/// metadata (so whole-graph specialization + `ConstantFolding` can resolve it
+/// to a static int64 vector without reading runtime tensor values).
+fn is_shape_or_const_derived(
+    graph: &Graph,
+    id: ValueId,
+    visited: &mut std::collections::HashSet<ValueId>,
+) -> bool {
+    if graph.is_constant_initializer(id) {
+        return true;
+    }
+    if !visited.insert(id) {
+        return true;
+    }
+    let Some(pid) = graph.value(id).producer() else {
+        return false;
+    };
+    let p = graph.node(pid);
+    if !p.is_default_domain() {
+        return false;
+    }
+    if matches!(p.op_type.as_str(), "Constant" | "Shape") {
+        return true;
+    }
+    // Only admit integer ops that `onnx_runtime_optimizer::ConstantFolding`
+    // can evaluate after symbolic specialization resolves `Shape`.
+    if matches!(
+        p.op_type.as_str(),
+        "Concat"
+            | "Add"
+            | "Sub"
+            | "Mul"
+            | "Div"
+            | "Min"
+            | "Max"
+            | "Slice"
+            | "Gather"
+            | "Unsqueeze"
+            | "Squeeze"
+            | "Reshape"
+            | "Identity"
+            | "Range"
+    ) {
+        return p
+            .inputs()
+            .iter()
+            .flatten()
+            .all(|&inp| is_shape_or_const_derived(graph, inp, visited));
+    }
+    false
+}
+
 /// Source operator families handled by this compiler or removed by its
 /// mandatory Rust rewrites. Concrete shape and operand checks occur in lowering.
 fn has_static_int64_param(graph: &Graph, node: &Node, slot: usize) -> bool {
     let Some(id) = node.inputs().get(slot).copied().flatten() else {
         return true;
     };
-    if graph.is_constant_initializer(id) {
-        return true;
-    }
-    if let Some(pid) = graph.value(id).producer() {
-        let p = graph.node(pid);
-        if p.is_default_domain() && matches!(p.op_type.as_str(), "Constant" | "Shape") {
-            return true;
-        }
-    }
-    false
+    let mut visited = std::collections::HashSet::new();
+    is_shape_or_const_derived(graph, id, &mut visited)
 }
 
 /// Non-strict default whole-partition gate: requires GPU compute and rejects
 /// symbolic graphs whose `Slice`/`Reshape`/`Expand`/`Tile`/`Pad` parameters
 /// depend on runtime inputs that whole-graph lowering cannot specialize.
+pub(crate) fn diagnose_default_rejection(graph: &Graph) -> String {
+    if !has_gpu_compute(graph) {
+        return "no GPU compute op".into();
+    }
+    let mut bad = Vec::new();
+    for node in graph.nodes().values() {
+        if !node.is_default_domain() {
+            continue;
+        }
+        match node.op_type.as_str() {
+            "Slice" => {
+                if let Some(s) = (1..node.inputs().len().min(5))
+                    .find(|&s| !has_static_int64_param(graph, node, s))
+                {
+                    bad.push(format!("Slice {} slot {s}", node.name));
+                }
+            }
+            "Reshape" | "Expand" | "Tile" | "Pad" if !has_static_int64_param(graph, node, 1) => {
+                bad.push(format!("{} {} slot 1", node.op_type, node.name));
+            }
+            _ => {}
+        }
+        if bad.len() >= 8 {
+            break;
+        }
+    }
+    bad.join(", ")
+}
+
+pub(crate) fn diagnose_source_rejection(graph: &Graph) -> String {
+    if !graph.model_functions.is_empty() {
+        return "has model_functions".into();
+    }
+    if let Err(errs) = graph.validate() {
+        return format!("invalid IR: {:?}", &errs[..errs.len().min(3)]);
+    }
+    let mut bad = Vec::new();
+    for &id in graph.inputs().iter().chain(graph.outputs()) {
+        let v = graph.value(id);
+        if v.tensor_shape().is_none()
+            || !matches!(
+                v.dtype(),
+                DataType::Float32
+                    | DataType::Float16
+                    | DataType::BFloat16
+                    | DataType::Float8E4M3FN
+                    | DataType::Int64
+                    | DataType::Uint8
+            )
+        {
+            bad.push(format!(
+                "port {:?} {:?} {:?}",
+                v.name,
+                v.dtype(),
+                v.tensor_shape()
+            ));
+        }
+    }
+    for node in graph.nodes().values() {
+        let version = graph.effective_opset(node).unwrap_or(0);
+        let ok = node.overload.is_empty()
+            && !node.has_runtime_artifact()
+            && !node.attributes.values().any(|attr| {
+                matches!(
+                    attr,
+                    onnx_runtime_ir::Attribute::Graph(_) | onnx_runtime_ir::Attribute::Graphs(_)
+                )
+            })
+            && if !node.is_default_domain() {
+                crate::packed_codecs::is_dequantize_gather(node, version)
+                    || crate::packed_grouped::accepts_graph(node)
+            } else {
+                is_static_view(node)
+                    || graph_reduction(graph, node).is_some()
+                    || crate::cast::cast_target(node, version).is_some()
+                    || crate::cast::is_cast_like(node, version)
+                    || crate::SelectOp::for_node(node, version).is_some()
+                    || crate::attention::AttentionSpec::parse(node, version).is_some()
+                    || (crate::causal_conv::matches(node, version)
+                        && crate::causal_conv::Spec::parse(node, version).is_ok())
+                    || (crate::linear_attention::matches(node, version)
+                        && crate::linear_attention::Spec::parse(node, version).is_ok())
+                    || crate::gather_elements::is_gather_elements(node, version)
+                    || crate::scatter::is_scatter_elements(node, version)
+                    || onnx_runtime_ir::packed_matmul::is_transposed_gemm(graph, node)
+                    || (node.op_type == "ConstantOfShape"
+                        && matches!(
+                            node.outputs(),
+                            [Some(out)]
+                                if matches!(
+                                    graph.value(*out).dtype(),
+                                    DataType::Float32 | DataType::Int64
+                                )
+                        ))
+                    || matches!(
+                        node.op_type.as_str(),
+                        "Shape"
+                            | "Constant"
+                            | "Range"
+                            | "Abs"
+                            | "Add"
+                            | "BitwiseXor"
+                            | "Clip"
+                            | "Concat"
+                            | "Cos"
+                            | "DequantizePacked"
+                            | "Div"
+                            | "GroupedMatMul"
+                            | "MatMul"
+                            | "Max"
+                            | "Min"
+                            | "Mod"
+                            | "Mul"
+                            | "Neg"
+                            | "Relu"
+                            | "RMSNormalization"
+                            | "Sigmoid"
+                            | "Sign"
+                            | "Sin"
+                            | "Softmax"
+                            | "Softplus"
+                            | "Sqrt"
+                            | "Sub"
+                            | "Swish"
+                            | "TopK"
+                            | "Transpose"
+                    )
+            };
+        if !ok {
+            bad.push(format!(
+                "node({}::{} v{} name={})",
+                node.domain(),
+                node.op_type,
+                version,
+                node.name
+            ));
+            if bad.len() >= 10 {
+                break;
+            }
+        }
+    }
+    bad.join(", ")
+}
+
 pub(crate) fn admits_default_whole_partition(graph: &Graph) -> bool {
     if !has_gpu_compute(graph) {
         return false;
@@ -244,6 +432,7 @@ pub(crate) fn admits_source(graph: &Graph) -> bool {
             is_static_view(node)
                 || graph_reduction(graph, node).is_some()
                 || crate::cast::cast_target(node, version).is_some()
+                || crate::cast::is_cast_like(node, version)
                 || crate::SelectOp::for_node(node, version).is_some()
                 || crate::attention::AttentionSpec::parse(node, version).is_some()
                 || (crate::causal_conv::matches(node, version)
@@ -1961,8 +2150,16 @@ fn compile_graph(
         .nodes()
         .values()
         .any(|node| node.is_default_domain() && node.op_type == "Shape");
+    let normalize_cast_like = graph
+        .nodes()
+        .values()
+        .any(|node| node.is_default_domain() && node.op_type == "CastLike");
     let fuse_packed = graph.nodes().values().any(|node| {
-        node.is_default_domain() && matches!(node.op_type.as_str(), "DequantizePacked" | "Cast")
+        node.is_default_domain()
+            && matches!(
+                node.op_type.as_str(),
+                "DequantizePacked" | "Cast" | "CastLike"
+            )
     });
     let fuse_writeback = graph
         .nodes()
@@ -1976,6 +2173,7 @@ fn compile_graph(
         .collect();
     let rewritten;
     let graph = if fold_shapes
+        || normalize_cast_like
         || fuse_packed
         || fuse_writeback
         || fuse_stream_slices
@@ -1983,6 +2181,38 @@ fn compile_graph(
     {
         let mut candidate = graph.clone();
         let context = PassContext::new();
+        if normalize_cast_like {
+            let cast_like_rewrites: Vec<(NodeId, Node)> = candidate
+                .nodes()
+                .iter()
+                .filter_map(|(node_id, node)| {
+                    let opset = candidate.effective_opset(node).unwrap_or(0);
+                    if !crate::cast::is_cast_like(node, opset) {
+                        return None;
+                    }
+                    let [Some(data), Some(target)] = node.inputs() else {
+                        return None;
+                    };
+                    let src_dtype = candidate.value(*data).dtype();
+                    let dst_dtype = candidate.value(*target).dtype();
+                    let mut updated = node.clone();
+                    if src_dtype == dst_dtype {
+                        updated.op_type = "Identity".to_string();
+                        updated.attributes.clear();
+                    } else {
+                        updated.op_type = "Cast".to_string();
+                        updated.attributes.insert(
+                            "to".to_string(),
+                            onnx_runtime_ir::Attribute::Int(i64::from(dst_dtype.to_onnx())),
+                        );
+                    }
+                    Some((node_id, updated.with_inputs(vec![Some(*data)])))
+                })
+                .collect();
+            for (node_id, updated) in cast_like_rewrites {
+                candidate.replace_node(node_id, updated);
+            }
+        }
         if fuse_packed {
             PackedMatMulFusion::selecting(crate::packed_matmul::accepts_graph)
                 .run(&mut candidate, &context)
@@ -6001,9 +6231,19 @@ MAIN_FUNCTION($0) {{
             && node.overload.is_empty()
             && !node.has_runtime_artifact()
             && matches!(node.inputs(), [Some(data), Some(indices)]
-                if graph.value(*data).dtype() == DataType::Float32
+                if matches!(
+                    graph.value(*data).dtype(),
+                    DataType::Float32
+                        | DataType::Float16
+                        | DataType::BFloat16
+                        | DataType::Int64
+                )
                     && graph.value(*indices).dtype() == DataType::Int64
-                    && !graph.is_constant_initializer(*indices));
+                    && (matches!(
+                        graph.value(*data).dtype(),
+                        DataType::Float16 | DataType::BFloat16
+                    ) || !graph.is_constant_initializer(*indices)
+                        || !logical_shape(graph, *indices).is_ok_and(|shape| shape.is_empty())));
         let projection_view = node
             .inputs()
             .first()
@@ -6152,7 +6392,7 @@ MAIN_FUNCTION($0) {{
             continue;
         } else if runtime_gather
             && let [Some(data), Some(indices)] = node.inputs()
-            && graph.value(*output).dtype() == DataType::Float32
+            && graph.value(*output).dtype() == graph.value(*data).dtype()
         {
             Some(
                 crate::gather::emit_checked(
@@ -6164,6 +6404,7 @@ MAIN_FUNCTION($0) {{
                         logical_shape(graph, *data)?,
                         logical_shape(graph, *indices)?,
                     ],
+                    graph.value(*data).dtype(),
                     &logical_shape(graph, *output)?,
                     expected,
                 )
@@ -10025,6 +10266,39 @@ impl Kernel for SymbolicGraph {
     }
 
     fn execute(&self, inputs: &[TensorView<'_>], outputs: &mut [TensorMut<'_>]) -> Result<()> {
+        // A pure side-effect-free subgraph whose every output tensor has zero
+        // elements writes zero bytes; validate descriptors and symbolic input
+        // bindings without compiling a 0-element GPU graph (for example unused
+        // optional modality branches such as empty audio tokens in omnimodal
+        // world models).
+        if !outputs.is_empty() && outputs.iter().all(|out| out.shape.contains(&0)) {
+            if inputs.len() != self.graph.inputs().len()
+                || outputs.len() != self.graph.outputs().len()
+            {
+                return Err(invalid(
+                    "whole graph boundary arity differs from the compiled model",
+                ));
+            }
+            for input in inputs {
+                input.validate()?;
+            }
+            for (slot, (output, &id)) in outputs.iter().zip(self.graph.outputs()).enumerate() {
+                output.validate()?;
+                let expected_dtype = self.graph.value(id).dtype();
+                if output.dtype != expected_dtype {
+                    return Err(invalid(format!(
+                        "whole graph output {slot} requires {:?}, got {:?}",
+                        expected_dtype, output.dtype
+                    )));
+                }
+            }
+            let metadata: Vec<_> = inputs
+                .iter()
+                .map(|input| TensorMetadata::new(input.dtype, input.shape, !input.is_absent()))
+                .collect();
+            let _ = self.bindings(&metadata)?;
+            return Ok(());
+        }
         let mut aliased_outputs = vec![false; outputs.len()];
         // Mirror `kMinBorrowableInputBytes` in `metal_backend.mm`: only outputs
         // of at least 4 KiB are registered as external zero-copy Metal ports.
@@ -10184,6 +10458,136 @@ pub(super) fn prepare_concrete_with_chunk_limit(
     )?))
 }
 
+/// Prune zero-element outputs, zero-element `Concat` operands, and unreachable
+/// producer nodes from a concrete specialized graph before ML Drift compilation.
+///
+/// Omnimodal models (e.g. Mixture-of-Transformers world models with optional
+/// audio/action branches) routinely specialize a shared fused subgraph where
+/// active modality outputs are non-empty while inactive modality inputs/outputs
+/// have a zero dimension. Dropping dead zero-element outputs and simplifying
+/// `Concat` avoids compiling 0-byte Metal buffers/dispatches while keeping the
+/// outer `graph.inputs` slot numbering intact.
+fn prune_empty_branches(graph: &Graph, output_bytes: &[usize]) -> Option<(Graph, Vec<usize>)> {
+    let active_outputs: Vec<usize> = output_bytes
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, &bytes)| (bytes > 0).then_some(slot))
+        .collect();
+    let is_empty_value = |id: ValueId| {
+        graph.value(id).tensor_shape().is_some_and(|shape| {
+            shape
+                .iter()
+                .any(|dim| matches!(dim, onnx_runtime_ir::Dim::Static(0)))
+        })
+    };
+    let has_empty_concat_input = graph.nodes().values().any(|node| {
+        node.is_default_domain()
+            && node.op_type == "Concat"
+            && node.inputs().iter().flatten().any(|&id| is_empty_value(id))
+    });
+    if active_outputs.len() == graph.outputs().len() && !has_empty_concat_input {
+        return None;
+    }
+
+    let mut pruned = graph.clone();
+    pruned.set_outputs(
+        active_outputs
+            .iter()
+            .map(|&slot| graph.outputs()[slot])
+            .collect(),
+    );
+
+    // Drop zero-element inputs from Concat nodes using `replace_node` so IR
+    // producer/consumer link metadata stays consistent. A Concat with one
+    // surviving non-empty input lowers cleanly as Identity without renumbering
+    // output ValueIds.
+    let concat_rewrites: Vec<(NodeId, Node)> = pruned
+        .nodes()
+        .iter()
+        .filter_map(|(node_id, node)| {
+            if !node.is_default_domain() || node.op_type != "Concat" {
+                return None;
+            }
+            let surviving: Vec<Option<ValueId>> = node
+                .inputs()
+                .iter()
+                .copied()
+                .filter(|opt| opt.is_some_and(|id| !is_empty_value(id)))
+                .collect();
+            if surviving.len() < node.inputs().len() && !surviving.is_empty() {
+                let mut updated = node.clone();
+                if surviving.len() == 1 {
+                    updated.op_type = "Identity".to_string();
+                    updated.attributes.clear();
+                }
+                let updated = updated.with_inputs(surviving);
+                Some((node_id, updated))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (node_id, updated) in concat_rewrites {
+        pruned.replace_node(node_id, updated);
+    }
+
+    // Backward reachability DCE from `pruned.outputs()`.
+    let mut producer: HashMap<ValueId, NodeId> = HashMap::new();
+    for (node_id, node) in pruned.nodes().iter() {
+        for &out_id in node.outputs() {
+            if let Some(out_id) = out_id {
+                producer.insert(out_id, node_id);
+            }
+        }
+    }
+    let mut live_nodes: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
+    let mut worklist: Vec<ValueId> = pruned.outputs().to_vec();
+    while let Some(val_id) = worklist.pop() {
+        if let Some(&node_id) = producer.get(&val_id)
+            && live_nodes.insert(node_id)
+        {
+            for &inp in pruned.node(node_id).inputs() {
+                if let Some(inp_id) = inp {
+                    worklist.push(inp_id);
+                }
+            }
+        }
+    }
+    let dead: Vec<NodeId> = pruned
+        .nodes()
+        .keys()
+        .filter(|id| !live_nodes.contains(id))
+        .collect();
+    // Preserve runtime index bounds validation: do not prune a dead indexing
+    // node if its index operand is non-empty (it could still reject an invalid
+    // runtime index even when the data/output tensor has zero elements).
+    for &id in &dead {
+        let node = pruned.node(id);
+        let is_checked_index_op = matches!(
+            node.op_type.as_str(),
+            "Gather" | "GatherND" | "GatherElements" | "ScatterElements" | "ScatterND"
+        ) || crate::packed_codecs::is_dequantize_gather(
+            node,
+            pruned.effective_opset(node).unwrap_or(0),
+        );
+        if is_checked_index_op
+            && node
+                .inputs()
+                .get(1)
+                .copied()
+                .flatten()
+                .is_some_and(|idx| !is_empty_value(idx))
+        {
+            return None;
+        }
+    }
+    if !dead.is_empty() {
+        pruned.remove_nodes(&dead);
+    }
+
+    Some((pruned, active_outputs))
+}
+
 fn prepare_graph_kernel(
     device: Device,
     graph: &Graph,
@@ -10217,11 +10621,27 @@ fn prepare_graph_kernel(
         input_meta.into_iter().map(|(d, s, _)| (d, s)).collect();
     let output_shapes: Vec<(DataType, Vec<usize>)> =
         output_meta.into_iter().map(|(d, s, _)| (d, s)).collect();
+    let pruned_storage;
+    let active_outputs: Vec<usize>;
+    let pruned_aliased: Vec<bool>;
+    let (compile_target, compile_aliased) =
+        if let Some((pruned, active)) = prune_empty_branches(graph, &output_bytes) {
+            pruned_aliased = active
+                .iter()
+                .map(|&slot| aliased_outputs.get(slot).copied().unwrap_or(false))
+                .collect();
+            active_outputs = active;
+            pruned_storage = pruned;
+            (&pruned_storage, pruned_aliased.as_slice())
+        } else {
+            active_outputs = (0..output_shapes.len()).collect();
+            (graph, aliased_outputs)
+        };
     let (executable, checked, bindings, row_bindings) =
-        compile_graph(&device, graph, chunk_limit, aliased_outputs)?;
+        compile_graph(&device, compile_target, chunk_limit, compile_aliased)?;
     let import_host = capabilities & u64::from(ffi::NXRT_DRIFT_FFI_IMPORT_HOST) != 0;
     let mapped_slots = if import_host {
-        mapped_weight_slots(graph)
+        mapped_weight_slots(compile_target)
             .into_iter()
             .filter(|slot| {
                 bindings
@@ -10238,17 +10658,21 @@ fn prepare_graph_kernel(
         .map(|&id| graph.initializers().contains_key(&id))
         .collect();
     let subgroup = capabilities & u64::from(ffi::NXRT_DRIFT_FFI_SUBGROUP_32) != 0;
-    let state_layouts = recurrent_boundary_layouts(graph, subgroup)?;
+    let state_layouts = recurrent_boundary_layouts(compile_target, subgroup)?;
     let boundary_pair = |node: &Node, input_port, output_port| {
         let past = node.inputs().get(input_port).copied().flatten()?;
         let present = node.outputs().get(output_port).copied().flatten()?;
-        let input = graph.inputs().iter().position(|&id| id == past)?;
-        let output = graph.outputs().iter().position(|&id| id == present)?;
-        Some((past, present, input, output))
+        let input = compile_target.inputs().iter().position(|&id| id == past)?;
+        let exec_output = compile_target
+            .outputs()
+            .iter()
+            .position(|&id| id == present)?;
+        let outer_output = active_outputs[exec_output];
+        Some((past, present, input, outer_output, exec_output))
     };
     let mut state_pairs = Vec::new();
-    for node in graph.nodes().values() {
-        let opset = graph.effective_opset(node).unwrap_or(0);
+    for node in compile_target.nodes().values() {
+        let opset = compile_target.effective_opset(node).unwrap_or(0);
         let state_kind = if crate::linear_attention::matches(node, opset) {
             Some(StateKind::Recurrent)
         } else if crate::causal_conv::matches(node, opset) {
@@ -10257,26 +10681,29 @@ fn prepare_graph_kernel(
             None
         };
         if let Some(kind) = state_kind {
-            if let Some((past, present, input, output)) = boundary_pair(node, 3, 1)
+            if let Some((past, present, input, output, exec_output)) = boundary_pair(node, 3, 1)
                 && let (Some(past_layout), Some(present_layout)) =
                     (state_layouts.get(&past), state_layouts.get(&present))
                 && past_layout.shape() == present_layout.shape()
-                && logical_shape(graph, past)? == logical_shape(graph, present)?
+                && logical_shape(compile_target, past)? == logical_shape(compile_target, present)?
             {
                 state_pairs.push(StatePair {
                     input,
                     output,
+                    exec_output,
                     kind,
                 });
             }
         } else if crate::attention::AttentionSpec::parse(node, opset).is_some() {
             for (input_port, output_port) in [(4, 1), (5, 2)] {
-                if let Some((past, present, input, output)) =
+                if let Some((past, present, input, output, exec_output)) =
                     boundary_pair(node, input_port, output_port)
-                    && graph.value(past).dtype() == DataType::Float32
-                    && graph.value(present).dtype() == DataType::Float32
-                    && let (Ok(past_shape), Ok(present_shape)) =
-                        (logical_shape(graph, past), logical_shape(graph, present))
+                    && compile_target.value(past).dtype() == DataType::Float32
+                    && compile_target.value(present).dtype() == DataType::Float32
+                    && let (Ok(past_shape), Ok(present_shape)) = (
+                        logical_shape(compile_target, past),
+                        logical_shape(compile_target, present),
+                    )
                     && let ([pb, ph, pl, pw], [nb, nh, nl, nw]) =
                         (past_shape.as_slice(), present_shape.as_slice())
                     && (pb, ph, pw) == (nb, nh, nw)
@@ -10285,6 +10712,7 @@ fn prepare_graph_kernel(
                     state_pairs.push(StatePair {
                         input,
                         output,
+                        exec_output,
                         kind: StateKind::Attention,
                     });
                 }
@@ -10310,6 +10738,7 @@ fn prepare_graph_kernel(
         input_bytes,
         output_shapes,
         output_bytes,
+        active_outputs,
         mapped_slots,
         is_mapped_slot,
         is_compact_bank,
@@ -10347,6 +10776,7 @@ fn reuse_staging(
 struct StatePair {
     input: usize,
     output: usize,
+    exec_output: usize,
     kind: StateKind,
 }
 
@@ -10362,6 +10792,7 @@ struct GraphKernel {
     input_bytes: Vec<usize>,
     output_shapes: Vec<(DataType, Vec<usize>)>,
     output_bytes: Vec<usize>,
+    active_outputs: Vec<usize>,
     mapped_slots: Vec<usize>,
     is_mapped_slot: Vec<bool>,
     is_compact_bank: Vec<bool>,
@@ -10699,18 +11130,29 @@ impl Kernel for GraphKernel {
                 }
             })
             .collect::<Result<Vec<_>>>()?;
-        let output_count = outputs.len();
+        let active_count = self.active_outputs.len();
+        if active_count == 0 {
+            return Ok(());
+        }
         // Ordinary outputs of checked graphs publish only after the device
         // status is valid. Explicit owner scratch is discardable on failure.
         let direct = if device.can_borrow_host() {
             if !self.checked && self.state_pairs.is_empty() {
-                vec![true; output_count]
+                vec![true; active_count]
             } else {
-                crate::shared_tensor::scratch_outputs(outputs)
+                let all_scratch = crate::shared_tensor::scratch_outputs(outputs);
+                self.active_outputs
+                    .iter()
+                    .map(|&outer| all_scratch[outer])
+                    .collect()
             }
         } else {
-            vec![false; output_count]
+            vec![false; active_count]
         };
+        let mut active_exec_slot = vec![None; outputs.len()];
+        for (exec_slot, &outer_slot) in self.active_outputs.iter().enumerate() {
+            active_exec_slot[outer_slot] = Some(exec_slot);
+        }
         let mut output_allocations = 0;
         for (slot, (staging, port)) in bound_outputs
             .iter_mut()
@@ -10728,18 +11170,16 @@ impl Kernel for GraphKernel {
         }
         let run_started;
         {
-            let borrowed = outputs
-                .iter_mut()
-                .zip(&direct)
-                .map(|(output, &direct)| {
-                    if !direct {
-                        return Ok(None);
-                    }
+            let mut borrowed: Vec<Option<Buffer<'_>>> = (0..active_count).map(|_| None).collect();
+            for (outer_slot, output) in outputs.iter_mut().enumerate() {
+                if let Some(exec_slot) = active_exec_slot[outer_slot]
+                    && direct[exec_slot]
+                {
                     // SAFETY: all outputs were validated as writable dense host
                     // tensors. The buffer cannot outlive this dispatch.
-                    unsafe { device.borrow_output(output) }.map(Some)
-                })
-                .collect::<Result<Vec<_>>>()?;
+                    borrowed[exec_slot] = Some(unsafe { device.borrow_output(output) }?);
+                }
+            }
             let output_spans = bound_outputs
                 .iter()
                 .zip(&executable.outputs)
@@ -10763,7 +11203,7 @@ impl Kernel for GraphKernel {
             }])?;
         }
         if self.checked {
-            let status = bound_outputs[output_count]
+            let status = bound_outputs[active_count]
                 .as_mut()
                 .expect("status staging was allocated")
                 .host_bytes()?;
@@ -10776,43 +11216,42 @@ impl Kernel for GraphKernel {
         let output_started = graph_timer();
         let mut copied_output_bytes = 0;
         let mut direct_output_bytes = 0;
-        for ((output, buffer), &direct) in outputs
-            .iter_mut()
-            .zip(bound_outputs.iter_mut())
-            .zip(&direct)
-        {
-            if direct {
+        for (exec_slot, &outer_slot) in self.active_outputs.iter().enumerate() {
+            let output = &mut outputs[outer_slot];
+            if direct[exec_slot] {
                 direct_output_bytes += output.byte_size();
                 continue;
             }
             copied_output_bytes += output.byte_size();
-            // SAFETY: validation established a live, writable dense host output.
-            let bytes = unsafe {
-                std::slice::from_raw_parts_mut(output.data_ptr_mut::<u8>(), output.byte_size())
-            };
-            bytes.copy_from_slice(
-                buffer
-                    .as_mut()
-                    .expect("output staging was allocated")
-                    .host_bytes()?,
-            );
+            let src = bound_outputs[exec_slot]
+                .as_mut()
+                .expect("output staging was allocated")
+                .host_bytes()?;
+            // SAFETY: validation established a live, writable dense host output
+            // of `output.byte_size() == src.len()` bytes disjoint from `src`;
+            // raw-pointer copy is sound on uninitialized HostAllocator outputs.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), output.data_ptr_mut::<u8>(), src.len());
+            }
         }
         // Rotate only a successful staged state. A caller with explicit scratch
         // owns its own committed/scratch lifetime and never needs this copy.
-        recurrent.retain(|output, _| {
-            !direct[*output] && self.state_pairs.iter().any(|pair| pair.output == *output)
+        recurrent.retain(|outer_output, _| {
+            self.state_pairs
+                .iter()
+                .find(|pair| pair.output == *outer_output)
+                .is_some_and(|pair| !direct[pair.exec_output])
         });
         for pair in &self.state_pairs {
-            let output = pair.output;
-            if direct[output] {
+            if direct[pair.exec_output] {
                 continue;
             }
-            let produced = bound_outputs[output]
+            let produced = bound_outputs[pair.exec_output]
                 .take()
                 .expect("state staging was allocated");
-            let previous = recurrent.insert(output, produced);
-            bound_outputs[output] =
-                previous.filter(|buffer| buffer.bytes == executable.outputs[output].bytes);
+            let previous = recurrent.insert(pair.output, produced);
+            bound_outputs[pair.exec_output] = previous
+                .filter(|buffer| buffer.bytes == executable.outputs[pair.exec_output].bytes);
         }
         if let Some(((input_started, run_started), output_started)) =
             input_started.zip(run_started).zip(output_started)
@@ -11001,4 +11440,139 @@ fn scatter_can_read_an_index_view_with_an_observable_expand() {
         Some((scalar, expanded, false))
     );
     assert!(reads_scatter_index(&graph, graph.node(NodeId(1)), expanded));
+}
+
+#[cfg(test)]
+#[test]
+fn whole_partition_admits_shape_derived_reshape_cast_like_and_prunes_empty_branches() {
+    use onnx_runtime_ir::{Attribute, Dim, NodeId, SymbolId, TensorData, static_shape};
+
+    // 1) Shape-derived Reshape (Concat(Shape(x), Const)) + CastLike admission.
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 24);
+    let seq = Dim::Symbolic(SymbolId(0));
+    let x = graph.create_value(DataType::Float32, vec![Dim::Static(1), seq, Dim::Static(8)]);
+    let w = graph.create_value(DataType::Float32, static_shape([8, 8]));
+    let mm = graph.create_value(DataType::Float32, vec![Dim::Static(1), seq, Dim::Static(8)]);
+    let x_shape = graph.create_value(DataType::Int64, static_shape([3]));
+    let tail = graph.create_value(DataType::Int64, static_shape([2]));
+    let target = graph.create_value(DataType::Int64, static_shape([5]));
+    let reshaped = graph.create_value(
+        DataType::Float32,
+        vec![Dim::Static(1), seq, Dim::Static(2), Dim::Static(4)],
+    );
+    let cast_out = graph.create_value(
+        DataType::Float32,
+        vec![Dim::Static(1), seq, Dim::Static(2), Dim::Static(4)],
+    );
+    graph.add_input(x);
+    graph.add_input(w);
+    graph.add_output(cast_out);
+    graph.set_initializer(
+        tail,
+        WeightRef::Inline(
+            TensorData::from_raw(
+                DataType::Int64,
+                vec![2],
+                [2_i64, 4].into_iter().flat_map(i64::to_le_bytes).collect(),
+            )
+            .into(),
+        ),
+    );
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "MatMul",
+        vec![Some(x), Some(w)],
+        vec![mm],
+    ));
+    graph.insert_node(Node::new(NodeId(1), "Shape", vec![Some(mm)], vec![x_shape]));
+    let mut concat = Node::new(
+        NodeId(2),
+        "Concat",
+        vec![Some(x_shape), Some(tail)],
+        vec![target],
+    );
+    concat.attributes.insert("axis".into(), Attribute::Int(0));
+    graph.insert_node(concat);
+    graph.insert_node(Node::new(
+        NodeId(3),
+        "Reshape",
+        vec![Some(mm), Some(target)],
+        vec![reshaped],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(4),
+        "CastLike",
+        vec![Some(reshaped), Some(mm)],
+        vec![cast_out],
+    ));
+    assert!(admits_source(&graph));
+    assert!(admits_default_whole_partition(&graph));
+
+    // A genuinely runtime-data-derived Reshape shape must still be rejected.
+    let dyn_shape = graph.create_value(DataType::Int64, static_shape([4]));
+    graph.add_input(dyn_shape);
+    graph.replace_input(NodeId(3), 1, Some(dyn_shape));
+    assert!(!admits_default_whole_partition(&graph));
+
+    // 2) Empty-branch pruning drops zero-byte outputs and zero-element Concat operands.
+    let mut multi = Graph::new();
+    multi.set_opset_import("", 24);
+    let active = multi.create_value(DataType::Float32, static_shape([1, 4, 8]));
+    let empty = multi.create_value(DataType::Float32, static_shape([1, 0, 8]));
+    let empty_neg = multi.create_value(DataType::Float32, static_shape([1, 0, 8]));
+    let joined = multi.create_value(DataType::Float32, static_shape([1, 4, 8]));
+    multi.add_input(active);
+    multi.add_input(empty);
+    multi.add_output(joined);
+    multi.add_output(empty_neg);
+    multi.insert_node(Node::new(
+        NodeId(0),
+        "Neg",
+        vec![Some(empty)],
+        vec![empty_neg],
+    ));
+    let mut join = Node::new(
+        NodeId(1),
+        "Concat",
+        vec![Some(active), Some(empty_neg)],
+        vec![joined],
+    );
+    join.attributes.insert("axis".into(), Attribute::Int(1));
+    multi.insert_node(join);
+    let (pruned, active_outputs) =
+        prune_empty_branches(&multi, &[128, 0]).expect("empty branch should prune");
+    assert_eq!(active_outputs, vec![0]);
+    assert_eq!(pruned.outputs(), &[joined]);
+    assert_eq!(pruned.num_nodes(), 1);
+    let remaining = pruned.nodes().values().next().unwrap();
+    assert_eq!(remaining.op_type, "Identity");
+    assert_eq!(remaining.inputs(), &[Some(active)]);
+
+    // Empty-output Gather with non-empty indices must NOT be pruned (preserves runtime OOB validation).
+    let mut checked = Graph::new();
+    checked.set_opset_import("", 24);
+    let live_in = checked.create_value(DataType::Float32, static_shape([1, 4]));
+    let empty_table = checked.create_value(DataType::Float32, static_shape([2, 0]));
+    let nonempty_idx = checked.create_value(DataType::Int64, static_shape([1]));
+    let live_out = checked.create_value(DataType::Float32, static_shape([1, 4]));
+    let empty_out = checked.create_value(DataType::Float32, static_shape([1, 0]));
+    checked.add_input(live_in);
+    checked.add_input(empty_table);
+    checked.add_input(nonempty_idx);
+    checked.add_output(live_out);
+    checked.add_output(empty_out);
+    checked.insert_node(Node::new(
+        NodeId(0),
+        "Neg",
+        vec![Some(live_in)],
+        vec![live_out],
+    ));
+    checked.insert_node(Node::new(
+        NodeId(1),
+        "Gather",
+        vec![Some(empty_table), Some(nonempty_idx)],
+        vec![empty_out],
+    ));
+    assert!(prune_empty_branches(&checked, &[16, 0]).is_none());
 }

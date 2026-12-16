@@ -2355,6 +2355,596 @@ impl BiasGelu {
     }
 }
 
+pub(super) const HALF_CONV_DOMAIN: &str = "pkg.nxrt._private.drift";
+pub(super) const HALF_CONV_OP: &str = "HalfConv";
+
+pub(super) fn is_half_conv(node: &Node) -> bool {
+    node.domain() == HALF_CONV_DOMAIN && node.op_type == HALF_CONV_OP && node.version == Some(1)
+}
+
+/// Fuse `Cast(BF16/FP16 -> FP32) -> Conv3d` (with optional `Cast(BF16/FP16 -> FP32)`
+/// bias) into `pkg.nxrt._private.drift::HalfConv` so 3D VAEs and CNNs read
+/// half-precision weights directly from zero-copy mmap without materializing
+/// multi-GB FP32 copies or GPU C-padding repacks.
+pub(super) struct HalfConvFusion;
+
+impl HalfConvFusion {
+    fn half_cast_source(
+        graph: &onnx_runtime_ir::Graph,
+        value_id: onnx_runtime_ir::ValueId,
+        consumer: NodeId,
+    ) -> Option<(NodeId, onnx_runtime_ir::ValueId)> {
+        if graph.outputs().contains(&value_id) {
+            return None;
+        }
+        let pid = graph.value(value_id).producer()?;
+        let cast = graph.node(pid);
+        let opset = graph.effective_opset(cast)?;
+        if crate::cast::cast_target(cast, opset) != Some(DataType::Float32)
+            || !cast.overload.is_empty()
+            || cast.has_runtime_artifact()
+        {
+            return None;
+        }
+        let uses = graph.uses(value_id);
+        if uses.len() != 1 || uses[0].0 != consumer {
+            return None;
+        }
+        let [Some(src)] = cast.inputs() else {
+            return None;
+        };
+        if !matches!(
+            graph.value(*src).dtype(),
+            DataType::BFloat16 | DataType::Float16
+        ) {
+            return None;
+        }
+        Some((pid, *src))
+    }
+
+    fn recognize(
+        graph: &onnx_runtime_ir::Graph,
+        node: &Node,
+        captured: &std::collections::HashSet<onnx_runtime_ir::ValueId>,
+    ) -> Option<onnx_runtime_ir::graph_rewrite::ClosedReplacement> {
+        if !node.is_default_domain()
+            || node.op_type != "Conv"
+            || !node.overload.is_empty()
+            || node.has_runtime_artifact()
+            || node.outputs().len() != 1
+            || !matches!(node.inputs().len(), 2 | 3)
+            || node.inputs().iter().any(Option::is_none)
+        {
+            return None;
+        }
+        let x = node.inputs()[0]?;
+        let w_f32 = node.inputs()[1]?;
+        if captured.contains(&w_f32) || graph.value(x).dtype() != DataType::Float32 {
+            return None;
+        }
+        let (w_cast_id, w_half) = Self::half_cast_source(graph, w_f32, node.id())?;
+        let x_shape = graph.value(x).tensor_shape()?;
+        let w_shape = onnx_runtime_ir::as_static_shape(graph.value(w_half).tensor_shape()?)?;
+        if x_shape.len() != 5 || w_shape.len() != 5 {
+            return None;
+        }
+        let [_oc, _ic, _kd, _kh, kw] = w_shape.as_slice() else {
+            return None;
+        };
+        if !(1..=8).contains(kw) {
+            return None;
+        }
+        let numel = onnx_runtime_ir::checked_numel(&w_shape)?;
+        if numel == 0 || numel % 8 != 0 || numel / 2 > (i32::MAX - 3) as usize {
+            return None;
+        }
+        // Validate Conv3d attributes match the zero-copy simdgroup fast path.
+        let mut strides = [1i32; 3];
+        let mut dilations = [1i32; 3];
+        let mut pads = [0i32; 6];
+        let mut groups = 1usize;
+        for (key, value) in &node.attributes {
+            match key.as_str() {
+                "auto_pad" if value.as_str() == Some("NOTSET") => {}
+                "group" => groups = usize::try_from(value.as_int()?).ok()?,
+                "kernel_shape"
+                    if value.as_ints()?
+                        == [w_shape[2] as i64, w_shape[3] as i64, w_shape[4] as i64] => {}
+                "strides" => strides = conv_attr(value, 1)?,
+                "dilations" => dilations = conv_attr(value, 1)?,
+                "pads" => pads = conv_attr(value, 0)?,
+                _ => return None,
+            }
+        }
+        if groups != 1 || strides[2] != 1 || dilations[2] != 1 || pads[2] < 0 {
+            return None;
+        }
+        let mut source_nodes = vec![w_cast_id];
+        let mut new_inputs = vec![Some(x), Some(w_half)];
+        if let Some(Some(b_f32)) = node.inputs().get(2) {
+            if !captured.contains(b_f32)
+                && let Some((b_cast_id, b_half)) = Self::half_cast_source(graph, *b_f32, node.id())
+                && let Some(b_shape) =
+                    onnx_runtime_ir::as_static_shape(graph.value(b_half).tensor_shape()?)
+                && b_shape == [w_shape[0]]
+                && w_shape[0] % 2 == 0
+            {
+                source_nodes.push(b_cast_id);
+                new_inputs.push(Some(b_half));
+            } else {
+                new_inputs.push(Some(*b_f32));
+            }
+        }
+        source_nodes.push(node.id());
+        let mut replacement = node.clone();
+        replacement.set_domain(HALF_CONV_DOMAIN);
+        replacement.op_type = HALF_CONV_OP.to_string();
+        replacement.version = Some(1);
+        let replacement = replacement.with_inputs(new_inputs);
+        Some(onnx_runtime_ir::graph_rewrite::ClosedReplacement {
+            source_nodes,
+            replacement,
+        })
+    }
+}
+
+impl onnx_runtime_ir::graph_rewrite::OptimizationPass for HalfConvFusion {
+    fn name(&self) -> &str {
+        "HalfConvFusion"
+    }
+
+    fn closed_replacements(
+        &self,
+        graph: &onnx_runtime_ir::Graph,
+    ) -> std::result::Result<
+        Vec<onnx_runtime_ir::graph_rewrite::ClosedReplacement>,
+        onnx_runtime_ir::graph_rewrite::OptimizerError,
+    > {
+        let matcher = onnx_runtime_ir::pattern::MatchSession::new(graph)?;
+        let captured: std::collections::HashSet<_> = graph
+            .captured_inputs_by_node()
+            .into_values()
+            .flatten()
+            .collect();
+        let mut proposals = Vec::new();
+        for node in graph.nodes().values() {
+            let Some(proposal) = Self::recognize(graph, node, &captured) else {
+                continue;
+            };
+            let outputs: Vec<_> = proposal.replacement.output_values().collect();
+            if matcher
+                .first_escaping_use(&proposal.source_nodes, &outputs)
+                .is_none()
+            {
+                proposals.push(proposal);
+            }
+        }
+        Ok(proposals)
+    }
+
+    fn run(
+        &self,
+        graph: &mut onnx_runtime_ir::Graph,
+        _: &onnx_runtime_ir::graph_rewrite::PassContext,
+    ) -> std::result::Result<(), onnx_runtime_ir::graph_rewrite::OptimizerError> {
+        let groups: Vec<(Vec<NodeId>, Node)> = self
+            .closed_replacements(graph)?
+            .into_iter()
+            .map(|proposal| (proposal.source_nodes, proposal.replacement))
+            .collect();
+        if !groups.is_empty() {
+            let outputs = graph.outputs().iter().copied().collect();
+            graph.replace_node_groups(groups, &outputs);
+            graph.ensure_opset_import(HALF_CONV_DOMAIN, 1);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn supports_half_conv(
+    node: &Node,
+    shapes: &[onnx_runtime_ir::Shape],
+    dtypes: &[DataType],
+) -> bool {
+    if !is_half_conv(node)
+        || !cfg!(target_endian = "little")
+        || node.outputs().len() != 1
+        || node.inputs().len() != shapes.len()
+        || !matches!(shapes.len(), 2 | 3)
+        || node.inputs().iter().any(Option::is_none)
+        || dtypes.len() != shapes.len()
+        || dtypes[0] != DataType::Float32
+        || !matches!(dtypes[1], DataType::BFloat16 | DataType::Float16)
+    {
+        return false;
+    }
+    if let Some(&b_dt) = dtypes.get(2)
+        && !matches!(
+            b_dt,
+            DataType::Float32 | DataType::BFloat16 | DataType::Float16
+        )
+    {
+        return false;
+    }
+    let [input, weights, bias @ ..] = shapes else {
+        return false;
+    };
+    if input.len() != 5 || weights.len() != 5 {
+        return false;
+    }
+    if let Some(w_static) = onnx_runtime_ir::as_static_shape(weights) {
+        let Some(numel) = onnx_runtime_ir::checked_numel(&w_static) else {
+            return false;
+        };
+        if numel == 0
+            || numel % 8 != 0
+            || numel / 2 > (i32::MAX - 3) as usize
+            || !(1..=8).contains(&w_static[4])
+        {
+            return false;
+        }
+        if let Some(bias_shape) = bias.first()
+            && (bias_shape.len() != 1
+                || bias_shape[0].as_static().is_some_and(|b| b != w_static[0])
+                || (dtypes[2] != DataType::Float32 && w_static[0] % 2 != 0))
+        {
+            return false;
+        }
+    }
+    let mut strides = [1i32; 3];
+    let mut dilations = [1i32; 3];
+    let mut pads = [0i32; 6];
+    let mut groups = 1usize;
+    for (key, value) in &node.attributes {
+        match key.as_str() {
+            "auto_pad" if value.as_str() == Some("NOTSET") => {}
+            "group" => {
+                let Some(g) = value.as_int().and_then(|v| usize::try_from(v).ok()) else {
+                    return false;
+                };
+                groups = g;
+            }
+            "kernel_shape" => {
+                let Some(ks) = value.as_ints() else {
+                    return false;
+                };
+                if ks.len() != 3 || ks.iter().any(|&k| k <= 0) {
+                    return false;
+                }
+            }
+            "strides" => {
+                let Some(s) = conv_attr::<3>(value, 1) else {
+                    return false;
+                };
+                strides = s;
+            }
+            "dilations" => {
+                let Some(d) = conv_attr::<3>(value, 1) else {
+                    return false;
+                };
+                dilations = d;
+            }
+            "pads" => {
+                let Some(p) = conv_attr::<6>(value, 0) else {
+                    return false;
+                };
+                pads = p;
+            }
+            _ => return false,
+        }
+    }
+    groups == 1 && strides[2] == 1 && dilations[2] == 1 && pads[2] >= 0
+}
+
+pub(super) fn compile_half_conv3d(
+    node: &Node,
+    backend: &Arc<Backend>,
+    shapes: &[Vec<usize>],
+) -> Result<Box<dyn Kernel>> {
+    let mut dummy = node.clone();
+    dummy.set_domain("");
+    dummy.op_type = "Conv".to_string();
+    let spec = Conv3d::new(&dummy, 24, shapes).ok_or_else(|| {
+        EpError::KernelFailed(format!(
+            "ML Drift HalfConv3d does not support concrete shapes {shapes:?} and attributes {:?}",
+            node.attributes
+        ))
+    })?;
+    if spec.groups != 1
+        || spec.strides[2] != 1
+        || spec.dilations[2] != 1
+        || !(1..=8).contains(&spec.k_dhw[2])
+        || spec.pads[2] < 0
+    {
+        return Err(EpError::KernelFailed(format!(
+            "ML Drift HalfConv3d requires ungrouped Conv3d with unit width stride/dilation, got {shapes:?}"
+        )));
+    }
+    let w_numel = onnx_runtime_ir::checked_numel(&shapes[1])
+        .ok_or_else(|| EpError::KernelFailed("ML Drift HalfConv3d weight size overflows".into()))?;
+    if w_numel == 0 || w_numel % 8 != 0 || w_numel / 2 > (i32::MAX - 3) as usize {
+        return Err(EpError::KernelFailed(format!(
+            "ML Drift HalfConv3d requires weight element count divisible by 8, got {w_numel}"
+        )));
+    }
+    Ok(Box::new(HalfConv3dKernel {
+        spec,
+        backend: Arc::clone(backend),
+        input_shapes: shapes.to_vec(),
+        w_words: (w_numel / 2) as i32,
+        compiled: Mutex::new(None),
+    }))
+}
+
+struct HalfConv3dKernel {
+    spec: Conv3d,
+    backend: Arc<Backend>,
+    input_shapes: Vec<Vec<usize>>,
+    w_words: i32,
+    compiled: Mutex<Option<(DataType, Option<DataType>, DeviceGraph)>>,
+}
+
+impl Kernel for HalfConv3dKernel {
+    fn mapped_input_slots(&self) -> &[usize] {
+        if self.backend.supports_mapped_run() {
+            &[1]
+        } else {
+            &[]
+        }
+    }
+
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        if inputs.len() != self.input_shapes.len()
+            || inputs[0].dtype != DataType::Float32
+            || !matches!(inputs[1].dtype, DataType::BFloat16 | DataType::Float16)
+            || inputs.iter().zip(&self.input_shapes).any(|(input, shape)| {
+                input.shape != shape
+                    || !input.device.device_type.is_host_accessible()
+                    || !input.is_contiguous()
+                    || input.is_absent()
+            })
+            || outputs.len() != 1
+            || outputs[0].dtype != DataType::Float32
+            || outputs[0].shape != self.spec.output
+            || !outputs[0].device.device_type.is_host_accessible()
+            || !outputs[0].is_contiguous()
+            || outputs[0].is_absent()
+        {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift HalfConv3d requires dense FP32 input, BF16/FP16 weights {:?}, and FP32 output {:?}",
+                self.input_shapes, self.spec.output
+            )));
+        }
+        let bias_dtype = inputs.get(2).map(|b| b.dtype);
+        if let Some(dt) = bias_dtype
+            && !matches!(
+                dt,
+                DataType::Float32 | DataType::BFloat16 | DataType::Float16
+            )
+        {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift HalfConv3d unsupported bias dtype {dt:?}"
+            )));
+        }
+        for input in inputs {
+            input.validate()?;
+        }
+        let dst = outputs[0].data_ptr_mut::<f32>();
+        if dst.is_null() || !dst.is_aligned() {
+            return Err(EpError::KernelFailed(
+                "ML Drift HalfConv3d output pointer is null or unaligned".into(),
+            ));
+        }
+        let src_ptr = inputs[0].data_ptr::<u8>();
+        let w_ptr = inputs[1].data_ptr::<u8>();
+        if src_ptr.is_null() || w_ptr.is_null() {
+            return Err(EpError::KernelFailed(
+                "ML Drift HalfConv3d received null input pointer".into(),
+            ));
+        }
+        let mut ptrs: Vec<*const c_void> = vec![src_ptr.cast(), w_ptr.cast()];
+        if let Some(b) = inputs.get(2) {
+            let b_ptr = b.data_ptr::<u8>();
+            if b_ptr.is_null() {
+                return Err(EpError::KernelFailed(
+                    "ML Drift HalfConv3d received null bias pointer".into(),
+                ));
+            }
+            ptrs.push(b_ptr.cast());
+        }
+        let w_dtype = inputs[1].dtype;
+        let mut guard = self.compiled.lock().map_err(|_| {
+            EpError::KernelFailed("ML Drift HalfConv3d cache lock was poisoned".into())
+        })?;
+        let graph = match guard.as_ref() {
+            Some((cached_w, cached_b, graph))
+                if *cached_w == w_dtype && *cached_b == bias_dtype =>
+            {
+                graph
+            }
+            _ => {
+                let mut b = builder::Builder::new(&self.backend.builder_api)?;
+                let src = b.float_input([
+                    self.spec.batch,
+                    self.spec.ic,
+                    self.spec.in_dhw[0] * self.spec.in_dhw[1],
+                    self.spec.in_dhw[2],
+                ])?;
+                let weights = b.word_input([1, 1, 1, self.w_words])?;
+                let bias = match bias_dtype {
+                    Some(DataType::Float32) => {
+                        Some((b.float_input([1, self.spec.oc, 1, 1])?, DataType::Float32))
+                    }
+                    Some(dt @ (DataType::BFloat16 | DataType::Float16)) => {
+                        if self.spec.oc % 2 != 0 {
+                            return Err(EpError::KernelFailed(
+                                "ML Drift HalfConv3d half bias requires even OC".into(),
+                            ));
+                        }
+                        Some((b.word_input([1, 1, 1, self.spec.oc / 2])?, dt))
+                    }
+                    _ => None,
+                };
+                let result = spatial::convolution_3d_half(
+                    &mut b,
+                    src,
+                    weights,
+                    bias,
+                    w_dtype,
+                    self.spec.in_dhw,
+                    self.spec.k_dhw,
+                    self.spec.out_dhw,
+                    self.spec.strides,
+                    self.spec.dilations,
+                    self.spec.pads,
+                    self.spec.oc,
+                )?;
+                let handle = b.finish(&[result])?;
+                &guard
+                    .insert((
+                        w_dtype,
+                        bias_dtype,
+                        DeviceGraph {
+                            handle,
+                            backend: Arc::clone(&self.backend),
+                        },
+                    ))
+                    .2
+            }
+        };
+        let mut error = [0; 1024];
+        // SAFETY: validated live input/output pointers match compiled shapes and
+        // optional immutable mapping lives through synchronous execution.
+        let status = unsafe {
+            match inputs[1].mapped_source() {
+                Some(backing) if self.backend.supports_mapped_run() => graph.handle.run_mapped(
+                    &ptrs,
+                    &[dst.cast()],
+                    &crate::InputMapping {
+                        input_index: 1,
+                        base: backing.as_ptr().cast(),
+                        bytes: backing.len(),
+                    },
+                    &mut error,
+                ),
+                _ => graph.handle.run(&ptrs, &[dst.cast()], &mut error),
+            }
+        };
+        if status != 0 {
+            return Err(diagnostic("execute HalfConv3d", &error));
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn supports_conv(
+    node: &Node,
+    opset: u64,
+    shapes: &[onnx_runtime_ir::Shape],
+    dtypes: &[DataType],
+) -> bool {
+    if node.op_type != "Conv"
+        || !node.is_default_domain()
+        || opset == 0
+        || node.outputs().len() != 1
+        || node.inputs().len() != shapes.len()
+        || node.inputs().iter().any(Option::is_none)
+        || dtypes.len() != shapes.len()
+        || dtypes.iter().any(|&dtype| dtype != DataType::Float32)
+    {
+        return false;
+    }
+    if let Some(static_shapes) = shapes
+        .iter()
+        .map(|shape| onnx_runtime_ir::as_static_shape(shape))
+        .collect::<Option<Vec<_>>>()
+    {
+        return Conv2d::new(node, opset, &static_shapes).is_some()
+            || Conv3d::new(node, opset, &static_shapes).is_some();
+    }
+    let [input, weights, bias @ ..] = shapes else {
+        return false;
+    };
+    let rank = input.len();
+    if !(3..=5).contains(&rank) || weights.len() != rank || bias.len() > 1 {
+        return false;
+    }
+    if let Some(bias_shape) = bias.first()
+        && (bias_shape.len() != 1
+            || bias_shape[0]
+                .as_static()
+                .zip(weights[0].as_static())
+                .is_some_and(|(b, f)| b != f))
+    {
+        return false;
+    }
+    let spatial = rank - 2;
+    let mut groups = 1usize;
+    for (key, value) in &node.attributes {
+        match key.as_str() {
+            "auto_pad" if value.as_str() == Some("NOTSET") => {}
+            "group" => {
+                let Some(g) = value.as_int().and_then(|v| usize::try_from(v).ok()) else {
+                    return false;
+                };
+                groups = g;
+            }
+            "kernel_shape" => {
+                let Some(ks) = value.as_ints() else {
+                    return false;
+                };
+                if ks.len() != spatial
+                    || ks
+                        .iter()
+                        .zip(&weights[2..])
+                        .any(|(&k, dim)| k <= 0 || dim.as_static().is_some_and(|w| w as i64 != k))
+                {
+                    return false;
+                }
+            }
+            "strides" | "dilations" => {
+                let Some(vals) = value.as_ints() else {
+                    return false;
+                };
+                if vals.len() != spatial
+                    || vals
+                        .iter()
+                        .any(|&v| i32::try_from(v).ok().is_none_or(|v| v < 1))
+                {
+                    return false;
+                }
+            }
+            "pads" => {
+                let Some(vals) = value.as_ints() else {
+                    return false;
+                };
+                if vals.len() != spatial * 2
+                    || vals
+                        .iter()
+                        .any(|&v| i32::try_from(v).ok().is_none_or(|v| v < 0))
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    if groups == 0 {
+        return false;
+    }
+    if let (Some(ic), Some(fc)) = (input[1].as_static(), weights[1].as_static())
+        && fc.checked_mul(groups) != Some(ic)
+    {
+        return false;
+    }
+    if let Some(oc) = weights[0].as_static()
+        && oc % groups != 0
+    {
+        return false;
+    }
+    true
+}
+
 pub(super) struct Conv2d {
     inputs: Vec<[i32; 4]>,
     output_bhwc: [i32; 4],
@@ -3615,5 +4205,100 @@ mod world_model_spatial_tests {
         assert_eq!(deconv.output, vec![1, 32, 50]);
         assert_eq!(deconv.output_bhwc, [1, 32, 1, 50]);
         assert_eq!(deconv.geometry, [1, 5, 1, 1, 0, 3, 0, 3]);
+    }
+
+    #[test]
+    fn dynamic_conv_admission_and_half_conv_fusion() {
+        use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
+        use onnx_runtime_ir::{Dim, Graph, SymbolId, static_shape};
+
+        // Dynamic symbolic rank-5 Conv3d is admitted by supports_conv.
+        let mut conv_node = Node::new(
+            NodeId(0),
+            "Conv",
+            vec![Some(ValueId(0)), Some(ValueId(1)), Some(ValueId(2))],
+            vec![ValueId(3)],
+        );
+        conv_node
+            .attributes
+            .insert("pads".into(), Attribute::Ints(vec![0, 0, 0, 0, 0, 0]));
+        let dyn_x = vec![
+            Dim::Symbolic(SymbolId(0)),
+            Dim::Static(48),
+            Dim::Symbolic(SymbolId(1)),
+            Dim::Symbolic(SymbolId(2)),
+            Dim::Symbolic(SymbolId(3)),
+        ];
+        let w = static_shape([128, 48, 3, 3, 3]);
+        let b = static_shape([128]);
+        assert!(supports_conv(
+            &conv_node,
+            24,
+            &[dyn_x.clone(), w.clone(), b.clone()],
+            &[DataType::Float32; 3]
+        ));
+        assert!(!supports_conv(
+            &conv_node,
+            24,
+            &[dyn_x.clone(), w.clone(), b.clone()],
+            &[DataType::Float32, DataType::BFloat16, DataType::Float32]
+        ));
+
+        // HalfConvFusion fuses Cast(BF16->FP32) on both weight and bias into HalfConv.
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 24);
+        let x_id = graph.create_value(DataType::Float32, dyn_x.clone());
+        let w_bf16 = graph.create_value(DataType::BFloat16, w.clone());
+        let b_bf16 = graph.create_value(DataType::BFloat16, b.clone());
+        let w_f32 = graph.create_value(DataType::Float32, w.clone());
+        let b_f32 = graph.create_value(DataType::Float32, b.clone());
+        let y_id = graph.create_value(
+            DataType::Float32,
+            vec![
+                Dim::Symbolic(SymbolId(0)),
+                Dim::Static(128),
+                Dim::Symbolic(SymbolId(1)),
+                Dim::Symbolic(SymbolId(2)),
+                Dim::Symbolic(SymbolId(3)),
+            ],
+        );
+        for inp in [x_id, w_bf16, b_bf16] {
+            graph.add_input(inp);
+        }
+        graph.add_output(y_id);
+        let mut cast_w = Node::new(NodeId(0), "Cast", vec![Some(w_bf16)], vec![w_f32]);
+        cast_w.attributes.insert(
+            "to".into(),
+            Attribute::Int(i64::from(DataType::Float32.to_onnx())),
+        );
+        let mut cast_b = Node::new(NodeId(1), "Cast", vec![Some(b_bf16)], vec![b_f32]);
+        cast_b.attributes.insert(
+            "to".into(),
+            Attribute::Int(i64::from(DataType::Float32.to_onnx())),
+        );
+        let mut conv = Node::new(
+            NodeId(2),
+            "Conv",
+            vec![Some(x_id), Some(w_f32), Some(b_f32)],
+            vec![y_id],
+        );
+        conv.attributes
+            .insert("pads".into(), Attribute::Ints(vec![0, 0, 0, 0, 0, 0]));
+        graph.insert_node(cast_w);
+        graph.insert_node(cast_b);
+        graph.insert_node(conv);
+
+        HalfConvFusion
+            .run(&mut graph, &PassContext::new())
+            .expect("HalfConvFusion should succeed");
+        assert_eq!(graph.num_nodes(), 1);
+        let fused = graph.nodes().values().next().unwrap();
+        assert!(is_half_conv(fused));
+        assert_eq!(fused.inputs(), &[Some(x_id), Some(w_bf16), Some(b_bf16)]);
+        assert!(supports_half_conv(
+            fused,
+            &[dyn_x, w, b],
+            &[DataType::Float32, DataType::BFloat16, DataType::BFloat16]
+        ));
     }
 }

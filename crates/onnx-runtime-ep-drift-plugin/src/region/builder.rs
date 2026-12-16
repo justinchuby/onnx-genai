@@ -625,6 +625,28 @@ impl<'a> Builder<'a> {
         )
     }
 
+    pub(crate) fn named_shader_workgroup<'name>(
+        &mut self,
+        inputs: impl AsRef<[(&'name CStr, Value)]>,
+        output: Shape,
+        grid: [i32; 3],
+        group: [u32; 3],
+        source: &str,
+    ) -> Result<Value> {
+        self.single_shader(
+            inputs.as_ref(),
+            output,
+            ShaderStorage::Float32,
+            Some(grid),
+            group,
+            source,
+        )
+    }
+
+    pub(crate) fn supports_subgroup(&self) -> bool {
+        self.api.supports_subgroup()
+    }
+
     pub(crate) fn named_word_shader<'name>(
         &mut self,
         inputs: impl AsRef<[(&'name CStr, Value)]>,

@@ -109,7 +109,8 @@ pub(crate) fn rewritten_whole_graph_claim(
         }
     }
     source.set_inputs(inputs);
-    if !provider.admits_whole_partition(&source) {
+    let seeded = seed_metadata(&source, metadata);
+    if !provider.admits_whole_partition(seeded.as_ref()) {
         let proposed = optimize(&source, metadata, provider, entries, exclusions)?;
         if proposed.num_nodes() >= original.num_nodes()
             || admit(&source, &proposed, provider, entries, exclusions).is_err()
@@ -853,6 +854,140 @@ mod tests {
             admit(&graph, &candidate, &provider, &[], &[])
                 .unwrap_err()
                 .contains("NotRegistered")
+        );
+    }
+
+    #[test]
+    fn rewritten_whole_graph_claim_seeds_constant_initializer_metadata_before_whole_partition_admission()
+     {
+        struct ReshapeWholeProvider {
+            inner: onnx_runtime_ep_cpu::CpuExecutionProvider,
+        }
+        impl ExecutionProvider for ReshapeWholeProvider {
+            fn name(&self) -> &str {
+                "reshape-whole-probe"
+            }
+            fn device_type(&self) -> onnx_runtime_ir::DeviceType {
+                self.inner.device_type()
+            }
+            fn device_id(&self) -> onnx_runtime_ir::DeviceId {
+                self.inner.device_id()
+            }
+            fn initialize(
+                &mut self,
+                config: &onnx_runtime_ep_api::EpConfig,
+            ) -> onnx_runtime_ep_api::Result<()> {
+                self.inner.initialize(config)
+            }
+            fn shutdown(&mut self) -> onnx_runtime_ep_api::Result<()> {
+                self.inner.shutdown()
+            }
+            fn allocate(
+                &self,
+                size: usize,
+                alignment: usize,
+            ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::DeviceBuffer> {
+                self.inner.allocate(size, alignment)
+            }
+            fn deallocate(
+                &self,
+                buffer: onnx_runtime_ep_api::DeviceBuffer,
+            ) -> onnx_runtime_ep_api::Result<()> {
+                self.inner.deallocate(buffer)
+            }
+            fn copy(
+                &self,
+                src: &onnx_runtime_ep_api::DeviceBuffer,
+                dst: &mut onnx_runtime_ep_api::DeviceBuffer,
+                bytes: usize,
+            ) -> onnx_runtime_ep_api::Result<()> {
+                self.inner.copy(src, dst, bytes)
+            }
+            fn copy_async(
+                &self,
+                src: &onnx_runtime_ep_api::DeviceBuffer,
+                dst: &mut onnx_runtime_ep_api::DeviceBuffer,
+                bytes: usize,
+            ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::Fence> {
+                self.inner.copy_async(src, dst, bytes)
+            }
+            fn sync(&self) -> onnx_runtime_ep_api::Result<()> {
+                self.inner.sync()
+            }
+            fn supports_op(
+                &self,
+                node: &onnx_runtime_ir::Node,
+                opset: u64,
+                shapes: &[onnx_runtime_ir::Shape],
+                dtypes: &[DataType],
+                layouts: &[onnx_runtime_ir::TensorLayout],
+            ) -> onnx_runtime_ep_api::KernelMatch {
+                self.inner.supports_op(node, opset, shapes, dtypes, layouts)
+            }
+            fn get_kernel(
+                &self,
+                node: &onnx_runtime_ir::Node,
+                shapes: &[Vec<usize>],
+                opset: u64,
+            ) -> onnx_runtime_ep_api::Result<Box<dyn onnx_runtime_ep_api::Kernel>> {
+                self.inner.get_kernel(node, shapes, opset)
+            }
+            fn admits_whole_partition(&self, graph: &Graph) -> bool {
+                graph.nodes().values().all(|node| {
+                    node.op_type != "Reshape"
+                        || node
+                            .inputs()
+                            .get(1)
+                            .copied()
+                            .flatten()
+                            .is_some_and(|id| graph.is_constant_initializer(id))
+                })
+            }
+        }
+
+        let mut graph = Graph::new();
+        graph.ir_version = Some(10);
+        graph.set_opset_import("", 21);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 4]));
+        let shape = graph.create_named_value("target_shape", DataType::Int64, static_shape([2]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([4, 2]));
+        graph.add_input(x);
+        graph.add_output(y);
+        graph.set_initializer(
+            shape,
+            WeightRef::Unresolved {
+                dtype: DataType::Int64,
+                dims: vec![2],
+            },
+        );
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Reshape",
+            vec![Some(x), Some(shape)],
+            vec![y],
+        ));
+        let shape_tensor = Arc::new(TensorData::from_raw(
+            DataType::Int64,
+            vec![2],
+            [4_i64, 2].into_iter().flat_map(i64::to_le_bytes).collect(),
+        ));
+        let metadata = HashMap::from([("target_shape".to_string(), shape_tensor)]);
+        let constants = HashSet::from(["target_shape".to_string()]);
+        let provider = ReshapeWholeProvider {
+            inner: onnx_runtime_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap(),
+        };
+
+        let claim = rewritten_whole_graph_claim(&graph, &metadata, &constants, &provider, &[], &[])
+            .unwrap()
+            .expect("seeded constant initializer shape must pass admits_whole_partition");
+        assert_eq!(claim.node_ids.len(), 1);
+        assert_eq!(claim.output_values, vec![y]);
+
+        // Without metadata proving target_shape is constant, admission must decline.
+        assert!(
+            rewritten_whole_graph_claim(&graph, &HashMap::new(), &constants, &provider, &[], &[])
+                .unwrap()
+                .is_none()
         );
     }
 }

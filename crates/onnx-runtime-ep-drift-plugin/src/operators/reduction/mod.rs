@@ -39,6 +39,47 @@ pub(super) struct Reduction {
     scan: Option<Scan>,
 }
 
+fn collapse_reduction_axes(input: &[usize], reduced: &[bool]) -> Option<(Vec<usize>, Vec<bool>)> {
+    if input.len() <= 4 {
+        return Some((input.to_vec(), reduced.to_vec()));
+    }
+    let mut dims: Vec<usize> = Vec::new();
+    let mut flags: Vec<bool> = Vec::new();
+    for (&extent, &reduce) in input.iter().zip(reduced) {
+        if let (Some(last_dim), Some(&last_flag)) = (dims.last_mut(), flags.last())
+            && last_flag == reduce
+        {
+            *last_dim = (*last_dim).checked_mul(extent)?;
+        } else {
+            dims.push(extent);
+            flags.push(reduce);
+        }
+    }
+    (dims.len() <= 4).then_some((dims, flags))
+}
+
+fn can_collapse_static_axes(rank: usize, axes: &[i64]) -> bool {
+    if rank <= 4 {
+        return true;
+    }
+    let Ok(normalized) = onnx_runtime_ir::squeeze::normalize_axes(axes, rank) else {
+        return false;
+    };
+    let mut reduced = vec![false; rank];
+    for axis in normalized {
+        reduced[axis] = true;
+    }
+    let mut groups = 0usize;
+    let mut prev = None;
+    for flag in reduced {
+        if prev != Some(flag) {
+            groups += 1;
+            prev = Some(flag);
+        }
+    }
+    groups <= 4
+}
+
 impl Reduction {
     pub(super) fn for_node(node: &Node, opset: u64) -> Option<Self> {
         if !node.is_default_domain() || node.outputs().len() != 1 {
@@ -270,7 +311,17 @@ impl Reduction {
         let ([input, tail @ ..], [dtype, axis_types @ ..]) = (shapes, types) else {
             return false;
         };
-        if input.len() > 4
+        let high_rank_collapsible = input.len() > 4
+            && *dtype == DataType::Float32
+            && !self.spatial_only
+            && (if self.runtime_axes {
+                matches!(tail, [axes] if axes.len() == 1 && axes[0].as_static() == Some(1))
+            } else {
+                self.axes
+                    .as_ref()
+                    .is_none_or(|axes| can_collapse_static_axes(input.len(), axes))
+            });
+        if (input.len() > 4 && !high_rank_collapsible)
             || (self.spatial_only && input.len() < 3)
             || (*dtype != DataType::Float32
                 && !(*dtype == DataType::Int64
@@ -291,6 +342,15 @@ impl Reduction {
     }
 
     fn plan(&self, input: &[usize], axes: &[i64]) -> Result<([i32; 4], Vec<usize>)> {
+        let (geometry, output, _) = self.plan_with_collapsed(input, axes)?;
+        Ok((geometry, output))
+    }
+
+    fn plan_with_collapsed(
+        &self,
+        input: &[usize],
+        axes: &[i64],
+    ) -> Result<([i32; 4], Vec<usize>, Vec<usize>)> {
         if let Some(scan) = self.scan {
             let product = matches!(self.operation, Operation::CumProd);
             let op = if product { "CumProd" } else { "CumSum" };
@@ -324,6 +384,7 @@ impl Reduction {
                     0,
                 ],
                 input.to_vec(),
+                input.to_vec(),
             ));
         }
         let mut reduced = vec![false; input.len()];
@@ -349,9 +410,19 @@ impl Reduction {
                 reduced[axis] = true;
             }
         }
-        let mask = reduced.iter().enumerate().fold(0, |mask, (axis, &reduce)| {
-            mask | (i32::from(reduce) << (4 - input.len() + axis))
-        });
+        let (collapsed_input, collapsed_reduced) = collapse_reduction_axes(input, &reduced)
+            .ok_or_else(|| {
+                EpError::KernelFailed(format!(
+                    "ML Drift reduction cannot collapse rank-{} shape {input:?} to <=4 contiguous groups",
+                    input.len()
+                ))
+            })?;
+        let mask = collapsed_reduced
+            .iter()
+            .enumerate()
+            .fold(0, |mask, (axis, &reduce)| {
+                mask | (i32::from(reduce) << (4 - collapsed_input.len() + axis))
+            });
         let output = input
             .iter()
             .zip(reduced)
@@ -363,7 +434,7 @@ impl Reduction {
                 }
             })
             .collect();
-        Ok(([mask, i32::from(noop), 0, 0], output))
+        Ok(([mask, i32::from(noop), 0, 0], output, collapsed_input))
     }
 
     pub(super) fn compile(
@@ -478,12 +549,16 @@ impl Kernel for ReductionKernel {
             && !self.spec.spatial_only;
         if !dense(input)
             || !(input.dtype == DataType::Float32 || integer_scan || integer_extreme)
-            || input.shape.len() > 4
+            || (input.shape.len() > 4
+                && (self.spec.scan.is_some()
+                    || input.dtype != DataType::Float32
+                    || self.spec.spatial_only))
             || (self.spec.scan.is_some() && input.shape.is_empty())
         {
             return Err(invalid());
         }
-        let (geometry, expected) = self.spec.plan(input.shape, axes)?;
+        let (geometry, expected, collapsed_input) =
+            self.spec.plan_with_collapsed(input.shape, axes)?;
         if output.dtype != input.dtype
             || output.shape != expected
             || !output.device.device_type.is_host_accessible()
@@ -535,7 +610,7 @@ impl Kernel for ReductionKernel {
                     matches!(self.spec.operation, Operation::Max),
                 )?
             } else {
-                let input = bhwc(input.shape).ok_or_else(invalid)?;
+                let input = bhwc(&collapsed_input).ok_or_else(invalid)?;
                 if let Some(scan) = self.spec.scan {
                     lowering::scan(
                         &self.backend.builder_api,
@@ -611,6 +686,43 @@ fn fill_empty(operation: Operation, output: &mut TensorMut<'_>) -> Result<()> {
 mod tests {
     use super::*;
     use onnx_runtime_ir::{Attribute, NodeId, ValueId};
+
+    #[test]
+    fn high_rank_reduction_collapses_contiguous_axes_and_rejects_alternating() {
+        use onnx_runtime_ir::{Dim, SymbolId, static_shape};
+
+        // Rank-5 ReduceL2 with runtime 1-axis input (3D video VAE GroupNorm/RMSNorm).
+        let node = Node::new(
+            NodeId(0),
+            "ReduceL2",
+            vec![Some(ValueId(0)), Some(ValueId(1))],
+            vec![ValueId(2)],
+        );
+        let spec = Reduction::for_node(&node, 24).expect("ReduceL2 opset 24");
+        let dyn_5d = vec![
+            Dim::Static(1),
+            Dim::Static(128),
+            Dim::Symbolic(SymbolId(0)),
+            Dim::Symbolic(SymbolId(1)),
+            Dim::Symbolic(SymbolId(2)),
+        ];
+        assert!(spec.supports(
+            &[dyn_5d, static_shape([1])],
+            &[DataType::Float32, DataType::Int64]
+        ));
+        let (geom, out, collapsed) = spec
+            .plan_with_collapsed(&[1, 128, 3, 16, 16], &[1])
+            .expect("rank-5 single-axis reduction collapses to rank 3");
+        assert_eq!(collapsed, vec![1, 128, 768]);
+        assert_eq!(out, vec![1, 1, 3, 16, 16]);
+        assert_eq!(geom[0], 1 << 2);
+
+        // Alternating 5D axes [0, 2, 4] produce 5 contiguous groups -> cannot collapse to <= 4.
+        assert!(
+            spec.plan_with_collapsed(&[2, 3, 4, 5, 6], &[0, 2, 4])
+                .is_err()
+        );
+    }
 
     #[test]
     fn axes_inputs_respect_schema_and_empty_axes_semantics() {
