@@ -7062,10 +7062,11 @@ async fn deleting_a_session_closes_it_on_the_model_that_owns_it() {
     assert_eq!(leases_held(&state), 0, "the close released its lease");
 
     // model-b's engine no longer has the session, because that is the one that
-    // was closed.
+    // was closed. DELETE already removed it from the registry, so acquire the
+    // raw unpublished placement lease to confirm the backend also closed it.
     let lease = state
         .sessions
-        .acquire(b.engine.binding(placement_b), "sess-on-b")
+        .acquire_unpublished(b.engine.binding(placement_b), "sess-on-b")
         .expect("nothing holds it");
     let error = b
         .engine

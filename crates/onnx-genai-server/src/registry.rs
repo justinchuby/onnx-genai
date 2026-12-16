@@ -4222,13 +4222,14 @@ mod phase_d_multi_model_tests {
     async fn admin_http_pin_unpin_and_reload_endpoints() {
         let model_dir =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm");
+        let model_dir_toml =
+            serde_json::to_string(&model_dir.to_string_lossy().into_owned()).unwrap();
         let scratch = tempfile::tempdir().unwrap();
         let cfg_path = scratch.path().join("models.toml");
         std::fs::write(
             &cfg_path,
             format!(
-                "[[models]]\nid = \"m1\"\npath = \"{}\"\neager = true\npinned = false\n",
-                model_dir.display()
+                "[[models]]\nid = \"m1\"\npath = {model_dir_toml}\neager = true\npinned = false\n"
             ),
         )
         .unwrap();
@@ -4302,9 +4303,8 @@ mod phase_d_multi_model_tests {
         std::fs::write(
             &cfg_path,
             format!(
-                "[[models]]\nid = \"m1\"\npath = \"{0}\"\neager = true\n\n\
-                 [[models]]\nid = \"m2\"\npath = \"{0}\"\neager = true\npinned = true\n",
-                model_dir.display()
+                "[[models]]\nid = \"m1\"\npath = {model_dir_toml}\neager = true\n\n\
+                 [[models]]\nid = \"m2\"\npath = {model_dir_toml}\neager = true\npinned = true\n"
             ),
         )
         .unwrap();

@@ -204,8 +204,10 @@ impl Engine {
         config.decode_backend = EngineDecodeBackend::Native;
         config.native_device = Some(crate::NativeDecodeDevice::Cpu);
         // Share the already-loaded ordinary ONNX `(graph, Arc<WeightStore>)`
-        // across sibling CPU workers so they reuse the same immutable
-        // initializer addresses and share derived `MatMulNBits` packs.
+        // across sibling CPU workers when the store carries no domain-bound
+        // external mapping grants, so inline-weight workers reuse immutable
+        // initializer addresses and share derived `MatMulNBits` packs while
+        // governed external-weight workers admit mappings under their own domain.
         #[cfg(feature = "native-backend")]
         let shared_decoder_source = if config.startup_lora.is_empty()
             && self
@@ -215,7 +217,7 @@ impl Engine {
         {
             self.native_session
                 .as_ref()
-                .map(crate::native_decode::NativeDecodeSession::bound_model_source)
+                .and_then(crate::native_decode::NativeDecodeSession::shareable_bound_model_source)
         } else {
             None
         };
