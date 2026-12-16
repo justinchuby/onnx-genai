@@ -1,35 +1,60 @@
 use super::*;
 
 /// Model-side hardware requirements and distribution-matching hints.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+///
+/// Contains only static model footprint and accelerator-compatibility facts,
+/// never deployment policy or benchmark cost models.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HardwareRequirements {
     /// Minimum aggregate accelerator or system memory in GiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0.0))]
     pub min_memory_gb: Option<f32>,
 
+    /// Static parameter footprint in MiB (useful for edge and mobile packaging).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.0))]
+    pub weight_memory_mb: Option<f32>,
+
+    /// Static peak activation/scratch footprint bound in MiB at declared geometry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.0))]
+    pub max_activation_memory_mb: Option<f32>,
+
+    /// Whether every component graph uses fixed extents or fixed-capacity
+    /// static shapes suitable for static-compilation edge accelerators (NPU,
+    /// CoreML/ANE, WebGPU, mobile DSP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub static_shapes_only: Option<bool>,
+
     /// Dtypes the selected device or execution provider must support.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Vec<schema_vocabulary::DType>>")]
     pub required_dtypes: Option<Vec<String>>,
 
     /// Dtypes that improve performance or memory use but are not mandatory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Vec<schema_vocabulary::DType>>")]
     pub beneficial_dtypes: Option<Vec<String>>,
 
     /// Estimated KV-cache memory in MiB per 1,000 cached tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0.0))]
     pub kv_cache_memory_per_1k_tokens_mb: Option<f32>,
 
     /// Whether the model can be partitioned with tensor parallelism.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_tensor_parallel: Option<bool>,
 
     /// Minimum useful tensor-parallel degree when tensor parallelism is selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
     pub min_tp_degree: Option<usize>,
 }
 
 /// Explicit sparse mixture-of-experts structure and graph representation.
-#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MixtureOfExpertsSpec {
     /// Expert graph representation: `dense_fallback`, `moe`, or `qmoe`.
@@ -65,7 +90,7 @@ pub struct MixtureOfExpertsSpec {
 }
 
 /// Explicit router semantics, kept separate from expert FFN execution.
-#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = schema_helpers::moe_router)]
 pub struct MoERouterSpec {

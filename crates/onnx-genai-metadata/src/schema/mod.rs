@@ -40,7 +40,7 @@ pub use weights::*;
 ///
 /// Every top-level section is optional for incremental adoption. The v1 surface
 /// is closed so removed scheduling and model-family fields fail fast.
-#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(
     deny_unknown_fields,
@@ -49,54 +49,20 @@ pub use weights::*;
     extend("$id" = "https://github.com/onnx/onnx/issues/8184")
 )]
 pub struct InferenceMetadata {
-    /// Schema version of this inference-metadata document, e.g. `"v1.1"`.
+    /// Schema version of this inference-metadata document (`"v1"` or `"1.0"`).
     ///
-    /// Canonically `"v<major>.<minor>"`, matching the `v1` that every writer in
-    /// this repository already stamps. Absence means the initial `v1.0`
-    /// contract, as do the spellings `"v1"`, `"1"`, `"1.0"` and `"v1.0"` that
-    /// predate a canonical form; readers normalize before comparing, so all of
-    /// them keep loading and `"1.1"` is an accepted synonym for `"v1.1"`. A
-    /// document that uses nothing new keeps stamping what it already stamped —
-    /// rewriting an existing spelling would change the package's semantic
-    /// identity to say something no reader distinguishes. Bump the major only
-    /// for breaking schema changes, and the minor whenever a document may carry
-    /// a field an older reader would not know.
-    ///
-    /// An additive field keeps the same major version, but note what that does
-    /// and does not buy: the v1 surface is closed — every structure here denies
-    /// unknown fields — so a reader built before a field was added rejects a
-    /// document that uses it rather than ignoring it. Compatibility with older
-    /// readers therefore comes from a new field being *absent by default*, not
-    /// from tolerance of unknown keys. A producer that emits one is declaring
-    /// that the package needs a reader which understands it, and a package that
-    /// does not emit it keeps loading everywhere it loaded before.
-    ///
-    /// That is a statement about *additive* fields, and it is not a promise that
-    /// this schema never reshapes one it already had. It does, while it is
-    /// pre-release: `token_packed` moved its `offsets` and `owner` into a
-    /// `levels` chain in v1.1, and a document written against the flat spelling
-    /// does not load at any version. A version says which fields a reader must
-    /// understand; it is not a compatibility guarantee spanning a reshape, and
-    /// nothing here silently reads an old spelling as a new one. See
-    /// `reject_flat_token_packed`.
-    ///
-    /// A component using `onnx-genai.token-context@1` declares at least
-    /// `v1.4`: the component-contract fields predate that version, so only the
-    /// version gate prevents a v1.3 reader from accepting the document while
-    /// silently ignoring the token-identity semantics.
-    ///
-    /// A DFlash flat-block proposal declares at least `v1.6`, so a v1.5 reader
-    /// refuses before ignoring its target-hidden provenance, probability, and
-    /// accepted-prefix state fields.
+    /// Unified `v1` is the single core contract; every core struct enforces
+    /// `deny_unknown_fields` so unknown fields or unsupported versions fail
+    /// closed at parse time. Absence normalizes to `v1` (`1.0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema_version: Option<String>,
 
-    /// Build-time model properties and runtime-configurable facts.
-    #[serde(default)]
+    /// Build-time model properties (attention geometry, vocab, MoE, sharding).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelCapabilities>,
 
     /// Model weight quantization intent, independent of the packed representation.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quantization: Option<QuantizationIntent>,
 
     /// Keyed GGUF/SafeTensors containers for each package-relative ONNX graph.
@@ -105,7 +71,7 @@ pub struct InferenceMetadata {
     pub graph_weights: BTreeMap<String, Vec<KeyedWeightFileSpec>>,
 
     /// Declarative multi-model pipeline and its dataflow graph.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pipeline: Option<PipelineSpec>,
 
     /// Runtime-managed LoRA adapters for bare or composite model packages.
@@ -118,7 +84,7 @@ pub struct InferenceMetadata {
     pub adapters: Option<AdapterServiceContract>,
 
     /// Minimum and beneficial hardware capabilities used for distribution matching.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardware_requirements: Option<HardwareRequirements>,
 
     /// Declared, architecture-neutral input preprocessing programs.

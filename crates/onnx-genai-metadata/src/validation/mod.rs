@@ -148,6 +148,25 @@ pub fn validate_metadata(metadata: &InferenceMetadata) -> Result<(), Vec<String>
             errors.push("package.infill.extra_context_template must be nonempty; author the file context serialization or omit the capability".into());
         }
     }
+    if let Some(hw) = &metadata.hardware_requirements {
+        for (field, value) in [
+            ("min_memory_gb", hw.min_memory_gb),
+            ("weight_memory_mb", hw.weight_memory_mb),
+            ("max_activation_memory_mb", hw.max_activation_memory_mb),
+            (
+                "kv_cache_memory_per_1k_tokens_mb",
+                hw.kv_cache_memory_per_1k_tokens_mb,
+            ),
+        ] {
+            if let Some(v) = value
+                && (!v.is_finite() || v < 0.0)
+            {
+                errors.push(format!(
+                    "hardware_requirements.{field} must be a finite non-negative number, got {v}"
+                ));
+            }
+        }
+    }
     crate::schema::validate_graph_weights(&metadata.graph_weights, &mut errors);
     if let Some(pipeline) = &metadata.pipeline
         && let Err(error) = validate_pipeline_spec(pipeline)

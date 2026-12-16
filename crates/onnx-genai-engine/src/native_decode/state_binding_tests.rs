@@ -252,6 +252,7 @@ fn io() -> DecoderAbi {
             aliasing: StateAliasing::Forbidden,
             reuse: Default::default(),
             capabilities: Default::default(),
+            quantization: None,
             ports: vec![port],
         },
     )

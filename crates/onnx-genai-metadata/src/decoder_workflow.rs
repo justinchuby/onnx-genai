@@ -1489,6 +1489,7 @@ impl Builder {
                 update,
                 ports: BTreeMap::from([(DECODER_COMPONENT.to_string(), aliases)]),
                 port_templates: BTreeMap::new(),
+                quantization: declared.and_then(|group| group.quantization.clone()),
                 total_length: None,
                 reuse: declared
                     .map(|group| group.reuse)

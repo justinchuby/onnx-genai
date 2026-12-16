@@ -120,10 +120,7 @@ pub struct TokenizerArtifact {
     pub location: String,
 
     /// Explicit representation; a filename never selects a tokenizer parser.
-    #[serde(
-        default,
-        skip_serializing_if = "TokenizerArtifactFormat::is_standalone_json"
-    )]
+    #[serde(default)]
     pub format: TokenizerArtifactFormat,
 }
 
@@ -166,7 +163,7 @@ pub struct TokenFacts {
     /// Every token id that terminates package-default autoregressive generation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub eos_token_id: Vec<u32>,
-    /// Preferred end-of-turn token (schema v1.9+); must belong to eos_token_id.
+    /// Preferred end-of-turn token; must belong to eos_token_id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eot_token_id: Option<u32>,
     /// Separator token used by sequence-pair models.
@@ -420,7 +417,7 @@ pub struct DecisionSpec {
     /// Jinja context: state, instructions, type, options (key/description), variant.
     #[serde(default)]
     pub prompt_template: String,
-    /// Request semantics authored explicitly in schema v1.11 and newer.
+    /// Request semantics authored explicitly for decision profiles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_policy: Option<DecisionInputPolicy>,
     pub max_options: std::num::NonZeroUsize,
@@ -1098,7 +1095,7 @@ pub enum MtpProposalState {
     AcceptedPrefix {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         recurrent: Vec<SpeculativeRecurrenceBinding>,
-        /// Schema v1.24+. Required exactly when a recurrent cell owns target_hidden_input.
+        /// Required exactly when a recurrent cell owns target_hidden_input.
         /// Its explicit cold/reset event replaces the workflow literal seed;
         /// aligned subsequent steps use this one cell's actual carried output.
         #[serde(default, skip_serializing_if = "Option::is_none")]

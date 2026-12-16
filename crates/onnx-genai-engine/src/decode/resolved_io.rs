@@ -673,6 +673,7 @@ mod reference_typed_state_admission_tests {
                 update: Some(StateUpdate::Replace),
                 reuse: Default::default(),
                 capabilities: Default::default(),
+                quantization: None,
                 ports: vec![DecoderStatePort {
                     contract: contract.clone(),
                     recurrence: ShapeRecurrence::Invariant,

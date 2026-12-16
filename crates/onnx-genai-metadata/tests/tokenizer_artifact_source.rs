@@ -46,7 +46,7 @@ fn standalone_default_serialization_keeps_older_package_documents_unchanged() {
         serde_json::from_str(r#"{"location":"tokenizer.json"}"#).unwrap();
     assert_eq!(
         serde_json::to_value(artifact).unwrap(),
-        serde_json::json!({"location":"tokenizer.json"})
+        serde_json::json!({"location":"tokenizer.json","format":"hugging_face_json"})
     );
 }
 

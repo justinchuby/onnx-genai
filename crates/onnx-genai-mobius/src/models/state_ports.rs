@@ -145,6 +145,7 @@ pub(crate) fn group(name: String, ports: Vec<DecoderStatePort>, append: bool) ->
             fork: true,
             cascade: BTreeSet::new(),
         },
+        quantization: None,
         ports,
     }
 }

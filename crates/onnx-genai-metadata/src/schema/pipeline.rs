@@ -19,7 +19,7 @@ pub struct PositionProgram {
 }
 
 /// Executable package described by the universal typed workflow IR.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct PipelineSpec {
@@ -31,7 +31,7 @@ pub struct PipelineSpec {
 }
 
 /// Declared, architecture-neutral input preprocessing programs.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PreprocessingSpec {
     /// Typed still-image preprocessing program and its named tensor outputs.
@@ -350,7 +350,7 @@ pub struct VisionOutputBinding {
 /// resample/downmix/zero_mean_unit_variance over raw samples; an
 /// encoder-decoder speech model declares resample/pad/log_mel over a fixed
 /// window. The runtime reads the same fields either way.
-#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AudioPreprocessingProgram {
     /// Ordered list of generic transform operations applied to decoded audio.
@@ -369,7 +369,7 @@ pub struct AudioPreprocessingProgram {
 /// Every parameter is model DATA — concrete sample rates, channel counts, mel
 /// bin counts, and so on live in a model's fixture, never as constants baked
 /// into this schema.
-#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AudioTransform {
     /// Generic operation selector (e.g. `resample`, `zero_mean_unit_variance`,
@@ -505,7 +505,7 @@ pub struct AudioTransform {
 ///
 /// The output binds a processor-local value to a typed workflow SSA name.
 /// Neither the name nor the content role is inferred from a model identity.
-#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AudioOutputBinding {
     /// Workflow SSA value (audio-preprocess@1) or component output port (@2).

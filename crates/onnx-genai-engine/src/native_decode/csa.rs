@@ -1315,6 +1315,7 @@ mod tests {
             update: Some(update),
             reuse: Default::default(),
             capabilities: StateGroupCapabilities::default(),
+            quantization: None,
             ports: ports
                 .into_iter()
                 .map(|(role, input, output)| DecoderStatePort {

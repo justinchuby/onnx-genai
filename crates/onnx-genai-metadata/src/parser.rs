@@ -258,7 +258,9 @@ fn reject_invalid_tensor_contract_shapes(
         serde_yaml::Value::Mapping(mapping) => {
             let has_dtype = mapping.contains_key(serde_yaml::Value::from("dtype"));
             let contract_fields = ["dtype", "shape", "optional", "batch_layout", "padding"];
-            let looks_like_contract = has_dtype
+            let is_state_quantization = path.ends_with(".quantization") || path == "quantization";
+            let looks_like_contract = !is_state_quantization
+                && has_dtype
                 && mapping.keys().all(|key| {
                     key.as_str()
                         .is_some_and(|key| contract_fields.contains(&key) || key == "rank")

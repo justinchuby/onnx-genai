@@ -6,15 +6,16 @@ use std::collections::BTreeMap;
 use half::{bf16, f16};
 use onnx_genai_metadata::{
     BatchLayout, ComponentImplementation, ComponentPorts, InferenceMetadata, LiteralValue,
-    OutputStage, ScalarValue, SemanticInputRole, SessionLeaseContract, SessionMutationPolicy,
-    ShapeRecurrence, StateAliasing, StateKind, StateManagement, StatePortAccess, StatePortAlias,
-    StatePortRole, StateReleaseBoundary, StateUpdate, TensorContract, TensorDimension,
+    MetadataBuilder, OutputStage, ScalarValue, SemanticInputRole, SessionLeaseContract,
+    SessionMutationPolicy, ShapeRecurrence, StateAliasing, StateGroupCapabilities,
+    StateGroupContract, StateKind, StateManagement, StatePortAccess, StatePortAlias, StatePortRole,
+    StateReleaseBoundary, StateReuse, StateUpdate, TensorContract, TensorDimension,
     WorkflowComponent, WorkflowEmitMode, WorkflowInput, WorkflowInputSource, WorkflowManifest,
     WorkflowOutput, WorkflowOutputFamily, WorkflowOutputRole, WorkflowSpec, WorkflowStateCell,
-    WorkflowStateClass, WorkflowStateScope, WorkflowStep, parse_metadata_json,
+    WorkflowStateClass, WorkflowStateScope, WorkflowStep,
+    schema::{ServingServiceContract, StateServiceContract},
 };
 use onnx_runtime_ir::{DataType, Dim, Graph, TensorData, WeightRef};
-use serde_json::{Value, json};
 
 /// Maximum element count for embedding a nonuniform state initializer inline as
 /// `LiteralValue::Elements` inside `InferenceMetadata`. Uniform tensors of any size
@@ -264,7 +265,7 @@ pub(crate) fn synthesize_inference_metadata(
         );
     }
 
-    // Build serving contract when at least one state_service group exists.
+    // Build typed serving contract when at least one state_service group exists.
     let serving = if !groups.is_empty() {
         let active_name = "serving_active".to_string();
         let done_name = "serving_done".to_string();
@@ -273,44 +274,39 @@ pub(crate) fn synthesize_inference_metadata(
         ensure_scalar_bool_literal(&mut wf_inputs, &done_name, false);
         ensure_scalar_i64_literal(&mut wf_inputs, &accepted_len_name, 1);
 
-        let mut groups_json = serde_json::Map::new();
+        let mut typed_groups = BTreeMap::new();
         for (gname, g) in groups {
             let mut comp_ports = BTreeMap::new();
             comp_ports.insert(component_name.clone(), g.ports);
-            let mut g_obj = serde_json::Map::new();
-            g_obj.insert(
-                "kind".to_string(),
-                serde_json::to_value(g.kind).map_err(ser_err)?,
+            typed_groups.insert(
+                gname,
+                StateGroupContract {
+                    kind: g.kind,
+                    properties: None,
+                    sequence_axis: g.sequence_axis,
+                    layout: g.layout,
+                    logical_lengths: None,
+                    aliasing: g.aliasing,
+                    update: g.update,
+                    total_length: None,
+                    reuse: StateReuse::default(),
+                    capabilities: StateGroupCapabilities::default(),
+                    checkpoint: None,
+                    quantization: None,
+                    ports: comp_ports,
+                    port_templates: BTreeMap::new(),
+                },
             );
-            if let Some(seq_ax) = g.sequence_axis {
-                g_obj.insert("sequence_axis".to_string(), json!(seq_ax));
-            }
-            g_obj.insert("layout".to_string(), json!(g.layout));
-            g_obj.insert(
-                "aliasing".to_string(),
-                serde_json::to_value(g.aliasing).map_err(ser_err)?,
-            );
-            if let Some(upd) = g.update {
-                g_obj.insert(
-                    "update".to_string(),
-                    serde_json::to_value(upd).map_err(ser_err)?,
-                );
-            }
-            g_obj.insert(
-                "ports".to_string(),
-                serde_json::to_value(comp_ports).map_err(ser_err)?,
-            );
-            groups_json.insert(gname, Value::Object(g_obj));
         }
 
-        Some(json!({
-            "active": active_name,
-            "done": done_name,
-            "accepted_len": accepted_len_name,
-            "state_service": {
-                "groups": groups_json,
-            }
-        }))
+        Some(ServingServiceContract {
+            active: active_name,
+            done: done_name,
+            accepted_len: Some(accepted_len_name),
+            state_service: StateServiceContract {
+                groups: typed_groups,
+            },
+        })
     } else {
         None
     };
@@ -355,30 +351,23 @@ pub(crate) fn synthesize_inference_metadata(
         components: components.into(),
         state: wf_state,
         effects: BTreeMap::new(),
-        serving: None,
+        serving,
         steps,
     };
 
-    let mut workflow_val = serde_json::to_value(&workflow).map_err(ser_err)?;
-    if let Some(serving_val) = serving
-        && let Some(obj) = workflow_val.as_object_mut()
-    {
-        obj.insert("serving".to_string(), serving_val);
-    }
-
-    let schema_version = onnx_genai_metadata::SCHEMA_VERSION;
-
-    let doc = json!({
-        "schema_version": schema_version,
-        "pipeline": {
-            "workflow": workflow_val,
-        }
-    });
-
+    let metadata = MetadataBuilder::new()
+        .workflow(workflow)
+        .build()
+        .map_err(|err| {
+            ImportError::MetadataSynthesis(format!(
+                "synthesized InferenceMetadata failed onnx-genai-metadata normalization: {err}"
+            ))
+        })?;
+    let doc = serde_json::to_value(&metadata).map_err(ser_err)?;
     let metadata_json = serde_json::to_string_pretty(&doc).map_err(ser_err)?;
-    let parsed = parse_metadata_json(&doc).map_err(|err| {
+    let parsed = onnx_genai_metadata::parse_metadata_json(&doc).map_err(|err| {
         ImportError::MetadataSynthesis(format!(
-            "synthesized InferenceMetadata failed onnx-genai-metadata validation: {err}"
+            "synthesized InferenceMetadata failed onnx-genai-metadata deserialization checks: {err}"
         ))
     })?;
     Ok((parsed, metadata_json))

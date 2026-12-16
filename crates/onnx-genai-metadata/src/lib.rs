@@ -15,6 +15,7 @@
 /// constants, including [`COMPRESSED_STATE_SCHEMA_VERSION`].
 pub const SCHEMA_VERSION: &str = "v1";
 
+pub mod builder;
 pub mod cache;
 mod decoder_abi;
 pub mod decoder_workflow;
@@ -35,6 +36,9 @@ pub mod transcription;
 pub mod validation;
 pub mod version;
 
+pub use builder::{
+    MetadataBuilder, StateGroupBuilder, WorkflowBuilder, dim_any, dim_fixed, dim_sym,
+};
 pub use cache::{CacheDependencies, cache_dependencies};
 pub use decoder_abi::{decoder_abi, named_state_kv_layout};
 pub use graph_cardinality::{
@@ -75,21 +79,22 @@ pub use schema::{
     PackedSpokenPolicy, PipelineSpec, PixelValueRange, PoolingKind, PortRole, PositionProgram,
     PreprocessingSpec, ProfileRequirement, QuantizationIntent, RealtimeInputs, RealtimeMode,
     RealtimeSelections, RealtimeSpec, RealtimeTextFraming, RuntimeInputRole, ScalarValue,
-    SemanticInputRole, SequenceInputKind, SequenceLengthScalarBroadcast, SessionContinuation,
-    SessionLeaseContract, SessionMutationPolicy, ShapeRecurrence, SpeculativeAcceptedPath,
-    SpeculativeContract, SpeculativeProposalExecution, SpeculativeRecurrenceBinding,
-    SpeculativeValueRef, SpeculativeVerification, SpeculativeVocabulary, StateAliasing,
-    StateGroupCapabilities, StateGroupProperties, StateKind, StateManagement, StatePortAccess,
-    StatePortAlias, StatePortRole, StatePortTemplate, StateReleaseBoundary, StateReuse,
-    StateUpdate, StaticCacheIoSpec, TargetVerification, TaskProfile, TensorContract,
-    TensorDimension, TokenEmbeddingSource, TokenFacts, TokenizerArtifactFormat, TokenizerFacts,
-    ToolProtocolDeclaration, VisionOutputBinding, VisionPreprocessingProgram, VisionSizeSpec,
-    VisionTransform, WorkflowBranchOutput, WorkflowCarry, WorkflowComponent, WorkflowEmitMode,
-    WorkflowInput, WorkflowInputSource, WorkflowLoopCarry, WorkflowLoopCarrySource,
-    WorkflowLoopIteration, WorkflowLoopTermination, WorkflowManifest, WorkflowNode, WorkflowOutput,
-    WorkflowOutputFamily, WorkflowOutputRole, WorkflowPublicationMode, WorkflowSpec,
-    WorkflowStateCell, WorkflowStateClass, WorkflowStateScope, WorkflowStep, WorkflowStoragePolicy,
-    WorkflowView,
+    SemanticInputRole, SequenceInputKind, SequenceLengthScalarBroadcast, ServingServiceContract,
+    SessionContinuation, SessionLeaseContract, SessionMutationPolicy, ShapeRecurrence,
+    SpeculativeAcceptedPath, SpeculativeContract, SpeculativeProposalExecution,
+    SpeculativeRecurrenceBinding, SpeculativeValueRef, SpeculativeVerification,
+    SpeculativeVocabulary, StateAliasing, StateGroupCapabilities, StateGroupContract,
+    StateGroupProperties, StateKind, StateManagement, StatePortAccess, StatePortAlias,
+    StatePortRole, StatePortTemplate, StateQuantizationContract, StateQuantizationDType,
+    StateReleaseBoundary, StateReuse, StateServiceContract, StateUpdate, StaticCacheIoSpec,
+    TargetVerification, TaskProfile, TensorContract, TensorDimension, TokenEmbeddingSource,
+    TokenFacts, TokenizerArtifactFormat, TokenizerFacts, ToolProtocolDeclaration,
+    VisionOutputBinding, VisionPreprocessingProgram, VisionSizeSpec, VisionTransform,
+    WorkflowBranchOutput, WorkflowCarry, WorkflowComponent, WorkflowEmitMode, WorkflowInput,
+    WorkflowInputSource, WorkflowLoopCarry, WorkflowLoopCarrySource, WorkflowLoopIteration,
+    WorkflowLoopTermination, WorkflowManifest, WorkflowNode, WorkflowOutput, WorkflowOutputFamily,
+    WorkflowOutputRole, WorkflowPublicationMode, WorkflowSpec, WorkflowStateCell,
+    WorkflowStateClass, WorkflowStateScope, WorkflowStep, WorkflowStoragePolicy, WorkflowView,
 };
 pub use session_state::{
     SessionStateCarrier, SessionStateFacts, classify_session_state, session_group_aliases,

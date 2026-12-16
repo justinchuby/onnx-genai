@@ -3061,6 +3061,7 @@ fn compact_driver_checks_plugin_token_decoder_inventory() -> anyhow::Result<()> 
             aliasing: StateAliasing::Forbidden,
             reuse: Default::default(),
             capabilities: Default::default(),
+            quantization: None,
             ports,
         };
         let io = DecoderAbi {

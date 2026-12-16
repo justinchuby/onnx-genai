@@ -727,6 +727,7 @@
           "type": "array"
         },
         "transforms": {
+          "default": [],
           "description": "Ordered list of generic transform operations applied to decoded audio.",
           "items": {
             "$ref": "#/$defs/AudioTransform"
@@ -2437,7 +2438,7 @@
               "type": "null"
             }
           ],
-          "description": "Request semantics authored explicitly in schema v1.11 and newer."
+          "description": "Request semantics authored explicitly for decision profiles."
         },
         "max_options": {
           "format": "uint",
@@ -2866,7 +2867,7 @@
     },
     "HardwareRequirements": {
       "additionalProperties": false,
-      "description": "Model-side hardware requirements and distribution-matching hints.",
+      "description": "Model-side hardware requirements and distribution-matching hints.\n\nContains only static model footprint and accelerator-compatibility facts,\nnever deployment policy or benchmark cost models.",
       "properties": {
         "beneficial_dtypes": {
           "description": "Dtypes that improve performance or memory use but are not mandatory.",
@@ -2880,6 +2881,15 @@
         },
         "kv_cache_memory_per_1k_tokens_mb": {
           "description": "Estimated KV-cache memory in MiB per 1,000 cached tokens.",
+          "format": "float",
+          "minimum": 0.0,
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "max_activation_memory_mb": {
+          "description": "Static peak activation/scratch footprint bound in MiB at declared geometry.",
           "format": "float",
           "minimum": 0.0,
           "type": [
@@ -2915,10 +2925,26 @@
             "null"
           ]
         },
+        "static_shapes_only": {
+          "description": "Whether every component graph uses fixed extents or fixed-capacity\nstatic shapes suitable for static-compilation edge accelerators (NPU,\nCoreML/ANE, WebGPU, mobile DSP).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "supports_tensor_parallel": {
           "description": "Whether the model can be partitioned with tensor parallelism.",
           "type": [
             "boolean",
+            "null"
+          ]
+        },
+        "weight_memory_mb": {
+          "description": "Static parameter footprint in MiB (useful for edge and mobile packaging).",
+          "format": "float",
+          "minimum": 0.0,
+          "type": [
+            "number",
             "null"
           ]
         }
@@ -3731,7 +3757,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Schema v1.24+. Required exactly when a recurrent cell owns target_hidden_input.\nIts explicit cold/reset event replaces the workflow literal seed;\naligned subsequent steps use this one cell's actual carried output."
+              "description": "Required exactly when a recurrent cell owns target_hidden_input.\nIts explicit cold/reset event replaces the workflow literal seed;\naligned subsequent steps use this one cell's actual carried output."
             },
             "kind": {
               "const": "accepted_prefix",
@@ -5596,6 +5622,17 @@
           ],
           "description": "Typed algorithmic properties carried by this state group.\n\nMost state kinds need no additional properties. Compressed-attention\nstate must declare its compression cadence and record representation\nbecause neither is recoverable from tensor names or shapes."
         },
+        "quantization": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StateQuantizationContract"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional quantized state storage contract (e.g., FP8/INT8/INT4 KV cache\nstorage for long-context or edge serving). Absent means the state uses\nthe tensor contract's unquantized element dtype directly."
+        },
         "reuse": {
           "$ref": "#/$defs/StateReuse",
           "default": {
@@ -5646,6 +5683,7 @@
           "description": "Properties shared by the record and carry groups of one compressed-\nattention layer.",
           "properties": {
             "indexed": {
+              "default": false,
               "description": "Whether this compressed layer also carries learned index state\n(`index_key` records and `index_carry` state).",
               "type": "boolean"
             },
@@ -5671,6 +5709,34 @@
             "kind",
             "ratio",
             "record_format"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Per-group sliding-window and attention-sink geometry for hybrid or\nstreaming-window attention layers (supports models with multiple\ndistinct window sizes across layer groups).",
+          "properties": {
+            "kind": {
+              "const": "sliding_attention",
+              "type": "string"
+            },
+            "sink_tokens": {
+              "default": 0,
+              "description": "Leading attention-sink tokens pinned permanently alongside the\nsliding window (StreamingLLM); 0 means no sink tokens.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "window_size": {
+              "description": "Maximum number of recent tokens retained in the sliding window.",
+              "format": "uint",
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "window_size"
           ],
           "type": "object"
         }
@@ -5756,6 +5822,7 @@
       "properties": {
         "access": {
           "$ref": "#/$defs/StatePortAccess",
+          "default": "read_write",
           "description": "Whether this component advances the state or only observes a frozen\nvalue produced by another component in the same service group.\n\nA read-only binding still names the graph's present output when the\nartifact exposes one for kernel ABI reasons, but that output is not a\nstate transition and must not be aliased back onto the input."
         },
         "input": {
@@ -5840,6 +5907,7 @@
       "properties": {
         "access": {
           "$ref": "#/$defs/StatePortAccess",
+          "default": "read_write",
           "description": "Read-write vs. read-only access for this component's binding."
         },
         "contract": {
@@ -5847,9 +5915,12 @@
           "description": "Shared tensor contract for the expanded cells and ports."
         },
         "initializer": {
-          "description": "Workflow value seeding each expanded state cell.",
+          "description": "Workflow value seeding each expanded state cell. When omitted, load-time\nexpansion synthesizes a canonical zero-valued literal input matching\n`contract` (`package.state_seed.<group>.<role>`).",
           "minLength": 1,
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "input": {
           "description": "Input port template (substitutes `{layer}` with each selected layer index).",
@@ -5896,11 +5967,50 @@
       "required": [
         "input",
         "contract",
-        "initializer",
         "recurrence",
         "layers"
       ],
       "type": "object"
+    },
+    "StateQuantizationContract": {
+      "additionalProperties": false,
+      "description": "Quantized storage contract for a state service group (e.g. FP8/INT8/INT4 KV\ncaches used in long-context and edge serving).",
+      "properties": {
+        "dtype": {
+          "$ref": "#/$defs/StateQuantizationDType",
+          "description": "Logical quantized element dtype."
+        },
+        "group_size": {
+          "description": "Number of elements sharing one quantization scale (e.g. 64 or 128).\nAbsent means per-head or per-tensor scaling.",
+          "format": "uint",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "symmetric": {
+          "default": false,
+          "description": "Whether quantization is symmetric around zero (no zero-point offset).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "dtype"
+      ],
+      "type": "object"
+    },
+    "StateQuantizationDType": {
+      "description": "Canonical quantized storage dtype for a state service group.",
+      "enum": [
+        "float8_e4m3fn",
+        "float8_e5m2",
+        "int8",
+        "uint8",
+        "int4",
+        "uint4"
+      ],
+      "type": "string"
     },
     "StateReleaseBoundary": {
       "description": "Logical boundary after which a managed or external state cell is releasable.",
@@ -5972,7 +6082,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "Each step replaces the complete state tensor. Its recurrence is either\ninvariant or explicitly bounded (schema 1.26+); it is not prefix-sliceable.\n\nThis is the common discipline for recurrent accumulators, state-space\ncarries, and causal-convolution history. The algorithm does not need a\ndistinct state kind: separate groups already declare each tensor's\nshape, ports, lifetime, and rollback behavior.",
+          "description": "Each step replaces the complete state tensor. Its recurrence is either\ninvariant or explicitly bounded; it is not prefix-sliceable.\n\nThis is the common discipline for recurrent accumulators, state-space\ncarries, and causal-convolution history. The algorithm does not need a\ndistinct state kind: separate groups already declare each tensor's\nshape, ports, lifetime, and rollback behavior.",
           "properties": {
             "kind": {
               "const": "replace",
@@ -6141,6 +6251,9 @@
       "properties": {
         "batch_layout": {
           "$ref": "#/$defs/BatchLayout",
+          "default": {
+            "kind": "shared"
+          },
           "description": "How this value relates to the runtime's private request/sequence table.\n\nThis is a structural batching fact, never a row identity. It is the only\ninformation a runtime needs to move, split, or drop this value during\ncompaction; scheduler slots, epochs, block tables, and sequence handles\nstay runtime-private."
         },
         "dtype": {
@@ -6366,7 +6479,7 @@
           "type": "array"
         },
         "eot_token_id": {
-          "description": "Preferred end-of-turn token (schema v1.9+); must belong to eos_token_id.",
+          "description": "Preferred end-of-turn token; must belong to eos_token_id.",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -6428,6 +6541,7 @@
       "properties": {
         "format": {
           "$ref": "#/$defs/TokenizerArtifactFormat",
+          "default": "hugging_face_json",
           "description": "Explicit representation; a filename never selects a tokenizer parser."
         },
         "location": {
@@ -7205,6 +7319,7 @@
           ]
         },
         "externally_suppliable": {
+          "default": false,
           "description": "Whether an application may supply a previously computed typed value in\nplace of recomputing it, such as a cached encoder result.\n\nTransport, remote caching, and identity of the supplied value remain\nruntime-owned; metadata only declares that the substitution is legal.",
           "type": "boolean"
         },
@@ -7329,7 +7444,6 @@
           "additionalProperties": {
             "type": "string"
           },
-          "default": {},
           "type": "object"
         }
       },
@@ -7343,6 +7457,9 @@
         },
         "family": {
           "$ref": "#/$defs/WorkflowOutputFamily",
+          "default": {
+            "kind": "materialized"
+          },
           "description": "The sole publication family for this output boundary.\nDefaults to `materialized` when omitted."
         },
         "media": {
@@ -7488,7 +7605,6 @@
           "additionalProperties": {
             "$ref": "#/$defs/EffectContract"
           },
-          "default": {},
           "description": "Retry and speculation semantics of every declared external effect domain.",
           "type": "object"
         },
@@ -7496,7 +7612,6 @@
           "additionalProperties": {
             "$ref": "#/$defs/WorkflowInput"
           },
-          "default": {},
           "type": "object"
         },
         "manifest": {
@@ -7506,11 +7621,11 @@
           "additionalProperties": {
             "$ref": "#/$defs/WorkflowOutput"
           },
-          "default": {},
           "type": "object"
         },
         "publication_mode": {
           "$ref": "#/$defs/WorkflowPublicationMode",
+          "default": "commit_only",
           "description": "Visibility of output publications while an admitted turn is still open.\n\nThis is one workflow-wide transaction decision, rather than a property\nof an individual emit: one turn has one commit or abort outcome that\nreconciles every output stream together."
         },
         "serving": {
@@ -7527,7 +7642,6 @@
           "additionalProperties": {
             "$ref": "#/$defs/WorkflowStateCell"
           },
-          "default": {},
           "type": "object"
         },
         "steps": {
@@ -7538,13 +7652,10 @@
         },
         "storage_policy": {
           "$ref": "#/$defs/WorkflowStoragePolicy",
+          "default": "reusable",
           "description": "Explicit storage lifetime required by private tensor-only invocations."
         }
       },
-      "required": [
-        "manifest",
-        "steps"
-      ],
       "type": "object"
     },
     "WorkflowStateCell": {
@@ -7916,7 +8027,7 @@
           "type": "null"
         }
       ],
-      "description": "Build-time model properties and runtime-configurable facts."
+      "description": "Build-time model properties (attention geometry, vocab, MoE, sharding)."
     },
     "package": {
       "anyOf": [
@@ -7970,7 +8081,7 @@
       "description": "Model weight quantization intent, independent of the packed representation."
     },
     "schema_version": {
-      "description": "Schema version of this inference-metadata document, e.g. `\"v1.1\"`.\n\nCanonically `\"v<major>.<minor>\"`, matching the `v1` that every writer in\nthis repository already stamps. Absence means the initial `v1.0`\ncontract, as do the spellings `\"v1\"`, `\"1\"`, `\"1.0\"` and `\"v1.0\"` that\npredate a canonical form; readers normalize before comparing, so all of\nthem keep loading and `\"1.1\"` is an accepted synonym for `\"v1.1\"`. A\ndocument that uses nothing new keeps stamping what it already stamped —\nrewriting an existing spelling would change the package's semantic\nidentity to say something no reader distinguishes. Bump the major only\nfor breaking schema changes, and the minor whenever a document may carry\na field an older reader would not know.\n\nAn additive field keeps the same major version, but note what that does\nand does not buy: the v1 surface is closed — every structure here denies\nunknown fields — so a reader built before a field was added rejects a\ndocument that uses it rather than ignoring it. Compatibility with older\nreaders therefore comes from a new field being *absent by default*, not\nfrom tolerance of unknown keys. A producer that emits one is declaring\nthat the package needs a reader which understands it, and a package that\ndoes not emit it keeps loading everywhere it loaded before.\n\nThat is a statement about *additive* fields, and it is not a promise that\nthis schema never reshapes one it already had. It does, while it is\npre-release: `token_packed` moved its `offsets` and `owner` into a\n`levels` chain in v1.1, and a document written against the flat spelling\ndoes not load at any version. A version says which fields a reader must\nunderstand; it is not a compatibility guarantee spanning a reshape, and\nnothing here silently reads an old spelling as a new one. See\n`reject_flat_token_packed`.\n\nA component using `onnx-genai.token-context@1` declares at least\n`v1.4`: the component-contract fields predate that version, so only the\nversion gate prevents a v1.3 reader from accepting the document while\nsilently ignoring the token-identity semantics.\n\nA DFlash flat-block proposal declares at least `v1.6`, so a v1.5 reader\nrefuses before ignoring its target-hidden provenance, probability, and\naccepted-prefix state fields.",
+      "description": "Schema version of this inference-metadata document (`\"v1\"` or `\"1.0\"`).\n\nUnified `v1` is the single core contract; every core struct enforces\n`deny_unknown_fields` so unknown fields or unsupported versions fail\nclosed at parse time. Absence normalizes to `v1` (`1.0`).",
       "type": [
         "string",
         "null"

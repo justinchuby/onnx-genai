@@ -89,6 +89,8 @@ The EP plugin export workstream — ABI truth, gaps, security audit and test pla
 ### `genai/`
 Generation-side design: [`SCHEDULING.md`](genai/SCHEDULING.md),
 [`PIPELINE.md`](genai/PIPELINE.md),
+[`AUTHORING_GUIDE.md`](genai/AUTHORING_GUIDE.md)
+(practical `v1` authoring & programmatic `builder` guide across LLMs, hybrid/quantized state, edge/NPU, multimodal, and speculative decoding),
 [`MODEL_METADATA.md`](genai/MODEL_METADATA.md),
 [`MODEL_PACKAGE.md`](genai/MODEL_PACKAGE.md),
 [`INFERENCE_METADATA_DECISIONS.md`](genai/INFERENCE_METADATA_DECISIONS.md)
