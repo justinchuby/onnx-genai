@@ -620,7 +620,7 @@ fn run_layer_norm_uninit(
         let base = g * norm_size;
         let slice = &x[base..base + norm_size];
         let mean = simd_row::row_mean(slice, norm_f32);
-        let var = simd_row::row_centered_sum_sq(slice, mean) / norm_f32;
+        let var = simd_row::row_variance(slice, mean, norm_f32);
         let inv_std = 1.0 / (var + epsilon).sqrt();
         if normalized_affine {
             // SAFETY: `y_group` has `norm_size` writable `f32` slots and
@@ -703,7 +703,7 @@ fn run_layer_norm_f32(
         .enumerate()
     {
         let mean = simd_row::row_mean(slice, norm_f32);
-        let var = simd_row::row_centered_sum_sq(slice, mean) / norm_f32;
+        let var = simd_row::row_variance(slice, mean, norm_f32);
         let inv_std = 1.0 / (var + epsilon).sqrt();
         if let Some(value) = means.next() {
             *value = mean;
@@ -760,7 +760,7 @@ fn skip_layer_norm_normalized_serial(
     {
         simd_row::assemble_skip_row(x_row, skip_row, bias, sum_row);
         let mean = simd_row::row_mean(sum_row, norm_f32);
-        let var = simd_row::row_centered_sum_sq(sum_row, mean) / norm_f32;
+        let var = simd_row::row_variance(sum_row, mean, norm_f32);
         let inv_std = 1.0 / (var + epsilon).sqrt();
         if let Some(value) = means.next() {
             *value = mean;
@@ -782,9 +782,9 @@ fn skip_layer_norm_normalized_serial(
     }
 }
 
-/// Vectorized row reductions and affine normalization for `LayerNormalization`
-/// and `SkipLayerNormalization`.
-mod simd_row {
+/// Vectorized row reductions and affine normalization for `LayerNormalization`,
+/// `SkipLayerNormalization`, `GroupNormalization`, and `InstanceNormalization`.
+pub(super) mod simd_row {
     /// Compute the row mean `Σ values[i] / norm_f32`.
     ///
     /// Fast path accumulates in `f32` using `-0.0` (the exact IEEE-754 additive
@@ -793,7 +793,7 @@ mod simd_row {
     /// falls back to `f64` summation so finite means never spuriously turn into
     /// `NaN`.
     #[inline]
-    pub(super) fn row_mean(values: &[f32], norm_f32: f32) -> f32 {
+    pub(in crate::kernels) fn row_mean(values: &[f32], norm_f32: f32) -> f32 {
         let total = row_sum(values);
         if total.is_finite() {
             total / norm_f32
@@ -829,8 +829,29 @@ mod simd_row {
         row_sum_scalar(values)
     }
 
+    /// Compute the row variance `Σ (values[i] - mean)^2 / norm_f32`.
+    ///
+    /// Fast path accumulates squared deviations in `f32`. If the intermediate
+    /// sum overflows to non-finite while the true variance is representable,
+    /// falls back to `f64` summation before dividing so valid rows never
+    /// collapse `inv_std` to `0.0`.
     #[inline]
-    pub(super) fn row_centered_sum_sq(values: &[f32], mean: f32) -> f32 {
+    pub(in crate::kernels) fn row_variance(values: &[f32], mean: f32, norm_f32: f32) -> f32 {
+        let sum_sq = row_centered_sum_sq(values, mean);
+        if sum_sq.is_finite() {
+            sum_sq / norm_f32
+        } else {
+            let mean_f64 = f64::from(mean);
+            let total_f64 = values.iter().fold(0.0f64, |acc, &v| {
+                let d = f64::from(v) - mean_f64;
+                acc + d * d
+            });
+            (total_f64 / f64::from(norm_f32)) as f32
+        }
+    }
+
+    #[inline]
+    fn row_centered_sum_sq(values: &[f32], mean: f32) -> f32 {
         #[cfg(target_arch = "x86_64")]
         {
             if std::arch::is_x86_feature_detected!("avx512f") {
@@ -1051,7 +1072,9 @@ mod simd_row {
                 i += 16;
             }
             let combined = _mm512_add_ps(_mm512_add_ps(acc0, acc1), _mm512_add_ps(acc2, acc3));
-            let hi = _mm512_extractf32x8_ps::<1>(combined);
+            // Use AVX-512F `_mm512_extractf64x4_pd` rather than AVX-512DQ
+            // `_mm512_extractf32x8_ps` so the reduction only requires `avx512f`.
+            let hi = _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(combined)));
             let lo = _mm512_castps512_ps256(combined);
             let mut total = hsum_avx2(_mm256_add_ps(lo, hi));
             while i < n {
