@@ -13,7 +13,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-12-15
-updated: 2026-12-15
+updated: 2026-12-16
 ---
 
 # Workflow Orchestration and Zero-Copy Loops
@@ -53,7 +53,9 @@ flowchart TB
 
 为了避免每次请求重复解析元数据、校验形状符号或重建设备绑定，workflow 运行时把执行拆成“准备一次、多次运行”两层（见 `crates/onnx-genai-engine/src/pipeline/workflow/device_bridge.rs`）：
 
-1. **`WorkflowExecutionPlan`**：构造时一次性完成请求/字面量绑定、输入合约校验、动态符号解析、组件覆盖校验与输入槽位初始化；每次 `execute()` 仅保留持久化输入，执行结束后清理瞬态 SSA 与 emit 值。
+1. **加载期共享索引（`WorkflowFastIndex`，`fast_index.rs`）与请求期计划（`WorkflowExecutionPlan`）分层**：
+   - 模型加载冻结共享 `Arc<WorkflowPlan>` 时，一次性构建只读 `WorkflowFastIndex`：为每个 `WorkflowNode::Loop` 预计算 `CompiledLoopAnalysis`（`emits_generation_tokens` 以及每个 carry 单元的 `CompiledCarryFlags`：`unique_next_when_all_active`、`input_shared_in_body`、`drop_stale_body_output_when_all_active`、`can_move_output_when_all_active`、`drop_body_input_before_move`、`has_service_group`），消除每步 token 的整图 AST 遍历；同时为每个组件预计算 `CompiledComponentMeta`（`stage_key`、`shared_aliased_ports`、`shared_aliased_inputs`、`output_ownership_companions`）以及全局 `final_state_writer_bindings` / `indexed_scatter_components`，并用 `upsert_tensor_value` 复用已有 `String` 键分配，避免每步 `Invoke` 重复格式化字符串或线性扫描 `state_plan`。
+   - 每次请求进入 `WorkflowExecutionPlan::new_hosted` 时，再结合该次请求完成组件覆盖校验、请求/字面量输入绑定、输入合约校验、动态符号解析与输入槽位初始化；随后每次 `execute()` 仅保留持久化输入，执行结束后清理瞬态 SSA 与 emit 值。
 2. **输入角色绑定与采样投影（`values.rs`）**：`bind_workflow_inputs` 优先采用调用方显式传入的张量（包括媒体、尺寸、帧率、动作输入，以及显式覆盖的采样张量），仅在未显式提供时才通过 `workflow_request_value` 从 `GenerateRequest` 投影控制类 `RuntimeInputRole`（如 `PromptTokens`、`EosTokenIds`、`EosTokenLengths`、`MaxIterations`、`Seed` 与采样参数；对于 `VideoMedia`、`Width`、`Height`、`Fps`、`ActionInput` 等角色，`workflow_request_value` 返回 `None`）。当采样输入由请求投影提供且 `GenerateOptions::greedy` 为真时，由于图内采样器无法直接看到该布尔开关，`effective_sampling()` 会将其投影为 `temperature = 0.0`、`top_k = 1`、`top_p = 1.0`、`min_p = 0.0`，确保合规采样图严格执行 argmax。
 3. **设备桥接与稳定绑定（`compile_device_bridge_components` / `StableComponentBinding`）**：
    - `compile_device_bridge_components` 采用启发式两跳上游追踪，查找 `ExecutionIsland` 前方在循环内复用的前置组件（当某输入生产者未解析时可回退选中前一条调用），以尽量在设备端衔接张量；
@@ -118,6 +120,7 @@ flowchart LR
 ## 形式化来源
 
 - [`crates/onnx-genai-engine/src/pipeline/workflow/mod.rs`](../../crates/onnx-genai-engine/src/pipeline/workflow/mod.rs)
+- [`crates/onnx-genai-engine/src/pipeline/workflow/fast_index.rs`](../../crates/onnx-genai-engine/src/pipeline/workflow/fast_index.rs)
 - [`crates/onnx-genai-engine/src/pipeline/workflow/native_publication.rs`](../../crates/onnx-genai-engine/src/pipeline/workflow/native_publication.rs)
 - [`crates/onnx-genai-engine/src/pipeline/workflow/device_bridge.rs`](../../crates/onnx-genai-engine/src/pipeline/workflow/device_bridge.rs)
 - [`crates/onnx-genai-engine/src/pipeline/workflow/values.rs`](../../crates/onnx-genai-engine/src/pipeline/workflow/values.rs)
