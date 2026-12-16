@@ -93,8 +93,9 @@ pub(super) fn prepare_word_arithmetic(
     name: String,
     float: u32,
     integer: u32,
+    host: Option<Box<dyn Kernel>>,
 ) -> Box<dyn Kernel> {
-    let arithmetic = super::bitwise::prepare_arithmetic(integer, Arc::clone(&backend));
+    let arithmetic = super::bitwise::prepare_arithmetic(integer, Arc::clone(&backend), host);
     from_parts(
         backend,
         name,

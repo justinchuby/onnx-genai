@@ -242,10 +242,15 @@ impl Kernel for SelectKernel {
     }
 }
 
-pub(super) fn prepare(select: SelectOp, backend: Arc<Backend>) -> Box<dyn Kernel> {
+pub(super) fn prepare(
+    select: SelectOp,
+    backend: Arc<Backend>,
+    host: Option<Box<dyn Kernel>>,
+) -> Box<dyn Kernel> {
     Box::new(DynamicSelect {
         select,
         backend,
+        host,
         compiled: Mutex::new(None),
     })
 }
@@ -253,6 +258,7 @@ pub(super) fn prepare(select: SelectOp, backend: Arc<Backend>) -> Box<dyn Kernel
 struct DynamicSelect {
     select: SelectOp,
     backend: Arc<Backend>,
+    host: Option<Box<dyn Kernel>>,
     compiled: Mutex<Option<SelectKernel>>,
 }
 
@@ -289,6 +295,15 @@ impl Kernel for DynamicSelect {
         }
         if shape.contains(&0) {
             return Ok(());
+        }
+        // Standalone scalar/metadata comparisons and boolean ops (e.g. loop
+        // predicates) already live in host memory; avoid a ~0.4 ms GPU round
+        // trip for <= 64 elements.
+        const MAX_HOST_SCALAR_ELEMENTS: usize = 64;
+        if let Some(host) = &self.host
+            && shape.iter().product::<usize>() <= MAX_HOST_SCALAR_ELEMENTS
+        {
+            return host.execute(inputs, outputs);
         }
         let mut compiled = self.compiled.lock().map_err(|_| {
             EpError::KernelFailed(

@@ -237,17 +237,98 @@ impl WorkflowRuntime {
                 workflow_iteration_value(index, &iteration.contract, symbols)?,
             );
         }
-        for carry in carried {
-            if carry.body_input == carry.next {
-                continue;
+        let all_active = active_rows.iter().all(|active| *active);
+        let mut body_uses: HashMap<String, usize> = HashMap::new();
+        let mut body_defines = std::collections::HashSet::new();
+        let mut outside_uses = std::collections::HashSet::new();
+        let mut has_opaque_island = false;
+        let mut next_counts: HashMap<&str, usize> = HashMap::new();
+        let mut input_counts: HashMap<&str, usize> = HashMap::new();
+        let mut output_counts: HashMap<&str, usize> = HashMap::new();
+        if !carried.is_empty() {
+            collect_workflow_value_uses(body, &mut body_uses);
+            collect_workflow_always_defined(body, &mut body_defines, &mut has_opaque_island);
+            collect_workflow_uses_outside_body(
+                self.plan.compiled_workflow.graph(),
+                workflow,
+                body,
+                &mut outside_uses,
+                &mut has_opaque_island,
+            );
+            for carry in carried {
+                *next_counts.entry(carry.next.as_str()).or_default() += 1;
+                *input_counts.entry(carry.body_input.as_str()).or_default() += 1;
+                *output_counts.entry(carry.body_output.as_str()).or_default() += 1;
             }
-            let current = values
-                .get(&carry.next)
-                .with_context(|| format!("workflow loop value '{}' is unavailable", carry.next))?;
-            values.insert(carry.body_input.clone(), clone_value(current)?);
-            telemetry.execution.alias(&carry.next, &carry.body_input);
         }
-        self.run_workflow_node(
+
+        // Hold zero-copy external aliases across `body` whenever destructive
+        // in-place KV reuse on a carried input would be observable to another
+        // reader in `body`, an outer reader, or post-body `merge_inactive_rows`.
+        let mut pinned_inputs: Vec<Value> = Vec::new();
+        let mut prior_meta: Vec<Option<(DataType, Vec<i64>)>> = Vec::with_capacity(carried.len());
+        for carry in carried {
+            let state = workflow.state.get(&carry.cell);
+            let needs_inactive_merge = !all_active
+                && active_rows.len() > 1
+                && state.is_none_or(|s| s.service_group.is_none());
+            let meta = values
+                .get(&carry.next)
+                .map(|v| (v.dtype(), v.shape().to_vec()));
+            prior_meta.push(meta);
+            let unique_next = all_active
+                && !has_opaque_island
+                && next_counts.get(carry.next.as_str()).copied() == Some(1)
+                && !body_uses.contains_key(carry.next.as_str())
+                && !outside_uses.contains(carry.next.as_str());
+            if carry.body_input != carry.next {
+                if unique_next {
+                    // Transfer ownership directly into `body_input` without
+                    // cloning multi-hundred-MB KV tensors; `carry.next` will be
+                    // replaced at the end of this all-active iteration.
+                    let current = values.remove(&carry.next).with_context(|| {
+                        format!("workflow loop value '{}' is unavailable", carry.next)
+                    })?;
+                    values.insert(carry.body_input.clone(), current);
+                } else {
+                    let current = values.get(&carry.next).with_context(|| {
+                        format!("workflow loop value '{}' is unavailable", carry.next)
+                    })?;
+                    values.insert(carry.body_input.clone(), clone_value(current)?);
+                }
+                telemetry.execution.alias(&carry.next, &carry.body_input);
+            }
+            let input_reads = body_uses
+                .get(carry.body_input.as_str())
+                .copied()
+                .unwrap_or(0);
+            let input_shared_in_body = has_opaque_island
+                || input_reads > 1
+                || input_counts.get(carry.body_input.as_str()).copied() != Some(1)
+                || (carry.body_input != carry.next && body_uses.contains_key(carry.next.as_str()));
+            if (needs_inactive_merge || input_shared_in_body)
+                && let Some(val) = values.get(&carry.body_input)
+                && let Some(alias) = val.try_alias_clone()
+            {
+                pinned_inputs.push(alias?);
+            }
+            // Drop any stale previous-iteration `body_output` only when `body`
+            // is proven to unconditionally redefine it, so in-place KV consumers
+            // observe exclusive ownership on `body_input` without deleting
+            // pass-through/setup-defined successors.
+            if all_active
+                && !has_opaque_island
+                && body_defines.contains(carry.body_output.as_str())
+                && carry.body_output != carry.body_input
+                && carry.body_output != carry.next
+                && output_counts.get(carry.body_output.as_str()).copied() == Some(1)
+                && !body_uses.contains_key(carry.body_output.as_str())
+                && !outside_uses.contains(carry.body_output.as_str())
+            {
+                values.remove(&carry.body_output);
+            }
+        }
+        let body_result = self.run_workflow_node(
             body,
             workflow,
             values,
@@ -260,8 +341,10 @@ impl WorkflowRuntime {
             publication_journal,
             telemetry,
             host,
-        )?;
-        for carry in carried {
+        );
+        drop(pinned_inputs);
+        body_result?;
+        for (carry, saved_meta) in carried.iter().zip(prior_meta) {
             let state = workflow.state.get(&carry.cell).with_context(|| {
                 format!("workflow loop carries undeclared state '{}'", carry.cell)
             })?;
@@ -287,40 +370,69 @@ impl WorkflowRuntime {
                 continue;
             }
             {
+                let (current_dtype, current_shape) = if let Some(current) = values.get(&carry.next)
+                {
+                    (current.dtype(), current.shape().to_vec())
+                } else {
+                    saved_meta.with_context(|| {
+                        format!("workflow loop value '{}' is unavailable", carry.next)
+                    })?
+                };
+                let next = values.get(&carry.body_output).with_context(|| {
+                    format!("workflow loop body did not produce '{}'", carry.body_output)
+                })?;
+                validate_state_recurrence_meta(
+                    &carry.cell,
+                    current_dtype,
+                    &current_shape,
+                    next,
+                    state,
+                    values,
+                )?;
+            }
+            let next_value = if all_active || state.service_group.is_some() {
+                let can_move_output = all_active
+                    && !has_opaque_island
+                    && body_defines.contains(carry.body_output.as_str())
+                    && output_counts.get(carry.body_output.as_str()).copied() == Some(1)
+                    && !outside_uses.contains(carry.body_output.as_str());
+                if can_move_output {
+                    if carry.body_input != carry.next
+                        && carry.body_input != carry.body_output
+                        && input_counts.get(carry.body_input.as_str()).copied() == Some(1)
+                        && !outside_uses.contains(carry.body_input.as_str())
+                    {
+                        values.remove(&carry.body_input);
+                    }
+                    values.remove(&carry.body_output).with_context(|| {
+                        format!("workflow loop body did not produce '{}'", carry.body_output)
+                    })?
+                } else {
+                    // Service-managed state preserves inactive rows
+                    // through its logical lengths. Retain the device
+                    // value directly instead of materializing it on the
+                    // host merely to clone the same tensor.
+                    share_workflow_value(values, &carry.body_output)?
+                }
+            } else {
                 let current = values.get(&carry.next).with_context(|| {
                     format!("workflow loop value '{}' is unavailable", carry.next)
                 })?;
                 let next = values.get(&carry.body_output).with_context(|| {
                     format!("workflow loop body did not produce '{}'", carry.body_output)
                 })?;
-                validate_state_recurrence(&carry.cell, current, next, state, values)?;
-            }
-            let next_value =
-                if active_rows.iter().all(|active| *active) || state.service_group.is_some() {
-                    // Service-managed state preserves inactive rows
-                    // through its logical lengths. Retain the device
-                    // value directly instead of materializing it on the
-                    // host merely to clone the same tensor.
-                    share_workflow_value(values, &carry.body_output)?
-                } else {
-                    let current = values.get(&carry.next).with_context(|| {
-                        format!("workflow loop value '{}' is unavailable", carry.next)
-                    })?;
-                    let next = values.get(&carry.body_output).with_context(|| {
-                        format!("workflow loop body did not produce '{}'", carry.body_output)
-                    })?;
-                    merge_inactive_rows(current, next, &active_rows, state).with_context(|| {
-                        format!(
-                            "workflow loop carry '{}' cannot preserve inactive rows",
-                            carry.cell
-                        )
-                    })?
-                };
+                merge_inactive_rows(current, next, &active_rows, state).with_context(|| {
+                    format!(
+                        "workflow loop carry '{}' cannot preserve inactive rows",
+                        carry.cell
+                    )
+                })?
+            };
             if active_rows.iter().all(|active| !*active) {
                 // An inactive lane retains the actual old row even when a
                 // runtime service supplies the backing of the new value.
                 telemetry.execution.alias(&carry.body_input, &carry.next);
-            } else if active_rows.iter().all(|active| *active) || state.service_group.is_some() {
+            } else if all_active || state.service_group.is_some() {
                 telemetry.execution.alias(&carry.body_output, &carry.next);
             } else {
                 // Merging old/new rows cannot be represented by one scalar
@@ -332,6 +444,142 @@ impl WorkflowRuntime {
         }
         Ok(true)
     }
+}
+
+/// Collect every workflow value name referenced anywhere in `workflow` outside
+/// the exact loop `body` node (including declared workflow outputs and sibling
+/// or post-loop nodes). Used to prove that moving a loop-internal carry value
+/// cannot remove a name observed outside the loop.
+fn collect_workflow_always_defined(
+    node: &WorkflowNode,
+    defined: &mut std::collections::HashSet<String>,
+    has_opaque_island: &mut bool,
+) {
+    match node {
+        WorkflowNode::Sequence { nodes } => {
+            for step in nodes {
+                collect_workflow_always_defined(step, defined, has_opaque_island);
+            }
+        }
+        WorkflowNode::Invoke { outputs, .. } => {
+            for value in outputs.values() {
+                defined.insert(value.clone());
+            }
+        }
+        WorkflowNode::Branch { outputs, .. } => {
+            for value in outputs.keys() {
+                defined.insert(value.clone());
+            }
+        }
+        WorkflowNode::Transfer { output, .. } => {
+            defined.insert(output.clone());
+        }
+        WorkflowNode::Loop { setup, .. } => {
+            collect_workflow_always_defined(setup, defined, has_opaque_island);
+        }
+        WorkflowNode::Emit { .. } => {}
+        WorkflowNode::ExecutionIsland { .. } => {
+            *has_opaque_island = true;
+        }
+    }
+}
+
+fn collect_workflow_uses_outside_body(
+    root: &WorkflowNode,
+    workflow: &WorkflowSpec,
+    body: &WorkflowNode,
+    uses: &mut std::collections::HashSet<String>,
+    has_opaque_island: &mut bool,
+) {
+    fn walk(
+        node: &WorkflowNode,
+        skip: *const WorkflowNode,
+        uses: &mut std::collections::HashSet<String>,
+        has_opaque_island: &mut bool,
+    ) {
+        if std::ptr::eq(node, skip) {
+            return;
+        }
+        match node {
+            WorkflowNode::Sequence { nodes } => {
+                for step in nodes {
+                    walk(step, skip, uses, has_opaque_island);
+                }
+            }
+            WorkflowNode::Invoke { inputs, .. } => {
+                for value in inputs.values() {
+                    uses.insert(value.clone());
+                }
+            }
+            WorkflowNode::Emit {
+                value,
+                when,
+                valid_length,
+                ..
+            } => {
+                uses.insert(value.clone());
+                if let Some(when) = when {
+                    uses.insert(when.clone());
+                }
+                if let Some(valid_length) = valid_length {
+                    uses.insert(valid_length.clone());
+                }
+            }
+            WorkflowNode::Loop {
+                setup,
+                body: inner_body,
+                continue_when,
+                max_iterations,
+                carried,
+                ..
+            } => {
+                uses.insert(continue_when.clone());
+                uses.insert(max_iterations.clone());
+                if !std::ptr::eq(inner_body.as_ref(), skip) {
+                    for carry in carried {
+                        uses.insert(carry.current.clone());
+                        uses.insert(carry.body_output.clone());
+                    }
+                }
+                walk(setup, skip, uses, has_opaque_island);
+                walk(inner_body, skip, uses, has_opaque_island);
+            }
+            WorkflowNode::Branch {
+                predicate,
+                cases,
+                default,
+                outputs,
+                ..
+            } => {
+                uses.insert(predicate.clone());
+                for phi in outputs.values() {
+                    for value in phi.cases.values() {
+                        uses.insert(value.clone());
+                    }
+                    if let Some(default) = &phi.default {
+                        uses.insert(default.clone());
+                    }
+                }
+                for branch in cases.values() {
+                    walk(branch, skip, uses, has_opaque_island);
+                }
+                if let Some(default) = default {
+                    walk(default, skip, uses, has_opaque_island);
+                }
+            }
+            WorkflowNode::Transfer { input, .. } => {
+                uses.insert(input.clone());
+            }
+            WorkflowNode::ExecutionIsland { .. } => {
+                *has_opaque_island = true;
+            }
+        }
+    }
+
+    for output in workflow.outputs.keys() {
+        uses.insert(output.clone());
+    }
+    walk(root, body as *const WorkflowNode, uses, has_opaque_island);
 }
 
 /// A declared generation loop, driven one iteration at a time.

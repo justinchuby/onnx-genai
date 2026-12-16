@@ -440,37 +440,149 @@ pub(crate) fn emit_graph_with_gate(
             && builder.supports_x_workgroup(128)?
         {
             let tensor_ops = builder.supports_tensor_ops()?;
-            let use_m4_32x32 = tensor_ops && (rows.div_ceil(64) * columns.div_ceil(64)) < 256;
-            let (row_tiles, col_tiles, source) = if use_m4_32x32 {
-                (
-                    rows.div_ceil(32) as u32,
-                    columns.div_ceil(32) as u32,
-                    metal_half_gemm_m4_32x32(matrix.weights, rows, columns, depth / 32),
-                )
-            } else if tensor_ops {
-                (
-                    rows.div_ceil(64) as u32,
-                    columns.div_ceil(64) as u32,
-                    metal_half_gemm_m4_64x64(matrix.weights, rows, columns, depth / 32),
-                )
+            if tensor_ops
+                && let Some(x_packed) =
+                    builder.pack_half_rowmajor(&activation, matrix.weights, rows, depth)?
+            {
+                let split_k: usize = if depth >= 8192
+                    && rows <= 64
+                    && columns >= 32
+                    && columns.is_multiple_of(32)
+                    && (rows.div_ceil(64) * columns.div_ceil(32)) <= 256
+                {
+                    if depth.is_multiple_of(3072) {
+                        3
+                    } else if depth.is_multiple_of(4096) {
+                        4
+                    } else if depth.is_multiple_of(2048) {
+                        2
+                    } else {
+                        1
+                    }
+                } else {
+                    1
+                };
+                let split_words = if split_k > 1 {
+                    split_k
+                        .checked_mul(rows)
+                        .and_then(|v| v.checked_mul(columns))
+                        .and_then(|v| i32::try_from(v).ok())
+                } else {
+                    None
+                };
+                if let Some(partial_words) = split_words {
+                    let tile_m = if rows >= 48 { 64 } else { 32 };
+                    let row_tiles = rows.div_ceil(tile_m);
+                    let col_tiles = columns.div_ceil(32);
+                    let k_chunk = depth / split_k;
+                    let mm_source = metal_half_gemm_m4_direct_splitk(
+                        matrix.weights,
+                        rows,
+                        columns,
+                        depth,
+                        tile_m,
+                        row_tiles,
+                        k_chunk,
+                    );
+                    // SAFETY: `x_packed`, `weights`, and `partial` are contiguous
+                    // flat buffers covering `[rows, depth]`, `[columns, depth]`,
+                    // and `[split_k, rows, columns]` respectively (`columns % 32 == 0`).
+                    let partial = unsafe {
+                        builder.shader(
+                            &mm_source,
+                            &[(c"x", &x_packed), (c"weights", weights)],
+                            &[(
+                                c"output",
+                                Tensor::new([1, 1, 1, partial_words], Scalar::F32)?,
+                            )],
+                            Some([128, (split_k * row_tiles) as u32, col_tiles as u32]),
+                            Some([128, 1, 1]),
+                        )
+                    }?[0]
+                        .clone();
+                    let slices = columns / 4;
+                    let red_wg = if slices >= 256 && builder.supports_x_workgroup(256)? {
+                        256usize
+                    } else {
+                        128usize
+                    };
+                    let red_source = metal_half_gemm_splitk_reduce(rows, slices, split_k, red_wg);
+                    // SAFETY: reduces `split_k` contiguous `[rows, slices]` float4
+                    // slices from `partial` into `args.output` `[1, 1, rows, columns]`.
+                    unsafe {
+                        builder.shader(
+                            &red_source,
+                            &[(c"partial", &partial)],
+                            &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
+                            Some([red_wg as u32, rows as u32, slices.div_ceil(red_wg) as u32]),
+                            Some([red_wg as u32, 1, 1]),
+                        )
+                    }?[0]
+                        .clone()
+                } else {
+                    let (tile_m, tile_n) = if rows >= 128 && columns >= 64 {
+                        (64usize, 64usize)
+                    } else if rows >= 48 && columns >= 32 {
+                        (64usize, 32usize)
+                    } else {
+                        (32usize, 32usize)
+                    };
+                    let row_tiles = rows.div_ceil(tile_m) as u32;
+                    let col_tiles = columns.div_ceil(tile_n) as u32;
+                    let source = metal_half_gemm_m4_direct(
+                        matrix.weights,
+                        rows,
+                        columns,
+                        depth,
+                        tile_m,
+                        tile_n,
+                    );
+                    // SAFETY: `x_packed` and `weights` are contiguous row-major
+                    // BF16/FP16 buffers with bounds clamped via `dextents`.
+                    unsafe {
+                        builder.shader(
+                            &source,
+                            &[(c"x", &x_packed), (c"weights", weights)],
+                            &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
+                            Some([128, row_tiles, col_tiles]),
+                            Some([128, 1, 1]),
+                        )
+                    }?[0]
+                        .clone()
+                }
             } else {
-                (
-                    rows.div_ceil(64) as u32,
-                    columns.div_ceil(32) as u32,
-                    metal_half_gemm_simdgroup_64x32(matrix.weights, rows, columns, depth / 32),
-                )
-            };
-            // SAFETY: validated packed BF16/F16 weight layout and aligned depth.
-            unsafe {
-                builder.shader(
-                    &source,
-                    &[(c"x", &activation), (c"weights", weights)],
-                    &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
-                    Some([128, row_tiles, col_tiles]),
-                    Some([128, 1, 1]),
-                )
-            }?[0]
-                .clone()
+                let use_m4_32x32 = tensor_ops && (rows.div_ceil(64) * columns.div_ceil(64)) < 256;
+                let (row_tiles, col_tiles, source) = if use_m4_32x32 {
+                    (
+                        rows.div_ceil(32) as u32,
+                        columns.div_ceil(32) as u32,
+                        metal_half_gemm_m4_32x32(matrix.weights, rows, columns, depth / 32),
+                    )
+                } else if tensor_ops {
+                    (
+                        rows.div_ceil(64) as u32,
+                        columns.div_ceil(64) as u32,
+                        metal_half_gemm_m4_64x64(matrix.weights, rows, columns, depth / 32),
+                    )
+                } else {
+                    (
+                        rows.div_ceil(64) as u32,
+                        columns.div_ceil(32) as u32,
+                        metal_half_gemm_simdgroup_64x32(matrix.weights, rows, columns, depth / 32),
+                    )
+                };
+                // SAFETY: validated packed BF16/F16 weight layout and aligned depth.
+                unsafe {
+                    builder.shader(
+                        &source,
+                        &[(c"x", &activation), (c"weights", weights)],
+                        &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
+                        Some([128, row_tiles, col_tiles]),
+                        Some([128, 1, 1]),
+                    )
+                }?[0]
+                    .clone()
+            }
         } else if subgroup
             && rows >= 4
             && depth.is_multiple_of(8)
@@ -1791,6 +1903,166 @@ MAIN_FUNCTION($0) {{
       }}
     }}
   }}
+}}
+"#
+    )
+}
+
+fn metal_half_gemm_m4_direct(
+    dtype: DataType,
+    rows: usize,
+    columns: usize,
+    depth: usize,
+    tile_m: usize,
+    tile_n: usize,
+) -> String {
+    let elem = if dtype == DataType::BFloat16 {
+        "bfloat"
+    } else {
+        "half"
+    };
+    let slab_floats = tile_m * tile_n;
+    let m_halves = tile_m / 32;
+    let slices_per_vec = tile_n / 16;
+    let tail_mask = if columns.is_multiple_of(4) {
+        ""
+    } else {
+        r#"
+          int base_c = s * 4;
+          if (base_c + 3 >= {columns}) {
+            if (base_c + 1 >= {columns}) out_v.y = 0.0f;
+            if (base_c + 2 >= {columns}) out_v.z = 0.0f;
+            if (base_c + 3 >= {columns}) out_v.w = 0.0f;
+          }"#
+    }
+    .replace("{columns}", &columns.to_string());
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  threadgroup float slab[{slab_floats}];
+  int local = ucl::GetLocalId<0>();
+  int row0 = ucl::GetGroupId<1>() * {tile_m};
+  int col0 = ucl::GetGroupId<2>() * {tile_n};
+  int m_rem = min({tile_m}, {rows} - row0);
+  int n_rem = min({tile_n}, {columns} - col0);
+  device {elem}* x_ptr =
+      reinterpret_cast<device {elem}*>(args.x.GetHandle()) + ulong(row0) * {depth};
+  device {elem}* w_ptr =
+      reinterpret_cast<device {elem}*>(args.weights.GetHandle()) + ulong(col0) * {depth};
+  auto tA = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(
+      x_ptr, dextents<int32_t, 2>({depth}, m_rem));
+  auto tB = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(
+      w_ptr, dextents<int32_t, 2>({depth}, n_rem));
+  mpp::tensor_ops::matmul2d<
+      mpp::tensor_ops::matmul2d_descriptor({tile_m}, {tile_n}, mpp::tensor_ops::dynamic_length_v<int>, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply),
+      execution_simdgroups<4>> mm;
+  auto c0 = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+  mm.run(tA, tB, c0);
+  auto tC = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(
+      slab, dextents<int32_t, 2>({tile_n}, {tile_m}));
+  c0.store(tC);
+  ucl::SyncThreads<WorkGroup, Local>();
+  int a_row = local >> 2;
+  int a_vec = local & 3;
+  int slice0 = col0 >> 2;
+  for (int hm = 0; hm < {m_halves}; ++hm) {{
+    int r_local = a_row + hm * 32;
+    int r_in = row0 + r_local;
+    if (r_in < {rows}) {{
+      for (int p = 0; p < {slices_per_vec}; ++p) {{
+        int s = slice0 + a_vec * {slices_per_vec} + p;
+        if (s < args.output.Slices()) {{
+          int off = r_local * {tile_n} + (a_vec * {slices_per_vec} + p) * 4;
+          float4 out_v = *reinterpret_cast<threadgroup float4*>(slab + off);{tail_mask}
+          args.output.Write(out_v, r_in, 0, s);
+        }}
+      }}
+    }}
+  }}
+}}
+"#
+    )
+}
+
+fn metal_half_gemm_m4_direct_splitk(
+    dtype: DataType,
+    rows: usize,
+    columns: usize,
+    depth: usize,
+    tile_m: usize,
+    row_tiles: usize,
+    k_chunk: usize,
+) -> String {
+    let elem = if dtype == DataType::BFloat16 {
+        "bfloat"
+    } else {
+        "half"
+    };
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int gy = ucl::GetGroupId<1>();
+  int sk = gy / {row_tiles};
+  int row0 = (gy % {row_tiles}) * {tile_m};
+  int col0 = ucl::GetGroupId<2>() * 32;
+  int m_rem = min({tile_m}, {rows} - row0);
+  int n_rem = min(32, {columns} - col0);
+  ulong k0 = ulong(sk) * {k_chunk};
+  device {elem}* x_ptr =
+      reinterpret_cast<device {elem}*>(args.x.GetHandle()) + ulong(row0) * {depth} + k0;
+  device {elem}* w_ptr =
+      reinterpret_cast<device {elem}*>(args.weights.GetHandle()) + ulong(col0) * {depth} + k0;
+  device float* out_ptr =
+      reinterpret_cast<device float*>(args.output.GetHandle())
+      + (ulong(sk) * {rows} + ulong(row0)) * {columns} + col0;
+  auto tA_full = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(
+      x_ptr, dextents<int32_t, 2>({depth}, m_rem));
+  auto tB_full = tensor<device {elem}, dextents<int32_t, 2>, tensor_inline>(
+      w_ptr, dextents<int32_t, 2>({depth}, n_rem));
+  auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+      out_ptr, dextents<int32_t, 2>({columns}, m_rem));
+  mpp::tensor_ops::matmul2d<
+      mpp::tensor_ops::matmul2d_descriptor({tile_m}, 32, 1024, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+      execution_simdgroups<4>> mm;
+  auto c0 = mm.get_destination_cooperative_tensor<
+      decltype(tA_full.slice<1024, {tile_m}>(0, 0)),
+      decltype(tB_full.slice<1024, 32>(0, 0)),
+      float>();
+  for (int i = 0; i < c0.get_capacity(); ++i) {{
+    if (c0.is_valid_element(i)) c0[i] = 0.0f;
+  }}
+  for (int kk = 0; kk < {k_chunk}; kk += 1024) {{
+    auto sA = tA_full.slice<1024, {tile_m}>(kk, 0);
+    auto sB = tB_full.slice<1024, 32>(kk, 0);
+    mm.run(sA, sB, c0);
+  }}
+  c0.store(tC);
+}}
+"#
+    )
+}
+
+fn metal_half_gemm_splitk_reduce(
+    rows: usize,
+    slices: usize,
+    split_k: usize,
+    wg_threads: usize,
+) -> String {
+    let plane_vec4 = rows * slices;
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int r = ucl::GetGroupId<1>();
+  int s = ucl::GetGroupId<2>() * {wg_threads} + ucl::GetLocalId<0>();
+  if (r >= {rows} || s >= {slices}) return;
+  device const float4* partial =
+      reinterpret_cast<device const float4*>(args.partial.GetHandle());
+  ulong base = ulong(r) * {slices} + s;
+  float4 acc = partial[base];
+  for (int k = 1; k < {split_k}; ++k) {{
+    acc += partial[ulong(k) * {plane_vec4} + base];
+  }}
+  args.output.Write(acc, r, 0, s);
 }}
 "#
     )

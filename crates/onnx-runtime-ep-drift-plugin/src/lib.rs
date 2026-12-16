@@ -2306,6 +2306,7 @@ impl ExecutionProvider for DriftProvider {
                 node.op_type.clone(),
                 float,
                 integer,
+                self.host.get_kernel(node, shapes, opset).ok(),
             ));
         }
         if metadata_op(node, opset) {
@@ -2584,7 +2585,11 @@ impl ExecutionProvider for DriftProvider {
             }));
         }
         if let Some(select) = SelectOp::for_node(node, opset) {
-            return Ok(select::prepare(select, Arc::clone(&self.backend)));
+            return Ok(select::prepare(
+                select,
+                Arc::clone(&self.backend),
+                self.host.get_kernel(node, shapes, opset).ok(),
+            ));
         }
         if let Some(trilu) = Trilu::for_node(node, opset) {
             let [matrices, rows, columns] = trilu.geometry(shapes).ok_or_else(|| {

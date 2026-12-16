@@ -12171,3 +12171,187 @@ fn metal_v5_sparse_indexed_attention_decode_and_prefill_matches_reference() -> a
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_v5_half_direct_and_splitk_gemm_matches_reference() -> anyhow::Result<()> {
+    use onnx_runtime_ir::{
+        Attribute, DataType, Node, NodeId, RUNTIME_DOMAIN, packed_matmul::HALF_OP, static_shape,
+    };
+
+    let device = metal_device()?;
+    let tensor_ops = device.supports_tensor_ops()?;
+
+    // Covers:
+    // - (32, 32) tile with odd rows & odd columns (cols % 4 != 0)
+    // - (64, 32) tile with tail rows & tail cols + shared activation packing reuse
+    // - (64, 64) tile with tail rows & tail cols
+    // - Split-K3 (depth=12288, rows=37, cols=64) and Split-K4 (depth=8192, rows=64, cols=32)
+    let cases = [
+        (17usize, 19usize, 128usize, false),
+        (55, 45, 128, true),
+        (135, 70, 128, false),
+        (37, 64, 12288, false),
+        (64, 32, 8192, false),
+    ];
+
+    for dtype in [DataType::BFloat16, DataType::Float16] {
+        for &(rows, cols, depth, dual_projection) in &cases {
+            let make_weights = |seed: usize| -> (Vec<u8>, Vec<f32>) {
+                let mut bytes = Vec::with_capacity(cols * depth * 2);
+                let mut f32s = vec![0.0f32; cols * depth];
+                for c in 0..cols {
+                    for k in 0..depth {
+                        let raw = (((c * 17 + k * 13 + seed * 7) % 19) as f32 - 9.0) * 0.02;
+                        let (bits, exact) = if dtype == DataType::BFloat16 {
+                            let b = half::bf16::from_f32(raw);
+                            (b.to_bits(), b.to_f32())
+                        } else {
+                            let h = half::f16::from_f32(raw);
+                            (h.to_bits(), h.to_f32())
+                        };
+                        bytes.extend_from_slice(&bits.to_le_bytes());
+                        f32s[c * depth + k] = exact;
+                    }
+                }
+                (bytes, f32s)
+            };
+
+            let (w0_bytes, w0_f32) = make_weights(1);
+            let mut bw0 = device.allocate(w0_bytes.len(), true)?;
+            bw0.host_bytes()?.copy_from_slice(&w0_bytes);
+
+            let mut graph = ir();
+            graph.set_opset_import(RUNTIME_DOMAIN, 1);
+            let x_id = graph.create_value(DataType::Float32, static_shape([1, rows, depth]));
+            let w0_id = graph.create_value(dtype, static_shape([cols, depth]));
+            let y0_id = graph.create_value(DataType::Float32, static_shape([1, rows, cols]));
+            graph.add_input(x_id);
+            graph.add_input(w0_id);
+            graph.add_output(y0_id);
+            let mut n0 = Node::new(
+                NodeId(0),
+                HALF_OP,
+                vec![Some(x_id), Some(w0_id)],
+                vec![y0_id],
+            );
+            n0.set_domain(RUNTIME_DOMAIN);
+            n0.version = Some(1);
+            n0.attributes.insert(
+                "shape".into(),
+                Attribute::Ints(vec![cols as i64, depth as i64]),
+            );
+            n0.attributes
+                .insert("weight_dtype".into(), Attribute::Int(dtype as i64));
+            graph.insert_node(n0);
+
+            let second = if dual_projection {
+                let (w1_bytes, w1_f32) = make_weights(2);
+                let mut bw1 = device.allocate(w1_bytes.len(), true)?;
+                bw1.host_bytes()?.copy_from_slice(&w1_bytes);
+                let w1_id = graph.create_value(dtype, static_shape([cols, depth]));
+                let y1_id = graph.create_value(DataType::Float32, static_shape([1, rows, cols]));
+                graph.add_input(w1_id);
+                graph.add_output(y1_id);
+                let mut n1 = Node::new(
+                    NodeId(1),
+                    HALF_OP,
+                    vec![Some(x_id), Some(w1_id)],
+                    vec![y1_id],
+                );
+                n1.set_domain(RUNTIME_DOMAIN);
+                n1.version = Some(1);
+                n1.attributes.insert(
+                    "shape".into(),
+                    Attribute::Ints(vec![cols as i64, depth as i64]),
+                );
+                n1.attributes
+                    .insert("weight_dtype".into(), Attribute::Int(dtype as i64));
+                graph.insert_node(n1);
+                Some((bw1, w1_bytes.len(), w1_f32))
+            } else {
+                None
+            };
+
+            let executable = crate::drift::graph::compile(&device, &graph)?;
+            let vx: Vec<f32> = (0..rows * depth)
+                .map(|i| (((i * 29 + 5) % 17) as f32 - 8.0) * 0.02)
+                .collect();
+            let vx_quant: Vec<f32> = vx
+                .iter()
+                .map(|&v| {
+                    if dtype == DataType::BFloat16 {
+                        half::bf16::from_f32(v).to_f32()
+                    } else {
+                        half::f16::from_f32(v).to_f32()
+                    }
+                })
+                .collect();
+            let bx = shared(&device, &vx)?;
+            let mut by0 = shared(&device, &vec![f32::NAN; rows * cols])?;
+            let mut by1 = if second.is_some() {
+                Some(shared(&device, &vec![f32::NAN; rows * cols])?)
+            } else {
+                None
+            };
+
+            if let (Some((bw1, w1_len, _)), Some(by1_buf)) = (&second, &mut by1) {
+                device.execute(&[Dispatch {
+                    executable: &executable,
+                    inputs: &[
+                        bx.span(0..vx.len() * 4)?,
+                        bw0.span(0..w0_bytes.len())?,
+                        bw1.span(0..*w1_len)?,
+                    ],
+                    outputs: &[
+                        by0.span(0..rows * cols * 4)?,
+                        by1_buf.span(0..rows * cols * 4)?,
+                    ],
+                }])?;
+            } else {
+                device.execute(&[Dispatch {
+                    executable: &executable,
+                    inputs: &[bx.span(0..vx.len() * 4)?, bw0.span(0..w0_bytes.len())?],
+                    outputs: &[by0.span(0..rows * cols * 4)?],
+                }])?;
+            }
+
+            let compute_ref = |w_f32: &[f32]| -> Vec<f32> {
+                let mut expected = vec![0.0f32; rows * cols];
+                for r in 0..rows {
+                    for c in 0..cols {
+                        let mut acc = 0.0f32;
+                        for k in 0..depth {
+                            acc += vx_quant[r * depth + k] * w_f32[c * depth + k];
+                        }
+                        expected[r * cols + c] = acc;
+                    }
+                }
+                expected
+            };
+
+            let tol = if depth >= 8192 {
+                2e-2
+            } else if dtype == DataType::BFloat16 {
+                5e-3
+            } else {
+                2e-3
+            };
+            let exp0 = compute_ref(&w0_f32);
+            let diff0 = max_abs_difference(by0.host_bytes()?, &exp0);
+            assert!(
+                diff0.is_finite() && diff0 < tol,
+                "direct/splitK GEMM mismatch (dtype={dtype:?}, rows={rows}, cols={cols}, depth={depth}, tensor_ops={tensor_ops}): max_abs={diff0} (tol={tol})"
+            );
+            if let (Some((_, _, w1_f32)), Some(by1_buf)) = (&second, &mut by1) {
+                let exp1 = compute_ref(w1_f32);
+                let diff1 = max_abs_difference(by1_buf.host_bytes()?, &exp1);
+                assert!(
+                    diff1.is_finite() && diff1 < tol,
+                    "dual-projection cached pack_half_rowmajor mismatch (dtype={dtype:?}): max_abs={diff1} (tol={tol})"
+                );
+            }
+        }
+    }
+    Ok(())
+}
