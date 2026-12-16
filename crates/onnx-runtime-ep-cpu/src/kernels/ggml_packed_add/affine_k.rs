@@ -45,7 +45,7 @@ impl Fit {
         }
         if max == min {
             codes.fill(0);
-            return Some((0.0, -min));
+            return Some((0.0, if min < 0.0 { -min } else { 0.0 }));
         }
         let initial = f32::from(self.levels) / (max - min);
         let mut scale = initial.recip();
@@ -98,7 +98,7 @@ impl Fit {
                 min = next_min;
             }
         }
-        Some((scale, -min))
+        Some((scale, if min < 0.0 { -min } else { 0.0 }))
     }
 }
 
@@ -143,13 +143,17 @@ pub(super) fn encode(format: Format, values: &[f32], bytes: &mut [u8]) -> bool {
 
     let q2 = format == Format::Q2K;
     let limit = if q2 { 15.0 } else { 63.0 };
-    let (max_d, max_m) = groups
+    // Avoid `f32::max`, whose sign for `(+0.0).max(-0.0)` differs across
+    // x86_64 (`maxss`) and aarch64 (`fmaxnm`).
+    let (max_d, max_m) = groups[..count]
         .iter()
-        .fold((0.0_f32, 0.0_f32), |(d, m), &(s, n)| (d.max(s), m.max(n)));
+        .fold((0.0_f32, 0.0_f32), |(d, m), &(s, n)| {
+            (if s > d { s } else { d }, if n > m { n } else { m })
+        });
     let inverse = |x| if x > 0.0 { limit / x } else { 0.0 };
     let (inv_d, inv_m) = (inverse(max_d), inverse(max_m));
-    let d = half::f16::from_f32(max_d / limit);
-    let m = half::f16::from_f32(max_m / limit);
+    let d = half::f16::from_f32(if max_d > 0.0 { max_d / limit } else { 0.0 });
+    let m = half::f16::from_f32(if max_m > 0.0 { max_m / limit } else { 0.0 });
     if !d.is_finite() || !m.is_finite() || !inv_d.is_finite() || !inv_m.is_finite() {
         return false;
     }
@@ -198,4 +202,25 @@ pub(super) fn encode(format: Format, values: &[f32], bytes: &mut [u8]) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_blocks_encode_canonical_positive_zero_headers() {
+        for (format, block_bytes) in [(Format::Q2K, 84), (Format::Q4K, 144), (Format::Q5K, 176)] {
+            for fill in [0.0_f32, -0.0_f32] {
+                let values = [fill; 256];
+                let mut bytes = vec![0xaa_u8; block_bytes];
+                assert!(encode(format, &values, &mut bytes));
+                assert_eq!(
+                    bytes,
+                    vec![0_u8; block_bytes],
+                    "{format:?} encoded {fill:?} block with non-zero header/sign bits"
+                );
+            }
+        }
+    }
 }

@@ -1341,28 +1341,63 @@ mod tests {
         );
     }
 
-    /// An implicit drop still releases the engine on its own thread — it just
-    /// does not wait for it. The worker keeps running while any sender a caller
-    /// already took out lives, and exits once the last one goes.
+    /// An implicit drop requests shutdown without joining the worker thread:
+    /// dropping the handle returns immediately while the worker is still
+    /// finishing in-flight work, and once unblocked the worker observes the
+    /// shutdown signal and exits on its own thread even if a caller still holds
+    /// a cloned sender.
     #[test]
     fn dropping_a_handle_closes_the_channel_without_joining() {
         let counter = Arc::new(AtomicUsize::new(0));
-        let (worker, extra_sender) = counting_worker(Arc::clone(&counter));
-        drop(extra_sender);
-        let sender = worker.sender().expect("worker is running");
+        let (entered_tx, entered_rx) = std_mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std_mpsc::sync_channel::<()>(1);
+        let (commands, mut rx) = mpsc::channel(4);
+        let worker_counter = Arc::clone(&counter);
+        let (worker, ()) = WorkerHandle::spawn(
+            WorkerId::PRIMARY,
+            "worker-drop-test".to_string(),
+            commands.clone(),
+            || Ok::<_, Infallible>(((), ())),
+            move |()| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+                while let Some(command) = rx.blocking_recv() {
+                    if matches!(command, DriverCommand::Shutdown) {
+                        break;
+                    }
+                    worker_counter.fetch_add(1, Ordering::SeqCst);
+                }
+                worker_counter.fetch_add(100, Ordering::SeqCst);
+            },
+        )
+        .expect("spawn gated worker");
+        drop(commands);
+        entered_rx.recv().expect("worker entered its loop");
 
+        let sender = worker.sender().expect("worker is running");
+        let exit = WorkerExitWitness {
+            handle: Arc::downgrade(&worker),
+            state: Arc::downgrade(&worker.state),
+        };
+
+        // Implicit drop must return without joining the blocked worker.
         drop(worker);
+        assert!(exit.is_detached());
+        assert!(!exit.is_complete());
         assert_eq!(counter.load(Ordering::SeqCst), 0);
 
-        drop(sender);
+        // Unblock the worker while `sender` is still held: Drop's shutdown
+        // request wakes it and lets it exit on its own thread.
+        release_tx.send(()).expect("release worker");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while counter.load(Ordering::SeqCst) != 100 {
+        while counter.load(Ordering::SeqCst) != 100 || !exit.is_complete() {
             assert!(
                 std::time::Instant::now() < deadline,
-                "worker must exit once its last sender is dropped",
+                "worker must exit on its own thread after handle drop",
             );
             thread::sleep(std::time::Duration::from_millis(5));
         }
+        drop(sender);
     }
 
     #[test]

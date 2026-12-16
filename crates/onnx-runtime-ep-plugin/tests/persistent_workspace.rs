@@ -126,6 +126,38 @@ unsafe extern "C" fn data(
         )
     }
 }
+unsafe extern "C" fn memory_info(
+    _: *const ort::OrtValue,
+    out: *mut *const ort::OrtMemoryInfo,
+) -> ort::OrtStatusPtr {
+    if ABI_INPUT_DIMS.with(|d| d.borrow().is_some()) {
+        unsafe { *out = ptr::dangling() };
+        return ptr::null_mut();
+    }
+    unsafe {
+        status(
+            ort::ORT_FAIL,
+            c"zero-input fixture unexpectedly requested memory info".as_ptr(),
+        )
+    }
+}
+unsafe extern "C" fn memory_device_type(
+    _: *const ort::OrtMemoryInfo,
+    out: *mut ort::OrtMemoryInfoDeviceType,
+) {
+    unsafe { *out = ort::OrtMemoryInfoDeviceType_CPU };
+}
+unsafe extern "C" fn memory_name(
+    _: *const ort::OrtMemoryInfo,
+    out: *mut *const std::ffi::c_char,
+) -> ort::OrtStatusPtr {
+    unsafe { *out = c"Cpu".as_ptr() };
+    ptr::null_mut()
+}
+unsafe extern "C" fn memory_id(_: *const ort::OrtMemoryInfo, out: *mut i32) -> ort::OrtStatusPtr {
+    unsafe { *out = 0 };
+    ptr::null_mut()
+}
 unsafe extern "C" fn api(_: u32) -> *const ort::OrtApi {
     static API: OnceLock<ort::OrtApi> = OnceLock::new();
     API.get_or_init(|| ort::OrtApi {
@@ -136,6 +168,10 @@ unsafe extern "C" fn api(_: u32) -> *const ort::OrtApi {
         KernelContext_GetInput: Some(input),
         GetTensorElementTypeAndShapeDataReference: Some(shape),
         GetTensorData: Some(data),
+        GetTensorMemoryInfo: Some(memory_info),
+        MemoryInfoGetDeviceType: Some(memory_device_type),
+        MemoryInfoGetName: Some(memory_name),
+        MemoryInfoGetId: Some(memory_id),
         ..Default::default()
     })
 }

@@ -71,7 +71,11 @@ flowchart TB
 1. **Provider 级与整图 IR 重写 pass**：`src/drift/rewrite.rs` 提供共享的模式匹配与替换辅助
    （复用 `onnx-runtime-ir::pattern` 与 `onnx-runtime-optimizer::RecognitionRule`）。实际在
    IR 上执行的 rewrite pass 包括 `RankHistogramLookup`、`visibility::Fuse`（生成
-   `IndexVisibility`）、`ShareIndexExpressions` 以及条件触发的 `stream_writeback` 系列 pass。
+   `IndexVisibility`）、`ShareIndexExpressions`、`HalfConvFusion`（将
+   `Cast(BF16/FP16 -> FP32) -> Conv3d` 融合为 `pkg.nxrt._private.drift::HalfConv`，在支持
+   subgroup 的 Metal 设备上避免将半精度 3D 卷积权重物化为 FP32；当权重具备映射后备且后端支持
+   映射执行时进一步经 `run_mapped` 走条件零拷贝绑定，未满足对齐或尾页约束时则回落到
+   `ImportAlignedCopy`）以及条件触发的 `stream_writeback` 系列 pass。
 2. **Lowering 阶段模式识别**：`prologue_fusion`、`packed_rhs_matmul`、`rotary_layout`、
    `row_binding`、`tail_state` 等在图下沉期间识别融合与布局结构，并非独立的 IR pass。
 3. **静态区域折叠与惰性编译（`src/region.rs` 及 `src/region/*`）**：把静态 FP32 计算区域
@@ -84,12 +88,23 @@ flowchart TB
    - 整分区编译默认开启但属于**机会式（opportunistic）**：能力或图条件不满足时跳过，准备期
      错误可回落到常规下沉；设置 `NXRT_DRIFT_COMPILE_PARTITION=0` 可关闭，设为 `1` 则对已认领
      分区的准备错误 fail closed（并不强制让所有图都合规）。
+   - `onnx-runtime-ep-plugin/src/compile_optimizer.rs` 中的 `rewritten_whole_graph_claim`
+     会在调用 `provider.admits_whole_partition(...)` 前先经 `seed_metadata` 注入常量
+     initializer 元数据；配合 `src/drift/graph.rs` 中可由 `ConstantFolding` 求值的 `INT64`
+     形状/参数子图、`CastLike` 归一化、平铺半精度/整型 `Gather` 与零元素 `Concat` 裁剪，
+     基于 initializer 存放形状参数的标准 ONNX Transformer/Diffusion 模型也可整图编译。
    - 常规 KV 推理应优先使用定容原地 KV；`NXRT_DRIFT_ALLOW_DYNAMIC_KV=1` 仅用于放行遗留
      动态增长 KV cache 的重新编译路径。
    - `src/operators/*` 与 `*_shader.rs` 覆盖标准 ONNX 算子与 GenAI 核心内核（`attention`、
      `group_query_attention`、`paged_attention`、`packed_attention`、`linear_attention`、
      `causal_conv`、`packed_ssm`、`matmul_nbits`、`packed_matmul`、`packed_grouped`、
-     `qmoe`、`rotary`、`layer_normalization`、`sample_logits` 等）。
+     `qmoe`、`rotary`、`layer_normalization`、`sample_logits` 等），其中动态形状
+     `Conv1d`/`Conv2d`/`Conv3d` 经 `operators/runtime_geometry.rs` 准备；5 维及以上规约算子
+     经 `operators/reduction/mod.rs` 的 `collapse_reduction_axes` 合并相邻同标志（同规约或
+     同保留）轴，并在合并后不超过 4 组时准入（超过 4 组则拒绝）；3D 卷积按整层几何选路——仅当
+     水平方向全部有效 tap 均落在边界内且满足尺寸条件时选用 `simdgroup_float8x8` 隐式 GEMM
+     shader，否则选用带边界检查/掩码的 shader 跳过越界填充 tap，避免无效填充位置参与计算引发
+     `0 * Inf -> NaN`。
 
 ## 三、设备对象生命周期与共享张量边界
 
@@ -125,8 +140,17 @@ flowchart TB
   `NXRT_ML_DRIFT_TEST_PLUGIN` 与 `NXRT_ML_DRIFT_TEST_DEVICE=metal` 并携带 `--ignored` 运行）。
 
 在 Metal 后端（`native/metal_backend.mm` 与 `native/metal-pipeline-cache.patch`）上，
-除导入 `NoCopy` 权重 slab 时自动异步发起 `madvise(MADV_WILLNEED)` 预取以降低冷启动缺页抖动外，
-下列环境变量区分**日志观测**与**执行调度控制**。其中带“数值”标注的开关解析数值，
+设备层围绕统一内存实现了三项常驻与缓冲优化：
+- **跨图 `NoCopy` slab 与 16 字节对齐拷贝去重**：`MetalDevice::shared_slabs` 按不可变映射地址与长度
+  复用同一份 `NoCopy` `MTLBuffer`；无法直接 `NoCopy` 绑定（如仅 8 字节对齐的 `.safetensors` 分片或
+  触及分片尾部非整页）的只读权重通过 `ImportAlignedCopy` 在 `MetalDevice` 级共享唯一一份 16 字节对齐
+  拷贝，避免多组件 workflow 复制数 GB 权重；
+- **按张量页范围预取**：`madvise(..., MADV_WILLNEED)` 仅覆盖实际请求的张量页区间，而非整块 4 GiB
+  分片 slab，防止多组件分片把未使用的张量提前换入 RSS；
+- **大块临时 staging 池**：`MetalDevice::staging_pool` 复用 `>= 4 MiB` 的共享 staging `MTLBuffer`
+  （上限 4 个缓冲区 / 512 MiB，且直接存储裸 `id<MTLBuffer>` 句柄以避免与 `MetalDevice` 形成强引用环）。
+
+除上述默认行为外，下列环境变量区分**日志观测**与**执行调度控制**。其中带“数值”标注的开关解析数值，
 其余五个带“presence”标注的开关为**存在即生效（presence-based）**——设为 `0` 同样会启用，
 恢复默认基线必须 `unset`；任何基准报告都应显式记录所用的调度开关：
 
