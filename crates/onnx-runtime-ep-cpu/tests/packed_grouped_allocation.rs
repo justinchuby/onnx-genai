@@ -259,6 +259,17 @@ fn packed_projection_payloads_reuse_one_lane_for_all_supported_input_layouts() {
             DevicePtrMut(backing.as_mut_ptr().cast()),
             req.capacity.minimum() as usize,
         );
+        // Warm once outside `observed` so whichever process-wide dispatch
+        // runtime (`decode_spmd` or `task_runtime`) the kernel selects finishes
+        // one-time pool creation and topology discovery before steady-state
+        // allocation measurement.
+        kernel
+            .execute_in_context(
+                &inputs,
+                std::slice::from_mut(&mut out),
+                onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(lane), None),
+            )
+            .unwrap();
         for _ in 0..4 {
             let (_, payloads) = observed(threshold, || {
                 kernel
@@ -283,4 +294,120 @@ fn packed_projection_payloads_reuse_one_lane_for_all_supported_input_layouts() {
             &result[..8]
         );
     }
+}
+
+/// Wide repeated-expert projection (8 distinct experts x 16 column tiles = 128
+/// parallel tasks) must perform zero heap allocations of any size in steady
+/// state once the process-wide dispatch pool is warm.
+#[test]
+fn wide_repeated_expert_parallel_dispatch_makes_zero_heap_allocations() {
+    let (m, s, e, n, k) = (4usize, 4usize, 8usize, 1024usize, 64usize);
+    let mut node = Node::new(
+        NodeId(0),
+        onnx_runtime_ir::quantized_grouped::PACKED_OP,
+        vec![],
+        vec![],
+    );
+    node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
+    node.attributes
+        .insert("format".into(), Attribute::String("gguf:q4_0".into()));
+    node.attributes.insert(
+        "shape".into(),
+        Attribute::Ints(vec![e as i64, n as i64, k as i64]),
+    );
+    let kernel = CpuExecutionProvider::new()
+        .unwrap()
+        .get_kernel(&node, &[], 1)
+        .unwrap();
+    let activation = vec![0.25f32; m * k];
+    // Every expert 0..8 appears twice across 16 routes -> repeated-expert
+    // parallel branch with 8 * (1024 / 64) = 128 tasks (> 64).
+    let routes: Vec<i64> = (0..m * s).map(|i| (i % e) as i64).collect();
+    let mut bank: Vec<u8> = Vec::with_capacity(e * n * (k / 32) * 18);
+    for _ in 0..e * n * (k / 32) {
+        bank.extend_from_slice(&[0, 0x3c]);
+        bank.extend_from_slice(&[0x99; 16]);
+    }
+    let mut result = vec![0f32; m * s * n];
+    let xshape = [m, k];
+    let xstrides = [k as i64, 1];
+    let bshape = [bank.len()];
+    let rshape = [m, s];
+    let rstrides = [s as i64, 1];
+    let inputs = [
+        TensorView::new(
+            DevicePtr(activation.as_ptr().cast()),
+            DataType::Float32,
+            &xshape,
+            &xstrides,
+            onnx_runtime_ir::DeviceId::cpu(),
+        ),
+        TensorView::new(
+            DevicePtr(bank.as_ptr().cast()),
+            DataType::Uint8,
+            &bshape,
+            &[1],
+            onnx_runtime_ir::DeviceId::cpu(),
+        ),
+        TensorView::new(
+            DevicePtr(routes.as_ptr().cast()),
+            DataType::Int64,
+            &rshape,
+            &rstrides,
+            onnx_runtime_ir::DeviceId::cpu(),
+        ),
+    ];
+    let yshape = [m, s, n];
+    let ystrides = [(s * n) as i64, n as i64, 1];
+    let mut out = TensorMut::new(
+        DevicePtrMut(result.as_mut_ptr().cast()),
+        DataType::Float32,
+        &yshape,
+        &ystrides,
+        onnx_runtime_ir::DeviceId::cpu(),
+    );
+    let metadata: Vec<_> = inputs
+        .iter()
+        .map(|v| TensorMetadata::new(v.dtype, v.shape, true))
+        .collect();
+    let req = kernel
+        .workspace_requirement_for_execution(
+            &inputs,
+            std::slice::from_ref(&out),
+            &metadata,
+            &[OutputMetadata::from_view(&out)],
+            None,
+        )
+        .unwrap()
+        .require_ready()
+        .unwrap();
+    let mut backing = vec![0u128; (req.capacity.minimum() as usize).div_ceil(16).max(1)];
+    let lane = WorkspaceView::new(
+        DevicePtrMut(backing.as_mut_ptr().cast()),
+        req.capacity.minimum() as usize,
+    );
+    // Warm process-wide dispatch pool once outside measurement.
+    kernel
+        .execute_in_context(
+            &inputs,
+            std::slice::from_mut(&mut out),
+            onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(lane), None),
+        )
+        .unwrap();
+    for _ in 0..4 {
+        let (calls, _) = observed(1, || {
+            kernel
+                .execute_in_context(
+                    &inputs,
+                    std::slice::from_mut(&mut out),
+                    onnx_runtime_ep_api::resources::KernelExecutionContext::new(Some(lane), None),
+                )
+                .unwrap();
+        });
+        assert_eq!(
+            calls, 0,
+            "steady-state wide repeated-expert dispatch must perform zero heap allocations"
+        );
+    }
+    assert!(result.iter().all(|&v| v == 16.));
 }

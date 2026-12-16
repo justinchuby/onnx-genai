@@ -1793,16 +1793,17 @@ impl ChunkPermutation {
     ///
     /// Always a genuine permutation of `0..count` -- that is what keeps coverage
     /// exact -- and always the identity for `count <= 1`.
-    fn indices(self, count: usize) -> Vec<usize> {
-        let mut order: Vec<usize> = (0..count).collect();
+    /// Apply this permutation to `slice` in place without allocating.
+    fn apply_in_place<T>(self, slice: &mut [T]) {
+        let count = slice.len();
         if count <= 1 {
-            return order;
+            return;
         }
         match self {
             Self::Identity => {}
             Self::Rotate(k) => {
                 let k = k % count;
-                order.rotate_left(k);
+                slice.rotate_left(k);
             }
             Self::Seed(seed) => {
                 // Fisher-Yates driven by splitmix64: no dependency, and the same
@@ -1819,10 +1820,16 @@ impl ChunkPermutation {
                 };
                 for i in (1..count).rev() {
                     let j = (next() % (i as u64 + 1)) as usize;
-                    order.swap(i, j);
+                    slice.swap(i, j);
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    fn indices(self, count: usize) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..count).collect();
+        self.apply_in_place(&mut order);
         order
     }
 
@@ -3002,9 +3009,9 @@ impl SpmdDecodePools {
     /// worker counts (contiguous, non-overlapping, last node absorbs the
     /// remainder), matching [`crate::decode_numa`] so weight placement and
     /// compute dispatch always line up.
-    fn node_row_lengths(&self, n: usize) -> Vec<usize> {
+    fn node_row_lengths(&self, n: usize) -> smallvec::SmallVec<[usize; 8]> {
         let node_count = self.node_worker_counts.len();
-        let mut lengths = Vec::with_capacity(node_count);
+        let mut lengths = smallvec::SmallVec::with_capacity(node_count);
         let mut assigned = 0;
         for (position, &node_workers) in self.node_worker_counts.iter().enumerate() {
             let rows = if position + 1 == node_count {
@@ -3025,9 +3032,9 @@ impl SpmdDecodePools {
     /// Alignment is computed on this order (see
     /// [`Self::worker_row_segments_aligned`]) so that permuting cannot change
     /// which boundaries exist, only who receives them.
-    fn worker_row_segments_canonical(&self, n: usize) -> Vec<(usize, usize)> {
+    fn worker_row_segments_canonical(&self, n: usize) -> smallvec::SmallVec<[(usize, usize); 64]> {
         let node_lengths = self.node_row_lengths(n);
-        let mut segments = Vec::with_capacity(self.total_workers);
+        let mut segments = smallvec::SmallVec::with_capacity(self.total_workers);
         let mut node_start = 0;
         for (&node_len, &node_workers) in node_lengths.iter().zip(&self.node_worker_counts) {
             let base = node_len / node_workers;
@@ -3059,11 +3066,8 @@ impl SpmdDecodePools {
         for &count in &self.node_worker_counts {
             let end = (base + count).min(segments.len());
             if end > base + 1 {
-                let group = &segments[base..end];
-                let order = self.chunk_permutation.indices(end - base);
-                let relabeled: Vec<(usize, usize)> =
-                    order.iter().map(|&chunk| group[chunk]).collect();
-                segments[base..end].copy_from_slice(&relabeled);
+                self.chunk_permutation
+                    .apply_in_place(&mut segments[base..end]);
             }
             base = end;
         }
@@ -3072,7 +3076,7 @@ impl SpmdDecodePools {
     /// [`Self::worker_row_segments_canonical`] with the configured chunk
     /// permutation applied. This is what dispatch and `place_rows` both read, so
     /// a lane touches and computes the same rows.
-    fn worker_row_segments(&self, n: usize) -> Vec<(usize, usize)> {
+    fn worker_row_segments(&self, n: usize) -> smallvec::SmallVec<[(usize, usize); 64]> {
         let mut segments = self.worker_row_segments_canonical(n);
         self.permute_segments(&mut segments);
         segments
@@ -3089,14 +3093,18 @@ impl SpmdDecodePools {
     ///
     /// `align <= 1` is the identity (returns the unaligned segments): callers
     /// whose per-column arithmetic is partition-independent pass `1`.
-    fn worker_row_segments_aligned(&self, n: usize, align: usize) -> Vec<(usize, usize)> {
+    fn worker_row_segments_aligned(
+        &self,
+        n: usize,
+        align: usize,
+    ) -> smallvec::SmallVec<[(usize, usize); 64]> {
         let base = self.worker_row_segments_canonical(n);
         if align <= 1 {
             let mut base = base;
             self.permute_segments(&mut base);
             return base;
         }
-        let mut segments = Vec::with_capacity(base.len());
+        let mut segments = smallvec::SmallVec::with_capacity(base.len());
         let mut prev_boundary = 0;
         let mut cumulative = 0;
         let last = base.len().saturating_sub(1);
@@ -3123,12 +3131,65 @@ impl SpmdDecodePools {
         segments
     }
 
-    fn work_stealing_segments_aligned(&self, n: usize, align: usize) -> Vec<(usize, usize)> {
+    fn work_stealing_tile_plan(
+        &self,
+        n: usize,
+        align: usize,
+        tiles_per_worker: usize,
+    ) -> (usize, usize) {
+        let align = align.max(1);
+        let min_tile = MIN_STEAL_OUTPUTS_PER_TASK.div_ceil(align) * align;
+        let max_by_size = n.div_ceil(min_tile).max(1);
+        let target = self
+            .total_workers
+            .saturating_mul(tiles_per_worker)
+            .max(1)
+            .min(max_by_size)
+            .min(n);
+        (align, target)
+    }
+
+    #[inline]
+    fn work_stealing_tile_end(n: usize, align: usize, target: usize, index: usize) -> usize {
+        if index + 1 >= target {
+            n
+        } else {
+            let ideal = n.saturating_mul(index + 1).div_ceil(target);
+            let rounded = ((ideal + align / 2) / align) * align;
+            rounded.min(n)
+        }
+    }
+
+    #[inline]
+    fn work_stealing_tile_range(
+        n: usize,
+        align: usize,
+        target: usize,
+        index: usize,
+    ) -> (usize, usize) {
+        let start = if index == 0 {
+            0
+        } else {
+            Self::work_stealing_tile_end(n, align, target, index - 1)
+        };
+        let end = Self::work_stealing_tile_end(n, align, target, index);
+        (start, end - start)
+    }
+
+    fn effective_steal_tiles_per_worker(&self) -> usize {
         #[cfg(test)]
         if let Some(forced) = TEST_STEAL_TILES_PER_WORKER.with(std::cell::Cell::get) {
-            return self.work_stealing_segments_with_tiles(n, align, forced);
+            return forced;
         }
-        self.work_stealing_segments_with_tiles(n, align, self.default_steal_tiles_per_worker())
+        self.default_steal_tiles_per_worker()
+    }
+
+    fn work_stealing_segments_aligned(
+        &self,
+        n: usize,
+        align: usize,
+    ) -> smallvec::SmallVec<[(usize, usize); 64]> {
+        self.work_stealing_segments_with_tiles(n, align, self.effective_steal_tiles_per_worker())
     }
 
     /// The tile table for `tiles_per_worker` tiles per lane.
@@ -3143,19 +3204,11 @@ impl SpmdDecodePools {
         n: usize,
         align: usize,
         tiles_per_worker: usize,
-    ) -> Vec<(usize, usize)> {
+    ) -> smallvec::SmallVec<[(usize, usize); 64]> {
         if n == 0 {
-            return vec![(0, 0)];
+            return smallvec::smallvec![(0, 0)];
         }
-        let align = align.max(1);
-        let min_tile = MIN_STEAL_OUTPUTS_PER_TASK.div_ceil(align) * align;
-        let max_by_size = n.div_ceil(min_tile).max(1);
-        let target = self
-            .total_workers
-            .saturating_mul(tiles_per_worker)
-            .max(1)
-            .min(max_by_size)
-            .min(n);
+        let (align, target) = self.work_stealing_tile_plan(n, align, tiles_per_worker);
         // A shortcut, not a semantic: at `target <= total_workers` the loop
         // below reproduces the fixed split anyway (mutation-checked). It is kept
         // because it also preserves the chunk permutation the fixed split
@@ -3163,23 +3216,18 @@ impl SpmdDecodePools {
         if target <= self.total_workers {
             return self.worker_row_segments_aligned(n, align);
         }
-        let mut segments = Vec::with_capacity(target);
-        let mut prev = 0usize;
+        let mut segments = smallvec::SmallVec::with_capacity(target);
         for index in 0..target {
-            let boundary = if index + 1 == target {
-                n
-            } else {
-                let ideal = n.saturating_mul(index + 1).div_ceil(target);
-                let rounded = ((ideal + align / 2) / align) * align;
-                rounded.clamp(prev, n)
-            };
-            segments.push((prev, boundary - prev));
-            prev = boundary;
+            segments.push(Self::work_stealing_tile_range(n, align, target, index));
         }
         segments
     }
 
-    fn output_segments_aligned(&self, n: usize, align: usize) -> Vec<(usize, usize)> {
+    fn output_segments_aligned(
+        &self,
+        n: usize,
+        align: usize,
+    ) -> smallvec::SmallVec<[(usize, usize); 64]> {
         if self.uses_work_stealing() {
             self.work_stealing_segments_aligned(n, align)
         } else {
@@ -3270,7 +3318,7 @@ impl SpmdDecodePools {
     /// per-column result is partition-independent can use `align = 1`; kernels
     /// with boundary-sensitive tiling require their actual tile alignment.
     pub fn output_column_segments(&self, n: usize, align: usize) -> Vec<(usize, usize)> {
-        self.output_segments_aligned(n, align)
+        self.output_segments_aligned(n, align).into_vec()
     }
 
     /// Like [`Self::dispatch_output_rows`], but hands each worker its global
@@ -3448,25 +3496,57 @@ impl SpmdDecodePools {
     where
         F: Fn(usize, usize, &mut [f32]) + Sync,
     {
-        let segments = self.work_stealing_segments_aligned(result.len(), align);
+        let n = result.len();
+        if n == 0 {
+            return;
+        }
+        let (eff_align, target) =
+            self.work_stealing_tile_plan(n, align, self.effective_steal_tiles_per_worker());
+        if target <= self.total_workers {
+            let segments = self.worker_row_segments_aligned(n, eff_align);
+            let table = RowTable {
+                base: result.as_mut_ptr(),
+                segments: &segments,
+            };
+            let table = &table;
+            let next = AtomicUsize::new(0);
+            let next = &next;
+            let job = move |global_index: usize| loop {
+                let task_index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(&(start, len)) = table.segments.get(task_index) else {
+                    break;
+                };
+                if len == 0 {
+                    continue;
+                }
+                // SAFETY: each dynamic tile is a disjoint, in-bounds row range, and
+                // the atomic cursor hands every tile to exactly one worker.
+                let outputs = unsafe { std::slice::from_raw_parts_mut(table.base.add(start), len) };
+                compute(global_index, start, outputs);
+            };
+            self.dispatch(&job);
+            return;
+        }
+        // Compute tile ranges on the fly in O(1) without allocating a tile table.
         let table = RowTable {
             base: result.as_mut_ptr(),
-            segments: &segments,
+            segments: &[],
         };
         let table = &table;
-
         let next = AtomicUsize::new(0);
         let next = &next;
         let job = move |global_index: usize| loop {
             let task_index = next.fetch_add(1, Ordering::Relaxed);
-            let Some(&(start, len)) = table.segments.get(task_index) else {
+            if task_index >= target {
                 break;
-            };
+            }
+            let (start, len) = Self::work_stealing_tile_range(n, eff_align, target, task_index);
             if len == 0 {
                 continue;
             }
-            // SAFETY: each dynamic tile is a disjoint, in-bounds row range, and
-            // the atomic cursor hands every tile to exactly one worker.
+            // SAFETY: `work_stealing_tile_range` produces monotonically ordered,
+            // disjoint, in-bounds ranges covering `0..n`, and the atomic cursor
+            // hands every `task_index` in `0..target` to at most one worker.
             let outputs = unsafe { std::slice::from_raw_parts_mut(table.base.add(start), len) };
             compute(global_index, start, outputs);
         };
@@ -8885,10 +8965,10 @@ mod tests {
     #[test]
     fn node_row_lengths_split_proportionally_and_cover_all_rows() {
         let pool = two_group_pool();
-        assert_eq!(pool.node_row_lengths(100), vec![50, 50]);
-        assert_eq!(pool.node_row_lengths(101), vec![50, 51]);
-        assert_eq!(pool.node_row_lengths(1), vec![0, 1]);
-        assert_eq!(pool.node_row_lengths(0), vec![0, 0]);
+        assert_eq!(pool.node_row_lengths(100).as_slice(), &[50, 50]);
+        assert_eq!(pool.node_row_lengths(101).as_slice(), &[50, 51]);
+        assert_eq!(pool.node_row_lengths(1).as_slice(), &[0, 1]);
+        assert_eq!(pool.node_row_lengths(0).as_slice(), &[0, 0]);
     }
 
     #[test]
@@ -9219,7 +9299,7 @@ mod tests {
     #[test]
     fn chunk_permutation_preserves_the_segment_set_and_stays_node_local() {
         let mut pool = two_group_pool();
-        let canonical: Vec<Vec<(usize, usize)>> = [0usize, 1, 37, 100, 101, 4096]
+        let canonical: Vec<_> = [0usize, 1, 37, 100, 101, 4096]
             .iter()
             .map(|&n| pool.worker_row_segments_canonical(n))
             .collect();
@@ -9281,7 +9361,7 @@ mod tests {
     fn chunk_permutation_does_not_move_aligned_boundaries() {
         let mut pool = two_group_pool();
         let align = 16;
-        let baseline: Vec<Vec<(usize, usize)>> = [64usize, 100, 4096, 4099]
+        let baseline: Vec<_> = [64usize, 100, 4096, 4099]
             .iter()
             .map(|&n| pool.worker_row_segments_aligned(n, align))
             .collect();

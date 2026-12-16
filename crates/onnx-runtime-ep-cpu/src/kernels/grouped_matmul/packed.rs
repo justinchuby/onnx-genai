@@ -951,9 +951,16 @@ impl Packed {
                 unsafe impl Send for SendMutPtr {}
                 unsafe impl Sync for SendMutPtr {}
 
+                #[derive(Clone, Copy)]
+                struct ExpertRun {
+                    expert: usize,
+                    start: usize,
+                    end: usize,
+                }
+
                 let col_chunk = if l.n >= 64 { 64 } else { l.n };
                 let col_tiles = l.n.div_ceil(col_chunk);
-                let mut tasks: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
+                let mut runs: smallvec::SmallVec<[ExpertRun; 64]> = smallvec::SmallVec::new();
                 let mut start = 0;
                 while start < order.len() {
                     let expert = routes[order[start]];
@@ -961,17 +968,16 @@ impl Packed {
                     while end < order.len() && routes[order[end]] == expert {
                         end += 1;
                     }
-                    for tile in 0..col_tiles {
-                        let col_off = tile * col_chunk;
-                        let take = (l.n - col_off).min(col_chunk);
-                        tasks.push((expert, start, end, col_off, take));
-                    }
+                    runs.push(ExpertRun { expert, start, end });
                     start = end;
                 }
+                let total_tasks = runs.len() * col_tiles;
                 let out_ptr = SendMutPtr(output.as_mut_ptr());
                 let order_ref: &[usize] = &*order;
                 let run_task = |task_idx: usize| {
-                    let (expert, start, end, col_off, take) = tasks[task_idx];
+                    let ExpertRun { expert, start, end } = runs[task_idx / col_tiles];
+                    let col_off = (task_idx % col_tiles) * col_chunk;
+                    let take = (l.n - col_off).min(col_chunk);
                     let first_row = expert * l.n + col_off;
                     for &occ in &order_ref[start..end] {
                         let token = occ / l.selections;
@@ -1010,21 +1016,20 @@ impl Packed {
                 };
                 if let Some(spmd) = spmd {
                     let next = std::sync::atomic::AtomicUsize::new(0);
-                    let total = tasks.len();
-                    let workers = spmd.total_workers().min(total);
+                    let workers = spmd.total_workers().min(total_tasks);
                     spmd.dispatch_index_tasks(workers, &|_| {
                         loop {
                             let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if idx >= total {
+                            if idx >= total_tasks {
                                 break;
                             }
                             run_task(idx);
                         }
                     });
                 } else if explicit_rayon {
-                    (0..tasks.len()).into_par_iter().for_each(run_task);
+                    (0..total_tasks).into_par_iter().for_each(run_task);
                 } else {
-                    crate::task_runtime::for_each_range(tasks.len(), 1, |start, end| {
+                    crate::task_runtime::for_each_range(total_tasks, 1, |start, end| {
                         for idx in start..end {
                             run_task(idx);
                         }
