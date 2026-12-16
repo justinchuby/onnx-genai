@@ -22,23 +22,30 @@ type Handle = *mut ffi::NxrtDriftBuilder;
 pub(crate) struct Api {
     primitive: drift::Api,
     subgroup: bool,
+    tensor_ops: bool,
     needs_gles_log: bool,
 }
 
 impl Api {
     pub(crate) fn new(primitive: drift::Api, backend_name: &str) -> Result<Self> {
         let device = drift::Device::open_device(primitive.clone(), 0)?;
-        let subgroup =
-            device.info()?.capabilities & u64::from(ffi::NXRT_DRIFT_FFI_SUBGROUP_32) != 0;
+        let caps = device.info()?.capabilities;
+        let subgroup = caps & u64::from(ffi::NXRT_DRIFT_FFI_SUBGROUP_32) != 0;
+        let tensor_ops = caps & u64::from(ffi::NXRT_DRIFT_FFI_TENSOR_OPS) != 0;
         Ok(Self {
             primitive,
             subgroup,
+            tensor_ops,
             needs_gles_log: backend_name == "opengl_es",
         })
     }
 
     pub(crate) fn supports_subgroup(&self) -> bool {
         self.subgroup && self.table().shader.is_some()
+    }
+
+    pub(crate) fn supports_tensor_ops(&self) -> bool {
+        self.tensor_ops && self.table().shader.is_some()
     }
 
     pub(crate) fn supports_multi_output(&self) -> bool {
@@ -645,6 +652,10 @@ impl<'a> Builder<'a> {
 
     pub(crate) fn supports_subgroup(&self) -> bool {
         self.api.supports_subgroup()
+    }
+
+    pub(crate) fn supports_tensor_ops(&self) -> bool {
+        self.api.supports_tensor_ops()
     }
 
     pub(crate) fn named_word_shader<'name>(
@@ -2544,6 +2555,7 @@ MAIN_FUNCTION($0) {
             primitive: drift::Api::from_test_table(table),
             needs_gles_log: false,
             subgroup: false,
+            tensor_ops: false,
         }
     }
 

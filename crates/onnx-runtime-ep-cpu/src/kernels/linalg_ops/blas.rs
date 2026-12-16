@@ -355,40 +355,6 @@ fn gemm_tiled_generic<T: LinalgFloat>(a: &[T], b: &[T], c: &mut [T], m: usize, k
     }
 }
 
-#[cfg(all(not(miri), target_arch = "aarch64"))]
-#[inline]
-fn caller_has_standard_fp_mode() -> bool {
-    let fpcr: u64;
-    // SAFETY: `mrs fpcr` is an unprivileged EL0 register read on AArch64.
-    unsafe {
-        std::arch::asm!("mrs {}, fpcr", out(reg) fpcr, options(nomem, nostack, preserves_flags));
-    }
-    // RMode[23:22], FZ[24], DN[25], AHP[26], FZ16[19], AH[1], FIZ[0] must all be 0.
-    (fpcr & ((3 << 22) | (1 << 24) | (1 << 25) | (1 << 26) | (1 << 19) | (1 << 1) | 1)) == 0
-}
-
-#[cfg(all(not(miri), target_arch = "x86_64"))]
-#[inline]
-fn caller_has_standard_fp_mode() -> bool {
-    let mut mxcsr = 0u32;
-    // SAFETY: `stmxcsr` writes the 32-bit MXCSR to a valid stack slot (SSE2 is baseline on x86_64).
-    unsafe {
-        std::arch::asm!(
-            "stmxcsr [{}]",
-            in(reg) &mut mxcsr,
-            options(nostack, preserves_flags),
-        );
-    }
-    // DAZ[6], RC[14:13] (RNE == 0), and FTZ[15] must all be 0.
-    (mxcsr & ((1 << 6) | (3 << 13) | (1 << 15))) == 0
-}
-
-#[cfg(all(not(miri), target_arch = "x86"))]
-#[inline]
-fn caller_has_standard_fp_mode() -> bool {
-    false
-}
-
 /// Validate contiguous GEMM dimensions and dispatch row strips serially or
 /// across workers (`MC = 64` row blocks).
 #[cfg(all(
@@ -426,7 +392,7 @@ fn dispatch_gemm_row_strips<T: LinalgFloat>(
     if allow_parallel
         && work >= 131_072
         && m >= 2 * MC
-        && caller_has_standard_fp_mode()
+        && crate::task_runtime::caller_has_standard_fp_mode()
         && !crate::task_runtime::in_task()
     {
         if crate::kernels::decoded_projection::in_explicit_rayon_pool() {

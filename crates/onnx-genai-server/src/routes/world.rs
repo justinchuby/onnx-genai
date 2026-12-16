@@ -1561,6 +1561,41 @@ pub(crate) struct WorldCallParams<'a> {
     pub(crate) application_inputs: &'a BTreeMap<String, WorldApplicationTensor>,
 }
 
+/// Resolve the effective negative prompt when a caller (such as OpenAI
+/// `POST /v1/images/generations`) omits `negative_prompt`:
+/// 1. Explicit non-empty caller `negative_prompt` wins.
+/// 2. Otherwise honor any metadata-declared string `default` on the binding.
+/// 3. Otherwise, if `prompt` uses ChatML framing (`<|im_start|>user\n...<|im_end|>`),
+///    preserve the exact surrounding system/assistant envelope with an empty
+///    user turn so CFG negative conditioning stays in-distribution.
+fn resolve_effective_negative_prompt(
+    prompt: &str,
+    negative_prompt: &str,
+    metadata_default: Option<&str>,
+) -> String {
+    if !negative_prompt.is_empty() {
+        return negative_prompt.to_owned();
+    }
+    if let Some(default) = metadata_default
+        && !default.is_empty()
+    {
+        return default.to_owned();
+    }
+    const USER_OPEN: &str = "<|im_start|>user\n";
+    const TURN_CLOSE: &str = "<|im_end|>";
+    if let Some(u_start) = prompt.find(USER_OPEN) {
+        let body_start = u_start + USER_OPEN.len();
+        if let Some(rel_end) = prompt[body_start..].find(TURN_CLOSE) {
+            let body_end = body_start + rel_end;
+            let mut out = String::with_capacity(prompt.len() - rel_end);
+            out.push_str(&prompt[..body_start]);
+            out.push_str(&prompt[body_end..]);
+            return out;
+        }
+    }
+    String::new()
+}
+
 pub(crate) fn build_world_execution_request(
     handle: &ModelHandle,
     program: &WorldWorkflowProgram,
@@ -1594,27 +1629,29 @@ pub(crate) fn build_world_execution_request(
             .tokenizer
             .encode(params.prompt)
             .map_err(|e| ApiError::invalid_request(format!("failed to tokenize prompt: {e}")))?;
-        if let Some(neg_binding) = &program.negative_prompt_tokens
-            && (!params.negative_prompt.is_empty() || neg_binding.required)
-        {
-            let mut neg_tokens = handle
-                .tokenizer
-                .encode(params.negative_prompt)
-                .map_err(|e| {
+        if let Some(neg_binding) = &program.negative_prompt_tokens {
+            let effective_neg = resolve_effective_negative_prompt(
+                params.prompt,
+                params.negative_prompt,
+                WorldWorkflowProgram::default_str(Some(neg_binding)),
+            );
+            if !effective_neg.is_empty() || neg_binding.required {
+                let mut neg_tokens = handle.tokenizer.encode(&effective_neg).map_err(|e| {
                     ApiError::invalid_request(format!("failed to tokenize negative_prompt: {e}"))
                 })?;
-            let pad = ["<pad>", "[PAD]", "<|pad|>", "<|endoftext|>"]
-                .into_iter()
-                .find_map(|tok| handle.tokenizer.token_id(tok))
-                .unwrap_or(0);
-            let target = prompt_tokens.len().max(neg_tokens.len()).max(1);
-            prompt_tokens.resize(target, pad);
-            neg_tokens.resize(target, pad);
-            inputs.push((
-                neg_binding.name.clone(),
-                token_input(neg_binding, &neg_tokens)
-                    .map_err(|e| ApiError::invalid_request(format!("{e:#}")))?,
-            ));
+                let pad = ["<pad>", "[PAD]", "<|pad|>", "<|endoftext|>"]
+                    .into_iter()
+                    .find_map(|tok| handle.tokenizer.token_id(tok))
+                    .unwrap_or(0);
+                let target = prompt_tokens.len().max(neg_tokens.len()).max(1);
+                prompt_tokens.resize(target, pad);
+                neg_tokens.resize(target, pad);
+                inputs.push((
+                    neg_binding.name.clone(),
+                    token_input(neg_binding, &neg_tokens)
+                        .map_err(|e| ApiError::invalid_request(format!("{e:#}")))?,
+                ));
+            }
         }
         inputs.push((
             binding.name.clone(),
@@ -1884,4 +1921,35 @@ pub(crate) async fn execute_world_image_for_openai(
         .map_err(|e| ApiError::internal(format!("failed to decode generated image: {e:#}")))?;
     encode_rgb_image(seq.width, seq.height, &seq.frames[0], output_format)
         .map_err(|e| ApiError::internal(format!("failed to encode generated image: {e:#}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_effective_negative_prompt;
+
+    #[test]
+    fn resolve_effective_negative_prompt_precedence_and_chatml_synthesis() {
+        // Explicit caller negative prompt always wins.
+        assert_eq!(
+            resolve_effective_negative_prompt("hello", "blurry", Some("default neg")),
+            "blurry"
+        );
+        // Metadata default is used when caller omits negative_prompt.
+        assert_eq!(
+            resolve_effective_negative_prompt("hello", "", Some("default neg")),
+            "default neg"
+        );
+        // ChatML-framed prompt synthesizes matching empty-user envelope.
+        let chatml = "<|im_start|>system\nYou are helpful.<|im_end|>\n\
+                      <|im_start|>user\nA golden retriever puppy<|im_end|>\n\
+                      <|im_start|>assistant\n";
+        assert_eq!(
+            resolve_effective_negative_prompt(chatml, "", None),
+            "<|im_start|>system\nYou are helpful.<|im_end|>\n\
+             <|im_start|>user\n<|im_end|>\n\
+             <|im_start|>assistant\n"
+        );
+        // Plain prompt with no metadata default remains empty.
+        assert_eq!(resolve_effective_negative_prompt("plain", "", None), "");
+    }
 }

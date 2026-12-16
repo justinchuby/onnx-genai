@@ -449,26 +449,42 @@ impl Kernel for Elementwise {
                 }
             }
             Program::Swish(alpha) => {
-                use super::lowering_binary::ElementwiseOperation::Mul;
-                use region::builder::{Builder, UnaryPrimitive::Sigmoid};
+                // Single-pass 3D-grid fused Swish: avoids allocating an extra
+                // full-size intermediate tensor and avoids 1D Z-grid stalls on
+                // large 5D video VAE tensors (e.g. 94 MB `1x256x9x160x256`).
                 let wire = drift_shape(&shapes).ok_or_else(|| {
                     EpError::KernelFailed(format!(
                         "ML Drift Swish exceeds GPU limits for {expected:?}"
                     ))
                 })?;
-                let wire = [1, 1, 1, wire.iter().product()];
-                let mut builder = Builder::new(&self.backend.builder_api)?;
-                let input = builder.float_input(wire)?;
-                let scaled = if alpha == 1. {
-                    input
-                } else {
-                    let factor = builder.float_constant([1; 4], &[alpha])?;
-                    builder.elementwise(Mul, input, factor, wire)?
-                };
-                let gate = builder.unary(scaled, Sigmoid)?;
-                let value = builder.elementwise(Mul, input, gate, wire)?;
+                let channels: i32 = wire.iter().product();
+                let slices = (channels + 3) / 4;
+                let neg_alpha = (-alpha).to_bits();
+                let shader = format!(
+                    r#"
+MAIN_FUNCTION($0) {{
+  int slice = ucl::GetGlobalId<0>();
+  if (slice >= args.output.Slices()) return;
+  float4 v = args.input.Read(0, 0, slice);
+  float k = ucl::Reinterpret<uint, float>({neg_alpha}u);
+  float4 y_out = v / (ucl::Init<float4>(1.0f) + exp(v * k));
+  args.output.Write(y_out, 0, 0, slice);
+}}
+"#
+                );
+                let mut builder = region::builder::Builder::new(&self.backend.builder_api)?;
+                let x = builder.float_input([1, 1, 1, channels])?;
+                let wg_x = if slices >= 64 { 64 } else { 32 };
+                let out = builder.named_shader_workgroup(
+                    [(c"input", x)],
+                    [1, 1, 1, channels],
+                    [slices, 1, 1],
+                    [wg_x, 1, 1],
+                    &shader,
+                )?;
+                let handle = builder.finish(&[out])?;
                 DriftKernel {
-                    handle: builder.finish(&[value])?,
+                    handle,
                     input_shapes: shapes,
                     output_shapes: vec![Some(expected)],
                 }
