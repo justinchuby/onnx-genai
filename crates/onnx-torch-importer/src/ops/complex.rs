@@ -182,6 +182,22 @@ pub(crate) fn lift_real(
     Ok(pack_parts(builder, r_c, zeros))
 }
 
+/// Inspect exported FX output `TensorMeta` (slot 0) for a complex storage component dtype
+/// (`ComplexDouble -> Float64`, `ComplexFloat -> Float32`, `ComplexHalf -> Float16`), used when
+/// an op has complex scalar literals and no floating tensor operand fixes the width.
+pub(crate) fn inferred_output_component_dtype(ctx: &LoweringCtx<'_, '_>) -> Option<DataType> {
+    let out_name = match ctx.node.outputs.first()? {
+        Argument::AsTensor(t) => &t.name,
+        Argument::AsOptionalTensor(crate::schema::OptionalTensorArgument::AsTensor(t)) => &t.name,
+        _ => return None,
+    };
+    let meta = ctx.fx_tensor_values.get(out_name)?;
+    if !meta.dtype.is_complex() {
+        return None;
+    }
+    meta.dtype.to_onnx_storage_dtype("complex output").ok()
+}
+
 /// Determine the common floating-point component dtype (`Float16`, `Float32`, or `Float64`) for a
 /// complex operation combining `operands`, applying PyTorch's rank-aware promotion rule:
 /// dimensioned float/complex tensors determine width ahead of 0-D float/complex tensors
@@ -255,7 +271,7 @@ pub(crate) fn common_component_dtype(
     if let Some(dt) = promote_float_slice(&zero_all) {
         return dt;
     }
-    DataType::Float32
+    inferred_output_component_dtype(ctx).unwrap_or(DataType::Float32)
 }
 
 /// Convert any [`ScalarOrTensor`] operand into a packed complex `[..., 2]` tensor of `comp_dt`.
@@ -1139,11 +1155,60 @@ fn lower_add_sub(ctx: &mut LoweringCtx<'_, '_>, is_sub: bool) -> Result<Vec<Valu
     let comp_dt = common_component_dtype(ctx, &[&a, &b]);
     let ac = ensure_complex(ctx, &a, comp_dt)?;
     let mut bc = ensure_complex(ctx, &b, comp_dt)?;
-    if let Some(alpha) = ctx.opt_float_arg("alpha", 2)?
-        && (alpha - 1.0).abs() > 0.0
+    if let Some(alpha_arg) = ctx.find_arg("alpha", 2)
+        && !matches!(alpha_arg, Argument::AsNone(_))
     {
-        let alpha_v = ctx.builder.const_scalar(alpha, comp_dt)?;
-        bc = ctx.builder.mul(bc, alpha_v);
+        let alpha_sot = ctx.arg_to_scalar_or_tensor(alpha_arg, "alpha")?;
+        match alpha_sot {
+            ScalarOrTensor::Float(alpha) if (alpha - 1.0).abs() > 0.0 => {
+                let alpha_v = ctx.builder.const_scalar(alpha, comp_dt)?;
+                bc = ctx.builder.mul(bc, alpha_v);
+                ctx.builder.mark_complex(bc);
+            }
+            ScalarOrTensor::Int(i) if i != 1 => {
+                let alpha_v = ctx.builder.const_scalar(i as f64, comp_dt)?;
+                bc = ctx.builder.mul(bc, alpha_v);
+                ctx.builder.mark_complex(bc);
+            }
+            ScalarOrTensor::Bool(false) => {
+                let alpha_v = ctx.builder.const_scalar(0.0, comp_dt)?;
+                bc = ctx.builder.mul(bc, alpha_v);
+                ctx.builder.mark_complex(bc);
+            }
+            ScalarOrTensor::Complex(ar, ai) => {
+                // Full complex multiplication: (br + i*bi) * (ar + i*ai)
+                let (br, bi) = split_parts(ctx.builder, bc);
+                let ar_v = ctx.builder.const_scalar(ar, comp_dt)?;
+                let ai_v = ctx.builder.const_scalar(ai, comp_dt)?;
+                let br_ar = ctx.builder.mul(br, ar_v);
+                let bi_ai = ctx.builder.mul(bi, ai_v);
+                let re = ctx.builder.sub(br_ar, bi_ai);
+                let br_ai = ctx.builder.mul(br, ai_v);
+                let bi_ar = ctx.builder.mul(bi, ar_v);
+                let im = ctx.builder.add(br_ai, bi_ar);
+                bc = pack_parts(ctx.builder, re, im);
+            }
+            ScalarOrTensor::Tensor(t) => {
+                if ctx.builder.is_complex(t) {
+                    let tc = ctx.builder.cast(t, comp_dt);
+                    let (ar, ai) = split_parts(ctx.builder, tc);
+                    let (br, bi) = split_parts(ctx.builder, bc);
+                    let br_ar = ctx.builder.mul(br, ar);
+                    let bi_ai = ctx.builder.mul(bi, ai);
+                    let re = ctx.builder.sub(br_ar, bi_ai);
+                    let br_ai = ctx.builder.mul(br, ai);
+                    let bi_ar = ctx.builder.mul(bi, ar);
+                    let im = ctx.builder.add(br_ai, bi_ar);
+                    bc = pack_parts(ctx.builder, re, im);
+                } else {
+                    let tc = ctx.builder.cast(t, comp_dt);
+                    let tc_u = ctx.builder.unsqueeze(tc, &[-1]);
+                    bc = ctx.builder.mul(bc, tc_u);
+                    ctx.builder.mark_complex(bc);
+                }
+            }
+            _ => {}
+        }
     }
     let out = if is_sub {
         ctx.builder.sub(ac, bc)

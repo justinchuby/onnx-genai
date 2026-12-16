@@ -194,7 +194,9 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<ValueId> {
                     ctx.builder.constant_of_shape(shape, f, dt)
                 }
                 ScalarOrTensor::Complex(re, im) => {
-                    let dt = explicit_dtype.unwrap_or(DataType::Float32);
+                    let dt = explicit_dtype
+                        .or_else(|| crate::ops::complex::inferred_output_component_dtype(ctx))
+                        .unwrap_or(DataType::Float32);
                     let r = ctx.builder.constant_of_shape(shape, re, dt)?;
                     let i = ctx.builder.constant_of_shape(shape, im, dt)?;
                     Ok(crate::ops::complex::pack_parts(ctx.builder, r, i))

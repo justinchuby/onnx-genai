@@ -25,7 +25,8 @@ pub fn supports(target: &str) -> bool {
             | "aten.cholesky_inverse.default"
             | "aten.cholesky_solve.default"
             | "aten.linalg_solve_triangular.default"
-            | "aten.linalg_lu_factor_ex.default"
+            | "aten.linalg_lu_factor.default"
+        | "aten.linalg_lu_factor_ex.default"
             | "aten.linalg_lu.default"
             | "aten.linalg_lu_solve.default"
             | "aten.linalg_solve.default"
@@ -41,12 +42,15 @@ pub fn supports(target: &str) -> bool {
             | "aten.linalg_slogdet.default"
             | "aten._linalg_slogdet.default"
             | "aten.linalg_pinv.default"
+            | "aten.linalg_pinv.rcond_tensor"
             | "aten.linalg_pinv.atol_rtol_tensor"
             | "aten.linalg_pinv.atol_rtol_float"
             | "aten.linalg_matrix_rank.default"
+            | "aten.linalg_matrix_rank.tol_tensor"
             | "aten.linalg_matrix_rank.atol_rtol_tensor"
             | "aten.linalg_matrix_rank.atol_rtol_float"
             | "aten.linalg_cond.default"
+            | "aten.linalg_cond.p_str"
             | "aten.linalg_lstsq.default"
     )
 }
@@ -70,25 +74,35 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
         "aten.cholesky_inverse.default" => lower_cholesky_inverse(ctx),
         "aten.cholesky_solve.default" => lower_cholesky_solve(ctx),
         "aten.linalg_solve_triangular.default" => lower_solve_triangular(ctx),
-        "aten.linalg_lu_factor_ex.default" => lower_lu_factor_ex(ctx),
+        "aten.linalg_lu_factor.default" | "aten.linalg_lu_factor_ex.default" => {
+            lower_lu_factor_ex(ctx, target == "aten.linalg_lu_factor_ex.default")
+        }
         "aten.linalg_lu.default" => lower_lu(ctx),
         "aten.linalg_lu_solve.default" => lower_lu_solve(ctx),
         "aten.linalg_solve.default" | "aten.linalg_solve_ex.default" => {
             lower_solve(ctx, target == "aten.linalg_solve_ex.default")
         }
         "aten.linalg_qr.default" => lower_qr(ctx),
-        "aten.linalg_svd.default" | "aten._linalg_svd.default" => lower_svd(ctx),
+        "aten.linalg_svd.default" | "aten._linalg_svd.default" => {
+            lower_svd(ctx, target == "aten._linalg_svd.default")
+        }
         "aten.linalg_svdvals.default" => lower_svdvals(ctx),
-        "aten.linalg_eigh.default" | "aten._linalg_eigh.default" => lower_eigh(ctx, false),
-        "aten.linalg_eigvalsh.default" => lower_eigh(ctx, true),
-        "aten.linalg_slogdet.default" | "aten._linalg_slogdet.default" => lower_slogdet(ctx),
+        "aten.linalg_eigh.default" | "aten._linalg_eigh.default" => {
+            lower_eigh(ctx, false, target == "aten._linalg_eigh.default")
+        }
+        "aten.linalg_eigvalsh.default" => lower_eigh(ctx, true, false),
+        "aten.linalg_slogdet.default" | "aten._linalg_slogdet.default" => {
+            lower_slogdet(ctx, target == "aten._linalg_slogdet.default")
+        }
         "aten.linalg_pinv.default"
+        | "aten.linalg_pinv.rcond_tensor"
         | "aten.linalg_pinv.atol_rtol_tensor"
         | "aten.linalg_pinv.atol_rtol_float" => lower_pinv(ctx, target),
         "aten.linalg_matrix_rank.default"
+        | "aten.linalg_matrix_rank.tol_tensor"
         | "aten.linalg_matrix_rank.atol_rtol_tensor"
         | "aten.linalg_matrix_rank.atol_rtol_float" => lower_matrix_rank(ctx, target),
-        "aten.linalg_cond.default" => lower_cond(ctx),
+        "aten.linalg_cond.default" | "aten.linalg_cond.p_str" => lower_cond(ctx),
         "aten.linalg_lstsq.default" => lower_lstsq(ctx),
         _ => unreachable!(),
     }
@@ -96,23 +110,33 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
 
 /// Emit a `pkg.torch.aten` opset-1 operator with optional output slots and attach its portable
 /// standard-ONNX opset-29 model-local `FunctionProto` fallback if available.
+///
+/// Rejects graphs that already import `pkg.torch.aten` at a conflicting opset version (!= 1).
 pub(crate) fn emit_aten_linalg(
-    builder: &mut IrBuilder<'_>,
+    ctx: &mut LoweringCtx<'_, '_>,
     op_type: &str,
     inputs: Vec<Option<ValueId>>,
     output_dtypes: &[Option<DataType>],
     attrs: Vec<(&str, Attribute)>,
-) -> Vec<Option<ValueId>> {
-    builder
+) -> Result<Vec<Option<ValueId>>> {
+    if let Some(&existing) = ctx.builder.graph.opset_imports().get(TORCH_ATEN_DOMAIN)
+        && existing != ATEN_LINALG_OPSET
+    {
+        return Err(ctx.err(format!(
+            "{TORCH_ATEN_DOMAIN}::{op_type} requires opset {ATEN_LINALG_OPSET}, \
+             conflicting with existing graph import {TORCH_ATEN_DOMAIN} version {existing}"
+        )));
+    }
+    ctx.builder
         .graph
         .ensure_opset_import(TORCH_ATEN_DOMAIN, ATEN_LINALG_OPSET);
-    crate::ops::linalg_functions::ensure_attached(builder.graph, op_type);
+    crate::ops::linalg_functions::ensure_attached(ctx.builder.graph, op_type);
 
     let mut out_ids = Vec::with_capacity(output_dtypes.len());
     for (idx, dt_opt) in output_dtypes.iter().enumerate() {
         if let Some(dt) = dt_opt {
             let prefix = format!("{op_type}_{idx}");
-            out_ids.push(Some(builder.create_unknown_shape_value(&prefix, *dt)));
+            out_ids.push(Some(ctx.builder.create_unknown_shape_value(&prefix, *dt)));
         } else {
             out_ids.push(None);
         }
@@ -124,12 +148,33 @@ pub(crate) fn emit_aten_linalg(
         out_ids.clone(),
     );
     node.set_domain(TORCH_ATEN_DOMAIN);
-    node.name = builder.fresh_name(op_type);
+    node.name = ctx.builder.fresh_name(op_type);
     for (k, v) in attrs {
         node.attributes.insert(k.to_string(), v);
     }
-    builder.graph.insert_node(node);
-    out_ids
+    ctx.builder.graph.insert_node(node);
+    Ok(out_ids)
+}
+
+/// Emit an all-zero `Int32` status (`info`) tensor matching the leading batch shape of `a[..., M, N]`.
+fn emit_zero_info_for_batch(ctx: &mut LoweringCtx<'_, '_>, a: ValueId) -> Result<ValueId> {
+    let rank = ctx
+        .builder
+        .rank(a)
+        .ok_or_else(|| ctx.err("linalg op requires known input rank >= 2"))?;
+    if rank == 2 {
+        ctx.builder.const_int_scalar(0, DataType::Int32)
+    } else {
+        let batch_sh = ctx.builder.shape(a, Some(0), Some((rank - 2) as i64));
+        ctx.builder
+            .constant_of_shape_int(batch_sh, 0, DataType::Int32)
+    }
+}
+
+/// Emit a rank-1 empty tensor `shape=[0]` of `dt` (PyTorch's canonical disabled-factor shape).
+fn emit_empty_1d(ctx: &mut LoweringCtx<'_, '_>, dt: DataType) -> Result<ValueId> {
+    let z0 = ctx.builder.const_i64_vec(&[0]);
+    ctx.builder.constant_of_shape(z0, 0.0, dt)
 }
 
 /// Emit a 2-D identity matrix `I_{N x N}` of `dt` matching the trailing square order `N` of `a`.
@@ -188,8 +233,17 @@ fn copy_shape_from(builder: &mut IrBuilder<'_>, dst: ValueId, src: ValueId) {
     }
 }
 
-/// Ensure floating dtype supported by `pkg.torch.aten` (`Float16`, `BFloat16`, `Float32`, `Float64`).
+/// Ensure real floating dtype supported by `pkg.torch.aten` (`Float16`, `BFloat16`, `Float32`,
+/// `Float64`), explicitly rejecting packed complex `[..., 2]` tensors so the trailing complex lane
+/// is never misinterpreted as a real matrix dimension.
 fn ensure_linalg_float(ctx: &mut LoweringCtx<'_, '_>, x: ValueId) -> Result<(ValueId, DataType)> {
+    if ctx.builder.is_complex(x) {
+        return Err(ctx.err(format!(
+            "complex matrix inputs are not supported for real-only {TORCH_ATEN_DOMAIN} linalg \
+             operator '{}'; decompose complex linear algebra in real/imag blocks before exporting",
+            ctx.canonical_target
+        )));
+    }
     let dt = ctx.builder.dtype(x);
     if onnx_runtime_ir::linalg_ops::is_supported_float(dt) {
         Ok((x, dt))
@@ -229,7 +283,7 @@ pub(crate) fn lower_svd_matrix_norm(
     };
 
     let outs = emit_aten_linalg(
-        ctx.builder,
+        ctx,
         "linalg_svd",
         vec![Some(xp)],
         &[Some(dt)],
@@ -237,7 +291,7 @@ pub(crate) fn lower_svd_matrix_norm(
             ("full_matrices", Attribute::Int(0)),
             ("compute_uv", Attribute::Int(0)),
         ],
-    );
+    )?;
     let s = outs[0].unwrap();
     let ax_last = ctx.builder.const_i64_vec(&[-1]);
     let reduce_op = match kind {
@@ -268,13 +322,7 @@ pub(crate) enum SvdMatrixNormKind {
 fn lower_inv(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let a_raw = ctx.tensor_arg("self", 0)?;
     let (a, dt) = ensure_linalg_float(ctx, a_raw)?;
-    let outs = emit_aten_linalg(
-        ctx.builder,
-        "linalg_inv",
-        vec![Some(a)],
-        &[Some(dt)],
-        vec![],
-    );
+    let outs = emit_aten_linalg(ctx, "linalg_inv", vec![Some(a)], &[Some(dt)], vec![])?;
     Ok(vec![outs[0].unwrap()])
 }
 
@@ -284,38 +332,37 @@ fn lower_inv_ex(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let check_errors = ctx.bool_arg("check_errors", 1, Some(false))?;
     let info_live = ctx.output_slot_is_live(1);
 
-    // Fast path: when `info` output is unused and `check_errors=true`, emit single `linalg_inv`.
-    if !info_live && check_errors {
-        let outs = emit_aten_linalg(
-            ctx.builder,
-            "linalg_inv",
-            vec![Some(a)],
-            &[Some(dt)],
-            vec![],
-        );
+    // When `check_errors=true`, always execute the checked `linalg_inv` path so singular matrices
+    // error at runtime; if `info` is also live, a succeeding checked call always has `info == 0`.
+    if check_errors {
+        let outs = emit_aten_linalg(ctx, "linalg_inv", vec![Some(a)], &[Some(dt)], vec![])?;
+        if info_live {
+            let zero_info = emit_zero_info_for_batch(ctx, a)?;
+            return Ok(vec![outs[0].unwrap(), zero_info]);
+        }
         return Ok(vec![outs[0].unwrap()]);
     }
 
-    // Bind `info` through `linalg_lu_factor_ex` + `linalg_lu_solve(LU, piv, I)` so singular
-    // matrices return nonzero `info` without failing when `check_errors=false`.
+    // `check_errors=false`: bind `info` through `linalg_lu_factor_ex` + `linalg_lu_solve(LU, piv, I)`
+    // so singular matrices return nonzero `info` without raising.
     let lu_outs = emit_aten_linalg(
-        ctx.builder,
+        ctx,
         "linalg_lu_factor_ex",
         vec![Some(a)],
         &[Some(dt), Some(DataType::Int32), Some(DataType::Int32)],
         vec![("pivot", Attribute::Int(1))],
-    );
+    )?;
     let lu = lu_outs[0].unwrap();
     let piv = lu_outs[1].unwrap();
     let info = lu_outs[2].unwrap();
     let eye = emit_eye_for_square(ctx, a, dt)?;
     let inv_outs = emit_aten_linalg(
-        ctx.builder,
+        ctx,
         "linalg_lu_solve",
         vec![Some(lu), Some(piv), Some(eye)],
         &[Some(dt)],
         vec![("left", Attribute::Int(1)), ("adjoint", Attribute::Int(0))],
-    );
+    )?;
     Ok(vec![inv_outs[0].unwrap(), info])
 }
 
@@ -328,24 +375,34 @@ fn lower_cholesky(ctx: &mut LoweringCtx<'_, '_>, is_ex: bool) -> Result<Vec<Valu
     } else {
         true
     };
-    let bind_info = is_ex && (ctx.output_slot_is_live(1) || !check_errors);
-    let out_types: Vec<Option<DataType>> = if bind_info {
-        vec![Some(dt), Some(DataType::Int32)]
-    } else {
-        vec![Some(dt)]
-    };
+    let info_live = is_ex && ctx.output_slot_is_live(1);
+
+    // Always emit full 2-slot arity `[Some(L), info_slot]` matching `FunctionProto` declaration.
+    // When `check_errors=true`, keep slot 1 absent (`None` -> `""`) so CPU EP checks SPD and fails
+    // on non-SPD inputs; materialize all-zero `info` if slot 1 is live.
+    if check_errors {
+        let outs = emit_aten_linalg(
+            ctx,
+            "linalg_cholesky_ex",
+            vec![Some(a)],
+            &[Some(dt), None],
+            vec![("upper", Attribute::Int(i64::from(upper)))],
+        )?;
+        if info_live {
+            let zero_info = emit_zero_info_for_batch(ctx, a)?;
+            return Ok(vec![outs[0].unwrap(), zero_info]);
+        }
+        return Ok(vec![outs[0].unwrap()]);
+    }
+
     let outs = emit_aten_linalg(
-        ctx.builder,
+        ctx,
         "linalg_cholesky_ex",
         vec![Some(a)],
-        &out_types,
+        &[Some(dt), Some(DataType::Int32)],
         vec![("upper", Attribute::Int(i64::from(upper)))],
-    );
-    if bind_info {
-        Ok(vec![outs[0].unwrap(), outs[1].unwrap()])
-    } else {
-        Ok(vec![outs[0].unwrap()])
-    }
+    )?;
+    Ok(vec![outs[0].unwrap(), outs[1].unwrap()])
 }
 
 fn lower_cholesky_inverse(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
@@ -354,7 +411,7 @@ fn lower_cholesky_inverse(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>>
     let upper = ctx.bool_arg("upper", 1, Some(false))?;
     let eye = emit_eye_for_square(ctx, factor, dt)?;
     let inv_f = emit_aten_linalg(
-        ctx.builder,
+        ctx,
         "linalg_solve_triangular",
         vec![Some(factor), Some(eye)],
         &[Some(dt)],
@@ -363,8 +420,8 @@ fn lower_cholesky_inverse(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>>
             ("left", Attribute::Int(1)),
             ("unitriangular", Attribute::Int(0)),
         ],
-    )[0]
-    .unwrap();
+    )?[0]
+        .unwrap();
     copy_shape_from(ctx.builder, inv_f, factor);
     let inv_f_t = transpose_last2(ctx, inv_f)?;
     let out = if upper {
@@ -382,7 +439,8 @@ fn lower_cholesky_solve(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let u_arg = ctx.scalar_or_tensor_arg("input2", 1)?;
     let (b_p, u_p, _) = ctx.promote_pair_values(&b_arg, &u_arg, PromotionKind::IntToFloat)?;
     let (b, dt) = ensure_linalg_float(ctx, b_p)?;
-    let u = ctx.builder.cast(u_p, dt);
+    let (u_f, _) = ensure_linalg_float(ctx, u_p)?;
+    let u = ctx.builder.cast(u_f, dt);
     let upper = ctx.bool_arg("upper", 2, Some(false))?;
     let u_t = transpose_last2(ctx, u)?;
 
@@ -394,7 +452,7 @@ fn lower_cholesky_solve(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
         (u, false, u_t, true)
     };
     let y = emit_aten_linalg(
-        ctx.builder,
+        ctx,
         "linalg_solve_triangular",
         vec![Some(first_mat), Some(b)],
         &[Some(dt)],
@@ -403,10 +461,10 @@ fn lower_cholesky_solve(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
             ("left", Attribute::Int(1)),
             ("unitriangular", Attribute::Int(0)),
         ],
-    )[0]
-    .unwrap();
+    )?[0]
+        .unwrap();
     let x = emit_aten_linalg(
-        ctx.builder,
+        ctx,
         "linalg_solve_triangular",
         vec![Some(second_mat), Some(y)],
         &[Some(dt)],
@@ -415,8 +473,8 @@ fn lower_cholesky_solve(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
             ("left", Attribute::Int(1)),
             ("unitriangular", Attribute::Int(0)),
         ],
-    )[0]
-    .unwrap();
+    )?[0]
+        .unwrap();
     Ok(vec![x])
 }
 
@@ -425,12 +483,13 @@ fn lower_solve_triangular(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>>
     let b_arg = ctx.scalar_or_tensor_arg("B", 1)?;
     let (a_p, b_p, _) = ctx.promote_pair_values(&a_arg, &b_arg, PromotionKind::IntToFloat)?;
     let (a, dt) = ensure_linalg_float(ctx, a_p)?;
-    let b = ctx.builder.cast(b_p, dt);
+    let (b_f, _) = ensure_linalg_float(ctx, b_p)?;
+    let b = ctx.builder.cast(b_f, dt);
     let upper = ctx.bool_arg("upper", 2, Some(false))?;
     let left = ctx.bool_arg("left", 3, Some(true))?;
     let unitriangular = ctx.bool_arg("unitriangular", 4, Some(false))?;
     let outs = emit_aten_linalg(
-        ctx.builder,
+        ctx,
         "linalg_solve_triangular",
         vec![Some(a), Some(b)],
         &[Some(dt)],
@@ -439,33 +498,47 @@ fn lower_solve_triangular(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>>
             ("left", Attribute::Int(i64::from(left))),
             ("unitriangular", Attribute::Int(i64::from(unitriangular))),
         ],
-    );
+    )?;
     Ok(vec![outs[0].unwrap()])
 }
 
-fn lower_lu_factor_ex(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
+fn lower_lu_factor_ex(ctx: &mut LoweringCtx<'_, '_>, is_ex: bool) -> Result<Vec<ValueId>> {
     let a_raw = ctx.tensor_arg("self", 0)?;
     let (a, dt) = ensure_linalg_float(ctx, a_raw)?;
     let pivot = ctx.bool_arg("pivot", 1, Some(true))?;
-    let check_errors = ctx.bool_arg("check_errors", 2, Some(false))?;
-    let bind_info = ctx.output_slot_is_live(2) || !check_errors;
-    let out_types = if bind_info {
-        vec![Some(dt), Some(DataType::Int32), Some(DataType::Int32)]
+    let check_errors = if is_ex {
+        ctx.bool_arg("check_errors", 2, Some(false))?
     } else {
-        vec![Some(dt), Some(DataType::Int32)]
+        true
     };
+    let info_live = is_ex && ctx.output_slot_is_live(2);
+
+    // Full 3-slot arity matching `FunctionProto` declaration. When `check_errors=true`, keep
+    // slot 2 absent (`None`) so singular matrices error at runtime, and synthesize zero `info`
+    // if slot 2 is live.
+    if check_errors {
+        let outs = emit_aten_linalg(
+            ctx,
+            "linalg_lu_factor_ex",
+            vec![Some(a)],
+            &[Some(dt), Some(DataType::Int32), None],
+            vec![("pivot", Attribute::Int(i64::from(pivot)))],
+        )?;
+        if info_live {
+            let zero_info = emit_zero_info_for_batch(ctx, a)?;
+            return Ok(vec![outs[0].unwrap(), outs[1].unwrap(), zero_info]);
+        }
+        return Ok(vec![outs[0].unwrap(), outs[1].unwrap()]);
+    }
+
     let outs = emit_aten_linalg(
-        ctx.builder,
+        ctx,
         "linalg_lu_factor_ex",
         vec![Some(a)],
-        &out_types,
+        &[Some(dt), Some(DataType::Int32), Some(DataType::Int32)],
         vec![("pivot", Attribute::Int(i64::from(pivot)))],
-    );
-    if bind_info {
-        Ok(vec![outs[0].unwrap(), outs[1].unwrap(), outs[2].unwrap()])
-    } else {
-        Ok(vec![outs[0].unwrap(), outs[1].unwrap()])
-    }
+    )?;
+    Ok(vec![outs[0].unwrap(), outs[1].unwrap(), outs[2].unwrap()])
 }
 
 /// Lower `aten.linalg_lu(A, pivot=True) -> (P, L, U)` from `pkg.torch.aten::linalg_lu_factor_ex`.
@@ -479,12 +552,12 @@ fn lower_lu(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
         .ok_or_else(|| ctx.err("aten.linalg_lu requires known input rank >= 2"))?;
 
     let lu_outs = emit_aten_linalg(
-        ctx.builder,
+        ctx,
         "linalg_lu_factor_ex",
         vec![Some(a)],
         &[Some(dt), Some(DataType::Int32), Some(DataType::Int32)],
         vec![("pivot", Attribute::Int(i64::from(pivot)))],
-    );
+    )?;
     let lu = lu_outs[0].unwrap();
     let pivots = lu_outs[1].unwrap();
 
@@ -666,12 +739,13 @@ fn lower_lu_solve(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let piv_raw = ctx.tensor_arg("pivots", 1)?;
     let b_raw = ctx.tensor_arg("B", 2)?;
     let (lu, dt) = ensure_linalg_float(ctx, lu_raw)?;
+    let (b_f, _) = ensure_linalg_float(ctx, b_raw)?;
     let piv = ctx.builder.cast(piv_raw, DataType::Int32);
-    let b = ctx.builder.cast(b_raw, dt);
+    let b = ctx.builder.cast(b_f, dt);
     let left = ctx.bool_arg("left", 3, Some(true))?;
     let adjoint = ctx.bool_arg("adjoint", 4, Some(false))?;
     let outs = emit_aten_linalg(
-        ctx.builder,
+        ctx,
         "linalg_lu_solve",
         vec![Some(lu), Some(piv), Some(b)],
         &[Some(dt)],
@@ -679,8 +753,27 @@ fn lower_lu_solve(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
             ("left", Attribute::Int(i64::from(left))),
             ("adjoint", Attribute::Int(i64::from(adjoint))),
         ],
-    );
+    )?;
     Ok(vec![outs[0].unwrap()])
+}
+
+/// PyTorch's exact vector-RHS predicate for `linalg.solve`: `B.ndim == 1 || B.shape == A.shape[:-1]`.
+fn is_solve_vector_rhs(ctx: &LoweringCtx<'_, '_>, a: ValueId, b: ValueId) -> Result<bool> {
+    let a_sh = ctx
+        .builder
+        .known_shape(a)
+        .ok_or_else(|| ctx.err("aten.linalg_solve requires known input shapes"))?;
+    let b_sh = ctx
+        .builder
+        .known_shape(b)
+        .ok_or_else(|| ctx.err("aten.linalg_solve requires known input shapes"))?;
+    if b_sh.len() == 1 {
+        return Ok(true);
+    }
+    if b_sh.len() + 1 == a_sh.len() {
+        return Ok(b_sh == &a_sh[..a_sh.len() - 1]);
+    }
+    Ok(false)
 }
 
 fn lower_solve(ctx: &mut LoweringCtx<'_, '_>, is_ex: bool) -> Result<Vec<ValueId>> {
@@ -688,7 +781,8 @@ fn lower_solve(ctx: &mut LoweringCtx<'_, '_>, is_ex: bool) -> Result<Vec<ValueId
     let b_arg = ctx.scalar_or_tensor_arg("B", 1)?;
     let (a_p, b_p, _) = ctx.promote_pair_values(&a_arg, &b_arg, PromotionKind::IntToFloat)?;
     let (a, dt) = ensure_linalg_float(ctx, a_p)?;
-    let b = ctx.builder.cast(b_p, dt);
+    let (b_f, _) = ensure_linalg_float(ctx, b_p)?;
+    let b = ctx.builder.cast(b_f, dt);
     let left = ctx.bool_arg("left", 2, Some(true))?;
     let check_errors = if is_ex {
         ctx.bool_arg("check_errors", 3, Some(false))?
@@ -696,41 +790,36 @@ fn lower_solve(ctx: &mut LoweringCtx<'_, '_>, is_ex: bool) -> Result<Vec<ValueId
         true
     };
 
-    // PyTorch `linalg.solve` accepts a vector RHS `B[..., N]` (rank = A.rank - 1, or rank 1 for 2D A).
-    // `pkg.torch.aten::linalg_lu_solve` expects matrix `B` with rank >= 2, so unsqueeze & squeeze.
-    let a_rank = ctx
-        .builder
-        .rank(a)
-        .ok_or_else(|| ctx.err("aten.linalg_solve requires known input ranks"))?;
-    let b_rank = ctx
-        .builder
-        .rank(b)
-        .ok_or_else(|| ctx.err("aten.linalg_solve requires known input ranks"))?;
-    let b_is_vec = b_rank == 1 || (b_rank + 1 == a_rank && left);
+    let b_is_vec = is_solve_vector_rhs(ctx, a, b)?;
+    if b_is_vec && !left {
+        return Err(ctx.err(
+            "aten.linalg_solve does not support `left=False` with a vector RHS `B` \
+             (`B.ndim == 1` or `B.shape == A.shape[:-1]`); pass `left=True` or reshape `B` to `[..., 1, N]`",
+        ));
+    }
     let b_mat = if b_is_vec {
-        let axis = if left { -1 } else { -2 };
-        ctx.builder.unsqueeze(b, &[axis])
+        ctx.builder.unsqueeze(b, &[-1])
     } else {
         b
     };
 
-    let bind_info = is_ex && (ctx.output_slot_is_live(1) || !check_errors);
-    let lu_types = if bind_info {
-        vec![Some(dt), Some(DataType::Int32), Some(DataType::Int32)]
+    let info_live = is_ex && ctx.output_slot_is_live(1);
+    let lu_types = if check_errors {
+        vec![Some(dt), Some(DataType::Int32), None]
     } else {
-        vec![Some(dt), Some(DataType::Int32)]
+        vec![Some(dt), Some(DataType::Int32), Some(DataType::Int32)]
     };
     let lu_outs = emit_aten_linalg(
-        ctx.builder,
+        ctx,
         "linalg_lu_factor_ex",
         vec![Some(a)],
         &lu_types,
         vec![("pivot", Attribute::Int(1))],
-    );
+    )?;
     let lu = lu_outs[0].unwrap();
     let piv = lu_outs[1].unwrap();
     let mut x = emit_aten_linalg(
-        ctx.builder,
+        ctx,
         "linalg_lu_solve",
         vec![Some(lu), Some(piv), Some(b_mat)],
         &[Some(dt)],
@@ -738,17 +827,23 @@ fn lower_solve(ctx: &mut LoweringCtx<'_, '_>, is_ex: bool) -> Result<Vec<ValueId
             ("left", Attribute::Int(i64::from(left))),
             ("adjoint", Attribute::Int(0)),
         ],
-    )[0]
-    .unwrap();
+    )?[0]
+        .unwrap();
     if b_is_vec {
-        let ax = ctx.builder.const_i64_vec(&[if left { -1 } else { -2 }]);
+        let ax = ctx.builder.const_i64_vec(&[-1]);
         x = ctx.builder.squeeze(x, Some(ax));
     }
-    if bind_info {
-        Ok(vec![x, lu_outs[2].unwrap()])
-    } else {
-        Ok(vec![x])
+    if is_ex {
+        if check_errors {
+            if info_live {
+                let zero_info = emit_zero_info_for_batch(ctx, a)?;
+                return Ok(vec![x, zero_info]);
+            }
+            return Ok(vec![x]);
+        }
+        return Ok(vec![x, lu_outs[2].unwrap()]);
     }
+    Ok(vec![x])
 }
 
 fn lower_qr(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
@@ -757,49 +852,48 @@ fn lower_qr(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let mode = ctx.opt_str_arg("mode", 1)?.unwrap_or("reduced");
     let q_live = ctx.output_slot_is_live(0);
     let r_live = ctx.output_slot_is_live(1);
-    let out_types = if mode == "r" && !q_live {
+    // In `mode="r"`, PyTorch returns a rank-1 empty `[0]` tensor for Q (never `[..., 0, 0]`).
+    let out_types = if mode == "r" {
         vec![None, Some(dt)]
-    } else if !r_live && q_live && mode != "r" {
+    } else if !r_live && q_live {
         vec![Some(dt), None]
+    } else if !q_live && r_live {
+        vec![None, Some(dt)]
     } else {
         vec![Some(dt), Some(dt)]
     };
     let outs = emit_aten_linalg(
-        ctx.builder,
+        ctx,
         "linalg_qr",
         vec![Some(a)],
         &out_types,
         vec![("mode", Attribute::String(mode.as_bytes().to_vec()))],
-    );
+    )?;
     let q = match outs[0] {
         Some(v) => v,
-        None => {
-            let empty_sh = ctx.builder.const_i64_vec(&[0, 0]);
-            ctx.builder.constant_of_shape(empty_sh, 0.0, dt)?
-        }
+        None => emit_empty_1d(ctx, dt)?,
     };
     let r = match outs[1] {
         Some(v) => v,
-        None => {
-            let empty_sh = ctx.builder.const_i64_vec(&[0, 0]);
-            ctx.builder.constant_of_shape(empty_sh, 0.0, dt)?
-        }
+        None => emit_empty_1d(ctx, dt)?,
     };
     Ok(vec![q, r])
 }
 
-fn lower_svd(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
+fn lower_svd(ctx: &mut LoweringCtx<'_, '_>, is_internal: bool) -> Result<Vec<ValueId>> {
     let a_raw = ctx.tensor_arg("A", 0)?;
     let (a, dt) = ensure_linalg_float(ctx, a_raw)?;
-    let full_matrices = ctx.bool_arg("full_matrices", 1, Some(true))?;
-    let compute_uv = if ctx.find_named("compute_uv").is_some() {
+    // `aten._linalg_svd.default` defaults `full_matrices=False`, while public `linalg_svd` defaults `True`.
+    let default_full = !is_internal;
+    let full_matrices = ctx.bool_arg("full_matrices", 1, Some(default_full))?;
+    let compute_uv = if ctx.find_named("compute_uv").is_some() || is_internal {
         ctx.bool_arg("compute_uv", 2, Some(true))?
     } else {
         ctx.output_slot_is_live(0) || ctx.output_slot_is_live(2)
     };
     if !compute_uv {
         let outs = emit_aten_linalg(
-            ctx.builder,
+            ctx,
             "linalg_svd",
             vec![Some(a)],
             &[Some(dt)],
@@ -807,10 +901,9 @@ fn lower_svd(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
                 ("full_matrices", Attribute::Int(0)),
                 ("compute_uv", Attribute::Int(0)),
             ],
-        );
+        )?;
         let s = outs[0].unwrap();
-        let empty_sh = ctx.builder.const_i64_vec(&[0, 0]);
-        let empty = ctx.builder.constant_of_shape(empty_sh, 0.0, dt)?;
+        let empty = emit_empty_1d(ctx, dt)?;
         return Ok(vec![empty, s, empty]);
     }
     let out_types = [
@@ -836,7 +929,7 @@ fn lower_svd(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
         out_types
     };
     let outs = emit_aten_linalg(
-        ctx.builder,
+        ctx,
         "linalg_svd",
         vec![Some(a)],
         &out_types,
@@ -844,14 +937,13 @@ fn lower_svd(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
             ("full_matrices", Attribute::Int(i64::from(full_matrices))),
             ("compute_uv", Attribute::Int(1)),
         ],
-    );
-    let empty_sh = ctx.builder.const_i64_vec(&[0, 0]);
+    )?;
     let mut res = Vec::with_capacity(3);
     for slot in outs {
         if let Some(v) = slot {
             res.push(v);
         } else {
-            res.push(ctx.builder.constant_of_shape(empty_sh, 0.0, dt)?);
+            res.push(emit_empty_1d(ctx, dt)?);
         }
     }
     Ok(res)
@@ -861,7 +953,7 @@ fn lower_svdvals(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let a_raw = ctx.tensor_arg("A", 0)?;
     let (a, dt) = ensure_linalg_float(ctx, a_raw)?;
     let outs = emit_aten_linalg(
-        ctx.builder,
+        ctx,
         "linalg_svd",
         vec![Some(a)],
         &[Some(dt)],
@@ -869,11 +961,15 @@ fn lower_svdvals(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
             ("full_matrices", Attribute::Int(0)),
             ("compute_uv", Attribute::Int(0)),
         ],
-    );
+    )?;
     Ok(vec![outs[0].unwrap()])
 }
 
-fn lower_eigh(ctx: &mut LoweringCtx<'_, '_>, vals_only: bool) -> Result<Vec<ValueId>> {
+fn lower_eigh(
+    ctx: &mut LoweringCtx<'_, '_>,
+    vals_only: bool,
+    is_internal: bool,
+) -> Result<Vec<ValueId>> {
     let a_raw = ctx.tensor_arg("self", 0)?;
     let (a, dt) = ensure_linalg_float(ctx, a_raw)?;
     let raw_uplo = ctx
@@ -889,21 +985,30 @@ fn lower_eigh(ctx: &mut LoweringCtx<'_, '_>, vals_only: bool) -> Result<Vec<Valu
             )));
         }
     };
-    let want_vecs = !vals_only && ctx.output_slot_is_live(1);
+    let compute_v = if is_internal {
+        ctx.bool_arg("compute_v", 2, Some(true))?
+    } else {
+        !vals_only
+    };
+    let want_vecs = !vals_only && compute_v && ctx.output_slot_is_live(1);
     let out_types = if want_vecs {
         vec![Some(dt), Some(dt)]
     } else {
-        vec![Some(dt)]
+        vec![Some(dt), None]
     };
     let outs = emit_aten_linalg(
-        ctx.builder,
+        ctx,
         "linalg_eigh",
         vec![Some(a)],
         &out_types,
         vec![("uplo", Attribute::String(uplo.as_bytes().to_vec()))],
-    );
+    )?;
     if want_vecs {
         Ok(vec![outs[0].unwrap(), outs[1].unwrap()])
+    } else if !vals_only && !compute_v && ctx.output_slot_is_live(1) {
+        // `_linalg_eigh(..., compute_v=False)` returns an empty `[0]` tensor for eigenvectors.
+        let empty = emit_empty_1d(ctx, dt)?;
+        Ok(vec![outs[0].unwrap(), empty])
     } else {
         Ok(vec![outs[0].unwrap()])
     }
@@ -913,7 +1018,14 @@ fn lower_eigh(ctx: &mut LoweringCtx<'_, '_>, vals_only: bool) -> Result<Vec<Valu
 
 /// Overflow-safe `aten.linalg_slogdet` via `pkg.torch.aten::linalg_lu_factor_ex`:
 /// `logabsdet = sum(log(|diag(U)|))`, `sign = prod(sign(diag(U))) * (-1)^(pivot swaps)`.
-fn lower_slogdet(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
+fn lower_slogdet(ctx: &mut LoweringCtx<'_, '_>, is_internal: bool) -> Result<Vec<ValueId>> {
+    if is_internal && (ctx.output_slot_is_live(2) || ctx.output_slot_is_live(3)) {
+        return Err(ctx.err(
+            "aten._linalg_slogdet auxiliary outputs (slot 2 `LU` / slot 3 `pivots`) are not \
+             supported because PyTorch's internal transpose layout differs from row-major LU; \
+             use `torch.linalg.slogdet` (outputs 0..1) or `torch.linalg.lu_factor_ex` explicitly",
+        ));
+    }
     let a_raw = ctx.tensor_arg("self", 0)?;
     let (a, dt) = ensure_linalg_float(ctx, a_raw)?;
     let rank = ctx
@@ -923,12 +1035,12 @@ fn lower_slogdet(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
 
     // Bind `info` so singular matrices return (sign=0, logabsdet=-inf) instead of raising.
     let lu_outs = emit_aten_linalg(
-        ctx.builder,
+        ctx,
         "linalg_lu_factor_ex",
         vec![Some(a)],
         &[Some(dt), Some(DataType::Int32), Some(DataType::Int32)],
         vec![("pivot", Attribute::Int(1))],
-    );
+    )?;
     let lu = lu_outs[0].unwrap();
     let pivots = lu_outs[1].unwrap();
     copy_shape_from(ctx.builder, lu, a);
@@ -989,8 +1101,28 @@ fn dtype_eps(dt: DataType) -> f64 {
     }
 }
 
-/// Compute SVD cutoff tolerance `max(atol, rtol * max(S))` with PyTorch default `rtol = max(M, N) * eps`.
-fn svd_cutoff_tol(
+/// Compute default `rtol = max(M, N) * eps(dtype)` as a 1-D tensor `[1]`.
+fn default_svd_rtol(ctx: &mut LoweringCtx<'_, '_>, a: ValueId, dt: DataType) -> Result<ValueId> {
+    let rank = ctx
+        .builder
+        .rank(a)
+        .ok_or_else(|| ctx.err("SVD cutoff requires known input rank >= 2"))?;
+    let m_1d = ctx
+        .builder
+        .shape(a, Some((rank - 2) as i64), Some((rank - 1) as i64));
+    let n_1d = ctx
+        .builder
+        .shape(a, Some((rank - 1) as i64), Some(rank as i64));
+    let max_mn = ctx.builder.max2(m_1d, n_1d);
+    let max_mn_f = ctx.builder.cast(max_mn, dt);
+    let eps = ctx.builder.const_scalar(dtype_eps(dt), dt)?;
+    Ok(ctx.builder.mul(max_mn_f, eps))
+}
+
+/// Compute modern PyTorch `atol`/`rtol` cutoff `max(atol, eff_rtol * max(S))`:
+/// when `rtol` is omitted, `eff_rtol` defaults to `max(M, N) * eps` wherever `atol <= 0`
+/// (including `atol = 0.0`) and `0.0` only where `atol > 0`.
+fn svd_cutoff_modern(
     ctx: &mut LoweringCtx<'_, '_>,
     a: ValueId,
     s: ValueId,
@@ -1002,32 +1134,27 @@ fn svd_cutoff_tol(
     let s_max = ctx
         .builder
         .reduce("ReduceMax", s, Some(ax_last), true, false);
-    let rtol_v = if let Some(r) = rtol {
+    let zero = ctx.builder.const_scalar(0.0, dt)?;
+    let atol_u = atol.map(|at| {
+        let ac = ctx.builder.cast(at, dt);
+        ctx.builder.unsqueeze(ac, &[-1])
+    });
+    let rtol_u = if let Some(r) = rtol {
         let rc = ctx.builder.cast(r, dt);
         ctx.builder.unsqueeze(rc, &[-1])
-    } else if atol.is_some() {
-        ctx.builder.const_scalar(0.0, dt)?
     } else {
-        let rank = ctx
-            .builder
-            .rank(a)
-            .ok_or_else(|| ctx.err("SVD cutoff requires known input rank >= 2"))?;
-        let m_1d = ctx
-            .builder
-            .shape(a, Some((rank - 2) as i64), Some((rank - 1) as i64));
-        let n_1d = ctx
-            .builder
-            .shape(a, Some((rank - 1) as i64), Some(rank as i64));
-        let max_mn = ctx.builder.max2(m_1d, n_1d);
-        let max_mn_f = ctx.builder.cast(max_mn, dt);
-        let eps = ctx.builder.const_scalar(dtype_eps(dt), dt)?;
-        ctx.builder.mul(max_mn_f, eps)
+        let def_r = default_svd_rtol(ctx, a, dt)?;
+        if let Some(au) = atol_u {
+            // Elementwise: zero out default rtol only where `atol > 0`.
+            let at_pos = ctx.builder.greater(au, zero);
+            ctx.builder.where_op(at_pos, zero, def_r)
+        } else {
+            def_r
+        }
     };
-    let rtol_term = ctx.builder.mul(rtol_v, s_max);
-    if let Some(at) = atol {
-        let ac = ctx.builder.cast(at, dt);
-        let ac_u = ctx.builder.unsqueeze(ac, &[-1]);
-        Ok(ctx.builder.max2(ac_u, rtol_term))
+    let rtol_term = ctx.builder.mul(rtol_u, s_max);
+    if let Some(au) = atol_u {
+        Ok(ctx.builder.max2(au, rtol_term))
     } else {
         Ok(rtol_term)
     }
@@ -1036,6 +1163,17 @@ fn svd_cutoff_tol(
 fn lower_pinv(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
     let a_raw = ctx.tensor_arg("self", 0)?;
     let (a, dt) = ensure_linalg_float(ctx, a_raw)?;
+    let a_rank = ctx
+        .builder
+        .rank(a)
+        .ok_or_else(|| ctx.err("aten.linalg_pinv requires known input rank >= 2"))?;
+
+    let is_legacy = matches!(
+        target,
+        "aten.linalg_pinv.default" | "aten.linalg_pinv.rcond_tensor"
+    );
+    let herm_pos = if is_legacy { 2 } else { 3 };
+    let hermitian = ctx.bool_arg("hermitian", herm_pos, Some(false))?;
 
     let (atol, rtol) = match target {
         "aten.linalg_pinv.default" => {
@@ -1045,6 +1183,7 @@ fn lower_pinv(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId
                 .transpose()?;
             (None, rcond)
         }
+        "aten.linalg_pinv.rcond_tensor" => (None, ctx.opt_tensor_arg("rcond", 1)?),
         "aten.linalg_pinv.atol_rtol_tensor" => (
             ctx.opt_tensor_arg("atol", 1)?,
             ctx.opt_tensor_arg("rtol", 2)?,
@@ -1060,8 +1199,34 @@ fn lower_pinv(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId
         _ => (None, None),
     };
 
+    let zero = ctx.builder.const_scalar(0.0, dt)?;
+    let one = ctx.builder.const_scalar(1.0, dt)?;
+
+    if hermitian {
+        // Symmetric/Hermitian: read lower triangle via `linalg_eigh`, threshold `|w|`, signed `1/w`.
+        let outs = emit_aten_linalg(
+            ctx,
+            "linalg_eigh",
+            vec![Some(a)],
+            &[Some(dt), Some(dt)],
+            vec![("uplo", Attribute::String(b"L".to_vec()))],
+        )?;
+        let w = outs[0].unwrap();
+        let v = outs[1].unwrap();
+        let abs_w = ctx.builder.abs(w);
+        let tol = svd_cutoff_modern(ctx, a, abs_w, dt, atol, rtol)?;
+        let keep = ctx.builder.greater(abs_w, tol);
+        let safe_w = ctx.builder.where_op(keep, w, one);
+        let inv_w_raw = ctx.builder.reciprocal(safe_w);
+        let inv_w = ctx.builder.where_op(keep, inv_w_raw, zero);
+        let vt = transpose_last2_with_rank(ctx, v, a_rank)?;
+        let inv_w_row = ctx.builder.unsqueeze(inv_w, &[-2]);
+        let v_scaled = ctx.builder.mul(v, inv_w_row);
+        return Ok(vec![ctx.builder.matmul(v_scaled, vt)]);
+    }
+
     let outs = emit_aten_linalg(
-        ctx.builder,
+        ctx,
         "linalg_svd",
         vec![Some(a)],
         &[Some(dt), Some(dt), Some(dt)],
@@ -1069,18 +1234,12 @@ fn lower_pinv(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId
             ("full_matrices", Attribute::Int(0)),
             ("compute_uv", Attribute::Int(1)),
         ],
-    );
+    )?;
     let u = outs[0].unwrap();
     let s = outs[1].unwrap();
     let vh = outs[2].unwrap();
-    let a_rank = ctx
-        .builder
-        .rank(a)
-        .ok_or_else(|| ctx.err("aten.linalg_pinv requires known input rank >= 2"))?;
 
-    let tol = svd_cutoff_tol(ctx, a, s, dt, atol, rtol)?;
-    let zero = ctx.builder.const_scalar(0.0, dt)?;
-    let one = ctx.builder.const_scalar(1.0, dt)?;
+    let tol = svd_cutoff_modern(ctx, a, s, dt, atol, rtol)?;
     let keep = ctx.builder.greater(s, tol);
     let safe_s = ctx.builder.where_op(keep, s, one);
     let inv_s_raw = ctx.builder.reciprocal(safe_s);
@@ -1098,41 +1257,73 @@ fn lower_matrix_rank(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<
     let a_raw = ctx.tensor_arg("self", 0)?;
     let (a, dt) = ensure_linalg_float(ctx, a_raw)?;
 
-    let (atol, rtol) = match target {
-        "aten.linalg_matrix_rank.default" => {
-            let tol = ctx
-                .opt_float_arg("tol", 1)?
-                .map(|v| ctx.builder.const_scalar(v, dt))
-                .transpose()?;
-            (tol, None)
-        }
-        "aten.linalg_matrix_rank.atol_rtol_tensor" => (
-            ctx.opt_tensor_arg("atol", 1)?,
-            ctx.opt_tensor_arg("rtol", 2)?,
-        ),
-        "aten.linalg_matrix_rank.atol_rtol_float" => (
-            ctx.opt_float_arg("atol", 1)?
-                .map(|v| ctx.builder.const_scalar(v, dt))
-                .transpose()?,
-            ctx.opt_float_arg("rtol", 2)?
-                .map(|v| ctx.builder.const_scalar(v, dt))
-                .transpose()?,
-        ),
-        _ => (None, None),
+    let is_legacy = matches!(
+        target,
+        "aten.linalg_matrix_rank.default" | "aten.linalg_matrix_rank.tol_tensor"
+    );
+    let herm_pos = if is_legacy { 2 } else { 3 };
+    let hermitian = ctx.bool_arg("hermitian", herm_pos, Some(false))?;
+
+    let s = if hermitian {
+        let w = emit_aten_linalg(
+            ctx,
+            "linalg_eigh",
+            vec![Some(a)],
+            &[Some(dt), None],
+            vec![("uplo", Attribute::String(b"L".to_vec()))],
+        )?[0]
+            .unwrap();
+        ctx.builder.abs(w)
+    } else {
+        emit_aten_linalg(
+            ctx,
+            "linalg_svd",
+            vec![Some(a)],
+            &[Some(dt)],
+            vec![
+                ("full_matrices", Attribute::Int(0)),
+                ("compute_uv", Attribute::Int(0)),
+            ],
+        )?[0]
+            .unwrap()
     };
 
-    let s = emit_aten_linalg(
-        ctx.builder,
-        "linalg_svd",
-        vec![Some(a)],
-        &[Some(dt)],
-        vec![
-            ("full_matrices", Attribute::Int(0)),
-            ("compute_uv", Attribute::Int(0)),
-        ],
-    )[0]
-    .unwrap();
-    let tol = svd_cutoff_tol(ctx, a, s, dt, atol, rtol)?;
+    let tol = match target {
+        "aten.linalg_matrix_rank.default" => {
+            if let Some(t) = ctx.opt_float_arg("tol", 1)? {
+                // Legacy `tol=0.0` explicitly preserves zero tolerance.
+                ctx.builder.const_scalar(t, dt)?
+            } else {
+                svd_cutoff_modern(ctx, a, s, dt, None, None)?
+            }
+        }
+        "aten.linalg_matrix_rank.tol_tensor" => {
+            if let Some(t) = ctx.opt_tensor_arg("tol", 1)? {
+                let tc = ctx.builder.cast(t, dt);
+                ctx.builder.unsqueeze(tc, &[-1])
+            } else {
+                svd_cutoff_modern(ctx, a, s, dt, None, None)?
+            }
+        }
+        "aten.linalg_matrix_rank.atol_rtol_tensor" => {
+            let atol = ctx.opt_tensor_arg("atol", 1)?;
+            let rtol = ctx.opt_tensor_arg("rtol", 2)?;
+            svd_cutoff_modern(ctx, a, s, dt, atol, rtol)?
+        }
+        "aten.linalg_matrix_rank.atol_rtol_float" => {
+            let atol = ctx
+                .opt_float_arg("atol", 1)?
+                .map(|v| ctx.builder.const_scalar(v, dt))
+                .transpose()?;
+            let rtol = ctx
+                .opt_float_arg("rtol", 2)?
+                .map(|v| ctx.builder.const_scalar(v, dt))
+                .transpose()?;
+            svd_cutoff_modern(ctx, a, s, dt, atol, rtol)?
+        }
+        _ => svd_cutoff_modern(ctx, a, s, dt, None, None)?,
+    };
+
     let keep = ctx.builder.greater(s, tol);
     let keep_i64 = ctx.builder.cast(keep, DataType::Int64);
     let ax_last = ctx.builder.const_i64_vec(&[-1]);
@@ -1145,37 +1336,95 @@ fn lower_matrix_rank(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<
     )])
 }
 
+/// Unchecked inverse `(inv_a, is_singular)` via `linalg_lu_factor_ex` + `linalg_lu_solve` so
+/// singular matrices yield `is_singular = true` without throwing.
+fn unchecked_inv_with_singular_mask(
+    ctx: &mut LoweringCtx<'_, '_>,
+    a: ValueId,
+    dt: DataType,
+) -> Result<(ValueId, ValueId)> {
+    let lu_outs = emit_aten_linalg(
+        ctx,
+        "linalg_lu_factor_ex",
+        vec![Some(a)],
+        &[Some(dt), Some(DataType::Int32), Some(DataType::Int32)],
+        vec![("pivot", Attribute::Int(1))],
+    )?;
+    let lu = lu_outs[0].unwrap();
+    let piv = lu_outs[1].unwrap();
+    let info = lu_outs[2].unwrap();
+    let eye = emit_eye_for_square(ctx, a, dt)?;
+    let inv_a = emit_aten_linalg(
+        ctx,
+        "linalg_lu_solve",
+        vec![Some(lu), Some(piv), Some(eye)],
+        &[Some(dt)],
+        vec![("left", Attribute::Int(1)), ("adjoint", Attribute::Int(0))],
+    )?[0]
+        .unwrap();
+    copy_shape_from(ctx.builder, inv_a, a);
+    let zero_i32 = ctx.builder.const_int_scalar(0, DataType::Int32)?;
+    let is_ok = ctx.builder.equal(info, zero_i32);
+    let is_sing = ctx.builder.not(is_ok);
+    Ok((inv_a, is_sing))
+}
+
 fn lower_cond(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let a_raw = ctx.tensor_arg("self", 0)?;
     let (a, dt) = ensure_linalg_float(ctx, a_raw)?;
+    let ax_last = ctx.builder.const_i64_vec(&[-1]);
+    let pos_inf = ctx.builder.const_scalar(f64::INFINITY, dt)?;
 
     if let Ok(Some(p_str)) = ctx.opt_str_arg("p", 1) {
         if p_str == "fro" {
-            let inv_a = emit_aten_linalg(
-                ctx.builder,
-                "linalg_inv",
-                vec![Some(a)],
-                &[Some(dt)],
-                vec![],
-            )[0]
-            .unwrap();
+            let (inv_a, is_sing) = unchecked_inv_with_singular_mask(ctx, a, dt)?;
             let ax = ctx.builder.const_i64_vec(&[-2, -1]);
             let na = ctx.builder.reduce("ReduceL2", a, Some(ax), false, false);
             let ni = ctx
                 .builder
                 .reduce("ReduceL2", inv_a, Some(ax), false, false);
-            return Ok(vec![ctx.builder.mul(na, ni)]);
+            let prod = ctx.builder.mul(na, ni);
+            return Ok(vec![ctx.builder.where_op(is_sing, pos_inf, prod)]);
+        }
+        if p_str == "nuc" {
+            let s = emit_aten_linalg(
+                ctx,
+                "linalg_svd",
+                vec![Some(a)],
+                &[Some(dt)],
+                vec![
+                    ("full_matrices", Attribute::Int(0)),
+                    ("compute_uv", Attribute::Int(0)),
+                ],
+            )?[0]
+                .unwrap();
+            let zero = ctx.builder.const_scalar(0.0, dt)?;
+            let one = ctx.builder.const_scalar(1.0, dt)?;
+            let s_min = ctx
+                .builder
+                .reduce("ReduceMin", s, Some(ax_last), false, false);
+            let is_sing = ctx.builder.equal(s_min, zero);
+            let s_is_0 = ctx.builder.equal(s, zero);
+            let safe_s = ctx.builder.where_op(s_is_0, one, s);
+            let inv_s = ctx.builder.reciprocal(safe_s);
+            let sum_s = ctx
+                .builder
+                .reduce("ReduceSum", s, Some(ax_last), false, false);
+            let sum_inv_s = ctx
+                .builder
+                .reduce("ReduceSum", inv_s, Some(ax_last), false, false);
+            let prod = ctx.builder.mul(sum_s, sum_inv_s);
+            return Ok(vec![ctx.builder.where_op(is_sing, pos_inf, prod)]);
         }
         return Err(ctx.err(format!(
-            "aten.linalg_cond unsupported string p={p_str:?}; expected \"fro\" or numeric order"
+            "aten.linalg_cond unsupported string p={p_str:?}; expected \"fro\" or \"nuc\""
         )));
     }
 
     let p = ctx.opt_float_arg("p", 1)?.unwrap_or(2.0);
-    let ax_last = ctx.builder.const_i64_vec(&[-1]);
     if (p - 2.0).abs() == 0.0 || (p + 2.0).abs() == 0.0 {
         let s = emit_aten_linalg(
-            ctx.builder,
+            ctx,
             "linalg_svd",
             vec![Some(a)],
             &[Some(dt)],
@@ -1183,8 +1432,8 @@ fn lower_cond(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
                 ("full_matrices", Attribute::Int(0)),
                 ("compute_uv", Attribute::Int(0)),
             ],
-        )[0]
-        .unwrap();
+        )?[0]
+            .unwrap();
         let s_max = ctx
             .builder
             .reduce("ReduceMax", s, Some(ax_last), false, false);
@@ -1198,16 +1447,9 @@ fn lower_cond(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
         }]);
     }
 
-    // Matrix-norm product `||A||_p * ||A^{-1}||_p` for p in {1, -1, inf, -inf}.
-    let inv_a = emit_aten_linalg(
-        ctx.builder,
-        "linalg_inv",
-        vec![Some(a)],
-        &[Some(dt)],
-        vec![],
-    )[0]
-    .unwrap();
-    copy_shape_from(ctx.builder, inv_a, a);
+    // Matrix-norm product `||A||_p * ||A^{-1}||_p` for p in {1, -1, inf, -inf}, returning `+inf`
+    // for singular matrices via unchecked LU + `info`.
+    let (inv_a, is_sing) = unchecked_inv_with_singular_mask(ctx, a, dt)?;
     let norm_of = |ctx: &mut LoweringCtx<'_, '_>, m: ValueId| -> Result<ValueId> {
         let rank = ctx
             .builder
@@ -1237,31 +1479,50 @@ fn lower_cond(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     };
     let na = norm_of(ctx, a)?;
     let ni = norm_of(ctx, inv_a)?;
-    Ok(vec![ctx.builder.mul(na, ni)])
+    let prod = ctx.builder.mul(na, ni);
+    Ok(vec![ctx.builder.where_op(is_sing, pos_inf, prod)])
 }
 
 /// Lower `aten.linalg_lstsq(A, B, rcond=None, driver=None) -> (solution, residuals, rank, singular_values)`
-/// via reduced SVD pseudoinverse `X = V * S^+ @ (U^T @ B)`.
+/// matching PyTorch 2.15 CPU driver semantics:
+/// - `driver = None | "gelsy"`: minimum-norm solution + rank, empty `[0]` residuals & singular_values.
+/// - `driver = "gelsd" | "gelss"`: minimum-norm solution + rank + singular_values `S`, and residuals
+///   only when `M > N` and full column rank (`rank == N`, shape `[..., K]` or `[..., 1]` for 1-D `B`),
+///   else empty `[0]`.
+/// - `driver = "gels"` (or unknown): rejected with an actionable error.
 fn lower_lstsq(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let a_arg = ctx.scalar_or_tensor_arg("self", 0)?;
     let b_arg = ctx.scalar_or_tensor_arg("b", 1)?;
     let (a_p, b_p, _) = ctx.promote_pair_values(&a_arg, &b_arg, PromotionKind::IntToFloat)?;
     let (a, dt) = ensure_linalg_float(ctx, a_p)?;
-    let b = ctx.builder.cast(b_p, dt);
+    let (b_f, _) = ensure_linalg_float(ctx, b_p)?;
+    let b = ctx.builder.cast(b_f, dt);
     let rcond = ctx
         .opt_float_arg("rcond", 2)?
         .map(|v| ctx.builder.const_scalar(v, dt))
         .transpose()?;
+    let driver = ctx.opt_str_arg("driver", 3)?;
+    let is_svd_driver = match driver {
+        None | Some("gelsy") => false,
+        Some("gelsd") | Some("gelss") => true,
+        Some("gels") => {
+            return Err(ctx.err(
+                "aten.linalg_lstsq driver=\"gels\" (full-rank QR that errors on rank-deficient \
+                 inputs) is not supported; pass driver=\"gelsd\", \"gelss\", or \"gelsy\" (default)",
+            ));
+        }
+        Some(other) => {
+            return Err(ctx.err(format!(
+                "aten.linalg_lstsq unrecognized driver={other:?}; expected None, \"gelsy\", \"gelsd\", or \"gelss\""
+            )));
+        }
+    };
 
     let a_rank = ctx
         .builder
         .rank(a)
         .ok_or_else(|| ctx.err("aten.linalg_lstsq requires known input ranks"))?;
-    let b_rank = ctx
-        .builder
-        .rank(b)
-        .ok_or_else(|| ctx.err("aten.linalg_lstsq requires known input ranks"))?;
-    let b_is_vec = b_rank == 1 || b_rank + 1 == a_rank;
+    let b_is_vec = is_solve_vector_rhs(ctx, a, b)?;
     let b_mat = if b_is_vec {
         ctx.builder.unsqueeze(b, &[-1])
     } else {
@@ -1269,7 +1530,7 @@ fn lower_lstsq(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     };
 
     let outs = emit_aten_linalg(
-        ctx.builder,
+        ctx,
         "linalg_svd",
         vec![Some(a)],
         &[Some(dt), Some(dt), Some(dt)],
@@ -1277,12 +1538,12 @@ fn lower_lstsq(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
             ("full_matrices", Attribute::Int(0)),
             ("compute_uv", Attribute::Int(1)),
         ],
-    );
+    )?;
     let u = outs[0].unwrap();
     let s = outs[1].unwrap();
     let vh = outs[2].unwrap();
 
-    let tol = svd_cutoff_tol(ctx, a, s, dt, None, rcond)?;
+    let tol = svd_cutoff_modern(ctx, a, s, dt, None, rcond)?;
     let zero = ctx.builder.const_scalar(0.0, dt)?;
     let one = ctx.builder.const_scalar(1.0, dt)?;
     let keep = ctx.builder.greater(s, tol);
@@ -1303,34 +1564,120 @@ fn lower_lstsq(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
         sol_mat
     };
 
-    // Residuals: sum((A @ X - B)^2, axis=-2) when live; empty otherwise.
-    let residuals = if ctx.output_slot_is_live(1) {
-        let ax = ctx.builder.matmul(a, sol_mat);
-        let diff = ctx.builder.sub(ax, b_mat);
-        let sq = ctx.builder.mul(diff, diff);
-        let ax_m = ctx.builder.const_i64_vec(&[-2]);
-        let r_mat = ctx
-            .builder
-            .reduce("ReduceSum", sq, Some(ax_m), false, false);
-        if b_is_vec {
-            let neg1 = ctx.builder.const_i64_vec(&[-1]);
-            ctx.builder.squeeze(r_mat, Some(neg1))
-        } else {
-            r_mat
-        }
+    let keep_i64 = ctx.builder.cast(keep, DataType::Int64);
+    let ax_last = ctx.builder.const_i64_vec(&[-1]);
+    let rank_val = ctx
+        .builder
+        .reduce("ReduceSum", keep_i64, Some(ax_last), false, false);
+
+    // Residuals:
+    // - `driver = None | "gelsy"`: always empty `[0]`.
+    // - `driver = "gelsd" | "gelss"`: `sum((A @ X - B)^2, axis=-2)` (shape `[..., K]` or `[..., 1]`
+    //   for 1-D `B`) iff `M > N` and every batch matrix has full column rank `rank == N`, else `[0]`.
+    let residuals = if !is_svd_driver || !ctx.output_slot_is_live(1) {
+        emit_empty_1d(ctx, dt)?
     } else {
-        let z0 = ctx.builder.const_i64_vec(&[0]);
-        ctx.builder.constant_of_shape(z0, 0.0, dt)?
+        let static_mn = ctx
+            .builder
+            .known_shape(a)
+            .and_then(|sh| Some((sh[a_rank - 2].as_static()?, sh[a_rank - 1].as_static()?)));
+        if matches!(static_mn, Some((m, n)) if m <= n) {
+            emit_empty_1d(ctx, dt)?
+        } else {
+            let ax0 = ctx.builder.const_i64_vec(&[0]);
+            let m_1d = ctx
+                .builder
+                .shape(a, Some((a_rank - 2) as i64), Some((a_rank - 1) as i64));
+            let m_s = ctx.builder.squeeze(m_1d, Some(ax0));
+            let n_1d = ctx
+                .builder
+                .shape(a, Some((a_rank - 1) as i64), Some(a_rank as i64));
+            let n_s = ctx.builder.squeeze(n_1d, Some(ax0));
+            let m_gt_n = ctx.builder.greater(m_s, n_s);
+            let min_rank = ctx
+                .builder
+                .reduce("ReduceMin", rank_val, None, false, false);
+            let full_rank = ctx.builder.equal(min_rank, n_s);
+            let want_res = ctx.builder.and(m_gt_n, full_rank);
+
+            let ax = ctx.builder.matmul(a, sol_mat);
+            let diff = ctx.builder.sub(ax, b_mat);
+            let sq = ctx.builder.mul(diff, diff);
+            let ax_m = ctx.builder.const_i64_vec(&[-2]);
+            let r_mat = ctx
+                .builder
+                .reduce("ReduceSum", sq, Some(ax_m), false, false);
+            let empty_res = emit_empty_1d(ctx, dt)?;
+
+            let mut then_g = Graph::new();
+            then_g.name = ctx.builder.fresh_name("lstsq_res_then");
+            then_g.ir_version = Some(DEFAULT_IMPORT_IR_VERSION);
+            then_g.set_opset_import("", DEFAULT_IMPORT_OPSET_VERSION);
+            let mut else_g = Graph::new();
+            else_g.name = ctx.builder.fresh_name("lstsq_res_else");
+            else_g.ir_version = Some(DEFAULT_IMPORT_IR_VERSION);
+            else_g.set_opset_import("", DEFAULT_IMPORT_OPSET_VERSION);
+
+            let vis = ctx.builder.visible_value_names();
+            let mut nid = ctx.builder.next_id();
+            {
+                let mut sub = IrBuilder::new_child(&mut then_g, nid, vis.clone());
+                let cap = sub.graph.create_named_value(
+                    ctx.builder
+                        .graph
+                        .value(r_mat)
+                        .name
+                        .as_deref()
+                        .unwrap()
+                        .to_string(),
+                    dt,
+                    Vec::new(),
+                );
+                sub.graph.mark_value_shape_unknown(cap);
+                let out = sub.identity(cap);
+                sub.graph.add_output(out);
+                nid = sub.next_id();
+            }
+            {
+                let mut sub = IrBuilder::new_child(&mut else_g, nid, vis);
+                let cap = sub.graph.create_named_value(
+                    ctx.builder
+                        .graph
+                        .value(empty_res)
+                        .name
+                        .as_deref()
+                        .unwrap()
+                        .to_string(),
+                    dt,
+                    Vec::new(),
+                );
+                sub.graph.mark_value_shape_unknown(cap);
+                let out = sub.identity(cap);
+                sub.graph.add_output(out);
+                nid = sub.next_id();
+            }
+            ctx.builder.advance_next_id(nid);
+
+            ctx.builder.emit_with_subgraphs(
+                "If",
+                vec![Some(want_res)],
+                &[dt],
+                Vec::new(),
+                vec![("then_branch", then_g), ("else_branch", else_g)],
+            )[0]
+        }
     };
 
     let rank_out = if ctx.output_slot_is_live(2) {
-        let keep_i64 = ctx.builder.cast(keep, DataType::Int64);
-        let ax_last = ctx.builder.const_i64_vec(&[-1]);
-        ctx.builder
-            .reduce("ReduceSum", keep_i64, Some(ax_last), false, false)
+        rank_val
     } else {
         ctx.builder.const_i64(0)
     };
+    let sv_out = if is_svd_driver {
+        s
+    } else {
+        emit_empty_1d(ctx, dt)?
+    };
 
-    Ok(vec![solution, residuals, rank_out, s])
+    Ok(vec![solution, residuals, rank_out, sv_out])
 }

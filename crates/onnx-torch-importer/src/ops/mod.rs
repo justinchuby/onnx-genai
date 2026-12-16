@@ -898,6 +898,11 @@ pub(crate) fn dispatch_node(ctx: &mut LoweringCtx<'_, '_>) -> DispatchOutcome {
         return out;
     }
     if node_has_complex_input(ctx) {
+        if target == "aten.full.default"
+            && let Some(out) = factories::try_lower(ctx, &target)
+        {
+            return out;
+        }
         if let Some(out) = complex::try_lower(ctx, &target, true) {
             return out;
         }
@@ -1088,6 +1093,20 @@ fn is_distinct_keyword_arg(name: &str) -> bool {
             | "momentum"
             | "training"
             | "non_blocking"
+            | "driver"
+            | "hermitian"
+            | "atol"
+            | "rtol"
+            | "rcond"
+            | "check_errors"
+            | "upper"
+            | "left"
+            | "unitriangular"
+            | "adjoint"
+            | "pivot"
+            | "compute_uv"
+            | "compute_v"
+            | "full_matrices"
             | "copy"
     )
 }

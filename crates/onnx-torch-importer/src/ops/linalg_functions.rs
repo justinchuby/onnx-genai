@@ -65,8 +65,9 @@ fn wrap_model_function(
     inputs: &[&str],
     outputs: &[&str],
     default_attrs: Vec<AttributeProto>,
-    body: Graph,
+    mut body: Graph,
 ) -> ModelFunction {
+    mark_polymorphic_floats_untyped(&mut body);
     let declaration = FunctionProto {
         name: name.to_string(),
         domain: TORCH_ATEN_DOMAIN.to_string(),
@@ -134,15 +135,60 @@ fn add_fn_input(b: &mut IrBuilder<'_>, name: &str, hint_dtype: DataType) -> Valu
 }
 
 /// Add a typed-unknown formal carry input to a `Loop` body subgraph.
+/// Polymorphic floating carries (`DataType::Float32` placeholder) are explicitly marked
+/// type-unknown so `onnx.checker` accepts `Float16`, `BFloat16`, `Float32`, and `Float64`.
 fn add_carry_input(sub: &mut IrBuilder<'_>, prefix: &str, hint_dtype: DataType) -> ValueId {
     let name = sub.fresh_name(prefix);
     let id = sub.graph.create_named_value(name, hint_dtype, Vec::new());
     sub.graph.mark_value_shape_unknown(id);
+    if hint_dtype.is_float() {
+        sub.graph.mark_value_type_unknown(id);
+    }
     sub.graph.add_input(id);
     id
 }
 
-/// Flatten `[..., M, N]` -> `[B, M, N]`, returning `(flat_3d, orig_shape, batch_shape, m_1d, n_1d)`.
+/// Recursively mark all polymorphic floating values (every `Float32` value not produced by a
+/// literal `Constant` node) as type- and shape-unknown so exported `FunctionProto`s pass
+/// `onnx.checker.check_model(..., full_check=True)` for any floating input dtype (`Float16`,
+/// `BFloat16`, `Float32`, `Float64`).
+fn mark_polymorphic_floats_untyped(graph: &mut Graph) {
+    let const_outputs: std::collections::HashSet<ValueId> = graph
+        .nodes()
+        .iter()
+        .filter(|(_, n)| n.op_type == "Constant")
+        .flat_map(|(_, n)| n.outputs().iter().copied().flatten())
+        .collect();
+    let float_ids: Vec<ValueId> = graph
+        .values()
+        .iter()
+        .filter(|(vid, val)| val.dtype().is_float() && !const_outputs.contains(vid))
+        .map(|(vid, _)| vid)
+        .collect();
+    for vid in float_ids {
+        graph.mark_value_type_unknown(vid);
+        graph.mark_value_shape_unknown(vid);
+    }
+    for sub in graph.subgraph_values_mut() {
+        mark_polymorphic_floats_untyped(sub);
+    }
+}
+
+/// Compute explicit flattened batch count `[prod(batch_dims)]` of a matrix tensor `[...batch, M, N]`
+/// via `Flatten(axis=-2)` + `Shape(0, 1)`. Returns `[1]` for rank-2 inputs and `[0]` if any batch
+/// dim is 0, without `-1`, while preserving static `ShapeData` for shape inference.
+fn batch_numel_of_mat_1d(b: &mut IrBuilder<'_>, mat: ValueId) -> ValueId {
+    let flat2 = b.emit1(
+        "Flatten",
+        vec![Some(mat)],
+        b.dtype(mat),
+        vec![("axis", Attribute::Int(-2))],
+    );
+    b.shape(flat2, Some(0), Some(1))
+}
+
+/// Flatten `[..., M, N]` -> `[B, M, N]` using explicit batch product and `allowzero=1` (handling
+/// empty matrices like `[0, 0]` and `[2, 0, 0]` safely without `-1`).
 fn flatten_to_3d(
     b: &mut IrBuilder<'_>,
     x: ValueId,
@@ -151,9 +197,9 @@ fn flatten_to_3d(
     let batch_sh = b.shape(x, Some(0), Some(-2));
     let m_1d = b.shape(x, Some(-2), Some(-1));
     let n_1d = b.shape(x, Some(-1), None);
-    let neg1 = b.const_i64_vec(&[-1]);
-    let flat_sh = b.concat(&[neg1, m_1d, n_1d], 0);
-    let flat = b.reshape(x, flat_sh, false);
+    let b_1d = batch_numel_of_mat_1d(b, x);
+    let flat_sh = b.concat(&[b_1d, m_1d, n_1d], 0);
+    let flat = b.reshape(x, flat_sh, true);
     (flat, orig_sh, batch_sh, m_1d, n_1d)
 }
 
@@ -273,7 +319,7 @@ fn build_linalg_inv() -> ModelFunction {
         let two_n = b.mul(n_1d, two_1d);
         let ax2 = b.const_i64_vec(&[2]);
         let inv_3d = b.slice(aug_final, n_1d, two_n, Some(ax2), None);
-        let out = b.reshape(inv_3d, orig_sh, false);
+        let out = b.reshape(inv_3d, orig_sh, true);
         b.graph.value_mut(out).set_name(Some("X".to_string()));
         b.graph.mark_value_shape_unknown(out);
         b.graph.mark_value_type_unknown(out);
@@ -284,15 +330,26 @@ fn build_linalg_inv() -> ModelFunction {
 
 // ── 2. pkg.torch.aten::linalg_solve_triangular(A, B) -> X ───────────────────
 
-/// Align `b3` to shape `[B, N, -1]` (a runtime no-op in the active `If` branch) so static shape
-/// inference on an untaken `left=0`/`left=1` branch never reports a false contraction mismatch
-/// when `B` is non-square.
+/// Align `b3` to shape `[B, N, K']` explicitly with `allowzero=1` (avoiding `-1` and handling
+/// `N == 0` empty matrices safely) so static shape inference on gated loops never reports a false
+/// contraction mismatch when `B` is non-square.
 fn align_rhs_rows_to_n(sub: &mut IrBuilder<'_>, a3: ValueId, b3: ValueId) -> ValueId {
     let b_1d = sub.shape(a3, Some(0), Some(1));
     let n_1d = sub.shape(a3, Some(1), Some(2));
-    let neg1 = sub.const_i64_vec(&[-1]);
-    let target = sub.concat(&[b_1d, n_1d, neg1], 0);
-    sub.reshape(b3, target, false)
+    let bm_1d = sub.shape(b3, Some(1), Some(2));
+    let bk_1d = sub.shape(b3, Some(2), Some(3));
+    let total_mk = sub.mul(bm_1d, bk_1d);
+    let one_1d = sub.const_i64_vec(&[1]);
+    // Use `Max(N, 1)` so `N == 0` divides `0 / 1 == 0` without `Where` (keeping `ShapeData` intact).
+    let safe_n = sub.emit1(
+        "Max",
+        vec![Some(n_1d), Some(one_1d)],
+        DataType::Int64,
+        Vec::new(),
+    );
+    let k_1d = sub.div(total_mk, safe_n);
+    let target = sub.concat(&[b_1d, n_1d, k_1d], 0);
+    sub.reshape(b3, target, true)
 }
 
 /// Helper: emit a single capture-free gated `Loop` triangular solve `A X = B` for flattened
@@ -355,8 +412,15 @@ fn emit_trsm_left_loop_gated(
 
         let a_row = sub.gather(cap_a, r_1d, 1); // [B, 1, N]
         let b_row = sub.gather(cap_b, r_1d, 1); // [B, 1, K]
-        // X[:, r, :] is currently 0, so MatMul(a_row, x) sums strictly over already-solved rows!
-        let sum_known = sub.matmul(a_row, x); // [B, 1, K]
+        // Mask out the diagonal and ignored triangle BEFORE `MatMul` so NaNs in the ignored
+        // triangle or diagonal (when `unitriangular=1`) never participate via `NaN * 0`.
+        let zero_f = scalar_like(&mut sub, 0.0, x);
+        let gt_r = sub.greater(cap_rows, r);
+        let lt_r = sub.less(cap_rows, r);
+        let strict_tri = sub.where_op(cap_upper, gt_r, lt_r);
+        let strict_tri_3d = sub.unsqueeze(strict_tri, &[0, 1]); // [1, 1, N]
+        let a_row_strict = sub.where_op(strict_tri_3d, a_row, zero_f);
+        let sum_known = sub.matmul(a_row_strict, x); // [B, 1, K]
         let rhs = sub.sub(b_row, sum_known);
         let diag = sub.gather(a_row, r_1d, 2); // [B, 1, 1]
         let one_f = scalar_like(&mut sub, 1.0, x);
@@ -368,10 +432,12 @@ fn emit_trsm_left_loop_gated(
         let x_next = sub.where_op(is_r, x_row, x);
 
         let cond_out = sub.const_bool(true);
+        let cap_a_out = sub.identity(cap_a);
+        let cap_b_out = sub.identity(cap_b);
         sub.graph.add_output(cond_out);
         sub.graph.add_output(x_next);
-        sub.graph.add_output(cap_a);
-        sub.graph.add_output(cap_b);
+        sub.graph.add_output(cap_a_out);
+        sub.graph.add_output(cap_b_out);
         sub.graph.add_output(cap_rows);
         sub.graph.add_output(cap_nm1);
         sub.graph.add_output(cap_upper);
@@ -406,7 +472,7 @@ fn emit_trsm_left_loop_gated(
         Vec::new(),
         vec![("body", loop_body)],
     )[0];
-    b.reshape(raw, orig_b3_sh, false)
+    b.reshape(raw, orig_b3_sh, true)
 }
 
 /// Emit a capture-free `trsm` supporting BOTH `left=1` (`A X = B`) and `left=0` (`X A = B`)
@@ -462,11 +528,11 @@ fn broadcast_batch_to_3d(
     let a_exp = builder.expand(a, a_full);
     let b_exp = builder.expand(b, b_full);
 
-    let neg1 = builder.const_i64_vec(&[-1]);
-    let a3_sh = builder.concat(&[neg1, a_tail], 0);
-    let b3_sh = builder.concat(&[neg1, b_tail], 0);
-    let a3 = builder.reshape(a_exp, a3_sh, false);
-    let b3 = builder.reshape(b_exp, b3_sh, false);
+    let b_1d = batch_numel_of_mat_1d(builder, a_exp);
+    let a3_sh = builder.concat(&[b_1d, a_tail], 0);
+    let b3_sh = builder.concat(&[b_1d, b_tail], 0);
+    let a3 = builder.reshape(a_exp, a3_sh, true);
+    let b3 = builder.reshape(b_exp, b3_sh, true);
     (a3, b3, out_batch)
 }
 
@@ -486,7 +552,7 @@ fn build_linalg_solve_triangular() -> ModelFunction {
         let x3 = emit_trsm_both_sides(&mut b, a3, b3, upper_i, left_i, unit_i);
 
         let out_sh = b.concat(&[out_batch, b_tail], 0);
-        let out = b.reshape(x3, out_sh, false);
+        let out = b.reshape(x3, out_sh, true);
         b.graph.value_mut(out).set_name(Some("X".to_string()));
         b.graph.mark_value_shape_unknown(out);
         b.graph.mark_value_type_unknown(out);
@@ -514,12 +580,18 @@ fn build_linalg_cholesky_ex() -> ModelFunction {
         let a = add_fn_input(&mut b, "A", DataType::Float32);
         let upper_i = emit_ref_int_attr(&mut b, "upper");
 
-        let (a3, orig_sh, batch_sh, n_1d, _) = flatten_to_3d(&mut b, a);
-        let b_1d = b.shape(a3, Some(0), Some(1));
+        let (a3_raw, orig_sh, batch_sh, n_1d, _) = flatten_to_3d(&mut b, a);
+        let b_1d = b.shape(a3_raw, Some(0), Some(1));
         let ax0 = b.const_i64_vec(&[0]);
         let n_s = b.squeeze(n_1d, Some(ax0));
         let zero_s = b.const_i64(0);
         let one_s = b.const_i64(1);
+        let eq_upper = b.equal(upper_i, zero_s);
+        let is_upper = b.not(eq_upper);
+        // When `upper=1`, transpose `A` BEFORE the lower-Cholesky loop so the loop reads `A`'s
+        // upper triangle and completely ignores the lower triangle.
+        let a3_t = b.transpose(a3_raw, vec![0, 2, 1]);
+        let a3 = b.where_op(is_upper, a3_t, a3_raw);
         let idx = b.range(zero_s, n_s, one_s); // [N]
         let a3_sh = b.shape(a3, None, None);
         let l0 = zeros_like_shape(&mut b, a3_sh, a3);
@@ -583,10 +655,11 @@ fn build_linalg_cholesky_ex() -> ModelFunction {
             let info_next = sub.where_op(record_fail, j1_i32, info);
 
             let cond_out = sub.const_bool(true);
+            let cap_a_out = sub.identity(cap_a);
             sub.graph.add_output(cond_out);
             sub.graph.add_output(l_next);
             sub.graph.add_output(info_next);
-            sub.graph.add_output(cap_a);
+            sub.graph.add_output(cap_a_out);
             sub.graph.add_output(cap_idx);
             end_id = sub.next_id();
         }
@@ -615,13 +688,11 @@ fn build_linalg_cholesky_ex() -> ModelFunction {
         let l3_raw = outs[0];
         let info_1d = outs[1];
 
-        let eq_upper = b.equal(upper_i, zero_s);
-        let is_upper = b.not(eq_upper);
         let l3_t = b.transpose(l3_raw, vec![0, 2, 1]);
         let l3 = b.where_op(is_upper, l3_t, l3_raw);
 
-        let l_out = b.reshape(l3, orig_sh, false);
-        let info_out = b.reshape(info_1d, batch_sh, false);
+        let l_out = b.reshape(l3, orig_sh, true);
+        let info_out = b.reshape(info_1d, batch_sh, true);
 
         b.graph.value_mut(l_out).set_name(Some("L".to_string()));
         b.graph.mark_value_shape_unknown(l_out);
@@ -695,7 +766,6 @@ fn build_linalg_lu_factor_ex() -> ModelFunction {
             let cap_cols = add_carry_input(&mut sub, "cols", DataType::Int64);
             let cap_kidx = add_carry_input(&mut sub, "kidx", DataType::Int64);
             let cap_do_piv = add_carry_input(&mut sub, "do_piv", DataType::Bool);
-            let cap_b1d = add_carry_input(&mut sub, "b1d", DataType::Int64);
 
             let col_k = sub.gather(lu, k, 2); // [B, M]
             let abs_col = sub.abs(col_k);
@@ -708,8 +778,7 @@ fn build_linalg_lu_factor_ex() -> ModelFunction {
                 DataType::Int64,
                 vec![("axis", Attribute::Int(1)), ("keepdims", Attribute::Int(0))],
             );
-            let k_b = sub.expand(k, cap_b1d);
-            let p = sub.where_op(cap_do_piv, argmax_p, k_b); // [B]
+            let p = sub.where_op(cap_do_piv, argmax_p, k); // [B]
 
             let (swapped, row_p, _) = emit_batched_row_swap(&mut sub, lu, cap_rows, k, p);
 
@@ -767,7 +836,6 @@ fn build_linalg_lu_factor_ex() -> ModelFunction {
             sub.graph.add_output(cap_cols);
             sub.graph.add_output(cap_kidx);
             sub.graph.add_output(cap_do_piv);
-            sub.graph.add_output(cap_b1d);
             end_id = sub.next_id();
         }
         b.advance_next_id(end_id);
@@ -785,7 +853,6 @@ fn build_linalg_lu_factor_ex() -> ModelFunction {
                 Some(cols),
                 Some(k_idx),
                 Some(do_pivot),
-                Some(b_1d),
             ],
             &[
                 DataType::Float32,
@@ -795,15 +862,14 @@ fn build_linalg_lu_factor_ex() -> ModelFunction {
                 DataType::Int64,
                 DataType::Int64,
                 DataType::Bool,
-                DataType::Int64,
             ],
             Vec::new(),
             vec![("body", loop_body)],
         );
-        let lu_out = b.reshape(outs[0], orig_sh, false);
+        let lu_out = b.reshape(outs[0], orig_sh, true);
         let piv_sh = b.concat(&[batch_sh, k_1d], 0);
-        let piv_out = b.reshape(outs[1], piv_sh, false);
-        let info_out = b.reshape(outs[2], batch_sh, false);
+        let piv_out = b.reshape(outs[1], piv_sh, true);
+        let info_out = b.reshape(outs[2], batch_sh, true);
 
         b.graph.value_mut(lu_out).set_name(Some("LU".to_string()));
         b.graph.mark_value_shape_unknown(lu_out);
@@ -910,7 +976,7 @@ fn emit_apply_pivots_loop_gated(
         Vec::new(),
         vec![("body", loop_body)],
     )[0];
-    b.reshape(raw, orig_sh, false)
+    b.reshape(raw, orig_sh, true)
 }
 
 /// Capture-free gated left LU solve (`active_plain` solves `P L U X = B`; `active_adj` solves
@@ -977,13 +1043,13 @@ fn build_linalg_lu_solve() -> ModelFunction {
         let piv_exp = b.expand(pivots, piv_full);
         let b_exp = b.expand(rhs, b_full);
 
-        let neg1 = b.const_i64_vec(&[-1]);
-        let lu3_sh = b.concat(&[neg1, lu_tail], 0);
-        let piv2_sh = b.concat(&[neg1, piv_tail], 0);
-        let b3_sh = b.concat(&[neg1, b_tail], 0);
-        let lu3 = b.reshape(lu_exp, lu3_sh, false);
-        let piv2 = b.reshape(piv_exp, piv2_sh, false);
-        let b3 = b.reshape(b_exp, b3_sh, false);
+        let b_1d = batch_numel_of_mat_1d(&mut b, lu_exp);
+        let lu3_sh = b.concat(&[b_1d, lu_tail], 0);
+        let piv2_sh = b.concat(&[b_1d, piv_tail], 0);
+        let b3_sh = b.concat(&[b_1d, b_tail], 0);
+        let lu3 = b.reshape(lu_exp, lu3_sh, true);
+        let piv2 = b.reshape(piv_exp, piv2_sh, true);
+        let b3 = b.reshape(b_exp, b3_sh, true);
 
         let zero_s = b.const_i64(0);
         let is_right = b.equal(left_i, zero_s);
@@ -1004,7 +1070,7 @@ fn build_linalg_lu_solve() -> ModelFunction {
         let x3 = b.transpose(xt, vec![0, 2, 1]);
 
         let out_sh = b.concat(&[out_batch, b_tail], 0);
-        let out = b.reshape(x3, out_sh, false);
+        let out = b.reshape(x3, out_sh, true);
         b.graph.value_mut(out).set_name(Some("X".to_string()));
         b.graph.mark_value_shape_unknown(out);
         b.graph.mark_value_type_unknown(out);
