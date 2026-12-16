@@ -62,8 +62,6 @@ pub fn supports(target: &str) -> bool {
             | "aten.isclose.default"
             | "aten.equal.default"
             | "aten.bilinear.default"
-            | "aten.complex.default"
-            | "aten.polar.default"
             | "aten.linalg_cross.default"
             | "aten.cross.default"
             | "aten.rrelu_with_noise_functional.default"
@@ -72,7 +70,6 @@ pub fn supports(target: &str) -> bool {
             | "aten.det.default"
             | "aten.linalg_det.default"
             | "aten.logdet.default"
-            | "aten.stft.default"
     )
 }
 
@@ -121,8 +118,6 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
         "aten.isclose.default" => lower_isclose(ctx, false),
         "aten.equal.default" => lower_equal(ctx),
         "aten.bilinear.default" => lower_bilinear(ctx),
-        "aten.complex.default" => lower_complex(ctx),
-        "aten.polar.default" => lower_polar(ctx),
         "aten.linalg_cross.default" | "aten.cross.default" => lower_cross(ctx),
         "aten.rrelu_with_noise_functional.default" => lower_rrelu_with_noise(ctx),
         "aten._grouped_mm.default" => lower_grouped_mm(ctx),
@@ -143,7 +138,6 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             let det = ctx.builder.emit1("Det", vec![Some(x)], dt, Vec::new());
             Ok(vec![ctx.builder.log(det)])
         }
-        "aten.stft.default" => lower_stft(ctx),
         _ => unreachable!(),
     }
 }
@@ -630,7 +624,7 @@ fn lower_diag(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
 }
 
 /// Extract diagonal `offset` along the last two axes of `x` (shape `[..., M, N]` -> `[..., diag_len]`).
-fn extract_diagonal_last2(
+pub(crate) fn extract_diagonal_last2(
     ctx: &mut LoweringCtx<'_, '_>,
     x: ValueId,
     offset: i64,
@@ -1679,55 +1673,6 @@ fn lower_bilinear(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     Ok(vec![out])
 }
 
-/// Lower `aten.complex(real, imag)` -> packed `[..., 2]` complex tensor.
-fn lower_complex(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
-    let real = ctx.tensor_arg("real", 0)?;
-    let imag = ctx.tensor_arg("imag", 1)?;
-    let dt = ctx.builder.dtype(real);
-    let imag_c = ctx.builder.cast(imag, dt);
-    let same_shape = match (
-        ctx.builder.known_shape(real),
-        ctx.builder.known_shape(imag_c),
-    ) {
-        (Some(sr), Some(si)) => sr == si,
-        _ => false,
-    };
-    let (r_ready, i_ready) = if same_shape {
-        (real, imag_c)
-    } else {
-        let zero = ctx.builder.const_scalar(0.0, dt)?;
-        let imag_zero = ctx.builder.mul(imag_c, zero);
-        let b_ref = ctx.builder.add(real, imag_zero);
-        let b_sh = ctx.builder.shape(b_ref, None, None);
-        (
-            ctx.builder.expand(real, b_sh),
-            ctx.builder.expand(imag_c, b_sh),
-        )
-    };
-    let r_u = ctx.builder.unsqueeze(r_ready, &[-1]);
-    let i_u = ctx.builder.unsqueeze(i_ready, &[-1]);
-    let out = ctx.builder.concat(&[r_u, i_u], -1);
-    ctx.builder.mark_complex(out);
-    Ok(vec![out])
-}
-
-/// Lower `aten.polar(abs, angle)` -> packed `[..., 2]` complex tensor `[abs*cos(angle), abs*sin(angle)]`.
-fn lower_polar(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
-    let abs_v = ctx.tensor_arg("abs", 0)?;
-    let angle = ctx.tensor_arg("angle", 1)?;
-    let dt = ctx.builder.dtype(abs_v);
-    let ang_c = ctx.builder.cast(angle, dt);
-    let cos_a = ctx.builder.emit1("Cos", vec![Some(ang_c)], dt, Vec::new());
-    let sin_a = ctx.builder.emit1("Sin", vec![Some(ang_c)], dt, Vec::new());
-    let re_v = ctx.builder.mul(abs_v, cos_a);
-    let im_v = ctx.builder.mul(abs_v, sin_a);
-    let re = ctx.builder.unsqueeze(re_v, &[-1]);
-    let im = ctx.builder.unsqueeze(im_v, &[-1]);
-    let out = ctx.builder.concat(&[re, im], -1);
-    ctx.builder.mark_complex(out);
-    Ok(vec![out])
-}
-
 /// Lower `aten.linalg_cross` and `aten.cross`.
 fn lower_cross(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let a = ctx.tensor_arg("self", 0)?;
@@ -1891,64 +1836,4 @@ fn lower_is_nonzero(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let any_true = ctx.builder.reduce("ReduceMax", as_i64, None, false, false);
     let any_bool = ctx.builder.cast(any_true, DataType::Bool);
     Ok(vec![ctx.builder.and(is_one, any_bool)])
-}
-
-/// Lower `aten.stft.default` -> native ONNX `STFT`.
-fn lower_stft(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
-    let mut x = ctx.tensor_arg("self", 0)?;
-    let n_fft = ctx.int_arg("n_fft", 1, None)?;
-    let hop_length = ctx.opt_int_arg("hop_length", 2)?.unwrap_or(n_fft / 4);
-    let win_length = ctx.opt_int_arg("win_length", 3)?;
-    let window = ctx.opt_tensor_arg("window", 4)?;
-    let normalized = ctx.bool_arg("normalized", 5, Some(false))?;
-    let onesided = ctx.bool_arg("onesided", 6, Some(true))?;
-    let dt = ctx.builder.dtype(x);
-
-    let is_rank1 = ctx.builder.rank(x) == Some(1);
-    if is_rank1 {
-        x = ctx.builder.unsqueeze(x, &[0, -1]);
-    } else {
-        x = ctx.builder.unsqueeze(x, &[-1]);
-    }
-
-    let win_ready = if let Some(w) = window {
-        ctx.builder.cast(w, dt)
-    } else if let Some(wl) = win_length {
-        if wl < n_fft {
-            let left = (n_fft - wl) / 2;
-            let right = n_fft - left - wl;
-            let sh_l = ctx.builder.const_i64_vec(&[left]);
-            let z_l = ctx.builder.constant_of_shape(sh_l, 0.0, dt)?;
-            let sh_w = ctx.builder.const_i64_vec(&[wl]);
-            let ones = ctx.builder.constant_of_shape(sh_w, 1.0, dt)?;
-            let sh_r = ctx.builder.const_i64_vec(&[right]);
-            let z_r = ctx.builder.constant_of_shape(sh_r, 0.0, dt)?;
-            ctx.builder.concat(&[z_l, ones, z_r], 0)
-        } else {
-            let sh_n = ctx.builder.const_i64_vec(&[n_fft]);
-            ctx.builder.constant_of_shape(sh_n, 1.0, dt)?
-        }
-    } else {
-        let sh_n = ctx.builder.const_i64_vec(&[n_fft]);
-        ctx.builder.constant_of_shape(sh_n, 1.0, dt)?
-    };
-
-    let hop_t = ctx.builder.const_i64(hop_length);
-    let dft_t = ctx.builder.const_i64(n_fft);
-    let stft = ctx.builder.emit1(
-        "STFT",
-        vec![Some(x), Some(hop_t), Some(win_ready), Some(dft_t)],
-        dt,
-        vec![("onesided", Attribute::Int(i64::from(onesided)))],
-    );
-    let mut out = ctx.builder.transpose(stft, vec![0, 2, 1, 3]);
-    if is_rank1 {
-        let ax0 = ctx.builder.const_i64_vec(&[0]);
-        out = ctx.builder.squeeze(out, Some(ax0));
-    }
-    if normalized {
-        let scale = ctx.builder.const_scalar((n_fft as f64).sqrt(), dt)?;
-        out = ctx.builder.div(out, scale);
-    }
-    Ok(vec![out])
 }

@@ -419,18 +419,18 @@ fn aggregates_all_unsupported_ops_across_graph() {
             "outputs": [{"as_tensor": {"name": "z"}}],
             "nodes": [
                 {
-                    "target": "torch.ops.aten.fft_rfft.default",
+                    "target": "torch.ops.custom_ext.frobnicate.default",
                     "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "x"}}, "kind": 1}],
                     "outputs": [{"as_tensor": {"name": "y"}}],
                     "metadata": {},
-                    "name": "rfft_node"
+                    "name": "frob_node"
                 },
                 {
-                    "target": "torch.ops.aten.linalg_svd.default",
+                    "target": "torch.ops.custom_ext.quuxify.default",
                     "inputs": [{"name": "A", "arg": {"as_tensor": {"name": "y"}}, "kind": 1}],
                     "outputs": [{"as_tensor": {"name": "z"}}],
                     "metadata": {},
-                    "name": "svd_node"
+                    "name": "quux_node"
                 }
             ],
             "tensor_values": {
@@ -458,14 +458,14 @@ fn aggregates_all_unsupported_ops_across_graph() {
     match &err {
         ImportError::UnsupportedOps(ops) => {
             assert_eq!(ops.len(), 2, "must collect all unsupported ops in one pass");
-            assert_eq!(ops[0].target, "torch.ops.aten.fft_rfft.default");
-            assert_eq!(ops[1].target, "torch.ops.aten.linalg_svd.default");
+            assert_eq!(ops[0].target, "torch.ops.custom_ext.frobnicate.default");
+            assert_eq!(ops[1].target, "torch.ops.custom_ext.quuxify.default");
         }
         other => panic!("expected UnsupportedOps, got {other:?}"),
     }
     let msg = err.to_string();
-    assert!(msg.contains("fft_rfft"));
-    assert!(msg.contains("linalg_svd"));
+    assert!(msg.contains("frobnicate"));
+    assert!(msg.contains("quuxify"));
     assert!(msg.contains("run_decompositions"));
 }
 
