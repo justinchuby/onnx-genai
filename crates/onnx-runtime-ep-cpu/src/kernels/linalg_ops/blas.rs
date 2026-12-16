@@ -134,8 +134,16 @@ impl LinalgFloat for f32 {
             }
             return;
         }
-        let _ = allow_parallel;
-        gemm_tiled_generic(a, b, c, m, k, n);
+        #[cfg(all(not(miri), target_arch = "aarch64"))]
+        {
+            sgemm_neon_fma(a, b, c, m, k, n, allow_parallel);
+            return;
+        }
+        #[allow(unreachable_code)]
+        {
+            let _ = allow_parallel;
+            gemm_tiled_generic(a, b, c, m, k, n);
+        }
     }
 }
 
@@ -207,8 +215,16 @@ impl LinalgFloat for f64 {
             dgemm_avx2_fma(a, b, c, m, k, n, allow_parallel);
             return;
         }
-        let _ = allow_parallel;
-        gemm_tiled_generic(a, b, c, m, k, n);
+        #[cfg(all(not(miri), target_arch = "aarch64"))]
+        {
+            dgemm_neon_fma(a, b, c, m, k, n, allow_parallel);
+            return;
+        }
+        #[allow(unreachable_code)]
+        {
+            let _ = allow_parallel;
+            gemm_tiled_generic(a, b, c, m, k, n);
+        }
     }
 }
 
@@ -339,6 +355,542 @@ fn gemm_tiled_generic<T: LinalgFloat>(a: &[T], b: &[T], c: &mut [T], m: usize, k
     }
 }
 
+#[cfg(all(not(miri), target_arch = "aarch64"))]
+#[inline]
+fn caller_has_standard_fp_mode() -> bool {
+    let fpcr: u64;
+    // SAFETY: `mrs fpcr` is an unprivileged EL0 register read on AArch64.
+    unsafe {
+        std::arch::asm!("mrs {}, fpcr", out(reg) fpcr, options(nomem, nostack, preserves_flags));
+    }
+    // RMode[23:22], FZ[24], DN[25], AHP[26], FZ16[19], AH[1], FIZ[0] must all be 0.
+    (fpcr & ((3 << 22) | (1 << 24) | (1 << 25) | (1 << 26) | (1 << 19) | (1 << 1) | 1)) == 0
+}
+
+#[cfg(all(not(miri), target_arch = "x86_64"))]
+#[inline]
+fn caller_has_standard_fp_mode() -> bool {
+    let mut mxcsr = 0u32;
+    // SAFETY: `stmxcsr` writes the 32-bit MXCSR to a valid stack slot (SSE2 is baseline on x86_64).
+    unsafe {
+        std::arch::asm!(
+            "stmxcsr [{}]",
+            in(reg) &mut mxcsr,
+            options(nostack, preserves_flags),
+        );
+    }
+    // DAZ[6], RC[14:13] (RNE == 0), and FTZ[15] must all be 0.
+    (mxcsr & ((1 << 6) | (3 << 13) | (1 << 15))) == 0
+}
+
+#[cfg(all(not(miri), target_arch = "x86"))]
+#[inline]
+fn caller_has_standard_fp_mode() -> bool {
+    false
+}
+
+/// Validate contiguous GEMM dimensions and dispatch row strips serially or
+/// across workers (`MC = 64` row blocks).
+#[cfg(all(
+    not(miri),
+    any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn dispatch_gemm_row_strips<T: LinalgFloat>(
+    a: &[T],
+    b: &[T],
+    c: &mut [T],
+    m: usize,
+    k: usize,
+    n: usize,
+    allow_parallel: bool,
+    run_strip: impl Fn(&[T], &[T], &mut [T], usize, usize, usize) + Sync,
+) {
+    let a_len = m.checked_mul(k).expect("GEMM A dimensions overflow");
+    let b_len = k.checked_mul(n).expect("GEMM B dimensions overflow");
+    let c_len = m.checked_mul(n).expect("GEMM C dimensions overflow");
+    assert!(
+        a.len() >= a_len && b.len() >= b_len && c.len() >= c_len,
+        "GEMM buffer too small: a={} (need {a_len}), b={} (need {b_len}), c={} (need {c_len})",
+        a.len(),
+        b.len(),
+        c.len(),
+    );
+
+    let a = &a[..a_len];
+    let b = &b[..b_len];
+    let c = &mut c[..c_len];
+    c.fill(T::ZERO);
+
+    const MC: usize = 64;
+    let work = m.saturating_mul(n).saturating_mul(k);
+    if allow_parallel
+        && work >= 131_072
+        && m >= 2 * MC
+        && caller_has_standard_fp_mode()
+        && !crate::task_runtime::in_task()
+    {
+        if crate::kernels::decoded_projection::in_explicit_rayon_pool() {
+            use rayon::prelude::*;
+            c.par_chunks_mut(MC * n)
+                .enumerate()
+                .for_each(|(block_idx, c_chunk)| {
+                    let i0 = block_idx * MC;
+                    let rows = c_chunk.len() / n;
+                    run_strip(&a[i0 * k..(i0 + rows) * k], b, c_chunk, rows, k, n);
+                });
+        } else {
+            crate::task_runtime::chunk_runs_mut(c, n, MC, |first_row, c_chunk| {
+                let rows = c_chunk.len() / n;
+                run_strip(
+                    &a[first_row * k..(first_row + rows) * k],
+                    b,
+                    c_chunk,
+                    rows,
+                    k,
+                    n,
+                );
+            });
+        }
+    } else {
+        run_strip(a, b, c, m, k, n);
+    }
+}
+
+/// AArch64 NEON + FMA cache-blocked `4×8` f32 SGEMM (`c = a @ b`).
+#[cfg(all(not(miri), target_arch = "aarch64"))]
+fn sgemm_neon_fma(
+    a: &[f32],
+    b: &[f32],
+    c: &mut [f32],
+    m: usize,
+    k: usize,
+    n: usize,
+    allow_parallel: bool,
+) {
+    dispatch_gemm_row_strips(
+        a,
+        b,
+        c,
+        m,
+        k,
+        n,
+        allow_parallel,
+        |a_s, b_s, c_s, r, k, n| {
+            // SAFETY: NEON + FMA are mandatory baseline features on AArch64, and
+            // `dispatch_gemm_row_strips` verified all slice extents.
+            unsafe { sgemm_neon_fma_strip(a_s, b_s, c_s, r, k, n) };
+        },
+    );
+}
+
+#[cfg(all(not(miri), target_arch = "aarch64"))]
+#[target_feature(enable = "neon")]
+unsafe fn sgemm_neon_fma_strip(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize) {
+    use std::arch::aarch64::*;
+
+    assert!(
+        a.len() >= m * k && b.len() >= k * n && c.len() >= m * n,
+        "sgemm_neon_fma_strip buffer length invariant violated"
+    );
+
+    const KC: usize = 64;
+    const NC: usize = 64;
+
+    let a_base = a.as_ptr();
+    let b_base = b.as_ptr();
+    let c_base = c.as_mut_ptr();
+
+    let mut p0 = 0;
+    while p0 < k {
+        let p_end = (p0 + KC).min(k);
+        let mut j0 = 0;
+        while j0 < n {
+            let j_end = (j0 + NC).min(n);
+
+            let mut i = 0;
+            while i + 4 <= m {
+                let mut j = j0;
+                while j + 8 <= j_end {
+                    let c0 = unsafe { c_base.add(i * n + j) };
+                    let c1 = unsafe { c_base.add((i + 1) * n + j) };
+                    let c2 = unsafe { c_base.add((i + 2) * n + j) };
+                    let c3 = unsafe { c_base.add((i + 3) * n + j) };
+
+                    let mut acc00 = unsafe { vld1q_f32(c0) };
+                    let mut acc01 = unsafe { vld1q_f32(c0.add(4)) };
+                    let mut acc10 = unsafe { vld1q_f32(c1) };
+                    let mut acc11 = unsafe { vld1q_f32(c1.add(4)) };
+                    let mut acc20 = unsafe { vld1q_f32(c2) };
+                    let mut acc21 = unsafe { vld1q_f32(c2.add(4)) };
+                    let mut acc30 = unsafe { vld1q_f32(c3) };
+                    let mut acc31 = unsafe { vld1q_f32(c3.add(4)) };
+
+                    for p in p0..p_end {
+                        let bp = unsafe { b_base.add(p * n + j) };
+                        let bv0 = unsafe { vld1q_f32(bp) };
+                        let bv1 = unsafe { vld1q_f32(bp.add(4)) };
+
+                        let a0 = unsafe { *a_base.add(i * k + p) };
+                        acc00 = vfmaq_n_f32(acc00, bv0, a0);
+                        acc01 = vfmaq_n_f32(acc01, bv1, a0);
+
+                        let a1 = unsafe { *a_base.add((i + 1) * k + p) };
+                        acc10 = vfmaq_n_f32(acc10, bv0, a1);
+                        acc11 = vfmaq_n_f32(acc11, bv1, a1);
+
+                        let a2 = unsafe { *a_base.add((i + 2) * k + p) };
+                        acc20 = vfmaq_n_f32(acc20, bv0, a2);
+                        acc21 = vfmaq_n_f32(acc21, bv1, a2);
+
+                        let a3 = unsafe { *a_base.add((i + 3) * k + p) };
+                        acc30 = vfmaq_n_f32(acc30, bv0, a3);
+                        acc31 = vfmaq_n_f32(acc31, bv1, a3);
+                    }
+
+                    unsafe {
+                        vst1q_f32(c0, acc00);
+                        vst1q_f32(c0.add(4), acc01);
+                        vst1q_f32(c1, acc10);
+                        vst1q_f32(c1.add(4), acc11);
+                        vst1q_f32(c2, acc20);
+                        vst1q_f32(c2.add(4), acc21);
+                        vst1q_f32(c3, acc30);
+                        vst1q_f32(c3.add(4), acc31);
+                    }
+                    j += 8;
+                }
+                while j + 4 <= j_end {
+                    let c0 = unsafe { c_base.add(i * n + j) };
+                    let c1 = unsafe { c_base.add((i + 1) * n + j) };
+                    let c2 = unsafe { c_base.add((i + 2) * n + j) };
+                    let c3 = unsafe { c_base.add((i + 3) * n + j) };
+
+                    let mut acc0 = unsafe { vld1q_f32(c0) };
+                    let mut acc1 = unsafe { vld1q_f32(c1) };
+                    let mut acc2 = unsafe { vld1q_f32(c2) };
+                    let mut acc3 = unsafe { vld1q_f32(c3) };
+
+                    for p in p0..p_end {
+                        let bv = unsafe { vld1q_f32(b_base.add(p * n + j)) };
+                        acc0 = vfmaq_n_f32(acc0, bv, unsafe { *a_base.add(i * k + p) });
+                        acc1 = vfmaq_n_f32(acc1, bv, unsafe { *a_base.add((i + 1) * k + p) });
+                        acc2 = vfmaq_n_f32(acc2, bv, unsafe { *a_base.add((i + 2) * k + p) });
+                        acc3 = vfmaq_n_f32(acc3, bv, unsafe { *a_base.add((i + 3) * k + p) });
+                    }
+
+                    unsafe {
+                        vst1q_f32(c0, acc0);
+                        vst1q_f32(c1, acc1);
+                        vst1q_f32(c2, acc2);
+                        vst1q_f32(c3, acc3);
+                    }
+                    j += 4;
+                }
+                if j < j_end {
+                    for row in i..i + 4 {
+                        for p in p0..p_end {
+                            let av = unsafe { *a_base.add(row * k + p) };
+                            for col in j..j_end {
+                                unsafe {
+                                    let dst = c_base.add(row * n + col);
+                                    *dst = av.mul_add(*b_base.add(p * n + col), *dst);
+                                }
+                            }
+                        }
+                    }
+                }
+                i += 4;
+            }
+            while i < m {
+                let mut j = j0;
+                while j + 4 <= j_end {
+                    let cp = unsafe { c_base.add(i * n + j) };
+                    let mut acc = unsafe { vld1q_f32(cp) };
+                    for p in p0..p_end {
+                        let bv = unsafe { vld1q_f32(b_base.add(p * n + j)) };
+                        acc = vfmaq_n_f32(acc, bv, unsafe { *a_base.add(i * k + p) });
+                    }
+                    unsafe { vst1q_f32(cp, acc) };
+                    j += 4;
+                }
+                if j < j_end {
+                    for p in p0..p_end {
+                        let av = unsafe { *a_base.add(i * k + p) };
+                        for col in j..j_end {
+                            unsafe {
+                                let dst = c_base.add(i * n + col);
+                                *dst = av.mul_add(*b_base.add(p * n + col), *dst);
+                            }
+                        }
+                    }
+                }
+                i += 1;
+            }
+
+            j0 = j_end;
+        }
+        p0 = p_end;
+    }
+}
+
+/// AArch64 NEON + FMA cache-blocked `4×8` f64 DGEMM (`c = a @ b`).
+#[cfg(all(not(miri), target_arch = "aarch64"))]
+fn dgemm_neon_fma(
+    a: &[f64],
+    b: &[f64],
+    c: &mut [f64],
+    m: usize,
+    k: usize,
+    n: usize,
+    allow_parallel: bool,
+) {
+    dispatch_gemm_row_strips(
+        a,
+        b,
+        c,
+        m,
+        k,
+        n,
+        allow_parallel,
+        |a_s, b_s, c_s, r, k, n| {
+            // SAFETY: NEON + FMA are mandatory baseline features on AArch64, and
+            // `dispatch_gemm_row_strips` verified all slice extents.
+            unsafe { dgemm_neon_fma_strip(a_s, b_s, c_s, r, k, n) };
+        },
+    );
+}
+
+#[cfg(all(not(miri), target_arch = "aarch64"))]
+#[target_feature(enable = "neon")]
+unsafe fn dgemm_neon_fma_strip(a: &[f64], b: &[f64], c: &mut [f64], m: usize, k: usize, n: usize) {
+    use std::arch::aarch64::*;
+
+    assert!(
+        a.len() >= m * k && b.len() >= k * n && c.len() >= m * n,
+        "dgemm_neon_fma_strip buffer length invariant violated"
+    );
+
+    const KC: usize = 64;
+    const NC: usize = 64;
+
+    let a_base = a.as_ptr();
+    let b_base = b.as_ptr();
+    let c_base = c.as_mut_ptr();
+
+    let mut p0 = 0;
+    while p0 < k {
+        let p_end = (p0 + KC).min(k);
+        let mut j0 = 0;
+        while j0 < n {
+            let j_end = (j0 + NC).min(n);
+
+            let mut i = 0;
+            while i + 4 <= m {
+                let mut j = j0;
+                while j + 8 <= j_end {
+                    let c0 = unsafe { c_base.add(i * n + j) };
+                    let c1 = unsafe { c_base.add((i + 1) * n + j) };
+                    let c2 = unsafe { c_base.add((i + 2) * n + j) };
+                    let c3 = unsafe { c_base.add((i + 3) * n + j) };
+
+                    let mut acc00 = unsafe { vld1q_f64(c0) };
+                    let mut acc01 = unsafe { vld1q_f64(c0.add(2)) };
+                    let mut acc02 = unsafe { vld1q_f64(c0.add(4)) };
+                    let mut acc03 = unsafe { vld1q_f64(c0.add(6)) };
+
+                    let mut acc10 = unsafe { vld1q_f64(c1) };
+                    let mut acc11 = unsafe { vld1q_f64(c1.add(2)) };
+                    let mut acc12 = unsafe { vld1q_f64(c1.add(4)) };
+                    let mut acc13 = unsafe { vld1q_f64(c1.add(6)) };
+
+                    let mut acc20 = unsafe { vld1q_f64(c2) };
+                    let mut acc21 = unsafe { vld1q_f64(c2.add(2)) };
+                    let mut acc22 = unsafe { vld1q_f64(c2.add(4)) };
+                    let mut acc23 = unsafe { vld1q_f64(c2.add(6)) };
+
+                    let mut acc30 = unsafe { vld1q_f64(c3) };
+                    let mut acc31 = unsafe { vld1q_f64(c3.add(2)) };
+                    let mut acc32 = unsafe { vld1q_f64(c3.add(4)) };
+                    let mut acc33 = unsafe { vld1q_f64(c3.add(6)) };
+
+                    for p in p0..p_end {
+                        let bp = unsafe { b_base.add(p * n + j) };
+                        let bv0 = unsafe { vld1q_f64(bp) };
+                        let bv1 = unsafe { vld1q_f64(bp.add(2)) };
+                        let bv2 = unsafe { vld1q_f64(bp.add(4)) };
+                        let bv3 = unsafe { vld1q_f64(bp.add(6)) };
+
+                        let a0 = unsafe { *a_base.add(i * k + p) };
+                        acc00 = vfmaq_n_f64(acc00, bv0, a0);
+                        acc01 = vfmaq_n_f64(acc01, bv1, a0);
+                        acc02 = vfmaq_n_f64(acc02, bv2, a0);
+                        acc03 = vfmaq_n_f64(acc03, bv3, a0);
+
+                        let a1 = unsafe { *a_base.add((i + 1) * k + p) };
+                        acc10 = vfmaq_n_f64(acc10, bv0, a1);
+                        acc11 = vfmaq_n_f64(acc11, bv1, a1);
+                        acc12 = vfmaq_n_f64(acc12, bv2, a1);
+                        acc13 = vfmaq_n_f64(acc13, bv3, a1);
+
+                        let a2 = unsafe { *a_base.add((i + 2) * k + p) };
+                        acc20 = vfmaq_n_f64(acc20, bv0, a2);
+                        acc21 = vfmaq_n_f64(acc21, bv1, a2);
+                        acc22 = vfmaq_n_f64(acc22, bv2, a2);
+                        acc23 = vfmaq_n_f64(acc23, bv3, a2);
+
+                        let a3 = unsafe { *a_base.add((i + 3) * k + p) };
+                        acc30 = vfmaq_n_f64(acc30, bv0, a3);
+                        acc31 = vfmaq_n_f64(acc31, bv1, a3);
+                        acc32 = vfmaq_n_f64(acc32, bv2, a3);
+                        acc33 = vfmaq_n_f64(acc33, bv3, a3);
+                    }
+
+                    unsafe {
+                        vst1q_f64(c0, acc00);
+                        vst1q_f64(c0.add(2), acc01);
+                        vst1q_f64(c0.add(4), acc02);
+                        vst1q_f64(c0.add(6), acc03);
+
+                        vst1q_f64(c1, acc10);
+                        vst1q_f64(c1.add(2), acc11);
+                        vst1q_f64(c1.add(4), acc12);
+                        vst1q_f64(c1.add(6), acc13);
+
+                        vst1q_f64(c2, acc20);
+                        vst1q_f64(c2.add(2), acc21);
+                        vst1q_f64(c2.add(4), acc22);
+                        vst1q_f64(c2.add(6), acc23);
+
+                        vst1q_f64(c3, acc30);
+                        vst1q_f64(c3.add(2), acc31);
+                        vst1q_f64(c3.add(4), acc32);
+                        vst1q_f64(c3.add(6), acc33);
+                    }
+                    j += 8;
+                }
+                while j + 4 <= j_end {
+                    let c0 = unsafe { c_base.add(i * n + j) };
+                    let c1 = unsafe { c_base.add((i + 1) * n + j) };
+                    let c2 = unsafe { c_base.add((i + 2) * n + j) };
+                    let c3 = unsafe { c_base.add((i + 3) * n + j) };
+
+                    let mut acc00 = unsafe { vld1q_f64(c0) };
+                    let mut acc01 = unsafe { vld1q_f64(c0.add(2)) };
+                    let mut acc10 = unsafe { vld1q_f64(c1) };
+                    let mut acc11 = unsafe { vld1q_f64(c1.add(2)) };
+                    let mut acc20 = unsafe { vld1q_f64(c2) };
+                    let mut acc21 = unsafe { vld1q_f64(c2.add(2)) };
+                    let mut acc30 = unsafe { vld1q_f64(c3) };
+                    let mut acc31 = unsafe { vld1q_f64(c3.add(2)) };
+
+                    for p in p0..p_end {
+                        let bp = unsafe { b_base.add(p * n + j) };
+                        let bv0 = unsafe { vld1q_f64(bp) };
+                        let bv1 = unsafe { vld1q_f64(bp.add(2)) };
+
+                        let a0 = unsafe { *a_base.add(i * k + p) };
+                        acc00 = vfmaq_n_f64(acc00, bv0, a0);
+                        acc01 = vfmaq_n_f64(acc01, bv1, a0);
+
+                        let a1 = unsafe { *a_base.add((i + 1) * k + p) };
+                        acc10 = vfmaq_n_f64(acc10, bv0, a1);
+                        acc11 = vfmaq_n_f64(acc11, bv1, a1);
+
+                        let a2 = unsafe { *a_base.add((i + 2) * k + p) };
+                        acc20 = vfmaq_n_f64(acc20, bv0, a2);
+                        acc21 = vfmaq_n_f64(acc21, bv1, a2);
+
+                        let a3 = unsafe { *a_base.add((i + 3) * k + p) };
+                        acc30 = vfmaq_n_f64(acc30, bv0, a3);
+                        acc31 = vfmaq_n_f64(acc31, bv1, a3);
+                    }
+
+                    unsafe {
+                        vst1q_f64(c0, acc00);
+                        vst1q_f64(c0.add(2), acc01);
+                        vst1q_f64(c1, acc10);
+                        vst1q_f64(c1.add(2), acc11);
+                        vst1q_f64(c2, acc20);
+                        vst1q_f64(c2.add(2), acc21);
+                        vst1q_f64(c3, acc30);
+                        vst1q_f64(c3.add(2), acc31);
+                    }
+                    j += 4;
+                }
+                while j + 2 <= j_end {
+                    let c0 = unsafe { c_base.add(i * n + j) };
+                    let c1 = unsafe { c_base.add((i + 1) * n + j) };
+                    let c2 = unsafe { c_base.add((i + 2) * n + j) };
+                    let c3 = unsafe { c_base.add((i + 3) * n + j) };
+
+                    let mut acc0 = unsafe { vld1q_f64(c0) };
+                    let mut acc1 = unsafe { vld1q_f64(c1) };
+                    let mut acc2 = unsafe { vld1q_f64(c2) };
+                    let mut acc3 = unsafe { vld1q_f64(c3) };
+
+                    for p in p0..p_end {
+                        let bv = unsafe { vld1q_f64(b_base.add(p * n + j)) };
+                        acc0 = vfmaq_n_f64(acc0, bv, unsafe { *a_base.add(i * k + p) });
+                        acc1 = vfmaq_n_f64(acc1, bv, unsafe { *a_base.add((i + 1) * k + p) });
+                        acc2 = vfmaq_n_f64(acc2, bv, unsafe { *a_base.add((i + 2) * k + p) });
+                        acc3 = vfmaq_n_f64(acc3, bv, unsafe { *a_base.add((i + 3) * k + p) });
+                    }
+
+                    unsafe {
+                        vst1q_f64(c0, acc0);
+                        vst1q_f64(c1, acc1);
+                        vst1q_f64(c2, acc2);
+                        vst1q_f64(c3, acc3);
+                    }
+                    j += 2;
+                }
+                if j < j_end {
+                    for row in i..i + 4 {
+                        for p in p0..p_end {
+                            let av = unsafe { *a_base.add(row * k + p) };
+                            for col in j..j_end {
+                                unsafe {
+                                    let dst = c_base.add(row * n + col);
+                                    *dst = av.mul_add(*b_base.add(p * n + col), *dst);
+                                }
+                            }
+                        }
+                    }
+                }
+                i += 4;
+            }
+            while i < m {
+                let mut j = j0;
+                while j + 2 <= j_end {
+                    let cp = unsafe { c_base.add(i * n + j) };
+                    let mut acc = unsafe { vld1q_f64(cp) };
+                    for p in p0..p_end {
+                        let bv = unsafe { vld1q_f64(b_base.add(p * n + j)) };
+                        acc = vfmaq_n_f64(acc, bv, unsafe { *a_base.add(i * k + p) });
+                    }
+                    unsafe { vst1q_f64(cp, acc) };
+                    j += 2;
+                }
+                if j < j_end {
+                    for p in p0..p_end {
+                        let av = unsafe { *a_base.add(i * k + p) };
+                        for col in j..j_end {
+                            unsafe {
+                                let dst = c_base.add(i * n + col);
+                                *dst = av.mul_add(*b_base.add(p * n + col), *dst);
+                            }
+                        }
+                    }
+                }
+                i += 1;
+            }
+
+            j0 = j_end;
+        }
+        p0 = p_end;
+    }
+}
+
 /// AVX2 + FMA cache-blocked `4×8` f64 DGEMM (`c = a @ b`).
 #[cfg(all(not(miri), any(target_arch = "x86", target_arch = "x86_64")))]
 fn dgemm_avx2_fma(
@@ -350,26 +902,20 @@ fn dgemm_avx2_fma(
     n: usize,
     allow_parallel: bool,
 ) {
-    use rayon::prelude::*;
-
-    c[..m * n].fill(0.0);
-
-    const MC: usize = 64;
-    let work = m.saturating_mul(n).saturating_mul(k);
-    if allow_parallel && work >= 131_072 && m >= 32 {
-        c.par_chunks_mut(MC * n)
-            .enumerate()
-            .for_each(|(block_idx, c_chunk)| {
-                let i0 = block_idx * MC;
-                let rows = c_chunk.len() / n;
-                let a_chunk = &a[i0 * k..(i0 + rows) * k];
-                // SAFETY: caller verified `has_simd_x86()` (AVX2 + FMA).
-                unsafe { dgemm_avx2_fma_strip(a_chunk, b, c_chunk, rows, k, n) };
-            });
-    } else {
-        // SAFETY: caller verified `has_simd_x86()` (AVX2 + FMA).
-        unsafe { dgemm_avx2_fma_strip(a, b, c, m, k, n) };
-    }
+    dispatch_gemm_row_strips(
+        a,
+        b,
+        c,
+        m,
+        k,
+        n,
+        allow_parallel,
+        |a_s, b_s, c_s, r, k, n| {
+            // SAFETY: caller verified `has_simd_x86()` (AVX2 + FMA), and
+            // `dispatch_gemm_row_strips` verified all slice extents.
+            unsafe { dgemm_avx2_fma_strip(a_s, b_s, c_s, r, k, n) };
+        },
+    );
 }
 
 #[cfg(all(not(miri), any(target_arch = "x86", target_arch = "x86_64")))]
@@ -379,6 +925,11 @@ unsafe fn dgemm_avx2_fma_strip(a: &[f64], b: &[f64], c: &mut [f64], m: usize, k:
     use std::arch::x86::*;
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
+
+    assert!(
+        a.len() >= m * k && b.len() >= k * n && c.len() >= m * n,
+        "dgemm_avx2_fma_strip buffer length invariant violated"
+    );
 
     const KC: usize = 64;
     const NC: usize = 64;
@@ -943,6 +1494,7 @@ pub(crate) fn trsm_blocked<T: LinalgFloat>(
         }
     } else if !eff_upper {
         // Solve X @ M = X where M = op(A) is lower triangular (`X` is `rhs × n`).
+        let mut x_panel = Vec::new();
         let mut end = n;
         while end > 0 {
             let jb = nb.min(end);
@@ -968,9 +1520,9 @@ pub(crate) fn trsm_blocked<T: LinalgFloat>(
             }
             if j > 0 {
                 // X[:, 0..j] -= X[:, j..j+jb] @ M[j..j+jb, 0..j].
-                // Copy X[:, j..j+jb] into a temporary buffer since X[:, 0..j] and X[:, j..j+jb]
+                // Copy X[:, j..j+jb] into a reused panel buffer since X[:, 0..j] and X[:, j..j+jb]
                 // overlap the same backing slice.
-                let mut x_panel = vec![T::ZERO; rhs * jb];
+                x_panel.resize(rhs * jb, T::ZERO);
                 for row in 0..rhs {
                     x_panel[row * jb..(row + 1) * jb]
                         .copy_from_slice(&x[row * ldx + j..row * ldx + j + jb]);
@@ -998,6 +1550,7 @@ pub(crate) fn trsm_blocked<T: LinalgFloat>(
         }
     } else {
         // Solve X @ M = X where M = op(A) is upper triangular (`X` is `rhs × n`).
+        let mut x_panel = Vec::new();
         let mut j = 0;
         while j < n {
             let jb = nb.min(n - j);
@@ -1022,7 +1575,7 @@ pub(crate) fn trsm_blocked<T: LinalgFloat>(
             }
             let rem = n - j - jb;
             if rem > 0 {
-                let mut x_panel = vec![T::ZERO; rhs * jb];
+                x_panel.resize(rhs * jb, T::ZERO);
                 for row in 0..rhs {
                     x_panel[row * jb..(row + 1) * jb]
                         .copy_from_slice(&x[row * ldx + j..row * ldx + j + jb]);
@@ -1051,6 +1604,76 @@ pub(crate) fn trsm_blocked<T: LinalgFloat>(
                 );
             }
             j += jb;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gen_f64(seed: u64, len: usize) -> Vec<f64> {
+        let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        (0..len)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let u = ((s >> 11) as f64) / ((1u64 << 53) as f64);
+                2.0 * u - 1.0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn gemm_contiguous_f32_and_f64_match_generic_across_tails_and_parallel_thresholds() {
+        for &(m, k, n) in &[
+            (1, 1, 1),
+            (3, 7, 5),
+            (4, 13, 9),
+            (7, 65, 15),
+            (33, 70, 67),
+            (71, 73, 69),
+            // `m >= 2 * MC (128)` forces real multi-worker fan-out in `task_runtime`.
+            (133, 69, 67),
+        ] {
+            let a64 = gen_f64(0x100 + m as u64, m * k);
+            let b64 = gen_f64(0x200 + n as u64, k * n);
+            let mut ref64 = vec![f64::NAN; m * n];
+            gemm_tiled_generic(&a64, &b64, &mut ref64, m, k, n);
+            for allow_parallel in [false, true] {
+                let mut got64 = vec![f64::NAN; m * n];
+                f64::gemm_contiguous(&a64, &b64, &mut got64, m, k, n, allow_parallel);
+                for (idx, (&g, &r)) in got64.iter().zip(&ref64).enumerate() {
+                    assert_eq!(
+                        g.to_bits(),
+                        r.to_bits(),
+                        "f64 bit mismatch at ({m},{k},{n}) par={allow_parallel} idx={idx}: got={g} ref={r}"
+                    );
+                }
+            }
+
+            let a32: Vec<f32> = a64.iter().map(|&v| v as f32).collect();
+            let b32: Vec<f32> = b64.iter().map(|&v| v as f32).collect();
+            let mut ref32 = vec![f32::NAN; m * n];
+            gemm_tiled_generic(&a32, &b32, &mut ref32, m, k, n);
+            for allow_parallel in [false, true] {
+                let mut got32 = vec![f32::NAN; m * n];
+                f32::gemm_contiguous(&a32, &b32, &mut got32, m, k, n, allow_parallel);
+                let tol = 1e-4f32 * (k as f32).sqrt();
+                for (idx, (&g, &r)) in got32.iter().zip(&ref32).enumerate() {
+                    assert!(
+                        (g - r).abs() <= tol,
+                        "f32 mismatch at ({m},{k},{n}) par={allow_parallel} idx={idx}: got={g} ref={r}"
+                    );
+                    #[cfg(all(not(miri), target_arch = "aarch64"))]
+                    assert_eq!(
+                        g.to_bits(),
+                        r.to_bits(),
+                        "aarch64 NEON f32 must be bit-identical to FMA generic at ({m},{k},{n}) par={allow_parallel} idx={idx}"
+                    );
+                }
+            }
         }
     }
 }
