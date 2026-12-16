@@ -198,15 +198,14 @@ impl FusedMatMulBiasKernel {
         let direct = Self::direct_output_is_eligible(inputs, outputs);
         let dtype = outputs[0].dtype;
         let out_shape = outputs[0].shape.to_vec();
+        // Bias conversion and shape validation must finish before `with_output`
+        // touches a direct output buffer.
+        let bias = to_dense_f32_widen("FusedMatMulBias", &inputs[2])?;
+        let _geometry = super::matmul::matmul_geometry(&inputs[0], &inputs[1])?;
         // SAFETY: Direct includes A/B/bias disjointness from the live output;
         // otherwise the complete result is staged until successful publication.
         unsafe {
             result.with_output("FusedMatMulBias", &mut outputs[0], |out, execution| {
-                // Bias conversion must finish before direct output is written.
-                let bias = to_dense_f32_widen("FusedMatMulBias", &inputs[2])?;
-                // Shape validation remains unconditional; only platform fast paths
-                // consume the returned geometry.
-                let _geometry = super::matmul::matmul_geometry(&inputs[0], &inputs[1])?;
                 #[cfg_attr(
                     not(any(
                         target_os = "macos",
@@ -236,6 +235,7 @@ impl FusedMatMulBiasKernel {
                         HalfFormat::F16,
                     )? {
                         let activation = self.prepack.dense(0, &inputs[0])?;
+                        let out = out.initialized();
                         out.fill(0.0);
                         neon_gemv_f16_col_parallel(
                             &activation,
@@ -287,6 +287,7 @@ impl FusedMatMulBiasKernel {
                         )?;
                     }
                 }
+                let out = out.initialized();
                 round_projection_boundary(out, inputs, dtype);
                 let bias_shape = inputs[2].shape;
                 if bias_shape.len() == 1
