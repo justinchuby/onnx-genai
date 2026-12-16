@@ -473,7 +473,13 @@ fn packed_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
                 "half weight dtype disagrees with projection metadata".into(),
             ));
         }
-        (shape, DataType::Float32)
+        let out_dtype = match ctx.node.attr("output_dtype").and_then(Attribute::as_int) {
+            Some(code) => DataType::from_onnx(code as i32)
+                .filter(|&dt| onnx_runtime_ir::gguf_functions::is_float_compute_dtype(dt))
+                .ok_or_else(|| invalid("output_dtype must be FLOAT, FLOAT16 or BFLOAT16".into()))?,
+            None => DataType::Float32,
+        };
+        (shape, out_dtype)
     } else {
         let metadata =
             onnx_runtime_ir::dequantize_packed::Metadata::from_node(ctx.node).map_err(invalid)?;
@@ -501,11 +507,11 @@ fn packed_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     }
     if ctx
         .input_dtype(0)
-        .is_some_and(|dtype| dtype != output_dtype)
+        .is_some_and(|dtype| !onnx_runtime_ir::gguf_functions::is_float_compute_dtype(dtype))
     {
         return Err(ShapeInferError::Invalid {
             op: ctx.node.op_type.clone(),
-            detail: "activation dtype must match the decoded weight dtype".into(),
+            detail: "activation dtype must be FLOAT, FLOAT16 or BFLOAT16".into(),
         });
     }
     *last = DimExpr::constant(n as i64);
@@ -1259,63 +1265,94 @@ fn inverse(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 }
 
 fn gguf_local_projection(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
-    use onnx_runtime_ir::{dequantize_packed::Metadata, gguf_functions};
-    let Some(specialized) = gguf_functions::specialize_packed_mul_mat(ctx.node)
-        .or_else(|| gguf_functions::specialize_packed_expert_mlp(ctx.node))
-        .or_else(|| gguf_functions::specialize_packed_routed(ctx.node))
-    else {
-        // The host must verify the function body before using its specialization.
+    use onnx_runtime_ir::gguf_functions::{self, VerifiedGgufOp};
+    let Some(spec) = gguf_functions::parse_verified(ctx.node) else {
+        // The host must verify the function body before inferring from its contract.
         return Ok(());
     };
-    let Some(mut shape) = ctx.input_shape(0).map(<[DimExpr]>::to_vec) else {
-        return Ok(());
-    };
-    if specialized.op_type == onnx_runtime_ir::quantized_grouped::PACKED_EXPERT_MLP_OP {
-        let [tokens, _] = shape.as_slice() else {
-            return Err(ShapeInferError::Invalid {
-                op: ctx.node.op_type.clone(),
-                detail: "expert activation requires rank two".into(),
-            });
-        };
-        let width = specialized
-            .attr("down_shape")
-            .and_then(onnx_runtime_ir::Attribute::as_ints)
-            .expect("verified expert projection has down geometry")[1];
-        shape = vec![tokens.clone(), DimExpr::constant(width)];
-    } else if matches!(
-        specialized.op_type.as_str(),
-        onnx_runtime_ir::quantized_grouped::PACKED_OP
-            | onnx_runtime_ir::quantized_grouped::PACKED_SWIGLU_OP
-    ) {
-        let Some([rows, selections]) = ctx.input_shape(2) else {
-            return Ok(());
-        };
-        let metadata =
-            Metadata::from_node(&specialized).map_err(|detail| ShapeInferError::Invalid {
-                op: ctx.node.op_type.clone(),
-                detail,
-            })?;
-        shape = vec![
-            rows.clone(),
-            selections.clone(),
-            DimExpr::constant(metadata.shape()[1] as i64),
-        ];
-    } else {
-        let metadata =
-            Metadata::from_node(&specialized).map_err(|detail| ShapeInferError::Invalid {
-                op: ctx.node.op_type.clone(),
-                detail,
-            })?;
-        let Some(last) = shape.last_mut() else {
-            return Err(ShapeInferError::Invalid {
-                op: ctx.node.op_type.clone(),
-                detail: "activation requires a final K dimension".into(),
-            });
-        };
-        *last = DimExpr::constant(metadata.shape()[0] as i64);
+    let output_dtype = spec.output_dtype();
+    match spec {
+        VerifiedGgufOp::PackedDequantize(cfg) => {
+            let shape = cfg.shape.into_iter().map(DimExpr::constant).collect();
+            ctx.set_output(0, output_dtype, shape);
+            Ok(())
+        }
+        VerifiedGgufOp::PackedGetRows(cfg) => {
+            let Some(ids_shape) = ctx.input_shape(1) else {
+                return Ok(());
+            };
+            let Some(&width) = cfg.shape.last() else {
+                return Err(ShapeInferError::Invalid {
+                    op: ctx.node.op_type.clone(),
+                    detail: "GetRows bank shape must have rank >= 2".into(),
+                });
+            };
+            let mut shape = ids_shape.to_vec();
+            shape.push(DimExpr::constant(width));
+            ctx.set_output(0, output_dtype, shape);
+            Ok(())
+        }
+        VerifiedGgufOp::PackedExpertMlp { config, .. } => {
+            let Some(x_shape) = ctx.input_shape(0) else {
+                return Ok(());
+            };
+            let [tokens, _] = x_shape else {
+                return Err(ShapeInferError::Invalid {
+                    op: ctx.node.op_type.clone(),
+                    detail: "expert activation requires rank two".into(),
+                });
+            };
+            ctx.set_output(
+                0,
+                output_dtype,
+                vec![tokens.clone(), DimExpr::constant(config.width)],
+            );
+            Ok(())
+        }
+        VerifiedGgufOp::PackedRouted { config, .. } => {
+            let Some([rows, selections]) = ctx.input_shape(2) else {
+                return Ok(());
+            };
+            ctx.set_output(
+                0,
+                output_dtype,
+                vec![
+                    rows.clone(),
+                    selections.clone(),
+                    DimExpr::constant(config.shape[1]),
+                ],
+            );
+            Ok(())
+        }
+        VerifiedGgufOp::HalfMulMat(cfg) => {
+            let Some(mut shape) = ctx.input_shape(0).map(<[DimExpr]>::to_vec) else {
+                return Ok(());
+            };
+            let Some(last) = shape.last_mut() else {
+                return Err(ShapeInferError::Invalid {
+                    op: ctx.node.op_type.clone(),
+                    detail: "activation requires a final K dimension".into(),
+                });
+            };
+            *last = DimExpr::constant(cfg.width);
+            ctx.set_output(0, output_dtype, shape);
+            Ok(())
+        }
+        VerifiedGgufOp::PackedMulMat(cfg) => {
+            let Some(mut shape) = ctx.input_shape(0).map(<[DimExpr]>::to_vec) else {
+                return Ok(());
+            };
+            let Some(last) = shape.last_mut() else {
+                return Err(ShapeInferError::Invalid {
+                    op: ctx.node.op_type.clone(),
+                    detail: "activation requires a final K dimension".into(),
+                });
+            };
+            *last = DimExpr::constant(cfg.width);
+            ctx.set_output(0, output_dtype, shape);
+            Ok(())
+        }
     }
-    ctx.set_output(0, DataType::Float32, shape);
-    Ok(())
 }
 
 pub fn register(reg: &mut InferenceRegistry) {
@@ -1323,6 +1360,8 @@ pub fn register(reg: &mut InferenceRegistry) {
     for operator in [
         gguf_functions::PACKED_MUL_MAT,
         gguf_functions::PACKED_EXPERT_MLP,
+        gguf_functions::PACKED_GET_ROWS,
+        gguf_functions::PACKED_DEQUANTIZE,
         onnx_runtime_ir::ai_ggml::MUL_MAT_ID,
         onnx_runtime_ir::ai_ggml::MUL_MAT_ID_SWIGLU,
     ] {

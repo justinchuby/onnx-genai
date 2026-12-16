@@ -1,17 +1,61 @@
 //! Routed and shared branches remain independent modules with optional learned gating.
-use super::{GatedMlp, Linear, RoutedMlp, invalid, read_parameter};
+use super::{GatedMlp, Linear, Mlp, RoutedMlp, invalid, read_parameter};
 use crate::{
     Result,
     builder::{Module, OpBuilder, Parameter, Value},
 };
 use onnx_runtime_ir::DataType;
+#[derive(Clone)]
+enum SharedBranch {
+    Gated(GatedMlp),
+    Plain(Mlp),
+}
+impl SharedBranch {
+    fn input_width(&self) -> usize {
+        match self {
+            Self::Gated(m) => m.pair.input_width(),
+            Self::Plain(m) => m.up.input_width(),
+        }
+    }
+    fn output_width(&self) -> usize {
+        match self {
+            Self::Gated(m) => m.down.output_width(),
+            Self::Plain(m) => m.down.output_width(),
+        }
+    }
+    fn is_f32(&self) -> bool {
+        match self {
+            Self::Gated(m) => {
+                m.pair.output_dtypes() == [DataType::Float32; 2]
+                    && m.down.dtype == DataType::Float32
+            }
+            Self::Plain(m) => m.up.dtype == DataType::Float32 && m.down.dtype == DataType::Float32,
+        }
+    }
+    fn dtype_detail(&self) -> String {
+        match self {
+            Self::Gated(m) => format!(
+                "shared pair output dtypes {:?}, shared down {:?}",
+                m.pair.output_dtypes(),
+                m.down.dtype
+            ),
+            Self::Plain(m) => format!("shared up {:?}, shared down {:?}", m.up.dtype, m.down.dtype),
+        }
+    }
+    fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
+        match self {
+            Self::Gated(m) => m.forward(op, input),
+            Self::Plain(m) => m.forward(op, input),
+        }
+    }
+}
 /// routed(x) + shared(x), optionally with a learned sigmoid gate on shared(x).
 /// The shared MLP is not an additional selected expert and is not normalized
 /// by the routing probabilities. Its scalar gate is learned per token.
 #[derive(Clone)]
 pub struct RoutedWithShared {
     routed: RoutedMlp,
-    shared: GatedMlp,
+    shared: SharedBranch,
     shared_gate: Option<SharedGate>,
     hidden: usize,
 }
@@ -39,7 +83,12 @@ impl RoutedWithShared {
                 "shared matrix gate must be bias-free original [1,hidden] in declared compute dtype",
             ));
         }
-        Self::with_gate(routed, shared, Some(SharedGate::Matrix(shared_gate)), dtype)
+        Self::with_gate(
+            routed,
+            SharedBranch::Gated(shared),
+            Some(SharedGate::Matrix(shared_gate)),
+            dtype,
+        )
     }
     /// An original source vector [hidden], realized then reshaped for the
     /// scalar projection. No manufactured matrix Parameter or payload copy.
@@ -55,32 +104,36 @@ impl RoutedWithShared {
                 "shared vector gate must retain actual original [hidden] geometry",
             ));
         }
-        Self::with_gate(routed, shared, Some(SharedGate::Vector(gate)), dtype)
+        Self::with_gate(
+            routed,
+            SharedBranch::Gated(shared),
+            Some(SharedGate::Vector(gate)),
+            dtype,
+        )
     }
     pub(crate) fn ungated(routed: RoutedMlp, shared: GatedMlp, dtype: DataType) -> Result<Self> {
-        Self::with_gate(routed, shared, None, dtype)
+        Self::with_gate(routed, SharedBranch::Gated(shared), None, dtype)
+    }
+    pub(crate) fn ungated_plain(routed: RoutedMlp, shared: Mlp, dtype: DataType) -> Result<Self> {
+        Self::with_gate(routed, SharedBranch::Plain(shared), None, dtype)
     }
     pub fn hidden_width(&self) -> usize {
         self.hidden
     }
     fn with_gate(
         routed: RoutedMlp,
-        shared: GatedMlp,
+        shared: SharedBranch,
         shared_gate: Option<SharedGate>,
         dtype: DataType,
     ) -> Result<Self> {
         let hidden = routed.hidden_width();
-        if dtype != DataType::Float32
-            || shared.pair.output_dtypes() != [dtype; 2]
-            || shared.down.dtype != dtype
-        {
+        if dtype != DataType::Float32 || !shared.is_f32() {
             return Err(invalid(format!(
-                "routed-with-shared requires explicitly F32 routed, shared gate/up/down and scalar-gate computation: declared {dtype:?}, shared pair output dtypes {:?}, shared down {:?}; preserve source storage and deliberately choose F32 before composing",
-                shared.pair.output_dtypes(),
-                shared.down.dtype
+                "routed-with-shared requires explicitly F32 routed, shared gate/up/down and scalar-gate computation: declared {dtype:?}, {}; preserve source storage and deliberately choose F32 before composing",
+                shared.dtype_detail(),
             )));
         }
-        if shared.pair.input_width() != hidden || shared.down.output_width() != hidden {
+        if shared.input_width() != hidden || shared.output_width() != hidden {
             return Err(invalid(format!(
                 "routed-with-shared requires shared MLP input/output hidden width {hidden}; shared intermediate width is independent of routed experts"
             )));

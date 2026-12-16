@@ -355,13 +355,14 @@ fn packed_group_metadata_layout_impl(
             return Err(fail("expected a FLOAT output; bind the projection result"));
         }
     };
-    if metadata.dtype() != DataType::Float32
-        || a.dtype != DataType::Float32
-        || output_dtype != DataType::Float32
+    let is_compute_float = onnx_runtime_ir::gguf_functions::is_float_compute_dtype;
+    if !is_compute_float(metadata.dtype())
+        || !is_compute_float(a.dtype)
+        || !is_compute_float(output_dtype)
         || !matches!(idx.dtype, DataType::Int32 | DataType::Int64)
     {
         return Err(fail(
-            "activation, decoded weights, and output must be FLOAT, with INT32 or INT64 group indices",
+            "activation, decoded weights, and output must be FLOAT/FLOAT16/BFLOAT16, with INT32 or INT64 group indices",
         ));
     }
     metadata

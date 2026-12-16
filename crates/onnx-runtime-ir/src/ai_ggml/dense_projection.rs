@@ -97,6 +97,17 @@ pub(super) fn lower(graph: &mut Graph, node: &Node) -> Result<Node, String> {
         DataType::Float32,
         [("perm", Attribute::Ints(perm))],
     );
+    let y_dtype = graph.value(*y).dtype();
+    if matches!(y_dtype, DataType::Float16 | DataType::BFloat16) {
+        let mm = emit_float_node(graph, "MatMul", 13, vec![Some(x), Some(w)]);
+        let mut result = Node::new(node.id, "Cast", vec![Some(mm)], vec![*y]);
+        result.version = Some(13);
+        result
+            .attributes
+            .insert("to".into(), Attribute::Int(i64::from(y_dtype.to_onnx())));
+        result.name.clone_from(&node.name);
+        return Ok(result);
+    }
     let mut result = Node::new(node.id, "MatMul", vec![Some(x), Some(w)], vec![*y]);
     result.version = Some(13);
     result.name.clone_from(&node.name);
@@ -112,20 +123,19 @@ fn validate_types(
 ) -> Result<DataType, String> {
     let weight_type = graph.value(w).dtype();
     let activation_type = graph.value(x).dtype();
+    let output_type = graph.value(y).dtype();
     if !matches!(
         weight_type,
         DataType::Float32 | DataType::Float16 | DataType::BFloat16
     ) || !matches!(
         activation_type,
         DataType::Float32 | DataType::Float16 | DataType::BFloat16
-    ) || (activation_type == DataType::Float16 && weight_type == DataType::BFloat16)
-        || !matches!(
-            graph.value(y).dtype(),
-            DataType::Float32 | DataType::Undefined
-        )
-    {
+    ) || !matches!(
+        output_type,
+        DataType::Float32 | DataType::Float16 | DataType::BFloat16 | DataType::Undefined
+    ) {
         return Err(format!(
-            "dense {op} requires FLOAT, FLOAT16 or BFLOAT16 inputs and FLOAT Y; BFLOAT16 W accepts FLOAT or BFLOAT16 X"
+            "dense {op} requires FLOAT, FLOAT16 or BFLOAT16 inputs and output"
         ));
     }
     Ok(weight_type)
@@ -332,6 +342,22 @@ pub(super) fn lower_routed(graph: &mut Graph, node: &Node) -> Result<Node, Strin
         [],
     );
     let zero = glu_scalar(graph, 0.0);
+    let y_dtype = graph.value(*y).dtype();
+    if matches!(y_dtype, DataType::Float16 | DataType::BFloat16) {
+        let selected = emit_float_node(
+            graph,
+            "Where",
+            16,
+            vec![Some(mask), Some(zero), Some(projected)],
+        );
+        let mut result = Node::new(node.id, "Cast", vec![Some(selected)], vec![*y]);
+        result.version = Some(13);
+        result
+            .attributes
+            .insert("to".into(), Attribute::Int(i64::from(y_dtype.to_onnx())));
+        result.name.clone_from(&node.name);
+        return Ok(result);
+    }
     let mut result = Node::new(
         node.id,
         "Where",

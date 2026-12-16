@@ -2,6 +2,7 @@ mod affine;
 mod dispatch;
 mod native;
 mod packed;
+mod packed_fused;
 use affine::Affine;
 use native::Native;
 use onnx_runtime_ep_api::packed_routed::fail;
@@ -9,6 +10,7 @@ use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorView};
 use onnx_runtime_ir::dequantize_packed::Metadata;
 use onnx_runtime_ir::{DataType, Node, packed_routed::Op};
 use packed::Packed;
+pub(crate) use packed_fused::{PackedExpertMlpFactory, PackedSwiGLUFactory};
 
 pub(super) struct Factory;
 
@@ -227,9 +229,18 @@ impl KernelFactory for PackedFactory {
             .flatten()
             .and_then(|id| graph.value(id).tensor_shape())
             .is_some_and(|shape| shape.len() == 3);
+        let non_f32 = node
+            .inputs()
+            .first()
+            .copied()
+            .flatten()
+            .and_then(|id| graph.try_value(id))
+            .is_some_and(|value| value.dtype() != DataType::Float32)
+            || metadata.dtype() != DataType::Float32;
         if Packed::from_node(node)?.integer.is_some()
             || metadata.shape().contains(&0)
             || per_route
+            || non_f32
             || onnx_runtime_ir::quantized_grouped::skips_negative_one(node)
         {
             return Ok(None);

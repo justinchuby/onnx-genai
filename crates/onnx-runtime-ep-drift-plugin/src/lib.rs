@@ -969,6 +969,31 @@ impl ExecutionProvider for DriftProvider {
         Ok(())
     }
 
+    fn retains_model_function(
+        &self,
+        node: &Node,
+        opset: u64,
+        dtypes: &[DataType],
+        function: &onnx_runtime_ir::onnx::FunctionProto,
+        has_local_calls: bool,
+    ) -> bool {
+        if !has_local_calls
+            && let Some(specialized) =
+                onnx_runtime_ep_nxrt_ops::gguf::specialize_for_function(node, function)
+        {
+            let specialized_opset = if specialized.is_default_domain() {
+                29
+            } else {
+                1
+            };
+            return self
+                .supports_op(&specialized, specialized_opset, &[], dtypes, &[])
+                .is_supported();
+        }
+        self.supports_op(node, opset, &[], dtypes, &[])
+            .is_supported()
+    }
+
     fn custom_passes(&self) -> Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> {
         let mut passes: Vec<Box<dyn onnx_runtime_ir::graph_rewrite::OptimizationPass>> = Vec::new();
         if self.backend.name == "metal" {
@@ -1489,7 +1514,7 @@ impl ExecutionProvider for DriftProvider {
                 Err(error) => KernelMatch::unsupported(error.to_string()),
             };
         }
-        let gguf_projection = onnx_runtime_ir::gguf_functions::specialize_packed_mul_mat(node);
+        let gguf_projection = onnx_runtime_ep_nxrt_ops::gguf::specialize_packed_mul_mat(node);
         let packed_node = gguf_projection.as_ref().unwrap_or(node);
         if packed_matmul::matches(packed_node) {
             if self.backend.name != "metal" {
@@ -1500,8 +1525,8 @@ impl ExecutionProvider for DriftProvider {
                 Err(error) => KernelMatch::unsupported(error.to_string()),
             };
         }
-        let gguf_mlp = onnx_runtime_ir::gguf_functions::specialize_packed_expert_mlp(node)
-            .or_else(|| onnx_runtime_ir::gguf_functions::specialize_packed_routed(node));
+        let gguf_mlp = onnx_runtime_ep_nxrt_ops::gguf::specialize_packed_expert_mlp(node)
+            .or_else(|| onnx_runtime_ep_nxrt_ops::gguf::specialize_packed_routed(node));
         let expert_node = gguf_mlp.as_ref().unwrap_or(node);
         if gguf_mlp.is_some() && shapes.first().is_none_or(|shape| shape.len() != 2) {
             return KernelMatch::unsupported(
@@ -1524,8 +1549,11 @@ impl ExecutionProvider for DriftProvider {
                 Err(error) => KernelMatch::unsupported(error.to_string()),
             };
         }
-        if packed_codecs::is_dequantize_gather(node, opset)
-            && packed_codecs::dequantize_gather_admit(node, shapes, dtypes)
+        let gguf_get_rows = onnx_runtime_ep_nxrt_ops::gguf::specialize_packed_get_rows(node);
+        let gather_node = gguf_get_rows.as_ref().unwrap_or(node);
+        let gather_opset = if gguf_get_rows.is_some() { 1 } else { opset };
+        if packed_codecs::is_dequantize_gather(gather_node, gather_opset)
+            && packed_codecs::dequantize_gather_admit(gather_node, shapes, dtypes)
         {
             return contiguous_matmul();
         }
@@ -1542,8 +1570,11 @@ impl ExecutionProvider for DriftProvider {
                 output_layouts: vec![TensorLayout::contiguous()],
             };
         }
-        if packed_codecs::is_dequantize(node, opset) {
-            if !packed_codecs::dequantize_admit(node, shapes, dtypes) {
+        let gguf_dequant = onnx_runtime_ep_nxrt_ops::gguf::specialize_packed_dequantize(node);
+        let dequant_node = gguf_dequant.as_ref().unwrap_or(node);
+        let dequant_opset = if gguf_dequant.is_some() { 29 } else { opset };
+        if packed_codecs::is_dequantize(dequant_node, dequant_opset) {
+            if !packed_codecs::dequantize_admit(dequant_node, shapes, dtypes) {
                 return KernelMatch::unsupported(
                     "ML Drift DequantizePacked needs a supported GGUF format and float output",
                 );
@@ -2408,25 +2439,34 @@ impl ExecutionProvider for DriftProvider {
         if packed_matmul::parallel::matches(node) {
             return packed_matmul::parallel::prepare(node, Arc::clone(&self.backend));
         }
-        let gguf_projection = onnx_runtime_ir::gguf_functions::specialize_packed_mul_mat(node);
+        let gguf_projection = onnx_runtime_ep_nxrt_ops::gguf::specialize_packed_mul_mat(node);
         let packed_node = gguf_projection.as_ref().unwrap_or(node);
         if packed_matmul::matches(packed_node) {
             return packed_matmul::prepare(packed_node, Arc::clone(&self.backend));
         }
-        let gguf_mlp = onnx_runtime_ir::gguf_functions::specialize_packed_expert_mlp(node)
-            .or_else(|| onnx_runtime_ir::gguf_functions::specialize_packed_routed(node));
+        let gguf_mlp = onnx_runtime_ep_nxrt_ops::gguf::specialize_packed_expert_mlp(node)
+            .or_else(|| onnx_runtime_ep_nxrt_ops::gguf::specialize_packed_routed(node));
         let expert_node = gguf_mlp.as_ref().unwrap_or(node);
         if packed_grouped::matches(expert_node) {
             return packed_grouped::prepare(expert_node, Arc::clone(&self.backend));
         }
-        if packed_codecs::is_dequantize_gather(node, opset) {
-            return packed_codecs::prepare_dequantize_gather(node, Arc::clone(&self.backend));
+        let gguf_get_rows = onnx_runtime_ep_nxrt_ops::gguf::specialize_packed_get_rows(node);
+        let gather_node = gguf_get_rows.as_ref().unwrap_or(node);
+        let gather_opset = if gguf_get_rows.is_some() { 1 } else { opset };
+        if packed_codecs::is_dequantize_gather(gather_node, gather_opset) {
+            return packed_codecs::prepare_dequantize_gather(
+                gather_node,
+                Arc::clone(&self.backend),
+            );
         }
         if packed_codecs::is_gather(node, opset) {
             return packed_codecs::prepare_gather(node, Arc::clone(&self.backend));
         }
-        if packed_codecs::is_dequantize(node, opset) {
-            return packed_codecs::prepare_dequantize(node, Arc::clone(&self.backend));
+        let gguf_dequant = onnx_runtime_ep_nxrt_ops::gguf::specialize_packed_dequantize(node);
+        let dequant_node = gguf_dequant.as_ref().unwrap_or(node);
+        let dequant_opset = if gguf_dequant.is_some() { 29 } else { opset };
+        if packed_codecs::is_dequantize(dequant_node, dequant_opset) {
+            return packed_codecs::prepare_dequantize(dequant_node, Arc::clone(&self.backend));
         }
         if layer_normalization::matches(node) && opset >= 17 {
             return layer_normalization::prepare(

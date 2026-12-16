@@ -58,6 +58,7 @@ pub mod encoder;
 pub mod epcontext;
 pub mod function_inline;
 pub(crate) mod graph_builder;
+pub use graph_builder::build_model_function;
 mod keyed_weights;
 mod opened_source;
 pub use opened_source::{
@@ -615,6 +616,133 @@ fn parse_model(
         span.set_args(Args::new().bytes(bytes.len() as u64));
     }
     Ok(model)
+}
+
+/// Read only `ModelProto.metadata_props` from an ONNX model file without
+/// reading or materializing its graph or tensor weights.
+///
+/// Streams top-level protobuf tags from a buffered file reader and seeks past
+/// unrelated fields (such as field 7 `graph`), decoding only field 14
+/// (`metadata_props`).
+pub fn read_model_metadata_props(path: &Path) -> Result<Vec<(String, String)>, LoaderError> {
+    use prost::Message as _;
+    use std::io::{BufReader, Read, Seek, SeekFrom};
+
+    const MAX_METADATA_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_METADATA_ENTRIES: usize = 65_536;
+
+    let file = std::fs::File::open(path).map_err(|source| LoaderError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let file_len = file
+        .metadata()
+        .map_err(|source| LoaderError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?
+        .len();
+    let mut reader = BufReader::new(file);
+
+    let io_err = |source: std::io::Error| LoaderError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let parse_err = |msg: String| LoaderError::ProtobufParse(format!("{}: {msg}", path.display()));
+
+    let read_varint = |r: &mut BufReader<std::fs::File>| -> Result<Option<u64>, LoaderError> {
+        let mut value = 0u64;
+        let mut shift = 0u32;
+        let mut byte = [0u8; 1];
+        for i in 0..10 {
+            match r.read(&mut byte).map_err(io_err)? {
+                0 => {
+                    if i == 0 {
+                        return Ok(None);
+                    }
+                    return Err(parse_err("unexpected EOF while decoding varint".into()));
+                }
+                _ => {
+                    let b = byte[0];
+                    value |= u64::from(b & 0x7f) << shift;
+                    if (b & 0x80) == 0 {
+                        return Ok(Some(value));
+                    }
+                    shift += 7;
+                }
+            }
+        }
+        Err(parse_err("varint exceeded 10 bytes".into()))
+    };
+
+    let skip_bytes = |r: &mut BufReader<std::fs::File>, len: u64| -> Result<(), LoaderError> {
+        let pos = r.stream_position().map_err(io_err)?;
+        let target = pos
+            .checked_add(len)
+            .filter(|&end| end <= file_len)
+            .ok_or_else(|| {
+                parse_err(format!(
+                    "truncated length-delimited field (offset {pos}, len {len}, file size {file_len})"
+                ))
+            })?;
+        r.seek(SeekFrom::Start(target)).map_err(io_err)?;
+        Ok(())
+    };
+
+    let mut props = Vec::new();
+    while let Some(key) = read_varint(&mut reader)? {
+        let wire_type = (key & 0x7) as u8;
+        let field_number = key >> 3;
+        if field_number == 0 {
+            return Err(parse_err("invalid protobuf field number 0".into()));
+        }
+        match wire_type {
+            0 => {
+                // Varint
+                if read_varint(&mut reader)?.is_none() {
+                    return Err(parse_err("unexpected EOF in varint field".into()));
+                }
+            }
+            1 => skip_bytes(&mut reader, 8)?,
+            2 => {
+                let len = read_varint(&mut reader)?
+                    .ok_or_else(|| parse_err("unexpected EOF in length prefix".into()))?;
+                if field_number == 14 {
+                    if props.len() >= MAX_METADATA_ENTRIES {
+                        return Err(parse_err(format!(
+                            "metadata_props exceeds maximum entry count {MAX_METADATA_ENTRIES}"
+                        )));
+                    }
+                    if len > MAX_METADATA_ENTRY_BYTES {
+                        return Err(parse_err(format!(
+                            "metadata_props entry size {len} exceeds {MAX_METADATA_ENTRY_BYTES} bytes"
+                        )));
+                    }
+                    let pos = reader.stream_position().map_err(io_err)?;
+                    if pos.checked_add(len).is_none_or(|end| end > file_len) {
+                        return Err(parse_err(format!(
+                            "truncated metadata_props entry (expected {len} bytes, {} remaining)",
+                            file_len.saturating_sub(pos)
+                        )));
+                    }
+                    let mut entry_bytes = vec![0u8; len as usize];
+                    reader.read_exact(&mut entry_bytes).map_err(io_err)?;
+                    let entry = proto::onnx::StringStringEntryProto::decode(entry_bytes.as_slice())
+                        .map_err(|e| parse_err(e.to_string()))?;
+                    props.push((entry.key, entry.value));
+                } else {
+                    skip_bytes(&mut reader, len)?;
+                }
+            }
+            5 => skip_bytes(&mut reader, 4)?,
+            other => {
+                return Err(parse_err(format!(
+                    "unsupported protobuf wire type {other} on field {field_number}"
+                )));
+            }
+        }
+    }
+    Ok(props)
 }
 
 fn validate_proto(model: &proto::onnx::ModelProto) -> Result<(), LoaderError> {

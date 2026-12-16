@@ -6,11 +6,17 @@ pub mod causal_audio;
 mod command_r;
 mod companion;
 mod deci;
+mod deepseek2;
 pub mod depthformer;
 mod granite;
 mod jais2;
 mod minicpm;
+mod modern_dense;
+mod modern_hybrid;
+mod modern_moe;
 mod mpt;
+mod package_functions;
+pub use package_functions::package_gguf_functions;
 mod scaled_dense;
 mod source_values;
 pub use companion::CompanionModelConfig;
@@ -236,6 +242,8 @@ pub fn inspect_headers(
 pub struct ResolvedDecoder {
     model: ResolvedKind,
     context_limit: Option<std::num::NonZeroUsize>,
+    graph_name: String,
+    model_metadata_props: Vec<(String, String)>,
 }
 enum ResolvedKind {
     Dense(Box<model::DenseDecoder>),
@@ -456,7 +464,7 @@ impl ResolvedDecoder {
             sequence_source,
             context_limit: self.context_limit,
         };
-        match &self.model {
+        let mut built = match &self.model {
             ResolvedKind::Dense(module) => {
                 model::CausalLMTask { options: task }.build(module, limits)
             }
@@ -483,8 +491,220 @@ impl ResolvedDecoder {
                     extras,
                 )
             }
+        }?;
+        if !self.graph_name.is_empty() {
+            built.graph.name = self.graph_name.clone();
+        }
+        if !self.model_metadata_props.is_empty() {
+            let mut props: Vec<onnx_runtime_ir::onnx::StringStringEntryProto> =
+                built.graph.model_metadata_props.iter().cloned().collect();
+            for (key, value) in &self.model_metadata_props {
+                if let Some(existing) = props.iter_mut().find(|entry| entry.key == *key) {
+                    existing.value = value.clone();
+                } else {
+                    props.push(onnx_runtime_ir::onnx::StringStringEntryProto {
+                        key: key.clone(),
+                        value: value.clone(),
+                    });
+                }
+            }
+            built.graph.model_metadata_props = props.into();
+        }
+        Ok(built)
+    }
+}
+
+/// Canonical `llama.cpp` `llama_ftype` display label for `general.file_type`.
+pub fn gguf_file_type_name(file_type: u64) -> Option<&'static str> {
+    Some(match file_type {
+        0 => "ALL_F32",
+        1 => "MOSTLY_F16",
+        2 => "MOSTLY_Q4_0",
+        3 => "MOSTLY_Q4_1",
+        7 => "MOSTLY_Q8_0",
+        8 => "MOSTLY_Q5_0",
+        9 => "MOSTLY_Q5_1",
+        10 => "MOSTLY_Q2_K",
+        11 => "MOSTLY_Q3_K_S",
+        12 => "MOSTLY_Q3_K_M",
+        13 => "MOSTLY_Q3_K_L",
+        14 => "MOSTLY_Q4_K_S",
+        15 => "MOSTLY_Q4_K_M",
+        16 => "MOSTLY_Q5_K_S",
+        17 => "MOSTLY_Q5_K_M",
+        18 => "MOSTLY_Q6_K",
+        19 => "MOSTLY_IQ2_XXS",
+        20 => "MOSTLY_IQ2_XS",
+        21 => "MOSTLY_Q2_K_S",
+        22 => "MOSTLY_IQ3_XS",
+        23 => "MOSTLY_IQ3_XXS",
+        24 => "MOSTLY_IQ1_S",
+        25 => "MOSTLY_IQ4_NL",
+        26 => "MOSTLY_IQ3_S",
+        27 => "MOSTLY_IQ3_M",
+        28 => "MOSTLY_IQ2_S",
+        29 => "MOSTLY_IQ2_M",
+        30 => "MOSTLY_IQ4_XS",
+        31 => "MOSTLY_IQ1_M",
+        32 => "MOSTLY_BF16",
+        36 => "MOSTLY_TQ1_0",
+        37 => "MOSTLY_TQ2_0",
+        38 => "MOSTLY_MXFP4_MOE",
+        _ => return None,
+    })
+}
+
+fn format_gguf_metadata_value(value: GgufMetadataValue<'_>) -> Option<String> {
+    use GgufMetadataValue as V;
+    match value {
+        V::Uint8(v) => Some(v.to_string()),
+        V::Int8(v) => Some(v.to_string()),
+        V::Uint16(v) => Some(v.to_string()),
+        V::Int16(v) => Some(v.to_string()),
+        V::Uint32(v) => Some(v.to_string()),
+        V::Int32(v) => Some(v.to_string()),
+        V::Uint64(v) => Some(v.to_string()),
+        V::Int64(v) => Some(v.to_string()),
+        V::Float32(v) if v.is_finite() => Some(v.to_string()),
+        V::Float64(v) if v.is_finite() => Some(v.to_string()),
+        V::Bool(v) => Some(v.to_string()),
+        V::String(s) => Some(s.to_owned()),
+        V::Array(arr) => {
+            if arr.len() > 64 {
+                return None;
+            }
+            let mut items = Vec::with_capacity(arr.len());
+            for elem in arr.iter() {
+                let elem = elem.ok()?;
+                items.push(format_gguf_metadata_value(elem)?);
+            }
+            Some(items.join(","))
+        }
+        _ => None,
+    }
+}
+
+fn gguf_uint(value: GgufMetadataValue<'_>) -> Option<u64> {
+    use GgufMetadataValue as V;
+    match value {
+        V::Uint8(v) => Some(u64::from(v)),
+        V::Uint16(v) => Some(u64::from(v)),
+        V::Uint32(v) => Some(u64::from(v)),
+        V::Uint64(v) => Some(v),
+        V::Int8(v) => u64::try_from(v).ok(),
+        V::Int16(v) => u64::try_from(v).ok(),
+        V::Int32(v) => u64::try_from(v).ok(),
+        V::Int64(v) => u64::try_from(v).ok(),
+        _ => None,
+    }
+}
+
+/// Derive a clean ONNX `GraphProto.name` identifier from GGUF metadata.
+fn gguf_graph_name(index: &GgufIndex<'_>) -> String {
+    if let Some(GgufMetadataValue::String(name)) = index.metadata.get("general.name") {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
         }
     }
+    if let Some(GgufMetadataValue::String(base)) = index.metadata.get("general.basename") {
+        let trimmed = base.trim();
+        if !trimmed.is_empty() {
+            if let Some(GgufMetadataValue::String(size)) = index.metadata.get("general.size_label")
+                && !size.trim().is_empty()
+            {
+                return format!("{trimmed}-{}", size.trim());
+            }
+            return trimmed.to_owned();
+        }
+    }
+    if let Some(GgufMetadataValue::String(arch)) = index.metadata.get("general.architecture") {
+        let trimmed = arch.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    "model".to_owned()
+}
+
+/// Collect `ai.ggml.gguf.*` model metadata entries from GGUF `general.*` keys
+/// (including `general.file_type`, `general.quantization_version`, and model
+/// summary dimensions used by `llama-server` / `llama-chat` UI).
+fn gguf_model_metadata_props(index: &GgufIndex<'_>) -> Vec<(String, String)> {
+    let mut props = std::collections::BTreeMap::<String, String>::new();
+    for (&key, &val) in &index.metadata {
+        if key.starts_with("general.")
+            && let Some(formatted) = format_gguf_metadata_value(val)
+        {
+            props.insert(format!("ai.ggml.gguf.{key}"), formatted);
+        }
+    }
+    if let Some(&val) = index.metadata.get("general.file_type")
+        && let Some(ft) = gguf_uint(val)
+        && let Some(name) = gguf_file_type_name(ft)
+    {
+        props.insert("ai.ggml.gguf.general.file_type_name".into(), name.into());
+    }
+    let arch = match index.metadata.get("general.architecture") {
+        Some(GgufMetadataValue::String(s)) => Some(*s),
+        _ => None,
+    };
+    if let Some(arch) = arch {
+        if let Some(&v) = index
+            .metadata
+            .get(format!("{arch}.context_length").as_str())
+            && let Some(n) = gguf_uint(v)
+        {
+            props.insert("ai.ggml.gguf.n_ctx_train".into(), n.to_string());
+        }
+        if let Some(&v) = index
+            .metadata
+            .get(format!("{arch}.embedding_length").as_str())
+            && let Some(n) = gguf_uint(v)
+        {
+            props.insert("ai.ggml.gguf.n_embd".into(), n.to_string());
+        }
+        if let Some(&v) = index.metadata.get(format!("{arch}.vocab_size").as_str())
+            && let Some(n) = gguf_uint(v)
+        {
+            props.insert("ai.ggml.gguf.n_vocab".into(), n.to_string());
+        }
+    }
+    if !props.contains_key("ai.ggml.gguf.n_vocab") {
+        if let Some(GgufMetadataValue::Array(tokens)) = index.metadata.get("tokenizer.ggml.tokens")
+            && !tokens.is_empty()
+        {
+            props.insert("ai.ggml.gguf.n_vocab".into(), tokens.len().to_string());
+        } else if let Some(embd) = index.tensors.get("token_embd.weight") {
+            let shape = embd.decoded_shape.as_deref().unwrap_or(&embd.storage.shape);
+            if let Some(&rows) = shape.first()
+                && rows > 0
+            {
+                props.insert("ai.ggml.gguf.n_vocab".into(), rows.to_string());
+            }
+        }
+    }
+    let mut n_params = 0u64;
+    let mut total_bytes = 0u64;
+    for tensor in index.tensors.values() {
+        let shape = tensor
+            .decoded_shape
+            .as_deref()
+            .unwrap_or(&tensor.storage.shape);
+        let elems = shape
+            .iter()
+            .try_fold(1u64, |acc, &d| acc.checked_mul(d as u64))
+            .unwrap_or(0);
+        n_params = n_params.saturating_add(elems);
+        total_bytes = total_bytes.saturating_add(tensor.storage.bytes as u64);
+    }
+    if n_params > 0 {
+        props.insert("ai.ggml.gguf.n_params".into(), n_params.to_string());
+    }
+    if total_bytes > 0 {
+        props.insert("ai.ggml.gguf.size".into(), total_bytes.to_string());
+    }
+    props.into_iter().collect()
 }
 /// Resolve and admit original semantic roles from the same complete source
 /// group that will back the actual graph. No independent editable header index
@@ -514,32 +734,52 @@ fn resolve_header_topology(
             companion.map(CompanionModelConfig::origin)
         )));
     }
+    let graph_name = gguf_graph_name(index);
+    let model_metadata_props = gguf_model_metadata_props(index);
+    let wrap = |model| {
+        Ok(ResolvedDecoder {
+            model,
+            context_limit: options.context_limit,
+            graph_name,
+            model_metadata_props,
+        })
+    };
+    if matches!(
+        index.metadata.get("general.architecture"),
+        Some(GgufMetadataValue::String("deepseek2"))
+    ) {
+        return wrap(ResolvedKind::Sequential(Box::new(deepseek2::resolve(
+            index, options,
+        )?)));
+    }
+    if let Some(GgufMetadataValue::String(arch)) = index.metadata.get("general.architecture")
+        && modern_hybrid::supports(arch)
+    {
+        return wrap(ResolvedKind::Sequential(Box::new(modern_hybrid::resolve(
+            index, arch, options,
+        )?)));
+    }
     if matches!(
         index.metadata.get("general.architecture"),
         Some(GgufMetadataValue::String("minicpm5_moe"))
     ) {
-        return Ok(ResolvedDecoder {
-            model: ResolvedKind::Sequential(Box::new(minicpm5_moe::resolve(index, options)?)),
-            context_limit: options.context_limit,
-        });
+        return wrap(ResolvedKind::Sequential(Box::new(minicpm5_moe::resolve(
+            index, options,
+        )?)));
     }
     if matches!(
         index.metadata.get("general.architecture"),
         Some(GgufMetadataValue::String("lfm3"))
     ) {
-        return Ok(ResolvedDecoder {
-            model: ResolvedKind::Lfm3(Box::new(lfm3::resolve(index, options)?)),
-            context_limit: options.context_limit,
-        });
+        return wrap(ResolvedKind::Lfm3(Box::new(lfm3::resolve(index, options)?)));
     }
     if matches!(
         index.metadata.get("general.architecture"),
         Some(GgufMetadataValue::String("qwen2moe"))
     ) {
-        return Ok(ResolvedDecoder {
-            model: ResolvedKind::Sequential(Box::new(qwen2moe::resolve(index, options)?)),
-            context_limit: options.context_limit,
-        });
+        return wrap(ResolvedKind::Sequential(Box::new(qwen2moe::resolve(
+            index, options,
+        )?)));
     }
     if matches!(
         index.metadata.get("general.architecture"),
@@ -547,10 +787,9 @@ fn resolve_header_topology(
             "qwen35" | "qwen35moe" | "qwen3next"
         ))
     ) {
-        return Ok(ResolvedDecoder {
-            model: ResolvedKind::Sequential(Box::new(qwen35::resolve(index, options)?)),
-            context_limit: options.context_limit,
-        });
+        return wrap(ResolvedKind::Sequential(Box::new(qwen35::resolve(
+            index, options,
+        )?)));
     }
     if matches!(
         index.metadata.get("general.architecture"),
@@ -573,19 +812,15 @@ fn resolve_header_topology(
             },
         )?;
         let module = qwen4exp::backbone(&facts)?;
-        Ok(ResolvedDecoder {
-            context_limit: options.context_limit,
-            model: ResolvedKind::Hybrid {
-                facts: Box::new(facts),
-                module: Box::new(module),
-                cache_dtype: options.cache_dtype,
-            },
+        wrap(ResolvedKind::Hybrid {
+            facts: Box::new(facts),
+            module: Box::new(module),
+            cache_dtype: options.cache_dtype,
         })
     } else {
-        Ok(ResolvedDecoder {
-            context_limit: options.context_limit,
-            model: ResolvedKind::Dense(Box::new(resolve_dense(index, options, companion)?)),
-        })
+        wrap(ResolvedKind::Dense(Box::new(resolve_dense(
+            index, options, companion,
+        )?)))
     }
 }
 
@@ -662,6 +897,12 @@ fn resolve_dense(
                 options.cache_dtype, options.max_layers, options.max_tensors)?;
             model::DenseDecoder::new(config, options.max_inline_bytes)
         }
+        Some(GgufMetadataValue::String(arch)) if modern_dense::supports(arch) => {
+            model::DenseDecoder::new(modern_dense::resolve(index, arch, options)?, options.max_inline_bytes)
+        }
+        Some(GgufMetadataValue::String(arch)) if modern_moe::supports(arch) => {
+            model::DenseDecoder::new(modern_moe::resolve(index, arch, options)?, options.max_inline_bytes)
+        }
         Some(GgufMetadataValue::String(architecture)) => Err(MobiusError::InvalidArgument(format!(
             "GGUF architecture {architecture:?} has no direct typed builder in this revision; implement its complete declared topology, tensor transforms and state contract rather than treating it as LLAMA"
         ))),
@@ -686,6 +927,10 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
         ("gguf/qwen35.rs", include_bytes!("qwen35.rs")),
         ("gguf/qwen2moe.rs", include_bytes!("qwen2moe.rs")),
         ("gguf/minicpm5_moe.rs", include_bytes!("minicpm5_moe.rs")),
+        ("gguf/deepseek2.rs", include_bytes!("deepseek2.rs")),
+        ("gguf/modern_dense.rs", include_bytes!("modern_dense.rs")),
+        ("gguf/modern_hybrid.rs", include_bytes!("modern_hybrid.rs")),
+        ("gguf/modern_moe.rs", include_bytes!("modern_moe.rs")),
         (
             "models/sequential_hybrid.rs",
             include_bytes!("../models/sequential_hybrid.rs"),
@@ -742,6 +987,7 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
         ("models/dense.rs", include_bytes!("../models/dense.rs")),
         ("builder.rs", include_bytes!("../builder.rs")),
         ("nn.rs", include_bytes!("../nn.rs")),
+        ("nn/mamba2.rs", include_bytes!("../nn/mamba2.rs")),
         ("nn/routed.rs", include_bytes!("../nn/routed.rs")),
         ("component.rs", include_bytes!("../component.rs")),
         (

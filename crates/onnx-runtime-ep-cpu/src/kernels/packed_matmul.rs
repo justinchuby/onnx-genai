@@ -10,15 +10,21 @@ use onnx_runtime_ir::{
     packed_matmul::{HALF_OP, OP, half_metadata},
 };
 
-use super::{half_gemm::HalfFormat, host_rows::Rows, packed_bank, typed_workspace::TypedWorkspace};
+use super::{
+    half_gemm::HalfFormat,
+    host_rows::{Rows, validate_float_host_storage},
+    packed_bank,
+    typed_workspace::TypedWorkspace,
+};
 
+const FLOAT_COMPUTE: &[DataType] = &[DataType::Float32, DataType::Float16, DataType::BFloat16];
 pub(super) const INPUT_DTYPES: &[(usize, &[DataType])] =
-    &[(0, &[DataType::Float32]), (1, &[DataType::Uint8])];
+    &[(0, FLOAT_COMPUTE), (1, &[DataType::Uint8])];
 pub(super) const HALF_INPUT_DTYPES: &[(usize, &[DataType])] = &[
-    (0, &[DataType::Float32]),
+    (0, FLOAT_COMPUTE),
     (1, &[DataType::Float16, DataType::BFloat16]),
 ];
-pub(super) const OUTPUT_DTYPES: &[(usize, &[DataType])] = &[(0, &[DataType::Float32])];
+pub(super) const OUTPUT_DTYPES: &[(usize, &[DataType])] = &[(0, FLOAT_COMPUTE)];
 
 pub(super) struct Factory;
 
@@ -38,9 +44,12 @@ impl KernelFactory for Factory {
         let &[width, depth] = weights.shape() else {
             return Err(invalid("set shape to [output_width, input_width]"));
         };
-        if width == 0 || depth == 0 || weights.dtype() != DataType::Float32 {
+        if width == 0
+            || depth == 0
+            || !onnx_runtime_ir::gguf_functions::is_float_compute_dtype(weights.dtype())
+        {
             return Err(invalid(
-                "use positive weight dimensions and FLOAT projection",
+                "use positive weight dimensions and FLOAT/FLOAT16/BFLOAT16 projection",
             ));
         }
         Ok(Box::new(PackedMatMul {
@@ -52,25 +61,31 @@ impl KernelFactory for Factory {
 }
 
 impl PackedMatMul {
-    fn plan(&self, inputs: &[TensorView], outputs: &[TensorMut]) -> Result<TypedWorkspace<f32, 2>> {
+    fn validate_shapes(&self, inputs: &[TensorView], outputs: &[TensorMut]) -> Result<usize> {
         let [x, packed] = inputs else {
             return Err(invalid("bind activation X and packed weights W"));
         };
-        let &[rows, depth] = x.shape else {
-            return Err(invalid("bind X with shape [rows, input_width]"));
+        let Some((&depth, leading)) = x.shape.split_last() else {
+            return Err(invalid("bind X with rank >= 1 ending with input_width"));
         };
-        if depth != self.depth || x.dtype != DataType::Float32 {
+        if depth != self.depth || !onnx_runtime_ir::gguf_functions::is_float_compute_dtype(x.dtype)
+        {
             return Err(invalid(format!(
-                "bind FLOAT X with input width {}",
+                "bind FLOAT/FLOAT16/BFLOAT16 X ending with input width {}",
                 self.depth
             )));
         }
+        let rows = onnx_runtime_ir::checked_numel(leading)
+            .ok_or_else(|| invalid("X leading row count overflows"))?;
         match outputs {
             [] => {} // Workspace may be requested before allocating Y.
-            [y] if y.shape == [rows, self.width] && y.dtype == DataType::Float32 => {}
+            [y] if onnx_runtime_ir::gguf_functions::is_float_compute_dtype(y.dtype)
+                && y.shape.len() == x.shape.len()
+                && y.shape[..leading.len()] == *leading
+                && y.shape[leading.len()] == self.width => {}
             _ => {
                 return Err(invalid(format!(
-                    "bind FLOAT Y with shape [{rows}, {}]",
+                    "bind FLOAT/FLOAT16/BFLOAT16 Y with leading shape {leading:?} and width {}",
                     self.width
                 )));
             }
@@ -78,13 +93,18 @@ impl PackedMatMul {
         self.weights
             .validate_input(packed.dtype, packed.shape)
             .map_err(invalid)?;
+        Ok(rows)
+    }
+
+    fn plan(&self, inputs: &[TensorView], outputs: &[TensorMut]) -> Result<TypedWorkspace<f32, 2>> {
+        let rows = self.validate_shapes(inputs, outputs)?;
         let elements = rows.checked_mul(self.width).ok_or_else(|| {
             invalid("output element count overflows; reduce projection dimensions")
         })?;
         let scratch = if rows == 0 {
             0
         } else {
-            Rows::new(OP, "X", x)?.scratch_len()
+            Rows::new(OP, "X", &inputs[0])?.scratch_len()
         };
         TypedWorkspace::new(OP, [("Y staging", elements), ("activation row", scratch)])
     }
@@ -123,13 +143,14 @@ impl Kernel for PackedMatMul {
         context: KernelExecutionContext<'_>,
     ) -> Result<()> {
         let [y] = outputs else {
-            return Err(invalid("bind one FLOAT output Y"));
+            return Err(invalid("bind one output Y"));
         };
+        let rows_count = self.validate_shapes(inputs, std::slice::from_ref(y))?;
         let plan = self.plan(inputs, std::slice::from_ref(y))?;
-        let x = &inputs[0];
-        if x.shape[0] == 0 {
+        if rows_count == 0 {
             return Ok(());
         }
+        let x = &inputs[0];
         let view = TensorView::new(
             DevicePtr(y.data.0.cast_const()),
             y.dtype,
@@ -138,7 +159,7 @@ impl Kernel for PackedMatMul {
             y.device,
         )
         .with_byte_offset(y.byte_offset);
-        crate::strided::validate_host_storage::<f32>(OP, "Y", &view)?;
+        validate_float_host_storage(OP, "Y", &view)?;
         let rows = Rows::new(OP, "X", x)?;
         let packed = packed_bank::Prepared::new(OP, "W", &inputs[1], &self.weights)?;
         // SAFETY: execution workspace is exclusively loaned and disjoint from
@@ -149,7 +170,7 @@ impl Kernel for PackedMatMul {
                 for (row, out) in staged.chunks_exact_mut(self.width).enumerate() {
                     bank.project(0, rows.get(row, scratch)?, out);
                 }
-                crate::dtype::write_dense(y, staged)
+                crate::dtype::write_dense_f32_narrow(OP, y, staged)
                     .map_err(|error| invalid(format!("cannot publish Y: {error}")))
             })
         }
@@ -182,14 +203,15 @@ impl KernelFactory for HalfFactory {
 impl HalfWeightMatMul {
     fn validate_shapes(&self, inputs: &[TensorView], outputs: &[TensorMut]) -> Result<usize> {
         let [x, w] = inputs else {
-            return Err(invalid_half("bind FLOAT activation X and half weights W"));
+            return Err(invalid_half("bind activation X and half weights W"));
         };
         let Some((&depth, leading)) = x.shape.split_last() else {
             return Err(invalid_half("X must have rank >= 1 ending with K"));
         };
-        if x.dtype != DataType::Float32 || depth != self.depth {
+        if !onnx_runtime_ir::gguf_functions::is_float_compute_dtype(x.dtype) || depth != self.depth
+        {
             return Err(invalid_half(format!(
-                "bind FLOAT X ending with K={}",
+                "bind FLOAT/FLOAT16/BFLOAT16 X ending with K={}",
                 self.depth
             )));
         }
@@ -206,13 +228,13 @@ impl HalfWeightMatMul {
             .ok_or_else(|| invalid_half("X leading row count overflows"))?;
         match outputs {
             [] => {}
-            [y] if y.dtype == DataType::Float32
+            [y] if onnx_runtime_ir::gguf_functions::is_float_compute_dtype(y.dtype)
                 && y.shape.len() == x.shape.len()
                 && y.shape[..leading.len()] == *leading
                 && y.shape[leading.len()] == self.width => {}
             _ => {
                 return Err(invalid_half(format!(
-                    "bind FLOAT Y with leading shape {leading:?} and N={}",
+                    "bind FLOAT/FLOAT16/BFLOAT16 Y with leading shape {leading:?} and N={}",
                     self.width
                 )));
             }
@@ -270,7 +292,7 @@ impl Kernel for HalfWeightMatMul {
         context: KernelExecutionContext<'_>,
     ) -> Result<()> {
         let [y] = outputs else {
-            return Err(invalid_half("bind one FLOAT output Y"));
+            return Err(invalid_half("bind one output Y"));
         };
         let rows_count = self.validate_shapes(inputs, std::slice::from_ref(y))?;
         let plan = self.plan(inputs, std::slice::from_ref(y))?;
@@ -291,7 +313,7 @@ impl Kernel for HalfWeightMatMul {
             y.device,
         )
         .with_byte_offset(y.byte_offset);
-        crate::strided::validate_host_storage::<f32>(HALF_OP, "Y", &view)?;
+        validate_float_host_storage(HALF_OP, "Y", &view)?;
         crate::dtype::validate_f32_widen_input(HALF_OP, w)?;
         let x_rows = Rows::new(HALF_OP, "X", x)?;
         let format = match self.weight_dtype {
@@ -422,7 +444,7 @@ impl Kernel for HalfWeightMatMul {
                         }
                     }
                 }
-                crate::dtype::write_dense(y, staged)
+                crate::dtype::write_dense_f32_narrow(HALF_OP, y, staged)
                     .map_err(|error| invalid_half(format!("cannot publish Y: {error}")))
             })
         }

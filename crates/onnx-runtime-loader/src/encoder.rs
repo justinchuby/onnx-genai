@@ -151,17 +151,21 @@ impl<'a> Model<'a> {
     /// original model faithfully should capture the source metadata and pass it
     /// via [`Model::with_metadata`] rather than relying on these defaults.
     pub fn new(graph: &'a Graph) -> Self {
+        let mut metadata = ModelMetadata {
+            ir_version: graph.ir_version.unwrap_or(DEFAULT_IR_VERSION),
+            metadata_props: graph
+                .model_metadata_props
+                .iter()
+                .map(|entry| (entry.key.clone(), entry.value.clone()))
+                .collect(),
+            ..ModelMetadata::default()
+        };
+        if !graph.name.is_empty() {
+            metadata.graph_name = graph.name.clone();
+        }
         Self {
             graph,
-            metadata: ModelMetadata {
-                ir_version: graph.ir_version.unwrap_or(DEFAULT_IR_VERSION),
-                metadata_props: graph
-                    .model_metadata_props
-                    .iter()
-                    .map(|entry| (entry.key.clone(), entry.value.clone()))
-                    .collect(),
-                ..ModelMetadata::default()
-            },
+            metadata,
             weights: None,
         }
     }
@@ -303,6 +307,12 @@ pub fn encode_gguf_model(model: &Model) -> Result<Vec<u8>, LoaderError> {
         if node.domain != ai_ggml::DOMAIN || !node.overload.is_empty() {
             continue;
         }
+        let source_node = model.graph.node(id);
+        let port_dtype = |slot: Option<onnx_runtime_ir::ValueId>, default: DataType| {
+            slot.map(|val| model.graph.value(val).dtype())
+                .filter(|&dt| dt != DataType::Undefined)
+                .unwrap_or(default)
+        };
         let function = (|| {
             if node.output.len() != 1 {
                 return None;
@@ -317,13 +327,49 @@ pub fn encode_gguf_model(model: &Model) -> Result<Vec<u8>, LoaderError> {
                     .and_then(Format::parse)
             };
             let shape = |name| attr(name).map(|attr| attr.ints.as_slice());
+            let explicit_output_dtype = attr("output_dtype")
+                .and_then(|attr| i32::try_from(attr.i).ok())
+                .and_then(DataType::from_onnx);
+            let y_dtype = explicit_output_dtype.unwrap_or_else(|| {
+                port_dtype(
+                    source_node.outputs().first().copied().flatten(),
+                    DataType::Float32,
+                )
+            });
             match node.op_type.as_str() {
+                ai_ggml::MUL_MAT if node.input.len() == 2 && node.attribute.is_empty() => {
+                    let x_dtype = port_dtype(
+                        source_node.inputs().first().copied().flatten(),
+                        DataType::Float32,
+                    );
+                    let w_id = source_node.inputs().get(1).copied().flatten()?;
+                    let w_val = model.graph.value(w_id);
+                    let w_dtype = w_val.dtype();
+                    if !matches!(w_dtype, DataType::Float16 | DataType::BFloat16) {
+                        return None;
+                    }
+                    let [width, depth] = w_val.tensor_shape()?.as_slice() else {
+                        return None;
+                    };
+                    let (width, depth) = (
+                        i64::try_from(width.as_static()?).ok()?,
+                        i64::try_from(depth.as_static()?).ok()?,
+                    );
+                    gguf_functions::HalfMulMat {
+                        weight_dtype: w_dtype,
+                        width,
+                        depth,
+                        activation_dtype: x_dtype,
+                        output_dtype: y_dtype,
+                    }
+                    .function()
+                }
                 ai_ggml::MUL_MAT
                     if node.input.len() == 2
                         && node.attribute.iter().all(|attr| {
                             matches!(
                                 attr.name.as_str(),
-                                "format" | "shape" | "activation_arithmetic"
+                                "format" | "shape" | "output_dtype" | "activation_arithmetic"
                             )
                         }) =>
                 {
@@ -331,7 +377,47 @@ pub fn encode_gguf_model(model: &Model) -> Result<Vec<u8>, LoaderError> {
                     else {
                         return None;
                     };
-                    gguf_functions::packed_mul_mat(format, *width, *depth)
+                    let x_dtype = port_dtype(
+                        source_node.inputs().first().copied().flatten(),
+                        DataType::Float32,
+                    );
+                    gguf_functions::packed_mul_mat_typed(format, *width, *depth, x_dtype, y_dtype)
+                }
+                ai_ggml::GET_ROWS
+                    if node.input.len() == 2
+                        && node.attribute.iter().all(|attr| {
+                            matches!(attr.name.as_str(), "format" | "shape" | "output_dtype")
+                        }) =>
+                {
+                    let (Some(format), Some(dims)) = (format("format"), shape("shape")) else {
+                        return None;
+                    };
+                    if dims.len() < 2 || dims.len() > 4 {
+                        return None;
+                    }
+                    gguf_functions::PackedGetRows {
+                        format,
+                        shape: dims.to_vec(),
+                        batch_dims: (dims.len() - 2) as i64,
+                        output_dtype: y_dtype,
+                    }
+                    .function()
+                }
+                ai_ggml::DEQUANTIZE
+                    if node.input.len() == 1
+                        && node.attribute.iter().all(|attr| {
+                            matches!(attr.name.as_str(), "format" | "shape" | "output_dtype")
+                        }) =>
+                {
+                    let (Some(format), Some(dims)) = (format("format"), shape("shape")) else {
+                        return None;
+                    };
+                    gguf_functions::PackedDequantize {
+                        format,
+                        shape: dims.to_vec(),
+                        output_dtype: y_dtype,
+                    }
+                    .function()
                 }
                 ai_ggml::MUL_MAT_ID | ai_ggml::MUL_MAT_ID_SWIGLU
                     if ranks.get(node.input.first()?.as_str()) == Some(&2) =>
@@ -343,7 +429,7 @@ pub fn encode_gguf_model(model: &Model) -> Result<Vec<u8>, LoaderError> {
                     };
                     if node.input.len() != ports
                         || !node.attribute.iter().all(|attr| {
-                            matches!(attr.name.as_str(), "format" | "shape")
+                            matches!(attr.name.as_str(), "format" | "shape" | "output_dtype")
                                 || (up.is_some() && attr.name == "up_format")
                                 || (up.is_none() && attr.name == "activation_arithmetic")
                         })
@@ -351,12 +437,16 @@ pub fn encode_gguf_model(model: &Model) -> Result<Vec<u8>, LoaderError> {
                         return None;
                     }
                     let shape = <[i64; 3]>::try_from(shape("shape")?).ok()?;
+                    let x_dtype = port_dtype(
+                        source_node.inputs().first().copied().flatten(),
+                        DataType::Float32,
+                    );
                     gguf_functions::PackedRouted {
                         gate: format("format")?,
                         up,
                         shape,
                     }
-                    .function()
+                    .function_typed(x_dtype, y_dtype)
                 }
                 ai_ggml::PACKED_EXPERT_MLP
                     if node.input.len() == 6
@@ -370,6 +460,7 @@ pub fn encode_gguf_model(model: &Model) -> Result<Vec<u8>, LoaderError> {
                                     | "down_format"
                                     | "down_shape"
                                     | "mixture_selections"
+                                    | "output_dtype"
                             )
                         }) =>
                 {
@@ -394,6 +485,10 @@ pub fn encode_gguf_model(model: &Model) -> Result<Vec<u8>, LoaderError> {
                     if experts != down_experts || hidden != down_hidden {
                         return None;
                     }
+                    let x_dtype = port_dtype(
+                        source_node.inputs().first().copied().flatten(),
+                        DataType::Float32,
+                    );
                     gguf_functions::PackedExpertMlp {
                         formats: [gate, up, down],
                         experts: *experts,
@@ -402,12 +497,12 @@ pub fn encode_gguf_model(model: &Model) -> Result<Vec<u8>, LoaderError> {
                         width: *width,
                         selections: selections.i,
                     }
-                    .function()
+                    .function_typed(x_dtype, y_dtype)
                 }
                 _ => None,
             }
         })()
-        .or_else(|| standard_gguf_function(model.graph, model.graph.node(id)));
+        .or_else(|| standard_gguf_function(model.graph, source_node));
         let Some(mut function) = function else {
             continue;
         };

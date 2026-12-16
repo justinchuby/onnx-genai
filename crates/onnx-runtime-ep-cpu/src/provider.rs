@@ -681,6 +681,16 @@ impl onnx_runtime_ep_api::SynchronousHostWorkspace for CpuExecutionProvider {
     }
 }
 
+fn specialized_gguf_node(op: &Node) -> Option<(Node, u64)> {
+    let specialized = onnx_runtime_ep_nxrt_ops::gguf::specialize_verified(op)?;
+    let opset = if specialized.is_default_domain() {
+        29
+    } else {
+        1
+    };
+    Some((specialized, opset))
+}
+
 impl ExecutionProvider for CpuExecutionProvider {
     fn resource_domain(&self) -> Option<&onnx_runtime_ep_api::resources::ResourceDomain> {
         self.context.resources.resource_domain()
@@ -794,6 +804,8 @@ impl ExecutionProvider for CpuExecutionProvider {
         node: &Node,
         opset: u64,
     ) -> Result<Option<Box<dyn onnx_runtime_ep_api::NodeRunState>>> {
+        let specialized = specialized_gguf_node(node);
+        let (node, opset) = specialized.as_ref().map_or((node, opset), |(s, o)| (s, *o));
         let factory = self.context.registry.lookup(&node.op_type, node.domain(), opset)
             .ok_or_else(|| EpError::KernelFailed(format!(
                 "CPU semantic-state inventory has no factory for node '{}' ({} opset{}); use a supported registered operator",
@@ -803,6 +815,8 @@ impl ExecutionProvider for CpuExecutionProvider {
     }
 
     fn weight_delivery(&self, node: &Node, opset: u64) -> onnx_runtime_ep_api::NodeWeightDelivery {
+        let specialized = specialized_gguf_node(node);
+        let (node, opset) = specialized.as_ref().map_or((node, opset), |(s, o)| (s, *o));
         self.context
             .registry
             .lookup(&node.op_type, node.domain(), opset)
@@ -819,12 +833,39 @@ impl ExecutionProvider for CpuExecutionProvider {
         constant_inputs: &[bool],
         constants: &[Option<onnx_runtime_ep_api::KernelConstantInput<'_>>],
     ) -> Result<Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>> {
+        let specialized = specialized_gguf_node(node);
+        let (node, opset) = specialized.as_ref().map_or((node, opset), |(s, o)| (s, *o));
         self.context
             .registry
             .lookup(&node.op_type, node.domain(), opset)
             .map_or(Ok(None), |factory| {
                 factory.prepare_static_constants(node, constant_inputs, constants)
             })
+    }
+
+    fn retains_model_function(
+        &self,
+        node: &Node,
+        opset: u64,
+        dtypes: &[DataType],
+        function: &onnx_runtime_ir::onnx::FunctionProto,
+        has_local_calls: bool,
+    ) -> bool {
+        if !has_local_calls
+            && let Some(specialized) =
+                onnx_runtime_ep_nxrt_ops::gguf::specialize_for_function(node, function)
+        {
+            let specialized_opset = if specialized.is_default_domain() {
+                29
+            } else {
+                1
+            };
+            return self
+                .supports_op(&specialized, specialized_opset, &[], dtypes, &[])
+                .is_supported();
+        }
+        self.supports_op(node, opset, &[], dtypes, &[])
+            .is_supported()
     }
 
     fn name(&self) -> &str {
@@ -889,6 +930,8 @@ impl ExecutionProvider for CpuExecutionProvider {
         input_dtypes: &[DataType],
         _layouts: &[TensorLayout],
     ) -> KernelMatch {
+        let specialized = specialized_gguf_node(op);
+        let (op, opset) = specialized.as_ref().map_or((op, opset), |(s, o)| (s, *o));
         // Keyed on (op_type, domain, opset) via the registry — the single source
         // of truth for "is this operator version supported". This
         // accepts standard default-domain (`""`/`ai.onnx`) ops and any contrib
@@ -1025,16 +1068,6 @@ impl ExecutionProvider for CpuExecutionProvider {
             onnx_runtime_ir::roi_align::unsupported_reason(op, opset, shapes, input_dtypes)
         {
             return KernelMatch::unsupported(reason);
-        }
-        if op.op_type == onnx_runtime_ir::packed_matmul::OP
-            && op.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
-            && let Some(shape) = shapes.first()
-            && !shape.is_empty()
-            && shape.len() != 2
-        {
-            deny!(
-                "PackedMatMul on CPU requires rank-two activation [rows, input_width]; reshape the activation before projection"
-            );
         }
         if op.op_type == "DequantizePacked"
             && onnx_runtime_ir::is_default_domain(op.domain())
@@ -1186,8 +1219,15 @@ impl ExecutionProvider for CpuExecutionProvider {
         graph: &onnx_runtime_ir::Graph,
         node: &Node,
     ) -> Result<Vec<onnx_runtime_ep_api::ExpertBankMetadata>> {
-        let Some(opset) = graph.effective_opset(node) else {
-            return Ok(Vec::new());
+        let specialized = specialized_gguf_node(node);
+        let (node, opset) = match specialized.as_ref() {
+            Some((s, o)) => (s, *o),
+            None => {
+                let Some(opset) = graph.effective_opset(node) else {
+                    return Ok(Vec::new());
+                };
+                (node, opset)
+            }
         };
         let Some(factory) = self
             .context
@@ -1200,6 +1240,8 @@ impl ExecutionProvider for CpuExecutionProvider {
     }
 
     fn get_kernel(&self, op: &Node, shapes: &[Vec<usize>], opset: u64) -> Result<Box<dyn Kernel>> {
+        let specialized = specialized_gguf_node(op);
+        let (op, opset) = specialized.as_ref().map_or((op, opset), |(s, o)| (s, *o));
         // Select the highest registered `since_version` that is <= the graph's
         // effective opset for this op's domain. Ops with a single registration
         // (since_version 1) always match; opset-specialized ops (e.g. Softmax,

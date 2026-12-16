@@ -126,6 +126,8 @@ struct ModelObject {
     #[serde(skip_serializing_if = "Option::is_none")]
     context_length: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    meta: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     sidecars: Option<Vec<crate::model_hub::SidecarKind>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     incomplete_sidecars: Option<Vec<crate::model_hub::SidecarKind>>,
@@ -133,6 +135,57 @@ struct ModelObject {
     in_cache: bool,
     can_remove: bool,
     source: &'static str,
+}
+
+/// Build the llama.cpp-compatible `meta` JSON object exposed by `GET /v1/models`
+/// and `GET /props` from `ai.ggml.gguf.*` ONNX model metadata properties.
+pub(crate) fn build_llama_model_meta(
+    handle: &crate::registry::ModelHandle,
+) -> Option<serde_json::Value> {
+    let props = handle.prepared_model.as_ref()?.gguf_model_metadata();
+    build_llama_model_meta_from_props(&props)
+}
+
+pub(crate) fn build_llama_model_meta_from_props(
+    props: &std::collections::BTreeMap<String, String>,
+) -> Option<serde_json::Value> {
+    if props.is_empty() {
+        return None;
+    }
+    let mut meta = serde_json::Map::new();
+    let parse_u64 = |key: &str| props.get(key).and_then(|v| v.parse::<u64>().ok());
+    for (src, dst) in [
+        ("n_vocab", "n_vocab"),
+        ("n_ctx_train", "n_ctx_train"),
+        ("n_embd", "n_embd"),
+        ("n_params", "n_params"),
+        ("size", "size"),
+        ("general.file_type", "file_type"),
+        ("general.quantization_version", "quantization_version"),
+    ] {
+        if let Some(n) = parse_u64(src) {
+            meta.insert(dst.to_owned(), serde_json::Value::from(n));
+        }
+    }
+    for (src, dst) in [
+        ("general.architecture", "architecture"),
+        ("general.file_type_name", "file_type_name"),
+        ("general.name", "name"),
+        ("general.basename", "basename"),
+        ("general.size_label", "size_label"),
+        ("general.quantized_by", "quantized_by"),
+        ("general.type", "type"),
+    ] {
+        if let Some(s) = props.get(src) {
+            meta.insert(dst.to_owned(), serde_json::Value::String(s.clone()));
+        }
+    }
+    let gguf: serde_json::Map<String, serde_json::Value> = props
+        .iter()
+        .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+        .collect();
+    meta.insert("gguf".to_owned(), serde_json::Value::Object(gguf));
+    Some(serde_json::Value::Object(meta))
 }
 
 #[derive(Debug, Serialize)]
@@ -1086,5 +1139,35 @@ mod overload_tests {
 
         assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(error.kind, "unavailable_error");
+    }
+
+    #[test]
+    fn gguf_model_meta_formats_llama_ui_fields() {
+        assert!(build_llama_model_meta_from_props(&std::collections::BTreeMap::new()).is_none());
+        let props = std::collections::BTreeMap::from([
+            ("general.architecture".into(), "qwen3".into()),
+            ("general.name".into(), "Qwen3-8B".into()),
+            ("general.file_type".into(), "15".into()),
+            ("general.file_type_name".into(), "MOSTLY_Q4_K_M".into()),
+            ("general.quantization_version".into(), "2".into()),
+            ("n_ctx_train".into(), "32768".into()),
+            ("n_embd".into(), "4096".into()),
+            ("n_vocab".into(), "151936".into()),
+            ("n_params".into(), "8030261248".into()),
+            ("size".into(), "4920733696".into()),
+        ]);
+        let meta = build_llama_model_meta_from_props(&props).expect("meta json");
+        assert_eq!(meta["architecture"], "qwen3");
+        assert_eq!(meta["name"], "Qwen3-8B");
+        assert_eq!(meta["file_type"], 15);
+        assert_eq!(meta["file_type_name"], "MOSTLY_Q4_K_M");
+        assert_eq!(meta["quantization_version"], 2);
+        assert_eq!(meta["n_ctx_train"], 32768);
+        assert_eq!(meta["n_embd"], 4096);
+        assert_eq!(meta["n_vocab"], 151936);
+        assert_eq!(meta["n_params"], 8030261248u64);
+        assert_eq!(meta["size"], 4920733696u64);
+        assert_eq!(meta["gguf"]["general.file_type"], "15");
+        assert_eq!(meta["gguf"]["general.quantization_version"], "2");
     }
 }

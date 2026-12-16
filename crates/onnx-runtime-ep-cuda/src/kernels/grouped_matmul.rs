@@ -236,10 +236,22 @@ pub(super) struct PackedFactory(pub Arc<CudaRuntime>);
 impl KernelFactory for PackedFactory {
     fn create(&self, node: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         super::packed_arithmetic::validate(node)?;
+        if onnx_runtime_ir::quantized_grouped::skips_negative_one(node) {
+            return Err(EpError::KernelFailed(
+                "cuda_ep PackedGroupedMatMul: negative-one skipped routes are not implemented on CUDA; lower through the opset-29 model-local function".into(),
+            ));
+        }
+        let metadata = Metadata::from_node(node).map_err(|detail| {
+            EpError::KernelFailed(format!("cuda_ep PackedGroupedMatMul: {detail}"))
+        })?;
+        if metadata.dtype() != DataType::Float32 {
+            return Err(EpError::KernelFailed(format!(
+                "cuda_ep PackedGroupedMatMul: FLOAT output_dtype required (got {:?}); lower through the opset-29 model-local function",
+                metadata.dtype()
+            )));
+        }
         Ok(Box::new(Packed {
-            metadata: Metadata::from_node(node).map_err(|detail| {
-                EpError::KernelFailed(format!("cuda_ep PackedGroupedMatMul: {detail}"))
-            })?,
+            metadata,
             runtime: self.0.clone(),
         }))
     }
@@ -287,6 +299,17 @@ impl Kernel for Packed {
         let workspace = kernel_execution_context.workspace();
 
         let l = packed_group_layout(&self.metadata, x, y)?;
+        if self.metadata.dtype() != DataType::Float32
+            || x[0].dtype != DataType::Float32
+            || y[0].dtype != DataType::Float32
+        {
+            return Err(EpError::KernelFailed(format!(
+                "cuda_ep PackedGroupedMatMul: requires FLOAT activation, decoded weights, and output; got activation {:?}, weights {:?}, output {:?}",
+                x[0].dtype,
+                self.metadata.dtype(),
+                y[0].dtype
+            )));
+        }
         if x.iter().any(|tensor| !tensor.is_contiguous()) || !y[0].is_contiguous() {
             return Err(EpError::KernelFailed(
                 "cuda_ep PackedGroupedMatMul: inputs and output must use contiguous storage".into(),

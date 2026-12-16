@@ -118,6 +118,7 @@ fn prefix_window_dense_export_executes_attention_with_discontinuous_history() ->
             cache_dtype: DataType::Float32,
             scale: None,
             softcap: None,
+            sinks: None,
             mask: CausalAttentionMask::PrefixWindow {
                 mask: &mask,
                 positions: &positions,

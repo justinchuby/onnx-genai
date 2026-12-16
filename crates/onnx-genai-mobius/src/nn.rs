@@ -474,10 +474,123 @@ impl Module for Mlp {
     }
 }
 
+/// Scalar parameter source for xIELU `alpha_p` / `alpha_n`: either an explicit
+/// tensor parameter or a scalar float stored in GGUF layer metadata (`llama.cpp`).
+#[derive(Clone)]
+pub enum XIeluAlpha {
+    Parameter(Parameter),
+    Scalar(f32),
+}
+
+/// Plain two-layer MLP with learnable xIELU activation (`apertus`).
+#[derive(Clone)]
+pub struct XIeluMlp {
+    up: Linear,
+    down: Linear,
+    alpha_p: XIeluAlpha,
+    alpha_n: XIeluAlpha,
+    beta: f32,
+    eps: f32,
+    dtype: DataType,
+}
+impl XIeluMlp {
+    pub fn new(
+        up: Linear,
+        down: Linear,
+        alpha_p: XIeluAlpha,
+        alpha_n: XIeluAlpha,
+        beta: f32,
+        eps: f32,
+        dtype: DataType,
+    ) -> Result<Self> {
+        compute_dtype(dtype)?;
+        if up.output_width() != down.input_width() {
+            return Err(invalid(
+                "xIELU MLP intermediate projection geometry does not match",
+            ));
+        }
+        let validate_alpha = |alpha: &XIeluAlpha| -> Result<()> {
+            match alpha {
+                XIeluAlpha::Parameter(p) => {
+                    p.validate_geometry()?;
+                    let s = p.binding().logical_shape.as_slice();
+                    if !(s.is_empty() || s == [1]) {
+                        return Err(invalid("xIELU requires scalar alpha_p/alpha_n parameters"));
+                    }
+                    Ok(())
+                }
+                XIeluAlpha::Scalar(v) => {
+                    if !v.is_finite() {
+                        return Err(invalid("xIELU scalar alpha_p/alpha_n must be finite"));
+                    }
+                    Ok(())
+                }
+            }
+        };
+        validate_alpha(&alpha_p)?;
+        validate_alpha(&alpha_n)?;
+        if !beta.is_finite() || !eps.is_finite() {
+            return Err(invalid("xIELU requires finite beta and eps"));
+        }
+        Ok(Self {
+            up,
+            down,
+            alpha_p,
+            alpha_n,
+            beta,
+            eps,
+            dtype,
+        })
+    }
+}
+impl Module for XIeluMlp {
+    type Inputs = Value;
+    type Outputs = Value;
+    fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
+        op.type_info(&input)?;
+        let x = self.up.forward(op, input)?;
+        let read_alpha = |op: &mut OpBuilder<'_>, alpha: &XIeluAlpha| -> Result<Value> {
+            match alpha {
+                XIeluAlpha::Parameter(p) => {
+                    let raw = read_parameter(op, p, self.dtype)?;
+                    op.unary("Softplus", &raw)
+                }
+                XIeluAlpha::Scalar(v) => op.onnx("Softplus", &[Input::F32(*v)], &[]),
+            }
+        };
+        let ap = read_alpha(op, &self.alpha_p)?;
+        let an_sp = read_alpha(op, &self.alpha_n)?;
+        let an = op.onnx("Add", &[Input::Value(&an_sp), Input::F32(self.beta)], &[])?;
+        let beta_x = op.onnx("Mul", &[Input::Value(&x), Input::F32(self.beta)], &[])?;
+        let x_sq = op.mul(&x, &x)?;
+        let ap_x2 = op.mul(&ap, &x_sq)?;
+        let pos = op.add(&ap_x2, &beta_x)?;
+        let clamped = op.onnx("Min", &[Input::Value(&x), Input::F32(self.eps)], &[])?;
+        let exp_x = op.unary("Exp", &clamped)?;
+        let exp_m1 = op.onnx("Sub", &[Input::Value(&exp_x), Input::F32(1.0)], &[])?;
+        let an_exp = op.mul(&an, &exp_m1)?;
+        let an_x = op.mul(&an, &x)?;
+        let neg_base = op.sub(&an_exp, &an_x)?;
+        let neg = op.add(&neg_base, &beta_x)?;
+        let cond = op.onnx("Greater", &[Input::Value(&x), Input::F32(0.0)], &[])?;
+        let activated = op.onnx(
+            "Where",
+            &[Input::Value(&cond), Input::Value(&pos), Input::Value(&neg)],
+            &[],
+        )?;
+        self.down.forward(op, activated)
+    }
+}
+
 mod routed;
-pub(crate) use routed::RouterScore;
+pub(crate) use routed::{ExpertActivation, ExpertGroupRouting, ExpertWeightPlacement, RouterScore};
 pub use routed::{
     ExpertGateUp, ExpertLinear, GateUpValues, RoutedMlp, Routing, SelectedNormalization,
+};
+
+mod mamba2;
+pub use mamba2::{
+    Mamba2Mixer, Mamba2MixerConfig, Mamba2MixerInputs, Mamba2MixerOutputs, Mamba2MixerWeights,
 };
 
 mod projection_views;
@@ -542,7 +655,9 @@ pub use indexed_sparse_attention::{
 };
 
 mod attention_window;
-pub use attention_window::{PrefixWindowInputs, PrefixWindowMask, SlidingWindowMask, WindowInputs};
+pub use attention_window::{
+    ChunkedAttentionMask, PrefixWindowInputs, PrefixWindowMask, SlidingWindowMask, WindowInputs,
+};
 
 mod projection;
 pub use projection::{Projection3, ProjectionPair, ProjectionPairWeights, ProjectionValues};

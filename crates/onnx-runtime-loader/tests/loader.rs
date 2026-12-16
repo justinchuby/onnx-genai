@@ -1369,3 +1369,61 @@ fn ai_ggml_mul_mat_id_preserves_source_and_lowers_for_execution() {
         matches!(error, LoaderError::InvalidGgml { ref detail, .. } if detail.contains("weight bytes"))
     );
 }
+
+#[test]
+fn read_model_metadata_props_streams_past_large_graph_payload() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let model_path = dir.path().join("meta_only.onnx");
+    let graph = onnx::GraphProto {
+        name: "large_weights".into(),
+        input: vec![value_info("X", 1, &[Dimlike::Static(4)])],
+        output: vec![value_info("Y", 1, &[Dimlike::Static(4)])],
+        initializer: vec![onnx::TensorProto {
+            name: "BigWeight".into(),
+            data_type: 2, // UINT8
+            dims: vec![1 << 20],
+            raw_data: vec![0xAB; 1 << 20],
+            ..Default::default()
+        }],
+        node: vec![node("Identity", &["X"], &["Y"])],
+        ..Default::default()
+    };
+    let bytes = onnx::ModelProto {
+        ir_version: 9,
+        producer_name: "test".into(),
+        opset_import: vec![onnx::OperatorSetIdProto {
+            domain: String::new(),
+            version: 21,
+        }],
+        graph: Some(graph),
+        metadata_props: vec![
+            onnx::StringStringEntryProto {
+                key: "ai.ggml.gguf.general.architecture".into(),
+                value: "llama".into(),
+            },
+            onnx::StringStringEntryProto {
+                key: "ai.ggml.gguf.general.file_type".into(),
+                value: "15".into(),
+            },
+        ],
+        ..Default::default()
+    }
+    .encode_to_vec();
+    std::fs::write(&model_path, &bytes).expect("write onnx");
+
+    let props = onnx_runtime_loader::read_model_metadata_props(&model_path)
+        .expect("read_model_metadata_props");
+    assert_eq!(
+        props,
+        vec![
+            (
+                "ai.ggml.gguf.general.architecture".to_string(),
+                "llama".to_string()
+            ),
+            (
+                "ai.ggml.gguf.general.file_type".to_string(),
+                "15".to_string()
+            ),
+        ]
+    );
+}
