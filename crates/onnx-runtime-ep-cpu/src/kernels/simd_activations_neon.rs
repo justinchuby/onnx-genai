@@ -3,7 +3,7 @@
 
 use std::arch::aarch64::*;
 
-use super::{FRAC_1_SQRT_2_F32, erf_c, logistic_c};
+use super::{FRAC_1_SQRT_2_F32, GELU_B, GELU_C, erf_c, exp_c, log_c, logistic_c, tanh_c};
 
 #[cfg(test)]
 static ERF_NEON_TEST_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -206,6 +206,280 @@ pub(super) unsafe fn sigmoid(input: &[f32], output: &mut [f32]) {
     unsafe { map(input, output, |x| sigmoid_lanes(x)) };
 }
 
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn tanh_lanes(x: float32x4_t) -> float32x4_t {
+    // IEEE FMIN/FMAX propagate NaNs, matching `clamp_nan_preserving` on AVX2.
+    let v = vminq_f32(
+        vmaxq_f32(x, vdupq_n_f32(tanh_c::LOWER)),
+        vdupq_n_f32(tanh_c::UPPER),
+    );
+    let v2 = vmulq_f32(v, v);
+
+    let mut p = vfmaq_f32(
+        vdupq_n_f32(tanh_c::ALPHA_11),
+        v2,
+        vdupq_n_f32(tanh_c::ALPHA_13),
+    );
+    p = vfmaq_f32(vdupq_n_f32(tanh_c::ALPHA_9), p, v2);
+    p = vfmaq_f32(vdupq_n_f32(tanh_c::ALPHA_7), p, v2);
+    p = vfmaq_f32(vdupq_n_f32(tanh_c::ALPHA_5), p, v2);
+    p = vfmaq_f32(vdupq_n_f32(tanh_c::ALPHA_3), p, v2);
+    p = vfmaq_f32(vdupq_n_f32(tanh_c::ALPHA_1), p, v2);
+    p = vmulq_f32(p, v);
+
+    let mut q = vfmaq_f32(vdupq_n_f32(tanh_c::BETA_4), v2, vdupq_n_f32(tanh_c::BETA_6));
+    q = vfmaq_f32(vdupq_n_f32(tanh_c::BETA_2), q, v2);
+    q = vfmaq_f32(vdupq_n_f32(tanh_c::BETA_0), q, v2);
+
+    vminq_f32(
+        vmaxq_f32(vdivq_f32(p, q), vdupq_n_f32(-1.0)),
+        vdupq_n_f32(1.0),
+    )
+}
+
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn tanh(input: &[f32], output: &mut [f32]) {
+    // SAFETY: caller establishes NEON; map checks lengths and bounds all accesses.
+    unsafe { map(input, output, |x| tanh_lanes(x)) };
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn tanh_gelu_lanes(x: float32x4_t) -> float32x4_t {
+    let x2 = vmulq_f32(x, x);
+    let inner = vmulq_f32(
+        vdupq_n_f32(GELU_B),
+        vfmaq_f32(x, vmulq_f32(vdupq_n_f32(GELU_C), x2), x),
+    );
+    // SAFETY: caller establishes NEON.
+    let t = unsafe { tanh_lanes(inner) };
+    let y = vmulq_f32(vmulq_n_f32(x, 0.5), vaddq_f32(vdupq_n_f32(1.0), t));
+    vbslq_f32(
+        vceqq_f32(x, vdupq_n_f32(f32::NEG_INFINITY)),
+        vdupq_n_f32(0.0),
+        y,
+    )
+}
+
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn tanh_gelu(input: &[f32], output: &mut [f32]) {
+    // SAFETY: caller establishes NEON; map checks lengths and bounds all accesses.
+    unsafe { map(input, output, |x| tanh_gelu_lanes(x)) };
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn exp_lanes(x: float32x4_t) -> float32x4_t {
+    // IEEE FMIN/FMAX propagate NaNs, matching AVX2's clamp operand order.
+    let v = vmaxq_f32(
+        vminq_f32(x, vdupq_n_f32(exp_c::UPPER_RANGE)),
+        vdupq_n_f32(exp_c::LOWER_RANGE),
+    );
+
+    let bias = vdupq_n_f32(exp_c::ROUNDING_BIAS);
+    let biased = vfmaq_f32(bias, v, vdupq_n_f32(exp_c::LOG2_RECIPROCAL));
+    let m = vsubq_f32(biased, bias);
+
+    let v = vfmaq_f32(v, m, vdupq_n_f32(exp_c::LOG2_HIGH));
+    let v = vfmaq_f32(v, m, vdupq_n_f32(exp_c::LOG2_LOW));
+
+    let max_exp = vdupq_n_s32(exp_c::MAXIMUM_EXPONENT);
+    let min_exp = vdupq_n_s32(exp_c::MINIMUM_EXPONENT);
+    let raw = vshlq_n_s32::<23>(vreinterpretq_s32_f32(biased));
+    let normal = vmaxq_s32(vminq_s32(raw, max_exp), min_exp);
+    let overflow = vaddq_s32(vsubq_s32(raw, normal), max_exp);
+    let normal = vaddq_s32(normal, max_exp);
+    let overflow = vreinterpretq_f32_s32(overflow);
+    let normal = vreinterpretq_f32_s32(normal);
+
+    let mut p = vdupq_n_f32(exp_c::P0);
+    p = vfmaq_f32(vdupq_n_f32(exp_c::P1), p, v);
+    p = vfmaq_f32(vdupq_n_f32(exp_c::P2), p, v);
+    p = vfmaq_f32(vdupq_n_f32(exp_c::P3), p, v);
+    p = vfmaq_f32(vdupq_n_f32(exp_c::P4), p, v);
+    p = vfmaq_f32(vdupq_n_f32(exp_c::P56), p, v);
+
+    let v = vmulq_f32(v, overflow);
+    let p = vfmaq_f32(overflow, p, v);
+    vmulq_f32(p, normal)
+}
+
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn exp(input: &[f32], output: &mut [f32]) {
+    // SAFETY: caller establishes NEON; map checks lengths and bounds all accesses.
+    unsafe { map(input, output, |x| exp_lanes(x)) };
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn log_lanes(x: float32x4_t) -> float32x4_t {
+    let zero = vdupq_n_f32(0.0);
+    let one = vdupq_n_f32(1.0);
+
+    // Denormals (and only denormals: ordered compares answer false for NaN and
+    // negatives) are scaled into the normal range before exponent extraction.
+    let is_denorm = vandq_u32(
+        vcltq_f32(x, vdupq_n_f32(f32::MIN_POSITIVE)),
+        vcgtq_f32(x, zero),
+    );
+    let scale = vbslq_f32(is_denorm, vdupq_n_f32(log_c::DENORM_SCALE), one);
+    let scaled = vmulq_f32(x, scale);
+    let exp_fix = vbslq_f32(is_denorm, vdupq_n_f32(log_c::DENORM_EXP), zero);
+
+    let bits = vreinterpretq_u32_f32(scaled);
+    let raw_exp = vsubq_s32(
+        vreinterpretq_s32_u32(vshrq_n_u32::<23>(bits)),
+        vdupq_n_s32(126),
+    );
+    let mut e = vsubq_f32(vcvtq_f32_s32(raw_exp), exp_fix);
+
+    // Mantissa into [0.5, 1): preserve sign/fraction, force exponent to 126.
+    let m = vreinterpretq_f32_u32(vorrq_u32(
+        vandq_u32(bits, vdupq_n_u32(0x807f_ffff)),
+        vreinterpretq_u32_f32(vdupq_n_f32(0.5)),
+    ));
+
+    // Fold into [sqrt(0.5), sqrt(2)).
+    let lt = vcltq_f32(m, vdupq_n_f32(log_c::SQRT_HALF));
+    e = vsubq_f32(e, vbslq_f32(lt, one, zero));
+    let f = vsubq_f32(vaddq_f32(m, vbslq_f32(lt, m, zero)), one);
+
+    let z = vmulq_f32(f, f);
+    let mut poly = vdupq_n_f32(log_c::P0);
+    poly = vfmaq_f32(vdupq_n_f32(log_c::P1), poly, f);
+    poly = vfmaq_f32(vdupq_n_f32(log_c::P2), poly, f);
+    poly = vfmaq_f32(vdupq_n_f32(log_c::P3), poly, f);
+    poly = vfmaq_f32(vdupq_n_f32(log_c::P4), poly, f);
+    poly = vfmaq_f32(vdupq_n_f32(log_c::P5), poly, f);
+    poly = vfmaq_f32(vdupq_n_f32(log_c::P6), poly, f);
+    poly = vfmaq_f32(vdupq_n_f32(log_c::P7), poly, f);
+    poly = vfmaq_f32(vdupq_n_f32(log_c::P8), poly, f);
+    poly = vmulq_f32(poly, vmulq_f32(f, z));
+
+    poly = vfmaq_f32(poly, e, vdupq_n_f32(log_c::LN2_LO));
+    poly = vfmsq_f32(poly, z, vdupq_n_f32(0.5));
+    let r = vfmaq_f32(vaddq_f32(f, poly), e, vdupq_n_f32(log_c::LN2_HI));
+
+    // Specials, innermost first.
+    let inf = vdupq_n_f32(f32::INFINITY);
+    let r = vbslq_f32(vceqq_f32(x, inf), inf, r);
+    let r = vbslq_f32(vceqq_f32(x, zero), vdupq_n_f32(f32::NEG_INFINITY), r);
+    let r = vbslq_f32(vcltq_f32(x, zero), vdupq_n_f32(f32::NAN), r);
+    // Preserve original NaN payload.
+    let is_nan = vmvnq_u32(vceqq_f32(x, x));
+    vbslq_f32(is_nan, x, r)
+}
+
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn log(input: &[f32], output: &mut [f32]) {
+    // SAFETY: caller establishes NEON; map checks lengths and bounds all accesses.
+    unsafe { map(input, output, |x| log_lanes(x)) };
+}
+
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn mish(input: &[f32], output: &mut [f32]) {
+    let zero = vdupq_n_f32(0.0);
+    let one = vdupq_n_f32(1.0);
+    let two = vdupq_n_f32(2.0);
+    // tanh(ln(1 + e^x)) expressed directly in terms of e = exp(-|x|) in [0, 1]:
+    //   x < 0:  e * (2 + e) / (2 + e * (2 + e))  (no 1 + e rounding loss in the negative tail)
+    //   x >= 0: (1 + 2e) / (1 + 2e + 2e^2)
+    // SAFETY: caller establishes NEON; map checks lengths and bounds all accesses.
+    unsafe {
+        map(input, output, |x| {
+            let e = exp_lanes(vnegq_f32(vabsq_f32(x)));
+            let u = vmulq_f32(e, vaddq_f32(two, e));
+            let num_neg = u;
+            let den_neg = vaddq_f32(two, u);
+
+            let num_pos = vfmaq_f32(one, two, e);
+            let den_pos = vfmaq_f32(num_pos, two, vmulq_f32(e, e));
+
+            let is_neg = vcltq_f32(x, zero);
+            let num = vbslq_f32(is_neg, num_neg, num_pos);
+            let den = vbslq_f32(is_neg, den_neg, den_pos);
+            vmulq_f32(x, vdivq_f32(num, den))
+        })
+    };
+}
+
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn selu(input: &[f32], output: &mut [f32], alpha: f32, gamma: f32) {
+    let alpha_v = vdupq_n_f32(alpha);
+    let gamma_v = vdupq_n_f32(gamma);
+    let zero = vdupq_n_f32(0.0);
+    let one = vdupq_n_f32(1.0);
+    // SAFETY: caller establishes NEON; map checks lengths and bounds all accesses.
+    unsafe {
+        map(input, output, |x| {
+            let ex = exp_lanes(x);
+            let neg = vmulq_f32(alpha_v, vsubq_f32(ex, one));
+            // Ordered `<= 0`: both zeros take the exp branch (+0), NaN stays on `x`.
+            let below = vcleq_f32(x, zero);
+            vmulq_f32(gamma_v, vbslq_f32(below, neg, x))
+        })
+    };
+}
+
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn elu(input: &[f32], output: &mut [f32], alpha: f32) {
+    let alpha_v = vdupq_n_f32(alpha);
+    let zero = vdupq_n_f32(0.0);
+    let one = vdupq_n_f32(1.0);
+    // SAFETY: caller establishes NEON; map checks lengths and bounds all accesses.
+    unsafe {
+        map(input, output, |x| {
+            let ex = exp_lanes(x);
+            let neg = vmulq_f32(alpha_v, vsubq_f32(ex, one));
+            // Ordered `>= 0` matches `elu_scalar`: `-0.0` stays `-0.0` while
+            // NaN (including signaling NaN) flows through `neg` and quiets.
+            let non_neg = vcgeq_f32(x, zero);
+            vbslq_f32(non_neg, x, neg)
+        })
+    };
+}
+
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn celu(input: &[f32], output: &mut [f32], alpha: f32) {
+    let alpha_v = vdupq_n_f32(alpha);
+    let zero = vdupq_n_f32(0.0);
+    let one = vdupq_n_f32(1.0);
+    // SAFETY: caller establishes NEON; map checks lengths and bounds all accesses.
+    unsafe {
+        map(input, output, |x| {
+            let e = exp_lanes(vdivq_f32(x, alpha_v));
+            let neg = vmulq_f32(alpha_v, vsubq_f32(e, one));
+            // Match `celu_scalar`: `f32::max`/`f32::min` are IEEE maxNum/minNum,
+            // with NaN inputs explicitly preserved.
+            let sum = vaddq_f32(vmaxnmq_f32(zero, x), vminnmq_f32(zero, neg));
+            let is_nan = vmvnq_u32(vceqq_f32(x, x));
+            vbslq_f32(is_nan, x, sum)
+        })
+    };
+}
+
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn quick_gelu(input: &[f32], output: &mut [f32], alpha: f32) {
+    let alpha_v = vdupq_n_f32(alpha);
+    let zero = vdupq_n_f32(0.0);
+    let one = vdupq_n_f32(1.0);
+    // Evaluate `sigmoid(z)` via `exp(-|z|)` rather than the `[-18, 18]`-clamped
+    // rational sigmoid so large `|x|` paired with small `alpha` stays accurate
+    // in the negative tail.
+    // SAFETY: caller establishes NEON; map checks lengths and bounds all accesses.
+    unsafe {
+        map(input, output, |x| {
+            let z = vmulq_f32(alpha_v, x);
+            let e = exp_lanes(vnegq_f32(vabsq_f32(z)));
+            let num = vbslq_f32(vcltq_f32(z, zero), e, one);
+            let s = vdivq_f32(num, vaddq_f32(one, e));
+            let y = vmulq_f32(x, s);
+            vbslq_f32(vceqq_f32(x, vdupq_n_f32(f32::NEG_INFINITY)), zero, y)
+        })
+    };
+}
+
 #[target_feature(enable = "neon")]
 pub(super) unsafe fn gelu(input: &[f32], output: &mut [f32]) {
     #[cfg(test)]
@@ -231,22 +505,26 @@ pub(super) unsafe fn gelu_guarded_before(input: &[f32], output: &mut [f32]) {
     unsafe { map(input, output, |x| gelu_lanes::<true>(x)) };
 }
 
-/// Fused bias add and exact GELU, with no full-sized intermediate allocation.
+#[inline]
 #[target_feature(enable = "neon")]
-pub(super) unsafe fn gelu_bias(input: &[f32], bias: &[f32], width: usize, output: &mut [f32]) {
+unsafe fn map_bias(
+    input: &[f32],
+    bias: &[f32],
+    width: usize,
+    output: &mut [f32],
+    mut kernel: impl FnMut(float32x4_t) -> float32x4_t,
+) {
     assert_eq!(
         input.len(),
         output.len(),
-        "NEON bias GELU input/output lengths must match"
+        "NEON bias activation input/output lengths must match"
     );
     assert_eq!(
         bias.len(),
         width,
-        "NEON bias GELU row width must match bias length"
+        "NEON bias activation row width must match bias length"
     );
-    assert_ne!(width, 0, "NEON bias GELU row width must be nonzero");
-    #[cfg(test)]
-    GELU_NEON_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    assert_ne!(width, 0, "NEON bias activation row width must be nonzero");
     if width < 4 {
         // A vector spans multiple narrow rows. Prepare each possible cyclic
         // bias phase once, so no lane is wasted and no per-element division
@@ -268,7 +546,7 @@ pub(super) unsafe fn gelu_bias(input: &[f32], bias: &[f32], width: usize, output
                 if phase >= width {
                     phase -= width;
                 }
-                gelu_lanes::<false>(vaddq_f32(x, b))
+                kernel(vaddq_f32(x, b))
             })
         };
         return;
@@ -282,7 +560,7 @@ pub(super) unsafe fn gelu_bias(input: &[f32], bias: &[f32], width: usize, output
                     vld1q_f32(row.as_ptr().add(i)),
                     vld1q_f32(bias.as_ptr().add(i)),
                 );
-                vst1q_f32(result.as_mut_ptr().add(i), gelu_lanes::<false>(x));
+                vst1q_f32(result.as_mut_ptr().add(i), kernel(x));
             }
         }
         let tail = row.len() - body;
@@ -295,12 +573,28 @@ pub(super) unsafe fn gelu_bias(input: &[f32], bias: &[f32], width: usize, output
             unsafe {
                 vst1q_f32(
                     x.as_mut_ptr(),
-                    gelu_lanes::<false>(vaddq_f32(vld1q_f32(x.as_ptr()), vld1q_f32(b.as_ptr()))),
+                    kernel(vaddq_f32(vld1q_f32(x.as_ptr()), vld1q_f32(b.as_ptr()))),
                 )
             };
             result[body..].copy_from_slice(&x[..tail]);
         }
     }
+}
+
+/// Fused bias add and exact GELU, with no full-sized intermediate allocation.
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn gelu_bias(input: &[f32], bias: &[f32], width: usize, output: &mut [f32]) {
+    #[cfg(test)]
+    GELU_NEON_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: caller establishes NEON; map_bias bounds all accesses.
+    unsafe { map_bias(input, bias, width, output, |x| gelu_lanes::<false>(x)) };
+}
+
+/// Fused bias add and tanh GELU (`FastGelu`), with no full-sized intermediate allocation.
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn tanh_gelu_bias(input: &[f32], bias: &[f32], width: usize, output: &mut [f32]) {
+    // SAFETY: caller establishes NEON; map_bias bounds all accesses.
+    unsafe { map_bias(input, bias, width, output, |x| tanh_gelu_lanes(x)) };
 }
 
 #[cfg(test)]
@@ -634,6 +928,192 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn neon_transcendental_dispatch_matches_direct_kernels_and_bounds_tails() {
+        assert!(std::arch::is_aarch64_feature_detected!("neon"));
+        let source: Vec<f32> = (0..100)
+            .map(|i| match i {
+                0 => f32::NEG_INFINITY,
+                1 => -0.0,
+                2 => 0.0,
+                3 => f32::INFINITY,
+                4 => f32::from_bits(0x7fc0_1234),
+                5 => f32::from_bits(1),
+                _ => -3.5 + i as f32 * 0.073,
+            })
+            .collect();
+        const ALPHA: f32 = 1.673_263_2;
+        const GAMMA: f32 = 1.050_701;
+        type Pair = (
+            &'static str,
+            fn(&[f32], &mut [f32]),
+            unsafe fn(&[f32], &mut [f32]),
+        );
+        let ops: [Pair; 9] = [
+            ("tanh", super::super::tanh_f32_slice, tanh),
+            ("exp", super::super::exp_f32_slice, exp),
+            ("tanh_gelu", super::super::tanh_gelu_f32_slice, tanh_gelu),
+            ("log", super::super::log_f32_slice, log),
+            ("mish", super::super::mish_f32_slice, mish),
+            (
+                "quick_gelu",
+                |i, o| super::super::quick_gelu_f32_slice(i, o, 1.702),
+                |i, o| unsafe { quick_gelu(i, o, 1.702) },
+            ),
+            (
+                "selu",
+                |i, o| super::super::selu_f32_slice(i, o, ALPHA, GAMMA),
+                |i, o| unsafe { selu(i, o, ALPHA, GAMMA) },
+            ),
+            (
+                "elu",
+                |i, o| super::super::elu_f32_slice(i, o, 1.25),
+                |i, o| unsafe { elu(i, o, 1.25) },
+            ),
+            (
+                "celu",
+                |i, o| super::super::celu_f32_slice(i, o, 1.25),
+                |i, o| unsafe { celu(i, o, 1.25) },
+            ),
+        ];
+
+        for (name, dispatch_fn, neon_fn) in ops {
+            for offset in 0..4 {
+                for n in SIMD_MIN_LEN..=SIMD_MIN_LEN + 19 {
+                    let input = &source[offset..offset + n];
+                    let mut backing = vec![-12345.5; n + 8];
+                    let actual = &mut backing[4..4 + n];
+                    let mut direct = vec![0.0; n];
+                    dispatch_fn(input, actual);
+                    // SAFETY: AArch64 NEON asserted above; equal slice lengths.
+                    unsafe { neon_fn(input, &mut direct) };
+                    for (idx, (&g, &d)) in actual.iter().zip(&direct).enumerate() {
+                        assert_eq!(
+                            g.to_bits(),
+                            d.to_bits(),
+                            "{name}: offset={offset} n={n} idx={idx} x={}",
+                            input[idx]
+                        );
+                    }
+                    assert!(
+                        backing[..4]
+                            .iter()
+                            .chain(&backing[4 + n..])
+                            .all(|&v| v == -12345.5),
+                        "{name}: guard clobbered at offset={offset} n={n}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn neon_tanh_gelu_bias_matches_separate_add_including_partial_rows() {
+        let input: Vec<f32> = (0..100).map(|i| -3.0 + i as f32 * 0.063).collect();
+        for width in 1..=13 {
+            let bias: Vec<f32> = (0..width).map(|i| i as f32 * 0.11 - 0.7).collect();
+            for n in 0..=96 {
+                let added: Vec<f32> = input[..n]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &x)| x + bias[i % width])
+                    .collect();
+                let mut expected = vec![0.0; n];
+                let mut backing = vec![-12345.5; n + 8];
+                super::super::tanh_gelu_f32_slice(&added, &mut expected);
+                super::super::tanh_gelu_bias_f32_slice(
+                    &input[..n],
+                    &bias,
+                    width,
+                    &mut backing[4..4 + n],
+                );
+                assert!(
+                    backing[4..4 + n]
+                        .iter()
+                        .zip(&expected)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "width={width}, n={n}"
+                );
+                assert!(
+                    backing[..4]
+                        .iter()
+                        .chain(&backing[4 + n..])
+                        .all(|&x| x == -12345.5)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn neon_edge_cases_match_scalar_across_simd_threshold() {
+        let pad = SIMD_MIN_LEN;
+
+        // CELU: subnormal alpha, NaN alpha, and negative-alpha overflow boundary.
+        {
+            let mut x = vec![0.0f32; pad + 1];
+            x[pad] = 0.0;
+            let mut out = vec![0.0f32; x.len()];
+            super::super::celu_f32_slice(&x, &mut out, f32::from_bits(1));
+            assert_eq!(out[pad].to_bits(), 0.0f32.to_bits());
+
+            x[pad] = 1.0;
+            super::super::celu_f32_slice(&x, &mut out, f32::NAN);
+            assert_eq!(out[pad], 1.0);
+
+            let edge = f32::from_bits(0xc278_6c87);
+            x[pad] = edge;
+            super::super::celu_f32_slice(&x, &mut out, -0.7);
+            assert!(out[pad].is_finite(), "celu({edge}, -0.7) = {}", out[pad]);
+        }
+
+        // QuickGelu: negative tail past -18 when |x| is large and alpha is tiny.
+        {
+            let mut x = vec![0.0f32; pad + 1];
+            x[pad] = -2e38;
+            let mut out = vec![0.0f32; x.len()];
+            super::super::quick_gelu_f32_slice(&x, &mut out, 1e-37);
+            let want = super::super::quick_gelu_scalar(-2e38, 1e-37);
+            let rel = (f64::from(out[pad]) - f64::from(want)).abs() / f64::from(want).abs();
+            assert!(
+                out[pad].is_finite() && rel < 1e-5,
+                "quick_gelu(-2e38, 1e-37) = {}, want {want} (rel={rel:e})",
+                out[pad]
+            );
+        }
+
+        // Mish: negative tail where 1 + exp(x) would round to 1.0 in f32.
+        {
+            let mut x = vec![0.0f32; pad + 2];
+            x[pad] = -18.0;
+            x[pad + 1] = -90.0;
+            let mut out = vec![0.0f32; x.len()];
+            super::super::mish_f32_slice(&x, &mut out);
+            for &idx in &[pad, pad + 1] {
+                let want = super::super::mish_scalar(x[idx]);
+                let rel = (f64::from(out[idx]) - f64::from(want)).abs() / f64::from(want).abs();
+                assert!(
+                    out[idx] != 0.0 && rel < 1e-5,
+                    "mish({}) = {}, want {want} (rel={rel:e})",
+                    x[idx],
+                    out[idx]
+                );
+            }
+        }
+
+        // ELU: signaling NaN is quieted just like `elu_scalar`.
+        {
+            let snan = f32::from_bits(0x7f80_0123);
+            let mut x = vec![0.0f32; pad + 1];
+            x[pad] = snan;
+            let mut out = vec![0.0f32; x.len()];
+            super::super::elu_f32_slice(&x, &mut out, 1.0);
+            assert_eq!(
+                out[pad].to_bits(),
+                super::super::elu_scalar(snan, 1.0).to_bits()
+            );
         }
     }
 }
