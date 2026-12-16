@@ -531,3 +531,125 @@ fn sibling_header_error_and_unwind_release_real_candidate_payload_and_retry_with
         zero(&ep, &manager, &books);
     }
 }
+
+#[test]
+fn readonly_inline_initializers_borrow_at_dtype_alignment_without_heap_copies() {
+    #[repr(align(64))]
+    #[derive(Debug)]
+    struct ShiftedStorage<const OFFSET: usize>([u8; 64]);
+
+    impl<const OFFSET: usize> onnx_runtime_ir::TensorByteStorage for ShiftedStorage<OFFSET> {
+        fn as_bytes(&self) -> &[u8] {
+            &self.0[OFFSET..OFFSET + 16]
+        }
+    }
+
+    let make_shifted = |values: [f32; 4], offset: usize| -> [u8; 64] {
+        let mut buf = [0u8; 64];
+        for (i, v) in values.iter().enumerate() {
+            buf[offset + i * 4..offset + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        buf
+    };
+
+    // 1. Offset 4 inside a 64-byte-aligned backing: guaranteed 4-byte aligned
+    // (Float32 dtype alignment) and guaranteed NOT 64-byte aligned, regardless
+    // of allocator or Miri. Must borrow zero-copy aliasing that exact pointer.
+    let (ep, manager, books) = resources(Fault::None, 1024 * 1024);
+    let mut graph = Graph::new();
+    graph.set_opset_import(String::new(), 17);
+    let x = graph.create_named_value("x", DataType::Float32, vec![Dim::Static(4)]);
+    let w = graph.create_named_value("w", DataType::Float32, vec![Dim::Static(4)]);
+    let y = graph.create_named_value("y", DataType::Float32, vec![Dim::Static(4)]);
+    graph.add_input(x);
+    graph.add_output(y);
+    let storage = onnx_runtime_ir::TensorBytes::from_storage(ShiftedStorage::<4>(make_shifted(
+        [2.0, 4.0, 6.0, 8.0],
+        4,
+    )));
+    let expected_ptr = storage.as_slice().as_ptr();
+    assert!((expected_ptr as usize).is_multiple_of(4));
+    assert!(!(expected_ptr as usize).is_multiple_of(64));
+    graph.set_initializer(
+        w,
+        WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData {
+            name: None,
+            dtype: DataType::Float32,
+            dims: vec![4],
+            data: storage,
+            strings: Vec::new().into(),
+        })),
+    );
+    graph.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(w)], vec![y]));
+
+    let mut session = crate::InferenceSession::from_graph_with_provider(
+        graph,
+        Arc::new(WeightStore::new()),
+        std::path::Path::new("."),
+        ep.clone(),
+        None,
+    )
+    .unwrap();
+    let buf = session.exec.buffers.get(&w).unwrap();
+    assert!(
+        buf.is_borrowed(),
+        "4-byte-aligned inline f32 must borrow zero-copy"
+    );
+    assert_eq!(buf.as_ptr().cast::<u8>(), expected_ptr);
+    // Only the 16-byte output `y` is allocated in `CpuBufferMemory`.
+    assert_eq!(manager.process_used(Tier::Host), 16);
+    assert_eq!(books.used(Tier::Host), 16);
+    let input = crate::Tensor::from_f32(&[4], &[1.0; 4]).unwrap();
+    let outputs = session.run(&[("x", &input)]).unwrap();
+    assert_eq!(outputs[0].to_vec_f32(), [3.0, 5.0, 7.0, 9.0]);
+
+    // 2. Negative control: offset 1 violates Float32 4-byte alignment and must
+    // fall back to an owned, aligned upload rather than borrowing misaligned bytes.
+    let (ep2, manager2, books2) = resources(Fault::None, 1024 * 1024);
+    let mut g2 = Graph::new();
+    g2.set_opset_import(String::new(), 17);
+    let x2 = g2.create_named_value("x", DataType::Float32, vec![Dim::Static(4)]);
+    let w2 = g2.create_named_value("w", DataType::Float32, vec![Dim::Static(4)]);
+    let y2 = g2.create_named_value("y", DataType::Float32, vec![Dim::Static(4)]);
+    g2.add_input(x2);
+    g2.add_output(y2);
+    let misaligned = onnx_runtime_ir::TensorBytes::from_storage(ShiftedStorage::<1>(make_shifted(
+        [2.0, 4.0, 6.0, 8.0],
+        1,
+    )));
+    assert!(!(misaligned.as_slice().as_ptr() as usize).is_multiple_of(4));
+    g2.set_initializer(
+        w2,
+        WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData {
+            name: None,
+            dtype: DataType::Float32,
+            dims: vec![4],
+            data: misaligned,
+            strings: Vec::new().into(),
+        })),
+    );
+    g2.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(x2), Some(w2)],
+        vec![y2],
+    ));
+    let mut s2 = crate::InferenceSession::from_graph_with_provider(
+        g2,
+        Arc::new(WeightStore::new()),
+        std::path::Path::new("."),
+        ep2.clone(),
+        None,
+    )
+    .unwrap();
+    let buf2 = s2.exec.buffers.get(&w2).unwrap();
+    assert!(
+        !buf2.is_borrowed(),
+        "misaligned inline f32 must upload an owned aligned copy"
+    );
+    // Both `w2` (16 B) and `y2` (16 B) are allocated in `CpuBufferMemory`.
+    assert_eq!(manager2.process_used(Tier::Host), 32);
+    assert_eq!(books2.used(Tier::Host), 32);
+    let outputs2 = s2.run(&[("x", &input)]).unwrap();
+    assert_eq!(outputs2[0].to_vec_f32(), [3.0, 5.0, 7.0, 9.0]);
+}
