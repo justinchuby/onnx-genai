@@ -36,6 +36,8 @@ refusal**),
 [`MINIMAL_BUILD.md`](architecture/MINIMAL_BUILD.md),
 [`PYTHON.md`](architecture/PYTHON.md),
 [`STRING_TENSOR_RUNTIME.md`](architecture/STRING_TENSOR_RUNTIME.md),
+[`TORCH_IMPORTER.md`](architecture/TORCH_IMPORTER.md)
+(**authoritative for pure-Rust PyTorch PT2 archive ingestion into ONNX IR 14 / opset 29 and stateful `InferenceMetadata`**),
 [`CRATE_RESERVATION.md`](architecture/CRATE_RESERVATION.md)).
 
 ### `memory/`

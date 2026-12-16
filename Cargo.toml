@@ -42,6 +42,7 @@ members = [
     "crates/onnx-runtime-hostmon",
     "crates/onnx-runtime-loader",
     "crates/onnx-model-package",
+    "crates/onnx-torch-importer",
     "crates/onnx-runtime-shape-inference",
     "crates/onnx-runtime-optimizer",
     "crates/onnx-runtime-quantization",
@@ -121,6 +122,7 @@ default-members = [
     "crates/onnx-runtime-hostmon",
     "crates/onnx-runtime-loader",
     "crates/onnx-model-package",
+    "crates/onnx-torch-importer",
     "crates/onnx-runtime-shape-inference",
     "crates/onnx-runtime-optimizer",
     "crates/onnx-runtime-quantization",
@@ -231,6 +233,7 @@ onnx-runtime-cpuinfo = { path = "crates/onnx-runtime-cpuinfo", version = "=0.1.0
 onnx-runtime-hostmon = { path = "crates/onnx-runtime-hostmon", version = "=0.1.0-dev.6" }
 onnx-runtime-loader = { path = "crates/onnx-runtime-loader", version = "=0.1.0-dev.6" }
 onnx-model-package = { path = "crates/onnx-model-package", version = "=0.1.0-dev.6" }
+onnx-torch-importer = { path = "crates/onnx-torch-importer", version = "=0.1.0-dev.6" }
 onnx-runtime-shape-inference = { path = "crates/onnx-runtime-shape-inference", version = "=0.1.0-dev.6" }
 onnx-runtime-optimizer = { path = "crates/onnx-runtime-optimizer", version = "=0.1.0-dev.6" }
 onnx-runtime-quantization = { path = "crates/onnx-runtime-quantization", version = "=0.1.0-dev.6" }
