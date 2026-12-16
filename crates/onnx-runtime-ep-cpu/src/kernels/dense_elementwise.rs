@@ -214,17 +214,62 @@ fn dispatch_dense_f32(
     aliasing: DenseAliasing,
 ) -> Result<()> {
     let len = numel(input.shape);
+    let dst_ptr = output.data_ptr_mut::<f32>();
 
-    if aliasing != DenseAliasing::Disjoint {
-        let src = unsafe { std::slice::from_raw_parts(input.data_ptr::<f32>(), len) }.to_vec();
-        let dst = unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<f32>(), len) };
-        op.apply_f32_bulk(&src, dst);
-        return Ok(());
+    match aliasing {
+        DenseAliasing::Disjoint => {
+            // SAFETY: `dense_storage::<f32>` proved aligned, disjoint, nonempty
+            // Host storage of `len` elements. Staging through an L1-resident
+            // buffer and copying via raw pointers avoids forming `&mut [f32]`
+            // over potentially uninitialized `HostAllocator` outputs.
+            let src = unsafe { std::slice::from_raw_parts(input.data_ptr::<f32>(), len) };
+            let mut stage = [0.0f32; HALF_STAGE_CHUNK];
+            let mut offset = 0usize;
+            for chunk in src.chunks(HALF_STAGE_CHUNK) {
+                let n = chunk.len();
+                op.apply_f32_bulk(chunk, &mut stage[..n]);
+                // SAFETY: `dst_ptr.add(offset)` covers `n` aligned writable slots disjoint from `stage`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(stage.as_ptr(), dst_ptr.add(offset), n);
+                }
+                offset += n;
+            }
+        }
+        DenseAliasing::SameOrigin => {
+            // SAFETY: exact-start in-place storage of `len` initialized `f32`s.
+            // Access exclusively through `dst_ptr` so Stacked Borrows sees one
+            // provenance, copying each L1 chunk into a disjoint stack buffer
+            // instead of allocating a whole-tensor `Vec<f32>`.
+            let mut src_stage = [0.0f32; HALF_STAGE_CHUNK];
+            let mut dst_stage = [0.0f32; HALF_STAGE_CHUNK];
+            let mut offset = 0usize;
+            while offset < len {
+                let n = (len - offset).min(HALF_STAGE_CHUNK);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(dst_ptr.add(offset), src_stage.as_mut_ptr(), n);
+                }
+                op.apply_f32_bulk(&src_stage[..n], &mut dst_stage[..n]);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(dst_stage.as_ptr(), dst_ptr.add(offset), n);
+                }
+                offset += n;
+            }
+        }
+        DenseAliasing::Shifted => {
+            // Shifted overlap: snapshot the entire source before any store.
+            let src = unsafe { std::slice::from_raw_parts(input.data_ptr::<f32>(), len) }.to_vec();
+            let mut stage = [0.0f32; HALF_STAGE_CHUNK];
+            let mut offset = 0usize;
+            for chunk in src.chunks(HALF_STAGE_CHUNK) {
+                let n = chunk.len();
+                op.apply_f32_bulk(chunk, &mut stage[..n]);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(stage.as_ptr(), dst_ptr.add(offset), n);
+                }
+                offset += n;
+            }
+        }
     }
-
-    let src = unsafe { std::slice::from_raw_parts(input.data_ptr::<f32>(), len) };
-    let dst = unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<f32>(), len) };
-    op.apply_f32_bulk(src, dst);
     Ok(())
 }
 
@@ -237,29 +282,40 @@ fn dispatch_dense_f16(
 ) -> Result<()> {
     let len = numel(input.shape);
 
+    // SAFETY: `dense_storage::<half::f16>` proved aligned, disjoint, nonempty
+    // Host storage of `len` elements. Writing through `dst_ptr` avoids forming
+    // `&mut [u16]` over potentially uninitialized `HostAllocator` outputs.
     let src_u16 = unsafe { std::slice::from_raw_parts(input.data_ptr::<u16>(), len) };
-    let dst_u16 = unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<u16>(), len) };
+    let dst_ptr = output.data_ptr_mut::<u16>();
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
     {
         // NEON widen/narrow path: process 4 f16 values at a time through f32 SIMD.
-        // SAFETY: NEON is always available on aarch64.
-        unsafe { elementwise_f16_neon(op, src_u16, dst_u16) };
+        // SAFETY: NEON is always available on aarch64 and buffers are disjoint.
+        unsafe { elementwise_f16_neon_ptr(op, src_u16, dst_ptr) };
     }
 
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", not(miri))))]
     {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if crate::dtype::f16c::available() {
-            // SAFETY: `available()` confirmed `f16c` + `avx2`.
-            unsafe { elementwise_f16_f16c(op, src_u16, dst_u16) };
+            // SAFETY: `available()` confirmed `f16c` + `avx2` and buffers are disjoint.
+            unsafe { elementwise_f16_f16c_ptr(op, src_u16, dst_ptr) };
             return Ok(());
         }
         // Scalar widen/narrow fallback.
-        for (d, &s) in dst_u16.iter_mut().zip(src_u16.iter()) {
+        for (i, &s) in src_u16.iter().enumerate() {
+            #[cfg(miri)]
+            let v = half::f16::from_bits(s).to_f32_const();
+            #[cfg(not(miri))]
             let v = half::f16::from_bits(s).to_f32();
             let r = op.apply_f32_scalar(v);
-            *d = half::f16::from_f32(r).to_bits();
+            #[cfg(miri)]
+            let bits = half::f16::from_f32_const(r).to_bits();
+            #[cfg(not(miri))]
+            let bits = half::f16::from_f32(r).to_bits();
+            // SAFETY: `dst_ptr` covers `len` aligned writable `u16` slots.
+            unsafe { dst_ptr.add(i).write(bits) };
         }
     }
 
@@ -294,7 +350,7 @@ fn staged_half_in_place(
 }
 
 fn f16_in_place(op: &dyn ElementwiseOp, values: &mut [u16]) {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
     {
         // Preserve the existing 16/4/scalar NEON grouping. The tiny source
         // snapshot is disjoint from each mutable output chunk and lives only
@@ -304,10 +360,10 @@ fn f16_in_place(op: &dyn ElementwiseOp, values: &mut [u16]) {
             let len = chunk.len();
             source[..len].copy_from_slice(chunk);
             // SAFETY: NEON is available and the equally sized slices are disjoint.
-            unsafe { elementwise_f16_neon(op, &source[..len], chunk) };
+            unsafe { elementwise_f16_neon_ptr(op, &source[..len], chunk.as_mut_ptr()) };
         }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", not(miri))))]
     {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if crate::dtype::f16c::available() {
@@ -321,15 +377,25 @@ fn f16_in_place(op: &dyn ElementwiseOp, values: &mut [u16]) {
                 },
                 |src, dst| {
                     // SAFETY: the same gate and chunk-size proof apply.
-                    unsafe { crate::dtype::f16c::narrow(src, dst) }
+                    unsafe { crate::dtype::f16c::narrow_ptr(src, dst.as_mut_ptr()) }
                 },
             );
             return;
         }
         for value in values {
-            *value =
-                half::f16::from_f32(op.apply_f32_scalar(half::f16::from_bits(*value).to_f32()))
-                    .to_bits();
+            #[cfg(miri)]
+            let v = half::f16::from_bits(*value).to_f32_const();
+            #[cfg(not(miri))]
+            let v = half::f16::from_bits(*value).to_f32();
+            let r = op.apply_f32_scalar(v);
+            #[cfg(miri)]
+            {
+                *value = half::f16::from_f32_const(r).to_bits();
+            }
+            #[cfg(not(miri))]
+            {
+                *value = half::f16::from_f32(r).to_bits();
+            }
         }
     }
 }
@@ -344,49 +410,34 @@ fn bf16_in_place(op: &dyn ElementwiseOp, values: &mut [u16]) {
 }
 
 /// x86 f16 path: F16C widen 8 f16→f32, apply the op's f32 bulk kernel, F16C
-/// narrow back, in `HALF_STAGE_CHUNK`-element passes.
-///
-/// This replaces a scalar loop that called `half::f16::from_bits(..).to_f32()`
-/// and `half::f16::from_f32(..)` per element — software conversion that made
-/// every f16 elementwise op an order of magnitude slower than ORT's, even for
-/// ops whose arithmetic is a single comparison. aarch64 already had the NEON
-/// equivalent; x86 had the F16C primitives in `dtype` but nothing called them
-/// from here.
-///
-/// Numerically identical to the scalar loop it replaces: `_mm256_cvtph_ps` is
-/// exact for every f16, and `_mm256_cvtps_ph` with `_MM_FROUND_TO_NEAREST_INT`
-/// matches `half::f16::from_f32`'s round-to-nearest-even. The op itself sees
-/// the same `f32` values either way — but note it now sees them through
-/// `apply_f32_bulk` rather than `apply_f32_scalar`, so the two must agree
-/// (they do; the f32 dense path already relies on this).
+/// narrow back through raw pointers, in `HALF_STAGE_CHUNK`-element passes.
 ///
 /// # Safety
-/// The running CPU must support `f16c` + `avx2`; `src.len() == dst.len()`.
+/// The running CPU must support `f16c` + `avx2`; `dst` must point to `src.len()`
+/// aligned, writable `u16` slots disjoint from `src`.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-unsafe fn elementwise_f16_f16c(op: &dyn ElementwiseOp, src: &[u16], dst: &mut [u16]) {
-    debug_assert_eq!(src.len(), dst.len(), "f16 staging needs equal lengths");
+unsafe fn elementwise_f16_f16c_ptr(op: &dyn ElementwiseOp, src: &[u16], dst: *mut u16) {
     let mut widened = [0.0f32; HALF_STAGE_CHUNK];
     let mut applied = [0.0f32; HALF_STAGE_CHUNK];
-    for (src_chunk, dst_chunk) in src
-        .chunks(HALF_STAGE_CHUNK)
-        .zip(dst.chunks_mut(HALF_STAGE_CHUNK))
-    {
+    let mut offset = 0usize;
+    for src_chunk in src.chunks(HALF_STAGE_CHUNK) {
         let len = src_chunk.len();
         // SAFETY: caller guarantees f16c+avx2; the slices are equal length.
         unsafe { crate::dtype::f16c::widen(src_chunk, &mut widened[..len]) };
         op.apply_f32_bulk(&widened[..len], &mut applied[..len]);
-        // SAFETY: as above.
-        unsafe { crate::dtype::f16c::narrow(&applied[..len], dst_chunk) };
+        // SAFETY: caller guarantees `dst.add(offset)` has `len` aligned writable slots.
+        unsafe { crate::dtype::f16c::narrow_ptr(&applied[..len], dst.add(offset)) };
+        offset += len;
     }
 }
 
-/// NEON f16 path: widen 4 f16→f32, apply op, narrow 4 f32→f16.
+/// NEON f16 path: widen 4 f16→f32, apply op, narrow 4 f32→f16 into raw `dst`.
 /// Uses `vcvt_f32_f16` / `vcvt_f16_f32` which are available on ALL aarch64.
 ///
 /// # Safety
-/// Caller must ensure `src` and `dst` have the same length and do not overlap.
-#[cfg(target_arch = "aarch64")]
-unsafe fn elementwise_f16_neon(op: &dyn ElementwiseOp, src: &[u16], dst: &mut [u16]) {
+/// `dst` must point to `src.len()` aligned, writable `u16` slots disjoint from `src`.
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+unsafe fn elementwise_f16_neon_ptr(op: &dyn ElementwiseOp, src: &[u16], dst: *mut u16) {
     use std::arch::aarch64::*;
 
     let n = src.len();
@@ -420,10 +471,10 @@ unsafe fn elementwise_f16_neon(op: &dyn ElementwiseOp, src: &[u16], dst: &mut [u
             let r2 = vcvt_f16_f32(vld1q_f32(dst_buf.as_ptr().add(8)));
             let r3 = vcvt_f16_f32(vld1q_f32(dst_buf.as_ptr().add(12)));
 
-            vst1_u16(dst.as_mut_ptr().add(i), vreinterpret_u16_f16(r0));
-            vst1_u16(dst.as_mut_ptr().add(i + 4), vreinterpret_u16_f16(r1));
-            vst1_u16(dst.as_mut_ptr().add(i + 8), vreinterpret_u16_f16(r2));
-            vst1_u16(dst.as_mut_ptr().add(i + 12), vreinterpret_u16_f16(r3));
+            vst1_u16(dst.add(i), vreinterpret_u16_f16(r0));
+            vst1_u16(dst.add(i + 4), vreinterpret_u16_f16(r1));
+            vst1_u16(dst.add(i + 8), vreinterpret_u16_f16(r2));
+            vst1_u16(dst.add(i + 12), vreinterpret_u16_f16(r3));
         }
 
         i += 16;
@@ -439,7 +490,7 @@ unsafe fn elementwise_f16_neon(op: &dyn ElementwiseOp, src: &[u16], dst: &mut [u
             vst1q_f32(src_buf.as_mut_ptr(), f);
             op.apply_f32_bulk(&src_buf, &mut dst_buf);
             let r = vcvt_f16_f32(vld1q_f32(dst_buf.as_ptr()));
-            vst1_u16(dst.as_mut_ptr().add(i), vreinterpret_u16_f16(r));
+            vst1_u16(dst.add(i), vreinterpret_u16_f16(r));
         }
         i += 4;
     }
@@ -449,7 +500,7 @@ unsafe fn elementwise_f16_neon(op: &dyn ElementwiseOp, src: &[u16], dst: &mut [u
         unsafe {
             let v = half::f16::from_bits(*src.get_unchecked(i)).to_f32();
             let r = op.apply_f32_scalar(v);
-            *dst.get_unchecked_mut(i) = half::f16::from_f32(r).to_bits();
+            dst.add(i).write(half::f16::from_f32(r).to_bits());
         }
         i += 1;
     }
@@ -549,11 +600,11 @@ impl ElementwiseOp for ClipOp {
 // ═══════════════════════════════════════════════════════════════════════════════
 
 fn relu_f32_simd(src: &[f32], dst: &mut [f32]) {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
     {
         relu_f32_neon(src, dst);
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", not(miri))))]
     {
         for (d, &s) in dst.iter_mut().zip(src.iter()) {
             *d = if s < 0.0 { 0.0 } else { s };
@@ -561,7 +612,7 @@ fn relu_f32_simd(src: &[f32], dst: &mut [f32]) {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 fn relu_f32_neon(src: &[f32], dst: &mut [f32]) {
     use std::arch::aarch64::*;
     debug_assert_eq!(src.len(), dst.len());
@@ -600,11 +651,11 @@ fn relu_f32_neon(src: &[f32], dst: &mut [f32]) {
 }
 
 fn clip_f32_simd(src: &[f32], dst: &mut [f32], minimum: f32, maximum: f32) {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
     {
         clip_f32_neon(src, dst, minimum, maximum);
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", not(miri))))]
     {
         for (d, &s) in dst.iter_mut().zip(src.iter()) {
             *d = clamp_nan_propagating(s, minimum, maximum);
@@ -612,7 +663,7 @@ fn clip_f32_simd(src: &[f32], dst: &mut [f32], minimum: f32, maximum: f32) {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 fn clip_f32_neon(src: &[f32], dst: &mut [f32], minimum: f32, maximum: f32) {
     use std::arch::aarch64::*;
     debug_assert_eq!(src.len(), dst.len());
@@ -970,33 +1021,56 @@ mod tests {
         }
     }
 
+    fn f32_to_f16_bits_miri_safe(v: f32) -> u16 {
+        #[cfg(miri)]
+        {
+            half::f16::from_f32_const(v).to_bits()
+        }
+        #[cfg(not(miri))]
+        {
+            half::f16::from_f32(v).to_bits()
+        }
+    }
+
+    fn f16_bits_to_f32_miri_safe(bits: u16) -> f32 {
+        #[cfg(miri)]
+        {
+            half::f16::from_bits(bits).to_f32_const()
+        }
+        #[cfg(not(miri))]
+        {
+            half::f16::from_bits(bits).to_f32()
+        }
+    }
+
     #[test]
     fn relu_f16_via_widen_narrow() {
         // Test the full dispatch path for f16.
         let values_f32 = [f32::NAN, -1.0, 0.0, 1.0, -0.5, 2.0, -3.0, 0.5];
         let src: Vec<u16> = values_f32
             .iter()
-            .map(|&v| half::f16::from_f32(v).to_bits())
+            .map(|&v| f32_to_f16_bits_miri_safe(v))
             .collect();
         let mut dst = vec![0u16; src.len()];
 
         let op = ReluOp;
 
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
         unsafe {
-            elementwise_f16_neon(&op, &src, &mut dst);
+            elementwise_f16_neon_ptr(&op, &src, dst.as_mut_ptr());
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(not(all(target_arch = "aarch64", not(miri))))]
         {
             for (d, &s) in dst.iter_mut().zip(src.iter()) {
-                let v = half::f16::from_bits(s).to_f32();
-                *d = half::f16::from_f32(op.apply_f32_scalar(v)).to_bits();
+                let v = f16_bits_to_f32_miri_safe(s);
+                let r = op.apply_f32_scalar(v);
+                *d = f32_to_f16_bits_miri_safe(r);
             }
         }
 
         let results: Vec<f32> = dst
             .iter()
-            .map(|&bits| half::f16::from_bits(bits).to_f32())
+            .map(|&bits| f16_bits_to_f32_miri_safe(bits))
             .collect();
         assert!(results[0].is_nan(), "NaN must propagate through f16 path");
         assert_eq!(results[1], 0.0);
@@ -1013,7 +1087,7 @@ mod tests {
         let values_f32 = [f32::NAN, -1.0, 0.0, 1.0, -0.5, 2.0, -3.0, 0.5];
         let src: Vec<u16> = values_f32
             .iter()
-            .map(|&v| half::f16::from_f32(v).to_bits())
+            .map(|&v| f32_to_f16_bits_miri_safe(v))
             .collect();
         let mut dst = vec![0u16; src.len()];
 
@@ -1022,21 +1096,22 @@ mod tests {
             maximum: 0.5,
         };
 
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
         unsafe {
-            elementwise_f16_neon(&op, &src, &mut dst);
+            elementwise_f16_neon_ptr(&op, &src, dst.as_mut_ptr());
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(not(all(target_arch = "aarch64", not(miri))))]
         {
             for (d, &s) in dst.iter_mut().zip(src.iter()) {
-                let v = half::f16::from_bits(s).to_f32();
-                *d = half::f16::from_f32(op.apply_f32_scalar(v)).to_bits();
+                let v = f16_bits_to_f32_miri_safe(s);
+                let r = op.apply_f32_scalar(v);
+                *d = f32_to_f16_bits_miri_safe(r);
             }
         }
 
         let results: Vec<f32> = dst
             .iter()
-            .map(|&bits| half::f16::from_bits(bits).to_f32())
+            .map(|&bits| f16_bits_to_f32_miri_safe(bits))
             .collect();
         assert!(results[0].is_nan(), "NaN must propagate through f16 Clip");
         assert_eq!(results[1], -0.5);
@@ -1152,6 +1227,142 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn dense_elementwise_accepts_uninitialized_f32_f16_bf16_and_in_place_f32() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
+        use std::mem::MaybeUninit;
+
+        let op = ClipOp {
+            minimum: -0.5,
+            maximum: 1.5,
+        };
+        let shape = [19usize];
+        let strides = [1i64];
+
+        // 1. Disjoint f32 -> uninit f32.
+        let src_f32: Vec<f32> = (0..19).map(|i| (i as f32 - 9.0) * 0.25).collect();
+        let mut out_f32 = vec![MaybeUninit::<f32>::uninit(); 19];
+        let iv = TensorView::new(
+            DevicePtr(src_f32.as_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        );
+        let mut ov = TensorMut::new(
+            DevicePtrMut(out_f32.as_mut_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        );
+        assert!(try_dense_elementwise(&op, &iv, &mut ov).unwrap());
+        let got_f32: Vec<f32> = out_f32
+            .into_iter()
+            .map(|s| unsafe { s.assume_init() })
+            .collect();
+        for (&g, &s) in got_f32.iter().zip(&src_f32) {
+            assert_eq!(g.to_bits(), clamp_nan_propagating(s, -0.5, 1.5).to_bits());
+        }
+
+        // 2. Exact same-origin in-place f32 (single provenance, zero heap alloc).
+        let mut inplace_f32 = src_f32.clone();
+        let ptr = inplace_f32.as_mut_ptr();
+        let iv_same = TensorView::new(
+            DevicePtr(ptr.cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        );
+        let mut ov_same = TensorMut::new(
+            DevicePtrMut(ptr.cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        );
+        assert!(try_dense_elementwise(&op, &iv_same, &mut ov_same).unwrap());
+        assert_eq!(inplace_f32, got_f32);
+
+        // 3. Disjoint bf16 -> uninit bf16 (width 19 >= 17 covers SIMD + tail).
+        let src_bf16: Vec<u16> = src_f32
+            .iter()
+            .map(|&v| half::bf16::from_f32(v).to_bits())
+            .collect();
+        let mut out_bf16 = vec![MaybeUninit::<u16>::uninit(); 19];
+        let iv_bf = TensorView::new(
+            DevicePtr(src_bf16.as_ptr().cast()),
+            DataType::BFloat16,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        );
+        let mut ov_bf = TensorMut::new(
+            DevicePtrMut(out_bf16.as_mut_ptr().cast()),
+            DataType::BFloat16,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        );
+        assert!(try_dense_elementwise(&op, &iv_bf, &mut ov_bf).unwrap());
+        for (slot, &s) in out_bf16.into_iter().zip(&src_bf16) {
+            let g = unsafe { slot.assume_init() };
+            let want = half::bf16::from_f32(clamp_nan_propagating(
+                half::bf16::from_bits(s).to_f32(),
+                -0.5,
+                1.5,
+            ))
+            .to_bits();
+            assert_eq!(g, want);
+        }
+
+        // 4. Disjoint f16 -> uninit f16 (width 19 covers 16-wide NEON/8-wide F16C + tail).
+        let src_f16: Vec<u16> = src_f32
+            .iter()
+            .map(|&v| {
+                #[cfg(miri)]
+                {
+                    half::f16::from_f32_const(v).to_bits()
+                }
+                #[cfg(not(miri))]
+                {
+                    half::f16::from_f32(v).to_bits()
+                }
+            })
+            .collect();
+        let mut out_f16 = vec![MaybeUninit::<u16>::uninit(); 19];
+        let iv_f16 = TensorView::new(
+            DevicePtr(src_f16.as_ptr().cast()),
+            DataType::Float16,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        );
+        let mut ov_f16 = TensorMut::new(
+            DevicePtrMut(out_f16.as_mut_ptr().cast()),
+            DataType::Float16,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        );
+        assert!(try_dense_elementwise(&op, &iv_f16, &mut ov_f16).unwrap());
+        for (slot, &s) in out_f16.into_iter().zip(&src_f16) {
+            let g = unsafe { slot.assume_init() };
+            #[cfg(miri)]
+            let sv = half::f16::from_bits(s).to_f32_const();
+            #[cfg(not(miri))]
+            let sv = half::f16::from_bits(s).to_f32();
+            let clamped = clamp_nan_propagating(sv, -0.5, 1.5);
+            #[cfg(miri)]
+            let want = half::f16::from_f32_const(clamped).to_bits();
+            #[cfg(not(miri))]
+            let want = half::f16::from_f32(clamped).to_bits();
+            assert_eq!(g, want);
+        }
+    }
 }
 
 #[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))]
@@ -1181,7 +1392,7 @@ mod x86_stage_tests {
     fn vector_f16(op: &dyn ElementwiseOp, src: &[u16]) -> Vec<u16> {
         let mut dst = vec![0u16; src.len()];
         // SAFETY: guarded by the caller's `available()` check.
-        unsafe { elementwise_f16_f16c(op, src, &mut dst) };
+        unsafe { elementwise_f16_f16c_ptr(op, src, dst.as_mut_ptr()) };
         dst
     }
 

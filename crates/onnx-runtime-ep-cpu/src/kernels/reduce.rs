@@ -16,7 +16,7 @@ use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, Ten
 use onnx_runtime_ir::{Node, compute_contiguous_strides};
 
 use super::{check_arity, to_dense_i64};
-use crate::strided::{next_index, numel};
+use crate::strided::next_index;
 
 /// f32 ReduceMean kernel carrying the legacy `axes` attribute (may be negative;
 /// `None` when unset or when axes arrive as the opset-18 input), `keepdims`, and
@@ -98,11 +98,25 @@ impl Kernel for ReduceMeanKernel {
             .filter(|&d| !reduce[d])
             .map(|d| in_shape[d])
             .collect();
-        let reduced_count: usize = (0..rank)
+        let reduced_dims: Vec<usize> = (0..rank)
             .filter(|&d| reduce[d])
             .map(|d| in_shape[d])
-            .product();
-        let kept_count = numel(&kept_shape);
+            .collect();
+        let in_len = onnx_runtime_ir::checked_numel(in_shape).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "ReduceMean: input shape {in_shape:?} overflows element count; reduce tensor dimensions"
+            ))
+        })?;
+        let kept_count = onnx_runtime_ir::checked_numel(&kept_shape).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "ReduceMean: output shape {kept_shape:?} overflows element count; reduce tensor dimensions"
+            ))
+        })?;
+        let reduced_count = onnx_runtime_ir::checked_numel(&reduced_dims).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "ReduceMean: reduced dimensions {reduced_dims:?} overflow element count; reduce tensor dimensions"
+            ))
+        })?;
 
         // Zero-allocation contiguous Float32 single-axis fast path:
         // covers `[..., R, C]` reducing axis `-2` (stream mean) or `-1` (head/channel mean)
@@ -111,69 +125,94 @@ impl Kernel for ReduceMeanKernel {
             && outputs[0].dtype == onnx_runtime_ir::DataType::Float32
             && inputs[0].is_contiguous()
             && outputs[0].is_contiguous()
-            && inputs[0].data_ptr::<f32>().is_aligned()
-            && outputs[0].data_ptr_mut::<f32>().is_aligned()
             && reduce.iter().filter(|&&r| r).count() == 1
-            && numel(in_shape) > 0
+            && in_len > 0
         {
-            let in_start = inputs[0].data_ptr::<u8>() as usize;
-            let in_end = in_start.saturating_add(inputs[0].byte_size());
-            let out_start = outputs[0].data_ptr_mut::<u8>() as usize;
-            let out_end = out_start.saturating_add(outputs[0].byte_size());
-            if !(out_start < in_end && in_start < out_end) {
-                let axis = reduce.iter().position(|&r| r).unwrap();
-                let outer: usize = in_shape[..axis].iter().product();
-                let red = in_shape[axis];
-                let inner: usize = in_shape[axis + 1..].iter().product();
-                if outer * inner == outputs[0].numel() {
-                    crate::strided::validate_host_storage::<f32>("ReduceMean", "X", &inputs[0])?;
-                    crate::dtype::validate_host_output("ReduceMean", &outputs[0])?;
-                    // SAFETY: validated disjoint contiguous aligned Float32 buffers.
-                    let src = unsafe {
-                        std::slice::from_raw_parts(inputs[0].data_ptr::<f32>(), numel(in_shape))
-                    };
-                    let dst = unsafe {
-                        std::slice::from_raw_parts_mut(outputs[0].data_ptr_mut::<f32>(), kept_count)
-                    };
-                    let inv = 1.0 / red as f32;
-                    if inner == 1 {
-                        for (o, chunk) in dst.iter_mut().zip(src.chunks_exact(red)) {
-                            let mut sum = 0.0f32;
-                            for &v in chunk {
-                                sum += v;
-                            }
-                            *o = sum * inv;
+            crate::strided::validate_host_storage::<f32>("ReduceMean", "X", &inputs[0])?;
+            crate::dtype::validate_host_output("ReduceMean", &outputs[0])?;
+            let in_ptr = inputs[0].data_ptr::<f32>();
+            let out_ptr = outputs[0].data_ptr_mut::<f32>();
+            let axis = reduce.iter().position(|&r| r).unwrap();
+            let outer: usize = in_shape[..axis].iter().product();
+            let red = in_shape[axis];
+            let inner: usize = in_shape[axis + 1..].iter().product();
+            let disjoint = !in_ptr.is_null()
+                && !out_ptr.is_null()
+                && in_ptr.is_aligned()
+                && out_ptr.is_aligned()
+                && outer * inner == outputs[0].numel()
+                && in_len
+                    .checked_mul(size_of::<f32>())
+                    .and_then(|ib| (in_ptr as usize).checked_add(ib))
+                    .zip(
+                        kept_count
+                            .checked_mul(size_of::<f32>())
+                            .and_then(|ob| (out_ptr as usize).checked_add(ob)),
+                    )
+                    .is_some_and(|(in_end, out_end)| {
+                        !((out_ptr as usize) < in_end && (in_ptr as usize) < out_end)
+                    });
+            if disjoint {
+                // SAFETY: validated disjoint contiguous aligned Float32 buffers.
+                // Writing through `&mut [MaybeUninit<f32>]` stays sound on
+                // uninitialized `HostAllocator` output buffers.
+                let src = unsafe { std::slice::from_raw_parts(in_ptr, in_len) };
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        out_ptr.cast::<std::mem::MaybeUninit<f32>>(),
+                        kept_count,
+                    )
+                };
+                let denom = red as f32;
+                if inner == 1 {
+                    for (o, chunk) in dst.iter_mut().zip(src.chunks_exact(red)) {
+                        let mut sum = 0.0f32;
+                        for &v in chunk {
+                            sum += v;
                         }
-                    } else {
-                        let outer_stride = red * inner;
-                        for o in 0..outer {
-                            let out_row = &mut dst[o * inner..(o + 1) * inner];
-                            let base = o * outer_stride;
-                            out_row.copy_from_slice(&src[base..base + inner]);
-                            for r in 1..red {
-                                let row = &src[base + r * inner..base + (r + 1) * inner];
-                                for (acc, &v) in out_row.iter_mut().zip(row) {
-                                    *acc += v;
-                                }
+                        o.write(sum / denom);
+                    }
+                } else {
+                    let outer_stride = red * inner;
+                    for o in 0..outer {
+                        let out_row = &mut dst[o * inner..(o + 1) * inner];
+                        let base = o * outer_stride;
+                        for (slot, &v) in out_row.iter_mut().zip(&src[base..base + inner]) {
+                            slot.write(v);
+                        }
+                        // SAFETY: every slot in `out_row` was just initialized above.
+                        let out_row = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                out_row.as_mut_ptr().cast::<f32>(),
+                                inner,
+                            )
+                        };
+                        for r in 1..red {
+                            let row = &src[base + r * inner..base + (r + 1) * inner];
+                            for (acc, &v) in out_row.iter_mut().zip(row) {
+                                *acc += v;
                             }
-                            for acc in out_row.iter_mut() {
-                                *acc *= inv;
-                            }
+                        }
+                        for acc in out_row.iter_mut() {
+                            *acc /= denom;
                         }
                     }
-                    return Ok(());
                 }
+                return Ok(());
             }
         }
 
         let x = to_dense_f32_widen("ReduceMean", &inputs[0])?;
+        if kept_count == 0 {
+            return write_dense_f32_narrow("ReduceMean", &mut outputs[0], &[]);
+        }
 
         let in_strides = compute_contiguous_strides(in_shape)?;
         // Row-major stride of each *kept* axis into the flat output buffer.
         let kept_out_strides = compute_contiguous_strides(&kept_shape)?;
 
-        let mut sums = vec![0.0f32; kept_count.max(1)];
-        if numel(in_shape) > 0 {
+        let mut sums = vec![0.0f32; kept_count];
+        if in_len > 0 {
             let mut idx = vec![0usize; rank];
             loop {
                 // Flat input offset for this multi-index.
@@ -390,5 +429,107 @@ mod tests {
                 half::bf16::from_f32(81. / 3.).to_f32()
             ]
         );
+    }
+
+    #[test]
+    fn reduce_mean_fast_path_accepts_uninit_outputs_and_preserves_exact_division() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::{DataType, DeviceId};
+        use std::mem::MaybeUninit;
+
+        // 1. inner == 1: constant prime-width row `[1, 7]` of 0.1f32 must divide by 7.0 exactly.
+        let c = [0.1f32; 7];
+        let mut uninit_last = [MaybeUninit::<f32>::uninit(); 1];
+        let iv = TensorView::new(
+            DevicePtr(c.as_ptr().cast()),
+            DataType::Float32,
+            &[1, 7],
+            &[7, 1],
+            DeviceId::cpu(),
+        );
+        let ov = TensorMut::new(
+            DevicePtrMut(uninit_last.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[1, 1],
+            &[1, 1],
+            DeviceId::cpu(),
+        );
+        ReduceMeanKernel {
+            axes: Some(vec![1]),
+            keepdims: true,
+            noop_with_empty_axes: false,
+        }
+        .execute(&[iv], &mut [ov])
+        .unwrap();
+        let got = unsafe { uninit_last[0].assume_init() };
+        let expected = c.iter().sum::<f32>() / 7.0f32;
+        assert_eq!(got.to_bits(), expected.to_bits());
+
+        // 2. inner > 1: `[2, 3, 4]` reducing axis 1 -> `[2, 1, 4]` into uninit storage.
+        let data: Vec<f32> = (0..24).map(|i| (i as f32) * 0.25 + 0.1).collect();
+        let mut uninit_mid = vec![MaybeUninit::<f32>::uninit(); 8];
+        let iv2 = TensorView::new(
+            DevicePtr(data.as_ptr().cast()),
+            DataType::Float32,
+            &[2, 3, 4],
+            &[12, 4, 1],
+            DeviceId::cpu(),
+        );
+        let ov2 = TensorMut::new(
+            DevicePtrMut(uninit_mid.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[2, 1, 4],
+            &[4, 4, 1],
+            DeviceId::cpu(),
+        );
+        ReduceMeanKernel {
+            axes: Some(vec![1]),
+            keepdims: true,
+            noop_with_empty_axes: false,
+        }
+        .execute(&[iv2], &mut [ov2])
+        .unwrap();
+        let got2: Vec<f32> = uninit_mid
+            .into_iter()
+            .map(|s| unsafe { s.assume_init() })
+            .collect();
+        for o in 0..2 {
+            for i in 0..4 {
+                let want = (data[o * 12 + i] + data[o * 12 + 4 + i] + data[o * 12 + 8 + i]) / 3.0;
+                assert_eq!(got2[o * 4 + i].to_bits(), want.to_bits());
+            }
+        }
+
+        // 3. Valid empty outputs (kept zero axis) and huge-prefix empty shapes must succeed.
+        let empty = Owned::f32(&[2, 0], &[]);
+        let mut empty_out = Owned::zeros_f32(&[1, 0]);
+        run(Some(vec![0]), true, &empty, &mut empty_out);
+        assert!(empty_out.to_f32().is_empty());
+
+        let big = i64::MAX as usize;
+        let big_shape = [big, 3, 0];
+        let big_strides = [0i64, 0, 1];
+        let big_out_shape = [big, 1, 0];
+        let big_in = TensorView::new(
+            DevicePtr(std::ptr::NonNull::<f32>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &big_shape,
+            &big_strides,
+            DeviceId::cpu(),
+        );
+        let mut big_out = TensorMut::new(
+            DevicePtrMut(std::ptr::NonNull::<f32>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &big_out_shape,
+            &big_strides,
+            DeviceId::cpu(),
+        );
+        ReduceMeanKernel {
+            axes: Some(vec![1]),
+            keepdims: true,
+            noop_with_empty_axes: false,
+        }
+        .execute(&[big_in], std::slice::from_mut(&mut big_out))
+        .unwrap();
     }
 }
