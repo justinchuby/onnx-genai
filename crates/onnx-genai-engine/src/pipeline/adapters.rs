@@ -398,7 +398,7 @@ struct JsonTarget {
     b: Vec<f32>,
 }
 
-const DEFAULT_ADAPTER_CACHE_ENTRIES: usize = 16;
+pub(crate) const DEFAULT_ADAPTER_CACHE_ENTRIES: usize = 16;
 
 pub(super) struct AdapterCache {
     #[cfg(feature = "native-backend")]
@@ -470,10 +470,13 @@ impl AdapterCache {
             ..Self::default()
         }
     }
-    #[cfg(test)]
     pub(super) fn with_max_entries(mut self, max_entries: usize) -> Self {
         self.max_entries = max_entries.max(1);
         self
+    }
+
+    pub(super) fn max_entries(&self) -> usize {
+        self.max_entries
     }
     pub(super) fn reserve(&self, bytes: u64, holder: Holder) -> anyhow::Result<MemoryLease> {
         self.authority.as_deref().context("adapter execution has no host-memory authority; reload the package with its model governor")?

@@ -32,6 +32,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 mod adapters;
 #[cfg(feature = "native-backend")]
+pub(crate) use adapters::DEFAULT_ADAPTER_CACHE_ENTRIES;
+#[cfg(feature = "native-backend")]
 pub(crate) use adapters::startup::{
     declaration as startup_lora_declaration, register as register_startup_lora,
 };
@@ -2138,8 +2140,12 @@ impl WorkflowRuntime {
         let ort_environment = models.environment_handle();
         let worker = runtime_state::WorkerRuntimeState::new(session_allocation_scope);
         if directory.adapters.is_some() {
-            *worker.adapter_cache.borrow_mut() =
+            let mut cache =
                 adapters::AdapterCache::new(std::rc::Rc::new(resource_governor.memory().clone()));
+            if let Some(max_entries) = config.adapter_cache_max_entries {
+                cache = cache.with_max_entries(max_entries.get());
+            }
+            *worker.adapter_cache.borrow_mut() = cache;
         }
         let fast_index = workflow::WorkflowFastIndex::build(&workflow, &compiled_workflow);
         let runtime = Self {
@@ -2986,6 +2992,10 @@ impl WorkflowRuntime {
 
     pub fn adapter_lifecycle_diagnostic(&self) -> AdapterLifecycleDiagnostic {
         self.worker.adapter_cache.borrow().diagnostic()
+    }
+
+    pub fn adapter_cache_max_entries(&self) -> usize {
+        self.worker.adapter_cache.borrow().max_entries()
     }
 
     /// Adapter contract admitted by this workflow's executor.
