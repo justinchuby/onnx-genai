@@ -1996,3 +1996,195 @@ fn review_linalg_and_core_fixes() {
         assert_close(&outs[5].to_vec_f32(), &[6.0, 8.0, 10.0], 1e-5);
     }
 }
+
+#[test]
+fn review_pass2_five_final_fixes() {
+    // ScalarType: Long=5, Half=6, Float=7, Double=8
+    let nodes = json!([
+        // 1. ldexp with floating-point exponents: ldexp([1.0, 0.5], [0.5, 128.0]) == [sqrt(2), 2^127]
+        {
+            "target": "torch.ops.aten.ldexp.Tensor",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "ld_x"}}, "kind": 1},
+                {"name": "other", "arg": {"as_tensor": {"name": "ld_e"}}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "ld_out"}}],
+            "metadata": {}
+        },
+        // 2. Long FP16 Hamming window (length=12000): angle computed in FP32 so no FP16 overflow
+        {
+            "target": "torch.ops.aten.hamming_window.default",
+            "inputs": [
+                {"name": "window_length", "arg": {"as_int": 12000}, "kind": 1},
+                {"name": "dtype", "arg": {"as_scalar_type": 6}, "kind": 2}
+            ],
+            "outputs": [{"as_tensor": {"name": "ham_f16"}}],
+            "metadata": {}
+        },
+        // 3. Large Int64 gradient differences computed in Int64 before Float32 cast
+        {
+            "target": "torch.ops.aten.gradient.scalarint",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "big_i64"}}, "kind": 1},
+                {"name": "spacing", "arg": {"as_int": 1}, "kind": 2},
+                {"name": "edge_order", "arg": {"as_int": 1}, "kind": 2}
+            ],
+            "outputs": [{"as_tensor": {"name": "g_e1"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.gradient.scalarint",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "big_i64"}}, "kind": 1},
+                {"name": "spacing", "arg": {"as_int": 1}, "kind": 2},
+                {"name": "edge_order", "arg": {"as_int": 2}, "kind": 2}
+            ],
+            "outputs": [{"as_tensor": {"name": "g_e2"}}],
+            "metadata": {}
+        },
+        // 4. All four Bessel K variants preserve NaN
+        {
+            "target": "torch.ops.aten.special_modified_bessel_k0.default",
+            "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "nan_x"}}, "kind": 1}],
+            "outputs": [{"as_tensor": {"name": "bk0"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.special_modified_bessel_k1.default",
+            "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "nan_x"}}, "kind": 1}],
+            "outputs": [{"as_tensor": {"name": "bk1"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.special_scaled_modified_bessel_k0.default",
+            "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "nan_x"}}, "kind": 1}],
+            "outputs": [{"as_tensor": {"name": "sbk0"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.special_scaled_modified_bessel_k1.default",
+            "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "nan_x"}}, "kind": 1}],
+            "outputs": [{"as_tensor": {"name": "sbk1"}}],
+            "metadata": {}
+        },
+        // 5. Hurwitz zeta with dynamic Ceil trip count for negative non-integer q
+        {
+            "target": "torch.ops.aten.special_zeta.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "z_s"}}, "kind": 1},
+                {"name": "other", "arg": {"as_tensor": {"name": "z_q"}}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "z_out"}}],
+            "metadata": {}
+        }
+    ]);
+    let bytes = build_stateless_pt2(
+        &[
+            ("ld_x", 7, &[2]),
+            ("ld_e", 7, &[2]),
+            ("big_i64", 5, &[3]),
+            ("nan_x", 7, &[1]),
+            ("z_s", 8, &[1]),
+            ("z_q", 8, &[1]),
+        ],
+        &[
+            "ld_out", "ham_f16", "g_e1", "g_e2", "bk0", "bk1", "sbk0", "sbk1", "z_out",
+        ],
+        nodes,
+        vec![
+            ("ld_out", 7, &[2]),
+            ("ham_f16", 6, &[12000]),
+            ("g_e1", 7, &[3]),
+            ("g_e2", 7, &[3]),
+            ("bk0", 7, &[1]),
+            ("bk1", 7, &[1]),
+            ("sbk0", 7, &[1]),
+            ("sbk1", 7, &[1]),
+            ("z_out", 8, &[1]),
+        ],
+    );
+    let prog = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
+    // Verify Hurwitz zeta computes dynamic Ceil trip count rather than a fixed cap.
+    assert!(has_op(&prog.graph, "Ceil"));
+
+    #[cfg(feature = "session")]
+    {
+        let ld_x = Tensor::from_f32(&[2], &[1.0, 0.5]).unwrap();
+        let ld_e = Tensor::from_f32(&[2], &[0.5, 128.0]).unwrap();
+        let big_i64 =
+            Tensor::from_i64(&[3], &[1_000_000_000, 1_000_000_001, 1_000_000_002]).unwrap();
+        let nan_x = Tensor::from_f32(&[1], &[f32::NAN]).unwrap();
+        let z_s = t_f64(&[1], &[2.0]);
+        let z_q = t_f64(&[1], &[-1000.5]);
+        let outs = run_cpu(
+            &bytes,
+            &[
+                ("ld_x", &ld_x),
+                ("ld_e", &ld_e),
+                ("big_i64", &big_i64),
+                ("nan_x", &nan_x),
+                ("z_s", &z_s),
+                ("z_q", &z_q),
+            ],
+        );
+        // 1. ldexp(1.0, 0.5) == sqrt(2), ldexp(0.5, 128.0) == 2^127
+        let ld = outs[0].to_vec_f32();
+        assert!((ld[0] - std::f32::consts::SQRT_2).abs() < 1e-6);
+        assert_eq!(ld[1], 2.0f32.powi(127));
+        // 2. FP16 Hamming(12000): all 12000 values finite in [0.07, 1.01] and peak 1.0 at midpoint
+        assert_eq!(outs[1].dtype, DataType::Float16);
+        let f16_to_f32 = |bits: u16| -> f32 {
+            let sign = u32::from(bits >> 15) << 31;
+            let exp = u32::from((bits >> 10) & 0x1F);
+            let frac = u32::from(bits & 0x3FF);
+            if exp == 0 {
+                if frac == 0 {
+                    f32::from_bits(sign)
+                } else {
+                    let s = if sign != 0 { -1.0f32 } else { 1.0f32 };
+                    s * (frac as f32) * 2.0f32.powi(-24)
+                }
+            } else if exp == 31 {
+                f32::from_bits(sign | 0x7F80_0000 | (frac << 13))
+            } else {
+                f32::from_bits(sign | ((exp + 112) << 23) | (frac << 13))
+            }
+        };
+        let ham: Vec<f32> = outs[1]
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+            .collect();
+        assert_eq!(ham.len(), 12000);
+        assert!(
+            ham.iter()
+                .all(|v| v.is_finite() && *v >= 0.07 && *v <= 1.01)
+        );
+        assert!((ham[0] - 0.08).abs() < 1e-3);
+        assert!((ham[6000] - 1.0).abs() < 1e-3);
+        // 3. Large Int64 gradient returns exact [1.0, 1.0, 1.0] for both edge_order=1 and 2
+        assert_close(&outs[2].to_vec_f32(), &[1.0, 1.0, 1.0], 1e-6);
+        assert_close(&outs[3].to_vec_f32(), &[1.0, 1.0, 1.0], 1e-6);
+        // 4. All 4 Bessel K variants return NaN for NaN input
+        assert!(outs[4].to_vec_f32()[0].is_nan(), "k0(NaN) must be NaN");
+        assert!(outs[5].to_vec_f32()[0].is_nan(), "k1(NaN) must be NaN");
+        assert!(
+            outs[6].to_vec_f32()[0].is_nan(),
+            "scaled_k0(NaN) must be NaN"
+        );
+        assert!(
+            outs[7].to_vec_f32()[0].is_nan(),
+            "scaled_k1(NaN) must be NaN"
+        );
+        // 5. zeta(2, -1000.5) matches exact finite shift + pi^2/2
+        let expected_zeta: f64 = (0..1001)
+            .map(|k| (-1000.5 + k as f64).abs().powi(-2))
+            .sum::<f64>()
+            + std::f64::consts::PI * std::f64::consts::PI / 2.0;
+        let actual_zeta = read_f64_vec(&outs[8])[0];
+        assert!(
+            (actual_zeta - expected_zeta).abs() < 1e-5,
+            "zeta(2, -1000.5): actual={actual_zeta} expected={expected_zeta}"
+        );
+    }
+}

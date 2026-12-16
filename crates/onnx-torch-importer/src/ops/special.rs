@@ -1029,8 +1029,10 @@ fn emit_bessel_k(
     let mut res = builder.where_op(le2, small, large);
     let eq0 = builder.equal(x, zero);
     let lt0 = builder.less(x, zero);
+    let is_nan = builder.emit1("IsNaN", vec![Some(x)], DataType::Bool, Vec::new());
     res = builder.where_op(eq0, pos_inf, res);
-    Ok(builder.where_op(lt0, nan_v, res))
+    res = builder.where_op(lt0, nan_v, res);
+    Ok(builder.where_op(is_nan, nan_v, res))
 }
 
 fn emit_lgamma(builder: &mut IrBuilder<'_>, x: ValueId) -> Result<ValueId> {
@@ -1305,7 +1307,21 @@ fn run_zeta_shift_loop(
     }
     ctx.builder.advance_next_id(end_id);
 
-    let max_trips = ctx.builder.const_i64(100_000);
+    // Compute exact required iteration count dynamically: `max_elem(ceil(max(0, 1 - active_q)))`
+    // so any finite negative `q` shifts strictly positive before the Euler-Maclaurin tail with no
+    // fixed iteration cap.
+    let zero_f = ctx.builder.const_f64(0.0);
+    let one_f = ctx.builder.const_f64(1.0);
+    let active_q = ctx.builder.where_op(init_active, init_q, one_f);
+    let one_minus_q = ctx.builder.sub(one_f, active_q);
+    let nonneg = ctx.builder.max2(zero_f, one_minus_q);
+    let needed_f = ctx
+        .builder
+        .emit1("Ceil", vec![Some(nonneg)], DataType::Float64, Vec::new());
+    let max_needed_f = ctx
+        .builder
+        .reduce("ReduceMax", needed_f, None, false, false);
+    let max_trips = ctx.builder.cast(max_needed_f, DataType::Int64);
     let init_cond = any_true(ctx.builder, init_active);
     let outs = ctx.builder.emit_with_subgraphs(
         "Loop",

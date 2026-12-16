@@ -829,33 +829,42 @@ fn lower_hamming_window_explicit(
         return Ok(vec![ctx.builder.constant_of_shape(sh1, 1.0, out_dt)?]);
     }
 
+    // Compute angle and `Cos` in at least Float32 (Float64 if output is Float64) so FP16/BF16
+    // long windows (e.g. length=12000 where 2*pi*n > 65504) never overflow before `Cos`.
+    let work_dt = if out_dt == DataType::Float64 {
+        DataType::Float64
+    } else {
+        DataType::Float32
+    };
     let size = ctx.tensor_arg("window_length", 0)?;
     let size_i64 = ctx.builder.cast(size, DataType::Int64);
     let zero = ctx.builder.const_i64(0);
     let one = ctx.builder.const_i64(1);
     let n = ctx.builder.range(zero, size_i64, one);
-    let n_f = ctx.builder.cast(n, out_dt);
+    let n_f = ctx.builder.cast(n, work_dt);
     let denom_i = if periodic {
         ctx.builder.max2(size_i64, one)
     } else {
         let m1 = ctx.builder.sub(size_i64, one);
         ctx.builder.max2(m1, one)
     };
-    let denom_f = ctx.builder.cast(denom_i, out_dt);
-    let two_pi = ctx.builder.const_scalar(std::f64::consts::TAU, out_dt)?;
+    let denom_f = ctx.builder.cast(denom_i, work_dt);
+    let two_pi = ctx.builder.const_scalar(std::f64::consts::TAU, work_dt)?;
     let num = ctx.builder.mul(n_f, two_pi);
     let angle = ctx.builder.div(num, denom_f);
     let cos_v = ctx
         .builder
-        .emit1("Cos", vec![Some(angle)], out_dt, Vec::new());
-    let alpha_v = ctx.builder.const_scalar(alpha, out_dt)?;
-    let beta_v = ctx.builder.const_scalar(beta, out_dt)?;
+        .emit1("Cos", vec![Some(angle)], work_dt, Vec::new());
+    let alpha_v = ctx.builder.const_scalar(alpha, work_dt)?;
+    let beta_v = ctx.builder.const_scalar(beta, work_dt)?;
     let term = ctx.builder.mul(beta_v, cos_v);
-    let win = ctx.builder.sub(alpha_v, term);
-    if static_len.is_some() {
-        return Ok(vec![win]);
-    }
-    let is_one = ctx.builder.equal(size_i64, one);
-    let one_f = ctx.builder.const_scalar(1.0, out_dt)?;
-    Ok(vec![ctx.builder.where_op(is_one, one_f, win)])
+    let win_w = ctx.builder.sub(alpha_v, term);
+    let win = if static_len.is_some() {
+        win_w
+    } else {
+        let is_one = ctx.builder.equal(size_i64, one);
+        let one_f = ctx.builder.const_scalar(1.0, work_dt)?;
+        ctx.builder.where_op(is_one, one_f, win_w)
+    };
+    Ok(vec![ctx.builder.cast(win, out_dt)])
 }

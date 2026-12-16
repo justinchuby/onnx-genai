@@ -971,12 +971,18 @@ fn lower_gcd_lcm(ctx: &mut LoweringCtx<'_, '_>, is_lcm: bool) -> Result<Vec<Valu
     Ok(vec![ctx.builder.cast(lcm, orig_dt)])
 }
 
-/// Overflow/underflow-safe `aten.ldexp(self, other)` = `self * 2^other` via 3-stage exponent
-/// splitting so intermediate powers of two never overflow or flush to zero (e.g., `ldexp(0.5, 128)
-/// == 2^127` in `Float32`, `ldexp(1.0, -149) == 2^-149`).
+/// Overflow/underflow-safe `aten.ldexp(self, other)` = `self * 2^other` via 3-stage integer
+/// exponent splitting (plus exact `2^frac` factor for floating-point exponents) so intermediate
+/// powers of two never overflow or flush to zero (e.g., `ldexp(0.5, 128) == 2^127` in `Float32`,
+/// `ldexp(1.0, 0.5) == sqrt(2)`).
 fn lower_ldexp(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let a = ctx.scalar_or_tensor_arg("self", 0)?;
     let b = ctx.scalar_or_tensor_arg("other", 1)?;
+    let b_is_float = match &b {
+        crate::ops::ScalarOrTensor::Float(_) => true,
+        crate::ops::ScalarOrTensor::Tensor(v) => ctx.builder.dtype(*v).is_float(),
+        _ => false,
+    };
     let (av, bv, dt) = ctx.promote_pair_values(&a, &b, PromotionKind::IntToFloat)?;
     let work_dt = if dt == DataType::Float64 {
         DataType::Float64
@@ -984,10 +990,11 @@ fn lower_ldexp(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
         DataType::Float32
     };
     let x = ctx.builder.cast(av, work_dt);
-    let e_i64 = ctx.builder.cast(bv, DataType::Int64);
+    let two_f = ctx.builder.const_scalar(2.0, work_dt)?;
+    let zero = ctx.builder.const_scalar(0.0, work_dt)?;
 
-    // Clamp exponent to a bound wide enough to span subnormal->overflow while keeping each of the
-    // 3 integer parts strictly within normal finite exponent range (`[-100, 100]` for f32,
+    // Clamp integer exponent to a bound wide enough to span subnormal->overflow while keeping each
+    // of the 3 integer parts strictly within normal finite exponent range (`[-100, 100]` for f32,
     // `[-734, 734]` for f64).
     let bound = if work_dt == DataType::Float64 {
         2200i64
@@ -996,7 +1003,35 @@ fn lower_ldexp(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     };
     let lo_i = ctx.builder.const_i64(-bound);
     let hi_i = ctx.builder.const_i64(bound);
-    let e_clamped = ctx.builder.clip(e_i64, Some(lo_i), Some(hi_i));
+
+    let (x_with_frac, e_clamped, b_nan_opt) = if b_is_float {
+        let bf = ctx.builder.cast(bv, work_dt);
+        let b_nan = ctx
+            .builder
+            .emit1("IsNaN", vec![Some(bf)], DataType::Bool, Vec::new());
+        let b_inf = ctx
+            .builder
+            .emit1("IsInf", vec![Some(bf)], DataType::Bool, Vec::new());
+        let b_bad = ctx.builder.or(b_nan, b_inf);
+        let bf_safe = ctx.builder.where_op(b_bad, zero, bf);
+        let e_floor = ctx.builder.floor(bf_safe);
+        let frac = ctx.builder.sub(bf_safe, e_floor);
+        let frac_scale = ctx.builder.pow(two_f, frac);
+        let x_frac = ctx.builder.mul(x, frac_scale);
+
+        let lo_f = ctx.builder.const_scalar(-(bound as f64), work_dt)?;
+        let hi_f = ctx.builder.const_scalar(bound as f64, work_dt)?;
+        let b_lt_0 = ctx.builder.less(bf, zero);
+        let inf_bound = ctx.builder.where_op(b_lt_0, lo_f, hi_f);
+        let e_clipped_f = ctx.builder.clip(e_floor, Some(lo_f), Some(hi_f));
+        let e_final_f = ctx.builder.where_op(b_inf, inf_bound, e_clipped_f);
+        let e_i = ctx.builder.cast(e_final_f, DataType::Int64);
+        (x_frac, e_i, Some(b_nan))
+    } else {
+        let e_i64 = ctx.builder.cast(bv, DataType::Int64);
+        (x, ctx.builder.clip(e_i64, Some(lo_i), Some(hi_i)), None)
+    };
+
     let three = ctx.builder.const_i64(3);
     let two_i = ctx.builder.const_i64(2);
     let e1 = ctx.builder.div(e_clamped, three);
@@ -1004,7 +1039,6 @@ fn lower_ldexp(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let e2 = ctx.builder.div(rem, two_i);
     let e3 = ctx.builder.sub(rem, e2);
 
-    let two_f = ctx.builder.const_scalar(2.0, work_dt)?;
     let e1_f = ctx.builder.cast(e1, work_dt);
     let e2_f = ctx.builder.cast(e2, work_dt);
     let e3_f = ctx.builder.cast(e3, work_dt);
@@ -1012,12 +1046,12 @@ fn lower_ldexp(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let p2 = ctx.builder.pow(two_f, e2_f);
     let p3 = ctx.builder.pow(two_f, e3_f);
 
-    let s1 = ctx.builder.mul(x, p1);
+    let s1 = ctx.builder.mul(x_with_frac, p1);
     let s2 = ctx.builder.mul(s1, p2);
     let scaled = ctx.builder.mul(s2, p3);
 
-    // Preserve special values (`x == 0`, `±inf`, `NaN`) so `ldexp(0, 1000) == 0`.
-    let zero = ctx.builder.const_scalar(0.0, work_dt)?;
+    // Preserve special values (`x == 0`, `±inf`, `NaN`) so `ldexp(0, 1000) == 0`, while still
+    // propagating `NaN` from a floating-point exponent.
     let is_zero = ctx.builder.equal(x, zero);
     let is_inf = ctx
         .builder
@@ -1027,7 +1061,11 @@ fn lower_ldexp(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
         .emit1("IsNaN", vec![Some(x)], DataType::Bool, Vec::new());
     let inf_or_nan = ctx.builder.or(is_inf, is_nan);
     let special = ctx.builder.or(is_zero, inf_or_nan);
-    let res = ctx.builder.where_op(special, x, scaled);
+    let mut res = ctx.builder.where_op(special, x, scaled);
+    if let Some(b_nan) = b_nan_opt {
+        let nan_v = ctx.builder.const_scalar(f64::NAN, work_dt)?;
+        res = ctx.builder.where_op(b_nan, nan_v, res);
+    }
     Ok(vec![ctx.builder.cast(res, dt)])
 }
 
@@ -1581,15 +1619,28 @@ fn lower_gradient(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
             "aten.gradient edge_order must be 1 or 2, got {edge_order}"
         )));
     }
-    let dt = if ctx.builder.dtype(x_raw).is_float() {
-        ctx.builder.dtype(x_raw)
+    let orig_dt = ctx.builder.dtype(x_raw);
+    let out_dt = if orig_dt.is_float() {
+        orig_dt
     } else {
         DataType::Float32
     };
-    let x = ctx.builder.cast(x_raw, dt);
+    // Compute sample differences in a signed integer dtype BEFORE casting to float so large
+    // integer inputs (e.g. `[1_000_000_000, 1_000_000_001, 1_000_000_002]`) do not lose precision
+    // in `Float32` prior to subtraction.
+    let diff_dt = if orig_dt.is_float()
+        || matches!(
+            orig_dt,
+            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
+        ) {
+        orig_dt
+    } else {
+        DataType::Int64
+    };
+    let x = ctx.builder.cast(x_raw, diff_dt);
 
-    let h = ctx.builder.const_scalar(spacing, dt)?;
-    let two_h = ctx.builder.const_scalar(2.0 * spacing, dt)?;
+    let h = ctx.builder.const_scalar(spacing, out_dt)?;
+    let two_h = ctx.builder.const_scalar(2.0 * spacing, out_dt)?;
     let zero = ctx.builder.const_i64_vec(&[0]);
     let one = ctx.builder.const_i64_vec(&[1]);
     let two = ctx.builder.const_i64_vec(&[2]);
@@ -1605,40 +1656,52 @@ fn lower_gradient(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
         let x0 = ctx.builder.slice(x, zero, one, Some(ax), None);
         let x1 = ctx.builder.slice(x, one, two, Some(ax), None);
         let first = if edge_order == 2 {
-            // (-3*x[0] + 4*x[1] - x[2]) / (2*h)
+            // (-3*x[0] + 4*x[1] - x[2]) / (2*h) == (3*(x[1]-x[0]) - (x[2]-x[1])) / (2*h)
+            // Rewrite in adjacent differences to avoid integer overflow on large values!
             let x2 = ctx.builder.slice(x, two, three, Some(ax), None);
-            let c_neg3 = ctx.builder.const_scalar(-3.0, dt)?;
-            let c_4 = ctx.builder.const_scalar(4.0, dt)?;
-            let t0 = ctx.builder.mul(c_neg3, x0);
-            let t1 = ctx.builder.mul(c_4, x1);
-            let s01 = ctx.builder.add(t0, t1);
-            let num = ctx.builder.sub(s01, x2);
-            ctx.builder.div(num, two_h)
+            let d01 = ctx.builder.sub(x1, x0);
+            let d12 = ctx.builder.sub(x2, x1);
+            let c_3 = if diff_dt.is_float() {
+                ctx.builder.const_scalar(3.0, diff_dt)?
+            } else {
+                ctx.builder.const_int_scalar(3, diff_dt)?
+            };
+            let t0 = ctx.builder.mul(c_3, d01);
+            let num = ctx.builder.sub(t0, d12);
+            let num_f = ctx.builder.cast(num, out_dt);
+            ctx.builder.div(num_f, two_h)
         } else {
-            let v_28 = ctx.builder.sub(x1, x0);
-            ctx.builder.div(v_28, h)
+            let num = ctx.builder.sub(x1, x0);
+            let num_f = ctx.builder.cast(num, out_dt);
+            ctx.builder.div(num_f, h)
         };
 
         let mid_hi = ctx.builder.slice(x, two, max_v, Some(ax), None);
         let mid_lo = ctx.builder.slice(x, zero, neg2, Some(ax), None);
-        let v_29 = ctx.builder.sub(mid_hi, mid_lo);
-        let mid = ctx.builder.div(v_29, two_h);
+        let mid_diff = ctx.builder.sub(mid_hi, mid_lo);
+        let mid_f = ctx.builder.cast(mid_diff, out_dt);
+        let mid = ctx.builder.div(mid_f, two_h);
 
         let xn = ctx.builder.slice(x, neg1, max_v, Some(ax), None);
         let xn1 = ctx.builder.slice(x, neg2, neg1, Some(ax), None);
         let last = if edge_order == 2 {
-            // (x[-3] - 4*x[-2] + 3*x[-1]) / (2*h)
+            // (x[-3] - 4*x[-2] + 3*x[-1]) / (2*h) == (3*(x[-1]-x[-2]) - (x[-2]-x[-3])) / (2*h)
             let xn2 = ctx.builder.slice(x, neg3, neg2, Some(ax), None);
-            let c_neg4 = ctx.builder.const_scalar(-4.0, dt)?;
-            let c_3 = ctx.builder.const_scalar(3.0, dt)?;
-            let t1 = ctx.builder.mul(c_neg4, xn1);
-            let t2 = ctx.builder.mul(c_3, xn);
-            let s01 = ctx.builder.add(xn2, t1);
-            let num = ctx.builder.add(s01, t2);
-            ctx.builder.div(num, two_h)
+            let d_hi = ctx.builder.sub(xn, xn1);
+            let d_lo = ctx.builder.sub(xn1, xn2);
+            let c_3 = if diff_dt.is_float() {
+                ctx.builder.const_scalar(3.0, diff_dt)?
+            } else {
+                ctx.builder.const_int_scalar(3, diff_dt)?
+            };
+            let t0 = ctx.builder.mul(c_3, d_hi);
+            let num = ctx.builder.sub(t0, d_lo);
+            let num_f = ctx.builder.cast(num, out_dt);
+            ctx.builder.div(num_f, two_h)
         } else {
-            let v_30 = ctx.builder.sub(xn, xn1);
-            ctx.builder.div(v_30, h)
+            let num = ctx.builder.sub(xn, xn1);
+            let num_f = ctx.builder.cast(num, out_dt);
+            ctx.builder.div(num_f, h)
         };
         outs.push(ctx.builder.concat(&[first, mid, last], d));
     }
