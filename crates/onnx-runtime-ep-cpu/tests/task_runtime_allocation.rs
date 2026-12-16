@@ -160,6 +160,22 @@ fn warm_every_worker(width: usize) {
 
 #[test]
 fn the_dispatch_path_never_allocates() {
+    // Before the native pool is built (e.g., while `decode_spmd` handles
+    // dispatch), repeated `planning_width()` queries must remain zero-alloc
+    // after one warm-up call.
+    join_participants();
+    let planned = task_runtime::planning_width();
+    assert!(planned >= 1);
+    let pre_build_planning_allocs = count_allocations(|| {
+        for _ in 0..64 {
+            assert_eq!(task_runtime::planning_width(), planned);
+        }
+    });
+    assert_eq!(
+        pre_build_planning_allocs, 0,
+        "steady-state planning_width() allocated {pre_build_planning_allocs} times before pool build"
+    );
+
     // Warm the runtime first: building the pool allocates (thread stacks, the
     // slot array, the join handles) and is meant to, exactly once per process.
     let mut scratch = vec![0.0f32; 1 << 16];

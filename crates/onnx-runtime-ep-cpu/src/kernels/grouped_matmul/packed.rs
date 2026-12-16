@@ -1016,8 +1016,7 @@ impl Packed {
                 };
                 if let Some(spmd) = spmd {
                     let next = std::sync::atomic::AtomicUsize::new(0);
-                    let workers = spmd.total_workers().min(total_tasks);
-                    spmd.dispatch_index_tasks(workers, &|_| {
+                    spmd.dispatch_workers(total_tasks, &|_| {
                         loop {
                             let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             if idx >= total_tasks {
