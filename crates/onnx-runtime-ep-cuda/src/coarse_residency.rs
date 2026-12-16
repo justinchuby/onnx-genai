@@ -139,12 +139,6 @@ impl RollbackSafePointInterlock {
     }
 }
 
-/// Deprecated alias for [`COARSE_RESIDENCY_ENABLE_ENV`]. Kept so any external
-/// reference to the old name still resolves; new code should use the
-/// `_ENABLE` name directly.
-#[deprecated(note = "use COARSE_RESIDENCY_ENABLE_ENV")]
-pub const COARSE_RESIDENCY_PROFILE_ENV: &str = COARSE_RESIDENCY_ENABLE_ENV;
-
 /// True iff [`COARSE_RESIDENCY_ENABLE_ENV`] is set to `1`, `true`, or `on`
 /// (case-insensitive, trimmed).
 pub fn coarse_residency_profile_enabled() -> bool {
@@ -1197,11 +1191,5 @@ mod tests {
         assert!(outcome.quarantined.is_empty());
         assert!(outcome.fatal_progress.is_empty());
         assert!(outcome.rollback_failures.is_empty());
-    }
-
-    #[test]
-    #[allow(deprecated)]
-    fn deprecated_env_alias_matches_new_name() {
-        assert_eq!(COARSE_RESIDENCY_PROFILE_ENV, COARSE_RESIDENCY_ENABLE_ENV);
     }
 }
