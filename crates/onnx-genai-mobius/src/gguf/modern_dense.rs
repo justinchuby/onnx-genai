@@ -1,8 +1,10 @@
 // Copyright (c) Microsoft Corporation. Licensed under the MIT License.
-//! Property-driven GGUF frontends for modern 2024-2026 dense & attention-variant architectures:
+//! Property-driven GGUF frontends for dense & attention-variant architectures:
 //! Gemma 3, Cohere 2 (Command A / R7B), Mistral 3, SmolLM 3, EXAONE 4, OLMo 3, GLM-4 / ChatGLM,
 //! Baichuan, Nemotron, Seed-OSS, Hunyuan Dense, ERNIE 4.5 Dense, Chameleon, Solar, Apertus,
-//! Falcon, and DeepSeek v1.
+//! Falcon, DeepSeek v1, BLOOM, CodeShell, Refact, XVERSE, JAIS, PLaMo / PLaMo 3, BitNet,
+//! OpenELM, Pangu-Embedded, MainCoder, NanBeige, Hunyuan-VL, Qwen2-VL, Qwen3-VL, PaddleOCR,
+//! Moshi, and CogVLM.
 use super::dense::{
     bindings, integer, layer_integer, number, optional_layer_integer, projection, rms_epsilon,
     scalar,
@@ -11,8 +13,8 @@ use super::{BuildOptions, projection as qkv_projection};
 use crate::component::{LinearWeights, TensorBinding};
 use crate::models::dense::{
     self, AttentionDefinition, CausalAttentionDefinition, CausalMaskPolicy, DenseDefinition,
-    DenseLayerDefinition, DenseWeights, FeedForwardWeights, FinishDefinition, GateUpWeights,
-    LayerAttentionExtensions, LayerRotary, NormalizationKind, NormalizationWeights,
+    DenseLayerDefinition, DenseModelExtensions, DenseWeights, FeedForwardWeights, FinishDefinition,
+    GateUpWeights, LayerAttentionExtensions, LayerRotary, NormalizationKind, NormalizationWeights,
     PositionEncoding, QkvWeights, QueryKeyNorm, ResidualKind, ResolvedDenseModel, RotaryFactors,
     RotaryLayout,
 };
@@ -255,10 +257,16 @@ pub(super) fn opt_norm_slot(
     role: &str,
     norm_kind: NormalizationKind,
 ) -> Option<NormalizationWeights> {
-    let scale = format!("{role}.weight");
-    if !tensors.contains_key(&scale) {
+    let suffixed = format!("{role}.weight");
+    let scale = if tensors.contains_key(&suffixed) {
+        suffixed
+    } else if tensors.contains_key(role) {
+        // Upstream `llama.cpp` stores certain post-norm weights without a `.weight`
+        // suffix (e.g. `plamo3.cpp`: `blk.{i}.post_attention_norm`, `blk.{i}.post_ffw_norm`).
+        role.to_string()
+    } else {
         return None;
-    }
+    };
     let bias_key = format!("{role}.bias");
     let bias = (norm_kind == NormalizationKind::Layer && tensors.contains_key(&bias_key))
         .then_some(bias_key);
@@ -418,7 +426,8 @@ fn parse_bool_flag_array(index: &GgufIndex<'_>, key: &str, count: usize) -> Resu
 
 /// Resolve per-layer local/sliding/chunked attention flags from `llama.cpp` GGUF metadata:
 /// supports `{prefix}.attention.sliding_window_layers`, scalar OR per-layer array
-/// `{prefix}.attention.sliding_window_pattern`, alternating even-layer SWA, and default stride.
+/// `{prefix}.attention.sliding_window_pattern`, alternating even-layer SWA, and default stride
+/// (with optional `dense_first`, matching `llama_hparams::set_swa_pattern`).
 pub(super) fn resolve_swa_layer_flags(
     index: &GgufIndex<'_>,
     prefix: &str,
@@ -427,19 +436,46 @@ pub(super) fn resolve_swa_layer_flags(
     default_pattern: Option<usize>,
     fallback_step: Option<usize>,
 ) -> Result<Vec<bool>> {
+    resolve_swa_layer_flags_ordered(
+        index,
+        prefix,
+        count,
+        even_layers_swa,
+        default_pattern,
+        fallback_step,
+        false,
+    )
+}
+
+pub(super) fn resolve_swa_layer_flags_ordered(
+    index: &GgufIndex<'_>,
+    prefix: &str,
+    count: usize,
+    even_layers_swa: bool,
+    default_pattern: Option<usize>,
+    fallback_step: Option<usize>,
+    dense_first: bool,
+) -> Result<Vec<bool>> {
     let layers_key = format!("{prefix}.attention.sliding_window_layers");
     if index.metadata.contains_key(layers_key.as_str()) {
         return parse_bool_flag_array(index, &layers_key, count);
     }
     let pattern_key = format!("{prefix}.attention.sliding_window_pattern");
+    let pattern_is_swa = |i: usize, stride: usize| -> bool {
+        if stride == 0 {
+            true
+        } else if dense_first {
+            !i.is_multiple_of(stride)
+        } else {
+            !(i + 1).is_multiple_of(stride)
+        }
+    };
     if let Some(val) = index.metadata.get(pattern_key.as_str()) {
         if matches!(val, M::Array(_)) {
             return parse_bool_flag_array(index, &pattern_key, count);
         }
         let stride = opt_usize(index, &pattern_key)?.unwrap_or(0);
-        return Ok((0..count)
-            .map(|i| stride == 0 || !(i + 1).is_multiple_of(stride))
-            .collect());
+        return Ok((0..count).map(|i| pattern_is_swa(i, stride)).collect());
     }
     if even_layers_swa {
         return Ok((0..count).map(|i| i % 2 == 0).collect());
@@ -447,12 +483,16 @@ pub(super) fn resolve_swa_layer_flags(
     if let Some(step) = default_pattern.or(fallback_step)
         && step > 0
     {
-        return Ok((0..count).map(|i| !(i + 1).is_multiple_of(step)).collect());
+        return Ok((0..count).map(|i| pattern_is_swa(i, step)).collect());
     }
     Ok(vec![true; count])
 }
 
-fn opt_layer_f32_array(index: &GgufIndex<'_>, key: &str, count: usize) -> Result<Option<Vec<f32>>> {
+pub(super) fn opt_layer_f32_array(
+    index: &GgufIndex<'_>,
+    key: &str,
+    count: usize,
+) -> Result<Option<Vec<f32>>> {
     let Some(val) = index.metadata.get(key) else {
         return Ok(None);
     };
@@ -599,7 +639,7 @@ pub(super) fn resolve_dense_ffn(
     }
 }
 
-/// Property descriptor for modern dense decoder architectures.
+/// Property descriptor for dense decoder architectures.
 #[derive(Clone, Copy)]
 struct ModernDenseProfile {
     prefix: &'static str,
@@ -621,6 +661,14 @@ struct ModernDenseProfile {
     prefer_layer_qk_norm: bool,
     /// Default rotary width ratio (e.g., GLM-4 defaults to half head width when omitted).
     half_head_rotary_default: bool,
+    /// Default `attention.max_alibi_bias` when omitted from metadata (BLOOM, Refact).
+    default_max_alibi_bias: Option<f64>,
+    /// Architecture does not apply RoPE even when ALiBi is omitted (JAIS).
+    no_rope: bool,
+    /// Use `1 / head_dim` µP attention scaling instead of `1 / sqrt(head_dim)` (JAIS).
+    inv_head_dim_attention_scale: bool,
+    /// Apply weighted Q/K RMSNorm after RoPE instead of before (MainCoder).
+    post_rotary_qk_norm: bool,
 }
 
 fn profile_for(arch: &str) -> Option<ModernDenseProfile> {
@@ -638,6 +686,10 @@ fn profile_for(arch: &str) -> Option<ModernDenseProfile> {
         separate_swa_rope: false,
         prefer_layer_qk_norm: false,
         half_head_rotary_default: false,
+        default_max_alibi_bias: None,
+        no_rope: false,
+        inv_head_dim_attention_scale: false,
+        post_rotary_qk_norm: false,
     };
     Some(match arch {
         "gemma3" => ModernDenseProfile {
@@ -742,6 +794,107 @@ fn profile_for(arch: &str) -> Option<ModernDenseProfile> {
             prefix: "deepseek",
             ..base
         },
+        "bloom" => ModernDenseProfile {
+            prefix: "bloom",
+            normalization: NormalizationKind::Layer,
+            activation: Activation::GeluTanh,
+            default_max_alibi_bias: Some(8.0),
+            no_rope: true,
+            ..base
+        },
+        "codeshell" => ModernDenseProfile {
+            prefix: "codeshell",
+            normalization: NormalizationKind::Layer,
+            activation: Activation::GeluTanh,
+            rotary_layout: RotaryLayout::SplitHalves,
+            ..base
+        },
+        "refact" => ModernDenseProfile {
+            prefix: "refact",
+            default_max_alibi_bias: Some(8.0),
+            no_rope: true,
+            ..base
+        },
+        "xverse" => ModernDenseProfile {
+            prefix: "xverse",
+            rotary_layout: RotaryLayout::AdjacentPairs,
+            ..base
+        },
+        "jais" => ModernDenseProfile {
+            prefix: "jais",
+            normalization: NormalizationKind::Layer,
+            no_rope: true,
+            inv_head_dim_attention_scale: true,
+            ..base
+        },
+        "plamo" => ModernDenseProfile {
+            prefix: "plamo",
+            residual: ResidualKind::ParallelSharedNorm,
+            rotary_layout: RotaryLayout::SplitHalves,
+            ..base
+        },
+        "plamo3" => ModernDenseProfile {
+            prefix: "plamo3",
+            rotary_layout: RotaryLayout::SplitHalves,
+            separate_swa_rope: true,
+            ..base
+        },
+        "bitnet" => ModernDenseProfile {
+            prefix: "bitnet",
+            rotary_layout: RotaryLayout::SplitHalves,
+            ..base
+        },
+        "openelm" => ModernDenseProfile {
+            prefix: "openelm",
+            rotary_layout: RotaryLayout::SplitHalves,
+            ..base
+        },
+        "pangu-embedded" => ModernDenseProfile {
+            prefix: "pangu-embedded",
+            rotary_layout: RotaryLayout::SplitHalves,
+            ..base
+        },
+        "maincoder" => ModernDenseProfile {
+            prefix: "maincoder",
+            rotary_layout: RotaryLayout::AdjacentPairs,
+            post_rotary_qk_norm: true,
+            ..base
+        },
+        "nanbeige" => ModernDenseProfile {
+            prefix: "nanbeige",
+            rotary_layout: RotaryLayout::AdjacentPairs,
+            ..base
+        },
+        "hunyuan_vl" => ModernDenseProfile {
+            prefix: "hunyuan_vl",
+            rotary_layout: RotaryLayout::SplitHalves,
+            ..base
+        },
+        "qwen2vl" => ModernDenseProfile {
+            prefix: "qwen2vl",
+            rotary_layout: RotaryLayout::SplitHalves,
+            ..base
+        },
+        "qwen3vl" => ModernDenseProfile {
+            prefix: "qwen3vl",
+            rotary_layout: RotaryLayout::SplitHalves,
+            ..base
+        },
+        "paddleocr" => ModernDenseProfile {
+            prefix: "paddleocr",
+            rotary_layout: RotaryLayout::SplitHalves,
+            ..base
+        },
+        "moshi" => ModernDenseProfile {
+            prefix: "moshi",
+            rotary_layout: RotaryLayout::AdjacentPairs,
+            ..base
+        },
+        "cogvlm" => ModernDenseProfile {
+            prefix: "cogvlm",
+            rotary_layout: RotaryLayout::SplitHalves,
+            ..base
+        },
         _ => return None,
     })
 }
@@ -759,17 +912,57 @@ pub(super) fn resolve(
     let p = profile.prefix;
     let key = |s: &str| format!("{p}.{s}");
     let count = validate_common_header(index, p, options)?;
+    let num_loops = if arch == "nanbeige" {
+        let loops = opt_usize(index, &key("num_loops"))?.unwrap_or(1);
+        if loops == 0
+            || count
+                .checked_mul(loops)
+                .is_none_or(|n| n > options.max_layers)
+        {
+            return Err(invalid(
+                &key("num_loops"),
+                format!(
+                    "num_loops={loops} with block_count={count} must be positive and within max_layers={}",
+                    options.max_layers
+                ),
+            ));
+        }
+        loops
+    } else {
+        1
+    };
+    let skip_loop_final_norm = if arch == "nanbeige" {
+        opt_bool(index, &key("skip_loop_final_norm"))?.unwrap_or(false)
+    } else {
+        true
+    };
     let hidden = scalar(index, &key("embedding_length"))?;
     let context = scalar(index, &key("context_length"))?;
     let epsilon = norm_epsilon(index, p, profile.normalization)?;
     let tensors = bindings(index);
-    let rope = parse_rope(index, p, context, &tensors, profile.default_rope_base)?;
+    let mut rope = parse_rope(index, p, context, &tensors, profile.default_rope_base)?;
+    // Upstream `hunyuan-vl.cpp`: XD-RoPE / NTK-aware base adjustment:
+    //   base = rope_theta * alpha^(head_dim / (head_dim - 2))
+    if arch == "hunyuan_vl"
+        && let Some(alpha) = opt_f64(index, &key("rope.scaling.alpha"))?
+        && alpha > 0.0
+    {
+        let qh0 = layer_integer(index, &key("attention.head_count"), 0, count, None)?;
+        let declared_k0 = optional_layer_integer(index, &key("attention.key_length"), 0, count)?;
+        let dim = infer_head_width(&tensors, "blk.0", hidden, qh0, declared_k0);
+        if dim > 2 {
+            rope.base *= alpha.powf((dim as f64) / ((dim - 2) as f64));
+        }
+    }
 
     let raw_swa = opt_usize(index, &key("attention.sliding_window"))?;
     let (swa_window, default_swa_pattern) = if arch == "exaone4" && count == 64 {
         // `llama.cpp` EXAONE 4 32B (64 layers): 3 sliding layers + 1 global NoPE layer,
         // defaulting to window=4096 when `attention.sliding_window` is absent.
         (raw_swa.or(Some(4096)).filter(|&w| w > 0), Some(4))
+    } else if arch == "plamo3" && raw_swa.is_some_and(|w| w > 0) {
+        // `llama.cpp` PLaMo 3 (`plamo3.cpp:9`): `load_swa_pattern(ml, 8)` when SWA is enabled.
+        (raw_swa.filter(|&w| w > 0), Some(8))
     } else {
         (raw_swa.filter(|&w| w > 0), profile.default_swa_pattern)
     };
@@ -784,7 +977,7 @@ pub(super) fn resolve(
         vec![false; count]
     };
     let rope_base_swa = opt_f64(index, &key("rope.freq_base_swa"))?.unwrap_or_else(|| {
-        if arch == "exaone4" {
+        if arch == "exaone4" || arch == "plamo3" {
             rope.base
         } else {
             10_000.0
@@ -798,7 +991,9 @@ pub(super) fn resolve(
     // Optional explicit per-layer NoPE arrays (e.g. EXAONE4 / SmolLM3 / Gemma3) and xIELU metadata (Apertus).
     let nope_layers_key = key("rope.no_rope_layers");
     let xielu_meta = resolve_xielu_metadata(index, p, count)?;
-    let alibi_bias_max = opt_f64(index, &key("attention.max_alibi_bias"))?.filter(|&v| v > 0.0);
+    let alibi_bias_max = opt_f64(index, &key("attention.max_alibi_bias"))?
+        .or(profile.default_max_alibi_bias)
+        .filter(|&v| v > 0.0);
 
     let embedding_gain = if let Some(s) = opt_f64(index, &key("embedding_scale"))? {
         s as f32
@@ -821,6 +1016,17 @@ pub(super) fn resolve(
         && q > 0.0
     {
         Some(1.0 / (q as f32).sqrt())
+    } else if profile.inv_head_dim_attention_scale {
+        let qh0 = layer_integer(index, &key("attention.head_count"), 0, count, None)?;
+        let declared_k0 = optional_layer_integer(index, &key("attention.key_length"), 0, count)?;
+        let head_dim = infer_head_width(&tensors, "blk.0", hidden, qh0, declared_k0);
+        if head_dim == 0 {
+            return Err(invalid(
+                &key("attention.head_count"),
+                "head_dim must be positive for 1/head_dim attention scaling",
+            ));
+        }
+        Some(1.0 / (head_dim as f32))
     } else if arch == "gemma3" && count == 62 {
         // `llama.cpp` Gemma 3 27B (62 layers): `1 / sqrt(n_embd / n_head(0))`.
         let qh0 = layer_integer(index, &key("attention.head_count"), 0, count, None)?;
@@ -924,6 +1130,7 @@ pub(super) fn resolve(
             false
         };
         let is_nope = explicit_nope
+            || profile.no_rope
             || alibi_bias_max.is_some()
             || (profile.nope_on_global_layers && has_swa_schedule && !is_swa_layer)
             || nope_step.is_some_and(|step| (i + 1).is_multiple_of(step));
@@ -985,6 +1192,12 @@ pub(super) fn resolve(
             &format!("{stem}.post_ffw_norm"),
             profile.normalization,
         );
+        if arch == "plamo3" && (attn_post_norm.is_none() || ffn_post_norm.is_none()) {
+            return Err(invalid(
+                &stem,
+                "PLaMo 3 requires blk.{i}.post_attention_norm and blk.{i}.post_ffw_norm tensors",
+            ));
+        }
 
         let residual = if (profile.residual == ResidualKind::ParallelSharedNorm
             || profile.prefix == "falcon")
@@ -996,7 +1209,7 @@ pub(super) fn resolve(
         };
 
         let qkv = resolve_qkv(&tensors, &stem, qh, kh, k_width, v_width)?;
-        let qk_norm = detect_qk_norm(
+        let detected_qk_norm = detect_qk_norm(
             &tensors,
             &stem,
             qh,
@@ -1004,6 +1217,19 @@ pub(super) fn resolve(
             k_width,
             epsilon,
             profile.prefer_layer_qk_norm,
+        );
+        let (qk_norm, post_rotary_qk_norm) = if profile.post_rotary_qk_norm {
+            (
+                QueryKeyNorm::None,
+                (!matches!(detected_qk_norm, QueryKeyNorm::None)).then_some(detected_qk_norm),
+            )
+        } else {
+            (detected_qk_norm, None)
+        };
+        let attn_sub_norm = opt_norm_slot(
+            &tensors,
+            &format!("{stem}.attn_sub_norm"),
+            profile.normalization,
         );
         let ffn = if let Some(xielu) = &xielu_meta {
             FeedForwardWeights::XIelu {
@@ -1022,7 +1248,19 @@ pub(super) fn resolve(
                     "Apertus requires xIELU parameters (apertus.xielu.{alpha_p,alpha_n,beta,eps} metadata or ffn_act.alpha_{p,n} tensors)",
                 ));
             }
-            resolved
+            let ffn_sub_norm_key = format!("{stem}.ffn_sub_norm.weight");
+            if tensors.contains_key(&ffn_sub_norm_key)
+                && let FeedForwardWeights::Gated { gate_up, down } = resolved
+            {
+                FeedForwardWeights::GatedSubNorm {
+                    gate_up,
+                    sub_norm: ffn_sub_norm_key,
+                    sub_norm_epsilon: epsilon,
+                    down,
+                }
+            } else {
+                resolved
+            }
         };
         let sinks = tensors
             .contains_key(&format!("{stem}.attn_sinks.weight"))
@@ -1067,11 +1305,16 @@ pub(super) fn resolve(
             rotary: layer_rotary,
             temp_tuning: if is_nope { temp_tuning } else { None },
             post_rotary_qk_norm_epsilon: None,
+            post_rotary_qk_norm,
+            attention_sub_norm: attn_sub_norm,
+            attention_value_scale: None,
+            loop_post_norm: None,
             sinks,
             attn_gate,
         });
     }
 
+    let embedding_norm = opt_norm_slot(&tensors, "token_embd_norm", profile.normalization);
     let output_norm =
         opt_norm_slot(&tensors, "output_norm", profile.normalization).ok_or_else(|| {
             invalid(
@@ -1079,6 +1322,26 @@ pub(super) fn resolve(
                 "required final norm tensor is missing",
             )
         })?;
+
+    // Nanbeige4.2 (`nanbeige.cpp:67-73,156-163`): repeat physical layers `num_loops`
+    // times sharing physical weights with distinct KV slots, optionally applying
+    // `output_norm` between passes.
+    if num_loops > 1 {
+        let base_layers = layers.clone();
+        let base_exts = extensions.clone();
+        layers.reserve(count * (num_loops - 1));
+        extensions.reserve(count * (num_loops - 1));
+        for loop_idx in 0..num_loops {
+            if loop_idx > 0 {
+                layers.extend(base_layers.iter().cloned());
+                extensions.extend(base_exts.iter().cloned());
+            }
+            if !skip_loop_final_norm && loop_idx + 1 < num_loops {
+                let boundary = (loop_idx + 1) * count - 1;
+                extensions[boundary].loop_post_norm = Some(output_norm.clone());
+            }
+        }
+    }
 
     let def = DenseDefinition {
         attention_softcap,
@@ -1116,12 +1379,13 @@ pub(super) fn resolve(
 
     let ext_map: BTreeMap<usize, LayerAttentionExtensions> =
         extensions.into_iter().enumerate().collect();
-    dense::resolve_with_extensions(
+    dense::resolve_with_model_extensions(
         def,
         options.max_layers,
         options.max_tensors,
         BTreeMap::new(),
         ext_map,
+        DenseModelExtensions { embedding_norm },
     )
 }
 

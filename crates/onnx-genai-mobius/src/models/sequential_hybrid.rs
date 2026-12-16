@@ -188,6 +188,7 @@ pub(crate) struct MlaSources {
     pub rotary_base: f64,
     pub rotary_scale: f32,
     pub rotary_layout: RotaryLayout,
+    pub rotary_factors: Option<String>,
     pub yarn: Option<(usize, f32, f32, f32)>,
     pub attention_scale: Option<f32>,
 }
@@ -1267,6 +1268,13 @@ impl SequentialHybrid {
                     {
                         return Err(bad("MLA output projection shape mismatch"));
                     }
+                    let factors_param = if let Some(ref name) = m.rotary_factors {
+                        let p = dense::source_parameter(&def.tensors, name)?;
+                        used.insert(name.clone());
+                        Some(p)
+                    } else {
+                        None
+                    };
                     let rotary = if let Some(yarn) = m.yarn {
                         Rotary::new_yarn(
                             m.rope_width,
@@ -1281,7 +1289,7 @@ impl SequentialHybrid {
                             m.rotary_base,
                             m.rotary_scale,
                             m.rotary_layout,
-                            None,
+                            factors_param,
                             1.,
                         )?
                     };
@@ -1478,12 +1486,12 @@ impl SequentialHybrid {
                         let with_shared = if let Some(gate) = &shared.scalar_gate {
                             RoutedWithShared::from_vector_gate(
                                 route,
-                                module,
+                                *module,
                                 parameter(gate, used)?,
                                 DataType::Float32,
                             )?
                         } else {
-                            RoutedWithShared::ungated(route, module, DataType::Float32)?
+                            RoutedWithShared::ungated(route, *module, DataType::Float32)?
                         };
                         Ffn::Shared(Box::new(with_shared))
                     } else {
