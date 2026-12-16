@@ -36,6 +36,7 @@ updated: 2026-12-16
 - **从这里开始:** [[start/Repository Map]]
 - **架构:** [[architecture/Crate Architecture]]
 - **图 IR 与模式重写器:** [[architecture/Graph IR and Pattern Rewriter]]
+- **PyTorch PT2 纯 Rust 导入器:** [[architecture/PyTorch PT2 Pure-Rust Importer]]
 - **量化与打包格式:** [[architecture/Quantization and Packed Formats]]
 - **运行时流程:** [[architecture/Inference Request Lifecycle]]
 - **多组件工作流编排与零拷贝循环:** [[architecture/Workflow Orchestration and Zero-Copy Loops]]
