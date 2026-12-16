@@ -811,6 +811,9 @@ pub struct EngineConfig {
     pub startup_lora: Vec<crate::StartupLoraAdapter>,
     /// Register and load startup files while initially selecting only base weights.
     pub startup_lora_init_without_apply: bool,
+    /// Optional runtime ceiling on resident adapter entries in the LRU adapter
+    /// cache (`None` uses the runtime default of 16 entries).
+    pub adapter_cache_max_entries: Option<std::num::NonZeroUsize>,
 
     #[cfg(any(
         feature = "workflow-test-support",
@@ -1114,6 +1117,7 @@ impl Default for EngineConfig {
             mmproj: None,
             startup_lora: Vec::new(),
             startup_lora_init_without_apply: false,
+            adapter_cache_max_entries: None,
             #[cfg(any(
                 feature = "workflow-test-support",
                 all(feature = "native-backend", any(test, feature = "test-output-staging"))

@@ -20,7 +20,12 @@
   │
   ├─ Stage 1: PT2 Archive Reader (src/archive.rs)
   │    • Pure-Rust ZIP32/ZIP64 reader (STORED + DEFLATE via flate2)
-  │    • Checked byte-range arithmetic, bounded deflate decompression, and CRC32 verification
+  │    • Opt-in zero-copy memory-mapped weight loading (`ImportOptions::zero_copy_mmap = true`,
+  │      default `false` for safe owned `WeightRef::Inline` decoding): maps the `.pt2` file once into
+  │      `WeightStore`, parses the ZIP container directly from that immutable mapping, verifies CRC32
+  │      (including `0`) in place, and binds `STORED` little-endian contiguous zero-offset weights as
+  │      `WeightRef::External` with clean inline fallback for compressed/big-endian/strided/in-memory
+  │    • Checked byte-range arithmetic, bounded deflate decompression, and full CRC32 verification
   │    • Detects root prefix (`package/`, `archive/`, or bare root)
   │    • Validates `archive_format == "pt2"`, `archive_version == "0"`, `byteorder`
   │    • Decodes strided, non-zero `storage_offset`, and big-endian payloads with pre-allocation bounds checks
@@ -40,13 +45,15 @@
   │    • Interns `SymInt` symbols & applies `range_constraints` to `SymbolConstraints`
   │    • Unpacks complex tensors to `[..., 2]` real representation; inlines `ConstantInput`
   │
-  ├─ Stage 4: ATen / Prims / SymOps / HOP / Sequence / Quantized / Vision / Recurrent / Residual Lowering
+  ├─ Stage 4: ATen / Prims / SymOps / HOP / Sequence / Quantized / Vision / Recurrent / Residual /
+  │    Complex / FFT / Special / Symbolic / Standard Linalg Lowering
   │    (src/builder.rs, src/promotion.rs, src/ops/)
   │    • Direct ONNX opset 29 lowering (`Log1p`, `Expm1`, `Swish`, `CumProd`, `LogCumSumExp`,
   │      `BitCast`, `SpaceToDepth(CRD)`, `DepthToSpace(CRD)`, `ScatterElements(mean)`,
   │      blockwise `QuantizeLinear`/`DequantizeLinear` (`axis` + `block_size` + `output_dtype`),
   │      `GridSample`, `AffineGrid`, `Col2Im`, `Resize` (`axes`, `antialias`, `cubic_coeff_a`),
-  │      `DeformConv`, `RoiAlign`, `NonMaxSuppression`, `LSTM`/`GRU`/`RNN`, `If`/`Loop`,
+  │      `DeformConv`, `RoiAlign`, `NonMaxSuppression`, `LSTM`/`GRU`/`RNN`, `If`/`Loop`/`Scan`,
+  │      `DFT`, `STFT`, `HannWindow`/`HammingWindow`/`BlackmanWindow`, `Erf`, `Det`,
   │      `Sequence*`, `Unique`, `CenterCropPad`, `com.microsoft::CDist`/`MatMulNBits`,
   │      4-D MHA/GQA `Attention`, `Celu`, `Mish`, `Range`, `Mod`, `BitShift`, `Bitwise*`, `Einsum`)
   │    • Exact PyTorch dtype promotion (dimensioned > 0-D scalar > Python scalar, fp16+bf16->f32)
@@ -111,7 +118,14 @@ Lowering rules are ported directly from `torch-onnx` (`_ir_builder.py`, `_promot
   - `vision` (`src/ops/vision.rs`): `aten.grid_sampler*` -> `GridSample`, `aten.affine_grid_generator` -> `AffineGrid`, `aten.col2im` -> `Col2Im` & `aten.im2col` (batched & unbatched), `aten.upsample_*` / `aten._upsample_*` (including `_aa` & `nearest_exact`, symbolic `AsSymInts` sizes, and explicit scales) -> opset 29 `Resize` (`axes`, `antialias`, `cubic_coeff_a`, `nearest_mode`, `coordinate_transformation_mode`; note that native CPU execution of `Resize(antialias=1)` requires CPU EP `antialias=1` support), `torchvision.deform_conv2d` -> `DeformConv`, `torchvision.roi_align`/`ps_roi_align` -> `RoiAlign`, `torchvision.roi_pool` -> `MaxRoiPool`, `torchvision.nms` -> `NonMaxSuppression`, `aten.pixel_shuffle` -> `DepthToSpace(mode="CRD")`, `aten.pixel_unshuffle` -> opset 28/29 native `SpaceToDepth(mode="CRD")`.
   - `recurrent` (`src/ops/recurrent.rs`): `aten.lstm.input`, `aten.gru.input`, `aten.rnn_tanh.input`, `aten.rnn_relu.input` -> native ONNX `LSTM`, `GRU` (`linear_before_reset=1`), and `RNN` with multi-layer, bidirectional, `batch_first`, bias, and PyTorch->ONNX gate reordering (native CPU execution of `LSTM`/`GRU` requires CPU EP `LSTM`/`GRU` kernels).
   - `residual` (`src/ops/residual.rs`): opset 26 `BitCast` (`aten.view.dtype`, exact IEEE-754 `aten.signbit`, `aten.nextafter`, `aten.copysign`), opset 29 `LogCumSumExp` (`aten.logcumsumexp`), `com.microsoft::CDist` + general Lp `cdist`, `Unique` (`_unique`, `_unique2`, `unique_dim`) & `Compress` (`unique_consecutive`), `CenterCropPad`, `diag`/`diagonal`/`diag_embed`/`trace`, `bucketize`/`searchsorted`, `bincount` (weighted & unweighted), `histc`, `kthvalue`/`median`/`nanmedian`/`mode`/`argsort`, `hypot`/`heaviside`/`fmax`/`fmin`, `allclose`/`isclose` (with `equal_nan`), `equal`, `bilinear`, `complex`/`polar`, `linalg_cross`/`cross`, `rrelu_with_noise_functional`, `_grouped_mm`, `is_nonzero`, `det`/`logdet`, and `stft`.
-- **Deferred (Phase 3):** `linalg` (beyond `cross`/`det`/`logdet`), `fft` (beyond `stft`), and `special` functions. Any unimplemented op encountered in a graph is aggregated into a single `ImportError::UnsupportedOps` diagnostic listing every unique `(target, input dtypes/ranks)`.
+- **Phase 3a (implemented):**
+  - `complex` (`src/ops/complex.rs`): unified packed `[..., 2]` complex-tensor helper layer handling constructors/views (`complex`, `polar`, `view_as_real*`, `view_as_complex*`, `real`, `imag`, `conj_physical`, `_conj*`, `resolve_conj`, `resolve_neg`, `angle`, `abs`, `sgn`), arithmetic & math (`add`/`sub`/`mul`/`div`/`neg`/`exp`/`log`/`sqrt`/`sin`/`cos`/`matmul`/`mm`/`bmm`/`eq`/`ne` with mixed real+complex promotion), and complex-aware movement/selection/reductions (`reshape`/`view`/`transpose`/`permute`/`movedim`/`swapaxes`/`slice`/`select`/`narrow`/`expand`/`unsqueeze`/`squeeze`/`cat`/`stack`/`split`/`chunk`/`unbind`/`where`/`index_select`/`gather`/`sum`/`mean`) that keep the trailing `[real, imag]` lane intact through one centralized axis-translation path.
+  - `fft` (`src/ops/fft.rs`): native opset 29 `DFT`, `STFT`, `HannWindow`, and `BlackmanWindow` (plus exact PyTorch `0.54/0.46` cosine `hamming_window` with length-1 `[1.0]` handling) covering `_fft_{c2c,c2r,r2c}`, `fft_{fft,ifft,rfft,irfft,hfft,ihfft}`, 2-D and N-D variants (`fft2`/`ifft2`/`rfft2`/`irfft2`/`fftn`/`ifftn`/`rfftn`/`irfftn`), `stft.{default,center}`, and `{hann,hamming,blackman}_window.*`.
+  - `special` (`src/ops/special.rs`): `special_{erf,erfc,erfcx,erfinv,ndtr,ndtri,log_ndtr}`, `i0`/`i0e`/`i1`/`i1e`, `bessel_{j0,j1,y0,y1}`, `modified_bessel_{i0,i1,k0,k1}`, `scaled_modified_bessel_{i0,i1,k0,k1}`, `spherical_bessel_j0`, `lgamma`/`special_gammaln`, `digamma`, `polygamma`, `multigammaln`/`mvlgamma`, `zeta`, `igamma`/`igammac`/`gammainc`/`gammaincc`, `sinc`, `xlogy`, `xlog1py`, `entr`, `logit`, `expit`, `exp2`, `expm1`, `log1p`.
+  - `symbolic` (`src/ops/symbolic.rs`): direct `onnx_symbolic._symbolic` and `_symbolic_multi_out` passthrough with `"ai.onnx"` -> `""` normalization, opset-29 preservation/compatibility checks, and custom-domain version conflict rejection.
+  - `linalg_std` (`src/ops/linalg_std.rs`): standard ONNX linalg (`_linalg_det`, `linalg_vector_norm` preserving rank for `dim=None, keepdim=True`, `linalg_matrix_norm.{default,str_ord}` for `"fro"`/`±1`/`±inf`, `linalg_norm`/`norm.*`, `linalg_diagonal`, `linalg_vecdot`, `linalg_multi_dot` with DP matrix-chain ordering, `linalg_householder_product`, `linalg_vander`, `addbmm`, `addmv`, `addr`, `outer`, `kron`, `tensordot` via native `Einsum`, `tril_indices`/`triu_indices`) and remaining `core.py` ops (`round.decimals`, `gcd`/`lcm`, `ldexp`/`frexp` via staged scaling & `BitCast`, `renorm`, `take`/`put`, `masked_scatter`, `index_add`, `diagonal_scatter`, `unfold`, `movedim`/`moveaxis`/`swapaxes`/`swapdims`, `meshgrid`, `cartesian_prod`, `combinations`, `block_diag`, `diff`, `gradient` with `edge_order=1/2`, `trapezoid`/`cumulative_trapezoid`).
+  - Opt-in zero-copy uncompressed ZIP weight loading (`ImportOptions::zero_copy_mmap`, `src/archive.rs` & `src/signature.rs`): parses and memory-maps on-disk `STORED` little-endian contiguous zero-offset weight/constant entries from one immutable mapping as `WeightRef::External` with in-place CRC32 verification.
+- **Deferred (Phase 3b):** decomposition-heavy matrix factorizations (`linalg_slogdet`, `linalg_matrix_norm` spectral/nuclear orders, `linalg_svd`, `linalg_qr`, `linalg_cholesky`, `linalg_inv`, `linalg_solve`, `linalg_eigh`, `linalg_lu`, `linalg_pinv`, `linalg_matrix_exp`) via `pkg.torch.aten` + model local functions and `StandardOpFusion` integration. Any unimplemented op encountered in a graph is aggregated into a single `ImportError::UnsupportedOps` diagnostic listing every unique `(target, input dtypes/ranks)`.
 
 ## 6. Usage
 

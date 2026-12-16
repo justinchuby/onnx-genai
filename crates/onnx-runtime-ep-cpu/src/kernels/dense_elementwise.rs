@@ -133,8 +133,9 @@ pub fn try_dense_elementwise(
         return Ok(false);
     }
 
-    // Strides must match (same memory traversal order).
-    if input.strides != output.strides {
+    // Strides must match on every non-unit axis (same memory traversal order;
+    // size-1 axes always index 0, so zero-copy Slice views stay dense).
+    if !crate::strided::strides_match_nonunit(input.shape, input.strides, output.strides) {
         return Ok(false);
     }
 
@@ -270,11 +271,7 @@ fn caller_has_standard_fp_mode() -> bool {
     (mxcsr & ((1 << 6) | (3 << 13) | (1 << 15))) == 0
 }
 
-#[cfg(all(
-    not(target_arch = "aarch64"),
-    not(target_arch = "x86_64"),
-    not(miri)
-))]
+#[cfg(all(not(target_arch = "aarch64"), not(target_arch = "x86_64"), not(miri)))]
 #[inline]
 fn caller_has_standard_fp_mode() -> bool {
     true
@@ -879,36 +876,63 @@ fn clip_f32_neon_uninit(src: &[f32], dst: &mut [MaybeUninit<f32>], minimum: f32,
     assert_eq!(src.len(), dst.len());
     let n = src.len();
     let dst_ptr = dst.as_mut_ptr().cast::<f32>();
+    // Scalar `clamp_nan_propagating` ignores a NaN bound (comparisons with NaN
+    // are false) while propagating NaN inputs. NEON `FMAX`/`FMIN` return NaN if
+    // either operand is NaN, so skip any NaN bound up front with zero overhead on
+    // the common finite-bound path.
+    let has_min = !minimum.is_nan();
+    let has_max = !maximum.is_nan();
+    if !has_min && !has_max {
+        // SAFETY: `src` and `dst_ptr` are disjoint equal-length buffers.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, n) };
+        return;
+    }
     unsafe {
         let vmin = vdupq_n_f32(minimum);
         let vmax = vdupq_n_f32(maximum);
         let mut i = 0usize;
         let bulk_end = n & !15;
-        while i < bulk_end {
-            let a0 = vld1q_f32(src.as_ptr().add(i));
-            let a1 = vld1q_f32(src.as_ptr().add(i + 4));
-            let a2 = vld1q_f32(src.as_ptr().add(i + 8));
-            let a3 = vld1q_f32(src.as_ptr().add(i + 12));
-            let c0 = vminq_f32(vmaxq_f32(a0, vmin), vmax);
-            let c1 = vminq_f32(vmaxq_f32(a1, vmin), vmax);
-            let c2 = vminq_f32(vmaxq_f32(a2, vmin), vmax);
-            let c3 = vminq_f32(vmaxq_f32(a3, vmin), vmax);
-            vst1q_f32(dst_ptr.add(i), c0);
-            vst1q_f32(dst_ptr.add(i + 4), c1);
-            vst1q_f32(dst_ptr.add(i + 8), c2);
-            vst1q_f32(dst_ptr.add(i + 12), c3);
-            i += 16;
-        }
-        while i + 4 <= n {
-            let a = vld1q_f32(src.as_ptr().add(i));
-            let c = vminq_f32(vmaxq_f32(a, vmin), vmax);
-            vst1q_f32(dst_ptr.add(i), c);
-            i += 4;
+        if has_min && has_max {
+            while i < bulk_end {
+                let a0 = vld1q_f32(src.as_ptr().add(i));
+                let a1 = vld1q_f32(src.as_ptr().add(i + 4));
+                let a2 = vld1q_f32(src.as_ptr().add(i + 8));
+                let a3 = vld1q_f32(src.as_ptr().add(i + 12));
+                let c0 = vminq_f32(vmaxq_f32(a0, vmin), vmax);
+                let c1 = vminq_f32(vmaxq_f32(a1, vmin), vmax);
+                let c2 = vminq_f32(vmaxq_f32(a2, vmin), vmax);
+                let c3 = vminq_f32(vmaxq_f32(a3, vmin), vmax);
+                vst1q_f32(dst_ptr.add(i), c0);
+                vst1q_f32(dst_ptr.add(i + 4), c1);
+                vst1q_f32(dst_ptr.add(i + 8), c2);
+                vst1q_f32(dst_ptr.add(i + 12), c3);
+                i += 16;
+            }
+            while i + 4 <= n {
+                let a = vld1q_f32(src.as_ptr().add(i));
+                let c = vminq_f32(vmaxq_f32(a, vmin), vmax);
+                vst1q_f32(dst_ptr.add(i), c);
+                i += 4;
+            }
+        } else if has_min {
+            while i + 4 <= n {
+                let a = vld1q_f32(src.as_ptr().add(i));
+                vst1q_f32(dst_ptr.add(i), vmaxq_f32(a, vmin));
+                i += 4;
+            }
+        } else {
+            while i + 4 <= n {
+                let a = vld1q_f32(src.as_ptr().add(i));
+                vst1q_f32(dst_ptr.add(i), vminq_f32(a, vmax));
+                i += 4;
+            }
         }
         while i < n {
-            dst_ptr
-                .add(i)
-                .write(clamp_nan_propagating(*src.get_unchecked(i), minimum, maximum));
+            dst_ptr.add(i).write(clamp_nan_propagating(
+                *src.get_unchecked(i),
+                minimum,
+                maximum,
+            ));
             i += 1;
         }
     }
@@ -1226,6 +1250,62 @@ mod tests {
     }
 
     #[test]
+    fn dense_elementwise_accepts_non_canonical_unit_dim_strides() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
+
+        let shape = [1, 1, 19];
+        let slice_strides = [64i64, 64, 1];
+        let contig_strides = [19i64, 19, 1];
+        let src_f32: Vec<f32> = (0..19)
+            .map(|i| if i == 5 { f32::NAN } else { i as f32 - 8.0 })
+            .collect();
+        let ops: Vec<Box<dyn ElementwiseOp>> = vec![
+            Box::new(ReluOp),
+            Box::new(ClipOp {
+                minimum: f32::NAN,
+                maximum: 2.5,
+            }),
+            Box::new(ClipOp {
+                minimum: -2.5,
+                maximum: f32::NAN,
+            }),
+            Box::new(ClipOp {
+                minimum: f32::NAN,
+                maximum: f32::NAN,
+            }),
+        ];
+        for op in &ops {
+            let mut dst_f32 = vec![MaybeUninit::<f32>::uninit(); 19];
+            let iv = TensorView::new(
+                DevicePtr(src_f32.as_ptr().cast()),
+                DataType::Float32,
+                &shape,
+                &slice_strides,
+                DeviceId::cpu(),
+            );
+            let mut ov = TensorMut::new(
+                DevicePtrMut(dst_f32.as_mut_ptr().cast()),
+                DataType::Float32,
+                &shape,
+                &contig_strides,
+                DeviceId::cpu(),
+            );
+            assert!(try_dense_elementwise(op.as_ref(), &iv, &mut ov).unwrap());
+            for (i, (&s, slot)) in src_f32.iter().zip(&dst_f32).enumerate() {
+                // SAFETY: initialized by `try_dense_elementwise`.
+                let got = unsafe { slot.assume_init() };
+                let want = op.apply_f32_scalar(s);
+                if want.is_nan() {
+                    assert!(got.is_nan(), "expected NaN at {i}, got {got}");
+                } else {
+                    assert_eq!(got, want, "mismatch at {i}: got {got} != want {want}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn relu_f32_nan_propagates() {
         let op = ReluOp;
         let src = [f32::NAN, -1.0, 0.0, 1.0];
@@ -1414,7 +1494,13 @@ mod tests {
         // Parallel SIMD-aligned chunking must match serial SIMD bit-for-bit even on
         // signed zeros and NaN bounds (no interior scalar tails).
         let signed_src: Vec<f32> = (0..n)
-            .map(|i| if i % 7 == 0 { -0.0 } else { (i % 19) as f32 - 9.0 })
+            .map(|i| {
+                if i % 7 == 0 {
+                    -0.0
+                } else {
+                    (i % 19) as f32 - 9.0
+                }
+            })
             .collect();
         for edge_op in [
             Box::new(ReluOp) as Box<dyn ElementwiseOp>,

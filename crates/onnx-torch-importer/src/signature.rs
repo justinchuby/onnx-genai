@@ -211,6 +211,8 @@ pub(crate) fn analyze_and_prepare<R: Read + Seek>(
     archive: &mut Pt2Archive<R>,
     weights_cfg: &PayloadConfig,
     constants_cfg: &PayloadConfig,
+    mut weights: WeightStore,
+    zero_copy_mmap: bool,
 ) -> Result<PreparedSignature> {
     // Stamp ONNX IR version 14 (>= 4 for overridable initializer inputs) and opset 29.
     graph.ir_version = Some(DEFAULT_IMPORT_IR_VERSION);
@@ -305,25 +307,24 @@ pub(crate) fn analyze_and_prepare<R: Read + Seek>(
     let mut num_buffers = 0usize;
     let mut num_tensor_constants = 0usize;
     let mut user_input_index = 0usize;
-    let weights = WeightStore::new();
 
     // 3. Process input_specs.
     let fx_graph = &ep.graph_module.graph;
     for in_spec in &sig.input_specs {
         match in_spec {
             InputSpec::Parameter(spec) => {
-                let tensor = load_weight_or_constant(
-                    archive,
-                    weights_cfg,
-                    constants_cfg,
-                    &spec.parameter_name,
-                    "parameter",
-                )?;
                 let is_complex = fx_graph
                     .tensor_values
                     .get(&spec.arg.name)
                     .is_some_and(|m| m.dtype.is_complex());
                 if let Some(mutated_fx_out) = mutated_params.get(&spec.parameter_name) {
+                    let tensor = load_weight_or_constant(
+                        archive,
+                        weights_cfg,
+                        constants_cfg,
+                        &spec.parameter_name,
+                        "parameter",
+                    )?;
                     let in_port = unique_name(
                         &mut used_port_names,
                         &format!("state_in_{}", sanitize_ident(&spec.parameter_name)),
@@ -336,7 +337,9 @@ pub(crate) fn analyze_and_prepare<R: Read + Seek>(
                     let dtype = tensor.dtype;
                     let val = graph.create_named_value(&in_port, dtype, shape.clone());
                     graph.add_input(val);
-                    graph.set_initializer(val, WeightRef::Inline(Arc::new(tensor)));
+                    let wref = WeightRef::Inline(Arc::new(tensor));
+                    graph.set_initializer(val, wref.clone());
+                    weights.weights.insert(val, wref);
                     env.insert(spec.arg.name.clone(), val);
                     if is_complex {
                         complex_names.insert(spec.arg.name.clone());
@@ -359,10 +362,21 @@ pub(crate) fn analyze_and_prepare<R: Read + Seek>(
                         output_port_name: out_port,
                     });
                 } else {
+                    let (wref, dtype, dims) = load_weight_ref_or_inline(
+                        archive,
+                        &weights,
+                        zero_copy_mmap,
+                        weights_cfg,
+                        constants_cfg,
+                        true,
+                        &spec.parameter_name,
+                        "parameter",
+                    )?;
                     let init_name = unique_name(&mut used_port_names, &spec.arg.name);
-                    let shape = static_shape(tensor.dims.iter().copied());
-                    let val = graph.create_named_value(&init_name, tensor.dtype, shape);
-                    graph.set_initializer(val, WeightRef::Inline(Arc::new(tensor)));
+                    let shape = static_shape(dims.iter().copied());
+                    let val = graph.create_named_value(&init_name, dtype, shape);
+                    graph.set_initializer(val, wref.clone());
+                    weights.weights.insert(val, wref);
                     env.insert(spec.arg.name.clone(), val);
                     if is_complex {
                         complex_names.insert(spec.arg.name.clone());
@@ -371,18 +385,18 @@ pub(crate) fn analyze_and_prepare<R: Read + Seek>(
                 }
             }
             InputSpec::Buffer(spec) => {
-                let tensor = load_weight_or_constant(
-                    archive,
-                    weights_cfg,
-                    constants_cfg,
-                    &spec.buffer_name,
-                    "buffer",
-                )?;
                 let is_complex = fx_graph
                     .tensor_values
                     .get(&spec.arg.name)
                     .is_some_and(|m| m.dtype.is_complex());
                 if let Some(mutated_fx_out) = mutated_buffers.get(&spec.buffer_name) {
+                    let tensor = load_weight_or_constant(
+                        archive,
+                        weights_cfg,
+                        constants_cfg,
+                        &spec.buffer_name,
+                        "buffer",
+                    )?;
                     let in_port = unique_name(
                         &mut used_port_names,
                         &format!("state_in_{}", sanitize_ident(&spec.buffer_name)),
@@ -398,7 +412,9 @@ pub(crate) fn analyze_and_prepare<R: Read + Seek>(
                     // Step 0 may omit this input and automatically receive `tensor`;
                     // Steps 1..N override it with the previous step's `state_out_*` output.
                     graph.add_input(val);
-                    graph.set_initializer(val, WeightRef::Inline(Arc::new(tensor)));
+                    let wref = WeightRef::Inline(Arc::new(tensor));
+                    graph.set_initializer(val, wref.clone());
+                    weights.weights.insert(val, wref);
                     env.insert(spec.arg.name.clone(), val);
                     if is_complex {
                         complex_names.insert(spec.arg.name.clone());
@@ -423,10 +439,21 @@ pub(crate) fn analyze_and_prepare<R: Read + Seek>(
                         output_port_name: out_port,
                     });
                 } else {
+                    let (wref, dtype, dims) = load_weight_ref_or_inline(
+                        archive,
+                        &weights,
+                        zero_copy_mmap,
+                        weights_cfg,
+                        constants_cfg,
+                        true,
+                        &spec.buffer_name,
+                        "buffer",
+                    )?;
                     let init_name = unique_name(&mut used_port_names, &spec.arg.name);
-                    let shape = static_shape(tensor.dims.iter().copied());
-                    let val = graph.create_named_value(&init_name, tensor.dtype, shape);
-                    graph.set_initializer(val, WeightRef::Inline(Arc::new(tensor)));
+                    let shape = static_shape(dims.iter().copied());
+                    let val = graph.create_named_value(&init_name, dtype, shape);
+                    graph.set_initializer(val, wref.clone());
+                    weights.weights.insert(val, wref);
                     env.insert(spec.arg.name.clone(), val);
                     if is_complex {
                         complex_names.insert(spec.arg.name.clone());
@@ -435,10 +462,13 @@ pub(crate) fn analyze_and_prepare<R: Read + Seek>(
                 }
             }
             InputSpec::TensorConstant(spec) => {
-                let tensor = load_constant_or_weight(
+                let (wref, dtype, dims) = load_weight_ref_or_inline(
                     archive,
-                    constants_cfg,
+                    &weights,
+                    zero_copy_mmap,
                     weights_cfg,
+                    constants_cfg,
+                    false,
                     &spec.tensor_constant_name,
                     "tensor_constant",
                 )?;
@@ -447,9 +477,10 @@ pub(crate) fn analyze_and_prepare<R: Read + Seek>(
                     .get(&spec.arg.name)
                     .is_some_and(|m| m.dtype.is_complex());
                 let init_name = unique_name(&mut used_port_names, &spec.arg.name);
-                let shape = static_shape(tensor.dims.iter().copied());
-                let val = graph.create_named_value(&init_name, tensor.dtype, shape);
-                graph.set_initializer(val, WeightRef::Inline(Arc::new(tensor)));
+                let shape = static_shape(dims.iter().copied());
+                let val = graph.create_named_value(&init_name, dtype, shape);
+                graph.set_initializer(val, wref.clone());
+                weights.weights.insert(val, wref);
                 env.insert(spec.arg.name.clone(), val);
                 if is_complex {
                     complex_names.insert(spec.arg.name.clone());
@@ -784,6 +815,93 @@ fn resolve_output_value(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn load_weight_ref_or_inline<R: Read + Seek>(
+    archive: &mut Pt2Archive<R>,
+    weights: &WeightStore,
+    zero_copy_mmap: bool,
+    weights_cfg: &PayloadConfig,
+    constants_cfg: &PayloadConfig,
+    prefer_weights: bool,
+    fqn: &str,
+    kind_label: &str,
+) -> Result<(WeightRef, DataType, Vec<usize>)> {
+    let (base_dir, meta) = if prefer_weights {
+        if let Some(m) = weights_cfg.config.get(fqn) {
+            ("data/weights/", m)
+        } else if let Some(m) = constants_cfg.config.get(fqn) {
+            ("data/constants/", m)
+        } else {
+            return Err(ImportError::InvalidArchive {
+                reason: format!(
+                    "{kind_label} '{fqn}' referenced by GraphSignature was not found in weights_config or constants_config"
+                ),
+                suggestion: "Verify that the `.pt2` archive contains complete weight and constant payload configs matching `models/<name>.json`.".to_string(),
+            });
+        }
+    } else if let Some(m) = constants_cfg.config.get(fqn) {
+        ("data/constants/", m)
+    } else if let Some(m) = weights_cfg.config.get(fqn) {
+        ("data/weights/", m)
+    } else {
+        return Err(ImportError::InvalidArchive {
+            reason: format!(
+                "{kind_label} '{fqn}' referenced by GraphSignature was not found in constants_config or weights_config"
+            ),
+            suggestion: "Verify that the `.pt2` archive contains complete constant payload configs matching `models/<name>.json`.".to_string(),
+        });
+    };
+
+    if zero_copy_mmap
+        && let Some(span) = archive.try_locate_zero_copy_payload(base_dir, fqn, meta)?
+        && let (Ok(offset), Ok(tensor_length), Ok(entry_length)) = (
+            usize::try_from(span.data_offset),
+            usize::try_from(span.tensor_length),
+            usize::try_from(span.entry_length),
+        )
+    {
+        // Verify ZIP CRC32 directly against the already-mapped immutable backing held by
+        // `weights` (the exact same backing parsed by `archive`) without allocating a heap copy.
+        let crc_probe = WeightRef::External {
+            path: span.path.clone(),
+            offset,
+            length: entry_length,
+            dtype: DataType::Uint8,
+            dims: vec![entry_length],
+        };
+        let mapped_entry =
+            weights
+                .bytes(&crc_probe)
+                .ok_or_else(|| ImportError::InvalidArchive {
+                    reason: format!(
+                        "mapped `.pt2` archive '{}' does not cover entry '{fqn}' range [{}..+{})",
+                        span.path.display(),
+                        span.data_offset,
+                        span.entry_length
+                    ),
+                    suggestion: "Verify the `.pt2` file was not truncated while importing."
+                        .to_string(),
+                })?;
+        crate::archive::verify_crc32_slice(fqn, span.crc32, mapped_entry)?;
+
+        let dtype = span.dtype;
+        let dims = span.dims.clone();
+        let wref = WeightRef::External {
+            path: span.path,
+            offset,
+            length: tensor_length,
+            dtype,
+            dims: span.dims,
+        };
+        return Ok((wref, dtype, dims));
+    }
+
+    let tensor = archive.load_payload_tensor(base_dir, fqn, meta)?;
+    let dtype = tensor.dtype;
+    let dims = tensor.dims.clone();
+    Ok((WeightRef::Inline(Arc::new(tensor)), dtype, dims))
+}
+
 fn load_weight_or_constant<R: Read + Seek>(
     archive: &mut Pt2Archive<R>,
     weights_cfg: &PayloadConfig,
@@ -802,27 +920,6 @@ fn load_weight_or_constant<R: Read + Seek>(
             "{kind_label} '{fqn}' referenced by GraphSignature was not found in weights_config or constants_config"
         ),
         suggestion: "Verify that the `.pt2` archive contains complete weight and constant payload configs matching `models/<name>.json`.".to_string(),
-    })
-}
-
-fn load_constant_or_weight<R: Read + Seek>(
-    archive: &mut Pt2Archive<R>,
-    constants_cfg: &PayloadConfig,
-    weights_cfg: &PayloadConfig,
-    fqn: &str,
-    kind_label: &str,
-) -> Result<TensorData> {
-    if let Some(meta) = constants_cfg.config.get(fqn) {
-        return archive.load_payload_tensor("data/constants/", fqn, meta);
-    }
-    if let Some(meta) = weights_cfg.config.get(fqn) {
-        return archive.load_payload_tensor("data/weights/", fqn, meta);
-    }
-    Err(ImportError::InvalidArchive {
-        reason: format!(
-            "{kind_label} '{fqn}' referenced by GraphSignature was not found in constants_config or weights_config"
-        ),
-        suggestion: "Verify that the `.pt2` archive contains complete constant payload configs matching `models/<name>.json`.".to_string(),
     })
 }
 

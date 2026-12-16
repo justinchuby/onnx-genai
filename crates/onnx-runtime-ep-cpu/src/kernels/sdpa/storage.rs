@@ -575,9 +575,9 @@ fn execute_plan(
             }
             return Ok(());
         }
-        if !use_avx512 && (t.q_bshd || t.y_bshd) {
+        if !use_avx512 && t.q_seq > 1 && (t.q_bshd || t.y_bshd) {
             return Err(EpError::KernelFailed(
-                "StorageAttention: BSHD rank-3 direct layout requires AVX-512; transpose to BHSD before calling sdpa_storage".into(),
+                "StorageAttention: BSHD rank-3 direct layout with q_seq > 1 requires AVX-512; transpose to BHSD before calling sdpa_storage".into(),
             ));
         }
         let direct_partitions = if plan.partitions.count == 1 {
@@ -635,9 +635,9 @@ fn execute_plan(
         });
         return Ok(());
     }
-    if t.q_bshd || t.y_bshd {
+    if t.q_seq > 1 && (t.q_bshd || t.y_bshd) {
         return Err(EpError::KernelFailed(
-            "StorageAttention: BSHD rank-3 direct layout requires the AVX-512 GQA outer-product path; transpose to BHSD before calling sdpa_storage".into(),
+            "StorageAttention: BSHD rank-3 direct layout with q_seq > 1 requires the AVX-512 GQA outer-product path; transpose to BHSD before calling sdpa_storage".into(),
         ));
     }
     // SAFETY: the executor lends exclusive live Host workspace disjoint from

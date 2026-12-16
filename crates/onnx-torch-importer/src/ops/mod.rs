@@ -1,10 +1,13 @@
-//! Stage 4: ATen / Prims / SymOps / HOP / Sequence / Quantized / Vision / Recurrent / Residual
-//! -> ONNX IR (opset 29) lowering.
+//! Stage 4: ATen / Prims / SymOps / HOP / Sequence / Quantized / Vision / Recurrent / Residual /
+//! Complex / FFT / Special / Symbolic / Standard Linalg -> ONNX IR (opset 29) lowering.
 
+pub mod complex;
 pub mod core;
 pub mod embedding;
 pub mod factories;
+pub mod fft;
 pub mod hop;
+pub mod linalg_std;
 pub mod nn;
 pub mod normalization;
 pub mod prims;
@@ -12,6 +15,8 @@ pub mod quantized;
 pub mod recurrent;
 pub mod residual;
 pub mod sequences;
+pub mod special;
+pub mod symbolic;
 pub mod symops;
 pub mod vision;
 
@@ -870,53 +875,38 @@ fn node_has_complex_input(ctx: &LoweringCtx<'_, '_>) -> bool {
     false
 }
 
-fn supports_complex_target(target: &str) -> bool {
-    matches!(
-        target,
-        "aten.add.Tensor"
-            | "aten.add.Scalar"
-            | "aten.sub.Tensor"
-            | "aten.sub.Scalar"
-            | "aten.subtract.Tensor"
-            | "aten.subtract.Scalar"
-            | "aten.mul.default"
-            | "aten.mul.Tensor"
-            | "aten.mul.Scalar"
-            | "aten.multiply.Tensor"
-            | "aten.multiply.Scalar"
-            | "aten.neg.default"
-            | "aten.clone.default"
-            | "aten.alias.default"
-            | "aten.detach.default"
-            | "aten.detach_.default"
-            | "aten.contiguous.default"
-            | "aten.copy.default"
-            | "aten.view_as_real.default"
-            | "aten.view_as_real_copy.default"
-            | "aten.view_as_complex.default"
-            | "aten.view_as_complex_copy.default"
-            | "aten.cat.default"
-            | "aten.concat.default"
-            | "aten.concatenate.default"
-            | "aten.stack.default"
-            | "aten.complex.default"
-            | "aten.polar.default"
-            | "higher_order.cond"
-            | "higher_order.while_loop"
-            | "higher_order.scan"
-            | "higher_order.invoke_subgraph"
-    )
-}
-
 pub(crate) fn dispatch_node(ctx: &mut LoweringCtx<'_, '_>) -> DispatchOutcome {
     let target = ctx.canonical_target.clone();
-    if node_has_complex_input(ctx) && !supports_complex_target(&target) {
+    if let Some(out) = symbolic::try_lower(ctx, &target) {
+        return out;
+    }
+    if let Some(out) = hop::try_lower(ctx, &target) {
+        return out;
+    }
+    if let Some(out) = fft::try_lower(ctx, &target) {
+        return out;
+    }
+    if node_has_complex_input(ctx) {
+        if let Some(out) = complex::try_lower(ctx, &target, true) {
+            return out;
+        }
+        if !is_supported_target(&target) {
+            return DispatchOutcome::Unsupported;
+        }
         return DispatchOutcome::Error(ctx.err(format!(
             "complex tensor lowering for '{target}' is not supported; \
              convert complex operands explicitly via `torch.view_as_real` before this op"
         )));
     }
-    if let Some(out) = hop::try_lower(ctx, &target) {
+    if complex::is_always_complex_target(&target)
+        && let Some(out) = complex::try_lower(ctx, &target, false)
+    {
+        return out;
+    }
+    if let Some(out) = special::try_lower(ctx, &target) {
+        return out;
+    }
+    if let Some(out) = linalg_std::try_lower(ctx, &target) {
         return out;
     }
     if let Some(out) = symops::try_lower(ctx, &target) {
@@ -959,7 +949,12 @@ pub(crate) fn dispatch_node(ctx: &mut LoweringCtx<'_, '_>) -> DispatchOutcome {
 }
 
 fn is_supported_target(target: &str) -> bool {
-    hop::supports(target)
+    symbolic::supports(target)
+        || hop::supports(target)
+        || fft::supports(target)
+        || complex::is_always_complex_target(target)
+        || special::supports(target)
+        || linalg_std::supports(target)
         || symops::supports(target)
         || prims::supports(target)
         || factories::supports(target)
