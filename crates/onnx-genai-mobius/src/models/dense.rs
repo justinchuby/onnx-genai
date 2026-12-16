@@ -2888,6 +2888,17 @@ impl Module for DenseForward<'_> {
     type Inputs = DenseInputs;
     type Outputs = DenseOutputs;
     fn forward(&self, op: &mut OpBuilder<'_>, input: DenseInputs) -> Result<DenseOutputs> {
+        self.forward_with_logits_indices(op, input, None)
+    }
+}
+
+impl DenseForward<'_> {
+    fn forward_with_logits_indices(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: DenseInputs,
+        logits_indices: Option<&Value>,
+    ) -> Result<DenseOutputs> {
         let decoder = self.decoder;
         let embedding_dtype=op.type_info(&input.embeddings)?.ok_or_else(||invalid("embedding dtype","dense computation requires declared Float32 embeddings before graph construction"))?.dtype;
         if embedding_dtype != DataType::Float32 {
@@ -3011,7 +3022,16 @@ impl Module for DenseForward<'_> {
             op.with_scope("norm", |op| decoder.output_norm.forward(op, hidden))
         })?;
         let logits = op.with_scope("lm_head", |op| {
-            let logits = decoder.output.forward(op, hidden.clone())?;
+            let logits_hidden = if let Some(indices) = logits_indices {
+                op.onnx(
+                    "Gather",
+                    &[(&hidden).into(), indices.into()],
+                    &[("axis", Attribute::Int(1))],
+                )?
+            } else {
+                hidden.clone()
+            };
+            let logits = decoder.output.forward(op, logits_hidden)?;
             let logits = apply_gain(op, logits, decoder.logits_gain)?;
             match &decoder.final_softcap {
                 Some(cap) => cap.forward(op, logits),
@@ -3032,6 +3052,15 @@ pub struct CausalLMTask {
 }
 impl CausalLMTask {
     pub fn build(self, module: &DenseDecoder, limits: Limits) -> Result<BuiltModel> {
+        self.build_with_logits_indices(module, limits, None)
+    }
+
+    pub fn build_with_logits_indices(
+        self,
+        module: &DenseDecoder,
+        limits: Limits,
+        logits_indices_input: Option<&str>,
+    ) -> Result<BuiltModel> {
         let capacity =
             std::num::NonZeroUsize::new(self.options.effective_context(module.max_sequence_length))
                 .ok_or_else(|| invalid("task context", "effective capacity must be positive"))?;
@@ -3064,6 +3093,12 @@ impl CausalLMTask {
             },
             vec![batch, tokens],
         )?;
+        let logits_indices = if let Some(name) = logits_indices_input {
+            let rows = graph.symbol("logits_rows")?;
+            Some(graph.input(name, DataType::Int64, vec![rows])?)
+        } else {
+            None
+        };
         let (position_history, history_group) = if module.position_history {
             let (value, group) =
                 super::state_ports::position_history(&mut graph, batch, past, capacity.get())?;
@@ -3138,7 +3173,7 @@ impl CausalLMTask {
                 });
             }
         }
-        let result = lowered.forward(
+        let result = lowered.forward_with_logits_indices(
             &mut graph.ops(),
             DenseInputs {
                 embeddings: input,
@@ -3146,6 +3181,7 @@ impl CausalLMTask {
                 caches,
                 position_history,
             },
+            logits_indices.as_ref(),
         )?;
         graph.output("logits", &result.logits)?;
         graph.output("last_hidden_state", &result.hidden)?;
@@ -3154,6 +3190,7 @@ impl CausalLMTask {
             graph.output(&format!("present.{i}.value"), &cache.value)?;
         }
         let mut decoder = head_major_decoder_abi(self.options.sequence_source, &cache_bindings);
+        decoder.logits_indices_input = logits_indices_input.map(str::to_owned);
         if let [layer] = module.cache_layers.as_slice()
             && let AttentionModule::Causal(attention) = &module.blocks[*layer].attention
             && matches!(attention.mask, ResolvedCausalMask::PrefixWindow(_))

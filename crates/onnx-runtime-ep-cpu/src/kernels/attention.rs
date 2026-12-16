@@ -54,8 +54,8 @@ use onnx_runtime_ir::{DataType, Node};
 use super::check_arity;
 use super::sdpa::{
     AttnBias, NoBias, NoMask, QkCapture, QkCaptureStage, ScaleMode, SdpaConfig, SdpaTensors,
-    StoragePlan, StorageTensors, can_use_f16_gqa_outer_avx512, sdpa_f32, sdpa_f32_windowed,
-    sdpa_storage_uninit,
+    StoragePlan, StorageTensors, can_use_f16_direct_bshd_avx512, can_use_f16_gqa_outer_avx512,
+    sdpa_f32, sdpa_f32_windowed, sdpa_storage_uninit,
 };
 use crate::dtype::{to_dense_f32_widen, write_dense_f32_narrow};
 
@@ -1062,6 +1062,7 @@ impl AttentionKernel {
             &operands,
             AttentionKv::Storage { key, value, compute }
                 if can_use_f16_gqa_outer_avx512(q_seq, q_heads, key, value, *compute, want_qk)
+                    || can_use_f16_direct_bshd_avx512(key, value, *compute, want_qk)
         );
         if q_is_bshd && !storage_native_bshd {
             q_data = std::borrow::Cow::Owned(transpose_bshd_to_bhsd(

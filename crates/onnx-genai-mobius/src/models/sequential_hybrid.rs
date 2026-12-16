@@ -1537,6 +1537,17 @@ impl Module for SequentialHybrid {
     type Inputs = Inputs;
     type Outputs = Outputs;
     fn forward(&self, op: &mut OpBuilder<'_>, input: Inputs) -> Result<Outputs> {
+        self.forward_with_logits_indices(op, input, None)
+    }
+}
+
+impl SequentialHybrid {
+    fn forward_with_logits_indices(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: Inputs,
+        logits_indices: Option<&Value>,
+    ) -> Result<Outputs> {
         if input.carries.len() != self.layers.len() {
             return Err(bad(
                 "every layer requires exactly its declared KV or convolution/recurrent carry",
@@ -1886,7 +1897,18 @@ impl Module for SequentialHybrid {
             }
             op.with_scope("norm", |op| self.final_norm.forward(op, hidden))
         })?;
-        let mut logits = op.with_scope("lm_head", |op| self.output.forward(op, hidden.clone()))?;
+        let mut logits = op.with_scope("lm_head", |op| {
+            let logits_hidden = if let Some(indices) = logits_indices {
+                op.onnx(
+                    "Gather",
+                    &[(&hidden).into(), indices.into()],
+                    &[("axis", Attribute::Int(1))],
+                )?
+            } else {
+                hidden.clone()
+            };
+            self.output.forward(op, logits_hidden)
+        })?;
         if self.logits_gain != 1. {
             logits = op.onnx(
                 "Mul",
@@ -1906,6 +1928,15 @@ impl Module for SequentialHybrid {
 }
 impl SequentialHybrid {
     pub fn build(&self, task: TaskOptions, limits: Limits) -> Result<BuiltModel> {
+        self.build_with_logits_indices(task, limits, None)
+    }
+
+    pub fn build_with_logits_indices(
+        &self,
+        task: TaskOptions,
+        limits: Limits,
+        logits_indices_input: Option<&str>,
+    ) -> Result<BuiltModel> {
         let context = task.effective_context(self.context);
         let mut graph = GraphBuilder::new(limits);
         let s = graph.symbol("tokens")?;
@@ -1920,6 +1951,12 @@ impl SequentialHybrid {
             )?,
         };
         let positions = graph.input("position_ids", DataType::Int64, vec![1.into(), s])?;
+        let logits_indices = if let Some(name) = logits_indices_input {
+            let rows = graph.symbol("logits_rows")?;
+            Some(graph.input(name, DataType::Int64, vec![rows])?)
+        } else {
+            None
+        };
         let mut carries = Vec::new();
         let mut groups = Vec::new();
         for (i, layer) in self.layers.iter().enumerate() {
@@ -2061,13 +2098,14 @@ impl SequentialHybrid {
             })?,
             SequenceInputKind::InputsEmbeds => input,
         };
-        let result = self.forward(
+        let result = self.forward_with_logits_indices(
             &mut graph.ops(),
             Inputs {
                 embeddings,
                 positions,
                 carries,
             },
+            logits_indices.as_ref(),
         )?;
         graph.output("logits", &result.logits)?;
         graph.output("last_hidden_state", &result.hidden)?;
@@ -2134,6 +2172,7 @@ impl SequentialHybrid {
             inputs_embeds_input: (task.sequence_source == SequenceInputKind::InputsEmbeds)
                 .then(|| "inputs_embeds".into()),
             position_ids_input: Some("position_ids".into()),
+            logits_indices_input: logits_indices_input.map(str::to_owned),
             logits_output: Some("logits".into()),
             hidden_output: Some("last_hidden_state".into()),
             kv_layout: Some(KvCacheLayout::Named(KvNamedLayout::HeadMajorBnsh)),

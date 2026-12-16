@@ -62,6 +62,32 @@ impl StorageTensors<'_> {
     }
 }
 
+pub(crate) fn can_use_f16_direct_bshd_avx512(
+    k: &Cache<'_>,
+    v: &Cache<'_>,
+    compute_precision: KvComputePrecision,
+    capture: bool,
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        !capture
+            && k.is_f16()
+            && v.is_f16()
+            && matches!(
+                compute_precision,
+                KvComputePrecision::Storage | KvComputePrecision::Float32
+            )
+            && crate::dtype::f16c::available()
+            && std::arch::is_x86_feature_detected!("fma")
+            && std::arch::is_x86_feature_detected!("avx512f")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (k, v, compute_precision, capture);
+        false
+    }
+}
+
 /// Single authoritative predicate deciding whether `sdpa_storage` will route
 /// to the AVX-512 GQA-grouped outer-product F16 prefill kernel, which natively
 /// accepts rank-3 BSHD `Q` and writes rank-3 BSHD `Y` directly without
@@ -420,9 +446,9 @@ fn execute_plan(
             }
             return Ok(());
         }
-        if t.q_bshd || t.y_bshd {
+        if !use_avx512 && (t.q_bshd || t.y_bshd) {
             return Err(EpError::KernelFailed(
-                "StorageAttention: BSHD rank-3 direct layout requires the AVX-512 GQA outer-product path; transpose to BHSD before calling sdpa_storage".into(),
+                "StorageAttention: BSHD rank-3 direct layout requires AVX-512; transpose to BHSD before calling sdpa_storage".into(),
             ));
         }
         let direct_partitions = if plan.partitions.count == 1 {
@@ -446,7 +472,14 @@ fn execute_plan(
             // SAFETY: runtime detected avx2 + fma + f16c (and avx512f when `use_avx512`).
             unsafe {
                 if use_avx512 {
-                    run_range_f16_direct_avx512(t, cfg, bias, 0..direct_partitions.rows, y, bounds);
+                    run_range_f16_direct_avx512(
+                        t,
+                        cfg,
+                        bias,
+                        0..direct_partitions.rows,
+                        y.as_mut_ptr(),
+                        bounds,
+                    );
                 } else {
                     run_range_f16_direct(t, cfg, bias, 0..direct_partitions.rows, y, bounds);
                 }
@@ -457,15 +490,16 @@ fn execute_plan(
         dispatch_parallel_tasks(direct_partitions.count, |task| {
             let range = direct_partitions.range(task);
             let width = t.v.shape()[3];
-            // SAFETY: partitions cover strictly disjoint output rows.
+            // SAFETY: partitions cover strictly disjoint `(batch, head, query)` output rows
+            // in both BHSD and BSHD layouts.
             unsafe {
-                let output = std::slice::from_raw_parts_mut(
-                    (base as *mut f32).add(range.start * width),
-                    range.len() * width,
-                );
                 if use_avx512 {
-                    run_range_f16_direct_avx512(t, cfg, bias, range, output, bounds);
+                    run_range_f16_direct_avx512(t, cfg, bias, range, base as *mut f32, bounds);
                 } else {
+                    let output = std::slice::from_raw_parts_mut(
+                        (base as *mut f32).add(range.start * width),
+                        range.len() * width,
+                    );
                     run_range_f16_direct(t, cfg, bias, range, output, bounds);
                 }
             }
@@ -2836,13 +2870,72 @@ unsafe fn pv_2x128_f32_avx512(
 }
 
 #[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn pv_4x64_f32_avx512(
+    o_tile: &mut [f32],
+    p0: &[f32],
+    p1: &[f32],
+    p2: &[f32],
+    p3: &[f32],
+    v_tile: &[f32],
+    tk: usize,
+) {
+    use std::arch::x86_64::*;
+    debug_assert!(o_tile.len() >= 4 * 64);
+    unsafe {
+        let mut r = [[_mm512_setzero_ps(); 4]; 4];
+        for (qi, row) in r.iter_mut().enumerate() {
+            let op = o_tile.as_ptr().add(qi * 64);
+            *row = [
+                _mm512_loadu_ps(op),
+                _mm512_loadu_ps(op.add(16)),
+                _mm512_loadu_ps(op.add(32)),
+                _mm512_loadu_ps(op.add(48)),
+            ];
+        }
+        let v_ptr = v_tile.as_ptr();
+        for ki in 0..tk {
+            let w0 = *p0.get_unchecked(ki);
+            let w1 = *p1.get_unchecked(ki);
+            let w2 = *p2.get_unchecked(ki);
+            let w3 = *p3.get_unchecked(ki);
+            if w0 == 0.0 && w1 == 0.0 && w2 == 0.0 && w3 == 0.0 {
+                continue;
+            }
+            let vp = v_ptr.add(ki * 64);
+            let v0 = _mm512_loadu_ps(vp);
+            let v1 = _mm512_loadu_ps(vp.add(16));
+            let v2 = _mm512_loadu_ps(vp.add(32));
+            let v3 = _mm512_loadu_ps(vp.add(48));
+            for (row, w) in r.iter_mut().zip([w0, w1, w2, w3]) {
+                if w != 0.0 {
+                    let vw = _mm512_set1_ps(w);
+                    row[0] = _mm512_fmadd_ps(vw, v0, row[0]);
+                    row[1] = _mm512_fmadd_ps(vw, v1, row[1]);
+                    row[2] = _mm512_fmadd_ps(vw, v2, row[2]);
+                    row[3] = _mm512_fmadd_ps(vw, v3, row[3]);
+                }
+            }
+        }
+        for (qi, row) in r.iter().enumerate() {
+            let op = o_tile.as_mut_ptr().add(qi * 64);
+            _mm512_storeu_ps(op, row[0]);
+            _mm512_storeu_ps(op.add(16), row[1]);
+            _mm512_storeu_ps(op.add(32), row[2]);
+            _mm512_storeu_ps(op.add(48), row[3]);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx2,fma,f16c")]
 unsafe fn run_range_f16_direct_avx512(
     t: &StorageTensors<'_>,
     cfg: &SdpaConfig,
     bias: &dyn AttnBias,
     range: std::ops::Range<usize>,
-    output: &mut [f32],
+    out_base: *mut f32,
     bounds: &[(usize, usize)],
 ) {
     use std::arch::x86_64::*;
@@ -2857,7 +2950,11 @@ unsafe fn run_range_f16_direct_avx512(
     let has_bias = !bias.is_identity();
     let has_softcap = cfg.softcap.is_some();
     let simple_score = !has_bias && !has_softcap && !cfg.causal && post_scale == 1.0;
-    output.fill(0.0);
+    let out_row_mut = |batch: usize, head: usize, query: usize| -> &mut [f32] {
+        let off = t.y_row_offset(batch, head, query, v_head_size);
+        // SAFETY: `range` owns strictly disjoint `(batch, head, query)` rows in `out_base`.
+        unsafe { std::slice::from_raw_parts_mut(out_base.add(off), v_head_size) }
+    };
 
     // L1-tiled Flash-Attention-2 fast path for prefill (`seg_len >= 16`):
     // widens each 64-key F16 K/V tile once across 16 queries (16× fewer F16
@@ -2963,13 +3060,16 @@ unsafe fn run_range_f16_direct_avx512(
                         b_lo = b_lo.min(lo);
                         b_hi = b_hi.max(hi);
                     }
-                    let q_off = ((batch * t.num_heads + head) * t.q_seq + query) * head_size;
+                    let q_off = t.q_row_offset(batch, head, query, head_size);
                     let dst = &mut flash_q[qi * head_size..(qi + 1) * head_size];
                     for col in 0..head_size {
                         dst[col] = t.q[q_off + col] * operand_scale;
                     }
                 }
                 if b_lo >= b_hi {
+                    for qi in 0..BQ {
+                        out_row_mut(batch, r_heads[qi], r_queries[qi]).fill(0.0);
+                    }
                     r += BQ;
                     continue;
                 }
@@ -3161,6 +3261,20 @@ unsafe fn run_range_f16_direct_avx512(
                                     );
                                 }
                             }
+                        } else if v_head_size == 64 {
+                            for qb in (0..BQ).step_by(4) {
+                                unsafe {
+                                    pv_4x64_f32_avx512(
+                                        &mut flash_o[qb * 64..(qb + 4) * 64],
+                                        &s_tile[qb][..tk],
+                                        &s_tile[qb + 1][..tk],
+                                        &s_tile[qb + 2][..tk],
+                                        &s_tile[qb + 3][..tk],
+                                        flash_v,
+                                        tk,
+                                    );
+                                }
+                            }
                         } else {
                             for qi in 0..BQ {
                                 let o_row = &mut flash_o[qi * v_head_size..(qi + 1) * v_head_size];
@@ -3198,8 +3312,7 @@ unsafe fn run_range_f16_direct_avx512(
 
                 // Finalize `O / l` into `output`.
                 for qi in 0..BQ {
-                    let out_off = (r + qi - range.start) * v_head_size;
-                    let dst = &mut output[out_off..out_off + v_head_size];
+                    let dst = out_row_mut(batch, r_heads[qi], r_queries[qi]);
                     if m_vec[qi].is_nan() {
                         dst.fill(f32::NAN);
                     } else if l_vec[qi] > 0.0 && l_vec[qi].is_finite() {
@@ -3215,6 +3328,8 @@ unsafe fn run_range_f16_direct_avx512(
                             }
                             d += 16;
                         }
+                    } else {
+                        dst.fill(0.0);
                     }
                 }
                 r += BQ;
@@ -3242,7 +3357,7 @@ unsafe fn run_range_f16_direct_avx512(
                     b_lo = b_lo.min(lo);
                     b_hi = b_hi.max(hi);
                 }
-                let q_off = ((batch * t.num_heads + head) * t.q_seq + query) * head_size;
+                let q_off = t.q_row_offset(batch, head, query, head_size);
                 let dst = &mut q_scaled[i * head_size..(i + 1) * head_size];
                 for col in 0..head_size {
                     dst[col] = t.q[q_off + col] * operand_scale;
@@ -3250,6 +3365,9 @@ unsafe fn run_range_f16_direct_avx512(
             }
             let b_span = b_hi.saturating_sub(b_lo);
             if b_span == 0 {
+                for i in 0..4 {
+                    out_row_mut(batch, r_heads[i], r_queries[i]).fill(0.0);
+                }
                 r += 4;
                 continue;
             }
@@ -3309,10 +3427,32 @@ unsafe fn run_range_f16_direct_avx512(
                     score_rows[i][..b_span].fill(0.0);
                 }
             }
-            let out_off = (r - range.start) * v_head_size;
-            let (o0, rest) = output[out_off..out_off + 4 * v_head_size].split_at_mut(v_head_size);
-            let (o1, rest) = rest.split_at_mut(v_head_size);
-            let (o2, o3) = rest.split_at_mut(v_head_size);
+            // SAFETY: the 4 `(batch, r_heads[i], r_queries[i])` rows are strictly distinct
+            // consecutive entries in `range`, so their output slices do not alias.
+            let (o0, o1, o2, o3) = unsafe {
+                (
+                    std::slice::from_raw_parts_mut(
+                        out_base.add(t.y_row_offset(batch, r_heads[0], r_queries[0], v_head_size)),
+                        v_head_size,
+                    ),
+                    std::slice::from_raw_parts_mut(
+                        out_base.add(t.y_row_offset(batch, r_heads[1], r_queries[1], v_head_size)),
+                        v_head_size,
+                    ),
+                    std::slice::from_raw_parts_mut(
+                        out_base.add(t.y_row_offset(batch, r_heads[2], r_queries[2], v_head_size)),
+                        v_head_size,
+                    ),
+                    std::slice::from_raw_parts_mut(
+                        out_base.add(t.y_row_offset(batch, r_heads[3], r_queries[3], v_head_size)),
+                        v_head_size,
+                    ),
+                )
+            };
+            o0.fill(0.0);
+            o1.fill(0.0);
+            o2.fill(0.0);
+            o3.fill(0.0);
             for key in b_lo..b_hi {
                 let idx = key - b_lo;
                 let p = [s0[idx], s1[idx], s2[idx], s3[idx]];
@@ -3348,10 +3488,12 @@ unsafe fn run_range_f16_direct_avx512(
                 bounds[batch * t.q_seq + query]
             };
             let span = hi.saturating_sub(lo);
+            let out_row = out_row_mut(batch, head, query);
+            out_row.fill(0.0);
             if span == 0 {
                 continue;
             }
-            let q_off = ((batch * t.num_heads + head) * t.q_seq + query) * head_size;
+            let q_off = t.q_row_offset(batch, head, query, head_size);
             for col in 0..head_size {
                 q_scaled[col] = t.q[q_off + col] * operand_scale;
             }
@@ -3382,8 +3524,6 @@ unsafe fn run_range_f16_direct_avx512(
                 }
             }
             softmax_in_place(&mut scores[..span], SoftmaxExp::F32);
-            let out_off = (r - range.start) * v_head_size;
-            let out_row = &mut output[out_off..out_off + v_head_size];
             for key in lo..hi {
                 let prob = scores[key - lo];
                 if prob != 0.0 {

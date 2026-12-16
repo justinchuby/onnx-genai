@@ -413,6 +413,7 @@ mod avx2 {
         Q5K,
         Q8_0,
         Q4_0,
+        Q5_0,
         Generic,
     }
 
@@ -425,6 +426,7 @@ mod avx2 {
                 BlockFormat::Q5K | BlockFormat::Onnx(Format::Q5K) => Self::Q5K,
                 BlockFormat::Q8_0 | BlockFormat::Onnx(Format::Q8_0) => Self::Q8_0,
                 BlockFormat::Onnx(Format::Q4_0) => Self::Q4_0,
+                BlockFormat::Onnx(Format::Q5_0) => Self::Q5_0,
                 _ => Self::Generic,
             }
         }
@@ -656,6 +658,48 @@ mod avx2 {
             let eight = _mm_set1_epi8(8);
             let lo = _mm_sub_epi8(_mm_and_si128(raw, mask_0f), eight);
             let hi = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16::<4>(raw), mask_0f), eight);
+            let q0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo));
+            let q1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(lo)));
+            let q2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi));
+            let q3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(hi)));
+            [
+                _mm256_mul_ps(vd, q0),
+                _mm256_mul_ps(vd, q1),
+                _mm256_mul_ps(vd, q2),
+                _mm256_mul_ps(vd, q3),
+            ]
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn unpack_q5_0_32(block: &[u8]) -> [__m256; 4] {
+        debug_assert_eq!(block.len(), 22);
+        unsafe {
+            let d = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
+            let vd = _mm256_set1_ps(d);
+            let raw = _mm_loadu_si128(block.as_ptr().add(6).cast());
+            let nibbles = _mm256_and_si256(
+                _mm256_set_m128i(_mm_srli_epi16::<4>(raw), raw),
+                _mm256_set1_epi8(0x0f),
+            );
+            let qh = i32::from_le_bytes([block[2], block[3], block[4], block[5]]);
+            let qh_vec = _mm256_set1_epi32(qh);
+            let byte_sel = _mm256_setr_epi8(
+                0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3,
+                3, 3, 3, 3,
+            );
+            let bit_mask = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
+            let hi_bits = _mm256_and_si256(
+                _mm256_cmpeq_epi8(
+                    _mm256_and_si256(_mm256_shuffle_epi8(qh_vec, byte_sel), bit_mask),
+                    bit_mask,
+                ),
+                _mm256_set1_epi8(0x10),
+            );
+            let signed = _mm256_sub_epi8(_mm256_or_si256(nibbles, hi_bits), _mm256_set1_epi8(16));
+            let lo = _mm256_castsi256_si128(signed);
+            let hi = _mm256_extracti128_si256::<1>(signed);
             let q0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo));
             let q1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(lo)));
             let q2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi));
@@ -1393,6 +1437,37 @@ mod avx2 {
     }
 
     #[target_feature(enable = "avx2,fma")]
+    unsafe fn dot_1m_2n_q5_0(
+        a: *const f32,
+        w0: &[u8],
+        w1: &[u8],
+        full_blocks: usize,
+    ) -> ([__m256; 4], [__m256; 4]) {
+        unsafe {
+            let mut acc0 = [_mm256_setzero_ps(); 4];
+            let mut acc1 = [_mm256_setzero_ps(); 4];
+            for blk in 0..full_blocks {
+                let va = load_4xf32(a.add(blk * 32));
+                fmadd_4x(va, unpack_q5_0_32(&w0[blk * 22..(blk + 1) * 22]), &mut acc0);
+                fmadd_4x(va, unpack_q5_0_32(&w1[blk * 22..(blk + 1) * 22]), &mut acc1);
+            }
+            (acc0, acc1)
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn dot_1m_1n_q5_0(a: *const f32, w0: &[u8], full_blocks: usize) -> [__m256; 4] {
+        unsafe {
+            let mut acc0 = [_mm256_setzero_ps(); 4];
+            for blk in 0..full_blocks {
+                let va = load_4xf32(a.add(blk * 32));
+                fmadd_4x(va, unpack_q5_0_32(&w0[blk * 22..(blk + 1) * 22]), &mut acc0);
+            }
+            acc0
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
     unsafe fn dot_1m_2n_generic(
         a: *const f32,
         w0: &[u8],
@@ -1497,6 +1572,7 @@ mod avx2 {
                     FastFormat::Q5K => dot_1m_2n_q5_k(a_ptr, w0, w1, full_blocks),
                     FastFormat::Q8_0 => dot_1m_2n_q8_0(a_ptr, w0, w1, full_blocks),
                     FastFormat::Q4_0 => dot_1m_2n_q4_0(a_ptr, w0, w1, full_blocks),
+                    FastFormat::Q5_0 => dot_1m_2n_q5_0(a_ptr, w0, w1, full_blocks),
                     FastFormat::Generic => dot_1m_2n_generic(
                         a_ptr,
                         w0,
@@ -1544,6 +1620,7 @@ mod avx2 {
                     FastFormat::Q5K => dot_1m_1n_q5_k(a_ptr, w0, full_blocks),
                     FastFormat::Q8_0 => dot_1m_1n_q8_0(a_ptr, w0, full_blocks),
                     FastFormat::Q4_0 => dot_1m_1n_q4_0(a_ptr, w0, full_blocks),
+                    FastFormat::Q5_0 => dot_1m_1n_q5_0(a_ptr, w0, full_blocks),
                     FastFormat::Generic => {
                         dot_1m_1n_generic(a_ptr, w0, full_blocks, qk, block_bytes, rows_meta.decode)
                     }
@@ -1764,6 +1841,14 @@ mod avx2 {
                             fmadd_4x(load_4xf32(a1.add(off)), vw, &mut acc_r1);
                         }
                     }
+                    FastFormat::Q5_0 => {
+                        for blk in 0..full_blocks {
+                            let vw = unpack_q5_0_32(&w[blk * 22..(blk + 1) * 22]);
+                            let off = blk * 32;
+                            fmadd_4x(load_4xf32(a0.add(off)), vw, &mut acc_r0);
+                            fmadd_4x(load_4xf32(a1.add(off)), vw, &mut acc_r1);
+                        }
+                    }
                     FastFormat::Generic => {
                         for blk in 0..full_blocks {
                             (rows_meta.decode)(
@@ -1857,6 +1942,15 @@ mod avx2 {
                             store_4xf32(
                                 dst_ptr.add(b * 32),
                                 unpack_q4_0_32(&w_row[blk * 18..(blk + 1) * 18]),
+                            );
+                        }
+                    }
+                    FastFormat::Q5_0 => {
+                        for b in 0..num_blks {
+                            let blk = first_blk + b;
+                            store_4xf32(
+                                dst_ptr.add(b * 32),
+                                unpack_q5_0_32(&w_row[blk * 22..(blk + 1) * 22]),
                             );
                         }
                     }

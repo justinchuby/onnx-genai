@@ -10,6 +10,12 @@ use std::arch::x86_64::*;
 
 pub(super) const FEATURES8: usize = 8;
 pub(super) const FEATURES4: usize = 4;
+pub(super) const ROWS8: usize = 8;
+
+#[inline]
+pub(super) fn has_rows8_features8() -> bool {
+    has_avx512_vnni_f16c()
+}
 
 #[inline]
 fn has_avx512_vnni_f16c() -> bool {
@@ -83,6 +89,64 @@ unsafe fn q4_0_dot_vnni(weight: &[u8], a: __m256i) -> __m256i {
     let products = _mm256_dpbusd_epi32(zero, q, a);
     let sums = _mm256_dpbusd_epi32(zero, _mm256_set1_epi8(1), a);
     _mm256_sub_epi32(products, _mm256_slli_epi32::<3>(sums))
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn q5_0_unpack_avx2(weight: &[u8]) -> __m256i {
+    let packed = unsafe { _mm_loadu_si128(weight.as_ptr().add(6).cast()) };
+    let nibbles = _mm256_and_si256(
+        _mm256_set_m128i(_mm_srli_epi16::<4>(packed), packed),
+        _mm256_set1_epi8(0x0f),
+    );
+    let qh = i32::from_le_bytes([weight[2], weight[3], weight[4], weight[5]]);
+    let qh_vec = _mm256_set1_epi32(qh);
+    let byte_sel = _mm256_setr_epi8(
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3,
+        3, 3,
+    );
+    let bit_mask = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
+    let hi_bits = _mm256_and_si256(
+        _mm256_cmpeq_epi8(
+            _mm256_and_si256(_mm256_shuffle_epi8(qh_vec, byte_sel), bit_mask),
+            bit_mask,
+        ),
+        _mm256_set1_epi8(0x10),
+    );
+    _mm256_or_si256(nibbles, hi_bits)
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn q5_0_dot_avx2(weight: &[u8], a: __m256i) -> __m256i {
+    let q = unsafe { q5_0_unpack_avx2(weight) };
+    let ones = _mm256_set1_epi16(1);
+    let products = _mm256_madd_epi16(_mm256_maddubs_epi16(q, a), ones);
+    let sums = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set1_epi8(1), a), ones);
+    _mm256_sub_epi32(products, _mm256_slli_epi32::<4>(sums))
+}
+
+#[inline]
+#[target_feature(enable = "avx2,avx512bw,avx512vl,avx512vnni")]
+unsafe fn q5_0_unpack_vnni(weight: &[u8]) -> __m256i {
+    let packed = unsafe { _mm_loadu_si128(weight.as_ptr().add(6).cast()) };
+    let nibbles = _mm256_and_si256(
+        _mm256_set_m128i(_mm_srli_epi16::<4>(packed), packed),
+        _mm256_set1_epi8(0x0f),
+    );
+    let qh = u32::from_le_bytes([weight[2], weight[3], weight[4], weight[5]]);
+    let hi_bits = _mm256_maskz_set1_epi8(qh, 0x10);
+    _mm256_or_si256(nibbles, hi_bits)
+}
+
+#[inline]
+#[target_feature(enable = "avx2,avx512bw,avx512vl,avx512vnni")]
+unsafe fn q5_0_dot_vnni(weight: &[u8], a: __m256i) -> __m256i {
+    let q = unsafe { q5_0_unpack_vnni(weight) };
+    let zero = _mm256_setzero_si256();
+    let products = _mm256_dpbusd_epi32(zero, q, a);
+    let sums = _mm256_dpbusd_epi32(zero, _mm256_set1_epi8(1), a);
+    _mm256_sub_epi32(products, _mm256_slli_epi32::<4>(sums))
 }
 
 #[inline(always)]
@@ -177,7 +241,7 @@ fn nonfinite_weight_error(
 // 8 weight rows x 1 activation row (M=1 decode hot path)
 // ============================================================================
 
-#[target_feature(enable = "avx2,avx512vl,avx512vnni,f16c")]
+#[target_feature(enable = "avx2,avx512bw,avx512vl,avx512vnni,f16c")]
 unsafe fn features8_dot_vnni(
     format: DotFormat,
     first_feature: usize,
@@ -202,6 +266,7 @@ unsafe fn features8_dot_vnni(
                 signed_dot_vnni(w, a)
             }),
             DotFormat::Q4_0 => std::array::from_fn(|i| unsafe { q4_0_dot_vnni(w_blocks[i], a) }),
+            DotFormat::Q5_0 => std::array::from_fn(|i| unsafe { q5_0_dot_vnni(w_blocks[i], a) }),
         };
         let dots = unsafe { hsum8(partials) };
         let scales = _mm256_mul_ps(w_scales, act_scale);
@@ -237,6 +302,7 @@ unsafe fn features8_dot_avx2_f16c(
                 signed_dot_avx2(w, a)
             }),
             DotFormat::Q4_0 => std::array::from_fn(|i| unsafe { q4_0_dot_avx2(w_blocks[i], a) }),
+            DotFormat::Q5_0 => std::array::from_fn(|i| unsafe { q5_0_dot_avx2(w_blocks[i], a) }),
         };
         let dots = unsafe { hsum8(partials) };
         let scales = _mm256_mul_ps(w_scales, act_scale);
@@ -274,6 +340,7 @@ unsafe fn features8_dot_avx2(
                 signed_dot_avx2(w, a)
             }),
             DotFormat::Q4_0 => std::array::from_fn(|i| unsafe { q4_0_dot_avx2(w_blocks[i], a) }),
+            DotFormat::Q5_0 => std::array::from_fn(|i| unsafe { q5_0_dot_avx2(w_blocks[i], a) }),
         };
         let dots = unsafe { hsum8(partials) };
         let scales = _mm256_mul_ps(w_scales, act_scale);
@@ -306,7 +373,7 @@ pub(super) fn features8_dot(
 // 4 weight rows x 1 activation row
 // ============================================================================
 
-#[target_feature(enable = "avx2,avx512vl,avx512vnni,f16c")]
+#[target_feature(enable = "avx2,avx512bw,avx512vl,avx512vnni,f16c")]
 unsafe fn features4_dot_vnni(
     format: DotFormat,
     first_feature: usize,
@@ -331,6 +398,7 @@ unsafe fn features4_dot_vnni(
                 signed_dot_vnni(w, a)
             }),
             DotFormat::Q4_0 => std::array::from_fn(|i| unsafe { q4_0_dot_vnni(w_blocks[i], a) }),
+            DotFormat::Q5_0 => std::array::from_fn(|i| unsafe { q5_0_dot_vnni(w_blocks[i], a) }),
         };
         let dots = unsafe { hsum4(p0, p1, p2, p3) };
         let scales = _mm_mul_ps(w_scales, act_scale);
@@ -366,6 +434,7 @@ unsafe fn features4_dot_avx2_f16c(
                 signed_dot_avx2(w, a)
             }),
             DotFormat::Q4_0 => std::array::from_fn(|i| unsafe { q4_0_dot_avx2(w_blocks[i], a) }),
+            DotFormat::Q5_0 => std::array::from_fn(|i| unsafe { q5_0_dot_avx2(w_blocks[i], a) }),
         };
         let dots = unsafe { hsum4(p0, p1, p2, p3) };
         let scales = _mm_mul_ps(w_scales, act_scale);
@@ -403,6 +472,7 @@ unsafe fn features4_dot_avx2(
                 signed_dot_avx2(w, a)
             }),
             DotFormat::Q4_0 => std::array::from_fn(|i| unsafe { q4_0_dot_avx2(w_blocks[i], a) }),
+            DotFormat::Q5_0 => std::array::from_fn(|i| unsafe { q5_0_dot_avx2(w_blocks[i], a) }),
         };
         let dots = unsafe { hsum4(p0, p1, p2, p3) };
         let scales = _mm_mul_ps(w_scales, act_scale);
@@ -429,10 +499,114 @@ pub(super) fn features4_dot(
 }
 
 // ============================================================================
+// 8 activation rows x 8 weight rows (AVX-512 VNNI prefill GEMM: 64 outputs/tile)
+// ============================================================================
+
+#[target_feature(enable = "avx2,avx512bw,avx512vl,avx512vnni,f16c")]
+unsafe fn rows8_features8_dot_vnni(
+    format: DotFormat,
+    first_feature: usize,
+    weights: [&[u8]; FEATURES8],
+    activations: [&[u8]; ROWS8],
+) -> Result<[[f32; FEATURES8]; ROWS8]> {
+    let w_bytes = format.bytes();
+    let blocks = activations[0].len() / ACTIVATION_BYTES;
+    let mut sums = [_mm256_setzero_ps(); ROWS8];
+    let ones_b = _mm256_set1_epi8(1);
+    let zero = _mm256_setzero_si256();
+    let m4 = _mm256_set1_epi8(0x0f);
+    for block in 0..blocks {
+        let w_off = block * w_bytes;
+        let a_off = block * ACTIVATION_BYTES;
+        let w_blocks: [&[u8]; FEATURES8] =
+            std::array::from_fn(|i| &weights[i][w_off..w_off + w_bytes]);
+        let s_bits: [u16; FEATURES8] = std::array::from_fn(|i| read_u16_le(w_blocks[i]));
+        if s_bits.iter().any(|&b| is_f16_nonfinite(b)) {
+            nonfinite_weight_error(format, first_feature, &weights, activations[0])?;
+        }
+        let w_scales = unsafe { f16x8_to_f32(s_bits) };
+        let a_blocks: [&[u8]; ROWS8] =
+            std::array::from_fn(|r| &activations[r][a_off..a_off + ACTIVATION_BYTES]);
+        let a_sbits: [u16; ROWS8] = std::array::from_fn(|r| read_u16_le(a_blocks[r]));
+        let a_scales_vec = unsafe { f16x8_to_f32(a_sbits) };
+        let mut a_scales = [0.0f32; ROWS8];
+        unsafe { _mm256_storeu_ps(a_scales.as_mut_ptr(), a_scales_vec) };
+        match format {
+            DotFormat::Q8_0 => {
+                let w_vecs: [__m256i; FEATURES8] = std::array::from_fn(|i| unsafe {
+                    _mm256_loadu_si256(w_blocks[i].as_ptr().add(2).cast())
+                });
+                let w_mags: [__m256i; FEATURES8] =
+                    std::array::from_fn(|i| _mm256_sign_epi8(w_vecs[i], w_vecs[i]));
+                for r in 0..ROWS8 {
+                    let av = unsafe { _mm256_loadu_si256(a_blocks[r].as_ptr().add(2).cast()) };
+                    let partials: [__m256i; FEATURES8] = std::array::from_fn(|i| {
+                        _mm256_dpbusd_epi32(zero, w_mags[i], _mm256_sign_epi8(av, w_vecs[i]))
+                    });
+                    let dots = unsafe { hsum8(partials) };
+                    let scales = _mm256_mul_ps(w_scales, _mm256_set1_ps(a_scales[r]));
+                    sums[r] =
+                        _mm256_add_ps(sums[r], _mm256_mul_ps(_mm256_cvtepi32_ps(dots), scales));
+                }
+            }
+            DotFormat::Q4_0 => {
+                let q_vecs: [__m256i; FEATURES8] = std::array::from_fn(|i| unsafe {
+                    let packed = _mm_loadu_si128(w_blocks[i].as_ptr().add(2).cast());
+                    let nibbles = _mm256_set_m128i(_mm_srli_epi16::<4>(packed), packed);
+                    _mm256_and_si256(nibbles, m4)
+                });
+                for r in 0..ROWS8 {
+                    let av = unsafe { _mm256_loadu_si256(a_blocks[r].as_ptr().add(2).cast()) };
+                    let a_sum8 = _mm256_slli_epi32::<3>(_mm256_dpbusd_epi32(zero, ones_b, av));
+                    let partials: [__m256i; FEATURES8] = std::array::from_fn(|i| {
+                        _mm256_sub_epi32(_mm256_dpbusd_epi32(zero, q_vecs[i], av), a_sum8)
+                    });
+                    let dots = unsafe { hsum8(partials) };
+                    let scales = _mm256_mul_ps(w_scales, _mm256_set1_ps(a_scales[r]));
+                    sums[r] =
+                        _mm256_add_ps(sums[r], _mm256_mul_ps(_mm256_cvtepi32_ps(dots), scales));
+                }
+            }
+            DotFormat::Q5_0 => {
+                let q_vecs: [__m256i; FEATURES8] =
+                    std::array::from_fn(|i| unsafe { q5_0_unpack_vnni(w_blocks[i]) });
+                for r in 0..ROWS8 {
+                    let av = unsafe { _mm256_loadu_si256(a_blocks[r].as_ptr().add(2).cast()) };
+                    let a_sum16 = _mm256_slli_epi32::<4>(_mm256_dpbusd_epi32(zero, ones_b, av));
+                    let partials: [__m256i; FEATURES8] = std::array::from_fn(|i| {
+                        _mm256_sub_epi32(_mm256_dpbusd_epi32(zero, q_vecs[i], av), a_sum16)
+                    });
+                    let dots = unsafe { hsum8(partials) };
+                    let scales = _mm256_mul_ps(w_scales, _mm256_set1_ps(a_scales[r]));
+                    sums[r] =
+                        _mm256_add_ps(sums[r], _mm256_mul_ps(_mm256_cvtepi32_ps(dots), scales));
+                }
+            }
+        }
+    }
+    let mut out = [[0.0f32; FEATURES8]; ROWS8];
+    for r in 0..ROWS8 {
+        unsafe { _mm256_storeu_ps(out[r].as_mut_ptr(), sums[r]) };
+    }
+    Ok(out)
+}
+
+pub(super) fn rows8_features8_dot(
+    format: DotFormat,
+    first_feature: usize,
+    weights: [&[u8]; FEATURES8],
+    activations: [&[u8]; ROWS8],
+) -> Result<[[f32; FEATURES8]; ROWS8]> {
+    debug_assert!(has_avx512_vnni_f16c());
+    // SAFETY: caller verified `has_rows8_features8()`.
+    unsafe { rows8_features8_dot_vnni(format, first_feature, weights, activations) }
+}
+
+// ============================================================================
 // 4 activation rows x 4 weight rows (prefill GEMM hot path: 16 outputs/tile)
 // ============================================================================
 
-#[target_feature(enable = "avx2,avx512vl,avx512vnni,f16c")]
+#[target_feature(enable = "avx2,avx512bw,avx512vl,avx512vnni,f16c")]
 unsafe fn rows4_features4_dot_vnni(
     format: DotFormat,
     first_feature: usize,
@@ -495,6 +669,21 @@ unsafe fn rows4_features4_dot_vnni(
                     let p1 = _mm256_sub_epi32(_mm256_dpbusd_epi32(zero, q_vecs[1], av), a_sum8);
                     let p2 = _mm256_sub_epi32(_mm256_dpbusd_epi32(zero, q_vecs[2], av), a_sum8);
                     let p3 = _mm256_sub_epi32(_mm256_dpbusd_epi32(zero, q_vecs[3], av), a_sum8);
+                    let dots = unsafe { hsum4(p0, p1, p2, p3) };
+                    let scales = _mm_mul_ps(w_scales, _mm_set1_ps(a_scales[r]));
+                    sums[r] = _mm_add_ps(sums[r], _mm_mul_ps(_mm_cvtepi32_ps(dots), scales));
+                }
+            }
+            DotFormat::Q5_0 => {
+                let q_vecs: [__m256i; FEATURES4] =
+                    std::array::from_fn(|i| unsafe { q5_0_unpack_vnni(w_blocks[i]) });
+                for r in 0..super::TILE_ROWS {
+                    let av = a_vecs[r];
+                    let a_sum16 = _mm256_slli_epi32::<4>(_mm256_dpbusd_epi32(zero, ones_b, av));
+                    let p0 = _mm256_sub_epi32(_mm256_dpbusd_epi32(zero, q_vecs[0], av), a_sum16);
+                    let p1 = _mm256_sub_epi32(_mm256_dpbusd_epi32(zero, q_vecs[1], av), a_sum16);
+                    let p2 = _mm256_sub_epi32(_mm256_dpbusd_epi32(zero, q_vecs[2], av), a_sum16);
+                    let p3 = _mm256_sub_epi32(_mm256_dpbusd_epi32(zero, q_vecs[3], av), a_sum16);
                     let dots = unsafe { hsum4(p0, p1, p2, p3) };
                     let scales = _mm_mul_ps(w_scales, _mm_set1_ps(a_scales[r]));
                     sums[r] = _mm_add_ps(sums[r], _mm_mul_ps(_mm_cvtepi32_ps(dots), scales));
@@ -604,6 +793,36 @@ unsafe fn rows4_features4_dot_avx2_f16c(
                     sums[r] = _mm_add_ps(sums[r], _mm_mul_ps(_mm_cvtepi32_ps(dots), scales));
                 }
             }
+            DotFormat::Q5_0 => {
+                let q_vecs: [__m256i; FEATURES4] =
+                    std::array::from_fn(|i| unsafe { q5_0_unpack_avx2(w_blocks[i]) });
+                for r in 0..super::TILE_ROWS {
+                    let av = a_vecs[r];
+                    let a_sum16 = _mm256_slli_epi32::<4>(_mm256_madd_epi16(
+                        _mm256_maddubs_epi16(ones_b, av),
+                        ones16,
+                    ));
+                    let p0 = _mm256_sub_epi32(
+                        _mm256_madd_epi16(_mm256_maddubs_epi16(q_vecs[0], av), ones16),
+                        a_sum16,
+                    );
+                    let p1 = _mm256_sub_epi32(
+                        _mm256_madd_epi16(_mm256_maddubs_epi16(q_vecs[1], av), ones16),
+                        a_sum16,
+                    );
+                    let p2 = _mm256_sub_epi32(
+                        _mm256_madd_epi16(_mm256_maddubs_epi16(q_vecs[2], av), ones16),
+                        a_sum16,
+                    );
+                    let p3 = _mm256_sub_epi32(
+                        _mm256_madd_epi16(_mm256_maddubs_epi16(q_vecs[3], av), ones16),
+                        a_sum16,
+                    );
+                    let dots = unsafe { hsum4(p0, p1, p2, p3) };
+                    let scales = _mm_mul_ps(w_scales, _mm_set1_ps(a_scales[r]));
+                    sums[r] = _mm_add_ps(sums[r], _mm_mul_ps(_mm_cvtepi32_ps(dots), scales));
+                }
+            }
         }
     }
     let mut out = [[0.0f32; FEATURES4]; super::TILE_ROWS];
@@ -649,6 +868,7 @@ unsafe fn block_dot_avx2(format: DotFormat, weight: &[u8], activation: &[u8]) ->
                 horizontal_sum(signed_dot_avx2(w, a))
             }
             DotFormat::Q4_0 => horizontal_sum(q4_0_dot_avx2(weight, a)),
+            DotFormat::Q5_0 => horizontal_sum(q5_0_dot_avx2(weight, a)),
         }
     }
 }
@@ -706,6 +926,7 @@ pub(super) unsafe fn rows4_dot(
                     let nibbles = _mm256_set_m128i(_mm_srli_epi16::<4>(packed), packed);
                     _mm256_and_si256(nibbles, _mm256_set1_epi8(0x0f))
                 }
+                DotFormat::Q5_0 => q5_0_unpack_avx2(weight),
             };
             let activation_blocks = activations.map(|activation| {
                 &activation[block * ACTIVATION_BYTES..(block + 1) * ACTIVATION_BYTES]
@@ -721,6 +942,13 @@ pub(super) unsafe fn rows4_dot(
                         let total =
                             _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set1_epi8(1), a), ones);
                         _mm256_sub_epi32(products, _mm256_slli_epi32::<3>(total))
+                    }
+                    DotFormat::Q5_0 => {
+                        let ones = _mm256_set1_epi16(1);
+                        let products = _mm256_madd_epi16(_mm256_maddubs_epi16(codes, a), ones);
+                        let total =
+                            _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set1_epi8(1), a), ones);
+                        _mm256_sub_epi32(products, _mm256_slli_epi32::<4>(total))
                     }
                 }
             });

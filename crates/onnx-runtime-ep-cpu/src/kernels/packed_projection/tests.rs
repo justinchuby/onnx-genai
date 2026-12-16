@@ -4,6 +4,8 @@ use onnx_runtime_ir::dequantize_packed::Format;
 fn code(format: BlockFormat, feature: usize, block: usize, lane: usize) -> i8 {
     if matches!(format, BlockFormat::Q8_0) {
         ((feature * 17 + block * 11 + lane * 31) % 256) as u8 as i8
+    } else if matches!(format, BlockFormat::Onnx(Format::Q5_0)) {
+        ((feature * 13 + block * 7 + lane * 5) % 32) as i8 - 16
     } else {
         ((feature * 13 + block * 7 + lane * 3) % 16) as i8 - 8
     }
@@ -32,6 +34,17 @@ fn weights(format: BlockFormat, k: usize, n: usize) -> Vec<u8> {
                         bytes[2 + lane] = (code(format, feature, block, lane) + 8) as u8
                             | (((code(format, feature, block, lane + 16) + 8) as u8) << 4);
                     }
+                }
+                DotFormat::Q5_0 => {
+                    let mut qh = 0u32;
+                    for lane in 0..16 {
+                        let lo = (code(format, feature, block, lane) + 16) as u8;
+                        let hi = (code(format, feature, block, lane + 16) + 16) as u8;
+                        bytes[6 + lane] = (lo & 0x0f) | ((hi & 0x0f) << 4);
+                        qh |= u32::from((lo >> 4) & 1) << lane;
+                        qh |= u32::from((hi >> 4) & 1) << (lane + 16);
+                    }
+                    bytes[2..6].copy_from_slice(&qh.to_le_bytes());
                 }
             }
         }
@@ -88,7 +101,11 @@ fn assert_reference(actual: &[f32], expected: &[(f64, f64)], blocks: usize) {
 
 #[test]
 fn q8_and_q4_grouped_dots_use_caller_lanes_and_an_independent_oracle() {
-    for format in [BlockFormat::Q8_0, BlockFormat::Onnx(Format::Q4_0)] {
+    for format in [
+        BlockFormat::Q8_0,
+        BlockFormat::Onnx(Format::Q4_0),
+        BlockFormat::Onnx(Format::Q5_0),
+    ] {
         for (m, k, n) in [
             (1, 1, 1),
             (1, 32, 7),
