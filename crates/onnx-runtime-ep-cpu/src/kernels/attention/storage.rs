@@ -282,6 +282,13 @@ impl<'a> StoredTensor<'a> {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+pub(crate) struct F16HeadSlices<'a> {
+    pub(crate) past: Option<&'a [u16]>,
+    pub(crate) cur: Option<&'a [u16]>,
+}
+
 /// Read-only, segmented KV storage. Only the requested rows become Float32;
 /// constructing this view never expands or concatenates the retained cache.
 pub(crate) struct Cache<'a> {
@@ -336,6 +343,44 @@ impl<'a> Cache<'a> {
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn is_f16(&self) -> bool {
         self.dtype == DataType::Float16
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn f16_head_slices(&self, batch: usize, head: usize) -> Option<F16HeadSlices<'_>> {
+        if self.dtype != DataType::Float16 || batch >= self.shape[0] || head >= self.shape[1] {
+            return None;
+        }
+        fn head_slice<'b>(t: &'b StoredTensor<'_>, batch: usize, head: usize) -> Option<&'b [u16]> {
+            if batch >= t.shape[0] || head >= t.shape[1] || (t.sequence_major && t.shape[2] > 1) {
+                return None;
+            }
+            let elems = t.shape[2] * t.shape[3];
+            let off = if t.sequence_major {
+                (batch * t.shape[1] + head) * t.shape[3]
+            } else {
+                batch * t.batch_stride + head * t.head_stride
+            };
+            match &t.data {
+                Storage::F16(data) => data.get(off..off + elems),
+                Storage::StridedF16(ptr, _) => {
+                    // SAFETY: `batch < t.shape[0]` and `head < t.shape[1]` verified above
+                    // on a validated aligned BHSD backing of at least `off + elems` elements.
+                    Some(unsafe { std::slice::from_raw_parts(ptr.add(off), elems) })
+                }
+                _ => None,
+            }
+        }
+        let past = match &self.past {
+            Some(p) if p.shape[2] > 0 => Some(head_slice(p, batch, head)?),
+            _ => None,
+        };
+        let cur = if self.current.shape[2] > 0 {
+            Some(head_slice(&self.current, batch, head)?)
+        } else {
+            None
+        };
+        Some(F16HeadSlices { past, cur })
     }
 
     #[cfg(target_arch = "x86_64")]

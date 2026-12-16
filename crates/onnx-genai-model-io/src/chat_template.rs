@@ -614,6 +614,7 @@ impl ChatTemplate {
         env.add_filter("tojson", tojson);
         env.add_filter("replace", python_replace_filter);
         env.add_function("raise_exception", raise_exception);
+        env.add_function("strftime_now", strftime_now);
         let has_tools=match &tools {
             Value::Null=>false,
             Value::Array(tools)=>!tools.is_empty(),
@@ -1085,6 +1086,124 @@ fn raise_exception(message: String) -> std::result::Result<(), minijinja::Error>
         minijinja::ErrorKind::InvalidOperation,
         message,
     ))
+}
+
+/// Format current UTC timestamp for Hugging Face chat templates calling
+/// `strftime_now(...)` (e.g. SmolLM3, Llama 3.1/3.2/3.3).
+fn strftime_now(format: String) -> String {
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    format_strftime_utc(&format, dur.as_secs(), dur.subsec_micros())
+}
+
+fn format_strftime_utc(format: &str, secs: u64, micros: u32) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    // Howard Hinnant's civil-from-days algorithm (UTC, 1970-01-01 = day 0, Thursday).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy_mar = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy_mar + 2) / 153;
+    let day = doy_mar - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as usize;
+    let year = y + i64::from(month <= 2);
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    const CUM_DAYS: [u64; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+    let day_of_year = CUM_DAYS[month - 1] + day + u64::from(is_leap && month > 2);
+    let weekday = (days + 4).rem_euclid(7) as usize; // 0 = Sunday
+    let hour12 = match hour % 12 {
+        0 => 12,
+        h => h,
+    };
+    let am_pm = if hour < 12 { "AM" } else { "PM" };
+    const MONTHS_SHORT: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    const MONTHS_LONG: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    const DAYS_SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const DAYS_LONG: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    let mut out = String::with_capacity(format.len() + 16);
+    let mut chars = format.chars();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            match chars.next() {
+                Some('Y') => out.push_str(&format!("{year:04}")),
+                Some('y') => out.push_str(&format!("{:02}", year.rem_euclid(100))),
+                Some('m') => out.push_str(&format!("{month:02}")),
+                Some('d') => out.push_str(&format!("{day:02}")),
+                Some('e') => out.push_str(&format!("{day:2}")),
+                Some('j') => out.push_str(&format!("{day_of_year:03}")),
+                Some('b') | Some('h') => out.push_str(MONTHS_SHORT[month - 1]),
+                Some('B') => out.push_str(MONTHS_LONG[month - 1]),
+                Some('H') => out.push_str(&format!("{hour:02}")),
+                Some('k') => out.push_str(&format!("{hour:2}")),
+                Some('I') => out.push_str(&format!("{hour12:02}")),
+                Some('l') => out.push_str(&format!("{hour12:2}")),
+                Some('p') => out.push_str(am_pm),
+                Some('M') => out.push_str(&format!("{minute:02}")),
+                Some('S') => out.push_str(&format!("{second:02}")),
+                Some('a') => out.push_str(DAYS_SHORT[weekday]),
+                Some('A') => out.push_str(DAYS_LONG[weekday]),
+                Some('w') => out.push_str(&format!("{weekday}")),
+                Some('u') => out.push_str(&format!("{}", if weekday == 0 { 7 } else { weekday })),
+                Some('f') => out.push_str(&format!("{micros:06}")),
+                Some('D') => {
+                    out.push_str(&format!("{month:02}/{day:02}/{:02}", year.rem_euclid(100)))
+                }
+                Some('F') => out.push_str(&format!("{year:04}-{month:02}-{day:02}")),
+                Some('T') | Some('X') => {
+                    out.push_str(&format!("{hour:02}:{minute:02}:{second:02}"))
+                }
+                Some('x') => {
+                    out.push_str(&format!("{month:02}/{day:02}/{:02}", year.rem_euclid(100)))
+                }
+                Some('c') => out.push_str(&format!(
+                    "{} {} {day:2} {hour:02}:{minute:02}:{second:02} {year:04}",
+                    DAYS_SHORT[weekday],
+                    MONTHS_SHORT[month - 1],
+                )),
+                Some('Z') => out.push_str("UTC"),
+                Some('z') => out.push_str("+0000"),
+                Some('%') => out.push('%'),
+                Some(other) => {
+                    out.push('%');
+                    out.push(other);
+                }
+                None => out.push('%'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Keep Python's positional-only old/new and optional positional-or-keyword
@@ -1771,6 +1890,32 @@ mod tests {
         );
         // An unset effort leaves the template on its own default.
         assert_eq!(template.render(&[], None, false).unwrap(), "unset|unset");
+    }
+
+    #[test]
+    fn strftime_now_formats_utc_date_directives() {
+        let template = ChatTemplate {
+            template: "{{ strftime_now('%Y-%m-%d %d %b %Y %%') }}".to_string(),
+            tool_template: None,
+            bos_token: None,
+            eos_token: None,
+        };
+        let rendered = template
+            .render(&[], None, true)
+            .expect("strftime_now must render without error");
+        assert!(rendered.ends_with(" %"), "rendered={rendered:?}");
+        assert_eq!(rendered.split('-').count(), 3, "rendered={rendered:?}");
+
+        // Fixed UTC timestamp: 2026-12-16 10:48:00.123456 UTC (Wednesday, ISO day 3, day 350).
+        let fixed_secs = 1_797_418_080u64;
+        assert_eq!(
+            format_strftime_utc(
+                "%d %b %Y %I:%M %p (day %j, %a %u, .%f %Z)",
+                fixed_secs,
+                123_456
+            ),
+            "16 Dec 2026 10:48 AM (day 350, Wed 3, .123456 UTC)"
+        );
     }
 
     #[test]

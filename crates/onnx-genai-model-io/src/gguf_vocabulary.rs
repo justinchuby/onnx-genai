@@ -37,6 +37,8 @@ fn profile(name: &str) -> Result<Profile> {
         ),
         "llama3" | "llama-v3" | "llama-bpe" | "falcon3" | "falcon-h1" | "midm-2.0"
         | "jina-v5-nano" => (&[LLAMA3], true, true, true),
+        "smaug-bpe" => (&[LLAMA3], false, false, true),
+        "dbrx" => (&[LLAMA3], false, false, false),
         "lfm2" => (&[LLAMA3], true, true, false),
         "qwen2" | "deepseek-r1-qwen" | "kormo" | "f2llmv2" | "domyn-edge" | "hunyuan" => {
             (&[QWEN2], false, false, false)
@@ -604,6 +606,22 @@ mod byte_bpe_profile_tests {
             tokenizer("qwen4")?.encode("123123")?,
             vec![3, 4, 5, 3, 4, 5]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn smaug_bpe_and_dbrx_profiles_match_llama3_regex_without_bos_or_ignore_merges() -> Result<()> {
+        let llama3 = profile("llama3")?;
+        let smaug = profile("smaug-bpe")?;
+        let dbrx = profile("dbrx")?;
+        assert_eq!(smaug.patterns, llama3.patterns);
+        assert_eq!(dbrx.patterns, llama3.patterns);
+        assert!(!smaug.ignore_merges && !smaug.add_bos && smaug.clean_spaces);
+        assert!(!dbrx.ignore_merges && !dbrx.add_bos && !dbrx.clean_spaces);
+        // `ignore_merges=false` splits `ab` into `[a, b]` instead of selecting
+        // the unmerged whole piece `ab` (unlike `llama3`).
+        assert_eq!(tokenizer("smaug-bpe")?.encode("ab")?, vec![0, 1]);
+        assert_eq!(tokenizer("llama3")?.encode("ab")?, vec![2]);
         Ok(())
     }
 }

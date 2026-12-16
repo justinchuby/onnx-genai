@@ -432,6 +432,63 @@ fn execute_plan(
                 }
             }
         }
+        // Single-pass GQA F16 decode (`q_seq == 1`, `D = 64 | 128`, `group 2..=8`):
+        // keep all `group` query heads sharing one KV head together so each F16 K/V
+        // row is widened once (never split across threads into 2-row tail loops).
+        if use_avx512
+            && t.q_seq == 1
+            && bias.is_identity()
+            && cfg.softcap.is_none()
+            && !cfg.causal
+            && matches!(cfg.scale, ScaleMode::SplitSqrt(_))
+        {
+            let [batch_size, kv_heads, kv_seq, head_size] = t.k.shape();
+            let v_head_size = t.v.shape()[3];
+            let group = t.num_heads / kv_heads;
+            let total_kv_heads = batch_size * kv_heads;
+            if (2..=8).contains(&group)
+                && head_size == v_head_size
+                && (head_size == 64 || head_size == 128)
+                && total_kv_heads > 0
+                && t.k.f16_head_slices(0, 0).is_some()
+                && t.v.f16_head_slices(0, 0).is_some()
+            {
+                let ScaleMode::SplitSqrt(scale) = cfg.scale else {
+                    unreachable!()
+                };
+                let operand_scale = scale.sqrt();
+                let total_work = batch_size
+                    .saturating_mul(t.num_heads)
+                    .saturating_mul(kv_seq)
+                    .saturating_mul(head_size.saturating_mul(2));
+                let run_kv_head = |idx: usize, out_ptr: *mut f32| {
+                    let b = idx / kv_heads;
+                    let kh = idx % kv_heads;
+                    let (lo, hi) = if bounds.is_empty() {
+                        (0, kv_seq)
+                    } else {
+                        bounds[b]
+                    };
+                    // SAFETY: runtime detected avx512f + avx2 + fma + f16c; each
+                    // `(b, kh)` owns disjoint output rows `kh * group..(kh + 1) * group`.
+                    unsafe {
+                        run_gqa_decode_f16_avx512(t, b, kh, group, lo, hi, operand_scale, out_ptr);
+                    }
+                };
+                if total_kv_heads == 1 || max_workers <= 1 || total_work < 512 * 1024 {
+                    let ptr = y.as_mut_ptr();
+                    for idx in 0..total_kv_heads {
+                        run_kv_head(idx, ptr);
+                    }
+                } else {
+                    let base = y.as_mut_ptr() as usize;
+                    dispatch_parallel_tasks(total_kv_heads, |idx| {
+                        run_kv_head(idx, base as *mut f32);
+                    });
+                }
+                return Ok(());
+            }
+        }
         // GQA-grouped outer-product FlashAttention-2 prefill: pairs all `group`
         // query heads (e.g. 4 on LFM3) across 8 consecutive queries (32 queries
         // sharing the exact same causal `(b_lo, b_hi)` key range) so each F16->F32
@@ -2930,6 +2987,858 @@ unsafe fn pv_4x64_f32_avx512(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx2,fma,f16c")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_gqa_decode_d64_f16_avx512(
+    t: &StorageTensors<'_>,
+    batch: usize,
+    kv_head: usize,
+    group: usize,
+    lo: usize,
+    hi: usize,
+    operand_scale: f32,
+    k_past: Option<&[u16]>,
+    k_cur: Option<&[u16]>,
+    v_past: Option<&[u16]>,
+    v_cur: Option<&[u16]>,
+    out_base: *mut f32,
+) {
+    use std::arch::x86_64::*;
+    const D: usize = 64;
+    let span = hi.saturating_sub(lo);
+    let first_head = kv_head * group;
+    if span == 0 {
+        for g in 0..group {
+            let off = t.y_row_offset(batch, first_head + g, 0, D);
+            unsafe { std::slice::from_raw_parts_mut(out_base.add(off), D).fill(0.0) };
+        }
+        return;
+    }
+    let past_seq = t.k.past_seq();
+    let vscale = _mm512_set1_ps(operand_scale);
+    let mut q_scaled = [[0.0f32; D]; 8];
+    for (g, q_row) in q_scaled.iter_mut().enumerate().take(group) {
+        let q_off = t.q_row_offset(batch, first_head + g, 0, D);
+        let qp = unsafe { t.q.as_ptr().add(q_off) };
+        let dst = q_row.as_mut_ptr();
+        unsafe {
+            _mm512_storeu_ps(dst, _mm512_mul_ps(_mm512_loadu_ps(qp), vscale));
+            _mm512_storeu_ps(
+                dst.add(16),
+                _mm512_mul_ps(_mm512_loadu_ps(qp.add(16)), vscale),
+            );
+            _mm512_storeu_ps(
+                dst.add(32),
+                _mm512_mul_ps(_mm512_loadu_ps(qp.add(32)), vscale),
+            );
+            _mm512_storeu_ps(
+                dst.add(48),
+                _mm512_mul_ps(_mm512_loadu_ps(qp.add(48)), vscale),
+            );
+        }
+    }
+    let mut scores_stack = [std::mem::MaybeUninit::<f32>::uninit(); 8 * 512];
+    let mut scores_heap = Vec::new();
+    let scores_ptr: *mut f32 = if group * span <= scores_stack.len() {
+        scores_stack.as_mut_ptr().cast::<f32>()
+    } else {
+        scores_heap.resize(group * span, 0.0);
+        scores_heap.as_mut_ptr()
+    };
+
+    let dot_k_segment = |k_slice: &[u16], key_base: usize, count: usize| {
+        let k_ptr = k_slice.as_ptr();
+        for i in 0..count {
+            let rp = unsafe { k_ptr.add(i * D) };
+            let k0 = _mm512_mul_ps(
+                _mm512_cvtph_ps(unsafe { _mm256_loadu_si256(rp.cast()) }),
+                vscale,
+            );
+            let k1 = _mm512_mul_ps(
+                _mm512_cvtph_ps(unsafe { _mm256_loadu_si256(rp.add(16).cast()) }),
+                vscale,
+            );
+            let k2 = _mm512_mul_ps(
+                _mm512_cvtph_ps(unsafe { _mm256_loadu_si256(rp.add(32).cast()) }),
+                vscale,
+            );
+            let k3 = _mm512_mul_ps(
+                _mm512_cvtph_ps(unsafe { _mm256_loadu_si256(rp.add(48).cast()) }),
+                vscale,
+            );
+            let s_idx = key_base + i - lo;
+            for (g, q_row) in q_scaled.iter().enumerate().take(group) {
+                let qp = q_row.as_ptr();
+                let a0 = _mm512_mul_ps(unsafe { _mm512_loadu_ps(qp) }, k0);
+                let a1 = _mm512_fmadd_ps(unsafe { _mm512_loadu_ps(qp.add(16)) }, k1, a0);
+                let a2 = _mm512_fmadd_ps(unsafe { _mm512_loadu_ps(qp.add(32)) }, k2, a1);
+                let a3 = _mm512_fmadd_ps(unsafe { _mm512_loadu_ps(qp.add(48)) }, k3, a2);
+                unsafe {
+                    scores_ptr
+                        .add(g * span + s_idx)
+                        .write(_mm512_reduce_add_ps(a3))
+                };
+            }
+        }
+    };
+    if let Some(kp) = k_past
+        && lo < past_seq
+    {
+        let p_hi = hi.min(past_seq);
+        dot_k_segment(&kp[lo * D..p_hi * D], lo, p_hi - lo);
+    }
+    if let Some(kc) = k_cur
+        && hi > past_seq
+    {
+        let c_lo = lo.max(past_seq);
+        let c_off = c_lo - past_seq;
+        dot_k_segment(&kc[c_off * D..(hi - past_seq) * D], c_lo, hi - c_lo);
+    }
+    // SAFETY: `dot_k_segment` initialized every element in `0..group * span`.
+    let scores = unsafe { std::slice::from_raw_parts_mut(scores_ptr, group * span) };
+
+    for g in 0..group {
+        unsafe { softmax_in_place_avx512(&mut scores[g * span..(g + 1) * span]) };
+    }
+
+    let mut o_buf = [[0.0f32; D]; 8];
+    let mut acc_v_segment = |v_slice: &[u16], key_base: usize, count: usize| {
+        let v_ptr = v_slice.as_ptr();
+        for i in 0..count {
+            let s_idx = key_base + i - lo;
+            let rp = unsafe { v_ptr.add(i * D) };
+            let v0 = _mm512_cvtph_ps(unsafe { _mm256_loadu_si256(rp.cast()) });
+            let v1 = _mm512_cvtph_ps(unsafe { _mm256_loadu_si256(rp.add(16).cast()) });
+            let v2 = _mm512_cvtph_ps(unsafe { _mm256_loadu_si256(rp.add(32).cast()) });
+            let v3 = _mm512_cvtph_ps(unsafe { _mm256_loadu_si256(rp.add(48).cast()) });
+            for g in 0..group {
+                let p = scores[g * span + s_idx];
+                if p != 0.0 {
+                    let vp = _mm512_set1_ps(p);
+                    let op = o_buf[g].as_mut_ptr();
+                    unsafe {
+                        _mm512_storeu_ps(op, _mm512_fmadd_ps(vp, v0, _mm512_loadu_ps(op)));
+                        _mm512_storeu_ps(
+                            op.add(16),
+                            _mm512_fmadd_ps(vp, v1, _mm512_loadu_ps(op.add(16))),
+                        );
+                        _mm512_storeu_ps(
+                            op.add(32),
+                            _mm512_fmadd_ps(vp, v2, _mm512_loadu_ps(op.add(32))),
+                        );
+                        _mm512_storeu_ps(
+                            op.add(48),
+                            _mm512_fmadd_ps(vp, v3, _mm512_loadu_ps(op.add(48))),
+                        );
+                    }
+                }
+            }
+        }
+    };
+    if let Some(vp) = v_past
+        && lo < past_seq
+    {
+        let p_hi = hi.min(past_seq);
+        acc_v_segment(&vp[lo * D..p_hi * D], lo, p_hi - lo);
+    }
+    if let Some(vc) = v_cur
+        && hi > past_seq
+    {
+        let c_lo = lo.max(past_seq);
+        let c_off = c_lo - past_seq;
+        acc_v_segment(&vc[c_off * D..(hi - past_seq) * D], c_lo, hi - c_lo);
+    }
+
+    for (g, o_row) in o_buf.iter().enumerate().take(group) {
+        let off = t.y_row_offset(batch, first_head + g, 0, D);
+        unsafe { std::ptr::copy_nonoverlapping(o_row.as_ptr(), out_base.add(off), D) };
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,fma,f16c")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_gqa_decode_d128_f16_avx512(
+    t: &StorageTensors<'_>,
+    batch: usize,
+    kv_head: usize,
+    group: usize,
+    lo: usize,
+    hi: usize,
+    operand_scale: f32,
+    k_past: Option<&[u16]>,
+    k_cur: Option<&[u16]>,
+    v_past: Option<&[u16]>,
+    v_cur: Option<&[u16]>,
+    out_base: *mut f32,
+) {
+    use std::arch::x86_64::*;
+    const D: usize = 128;
+    let span = hi.saturating_sub(lo);
+    let first_head = kv_head * group;
+    if span == 0 {
+        for g in 0..group {
+            let off = t.y_row_offset(batch, first_head + g, 0, D);
+            unsafe { std::slice::from_raw_parts_mut(out_base.add(off), D).fill(0.0) };
+        }
+        return;
+    }
+    let past_seq = t.k.past_seq();
+    let vscale = _mm512_set1_ps(operand_scale);
+    let mut q_scaled = [[0.0f32; D]; 8];
+    for (g, q_row) in q_scaled.iter_mut().enumerate().take(group) {
+        let q_off = t.q_row_offset(batch, first_head + g, 0, D);
+        let qp = unsafe { t.q.as_ptr().add(q_off) };
+        let dst = q_row.as_mut_ptr();
+        for c in 0..8 {
+            unsafe {
+                _mm512_storeu_ps(
+                    dst.add(c * 16),
+                    _mm512_mul_ps(_mm512_loadu_ps(qp.add(c * 16)), vscale),
+                );
+            }
+        }
+    }
+    let mut scores_stack = [std::mem::MaybeUninit::<f32>::uninit(); 8 * 512];
+    let mut scores_heap = Vec::new();
+    let scores_ptr: *mut f32 = if group * span <= scores_stack.len() {
+        scores_stack.as_mut_ptr().cast::<f32>()
+    } else {
+        scores_heap.resize(group * span, 0.0);
+        scores_heap.as_mut_ptr()
+    };
+
+    let dot_k_segment = |k_slice: &[u16], key_base: usize, count: usize| {
+        let k_ptr = k_slice.as_ptr();
+        for i in 0..count {
+            let rp = unsafe { k_ptr.add(i * D) };
+            let k0 = _mm512_mul_ps(
+                _mm512_cvtph_ps(unsafe { _mm256_loadu_si256(rp.cast()) }),
+                vscale,
+            );
+            let k1 = _mm512_mul_ps(
+                _mm512_cvtph_ps(unsafe { _mm256_loadu_si256(rp.add(16).cast()) }),
+                vscale,
+            );
+            let k2 = _mm512_mul_ps(
+                _mm512_cvtph_ps(unsafe { _mm256_loadu_si256(rp.add(32).cast()) }),
+                vscale,
+            );
+            let k3 = _mm512_mul_ps(
+                _mm512_cvtph_ps(unsafe { _mm256_loadu_si256(rp.add(48).cast()) }),
+                vscale,
+            );
+            let k4 = _mm512_mul_ps(
+                _mm512_cvtph_ps(unsafe { _mm256_loadu_si256(rp.add(64).cast()) }),
+                vscale,
+            );
+            let k5 = _mm512_mul_ps(
+                _mm512_cvtph_ps(unsafe { _mm256_loadu_si256(rp.add(80).cast()) }),
+                vscale,
+            );
+            let k6 = _mm512_mul_ps(
+                _mm512_cvtph_ps(unsafe { _mm256_loadu_si256(rp.add(96).cast()) }),
+                vscale,
+            );
+            let k7 = _mm512_mul_ps(
+                _mm512_cvtph_ps(unsafe { _mm256_loadu_si256(rp.add(112).cast()) }),
+                vscale,
+            );
+            let s_idx = key_base + i - lo;
+            for (g, q_row) in q_scaled.iter().enumerate().take(group) {
+                let qp = q_row.as_ptr();
+                let mut a0 = _mm512_mul_ps(unsafe { _mm512_loadu_ps(qp) }, k0);
+                let mut a1 = _mm512_mul_ps(unsafe { _mm512_loadu_ps(qp.add(16)) }, k1);
+                a0 = _mm512_fmadd_ps(unsafe { _mm512_loadu_ps(qp.add(32)) }, k2, a0);
+                a1 = _mm512_fmadd_ps(unsafe { _mm512_loadu_ps(qp.add(48)) }, k3, a1);
+                a0 = _mm512_fmadd_ps(unsafe { _mm512_loadu_ps(qp.add(64)) }, k4, a0);
+                a1 = _mm512_fmadd_ps(unsafe { _mm512_loadu_ps(qp.add(80)) }, k5, a1);
+                a0 = _mm512_fmadd_ps(unsafe { _mm512_loadu_ps(qp.add(96)) }, k6, a0);
+                a1 = _mm512_fmadd_ps(unsafe { _mm512_loadu_ps(qp.add(112)) }, k7, a1);
+                unsafe {
+                    scores_ptr
+                        .add(g * span + s_idx)
+                        .write(_mm512_reduce_add_ps(_mm512_add_ps(a0, a1)));
+                }
+            }
+        }
+    };
+    if let Some(kp) = k_past
+        && lo < past_seq
+    {
+        let p_hi = hi.min(past_seq);
+        dot_k_segment(&kp[lo * D..p_hi * D], lo, p_hi - lo);
+    }
+    if let Some(kc) = k_cur
+        && hi > past_seq
+    {
+        let c_lo = lo.max(past_seq);
+        let c_off = c_lo - past_seq;
+        dot_k_segment(&kc[c_off * D..(hi - past_seq) * D], c_lo, hi - c_lo);
+    }
+    // SAFETY: `dot_k_segment` initialized every element in `0..group * span`.
+    let scores = unsafe { std::slice::from_raw_parts_mut(scores_ptr, group * span) };
+
+    for g in 0..group {
+        unsafe { softmax_in_place_avx512(&mut scores[g * span..(g + 1) * span]) };
+    }
+
+    let mut o_buf = [[0.0f32; D]; 8];
+    let mut acc_v_segment = |v_slice: &[u16], key_base: usize, count: usize| {
+        let v_ptr = v_slice.as_ptr();
+        for i in 0..count {
+            let s_idx = key_base + i - lo;
+            let rp = unsafe { v_ptr.add(i * D) };
+            let v0 = _mm512_cvtph_ps(unsafe { _mm256_loadu_si256(rp.cast()) });
+            let v1 = _mm512_cvtph_ps(unsafe { _mm256_loadu_si256(rp.add(16).cast()) });
+            let v2 = _mm512_cvtph_ps(unsafe { _mm256_loadu_si256(rp.add(32).cast()) });
+            let v3 = _mm512_cvtph_ps(unsafe { _mm256_loadu_si256(rp.add(48).cast()) });
+            let v4 = _mm512_cvtph_ps(unsafe { _mm256_loadu_si256(rp.add(64).cast()) });
+            let v5 = _mm512_cvtph_ps(unsafe { _mm256_loadu_si256(rp.add(80).cast()) });
+            let v6 = _mm512_cvtph_ps(unsafe { _mm256_loadu_si256(rp.add(96).cast()) });
+            let v7 = _mm512_cvtph_ps(unsafe { _mm256_loadu_si256(rp.add(112).cast()) });
+            for g in 0..group {
+                let p = scores[g * span + s_idx];
+                if p != 0.0 {
+                    let vp = _mm512_set1_ps(p);
+                    let op = o_buf[g].as_mut_ptr();
+                    unsafe {
+                        _mm512_storeu_ps(op, _mm512_fmadd_ps(vp, v0, _mm512_loadu_ps(op)));
+                        _mm512_storeu_ps(
+                            op.add(16),
+                            _mm512_fmadd_ps(vp, v1, _mm512_loadu_ps(op.add(16))),
+                        );
+                        _mm512_storeu_ps(
+                            op.add(32),
+                            _mm512_fmadd_ps(vp, v2, _mm512_loadu_ps(op.add(32))),
+                        );
+                        _mm512_storeu_ps(
+                            op.add(48),
+                            _mm512_fmadd_ps(vp, v3, _mm512_loadu_ps(op.add(48))),
+                        );
+                        _mm512_storeu_ps(
+                            op.add(64),
+                            _mm512_fmadd_ps(vp, v4, _mm512_loadu_ps(op.add(64))),
+                        );
+                        _mm512_storeu_ps(
+                            op.add(80),
+                            _mm512_fmadd_ps(vp, v5, _mm512_loadu_ps(op.add(80))),
+                        );
+                        _mm512_storeu_ps(
+                            op.add(96),
+                            _mm512_fmadd_ps(vp, v6, _mm512_loadu_ps(op.add(96))),
+                        );
+                        _mm512_storeu_ps(
+                            op.add(112),
+                            _mm512_fmadd_ps(vp, v7, _mm512_loadu_ps(op.add(112))),
+                        );
+                    }
+                }
+            }
+        }
+    };
+    if let Some(vp) = v_past
+        && lo < past_seq
+    {
+        let p_hi = hi.min(past_seq);
+        acc_v_segment(&vp[lo * D..p_hi * D], lo, p_hi - lo);
+    }
+    if let Some(vc) = v_cur
+        && hi > past_seq
+    {
+        let c_lo = lo.max(past_seq);
+        let c_off = c_lo - past_seq;
+        acc_v_segment(&vc[c_off * D..(hi - past_seq) * D], c_lo, hi - c_lo);
+    }
+
+    for (g, o_row) in o_buf.iter().enumerate().take(group) {
+        let off = t.y_row_offset(batch, first_head + g, 0, D);
+        unsafe { std::ptr::copy_nonoverlapping(o_row.as_ptr(), out_base.add(off), D) };
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,fma,f16c")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_gqa_decode_f16_avx512(
+    t: &StorageTensors<'_>,
+    batch: usize,
+    kv_head: usize,
+    group: usize,
+    lo: usize,
+    hi: usize,
+    operand_scale: f32,
+    out_base: *mut f32,
+) -> bool {
+    let [_, _, _, head_size] = t.k.shape();
+    let v_head_size = t.v.shape()[3];
+    if group == 0 || group > 8 || head_size != v_head_size || (head_size != 64 && head_size != 128)
+    {
+        return false;
+    }
+    let Some(k_slices) = t.k.f16_head_slices(batch, kv_head) else {
+        return false;
+    };
+    let Some(v_slices) = t.v.f16_head_slices(batch, kv_head) else {
+        return false;
+    };
+    if head_size == 64 {
+        unsafe {
+            run_gqa_decode_d64_f16_avx512(
+                t,
+                batch,
+                kv_head,
+                group,
+                lo,
+                hi,
+                operand_scale,
+                k_slices.past,
+                k_slices.cur,
+                v_slices.past,
+                v_slices.cur,
+                out_base,
+            );
+        }
+    } else {
+        unsafe {
+            run_gqa_decode_d128_f16_avx512(
+                t,
+                batch,
+                kv_head,
+                group,
+                lo,
+                hi,
+                operand_scale,
+                k_slices.past,
+                k_slices.cur,
+                v_slices.past,
+                v_slices.cur,
+                out_base,
+            );
+        }
+    }
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f,avx2,fma")]
+unsafe fn softmax_in_place_avx512(scores: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let n = scores.len();
+    if n == 0 {
+        return;
+    }
+    let mut max = f32::NEG_INFINITY;
+    let mut has_nan = false;
+    let mut i = 0usize;
+    let mut vmax = _mm512_set1_ps(f32::NEG_INFINITY);
+    let mut nan_acc = _mm512_setzero_ps();
+    unsafe {
+        while i + 16 <= n {
+            let v = _mm512_loadu_ps(scores.as_ptr().add(i));
+            vmax = _mm512_max_ps(vmax, v);
+            nan_acc = _mm512_add_ps(nan_acc, _mm512_sub_ps(v, v));
+            i += 16;
+        }
+    }
+    if _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(nan_acc, nan_acc) != 0 {
+        has_nan = true;
+    }
+    max = max.max(_mm512_reduce_max_ps(vmax));
+    while i < n {
+        let s = scores[i];
+        if s.is_nan() {
+            has_nan = true;
+            break;
+        }
+        if s > max {
+            max = s;
+        }
+        i += 1;
+    }
+    if has_nan || !max.is_finite() {
+        softmax_in_place(scores, SoftmaxExp::F32);
+        return;
+    }
+    let sum = unsafe { exp_sub_max_sum_avx512(scores, max) };
+    let inv = 1.0 / sum;
+    let vinv = _mm512_set1_ps(inv);
+    let mut j = 0usize;
+    unsafe {
+        while j + 16 <= n {
+            let p = _mm512_mul_ps(_mm512_loadu_ps(scores.as_ptr().add(j)), vinv);
+            _mm512_storeu_ps(scores.as_mut_ptr().add(j), p);
+            j += 16;
+        }
+    }
+    while j < n {
+        scores[j] *= inv;
+        j += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx2,fma,f16c")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_flash_tiles_f16_avx512(
+    t: &StorageTensors<'_>,
+    cfg: &SdpaConfig,
+    bias: &dyn AttnBias,
+    batch: usize,
+    kv_head: usize,
+    group: usize,
+    group_rows: usize,
+    mut r: usize,
+    seg_end: usize,
+    out_base: *mut f32,
+    bounds: &[(usize, usize)],
+    post_scale: f32,
+    operand_scale: f32,
+    has_bias: bool,
+    simple_score: bool,
+) -> usize {
+    use std::arch::x86_64::*;
+    const BQ: usize = 16;
+    const BK: usize = 64;
+    let [_, _, kv_seq, head_size] = t.k.shape();
+    let v_head_size = t.v.shape()[3];
+    let out_row_mut = |batch: usize, head: usize, query: usize| -> &mut [f32] {
+        let off = t.y_row_offset(batch, head, query, v_head_size);
+        // SAFETY: `r..seg_end` owns strictly disjoint `(batch, head, query)` rows in `out_base`.
+        unsafe { std::slice::from_raw_parts_mut(out_base.add(off), v_head_size) }
+    };
+
+    let mut flash_q_stack = [0.0f32; BQ * 128];
+    let mut flash_k_stack = [0.0f32; BK * 128];
+    let mut flash_v_stack = [0.0f32; BK * 128];
+    let mut flash_o_stack = [0.0f32; BQ * 128];
+    let mut flash_q_heap = Vec::new();
+    let mut flash_k_heap = Vec::new();
+    let mut flash_v_heap = Vec::new();
+    let mut flash_o_heap = Vec::new();
+    let flash_q: &mut [f32] = if BQ * head_size <= flash_q_stack.len() {
+        &mut flash_q_stack[..BQ * head_size]
+    } else {
+        flash_q_heap.resize(BQ * head_size, 0.0);
+        &mut flash_q_heap
+    };
+    let flash_k: &mut [f32] = if BK * head_size <= flash_k_stack.len() {
+        &mut flash_k_stack[..BK * head_size]
+    } else {
+        flash_k_heap.resize(BK * head_size, 0.0);
+        &mut flash_k_heap
+    };
+    let flash_v: &mut [f32] = if BK * v_head_size <= flash_v_stack.len() {
+        &mut flash_v_stack[..BK * v_head_size]
+    } else {
+        flash_v_heap.resize(BK * v_head_size, 0.0);
+        &mut flash_v_heap
+    };
+    let flash_o: &mut [f32] = if BQ * v_head_size <= flash_o_stack.len() {
+        &mut flash_o_stack[..BQ * v_head_size]
+    } else {
+        flash_o_heap.resize(BQ * v_head_size, 0.0);
+        &mut flash_o_heap
+    };
+
+    let vscale = _mm512_set1_ps(operand_scale);
+    while r + BQ <= seg_end {
+        let mut r_bounds = [(0usize, 0usize); BQ];
+        let mut r_heads = [0usize; BQ];
+        let mut r_queries = [0usize; BQ];
+        let mut b_lo = kv_seq;
+        let mut b_hi = 0usize;
+        for qi in 0..BQ {
+            let in_group = (r + qi) % group_rows;
+            let head = kv_head * group + in_group / t.q_seq;
+            let query = in_group % t.q_seq;
+            r_heads[qi] = head;
+            r_queries[qi] = query;
+            let (lo, hi) = if bounds.is_empty() {
+                (0, kv_seq)
+            } else {
+                bounds[batch * t.q_seq + query]
+            };
+            r_bounds[qi] = (lo, hi);
+            if lo < hi {
+                b_lo = b_lo.min(lo);
+                b_hi = b_hi.max(hi);
+            }
+            let q_off = t.q_row_offset(batch, head, query, head_size);
+            let dst = &mut flash_q[qi * head_size..(qi + 1) * head_size];
+            for col in 0..head_size {
+                dst[col] = t.q[q_off + col] * operand_scale;
+            }
+        }
+        if b_lo >= b_hi {
+            for qi in 0..BQ {
+                out_row_mut(batch, r_heads[qi], r_queries[qi]).fill(0.0);
+            }
+            r += BQ;
+            continue;
+        }
+        flash_o.fill(0.0);
+        let mut m_vec = [f32::NEG_INFINITY; BQ];
+        let mut l_vec = [0.0f32; BQ];
+        let mut s_tile = [[0.0f32; BK]; BQ];
+
+        let mut k_start = b_lo;
+        let mut fell_back_nonfinite_v = false;
+        while k_start < b_hi {
+            let tk = (b_hi - k_start).min(BK);
+            // Widen K tile F16 -> F32 (scaled) once for all 16 queries.
+            for ki in 0..tk {
+                let k_f16 =
+                    t.k.f16_row(batch, kv_head, k_start + ki)
+                        .expect("f16 K cache");
+                let dst = unsafe { flash_k.as_mut_ptr().add(ki * head_size) };
+                let mut d = 0usize;
+                while d < head_size {
+                    unsafe {
+                        let kv = _mm512_mul_ps(
+                            _mm512_cvtph_ps(_mm256_loadu_si256(k_f16.as_ptr().add(d).cast())),
+                            vscale,
+                        );
+                        _mm512_storeu_ps(dst.add(d), kv);
+                    }
+                    d += 16;
+                }
+            }
+
+            // 4×4 AVX-512 FMA QK^T over `flash_q[16 × D] × flash_k[tk × D]^T`.
+            for qb in (0..BQ).step_by(4) {
+                let q_ptr = unsafe { flash_q.as_ptr().add(qb * head_size) };
+                let mut kb = 0usize;
+                while kb + 4 <= tk {
+                    let k_ptr = unsafe { flash_k.as_ptr().add(kb * head_size) };
+                    let blk = unsafe { qk_4x4_f32_avx512(q_ptr, k_ptr, head_size) };
+                    for qi in 0..4 {
+                        s_tile[qb + qi][kb] = blk[qi][0];
+                        s_tile[qb + qi][kb + 1] = blk[qi][1];
+                        s_tile[qb + qi][kb + 2] = blk[qi][2];
+                        s_tile[qb + qi][kb + 3] = blk[qi][3];
+                    }
+                    kb += 4;
+                }
+                while kb < tk {
+                    let k_ptr = unsafe { flash_k.as_ptr().add(kb * head_size) };
+                    for qi in 0..4 {
+                        let qp = unsafe { q_ptr.add(qi * head_size) };
+                        let mut acc = _mm512_setzero_ps();
+                        let mut d = 0usize;
+                        while d < head_size {
+                            unsafe {
+                                acc = _mm512_fmadd_ps(
+                                    _mm512_loadu_ps(qp.add(d)),
+                                    _mm512_loadu_ps(k_ptr.add(d)),
+                                    acc,
+                                );
+                            }
+                            d += 16;
+                        }
+                        s_tile[qb + qi][kb] = _mm512_reduce_add_ps(acc);
+                    }
+                    kb += 1;
+                }
+            }
+
+            // Online softmax over `0..tk` per query.
+            let mut any_nonzero = false;
+            for qi in 0..BQ {
+                let (lo, hi) = r_bounds[qi];
+                let row_s = &mut s_tile[qi][..tk];
+                let mut tile_max = f32::NEG_INFINITY;
+                let causal_limit = cfg.past_seq.saturating_add(r_queries[qi]);
+                for (ki, slot) in row_s.iter_mut().enumerate().take(tk) {
+                    let key = k_start + ki;
+                    if key < lo || key >= hi {
+                        *slot = f32::NEG_INFINITY;
+                        continue;
+                    }
+                    let score = if simple_score {
+                        *slot
+                    } else {
+                        let mut sc = *slot * post_scale;
+                        if let Some(softcap) = cfg.softcap {
+                            sc = softcap * (sc / softcap).tanh();
+                        }
+                        if has_bias {
+                            sc += bias.at(batch, r_heads[qi], r_queries[qi], key);
+                        }
+                        if cfg.causal && key > causal_limit {
+                            sc = cfg.causal_fill;
+                        }
+                        sc
+                    };
+                    if score.is_nan() {
+                        tile_max = f32::NAN;
+                        *slot = score;
+                        continue;
+                    }
+                    if !tile_max.is_nan() && score > tile_max {
+                        tile_max = score;
+                    }
+                    *slot = score;
+                }
+                if tile_max == f32::NEG_INFINITY {
+                    row_s.fill(0.0);
+                    continue;
+                }
+                if !tile_max.is_finite() {
+                    m_vec[qi] = f32::NAN;
+                    row_s.fill(0.0);
+                    continue;
+                }
+                if m_vec[qi].is_nan() {
+                    row_s.fill(0.0);
+                    continue;
+                }
+                let m_prev = m_vec[qi];
+                let m_new = m_prev.max(tile_max);
+                if m_prev.is_finite() && m_new > m_prev {
+                    let alpha = (m_prev - m_new).exp();
+                    l_vec[qi] *= alpha;
+                    let o_row = &mut flash_o[qi * v_head_size..(qi + 1) * v_head_size];
+                    let va = _mm512_set1_ps(alpha);
+                    let mut d = 0usize;
+                    while d < v_head_size {
+                        unsafe {
+                            let ov = _mm512_mul_ps(_mm512_loadu_ps(o_row.as_ptr().add(d)), va);
+                            _mm512_storeu_ps(o_row.as_mut_ptr().add(d), ov);
+                        }
+                        d += 16;
+                    }
+                }
+                let tile_sum = unsafe { exp_sub_max_sum_avx512(row_s, m_new) };
+                m_vec[qi] = m_new;
+                l_vec[qi] += tile_sum;
+                if tile_sum != 0.0 {
+                    any_nonzero = true;
+                }
+            }
+
+            if any_nonzero {
+                // Widen V tile F16 -> F32 once for all 16 queries, while
+                // checking for any NaN/Inf (`v - v` is NaN iff non-finite).
+                let mut bad = _mm512_setzero_ps();
+                for ki in 0..tk {
+                    let v_f16 =
+                        t.v.f16_row(batch, kv_head, k_start + ki)
+                            .expect("f16 V cache");
+                    let dst = unsafe { flash_v.as_mut_ptr().add(ki * v_head_size) };
+                    let mut d = 0usize;
+                    while d < v_head_size {
+                        unsafe {
+                            let vv =
+                                _mm512_cvtph_ps(_mm256_loadu_si256(v_f16.as_ptr().add(d).cast()));
+                            bad = _mm512_add_ps(bad, _mm512_sub_ps(vv, vv));
+                            _mm512_storeu_ps(dst.add(d), vv);
+                        }
+                        d += 16;
+                    }
+                }
+                let has_non_finite_v = _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(bad, bad) != 0;
+
+                if has_non_finite_v {
+                    // Fall back to exact two-pass softmax + `if p != 0.0`
+                    // isolation for this 16-query block so neither
+                    // within-tile nor cross-tile `0 * Inf` rescaling can
+                    // diverge from the global-softmax reference.
+                    fell_back_nonfinite_v = true;
+                    break;
+                }
+                if v_head_size == 128 {
+                    for qb in (0..BQ).step_by(2) {
+                        let (o0, o1) = flash_o[qb * 128..(qb + 2) * 128].split_at_mut(128);
+                        unsafe {
+                            pv_2x128_f32_avx512(
+                                o0,
+                                o1,
+                                &s_tile[qb][..tk],
+                                &s_tile[qb + 1][..tk],
+                                flash_v,
+                                tk,
+                            );
+                        }
+                    }
+                } else if v_head_size == 64 {
+                    for qb in (0..BQ).step_by(4) {
+                        unsafe {
+                            pv_4x64_f32_avx512(
+                                &mut flash_o[qb * 64..(qb + 4) * 64],
+                                &s_tile[qb][..tk],
+                                &s_tile[qb + 1][..tk],
+                                &s_tile[qb + 2][..tk],
+                                &s_tile[qb + 3][..tk],
+                                flash_v,
+                                tk,
+                            );
+                        }
+                    }
+                } else {
+                    for qi in 0..BQ {
+                        let o_row = &mut flash_o[qi * v_head_size..(qi + 1) * v_head_size];
+                        for (ki, &p) in s_tile[qi].iter().enumerate().take(tk) {
+                            if p != 0.0 {
+                                let vp = _mm512_set1_ps(p);
+                                let v_row = unsafe { flash_v.as_ptr().add(ki * v_head_size) };
+                                let mut d = 0usize;
+                                while d < v_head_size {
+                                    unsafe {
+                                        let ov = _mm512_fmadd_ps(
+                                            vp,
+                                            _mm512_loadu_ps(v_row.add(d)),
+                                            _mm512_loadu_ps(o_row.as_ptr().add(d)),
+                                        );
+                                        _mm512_storeu_ps(o_row.as_mut_ptr().add(d), ov);
+                                    }
+                                    d += 16;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            k_start += tk;
+        }
+
+        if fell_back_nonfinite_v {
+            // Leave `r` unchanged so the exact two-pass 4-row loop computes
+            // this 16-query block with global normalization.
+            break;
+        }
+
+        // Finalize `O / l` into `output`.
+        for qi in 0..BQ {
+            let dst = out_row_mut(batch, r_heads[qi], r_queries[qi]);
+            if m_vec[qi].is_nan() {
+                dst.fill(f32::NAN);
+            } else if l_vec[qi] > 0.0 && l_vec[qi].is_finite() {
+                let inv_l = _mm512_set1_ps(1.0 / l_vec[qi]);
+                let src = &flash_o[qi * v_head_size..(qi + 1) * v_head_size];
+                let mut d = 0usize;
+                while d < v_head_size {
+                    unsafe {
+                        _mm512_storeu_ps(
+                            dst.as_mut_ptr().add(d),
+                            _mm512_mul_ps(_mm512_loadu_ps(src.as_ptr().add(d)), inv_l),
+                        );
+                    }
+                    d += 16;
+                }
+            } else {
+                dst.fill(0.0);
+            }
+        }
+        r += BQ;
+    }
+    r
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,fma,f16c")]
 unsafe fn run_range_f16_direct_avx512(
     t: &StorageTensors<'_>,
     cfg: &SdpaConfig,
@@ -2938,7 +3847,6 @@ unsafe fn run_range_f16_direct_avx512(
     out_base: *mut f32,
     bounds: &[(usize, usize)],
 ) {
-    use std::arch::x86_64::*;
     let [_, kv_heads, kv_seq, head_size] = t.k.shape();
     let v_head_size = t.v.shape()[3];
     let group = t.num_heads / kv_heads;
@@ -2956,12 +3864,7 @@ unsafe fn run_range_f16_direct_avx512(
         unsafe { std::slice::from_raw_parts_mut(out_base.add(off), v_head_size) }
     };
 
-    // L1-tiled Flash-Attention-2 fast path for prefill (`seg_len >= 16`):
-    // widens each 64-key F16 K/V tile once across 16 queries (16× fewer F16
-    // conversions), computes QK^T via 4×4 AVX-512 FMA, and accumulates PV with
-    // register-resident outputs while preserving masked 0 * V NaN/Inf isolation.
     const BQ: usize = 16;
-    const BK: usize = 64;
     let can_flash_tile = head_size > 0
         && v_head_size > 0
         && head_size <= 256
@@ -2969,56 +3872,8 @@ unsafe fn run_range_f16_direct_avx512(
         && head_size.is_multiple_of(16)
         && v_head_size.is_multiple_of(16)
         && kv_seq >= 32;
-    let mut flash_q_stack = [0.0f32; BQ * 128];
-    let mut flash_k_stack = [0.0f32; BK * 128];
-    let mut flash_v_stack = [0.0f32; BK * 128];
-    let mut flash_o_stack = [0.0f32; BQ * 128];
-    let mut flash_q_heap = Vec::new();
-    let mut flash_k_heap = Vec::new();
-    let mut flash_v_heap = Vec::new();
-    let mut flash_o_heap = Vec::new();
-    let flash_q: &mut [f32] = if can_flash_tile {
-        if BQ * head_size <= flash_q_stack.len() {
-            &mut flash_q_stack[..BQ * head_size]
-        } else {
-            flash_q_heap.resize(BQ * head_size, 0.0);
-            &mut flash_q_heap
-        }
-    } else {
-        &mut []
-    };
-    let flash_k: &mut [f32] = if can_flash_tile {
-        if BK * head_size <= flash_k_stack.len() {
-            &mut flash_k_stack[..BK * head_size]
-        } else {
-            flash_k_heap.resize(BK * head_size, 0.0);
-            &mut flash_k_heap
-        }
-    } else {
-        &mut []
-    };
-    let flash_v: &mut [f32] = if can_flash_tile {
-        if BK * v_head_size <= flash_v_stack.len() {
-            &mut flash_v_stack[..BK * v_head_size]
-        } else {
-            flash_v_heap.resize(BK * v_head_size, 0.0);
-            &mut flash_v_heap
-        }
-    } else {
-        &mut []
-    };
-    let flash_o: &mut [f32] = if can_flash_tile {
-        if BQ * v_head_size <= flash_o_stack.len() {
-            &mut flash_o_stack[..BQ * v_head_size]
-        } else {
-            flash_o_heap.resize(BQ * v_head_size, 0.0);
-            &mut flash_o_heap
-        }
-    } else {
-        &mut []
-    };
 
-    let mut q_stack = [0.0f32; 4 * 256];
+    let mut q_stack = [0.0f32; 4 * 128];
     let mut q_heap = Vec::new();
     let q_scaled: &mut [f32] = if 4 * head_size <= q_stack.len() {
         &mut q_stack[..4 * head_size]
@@ -3026,7 +3881,8 @@ unsafe fn run_range_f16_direct_avx512(
         q_heap.resize(4 * head_size, 0.0);
         &mut q_heap
     };
-    let mut scores = Vec::new();
+    let mut scores_stack = [0.0f32; 4 * 256];
+    let mut scores_heap = Vec::new();
 
     let mut seg_start = range.start;
     while seg_start < range.end {
@@ -3036,304 +3892,44 @@ unsafe fn run_range_f16_direct_avx512(
         let kv_head = index % kv_heads;
 
         let mut r = seg_start;
-        if can_flash_tile {
-            let vscale = _mm512_set1_ps(operand_scale);
-            while r + BQ <= seg_end {
-                let mut r_bounds = [(0usize, 0usize); BQ];
-                let mut r_heads = [0usize; BQ];
-                let mut r_queries = [0usize; BQ];
-                let mut b_lo = kv_seq;
-                let mut b_hi = 0usize;
-                for qi in 0..BQ {
-                    let in_group = (r + qi) % group_rows;
-                    let head = kv_head * group + in_group / t.q_seq;
-                    let query = in_group % t.q_seq;
-                    r_heads[qi] = head;
-                    r_queries[qi] = query;
-                    let (lo, hi) = if bounds.is_empty() {
-                        (0, kv_seq)
-                    } else {
-                        bounds[batch * t.q_seq + query]
-                    };
-                    r_bounds[qi] = (lo, hi);
-                    if lo < hi {
-                        b_lo = b_lo.min(lo);
-                        b_hi = b_hi.max(hi);
-                    }
-                    let q_off = t.q_row_offset(batch, head, query, head_size);
-                    let dst = &mut flash_q[qi * head_size..(qi + 1) * head_size];
-                    for col in 0..head_size {
-                        dst[col] = t.q[q_off + col] * operand_scale;
-                    }
-                }
-                if b_lo >= b_hi {
-                    for qi in 0..BQ {
-                        out_row_mut(batch, r_heads[qi], r_queries[qi]).fill(0.0);
-                    }
-                    r += BQ;
-                    continue;
-                }
-                flash_o.fill(0.0);
-                let mut m_vec = [f32::NEG_INFINITY; BQ];
-                let mut l_vec = [0.0f32; BQ];
-                let mut s_tile = [[0.0f32; BK]; BQ];
-
-                let mut k_start = b_lo;
-                let mut fell_back_nonfinite_v = false;
-                while k_start < b_hi {
-                    let tk = (b_hi - k_start).min(BK);
-                    // Widen K tile F16 -> F32 (scaled) once for all 16 queries.
-                    for ki in 0..tk {
-                        let k_f16 =
-                            t.k.f16_row(batch, kv_head, k_start + ki)
-                                .expect("f16 K cache");
-                        let dst = unsafe { flash_k.as_mut_ptr().add(ki * head_size) };
-                        let mut d = 0usize;
-                        while d < head_size {
-                            unsafe {
-                                let kv = _mm512_mul_ps(
-                                    _mm512_cvtph_ps(_mm256_loadu_si256(
-                                        k_f16.as_ptr().add(d).cast(),
-                                    )),
-                                    vscale,
-                                );
-                                _mm512_storeu_ps(dst.add(d), kv);
-                            }
-                            d += 16;
-                        }
-                    }
-
-                    // 4×4 AVX-512 FMA QK^T over `flash_q[16 × D] × flash_k[tk × D]^T`.
-                    for qb in (0..BQ).step_by(4) {
-                        let q_ptr = unsafe { flash_q.as_ptr().add(qb * head_size) };
-                        let mut kb = 0usize;
-                        while kb + 4 <= tk {
-                            let k_ptr = unsafe { flash_k.as_ptr().add(kb * head_size) };
-                            let blk = unsafe { qk_4x4_f32_avx512(q_ptr, k_ptr, head_size) };
-                            for qi in 0..4 {
-                                s_tile[qb + qi][kb] = blk[qi][0];
-                                s_tile[qb + qi][kb + 1] = blk[qi][1];
-                                s_tile[qb + qi][kb + 2] = blk[qi][2];
-                                s_tile[qb + qi][kb + 3] = blk[qi][3];
-                            }
-                            kb += 4;
-                        }
-                        while kb < tk {
-                            let k_ptr = unsafe { flash_k.as_ptr().add(kb * head_size) };
-                            for qi in 0..4 {
-                                let qp = unsafe { q_ptr.add(qi * head_size) };
-                                let mut acc = _mm512_setzero_ps();
-                                let mut d = 0usize;
-                                while d < head_size {
-                                    unsafe {
-                                        acc = _mm512_fmadd_ps(
-                                            _mm512_loadu_ps(qp.add(d)),
-                                            _mm512_loadu_ps(k_ptr.add(d)),
-                                            acc,
-                                        );
-                                    }
-                                    d += 16;
-                                }
-                                s_tile[qb + qi][kb] = _mm512_reduce_add_ps(acc);
-                            }
-                            kb += 1;
-                        }
-                    }
-
-                    // Online softmax over `0..tk` per query.
-                    let mut any_nonzero = false;
-                    for qi in 0..BQ {
-                        let (lo, hi) = r_bounds[qi];
-                        let row_s = &mut s_tile[qi][..tk];
-                        let mut tile_max = f32::NEG_INFINITY;
-                        let causal_limit = cfg.past_seq.saturating_add(r_queries[qi]);
-                        for (ki, slot) in row_s.iter_mut().enumerate().take(tk) {
-                            let key = k_start + ki;
-                            if key < lo || key >= hi {
-                                *slot = f32::NEG_INFINITY;
-                                continue;
-                            }
-                            let score = if simple_score {
-                                *slot
-                            } else {
-                                let mut sc = *slot * post_scale;
-                                if let Some(softcap) = cfg.softcap {
-                                    sc = softcap * (sc / softcap).tanh();
-                                }
-                                if has_bias {
-                                    sc += bias.at(batch, r_heads[qi], r_queries[qi], key);
-                                }
-                                if cfg.causal && key > causal_limit {
-                                    sc = cfg.causal_fill;
-                                }
-                                sc
-                            };
-                            if score.is_nan() {
-                                tile_max = f32::NAN;
-                                *slot = score;
-                                continue;
-                            }
-                            if !tile_max.is_nan() && score > tile_max {
-                                tile_max = score;
-                            }
-                            *slot = score;
-                        }
-                        if tile_max == f32::NEG_INFINITY {
-                            row_s.fill(0.0);
-                            continue;
-                        }
-                        if !tile_max.is_finite() {
-                            m_vec[qi] = f32::NAN;
-                            row_s.fill(0.0);
-                            continue;
-                        }
-                        if m_vec[qi].is_nan() {
-                            row_s.fill(0.0);
-                            continue;
-                        }
-                        let m_prev = m_vec[qi];
-                        let m_new = m_prev.max(tile_max);
-                        if m_prev.is_finite() && m_new > m_prev {
-                            let alpha = (m_prev - m_new).exp();
-                            l_vec[qi] *= alpha;
-                            let o_row = &mut flash_o[qi * v_head_size..(qi + 1) * v_head_size];
-                            let va = _mm512_set1_ps(alpha);
-                            let mut d = 0usize;
-                            while d < v_head_size {
-                                unsafe {
-                                    let ov =
-                                        _mm512_mul_ps(_mm512_loadu_ps(o_row.as_ptr().add(d)), va);
-                                    _mm512_storeu_ps(o_row.as_mut_ptr().add(d), ov);
-                                }
-                                d += 16;
-                            }
-                        }
-                        let tile_sum = unsafe { exp_sub_max_sum_avx512(row_s, m_new) };
-                        m_vec[qi] = m_new;
-                        l_vec[qi] += tile_sum;
-                        if tile_sum != 0.0 {
-                            any_nonzero = true;
-                        }
-                    }
-
-                    if any_nonzero {
-                        // Widen V tile F16 -> F32 once for all 16 queries, while
-                        // checking for any NaN/Inf (`v - v` is NaN iff non-finite).
-                        let mut bad = _mm512_setzero_ps();
-                        for ki in 0..tk {
-                            let v_f16 =
-                                t.v.f16_row(batch, kv_head, k_start + ki)
-                                    .expect("f16 V cache");
-                            let dst = unsafe { flash_v.as_mut_ptr().add(ki * v_head_size) };
-                            let mut d = 0usize;
-                            while d < v_head_size {
-                                unsafe {
-                                    let vv = _mm512_cvtph_ps(_mm256_loadu_si256(
-                                        v_f16.as_ptr().add(d).cast(),
-                                    ));
-                                    bad = _mm512_add_ps(bad, _mm512_sub_ps(vv, vv));
-                                    _mm512_storeu_ps(dst.add(d), vv);
-                                }
-                                d += 16;
-                            }
-                        }
-                        let has_non_finite_v = _mm512_cmp_ps_mask::<_CMP_UNORD_Q>(bad, bad) != 0;
-
-                        if has_non_finite_v {
-                            // Fall back to exact two-pass softmax + `if p != 0.0`
-                            // isolation for this 16-query block so neither
-                            // within-tile nor cross-tile `0 * Inf` rescaling can
-                            // diverge from the global-softmax reference.
-                            fell_back_nonfinite_v = true;
-                            break;
-                        }
-                        if v_head_size == 128 {
-                            for qb in (0..BQ).step_by(2) {
-                                let (o0, o1) = flash_o[qb * 128..(qb + 2) * 128].split_at_mut(128);
-                                unsafe {
-                                    pv_2x128_f32_avx512(
-                                        o0,
-                                        o1,
-                                        &s_tile[qb][..tk],
-                                        &s_tile[qb + 1][..tk],
-                                        flash_v,
-                                        tk,
-                                    );
-                                }
-                            }
-                        } else if v_head_size == 64 {
-                            for qb in (0..BQ).step_by(4) {
-                                unsafe {
-                                    pv_4x64_f32_avx512(
-                                        &mut flash_o[qb * 64..(qb + 4) * 64],
-                                        &s_tile[qb][..tk],
-                                        &s_tile[qb + 1][..tk],
-                                        &s_tile[qb + 2][..tk],
-                                        &s_tile[qb + 3][..tk],
-                                        flash_v,
-                                        tk,
-                                    );
-                                }
-                            }
-                        } else {
-                            for qi in 0..BQ {
-                                let o_row = &mut flash_o[qi * v_head_size..(qi + 1) * v_head_size];
-                                for (ki, &p) in s_tile[qi].iter().enumerate().take(tk) {
-                                    if p != 0.0 {
-                                        let vp = _mm512_set1_ps(p);
-                                        let v_row =
-                                            unsafe { flash_v.as_ptr().add(ki * v_head_size) };
-                                        let mut d = 0usize;
-                                        while d < v_head_size {
-                                            unsafe {
-                                                let ov = _mm512_fmadd_ps(
-                                                    vp,
-                                                    _mm512_loadu_ps(v_row.add(d)),
-                                                    _mm512_loadu_ps(o_row.as_ptr().add(d)),
-                                                );
-                                                _mm512_storeu_ps(o_row.as_mut_ptr().add(d), ov);
-                                            }
-                                            d += 16;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    k_start += tk;
-                }
-
-                if fell_back_nonfinite_v {
-                    // Leave `r` unchanged so the exact two-pass 4-row loop below
-                    // computes this 16-query block with global normalization.
-                    break;
-                }
-
-                // Finalize `O / l` into `output`.
-                for qi in 0..BQ {
-                    let dst = out_row_mut(batch, r_heads[qi], r_queries[qi]);
-                    if m_vec[qi].is_nan() {
-                        dst.fill(f32::NAN);
-                    } else if l_vec[qi] > 0.0 && l_vec[qi].is_finite() {
-                        let inv_l = _mm512_set1_ps(1.0 / l_vec[qi]);
-                        let src = &flash_o[qi * v_head_size..(qi + 1) * v_head_size];
-                        let mut d = 0usize;
-                        while d < v_head_size {
-                            unsafe {
-                                _mm512_storeu_ps(
-                                    dst.as_mut_ptr().add(d),
-                                    _mm512_mul_ps(_mm512_loadu_ps(src.as_ptr().add(d)), inv_l),
-                                );
-                            }
-                            d += 16;
-                        }
-                    } else {
-                        dst.fill(0.0);
-                    }
-                }
-                r += BQ;
+        if t.q_seq == 1
+            && simple_score
+            && seg_start == index * group_rows
+            && seg_end == (index + 1) * group_rows
+            && (2..=8).contains(&group)
+        {
+            let (lo, hi) = if bounds.is_empty() {
+                (0, kv_seq)
+            } else {
+                bounds[batch]
+            };
+            if unsafe {
+                run_gqa_decode_f16_avx512(t, batch, kv_head, group, lo, hi, operand_scale, out_base)
+            } {
+                seg_start = seg_end;
+                continue;
             }
+        }
+        if can_flash_tile && r + BQ <= seg_end {
+            r = unsafe {
+                run_flash_tiles_f16_avx512(
+                    t,
+                    cfg,
+                    bias,
+                    batch,
+                    kv_head,
+                    group,
+                    group_rows,
+                    r,
+                    seg_end,
+                    out_base,
+                    bounds,
+                    post_scale,
+                    operand_scale,
+                    has_bias,
+                    simple_score,
+                )
+            };
         }
         while r + 4 <= seg_end {
             let mut r_bounds = [(0usize, 0usize); 4];
@@ -3371,7 +3967,12 @@ unsafe fn run_range_f16_direct_avx512(
                 r += 4;
                 continue;
             }
-            scores.resize(4 * b_span, 0.0);
+            let scores: &mut [f32] = if 4 * b_span <= scores_stack.len() {
+                &mut scores_stack[..4 * b_span]
+            } else {
+                scores_heap.resize(4 * b_span, 0.0);
+                &mut scores_heap
+            };
             let q0 = &q_scaled[0..head_size];
             let q1 = &q_scaled[head_size..2 * head_size];
             let q2 = &q_scaled[2 * head_size..3 * head_size];
@@ -3416,7 +4017,7 @@ unsafe fn run_range_f16_direct_avx512(
             for i in 0..4 {
                 let (lo, hi) = r_bounds[i];
                 if lo < hi {
-                    softmax_in_place(&mut score_rows[i][lo - b_lo..hi - b_lo], SoftmaxExp::F32);
+                    unsafe { softmax_in_place_avx512(&mut score_rows[i][lo - b_lo..hi - b_lo]) };
                     if b_lo < lo {
                         score_rows[i][0..lo - b_lo].fill(0.0);
                     }
@@ -3498,7 +4099,12 @@ unsafe fn run_range_f16_direct_avx512(
                 q_scaled[col] = t.q[q_off + col] * operand_scale;
             }
             let q_row = &q_scaled[..head_size];
-            scores.resize(span, 0.0);
+            let scores: &mut [f32] = if span <= scores_stack.len() {
+                &mut scores_stack[..span]
+            } else {
+                scores_heap.resize(span, 0.0);
+                &mut scores_heap
+            };
             if simple_score {
                 for key in lo..hi {
                     let k_f16 = t.k.f16_row(batch, kv_head, key).expect("f16 K cache");
@@ -3523,7 +4129,7 @@ unsafe fn run_range_f16_direct_avx512(
                     scores[key - lo] = score;
                 }
             }
-            softmax_in_place(&mut scores[..span], SoftmaxExp::F32);
+            unsafe { softmax_in_place_avx512(&mut scores[..span]) };
             for key in lo..hi {
                 let prob = scores[key - lo];
                 if prob != 0.0 {
@@ -4048,6 +4654,117 @@ mod tests {
                 assert!(
                     (got - want).abs() <= 5e-5,
                     "split-kv decode mismatch at {i}: got={got}, want={want}"
+                );
+            }
+        }
+        // 3b) Single-pass GQA F16 decode (`q_seq=1`, `D=64` group=7 and
+        // `D=128` group=4) with BHSD `past` + rank-3 BSHD `cur` and NaN-poisoned output.
+        for (heads, kv_heads, dim, past_seq) in
+            [(14usize, 2usize, 64usize, 103usize), (16, 4, 128, 71)]
+        {
+            let batch = 1;
+            let q_seq = 1;
+            let kv_seq = past_seq + 1;
+            let q: Vec<f32> = (0..batch * heads * dim)
+                .map(|i| (((i * 19 + 5) % 97) as f32 - 48.0) * 0.02)
+                .collect();
+            let k_full: Vec<f32> = (0..batch * kv_heads * kv_seq * dim)
+                .map(|i| (((i * 31 + 11) % 89) as f32 - 44.0) * 0.02)
+                .collect();
+            let v_full: Vec<f32> = (0..batch * kv_heads * kv_seq * dim)
+                .map(|i| (((i * 13 + 7) % 83) as f32 - 41.0) * 0.02)
+                .collect();
+            let mut k_past_v = Vec::with_capacity(batch * kv_heads * past_seq * dim);
+            let mut v_past_v = Vec::with_capacity(batch * kv_heads * past_seq * dim);
+            let mut k_cur_bshd = Vec::with_capacity(batch * kv_heads * dim);
+            let mut v_cur_bshd = Vec::with_capacity(batch * kv_heads * dim);
+            for h in 0..kv_heads {
+                let h_off = h * kv_seq * dim;
+                k_past_v.extend_from_slice(&k_full[h_off..h_off + past_seq * dim]);
+                v_past_v.extend_from_slice(&v_full[h_off..h_off + past_seq * dim]);
+                k_cur_bshd.extend_from_slice(&k_full[h_off + past_seq * dim..h_off + kv_seq * dim]);
+                v_cur_bshd.extend_from_slice(&v_full[h_off + past_seq * dim..h_off + kv_seq * dim]);
+            }
+            let k_past = Owned::f16(&[batch, kv_heads, past_seq, dim], &k_past_v);
+            let v_past = Owned::f16(&[batch, kv_heads, past_seq, dim], &v_past_v);
+            let k_cur = Owned::f16(&[batch, 1, kv_heads * dim], &k_cur_bshd);
+            let v_cur = Owned::f16(&[batch, 1, kv_heads * dim], &v_cur_bshd);
+            let (kpv, vpv, kcv, vcv) = (k_past.view(), v_past.view(), k_cur.view(), v_cur.view());
+            let cache_k = Cache::new(&kcv, Some(&kpv), "K", Some(kv_heads)).unwrap();
+            let cache_v = Cache::new(&vcv, Some(&vpv), "V", Some(kv_heads)).unwrap();
+
+            let k_full_f16 = Owned::f16(&[batch, kv_heads, kv_seq, dim], &k_full);
+            let v_full_f16 = Owned::f16(&[batch, kv_heads, kv_seq, dim], &v_full);
+            let (kfv, vfv) = (k_full_f16.view(), v_full_f16.view());
+            let k_ref = to_dense_f32_widen("ref_k", &kfv).unwrap();
+            let v_ref = to_dense_f32_widen("ref_v", &vfv).unwrap();
+            let cfg = SdpaConfig {
+                scale: ScaleMode::SplitSqrt(1.0 / (dim as f32).sqrt()),
+                softcap: None,
+                causal: false,
+                past_seq,
+                causal_fill: f32::NEG_INFINITY,
+            };
+            let reference = SdpaTensors {
+                q: &q,
+                k: &k_ref,
+                v: &v_ref,
+                batch,
+                num_heads: heads,
+                num_kv_heads: kv_heads,
+                q_seq,
+                kv_seq,
+                head_size: dim,
+                v_head_size: dim,
+            };
+            let mut expected = vec![0.0f32; batch * heads * dim];
+            sdpa_f32(
+                &reference,
+                &cfg,
+                &super::super::NoBias,
+                &NoMask,
+                &mut expected,
+                None,
+            );
+
+            let tensors = StorageTensors {
+                q: &q,
+                q_bshd: true,
+                y_bshd: true,
+                num_heads: heads,
+                q_seq,
+                k: &cache_k,
+                v: &cache_v,
+                compute_precision: KvComputePrecision::Storage,
+            };
+            let plan = StoragePlan::new(
+                [batch, heads, q_seq, dim],
+                cache_k.shape(),
+                cache_v.shape(),
+                false,
+            )
+            .unwrap();
+            let bytes = plan.requirement().capacity.minimum() as usize;
+            let mut backing = vec![0u64; bytes.div_ceil(8)];
+            let mut actual = vec![f32::NAN; expected.len()];
+            execute_plan(
+                &plan,
+                &tensors,
+                &cfg,
+                &super::super::NoBias,
+                &mut actual,
+                None,
+                &[(0, kv_seq)],
+                Some(WorkspaceView::new(
+                    DevicePtrMut(backing.as_mut_ptr().cast()),
+                    bytes,
+                )),
+            )
+            .unwrap();
+            for (i, (&got, &want)) in actual.iter().zip(&expected).enumerate() {
+                assert!(
+                    (got - want).abs() <= 5e-5,
+                    "gqa decode D={dim} mismatch at {i}: got={got}, want={want}"
                 );
             }
         }

@@ -375,6 +375,27 @@ impl Executor {
                     unsafe { std::slice::from_raw_parts(borrowed.as_ptr().cast::<u8>(), len) };
                 self.ep.copy_from_host(src, &mut owned)?;
                 owned
+            } else if let Some(logical_len) = self.buffer_logical_lens.remove(&root) {
+                // Bucketed internal host buffers carry uninitialized trailing
+                // padding past `logical_len`; materialize an exact-sized owner
+                // before promoting to shared sequence storage so `host_bytes`
+                // never forms a `&[u8]` over unwritten padding.
+                let bucketed =
+                    self.buffers
+                        .remove(&root)
+                        .ok_or_else(|| SessionError::SequenceOp {
+                            op: "Sequence".to_string(),
+                            reason: format!("tensor value#{} has no live backing buffer", vid.0),
+                        })?;
+                let mut owned = self.ep.allocate(logical_len.max(1), bucketed.alignment())?;
+                // SAFETY: only host-accessible buffers are bucketed, and
+                // `logical_len <= bucketed.len()` covers the initialized bytes.
+                let src = unsafe {
+                    std::slice::from_raw_parts(bucketed.as_ptr().cast::<u8>(), logical_len)
+                };
+                self.ep.copy_from_host(src, &mut owned)?;
+                self.ep.deallocate(bucketed)?;
+                owned
             } else {
                 self.buffers
                     .remove(&root)
@@ -569,6 +590,7 @@ impl Executor {
         }
         self.shared_buffers.remove(&vid);
         self.buffer_shapes.remove(&vid);
+        self.buffer_logical_lens.remove(&vid);
         self.views.remove(&vid);
         resolved.insert(vid, elem.shape.clone());
         self.value_dtypes.insert(vid, elem.dtype);
@@ -632,6 +654,7 @@ impl Executor {
                     self.ep.deallocate(old)?;
                 }
                 self.shared_buffers.remove(&vid);
+                self.buffer_logical_lens.remove(&vid);
                 let buffer = self
                     .ep
                     .allocate(need, TensorLayout::contiguous().alignment)?;

@@ -52,6 +52,7 @@ const ROWS8_MINS: usize = 128;
 const ROWS8_QUANTS: usize = 192;
 
 pub(super) type Rows8Dot = fn(&[u8], &[u8]) -> [f32; ROWS8];
+pub(super) type Rows16Dot = fn(&[u8], &[u8], &[u8]) -> ([f32; ROWS8], [f32; ROWS8]);
 pub(super) type Rows16Gemm4Dot =
     fn(&[u8], &[u8], [&[u8]; GEMM_ROWS]) -> [[f32; 2 * ROWS8]; GEMM_ROWS];
 pub(super) type Rows16Gemm8Dot =
@@ -92,10 +93,9 @@ pub(super) fn repack_q4_k_rows8(
         return Ok(());
     }
     let stride = blocks * Q4_K_BYTES;
-    for (group_index, group) in target
-        .chunks_exact_mut(blocks * Q4_K_ROWS8_BYTES)
-        .enumerate()
-    {
+    let num_groups = n / ROWS8;
+    let group_stride = blocks * Q4_K_ROWS8_BYTES;
+    let repack_group = |group_index: usize, group: &mut [u8]| {
         for (block, out) in group.chunks_exact_mut(Q4_K_ROWS8_BYTES).enumerate() {
             for lane in 0..ROWS8 {
                 let row = group_index * ROWS8 + lane;
@@ -114,6 +114,33 @@ pub(super) fn repack_q4_k_rows8(
                     }
                 }
             }
+        }
+    };
+    if num_groups >= 16
+        && crate::kernels::decoded_projection::active_projection_pool_width() > 1
+        && !crate::kernels::decoded_projection::in_explicit_rayon_pool()
+    {
+        #[derive(Clone, Copy)]
+        struct SendMutU8(*mut u8);
+        // SAFETY: each group writes strictly disjoint `[g * group_stride..(g + 1) * group_stride]`.
+        unsafe impl Send for SendMutU8 {}
+        unsafe impl Sync for SendMutU8 {}
+
+        let dst_base = SendMutU8(target.as_mut_ptr());
+        let grain = (num_groups / 32).max(1);
+        crate::task_runtime::for_each_range(num_groups, grain, |start, end| {
+            let p = dst_base;
+            for g in start..end {
+                // SAFETY: `g < num_groups` and ranges are disjoint across tasks.
+                let group = unsafe {
+                    std::slice::from_raw_parts_mut(p.0.add(g * group_stride), group_stride)
+                };
+                repack_group(g, group);
+            }
+        });
+    } else {
+        for (group_index, group) in target.chunks_exact_mut(group_stride).enumerate() {
+            repack_group(group_index, group);
         }
     }
     Ok(())
@@ -185,6 +212,14 @@ pub(super) fn rows8_dot() -> Rows8Dot {
         }
     }
     q4_k_rows8_scalar
+}
+
+pub(super) fn rows16_dot() -> Option<Rows16Dot> {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512_vnni() {
+        return Some(q4_k_rows16_avx512_dispatch);
+    }
+    None
 }
 
 /// Scalar reference for the prefill tile: each activation row independently
@@ -1317,6 +1352,113 @@ mod avx512_vnni {
         out
     }
 
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+    pub(super) unsafe fn q4_k_rows16(
+        g0: &[u8],
+        g1: &[u8],
+        activations: &[u8],
+    ) -> ([f32; ROWS8], [f32; ROWS8]) {
+        let nibbles = _mm256_set1_epi8(0x0f);
+        let ones = _mm256_set1_epi16(1);
+        let zero = _mm512_setzero_si512();
+        let idx: [__m512i; 8] = std::array::from_fn(|t| {
+            let t = t as i32;
+            _mm512_setr_epi32(
+                t,
+                t,
+                t,
+                t,
+                t,
+                t,
+                t,
+                t,
+                t + 8,
+                t + 8,
+                t + 8,
+                t + 8,
+                t + 8,
+                t + 8,
+                t + 8,
+                t + 8,
+            )
+        });
+        let mut sums0 = _mm256_setzero_ps();
+        let mut sums1 = _mm256_setzero_ps();
+        for ((b0, b1), activation) in g0
+            .chunks_exact(Q4_K_ROWS8_BYTES)
+            .zip(g1.chunks_exact(Q4_K_ROWS8_BYTES))
+            .zip(activations.chunks_exact(ACTIVATION_BYTES))
+        {
+            let mut scaled0 = zero;
+            let mut scaled1 = zero;
+            for pair in 0..4 {
+                let mut acc0 = zero;
+                let mut acc1 = zero;
+                let a_raw = unsafe { load512(activation, 4 + 64 * pair) };
+                for (t, &perm) in idx.iter().enumerate() {
+                    let a = _mm512_permutexvar_epi32(perm, a_raw);
+                    let off = ROWS8_QUANTS + (pair * 8 + t) * 32;
+                    let p0 = unsafe { load256(b0, off) };
+                    let q0 = _mm512_inserti64x4::<1>(
+                        _mm512_castsi256_si512(_mm256_and_si256(p0, nibbles)),
+                        _mm256_and_si256(_mm256_srli_epi16::<4>(p0), nibbles),
+                    );
+                    acc0 = _mm512_dpbusd_epi32(acc0, q0, a);
+                    let p1 = unsafe { load256(b1, off) };
+                    let q1 = _mm512_inserti64x4::<1>(
+                        _mm512_castsi256_si512(_mm256_and_si256(p1, nibbles)),
+                        _mm256_and_si256(_mm256_srli_epi16::<4>(p1), nibbles),
+                    );
+                    acc1 = _mm512_dpbusd_epi32(acc1, q1, a);
+                }
+                let s0 = _mm512_cvtepu8_epi32(unsafe {
+                    _mm_loadu_si128(b0.as_ptr().add(ROWS8_SCALES + 16 * pair).cast())
+                });
+                let s1 = _mm512_cvtepu8_epi32(unsafe {
+                    _mm_loadu_si128(b1.as_ptr().add(ROWS8_SCALES + 16 * pair).cast())
+                });
+                scaled0 = _mm512_add_epi32(scaled0, _mm512_mullo_epi32(acc0, s0));
+                scaled1 = _mm512_add_epi32(scaled1, _mm512_mullo_epi32(acc1, s1));
+            }
+            let sc0 = unsafe { fold512_to_256(scaled0) };
+            let sc1 = unsafe { fold512_to_256(scaled1) };
+            let min0 = unsafe {
+                let mp = load_rows8_mins_pairs(b0);
+                rows8_minimum_vnni(&mp, activation, ones)
+            };
+            let min1 = unsafe {
+                let mp = load_rows8_mins_pairs(b1);
+                rows8_minimum_vnni(&mp, activation, ones)
+            };
+            let d_act = _mm256_set1_ps(activation_scale(activation));
+            let d0 = unsafe { _mm256_loadu_ps(b0.as_ptr().cast()) };
+            let dmin0 = unsafe { _mm256_loadu_ps(b0.as_ptr().add(32).cast()) };
+            let d1 = unsafe { _mm256_loadu_ps(b1.as_ptr().cast()) };
+            let dmin1 = unsafe { _mm256_loadu_ps(b1.as_ptr().add(32).cast()) };
+            sums0 = _mm256_add_ps(
+                sums0,
+                _mm256_sub_ps(
+                    _mm256_mul_ps(_mm256_mul_ps(d_act, d0), _mm256_cvtepi32_ps(sc0)),
+                    _mm256_mul_ps(_mm256_mul_ps(d_act, dmin0), _mm256_cvtepi32_ps(min0)),
+                ),
+            );
+            sums1 = _mm256_add_ps(
+                sums1,
+                _mm256_sub_ps(
+                    _mm256_mul_ps(_mm256_mul_ps(d_act, d1), _mm256_cvtepi32_ps(sc1)),
+                    _mm256_mul_ps(_mm256_mul_ps(d_act, dmin1), _mm256_cvtepi32_ps(min1)),
+                ),
+            );
+        }
+        let mut out0 = [0f32; ROWS8];
+        let mut out1 = [0f32; ROWS8];
+        unsafe {
+            _mm256_storeu_ps(out0.as_mut_ptr(), sums0);
+            _mm256_storeu_ps(out1.as_mut_ptr(), sums1);
+        }
+        (out0, out1)
+    }
+
     #[inline]
     #[target_feature(enable = "avx512f,avx512vl,avx2")]
     unsafe fn hsum4_512_to_128(a0: __m512i, a1: __m512i, a2: __m512i, a3: __m512i) -> __m128i {
@@ -1968,6 +2110,17 @@ fn q4_k_tile_avx512_dispatch(weights: [&[u8]; TILE], activations: &[u8]) -> [f32
 }
 
 #[cfg(target_arch = "x86_64")]
+#[cfg(target_arch = "x86_64")]
+fn q4_k_rows16_avx512_dispatch(
+    g0: &[u8],
+    g1: &[u8],
+    activations: &[u8],
+) -> ([f32; ROWS8], [f32; ROWS8]) {
+    // SAFETY: `rows16_dot` verified AVX-512F/BW/VL/VNNI.
+    unsafe { avx512_vnni::q4_k_rows16(g0, g1, activations) }
+}
+
+#[cfg(target_arch = "x86_64")]
 fn q4_k_rows8_avx512_dispatch(group: &[u8], activations: &[u8]) -> [f32; ROWS8] {
     // SAFETY: selected only after runtime AVX-512 VNNI detection.
     unsafe { avx512_vnni::q4_k_rows8(group, activations) }
@@ -2222,11 +2375,15 @@ pub(super) fn project_rows8(
     scratch: &mut ProjectionScratch<'_>,
     output: &mut [f32],
 ) -> Result<()> {
-    if KFormat::from_format(format)? != KFormat::Q4K || q4_k_rows8_bytes(k, n) != Some(rows8.len())
-    {
+    let k_fmt = KFormat::from_format(format)?;
+    let expected_bytes = match k_fmt {
+        KFormat::Q4K => q4_k_rows8_bytes(k, n),
+        KFormat::Q6K => super::q6_k_rows8::q6_k_rows8_bytes(k, n),
+    };
+    if expected_bytes != Some(rows8.len()) {
         return Err(error(format!(
-            "q8_k rows8 projection requires a gguf:q4_k weight and its {}-byte repack for K={k}, N={n}, got format {format:?} and {} bytes; repack with repack_q4_k_rows8 or use the original layout",
-            q4_k_rows8_bytes(k, n).unwrap_or(0),
+            "q8_k rows8 projection requires a gguf:q4_k or gguf:q6_k weight and its {}-byte repack for K={k}, N={n}, got format {format:?} and {} bytes; repack with rows8 or use the original layout",
+            expected_bytes.unwrap_or(0),
             rows8.len()
         )));
     }

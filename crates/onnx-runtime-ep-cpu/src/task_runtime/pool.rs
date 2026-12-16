@@ -305,6 +305,7 @@ fn pool_ready_timeout() -> Duration {
 /// are each written by every participant of a dispatch; sharing a line would
 /// turn one fan-out into three lines' worth of coherency traffic per task.
 #[repr(align(128))]
+#[derive(Default)]
 struct Padded<T>(T);
 
 /// A type-erased fan-out body: run one task index.
@@ -406,7 +407,7 @@ pub struct PoolCounters {
 #[derive(Default)]
 struct AtomicCounters {
     dispatches: AtomicU64,
-    tasks: AtomicU64,
+    tasks: Padded<AtomicU64>,
     tasks_by_dispatcher: AtomicU64,
     slot_exhausted: AtomicU64,
     straggler_waits: AtomicU64,
@@ -421,7 +422,7 @@ impl AtomicCounters {
     fn snapshot(&self) -> PoolCounters {
         PoolCounters {
             dispatches: self.dispatches.load(Ordering::Relaxed),
-            tasks: self.tasks.load(Ordering::Relaxed),
+            tasks: self.tasks.0.load(Ordering::Relaxed),
             tasks_by_dispatcher: self.tasks_by_dispatcher.load(Ordering::Relaxed),
             slot_exhausted: self.slot_exhausted.load(Ordering::Relaxed),
             straggler_waits: self.straggler_waits.load(Ordering::Relaxed),
@@ -447,6 +448,11 @@ struct Shared {
     /// life of a job, so a worker that has drained every claimable task would
     /// otherwise re-scan in a tight loop until the last straggler finished.
     epoch: Padded<AtomicU32>,
+    /// Number of workers currently entering or inside `atomic_wait::wait`.
+    /// Paired with `epoch` via `SeqCst` so `dispatch` skips `wake_all` (a
+    /// kernel/ntdll futex wake) whenever every worker is already spinning,
+    /// without risking a lost wakeup.
+    parked: Padded<AtomicUsize>,
     shutdown: AtomicBool,
     ready: AtomicUsize,
     counters: AtomicCounters,
@@ -556,7 +562,7 @@ impl Shared {
             // `Release` the dispatcher's `Acquire` pairs with, so a snapshot
             // taken after a fan-out returns can never be missing one of its
             // tasks.
-            self.counters.tasks.fetch_add(1, Ordering::Relaxed);
+            self.counters.tasks.0.fetch_add(1, Ordering::Relaxed);
             slot.remaining.0.fetch_sub(1, Ordering::Release);
             ran += 1;
         }
@@ -610,11 +616,18 @@ impl Shared {
                 continue;
             }
 
-            // Genuinely idle: give the core back. `atomic_wait::wait` re-checks
-            // the epoch under the futex guard, so a publish racing this arm
-            // returns immediately instead of sleeping through the wake.
+            // Genuinely idle: give the core back. Announce in `parked` with
+            // `SeqCst` before re-checking `epoch` (`SeqCst`) so any concurrent
+            // `dispatch` (which increments `epoch` with `SeqCst` before loading
+            // `parked` with `SeqCst`) either wakes us or makes us skip `wait`.
             self.counters.parks.fetch_add(1, Ordering::Relaxed);
-            atomic_wait::wait(&self.epoch.0, last_epoch);
+            self.parked.0.fetch_add(1, Ordering::SeqCst);
+            if self.epoch.0.load(Ordering::SeqCst) == last_epoch
+                && !self.shutdown.load(Ordering::Acquire)
+            {
+                atomic_wait::wait(&self.epoch.0, last_epoch);
+            }
+            self.parked.0.fetch_sub(1, Ordering::Relaxed);
             // The window did not pay for itself; shrink it so a mostly-idle
             // process converges on parking rather than on burning a core.
             spin_window = (spin_window / 2).max(MIN_SPIN);
@@ -798,6 +811,7 @@ impl TaskPool {
             free: AtomicU32::new((1u32 << SLOT_COUNT) - 1),
             active: Padded(AtomicU32::new(0)),
             epoch: Padded(AtomicU32::new(0)),
+            parked: Padded(AtomicUsize::new(0)),
             shutdown: AtomicBool::new(false),
             ready: AtomicUsize::new(0),
             counters: AtomicCounters::default(),
@@ -1046,8 +1060,10 @@ impl TaskPool {
         slot.claim.0.store(total as isize, Ordering::Release);
         let bit = 1u32 << index;
         self.shared.active.0.fetch_or(bit, Ordering::Release);
-        self.shared.epoch.0.fetch_add(1, Ordering::Release);
-        atomic_wait::wake_all(&self.shared.epoch.0);
+        self.shared.epoch.0.fetch_add(1, Ordering::SeqCst);
+        if self.shared.parked.0.load(Ordering::SeqCst) != 0 {
+            atomic_wait::wake_all(&self.shared.epoch.0);
+        }
         self.shared
             .counters
             .dispatches

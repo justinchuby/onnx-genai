@@ -440,8 +440,7 @@ fn rows8_banks(
         .zip(formats)
         .zip(dims)
         .map(|((dot, &format), &(k, n))| {
-            dot.filter(|dot| dot.arithmetic() == ActivationArithmetic::Q8K)
-                .and_then(|_| Rows8Bank::new(memory.clone(), format, k, n))
+            dot.and_then(|dot| Rows8Bank::new(memory.clone(), dot.arithmetic(), format, k, n))
         })
         .collect::<Vec<_>>()
         .into()
@@ -1767,7 +1766,75 @@ impl BlockQuantizedSwiGluKernel {
             }
         };
 
-        let compute_swiglu_strip = |col_start: usize, col_len: usize| -> Result<()> {
+        let compute_swiglu_strip_m1 = |col_start: usize, col_len: usize| -> Result<()> {
+            let ptr = stage1_send;
+            if let (Some(gb), Some(ub)) = (gate_bank, up_bank)
+                && let (Some(rg), Some(ru)) = (gb.rows8, ub.rows8)
+                && gb.row_bytes == ub.row_bytes
+            {
+                let (acts, stride) = x_quant.rows(gb.dot.arithmetic());
+                if gb.dot.try_swiglu_strip_m1_rows8(
+                    ub.dot,
+                    gb.packed,
+                    rg,
+                    ub.packed,
+                    ru,
+                    gb.row_bytes,
+                    self.n_ff,
+                    b_gate.as_deref(),
+                    b_up.as_deref(),
+                    acts,
+                    stride,
+                    col_start,
+                    col_len,
+                    ptr.0,
+                )? {
+                    return Ok(());
+                }
+            }
+            let mut gate_tile = [0.0f32; SUB_COLS];
+            let mut up_tile = [0.0f32; SUB_COLS];
+            let mut silu_tile = [0.0f32; SUB_COLS];
+            let mut c0 = col_start;
+            let col_end = col_start + col_len;
+            while c0 < col_end {
+                let sub = (col_end - c0).min(SUB_COLS);
+                project_tile(
+                    gate_bank,
+                    self.fmt_gate,
+                    gate_meta,
+                    b_gate.as_deref(),
+                    0,
+                    1,
+                    c0,
+                    sub,
+                    gate_tile.as_mut_ptr(),
+                )?;
+                project_tile(
+                    up_bank,
+                    self.fmt_up,
+                    up_meta,
+                    b_up.as_deref(),
+                    0,
+                    1,
+                    c0,
+                    sub,
+                    up_tile.as_mut_ptr(),
+                )?;
+                silu_f32_chunk(&gate_tile[..sub], &mut silu_tile[..sub]);
+                // SAFETY: Each tile owns disjoint columns `c0..c0 + sub`.
+                unsafe {
+                    let dst = ptr.0.add(c0);
+                    for c in 0..sub {
+                        dst.add(c).write(silu_tile[c] * up_tile[c]);
+                    }
+                }
+                c0 += sub;
+            }
+            Ok(())
+        };
+
+        let compute_swiglu_strip_multirow = |col_start: usize, col_len: usize| -> Result<()> {
             let mut gate_tile = [0.0f32; ROW_STEP * SUB_COLS];
             let mut up_tile = [0.0f32; ROW_STEP * SUB_COLS];
             let mut silu_tile = [0.0f32; ROW_STEP * SUB_COLS];
@@ -1825,6 +1892,14 @@ impl BlockQuantizedSwiGluKernel {
                 c0 += sub;
             }
             Ok(())
+        };
+
+        let compute_swiglu_strip = |col_start: usize, col_len: usize| -> Result<()> {
+            if rows == 1 {
+                compute_swiglu_strip_m1(col_start, col_len)
+            } else {
+                compute_swiglu_strip_multirow(col_start, col_len)
+            }
         };
 
         if let Some(chunk_cols) =
@@ -3835,11 +3910,10 @@ mod tests {
             .iter()
             .map(|s| [(s[1] * s[2]) as i64, s[2] as i64, 1])
             .collect();
-        let rows8_total: usize = [0usize, 2]
-            .iter()
-            .map(|&b| q8_k_rows8::bytes(q4k, k, ns[b]).unwrap())
+        let rows8_total: usize = (0..ns.len())
+            .map(|b| q8_k_rows8::bytes(formats[b], k, ns[b]).unwrap())
             .sum();
-        assert!(q8_k_rows8::bytes(BlockFormat::Q6K, k, ns[1]).is_none());
+        assert!(q8_k_rows8::bytes(BlockFormat::Q6K, k, 7).is_none());
 
         for rows in [1usize, 6] {
             let x = rand_f32(rows * k, 2310 + rows as u64);
@@ -3888,11 +3962,7 @@ mod tests {
                 let reference: Vec<u32> = reference.iter().map(|v| v.to_bits()).collect();
                 assert_eq!(bits, &reference, "bank {b} rows={rows}");
             }
-            assert!(
-                streamed_kernel.rows8[1].is_none(),
-                "Q6_K banks are not rows8-eligible"
-            );
-            for b in [0usize, 2] {
+            for b in 0..ns.len() {
                 assert_eq!(streamed_kernel.rows8[b].as_ref().unwrap().stats(), (0, 0));
             }
 
@@ -3907,16 +3977,19 @@ mod tests {
                 kernel.set_constant_inputs(&constant);
                 assert_eq!(run(&kernel), streamed, "rows={rows}");
                 assert_eq!(run(&kernel), streamed, "rows={rows}");
-                for b in [0usize, 2] {
+                for b in 0..ns.len() {
                     let bank = kernel.rows8[b].as_ref().unwrap();
-                    assert_eq!(bank.stats(), (1, q8_k_rows8::bytes(q4k, k, ns[b]).unwrap()));
+                    assert_eq!(
+                        bank.stats(),
+                        (1, q8_k_rows8::bytes(formats[b], k, ns[b]).unwrap())
+                    );
                     assert_eq!(bank.activity(), (1, 1));
                 }
                 assert_eq!(exact.used(Tier::Host), rows8_total as u64);
             }
             assert_eq!(exact.used(Tier::Host), 0);
 
-            // One byte short: the second eligible bank declines before
+            // One byte short: the final eligible bank declines before
             // building; it falls back to original-layout tiles, same bits.
             let short = LedgerGovernor::new(LeaseLedger::new(0, rows8_total as u64 - 1, 0));
             let memory = crate::DerivedWeightMemory::governed(&short, HolderId::new(22)).unwrap();
