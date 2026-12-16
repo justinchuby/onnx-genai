@@ -54,11 +54,13 @@ half = { workspace = true }
 rayon = "1"
 num-traits = "0.2"
 smallvec = { workspace = true }
-libc = "0.2"
 # Pure-Rust libm (no FFI, no `cc`): supplies the correctly-rounded `erf` used by
 # the `Erf` op and the fused `Gelu` kernel. A polynomial approximation was ~1e-9
 # off near zero and failed the upstream conformance suite's tight tolerance.
 libm = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [build-dependencies]
 cc = "1"

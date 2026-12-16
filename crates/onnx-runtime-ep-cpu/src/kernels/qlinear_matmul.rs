@@ -825,7 +825,7 @@ fn requantize_portable_row(
     requantize_portable_row_uninit(accumulators, scales, zero, dtype, uninit);
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(not(target_arch = "aarch64"), unix)))]
 #[inline]
 fn requantize_per_row_portable_row(
     accumulators: &[i32],

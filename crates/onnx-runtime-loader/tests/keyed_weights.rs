@@ -425,6 +425,19 @@ fn diagnoses_mapping_and_metadata_errors() {
     }
 }
 
+fn attach_nested_subgraph(
+    graph: &mut onnx_runtime_ir::Graph,
+    attribute: &str,
+    body: onnx_runtime_ir::Graph,
+) -> onnx_runtime_ir::NodeId {
+    let owner = onnx_runtime_ir::NodeId(0);
+    if !graph.nodes().contains(owner) {
+        graph.insert_node(onnx_runtime_ir::Node::new(owner, "If", vec![], vec![]));
+    }
+    graph.set_subgraph(owner, attribute, body);
+    owner
+}
+
 fn typed_keyed_graph(
     name: &str,
     dtype: onnx_runtime_ir::DataType,
@@ -488,8 +501,8 @@ fn typed_graph_keyed_gguf_uses_original_admitted_map_and_nested_weight_windows()
             dims: vec![36],
         },
     );
-    graph.set_subgraph(
-        onnx_runtime_ir::NodeId(0),
+    attach_nested_subgraph(
+        &mut graph,
         "nested",
         typed_keyed_graph("matrix", DataType::Float32, &[2, 3]),
     );
@@ -615,8 +628,8 @@ fn typed_graph_keyed_weights_refuse_unused_rename_invalid_range_and_nested_confl
     .unwrap_err();
     assert!(error.to_string().contains("external window"), "{error}");
     let mut graph = typed_keyed_graph("matrix", DataType::Float32, &[2, 3]);
-    graph.set_subgraph(
-        onnx_runtime_ir::NodeId(0),
+    attach_nested_subgraph(
+        &mut graph,
         "nested",
         typed_keyed_graph("matrix", DataType::Float32, &[3, 2]),
     );
@@ -692,8 +705,8 @@ fn typed_graph_keyed_weights_preserve_coarse_depth_and_inline_limits_and_explici
     );
     let mut nested = graph.clone();
     let mut middle = graph.clone();
-    middle.set_subgraph(onnx_runtime_ir::NodeId(0), "inner", graph);
-    nested.set_subgraph(onnx_runtime_ir::NodeId(0), "middle", middle);
+    attach_nested_subgraph(&mut middle, "inner", graph);
+    attach_nested_subgraph(&mut nested, "middle", middle);
     let limits = OnnxLoadLimits {
         nesting_depth: std::num::NonZeroUsize::new(1).unwrap(),
         ..Default::default()
