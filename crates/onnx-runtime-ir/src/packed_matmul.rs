@@ -254,6 +254,29 @@ pub struct PackedMatMul {
     pub declared_arithmetic: Option<crate::packed_arithmetic::ActivationArithmetic>,
 }
 
+/// Verify and parse a `pkg.gguf::MulMat` packed-weight projection call against
+/// the exact entry in `graph.model_functions` (checking declaration-key match,
+/// canonical `FunctionProto`, absence of primitive shadowing, and exact by-name
+/// executable IR `body` equivalence).
+pub(crate) fn verified_packed_mul_mat(
+    graph: &Graph,
+    node: &Node,
+) -> Option<crate::gguf_functions::PackedMulMatSpec> {
+    if node.domain() != crate::gguf_functions::DOMAIN
+        || node.op_type != crate::gguf_functions::PACKED_MUL_MAT
+        || !node.attributes.is_empty()
+    {
+        return None;
+    }
+    let key = crate::ModelFunctionKey::from_node(node);
+    let (func, _) =
+        crate::gguf_functions::verify_model_function_in_catalog(&graph.model_functions, &key)?;
+    match crate::gguf_functions::parse_for_function(node, &func.declaration)? {
+        crate::gguf_functions::VerifiedGgufOp::PackedMulMat(spec) => Some(spec),
+        _ => None,
+    }
+}
+
 impl PackedMatMul {
     pub fn recognize(
         graph: &Graph,
@@ -264,98 +287,6 @@ impl PackedMatMul {
         Self::recognize_impl(graph, matmul, captured, block_layout, true)
     }
 
-    /// Recognize a `pkg.nxrt._private::PackedMatMul` node specialized from a
-    /// portable `pkg.gguf` packed matmul function so provider-level passes can
-    /// lower it to `BlockQuantizedMatMul` and apply provider fusions.
-    pub fn recognize_packed_node(
-        graph: &Graph,
-        node: &Node,
-        block_layout: impl Fn(&str) -> Option<(usize, usize)>,
-        require_initializer: bool,
-        allow_half_compute: bool,
-    ) -> Result<Self, &'static str> {
-        if node.domain() != crate::RUNTIME_DOMAIN
-            || node.op_type != OP
-            || !node.overload.is_empty()
-            || node.has_runtime_artifact()
-        {
-            return Err("expected pkg.nxrt._private::PackedMatMul");
-        }
-        let [Some(activation), Some(weight)] = node.inputs.as_slice() else {
-            return Err("PackedMatMul requires two inputs");
-        };
-        let [Some(output)] = node.outputs.as_slice() else {
-            return Err("PackedMatMul requires one output");
-        };
-        if !node.attributes.keys().all(|s| {
-            matches!(s.as_str(), "format" | "shape" | "output_dtype")
-                || crate::packed_arithmetic::is_attribute(s)
-        }) {
-            return Err("PackedMatMul carries unrecognized attributes");
-        }
-        let declared_arithmetic = crate::packed_arithmetic::ActivationArithmetic::declared(node)
-            .map_err(|_| "invalid declared packed activation arithmetic")?;
-        let metadata = crate::dequantize_packed::Metadata::from_node(node)
-            .map_err(|_| "invalid PackedMatMul attributes")?;
-        let [n, k] = *metadata.shape() else {
-            return Err("packed GGUF weights must declare [N,K]");
-        };
-        if n == 0 || k == 0 {
-            return Err("packed GGUF fuse requires nonempty [N,K]");
-        }
-        let dtype_ok = |dt: DataType| {
-            dt == DataType::Float32
-                || (allow_half_compute && matches!(dt, DataType::Float16 | DataType::BFloat16))
-        };
-        if !dtype_ok(metadata.dtype()) {
-            return Err("packed GGUF weight output_dtype is unsupported by target");
-        }
-        let format = metadata.format().name();
-        let (width, bytes) =
-            block_layout(format).ok_or("device cannot execute this packed GGUF layout")?;
-        if (width, bytes) != metadata.format().block()
-            || !k.is_multiple_of(width)
-            || graph.value(*weight).dtype() != DataType::Uint8
-            || as_static_shape(graph.value(*weight).shape()).as_deref()
-                != Some(&[metadata.packed_bytes()])
-            || require_initializer && !graph.is_constant_initializer(*weight)
-        {
-            return Err(
-                "packed GGUF weights must be UINT8 with complete blocks along K and, when required, an immutable initializer",
-            );
-        }
-        let a = graph.value(*activation);
-        let y = graph.value(*output);
-        if !graph.value_type_is_known(*activation)
-            || !graph.value_type_is_known(*output)
-            || !dtype_ok(a.dtype())
-            || a.dtype() != y.dtype()
-            || y.dtype() != metadata.dtype()
-        {
-            return Err(
-                "packed GGUF MatMul activation/result/output_dtype must match and be supported by target",
-            );
-        }
-        let Some((Dim::Static(depth), leading)) = a.shape().split_last() else {
-            return Err("activation must have known nonzero rank and K");
-        };
-        if *depth != k {
-            return Err("activation K does not match packed RHS");
-        }
-        Ok(Self {
-            activation: *activation,
-            weight: *weight,
-            output: *output,
-            removed: Vec::new(),
-            k,
-            n,
-            single_row: leading.iter().all(|d| *d == Dim::Static(1)),
-            format: format.to_owned(),
-            packed_shape: [n, k / width, bytes],
-            declared_arithmetic,
-        })
-    }
-
     /// Recognize the same closed region when the packed weight is a runtime input.
     pub fn recognize_dynamic(
         graph: &Graph,
@@ -364,6 +295,19 @@ impl PackedMatMul {
         block_layout: impl Fn(&str) -> Option<(usize, usize)>,
     ) -> Result<Self, &'static str> {
         Self::recognize_impl(graph, matmul, captured, block_layout, false)
+    }
+
+    /// Recognize a verified `pkg.gguf::MulMat` model-local function call backed
+    /// by an immutable packed initializer and Float32 activation/output geometry.
+    /// Kept distinct from [`Self::recognize_dynamic`] because the call replaces
+    /// itself directly (`removed` is empty) with no separate `DequantizePacked`
+    /// node in the outer graph.
+    pub fn recognize_verified_gguf(
+        graph: &Graph,
+        matmul: &Node,
+        block_layout: impl Fn(&str) -> Option<(usize, usize)>,
+    ) -> Result<Self, &'static str> {
+        Self::recognize_verified_gguf_call(graph, matmul, block_layout, true)
     }
 
     fn recognize_impl(
@@ -474,6 +418,91 @@ impl PackedMatMul {
             format: format.to_owned(),
             packed_shape: [n, k / width, bytes],
             declared_arithmetic,
+        })
+    }
+
+    fn recognize_verified_gguf_call(
+        graph: &Graph,
+        matmul: &Node,
+        block_layout: impl Fn(&str) -> Option<(usize, usize)>,
+        require_initializer: bool,
+    ) -> Result<Self, &'static str> {
+        let spec = verified_packed_mul_mat(graph, matmul)
+            .ok_or("unverified pkg.gguf MulMat call cannot be fused or adapted")?;
+        if spec.activation_dtype != DataType::Float32 || spec.output_dtype != DataType::Float32 {
+            return Err("packed GGUF MatMul requires Float32 activation and result");
+        }
+        let [Some(activation), Some(weight)] = matmul.inputs.as_slice() else {
+            return Err("pkg.gguf MulMat requires activation and packed weight inputs");
+        };
+        let [Some(output)] = matmul.outputs.as_slice() else {
+            return Err("pkg.gguf MulMat requires one output");
+        };
+        let n = usize::try_from(spec.width)
+            .ok()
+            .filter(|&v| v > 0)
+            .ok_or("packed GGUF weights must declare positive [N,K]")?;
+        let k = usize::try_from(spec.depth)
+            .ok()
+            .filter(|&v| v > 0)
+            .ok_or("packed GGUF weights must declare positive [N,K]")?;
+        let format = spec.format.name();
+        let (width, bytes) =
+            block_layout(format).ok_or("device cannot execute this packed GGUF layout")?;
+        if (width, bytes) != spec.format.block() || !k.is_multiple_of(width) {
+            return Err("packed GGUF weights must have complete blocks along K");
+        }
+        let packed_bytes = n
+            .checked_mul(k / width)
+            .and_then(|v| v.checked_mul(bytes))
+            .ok_or("packed GGUF byte extent overflows usize")?;
+        if graph.value(*weight).dtype() != DataType::Uint8
+            || as_static_shape(graph.value(*weight).shape()).as_deref() != Some(&[packed_bytes])
+            || require_initializer && !graph.is_constant_initializer(*weight)
+        {
+            return Err(
+                "packed GGUF weights must be UINT8 with complete blocks along K and, when required, an immutable initializer",
+            );
+        }
+        let a = graph.value(*activation);
+        let y = graph.value(*output);
+        if !graph.value_type_is_known(*activation)
+            || !graph.value_type_is_known(*output)
+            || a.dtype() != DataType::Float32
+            || y.dtype() != DataType::Float32
+        {
+            return Err("packed GGUF MatMul requires Float32 activation and result");
+        }
+        let Some((Dim::Static(depth), leading)) = a.shape().split_last() else {
+            return Err("activation must have known nonzero rank and K");
+        };
+        if *depth != k {
+            return Err("activation K does not match packed RHS");
+        }
+        // Reject concrete output-shape conflicts against activation leading dims and N.
+        let Some((y_last, y_leading)) = y.shape().split_last() else {
+            return Err("output must have known nonzero rank and N");
+        };
+        if y_leading.len() != leading.len()
+            || *y_last != Dim::Static(n)
+            || leading
+                .iter()
+                .zip(y_leading)
+                .any(|(ad, yd)| matches!((ad, yd), (Dim::Static(x), Dim::Static(y)) if x != y))
+        {
+            return Err("packed GGUF output shape contradicts activation leading dims and N");
+        }
+        Ok(Self {
+            activation: *activation,
+            weight: *weight,
+            output: *output,
+            removed: Vec::new(),
+            k,
+            n,
+            single_row: leading.iter().all(|d| *d == Dim::Static(1)),
+            format: format.to_owned(),
+            packed_shape: [n, k / width, bytes],
+            declared_arithmetic: None,
         })
     }
 }

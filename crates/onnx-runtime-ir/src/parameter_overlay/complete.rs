@@ -71,6 +71,18 @@ pub fn inspect_complete_linear_parameter(
         }
         for (consumer, slot) in graph.uses(value) {
             let node = graph.node(consumer);
+            // A verified `pkg.gguf::MulMat` call whose ModelFunction body was
+            // already proven equivalent to DQP29 -> Transpose -> MatMul is a
+            // complete linear coefficient use; reject all other overloads/functions.
+            if parameter.streaming.is_some()
+                && crate::packed_matmul::verified_packed_mul_mat(graph, node).is_some()
+                && parameter
+                    .uses
+                    .iter()
+                    .any(|use_| use_.node == consumer && use_.operand.index() == slot as usize)
+            {
+                continue;
+            }
             if !node.overload.is_empty() {
                 return Err(refusal(
                     initializer_name,

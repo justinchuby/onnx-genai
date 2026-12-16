@@ -20,9 +20,6 @@ pub struct AffineMatMulFusion {
     /// Explicit provider-selected packed activation arithmetic for lowered
     /// GGUF projections. None keeps the default float32 arithmetic.
     pub packed_arithmetic: Option<PackedArithmeticPolicy>,
-    /// Whether `BlockQuantizedMatMul` on this provider accepts Float16/BFloat16
-    /// activations and outputs in addition to Float32.
-    pub allow_half_compute: bool,
 }
 
 /// A provider's explicit packed activation arithmetic selection.
@@ -123,10 +120,10 @@ impl OptimizationPass for AffineMatMulFusion {
             .nodes()
             .iter()
             .filter_map(|(id, node)| {
-                ((node.is_default_domain() && node.op_type == "MatMul")
+                (node.is_default_domain() && node.op_type == "MatMul"
                     || onnx_runtime_ir::packed_matmul::is_transposed_gemm(graph, node)
-                    || (node.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
-                        && node.op_type == onnx_runtime_ir::packed_matmul::OP))
+                    || (node.domain() == onnx_runtime_ir::gguf_functions::DOMAIN
+                        && node.op_type == onnx_runtime_ir::gguf_functions::PACKED_MUL_MAT))
                     .then_some(id)
             })
             .collect();
@@ -136,31 +133,16 @@ impl OptimizationPass for AffineMatMulFusion {
             .flatten()
             .collect();
         for id in candidates {
-            if graph.node(id).domain() == onnx_runtime_ir::RUNTIME_DOMAIN
-                && graph.node(id).op_type == onnx_runtime_ir::packed_matmul::OP
-            {
-                if let Ok(packed) = PackedMatMul::recognize_packed_node(
-                    graph,
-                    graph.node(id),
-                    self.gguf_layout,
-                    true,
-                    self.allow_half_compute,
-                ) && self.accepts(packed.k, packed.n, packed.single_row)
-                {
-                    lower_gguf(
-                        graph,
-                        id,
-                        packed,
-                        ctx,
-                        &captured,
-                        self.packed_arithmetic.as_ref(),
-                    );
-                }
-                continue;
-            }
             let Ok(pattern) = AffineMatMul::recognize(graph, graph.node(id), &captured) else {
-                if let Ok(packed) =
-                    PackedMatMul::recognize(graph, graph.node(id), &captured, self.gguf_layout)
+                let node = graph.node(id);
+                let packed = if node.domain() == onnx_runtime_ir::gguf_functions::DOMAIN
+                    && node.op_type == onnx_runtime_ir::gguf_functions::PACKED_MUL_MAT
+                {
+                    PackedMatMul::recognize_verified_gguf(graph, node, self.gguf_layout)
+                } else {
+                    PackedMatMul::recognize(graph, node, &captured, self.gguf_layout)
+                };
+                if let Ok(packed) = packed
                     && self.accepts(packed.k, packed.n, packed.single_row)
                 {
                     lower_gguf(
@@ -259,10 +241,11 @@ fn lower_gguf(
         && !captured.contains(&p.weight)
         && !graph.value(p.weight).is_graph_output()
         && !graph.value(p.weight).is_graph_input();
-    // Keep the existing conservative exclusion of non-owned inline operands.
-    // Shape COW now shares immutable physical bytes, but this rewrite still
-    // requires the same private-source topology proof as before.
-    if !owned && matches!(source, WeightRef::Inline(_)) {
+    // Keep the existing conservative exclusion of non-owned inline operands for
+    // raw decoded chains; verified `pkg.gguf::MulMat` calls (`p.removed.is_empty()`)
+    // share immutable inline payload bytes via descriptor COW while retaining the
+    // original initializer until all uses are rewritten.
+    if !owned && !p.removed.is_empty() && matches!(source, WeightRef::Inline(_)) {
         return;
     }
     let mut weight = source.clone();
@@ -282,7 +265,6 @@ fn lower_gguf(
         vec![Some(p.activation), Some(packed)],
         vec![p.output],
     );
-    fused.name = graph.node(id).name.clone();
     fused.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
     fused
         .attributes
@@ -525,7 +507,6 @@ mod ownership_tests {
                 onnx_runtime_ir::dequantize_packed::Format::parse(name).map(|format| format.block())
             },
             packed_arithmetic,
-            allow_half_compute: true,
         }
         .run(graph, &PassContext::new())
         .unwrap();
@@ -782,86 +763,177 @@ mod ownership_tests {
         assert_eq!(original.node(node).op_type, "MatMul");
     }
 
+    fn canonical_packed_mul_mat_body(
+        format: onnx_runtime_ir::dequantize_packed::Format,
+        n: usize,
+        k: usize,
+    ) -> Graph {
+        let mut body = Graph::new();
+        body.set_opset_import(String::new(), 29);
+        let x_in = body.create_named_value("X", DataType::Float32, vec![]);
+        let w_in = body.create_named_value("W", DataType::Uint8, vec![]);
+        body.add_input(x_in);
+        body.add_input(w_in);
+        let decoded = body.create_named_value("decoded", DataType::Float32, static_shape([n, k]));
+        let transposed =
+            body.create_named_value("transposed", DataType::Float32, static_shape([k, n]));
+        let y_out = body.create_named_value("Y", DataType::Float32, vec![]);
+        body.add_output(y_out);
+
+        let mut dq = Node::new(
+            NodeId(0),
+            "DequantizePacked",
+            vec![Some(w_in)],
+            vec![decoded],
+        );
+        dq.attributes.insert(
+            "format".into(),
+            Attribute::String(format.name().as_bytes().to_vec()),
+        );
+        dq.attributes
+            .insert("shape".into(), Attribute::Ints(vec![n as i64, k as i64]));
+        body.insert_node(dq);
+
+        let mut tr = Node::new(
+            NodeId(0),
+            "Transpose",
+            vec![Some(decoded)],
+            vec![transposed],
+        );
+        tr.attributes
+            .insert("perm".into(), Attribute::Ints(vec![1, 0]));
+        body.insert_node(tr);
+
+        body.insert_node(Node::new(
+            NodeId(0),
+            "MatMul",
+            vec![Some(x_in), Some(transposed)],
+            vec![y_out],
+        ));
+        body
+    }
+
     #[test]
-    fn lowers_specialized_packed_matmul_node_preserving_name_and_dtype_gate() {
-        let make_graph = |input_dtype: DataType, output_dtype: DataType| {
-            let mut graph = Graph::new();
-            graph.set_opset_import(onnx_runtime_ir::RUNTIME_DOMAIN, 1);
-            let x = graph.create_named_value("x", input_dtype, static_shape([4, 32]));
-            graph.add_input(x);
-            let w = graph.create_named_value("w", DataType::Uint8, static_shape([68]));
-            graph.set_initializer(
-                w,
-                WeightRef::Inline(Arc::new(TensorData::from_raw(
-                    DataType::Uint8,
-                    vec![68],
-                    vec![0; 68],
-                ))),
-            );
-            let y = graph.create_named_value("y", output_dtype, static_shape([4, 2]));
-            let mut node = Node::new(
-                NodeId(0),
-                onnx_runtime_ir::packed_matmul::OP,
-                vec![Some(x), Some(w)],
-                vec![y],
-            );
-            node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
-            node.name = "model/layers.0/self_attn/q_proj/PackedMatMul".into();
-            node.attributes
-                .insert("format".into(), Attribute::String(b"gguf:q8_0".to_vec()));
-            node.attributes
-                .insert("shape".into(), Attribute::Ints(vec![2, 32]));
-            if output_dtype != DataType::Float32 {
-                node.attributes.insert(
-                    "output_dtype".into(),
-                    Attribute::Int(i64::from(output_dtype.to_onnx())),
-                );
-            }
-            let id = graph.insert_node(node);
-            graph.add_output(y);
-            (graph, id)
-        };
-
-        let (mut f32_graph, f32_id) = make_graph(DataType::Float32, DataType::Float32);
-        let policy = PackedArithmeticPolicy {
-            arithmetics: vec![ActivationArithmetic::Q8_0],
-            implements: |a, f| a == ActivationArithmetic::Q8_0 && f == "gguf:q8_0",
-        };
-        lower(&mut f32_graph, Some(policy));
-        let lowered = f32_graph.node(f32_id);
-        assert_eq!(lowered.op_type, "BlockQuantizedMatMul");
-        assert_eq!(lowered.name, "model/layers.0/self_attn/q_proj/PackedMatMul");
-        assert_eq!(
-            ActivationArithmetic::from_node(lowered).unwrap(),
-            ActivationArithmetic::Q8_0
+    fn affine_matmul_fusion_lowers_verified_pkg_gguf_mul_mat_and_refuses_tampered() {
+        let format = onnx_runtime_ir::dequantize_packed::Format::Q8_0;
+        let payload = vec![0x3Cu8; 68];
+        let mut graph = Graph::new();
+        graph.ir_version = Some(10);
+        graph.set_opset_import(String::new(), 29);
+        graph.set_opset_import(
+            onnx_runtime_ir::gguf_functions::DOMAIN,
+            onnx_runtime_ir::gguf_functions::VERSION as u64,
         );
-
-        let (mut f16_graph, f16_id) = make_graph(DataType::Float16, DataType::Float16);
-        AffineMatMulFusion {
-            single_row_only: false,
-            max_columns: usize::MAX,
-            gguf_layout: |name| {
-                onnx_runtime_ir::dequantize_packed::Format::parse(name).map(|f| f.block())
-            },
-            packed_arithmetic: None,
-            allow_half_compute: false,
-        }
-        .run(&mut f16_graph, &PassContext::new())
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 32]));
+        let w = graph.create_named_value("w", DataType::Uint8, static_shape([68]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 2]));
+        graph.add_input(x);
+        graph.add_output(y);
+        graph.set_initializer(
+            w,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Uint8,
+                vec![68],
+                payload,
+            ))),
+        );
+        let func = onnx_runtime_ir::gguf_functions::packed_mul_mat_typed(
+            format,
+            2,
+            32,
+            DataType::Float32,
+            DataType::Float32,
+        )
         .unwrap();
-        assert_eq!(
-            f16_graph.node(f16_id).op_type,
-            onnx_runtime_ir::packed_matmul::OP,
-            "providers disallowing half compute must leave Float16 PackedMatMul untouched"
+        let key = onnx_runtime_ir::ModelFunctionKey::from_function(&func);
+        let mut call = Node::new(
+            NodeId(0),
+            func.name.as_str(),
+            vec![Some(x), Some(w)],
+            vec![y],
         );
-        lower(&mut f16_graph, None);
-        assert_eq!(f16_graph.node(f16_id).op_type, "BlockQuantizedMatMul");
+        call.set_domain(func.domain.clone());
+        call.overload = func.overload.clone();
+        call.version = Some(onnx_runtime_ir::gguf_functions::VERSION);
+        let call_id = graph.insert_node(call);
+        graph.model_functions.insert(
+            key.clone(),
+            onnx_runtime_ir::ModelFunction {
+                declaration: func.clone(),
+                body: canonical_packed_mul_mat_body(format, 2, 32),
+            },
+        );
+        onnx_runtime_ir::gguf_functions::stamp_verified_in_graph(&mut graph);
 
-        let (mut mixed_graph, mixed_id) = make_graph(DataType::Float16, DataType::Float32);
-        lower(&mut mixed_graph, None);
+        // Tampered declaration must NOT be fused into BlockQuantizedMatMul.
+        let mut tampered_decl = graph.clone();
+        tampered_decl
+            .model_functions
+            .get_mut(&key)
+            .unwrap()
+            .declaration
+            .node
+            .clear();
+        lower(&mut tampered_decl, None);
         assert_eq!(
-            mixed_graph.node(mixed_id).op_type,
-            onnx_runtime_ir::packed_matmul::OP,
-            "mixed input/output dtype PackedMatMul must not lower to same-dtype BlockQuantizedMatMul"
+            tampered_decl.node(call_id).op_type,
+            onnx_runtime_ir::gguf_functions::PACKED_MUL_MAT
         );
+
+        // Tampered body must NOT be fused into BlockQuantizedMatMul.
+        let mut tampered_body = graph.clone();
+        tampered_body.model_functions.get_mut(&key).unwrap().body = Graph::new();
+        lower(&mut tampered_body, None);
+        assert_eq!(
+            tampered_body.node(call_id).op_type,
+            onnx_runtime_ir::gguf_functions::PACKED_MUL_MAT
+        );
+
+        // Shared inline packed weight across two verified projections must lower both
+        // while sharing the immutable backing byte buffer.
+        let mut shared = graph.clone();
+        let x2 = shared.create_named_value("x2", DataType::Float32, static_shape([1, 32]));
+        let y2 = shared.create_named_value("y2", DataType::Float32, static_shape([1, 2]));
+        shared.add_input(x2);
+        shared.add_output(y2);
+        let mut call2 = Node::new(
+            NodeId(0),
+            func.name.as_str(),
+            vec![Some(x2), Some(w)],
+            vec![y2],
+        );
+        call2.set_domain(func.domain.clone());
+        call2.overload = func.overload.clone();
+        call2.version = Some(onnx_runtime_ir::gguf_functions::VERSION);
+        let call2_id = shared.insert_node(call2);
+        onnx_runtime_ir::gguf_functions::stamp_verified_in_graph(&mut shared);
+        lower(&mut shared, None);
+        assert_eq!(shared.node(call_id).op_type, "BlockQuantizedMatMul");
+        assert_eq!(shared.node(call2_id).op_type, "BlockQuantizedMatMul");
+        let w1 = shared.node(call_id).inputs()[1].unwrap();
+        let w2 = shared.node(call2_id).inputs()[1].unwrap();
+        let WeightRef::Inline(d1) = shared.initializers().get(&w1).unwrap() else {
+            panic!("expected inline weight 1");
+        };
+        let WeightRef::Inline(d2) = shared.initializers().get(&w2).unwrap() else {
+            panic!("expected inline weight 2");
+        };
+        assert_eq!(d1.dims, vec![2, 1, 34]);
+        assert_eq!(d2.dims, vec![2, 1, 34]);
+        assert_eq!(d1.data.as_ptr(), d2.data.as_ptr());
+
+        // Verified declaration lowers cleanly to streamed BlockQuantizedMatMul.
+        lower(&mut graph, None);
+        let fused = graph.node(call_id);
+        assert_eq!(fused.domain(), onnx_runtime_ir::RUNTIME_DOMAIN);
+        assert_eq!(fused.op_type, "BlockQuantizedMatMul");
+        assert_eq!(
+            fused.attr(STREAM_DECODED_ROWS).and_then(Attribute::as_int),
+            Some(1)
+        );
+        assert_eq!(fused.attr("K").and_then(Attribute::as_int), Some(32));
+        assert_eq!(fused.attr("N").and_then(Attribute::as_int), Some(2));
+        let packed_w = fused.inputs()[1].unwrap();
+        assert_eq!(graph.initializers()[&packed_w].dims(), [2, 1, 34]);
     }
 }
