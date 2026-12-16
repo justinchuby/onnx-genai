@@ -912,7 +912,7 @@
       "publication_mode": "commit_only"
     }
   },
-  "schema_version": "v1.22",
+  "schema_version": "v1",
   "package": {
     "tokenizer": {
       "algorithm": "word_level",

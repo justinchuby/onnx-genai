@@ -879,6 +879,7 @@ fn component_invocation<'a>(
                 component: invoked,
                 inputs,
                 outputs,
+                ..
             } if invoked == component => return Some((inputs, outputs)),
             WorkflowStep::Sequence { steps } => {
                 if let Some(found) = component_invocation(steps, component) {

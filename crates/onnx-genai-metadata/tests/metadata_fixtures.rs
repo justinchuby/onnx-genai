@@ -33,11 +33,6 @@ adapters:
     max_adapters: 2
   application_capability: onnx-genai.adapters@1
   portable_fallback: true
-  cache: { max_entries: 2, eviction: lru }
-  planning:
-    bucket_by_adapter_set: true
-    stable_buffers: true
-    invalidate_capture_on_eviction: true
   artifacts:
     red:
       index: 0

@@ -384,7 +384,7 @@ fn metadata_for_geometry(version: &str, probabilities: bool, geometry: FixtureGe
     };
     format!(
         r#"
-schema_version: v1.6
+schema_version: v1
 package:
   tokenizer:
     special_tokens:

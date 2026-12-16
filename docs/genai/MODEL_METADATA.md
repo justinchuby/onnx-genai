@@ -26,11 +26,13 @@ post-adapter.
 
 ## Components and graph
 
-Schema `v1.17` adds `graph_weights`, an explicit mapping from package-relative
-ONNX graph paths to immutable GGUF or SafeTensors containers:
+All packages declare `schema_version: v1` (the single unified `v1.0` core
+contract; every core struct enforces `deny_unknown_fields`). `graph_weights`
+declares an explicit mapping from package-relative ONNX graph paths to immutable
+GGUF or SafeTensors containers:
 
 ```yaml
-schema_version: v1.17
+schema_version: v1
 graph_weights:
   decoder.onnx:
     - path: weights/decoder.gguf
@@ -78,12 +80,21 @@ acceptance, and state updates—is supplied as ONNX components.
 State cells have typed contracts, invocation/session scope, an initializer ValueRef,
 and explicit loop recurrence. A cell bound to a runtime state service group declares
 `management: runtime` and a `release_boundary`; ordinary tensors use SSA liveness.
+To eliminate per-layer KV boilerplate, a state group may declare `port_templates`
+(with `layers: { kind: range, start, count }` or `{ kind: explicit, indices }`)
+and wire them concisely via `Invoke.state_groups` and `Loop.carried_groups`;
+`WorkflowSpec::expand_state_groups()` materializes the canonical explicit ports,
+state cells, bindings, and loop carries idempotently at load time.
 Reads, writes, RNG, and emits thread linear effect tokens through declared effect
 domains, each carrying an independent `retry` class and `speculation_safety` bound.
 Session state is lease-protected. Serving contracts declare generic admission,
 compaction, row activity, and accepted length without model-family logic and without
 any serialized row identity — state groups declare semantic kind, geometry, graph ABI
-`aliasing`, reuse, and rollback/snapshot/fork bounds, never a storage mode.
+`aliasing`, reuse, and rollback/snapshot/fork bounds, never a storage mode or
+runtime policy (cache eviction capacities, chunked-prefill schedules, and lease TTLs
+live on the runtime). Parameterized state properties such as
+`compressed_attention.compression_ratio` accept any positive integer alongside an
+explicit `indexed: bool` flag.
 
 Top-level `adapters` migrates the durable `InferenceMetadata.adapters` and
 `LoraTargetManifest` contracts from LoRA PRs #318/#374 into

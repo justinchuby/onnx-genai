@@ -313,7 +313,7 @@ mod tests {
         let metadata_path = root.join("inference_metadata.yaml");
         let mut document: serde_json::Value =
             serde_yaml::from_str(&fs::read_to_string(&metadata_path).unwrap()).unwrap();
-        document["schema_version"] = serde_json::json!("v1.23");
+        document["schema_version"] = serde_json::json!("v1");
         document["package"]["tokenizer"]["artifacts"][0]["format"] =
             serde_json::json!("gguf_hugging_face_json");
         document["pipeline"]["workflow"]["publication_mode"] = serde_json::json!("commit_only");

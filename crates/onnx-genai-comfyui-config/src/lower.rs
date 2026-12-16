@@ -86,7 +86,7 @@ impl<'a> Lowering<'a> {
         let mut document = Map::new();
         document.insert(
             "schema_version".to_owned(),
-            json!(onnx_genai_metadata::OUTPUT_PROTOCOL_SCHEMA_VERSION.to_string()),
+            json!(onnx_genai_metadata::SCHEMA_VERSION),
         );
         document.insert(
             "pipeline".to_owned(),

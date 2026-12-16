@@ -115,12 +115,10 @@ graph {name:"generic_embedding_decoder"
         producer,
     )?;
     workflow.publication_mode = onnx_genai_metadata::WorkflowPublicationMode::CommitOnly;
-    workflow.publication_mode_authored = true;
     // This is a newly authored current-schema package, not a legacy offline
     // migration. Serialize every required output protocol explicitly.
     for output in workflow.outputs.values_mut() {
         output.family = onnx_genai_metadata::WorkflowOutputFamily::Materialized;
-        output.family_authored = true;
     }
     workflow.inputs.insert("request.copies".into(), serde_json::from_value(serde_json::json!({"contract":{"dtype":"int64","shape":[1]},"role":{"kind":"opaque"},"source":{"kind":"application","name":"copies"},"required":true}))?);
     let metadata = serde_json::json!({"schema_version":onnx_genai_metadata::SUPPORTED_SCHEMA_VERSION.to_string(),"model":{"max_sequence_length":32,"vocab_size":1},"package":{"tokenizer":{"vocab_size":32,"artifacts":[{"location":"tokenizer.json"}],"special_tokens":{"eos_token_id":[3]}}},"pipeline":{"workflow":workflow}});

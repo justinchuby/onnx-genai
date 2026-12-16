@@ -92,7 +92,7 @@ pub fn plain_engine(
     {
         output["family"] = serde_json::json!({"kind":"materialized"});
     }
-    let metadata = serde_json::json!({"schema_version":"v1.14","package":{"tokenizer":{"algorithm":algorithm,"vocab_size":scores.len(),"special_tokens":{"eos_token_id":[eos]},"artifacts":[{"location":"tokenizer.json"}]}},"pipeline":{"workflow":workflow}});
+    let metadata = serde_json::json!({"schema_version": "v1","package":{"tokenizer":{"algorithm":algorithm,"vocab_size":scores.len(),"special_tokens":{"eos_token_id":[eos]},"artifacts":[{"location":"tokenizer.json"}]}},"pipeline":{"workflow":workflow}});
     std::fs::write(
         root.path().join("inference_metadata.yaml"),
         serde_json::to_vec_pretty(&metadata)?,

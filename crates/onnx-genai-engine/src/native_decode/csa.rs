@@ -653,6 +653,7 @@ pub(super) fn resolve_compressed_state(
     type LayerProperties = (
         CompressionRatio,
         CompressedRecordFormat,
+        bool,
         CompressionRecurrence,
     );
     type LayerEntry = (LayerProperties, BTreeMap<StatePortRole, (String, String)>);
@@ -671,6 +672,7 @@ pub(super) fn resolve_compressed_state(
         let Some(StateGroupProperties::CompressedAttention {
             ratio,
             record_format,
+            indexed,
             recurrence,
         }) = group.properties
         else {
@@ -724,8 +726,7 @@ pub(super) fn resolve_compressed_state(
                 || (is_record && !matches!(update, StateUpdate::Append))
                 || (is_carry && !matches!(update, StateUpdate::Replace))
                 || (is_carry && group.sequence_axis.is_some())
-                || (!ratio.has_index_state()
-                    && matches!(role, StatePortRole::IndexKey | StatePortRole::IndexCarry))
+                || (!indexed && matches!(role, StatePortRole::IndexKey | StatePortRole::IndexCarry))
             {
                 return Err(anyhow::Error::new(CompressedStateLoadRefusal::InvalidRole(
                     format!(
@@ -757,7 +758,7 @@ pub(super) fn resolve_compressed_state(
                     )),
                 ));
             };
-            let properties = (ratio, record_format, recurrence);
+            let properties = (ratio, record_format, indexed, recurrence);
             let layer_entry = layers
                 .entry(layer)
                 .or_insert_with(|| (properties, BTreeMap::new()));
@@ -880,8 +881,8 @@ pub(super) fn resolve_compressed_state(
             }
         }
     }
-    for (layer, ((ratio, _, _), roles)) in layers {
-        let expected: &[StatePortRole] = if ratio == CompressionRatio::Ratio4 {
+    for (layer, ((ratio, _, indexed, _), roles)) in layers {
+        let expected: &[StatePortRole] = if indexed {
             &[
                 StatePortRole::CompressedKv,
                 StatePortRole::CompressionCarry,
@@ -1300,6 +1301,7 @@ mod tests {
             properties: Some(StateGroupProperties::CompressedAttention {
                 ratio,
                 record_format: format,
+                indexed: ratio.tokens_per_record() == 4,
                 recurrence: CompressionRecurrence::Standard,
             }),
             sequence_axis: matches!(update, StateUpdate::Append).then_some(1),
@@ -1335,7 +1337,7 @@ mod tests {
         let groups = vec![
             group(
                 "records",
-                CompressionRatio::Ratio4,
+                CompressionRatio::new(4).unwrap(),
                 CompressedRecordFormat::Fp8E4m3Block64,
                 StateUpdate::Append,
                 vec![
@@ -1345,7 +1347,7 @@ mod tests {
             ),
             group(
                 "carries",
-                CompressionRatio::Ratio4,
+                CompressionRatio::new(4).unwrap(),
                 CompressedRecordFormat::Fp8E4m3Block64,
                 StateUpdate::Replace,
                 vec![
@@ -1378,7 +1380,7 @@ mod tests {
         assert_eq!(plan.len(), 2);
         assert_eq!(
             plan.record_for_past("past_kv").unwrap().ratio,
-            CompressionRatio::Ratio4
+            CompressionRatio::new(4).unwrap()
         );
     }
 
@@ -1387,14 +1389,14 @@ mod tests {
         let groups = vec![
             group(
                 "records",
-                CompressionRatio::Ratio128,
+                CompressionRatio::new(128).unwrap(),
                 CompressedRecordFormat::F32,
                 StateUpdate::Append,
                 vec![(StatePortRole::CompressedKv, "past_kv", "present_kv")],
             ),
             group(
                 "carries",
-                CompressionRatio::Ratio128,
+                CompressionRatio::new(128).unwrap(),
                 CompressedRecordFormat::F32,
                 StateUpdate::Replace,
                 vec![(
@@ -1418,7 +1420,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             plan.record_for_past("past_kv").unwrap().ratio,
-            CompressionRatio::Ratio128
+            CompressionRatio::new(128).unwrap()
         );
     }
 
@@ -1443,14 +1445,14 @@ mod tests {
             &[
                 group(
                     "records",
-                    CompressionRatio::Ratio128,
+                    CompressionRatio::new(128).unwrap(),
                     CompressedRecordFormat::F32,
                     StateUpdate::Append,
                     vec![(StatePortRole::CompressedKv, "past_kv", "present_kv")],
                 ),
                 group(
                     "carries",
-                    CompressionRatio::Ratio128,
+                    CompressionRatio::new(128).unwrap(),
                     CompressedRecordFormat::F32,
                     StateUpdate::Replace,
                     vec![(
@@ -1503,14 +1505,14 @@ mod tests {
             &[
                 group(
                     "records",
-                    CompressionRatio::Ratio128,
+                    CompressionRatio::new(128).unwrap(),
                     CompressedRecordFormat::F32,
                     StateUpdate::Append,
                     vec![(StatePortRole::CompressedKv, "past_kv", "present_kv")],
                 ),
                 group(
                     "carries",
-                    CompressionRatio::Ratio128,
+                    CompressionRatio::new(128).unwrap(),
                     CompressedRecordFormat::F32,
                     StateUpdate::Replace,
                     vec![(
@@ -1669,14 +1671,14 @@ mod tests {
             &[
                 group(
                     "records",
-                    CompressionRatio::Ratio128,
+                    CompressionRatio::new(128).unwrap(),
                     CompressedRecordFormat::F32,
                     StateUpdate::Append,
                     vec![(StatePortRole::CompressedKv, "past_kv", "present_kv")],
                 ),
                 group(
                     "carries",
-                    CompressionRatio::Ratio128,
+                    CompressionRatio::new(128).unwrap(),
                     CompressedRecordFormat::F32,
                     StateUpdate::Replace,
                     vec![(
@@ -1716,7 +1718,7 @@ mod tests {
     fn rank_zero_carry_is_rejected_as_non_row_scoped_state() {
         let mut carries = group(
             "carries",
-            CompressionRatio::Ratio128,
+            CompressionRatio::new(128).unwrap(),
             CompressedRecordFormat::F32,
             StateUpdate::Replace,
             vec![(
@@ -1738,7 +1740,7 @@ mod tests {
             &[
                 group(
                     "records",
-                    CompressionRatio::Ratio128,
+                    CompressionRatio::new(128).unwrap(),
                     CompressedRecordFormat::F32,
                     StateUpdate::Append,
                     vec![(StatePortRole::CompressedKv, "past_kv", "present_kv")],
@@ -1774,14 +1776,14 @@ mod tests {
                 &[
                     group(
                         "records",
-                        CompressionRatio::Ratio128,
+                        CompressionRatio::new(128).unwrap(),
                         CompressedRecordFormat::F32,
                         StateUpdate::Append,
                         vec![(StatePortRole::CompressedKv, "past_kv", "present_kv")],
                     ),
                     group(
                         "carries",
-                        CompressionRatio::Ratio128,
+                        CompressionRatio::new(128).unwrap(),
                         CompressedRecordFormat::F32,
                         StateUpdate::Replace,
                         vec![(
@@ -1810,7 +1812,7 @@ mod tests {
         let records = SymbolId(42);
         let mut record_group = group(
             "records",
-            CompressionRatio::Ratio128,
+            CompressionRatio::new(128).unwrap(),
             CompressedRecordFormat::F32,
             StateUpdate::Append,
             vec![(StatePortRole::CompressedKv, "past_kv", "present_kv")],
@@ -1819,7 +1821,7 @@ mod tests {
         record_group.ports[0].batch_axis = Some(1);
         let mut carry_group = group(
             "carries",
-            CompressionRatio::Ratio128,
+            CompressionRatio::new(128).unwrap(),
             CompressedRecordFormat::F32,
             StateUpdate::Replace,
             vec![(
@@ -1891,14 +1893,14 @@ mod tests {
             &[
                 group(
                     "records",
-                    CompressionRatio::Ratio128,
+                    CompressionRatio::new(128).unwrap(),
                     CompressedRecordFormat::F32,
                     StateUpdate::Append,
                     vec![(StatePortRole::CompressedKv, "past_kv", "present_kv")],
                 ),
                 group(
                     "carries",
-                    CompressionRatio::Ratio128,
+                    CompressionRatio::new(128).unwrap(),
                     CompressedRecordFormat::F32,
                     StateUpdate::Replace,
                     vec![(
@@ -1943,7 +1945,7 @@ mod tests {
             &[meta("present_kv", DataType::Float32, &[1, 1, 512])],
             &[group(
                 "records",
-                CompressionRatio::Ratio128,
+                CompressionRatio::new(128).unwrap(),
                 CompressedRecordFormat::F32,
                 StateUpdate::Append,
                 vec![(StatePortRole::CompressedKv, "past_kv", "present_kv")],
@@ -2261,7 +2263,7 @@ mod tests {
     fn cuda_decline_is_typed() {
         let groups = vec![group(
             "records",
-            CompressionRatio::Ratio128,
+            CompressionRatio::new(128).unwrap(),
             CompressedRecordFormat::F32,
             StateUpdate::Append,
             vec![(StatePortRole::CompressedKv, "past_kv", "present_kv")],
@@ -2279,7 +2281,7 @@ mod tests {
     fn native_cuda_admission_rejects_noncanonical_axes_without_guessing() {
         let mut records = group(
             "records",
-            CompressionRatio::Ratio128,
+            CompressionRatio::new(128).unwrap(),
             CompressedRecordFormat::F32,
             StateUpdate::Append,
             vec![(StatePortRole::CompressedKv, "past_kv", "present_kv")],

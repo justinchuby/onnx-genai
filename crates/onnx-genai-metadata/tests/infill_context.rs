@@ -4,7 +4,7 @@ fn document() -> serde_json::Value {
     serde_json::from_str(include_str!("fixtures/infill_context_v1_18.json")).unwrap()
 }
 #[test]
-fn infill_contract_requires_its_version_and_preserves_explicit_order_and_template() {
+fn infill_contract_preserves_explicit_order_and_template() {
     let metadata = parse_metadata_json(&document()).unwrap();
     validate_metadata(&metadata).unwrap();
     let spec = metadata.package.as_ref().unwrap().infill.as_ref().unwrap();
@@ -16,11 +16,6 @@ fn infill_contract_requires_its_version_and_preserves_explicit_order_and_templat
             .unwrap()
             .contains("filename")
     );
-    let mut old = document();
-    old["schema_version"] = json!("1.17");
-    let error = parse_metadata_json(&old).unwrap_err();
-    assert!(error.to_string().contains("package.infill"));
-    assert!(error.to_string().contains("1.18"));
 }
 #[test]
 fn infill_contract_rejects_ambiguous_roles_and_empty_templates() {

@@ -698,6 +698,7 @@ fn decoder_workflow_impl(
             component: producer.name.clone(),
             inputs: producer.inputs,
             outputs: producer.outputs,
+            state_groups: Default::default(),
         });
         producer_component = Some((producer.name, producer.component));
     }
@@ -706,6 +707,7 @@ fn decoder_workflow_impl(
             component: DECODER_COMPONENT.to_string(),
             inputs: std::mem::take(&mut builder.invoke_inputs),
             outputs: std::mem::take(&mut builder.invoke_outputs),
+            state_groups: Default::default(),
         },
         WorkflowStep::Invoke {
             component: POLICY_COMPONENT.to_string(),
@@ -722,6 +724,7 @@ fn decoder_workflow_impl(
                 }
                 bound
             },
+            state_groups: Default::default(),
         },
     ];
     if let Some(step) = producer_step {
@@ -794,12 +797,12 @@ fn decoder_workflow_impl(
     if let Some((name, component)) = producer_component {
         components.insert(name, component);
     }
+    let _ = compressed_state;
     let spec = WorkflowSpec {
         manifest: WorkflowManifest {
             adapter_abis: BTreeMap::new(),
         },
         publication_mode: crate::schema::WorkflowPublicationMode::CommitOnly,
-        publication_mode_authored: compressed_state,
         storage_policy: Default::default(),
         inputs: builder.inputs,
         outputs: BTreeMap::from([(
@@ -808,7 +811,6 @@ fn decoder_workflow_impl(
                 contract: token_contract(),
                 role: WorkflowOutputRole::Tokens,
                 family: crate::schema::WorkflowOutputFamily::Materialized,
-                family_authored: compressed_state,
                 value_range: None,
                 stage: crate::schema::OutputStage::PreAdapter,
                 media: None,
@@ -834,6 +836,7 @@ fn decoder_workflow_impl(
             // special case.
             termination: crate::schema::WorkflowLoopTermination::GenerationEos,
             carried,
+            carried_groups: Vec::new(),
             iteration: Some(Box::new(crate::schema::WorkflowLoopIteration {
                 value: LOOP_ITERATION.to_string(),
                 contract: scalar_contract(),
@@ -1084,6 +1087,7 @@ fn rebuild_body(
                     component: policy.component().to_string(),
                     inputs: decode.1.clone(),
                     outputs: merged(decode.2, selection.2),
+                    state_groups: Default::default(),
                 });
             }
             WorkflowStep::Invoke { component, .. } if component == selection.0 => {}
@@ -1150,6 +1154,7 @@ fn body_step_declaring<'s>(
             component,
             inputs,
             outputs,
+            ..
         } if spec
             .components
             .get(component)
@@ -1483,6 +1488,7 @@ impl Builder {
                 }),
                 update,
                 ports: BTreeMap::from([(DECODER_COMPONENT.to_string(), aliases)]),
+                port_templates: BTreeMap::new(),
                 total_length: None,
                 reuse: declared
                     .map(|group| group.reuse)
@@ -2034,6 +2040,7 @@ mod tests {
             component,
             inputs,
             outputs,
+            ..
         } = &steps[0]
         else {
             panic!("actual producer must execute before decoder")
@@ -2539,6 +2546,7 @@ mod iteration_policy_tests {
                     component,
                     inputs,
                     outputs,
+                    ..
                 } if component == DECODER_COMPONENT => Some((inputs.clone(), outputs.clone())),
                 _ => None,
             })
@@ -2562,6 +2570,7 @@ mod iteration_policy_tests {
                     component,
                     inputs,
                     outputs,
+                    ..
                 } if component == SPECULATIVE_BLOCK_COMPONENT => Some((inputs, outputs)),
                 _ => None,
             })
@@ -2677,22 +2686,6 @@ mod decoder_implementation_tests {
         assert_eq!(
             serde_json::to_value(&graph).unwrap()["components"][DECODER_COMPONENT]["implementation"],
             serde_json::json!({"kind":"graph"})
-        );
-        assert!(
-            crate::version::gate_feature_use(
-                crate::version::SchemaVersion::new(1, 25),
-                crate::version::SchemaFeature::PreparedGraphs,
-                "decoder.implementation"
-            )
-            .is_err()
-        );
-        assert!(
-            crate::version::gate_feature_use(
-                crate::version::SchemaVersion::new(1, 26),
-                crate::version::SchemaFeature::PreparedGraphs,
-                "decoder.implementation"
-            )
-            .is_ok()
         );
     }
     #[test]
@@ -2916,21 +2909,11 @@ mod resolved_initializer_tests {
                 contract.shape[1] = TensorDimension::Any;
             }
         }
-        // This fixture authors a current-schema document, unlike an offline
-        // migration that retains the legacy un-authored publication defaults.
-        workflow.publication_mode_authored = true;
-        for output in workflow.outputs.values_mut() {
-            output.family_authored = true;
-        }
         let spec = crate::PipelineSpec {
             workflow: workflow.clone(),
             additional_workflows: Default::default(),
         };
-        let old = crate::validate_pipeline_spec(&spec, crate::SchemaVersion::new(1, 25))
-            .unwrap_err()
-            .to_string();
-        assert!(old.contains("1.26"), "{old}");
-        crate::validate_pipeline_spec(&spec, crate::SchemaVersion::new(1, 26)).unwrap();
+        crate::validate_pipeline_spec(&spec).unwrap();
         let mut invalid = spec.clone();
         invalid
             .workflow
@@ -2942,20 +2925,11 @@ mod resolved_initializer_tests {
             .get_mut(&group)
             .unwrap()
             .update = Some(StateUpdate::Append);
-        let error =
-            crate::validate_pipeline_spec(&invalid, crate::SchemaVersion::new(1, 26)).unwrap_err();
+        let error = crate::validate_pipeline_spec(&invalid).unwrap_err();
         assert!(error.to_string().contains("sequence_axis"), "{error}");
-        crate::validate_pipeline_spec(&spec, crate::SchemaVersion::new(1, 26)).unwrap();
-        let doc = serde_json::json!({"schema_version":"1.25","pipeline":{"workflow":serde_json::to_value(&workflow).unwrap()}});
-        assert!(
-            crate::parse_metadata_json(&doc)
-                .unwrap_err()
-                .to_string()
-                .contains("1.26")
-        );
-        let mut new = doc;
-        new["schema_version"] = serde_json::json!("1.26");
-        crate::parse_metadata_json(&new).unwrap();
+        crate::validate_pipeline_spec(&spec).unwrap();
+        let doc = serde_json::json!({"schema_version":"v1","pipeline":{"workflow":serde_json::to_value(&workflow).unwrap()}});
+        crate::parse_metadata_json(&doc).unwrap();
         let abi = crate::decoder_abi::decoder_abi(&workflow, "decoder").unwrap();
         let port = abi
             .state_groups

@@ -596,9 +596,17 @@ pub(super) fn resolve_component_output_shapes(
     selected_outputs: &std::collections::BTreeMap<String, String>,
     symbols: &HashMap<String, i64>,
     dynamic_symbols: &std::collections::HashSet<String>,
+    precomputed_companions: Option<&std::collections::BTreeSet<String>>,
 ) -> std::collections::BTreeMap<String, Vec<usize>> {
     let mut resolved = std::collections::BTreeMap::new();
-    let ownership_companions = super::batching::component_output_ownership_companions(declaration);
+    let owned_companions;
+    let ownership_companions = match precomputed_companions {
+        Some(companions) => companions,
+        None => {
+            owned_companions = super::batching::component_output_ownership_companions(declaration);
+            &owned_companions
+        }
+    };
     for port in selected_outputs.keys() {
         // Native CUDA treats every resolved output shape as permission to bind
         // a device buffer. Ownership metadata is tiny and must be host-readable
@@ -860,29 +868,23 @@ pub(super) fn prepare_component_batch_inputs_impl<'a>(
     allow_runtime_owned_inputs: bool,
 ) -> anyhow::Result<PreparedComponentInputs<'a>> {
     let mut symbols = HashMap::new();
-    let dynamic = std::collections::HashSet::new();
-    let resolved = bindings
-        .iter()
-        .filter_map(|(port, value)| {
-            let tensor = match values.get(value) {
-                Some(tensor) => tensor,
-                None if allow_runtime_owned_inputs => return None,
-                None => {
-                    return Some(Err(anyhow::anyhow!(
-                        "workflow component '{component}' input '{port}' references unavailable \
-                         value '{value}'"
-                    )));
-                }
-            };
-            if let Some(contract) = declaration.ports.inputs.get(port)
-                && let Err(error) =
-                    validate_workflow_value(value, tensor, contract, &mut symbols, &dynamic)
-            {
-                return Some(Err(error));
+    let dynamic = &*EMPTY_SYMBOL_SET;
+    let mut resolved = Vec::with_capacity(bindings.len());
+    for (port, value) in bindings {
+        let Some(tensor) = values.get(value) else {
+            if allow_runtime_owned_inputs {
+                continue;
             }
-            Some(Ok((port.as_str(), tensor)))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+            anyhow::bail!(
+                "workflow component '{component}' input '{port}' references unavailable \
+                 value '{value}'"
+            );
+        };
+        if let Some(contract) = declaration.ports.inputs.get(port) {
+            validate_workflow_value(value, tensor, contract, &mut symbols, dynamic)?;
+        }
+        resolved.push((port.as_str(), tensor));
+    }
     let request_count = super::batching::validate_workflow_component_batch_before_enqueue(
         component,
         declaration,
@@ -942,7 +944,7 @@ pub(super) fn validate_and_publish_component_outputs(
     component_dynamic_symbols: &std::collections::HashSet<String>,
     expected_requests: usize,
 ) -> anyhow::Result<()> {
-    let mut pending = Vec::new();
+    let mut pending: Vec<(String, &str, Value)> = Vec::with_capacity(produced.len());
     for (port, tensor) in produced {
         let Some(value_ref) = output_bindings.get(&port) else {
             continue;
@@ -956,7 +958,7 @@ pub(super) fn validate_and_publish_component_outputs(
                 component_dynamic_symbols,
             )?;
         }
-        pending.push((port, value_ref.clone(), tensor));
+        pending.push((port, value_ref.as_str(), tensor));
     }
 
     let inputs = input_bindings
@@ -976,7 +978,7 @@ pub(super) fn validate_and_publish_component_outputs(
     )?;
 
     for (_, value_ref, value) in pending {
-        values.insert(value_ref, value);
+        upsert_tensor_value(values, value_ref, value);
     }
     Ok(())
 }

@@ -1320,7 +1320,6 @@ fn paired_gguf_interpreted_worker_admits_without_portable_files() -> anyhow::Res
                         contract: contract.clone(),
                         role: WorkflowOutputRole::Tensor,
                         family: WorkflowOutputFamily::Materialized,
-                        family_authored: true,
                         value_range: None,
                         stage: OutputStage::PreAdapter,
                         media: None,
@@ -1340,6 +1339,7 @@ fn paired_gguf_interpreted_worker_admits_without_portable_files() -> anyhow::Res
                 .keys()
                 .map(|name| (name.clone(), name.clone()))
                 .collect(),
+            state_groups: Default::default(),
         }];
         workflow.components = BTreeMap::from([("decoder".into(), component)]).into();
         workflow.state.clear();

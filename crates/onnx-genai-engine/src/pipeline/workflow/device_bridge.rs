@@ -260,15 +260,28 @@ impl WorkflowRunTelemetry {
 
     pub(super) fn record_stage(&mut self, name: impl Into<String>, elapsed_ns: u128) {
         let name = name.into();
-        *self.stage_runs.entry(name.clone()).or_default() += 1;
-        *self.stage_elapsed_ns.entry(name).or_default() += elapsed_ns;
+        self.record_stage_ref(&name, elapsed_ns);
+    }
+
+    pub(super) fn record_stage_ref(&mut self, name: &str, elapsed_ns: u128) {
+        if let Some(runs) = self.stage_runs.get_mut(name) {
+            *runs += 1;
+        } else {
+            self.stage_runs.insert(name.to_owned(), 1);
+        }
+        if let Some(total) = self.stage_elapsed_ns.get_mut(name) {
+            *total += elapsed_ns;
+        } else {
+            self.stage_elapsed_ns.insert(name.to_owned(), elapsed_ns);
+        }
     }
 
     pub(super) fn record_output_publication(&mut self, output: &str) {
-        *self
-            .output_publications
-            .entry(output.to_string())
-            .or_default() += 1;
+        if let Some(count) = self.output_publications.get_mut(output) {
+            *count += 1;
+        } else {
+            self.output_publications.insert(output.to_owned(), 1);
+        }
     }
 }
 
@@ -479,12 +492,17 @@ pub(super) fn resolve_component_invocation<'a>(
     workflow: &'a WorkflowSpec,
     component: &'a str,
     declaration: &'a onnx_genai_metadata::WorkflowComponent,
-    inputs: &std::collections::BTreeMap<String, String>,
-    outputs: &std::collections::BTreeMap<String, String>,
+    inputs: &'a std::collections::BTreeMap<String, String>,
+    outputs: &'a std::collections::BTreeMap<String, String>,
     overrides: &HashMap<String, String>,
 ) -> anyhow::Result<ResolvedComponentInvocation<'a>> {
     let Some(replacement_name) = overrides.get(component) else {
-        return Ok((component, declaration, inputs.clone(), outputs.clone()));
+        return Ok((
+            component,
+            declaration,
+            std::borrow::Cow::Borrowed(inputs),
+            std::borrow::Cow::Borrowed(outputs),
+        ));
     };
     let (replacement_name, replacement) = workflow
         .components
@@ -526,8 +544,8 @@ pub(super) fn resolve_component_invocation<'a>(
     Ok((
         replacement_name.as_str(),
         replacement,
-        remap(inputs)?,
-        remap(outputs)?,
+        std::borrow::Cow::Owned(remap(inputs)?),
+        std::borrow::Cow::Owned(remap(outputs)?),
     ))
 }
 

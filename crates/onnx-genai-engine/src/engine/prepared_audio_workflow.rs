@@ -168,6 +168,7 @@ impl Program<'_> {
             component: name.into(),
             inputs,
             outputs: outputs.clone(),
+            state_groups: Default::default(),
         });
         Ok(outputs)
     }
@@ -689,6 +690,7 @@ impl Program<'_> {
                 value: "mask.round".into(),
                 contract: scalar("int64"),
             })),
+            carried_groups: Vec::new(),
             carried: vec![
                 WorkflowCarry {
                     cell: "mask.codes".into(),
@@ -1303,6 +1305,7 @@ pub(super) fn build(
         termination: WorkflowLoopTermination::Predicate,
         iteration: None,
         carried,
+        carried_groups: Vec::new(),
     }];
     let outputs=[
         ("tokens",tensor("int64",&[-1])),("audio",tensor("float32",&[-1])),

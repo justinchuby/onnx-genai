@@ -3,27 +3,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::*;
 use crate::schema::{WorkflowNode, WorkflowSpec};
 
-pub(super) fn validate_workflow(
-    workflow: &WorkflowSpec,
-    version: crate::version::SchemaVersion,
-    errors: &mut Vec<String>,
-) {
-    if workflow.storage_policy == crate::WorkflowStoragePolicy::PrivateHost {
-        if let Err(error) = crate::version::gate_feature_use(
-            version,
-            crate::version::SchemaFeature::PrivateHostWorkflows,
-            "pipeline.workflow.storage_policy",
-        ) {
-            errors.push(error);
-        }
-        if !workflow.state.is_empty()
+pub(super) fn validate_workflow(workflow: &WorkflowSpec, errors: &mut Vec<String>) {
+    if workflow.storage_policy == crate::WorkflowStoragePolicy::PrivateHost
+        && (!workflow.state.is_empty()
             || !workflow.effects.is_empty()
-            || workflow.publication_mode != crate::WorkflowPublicationMode::CommitOnly
-        {
-            errors.push("pipeline.workflow.storage_policy private_host requires a stateless commit_only workflow without external effects; use reusable storage for stateful/effectful workflows".into());
-        }
+            || workflow.publication_mode != crate::WorkflowPublicationMode::CommitOnly)
+    {
+        errors.push("pipeline.workflow.storage_policy private_host requires a stateless commit_only workflow without external effects; use reusable storage for stateful/effectful workflows".into());
     }
-    validate_output_protocols(workflow, version, errors);
+    validate_output_protocols(workflow, errors);
     let compiled = match crate::lowering::compile_workflow((workflow).view()) {
         Ok(compiled) => compiled,
         Err(error) => {
@@ -98,26 +86,6 @@ pub(super) fn validate_workflow(
                 "workflow input '{name}' cannot be optional without a literal default or \
                  present_as predicate"
             ));
-        }
-        if matches!(
-            input.role,
-            crate::schema::SemanticInputRole::Runtime {
-                role: crate::schema::RuntimeInputRole::NumFrames
-                    | crate::schema::RuntimeInputRole::Fps
-                    | crate::schema::RuntimeInputRole::EnableAudio
-                    | crate::schema::RuntimeInputRole::ActionInput
-                    | crate::schema::RuntimeInputRole::ActionDomainId
-                    | crate::schema::RuntimeInputRole::ActionChunkSize
-                    | crate::schema::RuntimeInputRole::ConditionFrameIndices
-                    | crate::schema::RuntimeInputRole::VideoMedia,
-                ..
-            }
-        ) && let Err(error) = crate::version::gate_feature_use(
-            version,
-            crate::version::SchemaFeature::WorldModelWorkflows,
-            &format!("pipeline.workflow.inputs.{name}.role"),
-        ) {
-            errors.push(error);
         }
         if let Some(present_as) = &input.present_as {
             if input.required {
@@ -242,31 +210,17 @@ pub(super) fn validate_workflow(
                 }
             }
         }
-        if output.role == crate::schema::WorkflowOutputRole::Action
-            && let Err(error) = crate::version::gate_feature_use(
-                version,
-                crate::version::SchemaFeature::WorldModelWorkflows,
-                &format!("pipeline.workflow.outputs.{name}.role"),
-            )
-        {
-            errors.push(error);
-        }
         match (&output.role, output.value_range) {
             (crate::schema::WorkflowOutputRole::Image, None) => errors.push(format!(
                 "workflow image output '{name}' must declare value_range"
             )),
-            (crate::schema::WorkflowOutputRole::Video, None)
-                if version >= crate::version::WORLD_MODEL_WORKFLOW_SCHEMA_VERSION =>
-            {
-                errors.push(format!(
-                    "workflow video output '{name}' must declare value_range"
-                ));
-            }
+            (crate::schema::WorkflowOutputRole::Video, None) => errors.push(format!(
+                "workflow video output '{name}' must declare value_range"
+            )),
             (
                 crate::schema::WorkflowOutputRole::Image | crate::schema::WorkflowOutputRole::Video,
                 Some(_),
-            )
-            | (crate::schema::WorkflowOutputRole::Video, None) => {}
+            ) => {}
             (_, Some(_)) => errors.push(format!(
                 "workflow non-visual output '{name}' cannot declare pixel value_range"
             )),
@@ -296,16 +250,8 @@ pub(super) fn validate_workflow(
                          but the manifest does not pin that exact version"
                 )),
             },
-            crate::schema::ComponentImplementation::Graph => {
-                if let Err(error) = crate::version::gate_feature_use(
-                    version,
-                    crate::version::SchemaFeature::PreparedGraphs,
-                    &format!("workflow.components.{name}.implementation"),
-                ) {
-                    errors.push(error);
-                }
-            }
-            crate::schema::ComponentImplementation::Binding => {}
+            crate::schema::ComponentImplementation::Graph
+            | crate::schema::ComponentImplementation::Binding => {}
         }
         for (port, contract) in &component.ports.inputs {
             validate_runtime_dtype(
@@ -433,25 +379,13 @@ pub(super) fn validate_workflow(
                 "workflow state '{name}' has session lease settings but invocation scope"
             ));
         }
-        if let Some(session) = &state.session {
-            if session.policy != crate::schema::SessionMutationPolicy::Exclusive {
-                errors.push(format!(
-                    "workflow state '{name}' requests copy-on-write session mutation, \
-                     which this runtime does not support"
-                ));
-            }
-            if session.ttl_seconds.is_some() {
-                errors.push(format!(
-                    "workflow state '{name}' declares session TTL, which this runtime \
-                     does not yet enforce"
-                ));
-            }
-            if session.optimistic_metadata_version {
-                errors.push(format!(
-                    "workflow state '{name}' requests optimistic metadata versioning, \
-                     which this runtime does not support"
-                ));
-            }
+        if let Some(session) = &state.session
+            && session.policy != crate::schema::SessionMutationPolicy::Exclusive
+        {
+            errors.push(format!(
+                "workflow state '{name}' requests copy-on-write session mutation, \
+                 which this runtime does not support"
+            ));
         }
 
         let dynamic_axis = match &state.recurrence {
@@ -607,7 +541,7 @@ pub(super) fn validate_workflow(
                     errors,
                 );
             }
-            validate_state_update(group_name, group, workflow, version, errors);
+            validate_state_update(group_name, group, workflow, errors);
             validate_state_group_properties(group_name, group, workflow, errors);
             validate_state_port_layers(group_name, group, errors);
             validate_attention_component_declares_sequence_role(
@@ -719,7 +653,6 @@ pub(super) fn validate_workflow(
     validate_workflow_node(
         compiled.graph(),
         workflow,
-        version,
         &mut values,
         &mut value_contracts,
         &mut effects,
@@ -1410,7 +1343,6 @@ pub(super) fn emitted_outputs(workflow: &WorkflowSpec) -> BTreeSet<&str> {
 pub(super) fn validate_workflow_node(
     node: &WorkflowNode,
     workflow: &WorkflowSpec,
-    version: crate::version::SchemaVersion,
     values: &mut BTreeSet<String>,
     value_contracts: &mut BTreeMap<String, crate::schema::TensorContract>,
     effects: &mut BTreeMap<String, String>,
@@ -1427,7 +1359,6 @@ pub(super) fn validate_workflow_node(
                 validate_workflow_node(
                     node,
                     workflow,
-                    version,
                     values,
                     value_contracts,
                     effects,
@@ -1525,7 +1456,6 @@ pub(super) fn validate_workflow_node(
             validate_workflow_node(
                 setup,
                 workflow,
-                version,
                 values,
                 value_contracts,
                 effects,
@@ -1676,7 +1606,6 @@ pub(super) fn validate_workflow_node(
             validate_workflow_node(
                 body,
                 workflow,
-                version,
                 &mut body_values,
                 &mut body_contracts,
                 &mut body_effects,
@@ -1758,7 +1687,6 @@ pub(super) fn validate_workflow_node(
                 validate_workflow_node(
                     node,
                     workflow,
-                    version,
                     &mut case_values,
                     &mut case_contracts,
                     &mut case_effects,
@@ -1779,7 +1707,6 @@ pub(super) fn validate_workflow_node(
                 validate_workflow_node(
                     default,
                     workflow,
-                    version,
                     &mut default_values,
                     &mut default_contracts,
                     &mut default_effects,
@@ -2028,7 +1955,6 @@ pub(super) fn validate_workflow_node(
                     mode,
                     *axis,
                     valid_length.is_some(),
-                    version,
                     path,
                     errors,
                 );
@@ -2167,7 +2093,6 @@ pub(super) fn validate_emit_axis(
     mode: &crate::schema::WorkflowEmitMode,
     axis: Option<usize>,
     length_limited: bool,
-    version: crate::version::SchemaVersion,
     path: &str,
     errors: &mut Vec<String>,
 ) {
@@ -2181,9 +2106,6 @@ pub(super) fn validate_emit_axis(
                 contract.rank()
             ));
         }
-        return;
-    }
-    if version < crate::version::BATCHING_SCHEMA_VERSION {
         return;
     }
     let incremental = matches!(mode, crate::schema::WorkflowEmitMode::Append) || length_limited;
@@ -2388,6 +2310,7 @@ pub(super) fn validate_compressed_attention_layers(
     type Properties = (
         CompressionRatio,
         crate::schema::CompressedRecordFormat,
+        bool,
         crate::schema::CompressionRecurrence,
     );
     type LayerEntry = (Option<Properties>, BTreeMap<StatePortRole, String>);
@@ -2401,8 +2324,9 @@ pub(super) fn validate_compressed_attention_layers(
             |StateGroupProperties::CompressedAttention {
                  ratio,
                  record_format,
+                 indexed,
                  recurrence,
-             }| (*ratio, *record_format, *recurrence),
+             }| (*ratio, *record_format, *indexed, *recurrence),
         );
         for (component, aliases) in &group.ports {
             let mut group_layers: BTreeMap<usize, Vec<(StatePortRole, String)>> = BTreeMap::new();
@@ -2441,10 +2365,10 @@ pub(super) fn validate_compressed_attention_layers(
     }
 
     for ((component, layer), (properties, roles)) in layers {
-        let Some((ratio, _, _)) = properties else {
+        let Some((ratio, _, indexed, _)) = properties else {
             continue;
         };
-        let expected: &[StatePortRole] = if ratio == CompressionRatio::Ratio4 {
+        let expected: &[StatePortRole] = if indexed {
             &[
                 StatePortRole::CompressedKv,
                 StatePortRole::CompressionCarry,
@@ -2465,7 +2389,7 @@ pub(super) fn validate_compressed_attention_layers(
         if !missing.is_empty() || !unexpected.is_empty() {
             errors.push(format!(
                 "compressed-attention layer {layer} for component '{component}' with ratio \
-                 '{ratio:?}' has incomplete roles; missing {missing:?}, unexpected {unexpected:?}"
+                 '{ratio}' has incomplete roles; missing {missing:?}, unexpected {unexpected:?}"
             ));
         }
     }
@@ -2475,7 +2399,6 @@ pub(super) fn validate_state_update(
     group_name: &str,
     group: &crate::schema::StateGroupContract,
     workflow: &crate::schema::WorkflowSpec,
-    version: crate::version::SchemaVersion,
     errors: &mut Vec<String>,
 ) {
     match &group.update {
@@ -2498,10 +2421,8 @@ pub(super) fn validate_state_update(
             for (cell_name, cell) in &workflow.state {
                 if cell.service_group.as_deref() == Some(group_name) {
                     match &cell.recurrence {
-                        crate::schema::ShapeRecurrence::Invariant => {}
-                        crate::schema::ShapeRecurrence::Bounded { .. } => {
-                            if let Err(error) = crate::version::gate_feature_use(version, crate::version::SchemaFeature::BoundedReplacementState, &format!("workflow.state.{cell_name}.recurrence")) { errors.push(error); }
-                        }
+                        crate::schema::ShapeRecurrence::Invariant
+                        | crate::schema::ShapeRecurrence::Bounded { .. } => {}
                         crate::schema::ShapeRecurrence::Growing { .. } => errors.push(format!("workflow state '{cell_name}' binds replace-updated group '{group_name}'; declare invariant or bounded recurrence, not growing append semantics")),
                     }
                 }

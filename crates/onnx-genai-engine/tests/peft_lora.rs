@@ -989,7 +989,7 @@ fn signed_peft_package(alpha: f64) -> tempfile::TempDir {
     let file = root.path().join("inference_metadata.yaml");
     let mut doc: serde_yaml::Value =
         serde_yaml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-    doc["schema_version"] = serde_yaml::to_value("1.21").unwrap();
+    doc["schema_version"] = serde_yaml::to_value("v1").unwrap();
     doc["pipeline"]["workflow"]["publication_mode"] =
         serde_yaml::Value::String("commit_only".into());
     doc["pipeline"]["workflow"]["outputs"]["result"]["family"] =

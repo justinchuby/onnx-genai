@@ -84,7 +84,7 @@ fn fixture_contract_with_gate(
     let path = root.path().join("inference_metadata.yaml");
     let mut meta: serde_yaml::Value =
         serde_yaml::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    meta["schema_version"] = serde_yaml::Value::String("v1.3".into());
+    meta["schema_version"] = serde_yaml::Value::String("v1".into());
     meta["package"]["tool_protocol"] =
         serde_yaml::to_value(json!({"identity":"channel-xml","version":"v1"})).unwrap();
     meta["package"]["tokenizer"]["special_tokens"]["eos_token_id"] =

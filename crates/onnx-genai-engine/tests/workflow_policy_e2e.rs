@@ -785,7 +785,7 @@ pipeline:
 #[test]
 fn encoded_video_adapter_fails_closed_at_the_registered_runtime_boundary() -> anyhow::Result<()> {
     let metadata = r#"
-schema_version: v1.1
+schema_version: v1
 preprocessing:
   video:
     transforms:
@@ -2203,7 +2203,7 @@ pipeline:
     );
 
     let speculative_metadata = r#"
-schema_version: v1.1
+schema_version: v1
 pipeline:
   workflow:
     manifest:
@@ -2946,7 +2946,7 @@ pipeline:
 #[test]
 fn workflow_threads_loop_branch_effects_and_session_state() -> anyhow::Result<()> {
     let metadata = r#"
-schema_version: v1.5
+schema_version: v1
 pipeline:
   workflow:
     manifest:
@@ -3727,7 +3727,7 @@ fn token_stream_request(
 fn servingless_generation_rejects_expanded_token_lanes() -> anyhow::Result<()> {
     let mut engine = token_stream_package(
         "expanded-token-lanes",
-        "v1.1",
+        "v1",
         "[2, 1]",
         "{kind: request_expanded, axis: 0, factor: 2}",
         "",
@@ -3763,7 +3763,7 @@ fn servingless_generation_rejects_request_axis_growth_in_guarded_append() -> any
         );
         let mut engine = token_stream_package(
             "guarded-token-append",
-            "v1.1",
+            "v1",
             "[1, 1]",
             "{kind: request_aligned, axis: 0}",
             "",
@@ -3804,7 +3804,7 @@ fn servingless_generation_rejects_conflicting_named_token_streams() -> anyhow::R
         );
         let mut engine = token_stream_package(
             "named-token-revisions",
-            "v1.5",
+            "v1",
             "[Any]",
             "{kind: shared}",
             "family: {kind: revisions, version: \"1\"}",
@@ -4052,7 +4052,7 @@ fn output_stops_reject_missing_text_tokenizers_but_accept_inert_controls() -> an
 }
 
 const STATEFUL_OUTPUT_LOOP: &str = r#"
-schema_version: v1.9
+schema_version: v1
 pipeline:
   workflow:
     publication_mode: commit_only

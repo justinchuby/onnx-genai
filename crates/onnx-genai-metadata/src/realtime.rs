@@ -54,11 +54,6 @@ pub fn realtime_contract(metadata: &InferenceMetadata) -> Result<Option<Realtime
         if profile.kind != "realtime" && profile.realtime.is_none() {
             continue;
         }
-        crate::version::gate_feature_use(
-            crate::version::normalize(metadata.schema_version.as_deref())?,
-            crate::version::SchemaFeature::RealtimeSessions,
-            &format!("profiles.{name}.realtime"),
-        )?;
         if profile.kind == "realtime"
             && profile.version != "1"
             && profile.requirement == ProfileRequirement::Ignorable
@@ -497,10 +492,7 @@ mod tests {
         assert!(realtime_contract(&doc).unwrap_err().contains("positive"));
     }
     #[test]
-    fn realtime_profile_requires_version_floor_and_skips_unknown_ignorable_abi() {
-        let mut doc = fixture();
-        doc.schema_version = Some("v1.12".into());
-        assert!(realtime_contract(&doc).unwrap_err().contains("v1.13"));
+    fn realtime_profile_skips_unknown_ignorable_abi() {
         let mut doc = fixture();
         let profile = doc.profiles.get_mut("live").unwrap();
         profile.version = "99".into();

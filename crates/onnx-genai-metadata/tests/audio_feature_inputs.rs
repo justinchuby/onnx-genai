@@ -10,16 +10,9 @@ fn admit(value: &Value) -> Result<(), String> {
     validate_metadata(&metadata).map_err(|errors| format!("{errors:?}"))
 }
 #[test]
-fn external_audio_feature_binding_requires_its_schema_version_and_named_media_role() {
+fn external_audio_feature_binding_requires_named_media_role() {
     let value = package();
     admit(&value).unwrap();
-    let mut old = value.clone();
-    old["schema_version"] = json!("v1.15");
-    let error = admit(&old).unwrap_err().to_string();
-    assert!(
-        error.contains("v1.16") && error.contains("feature input"),
-        "{error}"
-    );
     for (field, value) in [
         ("dtype", json!("int64")),
         ("content", json!("waveform")),

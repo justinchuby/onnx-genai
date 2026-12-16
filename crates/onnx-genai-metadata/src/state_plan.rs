@@ -1200,6 +1200,7 @@ fn component_port_bindings(steps: &[WorkflowStep], component: &str, port: &str) 
                     component: invoked,
                     inputs,
                     outputs,
+                    ..
                 } if invoked == component => {
                     if let Some(binding) = inputs.get(port).or_else(|| outputs.get(port)) {
                         bindings.push(binding.clone());
@@ -1573,6 +1574,7 @@ serving:
                 initial: None,
                 next: "loop.memory".to_string(),
             }],
+            carried_groups: Vec::new(),
         }];
         let errors = validate_state_plan(&carried_terminal, &resolve_state_plan(&carried_terminal));
         assert!(
@@ -1728,6 +1730,7 @@ serving:
                             "present_cache".to_string(),
                             "prefill.cache".to_string(),
                         )]),
+                        state_groups: Default::default(),
                     },
                 ),
                 (
@@ -1739,6 +1742,7 @@ serving:
                             "present_cache".to_string(),
                             "decode.cache".to_string(),
                         )]),
+                        state_groups: Default::default(),
                     },
                 ),
             ]),
@@ -1812,6 +1816,7 @@ serving:
                             "present_cache".to_string(),
                             "branch.cache".to_string(),
                         )]),
+                        state_groups: Default::default(),
                     },
                 ),
                 (
@@ -1823,6 +1828,7 @@ serving:
                             "present_cache".to_string(),
                             "branch.cache".to_string(),
                         )]),
+                        state_groups: Default::default(),
                     },
                 ),
             ]),

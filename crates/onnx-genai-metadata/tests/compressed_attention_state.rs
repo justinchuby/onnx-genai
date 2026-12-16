@@ -1,9 +1,9 @@
 use std::path::Path;
 
 use onnx_genai_metadata::{
-    COMPRESSED_STATE_SCHEMA_VERSION, CompressedRecordFormat, CompressionRatio,
-    StateGroupProperties, StateKind, StatePortRole, StateUpdate, inference_metadata_schema_json,
-    load_metadata_from_dir, parse_metadata, parse_metadata_json,
+    CompressedRecordFormat, CompressionRatio, SUPPORTED_SCHEMA_VERSION, StateGroupProperties,
+    StateKind, StatePortRole, StateUpdate, inference_metadata_schema_json, load_metadata_from_dir,
+    parse_metadata, parse_metadata_json,
     state_plan::{StateCoordinateDomain, StateSemanticRole, resolve_state_plan},
     validate_metadata, version,
 };
@@ -29,7 +29,7 @@ fn fixture_value() -> serde_json::Value {
 
 fn compressed_document() -> serde_json::Value {
     serde_json::json!({
-        "schema_version": "v1.8",
+        "schema_version": "v1",
         "pipeline": {
             "workflow": {
                 "manifest": {},
@@ -45,7 +45,8 @@ fn compressed_document() -> serde_json::Value {
                                 "kind": "compressed_attention",
                                 "properties": {
                                     "kind": "compressed_attention",
-                                    "ratio": "ratio4",
+                                    "ratio": 4,
+                                    "indexed": true,
                                     "record_format": "fp8_e4m3_block64",
                                     "recurrence": "standard"
                                 },
@@ -184,7 +185,7 @@ fn canonical_schedule_lowers_exact_21_20_properties() {
     let metadata = fixture();
     assert_eq!(
         version::normalize(metadata.schema_version.as_deref()).unwrap(),
-        COMPRESSED_STATE_SCHEMA_VERSION
+        SUPPORTED_SCHEMA_VERSION
     );
     validate_metadata(&metadata).expect("valid compressed state contract");
     let abi = metadata.decoder_io().expect("derived decoder ABI");
@@ -211,10 +212,11 @@ fn canonical_schedule_lowers_exact_21_20_properties() {
             .filter(|properties| matches!(
                 properties,
                 StateGroupProperties::CompressedAttention {
-                    ratio: CompressionRatio::Ratio4,
+                    ratio,
                     record_format: CompressedRecordFormat::Fp8E4m3Block64,
+                    indexed: true,
                     ..
-                }
+                } if ratio.tokens_per_record() == 4
             ))
             .count(),
         21
@@ -225,10 +227,11 @@ fn canonical_schedule_lowers_exact_21_20_properties() {
             .filter(|properties| matches!(
                 properties,
                 StateGroupProperties::CompressedAttention {
-                    ratio: CompressionRatio::Ratio128,
+                    ratio,
                     record_format: CompressedRecordFormat::F32,
+                    indexed: false,
                     ..
-                }
+                } if ratio.tokens_per_record() == 128
             ))
             .count(),
         20
@@ -236,26 +239,14 @@ fn canonical_schedule_lowers_exact_21_20_properties() {
 }
 
 #[test]
-fn compressed_state_has_an_exact_v1_8_schema_floor() {
+fn compressed_state_parses_in_v1_and_refuses_future_versions() {
     let current = fixture_document();
-    parse_metadata(&current, Some("yaml")).expect("v1.8 compressed state parses");
-
-    let old = current.replacen("schema_version: v1.8", "schema_version: v1.7", 1);
-    let error = parse_metadata(&old, Some("yaml"))
-        .expect_err("v1.7 must refuse compressed-state vocabulary before typed parsing");
-    let reported = error.to_string();
-    assert!(
-        reported.contains("compressed-attention")
-            && reported.contains("authored schema version v1.7")
-            && reported.contains("minimum schema version v1.8")
-            && !reported.contains("unknown variant"),
-        "{reported}"
-    );
+    parse_metadata(&current, Some("yaml")).expect("v1 compressed state parses");
 
     let supported = version::SUPPORTED_SCHEMA_VERSION;
     let future_version = version::SchemaVersion::new(supported.major, supported.minor + 1);
     let future = current.replacen(
-        "schema_version: v1.8",
+        "schema_version: v1",
         &format!("schema_version: {future_version}"),
         1,
     );
@@ -268,19 +259,6 @@ fn compressed_state_has_an_exact_v1_8_schema_floor() {
             && !reported.contains("unknown variant"),
         "{reported}"
     );
-}
-
-#[test]
-fn typed_admission_applies_the_same_compressed_state_version_gate() {
-    let old = fixture_document().replacen("schema_version: v1.8", "schema_version: v1.7", 1);
-    let metadata: onnx_genai_metadata::InferenceMetadata =
-        serde_yaml::from_str(&old).expect("typed serde retains compressed-state vocabulary");
-    let errors = validate_metadata(&metadata).expect_err("typed admission must apply v1.8 floor");
-    let matching = errors
-        .iter()
-        .filter(|error| error.contains("minimum schema version v1.8"))
-        .collect::<Vec<_>>();
-    assert_eq!(matching.len(), 1, "{errors:#?}");
 }
 
 #[test]
@@ -301,11 +279,11 @@ fn malformed_and_unknown_compressed_fields_fail_closed() {
             "unknown variant",
         ),
         (
-            "unknown compression ratio",
+            "zero compression ratio",
             "/pipeline/workflow/serving/state_service/groups/compressed_records.0/properties/ratio",
-            serde_json::json!("ratio16"),
+            serde_json::json!(0),
             "properties",
-            "unknown variant",
+            "nonzero",
         ),
         (
             "malformed port layer",
@@ -645,8 +623,9 @@ fn fp4_is_not_a_compressed_kv_record_format() {
         .get_mut("compressed_records.0")
         .unwrap();
     group.properties = Some(StateGroupProperties::CompressedAttention {
-        ratio: CompressionRatio::Ratio4,
+        ratio: CompressionRatio::new(4).unwrap(),
         record_format: CompressedRecordFormat::Fp4E2m1Block32,
+        indexed: true,
         recurrence: onnx_genai_metadata::CompressionRecurrence::Standard,
     });
     let errors = validate_metadata(&metadata).unwrap_err();
@@ -665,8 +644,9 @@ fn unsupported_compression_recurrence_is_rejected() {
         .get_mut("compressed_records.0")
         .unwrap();
     group.properties = Some(StateGroupProperties::CompressedAttention {
-        ratio: CompressionRatio::Ratio4,
+        ratio: CompressionRatio::new(4).unwrap(),
         record_format: CompressedRecordFormat::Fp8E4m3Block64,
+        indexed: true,
         recurrence: onnx_genai_metadata::CompressionRecurrence::MultiTokenPrediction,
     });
     let errors = validate_metadata(&metadata).unwrap_err();
@@ -732,8 +712,9 @@ fn contradictory_layer_properties_are_reported_once_by_the_property_index() {
         .get_mut("compressed_carries.0")
         .unwrap()
         .properties = Some(StateGroupProperties::CompressedAttention {
-        ratio: CompressionRatio::Ratio128,
+        ratio: CompressionRatio::new(128).unwrap(),
         record_format: CompressedRecordFormat::F32,
+        indexed: false,
         recurrence: onnx_genai_metadata::CompressionRecurrence::Standard,
     });
 
@@ -762,6 +743,6 @@ fn incomplete_layer_roles_are_reported_once_by_the_property_index() {
         .unwrap()
         .remove("compressed_carries.0.index");
 
-    let errors = matching_errors(&metadata, "with ratio 'Ratio4' has incomplete roles");
+    let errors = matching_errors(&metadata, "with ratio '4' has incomplete roles");
     assert_eq!(errors.len(), 1, "{errors:#?}");
 }

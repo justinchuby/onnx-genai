@@ -72,28 +72,17 @@ fn staged_missing_component_fixture(name: &str) -> PathBuf {
     )
 }
 
-fn staged_output_family_boundary_fixture() -> PathBuf {
+fn staged_unsupported_version_boundary_fixture() -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/candidate-tree-admission")
-        .join("output-family-version-boundary");
+        .join("unsupported-version-boundary");
     let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root).expect("create output-family boundary fixture");
+    fs::create_dir_all(&root).expect("create unsupported version boundary fixture");
     let source = fs::read_to_string(fixture().join("inference_metadata.yaml"))
         .expect("read candidate-tree fixture")
-        .replacen("schema_version: v1.6", "schema_version: v1.4", 1)
-        .replacen(
-            "    components:",
-            r#"    outputs:
-      answer:
-        contract: {dtype: int64, shape: [sequence]}
-        role: tensor
-        family: {kind: materialized}
-        stage: pre_adapter
-    components:"#,
-            1,
-        );
+        .replacen("schema_version: v1", "schema_version: v2", 1);
     fs::write(root.join("inference_metadata.yaml"), source)
-        .expect("write output-family boundary fixture");
+        .expect("write unsupported version boundary fixture");
     root
 }
 
@@ -186,26 +175,23 @@ fn candidate_tree_semantic_errors_precede_runtime_capability_admission() {
 }
 
 #[test]
-fn output_family_version_boundary_precedes_candidate_and_memory_admission() {
-    let fixture = staged_output_family_boundary_fixture();
+fn unsupported_version_boundary_precedes_candidate_and_memory_admission() {
+    let fixture = staged_unsupported_version_boundary_fixture();
     let error = match Engine::from_dir_with_memory_authority_provider(
         &fixture,
         EngineConfig::default(),
         authority_provider(),
     ) {
-        Ok(_) => panic!("v1.4 cannot opt into v1.5 output-family semantics"),
+        Ok(_) => panic!("v2 document must be rejected before candidate admission"),
         Err(error) => error,
     };
     let message = format!("{error:#}");
     assert!(
-        message.contains("pipeline.workflow.outputs.answer.family")
-            && message.contains("authored schema version v1.4")
-            && message.contains("minimum schema version v1.5")
-            && message.contains("migrate/re-emit"),
+        message.contains("unsupported schema version v2"),
         "{message}"
     );
     assert!(
         !message.contains("cannot execute the declared candidate-tree variant"),
-        "version-feature admission must fail before candidate capability dispatch: {message}"
+        "version admission must fail before candidate capability dispatch: {message}"
     );
 }

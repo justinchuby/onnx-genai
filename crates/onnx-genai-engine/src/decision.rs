@@ -780,7 +780,7 @@ initializer {{ name: "option_axis" data_type: 7 dims: 1 int64_data: 1 }}
     #[test]
     fn authored_score_ranges_execute_single_and_eleven_level_heads() {
         let package = dynamic_option_package(false, |doc| {
-            doc["schema_version"] = serde_yaml::Value::String("v1.11".into());
+            doc["schema_version"] = serde_yaml::Value::String("v1".into());
             doc["profiles"]["decision_head"]["decision"]["max_options"] =
                 serde_yaml::to_value(16).unwrap();
             doc["profiles"]["decision_head"]["decision"]["input_policy"]=serde_yaml::to_value(serde_json::json!({

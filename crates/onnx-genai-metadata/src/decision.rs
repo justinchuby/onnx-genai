@@ -136,71 +136,6 @@ pub fn decision_contract(
 ) -> Result<Option<DecisionContract>, DecisionContractError> {
     let mut result = None;
     for (name, profile) in &metadata.profiles {
-        if profile.decision.is_some() {
-            let version =
-                crate::version::normalize(metadata.schema_version.as_deref()).map_err(invalid)?;
-            crate::version::gate_feature_use(
-                version,
-                crate::version::SchemaFeature::DecisionProfiles,
-                &format!("profiles.{name}.decision"),
-            )
-            .map_err(invalid)?;
-            crate::version::gate_feature_field(
-                version,
-                crate::version::SchemaFeature::DecisionInputPolicies,
-                &format!("profiles.{name}.decision.input_policy"),
-                profile
-                    .decision
-                    .as_ref()
-                    .is_some_and(|spec| spec.input_policy.is_some()),
-            )
-            .map_err(invalid)?;
-        }
-        if profile.version == "2" && profile.kind == "decision"
-            || profile
-                .decision
-                .as_ref()
-                .is_some_and(|spec| !spec.images.is_empty())
-        {
-            let version =
-                crate::version::normalize(metadata.schema_version.as_deref()).map_err(invalid)?;
-            crate::version::gate_feature_use(
-                version,
-                crate::version::SchemaFeature::MultimodalDecisions,
-                &format!("profiles.{name}.decision.images"),
-            )
-            .map_err(invalid)?;
-        }
-        if (profile.kind == "decision" && profile.version == "3")
-            || profile
-                .decision
-                .as_ref()
-                .is_some_and(|spec| !spec.media.is_empty() || spec.spoken_instructions.is_some())
-        {
-            let version =
-                crate::version::normalize(metadata.schema_version.as_deref()).map_err(invalid)?;
-            crate::version::gate_feature_use(
-                version,
-                crate::version::SchemaFeature::DecisionAudio,
-                &format!("profiles.{name}.decision.media"),
-            )
-            .map_err(invalid)?;
-        }
-        if profile
-            .decision
-            .as_ref()
-            .is_some_and(|spec| spec.set.is_some())
-            || (profile.kind == "decision" && profile.version == "4")
-        {
-            let version =
-                crate::version::normalize(metadata.schema_version.as_deref()).map_err(invalid)?;
-            crate::version::gate_feature_use(
-                version,
-                crate::version::SchemaFeature::DecisionSets,
-                &format!("profiles.{name}.decision.set"),
-            )
-            .map_err(invalid)?;
-        }
         if crate::task_profiles::skip_unsupported_version(profile) {
             continue;
         }
@@ -275,16 +210,6 @@ pub fn decision_contract(
             .pipeline
             .as_ref()
             .ok_or_else(|| invalid(format!("profiles.{name} requires pipeline.workflow")))?;
-        if spec.workflow.is_some() {
-            let version = crate::version::normalize(metadata.schema_version.as_deref())
-                .map_err(|error| invalid(error.to_string()))?;
-            crate::version::gate_feature_use(
-                version,
-                crate::version::SchemaFeature::NamedWorkflows,
-                &format!("profiles.{name}.decision.workflow"),
-            )
-            .map_err(invalid)?;
-        }
         let selected = pipeline
             .selected_workflow(spec.workflow.as_deref())
             .map_err(invalid)?
@@ -568,27 +493,6 @@ mod tests {
         assert!(decision_contract(&doc).unwrap().is_none());
     }
     #[test]
-    fn decision_declarations_require_their_authored_schema_version_in_parser_and_typed_admission() {
-        let mut doc = document();
-        doc.schema_version = Some("v1.9".into());
-        assert!(
-            decision_contract(&doc)
-                .unwrap_err()
-                .to_string()
-                .contains("minimum schema version v1.10")
-        );
-        let source = include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/onnx_genai_workflows/decision/inference_metadata.yaml"
-        ))
-        .replace("schema_version: v1.10", "schema_version: v1.9");
-        let error = crate::parser::parse_metadata(&source, Some("yaml"))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("minimum schema version v1.10"), "{error}");
-    }
-
-    #[test]
     fn decision_profile_rejects_unexecutable_declarations_at_admission() {
         for case in 0..5 {
             let mut doc = document();
@@ -637,22 +541,6 @@ mod image_contract_tests {
             "../../../tests/fixtures/onnx_genai_workflows/decision_images/inference_metadata.yaml"
         ), None)
         .unwrap()
-    }
-    #[test]
-    fn decision_images_have_parser_and_typed_version_gates() {
-        let source = include_str!(
-            "../../../tests/fixtures/onnx_genai_workflows/decision_images/inference_metadata.yaml"
-        );
-        let error = crate::parse_metadata(
-            &source.replace("schema_version: v1.14", "schema_version: v1.13"),
-            None,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("v1.14"), "{error}");
-        let mut metadata = document();
-        metadata.schema_version = Some("v1.13".into());
-        let error = decision_contract(&metadata).unwrap_err();
-        assert!(error.to_string().contains("v1.14"), "{error}");
     }
     #[test]
     fn decision_images_resolve_positions_usage_and_reject_invalid_bindings() {
@@ -728,15 +616,6 @@ mod audio_contract_tests {
         crate::parse_metadata(SOURCE, None).unwrap()
     }
     #[test]
-    fn decision_audio_has_parser_and_typed_schema_floor() {
-        let error = crate::parse_metadata(&SOURCE.replace("v1.15", "v1.14"), None).unwrap_err();
-        assert!(error.to_string().contains("v1.15"), "{error}");
-        let mut metadata = document();
-        metadata.schema_version = Some("v1.14".into());
-        let error = decision_contract(&metadata).unwrap_err();
-        assert!(error.to_string().contains("v1.15"), "{error}");
-    }
-    #[test]
     fn decision_audio_proves_kind_order_and_required_spoken_endpoint() {
         use crate::EncodedMediaKind::{Audio, Image};
         let contract = decision_contract(&document()).unwrap().unwrap();
@@ -801,22 +680,10 @@ mod set_tests {
         decision_contract(&crate::parser::parse_metadata_json(value).unwrap())
     }
     #[test]
-    fn decision_set_schema_and_typed_admission_require_the_same_versioned_ports() {
-        let mut value = source();
-        value["schema_version"] = serde_json::json!("v1.23");
-        let error = crate::parser::parse_metadata_json(&value)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("storage_policy") && error.contains("v1.25"),
-            "{error}"
-        );
-        let mut metadata = crate::parser::parse_metadata_json(&source()).unwrap();
+    fn decision_set_admits_typed_label_output_width() {
+        let metadata = crate::parser::parse_metadata_json(&source()).unwrap();
         let contract = decision_contract(&metadata).unwrap().unwrap();
         assert_eq!(contract.label_output(), Some(("label_logits", 32)));
-        metadata.schema_version = Some("v1.23".into());
-        let error = decision_contract(&metadata).unwrap_err().to_string();
-        assert!(error.contains("v1.25"), "{error}");
     }
     #[test]
     fn decision_set_ports_roles_and_actual_output_label_width_fail_closed() {
@@ -892,20 +759,10 @@ mod set_tests {
     }
 
     #[test]
-    fn private_workflow_storage_is_explicit_versioned_and_old_default_serialization_is_unchanged() {
+    fn private_workflow_storage_defaults_to_reusable_and_omits_default_on_serialization() {
         let mut value = source();
         value["profiles"] = serde_json::json!({});
-        value["schema_version"] = serde_json::json!("v1.24");
-        for policy in ["private_host", "reusable"] {
-            value["pipeline"]["workflow"]["storage_policy"] = serde_json::json!(policy);
-            let cause = crate::parser::parse_metadata_json(&value)
-                .unwrap_err()
-                .to_string();
-            assert!(
-                cause.contains("storage_policy") && cause.contains("v1.25"),
-                "{cause}"
-            );
-        }
+        value["schema_version"] = serde_json::json!("v1");
         value["pipeline"]["workflow"]
             .as_object_mut()
             .unwrap()
@@ -919,18 +776,7 @@ mod set_tests {
         let serialized = serde_json::to_value(&spec.workflow).unwrap();
         assert!(serialized.get("storage_policy").is_none());
         spec.workflow.storage_policy = crate::WorkflowStoragePolicy::PrivateHost;
-        let cause = crate::validation::validate_pipeline_spec(
-            spec,
-            crate::version::SchemaVersion::new(1, 24),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            cause.contains("storage_policy") && cause.contains("v1.25"),
-            "{cause}"
-        );
-        crate::validation::validate_pipeline_spec(spec, crate::version::SchemaVersion::new(1, 25))
-            .unwrap();
+        crate::validation::validate_pipeline_spec(spec).unwrap();
     }
 }
 
@@ -948,7 +794,7 @@ mod named_program_tests {
         .unwrap()
     }
     fn with_named(mut metadata: InferenceMetadata) -> InferenceMetadata {
-        metadata.schema_version = Some("v1.26".into());
+        metadata.schema_version = Some("v1".into());
         let pipeline = metadata.pipeline.as_mut().unwrap();
         let mut decision = pipeline.workflow.clone();
         decision.components = Default::default();
@@ -997,17 +843,8 @@ mod named_program_tests {
         assert!(crate::lowering::compile_workflow(view).is_ok());
     }
     #[test]
-    fn named_decision_rejects_old_version_missing_selector_target_and_duplicate_registry_then_retries()
-     {
+    fn named_decision_rejects_missing_selector_target_and_duplicate_registry_then_retries() {
         let mut metadata = with_named(document());
-        metadata.schema_version = Some("v1.25".into());
-        assert!(
-            decision_contract(&metadata)
-                .unwrap_err()
-                .to_string()
-                .contains("v1.26")
-        );
-        metadata.schema_version = Some("v1.26".into());
         metadata
             .profiles
             .get_mut("decision_head")

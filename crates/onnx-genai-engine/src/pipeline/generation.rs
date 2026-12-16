@@ -2067,8 +2067,6 @@ fn test_decoder_runtime_inner(shape: TestSessionShape) -> anyhow::Result<Workflo
                 service_group: None,
                 session: Some(onnx_genai_metadata::SessionLeaseContract {
                     policy: onnx_genai_metadata::SessionMutationPolicy::Exclusive,
-                    ttl_seconds: None,
-                    optimistic_metadata_version: false,
                     continuation: Some(onnx_genai_metadata::SessionContinuation::PromptPrefix {
                         prompt_input: tokens,
                         tokens_output: onnx_genai_metadata::decoder_workflow::TOKENS_OUTPUT
@@ -2118,15 +2116,10 @@ fn test_decoder_runtime_inner(shape: TestSessionShape) -> anyhow::Result<Workflo
         // runtime behaviour over a document shape `validate_pipeline_spec`
         // refuses. A fixture that cannot be loaded is a weak premise for a
         // test about what happens once it is.
-        onnx_genai_metadata::validate_pipeline_spec(
-            &onnx_genai_metadata::PipelineSpec {
-                additional_workflows: Default::default(),
-                workflow: workflow.clone(),
-            },
-            // A workflow this crate builds today is a document written today, so
-            // it is held to everything the newest schema version asks for.
-            onnx_genai_metadata::SUPPORTED_SCHEMA_VERSION,
-        )
+        onnx_genai_metadata::validate_pipeline_spec(&onnx_genai_metadata::PipelineSpec {
+            additional_workflows: Default::default(),
+            workflow: workflow.clone(),
+        })
         .map_err(|error| anyhow::anyhow!("the fixture package must validate: {error:?}"))?;
     }
     validate_generation_workflow(&workflow)?;
@@ -2385,6 +2378,7 @@ mod generic_auxiliary_contract_tests {
                 component: "helper".into(),
                 inputs: BTreeMap::new(),
                 outputs: BTreeMap::new(),
+                state_groups: Default::default(),
             },
         );
         workflow
@@ -2531,6 +2525,7 @@ mod generic_auxiliary_contract_tests {
                 component,
                 inputs: BTreeMap::from([("x".into(), score)]),
                 outputs,
+                state_groups: Default::default(),
             },
         );
         assert!(

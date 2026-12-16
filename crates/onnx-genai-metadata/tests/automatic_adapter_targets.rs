@@ -38,24 +38,6 @@ fn runtime_target_intent_has_no_fabricated_manifest_or_workflow_selection_ports(
 }
 
 #[test]
-fn runtime_target_and_request_selection_declarations_require_their_schema_floor() {
-    let mut doc = fixture();
-    doc["schema_version"] = json!("v1.21");
-    let error = parse_metadata_json(&doc).unwrap_err().to_string();
-    assert!(
-        error.contains("v1.22") && error.contains("adapters.targets"),
-        "{error}"
-    );
-    let mut typed = parse_metadata_json(&fixture()).unwrap();
-    typed.schema_version = Some("v1.21".into());
-    let errors = validate_metadata(&typed).unwrap_err().join("\n");
-    assert!(
-        errors.contains("v1.22") && errors.contains("adapters.targets"),
-        "{errors}"
-    );
-}
-
-#[test]
 fn runtime_discovery_rejects_manual_mappings_port_fallback_and_missing_source_contracts() {
     for (pointer, value, expected) in [
         (

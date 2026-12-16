@@ -4,7 +4,7 @@ use onnx_genai_metadata::{parse_metadata, validate_metadata};
 fn tool_protocol_declares_one_exact_identity_and_version() {
     let metadata = parse_metadata(
         r#"
-schema_version: v1.3
+schema_version: v1
 package:
   tool_protocol:
     identity: tagged-json
@@ -39,7 +39,7 @@ package:
 
     let metadata = parse_metadata(
         r#"
-schema_version: v1.3
+schema_version: v1
 package:
   tool_protocol:
     identity: " "
@@ -64,10 +64,10 @@ package:
 }
 
 #[test]
-fn tool_protocol_requires_its_introducing_schema_version() {
+fn tool_protocol_validates_in_v1() {
     let metadata = parse_metadata(
         r#"
-schema_version: v1.2
+schema_version: v1
 package:
   tool_protocol:
     identity: tagged-json
@@ -75,12 +75,6 @@ package:
 "#,
         Some("yaml"),
     )
-    .expect("older supported schema parses before structural validation");
-    let errors = validate_metadata(&metadata).expect_err("the field needs schema v1.3");
-    assert!(
-        errors
-            .iter()
-            .any(|error| error.contains("package.tool_protocol") && error.contains("v1.3")),
-        "{errors:#?}"
-    );
+    .expect("v1 tool_protocol parses");
+    validate_metadata(&metadata).expect("v1 tool_protocol validates");
 }

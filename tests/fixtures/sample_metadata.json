@@ -7,13 +7,10 @@
       "head_dim": 128,
       "sliding_window": null
     },
-    "max_sequence_length": 131072,
-    "runtime_configurable": {
-      "prefix_cache": true
-    }
+    "max_sequence_length": 131072
   },
   "hardware_requirements": {
     "min_memory_gb": 4.2,
-    "required_dtypes": ["fp16"]
+    "required_dtypes": ["float16"]
   }
 }

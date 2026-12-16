@@ -261,8 +261,13 @@ comment never creates an extension point or changes the canonical YAML object.
 
 ### 4.3 Versioning and evolution
 
-The document carries `schema_version`. Each entry in `profiles` additionally
-carries its own `version` and a `requirement`:
+The core schema uses a single unified `v1` (`schema_version: v1` or `1.0`)
+contract without linear minor-version feature floors. Every core schema struct
+enforces `deny_unknown_fields`, so an unrecognized core field or unsupported
+major/minor version fails closed at parse time.
+
+Each entry in `profiles` additionally carries its own `version` and a
+`requirement`:
 
 | `requirement` | Reader behavior |
 | --- | --- |
@@ -275,10 +280,20 @@ without either guessing or refusing.
 
 ### 4.3a Core conformance and extension admission
 
-`schema_version` selects core reader conformance. A reader that accepts a
-version **MUST** implement its typed SSA/dataflow, shape/rank, state,
-transaction, output, and validation semantics. These are not capability flags:
-the package **MUST NOT** redundantly advertise or negotiate them.
+`schema_version: v1` selects unified core reader conformance. A reader that
+accepts `v1` **MUST** implement its typed SSA/dataflow, shape/rank, state
+(including compact `port_templates`, `Invoke.state_groups`, and
+`Loop.carried_groups` expansion at load), transaction, output-family, and
+validation semantics. These are not capability flags: the package **MUST NOT**
+redundantly advertise or negotiate them.
+
+Runtime-owned policies — adapter cache capacity (`AdapterCache`), chunked
+prefill scheduling, lease TTLs, and runtime-overridable knob lists — belong
+exclusively to the runtime layer ([§3.2](#32-runtime)) and are absent from the
+package schema. Parameterized attention geometry (such as
+`compressed_attention.compression_ratio: <positive integer>` with explicit
+`indexed: bool`) uses open numeric parameters rather than closed model-specific
+enums.
 
 An independently implemented optional semantic module is declared only at its
 typed identity/version surface (for example `package.tool_protocol`, a component

@@ -20,7 +20,7 @@ use rand::SeedableRng as _;
 use rand::rngs::StdRng;
 
 const PARENT_METADATA: &str = r#"
-schema_version: v1.6
+schema_version: v1
 pipeline:
   workflow:
     manifest: {}
@@ -292,7 +292,7 @@ opset_import { domain: "" version: 18 }
 "#;
 
 const ANCESTOR_METADATA: &str = r#"
-schema_version: v1.6
+schema_version: v1
 pipeline:
   workflow:
     manifest: {}
@@ -1130,8 +1130,8 @@ fn replace_metadata(root: &Path, update: impl FnOnce(String) -> String) -> anyho
 fn install_tool_protocol_tokenizer(root: &Path, token_texts: &[(u64, &str)]) -> anyhow::Result<()> {
     replace_metadata(root, |metadata| {
         metadata.replacen(
-            "schema_version: v1.6\npipeline:",
-            "schema_version: v1.6\npackage:\n  tool_protocol: {identity: tagged-json, version: v1}\npipeline:",
+            "schema_version: v1\npipeline:",
+            "schema_version: v1\npackage:\n  tool_protocol: {identity: tagged-json, version: v1}\npipeline:",
             1,
         )
     })?;
@@ -2712,8 +2712,8 @@ proptest! {
         let root = ancestor_package().expect("candidate-tree fixture");
         replace_metadata(&root, |metadata| {
             metadata.replacen(
-                "schema_version: v1.6\npipeline:\n  workflow:\n",
-                "schema_version: v1.7\npipeline:\n  workflow:\n    publication_mode: provisional_revisions\n",
+                "schema_version: v1\npipeline:\n  workflow:\n",
+                "schema_version: v1\npipeline:\n  workflow:\n    publication_mode: provisional_revisions\n",
                 1,
             )
         }).expect("write provisional candidate-tree metadata");

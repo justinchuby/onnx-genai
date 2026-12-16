@@ -113,14 +113,7 @@ impl NativeDraftExecutor {
             target_tokenizer,
             &tokenizer,
         )?;
-        decoder.set_prefill_chunk_size(
-            metadata
-                .model
-                .as_ref()
-                .and_then(|model| model.runtime_configurable.as_ref())
-                .and_then(|runtime| runtime.chunked_prefill.as_ref())
-                .and_then(|chunked| chunked.chunk_size),
-        );
+        decoder.set_prefill_chunk_size(None);
         if config.native_state_files != NativeStateFilePolicy::Disabled {
             decoder.state_identity = Some(
                 crate::state_identity::decoder_identity(

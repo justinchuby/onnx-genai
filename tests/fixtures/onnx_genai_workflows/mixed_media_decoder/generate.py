@@ -15,7 +15,7 @@ out = Path(__file__).resolve().parent
 fixtures = out.parent
 source = fixtures / "audio_reasoning_decoder"
 metadata = json.loads((source / "inference_metadata.yaml").read_text())
-metadata["schema_version"] = "v1.22"
+metadata["schema_version"] = "v1"
 model = onnx.ModelProto()
 text_format.Parse((source / "model.onnx.textproto").read_text(), model)
 workflow = metadata["pipeline"]["workflow"]

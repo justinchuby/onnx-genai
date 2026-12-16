@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.20",
+  "schema_version": "v1",
   "adapters": {
     "selection": {
       "kind": "workflow_ports",
@@ -11,15 +11,6 @@
     },
     "application_capability": "onnx-genai.adapters@1",
     "portable_fallback": true,
-    "cache": {
-      "max_entries": 2,
-      "eviction": "lru"
-    },
-    "planning": {
-      "bucket_by_adapter_set": true,
-      "stable_buffers": true,
-      "invalidate_capture_on_eviction": true
-    },
     "artifacts": {
       "mapped": {
         "index": 0,

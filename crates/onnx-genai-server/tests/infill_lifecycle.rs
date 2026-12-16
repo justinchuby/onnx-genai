@@ -92,7 +92,7 @@ fn package(order: &str) -> tempfile::TempDir {
     metadata["model"]["max_sequence_length"] = serde_yaml::to_value(2048).unwrap();
     metadata["pipeline"]["workflow"]["inputs"]["package.sequence_capacity"]["default"] =
         serde_yaml::to_value(2048).unwrap();
-    metadata["schema_version"] = serde_yaml::Value::String("1.18".into());
+    metadata["schema_version"] = serde_yaml::Value::String("v1".into());
     metadata["pipeline"]["workflow"]["publication_mode"] =
         serde_yaml::Value::String("commit_only".into());
     metadata["pipeline"]["workflow"]["outputs"]["tokens"]["family"] =

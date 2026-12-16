@@ -141,7 +141,7 @@ fn package(format: &str) -> Result<Package> {
         }
     }
     let file = format!("weights.{format}");
-    metadata["schema_version"] = json!("v1.17");
+    metadata["schema_version"] = serde_json::json!("v1");
     metadata["package"]["tokenizer"]["special_tokens"]["eos_token_id"] = json!([1]);
     metadata["pipeline"]["workflow"]["publication_mode"] = json!("commit_only");
     for output in metadata["pipeline"]["workflow"]["outputs"]

@@ -1,5 +1,5 @@
 # Wav2Vec2 encoder-only ASR with explicit CTC decoding profile.
-schema_version: v1.1
+schema_version: v1
 pipeline:
   workflow:
     manifest: {}

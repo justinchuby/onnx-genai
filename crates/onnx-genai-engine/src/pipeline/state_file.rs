@@ -348,7 +348,7 @@ impl WorkflowRuntime {
                     payload_present: stream.tensor.is_some(),
                     legacy_event_sequence: stream.legacy_event_sequence.map(OutputSequence),
                 }
-                .validate(name, contract.family_authored.then_some(&contract.family))?;
+                .validate(name, Some(&contract.family))?;
                 if let Some(tensor) = &stream.tensor {
                     self.validate_output_head(
                         name,

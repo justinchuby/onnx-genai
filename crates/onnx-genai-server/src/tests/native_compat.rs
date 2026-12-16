@@ -478,7 +478,7 @@ async fn native_stop_word_diagnostic_survives_a_real_eos_priority_override() {
     let path = scratch.path().join("inference_metadata.yaml");
     let mut metadata: serde_yaml::Value =
         serde_yaml::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    metadata["schema_version"] = serde_yaml::Value::String("v1.9".into());
+    metadata["schema_version"] = serde_yaml::Value::String("v1".into());
     metadata["pipeline"]["workflow"]["publication_mode"] =
         serde_yaml::Value::String("commit_only".into());
     for output in metadata["pipeline"]["workflow"]["outputs"]
@@ -730,7 +730,7 @@ async fn infill_sampler_merges_token_prefixes_and_selects_real_endings() {
     let metadata_path = scratch.path().join("inference_metadata.yaml");
     let mut metadata: serde_yaml::Value =
         serde_yaml::from_slice(&std::fs::read(&metadata_path).unwrap()).unwrap();
-    metadata["schema_version"] = serde_yaml::Value::String("v1.9".into());
+    metadata["schema_version"] = serde_yaml::Value::String("v1".into());
     metadata["pipeline"]["workflow"]["publication_mode"] =
         serde_yaml::Value::String("commit_only".into());
     for output in metadata["pipeline"]["workflow"]["outputs"]

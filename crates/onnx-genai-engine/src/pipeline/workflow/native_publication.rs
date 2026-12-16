@@ -17,21 +17,6 @@ pub(crate) struct WorkflowLoopPlan<'n> {
     pub(crate) carried: &'n [onnx_genai_metadata::WorkflowLoopCarry],
 }
 
-/// Whether this loop body publishes the package's token stream.
-///
-/// The question is answered from the workflow: a loop is the generation loop
-/// when it emits into an output the package declares with `role: tokens`. A
-/// package with several loops has exactly one such loop, and a package with
-/// none — an image pipeline — has no generation stop to report.
-pub(super) fn loop_emits_generation_tokens(body: &WorkflowNode, workflow: &WorkflowSpec) -> bool {
-    workflow_emitted_outputs(body).iter().any(|output| {
-        workflow
-            .outputs
-            .get(output)
-            .is_some_and(|declared| declared.role == WorkflowOutputRole::Tokens)
-    })
-}
-
 /// Release the loop's induction value once no iteration can read it.
 pub(crate) fn end_workflow_loop(plan: &WorkflowLoopPlan<'_>, values: &mut PipelineTensors) {
     if let Some(iteration) = plan.iteration {
@@ -190,7 +175,16 @@ impl WorkflowRuntime {
             ..
         } = plan;
         let carried = *carried;
-        let emits_generation_tokens = loop_emits_generation_tokens(body, workflow);
+        let loop_analysis = match self.plan.fast_index.loop_analysis(body) {
+            Some(cached) => std::borrow::Cow::Borrowed(cached),
+            None => std::borrow::Cow::Owned(analyze_loop(
+                self.plan.compiled_workflow.graph(),
+                workflow,
+                body,
+                carried,
+            )),
+        };
+        let emits_generation_tokens = loop_analysis.emits_generation_tokens;
         if host.as_deref_mut().is_some_and(|host| {
             !matches!(host.loop_host_outcome(), WorkflowLoopHostOutcome::Continue)
         }) {
@@ -232,33 +226,37 @@ impl WorkflowRuntime {
         }
         telemetry.loop_iterations += 1;
         if let Some(iteration) = iteration {
-            values.insert(
-                iteration.value.clone(),
+            upsert_tensor_value(
+                values,
+                &iteration.value,
                 workflow_iteration_value(index, &iteration.contract, symbols)?,
             );
         }
         let all_active = active_rows.iter().all(|active| *active);
-        let mut body_uses: HashMap<String, usize> = HashMap::new();
-        let mut body_defines = std::collections::HashSet::new();
-        let mut outside_uses = std::collections::HashSet::new();
-        let mut has_opaque_island = false;
-        let mut next_counts: HashMap<&str, usize> = HashMap::new();
-        let mut input_counts: HashMap<&str, usize> = HashMap::new();
-        let mut output_counts: HashMap<&str, usize> = HashMap::new();
-        if !carried.is_empty() {
-            collect_workflow_value_uses(body, &mut body_uses);
-            collect_workflow_always_defined(body, &mut body_defines, &mut has_opaque_island);
-            collect_workflow_uses_outside_body(
-                self.plan.compiled_workflow.graph(),
-                workflow,
-                body,
-                &mut outside_uses,
-                &mut has_opaque_island,
-            );
-            for carry in carried {
-                *next_counts.entry(carry.next.as_str()).or_default() += 1;
-                *input_counts.entry(carry.body_input.as_str()).or_default() += 1;
-                *output_counts.entry(carry.body_output.as_str()).or_default() += 1;
+
+        // Inline stack shape buffer avoids heap allocation for rank <= 6 state tensors.
+        enum SavedShape {
+            Inline { dims: [i64; 6], len: u8 },
+            Heap(Vec<i64>),
+        }
+        impl SavedShape {
+            fn from_slice(shape: &[i64]) -> Self {
+                if shape.len() <= 6 {
+                    let mut dims = [0i64; 6];
+                    dims[..shape.len()].copy_from_slice(shape);
+                    Self::Inline {
+                        dims,
+                        len: shape.len() as u8,
+                    }
+                } else {
+                    Self::Heap(shape.to_vec())
+                }
+            }
+            fn as_slice(&self) -> &[i64] {
+                match self {
+                    Self::Inline { dims, len } => &dims[..usize::from(*len)],
+                    Self::Heap(vec) => vec.as_slice(),
+                }
             }
         }
 
@@ -266,21 +264,11 @@ impl WorkflowRuntime {
         // in-place KV reuse on a carried input would be observable to another
         // reader in `body`, an outer reader, or post-body `merge_inactive_rows`.
         let mut pinned_inputs: Vec<Value> = Vec::new();
-        let mut prior_meta: Vec<Option<(DataType, Vec<i64>)>> = Vec::with_capacity(carried.len());
-        for carry in carried {
-            let state = workflow.state.get(&carry.cell);
-            let needs_inactive_merge = !all_active
-                && active_rows.len() > 1
-                && state.is_none_or(|s| s.service_group.is_none());
-            let meta = values
-                .get(&carry.next)
-                .map(|v| (v.dtype(), v.shape().to_vec()));
-            prior_meta.push(meta);
-            let unique_next = all_active
-                && !has_opaque_island
-                && next_counts.get(carry.next.as_str()).copied() == Some(1)
-                && !body_uses.contains_key(carry.next.as_str())
-                && !outside_uses.contains(carry.next.as_str());
+        let mut prior_meta: Vec<Option<(DataType, SavedShape)>> = Vec::with_capacity(carried.len());
+        for (carry, flags) in carried.iter().zip(&loop_analysis.carries) {
+            let needs_inactive_merge =
+                !all_active && active_rows.len() > 1 && !flags.has_service_group;
+            let unique_next = all_active && flags.unique_next_when_all_active;
             if carry.body_input != carry.next {
                 if unique_next {
                     // Transfer ownership directly into `body_input` without
@@ -289,24 +277,24 @@ impl WorkflowRuntime {
                     let current = values.remove(&carry.next).with_context(|| {
                         format!("workflow loop value '{}' is unavailable", carry.next)
                     })?;
-                    values.insert(carry.body_input.clone(), current);
+                    prior_meta.push(Some((
+                        current.dtype(),
+                        SavedShape::from_slice(current.shape()),
+                    )));
+                    upsert_tensor_value(values, &carry.body_input, current);
                 } else {
+                    prior_meta.push(None);
                     let current = values.get(&carry.next).with_context(|| {
                         format!("workflow loop value '{}' is unavailable", carry.next)
                     })?;
-                    values.insert(carry.body_input.clone(), clone_value(current)?);
+                    let cloned = clone_value(current)?;
+                    upsert_tensor_value(values, &carry.body_input, cloned);
                 }
                 telemetry.execution.alias(&carry.next, &carry.body_input);
+            } else {
+                prior_meta.push(None);
             }
-            let input_reads = body_uses
-                .get(carry.body_input.as_str())
-                .copied()
-                .unwrap_or(0);
-            let input_shared_in_body = has_opaque_island
-                || input_reads > 1
-                || input_counts.get(carry.body_input.as_str()).copied() != Some(1)
-                || (carry.body_input != carry.next && body_uses.contains_key(carry.next.as_str()));
-            if (needs_inactive_merge || input_shared_in_body)
+            if (needs_inactive_merge || flags.input_shared_in_body)
                 && let Some(val) = values.get(&carry.body_input)
                 && let Some(alias) = val.try_alias_clone()
             {
@@ -316,15 +304,7 @@ impl WorkflowRuntime {
             // is proven to unconditionally redefine it, so in-place KV consumers
             // observe exclusive ownership on `body_input` without deleting
             // pass-through/setup-defined successors.
-            if all_active
-                && !has_opaque_island
-                && body_defines.contains(carry.body_output.as_str())
-                && carry.body_output != carry.body_input
-                && carry.body_output != carry.next
-                && output_counts.get(carry.body_output.as_str()).copied() == Some(1)
-                && !body_uses.contains_key(carry.body_output.as_str())
-                && !outside_uses.contains(carry.body_output.as_str())
-            {
+            if all_active && flags.drop_stale_body_output_when_all_active {
                 values.remove(&carry.body_output);
             }
         }
@@ -344,7 +324,9 @@ impl WorkflowRuntime {
         );
         drop(pinned_inputs);
         body_result?;
-        for (carry, saved_meta) in carried.iter().zip(prior_meta) {
+        for ((carry, flags), saved_meta) in
+            carried.iter().zip(&loop_analysis.carries).zip(prior_meta)
+        {
             let state = workflow.state.get(&carry.cell).with_context(|| {
                 format!("workflow loop carries undeclared state '{}'", carry.cell)
             })?;
@@ -358,50 +340,50 @@ impl WorkflowRuntime {
                 }
                 onnx_genai_metadata::ShapeRecurrence::Invariant => {}
             }
-            if active_rows.len() > 1
-                && active_rows.iter().any(|active| !*active)
-                && state.service_group.is_none()
-            {
+            if active_rows.len() > 1 && !all_active && !flags.has_service_group {
                 self.materialize_workflow_value(values, &carry.next)?;
                 self.materialize_workflow_value(values, &carry.body_output)?;
             }
-            if state.service_group.is_some() && !values.contains_key(&carry.body_output) {
-                final_state_refs.insert(carry.cell.clone(), carry.next.clone());
+            if flags.has_service_group && !values.contains_key(&carry.body_output) {
+                if final_state_refs.get(&carry.cell).map(String::as_str)
+                    != Some(carry.next.as_str())
+                {
+                    final_state_refs.insert(carry.cell.clone(), carry.next.clone());
+                }
                 continue;
             }
             {
-                let (current_dtype, current_shape) = if let Some(current) = values.get(&carry.next)
-                {
-                    (current.dtype(), current.shape().to_vec())
-                } else {
-                    saved_meta.with_context(|| {
-                        format!("workflow loop value '{}' is unavailable", carry.next)
-                    })?
-                };
                 let next = values.get(&carry.body_output).with_context(|| {
                     format!("workflow loop body did not produce '{}'", carry.body_output)
                 })?;
-                validate_state_recurrence_meta(
-                    &carry.cell,
-                    current_dtype,
-                    &current_shape,
-                    next,
-                    state,
-                    values,
-                )?;
+                if let Some(current) = values.get(&carry.next) {
+                    validate_state_recurrence_meta(
+                        &carry.cell,
+                        current.dtype(),
+                        current.shape(),
+                        next,
+                        state,
+                        values,
+                    )?;
+                } else {
+                    let (current_dtype, current_shape) =
+                        saved_meta.as_ref().with_context(|| {
+                            format!("workflow loop value '{}' is unavailable", carry.next)
+                        })?;
+                    validate_state_recurrence_meta(
+                        &carry.cell,
+                        *current_dtype,
+                        current_shape.as_slice(),
+                        next,
+                        state,
+                        values,
+                    )?;
+                }
             }
-            let next_value = if all_active || state.service_group.is_some() {
-                let can_move_output = all_active
-                    && !has_opaque_island
-                    && body_defines.contains(carry.body_output.as_str())
-                    && output_counts.get(carry.body_output.as_str()).copied() == Some(1)
-                    && !outside_uses.contains(carry.body_output.as_str());
+            let next_value = if all_active || flags.has_service_group {
+                let can_move_output = all_active && flags.can_move_output_when_all_active;
                 if can_move_output {
-                    if carry.body_input != carry.next
-                        && carry.body_input != carry.body_output
-                        && input_counts.get(carry.body_input.as_str()).copied() == Some(1)
-                        && !outside_uses.contains(carry.body_input.as_str())
-                    {
+                    if flags.drop_body_input_before_move {
                         values.remove(&carry.body_input);
                     }
                     values.remove(&carry.body_output).with_context(|| {
@@ -432,154 +414,20 @@ impl WorkflowRuntime {
                 // An inactive lane retains the actual old row even when a
                 // runtime service supplies the backing of the new value.
                 telemetry.execution.alias(&carry.body_input, &carry.next);
-            } else if all_active || state.service_group.is_some() {
+            } else if all_active || flags.has_service_group {
                 telemetry.execution.alias(&carry.body_output, &carry.next);
             } else {
                 // Merging old/new rows cannot be represented by one scalar
                 // history receipt. Do not choose a row or map iteration order.
                 telemetry.execution.invalidate([carry.next.as_str()]);
             }
-            values.insert(carry.next.clone(), next_value);
-            final_state_refs.insert(carry.cell.clone(), carry.next.clone());
+            upsert_tensor_value(values, &carry.next, next_value);
+            if final_state_refs.get(&carry.cell).map(String::as_str) != Some(carry.next.as_str()) {
+                final_state_refs.insert(carry.cell.clone(), carry.next.clone());
+            }
         }
         Ok(true)
     }
-}
-
-/// Collect every workflow value name referenced anywhere in `workflow` outside
-/// the exact loop `body` node (including declared workflow outputs and sibling
-/// or post-loop nodes). Used to prove that moving a loop-internal carry value
-/// cannot remove a name observed outside the loop.
-fn collect_workflow_always_defined(
-    node: &WorkflowNode,
-    defined: &mut std::collections::HashSet<String>,
-    has_opaque_island: &mut bool,
-) {
-    match node {
-        WorkflowNode::Sequence { nodes } => {
-            for step in nodes {
-                collect_workflow_always_defined(step, defined, has_opaque_island);
-            }
-        }
-        WorkflowNode::Invoke { outputs, .. } => {
-            for value in outputs.values() {
-                defined.insert(value.clone());
-            }
-        }
-        WorkflowNode::Branch { outputs, .. } => {
-            for value in outputs.keys() {
-                defined.insert(value.clone());
-            }
-        }
-        WorkflowNode::Transfer { output, .. } => {
-            defined.insert(output.clone());
-        }
-        WorkflowNode::Loop { setup, .. } => {
-            collect_workflow_always_defined(setup, defined, has_opaque_island);
-        }
-        WorkflowNode::Emit { .. } => {}
-        WorkflowNode::ExecutionIsland { .. } => {
-            *has_opaque_island = true;
-        }
-    }
-}
-
-fn collect_workflow_uses_outside_body(
-    root: &WorkflowNode,
-    workflow: &WorkflowSpec,
-    body: &WorkflowNode,
-    uses: &mut std::collections::HashSet<String>,
-    has_opaque_island: &mut bool,
-) {
-    fn walk(
-        node: &WorkflowNode,
-        skip: *const WorkflowNode,
-        uses: &mut std::collections::HashSet<String>,
-        has_opaque_island: &mut bool,
-    ) {
-        if std::ptr::eq(node, skip) {
-            return;
-        }
-        match node {
-            WorkflowNode::Sequence { nodes } => {
-                for step in nodes {
-                    walk(step, skip, uses, has_opaque_island);
-                }
-            }
-            WorkflowNode::Invoke { inputs, .. } => {
-                for value in inputs.values() {
-                    uses.insert(value.clone());
-                }
-            }
-            WorkflowNode::Emit {
-                value,
-                when,
-                valid_length,
-                ..
-            } => {
-                uses.insert(value.clone());
-                if let Some(when) = when {
-                    uses.insert(when.clone());
-                }
-                if let Some(valid_length) = valid_length {
-                    uses.insert(valid_length.clone());
-                }
-            }
-            WorkflowNode::Loop {
-                setup,
-                body: inner_body,
-                continue_when,
-                max_iterations,
-                carried,
-                ..
-            } => {
-                uses.insert(continue_when.clone());
-                uses.insert(max_iterations.clone());
-                if !std::ptr::eq(inner_body.as_ref(), skip) {
-                    for carry in carried {
-                        uses.insert(carry.current.clone());
-                        uses.insert(carry.body_output.clone());
-                    }
-                }
-                walk(setup, skip, uses, has_opaque_island);
-                walk(inner_body, skip, uses, has_opaque_island);
-            }
-            WorkflowNode::Branch {
-                predicate,
-                cases,
-                default,
-                outputs,
-                ..
-            } => {
-                uses.insert(predicate.clone());
-                for phi in outputs.values() {
-                    for value in phi.cases.values() {
-                        uses.insert(value.clone());
-                    }
-                    if let Some(default) = &phi.default {
-                        uses.insert(default.clone());
-                    }
-                }
-                for branch in cases.values() {
-                    walk(branch, skip, uses, has_opaque_island);
-                }
-                if let Some(default) = default {
-                    walk(default, skip, uses, has_opaque_island);
-                }
-            }
-            WorkflowNode::Transfer { input, .. } => {
-                uses.insert(input.clone());
-            }
-            WorkflowNode::ExecutionIsland { .. } => {
-                *has_opaque_island = true;
-            }
-        }
-    }
-
-    for output in workflow.outputs.keys() {
-        uses.insert(output.clone());
-    }
-    walk(root, body as *const WorkflowNode, uses, has_opaque_island);
 }
 
 /// A declared generation loop, driven one iteration at a time.

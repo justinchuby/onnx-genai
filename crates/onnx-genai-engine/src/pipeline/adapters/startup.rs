@@ -2,8 +2,8 @@
 use super::header_source::HeaderSource;
 use super::*;
 use onnx_genai_metadata::{
-    AdapterCacheContract, AdapterPlanningContract, AdapterSelectionContract,
-    AdapterSourceParameterIdentity, AdapterSourceParameterStorage, AdapterTargetRequest,
+    AdapterSelectionContract, AdapterSourceParameterIdentity, AdapterSourceParameterStorage,
+    AdapterTargetRequest,
 };
 use onnx_runtime_loader::GgufMetadataValue;
 use std::path::PathBuf;
@@ -67,11 +67,6 @@ pub(crate) fn declaration(
         application_capability: onnx_genai_metadata::extensions::ADAPTERS_V1.wire_name(),
         portable_fallback: false,
         artifacts: Default::default(),
-        cache: AdapterCacheContract {
-            max_entries: count,
-            ..Default::default()
-        },
-        planning: AdapterPlanningContract::default(),
     })
 }
 
@@ -81,11 +76,11 @@ pub(crate) fn register(
     authority: &dyn MemoryGovernor,
     without_apply: bool,
 ) -> anyhow::Result<StartupSources> {
+    let max_adapters = service.selection.max_adapters();
     anyhow::ensure!(
-        adapters.len() <= service.cache.max_entries,
-        "--lora registers {} files but adapters.cache.max_entries={}; increase the declared retention capacity so all startup adapters can remain loaded",
+        adapters.len() <= max_adapters,
+        "--lora registers {} files but adapters.selection.max_adapters={max_adapters}; reduce startup adapters or raise the declared selection bound",
         adapters.len(),
-        service.cache.max_entries
     );
     let mut aliases = Vec::new();
     aliases.try_reserve_exact(adapters.len()).context(
@@ -232,17 +227,12 @@ mod tests {
             application_capability: onnx_genai_metadata::extensions::ADAPTERS_V1.wire_name(),
             portable_fallback: false,
             artifacts: Default::default(),
-            cache: AdapterCacheContract {
-                max_entries: 2,
-                ..Default::default()
-            },
-            planning: Default::default(),
         }
     }
     #[test]
     fn startup_count_refusal_precedes_catalogue_allocation_and_file_admission() {
         let mut declaration = service();
-        declaration.cache.max_entries = 0;
+        declaration.selection = AdapterSelectionContract::Request { max_adapters: 0 };
         let ledger = LeaseLedger::new(0, 0, 0);
         let books = LedgerGovernor::new(ledger.clone());
         let adapters = [crate::StartupLoraAdapter {
@@ -253,7 +243,7 @@ mod tests {
             .err()
             .expect("count guard must reject before opening or funding a file");
         assert!(
-            format!("{error:#}").contains("adapters.cache.max_entries=0"),
+            format!("{error:#}").contains("adapters.selection.max_adapters=0"),
             "{error:#}"
         );
         assert!(
