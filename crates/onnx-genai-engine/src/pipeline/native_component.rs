@@ -292,14 +292,25 @@ enum NativeHostInputBinding {
     Ordinary,
     Scoped(crate::ProcessorAllocationScope),
 }
-/// An admitted fixed-capacity in-place KV `(past, present)` port pair on a
-/// compiled plugin partition (`ScatterElements` along axis 2 indexed by
-/// `positions`), eligible for zero-copy `ExternalTensorBinding::alias_host`.
+/// Backing mechanism for an admitted fixed-capacity in-place KV pair.
+enum InPlaceKvKind {
+    /// Compiled plugin partition (`TensorScatter` / `ScatterElements` along
+    /// axis 2), backed by a plugin-allocated shared buffer.
+    PluginPartition {
+        producer: onnx_runtime_ir::NodeId,
+        positions: String,
+    },
+    /// Top-level host `TensorScatter` node in a Native CPU session, backed by
+    /// a governed contiguous `HostTensorAllocator` buffer.
+    DirectHostTensorScatter,
+}
+
+/// An admitted fixed-capacity in-place KV `(past, present)` port pair,
+/// eligible for zero-copy `ExternalTensorBinding::alias_host`.
 struct InPlaceKvPair {
     past: String,
     present: String,
-    positions: String,
-    producer: onnx_runtime_ir::NodeId,
+    kind: InPlaceKvKind,
     output_slot: usize,
 }
 
@@ -805,7 +816,6 @@ fn run_native_component_host(
         && native.session.heterogeneous_placement_report().is_none();
     if borrow_inputs
         && !native.in_place_kv_pairs.is_empty()
-        && native.shared_kv_allocator.is_some()
         && let Some(produced) = try_run_native_component_host_in_place_kv(
             component,
             native,
@@ -1354,12 +1364,14 @@ fn native_device_label(device: &NativeDecodeDevice) -> String {
     }
 }
 
-/// Discover fixed-capacity in-place KV `(past, present)` pairs backed by a
-/// compiled plugin partition's `TensorScatter` or `ScatterElements` along axis 2
-/// indexed by a positions / write-indices graph input.
+/// Discover fixed-capacity in-place KV `(past, present)` pairs eligible for
+/// zero-copy `ExternalTensorBinding::alias_host`, covering both compiled plugin
+/// partitions (`TensorScatter` / `ScatterElements` along axis 2) and direct
+/// host `TensorScatter` nodes on Native CPU sessions.
 fn discover_in_place_kv_pairs(
     graph: &onnx_runtime_ir::Graph,
     output_names: &[String],
+    has_shared_plugin_allocator: bool,
 ) -> Vec<InPlaceKvPair> {
     let mut pairs = Vec::new();
     let input_by_name: HashMap<&str, onnx_runtime_ir::ValueId> = graph
@@ -1374,7 +1386,6 @@ fn discover_in_place_kv_pairs(
         .collect();
     let mut past_counts: HashMap<String, usize> = HashMap::new();
     let mut seen_outputs: std::collections::HashSet<usize> = std::collections::HashSet::new();
-
     let outer_captured: std::collections::HashSet<onnx_runtime_ir::ValueId> = graph
         .captured_inputs_by_node()
         .into_values()
@@ -1382,6 +1393,45 @@ fn discover_in_place_kv_pairs(
         .collect();
 
     for producer in graph.nodes().values() {
+        // 1. Direct host `TensorScatter` on Native CPU sessions.
+        if producer.is_default_domain()
+            && producer.op_type == "TensorScatter"
+            && producer.overload.is_empty()
+            && !producer.has_runtime_artifact()
+            && producer
+                .attr("mode")
+                .and_then(|v| v.as_str())
+                .is_none_or(|m| matches!(m, "linear" | "circular"))
+            && let [Some(data_id), Some(update_id)] | [Some(data_id), Some(update_id), _] =
+                producer.inputs()
+            && let [Some(out_id)] = producer.outputs()
+            && let (Some(past_name), Some(present_name)) = (
+                graph.value(*data_id).name.as_deref(),
+                graph.value(*out_id).name.as_deref(),
+            )
+            && input_by_name.get(past_name) == Some(data_id)
+            && let Some(&output_slot) = output_slot_by_name.get(present_name)
+            && !seen_outputs.contains(&output_slot)
+            && !graph.outputs().contains(data_id)
+            && !outer_captured.contains(data_id)
+            && graph.uses(*data_id).as_slice() == [(producer.id(), 0)]
+            && graph.value(*data_id).dtype() == graph.value(*update_id).dtype()
+            && graph.value(*data_id).dtype() == graph.value(*out_id).dtype()
+        {
+            seen_outputs.insert(output_slot);
+            *past_counts.entry(past_name.to_owned()).or_insert(0) += 1;
+            pairs.push(InPlaceKvPair {
+                past: past_name.to_owned(),
+                present: present_name.to_owned(),
+                kind: InPlaceKvKind::DirectHostTensorScatter,
+                output_slot,
+            });
+            continue;
+        }
+        if !has_shared_plugin_allocator {
+            continue;
+        }
+        // 2. Compiled plugin partitions (e.g. ML Drift Metal).
         let Some(body) = onnx_runtime_session::plugin_interop::plugin_shape_graph(producer) else {
             continue;
         };
@@ -1506,8 +1556,10 @@ fn discover_in_place_kv_pairs(
                 pairs.push(InPlaceKvPair {
                     past: past_name.to_owned(),
                     present: present_name.to_owned(),
-                    positions: positions_name.to_owned(),
-                    producer: producer.id(),
+                    kind: InPlaceKvKind::PluginPartition {
+                        producer: producer.id(),
+                        positions: positions_name.to_owned(),
+                    },
                     output_slot,
                 });
             }
@@ -1519,8 +1571,9 @@ fn discover_in_place_kv_pairs(
     pairs
 }
 
-/// Zero-copy single-copy in-place KV execution via `PluginSharedTensorAllocator`
-/// (`MetalSharedTensor`) and `ExternalTensorBinding::alias_host`.
+/// Zero-copy single-copy in-place KV execution via `ExternalTensorBinding::alias_host`
+/// (using `PluginSharedTensorAllocator` for compiled plugin partitions and
+/// `HostTensorAllocator` for direct Native CPU `TensorScatter` nodes).
 fn try_run_native_component_host_in_place_kv(
     component: &str,
     native: &mut NativeComponent,
@@ -1530,9 +1583,7 @@ fn try_run_native_component_host_in_place_kv(
 ) -> anyhow::Result<Option<Vec<(String, Value)>>> {
     use onnx_runtime_ep_api::ExternalDeviceAllocation;
 
-    let Some(shared_allocator) = native.shared_kv_allocator.as_ref().cloned() else {
-        return Ok(None);
-    };
+    let shared_allocator = native.shared_kv_allocator.as_ref().cloned();
     let trace = native
         .trace
         .as_ref()
@@ -1543,30 +1594,41 @@ fn try_run_native_component_host_in_place_kv(
         .map(|trace| trace.span("native.input_bridge", "workflow"));
     let resolved_map: HashMap<&str, &Value> = resolved.iter().copied().collect();
     for pair in &native.in_place_kv_pairs {
-        let Some(&pos_val) = resolved_map.get(pair.positions.as_str()) else {
-            return Ok(None);
-        };
         if !resolved_map.contains_key(pair.past.as_str()) {
             return Ok(None);
         }
-        let Some(seq_rows) = pos_val
-            .shape()
-            .last()
-            .and_then(|&d| u32::try_from(d).ok())
-            .filter(|&d| d > 0)
-        else {
-            return Ok(None);
-        };
-        let producer = native.session.graph().node(pair.producer);
-        if !onnx_runtime_session::plugin_interop::plugin_supports_host_alias(
-            producer,
-            &pair.past,
-            &pair.present,
-            &pair.positions,
-            2,
-            seq_rows,
-        ) {
-            return Ok(None);
+        match &pair.kind {
+            InPlaceKvKind::PluginPartition {
+                producer,
+                positions,
+            } => {
+                if shared_allocator.is_none() {
+                    return Ok(None);
+                }
+                let Some(&pos_val) = resolved_map.get(positions.as_str()) else {
+                    return Ok(None);
+                };
+                let Some(seq_rows) = pos_val
+                    .shape()
+                    .last()
+                    .and_then(|&d| u32::try_from(d).ok())
+                    .filter(|&d| d > 0)
+                else {
+                    return Ok(None);
+                };
+                let producer_node = native.session.graph().node(*producer);
+                if !onnx_runtime_session::plugin_interop::plugin_supports_host_alias(
+                    producer_node,
+                    &pair.past,
+                    &pair.present,
+                    positions,
+                    2,
+                    seq_rows,
+                ) {
+                    return Ok(None);
+                }
+            }
+            InPlaceKvKind::DirectHostTensorScatter => {}
         }
     }
 
@@ -1575,6 +1637,44 @@ fn try_run_native_component_host_in_place_kv(
         .iter()
         .map(|p| p.past.as_str())
         .collect();
+    // Bail out to the ordinary host path for empty caches (0-byte external
+    // bindings are rejected by DeviceBindingSpec::validate_geometry), String
+    // tensors, or any non-KV input whose memory range overlaps a writable KV
+    // input buffer.
+    let mut kv_ranges: Vec<(usize, usize)> = Vec::with_capacity(native.in_place_kv_pairs.len());
+    for pair in &native.in_place_kv_pairs {
+        let value = resolved_map[pair.past.as_str()];
+        if value.dtype() == onnx_runtime_ir::DataType::String {
+            return Ok(None);
+        }
+        ensure_host_input(component, &pair.past, value)?;
+        let bytes = value.as_raw_bytes().with_context(|| {
+            format!(
+                "native workflow component '{component}' could not read in-place KV input '{}' bytes",
+                pair.past
+            )
+        })?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let start = bytes.as_ptr() as usize;
+        kv_ranges.push((start, start.saturating_add(bytes.len())));
+    }
+    for (port, value) in resolved {
+        if aliased_past_ports.contains(*port) || value.dtype() == onnx_runtime_ir::DataType::String
+        {
+            continue;
+        }
+        if let Ok(bytes) = value.as_raw_bytes()
+            && !bytes.is_empty()
+        {
+            let start = bytes.as_ptr() as usize;
+            let end = start.saturating_add(bytes.len());
+            if kv_ranges.iter().any(|&(ks, ke)| start < ke && ks < end) {
+                return Ok(None);
+            }
+        }
+    }
 
     let mut kv_arcs: Vec<Arc<std::sync::Mutex<Tensor>>> =
         Vec::with_capacity(native.in_place_kv_pairs.len());
@@ -1631,54 +1731,70 @@ fn try_run_native_component_host_in_place_kv(
             }
             arc
         } else {
-            let funding = semantic_payload_scope
-                .map(|scope| {
-                    scope.reserve_external(
-                        u64::try_from(in_bytes.len())?,
-                        crate::ProcessorAllocationRole::SemanticState,
-                    )
-                })
-                .transpose()
-                .with_context(|| {
-                    format!(
-                        "native workflow component '{component}' could not reserve governor capacity for shared KV buffer '{}'",
-                        pair.past
-                    )
-                })?;
-            let buffer = shared_allocator.allocate(dtype, &shape).with_context(|| {
-                format!(
-                    "native workflow component '{component}' could not allocate shared KV buffer for '{}'",
-                    pair.past
-                )
-            })?;
-            anyhow::ensure!(
-                buffer.byte_len() >= in_bytes.len(),
-                "shared KV buffer for '{}' is {} bytes, smaller than required {} bytes",
-                pair.past,
-                buffer.byte_len(),
-                in_bytes.len()
-            );
-            // SAFETY: `buffer` is uniquely owned and covers at least `in_bytes.len()` bytes.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    in_bytes.as_ptr(),
-                    buffer.address().as_ptr().cast::<u8>(),
-                    in_bytes.len(),
-                );
-            }
-            // SAFETY: all `in_bytes.len()` bytes of `buffer` were initialized above;
-            // `funding` retains the governor reservation for the lifetime of `tensor`.
-            let tensor = unsafe {
-                native
+            let tensor = match &pair.kind {
+                InPlaceKvKind::PluginPartition { .. } => {
+                    let shared_allocator = shared_allocator
+                        .as_ref()
+                        .expect("verified shared_allocator for plugin partition");
+                    let funding = semantic_payload_scope
+                        .map(|scope| {
+                            scope.reserve_external(
+                                u64::try_from(in_bytes.len())?,
+                                crate::ProcessorAllocationRole::SemanticState,
+                            )
+                        })
+                        .transpose()
+                        .with_context(|| {
+                            format!(
+                                "native workflow component '{component}' could not reserve governor capacity for shared KV buffer '{}'",
+                                pair.past
+                            )
+                        })?;
+                    let buffer = shared_allocator.allocate(dtype, &shape).with_context(|| {
+                        format!(
+                            "native workflow component '{component}' could not allocate shared KV buffer for '{}'",
+                            pair.past
+                        )
+                    })?;
+                    anyhow::ensure!(
+                        buffer.byte_len() >= in_bytes.len(),
+                        "shared KV buffer for '{}' is {} bytes, smaller than required {} bytes",
+                        pair.past,
+                        buffer.byte_len(),
+                        in_bytes.len()
+                    );
+                    // SAFETY: `buffer` is uniquely owned and covers at least `in_bytes.len()` bytes.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            in_bytes.as_ptr(),
+                            buffer.address().as_ptr().cast::<u8>(),
+                            in_bytes.len(),
+                        );
+                    }
+                    // SAFETY: all `in_bytes.len()` bytes of `buffer` were initialized above;
+                    // `funding` retains the governor reservation for the lifetime of `tensor`.
+                    unsafe {
+                        native
+                            .host_allocator
+                            .adopt_plugin_output(dtype, shape, buffer, funding)
+                    }
+                    .with_context(|| {
+                        format!(
+                            "native workflow component '{component}' could not adopt shared KV buffer for '{}'",
+                            pair.past
+                        )
+                    })?
+                }
+                InPlaceKvKind::DirectHostTensorScatter => native
                     .host_allocator
-                    .adopt_plugin_output(dtype, shape, buffer, funding)
-            }
-            .with_context(|| {
-                format!(
-                    "native workflow component '{component}' could not adopt shared KV buffer for '{}'",
-                    pair.past
-                )
-            })?;
+                    .from_raw(dtype, shape, in_bytes)
+                    .with_context(|| {
+                        format!(
+                            "native workflow component '{component}' could not allocate host KV buffer for '{}'",
+                            pair.past
+                        )
+                    })?,
+            };
             let arc = Arc::new(std::sync::Mutex::new(tensor));
             native
                 .shared_kv_buffers
@@ -2045,11 +2161,11 @@ fn load_native_component(
         session.set_trace_context(trace.clone());
     }
     let output_names: Vec<String> = session.outputs().iter().map(|io| io.name.clone()).collect();
-    let in_place_kv_pairs = if shared_kv_allocator.is_some() {
-        discover_in_place_kv_pairs(session.graph(), &output_names)
-    } else {
-        Vec::new()
-    };
+    let in_place_kv_pairs = discover_in_place_kv_pairs(
+        session.graph(),
+        &output_names,
+        shared_kv_allocator.is_some(),
+    );
     Ok(NativeComponent {
         trace,
         trace_session_id: onnx_runtime_tracer::TraceSessionId::next(),
@@ -3345,6 +3461,113 @@ mod kv_policy_tests {
         cpu_set
             .validate_workflow_kv_policy(&growing)
             .expect("CPU backend remains unaffected by plugin growing-KV policy");
+    }
+
+    #[test]
+    fn direct_cpu_tensor_scatter_discovers_and_reuses_in_place_kv_buffer() -> anyhow::Result<()> {
+        use onnx_runtime_ir::{Attribute, DataType, Dim, Graph, Node, NodeId, static_shape};
+
+        let mut graph = Graph::new();
+        graph.set_opset_import(String::new(), 24);
+        let seq = graph.intern_symbol("seq");
+        let past =
+            graph.create_named_value("past_k", DataType::Float32, static_shape([1, 1, 8, 2]));
+        let upd = graph.create_named_value(
+            "upd_k",
+            DataType::Float32,
+            vec![
+                Dim::Static(1),
+                Dim::Static(1),
+                Dim::Symbolic(seq),
+                Dim::Static(2),
+            ],
+        );
+        let idx = graph.create_named_value("write_idx", DataType::Int64, static_shape([1]));
+        let present =
+            graph.create_named_value("present_k", DataType::Float32, static_shape([1, 1, 8, 2]));
+        let sum_out =
+            graph.create_named_value("sum_k", DataType::Float32, static_shape([1, 1, 8, 2]));
+        for id in [past, upd, idx] {
+            graph.add_input(id);
+        }
+        graph.set_outputs(vec![present, sum_out]);
+        let mut ts = Node::new(
+            NodeId(0),
+            "TensorScatter",
+            vec![Some(past), Some(upd), Some(idx)],
+            vec![present],
+        );
+        ts.attributes.insert("axis".into(), Attribute::Int(2));
+        graph.insert_node(ts);
+        graph.insert_node(Node::new(
+            NodeId(1),
+            "Add",
+            vec![Some(present), Some(present)],
+            vec![sum_out],
+        ));
+
+        let mut native = load_native_component(
+            "cpu_kv",
+            crate::native_model_source::NativeModelSource::BoundGraph {
+                graph: Box::new(graph),
+                weights: Arc::new(onnx_runtime_loader::WeightStore::new()),
+            },
+            &[],
+            None,
+            None,
+            None,
+            &NativeDecodeDevice::Cpu,
+            onnx_runtime_ep_cpu::CpuMemoryResources::default(),
+            None,
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
+        )?;
+        assert_eq!(native.in_place_kv_pairs.len(), 1);
+        assert!(matches!(
+            native.in_place_kv_pairs[0].kind,
+            InPlaceKvKind::DirectHostTensorScatter
+        ));
+
+        // Step 0: prefill 2 rows at write_idx = 0.
+        let seed = Value::from_slice_f32(&[0.0; 16], &[1, 1, 8, 2])?;
+        let u0 = Value::from_slice_f32(&[1.0, 2.0, 3.0, 4.0], &[1, 1, 2, 2])?;
+        let i0 = Value::from_slice_i64(&[0], &[1])?;
+        let out0 = run_native_component_host(
+            "cpu_kv",
+            &mut native,
+            &[("past_k", &seed), ("upd_k", &u0), ("write_idx", &i0)],
+            None,
+            NativeHostInvocationStorage::CompletedReusable,
+            None,
+            None,
+        )?;
+        let kv0 = &out0[0].1;
+        let ptr0 = kv0.as_raw_bytes()?.as_ptr() as usize;
+        assert!(kv0.is_exclusively_owned_external());
+
+        // Step 1: decode 1 row at write_idx = 2, passing `kv0` directly as `past_k`.
+        let u1 = Value::from_slice_f32(&[5.0, 6.0], &[1, 1, 1, 2])?;
+        let i1 = Value::from_slice_i64(&[2], &[1])?;
+        let out1 = run_native_component_host(
+            "cpu_kv",
+            &mut native,
+            &[("past_k", kv0), ("upd_k", &u1), ("write_idx", &i1)],
+            None,
+            NativeHostInvocationStorage::CompletedReusable,
+            None,
+            None,
+        )?;
+        let kv1 = &out1[0].1;
+        let ptr1 = kv1.as_raw_bytes()?.as_ptr() as usize;
+        assert_eq!(
+            ptr0, ptr1,
+            "CPU TensorScatter must reuse the exact same backing in place"
+        );
+        let got = kv1.to_vec_f32()?;
+        assert_eq!(&got[0..6], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        assert_eq!(&got[6..16], &[0.0; 10]);
+        let sum1 = out1[1].1.to_vec_f32()?;
+        assert_eq!(&sum1[0..6], &[2.0, 4.0, 6.0, 8.0, 10.0, 12.0]);
+        Ok(())
     }
 }
 
