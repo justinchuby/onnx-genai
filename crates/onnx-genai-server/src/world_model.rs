@@ -186,6 +186,13 @@ impl WorldWorkflowProgram {
         }
     }
 
+    pub(crate) fn default_str(binding: Option<&WorldInputBinding>) -> Option<&str> {
+        match binding?.default.as_ref()? {
+            LiteralValue::Scalar(ScalarValue::String(value)) => Some(value.as_str()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn output_modality_count(&self) -> usize {
         usize::from(self.image_output.is_some())
             + usize::from(self.video_output.is_some())
