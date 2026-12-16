@@ -720,16 +720,6 @@ pub(crate) mod f16c {
             }
         }
     }
-
-    /// # Safety
-    /// The running CPU must support `f16c` + `avx2` (see [`available`]);
-    /// `src.len() == dst.len()`.
-    #[target_feature(enable = "f16c,avx2")]
-    pub unsafe fn narrow(src: &[f32], dst: &mut [u16]) {
-        debug_assert_eq!(src.len(), dst.len());
-        // SAFETY: `dst` is a valid aligned slice of `src.len()` writable `u16`s disjoint from `src`.
-        unsafe { narrow_ptr(src, dst.as_mut_ptr()) };
-    }
 }
 
 /// AVX2 bulk `bf16` ⇄ `f32` conversion.
@@ -1961,7 +1951,7 @@ mod tests {
             let s = &vals[..len.min(vals.len())];
             let mut simd = vec![0u16; s.len()];
             // SAFETY: guarded by f16c::available(); lengths match.
-            unsafe { f16c::narrow(s, &mut simd) };
+            unsafe { f16c::narrow_ptr(s, simd.as_mut_ptr()) };
             for (i, &v) in s.iter().enumerate() {
                 let want = half::f16::from_f32(v).to_bits();
                 let got = simd[i];

@@ -320,9 +320,12 @@ impl PoolKernel {
         indices_requested: bool,
     ) -> (Vec<T>, Vec<i64>) {
         let spatial = &x_shape[2..];
+        let output_size = onnx_runtime_ir::checked_numel(output_spatial).unwrap_or(0);
+        if x_shape[0] == 0 || x_shape[1] == 0 || output_size == 0 {
+            return (Vec::new(), Vec::new());
+        }
         let spatial_size = numel(spatial);
         let kernel_size = numel(&self.params.kernel);
-        let output_size = numel(output_spatial);
         let elements = x_shape[0] * x_shape[1] * output_size;
         let mut values = Vec::with_capacity(elements);
         let mut indices = if indices_requested {
@@ -455,7 +458,7 @@ impl Kernel for PoolKernel {
             ));
         }
 
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(miri)))]
         if try_bnns_pool(self, inputs, outputs, &expected, &pads)? {
             POOL_BNNS_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Ok(());
@@ -594,7 +597,7 @@ impl Kernel for GlobalPoolKernel {
 /// Attempt BNNS-accelerated 2D spatial pooling for MaxPool and AveragePool.
 /// Returns `Ok(true)` when the fast path ran, `Ok(false)` when conditions
 /// are not met (rank ≠ 4, non-f32, dilations, LpPool, indices output).
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(miri)))]
 fn try_bnns_pool(
     kernel: &PoolKernel,
     inputs: &[TensorView],
@@ -613,7 +616,7 @@ fn try_bnns_pool(
     // Only max or average; not Lp.
     let bnns_kind = match kernel.kind {
         PoolKind::Max { .. } => BnnsPoolKind::Max,
-        PoolKind::Average { include_pad } => BnnsPoolKind::Average { include_pad },
+        PoolKind::Average { .. } => BnnsPoolKind::Average,
         PoolKind::Lp { .. } => return Ok(false),
     };
     // BNNS doesn't support dilated pooling or MaxPool with indices output.
@@ -623,10 +626,6 @@ fn try_bnns_pool(
     if outputs.len() > 1 {
         return Ok(false);
     }
-    // Only non-ceil_mode or handle ceil_mode via our computed output shape.
-    if !outputs[0].is_contiguous() {
-        return Ok(false);
-    }
     let x_shape = inputs[0].shape;
     let (batch, channels, ih, iw) = (x_shape[0], x_shape[1], x_shape[2], x_shape[3]);
     let (oh, ow) = (expected[2], expected[3]);
@@ -634,31 +633,70 @@ fn try_bnns_pool(
     let (sh, sw) = (kernel.params.strides[0], kernel.params.strides[1]);
     let (pad_top, pad_left) = (pads[0], pads[1]);
     let (pad_bottom, pad_right) = (pads[2], pads[3]);
+    // BNNS's simple pooling layer only accepts symmetric x/y padding and assumes
+    // every output window fits inside the symmetrically padded input; asymmetric
+    // trailing pads or ceil_mode windows extending past the padded input either
+    // leave trailing outputs unwritten or disagree on AveragePool divisors.
+    if pad_top != pad_bottom || pad_left != pad_right {
+        return Ok(false);
+    }
+    let window_fits_h = oh == 0
+        || (oh - 1)
+            .checked_mul(sh)
+            .and_then(|s| s.checked_add(kh))
+            .zip(ih.checked_add(pad_top).and_then(|v| v.checked_add(pad_bottom)))
+            .is_some_and(|(end, bound)| end <= bound);
+    let window_fits_w = ow == 0
+        || (ow - 1)
+            .checked_mul(sw)
+            .and_then(|s| s.checked_add(kw))
+            .zip(iw.checked_add(pad_left).and_then(|v| v.checked_add(pad_right)))
+            .is_some_and(|(end, bound)| end <= bound);
+    if !window_fits_h || !window_fits_w {
+        return Ok(false);
+    }
 
+    let Some(n) = onnx_runtime_ir::checked_numel(expected) else {
+        return Ok(false);
+    };
+    if n == 0 {
+        return Ok(false);
+    }
     let x = to_dense_f32_widen("Pool", &inputs[0])?;
-    let n = numel(expected);
-    let out_slice = unsafe { std::slice::from_raw_parts_mut(outputs[0].data_ptr_mut::<f32>(), n) };
+    crate::dtype::validate_host_output("Pool", &outputs[0])?;
+    let x_range = crate::dtype::slice_byte_range(&x);
+    if !crate::dtype::output_direct_write_eligible(
+        &outputs[0],
+        n,
+        std::slice::from_ref(&x_range),
+    ) {
+        return Ok(false);
+    }
+    // SAFETY: `validate_host_output` + `output_direct_write_eligible` proved
+    // `outputs[0]` is a validated, aligned, contiguous, host-accessible Float32
+    // buffer of `n` elements disjoint from `x`. Passing the raw pointer directly
+    // to BNNS stays sound on uninitialized `HostAllocator` outputs.
+    let out_ptr = outputs[0].data_ptr_mut::<f32>();
 
     bnns_pool_execute(
-        bnns_kind, &x, out_slice, batch, channels, ih, iw, oh, ow, kh, kw, sh, sw, pad_top,
+        bnns_kind, &x, out_ptr, batch, channels, ih, iw, oh, ow, kh, kw, sh, sw, pad_top,
         pad_left, pad_bottom, pad_right,
     )
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(miri)))]
 #[derive(Clone, Copy)]
-#[allow(dead_code)]
 enum BnnsPoolKind {
     Max,
-    Average { include_pad: bool },
+    Average,
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(miri)))]
 #[allow(clippy::too_many_arguments)]
 fn bnns_pool_execute(
     kind: BnnsPoolKind,
     input: &[f32],
-    output: &mut [f32],
+    output_ptr: *mut f32,
     batch: usize,
     channels: usize,
     ih: usize,
@@ -777,7 +815,7 @@ fn bnns_pool_execute(
     // spec divides by the count of valid input positions). Fall back to scalar.
     let pooling_function = match kind {
         BnnsPoolKind::Max => 0u32,
-        BnnsPoolKind::Average { include_pad: _ } => {
+        BnnsPoolKind::Average => {
             // When padding is non-zero and include_pad is false, the divisor
             // differs between BNNS and ONNX — fall back.
             let has_padding = pad_top != 0 || pad_left != 0 || pad_bottom != 0 || pad_right != 0;
@@ -849,7 +887,7 @@ fn bnns_pool_execute(
             BNNSFilterApply(
                 filter,
                 input.as_ptr().add(b * in_stride) as *const c_void,
-                output.as_mut_ptr().add(b * out_stride) as *mut c_void,
+                output_ptr.add(b * out_stride) as *mut c_void,
             )
         };
         if rc != 0 {
@@ -1552,7 +1590,7 @@ mod tests {
 
     // ─── Dispatch reachability ───────────────────────────────────────────
 
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(miri)))]
     #[test]
     fn max_pool_2d_no_padding_uses_selected_backend() {
         use std::sync::atomic::Ordering;
@@ -1581,7 +1619,7 @@ mod tests {
         assert_eq!(out.to_f32(), vec![6.0, 8.0, 14.0, 16.0]);
     }
 
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(miri)))]
     #[test]
     fn max_pool_2d_with_padding_uses_selected_backend() {
         use std::sync::atomic::Ordering;
@@ -1609,6 +1647,70 @@ mod tests {
         );
         // Top-left: max of [pad pad pad; pad 1 2; pad 5 6] = 6
         assert_eq!(out.to_f32()[0], 6.0);
+    }
+
+    #[test]
+    fn asymmetric_padding_ceil_mode_and_huge_empty_pool_match_onnx_semantics() {
+        // 1. Asymmetric trailing padding on MaxPool must write every output slot
+        //    (regresses BNNS silently leaving the final slot untouched).
+        let x = Owned::f32(&[1, 1, 3, 3], &[-1., -2., -3., -4., -5., -6., -7., -8., -9.]);
+        let kernel = PoolKernel {
+            params: params(&[2, 2], &[2, 1], &[0, 0, 1, 1], &[1, 1]),
+            auto_pad: AutoPad::NotSet,
+            ceil_mode: false,
+            kind: PoolKind::Max {
+                storage_order: false,
+            },
+        };
+        let mut out = Owned::f32(&[1, 1, 2, 3], &[1234.0; 6]);
+        kernel.execute(&[x.view()], &mut [out.view_mut()]).unwrap();
+        assert_eq!(out.to_f32(), vec![-1.0, -2.0, -3.0, -7.0, -8.0, -9.0]);
+
+        // 2. AveragePool with ceil_mode=true and count_include_pad=true must
+        //    divide partial boundary windows by full kernel area (4).
+        let ones = Owned::f32(&[1, 1, 3, 3], &[1.0; 9]);
+        let avg_kernel = PoolKernel {
+            params: params(&[2, 2], &[2, 2], &[0, 0, 0, 0], &[1, 1]),
+            auto_pad: AutoPad::NotSet,
+            ceil_mode: true,
+            kind: PoolKind::Average { include_pad: true },
+        };
+        let mut avg_out = Owned::f32(&[1, 1, 2, 2], &[999.0; 4]);
+        avg_kernel
+            .execute(&[ones.view()], &mut [avg_out.view_mut()])
+            .unwrap();
+        assert_eq!(avg_out.to_f32(), vec![1.0, 0.5, 0.5, 0.25]);
+
+        // 3. Valid empty shape whose leading dims would overflow if multiplied
+        //    before checking the zero axis must succeed cleanly.
+        let big = i64::MAX as usize;
+        let shape = [big, 3, 0, 1];
+        let strides = [0i64, 0, 1, 1];
+        let empty_in = TensorView::new(
+            onnx_runtime_ep_api::DevicePtr(std::ptr::NonNull::<f32>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            onnx_runtime_ir::DeviceId::cpu(),
+        );
+        let mut empty_out = TensorMut::new(
+            onnx_runtime_ep_api::DevicePtrMut(std::ptr::NonNull::<f32>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            onnx_runtime_ir::DeviceId::cpu(),
+        );
+        let pool_1x1 = PoolKernel {
+            params: params(&[1, 1], &[1, 1], &[0, 0, 0, 0], &[1, 1]),
+            auto_pad: AutoPad::NotSet,
+            ceil_mode: false,
+            kind: PoolKind::Max {
+                storage_order: false,
+            },
+        };
+        pool_1x1
+            .execute(&[empty_in], std::slice::from_mut(&mut empty_out))
+            .unwrap();
     }
 
     #[test]
