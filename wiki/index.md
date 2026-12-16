@@ -32,9 +32,10 @@ updated: 2026-12-16
 4. [[architecture/Inference Request Lifecycle]]
 5. [[architecture/Workflow Orchestration and Zero-Copy Loops]]
 6. [[architecture/Turn Transaction Lifecycle]]
-7. [[architecture/Multi-Model Serving and Admission]]
-8. [[execution/Execution Backends]]
-9. [[execution/Execution Provider Contract]]
+7. [[architecture/Constrained Decoding and Sampling]]
+8. [[architecture/Multi-Model Serving and Admission]]
+9. [[execution/Execution Backends]]
+10. [[execution/Execution Provider Contract]]
 
 ### 理解 execution provider
 
