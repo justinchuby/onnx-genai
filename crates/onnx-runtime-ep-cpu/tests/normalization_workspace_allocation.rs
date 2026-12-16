@@ -360,30 +360,39 @@ fn softmax_and_logsoftmax_widening_reuse_one_lane_without_matrix_sized_allocatio
                         for j in (0..256).filter(|&j| same_group(j)) {
                             max = max.max(values[j].to_f32());
                         }
-                        let mut sum = 0f32;
+                        let mut sum = 0f64;
                         for j in (0..256).filter(|&j| same_group(j)) {
-                            sum += (values[j].to_f32() - max).exp();
+                            sum += f64::from(values[j].to_f32() - max).exp();
                         }
-                        if logarithmic {
-                            let expected =
-                                T::from_f32_scalar((values[flat].to_f32() - max) - sum.ln());
-                            assert_eq!(
-                                output[2 * flat].to_f32().to_bits(),
-                                expected.to_f32().to_bits()
-                            );
+                        let expected = if logarithmic {
+                            (f64::from(values[flat].to_f32() - max) - sum.ln()) as f32
                         } else {
-                            let expected = (values[flat].to_f32() - max).exp() / sum;
-                            let tolerance = match x.dtype {
-                                onnx_runtime_ir::DataType::Float16 => 0.001,
-                                onnx_runtime_ir::DataType::BFloat16 => 0.008,
-                                _ => 3e-6,
-                            };
-                            assert!(
-                                (output[2 * flat].to_f32() - expected).abs() < tolerance,
-                                "dtype={:?} strided={strided} legacy={legacy} axis={axis} flat={flat}",
-                                x.dtype
-                            );
-                        }
+                            (f64::from(values[flat].to_f32() - max).exp() / sum) as f32
+                        };
+                        let local_ulp = |v: f32, mantissa_bits: i32| -> f32 {
+                            let mag = v.abs();
+                            if mag == 0.0 {
+                                return 0.0;
+                            }
+                            let exp = ((mag.to_bits() >> 23) & 0xff) as i32 - 127;
+                            f32::from_bits(((exp - mantissa_bits + 127).clamp(1, 254) as u32) << 23)
+                        };
+                        // Triangle inequality: |round_T(expected + eps) - expected| <= 0.5 * ulp_T + |eps|.
+                        let tolerance = match x.dtype {
+                            onnx_runtime_ir::DataType::Float16 => {
+                                0.5 * local_ulp(expected, 10) + 3e-6
+                            }
+                            onnx_runtime_ir::DataType::BFloat16 => {
+                                0.5 * local_ulp(expected, 7) + 3e-6
+                            }
+                            _ => 3e-6,
+                        };
+                        let got = output[2 * flat].to_f32();
+                        assert!(
+                            (got - expected).abs() <= tolerance,
+                            "logarithmic={logarithmic} dtype={:?} strided={strided} legacy={legacy} axis={axis} flat={flat}: got {got} vs expected {expected} (tol={tolerance})",
+                            x.dtype
+                        );
                         assert_eq!(
                             output[2 * flat + 1].to_f32().to_bits(),
                             sentinel.to_f32().to_bits()

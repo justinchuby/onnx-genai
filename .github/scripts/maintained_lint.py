@@ -87,14 +87,33 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def records(path, reason):
-    for line in Path(path).read_text(encoding="utf-8").splitlines():
-        if not line.startswith("{"):
+def json_lines(path, *, strict_json=False):
+    """Frame JSONL on ASCII LF bytes and decode structured records strictly as UTF-8."""
+    for line_number, raw in enumerate(Path(path).read_bytes().split(b"\n"), 1):
+        if raw.endswith(b"\r"):
+            raw = raw[:-1]
+        if not raw.startswith(b"{"):
             continue
         try:
-            value = json.loads(line)
-        except json.JSONDecodeError:
+            decoded = raw.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise ProvenanceError(
+                f"invalid UTF-8 in structured log record at {path}:{line_number}: {error}"
+            ) from error
+        try:
+            value = json.loads(decoded)
+        except json.JSONDecodeError as error:
+            if strict_json:
+                raise ProvenanceError(
+                    f"malformed JSON in structured log record at {path}:{line_number}: {error}"
+                ) from error
             continue
+        if isinstance(value, dict):
+            yield value
+
+
+def records(path, reason):
+    for value in json_lines(path):
         if value.get("reason") == reason:
             yield value
 
@@ -148,16 +167,26 @@ def extract_original(archive, expected, destination):
 def rust_context(helper, *, files=()):
     command = [str(helper)]
     request = {"context_files": [str(p) for p in files]}
-    process = subprocess.run(command, input=json.dumps(request), text=True,
+    process = subprocess.run(command, input=json.dumps(request), text=True, encoding="utf-8",
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     require(process.returncode == 0,
             f"real Rust source parser failed; keep this failure and update the parser, not a guessed context: {process.stderr}")
     return json.loads(process.stdout)
 
 
+def _split_lf_lines(text):
+    if not text:
+        return []
+    parts = text.split("\n")
+    lines = [part + "\n" for part in parts[:-1]]
+    if parts[-1]:
+        lines.append(parts[-1])
+    return lines
+
+
 def line_map(original, current):
-    old = original.splitlines(keepends=True)
-    new = current.splitlines(keepends=True)
+    old = _split_lf_lines(original)
+    new = _split_lf_lines(current)
     result = {}
     for block in difflib.SequenceMatcher(a=old, b=new, autojunk=False).get_matching_blocks():
         for offset in range(block.size):
@@ -533,12 +562,12 @@ def stage_originals(root, baseline, current_log, metadata):
                 declaration["required-features"] = info["required-features"]
             if kind == "lib":
                 declaration["crate-type"] = info["crate_types"]
-                declaration.update(tomllib.loads((current / "Cargo.toml").read_text()).get("lib", {}))
+                declaration.update(tomllib.loads((current / "Cargo.toml").read_text(encoding="utf-8")).get("lib", {}))
                 manifest["lib"] = declaration
             else:
                 # Preserve explicit harness/bench settings from the actual
                 # manifest instead of guessing them from a target name.
-                for original_target in tomllib.loads((current / "Cargo.toml").read_text()).get(kind, []):
+                for original_target in tomllib.loads((current / "Cargo.toml").read_text(encoding="utf-8")).get(kind, []):
                     if original_target.get("name") == info["name"]:
                         declaration.update(original_target)
                 manifest.setdefault(kind, []).append(declaration)
@@ -647,8 +676,8 @@ def source_inventory(root, output=None):
                 require(not path.exists() or (path.is_dir() and not path.is_symlink() and not any(path.iterdir())), f"uninitialized gitlink contains unbound source: {name}; initialize it and require a clean checkout before freezing")
                 result[name] = {"type": "gitlink", "oid": oid, "state": "uninitialized"}
             else:
-                head = subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True).strip()
-                dirty = subprocess.check_output(["git", "-C", str(path), "status", "--porcelain", "--untracked-files=all"], text=True)
+                head = subprocess.check_output(["git", "-C", str(path), "rev-parse", "HEAD"], text=True, encoding="utf-8").strip()
+                dirty = subprocess.check_output(["git", "-C", str(path), "status", "--porcelain", "--untracked-files=all"], text=True, encoding="utf-8")
                 require(head == oid and not dirty.strip(), f"dirty or different submodule source at {name}; restore pinned commit {oid} and clean nested source before freezing")
                 result[name] = {"type": "gitlink", "oid": oid, "head": head, "state": "clean"}
             continue

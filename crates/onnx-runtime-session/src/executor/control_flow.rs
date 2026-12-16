@@ -2293,10 +2293,11 @@ mod initializer_capture_tests {
         let (parent, _, payload) = parent();
         let (grandchild, bank) = body();
         let mut middle = Graph::new();
-        middle.set_subgraph(NodeId(0), "body", grandchild);
+        let owner = middle.insert_node(Node::new(NodeId(0), "Loop", vec![], vec![]));
+        middle.set_subgraph(owner, "body", grandchild);
         close(&mut middle, &parent, &WeightStore::new()).unwrap();
         assert!(middle.required_outer_names().is_empty());
-        let mut grandchild = middle.subgraphs()[&(NodeId(0), "body".into())].clone();
+        let mut grandchild = middle.subgraphs()[&(owner, "body".into())].clone();
         close(&mut grandchild, &middle, &WeightStore::new()).unwrap();
         let WeightRef::Inline(owner) = &grandchild.initializers()[&bank] else {
             panic!("inline owner")

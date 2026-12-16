@@ -2408,7 +2408,15 @@ fn dynamic_routed_moe_requires_equal_symbols_and_input_shape_provenance() {
 #[test]
 fn dynamic_packed_projection_keeps_row_width_and_output_proofs() {
     use onnx_runtime_ir::{Dim, SymbolId};
-    for case in 0..5 {
+    for (case, should_accept) in [
+        (0, true),  // independently named symbolic route rows (#3213)
+        (1, true),  // independently named symbolic output rows (#3213)
+        (2, false), // conflicting static row counts between activation and routes
+        (3, false), // conflicting static row counts between activation and output
+        (4, false), // symbolic K width
+        (5, false), // wrong static output width N
+        (6, true),  // matching baseline
+    ] {
         let Fixture { mut graph, .. } =
             dynamic_fixture([Some(Format::Q4_0), Some(Format::Q8_0)], 32, 32, None);
         let root = graph
@@ -2425,13 +2433,21 @@ fn dynamic_packed_projection_keeps_row_width_and_output_proofs() {
                 .value_mut(routes)
                 .set_dim(0, Dim::Symbolic(SymbolId(2))),
             1 => graph.value_mut(y).set_dim(0, Dim::Symbolic(SymbolId(2))),
-            2 => graph.value_mut(a).set_dim(1, Dim::Symbolic(SymbolId(2))),
-            3 => graph.value_mut(y).set_dim(2, Dim::Static(7)),
+            2 => {
+                graph.value_mut(a).set_dim(0, Dim::Static(4));
+                graph.value_mut(routes).set_dim(0, Dim::Static(5));
+            }
+            3 => {
+                graph.value_mut(a).set_dim(0, Dim::Static(4));
+                graph.value_mut(y).set_dim(0, Dim::Static(5));
+            }
+            4 => graph.value_mut(a).set_dim(1, Dim::Symbolic(SymbolId(2))),
+            5 => graph.value_mut(y).set_dim(2, Dim::Static(7)),
             _ => {}
         }
         assert_eq!(
             onnx_runtime_ir::quantized_grouped::recognize_packed(&graph, &root).is_ok(),
-            case == 4,
+            should_accept,
             "case {case}"
         );
     }

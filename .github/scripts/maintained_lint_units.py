@@ -11,7 +11,7 @@ import json
 import re
 from pathlib import Path
 
-from maintained_lint import PACKAGES, ProvenanceError, digest, records, require
+from maintained_lint import PACKAGES, ProvenanceError, digest, json_lines, records, require
 
 
 def values(arguments, flag):
@@ -172,7 +172,7 @@ def bind_compiler_units(trace_directory, cargo_log, root, metadata):
     compiler_outputs = {}
     for path in sorted(trace_directory.glob("unit-*.json")):
         require(not path.is_symlink(), f"compiler unit is a symlink: {path}")
-        unit = json.loads(path.read_text())
+        unit = json.loads(path.read_text(encoding="utf-8"))
         require(set(unit) == {"schema", "argv", "cwd", "environment", "stderr", "success", "exit_code"}
                 and unit["schema"] == 1, f"unsupported compiler unit record: {path}")
         env = unit["environment"]
@@ -208,12 +208,7 @@ def bind_compiler_units(trace_directory, cargo_log, root, metadata):
         stderr = Path(unit["stderr"])
         require(stderr.resolve().parent == trace_directory and not stderr.is_symlink() and stderr.is_file(),
                 f"compiler stderr escapes its trace authority: {stderr}")
-        compiler_records = []
-        for line in stderr.read_text().splitlines():
-            try:
-                compiler_records.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
+        compiler_records = list(json_lines(stderr))
         emitted = {(cwd / row["artifact"]).resolve() for row in compiler_records
                    if row.get("$message_type") == "artifact" and isinstance(row.get("artifact"), str)}
         linked = {(cwd / row["artifact"]).resolve() for row in compiler_records
@@ -266,8 +261,14 @@ def bind_compiler_units(trace_directory, cargo_log, root, metadata):
         if row["message"].get("level") in {"warning", "error"}:
             cargo_messages[frozen({"package_id": row["package_id"], "target": row["target"],
                                    "message": structured(row["message"])})] += 1
-    require(cargo_messages == captured_messages,
-            "maintained Cargo diagnostic multiplicities differ from actual compiler units; cached/unattributed diagnostics cannot be inherited")
+    require(
+        cargo_messages == captured_messages,
+        "maintained Cargo diagnostic multiplicities differ from actual compiler units; "
+        "cached/unattributed diagnostics cannot be inherited "
+        f"(cargo={sum(cargo_messages.values())}, captured={sum(captured_messages.values())}, "
+        f"cargo_only={sum((cargo_messages - captured_messages).values())}, "
+        f"captured_only={sum((captured_messages - cargo_messages).values())})",
+    )
     required_artifacts = {frozen({"package_id": row["package_id"], "target": row["target"],
                                   "profile": row["profile"], "features": row["features"],
                                   "filenames": row["filenames"]}) for row in artifacts

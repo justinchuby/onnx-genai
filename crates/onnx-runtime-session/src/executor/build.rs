@@ -2666,11 +2666,13 @@ impl Executor {
             // `as_mut_ptr()` into read-only mmap (SIGSEGV / aliasing UB). In
             // that case fall back to the owned writable copy below.
             let producer_less = graph.value(vid).producer().is_none();
-            let borrow_align = if matches!(weight, WeightRef::External { .. }) {
-                host_dtype_alignment(dtype)
-            } else {
-                init_align
-            };
+            // Borrowed read-only Host initializers (both external mmap and inline
+            // `TensorData`) only require dtype alignment; `init_align` (64 B) is
+            // the allocation alignment for owned EP buffers. Requiring `init_align`
+            // for inline `Vec<u8>` payloads caused random heap-address-dependent
+            // copies (~75% of tensors under 16-byte malloc) into managed activation
+            // memory.
+            let borrow_align = host_dtype_alignment(dtype);
             if ep.device_id().is_host_accessible()
                 && producer_less
                 && !overridable
@@ -2680,9 +2682,7 @@ impl Executor {
                 if initializer_span.is_some() {
                     borrowed_initializers += 1;
                 }
-                // Zero-copy: alias the suitably aligned initializer bytes. For
-                // external data this is only the dtype alignment; inline data
-                // retains the EP allocation alignment requirement.
+                // Zero-copy: alias the suitably aligned read-only initializer bytes.
                 // SAFETY: `bytes` borrows live mmap storage in `weights` or
                 // inline storage in `graph`; both executor fields outlive every
                 // buffer use. The range is `bytes.len()` long,
