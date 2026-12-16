@@ -49,6 +49,14 @@ pub const CPU_OPERATOR_CATALOG: &[OperatorCatalogEntry] = &[
     entry("", "Reshape", 1, OPS_CORE),
     entry("", "Shape", 1, OPS_CORE),
     entry("", "Transpose", 1, OPS_CORE),
+    entry("pkg.torch.aten", "linalg_inv", 1, OPS_CORE),
+    entry("pkg.torch.aten", "linalg_cholesky_ex", 1, OPS_CORE),
+    entry("pkg.torch.aten", "linalg_solve_triangular", 1, OPS_CORE),
+    entry("pkg.torch.aten", "linalg_lu_factor_ex", 1, OPS_CORE),
+    entry("pkg.torch.aten", "linalg_lu_solve", 1, OPS_CORE),
+    entry("pkg.torch.aten", "linalg_qr", 1, OPS_CORE),
+    entry("pkg.torch.aten", "linalg_svd", 1, OPS_CORE),
+    entry("pkg.torch.aten", "linalg_eigh", 1, OPS_CORE),
     entry("", "ReduceMean", 1, OPS_REDUCTION),
     entry("", "Softmax", 1, OPS_REDUCTION),
     entry("", "Attention", 23, OPS_TRANSFORMER),
@@ -143,5 +151,30 @@ mod tests {
         for op in ["DepthToSpace", "SpaceToDepth"] {
             assert_eq!(find_cpu_operator("", op, 1).unwrap().group, OPS_CNN);
         }
+    }
+
+    #[test]
+    fn torch_aten_linalg_ops_resolve_for_manifest_selection() {
+        const OPS: &[&str] = &[
+            "linalg_inv",
+            "linalg_cholesky_ex",
+            "linalg_solve_triangular",
+            "linalg_lu_factor_ex",
+            "linalg_lu_solve",
+            "linalg_qr",
+            "linalg_svd",
+            "linalg_eigh",
+        ];
+        let mut features = std::collections::BTreeSet::new();
+        for &op in OPS {
+            assert!(find_cpu_operator("pkg.torch.aten", op, 0).is_none());
+            let entry = find_cpu_operator("pkg.torch.aten", op, 1)
+                .unwrap_or_else(|| panic!("missing pkg.torch.aten::{op} in CPU_OPERATOR_CATALOG"));
+            assert_eq!(entry.domain, "pkg.torch.aten");
+            assert_eq!(entry.since_version, 1);
+            assert_eq!(entry.group, OPS_CORE);
+            features.insert(entry.group.feature);
+        }
+        assert_eq!(features.into_iter().collect::<Vec<_>>(), vec!["ops-core"]);
     }
 }

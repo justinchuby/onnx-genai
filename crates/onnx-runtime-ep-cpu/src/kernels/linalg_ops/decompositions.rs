@@ -7,6 +7,20 @@
 
 use super::blas::{GemmScratch, LinalgFloat, gemm_strided, syrk_sub_tri, trsm_blocked};
 
+/// Failure modes for iterative / numeric decompositions (`Eigh`, `Svd`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DecompError {
+    NonFinite {
+        row: usize,
+        col: usize,
+    },
+    DidNotConverge {
+        block_start: usize,
+        block_end: usize,
+        max_iters: usize,
+    },
+}
+
 /// Blocked right-looking LU factorization with optional partial pivoting (`GETRF`).
 ///
 /// Overwrites `a` (`m × n`, row-major) in place with `L` (unit lower trapezoidal)
@@ -73,15 +87,8 @@ pub(crate) fn lu_factor_blocked<T: LinalgFloat>(
                 continue;
             }
 
-            let inv_diag = T::ONE / diag;
-            if inv_diag.is_finite() {
-                for r in col + 1..m {
-                    a[r * n + col] *= inv_diag;
-                }
-            } else {
-                for r in col + 1..m {
-                    a[r * n + col] /= diag;
-                }
+            for r in col + 1..m {
+                a[r * n + col] /= diag;
             }
 
             // Trailing update inside the panel: A[col+1..m, col+1..j+jb].
@@ -466,7 +473,6 @@ pub(crate) fn cholesky_blocked<T: LinalgFloat>(
                 }
                 let diag = sum.sqrt();
                 a[row * n + row] = diag;
-                let inv_diag = T::ONE / diag;
 
                 for i in p + 1..jb {
                     let ri = j + i;
@@ -474,11 +480,7 @@ pub(crate) fn cholesky_blocked<T: LinalgFloat>(
                     for c in 0..p {
                         dot -= a[ri * n + j + c] * a[row * n + j + c];
                     }
-                    a[ri * n + row] = if inv_diag.is_finite() {
-                        dot * inv_diag
-                    } else {
-                        dot / diag
-                    };
+                    a[ri * n + row] = dot / diag;
                 }
             }
 
@@ -550,7 +552,6 @@ pub(crate) fn cholesky_blocked<T: LinalgFloat>(
                 }
                 let diag = sum.sqrt();
                 a[col * n + col] = diag;
-                let inv_diag = T::ONE / diag;
 
                 for c in p + 1..jb {
                     let ci = j + c;
@@ -558,11 +559,7 @@ pub(crate) fn cholesky_blocked<T: LinalgFloat>(
                     for r in 0..p {
                         dot -= a[(j + r) * n + col] * a[(j + r) * n + ci];
                     }
-                    a[col * n + ci] = if inv_diag.is_finite() {
-                        dot * inv_diag
-                    } else {
-                        dot / diag
-                    };
+                    a[col * n + ci] = dot / diag;
                 }
             }
 
@@ -1008,41 +1005,58 @@ pub(crate) fn eigh_single<T: LinalgFloat>(
     upper: bool,
     allow_parallel: bool,
     scratch: &mut GemmScratch<T>,
-) {
+) -> Result<(), DecompError> {
     if n == 0 {
-        return;
+        return Ok(());
     }
     if n == 1 {
+        if !a[0].is_finite() {
+            return Err(DecompError::NonFinite { row: 0, col: 0 });
+        }
         w_out[0] = a[0];
         if let Some(v) = v_out {
             v[0] = T::ONE;
         }
-        return;
+        return Ok(());
     }
 
-    // Symmetrize into a full working copy Z[n, n].
+    // Symmetrize into a full working copy Z[n, n], rejecting non-finite entries.
     let mut z = vec![T::ZERO; n * n];
     if !upper {
         for i in 0..n {
-            z[i * n + i] = a[i * n + i];
+            let diag = a[i * n + i];
+            if !diag.is_finite() {
+                return Err(DecompError::NonFinite { row: i, col: i });
+            }
+            z[i * n + i] = diag;
             for j in 0..i {
                 let v = a[i * n + j];
+                if !v.is_finite() {
+                    return Err(DecompError::NonFinite { row: i, col: j });
+                }
                 z[i * n + j] = v;
                 z[j * n + i] = v;
             }
         }
     } else {
         for i in 0..n {
-            z[i * n + i] = a[i * n + i];
+            let diag = a[i * n + i];
+            if !diag.is_finite() {
+                return Err(DecompError::NonFinite { row: i, col: i });
+            }
+            z[i * n + i] = diag;
             for j in i + 1..n {
                 let v = a[i * n + j];
+                if !v.is_finite() {
+                    return Err(DecompError::NonFinite { row: i, col: j });
+                }
                 z[i * n + j] = v;
                 z[j * n + i] = v;
             }
         }
     }
 
-    // Scale matrix to prevent overflow/underflow during QL shifts.
+    // Scale matrix to prevent overflow/underflow during Householder reduction.
     let mut scale = T::ZERO;
     for &val in &z {
         let av = val.abs();
@@ -1058,7 +1072,7 @@ pub(crate) fn eigh_single<T: LinalgFloat>(
                 v[i * n + i] = T::ONE;
             }
         }
-        return;
+        return Ok(());
     }
     div_by_scale(&mut z, scale);
 
@@ -1306,62 +1320,110 @@ pub(crate) fn eigh_single<T: LinalgFloat>(
         None
     };
 
-    // 3. Implicit symmetric tridiagonal QL with Wilkinson shift (EISPACK TQL2).
-    let mut tst1 = T::ZERO;
-    for l in 0..n {
-        tst1 = tst1.max(d[l].abs() + e[l].abs());
-        for _iter in 0..60 {
-            let mut m = l;
-            while m < n - 1 {
-                let tol = T::EPSILON * (d[m].abs() + d[m + 1].abs()).max(tst1 * T::EPSILON);
-                if e[m].abs() <= tol.max(T::MIN_POSITIVE) {
-                    e[m] = T::ZERO;
-                    break;
-                }
-                m += 1;
-            }
-            if m == l {
+    // 3. Implicit symmetric tridiagonal QL with Wilkinson shift, scaling and
+    //    deflating each independent unreduced block separately so a large
+    //    eigenvalue in one block never erases small off-diagonals in another.
+    let mut b_start = 0usize;
+    while b_start < n {
+        let mut b_end = b_start;
+        while b_end < n - 1 {
+            let tol = T::EPSILON * (d[b_end].abs() + d[b_end + 1].abs());
+            if e[b_end].abs() <= tol {
+                e[b_end] = T::ZERO;
                 break;
             }
+            b_end += 1;
+        }
+        if b_end == b_start {
+            b_start += 1;
+            continue;
+        }
 
-            // Wilkinson shift from leading 2×2 of [l..=m].
-            let g0 = (d[l + 1] - d[l]) / (T::from_f64(2.0) * e[l]);
-            let r0 = g0.hypot(T::ONE);
-            let mut g = d[m] - d[l] + e[l] / (g0 + r0.copysign(g0));
-            let mut s = T::ONE;
-            let mut c = T::ONE;
-            let mut p = T::ZERO;
-            let mut broke_zero = false;
-
-            for i in (l..m).rev() {
-                let f = s * e[i];
-                let b = c * e[i];
-                let r = f.hypot(g);
-                e[i + 1] = r;
-                if r == T::ZERO {
-                    d[i + 1] -= p;
-                    e[m] = T::ZERO;
-                    broke_zero = true;
-                    break;
-                }
-                s = f / r;
-                c = g / r;
-                g = d[i + 1] - p;
-                let r2 = (d[i] - g) * s + T::from_f64(2.0) * c * b;
-                p = s * r2;
-                d[i + 1] = g + p;
-                g = c * r2 - b;
-                if let Some(qt_mat) = qt.as_deref_mut() {
-                    // Q_new = Q @ [[c, s], [-s, c]]  =>  q_i' = c q_i - s q_{i+1}, q_{i+1}' = s q_i + c q_{i+1}.
-                    apply_givens_rows(qt_mat, n, i, i + 1, c, -s);
-                }
-            }
-            if !broke_zero {
-                d[l] -= p;
-                e[l] = g;
-                e[m] = T::ZERO;
+        // Scale this independent block [b_start..=b_end] to O(1).
+        let mut block_scale = T::ZERO;
+        for i in b_start..=b_end {
+            block_scale = block_scale.max(d[i].abs());
+            if i < b_end {
+                block_scale = block_scale.max(e[i].abs());
             }
         }
+        if block_scale == T::ZERO {
+            b_start = b_end + 1;
+            continue;
+        }
+        div_by_scale(&mut d[b_start..=b_end], block_scale);
+        div_by_scale(&mut e[b_start..b_end], block_scale);
+
+        for l in b_start..=b_end {
+            let mut converged = false;
+            for _iter in 0..60 {
+                let mut m = l;
+                while m < b_end {
+                    let tol = T::EPSILON * (d[m].abs() + d[m + 1].abs());
+                    if e[m].abs() <= tol
+                        || (d[m] == T::ZERO && d[m + 1] == T::ZERO && e[m].abs() <= T::MIN_POSITIVE)
+                    {
+                        e[m] = T::ZERO;
+                        break;
+                    }
+                    m += 1;
+                }
+                if m == l {
+                    converged = true;
+                    break;
+                }
+
+                // Wilkinson shift from leading 2×2 of [l..=m].
+                let g0 = (d[l + 1] - d[l]) / (T::from_f64(2.0) * e[l]);
+                let r0 = g0.hypot(T::ONE);
+                let mut g = d[m] - d[l] + e[l] / (g0 + r0.copysign(g0));
+                let mut s = T::ONE;
+                let mut c = T::ONE;
+                let mut p = T::ZERO;
+                let mut broke_zero = false;
+
+                for i in (l..m).rev() {
+                    let f = s * e[i];
+                    let b = c * e[i];
+                    let r = f.hypot(g);
+                    e[i + 1] = r;
+                    if r == T::ZERO {
+                        d[i + 1] -= p;
+                        e[m] = T::ZERO;
+                        broke_zero = true;
+                        break;
+                    }
+                    s = f / r;
+                    c = g / r;
+                    g = d[i + 1] - p;
+                    let r2 = (d[i] - g) * s + T::from_f64(2.0) * c * b;
+                    p = s * r2;
+                    d[i + 1] = g + p;
+                    g = c * r2 - b;
+                    if let Some(qt_mat) = qt.as_deref_mut() {
+                        // Q_new = Q @ [[c, s], [-s, c]]  =>  q_i' = c q_i - s q_{i+1}, q_{i+1}' = s q_i + c q_{i+1}.
+                        apply_givens_rows(qt_mat, n, i, i + 1, c, -s);
+                    }
+                }
+                if !broke_zero {
+                    d[l] -= p;
+                    e[l] = g;
+                    e[m] = T::ZERO;
+                }
+            }
+            if !converged {
+                return Err(DecompError::DidNotConverge {
+                    block_start: b_start,
+                    block_end: b_end,
+                    max_iters: 60,
+                });
+            }
+        }
+
+        for val in &mut d[b_start..=b_end] {
+            *val *= block_scale;
+        }
+        b_start = b_end + 1;
     }
 
     // 4. Sort eigenvalues ascending, rescale, and transpose Qt back to column eigenvectors V.
@@ -1376,6 +1438,39 @@ pub(crate) fn eigh_single<T: LinalgFloat>(
             for (row_idx, &val) in src_row.iter().enumerate() {
                 v_out[row_idx * n + col_idx] = val;
             }
+        }
+    }
+    Ok(())
+}
+
+/// Smallest singular value of 2×2 upper bidiagonal `[[f, g], [0, h]]`
+/// (LAPACK `DLAS2`, overflow- and underflow-free).
+#[inline]
+fn las2_min<T: LinalgFloat>(f: T, g: T, h: T) -> T {
+    let fa = f.abs();
+    let ga = g.abs();
+    let ha = h.abs();
+    let (fhmn, fhmx) = if fa < ha { (fa, ha) } else { (ha, fa) };
+    if fhmn == T::ZERO {
+        return T::ZERO;
+    }
+    if ga < fhmx {
+        let as_ = T::ONE + fhmn / fhmx;
+        let at = (fhmx - fhmn) / fhmx;
+        let au = (ga / fhmx) * (ga / fhmx);
+        let c = T::from_f64(2.0) / ((as_ * as_ + au).sqrt() + (at * at + au).sqrt());
+        fhmn * c
+    } else {
+        let au = fhmx / ga;
+        if au == T::ZERO {
+            (fhmn * fhmx) / ga
+        } else {
+            let as_ = T::ONE + fhmn / fhmx;
+            let at = (fhmx - fhmn) / fhmx;
+            let c = T::ONE
+                / ((T::ONE + (as_ * au) * (as_ * au)).sqrt()
+                    + (T::ONE + (at * au) * (at * au)).sqrt());
+            (fhmn * c) * au * T::from_f64(2.0)
         }
     }
 }
@@ -1393,7 +1488,7 @@ pub(crate) fn svd_single<T: LinalgFloat>(
     vh_out: Option<&mut [T]>,
     allow_parallel: bool,
     scratch: &mut GemmScratch<T>,
-) {
+) -> Result<(), DecompError> {
     let k = m.min(n);
 
     if k == 0 {
@@ -1415,7 +1510,15 @@ pub(crate) fn svd_single<T: LinalgFloat>(
                 vh[i * n + i] = T::ONE;
             }
         }
-        return;
+        return Ok(());
+    }
+
+    // Reject non-finite entries before any zero-matrix or transpose shortcut.
+    if let Some(idx) = a.iter().position(|v| !v.is_finite()) {
+        return Err(DecompError::NonFinite {
+            row: idx / n,
+            col: idx % n,
+        });
     }
 
     // Wide matrix (m < n): transpose A^T (n × m), solve tall SVD, and transpose outputs back.
@@ -1442,7 +1545,7 @@ pub(crate) fn svd_single<T: LinalgFloat>(
             vht_buf.as_deref_mut(),
             allow_parallel,
             scratch,
-        );
+        )?;
         // A^T = U_t S Vh_t  =>  A = (Vh_t)^T S (U_t)^T.
         if let (Some(u), Some(vht)) = (u_out, vht_buf) {
             for r in 0..vht_rows {
@@ -1458,7 +1561,7 @@ pub(crate) fn svd_single<T: LinalgFloat>(
                 }
             }
         }
-        return;
+        return Ok(());
     }
 
     svd_tall(
@@ -1471,7 +1574,7 @@ pub(crate) fn svd_single<T: LinalgFloat>(
         vh_out,
         allow_parallel,
         scratch,
-    );
+    )
 }
 
 /// Core SVD for tall-or-square matrices (`m >= n >= 1`).
@@ -1486,11 +1589,12 @@ fn svd_tall<T: LinalgFloat>(
     mut vh_out: Option<&mut [T]>,
     allow_parallel: bool,
     scratch: &mut GemmScratch<T>,
-) {
+) -> Result<(), DecompError> {
     debug_assert!(m >= n && n >= 1);
     let u_cols = if full_matrices { m } else { n };
 
-    // Fast path for n == 1.
+    // Fast path for n == 1: compute norm and U in O(1) scaled units so subnormal
+    // vectors produce exact unit left singular vectors without overflow.
     if n == 1 {
         let mut scale = T::ZERO;
         for &v in a {
@@ -1499,18 +1603,30 @@ fn svd_tall<T: LinalgFloat>(
                 scale = av;
             }
         }
-        let norm = if scale == T::ZERO {
-            T::ZERO
-        } else {
-            let inv = T::ONE / scale;
-            let inv_ok = inv.is_finite();
-            let mut sum = T::ZERO;
-            for &v in a {
-                let sv = if inv_ok { v * inv } else { v / scale };
-                sum += sv * sv;
+        if scale == T::ZERO {
+            if let Some(s) = s_out.as_deref_mut() {
+                s[0] = T::ZERO;
             }
-            scale * sum.sqrt()
-        };
+            if let Some(vh) = vh_out.as_deref_mut() {
+                vh[0] = T::ONE;
+            }
+            if let Some(u) = u_out.as_deref_mut() {
+                u.fill(T::ZERO);
+                for i in 0..m.min(u_cols) {
+                    u[i * u_cols + i] = T::ONE;
+                }
+            }
+            return Ok(());
+        }
+
+        let mut u_scaled = a.to_vec();
+        div_by_scale(&mut u_scaled, scale);
+        let mut sum = T::ZERO;
+        for &sv in &u_scaled {
+            sum += sv * sv;
+        }
+        let norm_s = sum.sqrt();
+        let norm = scale * norm_s;
         if let Some(s) = s_out.as_deref_mut() {
             s[0] = norm;
         }
@@ -1519,27 +1635,14 @@ fn svd_tall<T: LinalgFloat>(
         }
         if let Some(u) = u_out.as_deref_mut() {
             if !full_matrices {
-                if norm == T::ZERO {
-                    u.fill(T::ZERO);
-                    u[0] = T::ONE;
-                } else {
-                    let inv = T::ONE / norm;
-                    if inv.is_finite() {
-                        for (dst, &src) in u.iter_mut().zip(a.iter()) {
-                            *dst = src * inv;
-                        }
-                    } else {
-                        for (dst, &src) in u.iter_mut().zip(a.iter()) {
-                            *dst = src / norm;
-                        }
-                    }
+                for (dst, &src) in u.iter_mut().zip(u_scaled.iter()) {
+                    *dst = src / norm_s;
                 }
             } else {
-                // Full m × m orthonormal U whose first column is a / norm.
-                let mut col = a.to_vec();
+                // Full m × m orthonormal U whose first column is u_scaled / norm_s.
                 let mut r_dummy = vec![T::ZERO; m];
                 qr_blocked(
-                    &mut col,
+                    &mut u_scaled,
                     Some(u),
                     Some(&mut r_dummy),
                     m,
@@ -1557,7 +1660,7 @@ fn svd_tall<T: LinalgFloat>(
                 }
             }
         }
-        return;
+        return Ok(());
     }
 
     // Chan's R-SVD pre-reduction for very tall matrices (m > 2*n and n >= 16).
@@ -1588,7 +1691,7 @@ fn svd_tall<T: LinalgFloat>(
                 vh_out,
                 allow_parallel,
                 scratch,
-            );
+            )?;
             // U[:, 0..n] = Q[:, 0..n] @ U_r; if full_matrices, U[:, n..m] = Q[:, n..m].
             if full_matrices {
                 for r in 0..m {
@@ -1634,9 +1737,9 @@ fn svd_tall<T: LinalgFloat>(
                 vh_out,
                 allow_parallel,
                 scratch,
-            );
+            )?;
         }
-        return;
+        return Ok(());
     }
 
     svd_tall_direct(
@@ -1649,10 +1752,11 @@ fn svd_tall<T: LinalgFloat>(
         vh_out,
         allow_parallel,
         scratch,
-    );
+    )
 }
 
-/// Direct Householder bidiagonalization (blocked LABRD for n >= 64) + Golub-Kahan QR SVD.
+/// Direct Householder bidiagonalization (blocked LABRD for n >= 64) +
+/// Demmel-Kahan / Golub-Kahan implicit QR SVD.
 #[allow(clippy::too_many_arguments)]
 fn svd_tall_direct<T: LinalgFloat>(
     a_in: &[T],
@@ -1664,7 +1768,7 @@ fn svd_tall_direct<T: LinalgFloat>(
     vh_out: Option<&mut [T]>,
     allow_parallel: bool,
     scratch: &mut GemmScratch<T>,
-) {
+) -> Result<(), DecompError> {
     let compute_uv = u_out.is_some() || vh_out.is_some();
     let u_cols = if full_matrices { m } else { n };
 
@@ -1692,7 +1796,7 @@ fn svd_tall_direct<T: LinalgFloat>(
                 vh[i * n + i] = T::ONE;
             }
         }
-        return;
+        return Ok(());
     }
 
     let mut a: Vec<T> = a_in.to_vec();
@@ -2081,54 +2185,71 @@ fn svd_tall_direct<T: LinalgFloat>(
         None
     };
 
-    // 3. Golub-Kahan implicit QR iteration on the upper bidiagonal (d, e).
+    // 3. Relative-accuracy Demmel-Kahan / Golub-Kahan implicit QR iteration on
+    //    the upper bidiagonal (d, e), scaling shifts per active block so neither
+    //    tiny independent blocks nor small nonzero diagonals lose accuracy.
     let eps = T::EPSILON;
     let max_total_iters = 60 * n;
     let mut total_iters = 0usize;
     let mut k = n - 1;
 
-    while k > 0 && total_iters < max_total_iters {
-        // Deflate trailing negligible superdiagonals using a strictly local
-        // relative tolerance so small independent blocks are not truncated by
-        // an unrelated large singular value elsewhere in the matrix.
-        while k > 0 {
-            let tol = (eps * (d[k - 1].abs() + d[k].abs())).max(T::MIN_POSITIVE);
-            if e[k - 1].abs() <= tol {
-                e[k - 1] = T::ZERO;
-                k -= 1;
-            } else {
-                break;
-            }
+    loop {
+        while k > 0 && e[k - 1] == T::ZERO {
+            k -= 1;
         }
         if k == 0 {
             break;
         }
 
-        // Find start `l` of the active unreduced block [l..=k].
+        // Find start `l` of the active block [l..=k] bounded by exact zeros.
         let mut l = k;
-        while l > 0 {
-            let tol = (eps * (d[l - 1].abs() + d[l].abs())).max(T::MIN_POSITIVE);
-            if e[l - 1].abs() <= tol {
-                e[l - 1] = T::ZERO;
-                break;
-            }
+        while l > 0 && e[l - 1] != T::ZERO {
             l -= 1;
         }
 
-        // Compute local scale for the active block [l..=k].
-        let mut block_max = T::ZERO;
-        for i in l..=k {
-            block_max = block_max.max(d[i].abs());
-            if i < k {
-                block_max = block_max.max(e[i].abs());
+        // Demmel-Kahan forward & backward relative splitting criterion (Lemma 1):
+        // sets e[i] = 0 only when doing so perturbs every singular value by O(eps)
+        // *relatively*, preserving tiny singular values like 1e-20 alongside 1.0.
+        let mut split = false;
+        {
+            let mut mu = d[l].abs();
+            for i in l..k {
+                if e[i].abs() <= eps * mu {
+                    e[i] = T::ZERO;
+                    split = true;
+                    mu = d[i + 1].abs();
+                } else {
+                    mu = d[i + 1].abs() * (mu / (mu + e[i].abs()));
+                }
+            }
+            let mut lam = d[k].abs();
+            for i in (l..k).rev() {
+                if e[i].abs() <= eps * lam {
+                    e[i] = T::ZERO;
+                    split = true;
+                    lam = d[i].abs();
+                } else {
+                    lam = d[i].abs() * (lam / (lam + e[i].abs()));
+                }
             }
         }
-        let local_zero_tol = (eps * block_max).max(T::MIN_POSITIVE);
+        if split {
+            continue;
+        }
 
-        // Check for a negligible diagonal inside [l..=k].
+        if total_iters >= max_total_iters {
+            return Err(DecompError::DidNotConverge {
+                block_start: l,
+                block_end: k,
+                max_iters: max_total_iters,
+            });
+        }
+
+        // Check only for an exact/underflowed zero diagonal inside [l..=k]
+        // (never zero small finite diagonals relative to `block_max`).
         let mut zero_diag: Option<usize> = None;
         for (i, d_i) in d.iter_mut().enumerate().take(k + 1).skip(l) {
-            if d_i.abs() <= local_zero_tol {
+            if d_i.abs() <= T::MIN_POSITIVE {
                 *d_i = T::ZERO;
                 zero_diag = Some(i);
                 break;
@@ -2171,54 +2292,85 @@ fn svd_tall_direct<T: LinalgFloat>(
             continue;
         }
 
-        // Compute Wilkinson shift from trailing 2×2 of B^T B.
-        let dk = d[k];
-        let dkm1 = d[k - 1];
-        let ekm1 = e[k - 1];
-        let ekm2 = if k >= 2 && k - 1 > l {
-            e[k - 2]
-        } else {
-            T::ZERO
-        };
-        let t11 = dkm1 * dkm1 + ekm2 * ekm2;
-        let t22 = dk * dk + ekm1 * ekm1;
-        let t12 = dkm1 * ekm1;
-        let mu = if t12 == T::ZERO {
-            t22
-        } else {
-            let delta = (t11 - t22) / T::from_f64(2.0);
-            t22 - (t12 * t12) / (delta + delta.hypot(t12).copysign(delta))
-        };
-
-        // Implicit QR bulge chase across [l..=k].
-        let mut f = d[l] * d[l] - mu;
-        let mut g = d[l] * e[l];
-        for jj in l..k {
-            let (cr, sr, rr) = givens(f, g);
-            if jj > l {
-                e[jj - 1] = rr;
-            }
-            f = cr * d[jj] + sr * e[jj];
-            e[jj] = -sr * d[jj] + cr * e[jj];
-            g = sr * d[jj + 1];
-            d[jj + 1] = cr * d[jj + 1];
-            if let Some(vh_mat) = vh.as_deref_mut() {
-                apply_givens_rows(vh_mat, n, jj, jj + 1, cr, sr);
-            }
-
-            let (cl, sl, rl) = givens(f, g);
-            d[jj] = rl;
-            f = cl * e[jj] + sl * d[jj + 1];
-            d[jj + 1] = -sl * e[jj] + cl * d[jj + 1];
-            if jj + 1 < k {
-                g = sl * e[jj + 1];
-                e[jj + 1] = cl * e[jj + 1];
-            }
-            if let Some(ut_mat) = ut.as_deref_mut() {
-                apply_givens_rows(ut_mat, m, jj, jj + 1, cl, sl);
+        // Scale the active block [l..=k] for shift computation so blocks at
+        // 1e-200 never underflow shift squares.
+        let mut block_scale = T::ZERO;
+        for i in l..=k {
+            block_scale = block_scale.max(d[i].abs());
+            if i < k {
+                block_scale = block_scale.max(e[i].abs());
             }
         }
-        e[k - 1] = f;
+        let dkm1_s = d[k - 1] / block_scale;
+        let ekm1_s = e[k - 1] / block_scale;
+        let dk_s = d[k] / block_scale;
+        let sll = las2_min(dkm1_s, ekm1_s, dk_s);
+        let dl_s = d[l] / block_scale;
+        let el_s = e[l] / block_scale;
+
+        // Use Demmel-Kahan zero-shift QR when the trailing singular value or
+        // leading diagonal is tiny relative to the block scale (or periodically
+        // to break stagnation), preserving full relative accuracy.
+        let use_zero_shift = sll == T::ZERO
+            || sll <= T::from_f64(1e-3)
+            || dl_s.abs() < T::from_f64(1e-3)
+            || total_iters % 15 == 14;
+
+        if use_zero_shift {
+            let mut old_cs = T::ONE;
+            let mut old_sn = T::ZERO;
+            let mut cs = T::ONE;
+            for jj in l..k {
+                let (c1, s1, r1) = givens(d[jj] * cs, e[jj]);
+                cs = c1;
+                if jj > l {
+                    e[jj - 1] = old_sn * r1;
+                }
+                if let Some(vh_mat) = vh.as_deref_mut() {
+                    apply_givens_rows(vh_mat, n, jj, jj + 1, c1, s1);
+                }
+                let (c2, s2, r2) = givens(old_cs * r1, d[jj + 1] * s1);
+                old_cs = c2;
+                old_sn = s2;
+                d[jj] = r2;
+                if let Some(ut_mat) = ut.as_deref_mut() {
+                    apply_givens_rows(ut_mat, m, jj, jj + 1, c2, s2);
+                }
+            }
+            let h = d[k] * cs;
+            e[k - 1] = h * old_sn;
+            d[k] = h * old_cs;
+        } else {
+            // Shifted Golub-Kahan bulge chase using O(1)-scaled initial rotation.
+            let mut f = dl_s * dl_s - sll * sll;
+            let mut g = dl_s * el_s;
+            for jj in l..k {
+                let (cr, sr, rr) = givens(f, g);
+                if jj > l {
+                    e[jj - 1] = rr;
+                }
+                f = cr * d[jj] + sr * e[jj];
+                e[jj] = -sr * d[jj] + cr * e[jj];
+                g = sr * d[jj + 1];
+                d[jj + 1] = cr * d[jj + 1];
+                if let Some(vh_mat) = vh.as_deref_mut() {
+                    apply_givens_rows(vh_mat, n, jj, jj + 1, cr, sr);
+                }
+
+                let (cl, sl, rl) = givens(f, g);
+                d[jj] = rl;
+                f = cl * e[jj] + sl * d[jj + 1];
+                d[jj + 1] = -sl * e[jj] + cl * d[jj + 1];
+                if jj + 1 < k {
+                    g = sl * e[jj + 1];
+                    e[jj + 1] = cl * e[jj + 1];
+                }
+                if let Some(ut_mat) = ut.as_deref_mut() {
+                    apply_givens_rows(ut_mat, m, jj, jj + 1, cl, sl);
+                }
+            }
+            e[k - 1] = f;
+        }
         total_iters += 1;
     }
 
@@ -2268,4 +2420,5 @@ fn svd_tall_direct<T: LinalgFloat>(
                 .copy_from_slice(&vh_mat[src_idx * n..(src_idx + 1) * n]);
         }
     }
+    Ok(())
 }

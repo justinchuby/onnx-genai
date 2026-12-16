@@ -1,6 +1,6 @@
 use onnx_runtime_ep_api::{ExecutionProvider, TensorMut};
 use onnx_runtime_ir::{
-    Attribute, DataType, Node, NodeId, ValueId, linalg_ops::DOMAIN, static_shape,
+    Attribute, DataType, Node, NodeId, ValueId, linalg_ops::TORCH_ATEN_DOMAIN, static_shape,
 };
 
 use crate::{CpuExecutionProvider, kernels::testutil::Owned};
@@ -13,7 +13,7 @@ fn make_node(
 ) -> Node {
     let inputs = (0..num_inputs).map(|i| Some(ValueId(i as u32))).collect();
     let mut node = Node::new_with_output_slots(NodeId(0), op, inputs, outputs);
-    node.set_domain(DOMAIN);
+    node.set_domain(TORCH_ATEN_DOMAIN);
     for (k, v) in attrs {
         node.attributes.insert(k.into(), v);
     }
@@ -202,7 +202,7 @@ fn with_parallel_pool<F: FnOnce() + Send>(f: F) {
 #[test]
 fn inverse_all_dtypes_batched_large_and_edge_cases() {
     let ep = CpuExecutionProvider::new().unwrap();
-    let node = make_node("Inverse", 1, out_slots(1), vec![]);
+    let node = make_node("linalg_inv", 1, out_slots(1), vec![]);
 
     // All 4 float dtypes with batched parallel execution.
     with_parallel_pool(|| {
@@ -286,7 +286,7 @@ fn cholesky_lower_upper_info_dtypes_and_large() {
     with_parallel_pool(|| {
         for upper in [0i64, 1] {
             let node = make_node(
-                "Cholesky",
+                "linalg_cholesky_ex",
                 1,
                 out_slots(2),
                 vec![("upper", Attribute::Int(upper))],
@@ -342,7 +342,7 @@ fn cholesky_lower_upper_info_dtypes_and_large() {
     // Large blocked 128x128 in both upper=0 and upper=1.
     for upper in [0i64, 1] {
         let node = make_node(
-            "Cholesky",
+            "linalg_cholesky_ex",
             1,
             out_slots(1),
             vec![("upper", Attribute::Int(upper))],
@@ -371,7 +371,7 @@ fn cholesky_lower_upper_info_dtypes_and_large() {
             1.0, 2.0, 2.0, 1.0, // non-SPD: minor 2 fails (1 - 4 = -3)
         ],
     );
-    let node_ex = make_node("Cholesky", 1, out_slots(2), vec![]);
+    let node_ex = make_node("linalg_cholesky_ex", 1, out_slots(2), vec![]);
     let mut outs = [
         poisoned_output(DataType::Float64, &[2, 2, 2]),
         poisoned_output(DataType::Int32, &[2]),
@@ -379,7 +379,7 @@ fn cholesky_lower_upper_info_dtypes_and_large() {
     run_op(&ep, &node_ex, &[&non_spd], &mut outs).unwrap();
     assert_eq!(to_i32_vec(&outs[1]), [0, 2]);
 
-    let node_strict = make_node("Cholesky", 1, out_slots(1), vec![]);
+    let node_strict = make_node("linalg_cholesky_ex", 1, out_slots(1), vec![]);
     let mut l_only = poisoned_output(DataType::Float64, &[2, 2, 2]);
     let err = run_op(
         &ep,
@@ -416,7 +416,7 @@ fn triangular_solve_all_8_modes_broadcast_and_large() {
             for left in [0i64, 1] {
                 for unitriangular in [0i64, 1] {
                     let node = make_node(
-                        "TriangularSolve",
+                        "linalg_solve_triangular",
                         2,
                         out_slots(1),
                         vec![
@@ -489,7 +489,7 @@ fn triangular_solve_all_8_modes_broadcast_and_large() {
         let b_raw = gen_vals(404, n * k);
         let a = owned_float(dtype, &[n, n], &a_raw);
         let b = owned_float(dtype, &[n, k], &b_raw);
-        let node = make_node("TriangularSolve", 2, out_slots(1), vec![]);
+        let node = make_node("linalg_solve_triangular", 2, out_slots(1), vec![]);
         let mut x = poisoned_output(dtype, &[n, k]);
         run_op(&ep, &node, &[&a, &b], std::slice::from_mut(&mut x)).unwrap();
         let recon = matmul_f64(&to_f64_vec(&a), &to_f64_vec(&x), n, n, k);
@@ -506,7 +506,7 @@ fn lu_factor_and_lu_solve_rectangular_modes_and_large() {
     for (m, n, pivot) in [(8, 5, 1i64), (5, 8, 1), (10, 10, 1), (8, 8, 0)] {
         let k = m.min(n);
         let node = make_node(
-            "LuFactor",
+            "linalg_lu_factor_ex",
             1,
             out_slots(3),
             vec![("pivot", Attribute::Int(pivot))],
@@ -561,7 +561,7 @@ fn lu_factor_and_lu_solve_rectangular_modes_and_large() {
 
     // Singular matrix reports 1-based first zero diagonal in info.
     let sing = Owned::f64(&[3, 3], &[1., 2., 3., 2., 4., 6., 0., 1., 1.]);
-    let lu_node = make_node("LuFactor", 1, out_slots(3), vec![]);
+    let lu_node = make_node("linalg_lu_factor_ex", 1, out_slots(3), vec![]);
     let mut outs = [
         poisoned_output(DataType::Float64, &[3, 3]),
         poisoned_output(DataType::Int32, &[3]),
@@ -590,7 +590,7 @@ fn lu_factor_and_lu_solve_rectangular_modes_and_large() {
         for left in [0i64, 1] {
             for adjoint in [0i64, 1] {
                 let solve_node = make_node(
-                    "LuSolve",
+                    "linalg_lu_solve",
                     3,
                     out_slots(1),
                     vec![
@@ -657,7 +657,7 @@ fn lu_factor_and_lu_solve_rectangular_modes_and_large() {
         poisoned_output(DataType::Int32, &[]),
     ];
     run_op(&ep, &lu_node, &[&a], &mut lu_outs).unwrap();
-    let solve_node = make_node("LuSolve", 3, out_slots(1), vec![]);
+    let solve_node = make_node("linalg_lu_solve", 3, out_slots(1), vec![]);
     let mut x = poisoned_output(DataType::Float32, &[n, k]);
     run_op(
         &ep,
@@ -694,7 +694,7 @@ fn qr_modes_rectangular_dtypes_and_large() {
             let k = m.min(n);
             for mode in ["reduced", "complete", "r"] {
                 let node = make_node(
-                    "Qr",
+                    "linalg_qr",
                     1,
                     out_slots(2),
                     vec![("mode", Attribute::String(mode.into()))],
@@ -749,7 +749,7 @@ fn qr_modes_rectangular_dtypes_and_large() {
     });
 
     // Large blocked 128x96 QR in f32 and f16/bf16 smoke.
-    let node = make_node("Qr", 1, out_slots(2), vec![]);
+    let node = make_node("linalg_qr", 1, out_slots(2), vec![]);
     let (m, n) = (128, 96);
     let a_vals = gen_vals(950, m * n);
     let a = owned_float(DataType::Float32, &[m, n], &a_vals);
@@ -787,7 +787,7 @@ fn svd_rectangular_modes_edge_cases_and_large() {
             let k = m.min(n);
             for full in [0i64, 1] {
                 let node = make_node(
-                    "Svd",
+                    "linalg_svd",
                     1,
                     out_slots(3),
                     vec![("full_matrices", Attribute::Int(full))],
@@ -855,7 +855,7 @@ fn svd_rectangular_modes_edge_cases_and_large() {
     // compute_uv = 0 (1-output and 3-output forms) matches singular values from compute_uv = 1.
     let a_vals = gen_vals(1111, 7 * 5);
     let a = Owned::f64(&[7, 5], &a_vals);
-    let node_uv = make_node("Svd", 1, out_slots(3), vec![]);
+    let node_uv = make_node("linalg_svd", 1, out_slots(3), vec![]);
     let mut outs_uv = [
         poisoned_output(DataType::Float64, &[7, 7]),
         poisoned_output(DataType::Float64, &[5]),
@@ -865,7 +865,7 @@ fn svd_rectangular_modes_edge_cases_and_large() {
     let s_ref = outs_uv[1].to_f64();
 
     let node_vals1 = make_node(
-        "Svd",
+        "linalg_svd",
         1,
         out_slots(1),
         vec![("compute_uv", Attribute::Int(0))],
@@ -895,7 +895,7 @@ fn svd_rectangular_modes_edge_cases_and_large() {
         poisoned_output(DataType::Float64, &[4, 4]),
     ];
     let node_thin = make_node(
-        "Svd",
+        "linalg_svd",
         1,
         out_slots(3),
         vec![("full_matrices", Attribute::Int(0))],
@@ -939,7 +939,7 @@ fn eigh_uplo_dtypes_repeated_and_large() {
     with_parallel_pool(|| {
         for uplo in ["L", "U"] {
             let node = make_node(
-                "Eigh",
+                "linalg_eigh",
                 1,
                 out_slots(2),
                 vec![("uplo", Attribute::String(uplo.into()))],
@@ -1027,7 +1027,7 @@ fn eigh_uplo_dtypes_repeated_and_large() {
     let n = 128;
     let sym = gen_spd(1400, n);
     let a = Owned::f64(&[n, n], &sym);
-    let node2 = make_node("Eigh", 1, out_slots(2), vec![]);
+    let node2 = make_node("linalg_eigh", 1, out_slots(2), vec![]);
     let mut outs2 = [
         poisoned_output(DataType::Float64, &[n]),
         poisoned_output(DataType::Float64, &[n, n]),
@@ -1047,7 +1047,7 @@ fn eigh_uplo_dtypes_repeated_and_large() {
         "Eigh 128x128 f64 recon err"
     );
 
-    let node1 = make_node("Eigh", 1, out_slots(1), vec![]);
+    let node1 = make_node("linalg_eigh", 1, out_slots(1), vec![]);
     let mut w_only = poisoned_output(DataType::Float64, &[n]);
     run_op(&ep, &node1, &[&a], std::slice::from_mut(&mut w_only)).unwrap();
     assert!(max_abs_diff(&w_only.to_f64(), &w) < 1e-11);
@@ -1096,7 +1096,7 @@ fn svd_half_dtypes_compute_uv0_3out_empty_and_supports_op_rejections() {
 
     // f16 and bf16 SVD reconstruction.
     let node_thin = make_node(
-        "Svd",
+        "linalg_svd",
         1,
         out_slots(3),
         vec![("full_matrices", Attribute::Int(0))],
@@ -1125,7 +1125,7 @@ fn svd_half_dtypes_compute_uv0_3out_empty_and_supports_op_rejections() {
 
     // compute_uv=0 with 3 outputs (empty U, Vh).
     let node_uv0_3 = make_node(
-        "Svd",
+        "linalg_svd",
         1,
         out_slots(3),
         vec![("compute_uv", Attribute::Int(0))],
@@ -1147,7 +1147,7 @@ fn svd_half_dtypes_compute_uv0_3out_empty_and_supports_op_rejections() {
     assert!(outs3[1].to_f32().iter().all(|v| v.is_finite() && *v >= 0.0));
 
     // Empty matrices for Svd: [2, 0, 3], [2, 3, 0], [0, 3, 3].
-    let node_full = make_node("Svd", 1, out_slots(3), vec![]);
+    let node_full = make_node("linalg_svd", 1, out_slots(3), vec![]);
     for (a_s, u_s, s_s, vh_s) in [
         (&[2, 0, 3][..], &[2, 0, 0][..], &[2, 0][..], &[2, 3, 3][..]),
         (&[2, 3, 0][..], &[2, 3, 3][..], &[2, 0][..], &[2, 0, 0][..]),
@@ -1173,7 +1173,7 @@ fn svd_half_dtypes_compute_uv0_3out_empty_and_supports_op_rejections() {
     }
 
     // supports_op negative/rejection checks.
-    let chol = make_node("Cholesky", 1, out_slots(1), vec![]);
+    let chol = make_node("linalg_cholesky_ex", 1, out_slots(1), vec![]);
     assert!(
         !ep.supports_op(&chol, 1, &[static_shape([3, 4])], &[DataType::Float32], &[])
             .is_supported()
@@ -1183,7 +1183,7 @@ fn svd_half_dtypes_compute_uv0_3out_empty_and_supports_op_rejections() {
             .is_supported()
     );
 
-    let lusolve = make_node("LuSolve", 3, out_slots(1), vec![]);
+    let lusolve = make_node("linalg_lu_solve", 3, out_slots(1), vec![]);
     assert!(
         !ep.supports_op(
             &lusolve,
@@ -1220,7 +1220,7 @@ fn extreme_scale_subnormal_local_deflation_and_one_sided_svd_regressions() {
 
     // 1. Subnormal pivot Inverse: A = [[s, s], [s, -s]] with s = 4e-309 has finite inverse ~±1.25e308.
     let s = 4e-309_f64;
-    let inv_node = make_node("Inverse", 1, out_slots(1), vec![]);
+    let inv_node = make_node("linalg_inv", 1, out_slots(1), vec![]);
     let a_sub = Owned::f64(&[2, 2], &[s, s, s, -s]);
     let mut inv_sub = poisoned_output(DataType::Float64, &[2, 2]);
     run_op(
@@ -1241,7 +1241,7 @@ fn extreme_scale_subnormal_local_deflation_and_one_sided_svd_regressions() {
     }
 
     // 2. Near-MAX QR reflector: [1.3e308, 2e307]^T must produce finite Q and R without overflow.
-    let qr_node = make_node("Qr", 1, out_slots(2), vec![]);
+    let qr_node = make_node("linalg_qr", 1, out_slots(2), vec![]);
     let a_max = Owned::f64(&[2, 1], &[1.3e308, 2.0e307]);
     let mut qr_outs = [
         poisoned_output(DataType::Float64, &[2, 1]),
@@ -1255,8 +1255,8 @@ fn extreme_scale_subnormal_local_deflation_and_one_sided_svd_regressions() {
     assert!((recon[0] - 1.3e308).abs() / 1.3e308 < 1e-12);
     assert!((recon[1] - 2.0e307).abs() / 2.0e307 < 1e-12);
 
-    // 3. Subnormal Eigh and single-column SVD must not overflow 1/scale.
-    let eigh_node = make_node("Eigh", 1, out_slots(2), vec![]);
+    // 3. Subnormal Eigh and single-column SVD must not overflow 1/scale and U must be unit length.
+    let eigh_node = make_node("linalg_eigh", 1, out_slots(2), vec![]);
     let a_sub_eigh = Owned::f64(&[2, 2], &[s, 0.0, 0.0, s]);
     let mut eigh_outs = [
         poisoned_output(DataType::Float64, &[2]),
@@ -1272,7 +1272,7 @@ fn extreme_scale_subnormal_local_deflation_and_one_sided_svd_regressions() {
     );
 
     let svd_thin = make_node(
-        "Svd",
+        "linalg_svd",
         1,
         out_slots(3),
         vec![("full_matrices", Attribute::Int(0))],
@@ -1285,10 +1285,16 @@ fn extreme_scale_subnormal_local_deflation_and_one_sided_svd_regressions() {
     ];
     run_op(&ep, &svd_thin, &[&a_sub_col], &mut svd_col_outs).unwrap();
     let s_col = svd_col_outs[1].to_f64()[0];
+    let u_col = svd_col_outs[0].to_f64();
     let want_s = s * std::f64::consts::SQRT_2;
     assert!(
         s_col.is_finite() && (s_col - want_s).abs() / want_s < 1e-12,
         "s_col={s_col}"
+    );
+    let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+    assert!(
+        (u_col[0] - inv_sqrt2).abs() < 1e-14 && (u_col[1] - inv_sqrt2).abs() < 1e-14,
+        "subnormal 1-col SVD U must be unit vector, got {u_col:?}"
     );
 
     // 4. SVD local relative deflation: [[1, 0, 0], [0, d, d], [0, 0, d]] with d = 1e-18.
@@ -1318,7 +1324,7 @@ fn extreme_scale_subnormal_local_deflation_and_one_sided_svd_regressions() {
 
     // 5. One-sided wide SVD: [2, 2048] with full_matrices=1 and Vh absent must not allocate Vh.
     let svd_u_only = make_node(
-        "Svd",
+        "linalg_svd",
         1,
         vec![Some(ValueId(100)), Some(ValueId(101)), None],
         vec![("full_matrices", Attribute::Int(1))],
@@ -1342,4 +1348,153 @@ fn extreme_scale_subnormal_local_deflation_and_one_sided_svd_regressions() {
         ) < 1e-12
     );
     assert!(s_out.to_f64().iter().all(|v| v.is_finite() && *v > 0.0));
+}
+
+#[test]
+fn numerical_accuracy_and_checked_contract_regressions() {
+    let ep = CpuExecutionProvider::new().unwrap();
+
+    // 1. Exact LU division: duplicate-row [[49, 1], [49, 1]] is strictly singular
+    //    (49 * (1/49) would round to 0.9999999999999999 and fabricate pivot 1.11e-16).
+    let dup49 = Owned::f64(&[2, 2], &[49.0, 1.0, 49.0, 1.0]);
+    let inv_node = make_node("linalg_inv", 1, out_slots(1), vec![]);
+    let mut inv_out = poisoned_output(DataType::Float64, &[2, 2]);
+    let err = run_op(
+        &ep,
+        &inv_node,
+        &[&dup49],
+        std::slice::from_mut(&mut inv_out),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("singular at pivot 1"), "{err}");
+
+    let lu_ex = make_node("linalg_lu_factor_ex", 1, out_slots(3), vec![]);
+    let mut lu3 = [
+        poisoned_output(DataType::Float64, &[2, 2]),
+        poisoned_output(DataType::Int32, &[2]),
+        poisoned_output(DataType::Int32, &[]),
+    ];
+    run_op(&ep, &lu_ex, &[&dup49], &mut lu3).unwrap();
+    assert_eq!(to_i32_vec(&lu3[2]), [2]);
+
+    // 2. Checked 2-output linalg_lu_factor_ex errors on nonzero info (including pivot=0).
+    let lu_checked = make_node(
+        "linalg_lu_factor_ex",
+        1,
+        out_slots(2),
+        vec![("pivot", Attribute::Int(0))],
+    );
+    let zero_top = Owned::f64(&[2, 2], &[0.0, 1.0, 2.0, 3.0]);
+    let mut lu2 = [
+        poisoned_output(DataType::Float64, &[2, 2]),
+        poisoned_output(DataType::Int32, &[2]),
+    ];
+    let err = run_op(&ep, &lu_checked, &[&zero_top], &mut lu2).unwrap_err();
+    assert!(err.to_string().contains("U[1, 1] == 0"), "{err}");
+
+    let lu_checked_piv = make_node("linalg_lu_factor_ex", 1, out_slots(2), vec![]);
+    let mut lu2b = [
+        poisoned_output(DataType::Float64, &[2, 2]),
+        poisoned_output(DataType::Int32, &[2]),
+    ];
+    let err = run_op(&ep, &lu_checked_piv, &[&dup49], &mut lu2b).unwrap_err();
+    assert!(err.to_string().contains("U[2, 2] == 0"), "{err}");
+
+    // 3. SVD relative accuracy on tiny nonzero diagonal [[1, 1], [0, 1e-20]]:
+    //    true singular values are sqrt(2) and 1e-20 / sqrt(2) ≈ 7.071067811865475e-21.
+    let svd_thin = make_node(
+        "linalg_svd",
+        1,
+        out_slots(3),
+        vec![("full_matrices", Attribute::Int(0))],
+    );
+    let a_tiny = Owned::f64(&[2, 2], &[1.0, 1.0, 0.0, 1e-20]);
+    let mut svd_tiny_outs = [
+        poisoned_output(DataType::Float64, &[2, 2]),
+        poisoned_output(DataType::Float64, &[2]),
+        poisoned_output(DataType::Float64, &[2, 2]),
+    ];
+    run_op(&ep, &svd_thin, &[&a_tiny], &mut svd_tiny_outs).unwrap();
+    let s_tiny = svd_tiny_outs[1].to_f64();
+    let want_s0 = std::f64::consts::SQRT_2;
+    let want_s1 = 1e-20 * std::f64::consts::FRAC_1_SQRT_2;
+    assert!((s_tiny[0] - want_s0).abs() / want_s0 < 1e-14, "{s_tiny:?}");
+    assert!((s_tiny[1] - want_s1).abs() / want_s1 < 1e-12, "{s_tiny:?}");
+
+    // 4. SVD active-block scaling on diag(1, [[1e-200, 1e-200], [0, 1e-200]]) (no shift underflow).
+    let d200 = 1e-200_f64;
+    let a_200 = Owned::f64(&[3, 3], &[1.0, 0.0, 0.0, 0.0, d200, d200, 0.0, 0.0, d200]);
+    let mut svd_200_outs = [
+        poisoned_output(DataType::Float64, &[3, 3]),
+        poisoned_output(DataType::Float64, &[3]),
+        poisoned_output(DataType::Float64, &[3, 3]),
+    ];
+    run_op(&ep, &svd_thin, &[&a_200], &mut svd_200_outs).unwrap();
+    let s_200 = svd_200_outs[1].to_f64();
+    let phi = 0.5 * (1.0 + 5.0_f64.sqrt());
+    assert!((s_200[0] - 1.0).abs() < 1e-14, "{s_200:?}");
+    assert!(
+        (s_200[1] - phi * d200).abs() / (phi * d200) < 1e-12,
+        "{s_200:?}"
+    );
+    assert!(
+        (s_200[2] - (phi - 1.0) * d200).abs() / ((phi - 1.0) * d200) < 1e-12,
+        "{s_200:?}"
+    );
+
+    // 5. SVD rejects NaN inputs rather than taking the zero-matrix shortcut.
+    let a_nan = Owned::f64(&[2, 2], &[f64::NAN, 0.0, 0.0, 0.0]);
+    let mut svd_nan_outs = [
+        poisoned_output(DataType::Float64, &[2, 2]),
+        poisoned_output(DataType::Float64, &[2]),
+        poisoned_output(DataType::Float64, &[2, 2]),
+    ];
+    let err = run_op(&ep, &svd_thin, &[&a_nan], &mut svd_nan_outs).unwrap_err();
+    assert!(err.to_string().contains("non-finite"), "{err}");
+
+    // 6. Eigh independent block scaling/deflation: diag(1, [[0, 1e-40], [1e-40, 0]]).
+    let d40 = 1e-40_f64;
+    let a_eigh_blk = Owned::f64(&[3, 3], &[1.0, 0.0, 0.0, 0.0, 0.0, d40, 0.0, d40, 0.0]);
+    let eigh_node = make_node("linalg_eigh", 1, out_slots(2), vec![]);
+    let mut eigh_blk_outs = [
+        poisoned_output(DataType::Float64, &[3]),
+        poisoned_output(DataType::Float64, &[3, 3]),
+    ];
+    run_op(&ep, &eigh_node, &[&a_eigh_blk], &mut eigh_blk_outs).unwrap();
+    let w_blk = eigh_blk_outs[0].to_f64();
+    assert!((w_blk[0] + d40).abs() / d40 < 1e-12, "{w_blk:?}");
+    assert!((w_blk[1] - d40).abs() / d40 < 1e-12, "{w_blk:?}");
+    assert!((w_blk[2] - 1.0).abs() < 1e-14, "{w_blk:?}");
+
+    // 7. Empty values-only SVD on [2, 4_294_967_296, 0] must not overflow m * m.
+    let svd_vals = make_node(
+        "linalg_svd",
+        1,
+        out_slots(1),
+        vec![("compute_uv", Attribute::Int(0))],
+    );
+    let huge_empty = Owned::f32(&[2, 4_294_967_296, 0], &[]);
+    let mut s_empty = Owned::zeros(DataType::Float32, &[2, 0]);
+    run_op(
+        &ep,
+        &svd_vals,
+        &[&huge_empty],
+        std::slice::from_mut(&mut s_empty),
+    )
+    .unwrap();
+    assert!(s_empty.bytes.is_empty());
+
+    // 8. Empty Qr mode="r" on [2, 4_294_967_296, 0] must not overflow m * m.
+    let qr_r = make_node(
+        "linalg_qr",
+        1,
+        out_slots(2),
+        vec![("mode", Attribute::String("r".into()))],
+    );
+    let mut qr_empty_outs = [
+        Owned::zeros(DataType::Float32, &[2, 0, 0]),
+        Owned::zeros(DataType::Float32, &[2, 0, 0]),
+    ];
+    run_op(&ep, &qr_r, &[&huge_empty], &mut qr_empty_outs).unwrap();
+    assert!(qr_empty_outs[0].bytes.is_empty() && qr_empty_outs[1].bytes.is_empty());
 }

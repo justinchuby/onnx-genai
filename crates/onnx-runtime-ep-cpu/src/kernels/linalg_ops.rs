@@ -1,12 +1,13 @@
-//! Fast CPU execution-provider kernels for portable `com.microsoft` opset-1
-//! linear-algebra decomposition and solve operators:
-//! - `Cholesky`
-//! - `TriangularSolve`
-//! - `LuFactor`
-//! - `LuSolve`
-//! - `Qr`
-//! - `Svd`
-//! - `Eigh`
+//! Fast CPU execution-provider kernels for `pkg.torch.aten` opset-1
+//! linear-algebra inverse, decomposition, and triangular/LU solve operators:
+//! - `linalg_inv`
+//! - `linalg_cholesky_ex`
+//! - `linalg_solve_triangular`
+//! - `linalg_lu_factor_ex`
+//! - `linalg_lu_solve`
+//! - `linalg_qr`
+//! - `linalg_svd`
+//! - `linalg_eigh`
 
 pub(crate) mod blas;
 pub(crate) mod decompositions;
@@ -16,13 +17,14 @@ mod tests;
 use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{
     DataType, Node, Shape, broadcast_shapes,
-    linalg_ops::{LinalgOp, OPSET, QrMode, Triangle, is_supported_float},
+    linalg_ops::{LinalgOp, OPSET, QrMode, TORCH_ATEN_DOMAIN, Triangle, is_supported_float},
 };
 use rayon::prelude::*;
 
 use self::blas::{GemmScratch, LinalgFloat, trsm_blocked};
 use self::decompositions::{
-    cholesky_blocked, eigh_single, lu_factor_blocked, lu_solve_single, qr_blocked, svd_single,
+    DecompError, cholesky_blocked, eigh_single, invert_matrix_blocked, lu_factor_blocked,
+    lu_solve_single, qr_blocked, svd_single,
 };
 use crate::dtype::{to_dense, to_dense_f32_widen, write_dense, write_dense_f32_narrow};
 
@@ -155,6 +157,73 @@ fn write_empty_float(op: &str, out: &mut TensorMut) -> Result<()> {
     }
 }
 
+fn write_batched_identity_float(
+    op: &str,
+    out: &mut TensorMut,
+    batch_count: usize,
+    order: usize,
+) -> Result<()> {
+    let mat_len = order.checked_mul(order).ok_or_else(|| {
+        failure(
+            op,
+            format_args!("identity matrix size {order}×{order} overflows usize"),
+        )
+    })?;
+    let total = batch_count.checked_mul(mat_len).ok_or_else(|| {
+        failure(
+            op,
+            format_args!("batched identity size {batch_count}×{order}×{order} overflows usize"),
+        )
+    })?;
+    match out.dtype {
+        DataType::Float64 => {
+            let mut buf = try_zeros::<f64>(op, total)?;
+            for b in 0..batch_count {
+                let base = b * mat_len;
+                for i in 0..order {
+                    buf[base + i * order + i] = 1.0;
+                }
+            }
+            write_dense(out, &buf)
+        }
+        DataType::Float32 | DataType::Float16 | DataType::BFloat16 => {
+            let mut buf = try_zeros::<f32>(op, total)?;
+            for b in 0..batch_count {
+                let base = b * mat_len;
+                for i in 0..order {
+                    buf[base + i * order + i] = 1.0;
+                }
+            }
+            write_f32(op, out, &buf)
+        }
+        other => Err(failure(
+            op,
+            format_args!("expected floating-point output tensor, got {other:?}"),
+        )),
+    }
+}
+
+fn format_decomp_error(op: &str, batch: usize, err: DecompError) -> EpError {
+    match err {
+        DecompError::NonFinite { row, col } => failure(
+            op,
+            format_args!(
+                "matrix {batch} has non-finite input at row {row}, column {col}; provide finite entries"
+            ),
+        ),
+        DecompError::DidNotConverge {
+            block_start,
+            block_end,
+            max_iters,
+        } => failure(
+            op,
+            format_args!(
+                "matrix {batch} failed to converge on block [{block_start}..={block_end}] within {max_iters} iterations; check input conditioning or scale"
+            ),
+        ),
+    }
+}
+
 impl KernelFactory for Factory {
     fn create(&self, node: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         let op = LinalgOp::from_node(node).map_err(|reason| failure(&node.op_type, reason))?;
@@ -170,7 +239,7 @@ impl KernelFactory for Factory {
     ) -> Option<String> {
         if opset != OPSET {
             return Some(format!(
-                "CPU {} supports com.microsoft opset {OPSET}, got opset {opset}",
+                "CPU {} supports {TORCH_ATEN_DOMAIN} opset {OPSET}, got opset {opset}",
                 node.op_type
             ));
         }
@@ -183,7 +252,7 @@ impl KernelFactory for Factory {
         let matches_extent = |a: &onnx_runtime_ir::Dim, b: &onnx_runtime_ir::Dim| !matches!((a.as_static(), b.as_static()), (Some(x), Some(y)) if x != y);
 
         match op {
-            LinalgOp::Cholesky { .. } | LinalgOp::Eigh { .. } => {
+            LinalgOp::Inv | LinalgOp::Cholesky { .. } | LinalgOp::Eigh { .. } => {
                 if let Some(&dt) = dtypes.first()
                     && !float_ok(dt)
                 {
@@ -221,7 +290,7 @@ impl KernelFactory for Factory {
             LinalgOp::TriangularSolve { left, .. } => {
                 if dtypes.iter().any(|&dt| !float_ok(dt)) {
                     return Some(
-                        "CPU TriangularSolve requires FLOAT16, BFLOAT16, FLOAT32, or FLOAT64 inputs"
+                        "CPU linalg_solve_triangular requires FLOAT16, BFLOAT16, FLOAT32, or FLOAT64 inputs"
                             .into(),
                     );
                 }
@@ -231,22 +300,26 @@ impl KernelFactory for Factory {
                     && a != b
                 {
                     return Some(format!(
-                        "CPU TriangularSolve requires matching A and B dtypes, got {a:?} and {b:?}"
+                        "CPU linalg_solve_triangular requires matching A and B dtypes, got {a:?} and {b:?}"
                     ));
                 }
                 if let [a, b] = shapes {
                     if !a.is_empty() && !matches!(a.as_slice(), [.., m, n] if matches_extent(m, n))
                     {
-                        return Some("CPU TriangularSolve requires square A[..., N, N]".into());
+                        return Some(
+                            "CPU linalg_solve_triangular requires square A[..., N, N]".into(),
+                        );
                     }
                     if !b.is_empty() && b.len() < 2 {
-                        return Some("CPU TriangularSolve requires B with rank >= 2".into());
+                        return Some(
+                            "CPU linalg_solve_triangular requires B with rank >= 2".into(),
+                        );
                     }
                     if let ([.., am, an], [.., bm, bn]) = (a.as_slice(), b.as_slice()) {
                         let b_dim = if left { bm } else { bn };
                         if !matches_extent(am, b_dim) || !matches_extent(an, b_dim) {
                             return Some(
-                                "CPU TriangularSolve matrix order N must match corresponding B dimension"
+                                "CPU linalg_solve_triangular matrix order N must match corresponding B dimension"
                                     .into(),
                             );
                         }
@@ -257,19 +330,21 @@ impl KernelFactory for Factory {
                 if let [lu_dt, piv_dt, b_dt] = dtypes {
                     if !float_ok(*lu_dt) || !float_ok(*b_dt) {
                         return Some(
-                            "CPU LuSolve requires FLOAT16, BFLOAT16, FLOAT32, or FLOAT64 for LU and B"
+                            "CPU linalg_lu_solve requires FLOAT16, BFLOAT16, FLOAT32, or FLOAT64 for LU and B"
                                 .into(),
                         );
                     }
                     if *piv_dt != DataType::Undefined && *piv_dt != DataType::Int32 {
-                        return Some(format!("CPU LuSolve requires INT32 pivots, got {piv_dt:?}"));
+                        return Some(format!(
+                            "CPU linalg_lu_solve requires INT32 pivots, got {piv_dt:?}"
+                        ));
                     }
                     if *lu_dt != DataType::Undefined
                         && *b_dt != DataType::Undefined
                         && lu_dt != b_dt
                     {
                         return Some(format!(
-                            "CPU LuSolve requires matching LU and B dtypes, got {lu_dt:?} and {b_dt:?}"
+                            "CPU linalg_lu_solve requires matching LU and B dtypes, got {lu_dt:?} and {b_dt:?}"
                         ));
                     }
                 }
@@ -277,10 +352,10 @@ impl KernelFactory for Factory {
                     if !lu.is_empty()
                         && !matches!(lu.as_slice(), [.., m, n] if matches_extent(m, n))
                     {
-                        return Some("CPU LuSolve requires square LU[..., N, N]".into());
+                        return Some("CPU linalg_lu_solve requires square LU[..., N, N]".into());
                     }
                     if !b.is_empty() && b.len() < 2 {
-                        return Some("CPU LuSolve requires B with rank >= 2".into());
+                        return Some("CPU linalg_lu_solve requires B with rank >= 2".into());
                     }
                     if let ([.., lm, ln], [.., pn], [.., bm, bn]) =
                         (lu.as_slice(), piv.as_slice(), b.as_slice())
@@ -292,7 +367,7 @@ impl KernelFactory for Factory {
                             || !matches_extent(ln, b_dim)
                         {
                             return Some(
-                                "CPU LuSolve requires LU, pivots, and B to agree on matrix order N"
+                                "CPU linalg_lu_solve requires LU, pivots, and B to agree on matrix order N"
                                     .into(),
                             );
                         }
@@ -311,6 +386,7 @@ impl Kernel for LinalgKernel {
         let op_name = self.0.name();
         check_host_accessible(op_name, inputs, outputs)?;
         match self.0 {
+            LinalgOp::Inv => exec_inv(inputs, outputs),
             LinalgOp::Cholesky { upper } => exec_cholesky(inputs, outputs, upper),
             LinalgOp::TriangularSolve {
                 upper,
@@ -333,10 +409,137 @@ impl Kernel for LinalgKernel {
     }
 }
 
-// ─── Cholesky ────────────────────────────────────────────────────────────────
+// ─── linalg_inv ──────────────────────────────────────────────────────────────
+
+enum InvertBatchError {
+    NonFinite {
+        batch: usize,
+        row: usize,
+        col: usize,
+    },
+    Singular {
+        batch: usize,
+        pivot: usize,
+    },
+}
+
+fn exec_inv(inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+    const OP: &str = "linalg_inv";
+    let [input] = inputs else {
+        return Err(failure(OP, "expected 1 input A[..., N, N]"));
+    };
+    let [output] = outputs else {
+        return Err(failure(OP, "expected 1 output X[..., N, N]"));
+    };
+    check_float_dtype(OP, input.dtype)?;
+    if output.dtype != input.dtype {
+        return Err(failure(
+            OP,
+            format_args!(
+                "output dtype {:?} must match input dtype {:?}",
+                output.dtype, input.dtype
+            ),
+        ));
+    }
+    let [.., m, n] = input.shape else {
+        return Err(failure(
+            OP,
+            format_args!("input A must have rank >= 2, got shape {:?}", input.shape),
+        ));
+    };
+    if m != n || output.shape != input.shape {
+        return Err(failure(
+            OP,
+            format_args!(
+                "input trailing dimensions must be square and output must match input shape; got input {:?}, output {:?}",
+                input.shape, output.shape
+            ),
+        ));
+    }
+    let count = input.validate()?;
+    output.validate()?;
+    if count == 0 {
+        return write_empty_float(OP, output);
+    }
+    let n = *n;
+    match input.dtype {
+        DataType::Float64 => {
+            let mut source = to_dense::<f64>(input)?;
+            let mut result = try_zeros::<f64>(OP, count)?;
+            invert_batches(OP, &mut source, &mut result, n)?;
+            write_dense(output, &result)
+        }
+        DataType::Float32 | DataType::Float16 | DataType::BFloat16 => {
+            let mut source = read_f32(OP, input)?;
+            let mut result = try_zeros::<f32>(OP, count)?;
+            invert_batches(OP, &mut source, &mut result, n)?;
+            write_f32(OP, output, &result)
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn invert_batches<T: LinalgFloat>(
+    op: &str,
+    source: &mut [T],
+    result: &mut [T],
+    n: usize,
+) -> Result<()> {
+    let matrix_len = n * n;
+    let batch_count = source.len() / matrix_len;
+
+    let run_one = |batch: usize,
+                   matrix: &mut [T],
+                   inverted: &mut [T],
+                   allow_parallel: bool,
+                   scratch: &mut GemmScratch<T>|
+     -> std::result::Result<(), InvertBatchError> {
+        if let Some(index) = matrix.iter().position(|x| !x.is_finite()) {
+            return Err(InvertBatchError::NonFinite {
+                batch,
+                row: index / n,
+                col: index % n,
+            });
+        }
+        invert_matrix_blocked(matrix, inverted, n, allow_parallel, scratch)
+            .map_err(|pivot| InvertBatchError::Singular { batch, pivot })
+    };
+
+    let outcome: std::result::Result<(), InvertBatchError> = if batch_count > 1 {
+        let batch_results: Vec<std::result::Result<(), InvertBatchError>> = source
+            .par_chunks_exact_mut(matrix_len)
+            .zip(result.par_chunks_exact_mut(matrix_len))
+            .enumerate()
+            .map_init(GemmScratch::default, |scratch, (batch, (m_in, m_out))| {
+                run_one(batch, m_in, m_out, false, scratch)
+            })
+            .collect();
+        batch_results.into_iter().collect()
+    } else {
+        let mut scratch = GemmScratch::default();
+        run_one(0, source, result, true, &mut scratch)
+    };
+
+    outcome.map_err(|err| match err {
+        InvertBatchError::NonFinite { batch, row, col } => failure(
+            op,
+            format_args!(
+                "matrix {batch} has non-finite input at row {row}, column {col}; provide finite entries"
+            ),
+        ),
+        InvertBatchError::Singular { batch, pivot } => failure(
+            op,
+            format_args!(
+                "matrix {batch} is singular at pivot {pivot}; provide an invertible matrix"
+            ),
+        ),
+    })
+}
+
+// ─── linalg_cholesky_ex ──────────────────────────────────────────────────────
 
 fn exec_cholesky(inputs: &[TensorView], outputs: &mut [TensorMut], upper: bool) -> Result<()> {
-    const OP: &str = "Cholesky";
+    const OP: &str = "linalg_cholesky_ex";
     let [a] = inputs else {
         return Err(failure(OP, "expected 1 input A[..., N, N]"));
     };
@@ -483,7 +686,7 @@ fn exec_triangular_solve(
     left: bool,
     unitriangular: bool,
 ) -> Result<()> {
-    const OP: &str = "TriangularSolve";
+    const OP: &str = "linalg_solve_triangular";
     let [a, b] = inputs else {
         return Err(failure(OP, "expected 2 inputs A and B"));
     };
@@ -673,7 +876,7 @@ fn run_trsm_batches<T: LinalgFloat>(
 // ─── LuFactor ────────────────────────────────────────────────────────────────
 
 fn exec_lu_factor(inputs: &[TensorView], outputs: &mut [TensorMut], pivot: bool) -> Result<()> {
-    const OP: &str = "LuFactor";
+    const OP: &str = "linalg_lu_factor_ex";
     let [a] = inputs else {
         return Err(failure(OP, "expected 1 input A[..., M, N]"));
     };
@@ -758,16 +961,39 @@ fn exec_lu_factor(inputs: &[TensorView], outputs: &mut [TensorMut], pivot: bool)
     }
 
     let mut pivots = try_zeros::<i32>(OP, batch_count * k)?;
+    let check_info = info_out.is_none();
     let infos = match a.dtype {
         DataType::Float64 => {
             let mut lu = to_dense::<f64>(a)?;
             let infos = run_lu_batches(&mut lu, &mut pivots, m, n, batch_count, pivot);
+            if check_info
+                && let Some((batch, &bad)) = infos.iter().enumerate().find(|&(_, &info)| info != 0)
+            {
+                return Err(failure(
+                    OP,
+                    format_args!(
+                        "matrix {batch} is singular at 1-based diagonal U[{bad}, {bad}] == 0; \
+                         provide a nonsingular matrix or bind the optional third `info` output"
+                    ),
+                ));
+            }
             write_dense(lu_out, &lu)?;
             infos
         }
         DataType::Float32 | DataType::Float16 | DataType::BFloat16 => {
             let mut lu = read_f32(OP, a)?;
             let infos = run_lu_batches(&mut lu, &mut pivots, m, n, batch_count, pivot);
+            if check_info
+                && let Some((batch, &bad)) = infos.iter().enumerate().find(|&(_, &info)| info != 0)
+            {
+                return Err(failure(
+                    OP,
+                    format_args!(
+                        "matrix {batch} is singular at 1-based diagonal U[{bad}, {bad}] == 0; \
+                         provide a nonsingular matrix or bind the optional third `info` output"
+                    ),
+                ));
+            }
             write_f32(OP, lu_out, &lu)?;
             infos
         }
@@ -821,7 +1047,7 @@ fn exec_lu_solve(
     left: bool,
     adjoint: bool,
 ) -> Result<()> {
-    const OP: &str = "LuSolve";
+    const OP: &str = "linalg_lu_solve";
     let [lu, pivots, b] = inputs else {
         return Err(failure(OP, "expected 3 inputs (LU, pivots, B)"));
     };
@@ -1050,7 +1276,7 @@ fn run_lu_solve_batches<T: LinalgFloat>(
 // ─── Qr ──────────────────────────────────────────────────────────────────────
 
 fn exec_qr(inputs: &[TensorView], outputs: &mut [TensorMut], mode: QrMode) -> Result<()> {
-    const OP: &str = "Qr";
+    const OP: &str = "linalg_qr";
     let [a] = inputs else {
         return Err(failure(OP, "expected 1 input A[..., M, N]"));
     };
@@ -1150,28 +1376,47 @@ fn exec_qr(inputs: &[TensorView], outputs: &mut [TensorMut], mode: QrMode) -> Re
         return Ok(());
     }
 
-    let want_q = mode != QrMode::R && q_out.is_some();
-    let want_r = r_out.is_some();
     if mode == QrMode::R
         && let Some(q) = q_out.take()
     {
         write_empty_float(OP, q)?;
     }
 
+    // Handle zero-area matrices (min(M, N) == 0) before allocating slice tables or
+    // multiplying dimensions of unbound factors.
+    if k == 0 {
+        if let Some(r) = r_out {
+            write_empty_float(OP, r)?;
+        }
+        if let Some(q) = q_out {
+            if mode == QrMode::Complete && m > 0 {
+                write_batched_identity_float(OP, q, batch_count, m)?;
+            } else {
+                write_empty_float(OP, q)?;
+            }
+        }
+        return Ok(());
+    }
+
+    let want_q = q_out.is_some();
+    let want_r = r_out.is_some();
+
     match a.dtype {
         DataType::Float64 => {
-            let mut a_work = if m * n == 0 {
-                Vec::new()
-            } else {
-                to_dense::<f64>(a)?
-            };
+            let mut a_work = to_dense::<f64>(a)?;
             let mut q_buf = if want_q {
-                Some(try_zeros::<f64>(OP, batch_count * m * q_cols)?)
+                Some(try_zeros::<f64>(
+                    OP,
+                    checked_product(OP, &[batch_count, m, q_cols])?,
+                )?)
             } else {
                 None
             };
             let mut r_buf = if want_r {
-                Some(try_zeros::<f64>(OP, batch_count * r_rows * n)?)
+                Some(try_zeros::<f64>(
+                    OP,
+                    checked_product(OP, &[batch_count, r_rows, n])?,
+                )?)
             } else {
                 None
             };
@@ -1193,18 +1438,20 @@ fn exec_qr(inputs: &[TensorView], outputs: &mut [TensorMut], mode: QrMode) -> Re
             }
         }
         DataType::Float32 | DataType::Float16 | DataType::BFloat16 => {
-            let mut a_work = if m * n == 0 {
-                Vec::new()
-            } else {
-                read_f32(OP, a)?
-            };
+            let mut a_work = read_f32(OP, a)?;
             let mut q_buf = if want_q {
-                Some(try_zeros::<f32>(OP, batch_count * m * q_cols)?)
+                Some(try_zeros::<f32>(
+                    OP,
+                    checked_product(OP, &[batch_count, m, q_cols])?,
+                )?)
             } else {
                 None
             };
             let mut r_buf = if want_r {
-                Some(try_zeros::<f32>(OP, batch_count * r_rows * n)?)
+                Some(try_zeros::<f32>(
+                    OP,
+                    checked_product(OP, &[batch_count, r_rows, n])?,
+                )?)
             } else {
                 None
             };
@@ -1242,24 +1489,17 @@ fn run_qr_batches<T: LinalgFloat>(
     r_rows: usize,
     batch_count: usize,
 ) {
+    debug_assert!(m > 0 && n > 0);
     let a_len = m * n;
-    let q_len = m * q_cols;
-    let r_len = r_rows * n;
 
     if batch_count > 1 {
-        let mut a_slices: Vec<&mut [T]> = if a_len == 0 {
-            (0..batch_count).map(|_| &mut [][..]).collect()
-        } else {
-            a_work.chunks_exact_mut(a_len).collect()
-        };
+        let mut a_slices: Vec<&mut [T]> = a_work.chunks_exact_mut(a_len).collect();
         let mut q_slices: Vec<Option<&mut [T]>> = match q_buf.take() {
-            Some(buf) if q_len > 0 => buf.chunks_exact_mut(q_len).map(Some).collect(),
-            Some(_) => (0..batch_count).map(|_| Some(&mut [][..])).collect(),
+            Some(buf) => buf.chunks_exact_mut(m * q_cols).map(Some).collect(),
             None => (0..batch_count).map(|_| None).collect(),
         };
         let mut r_slices: Vec<Option<&mut [T]>> = match r_buf.take() {
-            Some(buf) if r_len > 0 => buf.chunks_exact_mut(r_len).map(Some).collect(),
-            Some(_) => (0..batch_count).map(|_| Some(&mut [][..])).collect(),
+            Some(buf) => buf.chunks_exact_mut(r_rows * n).map(Some).collect(),
             None => (0..batch_count).map(|_| None).collect(),
         };
         a_slices
@@ -1303,7 +1543,7 @@ fn exec_svd(
     full_matrices: bool,
     compute_uv: bool,
 ) -> Result<()> {
-    const OP: &str = "Svd";
+    const OP: &str = "linalg_svd";
     let [a] = inputs else {
         return Err(failure(OP, "expected 1 input A[..., M, N]"));
     };
@@ -1464,33 +1704,62 @@ fn exec_svd(
         return Ok(());
     }
 
+    // Handle zero-area matrices (min(M, N) == 0) directly so unbound full_matrices
+    // factors never compute m * m / n * n and no per-batch slice tables are built.
+    if k == 0 {
+        if let Some(s) = s_out {
+            write_empty_float(OP, s)?;
+        }
+        if let Some(u) = u_out {
+            if full_matrices && m > 0 {
+                write_batched_identity_float(OP, u, batch_count, m)?;
+            } else {
+                write_empty_float(OP, u)?;
+            }
+        }
+        if let Some(vh) = vh_out {
+            if full_matrices && n > 0 {
+                write_batched_identity_float(OP, vh, batch_count, n)?;
+            } else {
+                write_empty_float(OP, vh)?;
+            }
+        }
+        return Ok(());
+    }
+
     let want_u = u_out.is_some();
     let want_s = s_out.is_some();
     let want_vh = vh_out.is_some();
 
     match a.dtype {
         DataType::Float64 => {
-            let a_dense = if m * n == 0 {
-                Vec::new()
-            } else {
-                to_dense::<f64>(a)?
-            };
+            let a_dense = to_dense::<f64>(a)?;
             let mut u_buf = if want_u {
-                Some(try_zeros::<f64>(OP, batch_count * m * u_cols)?)
+                Some(try_zeros::<f64>(
+                    OP,
+                    checked_product(OP, &[batch_count, m, u_cols])?,
+                )?)
             } else {
                 None
             };
             let mut s_buf = if want_s {
-                Some(try_zeros::<f64>(OP, batch_count * k)?)
+                Some(try_zeros::<f64>(
+                    OP,
+                    checked_product(OP, &[batch_count, k])?,
+                )?)
             } else {
                 None
             };
             let mut vh_buf = if want_vh {
-                Some(try_zeros::<f64>(OP, batch_count * vh_rows * n)?)
+                Some(try_zeros::<f64>(
+                    OP,
+                    checked_product(OP, &[batch_count, vh_rows, n])?,
+                )?)
             } else {
                 None
             };
             run_svd_batches(
+                OP,
                 &a_dense,
                 m,
                 n,
@@ -1499,7 +1768,7 @@ fn exec_svd(
                 s_buf.as_deref_mut(),
                 vh_buf.as_deref_mut(),
                 batch_count,
-            );
+            )?;
             if let (Some(u), Some(buf)) = (u_out, u_buf) {
                 write_dense(u, &buf)?;
             }
@@ -1511,27 +1780,33 @@ fn exec_svd(
             }
         }
         DataType::Float32 | DataType::Float16 | DataType::BFloat16 => {
-            let a_dense = if m * n == 0 {
-                Vec::new()
-            } else {
-                read_f32(OP, a)?
-            };
+            let a_dense = read_f32(OP, a)?;
             let mut u_buf = if want_u {
-                Some(try_zeros::<f32>(OP, batch_count * m * u_cols)?)
+                Some(try_zeros::<f32>(
+                    OP,
+                    checked_product(OP, &[batch_count, m, u_cols])?,
+                )?)
             } else {
                 None
             };
             let mut s_buf = if want_s {
-                Some(try_zeros::<f32>(OP, batch_count * k)?)
+                Some(try_zeros::<f32>(
+                    OP,
+                    checked_product(OP, &[batch_count, k])?,
+                )?)
             } else {
                 None
             };
             let mut vh_buf = if want_vh {
-                Some(try_zeros::<f32>(OP, batch_count * vh_rows * n)?)
+                Some(try_zeros::<f32>(
+                    OP,
+                    checked_product(OP, &[batch_count, vh_rows, n])?,
+                )?)
             } else {
                 None
             };
             run_svd_batches(
+                OP,
                 &a_dense,
                 m,
                 n,
@@ -1540,7 +1815,7 @@ fn exec_svd(
                 s_buf.as_deref_mut(),
                 vh_buf.as_deref_mut(),
                 batch_count,
-            );
+            )?;
             if let (Some(u), Some(buf)) = (u_out, u_buf) {
                 write_f32(OP, u, &buf)?;
             }
@@ -1559,6 +1834,7 @@ fn exec_svd(
 
 #[allow(clippy::too_many_arguments)]
 fn run_svd_batches<T: LinalgFloat>(
+    op: &str,
     a_dense: &[T],
     m: usize,
     n: usize,
@@ -1567,43 +1843,36 @@ fn run_svd_batches<T: LinalgFloat>(
     mut s_buf: Option<&mut [T]>,
     mut vh_buf: Option<&mut [T]>,
     batch_count: usize,
-) {
+) -> Result<()> {
+    debug_assert!(m > 0 && n > 0);
     let k = m.min(n);
     let u_cols = if full_matrices { m } else { k };
     let vh_rows = if full_matrices { n } else { k };
     let a_len = m * n;
-    let u_len = m * u_cols;
-    let vh_len = vh_rows * n;
 
-    if batch_count > 1 {
-        let a_slices: Vec<&[T]> = if a_len == 0 {
-            vec![&[][..]; batch_count]
-        } else {
-            a_dense.chunks_exact(a_len).collect()
-        };
+    let outcome: std::result::Result<(), (usize, DecompError)> = if batch_count > 1 {
+        let a_slices: Vec<&[T]> = a_dense.chunks_exact(a_len).collect();
         let mut u_slices: Vec<Option<&mut [T]>> = match u_buf.take() {
-            Some(buf) if u_len > 0 => buf.chunks_exact_mut(u_len).map(Some).collect(),
-            Some(_) => (0..batch_count).map(|_| Some(&mut [][..])).collect(),
+            Some(buf) => buf.chunks_exact_mut(m * u_cols).map(Some).collect(),
             None => (0..batch_count).map(|_| None).collect(),
         };
         let mut s_slices: Vec<Option<&mut [T]>> = match s_buf.take() {
-            Some(buf) if k > 0 => buf.chunks_exact_mut(k).map(Some).collect(),
-            Some(_) => (0..batch_count).map(|_| Some(&mut [][..])).collect(),
+            Some(buf) => buf.chunks_exact_mut(k).map(Some).collect(),
             None => (0..batch_count).map(|_| None).collect(),
         };
         let mut vh_slices: Vec<Option<&mut [T]>> = match vh_buf.take() {
-            Some(buf) if vh_len > 0 => buf.chunks_exact_mut(vh_len).map(Some).collect(),
-            Some(_) => (0..batch_count).map(|_| Some(&mut [][..])).collect(),
+            Some(buf) => buf.chunks_exact_mut(vh_rows * n).map(Some).collect(),
             None => (0..batch_count).map(|_| None).collect(),
         };
-        a_slices
+        let results: Vec<std::result::Result<(), (usize, DecompError)>> = a_slices
             .par_iter()
             .zip(u_slices.par_iter_mut())
             .zip(s_slices.par_iter_mut())
             .zip(vh_slices.par_iter_mut())
-            .for_each_init(
+            .enumerate()
+            .map_init(
                 GemmScratch::default,
-                |scratch, (((a_mat, u_mat), s_mat), vh_mat)| {
+                |scratch, (batch, (((a_mat, u_mat), s_mat), vh_mat))| {
                     svd_single(
                         a_mat,
                         m,
@@ -1614,9 +1883,12 @@ fn run_svd_batches<T: LinalgFloat>(
                         vh_mat.as_deref_mut(),
                         false,
                         scratch,
-                    );
+                    )
+                    .map_err(|err| (batch, err))
                 },
-            );
+            )
+            .collect();
+        results.into_iter().collect()
     } else {
         let mut scratch = GemmScratch::default();
         svd_single(
@@ -1629,14 +1901,17 @@ fn run_svd_batches<T: LinalgFloat>(
             vh_buf,
             true,
             &mut scratch,
-        );
-    }
+        )
+        .map_err(|err| (0, err))
+    };
+
+    outcome.map_err(|(batch, err)| format_decomp_error(op, batch, err))
 }
 
-// ─── Eigh ────────────────────────────────────────────────────────────────────
+// ─── linalg_eigh ─────────────────────────────────────────────────────────────
 
 fn exec_eigh(inputs: &[TensorView], outputs: &mut [TensorMut], uplo: Triangle) -> Result<()> {
-    const OP: &str = "Eigh";
+    const OP: &str = "linalg_eigh";
     let [a] = inputs else {
         return Err(failure(OP, "expected 1 input A[..., N, N]"));
     };
@@ -1716,13 +1991,14 @@ fn exec_eigh(inputs: &[TensorView], outputs: &mut [TensorMut], uplo: Triangle) -
                 None
             };
             run_eigh_batches(
+                OP,
                 &a_dense,
                 &mut w_buf,
                 v_buf.as_deref_mut(),
                 n,
                 upper,
                 batch_count,
-            );
+            )?;
             write_dense(w_out, &w_buf)?;
             if let (Some(v), Some(buf)) = (v_out, v_buf) {
                 write_dense(v, &buf)?;
@@ -1737,13 +2013,14 @@ fn exec_eigh(inputs: &[TensorView], outputs: &mut [TensorMut], uplo: Triangle) -
                 None
             };
             run_eigh_batches(
+                OP,
                 &a_dense,
                 &mut w_buf,
                 v_buf.as_deref_mut(),
                 n,
                 upper,
                 batch_count,
-            );
+            )?;
             write_f32(OP, w_out, &w_buf)?;
             if let (Some(v), Some(buf)) = (v_out, v_buf) {
                 write_f32(OP, v, &buf)?;
@@ -1756,28 +2033,37 @@ fn exec_eigh(inputs: &[TensorView], outputs: &mut [TensorMut], uplo: Triangle) -
 }
 
 fn run_eigh_batches<T: LinalgFloat>(
+    op: &str,
     a_dense: &[T],
     w_buf: &mut [T],
     mut v_buf: Option<&mut [T]>,
     n: usize,
     upper: bool,
     batch_count: usize,
-) {
+) -> Result<()> {
     let mat_len = n * n;
-    if batch_count > 1 {
+    let outcome: std::result::Result<(), (usize, DecompError)> = if batch_count > 1 {
         let mut v_slices: Vec<Option<&mut [T]>> = match v_buf.take() {
             Some(buf) => buf.chunks_exact_mut(mat_len).map(Some).collect(),
             None => (0..batch_count).map(|_| None).collect(),
         };
-        a_dense
+        let results: Vec<std::result::Result<(), (usize, DecompError)>> = a_dense
             .par_chunks_exact(mat_len)
             .zip(w_buf.par_chunks_exact_mut(n))
             .zip(v_slices.par_iter_mut())
-            .for_each_init(GemmScratch::default, |scratch, ((a_mat, w_mat), v_mat)| {
-                eigh_single(a_mat, w_mat, v_mat.as_deref_mut(), n, upper, false, scratch);
-            });
+            .enumerate()
+            .map_init(
+                GemmScratch::default,
+                |scratch, (batch, ((a_mat, w_mat), v_mat))| {
+                    eigh_single(a_mat, w_mat, v_mat.as_deref_mut(), n, upper, false, scratch)
+                        .map_err(|err| (batch, err))
+                },
+            )
+            .collect();
+        results.into_iter().collect()
     } else {
         let mut scratch = GemmScratch::default();
-        eigh_single(a_dense, w_buf, v_buf, n, upper, true, &mut scratch);
-    }
+        eigh_single(a_dense, w_buf, v_buf, n, upper, true, &mut scratch).map_err(|err| (0, err))
+    };
+    outcome.map_err(|(batch, err)| format_decomp_error(op, batch, err))
 }

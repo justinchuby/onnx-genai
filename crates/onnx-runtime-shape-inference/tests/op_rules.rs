@@ -791,24 +791,33 @@ fn contrib_cdist_and_inverse_validate_matrix_geometry() {
 
     let inverse = with_domain(node("Inverse", 1, 1), "com.microsoft");
     let shape = vec![sym(1), c(5), c(5)];
+    let output = run(&inverse, vec![f32in(shape.clone())], 1);
+    assert_eq!(out_shape(&output), shape);
+    assert!(try_run(&inverse, vec![f32in(vec![c(2), c(5), c(4)])], 1).is_err());
+}
+
+#[test]
+fn torch_aten_linalg_ops_infer_shapes_and_validate_contracts() {
+    let domain = "pkg.torch.aten";
+
+    // linalg_inv: f16, bf16, f32, f64.
+    let inv = with_domain(node("linalg_inv", 1, 1), domain);
+    let shape = vec![sym(1), c(5), c(5)];
     for dtype in [
         DataType::Float16,
         DataType::BFloat16,
         DataType::Float32,
         DataType::Float64,
     ] {
-        let output = run(&inverse, vec![tin(dtype, shape.clone())], 1);
+        let output = run(&inv, vec![tin(dtype, shape.clone())], 1);
         assert_eq!(out_shape(&output), shape);
         assert_eq!(out_dtype(&output), dtype);
     }
-    assert!(try_run(&inverse, vec![f32in(vec![c(2), c(5), c(4)])], 1).is_err());
-    assert!(try_run(&inverse, vec![tin(DataType::Int32, shape)], 1).is_err());
-}
+    assert!(try_run(&inv, vec![f32in(vec![c(2), c(5), c(4)])], 1).is_err());
+    assert!(try_run(&inv, vec![tin(DataType::Int32, shape)], 1).is_err());
 
-#[test]
-fn contrib_linalg_ops_infer_shapes_and_validate_contracts() {
-    // Cholesky: 1 output or 2 outputs (L, info).
-    let chol = with_domain(node("Cholesky", 1, 2), "com.microsoft");
+    // linalg_cholesky_ex: 1 output or 2 outputs (L, info).
+    let chol = with_domain(node("linalg_cholesky_ex", 1, 2), domain);
     let out = run(
         &chol,
         vec![tin(DataType::Float64, vec![sym(1), c(4), c(4)])],
@@ -823,15 +832,15 @@ fn contrib_linalg_ops_infer_shapes_and_validate_contracts() {
     assert_eq!(out[1].type_info.as_ref().unwrap().dtype, DataType::Int32);
     assert!(try_run(&chol, vec![f32in(vec![c(4), c(3)])], 1).is_err());
 
-    // TriangularSolve: left=1 and left=0 with batch broadcasting.
-    let trsm = with_domain(node("TriangularSolve", 2, 1), "com.microsoft");
+    // linalg_solve_triangular: left=1 and left=0 with batch broadcasting.
+    let trsm = with_domain(node("linalg_solve_triangular", 2, 1), domain);
     let out = run(
         &trsm,
         vec![f32in(vec![c(1), c(4), c(4)]), f32in(vec![c(3), c(4), c(2)])],
         1,
     );
     assert_eq!(out_shape(&out), vec![c(3), c(4), c(2)]);
-    let mut trsm_right = with_domain(node("TriangularSolve", 2, 1), "com.microsoft");
+    let mut trsm_right = with_domain(node("linalg_solve_triangular", 2, 1), domain);
     trsm_right
         .attributes
         .insert("left".into(), Attribute::Int(0));
@@ -850,8 +859,8 @@ fn contrib_linalg_ops_infer_shapes_and_validate_contracts() {
         .is_err()
     );
 
-    // LuFactor: rectangular [B, M, N] -> (LU[B,M,N], pivots[B,min(M,N)], info[B]).
-    let lu = with_domain(node("LuFactor", 1, 3), "com.microsoft");
+    // linalg_lu_factor_ex: rectangular [B, M, N] -> (LU[B,M,N], pivots[B,min(M,N)], info[B]).
+    let lu = with_domain(node("linalg_lu_factor_ex", 1, 3), domain);
     let out = run(&lu, vec![f32in(vec![c(2), c(5), c(3)])], 1);
     assert_eq!(
         out[0].type_info.as_ref().unwrap().shape,
@@ -862,8 +871,8 @@ fn contrib_linalg_ops_infer_shapes_and_validate_contracts() {
     assert_eq!(out[2].type_info.as_ref().unwrap().shape, vec![c(2)]);
     assert_eq!(out[2].type_info.as_ref().unwrap().dtype, DataType::Int32);
 
-    // LuSolve: LU[N,N], pivots[N], B[B,N,K] -> X[B,N,K].
-    let lusolve = with_domain(node("LuSolve", 3, 1), "com.microsoft");
+    // linalg_lu_solve: LU[N,N], pivots[N], B[B,N,K] -> X[B,N,K].
+    let lusolve = with_domain(node("linalg_lu_solve", 3, 1), domain);
     let out = run(
         &lusolve,
         vec![
@@ -875,8 +884,8 @@ fn contrib_linalg_ops_infer_shapes_and_validate_contracts() {
     );
     assert_eq!(out_shape(&out), vec![c(3), c(4), c(2)]);
 
-    // Qr: reduced, complete, r.
-    let qr_red = with_domain(node("Qr", 1, 2), "com.microsoft");
+    // linalg_qr: reduced, complete, r.
+    let qr_red = with_domain(node("linalg_qr", 1, 2), domain);
     let out = run(&qr_red, vec![f32in(vec![c(2), c(5), c(3)])], 1);
     assert_eq!(
         out[0].type_info.as_ref().unwrap().shape,
@@ -887,7 +896,7 @@ fn contrib_linalg_ops_infer_shapes_and_validate_contracts() {
         vec![c(2), c(3), c(3)]
     );
 
-    let mut qr_comp = with_domain(node("Qr", 1, 2), "com.microsoft");
+    let mut qr_comp = with_domain(node("linalg_qr", 1, 2), domain);
     qr_comp
         .attributes
         .insert("mode".into(), Attribute::String("complete".into()));
@@ -895,7 +904,7 @@ fn contrib_linalg_ops_infer_shapes_and_validate_contracts() {
     assert_eq!(out[0].type_info.as_ref().unwrap().shape, vec![c(5), c(5)]);
     assert_eq!(out[1].type_info.as_ref().unwrap().shape, vec![c(5), c(3)]);
 
-    let mut qr_r = with_domain(node("Qr", 1, 2), "com.microsoft");
+    let mut qr_r = with_domain(node("linalg_qr", 1, 2), domain);
     qr_r.attributes
         .insert("mode".into(), Attribute::String("r".into()));
     let out = run(&qr_r, vec![f32in(vec![c(2), c(5), c(3)])], 1);
@@ -908,8 +917,8 @@ fn contrib_linalg_ops_infer_shapes_and_validate_contracts() {
         vec![c(2), c(3), c(3)]
     );
 
-    // Svd: full_matrices=1, full_matrices=0, compute_uv=0 (1-output and 3-output).
-    let svd_full = with_domain(node("Svd", 1, 3), "com.microsoft");
+    // linalg_svd: full_matrices=1, full_matrices=0, compute_uv=0 (1-output and 3-output).
+    let svd_full = with_domain(node("linalg_svd", 1, 3), domain);
     let out = run(&svd_full, vec![f32in(vec![c(2), c(5), c(3)])], 1);
     assert_eq!(
         out[0].type_info.as_ref().unwrap().shape,
@@ -921,7 +930,7 @@ fn contrib_linalg_ops_infer_shapes_and_validate_contracts() {
         vec![c(2), c(3), c(3)]
     );
 
-    let mut svd_thin = with_domain(node("Svd", 1, 3), "com.microsoft");
+    let mut svd_thin = with_domain(node("linalg_svd", 1, 3), domain);
     svd_thin
         .attributes
         .insert("full_matrices".into(), Attribute::Int(0));
@@ -930,15 +939,15 @@ fn contrib_linalg_ops_infer_shapes_and_validate_contracts() {
     assert_eq!(out[1].type_info.as_ref().unwrap().shape, vec![c(3)]);
     assert_eq!(out[2].type_info.as_ref().unwrap().shape, vec![c(3), c(5)]);
 
-    let mut svd_vals = with_domain(node("Svd", 1, 1), "com.microsoft");
+    let mut svd_vals = with_domain(node("linalg_svd", 1, 1), domain);
     svd_vals
         .attributes
         .insert("compute_uv".into(), Attribute::Int(0));
     let out = run(&svd_vals, vec![f32in(vec![c(2), c(3), c(5)])], 1);
     assert_eq!(out_shape(&out), vec![c(2), c(3)]);
 
-    // Eigh: [B, N, N] -> (w[B, N], V[B, N, N]).
-    let eigh = with_domain(node("Eigh", 1, 2), "com.microsoft");
+    // linalg_eigh: [B, N, N] -> (w[B, N], V[B, N, N]).
+    let eigh = with_domain(node("linalg_eigh", 1, 2), domain);
     let out = run(
         &eigh,
         vec![tin(DataType::BFloat16, vec![c(2), c(4), c(4)])],
@@ -1072,7 +1081,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     let registry = InferenceRegistry::default_registry();
     assert_eq!(
         registry.operator_count(),
-        334,
+        335,
         "shape-inference operator count moved: `left` is the live registry, `right` is this \
          pin. If you added or removed a handler, repin to `left` in the same commit and cover \
          the rule with a test (RULES.md §8); if you did not, a registration changed by \
@@ -1081,7 +1090,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        399,
+        400,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -8968,9 +8977,7 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("com.microsoft", "BiasGelu", 1),
     ("com.microsoft", "CDist", 1),
     ("com.microsoft", "CausalConvWithState", 1),
-    ("com.microsoft", "Cholesky", 1),
     ("com.microsoft", "CompressedSparseAttention", 1),
-    ("com.microsoft", "Eigh", 1),
     ("com.microsoft", "FastGelu", 1),
     ("com.microsoft", "FusedAttention", 1),
     ("com.microsoft", "FusedGemm", 1),
@@ -8987,8 +8994,6 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("com.microsoft", "LayerNormalization", 1),
     ("com.microsoft", "LinearAttention", 1),
     ("com.microsoft", "LinearAttentionGate", 1),
-    ("com.microsoft", "LuFactor", 1),
-    ("com.microsoft", "LuSolve", 1),
     ("com.microsoft", "MRotaryEmbedding", 1),
     ("com.microsoft", "MatMulBlockQuantizedFp4Weight", 1),
     ("com.microsoft", "MatMulBlockQuantizedFp8Weight", 1),
@@ -8998,7 +9003,6 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("com.microsoft", "PackedMultiHeadAttention", 1),
     ("com.microsoft", "PagedAttention", 1),
     ("com.microsoft", "QMoE", 1),
-    ("com.microsoft", "Qr", 1),
     ("com.microsoft", "QuickGelu", 1),
     ("com.microsoft", "RotaryEmbedding", 1),
     ("com.microsoft", "ScaledSiLU", 1),
@@ -9006,8 +9010,6 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("com.microsoft", "SimplifiedLayerNormalization", 1),
     ("com.microsoft", "SkipLayerNormalization", 1),
     ("com.microsoft", "SkipSimplifiedLayerNormalization", 1),
-    ("com.microsoft", "Svd", 1),
-    ("com.microsoft", "TriangularSolve", 1),
     ("com.microsoft", "VarlenCausalConvWithState", 1),
     ("pkg.gguf", "Dequantize", 1),
     ("pkg.gguf", "GetRows", 1),
@@ -9076,6 +9078,14 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("pkg.nxrt._private", "VarlenAttention", 1),
     ("pkg.nxrt._private", "Xielu", 1),
     ("pkg.onnax", "SumToShape", 1),
+    ("pkg.torch.aten", "linalg_cholesky_ex", 1),
+    ("pkg.torch.aten", "linalg_eigh", 1),
+    ("pkg.torch.aten", "linalg_inv", 1),
+    ("pkg.torch.aten", "linalg_lu_factor_ex", 1),
+    ("pkg.torch.aten", "linalg_lu_solve", 1),
+    ("pkg.torch.aten", "linalg_qr", 1),
+    ("pkg.torch.aten", "linalg_solve_triangular", 1),
+    ("pkg.torch.aten", "linalg_svd", 1),
 ];
 
 /// `""` is the normalized spelling of the default ONNX domain (see

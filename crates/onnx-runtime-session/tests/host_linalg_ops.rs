@@ -1,9 +1,14 @@
-//! End-to-end `InferenceSession` integration tests for `com.microsoft` opset-1
-//! linear-algebra operators (`Inverse`, `Cholesky`, `TriangularSolve`,
-//! `LuFactor`, `LuSolve`, `Qr`, `Svd`, `Eigh`).
+//! End-to-end `InferenceSession` integration tests for `pkg.torch.aten` opset-1
+//! linear-algebra operators (`linalg_inv`, `linalg_cholesky_ex`,
+//! `linalg_solve_triangular`, `linalg_lu_factor_ex`, `linalg_lu_solve`,
+//! `linalg_qr`, `linalg_svd`, `linalg_eigh`), including model-local
+//! `FunctionProto` fallback retention when the CPU EP claims the op directly.
 
-use onnx_runtime_ir::{Attribute, DataType, Dim, Graph, Node, NodeId};
-use onnx_runtime_session::{InferenceSession, Tensor};
+use onnx_runtime_ir::{
+    Attribute, DataType, Dim, Graph, Node, NodeId, linalg_ops::TORCH_ATEN_DOMAIN, onnx,
+};
+use onnx_runtime_session::{InferenceSession, SessionBuilder, Tensor};
+use prost::Message;
 
 fn f32_tensor(shape: &[usize], data: &[f32]) -> Tensor {
     let bytes: Vec<u8> = data.iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -40,18 +45,18 @@ fn i32_values(t: &Tensor) -> Vec<i32> {
 }
 
 #[test]
-fn session_inverse_supports_f32_and_bf16_end_to_end() {
+fn session_linalg_inv_supports_f32_and_bf16_end_to_end() {
     for dtype in [DataType::Float32, DataType::BFloat16] {
         let mut graph = Graph::new();
-        graph.set_opset_import("com.microsoft", 1);
+        graph.set_opset_import(TORCH_ATEN_DOMAIN, 1);
         let b = Dim::Symbolic(graph.intern_symbol("b"));
         let n = Dim::Symbolic(graph.intern_symbol("n"));
         let x = graph.create_named_value("x", dtype, vec![b, n, n]);
         let y = graph.create_named_value("y", dtype, vec![b, n, n]);
         graph.add_input(x);
         graph.add_output(y);
-        let mut node = Node::new(NodeId(0), "Inverse", vec![Some(x)], vec![y]);
-        node.set_domain("com.microsoft");
+        let mut node = Node::new(NodeId(0), "linalg_inv", vec![Some(x)], vec![y]);
+        node.set_domain(TORCH_ATEN_DOMAIN);
         graph.insert_node(node);
 
         let mut session = InferenceSession::from_graph(graph).unwrap();
@@ -84,10 +89,10 @@ fn session_inverse_supports_f32_and_bf16_end_to_end() {
 }
 
 #[test]
-fn session_cholesky_and_lu_solve_chained_graph() {
-    // Build a graph: LuFactor(A) -> (LU, piv, info) -> LuSolve(LU, piv, B) -> X.
+fn session_lu_factor_and_lu_solve_chained_graph() {
+    // Build a graph: linalg_lu_factor_ex(A) -> (LU, piv, info) -> linalg_lu_solve(LU, piv, B) -> X.
     let mut graph = Graph::new();
-    graph.set_opset_import("com.microsoft", 1);
+    graph.set_opset_import(TORCH_ATEN_DOMAIN, 1);
     let n = Dim::Symbolic(graph.intern_symbol("n"));
     let k = Dim::Symbolic(graph.intern_symbol("k"));
     let a = graph.create_named_value("a", DataType::Float64, vec![n, n]);
@@ -101,17 +106,22 @@ fn session_cholesky_and_lu_solve_chained_graph() {
     graph.add_output(x);
     graph.add_output(info);
 
-    let mut lu_node = Node::new(NodeId(0), "LuFactor", vec![Some(a)], vec![lu, piv, info]);
-    lu_node.set_domain("com.microsoft");
+    let mut lu_node = Node::new(
+        NodeId(0),
+        "linalg_lu_factor_ex",
+        vec![Some(a)],
+        vec![lu, piv, info],
+    );
+    lu_node.set_domain(TORCH_ATEN_DOMAIN);
     graph.insert_node(lu_node);
 
     let mut solve_node = Node::new(
         NodeId(1),
-        "LuSolve",
+        "linalg_lu_solve",
         vec![Some(lu), Some(piv), Some(b)],
         vec![x],
     );
-    solve_node.set_domain("com.microsoft");
+    solve_node.set_domain(TORCH_ATEN_DOMAIN);
     graph.insert_node(solve_node);
 
     let mut session = InferenceSession::from_graph(graph).unwrap();
@@ -128,10 +138,10 @@ fn session_cholesky_and_lu_solve_chained_graph() {
 
 #[test]
 fn session_cholesky_qr_svd_eigh_end_to_end() {
-    // 1. Cholesky -> TriangularSolve (solve L L^T X = B via L Y = B).
+    // 1. linalg_cholesky_ex -> linalg_solve_triangular (solve L Y = B).
     {
         let mut graph = Graph::new();
-        graph.set_opset_import("com.microsoft", 1);
+        graph.set_opset_import(TORCH_ATEN_DOMAIN, 1);
         let a =
             graph.create_named_value("a", DataType::Float64, vec![Dim::Static(3), Dim::Static(3)]);
         let b =
@@ -146,17 +156,22 @@ fn session_cholesky_qr_svd_eigh_end_to_end() {
         graph.add_output(y);
         graph.add_output(info);
 
-        let mut chol = Node::new(NodeId(0), "Cholesky", vec![Some(a)], vec![l, info]);
-        chol.set_domain("com.microsoft");
+        let mut chol = Node::new(
+            NodeId(0),
+            "linalg_cholesky_ex",
+            vec![Some(a)],
+            vec![l, info],
+        );
+        chol.set_domain(TORCH_ATEN_DOMAIN);
         graph.insert_node(chol);
 
         let mut trsm = Node::new(
             NodeId(1),
-            "TriangularSolve",
+            "linalg_solve_triangular",
             vec![Some(l), Some(b)],
             vec![y],
         );
-        trsm.set_domain("com.microsoft");
+        trsm.set_domain(TORCH_ATEN_DOMAIN);
         graph.insert_node(trsm);
 
         let mut session = InferenceSession::from_graph(graph).unwrap();
@@ -167,16 +182,16 @@ fn session_cholesky_qr_svd_eigh_end_to_end() {
         assert_eq!(outs[0].shape, [3, 2]);
     }
 
-    // 2. Qr, Svd, Eigh sessions.
-    for op in ["Qr", "Svd", "Eigh"] {
+    // 2. linalg_qr, linalg_svd, linalg_eigh sessions.
+    for op in ["linalg_qr", "linalg_svd", "linalg_eigh"] {
         let mut graph = Graph::new();
-        graph.set_opset_import("com.microsoft", 1);
+        graph.set_opset_import(TORCH_ATEN_DOMAIN, 1);
         let a =
             graph.create_named_value("a", DataType::Float32, vec![Dim::Static(4), Dim::Static(4)]);
         graph.add_input(a);
         let mut outs = Vec::new();
         match op {
-            "Qr" => {
+            "linalg_qr" => {
                 let q = graph.create_named_value(
                     "q",
                     DataType::Float32,
@@ -189,7 +204,7 @@ fn session_cholesky_qr_svd_eigh_end_to_end() {
                 );
                 outs.extend([q, r]);
             }
-            "Svd" => {
+            "linalg_svd" => {
                 let u = graph.create_named_value(
                     "u",
                     DataType::Float32,
@@ -203,7 +218,7 @@ fn session_cholesky_qr_svd_eigh_end_to_end() {
                 );
                 outs.extend([u, s, vh]);
             }
-            "Eigh" => {
+            "linalg_eigh" => {
                 let w = graph.create_named_value("w", DataType::Float32, vec![Dim::Static(4)]);
                 let v = graph.create_named_value(
                     "v",
@@ -218,8 +233,8 @@ fn session_cholesky_qr_svd_eigh_end_to_end() {
             graph.add_output(o);
         }
         let mut node = Node::new(NodeId(0), op, vec![Some(a)], outs);
-        node.set_domain("com.microsoft");
-        if op == "Eigh" {
+        node.set_domain(TORCH_ATEN_DOMAIN);
+        if op == "linalg_eigh" {
             node.attributes
                 .insert("uplo".into(), Attribute::String("L".into()));
         }
@@ -233,18 +248,133 @@ fn session_cholesky_qr_svd_eigh_end_to_end() {
             ],
         );
         let result = session.run(&[("a", &sym)]).unwrap();
-        if op == "Svd" {
+        if op == "linalg_svd" {
             let s = f32_values(&result[1]);
             assert!(s.windows(2).all(|w| w[0] >= w[1] && w[1] > 0.0), "{s:?}");
-        } else if op == "Eigh" {
+        } else if op == "linalg_eigh" {
             let w = f32_values(&result[0]);
             assert!(w.windows(2).all(|pair| pair[0] <= pair[1]), "{w:?}");
-            // Trace of matrix = 5+4+3+2 = 14.
             let trace: f32 = w.iter().sum();
             assert!((trace - 14.0).abs() < 1e-4, "trace={trace}");
         } else {
             assert_eq!(result[0].shape, [4, 4]);
             assert_eq!(result[1].shape, [4, 4]);
         }
+    }
+}
+
+#[test]
+fn session_claims_torch_aten_op_directly_without_inlining_attached_function_fallback() {
+    fn value_info(name: &str, elem_type: i32, dims: &[i64]) -> onnx::ValueInfoProto {
+        onnx::ValueInfoProto {
+            name: name.to_string(),
+            r#type: Some(onnx::TypeProto {
+                value: Some(onnx::type_proto::Value::TensorType(
+                    onnx::type_proto::Tensor {
+                        elem_type,
+                        shape: Some(onnx::TensorShapeProto {
+                            dim: dims
+                                .iter()
+                                .map(|&d| onnx::tensor_shape_proto::Dimension {
+                                    value: Some(
+                                        onnx::tensor_shape_proto::dimension::Value::DimValue(d),
+                                    ),
+                                    denotation: String::new(),
+                                })
+                                .collect(),
+                        }),
+                    },
+                )),
+                denotation: String::new(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    // Attach a distinguishable fallback FunctionProto (`Identity(A)`) for
+    // `pkg.torch.aten::linalg_inv`. If the loader inlined the fallback body,
+    // output would equal input A instead of A^-1.
+    let fallback_fn = onnx::FunctionProto {
+        name: "linalg_inv".to_string(),
+        domain: TORCH_ATEN_DOMAIN.to_string(),
+        input: vec!["A".to_string()],
+        output: vec!["Y".to_string()],
+        node: vec![onnx::NodeProto {
+            op_type: "Identity".to_string(),
+            input: vec!["A".to_string()],
+            output: vec!["Y".to_string()],
+            ..Default::default()
+        }],
+        opset_import: vec![onnx::OperatorSetIdProto {
+            domain: String::new(),
+            version: 17,
+        }],
+        ..Default::default()
+    };
+
+    let model = onnx::ModelProto {
+        ir_version: 9,
+        opset_import: vec![
+            onnx::OperatorSetIdProto {
+                domain: String::new(),
+                version: 17,
+            },
+            onnx::OperatorSetIdProto {
+                domain: TORCH_ATEN_DOMAIN.to_string(),
+                version: 1,
+            },
+        ],
+        graph: Some(onnx::GraphProto {
+            name: "linalg_inv_with_local_fallback".to_string(),
+            input: vec![value_info("x", 1, &[2, 2])], // FLOAT32
+            output: vec![value_info("y", 1, &[2, 2])], // FLOAT32
+            node: vec![onnx::NodeProto {
+                op_type: "linalg_inv".to_string(),
+                domain: TORCH_ATEN_DOMAIN.to_string(),
+                input: vec!["x".to_string()],
+                output: vec!["y".to_string()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        functions: vec![fallback_fn],
+        ..Default::default()
+    };
+    let bytes = model.encode_to_vec();
+
+    // Verify loader keep-as-op retains the pkg.torch.aten::linalg_inv node directly.
+    let ep = onnx_runtime_ep_cpu::CpuExecutionProvider::new().unwrap();
+    let keep = |node: &Node,
+                opset: u64,
+                dtypes: &[DataType],
+                function: &onnx::FunctionProto,
+                has_local_calls: bool| {
+        use onnx_runtime_ep_api::ExecutionProvider;
+        ep.retains_model_function(node, opset, dtypes, function, has_local_calls)
+    };
+    let (loaded_graph, _) = onnx_runtime_loader::load_model_bytes_with_weights_filtered(
+        &bytes,
+        ".",
+        &keep,
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
+    )
+    .unwrap();
+    let op_types: Vec<(&str, &str)> = loaded_graph
+        .nodes()
+        .iter()
+        .map(|(_, n)| (n.domain(), n.op_type.as_str()))
+        .collect();
+    assert_eq!(op_types, vec![(TORCH_ATEN_DOMAIN, "linalg_inv")]);
+
+    // Verify SessionBuilder executes the native CPU EP kernel, not the Identity fallback.
+    let mut session = SessionBuilder::new().model_bytes(bytes).build().unwrap();
+    let a = f32_tensor(&[2, 2], &[4.0, 7.0, 2.0, 6.0]);
+    let outs = session.run(&[("x", &a)]).unwrap();
+    let got = f32_values(&outs[0]);
+    for (&g, &w) in got.iter().zip(&[0.6f32, -0.7, -0.2, 0.4]) {
+        assert!(
+            (g - w).abs() < 1e-5,
+            "expected native linalg_inv result {w}, got {g} (fallback would have returned input)"
+        );
     }
 }

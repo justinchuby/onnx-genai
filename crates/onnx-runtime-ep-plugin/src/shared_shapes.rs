@@ -138,13 +138,6 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
             op,
             "CDist"
                 | "Inverse"
-                | "Cholesky"
-                | "TriangularSolve"
-                | "LuFactor"
-                | "LuSolve"
-                | "Qr"
-                | "Svd"
-                | "Eigh"
                 | "MultiHeadAttention"
                 | "PackedMultiHeadAttention"
                 | "PagedAttention"
@@ -158,6 +151,12 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
                 | "LinearAttention"
         )
         && opset == 1
+    {
+        return Some(&[]);
+    }
+    if node.domain() == onnx_runtime_ir::linalg_ops::TORCH_ATEN_DOMAIN
+        && onnx_runtime_ir::linalg_ops::OPS.contains(&op)
+        && opset == onnx_runtime_ir::linalg_ops::OPSET
     {
         return Some(&[]);
     }
