@@ -80,19 +80,21 @@ impl GatherShape {
 }
 
 /// Lower row selection without materializing a broadcast index tensor.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_checked(
     builder: &mut crate::drift::builder::Builder,
     node: &Node,
     opset: u64,
     inputs: &[crate::drift::builder::Value],
     shapes: &[Vec<usize>],
+    dtype: DataType,
     expected: &[usize],
     output: crate::drift::builder::Tensor,
 ) -> Result<(crate::drift::builder::Value, crate::drift::builder::Value)> {
     use crate::drift::builder::{Reduction, Scalar, Tensor};
     let invalid = || {
         EpError::KernelFailed(format!(
-            "Drift graph Gather cannot select rows for input shapes {shapes:?}, output {expected:?}, opset {opset}, and attributes {:?}; expected nonempty FP32 data and INT64 indices with bounded geometry",
+            "Drift graph Gather cannot select rows for dtype {dtype:?}, input shapes {shapes:?}, output {expected:?}, opset {opset}, and attributes {:?}; expected nonempty word-aligned FP32/FP16/BF16/INT64 data and INT64 indices with bounded geometry",
             node.attributes,
         ))
     };
@@ -102,17 +104,59 @@ pub(crate) fn emit_checked(
     let shape = GatherShape::parse(node, opset, shapes)
         .filter(|shape| shape.output == expected)
         .ok_or_else(invalid)?;
-    let [outer, rows, columns, count] = shape.geometry(DataType::Float32).ok_or_else(invalid)?;
-    if [outer, rows, columns, count].into_iter().any(|n| n <= 0) {
+    let (scalar, word_columns, vec_ty, zero_val) = match dtype {
+        DataType::Float32 => (
+            Scalar::F32,
+            shape.columns,
+            "float4",
+            "ucl::Init<float4>(0.0f)",
+        ),
+        DataType::Float16 | DataType::BFloat16
+            if cfg!(target_endian = "little") && shape.columns % 2 == 0 =>
+        {
+            (Scalar::I32, shape.columns / 2, "int4", "ucl::Init<int4>(0)")
+        }
+        DataType::Int64 if cfg!(target_endian = "little") => (
+            Scalar::I32,
+            shape.columns.checked_mul(2).ok_or_else(invalid)?,
+            "int4",
+            "ucl::Init<int4>(0)",
+        ),
+        _ => return Err(invalid()),
+    };
+    let (outer, rows, count) = (shape.outer, shape.rows, shape.indices);
+    if [outer, rows, word_columns, count]
+        .into_iter()
+        .any(|n| n <= 0)
+        || i64::from(outer) * i64::from(word_columns) * i64::from(rows.max(count))
+            > i64::from(i32::MAX - 3)
+    {
         return Err(invalid());
     }
-    let data = builder.reshape(data, [1, outer, rows, columns])?;
+    // Packed half-precision tables (e.g. BF16/FP16 embedding tables) already
+    // arrive as flat `[1, 1, 1, total_words]` I32 buffers. When each row is a
+    // whole number of 4-word slices, index them directly without emitting a
+    // multi-GB `builder.reshape` copy over the entire table.
+    let flat_half = matches!(dtype, DataType::Float16 | DataType::BFloat16)
+        && word_columns % 4 == 0
+        && data.shape() == [1, 1, 1, outer * rows * word_columns];
+    let data = if flat_half {
+        data.clone()
+    } else {
+        builder.reshape(data, [1, outer, rows, word_columns])?
+    };
     let indices = builder.reshape(
         indices,
         [1, 1, 1, count.checked_mul(2).ok_or_else(invalid)?],
     )?;
-    let selected = Tensor::new([1, outer, count, columns], Scalar::F32)?;
+    let selected = Tensor::new([1, outer, count, word_columns], scalar)?;
     let status = Tensor::new([1, 1, count, 1], Scalar::F32)?;
+    let read_expr = if flat_half {
+        let row_slices = word_columns / 4;
+        format!("args.data.Read(0, 0, (outer * {rows} + index) * {row_slices} + slice)")
+    } else {
+        "args.data.Read(index, outer, slice)".to_string()
+    };
     let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -125,10 +169,10 @@ MAIN_FUNCTION($0) {{
   int index = pair[lane];
   bool valid = pair[lane + 1] == (index < 0 ? -1 : 0) &&
       index >= -{rows} && index < {rows};
-  float4 value = ucl::Init<float4>(0.0f);
+  {vec_ty} value = {zero_val};
   if (valid) {{
     if (index < 0) index += {rows};
-    value = args.data.Read(index, outer, slice);
+    value = {read_expr};
   }}
   args.output.Write(value, row, outer, slice);
   if (outer == 0 && slice == 0) {{
@@ -144,7 +188,11 @@ MAIN_FUNCTION($0) {{
             &source,
             &[(c"data", &data), (c"indices", &indices)],
             &[(c"output", selected), (c"failed", status)],
-            Some([count as u32, outer as u32, (columns as u32).div_ceil(4)]),
+            Some([
+                count as u32,
+                outer as u32,
+                (word_columns as u32).div_ceil(4),
+            ]),
             None,
         )
     }?;

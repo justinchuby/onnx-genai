@@ -423,6 +423,16 @@ impl ShapeInference {
             };
         }
 
+        if domain == "pkg.nxrt._private.drift" && op == "HalfConv" {
+            return build_conv(node, input_shapes).unwrap_or_else(|| Self::Declined {
+                op_type: op.to_string(),
+                domain: domain.to_string(),
+                reason: DeclineReason::NodeNotShapeable(
+                    "HalfConv attributes/input shapes do not determine the output",
+                ),
+            });
+        }
+
         if let Some(shape_operands) = native_shape_operands(node) {
             return Self::NativeRegistry {
                 node: Box::new(node.clone()),

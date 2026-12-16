@@ -1002,6 +1002,7 @@ impl ExecutionProvider for DriftProvider {
             ));
         }
         if self.backend.builder_api.supports_subgroup() {
+            passes.push(Box::new(region::HalfConvFusion));
             passes.push(Box::new(
                 onnx_runtime_optimizer::transpose_matmul::TransposeMatMulFusion,
             ));
@@ -1057,11 +1058,43 @@ impl ExecutionProvider for DriftProvider {
     }
 
     fn admits_whole_partition(&self, graph: &onnx_runtime_ir::Graph) -> bool {
-        whole_partition_enabled()
-            && drift::graph::admits_source(graph)
-            && (whole_partition_strict()
-                || (self.backend.supports_whole_graph()
-                    && drift::graph::admits_default_whole_partition(graph)))
+        let trace = std::env::var_os("NXRT_DRIFT_METAL_TIMING").is_some();
+        if !whole_partition_enabled() {
+            return false;
+        }
+        if !drift::graph::admits_source(graph) {
+            if trace && graph.nodes().len() > 20 {
+                eprintln!(
+                    "drift-admits-whole-rejected stage=admits_source nodes={} detail={}",
+                    graph.nodes().len(),
+                    drift::graph::diagnose_source_rejection(graph)
+                );
+            }
+            return false;
+        }
+        if whole_partition_strict() {
+            return true;
+        }
+        if !self.backend.supports_whole_graph() {
+            if trace && graph.nodes().len() > 20 {
+                eprintln!(
+                    "drift-admits-whole-rejected stage=backend_supports_whole_graph nodes={}",
+                    graph.nodes().len()
+                );
+            }
+            return false;
+        }
+        if !drift::graph::admits_default_whole_partition(graph) {
+            if trace && graph.nodes().len() > 20 {
+                eprintln!(
+                    "drift-admits-whole-rejected stage=admits_default_whole_partition nodes={} detail={}",
+                    graph.nodes().len(),
+                    drift::graph::diagnose_default_rejection(graph)
+                );
+            }
+            return false;
+        }
+        true
     }
 
     fn compile_claimed_partition(
@@ -1081,7 +1114,15 @@ impl ExecutionProvider for DriftProvider {
         match drift::graph::prepare(self.backend.primitive_api.clone(), graph) {
             Ok(kernel) => Ok(Some(kernel)),
             Err(err) if whole_partition_strict() => Err(err),
-            Err(_) => Ok(None),
+            Err(err) => {
+                if std::env::var_os("NXRT_DRIFT_METAL_TIMING").is_some() {
+                    eprintln!(
+                        "drift-whole-partition-declined nodes={} reason={err}",
+                        graph.nodes().len()
+                    );
+                }
+                Ok(None)
+            }
         }
     }
 
@@ -1406,6 +1447,28 @@ impl ExecutionProvider for DriftProvider {
             } else {
                 KernelMatch::unsupported(
                     "SampleLogits requires single-row FP32 logits and [6] FP32 params",
+                )
+            };
+        }
+        if region::is_half_conv(node) {
+            if !self.backend.builder_api.supports_subgroup() {
+                return KernelMatch::unsupported(
+                    "ML Drift HalfConv requires subgroup Metal support",
+                );
+            }
+            return if region::supports_half_conv(node, shapes, dtypes) {
+                KernelMatch::Supported {
+                    workspace_planning: WorkspacePlanning::Metadata,
+                    cost: onnx_runtime_ep_api::Cost::ZERO,
+                    required_input_layouts: Some(vec![
+                        TensorLayout::contiguous();
+                        node.inputs().len()
+                    ]),
+                    output_layouts: vec![TensorLayout::contiguous()],
+                }
+            } else {
+                KernelMatch::unsupported(
+                    "ML Drift HalfConv requires rank-5 FP32 activation and word-aligned BF16/FP16 Conv3d weights",
                 )
             };
         }
@@ -1978,6 +2041,11 @@ impl ExecutionProvider for DriftProvider {
                 ).is_some_and(|transpose| transpose.admits(dtypes))),
                 "ML Drift Transpose needs a valid permutation and supported storage",
             ))
+        } else if node.is_default_domain() && node.op_type == "Conv" {
+            Some((
+                region::supports_conv(node, opset, shapes, dtypes),
+                "ML Drift Conv requires rank 3–5 FP32 data, matching weights, and supported padding/stride/dilation attributes",
+            ))
         } else if node.is_default_domain() && node.op_type == "Pad" {
             Some((
                 onnx_runtime_ir::pad::Parameters::parse(node, opset)
@@ -2321,6 +2389,20 @@ impl ExecutionProvider for DriftProvider {
         }
         if sample_logits::matches(node) {
             return sample_logits::prepare(node, Arc::clone(&self.backend));
+        }
+        if region::is_half_conv(node) {
+            let backend = Arc::clone(&self.backend);
+            let node = node.clone();
+            let mapped: &'static [usize] = if backend.supports_mapped_run() {
+                &[1]
+            } else {
+                &[]
+            };
+            return Ok(runtime_geometry::prepare_mapped(
+                "HalfConv",
+                mapped,
+                move |shapes| region::compile_half_conv3d(&node, &backend, shapes),
+            ));
         }
         if packed_matmul::parallel::matches(node) {
             return packed_matmul::parallel::prepare(node, Arc::clone(&self.backend));
@@ -2690,6 +2772,22 @@ impl ExecutionProvider for DriftProvider {
         }
         if let Some(convolution) = region::Conv3d::new(node, opset, shapes) {
             return convolution.compile(&self.backend, shapes);
+        }
+        if node.is_default_domain() && node.op_type == "Conv" {
+            let backend = Arc::clone(&self.backend);
+            let node = node.clone();
+            return Ok(runtime_geometry::prepare("Conv", move |shapes| {
+                if let Some(convolution) = region::Conv2d::new(&node, opset, shapes) {
+                    return convolution.compile(&backend, shapes);
+                }
+                if let Some(convolution) = region::Conv3d::new(&node, opset, shapes) {
+                    return convolution.compile(&backend, shapes);
+                }
+                Err(EpError::KernelFailed(format!(
+                    "ML Drift Conv does not support concrete shapes {shapes:?} and attributes {:?}",
+                    node.attributes
+                )))
+            }));
         }
         if let Some(permutation) = transpose::FlatTranspose::space_depth(node, opset, shapes) {
             return Ok(permutation.prepare(Arc::clone(&self.backend), None));

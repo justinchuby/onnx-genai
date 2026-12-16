@@ -43,6 +43,7 @@ public:
 struct HostImportCache {
   std::mutex mutex;
   std::map<std::pair<size_t, size_t>, std::shared_ptr<void>> ranges;
+  std::map<std::pair<size_t, size_t>, std::shared_ptr<void>> aligned_copies;
   // Access is serialized by the owning FFI device.
   std::map<HostImportBinding *, std::weak_ptr<HostImportBinding>> bindings;
 };

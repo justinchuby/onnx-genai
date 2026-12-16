@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <deque>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <queue>
@@ -19,6 +20,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <sys/mman.h>
@@ -186,6 +188,19 @@ struct MetalDevice {
   id<MTLResidencySet> slab_residency_set API_AVAILABLE(macos(15.0), ios(18.0), tvos(18.0)) = nil;
 #endif
   std::unordered_map<const void *, size_t> resident_slab_counts;
+  // Deduplicate immutable NoCopy slabs and aligned fallback buffers across
+  // graphs/sessions sharing the same mapped weight shards on this device.
+  // Ownership stays in each importer's HostImportCache; weak references drop
+  // automatically once the last owning import releases.
+  std::mutex shared_slabs_mutex;
+  std::map<std::tuple<const void *, size_t, bool>, std::weak_ptr<void>> shared_slabs;
+  // Bounded pool of large (>= 4 MiB) transient staging buffers shared across
+  // single-op executables so dozens of Conv/VAE kernels do not retain separate
+  // multi-hundred-MB staging allocations simultaneously. Stores raw MTLBuffer
+  // handles (not MetalSharedTensor) to avoid a strong reference cycle with
+  // MetalDevice.
+  std::mutex staging_pool_mutex;
+  std::vector<id<MTLBuffer>> staging_pool;
   // Steady-clock nanosecond timestamp before which the next GPU submission
   // should briefly wait after a heavy forward (>= 20 ms GPU time), giving
   // macOS WindowServer an uncontended compositing window without holding
@@ -776,30 +791,43 @@ struct MetalUpload {
 };
 
 struct CachedSlab {
+  using RegistryKey = std::tuple<const void *, size_t, bool>;
   std::shared_ptr<MetalDevice> device;
   id<MTLBuffer> buffer = nil;
-  CachedSlab(std::shared_ptr<MetalDevice> dev, id<MTLBuffer> buf)
-      : device(std::move(dev)), buffer(buf) {
+  std::optional<RegistryKey> registry_key;
+  CachedSlab(std::shared_ptr<MetalDevice> dev, id<MTLBuffer> buf,
+             std::optional<RegistryKey> key = std::nullopt)
+      : device(std::move(dev)), buffer(buf), registry_key(std::move(key)) {
     if (device && buffer) device->PinSlab(buffer);
   }
   CachedSlab(const CachedSlab &) = delete;
   CachedSlab &operator=(const CachedSlab &) = delete;
   ~CachedSlab() {
-    if (device && buffer) device->UnpinSlab(buffer);
+    if (device) {
+      if (registry_key) {
+        std::lock_guard<std::mutex> lock(device->shared_slabs_mutex);
+        auto it = device->shared_slabs.find(*registry_key);
+        if (it != device->shared_slabs.end() && it->second.expired()) {
+          device->shared_slabs.erase(it);
+        }
+      }
+      if (buffer) device->UnpinSlab(buffer);
+    }
   }
 };
 
 struct ImportedInput {
   id<MTLBuffer> buffer;
   size_t offset;
+  bool copied_fallback = false;
 };
 
 // Metal only accepts complete pages. When a shared HostImportCache owns a
-// mapped file (e.g. a GGUF shard), wrap the whole mapping (or maxBufferLength
-// page-aligned slab) in a single NoCopy MTLBuffer and address each tensor via
-// its 64-bit byte offset. Avoiding hundreds of distinct NoCopy MTLBuffers over
-// the same mmap eliminates severe Apple Paravirtual Metal resource-table
-// thrashing under large KV working sets.
+// mapped file (e.g. a GGUF or safetensors shard), wrap the whole mapping (or
+// maxBufferLength page-aligned slab) in a single shared NoCopy MTLBuffer and
+// address each tensor via its 64-bit byte offset. Deduplicating slabs on
+// MetalDevice prevents multi-component workflows sharing the same shards from
+// pinning overlapping 4 GiB MTLBuffers in MTLResidencySet.
 std::optional<ImportedInput> ImportFlatInput(
     const std::shared_ptr<MetalDevice> &metal_device,
     const MappedInput &mapping, const void *input, size_t bytes) {
@@ -844,6 +872,15 @@ std::optional<ImportedInput> ImportFlatInput(
     }
   }
 
+  // Hint only the actual requested tensor pages rather than the full 4 GiB
+  // shard slab so multi-component shards do not fault unused tensors into RSS.
+  const auto *tensor_pages =
+      static_cast<const uint8_t *>(mapping.base) + page_start;
+  if (page_end > page_start) {
+    (void)madvise(const_cast<uint8_t *>(tensor_pages), page_end - page_start,
+                  MADV_WILLNEED);
+  }
+
   auto try_import_window = [&](size_t win_start, size_t win_len) -> std::optional<ImportedInput> {
     if (win_len == 0) return std::nullopt;
     std::unique_lock<std::mutex> lock;
@@ -853,25 +890,49 @@ std::optional<ImportedInput> ImportFlatInput(
       const auto it = (*mapping.cache)->ranges.find(key);
       if (it != (*mapping.cache)->ranges.end()) {
         auto cached = std::static_pointer_cast<CachedSlab>(it->second);
-        return ImportedInput{cached->buffer, offset - win_start};
+        return ImportedInput{cached->buffer, offset - win_start, false};
       }
     }
     const auto *start = static_cast<const uint8_t *>(mapping.base) + win_start;
-    // Hint the OS asynchronously to fault mapped weight pages before the GPU
-    // command buffer touches this NoCopy slab, reducing cold first-request
-    // page-wiring stalls across GGUF/ONNX/safetensors architectures.
-    (void)madvise(const_cast<uint8_t *>(start), win_len, MADV_WILLNEED);
+    if (mapping.cache) {
+      const CachedSlab::RegistryKey dev_key{start, win_len, false};
+      {
+        std::lock_guard<std::mutex> dev_lock(metal_device->shared_slabs_mutex);
+        auto it = metal_device->shared_slabs.find(dev_key);
+        if (it != metal_device->shared_slabs.end()) {
+          if (auto existing = std::static_pointer_cast<CachedSlab>(it->second.lock())) {
+            (*mapping.cache)->ranges.emplace(key, existing);
+            return ImportedInput{existing->buffer, offset - win_start, false};
+          }
+        }
+      }
+      id<MTLBuffer> borrowed =
+          [device newBufferWithBytesNoCopy:const_cast<uint8_t *>(start)
+                                   length:win_len
+                                  options:MTLResourceStorageModeShared
+                              deallocator:nil];
+      if (!borrowed) return std::nullopt;
+      std::shared_ptr<CachedSlab> slab;
+      {
+        std::lock_guard<std::mutex> dev_lock(metal_device->shared_slabs_mutex);
+        auto &slot = metal_device->shared_slabs[dev_key];
+        if (auto existing = std::static_pointer_cast<CachedSlab>(slot.lock())) {
+          slab = std::move(existing);
+        } else {
+          slab = std::make_shared<CachedSlab>(metal_device, borrowed, dev_key);
+          slot = slab;
+        }
+      }
+      (*mapping.cache)->ranges.emplace(key, slab);
+      return ImportedInput{slab->buffer, offset - win_start, false};
+    }
     id<MTLBuffer> borrowed =
         [device newBufferWithBytesNoCopy:const_cast<uint8_t *>(start)
                                  length:win_len
                                 options:MTLResourceStorageModeShared
                             deallocator:nil];
     if (!borrowed) return std::nullopt;
-    if (mapping.cache) {
-      auto slab = std::make_shared<CachedSlab>(metal_device, borrowed);
-      (*mapping.cache)->ranges.emplace(key, std::move(slab));
-    }
-    return ImportedInput{borrowed, offset - win_start};
+    return ImportedInput{borrowed, offset - win_start, false};
   };
 
   if (auto imported = try_import_window(window_start, window_len)) {
@@ -881,6 +942,64 @@ std::optional<ImportedInput> ImportFlatInput(
     return try_import_window(page_start, page_end - page_start);
   }
   return std::nullopt;
+}
+
+// When an immutable mapped input cannot be bound directly as NoCopy (e.g., an
+// 8-byte-aligned safetensors shard with data % 16 == 8, or a tensor touching
+// the shard's trailing partial page), materialize one 16-byte-aligned shared
+// MTLBuffer per (address, bytes) on MetalDevice so multiple graphs/components
+// share a single copy instead of duplicating multi-GB owned ports.
+std::optional<ImportedInput> ImportAlignedCopy(
+    const std::shared_ptr<MetalDevice> &metal_device,
+    const MappedInput &mapping, const void *input, size_t bytes) {
+  if (!mapping.cache || bytes == 0) return std::nullopt;
+  id<MTLDevice> device = metal_device->device;
+  if (bytes > static_cast<size_t>(device.maxBufferLength)) return std::nullopt;
+  const uintptr_t base = reinterpret_cast<uintptr_t>(mapping.base);
+  const uintptr_t data = reinterpret_cast<uintptr_t>(input);
+  if (data < base) return std::nullopt;
+  const size_t offset = data - base;
+  if (offset > mapping.bytes || bytes > mapping.bytes - offset)
+    return std::nullopt;
+
+  const auto key = std::make_pair(offset, bytes);
+  std::unique_lock<std::mutex> lock((*mapping.cache)->mutex);
+  if (const auto it = (*mapping.cache)->aligned_copies.find(key);
+      it != (*mapping.cache)->aligned_copies.end()) {
+    auto cached = std::static_pointer_cast<CachedSlab>(it->second);
+    return ImportedInput{cached->buffer, 0, false};
+  }
+  const CachedSlab::RegistryKey dev_key{input, bytes, true};
+  {
+    std::lock_guard<std::mutex> dev_lock(metal_device->shared_slabs_mutex);
+    auto it = metal_device->shared_slabs.find(dev_key);
+    if (it != metal_device->shared_slabs.end()) {
+      if (auto existing = std::static_pointer_cast<CachedSlab>(it->second.lock())) {
+        (*mapping.cache)->aligned_copies.emplace(key, existing);
+        return ImportedInput{existing->buffer, 0, false};
+      }
+    }
+  }
+  id<MTLBuffer> aligned =
+      [device newBufferWithBytes:input
+                          length:bytes
+                         options:MTLResourceStorageModeShared];
+  if (!aligned) return std::nullopt;
+  std::shared_ptr<CachedSlab> slab;
+  bool copied = false;
+  {
+    std::lock_guard<std::mutex> dev_lock(metal_device->shared_slabs_mutex);
+    auto &slot = metal_device->shared_slabs[dev_key];
+    if (auto existing = std::static_pointer_cast<CachedSlab>(slot.lock())) {
+      slab = std::move(existing);
+    } else {
+      slab = std::make_shared<CachedSlab>(metal_device, aligned, dev_key);
+      slot = slab;
+      copied = true;
+    }
+  }
+  (*mapping.cache)->aligned_copies.emplace(key, slab);
+  return ImportedInput{slab->buffer, 0, copied};
 }
 
 // Restore the graph's own descriptor before the borrowed mapping expires.
@@ -1365,6 +1484,19 @@ public:
           self.shared_input_lookup_.clear();
           self.retained_shared_inputs_.clear();
           self.retained_shared_outputs_.clear();
+          constexpr size_t kPoolThresholdBytes = 4ull * 1024 * 1024;
+          for (auto &staging : self.output_staging_) {
+            if (staging && staging->buffer.length >= kPoolThresholdBytes) {
+              self.ReturnPooledStaging(std::move(staging));
+            }
+          }
+          if (self.copied_imports_.empty()) {
+            for (auto &staging : self.input_staging_) {
+              if (staging && staging->buffer.length >= kPoolThresholdBytes) {
+                self.ReturnPooledStaging(std::move(staging));
+              }
+            }
+          }
         }
       } scratch_guard{*this};
       auto &retained_shared_inputs = retained_shared_inputs_;
@@ -1467,6 +1599,9 @@ public:
           auto imported = mapping ? ImportFlatInput(device_, *mapping,
                                                     inputs[i], bytes)
                                   : std::nullopt;
+          if (!imported && mapping && mapping->cache) {
+            imported = ImportAlignedCopy(device_, *mapping, inputs[i], bytes);
+          }
           if (imported) {
             std::shared_ptr<MappedTensorBinding> persistent;
             if (mapping && mapping->cache) {
@@ -1497,6 +1632,10 @@ public:
                           nil, descriptor, &idle));
               }
               ext->mapped = std::move(persistent);
+            }
+            if (trace && imported->copied_fallback) {
+              host_input_bytes += bytes;
+              host_mapped_fallback_bytes += bytes;
             }
             mapped_inputs += mapping != nullptr;
             continue;
@@ -2356,9 +2495,38 @@ private:
     ext.shared = std::move(persistent);
   }
 
+  void ReturnPooledStaging(std::shared_ptr<MetalSharedTensor> staging) {
+    if (!staging || !staging->buffer) return;
+    id<MTLBuffer> buffer = staging->buffer;
+    staging.reset();
+    constexpr size_t kMaxPooledBuffers = 4;
+    constexpr size_t kMaxPooledBytes = 512ull * 1024 * 1024;
+    std::lock_guard<std::mutex> lock(device_->staging_pool_mutex);
+    size_t total = buffer.length;
+    for (id<MTLBuffer> entry : device_->staging_pool) {
+      total += entry.length;
+    }
+    if (device_->staging_pool.size() < kMaxPooledBuffers && total <= kMaxPooledBytes) {
+      device_->staging_pool.push_back(buffer);
+    }
+  }
+
   void EnsureStaging(size_t bytes, std::shared_ptr<MetalSharedTensor> &staging) {
     if (staging && staging->buffer.length == bytes) return;
     staging.reset();
+    constexpr size_t kPoolThresholdBytes = 4ull * 1024 * 1024;
+    if (bytes >= kPoolThresholdBytes) {
+      std::lock_guard<std::mutex> lock(device_->staging_pool_mutex);
+      for (auto it = device_->staging_pool.begin();
+           it != device_->staging_pool.end(); ++it) {
+        if ((*it).length == bytes) {
+          id<MTLBuffer> buffer = *it;
+          device_->staging_pool.erase(it);
+          staging = std::make_shared<MetalSharedTensor>(device_, buffer);
+          return;
+        }
+      }
+    }
     id<MTLBuffer> buffer =
         [device_->device newBufferWithLength:bytes
                                      options:MTLResourceStorageModeShared];

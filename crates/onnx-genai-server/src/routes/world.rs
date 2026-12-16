@@ -1670,21 +1670,25 @@ pub(crate) fn build_world_execution_request(
         ));
     }
     if let Some(binding) = &program.width
-        && let Some(w) = params.width
+        && let Some(w) = params
+            .width
+            .map(i64::from)
+            .or_else(|| WorldWorkflowProgram::default_i64(Some(binding)))
     {
         inputs.push((
             binding.name.clone(),
-            scalar_i64(binding, i64::from(w))
-                .map_err(|e| ApiError::invalid_request(format!("{e:#}")))?,
+            scalar_i64(binding, w).map_err(|e| ApiError::invalid_request(format!("{e:#}")))?,
         ));
     }
     if let Some(binding) = &program.height
-        && let Some(h) = params.height
+        && let Some(h) = params
+            .height
+            .map(i64::from)
+            .or_else(|| WorldWorkflowProgram::default_i64(Some(binding)))
     {
         inputs.push((
             binding.name.clone(),
-            scalar_i64(binding, i64::from(h))
-                .map_err(|e| ApiError::invalid_request(format!("{e:#}")))?,
+            scalar_i64(binding, h).map_err(|e| ApiError::invalid_request(format!("{e:#}")))?,
         ));
     }
     if let Some(binding) = &program.num_frames

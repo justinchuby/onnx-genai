@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn is_cast_like(node: &Node, opset: u64) -> bool {
+pub(crate) fn is_cast_like(node: &Node, opset: u64) -> bool {
     node.is_default_domain()
         && node.op_type == "CastLike"
         && opset >= 15
