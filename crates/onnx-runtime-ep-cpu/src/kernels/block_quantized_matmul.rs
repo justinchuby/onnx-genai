@@ -3250,11 +3250,14 @@ pub(super) unsafe fn project_q8_0_f32_neon(
     const STACK_BLOCKS: usize = 512; // covers k <= 16384 with zero heap allocs
     let blocks = k / Q8_0_QK;
     let row_stride = blocks * Q8_0_BLOCK_BYTES;
-    let threads = rayon::current_num_threads().max(1);
+    let threads = crate::kernels::decoded_projection::active_projection_pool_width().max(1);
     let has_fp16 = std::arch::is_aarch64_feature_detected!("fp16");
     let has_dotprod = has_fp16 && std::arch::is_aarch64_feature_detected!("dotprod");
-    let chunk_cols = n.div_ceil(threads * 4).next_multiple_of(4).clamp(16, 256);
-    let parallel = n.saturating_mul(k) >= 32 * 1024 && threads > 1;
+    let chunk_cols = n.div_ceil(threads * 4).next_multiple_of(8).clamp(16, 256);
+    let parallel = n.saturating_mul(k) >= 32 * 1024
+        && threads > 1
+        && crate::task_runtime::caller_has_standard_fp_mode()
+        && !crate::task_runtime::in_task();
     if rows >= 2 && has_dotprod && n >= 16 {
         // Multi-token prefill: quantize all activation rows once, then run a
         // single parallel pass over 32-column (128-byte cache-line-aligned) tiles
@@ -3363,10 +3366,14 @@ pub(super) unsafe fn project_q8_0_f32_neon(
                 }
             };
             if parallel && num_tiles > 1 {
-                if let Some(spmd) = crate::decode_spmd::pools() {
-                    spmd.dispatch_index_tasks(num_tiles, &run_tile);
-                } else {
+                if crate::kernels::decoded_projection::in_explicit_rayon_pool() {
                     (0..num_tiles).into_par_iter().for_each(run_tile);
+                } else {
+                    crate::task_runtime::for_each_range(num_tiles, 1, |start, end| {
+                        for tile in start..end {
+                            run_tile(tile);
+                        }
+                    });
                 }
             } else {
                 for tile in 0..num_tiles {
@@ -3518,15 +3525,29 @@ pub(super) unsafe fn project_q8_0_f32_neon(
             }
         };
         if parallel {
-            if let Some(spmd) = crate::decode_spmd::pools() {
-                let grain = if y.len() <= 512 { 4 } else { 8 };
-                spmd.dispatch_output_rows_indexed(y, grain, &|_worker, col_start, dst| {
-                    compute_chunk(col_start, dst);
-                });
-            } else {
-                y.par_chunks_mut(chunk_cols)
-                    .enumerate()
-                    .for_each(|(chunk, dst)| compute_chunk(chunk * chunk_cols, dst));
+            // Split strictly on 8-column boundaries so every interior chunk
+            // takes the same SDOT8 path as serial execution (no thread-count-
+            // dependent SDOT8/SDOT4 rounding drift).
+            let aligned = (y.len() / 8) * 8;
+            let (y_aligned, y_tail) = y.split_at_mut(aligned);
+            if !y_aligned.is_empty() {
+                if crate::kernels::decoded_projection::in_explicit_rayon_pool() {
+                    y_aligned
+                        .par_chunks_mut(chunk_cols)
+                        .enumerate()
+                        .for_each(|(chunk, dst)| compute_chunk(chunk * chunk_cols, dst));
+                } else {
+                    let min_groups = (chunk_cols / 8).max(1);
+                    crate::task_runtime::chunk_runs_mut(
+                        y_aligned,
+                        8,
+                        min_groups,
+                        |first_group, dst| compute_chunk(first_group * 8, dst),
+                    );
+                }
+            }
+            if !y_tail.is_empty() {
+                compute_chunk(aligned, y_tail);
             }
         } else {
             compute_chunk(0, y);

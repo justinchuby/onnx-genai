@@ -242,46 +242,11 @@ pub(super) fn dense_storage<T: crate::dtype::NumericElem>(
 
 // ─── Parallel dispatch guard ────────────────────────────────────────────────
 
-#[cfg(all(target_arch = "aarch64", not(miri)))]
-#[inline]
-fn caller_has_standard_fp_mode() -> bool {
-    let fpcr: u64;
-    // SAFETY: `mrs fpcr` is an unprivileged EL0 register read on AArch64.
-    unsafe {
-        std::arch::asm!("mrs {}, fpcr", out(reg) fpcr, options(nomem, nostack, preserves_flags));
-    }
-    // RMode[23:22], FZ[24], DN[25], AHP[26], FZ16[19], AH[1], FIZ[0] must all be 0.
-    (fpcr & ((3 << 22) | (1 << 24) | (1 << 25) | (1 << 26) | (1 << 19) | (1 << 1) | 1)) == 0
-}
-
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-#[inline]
-fn caller_has_standard_fp_mode() -> bool {
-    let mut mxcsr = 0u32;
-    // SAFETY: `stmxcsr` stores the calling thread's 32-bit MXCSR to a valid
-    // aligned stack slot (SSE2 is baseline on x86_64).
-    unsafe {
-        std::arch::asm!(
-            "stmxcsr [{}]",
-            in(reg) &mut mxcsr,
-            options(nostack, preserves_flags),
-        );
-    }
-    // DAZ[6], RC[14:13] (RNE == 0), and FTZ[15] must all be 0.
-    (mxcsr & ((1 << 6) | (3 << 13) | (1 << 15))) == 0
-}
-
-#[cfg(all(not(target_arch = "aarch64"), not(target_arch = "x86_64"), not(miri)))]
-#[inline]
-fn caller_has_standard_fp_mode() -> bool {
-    true
-}
-
 #[cfg(not(miri))]
 #[inline]
 fn should_parallelize(len: usize) -> bool {
     len >= MIN_PARALLEL_DENSE_ELEMS
-        && caller_has_standard_fp_mode()
+        && crate::task_runtime::caller_has_standard_fp_mode()
         && !crate::task_runtime::in_task()
         && !crate::kernels::decoded_projection::in_explicit_rayon_pool()
 }

@@ -1594,39 +1594,25 @@ fn dispatch_batch_chunks<T: Send + Sync, F: Fn(usize, &mut [T]) + Sync>(
     run_batch: F,
 ) {
     #[cfg(not(miri))]
+    if n >= 262_144
+        && batch >= 4
+        && batch_stride > 0
+        && crate::task_runtime::caller_has_standard_fp_mode()
+        && !crate::task_runtime::in_task()
     {
-        use rayon::prelude::*;
-        if n >= 262_144 && batch >= 4 {
-            if let Some(spmd) = crate::decode_spmd::pools() {
-                struct MutPtr<U>(*mut U);
-                impl<U> MutPtr<U> {
-                    #[inline]
-                    fn ptr(&self) -> *mut U {
-                        self.0
-                    }
+        if crate::kernels::decoded_projection::in_explicit_rayon_pool() {
+            use rayon::prelude::*;
+            out.par_chunks_exact_mut(batch_stride)
+                .enumerate()
+                .for_each(|(b, out_b)| run_batch(b, out_b));
+        } else {
+            crate::task_runtime::chunk_runs_mut(out, batch_stride, 1, |first_batch, chunk| {
+                for (offset, out_b) in chunk.chunks_exact_mut(batch_stride).enumerate() {
+                    run_batch(first_batch + offset, out_b);
                 }
-                // SAFETY: each `b` accesses a strictly disjoint `[b*batch_stride..(b+1)*batch_stride]` slice.
-                unsafe impl<U: Send> Send for MutPtr<U> {}
-                unsafe impl<U: Sync> Sync for MutPtr<U> {}
-                let out_ptr = MutPtr(out.as_mut_ptr());
-                spmd.dispatch_index_tasks(batch, &|b| {
-                    let out_b = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            out_ptr.ptr().add(b * batch_stride),
-                            batch_stride,
-                        )
-                    };
-                    run_batch(b, out_b);
-                });
-                return;
-            }
-            if rayon::current_num_threads() > 1 {
-                out.par_chunks_exact_mut(batch_stride)
-                    .enumerate()
-                    .for_each(|(b, out_b)| run_batch(b, out_b));
-                return;
-            }
+            });
         }
+        return;
     }
     #[cfg(miri)]
     let _ = (batch, n);
