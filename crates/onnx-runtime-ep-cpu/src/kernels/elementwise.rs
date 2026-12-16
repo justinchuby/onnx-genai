@@ -362,6 +362,186 @@ fn ptr_valid_for_nonempty(ptr: *const u8, align: usize) -> bool {
 /// [`broadcast_apply`] path, which recomputes a multi-axis source index for
 /// every element and allocates an accumulator plus dense staging buffers.
 ///
+#[inline]
+fn strides_match_nonunit(shape: &[usize], a: &[i64], b: &[i64]) -> bool {
+    a.len() == shape.len()
+        && b.len() == shape.len()
+        && shape
+            .iter()
+            .enumerate()
+            .all(|(i, &dim)| dim <= 1 || a[i] == b[i])
+}
+
+#[inline]
+fn row_strided_layout(shape: &[usize], strides: &[i64]) -> Option<(usize, usize, usize)> {
+    if shape.len() != strides.len() || shape.contains(&0) {
+        return None;
+    }
+    let mut cols = 1usize;
+    let mut idx = shape.len();
+    while idx > 0 {
+        idx -= 1;
+        let dim = shape[idx];
+        if dim == 1 {
+            continue;
+        }
+        let stride = usize::try_from(strides[idx]).ok()?;
+        if stride == cols {
+            cols = cols.checked_mul(dim)?;
+        } else {
+            let row_stride = stride;
+            if row_stride < cols {
+                return None;
+            }
+            let mut rows = dim;
+            let mut expected = row_stride.checked_mul(dim)?;
+            while idx > 0 {
+                idx -= 1;
+                let outer_dim = shape[idx];
+                if outer_dim == 1 {
+                    continue;
+                }
+                if usize::try_from(strides[idx]).ok()? != expected {
+                    return None;
+                }
+                rows = rows.checked_mul(outer_dim)?;
+                expected = expected.checked_mul(outer_dim)?;
+            }
+            return Some((rows, cols, row_stride));
+        }
+    }
+    Some((1, cols, cols))
+}
+
+/// Fast path for same-shape Float32 binary ops where one or both inputs are
+/// 2D row-strided (e.g. `Mul(Swish(gate), Slice(ffn_up))` on Phi-4 prefill).
+fn binary_row_strided_f32(op: BinOp, inputs: &[TensorView], output: &mut TensorMut) -> bool {
+    if output.dtype != DataType::Float32
+        || inputs.len() != 2
+        || inputs[0].dtype != DataType::Float32
+        || inputs[1].dtype != DataType::Float32
+        || inputs[0].shape != output.shape
+        || inputs[1].shape != output.shape
+        || !output.device.is_host_accessible()
+        || !inputs[0].device.is_host_accessible()
+        || !inputs[1].device.is_host_accessible()
+        || output.validate().is_err()
+        || inputs[0].validate().is_err()
+        || inputs[1].validate().is_err()
+        || !output.is_contiguous()
+    {
+        return false;
+    }
+    let n = output.numel();
+    if n == 0 {
+        return true;
+    }
+    let Some((r0, c0, s0)) = row_strided_layout(inputs[0].shape, inputs[0].strides) else {
+        return false;
+    };
+    let Some((r1, c1, s1)) = row_strided_layout(inputs[1].shape, inputs[1].strides) else {
+        return false;
+    };
+    // Align row/col splits: if one operand is fully contiguous (r==1) and the
+    // other has r>1 rows of width c, reinterpret the contiguous one as (r, c, c).
+    let (rows, cols, lhs_stride, rhs_stride) = if r0 == r1 && c0 == c1 {
+        (r0, c0, s0, s1)
+    } else if r0 == 1 && r1 * c1 == c0 {
+        (r1, c1, c1, s1)
+    } else if r1 == 1 && r0 * c0 == c1 {
+        (r0, c0, s0, c0)
+    } else {
+        return false;
+    };
+    let lhs_ptr = inputs[0].data_ptr::<f32>();
+    let rhs_ptr = inputs[1].data_ptr::<f32>();
+    let out_ptr = output.data_ptr_mut::<f32>();
+    let elem_align = std::mem::align_of::<f32>();
+    if !ptr_valid_for_nonempty(lhs_ptr.cast(), elem_align)
+        || !ptr_valid_for_nonempty(rhs_ptr.cast(), elem_align)
+        || !ptr_valid_for_nonempty(out_ptr.cast_const().cast(), elem_align)
+    {
+        return false;
+    }
+    let span_elems = |stride: usize| {
+        rows.checked_sub(1)
+            .and_then(|r| r.checked_mul(stride))
+            .and_then(|off| off.checked_add(cols))
+    };
+    let Some(lhs_span) = span_elems(lhs_stride) else {
+        return false;
+    };
+    let Some(rhs_span) = span_elems(rhs_stride) else {
+        return false;
+    };
+    let elem_size = std::mem::size_of::<f32>();
+    let Some(out_range) = checked_host_byte_range(out_ptr.cast_const().cast(), n, elem_size) else {
+        return false;
+    };
+    let Some(lhs_range) = checked_host_byte_range(lhs_ptr.cast(), lhs_span, elem_size) else {
+        return false;
+    };
+    let Some(rhs_range) = checked_host_byte_range(rhs_ptr.cast(), rhs_span, elem_size) else {
+        return false;
+    };
+    if (out_range.start < lhs_range.end && lhs_range.start < out_range.end)
+        || (out_range.start < rhs_range.end && rhs_range.start < out_range.end)
+    {
+        return false;
+    }
+    let lhs_addr = lhs_ptr as usize;
+    let rhs_addr = rhs_ptr as usize;
+    let out_addr = out_ptr as usize;
+    let run_rows = |start_row: usize, end_row: usize| {
+        for r in start_row..end_row {
+            // SAFETY: disjoint non-overlapping host f32 rows verified above.
+            let lhs = unsafe {
+                std::slice::from_raw_parts((lhs_addr as *const f32).add(r * lhs_stride), cols)
+            };
+            let rhs = unsafe {
+                std::slice::from_raw_parts((rhs_addr as *const f32).add(r * rhs_stride), cols)
+            };
+            let out = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (out_addr as *mut MaybeUninit<f32>).add(r * cols),
+                    cols,
+                )
+            };
+            match op {
+                BinOp::Sum => {
+                    for ((o, &a), &b) in out.iter_mut().zip(lhs).zip(rhs) {
+                        o.write(a + b);
+                    }
+                }
+                BinOp::Sub => {
+                    for ((o, &a), &b) in out.iter_mut().zip(lhs).zip(rhs) {
+                        o.write(a - b);
+                    }
+                }
+                BinOp::Mul => {
+                    for ((o, &a), &b) in out.iter_mut().zip(lhs).zip(rhs) {
+                        o.write(a * b);
+                    }
+                }
+                BinOp::Div => {
+                    for ((o, &a), &b) in out.iter_mut().zip(lhs).zip(rhs) {
+                        o.write(a / b);
+                    }
+                }
+                _ => unreachable!("binary_row_strided_f32 only runs on Sum/Sub/Mul/Div"),
+            }
+        }
+    };
+    #[cfg(not(miri))]
+    if rows > 1 && n >= 65_536 && !crate::kernels::decoded_projection::in_explicit_rayon_pool() {
+        let grain = (16_384 / cols.max(1)).max(1);
+        crate::task_runtime::for_each_range(rows, grain, run_rows);
+        return true;
+    }
+    run_rows(0, rows);
+    true
+}
+
 /// Byte-identical to the general path: each element uses the same
 /// `to_acc`/`from_acc` rounding and the same [`BinOp::apply`] combiner. Covers
 /// every numeric dtype (f16/bf16 previously fell to the slow path since the old
@@ -375,18 +555,21 @@ fn binary_contiguous(op: BinOp, inputs: &[TensorView], output: &mut TensorMut) -
         || inputs[1].dtype != output.dtype
         || inputs[0].shape != output.shape
         || inputs[1].shape != output.shape
-        || inputs[0].strides != output.strides
-        || inputs[1].strides != output.strides
         || !output.device.is_host_accessible()
         || !inputs[0].device.is_host_accessible()
         || !inputs[1].device.is_host_accessible()
         || output.validate().is_err()
         || inputs[0].validate().is_err()
         || inputs[1].validate().is_err()
-        || !onnx_runtime_ir::is_dense(output.shape, output.strides)
-        || has_negative_stride(output.shape, output.strides)
     {
         return false;
+    }
+    let same_dense = strides_match_nonunit(output.shape, inputs[0].strides, output.strides)
+        && strides_match_nonunit(output.shape, inputs[1].strides, output.strides)
+        && onnx_runtime_ir::is_dense(output.shape, output.strides)
+        && !has_negative_stride(output.shape, output.strides);
+    if !same_dense {
+        return binary_row_strided_f32(op, inputs, output);
     }
 
     let n = output.numel();
@@ -2092,6 +2275,61 @@ mod tests {
         let values = out.to_f32();
         assert_eq!(&values[..5], &[5., -12., -21., 2., 0.]);
         assert!(values[5].is_nan());
+    }
+
+    #[test]
+    fn mul_unit_dim_and_row_strided_slices_hit_fast_path() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
+        for (rows, cols) in [(1usize, 64usize), (64, 1088)] {
+            let row_stride = cols * 2;
+            let lhs: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i * 13) % 37) as f32 - 18.0) * 0.25)
+                .collect();
+            let rhs_backing: Vec<f32> = (0..rows * row_stride)
+                .map(|i| (((i * 29) % 43) as f32 - 21.0) * 0.25)
+                .collect();
+            let shape = [1usize, rows, cols];
+            let contig_strides = [(rows * cols) as i64, cols as i64, 1];
+            let strided_strides = [(rows * row_stride) as i64, row_stride as i64, 1];
+            let lhs_view = TensorView::new(
+                DevicePtr(lhs.as_ptr().cast()),
+                DataType::Float32,
+                &shape,
+                &contig_strides,
+                DeviceId::cpu(),
+            );
+            let rhs_view = TensorView::new(
+                DevicePtr(rhs_backing.as_ptr().cast()),
+                DataType::Float32,
+                &shape,
+                &strided_strides,
+                DeviceId::cpu(),
+            );
+            let mut out_data = vec![f32::NAN; rows * cols];
+            let mut out_view = TensorMut::new(
+                DevicePtrMut(out_data.as_mut_ptr().cast()),
+                DataType::Float32,
+                &shape,
+                &contig_strides,
+                DeviceId::cpu(),
+            );
+            assert!(binary_contiguous(
+                BinOp::Mul,
+                &[lhs_view, rhs_view],
+                &mut out_view
+            ));
+            for r in 0..rows {
+                for c in 0..cols {
+                    let want = lhs[r * cols + c] * rhs_backing[r * row_stride + c];
+                    assert_eq!(
+                        out_data[r * cols + c].to_bits(),
+                        want.to_bits(),
+                        "rows={rows} r={r} c={c}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

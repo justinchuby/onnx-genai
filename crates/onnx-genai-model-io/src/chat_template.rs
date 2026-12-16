@@ -644,15 +644,24 @@ impl ChatTemplate {
         let template = env.get_template("chat").map_err(|err| {
             ModelIoError::InvalidArgument(format!("invalid chat template: {err}"))
         })?;
-        let context = context! {
+        let omit_when_none = source.contains("reasoning_effort is not defined")
+            || source.contains("reasoning_strength is not defined");
+        let base_context = context! {
             messages => minijinja::value::Serde(messages),
             tools => minijinja::value::Serde(&tools),
             add_generation_prompt => add_generation_prompt,
-            reasoning_effort => reasoning_effort,
-            reasoning_strength => reasoning_effort,
             bos_token => self.bos_token.as_deref().unwrap_or_default(),
             eos_token => self.eos_token.as_deref().unwrap_or_default(),
             ..minijinja::Value::from(minijinja::value::Serde(kwargs)),
+        };
+        let context = if reasoning_effort.is_none() && omit_when_none {
+            base_context
+        } else {
+            context! {
+                reasoning_effort => reasoning_effort,
+                reasoning_strength => reasoning_effort,
+                ..base_context,
+            }
         };
         if let Some(limits) = limits {
             struct Output {
@@ -1890,6 +1899,42 @@ mod tests {
         );
         // An unset effort leaves the template on its own default.
         assert_eq!(template.render(&[], None, false).unwrap(), "unset|unset");
+
+        // Templates checking `reasoning_effort is none` must continue receiving null when unset.
+        let is_none_style = ChatTemplate {
+            template:
+                "{% if reasoning_effort is none %}none{% else %}{{ reasoning_effort }}{% endif %}"
+                    .to_string(),
+            tool_template: None,
+            bos_token: None,
+            eos_token: None,
+        };
+        assert_eq!(is_none_style.render(&[], None, false).unwrap(), "none");
+        assert_eq!(
+            is_none_style
+                .render_with_reasoning_effort(&[], None, false, Some("low"))
+                .unwrap(),
+            "low"
+        );
+
+        // Templates using `{% if reasoning_effort is not defined %}` (e.g. gpt-oss)
+        // must see an undefined variable when `reasoning_effort` is `None`.
+        let gpt_oss_style = ChatTemplate {
+            template: "{% if reasoning_effort is not defined %}{% set reasoning_effort = 'medium' %}{% endif %}Reasoning: {{ reasoning_effort }}".to_string(),
+            tool_template: None,
+            bos_token: None,
+            eos_token: None,
+        };
+        assert_eq!(
+            gpt_oss_style.render(&[], None, false).unwrap(),
+            "Reasoning: medium"
+        );
+        assert_eq!(
+            gpt_oss_style
+                .render_with_reasoning_effort(&[], None, false, Some("high"))
+                .unwrap(),
+            "Reasoning: high"
+        );
     }
 
     #[test]
