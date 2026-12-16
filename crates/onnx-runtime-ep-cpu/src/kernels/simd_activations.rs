@@ -248,29 +248,47 @@ macro_rules! write_mapped_rows {
 }
 pub(crate) use write_mapped_rows;
 
-/// Plans `(start, len)` task ranges of nominal size `chunk` over `total_len`,
-/// absorbing any trailing remainder shorter than [`SIMD_MIN_LEN`] into the
-/// preceding task so no worker falls back to scalar arithmetic when the full
-/// tensor is above the vector threshold.
+/// Zero-allocation partition of `0..total_len` into nominal `chunk`-sized task
+/// ranges, absorbing any trailing remainder shorter than [`SIMD_MIN_LEN`] into
+/// the preceding task so no worker falls back to scalar arithmetic when the
+/// full tensor is above the vector threshold.
 #[cfg(not(miri))]
-fn plan_staged_ranges(total_len: usize, chunk: usize) -> Vec<(usize, usize)> {
-    debug_assert!(chunk > 0 && chunk < total_len);
-    let mut ranges = Vec::with_capacity(total_len.div_ceil(chunk));
-    let mut start = 0usize;
-    while start < total_len {
-        let mut end = (start + chunk).min(total_len);
-        if total_len - end < SIMD_MIN_LEN {
-            end = total_len;
+struct StagedRanges {
+    total_len: usize,
+    chunk: usize,
+    count: usize,
+}
+
+#[cfg(not(miri))]
+impl StagedRanges {
+    fn new(total_len: usize, chunk: usize) -> Self {
+        debug_assert!(chunk > 0 && chunk < total_len);
+        let mut count = total_len.div_ceil(chunk);
+        if count >= 2 && total_len - (count - 1) * chunk < SIMD_MIN_LEN {
+            count -= 1;
         }
-        ranges.push((start, end - start));
-        start = end;
+        Self {
+            total_len,
+            chunk,
+            count,
+        }
     }
-    ranges
+
+    #[inline]
+    fn range(&self, index: usize) -> (usize, usize) {
+        let start = index * self.chunk;
+        let end = if index + 1 == self.count {
+            self.total_len
+        } else {
+            start + self.chunk
+        };
+        (start, end - start)
+    }
 }
 
 /// Dispatches staged uninitialized writes using the same host-pool (`HOST_MIN_LEN`)
-/// and Rayon (`PAR_MIN_LEN`) split policy as [`run_chunked`], while absorbing
-/// undersized tails via [`plan_staged_ranges`] before handing out slices.
+/// and native `task_runtime` (`PAR_MIN_LEN`) split policy as [`run_chunked`],
+/// absorbing undersized tails via [`StagedRanges`] without heap allocation.
 ///
 /// `#[inline(never)]` keeps this cold dispatch machinery out of hot inner loops.
 #[cfg(not(miri))]
@@ -284,26 +302,30 @@ fn dispatch_staged_uninit<F>(
     F: Fn(&[f32], &mut [std::mem::MaybeUninit<f32>]) + Sync,
 {
     let n = x.len();
-    if n < HOST_MIN_LEN || force_serial() || onnx_runtime_ep_api::host_parallel::in_host_task() {
+    if n < HOST_MIN_LEN
+        || force_serial()
+        || onnx_runtime_ep_api::host_parallel::in_host_task()
+        || crate::task_runtime::pool::in_task()
+    {
         serial_scope(|| run_range(x, out_uninit));
         return;
     }
 
-    struct UninitRangeTable<'a> {
+    struct UninitRangeTable {
         src: *const f32,
         dst: *mut std::mem::MaybeUninit<f32>,
-        ranges: &'a [(usize, usize)],
+        ranges: StagedRanges,
     }
     // SAFETY: `ranges` partitions `0..n` into strictly disjoint half-open
     // intervals; each index runs at most once on one worker.
-    unsafe impl Sync for UninitRangeTable<'_> {}
+    unsafe impl Sync for UninitRangeTable {}
 
-    impl UninitRangeTable<'_> {
+    impl UninitRangeTable {
         unsafe fn run<F>(&self, index: usize, run_range: &F)
         where
             F: Fn(&[f32], &mut [std::mem::MaybeUninit<f32>]),
         {
-            let (start, len) = self.ranges[index];
+            let (start, len) = self.ranges.range(index);
             // SAFETY: `(start, len)` is in-bounds and disjoint across indices.
             let (src, dst) = unsafe {
                 (
@@ -315,27 +337,28 @@ fn dispatch_staged_uninit<F>(
         }
     }
 
-    if let Some(host) = onnx_runtime_ep_api::host_parallel::current()
-        && host.prefer_host()
-    {
-        let split = match row_width {
-            Some(width) => host_chunk_len_rows(n, width),
-            None => host_chunk_len(n),
-        };
-        if let Some((chunk, _)) = split {
-            let ranges = plan_staged_ranges(n, chunk);
-            if ranges.len() >= 2 {
-                let table = UninitRangeTable {
-                    src: x.as_ptr(),
-                    dst: out_uninit.as_mut_ptr(),
-                    ranges: &ranges,
-                };
-                let table = &table;
-                host.run(ranges.len(), &|index| {
-                    // SAFETY: `HostParallel::run` invokes each index in `0..ranges.len()` once.
-                    unsafe { table.run(index, &run_range) };
-                });
-                return;
+    if let Some(host) = onnx_runtime_ep_api::host_parallel::current() {
+        if host.prefer_host() {
+            let split = match row_width {
+                Some(width) => host_chunk_len_rows(n, width),
+                None => host_chunk_len(n),
+            };
+            if let Some((chunk, _)) = split {
+                let ranges = StagedRanges::new(n, chunk);
+                if ranges.count >= 2 {
+                    let count = ranges.count;
+                    let table = UninitRangeTable {
+                        src: x.as_ptr(),
+                        dst: out_uninit.as_mut_ptr(),
+                        ranges,
+                    };
+                    let table = &table;
+                    host.run(count, &|index| {
+                        // SAFETY: `HostParallel::run` invokes each index in `0..count` once.
+                        unsafe { table.run(index, &run_range) };
+                    });
+                    return;
+                }
             }
         }
         serial_scope(|| run_range(x, out_uninit));
@@ -343,24 +366,26 @@ fn dispatch_staged_uninit<F>(
     }
 
     if n >= PAR_MIN_LEN && rayon::current_thread_index().is_none() {
-        let threads = rayon::current_num_threads();
+        let threads = crate::task_runtime::planning_width();
         let chunk = match row_width {
             Some(width) => par_chunk_len_rows(n, width, threads),
             None => par_chunk_len(n, threads),
         };
         if let Some(chunk) = chunk {
-            let ranges = plan_staged_ranges(n, chunk);
-            if ranges.len() >= 2 {
-                use rayon::prelude::*;
+            let ranges = StagedRanges::new(n, chunk);
+            if ranges.count >= 2 {
+                let count = ranges.count;
                 let table = UninitRangeTable {
                     src: x.as_ptr(),
                     dst: out_uninit.as_mut_ptr(),
-                    ranges: &ranges,
+                    ranges,
                 };
                 let table = &table;
-                (0..ranges.len()).into_par_iter().for_each(|index| {
-                    // SAFETY: each parallel index is unique in `0..ranges.len()`.
-                    unsafe { table.run(index, &run_range) };
+                crate::task_runtime::for_each_range(count, 1, |start_idx, end_idx| {
+                    for index in start_idx..end_idx {
+                        // SAFETY: `for_each_range` partitions `0..count` into disjoint ranges.
+                        unsafe { table.run(index, &run_range) };
+                    }
                 });
                 return;
             }
@@ -2582,7 +2607,9 @@ mod avx2 {
     #[inline]
     #[target_feature(enable = "avx2,fma")]
     pub(super) unsafe fn hard_sigmoid_ps(x: __m256, alpha: __m256, beta: __m256) -> __m256 {
-        let t = _mm256_fmadd_ps(alpha, x, beta);
+        // Use separate mul + add rather than FMA so cancellation matches the
+        // scalar `alpha * x + beta` rounding across the SIMD dispatch threshold.
+        let t = _mm256_add_ps(_mm256_mul_ps(alpha, x), beta);
         let capped = _mm256_min_ps(_mm256_set1_ps(1.0), t);
         _mm256_max_ps(_mm256_setzero_ps(), capped)
     }
@@ -3627,6 +3654,20 @@ mod tests {
             let want = hard_sigmoid_scalar(xi, 0.2, 0.5);
             assert!((got - want).abs() <= 1e-7, "hard_sigmoid({xi}) = {got}");
         }
+
+        // Cancellation case where FMA vs separate mul+add flips 0.0 to 1.0:
+        // scalar and vector paths must agree on both sides of SIMD_MIN_LEN.
+        let alpha = 100_000_024.0f32;
+        let beta = -150_000_032.0f32;
+        let short = [1.5f32; 4];
+        let long = [1.5f32; SIMD_MIN_LEN + 5];
+        let mut out_short = [0.0f32; 4];
+        let mut out_long = [0.0f32; SIMD_MIN_LEN + 5];
+        hard_sigmoid_f32_slice(&short, &mut out_short, alpha, beta);
+        hard_sigmoid_f32_slice(&long, &mut out_long, alpha, beta);
+        let want = hard_sigmoid_scalar(1.5, alpha, beta);
+        assert_eq!(out_short[0].to_bits(), want.to_bits());
+        assert!(out_long.iter().all(|&v| v.to_bits() == want.to_bits()));
     }
 
     #[test]
@@ -6384,12 +6425,15 @@ mod host_pool_split {
             assert_eq!(g.to_bits(), w.to_bits(), "row host mismatch at {i}");
         }
 
-        // 3. `plan_staged_ranges` never leaves an undersized `< SIMD_MIN_LEN` tail
-        //    at Rayon scale for flat (`1_048_577`) or narrow rows (`width = 7`, `1_048_607`).
-        let flat_ranges = plan_staged_ranges(PAR_MIN_LEN + 1, PAR_MIN_CHUNK);
-        assert!(flat_ranges.iter().all(|&(_, len)| len >= SIMD_MIN_LEN));
+        // 3. `StagedRanges` never leaves an undersized `< SIMD_MIN_LEN` tail
+        //    at parallel scale for flat (`1_048_577`) or narrow rows (`width = 7`, `1_048_607`).
+        let flat_ranges = StagedRanges::new(PAR_MIN_LEN + 1, PAR_MIN_CHUNK);
+        let flat_items: Vec<_> = (0..flat_ranges.count)
+            .map(|i| flat_ranges.range(i))
+            .collect();
+        assert!(flat_items.iter().all(|&(_, len)| len >= SIMD_MIN_LEN));
         assert_eq!(
-            flat_ranges.iter().map(|&(_, len)| len).sum::<usize>(),
+            flat_items.iter().map(|&(_, len)| len).sum::<usize>(),
             PAR_MIN_LEN + 1
         );
 
@@ -6397,12 +6441,13 @@ mod host_pool_split {
         let n_narrow = 1_048_607usize; // 149_801 * 7, leaves 7-elem tail without merge
         assert_eq!(n_narrow % width_narrow, 0);
         let row_chunk = par_chunk_len_rows(n_narrow, width_narrow, 4).unwrap();
-        let row_ranges = plan_staged_ranges(n_narrow, row_chunk);
-        assert!(row_ranges.iter().all(|&(start, len)| {
+        let row_ranges = StagedRanges::new(n_narrow, row_chunk);
+        let row_items: Vec<_> = (0..row_ranges.count).map(|i| row_ranges.range(i)).collect();
+        assert!(row_items.iter().all(|&(start, len)| {
             len >= SIMD_MIN_LEN && start % width_narrow == 0 && len % width_narrow == 0
         }));
         assert_eq!(
-            row_ranges.iter().map(|&(_, len)| len).sum::<usize>(),
+            row_items.iter().map(|&(_, len)| len).sum::<usize>(),
             n_narrow
         );
     }

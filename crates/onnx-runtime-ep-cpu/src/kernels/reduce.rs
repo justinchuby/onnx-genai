@@ -83,13 +83,20 @@ impl Kernel for ReduceMeanKernel {
             // output slot below, with a divisor of 1).
         } else {
             for &a in axes.as_ref().unwrap() {
-                let ax = if a < 0 { a + rank as i64 } else { a };
-                if ax < 0 || ax as usize >= rank {
+                let ax = if a < 0 {
+                    a.checked_add(rank as i64)
+                } else {
+                    Some(a)
+                };
+                let Some(ax) = ax
+                    .and_then(|v| usize::try_from(v).ok())
+                    .filter(|&v| v < rank)
+                else {
                     return Err(EpError::KernelFailed(format!(
                         "ReduceMean: axis {a} out of range for rank {rank}"
                     )));
-                }
-                reduce[ax as usize] = true;
+                };
+                reduce[ax] = true;
             }
         }
 
@@ -118,94 +125,30 @@ impl Kernel for ReduceMeanKernel {
             ))
         })?;
 
-        // Zero-allocation contiguous Float32 single-axis fast path:
-        // covers `[..., R, C]` reducing axis `-2` (stream mean) or `-1` (head/channel mean)
-        // without copying input or stepping `next_index` per element.
-        if inputs[0].dtype == onnx_runtime_ir::DataType::Float32
-            && outputs[0].dtype == onnx_runtime_ir::DataType::Float32
-            && inputs[0].is_contiguous()
-            && outputs[0].is_contiguous()
-            && reduce.iter().filter(|&&r| r).count() == 1
-            && in_len > 0
+        if kept_count == 0 {
+            let _ = self.keepdims;
+            crate::dtype::validate_f32_widen_input("ReduceMean", &inputs[0])?;
+            return write_dense_f32_narrow("ReduceMean", &mut outputs[0], &[]);
+        }
+
+        if in_len > 0
+            && let Some((outer, red, inner)) =
+                super::reduce_ops::contiguous_reduce_geometry(in_shape, &reduce, in_len)
         {
-            crate::strided::validate_host_storage::<f32>("ReduceMean", "X", &inputs[0])?;
-            crate::dtype::validate_host_output("ReduceMean", &outputs[0])?;
-            let in_ptr = inputs[0].data_ptr::<f32>();
-            let out_ptr = outputs[0].data_ptr_mut::<f32>();
-            let axis = reduce.iter().position(|&r| r).unwrap();
-            let outer: usize = in_shape[..axis].iter().product();
-            let red = in_shape[axis];
-            let inner: usize = in_shape[axis + 1..].iter().product();
-            let disjoint = !in_ptr.is_null()
-                && !out_ptr.is_null()
-                && in_ptr.is_aligned()
-                && out_ptr.is_aligned()
-                && outer * inner == outputs[0].numel()
-                && in_len
-                    .checked_mul(size_of::<f32>())
-                    .and_then(|ib| (in_ptr as usize).checked_add(ib))
-                    .zip(
-                        kept_count
-                            .checked_mul(size_of::<f32>())
-                            .and_then(|ob| (out_ptr as usize).checked_add(ob)),
-                    )
-                    .is_some_and(|(in_end, out_end)| {
-                        !((out_ptr as usize) < in_end && (in_ptr as usize) < out_end)
-                    });
-            if disjoint {
-                // SAFETY: validated disjoint contiguous aligned Float32 buffers.
-                // Writing through `&mut [MaybeUninit<f32>]` stays sound on
-                // uninitialized `HostAllocator` output buffers.
-                let src = unsafe { std::slice::from_raw_parts(in_ptr, in_len) };
-                let dst = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        out_ptr.cast::<std::mem::MaybeUninit<f32>>(),
-                        kept_count,
-                    )
-                };
-                let denom = red as f32;
-                if inner == 1 {
-                    for (o, chunk) in dst.iter_mut().zip(src.chunks_exact(red)) {
-                        let mut sum = 0.0f32;
-                        for &v in chunk {
-                            sum += v;
-                        }
-                        o.write(sum / denom);
-                    }
-                } else {
-                    let outer_stride = red * inner;
-                    for o in 0..outer {
-                        let out_row = &mut dst[o * inner..(o + 1) * inner];
-                        let base = o * outer_stride;
-                        for (slot, &v) in out_row.iter_mut().zip(&src[base..base + inner]) {
-                            slot.write(v);
-                        }
-                        // SAFETY: every slot in `out_row` was just initialized above.
-                        let out_row = unsafe {
-                            std::slice::from_raw_parts_mut(
-                                out_row.as_mut_ptr().cast::<f32>(),
-                                inner,
-                            )
-                        };
-                        for r in 1..red {
-                            let row = &src[base + r * inner..base + (r + 1) * inner];
-                            for (acc, &v) in out_row.iter_mut().zip(row) {
-                                *acc += v;
-                            }
-                        }
-                        for acc in out_row.iter_mut() {
-                            *acc /= denom;
-                        }
-                    }
-                }
-                return Ok(());
-            }
+            let _ = self.keepdims;
+            return super::reduce_ops::execute_contiguous_f32(
+                "ReduceMean",
+                super::reduce_ops::ContiguousReduceOp::Mean,
+                &inputs[0],
+                &mut outputs[0],
+                outer,
+                red,
+                inner,
+                kept_count,
+            );
         }
 
         let x = to_dense_f32_widen("ReduceMean", &inputs[0])?;
-        if kept_count == 0 {
-            return write_dense_f32_narrow("ReduceMean", &mut outputs[0], &[]);
-        }
 
         let in_strides = compute_contiguous_strides(in_shape)?;
         // Row-major stride of each *kept* axis into the flat output buffer.
@@ -531,5 +474,17 @@ mod tests {
         }
         .execute(&[big_in], std::slice::from_mut(&mut big_out))
         .unwrap();
+
+        // 4. i64::MIN axis returns clean KernelFailed instead of overflowing.
+        let x_small = Owned::f32(&[2, 3], &[1.0; 6]);
+        let mut out_small = Owned::zeros_f32(&[2, 1]);
+        let err = ReduceMeanKernel {
+            axes: Some(vec![i64::MIN]),
+            keepdims: true,
+            noop_with_empty_axes: false,
+        }
+        .execute(&[x_small.view()], &mut [out_small.view_mut()])
+        .unwrap_err();
+        assert!(err.to_string().contains("out of range"), "{err}");
     }
 }
