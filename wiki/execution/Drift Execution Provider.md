@@ -105,6 +105,17 @@ flowchart TB
      水平方向全部有效 tap 均落在边界内且满足尺寸条件时选用 `simdgroup_float8x8` 隐式 GEMM
      shader，否则选用带边界检查/掩码的 shader 跳过越界填充 tap，避免无效填充位置参与计算引发
      `0 * Inf -> NaN`。
+   - **微小标量算子的 Host 快速路径**：独立的单算子 `Select`（比较/布尔/条件算子，
+     `operators/select.rs`）与 `INT64` 算术（`operators/bitwise.rs` / `operators/elementwise.rs`）
+     在 `self.host` 提供对应 CPU 内核且输出元素数 `<= 64` 时直接于 host 求值，避免 workflow
+     控制流循环条件与位置自增触发逐算子同步 GPU 往返。
+   - **Metal 4 Direct-Device 半精度 GEMM**：在支持 tensor ops 的 Metal 4 设备上，
+     `operators/packed_matmul.rs` 通过 `Builder::pack_half_rowmajor`（在 `Builder` 内按输入
+     张量与 dtype 缓存，跨 Q/K/V 与 Gate/Up 共享）将激活转为扁平行主序半精度缓冲，再经
+     `mpp::tensor_ops::matmul2d` 直接从设备内存计算 `32×32` / `64×32` / `64×64` 分块矩阵乘；
+     当且仅当 `depth >= 8192`（且 `depth` 可被 `3072`、`4096` 或 `2048` 整除以获得 `split_k > 1`）、
+     `rows <= 64`、`columns >= 32` 且 `columns % 32 == 0`，以及
+     `(ceil(rows / 64) * ceil(columns / 32)) <= 256` 时，启用 Split-K 归约路径。
 
 ## 三、设备对象生命周期与共享张量边界
 
