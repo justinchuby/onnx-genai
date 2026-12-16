@@ -824,8 +824,9 @@ fn can_use_native_attention_4d(
     enable_gqa: bool,
     need_logsumexp: bool,
 ) -> bool {
-    // Route negative `scale` away from native `Attention` (whose CPU kernel uses `sqrt(scale)`).
-    if need_logsumexp || dropout_p != 0.0 || scale.is_some_and(|s| s < 0.0) {
+    // Route zero, negative, and non-finite `scale` away from native `Attention` (the native CPU
+    // kernel treats `scale == 0` as "use default scale" and uses `sqrt(scale)`).
+    if need_logsumexp || dropout_p != 0.0 || scale.is_some_and(|s| !(s > 0.0 && s.is_finite())) {
         return false;
     }
     let (Some(qs), Some(ks), Some(vs)) = (
@@ -886,6 +887,7 @@ fn emit_sdpa(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>
     let v = ctx.tensor_arg("value", 2)?;
     let is_flash_family = target != "aten.scaled_dot_product_attention.default";
     let is_cpu_flash = target == "aten._scaled_dot_product_flash_attention_for_cpu.default";
+    let is_efficient_attn = target == "aten._scaled_dot_product_efficient_attention.default";
 
     let (attn_mask, dropout_p, is_causal, scale, enable_gqa) = match target {
         "aten.scaled_dot_product_attention.default" => (
@@ -935,6 +937,14 @@ fn emit_sdpa(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>
             }
         }
     }
+    if is_efficient_attn && ctx.output_slot_is_live(1) {
+        return Err(ctx.err(
+            "live `logsumexp` output (slot #1) of 'aten._scaled_dot_product_efficient_attention.default' \
+             is not supported in ONNX inference lowering because its CUDA layout depends on \
+             `compute_log_sumexp` and 32-element sequence padding; export in eval/inference mode \
+             or use `F.scaled_dot_product_attention`",
+        ));
+    }
     let need_logsumexp = is_flash_family && ctx.output_slot_is_live(1);
     let dt = ctx.builder.dtype(q);
 
@@ -963,10 +973,10 @@ fn emit_sdpa(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>
         return Ok(vec![y]);
     }
 
-    // Rank-polymorphic / dropout / negative-scale / batch-broadcast / live-logsumexp fallback.
-    // Compute scores & softmax in opmath precision (`Float32` for `Float16`/`BFloat16`) to avoid
-    // FP16 accumulation overflow, and scale `Q` directly before `MatMul` so negative scales work
-    // without `sqrt(scale)` and small scales avoid pre-scale matmul overflow.
+    // Rank-polymorphic / dropout / zero-or-negative-scale / batch-broadcast / live-logsumexp
+    // fallback. Compute scores & softmax in opmath precision (`Float32` for `Float16`/`BFloat16`)
+    // and split `sqrt(abs(scale))` across Q and K (applying any sign to Q) so large Q * tiny K
+    // with large scale avoids intermediate overflow while preserving negative/zero scales.
     let compute_dt = if matches!(dt, DataType::Float16 | DataType::BFloat16) {
         DataType::Float32
     } else {
@@ -981,8 +991,15 @@ fn emit_sdpa(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>
     let k_c = ctx.builder.cast(k_eff, compute_dt);
     let v_c = ctx.builder.cast(v_eff, compute_dt);
 
-    let scale_val = match scale {
-        Some(sc) => ctx.builder.const_scalar(sc, compute_dt)?,
+    let (q_scale, k_scale) = match scale {
+        Some(sc) => {
+            let mag = sc.abs().sqrt();
+            let q_factor = if sc < 0.0 { -mag } else { mag };
+            (
+                ctx.builder.const_scalar(q_factor, compute_dt)?,
+                ctx.builder.const_scalar(mag, compute_dt)?,
+            )
+        }
         None => {
             let q_shape = ctx.builder.shape(q_c, None, None);
             let neg_one = ctx.builder.const_i64(-1);
@@ -990,12 +1007,15 @@ fn emit_sdpa(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>
             let head_dim_f = ctx.builder.cast(head_dim, compute_dt);
             let one = ctx.builder.const_scalar(1.0, compute_dt)?;
             let sq = ctx.builder.sqrt(head_dim_f);
-            ctx.builder.div(one, sq)
+            let fourth = ctx.builder.sqrt(sq);
+            let half_scale = ctx.builder.div(one, fourth);
+            (half_scale, half_scale)
         }
     };
 
-    let k_t = transpose_last_two(ctx, k_c);
-    let q_scaled = ctx.builder.mul(q_c, scale_val);
+    let q_scaled = ctx.builder.mul(q_c, q_scale);
+    let k_scaled = ctx.builder.mul(k_c, k_scale);
+    let k_t = transpose_last_two(ctx, k_scaled);
     let mut scores = ctx.builder.matmul(q_scaled, k_t);
 
     if is_causal {
@@ -1010,7 +1030,8 @@ fn emit_sdpa(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>
         let causal_mask = ctx.builder.where_op(eq_zero, neg_inf, zero_f);
         let causal_mask = ctx.builder.cast(causal_mask, compute_dt);
         scores = ctx.builder.add(scores, causal_mask);
-    } else if let Some(mask) = attn_mask {
+    }
+    if let Some(mask) = attn_mask {
         let additive_mask = if ctx.builder.dtype(mask) == DataType::Bool {
             let zero = ctx.builder.const_scalar(0.0, compute_dt)?;
             let neg_inf = ctx.builder.const_scalar(f64::NEG_INFINITY, compute_dt)?;

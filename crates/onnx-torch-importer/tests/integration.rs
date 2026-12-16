@@ -2840,3 +2840,268 @@ fn review_pass2_math_alpha_empty_dims_int8_scatter_gn_and_complex_copy() {
         "unexpected error: {err}"
     );
 }
+
+#[cfg(feature = "session")]
+#[test]
+fn sdpa_zero_scale_split_scale_causal_plus_mask_and_efficient_lse_rejection() {
+    // 1. Explicit scale == 0.0 on 4D SDPA routes through fallback (not native Attention) and
+    //    produces exact uniform average of V (all scores == 0.0).
+    let zero_scale_ep = wrap_ep(
+        json!({
+            "inputs": [
+                {"as_tensor": {"name": "q"}},
+                {"as_tensor": {"name": "k"}},
+                {"as_tensor": {"name": "v"}}
+            ],
+            "outputs": [{"as_tensor": {"name": "y"}}],
+            "nodes": [{
+                "target": "torch.ops.aten.scaled_dot_product_attention.default",
+                "inputs": [
+                    {"name": "query", "arg": {"as_tensor": {"name": "q"}}, "kind": 1},
+                    {"name": "key", "arg": {"as_tensor": {"name": "k"}}, "kind": 1},
+                    {"name": "value", "arg": {"as_tensor": {"name": "v"}}, "kind": 1},
+                    {"name": "attn_mask", "arg": {"as_none": true}, "kind": 1},
+                    {"name": "dropout_p", "arg": {"as_float": 0.0}, "kind": 1},
+                    {"name": "is_causal", "arg": {"as_bool": false}, "kind": 1},
+                    {"name": "scale", "arg": {"as_float": 0.0}, "kind": 2}
+                ],
+                "outputs": [{"as_tensor": {"name": "y"}}],
+                "metadata": {},
+                "name": "sdpa_zero"
+            }],
+            "tensor_values": {
+                "q": dense_meta(7, &[1, 1, 1, 2]),
+                "k": dense_meta(7, &[1, 1, 2, 2]),
+                "v": dense_meta(7, &[1, 1, 2, 2]),
+                "y": dense_meta(7, &[1, 1, 1, 2])
+            },
+            "sym_int_values": {},
+            "sym_bool_values": {}
+        }),
+        json!({
+            "input_specs": [
+                {"user_input": {"arg": {"as_tensor": {"name": "q"}}}},
+                {"user_input": {"arg": {"as_tensor": {"name": "k"}}}},
+                {"user_input": {"arg": {"as_tensor": {"name": "v"}}}}
+            ],
+            "output_specs": [{"user_output": {"arg": {"as_tensor": {"name": "y"}}}}]
+        }),
+        Some(vec!["q", "k", "v"]),
+    );
+    let mut b0 = Pt2FixtureBuilder::new("package/");
+    b0.add_model(
+        "model",
+        &zero_scale_ep,
+        &json!({"config": {}}),
+        &json!({"config": {}}),
+    );
+    let imp0 = import_pt2_bytes(&b0.build(), &ImportOptions::default()).unwrap();
+    assert!(
+        !imp0
+            .graph
+            .nodes()
+            .values()
+            .any(|n| n.op_type == "Attention"),
+        "scale == 0.0 must not use native Attention"
+    );
+    let mut sess0 = imp0
+        .into_session_builder()
+        .device(DevicePreference::Cpu)
+        .build()
+        .unwrap();
+    let q0 = Tensor::from_f32(&[1, 1, 1, 2], &[100.0, 0.0]).unwrap();
+    let k0 = Tensor::from_f32(&[1, 1, 2, 2], &[100.0, 0.0, -100.0, 0.0]).unwrap();
+    let v0 = Tensor::from_f32(&[1, 1, 2, 2], &[10.0, 20.0, 30.0, 40.0]).unwrap();
+    let out0 = sess0.run(&[("q", &q0), ("k", &k0), ("v", &v0)]).unwrap();
+    assert_close(&out0[0].to_vec_f32(), &[20.0, 30.0], 1e-4);
+
+    // 2. Fallback split sqrt(abs(scale)) across Q and K prevents overflow on large Q * tiny K
+    //    with large scale (Q=1e25, K=1e-25, scale=1e15 on 3D; negative scale -1e15 on 4D).
+    let split_ep = wrap_ep(
+        json!({
+            "inputs": [
+                {"as_tensor": {"name": "q3"}},
+                {"as_tensor": {"name": "k3"}},
+                {"as_tensor": {"name": "v3"}},
+                {"as_tensor": {"name": "mask3"}}
+            ],
+            "outputs": [
+                {"as_tensor": {"name": "y_split_pos"}},
+                {"as_tensor": {"name": "y_split_neg"}},
+                {"as_tensor": {"name": "y_causal_mask"}}
+            ],
+            "nodes": [
+                {
+                    "target": "torch.ops.aten.scaled_dot_product_attention.default",
+                    "inputs": [
+                        {"name": "query", "arg": {"as_tensor": {"name": "q3"}}, "kind": 1},
+                        {"name": "key", "arg": {"as_tensor": {"name": "k3"}}, "kind": 1},
+                        {"name": "value", "arg": {"as_tensor": {"name": "v3"}}, "kind": 1},
+                        {"name": "attn_mask", "arg": {"as_none": true}, "kind": 1},
+                        {"name": "dropout_p", "arg": {"as_float": 0.0}, "kind": 1},
+                        {"name": "is_causal", "arg": {"as_bool": false}, "kind": 1},
+                        {"name": "scale", "arg": {"as_float": 1e15}, "kind": 2}
+                    ],
+                    "outputs": [{"as_tensor": {"name": "y_split_pos"}}],
+                    "metadata": {},
+                    "name": "split_pos"
+                },
+                {
+                    "target": "torch.ops.aten.scaled_dot_product_attention.default",
+                    "inputs": [
+                        {"name": "query", "arg": {"as_tensor": {"name": "q3"}}, "kind": 1},
+                        {"name": "key", "arg": {"as_tensor": {"name": "k3"}}, "kind": 1},
+                        {"name": "value", "arg": {"as_tensor": {"name": "v3"}}, "kind": 1},
+                        {"name": "attn_mask", "arg": {"as_none": true}, "kind": 1},
+                        {"name": "dropout_p", "arg": {"as_float": 0.0}, "kind": 1},
+                        {"name": "is_causal", "arg": {"as_bool": false}, "kind": 1},
+                        {"name": "scale", "arg": {"as_float": -1e15}, "kind": 2}
+                    ],
+                    "outputs": [{"as_tensor": {"name": "y_split_neg"}}],
+                    "metadata": {},
+                    "name": "split_neg"
+                },
+                {
+                    // 3. is_causal=true AND explicit attn_mask are both applied independently.
+                    "target": "torch.ops.aten.scaled_dot_product_attention.default",
+                    "inputs": [
+                        {"name": "query", "arg": {"as_tensor": {"name": "q3"}}, "kind": 1},
+                        {"name": "key", "arg": {"as_tensor": {"name": "k3"}}, "kind": 1},
+                        {"name": "value", "arg": {"as_tensor": {"name": "v3"}}, "kind": 1},
+                        {"name": "attn_mask", "arg": {"as_tensor": {"name": "mask3"}}, "kind": 1},
+                        {"name": "dropout_p", "arg": {"as_float": 0.0}, "kind": 1},
+                        {"name": "is_causal", "arg": {"as_bool": true}, "kind": 1},
+                        {"name": "scale", "arg": {"as_float": 0.0}, "kind": 2}
+                    ],
+                    "outputs": [{"as_tensor": {"name": "y_causal_mask"}}],
+                    "metadata": {},
+                    "name": "causal_plus_mask"
+                }
+            ],
+            "tensor_values": {
+                "q3": dense_meta(7, &[1, 2, 2]),
+                "k3": dense_meta(7, &[1, 2, 2]),
+                "v3": dense_meta(7, &[1, 2, 2]),
+                "mask3": dense_meta(7, &[2, 2]),
+                "y_split_pos": dense_meta(7, &[1, 2, 2]),
+                "y_split_neg": dense_meta(7, &[1, 2, 2]),
+                "y_causal_mask": dense_meta(7, &[1, 2, 2])
+            },
+            "sym_int_values": {},
+            "sym_bool_values": {}
+        }),
+        json!({
+            "input_specs": [
+                {"user_input": {"arg": {"as_tensor": {"name": "q3"}}}},
+                {"user_input": {"arg": {"as_tensor": {"name": "k3"}}}},
+                {"user_input": {"arg": {"as_tensor": {"name": "v3"}}}},
+                {"user_input": {"arg": {"as_tensor": {"name": "mask3"}}}}
+            ],
+            "output_specs": [
+                {"user_output": {"arg": {"as_tensor": {"name": "y_split_pos"}}}},
+                {"user_output": {"arg": {"as_tensor": {"name": "y_split_neg"}}}},
+                {"user_output": {"arg": {"as_tensor": {"name": "y_causal_mask"}}}}
+            ]
+        }),
+        Some(vec!["q3", "k3", "v3", "mask3"]),
+    );
+    let mut b1 = Pt2FixtureBuilder::new("package/");
+    b1.add_model(
+        "model",
+        &split_ep,
+        &json!({"config": {}}),
+        &json!({"config": {}}),
+    );
+    let imp1 = import_pt2_bytes(&b1.build(), &ImportOptions::default()).unwrap();
+    let mut sess1 = imp1
+        .into_session_builder()
+        .device(DevicePreference::Cpu)
+        .build()
+        .unwrap();
+    let q3 = Tensor::from_f32(&[1, 2, 2], &[1e25, 0.0, 1e25, 0.0]).unwrap();
+    let k3 = Tensor::from_f32(&[1, 2, 2], &[1e-25, 0.0, 0.0, 0.0]).unwrap();
+    let v3 = Tensor::from_f32(&[1, 2, 2], &[10.0, 20.0, 30.0, 40.0]).unwrap();
+    // Row 0: causal blocks col 1 despite +100 bias -> [10, 20].
+    // Row 1: causal allows cols 0 & 1, mask suppresses col 0 (-100) -> [30, 40].
+    let mask3 = Tensor::from_f32(&[2, 2], &[0.0, 100.0, -100.0, 0.0]).unwrap();
+    let outs1 = sess1
+        .run(&[("q3", &q3), ("k3", &k3), ("v3", &v3), ("mask3", &mask3)])
+        .unwrap();
+    // Positive split scale: score col 0 = +1e15, col 1 = 0 -> selects v[0] = [10, 20] (no overflow NaN!).
+    assert_close(&outs1[0].to_vec_f32(), &[10.0, 20.0, 10.0, 20.0], 1e-4);
+    // Negative split scale: score col 0 = -1e15, col 1 = 0 -> selects v[1] = [30, 40].
+    assert_close(&outs1[1].to_vec_f32(), &[30.0, 40.0, 30.0, 40.0], 1e-4);
+    // Combined causal + explicit attn_mask:
+    assert_close(&outs1[2].to_vec_f32(), &[10.0, 20.0, 30.0, 40.0], 1e-4);
+
+    // 4. Efficient attention rejects live logsumexp output explicitly.
+    let eff_live_lse_ep = wrap_ep(
+        json!({
+            "inputs": [
+                {"as_tensor": {"name": "q"}},
+                {"as_tensor": {"name": "k"}},
+                {"as_tensor": {"name": "v"}}
+            ],
+            "outputs": [
+                {"as_tensor": {"name": "y"}},
+                {"as_tensor": {"name": "lse"}}
+            ],
+            "nodes": [{
+                "target": "torch.ops.aten._scaled_dot_product_efficient_attention.default",
+                "inputs": [
+                    {"name": "query", "arg": {"as_tensor": {"name": "q"}}, "kind": 1},
+                    {"name": "key", "arg": {"as_tensor": {"name": "k"}}, "kind": 1},
+                    {"name": "value", "arg": {"as_tensor": {"name": "v"}}, "kind": 1},
+                    {"name": "attn_bias", "arg": {"as_none": true}, "kind": 1},
+                    {"name": "compute_log_sumexp", "arg": {"as_bool": true}, "kind": 1},
+                    {"name": "dropout_p", "arg": {"as_float": 0.0}, "kind": 1},
+                    {"name": "is_causal", "arg": {"as_bool": false}, "kind": 1}
+                ],
+                "outputs": [
+                    {"as_tensor": {"name": "y"}},
+                    {"as_tensor": {"name": "lse"}},
+                    {"as_tensor": {"name": "dead_seed"}},
+                    {"as_tensor": {"name": "dead_off"}}
+                ],
+                "metadata": {},
+                "name": "eff_live_lse"
+            }],
+            "tensor_values": {
+                "q": dense_meta(7, &[1, 1, 2, 2]),
+                "k": dense_meta(7, &[1, 1, 2, 2]),
+                "v": dense_meta(7, &[1, 1, 2, 2]),
+                "y": dense_meta(7, &[1, 1, 2, 2]),
+                "lse": dense_meta(7, &[1, 1, 32])
+            },
+            "sym_int_values": {},
+            "sym_bool_values": {}
+        }),
+        json!({
+            "input_specs": [
+                {"user_input": {"arg": {"as_tensor": {"name": "q"}}}},
+                {"user_input": {"arg": {"as_tensor": {"name": "k"}}}},
+                {"user_input": {"arg": {"as_tensor": {"name": "v"}}}}
+            ],
+            "output_specs": [
+                {"user_output": {"arg": {"as_tensor": {"name": "y"}}}},
+                {"user_output": {"arg": {"as_tensor": {"name": "lse"}}}}
+            ]
+        }),
+        Some(vec!["q", "k", "v"]),
+    );
+    let mut b2 = Pt2FixtureBuilder::new("package/");
+    b2.add_model(
+        "model",
+        &eff_live_lse_ep,
+        &json!({"config": {}}),
+        &json!({"config": {}}),
+    );
+    let err = import_pt2_bytes(&b2.build(), &ImportOptions::default())
+        .err()
+        .expect("live efficient_attention logsumexp must be rejected");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("logsumexp") && msg.contains("32-element"),
+        "unexpected error: {msg}"
+    );
+}
