@@ -958,6 +958,25 @@ fn cast_contiguous(input: &TensorView, output: &mut TensorMut, to: DataType) -> 
         std::slice::from_raw_parts_mut(output.data_ptr_mut::<MaybeUninit<u8>>(), dst_bytes)
     };
 
+    // Same-dtype fixed-width integer Cast is a direct byte copy (Bool still
+    // normalizes arbitrary nonzero bytes to 1, and floats may quiet sNaNs).
+    if input.dtype == to
+        && matches!(
+            to,
+            DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::Uint8
+                | DataType::Uint16
+                | DataType::Uint32
+                | DataType::Uint64
+        )
+    {
+        copy_to_uninit(dst, src);
+        return Ok(true);
+    }
+
     // The SIMD helpers require element alignment on both pointers; unaligned
     // floating-point views use the byte-based fused loop below.
     if (src.as_ptr() as usize).is_multiple_of(src_esize)
@@ -1046,6 +1065,79 @@ fn cast_contiguous_float(
     true
 }
 
+/// Minimum element count before `cast_contiguous_simd` fans out across
+/// `task_runtime` workers (128–256 KiB of payload, where memory bandwidth
+/// benefits from multi-core saturation without paying dispatch overhead on
+/// small decode tensors).
+#[cfg(any(
+    all(target_arch = "x86_64", target_endian = "little"),
+    all(target_arch = "aarch64", target_endian = "little", not(miri))
+))]
+const CAST_PARALLEL_MIN_ELEMS: usize = 64 * 1024;
+#[cfg(any(
+    all(target_arch = "x86_64", target_endian = "little"),
+    all(target_arch = "aarch64", target_endian = "little", not(miri))
+))]
+const CAST_PARALLEL_CHUNK_ELEMS: usize = 16 * 1024;
+
+/// On AArch64, `FCVTN` honors the executing thread's `FPCR` rounding/flush/NaN
+/// controls. Only fan out to worker threads when the caller is in the standard
+/// IEEE-754 FPCR mode (default RN, no FZ/DN/AHP), matching pool workers.
+#[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
+#[inline]
+fn caller_has_standard_fp_mode() -> bool {
+    let fpcr: u64;
+    // SAFETY: reading AArch64 `fpcr` has no side effects and preserves flags.
+    unsafe {
+        std::arch::asm!("mrs {v}, fpcr", v = out(reg) fpcr, options(nomem, nostack, preserves_flags));
+    }
+    // Check RMode [23:22], FZ [24], DN [25], AHP [26], FZ16 [19], FIZ [0].
+    (fpcr & ((3 << 22) | (1 << 24) | (1 << 25) | (1 << 26) | (1 << 19) | 1)) == 0
+}
+
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[inline]
+fn caller_has_standard_fp_mode() -> bool {
+    // x86_64 F16C `_mm256_cvtps_ph` encodes round-to-nearest-even explicitly
+    // in its immediate operand (`_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC`)
+    // and `bf16x` uses integer bit arithmetic, independent of MXCSR rounding.
+    true
+}
+
+#[cfg(any(
+    all(target_arch = "x86_64", target_endian = "little"),
+    all(target_arch = "aarch64", target_endian = "little", not(miri))
+))]
+fn run_cast_chunks<F>(
+    src: &[u8],
+    dst: &mut [MaybeUninit<u8>],
+    n: usize,
+    src_esize: usize,
+    dst_esize: usize,
+    body: F,
+) where
+    F: Fn(&[u8], &mut [MaybeUninit<u8>], usize) + Sync,
+{
+    if n < CAST_PARALLEL_MIN_ELEMS
+        || !caller_has_standard_fp_mode()
+        || crate::task_runtime::in_task()
+        || crate::kernels::decoded_projection::in_explicit_rayon_pool()
+    {
+        body(src, dst, n);
+        return;
+    }
+    crate::task_runtime::chunk_runs_mut(
+        dst,
+        dst_esize,
+        CAST_PARALLEL_CHUNK_ELEMS,
+        |first_elem, dst_run| {
+            let count = dst_run.len() / dst_esize;
+            let src_run = &src[first_elem * src_esize..(first_elem + count) * src_esize];
+            body(src_run, dst_run, count);
+        },
+    );
+}
+
 /// Vector conversions for the float-to-float pairs that dominate transformer
 /// graphs, where an inlined mixed-precision function turns into a `Cast` on
 /// either side of every arithmetic node.
@@ -1064,38 +1156,92 @@ fn cast_contiguous_simd(
     #[cfg(target_arch = "x86_64")]
     {
         use crate::dtype::{bf16x, f16c};
-        // SAFETY (all four arms): `src`/`dst` were built above from validated
+        // SAFETY (all six arms): `src`/`dst` were built above from validated
         // disjoint contiguous views holding `n` aligned elements of the stated
         // dtypes; raw-pointer `*_ptr` helpers do not require initialized `dst`.
         match (from, to) {
             (DataType::Float16, DataType::Float32) if f16c::available() => {
                 debug_assert_eq!(src.as_ptr().align_offset(align_of::<u16>()), 0);
                 debug_assert_eq!(dst.as_ptr().align_offset(align_of::<f32>()), 0);
-                let s = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u16>(), n) };
-                unsafe { f16c::widen_ptr(s, dst.as_mut_ptr().cast::<f32>()) };
+                run_cast_chunks(src, dst, n, 2, 4, |s_bytes, d_bytes, count| {
+                    let s = unsafe {
+                        std::slice::from_raw_parts(s_bytes.as_ptr().cast::<u16>(), count)
+                    };
+                    unsafe { f16c::widen_ptr(s, d_bytes.as_mut_ptr().cast::<f32>()) };
+                });
                 true
             }
             (DataType::Float32, DataType::Float16) if f16c::available() => {
                 debug_assert_eq!(src.as_ptr().align_offset(align_of::<f32>()), 0);
                 debug_assert_eq!(dst.as_ptr().align_offset(align_of::<u16>()), 0);
-                let s = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<f32>(), n) };
-                unsafe { f16c::narrow_ptr(s, dst.as_mut_ptr().cast::<u16>()) };
+                run_cast_chunks(src, dst, n, 4, 2, |s_bytes, d_bytes, count| {
+                    let s = unsafe {
+                        std::slice::from_raw_parts(s_bytes.as_ptr().cast::<f32>(), count)
+                    };
+                    unsafe { f16c::narrow_ptr(s, d_bytes.as_mut_ptr().cast::<u16>()) };
+                });
                 true
             }
             (DataType::BFloat16, DataType::Float32) if bf16x::available() => {
-                let s = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u16>(), n) };
-                unsafe { bf16x::widen_quieting_ptr(s, dst.as_mut_ptr().cast::<f32>()) };
+                run_cast_chunks(src, dst, n, 2, 4, |s_bytes, d_bytes, count| {
+                    let s = unsafe {
+                        std::slice::from_raw_parts(s_bytes.as_ptr().cast::<u16>(), count)
+                    };
+                    unsafe { bf16x::widen_quieting_ptr(s, d_bytes.as_mut_ptr().cast::<f32>()) };
+                });
                 true
             }
             (DataType::Float32, DataType::BFloat16) if bf16x::available() => {
-                let s = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<f32>(), n) };
-                unsafe { bf16x::narrow_ptr(s, dst.as_mut_ptr().cast::<u16>()) };
+                run_cast_chunks(src, dst, n, 4, 2, |s_bytes, d_bytes, count| {
+                    let s = unsafe {
+                        std::slice::from_raw_parts(s_bytes.as_ptr().cast::<f32>(), count)
+                    };
+                    unsafe { bf16x::narrow_ptr(s, d_bytes.as_mut_ptr().cast::<u16>()) };
+                });
+                true
+            }
+            (DataType::Float16, DataType::BFloat16) if f16c::available() && bf16x::available() => {
+                run_cast_chunks(src, dst, n, 2, 2, |s_bytes, d_bytes, count| {
+                    let s = unsafe {
+                        std::slice::from_raw_parts(s_bytes.as_ptr().cast::<u16>(), count)
+                    };
+                    let d_ptr = d_bytes.as_mut_ptr().cast::<u16>();
+                    let mut stage = [0.0f32; CAST_STAGE_CHUNK];
+                    let mut off = 0;
+                    while off < count {
+                        let take = CAST_STAGE_CHUNK.min(count - off);
+                        unsafe {
+                            f16c::widen_ptr(&s[off..off + take], stage.as_mut_ptr());
+                            bf16x::narrow_ptr(&stage[..take], d_ptr.add(off));
+                        }
+                        off += take;
+                    }
+                });
+                true
+            }
+            (DataType::BFloat16, DataType::Float16) if f16c::available() && bf16x::available() => {
+                run_cast_chunks(src, dst, n, 2, 2, |s_bytes, d_bytes, count| {
+                    let s = unsafe {
+                        std::slice::from_raw_parts(s_bytes.as_ptr().cast::<u16>(), count)
+                    };
+                    let d_ptr = d_bytes.as_mut_ptr().cast::<u16>();
+                    let mut stage = [0.0f32; CAST_STAGE_CHUNK];
+                    let mut off = 0;
+                    while off < count {
+                        let take = CAST_STAGE_CHUNK.min(count - off);
+                        unsafe {
+                            bf16x::widen_quieting_ptr(&s[off..off + take], stage.as_mut_ptr());
+                            f16c::narrow_ptr(&stage[..take], d_ptr.add(off));
+                        }
+                        off += take;
+                    }
+                });
                 true
             }
             _ => false,
         }
     }
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
     {
         use crate::dtype::{
             neon_bf16_to_f32_quieting_bulk_ptr, neon_f16_to_f32_bulk_ptr,
@@ -1107,35 +1253,97 @@ fn cast_contiguous_simd(
             (DataType::Float16, DataType::Float32) => {
                 debug_assert_eq!(src.as_ptr().align_offset(align_of::<u16>()), 0);
                 debug_assert_eq!(dst.as_ptr().align_offset(align_of::<f32>()), 0);
-                let s = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u16>(), n) };
-                unsafe { neon_f16_to_f32_bulk_ptr(s, dst.as_mut_ptr().cast::<f32>()) };
+                run_cast_chunks(src, dst, n, 2, 4, |s_bytes, d_bytes, count| {
+                    let s = unsafe {
+                        std::slice::from_raw_parts(s_bytes.as_ptr().cast::<u16>(), count)
+                    };
+                    unsafe { neon_f16_to_f32_bulk_ptr(s, d_bytes.as_mut_ptr().cast::<f32>()) };
+                });
                 true
             }
             (DataType::Float32, DataType::Float16) => {
                 debug_assert_eq!(src.as_ptr().align_offset(align_of::<f32>()), 0);
                 debug_assert_eq!(dst.as_ptr().align_offset(align_of::<u16>()), 0);
-                let s = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<f32>(), n) };
-                unsafe { neon_f32_to_f16_bulk_ptr(s, dst.as_mut_ptr().cast::<u16>()) };
+                run_cast_chunks(src, dst, n, 4, 2, |s_bytes, d_bytes, count| {
+                    let s = unsafe {
+                        std::slice::from_raw_parts(s_bytes.as_ptr().cast::<f32>(), count)
+                    };
+                    unsafe { neon_f32_to_f16_bulk_ptr(s, d_bytes.as_mut_ptr().cast::<u16>()) };
+                });
                 true
             }
             (DataType::BFloat16, DataType::Float32) => {
                 debug_assert_eq!(src.as_ptr().align_offset(align_of::<u16>()), 0);
                 debug_assert_eq!(dst.as_ptr().align_offset(align_of::<f32>()), 0);
-                let s = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u16>(), n) };
-                unsafe { neon_bf16_to_f32_quieting_bulk_ptr(s, dst.as_mut_ptr().cast::<f32>()) };
+                run_cast_chunks(src, dst, n, 2, 4, |s_bytes, d_bytes, count| {
+                    let s = unsafe {
+                        std::slice::from_raw_parts(s_bytes.as_ptr().cast::<u16>(), count)
+                    };
+                    unsafe {
+                        neon_bf16_to_f32_quieting_bulk_ptr(s, d_bytes.as_mut_ptr().cast::<f32>())
+                    };
+                });
                 true
             }
             (DataType::Float32, DataType::BFloat16) => {
                 debug_assert_eq!(src.as_ptr().align_offset(align_of::<f32>()), 0);
                 debug_assert_eq!(dst.as_ptr().align_offset(align_of::<u16>()), 0);
-                let s = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<f32>(), n) };
-                unsafe { neon_f32_to_bf16_bulk_ptr(s, dst.as_mut_ptr().cast::<u16>()) };
+                run_cast_chunks(src, dst, n, 4, 2, |s_bytes, d_bytes, count| {
+                    let s = unsafe {
+                        std::slice::from_raw_parts(s_bytes.as_ptr().cast::<f32>(), count)
+                    };
+                    unsafe { neon_f32_to_bf16_bulk_ptr(s, d_bytes.as_mut_ptr().cast::<u16>()) };
+                });
+                true
+            }
+            (DataType::Float16, DataType::BFloat16) => {
+                run_cast_chunks(src, dst, n, 2, 2, |s_bytes, d_bytes, count| {
+                    let s = unsafe {
+                        std::slice::from_raw_parts(s_bytes.as_ptr().cast::<u16>(), count)
+                    };
+                    let d_ptr = d_bytes.as_mut_ptr().cast::<u16>();
+                    let mut stage = [0.0f32; CAST_STAGE_CHUNK];
+                    let mut off = 0;
+                    while off < count {
+                        let take = CAST_STAGE_CHUNK.min(count - off);
+                        unsafe {
+                            neon_f16_to_f32_bulk_ptr(&s[off..off + take], stage.as_mut_ptr());
+                            neon_f32_to_bf16_bulk_ptr(&stage[..take], d_ptr.add(off));
+                        }
+                        off += take;
+                    }
+                });
+                true
+            }
+            (DataType::BFloat16, DataType::Float16) => {
+                run_cast_chunks(src, dst, n, 2, 2, |s_bytes, d_bytes, count| {
+                    let s = unsafe {
+                        std::slice::from_raw_parts(s_bytes.as_ptr().cast::<u16>(), count)
+                    };
+                    let d_ptr = d_bytes.as_mut_ptr().cast::<u16>();
+                    let mut stage = [0.0f32; CAST_STAGE_CHUNK];
+                    let mut off = 0;
+                    while off < count {
+                        let take = CAST_STAGE_CHUNK.min(count - off);
+                        unsafe {
+                            neon_bf16_to_f32_quieting_bulk_ptr(
+                                &s[off..off + take],
+                                stage.as_mut_ptr(),
+                            );
+                            neon_f32_to_f16_bulk_ptr(&stage[..take], d_ptr.add(off));
+                        }
+                        off += take;
+                    }
+                });
                 true
             }
             _ => false,
         }
     }
-    #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri)))))]
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_endian = "little"),
+        all(target_arch = "aarch64", target_endian = "little", not(miri))
+    )))]
     {
         let _ = (from, to, src, dst, n);
         false
@@ -2313,5 +2521,135 @@ mod contiguous_fast_path_tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("Complex128"), "{err}");
+    }
+
+    #[test]
+    #[cfg_attr(
+        all(miri, target_arch = "aarch64"),
+        ignore = "half::f16 uses arm64 FP16 inline assembly unsupported by Miri"
+    )]
+    fn cast_f16_bf16_exhaustive_and_parallel_chunks() {
+        use onnx_runtime_ep_api::{DeviceId, DevicePtr, DevicePtrMut};
+
+        // Exhaustive 65,536-pattern bit parity for f16 <-> bf16 (plus >64K
+        // non-aligned length `n = 65_543` exercising the parallel chunk path).
+        let mut all_bits: Vec<u16> = if cfg!(miri) {
+            vec![
+                0x0000, 0x0001, 0x03FF, 0x0400, 0x3C00, 0x7BFF, 0x7C00, 0x7C01, 0x7E00, 0x7FFF,
+                0x8000, 0x8001, 0xBC00, 0xFBFF, 0xFC00, 0xFC01, 0xFE00, 0xFFFF,
+            ]
+        } else {
+            (0u16..=u16::MAX).collect()
+        };
+        all_bits.extend_from_slice(&[0x0000, 0x8000, 0x3C00, 0x7E00, 0x7C01, 0xFC00, 0xFFFF]);
+        let n = all_bits.len();
+        let shape = [n];
+
+        for (from, to) in [
+            (DataType::Float16, DataType::BFloat16),
+            (DataType::BFloat16, DataType::Float16),
+        ] {
+            let src_view = TensorView::new(
+                DevicePtr(all_bits.as_ptr().cast()),
+                from,
+                &shape,
+                &[1],
+                DeviceId::cpu(),
+            );
+            let mut raw_out = vec![MaybeUninit::<u16>::uninit(); n];
+            let out_view = TensorMut::new(
+                DevicePtrMut(raw_out.as_mut_ptr().cast()),
+                to,
+                &shape,
+                &[1],
+                DeviceId::cpu(),
+            );
+            CastKernel {
+                to: Some(to),
+                float6: false,
+                attributes: CastAttributes::defaults(25),
+            }
+            .execute(&[src_view], &mut [out_view])
+            .unwrap();
+            for (i, &bits) in all_bits.iter().enumerate() {
+                let got = unsafe { raw_out[i].assume_init() };
+                let want = match (from, to) {
+                    (DataType::Float16, DataType::BFloat16) => {
+                        half::bf16::from_f32(half::f16::from_bits(bits).to_f64() as f32).to_bits()
+                    }
+                    (DataType::BFloat16, DataType::Float16) => {
+                        half::f16::from_f32(half::bf16::from_bits(bits).to_f64() as f32).to_bits()
+                    }
+                    _ => unreachable!(),
+                };
+                if cfg!(miri) && half::bf16::from_bits(want).is_nan() && to == DataType::BFloat16
+                    || cfg!(miri) && half::f16::from_bits(want).is_nan() && to == DataType::Float16
+                {
+                    assert!(if to == DataType::BFloat16 {
+                        half::bf16::from_bits(got).is_nan()
+                    } else {
+                        half::f16::from_bits(got).is_nan()
+                    });
+                } else {
+                    assert_eq!(
+                        got, want,
+                        "Cast({from:?} -> {to:?}) bit mismatch at idx={i} src=0x{bits:04x}: got 0x{got:04x} != 0x{want:04x}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cast_same_dtype_integer_copy_and_bool_normalization_uninit() {
+        use onnx_runtime_ep_api::{DeviceId, DevicePtr, DevicePtrMut};
+
+        let i32_src = Owned::i32(&[5], &[i32::MIN, -1, 0, 42, i32::MAX]);
+        let mut raw_i32 = [MaybeUninit::<i32>::uninit(); 5];
+        let i32_dst = TensorMut::new(
+            DevicePtrMut(raw_i32.as_mut_ptr().cast()),
+            DataType::Int32,
+            &[5],
+            &[1],
+            DeviceId::cpu(),
+        );
+        CastKernel {
+            to: Some(DataType::Int32),
+            float6: false,
+            attributes: CastAttributes::defaults(25),
+        }
+        .execute(&[i32_src.view()], &mut [i32_dst])
+        .unwrap();
+        let got_i32: Vec<i32> = raw_i32.iter().map(|v| unsafe { v.assume_init() }).collect();
+        assert_eq!(got_i32, vec![i32::MIN, -1, 0, 42, i32::MAX]);
+
+        let raw_bool = [0u8, 1u8, 2u8, 255u8];
+        let bool_in = TensorView::new(
+            DevicePtr(raw_bool.as_ptr().cast()),
+            DataType::Bool,
+            &[4],
+            &[1],
+            DeviceId::cpu(),
+        );
+        let mut bool_out = [MaybeUninit::<u8>::uninit(); 4];
+        let bool_dst = TensorMut::new(
+            DevicePtrMut(bool_out.as_mut_ptr().cast()),
+            DataType::Bool,
+            &[4],
+            &[1],
+            DeviceId::cpu(),
+        );
+        CastKernel {
+            to: Some(DataType::Bool),
+            float6: false,
+            attributes: CastAttributes::defaults(25),
+        }
+        .execute(&[bool_in], &mut [bool_dst])
+        .unwrap();
+        let got_bool: Vec<u8> = bool_out
+            .iter()
+            .map(|b| unsafe { b.assume_init() })
+            .collect();
+        assert_eq!(got_bool, vec![0, 1, 1, 1]);
     }
 }
