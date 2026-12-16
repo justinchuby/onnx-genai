@@ -898,7 +898,7 @@ mod media_binding_tests {
     #[test]
     fn image_placeholder_comes_from_package_tokenizer_facts() {
         let metadata: InferenceMetadata = serde_json::from_value(serde_json::json!({
-            "schema_version": "v1.2",
+            "schema_version": "v1",
             "package": {
                 "tokenizer": {
                     "special_tokens": {

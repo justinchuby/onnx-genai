@@ -46,7 +46,10 @@ pub fn build(root: &Path, source: &Path) -> anyhow::Result<FixtureTokens> {
             .as_str()
             .context("fixture requires its declared ONNX artifact")?
             .to_owned();
-    let bytes = onnx_runtime_loader::read_model_binary(root.join(&artifact), &onnx_runtime_loader::OnnxLoadLimits::default())?;
+    let bytes = onnx_runtime_loader::read_model_binary(
+        root.join(&artifact),
+        &onnx_runtime_loader::OnnxLoadLimits::default(),
+    )?;
     let mut model = onnx::ModelProto::decode(bytes.as_slice())?;
     let graph = model.graph.as_mut().context("fixture has no graph")?;
     let vocab: serde_json::Value =
@@ -232,9 +235,9 @@ pub fn build(root: &Path, source: &Path) -> anyhow::Result<FixtureTokens> {
     }
     doc["package"]["tokenizer"]["special_tokens"]["eos_token_id"] =
         serde_yaml::to_value(json!([eos]))?;
-    doc["schema_version"] = serde_yaml::to_value("v1.22")?;
+    doc["schema_version"] = serde_yaml::to_value("v1")?;
     doc["adapters"] = serde_yaml::to_value(
-        json!({"targets":{"kind":"discover","component":component,"source_identity":{"kind":"original_parameter_names","metadata_property":"fixture.original_parameter"},"source_storage":{"kind":"metadata_property","metadata_property":"fixture.storage_axes"}},"selection":{"kind":"request","max_adapters":2},"application_capability":"onnx-genai.adapters@1","artifacts":artifacts,"cache":{"max_entries":2}}),
+        json!({"targets":{"kind":"discover","component":component,"source_identity":{"kind":"original_parameter_names","metadata_property":"fixture.original_parameter"},"source_storage":{"kind":"metadata_property","metadata_property":"fixture.storage_axes"}},"selection":{"kind":"request","max_adapters":2},"application_capability":"onnx-genai.adapters@1","artifacts":artifacts}),
     )?;
     std::fs::write(metadata_path, serde_yaml::to_string(&doc)?)?;
     Ok(FixtureTokens { positive, negative })

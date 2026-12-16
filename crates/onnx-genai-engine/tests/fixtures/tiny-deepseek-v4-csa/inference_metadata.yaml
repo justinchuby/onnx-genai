@@ -709,7 +709,8 @@ pipeline:
             kind: compressed_attention
             properties:
               kind: compressed_attention
-              ratio: ratio4
+              ratio: 4
+              indexed: true
               record_format: fp8_e4m3_block64
               recurrence: standard
             layout: batch_record_feature
@@ -741,7 +742,8 @@ pipeline:
             kind: compressed_attention
             properties:
               kind: compressed_attention
-              ratio: ratio4
+              ratio: 4
+              indexed: true
               record_format: fp8_e4m3_block64
               recurrence: standard
             layout: batch_carry_slot_stream_feature
@@ -772,7 +774,7 @@ pipeline:
             kind: compressed_attention
             properties:
               kind: compressed_attention
-              ratio: ratio128
+              ratio: 128
               record_format: f32
               recurrence: standard
             layout: batch_record_feature
@@ -799,7 +801,7 @@ pipeline:
             kind: compressed_attention
             properties:
               kind: compressed_attention
-              ratio: ratio128
+              ratio: 128
               record_format: f32
               recurrence: standard
             layout: batch_carry_slot_stream_feature
@@ -906,7 +908,7 @@ pipeline:
         next: body.accepted_len
       - cell: sequence
         next: step.token
-schema_version: v1.8
+schema_version: v1
 package:
   tokenizer:
     algorithm: bpe

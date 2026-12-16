@@ -342,12 +342,6 @@ fn hosted_package() -> anyhow::Result<tempfile::TempDir> {
         },
         &facts,
     )?;
-    // This fixture authors a current-version document, rather than preserving
-    // the declaration omissions supported by the historical workflow builder.
-    workflow.publication_mode_authored = true;
-    for output in workflow.outputs.values_mut() {
-        output.family_authored = true;
-    }
     // Bind the complete actual graph interface even when generation does not
     // publish its decision head. The retained K/V are real feature histories:
     // the decision head reads the key history and logits read the value tail.

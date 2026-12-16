@@ -69,7 +69,7 @@ graph {{
     let path = root.join("inference_metadata.yaml");
     let mut metadata: serde_yaml::Value =
         serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    metadata["schema_version"] = serde_yaml::to_value("v1.7").unwrap();
+    metadata["schema_version"] = serde_yaml::to_value("v1").unwrap();
     // The inherited generation_eos loop requires package-owned tokenizer facts.
     // Derive its real EOS ids from the copied tokenizer's declared processor;
     // token 1 remains an ordinary selectable token in the waveform fixtures.

@@ -2,7 +2,7 @@
   "$id": "https://github.com/justinchuby/onnx-genai/schemas/execution_hints",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ONNX Runtime Execution Hints",
-  "description": "User-provided hints for device placement and memory planning. Can be embedded in inference_metadata.yaml under 'execution_hints' or provided as a standalone execution_hints.json file. Hints are soft preferences unless strength is 'force'.",
+  "description": "User-provided hints for device placement and memory planning, provided as a standalone execution_hints.json file. Hints are runtime deployment policy (not part of portable inference_metadata) and are soft preferences unless strength is 'force'.",
   "type": "object",
   "properties": {
     "placement": {

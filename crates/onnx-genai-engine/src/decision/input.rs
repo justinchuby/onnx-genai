@@ -336,7 +336,7 @@ mod tests {
             &std::fs::read_to_string(root.join("inference_metadata.yaml")).unwrap(),
         )
         .unwrap();
-        metadata["schema_version"] = serde_yaml::Value::String("v1.11".into());
+        metadata["schema_version"] = serde_yaml::Value::String("v1".into());
         metadata["profiles"]["decision_head"]["decision"]["input_policy"] =
             serde_yaml::to_value(policy).unwrap();
         if let Some(template) = template {

@@ -197,7 +197,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("model.onnx"), b"graph").unwrap();
         std::fs::write(root.path().join("weights.gguf"), b"container").unwrap();
-        let metadata = onnx_genai_metadata::parse_metadata_json(&json!({"schema_version":"v1.17","graph_weights":{"model.onnx":[{"path":"weights.gguf","format":"gguf"}]}})).unwrap();
+        let metadata = onnx_genai_metadata::parse_metadata_json(&json!({"schema_version": "v1","graph_weights":{"model.onnx":[{"path":"weights.gguf","format":"gguf"}]}})).unwrap();
         let resolved = GraphWeightFiles::resolve(root.path(), &metadata).unwrap();
         let files = resolved
             .for_graph(&root.path().join("model.onnx"))
@@ -223,7 +223,7 @@ mod tests {
             root.path().join("weights.gguf"),
         )
         .unwrap();
-        let mut value = json!({"schema_version":"v1.17","graph_weights":{"model.onnx":[{"path":"weights.gguf","format":"gguf"}]}});
+        let mut value = json!({"schema_version": "v1","graph_weights":{"model.onnx":[{"path":"weights.gguf","format":"gguf"}]}});
         let metadata = onnx_genai_metadata::parse_metadata_json(&value).unwrap();
         let error = GraphWeightFiles::resolve(root.path(), &metadata)
             .err()

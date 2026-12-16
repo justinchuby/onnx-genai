@@ -22,7 +22,7 @@ fn errors(document: &str) -> Vec<String> {
 /// CTC. Model identity lives only in this comment and the artifact path; the
 /// schema and validator never see a model name.
 const CTC_ASR_DOCUMENT: &str = r#"
-schema_version: v1.1
+schema_version: v1
 preprocessing:
   audio:
     transforms:

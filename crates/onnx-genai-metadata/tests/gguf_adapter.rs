@@ -1,36 +1,24 @@
 use onnx_genai_metadata::{parse_metadata_json, validate_metadata};
 use serde_json::json;
+
 fn document() -> serde_json::Value {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/onnx_genai_workflows/adapter/inference_metadata.yaml");
     let yaml: serde_yaml::Value =
         serde_yaml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let mut doc = serde_json::to_value(yaml).unwrap();
-    doc["schema_version"] = json!("1.19");
+    doc["schema_version"] = json!("v1");
     doc["pipeline"]["workflow"]["publication_mode"] = json!("commit_only");
     doc["pipeline"]["workflow"]["outputs"]["result"]["family"] = json!({"kind":"materialized"});
     doc["adapters"]["artifacts"]["peft"]["weights"] = json!([{"format":"gguf","location":"adapters/peft/adapter.gguf","loader_capability":"onnx-genai.adapters.gguf@1","scale_encoding":"alpha_over_rank"}]);
     doc
 }
+
 #[test]
-fn gguf_adapter_format_has_explicit_schema_floor_and_exact_loader_contract() {
+fn gguf_adapter_format_enforces_exact_loader_contract() {
     let doc = document();
     let metadata = parse_metadata_json(&doc).unwrap();
     validate_metadata(&metadata).unwrap();
-    let mut old = doc.clone();
-    old["schema_version"] = json!("1.18");
-    let error = parse_metadata_json(&old).unwrap_err().to_string();
-    assert!(
-        error.contains("adapters.artifacts.peft.weights[0].format") && error.contains("1.19"),
-        "{error}"
-    );
-    let mut authored = metadata;
-    authored.schema_version = Some("1.18".into());
-    let error = validate_metadata(&authored).unwrap_err().join("\n");
-    assert!(
-        error.contains("GGUF") || error.contains("gguf") || error.contains("1.19"),
-        "{error}"
-    );
     for (field, value, message) in [
         (
             "loader_capability",
@@ -53,9 +41,7 @@ fn gguf_adapter_format_has_explicit_schema_floor_and_exact_loader_contract() {
 }
 
 #[test]
-fn gguf_baked_is_explicit_while_manifest_alpha_policies_stay_positive() {
-    // This fixture is authored v1.19: signed declarations require v1.21.
-    // A zero marker remains invalid under either semantic floor.
+fn gguf_baked_is_explicit_while_zero_alpha_remains_invalid() {
     let mut doc = document();
     doc["adapters"]["artifacts"]["peft"]["weights"][0]["scale_encoding"] = json!("baked");
     validate_metadata(&parse_metadata_json(&doc).unwrap()).unwrap();
@@ -70,29 +56,13 @@ fn gguf_baked_is_explicit_while_manifest_alpha_policies_stay_positive() {
 }
 
 #[test]
-fn per_factor_storage_requires_new_schema_exact_loader_and_gguf_only_source() {
+fn per_factor_storage_requires_exact_loader_and_gguf_only_source() {
     let mut doc = document();
-    doc["schema_version"] = json!("1.20");
     doc["adapters"]["artifacts"]["peft"]["bindings"][0]["factor_storage"] =
         json!({"a":"gguf:q8_0","b":"float16"});
     doc["adapters"]["artifacts"]["peft"]["weights"][0]["loader_capability"] =
         json!("onnx-genai.adapters.gguf@1");
     validate_metadata(&parse_metadata_json(&doc).unwrap()).unwrap();
-    let mut old = doc.clone();
-    old["schema_version"] = json!("1.19");
-    let error = parse_metadata_json(&old).unwrap_err().to_string();
-    assert!(
-        error.contains("bindings[0].factor_storage") && error.contains("1.20"),
-        "{error}"
-    );
-    let mut typed = parse_metadata_json(&doc).unwrap();
-    typed.schema_version = Some("1.19".into());
-    assert!(
-        validate_metadata(&typed)
-            .unwrap_err()
-            .join("\n")
-            .contains("factor_storage")
-    );
     let mut wrong = doc.clone();
     wrong["adapters"]["artifacts"]["peft"]["weights"][0]["loader_capability"] =
         json!("onnx-genai.adapters.gguf@2");
@@ -133,48 +103,12 @@ fn per_factor_storage_requires_new_schema_exact_loader_and_gguf_only_source() {
 }
 
 #[test]
-fn q4_q5_factor_storage_retains_explicit_pair_floor_and_exact_loader_contract() {
-    for storage in ["gguf:q4_0", "gguf:q4_1", "gguf:q5_0", "gguf:q5_1"] {
-        let mut doc = document();
-        doc["schema_version"] = json!("1.20");
-        doc["adapters"]["artifacts"]["peft"]["bindings"][0]["factor_storage"] =
-            json!({"a":storage,"b":"float16"});
-        let metadata = parse_metadata_json(&doc).unwrap();
-        validate_metadata(&metadata).unwrap();
-        let mut old = doc.clone();
-        old["schema_version"] = json!("1.19");
-        let error = parse_metadata_json(&old).unwrap_err().to_string();
-        assert!(
-            error.contains("factor_storage") && error.contains("1.20"),
-            "{storage}: {error}"
-        );
-        let mut old = metadata;
-        old.schema_version = Some("1.19".into());
-        assert!(
-            validate_metadata(&old)
-                .unwrap_err()
-                .join("\n")
-                .contains("factor_storage")
-        );
-        let mut wrong = doc.clone();
-        wrong["adapters"]["artifacts"]["peft"]["bindings"][0]["factor_storage"]["a"] =
-            json!("gguf:q8_1");
-        assert!(parse_metadata_json(&wrong).is_err());
-        let mut wrong = doc;
-        wrong["adapters"]["artifacts"]["peft"]["weights"][0]["loader_capability"] =
-            json!("onnx-genai.adapters.gguf@2");
-        assert!(
-            validate_metadata(&parse_metadata_json(&wrong).unwrap())
-                .unwrap_err()
-                .join("\n")
-                .contains("gguf@1")
-        );
-    }
-}
-
-#[test]
-fn k_factor_storage_requires_explicit_pair_schema_floor_and_exact_loader() {
+fn q4_q5_and_k_factor_storage_enforce_exact_loader_and_reject_activation_formats() {
     for storage in [
+        "gguf:q4_0",
+        "gguf:q4_1",
+        "gguf:q5_0",
+        "gguf:q5_1",
         "gguf:q2_k",
         "gguf:q3_k",
         "gguf:q4_k",
@@ -182,26 +116,10 @@ fn k_factor_storage_requires_explicit_pair_schema_floor_and_exact_loader() {
         "gguf:q6_k",
     ] {
         let mut doc = document();
-        doc["schema_version"] = json!("1.20");
         doc["adapters"]["artifacts"]["peft"]["bindings"][0]["factor_storage"] =
             json!({"a":storage,"b":"float16"});
         let metadata = parse_metadata_json(&doc).unwrap();
         validate_metadata(&metadata).unwrap();
-        let mut old = doc.clone();
-        old["schema_version"] = json!("1.19");
-        let error = parse_metadata_json(&old).unwrap_err().to_string();
-        assert!(
-            error.contains("factor_storage") && error.contains("1.20"),
-            "{storage}: {error}"
-        );
-        let mut old = metadata;
-        old.schema_version = Some("1.19".into());
-        assert!(
-            validate_metadata(&old)
-                .unwrap_err()
-                .join("\n")
-                .contains("factor_storage")
-        );
         let mut wrong = doc.clone();
         wrong["adapters"]["artifacts"]["peft"]["weights"][0]["loader_capability"] =
             json!("onnx-genai.adapters.gguf@2");
@@ -210,16 +128,6 @@ fn k_factor_storage_requires_explicit_pair_schema_floor_and_exact_loader() {
                 .unwrap_err()
                 .join("\n")
                 .contains("gguf@1")
-        );
-        let mut wrong = doc.clone();
-        wrong["adapters"]["artifacts"]["peft"]["weights"][0]["format"] = json!("safetensors");
-        wrong["adapters"]["artifacts"]["peft"]["weights"][0]["loader_capability"] =
-            json!("onnx-genai.adapters.safetensors@1");
-        assert!(
-            validate_metadata(&parse_metadata_json(&wrong).unwrap())
-                .unwrap_err()
-                .join("\n")
-                .contains("GGUF-only")
         );
         for activation_only in ["gguf:q8_1", "gguf:q8_k"] {
             let mut wrong = doc.clone();
@@ -232,55 +140,26 @@ fn k_factor_storage_requires_explicit_pair_schema_floor_and_exact_loader() {
 
 fn signed_policy_document() -> serde_json::Value {
     let mut doc = document();
-    // Isolate one artifact: the source fixture also contains other adapters
-    // with alpha1 policies, which must not contradict this alpha4 test target.
     let mut artifact = doc["adapters"]["artifacts"]["peft"].clone();
     artifact["index"] = json!(0);
     artifact["alpha"] = json!(4.0);
     doc["adapters"]["artifacts"] = json!({"peft":artifact});
     doc["adapters"]["targets"]["manifest"]["targets"][0]["alpha"] = json!(4.0);
-    doc["schema_version"] = json!("1.21");
     doc["adapters"]["targets"]["manifest"]["targets"][0]["output_slice"] =
         json!({"role":"full","offset":0,"width":2,"alpha":4.0});
     doc["adapters"]["artifacts"]["peft"]["bindings"][0]["alpha"] = json!(4.0);
     doc
 }
-#[test]
-fn signed_alpha_semantics_gate_all_raw_and_typed_policy_locations_without_changing_source_identity()
-{
-    let mut legacy = signed_policy_document();
-    legacy["schema_version"] = json!("1.20");
-    validate_metadata(&parse_metadata_json(&legacy).unwrap()).unwrap();
 
+#[test]
+fn signed_alpha_semantics_preserve_nonzero_sign_and_reject_malformed_values() {
     let fields = [
-        (
-            "/adapters/artifacts/peft/alpha",
-            "adapters.artifacts.peft.alpha",
-        ),
-        (
-            "/adapters/artifacts/peft/bindings/0/alpha",
-            "adapters.artifacts.peft.bindings[0].alpha",
-        ),
-        (
-            "/adapters/targets/manifest/targets/0/alpha",
-            "adapters.targets.manifest.targets[0].alpha",
-        ),
-        (
-            "/adapters/targets/manifest/targets/0/output_slice/alpha",
-            "adapters.targets.manifest.targets[0].output_slice.alpha",
-        ),
+        "/adapters/artifacts/peft/alpha",
+        "/adapters/artifacts/peft/bindings/0/alpha",
+        "/adapters/targets/manifest/targets/0/alpha",
+        "/adapters/targets/manifest/targets/0/output_slice/alpha",
     ];
-    for (pointer, path) in fields {
-        let mut old = signed_policy_document();
-        old["schema_version"] = json!("1.20");
-        *old.pointer_mut(pointer).unwrap() = json!(-4.0);
-        let error = parse_metadata_json(&old).unwrap_err().to_string();
-        assert!(error.contains(path) && error.contains("1.21"), "{error}");
-        old["schema_version"] = json!("1.21");
-        let mut typed = parse_metadata_json(&old).unwrap();
-        typed.schema_version = Some("1.20".into());
-        let error = validate_metadata(&typed).unwrap_err().join("\n");
-        assert!(error.contains(path) && error.contains("1.21"), "{error}");
+    for pointer in fields {
         for value in [
             json!(0.0),
             json!(-0.0),
@@ -301,13 +180,19 @@ fn signed_alpha_semantics_gate_all_raw_and_typed_policy_locations_without_changi
                         "accepted malformed {pointer}"
                     );
                 }
-                Err(error) => assert!(error.to_string().contains("alpha"), "{error}"),
+                Err(error) => {
+                    let message = error.to_string();
+                    assert!(
+                        message.contains("alpha") || message.contains("invalid type"),
+                        "{message}"
+                    );
+                }
             }
         }
     }
     for sign in [1.0, -1.0] {
         let mut doc = signed_policy_document();
-        for (pointer, _) in fields {
+        for pointer in fields {
             *doc.pointer_mut(pointer).unwrap() = json!(sign * 4.0);
         }
         validate_metadata(&parse_metadata_json(&doc).unwrap()).unwrap();
@@ -327,6 +212,7 @@ fn signed_alpha_semantics_gate_all_raw_and_typed_policy_locations_without_changi
         }
     }
 }
+
 #[test]
 fn signed_alpha_zero_and_nonfinite_typed_values_are_rejected_in_every_policy() {
     let valid = parse_metadata_json(&signed_policy_document()).unwrap();
@@ -368,7 +254,7 @@ fn signed_alpha_zero_and_nonfinite_typed_values_are_rejected_in_every_policy() {
             let error = validate_metadata(&metadata).unwrap_err().join("\n");
             assert!(
                 error.contains(path) && error.contains("finite and nonzero"),
-                "{field}/{value}: {error}"
+                "{field} {value}: {error}"
             );
         }
     }

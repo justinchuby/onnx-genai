@@ -88,7 +88,7 @@ fn heterogeneous_parameter_adapters_match_independent_rows_and_compaction() -> a
     let red = br#"{"targets":{"projection":{"a":[1.0,0.0],"b":[1.0,2.0]}}}"#;
     let blue = br#"{"targets":{"projection":{"a":[0.0,1.0],"b":[3.0,4.0]}}}"#;
     let metadata = r#"
-schema_version: v1.1
+schema_version: v1
 adapters:
   targets:
     kind: explicit
@@ -113,7 +113,6 @@ adapters:
     max_adapters: 2
   application_capability: onnx-genai.adapters@1
   portable_fallback: true
-  cache: { max_entries: 2, eviction: lru }
   artifacts:
     red:
       index: 0

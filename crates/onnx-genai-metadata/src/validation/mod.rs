@@ -118,37 +118,11 @@ pub fn validate_metadata(metadata: &InferenceMetadata) -> Result<(), Vec<String>
         }
     }
 
-    // An unreadable version is reported once, by `validate_schema_version`
-    // below. Falling back to the initial version here validates the rest of the
-    // document at the most permissive strictness rather than adding a second,
-    // derived complaint about the same missing fact.
-    let version = crate::version::normalize(metadata.schema_version.as_deref())
-        .unwrap_or(crate::version::INITIAL_SCHEMA_VERSION);
-    if metadata
-        .package
-        .as_ref()
-        .and_then(|p| p.tokenizer.as_ref())
-        .is_some_and(|t| t.artifacts.iter().any(|a| !a.format.is_standalone_json()))
-        && let Err(error) = crate::version::gate_feature_use(
-            version,
-            crate::version::SchemaFeature::TokenizerArtifactFormats,
-            "package.tokenizer.artifacts[].format",
-        )
-    {
-        errors.push(error);
-    }
     if let Some(infill) = metadata
         .package
         .as_ref()
         .and_then(|package| package.infill.as_ref())
     {
-        if let Err(error) = crate::version::gate_feature_use(
-            version,
-            crate::version::SchemaFeature::InfillContext,
-            "package.infill",
-        ) {
-            errors.push(error);
-        }
         let tokens = [
             &infill.prefix_token,
             &infill.middle_token,
@@ -175,85 +149,12 @@ pub fn validate_metadata(metadata: &InferenceMetadata) -> Result<(), Vec<String>
         }
     }
     crate::schema::validate_graph_weights(&metadata.graph_weights, &mut errors);
-    if !metadata.graph_weights.is_empty()
-        && let Err(error) = crate::version::gate_feature_use(
-            version,
-            crate::version::SchemaFeature::GraphWeights,
-            "graph_weights",
-        )
-    {
-        errors.push(error);
-    }
     if let Some(pipeline) = &metadata.pipeline
-        && let Err(error) = validate_pipeline_spec(pipeline, version)
+        && let Err(error) = validate_pipeline_spec(pipeline)
     {
         errors.extend(error.errors);
     }
     if let Some(service) = &metadata.adapters {
-        if (matches!(
-            &service.targets,
-            crate::schema::AdapterTargetRequest::Discover { .. }
-        ) || matches!(
-            &service.selection,
-            crate::schema::AdapterSelectionContract::Request { .. }
-        )) && let Err(error) = crate::version::gate_feature_use(
-            version,
-            crate::version::SchemaFeature::AutomaticAdapterTargets,
-            "adapters.targets/selection",
-        ) {
-            errors.push(error);
-        }
-        let mut gate_alpha = |alpha: Option<f64>, path: &str| {
-            if let Some(alpha) = alpha
-                && let Err(error) = crate::version::gate_signed_adapter_alpha(version, alpha, path)
-            {
-                errors.push(error);
-            }
-        };
-        for (index, target) in service
-            .targets
-            .explicit_manifest()
-            .into_iter()
-            .flat_map(|manifest| manifest.targets.iter())
-            .enumerate()
-        {
-            let path = format!("adapters.targets.manifest.targets[{index}]");
-            gate_alpha(target.alpha, &format!("{path}.alpha"));
-            if let Some(slice) = &target.output_slice {
-                gate_alpha(slice.alpha, &format!("{path}.output_slice.alpha"));
-            }
-        }
-        for (name, artifact) in &service.artifacts {
-            let path = format!("adapters.artifacts.{name}");
-            gate_alpha(Some(artifact.alpha), &format!("{path}.alpha"));
-            for (index, binding) in artifact.bindings.iter().enumerate() {
-                gate_alpha(binding.alpha, &format!("{path}.bindings[{index}].alpha"));
-            }
-        }
-        for (name, artifact) in &service.artifacts {
-            for (index, binding) in artifact.bindings.iter().enumerate() {
-                if binding.factor_storage.is_some()
-                    && let Err(error) = crate::version::gate_feature_use(
-                        version,
-                        crate::version::SchemaFeature::GgufFactorStorage,
-                        &format!("adapters.artifacts.{name}.bindings[{index}].factor_storage"),
-                    )
-                {
-                    errors.push(error);
-                }
-            }
-            for (index, weight) in artifact.weights.iter().enumerate() {
-                if weight.format == crate::schema::AdapterWeightFormat::Gguf
-                    && let Err(error) = crate::version::gate_feature_use(
-                        version,
-                        crate::version::SchemaFeature::GgufAdapter,
-                        &format!("adapters.artifacts.{name}.weights[{index}].format"),
-                    )
-                {
-                    errors.push(error);
-                }
-            }
-        }
         validate_adapter_service(
             service,
             metadata.pipeline.as_ref().map(|p| &p.workflow),
@@ -262,7 +163,7 @@ pub fn validate_metadata(metadata: &InferenceMetadata) -> Result<(), Vec<String>
     }
     validate_schema_version(metadata, &mut errors);
     validate_preprocessing_workflow(metadata, &mut errors);
-    validate_token_authority(metadata, version, &mut errors);
+    validate_token_authority(metadata, &mut errors);
     validate_generation_contract(metadata, &mut errors);
     validate_profiles(metadata, &mut errors);
     validate_profile_decoding(metadata, &mut errors);
@@ -275,20 +176,6 @@ pub fn validate_metadata(metadata: &InferenceMetadata) -> Result<(), Vec<String>
     }
 }
 
-/// A document declares the version whose fields it actually uses.
-///
-/// Absence is the compatibility mechanism in a schema that denies unknown
-/// fields: a package that uses no *added* field keeps loading on every runtime
-/// it loaded on before, and one that uses something new needs a reader that
-/// knows it. That only works if the declared version tells the truth, so a
-/// document carrying a `1.1` field while claiming `1.0` is refused here rather
-/// than discovered by an older runtime as a mystery unknown-field error.
-///
-/// The emphasis is load-bearing: absence buys nothing for a field that was
-/// *reshaped* rather than added, because the old spelling is absent from the
-/// new reader by construction. `token_packed` is this schema's one such case
-/// while it is pre-release, and it is refused by name in
-/// [`crate::parser`] instead of being read as a version mismatch it is not.
 fn validate_schema_version(metadata: &InferenceMetadata, errors: &mut Vec<String>) {
     let declared = match crate::version::normalize(metadata.schema_version.as_deref()) {
         Ok(version) => version,
@@ -297,319 +184,25 @@ fn validate_schema_version(metadata: &InferenceMetadata, errors: &mut Vec<String
             return;
         }
     };
-    if declared > crate::version::SUPPORTED_SCHEMA_VERSION {
+    if declared.major != crate::version::SUPPORTED_SCHEMA_VERSION.major
+        || declared.minor > crate::version::SUPPORTED_SCHEMA_VERSION.minor
+    {
         errors.push(format!(
             "this package declares inference-metadata schema version {declared}, and this build \
              reads up to {}",
             crate::version::SUPPORTED_SCHEMA_VERSION
         ));
-        return;
     }
-    if metadata.speculative.as_ref().is_some_and(|spec| {
-        matches!(
-            &spec.proposal_execution,
-            crate::schema::SpeculativeProposalExecution::Mtp {
-                state: crate::schema::MtpProposalState::AcceptedPrefix {
-                    conditioning: Some(_),
-                    ..
-                },
-                ..
-            }
-        )
-    }) && let Err(error) = crate::version::gate_feature_use(
-        declared,
-        crate::version::SchemaFeature::MtpConditioningState,
-        "speculative.proposal_execution.state.conditioning",
-    ) {
-        errors.push(error);
-    }
-    if let Some(path) = compressed_state_schema_feature(metadata)
-        && let Err(error) = crate::version::gate_feature_use(
-            declared,
-            crate::version::SchemaFeature::CompressedStateGroups,
-            &path,
-        )
-    {
-        errors.push(error);
-    }
-    validate_output_protocol_version(metadata, declared, errors);
-    if let Some(workflow) = metadata
-        .pipeline
-        .as_ref()
-        .map(|pipeline| &pipeline.workflow)
-    {
-        for (component, declaration) in &workflow.components {
-            for (port, role) in &declaration.ports.roles {
-                if *role == crate::schema::PortRole::ImageFeatures
-                    && let Err(error) = crate::version::gate_feature_use(
-                        declared,
-                        crate::version::SchemaFeature::ImageFeaturePorts,
-                        &format!("pipeline.workflow.components.{component}.ports.roles.{port}"),
-                    )
-                {
-                    errors.push(error);
-                }
-            }
-        }
-    }
-    if metadata.pipeline.as_ref().is_some_and(|pipeline| {
-        pipeline.workflow.components.values().any(|component| {
-            component.contract.as_ref().is_some_and(|contract| {
-                contract.id == crate::extensions::AUXILIARY_COMPUTE_V1.identity
-            })
-        })
-    }) && declared < crate::version::PUBLICATION_MODE_SCHEMA_VERSION
-    {
-        errors.push(format!("onnx-genai.auxiliary-compute@1.0 requires schema_version '{}' or newer so its explicit non-decoder purpose is not silently ignored; update the package schema_version or remove the coverage declaration",crate::version::PUBLICATION_MODE_SCHEMA_VERSION));
-    }
-    let has_special_tokens = metadata
-        .package
-        .as_ref()
-        .and_then(|package| package.tokenizer.as_ref())
-        .and_then(|tokenizer| tokenizer.special_tokens.as_ref())
-        .is_some();
-    if has_special_tokens && declared < crate::version::TOKEN_AUTHORITY_SCHEMA_VERSION {
-        let spelled = metadata.schema_version.as_deref().unwrap_or("<absent>");
-        errors.push(format!(
-            "this package declares `package.tokenizer.special_tokens`, which schema version {} \
-             introduced, but \
-             declares schema_version '{spelled}' ({declared}); declare schema_version '{}' so an \
-             older reader refuses the package as a newer contract rather than reporting \
-             `special_tokens` as an unknown field",
-            crate::version::TOKEN_AUTHORITY_SCHEMA_VERSION,
-            crate::version::TOKEN_AUTHORITY_SCHEMA_VERSION
-        ));
-    }
-
-    fn compressed_state_schema_feature(metadata: &InferenceMetadata) -> Option<String> {
-        let groups = &metadata
-            .pipeline
-            .as_ref()?
-            .workflow
-            .serving
-            .as_ref()?
-            .state_service
-            .groups;
-        groups.iter().find_map(|(name, group)| {
-            let compressed = group.kind == crate::schema::StateKind::CompressedAttention
-                || matches!(
-                    group.properties,
-                    Some(crate::schema::StateGroupProperties::CompressedAttention { .. })
-                )
-                || group
-                    .ports
-                    .values()
-                    .flat_map(|ports| ports.values())
-                    .any(|alias| {
-                        matches!(
-                            alias.role,
-                            Some(
-                                crate::schema::StatePortRole::CompressedKv
-                                    | crate::schema::StatePortRole::CompressionCarry
-                                    | crate::schema::StatePortRole::IndexKey
-                                    | crate::schema::StatePortRole::IndexCarry
-                            )
-                        )
-                    });
-            compressed.then(|| format!("pipeline.workflow.serving.state_service.groups.{name}"))
-        })
-    }
-    let has_tool_protocol = metadata
-        .package
-        .as_ref()
-        .and_then(|package| package.tool_protocol.as_ref())
-        .is_some();
-    if has_tool_protocol && declared < crate::version::TOOL_PROTOCOL_SCHEMA_VERSION {
-        let spelled = metadata.schema_version.as_deref().unwrap_or("<absent>");
-        errors.push(format!(
-            "this package declares `package.tool_protocol`, which schema version {} introduced, but \
-             declares schema_version '{spelled}' ({declared}); declare schema_version '{}' so an \
-             older reader refuses the package as a newer contract rather than guessing a tool protocol",
-            crate::version::TOOL_PROTOCOL_SCHEMA_VERSION,
-            crate::version::TOOL_PROTOCOL_SCHEMA_VERSION,
-        ));
-    }
-    if metadata.speculative.is_some()
-        && declared < crate::version::CANONICAL_SPECULATION_SCHEMA_VERSION
-    {
-        let spelled = metadata.schema_version.as_deref().unwrap_or("<absent>");
-        errors.push(format!(
-            "this package declares `speculative`, which workflow-native canonical speculation \
-             schema version {} introduced, but declares schema_version '{spelled}' ({declared}); \
-             declare schema_version '{}' so older runtimes fail before mutation",
-            crate::version::CANONICAL_SPECULATION_SCHEMA_VERSION,
-            crate::version::CANONICAL_SPECULATION_SCHEMA_VERSION
-        ));
-    }
-    let has_token_context = metadata.pipeline.as_ref().is_some_and(|pipeline| {
-        pipeline.workflow.components.values().any(|component| {
-            component
-                .contract
-                .as_ref()
-                .is_some_and(|contract| contract.id == TOKEN_CONTEXT_V1.identity)
-        })
-    });
-    if has_token_context && declared < crate::version::TOKEN_CONTEXT_SCHEMA_VERSION {
-        let spelled = metadata.schema_version.as_deref().unwrap_or("<absent>");
-        errors.push(format!(
-            "this package declares the {} component contract, which schema \
-             version {} introduced, but declares schema_version '{spelled}' ({declared}); declare \
-             schema_version '{}' so an older reader refuses the package instead of silently \
-             ignoring the token-identity contract",
-            TOKEN_CONTEXT_V1.wire_name(),
-            crate::version::TOKEN_CONTEXT_SCHEMA_VERSION,
-            crate::version::TOKEN_CONTEXT_SCHEMA_VERSION,
-        ));
-    }
-    let has_dflash = metadata.speculative.as_ref().is_some_and(|speculative| {
-        matches!(
-            &speculative.proposal_execution,
-            crate::schema::SpeculativeProposalExecution::DflashFlatBlock { .. }
-        )
-    });
-    if has_dflash && declared < crate::version::DFLASH_SCHEMA_VERSION {
-        let spelled = metadata.schema_version.as_deref().unwrap_or("<absent>");
-        errors.push(format!(
-            "this package declares DFlash flat-block proposal semantics, which schema version {} \
-             introduced, but declares schema_version '{spelled}' ({declared}); declare \
-             schema_version '{}' so an older reader refuses the package before ignoring its \
-             target-hidden conditioning and accepted-prefix state contract",
-            crate::version::DFLASH_SCHEMA_VERSION,
-            crate::version::DFLASH_SCHEMA_VERSION,
-        ));
-    }
-    let Some(feature) = batching_schema_feature(metadata) else {
-        return;
-    };
-    let required = crate::version::BATCHING_SCHEMA_VERSION;
-    if declared < required {
-        let spelled = metadata.schema_version.as_deref().unwrap_or("<absent>");
-        errors.push(format!(
-            "this package {feature}, which schema version {required} introduced, but declares \
-             schema_version '{spelled}' ({declared}). Every structure in this schema refuses \
-             fields it does not know, so a reader built for {declared} would reject this document \
-             with a puzzled unknown-field error; declare schema_version '{required}' so it is \
-             refused for the reason that is true"
-        ));
-    }
-}
-
-fn validate_output_protocol_version(
-    metadata: &InferenceMetadata,
-    version: crate::version::SchemaVersion,
-    errors: &mut Vec<String>,
-) {
-    let Some(workflow) = metadata
-        .pipeline
-        .as_ref()
-        .map(|pipeline| &pipeline.workflow)
-    else {
-        return;
-    };
-    if let Err(error) = crate::version::gate_feature_field(
-        version,
-        crate::version::SchemaFeature::PublicationMode,
-        "pipeline.workflow.publication_mode",
-        workflow.publication_mode_authored,
-    ) {
-        errors.push(error);
-    }
-    for (name, output) in &workflow.outputs {
-        if let Err(error) = crate::version::gate_feature_field(
-            version,
-            crate::version::SchemaFeature::OutputProtocols,
-            &format!("pipeline.workflow.outputs.{name}.family"),
-            output.family_authored,
-        ) {
-            errors.push(error);
-        }
-    }
-
-    fn validate_steps(
-        steps: &[WorkflowStep],
-        version: crate::version::SchemaVersion,
-        path: &str,
-        errors: &mut Vec<String>,
-    ) {
-        for (index, step) in steps.iter().enumerate() {
-            let site = format!("{path}[{index}]");
-            match step {
-                WorkflowStep::Sequence { steps } => {
-                    validate_steps(steps, version, &format!("{site}.steps"), errors);
-                }
-                WorkflowStep::Loop { setup, steps, .. } => {
-                    validate_steps(setup, version, &format!("{site}.setup"), errors);
-                    validate_steps(steps, version, &format!("{site}.steps"), errors);
-                }
-                WorkflowStep::Branch { cases, default, .. } => {
-                    for (case, step) in cases {
-                        validate_steps(
-                            std::slice::from_ref(step),
-                            version,
-                            &format!("{site}.cases.{case}"),
-                            errors,
-                        );
-                    }
-                    if let Some(default) = default {
-                        validate_steps(
-                            std::slice::from_ref(default.as_ref()),
-                            version,
-                            &format!("{site}.default"),
-                            errors,
-                        );
-                    }
-                }
-                WorkflowStep::Emit { stream, mode, .. } => {
-                    if stream.is_some()
-                        && let Err(error) = crate::version::gate_feature_use(
-                            version,
-                            crate::version::SchemaFeature::OutputProtocols,
-                            &format!("{site}.stream"),
-                        )
-                    {
-                        errors.push(error);
-                    }
-                    if matches!(
-                        mode,
-                        crate::schema::WorkflowEmitMode::Retract
-                            | crate::schema::WorkflowEmitMode::Finalize
-                    ) && let Err(error) = crate::version::gate_feature_use(
-                        version,
-                        crate::version::SchemaFeature::OutputProtocols,
-                        &format!("{site}.mode"),
-                    ) {
-                        errors.push(error);
-                    }
-                }
-                WorkflowStep::Invoke { .. } => {}
-            }
-        }
-    }
-
-    validate_steps(&workflow.steps, version, "pipeline.workflow.steps", errors);
 }
 
 /// Enforce one authority for numeric token facts and one executable stop policy.
-fn validate_token_authority(
-    metadata: &InferenceMetadata,
-    version: crate::version::SchemaVersion,
-    errors: &mut Vec<String>,
-) {
+fn validate_token_authority(metadata: &InferenceMetadata, errors: &mut Vec<String>) {
     let special_tokens = metadata
         .package
         .as_ref()
         .and_then(|package| package.tokenizer.as_ref())
         .and_then(|tokenizer| tokenizer.special_tokens.as_ref());
     if let Some(tokens) = special_tokens {
-        if tokens.eot_token_id.is_some()
-            && let Err(error) = crate::version::gate_feature_use(
-                version,
-                crate::version::SchemaFeature::PreferredEnding,
-                "package.tokenizer.special_tokens.eot_token_id",
-            )
-        {
-            errors.push(error);
-        }
         if let Some(eot) = tokens.eot_token_id
             && !tokens.eos_token_id.contains(&eot)
         {
@@ -659,7 +252,12 @@ fn validate_token_authority(
         }
     }
 
-    if version < crate::version::TOKEN_AUTHORITY_SCHEMA_VERSION {
+    let has_tokenizer = metadata
+        .package
+        .as_ref()
+        .and_then(|package| package.tokenizer.as_ref())
+        .is_some();
+    if !has_tokenizer && metadata.speculative.is_none() {
         return;
     }
 
@@ -803,81 +401,6 @@ fn is_termination_contract(contract: &crate::schema::ComponentContract) -> bool 
         contract.id.as_str(),
         "onnx-genai.termination-predicate" | "onnx-genai.token-policy"
     )
-}
-
-/// The first `1.1` field this document uses, described the way a document
-/// writer would recognize it.
-fn batching_schema_feature(metadata: &InferenceMetadata) -> Option<String> {
-    let mut sites: Vec<(String, &crate::schema::TensorContract)> = Vec::new();
-    if let Some(preprocessing) = &metadata.preprocessing {
-        if preprocessing.video.is_some() {
-            return Some("declares preprocessing.video".to_string());
-        }
-        if let Some(program) = &preprocessing.image {
-            for binding in &program.outputs {
-                if let Some(contract) = &binding.contract {
-                    sites.push((
-                        format!("preprocessing.image output '{}'", binding.name),
-                        contract,
-                    ));
-                }
-            }
-        }
-        if let Some(program) = &preprocessing.audio {
-            for binding in &program.outputs {
-                if let Some(contract) = &binding.contract {
-                    sites.push((
-                        format!("preprocessing.audio output '{}'", binding.name),
-                        contract,
-                    ));
-                }
-            }
-        }
-    }
-    if let Some(workflow) = metadata
-        .pipeline
-        .as_ref()
-        .map(|pipeline| &pipeline.workflow)
-    {
-        for (name, component) in &workflow.components {
-            if component.batch_capacity.is_some() {
-                return Some(format!(
-                    "declares batch_capacity on workflow component '{name}'"
-                ));
-            }
-        }
-        for (name, input) in &workflow.inputs {
-            sites.push((format!("workflow input '{name}'"), &input.contract));
-        }
-        for (name, output) in &workflow.outputs {
-            sites.push((format!("workflow output '{name}'"), &output.contract));
-        }
-        for (name, state) in &workflow.state {
-            sites.push((format!("workflow state '{name}'"), &state.contract));
-        }
-        for (component, spec) in &workflow.components {
-            for (direction, ports) in [
-                ("input", &spec.ports.inputs),
-                ("output", &spec.ports.outputs),
-            ] {
-                for (port, contract) in ports {
-                    sites.push((
-                        format!("workflow component '{component}' {direction} '{port}'"),
-                        contract,
-                    ));
-                }
-            }
-        }
-    }
-    for (path, contract) in sites {
-        if !contract.padding.is_empty() {
-            return Some(format!("declares padding on {path}"));
-        }
-        if !contract.batch_layout.levels().is_empty() {
-            return Some(format!("declares a token_packed ownership chain on {path}"));
-        }
-    }
-    None
 }
 
 /// Generation overrides must be structural: every overridable field binds a

@@ -63,28 +63,6 @@
       ],
       "type": "object"
     },
-    "AdapterCacheContract": {
-      "additionalProperties": false,
-      "properties": {
-        "eviction": {
-          "$ref": "#/$defs/AdapterEvictionPolicy",
-          "default": "lru"
-        },
-        "max_entries": {
-          "default": 16,
-          "format": "uint",
-          "minimum": 0,
-          "type": "integer"
-        }
-      },
-      "type": "object"
-    },
-    "AdapterEvictionPolicy": {
-      "enum": [
-        "lru"
-      ],
-      "type": "string"
-    },
     "AdapterFactorStorage": {
       "description": "Exact saved A/B factor encodings. Quantization is a wire layout, not a model dtype guess.",
       "enum": [
@@ -119,24 +97,6 @@
         "a",
         "b"
       ],
-      "type": "object"
-    },
-    "AdapterPlanningContract": {
-      "additionalProperties": false,
-      "properties": {
-        "bucket_by_adapter_set": {
-          "default": true,
-          "type": "boolean"
-        },
-        "invalidate_capture_on_eviction": {
-          "default": true,
-          "type": "boolean"
-        },
-        "stable_buffers": {
-          "default": true,
-          "type": "boolean"
-        }
-      },
       "type": "object"
     },
     "AdapterProvenance": {
@@ -259,21 +219,6 @@
           },
           "default": {},
           "type": "object"
-        },
-        "cache": {
-          "$ref": "#/$defs/AdapterCacheContract",
-          "default": {
-            "eviction": "lru",
-            "max_entries": 16
-          }
-        },
-        "planning": {
-          "$ref": "#/$defs/AdapterPlanningContract",
-          "default": {
-            "bucket_by_adapter_set": true,
-            "invalidate_capture_on_eviction": true,
-            "stable_buffers": true
-          }
         },
         "portable_fallback": {
           "default": false,
@@ -551,6 +496,7 @@
       ]
     },
     "AttentionConfig": {
+      "additionalProperties": false,
       "description": "Build-time attention architecture and dimensions.",
       "properties": {
         "fallback_behavior": {
@@ -668,6 +614,7 @@
       "type": "string"
     },
     "AudioOutputBinding": {
+      "additionalProperties": false,
       "description": "One named tensor output produced by an audio preprocessing program.\n\nThe output binds a processor-local value to a typed workflow SSA name.\nNeither the name nor the content role is inferred from a model identity.",
       "properties": {
         "content": {
@@ -768,6 +715,7 @@
       "type": "string"
     },
     "AudioPreprocessingProgram": {
+      "additionalProperties": false,
       "description": "Generic audio preprocessing program: an ordered transform pipeline plus the\nnamed workflow SSA tensor outputs it emits.\n\nThe program is expressed entirely as parameterized, architecture-neutral\ndata, mirroring `VisionPreprocessingProgram`. Transform operations are\ngeneric (decode, resample, downmix, rescale, normalize, pad, frame,\nspectrogram, log_mel). In workflow metadata, outputs are materialized by a\nmanifest-pinned preprocessing adapter invocation and bind processor-local\nvalues to typed SSA names. A package may name an output `input_values`,\n`input_features`, `attention_mask`, or anything else without introducing\nruntime model-family dispatch.\n\nOne program type covers every audio family. A CTC acoustic model declares\nresample/downmix/zero_mean_unit_variance over raw samples; an\nencoder-decoder speech model declares resample/pad/log_mel over a fixed\nwindow. The runtime reads the same fields either way.",
       "properties": {
         "outputs": {
@@ -792,6 +740,7 @@
       "type": "object"
     },
     "AudioTransform": {
+      "additionalProperties": false,
       "description": "One generic audio transform operation.\n\n`op` selects the operation from a generic vocabulary; the remaining fields\nare the parameters that operation reads (only the relevant ones are set).\nEvery parameter is model DATA — concrete sample rates, channel counts, mel\nbin counts, and so on live in a model's fixture, never as constants baked\ninto this schema.",
       "properties": {
         "center_padding": {
@@ -1243,21 +1192,6 @@
       ],
       "type": "object"
     },
-    "ChunkedPrefillConfig": {
-      "description": "Runtime chunked-prefill preference.",
-      "properties": {
-        "chunk_size": {
-          "description": "Preferred number of prompt tokens processed in each prefill chunk.",
-          "format": "uint",
-          "minimum": 1,
-          "type": [
-            "integer",
-            "null"
-          ]
-        }
-      },
-      "type": "object"
-    },
     "ComponentBatchCapacity": {
       "additionalProperties": false,
       "description": "Batching capacity of one invocation of a component.\n\nThis describes the shape of an invocation, never a scheduling policy: which\ndimensions must already agree before two contributions can share a call, and\nhow much the assembled call may materialize. A runtime decides whether to\ngroup at all, and may always group fewer; the package only says what its\nartifact tolerates.\n\nEverything here is keyed by shape symbol rather than by axis index. Ports of\none component routinely differ in rank — a rank-3 payload, a rank-1\ncompanion, a rank-2 pooled output — so an axis index is only meaningful\nrelative to one port, while a symbol names the same quantity on every port\nthat mentions it.",
@@ -1459,12 +1393,10 @@
       ]
     },
     "CompressionRatio": {
-      "description": "Supported token-to-record cadences for compressed attention.",
-      "enum": [
-        "ratio4",
-        "ratio128"
-      ],
-      "type": "string"
+      "description": "Positive token-to-record cadence for block-compressed attention.",
+      "format": "uint",
+      "minimum": 1,
+      "type": "integer"
     },
     "CompressionRecurrence": {
       "description": "Recurrence discipline of a compressed-attention state group.",
@@ -1851,23 +1783,15 @@
       ]
     },
     "DType": {
-      "description": "Scalar dtype vocabulary with common ONNX and runtime aliases.",
+      "description": "Canonical ONNX scalar dtype vocabulary.",
       "oneOf": [
         {
           "enum": [
             "float32",
-            "fp32",
             "float16",
-            "fp16",
-            "half",
             "bfloat16",
-            "bf16",
             "float8_e4m3fn",
-            "fp8_e4m3fn",
-            "float8_e4m3",
-            "fp8_e4m3",
             "float8_e5m2",
-            "fp8_e5m2",
             "int8",
             "uint8",
             "int4",
@@ -1879,18 +1803,10 @@
           "not": {
             "enum": [
               "float32",
-              "fp32",
               "float16",
-              "fp16",
-              "half",
               "bfloat16",
-              "bf16",
               "float8_e4m3fn",
-              "fp8_e4m3fn",
-              "float8_e4m3",
-              "fp8_e4m3",
               "float8_e5m2",
-              "fp8_e5m2",
               "int8",
               "uint8",
               "int4",
@@ -2787,6 +2703,7 @@
       "type": "object"
     },
     "GenerationDefaults": {
+      "additionalProperties": false,
       "description": "Author-declared text-generation defaults (sampling and beam search).\n\nEvery field is optional so only values the author declared are carried over.",
       "properties": {
         "diversity_penalty": {
@@ -2948,6 +2865,7 @@
       "type": "object"
     },
     "HardwareRequirements": {
+      "additionalProperties": false,
       "description": "Model-side hardware requirements and distribution-matching hints.",
       "properties": {
         "beneficial_dtypes": {
@@ -3058,6 +2976,7 @@
       "type": "object"
     },
     "KeySequenceLengthsSpec": {
+      "additionalProperties": false,
       "description": "Explicit compatibility rules for attention key-sequence-length metadata.",
       "properties": {
         "scalar_broadcast": {
@@ -3105,6 +3024,61 @@
         "safetensors"
       ],
       "type": "string"
+    },
+    "LayerIndices": {
+      "description": "Layer index selector for a compact [`StatePortTemplate`].",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Contiguous range `[start, start + count)`.",
+          "properties": {
+            "count": {
+              "format": "uint",
+              "minimum": 1,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "range",
+              "type": "string"
+            },
+            "start": {
+              "default": 0,
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "count"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Explicit ordered list of physical owner layer indices (e.g. `[4, 9, 14]`).",
+          "properties": {
+            "indices": {
+              "items": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            "kind": {
+              "const": "explicit",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "indices"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "LiteralValue": {
       "anyOf": [
@@ -3367,6 +3341,7 @@
       "type": "object"
     },
     "MixtureOfExpertsSpec": {
+      "additionalProperties": false,
       "description": "Explicit sparse mixture-of-experts structure and graph representation.",
       "properties": {
         "activation": {
@@ -3522,6 +3497,7 @@
       "type": "string"
     },
     "MoERouterSpec": {
+      "additionalProperties": false,
       "allOf": [
         {
           "if": {
@@ -3602,6 +3578,7 @@
       "type": "object"
     },
     "ModelCapabilities": {
+      "additionalProperties": false,
       "description": "Model properties that are baked into the graph or advertised as configurable.",
       "properties": {
         "attention": {
@@ -3634,17 +3611,6 @@
             }
           ],
           "description": "Explicit sparse mixture-of-experts graph and routing contract.\n\nThis describes graph structure, never a model family. Runtimes use the\ndeclared representation and dimensions instead of inferring them from\nnode names, initializer shapes, or architecture strings."
-        },
-        "runtime_configurable": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/RuntimeConfigurable"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Features that a serving runtime may configure at load time."
         },
         "sharding": {
           "anyOf": [
@@ -4090,16 +4056,13 @@
       ]
     },
     "Precision": {
-      "description": "Weight precision and quantization-recipe vocabulary.",
+      "description": "Canonical ONNX weight precision and quantization-recipe vocabulary.",
       "oneOf": [
         {
           "enum": [
             "float32",
-            "fp32",
             "float16",
-            "fp16",
             "bfloat16",
-            "bf16",
             "float8_e4m3fn",
             "float8_e5m2",
             "int8",
@@ -4112,11 +4075,8 @@
           "not": {
             "enum": [
               "float32",
-              "fp32",
               "float16",
-              "fp16",
               "bfloat16",
-              "bf16",
               "float8_e4m3fn",
               "float8_e5m2",
               "int8",
@@ -4131,6 +4091,7 @@
       "type": "string"
     },
     "PreprocessingSpec": {
+      "additionalProperties": false,
       "description": "Declared, architecture-neutral input preprocessing programs.",
       "properties": {
         "audio": {
@@ -4185,6 +4146,7 @@
       ]
     },
     "QuantizationIntent": {
+      "additionalProperties": false,
       "description": "Runtime-independent model-weight quantization intent.",
       "properties": {
         "default": {
@@ -4212,6 +4174,7 @@
       "type": "object"
     },
     "QuantizationOverride": {
+      "additionalProperties": false,
       "description": "Precision override for selected layers or a named graph component.",
       "properties": {
         "component": {
@@ -4437,31 +4400,6 @@
             "type": "string"
           },
           "type": "array"
-        }
-      },
-      "type": "object"
-    },
-    "RuntimeConfigurable": {
-      "additionalProperties": false,
-      "description": "Features whose concrete settings may be selected by the runtime.",
-      "properties": {
-        "chunked_prefill": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ChunkedPrefillConfig"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Chunked-prefill support and preferred chunk size."
-        },
-        "prefix_cache": {
-          "description": "Whether prefix caching may be enabled.",
-          "type": [
-            "boolean",
-            "null"
-          ]
         }
       },
       "type": "object"
@@ -4771,21 +4709,9 @@
           ],
           "description": "How this cell continues one invocation's work into the next.\n\nAbsent means the lease is opaque: the runtime keeps the cell's value for\nthe session and hands it back as the cell's value, which is all a cell\nconsumed by the workflow's own steps needs. A cell the workflow never\nreads — a conversation the *request binding* has to carry — has no such\nreader, so it states which binding continues it here rather than leaving\na runtime to guess."
         },
-        "optimistic_metadata_version": {
-          "default": false,
-          "type": "boolean"
-        },
         "policy": {
           "$ref": "#/$defs/SessionMutationPolicy",
           "default": "exclusive"
-        },
-        "ttl_seconds": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
         }
       },
       "type": "object"
@@ -5639,6 +5565,16 @@
             "null"
           ]
         },
+        "port_templates": {
+          "additionalProperties": {
+            "items": {
+              "$ref": "#/$defs/StatePortTemplate"
+            },
+            "type": "array"
+          },
+          "description": "Compact layer-indexed port templates keyed by component name.\n\nExpanded once at load time into canonical `workflow.state` cells,\n`ports`, and component port contracts (unless the component uses\ngraph-inferred ONNX ports).",
+          "type": "object"
+        },
         "ports": {
           "additionalProperties": {
             "additionalProperties": {
@@ -5709,13 +5645,17 @@
           "additionalProperties": false,
           "description": "Properties shared by the record and carry groups of one compressed-\nattention layer.",
           "properties": {
+            "indexed": {
+              "description": "Whether this compressed layer also carries learned index state\n(`index_key` records and `index_carry` state).",
+              "type": "boolean"
+            },
             "kind": {
               "const": "compressed_attention",
               "type": "string"
             },
             "ratio": {
               "$ref": "#/$defs/CompressionRatio",
-              "description": "Number of source tokens accumulated per emitted record."
+              "description": "Positive number of source tokens accumulated per emitted record."
             },
             "record_format": {
               "$ref": "#/$defs/CompressedRecordFormat",
@@ -5893,6 +5833,74 @@
           "type": "string"
         }
       ]
+    },
+    "StatePortTemplate": {
+      "additionalProperties": false,
+      "description": "Compact layer-indexed state-port template that expands into canonical SSA\nstate cells and `state_service` aliases at load time.",
+      "properties": {
+        "access": {
+          "$ref": "#/$defs/StatePortAccess",
+          "description": "Read-write vs. read-only access for this component's binding."
+        },
+        "contract": {
+          "$ref": "#/$defs/TensorContract",
+          "description": "Shared tensor contract for the expanded cells and ports."
+        },
+        "initializer": {
+          "description": "Workflow value seeding each expanded state cell.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "input": {
+          "description": "Input port template (substitutes `{layer}` with each selected layer index).",
+          "minLength": 1,
+          "type": "string"
+        },
+        "layers": {
+          "$ref": "#/$defs/LayerIndices",
+          "description": "Selected physical layer indices expanded in order."
+        },
+        "output": {
+          "description": "Output port template (substitutes `{layer}` with each selected layer index).\nRequired for `read_write` access; optional for `read_only` access.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "recurrence": {
+          "$ref": "#/$defs/ShapeRecurrence",
+          "description": "Recurrence discipline for each expanded state cell."
+        },
+        "release_boundary": {
+          "$ref": "#/$defs/StateReleaseBoundary",
+          "default": "invocation",
+          "description": "Runtime release boundary (defaults to `invocation`)."
+        },
+        "role": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StatePortRole"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional semantic role (`key`, `value`, `combined`, etc.)."
+        },
+        "scope": {
+          "$ref": "#/$defs/WorkflowStateScope",
+          "default": "invocation",
+          "description": "State lifetime scope (defaults to `invocation`)."
+        }
+      },
+      "required": [
+        "input",
+        "contract",
+        "initializer",
+        "recurrence",
+        "layers"
+      ],
+      "type": "object"
     },
     "StateReleaseBoundary": {
       "description": "Logical boundary after which a managed or external state cell is releasable.",
@@ -6164,22 +6172,25 @@
       "type": "object"
     },
     "TensorDType": {
-      "description": "Tensor-boundary dtype vocabulary, including non-numeric pipeline values.",
+      "description": "Canonical ONNX tensor-boundary dtype vocabulary, including non-numeric pipeline values.",
       "oneOf": [
         {
           "enum": [
             "float32",
-            "fp32",
             "float16",
-            "fp16",
             "bfloat16",
-            "bf16",
             "float8_e4m3fn",
             "float8_e5m2",
             "int64",
             "int32",
+            "int16",
             "int8",
             "uint8",
+            "uint16",
+            "uint32",
+            "uint64",
+            "int4",
+            "uint4",
             "bool",
             "string"
           ],
@@ -6189,17 +6200,20 @@
           "not": {
             "enum": [
               "float32",
-              "fp32",
               "float16",
-              "fp16",
               "bfloat16",
-              "bf16",
               "float8_e4m3fn",
               "float8_e5m2",
               "int64",
               "int32",
+              "int16",
               "int8",
               "uint8",
+              "uint16",
+              "uint32",
+              "uint64",
+              "int4",
+              "uint4",
               "bool",
               "string"
             ]
@@ -6517,6 +6531,7 @@
       "type": "object"
     },
     "VisionOutputBinding": {
+      "additionalProperties": false,
       "description": "One named tensor output produced by a pixel preprocessing program.\n\nThe output binds a processor-local value to a typed workflow SSA name.\nNeither the name nor the content role is inferred from a model identity.",
       "properties": {
         "content": {
@@ -6613,6 +6628,7 @@
       "type": "string"
     },
     "VisionPreprocessingProgram": {
+      "additionalProperties": false,
       "description": "Generic pixel preprocessing program: an ordered transform pipeline plus the\nnamed workflow SSA tensor outputs it emits.\n\nThe program is expressed entirely as parameterized, architecture-neutral\ndata. Transform operations are generic (decode, resize, rescale, normalize,\ntile, patchify, pad, and for clips sample_frames and pad_frames). In workflow\nmetadata, outputs are materialized by a manifest-pinned preprocessing adapter\ninvocation and bind processor-local values to typed SSA names. A package may\nname an output `pixel_position_ids`, `image_grid_thw`, `video_grid_thw`, or\nanything else without introducing runtime model-family dispatch.\n\nOne program type covers stills and clips, the way one audio program covers\nevery audio family: a frame is an image, so a video program declares the\nsame spatial work plus the temporal operations that select and pad frames.",
       "properties": {
         "outputs": {
@@ -6671,6 +6687,7 @@
       "description": "A square size or an explicit width/height for a pixel transform."
     },
     "VisionTransform": {
+      "additionalProperties": false,
       "description": "One generic pixel transform operation.\n\n`op` selects the operation from a generic vocabulary; the remaining fields\nare the parameters that operation reads (only the relevant ones are set).\nEvery parameter is model DATA — concrete sizes, patch sizes, means, and so on\nlive in a model's fixture, never as constants baked into this schema.",
       "properties": {
         "canvas_pad_value": {
@@ -7326,10 +7343,7 @@
         },
         "family": {
           "$ref": "#/$defs/WorkflowOutputFamily",
-          "default": {
-            "kind": "materialized"
-          },
-          "description": "The sole publication family for this output boundary.\n\nThe default preserves documents authored before output protocols were\nintroduced. New schema-versioned documents must state this field; see\nthe parser's version gate."
+          "description": "The sole publication family for this output boundary.\nDefaults to `materialized` when omitted."
         },
         "media": {
           "anyOf": [
@@ -7467,6 +7481,7 @@
           "additionalProperties": {
             "$ref": "#/$defs/WorkflowComponent"
           },
+          "default": {},
           "type": "object"
         },
         "effects": {
@@ -7523,13 +7538,11 @@
         },
         "storage_policy": {
           "$ref": "#/$defs/WorkflowStoragePolicy",
-          "default": "reusable",
           "description": "Explicit storage lifetime required by private tensor-only invocations."
         }
       },
       "required": [
         "manifest",
-        "components",
         "steps"
       ],
       "type": "object"
@@ -7653,6 +7666,14 @@
               },
               "default": {},
               "type": "object"
+            },
+            "state_groups": {
+              "description": "State service groups automatically wired to this component's matching\nports (binding each cell `<c>` on input and `<c>.next` on output for\nread-write aliases). Expanded once at load time into canonical SSA.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
             }
           },
           "required": [
@@ -7668,6 +7689,13 @@
               "default": [],
               "items": {
                 "$ref": "#/$defs/WorkflowCarry"
+              },
+              "type": "array"
+            },
+            "carried_groups": {
+              "description": "State service groups whose cells are automatically carried across\niterations (`cell: <c>, next: <c>.next`). Expanded once at load time.",
+              "items": {
+                "type": "string"
               },
               "type": "array"
             },
@@ -7834,22 +7862,6 @@
   "$id": "https://github.com/onnx/onnx/issues/8184",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "allOf": [
-    {
-      "not": {
-        "properties": {
-          "model": {
-            "required": [
-              "io"
-            ]
-          }
-        },
-        "required": [
-          "model"
-        ]
-      }
-    }
-  ],
   "description": "Portable, runtime-agnostic inference metadata for ONNX generative models. The v1 top-level surface is closed; executable composite packages use pipeline.workflow.",
   "properties": {
     "adapters": {

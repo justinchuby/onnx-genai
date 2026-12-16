@@ -6,11 +6,7 @@ use onnx_genai_metadata::{
         admit_exact, extension_registry_markdown_bytes, find,
     },
     inference_metadata_schema_json, parse_metadata,
-    version::{
-        CANONICAL_SPECULATION_SCHEMA_VERSION, DFLASH_SCHEMA_VERSION, INITIAL_SCHEMA_VERSION,
-        PUBLICATION_MODE_SCHEMA_VERSION, SUPPORTED_SCHEMA_VERSION, SchemaVersion,
-        TOKEN_CONTEXT_SCHEMA_VERSION, TOOL_PROTOCOL_SCHEMA_VERSION,
-    },
+    version::SUPPORTED_SCHEMA_VERSION,
 };
 
 #[test]
@@ -85,77 +81,30 @@ fn registry_lists_exact_current_optional_semantic_extensions() {
         descriptor.id.identity == "onnx-genai.dflash-flat-block"
             && descriptor.status == SupportStatus::KnownButUnavailable
     }));
-    assert_eq!(
-        find(TAGGED_JSON_V1.identity, TAGGED_JSON_V1.version)
-            .expect("registered tool protocol")
-            .schema_floor,
-        TOOL_PROTOCOL_SCHEMA_VERSION
-    );
-    assert_eq!(
-        find(TOKEN_CONTEXT_V1.identity, TOKEN_CONTEXT_V1.version)
-            .expect("registered token context")
-            .schema_floor,
-        TOKEN_CONTEXT_SCHEMA_VERSION
-    );
-    assert_eq!(
-        find(SPECULATIVE_V1.identity, SPECULATIVE_V1.version)
-            .expect("registered speculation")
-            .schema_floor,
-        CANONICAL_SPECULATION_SCHEMA_VERSION
-    );
-    assert_eq!(
-        find(DFLASH_FLAT_BLOCK_V1.identity, DFLASH_FLAT_BLOCK_V1.version)
-            .expect("registered DFlash")
-            .schema_floor,
-        DFLASH_SCHEMA_VERSION
-    );
-}
-
-#[test]
-fn core_conformance_covers_every_supported_schema_floor() {
-    assert_eq!(
-        INITIAL_SCHEMA_VERSION.major, SUPPORTED_SCHEMA_VERSION.major,
-        "the current minor-version catalogue assumes one supported major"
-    );
-    let expected = (INITIAL_SCHEMA_VERSION.minor..=SUPPORTED_SCHEMA_VERSION.minor)
-        .map(|minor| SchemaVersion::new(SUPPORTED_SCHEMA_VERSION.major, minor))
-        .collect::<Vec<_>>();
-    let catalogued = CORE_CONFORMANCE
-        .iter()
-        .map(|(version, obligations)| {
-            assert!(
-                !obligations.trim().is_empty(),
-                "{version} must name its mandatory reader obligations"
-            );
-            *version
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        catalogued, expected,
-        "every schema floor accepted by this reader must have exactly one ordered core-conformance row"
-    );
-}
-
-#[test]
-fn explicit_infill_is_mandatory_core_conformance_with_a_valid_fixture() {
-    let obligations = CORE_CONFORMANCE
-        .iter()
-        .find_map(|(version, obligations)| {
-            (*version == onnx_genai_metadata::INFILL_CONTEXT_SCHEMA_VERSION).then_some(*obligations)
-        })
-        .expect("infill schema floor has a core-conformance row");
-    for required in [
-        "control roles",
-        "additional terminators",
-        "empty list",
-        "no filesystem lookup",
-        "guessed separators",
+    for id in [
+        TAGGED_JSON_V1,
+        TOKEN_CONTEXT_V1,
+        SPECULATIVE_V1,
+        DFLASH_FLAT_BLOCK_V1,
     ] {
-        assert!(
-            obligations.contains(required),
-            "missing {required}: {obligations}"
+        assert_eq!(
+            find(id.identity, id.version)
+                .expect("registered extension")
+                .schema_floor,
+            SUPPORTED_SCHEMA_VERSION
         );
     }
+}
+
+#[test]
+fn core_conformance_covers_unified_v1_schema() {
+    assert_eq!(CORE_CONFORMANCE.len(), 1);
+    assert_eq!(CORE_CONFORMANCE[0].0, SUPPORTED_SCHEMA_VERSION);
+    assert!(!CORE_CONFORMANCE[0].1.trim().is_empty());
+}
+
+#[test]
+fn explicit_infill_fixture_validates() {
     let metadata = parse_metadata(
         include_str!("fixtures/infill_context_v1_18.json"),
         Some("json"),
@@ -168,25 +117,7 @@ fn explicit_infill_is_mandatory_core_conformance_with_a_valid_fixture() {
 }
 
 #[test]
-fn publication_mode_is_mandatory_core_conformance() {
-    let obligation = CORE_CONFORMANCE
-        .iter()
-        .find_map(|(version, obligations)| {
-            (*version == PUBLICATION_MODE_SCHEMA_VERSION).then_some(*obligations)
-        })
-        .expect("publication-mode floor has a core-conformance row");
-    for required in [
-        "`commit_only`",
-        "`provisional_revisions`",
-        "reconciles revisions transactionally",
-        "`commit`",
-        "`abort_to_baseline`",
-    ] {
-        assert!(
-            obligation.contains(required),
-            "publication-mode obligation must contain {required}: {obligation}"
-        );
-    }
+fn publication_mode_is_not_an_optional_extension() {
     assert!(
         BUILTIN_EXTENSIONS
             .iter()
@@ -339,149 +270,19 @@ fn retired_capability_lists_have_actionable_typed_extension_migration() {
 }
 
 #[test]
-fn gguf_adapter_bindings_have_mandatory_core_obligations_and_a_valid_fixture() {
-    let floor = onnx_genai_metadata::GGUF_ADAPTER_SCHEMA_VERSION;
-    let row = CORE_CONFORMANCE
-        .iter()
-        .find_map(|(version, row)| (*version == floor).then_some(*row))
-        .expect("GGUF adapter schema floor has a core row");
-    for required in [
-        "GGUF LoRA",
-        "exact source/target bindings",
-        "factor storage",
-        "alpha/rank",
-        "unsupported adapter variants fail closed",
-    ] {
-        assert!(row.contains(required), "missing {required}: {row}");
-    }
+fn adapter_fixtures_validate_against_unified_v1_core() {
     assert_eq!(
         find("onnx-genai.adapters.gguf", "1").unwrap().schema_floor,
-        floor
-    );
-    let metadata = parse_metadata(
-        include_str!("fixtures/gguf_adapter_v1_19.json"),
-        Some("json"),
-    )
-    .unwrap();
-    onnx_genai_metadata::validate_metadata(&metadata).unwrap();
-    let adapter = &metadata.adapters.as_ref().unwrap().artifacts["mapped"];
-    assert_eq!(adapter.bindings[0].weight_key, "explicit.saved.projection");
-    assert_eq!(
-        adapter.weights[0].format,
-        onnx_genai_metadata::AdapterWeightFormat::Gguf
-    );
-}
-
-#[test]
-fn gguf_factor_storage_has_core_obligations_and_one_canonical_loader() {
-    let floor = onnx_genai_metadata::GGUF_FACTOR_STORAGE_SCHEMA_VERSION;
-    let row = CORE_CONFORMANCE
-        .iter()
-        .find_map(|(version, row)| (*version == floor).then_some(*row))
-        .unwrap();
-    for required in [
-        "A/B storage",
-        "Q4_0/Q4_1/Q5_0/Q5_1/Q8_0",
-        "Q2_K/Q3_K/Q4_K/Q5_K/Q6_K",
-        "decoded geometry",
-        "source integrity",
-    ] {
-        assert!(row.contains(required), "missing {required}: {row}");
-    }
-    assert_eq!(
-        find("onnx-genai.adapters.gguf", "1").unwrap().schema_floor,
-        onnx_genai_metadata::GGUF_ADAPTER_SCHEMA_VERSION
+        SUPPORTED_SCHEMA_VERSION
     );
     assert!(find("onnx-genai.adapters.gguf", "2").is_none());
-    let metadata = parse_metadata(
+    for raw in [
+        include_str!("fixtures/gguf_adapter_v1_19.json"),
         include_str!("fixtures/gguf_factor_storage_v1_20.json"),
-        Some("json"),
-    )
-    .unwrap();
-    onnx_genai_metadata::validate_metadata(&metadata).unwrap();
-}
-
-#[test]
-fn signed_alpha_core_floor_has_valid_fixture_and_explicit_semantic_obligations() {
-    let floor = onnx_genai_metadata::SIGNED_ADAPTER_ALPHA_SCHEMA_VERSION;
-    let row = CORE_CONFORMANCE
-        .iter()
-        .find_map(|(version, row)| (*version == floor).then_some(*row))
-        .unwrap();
-    for obligation in [
-        "source signs",
-        "artifact, binding, target and slice",
-        "v1.21",
-        "Baked unity",
-        "nonfinite",
-    ] {
-        assert!(row.contains(obligation), "{obligation}: {row}");
-    }
-    let metadata = parse_metadata(
         include_str!("fixtures/signed_adapter_alpha_v1_21.json"),
-        Some("json"),
-    )
-    .unwrap();
-    onnx_genai_metadata::validate_metadata(&metadata).unwrap();
-}
-
-#[test]
-fn automatic_target_intent_has_explicit_identity_axes_and_resolved_execution_obligations() {
-    let floor = onnx_genai_metadata::AUTOMATIC_ADAPTER_TARGETS_SCHEMA_VERSION;
-    let row = CORE_CONFORMANCE
-        .iter()
-        .find_map(|(version, row)| (*version == floor).then_some(*row))
-        .unwrap();
-    for obligation in [
-        "unresolved",
-        "Source identity",
-        "stored factor axes",
-        "no workflow SSA",
-        "separately resolved execution catalogue",
-        "ambiguity",
-        "composites fail closed",
-    ] {
-        assert!(row.contains(obligation), "{obligation}: {row}");
-    }
-    let metadata = parse_metadata(
         include_str!("fixtures/automatic_adapter_targets_v1_22.json"),
-        Some("json"),
-    )
-    .unwrap();
-    onnx_genai_metadata::validate_metadata(&metadata).unwrap();
-}
-
-#[test]
-fn shared_v1_22_floor_preserves_both_image_and_adapter_core_obligations() {
-    use onnx_genai_metadata::version::SchemaFeature;
-    let floor = SchemaVersion::new(1, 22);
-    for feature in [
-        SchemaFeature::AutomaticAdapterTargets,
-        SchemaFeature::ImageFeaturePorts,
     ] {
-        assert_eq!(feature.minimum_version(), floor);
-    }
-    let rows = CORE_CONFORMANCE
-        .iter()
-        .filter(|(version, _)| *version == floor)
-        .collect::<Vec<_>>();
-    assert_eq!(
-        rows.len(),
-        1,
-        "a shared schema floor has one complete core row"
-    );
-    for obligation in [
-        "image_features",
-        "opaque carried state",
-        "unresolved ordinary-linear discovery",
-        "Source identity",
-        "stored factor axes",
-        "separately resolved execution catalogue",
-    ] {
-        assert!(
-            rows[0].1.contains(obligation),
-            "{obligation}: {}",
-            rows[0].1
-        );
+        let metadata = parse_metadata(raw, Some("json")).unwrap();
+        onnx_genai_metadata::validate_metadata(&metadata).unwrap();
     }
 }

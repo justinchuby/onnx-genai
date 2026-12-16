@@ -989,7 +989,7 @@ fn stateful_mutated_buffer_overridable_initializer_and_metadata() {
         assert_close(&outs2[1].to_vec_f32(), &[10.5, 20.5, 30.5], 1e-4);
     }
 
-    // 4. Verify ImportOptions::state_hints override (Bounded recurrence -> schema v1.26).
+    // 4. Verify ImportOptions::state_hints override (Bounded recurrence -> unified schema v1).
     let mut hints = BTreeMap::new();
     hints.insert(
         "acc".to_string(),
@@ -1014,7 +1014,7 @@ fn stateful_mutated_buffer_overridable_initializer_and_metadata() {
     )
     .unwrap();
     let h_meta = hinted.inference_metadata.unwrap();
-    assert_eq!(h_meta.schema_version.as_deref(), Some("v1.26"));
+    assert_eq!(h_meta.schema_version.as_deref(), Some("v1"));
     let h_group = &h_meta
         .pipeline
         .unwrap()

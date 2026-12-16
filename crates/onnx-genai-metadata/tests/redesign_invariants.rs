@@ -85,7 +85,7 @@ fn workflow_manifest_rejects_facts_owned_by_schema_and_onnx_artifacts() {
 /// result, a native grammar component, and a generation-affecting profile.
 /// Every one of those is a cache correctness dependency.
 const MULTIMODAL_ADAPTER_WORKFLOW: &str = r#"
-schema_version: v1.1
+schema_version: v1
 adapters:
   targets:
     kind: explicit
@@ -332,7 +332,7 @@ fn serving_workflow(
 ) -> String {
     format!(
         r#"
-schema_version: v1.6
+schema_version: v1
 pipeline:
   workflow:
     manifest: {{}}
@@ -777,7 +777,7 @@ pipeline:
 #[test]
 fn constraint_dialect_and_tokenizer_artifact_are_representable() {
     let document = r#"
-schema_version: v1.2
+schema_version: v1
 package:
   tokenizer:
     algorithm: bpe
@@ -957,8 +957,8 @@ fn eos_authority_rejects_duplicates_and_workflow_literals() {
 #[test]
 fn numeric_token_facts_reject_non_numeric_or_negative_ids() {
     for document in [
-        "schema_version: v1.2\ntokens:\n  eos_token_id: [-1]\n",
-        "schema_version: v1.2\ntokens:\n  eos_token_id: [eos]\n",
+        "schema_version: v1\ntokens:\n  eos_token_id: [-1]\n",
+        "schema_version: v1\ntokens:\n  eos_token_id: [eos]\n",
     ] {
         parse_metadata(document, Some("yaml"))
             .expect_err("token ids must be non-negative integers");
@@ -1722,7 +1722,7 @@ fn preferred_end_of_turn_token_must_belong_to_the_generation_stop_set() {
         "../../../tests/fixtures/onnx_genai_workflows/decoder/inference_metadata.yaml"
     ))
     .unwrap();
-    document["schema_version"] = serde_yaml::Value::String("v1.9".into());
+    document["schema_version"] = serde_yaml::Value::String("v1".into());
     document["pipeline"]["workflow"]["publication_mode"] =
         serde_yaml::Value::String("commit_only".into());
     for output in document["pipeline"]["workflow"]["outputs"]
@@ -1760,27 +1760,6 @@ fn preferred_end_of_turn_token_must_belong_to_the_generation_stop_set() {
     )
     .unwrap();
     assert!(encoded["eot_token_id"].is_u64());
-    document["package"]["tokenizer"]["special_tokens"]["eot_token_id"] =
-        serde_yaml::to_value(encoded["eot_token_id"].clone()).unwrap();
-    document["schema_version"] = serde_yaml::Value::String("v1.8".into());
-    let error = onnx_genai_metadata::parse_metadata(
-        &serde_yaml::to_string(&document).unwrap(),
-        Some("yaml"),
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(
-        error.contains("eot_token_id") && error.contains("minimum schema version v1.9"),
-        "{error}"
-    );
-    let mut old = metadata.clone();
-    old.schema_version = Some("v1.8".into());
-    assert!(
-        validate_metadata(&old)
-            .unwrap_err()
-            .iter()
-            .any(|e| e.contains("eot_token_id") && e.contains("minimum schema version v1.9"))
-    );
     metadata
         .package
         .as_mut()

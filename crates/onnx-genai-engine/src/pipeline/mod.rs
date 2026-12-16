@@ -1586,6 +1586,7 @@ impl WorkflowRuntime {
             workflow::compile_movable_emit_values(compiled_workflow.graph(), &workflow);
         let device_bridge_components =
             workflow::compile_device_bridge_components(compiled_workflow.graph(), &HashSet::new());
+        let fast_index = workflow::WorkflowFastIndex::build(&workflow, &compiled_workflow);
         Ok(Self {
             plan: Arc::new(runtime_state::WorkflowPlan {
                 package_root,
@@ -1593,6 +1594,7 @@ impl WorkflowRuntime {
                 provider_test_observer: None,
                 workflow,
                 compiled_workflow,
+                fast_index,
                 row_wise_outputs,
                 movable_emit_values,
                 device_bridge_components,
@@ -2139,6 +2141,7 @@ impl WorkflowRuntime {
             *worker.adapter_cache.borrow_mut() =
                 adapters::AdapterCache::new(std::rc::Rc::new(resource_governor.memory().clone()));
         }
+        let fast_index = workflow::WorkflowFastIndex::build(&workflow, &compiled_workflow);
         let runtime = Self {
             plan: Arc::new(runtime_state::WorkflowPlan {
                 package_root: directory.root.clone(),
@@ -2146,6 +2149,7 @@ impl WorkflowRuntime {
                 provider_test_observer: config.__test_hooks.workflow_provider_test_observer.clone(),
                 workflow,
                 compiled_workflow,
+                fast_index,
                 row_wise_outputs,
                 movable_emit_values,
                 device_bridge_components,
@@ -4483,6 +4487,7 @@ impl WorkflowRuntime {
                 .clone()
                 .map(adapters::WorkflowAdapterService::admit)
                 .transpose()?;
+            let fast_index = workflow::WorkflowFastIndex::build(&workflow, &compiled_workflow);
             Ok(Self {
                 plan: Arc::new(runtime_state::WorkflowPlan {
                     #[cfg(feature = "workflow-test-support")]
@@ -4490,6 +4495,7 @@ impl WorkflowRuntime {
                     package_root: self.plan.package_root.clone(),
                     workflow,
                     compiled_workflow,
+                    fast_index,
                     row_wise_outputs,
                     movable_emit_values,
                     device_bridge_components,

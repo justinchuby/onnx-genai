@@ -519,16 +519,6 @@ impl RevisionEnvelopeValidator {
     }
 }
 
-/// Pass-local journal that produces all three output families in authored
-/// execution order. It is intentionally not a network stream.
-#[derive(Debug, Clone)]
-enum OutputProtocolFamily {
-    /// Pre-v1.5 per-site semantics: replace, append, and event were selected by
-    /// the emit itself because no output-level family existed yet.
-    Legacy,
-    Declared(WorkflowOutputFamily),
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputPublicationJournalResolution {
     Committed,
@@ -665,7 +655,7 @@ impl OutputSelection<'_> {
 pub(crate) struct OutputPublicationJournal {
     transaction: TurnTransactionId,
     publication_mode: TurnPublicationMode,
-    outputs: BTreeMap<String, OutputProtocolFamily>,
+    outputs: BTreeMap<String, WorkflowOutputFamily>,
     revisions: RevisionEnvelopeValidator,
     revision_payloads: BTreeMap<(String, OutputStreamId), Option<super::WorkflowStateValue>>,
     event_sequences: BTreeMap<(String, OutputStreamId), u64>,
@@ -744,9 +734,7 @@ impl OutputPublicationJournal {
             .iter()
             .filter(|(name, _)| selection.contains(name))
         {
-            if declaration.family_authored
-                && let WorkflowOutputFamily::Revisions { version } = &declaration.family
-            {
+            if let WorkflowOutputFamily::Revisions { version } = &declaration.family {
                 ensure!(
                     version == TYPED_REVISION_PROTOCOL_VERSION,
                     "output '{output}' declares typed revision protocol version '{version}', but \
@@ -758,26 +746,13 @@ impl OutputPublicationJournal {
             .outputs
             .iter()
             .filter(|(name, _)| selection.contains(name))
-            .map(|(name, declaration)| {
-                (
-                    name.clone(),
-                    if declaration.family_authored {
-                        OutputProtocolFamily::Declared(declaration.family.clone())
-                    } else {
-                        OutputProtocolFamily::Legacy
-                    },
-                )
-            })
+            .map(|(name, declaration)| (name.clone(), declaration.family.clone()))
             .collect::<BTreeMap<_, _>>();
-        let mut revisions = RevisionEnvelopeValidator::new(outputs.iter().map(|(name, family)| {
-            (
-                name.clone(),
-                match family {
-                    OutputProtocolFamily::Declared(family) => family.clone(),
-                    OutputProtocolFamily::Legacy => WorkflowOutputFamily::Materialized,
-                },
-            )
-        }));
+        let mut revisions = RevisionEnvelopeValidator::new(
+            outputs
+                .iter()
+                .map(|(name, family)| (name.clone(), family.clone())),
+        );
         let mut revision_payloads = BTreeMap::new();
         let mut event_sequences = BTreeMap::new();
         let mut materialized = BTreeMap::new();
@@ -794,20 +769,9 @@ impl OutputPublicationJournal {
                 payload_present: baseline.payload.is_some(),
                 legacy_event_sequence: baseline.legacy_event_sequence,
             }
-            .validate(
-                &output,
-                match family {
-                    OutputProtocolFamily::Declared(family) => Some(family),
-                    OutputProtocolFamily::Legacy => None,
-                },
-            )?;
-            if matches!(family, OutputProtocolFamily::Legacy)
-                && let Some(sequence) = baseline.legacy_event_sequence
-            {
-                event_sequences.insert((output.clone(), stream.clone()), sequence.0);
-            }
+            .validate(&output, Some(family))?;
             match family {
-                OutputProtocolFamily::Declared(WorkflowOutputFamily::Revisions { .. })
+                WorkflowOutputFamily::Revisions { .. }
                     if baseline.head != 0
                         || baseline.cursor != 0
                         || baseline.lineage != 0
@@ -825,10 +789,10 @@ impl OutputPublicationJournal {
                     );
                     revision_payloads.insert((output, stream), baseline.payload);
                 }
-                OutputProtocolFamily::Declared(WorkflowOutputFamily::Events) => {
+                WorkflowOutputFamily::Events => {
                     event_sequences.insert((output, stream), baseline.cursor);
                 }
-                OutputProtocolFamily::Declared(WorkflowOutputFamily::Materialized) => {
+                WorkflowOutputFamily::Materialized => {
                     materialized.insert(
                         (output, stream),
                         CommittedOutputState {
@@ -841,24 +805,7 @@ impl OutputPublicationJournal {
                         },
                     );
                 }
-                OutputProtocolFamily::Legacy if baseline.payload.is_some() => {
-                    materialized.insert(
-                        (output, stream),
-                        CommittedOutputState {
-                            head: baseline.head,
-                            cursor: baseline.cursor,
-                            lineage: baseline.lineage,
-                            closed: baseline.closed,
-                            legacy_event_sequence: None,
-                            payload: baseline.payload,
-                        },
-                    );
-                }
-                // An empty implicit baseline has no event history. Its event
-                // allocator is independent of any materialized head and is
-                // reconstructed only from the typed field above.
-                OutputProtocolFamily::Legacy => {}
-                OutputProtocolFamily::Declared(WorkflowOutputFamily::Revisions { .. }) => {}
+                WorkflowOutputFamily::Revisions { .. } => {}
             }
         }
         Ok(Self {
@@ -952,21 +899,16 @@ impl OutputPublicationJournal {
         );
         match (family, mode) {
             (
-                OutputProtocolFamily::Legacy
-                | OutputProtocolFamily::Declared(WorkflowOutputFamily::Materialized),
+                WorkflowOutputFamily::Materialized,
                 WorkflowEmitMode::Replace | WorkflowEmitMode::Append,
             ) => ensure!(
                 stream.0 == output,
                 "materialized output '{output}' cannot publish a named stream '{}'",
                 stream.0
             ),
+            (WorkflowOutputFamily::Events, WorkflowEmitMode::Event) => {}
             (
-                OutputProtocolFamily::Legacy
-                | OutputProtocolFamily::Declared(WorkflowOutputFamily::Events),
-                WorkflowEmitMode::Event,
-            ) => {}
-            (
-                OutputProtocolFamily::Declared(WorkflowOutputFamily::Revisions { .. }),
+                WorkflowOutputFamily::Revisions { .. },
                 WorkflowEmitMode::Append
                 | WorkflowEmitMode::Replace
                 | WorkflowEmitMode::Retract
@@ -1015,8 +957,7 @@ impl OutputPublicationJournal {
         let stream = OutputStreamId(stream.unwrap_or(output).to_string());
         match (family, mode) {
             (
-                OutputProtocolFamily::Legacy
-                | OutputProtocolFamily::Declared(WorkflowOutputFamily::Materialized),
+                WorkflowOutputFamily::Materialized,
                 WorkflowEmitMode::Replace | WorkflowEmitMode::Append,
             ) => {
                 ensure!(
@@ -1056,11 +997,7 @@ impl OutputPublicationJournal {
                         finality: OutputFinality::Provisional,
                     });
             }
-            (
-                OutputProtocolFamily::Legacy
-                | OutputProtocolFamily::Declared(WorkflowOutputFamily::Events),
-                WorkflowEmitMode::Event,
-            ) => {
+            (WorkflowOutputFamily::Events, WorkflowEmitMode::Event) => {
                 let sequence = match self
                     .event_sequences
                     .get(&(output.to_string(), stream.clone()))
@@ -1088,7 +1025,7 @@ impl OutputPublicationJournal {
                 });
             }
             (
-                OutputProtocolFamily::Declared(WorkflowOutputFamily::Revisions { .. }),
+                WorkflowOutputFamily::Revisions { .. },
                 WorkflowEmitMode::Append
                 | WorkflowEmitMode::Replace
                 | WorkflowEmitMode::Retract
@@ -1355,16 +1292,6 @@ impl OutputPublicationJournal {
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
         for (identity, sequence) in &self.event_sequences {
-            if matches!(
-                self.outputs.get(&identity.0),
-                Some(OutputProtocolFamily::Legacy)
-            ) {
-                states
-                    .entry(identity.clone())
-                    .or_default()
-                    .legacy_event_sequence = Some(OutputSequence(*sequence));
-                continue;
-            }
             states.insert(
                 identity.clone(),
                 CommittedOutputState {
@@ -1538,7 +1465,6 @@ mod tests {
                 adapter_abis: Default::default(),
             },
             publication_mode,
-            publication_mode_authored: true,
             storage_policy: Default::default(),
             inputs: Default::default(),
             outputs: ["answer", "tool"]
@@ -1553,7 +1479,6 @@ mod tests {
                             family: WorkflowOutputFamily::Revisions {
                                 version: TYPED_REVISION_PROTOCOL_VERSION.to_string(),
                             },
-                            family_authored: true,
                             value_range: None,
                             stage: onnx_genai_metadata::OutputStage::PreAdapter,
                             media: None,
@@ -1576,8 +1501,6 @@ mod tests {
                     service_group: None,
                     session: Some(onnx_genai_metadata::SessionLeaseContract {
                         policy: onnx_genai_metadata::SessionMutationPolicy::Exclusive,
-                        ttl_seconds: None,
-                        optimistic_metadata_version: false,
                         continuation: Some(
                             onnx_genai_metadata::SessionContinuation::PromptPrefix {
                                 prompt_input: "prompt".to_string(),
@@ -2805,7 +2728,6 @@ mod tests {
                 adapter_abis: Default::default(),
             },
             publication_mode: Default::default(),
-            publication_mode_authored: false,
             storage_policy: Default::default(),
             inputs: Default::default(),
             outputs: BTreeMap::from([(
@@ -2816,7 +2738,6 @@ mod tests {
                     family: WorkflowOutputFamily::Revisions {
                         version: TYPED_REVISION_PROTOCOL_VERSION.to_string(),
                     },
-                    family_authored: true,
                     value_range: None,
                     stage: onnx_genai_metadata::OutputStage::PreAdapter,
                     media: None,
@@ -2857,7 +2778,6 @@ mod tests {
                 adapter_abis: Default::default(),
             },
             publication_mode: Default::default(),
-            publication_mode_authored: false,
             storage_policy: Default::default(),
             inputs: Default::default(),
             outputs: BTreeMap::from([(
@@ -2868,7 +2788,6 @@ mod tests {
                     family: WorkflowOutputFamily::Revisions {
                         version: TYPED_REVISION_PROTOCOL_VERSION.to_string(),
                     },
-                    family_authored: true,
                     value_range: None,
                     stage: onnx_genai_metadata::OutputStage::PreAdapter,
                     media: None,
@@ -2937,7 +2856,6 @@ mod tests {
                 adapter_abis: Default::default(),
             },
             publication_mode: Default::default(),
-            publication_mode_authored: false,
             storage_policy: Default::default(),
             inputs: Default::default(),
             outputs: BTreeMap::from([(
@@ -2948,7 +2866,6 @@ mod tests {
                     family: WorkflowOutputFamily::Revisions {
                         version: TYPED_REVISION_PROTOCOL_VERSION.to_string(),
                     },
-                    family_authored: true,
                     value_range: None,
                     stage: onnx_genai_metadata::OutputStage::PreAdapter,
                     media: None,
@@ -3123,7 +3040,6 @@ mod tests {
                 .expect("output contract"),
             role: onnx_genai_metadata::WorkflowOutputRole::Tensor,
             family,
-            family_authored: true,
             value_range: None,
             stage: onnx_genai_metadata::OutputStage::PreAdapter,
             media: None,
@@ -3133,7 +3049,6 @@ mod tests {
                 adapter_abis: Default::default(),
             },
             publication_mode: Default::default(),
-            publication_mode_authored: false,
             storage_policy: Default::default(),
             inputs: Default::default(),
             // Deliberately insert in a different order from publication. The
@@ -3219,13 +3134,12 @@ mod tests {
     }
 
     #[test]
-    fn legacy_implicit_outputs_preserve_per_site_event_and_materialized_execution() -> Result<()> {
-        let output = || onnx_genai_metadata::WorkflowOutput {
+    fn explicit_output_families_enforce_per_site_event_and_materialized_execution() -> Result<()> {
+        let output = |family| onnx_genai_metadata::WorkflowOutput {
             contract: serde_yaml::from_str("{ dtype: int64, shape: [sequence] }")
                 .expect("output contract"),
             role: onnx_genai_metadata::WorkflowOutputRole::Tensor,
-            family: WorkflowOutputFamily::Materialized,
-            family_authored: false,
+            family,
             value_range: None,
             stage: onnx_genai_metadata::OutputStage::PreAdapter,
             media: None,
@@ -3235,12 +3149,17 @@ mod tests {
                 adapter_abis: Default::default(),
             },
             publication_mode: Default::default(),
-            publication_mode_authored: false,
             storage_policy: Default::default(),
             inputs: Default::default(),
             outputs: BTreeMap::from([
-                ("legacy_event".to_string(), output()),
-                ("legacy_value".to_string(), output()),
+                (
+                    "event_out".to_string(),
+                    output(WorkflowOutputFamily::Events),
+                ),
+                (
+                    "materialized_out".to_string(),
+                    output(WorkflowOutputFamily::Materialized),
+                ),
             ]),
             components: Default::default(),
             state: Default::default(),
@@ -3254,14 +3173,20 @@ mod tests {
             BTreeMap::new(),
             &super::super::session_tables::fixture_scope(),
         )?;
+        assert!(
+            journal
+                .publish(
+                    "materialized_out",
+                    None,
+                    &WorkflowEmitMode::Event,
+                    Some(value(1)),
+                )
+                .is_err(),
+            "event emit must be rejected for materialized output family"
+        );
+        journal.publish("event_out", None, &WorkflowEmitMode::Event, Some(value(3)))?;
         journal.publish(
-            "legacy_event",
-            None,
-            &WorkflowEmitMode::Event,
-            Some(value(3)),
-        )?;
-        journal.publish(
-            "legacy_value",
+            "materialized_out",
             None,
             &WorkflowEmitMode::Replace,
             Some(value(7)),
@@ -3275,7 +3200,7 @@ mod tests {
                 output,
                 finality: OutputFinality::Final,
                 ..
-            } if output == "legacy_event"
+            } if output == "event_out"
         ));
         assert!(matches!(
             &publications[1],
@@ -3283,7 +3208,7 @@ mod tests {
                 output,
                 finality: OutputFinality::Final,
                 ..
-            } if output == "legacy_value"
+            } if output == "materialized_out"
         ));
         Ok(())
     }
@@ -3591,7 +3516,6 @@ mod tests {
             revision_workflow(onnx_genai_metadata::WorkflowPublicationMode::CommitOnly);
         let output = workflow.outputs.get_mut("answer").unwrap();
         output.family = WorkflowOutputFamily::Materialized;
-        output.family_authored = false;
         let key = ("answer".to_string(), OutputStreamId("answer".to_string()));
         let mut journal = OutputPublicationJournal::new(
             TurnTransactionId(71),

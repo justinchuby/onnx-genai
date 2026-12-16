@@ -42,7 +42,7 @@ fn fixture(good: &str, bad: &str) -> (tempfile::TempDir, axum::Router) {
     let path = root.path().join("inference_metadata.yaml");
     let mut metadata: serde_yaml::Value =
         serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    metadata["schema_version"] = serde_yaml::Value::String("v1.3".into());
+    metadata["schema_version"] = serde_yaml::Value::String("v1".into());
     metadata["package"]["tokenizer"]["special_tokens"]["eos_token_id"] =
         serde_yaml::to_value(vec![3_u32]).unwrap();
     metadata["package"]["tool_protocol"] =

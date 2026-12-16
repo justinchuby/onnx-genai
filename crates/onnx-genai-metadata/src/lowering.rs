@@ -114,6 +114,7 @@ impl Compiler<'_> {
                 component,
                 inputs,
                 outputs,
+                ..
             } => {
                 let declaration = self.workflow.components.get(component).ok_or_else(|| {
                     format!("workflow invoke references unknown component '{component}'")
@@ -137,6 +138,7 @@ impl Compiler<'_> {
                 termination,
                 iteration,
                 carried,
+                ..
             } => {
                 let setup = self.lower_sequence(setup, effects)?;
                 let incoming_effects = effects.clone();

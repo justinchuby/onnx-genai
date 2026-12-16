@@ -259,7 +259,7 @@ graph { name: "sequence_features"
         ("last_token", 4.0),
     ] {
         let doc = serde_json::json!({
-            "schema_version":"v1.2",
+            "schema_version": "v1",
             "profiles":{"vectors":{"kind":"embedding","version":"1","outputs":{"embedding":"vector"},"pooling":{"kind":kind,"axis":1}}},
             "pipeline":{"workflow":{
                 "manifest":{},

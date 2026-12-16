@@ -22,7 +22,7 @@ pub fn package(source: &Path, embedded: bool) -> anyhow::Result<tempfile::TempDi
     copy(source, root.path())?;
     let path = root.path().join("inference_metadata.yaml");
     let mut metadata: serde_json::Value = serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;
-    metadata["schema_version"] = serde_json::json!("v1.23");
+    metadata["schema_version"] = serde_json::json!("v1");
     metadata["pipeline"]["workflow"]["publication_mode"] = serde_json::json!("commit_only");
     for output in metadata["pipeline"]["workflow"]["outputs"]
         .as_object_mut()

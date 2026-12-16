@@ -129,17 +129,9 @@ mod tests {
         .unwrap()
     }
     #[test]
-    fn explicit_policy_has_a_bidirectional_core_version_gate() {
+    fn explicit_policy_is_accepted_and_validated() {
         let mut doc = document();
         assert!(crate::decision::decision_contract(&doc).unwrap().is_some());
-        doc.schema_version = Some("v1.11".into());
-        let error = crate::decision::decision_contract(&doc)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("input_policy") && error.contains("required"),
-            "{error}"
-        );
         doc.profiles
             .get_mut("decision_head")
             .unwrap()
@@ -148,27 +140,6 @@ mod tests {
             .unwrap()
             .input_policy = Some(DecisionInputPolicy::schema_v1_10());
         assert!(crate::decision::decision_contract(&doc).unwrap().is_some());
-        doc.schema_version = Some("v1.10".into());
-        assert!(
-            crate::decision::decision_contract(&doc)
-                .unwrap_err()
-                .to_string()
-                .contains("minimum schema version v1.11")
-        );
-        let mut raw: serde_yaml::Value = serde_yaml::from_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../tests/fixtures/onnx_genai_workflows/decision/inference_metadata.yaml"
-        )))
-        .unwrap();
-        raw["profiles"]["decision_head"]["decision"]["input_policy"] =
-            serde_yaml::to_value(DecisionInputPolicy::schema_v1_10()).unwrap();
-        let yaml = serde_yaml::to_string(&raw).unwrap();
-        assert!(
-            crate::parser::parse_metadata(&yaml, Some("yaml"))
-                .unwrap_err()
-                .to_string()
-                .contains("minimum schema version v1.11")
-        );
     }
     #[test]
     fn impossible_or_ambiguous_model_policies_fail_definition_admission() {

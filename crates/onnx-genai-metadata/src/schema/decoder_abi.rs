@@ -18,6 +18,7 @@ pub enum TargetVerification {
 
 /// Model properties that are baked into the graph or advertised as configurable.
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ModelCapabilities {
     /// Complete target prefix-equivalence, never inferred from an absent RNG
     /// payload or model identity. Absence chooses actual sequential verification.
@@ -38,9 +39,6 @@ pub struct ModelCapabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
     pub vocab_size: Option<usize>,
-
-    /// Features that a serving runtime may configure at load time.
-    pub runtime_configurable: Option<RuntimeConfigurable>,
 
     /// Explicit sparse mixture-of-experts graph and routing contract.
     ///
@@ -305,6 +303,7 @@ pub struct DecoderStatePort {
 /// lists pair positionally per layer and must all have the same length: index
 /// `i` in each list is layer `i`'s key/value input and updated key/value output.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct StaticCacheIoSpec {
     /// Input port carrying the per-token scatter write positions
     /// (`int` vector). Shape-indistinguishable from other integer control
@@ -342,6 +341,7 @@ pub struct StaticCacheIoSpec {
 
 /// Presence and absent-value contract for one optional graph input.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct OptionalInputSpec {
     /// Opaque, non-empty request presence key; not a port or model name.
     #[serde(deserialize_with = "deserialize_non_empty_string")]
@@ -354,6 +354,7 @@ pub struct OptionalInputSpec {
 
 /// Explicit tensor fallback for an absent optional graph input.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AbsentInputSpec {
     /// Fallback materialization kind.
     pub kind: AbsentInputKind,
@@ -489,6 +490,7 @@ pub enum KvStrideDim {
 /// | seq      | `head_dim`             | `kv_heads·head_dim`   |
 /// | head_dim | `1`                    | `1`                   |
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct KvAxisStrides {
     /// Factors of the batch-axis stride.
     #[serde(default)]
@@ -521,6 +523,7 @@ fn u64_is_zero(value: &u64) -> bool {
 /// Both historical layouts are whole-buffer bindings: `offset == 0` and no
 /// reservation override.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct KvStrideDescriptor {
     /// Symbolic stride of each logical axis.
     pub strides: KvAxisStrides,
@@ -690,6 +693,7 @@ impl KvCacheLayout {
 /// referencing a model family. It is intentionally distinct from growing KV
 /// state, whose logical cells and storage service are declared by a workflow.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 #[schemars(transform = schema_helpers::loop_state_pair)]
 pub struct LoopStatePair {
     /// Graph input port that receives the carried state for this step.
@@ -703,6 +707,7 @@ pub struct LoopStatePair {
 
 /// Build-time attention architecture and dimensions.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AttentionConfig {
     /// Attention architecture.
     ///
@@ -750,6 +755,7 @@ pub struct AttentionConfig {
 
 /// Explicit compatibility rules for attention key-sequence-length metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct KeySequenceLengthsSpec {
     /// Optional scalar compatibility. `unit_batch` authorizes a contiguous
     /// rank-0 one-element `int32` tensor only when the attention batch is one.
@@ -766,27 +772,9 @@ pub enum SequenceLengthScalarBroadcast {
     UnitBatch,
 }
 
-/// Features whose concrete settings may be selected by the runtime.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RuntimeConfigurable {
-    /// Whether prefix caching may be enabled.
-    pub prefix_cache: Option<bool>,
-
-    /// Chunked-prefill support and preferred chunk size.
-    pub chunked_prefill: Option<ChunkedPrefillConfig>,
-}
-
-/// Runtime chunked-prefill preference.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
-pub struct ChunkedPrefillConfig {
-    /// Preferred number of prompt tokens processed in each prefill chunk.
-    #[schemars(range(min = 1))]
-    pub chunk_size: Option<usize>,
-}
-
 /// Runtime-independent model-weight quantization intent.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct QuantizationIntent {
     /// Default precision or quantization recipe for model weights.
     #[schemars(with = "Option<schema_vocabulary::Precision>")]
@@ -798,6 +786,7 @@ pub struct QuantizationIntent {
 
 /// Precision override for selected layers or a named graph component.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct QuantizationOverride {
     /// Layer indices to which the override applies; negative indices count from the end.
     pub layers: Option<Vec<i32>>,

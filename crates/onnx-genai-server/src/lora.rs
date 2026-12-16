@@ -88,10 +88,7 @@ impl LoraState {
         Ok(Arc::new(Self {
             entries,
             capabilities,
-            max_active: contract
-                .selection
-                .max_adapters()
-                .min(contract.cache.max_entries),
+            max_active: contract.selection.max_adapters(),
             defaults: RwLock::new(Vec::new()),
         }))
     }

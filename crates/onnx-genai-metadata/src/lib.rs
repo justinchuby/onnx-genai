@@ -29,6 +29,7 @@ pub mod schema;
 pub mod session_state;
 pub mod state_plan;
 pub mod task_profiles;
+#[cfg(feature = "tool-protocol")]
 pub mod tool_protocol;
 pub mod transcription;
 pub mod validation;
@@ -42,49 +43,46 @@ pub use graph_cardinality::{
 };
 pub use identity::{IDENTITY_SCHEME, semantic_identity, semantic_identity_of_str};
 pub use parser::{
-    METADATA_FILE_NAMES, MtpProposerSpec, SpeculatorConfigSource, SpeculatorDescriptor,
-    SpeculatorProposerKind, SpeculatorProposerStatus, find_metadata_path,
-    inspect_legacy_speculator_for_migration, load_metadata, load_metadata_from_dir,
+    METADATA_FILE_NAMES, find_metadata_path, load_metadata, load_metadata_from_dir,
     load_metadata_package, load_metadata_with_identity, load_pipeline_spec, parse_metadata,
     parse_metadata_json, resolve_package_artifact,
 };
 // Explicit root allowlist of curated schema types (never `pub use schema::*`
 // so newly added internal schema items stay scoped under `schema::*`).
 pub use schema::{
-    AdapterArtifact, AdapterCacheContract, AdapterEvictionPolicy, AdapterFactorStorage,
-    AdapterFactorStoragePair, AdapterPlanningContract, AdapterProvenance, AdapterScaleEncoding,
-    AdapterSelectionContract, AdapterServiceContract, AdapterSourceParameterIdentity,
-    AdapterSourceParameterStorage, AdapterTargetBinding, AdapterTargetRequest,
-    AdapterWeightArtifact, AdapterWeightFormat, AdapterWorkflowSelectionPorts, AttentionConfig,
-    AudioPreprocessingProgram, AudioTransform, BatchLayout, CandidateTreeTopology,
-    ComponentBatchCapacity, ComponentContract, ComponentImplementation, ComponentPorts,
-    CompressedRecordFormat, CompressionRatio, CompressionRecurrence, DFlashBlockLayout,
-    DFlashConditioning, DFlashOutputProjection, DFlashOutputs, DFlashProjectionLayout,
-    DFlashSharedWeights, DFlashStateCommit, DFlashStructure, DecisionAttentionDirection,
-    DecisionBooleanCriteria, DecisionBooleanOrder, DecisionChoices, DecisionConfidence,
-    DecisionInputPolicy, DecisionInstructions, DecisionKind, DecisionLegend, DecisionOption,
-    DecisionOrder, DecisionPieceText, DecisionScore, DecisionSetExecution, DecisionSetMediaOrder,
-    DecisionSetSpec, DecisionSpanCodes, DecisionVariants, DecoderAbi, DecoderStateGroup,
-    DecoderStateInitializer, DecoderStateInitializerOrigin, DecoderStatePort, DeviceKind,
-    EffectContract, EffectRetryClass, EncodedMediaKind, EquivalenceClass, GenerationContract,
-    GenerationDefaults, GenerationOverride, GenerationOverrideConstraint, HardwareRequirements,
-    InferenceMetadata, InfillOrder, KeyedWeightFileSpec, KeyedWeightFormat, KvCacheLayout,
-    KvNamedLayout, KvOwnership, KvStrideDim, LiteralValue, LoopStatePair, LoraTargetDescriptor,
-    LoraTargetManifest, LoraTargetSlice, MediaContainer, MediaDelivery, MediaEncoding,
-    MediaOutputContract, ModelCapabilities, MtpConditioningInitialization, MtpHiddenLayout,
-    MtpHiddenStateLayout, MtpKernelStateLifetime, MtpProposalState, MtpWeightSource, OutputStage,
-    OwnershipLevel, PACK_OFFSETS_CONTENT, PACK_OWNER_CONTENT, PackageFacts, PackedSpokenPolicy,
-    PipelineSpec, PixelValueRange, PoolingKind, PortRole, PositionProgram, PreprocessingSpec,
-    ProfileRequirement, QuantizationIntent, RealtimeInputs, RealtimeMode, RealtimeSelections,
-    RealtimeSpec, RealtimeTextFraming, RuntimeConfigurable, RuntimeInputRole, ScalarValue,
+    AdapterArtifact, AdapterFactorStorage, AdapterFactorStoragePair, AdapterProvenance,
+    AdapterScaleEncoding, AdapterSelectionContract, AdapterServiceContract,
+    AdapterSourceParameterIdentity, AdapterSourceParameterStorage, AdapterTargetBinding,
+    AdapterTargetRequest, AdapterWeightArtifact, AdapterWeightFormat,
+    AdapterWorkflowSelectionPorts, AttentionConfig, AudioPreprocessingProgram, AudioTransform,
+    BatchLayout, CandidateTreeTopology, ComponentBatchCapacity, ComponentContract,
+    ComponentImplementation, ComponentPorts, CompressedRecordFormat, CompressionRatio,
+    CompressionRecurrence, DFlashBlockLayout, DFlashConditioning, DFlashOutputProjection,
+    DFlashOutputs, DFlashProjectionLayout, DFlashSharedWeights, DFlashStateCommit, DFlashStructure,
+    DecisionAttentionDirection, DecisionBooleanCriteria, DecisionBooleanOrder, DecisionChoices,
+    DecisionConfidence, DecisionInputPolicy, DecisionInstructions, DecisionKind, DecisionLegend,
+    DecisionOption, DecisionOrder, DecisionPieceText, DecisionScore, DecisionSetExecution,
+    DecisionSetMediaOrder, DecisionSetSpec, DecisionSpanCodes, DecisionVariants, DecoderAbi,
+    DecoderStateGroup, DecoderStateInitializer, DecoderStateInitializerOrigin, DecoderStatePort,
+    DeviceKind, EffectContract, EffectRetryClass, EncodedMediaKind, EquivalenceClass,
+    GenerationContract, GenerationDefaults, GenerationOverride, GenerationOverrideConstraint,
+    HardwareRequirements, InferenceMetadata, InfillOrder, KeyedWeightFileSpec, KeyedWeightFormat,
+    KvCacheLayout, KvNamedLayout, KvOwnership, KvStrideDim, LayerIndices, LiteralValue,
+    LoopStatePair, LoraTargetDescriptor, LoraTargetManifest, LoraTargetSlice, MediaContainer,
+    MediaDelivery, MediaEncoding, MediaOutputContract, ModelCapabilities,
+    MtpConditioningInitialization, MtpHiddenStateLayout, MtpKernelStateLifetime, MtpProposalState,
+    OutputStage, OwnershipLevel, PACK_OFFSETS_CONTENT, PACK_OWNER_CONTENT, PackageFacts,
+    PackedSpokenPolicy, PipelineSpec, PixelValueRange, PoolingKind, PortRole, PositionProgram,
+    PreprocessingSpec, ProfileRequirement, QuantizationIntent, RealtimeInputs, RealtimeMode,
+    RealtimeSelections, RealtimeSpec, RealtimeTextFraming, RuntimeInputRole, ScalarValue,
     SemanticInputRole, SequenceInputKind, SequenceLengthScalarBroadcast, SessionContinuation,
     SessionLeaseContract, SessionMutationPolicy, ShapeRecurrence, SpeculativeAcceptedPath,
     SpeculativeContract, SpeculativeProposalExecution, SpeculativeRecurrenceBinding,
-    SpeculativeValueRef, SpeculativeVerification, SpeculativeVocabulary, SpeculatorConfig,
-    StateAliasing, StateGroupCapabilities, StateGroupProperties, StateKind, StateManagement,
-    StatePortAccess, StatePortAlias, StatePortRole, StateReleaseBoundary, StateReuse, StateUpdate,
-    StaticCacheIoSpec, TargetVerification, TaskProfile, TensorContract, TensorDimension,
-    TokenEmbeddingSource, TokenFacts, TokenizerArtifactFormat, TokenizerFacts,
+    SpeculativeValueRef, SpeculativeVerification, SpeculativeVocabulary, StateAliasing,
+    StateGroupCapabilities, StateGroupProperties, StateKind, StateManagement, StatePortAccess,
+    StatePortAlias, StatePortRole, StatePortTemplate, StateReleaseBoundary, StateReuse,
+    StateUpdate, StaticCacheIoSpec, TargetVerification, TaskProfile, TensorContract,
+    TensorDimension, TokenEmbeddingSource, TokenFacts, TokenizerArtifactFormat, TokenizerFacts,
     ToolProtocolDeclaration, VisionOutputBinding, VisionPreprocessingProgram, VisionSizeSpec,
     VisionTransform, WorkflowBranchOutput, WorkflowCarry, WorkflowComponent, WorkflowEmitMode,
     WorkflowInput, WorkflowInputSource, WorkflowLoopCarry, WorkflowLoopCarrySource,
@@ -96,6 +94,7 @@ pub use schema::{
 pub use session_state::{
     SessionStateCarrier, SessionStateFacts, classify_session_state, session_group_aliases,
 };
+#[cfg(feature = "tool-protocol")]
 pub use tool_protocol::{
     MAX_TOOL_CALL_ID_BYTES, MAX_TOOL_CALLS, MAX_TOOL_NAME_BYTES, MAX_TOOL_PAYLOAD_BYTES, ToolCall,
     ToolCallFragment, ToolCallStream, ToolContentParts, ToolParseOutcome, ToolProtocol,
@@ -105,17 +104,8 @@ pub use validation::{
     PipelineValidationError, validate, validate_metadata, validate_pipeline_spec,
 };
 pub use version::{
-    AUDIO_FEATURE_INPUT_SCHEMA_VERSION, AUTOMATIC_ADAPTER_TARGETS_SCHEMA_VERSION,
-    BATCHING_SCHEMA_VERSION, CANONICAL_SPECULATION_SCHEMA_VERSION, COMPRESSED_STATE_SCHEMA_VERSION,
-    DECISION_AUDIO_SCHEMA_VERSION, DECISION_INPUT_SCHEMA_VERSION, DECISION_SCHEMA_VERSION,
-    DFLASH_SCHEMA_VERSION, GGUF_ADAPTER_SCHEMA_VERSION, GGUF_FACTOR_STORAGE_SCHEMA_VERSION,
-    GRAPH_WEIGHTS_SCHEMA_VERSION, INFILL_CONTEXT_SCHEMA_VERSION, INITIAL_SCHEMA_VERSION,
-    MULTIMODAL_DECISION_SCHEMA_VERSION, MULTIMODAL_RERANKING_SCHEMA_VERSION,
-    OUTPUT_PROTOCOL_SCHEMA_VERSION, PUBLICATION_MODE_SCHEMA_VERSION,
-    SIGNED_ADAPTER_ALPHA_SCHEMA_VERSION, SUPPORTED_SCHEMA_VERSION, SUPPORTED_SCHEMA_VERSIONS,
-    SchemaDocumentContext, SchemaFamily, SchemaVersion, SchemaVersionError,
-    SupportedSchemaVersions, TOKEN_AUTHORITY_SCHEMA_VERSION, TOOL_PROTOCOL_SCHEMA_VERSION,
-    UnsupportedSchemaVersion, WORLD_MODEL_WORKFLOW_SCHEMA_VERSION,
+    SUPPORTED_SCHEMA_VERSION, SUPPORTED_SCHEMA_VERSIONS, SchemaDocumentContext, SchemaFamily,
+    SchemaVersion, SchemaVersionError, SupportedSchemaVersions, UnsupportedSchemaVersion,
 };
 
 /// Generates the inference-metadata JSON Schema with deterministic object-key ordering.

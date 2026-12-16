@@ -3044,7 +3044,7 @@ onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),component_name
             let file = format!("weights.{format}");
             std::fs::write(root.path().join(&file), bytes)?;
             let metadata = onnx_genai_metadata::parse_metadata_json(&serde_json::json!({
-                "schema_version":"v1.17", "graph_weights":{"head.onnx":[{
+                "schema_version": "v1", "graph_weights":{"head.onnx":[{
                     "path":file,"format":format,"renames":{"container.parameter":name}
                 }]}
             }))?;

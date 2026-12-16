@@ -913,7 +913,7 @@ graph {
     let metadata_path = root.path().join("inference_metadata.yaml");
     let mut metadata: serde_yaml::Value =
         serde_yaml::from_str(&std::fs::read_to_string(&metadata_path).unwrap()).unwrap();
-    metadata["schema_version"] = serde_yaml::to_value("v1.7").unwrap();
+    metadata["schema_version"] = serde_yaml::to_value("v1").unwrap();
     metadata["pipeline"]["workflow"]["publication_mode"] =
         serde_yaml::to_value("commit_only").unwrap();
     metadata["pipeline"]["workflow"]["inputs"]["request.prompt_tokens"]["contract"]["batch_layout"] =

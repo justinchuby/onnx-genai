@@ -76,6 +76,7 @@ pipeline:
             kind: request_aligned
             axis: 0
         role: video
+        value_range: negative_one_to_one
         stage: pre_adapter
     components:
       denoiser:

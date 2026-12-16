@@ -32,6 +32,7 @@ pub struct PipelineSpec {
 
 /// Declared, architecture-neutral input preprocessing programs.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct PreprocessingSpec {
     /// Typed still-image preprocessing program and its named tensor outputs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -68,6 +69,7 @@ pub struct PreprocessingSpec {
 /// every audio family: a frame is an image, so a video program declares the
 /// same spatial work plus the temporal operations that select and pad frames.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct VisionPreprocessingProgram {
     /// Ordered list of generic transform operations applied to decoded pixels.
     #[serde(default)]
@@ -85,6 +87,7 @@ pub struct VisionPreprocessingProgram {
 /// Every parameter is model DATA — concrete sizes, patch sizes, means, and so on
 /// live in a model's fixture, never as constants baked into this schema.
 #[derive(Debug, Default, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct VisionTransform {
     /// Generic operation selector (e.g. `resize`, `normalize`, `patchify`).
     #[schemars(with = "schema_vocabulary::VisionTransformOp")]
@@ -296,6 +299,7 @@ pub enum VisionSizeSpec {
 /// The output binds a processor-local value to a typed workflow SSA name.
 /// Neither the name nor the content role is inferred from a model identity.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct VisionOutputBinding {
     /// Named processor-local value produced by a transform.
     #[schemars(length(min = 1))]
@@ -347,6 +351,7 @@ pub struct VisionOutputBinding {
 /// encoder-decoder speech model declares resample/pad/log_mel over a fixed
 /// window. The runtime reads the same fields either way.
 #[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AudioPreprocessingProgram {
     /// Ordered list of generic transform operations applied to decoded audio.
     #[serde(default)]
@@ -365,6 +370,7 @@ pub struct AudioPreprocessingProgram {
 /// bin counts, and so on live in a model's fixture, never as constants baked
 /// into this schema.
 #[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AudioTransform {
     /// Generic operation selector (e.g. `resample`, `zero_mean_unit_variance`,
     /// `log_mel`).
@@ -500,6 +506,7 @@ pub struct AudioTransform {
 /// The output binds a processor-local value to a typed workflow SSA name.
 /// Neither the name nor the content role is inferred from a model identity.
 #[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AudioOutputBinding {
     /// Workflow SSA value (audio-preprocess@1) or component output port (@2).
     #[schemars(length(min = 1), example = &"audio.input_features")]

@@ -51,7 +51,7 @@ fn package_declaring_eos_from(source: &Path, ids: &[i64]) -> anyhow::Result<temp
 
     let path = staged.path().join("inference_metadata.yaml");
     let mut document: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;
-    document["schema_version"] = serde_yaml::Value::String("v1.2".to_string());
+    document["schema_version"] = serde_yaml::Value::String("v1".to_string());
     document["package"]["tokenizer"]["special_tokens"] =
         serde_yaml::to_value(serde_yaml::Mapping::from_iter([(
             serde_yaml::Value::String("eos_token_id".to_string()),

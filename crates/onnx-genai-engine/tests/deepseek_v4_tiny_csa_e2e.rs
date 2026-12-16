@@ -323,19 +323,19 @@ fn cpu_prefill_and_16_decode_steps_advance_real_record_state() {
     assert_eq!(state.len(), 3);
     assert!(state.iter().any(|entry| {
         entry.input == "past_compressed_kv.0"
-            && entry.ratio == CompressionRatio::Ratio4
+            && entry.ratio == CompressionRatio::new(4).unwrap()
             && entry.dtype == DataType::Uint8
             && entry.records == 6
     }));
     assert!(state.iter().any(|entry| {
         entry.input == "past_index_key.0"
-            && entry.ratio == CompressionRatio::Ratio4
+            && entry.ratio == CompressionRatio::new(4).unwrap()
             && entry.dtype == DataType::Uint8
             && entry.records == 6
     }));
     assert!(state.iter().any(|entry| {
         entry.input == "past_compressed_kv.1"
-            && entry.ratio == CompressionRatio::Ratio128
+            && entry.ratio == CompressionRatio::new(128).unwrap()
             && entry.dtype == DataType::Float32
             && entry.records == 0
     }));
@@ -388,9 +388,9 @@ fn exact_21_ratio4_20_ratio128_schedule_advances_through_session() {
     assert!(schedule.iter().enumerate().all(|(index, (_, ratio))| {
         *ratio
             == if index % 2 == 0 {
-                CompressionRatio::Ratio4
+                CompressionRatio::new(4).unwrap()
             } else {
-                CompressionRatio::Ratio128
+                CompressionRatio::new(128).unwrap()
             }
     }));
 
@@ -410,7 +410,7 @@ fn exact_21_ratio4_20_ratio128_schedule_advances_through_session() {
         .iter()
         .filter(|entry| {
             entry.input.starts_with("past_compressed_kv.")
-                && entry.ratio == CompressionRatio::Ratio4
+                && entry.ratio == CompressionRatio::new(4).unwrap()
                 && entry.dtype == DataType::Uint8
                 && entry.records == 5
         })
@@ -419,7 +419,7 @@ fn exact_21_ratio4_20_ratio128_schedule_advances_through_session() {
         .iter()
         .filter(|entry| {
             entry.input.starts_with("past_index_key.")
-                && entry.ratio == CompressionRatio::Ratio4
+                && entry.ratio == CompressionRatio::new(4).unwrap()
                 && entry.dtype == DataType::Uint8
                 && entry.records == 5
         })
@@ -428,7 +428,7 @@ fn exact_21_ratio4_20_ratio128_schedule_advances_through_session() {
         .iter()
         .filter(|entry| {
             entry.input.starts_with("past_compressed_kv.")
-                && entry.ratio == CompressionRatio::Ratio128
+                && entry.ratio == CompressionRatio::new(128).unwrap()
                 && entry.dtype == DataType::Float32
                 && entry.records == 0
         })
@@ -469,7 +469,7 @@ fn ratio128_record_cursor_is_exact_around_128_256_and_257() {
         .into_iter()
         .find(|entry| entry.input == "past_compressed_kv.1")
         .unwrap();
-    assert_eq!(hca.ratio, CompressionRatio::Ratio128);
+    assert_eq!(hca.ratio, CompressionRatio::new(128).unwrap());
     assert_eq!(hca.dtype, DataType::Float32);
     assert_eq!(hca.batch, 1);
     assert_eq!(hca.layer, 1);
@@ -753,13 +753,8 @@ fn malformed_state_metadata_refuses_before_cuda_provider_and_vmm_construction() 
         ),
         (
             "unsupported-version",
-            document.replacen("schema_version: v1.8", "schema_version: v1.9", 1),
+            document.replacen("schema_version: v1", "schema_version: v2", 1),
             ExpectedRefusal::Unsupported,
-        ),
-        (
-            "under-versioned",
-            document.replacen("schema_version: v1.8", "schema_version: v1.7", 1),
-            ExpectedRefusal::InvalidDocument,
         ),
     ];
 

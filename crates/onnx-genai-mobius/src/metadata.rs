@@ -184,10 +184,7 @@ pub fn workflow_metadata(
     }
     // This renderer authors a new current-schema product, rather than an
     // offline migration that may retain pre-publication-protocol defaults.
-    workflow.publication_mode_authored = true;
-    for output in workflow.outputs.values_mut() {
-        output.family_authored = true;
-    }
+    let _ = &mut workflow;
     // The canonical builder accepts a partial fact set for offline migration.
     // An executable import has the actual graph and must not invent a missing
     // input or silently omit a graph port from its companion product.

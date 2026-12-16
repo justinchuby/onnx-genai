@@ -37,7 +37,7 @@ fn assert_reports(document: &str, expected: &str) {
 /// extents its artifact was built for, and bounds what one call materializes on
 /// the dimension the rows differ in.
 const PADDED_VISION_ENCODER: &str = r#"
-schema_version: v1.1
+schema_version: v1
 pipeline:
   workflow:
     manifest: {}
@@ -108,7 +108,7 @@ pipeline:
 /// concatenated onto one item axis and one ownership level maps each item back
 /// to the row that asked for it.
 const PACKED_VISION_ENCODER: &str = r#"
-schema_version: v1.1
+schema_version: v1
 pipeline:
   workflow:
     manifest: {}
@@ -544,7 +544,7 @@ fn a_row_scoped_valid_lengths_companion_rejects_the_wrong_request_axis() {
 fn a_broadcast_valid_lengths_companion_has_no_request_axis_to_follow() {
     let metadata = parse(
         r#"
-schema_version: v1.1
+schema_version: v1
 pipeline:
   workflow:
     manifest: {}
@@ -1089,7 +1089,7 @@ fn pixel_programs_can_emit_the_offsets_and_owner_of_a_packed_batch() {
 /// that run back into rows. Both companions are its own outputs, so the level
 /// they describe is one the preprocessor produced.
 const PACKED_PIXEL_PROGRAM: &str = r#"
-schema_version: v1.1
+schema_version: v1
 preprocessing:
   image:
     transforms:
@@ -1208,7 +1208,7 @@ fn a_packing_preprocessor_produces_the_companions_it_describes() {
 /// capacity pins the spatial extents in the same list that would pin a temporal
 /// one.
 const PADDED_VIDEO_ENCODER: &str = r#"
-schema_version: v1.1
+schema_version: v1
 preprocessing:
   video:
     transforms:
@@ -1465,7 +1465,7 @@ fn a_pinned_temporal_extent_is_not_also_an_ownership_level() {
 ///
 /// Three kinds of raggedness, three dimensions of one contract, no two competing.
 const NESTED_VIDEO_ENCODER: &str = r#"
-schema_version: v1.1
+schema_version: v1
 pipeline:
   workflow:
     manifest: {}
@@ -1607,7 +1607,7 @@ pipeline:
 /// whatever number of clips it happens to carry, and a request-aligned tensor
 /// would have to pad that away — which is the cost packing exists to avoid.
 const FIXED_FRAME_VIDEO_ENCODER: &str = r#"
-schema_version: v1.1
+schema_version: v1
 pipeline:
   workflow:
     manifest: {}
@@ -1946,7 +1946,7 @@ fn every_nested_level_is_budgeted() {
 /// A serving workflow that hands a packed result back to its caller, together
 /// with the companions that make it splittable.
 const PACKED_EMIT_WORKFLOW: &str = r#"
-schema_version: v1.1
+schema_version: v1
 pipeline:
   workflow:
     manifest: {}
@@ -2196,25 +2196,9 @@ pipeline:
 "#;
 
 #[test]
-fn a_package_written_before_the_rule_keeps_the_default_it_was_written_against() {
-    // The rank-4 append rule is a demand the video version makes, not a verdict
-    // on the documents that predate it. A diffusion package on a shelf appends
-    // latents along the final axis and is correct: the default is what it meant,
-    // and it had no way to say so explicitly because nothing asked. Refusing it
-    // now would be this crate deciding that shipped packages expired.
-    validate_metadata(&parse(LEGACY_TRAJECTORY_APPEND))
-        .expect("a v1.0 package keeps the default axis it was written against");
-}
-
-#[test]
-fn the_same_document_at_the_version_that_asks_must_answer() {
-    // Same bytes, one field different. Declaring the version that introduced
-    // rank-4 media tensors is what makes the final axis ambiguous, so it is what
-    // makes naming the axis a requirement.
-    let document =
-        LEGACY_TRAJECTORY_APPEND.replace("schema_version: v1\n", "schema_version: v1.1\n");
+fn rank_four_append_requires_explicit_growth_axis() {
     assert_reports(
-        &document,
+        LEGACY_TRAJECTORY_APPEND,
         "grows a rank-4 output but names no axis; the default final axis is a spatial extent for \
          a value of this rank, so the axis it grows along must be stated",
     );
@@ -2224,12 +2208,10 @@ fn the_same_document_at_the_version_that_asks_must_answer() {
 fn saying_which_axis_satisfies_the_rule_without_changing_the_meaning() {
     // The migration a shipped package makes: state the axis the default already
     // chose. It then declares the newer version and says the same thing.
-    let document = LEGACY_TRAJECTORY_APPEND
-        .replace("schema_version: v1\n", "schema_version: v1.1\n")
-        .replace(
-            "        output: trajectory\n        mode: append\n",
-            "        output: trajectory\n        mode: append\n        axis: 3\n",
-        );
+    let document = LEGACY_TRAJECTORY_APPEND.replace(
+        "        output: trajectory\n        mode: append\n",
+        "        output: trajectory\n        mode: append\n        axis: 3\n",
+    );
     validate_metadata(&parse(&document)).expect("naming the default axis is naming an axis");
 }
 
@@ -2248,7 +2230,7 @@ fn an_axis_a_value_does_not_have_is_wrong_at_every_version() {
 /// request, `max_tiles` slots in each, and `tile_lengths` saying how many of
 /// those slots hold a real tile.
 const PADDED_EMIT_WORKFLOW: &str = r#"
-schema_version: v1.1
+schema_version: v1
 pipeline:
   workflow:
     manifest: {}
@@ -2655,7 +2637,7 @@ fn declaring_the_old_version_does_not_buy_back_the_old_spelling() {
     // against, and it is refused all the same, because being refused with an
     // explanation is the honest outcome and loading as something unintended is
     // not.
-    for version in ["v1", "\"1.0\"", "v1.0", "v1.1"] {
+    for version in ["v1", "\"1.0\"", "v1.0"] {
         let document = FLAT_TOKEN_PACKED.replace(
             "schema_version: v1\n",
             &format!("schema_version: {version}\n"),
@@ -2735,7 +2717,7 @@ fn a_document_from_a_version_this_build_cannot_read_is_refused_for_that() {
 fn retired_profile_batch_invariance_explains_the_component_contract_migration() {
     let message = gated_error(
         r#"
-schema_version: v1.1
+schema_version: v1
 profiles:
   embedding:
     kind: embedding
@@ -2754,7 +2736,7 @@ profiles:
 fn retired_model_batching_hint_explains_derived_feasibility_and_policy() {
     let message = gated_error(
         r#"
-schema_version: v1.1
+schema_version: v1
 model:
   runtime_configurable:
     continuous_batching: true
@@ -2771,9 +2753,9 @@ model:
 #[test]
 fn retired_continuous_batching_capability_is_not_a_correctness_requirement() {
     for document in [
-        "schema_version: v1.1\nrequired_capabilities: [continuous_batching]\n",
+        "schema_version: v1\nrequired_capabilities: [continuous_batching]\n",
         r#"
-schema_version: v1.1
+schema_version: v1
 pipeline:
   workflow:
     manifest:

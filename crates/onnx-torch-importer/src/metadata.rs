@@ -89,18 +89,6 @@ pub(crate) fn synthesize_inference_metadata(
         invoke_inputs.insert(inp.name.clone(), ssa_name);
     }
 
-    let needs_bounded_replace_v1_26 = signature.state_pairs.iter().any(|pair| {
-        let hint = state_hints
-            .get(&pair.fqn)
-            .or_else(|| state_hints.get(&pair.input_name));
-        let rec = hint
-            .and_then(|h| h.recurrence.as_ref())
-            .unwrap_or(&ShapeRecurrence::Invariant);
-        let upd = hint.and_then(|h| h.update.as_ref());
-        matches!(rec, ShapeRecurrence::Bounded { .. })
-            && matches!(upd, None | Some(StateUpdate::Replace))
-    });
-
     // Register caller-facing user outputs.
     for out in &signature.user_outputs {
         let contract = port_to_contract(graph, out, BatchLayout::Shared)?;
@@ -113,7 +101,6 @@ pub(crate) fn synthesize_inference_metadata(
                 contract,
                 role: WorkflowOutputRole::Tensor,
                 family: WorkflowOutputFamily::Materialized,
-                family_authored: needs_bounded_replace_v1_26,
                 value_range: None,
                 stage: OutputStage::PreAdapter,
                 media: None,
@@ -271,8 +258,6 @@ pub(crate) fn synthesize_inference_metadata(
                 service_group,
                 session: Some(SessionLeaseContract {
                     policy: SessionMutationPolicy::Exclusive,
-                    ttl_seconds: None,
-                    optimistic_metadata_version: false,
                     continuation: None,
                 }),
             },
@@ -334,6 +319,7 @@ pub(crate) fn synthesize_inference_metadata(
         component: component_name.clone(),
         inputs: invoke_inputs,
         outputs: invoke_outputs,
+        state_groups: Default::default(),
     }];
     steps.extend(emit_steps);
 
@@ -366,7 +352,6 @@ pub(crate) fn synthesize_inference_metadata(
         inputs: wf_inputs,
         outputs: wf_outputs,
         publication_mode: Default::default(),
-        publication_mode_authored: needs_bounded_replace_v1_26,
         components: components.into(),
         state: wf_state,
         effects: BTreeMap::new(),
@@ -381,11 +366,7 @@ pub(crate) fn synthesize_inference_metadata(
         obj.insert("serving".to_string(), serving_val);
     }
 
-    let schema_version = if needs_bounded_replace_v1_26 {
-        "v1.26"
-    } else {
-        onnx_genai_metadata::SCHEMA_VERSION
-    };
+    let schema_version = onnx_genai_metadata::SCHEMA_VERSION;
 
     let doc = json!({
         "schema_version": schema_version,

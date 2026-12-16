@@ -424,7 +424,7 @@ fn long_package(tokens: usize) -> tempfile::TempDir {
     }
     metadata["package"]["tokenizer"]["special_tokens"]["eos_token_id"] =
         serde_yaml::to_value(vec![3u32]).unwrap();
-    metadata["schema_version"] = serde_yaml::Value::String("1.18".into());
+    metadata["schema_version"] = serde_yaml::Value::String("v1".into());
     metadata["pipeline"]["workflow"]["publication_mode"] =
         serde_yaml::Value::String("commit_only".into());
     metadata["pipeline"]["workflow"]["outputs"]["tokens"]["family"] =

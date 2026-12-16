@@ -116,6 +116,7 @@ pub(super) fn invoke(
             .iter()
             .map(|(a, b)| (a.to_string(), b.to_string()))
             .collect(),
+        state_groups: Default::default(),
     }
 }
 pub(super) fn application(name: &str, contract: TensorContract, media: bool) -> WorkflowInput {

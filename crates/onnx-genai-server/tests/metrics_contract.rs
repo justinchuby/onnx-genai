@@ -55,7 +55,7 @@ fn fixture(speculative: bool) -> tempfile::TempDir {
     let path = root.path().join("inference_metadata.yaml");
     let mut metadata: serde_yaml::Value =
         serde_yaml::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    metadata["schema_version"] = serde_yaml::to_value("1.18").unwrap();
+    metadata["schema_version"] = serde_yaml::to_value("v1").unwrap();
     // Version1.18 generation_eos requires declared EOS metadata. The original
     // tiny fixture predates that requirement; token0 exists in its tokenizer,
     // while its real constant head predicts1. Preserve any authored EOS list.

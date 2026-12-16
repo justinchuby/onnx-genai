@@ -8,6 +8,10 @@ repository.workspace = true
 keywords = ["onnx", "metadata", "inference", "genai"]
 categories = ["science", "parser-implementations"]
 
+[features]
+default = ["tool-protocol"]
+tool-protocol = []
+
 [dependencies]
 schemars = { workspace = true }
 serde = { workspace = true }
