@@ -1344,6 +1344,28 @@ mod exp_c {
     pub(super) const MAXIMUM_EXPONENT: i32 = 0x3F80_0000;
 }
 
+/// Constants for 4-part Cody-Waite `pi/2` range reduction and Cephes minimax
+/// `sin`/`cos` polynomials on `[-pi/4, pi/4]` (max error `<= 2 ULP` for all
+/// `|x| <= 8192.0`, including multiples of `pi/2`).
+#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri))))]
+pub(super) mod trig_c {
+    pub(super) const RANGE_LIMIT: f32 = 8192.0;
+    pub(super) const FRAC_2_PI: f32 = std::f32::consts::FRAC_2_PI;
+    // c1, c2, c3 each carry 11 leading significand bits (13 trailing zero bits)
+    // so `k * c_i` is exact for every integer `|k| <= 5216` (`|x| <= 8192`).
+    // c4 holds the remaining 24 bits of pi/2 (total residual < 8.4e-20).
+    pub(super) const PIO2_1: f32 = 1.5703125;
+    pub(super) const PIO2_2: f32 = 0.0004837512969970703;
+    pub(super) const PIO2_3: f32 = 7.549533620476723e-08;
+    pub(super) const PIO2_4: f32 = 2.5633440682570896e-12;
+    pub(super) const S1: f32 = -1.666_665_5e-1;
+    pub(super) const S2: f32 = 8.332_161e-3;
+    pub(super) const S3: f32 = -1.951_529_6e-4;
+    pub(super) const C1: f32 = 4.166_664_6e-2;
+    pub(super) const C2: f32 = -1.388_731_6e-3;
+    pub(super) const C3: f32 = 2.443_315_7e-5;
+}
+
 /// `√(2/π)` and the cubic coefficient of the tanh GELU approximation, rounded
 /// to `f32`. Matches ORT's `contrib_ops/cpu/bert/fast_gelu.cc`.
 const GELU_B: f32 = 0.7978845608028654;
@@ -1585,6 +1607,29 @@ pub(crate) fn log_f32_slice(input: &[f32], output: &mut [f32]) {
 /// `y = x·tanh(softplus(x))`, `Mish`.
 pub(crate) fn mish_f32_slice(input: &[f32], output: &mut [f32]) {
     dispatch!(input, output, mish_scalar, mish_avx2, neon_erf::mish);
+}
+
+/// `y = ln(1 + e^x)`, numerically stable `Softplus`.
+pub(crate) fn softplus_f32_slice(input: &[f32], output: &mut [f32]) {
+    dispatch!(
+        input,
+        output,
+        softplus_scalar,
+        softplus_avx2,
+        neon_erf::softplus
+    );
+}
+
+/// `y = sin(x)` with 4-part Cody-Waite reduction on `|x| <= 8192` and exact
+/// scalar repair beyond it.
+pub(crate) fn sin_f32_slice(input: &[f32], output: &mut [f32]) {
+    dispatch!(input, output, f32::sin, sin_avx2, neon_erf::sin);
+}
+
+/// `y = cos(x)` with 4-part Cody-Waite reduction on `|x| <= 8192` and exact
+/// scalar repair beyond it.
+pub(crate) fn cos_f32_slice(input: &[f32], output: &mut [f32]) {
+    dispatch!(input, output, f32::cos, cos_avx2, neon_erf::cos);
 }
 
 /// `y = LeakyRelu(x, alpha)`.
@@ -2043,7 +2088,8 @@ pub(crate) fn selu_scalar(x: f32, alpha: f32, gamma: f32) -> f32 {
 
 /// `Softplus(x) = ln(1 + e^x)`, in the stable form
 /// `max(x, 0) + ln(1 + e^-|x|)`.
-fn softplus_scalar(x: f32) -> f32 {
+#[inline]
+pub(crate) fn softplus_scalar(x: f32) -> f32 {
     x.max(0.0) + (-x.abs()).exp().ln_1p()
 }
 
@@ -2684,32 +2730,54 @@ mod avx2 {
         }
     }
 
-    /// `Softplus(x) = ln(1 + e^x)` in the stable form `max(x,0) + ln(1+e^-|x|)`.
-    ///
-    /// The `-|x|` argument means the exponential never overflows, so the only
-    /// rounding that matters is `1 + e^-|x|` losing the tail for large `|x|` —
-    /// where the result is dominated by `max(x,0)` anyway.
+    /// `Softplus(x) = max(x, 0) + log1p(exp(-|x|))` using the Sterbenz/Kahan
+    /// cancellation-free `log1p(u) = (s == 1) ? u : log(s) * (u / (s - 1))`
+    /// identity for `u = exp(-|x|) in [0, 1]`. Substitutes `1.0` for zero
+    /// divisors before dividing so finite inputs never raise `FE_DIVBYZERO`
+    /// or `FE_INVALID`.
     #[inline]
     #[target_feature(enable = "avx2,fma")]
     pub(super) unsafe fn softplus_ps(x: __m256) -> __m256 {
-        unsafe {
-            let zero = _mm256_setzero_ps();
-            let abs = _mm256_andnot_ps(_mm256_set1_ps(-0.0), x);
-            let e = exp_full_ps(_mm256_sub_ps(zero, abs));
-            // `max(zero, x)`, not `max(x, zero)`: see `celu_ps`. Here it is
-            // NaN propagation that depends on it.
-            _mm256_add_ps(
-                _mm256_max_ps(zero, x),
-                log_ps(_mm256_add_ps(_mm256_set1_ps(1.0), e)),
-            )
-        }
+        let zero = _mm256_setzero_ps();
+        let one = _mm256_set1_ps(1.0);
+        let neg_abs = _mm256_or_ps(x, _mm256_set1_ps(-0.0));
+        // SAFETY: `avx2,fma` enabled by function attribute.
+        let u = unsafe { exp_full_ps(neg_abs) };
+        let s = _mm256_add_ps(one, u);
+        let d = _mm256_sub_ps(s, one);
+        let d_is_zero = _mm256_cmp_ps(d, zero, _CMP_EQ_OQ);
+        let safe_d = _mm256_blendv_ps(d, one, d_is_zero);
+        // SAFETY: `avx2,fma` enabled by function attribute.
+        let log_s = unsafe { log_ps(s) };
+        let ratio = _mm256_mul_ps(log_s, _mm256_div_ps(u, safe_d));
+        let lp = _mm256_blendv_ps(ratio, u, d_is_zero);
+        // Operand order is load-bearing: `maxps(0, x)` returns `x` when `x` is NaN.
+        let pos = _mm256_max_ps(zero, x);
+        _mm256_add_ps(pos, lp)
     }
 
-    /// `Mish(x) = x * tanh(softplus(x))`.
+    /// `Mish(x) = x * tanh(softplus(x))`, expressed directly in terms of
+    /// `e = exp(-|x|) in [0, 1]` so subnormal negative tails (`x = -100`) do
+    /// not flush prematurely inside `tanh_ps`.
     #[inline]
     #[target_feature(enable = "avx2,fma")]
     pub(super) unsafe fn mish_ps(x: __m256) -> __m256 {
-        unsafe { _mm256_mul_ps(x, tanh_ps(softplus_ps(x))) }
+        let zero = _mm256_setzero_ps();
+        let one = _mm256_set1_ps(1.0);
+        let two = _mm256_set1_ps(2.0);
+        let neg_abs = _mm256_or_ps(x, _mm256_set1_ps(-0.0));
+        // SAFETY: `avx2,fma` enabled by function attribute.
+        let e = unsafe { exp_full_ps(neg_abs) };
+        let u = _mm256_mul_ps(e, _mm256_add_ps(two, e));
+        let den_neg = _mm256_add_ps(two, u);
+
+        let num_pos = _mm256_fmadd_ps(two, e, one);
+        let den_pos = _mm256_fmadd_ps(two, _mm256_mul_ps(e, e), num_pos);
+
+        let is_neg = _mm256_cmp_ps(x, zero, _CMP_LT_OQ);
+        let num = _mm256_blendv_ps(num_pos, u, is_neg);
+        let den = _mm256_blendv_ps(den_pos, den_neg, is_neg);
+        _mm256_mul_ps(x, _mm256_div_ps(num, den))
     }
 
     /// `2^k` for integer-valued `k`, built by biasing and shifting into the
@@ -2739,6 +2807,116 @@ mod avx2 {
             // or all-zeros, so the two are exactly equivalent here.
             let neg_inf = _mm256_cmp_ps(x, _mm256_set1_ps(f32::NEG_INFINITY), _CMP_EQ_OQ);
             _mm256_andnot_ps(neg_inf, y)
+        }
+    }
+
+    /// 8-lane AVX2+FMA `sin` (`IS_COS = false`) or `cos` (`IS_COS = true`)
+    /// using 4-part Cody-Waite `pi/2` reduction on `|x| <= 8192` and exact
+    /// scalar repair for out-of-range or non-finite lanes.
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn trig_slice<const IS_COS: bool>(input: &[f32], output: &mut [f32]) {
+        use super::trig_c;
+        assert_eq!(
+            input.len(),
+            output.len(),
+            "AVX2 trig input/output lengths must match"
+        );
+        let len = input.len();
+        if len == 0 {
+            return;
+        }
+        let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff_u32 as i32));
+        let sign_bit = _mm256_set1_ps(-0.0);
+        let limit = _mm256_set1_ps(trig_c::RANGE_LIMIT);
+        let inv_pio2 = _mm256_set1_ps(trig_c::FRAC_2_PI);
+        let c1 = _mm256_set1_ps(trig_c::PIO2_1);
+        let c2 = _mm256_set1_ps(trig_c::PIO2_2);
+        let c3 = _mm256_set1_ps(trig_c::PIO2_3);
+        let c4 = _mm256_set1_ps(trig_c::PIO2_4);
+        let s1 = _mm256_set1_ps(trig_c::S1);
+        let s2 = _mm256_set1_ps(trig_c::S2);
+        let s3 = _mm256_set1_ps(trig_c::S3);
+        let cp1 = _mm256_set1_ps(trig_c::C1);
+        let cp2 = _mm256_set1_ps(trig_c::C2);
+        let cp3 = _mm256_set1_ps(trig_c::C3);
+        let neg_half = _mm256_set1_ps(-0.5);
+        let one = _mm256_set1_ps(1.0);
+        let one_i = _mm256_set1_epi32(1);
+        let two_i = _mm256_set1_epi32(2);
+
+        let mut i = 0usize;
+        while i < len {
+            let rem = len - i;
+            let (x, live_mask) = if rem >= 8 {
+                // SAFETY: `rem >= 8` proves 8 initialized elements at `input[i..]`.
+                (unsafe { _mm256_loadu_ps(input.as_ptr().add(i)) }, 0xffu32)
+            } else {
+                let mut lanes = [0.0f32; 8];
+                lanes[..rem].copy_from_slice(&input[i..]);
+                // SAFETY: stack buffer has 8 initialized elements.
+                (
+                    unsafe { _mm256_loadu_ps(lanes.as_ptr()) },
+                    (1u32 << rem) - 1,
+                )
+            };
+
+            let abs_x = _mm256_and_ps(x, abs_mask);
+            let in_range = _mm256_cmp_ps(abs_x, limit, _CMP_LE_OQ);
+            let repair_mask = ((_mm256_movemask_ps(in_range) as u32) ^ 0xff) & live_mask;
+
+            let safe_abs = _mm256_and_ps(in_range, abs_x);
+            let k = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
+                _mm256_mul_ps(safe_abs, inv_pio2),
+            );
+            let q = _mm256_cvtps_epi32(k);
+            let mut r = _mm256_fnmadd_ps(k, c1, safe_abs);
+            r = _mm256_fnmadd_ps(k, c2, r);
+            r = _mm256_fnmadd_ps(k, c3, r);
+            r = _mm256_fnmadd_ps(k, c4, r);
+
+            let r2 = _mm256_mul_ps(r, r);
+            let s_poly = _mm256_fmadd_ps(r2, _mm256_fmadd_ps(r2, s3, s2), s1);
+            let sin_r = _mm256_fmadd_ps(_mm256_mul_ps(r, r2), s_poly, r);
+
+            let c_poly = _mm256_fmadd_ps(r2, _mm256_fmadd_ps(r2, cp3, cp2), cp1);
+            let cos_r = _mm256_fmadd_ps(r2, _mm256_fmadd_ps(r2, c_poly, neg_half), one);
+
+            let q_eff = if IS_COS {
+                _mm256_add_epi32(q, one_i)
+            } else {
+                q
+            };
+            let use_cos = _mm256_castsi256_ps(_mm256_slli_epi32::<31>(q_eff));
+            let mag = _mm256_blendv_ps(sin_r, cos_r, use_cos);
+            let neg_mask =
+                _mm256_castsi256_ps(_mm256_slli_epi32::<30>(_mm256_and_si256(q_eff, two_i)));
+            let y = if IS_COS {
+                _mm256_xor_ps(mag, neg_mask)
+            } else {
+                let x_sign = _mm256_and_ps(x, sign_bit);
+                _mm256_xor_ps(mag, _mm256_xor_ps(neg_mask, x_sign))
+            };
+
+            if rem >= 8 {
+                // SAFETY: `rem >= 8` proves 8 writable elements at `output[i..]`.
+                unsafe { _mm256_storeu_ps(output.as_mut_ptr().add(i), y) };
+            } else {
+                let mut lanes = [0.0f32; 8];
+                // SAFETY: stack buffer has 8 elements; only live prefix is copied.
+                unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), y) };
+                output[i..].copy_from_slice(&lanes[..rem]);
+            }
+
+            if repair_mask != 0 {
+                let mut m = repair_mask;
+                while m != 0 {
+                    let lane = m.trailing_zeros() as usize;
+                    let v = input[i + lane];
+                    output[i + lane] = if IS_COS { v.cos() } else { v.sin() };
+                    m &= m - 1;
+                }
+            }
+            i += 8;
         }
     }
 
@@ -2807,6 +2985,11 @@ mod avx2 {
         output: &mut [f32],
         kernel: impl Fn(__m256) -> __m256,
     ) {
+        assert_eq!(
+            input.len(),
+            output.len(),
+            "AVX2 activation input/output lengths must match"
+        );
         unsafe {
             let n = input.len();
             let src = input.as_ptr();
@@ -2987,6 +3170,24 @@ unsafe fn log_avx2(input: &[f32], output: &mut [f32]) {
 #[target_feature(enable = "avx2,fma")]
 unsafe fn mish_avx2(input: &[f32], output: &mut [f32]) {
     unsafe { avx2::map_ps(input, output, |v| avx2::mish_ps(v)) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn softplus_avx2(input: &[f32], output: &mut [f32]) {
+    unsafe { avx2::map_ps(input, output, |v| avx2::softplus_ps(v)) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn sin_avx2(input: &[f32], output: &mut [f32]) {
+    unsafe { avx2::trig_slice::<false>(input, output) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn cos_avx2(input: &[f32], output: &mut [f32]) {
+    unsafe { avx2::trig_slice::<true>(input, output) }
 }
 
 /// `LeakyRelu` over a whole slice.
@@ -5042,6 +5243,198 @@ mod tests {
                     f64::from((g - w).abs()) / f64::from(scale) <= GELU_BOUND,
                     "n={n} i={i}: {g} vs {w}"
                 );
+            }
+        }
+    }
+
+    fn ulp_distance(a: f32, b: f32) -> u32 {
+        if a == b {
+            return 0;
+        }
+        let to_ordered = |v: f32| -> i64 {
+            let bits = v.to_bits();
+            if (bits & 0x8000_0000) != 0 {
+                -((bits & 0x7fff_ffff) as i64)
+            } else {
+                i64::from(bits)
+            }
+        };
+        (to_ordered(a) - to_ordered(b)).unsigned_abs() as u32
+    }
+
+    #[test]
+    fn softplus_simd_accuracy_and_specials() {
+        // Miri intentionally perturbs host libm transcendentals by several ULPs.
+        let max_ulps = if cfg!(miri) { 16 } else { 4 };
+        let mut x: Vec<f32> = vec![
+            0.0,
+            -0.0,
+            1e-7,
+            -1e-7,
+            -16.0,
+            -17.0,
+            -18.0,
+            -50.0,
+            -87.0,
+            -88.0,
+            -95.0,
+            -103.5,
+            -105.0,
+            16.0,
+            18.0,
+            50.0,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            f32::MAX,
+            f32::MIN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::from_bits(0x7fa0_0001), // signaling NaN
+        ];
+        if !cfg!(miri) {
+            for i in -2000..=2000 {
+                x.push(i as f32 * 0.02);
+            }
+        } else {
+            for i in -20..=20 {
+                x.push(i as f32 * 0.5);
+            }
+        }
+        // Check odd and large lengths across SIMD threshold and tail.
+        for len in [1, 3, 7, 15, 31, 33, x.len()] {
+            let slice = &x[..len];
+            let mut got = vec![f32::NAN; len];
+            softplus_f32_slice(slice, &mut got);
+            for (idx, (&v, &y)) in slice.iter().zip(&got).enumerate() {
+                let want = softplus_scalar(v);
+                if want.is_nan() {
+                    assert!(
+                        y.is_nan() && (cfg!(miri) || (y.to_bits() & 0x0040_0000) != 0),
+                        "len={len} idx={idx} x={v:#x}: expected quiet NaN, got {y:#x}",
+                        v = v.to_bits(),
+                        y = y.to_bits()
+                    );
+                } else if v.is_infinite() || (!cfg!(miri) && want == 0.0) {
+                    assert_eq!(
+                        y.to_bits(),
+                        want.to_bits(),
+                        "len={len} idx={idx} x={v}: got {y} ({:#x}) != {want} ({:#x})",
+                        y.to_bits(),
+                        want.to_bits()
+                    );
+                } else {
+                    let ulps = ulp_distance(y, want);
+                    assert!(
+                        ulps <= max_ulps,
+                        "len={len} idx={idx} x={v}: got {y} vs {want} ({ulps} ULPs)"
+                    );
+                }
+            }
+        }
+
+        // Verify `mish_f32_slice` preserves the negative subnormal tail at x = -100.
+        let mish_in = vec![-100.0f32; 40];
+        let mut mish_out = vec![0.0f32; 40];
+        mish_f32_slice(&mish_in, &mut mish_out);
+        for (idx, &y) in mish_out.iter().enumerate() {
+            assert!(
+                y < 0.0 && y.is_finite(),
+                "mish(-100.0)[{idx}] lost negative subnormal tail: got {y}"
+            );
+        }
+    }
+
+    #[test]
+    fn sin_cos_simd_accuracy_multiples_and_specials() {
+        let max_ulps = if cfg!(miri) { 16 } else { 2 };
+        let mut x: Vec<f32> = vec![
+            0.0,
+            -0.0,
+            1e-30,
+            -1e-30,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            std::f32::consts::FRAC_PI_2,
+            -std::f32::consts::FRAC_PI_2,
+            std::f32::consts::PI,
+            -std::f32::consts::PI,
+            201.187_13,
+            224.748_89,
+            8191.5,
+            -8191.5,
+            8192.0,
+            -8192.0,
+            8192.5,
+            -8192.5,
+            1e6,
+            -1e6,
+            f32::MAX,
+            f32::MIN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::from_bits(0x7fa0_0001), // signaling NaN
+        ];
+        if !cfg!(miri) {
+            // Dense sweep around multiples of pi/2 up to 8192.
+            for m in (-5215..=5215).step_by(19) {
+                if m == 0 {
+                    continue;
+                }
+                let base = (m as f64 * std::f64::consts::FRAC_PI_2) as f32;
+                for delta in -1i32..=1 {
+                    let v = f32::from_bits(base.to_bits().wrapping_add_signed(delta));
+                    if v.is_finite() {
+                        x.push(v);
+                    }
+                }
+            }
+            for i in -1000..=1000 {
+                x.push(i as f32 * 0.01);
+            }
+        } else {
+            for i in -10..=10 {
+                x.push(i as f32 * 0.3);
+            }
+        }
+
+        for len in [1, 3, 7, 15, 31, 33, x.len()] {
+            let slice = &x[..len];
+            let mut got_s = vec![f32::NAN; len];
+            let mut got_c = vec![f32::NAN; len];
+            sin_f32_slice(slice, &mut got_s);
+            cos_f32_slice(slice, &mut got_c);
+
+            for (idx, &v) in slice.iter().enumerate() {
+                let ref_s = (f64::from(v).sin()) as f32;
+                let ref_c = (f64::from(v).cos()) as f32;
+                let ys = got_s[idx];
+                let yc = got_c[idx];
+                if ref_s.is_nan() {
+                    assert!(ys.is_nan(), "sin len={len} idx={idx} x={v}: got {ys}");
+                } else if v == 0.0 {
+                    assert_eq!(
+                        ys.to_bits(),
+                        v.to_bits(),
+                        "sin({v}) must preserve sign of zero"
+                    );
+                } else {
+                    let ulps = ulp_distance(ys, ref_s);
+                    assert!(
+                        ulps <= max_ulps,
+                        "sin len={len} idx={idx} x={v}: got {ys} vs {ref_s} ({ulps} ULPs)"
+                    );
+                }
+                if ref_c.is_nan() {
+                    assert!(yc.is_nan(), "cos len={len} idx={idx} x={v}: got {yc}");
+                } else {
+                    let ulps = ulp_distance(yc, ref_c);
+                    assert!(
+                        ulps <= max_ulps,
+                        "cos len={len} idx={idx} x={v}: got {yc} vs {ref_c} ({ulps} ULPs)"
+                    );
+                }
             }
         }
     }

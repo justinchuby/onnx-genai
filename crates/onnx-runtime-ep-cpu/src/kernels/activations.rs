@@ -676,6 +676,14 @@ fn silu_native_chunk(input: &[f32], output: &mut [f32]) {
             }
             return;
         }
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: runtime verified avx2 + fma.
+            unsafe {
+                silu_f32_avx2(input, output);
+            }
+            return;
+        }
         for (output, &input) in output.iter_mut().zip(input) {
             *output = silu(input);
         }
@@ -683,6 +691,126 @@ fn silu_native_chunk(input: &[f32], output: &mut [f32]) {
     #[cfg(not(any(all(target_arch = "aarch64", not(miri)), target_arch = "x86_64")))]
     for (output, &input) in output.iter_mut().zip(input) {
         *output = silu(input);
+    }
+}
+
+/// AVX2+FMA 4-wide `f64` `exp(y)` for `y in [-18, 0]` rounded to `f32`.
+///
+/// Mirrors [`exp_f64x8_to_f32x8`]: since `y in [-18, 0]`, `n in [-26, 0]` so
+/// `(n + 1023) << 52` constructs exact `2^n` in `f64` without overflow or
+/// subnormals, giving bit-identical accuracy to AVX-512 on non-AVX-512 x86_64 CPUs.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn exp_f64x4_to_f32x4(y_f32: std::arch::x86_64::__m128) -> std::arch::x86_64::__m128 {
+    use std::arch::x86_64::*;
+    let y = _mm256_cvtps_pd(y_f32);
+    let log2e = _mm256_set1_pd(std::f64::consts::LOG2_E);
+    let ln2 = _mm256_set1_pd(std::f64::consts::LN_2);
+    let one = _mm256_set1_pd(1.0);
+    let p2 = _mm256_set1_pd(0.5);
+    let p3 = _mm256_set1_pd(1.0 / 6.0);
+    let p4 = _mm256_set1_pd(1.0 / 24.0);
+    let p5 = _mm256_set1_pd(1.0 / 120.0);
+    let p6 = _mm256_set1_pd(1.0 / 720.0);
+    let p7 = _mm256_set1_pd(1.0 / 5040.0);
+    let p8 = _mm256_set1_pd(1.0 / 40320.0);
+
+    let n = _mm256_round_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_mul_pd(
+        y, log2e,
+    ));
+    let r = _mm256_fnmadd_pd(n, ln2, y);
+    let mut poly = _mm256_fmadd_pd(r, p8, p7);
+    poly = _mm256_fmadd_pd(r, poly, p6);
+    poly = _mm256_fmadd_pd(r, poly, p5);
+    poly = _mm256_fmadd_pd(r, poly, p4);
+    poly = _mm256_fmadd_pd(r, poly, p3);
+    poly = _mm256_fmadd_pd(r, poly, p2);
+    poly = _mm256_fmadd_pd(r, poly, one);
+    poly = _mm256_fmadd_pd(r, poly, one);
+
+    let n_i32 = _mm256_cvtpd_epi32(n);
+    let n_i64 = _mm256_cvtepi32_epi64(n_i32);
+    let scale = _mm256_castsi256_pd(_mm256_slli_epi64::<52>(_mm256_add_epi64(
+        n_i64,
+        _mm256_set1_epi64x(1023),
+    )));
+    _mm256_cvtpd_ps(_mm256_mul_pd(poly, scale))
+}
+
+/// AVX2+FMA 8-wide SiLU: evaluates `e = exp(-|x|)` in `f64` (2×4-wide via
+/// [`exp_f64x4_to_f32x4`]), then computes `x / (1 + e)` for `x >= 0` and
+/// `(x * e) / (1 + e)` for `x < 0` in `f32`, repairing non-finite / `|x| > 18`
+/// lanes with exact scalar [`silu`]. Partial tails use zero-padded stack lanes
+/// so serial and parallel chunk splits are bit-identical.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn silu_f32_avx2(input: &[f32], output: &mut [f32]) {
+    use std::arch::x86_64::*;
+    assert_eq!(
+        input.len(),
+        output.len(),
+        "AVX2 SiLU input/output lengths must match"
+    );
+    let len = input.len();
+    if len == 0 {
+        return;
+    }
+    let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff_u32 as i32));
+    let safe_bound = _mm256_set1_ps(SILU_APPROX_SAFE_BOUND);
+    let one = _mm256_set1_ps(1.0_f32);
+    let zero = _mm256_setzero_ps();
+
+    let mut i = 0usize;
+    while i < len {
+        let rem = len - i;
+        let (x, live_mask) = if rem >= 8 {
+            // SAFETY: `rem >= 8` proves 8 initialized elements at `input[i..]`.
+            (unsafe { _mm256_loadu_ps(input.as_ptr().add(i)) }, 0xffu32)
+        } else {
+            let mut lanes = [0.0f32; 8];
+            lanes[..rem].copy_from_slice(&input[i..]);
+            // SAFETY: stack buffer has 8 initialized elements.
+            (
+                unsafe { _mm256_loadu_ps(lanes.as_ptr()) },
+                (1u32 << rem) - 1,
+            )
+        };
+
+        let abs_x = _mm256_and_ps(x, abs_mask);
+        let in_band = _mm256_cmp_ps::<_CMP_LE_OQ>(abs_x, safe_bound);
+        let repair_mask = ((_mm256_movemask_ps(in_band) as u32) ^ 0xff) & live_mask;
+
+        let safe_x = _mm256_and_ps(in_band, x);
+        let safe_abs = _mm256_and_ps(in_band, abs_x);
+        let neg_abs = _mm256_sub_ps(zero, safe_abs);
+        // SAFETY: `safe_abs` is finite in `[0, 18]`.
+        let e_lo = unsafe { exp_f64x4_to_f32x4(_mm256_castps256_ps128(neg_abs)) };
+        let e_hi = unsafe { exp_f64x4_to_f32x4(_mm256_extractf128_ps::<1>(neg_abs)) };
+        let e = _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(e_lo), e_hi);
+        let is_neg = _mm256_cmp_ps::<_CMP_LT_OQ>(safe_x, zero);
+        let numer = _mm256_blendv_ps(safe_x, _mm256_mul_ps(safe_x, e), is_neg);
+        let y = _mm256_div_ps(numer, _mm256_add_ps(one, e));
+
+        if rem >= 8 {
+            // SAFETY: `rem >= 8` proves 8 writable elements at `output[i..]`.
+            unsafe { _mm256_storeu_ps(output.as_mut_ptr().add(i), y) };
+        } else {
+            let mut lanes = [0.0f32; 8];
+            // SAFETY: stack buffer has 8 elements; only the live prefix is copied.
+            unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), y) };
+            output[i..].copy_from_slice(&lanes[..rem]);
+        }
+
+        if repair_mask != 0 {
+            let mut m = repair_mask;
+            while m != 0 {
+                let lane = m.trailing_zeros() as usize;
+                output[i + lane] = silu(input[i + lane]);
+                m &= m - 1;
+            }
+        }
+        i += 8;
     }
 }
 
@@ -733,7 +861,11 @@ unsafe fn exp_f64x8_to_f32x8(y_f32: std::arch::x86_64::__m256) -> std::arch::x86
 #[target_feature(enable = "avx512f,fma")]
 unsafe fn silu_f32_avx512(input: &[f32], output: &mut [f32]) {
     use std::arch::x86_64::*;
-    debug_assert_eq!(input.len(), output.len());
+    assert_eq!(
+        input.len(),
+        output.len(),
+        "AVX-512 SiLU input/output lengths must match"
+    );
     let len = input.len();
     if len == 0 {
         return;
@@ -960,6 +1092,67 @@ mod tests {
     use crate::kernels::testutil::Owned;
     use onnx_runtime_ep_api::ExecutionProvider;
     use onnx_runtime_ir::{Attribute, NodeId, ValueId, static_shape};
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn silu_f32_avx2_matches_scalar_across_band_tails_and_specials() {
+        if !(std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma"))
+        {
+            return;
+        }
+        let mut x = vec![
+            0.0,
+            -0.0,
+            1e-7,
+            -1e-7,
+            -18.0,
+            -18.001,
+            -50.0,
+            -95.0,
+            18.0,
+            18.001,
+            50.0,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            f32::MAX,
+            f32::MIN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::from_bits(0x7fa0_0001),
+        ];
+        for i in -200..=200 {
+            x.push(i as f32 * 0.1);
+        }
+        for len in [0, 1, 3, 7, 8, 9, 15, 16, 17, x.len()] {
+            let slice = &x[..len];
+            let mut got = vec![f32::NAN; len];
+            // SAFETY: runtime verified avx2 + fma above.
+            unsafe { silu_f32_avx2(slice, &mut got) };
+            for (idx, (&v, &y)) in slice.iter().zip(&got).enumerate() {
+                let want = silu(v);
+                if want.is_nan() {
+                    assert!(
+                        y.is_nan(),
+                        "len={len} idx={idx} x={v}: expected NaN, got {y}"
+                    );
+                } else if v == 0.0 || v.abs() > SILU_APPROX_SAFE_BOUND || !v.is_finite() {
+                    assert_eq!(
+                        y.to_bits(),
+                        want.to_bits(),
+                        "len={len} idx={idx} x={v}: got {y} != {want}"
+                    );
+                } else {
+                    let diff = (y - want).abs();
+                    assert!(
+                        diff <= 1e-6 * want.abs().max(1.0),
+                        "len={len} idx={idx} x={v}: got {y} vs {want} (diff={diff})"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn celu_ort_cpu_preserves_legacy_registration_and_routing() {

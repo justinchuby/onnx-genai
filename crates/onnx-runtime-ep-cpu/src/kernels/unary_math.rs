@@ -90,51 +90,6 @@ impl MathOp {
             MathOp::Tan => "Tan",
         }
     }
-
-    fn apply(self, x: f32) -> f32 {
-        match self {
-            MathOp::Abs => x.abs(),
-            MathOp::Neg => -x,
-            MathOp::Reciprocal => 1.0 / x,
-            MathOp::Exp => x.exp(),
-            MathOp::Log => x.ln(),
-            MathOp::Sign => simd_activations::sign_scalar(x),
-            MathOp::Floor => x.floor(),
-            MathOp::Ceil => x.ceil(),
-            // ONNX Round is round-half-to-even, unlike Rust's `round` which
-            // rounds half away from zero.
-            MathOp::Round => x.round_ties_even(),
-            MathOp::Sin => x.sin(),
-            MathOp::Cos => x.cos(),
-            MathOp::Sigmoid => sigmoid(x),
-            MathOp::Softplus => softplus(x),
-            MathOp::Softsign => simd_activations::softsign_scalar(x),
-            MathOp::Acos => x.acos(),
-            MathOp::Acosh => x.acosh(),
-            MathOp::Asin => x.asin(),
-            MathOp::Asinh => x.asinh(),
-            MathOp::Atan => x.atan(),
-            MathOp::Atanh => x.atanh(),
-            MathOp::Cosh => x.cosh(),
-            MathOp::Sinh => x.sinh(),
-            MathOp::Tan => x.tan(),
-        }
-    }
-}
-
-/// Numerically stable logistic sigmoid `1/(1+e^-x)`.
-fn sigmoid(x: f32) -> f32 {
-    if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
-    } else {
-        let e = x.exp();
-        e / (1.0 + e)
-    }
-}
-
-/// Numerically stable `Softplus`: `log(1 + e^x) = max(x,0) + log1p(e^-|x|)`.
-fn softplus(x: f32) -> f32 {
-    x.max(0.0) + (-x.abs()).exp().ln_1p()
 }
 
 /// A stateless unary math kernel.
@@ -197,12 +152,55 @@ impl UnaryMathKernel {
             MathOp::Round => simd_activations::round_ties_even_f32_slice(x, y),
             MathOp::Sign => simd_activations::sign_f32_slice(x, y),
             MathOp::Softsign => simd_activations::softsign_f32_slice(x, y),
+            MathOp::Softplus => simd_activations::softplus_f32_slice(x, y),
+            MathOp::Sin => simd_activations::sin_f32_slice(x, y),
+            MathOp::Cos => simd_activations::cos_f32_slice(x, y),
             MathOp::Log => simd_activations::log_f32_slice(x, y),
-            op => {
-                for (o, &v) in y.iter_mut().zip(x.iter()) {
-                    *o = op.apply(v);
+            MathOp::Acos => simd_activations::run_chunked_fn(x, y, |i, o| {
+                for (dst, &v) in o.iter_mut().zip(i) {
+                    *dst = v.acos();
                 }
-            }
+            }),
+            MathOp::Acosh => simd_activations::run_chunked_fn(x, y, |i, o| {
+                for (dst, &v) in o.iter_mut().zip(i) {
+                    *dst = v.acosh();
+                }
+            }),
+            MathOp::Asin => simd_activations::run_chunked_fn(x, y, |i, o| {
+                for (dst, &v) in o.iter_mut().zip(i) {
+                    *dst = v.asin();
+                }
+            }),
+            MathOp::Asinh => simd_activations::run_chunked_fn(x, y, |i, o| {
+                for (dst, &v) in o.iter_mut().zip(i) {
+                    *dst = v.asinh();
+                }
+            }),
+            MathOp::Atan => simd_activations::run_chunked_fn(x, y, |i, o| {
+                for (dst, &v) in o.iter_mut().zip(i) {
+                    *dst = v.atan();
+                }
+            }),
+            MathOp::Atanh => simd_activations::run_chunked_fn(x, y, |i, o| {
+                for (dst, &v) in o.iter_mut().zip(i) {
+                    *dst = v.atanh();
+                }
+            }),
+            MathOp::Cosh => simd_activations::run_chunked_fn(x, y, |i, o| {
+                for (dst, &v) in o.iter_mut().zip(i) {
+                    *dst = v.cosh();
+                }
+            }),
+            MathOp::Sinh => simd_activations::run_chunked_fn(x, y, |i, o| {
+                for (dst, &v) in o.iter_mut().zip(i) {
+                    *dst = v.sinh();
+                }
+            }),
+            MathOp::Tan => simd_activations::run_chunked_fn(x, y, |i, o| {
+                for (dst, &v) in o.iter_mut().zip(i) {
+                    *dst = v.tan();
+                }
+            }),
         };
         // Zero-copy fast path for forward dense aligned non-aliasing Float32 tensors.
         let inp = &inputs[0];
