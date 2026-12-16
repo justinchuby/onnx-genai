@@ -758,14 +758,23 @@ fn lower_scan(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let additional = resolve_tuple_values(ctx, "additional_inputs", 3, false)?;
     let reverse = ctx.bool_arg("reverse", 4, Some(false))?;
 
-    // Trip count M = Shape(xs[0])[0] (scalar int64), or 0 if xs is empty.
+    // Trip count M = xs[0].shape[0] (static constant when known, else Shape(xs[0])[0]).
     let trip_count = if let Some(&first_x) = xs.first() {
-        let sh = ctx.builder.shape(first_x, Some(0), Some(1));
-        let empty = ctx.builder.const_i64_vec(&[]);
-        let scalar = ctx.builder.reshape(sh, empty, false);
-        ctx.builder
-            .set_value_meta(scalar, DataType::Int64, Vec::new());
-        scalar
+        if let Some(t) = ctx
+            .builder
+            .known_shape(first_x)
+            .and_then(|s| s.first())
+            .and_then(|d| d.as_static())
+        {
+            ctx.builder.const_i64(t as i64)
+        } else {
+            let sh = ctx.builder.shape(first_x, Some(0), Some(1));
+            let empty = ctx.builder.const_i64_vec(&[]);
+            let scalar = ctx.builder.reshape(sh, empty, false);
+            ctx.builder
+                .set_value_meta(scalar, DataType::Int64, Vec::new());
+            scalar
+        }
     } else {
         ctx.builder.const_i64(0)
     };

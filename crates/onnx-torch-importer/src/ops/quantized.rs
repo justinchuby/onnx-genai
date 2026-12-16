@@ -694,6 +694,24 @@ fn expand_nd_param(
     ctx.builder.reshape(expanded, neg1, false)
 }
 
+fn reshape_if_needed(ctx: &mut LoweringCtx<'_, '_>, val: ValueId, target_shape: &[i64]) -> ValueId {
+    if target_shape.is_empty() {
+        return val;
+    }
+    let already_matches = ctx.builder.known_shape(val).is_some_and(|sh| {
+        sh.len() == target_shape.len()
+            && sh
+                .iter()
+                .zip(target_shape.iter())
+                .all(|(d, &t)| d.as_static().is_some_and(|n| n as i64 == t))
+    });
+    if already_matches {
+        return val;
+    }
+    let ps = ctx.builder.const_i64_vec(target_shape);
+    ctx.builder.reshape(val, ps, false)
+}
+
 fn lower_torchao_quantize_affine(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let input = ctx.tensor_arg("input", 0)?;
     let block_size = ctx
@@ -726,9 +744,20 @@ fn lower_torchao_quantize_affine(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<Va
                 .quantize_linear(x, sc_s, zp_s, out_dtype, None, None, None)
         }
         BlockLayout::PerChannel { axis } => {
-            let neg1 = ctx.builder.const_i64_vec(&[-1]);
-            let sc_1d = ctx.builder.reshape(sc, neg1, false);
-            let zp_1d = zp.map(|z| ctx.builder.reshape(z, neg1, false));
+            let sc_1d = if ctx.builder.rank(sc) == Some(1) {
+                sc
+            } else {
+                let neg1 = ctx.builder.const_i64_vec(&[-1]);
+                ctx.builder.reshape(sc, neg1, false)
+            };
+            let zp_1d = zp.map(|z| {
+                if ctx.builder.rank(z) == Some(1) {
+                    z
+                } else {
+                    let neg1 = ctx.builder.const_i64_vec(&[-1]);
+                    ctx.builder.reshape(z, neg1, false)
+                }
+            });
             ctx.builder
                 .quantize_linear(x, sc_1d, zp_1d, out_dtype, Some(axis), None, None)
         }
@@ -737,15 +766,8 @@ fn lower_torchao_quantize_affine(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<Va
             block_size: bs,
             param_shape,
         } => {
-            let (sc_blk, zp_blk) = if param_shape.is_empty() {
-                (sc, zp)
-            } else {
-                let ps = ctx.builder.const_i64_vec(&param_shape);
-                (
-                    ctx.builder.reshape(sc, ps, false),
-                    zp.map(|z| ctx.builder.reshape(z, ps, false)),
-                )
-            };
+            let sc_blk = reshape_if_needed(ctx, sc, &param_shape);
+            let zp_blk = zp.map(|z| reshape_if_needed(ctx, z, &param_shape));
             ctx.builder
                 .quantize_linear(x, sc_blk, zp_blk, out_dtype, Some(axis), Some(bs), None)
         }
@@ -823,15 +845,8 @@ fn lower_torchao_dequantize_affine(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<
             block_size: bs,
             param_shape,
         } => {
-            let (sc_blk, zp_blk) = if param_shape.is_empty() {
-                (sc, zp)
-            } else {
-                let ps = ctx.builder.const_i64_vec(&param_shape);
-                (
-                    ctx.builder.reshape(sc, ps, false),
-                    zp.map(|z| ctx.builder.reshape(z, ps, false)),
-                )
-            };
+            let sc_blk = reshape_if_needed(ctx, sc, &param_shape);
+            let zp_blk = zp.map(|z| reshape_if_needed(ctx, z, &param_shape));
             ctx.builder.dequantize_linear(
                 x,
                 sc_blk,

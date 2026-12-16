@@ -1976,3 +1976,133 @@ fn residual_and_quantized_additional_ops_execution() {
         assert_eq!(outs[13].shape, vec![2, 2]);
     }
 }
+
+#[test]
+fn static_fast_paths_emit_minimal_opset29_graphs() {
+    let non_const_ops = |graph: &onnx_runtime_ir::Graph| -> Vec<String> {
+        graph
+            .nodes()
+            .iter()
+            .filter(|(_, n)| n.op_type != "Constant")
+            .map(|(_, n)| n.op_type.clone())
+            .collect()
+    };
+
+    // 1. torchao blockwise quantize_affine with matching scale/zp shape -> single QuantizeLinear (zero Reshape wrappers!)
+    let blk_pt2 = build_stateless_pt2(
+        &[("x", 7, &[2, 8]), ("sc", 7, &[2, 2]), ("zp", 2, &[2, 2])],
+        &["q"],
+        json!([{
+            "target": "torch.ops.torchao.quantize_affine.default",
+            "inputs": [
+                {"name": "input", "arg": {"as_tensor": {"name": "x"}}},
+                {"name": "block_size", "arg": {"as_ints": [1, 4]}},
+                {"name": "scale", "arg": {"as_tensor": {"name": "sc"}}},
+                {"name": "zero_point", "arg": {"as_tensor": {"name": "zp"}}},
+                {"name": "output_dtype", "arg": {"as_scalar_type": 2}}
+            ],
+            "outputs": [{"as_tensor": {"name": "q"}}],
+            "name": "q_blk"
+        }]),
+        vec![("q", 2, &[2, 8])],
+    );
+    let blk_imp = import_pt2_bytes(&blk_pt2, &ImportOptions::default()).unwrap();
+    assert_eq!(non_const_ops(&blk_imp.graph), vec!["QuantizeLinear"]);
+
+    // 2. Static tensor_split.sections -> single Split node (zero Shape/Range/Div/Mod!)
+    let split_pt2 = build_stateless_pt2(
+        &[("x", 7, &[5])],
+        &["a", "b", "c"],
+        json!([{
+            "target": "torch.ops.aten.tensor_split.sections",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "x"}}},
+                {"name": "sections", "arg": {"as_int": 3}},
+                {"name": "dim", "arg": {"as_int": 0}}
+            ],
+            "outputs": [{"as_tensors": [{"name": "a"}, {"name": "b"}, {"name": "c"}]}],
+            "name": "ts"
+        }]),
+        vec![("a", 7, &[2]), ("b", 7, &[2]), ("c", 7, &[1])],
+    );
+    let split_imp = import_pt2_bytes(&split_pt2, &ImportOptions::default()).unwrap();
+    assert_eq!(non_const_ops(&split_imp.graph), vec!["Split"]);
+
+    // 3. Static 2-D diag -> Reshape + Gather (2 ops total, zero Shape/Range/Mul/Add!)
+    let diag_pt2 = build_stateless_pt2(
+        &[("m", 7, &[3, 3])],
+        &["d"],
+        json!([{
+            "target": "torch.ops.aten.diag.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "m"}}},
+                {"name": "diagonal", "arg": {"as_int": 0}}
+            ],
+            "outputs": [{"as_tensor": {"name": "d"}}],
+            "name": "diag"
+        }]),
+        vec![("d", 7, &[3])],
+    );
+    let diag_imp = import_pt2_bytes(&diag_pt2, &ImportOptions::default()).unwrap();
+    assert_eq!(non_const_ops(&diag_imp.graph), vec!["Reshape", "Gather"]);
+
+    // 4. Static unpadded im2col -> Gather + Gather + Transpose + Reshape (4 ops total, zero Shape/Range!)
+    let im2col_pt2 = build_stateless_pt2(
+        &[("x", 7, &[1, 1, 4, 4])],
+        &["cols"],
+        json!([{
+            "target": "torch.ops.aten.im2col.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "x"}}},
+                {"name": "kernel_size", "arg": {"as_ints": [2, 2]}},
+                {"name": "dilation", "arg": {"as_ints": [1, 1]}},
+                {"name": "padding", "arg": {"as_ints": [0, 0]}},
+                {"name": "stride", "arg": {"as_ints": [2, 2]}}
+            ],
+            "outputs": [{"as_tensor": {"name": "cols"}}],
+            "name": "im2col"
+        }]),
+        vec![("cols", 7, &[1, 4, 4])],
+    );
+    let im2col_imp = import_pt2_bytes(&im2col_pt2, &ImportOptions::default()).unwrap();
+    assert_eq!(
+        non_const_ops(&im2col_imp.graph),
+        vec!["Gather", "Gather", "Transpose", "Reshape"]
+    );
+
+    // 5. pixel_unshuffle -> single opset 28+ SpaceToDepth(mode="CRD")
+    let pu_pt2 = build_stateless_pt2(
+        &[("x", 7, &[1, 1, 4, 4])],
+        &["y"],
+        json!([{
+            "target": "torch.ops.aten.pixel_unshuffle.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "x"}}},
+                {"name": "downscale_factor", "arg": {"as_int": 2}}
+            ],
+            "outputs": [{"as_tensor": {"name": "y"}}],
+            "name": "pu"
+        }]),
+        vec![("y", 7, &[1, 4, 2, 2])],
+    );
+    let pu_imp = import_pt2_bytes(&pu_pt2, &ImportOptions::default()).unwrap();
+    assert_eq!(non_const_ops(&pu_imp.graph), vec!["SpaceToDepth"]);
+
+    // 6. logcumsumexp -> single opset 29 LogCumSumExp
+    let lcse_pt2 = build_stateless_pt2(
+        &[("x", 7, &[4])],
+        &["y"],
+        json!([{
+            "target": "torch.ops.aten.logcumsumexp.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "x"}}},
+                {"name": "dim", "arg": {"as_int": 0}}
+            ],
+            "outputs": [{"as_tensor": {"name": "y"}}],
+            "name": "lcse"
+        }]),
+        vec![("y", 7, &[4])],
+    );
+    let lcse_imp = import_pt2_bytes(&lcse_pt2, &ImportOptions::default()).unwrap();
+    assert_eq!(non_const_ops(&lcse_imp.graph), vec!["LogCumSumExp"]);
+}

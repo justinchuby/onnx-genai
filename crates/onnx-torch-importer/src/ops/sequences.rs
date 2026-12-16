@@ -363,7 +363,7 @@ fn lower_getitem(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
                     "getitem index {static_idx} is out of bounds for list of length {n}"
                 )));
             }
-            return Ok(vec![ctx.builder.identity(items[norm as usize])]);
+            return Ok(vec![items[norm as usize]]);
         }
         let promoted = promote_tensor_list(ctx, &items)?;
         let dt = ctx.builder.dtype(promoted[0]);
@@ -393,6 +393,14 @@ fn lower_len(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let val = ctx.arg_to_tensor(arg, "self")?;
     if ctx.builder.is_sequence(val) {
         return Ok(vec![ctx.builder.sequence_length(val)]);
+    }
+    if let Some(n) = ctx
+        .builder
+        .known_shape(val)
+        .and_then(|s| s.first())
+        .and_then(|d| d.as_static())
+    {
+        return Ok(vec![ctx.builder.const_i64(n as i64)]);
     }
     let sh = ctx.builder.shape(val, Some(0), Some(1));
     let empty = ctx.builder.const_i64_vec(&[]);
@@ -549,6 +557,30 @@ fn lower_chunk(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
         ));
     }
 
+    // Static-dim fast path for sequence output: precompute exact chunk sizes directly.
+    if let Some(total) = static_axis_extent(ctx, x, dim) {
+        let sizes_vec = if total == 0 {
+            vec![0i64; chunks as usize]
+        } else {
+            let per_chunk = (total + chunks - 1) / chunks;
+            let mut sizes = Vec::new();
+            let mut rem = total;
+            while rem > 0 {
+                let take = rem.min(per_chunk);
+                sizes.push(take);
+                rem -= take;
+            }
+            sizes
+        };
+        let sizes = ctx.builder.const_i64_vec(&sizes_vec);
+        return Ok(vec![ctx.builder.split_to_sequence(
+            x,
+            Some(sizes),
+            dim,
+            true,
+        )]);
+    }
+
     // Dynamic sequence output: compute per-chunk sizes matching PyTorch chunk semantics.
     let shape = ctx.builder.shape(x, None, None);
     let dim_idx = ctx.builder.const_i64(dim);
@@ -604,6 +636,12 @@ fn lower_unbind(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     Ok(vec![ctx.builder.split_to_sequence(x, None, dim, false)])
 }
 
+fn static_axis_extent(ctx: &LoweringCtx<'_, '_>, x: ValueId, dim: i64) -> Option<i64> {
+    let shape = ctx.builder.known_shape(x)?;
+    let norm = ctx.normalize_axis(dim, shape.len()).ok()? as usize;
+    shape[norm].as_static().map(|n| n as i64)
+}
+
 fn lower_tensor_split_sections(
     ctx: &mut LoweringCtx<'_, '_>,
     x: ValueId,
@@ -616,23 +654,30 @@ fn lower_tensor_split_sections(
         )));
     }
     let dt = ctx.builder.dtype(x);
-    let shape = ctx.builder.shape(x, None, None);
-    let dim_idx = ctx.builder.const_i64(dim);
-    let dim_size = ctx.builder.gather(shape, dim_idx, 0);
-    let sec_v = ctx.builder.const_i64(sections);
-    let base = ctx.builder.div(dim_size, sec_v);
-    let rem = ctx.builder.emit1(
-        "Mod",
-        vec![Some(dim_size), Some(sec_v)],
-        DataType::Int64,
-        Vec::new(),
-    );
-    let zero = ctx.builder.const_i64(0);
-    let one = ctx.builder.const_i64(1);
-    let idx = ctx.builder.range(zero, sec_v, one);
-    let idx_lt_rem = ctx.builder.less(idx, rem);
-    let extra = ctx.builder.cast(idx_lt_rem, DataType::Int64);
-    let sizes = ctx.builder.add(base, extra);
+    let sizes = if let Some(total) = static_axis_extent(ctx, x, dim) {
+        let base = total / sections;
+        let rem = total % sections;
+        let static_sizes: Vec<i64> = (0..sections).map(|i| base + i64::from(i < rem)).collect();
+        ctx.builder.const_i64_vec(&static_sizes)
+    } else {
+        let shape = ctx.builder.shape(x, None, None);
+        let dim_idx = ctx.builder.const_i64(dim);
+        let dim_size = ctx.builder.gather(shape, dim_idx, 0);
+        let sec_v = ctx.builder.const_i64(sections);
+        let base = ctx.builder.div(dim_size, sec_v);
+        let rem = ctx.builder.emit1(
+            "Mod",
+            vec![Some(dim_size), Some(sec_v)],
+            DataType::Int64,
+            Vec::new(),
+        );
+        let zero = ctx.builder.const_i64(0);
+        let one = ctx.builder.const_i64(1);
+        let idx = ctx.builder.range(zero, sec_v, one);
+        let idx_lt_rem = ctx.builder.less(idx, rem);
+        let extra = ctx.builder.cast(idx_lt_rem, DataType::Int64);
+        ctx.builder.add(base, extra)
+    };
 
     if static_tuple_output_count(ctx).is_some() {
         return Ok(ctx.builder.emit(
@@ -657,28 +702,40 @@ fn lower_tensor_split_indices(
     dim: i64,
 ) -> Result<Vec<ValueId>> {
     let dt = ctx.builder.dtype(x);
-    let shape = ctx.builder.shape(x, None, None);
-    let dim_idx = ctx.builder.const_i64(dim);
-    let dim_size = ctx.builder.gather(shape, dim_idx, 0);
-    let zero_scalar = ctx.builder.const_i64(0);
-    let zero_vec = ctx.builder.const_i64_vec(&[0]);
-    let dim_vec = ctx.builder.unsqueeze(dim_size, &[0]);
-
-    let split_sizes = if indices.is_empty() {
-        dim_vec
+    let split_sizes = if let Some(total) = static_axis_extent(ctx, x, dim) {
+        let mut sizes = Vec::with_capacity(indices.len() + 1);
+        let mut prev = 0i64;
+        for &raw in indices {
+            let norm = if raw < 0 { raw + total } else { raw }.clamp(0, total);
+            sizes.push((norm - prev).max(0));
+            prev = norm;
+        }
+        sizes.push((total - prev).max(0));
+        ctx.builder.const_i64_vec(&sizes)
     } else {
-        let raw_idx = ctx.builder.const_i64_vec(indices);
-        // Normalize negative indices against dim_size, then clamp to [0, dim_size].
-        let is_neg = ctx.builder.less(raw_idx, zero_scalar);
-        let shifted = ctx.builder.add(raw_idx, dim_size);
-        let norm_idx = ctx.builder.where_op(is_neg, shifted, raw_idx);
-        let clamped = ctx
-            .builder
-            .clip(norm_idx, Some(zero_scalar), Some(dim_size));
-        let starts = ctx.builder.concat(&[zero_vec, clamped], 0);
-        let ends = ctx.builder.concat(&[clamped, dim_vec], 0);
-        let raw_sizes = ctx.builder.sub(ends, starts);
-        ctx.builder.max2(raw_sizes, zero_scalar)
+        let shape = ctx.builder.shape(x, None, None);
+        let dim_idx = ctx.builder.const_i64(dim);
+        let dim_size = ctx.builder.gather(shape, dim_idx, 0);
+        let zero_scalar = ctx.builder.const_i64(0);
+        let zero_vec = ctx.builder.const_i64_vec(&[0]);
+        let dim_vec = ctx.builder.unsqueeze(dim_size, &[0]);
+
+        if indices.is_empty() {
+            dim_vec
+        } else {
+            let raw_idx = ctx.builder.const_i64_vec(indices);
+            // Normalize negative indices against dim_size, then clamp to [0, dim_size].
+            let is_neg = ctx.builder.less(raw_idx, zero_scalar);
+            let shifted = ctx.builder.add(raw_idx, dim_size);
+            let norm_idx = ctx.builder.where_op(is_neg, shifted, raw_idx);
+            let clamped = ctx
+                .builder
+                .clip(norm_idx, Some(zero_scalar), Some(dim_size));
+            let starts = ctx.builder.concat(&[zero_vec, clamped], 0);
+            let ends = ctx.builder.concat(&[clamped, dim_vec], 0);
+            let raw_sizes = ctx.builder.sub(ends, starts);
+            ctx.builder.max2(raw_sizes, zero_scalar)
+        }
     };
 
     let n = indices.len() + 1;
@@ -780,7 +837,7 @@ fn atleast_nd(ctx: &mut LoweringCtx<'_, '_>, x: ValueId, ndim: usize) -> ValueId
         (3, Some(0)) => ctx.builder.unsqueeze(x, &[0, 1, 2]),
         (3, Some(1)) => ctx.builder.unsqueeze(x, &[0, 2]),
         (3, Some(2)) => ctx.builder.unsqueeze(x, &[2]),
-        _ => ctx.builder.identity(x),
+        _ => x,
     }
 }
 

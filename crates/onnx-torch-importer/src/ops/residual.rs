@@ -179,7 +179,7 @@ fn lower_view_dtype(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
         .ok_or_else(|| ctx.err("aten.view.dtype missing target 'dtype'"))?;
     let source = ctx.builder.dtype(x);
     if source == target {
-        return Ok(vec![ctx.builder.identity(x)]);
+        return Ok(vec![x]);
     }
     if source.byte_size() != target.byte_size() {
         return Err(ctx.err(format!(
@@ -229,13 +229,20 @@ fn lower_nextafter(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
             "aten.nextafter requires Float16/BFloat16/Float32/Float64, got {dt:?}"
         ))
     })?;
-    // Broadcast a and b to their common shape before bit manipulation.
+    // Broadcast only when `av` and `bv` do not already share the same known shape.
     let zero_f = ctx.builder.const_scalar(0.0, dt)?;
-    let bv_zero = ctx.builder.mul(bv, zero_f);
-    let a_b = ctx.builder.add(av, bv_zero);
-    let shape = ctx.builder.shape(a_b, None, None);
-    let a_exp = ctx.builder.expand(av, shape);
-    let b_exp = ctx.builder.expand(bv, shape);
+    let same_shape = match (ctx.builder.known_shape(av), ctx.builder.known_shape(bv)) {
+        (Some(sa), Some(sb)) => sa == sb,
+        _ => false,
+    };
+    let (a_exp, b_exp) = if same_shape {
+        (av, bv)
+    } else {
+        let bv_zero = ctx.builder.mul(bv, zero_f);
+        let a_b = ctx.builder.add(av, bv_zero);
+        let shape = ctx.builder.shape(a_b, None, None);
+        (ctx.builder.expand(av, shape), ctx.builder.expand(bv, shape))
+    };
 
     let a_bits = ctx.builder.bit_cast(a_exp, int_dt);
     let zero_i = ctx.builder.const_int_scalar(0, int_dt)?;
@@ -256,11 +263,9 @@ fn lower_nextafter(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let a_is_zero = ctx.builder.equal(a_exp, zero_f);
     let a_is_neg = ctx.builder.less(a_bits, zero_i);
     let up = ctx.builder.less(a_exp, b_exp);
-    // For positive numbers: moving up adds 1, moving down subtracts 1.
-    // For negative numbers (sign-magnitude): moving up (toward 0) subtracts 1, moving down adds 1.
-    let step_pos = ctx.builder.where_op(up, one_i, neg_one_i);
-    let step_neg = ctx.builder.where_op(up, neg_one_i, one_i);
-    let step = ctx.builder.where_op(a_is_neg, step_neg, step_pos);
+    // Positive values step +1 when moving up, -1 down; negative (sign-magnitude) reverse that.
+    let inc_bits = ctx.builder.xor(a_is_neg, up);
+    let step = ctx.builder.where_op(inc_bits, one_i, neg_one_i);
     let nonzero_next_bits = ctx.builder.add(a_bits, step);
 
     let zero_next_bits = ctx.builder.where_op(up, one_i, neg_subnormal_i);
@@ -299,7 +304,7 @@ fn lower_logcumsumexp(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let x = ctx.tensor_arg("self", 0)?;
     let dim = ctx.int_arg("dim", 1, None)?;
     if ctx.builder.rank(x) == Some(0) {
-        return Ok(vec![ctx.builder.identity(x)]);
+        return Ok(vec![x]);
     }
     Ok(vec![ctx.builder.log_cum_sum_exp(x, dim)])
 }
@@ -569,6 +574,30 @@ fn lower_diag(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
             let abs_d = diag.abs();
             let row_off = (-diag).max(0);
             let col_off = diag.max(0);
+            if let Some(len) = ctx
+                .builder
+                .known_shape(x)
+                .and_then(|s| s.first())
+                .and_then(|d| d.as_static())
+                .map(|n| n as i64)
+            {
+                let side = len + abs_d;
+                let mat_shape = ctx.builder.const_i64_vec(&[side, side]);
+                let zeros = ctx.builder.constant_of_shape_int(mat_shape, 0, dt)?;
+                let mut coord_bytes = Vec::with_capacity(len as usize * 16);
+                for k in 0..len {
+                    coord_bytes.extend_from_slice(&(k + row_off).to_le_bytes());
+                    coord_bytes.extend_from_slice(&(k + col_off).to_le_bytes());
+                }
+                let coords = ctx
+                    .builder
+                    .constant_tensor(onnx_runtime_ir::TensorData::from_raw(
+                        DataType::Int64,
+                        vec![len as usize, 2],
+                        coord_bytes,
+                    ));
+                return Ok(vec![ctx.builder.scatter_nd(zeros, coords, x, None)]);
+            }
             let len_1d = ctx.builder.shape(x, Some(0), Some(1));
             let abs_d_v = ctx.builder.const_i64_vec(&[abs_d]);
             let side_1d = ctx.builder.add(len_1d, abs_d_v);
@@ -610,6 +639,34 @@ fn extract_diagonal_last2(
         .builder
         .rank(x)
         .ok_or_else(|| ctx.err("diagonal extraction requires known input rank >= 2"))?;
+
+    // Static-matrix fast path: precompute flat shape + gather index vector (2 nodes total!).
+    if let Some(sh) = ctx.builder.known_shape(x)
+        && let (Some(m), Some(n)) = (
+            sh[rank - 2].as_static().map(|v| v as i64),
+            sh[rank - 1].as_static().map(|v| v as i64),
+        )
+    {
+        let (row_start, col_start, diag_len) = if offset >= 0 {
+            (0i64, offset, m.min((n - offset).max(0)))
+        } else {
+            (-offset, 0i64, (m + offset).max(0).min(n))
+        };
+        let flat_shape = if rank == 2 {
+            ctx.builder.const_i64_vec(&[m * n])
+        } else {
+            let mut dims = vec![0i64; rank - 1];
+            dims[rank - 2] = m * n;
+            ctx.builder.const_i64_vec(&dims)
+        };
+        let x_flat = ctx.builder.reshape(x, flat_shape, false);
+        let indices: Vec<i64> = (0..diag_len)
+            .map(|k| row_start * n + col_start + k * (n + 1))
+            .collect();
+        let gather_idx = ctx.builder.const_i64_vec(&indices);
+        return Ok(ctx.builder.gather(x_flat, gather_idx, (rank - 2) as i64));
+    }
+
     let m_1d = ctx
         .builder
         .shape(x, Some((rank - 2) as i64), Some((rank - 1) as i64));
@@ -857,19 +914,48 @@ fn lower_bincount(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let minlength = ctx.int_arg("minlength", 2, Some(0))?;
 
     let x_i64 = ctx.builder.cast(x, DataType::Int64);
-    let zero_1d = ctx.builder.const_i64_vec(&[0]);
-    let one_1d = ctx.builder.const_i64_vec(&[1]);
-    let zero_s = ctx.builder.const_i64(0);
+    let static_len = ctx
+        .builder
+        .known_shape(x_i64)
+        .and_then(|s| s.first())
+        .and_then(|d| d.as_static());
 
-    let padded = ctx.builder.concat(&[x_i64, zero_1d], 0);
-    let max_s = ctx.builder.reduce("ReduceMax", padded, None, false, false);
-    let max_1d = ctx.builder.unsqueeze(max_s, &[0]);
-    let x_size = ctx.builder.size(x_i64);
-    let has_elems = ctx.builder.greater(x_size, zero_s);
-    let non_empty_s = ctx.builder.cast(has_elems, DataType::Int64);
-    let non_empty_1d = ctx.builder.unsqueeze(non_empty_s, &[0]);
-    let max_plus_one = ctx.builder.add(max_1d, one_1d);
-    let mut depth = ctx.builder.mul(max_plus_one, non_empty_1d);
+    // Static empty input: emit ConstantOfShape([minlength], 0) directly (1 node).
+    if static_len == Some(0) {
+        let depth = ctx.builder.const_i64_vec(&[minlength.max(0)]);
+        if let Some(w) = weights {
+            let w_dt = match ctx.builder.dtype(w) {
+                DataType::Float32 => DataType::Float32,
+                _ => DataType::Float64,
+            };
+            return Ok(vec![ctx.builder.constant_of_shape(depth, 0.0, w_dt)?]);
+        }
+        return Ok(vec![ctx.builder.constant_of_shape_int(
+            depth,
+            0,
+            DataType::Int64,
+        )?]);
+    }
+
+    let one_1d = ctx.builder.const_i64_vec(&[1]);
+    let mut depth = if static_len.is_some_and(|n| n > 0) {
+        // Static non-empty input: skip Concat([x, 0]) and Size/Greater/Mul empty guards.
+        let max_s = ctx.builder.reduce("ReduceMax", x_i64, None, false, false);
+        let max_1d = ctx.builder.unsqueeze(max_s, &[0]);
+        ctx.builder.add(max_1d, one_1d)
+    } else {
+        let zero_1d = ctx.builder.const_i64_vec(&[0]);
+        let zero_s = ctx.builder.const_i64(0);
+        let padded = ctx.builder.concat(&[x_i64, zero_1d], 0);
+        let max_s = ctx.builder.reduce("ReduceMax", padded, None, false, false);
+        let max_1d = ctx.builder.unsqueeze(max_s, &[0]);
+        let x_size = ctx.builder.size(x_i64);
+        let has_elems = ctx.builder.greater(x_size, zero_s);
+        let non_empty_s = ctx.builder.cast(has_elems, DataType::Int64);
+        let non_empty_1d = ctx.builder.unsqueeze(non_empty_s, &[0]);
+        let max_plus_one = ctx.builder.add(max_1d, one_1d);
+        ctx.builder.mul(max_plus_one, non_empty_1d)
+    };
     if minlength > 0 {
         let minlen_v = ctx.builder.const_i64_vec(&[minlength]);
         depth = ctx.builder.max2(depth, minlen_v);
@@ -944,15 +1030,22 @@ fn lower_histc(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let in_bounds = ctx.builder.and(in_lo, in_hi);
     let valid = ctx.builder.and(in_bounds, not_nan);
 
-    let span = ctx.builder.sub(hi, lo);
-    let eps = ctx.builder.const_f32(1e-30);
-    let zero_f = ctx.builder.const_f32(0.0);
-    let span_is_zero = ctx.builder.equal(span, zero_f);
-    let safe_span = ctx.builder.where_op(span_is_zero, eps, span);
-    let bins_f = ctx.builder.const_f32(bins as f32);
     let offset_x = ctx.builder.sub(flat_f, lo);
-    let norm = ctx.builder.div(offset_x, safe_span);
-    let norm_scaled = ctx.builder.mul(norm, bins_f);
+    let norm_scaled = if (min_v - max_v).abs() > 0.0 {
+        let inv_step = ctx
+            .builder
+            .const_f32((bins as f64 / (max_v - min_v)) as f32);
+        ctx.builder.mul(offset_x, inv_step)
+    } else {
+        let span = ctx.builder.sub(hi, lo);
+        let eps = ctx.builder.const_f32(1e-30);
+        let zero_f = ctx.builder.const_f32(0.0);
+        let span_is_zero = ctx.builder.equal(span, zero_f);
+        let safe_span = ctx.builder.where_op(span_is_zero, eps, span);
+        let bins_f = ctx.builder.const_f32(bins as f32);
+        let norm = ctx.builder.div(offset_x, safe_span);
+        ctx.builder.mul(norm, bins_f)
+    };
     let scaled = ctx.builder.floor(norm_scaled);
     let bin_i = ctx.builder.cast(scaled, DataType::Int64);
     let zero_i = ctx.builder.const_i64(0);
@@ -1036,9 +1129,20 @@ fn lower_kthvalue(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
 fn lower_median_all(ctx: &mut LoweringCtx<'_, '_>, ignore_nan: bool) -> Result<Vec<ValueId>> {
     let x = ctx.tensor_arg("self", 0)?;
     let dt = ctx.builder.dtype(x);
-    let neg1 = ctx.builder.const_i64_vec(&[-1]);
-    let flat = ctx.builder.reshape(x, neg1, false);
-    let n_1d = ctx.builder.shape(flat, None, None);
+    let flat = if ctx.builder.rank(x) == Some(1) {
+        x
+    } else {
+        let neg1 = ctx.builder.const_i64_vec(&[-1]);
+        ctx.builder.reshape(x, neg1, false)
+    };
+    let static_numel: Option<i64> = ctx.builder.known_shape(x).and_then(|sh| {
+        sh.iter()
+            .try_fold(1i64, |acc, d| acc.checked_mul(d.as_static()? as i64))
+    });
+    let n_1d = match static_numel {
+        Some(n) => ctx.builder.const_i64_vec(&[n]),
+        None => ctx.builder.shape(flat, None, None),
+    };
 
     let (sort_input, valid_count) = if ignore_nan && dt.is_float() {
         let is_nan = ctx
@@ -1051,27 +1155,57 @@ fn lower_median_all(ctx: &mut LoweringCtx<'_, '_>, ignore_nan: bool) -> Result<V
         let cnt = ctx
             .builder
             .reduce("ReduceSum", not_nan_i, None, false, false);
-        (replaced, cnt)
+        (replaced, Some(cnt))
     } else {
-        let ax0 = ctx.builder.const_i64_vec(&[0]);
-        let n_s = ctx.builder.squeeze(n_1d, Some(ax0));
-        (flat, n_s)
+        (flat, None)
     };
 
     let (sorted_vals, _) = topk_sorted(ctx, sort_input, n_1d, 0, false);
-    let one = ctx.builder.const_i64(1);
-    let two = ctx.builder.const_i64(2);
-    let safe_cnt = ctx.builder.max2(valid_count, one);
-    let safe_cnt_m1 = ctx.builder.sub(safe_cnt, one);
-    let mid_idx = ctx.builder.div(safe_cnt_m1, two);
+    let mid_idx = match (valid_count, static_numel) {
+        (None, Some(n)) => ctx.builder.const_i64((n.max(1) - 1) / 2),
+        (Some(cnt), _) => {
+            let one = ctx.builder.const_i64(1);
+            let two = ctx.builder.const_i64(2);
+            let safe_cnt = ctx.builder.max2(cnt, one);
+            let safe_cnt_m1 = ctx.builder.sub(safe_cnt, one);
+            ctx.builder.div(safe_cnt_m1, two)
+        }
+        (None, None) => {
+            let ax0 = ctx.builder.const_i64_vec(&[0]);
+            let n_s = ctx.builder.squeeze(n_1d, Some(ax0));
+            let one = ctx.builder.const_i64(1);
+            let two = ctx.builder.const_i64(2);
+            let safe_cnt = ctx.builder.max2(n_s, one);
+            let safe_cnt_m1 = ctx.builder.sub(safe_cnt, one);
+            ctx.builder.div(safe_cnt_m1, two)
+        }
+    };
     let val = ctx.builder.gather(sorted_vals, mid_idx, 0);
-    if ignore_nan && dt.is_float() {
+    if let Some(cnt) = valid_count {
         let zero = ctx.builder.const_i64(0);
-        let all_nan = ctx.builder.equal(valid_count, zero);
+        let all_nan = ctx.builder.equal(cnt, zero);
         let nan_s = ctx.builder.const_scalar(f64::NAN, dt)?;
         return Ok(vec![ctx.builder.where_op(all_nan, nan_s, val)]);
     }
     Ok(vec![val])
+}
+
+fn axis_extent_1d(
+    ctx: &mut LoweringCtx<'_, '_>,
+    x: ValueId,
+    norm_dim: i64,
+) -> (Option<i64>, ValueId) {
+    let static_dim = ctx
+        .builder
+        .known_shape(x)
+        .and_then(|s| s.get(norm_dim as usize))
+        .and_then(|d| d.as_static())
+        .map(|n| n as i64);
+    let dim_1d = match static_dim {
+        Some(n) => ctx.builder.const_i64_vec(&[n]),
+        None => ctx.builder.shape(x, Some(norm_dim), Some(norm_dim + 1)),
+    };
+    (static_dim, dim_1d)
 }
 
 /// Lower `aten.median.dim` and `aten.nanmedian.dim` -> `(values, indices)`.
@@ -1085,7 +1219,7 @@ fn lower_median_dim(ctx: &mut LoweringCtx<'_, '_>, ignore_nan: bool) -> Result<V
         .rank(x)
         .ok_or_else(|| ctx.err("aten.median.dim requires known input rank"))?;
     let norm_dim = ctx.normalize_axis(dim, rank)?;
-    let dim_1d = ctx.builder.shape(x, Some(norm_dim), Some(norm_dim + 1));
+    let (static_dim, dim_1d) = axis_extent_1d(ctx, x, norm_dim);
 
     let (sort_input, valid_count_keep) = if ignore_nan && dt.is_float() {
         let is_nan = ctx
@@ -1128,10 +1262,15 @@ fn lower_median_dim(ctx: &mut LoweringCtx<'_, '_>, ignore_nan: bool) -> Result<V
             )
         }
     } else {
-        let ax0 = ctx.builder.const_i64_vec(&[0]);
-        let dim_s = ctx.builder.squeeze(dim_1d, Some(ax0));
-        let dim_m1 = ctx.builder.sub(dim_s, one);
-        let mid_idx = ctx.builder.div(dim_m1, two);
+        let mid_idx = match static_dim {
+            Some(n) => ctx.builder.const_i64((n.max(1) - 1) / 2),
+            None => {
+                let ax0 = ctx.builder.const_i64_vec(&[0]);
+                let dim_s = ctx.builder.squeeze(dim_1d, Some(ax0));
+                let dim_m1 = ctx.builder.sub(dim_s, one);
+                ctx.builder.div(dim_m1, two)
+            }
+        };
         let mut v = ctx.builder.gather(sorted_vals, mid_idx, norm_dim);
         let mut i = ctx.builder.gather(sorted_inds, mid_idx, norm_dim);
         if keepdim {
@@ -1154,7 +1293,7 @@ fn lower_mode(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
         .rank(x)
         .ok_or_else(|| ctx.err("aten.mode requires known input rank"))?;
     let norm_dim = ctx.normalize_axis(dim, rank)?;
-    let dim_1d = ctx.builder.shape(x, Some(norm_dim), Some(norm_dim + 1));
+    let (_, dim_1d) = axis_extent_1d(ctx, x, norm_dim);
 
     // Sort ascending along `norm_dim` so ties pick the smallest value (matching PyTorch `torch.mode`).
     let (s_vals, s_inds) = topk_sorted(ctx, x, dim_1d, norm_dim, false);
@@ -1209,7 +1348,7 @@ fn lower_argsort(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<Valu
         .rank(x)
         .ok_or_else(|| ctx.err("aten.argsort requires known input rank"))?;
     let norm_dim = ctx.normalize_axis(dim, rank)?;
-    let dim_1d = ctx.builder.shape(x, Some(norm_dim), Some(norm_dim + 1));
+    let (_, dim_1d) = axis_extent_1d(ctx, x, norm_dim);
     let (_, inds) = topk_sorted(ctx, x, dim_1d, norm_dim, descending);
     Ok(vec![inds])
 }
@@ -1358,14 +1497,27 @@ fn lower_complex(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let imag = ctx.tensor_arg("imag", 1)?;
     let dt = ctx.builder.dtype(real);
     let imag_c = ctx.builder.cast(imag, dt);
-    let zero = ctx.builder.const_scalar(0.0, dt)?;
-    let imag_zero = ctx.builder.mul(imag_c, zero);
-    let b_ref = ctx.builder.add(real, imag_zero);
-    let b_sh = ctx.builder.shape(b_ref, None, None);
-    let r_exp = ctx.builder.expand(real, b_sh);
-    let i_exp = ctx.builder.expand(imag_c, b_sh);
-    let r_u = ctx.builder.unsqueeze(r_exp, &[-1]);
-    let i_u = ctx.builder.unsqueeze(i_exp, &[-1]);
+    let same_shape = match (
+        ctx.builder.known_shape(real),
+        ctx.builder.known_shape(imag_c),
+    ) {
+        (Some(sr), Some(si)) => sr == si,
+        _ => false,
+    };
+    let (r_ready, i_ready) = if same_shape {
+        (real, imag_c)
+    } else {
+        let zero = ctx.builder.const_scalar(0.0, dt)?;
+        let imag_zero = ctx.builder.mul(imag_c, zero);
+        let b_ref = ctx.builder.add(real, imag_zero);
+        let b_sh = ctx.builder.shape(b_ref, None, None);
+        (
+            ctx.builder.expand(real, b_sh),
+            ctx.builder.expand(imag_c, b_sh),
+        )
+    };
+    let r_u = ctx.builder.unsqueeze(r_ready, &[-1]);
+    let i_u = ctx.builder.unsqueeze(i_ready, &[-1]);
     let out = ctx.builder.concat(&[r_u, i_u], -1);
     ctx.builder.mark_complex(out);
     Ok(vec![out])

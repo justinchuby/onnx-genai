@@ -230,6 +230,35 @@ fn im2col_axis_indices(
     ctx.builder.add(block_starts_2d, kernel_grid_2d)
 }
 
+fn im2col_static_indices(
+    ctx: &mut LoweringCtx<'_, '_>,
+    input_d: i64,
+    kernel_d: i64,
+    dilation_d: i64,
+    padding_d: i64,
+    stride_d: i64,
+) -> Option<(ValueId, i64)> {
+    let blocks_d = input_d + 2 * padding_d - dilation_d * (kernel_d - 1);
+    if blocks_d <= 0 || stride_d <= 0 || kernel_d <= 0 {
+        return None;
+    }
+    let out_d = (blocks_d - 1) / stride_d + 1;
+    let mut bytes = Vec::with_capacity((kernel_d * out_d) as usize * 8);
+    for k in 0..kernel_d {
+        let k_off = k * dilation_d;
+        for b in 0..out_d {
+            let idx = b * stride_d + k_off;
+            bytes.extend_from_slice(&idx.to_le_bytes());
+        }
+    }
+    let tensor = onnx_runtime_ir::TensorData::from_raw(
+        DataType::Int64,
+        vec![kernel_d as usize, out_d as usize],
+        bytes,
+    );
+    Some((ctx.builder.constant_tensor(tensor), out_d))
+}
+
 fn lower_im2col(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let mut x = ctx.tensor_arg("self", 0)?;
     let kernel_size = ctx
@@ -243,7 +272,11 @@ fn lower_im2col(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
         .unwrap_or_else(|| vec![0, 0]);
     let stride = ctx.opt_ints_arg("stride", 4)?.unwrap_or_else(|| vec![1, 1]);
 
-    // Handle 3-D unbatched `[C, H, W]` input cleanly by unsqueezing batch dim and squeezing back.
+    // Capture static spatial/channel dims before any unsqueeze so static inputs emit 4 nodes total.
+    let orig_dims: Option<Vec<Option<i64>>> = ctx
+        .builder
+        .known_shape(x)
+        .map(|s| s.iter().map(|d| d.as_static().map(|n| n as i64)).collect());
     let unbatched = ctx.builder.rank(x) == Some(3);
     if unbatched {
         x = ctx.builder.unsqueeze(x, &[0]);
@@ -254,18 +287,32 @@ fn lower_im2col(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let [ph, pw] = expand_pair(&padding, 0);
     let [sh, sw] = expand_pair(&stride, 1);
 
-    let shape = ctx.builder.shape(x, None, None);
-    let idx0 = ctx.builder.const_i64(0);
-    let idx1 = ctx.builder.const_i64(1);
-    let idx2 = ctx.builder.const_i64(2);
-    let idx3 = ctx.builder.const_i64(3);
-    let n_dim = ctx.builder.gather(shape, idx0, 0);
-    let c_dim = ctx.builder.gather(shape, idx1, 0);
-    let h_dim = ctx.builder.gather(shape, idx2, 0);
-    let w_dim = ctx.builder.gather(shape, idx3, 0);
+    let (static_n, static_c, static_h, static_w) = match orig_dims.as_deref() {
+        Some([c, h, w]) if unbatched => (Some(1), *c, *h, *w),
+        Some([n, c, h, w]) => (*n, *c, *h, *w),
+        _ => (None, None, None, None),
+    };
 
-    let row_indices = im2col_axis_indices(ctx, h_dim, kh, dh, ph, sh);
-    let col_indices = im2col_axis_indices(ctx, w_dim, kw, dw, pw, sw);
+    let (row_indices, static_oh) =
+        match static_h.and_then(|h| im2col_static_indices(ctx, h, kh, dh, ph, sh)) {
+            Some((t, oh)) => (t, Some(oh)),
+            None => {
+                let shape = ctx.builder.shape(x, None, None);
+                let idx2 = ctx.builder.const_i64(2);
+                let h_dim = ctx.builder.gather(shape, idx2, 0);
+                (im2col_axis_indices(ctx, h_dim, kh, dh, ph, sh), None)
+            }
+        };
+    let (col_indices, static_ow) =
+        match static_w.and_then(|w| im2col_static_indices(ctx, w, kw, dw, pw, sw)) {
+            Some((t, ow)) => (t, Some(ow)),
+            None => {
+                let shape = ctx.builder.shape(x, None, None);
+                let idx3 = ctx.builder.const_i64(3);
+                let w_dim = ctx.builder.gather(shape, idx3, 0);
+                (im2col_axis_indices(ctx, w_dim, kw, dw, pw, sw), None)
+            }
+        };
 
     let padded = if ph == 0 && pw == 0 {
         x
@@ -280,18 +327,33 @@ fn lower_im2col(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let g2 = ctx.builder.gather(g1, col_indices, 4);
     let transposed = ctx.builder.transpose(g2, vec![0, 1, 2, 4, 3, 5]);
 
-    let khkw = ctx.builder.const_i64(kh * kw);
-    let c_unfolded = ctx.builder.mul(c_dim, khkw);
-    let n_1d = ctx.builder.unsqueeze(n_dim, &[0]);
-    let c_1d = ctx.builder.unsqueeze(c_unfolded, &[0]);
-    let neg1 = ctx.builder.const_i64_vec(&[-1]);
-    let out_shape = ctx.builder.concat(&[n_1d, c_1d, neg1], 0);
-    let mut out = ctx.builder.reshape(transposed, out_shape, false);
-    if unbatched {
-        let ax0 = ctx.builder.const_i64_vec(&[0]);
-        out = ctx.builder.squeeze(out, Some(ax0));
-    }
-    Ok(vec![out])
+    let out_shape = match (static_n, static_c, static_oh, static_ow) {
+        (Some(n), Some(c), Some(oh), Some(ow)) => {
+            if unbatched {
+                ctx.builder.const_i64_vec(&[c * kh * kw, oh * ow])
+            } else {
+                ctx.builder.const_i64_vec(&[n, c * kh * kw, oh * ow])
+            }
+        }
+        _ => {
+            let shape = ctx.builder.shape(x, None, None);
+            let idx0 = ctx.builder.const_i64(0);
+            let idx1 = ctx.builder.const_i64(1);
+            let n_dim = ctx.builder.gather(shape, idx0, 0);
+            let c_dim = ctx.builder.gather(shape, idx1, 0);
+            let khkw = ctx.builder.const_i64(kh * kw);
+            let c_unfolded = ctx.builder.mul(c_dim, khkw);
+            let c_1d = ctx.builder.unsqueeze(c_unfolded, &[0]);
+            let neg1 = ctx.builder.const_i64_vec(&[-1]);
+            if unbatched {
+                ctx.builder.concat(&[c_1d, neg1], 0)
+            } else {
+                let n_1d = ctx.builder.unsqueeze(n_dim, &[0]);
+                ctx.builder.concat(&[n_1d, c_1d, neg1], 0)
+            }
+        }
+    };
+    Ok(vec![ctx.builder.reshape(transposed, out_shape, false)])
 }
 
 /// Lower the full `aten.upsample_*` / `aten._upsample_*` family onto opset 29 `Resize`
