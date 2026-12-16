@@ -138,7 +138,7 @@ impl Kernel for AddKernel {
         // Empty results still validate dtype/broadcast semantics in the
         // general walk, without forming typed slices from zero-size backing.
         let has_elements = outputs[0].numel() != 0;
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(miri)))]
         if has_elements && add_vdsp_f32(inputs, &mut outputs[0])? {
             ADD_VDSP_TEST_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Ok(());
@@ -184,7 +184,7 @@ fn add_typed<T: NumericElem>(inputs: &[TensorView], outputs: &mut [TensorMut]) -
 /// Contiguous f32 same-shape elementwise Add using Accelerate's vDSP_vadd.
 /// Returns `Ok(true)` when the fast path ran, `Ok(false)` when conditions
 /// are not met and the caller should fall through.
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(miri)))]
 fn add_vdsp_f32(inputs: &[TensorView], output: &mut TensorMut) -> Result<bool> {
     use crate::dtype::to_dense_f32_widen;
 
@@ -199,25 +199,32 @@ fn add_vdsp_f32(inputs: &[TensorView], output: &mut TensorMut) -> Result<bool> {
     {
         return Ok(false);
     }
+    let n = output.numel();
+    let Some(bytes) = n.checked_mul(std::mem::size_of::<f32>()) else {
+        return Ok(false);
+    };
     // Alias check: vDSP_vadd supports exact-start in-place (C == A or C == B);
     // reject only partial overlaps.
     let output_start = output.data_ptr_mut::<u8>() as usize;
-    let output_end = output_start.saturating_add(output.byte_size());
-    if inputs.iter().any(|input| {
-        let start = input.data_ptr::<u8>() as usize;
-        let end = start.saturating_add(input.byte_size());
-        output_start < end && start < output_end && start != output_start
-    }) {
+    let Some(output_end) = output_start.checked_add(bytes) else {
         return Ok(false);
+    };
+    for input in inputs {
+        let start = input.data_ptr::<u8>() as usize;
+        let Some(end) = start.checked_add(bytes) else {
+            return Ok(false);
+        };
+        if output_start < end && start < output_end && start != output_start {
+            return Ok(false);
+        }
     }
-    let n = output.numel();
     let out_ptr = output.data_ptr_mut::<f32>();
-    if !out_ptr.is_aligned() {
+    if out_ptr.is_null() || !out_ptr.is_aligned() {
         return Ok(false);
     }
     let lhs_ptr = inputs[0].data_ptr::<f32>();
     let rhs_ptr = inputs[1].data_ptr::<f32>();
-    if lhs_ptr.is_aligned() && rhs_ptr.is_aligned() {
+    if !lhs_ptr.is_null() && !rhs_ptr.is_null() && lhs_ptr.is_aligned() && rhs_ptr.is_aligned() {
         // SAFETY: AddKernel::execute validated host-accessible contiguous f32
         // storage for both inputs and output with equal shapes, alignment, and
         // non-aliasing above.
@@ -236,7 +243,7 @@ fn add_vdsp_f32(inputs: &[TensorView], output: &mut TensorMut) -> Result<bool> {
     Ok(true)
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(miri)))]
 #[link(name = "Accelerate", kind = "framework")]
 unsafe extern "C" {
     fn vDSP_vadd(
@@ -394,7 +401,7 @@ mod tests {
 
     // ─── Dispatch reachability ───────────────────────────────────────────
 
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(miri)))]
     #[test]
     fn add_contiguous_f32_same_shape_uses_vdsp() {
         use std::sync::atomic::Ordering;
@@ -416,31 +423,75 @@ mod tests {
 
     #[test]
     fn add_suffix_broadcast_reaches_native_dense_in_every_build() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
         use std::sync::atomic::Ordering;
         let before = super::ADD_DENSE_TEST_HITS.load(Ordering::Relaxed);
-        let a = Owned::f32(&[2, 3], &[1., 2., 3., 4., 5., 6.]);
-        let b = Owned::f32(&[3], &[10., 20., 30.]);
-        let mut output = Owned::zeros_f32(&[2, 3]);
-        AddKernel
-            .execute(&[a.view(), b.view()], &mut [output.view_mut()])
-            .unwrap();
+        let a = [1.0f32, 2., 3., 4., 5., 6.];
+        let b = [10.0f32, 20., 30.];
+        let mut output = [std::mem::MaybeUninit::<f32>::uninit(); 6];
+        let av = TensorView::new(
+            DevicePtr(a.as_ptr().cast()),
+            DataType::Float32,
+            &[2, 3],
+            &[3, 1],
+            DeviceId::cpu(),
+        );
+        let bv = TensorView::new(
+            DevicePtr(b.as_ptr().cast()),
+            DataType::Float32,
+            &[3],
+            &[1],
+            DeviceId::cpu(),
+        );
+        let ov = TensorMut::new(
+            DevicePtrMut(output.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[2, 3],
+            &[3, 1],
+            DeviceId::cpu(),
+        );
+        AddKernel.execute(&[av, bv], &mut [ov]).unwrap();
         assert!(super::ADD_DENSE_TEST_HITS.load(Ordering::Relaxed) > before);
-        assert_eq!(output.to_f32(), vec![11., 22., 33., 14., 25., 36.]);
+        let got: [f32; 6] = output.map(|slot| unsafe { slot.assume_init() });
+        assert_eq!(got, [11., 22., 33., 14., 25., 36.]);
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[cfg(not(all(any(target_os = "macos", target_os = "ios"), not(miri))))]
     #[test]
     fn add_contiguous_f32_same_shape_uses_native_dense() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
         use std::sync::atomic::Ordering;
         let before = super::ADD_DENSE_TEST_HITS.load(Ordering::Relaxed);
-        let a = Owned::f32(&[3], &[1., 2., 3.]);
-        let b = Owned::f32(&[3], &[10., 20., 30.]);
-        let mut output = Owned::zeros_f32(&[3]);
-        AddKernel
-            .execute(&[a.view(), b.view()], &mut [output.view_mut()])
-            .unwrap();
+        let a = [1.0f32, 2., 3.];
+        let b = [10.0f32, 20., 30.];
+        let mut output = [std::mem::MaybeUninit::<f32>::uninit(); 3];
+        let av = TensorView::new(
+            DevicePtr(a.as_ptr().cast()),
+            DataType::Float32,
+            &[3],
+            &[1],
+            DeviceId::cpu(),
+        );
+        let bv = TensorView::new(
+            DevicePtr(b.as_ptr().cast()),
+            DataType::Float32,
+            &[3],
+            &[1],
+            DeviceId::cpu(),
+        );
+        let ov = TensorMut::new(
+            DevicePtrMut(output.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[3],
+            &[1],
+            DeviceId::cpu(),
+        );
+        AddKernel.execute(&[av, bv], &mut [ov]).unwrap();
         assert!(super::ADD_DENSE_TEST_HITS.load(Ordering::Relaxed) > before);
-        assert_eq!(output.to_f32(), vec![11., 22., 33.]);
+        let got: [f32; 3] = output.map(|slot| unsafe { slot.assume_init() });
+        assert_eq!(got, [11., 22., 33.]);
     }
 
     #[test]

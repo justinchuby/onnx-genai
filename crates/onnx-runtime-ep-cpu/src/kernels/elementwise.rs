@@ -18,6 +18,7 @@
 use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
 use onnx_runtime_ir::modulo::ModMode;
 use onnx_runtime_ir::{DataType, Node};
+use std::mem::MaybeUninit;
 
 use super::add::{broadcast_apply, require_same_dtype};
 use super::check_arity;
@@ -318,6 +319,42 @@ impl Kernel for BinaryKernel {
     }
 }
 
+#[inline]
+fn has_negative_stride(shape: &[usize], strides: &[i64]) -> bool {
+    shape
+        .iter()
+        .zip(strides)
+        .any(|(&dim, &stride)| dim > 1 && stride < 0)
+}
+
+#[inline]
+fn checked_host_byte_range(
+    ptr: *const u8,
+    elements: usize,
+    elem_size: usize,
+) -> Option<core::ops::Range<usize>> {
+    let bytes = elements.checked_mul(elem_size)?;
+    let start = ptr as usize;
+    let end = start.checked_add(bytes)?;
+    Some(start..end)
+}
+
+#[inline]
+fn float_dtype_layout(dtype: DataType) -> Option<(usize, usize)> {
+    match dtype {
+        DataType::Float32 => Some((size_of::<f32>(), align_of::<f32>())),
+        DataType::Float64 => Some((size_of::<f64>(), align_of::<f64>())),
+        DataType::Float16 => Some((size_of::<half::f16>(), align_of::<half::f16>())),
+        DataType::BFloat16 => Some((size_of::<half::bf16>(), align_of::<half::bf16>())),
+        _ => None,
+    }
+}
+
+#[inline]
+fn ptr_valid_for_nonempty(ptr: *const u8, align: usize) -> bool {
+    !ptr.is_null() && (ptr as usize).is_multiple_of(align)
+}
+
 /// Fast path for strictly-binary `Sub`/`Mul`/`Div` when both operands and the
 /// output share one contiguous shape (no broadcasting) and do not alias. This
 /// is the common decode-time case (SwiGLU `gate * up`, residual `Sub`, etc.) and
@@ -330,6 +367,9 @@ impl Kernel for BinaryKernel {
 /// every numeric dtype (f16/bf16 previously fell to the slow path since the old
 /// fast path was f32-only).
 fn binary_contiguous(op: BinOp, inputs: &[TensorView], output: &mut TensorMut) -> bool {
+    let Some((elem_size, elem_align)) = float_dtype_layout(output.dtype) else {
+        return false;
+    };
     if inputs.len() != 2
         || inputs[0].dtype != output.dtype
         || inputs[1].dtype != output.dtype
@@ -337,24 +377,43 @@ fn binary_contiguous(op: BinOp, inputs: &[TensorView], output: &mut TensorMut) -
         || inputs[1].shape != output.shape
         || inputs[0].strides != output.strides
         || inputs[1].strides != output.strides
+        || !output.device.is_host_accessible()
+        || !inputs[0].device.is_host_accessible()
+        || !inputs[1].device.is_host_accessible()
+        || output.validate().is_err()
+        || inputs[0].validate().is_err()
+        || inputs[1].validate().is_err()
         || !onnx_runtime_ir::is_dense(output.shape, output.strides)
+        || has_negative_stride(output.shape, output.strides)
     {
         return false;
     }
 
     let n = output.numel();
-    let bytes = output.byte_size();
-    let output_start = output.data_ptr_mut::<u8>() as usize;
-    let output_end = output_start.saturating_add(bytes);
+    if n == 0 {
+        return true;
+    }
+    let output_ptr = output.data_ptr_mut::<u8>();
+    if !ptr_valid_for_nonempty(output_ptr.cast_const(), elem_align) {
+        return false;
+    }
+    let Some(output_range) = checked_host_byte_range(output_ptr.cast_const(), n, elem_size) else {
+        return false;
+    };
     // Exact-start overlap (`input_start == output_start`) is safe for
     // elementwise loops because element `i` is read before `out[i]` is written;
     // reject only partial overlaps.
     let mut exact_alias = false;
     for input in inputs {
-        let input_start = input.data_ptr::<u8>() as usize;
-        let input_end = input_start.saturating_add(bytes);
-        if output_start < input_end && input_start < output_end {
-            if input_start == output_start {
+        let input_ptr = input.data_ptr::<u8>();
+        if !ptr_valid_for_nonempty(input_ptr, elem_align) {
+            return false;
+        }
+        let Some(input_range) = checked_host_byte_range(input_ptr, n, elem_size) else {
+            return false;
+        };
+        if output_range.start < input_range.end && input_range.start < output_range.end {
+            if input_range.start == output_range.start {
                 exact_alias = true;
             } else {
                 return false;
@@ -388,85 +447,90 @@ fn binary_contiguous_typed<T: NumericElem>(
     // DRAM-bound binary ops saturate multi-channel memory bandwidth instead of
     // stalling on one core. Each `[start..end)` sub-range reads `lhs[i], rhs[i]`
     // and writes `out[i]` strictly disjointly (safe even under exact-start alias).
-    const PARALLEL_THRESHOLD: usize = 65_536;
-    const MIN_GRAIN: usize = 16_384;
-    if n >= PARALLEL_THRESHOLD
-        && std::mem::size_of::<T>() == std::mem::size_of::<f32>()
-        && output.dtype == DataType::Float32
-        && !crate::kernels::decoded_projection::in_explicit_rayon_pool()
+    #[cfg(not(miri))]
     {
-        let lhs_addr = inputs[0].data_ptr::<f32>() as usize;
-        let rhs_addr = inputs[1].data_ptr::<f32>() as usize;
-        let out_addr = output.data_ptr_mut::<f32>() as usize;
-        crate::task_runtime::for_each_range(n, MIN_GRAIN, |start, end| {
-            let len = end - start;
-            // SAFETY: caller verified contiguous Host Float32 buffers of `n`
-            // elements and any aliasing is exact-start (`ptr == out_ptr`), so
-            // disjoint `[start..end)` ranges never race.
-            let lhs_p = unsafe { (lhs_addr as *const f32).add(start) };
-            let rhs_p = unsafe { (rhs_addr as *const f32).add(start) };
-            let out_p = unsafe { (out_addr as *mut f32).add(start) };
-            if exact_alias {
-                match op {
-                    BinOp::Sum => {
-                        for i in 0..len {
-                            unsafe { *out_p.add(i) = *lhs_p.add(i) + *rhs_p.add(i) };
+        const PARALLEL_THRESHOLD: usize = 65_536;
+        const MIN_GRAIN: usize = 16_384;
+        if n >= PARALLEL_THRESHOLD
+            && std::mem::size_of::<T>() == std::mem::size_of::<f32>()
+            && output.dtype == DataType::Float32
+            && !crate::kernels::decoded_projection::in_explicit_rayon_pool()
+        {
+            let lhs_addr = inputs[0].data_ptr::<f32>() as usize;
+            let rhs_addr = inputs[1].data_ptr::<f32>() as usize;
+            let out_addr = output.data_ptr_mut::<f32>() as usize;
+            crate::task_runtime::for_each_range(n, MIN_GRAIN, |start, end| {
+                let len = end - start;
+                // SAFETY: caller verified forward dense aligned Host Float32
+                // buffers of `n` elements and any aliasing is exact-start
+                // (`ptr == out_ptr`), so disjoint `[start..end)` ranges never race.
+                let lhs_p = unsafe { (lhs_addr as *const f32).add(start) };
+                let rhs_p = unsafe { (rhs_addr as *const f32).add(start) };
+                let out_p = unsafe { (out_addr as *mut f32).add(start) };
+                if exact_alias {
+                    match op {
+                        BinOp::Sum => {
+                            for i in 0..len {
+                                unsafe { out_p.add(i).write(*lhs_p.add(i) + *rhs_p.add(i)) };
+                            }
                         }
-                    }
-                    BinOp::Sub => {
-                        for i in 0..len {
-                            unsafe { *out_p.add(i) = *lhs_p.add(i) - *rhs_p.add(i) };
+                        BinOp::Sub => {
+                            for i in 0..len {
+                                unsafe { out_p.add(i).write(*lhs_p.add(i) - *rhs_p.add(i)) };
+                            }
                         }
-                    }
-                    BinOp::Mul => {
-                        for i in 0..len {
-                            unsafe { *out_p.add(i) = *lhs_p.add(i) * *rhs_p.add(i) };
+                        BinOp::Mul => {
+                            for i in 0..len {
+                                unsafe { out_p.add(i).write(*lhs_p.add(i) * *rhs_p.add(i)) };
+                            }
                         }
-                    }
-                    BinOp::Div => {
-                        for i in 0..len {
-                            unsafe { *out_p.add(i) = *lhs_p.add(i) / *rhs_p.add(i) };
+                        BinOp::Div => {
+                            for i in 0..len {
+                                unsafe { out_p.add(i).write(*lhs_p.add(i) / *rhs_p.add(i)) };
+                            }
                         }
+                        _ => unreachable!("binary_contiguous only runs on Sum/Sub/Mul/Div"),
                     }
-                    _ => unreachable!("binary_contiguous only runs on Sum/Sub/Mul/Div"),
+                } else {
+                    let lhs = unsafe { std::slice::from_raw_parts(lhs_p, len) };
+                    let rhs = unsafe { std::slice::from_raw_parts(rhs_p, len) };
+                    let out = unsafe {
+                        std::slice::from_raw_parts_mut(out_p.cast::<MaybeUninit<f32>>(), len)
+                    };
+                    match op {
+                        BinOp::Sum => {
+                            for ((o, &a), &b) in out.iter_mut().zip(lhs).zip(rhs) {
+                                o.write(a + b);
+                            }
+                        }
+                        BinOp::Sub => {
+                            for ((o, &a), &b) in out.iter_mut().zip(lhs).zip(rhs) {
+                                o.write(a - b);
+                            }
+                        }
+                        BinOp::Mul => {
+                            for ((o, &a), &b) in out.iter_mut().zip(lhs).zip(rhs) {
+                                o.write(a * b);
+                            }
+                        }
+                        BinOp::Div => {
+                            for ((o, &a), &b) in out.iter_mut().zip(lhs).zip(rhs) {
+                                o.write(a / b);
+                            }
+                        }
+                        _ => unreachable!("binary_contiguous only runs on Sum/Sub/Mul/Div"),
+                    }
                 }
-            } else {
-                let lhs = unsafe { std::slice::from_raw_parts(lhs_p, len) };
-                let rhs = unsafe { std::slice::from_raw_parts(rhs_p, len) };
-                let out = unsafe { std::slice::from_raw_parts_mut(out_p, len) };
-                match op {
-                    BinOp::Sum => {
-                        for ((o, &a), &b) in out.iter_mut().zip(lhs).zip(rhs) {
-                            *o = a + b;
-                        }
-                    }
-                    BinOp::Sub => {
-                        for ((o, &a), &b) in out.iter_mut().zip(lhs).zip(rhs) {
-                            *o = a - b;
-                        }
-                    }
-                    BinOp::Mul => {
-                        for ((o, &a), &b) in out.iter_mut().zip(lhs).zip(rhs) {
-                            *o = a * b;
-                        }
-                    }
-                    BinOp::Div => {
-                        for ((o, &a), &b) in out.iter_mut().zip(lhs).zip(rhs) {
-                            *o = a / b;
-                        }
-                    }
-                    _ => unreachable!("binary_contiguous only runs on Sum/Sub/Mul/Div"),
-                }
-            }
-        });
-        return;
+            });
+            return;
+        }
     }
 
     if exact_alias {
         let lhs_ptr = inputs[0].data_ptr::<T>();
         let rhs_ptr = inputs[1].data_ptr::<T>();
         let out_ptr = output.data_ptr_mut::<T>();
-        // SAFETY: caller proved equal contiguous shapes spanning `n` `T`s and
+        // SAFETY: caller proved forward dense aligned shapes spanning `n` `T`s and
         // any overlap is exact-start (`ptr == out_ptr`), so reading element `i`
         // before writing `out_ptr.add(i)` is race- and alias-free without
         // forming overlapping Rust references.
@@ -475,25 +539,26 @@ fn binary_contiguous_typed<T: NumericElem>(
                 unsafe {
                     let a = (*lhs_ptr.add(i)).to_acc();
                     let b = (*rhs_ptr.add(i)).to_acc();
-                    *out_ptr.add(i) = T::from_acc(fold(a, b));
+                    out_ptr.add(i).write(T::from_acc(fold(a, b)));
                 }
             }
         });
         return;
     }
-    // SAFETY: the caller proved equal contiguous shapes (each pointer spans n
-    // Ts), matching dtypes, and no output/input aliasing.
+    // SAFETY: the caller proved forward dense aligned shapes (each pointer spans
+    // `n` `T`s), matching dtypes, and no output/input aliasing. Writing through
+    // `&mut [MaybeUninit<T>]` stays sound on uninitialized `HostAllocator` outputs.
     let lhs = unsafe { std::slice::from_raw_parts(inputs[0].data_ptr::<T>(), n) };
     let rhs = unsafe { std::slice::from_raw_parts(inputs[1].data_ptr::<T>(), n) };
-    let out = unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<T>(), n) };
-    if try_half_binary::<T>(op, lhs, rhs, out) {
+    let out = unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<MaybeUninit<T>>(), n) };
+    if try_half_binary_uninit::<T>(op, lhs, rhs, out) {
         return;
     }
     // Same reason as `binary_broadcast_typed`: resolve the combiner once so the
     // element loop is a single arithmetic op and can vectorise.
     dispatch_binop!(op, fold => {
         for ((out, &lhs), &rhs) in out.iter_mut().zip(lhs).zip(rhs) {
-            *out = T::from_acc(fold(lhs.to_acc(), rhs.to_acc()));
+            out.write(T::from_acc(fold(lhs.to_acc(), rhs.to_acc())));
         }
     });
 }
@@ -575,27 +640,28 @@ impl HalfKind {
         }
     }
 
-    /// Bulk equivalent of `NumericElem::from_acc` (`<half>::from_f32`).
+    /// Bulk equivalent of `NumericElem::from_acc` (`<half>::from_f32`), writing
+    /// through a raw `*mut u16` so uninitialized `HostAllocator` buffers stay sound.
     ///
     /// # Safety
-    /// [`HalfKind::available`] must hold for `self`; `src.len() == dst.len()`.
+    /// [`HalfKind::available`] must hold for `self`; `dst` must point to at
+    /// least `src.len()` aligned, writable `u16` slots disjoint from `src`.
     #[inline]
-    unsafe fn narrow(self, src: &[f32], dst: &mut [u16]) {
-        debug_assert_eq!(src.len(), dst.len());
+    unsafe fn narrow_ptr(self, src: &[f32], dst: *mut u16) {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         unsafe {
             match self {
-                HalfKind::F16 => crate::dtype::f16c::narrow(src, dst),
-                HalfKind::Bf16 => crate::dtype::bf16x::narrow(src, dst),
+                HalfKind::F16 => crate::dtype::f16c::narrow_ptr(src, dst),
+                HalfKind::Bf16 => crate::dtype::bf16x::narrow_ptr(src, dst),
             }
         }
         #[cfg(target_arch = "aarch64")]
-        {
+        unsafe {
             match self {
                 HalfKind::F16 => {
                     #[cfg(not(miri))]
                     {
-                        crate::dtype::narrow_f16_slice_into(src, dst);
+                        crate::dtype::narrow_f16_slice_into_ptr(src, dst);
                     }
                     #[cfg(miri)]
                     {
@@ -603,7 +669,7 @@ impl HalfKind {
                         unreachable!("HalfKind::F16::available() is false under Miri");
                     }
                 }
-                HalfKind::Bf16 => crate::dtype::narrow_bf16_slice_into(src, dst),
+                HalfKind::Bf16 => crate::dtype::narrow_bf16_slice_into_ptr(src, dst),
             }
         }
     }
@@ -683,7 +749,7 @@ unsafe fn binary_half<T: NumericElem<Acc = f32>>(
     kind: HalfKind,
     lhs: &[u16],
     rhs: &[u16],
-    out: &mut [u16],
+    out: &mut [MaybeUninit<u16>],
 ) {
     let n = out.len();
     let (lhs, rhs) = unsafe { (HalfSide::new(kind, lhs, n), HalfSide::new(kind, rhs, n)) };
@@ -726,7 +792,9 @@ unsafe fn binary_half<T: NumericElem<Acc = f32>>(
                     }
                 }
             }
-            unsafe { kind.narrow(lbuf, &mut out[offset..offset + len]) };
+            unsafe {
+                kind.narrow_ptr(lbuf, out[offset..offset + len].as_mut_ptr().cast::<u16>());
+            }
             offset += len;
         }
     });
@@ -739,7 +807,12 @@ unsafe fn binary_half<T: NumericElem<Acc = f32>>(
 /// and on hosts without hardware bulk converters, so the scalar loops below
 /// stay the portable fallback.
 #[inline]
-fn try_half_binary<T: NumericElem>(op: BinOp, lhs: &[T], rhs: &[T], out: &mut [T]) -> bool {
+fn try_half_binary_uninit<T: NumericElem>(
+    op: BinOp,
+    lhs: &[T],
+    rhs: &[T],
+    out: &mut [MaybeUninit<T>],
+) -> bool {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     {
         try_half_binary_simd::<T>(op, lhs, rhs, out)
@@ -751,9 +824,28 @@ fn try_half_binary<T: NumericElem>(op: BinOp, lhs: &[T], rhs: &[T], out: &mut [T
     }
 }
 
+#[cfg(all(
+    test,
+    any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[inline]
+fn try_half_binary<T: NumericElem>(op: BinOp, lhs: &[T], rhs: &[T], out: &mut [T]) -> bool {
+    // SAFETY: `MaybeUninit<T>` is `repr(transparent)` over `T`, and
+    // `try_half_binary_uninit` writes only initialized `T` values when returning `true`.
+    let out_uninit = unsafe {
+        std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<MaybeUninit<T>>(), out.len())
+    };
+    try_half_binary_uninit::<T>(op, lhs, rhs, out_uninit)
+}
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline]
-fn try_half_binary_simd<T: NumericElem>(op: BinOp, lhs: &[T], rhs: &[T], out: &mut [T]) -> bool {
+fn try_half_binary_simd<T: NumericElem>(
+    op: BinOp,
+    lhs: &[T],
+    rhs: &[T],
+    out: &mut [MaybeUninit<T>],
+) -> bool {
     let kind = match T::DTYPE {
         DataType::Float16 => HalfKind::F16,
         DataType::BFloat16 => HalfKind::Bf16,
@@ -779,7 +871,7 @@ fn try_half_binary_simd<T: NumericElem>(op: BinOp, lhs: &[T], rhs: &[T], out: &m
         (
             std::slice::from_raw_parts(lhs.as_ptr().cast::<u16>(), lhs.len()),
             std::slice::from_raw_parts(rhs.as_ptr().cast::<u16>(), rhs.len()),
-            std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u16>(), out.len()),
+            std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<MaybeUninit<u16>>(), out.len()),
         )
     };
     // SAFETY: `available()` was just checked, and the operand lengths are
@@ -805,7 +897,7 @@ unsafe fn row_broadcast_half<T: NumericElem<Acc = f32>>(
     kind: HalfKind,
     row_u16: &[u16],
     full_u16: &[u16],
-    out_u16: &mut [u16],
+    out_u16: &mut [MaybeUninit<u16>],
     inner: usize,
     lhs_is_row: bool,
 ) {
@@ -838,7 +930,7 @@ unsafe fn row_broadcast_half<T: NumericElem<Acc = f32>>(
                     }
                 }
                 // SAFETY: caller guarantees `kind.available()`; lengths match (`len`).
-                unsafe { kind.narrow(stage, out_chunk) };
+                unsafe { kind.narrow_ptr(stage, out_chunk.as_mut_ptr().cast::<u16>()) };
             }
         }
     });
@@ -848,11 +940,11 @@ unsafe fn row_broadcast_half<T: NumericElem<Acc = f32>>(
 /// `[rows, 1] op [rows, inner]`) using one L1-resident `f32` staging buffer
 /// and zero heap allocation.
 #[inline]
-fn try_half_row_broadcast<T: NumericElem>(
+fn try_half_row_broadcast_uninit<T: NumericElem>(
     op: BinOp,
     lhs: &[T],
     rhs: &[T],
-    out: &mut [T],
+    out: &mut [MaybeUninit<T>],
     rows: usize,
     inner: usize,
     lhs_is_row: bool,
@@ -881,7 +973,10 @@ fn try_half_row_broadcast<T: NumericElem>(
             (
                 std::slice::from_raw_parts(row_slice.as_ptr().cast::<u16>(), row_slice.len()),
                 std::slice::from_raw_parts(full_slice.as_ptr().cast::<u16>(), full_slice.len()),
-                std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u16>(), out.len()),
+                std::slice::from_raw_parts_mut(
+                    out.as_mut_ptr().cast::<MaybeUninit<u16>>(),
+                    out.len(),
+                ),
             )
         };
         // SAFETY: `kind.available()` and exact lengths were verified above.
@@ -906,6 +1001,28 @@ fn try_half_row_broadcast<T: NumericElem>(
         let _ = (op, lhs, rhs, out, rows, inner, lhs_is_row);
         false
     }
+}
+
+#[cfg(all(
+    test,
+    any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[inline]
+fn try_half_row_broadcast<T: NumericElem>(
+    op: BinOp,
+    lhs: &[T],
+    rhs: &[T],
+    out: &mut [T],
+    rows: usize,
+    inner: usize,
+    lhs_is_row: bool,
+) -> bool {
+    // SAFETY: `MaybeUninit<T>` is `repr(transparent)` over `T`, and
+    // `try_half_row_broadcast_uninit` writes only initialized `T` values when returning `true`.
+    let out_uninit = unsafe {
+        std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<MaybeUninit<T>>(), out.len())
+    };
+    try_half_row_broadcast_uninit::<T>(op, lhs, rhs, out_uninit, rows, inner, lhs_is_row)
 }
 
 /// How a dense operand maps onto the output in [`binary_broadcast_contiguous`].
@@ -933,6 +1050,17 @@ enum DenseOperand {
     },
 }
 
+fn shape_broadcasts_to(src_shape: &[usize], out_shape: &[usize]) -> bool {
+    if src_shape.len() > out_shape.len() {
+        return false;
+    }
+    let pad = out_shape.len() - src_shape.len();
+    src_shape
+        .iter()
+        .enumerate()
+        .all(|(i, &dim)| dim == out_shape[pad + i] || dim == 1)
+}
+
 /// Classify `view` against a **row-major contiguous** output shape, or `None`
 /// when the broadcast is not a simple suffix repeat, trailing-unit row
 /// broadcast, or single interior-axis repeat.
@@ -951,7 +1079,7 @@ fn dense_operand(view: &TensorView, out_shape: &[usize]) -> Option<DenseOperand>
         .unwrap_or(view.shape.len());
     let tail = &view.shape[first..];
     if tail.len() <= out_shape.len() && tail == &out_shape[out_shape.len() - tail.len()..] {
-        return Some(DenseOperand::Repeat(tail.iter().product()));
+        return Some(DenseOperand::Repeat(onnx_runtime_ir::checked_numel(tail)?));
     }
     if view.shape.len() > out_shape.len() {
         return None;
@@ -972,8 +1100,8 @@ fn dense_operand(view: &TensorView, out_shape: &[usize]) -> Option<DenseOperand>
                 view_dim == out_shape[axis]
             })
         {
-            let rows = out_shape[..split].iter().product();
-            let inner = out_shape[split..].iter().product();
+            let rows = onnx_runtime_ir::checked_numel(&out_shape[..split])?;
+            let inner = onnx_runtime_ir::checked_numel(&out_shape[split..])?;
             return Some(DenseOperand::RowBroadcast { rows, inner });
         }
     }
@@ -1005,9 +1133,9 @@ fn dense_operand(view: &TensorView, out_shape: &[usize]) -> Option<DenseOperand>
         }
     }
     let start = bcast_start?;
-    let batch: usize = out_shape[..start].iter().product();
-    let repeat: usize = out_shape[start..bcast_end].iter().product();
-    let block: usize = out_shape[bcast_end..].iter().product();
+    let batch = onnx_runtime_ir::checked_numel(&out_shape[..start])?;
+    let repeat = onnx_runtime_ir::checked_numel(&out_shape[start..bcast_end])?;
+    let block = onnx_runtime_ir::checked_numel(&out_shape[bcast_end..])?;
     if batch > 1 && repeat > 1 && block > 0 {
         return Some(DenseOperand::BatchRepeat {
             batch,
@@ -1032,14 +1160,30 @@ fn dense_operand(view: &TensorView, out_shape: &[usize]) -> Option<DenseOperand>
 /// Byte-identical to the general path: same `to_acc`/`from_acc` rounding and the
 /// same [`BinOp::apply`] combiner, just with the index arithmetic hoisted.
 fn binary_broadcast_contiguous(op: BinOp, inputs: &[TensorView], output: &mut TensorMut) -> bool {
+    let Some((elem_size, elem_align)) = float_dtype_layout(output.dtype) else {
+        return false;
+    };
     if inputs.len() != 2
         || inputs[0].dtype != output.dtype
         || inputs[1].dtype != output.dtype
+        || !output.device.is_host_accessible()
+        || !inputs[0].device.is_host_accessible()
+        || !inputs[1].device.is_host_accessible()
+        || output.validate().is_err()
+        || inputs[0].validate().is_err()
+        || inputs[1].validate().is_err()
         || !output.is_contiguous()
     {
         return false;
     }
     let out_shape = output.shape;
+    let Some(n) = output.checked_numel() else {
+        return false;
+    };
+    if n == 0 {
+        return shape_broadcasts_to(inputs[0].shape, out_shape)
+            && shape_broadcasts_to(inputs[1].shape, out_shape);
+    }
     let (Some(lhs_kind), Some(rhs_kind)) = (
         dense_operand(&inputs[0], out_shape),
         dense_operand(&inputs[1], out_shape),
@@ -1052,15 +1196,28 @@ fn binary_broadcast_contiguous(op: BinOp, inputs: &[TensorView], output: &mut Te
         return false;
     }
 
-    let n = output.numel();
-    let output_start = output.data_ptr_mut::<u8>() as usize;
-    let output_end = output_start.saturating_add(output.byte_size());
-    if inputs.iter().any(|input| {
-        let start = input.data_ptr::<u8>() as usize;
-        let end = start.saturating_add(input.byte_size());
-        output_start < end && start < output_end
-    }) {
+    let output_ptr = output.data_ptr_mut::<u8>();
+    if !ptr_valid_for_nonempty(output_ptr.cast_const(), elem_align) {
         return false;
+    }
+    let Some(output_range) = checked_host_byte_range(output_ptr.cast_const(), n, elem_size) else {
+        return false;
+    };
+    for input in inputs {
+        let input_len = input.numel();
+        if input_len == 0 {
+            continue;
+        }
+        let input_ptr = input.data_ptr::<u8>();
+        if !ptr_valid_for_nonempty(input_ptr, elem_align) {
+            return false;
+        }
+        let Some(input_range) = checked_host_byte_range(input_ptr, input_len, elem_size) else {
+            return false;
+        };
+        if output_range.start < input_range.end && input_range.start < output_range.end {
+            return false;
+        }
     }
 
     match (lhs_kind, rhs_kind) {
@@ -1256,13 +1413,14 @@ fn binary_batched_outer_broadcast_typed<T: NumericElem + Send + Sync>(
     } else {
         (&inputs[1], &inputs[0])
     };
-    // SAFETY: caller proved contiguous shapes matching `rows` and `batch * block`,
-    // contiguous output of `n` `T`s, matching dtypes, and no aliasing.
+    // SAFETY: caller proved contiguous aligned shapes matching `rows` and
+    // `batch * block`, contiguous aligned output of `n` `T`s, matching dtypes,
+    // and no aliasing. `&mut [MaybeUninit<T>]` stays sound on uninit outputs.
     let row_slice = unsafe { std::slice::from_raw_parts(row_view.data_ptr::<T>(), rows) };
     let rep_slice = unsafe { std::slice::from_raw_parts(rep_view.data_ptr::<T>(), batch * block) };
-    let out = unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<T>(), n) };
+    let out = unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<MaybeUninit<T>>(), n) };
     let batch_stride = repeat * block;
-    let run_batch = |b: usize, out_b: &mut [T]| {
+    let run_batch = |b: usize, out_b: &mut [MaybeUninit<T>]| {
         let rep_b = &rep_slice[b * block..(b + 1) * block];
         let row_b = &row_slice[b * repeat * sub_rows..(b + 1) * repeat * sub_rows];
         dispatch_binop!(op, fold => {
@@ -1273,11 +1431,11 @@ fn binary_batched_outer_broadcast_typed<T: NumericElem + Send + Sync>(
                     let dst = &mut out_b[(r * sub_rows + sr) * inner..(r * sub_rows + sr + 1) * inner];
                     if lhs_is_row {
                         for (o, &v) in dst.iter_mut().zip(src) {
-                            *o = T::from_acc(fold(s, v.to_acc()));
+                            o.write(T::from_acc(fold(s, v.to_acc())));
                         }
                     } else {
                         for (o, &v) in dst.iter_mut().zip(src) {
-                            *o = T::from_acc(fold(v.to_acc(), s));
+                            o.write(T::from_acc(fold(v.to_acc(), s)));
                         }
                     }
                 }
@@ -1294,38 +1452,43 @@ fn dispatch_batch_chunks<T: Send + Sync, F: Fn(usize, &mut [T]) + Sync>(
     n: usize,
     run_batch: F,
 ) {
-    use rayon::prelude::*;
-    if n >= 262_144 && batch >= 4 {
-        if let Some(spmd) = crate::decode_spmd::pools() {
-            struct MutPtr<U>(*mut U);
-            impl<U> MutPtr<U> {
-                #[inline]
-                fn ptr(&self) -> *mut U {
-                    self.0
+    #[cfg(not(miri))]
+    {
+        use rayon::prelude::*;
+        if n >= 262_144 && batch >= 4 {
+            if let Some(spmd) = crate::decode_spmd::pools() {
+                struct MutPtr<U>(*mut U);
+                impl<U> MutPtr<U> {
+                    #[inline]
+                    fn ptr(&self) -> *mut U {
+                        self.0
+                    }
                 }
+                // SAFETY: each `b` accesses a strictly disjoint `[b*batch_stride..(b+1)*batch_stride]` slice.
+                unsafe impl<U: Send> Send for MutPtr<U> {}
+                unsafe impl<U: Sync> Sync for MutPtr<U> {}
+                let out_ptr = MutPtr(out.as_mut_ptr());
+                spmd.dispatch_index_tasks(batch, &|b| {
+                    let out_b = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            out_ptr.ptr().add(b * batch_stride),
+                            batch_stride,
+                        )
+                    };
+                    run_batch(b, out_b);
+                });
+                return;
             }
-            // SAFETY: each `b` accesses a strictly disjoint `[b*batch_stride..(b+1)*batch_stride]` slice.
-            unsafe impl<U: Send> Send for MutPtr<U> {}
-            unsafe impl<U: Sync> Sync for MutPtr<U> {}
-            let out_ptr = MutPtr(out.as_mut_ptr());
-            spmd.dispatch_index_tasks(batch, &|b| {
-                let out_b = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        out_ptr.ptr().add(b * batch_stride),
-                        batch_stride,
-                    )
-                };
-                run_batch(b, out_b);
-            });
-            return;
-        }
-        if rayon::current_num_threads() > 1 {
-            out.par_chunks_exact_mut(batch_stride)
-                .enumerate()
-                .for_each(|(b, out_b)| run_batch(b, out_b));
-            return;
+            if rayon::current_num_threads() > 1 {
+                out.par_chunks_exact_mut(batch_stride)
+                    .enumerate()
+                    .for_each(|(b, out_b)| run_batch(b, out_b));
+                return;
+            }
         }
     }
+    #[cfg(miri)]
+    let _ = (batch, n);
     for (b, out_b) in out.chunks_exact_mut(batch_stride).enumerate() {
         run_batch(b, out_b);
     }
@@ -1350,11 +1513,12 @@ fn binary_full_batch_repeat_typed<T: NumericElem + Send + Sync>(
     } else {
         (&inputs[1], &inputs[0])
     };
-    // SAFETY: caller proved contiguous shapes, matching dtypes, and no aliasing.
+    // SAFETY: caller proved contiguous aligned shapes, matching dtypes, and no
+    // aliasing. `&mut [MaybeUninit<T>]` stays sound on uninit outputs.
     let full_slice = unsafe { std::slice::from_raw_parts(full_view.data_ptr::<T>(), n) };
     let rep_slice = unsafe { std::slice::from_raw_parts(rep_view.data_ptr::<T>(), batch * block) };
-    let out = unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<T>(), n) };
-    let run_batch = |b: usize, out_b: &mut [T]| {
+    let out = unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<MaybeUninit<T>>(), n) };
+    let run_batch = |b: usize, out_b: &mut [MaybeUninit<T>]| {
         let rep_b = &rep_slice[b * block..(b + 1) * block];
         let full_b = &full_slice[b * batch_stride..(b + 1) * batch_stride];
         dispatch_binop!(op, fold => {
@@ -1363,11 +1527,11 @@ fn binary_full_batch_repeat_typed<T: NumericElem + Send + Sync>(
                 let dst = &mut out_b[r * block..(r + 1) * block];
                 if lhs_is_full {
                     for ((o, &a), &v) in dst.iter_mut().zip(src).zip(rep_b) {
-                        *o = T::from_acc(fold(a.to_acc(), v.to_acc()));
+                        o.write(T::from_acc(fold(a.to_acc(), v.to_acc())));
                     }
                 } else {
                     for ((o, &a), &v) in dst.iter_mut().zip(src).zip(rep_b) {
-                        *o = T::from_acc(fold(v.to_acc(), a.to_acc()));
+                        o.write(T::from_acc(fold(v.to_acc(), a.to_acc())));
                     }
                 }
             }
@@ -1393,24 +1557,25 @@ fn binary_outer_broadcast_typed<T: NumericElem>(
     } else {
         (inner, rows)
     };
-    // SAFETY: caller proved contiguous shapes matching `lhs_len`/`rhs_len`,
-    // contiguous output of `n = rows * inner` `T`s, matching dtypes, and no aliasing.
+    // SAFETY: caller proved contiguous aligned shapes matching `lhs_len`/`rhs_len`,
+    // contiguous aligned output of `n = rows * inner` `T`s, matching dtypes, and
+    // no aliasing. `&mut [MaybeUninit<T>]` stays sound on uninit outputs.
     let lhs = unsafe { std::slice::from_raw_parts(inputs[0].data_ptr::<T>(), lhs_len) };
     let rhs = unsafe { std::slice::from_raw_parts(inputs[1].data_ptr::<T>(), rhs_len) };
-    let out = unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<T>(), n) };
+    let out = unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<MaybeUninit<T>>(), n) };
     dispatch_binop!(op, fold => {
         if lhs_is_row {
             for (r, out_chunk) in out.chunks_exact_mut(inner).enumerate() {
                 let a = lhs[r].to_acc();
                 for (dst, &b) in out_chunk.iter_mut().zip(rhs) {
-                    *dst = T::from_acc(fold(a, b.to_acc()));
+                    dst.write(T::from_acc(fold(a, b.to_acc())));
                 }
             }
         } else {
             for (r, out_chunk) in out.chunks_exact_mut(inner).enumerate() {
                 let b = rhs[r].to_acc();
                 for (dst, &a) in out_chunk.iter_mut().zip(lhs) {
-                    *dst = T::from_acc(fold(a.to_acc(), b));
+                    dst.write(T::from_acc(fold(a.to_acc(), b)));
                 }
             }
         }
@@ -1435,13 +1600,14 @@ fn binary_row_broadcast_typed<T: NumericElem>(
     } else {
         (full_len, row_len)
     };
-    // SAFETY: the caller proved both inputs are contiguous with shapes matching
-    // `lhs_len`/`rhs_len`, the output is contiguous over `n` `T`s, dtypes match,
-    // and no input aliases the output.
+    // SAFETY: the caller proved both inputs are contiguous and aligned with shapes
+    // matching `lhs_len`/`rhs_len`, the output is contiguous and aligned over `n`
+    // `T`s, dtypes match, and no input aliases the output. `&mut [MaybeUninit<T>]`
+    // stays sound on uninitialized `HostAllocator` outputs.
     let lhs = unsafe { std::slice::from_raw_parts(inputs[0].data_ptr::<T>(), lhs_len) };
     let rhs = unsafe { std::slice::from_raw_parts(inputs[1].data_ptr::<T>(), rhs_len) };
-    let out = unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<T>(), n) };
-    if try_half_row_broadcast::<T>(op, lhs, rhs, out, rows, inner, lhs_is_row) {
+    let out = unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<MaybeUninit<T>>(), n) };
+    if try_half_row_broadcast_uninit::<T>(op, lhs, rhs, out, rows, inner, lhs_is_row) {
         return;
     }
     dispatch_binop!(op, fold => {
@@ -1453,7 +1619,7 @@ fn binary_row_broadcast_typed<T: NumericElem>(
             {
                 let a = lhs[r].to_acc();
                 for (dst, &b) in out_chunk.iter_mut().zip(rhs_chunk) {
-                    *dst = T::from_acc(fold(a, b.to_acc()));
+                    dst.write(T::from_acc(fold(a, b.to_acc())));
                 }
             }
         } else {
@@ -1464,7 +1630,7 @@ fn binary_row_broadcast_typed<T: NumericElem>(
             {
                 let b = rhs[r].to_acc();
                 for (dst, &a) in out_chunk.iter_mut().zip(lhs_chunk) {
-                    *dst = T::from_acc(fold(a.to_acc(), b));
+                    dst.write(T::from_acc(fold(a.to_acc(), b)));
                 }
             }
         }
@@ -1478,14 +1644,17 @@ fn binary_broadcast_typed<T: NumericElem>(
     n: usize,
     (lhs_len, rhs_len): (usize, usize),
 ) {
-    // SAFETY: the caller proved both inputs are contiguous with a shape that is
-    // a right-aligned suffix of the output shape, so each pointer spans exactly
-    // `lhs_len`/`rhs_len` `T`s; the output is contiguous over `n` `T`s; dtypes
-    // match; and no input overlaps the output.
+    if n == 0 || lhs_len == 0 || rhs_len == 0 {
+        return;
+    }
+    // SAFETY: the caller proved both inputs are contiguous and aligned with shapes
+    // that are right-aligned suffixes of the output shape, so each pointer spans
+    // exactly `lhs_len`/`rhs_len` `T`s; the output is contiguous and aligned over
+    // `n` `T`s; dtypes match; and no input overlaps the output.
     let lhs = unsafe { std::slice::from_raw_parts(inputs[0].data_ptr::<T>(), lhs_len) };
     let rhs = unsafe { std::slice::from_raw_parts(inputs[1].data_ptr::<T>(), rhs_len) };
-    let out = unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<T>(), n) };
-    if try_half_binary::<T>(op, lhs, rhs, out) {
+    let out = unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<MaybeUninit<T>>(), n) };
+    if try_half_binary_uninit::<T>(op, lhs, rhs, out) {
         return;
     }
 
@@ -1503,7 +1672,7 @@ fn broadcast_loops<T: NumericElem, F: Fn(T::Acc, T::Acc) -> T::Acc>(
     fold: F,
     lhs: &[T],
     rhs: &[T],
-    out: &mut [T],
+    out: &mut [MaybeUninit<T>],
 ) {
     let n = out.len();
     match (lhs.len(), rhs.len()) {
@@ -1512,13 +1681,13 @@ fn broadcast_loops<T: NumericElem, F: Fn(T::Acc, T::Acc) -> T::Acc>(
         (l, 1) if l == n => {
             let r = rhs[0].to_acc();
             for (out, &lhs) in out.iter_mut().zip(lhs) {
-                *out = T::from_acc(fold(lhs.to_acc(), r));
+                out.write(T::from_acc(fold(lhs.to_acc(), r)));
             }
         }
         (1, r) if r == n => {
             let l = lhs[0].to_acc();
             for (out, &rhs) in out.iter_mut().zip(rhs) {
-                *out = T::from_acc(fold(l, rhs.to_acc()));
+                out.write(T::from_acc(fold(l, rhs.to_acc())));
             }
         }
         // `[.., C] op [C]` -- walk whole rows so the repeated operand stays in
@@ -1527,7 +1696,7 @@ fn broadcast_loops<T: NumericElem, F: Fn(T::Acc, T::Acc) -> T::Acc>(
             for (row, out) in out.chunks_mut(r).enumerate() {
                 let lhs = &lhs[row * r..row * r + out.len()];
                 for ((out, &lhs), &rhs) in out.iter_mut().zip(lhs).zip(rhs) {
-                    *out = T::from_acc(fold(lhs.to_acc(), rhs.to_acc()));
+                    out.write(T::from_acc(fold(lhs.to_acc(), rhs.to_acc())));
                 }
             }
         }
@@ -1535,7 +1704,7 @@ fn broadcast_loops<T: NumericElem, F: Fn(T::Acc, T::Acc) -> T::Acc>(
             for (row, out) in out.chunks_mut(l).enumerate() {
                 let rhs = &rhs[row * l..row * l + out.len()];
                 for ((out, &lhs), &rhs) in out.iter_mut().zip(lhs).zip(rhs) {
-                    *out = T::from_acc(fold(lhs.to_acc(), rhs.to_acc()));
+                    out.write(T::from_acc(fold(lhs.to_acc(), rhs.to_acc())));
                 }
             }
         }
@@ -1543,7 +1712,7 @@ fn broadcast_loops<T: NumericElem, F: Fn(T::Acc, T::Acc) -> T::Acc>(
         // cheaper than the strided walk.
         (l, r) => {
             for (i, out) in out.iter_mut().enumerate() {
-                *out = T::from_acc(fold(lhs[i % l].to_acc(), rhs[i % r].to_acc()));
+                out.write(T::from_acc(fold(lhs[i % l].to_acc(), rhs[i % r].to_acc())));
             }
         }
     }
@@ -1654,7 +1823,12 @@ fn binary_typed<T: NumericElem>(
     outputs: &mut [TensorMut],
 ) -> Result<()> {
     let out_shape = outputs[0].shape.to_vec();
-    let n = numel(&out_shape);
+    let n = onnx_runtime_ir::checked_numel(&out_shape).ok_or_else(|| {
+        EpError::KernelFailed(format!(
+            "{}: output shape {out_shape:?} overflows element count; reduce tensor dimensions",
+            op.name()
+        ))
+    })?;
     let mut acc = vec![T::Acc::default(); n];
 
     // Seed the accumulator from the first operand (broadcast to the output).
@@ -2974,6 +3148,372 @@ mod dense_broadcast_equivalence_tests {
         assert!(dense_operand(&r.view(), &[2, 3]).is_none());
         let r = Owned::f32(&[2, 3, 4], &[0.; 24]);
         assert!(dense_operand(&r.view(), &[3, 4]).is_none());
+    }
+
+    #[test]
+    fn dense_binary_fast_paths_reject_reversed_unaligned_device_and_handle_uninit_outputs() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
+
+        // 1. Reversed dense views (negative strides) must decline `binary_contiguous`
+        //    and still compute exact logical results via the general strided path.
+        let mut lhs_buf = [10.0f32, 20.0, 30.0, 40.0];
+        let mut rhs_buf = [1.0f32, 2.0, 3.0, 4.0];
+        let mut out_buf = [0.0f32; 4];
+        let shape = [4usize];
+        let rev_strides = [-1i64];
+        let lhs_rev = TensorView::new(
+            DevicePtr(unsafe { lhs_buf.as_ptr().add(3).cast() }),
+            DataType::Float32,
+            &shape,
+            &rev_strides,
+            DeviceId::cpu(),
+        );
+        let rhs_rev = TensorView::new(
+            DevicePtr(unsafe { rhs_buf.as_ptr().add(3).cast() }),
+            DataType::Float32,
+            &shape,
+            &rev_strides,
+            DeviceId::cpu(),
+        );
+        let mut out_rev = TensorMut::new(
+            DevicePtrMut(unsafe { out_buf.as_mut_ptr().add(3).cast() }),
+            DataType::Float32,
+            &shape,
+            &rev_strides,
+            DeviceId::cpu(),
+        );
+        assert!(
+            !binary_contiguous(BinOp::Mul, &[lhs_rev, rhs_rev], &mut out_rev),
+            "negative strides must decline binary_contiguous"
+        );
+        BinaryKernel {
+            op: BinOp::Mul,
+            flops: None,
+        }
+        .execute(&[lhs_rev, rhs_rev], std::slice::from_mut(&mut out_rev))
+        .unwrap();
+        assert_eq!(out_buf, [10.0, 40.0, 90.0, 160.0]);
+
+        // 2. Non-host device and unaligned pointers must decline fast paths cleanly.
+        let cuda_in = TensorView::new(
+            DevicePtr(lhs_buf.as_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &[1],
+            DeviceId::cuda(0),
+        );
+        let cpu_in = TensorView::new(
+            DevicePtr(rhs_buf.as_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &[1],
+            DeviceId::cpu(),
+        );
+        let mut cpu_out = TensorMut::new(
+            DevicePtrMut(out_buf.as_mut_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &[1],
+            DeviceId::cpu(),
+        );
+        assert!(!binary_contiguous(
+            BinOp::Mul,
+            &[cuda_in, cpu_in],
+            &mut cpu_out
+        ));
+        let mut unaligned_storage = [0u32; 8];
+        let unaligned_ptr = unsafe { unaligned_storage.as_mut_ptr().cast::<u8>().add(1) };
+        let mut unaligned_out = TensorMut::new(
+            DevicePtrMut(unaligned_ptr.cast()),
+            DataType::Float32,
+            &shape,
+            &[1],
+            DeviceId::cpu(),
+        );
+        assert!(!binary_contiguous(
+            BinOp::Mul,
+            &[
+                TensorView::new(
+                    DevicePtr(lhs_buf.as_ptr().cast()),
+                    DataType::Float32,
+                    &shape,
+                    &[1],
+                    DeviceId::cpu()
+                ),
+                cpu_in
+            ],
+            &mut unaligned_out
+        ));
+
+        // 3. Empty tensor: null pointers must decline (so general validation
+        //    reports InvalidTensorView), while valid dangling empty views and
+        //    huge-prefix empty broadcasts no-op without multiplying overflowing dims.
+        let empty_shape = [0usize, 4];
+        let empty_strides = [4i64, 1];
+        let null_in = TensorView::new(
+            DevicePtr(std::ptr::null()),
+            DataType::Float32,
+            &empty_shape,
+            &empty_strides,
+            DeviceId::cpu(),
+        );
+        let mut null_out = TensorMut::new(
+            DevicePtrMut(std::ptr::null_mut()),
+            DataType::Float32,
+            &empty_shape,
+            &empty_strides,
+            DeviceId::cpu(),
+        );
+        assert!(!binary_contiguous(
+            BinOp::Mul,
+            &[null_in, null_in],
+            &mut null_out
+        ));
+        let dangling_in = TensorView::new(
+            DevicePtr(std::ptr::NonNull::<f32>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &empty_shape,
+            &empty_strides,
+            DeviceId::cpu(),
+        );
+        let mut dangling_out = TensorMut::new(
+            DevicePtrMut(std::ptr::NonNull::<f32>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &empty_shape,
+            &empty_strides,
+            DeviceId::cpu(),
+        );
+        assert!(binary_contiguous(
+            BinOp::Mul,
+            &[dangling_in, dangling_in],
+            &mut dangling_out
+        ));
+        let big = 1usize << 32;
+        let big_empty_a = [big, big, 0];
+        let big_empty_a_st = [0i64, 0, 1];
+        let big_b = [2usize, 1, 1, 1];
+        let big_b_st = [1i64, 1, 1, 1];
+        let big_out = [2usize, big, big, 0];
+        let big_out_st = [0i64, 0, 0, 1];
+        let b_vals = [1.0f32, 2.0];
+        let av_big = TensorView::new(
+            DevicePtr(std::ptr::NonNull::<f32>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &big_empty_a,
+            &big_empty_a_st,
+            DeviceId::cpu(),
+        );
+        let bv_big = TensorView::new(
+            DevicePtr(b_vals.as_ptr().cast()),
+            DataType::Float32,
+            &big_b,
+            &big_b_st,
+            DeviceId::cpu(),
+        );
+        let mut ov_big = TensorMut::new(
+            DevicePtrMut(std::ptr::NonNull::<f32>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &big_out,
+            &big_out_st,
+            DeviceId::cpu(),
+        );
+        assert!(binary_broadcast_contiguous(
+            BinOp::Mul,
+            &[av_big, bv_big],
+            &mut ov_big
+        ));
+
+        // 4. Uninitialized `MaybeUninit<f32>` outputs across every dense binary route
+        //    (same-shape, scalar broadcast, row broadcast, outer broadcast, full-batch-repeat,
+        //    and batched-outer-broadcast).
+        let run_uninit_f32 = |op: BinOp,
+                              a: &[f32],
+                              a_shape: &[usize],
+                              b: &[f32],
+                              b_shape: &[usize],
+                              out_shape: &[usize]|
+         -> Vec<f32> {
+            let n: usize = out_shape.iter().product();
+            let a_st = onnx_runtime_ir::compute_contiguous_strides(a_shape).unwrap();
+            let b_st = onnx_runtime_ir::compute_contiguous_strides(b_shape).unwrap();
+            let o_st = onnx_runtime_ir::compute_contiguous_strides(out_shape).unwrap();
+            let av = TensorView::new(
+                DevicePtr(a.as_ptr().cast()),
+                DataType::Float32,
+                a_shape,
+                &a_st,
+                DeviceId::cpu(),
+            );
+            let bv = TensorView::new(
+                DevicePtr(b.as_ptr().cast()),
+                DataType::Float32,
+                b_shape,
+                &b_st,
+                DeviceId::cpu(),
+            );
+            let mut uninit = vec![MaybeUninit::<f32>::uninit(); n];
+            let mut ov = TensorMut::new(
+                DevicePtrMut(uninit.as_mut_ptr().cast()),
+                DataType::Float32,
+                out_shape,
+                &o_st,
+                DeviceId::cpu(),
+            );
+            assert!(
+                binary_contiguous(op, &[av, bv], &mut ov)
+                    || binary_broadcast_contiguous(op, &[av, bv], &mut ov),
+                "expected dense fast path for {a_shape:?} op {b_shape:?} -> {out_shape:?}"
+            );
+            uninit
+                .into_iter()
+                .map(|s| unsafe { s.assume_init() })
+                .collect()
+        };
+
+        // Same-shape
+        assert_eq!(
+            run_uninit_f32(
+                BinOp::Mul,
+                &[1., 2., 3., 4.],
+                &[4],
+                &[2., 3., 4., 5.],
+                &[4],
+                &[4]
+            ),
+            vec![2., 6., 12., 20.]
+        );
+        // Scalar broadcast
+        assert_eq!(
+            run_uninit_f32(BinOp::Sub, &[1., 2., 3., 4.], &[4], &[0.5], &[], &[4]),
+            vec![0.5, 1.5, 2.5, 3.5]
+        );
+        // Row broadcast
+        assert_eq!(
+            run_uninit_f32(
+                BinOp::Mul,
+                &[1., 2., 3., 4., 5., 6.],
+                &[2, 3],
+                &[10., 20.],
+                &[2, 1],
+                &[2, 3]
+            ),
+            vec![10., 20., 30., 80., 100., 120.]
+        );
+        // Outer broadcast (`[2, 1] * [3]`)
+        assert_eq!(
+            run_uninit_f32(
+                BinOp::Mul,
+                &[2., 3.],
+                &[2, 1],
+                &[10., 20., 30.],
+                &[3],
+                &[2, 3]
+            ),
+            vec![20., 40., 60., 30., 60., 90.]
+        );
+        // Full x BatchRepeat (`[2, 2, 2] * [2, 1, 2]`)
+        assert_eq!(
+            run_uninit_f32(
+                BinOp::Mul,
+                &[1., 2., 3., 4., 5., 6., 7., 8.],
+                &[2, 2, 2],
+                &[10., 20., 30., 40.],
+                &[2, 1, 2],
+                &[2, 2, 2]
+            ),
+            vec![10., 40., 30., 80., 150., 240., 210., 320.]
+        );
+        // RowBroadcast x BatchRepeat (`[2, 2, 1] * [2, 1, 2]`)
+        assert_eq!(
+            run_uninit_f32(
+                BinOp::Mul,
+                &[1., 2., 3., 4.],
+                &[2, 2, 1],
+                &[10., 20., 30., 40.],
+                &[2, 1, 2],
+                &[2, 2, 2]
+            ),
+            vec![10., 20., 20., 40., 90., 120., 120., 160.]
+        );
+
+        // 5. Uninitialized `MaybeUninit<u16>` (BF16) output through staged half paths
+        //    (both same-shape and row-broadcast, width 19 >= 17 to exercise NEON 8-wide,
+        //    AVX2 16-wide vector stores, and scalar tails).
+        let cols = 19usize;
+        let bf_a: Vec<u16> = (0..2 * cols)
+            .map(|i| half::bf16::from_f32((i as f32 - 19.0) * 0.5).to_bits())
+            .collect();
+        let bf_b: Vec<u16> = (0..2 * cols)
+            .map(|i| half::bf16::from_f32(1.0 + (i % 5) as f32 * 0.5).to_bits())
+            .collect();
+        let bf_row: Vec<u16> = [2.0f32, -0.5]
+            .into_iter()
+            .map(|v| half::bf16::from_f32(v).to_bits())
+            .collect();
+        let mat_shape = [2usize, cols];
+        let mat_strides = [cols as i64, 1];
+        let av = TensorView::new(
+            DevicePtr(bf_a.as_ptr().cast()),
+            DataType::BFloat16,
+            &mat_shape,
+            &mat_strides,
+            DeviceId::cpu(),
+        );
+        let bv = TensorView::new(
+            DevicePtr(bf_b.as_ptr().cast()),
+            DataType::BFloat16,
+            &mat_shape,
+            &mat_strides,
+            DeviceId::cpu(),
+        );
+        let mut bf_same_uninit = vec![MaybeUninit::<u16>::uninit(); 2 * cols];
+        let mut ov_same = TensorMut::new(
+            DevicePtrMut(bf_same_uninit.as_mut_ptr().cast()),
+            DataType::BFloat16,
+            &mat_shape,
+            &mat_strides,
+            DeviceId::cpu(),
+        );
+        assert!(binary_contiguous(BinOp::Mul, &[av, bv], &mut ov_same));
+        for (i, slot) in bf_same_uninit.into_iter().enumerate() {
+            let got = unsafe { slot.assume_init() };
+            let want = half::bf16::from_f32(
+                half::bf16::from_bits(bf_a[i]).to_f32() * half::bf16::from_bits(bf_b[i]).to_f32(),
+            )
+            .to_bits();
+            assert_eq!(got, want, "same-shape bf16 uninit mismatch at {i}");
+        }
+
+        let rv = TensorView::new(
+            DevicePtr(bf_row.as_ptr().cast()),
+            DataType::BFloat16,
+            &[2, 1],
+            &[1, 1],
+            DeviceId::cpu(),
+        );
+        let mut bf_row_uninit = vec![MaybeUninit::<u16>::uninit(); 2 * cols];
+        let mut ov_row = TensorMut::new(
+            DevicePtrMut(bf_row_uninit.as_mut_ptr().cast()),
+            DataType::BFloat16,
+            &mat_shape,
+            &mat_strides,
+            DeviceId::cpu(),
+        );
+        assert!(binary_broadcast_contiguous(
+            BinOp::Mul,
+            &[av, rv],
+            &mut ov_row
+        ));
+        for (i, slot) in bf_row_uninit.into_iter().enumerate() {
+            let got = unsafe { slot.assume_init() };
+            let row_scale = half::bf16::from_bits(bf_row[i / cols]).to_f32();
+            let want =
+                half::bf16::from_f32(half::bf16::from_bits(bf_a[i]).to_f32() * row_scale).to_bits();
+            assert_eq!(got, want, "row-broadcast bf16 uninit mismatch at {i}");
+        }
+
+        let _ = (&mut lhs_buf, &mut rhs_buf);
     }
 }
 
