@@ -126,19 +126,21 @@ impl OptimizationPass for StandardOpFusion {
     fn run(&self, graph: &mut Graph, ctx: &PassContext) -> Result<()> {
         let initial_opset = graph.opset_imports().get("").copied();
         let mut highest_emitted: u64 = 0;
+        let mut emitted = HashSet::new();
 
-        let mut run_if_allowed = |required_opset: u64,
-                                  graph: &mut Graph,
-                                  f: fn(&mut Graph, &PassContext) -> Result<bool>|
-         -> Result<()> {
-            if !self.config.allows_opset(initial_opset, required_opset) {
-                return Ok(());
-            }
-            if f(graph, ctx)? {
-                highest_emitted = highest_emitted.max(required_opset);
-            }
-            Ok(())
-        };
+        let mut run_if_allowed =
+            |required_opset: u64,
+             graph: &mut Graph,
+             f: fn(&mut Graph, &PassContext, &mut HashSet<NodeId>) -> Result<bool>|
+             -> Result<()> {
+                if !self.config.allows_opset(initial_opset, required_opset) {
+                    return Ok(());
+                }
+                if f(graph, ctx, &mut emitted)? {
+                    highest_emitted = highest_emitted.max(required_opset);
+                }
+                Ok(())
+            };
 
         // Run compound operators first so their inner ops are not prematurely
         // claimed by smaller elementwise rules.
@@ -155,7 +157,7 @@ impl OptimizationPass for StandardOpFusion {
         run_if_allowed(OPSET_SWISH, graph, fuse_swish)?;
 
         if highest_emitted > 0 {
-            apply_default_opset_bump(graph, initial_opset, highest_emitted);
+            apply_default_opset_bump(graph, initial_opset, highest_emitted, &emitted);
             graph.validate().map_err(OptimizerError::from)?;
         }
         Ok(())
@@ -163,26 +165,31 @@ impl OptimizationPass for StandardOpFusion {
 }
 
 /// Recursively pin default-domain nodes without an explicit `version` inside
-/// any subgraph that inherits its default-domain opset import from an enclosing
-/// graph whose opset is being bumped. Subgraphs that declare their own `""`
-/// opset import have an independent scope and are left untouched.
-fn pin_inheriting_subgraph_nodes(subgraph: &mut Graph, inherited_opset: u64) {
-    if subgraph.opset_imports().contains_key("") {
-        return;
-    }
+/// every descendant subgraph before the root graph's opset import is bumped.
+///
+/// Subgraphs declaring their own `""` opset import pin their nodes to THAT
+/// declared opset (rather than skipping) because `ChildExecutor` overwrites
+/// child imports with the parent's bumped table at execution time. Explicit
+/// per-node `version` annotations are always preserved.
+fn pin_subgraph_nodes(subgraph: &mut Graph, inherited_opset: u64) {
+    let effective_opset = subgraph
+        .opset_imports()
+        .get("")
+        .copied()
+        .unwrap_or(inherited_opset);
     let ids: Vec<NodeId> = subgraph.nodes().keys().collect();
     for id in ids {
         if subgraph.node(id).is_default_domain() && subgraph.node(id).version.is_none() {
             subgraph
                 .node_mut(id)
-                .set_version(Some(inherited_opset as i64));
+                .set_version(Some(effective_opset as i64));
         }
         for attr in subgraph.node_mut(id).attributes_mut().values_mut() {
             match attr {
-                Attribute::Graph(body) => pin_inheriting_subgraph_nodes(body, inherited_opset),
+                Attribute::Graph(body) => pin_subgraph_nodes(body, effective_opset),
                 Attribute::Graphs(bodies) => {
                     for body in bodies {
-                        pin_inheriting_subgraph_nodes(body, inherited_opset);
+                        pin_subgraph_nodes(body, effective_opset);
                     }
                 }
                 _ => {}
@@ -190,20 +197,24 @@ fn pin_inheriting_subgraph_nodes(subgraph: &mut Graph, inherited_opset: u64) {
         }
     }
     for child in subgraph.subgraph_values_mut() {
-        pin_inheriting_subgraph_nodes(child, inherited_opset);
+        pin_subgraph_nodes(child, effective_opset);
     }
 }
 
 /// Upgrade `graph.opset_imports[""]` to `max(initial_opset, highest_emitted)`.
 ///
-/// When bumping above a declared lower `initial_opset`, stamp pre-existing
-/// default-domain nodes (those without an explicit `version`) — both in the
-/// root graph and recursively in every inheriting subgraph (`If`/`Loop`/`Scan`)
-/// — with `Some(initial_opset)` so legacy ops like opset-11 `Softmax` or
-/// opset-13 `ReduceMean` keep their exact original revision semantics. Newly
-/// emitted fused nodes have `version` set to their required opset during
-/// construction and are cleared back to `None` once the graph opset covers them.
-fn apply_default_opset_bump(graph: &mut Graph, initial_opset: Option<u64>, highest_emitted: u64) {
+/// Newly emitted nodes (`emitted`) always clear `Node.version` to `None` so
+/// they inherit `target_opset` cleanly (avoiding mixed-version errors on
+/// graphs whose opset already covers the emitted op, such as opset 29). When
+/// bumping above a declared lower `initial_opset`, pre-existing default-domain
+/// nodes without an explicit `version` are pinned to their pre-bump effective
+/// opset in both the root graph and all descendant subgraphs.
+fn apply_default_opset_bump(
+    graph: &mut Graph,
+    initial_opset: Option<u64>,
+    highest_emitted: u64,
+    emitted: &HashSet<NodeId>,
+) {
     let target_opset = initial_opset.map_or(highest_emitted, |old| old.max(highest_emitted));
     let bumped = initial_opset.is_some_and(|old| target_opset > old);
 
@@ -213,23 +224,22 @@ fn apply_default_opset_bump(graph: &mut Graph, initial_opset: Option<u64>, highe
         let is_default = node.is_default_domain();
         let current_version = node.version;
         if is_default {
-            if current_version.is_none() && bumped {
-                if let Some(old) = initial_opset {
-                    graph.node_mut(id).set_version(Some(old as i64));
-                }
-            } else if let Some(v) = current_version
-                && v as u64 == target_opset
-            {
+            if emitted.contains(&id) {
                 graph.node_mut(id).set_version(None);
+            } else if current_version.is_none()
+                && bumped
+                && let Some(old) = initial_opset
+            {
+                graph.node_mut(id).set_version(Some(old as i64));
             }
         }
         if bumped && let Some(old) = initial_opset {
             for attr in graph.node_mut(id).attributes_mut().values_mut() {
                 match attr {
-                    Attribute::Graph(body) => pin_inheriting_subgraph_nodes(body, old),
+                    Attribute::Graph(body) => pin_subgraph_nodes(body, old),
                     Attribute::Graphs(bodies) => {
                         for body in bodies {
-                            pin_inheriting_subgraph_nodes(body, old);
+                            pin_subgraph_nodes(body, old);
                         }
                     }
                     _ => {}
@@ -240,7 +250,7 @@ fn apply_default_opset_bump(graph: &mut Graph, initial_opset: Option<u64>, highe
 
     if bumped && let Some(old) = initial_opset {
         for child in graph.subgraph_values_mut() {
-            pin_inheriting_subgraph_nodes(child, old);
+            pin_subgraph_nodes(child, old);
         }
     }
 
@@ -715,6 +725,7 @@ pub(crate) fn region_is_closed(
 pub(crate) fn apply_group_replacements(
     graph: &mut Graph,
     groups: Vec<(Vec<NodeId>, Vec<Node>)>,
+    emitted: &mut HashSet<NodeId>,
 ) -> bool {
     if groups.is_empty() {
         return false;
@@ -732,10 +743,12 @@ pub(crate) fn apply_group_replacements(
     }
     for (old_nodes, new_nodes) in groups {
         for id in old_nodes {
+            emitted.remove(&id);
             graph.remove_node(id);
         }
         for node in new_nodes {
-            graph.insert_node(node);
+            let new_id = graph.insert_node(node);
+            emitted.insert(new_id);
         }
     }
     graph.set_outputs(saved_outputs);
@@ -746,12 +759,13 @@ pub(crate) fn apply_group_replacements(
 pub(crate) fn apply_batch_replacements(
     graph: &mut Graph,
     replacements: Vec<(Vec<NodeId>, Node)>,
+    emitted: &mut HashSet<NodeId>,
 ) -> bool {
     let groups = replacements
         .into_iter()
         .map(|(old_nodes, new_node)| (old_nodes, vec![new_node]))
         .collect();
-    apply_group_replacements(graph, groups)
+    apply_group_replacements(graph, groups, emitted)
 }
 
 /// Helper: check `node` has all inputs/outputs with matching dtype.
@@ -906,7 +920,7 @@ static SWISH_SILU_RULE: LazyLock<RecognitionRule> = LazyLock::new(|| {
     .expect("built-in Swish/SiLU rule must compile")
 });
 
-fn fuse_swish(graph: &mut Graph, ctx: &PassContext) -> Result<bool> {
+fn fuse_swish(graph: &mut Graph, ctx: &PassContext, emitted: &mut HashSet<NodeId>) -> Result<bool> {
     if !has_op(graph, "Sigmoid") {
         return Ok(false);
     }
@@ -952,7 +966,7 @@ fn fuse_swish(graph: &mut Graph, ctx: &PassContext) -> Result<bool> {
             }
             plans
         };
-        if apply_batch_replacements(graph, replacements) {
+        if apply_batch_replacements(graph, replacements, emitted) {
             changed = true;
         }
     }
@@ -990,7 +1004,7 @@ fn fuse_swish(graph: &mut Graph, ctx: &PassContext) -> Result<bool> {
             }
             plans
         };
-        if apply_batch_replacements(graph, replacements) {
+        if apply_batch_replacements(graph, replacements, emitted) {
             changed = true;
         }
     }
@@ -1199,7 +1213,7 @@ fn validate_tanh_gelu_inner(
     Ok(Some((x, t_out, nodes.to_vec())))
 }
 
-fn fuse_gelu(graph: &mut Graph, ctx: &PassContext) -> Result<bool> {
+fn fuse_gelu(graph: &mut Graph, ctx: &PassContext, emitted: &mut HashSet<NodeId>) -> Result<bool> {
     let mut changed = false;
 
     if has_op(graph, "Erf") {
@@ -1235,7 +1249,7 @@ fn fuse_gelu(graph: &mut Graph, ctx: &PassContext) -> Result<bool> {
                 }
                 plans
             };
-            if apply_batch_replacements(graph, replacements) {
+            if apply_batch_replacements(graph, replacements, emitted) {
                 changed = true;
             }
         }
@@ -1322,7 +1336,7 @@ fn fuse_gelu(graph: &mut Graph, ctx: &PassContext) -> Result<bool> {
                 }
                 plans
             };
-            if apply_batch_replacements(graph, replacements) {
+            if apply_batch_replacements(graph, replacements, emitted) {
                 changed = true;
             }
         }
@@ -1555,7 +1569,11 @@ fn validate_layernorm_match(
     )))
 }
 
-fn fuse_layer_norm(graph: &mut Graph, ctx: &PassContext) -> Result<bool> {
+fn fuse_layer_norm(
+    graph: &mut Graph,
+    ctx: &PassContext,
+    emitted: &mut HashSet<NodeId>,
+) -> Result<bool> {
     if !has_op(graph, "ReduceMean") || !has_op(graph, "Sqrt") {
         return Ok(false);
     }
@@ -1587,7 +1605,7 @@ fn fuse_layer_norm(graph: &mut Graph, ctx: &PassContext) -> Result<bool> {
             }
             plans
         };
-        if apply_batch_replacements(graph, replacements) {
+        if apply_batch_replacements(graph, replacements, emitted) {
             changed = true;
         }
     }
@@ -1688,50 +1706,10 @@ static RMSNORM_RSQRT_CAST_DOWN_BEFORE_SCALE: LazyLock<RecognitionRule> = LazyLoc
     .expect("built-in RMSNorm(rsqrt-cast-down-before-scale) rule must compile")
 });
 
-static RMSNORM_CAST_DOWN_AFTER_SCALE: LazyLock<RecognitionRule> = LazyLock::new(|| {
-    RecognitionRule::parse(
-        "StandardRmsNormCastDownAfterScale",
-        "(x, power:value | None, eps, scale, axes:slots[0:*]) => {
-            x_f32 = Cast(x)
-            sq = Pow(x_f32, power) | Mul(x_f32, x_f32)
-            mean = ReduceMean(sq, ...axes)
-            var_eps = Add(mean, eps) | Add(eps, mean)
-            rms = Sqrt(var_eps)
-            norm_f32 = Div(x_f32, rms)
-            scaled_f32 = Mul(norm_f32, scale) | Mul(scale, norm_f32)
-            out = Cast(scaled_f32)
-            return out
-        }",
-        "mean",
-    )
-    .expect("built-in RMSNorm(cast-down-after-scale) rule must compile")
-});
-
-static RMSNORM_RSQRT_CAST_DOWN_AFTER_SCALE: LazyLock<RecognitionRule> = LazyLock::new(|| {
-    RecognitionRule::parse(
-        "StandardRmsNormRsqrtCastDownAfterScale",
-        "(x, power:value | None, eps, scale, axes:slots[0:*]) => {
-            x_f32 = Cast(x)
-            sq = Pow(x_f32, power) | Mul(x_f32, x_f32)
-            mean = ReduceMean(sq, ...axes)
-            var_eps = Add(mean, eps) | Add(eps, mean)
-            rms = Sqrt(var_eps)
-            inv = Reciprocal(rms)
-            norm_f32 = Mul(x_f32, inv) | Mul(inv, x_f32)
-            scaled_f32 = Mul(norm_f32, scale) | Mul(scale, norm_f32)
-            out = Cast(scaled_f32)
-            return out
-        }",
-        "mean",
-    )
-    .expect("built-in RMSNorm(rsqrt-cast-down-after-scale) rule must compile")
-});
-
 #[derive(Clone, Copy)]
 enum RmsCastMode {
     None,
     DownBeforeScale,
-    DownAfterScale,
 }
 
 fn validate_rmsnorm_match(
@@ -1740,13 +1718,13 @@ fn validate_rmsnorm_match(
     cast_mode: RmsCastMode,
     has_one_div: bool,
     ctx: &PassContext,
-) -> Result<Option<(Vec<NodeId>, Node)>> {
+) -> Result<Option<Node>> {
     let nodes = matched.nodes();
     if !all_plain_default(graph, nodes) {
         return Ok(None);
     }
     let x = capture_value(matched, "x")?;
-    let mut scale = capture_value(matched, "scale")?;
+    let scale = capture_value(matched, "scale")?;
     let out = capture_value(matched, "out")?;
     let eps_val = capture_value(matched, "eps")?;
     let mean_val = capture_value(matched, "mean")?;
@@ -1758,7 +1736,6 @@ fn validate_rmsnorm_match(
         return Ok(None);
     }
 
-    let mut extra_nodes = Vec::new();
     match cast_mode {
         RmsCastMode::None => {
             // Require FP32 for no-cast path so stash_type=1 (FLOAT) is exact.
@@ -1775,44 +1752,6 @@ fn validate_rmsnorm_match(
             if !is_cast_to(upcast, DataType::Float32) || !is_cast_to(downcast, x_dtype) {
                 return Ok(None);
             }
-            if graph.value(scale).dtype() != x_dtype {
-                return Ok(None);
-            }
-        }
-        RmsCastMode::DownAfterScale => {
-            if x_dtype == DataType::Float32 {
-                return Ok(None);
-            }
-            let upcast = graph.node(capture_node(matched, "x_f32")?);
-            let downcast = graph.node(capture_node(matched, "out")?);
-            if !is_cast_to(upcast, DataType::Float32) || !is_cast_to(downcast, x_dtype) {
-                return Ok(None);
-            }
-            // If `scale` was upcast from `x_dtype` to FP32 solely for this
-            // multiply, unwrap the Cast so standard RMSNormalization takes the
-            // native-dtype scale directly.
-            if let Some(scale_prod) = graph.value(scale).producer() {
-                let sn = graph.node(scale_prod);
-                if is_cast_to(sn, DataType::Float32)
-                    && let [Some(raw_scale)] = sn.inputs()
-                    && graph.value(*raw_scale).dtype() == x_dtype
-                {
-                    scale = *raw_scale;
-                    if graph.consumers(capture_value(matched, "scale")?)
-                        == [capture_node(matched, "scaled_f32")?]
-                        && !graph
-                            .value(capture_value(matched, "scale")?)
-                            .is_graph_output()
-                    {
-                        extra_nodes.push(scale_prod);
-                    }
-                }
-            }
-            // Standard `ai.onnx::RMSNormalization` derives output dtype from
-            // `scale`, so only absorb the trailing downcast when `scale` also
-            // has `x_dtype` (natively or after unwrapping `Cast(raw_scale -> f32)`).
-            // When `scale` is natively Float32, decline here so the FP32 rules
-            // fuse the inner FP32 subgraph while keeping the trailing downcast.
             if graph.value(scale).dtype() != x_dtype {
                 return Ok(None);
             }
@@ -1872,8 +1811,6 @@ fn validate_rmsnorm_match(
         ("epsilon".into(), Attribute::Float(epsilon)),
         ("stash_type".into(), Attribute::Int(1)),
     ]);
-    let mut all_nodes = nodes.to_vec();
-    all_nodes.extend(extra_nodes);
     let fused = make_standard_node(
         "RMSNormalization",
         OPSET_RMS_NORM,
@@ -1881,10 +1818,14 @@ fn validate_rmsnorm_match(
         vec![Some(out)],
         attrs,
     );
-    Ok(Some((all_nodes, fused)))
+    Ok(Some(fused))
 }
 
-fn fuse_rms_norm(graph: &mut Graph, ctx: &PassContext) -> Result<bool> {
+fn fuse_rms_norm(
+    graph: &mut Graph,
+    ctx: &PassContext,
+    emitted: &mut HashSet<NodeId>,
+) -> Result<bool> {
     if !has_op(graph, "ReduceMean") || !has_op(graph, "Sqrt") {
         return Ok(false);
     }
@@ -1898,16 +1839,6 @@ fn fuse_rms_norm(graph: &mut Graph, ctx: &PassContext) -> Result<bool> {
         (
             &RMSNORM_RSQRT_CAST_DOWN_BEFORE_SCALE,
             RmsCastMode::DownBeforeScale,
-            false,
-        ),
-        (
-            &RMSNORM_CAST_DOWN_AFTER_SCALE,
-            RmsCastMode::DownAfterScale,
-            false,
-        ),
-        (
-            &RMSNORM_RSQRT_CAST_DOWN_AFTER_SCALE,
-            RmsCastMode::DownAfterScale,
             false,
         ),
         (&RMSNORM_DIV, RmsCastMode::None, false),
@@ -1924,25 +1855,17 @@ fn fuse_rms_norm(graph: &mut Graph, ctx: &PassContext) -> Result<bool> {
                 if nodes.iter().any(|n| claimed.contains(n)) {
                     continue;
                 }
-                let Some((all_nodes, fused)) =
+                let Some(fused) =
                     validate_rmsnorm_match(graph, &matched, cast_mode, has_one_div, ctx)?
                 else {
                     continue;
                 };
-                if all_nodes.iter().any(|n| claimed.contains(n)) {
-                    continue;
-                }
-                if all_nodes.len() > nodes.len()
-                    && !region_is_closed(&session, &all_nodes, &[capture_value(&matched, "out")?])
-                {
-                    continue;
-                }
-                claimed.extend(all_nodes.iter().copied());
-                plans.push((all_nodes, fused));
+                claimed.extend(nodes.iter().copied());
+                plans.push((nodes.to_vec(), fused));
             }
             plans
         };
-        if apply_batch_replacements(graph, replacements) {
+        if apply_batch_replacements(graph, replacements, emitted) {
             changed = true;
         }
     }
@@ -2220,7 +2143,11 @@ fn validate_attention_match(
     )))
 }
 
-fn fuse_attention(graph: &mut Graph, ctx: &PassContext) -> Result<bool> {
+fn fuse_attention(
+    graph: &mut Graph,
+    ctx: &PassContext,
+    emitted: &mut HashSet<NodeId>,
+) -> Result<bool> {
     if !has_op(graph, "Softmax") || !has_op(graph, "MatMul") || !has_op(graph, "Transpose") {
         return Ok(false);
     }
@@ -2251,7 +2178,7 @@ fn fuse_attention(graph: &mut Graph, ctx: &PassContext) -> Result<bool> {
             }
             plans
         };
-        if apply_batch_replacements(graph, replacements) {
+        if apply_batch_replacements(graph, replacements, emitted) {
             changed = true;
         }
     }
@@ -2281,7 +2208,7 @@ fn fuse_attention(graph: &mut Graph, ctx: &PassContext) -> Result<bool> {
             }
             plans
         };
-        if apply_batch_replacements(graph, replacements) {
+        if apply_batch_replacements(graph, replacements, emitted) {
             changed = true;
         }
     }
@@ -2306,7 +2233,7 @@ fn fuse_attention(graph: &mut Graph, ctx: &PassContext) -> Result<bool> {
             }
             plans
         };
-        if apply_batch_replacements(graph, replacements) {
+        if apply_batch_replacements(graph, replacements, emitted) {
             changed = true;
         }
     }

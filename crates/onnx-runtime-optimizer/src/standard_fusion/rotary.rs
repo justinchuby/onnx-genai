@@ -568,6 +568,32 @@ fn unwrap_gather_by_position_ids(
     Some((*cache, *pos_ids))
 }
 
+/// Returns whether casting from `src_dtype` (already known nonnegative) to
+/// `dst_dtype` preserves nonnegativity without overflowing or wrapping the sign
+/// bit (e.g. `Uint32 -> Int64` is safe, whereas `Uint32 -> Int32` or
+/// `Uint64 -> Int64` can wrap high-bit values to negative integers).
+fn cast_preserves_nonnegative(src_dtype: DataType, dst_dtype: DataType) -> bool {
+    use DataType::*;
+    match src_dtype {
+        Bool => matches!(
+            dst_dtype,
+            Bool | Uint8 | Uint16 | Uint32 | Uint64 | Int8 | Int16 | Int32 | Int64
+        ),
+        Uint8 => matches!(
+            dst_dtype,
+            Uint8 | Uint16 | Uint32 | Uint64 | Int16 | Int32 | Int64
+        ),
+        Uint16 => matches!(dst_dtype, Uint16 | Uint32 | Uint64 | Int32 | Int64),
+        Uint32 => matches!(dst_dtype, Uint32 | Uint64 | Int64),
+        Uint64 => matches!(dst_dtype, Uint64),
+        Int8 => matches!(dst_dtype, Int8 | Int16 | Int32 | Int64),
+        Int16 => matches!(dst_dtype, Int16 | Int32 | Int64),
+        Int32 => matches!(dst_dtype, Int32 | Int64),
+        Int64 => matches!(dst_dtype, Int64),
+        _ => false,
+    }
+}
+
 /// Prove that an integer index tensor `val` cannot contain negative values
 /// (and when `upper_bound` is known for a constant tensor, stays in bounds).
 /// Required before folding `Gather(cache, pos, axis=0)` into `RotaryEmbedding`
@@ -585,7 +611,7 @@ fn is_provably_nonnegative_indices(
     let v = graph.value(val);
     if matches!(
         v.dtype(),
-        DataType::Uint8 | DataType::Uint16 | DataType::Uint32 | DataType::Uint64
+        DataType::Bool | DataType::Uint8 | DataType::Uint16 | DataType::Uint32 | DataType::Uint64
     ) {
         return true;
     }
@@ -614,12 +640,10 @@ fn is_provably_nonnegative_indices(
             };
             read_i64_vector(graph, min_val, ctx).is_some_and(|m| m.len() == 1 && m[0] >= 0)
         }
-        "Cast" => node
-            .inputs()
-            .first()
-            .copied()
-            .flatten()
-            .is_some_and(|src| is_provably_nonnegative_indices(graph, src, ctx, depth + 1)),
+        "Cast" => node.inputs().first().copied().flatten().is_some_and(|src| {
+            cast_preserves_nonnegative(graph.value(src).dtype(), v.dtype())
+                && is_provably_nonnegative_indices(graph, src, ctx, depth + 1)
+        }),
         "ArgMax" | "ArgMin" | "NonZero" | "Shape" | "Size" => true,
         "Reshape" | "Unsqueeze" | "Squeeze" | "Slice" | "Expand" | "Tile" | "Identity"
         | "Transpose" => node
@@ -1000,6 +1024,7 @@ fn materialize_cache_source(
     src: CacheSource,
     squeezed_cache: &mut HashMap<ValueId, ValueId>,
     counter: &mut usize,
+    emitted: &mut HashSet<NodeId>,
 ) -> ValueId {
     match src {
         CacheSource::Direct(v) => v,
@@ -1028,7 +1053,8 @@ fn materialize_cache_source(
                 vec![Some(out_val)],
                 HashMap::new(),
             );
-            graph.insert_node(squeeze);
+            let id = graph.insert_node(squeeze);
+            emitted.insert(id);
             squeezed_cache.insert(v, out_val);
             out_val
         }
@@ -1040,7 +1066,11 @@ fn materialize_cache_source(
     }
 }
 
-fn apply_planned_rotaries(graph: &mut Graph, plans: Vec<PlannedRotary>) -> bool {
+fn apply_planned_rotaries(
+    graph: &mut Graph,
+    plans: Vec<PlannedRotary>,
+    emitted: &mut HashSet<NodeId>,
+) -> bool {
     if plans.is_empty() {
         return false;
     }
@@ -1048,10 +1078,20 @@ fn apply_planned_rotaries(graph: &mut Graph, plans: Vec<PlannedRotary>) -> bool 
     let mut counter = 0usize;
     let mut replacements = Vec::with_capacity(plans.len());
     for plan in plans {
-        let cos =
-            materialize_cache_source(graph, plan.cache.cos, &mut squeezed_cache, &mut counter);
-        let sin =
-            materialize_cache_source(graph, plan.cache.sin, &mut squeezed_cache, &mut counter);
+        let cos = materialize_cache_source(
+            graph,
+            plan.cache.cos,
+            &mut squeezed_cache,
+            &mut counter,
+            emitted,
+        );
+        let sin = materialize_cache_source(
+            graph,
+            plan.cache.sin,
+            &mut squeezed_cache,
+            &mut counter,
+            emitted,
+        );
         let mut inputs = vec![Some(plan.x), Some(cos), Some(sin)];
         if let Some(pos) = plan.cache.position_ids {
             inputs.push(Some(pos));
@@ -1075,7 +1115,7 @@ fn apply_planned_rotaries(graph: &mut Graph, plans: Vec<PlannedRotary>) -> bool 
         );
         replacements.push((plan.nodes_to_remove, fused));
     }
-    apply_batch_replacements(graph, replacements)
+    apply_batch_replacements(graph, replacements, emitted)
 }
 
 // ─── Validation per pattern variant ──────────────────────────────────────────
@@ -1377,7 +1417,11 @@ fn build_rotary_plan(
     }))
 }
 
-pub(super) fn fuse_rotary_embedding(graph: &mut Graph, ctx: &PassContext) -> Result<bool> {
+pub(super) fn fuse_rotary_embedding(
+    graph: &mut Graph,
+    ctx: &PassContext,
+    emitted: &mut HashSet<NodeId>,
+) -> Result<bool> {
     if !has_op(graph, "Mul") || (!has_op(graph, "Add") && !has_op(graph, "Sub")) {
         return Ok(false);
     }
@@ -1423,7 +1467,7 @@ pub(super) fn fuse_rotary_embedding(graph: &mut Graph, ctx: &PassContext) -> Res
             }
             plans
         };
-        if apply_planned_rotaries(graph, plans) {
+        if apply_planned_rotaries(graph, plans, emitted) {
             changed = true;
         }
     }

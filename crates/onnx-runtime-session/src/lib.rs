@@ -1566,11 +1566,26 @@ fn optimize_graph(
     let pass_ctx = onnx_runtime_ir::graph_rewrite::PassContext::new().with_initializer_resolver(
         std::sync::Arc::new(SessionWeightResolver(std::sync::Arc::clone(weights))),
     );
+    let preserve_single_opset = !allow_opset_bump;
     loop {
         let nodes_before = graph.num_nodes();
         {
             let mut span = trace_span("session.optimize_graph", "session");
-            onnx_runtime_optimizer::run_passes(graph, &passes, &pass_ctx)?;
+            if preserve_single_opset && reject_mixed_versions_for_ep_context_export(graph).is_ok() {
+                for pass in &passes {
+                    let snapshot = graph.clone();
+                    onnx_runtime_optimizer::run_passes(
+                        graph,
+                        std::slice::from_ref(pass),
+                        &pass_ctx,
+                    )?;
+                    if reject_mixed_versions_for_ep_context_export(graph).is_err() {
+                        *graph = snapshot;
+                    }
+                }
+            } else {
+                onnx_runtime_optimizer::run_passes(graph, &passes, &pass_ctx)?;
+            }
             if let Some(span) = span.as_mut() {
                 span.set_args(
                     Args::new()

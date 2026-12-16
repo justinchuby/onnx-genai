@@ -1287,14 +1287,15 @@ fn opset_bump_pins_inheriting_subgraphs_and_preserves_independent_scopes() {
     assert_eq!(then_sm.version, Some(11));
     assert_eq!(then_relu.version, Some(10));
 
-    // Independently scoped subgraph: Softmax untouched (`version == None`).
+    // Independently scoped subgraph: Softmax pinned to its own declared opset 13
+    // (surviving ChildExecutor overwriting child imports with root's bumped 24).
     let else_sub = g.subgraph(if_id, &"else_branch".into()).unwrap();
     let else_sm = else_sub
         .nodes()
         .values()
         .find(|n| n.op_type == "Softmax")
         .unwrap();
-    assert_eq!(else_sm.version, None);
+    assert_eq!(else_sm.version, Some(13));
     assert_eq!(else_sub.opset_imports().get("").copied(), Some(13));
 }
 
@@ -1778,4 +1779,213 @@ fn rejects_inexact_integer_exponents_and_algebraic_constants() {
             .unwrap();
         assert_eq!(count_op(&g, "Gelu"), 0);
     }
+}
+
+/// Re-review #1: On an opset-29 graph, emitting Swish (required opset 24) must
+/// leave `node.version == None` so the graph stays single-opset for EPContext export.
+#[test]
+fn emitted_op_leaves_node_version_none_when_graph_opset_already_covers_it() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_named_value("x", DataType::Float32, static_shape([2, 4]));
+    g.add_input(x);
+    let sig = op(&mut g, "Sigmoid", &[x], DataType::Float32, &[2, 4]);
+    let y = op(&mut g, "Mul", &[x, sig], DataType::Float32, &[2, 4]);
+    g.add_output(y);
+
+    StandardOpFusion::new()
+        .run(&mut g, &PassContext::new())
+        .unwrap();
+
+    assert_eq!(g.opset_imports().get("").copied(), Some(29));
+    let swish = g.node(g.value(y).producer().unwrap());
+    assert_eq!(swish.op_type, "Swish");
+    assert_eq!(swish.version, None);
+}
+
+/// Re-review #2: Casting `Uint32` to `Int32` can wrap values >= 2^31 to
+/// negative integers, so RoPE must NOT fold `Gather` into `position_ids`.
+#[test]
+fn rotary_keeps_gathers_on_narrowing_uint32_to_int32_cast() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 23);
+    let x = g.create_named_value("x", DataType::Float32, static_shape([1, 2, 3, 8]));
+    let cos_table = g.create_named_value("cos_table", DataType::Float32, static_shape([16, 4]));
+    let sin_table = g.create_named_value("sin_table", DataType::Float32, static_shape([16, 4]));
+    let pos_u32 = g.create_named_value("pos_u32", DataType::Uint32, static_shape([1, 3]));
+    for inp in [x, cos_table, sin_table, pos_u32] {
+        g.add_input(inp);
+    }
+    let pos_i32 = op_attrs(
+        &mut g,
+        "Cast",
+        &[pos_u32],
+        DataType::Int32,
+        &[1, 3],
+        HashMap::from([("to".into(), Attribute::Int(DataType::Int32 as i64))]),
+    );
+    let cos_3d = op_attrs(
+        &mut g,
+        "Gather",
+        &[cos_table, pos_i32],
+        DataType::Float32,
+        &[1, 3, 4],
+        HashMap::from([("axis".into(), Attribute::Int(0))]),
+    );
+    let sin_3d = op_attrs(
+        &mut g,
+        "Gather",
+        &[sin_table, pos_i32],
+        DataType::Float32,
+        &[1, 3, 4],
+        HashMap::from([("axis".into(), Attribute::Int(0))]),
+    );
+    let cos_dup = op_attrs(
+        &mut g,
+        "Concat",
+        &[cos_3d, cos_3d],
+        DataType::Float32,
+        &[1, 3, 8],
+        HashMap::from([("axis".into(), Attribute::Int(-1))]),
+    );
+    let sin_dup = op_attrs(
+        &mut g,
+        "Concat",
+        &[sin_3d, sin_3d],
+        DataType::Float32,
+        &[1, 3, 8],
+        HashMap::from([("axis".into(), Attribute::Int(-1))]),
+    );
+    let ax1 = i64_init(&mut g, "ax1", &[1]);
+    let cos_4d = op(
+        &mut g,
+        "Unsqueeze",
+        &[cos_dup, ax1],
+        DataType::Float32,
+        &[1, 1, 3, 8],
+    );
+    let sin_4d = op(
+        &mut g,
+        "Unsqueeze",
+        &[sin_dup, ax1],
+        DataType::Float32,
+        &[1, 1, 3, 8],
+    );
+    let x1 = g.create_value(DataType::Float32, static_shape([1, 2, 3, 4]));
+    let x2 = g.create_value(DataType::Float32, static_shape([1, 2, 3, 4]));
+    let mut split = Node::new(NodeId(0), "Split", vec![Some(x)], vec![x1, x2]);
+    split.attributes.insert("axis".into(), Attribute::Int(-1));
+    g.insert_node(split);
+    let neg_x2 = op(&mut g, "Neg", &[x2], DataType::Float32, &[1, 2, 3, 4]);
+    let rot = op_attrs(
+        &mut g,
+        "Concat",
+        &[neg_x2, x1],
+        DataType::Float32,
+        &[1, 2, 3, 8],
+        HashMap::from([("axis".into(), Attribute::Int(-1))]),
+    );
+    let xc = op(
+        &mut g,
+        "Mul",
+        &[x, cos_4d],
+        DataType::Float32,
+        &[1, 2, 3, 8],
+    );
+    let rs = op(
+        &mut g,
+        "Mul",
+        &[rot, sin_4d],
+        DataType::Float32,
+        &[1, 2, 3, 8],
+    );
+    let out = op(&mut g, "Add", &[xc, rs], DataType::Float32, &[1, 2, 3, 8]);
+    g.add_output(out);
+
+    run_passes(&mut g, &standard_fusion_passes(), &PassContext::new()).unwrap();
+
+    assert_eq!(count_op(&g, "RotaryEmbedding"), 1);
+    assert_eq!(
+        count_op(&g, "Gather"),
+        2,
+        "Uint32->Int32 cast is not sign-safe; Gather nodes must remain"
+    );
+    let rope = g.node(g.value(out).producer().unwrap());
+    assert_eq!(rope.inputs(), &[Some(x), Some(cos_3d), Some(sin_3d)]);
+}
+
+/// Re-review #5: In `DownAfterScale` (even when `scale` is also Cast from FP16
+/// to FP32), fuse only the inner FP32 normalization + scale into an FP32
+/// `RMSNormalization(stash_type=1)`, keeping input and output casts intact.
+#[test]
+fn rmsnorm_down_after_scale_keeps_casts_for_exact_fp32_scale_rounding() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 18);
+    let x = g.create_named_value("x", DataType::Float16, static_shape([2, 3, 4]));
+    let w = g.create_named_value("w", DataType::Float16, static_shape([4]));
+    g.add_input(x);
+    g.add_input(w);
+    let eps = f32_init(&mut g, "eps", &[], &[1e-5]);
+    let axes = i64_init(&mut g, "axes", &[-1]);
+
+    let x_f32 = op_attrs(
+        &mut g,
+        "Cast",
+        &[x],
+        DataType::Float32,
+        &[2, 3, 4],
+        HashMap::from([("to".into(), Attribute::Int(DataType::Float32 as i64))]),
+    );
+    let w_f32 = op_attrs(
+        &mut g,
+        "Cast",
+        &[w],
+        DataType::Float32,
+        &[4],
+        HashMap::from([("to".into(), Attribute::Int(DataType::Float32 as i64))]),
+    );
+    let sq = op(
+        &mut g,
+        "Mul",
+        &[x_f32, x_f32],
+        DataType::Float32,
+        &[2, 3, 4],
+    );
+    let mean = op_attrs(
+        &mut g,
+        "ReduceMean",
+        &[sq, axes],
+        DataType::Float32,
+        &[2, 3, 1],
+        HashMap::from([("keepdims".into(), Attribute::Int(1))]),
+    );
+    let ve = op(&mut g, "Add", &[mean, eps], DataType::Float32, &[2, 3, 1]);
+    let rms = op(&mut g, "Sqrt", &[ve], DataType::Float32, &[2, 3, 1]);
+    let norm_f32 = op(&mut g, "Div", &[x_f32, rms], DataType::Float32, &[2, 3, 4]);
+    let scaled_f32 = op(
+        &mut g,
+        "Mul",
+        &[norm_f32, w_f32],
+        DataType::Float32,
+        &[2, 3, 4],
+    );
+    let out = op_attrs(
+        &mut g,
+        "Cast",
+        &[scaled_f32],
+        DataType::Float16,
+        &[2, 3, 4],
+        HashMap::from([("to".into(), Attribute::Int(DataType::Float16 as i64))]),
+    );
+    g.add_output(out);
+
+    run_passes(&mut g, &standard_fusion_passes(), &PassContext::new()).unwrap();
+
+    assert_eq!(count_op(&g, "RMSNormalization"), 1);
+    assert_eq!(count_op(&g, "Cast"), 3);
+    let rms_node = g.node(g.value(scaled_f32).producer().unwrap());
+    assert_eq!(rms_node.op_type, "RMSNormalization");
+    assert_eq!(rms_node.inputs(), &[Some(x_f32), Some(w_f32)]);
+    assert_eq!(g.node(g.value(out).producer().unwrap()).op_type, "Cast");
+    assert_eq!(g.value(out).dtype(), DataType::Float16);
 }

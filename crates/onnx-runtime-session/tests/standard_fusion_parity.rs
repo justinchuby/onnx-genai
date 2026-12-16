@@ -1873,3 +1873,278 @@ fn ep_context_export_succeeds_on_opset17_graph_with_silu() {
     assert!(temp.exists());
     let _ = std::fs::remove_file(&temp);
 }
+
+/// Re-review #1 end-to-end: On an opset-29 graph containing SiLU, fusion emits
+/// standard `Swish` with `node.version == None`, and EPContext export succeeds.
+#[test]
+fn ep_context_export_succeeds_on_opset29_graph_with_silu() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_named_value("x", DataType::Float32, static_shape([2, 4]));
+    g.add_input(x);
+    let r = op(&mut g, "Relu", &[x], DataType::Float32, &[2, 4]);
+    let sig = op(&mut g, "Sigmoid", &[r], DataType::Float32, &[2, 4]);
+    let y = op(&mut g, "Mul", &[r, sig], DataType::Float32, &[2, 4]);
+    g.add_output(y);
+
+    let bytes = encode_model(&Model::new(&g)).expect("encode opset-29 SiLU model");
+    let temp = std::env::temp_dir().join(format!(
+        "nxrt_epctx_opset29_silu_{}.onnx",
+        std::process::id()
+    ));
+    let temp_str = temp.to_string_lossy().into_owned();
+
+    let session = InferenceSession::builder()
+        .model_bytes(bytes)
+        .option("ep.context_enable", "1")
+        .option("ep.context_file_path", &temp_str)
+        .build()
+        .expect("build opset-29 session with ep.context_enable=1");
+
+    assert_eq!(count_std_op(session.graph(), "Swish"), 1);
+    let swish = session
+        .graph()
+        .nodes()
+        .values()
+        .find(|n| n.op_type == "Swish")
+        .unwrap();
+    assert_eq!(swish.version, None);
+
+    let exported = session
+        .export_ep_context(std::path::Path::new("model29.onnx"), &[])
+        .expect("export_ep_context must succeed on opset-29 graph with fused Swish");
+    assert_eq!(exported, temp);
+    assert!(temp.exists());
+    let _ = std::fs::remove_file(&temp);
+}
+
+/// Re-review #3 end-to-end: A `Scan` whose body returns `[B, H, 1, d_v]`
+/// (outer `Scan` output 5-D `[B, T, H, 1, d_v]`) collapses into
+/// `LinearAttention` + `Reshape`, preserving exact 5-D output rank and parity.
+#[test]
+fn parity_linear_attention_scan_preserves_5d_body_output_rank() {
+    let mut body = Graph::new();
+    body.set_opset_import("", 21);
+    let s_in = body.create_named_value("s_in", DataType::Float32, static_shape([1, 2, 4, 4]));
+    let q_t = body.create_named_value("q_t", DataType::Float32, static_shape([1, 8]));
+    let k_t = body.create_named_value("k_t", DataType::Float32, static_shape([1, 8]));
+    let v_t = body.create_named_value("v_t", DataType::Float32, static_shape([1, 8]));
+    for inp in [s_in, q_t, k_t, v_t] {
+        body.add_input(inp);
+    }
+    let sh_qkv = i64_init(&mut body, "sh_qkv", &[1, 2, 1, 4]);
+    let q4 = op(
+        &mut body,
+        "Reshape",
+        &[q_t, sh_qkv],
+        DataType::Float32,
+        &[1, 2, 1, 4],
+    );
+    let k4 = op(
+        &mut body,
+        "Reshape",
+        &[k_t, sh_qkv],
+        DataType::Float32,
+        &[1, 2, 1, 4],
+    );
+    let v4 = op(
+        &mut body,
+        "Reshape",
+        &[v_t, sh_qkv],
+        DataType::Float32,
+        &[1, 2, 1, 4],
+    );
+    let kt = op_attrs(
+        &mut body,
+        "Transpose",
+        &[k4],
+        DataType::Float32,
+        &[1, 2, 4, 1],
+        HashMap::from([("perm".into(), Attribute::Ints(vec![0, 1, 3, 2]))]),
+    );
+    let upd = op(
+        &mut body,
+        "MatMul",
+        &[kt, v4],
+        DataType::Float32,
+        &[1, 2, 4, 4],
+    );
+    let s_out = op(
+        &mut body,
+        "Add",
+        &[s_in, upd],
+        DataType::Float32,
+        &[1, 2, 4, 4],
+    );
+    // Body returns 4-D `[B, H, 1, d_v]` directly (NO Reshape to `[B, H*d_v]`).
+    let y4 = op(
+        &mut body,
+        "MatMul",
+        &[q4, s_out],
+        DataType::Float32,
+        &[1, 2, 1, 4],
+    );
+    body.add_output(s_out);
+    body.add_output(y4);
+
+    let mut g = Graph::new();
+    g.set_opset_import("", 21);
+    let past_s = g.create_named_value("past_s", DataType::Float32, static_shape([1, 2, 4, 4]));
+    let q_seq = g.create_named_value("q_seq", DataType::Float32, static_shape([1, 3, 8]));
+    let k_seq = g.create_named_value("k_seq", DataType::Float32, static_shape([1, 3, 8]));
+    let v_seq = g.create_named_value("v_seq", DataType::Float32, static_shape([1, 3, 8]));
+    for inp in [past_s, q_seq, k_seq, v_seq] {
+        g.add_input(inp);
+    }
+    let final_s = g.create_named_value("final_s", DataType::Float32, static_shape([1, 2, 4, 4]));
+    // Outer Scan stacks axis 1 -> 5-D `[B=1, T=3, H=2, 1, d_v=4]`!
+    let y_seq = g.create_named_value("y_seq", DataType::Float32, static_shape([1, 3, 2, 1, 4]));
+    g.add_output(y_seq);
+    g.add_output(final_s);
+
+    let mut scan = Node::new(
+        NodeId(0),
+        "Scan",
+        vec![Some(past_s), Some(q_seq), Some(k_seq), Some(v_seq)],
+        vec![final_s, y_seq],
+    );
+    scan.attributes
+        .insert("num_scan_inputs".into(), Attribute::Int(3));
+    scan.attributes
+        .insert("scan_input_axes".into(), Attribute::Ints(vec![1, 1, 1]));
+    scan.attributes
+        .insert("scan_output_axes".into(), Attribute::Ints(vec![1]));
+    scan.attributes
+        .insert("body".into(), Attribute::Graph(Box::new(body.clone())));
+    let scan_id = g.insert_node(scan);
+    g.set_subgraph(scan_id, "body", body);
+
+    let past_t = Tensor::from_f32(
+        &[1, 2, 4, 4],
+        &(0..32)
+            .map(|i| (i as f32 - 16.0) * 0.03)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let q_t = Tensor::from_f32(
+        &[1, 3, 8],
+        &(0..24)
+            .map(|i| (i as f32 - 12.0) * 0.08)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let k_t = Tensor::from_f32(
+        &[1, 3, 8],
+        &(0..24)
+            .map(|i| ((i * 7 % 11) as f32 - 5.0) * 0.1)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let v_t = Tensor::from_f32(
+        &[1, 3, 8],
+        &(0..24)
+            .map(|i| ((i * 5 % 13) as f32 - 6.0) * 0.1)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+
+    assert_fusion_parity(
+        "LinearAttention(Scan-5D-output)",
+        g,
+        &[
+            ("past_s", &past_t),
+            ("q_seq", &q_t),
+            ("k_seq", &k_t),
+            ("v_seq", &v_t),
+        ],
+        "LinearAttention",
+        1,
+        1e-5,
+    );
+}
+
+/// Re-review #4 end-to-end: An `If` branch with an opset-11 rank-3 `Softmax`
+/// (default `axis=1`, normalizing over all 6 elements so sum == 1.0, NOT 2.0)
+/// keeps exact opset-11 semantics after an unrelated root SiLU fusion bumps
+/// the root opset from 11 to 24.
+#[test]
+fn parity_unrelated_root_silu_preserves_if_branch_opset11_softmax_semantics() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 11);
+    let cond = g.create_named_value("cond", DataType::Bool, static_shape([]));
+    let x = g.create_named_value("x", DataType::Float32, static_shape([1, 2, 3]));
+    let z = g.create_named_value("z", DataType::Float32, static_shape([2, 4]));
+    g.add_input(cond);
+    g.add_input(x);
+    g.add_input(z);
+
+    // Unrelated root SiLU forces opset bump 11 -> 24.
+    let sig = op(&mut g, "Sigmoid", &[z], DataType::Float32, &[2, 4]);
+    let silu_out = op(&mut g, "Mul", &[z, sig], DataType::Float32, &[2, 4]);
+
+    // Explicitly scoped `then_branch` with opset 11 Softmax on rank-3 input `x`.
+    let mut then_g = Graph::new();
+    then_g.set_opset_import("", 11);
+    let tx = then_g.create_named_value("x", DataType::Float32, static_shape([1, 2, 3]));
+    let t_sm = op_attrs(
+        &mut then_g,
+        "Softmax",
+        &[tx],
+        DataType::Float32,
+        &[1, 2, 3],
+        HashMap::from([("axis".into(), Attribute::Int(1))]),
+    );
+    then_g.add_output(t_sm);
+
+    let mut else_g = Graph::new();
+    else_g.set_opset_import("", 11);
+    let ex = else_g.create_named_value("x", DataType::Float32, static_shape([1, 2, 3]));
+    let e_out = op(
+        &mut else_g,
+        "Identity",
+        &[ex],
+        DataType::Float32,
+        &[1, 2, 3],
+    );
+    else_g.add_output(e_out);
+
+    let if_out = g.create_named_value("if_out", DataType::Float32, static_shape([1, 2, 3]));
+    let mut if_node = Node::new(NodeId(0), "If", vec![Some(cond)], vec![if_out]);
+    if_node.attributes.insert(
+        "then_branch".into(),
+        Attribute::Graph(Box::new(then_g.clone())),
+    );
+    if_node.attributes.insert(
+        "else_branch".into(),
+        Attribute::Graph(Box::new(else_g.clone())),
+    );
+    let if_id = g.insert_node(if_node);
+    g.set_subgraph(if_id, "then_branch", then_g);
+    g.set_subgraph(if_id, "else_branch", else_g);
+    g.add_output(if_out);
+    g.add_output(silu_out);
+
+    let cond_t = Tensor::from_raw(DataType::Bool, vec![], &[1u8]).unwrap();
+    let x_t = Tensor::from_f32(&[1, 2, 3], &[0.5, -1.0, 2.0, -0.5, 1.5, 0.25]).unwrap();
+    let z_t = Tensor::from_f32(&[2, 4], &[-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0, 3.0]).unwrap();
+    assert_fusion_parity(
+        "UnrelatedSiLU+If(explicit-opset11-Softmax)",
+        g.clone(),
+        &[("cond", &cond_t), ("x", &x_t), ("z", &z_t)],
+        "Swish",
+        1,
+        1e-5,
+    );
+
+    // Explicitly verify opset-11 flattened Softmax semantics (sum over all 6 elements == 1.0,
+    // NOT opset-13 axis=1 column-wise sum == 3.0!).
+    let mut session = InferenceSession::from_graph(g).expect("build session");
+    let outs = session
+        .run(&[("cond", &cond_t), ("x", &x_t), ("z", &z_t)])
+        .expect("run");
+    let total_sum: f32 = outs[0].to_vec_f32().into_iter().sum();
+    assert!(
+        (total_sum - 1.0).abs() < 1e-5,
+        "opset-11 Softmax(axis=1) on [1,2,3] must sum to 1.0 across all 6 elements, got {total_sum}"
+    );
+}

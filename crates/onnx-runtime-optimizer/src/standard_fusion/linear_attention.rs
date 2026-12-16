@@ -829,6 +829,7 @@ fn ensure_3d_t1(
     batch_dim: Dim,
     last_dim: usize,
     counter: &mut usize,
+    emitted: &mut HashSet<NodeId>,
 ) -> ValueId {
     let val_ref = graph.value(val);
     let dtype = val_ref.dtype();
@@ -860,11 +861,16 @@ fn ensure_3d_t1(
         vec![Some(out_val)],
         HashMap::new(),
     );
-    graph.insert_node(reshape);
+    let id = graph.insert_node(reshape);
+    emitted.insert(id);
     out_val
 }
 
-fn apply_single_step_plans(graph: &mut Graph, plans: Vec<PlannedSingleStep>) -> bool {
+fn apply_single_step_plans(
+    graph: &mut Graph,
+    plans: Vec<PlannedSingleStep>,
+    emitted: &mut HashSet<NodeId>,
+) -> bool {
     if plans.is_empty() {
         return false;
     }
@@ -878,6 +884,7 @@ fn apply_single_step_plans(graph: &mut Graph, plans: Vec<PlannedSingleStep>) -> 
             plan.batch_dim,
             plan.q_num_heads * plan.d_k,
             &mut counter,
+            emitted,
         );
         let k = ensure_3d_t1(
             graph,
@@ -885,6 +892,7 @@ fn apply_single_step_plans(graph: &mut Graph, plans: Vec<PlannedSingleStep>) -> 
             plan.batch_dim,
             plan.kv_num_heads * plan.d_k,
             &mut counter,
+            emitted,
         );
         let state_heads = plan.v_num_heads.unwrap_or(plan.kv_num_heads);
         let v = ensure_3d_t1(
@@ -893,13 +901,14 @@ fn apply_single_step_plans(graph: &mut Graph, plans: Vec<PlannedSingleStep>) -> 
             plan.batch_dim,
             state_heads * plan.d_v,
             &mut counter,
+            emitted,
         );
-        let decay = plan
-            .decay
-            .map(|(val, last)| ensure_3d_t1(graph, val, plan.batch_dim, last, &mut counter));
-        let beta = plan
-            .beta
-            .map(|(val, last)| ensure_3d_t1(graph, val, plan.batch_dim, last, &mut counter));
+        let decay = plan.decay.map(|(val, last)| {
+            ensure_3d_t1(graph, val, plan.batch_dim, last, &mut counter, emitted)
+        });
+        let beta = plan.beta.map(|(val, last)| {
+            ensure_3d_t1(graph, val, plan.batch_dim, last, &mut counter, emitted)
+        });
 
         let mut inputs = vec![Some(q), Some(k), Some(v)];
         if plan.past_state.is_some() || decay.is_some() || beta.is_some() {
@@ -982,16 +991,42 @@ fn apply_single_step_plans(graph: &mut Graph, plans: Vec<PlannedSingleStep>) -> 
         groups.push((plan.nodes_to_remove, new_nodes));
     }
 
-    apply_group_replacements(graph, groups)
+    apply_group_replacements(graph, groups, emitted)
 }
 
 // ─── Multi-step Scan -> LinearAttention collapse ─────────────────────────────
+
+enum ScanOutputLayout {
+    /// Outer Scan output is already packed 3-D `[B, T, H_out * d_v]`.
+    Packed3D,
+    /// Outer Scan output has unpacked shape `[B, T, H_out, 1, d_v]` (body
+    /// returned `[B, H_out, 1, d_v]`) or `[B, T, H_out, d_v]` — reshape
+    /// `[B, T, H_out * d_v]` back to preserve exact output rank/shape.
+    ReshapeTo(Vec<i64>),
+}
+
+struct PlannedScanLinearAttention {
+    scan_id: NodeId,
+    inputs: Vec<Option<ValueId>>,
+    y_scan_out: ValueId,
+    present_state_out: ValueId,
+    attrs: HashMap<String, Attribute>,
+    outer_b: Dim,
+    outer_t: Dim,
+    out_hidden: usize,
+    act_dtype: DataType,
+    output_layout: ScanOutputLayout,
+}
 
 /// Collapse a forward `Scan` node whose body is a pure single-step
 /// `LinearAttention` recurrence (on `[B, T, ...]` scan inputs along axis 1)
 /// into a single `ai.onnx::LinearAttention` (opset 29) node over the full
 /// sequence `T`.
-fn fuse_scan_linear_attention(graph: &mut Graph, ctx: &PassContext) -> Result<bool> {
+fn fuse_scan_linear_attention(
+    graph: &mut Graph,
+    ctx: &PassContext,
+    emitted: &mut HashSet<NodeId>,
+) -> Result<bool> {
     if !has_op(graph, "Scan") {
         return Ok(false);
     }
@@ -1002,31 +1037,76 @@ fn fuse_scan_linear_attention(graph: &mut Graph, ctx: &PassContext) -> Result<bo
         .map(|(id, _)| id)
         .collect();
 
-    let mut replacements: Vec<(NodeId, Node)> = Vec::new();
+    let mut planned: Vec<PlannedScanLinearAttention> = Vec::new();
     for scan_id in scan_ids {
-        let Some(fused) = try_match_scan_linear_attention(graph, scan_id, ctx)? else {
+        let Some(plan) = try_match_scan_linear_attention(graph, scan_id, ctx)? else {
             continue;
         };
-        replacements.push((scan_id, fused));
+        planned.push(plan);
     }
-    if replacements.is_empty() {
+    if planned.is_empty() {
         return Ok(false);
     }
-    let groups: Vec<(Vec<NodeId>, Vec<Node>)> = replacements
-        .into_iter()
-        .map(|(scan_id, fused)| {
-            graph.retain_subgraphs(|(owner, _), _| *owner != scan_id);
-            (vec![scan_id], vec![fused])
-        })
-        .collect();
-    Ok(apply_group_replacements(graph, groups))
+    let mut counter = 0usize;
+    let mut groups: Vec<(Vec<NodeId>, Vec<Node>)> = Vec::with_capacity(planned.len());
+    for plan in planned {
+        graph.retain_subgraphs(|(owner, _), _| *owner != plan.scan_id);
+        let mut new_nodes = Vec::new();
+        let la_y_out = match plan.output_layout {
+            ScanOutputLayout::Packed3D => plan.y_scan_out,
+            ScanOutputLayout::ReshapeTo(target_dims) => {
+                let tmp_3d = graph.create_value(
+                    plan.act_dtype,
+                    vec![plan.outer_b, plan.outer_t, Dim::Static(plan.out_hidden)],
+                );
+                let bytes: Vec<u8> = target_dims.iter().flat_map(|d| d.to_le_bytes()).collect();
+                let shape_name = format!("__std_fusion_scan_linattn_out_shape_{counter}");
+                counter += 1;
+                let shape_val = insert_inline_initializer(
+                    graph,
+                    shape_name,
+                    DataType::Int64,
+                    vec![target_dims.len()],
+                    bytes,
+                );
+                let reshape = make_standard_node(
+                    "Reshape",
+                    14,
+                    vec![Some(tmp_3d), Some(shape_val)],
+                    vec![Some(plan.y_scan_out)],
+                    HashMap::new(),
+                );
+                let fused = make_standard_node(
+                    "LinearAttention",
+                    OPSET_LINEAR_ATTENTION,
+                    plan.inputs,
+                    vec![Some(tmp_3d), Some(plan.present_state_out)],
+                    plan.attrs,
+                );
+                new_nodes.push(fused);
+                new_nodes.push(reshape);
+                groups.push((vec![plan.scan_id], new_nodes));
+                continue;
+            }
+        };
+        let fused = make_standard_node(
+            "LinearAttention",
+            OPSET_LINEAR_ATTENTION,
+            plan.inputs,
+            vec![Some(la_y_out), Some(plan.present_state_out)],
+            plan.attrs,
+        );
+        new_nodes.push(fused);
+        groups.push((vec![plan.scan_id], new_nodes));
+    }
+    Ok(apply_group_replacements(graph, groups, emitted))
 }
 
 fn try_match_scan_linear_attention(
     graph: &Graph,
     scan_id: NodeId,
     ctx: &PassContext,
-) -> Result<Option<Node>> {
+) -> Result<Option<PlannedScanLinearAttention>> {
     let scan = graph.node(scan_id);
     let Some(num_scan_inputs) = scan
         .attr("num_scan_inputs")
@@ -1276,6 +1356,53 @@ fn try_match_scan_linear_attention(
             {
                 continue;
             }
+            let Some(outer_t) = outer_t else {
+                continue;
+            };
+            let out_hidden = plan.output_heads * d_v;
+            let Some(body_y_shape) = body.value(body_y_out).tensor_shape() else {
+                continue;
+            };
+            let Some(outer_y_shape) = graph.value(*y_scan_out).tensor_shape() else {
+                continue;
+            };
+            // Verify exact output rank/shape contract between Scan body output
+            // and outer Scan output along scan_output_axes=[1].
+            let output_layout = if body_y_shape.len() == 2
+                && body_y_shape[1].as_static() == Some(out_hidden)
+                && outer_y_shape.len() == 3
+                && outer_y_shape[0] == outer_b
+                && outer_y_shape[1] == outer_t
+                && outer_y_shape[2].as_static() == Some(out_hidden)
+            {
+                ScanOutputLayout::Packed3D
+            } else if body_y_shape.len() == 4
+                && body_y_shape[1].as_static() == Some(plan.output_heads)
+                && body_y_shape[2].as_static() == Some(1)
+                && body_y_shape[3].as_static() == Some(d_v)
+                && outer_y_shape.len() == 5
+                && outer_y_shape[0] == outer_b
+                && outer_y_shape[1] == outer_t
+                && outer_y_shape[2].as_static() == Some(plan.output_heads)
+                && outer_y_shape[3].as_static() == Some(1)
+                && outer_y_shape[4].as_static() == Some(d_v)
+            {
+                // Preserve exact 5-D Scan output rank `[B, T, H_out, 1, d_v]`
+                // using ONNX Reshape `0` dims so dynamic B/T work cleanly too.
+                ScanOutputLayout::ReshapeTo(vec![0, 0, plan.output_heads as i64, 1, d_v as i64])
+            } else if body_y_shape.len() == 3
+                && body_y_shape[1].as_static() == Some(plan.output_heads)
+                && body_y_shape[2].as_static() == Some(d_v)
+                && outer_y_shape.len() == 4
+                && outer_y_shape[0] == outer_b
+                && outer_y_shape[1] == outer_t
+                && outer_y_shape[2].as_static() == Some(plan.output_heads)
+                && outer_y_shape[3].as_static() == Some(d_v)
+            {
+                ScanOutputLayout::ReshapeTo(vec![0, 0, plan.output_heads as i64, d_v as i64])
+            } else {
+                continue;
+            };
 
             let mut inputs = vec![
                 Some(outer_q),
@@ -1307,13 +1434,18 @@ fn try_match_scan_linear_attention(
             if let Some(vh) = plan.v_num_heads {
                 attrs.insert("v_num_heads".into(), Attribute::Int(vh as i64));
             }
-            return Ok(Some(make_standard_node(
-                "LinearAttention",
-                OPSET_LINEAR_ATTENTION,
+            return Ok(Some(PlannedScanLinearAttention {
+                scan_id,
                 inputs,
-                vec![Some(*y_scan_out), Some(*present_state_out)],
+                y_scan_out: *y_scan_out,
+                present_state_out: *present_state_out,
                 attrs,
-            )));
+                outer_b,
+                outer_t,
+                out_hidden,
+                act_dtype,
+                output_layout,
+            }));
         }
     }
 
@@ -1322,11 +1454,15 @@ fn try_match_scan_linear_attention(
 
 // ─── Entry point ─────────────────────────────────────────────────────────────
 
-pub(super) fn fuse_linear_attention(graph: &mut Graph, ctx: &PassContext) -> Result<bool> {
+pub(super) fn fuse_linear_attention(
+    graph: &mut Graph,
+    ctx: &PassContext,
+    emitted: &mut HashSet<NodeId>,
+) -> Result<bool> {
     let mut changed = false;
 
     // 1. Multi-step `Scan`-looped linear attention collapse.
-    if fuse_scan_linear_attention(graph, ctx)? {
+    if fuse_scan_linear_attention(graph, ctx, emitted)? {
         changed = true;
     }
 
@@ -1370,7 +1506,7 @@ pub(super) fn fuse_linear_attention(graph: &mut Graph, ctx: &PassContext) -> Res
             }
             plans
         };
-        if apply_single_step_plans(graph, plans) {
+        if apply_single_step_plans(graph, plans, emitted) {
             changed = true;
         }
     }
