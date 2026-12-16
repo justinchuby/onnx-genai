@@ -797,6 +797,178 @@ fn contrib_cdist_and_inverse_validate_matrix_geometry() {
 }
 
 #[test]
+fn torch_aten_linalg_ops_infer_shapes_and_validate_contracts() {
+    let domain = "pkg.torch.aten";
+
+    // linalg_inv: f16, bf16, f32, f64.
+    let inv = with_domain(node("linalg_inv", 1, 1), domain);
+    let shape = vec![sym(1), c(5), c(5)];
+    for dtype in [
+        DataType::Float16,
+        DataType::BFloat16,
+        DataType::Float32,
+        DataType::Float64,
+    ] {
+        let output = run(&inv, vec![tin(dtype, shape.clone())], 1);
+        assert_eq!(out_shape(&output), shape);
+        assert_eq!(out_dtype(&output), dtype);
+    }
+    assert!(try_run(&inv, vec![f32in(vec![c(2), c(5), c(4)])], 1).is_err());
+    assert!(try_run(&inv, vec![tin(DataType::Int32, shape.clone())], 1).is_err());
+    assert!(
+        InferenceRegistry::default_registry()
+            .get(domain, "linalg_inv", 2)
+            .is_none(),
+        "pkg.torch.aten::linalg_inv@2 must not match opset-1 rule"
+    );
+
+    // linalg_cholesky_ex: 1 output or 2 outputs (L, info).
+    let chol = with_domain(node("linalg_cholesky_ex", 1, 2), domain);
+    let out = run(
+        &chol,
+        vec![tin(DataType::Float64, vec![sym(1), c(4), c(4)])],
+        1,
+    );
+    assert_eq!(
+        out[0].type_info.as_ref().unwrap().shape,
+        vec![sym(1), c(4), c(4)]
+    );
+    assert_eq!(out[0].type_info.as_ref().unwrap().dtype, DataType::Float64);
+    assert_eq!(out[1].type_info.as_ref().unwrap().shape, vec![sym(1)]);
+    assert_eq!(out[1].type_info.as_ref().unwrap().dtype, DataType::Int32);
+    assert!(try_run(&chol, vec![f32in(vec![c(4), c(3)])], 1).is_err());
+
+    // linalg_solve_triangular: left=1 and left=0 with batch broadcasting.
+    let trsm = with_domain(node("linalg_solve_triangular", 2, 1), domain);
+    let out = run(
+        &trsm,
+        vec![f32in(vec![c(1), c(4), c(4)]), f32in(vec![c(3), c(4), c(2)])],
+        1,
+    );
+    assert_eq!(out_shape(&out), vec![c(3), c(4), c(2)]);
+    let mut trsm_right = with_domain(node("linalg_solve_triangular", 2, 1), domain);
+    trsm_right
+        .attributes
+        .insert("left".into(), Attribute::Int(0));
+    let out = run(
+        &trsm_right,
+        vec![f32in(vec![c(4), c(4)]), f32in(vec![c(2), c(5), c(4)])],
+        1,
+    );
+    assert_eq!(out_shape(&out), vec![c(2), c(5), c(4)]);
+    assert!(
+        try_run(
+            &trsm_right,
+            vec![f32in(vec![c(4), c(4)]), f32in(vec![c(4), c(5)])],
+            1
+        )
+        .is_err()
+    );
+
+    // linalg_lu_factor_ex: rectangular [B, M, N] -> (LU[B,M,N], pivots[B,min(M,N)], info[B]).
+    let lu = with_domain(node("linalg_lu_factor_ex", 1, 3), domain);
+    let out = run(&lu, vec![f32in(vec![c(2), c(5), c(3)])], 1);
+    assert_eq!(
+        out[0].type_info.as_ref().unwrap().shape,
+        vec![c(2), c(5), c(3)]
+    );
+    assert_eq!(out[1].type_info.as_ref().unwrap().shape, vec![c(2), c(3)]);
+    assert_eq!(out[1].type_info.as_ref().unwrap().dtype, DataType::Int32);
+    assert_eq!(out[2].type_info.as_ref().unwrap().shape, vec![c(2)]);
+    assert_eq!(out[2].type_info.as_ref().unwrap().dtype, DataType::Int32);
+
+    // linalg_lu_solve: LU[N,N], pivots[N], B[B,N,K] -> X[B,N,K].
+    let lusolve = with_domain(node("linalg_lu_solve", 3, 1), domain);
+    let out = run(
+        &lusolve,
+        vec![
+            f32in(vec![c(4), c(4)]),
+            tin(DataType::Int32, vec![c(4)]),
+            f32in(vec![c(3), c(4), c(2)]),
+        ],
+        1,
+    );
+    assert_eq!(out_shape(&out), vec![c(3), c(4), c(2)]);
+
+    // linalg_qr: reduced, complete, r.
+    let qr_red = with_domain(node("linalg_qr", 1, 2), domain);
+    let out = run(&qr_red, vec![f32in(vec![c(2), c(5), c(3)])], 1);
+    assert_eq!(
+        out[0].type_info.as_ref().unwrap().shape,
+        vec![c(2), c(5), c(3)]
+    );
+    assert_eq!(
+        out[1].type_info.as_ref().unwrap().shape,
+        vec![c(2), c(3), c(3)]
+    );
+
+    let mut qr_comp = with_domain(node("linalg_qr", 1, 2), domain);
+    qr_comp
+        .attributes
+        .insert("mode".into(), Attribute::String("complete".into()));
+    let out = run(&qr_comp, vec![f32in(vec![c(5), c(3)])], 1);
+    assert_eq!(out[0].type_info.as_ref().unwrap().shape, vec![c(5), c(5)]);
+    assert_eq!(out[1].type_info.as_ref().unwrap().shape, vec![c(5), c(3)]);
+
+    let mut qr_r = with_domain(node("linalg_qr", 1, 2), domain);
+    qr_r.attributes
+        .insert("mode".into(), Attribute::String("r".into()));
+    let out = run(&qr_r, vec![f32in(vec![c(2), c(5), c(3)])], 1);
+    assert_eq!(
+        out[0].type_info.as_ref().unwrap().shape,
+        vec![c(2), c(0), c(0)]
+    );
+    assert_eq!(
+        out[1].type_info.as_ref().unwrap().shape,
+        vec![c(2), c(3), c(3)]
+    );
+
+    // linalg_svd: full_matrices=1, full_matrices=0, compute_uv=0 (1-output and 3-output).
+    let svd_full = with_domain(node("linalg_svd", 1, 3), domain);
+    let out = run(&svd_full, vec![f32in(vec![c(2), c(5), c(3)])], 1);
+    assert_eq!(
+        out[0].type_info.as_ref().unwrap().shape,
+        vec![c(2), c(5), c(5)]
+    );
+    assert_eq!(out[1].type_info.as_ref().unwrap().shape, vec![c(2), c(3)]);
+    assert_eq!(
+        out[2].type_info.as_ref().unwrap().shape,
+        vec![c(2), c(3), c(3)]
+    );
+
+    let mut svd_thin = with_domain(node("linalg_svd", 1, 3), domain);
+    svd_thin
+        .attributes
+        .insert("full_matrices".into(), Attribute::Int(0));
+    let out = run(&svd_thin, vec![f32in(vec![c(3), c(5)])], 1);
+    assert_eq!(out[0].type_info.as_ref().unwrap().shape, vec![c(3), c(3)]);
+    assert_eq!(out[1].type_info.as_ref().unwrap().shape, vec![c(3)]);
+    assert_eq!(out[2].type_info.as_ref().unwrap().shape, vec![c(3), c(5)]);
+
+    let mut svd_vals = with_domain(node("linalg_svd", 1, 1), domain);
+    svd_vals
+        .attributes
+        .insert("compute_uv".into(), Attribute::Int(0));
+    let out = run(&svd_vals, vec![f32in(vec![c(2), c(3), c(5)])], 1);
+    assert_eq!(out_shape(&out), vec![c(2), c(3)]);
+
+    // linalg_eigh: [B, N, N] -> (w[B, N], V[B, N, N]).
+    let eigh = with_domain(node("linalg_eigh", 1, 2), domain);
+    let out = run(
+        &eigh,
+        vec![tin(DataType::BFloat16, vec![c(2), c(4), c(4)])],
+        1,
+    );
+    assert_eq!(out[0].type_info.as_ref().unwrap().shape, vec![c(2), c(4)]);
+    assert_eq!(out[0].type_info.as_ref().unwrap().dtype, DataType::BFloat16);
+    assert_eq!(
+        out[1].type_info.as_ref().unwrap().shape,
+        vec![c(2), c(4), c(4)]
+    );
+    assert_eq!(out[1].type_info.as_ref().unwrap().dtype, DataType::BFloat16);
+}
+
+#[test]
 fn packed_ssm_shapes_preserve_tokens_and_compact_state_geometry() {
     let mut conv = node("VarlenCausalConvWithState", 6, 3);
     conv.set_domain("com.microsoft");
@@ -915,7 +1087,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     let registry = InferenceRegistry::default_registry();
     assert_eq!(
         registry.operator_count(),
-        327,
+        335,
         "shape-inference operator count moved: `left` is the live registry, `right` is this \
          pin. If you added or removed a handler, repin to `left` in the same commit and cover \
          the rule with a test (RULES.md §8); if you did not, a registration changed by \
@@ -924,7 +1096,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        392,
+        400,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -8912,6 +9084,14 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("pkg.nxrt._private", "VarlenAttention", 1),
     ("pkg.nxrt._private", "Xielu", 1),
     ("pkg.onnax", "SumToShape", 1),
+    ("pkg.torch.aten", "linalg_cholesky_ex", 1),
+    ("pkg.torch.aten", "linalg_eigh", 1),
+    ("pkg.torch.aten", "linalg_inv", 1),
+    ("pkg.torch.aten", "linalg_lu_factor_ex", 1),
+    ("pkg.torch.aten", "linalg_lu_solve", 1),
+    ("pkg.torch.aten", "linalg_qr", 1),
+    ("pkg.torch.aten", "linalg_solve_triangular", 1),
+    ("pkg.torch.aten", "linalg_svd", 1),
 ];
 
 /// `""` is the normalized spelling of the default ONNX domain (see

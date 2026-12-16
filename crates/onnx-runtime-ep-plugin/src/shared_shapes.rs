@@ -154,6 +154,12 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
     {
         return Some(&[]);
     }
+    if node.domain() == onnx_runtime_ir::linalg_ops::TORCH_ATEN_DOMAIN
+        && onnx_runtime_ir::linalg_ops::OPS.contains(&op)
+        && opset == onnx_runtime_ir::linalg_ops::OPSET
+    {
+        return Some(&[]);
+    }
     if node.domain() == "ai.onnx.ml"
         && opset >= 1
         && matches!(
