@@ -13,11 +13,206 @@
 //! right-aligned NumPy broadcasting, including the common `[seq, hidden]` to
 //! `[batch, seq, hidden]` case.
 
-use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
+use onnx_runtime_ep_api::{
+    DevicePtr, EpError, Kernel, KernelFactory, Result, TensorMut, TensorView,
+};
 use onnx_runtime_ir::{DataType, Node};
 
 use super::check_arity;
-use crate::dtype::{to_dense_f32_widen, write_dense_f32_narrow};
+use crate::dtype::{
+    narrow_bf16_slice_into_ptr, narrow_f16_slice_into_ptr, to_dense_f32_widen,
+    widen_bf16_slice_quieting_into, widen_f16_slice_into, write_dense_f32_narrow,
+};
+use crate::strided::{HostStorageGeometry, validate_host_storage};
+
+/// Validated contiguous Host input for the L1-resident row-staged fast path.
+enum RowInput<'a> {
+    F32(&'a [f32]),
+    F16(&'a [u16]),
+    Bf16(&'a [u16]),
+}
+
+impl<'a> RowInput<'a> {
+    #[inline]
+    fn row<'b>(&'a self, offset: usize, hidden: usize, scratch: &'b mut [f32]) -> &'b [f32]
+    where
+        'a: 'b,
+    {
+        match *self {
+            Self::F32(s) => &s[offset..offset + hidden],
+            Self::F16(s) => {
+                widen_f16_slice_into(&s[offset..offset + hidden], scratch);
+                scratch
+            }
+            Self::Bf16(s) => {
+                widen_bf16_slice_quieting_into(&s[offset..offset + hidden], scratch);
+                scratch
+            }
+        }
+    }
+
+    #[inline]
+    fn needs_scratch(&self) -> bool {
+        !matches!(self, Self::F32(_))
+    }
+}
+
+/// Validated contiguous Host output pointer for raw uninit-safe row writes.
+#[derive(Clone, Copy)]
+enum RowOutput {
+    F32(*mut f32),
+    F16(*mut u16),
+    Bf16(*mut u16),
+}
+
+impl RowOutput {
+    /// Write one computed `f32` row at element `offset` through raw pointers,
+    /// avoiding `&mut [f32]` / `&mut [u16]` over potentially uninitialized
+    /// `HostAllocator` buffers.
+    ///
+    /// # Safety
+    /// Caller guarantees `self` has at least `offset + src.len()` aligned,
+    /// writable elements disjoint from `src`.
+    #[inline]
+    unsafe fn write_row(self, offset: usize, src: &[f32]) {
+        match self {
+            Self::F32(ptr) => unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), ptr.add(offset), src.len());
+            },
+            Self::F16(ptr) => unsafe { narrow_f16_slice_into_ptr(src, ptr.add(offset)) },
+            Self::Bf16(ptr) => unsafe { narrow_bf16_slice_into_ptr(src, ptr.add(offset)) },
+        }
+    }
+}
+
+fn float_view_geometry(op: &str, name: &str, view: &TensorView) -> Result<HostStorageGeometry> {
+    match view.dtype {
+        DataType::Float32 => validate_host_storage::<f32>(op, name, view),
+        DataType::Float16 => validate_host_storage::<half::f16>(op, name, view),
+        DataType::BFloat16 => validate_host_storage::<half::bf16>(op, name, view),
+        DataType::Float64 => validate_host_storage::<f64>(op, name, view),
+        other => Err(EpError::KernelFailed(format!(
+            "{op}: {name} dtype {other:?} must be floating-point"
+        ))),
+    }
+}
+
+fn output_as_view<'a>(out: &'a TensorMut<'a>) -> TensorView<'a> {
+    TensorView::new(
+        DevicePtr(out.data.0.cast_const()),
+        out.dtype,
+        out.shape,
+        out.strides,
+        out.device,
+    )
+    .with_byte_offset(out.byte_offset)
+}
+
+fn try_row_input<'a>(
+    op: &str,
+    name: &str,
+    view: &'a TensorView<'a>,
+    expected_len: usize,
+) -> Option<(RowInput<'a>, HostStorageGeometry)> {
+    if !view.is_contiguous() || view.numel() != expected_len {
+        return None;
+    }
+    let geom = float_view_geometry(op, name, view).ok()?;
+    let input = match view.dtype {
+        DataType::Float32 => {
+            if expected_len == 0 {
+                RowInput::F32(&[])
+            } else {
+                let ptr = view.data_ptr::<f32>();
+                if ptr.is_null() || !ptr.is_aligned() {
+                    return None;
+                }
+                // SAFETY: `validate_host_storage::<f32>` + contiguity + alignment.
+                RowInput::F32(unsafe { std::slice::from_raw_parts(ptr, expected_len) })
+            }
+        }
+        DataType::Float16 => {
+            if expected_len == 0 {
+                RowInput::F16(&[])
+            } else {
+                let ptr = view.data_ptr::<u16>();
+                if ptr.is_null() || !ptr.is_aligned() {
+                    return None;
+                }
+                // SAFETY: `validate_host_storage::<half::f16>` + contiguity + alignment.
+                RowInput::F16(unsafe { std::slice::from_raw_parts(ptr, expected_len) })
+            }
+        }
+        DataType::BFloat16 => {
+            if expected_len == 0 {
+                RowInput::Bf16(&[])
+            } else {
+                let ptr = view.data_ptr::<u16>();
+                if ptr.is_null() || !ptr.is_aligned() {
+                    return None;
+                }
+                // SAFETY: `validate_host_storage::<half::bf16>` + contiguity + alignment.
+                RowInput::Bf16(unsafe { std::slice::from_raw_parts(ptr, expected_len) })
+            }
+        }
+        _ => return None,
+    };
+    Some((input, geom))
+}
+
+fn try_row_output(
+    op: &str,
+    name: &str,
+    out: &mut TensorMut,
+    expected_shape: &[usize],
+    expected_len: usize,
+    disjoint_from: &[HostStorageGeometry],
+) -> Option<(RowOutput, HostStorageGeometry)> {
+    if out.shape != expected_shape || !out.is_contiguous() || out.numel() != expected_len {
+        return None;
+    }
+    let geom = float_view_geometry(op, name, &output_as_view(out)).ok()?;
+    if disjoint_from.iter().any(|other| geom.overlaps(*other)) {
+        return None;
+    }
+    let target = match out.dtype {
+        DataType::Float32 => {
+            if expected_len == 0 {
+                RowOutput::F32(core::ptr::NonNull::<f32>::dangling().as_ptr())
+            } else {
+                let ptr = out.data_ptr_mut::<f32>();
+                if ptr.is_null() || !ptr.is_aligned() {
+                    return None;
+                }
+                RowOutput::F32(ptr)
+            }
+        }
+        DataType::Float16 => {
+            if expected_len == 0 {
+                RowOutput::F16(core::ptr::NonNull::<u16>::dangling().as_ptr())
+            } else {
+                let ptr = out.data_ptr_mut::<u16>();
+                if ptr.is_null() || !ptr.is_aligned() {
+                    return None;
+                }
+                RowOutput::F16(ptr)
+            }
+        }
+        DataType::BFloat16 => {
+            if expected_len == 0 {
+                RowOutput::Bf16(core::ptr::NonNull::<u16>::dangling().as_ptr())
+            } else {
+                let ptr = out.data_ptr_mut::<u16>();
+                if ptr.is_null() || !ptr.is_aligned() {
+                    return None;
+                }
+                RowOutput::Bf16(ptr)
+            }
+        }
+        _ => return None,
+    };
+    Some((target, geom))
+}
 
 pub struct SkipSimplifiedLayerNormKernel {
     epsilon: f32,
@@ -36,6 +231,213 @@ impl KernelFactory for SkipSimplifiedLayerNormFactory {
     }
 }
 
+impl SkipSimplifiedLayerNormKernel {
+    /// Unified L1-resident row-staged fast path for contiguous `Float32`,
+    /// `Float16`, and `BFloat16` inputs and outputs.
+    ///
+    /// Eliminates whole-tensor staging allocations (up to four full `[B, S, H]`
+    /// `Vec<f32>` buffers on FP16/BF16 models) and writes every output row
+    /// through raw pointers so uninitialized `HostAllocator` outputs remain
+    /// sound without forming `&mut [f32]` / `&mut [u16]`.
+    fn try_row_staged(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<bool> {
+        const OP: &str = "SkipSimplifiedLayerNormalization";
+        let shape = inputs[0].shape;
+        let Some(&hidden) = shape.last() else {
+            return Ok(false);
+        };
+        if hidden == 0 || inputs[1].shape != shape {
+            return Ok(false);
+        }
+        let Some(total_elems) = onnx_runtime_ir::checked_numel(shape) else {
+            return Ok(false);
+        };
+        let Some((in_rows, in_geom)) = try_row_input(OP, "input", &inputs[0], total_elems) else {
+            return Ok(false);
+        };
+        let Some((skip_rows, skip_geom)) = try_row_input(OP, "skip", &inputs[1], total_elems)
+        else {
+            return Ok(false);
+        };
+        let Ok(gamma_geom) = float_view_geometry(OP, "gamma", &inputs[2]) else {
+            return Ok(false);
+        };
+        let has_bias = inputs.len() == 4 && !inputs[3].is_absent();
+        let bias_geom = if has_bias {
+            let Ok(geom) = float_view_geometry(OP, "bias", &inputs[3]) else {
+                return Ok(false);
+            };
+            Some(geom)
+        } else {
+            None
+        };
+        let mut input_geoms = [in_geom, skip_geom, gamma_geom, gamma_geom];
+        let input_geom_count = if let Some(b) = bias_geom {
+            input_geoms[3] = b;
+            4
+        } else {
+            3
+        };
+        let input_geoms = &input_geoms[..input_geom_count];
+
+        let writes_mean = outputs
+            .get(1)
+            .is_some_and(|output| is_stats_shape(output.shape, shape));
+        let writes_inv_std = outputs
+            .get(2)
+            .is_some_and(|output| is_stats_shape(output.shape, shape));
+        let writes_sum = outputs.get(3).is_some_and(|output| output.shape == shape);
+
+        let groups = total_elems / hidden;
+        let mean_geom = if writes_mean {
+            let Ok(geom) = float_view_geometry(OP, "mean", &output_as_view(&outputs[1])) else {
+                return Ok(false);
+            };
+            if geom.elements() != groups {
+                return Ok(false);
+            }
+            Some(geom)
+        } else {
+            None
+        };
+        let inv_std_geom = if writes_inv_std {
+            let Ok(geom) = float_view_geometry(OP, "inv_std_var", &output_as_view(&outputs[2]))
+            else {
+                return Ok(false);
+            };
+            if geom.elements() != groups {
+                return Ok(false);
+            }
+            Some(geom)
+        } else {
+            None
+        };
+
+        let Some((y_target, y_geom)) = try_row_output(
+            OP,
+            "output",
+            &mut outputs[0],
+            shape,
+            total_elems,
+            input_geoms,
+        ) else {
+            return Ok(false);
+        };
+        let sum_target = if writes_sum {
+            let mut sum_disjoint = Vec::with_capacity(input_geoms.len() + 3);
+            sum_disjoint.extend_from_slice(input_geoms);
+            sum_disjoint.push(y_geom);
+            if let Some(m) = mean_geom {
+                sum_disjoint.push(m);
+            }
+            if let Some(inv) = inv_std_geom {
+                sum_disjoint.push(inv);
+            }
+            let Some((target, _)) = try_row_output(
+                OP,
+                "input_skip_bias_sum",
+                &mut outputs[3],
+                shape,
+                total_elems,
+                &sum_disjoint,
+            ) else {
+                return Ok(false);
+            };
+            Some(target)
+        } else {
+            None
+        };
+
+        // Widen only the 1-row `gamma` and optional `bias` parameters (`O(hidden)`).
+        let gamma = to_dense_f32_widen(OP, &inputs[2])?;
+        let gamma_is_exact_identity = crate::kernels::simd_normalize::scale_shape_is_exact_identity(
+            shape,
+            shape.len() - 1,
+            inputs[2].shape,
+        );
+        if gamma.len() != hidden || !gamma_is_exact_identity {
+            return Err(EpError::KernelFailed(format!(
+                "{OP}: gamma must have shape [{hidden}], got {:?}",
+                inputs[2].shape
+            )));
+        }
+        let bias = if has_bias {
+            let b = to_dense_f32_widen(OP, &inputs[3])?;
+            if b.len() != hidden || inputs[3].shape != [hidden] {
+                return Err(EpError::KernelFailed(format!(
+                    "{OP}: bias must have shape [{hidden}], got {:?}",
+                    inputs[3].shape
+                )));
+            }
+            Some(b)
+        } else {
+            None
+        };
+
+        if groups == 0 {
+            return Ok(true);
+        }
+
+        // Single L1-resident row scratch allocation (`O(hidden)`).
+        let in_slots = usize::from(in_rows.needs_scratch());
+        let skip_slots = usize::from(skip_rows.needs_scratch());
+        let out_slots = usize::from(sum_target.is_some());
+        let mut scratch = vec![0.0f32; hidden * (in_slots + skip_slots + 1 + out_slots)];
+        let (in_scratch, rest) = scratch.split_at_mut(hidden * in_slots);
+        let (skip_scratch, rest) = rest.split_at_mut(hidden * skip_slots);
+        let (work_row, out_row) = rest.split_at_mut(hidden);
+        let mut inv_std_vars = writes_inv_std.then(|| vec![0.0f32; groups]);
+
+        for group in 0..groups {
+            let off = group * hidden;
+            let in_row = in_rows.row(off, hidden, in_scratch);
+            let skip_row = skip_rows.row(off, hidden, skip_scratch);
+            let square_sum = crate::kernels::simd_sumsq::assemble_and_sum_of_squares(
+                in_row,
+                skip_row,
+                bias.as_deref(),
+                work_row,
+            );
+            let variance = square_sum / hidden as f32;
+            let inv_std_var = 1.0 / (variance + self.epsilon).sqrt();
+            if let Some(values) = inv_std_vars.as_mut() {
+                values[group] = inv_std_var;
+            }
+            if let Some(sum_out) = sum_target {
+                // SAFETY: `try_row_output` verified `sum_out` spans `total_elems`
+                // aligned writable elements disjoint from all inputs, `y_target`,
+                // and statistics outputs.
+                unsafe { sum_out.write_row(off, work_row) };
+                crate::kernels::simd_normalize::normalize_and_scale(
+                    work_row,
+                    out_row,
+                    inv_std_var,
+                    &gamma,
+                );
+                // SAFETY: `try_row_output` verified `y_target` spans `total_elems`
+                // aligned writable elements disjoint from all inputs and `sum_out`.
+                unsafe { y_target.write_row(off, out_row) };
+            } else {
+                crate::kernels::simd_normalize::normalize_and_scale_in_place(
+                    work_row,
+                    inv_std_var,
+                    &gamma,
+                );
+                // SAFETY: `try_row_output` verified `y_target` spans `total_elems`
+                // aligned writable elements disjoint from all inputs.
+                unsafe { y_target.write_row(off, work_row) };
+            }
+        }
+
+        if writes_mean {
+            write_dense_f32_narrow(OP, &mut outputs[1], &vec![0.0f32; groups])?;
+        }
+        if let Some(inv_std_vars) = inv_std_vars {
+            write_dense_f32_narrow(OP, &mut outputs[2], &inv_std_vars)?;
+        }
+        Ok(true)
+    }
+}
+
 impl Kernel for SkipSimplifiedLayerNormKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         const OP: &str = "SkipSimplifiedLayerNormalization";
@@ -45,6 +447,9 @@ impl Kernel for SkipSimplifiedLayerNormKernel {
                 "{OP}: expected at most 4 outputs, got {}",
                 outputs.len()
             )));
+        }
+        if self.try_row_staged(inputs, outputs)? {
+            return Ok(());
         }
         let input = to_dense_f32_widen(OP, &inputs[0])?;
         let skip = to_dense_f32_widen(OP, &inputs[1])?;
@@ -93,117 +498,12 @@ impl Kernel for SkipSimplifiedLayerNormKernel {
         let writes_inv_std = outputs
             .get(2)
             .is_some_and(|output| is_stats_shape(output.shape, shape));
-        // `input_skip_bias_sum` is optional. Materialize the whole X-shaped sum
-        // only when the graph actually consumes it; otherwise one reusable
-        // `hidden`-sized row scratch stays resident in L1 across every group.
         let writes_sum = outputs.get(3).is_some_and(|output| output.shape == shape);
-        let sum_output_is_direct =
-            writes_sum && outputs[3].dtype == DataType::Float32 && outputs[3].is_contiguous();
-        if inputs[1].shape == shape
-            && inputs[0].is_contiguous()
-            && inputs[1].is_contiguous()
-            && inputs[2].is_contiguous()
-            && inputs
-                .get(3)
-                .is_none_or(|input| input.is_absent() || input.is_contiguous())
-            && outputs[0].shape == shape
-            && outputs[0].dtype == DataType::Float32
-            && outputs[0].is_contiguous()
-            && (sum_output_is_direct || !writes_sum)
-        {
-            let (output, remaining) = outputs.split_at_mut(1);
-            let output = &mut output[0];
-            output.validate()?;
-            // `remaining` is `outputs[1..]`: at most `mean`, `inv_std_var` and
-            // `input_skip_bias_sum`. A node may bind as few as one output, so
-            // split defensively instead of assuming all four are present.
-            let (stats_outputs, sum_outputs) = if remaining.len() > 2 {
-                remaining.split_at_mut(2)
-            } else {
-                let len = remaining.len();
-                remaining.split_at_mut(len)
-            };
 
-            // SAFETY: a validated contiguous f32 output view describes exactly
-            // `input.len()` writable elements. Kernel output views are exclusive
-            // and disjoint by the EP API contract.
-            let output = unsafe {
-                std::slice::from_raw_parts_mut(output.data_ptr_mut::<f32>(), input.len())
-            };
-            let mut inv_std_vars = writes_inv_std.then(|| vec![0.0f32; groups]);
-            if sum_output_is_direct {
-                let sum_output = &mut sum_outputs[0];
-                sum_output.validate()?;
-                // SAFETY: as above for the primary output.
-                let sum_output = unsafe {
-                    std::slice::from_raw_parts_mut(sum_output.data_ptr_mut::<f32>(), input.len())
-                };
-                for (group, ((input_row, normalized), sum_row)) in input
-                    .chunks_exact(hidden)
-                    .zip(output.chunks_exact_mut(hidden))
-                    .zip(sum_output.chunks_exact_mut(hidden))
-                    .enumerate()
-                {
-                    let skip_row = &skip[group * hidden..group * hidden + hidden];
-                    let square_sum = crate::kernels::simd_sumsq::assemble_and_sum_of_squares(
-                        input_row,
-                        skip_row,
-                        bias.as_deref(),
-                        sum_row,
-                    );
-                    let variance = square_sum / hidden as f32;
-                    let inv_std_var = 1.0 / (variance + self.epsilon).sqrt();
-                    if let Some(values) = inv_std_vars.as_mut() {
-                        values[group] = inv_std_var;
-                    }
-                    crate::kernels::simd_normalize::normalize_and_scale(
-                        sum_row,
-                        normalized,
-                        inv_std_var,
-                        &gamma,
-                    );
-                }
-            } else {
-                // When `input_skip_bias_sum` is not requested, assemble the sum
-                // directly into the output row and normalize in place — zero
-                // scratch allocation and half the write-allocate cache traffic.
-                for (group, (input_row, normalized)) in input
-                    .chunks_exact(hidden)
-                    .zip(output.chunks_exact_mut(hidden))
-                    .enumerate()
-                {
-                    let skip_row = &skip[group * hidden..group * hidden + hidden];
-                    let square_sum = crate::kernels::simd_sumsq::assemble_and_sum_of_squares(
-                        input_row,
-                        skip_row,
-                        bias.as_deref(),
-                        normalized,
-                    );
-                    let variance = square_sum / hidden as f32;
-                    let inv_std_var = 1.0 / (variance + self.epsilon).sqrt();
-                    if let Some(values) = inv_std_vars.as_mut() {
-                        values[group] = inv_std_var;
-                    }
-                    crate::kernels::simd_normalize::normalize_and_scale_in_place(
-                        normalized,
-                        inv_std_var,
-                        &gamma,
-                    );
-                }
-            }
-            if writes_mean {
-                write_dense_f32_narrow(OP, &mut stats_outputs[0], &vec![0.0f32; groups])?;
-            }
-            if let Some(inv_std_vars) = inv_std_vars {
-                write_dense_f32_narrow(OP, &mut stats_outputs[1], &inv_std_vars)?;
-            }
-            return Ok(());
-        }
-
-        // General path: a narrowing/strided output, or a broadcasting `skip`.
-        // `skip` is resolved one row at a time — the previous implementation
-        // unravelled every *element* through `rank` integer divisions, which
-        // cost more than the normalization itself.
+        // General path: broadcasting `skip`, strided/unaligned/aliased views,
+        // or Float64 storage. `skip` is resolved one row at a time — the
+        // previous implementation unravelled every *element* through `rank`
+        // integer divisions, which cost more than the normalization itself.
         let skip_strides = broadcast_strides(inputs[1].shape, shape, OP)?;
         let rank = shape.len();
         let skip_last_stride = skip_strides[rank - 1];
@@ -1127,6 +1427,314 @@ mod tests {
         for (index, (&got, &x)) in sum.to_f32().iter().zip(&input_data).enumerate() {
             let want = x + 0.5;
             assert_eq!(got.to_bits(), want.to_bits(), "residual sum at {index}");
+        }
+    }
+
+    /// In-place aliasing of `outputs[0]` or `outputs[3]` with `inputs[0]`/`inputs[1]`
+    /// must decline the direct-write path and produce bit-identical results.
+    #[test]
+    fn skip_simplified_layer_norm_in_place_aliased_f32_matches_disjoint() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
+
+        let shape = [3usize, 37];
+        let strides = [37i64, 1];
+        let len: usize = shape.iter().product();
+        let hidden = shape[1];
+        let input_data = values(len, 307);
+        let skip_data = values(len, 311);
+        let gamma_data = values(hidden, 313);
+        let bias_data = values(hidden, 317);
+
+        let mut want_y = Owned::zeros_f32(&shape);
+        let mut want_mean = Owned::zeros_f32(&[3, 1]);
+        let mut want_inv_std = Owned::zeros_f32(&[3, 1]);
+        let mut want_sum = Owned::zeros_f32(&shape);
+        let input_owned = Owned::f32(&shape, &input_data);
+        let skip_owned = Owned::f32(&shape, &skip_data);
+        let gamma_owned = Owned::f32(&[hidden], &gamma_data);
+        let bias_owned = Owned::f32(&[hidden], &bias_data);
+        SkipSimplifiedLayerNormKernel { epsilon: 1e-5 }
+            .execute(
+                &[
+                    input_owned.view(),
+                    skip_owned.view(),
+                    gamma_owned.view(),
+                    bias_owned.view(),
+                ],
+                &mut [
+                    want_y.view_mut(),
+                    want_mean.view_mut(),
+                    want_inv_std.view_mut(),
+                    want_sum.view_mut(),
+                ],
+            )
+            .unwrap();
+
+        // Case 1: outputs[0] aliases inputs[0].
+        let mut buf = input_data.clone();
+        let in_view = TensorView::new(
+            DevicePtr(buf.as_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        );
+        let out_view = TensorMut::new(
+            DevicePtrMut(buf.as_mut_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        );
+        let mut mean = Owned::zeros_f32(&[3, 1]);
+        let mut inv_std = Owned::zeros_f32(&[3, 1]);
+        let mut sum = Owned::zeros_f32(&shape);
+        SkipSimplifiedLayerNormKernel { epsilon: 1e-5 }
+            .execute(
+                &[
+                    in_view,
+                    skip_owned.view(),
+                    gamma_owned.view(),
+                    bias_owned.view(),
+                ],
+                &mut [
+                    out_view,
+                    mean.view_mut(),
+                    inv_std.view_mut(),
+                    sum.view_mut(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(bits(&buf), bits(&want_y.to_f32()));
+        assert_eq!(bits(&sum.to_f32()), bits(&want_sum.to_f32()));
+
+        // Case 2: outputs[3] (sum) aliases inputs[1] (skip).
+        let mut skip_buf = skip_data.clone();
+        let skip_view = TensorView::new(
+            DevicePtr(skip_buf.as_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        );
+        let sum_view = TensorMut::new(
+            DevicePtrMut(skip_buf.as_mut_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        );
+        let mut y_out = Owned::zeros_f32(&shape);
+        let mut mean2 = Owned::zeros_f32(&[3, 1]);
+        let mut inv_std2 = Owned::zeros_f32(&[3, 1]);
+        SkipSimplifiedLayerNormKernel { epsilon: 1e-5 }
+            .execute(
+                &[
+                    input_owned.view(),
+                    skip_view,
+                    gamma_owned.view(),
+                    bias_owned.view(),
+                ],
+                &mut [
+                    y_out.view_mut(),
+                    mean2.view_mut(),
+                    inv_std2.view_mut(),
+                    sum_view,
+                ],
+            )
+            .unwrap();
+        assert_eq!(bits(&y_out.to_f32()), bits(&want_y.to_f32()));
+        assert_eq!(bits(&skip_buf), bits(&want_sum.to_f32()));
+
+        // Case 3: uninitialized Float32 outputs (both with and without residual sum).
+        let mut y_uninit: Vec<std::mem::MaybeUninit<f32>> =
+            vec![std::mem::MaybeUninit::uninit(); len];
+        let mut sum_uninit: Vec<std::mem::MaybeUninit<f32>> =
+            vec![std::mem::MaybeUninit::uninit(); len];
+        let y_uninit_view = TensorMut::new(
+            DevicePtrMut(y_uninit.as_mut_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        );
+        let sum_uninit_view = TensorMut::new(
+            DevicePtrMut(sum_uninit.as_mut_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        );
+        let mut mean3 = Owned::zeros_f32(&[3, 1]);
+        let mut inv_std3 = Owned::zeros_f32(&[3, 1]);
+        SkipSimplifiedLayerNormKernel { epsilon: 1e-5 }
+            .execute(
+                &[
+                    input_owned.view(),
+                    skip_owned.view(),
+                    gamma_owned.view(),
+                    bias_owned.view(),
+                ],
+                &mut [
+                    y_uninit_view,
+                    mean3.view_mut(),
+                    inv_std3.view_mut(),
+                    sum_uninit_view,
+                ],
+            )
+            .unwrap();
+        let got_y: Vec<f32> = y_uninit
+            .iter()
+            .map(|slot| unsafe { slot.assume_init() })
+            .collect();
+        let got_sum: Vec<f32> = sum_uninit
+            .iter()
+            .map(|slot| unsafe { slot.assume_init() })
+            .collect();
+        assert_eq!(bits(&got_y), bits(&want_y.to_f32()));
+        assert_eq!(bits(&got_sum), bits(&want_sum.to_f32()));
+    }
+
+    /// Row-staged FP16/BF16 fast path must handle uninitialized output buffers
+    /// soundly and match the general widened path bit-for-bit across odd and
+    /// bulk hidden widths, with and without bias/residual-sum outputs.
+    #[test]
+    fn skip_simplified_layer_norm_half_row_staged_matches_general_and_uninit_outputs() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
+        use std::mem::MaybeUninit;
+
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            if dtype == DataType::Float16 && cfg!(all(target_arch = "aarch64", miri)) {
+                continue;
+            }
+            for (hidden, with_bias, with_sum) in [
+                (13usize, false, false),
+                (13, true, true),
+                (257, false, true),
+                (257, true, false),
+            ] {
+                let shape = [3usize, hidden];
+                let strides = [hidden as i64, 1];
+                let len = shape[0] * hidden;
+                let input_data = values(len, 401);
+                let skip_data = values(len, 409);
+                let gamma_data = values(hidden, 419);
+                let bias_data = values(hidden, 421);
+                let make = |sh: &[usize], vals: &[f32]| match dtype {
+                    DataType::Float16 => Owned::f16(sh, vals),
+                    DataType::BFloat16 => Owned::bf16(sh, vals),
+                    _ => unreachable!(),
+                };
+                let input = make(&shape, &input_data);
+                let skip = make(&shape, &skip_data);
+                let gamma = make(&[hidden], &gamma_data);
+                let bias = make(&[hidden], &bias_data);
+
+                // Force the general path by adding a 1-row padding stride on `skip`.
+                let skip_u16 = skip.to_u16_bits();
+                let padded_stride = hidden + 3;
+                let mut padded_skip = vec![0xbeef_u16; shape[0] * padded_stride];
+                for r in 0..shape[0] {
+                    padded_skip[r * padded_stride..r * padded_stride + hidden]
+                        .copy_from_slice(&skip_u16[r * hidden..(r + 1) * hidden]);
+                }
+                let strided_skip_strides = [padded_stride as i64, 1];
+                let strided_skip = TensorView::new(
+                    DevicePtr(padded_skip.as_ptr().cast()),
+                    dtype,
+                    &shape,
+                    &strided_skip_strides,
+                    DeviceId::cpu(),
+                );
+                let mut ref_y = Owned::zeros(dtype, &shape);
+                let mut ref_mean = Owned::zeros(dtype, &[3, 1]);
+                let mut ref_inv_std = Owned::zeros(dtype, &[3, 1]);
+                let mut ref_sum = Owned::zeros(dtype, &shape);
+                let mut ref_inputs = vec![input.view(), strided_skip, gamma.view()];
+                if with_bias {
+                    ref_inputs.push(bias.view());
+                }
+                if with_sum {
+                    SkipSimplifiedLayerNormKernel { epsilon: 1e-5 }
+                        .execute(
+                            &ref_inputs,
+                            &mut [
+                                ref_y.view_mut(),
+                                ref_mean.view_mut(),
+                                ref_inv_std.view_mut(),
+                                ref_sum.view_mut(),
+                            ],
+                        )
+                        .unwrap();
+                } else {
+                    SkipSimplifiedLayerNormKernel { epsilon: 1e-5 }
+                        .execute(&ref_inputs, &mut [ref_y.view_mut()])
+                        .unwrap();
+                }
+
+                // Run the row-staged fast path into genuinely uninitialized output storage.
+                let mut y_uninit: Vec<MaybeUninit<u16>> = vec![MaybeUninit::uninit(); len];
+                let mut sum_uninit: Vec<MaybeUninit<u16>> = vec![MaybeUninit::uninit(); len];
+                let y_out = TensorMut::new(
+                    DevicePtrMut(y_uninit.as_mut_ptr().cast()),
+                    dtype,
+                    &shape,
+                    &strides,
+                    DeviceId::cpu(),
+                );
+                let mut fast_inputs = vec![input.view(), skip.view(), gamma.view()];
+                if with_bias {
+                    fast_inputs.push(bias.view());
+                }
+                let mut fast_mean = Owned::zeros(dtype, &[3, 1]);
+                let mut fast_inv_std = Owned::zeros(dtype, &[3, 1]);
+                if with_sum {
+                    let sum_out = TensorMut::new(
+                        DevicePtrMut(sum_uninit.as_mut_ptr().cast()),
+                        dtype,
+                        &shape,
+                        &strides,
+                        DeviceId::cpu(),
+                    );
+                    SkipSimplifiedLayerNormKernel { epsilon: 1e-5 }
+                        .execute(
+                            &fast_inputs,
+                            &mut [
+                                y_out,
+                                fast_mean.view_mut(),
+                                fast_inv_std.view_mut(),
+                                sum_out,
+                            ],
+                        )
+                        .unwrap();
+                    let got_sum: Vec<u16> = sum_uninit
+                        .iter()
+                        .map(|slot| unsafe { slot.assume_init() })
+                        .collect();
+                    assert_eq!(
+                        got_sum,
+                        ref_sum.to_u16_bits(),
+                        "{dtype:?} hidden={hidden} bias={with_bias} sum mismatch"
+                    );
+                    assert_eq!(fast_mean.to_u16_bits(), ref_mean.to_u16_bits());
+                    assert_eq!(fast_inv_std.to_u16_bits(), ref_inv_std.to_u16_bits());
+                } else {
+                    SkipSimplifiedLayerNormKernel { epsilon: 1e-5 }
+                        .execute(&fast_inputs, &mut [y_out])
+                        .unwrap();
+                }
+                let got_y: Vec<u16> = y_uninit
+                    .iter()
+                    .map(|slot| unsafe { slot.assume_init() })
+                    .collect();
+                assert_eq!(
+                    got_y,
+                    ref_y.to_u16_bits(),
+                    "{dtype:?} hidden={hidden} bias={with_bias} sum={with_sum} y mismatch"
+                );
+            }
         }
     }
 }

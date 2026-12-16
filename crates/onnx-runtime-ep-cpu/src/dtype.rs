@@ -987,7 +987,38 @@ pub fn widen_bf16_slice_quieting_into(src: &[u16], dst: &mut [f32]) {
 ///
 /// Counterpart to [`widen_f16_slice_into`]: F16C `vcvtps2ph` on x86 with F16C +
 /// AVX2, NEON `fcvtn` on aarch64, scalar [`half`] otherwise. All three round to
-/// nearest-even and are bit-identical to `half::f16::from_f32`, so a cache
+/// Narrow contiguous `f32` values into raw `f16` output pointer `dst`,
+/// rounding to nearest-even and writing through raw pointers so uninitialized
+/// output buffers remain sound.
+///
+/// # Safety
+/// `dst` must point to at least `src.len()` writable, 2-byte aligned `u16`
+/// slots (which need not be initialized) disjoint from `src`.
+pub(crate) unsafe fn narrow_f16_slice_into_ptr(src: &[f32], dst: *mut u16) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if f16c::available() {
+        // SAFETY: `f16c::available()` confirmed `f16c` + `avx2`; caller guarantees `dst`.
+        unsafe { f16c::narrow_ptr(src, dst) };
+        return;
+    }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    // SAFETY: ARMv8 base FP `fcvtn` is always available on aarch64; caller guarantees `dst`.
+    unsafe {
+        neon_f32_to_f16_bulk_ptr(src, dst);
+    }
+    #[cfg(not(all(target_arch = "aarch64", not(miri))))]
+    for (i, &s) in src.iter().enumerate() {
+        #[cfg(miri)]
+        let bits = half::f16::from_f32_const(s).to_bits();
+        #[cfg(not(miri))]
+        let bits = half::f16::from_f32(s).to_bits();
+        // SAFETY: caller guarantees `dst` has `src.len()` writable aligned `u16` slots.
+        unsafe { dst.add(i).write(bits) };
+    }
+}
+
+/// Narrow contiguous `f32` values into `f16` bit patterns, rounding to
+/// nearest-even and bit-identical to `half::f16::from_f32`, so a cache
 /// written through this helper matches one written through the generic
 /// `write_dense_f32_narrow` output path element for element.
 ///
@@ -1002,18 +1033,8 @@ pub fn narrow_f16_slice_into(src: &[f32], dst: &mut [u16]) {
         src.len(),
         dst.len()
     );
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if f16c::available() {
-        // SAFETY: `f16c::available()` confirmed `f16c` + `avx2`; lengths match.
-        unsafe { f16c::narrow(src, dst) };
-        return;
-    }
-    #[cfg(target_arch = "aarch64")]
-    neon_f32_to_f16_bulk(src, dst);
-    #[cfg(not(target_arch = "aarch64"))]
-    for (d, &s) in dst.iter_mut().zip(src) {
-        *d = half::f16::from_f32(s).to_bits();
-    }
+    // SAFETY: `dst` is a valid aligned slice of `src.len()` writable `u16`s disjoint from `src`.
+    unsafe { narrow_f16_slice_into_ptr(src, dst.as_mut_ptr()) };
 }
 
 /// Narrow contiguous `f32` values into raw `bf16` output pointer `dst`,
@@ -1528,21 +1549,6 @@ pub(crate) unsafe fn neon_f32_to_f16_bulk_ptr(src: &[f32], dst: *mut u16) {
         unsafe { dst.add(i).write(half::f16::from_f32(src[i]).to_bits()) };
         i += 1;
     }
-}
-
-/// Bulk-narrow contiguous f32 → f16 (as u16 bit patterns) using NEON `fcvtn`.
-/// ARMv8 base FP — no FEAT_FP16 required.
-#[cfg(target_arch = "aarch64")]
-fn neon_f32_to_f16_bulk(src: &[f32], dst: &mut [u16]) {
-    assert_eq!(
-        src.len(),
-        dst.len(),
-        "neon_f32_to_f16_bulk: src length {} must equal dst length {}",
-        src.len(),
-        dst.len()
-    );
-    // SAFETY: `dst` is a valid aligned slice of `src.len()` writable `u16`s disjoint from `src`.
-    unsafe { neon_f32_to_f16_bulk_ptr(src, dst.as_mut_ptr()) };
 }
 
 /// Bulk-widen contiguous bf16 (as u16 bit patterns) → f32 by raw shift using
