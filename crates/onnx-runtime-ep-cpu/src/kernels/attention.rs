@@ -813,12 +813,83 @@ impl AttentionKernel {
             None
         };
 
+        // Standard `ai.onnx::Attention` on host Float32 with a persistent
+        // fixed-stride / in-place BHSD KV cache binding can run directly on the
+        // zero-copy storage path instead of allocating and copying the entire
+        // growing KV history into `AttentionKv::Dense` on every decode token.
+        // Guard both present outputs' BHSD stride layout and disjointness from
+        // current K/V so exotic strided outputs or current-aliasing outputs
+        // stay on the general `AttentionKv::Dense` path.
+        let is_bhsd_kv_out = |out: &TensorMut<'_>| {
+            out.dtype == DataType::Float32
+                && out.device.is_host_accessible()
+                && out.shape.len() == 4
+                && out.strides.len() == 4
+                && out.strides[3] == 1
+                && out.strides[2] == out.shape[3] as i64
+        };
+        let host_byte_span =
+            |shape: &[usize], strides: &[i64], ptr: *const u8| -> Option<(usize, usize)> {
+                if shape.contains(&0) {
+                    return Some((ptr as usize, ptr as usize));
+                }
+                if shape.len() != strides.len() {
+                    return None;
+                }
+                let mut last_elem = 0usize;
+                for (&dim, &stride) in shape.iter().zip(strides) {
+                    let s = usize::try_from(stride).ok()?;
+                    last_elem = last_elem.checked_add((dim - 1).checked_mul(s)?)?;
+                }
+                let bytes = last_elem.checked_add(1)?.checked_mul(size_of::<f32>())?;
+                let start = ptr as usize;
+                Some((start, start.checked_add(bytes)?))
+            };
+        let disjoint_from_cur = |out: &mut TensorMut<'_>, cur: &TensorView<'_>| {
+            let (Some((os, oe)), Some((cs, ce))) = (
+                host_byte_span(
+                    out.shape,
+                    out.strides,
+                    out.data_ptr_mut::<u8>().cast_const(),
+                ),
+                host_byte_span(cur.shape, cur.strides, cur.data_ptr::<u8>()),
+            ) else {
+                return false;
+            };
+            oe <= cs || ce <= os
+        };
+        let in_place_f32_kv = self.storage.is_none()
+            && has_past_key
+            && inputs[0].dtype == DataType::Float32
+            && inputs[1].dtype == DataType::Float32
+            && inputs[2].dtype == DataType::Float32
+            && inputs[4].dtype == DataType::Float32
+            && inputs[5].dtype == DataType::Float32
+            && outputs[0].dtype == DataType::Float32
+            && outputs.len() >= 3
+            && inputs[4].device.is_host_accessible()
+            && inputs[5].device.is_host_accessible()
+            && is_bhsd_kv_out(&outputs[1])
+            && is_bhsd_kv_out(&outputs[2])
+            && disjoint_from_cur(&mut outputs[1], &inputs[1])
+            && disjoint_from_cur(&mut outputs[1], &inputs[2])
+            && disjoint_from_cur(&mut outputs[2], &inputs[1])
+            && disjoint_from_cur(&mut outputs[2], &inputs[2])
+            && (!inputs[4].is_contiguous()
+                || !outputs[1].is_contiguous()
+                || std::ptr::eq(outputs[1].data_ptr_mut::<u8>(), inputs[4].data_ptr::<u8>()));
+        let effective_storage = self.storage.or_else(|| {
+            in_place_f32_kv.then_some(StorageMetadata {
+                source_opset: self.since_version,
+                compute: onnx_runtime_ir::storage_attention::KvComputePrecision::Storage,
+            })
+        });
         let (operands, past_seq) = AttentionKv::new(
             &inputs[1],
             &inputs[2],
             has_past_key.then(|| (&inputs[4], &inputs[5])),
             self.kv_num_heads,
-            self.storage,
+            effective_storage,
         )?;
         let (
             [key_batch, kv_heads, total_seq, key_dim],
@@ -1230,8 +1301,39 @@ impl AttentionKernel {
                     } else {
                         &bias
                     };
+                    let mut local_ws_buf: Vec<u64>;
+                    let effective_ws = if workspace.is_some() {
+                        workspace
+                    } else {
+                        let plan = StoragePlan::new(
+                            [batch, q_heads, q_seq, head_size],
+                            key.shape(),
+                            value.shape(),
+                            want_qk,
+                        )?;
+                        let req = plan.requirement();
+                        let need = req.capacity.minimum() as usize;
+                        if need == 0 {
+                            None
+                        } else {
+                            let align = req.alignment.max(8);
+                            local_ws_buf = vec![0u64; (need + align).div_ceil(8)];
+                            let base = local_ws_buf.as_mut_ptr() as usize;
+                            let aligned = (base + align - 1) & !(align - 1);
+                            Some(WorkspaceView::new(
+                                onnx_runtime_ep_api::DevicePtrMut(aligned as *mut std::ffi::c_void),
+                                need,
+                            ))
+                        }
+                    };
                     sdpa_storage_uninit(
-                        &tensors, &cfg, bias, y_uninit, qk_cap, &bounds, workspace,
+                        &tensors,
+                        &cfg,
+                        bias,
+                        y_uninit,
+                        qk_cap,
+                        &bounds,
+                        effective_ws,
                     )?;
                 }
             }

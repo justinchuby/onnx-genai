@@ -507,59 +507,50 @@ impl Kernel for LinearAttentionKernel {
                 d_v
             };
             let init_ref = deferred_init.then_some(state_init.as_deref());
-            if let Some(spmd) = crate::decode_spmd::pools() {
-                #[derive(Clone, Copy)]
-                struct MutPtr(*mut std::mem::MaybeUninit<f32>);
-                impl MutPtr {
-                    #[inline]
-                    fn ptr(self) -> *mut std::mem::MaybeUninit<f32> {
-                        self.0
-                    }
-                }
-                // SAFETY: each task index `idx` accesses strictly disjoint
-                // `[idx * stride .. (idx + 1) * stride]` ranges inside `state`
-                // and `output`, which remain live until `dispatch_index_tasks` returns.
-                unsafe impl Send for MutPtr {}
-                unsafe impl Sync for MutPtr {}
-                let state_ptr = MutPtr(state.as_mut_ptr());
-                let out_ptr = MutPtr(output.as_mut_ptr());
+            if !crate::kernels::decoded_projection::in_explicit_rayon_pool() {
+                let state_addr = state.as_mut_ptr() as usize;
+                let out_addr = output.as_mut_ptr() as usize;
                 let q_ref = &q;
                 let k_ref = &k;
                 let v_ref = &v;
                 let decay_ref = decay_data.as_deref();
                 let beta_ref = beta_data.as_deref();
-                spmd.dispatch_index_tasks(batch * state_heads, &|idx| {
-                    let b = idx / state_heads;
-                    let h_kv = idx % state_heads;
-                    let h_k = h_kv / kv_per_k_head;
+                crate::task_runtime::for_each_range(batch * state_heads, 1, |start, end| {
                     let mut stack_ret = [0.0f32; 256];
-                    let mut heap_ret;
+                    let mut heap_ret = Vec::new();
                     let retrieved: &mut [f32] = if d_v <= stack_ret.len() {
                         &mut stack_ret[..d_v]
                     } else {
-                        heap_ret = vec![0.0f32; d_v];
+                        heap_ret.resize(d_v, 0.0);
                         &mut heap_ret
                     };
-                    let head_init = init_ref.map(|opt| {
-                        opt.map(|s| &s[idx * state_per_head..(idx + 1) * state_per_head])
-                    });
-                    // SAFETY: disjoint slices per `idx < batch * state_heads`.
-                    let (head_state, head_out) = unsafe {
-                        (
-                            std::slice::from_raw_parts_mut(
-                                state_ptr.ptr().add(idx * state_per_head),
-                                state_per_head,
-                            ),
-                            std::slice::from_raw_parts_mut(
-                                out_ptr.ptr().add(idx * out_per_kv_head),
-                                out_per_kv_head,
-                            ),
-                        )
-                    };
-                    process_head_single_step(
-                        head_state, head_init, q_ref, k_ref, v_ref, decay_ref, beta_ref, head_out,
-                        retrieved, b, h_kv, h_k, &params,
-                    );
+                    for idx in start..end {
+                        let b = idx / state_heads;
+                        let h_kv = idx % state_heads;
+                        let h_k = h_kv / kv_per_k_head;
+                        let head_init = init_ref.map(|opt| {
+                            opt.map(|s| &s[idx * state_per_head..(idx + 1) * state_per_head])
+                        });
+                        // SAFETY: disjoint slices per `idx < batch * state_heads`.
+                        let (head_state, head_out) = unsafe {
+                            (
+                                std::slice::from_raw_parts_mut(
+                                    (state_addr as *mut std::mem::MaybeUninit<f32>)
+                                        .add(idx * state_per_head),
+                                    state_per_head,
+                                ),
+                                std::slice::from_raw_parts_mut(
+                                    (out_addr as *mut std::mem::MaybeUninit<f32>)
+                                        .add(idx * out_per_kv_head),
+                                    out_per_kv_head,
+                                ),
+                            )
+                        };
+                        process_head_single_step(
+                            head_state, head_init, q_ref, k_ref, v_ref, decay_ref, beta_ref,
+                            head_out, retrieved, b, h_kv, h_k, &params,
+                        );
+                    }
                 });
             } else {
                 use rayon::prelude::*;
@@ -601,7 +592,8 @@ impl Kernel for LinearAttentionKernel {
             }
         } else if !cfg!(miri)
             && batch * state_heads > 1
-            && (crate::decode_spmd::pools().is_some() || rayon::current_num_threads() > 1)
+            && (!crate::kernels::decoded_projection::in_explicit_rayon_pool()
+                || rayon::current_num_threads() > 1)
             && batch * state_heads * seq * d_k * d_v >= 64 * 1024
         {
             // SAFETY: when `!parallel_single_step`, `state` was fully initialized above.
@@ -672,10 +664,14 @@ impl Kernel for LinearAttentionKernel {
                 }
             };
             let total_heads = batch * state_heads;
-            if let Some(spmd) = crate::decode_spmd::pools() {
-                spmd.dispatch_index_tasks(total_heads, &run_head);
-            } else {
+            if crate::kernels::decoded_projection::in_explicit_rayon_pool() {
                 (0..total_heads).into_par_iter().for_each(run_head);
+            } else {
+                crate::task_runtime::for_each_range(total_heads, 1, |start, end| {
+                    for idx in start..end {
+                        run_head(idx);
+                    }
+                });
             }
         } else {
             // SAFETY: when `!parallel_single_step`, `state` was fully initialized above.
