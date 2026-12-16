@@ -1,9 +1,18 @@
-//! Explicit host implementations for the double-precision matrix contrib ops.
+//! Host implementations for the Microsoft matrix contrib ops (`CDist` and `Inverse`).
 
 use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
-use onnx_runtime_ir::{DataType, Node, Shape, matrix_ops::MatrixOp};
+use onnx_runtime_ir::{
+    DataType, Node, Shape, linalg_ops::is_supported_float, matrix_ops::MatrixOp,
+};
+use rayon::prelude::*;
 
-use crate::dtype::{to_dense_into, write_dense};
+use crate::dtype::{
+    to_dense, to_dense_f32_widen, to_dense_into, write_dense, write_dense_f32_narrow,
+};
+use crate::kernels::linalg_ops::{
+    blas::{GemmScratch, LinalgFloat},
+    decompositions::invert_matrix_blocked,
+};
 
 pub(super) struct Factory;
 
@@ -13,7 +22,7 @@ fn failure(op: &str, reason: impl std::fmt::Display) -> EpError {
 
 impl KernelFactory for Factory {
     fn create(&self, node: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        Ok(Box::new(F64MatrixOp(
+        Ok(Box::new(MatrixKernel(
             MatrixOp::from_node(node).map_err(|reason| failure(&node.op_type, reason))?,
         )))
     }
@@ -35,11 +44,25 @@ impl KernelFactory for Factory {
             Ok(op) => op,
             Err(reason) => return Some(failure(&node.op_type, reason).to_string()),
         };
-        if dtypes
-            .iter()
-            .any(|&dtype| !matches!(dtype, DataType::Float64 | DataType::Undefined))
-        {
-            return Some(format!("CPU {} requires FLOAT64 inputs", op.name()));
+        match op {
+            MatrixOp::CDist { .. } => {
+                if dtypes
+                    .iter()
+                    .any(|&dtype| !matches!(dtype, DataType::Float64 | DataType::Undefined))
+                {
+                    return Some("CPU CDist requires FLOAT64 inputs".into());
+                }
+            }
+            MatrixOp::Inverse => {
+                if dtypes
+                    .iter()
+                    .any(|&dtype| dtype != DataType::Undefined && !is_supported_float(dtype))
+                {
+                    return Some(
+                        "CPU Inverse requires FLOAT16, BFLOAT16, FLOAT32, or FLOAT64 inputs".into(),
+                    );
+                }
+            }
         }
         let matches_extent = |a: &onnx_runtime_ir::Dim, b: &onnx_runtime_ir::Dim| !matches!((a.as_static(), b.as_static()), (Some(a), Some(b)) if a != b);
         match (op, shapes) {
@@ -60,24 +83,31 @@ impl KernelFactory for Factory {
     }
 }
 
-struct F64MatrixOp(MatrixOp);
+struct MatrixKernel(MatrixOp);
 
-impl Kernel for F64MatrixOp {
+impl Kernel for MatrixKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let op = self.0.name();
         let [output] = outputs else {
             return Err(failure(op, "bind one output"));
         };
-        if output.dtype != DataType::Float64
-            || !output.device.is_host_accessible()
+        if !output.device.is_host_accessible()
             || inputs
                 .iter()
-                .any(|input| input.dtype != DataType::Float64 || !input.device.is_host_accessible())
+                .any(|input| !input.device.is_host_accessible())
         {
-            return Err(failure(op, "bind FLOAT64 tensors accessible from the host"));
+            return Err(failure(op, "bind host-accessible tensors"));
         }
         match (self.0, inputs) {
-            (MatrixOp::CDist { euclidean }, [a, b]) => cdist(a, b, output, euclidean),
+            (MatrixOp::CDist { euclidean }, [a, b]) => {
+                if a.dtype != DataType::Float64
+                    || b.dtype != DataType::Float64
+                    || output.dtype != DataType::Float64
+                {
+                    return Err(failure(op, "bind FLOAT64 tensors accessible from the host"));
+                }
+                cdist(a, b, output, euclidean)
+            }
             (MatrixOp::Inverse, [x]) => inverse(x, output),
             _ => Err(failure(op, "bind all required inputs")),
         }
@@ -146,6 +176,15 @@ fn cdist(a: &TensorView, b: &TensorView, output: &mut TensorMut, euclidean: bool
 
 fn inverse(input: &TensorView, output: &mut TensorMut) -> Result<()> {
     const OP: &str = "Inverse";
+    if !is_supported_float(input.dtype) || output.dtype != input.dtype {
+        return Err(failure(
+            OP,
+            format_args!(
+                "expected matching FLOAT16, BFLOAT16, FLOAT32, or FLOAT64 input and output; got {:?} and {:?}",
+                input.dtype, output.dtype
+            ),
+        ));
+    }
     let [.., m, n] = input.shape else {
         return Err(failure(OP, "bind input with rank at least two"));
     };
@@ -161,92 +200,103 @@ fn inverse(input: &TensorView, output: &mut TensorMut) -> Result<()> {
     let count = input.validate()?;
     output.validate()?;
     if count == 0 {
-        return write_dense::<f64>(output, &[]);
+        return match input.dtype {
+            DataType::Float64 => write_dense::<f64>(output, &[]),
+            DataType::Float32 => write_dense::<f32>(output, &[]),
+            DataType::Float16 | DataType::BFloat16 => write_dense_f32_narrow(OP, output, &[]),
+            _ => unreachable!(),
+        };
     }
     let n = *n;
-    let matrix_len = n * n;
-    let mut source = dense(OP, input, count)?;
-    let mut result = zeros::<f64>(OP, count)?;
-    let mut pivots = zeros::<usize>(OP, n)?;
-    let mut column = zeros::<f64>(OP, n)?;
-    for (batch, (matrix, inverted)) in source
-        .chunks_exact_mut(matrix_len)
-        .zip(result.chunks_exact_mut(matrix_len))
-        .enumerate()
-    {
-        if let Some(index) = matrix.iter().position(|x| !x.is_finite()) {
-            return Err(failure(
-                OP,
-                format_args!(
-                    "matrix {batch} has non-finite input at row {}, column {}; provide finite entries",
-                    index / n,
-                    index % n
-                ),
-            ));
+    match input.dtype {
+        DataType::Float64 => {
+            let mut source = dense(OP, input, count)?;
+            let mut result = zeros::<f64>(OP, count)?;
+            invert_batches(OP, &mut source, &mut result, n)?;
+            write_dense(output, &result)
         }
-        invert_matrix(matrix, inverted, &mut pivots, &mut column, n).map_err(|pivot| {
-            failure(
-                OP,
-                format_args!(
-                    "matrix {batch} is singular at pivot {pivot}; provide an invertible matrix"
-                ),
-            )
-        })?;
+        DataType::Float32 => {
+            let mut source = to_dense::<f32>(input)?;
+            let mut result = zeros::<f32>(OP, count)?;
+            invert_batches(OP, &mut source, &mut result, n)?;
+            write_dense(output, &result)
+        }
+        DataType::Float16 | DataType::BFloat16 => {
+            let mut source = to_dense_f32_widen(OP, input)?.into_owned();
+            let mut result = zeros::<f32>(OP, count)?;
+            invert_batches(OP, &mut source, &mut result, n)?;
+            write_dense_f32_narrow(OP, output, &result)
+        }
+        _ => unreachable!(),
     }
-    write_dense(output, &result)
 }
 
-/// Factor the matrix with row-pivoted LU, then solve against each basis column.
-fn invert_matrix(
-    lu: &mut [f64],
-    result: &mut [f64],
-    pivots: &mut [usize],
-    column: &mut [f64],
-    order: usize,
-) -> std::result::Result<(), usize> {
-    for k in 0..order {
-        let mut pivot = k;
-        for row in k + 1..order {
-            if lu[row * order + k].abs() > lu[pivot * order + k].abs() {
-                pivot = row;
-            }
+enum InvertBatchError {
+    NonFinite {
+        batch: usize,
+        row: usize,
+        col: usize,
+    },
+    Singular {
+        batch: usize,
+        pivot: usize,
+    },
+}
+
+fn invert_batches<T: LinalgFloat>(
+    op: &str,
+    source: &mut [T],
+    result: &mut [T],
+    n: usize,
+) -> Result<()> {
+    let matrix_len = n * n;
+    let batch_count = source.len() / matrix_len;
+
+    let run_one = |batch: usize,
+                   matrix: &mut [T],
+                   inverted: &mut [T],
+                   allow_parallel: bool,
+                   scratch: &mut GemmScratch<T>|
+     -> std::result::Result<(), InvertBatchError> {
+        if let Some(index) = matrix.iter().position(|x| !x.is_finite()) {
+            return Err(InvertBatchError::NonFinite {
+                batch,
+                row: index / n,
+                col: index % n,
+            });
         }
-        let diagonal = lu[pivot * order + k];
-        if diagonal == 0.0 {
-            return Err(k);
-        }
-        pivots[k] = pivot;
-        if pivot != k {
-            for col in 0..order {
-                lu.swap(k * order + col, pivot * order + col);
-            }
-        }
-        for row in k + 1..order {
-            let factor = lu[row * order + k] / diagonal;
-            lu[row * order + k] = factor;
-            for col in k + 1..order {
-                lu[row * order + col] -= factor * lu[k * order + col];
-            }
-        }
-    }
-    for col in 0..order {
-        column.fill(0.0);
-        column[col] = 1.0;
-        for (k, &row) in pivots.iter().enumerate() {
-            column.swap(k, row);
-        }
-        for row in 0..order {
-            for k in 0..row {
-                column[row] -= lu[row * order + k] * column[k];
-            }
-        }
-        for row in (0..order).rev() {
-            for k in row + 1..order {
-                column[row] -= lu[row * order + k] * column[k];
-            }
-            column[row] /= lu[row * order + row];
-            result[row * order + col] = column[row];
-        }
-    }
-    Ok(())
+        invert_matrix_blocked(matrix, inverted, n, allow_parallel, scratch)
+            .map_err(|pivot| InvertBatchError::Singular { batch, pivot })
+    };
+
+    let outcome: std::result::Result<(), InvertBatchError> = if batch_count > 1 {
+        let batch_results: Vec<std::result::Result<(), InvertBatchError>> = source
+            .par_chunks_exact_mut(matrix_len)
+            .zip(result.par_chunks_exact_mut(matrix_len))
+            .enumerate()
+            .map_init(GemmScratch::default, |scratch, (batch, (m_in, m_out))| {
+                run_one(batch, m_in, m_out, false, scratch)
+            })
+            .collect();
+        // Report the lowest batch index deterministically when multiple fail.
+        batch_results.into_iter().collect()
+    } else {
+        let mut scratch = GemmScratch::default();
+        run_one(0, source, result, true, &mut scratch)
+    };
+
+    outcome.map_err(|err| match err {
+        InvertBatchError::NonFinite { batch, row, col } => failure(
+            op,
+            format_args!(
+                "matrix {batch} has non-finite input at row {row}, column {col}; provide finite entries"
+            ),
+        ),
+        InvertBatchError::Singular { batch, pivot } => failure(
+            op,
+            format_args!(
+                "matrix {batch} is singular at pivot {pivot}; provide an invertible matrix"
+            ),
+        ),
+    })
 }

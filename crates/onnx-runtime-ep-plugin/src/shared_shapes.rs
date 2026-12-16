@@ -138,6 +138,13 @@ pub(crate) fn native_shape_operands(node: &Node) -> Option<&'static [usize]> {
             op,
             "CDist"
                 | "Inverse"
+                | "Cholesky"
+                | "TriangularSolve"
+                | "LuFactor"
+                | "LuSolve"
+                | "Qr"
+                | "Svd"
+                | "Eigh"
                 | "MultiHeadAttention"
                 | "PackedMultiHeadAttention"
                 | "PagedAttention"

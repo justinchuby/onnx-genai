@@ -320,7 +320,12 @@ pub fn input_dtype_constraints_for_op(
     ];
     static TEXT_STRING_INPUT: &[(usize, &[DataType])] = &[(0, STRING_ONLY)];
     static STRING_CONCAT_INPUTS: &[(usize, &[DataType])] = &[(0, STRING_ONLY), (1, STRING_ONLY)];
+    static LINALG_FLOAT_INPUT0: &[(usize, &[DataType])] = &[(0, FLOAT_DTYPES)];
+    static LINALG_LU_SOLVE_INPUTS: &[(usize, &[DataType])] =
+        &[(0, FLOAT_DTYPES), (1, I32_ONLY), (2, FLOAT_DTYPES)];
     match (op_type, domain) {
+        ("Cholesky" | "LuFactor", "com.microsoft") => LINALG_FLOAT_INPUT0,
+        ("LuSolve", "com.microsoft") => LINALG_LU_SOLVE_INPUTS,
         (onnx_runtime_ir::storage_attention::OP, onnx_runtime_ir::RUNTIME_DOMAIN) => {
             onnx_runtime_ir::storage_attention::INPUT_DTYPES
         }
@@ -389,7 +394,14 @@ pub fn output_dtype_constraints_for_op(
     static DSA_INDEX_SELECT_OUTPUTS: &[(usize, &[DataType])] = &[(0, I64_ONLY)];
     static REGEX_OUTPUTS: &[(usize, &[DataType])] = &[(0, &[DataType::Bool])];
     static STRING_SPLIT_OUTPUTS: &[(usize, &[DataType])] = &[(0, STRING_ONLY), (1, I64_ONLY)];
+    static LINALG_CHOLESKY_OUTPUTS: &[(usize, &[DataType])] = &[(0, FLOAT_DTYPES), (1, I32_ONLY)];
+    static LINALG_LU_FACTOR_OUTPUTS: &[(usize, &[DataType])] =
+        &[(0, FLOAT_DTYPES), (1, I32_ONLY), (2, I32_ONLY)];
+    static LINALG_LU_SOLVE_OUTPUTS: &[(usize, &[DataType])] = &[(0, FLOAT_DTYPES)];
     match (op_type, domain) {
+        ("Cholesky", "com.microsoft") => LINALG_CHOLESKY_OUTPUTS,
+        ("LuFactor", "com.microsoft") => LINALG_LU_FACTOR_OUTPUTS,
+        ("LuSolve", "com.microsoft") => LINALG_LU_SOLVE_OUTPUTS,
         ("DFT", "") => DFT_OUTPUTS,
         ("DequantizePacked", "") => onnx_runtime_ir::dequantize_packed::OUTPUT_DTYPES,
         (
@@ -593,7 +605,15 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
         ("IsInf", "") | ("IsNaN", "") => FLOAT_DTYPES,
         ("EyeLike", "") => onnx_runtime_ir::eye_like::DTYPES,
         ("Det", "") => onnx_runtime_ep_api::det::DTYPES,
-        ("CDist" | "Inverse", "com.microsoft") => &[DataType::Float64],
+        ("CDist", "com.microsoft") => &[DataType::Float64],
+        ("Inverse" | "TriangularSolve" | "Qr" | "Svd" | "Eigh", "com.microsoft") => FLOAT_DTYPES,
+        ("Cholesky" | "LuFactor" | "LuSolve", "com.microsoft") => &[
+            DataType::Float32,
+            DataType::Float64,
+            DataType::Float16,
+            DataType::BFloat16,
+            DataType::Int32,
+        ],
 
         // Quantization: specific types but advertise broad.
         ("DequantizePacked", "") => onnx_runtime_ir::dequantize_packed::DTYPES,
@@ -800,6 +820,7 @@ pub(crate) mod int4_nibble;
 pub mod is_inf;
 pub mod is_nan;
 pub mod layernorm;
+mod linalg_ops;
 pub mod linear_attention;
 pub mod log_softmax;
 pub mod logical;
@@ -1386,6 +1407,13 @@ pub(crate) fn build_cpu_registry_with_resources(
             OpKey::new(name, "com.microsoft", 1),
             onnx_runtime_ep_api::WorkspacePlanning::None,
             Box::new(matrix_ops::Factory),
+        );
+    }
+    for &name in onnx_runtime_ir::linalg_ops::OPS {
+        rec.register(
+            OpKey::new(name, onnx_runtime_ir::linalg_ops::DOMAIN, 1),
+            onnx_runtime_ep_api::WorkspacePlanning::None,
+            Box::new(linalg_ops::Factory),
         );
     }
     rec.register(
@@ -4449,7 +4477,8 @@ mod tests {
         // NegativeLogLikelihoodLoss adds opset 12, 13, and 22 entries.
         // Det and ReverseSequence add one registration each, while MaxUnpool
         // adds three schema-version registrations.
-        // Contrib CDist and Inverse each add one registration.
+        // Contrib CDist and Inverse each add one registration, and the seven
+        // contrib linalg decomposition/solve ops add seven more.
         // The typed softmax-first routed-MoE fusion adds one runtime-domain
         // registration beyond the previously counted private routed-MoE entry.
         // PackedMatMul adds a private packed dense projection.
@@ -4466,7 +4495,7 @@ mod tests {
         assert_eq!(
             reg.len(),
             PHASE1_OPS.len()
-                + 162
+                + 169
                 + 9 // Fixed pkg.gguf movement, selection, geometry and backward ops.
                 + onnx_runtime_ir::ai_ggml::reduction::Reduction::ALL.len()
                 + onnx_runtime_ir::ai_ggml::normalization::Kind::ALL.len()
@@ -4680,6 +4709,12 @@ mod tests {
         assert!(reg.lookup("ThresholdedRelu", "", 9).is_none());
         assert!(reg.lookup("RotaryEmbedding", "", 23).is_some());
         assert!(reg.lookup("RotaryEmbedding", "com.microsoft", 1).is_some());
+        for &op in onnx_runtime_ir::linalg_ops::OPS {
+            assert!(
+                reg.lookup(op, "com.microsoft", 1).is_some(),
+                "missing factory for com.microsoft::{op}"
+            );
+        }
         assert!(reg.lookup("RotaryEmbedding", "", 22).is_none());
         assert!(reg.lookup("Swish", "", 24).is_some());
         assert!(reg.lookup("Swish", "", 23).is_none());

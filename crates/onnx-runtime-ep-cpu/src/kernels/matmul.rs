@@ -11189,6 +11189,11 @@ mod weight_cache_accounting {
             "CDist" | "Inverse" => {
                 NoWeightCache("distance and inversion scratch is local to each execution")
             }
+            "Cholesky" | "TriangularSolve" | "LuFactor" | "LuSolve" | "Qr" | "Svd" | "Eigh" => {
+                NoWeightCache(
+                    "linear-algebra factorization and solve scratch is local to each execution",
+                )
+            }
             "RoiAlign" => NoWeightCache(
                 "retains only parsed attributes; tensor copies and pooled output staging are per execution",
             ),

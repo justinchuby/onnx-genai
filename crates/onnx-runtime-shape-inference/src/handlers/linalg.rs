@@ -1256,11 +1256,372 @@ fn inverse(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     if matches!((m.as_const(), n.as_const()), (Some(a), Some(b)) if a != b) {
         return Err(invalid("input trailing dimensions must be square"));
     }
-    if !matches!(dtype, DataType::Float32 | DataType::Float64) {
-        return Err(invalid("input must have float32 or float64 dtype"));
+    if !onnx_runtime_ir::linalg_ops::is_supported_float(dtype) {
+        return Err(invalid(
+            "input must have float16, bfloat16, float32, or float64 dtype",
+        ));
     }
     let shape = x.to_vec();
     ctx.set_output(0, dtype, shape);
+    Ok(())
+}
+
+fn min_dim(ctx: &mut InferenceContext, m: &DimExpr, n: &DimExpr) -> DimExpr {
+    if m == n {
+        m.clone()
+    } else if let (Some(a), Some(b)) = (m.as_const(), n.as_const()) {
+        DimExpr::constant(a.min(b))
+    } else {
+        ctx.fresh_dim()
+    }
+}
+
+fn linalg_check_square(op: &str, m: &DimExpr, n: &DimExpr) -> Result<(), ShapeInferError> {
+    if matches!((m.as_const(), n.as_const()), (Some(a), Some(b)) if a != b) {
+        return Err(ShapeInferError::Invalid {
+            op: op.into(),
+            detail: "input trailing dimensions must be square [..., N, N]".into(),
+        });
+    }
+    Ok(())
+}
+
+fn linalg_check_float(op: &str, dtype: DataType) -> Result<(), ShapeInferError> {
+    if !onnx_runtime_ir::linalg_ops::is_supported_float(dtype) {
+        return Err(ShapeInferError::Invalid {
+            op: op.into(),
+            detail: format!("expected float16, bfloat16, float32, or float64 input, got {dtype:?}"),
+        });
+    }
+    Ok(())
+}
+
+fn cholesky(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    use onnx_runtime_ir::linalg_ops::LinalgOp;
+    let LinalgOp::Cholesky { .. } =
+        LinalgOp::from_node(ctx.node).map_err(|detail| ShapeInferError::Invalid {
+            op: "Cholesky".into(),
+            detail,
+        })?
+    else {
+        unreachable!()
+    };
+    let (Some(a), Some(dtype)) = (ctx.input_shape(0), ctx.input_dtype(0)) else {
+        return Ok(());
+    };
+    linalg_check_float("Cholesky", dtype)?;
+    let [batch @ .., m, n] = a else {
+        return Err(ShapeInferError::Invalid {
+            op: "Cholesky".into(),
+            detail: "input A must have rank >= 2 with shape [..., N, N]".into(),
+        });
+    };
+    linalg_check_square("Cholesky", m, n)?;
+    let out_shape = a.to_vec();
+    let batch_shape = batch.to_vec();
+    ctx.set_output(0, dtype, out_shape);
+    if ctx.node.outputs().len() >= 2 {
+        ctx.set_output(1, DataType::Int32, batch_shape);
+    }
+    Ok(())
+}
+
+fn triangular_solve(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    use onnx_runtime_ir::linalg_ops::LinalgOp;
+    let LinalgOp::TriangularSolve { left, .. } =
+        LinalgOp::from_node(ctx.node).map_err(|detail| ShapeInferError::Invalid {
+            op: "TriangularSolve".into(),
+            detail,
+        })?
+    else {
+        unreachable!()
+    };
+    let (Some(a), Some(b), Some(dtype_a), Some(dtype_b)) = (
+        ctx.input_shape(0).map(<[DimExpr]>::to_vec),
+        ctx.input_shape(1).map(<[DimExpr]>::to_vec),
+        ctx.input_dtype(0),
+        ctx.input_dtype(1),
+    ) else {
+        return Ok(());
+    };
+    linalg_check_float("TriangularSolve", dtype_a)?;
+    if dtype_a != dtype_b {
+        return Err(ShapeInferError::Invalid {
+            op: "TriangularSolve".into(),
+            detail: format!(
+                "A and B must share the same floating dtype, got {dtype_a:?} and {dtype_b:?}"
+            ),
+        });
+    }
+    let [a_batch @ .., am, an] = a.as_slice() else {
+        return Err(ShapeInferError::Invalid {
+            op: "TriangularSolve".into(),
+            detail: "input A must have rank >= 2 with shape [..., N, N]".into(),
+        });
+    };
+    let [b_batch @ .., bm, bn] = b.as_slice() else {
+        return Err(ShapeInferError::Invalid {
+            op: "TriangularSolve".into(),
+            detail: "input B must have rank >= 2".into(),
+        });
+    };
+    linalg_check_square("TriangularSolve", am, an)?;
+    let n_ref = am.as_const().or_else(|| an.as_const());
+    let b_match = if left { bm } else { bn };
+    if matches!((n_ref, b_match.as_const()), (Some(n), Some(bm_dim)) if n != bm_dim) {
+        return Err(ShapeInferError::Invalid {
+            op: "TriangularSolve".into(),
+            detail: if left {
+                "B rows must match A matrix order N when left=1".into()
+            } else {
+                "B columns must match A matrix order N when left=0".into()
+            },
+        });
+    }
+    let mut out = ctx.broadcast(a_batch, b_batch)?;
+    out.push(bm.clone());
+    out.push(bn.clone());
+    ctx.set_output(0, dtype_a, out);
+    Ok(())
+}
+
+fn lu_factor(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    use onnx_runtime_ir::linalg_ops::LinalgOp;
+    let LinalgOp::LuFactor { .. } =
+        LinalgOp::from_node(ctx.node).map_err(|detail| ShapeInferError::Invalid {
+            op: "LuFactor".into(),
+            detail,
+        })?
+    else {
+        unreachable!()
+    };
+    let (Some(a), Some(dtype)) = (
+        ctx.input_shape(0).map(<[DimExpr]>::to_vec),
+        ctx.input_dtype(0),
+    ) else {
+        return Ok(());
+    };
+    linalg_check_float("LuFactor", dtype)?;
+    let [batch @ .., m, n] = a.as_slice() else {
+        return Err(ShapeInferError::Invalid {
+            op: "LuFactor".into(),
+            detail: "input A must have rank >= 2 with shape [..., M, N]".into(),
+        });
+    };
+    let k = min_dim(ctx, m, n);
+    let mut piv_shape = batch.to_vec();
+    piv_shape.push(k);
+    let info_shape = batch.to_vec();
+    ctx.set_output(0, dtype, a);
+    ctx.set_output(1, DataType::Int32, piv_shape);
+    if ctx.node.outputs().len() >= 3 {
+        ctx.set_output(2, DataType::Int32, info_shape);
+    }
+    Ok(())
+}
+
+fn lu_solve(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    use onnx_runtime_ir::linalg_ops::LinalgOp;
+    let LinalgOp::LuSolve { left, .. } =
+        LinalgOp::from_node(ctx.node).map_err(|detail| ShapeInferError::Invalid {
+            op: "LuSolve".into(),
+            detail,
+        })?
+    else {
+        unreachable!()
+    };
+    let (Some(lu), Some(piv), Some(b), Some(dtype_lu), Some(dtype_piv), Some(dtype_b)) = (
+        ctx.input_shape(0).map(<[DimExpr]>::to_vec),
+        ctx.input_shape(1).map(<[DimExpr]>::to_vec),
+        ctx.input_shape(2).map(<[DimExpr]>::to_vec),
+        ctx.input_dtype(0),
+        ctx.input_dtype(1),
+        ctx.input_dtype(2),
+    ) else {
+        return Ok(());
+    };
+    linalg_check_float("LuSolve", dtype_lu)?;
+    if dtype_piv != DataType::Int32 {
+        return Err(ShapeInferError::Invalid {
+            op: "LuSolve".into(),
+            detail: format!("pivots must have Int32 dtype, got {dtype_piv:?}"),
+        });
+    }
+    if dtype_lu != dtype_b {
+        return Err(ShapeInferError::Invalid {
+            op: "LuSolve".into(),
+            detail: format!(
+                "LU and B must share the same floating dtype, got {dtype_lu:?} and {dtype_b:?}"
+            ),
+        });
+    }
+    let [lu_batch @ .., lu_m, lu_n] = lu.as_slice() else {
+        return Err(ShapeInferError::Invalid {
+            op: "LuSolve".into(),
+            detail: "LU must have rank >= 2 with shape [..., N, N]".into(),
+        });
+    };
+    let [piv_batch @ .., piv_n] = piv.as_slice() else {
+        return Err(ShapeInferError::Invalid {
+            op: "LuSolve".into(),
+            detail: "pivots must have rank >= 1 with shape [..., N]".into(),
+        });
+    };
+    let [b_batch @ .., bm, bn] = b.as_slice() else {
+        return Err(ShapeInferError::Invalid {
+            op: "LuSolve".into(),
+            detail: "B must have rank >= 2".into(),
+        });
+    };
+    linalg_check_square("LuSolve", lu_m, lu_n)?;
+    let n_ref = lu_m.as_const().or_else(|| lu_n.as_const());
+    if matches!((n_ref, piv_n.as_const()), (Some(n), Some(pn)) if n != pn) {
+        return Err(ShapeInferError::Invalid {
+            op: "LuSolve".into(),
+            detail: "pivots trailing dimension must match LU order N".into(),
+        });
+    }
+    let b_match = if left { bm } else { bn };
+    if matches!((n_ref, b_match.as_const()), (Some(n), Some(bd)) if n != bd) {
+        return Err(ShapeInferError::Invalid {
+            op: "LuSolve".into(),
+            detail: if left {
+                "B rows must match LU order N when left=1".into()
+            } else {
+                "B columns must match LU order N when left=0".into()
+            },
+        });
+    }
+    let ab = ctx.broadcast(lu_batch, piv_batch)?;
+    let mut out = ctx.broadcast(&ab, b_batch)?;
+    out.push(bm.clone());
+    out.push(bn.clone());
+    ctx.set_output(0, dtype_lu, out);
+    Ok(())
+}
+
+fn qr(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    use onnx_runtime_ir::linalg_ops::{LinalgOp, QrMode};
+    let LinalgOp::Qr { mode } =
+        LinalgOp::from_node(ctx.node).map_err(|detail| ShapeInferError::Invalid {
+            op: "Qr".into(),
+            detail,
+        })?
+    else {
+        unreachable!()
+    };
+    let (Some(a), Some(dtype)) = (
+        ctx.input_shape(0).map(<[DimExpr]>::to_vec),
+        ctx.input_dtype(0),
+    ) else {
+        return Ok(());
+    };
+    linalg_check_float("Qr", dtype)?;
+    let [batch @ .., m, n] = a.as_slice() else {
+        return Err(ShapeInferError::Invalid {
+            op: "Qr".into(),
+            detail: "input A must have rank >= 2 with shape [..., M, N]".into(),
+        });
+    };
+    let k = min_dim(ctx, m, n);
+    let (q_tail, r_tail) = match mode {
+        QrMode::Reduced => ([m.clone(), k.clone()], [k, n.clone()]),
+        QrMode::Complete => ([m.clone(), m.clone()], [m.clone(), n.clone()]),
+        QrMode::R => ([DimExpr::constant(0), DimExpr::constant(0)], [k, n.clone()]),
+    };
+    let mut q_shape = batch.to_vec();
+    q_shape.extend(q_tail);
+    ctx.set_output(0, dtype, q_shape);
+    let mut r_shape = batch.to_vec();
+    r_shape.extend(r_tail);
+    ctx.set_output(1, dtype, r_shape);
+    Ok(())
+}
+
+fn svd(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    use onnx_runtime_ir::linalg_ops::LinalgOp;
+    let LinalgOp::Svd {
+        full_matrices,
+        compute_uv,
+    } = LinalgOp::from_node(ctx.node).map_err(|detail| ShapeInferError::Invalid {
+        op: "Svd".into(),
+        detail,
+    })?
+    else {
+        unreachable!()
+    };
+    let (Some(a), Some(dtype)) = (
+        ctx.input_shape(0).map(<[DimExpr]>::to_vec),
+        ctx.input_dtype(0),
+    ) else {
+        return Ok(());
+    };
+    linalg_check_float("Svd", dtype)?;
+    let [batch @ .., m, n] = a.as_slice() else {
+        return Err(ShapeInferError::Invalid {
+            op: "Svd".into(),
+            detail: "input A must have rank >= 2 with shape [..., M, N]".into(),
+        });
+    };
+    let k = min_dim(ctx, m, n);
+    let mut s_shape = batch.to_vec();
+    s_shape.push(k.clone());
+    if !compute_uv && ctx.node.outputs().len() == 1 {
+        ctx.set_output(0, dtype, s_shape);
+        return Ok(());
+    }
+    let mut u_shape = batch.to_vec();
+    if compute_uv {
+        u_shape.push(m.clone());
+        u_shape.push(if full_matrices { m.clone() } else { k.clone() });
+    } else {
+        u_shape.push(DimExpr::constant(0));
+        u_shape.push(DimExpr::constant(0));
+    }
+    ctx.set_output(0, dtype, u_shape);
+    ctx.set_output(1, dtype, s_shape);
+    let mut vh_shape = batch.to_vec();
+    if compute_uv {
+        vh_shape.push(if full_matrices { n.clone() } else { k });
+        vh_shape.push(n.clone());
+    } else {
+        vh_shape.push(DimExpr::constant(0));
+        vh_shape.push(DimExpr::constant(0));
+    }
+    ctx.set_output(2, dtype, vh_shape);
+    Ok(())
+}
+
+fn eigh(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    use onnx_runtime_ir::linalg_ops::LinalgOp;
+    let LinalgOp::Eigh { .. } =
+        LinalgOp::from_node(ctx.node).map_err(|detail| ShapeInferError::Invalid {
+            op: "Eigh".into(),
+            detail,
+        })?
+    else {
+        unreachable!()
+    };
+    let (Some(a), Some(dtype)) = (
+        ctx.input_shape(0).map(<[DimExpr]>::to_vec),
+        ctx.input_dtype(0),
+    ) else {
+        return Ok(());
+    };
+    linalg_check_float("Eigh", dtype)?;
+    let [batch @ .., m, n] = a.as_slice() else {
+        return Err(ShapeInferError::Invalid {
+            op: "Eigh".into(),
+            detail: "input A must have rank >= 2 with shape [..., N, N]".into(),
+        });
+    };
+    linalg_check_square("Eigh", m, n)?;
+    let mut w_shape = batch.to_vec();
+    w_shape.push(n.clone());
+    ctx.set_output(0, dtype, w_shape);
+    if ctx.node.outputs().len() >= 2 {
+        ctx.set_output(1, dtype, a);
+    }
     Ok(())
 }
 
@@ -1374,6 +1735,13 @@ pub fn register(reg: &mut InferenceRegistry) {
     reg.register("", "Det", 11, det);
     reg.register("com.microsoft", "CDist", 1, cdist);
     reg.register("com.microsoft", "Inverse", 1, inverse);
+    reg.register("com.microsoft", "Cholesky", 1, cholesky);
+    reg.register("com.microsoft", "TriangularSolve", 1, triangular_solve);
+    reg.register("com.microsoft", "LuFactor", 1, lu_factor);
+    reg.register("com.microsoft", "LuSolve", 1, lu_solve);
+    reg.register("com.microsoft", "Qr", 1, qr);
+    reg.register("com.microsoft", "Svd", 1, svd);
+    reg.register("com.microsoft", "Eigh", 1, eigh);
     reg.register(
         "pkg.nxrt._private",
         "BlockQuantizedMatMul",
