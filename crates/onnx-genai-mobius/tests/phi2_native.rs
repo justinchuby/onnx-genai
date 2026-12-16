@@ -207,12 +207,31 @@ fn values(tensor: &Tensor) -> Vec<f32> {
         dtype => panic!("unexpected numeric output dtype {dtype:?}"),
     }
 }
-fn near(actual: &[f32], expected: &[f32], label: &str) {
+fn near(actual: &[f32], expected: &[f32], dtype: DataType, label: &str) {
     assert_eq!(actual.len(), expected.len(), "{label}");
     for (i, (&a, &e)) in actual.iter().zip(expected).enumerate() {
+        // Float32 accumulation can straddle a half-precision rounding boundary
+        // (1 ULP of f16 at 0.36 is 2^-12 ~= 2.44e-4 > 1.5e-4 * 1.36).
+        let adjacent_half = match dtype {
+            DataType::Float16 => {
+                half::f16::from_f32(a)
+                    .to_bits()
+                    .abs_diff(half::f16::from_f32(e).to_bits())
+                    == 1
+            }
+            DataType::BFloat16 => {
+                half::bf16::from_f32(a)
+                    .to_bits()
+                    .abs_diff(half::bf16::from_f32(e).to_bits())
+                    == 1
+            }
+            _ => false,
+        };
         assert!(
-            a.is_finite() && e.is_finite() && (a - e).abs() <= 0.00015 * (1. + e.abs()),
-            "{label}[{i}] Native={a} scalar={e}"
+            a.is_finite()
+                && e.is_finite()
+                && ((a - e).abs() <= 0.00015 * (1. + e.abs()) || adjacent_half),
+            "{label}[{i}] {dtype:?} Native={a} scalar={e}"
         );
     }
 }
@@ -283,7 +302,7 @@ fn assert_outputs(
                 vec![1, fixture.kv_heads, total_tokens, fixture.head_dims[layer]]
             );
             assert_eq!(tensor.dtype, dtype);
-            near(&data, reference, name);
+            near(&data, reference, dtype, name);
         } else {
             assert_eq!(tensor.dtype, DataType::Float32);
             let width = if name == "logits" {
@@ -295,6 +314,7 @@ fn assert_outputs(
             near(
                 &data,
                 &reference[reference.len() - current_tokens * width..],
+                DataType::Float32,
                 name,
             );
         }
@@ -393,6 +413,28 @@ fn assert_fixture_with_ffn(layout: Layout, dtype: DataType, export: bool, feed_f
         let offset = history.len();
         history.extend(chunk.iter().map(|&v| v as usize));
         let outputs = execute(&mut session, chunk, offset, &cache, &fixture, dtype);
+        // Carried-over KV prefixes must match their input cache byte-for-byte
+        // rather than relying on the oracle's 1-ULP rounding-boundary slack.
+        for (name, past_tensor) in &cache {
+            let present_tensor = &outputs[name];
+            let heads = past_tensor.shape[1];
+            let past_tokens = past_tensor.shape[2];
+            let total_tokens = present_tensor.shape[2];
+            let head_dim = past_tensor.shape[3];
+            let elem_bytes = dtype.byte_size();
+            let past_head_bytes = past_tokens * head_dim * elem_bytes;
+            let present_head_bytes = total_tokens * head_dim * elem_bytes;
+            let past_bytes = past_tensor.as_bytes();
+            let present_bytes = present_tensor.as_bytes();
+            for h in 0..heads {
+                assert_eq!(
+                    &present_bytes
+                        [h * present_head_bytes..h * present_head_bytes + past_head_bytes],
+                    &past_bytes[h * past_head_bytes..(h + 1) * past_head_bytes],
+                    "{name} head {h} carried-over KV prefix bytes mutated"
+                );
+            }
+        }
         assert_outputs(
             &outputs,
             &fixture.reference(&history, 1., dtype.to_onnx()),
