@@ -46,6 +46,7 @@ pub(crate) async fn models(
         };
         let base_id = status.id.clone();
         let context_length = handle.as_ref().and_then(|h| h.model_max_context);
+        let meta = handle.as_deref().and_then(build_llama_model_meta);
         let source_label = if owned { "cache" } else { "models_dir" };
         data.push(ModelObject {
             id: status.id,
@@ -55,6 +56,7 @@ pub(crate) async fn models(
             status: model_status.clone(),
             architecture: architecture.clone(),
             context_length,
+            meta: meta.clone(),
             executable: status.executable,
             sidecars: if let Some(transfer) = &status.transfer {
                 transfer.sidecars.clone()
@@ -99,6 +101,7 @@ pub(crate) async fn models(
                     status: model_status.clone(),
                     architecture: architecture.clone(),
                     context_length,
+                    meta: meta.clone(),
                     executable: status.executable,
                     sidecars: None,
                     incomplete_sidecars: None,

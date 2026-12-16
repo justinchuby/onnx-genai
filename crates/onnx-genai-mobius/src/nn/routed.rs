@@ -18,18 +18,60 @@ pub struct Routing {
     pub normalization: SelectedNormalization,
     pub output_scale: f32,
 }
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum RouterScore {
+pub enum RouterScore {
     Softmax,
     Sigmoid,
+    /// Select TopK from raw logits (plus optional selection bias), then apply
+    /// Softmax only over the selected K logits.
+    TopKSoftmax,
+}
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpertGroupScoring {
+    /// DeepSeek-V3 / R1 `noaux_tc` (sigmoid): sum top-2 scores per group.
+    TopK2Sum,
+    /// DeepSeek-V2 group-limited routing (softmax): max score per group.
+    Max,
+}
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExpertGroupRouting {
+    pub groups: usize,
+    pub selected_groups: usize,
+    pub scoring: ExpertGroupScoring,
+}
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExpertWeightPlacement {
+    #[default]
+    Output,
+    Input,
+}
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub enum ExpertActivation {
+    Gated(Activation),
+    Plain(Activation),
+    /// Clamped SwiGLU (`gpt-oss`): `clip(gate, max=limit) * sigmoid(alpha * clip(gate, max=limit)) * (clip(up, -limit, limit) + up_offset)`.
+    ClampedSwiglu {
+        alpha: f32,
+        limit: f32,
+        up_offset: f32,
+    },
 }
 /// One original expert-major projection bank, with no gate/up concatenation.
 #[derive(Clone)]
 pub struct ExpertLinear {
     bank: Parameter,
+    bias: Option<Parameter>,
 }
 impl ExpertLinear {
     pub fn new(bank: Parameter) -> Result<Self> {
+        Self::with_bias(bank, None)
+    }
+    pub fn with_bias(bank: Parameter, bias: Option<Parameter>) -> Result<Self> {
         bank.validate_geometry()?;
         let t = bank.binding();
         if t.logical_shape.len() != 3
@@ -57,7 +99,18 @@ impl ExpertLinear {
                 t.name, t.storage_dtype
             )));
         }
-        Ok(Self { bank })
+        if let Some(bias) = &bias {
+            bias.validate_geometry()?;
+            let expected = [t.logical_shape[0], t.logical_shape[1]];
+            if bias.binding().logical_shape != expected {
+                return Err(invalid(format!(
+                    "expert bias {:?} has shape {:?}, expected [experts,output] = {expected:?}",
+                    bias.binding().name,
+                    bias.binding().logical_shape
+                )));
+            }
+        }
+        Ok(Self { bank, bias })
     }
     pub fn experts(&self) -> usize {
         self.bank.binding().logical_shape[0]
@@ -78,11 +131,23 @@ impl Module for ExpertLinear {
         // Declare model arithmetic with the canonical standard operators.
         // The EP optimizer owns packed selected-expert fusion eligibility.
         let bank = read_parameter(op, &self.bank, DataType::Float32)?;
-        op.onnx(
+        let out = op.onnx(
             "GroupedMatMul",
             &[(&input).into(), (&bank).into(), (&ids).into()],
             &[("transB", Attribute::Int(1))],
-        )
+        )?;
+        match &self.bias {
+            None => Ok(out),
+            Some(bias) => {
+                let table = read_parameter(op, bias, DataType::Float32)?;
+                let gathered = op.onnx(
+                    "Gather",
+                    &[(&table).into(), (&ids).into()],
+                    &[("axis", Attribute::Int(0))],
+                )?;
+                op.add(&out, &gathered)
+            }
+        }
     }
 }
 
@@ -101,6 +166,9 @@ enum GateUpKind {
     Concatenated {
         bank: ExpertLinear,
         intermediate: usize,
+    },
+    Plain {
+        up: ExpertLinear,
     },
 }
 pub struct GateUpValues {
@@ -130,10 +198,19 @@ impl ExpertGateUp {
             projections: GateUpKind::Concatenated { bank, intermediate },
         })
     }
+    pub fn plain(up: ExpertLinear) -> Self {
+        Self {
+            projections: GateUpKind::Plain { up },
+        }
+    }
+    fn is_plain(&self) -> bool {
+        matches!(self.projections, GateUpKind::Plain { .. })
+    }
     fn bank(&self) -> &ExpertLinear {
         match &self.projections {
             GateUpKind::Separate { gate, .. } => gate,
             GateUpKind::Concatenated { bank, .. } => bank,
+            GateUpKind::Plain { up } => up,
         }
     }
     pub fn experts(&self) -> usize {
@@ -146,6 +223,7 @@ impl ExpertGateUp {
         match &self.projections {
             GateUpKind::Separate { gate, .. } => gate.output_width(),
             GateUpKind::Concatenated { intermediate, .. } => *intermediate,
+            GateUpKind::Plain { up } => up.output_width(),
         }
     }
 }
@@ -173,6 +251,13 @@ impl Module for ExpertGateUp {
                         .ok_or_else(|| invalid("missing expert up activation slice"))?,
                 })
             }
+            GateUpKind::Plain { up } => {
+                let val = up.forward(op, (input, ids))?;
+                Ok(GateUpValues {
+                    gate: val.clone(),
+                    up: val,
+                })
+            }
         }
     }
 }
@@ -185,10 +270,14 @@ pub struct RoutedMlp {
     router: Linear,
     gate_up: ExpertGateUp,
     down: ExpertLinear,
-    activation: Activation,
+    activation: ExpertActivation,
     routing: Routing,
     score: RouterScore,
     selection_bias: Option<Parameter>,
+    group_routing: Option<ExpertGroupRouting>,
+    weight_placement: ExpertWeightPlacement,
+    latent_down: Option<Linear>,
+    latent_up: Option<Linear>,
 }
 impl RoutedMlp {
     /// Actual hidden width shared by router input and routed output.
@@ -222,18 +311,88 @@ impl RoutedMlp {
         score: RouterScore,
         selection_bias: Option<Parameter>,
     ) -> Result<Self> {
+        let expert_act = if gate_up.is_plain() {
+            ExpertActivation::Plain(activation)
+        } else {
+            ExpertActivation::Gated(activation)
+        };
+        Self::with_options(
+            router,
+            gate_up,
+            down,
+            expert_act,
+            routing,
+            score,
+            selection_bias,
+        )
+    }
+
+    pub(crate) fn with_options(
+        router: Linear,
+        gate_up: ExpertGateUp,
+        down: ExpertLinear,
+        activation: ExpertActivation,
+        routing: Routing,
+        score: RouterScore,
+        selection_bias: Option<Parameter>,
+    ) -> Result<Self> {
+        Self::with_full_options(
+            router,
+            gate_up,
+            down,
+            activation,
+            routing,
+            score,
+            selection_bias,
+            None,
+            ExpertWeightPlacement::Output,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_full_options(
+        router: Linear,
+        gate_up: ExpertGateUp,
+        down: ExpertLinear,
+        activation: ExpertActivation,
+        routing: Routing,
+        score: RouterScore,
+        selection_bias: Option<Parameter>,
+        group_routing: Option<ExpertGroupRouting>,
+        weight_placement: ExpertWeightPlacement,
+        latent_down: Option<Linear>,
+        latent_up: Option<Linear>,
+    ) -> Result<Self> {
         let experts = gate_up.experts();
+        let latent_in_ok = match &latent_down {
+            Some(ld) => {
+                ld.dtype == DataType::Float32
+                    && ld.input_width() == router.input_width()
+                    && ld.output_width() == gate_up.input_width()
+            }
+            None => router.input_width() == gate_up.input_width(),
+        };
+        let latent_out_ok = match &latent_up {
+            Some(lu) => {
+                lu.dtype == DataType::Float32
+                    && lu.input_width() == down.output_width()
+                    && lu.output_width() == router.input_width()
+            }
+            None => down.output_width() == router.input_width(),
+        };
+        let latent_ok = latent_in_ok && latent_out_ok;
         if router.dtype != DataType::Float32
             || routing.selected == 0
             || routing.selected > experts
             || router.output_width() != experts
             || down.experts() != experts
-            || router.input_width() != gate_up.input_width()
             || down.input_width() != gate_up.intermediate_width()
-            || down.output_width() != gate_up.input_width()
+            || !latent_ok
         {
             return Err(invalid(
-                "routed MLP requires F32 router [experts,hidden], matching gate/up [experts,intermediate,hidden], down [experts,hidden,intermediate], and selected count in 1..=experts",
+                "routed MLP requires F32 router [experts,hidden], matching gate/up [experts,intermediate,expert_in], down [experts,expert_out,intermediate], matching optional latent down/up projections, and selected count in 1..=experts",
             ));
         }
         if !routing.output_scale.is_finite()
@@ -254,6 +413,26 @@ impl RoutedMlp {
                 )));
             }
         }
+        if let Some(gr) = group_routing {
+            if gr.groups == 0
+                || gr.selected_groups == 0
+                || gr.selected_groups > gr.groups
+                || !experts.is_multiple_of(gr.groups)
+            {
+                return Err(invalid(format!(
+                    "expert group routing requires groups > 0 dividing expert count {experts} and 1 <= selected_groups <= groups, got {gr:?}"
+                )));
+            }
+            let max_selectable = gr.selected_groups * (experts / gr.groups);
+            if routing.selected > max_selectable {
+                return Err(invalid(format!(
+                    "selected expert count {} exceeds group-limited capacity {max_selectable} ({} groups * {} experts/group)",
+                    routing.selected,
+                    gr.selected_groups,
+                    experts / gr.groups,
+                )));
+            }
+        }
         Ok(Self {
             router,
             gate_up,
@@ -262,7 +441,98 @@ impl RoutedMlp {
             routing,
             score,
             selection_bias,
+            group_routing,
+            weight_placement,
+            latent_down,
+            latent_up,
         })
+    }
+
+    fn apply_group_mask(&self, op: &mut OpBuilder<'_>, scores: Value) -> Result<Value> {
+        let Some(gr) = self.group_routing else {
+            return Ok(scores);
+        };
+        if gr.groups <= 1 || gr.selected_groups >= gr.groups {
+            return Ok(scores);
+        }
+        let experts = self.gate_up.experts();
+        let group_size = experts / gr.groups;
+        let grouped = op.reshape_to(&scores, &[-1, gr.groups as i64, group_size as i64])?;
+        let group_scores = match gr.scoring {
+            ExpertGroupScoring::TopK2Sum if group_size >= 2 => {
+                // DeepSeek-V3/R1 noaux_tc: sum top-2 scores per group.
+                let top2 = op.onnx_multi(
+                    "TopK",
+                    2,
+                    &[Input::Value(&grouped), Input::Ints(&[2])],
+                    &[
+                        ("axis", Attribute::Int(-1)),
+                        ("largest", Attribute::Int(1)),
+                        ("sorted", Attribute::Int(1)),
+                    ],
+                )?;
+                let [top2_vals, _]: [Value; 2] = top2
+                    .try_into()
+                    .map_err(|_| invalid("canonical TopK must return values and IDs"))?;
+                op.onnx(
+                    "ReduceSum",
+                    &[Input::Value(&top2_vals), Input::Ints(&[-1])],
+                    &[("keepdims", Attribute::Int(0))],
+                )?
+            }
+            ExpertGroupScoring::Max | ExpertGroupScoring::TopK2Sum => {
+                // DeepSeek-V2 group-limited routing: max score per group.
+                op.onnx(
+                    "ReduceMax",
+                    &[Input::Value(&grouped), Input::Ints(&[-1])],
+                    &[("keepdims", Attribute::Int(0))],
+                )?
+            }
+        };
+        let top_groups = op.onnx_multi(
+            "TopK",
+            2,
+            &[
+                Input::Value(&group_scores),
+                Input::Ints(&[gr.selected_groups as i64]),
+            ],
+            &[
+                ("axis", Attribute::Int(-1)),
+                ("largest", Attribute::Int(1)),
+                ("sorted", Attribute::Int(1)),
+            ],
+        )?;
+        let [top_group_vals, top_group_idx]: [Value; 2] = top_groups
+            .try_into()
+            .map_err(|_| invalid("canonical TopK must return values and IDs"))?;
+        let zeros = op.onnx("Mul", &[Input::Value(&group_scores), Input::F32(0.0)], &[])?;
+        let zero_updates = op.onnx(
+            "Mul",
+            &[Input::Value(&top_group_vals), Input::F32(0.0)],
+            &[],
+        )?;
+        let ones = op.onnx("Add", &[Input::Value(&zero_updates), Input::F32(1.0)], &[])?;
+        let mask = op.onnx(
+            "ScatterElements",
+            &[
+                Input::Value(&zeros),
+                Input::Value(&top_group_idx),
+                Input::Value(&ones),
+            ],
+            &[("axis", Attribute::Int(1))],
+        )?;
+        let mask_3d = op.onnx("Unsqueeze", &[Input::Value(&mask), Input::Ints(&[-1])], &[])?;
+        let keep = op.onnx("Greater", &[Input::Value(&mask_3d), Input::F32(0.5)], &[])?;
+        let masked_3d = op.onnx(
+            "Where",
+            &[
+                Input::Value(&keep),
+                Input::Value(&grouped),
+                Input::F32(f32::NEG_INFINITY),
+            ],
+            &[],
+        )?;
+        op.reshape_to(&masked_3d, &[-1, experts as i64])
     }
 }
 impl Module for RoutedMlp {
@@ -290,44 +560,91 @@ impl Module for RoutedMlp {
             &[(&logits).into()],
             &[("axis", Attribute::Int(-1))],
         )?;
-        let probabilities = match self.score {
-            RouterScore::Softmax => op.onnx(
-                "Softmax",
-                &[(&logits).into()],
-                &[("axis", Attribute::Int(-1))],
-            )?,
-            RouterScore::Sigmoid => op.unary("Sigmoid", &logits)?,
-        };
-        let scores = if let Some(bias) = &self.selection_bias {
-            let bias = read_parameter(op, bias, DataType::Float32)?;
-            op.add(&probabilities, &bias)?
-        } else {
-            probabilities.clone()
-        };
         let selected = i64::try_from(self.routing.selected)
             .map_err(|_| invalid("selected expert count exceeds INT64"))?;
-        let top = op.onnx_multi(
-            "TopK",
-            2,
-            &[(&scores).into(), Input::Ints(&[selected])],
-            &[
-                ("axis", Attribute::Int(-1)),
-                ("largest", Attribute::Int(1)),
-                ("sorted", Attribute::Int(1)),
-            ],
-        )?;
-        let [weights, ids]: [Value; 2] = top.try_into().map_err(|_| {
-            invalid("canonical TopK must return values and IDs; correct its output-arity contract")
-        })?;
-        // Correction bias selects IDs but must not change the mixture weights.
-        let weights = if self.selection_bias.is_some() {
-            op.onnx(
-                "GatherElements",
-                &[(&probabilities).into(), (&ids).into()],
-                &[("axis", Attribute::Int(1))],
-            )?
-        } else {
-            weights
+        let has_group_mask = self
+            .group_routing
+            .is_some_and(|gr| gr.groups > 1 && gr.selected_groups < gr.groups);
+        let (weights, ids) = match self.score {
+            RouterScore::Softmax | RouterScore::Sigmoid => {
+                let probabilities = match self.score {
+                    RouterScore::Softmax => op.onnx(
+                        "Softmax",
+                        &[(&logits).into()],
+                        &[("axis", Attribute::Int(-1))],
+                    )?,
+                    RouterScore::Sigmoid => op.unary("Sigmoid", &logits)?,
+                    RouterScore::TopKSoftmax => unreachable!(),
+                };
+                let scores = if let Some(bias) = &self.selection_bias {
+                    let bias = read_parameter(op, bias, DataType::Float32)?;
+                    op.add(&probabilities, &bias)?
+                } else {
+                    probabilities.clone()
+                };
+                let scores = self.apply_group_mask(op, scores)?;
+                let top = op.onnx_multi(
+                    "TopK",
+                    2,
+                    &[(&scores).into(), Input::Ints(&[selected])],
+                    &[
+                        ("axis", Attribute::Int(-1)),
+                        ("largest", Attribute::Int(1)),
+                        ("sorted", Attribute::Int(1)),
+                    ],
+                )?;
+                let [weights, ids]: [Value; 2] = top.try_into().map_err(|_| {
+                    invalid("canonical TopK must return values and IDs; correct its output-arity contract")
+                })?;
+                // Correction bias and group masks select IDs but must not alter mixture weights.
+                let weights = if self.selection_bias.is_some() || has_group_mask {
+                    op.onnx(
+                        "GatherElements",
+                        &[(&probabilities).into(), (&ids).into()],
+                        &[("axis", Attribute::Int(1))],
+                    )?
+                } else {
+                    weights
+                };
+                (weights, ids)
+            }
+            RouterScore::TopKSoftmax => {
+                let scores = if let Some(bias) = &self.selection_bias {
+                    let bias = read_parameter(op, bias, DataType::Float32)?;
+                    op.add(&logits, &bias)?
+                } else {
+                    logits.clone()
+                };
+                let scores = self.apply_group_mask(op, scores)?;
+                let top = op.onnx_multi(
+                    "TopK",
+                    2,
+                    &[(&scores).into(), Input::Ints(&[selected])],
+                    &[
+                        ("axis", Attribute::Int(-1)),
+                        ("largest", Attribute::Int(1)),
+                        ("sorted", Attribute::Int(1)),
+                    ],
+                )?;
+                let [top_logits, ids]: [Value; 2] = top.try_into().map_err(|_| {
+                    invalid("canonical TopK must return values and IDs; correct its output-arity contract")
+                })?;
+                let top_logits = if self.selection_bias.is_some() || has_group_mask {
+                    op.onnx(
+                        "GatherElements",
+                        &[(&logits).into(), (&ids).into()],
+                        &[("axis", Attribute::Int(1))],
+                    )?
+                } else {
+                    top_logits
+                };
+                let weights = op.onnx(
+                    "Softmax",
+                    &[(&top_logits).into()],
+                    &[("axis", Attribute::Int(-1))],
+                )?;
+                (weights, ids)
+            }
         };
         let weights = match self.routing.normalization {
             SelectedNormalization::None => weights,
@@ -350,25 +667,90 @@ impl Module for RoutedMlp {
         } else {
             weights
         };
-        let pair = self.gate_up.forward(op, (flat, ids.clone()))?;
-        let gate = self.activation.forward(op, pair.gate)?;
-        let up = pair.up;
-        let product = op.mul(&gate, &up)?;
         let intermediate = i64::try_from(self.gate_up.intermediate_width())
             .map_err(|_| invalid("expert intermediate width exceeds INT64"))?;
-        let hidden = i64::try_from(self.down.output_width())
+        let expert_in = i64::try_from(self.gate_up.input_width())
+            .map_err(|_| invalid("expert input width exceeds INT64"))?;
+        let expert_out = i64::try_from(self.down.output_width())
             .map_err(|_| invalid("expert output width exceeds INT64"))?;
-        let product = op.reshape_to(&product, &[-1, intermediate])?;
+        let expert_flat = if let Some(latent_down) = &self.latent_down {
+            latent_down.forward(op, flat)?
+        } else {
+            flat
+        };
         let flat_ids = op.reshape_to(&ids, &[-1, 1])?;
+        let pair = match self.weight_placement {
+            ExpertWeightPlacement::Output => {
+                self.gate_up.forward(op, (expert_flat, ids.clone()))?
+            }
+            ExpertWeightPlacement::Input => {
+                // Llama 4 MoE multiplies each selected expert's input activation by its
+                // routing weight before the nonlinear gate/up projection.
+                let flat_3d = op.onnx(
+                    "Unsqueeze",
+                    &[Input::Value(&expert_flat), Input::Ints(&[1])],
+                    &[],
+                )?;
+                let weights_3d = op.reshape_to(&weights, &[-1, selected, 1])?;
+                let scaled_in = op.mul(&flat_3d, &weights_3d)?;
+                let scaled_2d = op.reshape_to(&scaled_in, &[-1, expert_in])?;
+                self.gate_up.forward(op, (scaled_2d, flat_ids.clone()))?
+            }
+        };
+        let product = match self.activation {
+            ExpertActivation::Gated(act) => {
+                let gate = act.forward(op, pair.gate)?;
+                op.mul(&gate, &pair.up)?
+            }
+            ExpertActivation::Plain(act) => act.forward(op, pair.up)?,
+            ExpertActivation::ClampedSwiglu {
+                alpha,
+                limit,
+                up_offset,
+            } => {
+                let gate = op.onnx(
+                    "Clip",
+                    &[Input::Value(&pair.gate), Input::Missing, Input::F32(limit)],
+                    &[],
+                )?;
+                let gate_act = op.onnx(
+                    "Swish",
+                    &[Input::Value(&gate)],
+                    &[("alpha", Attribute::Float(alpha))],
+                )?;
+                let up = op.onnx(
+                    "Clip",
+                    &[
+                        Input::Value(&pair.up),
+                        Input::F32(-limit),
+                        Input::F32(limit),
+                    ],
+                    &[],
+                )?;
+                let up = op.onnx("Add", &[Input::Value(&up), Input::F32(up_offset)], &[])?;
+                op.mul(&gate_act, &up)?
+            }
+        };
+        let product = op.reshape_to(&product, &[-1, intermediate])?;
         let down = self.down.forward(op, (product, flat_ids))?;
-        let down = op.reshape_to(&down, &[-1, selected, hidden])?;
-        let weights = op.reshape_to(&weights, &[-1, selected, 1])?;
-        let weighted = op.mul(&down, &weights)?;
+        let down = op.reshape_to(&down, &[-1, selected, expert_out])?;
+        let combined = match self.weight_placement {
+            ExpertWeightPlacement::Output => {
+                let weights = op.reshape_to(&weights, &[-1, selected, 1])?;
+                op.mul(&down, &weights)?
+            }
+            ExpertWeightPlacement::Input => down,
+        };
         let output = op.onnx(
             "ReduceSum",
-            &[(&weighted).into(), Input::Ints(&[1])],
+            &[(&combined).into(), Input::Ints(&[1])],
             &[("keepdims", Attribute::Int(0))],
         )?;
+        let output = if let Some(latent_up) = &self.latent_up {
+            latent_up.forward(op, output)?
+        } else {
+            output
+        };
         op.reshape(&output, &original_shape)
     }
 }

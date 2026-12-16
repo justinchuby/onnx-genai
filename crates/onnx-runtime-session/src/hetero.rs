@@ -1009,6 +1009,41 @@ pub(crate) fn contains_model_function_calls(graph: &Graph) -> bool {
     contains(graph, graph)
 }
 
+/// Expand specific top-level model-local function calls that an exclusive
+/// plugin declined at call-site (for example, a `pkg.gguf` op whose activation
+/// dtype is unsupported by the plugin's fused kernel) so a subsequent plugin
+/// compilation pass can claim the portable standard ONNX lowering on-device.
+pub(crate) fn expand_model_function_nodes(
+    graph: &mut Graph,
+    nodes: &[NodeId],
+    limits: &OnnxLoadLimits,
+) -> Result<bool> {
+    if nodes.is_empty() || graph.model_functions.is_empty() {
+        return Ok(false);
+    }
+    let mut budget = IrFunctionExpansionBudget::new(limits);
+    budget.graph(graph, 0)?;
+    let mut expansion_depths = HashMap::new();
+    let mut changed = false;
+    for &node_id in nodes {
+        let Some(node) = graph.nodes().get(node_id) else {
+            continue;
+        };
+        if !graph
+            .model_functions
+            .contains_key(&model_function_key(node))
+        {
+            continue;
+        }
+        inline_model_function_node(graph, node_id, &mut budget, 0, &mut expansion_depths)?;
+        changed = true;
+    }
+    if changed {
+        refresh_shapes(graph)?;
+    }
+    Ok(changed)
+}
+
 /// Expand model-local calls that did not acquire a kernel in the primary
 /// provider's graph pass. The single-provider path shares the same bounded ONNX
 /// IR legalization used by heterogeneous placement.

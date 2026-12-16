@@ -78,6 +78,7 @@ impl Attention {
                 cache_dtype: self.cache_dtype,
                 scale: None,
                 softcap: None,
+                sinks: None,
                 mask: CausalAttentionMask::AppendOrder {
                     window: self.window.as_ref(),
                 },
@@ -275,47 +276,64 @@ impl Lfm3 {
         }
         let mut op = graph.ops();
         let mut hidden = match task.sequence_source {
-            SequenceInputKind::TokenIds => {
-                TokenEmbedding::new(self.embedding.clone())?.forward(&mut op, input)?
-            }
+            SequenceInputKind::TokenIds => op.with_scope("model/embed_tokens", |op| {
+                TokenEmbedding::new(self.embedding.clone())?.forward(op, input)
+            })?,
             SequenceInputKind::InputsEmbeds => input,
         };
         let mut presents = Vec::new();
-        for ((layer, mixer), state_group) in self.layers.iter().zip(mixers).zip(&groups) {
-            let x = layer.pre_mixer.forward(&mut op, hidden.clone())?;
-            let (mut y, states) = match mixer {
-                BoundMixer::Attention(m, past) => {
-                    let (y, cache) = m.forward(&mut op, x, &positions, past)?;
-                    (y, vec![cache.key, cache.value])
-                }
-                BoundMixer::ShortConv(m, past) => {
-                    let (y, history) = m.forward(&mut op, x, past, self.hidden)?;
-                    (y, vec![history])
-                }
+        let hidden = op.with_scope("model", |op| {
+            for (layer_idx, ((layer, mixer), state_group)) in
+                self.layers.iter().zip(mixers).zip(&groups).enumerate()
+            {
+                let (next_hidden, states) = op.with_scope(format!("layers.{layer_idx}"), |op| {
+                    let x = op.with_scope("input_layernorm", |op| {
+                        layer.pre_mixer.forward(op, hidden.clone())
+                    })?;
+                    let (mut y, states) = match mixer {
+                        BoundMixer::Attention(m, past) => {
+                            let (y, cache) = op
+                                .with_scope("self_attn", |op| m.forward(op, x, &positions, past))?;
+                            (y, vec![cache.key, cache.value])
+                        }
+                        BoundMixer::ShortConv(m, past) => {
+                            let (y, history) = op.with_scope("short_conv", |op| {
+                                m.forward(op, x, past, self.hidden)
+                            })?;
+                            (y, vec![history])
+                        }
+                    };
+                    if let Some((post, _)) = &layer.sandwich {
+                        y = op.with_scope("post_mixer_layernorm", |op| post.forward(op, y))?;
+                    }
+                    let mid = op.add(&hidden, &y)?;
+                    let x = op.with_scope("post_attention_layernorm", |op| {
+                        layer.pre_ffn.forward(op, mid.clone())
+                    })?;
+                    let mut y = op.with_scope("mlp", |op| layer.ffn.forward(op, x))?;
+                    if let Some((_, post)) = &layer.sandwich {
+                        y =
+                            op.with_scope("post_feedforward_layernorm", |op| post.forward(op, y))?;
+                    }
+                    Ok((op.add(&mid, &y)?, states))
+                })?;
+                presents.extend(state_group.ports.iter().zip(states));
+                hidden = next_hidden;
+            }
+            op.with_scope("norm", |op| self.final_norm.forward(op, hidden))
+        })?;
+        let logits = op.with_scope("lm_head", |op| {
+            let logits_hidden = if let Some(indices) = &logits_indices {
+                op.onnx(
+                    "Gather",
+                    &[(&hidden).into(), indices.into()],
+                    &[("axis", onnx_runtime_ir::Attribute::Int(1))],
+                )?
+            } else {
+                hidden.clone()
             };
-            presents.extend(state_group.ports.iter().zip(states));
-            if let Some((post, _)) = &layer.sandwich {
-                y = post.forward(&mut op, y)?;
-            }
-            hidden = op.add(&hidden, &y)?;
-            let x = layer.pre_ffn.forward(&mut op, hidden.clone())?;
-            let mut y = layer.ffn.forward(&mut op, x)?;
-            if let Some((_, post)) = &layer.sandwich {
-                y = post.forward(&mut op, y)?;
-            }
-            hidden = op.add(&hidden, &y)?;
-        }
-        let hidden = self.final_norm.forward(&mut op, hidden)?;
-        let logits_hidden = if let Some(indices) = &logits_indices {
-            op.onnx(
-                "Gather",
-                &[(&hidden).into(), indices.into()],
-                &[("axis", onnx_runtime_ir::Attribute::Int(1))],
-            )?
-        } else {
-            hidden.clone()
-        };
-        let logits = self.output.forward(&mut op, logits_hidden)?;
+            self.output.forward(op, logits_hidden)
+        })?;
         graph.output("logits", &logits)?;
         graph.output("last_hidden_state", &hidden)?;
         for (p, present) in presents {

@@ -364,6 +364,13 @@ pub fn input_dtype_constraints_for_op(
         (onnx_runtime_ir::quantized_grouped::PACKED_OP, onnx_runtime_ir::RUNTIME_DOMAIN) => {
             onnx_runtime_ir::quantized_grouped::PACKED_INPUT_DTYPES
         }
+        (onnx_runtime_ir::quantized_grouped::PACKED_SWIGLU_OP, onnx_runtime_ir::RUNTIME_DOMAIN) => {
+            onnx_runtime_ir::quantized_grouped::PACKED_SWIGLU_INPUT_DTYPES
+        }
+        (
+            onnx_runtime_ir::quantized_grouped::PACKED_EXPERT_MLP_OP,
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+        ) => onnx_runtime_ir::quantized_grouped::PACKED_EXPERT_MLP_INPUT_DTYPES,
         ("RegexFullMatch", "") | ("StringSplit", "") => TEXT_STRING_INPUT,
         ("StringConcat", "") => STRING_CONCAT_INPUTS,
         _ => &[],
@@ -395,7 +402,10 @@ pub fn output_dtype_constraints_for_op(
             onnx_runtime_ir::RUNTIME_DOMAIN,
         ) => onnx_runtime_ir::routed_moe::OUTPUT_DTYPES,
         (
-            onnx_runtime_ir::quantized_grouped::OP | onnx_runtime_ir::quantized_grouped::PACKED_OP,
+            onnx_runtime_ir::quantized_grouped::OP
+            | onnx_runtime_ir::quantized_grouped::PACKED_OP
+            | onnx_runtime_ir::quantized_grouped::PACKED_SWIGLU_OP
+            | onnx_runtime_ir::quantized_grouped::PACKED_EXPERT_MLP_OP,
             onnx_runtime_ir::RUNTIME_DOMAIN,
         ) => onnx_runtime_ir::quantized_grouped::OUTPUT_DTYPES,
         ("RegexFullMatch", "") => REGEX_OUTPUTS,
@@ -587,12 +597,28 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
 
         // Quantization: specific types but advertise broad.
         ("DequantizePacked", "") => onnx_runtime_ir::dequantize_packed::DTYPES,
-        (onnx_runtime_ir::packed_matmul::OP, onnx_runtime_ir::RUNTIME_DOMAIN) => {
-            &[DataType::Float32, DataType::Uint8]
-        }
+        (onnx_runtime_ir::packed_matmul::OP, onnx_runtime_ir::RUNTIME_DOMAIN) => &[
+            DataType::Float32,
+            DataType::Float16,
+            DataType::BFloat16,
+            DataType::Uint8,
+        ],
         (onnx_runtime_ir::packed_matmul::HALF_OP, onnx_runtime_ir::RUNTIME_DOMAIN) => {
             &[DataType::Float32, DataType::Float16, DataType::BFloat16]
         }
+        (
+            onnx_runtime_ir::quantized_grouped::PACKED_OP
+            | onnx_runtime_ir::quantized_grouped::PACKED_SWIGLU_OP
+            | onnx_runtime_ir::quantized_grouped::PACKED_EXPERT_MLP_OP,
+            onnx_runtime_ir::RUNTIME_DOMAIN,
+        ) => &[
+            DataType::Float32,
+            DataType::Float16,
+            DataType::BFloat16,
+            DataType::Uint8,
+            DataType::Int32,
+            DataType::Int64,
+        ],
         ("DequantizeLinear", "") => &[
             DataType::Float32,
             DataType::Float16,
@@ -1309,32 +1335,35 @@ pub(crate) fn build_cpu_registry_with_resources(
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
         Box::new(grouped_matmul::AffineFactory),
     );
-    rec.register(
-        OpKey::new(
-            onnx_runtime_ir::packed_matmul::OP,
-            onnx_runtime_ir::RUNTIME_DOMAIN,
-            1,
-        ),
+    onnx_runtime_ep_nxrt_ops::ops::register_private_op(
+        &mut rec,
+        onnx_runtime_ep_nxrt_ops::ops::PrivateOp::PackedMatMul,
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
         Box::new(packed_matmul::Factory),
     );
-    rec.register(
-        OpKey::new(
-            onnx_runtime_ir::packed_matmul::HALF_OP,
-            onnx_runtime_ir::RUNTIME_DOMAIN,
-            1,
-        ),
+    onnx_runtime_ep_nxrt_ops::ops::register_private_op(
+        &mut rec,
+        onnx_runtime_ep_nxrt_ops::ops::PrivateOp::HalfWeightMatMul,
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
         Box::new(packed_matmul::HalfFactory),
     );
-    rec.register(
-        OpKey::new(
-            onnx_runtime_ir::quantized_grouped::PACKED_OP,
-            onnx_runtime_ir::RUNTIME_DOMAIN,
-            1,
-        ),
+    onnx_runtime_ep_nxrt_ops::ops::register_private_op(
+        &mut rec,
+        onnx_runtime_ep_nxrt_ops::ops::PrivateOp::PackedGroupedMatMul,
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
         Box::new(grouped_matmul::PackedFactory),
+    );
+    onnx_runtime_ep_nxrt_ops::ops::register_private_op(
+        &mut rec,
+        onnx_runtime_ep_nxrt_ops::ops::PrivateOp::PackedGroupedSwiGLU,
+        onnx_runtime_ep_api::WorkspacePlanning::None,
+        Box::new(grouped_matmul::PackedSwiGLUFactory),
+    );
+    onnx_runtime_ep_nxrt_ops::ops::register_private_op(
+        &mut rec,
+        onnx_runtime_ep_nxrt_ops::ops::PrivateOp::PackedExpertMlp,
+        onnx_runtime_ep_api::WorkspacePlanning::None,
+        Box::new(grouped_matmul::PackedExpertMlpFactory),
     );
     rec.register(
         OpKey::new(
@@ -4437,7 +4466,7 @@ mod tests {
         assert_eq!(
             reg.len(),
             PHASE1_OPS.len()
-                + 160
+                + 162
                 + 9 // Fixed pkg.gguf movement, selection, geometry and backward ops.
                 + onnx_runtime_ir::ai_ggml::reduction::Reduction::ALL.len()
                 + onnx_runtime_ir::ai_ggml::normalization::Kind::ALL.len()

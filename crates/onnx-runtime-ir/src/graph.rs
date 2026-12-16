@@ -20,6 +20,8 @@ use crate::value::{Value, ValueId, ValueMut};
 /// passes can rewrite the graph and then [`Graph::validate`] it.
 #[derive(Clone, Debug, Default)]
 pub struct Graph {
+    /// Logical graph identifier (`GraphProto.name`).
+    pub name: String,
     /// Model IR version, inherited by nested bodies; `None` for graphs built
     /// without a ModelProto. IR versions before 4 forbid initializer overrides.
     pub ir_version: Option<i64>,

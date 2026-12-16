@@ -1,5 +1,45 @@
 use super::*;
 
+fn specialized_opset(node: &Node) -> u64 {
+    if node.domain().is_empty() { 29 } else { 1 }
+}
+
+fn specialize_cuda_gguf_op(
+    op: &Node,
+    spec: onnx_runtime_ir::gguf_functions::VerifiedGgufOp,
+) -> Node {
+    if let onnx_runtime_ir::gguf_functions::VerifiedGgufOp::PackedMulMat(cfg) = spec
+        && cfg.activation_dtype == DataType::Float32
+        && cfg.output_dtype == DataType::Float32
+        && crate::kernels::block_quantized_matmul::packed_matmul_layout(cfg.format.name()).is_some()
+    {
+        let mut lowered = op.clone();
+        lowered.overload.clear();
+        lowered.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
+        lowered.op_type = "BlockQuantizedMatMul".into();
+        lowered.version = Some(1);
+        lowered.attributes.insert(
+            "format".into(),
+            onnx_runtime_ir::Attribute::String(cfg.format.name().into()),
+        );
+        lowered
+            .attributes
+            .insert("N".into(), onnx_runtime_ir::Attribute::Int(cfg.width));
+        lowered
+            .attributes
+            .insert("K".into(), onnx_runtime_ir::Attribute::Int(cfg.depth));
+        return lowered;
+    }
+    onnx_runtime_ep_nxrt_ops::gguf::specialize_op(op, spec)
+}
+
+fn specialized_gguf_node(op: &Node) -> Option<(Node, u64)> {
+    let spec = onnx_runtime_ir::gguf_functions::parse_verified(op)?;
+    let specialized = specialize_cuda_gguf_op(op, spec);
+    let opset = specialized_opset(&specialized);
+    Some((specialized, opset))
+}
+
 impl ExecutionProvider for CudaExecutionProvider {
     fn validate_external_device_range(
         &self,
@@ -307,6 +347,25 @@ impl ExecutionProvider for CudaExecutionProvider {
         Ok(())
     }
 
+    fn retains_model_function(
+        &self,
+        node: &Node,
+        opset: u64,
+        dtypes: &[DataType],
+        function: &onnx_runtime_ir::onnx::FunctionProto,
+        _has_local_calls: bool,
+    ) -> bool {
+        if let Some(spec) = onnx_runtime_ir::gguf_functions::parse_for_function(node, function) {
+            let specialized = specialize_cuda_gguf_op(node, spec);
+            let spec_opset = specialized_opset(&specialized);
+            return self
+                .supports_op(&specialized, spec_opset, &[], dtypes, &[])
+                .is_supported();
+        }
+        self.supports_op(node, opset, &[], dtypes, &[])
+            .is_supported()
+    }
+
     fn supports_op(
         &self,
         op: &Node,
@@ -315,6 +374,9 @@ impl ExecutionProvider for CudaExecutionProvider {
         input_dtypes: &[DataType],
         layouts: &[TensorLayout],
     ) -> KernelMatch {
+        if let Some((specialized, spec_opset)) = specialized_gguf_node(op) {
+            return self.supports_op(&specialized, spec_opset, shapes, input_dtypes, layouts);
+        }
         // Keyed on (op_type, domain, opset) via the registry, the same single
         // source of truth the CPU EP uses.
         let Some(factory) = self.registry.lookup(&op.op_type, op.domain(), opset) else {
@@ -545,6 +607,31 @@ impl ExecutionProvider for CudaExecutionProvider {
         {
             return KernelMatch::unsupported(reason);
         }
+        if op.op_type == onnx_runtime_ir::quantized_grouped::PACKED_OP
+            && op.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
+        {
+            if onnx_runtime_ir::quantized_grouped::skips_negative_one(op) {
+                return KernelMatch::unsupported(
+                    "CUDA PackedGroupedMatMul does not implement negative-one skipped routes; use the opset-29 model-local lowering",
+                );
+            }
+            if let Ok(meta) = onnx_runtime_ir::dequantize_packed::Metadata::from_node(op)
+                && meta.dtype() != DataType::Float32
+            {
+                return KernelMatch::unsupported(format!(
+                    "CUDA PackedGroupedMatMul requires FLOAT output_dtype, got {:?}; use the opset-29 model-local lowering",
+                    meta.dtype()
+                ));
+            }
+            if input_dtypes
+                .first()
+                .is_some_and(|&dt| dt != DataType::Undefined && dt != DataType::Float32)
+            {
+                return KernelMatch::unsupported(
+                    "CUDA PackedGroupedMatMul requires FLOAT activation; use the opset-29 model-local lowering",
+                );
+            }
+        }
         if op.op_type == "GroupQueryAttention"
             && op.domain() == "com.microsoft"
             && let Some(reason) = crate::kernels::group_query_attention::unsupported_reason(op)
@@ -704,6 +791,9 @@ impl ExecutionProvider for CudaExecutionProvider {
     }
 
     fn weight_delivery(&self, node: &Node, opset: u64) -> onnx_runtime_ep_api::NodeWeightDelivery {
+        if let Some((specialized, spec_opset)) = specialized_gguf_node(node) {
+            return self.weight_delivery(&specialized, spec_opset);
+        }
         self.registry
             .lookup(&node.op_type, node.domain(), opset)
             .map_or(
@@ -717,6 +807,15 @@ impl ExecutionProvider for CudaExecutionProvider {
         graph: &onnx_runtime_ir::Graph,
         node: &Node,
     ) -> Result<Vec<onnx_runtime_ep_api::ExpertBankMetadata>> {
+        if let Some((specialized, spec_opset)) = specialized_gguf_node(node) {
+            let Some(factory) =
+                self.registry
+                    .lookup(&specialized.op_type, specialized.domain(), spec_opset)
+            else {
+                return Ok(Vec::new());
+            };
+            return factory.expert_bank_metadata(graph, &specialized);
+        }
         let Some(opset) = graph.effective_opset(node) else {
             return Ok(Vec::new());
         };
@@ -727,6 +826,9 @@ impl ExecutionProvider for CudaExecutionProvider {
     }
 
     fn get_kernel(&self, op: &Node, shapes: &[Vec<usize>], opset: u64) -> Result<Box<dyn Kernel>> {
+        if let Some((specialized, spec_opset)) = specialized_gguf_node(op) {
+            return self.get_kernel(&specialized, shapes, spec_opset);
+        }
         if self.executor_kernel_scope(op) == ExecutorKernelScope::Required {
             return Err(EpError::KernelFailed(format!(
                 "cuda_ep: {}::{} requires a session-owned executor lifecycle because route \
@@ -752,6 +854,16 @@ impl ExecutionProvider for CudaExecutionProvider {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
+        if let Some((specialized, spec_opset)) = specialized_gguf_node(op) {
+            return self.get_kernel_for_executor(
+                provider,
+                executor,
+                generation,
+                &specialized,
+                shapes,
+                spec_opset,
+            );
+        }
         self.validate_artifact_provider(provider, executor)?;
         self.route_telemetry_registry
             .with_executor_scope(executor, generation, || {

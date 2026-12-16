@@ -8,8 +8,10 @@ use crate::{
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
     component::{LinearWeights, TensorBinding},
     nn::{
-        self, Activation, ExpertGateUp, ExpertLinear, GatedMlp, LayerNorm, Linear, Mlp,
-        Projection3, RmsNorm, RoutedMlp, Routing, SlidingWindowMask, Softcap, WindowInputs,
+        self, Activation, ChunkedAttentionMask, ExpertActivation, ExpertGateUp, ExpertGroupRouting,
+        ExpertLinear, ExpertWeightPlacement, GatedMlp, LayerNorm, Linear, Mlp, Projection3,
+        RmsNorm, RoutedMlp, RoutedWithShared, RouterScore, Routing, SlidingWindowMask, Softcap,
+        WindowInputs, XIeluAlpha, XIeluMlp,
     },
 };
 use onnx_runtime_ir::{Attribute, DataType, TensorData};
@@ -134,6 +136,69 @@ pub struct RoutedWeights {
     pub experts: usize,
     pub routing: Routing,
 }
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct DenseSharedWeights {
+    pub gate: Option<LinearWeights>,
+    pub up: LinearWeights,
+    pub down: LinearWeights,
+    pub scalar_gate: Option<String>,
+    pub activation: Activation,
+}
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct RoutedCustomWeights {
+    pub router: LinearWeights,
+    pub gate: Option<String>,
+    pub gate_bias: Option<String>,
+    pub up: String,
+    pub up_bias: Option<String>,
+    pub down: String,
+    pub down_bias: Option<String>,
+    pub experts: usize,
+    pub routing: Routing,
+    pub score: RouterScore,
+    pub selection_bias: Option<String>,
+    pub group_routing: Option<ExpertGroupRouting>,
+    pub weight_placement: ExpertWeightPlacement,
+    pub activation: ExpertActivation,
+    pub shared: Option<DenseSharedWeights>,
+    pub latent_down: Option<LinearWeights>,
+    pub latent_up: Option<LinearWeights>,
+}
+/// Source for xIELU `alpha_p` / `alpha_n`: either an explicit tensor name or a scalar metadata value.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub enum XIeluAlphaSource {
+    Tensor(String),
+    Scalar(f32),
+}
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum LayerRotary {
+    #[default]
+    Default,
+    /// Disable RoPE on this layer (NoPE layers: Cohere2, SmolLM3, Llama4, Exaone4).
+    None,
+    /// Override base frequency and scale on this layer (Gemma3 SWA, OLMo3, Mistral3).
+    Custom {
+        base: f64,
+        scale: f32,
+        use_model_factors: bool,
+    },
+}
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AttentionTempTuning {
+    pub scale: f32,
+    pub floor_scale: f32,
+}
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LayerAttentionExtensions {
+    pub rotary: LayerRotary,
+    pub temp_tuning: Option<AttentionTempTuning>,
+    pub post_rotary_qk_norm_epsilon: Option<f32>,
+    pub sinks: Option<String>,
+    pub attn_gate: Option<LinearWeights>,
+}
 #[derive(Clone, Debug)]
 pub enum GateUpWeights {
     Separate {
@@ -155,12 +220,25 @@ pub enum FeedForwardWeights {
         down: LinearWeights,
     },
     Routed(RoutedWeights),
+    #[doc(hidden)]
+    RoutedCustom(Box<RoutedCustomWeights>),
+    #[doc(hidden)]
+    XIelu {
+        up: LinearWeights,
+        down: LinearWeights,
+        alpha_p: XIeluAlphaSource,
+        alpha_n: XIeluAlphaSource,
+        beta: f32,
+        eps: f32,
+    },
 }
 #[derive(Clone)]
 pub(crate) enum FeedForwardModule {
     Plain(Mlp),
     Gated(GatedMlp),
-    Routed(RoutedMlp),
+    Routed(Box<RoutedMlp>),
+    RoutedShared(Box<RoutedWithShared>),
+    XIelu(XIeluMlp),
 }
 impl std::fmt::Debug for FeedForwardModule {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -168,6 +246,8 @@ impl std::fmt::Debug for FeedForwardModule {
             Self::Plain(_) => "Mlp",
             Self::Gated(_) => "GatedMlp",
             Self::Routed(_) => "RoutedMlp",
+            Self::RoutedShared(_) => "RoutedWithShared",
+            Self::XIelu(_) => "XIeluMlp",
         })
     }
 }
@@ -179,6 +259,8 @@ impl Module for FeedForwardModule {
             Self::Plain(module) => module.forward(op, input),
             Self::Gated(module) => module.forward(op, input),
             Self::Routed(module) => module.forward(op, input),
+            Self::RoutedShared(module) => module.forward(op, input),
+            Self::XIelu(module) => module.forward(op, input),
         }
     }
 }
@@ -216,6 +298,11 @@ pub enum CausalMaskPolicy {
     PrefixWindow {
         prefix: usize,
         window: usize,
+    },
+    /// Chunked causal attention (Llama 4): query `q` attends to key `k` iff
+    /// `k <= q` and `floor(k / chunk_size) == floor(q / chunk_size)`.
+    Chunked {
+        chunk_size: usize,
     },
 }
 #[derive(Clone, Debug)]
@@ -275,11 +362,18 @@ pub enum RotaryFactors {
         long: String,
         original_context: std::num::NonZeroUsize,
     },
+    /// YaRN per-frequency interpolation/extrapolation ramp (`llama.cpp` `ggml_rope_yarn`).
+    #[doc(hidden)]
+    Yarn {
+        orig_ctx: usize,
+        beta_fast: f32,
+        beta_slow: f32,
+    },
 }
 impl RotaryFactors {
     pub fn source_keys(&self) -> Vec<&str> {
         match self {
-            Self::None => vec![],
+            Self::None | Self::Yarn { .. } => vec![],
             Self::Static { source } => vec![source],
             Self::ContextSelected { short, long, .. } => vec![short, long],
         }
@@ -334,6 +428,7 @@ pub struct DenseDefinition {
 struct ResolvedCausalAttention {
     definition: CausalAttentionDefinition,
     single_head_layer_norm: Option<SingleHeadLayerNorm>,
+    extensions: LayerAttentionExtensions,
     projection: Projection3,
     rotary_width: Option<usize>,
     head_width: usize,
@@ -574,7 +669,158 @@ pub(crate) fn feed_forward(
             for name in [&weights.gate, &weights.up, &weights.down] {
                 used.insert(name.clone());
             }
-            Ok((FeedForwardModule::Routed(module), width))
+            Ok((FeedForwardModule::Routed(Box::new(module)), width))
+        }
+        FeedForwardWeights::RoutedCustom(weights) => {
+            let router = source_affine(tensors, &weights.router, used)?;
+            let up_bias = weights
+                .up_bias
+                .as_deref()
+                .map(|n| {
+                    used.insert(n.into());
+                    source_parameter(tensors, n)
+                })
+                .transpose()?;
+            let up = ExpertLinear::with_bias(source_parameter(tensors, &weights.up)?, up_bias)?;
+            used.insert(weights.up.clone());
+            let gate_up = if let Some(gate_name) = &weights.gate {
+                let gate_bias = weights
+                    .gate_bias
+                    .as_deref()
+                    .map(|n| {
+                        used.insert(n.into());
+                        source_parameter(tensors, n)
+                    })
+                    .transpose()?;
+                let gate =
+                    ExpertLinear::with_bias(source_parameter(tensors, gate_name)?, gate_bias)?;
+                used.insert(gate_name.clone());
+                ExpertGateUp::separate(gate, up)?
+            } else {
+                ExpertGateUp::plain(up)
+            };
+            let down_bias = weights
+                .down_bias
+                .as_deref()
+                .map(|n| {
+                    used.insert(n.into());
+                    source_parameter(tensors, n)
+                })
+                .transpose()?;
+            let down =
+                ExpertLinear::with_bias(source_parameter(tensors, &weights.down)?, down_bias)?;
+            used.insert(weights.down.clone());
+            let selection_bias = weights
+                .selection_bias
+                .as_deref()
+                .map(|n| {
+                    used.insert(n.into());
+                    source_parameter(tensors, n)
+                })
+                .transpose()?;
+            require(
+                "expert count",
+                weights.experts == gate_up.experts(),
+                "declared expert count differs from actual original bank geometry",
+            )?;
+            require(
+                "routed residual",
+                router.input_width() == hidden,
+                "router input width must match the actual residual hidden width",
+            )?;
+            let width = gate_up.intermediate_width();
+            let latent_down = weights
+                .latent_down
+                .as_ref()
+                .map(|w| source_affine(tensors, w, used))
+                .transpose()?;
+            let latent_up = weights
+                .latent_up
+                .as_ref()
+                .map(|w| source_affine(tensors, w, used))
+                .transpose()?;
+            let routed = RoutedMlp::with_full_options(
+                router,
+                gate_up,
+                down,
+                weights.activation,
+                weights.routing,
+                weights.score,
+                selection_bias,
+                weights.group_routing,
+                weights.weight_placement,
+                latent_down,
+                latent_up,
+            )?;
+            if let Some(shared) = &weights.shared {
+                let shared_up = source_affine(tensors, &shared.up, used)?;
+                let shared_down = source_affine(tensors, &shared.down, used)?;
+                let module = if let Some(shared_gate) = &shared.gate {
+                    let shared_gate = source_affine(tensors, shared_gate, used)?;
+                    let pair = crate::nn::ProjectionPair::separate(shared_gate, shared_up)?;
+                    let gated = GatedMlp::new(pair, shared_down, shared.activation)?;
+                    if let Some(scalar_gate_name) = &shared.scalar_gate {
+                        let p = source_parameter(tensors, scalar_gate_name)?;
+                        used.insert(scalar_gate_name.clone());
+                        if p.binding().logical_shape == [1, hidden] {
+                            let lin = Linear::new(p, None, DataType::Float32)?;
+                            RoutedWithShared::new(routed, gated, lin, DataType::Float32)?
+                        } else {
+                            RoutedWithShared::from_vector_gate(routed, gated, p, DataType::Float32)?
+                        }
+                    } else {
+                        RoutedWithShared::ungated(routed, gated, DataType::Float32)?
+                    }
+                } else {
+                    let plain = Mlp::new(shared_up, shared_down, shared.activation)?;
+                    RoutedWithShared::ungated_plain(routed, plain, DataType::Float32)?
+                };
+                Ok((FeedForwardModule::RoutedShared(Box::new(module)), width))
+            } else {
+                Ok((FeedForwardModule::Routed(Box::new(routed)), width))
+            }
+        }
+        FeedForwardWeights::XIelu {
+            up,
+            down,
+            alpha_p,
+            alpha_n,
+            beta,
+            eps,
+        } => {
+            let up = source_affine(tensors, up, used)?;
+            let down = source_affine(tensors, down, used)?;
+            require(
+                "xIELU MLP residual",
+                up.input_width() == hidden && down.output_width() == hidden,
+                "xIELU MLP input/output must match the residual hidden width",
+            )?;
+            let resolve_alpha =
+                |src: &XIeluAlphaSource, used: &mut BTreeSet<String>| -> Result<XIeluAlpha> {
+                    match src {
+                        XIeluAlphaSource::Tensor(name) => {
+                            let p = source_parameter(tensors, name)?;
+                            used.insert(name.clone());
+                            Ok(XIeluAlpha::Parameter(p))
+                        }
+                        XIeluAlphaSource::Scalar(v) => Ok(XIeluAlpha::Scalar(*v)),
+                    }
+                };
+            let ap = resolve_alpha(alpha_p, used)?;
+            let an = resolve_alpha(alpha_n, used)?;
+            let width = up.output_width();
+            Ok((
+                FeedForwardModule::XIelu(XIeluMlp::new(
+                    up,
+                    down,
+                    ap,
+                    an,
+                    *beta,
+                    *eps,
+                    DataType::Float32,
+                )?),
+                width,
+            ))
         }
     }
 }
@@ -614,13 +860,34 @@ pub fn resolve(
     max_layers: usize,
     max_tensors: usize,
 ) -> Result<ResolvedDenseModel> {
-    resolve_with_single_head_layer_norms(def, max_layers, max_tensors, BTreeMap::new())
+    resolve_with_extensions(
+        def,
+        max_layers,
+        max_tensors,
+        BTreeMap::new(),
+        BTreeMap::new(),
+    )
 }
 pub(crate) fn resolve_with_single_head_layer_norms(
     def: DenseDefinition,
     max_layers: usize,
     max_tensors: usize,
+    single_head_layer_norms: BTreeMap<usize, SingleHeadLayerNorm>,
+) -> Result<ResolvedDenseModel> {
+    resolve_with_extensions(
+        def,
+        max_layers,
+        max_tensors,
+        single_head_layer_norms,
+        BTreeMap::new(),
+    )
+}
+pub(crate) fn resolve_with_extensions(
+    def: DenseDefinition,
+    max_layers: usize,
+    max_tensors: usize,
     mut single_head_layer_norms: BTreeMap<usize, SingleHeadLayerNorm>,
+    mut attention_extensions: BTreeMap<usize, LayerAttentionExtensions>,
 ) -> Result<ResolvedDenseModel> {
     require(
         "layers",
@@ -923,8 +1190,17 @@ pub(crate) fn resolve_with_single_head_layer_norms(
                         used.insert(role.clone());
                     }
                 }
-                let rotary_width = match &def.position {
-                    PositionEncoding::Rotary { .. } => {
+                let ext = attention_extensions.remove(&ordinal).unwrap_or_default();
+                let rotary_width = match (&def.position, ext.rotary) {
+                    (_, LayerRotary::None) => None,
+                    (PositionEncoding::Rotary { .. }, _) => {
+                        if let LayerRotary::Custom { base, scale, .. } = ext.rotary {
+                            require(
+                                "custom layer rotary",
+                                base.is_finite() && base > 0. && scale.is_finite() && scale > 0.,
+                                "custom per-layer rotary requires finite positive base and scale",
+                            )?;
+                        }
                         let prefix = attention.rotary_width.unwrap_or(width);
                         require(
                             "rotary width",
@@ -933,7 +1209,7 @@ pub(crate) fn resolve_with_single_head_layer_norms(
                         )?;
                         Some(prefix)
                     }
-                    PositionEncoding::None => {
+                    (PositionEncoding::None, _) => {
                         require(
                             "position encoding",
                             attention.rotary_width.is_none(),
@@ -944,7 +1220,7 @@ pub(crate) fn resolve_with_single_head_layer_norms(
                         )?;
                         None
                     }
-                    PositionEncoding::LearnedAbsolute { .. } => {
+                    (PositionEncoding::LearnedAbsolute { .. }, _) => {
                         require(
                             "learned position policy",
                             attention.rotary_width.is_none(),
@@ -953,6 +1229,31 @@ pub(crate) fn resolve_with_single_head_layer_norms(
                         None
                     }
                 };
+                if let Some(sinks) = &ext.sinks {
+                    require(
+                        sinks,
+                        shape(&def.tensors, sinks)? == [qh],
+                        "attention sinks must have one scalar logit per query head",
+                    )?;
+                    used.insert(sinks.clone());
+                }
+                if let Some(gate) = &ext.attn_gate {
+                    let (go, gi) = linear_shape(&def.tensors, gate, &mut used)?;
+                    require(
+                        "attention gate",
+                        gi == def.hidden && go == q,
+                        "attention output gate must project residual hidden width to query width",
+                    )?;
+                }
+                if let Some(tuning) = ext.temp_tuning {
+                    require(
+                        "attention temperature tuning",
+                        tuning.scale.is_finite()
+                            && tuning.floor_scale.is_finite()
+                            && tuning.floor_scale > 0.,
+                        "attention temperature tuning requires finite scale and positive floor_scale",
+                    )?;
+                }
                 require(
                     "declared head width",
                     attention.declared_key_width.is_none_or(|n| n == width)
@@ -1005,6 +1306,10 @@ pub(crate) fn resolve_with_single_head_layer_norms(
                         nn::PrefixWindowMask::new(*prefix, *window)?;
                         (Some(*window), None)
                     }
+                    CausalMaskPolicy::Chunked { chunk_size } => {
+                        ChunkedAttentionMask::new(*chunk_size)?;
+                        (Some(*chunk_size), None)
+                    }
                 };
                 require(
                     "local attention window",
@@ -1034,8 +1339,17 @@ pub(crate) fn resolve_with_single_head_layer_norms(
                         ));
                     }
                 }
-                if let (PositionEncoding::Rotary { factors, .. }, Some(rotary_width)) =
-                    (&def.position, rotary_width)
+                let use_factors = !matches!(
+                    ext.rotary,
+                    LayerRotary::None
+                        | LayerRotary::Custom {
+                            use_model_factors: false,
+                            ..
+                        }
+                );
+                if use_factors
+                    && let (PositionEncoding::Rotary { factors, .. }, Some(rotary_width)) =
+                        (&def.position, rotary_width)
                 {
                     for factor in factors.source_keys() {
                         require(
@@ -1050,6 +1364,7 @@ pub(crate) fn resolve_with_single_head_layer_norms(
                 ResolvedAttention::Causal(Box::new(ResolvedCausalAttention {
                     definition: *attention,
                     single_head_layer_norm,
+                    extensions: ext,
                     projection,
                     rotary_width,
                     head_width: width,
@@ -1116,6 +1431,12 @@ pub(crate) fn resolve_with_single_head_layer_norms(
             format!(
                 "layer {layer} has a single-side scale but is not a declared causal layer; attach it only to its original causal projection"
             ),
+        ));
+    }
+    if let Some((&layer, _)) = attention_extensions.first_key_value() {
+        return Err(invalid(
+            "attention extensions",
+            format!("layer {layer} has attention extensions but is not a declared causal layer"),
         ));
     }
     if let PositionEncoding::LearnedAbsolute { embedding } = &def.position {
@@ -1270,6 +1591,66 @@ impl Rotary {
             layout,
         })
     }
+    pub(crate) fn new_yarn(
+        width: usize,
+        base: f64,
+        factor: f32,
+        yarn: (usize, f32, f32, f32),
+        layout: RotaryLayout,
+    ) -> Result<Self> {
+        let (orig_ctx, beta_fast, beta_slow, cos_sin_scale) = yarn;
+        if !(width > 0
+            && width.is_multiple_of(2)
+            && i64::try_from(width).is_ok()
+            && base.is_finite()
+            && base > 1.
+            && factor.is_finite()
+            && factor > 0.
+            && orig_ctx > 0
+            && beta_fast.is_finite()
+            && beta_slow.is_finite()
+            && cos_sin_scale.is_finite()
+            && cos_sin_scale > 0.)
+        {
+            return Err(invalid(
+                "rotary yarn geometry",
+                format!(
+                    "width {width}, base {base:?}, factor {factor:?}, orig_ctx {orig_ctx}, beta_fast {beta_fast:?}, beta_slow {beta_slow:?}, cos_sin_scale {cos_sin_scale:?}"
+                ),
+            ));
+        }
+        let half = width / 2;
+        let corr_dim = |n_rot: f64| -> f64 {
+            (width as f64) * ((orig_ctx as f64) / (n_rot * 2.0 * std::f64::consts::PI)).ln()
+                / (2.0 * base.ln())
+        };
+        let low = corr_dim(f64::from(beta_fast)).floor().max(0.0);
+        let high = corr_dim(f64::from(beta_slow))
+            .ceil()
+            .min(half.saturating_sub(1) as f64);
+        let denom = if (high - low).abs() < 0.001 {
+            0.001
+        } else {
+            high - low
+        };
+        let mut frequencies = Vec::with_capacity(half * 4);
+        let factor_f64 = f64::from(factor);
+        for i in 0..half {
+            let freq_base = base.powf(-2.0 * (i as f64) / (width as f64));
+            let ramp = (((i as f64) - low) / denom).clamp(0.0, 1.0);
+            let freq = (freq_base / factor_f64) * ramp + freq_base * (1.0 - ramp);
+            frequencies.extend_from_slice(&(freq as f32).to_le_bytes());
+        }
+        Ok(Self {
+            frequencies: TensorData::from_raw(DataType::Float32, vec![half], frequencies),
+            factors: None,
+            cos_sin_scale,
+            // Factor is already baked into the per-dimension YaRN frequencies.
+            scale: 1.0,
+            width: width as i64,
+            layout,
+        })
+    }
     pub(crate) fn phases(
         &self,
         op: &mut OpBuilder<'_>,
@@ -1335,6 +1716,7 @@ pub(crate) struct CausalAttentionOptions<'a> {
     pub cache_dtype: DataType,
     pub scale: Option<f32>,
     pub softcap: Option<f32>,
+    pub sinks: Option<&'a Parameter>,
     pub mask: CausalAttentionMask<'a>,
 }
 #[derive(Clone, Copy)]
@@ -1353,6 +1735,9 @@ pub(crate) enum CausalAttentionMask<'a> {
         positions: &'a Value,
         history: &'a Value,
     },
+    Chunked {
+        mask: &'a ChunkedAttentionMask,
+    },
 }
 /// Format-independent causal Attention and cache storage boundary.
 pub(crate) fn causal_attention(
@@ -1369,6 +1754,7 @@ pub(crate) fn causal_attention(
         cache_dtype,
         scale,
         softcap,
+        sinks,
         mask,
     } = options;
     let (mut past_key, mut past_value) = (cache.key, cache.value);
@@ -1449,6 +1835,16 @@ pub(crate) fn causal_attention(
             )?),
             0,
         ),
+        CausalAttentionMask::Chunked { mask } => (
+            Some(mask.forward(
+                op,
+                WindowInputs {
+                    query: query.clone(),
+                    past_key: past_key.clone(),
+                },
+            )?),
+            1,
+        ),
     };
     let mut attributes = vec![
         ("is_causal", Attribute::Int(is_causal)),
@@ -1461,10 +1857,19 @@ pub(crate) fn causal_attention(
     if let Some(cap) = softcap {
         attributes.push(("softcap", Attribute::Float(cap)));
     }
+    let output_count = if sinks.is_some() {
+        // qk_matmul_output_mode = 2 yields post-mask, post-softcap logits [B, H_q, T_q, T_kv]
+        // so attention sinks apply the exact identity:
+        //   O_sink = sigmoid(logsumexp(scores, -1) - sink_h) * O_no_sink
+        attributes.push(("qk_matmul_output_mode", Attribute::Int(2)));
+        4
+    } else {
+        3
+    };
     let mut attended = op
         .onnx_multi(
             "Attention",
-            3,
+            output_count,
             &[
                 Input::Value(&query),
                 Input::Value(&key),
@@ -1476,7 +1881,7 @@ pub(crate) fn causal_attention(
             &attributes,
         )?
         .into_iter();
-    let context = attended
+    let mut context = attended
         .next()
         .ok_or_else(|| invalid("attention", "canonical operator omitted context"))?;
     let mut key = attended
@@ -1485,6 +1890,27 @@ pub(crate) fn causal_attention(
     let mut value = attended
         .next()
         .ok_or_else(|| invalid("attention", "canonical operator omitted present value"))?;
+    if let Some(sinks) = sinks {
+        let scores = attended.next().ok_or_else(|| {
+            invalid(
+                "attention",
+                "canonical operator omitted qk scores for sinks",
+            )
+        })?;
+        let lse = op.onnx(
+            "ReduceLogSumExp",
+            &[Input::Value(&scores), Input::Ints(&[-1])],
+            &[("keepdims", Attribute::Int(1))],
+        )?;
+        let sink_logits = nn::read_parameter(op, sinks, DataType::Float32)?;
+        let sink_logits = op.reshape_to(&sink_logits, &[1, query_heads as i64, 1, 1])?;
+        let diff = op.sub(&lse, &sink_logits)?;
+        let gate = op.unary("Sigmoid", &diff)?;
+        let gate = op.transpose(&gate, &[0, 2, 1, 3])?;
+        let ctx_4d = op.reshape_to(&context, &[0, 0, query_heads as i64, -1])?;
+        let gated = op.mul(&ctx_4d, &gate)?;
+        context = op.reshape_to(&gated, &[0, 0, -1])?;
+    }
     if cache_dtype != DataType::Float32 {
         key = op.cast(&key, cache_dtype)?;
         value = op.cast(&value, cache_dtype)?;
@@ -1529,12 +1955,16 @@ where
                 None => residual,
             };
             let unit = match norm {
-                Some(norm) => norm.forward(op, residual.clone())?,
+                Some(norm) => op.with_scope("post_attention_layernorm", |op| {
+                    norm.forward(op, residual.clone())
+                })?,
                 None => residual.clone(),
             };
-            let branch = mlp.forward(op, unit)?;
+            let branch = op.with_scope("mlp", |op| mlp.forward(op, unit))?;
             let branch = match post {
-                Some(norm) => norm.forward(op, branch)?,
+                Some(norm) => {
+                    op.with_scope("post_feedforward_layernorm", |op| norm.forward(op, branch))?
+                }
                 None => branch,
             };
             let branch = apply_gain(op, branch, gain)?;
@@ -1700,9 +2130,28 @@ enum RotaryFactorParameters {
         long: Parameter,
         original_context: std::num::NonZeroUsize,
     },
+    Yarn {
+        orig_ctx: usize,
+        beta_fast: f32,
+        beta_slow: f32,
+    },
 }
 impl RotarySpec {
     fn lower(&self, capacity: std::num::NonZeroUsize) -> Result<Rotary> {
+        if let RotaryFactorParameters::Yarn {
+            orig_ctx,
+            beta_fast,
+            beta_slow,
+        } = self.factors
+        {
+            return Rotary::new_yarn(
+                self.width,
+                self.base,
+                self.scale,
+                (orig_ctx, beta_fast, beta_slow, self.cos_sin_scale),
+                self.layout,
+            );
+        }
         let selected = match &self.factors {
             RotaryFactorParameters::None => None,
             RotaryFactorParameters::Static(source) => Some(source.clone()),
@@ -1718,6 +2167,7 @@ impl RotarySpec {
                 }
                 .clone(),
             ),
+            RotaryFactorParameters::Yarn { .. } => unreachable!(),
         };
         Rotary::new(
             self.width,
@@ -1739,6 +2189,7 @@ enum ResolvedCausalMask {
         mask: nn::PositionCausalMask,
     },
     PrefixWindow(nn::PrefixWindowMask),
+    Chunked(ChunkedAttentionMask),
 }
 #[derive(Clone)]
 struct CausalBlock {
@@ -1751,6 +2202,10 @@ struct CausalBlock {
     output: Linear,
     query_key_normalizer: Option<QueryKeyNormalizer>,
     rotary: Option<RotarySpec>,
+    temp_tuning: Option<AttentionTempTuning>,
+    post_rotary_qk_norm_epsilon: Option<f32>,
+    sinks: Option<Parameter>,
+    attn_gate: Option<Linear>,
     query_heads: usize,
     kv_heads: usize,
     width: usize,
@@ -1766,90 +2221,170 @@ impl CausalBlock {
         need_branch: bool,
     ) -> Result<(Option<Value>, Value, KvValues)> {
         let normalized = match &self.attention_norm {
-            Some(norm) => norm.forward(op, input.hidden.clone())?,
+            Some(norm) => op.with_scope("input_layernorm", |op| {
+                norm.forward(op, input.hidden.clone())
+            })?,
             None => input.hidden.clone(),
         };
-        let projected = self.qkv.forward(op, normalized.clone())?;
-        let (mut query, mut key, mut value) = (projected.query, projected.key, projected.value);
-        if let Some(limit) = self.qkv_clip {
-            for tensor in [&mut query, &mut key, &mut value] {
-                *tensor = op.onnx(
-                    "Clip",
-                    &[Input::Value(tensor), Input::F32(-limit), Input::F32(limit)],
-                    &[],
-                )?;
+        let (projected, cache) = op.with_scope("self_attn", |op| {
+            let projected = op.with_scope("qkv_proj", |op| {
+                self.qkv.forward(op, normalized.clone())
+            })?;
+            let (mut query, mut key, mut value) =
+                (projected.query, projected.key, projected.value);
+            if let Some(limit) = self.qkv_clip {
+                for tensor in [&mut query, &mut key, &mut value] {
+                    *tensor = op.onnx(
+                        "Clip",
+                        &[Input::Value(tensor), Input::F32(-limit), Input::F32(limit)],
+                        &[],
+                    )?;
+                }
             }
-        }
-        if let Some(norm) = &self.query_key_normalizer {
-            (query, key) =
-                norm.forward(op, query, key, self.query_heads, self.kv_heads, self.width)?;
-        }
-        if let Some(rotary) = rotary {
-            let (cos, sin) = rotary.phases(op, &input.positions)?;
-            query = rotary.rotate(op, &query, &cos, &sin, self.query_heads)?;
-            key = rotary.rotate(op, &key, &cos, &sin, self.kv_heads)?;
-        }
-        let (context, cache) = causal_attention(
-            op,
-            query,
-            key,
-            value,
-            input.cache.ok_or_else(|| {
-                invalid(
-                    "cache participant",
-                    "causal stage requires its actual ordered key/value pair",
-                )
-            })?,
-            CausalAttentionOptions {
-                query_heads: self.query_heads,
-                kv_heads: self.kv_heads,
-                cache_dtype: self.cache_dtype,
-                scale: self.attention_scale,
-                softcap: self.attention_softcap,
-                mask: match &self.mask {
-                    ResolvedCausalMask::AppendOrder { window } => {
-                        CausalAttentionMask::AppendOrder {
-                            window: window.as_ref(),
+            if let Some(norm) = &self.query_key_normalizer {
+                (query, key) = op.with_scope("qk_norm", |op| {
+                    norm.forward(op, query, key, self.query_heads, self.kv_heads, self.width)
+                })?;
+            }
+            if let Some(rotary) = rotary {
+                (query, key) = op.with_scope("rotary_emb", |op| {
+                    let (cos, sin) = rotary.phases(op, &input.positions)?;
+                    let query = rotary.rotate(op, &query, &cos, &sin, self.query_heads)?;
+                    let key = rotary.rotate(op, &key, &cos, &sin, self.kv_heads)?;
+                    Ok((query, key))
+                })?;
+            }
+            if let Some(eps) = self.post_rotary_qk_norm_epsilon {
+                (query, key) = op.with_scope("post_rotary_qk_norm", |op| {
+                    let rms_per_head =
+                        |op: &mut OpBuilder<'_>, val: Value, heads: usize| -> Result<Value> {
+                            let reshaped = op.reshape_to(
+                                &val,
+                                &[0, 0, heads as i64, self.width as i64],
+                            )?;
+                            let sq = op.mul(&reshaped, &reshaped)?;
+                            let mean_sq = op.onnx(
+                                "ReduceMean",
+                                &[Input::Value(&sq), Input::Ints(&[-1])],
+                                &[("keepdims", Attribute::Int(1))],
+                            )?;
+                            let var_eps = op.onnx(
+                                "Add",
+                                &[Input::Value(&mean_sq), Input::F32(eps)],
+                                &[],
+                            )?;
+                            let denom = op.unary("Sqrt", &var_eps)?;
+                            let normed = op.onnx(
+                                "Div",
+                                &[Input::Value(&reshaped), Input::Value(&denom)],
+                                &[],
+                            )?;
+                            op.reshape_to(&normed, &[0, 0, -1])
+                        };
+                    let q = rms_per_head(op, query, self.query_heads)?;
+                    let k = rms_per_head(op, key, self.kv_heads)?;
+                    Ok((q, k))
+                })?;
+            }
+            if let Some(tuning) = self.temp_tuning {
+                query = op.with_scope("temp_tuning", |op| {
+                    // Llama 4 temperature tuning:
+                    //   scale(pos) = log(floor((pos + 1) / floor_scale) + 1) * attn_scale + 1
+                    let pos_f32 = op.cast(&input.positions, DataType::Float32)?;
+                    let pos_p1 = op.onnx("Add", &[Input::Value(&pos_f32), Input::F32(1.)], &[])?;
+                    let bucket = op.onnx(
+                        "Div",
+                        &[Input::Value(&pos_p1), Input::F32(tuning.floor_scale)],
+                        &[],
+                    )?;
+                    let bucket = op.unary("Floor", &bucket)?;
+                    let bucket_p1 = op.onnx("Add", &[Input::Value(&bucket), Input::F32(1.)], &[])?;
+                    let log_term = op.unary("Log", &bucket_p1)?;
+                    let scaled = op.onnx(
+                        "Mul",
+                        &[Input::Value(&log_term), Input::F32(tuning.scale)],
+                        &[],
+                    )?;
+                    let factor = op.onnx("Add", &[Input::Value(&scaled), Input::F32(1.)], &[])?;
+                    let factor = op.onnx("Unsqueeze", &[Input::Value(&factor), Input::Ints(&[-1])], &[])?;
+                    op.mul(&query, &factor)
+                })?;
+            }
+            let (mut context, cache) = causal_attention(
+                op,
+                query,
+                key,
+                value,
+                input.cache.ok_or_else(|| {
+                    invalid(
+                        "cache participant",
+                        "causal stage requires its actual ordered key/value pair",
+                    )
+                })?,
+                CausalAttentionOptions {
+                    query_heads: self.query_heads,
+                    kv_heads: self.kv_heads,
+                    cache_dtype: self.cache_dtype,
+                    scale: self.attention_scale,
+                    softcap: self.attention_softcap,
+                    sinks: self.sinks.as_ref(),
+                    mask: match &self.mask {
+                        ResolvedCausalMask::AppendOrder { window } => {
+                            CausalAttentionMask::AppendOrder {
+                                window: window.as_ref(),
+                            }
                         }
-                    }
-                    ResolvedCausalMask::PositionOrder { window, mask } => {
-                        CausalAttentionMask::PositionOrder {
-                            window: window.as_ref(),
-                            mask,
-                            positions: &input.positions,
-                            history: input.position_history.as_ref().ok_or_else(|| {
-                                invalid(
-                                    "position history",
-                                    "validated position-ordered block lost its actual history",
-                                )
-                            })?,
+                        ResolvedCausalMask::PositionOrder { window, mask } => {
+                            CausalAttentionMask::PositionOrder {
+                                window: window.as_ref(),
+                                mask,
+                                positions: &input.positions,
+                                history: input.position_history.as_ref().ok_or_else(|| {
+                                    invalid(
+                                        "position history",
+                                        "validated position-ordered block lost its actual history",
+                                    )
+                                })?,
+                            }
                         }
-                    }
-                    ResolvedCausalMask::PrefixWindow(mask) => CausalAttentionMask::PrefixWindow {
-                        mask,
-                        positions: &input.positions,
-                        history: input.position_history.as_ref().ok_or_else(|| {
-                            invalid(
-                                "position history",
-                                "prefix-window attention requires K/V-aligned absolute coordinates",
-                            )
-                        })?,
+                        ResolvedCausalMask::PrefixWindow(mask) => {
+                            CausalAttentionMask::PrefixWindow {
+                                mask,
+                                positions: &input.positions,
+                                history: input.position_history.as_ref().ok_or_else(|| {
+                                    invalid(
+                                        "position history",
+                                        "prefix-window attention requires K/V-aligned absolute coordinates",
+                                    )
+                                })?,
+                            }
+                        }
+                        ResolvedCausalMask::Chunked(mask) => {
+                            CausalAttentionMask::Chunked { mask }
+                        }
                     },
                 },
-            },
-        )?;
-        let (key, value) = (cache.key, cache.value);
-        let projected = if need_branch {
-            let projected = self.output.forward(op, context)?;
-            Some(match &self.attention_post_norm {
-                Some(norm) => norm.forward(op, projected)?,
-                None => projected,
-            })
-        } else {
-            None
-        };
+            )?;
+            let projected = if need_branch {
+                if let Some(attn_gate) = &self.attn_gate {
+                    let gate = op.with_scope("attn_gate", |op| {
+                        let g = attn_gate.forward(op, normalized.clone())?;
+                        op.unary("Sigmoid", &g)
+                    })?;
+                    context = op.mul(&context, &gate)?;
+                }
+                let projected = op.with_scope("o_proj", |op| self.output.forward(op, context))?;
+                Some(match &self.attention_post_norm {
+                    Some(norm) => op.with_scope("post_norm", |op| norm.forward(op, projected))?,
+                    None => projected,
+                })
+            } else {
+                None
+            };
+            Ok((projected, cache))
+        })?;
 
-        Ok((projected, normalized, KvValues { key, value }))
+        Ok((projected, normalized, cache))
     }
 }
 #[derive(Clone)]
@@ -2025,7 +2560,7 @@ impl DenseDecoder {
                 && let Some(rotary) = &causal.rotary
             {
                 match &rotary.factors {
-                    RotaryFactorParameters::None => {}
+                    RotaryFactorParameters::None | RotaryFactorParameters::Yarn { .. } => {}
                     RotaryFactorParameters::Static(source) => bindings.push(source.binding()),
                     RotaryFactorParameters::ContextSelected { short, long, .. } => {
                         bindings.push(short.binding());
@@ -2070,7 +2605,9 @@ impl DenseDecoder {
         for (ordinal, layer) in c.layers.iter().enumerate() {
             let attention = match &layer.attention {
                 ResolvedAttention::Causal(causal) => {
-                    let rotary = match (&c.position, causal.rotary_width) {
+                    let rotary = match (&c.position, causal.rotary_width, causal.extensions.rotary)
+                    {
+                        (_, None, LayerRotary::None) => None,
                         (
                             PositionEncoding::Rotary {
                                 base,
@@ -2080,34 +2617,59 @@ impl DenseDecoder {
                                 cos_sin_scale,
                             },
                             Some(width),
+                            layer_rotary,
                         ) => {
-                            let factors = match factors {
-                                RotaryFactors::None => RotaryFactorParameters::None,
-                                RotaryFactors::Static { source } => {
-                                    RotaryFactorParameters::Static(parameter(&c, source)?)
-                                }
-                                RotaryFactors::ContextSelected {
-                                    short,
-                                    long,
-                                    original_context,
-                                } => RotaryFactorParameters::ContextSelected {
-                                    short: parameter(&c, short)?,
-                                    long: parameter(&c, long)?,
-                                    original_context: *original_context,
-                                },
+                            let (base, scale, use_factors) = match layer_rotary {
+                                LayerRotary::Default => (*base, *scale, true),
+                                LayerRotary::Custom {
+                                    base,
+                                    scale,
+                                    use_model_factors,
+                                } => (base, scale, use_model_factors),
+                                LayerRotary::None => unreachable!(),
+                            };
+                            let (factors, layer_cos_sin_scale) = if !use_factors {
+                                (RotaryFactorParameters::None, 1.0)
+                            } else {
+                                let f = match factors {
+                                    RotaryFactors::None => RotaryFactorParameters::None,
+                                    RotaryFactors::Static { source } => {
+                                        RotaryFactorParameters::Static(parameter(&c, source)?)
+                                    }
+                                    RotaryFactors::ContextSelected {
+                                        short,
+                                        long,
+                                        original_context,
+                                    } => RotaryFactorParameters::ContextSelected {
+                                        short: parameter(&c, short)?,
+                                        long: parameter(&c, long)?,
+                                        original_context: *original_context,
+                                    },
+                                    RotaryFactors::Yarn {
+                                        orig_ctx,
+                                        beta_fast,
+                                        beta_slow,
+                                    } => RotaryFactorParameters::Yarn {
+                                        orig_ctx: *orig_ctx,
+                                        beta_fast: *beta_fast,
+                                        beta_slow: *beta_slow,
+                                    },
+                                };
+                                (f, *cos_sin_scale)
                             };
                             Some(RotarySpec {
                                 width,
-                                base: *base,
-                                scale: *scale,
+                                base,
+                                scale,
                                 layout: *layout,
-                                cos_sin_scale: *cos_sin_scale,
+                                cos_sin_scale: layer_cos_sin_scale,
                                 factors,
                             })
                         }
                         (
                             PositionEncoding::LearnedAbsolute { .. } | PositionEncoding::None,
                             None,
+                            _,
                         ) => None,
                         _ => {
                             return Err(invalid(
@@ -2200,6 +2762,9 @@ impl DenseDecoder {
                                     *prefix, *window,
                                 )?)
                             }
+                            CausalMaskPolicy::Chunked { chunk_size } => {
+                                ResolvedCausalMask::Chunked(ChunkedAttentionMask::new(*chunk_size)?)
+                            }
                         },
                         attention_norm: slot(&weights.norm)?,
                         attention_post_norm: slot(&weights.post_norm)?,
@@ -2208,6 +2773,20 @@ impl DenseDecoder {
                         output: affine(&c, &weights.output)?,
                         query_key_normalizer,
                         rotary,
+                        temp_tuning: causal.extensions.temp_tuning,
+                        post_rotary_qk_norm_epsilon: causal.extensions.post_rotary_qk_norm_epsilon,
+                        sinks: causal
+                            .extensions
+                            .sinks
+                            .as_deref()
+                            .map(|name| parameter(&c, name))
+                            .transpose()?,
+                        attn_gate: causal
+                            .extensions
+                            .attn_gate
+                            .as_ref()
+                            .map(|binding| affine(&c, binding))
+                            .transpose()?,
                         query_heads: weights.query_heads,
                         kv_heads: weights.kv_heads,
                         width: causal.head_width,
@@ -2403,34 +2982,42 @@ impl Module for DenseForward<'_> {
         }
         let mut caches = Vec::new();
         let mut supplied = input.caches.into_iter();
-        for (block, rotary) in decoder.blocks.iter().zip(&self.rotaries) {
-            let cache = if matches!(block.attention, AttentionModule::Causal(_)) {
-                supplied.next()
-            } else {
-                None
-            };
-            let result = block.forward(
-                op,
-                BlockInputs {
-                    hidden,
-                    positions: input.positions.clone(),
-                    cache,
-                    position_history: position_history.as_ref().map(|h| h.value.clone()),
-                },
-                rotary.as_ref(),
-            )?;
-            hidden = result.hidden;
-            if let Some(cache) = result.cache {
-                caches.push(cache);
+        let hidden = op.with_scope("model", |op| {
+            for (layer_idx, (block, rotary)) in
+                decoder.blocks.iter().zip(&self.rotaries).enumerate()
+            {
+                let cache = if matches!(block.attention, AttentionModule::Causal(_)) {
+                    supplied.next()
+                } else {
+                    None
+                };
+                let result = op.with_scope(format!("layers.{layer_idx}"), |op| {
+                    block.forward(
+                        op,
+                        BlockInputs {
+                            hidden: hidden.clone(),
+                            positions: input.positions.clone(),
+                            cache,
+                            position_history: position_history.as_ref().map(|h| h.value.clone()),
+                        },
+                        rotary.as_ref(),
+                    )
+                })?;
+                hidden = result.hidden;
+                if let Some(cache) = result.cache {
+                    caches.push(cache);
+                }
             }
-        }
-        let hidden = decoder.output_norm.forward(op, hidden)?;
-        let logits = decoder.output.forward(op, hidden.clone())?;
-        let logits = apply_gain(op, logits, decoder.logits_gain)?;
-        let logits = match &decoder.final_softcap {
-            Some(cap) => cap.forward(op, logits)?,
-            None => logits,
-        };
+            op.with_scope("norm", |op| decoder.output_norm.forward(op, hidden))
+        })?;
+        let logits = op.with_scope("lm_head", |op| {
+            let logits = decoder.output.forward(op, hidden.clone())?;
+            let logits = apply_gain(op, logits, decoder.logits_gain)?;
+            match &decoder.final_softcap {
+                Some(cap) => cap.forward(op, logits),
+                None => Ok(logits),
+            }
+        })?;
         Ok(DenseOutputs {
             logits,
             hidden,
@@ -2456,8 +3043,11 @@ impl CausalLMTask {
         let input = match self.options.sequence_source {
             onnx_genai_metadata::SequenceInputKind::TokenIds => {
                 let ids = graph.input("input_ids", DataType::Int64, vec![batch, tokens])?;
-                crate::models::embedding::TokenEmbedding::new(module.input_embedding.clone())?
-                    .forward(&mut graph.ops(), ids)?
+                let mut op = graph.ops();
+                op.with_scope("model/embed_tokens", |op| {
+                    crate::models::embedding::TokenEmbedding::new(module.input_embedding.clone())?
+                        .forward(op, ids)
+                })?
             }
             onnx_genai_metadata::SequenceInputKind::InputsEmbeds => graph.input(
                 "inputs_embeds",

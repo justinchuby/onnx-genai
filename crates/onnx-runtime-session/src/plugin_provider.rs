@@ -1050,158 +1050,202 @@ impl OptimizationPass for PluginFusionPass {
                 .map_err(|error| OptimizerError::Fusion(error.to_string()))?;
         }
         use onnx_runtime_ep_api::abi::PluginClaimRequirement;
+        const MAX_EXCLUSIVE_MODEL_FUNCTION_EXPANSION_ROUNDS: usize = 8;
         let spec = &self.identity.spec;
         let allow_cpu_fallback = spec.profile().allows_cpu_fallback();
         let staged_partitions = matches!(spec.profile(), NativePluginProfile::StagedDevice(_));
-        let requirement = if allow_cpu_fallback
-            && (staged_partitions || crate::hetero::contains_model_function_calls(graph))
-        {
-            PluginClaimRequirement::AllowNoNodes
-        } else {
-            PluginClaimRequirement::AtLeastOneNode
-        };
-        let projected;
-        let plugin_graph = if let Some(matcher) = self.function_matcher.as_ref()
-            && has_model_function_catalog(graph)
-        {
-            projected = {
-                let mut projection = graph.clone();
-                attach_model_function_specializations(graph, graph, &mut projection, matcher);
-                projection
-            };
-            &projected
-        } else {
-            &*graph
-        };
         let library = self
             .identity
             .library()
             .map_err(|error| OptimizerError::Fusion(error.to_string()))?;
-        let (claims, plan) = if spec.profile().uses_symbolic_geometry() {
-            // SAFETY: the unsafe strict spec constructor requires this contract.
-            unsafe {
-                PluginExecutionPlan::compile_plan_with_explicit_device_extents(
+        let cost_model = PluginFusionCostModel {
+            plugin_device: spec.device_type(),
+        };
+        let min_net_score = self.min_net_score;
+
+        let mut final_groups = Vec::new();
+        for round in 0..=MAX_EXCLUSIVE_MODEL_FUNCTION_EXPANSION_ROUNDS {
+            let has_model_function_calls = crate::hetero::contains_model_function_calls(graph);
+            let can_expand_declined_functions = !allow_cpu_fallback
+                && round < MAX_EXCLUSIVE_MODEL_FUNCTION_EXPANSION_ROUNDS
+                && has_model_function_calls;
+            let requirement = if (allow_cpu_fallback
+                && (staged_partitions || has_model_function_calls))
+                || can_expand_declined_functions
+            {
+                PluginClaimRequirement::AllowNoNodes
+            } else {
+                PluginClaimRequirement::AtLeastOneNode
+            };
+            let projected;
+            let plugin_graph = if let Some(matcher) = self.function_matcher.as_ref()
+                && has_model_function_catalog(graph)
+            {
+                projected = {
+                    let mut projection = graph.clone();
+                    attach_model_function_specializations(graph, graph, &mut projection, matcher);
+                    projection
+                };
+                &projected
+            } else {
+                &*graph
+            };
+            let (claims, plan) = if spec.profile().uses_symbolic_geometry() {
+                // SAFETY: the unsafe strict spec constructor requires this contract.
+                unsafe {
+                    PluginExecutionPlan::compile_plan_with_explicit_device_extents_with_requirement(
+                        plugin_graph,
+                        ctx.initializer_resolver(),
+                        library,
+                        spec.registration(),
+                        spec.device_label(),
+                        self.cpu.clone(),
+                        requirement,
+                    )
+                }
+            } else {
+                PluginExecutionPlan::compile_with_device_label(
                     plugin_graph,
                     ctx.initializer_resolver(),
                     library,
                     spec.registration(),
                     spec.device_label(),
                     self.cpu.clone(),
+                    requirement,
                 )
             }
-        } else {
-            PluginExecutionPlan::compile_with_device_label(
-                plugin_graph,
-                ctx.initializer_resolver(),
-                library,
-                spec.registration(),
-                spec.device_label(),
-                self.cpu.clone(),
-                requirement,
-            )
-        }
-        .map_err(|err| OptimizerError::Fusion(format!("{err}")))?;
+            .map_err(|err| OptimizerError::Fusion(format!("{err}")))?;
 
-        let cost_model = PluginFusionCostModel {
-            plugin_device: spec.device_type(),
-        };
-        let min_net_score = self.min_net_score;
-        let mut groups = Vec::new();
-        let mut accepted = Vec::new();
-        let mut declined = Vec::new();
-        for (index, claim) in claims.iter().enumerate() {
-            if claim.node_ids.is_empty() {
-                declined.push(ClaimDecisionAudit {
-                    estimate: ClaimCostEstimate::empty(),
-                    reason: "empty plugin claim".to_string(),
-                });
-                continue;
-            }
-            if claim.node_ids.iter().any(|&id| {
-                !verified_model_functions(graph, graph, id, self.function_matcher.as_ref())
-            }) {
-                continue;
-            }
-            let estimate = cost_model.estimate(graph, claim);
-            if allow_cpu_fallback && !staged_partitions && estimate.net_score < min_net_score {
-                declined.push(ClaimDecisionAudit {
-                    estimate: estimate.clone(),
-                    reason: format!(
-                        "estimated net score {} is below configured plugin fusion min_net_score={}",
-                        estimate.net_score, min_net_score
-                    ),
-                });
-                continue;
-            }
-            let shape_graph = shape_graph_for_claim(graph, claim)?;
-            let mut node = Node::new(
-                NodeId(0),
-                PLUGIN_FUSED_OP,
-                claim.input_values.iter().copied().map(Some).collect(),
-                claim.output_values.clone(),
-            );
-            let kernel = plan.kernel(index).ok_or_else(|| {
-                OptimizerError::Fusion(format!(
-                    "plugin claim {index} has no actual compiled kernel"
-                ))
-            })?;
-            let device_index = kernel.registered_device_ordinal().unwrap_or(0);
-            node.set_runtime_artifact(Arc::new(PluginArtifact {
-                kernel,
-                provider: self.identity.clone(),
-                shape_graph: Arc::new(shape_graph),
-            }));
-            node.set_domain(PLUGIN_FUSED_DOMAIN);
-            node.name = format!("native_plugin_fused_{index}");
-            node.attributes
-                .insert(FUSION_ID_ATTR.to_string(), Attribute::Int(index as i64));
-
-            // Placed on the plugin's device, so a trace attributes this work to
-            // the accelerator that did it. Left unset, the executor records no
-            // device at all and the whole fused subgraph -- which is most of
-            // the model -- shows up unattributed.
-            //
-            // Always set, including for a device label we do not recognise:
-            // that resolves to `Custom(0)`, which says "some device we cannot
-            // name" and is strictly more informative than silence. The kind
-            // comes from package metadata, and the registered ordinal takes
-            // precedence over the Host profile's default trace ordinal.
-            node.device = Some(DeviceId::new(spec.device_type(), device_index));
-            groups.push((claim.node_ids.clone(), node));
-            accepted.push(ClaimDecisionAudit {
-                estimate,
-                reason: if staged_partitions {
-                    "explicit staged Device partition"
-                } else if allow_cpu_fallback {
-                    "estimated net benefit meets threshold"
-                } else {
-                    "exclusive plugin execution requested"
+            let mut groups = Vec::new();
+            let mut accepted = Vec::new();
+            let mut declined = Vec::new();
+            for (index, claim) in claims.iter().enumerate() {
+                if claim.node_ids.is_empty() {
+                    declined.push(ClaimDecisionAudit {
+                        estimate: ClaimCostEstimate::empty(),
+                        reason: "empty plugin claim".to_string(),
+                    });
+                    continue;
                 }
-                .to_string(),
-            });
-        }
-        annotate_plugin_fusion_decisions(&accepted, &declined, min_net_score);
-        if !allow_cpu_fallback {
-            let covered: HashSet<_> = groups
-                .iter()
-                .flat_map(|(ids, _)| ids.iter().copied())
-                .collect();
-            // Optional and sequence values are owned by the native executor.
-            // Their structural operators are never CPU EP fallback.
-            if let Some((id, node)) = graph.nodes().iter().find(|(id, node)| {
-                !is_plugin_fused(node)
-                    && !crate::executor::is_container_op(&node.op_type, node.domain())
-                    && !covered.contains(id)
-            }) {
-                return Err(OptimizerError::Fusion(format!(
-                    "plugin {} did not claim node #{} '{}' ({}); CPU fallback is disabled",
-                    spec.library().display(),
-                    id.0,
-                    node.name,
-                    node.op_type
-                )));
+                if claim.node_ids.iter().any(|&id| {
+                    !verified_model_functions(graph, graph, id, self.function_matcher.as_ref())
+                }) {
+                    continue;
+                }
+                let estimate = cost_model.estimate(graph, claim);
+                if allow_cpu_fallback && !staged_partitions && estimate.net_score < min_net_score {
+                    declined.push(ClaimDecisionAudit {
+                        estimate: estimate.clone(),
+                        reason: format!(
+                            "estimated net score {} is below configured plugin fusion min_net_score={}",
+                            estimate.net_score, min_net_score
+                        ),
+                    });
+                    continue;
+                }
+                let shape_graph = shape_graph_for_claim(graph, claim)?;
+                let mut node = Node::new(
+                    NodeId(0),
+                    PLUGIN_FUSED_OP,
+                    claim.input_values.iter().copied().map(Some).collect(),
+                    claim.output_values.clone(),
+                );
+                let kernel = plan.kernel(index).ok_or_else(|| {
+                    OptimizerError::Fusion(format!(
+                        "plugin claim {index} has no actual compiled kernel"
+                    ))
+                })?;
+                let device_index = kernel.registered_device_ordinal().unwrap_or(0);
+                node.set_runtime_artifact(Arc::new(PluginArtifact {
+                    kernel,
+                    provider: self.identity.clone(),
+                    shape_graph: Arc::new(shape_graph),
+                }));
+                node.set_domain(PLUGIN_FUSED_DOMAIN);
+                node.name = format!("native_plugin_fused_{index}");
+                node.attributes
+                    .insert(FUSION_ID_ATTR.to_string(), Attribute::Int(index as i64));
+
+                // Placed on the plugin's device, so a trace attributes this work to
+                // the accelerator that did it. Left unset, the executor records no
+                // device at all and the whole fused subgraph -- which is most of
+                // the model -- shows up unattributed.
+                //
+                // Always set, including for a device label we do not recognise:
+                // that resolves to `Custom(0)`, which says "some device we cannot
+                // name" and is strictly more informative than silence. The kind
+                // comes from package metadata, and the registered ordinal takes
+                // precedence over the Host profile's default trace ordinal.
+                node.device = Some(DeviceId::new(spec.device_type(), device_index));
+                groups.push((claim.node_ids.clone(), node));
+                accepted.push(ClaimDecisionAudit {
+                    estimate,
+                    reason: if staged_partitions {
+                        "explicit staged Device partition"
+                    } else if allow_cpu_fallback {
+                        "estimated net benefit meets threshold"
+                    } else {
+                        "exclusive plugin execution requested"
+                    }
+                    .to_string(),
+                });
             }
+            if !allow_cpu_fallback {
+                let covered: HashSet<_> = groups
+                    .iter()
+                    .flat_map(|(ids, _)| ids.iter().copied())
+                    .collect();
+                if can_expand_declined_functions {
+                    let declined_functions: Vec<NodeId> = graph
+                        .nodes()
+                        .iter()
+                        .filter_map(|(id, node)| {
+                            (!is_plugin_fused(node)
+                                && !covered.contains(&id)
+                                && graph.model_functions.contains_key(
+                                    &onnx_runtime_ir::ModelFunctionKey::new(
+                                        node.domain(),
+                                        node.op_type.as_str(),
+                                        node.overload.as_str(),
+                                    ),
+                                ))
+                            .then_some(id)
+                        })
+                        .collect();
+                    if !declined_functions.is_empty()
+                        && crate::hetero::expand_model_function_nodes(
+                            graph,
+                            &declined_functions,
+                            &onnx_runtime_loader::OnnxLoadLimits::default(),
+                        )
+                        .map_err(|err| OptimizerError::Fusion(err.to_string()))?
+                    {
+                        continue;
+                    }
+                }
+                annotate_plugin_fusion_decisions(&accepted, &declined, min_net_score);
+                // Optional and sequence values are owned by the native executor.
+                // Their structural operators are never CPU EP fallback.
+                if let Some((id, node)) = graph.nodes().iter().find(|(id, node)| {
+                    !is_plugin_fused(node)
+                        && !crate::executor::is_container_op(&node.op_type, node.domain())
+                        && !covered.contains(id)
+                }) {
+                    return Err(OptimizerError::Fusion(format!(
+                        "plugin {} did not claim node #{} '{}' ({}); CPU fallback is disabled",
+                        spec.library().display(),
+                        id.0,
+                        node.name,
+                        node.op_type
+                    )));
+                }
+            } else {
+                annotate_plugin_fusion_decisions(&accepted, &declined, min_net_score);
+            }
+            final_groups = groups;
+            break;
         }
+        let groups = final_groups;
         if groups.is_empty() {
             return Ok(());
         }

@@ -78,7 +78,7 @@ pub(super) fn lower(graph: &Graph, node: &Node) -> Result<Node, String> {
     };
     let allowed: &[&str] = match node.op_type.as_str() {
         DEQUANTIZE | GET_ROWS => &["format", "shape", "output_dtype"],
-        MUL_MAT_ID_SWIGLU => &["format", "shape", "up_format"],
+        MUL_MAT_ID_SWIGLU => &["format", "shape", "up_format", "output_dtype"],
         PACKED_EXPERT_MLP => &[
             "format",
             "shape",
@@ -86,6 +86,7 @@ pub(super) fn lower(graph: &Graph, node: &Node) -> Result<Node, String> {
             "down_format",
             "down_shape",
             "mixture_selections",
+            "output_dtype",
         ],
         _ => unreachable!("ai.ggml dispatch selects the quantized wire operators"),
     };
@@ -162,12 +163,14 @@ pub(super) fn lower(graph: &Graph, node: &Node) -> Result<Node, String> {
             MUL_MAT_ID_SWIGLU | PACKED_EXPERT_MLP,
             [Some(x), Some(gate), Some(ids), Some(up), rest @ ..],
         ) => {
+            const FLOAT_DTYPES: &[DataType] =
+                &[DataType::Float32, DataType::Float16, DataType::BFloat16];
             lowered.attributes.insert(
                 quantized_grouped::SKIP_MINUS_ONE.into(),
                 crate::Attribute::Int(1),
             );
             let rank = super::routed_activation_rank(graph, *x, *ids)?;
-            port(graph, *x, "activation", &[DataType::Float32], Some(rank))?;
+            port(graph, *x, "activation", FLOAT_DTYPES, Some(rank))?;
             port(
                 graph,
                 *ids,
@@ -191,6 +194,16 @@ pub(super) fn lower(graph: &Graph, node: &Node) -> Result<Node, String> {
             )?;
             let rows = dim(graph, *ids, 0);
             let selections = dim(graph, *ids, 1);
+            let y_dtype = graph.value(*y).dtype();
+            if y_dtype != DataType::Undefined
+                && node.attr("output_dtype").is_none()
+                && y_dtype != DataType::Float32
+            {
+                lowered.attributes.insert(
+                    "output_dtype".into(),
+                    crate::Attribute::Int(i64::from(y_dtype.to_onnx())),
+                );
+            }
             if node.op_type == MUL_MAT_ID_SWIGLU {
                 if !rest.is_empty() {
                     return Err(
@@ -198,7 +211,7 @@ pub(super) fn lower(graph: &Graph, node: &Node) -> Result<Node, String> {
                             .into(),
                     );
                 }
-                port(graph, *y, "output", &[DataType::Float32], Some(3))?;
+                port(graph, *y, "output", FLOAT_DTYPES, Some(3))?;
                 same(dim(graph, *y, 0), rows, "output rows")?;
                 same(dim(graph, *y, 1), selections, "output selections")?;
                 same(dim(graph, *y, 2), Some(hidden), "output width")?;
@@ -214,13 +227,7 @@ pub(super) fn lower(graph: &Graph, node: &Node) -> Result<Node, String> {
                             .filter(|&count| count > 0)
                             .ok_or("provide positive mixture_selections with mixture weights")?;
                         same(selections, Some(count), "route count")?;
-                        port(
-                            graph,
-                            *weights,
-                            "mixture weights",
-                            &[DataType::Float32],
-                            Some(2),
-                        )?;
+                        port(graph, *weights, "mixture weights", FLOAT_DTYPES, Some(2))?;
                         same(dim(graph, *weights, 0), rows, "mixture rows")?;
                         same(dim(graph, *weights, 1), Some(count), "mixture width")?;
                         (*down, Some(count))
@@ -240,11 +247,11 @@ pub(super) fn lower(graph: &Graph, node: &Node) -> Result<Node, String> {
                     return Err("down bank must match gate expert count and hidden width, with positive output width".into());
                 }
                 if mixture.is_some() {
-                    port(graph, *y, "mixture output", &[DataType::Float32], Some(2))?;
+                    port(graph, *y, "mixture output", FLOAT_DTYPES, Some(2))?;
                     same(dim(graph, *y, 0), rows, "mixture output rows")?;
                     same(dim(graph, *y, 1), Some(width), "mixture output width")?;
                 } else {
-                    port(graph, *y, "expert output", &[DataType::Float32], Some(3))?;
+                    port(graph, *y, "expert output", FLOAT_DTYPES, Some(3))?;
                     let flattened = match (rows, selections) {
                         (Some(rows), Some(selections)) => Some(
                             rows.checked_mul(selections)

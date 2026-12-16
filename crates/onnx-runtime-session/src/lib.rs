@@ -1144,22 +1144,24 @@ impl SessionBuilder {
             provider.retains_model_function(node, opset, dtypes, function, has_local_calls)
         };
         let (graph, weights, model_dir, metadata) = match self.model_source.take() {
-            Some(ModelSource::Bound(model)) => {
+            Some(ModelSource::Bound(mut model)) => {
                 if !self.keyed_weight_files.is_empty() {
                     return Err(onnx_runtime_loader::LoaderError::GraphBuild(
                             "model_graph(graph, store) already supplies bound weight owners and cannot also use keyed_weight_file; use model_graph_with_keyed_weights(graph, files) to bind unresolved initializers, or supply only the original bound store".into(),
                         ).into());
                 }
+                onnx_runtime_ir::gguf_functions::stamp_verified_in_graph(&mut model.graph);
                 return Ok(model);
             }
             Some(ModelSource::Keyed { graph, mut files }) => {
                 files.append(&mut self.keyed_weight_files);
-                let (graph, weights) = onnx_runtime_loader::bind_graph_keyed_weights(
+                let (mut graph, weights) = onnx_runtime_loader::bind_graph_keyed_weights(
                     graph,
                     &files,
                     self.external_mapping_admission.clone(),
                     &self.load_limits,
                 )?;
+                onnx_runtime_ir::gguf_functions::stamp_verified_in_graph(&mut graph);
                 (graph, weights, PathBuf::from("."), ModelMetadata::default())
             }
             Some(ModelSource::Path(path)) => {

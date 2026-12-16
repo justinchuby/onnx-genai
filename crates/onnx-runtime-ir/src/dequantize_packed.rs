@@ -151,15 +151,6 @@ impl Metadata {
                 })
             })
             .collect::<Result<_, _>>()?;
-        let (width, bytes) = format.block();
-        let (&last, _) = shape
-            .split_last()
-            .ok_or("attribute 'shape' cannot be empty")?;
-        if last % width != 0 {
-            return Err(format!(
-                "innermost shape dimension {last} must be a multiple of {width} for {name}"
-            ));
-        }
         let dtype = match node.attr("output_dtype") {
             None => DataType::Float32,
             Some(raw) => raw
@@ -169,6 +160,25 @@ impl Metadata {
                 .filter(|dtype| OUTPUT_DTYPES[0].1.contains(dtype))
                 .ok_or_else(|| format!("attribute 'output_dtype' {raw:?} must be FLOAT, DOUBLE, FLOAT16, or BFLOAT16"))?,
         };
+        Self::from_parts(format, shape, dtype)
+    }
+
+    pub fn from_parts(format: Format, shape: Vec<usize>, dtype: DataType) -> Result<Self, String> {
+        if !OUTPUT_DTYPES[0].1.contains(&dtype) {
+            return Err(format!(
+                "output_dtype {dtype:?} must be FLOAT, DOUBLE, FLOAT16, or BFLOAT16"
+            ));
+        }
+        let (width, bytes) = format.block();
+        let (&last, _) = shape
+            .split_last()
+            .ok_or("attribute 'shape' cannot be empty")?;
+        if last % width != 0 {
+            return Err(format!(
+                "innermost shape dimension {last} must be a multiple of {width} for {}",
+                format.name()
+            ));
+        }
         let elements = if shape.contains(&0) {
             0
         } else {
@@ -181,7 +191,10 @@ impl Metadata {
             .checked_mul(bytes)
             .filter(|&n| n <= isize::MAX as usize)
             .ok_or_else(|| {
-                format!("packed byte count for {name} and shape {shape:?} exceeds isize::MAX")
+                format!(
+                    "packed byte count for {} and shape {shape:?} exceeds isize::MAX",
+                    format.name()
+                )
             })?;
         let output_bytes = elements
             .checked_mul(dtype.byte_size())

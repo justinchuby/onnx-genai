@@ -3168,6 +3168,7 @@ dependencies = [
  "num-traits",
  "onnx-runtime-einsum-conformance",
  "onnx-runtime-ep-api",
+ "onnx-runtime-ep-nxrt-ops",
  "onnx-runtime-hostmon",
  "onnx-runtime-ir",
  "onnx-runtime-loader",
@@ -3216,6 +3217,7 @@ dependencies = [
  "onnx-runtime-einsum-conformance",
  "onnx-runtime-ep-api",
  "onnx-runtime-ep-cpu",
+ "onnx-runtime-ep-nxrt-ops",
  "onnx-runtime-ir",
  "onnx-runtime-loader",
  "onnx-runtime-memory-api",
@@ -3254,6 +3256,7 @@ dependencies = [
  "libloading 0.8.9",
  "onnx-runtime-ep-api",
  "onnx-runtime-ep-cpu",
+ "onnx-runtime-ep-nxrt-ops",
  "onnx-runtime-ep-plugin",
  "onnx-runtime-ir",
  "onnx-runtime-loader",
@@ -3268,6 +3271,14 @@ dependencies = [
  "prost",
  "rustfft",
  "tempfile",
+]
+
+[[package]]
+name = "onnx-runtime-ep-nxrt-ops"
+version = "0.1.0-dev.6"
+dependencies = [
+ "onnx-runtime-ep-api",
+ "onnx-runtime-ir",
 ]
 
 [[package]]

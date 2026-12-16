@@ -560,3 +560,16 @@ pub fn half_metadata(node: &Node) -> Result<([usize; 2], DataType), &'static str
     }
     Ok((shape, dtype))
 }
+
+/// Optional output dtype declared on a private half-weight projection (defaults to Float32).
+pub fn half_output_dtype(node: &Node) -> Result<DataType, &'static str> {
+    match node.attr("output_dtype") {
+        None => Ok(DataType::Float32),
+        Some(Attribute::Int(code)) => i32::try_from(*code)
+            .ok()
+            .and_then(DataType::from_onnx)
+            .filter(|dtype| *dtype != DataType::Undefined)
+            .ok_or("half projection output_dtype must be a valid ONNX DataType"),
+        Some(_) => Err("half projection output_dtype must be an INT attribute"),
+    }
+}

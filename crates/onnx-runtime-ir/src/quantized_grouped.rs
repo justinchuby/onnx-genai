@@ -29,12 +29,28 @@ pub const INPUT_DTYPES: &[(usize, &[DataType])] = &[
     (3, &[DataType::Float32]),
     (4, &[DataType::Uint8]),
 ];
+pub const FLOAT_COMPUTE_DTYPES: &[DataType] =
+    &[DataType::Float32, DataType::Float16, DataType::BFloat16];
 pub const PACKED_INPUT_DTYPES: &[(usize, &[DataType])] = &[
-    (0, &[DataType::Float32]),
+    (0, FLOAT_COMPUTE_DTYPES),
     (1, &[DataType::Uint8]),
     (2, &[DataType::Int32, DataType::Int64]),
 ];
-pub const OUTPUT_DTYPES: &[(usize, &[DataType])] = &[(0, &[DataType::Float32])];
+pub const PACKED_SWIGLU_INPUT_DTYPES: &[(usize, &[DataType])] = &[
+    (0, FLOAT_COMPUTE_DTYPES),
+    (1, &[DataType::Uint8]),
+    (2, &[DataType::Uint8]),
+    (3, &[DataType::Int32, DataType::Int64]),
+];
+pub const PACKED_EXPERT_MLP_INPUT_DTYPES: &[(usize, &[DataType])] = &[
+    (0, FLOAT_COMPUTE_DTYPES),
+    (1, &[DataType::Uint8]),
+    (2, &[DataType::Uint8]),
+    (3, &[DataType::Uint8]),
+    (4, &[DataType::Int32, DataType::Int64]),
+    (5, FLOAT_COMPUTE_DTYPES),
+];
+pub const OUTPUT_DTYPES: &[(usize, &[DataType])] = &[(0, FLOAT_COMPUTE_DTYPES)];
 
 /// Validate a direct GGUF producer. The caller must prove that the decoded
 /// bank does not escape the region before removing the producer.

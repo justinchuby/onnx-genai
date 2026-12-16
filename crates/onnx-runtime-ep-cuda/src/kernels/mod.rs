@@ -873,12 +873,9 @@ pub(crate) fn build_cuda_registry_for_contract(
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
         Box::new(grouped_matmul::AffineFactory(runtime.clone())),
     );
-    reg.register(
-        OpKey::new(
-            onnx_runtime_ir::quantized_grouped::PACKED_OP,
-            onnx_runtime_ir::RUNTIME_DOMAIN,
-            1,
-        ),
+    onnx_runtime_ep_nxrt_ops::ops::register_private_op(
+        &mut reg,
+        onnx_runtime_ep_nxrt_ops::ops::PrivateOp::PackedGroupedMatMul,
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
         Box::new(grouped_matmul::PackedFactory(runtime.clone())),
     );
@@ -1212,12 +1209,9 @@ pub(crate) fn build_cuda_registry_for_contract(
         onnx_runtime_ep_api::WorkspacePlanning::None,
         Box::new(dequantize_packed::Factory(runtime.clone())),
     );
-    reg.register(
-        OpKey::new(
-            onnx_runtime_ir::dequantize_packed_gather::OP,
-            onnx_runtime_ir::RUNTIME_DOMAIN,
-            1,
-        ),
+    onnx_runtime_ep_nxrt_ops::ops::register_private_op(
+        &mut reg,
+        onnx_runtime_ep_nxrt_ops::ops::PrivateOp::DequantizePackedGather,
         onnx_runtime_ep_api::WorkspacePlanning::None,
         Box::new(dequantize_packed_gather::Factory(runtime.clone())),
     );

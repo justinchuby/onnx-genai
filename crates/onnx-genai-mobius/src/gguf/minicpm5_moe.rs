@@ -229,6 +229,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
                 rotary_layout: RotaryLayout::SplitHalves,
             },
             output_gate: Some(weight(&format!("{stem}.attn_gate"))),
+            extras: crate::models::sequential_hybrid::AttentionExtras::default(),
         };
         let (ffn, width) = if i < dense_count {
             let width = layer_fact("minicpm5_moe.feed_forward_length", None)?;
@@ -285,10 +286,12 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
             )
         };
         layers.push(LayerSources {
-            mixer_norm: format!("{stem}.attn_norm.weight"),
-            ffn_norm: format!("{stem}.ffn_norm.weight"),
-            mixer,
-            ffn,
+            mixer_norm: Some(format!("{stem}.attn_norm.weight")),
+            mixer_post_norm: None,
+            ffn_norm: Some(format!("{stem}.ffn_norm.weight")),
+            ffn_post_norm: None,
+            mixer: Some(mixer),
+            ffn: Some(ffn),
             declared_ffn: Some(width),
         });
     }
@@ -306,6 +309,10 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
             embedding: "token_embd.weight".into(),
             output_norm: "output_norm.weight".into(),
             output,
+            embedding_gain: 1.,
+            residual_gain: 1.,
+            logits_gain: 1.,
+            final_softcap: None,
             tensors,
         },
         layers,

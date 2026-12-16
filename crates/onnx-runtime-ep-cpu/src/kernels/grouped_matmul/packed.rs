@@ -1,12 +1,9 @@
 //! One admitted operation lane for packed grouped output, X rows and routes.
 use super::RouteSource;
 use crate::kernels::{block_quantized_matmul::BlockFormat, packed_projection::IntegerRowDot};
-use crate::{
-    kernels::{
-        host_rows::{Rows, TileRows},
-        typed_workspace::ValueIndexWorkspace,
-    },
-    strided::validate_host_storage,
+use crate::kernels::{
+    host_rows::{Rows, TileRows, validate_float_host_storage},
+    typed_workspace::ValueIndexWorkspace,
 };
 use onnx_runtime_ep_api::{
     DevicePtr, EpError, Kernel, OutputMetadata, Result, TensorMetadata, TensorMut, TensorView,
@@ -114,9 +111,9 @@ impl Packed {
             out.device,
         )
         .with_byte_offset(out.byte_offset);
-        validate_host_storage::<f32>(PACKED_OP, "Y", &view)?;
+        validate_float_host_storage(PACKED_OP, "Y", &view)?;
         let rows = if l.k == 0 {
-            validate_host_storage::<f32>(PACKED_OP, "X", &x[0])?;
+            validate_float_host_storage(PACKED_OP, "X", &x[0])?;
             None
         } else {
             Some(Rows::new(PACKED_OP, "X", &x[0])?)
@@ -588,7 +585,7 @@ impl Packed {
                 }
                 // K==0 reduces to initialized +0 after route validation. No X or
                 // bank values are read, and expert*N is never computed needlessly.
-                crate::dtype::write_dense(&mut y[0], output)
+                crate::dtype::write_dense_f32_narrow(PACKED_OP, &mut y[0], output)
                     .map_err(|e| error(format!("Y publication: {e}")))
             })
         }
@@ -1163,7 +1160,7 @@ impl Kernel for Packed {
             ));
         }
         let row_elements = if l.k == 0 {
-            validate_host_storage::<f32>(PACKED_OP, "X", &inputs[0])?;
+            validate_float_host_storage(PACKED_OP, "X", &inputs[0])?;
             0
         } else {
             let snapshot = Rows::new(PACKED_OP, "X", &inputs[0])?.scratch_len();
