@@ -23,14 +23,14 @@ fn producer(graph: &Graph, value: ValueId) -> Option<&Node> {
     graph.value(value).producer().map(|id| graph.node(id))
 }
 
+fn is_float32_projection(node: &Node) -> bool {
+    onnx_runtime_ir::packed_arithmetic::ActivationArithmetic::from_node(node)
+        == Ok(onnx_runtime_ir::packed_arithmetic::ActivationArithmetic::Float32)
+        && matches!(node.attr("output_dtype"), None | Some(Attribute::Int(1)))
+}
+
 fn projection(graph: &Graph, value: ValueId) -> Option<(Node, Vec<NodeId>, [ValueId; 3])> {
     let node = producer(graph, value)?;
-    if node
-        .attr(onnx_runtime_ir::packed_arithmetic::ATTRIBUTE)
-        .is_some()
-    {
-        return None;
-    }
     let (mut source, packed) = if node.domain() == RUNTIME_DOMAIN
         && node.op_type == PACKED_OP
         && node.version == Some(1)
@@ -43,10 +43,10 @@ fn projection(graph: &Graph, value: ValueId) -> Option<(Node, Vec<NodeId>, [Valu
         return None;
     };
     if packed.outputs() != [Some(value)]
-        // The fused SwiGLU kernels compute float32 activations only; keep a
-        // declared integer projection standalone where it is honored.
-        || onnx_runtime_ir::packed_arithmetic::ActivationArithmetic::from_node(&packed)
-            != Ok(onnx_runtime_ir::packed_arithmetic::ActivationArithmetic::Float32)
+        // The fused SwiGLU/ExpertMlp rewrites compute float32 activations and
+        // emit float32 outputs; keep declared integer arithmetic or non-f32
+        // output_dtype projections standalone so their contracts are preserved.
+        || !is_float32_projection(&packed)
     {
         return None;
     }
@@ -134,6 +134,7 @@ fn gate_up(graph: &Graph, root: &Node) -> Option<ClosedReplacement> {
     if root.domain() == RUNTIME_DOMAIN
         && root.op_type == PACKED_SWIGLU_OP
         && root.version == Some(1)
+        && is_float32_projection(root)
     {
         return Some(ClosedReplacement {
             source_nodes: vec![root.id()],
@@ -407,5 +408,25 @@ mod tests {
             );
             graph.validate().unwrap();
         }
+
+        // Non-Float32 `output_dtype` (e.g. FLOAT16 = 10) must not be silently dropped by fusion.
+        let mut half_out = gated(Some(("float32", 1)));
+        for mut node in half_out.nodes_mut() {
+            if node.op_type == PACKED_OP {
+                node.attributes_mut()
+                    .insert("output_dtype".into(), Attribute::Int(10));
+            }
+        }
+        PackedGroupedSwiGluFusion::selecting(|_| true)
+            .run(&mut half_out, &PassContext::new())
+            .unwrap();
+        assert_eq!(
+            half_out
+                .nodes()
+                .values()
+                .filter(|node| node.op_type == PACKED_SWIGLU_OP)
+                .count(),
+            0
+        );
     }
 }

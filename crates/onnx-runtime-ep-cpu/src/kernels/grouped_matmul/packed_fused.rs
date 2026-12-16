@@ -146,6 +146,19 @@ fn metadata_for(
         .map_err(|detail| EpError::KernelFailed(format!("{op}: {detail}")))
 }
 
+fn validate_float32_arithmetic(op: &str, node: &Node) -> Result<()> {
+    let arithmetic = onnx_runtime_ir::packed_arithmetic::ActivationArithmetic::from_node(node)
+        .map_err(|detail| EpError::KernelFailed(format!("{op}: {detail}")))?;
+    if arithmetic != onnx_runtime_ir::packed_arithmetic::ActivationArithmetic::Float32 {
+        return Err(EpError::KernelFailed(format!(
+            "{op}: activation_arithmetic='{}' is not implemented by CPU fused packed MoE kernels; \
+             select 'float32' with block_layout_version=1 or run standalone PackedGroupedMatMul",
+            arithmetic.name()
+        )));
+    }
+    Ok(())
+}
+
 fn parse_output_dtype(op: &str, node: &Node) -> Result<DataType> {
     match node.attr("output_dtype") {
         None => Ok(DataType::Float32),
@@ -226,6 +239,7 @@ struct PackedSwiGLU {
 
 impl PackedSwiGLU {
     fn from_node(node: &Node) -> Result<Self> {
+        validate_float32_arithmetic(PACKED_SWIGLU_OP, node)?;
         let gate_fmt = parse_format_attr(PACKED_SWIGLU_OP, node, "format")?;
         let up_fmt = parse_format_attr(PACKED_SWIGLU_OP, node, "up_format")?;
         let shape = parse_shape_3d(PACKED_SWIGLU_OP, node, "shape")?;
@@ -371,6 +385,7 @@ struct PackedExpertMlp {
 
 impl PackedExpertMlp {
     fn from_node(node: &Node) -> Result<Self> {
+        validate_float32_arithmetic(PACKED_EXPERT_MLP_OP, node)?;
         let gate_fmt = parse_format_attr(PACKED_EXPERT_MLP_OP, node, "format")?;
         let up_fmt = parse_format_attr(PACKED_EXPERT_MLP_OP, node, "up_format")?;
         let down_fmt = parse_format_attr(PACKED_EXPERT_MLP_OP, node, "down_format")?;
@@ -816,6 +831,47 @@ mod tests {
                     1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0, 4.0, 4.0, 4.0, 4.0
                 ]
             );
+        }
+    }
+
+    #[test]
+    fn cpu_fused_packed_moe_rejects_declared_integer_arithmetic() {
+        for (name, layout, ok) in [("float32", 1, true), ("q8_0", 2, false), ("q8_k", 3, false)] {
+            let mut swiglu = make_swiglu_node(2, 4, 32);
+            swiglu.attributes.insert(
+                onnx_runtime_ir::packed_arithmetic::ATTRIBUTE.into(),
+                Attribute::String(name.as_bytes().to_vec()),
+            );
+            swiglu.attributes.insert(
+                onnx_runtime_ir::packed_arithmetic::LAYOUT_ATTRIBUTE.into(),
+                Attribute::Int(layout),
+            );
+            assert_eq!(
+                PackedSwiGLUFactory
+                    .unsupported_reason(&swiglu, 1, &[], &[])
+                    .is_none(),
+                ok,
+                "PackedSwiGLU({name})"
+            );
+            assert_eq!(PackedSwiGLU::from_node(&swiglu).is_ok(), ok);
+
+            let mut mlp = make_expert_mlp_node(2, 32, 32, 4, 1);
+            mlp.attributes.insert(
+                onnx_runtime_ir::packed_arithmetic::ATTRIBUTE.into(),
+                Attribute::String(name.as_bytes().to_vec()),
+            );
+            mlp.attributes.insert(
+                onnx_runtime_ir::packed_arithmetic::LAYOUT_ATTRIBUTE.into(),
+                Attribute::Int(layout),
+            );
+            assert_eq!(
+                PackedExpertMlpFactory
+                    .unsupported_reason(&mlp, 1, &[], &[])
+                    .is_none(),
+                ok,
+                "PackedExpertMlp({name})"
+            );
+            assert_eq!(PackedExpertMlp::from_node(&mlp).is_ok(), ok);
         }
     }
 }
