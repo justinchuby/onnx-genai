@@ -59,6 +59,7 @@ mod prefix_window;
 mod request_bindings;
 pub(crate) mod resident;
 pub(crate) mod sequence_state;
+pub mod static_kv_dual;
 pub use fixed_capacity_import::FixedCapacityHostDecoder;
 pub(crate) use parameter_bindings::{
     NativeLowRankFactors, NativeParameterResolver, NativeParameterTarget,
@@ -67,6 +68,9 @@ pub(crate) use request_bindings::NativeParameterBindingCheckpoint;
 pub use request_bindings::{
     NativeConditioningIdentity, NativeRequestBindingScope, NativeRequestBindings,
     NativeRequestInputValues,
+};
+pub use static_kv_dual::{
+    StaticKvDualGraphConfig, StaticKvDualGraphDecoder, StaticKvDualStats, StaticKvModelSource,
 };
 pub(crate) mod node_state;
 pub(crate) use node_state::NativeNodeState;

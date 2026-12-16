@@ -205,6 +205,25 @@ impl NativePluginSpec {
     pub fn options(&self) -> &PluginSessionOptions {
         &self.options
     }
+
+    /// Return a copy of this spec modifying only standard ORT `EPContext`
+    /// cache-serialization entries (`ep.context_enable`,
+    /// `ep.context_file_path`), preserving all trusted profile and FFI safety
+    /// invariants.
+    pub fn with_ep_context_options(&self, enable: bool, file_path: Option<&Path>) -> Result<Self> {
+        let mut options = self
+            .options
+            .without_entries(&["ep.context_enable", "ep.context_file_path"]);
+        if enable {
+            options = options.with_entry("ep.context_enable", "1")?;
+            if let Some(path) = file_path {
+                options = options.with_entry("ep.context_file_path", &path.to_string_lossy())?;
+            }
+        }
+        let mut next = self.clone();
+        next.options = options;
+        Ok(next)
+    }
 }
 
 /// A Native plugin spec that can only describe strict whole-session Device

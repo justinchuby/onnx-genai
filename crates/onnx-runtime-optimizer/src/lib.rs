@@ -44,6 +44,7 @@ pub mod grouped_matmul;
 pub mod linear_attention_readout;
 pub mod packed_matmul;
 mod pass;
+pub mod qdq_lowering;
 pub mod quantized_grouped;
 pub mod quantized_matmul;
 pub mod rank_histogram;

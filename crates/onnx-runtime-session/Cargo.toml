@@ -41,10 +41,10 @@ half = { workspace = true }
 smallvec = { workspace = true }
 libloading = { workspace = true }
 prost = { workspace = true }
+sha2 = { workspace = true }
 
 [dev-dependencies]
 # Cold benchmark bank provenance only; never part of timed Session.run.
-sha2 = { workspace = true }
 serde_json = { workspace = true }
 libc = "0.2"
 onnx-runtime-hostmon = { workspace = true }

@@ -89,6 +89,58 @@ impl PluginSessionOptions {
         self.entries.get(&key)?.to_str().ok()
     }
 
+    /// Iterate over all validated UTF-8 session config entries in sorted key order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.entries
+            .iter()
+            .filter_map(|(k, v)| Some((k.to_str().ok()?, v.to_str().ok()?)))
+    }
+
+    /// Iterate over all validated UTF-8 `nxrt.pre_factory.*` entries (with
+    /// prefix stripped) in sorted key order.
+    pub fn pre_factory_iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.pre_factory
+            .iter()
+            .filter_map(|(k, v)| Some((k.to_str().ok()?, v.to_str().ok()?)))
+    }
+
+    /// Return a cloned options map with `key` inserted or overwritten.
+    pub fn with_entry(&self, key: &str, value: &str) -> Result<Self> {
+        if key.is_empty() {
+            return Err(EpError::KernelFailed(
+                "plugin session configuration has an empty key; provide a nonempty UTF-8 key"
+                    .into(),
+            ));
+        }
+        let key = CString::new(key).map_err(|_| {
+            EpError::KernelFailed(
+                "plugin session configuration key contains NUL; use a NUL-free UTF-8 key".into(),
+            )
+        })?;
+        let value = CString::new(value).map_err(|_| {
+            EpError::KernelFailed(
+                "plugin session configuration value contains NUL; use a NUL-free UTF-8 value"
+                    .into(),
+            )
+        })?;
+        let mut next = self.clone();
+        Arc::make_mut(&mut next.entries).insert(key, value);
+        Ok(next)
+    }
+
+    /// Return a cloned options map with any listed keys removed.
+    #[must_use]
+    pub fn without_entries(&self, keys: &[&str]) -> Self {
+        let mut next = self.clone();
+        let map = Arc::make_mut(&mut next.entries);
+        for &key in keys {
+            if let Ok(c) = CString::new(key) {
+                map.remove(&c);
+            }
+        }
+        next
+    }
+
     pub(super) fn with_staged_marker(mut self, enabled: bool) -> Self {
         if !enabled && !self.entries.contains_key(STAGED_DEVICE_PARTITIONS) {
             return self;

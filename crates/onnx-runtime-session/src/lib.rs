@@ -27,6 +27,10 @@ use onnx_runtime_tracer::{Args, SpanGuard};
 pub use epcontext::{
     CompiledPartition, EpContextPlacement, dump_session_ep_context, load_ep_context_nodes,
 };
+pub use epcontext_cache::{
+    EpContextCacheEntry, EpContextCacheKey, EpContextCacheLookup, EpContextDiskCache,
+    compat_sidecar_path, compute_model_fingerprint,
+};
 pub use error::SessionError;
 pub use executor::{
     ActivationMemoryPlanStats, CacheStats, CaptureDecline, CaptureDeclineReport, CapturePathKind,
@@ -107,6 +111,7 @@ pub struct SessionBufferAllocation<'a> {
 }
 
 mod epcontext;
+pub mod epcontext_cache;
 mod executor;
 mod external_tensor_binding;
 mod fp16_decode;
@@ -664,6 +669,7 @@ type Provider = std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>;
 ///
 /// The first provider is mandatory. The session never discovers additional
 /// providers; the standalone CPU fallback follows the explicitly configured list.
+#[derive(Clone)]
 pub struct ExecutionProviderOrder {
     primary: Provider,
     additional: Vec<Provider>,
@@ -736,6 +742,13 @@ pub struct PreparedSessionModel {
     metadata: ModelMetadata,
 }
 
+impl PreparedSessionModel {
+    /// Inspect the prepared IR graph before shape specialization or EP compilation.
+    pub fn graph(&self) -> &onnx_runtime_ir::Graph {
+        &self.graph
+    }
+}
+
 enum ModelSource {
     Path(PathBuf),
     Bytes(Vec<u8>),
@@ -781,6 +794,7 @@ pub struct SessionBuilder {
     cpu_fallback_provider: Option<std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>>,
     warmup_shapes: Vec<WarmupShape>,
     decode_precision: DecodePrecision,
+    ep_context_cache_dir: Option<PathBuf>,
     options: HashMap<String, String>,
 }
 
@@ -982,6 +996,20 @@ impl SessionBuilder {
 
     pub fn warmup(mut self, shapes: Vec<WarmupShape>) -> Self {
         self.warmup_shapes = shapes;
+        self
+    }
+
+    /// Enable optional host-side `EPContext` disk caching in `dir`.
+    ///
+    /// When the primary provider is a [`PluginExecutionProvider`], `nxrt`
+    /// hashes the specialized graph topology, resolved static shapes,
+    /// initializers, and plugin options into a SHA-256 fingerprint, delegates
+    /// compatibility validation (`ValidateCompiledModelCompatibilityInfo`) and
+    /// binary serialization (`ep.context_enable=1` + `ep.context_file_path`)
+    /// to the plugin EP, and reloads cached `*_ctx.onnx` files on subsequent
+    /// runs.
+    pub fn ep_context_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.ep_context_cache_dir = Some(dir.into());
         self
     }
 
@@ -1315,6 +1343,63 @@ impl SessionBuilder {
 
         // Optimize stage. Off by default; only runs when a level is selected.
         optimize_graph(&mut graph, level)?;
+
+        let mut providers = providers;
+        if let Some(cache_dir) = self.ep_context_cache_dir.as_deref()
+            && parameter_inputs.is_empty()
+            && !graph
+                .nodes()
+                .values()
+                .any(|n| n.op_type == "EPContext" && n.domain() == "com.microsoft")
+            && let Some(plugin) = providers
+                .primary
+                .as_any()
+                .and_then(|any| any.downcast_ref::<PluginExecutionProvider>())
+            && plugin.spec().options().get("ep.context_enable") != Some("1")
+        {
+            let key = epcontext_cache::compute_model_fingerprint(&graph, &weights, plugin.spec())?;
+            let cache = epcontext_cache::EpContextDiskCache::new(cache_dir);
+            let lookup = cache.lookup(
+                &key,
+                plugin.library().ok(),
+                plugin.spec().registration(),
+                plugin.spec().profile(),
+            );
+            let write_target = match lookup {
+                epcontext_cache::EpContextCacheLookup::Hit(ctx_path) => {
+                    if let Ok(reload_ep) = plugin.without_ep_context_dump() {
+                        let mut reload_providers = providers.clone();
+                        reload_providers.primary = std::sync::Arc::new(reload_ep);
+                        let mut reload_builder = SessionBuilder::new()
+                            .model(&ctx_path)
+                            .execution_providers(reload_providers)
+                            .load_limits(self.load_limits)
+                            .runtime_policy(self.runtime_policy)
+                            .warmup(self.warmup_shapes.clone());
+                        if let Some(storage) = self.sibling_storage.clone() {
+                            reload_builder = reload_builder.sibling_executor_storage(storage);
+                        }
+                        if let Some(cpu) = self.cpu_fallback_provider.clone() {
+                            reload_builder = reload_builder.cpu_fallback_provider(cpu);
+                        }
+                        reload_builder.execution_resources = self.execution_resources.clone();
+                        if let Ok(cached_session) = reload_builder.build() {
+                            return Ok((cached_session, parameter_inputs));
+                        }
+                    }
+                    // Cached entry failed to load (e.g. corrupt file or driver
+                    // upgrade rejected it); fall back to fresh compile.
+                    let _ = std::fs::remove_file(&ctx_path);
+                    let _ = std::fs::remove_file(epcontext_cache::compat_sidecar_path(&ctx_path));
+                    ctx_path
+                }
+                epcontext_cache::EpContextCacheLookup::Miss(entry) => entry.ctx_onnx_path,
+            };
+            let dump_ep = plugin
+                .with_ep_context_cache_target(&write_target)
+                .map_err(SessionError::Ep)?;
+            providers.primary = std::sync::Arc::new(dump_ep);
+        }
 
         let original_weights = std::sync::Arc::clone(&weights);
         let mut session = InferenceSession::from_parts_with_model_path(

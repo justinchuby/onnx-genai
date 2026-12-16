@@ -28,6 +28,12 @@ pub(crate) const PLUGIN_FUSED_OP: &str = "NativePluginFused";
 pub(crate) const PLUGIN_FUSED_DOMAIN: &str = onnx_runtime_ir::RUNTIME_DOMAIN;
 const FUSION_ID_ATTR: &str = "native_plugin_fusion_id";
 
+#[derive(Clone, Debug)]
+enum EpContextOverride {
+    DumpTo(std::path::PathBuf),
+    SuppressDump,
+}
+
 /// A native execution provider that dispatches plugin-claimed fused subgraphs
 /// through the Native plugin bridge with the placement policy of its spec.
 pub struct PluginExecutionProvider {
@@ -35,6 +41,7 @@ pub struct PluginExecutionProvider {
     identity: Arc<PluginIdentity>,
     function_matcher: std::sync::OnceLock<Option<PluginFunctionMatcher>>,
     fusion_min_net_score: i64,
+    ep_context_override: Option<EpContextOverride>,
 }
 
 struct PluginFunctionMatcher {
@@ -339,6 +346,7 @@ impl PluginExecutionProvider {
             }),
             function_matcher: std::sync::OnceLock::new(),
             fusion_min_net_score: 0,
+            ep_context_override: None,
         })
     }
 
@@ -348,6 +356,49 @@ impl PluginExecutionProvider {
     pub fn with_fusion_min_net_score(mut self, min_net_score: i64) -> Self {
         self.fusion_min_net_score = min_net_score;
         self
+    }
+
+    /// Return this provider's immutable plugin configuration.
+    pub fn spec(&self) -> &NativePluginSpec {
+        &self.identity.spec
+    }
+
+    /// Return the lazily opened plugin image for compatibility queries.
+    pub fn library(&self) -> onnx_runtime_ep_api::Result<&PluginLibrary> {
+        self.identity.library()
+    }
+
+    /// Clone this provider configured to dump an `EPContext` model to `ctx_path`
+    /// while preserving the exact `Arc<PluginIdentity>` for resident invocation.
+    pub fn with_ep_context_cache_target(
+        &self,
+        ctx_path: &std::path::Path,
+    ) -> onnx_runtime_ep_api::Result<Self> {
+        let _ = self
+            .identity
+            .spec
+            .with_ep_context_options(true, Some(ctx_path))?;
+        Ok(Self {
+            cpu: self.cpu.clone(),
+            identity: self.identity.clone(),
+            function_matcher: std::sync::OnceLock::new(),
+            fusion_min_net_score: self.fusion_min_net_score,
+            ep_context_override: Some(EpContextOverride::DumpTo(ctx_path.to_path_buf())),
+        })
+    }
+
+    /// Clone this provider with `ep.context_enable` and `ep.context_file_path`
+    /// cleared while preserving `Arc<PluginIdentity>` so reloading a cached
+    /// `*_ctx.onnx` never overwrites it or breaks resident invocation.
+    pub fn without_ep_context_dump(&self) -> onnx_runtime_ep_api::Result<Self> {
+        let _ = self.identity.spec.with_ep_context_options(false, None)?;
+        Ok(Self {
+            cpu: self.cpu.clone(),
+            identity: self.identity.clone(),
+            function_matcher: std::sync::OnceLock::new(),
+            fusion_min_net_score: self.fusion_min_net_score,
+            ep_context_override: Some(EpContextOverride::SuppressDump),
+        })
     }
 
     /// Discover the optional shared allocator attached to this provider's
@@ -797,6 +848,10 @@ impl ExecutionProvider for PluginExecutionProvider {
         !self.allows_cpu_fallback()
     }
 
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     fn handles_ep_context_in_custom_passes(&self) -> bool {
         true
     }
@@ -815,6 +870,7 @@ impl ExecutionProvider for PluginExecutionProvider {
             cpu: self.cpu.clone(),
             function_matcher: self.identity.function_matcher(),
             min_net_score: self.fusion_min_net_score,
+            ep_context_override: self.ep_context_override.clone(),
         }));
         if allow_cpu_fallback {
             passes.extend(self.cpu.custom_passes());
@@ -828,6 +884,7 @@ struct PluginFusionPass {
     identity: Arc<PluginIdentity>,
     function_matcher: Option<PluginFunctionMatcher>,
     min_net_score: i64,
+    ep_context_override: Option<EpContextOverride>,
 }
 
 #[derive(Clone, Debug)]
@@ -1055,7 +1112,26 @@ impl OptimizationPass for PluginFusionPass {
         }
         use onnx_runtime_ep_api::abi::PluginClaimRequirement;
         const MAX_EXCLUSIVE_MODEL_FUNCTION_EXPANSION_ROUNDS: usize = 8;
-        let spec = &self.identity.spec;
+        let overridden_spec;
+        let spec = match &self.ep_context_override {
+            Some(EpContextOverride::DumpTo(path)) => {
+                overridden_spec = self
+                    .identity
+                    .spec
+                    .with_ep_context_options(true, Some(path))
+                    .map_err(|error| OptimizerError::Fusion(error.to_string()))?;
+                &overridden_spec
+            }
+            Some(EpContextOverride::SuppressDump) => {
+                overridden_spec = self
+                    .identity
+                    .spec
+                    .with_ep_context_options(false, None)
+                    .map_err(|error| OptimizerError::Fusion(error.to_string()))?;
+                &overridden_spec
+            }
+            None => &self.identity.spec,
+        };
         let allow_cpu_fallback = spec.profile().allows_cpu_fallback();
         let staged_partitions = matches!(spec.profile(), NativePluginProfile::StagedDevice(_));
         let library = self
@@ -1072,6 +1148,7 @@ impl OptimizationPass for PluginFusionPass {
             onnx_runtime_ep_api::abi::SubgraphClaim,
             onnx_runtime_ep_api::abi::PluginEpContextNode,
         )> = Vec::new();
+        let mut final_compat_info: Option<String> = None;
         for round in 0..=MAX_EXCLUSIVE_MODEL_FUNCTION_EXPANSION_ROUNDS {
             let has_model_function_calls = crate::hetero::contains_model_function_calls(graph);
             let can_expand_declined_functions = !allow_cpu_fallback
@@ -1258,6 +1335,7 @@ impl OptimizationPass for PluginFusionPass {
             }
             final_groups = groups;
             final_ep_context = staged_ep_context;
+            final_compat_info = plan.compatibility_info().map(str::to_owned);
             break;
         }
         let groups = final_groups;
@@ -1273,6 +1351,7 @@ impl OptimizationPass for PluginFusionPass {
                 spec.options().get("ep.context_file_path"),
                 ctx.model_path(),
                 ctx.initializer_resolver(),
+                final_compat_info.as_deref(),
             )
             .map_err(|err| {
                 OptimizerError::Fusion(format!("write plugin EPContext model: {err}"))
@@ -1328,6 +1407,7 @@ fn write_plugin_ep_context_model(
     explicit_path: Option<&str>,
     model_path: Option<&std::path::Path>,
     initializer_resolver: Option<&dyn onnx_runtime_ir::graph_rewrite::InitializerResolver>,
+    compatibility_info: Option<&str>,
 ) -> std::result::Result<(), String> {
     let out_path = if let Some(path) = explicit_path.filter(|p| !p.is_empty()) {
         std::path::PathBuf::from(path)
@@ -1474,7 +1554,35 @@ fn write_plugin_ep_context_model(
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("create dir '{}': {e}", parent.display()))?;
     }
-    std::fs::write(&out_path, bytes).map_err(|e| format!("write '{}': {e}", out_path.display()))?;
+    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique_tmp = |target: &std::path::Path| -> std::path::PathBuf {
+        let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut os = target.as_os_str().to_os_string();
+        os.push(format!(".tmp.{}.{seq}", std::process::id()));
+        std::path::PathBuf::from(os)
+    };
+    // Publish `.compat` atomically BEFORE publishing `*_ctx.onnx` so any reader
+    // that observes `*_ctx.onnx` sees its matching compatibility metadata.
+    if let Some(compat) = compatibility_info.filter(|s| !s.is_empty()) {
+        let compat_path = crate::epcontext_cache::compat_sidecar_path(&out_path);
+        let compat_tmp = unique_tmp(&compat_path);
+        if std::fs::write(&compat_tmp, compat.as_bytes()).is_ok()
+            && std::fs::rename(&compat_tmp, &compat_path).is_err()
+        {
+            let _ = std::fs::remove_file(&compat_tmp);
+        }
+    }
+    let tmp_path = unique_tmp(&out_path);
+    std::fs::write(&tmp_path, bytes)
+        .map_err(|e| format!("write temp '{}': {e}", tmp_path.display()))?;
+    std::fs::rename(&tmp_path, &out_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!(
+            "rename '{}' -> '{}': {e}",
+            tmp_path.display(),
+            out_path.display()
+        )
+    })?;
     Ok(())
 }
 

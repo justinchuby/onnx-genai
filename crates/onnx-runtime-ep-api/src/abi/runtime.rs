@@ -175,6 +175,13 @@ impl PluginRuntime {
         Ok(())
     }
 
+    pub(super) fn create_factory_only(
+        library: &super::PluginLibrary,
+        registration_name: Option<&CStr>,
+    ) -> Result<Self> {
+        Self::create_factory(library, registration_name)
+    }
+
     fn create_factory(
         library: &super::PluginLibrary,
         registration_name: Option<&CStr>,

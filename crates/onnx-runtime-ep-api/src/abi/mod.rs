@@ -386,6 +386,20 @@ pub struct SubgraphClaim {
     pub meta_def: Option<String>,
 }
 
+/// Result of asking an ORT plugin EP factory whether a cached `EPContext`
+/// compatibility string is still valid for the current hardware/driver/SDK.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PluginModelCompatibility {
+    /// Cached model is optimal for the current device/EP.
+    Optimal,
+    /// Cached model can still run, though recompiling may improve performance.
+    PreferRecompilation,
+    /// Cached model is not compatible and must be recompiled.
+    Unsupported,
+    /// Plugin factory does not implement `ValidateCompiledModelCompatibilityInfo`.
+    Unavailable,
+}
+
 /// Metadata for a single `com.microsoft::EPContext` node emitted by an ORT
 /// plugin EP during `OrtEp::Compile` when `ep.context_enable=1`.
 #[derive(Clone, Debug)]
@@ -410,6 +424,7 @@ pub struct PluginExecutionPlan {
     inner: Arc<PluginRuntime>,
     kernels: Vec<Arc<PluginKernelShared>>,
     ep_context_nodes: Vec<Option<PluginEpContextNode>>,
+    compatibility_info: Option<String>,
 }
 
 /// A pinned native plugin image shared by one provider's compile and allocation paths.
@@ -583,6 +598,60 @@ impl PluginLibrary {
             });
         }
         shared_tensor::PluginSharedTensorAllocator::from_image(&self.image, registration)
+    }
+
+    /// Ask the plugin's `OrtEpFactory::ValidateCompiledModelCompatibilityInfo`
+    /// whether a previously cached `EPContext` compatibility string is valid on
+    /// this device/driver/SDK, passing the exact hardware descriptor used by
+    /// `CreateEp` for `profile`. Returns [`PluginModelCompatibility::Unavailable`]
+    /// when the factory does not implement the hook or when the profile's
+    /// hardware descriptor is not statically known.
+    pub fn validate_compiled_model_compatibility(
+        &self,
+        registration: Option<&CStr>,
+        profile: &NativePluginProfile,
+        compatibility_info: &str,
+    ) -> Result<PluginModelCompatibility> {
+        let hw_device = match profile {
+            NativePluginProfile::Host(_) => device::cpu_hardware_device(),
+            _ => return Ok(PluginModelCompatibility::Unavailable),
+        };
+        let compat_c = CString::new(compatibility_info).map_err(|_| EpError::EpLoadFailed {
+            path: self.path.clone(),
+            reason: "compiled model compatibility string contains an interior NUL byte".into(),
+        })?;
+        let runtime = PluginRuntime::create_factory_only(self, registration)?;
+        if unsafe { (*runtime.factory).ort_version_supported } < 23 {
+            return Ok(PluginModelCompatibility::Unavailable);
+        }
+        let Some(validate) = (unsafe { (*runtime.factory).ValidateCompiledModelCompatibilityInfo })
+        else {
+            return Ok(PluginModelCompatibility::Unavailable);
+        };
+        let hardware = [hw_device];
+        let mut compat = ort::OrtCompiledModelCompatibility_EP_NOT_APPLICABLE;
+        let status = unsafe {
+            validate(
+                runtime.factory,
+                hardware.as_ptr(),
+                hardware.len(),
+                compat_c.as_ptr(),
+                &mut compat,
+            )
+        };
+        if !status.is_null() {
+            host::release_status(status);
+            return Ok(PluginModelCompatibility::Unsupported);
+        }
+        Ok(match compat {
+            ort::OrtCompiledModelCompatibility_EP_SUPPORTED_OPTIMAL => {
+                PluginModelCompatibility::Optimal
+            }
+            ort::OrtCompiledModelCompatibility_EP_SUPPORTED_PREFER_RECOMPILATION => {
+                PluginModelCompatibility::PreferRecompilation
+            }
+            _ => PluginModelCompatibility::Unsupported,
+        })
     }
 }
 
@@ -1072,6 +1141,7 @@ impl PluginExecutionPlan {
                         inner: Arc::new(runtime),
                         kernels: Vec::new(),
                         ep_context_nodes: Vec::new(),
+                        compatibility_info: None,
                     },
                 ));
             }
@@ -1219,6 +1289,22 @@ impl PluginExecutionPlan {
                         .into(),
             });
         }
+        let compatibility_info = if unsafe { (*runtime.ep).ort_version_supported } >= 23 {
+            unsafe { (*runtime.ep).GetCompiledModelCompatibilityInfo }.and_then(|get_compat| {
+                let ptr = unsafe { get_compat(runtime.ep, host.as_ort_graph()) };
+                if ptr.is_null() {
+                    None
+                } else {
+                    unsafe { CStr::from_ptr(ptr) }
+                        .to_str()
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                }
+            })
+        } else {
+            None
+        };
         let inner = Arc::new(runtime);
         let semantic_api = semantic_state::load(inner.lib.as_ref());
         let mut kernels = Vec::with_capacity(infos.len());
@@ -1268,6 +1354,7 @@ impl PluginExecutionPlan {
                 inner,
                 kernels,
                 ep_context_nodes: captured_ep_context_nodes,
+                compatibility_info,
             },
         ))
     }
@@ -1283,6 +1370,12 @@ impl PluginExecutionPlan {
     /// with the compiled claims.
     pub fn ep_context_nodes(&self) -> &[Option<PluginEpContextNode>] {
         &self.ep_context_nodes
+    }
+
+    /// Opaque compiled-model compatibility string returned by
+    /// `OrtEp::GetCompiledModelCompatibilityInfo`, if implemented by the plugin.
+    pub fn compatibility_info(&self) -> Option<&str> {
+        self.compatibility_info.as_deref()
     }
 
     /// Number of fused subgraph compute calls observed through this plan.

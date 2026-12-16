@@ -171,6 +171,7 @@ pub use native_decode::{
     NATIVE_SESSION_INCREMENTAL_PREFILL_TEST_HITS, NativeDecodeCudaOptions, NativeDecodeExtent,
     NativeDecodeMetadataRefusal, NativeDecodeSession, NativeExternalKvDecoder,
     NativeRecurrentSnapshot, NativeStateOperation, NativeStateOperationRefusal,
+    StaticKvDualGraphConfig, StaticKvDualGraphDecoder, StaticKvDualStats, StaticKvModelSource,
     compressed_state_map_lookups, native_cuda_provider_construction_attempts,
 };
 pub use native_decode_device::{
