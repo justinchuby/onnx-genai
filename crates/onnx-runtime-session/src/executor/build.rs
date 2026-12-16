@@ -2087,6 +2087,7 @@ impl Executor {
             string_initializers,
             string_values: HashMap::new(),
             buffer_shapes,
+            buffer_logical_lens: FastMap::default(),
             has_unknown_rank: value_shapes.iter().any(|(vid, shape)| {
                 shape.is_none()
                     && !sequence_values.contains(vid)

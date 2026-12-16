@@ -432,7 +432,7 @@ impl OptimizationPass for CpuBlockQuantizedBiasFusion {
                 let Some(bqmm_id) = graph.value(proj_out).producer() else {
                     continue;
                 };
-                let Some(bqmm) = ParsedFp32Bqmm::parse(graph, bqmm_id) else {
+                let Some(bqmm) = ParsedFp32Bqmm::parse_bank(graph, bqmm_id) else {
                     continue;
                 };
                 // Folding Add into BlockQuantizedMatMul eliminates the intermediate
@@ -455,7 +455,9 @@ impl OptimizationPass for CpuBlockQuantizedBiasFusion {
             let mut updated = graph.node(bqmm.node_id).clone();
             updated.set_inputs(vec![Some(bqmm.x), Some(bqmm.w), Some(bias_val)]);
             updated.set_outputs(vec![Some(add_out)]);
-            stamp_canonical_fp32_attrs(&mut updated.attributes, bqmm.stream_decoded_rows);
+            if bqmm.arithmetic == ActivationArithmetic::Float32 {
+                stamp_canonical_fp32_attrs(&mut updated.attributes, bqmm.stream_decoded_rows);
+            }
             graph.replace_node(bqmm.node_id, updated);
             graph.remove_node(add_id);
             graph.gc_value_if_orphan(bqmm.y);
@@ -2517,6 +2519,58 @@ mod tests {
                 sib_graph.nodes().len(),
                 1,
                 "{dtype:?}: streamed Sibling MultiMatMul should fuse"
+            );
+        }
+    }
+
+    #[test]
+    fn bias_fusion_folds_const_f32_bias_into_q8_0_and_q8_k_preserving_arithmetic() {
+        let ctx = PassContext::new();
+        for (fmt, arith_bytes, expected_arith) in [
+            (
+                b"gguf:q5_0".as_slice(),
+                b"q8_0".as_slice(),
+                ActivationArithmetic::Q8_0,
+            ),
+            (
+                b"gguf:q4_k".as_slice(),
+                b"q8_k".as_slice(),
+                ActivationArithmetic::Q8K,
+            ),
+        ] {
+            let mut graph = Graph::new();
+            let x = graph.create_value(DataType::Float32, static_shape([1, 256]));
+            graph.add_input(x);
+            let w = add_packed_init(&mut graph, 32, 256, fmt);
+            let bias = add_f32_init(&mut graph, &[32]);
+            let y0 = emit_bqmm(
+                &mut graph,
+                x,
+                w,
+                256,
+                32,
+                fmt,
+                Some(arith_bytes),
+                static_shape([1, 32]),
+            );
+            let y1 = graph.create_value(DataType::Float32, static_shape([1, 32]));
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "Add",
+                vec![Some(y0), Some(bias)],
+                vec![y1],
+            ));
+            graph.add_output(y1);
+
+            CpuBlockQuantizedBiasFusion.run(&mut graph, &ctx).unwrap();
+            assert_eq!(graph.nodes().len(), 1);
+            let (_, node) = graph.nodes().iter().next().unwrap();
+            assert_eq!(node.op_type, "BlockQuantizedMatMul");
+            assert_eq!(node.inputs(), vec![Some(x), Some(w), Some(bias)]);
+            assert_eq!(node.outputs(), vec![Some(y1)]);
+            assert_eq!(
+                ActivationArithmetic::from_node(node).unwrap(),
+                expected_arith
             );
         }
     }

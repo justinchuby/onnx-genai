@@ -456,6 +456,7 @@ impl Executor {
         }
         if let Some(buffer) = self.buffers.remove(&vid) {
             self.buffer_shapes.remove(&vid);
+            self.buffer_logical_lens.remove(&vid);
             let _ = self.ep.deallocate(buffer);
         }
     }
@@ -862,6 +863,7 @@ impl Executor {
             expert_region_candidates: &self.expert_region_candidates,
             buffers: &mut self.buffers,
             buffer_shapes: &mut self.buffer_shapes,
+            buffer_logical_lens: &mut self.buffer_logical_lens,
             shared_buffers: &mut self.shared_buffers,
             views_meta: &mut self.views,
             pinned: &mut self.pinned,
@@ -1310,6 +1312,7 @@ impl Executor {
         let output_views_scratch = self.scratch_output_views.take_for();
         let mut outs = build_output_bindings_into(
             ctx.buffers,
+            ctx.buffer_logical_lens,
             outputs,
             &output_shapes,
             &out_strides,
@@ -1945,7 +1948,12 @@ impl Executor {
                 } else {
                     TensorBacking::Opaque
                 };
-                (buf.len(), buf.as_ptr(), buf.device(), backing, None)
+                let logical_len = self
+                    .buffer_logical_lens
+                    .get(&root)
+                    .copied()
+                    .unwrap_or_else(|| buf.len());
+                (logical_len, buf.as_ptr(), buf.device(), backing, None)
             } else if view.is_none()
                 && self.graph.initializers().contains_key(&vid)
                 && self
@@ -2127,10 +2135,16 @@ impl Executor {
             return Some(tensor.as_bytes().to_vec());
         }
         if let Some(limit) = max_bytes {
-            if let Some(view) = self.views.get(&vid)
-                && self.buffers.get(&view.source)?.len() > limit
-            {
-                return None;
+            if let Some(view) = self.views.get(&vid) {
+                let root_buf = self.buffers.get(&view.source)?;
+                let root_len = self
+                    .buffer_logical_lens
+                    .get(&view.source)
+                    .copied()
+                    .unwrap_or_else(|| root_buf.len());
+                if root_len > limit {
+                    return None;
+                }
             }
             if self
                 .seq_elem_values
@@ -2158,8 +2172,10 @@ fn build_output_bindings<'o>(
     output_dtypes: &[DataType],
     external: &ExternalBindings<'_>,
 ) -> Result<Vec<TensorMut<'o>>> {
+    let empty_logical_lens = FastMap::default();
     build_output_bindings_into(
         buffers,
+        &empty_logical_lens,
         outputs,
         output_shapes,
         out_strides,
@@ -2169,8 +2185,10 @@ fn build_output_bindings<'o>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_output_bindings_into<'o>(
     buffers: &mut FastMap<ValueId, DeviceBuffer>,
+    buffer_logical_lens: &FastMap<ValueId, usize>,
     outputs: &[ValueId],
     output_shapes: &'o [Vec<usize>],
     out_strides: &'o [SmallVec<[i64; 6]>],
@@ -2190,7 +2208,11 @@ fn build_output_bindings_into<'o>(
             let buffer = buffers.get_mut(&vid).ok_or_else(|| {
                 SessionError::Internal(format!("missing buffer for output value#{}; allocate its resolved output backing before binding kernel views", vid.0))
             })?;
-            (buffer.as_mut_ptr(), buffer.len(), buffer.device())
+            let logical_len = buffer_logical_lens
+                .get(&vid)
+                .copied()
+                .unwrap_or_else(|| buffer.len());
+            (buffer.as_mut_ptr(), logical_len, buffer.device())
         };
         view_bounds(
             &output_shapes[index],
@@ -2339,6 +2361,7 @@ struct KernelDispatchContext<'a> {
         &'a HashMap<ValueId, onnx_runtime_ir::weight_layout::WeightRegionCatalog>,
     buffers: &'a mut FastMap<ValueId, DeviceBuffer>,
     buffer_shapes: &'a mut FastMap<ValueId, Vec<usize>>,
+    buffer_logical_lens: &'a mut FastMap<ValueId, usize>,
     shared_buffers: &'a mut FastMap<ValueId, Arc<TensorBackingOwner>>,
     views_meta: &'a mut FastMap<ValueId, ValueView>,
     pinned: &'a mut FastSet<ValueId>,
@@ -2379,10 +2402,16 @@ impl KernelDispatchContext<'_> {
             ))
         })?;
         self.buffer_shapes.remove(&input);
+        let input_logical_len = self.buffer_logical_lens.remove(&input);
         if let Some(old) = self.buffers.remove(&output) {
             self.ep.deallocate(old)?;
         }
         self.shared_buffers.remove(&output);
+        if let Some(len) = input_logical_len {
+            self.buffer_logical_lens.insert(output, len);
+        } else {
+            self.buffer_logical_lens.remove(&output);
+        }
         self.buffers.insert(output, buffer);
         self.buffer_shapes.insert(output, output_shape.to_vec());
         Ok(())
@@ -2425,7 +2454,12 @@ impl KernelDispatchContext<'_> {
             let root_len = self
                 .buffers
                 .get(&root)
-                .map(|buffer| buffer.len())
+                .map(|buffer| {
+                    self.buffer_logical_lens
+                        .get(&root)
+                        .copied()
+                        .unwrap_or_else(|| buffer.len())
+                })
                 .or_else(|| {
                     self.external
                         .inputs
@@ -2484,6 +2518,7 @@ impl KernelDispatchContext<'_> {
                     self.shared_buffers.remove(&ovid);
                 }
                 self.buffer_shapes.remove(&ovid);
+                self.buffer_logical_lens.remove(&ovid);
                 self.views_meta.insert(
                     ovid,
                     ValueView {
@@ -2545,10 +2580,26 @@ impl KernelDispatchContext<'_> {
                 }
                 continue;
             }
+            let is_internal_host_bucketable = !self.private_host_arena
+                && self.ep.device_id().is_host_accessible()
+                && !self.graph.outputs().contains(&ovid)
+                && (64 * 1024..=16 * 1024 * 1024).contains(&need);
+            let alloc_bytes = if is_internal_host_bucketable {
+                let quantum = if need <= 512 * 1024 {
+                    64 * 1024
+                } else if need <= 2 * 1024 * 1024 {
+                    256 * 1024
+                } else {
+                    1024 * 1024
+                };
+                need.next_multiple_of(quantum)
+            } else {
+                need
+            };
             let fits = self
                 .buffers
                 .get(&ovid)
-                .map(|b| b.len() == need)
+                .map(|b| b.len() == alloc_bytes)
                 .unwrap_or(false);
             if !fits {
                 // Never free a buffer that has a live view alias (would dangle
@@ -2564,11 +2615,16 @@ impl KernelDispatchContext<'_> {
                 self.shared_buffers.remove(&ovid);
                 let mut buf = self
                     .ep
-                    .allocate(need, TensorLayout::contiguous().alignment)?;
+                    .allocate(alloc_bytes, TensorLayout::contiguous().alignment)?;
                 if self.private_host_arena {
                     buf.require_backing_release();
                 }
                 self.buffers.insert(ovid, buf);
+            }
+            if alloc_bytes > need {
+                self.buffer_logical_lens.insert(ovid, need);
+            } else {
+                self.buffer_logical_lens.remove(&ovid);
             }
         }
         Ok(())
@@ -3189,6 +3245,55 @@ mod output_binding_tests {
         assert!(reused_out.is_empty());
         assert_eq!(reused_out.capacity(), out_cap);
         assert_eq!(reused_out.as_ptr() as usize, out_ptr);
+    }
+
+    #[test]
+    fn bucketed_output_bindings_enforce_logical_len_not_capacity() {
+        let ep = onnx_runtime_ep_cpu::CpuExecutionProvider::new().unwrap();
+        let vid = ValueId(7);
+        let mut buffers = FastMap::default();
+        // Backing allocation is bucketed to 128 KiB while logical extent is 65,537 bytes.
+        buffers.insert(vid, ep.allocate(131_072, 64).unwrap());
+        let mut logical_lens = FastMap::default();
+        logical_lens.insert(vid, 65_537);
+        let external = ExternalBindings::default();
+
+        // Exact logical extent succeeds.
+        let ok_shapes = [vec![65_537usize]];
+        let ok_strides = [SmallVec::from_slice(&[1i64])];
+        assert!(
+            build_output_bindings_into(
+                &mut buffers,
+                &logical_lens,
+                &[vid],
+                &ok_shapes,
+                &ok_strides,
+                &[DataType::Bool],
+                &external,
+                Vec::new(),
+            )
+            .is_ok()
+        );
+
+        // Extending into the uninitialized bucket padding fails even though `buf.len() == 131_072`.
+        let bad_shapes = [vec![65_538usize]];
+        assert!(
+            build_output_bindings_into(
+                &mut buffers,
+                &logical_lens,
+                &[vid],
+                &bad_shapes,
+                &ok_strides,
+                &[DataType::Bool],
+                &external,
+                Vec::new(),
+            )
+            .is_err()
+        );
+
+        for (_, buffer) in buffers.drain() {
+            ep.deallocate(buffer).unwrap();
+        }
     }
 }
 
