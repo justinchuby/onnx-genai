@@ -32,6 +32,7 @@
 
 use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
 use onnx_runtime_ir::Node;
+use std::mem::MaybeUninit;
 
 use super::{check_arity, to_dense_i64};
 use crate::dtype::{
@@ -91,13 +92,14 @@ fn rotary_min_units_per_task(unit_elems: usize) -> usize {
 // not measurable.
 
 /// `interleaved=0` (GPT-NeoX): rotate the two contiguous halves of the rotary
-/// sub-vector against each other.
+/// sub-vector against each other, writing into potentially uninitialized output
+/// slots.
 #[inline]
-fn rotate_split_half(
+fn rotate_split_half_uninit(
     lo_in: &[f32],
     hi_in: &[f32],
-    lo_out: &mut [f32],
-    hi_out: &mut [f32],
+    lo_out: &mut [MaybeUninit<f32>],
+    hi_out: &mut [MaybeUninit<f32>],
     cos_row: &[f32],
     sin_row: &[f32],
 ) {
@@ -112,8 +114,18 @@ fn rotate_split_half(
             if vector_rotation_available() {
                 // SAFETY: guarded by the runtime AVX2 probe (the arms use no FMA and
                 // no AVX-512); every slice is asserted at least `half` long and the
-                // loop reads 8 lanes at a time only while `k + 8 <= half`.
-                unsafe { avx2::split_half(lo_in, hi_in, lo_out, hi_out, cos_row, sin_row, half) }
+                // loop writes 8 lanes at a time only while `k + 8 <= half`.
+                unsafe {
+                    avx2::split_half(
+                        lo_in,
+                        hi_in,
+                        lo_out.as_mut_ptr().cast::<f32>(),
+                        hi_out.as_mut_ptr().cast::<f32>(),
+                        cos_row,
+                        sin_row,
+                        half,
+                    )
+                }
             } else {
                 0
             }
@@ -122,7 +134,17 @@ fn rotate_split_half(
         {
             // SAFETY: NEON is baseline on AArch64; every slice is asserted at least
             // `half` long and the vector loops stay within `half`.
-            unsafe { neon::split_half(lo_in, hi_in, lo_out, hi_out, cos_row, sin_row, half) }
+            unsafe {
+                neon::split_half(
+                    lo_in,
+                    hi_in,
+                    lo_out.as_mut_ptr().cast::<f32>(),
+                    hi_out.as_mut_ptr().cast::<f32>(),
+                    cos_row,
+                    sin_row,
+                    half,
+                )
+            }
         }
         #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri)))))]
         {
@@ -132,15 +154,41 @@ fn rotate_split_half(
     while k < half {
         let (cos, sin) = (cos_row[k], sin_row[k]);
         let (x1, x2) = (lo_in[k], hi_in[k]);
-        lo_out[k] = cos * x1 - sin * x2;
-        hi_out[k] = sin * x1 + cos * x2;
+        lo_out[k].write(cos * x1 - sin * x2);
+        hi_out[k].write(sin * x1 + cos * x2);
         k += 1;
     }
 }
 
-/// `interleaved=1` (GPT-J): rotate adjacent even/odd channel pairs.
+#[cfg(test)]
+fn rotate_split_half(
+    lo_in: &[f32],
+    hi_in: &[f32],
+    lo_out: &mut [f32],
+    hi_out: &mut [f32],
+    cos_row: &[f32],
+    sin_row: &[f32],
+) {
+    // SAFETY: `MaybeUninit<f32>` is `repr(transparent)` over `f32`, and
+    // `rotate_split_half_uninit` writes initialized `f32` values to every slot.
+    let lo_uninit = unsafe {
+        std::slice::from_raw_parts_mut(lo_out.as_mut_ptr().cast::<MaybeUninit<f32>>(), lo_out.len())
+    };
+    let hi_uninit = unsafe {
+        std::slice::from_raw_parts_mut(hi_out.as_mut_ptr().cast::<MaybeUninit<f32>>(), hi_out.len())
+    };
+    rotate_split_half_uninit(lo_in, hi_in, lo_uninit, hi_uninit, cos_row, sin_row);
+}
+
+/// `interleaved=1` (GPT-J): rotate adjacent even/odd channel pairs, writing
+/// into potentially uninitialized output slots.
 #[inline]
-fn rotate_interleaved(src: &[f32], dst: &mut [f32], cos_row: &[f32], sin_row: &[f32]) {
+fn rotate_interleaved_uninit(
+    src: &[f32],
+    dst: &mut [MaybeUninit<f32>],
+    cos_row: &[f32],
+    sin_row: &[f32],
+) {
     let half = dst.len() / 2;
     assert!(src.len() >= 2 * half);
     assert!(cos_row.len() >= half && sin_row.len() >= half);
@@ -153,7 +201,9 @@ fn rotate_interleaved(src: &[f32], dst: &mut [f32], cos_row: &[f32], sin_row: &[
                 // no AVX-512); the vector loop reads and writes `2 * 8` lanes only
                 // while `k + 8 <= half`, and `src`/`dst` are asserted at least
                 // `2 * half` long.
-                unsafe { avx2::interleaved(src, dst, cos_row, sin_row, half) }
+                unsafe {
+                    avx2::interleaved(src, dst.as_mut_ptr().cast::<f32>(), cos_row, sin_row, half)
+                }
             } else {
                 0
             }
@@ -162,7 +212,9 @@ fn rotate_interleaved(src: &[f32], dst: &mut [f32], cos_row: &[f32], sin_row: &[
         {
             // SAFETY: NEON is baseline on AArch64; `src`/`dst` are asserted at
             // least `2 * half` long and `cos_row`/`sin_row` at least `half`.
-            unsafe { neon::interleaved(src, dst, cos_row, sin_row, half) }
+            unsafe {
+                neon::interleaved(src, dst.as_mut_ptr().cast::<f32>(), cos_row, sin_row, half)
+            }
         }
         #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri)))))]
         {
@@ -172,10 +224,20 @@ fn rotate_interleaved(src: &[f32], dst: &mut [f32], cos_row: &[f32], sin_row: &[
     while k < half {
         let (cos, sin) = (cos_row[k], sin_row[k]);
         let (x1, x2) = (src[2 * k], src[2 * k + 1]);
-        dst[2 * k] = cos * x1 - sin * x2;
-        dst[2 * k + 1] = sin * x1 + cos * x2;
+        dst[2 * k].write(cos * x1 - sin * x2);
+        dst[2 * k + 1].write(sin * x1 + cos * x2);
         k += 1;
     }
+}
+
+#[cfg(test)]
+fn rotate_interleaved(src: &[f32], dst: &mut [f32], cos_row: &[f32], sin_row: &[f32]) {
+    // SAFETY: `MaybeUninit<f32>` is `repr(transparent)` over `f32`, and
+    // `rotate_interleaved_uninit` writes initialized `f32` values to every slot.
+    let dst_uninit = unsafe {
+        std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<MaybeUninit<f32>>(), dst.len())
+    };
+    rotate_interleaved_uninit(src, dst_uninit, cos_row, sin_row);
 }
 
 /// Whether the AVX2 rotation arms are live on this machine.
@@ -206,8 +268,8 @@ mod avx2 {
     pub(super) unsafe fn split_half(
         lo_in: &[f32],
         hi_in: &[f32],
-        lo_out: &mut [f32],
-        hi_out: &mut [f32],
+        lo_out: *mut f32,
+        hi_out: *mut f32,
         cos_row: &[f32],
         sin_row: &[f32],
         half: usize,
@@ -221,8 +283,8 @@ mod avx2 {
                 let x2 = _mm256_loadu_ps(hi_in.as_ptr().add(k));
                 let real = _mm256_sub_ps(_mm256_mul_ps(c, x1), _mm256_mul_ps(s, x2));
                 let imag = _mm256_add_ps(_mm256_mul_ps(s, x1), _mm256_mul_ps(c, x2));
-                _mm256_storeu_ps(lo_out.as_mut_ptr().add(k), real);
-                _mm256_storeu_ps(hi_out.as_mut_ptr().add(k), imag);
+                _mm256_storeu_ps(lo_out.add(k), real);
+                _mm256_storeu_ps(hi_out.add(k), imag);
                 k += 8;
             }
             k
@@ -238,7 +300,7 @@ mod avx2 {
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn interleaved(
         src: &[f32],
-        dst: &mut [f32],
+        dst: *mut f32,
         cos_row: &[f32],
         sin_row: &[f32],
         half: usize,
@@ -262,8 +324,8 @@ mod avx2 {
                 let imag = _mm256_add_ps(_mm256_mul_ps(s, x1), _mm256_mul_ps(c, x2));
                 let rp = _mm256_permutevar8x32_ps(real, lanes);
                 let ip = _mm256_permutevar8x32_ps(imag, lanes);
-                _mm256_storeu_ps(dst.as_mut_ptr().add(2 * k), _mm256_unpacklo_ps(rp, ip));
-                _mm256_storeu_ps(dst.as_mut_ptr().add(2 * k + 8), _mm256_unpackhi_ps(rp, ip));
+                _mm256_storeu_ps(dst.add(2 * k), _mm256_unpacklo_ps(rp, ip));
+                _mm256_storeu_ps(dst.add(2 * k + 8), _mm256_unpackhi_ps(rp, ip));
                 k += 8;
             }
             k
@@ -280,12 +342,12 @@ mod neon {
     /// multiply and add/sub so every lane is bit-identical to the scalar loop.
     ///
     /// # Safety
-    /// Caller guarantees every slice holds at least `half` elements.
+    /// Caller guarantees every input/output buffer holds at least `half` elements.
     pub(super) unsafe fn split_half(
         lo_in: &[f32],
         hi_in: &[f32],
-        lo_out: &mut [f32],
-        hi_out: &mut [f32],
+        lo_out: *mut f32,
+        hi_out: *mut f32,
         cos_row: &[f32],
         sin_row: &[f32],
         half: usize,
@@ -305,10 +367,10 @@ mod neon {
                 let real1 = vsubq_f32(vmulq_f32(c1, x1_1), vmulq_f32(s1, x2_1));
                 let imag0 = vaddq_f32(vmulq_f32(s0, x1_0), vmulq_f32(c0, x2_0));
                 let imag1 = vaddq_f32(vmulq_f32(s1, x1_1), vmulq_f32(c1, x2_1));
-                vst1q_f32(lo_out.as_mut_ptr().add(k), real0);
-                vst1q_f32(lo_out.as_mut_ptr().add(k + 4), real1);
-                vst1q_f32(hi_out.as_mut_ptr().add(k), imag0);
-                vst1q_f32(hi_out.as_mut_ptr().add(k + 4), imag1);
+                vst1q_f32(lo_out.add(k), real0);
+                vst1q_f32(lo_out.add(k + 4), real1);
+                vst1q_f32(hi_out.add(k), imag0);
+                vst1q_f32(hi_out.add(k + 4), imag1);
                 k += 8;
             }
             while k + 4 <= half {
@@ -318,8 +380,8 @@ mod neon {
                 let x2 = vld1q_f32(hi_in.as_ptr().add(k));
                 let real = vsubq_f32(vmulq_f32(c, x1), vmulq_f32(s, x2));
                 let imag = vaddq_f32(vmulq_f32(s, x1), vmulq_f32(c, x2));
-                vst1q_f32(lo_out.as_mut_ptr().add(k), real);
-                vst1q_f32(hi_out.as_mut_ptr().add(k), imag);
+                vst1q_f32(lo_out.add(k), real);
+                vst1q_f32(hi_out.add(k), imag);
                 k += 4;
             }
             k
@@ -336,7 +398,7 @@ mod neon {
     /// `cos_row`/`sin_row` at least `half`.
     pub(super) unsafe fn interleaved(
         src: &[f32],
-        dst: &mut [f32],
+        dst: *mut f32,
         cos_row: &[f32],
         sin_row: &[f32],
         half: usize,
@@ -352,8 +414,8 @@ mod neon {
                 let s = vld1q_f32(sin_row.as_ptr().add(k));
                 let real = vsubq_f32(vmulq_f32(c, x1), vmulq_f32(s, x2));
                 let imag = vaddq_f32(vmulq_f32(s, x1), vmulq_f32(c, x2));
-                vst1q_f32(dst.as_mut_ptr().add(2 * k), vzip1q_f32(real, imag));
-                vst1q_f32(dst.as_mut_ptr().add(2 * k + 4), vzip2q_f32(real, imag));
+                vst1q_f32(dst.add(2 * k), vzip1q_f32(real, imag));
+                vst1q_f32(dst.add(2 * k + 4), vzip2q_f32(real, imag));
                 k += 4;
             }
             k
@@ -616,17 +678,22 @@ impl Kernel for RotaryEmbeddingKernel {
         // One head's rotation, given its `head_size`-long input and output
         // runs and the (cos, sin) row for its position. Layout-independent:
         // both callers below hand it contiguous per-head slices.
-        let rotate_head = |src: &[f32], dst: &mut [f32], crow: usize| {
+        let rotate_head = |src: &[f32], dst: &mut [MaybeUninit<f32>], crow: usize| {
             let cos_row = &cos_cache[crow..crow + half];
             let sin_row = &sin_cache[crow..crow + half];
             if interleaved {
-                rotate_interleaved(&src[..rotary_dim], &mut dst[..rotary_dim], cos_row, sin_row);
+                rotate_interleaved_uninit(
+                    &src[..rotary_dim],
+                    &mut dst[..rotary_dim],
+                    cos_row,
+                    sin_row,
+                );
             } else {
                 // Split-half: the two operand runs and the two result runs are
                 // each contiguous, so this is four linear streams with no
                 // index arithmetic in the loop body.
                 let (lo_out, hi_out) = dst[..rotary_dim].split_at_mut(half);
-                rotate_split_half(
+                rotate_split_half_uninit(
                     &src[..half],
                     &src[half..rotary_dim],
                     lo_out,
@@ -636,7 +703,19 @@ impl Kernel for RotaryEmbeddingKernel {
                 );
             }
             // Pass-through channels beyond the rotary sub-vector.
-            dst[rotary_dim..head_size].copy_from_slice(&src[rotary_dim..head_size]);
+            let tail = head_size - rotary_dim;
+            if tail != 0 {
+                // SAFETY: `src` and `dst` are disjoint (`direct` checked
+                // `read_ranges` and the fallback uses a freshly allocated Vec),
+                // and both cover `tail` elements starting at `rotary_dim`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.as_ptr().add(rotary_dim),
+                        dst.as_mut_ptr().add(rotary_dim).cast::<f32>(),
+                        tail,
+                    );
+                }
+            }
         };
 
         // Every input element is read exactly once, into the output element at
@@ -651,15 +730,25 @@ impl Kernel for RotaryEmbeddingKernel {
             slice_byte_range(&sin_cache),
         ];
         let direct = output_direct_write_eligible(&outputs[0], x.len(), &read_ranges);
-        let mut owned;
-        let y: &mut [f32] = if direct {
-            // SAFETY: `output_direct_write_eligible` proved the buffer is a
-            // host-accessible contiguous Float32 tensor of exactly `x.len()`
-            // elements whose byte range is disjoint from every input read here.
-            unsafe { std::slice::from_raw_parts_mut(outputs[0].data_ptr_mut::<f32>(), x.len()) }
+        let mut owned: Vec<f32> = if direct {
+            Vec::new()
         } else {
-            owned = vec![0.0f32; x.len()];
-            &mut owned
+            Vec::with_capacity(x.len())
+        };
+        let y: &mut [MaybeUninit<f32>] = if direct {
+            // SAFETY: `output_direct_write_eligible` proved the buffer is a
+            // host-accessible, aligned, contiguous Float32 tensor of exactly
+            // `x.len()` elements whose byte range is disjoint from every input
+            // read here. Using `&mut [MaybeUninit<f32>]` stays sound on
+            // uninitialized `HostAllocator` outputs.
+            unsafe {
+                std::slice::from_raw_parts_mut(
+                    outputs[0].data_ptr_mut::<MaybeUninit<f32>>(),
+                    x.len(),
+                )
+            }
+        } else {
+            &mut owned.spare_capacity_mut()[..x.len()]
         };
         // Chunk the output so each task owns a disjoint, contiguous run in the
         // tensor's *native* layout - `[B, H, S, D]` splits naturally per
@@ -673,7 +762,7 @@ impl Kernel for RotaryEmbeddingKernel {
         if is_4d {
             // [B, H, S, D]: plane (b, h) is `seq * head_size` contiguous.
             let plane = seq * head_size;
-            let fill = |bh: usize, out: &mut [f32]| {
+            let fill = |bh: usize, out: &mut [MaybeUninit<f32>]| {
                 let b = bh / heads;
                 let base = bh * plane;
                 for s in 0..seq {
@@ -685,17 +774,18 @@ impl Kernel for RotaryEmbeddingKernel {
                     );
                 }
             };
-            let units = (batch * heads).max(1);
-            let min_units = if splittable {
-                rotary_min_units_per_task(plane)
+            if splittable {
+                let min_units = rotary_min_units_per_task(plane);
+                task_runtime::chunks_mut(y, plane, min_units, fill);
             } else {
-                units
-            };
-            task_runtime::chunks_mut(y, plane, min_units, fill);
+                for (bh, out) in y.chunks_exact_mut(plane).enumerate() {
+                    fill(bh, out);
+                }
+            }
         } else {
             // [B, S, H·D]: row (b, s) is `heads * head_size` contiguous.
             let row_len = heads * head_size;
-            let fill = |bs: usize, out: &mut [f32]| {
+            let fill = |bs: usize, out: &mut [MaybeUninit<f32>]| {
                 let base = bs * row_len;
                 let crow = cache_rows[bs];
                 for h in 0..heads {
@@ -707,19 +797,24 @@ impl Kernel for RotaryEmbeddingKernel {
                     );
                 }
             };
-            let units = (batch * seq).max(1);
-            let min_units = if splittable {
-                rotary_min_units_per_task(row_len)
+            if splittable {
+                let min_units = rotary_min_units_per_task(row_len);
+                task_runtime::chunks_mut(y, row_len, min_units, fill);
             } else {
-                units
-            };
-            task_runtime::chunks_mut(y, row_len, min_units, fill);
+                for (bs, out) in y.chunks_exact_mut(row_len).enumerate() {
+                    fill(bs, out);
+                }
+            }
         }
 
         if direct {
             Ok(())
         } else {
-            write_dense_f32_narrow("RotaryEmbedding", &mut outputs[0], y)
+            // SAFETY: every unit in `y` (`0..x.len()`) was initialized by `rotate_head`.
+            unsafe {
+                owned.set_len(x.len());
+            }
+            write_dense_f32_narrow("RotaryEmbedding", &mut outputs[0], &owned)
         }
     }
 
@@ -1456,6 +1551,74 @@ mod parallel_tests {
                 .unwrap();
 
             assert_eq!(shared, disjoint, "rotary_dim={rotary_dim}");
+        }
+    }
+
+    #[test]
+    fn rope_direct_write_accepts_uninitialized_output_buffer() {
+        use onnx_runtime_ep_api::DevicePtrMut;
+        use onnx_runtime_ir::{DataType, DeviceId, compute_contiguous_strides};
+
+        // Small serial shape (< MIN_PARALLEL_ROTARY_ELEMENTS) keeps this Miri-portable
+        // while covering both split-half/interleaved and partial rotary pass-through.
+        let (batch, seq, heads, head_size, rotary_dim) = (1usize, 2usize, 2usize, 20usize, 14usize);
+        let half = rotary_dim / 2;
+        let n = batch * seq * heads * head_size;
+        let x = synthetic(n, 41);
+        let cos = synthetic(batch * seq * half, 43);
+        let sin = synthetic(batch * seq * half, 47);
+
+        for interleaved in [false, true] {
+            for is_4d in [false, true] {
+                let shape: Vec<usize> = if is_4d {
+                    vec![batch, heads, seq, head_size]
+                } else {
+                    vec![batch, seq, heads * head_size]
+                };
+                let strides = compute_contiguous_strides(&shape).unwrap();
+                let xt = Owned::f32(&shape, &x);
+                let cost = Owned::f32(&[batch, seq, half], &cos);
+                let sint = Owned::f32(&[batch, seq, half], &sin);
+
+                let mut uninit_out: Vec<MaybeUninit<f32>> = vec![MaybeUninit::uninit(); n];
+                let out_view = TensorMut::new(
+                    DevicePtrMut(uninit_out.as_mut_ptr().cast()),
+                    DataType::Float32,
+                    &shape,
+                    &strides,
+                    DeviceId::cpu(),
+                );
+                RotaryEmbeddingKernel {
+                    interleaved,
+                    num_heads: if is_4d { 0 } else { heads },
+                    rotary_embedding_dim: rotary_dim,
+                    contrib: false,
+                }
+                .execute(&[xt.view(), cost.view(), sint.view()], &mut [out_view])
+                .unwrap();
+
+                let got: Vec<f32> = uninit_out
+                    .into_iter()
+                    .map(|slot| unsafe { slot.assume_init() })
+                    .collect();
+                let want = reference(
+                    &x,
+                    &cos,
+                    &sin,
+                    batch,
+                    seq,
+                    heads,
+                    head_size,
+                    rotary_dim,
+                    interleaved,
+                    is_4d,
+                );
+                assert_eq!(
+                    got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "interleaved={interleaved} is_4d={is_4d}"
+                );
+            }
         }
     }
 }

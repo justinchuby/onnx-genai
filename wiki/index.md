@@ -29,10 +29,11 @@ updated: 2026-12-15
 1. [[architecture/Crate Architecture]]
 2. [[architecture/Graph IR and Pattern Rewriter]]
 3. [[architecture/Inference Request Lifecycle]]
-4. [[architecture/Turn Transaction Lifecycle]]
-5. [[architecture/Multi-Model Serving and Admission]]
-6. [[execution/Execution Backends]]
-7. [[execution/Execution Provider Contract]]
+4. [[architecture/Workflow Orchestration and Zero-Copy Loops]]
+5. [[architecture/Turn Transaction Lifecycle]]
+6. [[architecture/Multi-Model Serving and Admission]]
+7. [[execution/Execution Backends]]
+8. [[execution/Execution Provider Contract]]
 
 ### 理解 execution provider
 
