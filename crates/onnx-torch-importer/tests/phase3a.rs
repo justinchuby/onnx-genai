@@ -1762,61 +1762,28 @@ fn review_special_xlogy_nan_large_gammainc_small_ndtri_k_and_negative_zeta() {
 
 #[test]
 fn review_linalg_and_core_fixes() {
-    // 1. Reject slogdet, matrix_norm spectral ord=2/-2, and nuclear ord="nuc" with actionable errors.
-    for (label, node) in [
-        (
-            "slogdet",
-            json!({
-                "target": "torch.ops.aten.linalg_slogdet.default",
-                "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "m"}}, "kind": 1}],
-                "outputs": [{"as_tensor": {"name": "s"}}, {"as_tensor": {"name": "l"}}],
-                "metadata": {}
-            }),
-        ),
-        (
-            "matrix_norm_spectral",
-            json!({
-                "target": "torch.ops.aten.linalg_matrix_norm.default",
-                "inputs": [
-                    {"name": "self", "arg": {"as_tensor": {"name": "m"}}, "kind": 1},
-                    {"name": "ord", "arg": {"as_float": 2.0}, "kind": 1}
-                ],
-                "outputs": [{"as_tensor": {"name": "s"}}],
-                "metadata": {}
-            }),
-        ),
-        (
-            "matrix_norm_nuc",
-            json!({
-                "target": "torch.ops.aten.linalg_matrix_norm.str_ord",
-                "inputs": [
-                    {"name": "self", "arg": {"as_tensor": {"name": "m"}}, "kind": 1},
-                    {"name": "ord", "arg": {"as_string": "nuc"}, "kind": 1}
-                ],
-                "outputs": [{"as_tensor": {"name": "s"}}],
-                "metadata": {}
-            }),
-        ),
-    ] {
-        let out_names: Vec<&str> = if label == "slogdet" {
-            vec!["s", "l"]
-        } else {
-            vec!["s"]
-        };
-        let bytes = build_stateless_pt2(
-            &[("m", 7, &[2, 2])],
-            &out_names,
-            Value::Array(vec![node]),
-            vec![("s", 7, &[]), ("l", 7, &[])],
-        );
-        let err = import_pt2_bytes(&bytes, &ImportOptions::default())
-            .err()
-            .unwrap_or_else(|| panic!("{label} must be rejected in Phase 3a"));
-        assert!(
-            err.to_string().contains("Phase 3b"),
-            "{label} error must reference Phase 3b: {err}"
-        );
-    }
+    // 1. Reject unsupported matrix_norm orders with actionable diagnostics.
+    let bad_norm_bytes = build_stateless_pt2(
+        &[("m", 7, &[2, 2])],
+        &["s"],
+        json!([{
+            "target": "torch.ops.aten.linalg_matrix_norm.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "m"}}, "kind": 1},
+                {"name": "ord", "arg": {"as_float": 3.0}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "s"}}],
+            "metadata": {}
+        }]),
+        vec![("s", 7, &[])],
+    );
+    let err = import_pt2_bytes(&bad_norm_bytes, &ImportOptions::default())
+        .err()
+        .expect("unsupported matrix norm ord=3.0 must fail");
+    assert!(
+        err.to_string().contains("unsupported numeric ord"),
+        "expected actionable unsupported ord error: {err}"
+    );
 
     // 2. Large `unfold` does NOT allocate a static index constant (emits `Range`), and
     //    `multi_dot([1000,2], [2,1000], [1000,2])` parenthesizes the last two matrices first.

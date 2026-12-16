@@ -49,7 +49,7 @@ pub fn try_lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Option<Dispatch
 fn is_integral_scalar_or_tensor(ctx: &LoweringCtx<'_, '_>, v: &ScalarOrTensor) -> bool {
     match v {
         ScalarOrTensor::Int(_) | ScalarOrTensor::Bool(_) => true,
-        ScalarOrTensor::Float(_) => false,
+        ScalarOrTensor::Float(_) | ScalarOrTensor::Complex(_, _) => false,
         ScalarOrTensor::Tensor(id) => ctx.builder.dtype(*id).is_int(),
     }
 }
@@ -192,6 +192,12 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<ValueId> {
                 ScalarOrTensor::Float(f) => {
                     let dt = explicit_dtype.unwrap_or(DataType::Float32);
                     ctx.builder.constant_of_shape(shape, f, dt)
+                }
+                ScalarOrTensor::Complex(re, im) => {
+                    let dt = explicit_dtype.unwrap_or(DataType::Float32);
+                    let r = ctx.builder.constant_of_shape(shape, re, dt)?;
+                    let i = ctx.builder.constant_of_shape(shape, im, dt)?;
+                    Ok(crate::ops::complex::pack_parts(ctx.builder, r, i))
                 }
                 ScalarOrTensor::Tensor(v) => {
                     let dt = explicit_dtype.unwrap_or_else(|| ctx.builder.dtype(v));

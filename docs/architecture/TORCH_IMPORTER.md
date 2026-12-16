@@ -61,10 +61,13 @@
   │    • Strips runtime assertion nodes (`aten._assert_*`, `aten.sym_constrain_range*`)
   │    • Collects ALL unsupported ops across the graph in one actionable error
   │
-  ├─ Stage 5: Shape Inference & Optimization (src/lib.rs)
+  ├─ Stage 5: Shape Inference, Optimization & Standard Operator Fusion (src/lib.rs)
   │    • `InferenceRegistry::native_runtime_registry()` with `MergePolicy::Permissive`
-  │    • Optional `ConstantFolding` + `DeadNodeElimination` via `onnx-runtime-optimizer`
-  │    • Final `Graph::validate()` check
+  │    • Default optimization pipeline (`ImportOptions::optimize = true`, `fuse_standard_ops = true`):
+  │      `GroupedMatMulTransposeFusion -> ConstantFolding -> DeadNodeElimination -> StandardOpFusion -> ConstantFolding -> DeadNodeElimination`
+  │      fusing decomposed RoPE (`RotaryEmbedding`), `LinearAttention`, `RMSNormalization`,
+  │      `LayerNormalization`, `Attention`, `Gelu`, and `Swish` into standard `ai.onnx` opset 17–29 ops
+  │    • Post-fusion shape inference & final `Graph::validate()` check
   │
   └─ Stage 6: Stateful I/O -> InferenceMetadata (src/metadata.rs)
        • Preserves nonzero state initializer defaults losslessly (`Scalar` for uniform, `Elements` for nonuniform)
@@ -125,7 +128,13 @@ Lowering rules are ported directly from `torch-onnx` (`_ir_builder.py`, `_promot
   - `symbolic` (`src/ops/symbolic.rs`): direct `onnx_symbolic._symbolic` and `_symbolic_multi_out` passthrough with `"ai.onnx"` -> `""` normalization, opset-29 preservation/compatibility checks, and custom-domain version conflict rejection.
   - `linalg_std` (`src/ops/linalg_std.rs`): standard ONNX linalg (`_linalg_det`, `linalg_vector_norm` preserving rank for `dim=None, keepdim=True`, `linalg_matrix_norm.{default,str_ord}` for `"fro"`/`±1`/`±inf`, `linalg_norm`/`norm.*`, `linalg_diagonal`, `linalg_vecdot`, `linalg_multi_dot` with DP matrix-chain ordering, `linalg_householder_product`, `linalg_vander`, `addbmm`, `addmv`, `addr`, `outer`, `kron`, `tensordot` via native `Einsum`, `tril_indices`/`triu_indices`) and remaining `core.py` ops (`round.decimals`, `gcd`/`lcm`, `ldexp`/`frexp` via staged scaling & `BitCast`, `renorm`, `take`/`put`, `masked_scatter`, `index_add`, `diagonal_scatter`, `unfold`, `movedim`/`moveaxis`/`swapaxes`/`swapdims`, `meshgrid`, `cartesian_prod`, `combinations`, `block_diag`, `diff`, `gradient` with `edge_order=1/2`, `trapezoid`/`cumulative_trapezoid`).
   - Opt-in zero-copy uncompressed ZIP weight loading (`ImportOptions::zero_copy_mmap`, `src/archive.rs` & `src/signature.rs`): parses and memory-maps on-disk `STORED` little-endian contiguous zero-offset weight/constant entries from one immutable mapping as `WeightRef::External` with in-place CRC32 verification.
-- **Deferred (Phase 3b):** decomposition-heavy matrix factorizations (`linalg_slogdet`, `linalg_matrix_norm` spectral/nuclear orders, `linalg_svd`, `linalg_qr`, `linalg_cholesky`, `linalg_inv`, `linalg_solve`, `linalg_eigh`, `linalg_lu`, `linalg_pinv`, `linalg_matrix_exp`) via `pkg.torch.aten` + model local functions and `StandardOpFusion` integration. Any unimplemented op encountered in a graph is aggregated into a single `ImportError::UnsupportedOps` diagnostic listing every unique `(target, input dtypes/ranks)`.
+- **Phase 3b (implemented — completes full ATen importer roadmap):**
+  - `linalg` (`src/ops/linalg.rs`): lowers PyTorch matrix inverse, decompositions, linear solves, and derived linear-algebra ops onto the fast blocked BLAS-3 **`pkg.torch.aten` opset-1** operator set (never extending `com.microsoft`):
+    - Direct ops: `linalg_inv`/`linalg_inv_ex`/`inverse`, `linalg_cholesky_ex`/`cholesky`/`cholesky_inverse`/`cholesky_solve`, `linalg_solve_triangular`, `linalg_lu_factor_ex`/`linalg_lu`/`linalg_lu_solve`, `linalg_solve`/`linalg_solve_ex`, `linalg_qr`, `linalg_svd`/`_linalg_svd`/`linalg_svdvals`, `linalg_eigh`/`_linalg_eigh`/`linalg_eigvalsh`.
+    - Derived ops: overflow-safe `linalg_slogdet` (via `linalg_lu_factor_ex` diagonal log-sum + pivot parity), spectral (`ord=2`, `-2`) and nuclear (`ord="nuc"`) `linalg_matrix_norm` (via `linalg_svd`), `linalg_pinv.*`, `linalg_matrix_rank.*`, `linalg_cond`, and `linalg_lstsq`.
+  - Portable model-local `FunctionProto` fallbacks (`src/ops/linalg_functions.rs`): automatically attaches self-contained standard-ONNX (`ai.onnx` opset 29) `ModelFunction` bodies to `graph.model_functions` for `pkg.torch.aten::{linalg_inv, linalg_solve_triangular, linalg_cholesky_ex, linalg_lu_factor_ex, linalg_lu_solve}`. Native EPs (`onnx-runtime-ep-cpu`) claim the fast `pkg.torch.aten` nodes directly without inlining, while generic ONNX runtimes can inline the attached `FunctionProto`s for portable execution.
+  - `StandardOpFusion` integration (`src/lib.rs`, `ImportOptions::fuse_standard_ops = true`): fuses decomposed RoPE (`RotaryEmbedding`), `LinearAttention`, `RMSNormalization`, `LayerNormalization`, `Attention`, `Gelu`, and `Swish` right at `.pt2` import time (benefiting both direct `InferenceSession` execution and `.onnx` files exported by `onnx-torch-importer convert`).
+  - Any unimplemented op encountered in a graph is aggregated into a single `ImportError::UnsupportedOps` diagnostic listing every unique `(target, input dtypes/ranks)`.
 
 ## 6. Usage
 

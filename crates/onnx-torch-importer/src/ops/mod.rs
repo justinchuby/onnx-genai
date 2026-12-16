@@ -7,6 +7,8 @@ pub mod embedding;
 pub mod factories;
 pub mod fft;
 pub mod hop;
+pub mod linalg;
+pub mod linalg_functions;
 pub mod linalg_std;
 pub mod nn;
 pub mod normalization;
@@ -65,6 +67,7 @@ pub enum ScalarOrTensor {
     Bool(bool),
     Int(i64),
     Float(f64),
+    Complex(f64, f64),
 }
 
 /// Lowering context for one FX node.
@@ -290,6 +293,7 @@ impl<'a, 'g> LoweringCtx<'a, 'g> {
             Argument::AsFloat(f) | Argument::AsSymFloat(SymFloatArgument::AsFloat(f)) => {
                 Ok(ScalarOrTensor::Float(f.0))
             }
+            Argument::AsComplex(c) => Ok(ScalarOrTensor::Complex(c.real.0, c.imag.0)),
             Argument::AsSymInt(SymIntArgument::AsName(sym)) => {
                 if let Some(&v) = self.env.get(sym) {
                     Ok(ScalarOrTensor::Tensor(v))
@@ -526,6 +530,7 @@ impl<'a, 'g> LoweringCtx<'a, 'g> {
             ScalarOrTensor::Bool(_) => PromotionOperand::Scalar(ScalarCategory::Bool),
             ScalarOrTensor::Int(_) => PromotionOperand::Scalar(ScalarCategory::Int),
             ScalarOrTensor::Float(_) => PromotionOperand::Scalar(ScalarCategory::Float),
+            ScalarOrTensor::Complex(_, _) => PromotionOperand::Scalar(ScalarCategory::Complex),
         }
     }
 
@@ -540,6 +545,11 @@ impl<'a, 'g> LoweringCtx<'a, 'g> {
             ScalarOrTensor::Bool(b) => self.builder.const_int_scalar(i64::from(*b), target_dtype),
             ScalarOrTensor::Int(i) => self.builder.const_int_scalar(*i, target_dtype),
             ScalarOrTensor::Float(f) => self.builder.const_scalar(*f, target_dtype),
+            ScalarOrTensor::Complex(r, i) => {
+                let re = self.builder.const_scalar(*r, target_dtype)?;
+                let im = self.builder.const_scalar(*i, target_dtype)?;
+                Ok(crate::ops::complex::pack_parts(self.builder, re, im))
+            }
         }
     }
 
@@ -869,6 +879,7 @@ fn node_has_complex_input(ctx: &LoweringCtx<'_, '_>) -> bool {
             {
                 return true;
             }
+            Argument::AsComplex(_) => return true,
             _ => {}
         }
     }
@@ -904,6 +915,9 @@ pub(crate) fn dispatch_node(ctx: &mut LoweringCtx<'_, '_>) -> DispatchOutcome {
         return out;
     }
     if let Some(out) = special::try_lower(ctx, &target) {
+        return out;
+    }
+    if let Some(out) = linalg::try_lower(ctx, &target) {
         return out;
     }
     if let Some(out) = linalg_std::try_lower(ctx, &target) {
@@ -954,6 +968,7 @@ fn is_supported_target(target: &str) -> bool {
         || fft::supports(target)
         || complex::is_always_complex_target(target)
         || special::supports(target)
+        || linalg::supports(target)
         || linalg_std::supports(target)
         || symops::supports(target)
         || prims::supports(target)

@@ -286,6 +286,11 @@ pub(crate) fn ensure_complex(
             let z = ctx.builder.const_scalar(0.0, comp_dt)?;
             Ok(pack_parts(ctx.builder, r, z))
         }
+        ScalarOrTensor::Complex(re, im) => {
+            let r = ctx.builder.const_scalar(*re, comp_dt)?;
+            let i = ctx.builder.const_scalar(*im, comp_dt)?;
+            Ok(pack_parts(ctx.builder, r, i))
+        }
     }
 }
 
@@ -309,6 +314,11 @@ fn operand_parts(
             ctx.builder.const_scalar(f64::from(u8::from(*b)), comp_dt)?,
             None,
         )),
+        ScalarOrTensor::Complex(re, im) => {
+            let r = ctx.builder.const_scalar(*re, comp_dt)?;
+            let i = ctx.builder.const_scalar(*im, comp_dt)?;
+            Ok((r, Some(i)))
+        }
     }
 }
 
