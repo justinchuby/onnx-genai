@@ -78,7 +78,7 @@ impl SingleRowPlan {
         &self,
         rows: &NBitsDenseRows<'_>,
         input: &[f32],
-        output: &mut [f32],
+        output: &mut crate::kernels::matmul::operation::OutputSlot<'_>,
         scratch: &mut ProjectionScratch<'_>,
     ) -> Result<()> {
         let k = self.k.get();
@@ -142,7 +142,7 @@ impl SingleRowPlan {
                 }
             }
         })??;
-        output.copy_from_slice(staging);
+        output.initialized().copy_from_slice(staging);
         Ok(())
     }
 }

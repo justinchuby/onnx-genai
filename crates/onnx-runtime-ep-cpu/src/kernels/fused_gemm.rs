@@ -164,6 +164,7 @@ impl FusedGemmKernel {
                     execution,
                     self.backend,
                 )?;
+                let out = out.initialized();
                 round_projection_boundary(out, inputs, dtype);
                 let bias = to_dense_f32_widen("FusedGemm", &inputs[2])?;
                 broadcast_apply(&bias, inputs[2].shape, &out_shape, |i, v| out[i] += v)?;
