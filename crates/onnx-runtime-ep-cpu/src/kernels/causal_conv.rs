@@ -104,7 +104,7 @@ impl KernelFactory for CausalConvWithStateFactory {
 
 #[inline]
 fn convolve_row<const DILATED: bool>(
-    out: &mut [f32],
+    out: &mut [std::mem::MaybeUninit<f32>],
     x: &[f32],
     weights: &[f32],
     state: Option<&[f32]>,
@@ -123,7 +123,7 @@ fn convolve_row<const DILATED: bool>(
             };
             acc += w * val;
         }
-        *out_t = acc;
+        out_t.write(acc);
     }
 }
 
@@ -247,25 +247,47 @@ impl Kernel for CausalConvWithStateKernel {
 
         let direct_out =
             out_len != 0 && output_direct_write_eligible(&primary_output[0], out_len, &read_ranges);
+        let primary_out_range = if direct_out {
+            let start = primary_output[0].data_ptr_mut::<f32>() as usize;
+            start..start + out_len * size_of::<f32>()
+        } else {
+            0..0
+        };
         let direct_output = if direct_out {
             // SAFETY: `output_direct_write_eligible` proved the buffer is a
-            // host-accessible contiguous Float32 tensor of exactly `out_len`
-            // elements whose byte range does not alias any input we read.
+            // host-accessible, aligned, contiguous Float32 tensor of exactly
+            // `out_len` elements whose byte range does not alias any input we
+            // read. Using `&mut [MaybeUninit<f32>]` stays sound on
+            // uninitialized `HostAllocator` outputs.
             Some(unsafe {
-                std::slice::from_raw_parts_mut(primary_output[0].data_ptr_mut::<f32>(), out_len)
+                std::slice::from_raw_parts_mut(
+                    primary_output[0].data_ptr_mut::<std::mem::MaybeUninit<f32>>(),
+                    out_len,
+                )
             })
         } else {
             None
         };
         let activate = self.activation == ConvActivation::Silu && out_len != 0;
-        let mut owned_out;
-        let (out, mut activation_destination) = match direct_output {
+        let mut owned_out: Vec<f32>;
+        let (out, mut activation_destination): (
+            &mut [std::mem::MaybeUninit<f32>],
+            Option<&mut [std::mem::MaybeUninit<f32>]>,
+        ) = match direct_output {
             Some(output) if !activate => (output, None),
             output => {
                 // SiLU takes disjoint slices. Keep the preactivation in
                 // scratch so SiLU can write the final result without a copy.
                 owned_out = vec![0.0f32; out_len];
-                (owned_out.as_mut_slice(), output)
+                // SAFETY: `MaybeUninit<f32>` is `repr(transparent)` over `f32`,
+                // and every slot of `out` is overwritten with initialized `f32`.
+                let slice = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        owned_out.as_mut_ptr().cast::<std::mem::MaybeUninit<f32>>(),
+                        out_len,
+                    )
+                };
+                (slice, output)
             }
         };
 
@@ -279,31 +301,54 @@ impl Kernel for CausalConvWithStateKernel {
         } else {
             0
         };
+        // Also guard against `outputs[1]` overlapping `outputs[0]` when
+        // `direct_out` is active so we never create two simultaneous aliasing
+        // `&mut` slices over the same bytes.
+        let present_ranges = [
+            read_ranges[0].clone(),
+            read_ranges[1].clone(),
+            read_ranges[2].clone(),
+            read_ranges[3].clone(),
+            primary_out_range,
+        ];
         let direct_present = present_len != 0
             && present_outputs.first_mut().is_some_and(|present| {
-                output_direct_write_eligible(present, present_len, &read_ranges)
+                output_direct_write_eligible(present, present_len, &present_ranges)
             });
-        let mut owned_present;
-        let mut present = if let Some(output) = present_outputs.first_mut() {
-            if direct_present {
-                // SAFETY: `output_direct_write_eligible` proved this buffer is a
-                // host-accessible contiguous Float32 tensor of exactly
-                // `present_len` elements whose byte range does not alias any
-                // input we read.
-                Some(unsafe {
-                    std::slice::from_raw_parts_mut(output.data_ptr_mut::<f32>(), present_len)
-                })
+        let mut owned_present: Vec<f32> = Vec::new();
+        let mut present: Option<&mut [std::mem::MaybeUninit<f32>]> =
+            if let Some(output) = present_outputs.first_mut() {
+                if direct_present {
+                    // SAFETY: `output_direct_write_eligible` proved this buffer is a
+                    // host-accessible, aligned, contiguous Float32 tensor of
+                    // `present_len` elements disjoint from every input and from
+                    // `primary_output[0]`.
+                    Some(unsafe {
+                        std::slice::from_raw_parts_mut(
+                            output.data_ptr_mut::<std::mem::MaybeUninit<f32>>(),
+                            present_len,
+                        )
+                    })
+                } else {
+                    owned_present = vec![0.0f32; present_len];
+                    // SAFETY: `MaybeUninit<f32>` is `repr(transparent)` over `f32`.
+                    Some(unsafe {
+                        std::slice::from_raw_parts_mut(
+                            owned_present
+                                .as_mut_ptr()
+                                .cast::<std::mem::MaybeUninit<f32>>(),
+                            present_len,
+                        )
+                    })
+                }
             } else {
-                owned_present = vec![0.0f32; present_len];
-                Some(owned_present.as_mut_slice())
-            }
-        } else {
-            None
-        };
+                None
+            };
 
         // Fast parallel decode path for single-step depthwise conv (`B=1, L=1,
         // dilation=1`): fuses conv + state shift + optional SiLU per chunk across
         // SPMD workers.
+        #[cfg(not(miri))]
         if batch == 1
             && length == 1
             && dilation == 1
@@ -315,10 +360,10 @@ impl Kernel for CausalConvWithStateKernel {
             // This path applies SiLU itself, so bypass the generic activation scratch.
             let out = activation_destination.unwrap_or(out);
             #[derive(Clone, Copy)]
-            struct MutPtr(*mut f32);
+            struct MutPtr(*mut std::mem::MaybeUninit<f32>);
             impl MutPtr {
                 #[inline]
-                fn ptr(self) -> *mut f32 {
+                fn ptr(self) -> *mut std::mem::MaybeUninit<f32> {
                     self.0
                 }
             }
@@ -334,15 +379,11 @@ impl Kernel for CausalConvWithStateKernel {
             let apply_silu = self.activation == ConvActivation::Silu;
             spmd.dispatch_output_rows_indexed(out, 64, &|_worker, start, out_chunk| {
                 let mut stack_pre = [0.0f32; 256];
+                let mut stack_post = [0.0f32; 256];
                 let mut offset = 0usize;
                 while offset < out_chunk.len() {
                     let take = (out_chunk.len() - offset).min(stack_pre.len());
-                    let dst = if apply_silu {
-                        &mut stack_pre[..take]
-                    } else {
-                        &mut out_chunk[offset..offset + take]
-                    };
-                    for (i, dst_slot) in dst.iter_mut().enumerate() {
+                    for (i, dst_slot) in stack_pre[..take].iter_mut().enumerate() {
                         let c = start + offset + i;
                         let w_row = &w_ref[c * kernel_size..c * kernel_size + kernel_size];
                         let bias_c = b_ref.map_or(0.0, |bv| bv[c]);
@@ -359,10 +400,14 @@ impl Kernel for CausalConvWithStateKernel {
                                     std::slice::from_raw_parts_mut(pp.ptr().add(c * pad), pad)
                                 };
                                 if pad > 1 {
-                                    p_row[..pad - 1].copy_from_slice(&s_row[1..pad]);
+                                    for (slot, &val) in
+                                        p_row[..pad - 1].iter_mut().zip(&s_row[1..pad])
+                                    {
+                                        slot.write(val);
+                                    }
                                 }
                                 if pad > 0 {
-                                    p_row[pad - 1] = xc;
+                                    p_row[pad - 1].write(xc);
                                 }
                             }
                         } else if let Some(pp) = present_ptr
@@ -371,27 +416,40 @@ impl Kernel for CausalConvWithStateKernel {
                             let p_row = unsafe {
                                 std::slice::from_raw_parts_mut(pp.ptr().add(c * pad), pad)
                             };
-                            p_row[..pad - 1].fill(0.0);
-                            p_row[pad - 1] = xc;
+                            for slot in &mut p_row[..pad - 1] {
+                                slot.write(0.0);
+                            }
+                            p_row[pad - 1].write(xc);
                         }
                         acc += w_row[pad] * xc;
                         *dst_slot = acc;
                     }
-                    if apply_silu {
-                        silu_f32_slice(&stack_pre[..take], &mut out_chunk[offset..offset + take]);
+                    let src_slice = if apply_silu {
+                        silu_f32_slice(&stack_pre[..take], &mut stack_post[..take]);
+                        &stack_post[..take]
+                    } else {
+                        &stack_pre[..take]
+                    };
+                    // SAFETY: `out_chunk[offset..offset + take]` is disjoint from stack buffers.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            src_slice.as_ptr(),
+                            out_chunk[offset..offset + take].as_mut_ptr().cast::<f32>(),
+                            take,
+                        );
                     }
                     offset += take;
                 }
             });
 
             if !direct_out {
-                write_dense_f32_narrow("CausalConvWithState", &mut primary_output[0], out)?;
+                // SAFETY: every element of `out` (`owned_out`) was initialized above.
+                let out_init =
+                    unsafe { std::slice::from_raw_parts(out.as_ptr().cast::<f32>(), out.len()) };
+                write_dense_f32_narrow("CausalConvWithState", &mut primary_output[0], out_init)?;
             }
-            if !direct_present
-                && let (Some(output), Some(present)) =
-                    (present_outputs.first_mut(), present.as_deref())
-            {
-                write_dense_f32_narrow("CausalConvWithState", output, present)?;
+            if !direct_present && let Some(output) = present_outputs.first_mut() {
+                write_dense_f32_narrow("CausalConvWithState", output, &owned_present)?;
             }
             return Ok(());
         }
@@ -402,7 +460,8 @@ impl Kernel for CausalConvWithStateKernel {
         // slides over `[state | x]`; the accumulation order matches ORT's inner
         // `for k in 0..K` loop so the pre-activation values are bit-comparable.
         let total_rows = batch * channels;
-        let use_parallel_rows = total_rows > 1
+        let use_parallel_rows = !cfg!(miri)
+            && total_rows > 1
             && length > 0
             && total_rows.saturating_mul(length) >= 16 * 1024
             && (crate::decode_spmd::pools().is_some() || rayon::current_num_threads() > 1);
@@ -415,16 +474,16 @@ impl Kernel for CausalConvWithStateKernel {
             // When SiLU is fused directly into the parallel row loop, write into
             // the direct output buffer (if eligible) instead of leaving
             // `primary_output[0]` uninitialized in `activation_destination`.
-            let parallel_out: &mut [f32] = if apply_silu_fused {
+            let parallel_out: &mut [std::mem::MaybeUninit<f32>] = if apply_silu_fused {
                 activation_destination.as_deref_mut().unwrap_or(&mut *out)
             } else {
                 &mut *out
             };
             #[derive(Clone, Copy)]
-            struct MutPtr(*mut f32);
+            struct MutPtr(*mut std::mem::MaybeUninit<f32>);
             impl MutPtr {
                 #[inline]
-                fn ptr(self) -> *mut f32 {
+                fn ptr(self) -> *mut std::mem::MaybeUninit<f32> {
                     self.0
                 }
             }
@@ -453,7 +512,7 @@ impl Kernel for CausalConvWithStateKernel {
                         acc += w * state_row.map_or(0.0, |s| s[k]);
                     }
                     acc += w_row[pad] * x_row[0];
-                    out_row[0] = acc;
+                    out_row[0].write(acc);
                 } else if dilation == 1 {
                     convolve_row::<false>(out_row, x_row, w_row, state_row, bias_c, pad, dilation);
                 } else {
@@ -467,19 +526,29 @@ impl Kernel for CausalConvWithStateKernel {
                         unsafe { std::slice::from_raw_parts_mut(pp.ptr().add(bc * pad), pad) };
                     let (old, new) = present_row.split_at_mut(retained_history);
                     if let Some(state) = state_row {
-                        old.copy_from_slice(&state[new_history..]);
+                        for (slot, &val) in old.iter_mut().zip(&state[new_history..]) {
+                            slot.write(val);
+                        }
                     } else {
-                        old.fill(0.0);
+                        for slot in old.iter_mut() {
+                            slot.write(0.0);
+                        }
                     }
-                    new.copy_from_slice(&x_row[length - new_history..]);
+                    for (slot, &val) in new.iter_mut().zip(&x_row[length - new_history..]) {
+                        slot.write(val);
+                    }
                 }
                 if apply_silu_fused {
+                    // SAFETY: `out_row` was completely initialized by `convolve_row` above.
+                    let out_row_init = unsafe {
+                        std::slice::from_raw_parts_mut(out_row.as_mut_ptr().cast::<f32>(), length)
+                    };
                     let mut pre = [0.0f32; 256];
                     let mut off = 0usize;
                     while off < length {
                         let take = (length - off).min(pre.len());
-                        pre[..take].copy_from_slice(&out_row[off..off + take]);
-                        silu_f32_slice(&pre[..take], &mut out_row[off..off + take]);
+                        pre[..take].copy_from_slice(&out_row_init[off..off + take]);
+                        silu_f32_slice(&pre[..take], &mut out_row_init[off..off + take]);
                         off += take;
                     }
                 }
@@ -491,13 +560,18 @@ impl Kernel for CausalConvWithStateKernel {
             }
             if apply_silu_fused {
                 if !direct_out {
-                    write_dense_f32_narrow("CausalConvWithState", &mut primary_output[0], out)?;
+                    // SAFETY: every element of `out` (`owned_out`) was initialized above.
+                    let out_init = unsafe {
+                        std::slice::from_raw_parts(out.as_ptr().cast::<f32>(), out.len())
+                    };
+                    write_dense_f32_narrow(
+                        "CausalConvWithState",
+                        &mut primary_output[0],
+                        out_init,
+                    )?;
                 }
-                if !direct_present
-                    && let (Some(output), Some(present)) =
-                        (present_outputs.first_mut(), present.as_deref())
-                {
-                    write_dense_f32_narrow("CausalConvWithState", output, present)?;
+                if !direct_present && let Some(output) = present_outputs.first_mut() {
+                    write_dense_f32_narrow("CausalConvWithState", output, &owned_present)?;
                 }
                 return Ok(());
             }
@@ -520,7 +594,7 @@ impl Kernel for CausalConvWithStateKernel {
                             acc += w * state_row.map_or(0.0, |s| s[k]);
                         }
                         acc += w_row[pad] * x_row[0];
-                        out_row[0] = acc;
+                        out_row[0].write(acc);
                     } else if dilation == 1 {
                         convolve_row::<false>(
                             out_row, x_row, w_row, state_row, bias_c, pad, dilation,
@@ -537,19 +611,19 @@ impl Kernel for CausalConvWithStateKernel {
                             &mut present[(b * channels + c) * pad..(b * channels + c) * pad + pad];
                         if length == 1 && pad > 0 {
                             for (slot, source) in present_row[..pad - 1].iter_mut().zip(1..pad) {
-                                *slot = state_row.map_or(0.0, |s| s[source]);
+                                slot.write(state_row.map_or(0.0, |s| s[source]));
                             }
-                            present_row[pad - 1] = x_row[0];
+                            present_row[pad - 1].write(x_row[0]);
                         } else {
                             for (p, slot) in present_row.iter_mut().enumerate() {
                                 // Global index into the virtual sequence of the p-th tail
                                 // frame: (pad + L) - pad + p = L + p.
                                 let pos = length + p;
-                                *slot = if pos < pad {
+                                slot.write(if pos < pad {
                                     state_row.map_or(0.0, |s| s[pos])
                                 } else {
                                     x_row[pos - pad]
-                                };
+                                });
                             }
                         }
                     }
@@ -558,31 +632,40 @@ impl Kernel for CausalConvWithStateKernel {
         }
 
         if activate {
+            // SAFETY: every element of `out` (`owned_out`) was initialized above.
+            let out_init = unsafe {
+                std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<f32>(), out.len())
+            };
             if self.standard {
                 match inputs[0].dtype {
-                    DataType::Float16 => out
+                    DataType::Float16 => out_init
                         .iter_mut()
                         .for_each(|v| *v = half::f16::from_f32(*v).to_f32()),
-                    DataType::BFloat16 => out
+                    DataType::BFloat16 => out_init
                         .iter_mut()
                         .for_each(|v| *v = half::bf16::from_f32(*v).to_f32()),
                     _ => {}
                 }
             }
             if let Some(output) = activation_destination {
-                silu_f32_slice(out, output);
+                crate::kernels::simd_activations::write_f32_staged_uninit(
+                    out_init,
+                    output,
+                    silu_f32_slice,
+                );
             } else {
                 let mut activated = vec![0.0f32; out_len];
-                silu_f32_slice(out, &mut activated);
+                silu_f32_slice(out_init, &mut activated);
                 write_dense_f32_narrow("CausalConvWithState", &mut primary_output[0], &activated)?;
             }
         } else if !direct_out {
-            write_dense_f32_narrow("CausalConvWithState", &mut primary_output[0], out)?;
+            // SAFETY: every element of `out` (`owned_out`) was initialized above.
+            let out_init =
+                unsafe { std::slice::from_raw_parts(out.as_ptr().cast::<f32>(), out.len()) };
+            write_dense_f32_narrow("CausalConvWithState", &mut primary_output[0], out_init)?;
         }
-        if !direct_present
-            && let (Some(output), Some(present)) = (present_outputs.first_mut(), present.as_deref())
-        {
-            write_dense_f32_narrow("CausalConvWithState", output, present)?;
+        if !direct_present && let Some(output) = present_outputs.first_mut() {
+            write_dense_f32_narrow("CausalConvWithState", output, &owned_present)?;
         }
         Ok(())
     }
@@ -853,6 +936,113 @@ mod tests {
                 .unwrap();
             assert_close(&shared_x, &y_ref, "y-aliases-x y");
             assert_close(&present.to_f32(), &present_ref, "y-aliases-x present");
+        }
+    }
+
+    #[test]
+    fn causal_conv_accepts_uninitialized_outputs_and_guards_output_to_output_aliasing() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::{DeviceId, compute_contiguous_strides};
+        use std::mem::MaybeUninit;
+
+        let (batch, c, s, k) = (1usize, 2usize, 2usize, 3usize);
+        let pad = k - 1;
+        let x_vals = [0.5f32, 1.0, -1.5, 2.0];
+        let w_vals = [0.25f32, 0.5, 1.0, -0.5, 0.75, 0.25];
+        let b_vals = [0.1f32, -0.2];
+        let st_vals = [1.0f32, 2.0, 3.0, 4.0];
+
+        let x_shape = [batch, c, s];
+        let w_shape = [c, 1, k];
+        let b_shape = [c];
+        let s_shape = [batch, c, pad];
+        let x_st = compute_contiguous_strides(&x_shape).unwrap();
+        let w_st = compute_contiguous_strides(&w_shape).unwrap();
+        let b_st = compute_contiguous_strides(&b_shape).unwrap();
+        let s_st = compute_contiguous_strides(&s_shape).unwrap();
+
+        let xv = TensorView::new(
+            DevicePtr(x_vals.as_ptr().cast()),
+            DataType::Float32,
+            &x_shape,
+            &x_st,
+            DeviceId::cpu(),
+        );
+        let wv = TensorView::new(
+            DevicePtr(w_vals.as_ptr().cast()),
+            DataType::Float32,
+            &w_shape,
+            &w_st,
+            DeviceId::cpu(),
+        );
+        let bv = TensorView::new(
+            DevicePtr(b_vals.as_ptr().cast()),
+            DataType::Float32,
+            &b_shape,
+            &b_st,
+            DeviceId::cpu(),
+        );
+        let sv = TensorView::new(
+            DevicePtr(st_vals.as_ptr().cast()),
+            DataType::Float32,
+            &s_shape,
+            &s_st,
+            DeviceId::cpu(),
+        );
+
+        for silu in [false, true] {
+            let mut y_uninit = vec![MaybeUninit::<f32>::uninit(); batch * c * s];
+            let mut p_uninit = vec![MaybeUninit::<f32>::uninit(); batch * c * pad];
+            let y_out = TensorMut::new(
+                DevicePtrMut(y_uninit.as_mut_ptr().cast()),
+                DataType::Float32,
+                &x_shape,
+                &x_st,
+                DeviceId::cpu(),
+            );
+            let p_out = TensorMut::new(
+                DevicePtrMut(p_uninit.as_mut_ptr().cast()),
+                DataType::Float32,
+                &s_shape,
+                &s_st,
+                DeviceId::cpu(),
+            );
+            kernel(silu)
+                .execute(&[xv, wv, bv, sv], &mut [y_out, p_out])
+                .unwrap();
+            let y_got: Vec<f32> = y_uninit
+                .into_iter()
+                .map(|s| unsafe { s.assume_init() })
+                .collect();
+            let p_got: Vec<f32> = p_uninit
+                .into_iter()
+                .map(|s| unsafe { s.assume_init() })
+                .collect();
+
+            // Output-to-output aliasing: `outputs[0]` and `outputs[1]` share the same buffer
+            // (`[1, 2, 2]` == `[1, 2, 2]`). Must not form two aliasing `&mut` slices under Miri.
+            let mut shared_out = vec![0.0f32; batch * c * s];
+            let shared_ptr = shared_out.as_mut_ptr();
+            let y_alias = TensorMut::new(
+                DevicePtrMut(shared_ptr.cast()),
+                DataType::Float32,
+                &x_shape,
+                &x_st,
+                DeviceId::cpu(),
+            );
+            let p_alias = TensorMut::new(
+                DevicePtrMut(shared_ptr.cast()),
+                DataType::Float32,
+                &s_shape,
+                &s_st,
+                DeviceId::cpu(),
+            );
+            kernel(silu)
+                .execute(&[xv, wv, bv, sv], &mut [y_alias, p_alias])
+                .unwrap();
+            // `present_state` is written last via `write_dense_f32_narrow`, matching `p_got`.
+            assert_eq!(shared_out, p_got);
+            assert!(y_got.iter().all(|v| v.is_finite()));
         }
     }
 }
