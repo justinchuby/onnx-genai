@@ -347,39 +347,34 @@ impl Kernel for CausalConvWithStateKernel {
 
         // Fast parallel decode path for single-step depthwise conv (`B=1, L=1,
         // dilation=1`): fuses conv + state shift + optional SiLU per chunk across
-        // SPMD workers.
+        // the shared `task_runtime` pool (avoiding cross-pool thread contention).
         #[cfg(not(miri))]
         if batch == 1
             && length == 1
             && dilation == 1
             && channels >= 256
             && (!self.standard || inputs[0].dtype == DataType::Float32)
-            && rayon::current_num_threads() > 1
-            && let Some(spmd) = crate::decode_spmd::pools()
+            && !crate::kernels::decoded_projection::in_explicit_rayon_pool()
         {
             // This path applies SiLU itself, so bypass the generic activation scratch.
             let out = activation_destination.unwrap_or(out);
-            #[derive(Clone, Copy)]
-            struct MutPtr(*mut std::mem::MaybeUninit<f32>);
-            impl MutPtr {
-                #[inline]
-                fn ptr(self) -> *mut std::mem::MaybeUninit<f32> {
-                    self.0
-                }
-            }
-            // SAFETY: each worker operates on strictly disjoint channel slices
-            // of `out` and `present`, live until `dispatch_output_rows_indexed` returns.
-            unsafe impl Send for MutPtr {}
-            unsafe impl Sync for MutPtr {}
-            let present_ptr = present.as_deref_mut().map(|p| MutPtr(p.as_mut_ptr()));
+            let out_addr = out.as_mut_ptr() as usize;
+            let present_addr = present.as_deref_mut().map(|p| p.as_mut_ptr() as usize);
             let x_ref: &[f32] = &x;
             let w_ref: &[f32] = &weight;
             let b_ref = bias.as_deref();
             let s_ref = state.as_deref();
             let apply_silu = self.activation == ConvActivation::Silu;
-            spmd.dispatch_output_rows_indexed(out, 64, &|_worker, start, out_chunk| {
+            crate::task_runtime::for_each_range(channels, 256, |start, end| {
                 let mut stack_pre = [0.0f32; 256];
                 let mut stack_post = [0.0f32; 256];
+                // SAFETY: `[start..end)` is disjoint across workers.
+                let out_chunk = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        (out_addr as *mut std::mem::MaybeUninit<f32>).add(start),
+                        end - start,
+                    )
+                };
                 let mut offset = 0usize;
                 while offset < out_chunk.len() {
                     let take = (out_chunk.len() - offset).min(stack_pre.len());
@@ -394,10 +389,13 @@ impl Kernel for CausalConvWithStateKernel {
                             for (&wk, &sk) in w_row[..pad].iter().zip(s_row) {
                                 acc += wk * sk;
                             }
-                            if let Some(pp) = present_ptr {
+                            if let Some(pa) = present_addr {
                                 // SAFETY: disjoint `[c * pad .. (c + 1) * pad]` slice.
                                 let p_row = unsafe {
-                                    std::slice::from_raw_parts_mut(pp.ptr().add(c * pad), pad)
+                                    std::slice::from_raw_parts_mut(
+                                        (pa as *mut std::mem::MaybeUninit<f32>).add(c * pad),
+                                        pad,
+                                    )
                                 };
                                 if pad > 1 {
                                     for (slot, &val) in
@@ -410,11 +408,14 @@ impl Kernel for CausalConvWithStateKernel {
                                     p_row[pad - 1].write(xc);
                                 }
                             }
-                        } else if let Some(pp) = present_ptr
+                        } else if let Some(pa) = present_addr
                             && pad > 0
                         {
                             let p_row = unsafe {
-                                std::slice::from_raw_parts_mut(pp.ptr().add(c * pad), pad)
+                                std::slice::from_raw_parts_mut(
+                                    (pa as *mut std::mem::MaybeUninit<f32>).add(c * pad),
+                                    pad,
+                                )
                             };
                             for slot in &mut p_row[..pad - 1] {
                                 slot.write(0.0);
@@ -425,7 +426,10 @@ impl Kernel for CausalConvWithStateKernel {
                         *dst_slot = acc;
                     }
                     let src_slice = if apply_silu {
-                        silu_f32_slice(&stack_pre[..take], &mut stack_post[..take]);
+                        crate::kernels::activations::silu_f32_chunk(
+                            &stack_pre[..take],
+                            &mut stack_post[..take],
+                        );
                         &stack_post[..take]
                     } else {
                         &stack_pre[..take]
@@ -464,7 +468,8 @@ impl Kernel for CausalConvWithStateKernel {
             && total_rows > 1
             && length > 0
             && total_rows.saturating_mul(length) >= 16 * 1024
-            && (crate::decode_spmd::pools().is_some() || rayon::current_num_threads() > 1);
+            && (!crate::kernels::decoded_projection::in_explicit_rayon_pool()
+                || rayon::current_num_threads() > 1);
         let apply_silu_fused = self.activation == ConvActivation::Silu
             && !out.is_empty()
             && !(self.standard
@@ -548,15 +553,23 @@ impl Kernel for CausalConvWithStateKernel {
                     while off < length {
                         let take = (length - off).min(pre.len());
                         pre[..take].copy_from_slice(&out_row_init[off..off + take]);
-                        silu_f32_slice(&pre[..take], &mut out_row_init[off..off + take]);
+                        crate::kernels::activations::silu_f32_chunk(
+                            &pre[..take],
+                            &mut out_row_init[off..off + take],
+                        );
                         off += take;
                     }
                 }
             };
-            if let Some(spmd) = crate::decode_spmd::pools() {
-                spmd.dispatch_index_tasks(total_rows, &run_channel);
-            } else {
+            if crate::kernels::decoded_projection::in_explicit_rayon_pool() {
                 (0..total_rows).into_par_iter().for_each(run_channel);
+            } else {
+                let grain = (16_384 / length.max(1)).max(1);
+                crate::task_runtime::for_each_range(total_rows, grain, |start, end| {
+                    for bc in start..end {
+                        run_channel(bc);
+                    }
+                });
             }
             if apply_silu_fused {
                 if !direct_out {
