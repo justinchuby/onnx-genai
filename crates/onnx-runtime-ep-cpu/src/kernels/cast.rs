@@ -1080,30 +1080,6 @@ const CAST_PARALLEL_MIN_ELEMS: usize = 64 * 1024;
 ))]
 const CAST_PARALLEL_CHUNK_ELEMS: usize = 16 * 1024;
 
-/// On AArch64, `FCVTN` honors the executing thread's `FPCR` rounding/flush/NaN
-/// controls. Only fan out to worker threads when the caller is in the standard
-/// IEEE-754 FPCR mode (default RN, no FZ/DN/AHP), matching pool workers.
-#[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
-#[inline]
-fn caller_has_standard_fp_mode() -> bool {
-    let fpcr: u64;
-    // SAFETY: reading AArch64 `fpcr` has no side effects and preserves flags.
-    unsafe {
-        std::arch::asm!("mrs {v}, fpcr", v = out(reg) fpcr, options(nomem, nostack, preserves_flags));
-    }
-    // Check RMode [23:22], FZ [24], DN [25], AHP [26], FZ16 [19], FIZ [0].
-    (fpcr & ((3 << 22) | (1 << 24) | (1 << 25) | (1 << 26) | (1 << 19) | 1)) == 0
-}
-
-#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
-#[inline]
-fn caller_has_standard_fp_mode() -> bool {
-    // x86_64 F16C `_mm256_cvtps_ph` encodes round-to-nearest-even explicitly
-    // in its immediate operand (`_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC`)
-    // and `bf16x` uses integer bit arithmetic, independent of MXCSR rounding.
-    true
-}
-
 #[cfg(any(
     all(target_arch = "x86_64", target_endian = "little"),
     all(target_arch = "aarch64", target_endian = "little", not(miri))
@@ -1119,7 +1095,7 @@ fn run_cast_chunks<F>(
     F: Fn(&[u8], &mut [MaybeUninit<u8>], usize) + Sync,
 {
     if n < CAST_PARALLEL_MIN_ELEMS
-        || !caller_has_standard_fp_mode()
+        || !crate::task_runtime::caller_has_standard_fp_mode()
         || crate::task_runtime::in_task()
         || crate::kernels::decoded_projection::in_explicit_rayon_pool()
     {
