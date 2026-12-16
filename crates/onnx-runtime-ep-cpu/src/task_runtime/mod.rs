@@ -146,29 +146,82 @@ pub fn set_task_thread_budget(threads: Option<usize>) -> Result<(), &'static str
 /// softmax; the one that prefers the cap at every width is the smallest RoPE.
 /// That is the same story from both ends: latency-bound work likes siblings,
 /// issue-bound work does not.
-fn resolve_width() -> usize {
+fn cached_task_threads_env() -> Option<usize> {
+    static VALUE: OnceLock<Option<usize>> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var(TASK_THREADS_ENV)
+            .ok()
+            .and_then(|raw| raw.parse::<usize>().ok())
+            .filter(|threads| *threads > 0)
+    })
+}
+
+/// Process-lifetime host logical parallelism.
+///
+/// On Linux, `std::thread::available_parallelism()` opens and parses
+/// `/proc/self/mountinfo`, `/proc/self/cgroup`, and `/sys/fs/cgroup/.../cpu.max`
+/// on every call (~7 heap allocations and several syscalls). Caching it once
+/// keeps [`planning_width`] and [`range_scratch_slots`] allocation-free on
+/// hot-path kernels (including when `decode_spmd` handles dispatch and the
+/// native `task_runtime` pool is never built).
+fn cached_host_parallelism() -> usize {
+    static VALUE: OnceLock<usize> = OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::thread::available_parallelism()
+            .ok()
+            .map(NonZeroUsize::get)
+            .unwrap_or(1)
+    })
+}
+
+/// Process-lifetime allowed physical core count for spinning-worker capping.
+///
+/// Leaves [`crate::core_topology::allowed_physical_cores`] live for affinity
+/// tests while avoiding repeated `sched_getaffinity` + topology set allocations
+/// on every hot-path [`planning_width`] query before [`POOL`] is built.
+fn cached_allowed_physical_cores() -> Option<usize> {
+    static VALUE: OnceLock<Option<usize>> = OnceLock::new();
+    *VALUE.get_or_init(crate::core_topology::allowed_physical_cores)
+}
+
+fn resolve_width_with(
+    host_parallelism: impl FnOnce() -> usize,
+    allowed_physical_cores: impl FnOnce() -> Option<usize>,
+) -> usize {
     let asked = NonZeroUsize::new(TASK_THREADS_OVERRIDE.load(Ordering::Acquire))
         .map(NonZeroUsize::get)
-        .or_else(|| {
-            std::env::var(TASK_THREADS_ENV)
-                .ok()
-                .and_then(|raw| raw.parse::<usize>().ok())
-                .filter(|threads| *threads > 0)
-        });
+        .or_else(cached_task_threads_env);
     if let Some(asked) = asked {
         return asked;
     }
-    let inferred = crate::kernels::matmul_nbits::decode_thread_budget()
-        .or_else(|| {
+    let inferred =
+        crate::kernels::matmul_nbits::decode_thread_budget().unwrap_or_else(host_parallelism);
+    let capped = match allowed_physical_cores() {
+        Some(cores) => inferred.min(cores).max(usize::from(inferred > 0)),
+        None => inferred,
+    };
+    smt_cap(inferred, capped)
+}
+
+/// Live width resolution used once when constructing [`POOL`] so a prior
+/// [`planning_width`] query from a temporarily pinned thread cannot permanently
+/// size the process-wide pool to a single CPU.
+fn resolve_width_live() -> usize {
+    resolve_width_with(
+        || {
             std::thread::available_parallelism()
                 .ok()
                 .map(NonZeroUsize::get)
-        })
-        .unwrap_or(1);
-    smt_cap(
-        inferred,
-        crate::core_topology::cap_spinning_workers(inferred),
+                .unwrap_or(1)
+        },
+        crate::core_topology::allowed_physical_cores,
     )
+}
+
+/// Allocation-free cached width resolution for hot-path [`planning_width`]
+/// queries before [`POOL`] is built.
+fn resolve_width_cached() -> usize {
+    resolve_width_with(cached_host_parallelism, cached_allowed_physical_cores)
 }
 
 /// The width below which the SMT cap is not applied at all.
@@ -193,7 +246,7 @@ static POOL: OnceLock<TaskPool> = OnceLock::new();
 
 /// The process-wide native pool, built on first use.
 fn global_pool() -> &'static TaskPool {
-    POOL.get_or_init(|| TaskPool::new(resolve_width()))
+    POOL.get_or_init(|| TaskPool::new(resolve_width_live()))
 }
 
 /// The pool if some kernel has already built it, and `None` if none has.
@@ -266,7 +319,7 @@ where
 
 /// Observe or resolve the native width without creating its pool.
 pub fn planning_width() -> usize {
-    built_pool().map_or_else(resolve_width, TaskPool::width)
+    built_pool().map_or_else(resolve_width_cached, TaskPool::width)
 }
 
 /// Non-activating upper bound for either reachable dispatch backend. Metadata
@@ -280,9 +333,7 @@ pub(crate) fn range_scratch_slots(total: usize, min_grain: usize) -> usize {
         return 1;
     }
     let native = planning_width();
-    let host = std::thread::available_parallelism()
-        .map(NonZeroUsize::get)
-        .unwrap_or(1);
+    let host = cached_host_parallelism();
     plan_tasks(total, min_grain, native)
         .unwrap_or(1)
         .max(plan_tasks(total, min_grain, host).unwrap_or(1))
@@ -344,9 +395,7 @@ where
         // The host's width is not observable through the C API, so plan against
         // the machine and let ORT's pool decide how many of its threads to put
         // on it. Over-splitting is cheap there; under-splitting is not.
-        std::thread::available_parallelism()
-            .map(NonZeroUsize::get)
-            .unwrap_or(1)
+        cached_host_parallelism()
     } else {
         global_pool().width()
     };

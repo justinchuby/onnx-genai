@@ -3459,6 +3459,33 @@ impl SpmdDecodePools {
         self.dispatch(&job);
     }
 
+    /// Invoke `compute(worker_index)` once on each of the first `max_workers`
+    /// resident workers (clamped to `self.total_workers`) under one barrier,
+    /// without constructing a segment table.
+    ///
+    /// Intended for callers that distribute work through their own atomic
+    /// cursor so steady-state dispatch remains allocation-free at any worker
+    /// count (including pools wider than 64 lanes).
+    pub fn dispatch_workers<F>(&self, max_workers: usize, compute: &F)
+    where
+        F: Fn(usize) + Sync,
+    {
+        let active = max_workers.min(self.total_workers);
+        if active == 0 {
+            return;
+        }
+        if active == 1 {
+            compute(0);
+            return;
+        }
+        let job = move |global_index: usize| {
+            if global_index < active {
+                compute(global_index);
+            }
+        };
+        self.dispatch(&job);
+    }
+
     /// Broadcast the output-row shards to every worker under one barrier,
     /// unconditionally (no serial-threshold check). The public
     /// [`Self::dispatch_output_rows`] applies the threshold before calling this;
