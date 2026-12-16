@@ -15,21 +15,24 @@ type Facts<'a> = BTreeMap<&'a str, Fact<'a>>;
 const GPT2: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)";
 const LLAMA3: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const QWEN2: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
-const GPT4O: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
-const TEKKEN: &str = r"[^\r\n\p{L}\p{M}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+|[^\r\n\p{L}\p{M}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const GPT4O_MARKS_BODY: &str = r"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const TEKKEN: &str = r"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const TEKKEN_NUM3: &str = r"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const DEEPSEEK3_CJK: &str = "[一-龥぀-ゟ゠-ヿ]+";
+const DEEPSEEK3_MAIN: &str = "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+";
 struct Profile {
     patterns: &'static [&'static str],
     ignore_merges: bool,
     add_bos: bool,
     clean_spaces: bool,
+    clear_default_bos: bool,
     ascii_lstrip: &'static [&'static str],
 }
 fn profile(name: &str) -> Result<Profile> {
     let (patterns, ignore_merges, add_bos, clean_spaces): (&[&str], _, _, _) = match name {
         "gpt-2" | "phi-2" | "jina-es" | "jina-de" | "gigachat" | "jina-v2-es" | "jina-v2-de"
-        | "a.x-4.0" | "mellum" | "modern-bert" | "mpt" | "olmo" | "jais" => {
-            (&[GPT2], false, false, true)
-        }
+        | "a.x-4.0" | "mellum" | "modern-bert" | "mpt" | "olmo" | "jais" | "jina-v1-en"
+        | "jina-v2-code" | "roberta-bpe" => (&[GPT2], false, false, true),
         "trillion" | "granite-docling" | "exaone4" => (&[GPT2], false, false, false),
         "default" => (
             &[r"[\p{P}\$\+<=>\^~\|]+", GPT2, r"\p{N}+", r"[0-9][0-9][0-9]"],
@@ -40,14 +43,189 @@ fn profile(name: &str) -> Result<Profile> {
         "llama3" | "llama-v3" | "llama-bpe" | "falcon3" | "falcon-h1" | "midm-2.0"
         | "jina-v5-nano" => (&[LLAMA3], true, true, true),
         "smaug-bpe" => (&[LLAMA3], false, false, true),
-        "dbrx" => (&[LLAMA3], false, false, false),
-        "gpt-4o" | "o200k_base" => (&[GPT4O], false, false, false),
-        "tekken" => (&[TEKKEN], true, true, false),
-        "lfm2" => (&[LLAMA3], true, true, false),
-        "qwen2" | "deepseek-r1-qwen" | "kormo" | "f2llmv2" | "domyn-edge" | "hunyuan" => {
-            (&[QWEN2], false, false, false)
+        "dbrx" | "chatglm-bpe" => (&[LLAMA3], false, false, false),
+        "glm4" | "glm5" => (&[LLAMA3], true, false, false),
+        "gpt-4o" | "o200k_base" | "llama4" | "kanana2" | "talkie" => {
+            (&[GPT4O_MARKS_BODY, r"\p{N}{1,3}"], false, false, false)
         }
+        "inkling2" => (&[GPT4O_MARKS_BODY, r"\p{N}{1,3}"], true, false, false),
+        "tekken" | "pixtral" => (&[TEKKEN], true, true, false),
+        "tekken-num3" => (&[TEKKEN_NUM3], true, true, false),
+        "lfm2" => (&[LLAMA3], true, true, false),
+        "qwen2" | "deepseek-r1-qwen" | "kormo" | "f2llmv2" | "domyn-edge" | "hunyuan"
+        | "grok-2" | "solar-open" => (&[QWEN2], false, false, false),
         "stablelm2" | "megrez" => (&[QWEN2], false, false, true),
+        "deepseek-v3" | "hunyuan-dense" | "hy_v4" | "joyai-llm" => (
+            &[r"\p{N}{1,3}", DEEPSEEK3_CJK, DEEPSEEK3_MAIN],
+            false,
+            false,
+            false,
+        ),
+        "spark2_5" => (
+            &[
+                r"\p{N}{1,3}",
+                DEEPSEEK3_CJK,
+                "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+|[\r\n]|\\s+(?!\\S)|\\s+",
+                r"\p{N}",
+            ],
+            false,
+            false,
+            false,
+        ),
+        "deepseek-llm" => (
+            &[
+                r"[\r\n]",
+                r"\s?[A-Za-zµÀ-ÖØ-öø-ƺƼ-ƿǄ-ʓʕ-ʯͰ-ͳͶͷͻ-ͽͿΆΈ-ΊΌΎ-ΡΣ-ϵϷ-ҁҊ-ԯԱ-ՖႠ-ჅᎠ-Ᏽᏸ-ᏽᲐ-ᲺᲽ-Ჿᴀ-ᴫᵫ-ᵷᵹ-ᶚḀ-ἕἘ-Ἕἠ-ὅὈ-Ὅὐ-ὗὙὛὝὟ-ώᾀ-ᾴᾶ-ᾼιῂ-ῄῆ-ῌῐ-ΐῖ-Ίῠ-Ῥῲ-ῴῶ-ῼℂℇℊ-ℓℕℙ-ℝℤΩℨK-ℭℯ-ℴℹℼ-ℿⅅ-ⅉⅎↃↄⰀ-ⱻⱾ-ⳤⳫ-ⳮⳲⳳꙀ-ꙭꚀ-ꚛꜢ-ꝯꝱ-ꞇꞋ-ꞎꭰ-ꮿﬀ-ﬆﬓ-ﬗＡ-Ｚａ-ｚ𐐀-𐑏𐒰-𐓓𐓘-𐓻𐲀-𐲲𐳀-𐳲𑢠-𑣟𞤀-𞥃]+",
+                r"\s?[!-/:-~！-／：-～‘-‟　-。]+",
+                r"\s+$",
+                r"[一-龥ࠀ-一가-퟿]+",
+                r"\p{N}+",
+            ],
+            false,
+            false,
+            false,
+        ),
+        "minicpm5" => (
+            &[
+                r"\p{N}{1,3}",
+                r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+                r"\p{N}+",
+            ],
+            true,
+            false,
+            false,
+        ),
+        "bailingmoe" | "bailingmoe2" | "llada-moe" => (
+            &[
+                r"'(?:[sSdDmMtT]|[lL][lL]|[vV][eE]|[rR][eE])|[^\r\n\p{L}\p{N}]?\p{L}+| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+",
+                r"\p{N}",
+            ],
+            false,
+            false,
+            false,
+        ),
+        "minimax-m2" => (&[GPT4O_MARKS_BODY, r"\p{N}{1,3}"], false, false, false),
+        "granite-embed-multi-97m" => (&[GPT4O_MARKS_BODY, r"\p{N}{1,3}"], true, false, false),
+        "cohere2moe" | "tiny_aya" => (
+            &[
+                r"\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}",
+                GPT4O_MARKS_BODY,
+                r"\p{N}{1,3}",
+            ],
+            false,
+            false,
+            false,
+        ),
+        "youtu" => (
+            &[
+                r"[가-힣ㄱ-ㆎ]+|[！…“”‘’—：；，、-〿︰-﹏]+|[ㄅ-ㄯ]+|[一-龥぀-ゟ゠-ヿ]+",
+                r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+                r"\p{N}",
+            ],
+            true,
+            false,
+            false,
+        ),
+        "jais-2" => (
+            &[
+                r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s{512}(?!\S)|\s{256}(?!\S)|\s{128}(?!\S)|\s{64}(?!\S)|\s{32}(?!\S)|\s{16}(?!\S)|\s{8}(?!\S)|\s{4}(?!\S)|\s{1,2}(?!\S)|\s{1}",
+                r"\p{N}{1,3}",
+            ],
+            false,
+            false,
+            true,
+        ),
+        "exaone-moe" => (
+            &[
+                r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?(?:\p{L}\p{M}*(?: \p{L}\p{M}*)*)+| ?[^\s\p{L}\p{N}]+[\r\n/]?|\s*[\r\n]|\s+(?!\S)|\s+",
+                r"\p{N}",
+            ],
+            false,
+            false,
+            true,
+        ),
+        "chameleon" => (
+            &[
+                r"<sentinel:[0-9]+>",
+                r"(IMGIMG)((A|B|C|D|E|F|G|H|I){1,4})Z",
+                r"([\t\n]|    |  )",
+                r"\p{N}",
+                r"[\p{P}!-/:-@\[-`{-~]",
+                GPT2,
+            ],
+            false,
+            true,
+            false,
+        ),
+        "seed-coder" => (
+            &[
+                r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1}| ?[^\s\p{L}\p{N}\r\n]+|\s*[\r\n]+|\s+(?!\S)|\s+",
+            ],
+            false,
+            false,
+            false,
+        ),
+        "afmoe" => (
+            &[
+                r"\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}",
+                r"[一-鿿㐀-䶿豈-﫿぀-ゟ゠-ヿ･-ﾟ⼀-⿟เ-๿຀-໿ក-៿က-႟ꩠ-ꩿꧠ-꧿가-힯ᄀ-ᇿ]+",
+                DEEPSEEK3_MAIN,
+            ],
+            false,
+            false,
+            false,
+        ),
+        "laguna" => (&[r"[^\n]+|[\n]+", QWEN2], false, false, false),
+        "mellum2" => (&[r"\p{N}", GPT2], false, false, false),
+        "k2-horizon" => (
+            &[
+                r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?(?:\p{L}|\p{M}|\u{200C}|\u{200D})+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+            ],
+            false,
+            false,
+            false,
+        ),
+        "nemotron-3.5-embed" => (
+            &[
+                r"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+                r"\p{N}",
+            ],
+            true,
+            true,
+            true,
+        ),
+        "ufakzeka" => (
+            &[
+                r"[^\r\n\p{L}\p{N}]?\p{L}+| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+                r"\p{N}",
+            ],
+            false,
+            false,
+            false,
+        ),
+        "raon" => (
+            &[
+                " ?[\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}]+| ?(?:(?:(?![\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}])\\p{L})\\p{M}*)+(?: (?:(?:(?![\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}])\\p{L})\\p{M}*)+)*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+            ],
+            false,
+            false,
+            false,
+        ),
+        "bilge" => (
+            &[
+                r"[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+            ],
+            false,
+            false,
+            false,
+        ),
+        "superbpe" => (&[r"\p{N}+", r"(?=(\d{3})+(?!\d))"], false, false, false),
+        "zonos3" => (
+            &[r" ?[^\s\p{L}\p{N}]{2,}[\r\n/]*| +(?!\S)", r"\p{N}{1,3}"],
+            false,
+            false,
+            false,
+        ),
         "qwen35" | "qwen4" => (
             &[
                 r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
@@ -92,6 +270,7 @@ fn profile(name: &str) -> Result<Profile> {
             )));
         }
     };
+    let clear_default_bos = matches!(name, "chatglm-bpe" | "glm4" | "glm5" | "inkling2");
     let ascii_lstrip: &'static [&'static str] = match name {
         "jina-v2-de" | "jina-v2-es" => &["<mask>"],
         _ => &[],
@@ -101,6 +280,7 @@ fn profile(name: &str) -> Result<Profile> {
         ignore_merges,
         add_bos,
         clean_spaces,
+        clear_default_bos,
         ascii_lstrip,
     })
 }
@@ -404,11 +584,23 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufT
     let added: Vec<Value> = tokens.iter().zip(types.iter().copied()).enumerate().filter(|(_, (_, kind))| matches!(kind, crate::TokenEventKind::Unknown | crate::TokenEventKind::Control | crate::TokenEventKind::UserDefined)).map(|(id, (token, kind))| json!({"id":id,"content":token,"single_word":false,"lstrip":profile.ascii_lstrip.contains(&token.as_ref()),"rstrip":false,"strip_whitespace":"ascii","normalized":false,"special":kind.is_special()})).collect();
     let add_bos = flag(facts, "tokenizer.ggml.add_bos_token", profile.add_bos)?;
     let add_eos = flag(facts, "tokenizer.ggml.add_eos_token", false)?;
-    let bos_id = boundary_id(facts, "tokenizer.ggml.bos_token_id", tokens.len())?;
+    let bos_id = if profile.clear_default_bos && !facts.contains_key("tokenizer.ggml.bos_token_id")
+    {
+        None
+    } else {
+        Some(boundary_id(
+            facts,
+            "tokenizer.ggml.bos_token_id",
+            tokens.len(),
+        )?)
+    };
     let eos_id = boundary_id(facts, "tokenizer.ggml.eos_token_id", tokens.len())?;
     let mut template = Vec::new();
     let mut special = Map::new();
-    for (enabled, id, before) in [(add_bos, bos_id, true), (add_eos, eos_id, false)] {
+    for (enabled, id, before) in [(add_bos, bos_id, true), (add_eos, Some(eos_id), false)] {
+        let Some(id) = id else {
+            continue;
+        };
         if before {
             if enabled {
                 let token = tokens[id].as_ref();
@@ -475,7 +667,9 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufT
         prepend_scheme: scheme,
         add_bos,
         add_eos,
-        bos_token_id: Some(u32::try_from(bos_id).map_err(|e| error(e.to_string()))?),
+        bos_token_id: bos_id
+            .map(|id| u32::try_from(id).map_err(|e| error(e.to_string())))
+            .transpose()?,
         eos_token_id: Some(u32::try_from(eos_id).map_err(|e| error(e.to_string()))?),
         clean_spaces: flag(facts, "tokenizer.ggml.clean_spaces", profile.clean_spaces)?,
     };
@@ -627,9 +821,10 @@ mod byte_bpe_profile_tests {
         assert_eq!(tokenizer("smaug-bpe")?.encode("ab")?, vec![0, 1]);
         assert_eq!(tokenizer("llama3")?.encode("ab")?, vec![2]);
         let gpt4o = profile("gpt-4o")?;
-        assert_eq!(gpt4o.patterns, &[super::GPT4O]);
+        assert_eq!(gpt4o.patterns, &[super::GPT4O_MARKS_BODY, r"\p{N}{1,3}"]);
         assert!(!gpt4o.ignore_merges && !gpt4o.add_bos && !gpt4o.clean_spaces);
         assert_eq!(tokenizer("gpt-4o")?.encode("ab")?, vec![0, 1]);
+        assert!(profile("glm4")?.clear_default_bos && profile("inkling2")?.clear_default_bos);
         let tekken = profile("tekken")?;
         assert_eq!(tekken.patterns, &[super::TEKKEN]);
         assert!(tekken.ignore_merges && tekken.add_bos && !tekken.clean_spaces);
@@ -651,6 +846,58 @@ mod byte_bpe_profile_tests {
             "tekken combining-mark control",
         )?;
         assert_eq!(tekken_tok.encode("a\u{0301}b")?, vec![7]);
+        // Verify every newly added llama.cpp byte-BPE profile compiles cleanly and encodes.
+        for name in [
+            "llama4",
+            "kanana2",
+            "talkie",
+            "inkling2",
+            "pixtral",
+            "tekken-num3",
+            "chatglm-bpe",
+            "glm4",
+            "glm5",
+            "deepseek-llm",
+            "deepseek-v3",
+            "hunyuan-dense",
+            "hy_v4",
+            "joyai-llm",
+            "spark2_5",
+            "youtu",
+            "jais-2",
+            "minicpm5",
+            "minimax-m2",
+            "bailingmoe",
+            "bailingmoe2",
+            "llada-moe",
+            "grok-2",
+            "solar-open",
+            "seed-coder",
+            "exaone-moe",
+            "chameleon",
+            "granite-embed-multi-97m",
+            "cohere2moe",
+            "tiny_aya",
+            "superbpe",
+            "zonos3",
+            "afmoe",
+            "laguna",
+            "mellum2",
+            "k2-horizon",
+            "nemotron-3.5-embed",
+            "ufakzeka",
+            "raon",
+            "bilge",
+            "jina-v1-en",
+            "jina-v2-code",
+            "roberta-bpe",
+        ] {
+            let tok = tokenizer(name)?;
+            assert!(
+                !tok.encode("ab")?.is_empty(),
+                "profile {name} must encode non-empty token IDs"
+            );
+        }
         Ok(())
     }
 }

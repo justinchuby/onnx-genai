@@ -21,7 +21,6 @@ pub(super) struct Bank<'a> {
     pub(super) depth: usize,
     pub(super) width: usize,
     pub(super) block_bytes: usize,
-    #[cfg(target_arch = "aarch64")]
     pub(super) format: Option<onnx_runtime_ir::dequantize_packed::Format>,
     decode: fn(&[u8], &mut [f32]),
 }
@@ -65,7 +64,6 @@ impl<'a> Prepared<'a> {
                 .expect("validated nonempty shape"),
             width,
             block_bytes,
-            #[cfg(target_arch = "aarch64")]
             format: Some(self.metadata.format()),
             decode: super::dequantize_packed::decoder(self.metadata.format()),
         }
@@ -263,7 +261,6 @@ mod tests {
                 depth,
                 width,
                 block_bytes,
-                #[cfg(target_arch = "aarch64")]
                 format: Some(format),
                 decode: super::super::dequantize_packed::decoder(format),
             };
@@ -325,7 +322,6 @@ mod tests {
                     depth: 8,
                     width: 4,
                     block_bytes: 16,
-                    #[cfg(target_arch = "aarch64")]
                     format: None,
                     decode: decode_test_f32_block,
                 };
@@ -349,6 +345,58 @@ mod tests {
                     "row_count={row_count} task_runtime: {native_out:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn mxfp4_simd_projection_matches_scalar_including_subnormal_and_nan_blocks() {
+        let depth = 512;
+        let (width, block_bytes) = Format::Mxfp4.block();
+        let blocks = depth / width;
+        let first = 3;
+        let columns = 21; // exercises 8-row, 4-row, and scalar tail paths
+        let mut data = vec![0u8; (first + columns) * blocks * block_bytes];
+        for (idx, block) in data.chunks_exact_mut(block_bytes).enumerate() {
+            block[0] = match idx % 17 {
+                0 => 0,   // subnormal E8M0
+                1 => 1,   // subnormal half-scale
+                2 => 127, // scale = 1.0
+                3 => 255, // NaN scale (0 * NaN must stay 0.0)
+                _ => 120 + (idx % 14) as u8,
+            };
+            let is_nan = block[0] == 255;
+            for (j, byte) in block[1..].iter_mut().enumerate() {
+                if is_nan {
+                    // All-zero nibbles with NaN scale must produce finite 0.0.
+                    *byte = if idx % 2 == 0 { 0x00 } else { 0x88 };
+                } else {
+                    *byte = ((idx * 37 + j * 19) & 0xff) as u8;
+                }
+            }
+        }
+        let bank = Bank {
+            data: &data,
+            depth,
+            width,
+            block_bytes,
+            format: Some(Format::Mxfp4),
+            decode: super::super::dequantize_packed::decoder(Format::Mxfp4),
+        };
+        let input: Vec<f32> = (0..depth)
+            .map(|i| ((i * 23 % 97) as f32 - 48.0) * 0.05)
+            .collect();
+        let mut scratch = [0.0f32; 256];
+        let expected: Vec<f32> = (0..columns)
+            .map(|c| bank.dot(first + c, &input, &mut scratch))
+            .collect();
+        let mut actual = vec![f32::NAN; columns];
+        bank.project_serial(first, &input, &mut actual);
+        for (c, (&got, &want)) in actual.iter().zip(&expected).enumerate() {
+            let tol = 1e-4 * want.abs().max(1.0);
+            assert!(
+                got.is_finite() && (got - want).abs() <= tol,
+                "mxfp4 col {c}: got={got}, want={want}, tol={tol}"
+            );
         }
     }
 
@@ -439,7 +487,6 @@ mod tests {
                 depth,
                 width,
                 block_bytes,
-                #[cfg(target_arch = "aarch64")]
                 format: Some(format),
                 decode: super::super::dequantize_packed::decoder(format),
             };
