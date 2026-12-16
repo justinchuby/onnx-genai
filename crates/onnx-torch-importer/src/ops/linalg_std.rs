@@ -14,7 +14,6 @@ pub fn supports(target: &str) -> bool {
         target,
         // Standard ONNX linalg ops
         "aten._linalg_det.default"
-            | "aten.linalg_slogdet.default"
             | "aten.linalg_vector_norm.default"
             | "aten.linalg_matrix_norm.default"
             | "aten.linalg_matrix_norm.str_ord"
@@ -83,11 +82,6 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
                 Vec::new(),
             )])
         }
-        "aten.linalg_slogdet.default" => Err(ctx.err(
-            "aten.linalg_slogdet requires LU factorization (`pkg.torch.aten::linalg_lu_factor_ex`) \
-             to avoid determinant overflow/underflow on large or ill-conditioned matrices; \
-             deferred to Phase 3b",
-        )),
         "aten.linalg_vector_norm.default" => lower_vector_norm(ctx),
         "aten.linalg_matrix_norm.default" | "aten.linalg_matrix_norm.str_ord" => {
             lower_matrix_norm(ctx)
@@ -426,8 +420,24 @@ fn lower_matrix_norm(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
         if ord_str == "fro" {
             return emit_vector_norm(ctx, x, 2.0, Some(&dim), keepdim);
         }
+        if ord_str == "nuc" {
+            let rank = ctx
+                .builder
+                .rank(x)
+                .ok_or_else(|| ctx.err("linalg_matrix_norm requires known input rank"))?;
+            let d0 = ctx.normalize_axis(dim[0], rank)?;
+            let d1 = ctx.normalize_axis(dim[1], rank)?;
+            return crate::ops::linalg::lower_svd_matrix_norm(
+                ctx,
+                x,
+                d0,
+                d1,
+                keepdim,
+                crate::ops::linalg::SvdMatrixNormKind::Nuclear,
+            );
+        }
         return Err(ctx.err(format!(
-            "linalg_matrix_norm string ord '{ord_str}' (e.g. 'nuc') requires SVD (deferred to Phase 3b)"
+            "linalg_matrix_norm unsupported string ord '{ord_str}'; expected \"fro\" or \"nuc\""
         )));
     }
     let ord = ctx.float_arg("ord", 1, Some(2.0))?;
@@ -477,14 +487,29 @@ fn lower_matrix_norm(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
         }
         return Ok(vec![out]);
     }
-    if (ord - 2.0).abs() == 0.0 || (ord + 2.0).abs() == 0.0 {
-        return Err(ctx.err(format!(
-            "aten.linalg_matrix_norm with spectral ord={ord} requires SVD (deferred to Phase 3b)"
-        )));
+    if (ord - 2.0).abs() == 0.0 {
+        return crate::ops::linalg::lower_svd_matrix_norm(
+            ctx,
+            x,
+            d0,
+            d1,
+            keepdim,
+            crate::ops::linalg::SvdMatrixNormKind::SpectralMax,
+        );
+    }
+    if (ord + 2.0).abs() == 0.0 {
+        return crate::ops::linalg::lower_svd_matrix_norm(
+            ctx,
+            x,
+            d0,
+            d1,
+            keepdim,
+            crate::ops::linalg::SvdMatrixNormKind::SpectralMin,
+        );
     }
     Err(ctx.err(format!(
         "aten.linalg_matrix_norm unsupported numeric ord={ord}; supported matrix norm orders are \
-         \"fro\", 1, -1, inf, -inf (with \"nuc\", 2, -2 deferred to Phase 3b SVD)"
+         \"fro\", \"nuc\", 1, -1, 2, -2, inf, -inf"
     )))
 }
 

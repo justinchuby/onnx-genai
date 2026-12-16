@@ -47,7 +47,7 @@ use onnx_genai_metadata::InferenceMetadata;
 use onnx_runtime_ir::graph_rewrite::PassContext;
 use onnx_runtime_ir::{Graph, TensorData, WeightRef};
 use onnx_runtime_loader::{Model, ModelMetadata, WeightStore, write_model};
-use onnx_runtime_optimizer::{default_passes, run_passes};
+use onnx_runtime_optimizer::{default_passes, run_passes, standard_fusion_passes};
 use onnx_runtime_shape_inference::{InferenceRegistry, MergePolicy};
 
 /// Default ONNX IR version emitted by `onnx-torch-importer` (IR version 14).
@@ -83,8 +83,14 @@ pub struct ImportOptions {
     pub model_name: Option<String>,
     /// Run `onnx-runtime-shape-inference` after lowering (default: `true`).
     pub run_shape_inference: bool,
-    /// Run `ConstantFolding` + `DeadNodeElimination` after shape inference (default: `true`).
+    /// Run `ConstantFolding` + `DeadNodeElimination` (and [`Self::fuse_standard_ops`] when
+    /// enabled) after shape inference (default: `true`).
     pub optimize: bool,
+    /// When [`Self::optimize`] is `true`, also run `StandardOpFusion` (`RotaryEmbedding`,
+    /// `LinearAttention`, `RMSNormalization`, `LayerNormalization`, `Attention`, `Gelu`, `Swish`)
+    /// so imported graphs and converted `.onnx` files emit fused opset-29 standard operators
+    /// directly (default: `true`).
+    pub fuse_standard_ops: bool,
     /// When to synthesize [`InferenceMetadata`] (default: [`MetadataPolicy::Auto`]).
     pub metadata_policy: MetadataPolicy,
     /// Optional ONNX artifact path recorded inside synthesized `InferenceMetadata`
@@ -108,6 +114,7 @@ impl Default for ImportOptions {
             model_name: None,
             run_shape_inference: true,
             optimize: true,
+            fuse_standard_ops: true,
             metadata_policy: MetadataPolicy::Auto,
             artifact_name: None,
             state_hints: BTreeMap::new(),
@@ -279,7 +286,12 @@ fn import_from_archive<R: Read + Seek>(
     }
 
     if options.optimize {
-        run_passes(&mut graph, &default_passes(), &PassContext::new())
+        let passes = if options.fuse_standard_ops {
+            standard_fusion_passes()
+        } else {
+            default_passes()
+        };
+        run_passes(&mut graph, &passes, &PassContext::new())
             .map_err(|err| ImportError::Optimization(format!("{err}")))?;
         if options.run_shape_inference {
             let registry = InferenceRegistry::native_runtime_registry();
