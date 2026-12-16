@@ -389,19 +389,22 @@ fn lower_upsample(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<Val
         ctx.bool_arg("align_corners", 2, Some(false))?
     };
 
+    // Non-aligned linear/cubic and nearest_exact all use `half_pixel` to match PyTorch 2.15
+    // (including length-1 output averaging on linear interpolation).
     let coord_mode = if is_nearest_exact {
         "half_pixel"
     } else if is_nearest {
         "asymmetric"
     } else if align_corners {
         "align_corners"
-    } else if is_aa {
-        "half_pixel"
     } else {
-        "pytorch_half_pixel"
+        "half_pixel"
     };
 
-    let output_size = ctx.opt_ints_arg("output_size", 1)?;
+    let output_size_elems = match ctx.find_arg("output_size", 1) {
+        None | Some(crate::schema::Argument::AsNone(_)) => None,
+        Some(_) => Some(ctx.symints_arg("output_size", 1)?),
+    };
     let scale_pos = if is_nearest { 2 } else { 3 };
     let scale_factors = if is_vec {
         ctx.opt_floats_arg("scale_factors", scale_pos)?
@@ -426,13 +429,15 @@ fn lower_upsample(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<Val
     };
 
     let spatial_axes: Vec<i64> = (0..spatial_rank).map(|i| (i + 2) as i64).collect();
-    let inputs = if let Some(out_spatial) = output_size {
-        let sizes_t = ctx.builder.const_i64_vec(&out_spatial);
-        vec![Some(x), None, None, Some(sizes_t)]
-    } else if let Some(sf) = scale_factors {
+    // Preserve explicit `scale_factors` when provided (even alongside `output_size`, as PyTorch
+    // computes sampling ratios from the explicit scale factor), and support symbolic `output_size`.
+    let inputs = if let Some(sf) = scale_factors {
         let sf_f32: Vec<f32> = sf.into_iter().map(|v| v as f32).collect();
         let scales_t = ctx.builder.const_f32_vec(&sf_f32);
         vec![Some(x), None, Some(scales_t)]
+    } else if let Some(out_spatial) = output_size_elems {
+        let sizes_t = ctx.builder.build_shape_tensor(&out_spatial);
+        vec![Some(x), None, None, Some(sizes_t)]
     } else {
         return Err(ctx.err("upsample requires either 'output_size' or 'scale_factors'"));
     };
@@ -448,7 +453,7 @@ fn lower_upsample(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<Val
     if is_nearest_exact {
         attrs.push((
             "nearest_mode",
-            Attribute::String(b"round_prefer_floor".to_vec()),
+            Attribute::String(b"round_prefer_ceil".to_vec()),
         ));
     } else if is_nearest {
         attrs.push(("nearest_mode", Attribute::String(b"floor".to_vec())));

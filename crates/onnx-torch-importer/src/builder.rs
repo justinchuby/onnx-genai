@@ -26,26 +26,76 @@ pub struct IrBuilder<'g> {
     constants: HashMap<(DataType, Vec<usize>, Vec<u8>), ValueId>,
     complex_values: HashSet<ValueId>,
     sequence_values: HashMap<ValueId, SequenceInfo>,
+    reserved_names: HashSet<String>,
     next_id: u64,
 }
 
 impl<'g> IrBuilder<'g> {
     /// Wrap `graph` in a fresh [`IrBuilder`].
     pub fn new(graph: &'g mut Graph) -> Self {
+        let reserved_names = graph
+            .values()
+            .iter()
+            .filter_map(|(_, v)| v.name.clone())
+            .collect();
         Self {
             graph,
             constants: HashMap::new(),
             complex_values: HashSet::new(),
             sequence_values: HashMap::new(),
+            reserved_names,
             next_id: 0,
         }
     }
 
-    /// Generate a unique deterministic value name with the given prefix.
+    /// Wrap a child subgraph `graph` while reserving all ancestor SSA value names and
+    /// continuing from the parent's monotonic `next_id` so local names never collide with captures.
+    pub fn new_child(graph: &'g mut Graph, start_id: u64, reserved_names: HashSet<String>) -> Self {
+        Self {
+            graph,
+            constants: HashMap::new(),
+            complex_values: HashSet::new(),
+            sequence_values: HashMap::new(),
+            reserved_names,
+            next_id: start_id,
+        }
+    }
+
+    /// Current monotonic suffix counter (passed to child subgraph builders).
+    pub fn next_id(&self) -> u64 {
+        self.next_id
+    }
+
+    /// Advance the monotonic suffix counter after a child subgraph finishes building.
+    pub fn advance_next_id(&mut self, next_id: u64) {
+        if next_id > self.next_id {
+            self.next_id = next_id;
+        }
+    }
+
+    /// Collect all value names currently visible in this graph and any enclosing ancestor scopes.
+    pub fn visible_value_names(&self) -> HashSet<String> {
+        let mut names = self.reserved_names.clone();
+        for (_, v) in self.graph.values().iter() {
+            if let Some(n) = &v.name {
+                names.insert(n.clone());
+            }
+        }
+        names
+    }
+
+    /// Generate a unique deterministic value name with the given prefix that never collides
+    /// with any visible ancestor or local SSA value name.
     pub fn fresh_name(&mut self, prefix: &str) -> String {
-        let id = self.next_id;
-        self.next_id += 1;
-        format!("{prefix}_{id}")
+        loop {
+            let id = self.next_id;
+            self.next_id += 1;
+            let candidate = format!("{prefix}_{id}");
+            if !self.reserved_names.contains(&candidate) {
+                self.reserved_names.insert(candidate.clone());
+                return candidate;
+            }
+        }
     }
 
     /// Record whether `val` carries PyTorch complex values unpacked into `[..., 2]`.

@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use onnx_runtime_ir::{DataType, Graph, ValueId};
+use onnx_runtime_ir::{Attribute, DataType, Graph, ValueId};
 
 use crate::builder::IrBuilder;
 use crate::error::Result;
@@ -513,8 +513,11 @@ fn build_if_branch(
     }
 
     let out_dtypes;
+    let visible_names = ctx.builder.visible_value_names();
+    let start_id = ctx.builder.next_id();
+    let end_id;
     {
-        let mut sub_builder = IrBuilder::new(&mut sub_graph);
+        let mut sub_builder = IrBuilder::new_child(&mut sub_graph, start_id, visible_names);
         let mut sub_env: HashMap<String, ValueId> = HashMap::new();
         let mut capture_map: HashMap<ValueId, ValueId> = HashMap::new();
 
@@ -565,7 +568,9 @@ fn build_if_branch(
             sub_builder.graph.add_output(out_val);
         }
         out_dtypes = dts;
+        end_id = sub_builder.next_id();
     }
+    ctx.builder.advance_next_id(end_id);
     Ok((sub_graph, out_dtypes))
 }
 
@@ -595,17 +600,24 @@ fn lower_while_loop(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
         &body_fn.name
     });
     let mut body_graph = new_subgraph(body_name);
-    let mut merged_meta = ctx.fx_tensor_values.clone();
+
+    // Keep body_fn and cond_fn FX metadata namespaces strictly separate so colliding FX node
+    // names (e.g., `add`) never overwrite each other's shape/dtype metadata.
+    let mut body_meta = ctx.fx_tensor_values.clone();
     for (k, v) in &body_fn.graph.tensor_values {
-        merged_meta.insert(k.clone(), v.clone());
+        body_meta.insert(k.clone(), v.clone());
     }
+    let mut cond_meta = ctx.fx_tensor_values.clone();
     for (k, v) in &cond_fn.graph.tensor_values {
-        merged_meta.insert(k.clone(), v.clone());
+        cond_meta.insert(k.clone(), v.clone());
     }
 
     let carried_dtypes: Vec<DataType> = carried.iter().map(|&v| ctx.builder.dtype(v)).collect();
+    let visible_names = ctx.builder.visible_value_names();
+    let start_id = ctx.builder.next_id();
+    let end_id;
     {
-        let mut sub_builder = IrBuilder::new(&mut body_graph);
+        let mut sub_builder = IrBuilder::new_child(&mut body_graph, start_id, visible_names);
         let mut capture_map: HashMap<ValueId, ValueId> = HashMap::new();
 
         // 0: iteration_num (int64 scalar)
@@ -649,7 +661,7 @@ fn lower_while_loop(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
             .map(|&v| capture_outer_value(ctx.builder, &mut sub_builder, &mut capture_map, v))
             .collect();
 
-        // Lower `body_fn(formal_carried..., captured_additional...)`.
+        // Lower `body_fn(formal_carried..., captured_additional...)` with its own metadata map.
         let mut body_env: HashMap<String, ValueId> = HashMap::new();
         for (idx, in_arg) in body_fn.graph.inputs.iter().enumerate() {
             if let Some(in_name) = fx_arg_name(in_arg) {
@@ -675,7 +687,7 @@ fn lower_while_loop(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
             &mut body_env,
             ctx.constant_inputs,
             ctx.static_symints,
-            &merged_meta,
+            &body_meta,
             &body_fn.graph,
         )?;
         if next_carried.len() != carried.len() {
@@ -685,8 +697,19 @@ fn lower_while_loop(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
                 carried.len()
             )));
         }
+        for (slot, (&next_v, &expected_dt)) in
+            next_carried.iter().zip(carried_dtypes.iter()).enumerate()
+        {
+            let actual_dt = sub_builder.dtype(next_v);
+            if actual_dt != expected_dt {
+                return Err(ctx.err(format!(
+                    "higher_order.while_loop body_fn carried output slot {slot} has dtype {actual_dt:?}, \
+                     expected {expected_dt:?} matching carried input slot {slot}"
+                )));
+            }
+        }
 
-        // Lower `cond_fn(next_carried..., captured_additional...)` to compute cond_out.
+        // Lower `cond_fn(next_carried..., captured_additional...)` with its own metadata map.
         let mut cond_env: HashMap<String, ValueId> = HashMap::new();
         for (idx, in_arg) in cond_fn.graph.inputs.iter().enumerate() {
             if let Some(in_name) = fx_arg_name(in_arg) {
@@ -712,7 +735,7 @@ fn lower_while_loop(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
             &mut cond_env,
             ctx.constant_inputs,
             ctx.static_symints,
-            &merged_meta,
+            &cond_meta,
             &cond_fn.graph,
         )?;
         if next_cond_outs.len() != 1 {
@@ -730,7 +753,9 @@ fn lower_while_loop(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
             let out_val = materialize_subgraph_output(&mut sub_builder, val);
             sub_builder.graph.add_output(out_val);
         }
+        end_id = sub_builder.next_id();
     }
+    ctx.builder.advance_next_id(end_id);
 
     propagate_domain_opsets(ctx.builder.graph, &body_graph);
     let mut loop_inputs = Vec::with_capacity(2 + carried.len());
@@ -750,7 +775,7 @@ fn lower_while_loop(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     Ok(outs)
 }
 
-/// Lower `higher_order.scan(combine_fn, init, xs, additional_inputs, reverse=False)` -> ONNX `Loop`.
+/// Lower `higher_order.scan(combine_fn, init, xs, additional_inputs, reverse=False)` -> native ONNX `Scan`.
 fn lower_scan(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let combine_fn = graph_arg(ctx, "combine_fn", 0)?;
     let init = resolve_tuple_values(ctx, "init", 1, true)?;
@@ -758,30 +783,12 @@ fn lower_scan(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let additional = resolve_tuple_values(ctx, "additional_inputs", 3, false)?;
     let reverse = ctx.bool_arg("reverse", 4, Some(false))?;
 
-    // Trip count M = xs[0].shape[0] (static constant when known, else Shape(xs[0])[0]).
-    let trip_count = if let Some(&first_x) = xs.first() {
-        if let Some(t) = ctx
-            .builder
-            .known_shape(first_x)
-            .and_then(|s| s.first())
-            .and_then(|d| d.as_static())
-        {
-            ctx.builder.const_i64(t as i64)
-        } else {
-            let sh = ctx.builder.shape(first_x, Some(0), Some(1));
-            let empty = ctx.builder.const_i64_vec(&[]);
-            let scalar = ctx.builder.reshape(sh, empty, false);
-            ctx.builder
-                .set_value_meta(scalar, DataType::Int64, Vec::new());
-            scalar
-        }
-    } else {
-        ctx.builder.const_i64(0)
-    };
-    let init_cond = ctx.builder.const_bool(true);
+    if xs.is_empty() {
+        return Ok(init);
+    }
 
     let body_name = ctx.builder.fresh_name(if combine_fn.name.is_empty() {
-        "scan_loop_body"
+        "scan_body"
     } else {
         &combine_fn.name
     });
@@ -792,28 +799,18 @@ fn lower_scan(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     }
 
     let num_carries = init.len();
+    let num_scan_inputs = xs.len();
+    let init_dtypes: Vec<DataType> = init.iter().map(|&v| ctx.builder.dtype(v)).collect();
     let num_scan_outputs: usize;
     let out_dtypes: Vec<DataType>;
+    let visible_names = ctx.builder.visible_value_names();
+    let start_id = ctx.builder.next_id();
+    let end_id;
     {
-        let mut sub_builder = IrBuilder::new(&mut body_graph);
+        let mut sub_builder = IrBuilder::new_child(&mut body_graph, start_id, visible_names);
         let mut capture_map: HashMap<ValueId, ValueId> = HashMap::new();
 
-        // 0: iter_num (int64 scalar)
-        let iter_name = sub_builder.fresh_name("iter_num");
-        let iter_val = sub_builder
-            .graph
-            .create_named_value(iter_name, DataType::Int64, Vec::new());
-        sub_builder.graph.add_input(iter_val);
-
-        // 1: cond_in (bool scalar)
-        let cond_in_name = sub_builder.fresh_name("cond_in");
-        let cond_in_val =
-            sub_builder
-                .graph
-                .create_named_value(cond_in_name, DataType::Bool, Vec::new());
-        sub_builder.graph.add_input(cond_in_val);
-
-        // 2..2+K: carried state inputs
+        // Formal inputs of ONNX Scan body: (state_0..state_{K-1}, scan_in_0..scan_in_{N-1}).
         let mut formal_carries = Vec::with_capacity(num_carries);
         for (i, &outer_c) in init.iter().enumerate() {
             let dt = ctx.builder.dtype(outer_c);
@@ -830,30 +827,22 @@ fn lower_scan(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
             formal_carries.push(cval);
         }
 
-        // Index for slicing xs[j] along axis 0: `iter_num` forward, or `M - 1 - iter_num` reverse.
-        let step_idx = if reverse {
-            let cap_m =
-                capture_outer_value(ctx.builder, &mut sub_builder, &mut capture_map, trip_count);
-            let one = sub_builder.const_i64(1);
-            let last = sub_builder.sub(cap_m, one);
-            sub_builder.sub(last, iter_val)
-        } else {
-            iter_val
-        };
-
-        let mut x_slices = Vec::with_capacity(xs.len());
-        for &outer_x in &xs {
-            let cap_x =
-                capture_outer_value(ctx.builder, &mut sub_builder, &mut capture_map, outer_x);
-            let slice_x = sub_builder.gather(cap_x, step_idx, 0);
-            if let Some(sh) = ctx.builder.known_shape(outer_x)
+        let mut formal_x_elems = Vec::with_capacity(num_scan_inputs);
+        for (j, &outer_x) in xs.iter().enumerate() {
+            let dt = ctx.builder.dtype(outer_x);
+            let xname = sub_builder.fresh_name(&format!("scan_elem_{j}"));
+            let xval = if let Some(sh) = ctx.builder.known_shape(outer_x)
                 && !sh.is_empty()
             {
                 let remapped = remap_shape_symbols(ctx.builder.graph, sub_builder.graph, &sh[1..]);
-                let dt = ctx.builder.dtype(outer_x);
-                sub_builder.set_value_meta(slice_x, dt, remapped);
-            }
-            x_slices.push(slice_x);
+                sub_builder.graph.create_named_value(xname, dt, remapped)
+            } else {
+                let id = sub_builder.graph.create_named_value(xname, dt, Vec::new());
+                sub_builder.graph.mark_value_shape_unknown(id);
+                id
+            };
+            sub_builder.graph.add_input(xval);
+            formal_x_elems.push(xval);
         }
 
         let captured_additional: Vec<ValueId> = additional
@@ -861,17 +850,17 @@ fn lower_scan(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
             .map(|&v| capture_outer_value(ctx.builder, &mut sub_builder, &mut capture_map, v))
             .collect();
 
-        // Bind combine_fn inputs: (carries..., x_slices..., additional_inputs...).
+        // Bind combine_fn inputs: (carries..., x_elems..., additional_inputs...).
         let mut sub_env: HashMap<String, ValueId> = HashMap::new();
         for (idx, in_arg) in combine_fn.graph.inputs.iter().enumerate() {
             if let Some(in_name) = fx_arg_name(in_arg) {
                 let bound = if idx < formal_carries.len() {
                     Some(formal_carries[idx])
-                } else if idx < formal_carries.len() + x_slices.len() {
-                    Some(x_slices[idx - formal_carries.len()])
+                } else if idx < formal_carries.len() + formal_x_elems.len() {
+                    Some(formal_x_elems[idx - formal_carries.len()])
                 } else {
                     captured_additional
-                        .get(idx - formal_carries.len() - x_slices.len())
+                        .get(idx - formal_carries.len() - formal_x_elems.len())
                         .copied()
                 };
                 if let Some(v) = bound {
@@ -902,10 +891,22 @@ fn lower_scan(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
                 num_carries
             )));
         }
+        for (slot, (&next_v, &expected_dt)) in body_outs
+            .iter()
+            .take(num_carries)
+            .zip(init_dtypes.iter())
+            .enumerate()
+        {
+            let actual_dt = sub_builder.dtype(next_v);
+            if actual_dt != expected_dt {
+                return Err(ctx.err(format!(
+                    "higher_order.scan combine_fn carry output slot {slot} has dtype {actual_dt:?}, \
+                     expected {expected_dt:?} matching init carry slot {slot}"
+                )));
+            }
+        }
         num_scan_outputs = body_outs.len() - num_carries;
 
-        let cond_out = sub_builder.identity(cond_in_val);
-        sub_builder.graph.add_output(cond_out);
         let mut dts = Vec::with_capacity(body_outs.len());
         for val in body_outs {
             let out_val = materialize_subgraph_output(&mut sub_builder, val);
@@ -913,36 +914,46 @@ fn lower_scan(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
             sub_builder.graph.add_output(out_val);
         }
         out_dtypes = dts;
+        end_id = sub_builder.next_id();
     }
+    ctx.builder.advance_next_id(end_id);
 
     propagate_domain_opsets(ctx.builder.graph, &body_graph);
-    let mut loop_inputs = Vec::with_capacity(2 + num_carries);
-    loop_inputs.push(Some(trip_count));
-    loop_inputs.push(Some(init_cond));
+    let mut scan_inputs = Vec::with_capacity(num_carries + num_scan_inputs);
     for c in init {
-        loop_inputs.push(Some(c));
+        scan_inputs.push(Some(c));
+    }
+    for x in xs {
+        scan_inputs.push(Some(x));
     }
 
-    let mut outs = ctx.builder.emit_with_subgraphs(
-        "Loop",
-        loop_inputs,
+    let dir = i64::from(reverse);
+    let mut attrs = vec![
+        ("num_scan_inputs", Attribute::Int(num_scan_inputs as i64)),
+        ("scan_input_axes", Attribute::Ints(vec![0; num_scan_inputs])),
+        (
+            "scan_input_directions",
+            Attribute::Ints(vec![dir; num_scan_inputs]),
+        ),
+    ];
+    if num_scan_outputs > 0 {
+        attrs.push((
+            "scan_output_axes",
+            Attribute::Ints(vec![0; num_scan_outputs]),
+        ));
+        attrs.push((
+            "scan_output_directions",
+            Attribute::Ints(vec![dir; num_scan_outputs]),
+        ));
+    }
+
+    let outs = ctx.builder.emit_with_subgraphs(
+        "Scan",
+        scan_inputs,
         &out_dtypes,
-        Vec::new(),
+        attrs,
         vec![("body", body_graph)],
     );
-
-    // Reverse stacked scan outputs along axis 0 when `reverse=True` so ys[t] aligns with xs[t].
-    if reverse && num_scan_outputs > 0 {
-        let starts = ctx.builder.const_i64_vec(&[-1]);
-        let ends = ctx.builder.const_i64_vec(&[i64::MIN]);
-        let axes = ctx.builder.const_i64_vec(&[0]);
-        let steps = ctx.builder.const_i64_vec(&[-1]);
-        for scan_out in outs.iter_mut().skip(num_carries) {
-            *scan_out = ctx
-                .builder
-                .slice(*scan_out, starts, ends, Some(axes), Some(steps));
-        }
-    }
     Ok(outs)
 }
 
@@ -1012,6 +1023,61 @@ fn lower_invoke_subgraph(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> 
     inline_fx_graph(ctx, &subgraph.graph, &operands)
 }
 
+/// Explicit contract for a registered functionalizable in-place ATen mutation.
+struct FunctionalMutationSpec {
+    functional_target: &'static str,
+    /// Name of the single mutated argument (always `"self"` for standard in-place ATen ops).
+    mutated_arg: &'static str,
+    /// Whether the underlying PyTorch op returns the mutated tensor (slot 0) in addition to mutating it.
+    returns_self: bool,
+}
+
+fn resolve_functional_mutation_spec(canonical_inner: &str) -> Option<FunctionalMutationSpec> {
+    let functional_target = match canonical_inner {
+        "aten.add_.Tensor" => "aten.add.Tensor",
+        "aten.add_.Scalar" => "aten.add.Scalar",
+        "aten.sub_.Tensor" => "aten.sub.Tensor",
+        "aten.sub_.Scalar" => "aten.sub.Scalar",
+        "aten.mul_.Tensor" => "aten.mul.Tensor",
+        "aten.mul_.Scalar" => "aten.mul.Scalar",
+        "aten.div_.Tensor" => "aten.div.Tensor",
+        "aten.div_.Scalar" => "aten.div.Scalar",
+        "aten.div_.Tensor_mode" => "aten.div.Tensor_mode",
+        "aten.div_.Scalar_mode" => "aten.div.Scalar_mode",
+        "aten.copy_.default" => "aten.copy.default",
+        "aten.zero_.default" => "aten.zero.default",
+        "aten.fill_.Scalar" => "aten.fill.Scalar",
+        "aten.fill_.Tensor" => "aten.fill.Tensor",
+        "aten.relu_.default" => "aten.relu.default",
+        "aten.silu_.default" => "aten.silu.default",
+        "aten.sigmoid_.default" => "aten.sigmoid.default",
+        "aten.tanh_.default" => "aten.tanh.default",
+        "aten.abs_.default" => "aten.abs.default",
+        "aten.neg_.default" => "aten.neg.default",
+        "aten.exp_.default" => "aten.exp.default",
+        "aten.log_.default" => "aten.log.default",
+        "aten.sqrt_.default" => "aten.sqrt.default",
+        "aten.clamp_.default" => "aten.clamp.default",
+        "aten.clamp_.Tensor" => "aten.clamp.Tensor",
+        "aten.clamp_min_.default" => "aten.clamp_min.default",
+        "aten.clamp_max_.default" => "aten.clamp_max.default",
+        "aten.masked_fill_.Scalar" => "aten.masked_fill.Scalar",
+        "aten.masked_fill_.Tensor" => "aten.masked_fill.Tensor",
+        "aten.scatter_.src" => "aten.scatter.src",
+        "aten.scatter_.value" => "aten.scatter.value",
+        "aten.scatter_add_.default" => "aten.scatter_add.default",
+        "aten.index_put_.default" => "aten.index_put.default",
+        "aten.pow_.Tensor_Scalar" => "aten.pow.Tensor_Scalar",
+        "aten.pow_.Tensor_Tensor" => "aten.pow.Tensor_Tensor",
+        _ => return None,
+    };
+    Some(FunctionalMutationSpec {
+        functional_target,
+        mutated_arg: "self",
+        returns_self: true,
+    })
+}
+
 /// Lower `higher_order.auto_functionalized` and `higher_order.auto_functionalized_v2`.
 fn lower_auto_functionalized(ctx: &mut LoweringCtx<'_, '_>, is_v2: bool) -> Result<Vec<ValueId>> {
     let mutable_op_raw = ctx
@@ -1026,7 +1092,14 @@ fn lower_auto_functionalized(ctx: &mut LoweringCtx<'_, '_>, is_v2: bool) -> Resu
         }
     };
     let canonical_inner = canonical_target(raw_op_name);
-    let functional_target = inplace_to_functional_target(canonical_inner);
+    let spec = resolve_functional_mutation_spec(canonical_inner).ok_or_else(|| {
+        ctx.err(format!(
+            "auto_functionalized inner op '{raw_op_name}' does not have a registered functional \
+             mutation mapping in onnx-torch-importer; run `ep.run_decompositions()` or replace the \
+             custom/mutating op with a functional equivalent before exporting"
+        ))
+    })?;
+    let functional_target = spec.functional_target;
 
     // Collect bases (for v2) and inner op arguments.
     let mut bases: Vec<ValueId> = Vec::new();
@@ -1055,26 +1128,58 @@ fn lower_auto_functionalized(ctx: &mut LoweringCtx<'_, '_>, is_v2: bool) -> Resu
     }
     let mut base_bindings: Vec<BaseBinding> = Vec::new();
     let mut inner_inputs: Vec<NamedArgument> = Vec::new();
-    let mut v1_mutated_arg_names: Vec<String> = Vec::new();
 
     if is_v2 {
-        // Scan for `<arg>_base_index` kwargs.
+        // Fail closed on strided/offset views (`AsStridedViewInfo`) instead of silently dropping them.
+        for named in &ctx.node.inputs {
+            if named.name.ends_with("_size")
+                || named.name.ends_with("_stride")
+                || named.name.ends_with("_storage_offset")
+            {
+                return Err(ctx.err(format!(
+                    "auto_functionalized_v2 view metadata '{}' (as_strided / storage_offset view) \
+                     is not supported; materialize the view or run `ep.run_decompositions()` before export",
+                    named.name
+                )));
+            }
+        }
+
+        // Scan for complete `<arg>_slice_{dim,start,end}` tuples and reject partial/dynamic slice views.
         let mut slice_dims: HashMap<String, i64> = HashMap::new();
         let mut slice_starts: HashMap<String, i64> = HashMap::new();
         let mut slice_ends: HashMap<String, i64> = HashMap::new();
+        let mut slice_stems: HashSet<String> = HashSet::new();
         for named in &ctx.node.inputs {
-            if let Some(stem) = named.name.strip_suffix("_slice_dim")
-                && let Argument::AsInt(v) = named.arg
-            {
-                slice_dims.insert(stem.to_string(), v);
-            } else if let Some(stem) = named.name.strip_suffix("_slice_start")
-                && let Argument::AsInt(v) = named.arg
-            {
-                slice_starts.insert(stem.to_string(), v);
-            } else if let Some(stem) = named.name.strip_suffix("_slice_end")
-                && let Argument::AsInt(v) = named.arg
-            {
-                slice_ends.insert(stem.to_string(), v);
+            if let Some(stem) = named.name.strip_suffix("_slice_dim") {
+                slice_stems.insert(stem.to_string());
+                if let Argument::AsInt(v) = named.arg {
+                    slice_dims.insert(stem.to_string(), v);
+                } else {
+                    return Err(ctx.err(format!(
+                        "auto_functionalized_v2 requires static int for '{}', got {:?}",
+                        named.name, named.arg
+                    )));
+                }
+            } else if let Some(stem) = named.name.strip_suffix("_slice_start") {
+                slice_stems.insert(stem.to_string());
+                if let Argument::AsInt(v) = named.arg {
+                    slice_starts.insert(stem.to_string(), v);
+                } else {
+                    return Err(ctx.err(format!(
+                        "auto_functionalized_v2 requires static int for '{}', got {:?}",
+                        named.name, named.arg
+                    )));
+                }
+            } else if let Some(stem) = named.name.strip_suffix("_slice_end") {
+                slice_stems.insert(stem.to_string());
+                if let Argument::AsInt(v) = named.arg {
+                    slice_ends.insert(stem.to_string(), v);
+                } else {
+                    return Err(ctx.err(format!(
+                        "auto_functionalized_v2 requires static int for '{}', got {:?}",
+                        named.name, named.arg
+                    )));
+                }
             }
         }
 
@@ -1082,9 +1187,6 @@ fn lower_auto_functionalized(ctx: &mut LoweringCtx<'_, '_>, is_v2: bool) -> Resu
             if named.name == "_mutable_op"
                 || named.name == "_all_bases"
                 || named.name == "_op_schema"
-                || named.name.ends_with("_size")
-                || named.name.ends_with("_stride")
-                || named.name.ends_with("_storage_offset")
                 || named.name.ends_with("_slice_dim")
                 || named.name.ends_with("_slice_start")
                 || named.name.ends_with("_slice_end")
@@ -1092,44 +1194,55 @@ fn lower_auto_functionalized(ctx: &mut LoweringCtx<'_, '_>, is_v2: bool) -> Resu
                 continue;
             }
             if let Some(stem) = named.name.strip_suffix("_base_index") {
-                if let Argument::AsInt(base_idx) = named.arg {
-                    let b_idx = usize::try_from(base_idx).map_err(|_| {
-                        ctx.err(format!(
-                            "auto_functionalized_v2 negative base index {base_idx} for '{stem}'"
-                        ))
-                    })?;
-                    let slice_info = match (
+                let Argument::AsInt(base_idx) = named.arg else {
+                    return Err(ctx.err(format!(
+                        "auto_functionalized_v2 expected integer '{}', got {:?}",
+                        named.name, named.arg
+                    )));
+                };
+                let b_idx = usize::try_from(base_idx).map_err(|_| {
+                    ctx.err(format!(
+                        "auto_functionalized_v2 negative base index {base_idx} for '{stem}'"
+                    ))
+                })?;
+                let slice_info = if slice_stems.contains(stem) {
+                    match (
                         slice_dims.get(stem),
                         slice_starts.get(stem),
                         slice_ends.get(stem),
                     ) {
                         (Some(&d), Some(&s), Some(&e)) => Some((d, s, e)),
-                        _ => None,
-                    };
-                    base_bindings.push(BaseBinding {
-                        stem: stem.to_string(),
-                        base_idx: b_idx,
-                        slice_info,
-                    });
-                }
+                        _ => {
+                            return Err(ctx.err(format!(
+                                "auto_functionalized_v2 has incomplete slice view metadata for '{stem}'; \
+                                 expected all of _slice_dim, _slice_start, and _slice_end"
+                            )));
+                        }
+                    }
+                } else {
+                    None
+                };
+                base_bindings.push(BaseBinding {
+                    stem: stem.to_string(),
+                    base_idx: b_idx,
+                    slice_info,
+                });
                 continue;
             }
             inner_inputs.push(named.clone());
+        }
+        if base_bindings.len() != 1 || base_bindings[0].stem != spec.mutated_arg {
+            return Err(ctx.err(format!(
+                "auto_functionalized_v2 for '{raw_op_name}' expected exactly one mutated binding for '{}', \
+                 found {:?}",
+                spec.mutated_arg,
+                base_bindings.iter().map(|b| b.stem.as_str()).collect::<Vec<_>>()
+            )));
         }
     } else {
         for (idx, named) in ctx.node.inputs.iter().enumerate() {
             if idx == 0 || named.name == "_mutable_op" {
                 continue;
-            }
-            if matches!(
-                named.arg,
-                Argument::AsTensor(_)
-                    | Argument::AsOptionalTensor(OptionalTensorArgument::AsTensor(_))
-            ) && (named.name == "self"
-                || named.name == "input"
-                || v1_mutated_arg_names.is_empty())
-            {
-                v1_mutated_arg_names.push(named.name.clone());
             }
             inner_inputs.push(named.clone());
         }
@@ -1174,10 +1287,7 @@ fn lower_auto_functionalized(ctx: &mut LoweringCtx<'_, '_>, is_v2: bool) -> Resu
         let sh = ctx.builder.shape(self_val, None, None);
         let dt = ctx.builder.dtype(self_val);
         vec![ctx.builder.constant_of_shape_int(sh, 0, dt)?]
-    } else if matches!(
-        functional_target.as_str(),
-        "aten.fill.Scalar" | "aten.fill.Tensor"
-    ) {
+    } else if matches!(functional_target, "aten.fill.Scalar" | "aten.fill.Tensor") {
         let self_val = resolve_first_tensor(&inner_inputs, &synthetic_env, ctx)?;
         let dt = ctx.builder.dtype(self_val);
         let sh = ctx.builder.shape(self_val, None, None);
@@ -1221,7 +1331,7 @@ fn lower_auto_functionalized(ctx: &mut LoweringCtx<'_, '_>, is_v2: bool) -> Resu
             fx_tensor_values: ctx.fx_tensor_values,
             live_fx_values: ctx.live_fx_values,
             node: &synthetic_node,
-            canonical_target: functional_target.clone(),
+            canonical_target: functional_target.to_string(),
             node_label: ctx.node_label.clone(),
         };
         match dispatch_node(&mut inner_ctx) {
@@ -1236,59 +1346,58 @@ fn lower_auto_functionalized(ctx: &mut LoweringCtx<'_, '_>, is_v2: bool) -> Resu
         }
     };
 
-    // For v2, reconstruct updated bases (scattering slice views back into their base tensors).
+    if produced.len() != 1 {
+        return Err(ctx.err(format!(
+            "auto_functionalized inner op '{raw_op_name}' expected 1 tensor result, got {}",
+            produced.len()
+        )));
+    }
+    let mutated_val = produced[0];
+
+    // Reconstruct exact output slots from the explicit mutation contract:
+    // - v2: (op_return_slot_0, updated_bases...)
+    // - v1: (op_return_slot_0, mutated_self_slot_1)
     if is_v2 {
         let mut updated_bases = bases;
-        for (idx, binding) in base_bindings.iter().enumerate() {
-            let Some(&updated_view) = produced.get(idx).or_else(|| produced.first()) else {
-                break;
-            };
-            let updated_base = if let Some((dim, start, end)) = binding.slice_info {
-                scatter_slice_into_base(
-                    ctx,
-                    updated_bases[binding.base_idx],
-                    updated_view,
-                    dim,
-                    start,
-                    end,
-                )?
-            } else {
-                updated_view
-            };
-            updated_bases[binding.base_idx] = updated_base;
+        let binding = &base_bindings[0];
+        let updated_base = if let Some((dim, start, end)) = binding.slice_info {
+            scatter_slice_into_base(
+                ctx,
+                updated_bases[binding.base_idx],
+                mutated_val,
+                dim,
+                start,
+                end,
+            )?
+        } else {
+            mutated_val
+        };
+        updated_bases[binding.base_idx] = updated_base;
+
+        let expected_outs = 1 + updated_bases.len();
+        if ctx.node.outputs.len() != expected_outs {
+            return Err(ctx.err(format!(
+                "auto_functionalized_v2 for '{raw_op_name}' expected {expected_outs} output slots \
+                 (1 return + {} base(s)), got {}",
+                updated_bases.len(),
+                ctx.node.outputs.len()
+            )));
         }
-        // Output layout of auto_functionalized_v2: (op_returns..., updated_bases...)
-        let num_outs = ctx.node.outputs.len();
-        let num_bases = updated_bases.len();
-        let num_ret_slots = num_outs.saturating_sub(num_bases);
-        let mut final_outs = Vec::with_capacity(num_outs);
-        for i in 0..num_ret_slots {
-            final_outs.push(
-                produced
-                    .get(i)
-                    .copied()
-                    .or_else(|| updated_bases.first().copied())
-                    .ok_or_else(|| ctx.err("auto_functionalized_v2 produced no return value"))?,
-            );
-        }
+        let mut final_outs = Vec::with_capacity(expected_outs);
+        final_outs.push(mutated_val);
         final_outs.extend(updated_bases);
         return Ok(final_outs);
     }
 
-    // Output layout of auto_functionalized (v1): (op_return_or_none, mutated_arg_0, ...)
-    let num_outs = ctx.node.outputs.len();
-    if num_outs <= produced.len() {
-        return Ok(produced);
+    if ctx.node.outputs.len() != 2 {
+        return Err(ctx.err(format!(
+            "auto_functionalized for '{raw_op_name}' expected 2 output slots (return, mutated '{}'), got {}",
+            spec.mutated_arg,
+            ctx.node.outputs.len()
+        )));
     }
-    let mut final_outs = Vec::with_capacity(num_outs);
-    let primary = produced
-        .first()
-        .copied()
-        .ok_or_else(|| ctx.err("auto_functionalized produced no outputs"))?;
-    for i in 0..num_outs {
-        final_outs.push(produced.get(i).copied().unwrap_or(primary));
-    }
-    Ok(final_outs)
+    let _ = spec.returns_self;
+    Ok(vec![mutated_val, mutated_val])
 }
 
 fn resolve_first_tensor(
@@ -1337,19 +1446,4 @@ fn scatter_slice_into_base(
     let prefix = ctx.builder.slice(base, zero, start_v, Some(axes), None);
     let suffix = ctx.builder.slice(base, end_v, dim_len, Some(axes), None);
     Ok(ctx.builder.concat(&[prefix, src_cast, suffix], norm_dim))
-}
-
-/// Map an in-place ATen target (e.g. `aten.add_.Tensor`, `aten.copy_.default`, `aten.index_put_.default`)
-/// to its out-of-place functional target (`aten.add.Tensor`, `aten.copy.default`, `aten.index_put.default`).
-fn inplace_to_functional_target(canonical: &str) -> String {
-    if let Some(rest) = canonical.strip_prefix("aten.")
-        && let Some((op_name, overload)) = rest.split_once('.')
-        && let Some(stem) = op_name.strip_suffix('_')
-    {
-        return format!("aten.{stem}.{overload}");
-    }
-    if let Some(stem) = canonical.strip_suffix('_') {
-        return stem.to_string();
-    }
-    canonical.to_string()
 }

@@ -422,7 +422,8 @@ fn hop_cond_while_scan_invoke_and_auto_functionalized_ir_and_execution() {
             vec![("c_final", 7, &[2]), ("ys", 7, &[3, 2])],
         );
         let scan_imp = import_pt2_bytes(&scan_pt2, &ImportOptions::default()).unwrap();
-        assert!(has_op(&scan_imp.graph, "Loop"));
+        assert!(has_op(&scan_imp.graph, "Scan"));
+        assert!(!has_op(&scan_imp.graph, "Loop"));
 
         #[cfg(feature = "session")]
         {
@@ -816,8 +817,8 @@ fn quantization_per_tensor_per_channel_and_torchao_blockwise_opset29() {
             ("pc_deq", 7, &[2, 8]),
             ("blk_q", 2, &[2, 8]),
             ("blk_deq", 7, &[2, 8]),
-            ("chosen_s", 7, &[]),
-            ("chosen_zp", 5, &[]),
+            ("chosen_s", 8, &[1]),
+            ("chosen_zp", 5, &[1]),
         ],
     );
     let q_imp = import_pt2_bytes(&q_pt2, &ImportOptions::default()).unwrap();
@@ -871,7 +872,11 @@ fn quantization_per_tensor_per_channel_and_torchao_blockwise_opset29() {
         assert_f32_close(&outs[0].to_vec_f32(), &data, 1e-5);
         assert_f32_close(&outs[1].to_vec_f32(), &data, 1e-5);
         assert_f32_close(&outs[2].to_vec_f32(), &data, 1e-5);
-        assert!(outs[3].to_vec_f32()[0] > 0.0);
+        assert_eq!(outs[3].dtype, DataType::Float64);
+        assert_eq!(outs[3].shape, vec![1]);
+        let chosen_s = f64::from_le_bytes(outs[3].as_bytes().try_into().unwrap());
+        assert!(chosen_s > 0.0);
+        assert_eq!(outs[4].shape, vec![1]);
     }
 }
 
@@ -1369,6 +1374,7 @@ fn residual_opset29_native_ops_ir_and_execution() {
             ("p1", 7, &[2, 2]),
             ("p2", 7, &[2, 2]),
             ("bins_in", 5, &[5]),
+            ("mode_in", 4, &[5]),
             ("bounds", 7, &[3]),
         ],
         &[
@@ -1539,11 +1545,11 @@ fn residual_opset29_native_ops_ir_and_execution() {
                 "outputs": [{"as_tensor": {"name": "med_v"}}],
                 "name": "median_op"
             },
-            // mode.default
+            // mode.default (Int32 executes natively on CPU EP without Float64 widening)
             {
                 "target": "torch.ops.aten.mode.default",
                 "inputs": [
-                    {"name": "self", "arg": {"as_tensor": {"name": "bins_in"}}},
+                    {"name": "self", "arg": {"as_tensor": {"name": "mode_in"}}},
                     {"name": "dim", "arg": {"as_int": 0}},
                     {"name": "keepdim", "arg": {"as_bool": false}}
                 ],
@@ -1612,7 +1618,7 @@ fn residual_opset29_native_ops_ir_and_execution() {
             ("bcnt", 5, &[4]),
             ("kth_v", 7, &[]),
             ("med_v", 7, &[]),
-            ("mode_v", 5, &[]),
+            ("mode_v", 4, &[]),
             ("hyp", 7, &[4]),
             ("hside", 7, &[4]),
             ("fm", 7, &[4]),
@@ -1647,6 +1653,11 @@ fn residual_opset29_native_ops_ir_and_execution() {
         let p1 = t_f32(&[2, 2], &[0.0, 0.0, 3.0, 4.0]);
         let p2 = t_f32(&[2, 2], &[3.0, 4.0, 0.0, 0.0]);
         let bins_in = t_i64(&[5], &[2, 0, 2, 1, 2]);
+        let mode_in_bytes: Vec<u8> = [2i32, 0, 2, 1, 2]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let mode_in = Tensor::from_raw(DataType::Int32, vec![5], &mode_in_bytes).unwrap();
         let bounds = t_f32(&[3], &[0.5, 1.5, 2.5]);
 
         let outs = sess
@@ -1657,6 +1668,7 @@ fn residual_opset29_native_ops_ir_and_execution() {
                 ("p1", &p1),
                 ("p2", &p2),
                 ("bins_in", &bins_in),
+                ("mode_in", &mode_in),
                 ("bounds", &bounds),
             ])
             .unwrap();
@@ -1707,7 +1719,7 @@ fn residual_opset29_native_ops_ir_and_execution() {
         // 13: median([0, 1, 3, 2]) == 1.0 (PyTorch lower median at index (4-1)/2 = 1)
         assert_f32_close(&outs[13].to_vec_f32(), &[1.0], 1e-5);
         // 14: mode([2, 0, 2, 1, 2]) == 2
-        assert_eq!(outs[14].to_vec_i64(), vec![2]);
+        assert_eq!(to_vec_i32(&outs[14]), vec![2]);
         // 15: hypot([0, 1, 3, 2], [-0, 2, -4, NaN]) -> [0, sqrt(5), 5, NaN]
         assert_f32_close(
             &outs[15].to_vec_f32(),
@@ -2105,4 +2117,660 @@ fn static_fast_paths_emit_minimal_opset29_graphs() {
     );
     let lcse_imp = import_pt2_bytes(&lcse_pt2, &ImportOptions::default()).unwrap();
     assert_eq!(non_const_ops(&lcse_imp.graph), vec!["LogCumSumExp"]);
+}
+
+#[test]
+fn self_review_hop_capture_names_while_meta_and_af_strictness() {
+    // 1. while_loop with colliding FX node name `shared_add` (Int64 in body_fn vs Float32 in cond_fn)
+    //    AND outer Add_0 captured into subgraph without local SSA name collision!
+    let cond_fn = json!({
+        "inputs": [{"as_tensor": {"name": "c_acc"}}, {"as_tensor": {"name": "c_lim"}}],
+        "outputs": [{"as_tensor": {"name": "c_out"}}],
+        "nodes": [
+            {
+                "target": "torch.ops.aten.add.Scalar",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "c_lim"}}},
+                    {"name": "other", "arg": {"as_float": 0.0}}
+                ],
+                "outputs": [{"as_tensor": {"name": "shared_add"}}],
+                "name": "cond_add"
+            },
+            {
+                "target": "torch.ops.aten.lt.Tensor",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "c_acc"}}},
+                    {"name": "other", "arg": {"as_tensor": {"name": "shared_add"}}}
+                ],
+                "outputs": [{"as_tensor": {"name": "c_out"}}],
+                "name": "cond_lt"
+            }
+        ],
+        "tensor_values": {
+            "c_acc": dense_meta(5, &[]),
+            "c_lim": dense_meta(7, &[]),
+            "shared_add": dense_meta(7, &[]),
+            "c_out": dense_meta(12, &[])
+        }
+    });
+    let body_fn = json!({
+        "inputs": [{"as_tensor": {"name": "b_acc"}}, {"as_tensor": {"name": "b_lim"}}],
+        "outputs": [{"as_tensor": {"name": "shared_add"}}],
+        "nodes": [{
+            "target": "torch.ops.aten.add.Scalar",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "b_acc"}}},
+                {"name": "other", "arg": {"as_int": 2}}
+            ],
+            "outputs": [{"as_tensor": {"name": "shared_add"}}],
+            "name": "body_add"
+        }],
+        "tensor_values": {
+            "b_acc": dense_meta(5, &[]),
+            "b_lim": dense_meta(7, &[]),
+            "shared_add": dense_meta(5, &[])
+        }
+    });
+    let wl_pt2 = build_stateless_pt2(
+        &[("x", 5, &[]), ("lim", 7, &[])],
+        &["final_acc"],
+        json!([
+            {
+                "target": "torch.ops.aten.add.Scalar",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "x"}}},
+                    {"name": "other", "arg": {"as_int": 1}}
+                ],
+                "outputs": [{"as_tensor": {"name": "a0"}}],
+                "name": "outer_add"
+            },
+            {
+                "target": "torch.ops.higher_order.while_loop",
+                "inputs": [
+                    {"name": "cond_fn", "arg": {"as_graph": {"name": "wl_cond", "graph": cond_fn}}},
+                    {"name": "body_fn", "arg": {"as_graph": {"name": "wl_body", "graph": body_fn}}},
+                    {"name": "carried_inputs", "arg": {"as_tensors": [{"name": "a0"}]}},
+                    {"name": "additional_inputs", "arg": {"as_tensors": [{"name": "lim"}]}}
+                ],
+                "outputs": [{"as_tensor": {"name": "final_acc"}}],
+                "name": "wl"
+            }
+        ]),
+        vec![("a0", 5, &[]), ("final_acc", 5, &[])],
+    );
+    let wl_imp = import_pt2_bytes(&wl_pt2, &ImportOptions::default()).unwrap();
+    #[cfg(feature = "session")]
+    {
+        let mut sess = wl_imp
+            .into_session_builder()
+            .device(DevicePreference::Cpu)
+            .build()
+            .unwrap();
+        let x = t_i64(&[], &[0]);
+        let lim = t_f32(&[], &[5.5]);
+        let outs = sess.run(&[("x", &x), ("lim", &lim)]).unwrap();
+        // a0 = 1 -> 3 -> 5 -> 7 (>= 5.5)
+        assert_eq!(outs[0].to_vec_i64(), vec![7]);
+    }
+    #[cfg(not(feature = "session"))]
+    let _ = wl_imp;
+
+    // 2. If subgraph capturing outer `Add_0` must never emit a colliding local `Add_0`!
+    let branch_g = json!({
+        "inputs": [{"as_tensor": {"name": "v"}}],
+        "outputs": [{"as_tensor": {"name": "r"}}],
+        "nodes": [{
+            "target": "torch.ops.aten.add.Tensor",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "v"}}},
+                {"name": "other", "arg": {"as_tensor": {"name": "outer_sum"}}}
+            ],
+            "outputs": [{"as_tensor": {"name": "r"}}],
+            "name": "inner_add"
+        }],
+        "tensor_values": {"v": dense_meta(7, &[2]), "r": dense_meta(7, &[2])}
+    });
+    let cap_pt2 = build_stateless_pt2(
+        &[("pred", 12, &[]), ("a", 7, &[2]), ("b", 7, &[2])],
+        &["y"],
+        json!([
+            {
+                "target": "torch.ops.aten.add.Tensor",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "a"}}},
+                    {"name": "other", "arg": {"as_tensor": {"name": "b"}}}
+                ],
+                "outputs": [{"as_tensor": {"name": "outer_sum"}}],
+                "name": "outer_add"
+            },
+            {
+                "target": "torch.ops.higher_order.cond",
+                "inputs": [
+                    {"name": "pred", "arg": {"as_tensor": {"name": "pred"}}},
+                    {"name": "true_fn", "arg": {"as_graph": {"name": "t_g", "graph": branch_g}}},
+                    {"name": "false_fn", "arg": {"as_graph": {"name": "f_g", "graph": branch_g}}},
+                    {"name": "operands", "arg": {"as_tensors": [{"name": "a"}]}}
+                ],
+                "outputs": [{"as_tensor": {"name": "y"}}],
+                "name": "cond_cap"
+            }
+        ]),
+        vec![("outer_sum", 7, &[2]), ("y", 7, &[2])],
+    );
+    let cap_imp = import_pt2_bytes(&cap_pt2, &ImportOptions::default()).unwrap();
+    #[cfg(feature = "session")]
+    {
+        let mut sess = cap_imp
+            .into_session_builder()
+            .device(DevicePreference::Cpu)
+            .build()
+            .unwrap();
+        let pred = t_bool(&[], &[true]);
+        let a = t_f32(&[2], &[1.0, 2.0]);
+        let b = t_f32(&[2], &[3.0, 4.0]);
+        let outs = sess.run(&[("pred", &pred), ("a", &a), ("b", &b)]).unwrap();
+        // outer_sum = [4, 6], a + outer_sum = [5, 8]
+        assert_f32_close(&outs[0].to_vec_f32(), &[5.0, 8.0], 1e-5);
+    }
+    #[cfg(not(feature = "session"))]
+    let _ = cap_imp;
+
+    // 3. auto_functionalized_v2 must reject strided/offset view metadata (`_size`/`_stride`/`_storage_offset`)
+    //    instead of silently dropping it and mutating the whole base!
+    let bad_view_pt2 = build_stateless_pt2(
+        &[("x", 7, &[4]), ("src", 7, &[2])],
+        &["out"],
+        json!([{
+            "target": "torch.ops.higher_order.auto_functionalized_v2",
+            "inputs": [
+                {"name": "_mutable_op", "arg": {"as_operator": "torch.ops.aten.copy_.default"}},
+                {"name": "self_base_index", "arg": {"as_int": 0}},
+                {"name": "self_size", "arg": {"as_ints": [2]}},
+                {"name": "self_stride", "arg": {"as_ints": [2]}},
+                {"name": "self_storage_offset", "arg": {"as_int": 1}},
+                {"name": "src", "arg": {"as_tensor": {"name": "src"}}},
+                {"name": "_all_bases", "arg": {"as_tensors": [{"name": "x"}]}}
+            ],
+            "outputs": [{"as_none": true}, {"as_tensor": {"name": "out"}}],
+            "name": "bad_af2"
+        }]),
+        vec![("out", 7, &[4])],
+    );
+    let err = import_pt2_bytes(&bad_view_pt2, &ImportOptions::default())
+        .err()
+        .expect("strided view in auto_functionalized_v2 must fail closed");
+    assert!(
+        err.to_string().contains("as_strided") || err.to_string().contains("view metadata"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn self_review_sequences_symbolic_zero_split_and_decreasing_tensor_split() {
+    // 1. Symbolic dim fixed-arity split(split_size=6) on runtime length 10 -> [6, 4] (NOT [5, 5]!)
+    let mut tvals = serde_json::Map::new();
+    tvals.insert(
+        "x".to_string(),
+        json!({
+            "dtype": 7,
+            "sizes": [{"as_expr": {"expr_str": "Symbol('s0')", "hint": {"as_int": 10}}}],
+            "requires_grad": false,
+            "device": {"type": "cpu", "index": null},
+            "strides": [{"as_int": 1}],
+            "storage_offset": {"as_int": 0},
+            "layout": 7
+        }),
+    );
+    let ep_sym = wrap_ep(
+        json!({
+            "inputs": [{"as_tensor": {"name": "x"}}],
+            "outputs": [{"as_tensor": {"name": "a"}}, {"as_tensor": {"name": "b"}}],
+            "nodes": [{
+                "target": "torch.ops.aten.split.Tensor",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "x"}}},
+                    {"name": "split_size", "arg": {"as_int": 6}},
+                    {"name": "dim", "arg": {"as_int": 0}}
+                ],
+                "outputs": [{"as_tensors": [{"name": "a"}, {"name": "b"}]}],
+                "name": "sym_split"
+            }],
+            "tensor_values": tvals,
+            "sym_int_values": {},
+            "sym_bool_values": {},
+            "is_single_tensor_return": false
+        }),
+        json!([{"user_input": {"arg": {"as_tensor": {"name": "x"}}}}]),
+        json!([
+            {"user_output": {"arg": {"as_tensor": {"name": "a"}}}},
+            {"user_output": {"arg": {"as_tensor": {"name": "b"}}}}
+        ]),
+    );
+    let mut b = Pt2Builder::new();
+    b.add_model(&ep_sym, &json!({"config": {}}));
+    let sym_imp = import_pt2_bytes(&b.build(), &ImportOptions::default()).unwrap();
+    #[cfg(feature = "session")]
+    {
+        let mut sess = sym_imp
+            .into_session_builder()
+            .device(DevicePreference::Cpu)
+            .build()
+            .unwrap();
+        let x = t_f32(&[10], &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]);
+        let outs = sess.run(&[("x", &x)]).unwrap();
+        assert_eq!(outs[0].shape, vec![6]);
+        assert_eq!(outs[1].shape, vec![4]);
+        assert_f32_close(&outs[0].to_vec_f32(), &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0], 1e-5);
+        assert_f32_close(&outs[1].to_vec_f32(), &[6.0, 7.0, 8.0, 9.0], 1e-5);
+    }
+    #[cfg(not(feature = "session"))]
+    let _ = sym_imp;
+
+    // 2. Static zero extent `empty(0).split(2)` -> 1 empty tensor of shape [0]
+    //    + decreasing `tensor_split([0,1,2,3,4], [3, 1])` -> ([0,1,2], [], [1,2,3,4])!
+    let pt2 = build_stateless_pt2(
+        &[("empty", 7, &[0]), ("x", 7, &[5])],
+        &["e0", "s0", "s1", "s2"],
+        json!([
+            {
+                "target": "torch.ops.aten.split.Tensor",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "empty"}}},
+                    {"name": "split_size", "arg": {"as_int": 2}},
+                    {"name": "dim", "arg": {"as_int": 0}}
+                ],
+                "outputs": [{"as_tensors": [{"name": "e0"}]}],
+                "name": "empty_split"
+            },
+            {
+                "target": "torch.ops.aten.tensor_split.indices",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "x"}}},
+                    {"name": "indices", "arg": {"as_ints": [3, 1]}},
+                    {"name": "dim", "arg": {"as_int": 0}}
+                ],
+                "outputs": [{"as_tensors": [{"name": "s0"}, {"name": "s1"}, {"name": "s2"}]}],
+                "name": "dec_tsplit"
+            }
+        ]),
+        vec![
+            ("e0", 7, &[0]),
+            ("s0", 7, &[3]),
+            ("s1", 7, &[0]),
+            ("s2", 7, &[4]),
+        ],
+    );
+    let imp = import_pt2_bytes(&pt2, &ImportOptions::default()).unwrap();
+    #[cfg(feature = "session")]
+    {
+        let mut sess = imp
+            .into_session_builder()
+            .device(DevicePreference::Cpu)
+            .build()
+            .unwrap();
+        let empty = t_f32(&[0], &[]);
+        let x = t_f32(&[5], &[0.0, 1.0, 2.0, 3.0, 4.0]);
+        let outs = sess.run(&[("empty", &empty), ("x", &x)]).unwrap();
+        assert_eq!(outs[0].shape, vec![0]);
+        assert_f32_close(&outs[1].to_vec_f32(), &[0.0, 1.0, 2.0], 1e-5);
+        assert_eq!(outs[2].shape, vec![0]);
+        assert_f32_close(&outs[3].to_vec_f32(), &[1.0, 2.0, 3.0, 4.0], 1e-5);
+    }
+    #[cfg(not(feature = "session"))]
+    let _ = imp;
+}
+
+#[test]
+fn self_review_quantized_vision_and_residual_edge_cases() {
+    // 1. TorchAO zero_point=None -> Int8 (not Uint8!), quantize_per_tensor.tensor2 dynamic bounds,
+    //    choose_qparams_per_token all-zero -> 1e-5/127 & float zp, SYMMETRIC_NO_CLIPPING_ERR,
+    //    Resize nearest-exact ([10,20,30,40]->[20,40]) & linear ([10,20,30,40]->[25]),
+    //    O(N) mode([2,1,2])->(2,2) & tie [3,1,3,1]->(1,3), median NaN propagation,
+    //    nanmedian([NaN, inf], dim=0)->(inf, 1), bucketize(NaN)->len(boundaries),
+    //    isclose(1, inf)==false, isclose(-inf, inf)==false, isclose(inf, inf)==true!
+    let pt2 = build_stateless_pt2(
+        &[
+            ("qx", 7, &[2, 4]),
+            ("qsc", 7, &[2, 1]),
+            ("qmin_t", 5, &[]),
+            ("qmax_t", 5, &[]),
+            ("zeros_tok", 7, &[1, 4]),
+            ("asym_x", 7, &[1, 2]),
+            ("sig", 7, &[1, 1, 4]),
+            ("m1", 4, &[3]),
+            ("m2", 4, &[4]),
+            ("med_nan", 7, &[3]),
+            ("nmed_inf", 7, &[2]),
+            ("bkt_q", 7, &[2]),
+            ("bkt_b", 7, &[3]),
+            ("ic_a", 7, &[3]),
+            ("ic_b", 7, &[3]),
+        ],
+        &[
+            "q_no_zp",
+            "q_t2",
+            "tok_sc",
+            "tok_zp",
+            "noclip_sc",
+            "rs_exact",
+            "rs_lin1",
+            "m1_v",
+            "m1_i",
+            "m2_v",
+            "m2_i",
+            "med_out",
+            "nmed_v",
+            "nmed_i",
+            "bkt_out",
+            "ic_out",
+        ],
+        json!([
+            // TorchAO quantize_affine with zero_point=None & output_dtype=Int8
+            {
+                "target": "torch.ops.torchao.quantize_affine.default",
+                "inputs": [
+                    {"name": "input", "arg": {"as_tensor": {"name": "qx"}}},
+                    {"name": "block_size", "arg": {"as_ints": [1, 4]}},
+                    {"name": "scale", "arg": {"as_tensor": {"name": "qsc"}}},
+                    {"name": "zero_point", "arg": {"as_none": true}},
+                    {"name": "output_dtype", "arg": {"as_scalar_type": 2}}
+                ],
+                "outputs": [{"as_tensor": {"name": "q_no_zp"}}],
+                "name": "q_no_zp_op"
+            },
+            // quantize_per_tensor.tensor2 with runtime tensor quant_min / quant_max
+            {
+                "target": "torch.ops.quantized_decomposed.quantize_per_tensor.tensor2",
+                "inputs": [
+                    {"name": "input", "arg": {"as_tensor": {"name": "qx"}}},
+                    {"name": "scale", "arg": {"as_float": 1.0}},
+                    {"name": "zero_point", "arg": {"as_int": 0}},
+                    {"name": "quant_min", "arg": {"as_tensor": {"name": "qmin_t"}}},
+                    {"name": "quant_max", "arg": {"as_tensor": {"name": "qmax_t"}}},
+                    {"name": "dtype", "arg": {"as_scalar_type": 2}}
+                ],
+                "outputs": [{"as_tensor": {"name": "q_t2"}}],
+                "name": "q_t2_op"
+            },
+            // choose_qparams_per_token on all-zero tensor
+            {
+                "target": "torch.ops.quantized_decomposed.choose_qparams_per_token.default",
+                "inputs": [
+                    {"name": "input", "arg": {"as_tensor": {"name": "zeros_tok"}}},
+                    {"name": "dtype", "arg": {"as_scalar_type": 2}}
+                ],
+                "outputs": [
+                    {"as_tensor": {"name": "tok_sc"}},
+                    {"as_tensor": {"name": "tok_zp"}}
+                ],
+                "name": "tok_qp"
+            },
+            // torchao.choose_qparams_affine with SYMMETRIC_NO_CLIPPING_ERR on [-128, 127]
+            {
+                "target": "torch.ops.torchao.choose_qparams_affine.default",
+                "inputs": [
+                    {"name": "input", "arg": {"as_tensor": {"name": "asym_x"}}},
+                    {"name": "mapping_type", "arg": {"as_string": "SYMMETRIC_NO_CLIPPING_ERR"}},
+                    {"name": "block_size", "arg": {"as_ints": [1, 2]}},
+                    {"name": "target_dtype", "arg": {"as_scalar_type": 2}}
+                ],
+                "outputs": [
+                    {"as_tensor": {"name": "noclip_sc"}},
+                    {"as_none": true}
+                ],
+                "name": "noclip_qp"
+            },
+            // Resize nearest-exact1d: [10,20,30,40] -> len 2 => [20, 40]
+            {
+                "target": "torch.ops.aten._upsample_nearest_exact1d.default",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "sig"}}},
+                    {"name": "output_size", "arg": {"as_ints": [2]}}
+                ],
+                "outputs": [{"as_tensor": {"name": "rs_exact"}}],
+                "name": "rs_ex"
+            },
+            // Resize linear1d (align_corners=False): [10,20,30,40] -> len 1 => [25]
+            {
+                "target": "torch.ops.aten.upsample_linear1d.default",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "sig"}}},
+                    {"name": "output_size", "arg": {"as_ints": [1]}},
+                    {"name": "align_corners", "arg": {"as_bool": false}}
+                ],
+                "outputs": [{"as_tensor": {"name": "rs_lin1"}}],
+                "name": "rs_l1"
+            },
+            // O(N) mode([2,1,2]) -> (2, 2) and tie mode([3,1,3,1]) -> (1, 3)
+            {
+                "target": "torch.ops.aten.mode.default",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "m1"}}},
+                    {"name": "dim", "arg": {"as_int": 0}},
+                    {"name": "keepdim", "arg": {"as_bool": false}}
+                ],
+                "outputs": [
+                    {"as_tensor": {"name": "m1_v"}},
+                    {"as_tensor": {"name": "m1_i"}}
+                ],
+                "name": "mode1"
+            },
+            {
+                "target": "torch.ops.aten.mode.default",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "m2"}}},
+                    {"name": "dim", "arg": {"as_int": 0}},
+                    {"name": "keepdim", "arg": {"as_bool": false}}
+                ],
+                "outputs": [
+                    {"as_tensor": {"name": "m2_v"}},
+                    {"as_tensor": {"name": "m2_i"}}
+                ],
+                "name": "mode2"
+            },
+            // median([1, 2, NaN]) -> NaN
+            {
+                "target": "torch.ops.aten.median.default",
+                "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "med_nan"}}}],
+                "outputs": [{"as_tensor": {"name": "med_out"}}],
+                "name": "med_nan_op"
+            },
+            // nanmedian([NaN, +inf], dim=0) -> (+inf, 1)
+            {
+                "target": "torch.ops.aten.nanmedian.dim",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "nmed_inf"}}},
+                    {"name": "dim", "arg": {"as_int": 0}},
+                    {"name": "keepdim", "arg": {"as_bool": false}}
+                ],
+                "outputs": [
+                    {"as_tensor": {"name": "nmed_v"}},
+                    {"as_tensor": {"name": "nmed_i"}}
+                ],
+                "name": "nmed_inf_op"
+            },
+            // bucketize([1.0, NaN], [0.5, 1.5, 2.5]) -> [1, 3]
+            {
+                "target": "torch.ops.aten.bucketize.Tensor",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "bkt_q"}}},
+                    {"name": "boundaries", "arg": {"as_tensor": {"name": "bkt_b"}}}
+                ],
+                "outputs": [{"as_tensor": {"name": "bkt_out"}}],
+                "name": "bkt_nan_op"
+            },
+            // isclose([1.0, -inf, +inf], [+inf, +inf, +inf]) -> [false, false, true]
+            {
+                "target": "torch.ops.aten.isclose.default",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "ic_a"}}},
+                    {"name": "other", "arg": {"as_tensor": {"name": "ic_b"}}}
+                ],
+                "outputs": [{"as_tensor": {"name": "ic_out"}}],
+                "name": "ic_op"
+            }
+        ]),
+        vec![
+            ("q_no_zp", 2, &[2, 4]),
+            ("q_t2", 2, &[2, 4]),
+            ("tok_sc", 7, &[1, 1]),
+            ("tok_zp", 7, &[1, 1]),
+            ("noclip_sc", 7, &[1, 1]),
+            ("rs_exact", 7, &[1, 1, 2]),
+            ("rs_lin1", 7, &[1, 1, 1]),
+            ("m1_v", 4, &[]),
+            ("m1_i", 5, &[]),
+            ("m2_v", 4, &[]),
+            ("m2_i", 5, &[]),
+            ("med_out", 7, &[]),
+            ("nmed_v", 7, &[]),
+            ("nmed_i", 5, &[]),
+            ("bkt_out", 5, &[2]),
+            ("ic_out", 12, &[3]),
+        ],
+    );
+    let imp = import_pt2_bytes(&pt2, &ImportOptions::default()).unwrap();
+    #[cfg(feature = "session")]
+    {
+        let mut sess = imp
+            .into_session_builder()
+            .device(DevicePreference::Cpu)
+            .build()
+            .unwrap();
+        let qx = t_f32(&[2, 4], &[-10.0, -2.0, 2.0, 10.0, -4.0, 0.0, 4.0, 8.0]);
+        let qsc = t_f32(&[2, 1], &[1.0, 2.0]);
+        let qmin_t = t_i64(&[], &[-5]);
+        let qmax_t = t_i64(&[], &[5]);
+        let zeros_tok = t_f32(&[1, 4], &[0.0; 4]);
+        // [-128, 0] -> SYMMETRIC_NO_CLIPPING_ERR gives 128/128 = 1.0 (whereas SYMMETRIC gives 128/127.5 = 1.0039)
+        let asym_x = t_f32(&[1, 2], &[-128.0, 0.0]);
+        let sig = t_f32(&[1, 1, 4], &[10.0, 20.0, 30.0, 40.0]);
+        let m1_bytes: Vec<u8> = [2i32, 1, 2].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let m1 = Tensor::from_raw(DataType::Int32, vec![3], &m1_bytes).unwrap();
+        let m2_bytes: Vec<u8> = [3i32, 1, 3, 1]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let m2 = Tensor::from_raw(DataType::Int32, vec![4], &m2_bytes).unwrap();
+        let med_nan = t_f32(&[3], &[1.0, 2.0, f32::NAN]);
+        let nmed_inf = t_f32(&[2], &[f32::NAN, f32::INFINITY]);
+        let bkt_q = t_f32(&[2], &[1.0, f32::NAN]);
+        let bkt_b = t_f32(&[3], &[0.5, 1.5, 2.5]);
+        let ic_a = t_f32(&[3], &[1.0, f32::NEG_INFINITY, f32::INFINITY]);
+        let ic_b = t_f32(&[3], &[f32::INFINITY, f32::INFINITY, f32::INFINITY]);
+
+        let outs = sess
+            .run(&[
+                ("qx", &qx),
+                ("qsc", &qsc),
+                ("qmin_t", &qmin_t),
+                ("qmax_t", &qmax_t),
+                ("zeros_tok", &zeros_tok),
+                ("asym_x", &asym_x),
+                ("sig", &sig),
+                ("m1", &m1),
+                ("m2", &m2),
+                ("med_nan", &med_nan),
+                ("nmed_inf", &nmed_inf),
+                ("bkt_q", &bkt_q),
+                ("bkt_b", &bkt_b),
+                ("ic_a", &ic_a),
+                ("ic_b", &ic_b),
+            ])
+            .unwrap();
+
+        // 0: zero_point=None -> Int8 output!
+        assert_eq!(outs[0].dtype, DataType::Int8);
+        let q_i8: Vec<i8> = outs[0].as_bytes().iter().map(|&b| b as i8).collect();
+        assert_eq!(q_i8, vec![-10, -2, 2, 10, -2, 0, 2, 4]);
+        // 1: tensor2 dynamic clip [-5, 5]
+        let qt2_i8: Vec<i8> = outs[1].as_bytes().iter().map(|&b| b as i8).collect();
+        assert_eq!(qt2_i8, vec![-5, -2, 2, 5, -4, 0, 4, 5]);
+        // 2-3: choose_qparams_per_token all-zero -> scale = 1e-5/127, floating zp = 0.0
+        assert_f32_close(&outs[2].to_vec_f32(), &[1e-5f32 / 127.0], 1e-9);
+        assert_eq!(outs[3].dtype, DataType::Float32);
+        assert_f32_close(&outs[3].to_vec_f32(), &[0.0], 1e-9);
+        // 4: SYMMETRIC_NO_CLIPPING_ERR on [-128, 0] -> scale = 1.0
+        assert_f32_close(&outs[4].to_vec_f32(), &[1.0], 1e-6);
+        // 5-6: Resize nearest-exact & linear length-1
+        assert_f32_close(&outs[5].to_vec_f32(), &[20.0, 40.0], 1e-5);
+        assert_f32_close(&outs[6].to_vec_f32(), &[25.0], 1e-5);
+        // 7-10: O(N) mode
+        assert_eq!(to_vec_i32(&outs[7]), vec![2]);
+        assert_eq!(outs[8].to_vec_i64(), vec![2]);
+        assert_eq!(to_vec_i32(&outs[9]), vec![1]);
+        assert_eq!(outs[10].to_vec_i64(), vec![3]);
+        // 11: median([1, 2, NaN]) -> NaN
+        assert!(outs[11].to_vec_f32()[0].is_nan());
+        // 12-13: nanmedian([NaN, +inf], dim=0) -> (+inf, 1)
+        assert_eq!(outs[12].to_vec_f32(), vec![f32::INFINITY]);
+        assert_eq!(outs[13].to_vec_i64(), vec![1]);
+        // 14: bucketize([1.0, NaN], [0.5, 1.5, 2.5]) -> [1, 3]
+        assert_eq!(outs[14].to_vec_i64(), vec![1, 3]);
+        // 15: isclose([1, -inf, +inf], [+inf, +inf, +inf]) -> [false, false, true]
+        assert_eq!(to_vec_bool(&outs[15]), vec![false, false, true]);
+    }
+    #[cfg(not(feature = "session"))]
+    let _ = imp;
+
+    // 2. Verify IR-level FP8 scalar + rowwise [M,1], Int64 TopK preservation (no Float64 cast),
+    //    and symbolic AsSymInts Resize output_size!
+    let fp8_pt2 = build_stateless_pt2(
+        &[
+            ("x", 7, &[3, 4]),
+            ("s_scalar", 7, &[]),
+            ("s_row", 7, &[3, 1]),
+        ],
+        &["q_sc", "q_rw"],
+        json!([
+            {
+                "target": "torch.ops.torchao.quantize_affine_float8_non_decomposed.default",
+                "inputs": [
+                    {"name": "tensor", "arg": {"as_tensor": {"name": "x"}}},
+                    {"name": "scale", "arg": {"as_tensor": {"name": "s_scalar"}}},
+                    {"name": "float8_dtype", "arg": {"as_scalar_type": 29}}
+                ],
+                "outputs": [{"as_tensor": {"name": "q_sc"}}],
+                "name": "fp8_sc"
+            },
+            {
+                "target": "torch.ops.torchao.quantize_affine_float8_non_decomposed.default",
+                "inputs": [
+                    {"name": "tensor", "arg": {"as_tensor": {"name": "x"}}},
+                    {"name": "scale", "arg": {"as_tensor": {"name": "s_row"}}},
+                    {"name": "float8_dtype", "arg": {"as_scalar_type": 29}}
+                ],
+                "outputs": [{"as_tensor": {"name": "q_rw"}}],
+                "name": "fp8_rw"
+            }
+        ]),
+        vec![("q_sc", 29, &[3, 4]), ("q_rw", 29, &[3, 4])],
+    );
+    let fp8_imp = import_pt2_bytes(&fp8_pt2, &ImportOptions::default()).unwrap();
+    assert!(fp8_imp.graph.nodes().iter().any(|(_, n)| {
+        n.op_type == "QuantizeLinear"
+            && n.attr("axis").and_then(|a| a.as_int()) == Some(0)
+            && n.attr("output_dtype").and_then(|a| a.as_int())
+                == Some(i64::from(DataType::Float8E4M3FN.to_onnx()))
+    }));
+
+    // Verify Int64 exact preservation into TopK (no Float64 cast!)
+    let i64_topk_pt2 = build_stateless_pt2(
+        &[("x", 5, &[4])],
+        &["idx"],
+        json!([{
+            "target": "torch.ops.aten.argsort.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "x"}}},
+                {"name": "dim", "arg": {"as_int": 0}},
+                {"name": "descending", "arg": {"as_bool": false}}
+            ],
+            "outputs": [{"as_tensor": {"name": "idx"}}],
+            "name": "i64_argsort"
+        }]),
+        vec![("idx", 5, &[4])],
+    );
+    let i64_topk_imp = import_pt2_bytes(&i64_topk_pt2, &ImportOptions::default()).unwrap();
+    assert!(has_op(&i64_topk_imp.graph, "TopK"));
+    assert!(!has_op(&i64_topk_imp.graph, "Cast"));
 }

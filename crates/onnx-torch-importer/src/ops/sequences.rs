@@ -463,17 +463,20 @@ fn lower_split_size(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
                 "split requires positive split_size, got {split_size}"
             )));
         }
-        if let Some(shape) = ctx.builder.known_shape(x)
-            && let Ok(norm) = ctx.normalize_axis(dim, shape.len())
-            && let Some(total) = shape[norm as usize].as_static()
-        {
-            let mut sizes = Vec::new();
-            let mut rem = total as i64;
-            while rem > 0 {
-                let take = rem.min(split_size);
-                sizes.push(take);
-                rem -= take;
-            }
+        if let Some(total) = static_axis_extent(ctx, x, dim) {
+            let sizes = if total == 0 {
+                // PyTorch `empty(0).split(k)` returns 1 empty tensor of extent 0.
+                vec![0i64]
+            } else {
+                let mut sizes = Vec::new();
+                let mut rem = total;
+                while rem > 0 {
+                    let take = rem.min(split_size);
+                    sizes.push(take);
+                    rem -= take;
+                }
+                sizes
+            };
             let split_t = ctx.builder.const_i64_vec(&sizes);
             return Ok(ctx.builder.emit(
                 "Split",
@@ -482,15 +485,36 @@ fn lower_split_size(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
                 vec![("axis", Attribute::Int(dim))],
             ));
         }
+
+        // Symbolic extent with statically known output count `n`: compute exact
+        // `[split_size, ..., remainder]` sizes from runtime Shape instead of even `num_outputs`.
         let n = num_outs.max(1);
+        let norm_dim = if let Some(r) = ctx.builder.rank(x) {
+            ctx.normalize_axis(dim, r)?
+        } else {
+            dim
+        };
+        let dim_1d = ctx.builder.shape(x, Some(norm_dim), Some(norm_dim + 1));
+        let split_t = if n == 1 {
+            dim_1d
+        } else {
+            let zero = ctx.builder.const_i64(0);
+            let s_val = ctx.builder.const_i64(split_size);
+            let offsets: Vec<i64> = (0..(n - 1)).map(|i| (i as i64) * split_size).collect();
+            let offsets_t = ctx.builder.const_i64_vec(&offsets);
+            let rem = ctx.builder.sub(dim_1d, offsets_t);
+            let rem_nonneg = ctx.builder.max2(rem, zero);
+            let head = ctx.builder.min2(rem_nonneg, s_val);
+            let tail_off = ctx.builder.const_i64_vec(&[((n - 1) as i64) * split_size]);
+            let tail_raw = ctx.builder.sub(dim_1d, tail_off);
+            let tail = ctx.builder.max2(tail_raw, zero);
+            ctx.builder.concat(&[head, tail], 0)
+        };
         return Ok(ctx.builder.emit(
             "Split",
-            vec![Some(x)],
+            vec![Some(x), Some(split_t)],
             &vec![dt; n],
-            vec![
-                ("axis", Attribute::Int(dim)),
-                ("num_outputs", Attribute::Int(n as i64)),
-            ],
+            vec![("axis", Attribute::Int(dim))],
         ));
     }
 
@@ -702,57 +726,133 @@ fn lower_tensor_split_indices(
     dim: i64,
 ) -> Result<Vec<ValueId>> {
     let dt = ctx.builder.dtype(x);
-    let split_sizes = if let Some(total) = static_axis_extent(ctx, x, dim) {
-        let mut sizes = Vec::with_capacity(indices.len() + 1);
-        let mut prev = 0i64;
-        for &raw in indices {
-            let norm = if raw < 0 { raw + total } else { raw }.clamp(0, total);
-            sizes.push((norm - prev).max(0));
-            prev = norm;
-        }
-        sizes.push((total - prev).max(0));
-        ctx.builder.const_i64_vec(&sizes)
-    } else {
-        let shape = ctx.builder.shape(x, None, None);
-        let dim_idx = ctx.builder.const_i64(dim);
-        let dim_size = ctx.builder.gather(shape, dim_idx, 0);
-        let zero_scalar = ctx.builder.const_i64(0);
-        let zero_vec = ctx.builder.const_i64_vec(&[0]);
-        let dim_vec = ctx.builder.unsqueeze(dim_size, &[0]);
+    let n = indices.len() + 1;
 
-        if indices.is_empty() {
-            dim_vec
-        } else {
-            let raw_idx = ctx.builder.const_i64_vec(indices);
-            // Normalize negative indices against dim_size, then clamp to [0, dim_size].
-            let is_neg = ctx.builder.less(raw_idx, zero_scalar);
-            let shifted = ctx.builder.add(raw_idx, dim_size);
-            let norm_idx = ctx.builder.where_op(is_neg, shifted, raw_idx);
-            let clamped = ctx
-                .builder
-                .clip(norm_idx, Some(zero_scalar), Some(dim_size));
-            let starts = ctx.builder.concat(&[zero_vec, clamped], 0);
-            let ends = ctx.builder.concat(&[clamped, dim_vec], 0);
-            let raw_sizes = ctx.builder.sub(ends, starts);
-            ctx.builder.max2(raw_sizes, zero_scalar)
+    // Fast static path: normalize against known axis length and check monotonicity.
+    if let Some(total) = static_axis_extent(ctx, x, dim) {
+        let norm: Vec<i64> = indices
+            .iter()
+            .map(|&raw| (if raw < 0 { raw + total } else { raw }).clamp(0, total))
+            .collect();
+        let nondecreasing = norm.windows(2).all(|w| w[0] <= w[1]);
+        if nondecreasing {
+            let mut sizes = Vec::with_capacity(n);
+            let mut prev = 0i64;
+            for &pos in &norm {
+                sizes.push(pos - prev);
+                prev = pos;
+            }
+            sizes.push(total - prev);
+            let split_sizes = ctx.builder.const_i64_vec(&sizes);
+            if static_tuple_output_count(ctx).is_some() {
+                return Ok(ctx.builder.emit(
+                    "Split",
+                    vec![Some(x), Some(split_sizes)],
+                    &vec![dt; n],
+                    vec![("axis", Attribute::Int(dim))],
+                ));
+            }
+            return Ok(vec![ctx.builder.split_to_sequence(
+                x,
+                Some(split_sizes),
+                dim,
+                true,
+            )]);
         }
+
+        // Decreasing indices produce overlapping slices (and empty slices where start > end);
+        // emit exact per-segment Slice nodes instead of Split.
+        let ax = ctx.builder.const_i64_vec(&[dim]);
+        let mut parts = Vec::with_capacity(n);
+        for seg in 0..n {
+            let start = if seg == 0 { 0 } else { norm[seg - 1] };
+            let raw_end = if seg + 1 == n { total } else { norm[seg] };
+            let end = raw_end.max(start);
+            let s_t = ctx.builder.const_i64_vec(&[start]);
+            let e_t = ctx.builder.const_i64_vec(&[end]);
+            parts.push(ctx.builder.slice(x, s_t, e_t, Some(ax), None));
+        }
+        if static_tuple_output_count(ctx).is_some() {
+            return Ok(parts);
+        }
+        return Ok(vec![ctx.builder.sequence_construct(&parts, dt)]);
+    }
+
+    // Dynamic extent path: only use Split when indices are provably nondecreasing
+    // (all non-negative nondecreasing, or all negative nondecreasing).
+    let provably_nondecreasing = indices.is_empty()
+        || (indices.iter().all(|&i| i >= 0) && indices.windows(2).all(|w| w[0] <= w[1]))
+        || (indices.iter().all(|&i| i < 0) && indices.windows(2).all(|w| w[0] <= w[1]));
+
+    let shape = ctx.builder.shape(x, None, None);
+    let dim_idx = ctx.builder.const_i64(dim);
+    let dim_size = ctx.builder.gather(shape, dim_idx, 0);
+    let zero_scalar = ctx.builder.const_i64(0);
+    let zero_vec = ctx.builder.const_i64_vec(&[0]);
+    let dim_vec = ctx.builder.unsqueeze(dim_size, &[0]);
+
+    let norm_bounds = if indices.is_empty() {
+        None
+    } else {
+        let raw_idx = ctx.builder.const_i64_vec(indices);
+        let is_neg = ctx.builder.less(raw_idx, zero_scalar);
+        let shifted = ctx.builder.add(raw_idx, dim_size);
+        let norm_idx = ctx.builder.where_op(is_neg, shifted, raw_idx);
+        Some(
+            ctx.builder
+                .clip(norm_idx, Some(zero_scalar), Some(dim_size)),
+        )
     };
 
-    let n = indices.len() + 1;
-    if static_tuple_output_count(ctx).is_some() {
-        return Ok(ctx.builder.emit(
-            "Split",
-            vec![Some(x), Some(split_sizes)],
-            &vec![dt; n],
-            vec![("axis", Attribute::Int(dim))],
-        ));
+    if provably_nondecreasing {
+        let split_sizes = match norm_bounds {
+            None => dim_vec,
+            Some(clamped) => {
+                let starts = ctx.builder.concat(&[zero_vec, clamped], 0);
+                let ends = ctx.builder.concat(&[clamped, dim_vec], 0);
+                let raw_sizes = ctx.builder.sub(ends, starts);
+                ctx.builder.max2(raw_sizes, zero_scalar)
+            }
+        };
+        if static_tuple_output_count(ctx).is_some() {
+            return Ok(ctx.builder.emit(
+                "Split",
+                vec![Some(x), Some(split_sizes)],
+                &vec![dt; n],
+                vec![("axis", Attribute::Int(dim))],
+            ));
+        }
+        return Ok(vec![ctx.builder.split_to_sequence(
+            x,
+            Some(split_sizes),
+            dim,
+            true,
+        )]);
     }
-    Ok(vec![ctx.builder.split_to_sequence(
-        x,
-        Some(split_sizes),
-        dim,
-        true,
-    )])
+
+    let clamped = norm_bounds.expect("non-empty indices");
+    let ax = ctx.builder.const_i64_vec(&[dim]);
+    let mut parts = Vec::with_capacity(n);
+    for seg in 0..n {
+        let start_1d = if seg == 0 {
+            zero_vec
+        } else {
+            let idx = ctx.builder.const_i64_vec(&[(seg - 1) as i64]);
+            ctx.builder.gather(clamped, idx, 0)
+        };
+        let raw_end_1d = if seg + 1 == n {
+            dim_vec
+        } else {
+            let idx = ctx.builder.const_i64_vec(&[seg as i64]);
+            ctx.builder.gather(clamped, idx, 0)
+        };
+        let end_1d = ctx.builder.max2(raw_end_1d, start_1d);
+        parts.push(ctx.builder.slice(x, start_1d, end_1d, Some(ax), None));
+    }
+    if static_tuple_output_count(ctx).is_some() {
+        return Ok(parts);
+    }
+    Ok(vec![ctx.builder.sequence_construct(&parts, dt)])
 }
 
 fn lower_tensor_split_tensor(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
@@ -763,7 +863,7 @@ fn lower_tensor_split_tensor(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueI
     let idx_i64 = ctx.builder.cast(idx_or_sec, DataType::Int64);
 
     if ctx.builder.rank(idx_i64) == Some(0) {
-        // Dynamic scalar section count -> compute sizes and SplitToSequence.
+        // Dynamic scalar section count -> compute sizes and Split/SplitToSequence.
         let shape = ctx.builder.shape(x, None, None);
         let dim_idx = ctx.builder.const_i64(dim);
         let dim_size = ctx.builder.gather(shape, dim_idx, 0);
@@ -796,7 +896,8 @@ fn lower_tensor_split_tensor(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueI
         )]);
     }
 
-    // 1-D tensor of split indices.
+    // 1-D runtime tensor of split indices: runtime values may decrease (overlapping slices),
+    // so emit per-segment Slice nodes when tuple arity is known.
     let shape = ctx.builder.shape(x, None, None);
     let dim_idx = ctx.builder.const_i64(dim);
     let dim_size = ctx.builder.gather(shape, dim_idx, 0);
@@ -809,18 +910,33 @@ fn lower_tensor_split_tensor(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueI
     let clamped = ctx
         .builder
         .clip(norm_idx, Some(zero_scalar), Some(dim_size));
+
+    if let Some(n) = static_tuple_output_count(ctx) {
+        let ax = ctx.builder.const_i64_vec(&[dim]);
+        let mut parts = Vec::with_capacity(n);
+        for seg in 0..n {
+            let start_1d = if seg == 0 {
+                zero_vec
+            } else {
+                let idx = ctx.builder.const_i64_vec(&[(seg - 1) as i64]);
+                ctx.builder.gather(clamped, idx, 0)
+            };
+            let raw_end_1d = if seg + 1 == n {
+                dim_vec
+            } else {
+                let idx = ctx.builder.const_i64_vec(&[seg as i64]);
+                ctx.builder.gather(clamped, idx, 0)
+            };
+            let end_1d = ctx.builder.max2(raw_end_1d, start_1d);
+            parts.push(ctx.builder.slice(x, start_1d, end_1d, Some(ax), None));
+        }
+        return Ok(parts);
+    }
+
     let starts = ctx.builder.concat(&[zero_vec, clamped], 0);
     let ends = ctx.builder.concat(&[clamped, dim_vec], 0);
     let raw_sizes = ctx.builder.sub(ends, starts);
     let sizes = ctx.builder.max2(raw_sizes, zero_scalar);
-    if let Some(n) = static_tuple_output_count(ctx) {
-        return Ok(ctx.builder.emit(
-            "Split",
-            vec![Some(x), Some(sizes)],
-            &vec![dt; n],
-            vec![("axis", Attribute::Int(dim))],
-        ));
-    }
     Ok(vec![ctx.builder.split_to_sequence(
         x,
         Some(sizes),

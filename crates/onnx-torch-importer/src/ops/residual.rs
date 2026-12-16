@@ -901,9 +901,28 @@ fn emit_search_buckets(
     };
     let mask_int = ctx.builder.cast(mask, DataType::Int64);
     let last_ax = ctx.builder.const_i64_vec(&[-1]);
-    let counts = ctx
+    let mut counts = ctx
         .builder
         .reduce("ReduceSum", mask_int, Some(last_ax), false, false);
+    // PyTorch maps NaN queries to the final bucket `boundaries.shape[-1]`.
+    if ctx.builder.dtype(inp).is_float() {
+        let inp_nan = ctx
+            .builder
+            .emit1("IsNaN", vec![Some(inp)], DataType::Bool, Vec::new());
+        let n_bounds = if let Some(b_len) = ctx
+            .builder
+            .known_shape(bound)
+            .and_then(|s| s.last())
+            .and_then(|d| d.as_static())
+        {
+            ctx.builder.const_i64(b_len as i64)
+        } else {
+            let b_last = ctx.builder.shape(bound, Some(-1), None);
+            let empty = ctx.builder.const_i64_vec(&[]);
+            ctx.builder.reshape(b_last, empty, false)
+        };
+        counts = ctx.builder.where_op(inp_nan, n_bounds, counts);
+    }
     Ok(vec![ctx.builder.cast(counts, out_dt)])
 }
 
@@ -1066,8 +1085,7 @@ fn lower_histc(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     )])
 }
 
-/// Run `TopK(largest, sorted=1)` on any numeric dtype, casting integer inputs through `Float64`
-/// for EP compatibility and gathering exact original-dtype values via the returned indices.
+/// Run native ONNX `TopK(largest, sorted=1)` preserving exact input dtype (`Int32`, `Int64`, floats, etc.).
 fn topk_sorted(
     ctx: &mut LoweringCtx<'_, '_>,
     x: ValueId,
@@ -1076,32 +1094,17 @@ fn topk_sorted(
     largest: bool,
 ) -> (ValueId, ValueId) {
     let dt = ctx.builder.dtype(x);
-    if dt.is_float() {
-        let outs = ctx.builder.emit(
-            "TopK",
-            vec![Some(x), Some(k_1d)],
-            &[dt, DataType::Int64],
-            vec![
-                ("axis", Attribute::Int(axis)),
-                ("largest", Attribute::Int(i64::from(largest))),
-                ("sorted", Attribute::Int(1)),
-            ],
-        );
-        return (outs[0], outs[1]);
-    }
-    let x_f64 = ctx.builder.cast(x, DataType::Float64);
     let outs = ctx.builder.emit(
         "TopK",
-        vec![Some(x_f64), Some(k_1d)],
-        &[DataType::Float64, DataType::Int64],
+        vec![Some(x), Some(k_1d)],
+        &[dt, DataType::Int64],
         vec![
             ("axis", Attribute::Int(axis)),
             ("largest", Attribute::Int(i64::from(largest))),
             ("sorted", Attribute::Int(1)),
         ],
     );
-    let exact_vals = ctx.builder.gather_elements(x, outs[1], axis);
-    (exact_vals, outs[1])
+    (outs[0], outs[1])
 }
 
 /// Lower `aten.kthvalue.default(self, k, dim=-1, keepdim=False) -> (values, indices)`.
@@ -1144,20 +1147,29 @@ fn lower_median_all(ctx: &mut LoweringCtx<'_, '_>, ignore_nan: bool) -> Result<V
         None => ctx.builder.shape(flat, None, None),
     };
 
-    let (sort_input, valid_count) = if ignore_nan && dt.is_float() {
+    let (sort_input, valid_count, any_nan) = if dt.is_float() {
         let is_nan = ctx
             .builder
             .emit1("IsNaN", vec![Some(flat)], DataType::Bool, Vec::new());
-        let pos_inf = ctx.builder.const_scalar(f64::INFINITY, dt)?;
-        let replaced = ctx.builder.where_op(is_nan, pos_inf, flat);
-        let not_nan = ctx.builder.not(is_nan);
-        let not_nan_i = ctx.builder.cast(not_nan, DataType::Int64);
-        let cnt = ctx
-            .builder
-            .reduce("ReduceSum", not_nan_i, None, false, false);
-        (replaced, Some(cnt))
+        if ignore_nan {
+            let pos_inf = ctx.builder.const_scalar(f64::INFINITY, dt)?;
+            let replaced = ctx.builder.where_op(is_nan, pos_inf, flat);
+            let not_nan = ctx.builder.not(is_nan);
+            let not_nan_i = ctx.builder.cast(not_nan, DataType::Int64);
+            let cnt = ctx
+                .builder
+                .reduce("ReduceSum", not_nan_i, None, false, false);
+            (replaced, Some(cnt), None)
+        } else {
+            let is_nan_i = ctx.builder.cast(is_nan, DataType::Int64);
+            let max_nan = ctx
+                .builder
+                .reduce("ReduceMax", is_nan_i, None, false, false);
+            let has_nan = ctx.builder.cast(max_nan, DataType::Bool);
+            (flat, None, Some(has_nan))
+        }
     } else {
-        (flat, None)
+        (flat, None, None)
     };
 
     let (sorted_vals, _) = topk_sorted(ctx, sort_input, n_1d, 0, false);
@@ -1186,6 +1198,10 @@ fn lower_median_all(ctx: &mut LoweringCtx<'_, '_>, ignore_nan: bool) -> Result<V
         let all_nan = ctx.builder.equal(cnt, zero);
         let nan_s = ctx.builder.const_scalar(f64::NAN, dt)?;
         return Ok(vec![ctx.builder.where_op(all_nan, nan_s, val)]);
+    }
+    if let Some(has_nan) = any_nan {
+        let nan_s = ctx.builder.const_scalar(f64::NAN, dt)?;
+        return Ok(vec![ctx.builder.where_op(has_nan, nan_s, val)]);
     }
     Ok(vec![val])
 }
@@ -1221,19 +1237,23 @@ fn lower_median_dim(ctx: &mut LoweringCtx<'_, '_>, ignore_nan: bool) -> Result<V
     let norm_dim = ctx.normalize_axis(dim, rank)?;
     let (static_dim, dim_1d) = axis_extent_1d(ctx, x, norm_dim);
 
-    let (sort_input, valid_count_keep) = if ignore_nan && dt.is_float() {
+    let (sort_input, nan_state) = if dt.is_float() {
         let is_nan = ctx
             .builder
             .emit1("IsNaN", vec![Some(x)], DataType::Bool, Vec::new());
-        let pos_inf = ctx.builder.const_scalar(f64::INFINITY, dt)?;
-        let replaced = ctx.builder.where_op(is_nan, pos_inf, x);
-        let not_nan = ctx.builder.not(is_nan);
-        let not_nan_i = ctx.builder.cast(not_nan, DataType::Int64);
-        let ax = ctx.builder.const_i64_vec(&[norm_dim]);
-        let cnt = ctx
-            .builder
-            .reduce("ReduceSum", not_nan_i, Some(ax), true, false);
-        (replaced, Some(cnt))
+        if ignore_nan {
+            let pos_inf = ctx.builder.const_scalar(f64::INFINITY, dt)?;
+            let replaced = ctx.builder.where_op(is_nan, pos_inf, x);
+            let not_nan = ctx.builder.not(is_nan);
+            let not_nan_i = ctx.builder.cast(not_nan, DataType::Int64);
+            let ax = ctx.builder.const_i64_vec(&[norm_dim]);
+            let cnt = ctx
+                .builder
+                .reduce("ReduceSum", not_nan_i, Some(ax), true, false);
+            (replaced, Some((is_nan, pos_inf, Some(cnt))))
+        } else {
+            (x, Some((is_nan, x, None)))
+        }
     } else {
         (x, None)
     };
@@ -1242,48 +1262,114 @@ fn lower_median_dim(ctx: &mut LoweringCtx<'_, '_>, ignore_nan: bool) -> Result<V
 
     let one = ctx.builder.const_i64(1);
     let two = ctx.builder.const_i64(2);
-    let (mut vals, mut inds) = if let Some(cnt_keep) = valid_count_keep {
-        let safe_cnt = ctx.builder.max2(cnt_keep, one);
-        let safe_cnt_m1 = ctx.builder.sub(safe_cnt, one);
-        let mid_idx = ctx.builder.div(safe_cnt_m1, two);
-        let v = ctx.builder.gather_elements(sorted_vals, mid_idx, norm_dim);
-        let i = ctx.builder.gather_elements(sorted_inds, mid_idx, norm_dim);
-        let zero = ctx.builder.const_i64(0);
-        let all_nan = ctx.builder.equal(cnt_keep, zero);
-        let nan_s = ctx.builder.const_scalar(f64::NAN, dt)?;
-        let v_clean = ctx.builder.where_op(all_nan, nan_s, v);
-        if keepdim {
-            (v_clean, i)
-        } else {
+    let (vals, inds) = match nan_state {
+        Some((is_nan, pos_inf, Some(cnt_keep))) => {
+            // `nanmedian.dim`: keep validity mask so a NaN index is never chosen over a genuine `+inf`.
+            let safe_cnt = ctx.builder.max2(cnt_keep, one);
+            let safe_cnt_m1 = ctx.builder.sub(safe_cnt, one);
+            let mid_idx = ctx.builder.div(safe_cnt_m1, two);
+            let v = ctx.builder.gather_elements(sorted_vals, mid_idx, norm_dim);
+            let mut i = ctx.builder.gather_elements(sorted_inds, mid_idx, norm_dim);
+
+            let not_nan = ctx.builder.not(is_nan);
+            let lt_inf = ctx.builder.less(x, pos_inf);
+            let is_finite = ctx.builder.and(not_nan, lt_inf);
+            let is_finite_i = ctx.builder.cast(is_finite, DataType::Int64);
             let ax = ctx.builder.const_i64_vec(&[norm_dim]);
-            (
-                ctx.builder.squeeze(v_clean, Some(ax)),
-                ctx.builder.squeeze(i, Some(ax)),
-            )
-        }
-    } else {
-        let mid_idx = match static_dim {
-            Some(n) => ctx.builder.const_i64((n.max(1) - 1) / 2),
-            None => {
-                let ax0 = ctx.builder.const_i64_vec(&[0]);
-                let dim_s = ctx.builder.squeeze(dim_1d, Some(ax0));
-                let dim_m1 = ctx.builder.sub(dim_s, one);
-                ctx.builder.div(dim_m1, two)
+            let n_finite = ctx
+                .builder
+                .reduce("ReduceSum", is_finite_i, Some(ax), true, false);
+
+            let eq_inf = ctx.builder.equal(x, pos_inf);
+            let is_genuine_inf = ctx.builder.and(not_nan, eq_inf);
+            let is_genuine_inf_i = ctx.builder.cast(is_genuine_inf, DataType::Int64);
+            let dim_s = ctx.builder.const_i64(norm_dim);
+            let inf_rank = ctx.builder.emit1(
+                "CumSum",
+                vec![Some(is_genuine_inf_i), Some(dim_s)],
+                DataType::Int64,
+                Vec::new(),
+            );
+            let mid_minus_fin = ctx.builder.sub(mid_idx, n_finite);
+            let target_rank = ctx.builder.add(mid_minus_fin, one);
+            let rank_match = ctx.builder.equal(inf_rank, target_rank);
+            let target_inf_mask = ctx.builder.and(is_genuine_inf, rank_match);
+            let target_inf_i = ctx.builder.cast(target_inf_mask, DataType::Int64);
+            let inf_idx = ctx.builder.emit1(
+                "ArgMax",
+                vec![Some(target_inf_i)],
+                DataType::Int64,
+                vec![
+                    ("axis", Attribute::Int(norm_dim)),
+                    ("keepdims", Attribute::Int(1)),
+                    ("select_last_index", Attribute::Int(0)),
+                ],
+            );
+            let zero = ctx.builder.const_i64(0);
+            let all_nan = ctx.builder.equal(cnt_keep, zero);
+            let hits_inf = ctx.builder.greater_or_equal(mid_idx, n_finite);
+            let not_all_nan = ctx.builder.not(all_nan);
+            let use_inf_idx = ctx.builder.and(not_all_nan, hits_inf);
+            i = ctx.builder.where_op(use_inf_idx, inf_idx, i);
+
+            let nan_s = ctx.builder.const_scalar(f64::NAN, dt)?;
+            let v_clean = ctx.builder.where_op(all_nan, nan_s, v);
+            let i_clean = ctx.builder.where_op(all_nan, zero, i);
+            if keepdim {
+                (v_clean, i_clean)
+            } else {
+                (
+                    ctx.builder.squeeze(v_clean, Some(ax)),
+                    ctx.builder.squeeze(i_clean, Some(ax)),
+                )
             }
-        };
-        let mut v = ctx.builder.gather(sorted_vals, mid_idx, norm_dim);
-        let mut i = ctx.builder.gather(sorted_inds, mid_idx, norm_dim);
-        if keepdim {
-            v = ctx.builder.unsqueeze(v, &[norm_dim]);
-            i = ctx.builder.unsqueeze(i, &[norm_dim]);
         }
-        (v, i)
+        other_nan => {
+            let mid_idx = match static_dim {
+                Some(n) => ctx.builder.const_i64((n.max(1) - 1) / 2),
+                None => {
+                    let ax0 = ctx.builder.const_i64_vec(&[0]);
+                    let dim_s = ctx.builder.squeeze(dim_1d, Some(ax0));
+                    let dim_m1 = ctx.builder.sub(dim_s, one);
+                    ctx.builder.div(dim_m1, two)
+                }
+            };
+            let mut v = ctx.builder.gather(sorted_vals, mid_idx, norm_dim);
+            let mut i = ctx.builder.gather(sorted_inds, mid_idx, norm_dim);
+            if keepdim {
+                v = ctx.builder.unsqueeze(v, &[norm_dim]);
+                i = ctx.builder.unsqueeze(i, &[norm_dim]);
+            }
+            if let Some((is_nan, _, None)) = other_nan {
+                let is_nan_i = ctx.builder.cast(is_nan, DataType::Int64);
+                let ax = ctx.builder.const_i64_vec(&[norm_dim]);
+                let max_nan = ctx
+                    .builder
+                    .reduce("ReduceMax", is_nan_i, Some(ax), keepdim, false);
+                let has_nan = ctx.builder.cast(max_nan, DataType::Bool);
+                let first_nan_idx = ctx.builder.emit1(
+                    "ArgMax",
+                    vec![Some(is_nan_i)],
+                    DataType::Int64,
+                    vec![
+                        ("axis", Attribute::Int(norm_dim)),
+                        ("keepdims", Attribute::Int(i64::from(keepdim))),
+                        ("select_last_index", Attribute::Int(0)),
+                    ],
+                );
+                let nan_s = ctx.builder.const_scalar(f64::NAN, dt)?;
+                v = ctx.builder.where_op(has_nan, nan_s, v);
+                i = ctx.builder.where_op(has_nan, first_nan_idx, i);
+            }
+            (v, i)
+        }
     };
-    let _ = (&mut vals, &mut inds);
     Ok(vec![vals, inds])
 }
 
-/// Lower `aten.mode.default(self, dim=-1, keepdim=False) -> (values, indices)`.
+/// Lower `aten.mode.default(self, dim=-1, keepdim=False) -> (values, indices)` in O(N) space
+/// using sorted-run lengths (breaking ties toward the smallest value and returning PyTorch CPU's
+/// last-occurrence index within the winning run).
 fn lower_mode(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let x = ctx.tensor_arg("self", 0)?;
     let dim = ctx.int_arg("dim", 1, Some(-1))?;
@@ -1293,25 +1379,93 @@ fn lower_mode(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
         .rank(x)
         .ok_or_else(|| ctx.err("aten.mode requires known input rank"))?;
     let norm_dim = ctx.normalize_axis(dim, rank)?;
-    let (_, dim_1d) = axis_extent_1d(ctx, x, norm_dim);
+    let (static_dim, dim_1d) = axis_extent_1d(ctx, x, norm_dim);
 
-    // Sort ascending along `norm_dim` so ties pick the smallest value (matching PyTorch `torch.mode`).
+    // 1. Sort ascending stably along `norm_dim`: equal runs are contiguous and sorted by original index.
     let (s_vals, s_inds) = topk_sorted(ctx, x, dim_1d, norm_dim, false);
 
-    // Pairwise equality along `norm_dim` to count frequency of each sorted element.
-    let a = ctx.builder.unsqueeze(s_vals, &[norm_dim + 1]);
-    let b = ctx.builder.unsqueeze(s_vals, &[norm_dim]);
-    let eq_ab = ctx.builder.equal(a, b);
-    let eq = ctx.builder.cast(eq_ab, DataType::Int64);
-    let count_ax = ctx.builder.const_i64_vec(&[norm_dim + 1]);
-    let counts = ctx
+    // 2. Identify run starts & run ends in O(N) space using adjacent slices.
+    let ax_1d = ctx.builder.const_i64_vec(&[norm_dim]);
+    let zero_1d = ctx.builder.const_i64_vec(&[0]);
+    let one_1d = ctx.builder.const_i64_vec(&[1]);
+    let n_minus_1 = match static_dim {
+        Some(n) => ctx.builder.const_i64_vec(&[(n - 1).max(0)]),
+        None => {
+            let zero_s = ctx.builder.const_i64(0);
+            let sub = ctx.builder.sub(dim_1d, one_1d);
+            ctx.builder.max2(sub, zero_s)
+        }
+    };
+    let prev = ctx
         .builder
-        .reduce("ReduceSum", eq, Some(count_ax), false, false);
+        .slice(s_vals, zero_1d, n_minus_1, Some(ax_1d), None);
+    let curr = ctx.builder.slice(s_vals, one_1d, dim_1d, Some(ax_1d), None);
+    let adj_eq = ctx.builder.equal(curr, prev);
+    let is_new_tail = ctx.builder.not(adj_eq);
 
-    // ArgMax with select_last_index=0 picks the first maximum frequency (smallest value on tie).
+    // Shape with extent 1 along `norm_dim` for boundary true flags.
+    let boundary_shape = if let Some(sh) = ctx.builder.known_shape(x)
+        && let Some(mut dims) = sh
+            .iter()
+            .map(|d| d.as_static().map(|v| v as i64))
+            .collect::<Option<Vec<_>>>()
+    {
+        dims[norm_dim as usize] = 1;
+        ctx.builder.const_i64_vec(&dims)
+    } else {
+        let mut parts = Vec::new();
+        if norm_dim > 0 {
+            parts.push(ctx.builder.shape(x, Some(0), Some(norm_dim)));
+        }
+        parts.push(one_1d);
+        if (norm_dim as usize) + 1 < rank {
+            parts.push(ctx.builder.shape(x, Some(norm_dim + 1), None));
+        }
+        if parts.len() == 1 {
+            parts[0]
+        } else {
+            ctx.builder.concat(&parts, 0)
+        }
+    };
+    let true_boundary = ctx
+        .builder
+        .constant_of_shape_int(boundary_shape, 1, DataType::Bool)?;
+
+    // `is_new` marks run starts; `is_end` marks run ends (the last occurrence of each value).
+    let is_new = ctx.builder.concat(&[true_boundary, is_new_tail], norm_dim);
+    let is_end = ctx.builder.concat(&[is_new_tail, true_boundary], norm_dim);
+
+    // 3. Assign 0-based run IDs and accumulate exact run counts with O(N) ScatterElements(add).
+    let is_new_i = ctx.builder.cast(is_new, DataType::Int64);
+    let dim_s = ctx.builder.const_i64(norm_dim);
+    let run_id_1based = ctx.builder.emit1(
+        "CumSum",
+        vec![Some(is_new_i), Some(dim_s)],
+        DataType::Int64,
+        Vec::new(),
+    );
+    let one_s = ctx.builder.const_i64(1);
+    let run_id = ctx.builder.sub(run_id_1based, one_s);
+
+    let full_shape = ctx.builder.shape(s_vals, None, None);
+    let zeros = ctx
+        .builder
+        .constant_of_shape_int(full_shape, 0, DataType::Int64)?;
+    let ones = ctx
+        .builder
+        .constant_of_shape_int(full_shape, 1, DataType::Int64)?;
+    let run_counts = ctx
+        .builder
+        .scatter_elements(zeros, run_id, ones, norm_dim, Some("add"));
+    let elem_counts = ctx.builder.gather_elements(run_counts, run_id, norm_dim);
+
+    // Keep counts only at run-end positions so `ArgMax(select_last_index=0)` picks the first
+    // (smallest-value) maximum-frequency run AND its last occurrence index (matching PyTorch CPU).
+    let zero_s = ctx.builder.const_i64(0);
+    let end_counts = ctx.builder.where_op(is_end, elem_counts, zero_s);
     let best_pos = ctx.builder.emit1(
         "ArgMax",
-        vec![Some(counts)],
+        vec![Some(end_counts)],
         DataType::Int64,
         vec![
             ("axis", Attribute::Int(norm_dim)),
@@ -1322,9 +1476,8 @@ fn lower_mode(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let mut vals = ctx.builder.gather_elements(s_vals, best_pos, norm_dim);
     let mut inds = ctx.builder.gather_elements(s_inds, best_pos, norm_dim);
     if !keepdim {
-        let ax = ctx.builder.const_i64_vec(&[norm_dim]);
-        vals = ctx.builder.squeeze(vals, Some(ax));
-        inds = ctx.builder.squeeze(inds, Some(ax));
+        vals = ctx.builder.squeeze(vals, Some(ax_1d));
+        inds = ctx.builder.squeeze(inds, Some(ax_1d));
     }
     Ok(vec![vals, inds])
 }
@@ -1426,10 +1579,18 @@ fn lower_isclose(ctx: &mut LoweringCtx<'_, '_>, reduce_all: bool) -> Result<Vec<
     let abs_b = ctx.builder.abs(bv);
     let scaled_b = ctx.builder.mul(rtol_v, abs_b);
     let rhs = ctx.builder.add(atol_v, scaled_b);
-    let mut close = ctx.builder.less_or_equal(lhs, rhs);
-    // Exact equality also catches +inf == +inf and -inf == -inf (where inf - inf = NaN).
+    // Require finite `|a - b|` in the tolerance branch so `isclose(1.0, inf)` and
+    // `isclose(-inf, inf)` evaluate to false, while exact `Equal` still admits `inf == inf`.
+    let tol_le = ctx.builder.less_or_equal(lhs, rhs);
+    let within_tol = if dt.is_float() {
+        let pos_inf = ctx.builder.const_scalar(f64::INFINITY, dt)?;
+        let lhs_finite = ctx.builder.less(lhs, pos_inf);
+        ctx.builder.and(lhs_finite, tol_le)
+    } else {
+        tol_le
+    };
     let exact_eq = ctx.builder.equal(av, bv);
-    close = ctx.builder.or(close, exact_eq);
+    let mut close = ctx.builder.or(within_tol, exact_eq);
     if equal_nan && dt.is_float() {
         let a_nan = ctx
             .builder
