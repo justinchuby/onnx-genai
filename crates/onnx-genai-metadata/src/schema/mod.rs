@@ -122,6 +122,20 @@ pub struct InferenceMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speculative: Option<SpeculativeContract>,
 
+    /// Reverse-DNS, versioned package extensions (`org.onnx.*`, `com.<vendor>.*`).
+    ///
+    /// Each entry explicitly declares `requirement: required | ignorable`.
+    /// Unknown `required` extensions fail closed before execution; unknown
+    /// `ignorable` extensions are safely skipped and excluded from
+    /// `semantic_identity`.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_extension_map"
+    )]
+    #[schemars(transform = schema_helpers::extension_map)]
+    pub extensions: BTreeMap<String, MetadataExtension>,
+
     /// Decode-step ABI recognized from the canonical workflow, resolved once on
     /// first use.
     ///
@@ -548,6 +562,16 @@ mod schema_helpers {
 
     pub(super) fn moe_group_score(schema: &mut Schema) {
         extensible_string_enum(schema, super::schema_vocabulary::MOE_GROUP_SCORE);
+    }
+
+    pub(super) fn extension_map(schema: &mut Schema) {
+        schema.ensure_object().insert(
+            "propertyNames".into(),
+            json!({
+                "type": "string",
+                "pattern": super::EXTENSION_ID_PATTERN
+            }),
+        );
     }
 
     pub(super) fn moe_router(schema: &mut Schema) {

@@ -508,6 +508,7 @@ fn decoder_workflow_impl(
         row_scope: None,
         cache_affects_state: BTreeSet::new(),
         batch_capacity: None,
+        extensions: Default::default(),
     };
 
     for (cell, port, contract, default) in [
@@ -553,6 +554,7 @@ fn decoder_workflow_impl(
         row_scope: None,
         cache_affects_state: BTreeSet::new(),
         batch_capacity: None,
+        extensions: Default::default(),
     };
 
     let mut producer_step = None;
@@ -985,6 +987,7 @@ pub fn iteration_variant(
         ),
         cache_affects_state: decoder.cache_affects_state.clone(),
         batch_capacity: None,
+        extensions: Default::default(),
     };
 
     let component = policy.component().to_string();
@@ -1976,6 +1979,7 @@ mod tests {
             row_scope: None,
             cache_affects_state: BTreeSet::new(),
             batch_capacity: None,
+            extensions: Default::default(),
         };
         let producer = EmbeddingProducer {
             name: "lookup".into(),

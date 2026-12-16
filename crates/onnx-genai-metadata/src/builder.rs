@@ -25,7 +25,6 @@ use crate::schema::{
     WorkflowOutputRole, WorkflowPublicationMode, WorkflowSpec, WorkflowStateCell,
     WorkflowStateScope, WorkflowStep, WorkflowStoragePolicy,
 };
-use crate::validation::validate_metadata;
 use crate::{MetadataError, SCHEMA_VERSION};
 
 /// Construct a fixed-extent tensor dimension.
@@ -329,6 +328,7 @@ impl StateGroupBuilder {
 #[derive(Debug, Clone, Default)]
 pub struct WorkflowBuilder {
     spec: WorkflowSpec,
+    pending_component_extensions: Vec<(String, String, crate::MetadataExtension)>,
 }
 
 impl WorkflowBuilder {
@@ -469,6 +469,7 @@ impl WorkflowBuilder {
                     row_scope: None,
                     cache_affects_state: BTreeSet::new(),
                     batch_capacity: None,
+                    extensions: Default::default(),
                 },
             )
             .binding_component(
@@ -815,6 +816,27 @@ impl WorkflowBuilder {
         self
     }
 
+    /// Attach a reverse-DNS, versioned extension onto a component. If the
+    /// component has not been declared yet, the attachment is resolved during
+    /// [`WorkflowBuilder::build`] and fails closed if the component does not
+    /// exist.
+    pub fn component_extension(
+        mut self,
+        component_name: impl Into<String>,
+        id: impl Into<String>,
+        extension: crate::MetadataExtension,
+    ) -> Self {
+        let component_name = component_name.into();
+        let id = id.into();
+        if let Some(component) = self.spec.components.get_mut(&component_name) {
+            component.extensions.insert(id, extension);
+        } else {
+            self.pending_component_extensions
+                .push((component_name, id, extension));
+        }
+        self
+    }
+
     pub fn onnx_component(
         self,
         name: impl Into<String>,
@@ -834,6 +856,7 @@ impl WorkflowBuilder {
                 row_scope: None,
                 cache_affects_state: BTreeSet::new(),
                 batch_capacity: None,
+                extensions: Default::default(),
             },
         )
     }
@@ -855,6 +878,7 @@ impl WorkflowBuilder {
                 row_scope: None,
                 cache_affects_state: BTreeSet::new(),
                 batch_capacity: None,
+                extensions: Default::default(),
             },
         )
     }
@@ -942,6 +966,18 @@ impl WorkflowBuilder {
     /// Expand any compact state-group templates into canonical explicit IR and
     /// return the finished [`WorkflowSpec`].
     pub fn build(mut self) -> Result<WorkflowSpec, MetadataError> {
+        for (component_name, id, ext) in self.pending_component_extensions {
+            let component = self
+                .spec
+                .components
+                .get_mut(&component_name)
+                .ok_or_else(|| {
+                    MetadataError::Parse(format!(
+                        "component_extension '{id}' targets undeclared component '{component_name}'"
+                    ))
+                })?;
+            component.extensions.insert(id, ext);
+        }
         self.spec
             .expand_state_groups()
             .map_err(MetadataError::Parse)?;
@@ -1033,6 +1069,46 @@ impl MetadataBuilder {
         self
     }
 
+    /// Attach a reverse-DNS, versioned package extension (`required` or `ignorable`).
+    pub fn extension(mut self, id: impl Into<String>, extension: crate::MetadataExtension) -> Self {
+        self.metadata.extensions.insert(id.into(), extension);
+        self
+    }
+
+    /// Attach a `requirement: required` reverse-DNS package extension.
+    pub fn required_extension(
+        self,
+        id: impl Into<String>,
+        version: impl Into<String>,
+        config: BTreeMap<String, serde_json::Value>,
+    ) -> Self {
+        self.extension(
+            id,
+            crate::MetadataExtension {
+                version: version.into(),
+                requirement: crate::ExtensionRequirement::Required,
+                config,
+            },
+        )
+    }
+
+    /// Attach a `requirement: ignorable` reverse-DNS package extension.
+    pub fn ignorable_extension(
+        self,
+        id: impl Into<String>,
+        version: impl Into<String>,
+        config: BTreeMap<String, serde_json::Value>,
+    ) -> Self {
+        self.extension(
+            id,
+            crate::MetadataExtension {
+                version: version.into(),
+                requirement: crate::ExtensionRequirement::Ignorable,
+                config,
+            },
+        )
+    }
+
     /// Set the primary executable workflow.
     pub fn workflow(mut self, workflow: WorkflowSpec) -> Self {
         match &mut self.metadata.pipeline {
@@ -1079,8 +1155,18 @@ impl MetadataBuilder {
 
     /// Expand templates and run full semantic validation before returning.
     pub fn build_and_validate(self) -> Result<InferenceMetadata, MetadataError> {
+        self.build_and_validate_with_extensions(&[])
+    }
+
+    /// Expand templates and validate while admitting the caller's exact set of
+    /// supported reverse-DNS `(id, version)` extensions.
+    pub fn build_and_validate_with_extensions(
+        self,
+        supported_extensions: &[(&str, &str)],
+    ) -> Result<InferenceMetadata, MetadataError> {
         let metadata = self.build()?;
-        validate_metadata(&metadata).map_err(|errors| MetadataError::Parse(errors.join("; ")))?;
+        crate::validate_metadata_with_extensions(&metadata, supported_extensions)
+            .map_err(|errors| MetadataError::Parse(errors.join("; ")))?;
         Ok(metadata)
     }
 
@@ -1102,7 +1188,7 @@ mod tests {
     use super::*;
     use crate::{
         SpeculativeAcceptedPath, SpeculativeValueRef, SpeculativeVerification,
-        SpeculativeVocabulary, parse_metadata,
+        SpeculativeVocabulary, parse_metadata, validate_metadata,
     };
 
     #[test]

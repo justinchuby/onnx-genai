@@ -1104,6 +1104,16 @@ pub struct WorkflowComponent {
     /// fact a scheduler needs before it may coalesce work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_capacity: Option<ComponentBatchCapacity>,
+    /// Reverse-DNS, versioned per-component extensions (e.g. accelerator hints
+    /// or domain-specific component contracts) with explicit `required` vs.
+    /// `ignorable` admission.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_extension_map"
+    )]
+    #[schemars(transform = schema_helpers::extension_map)]
+    pub extensions: BTreeMap<String, MetadataExtension>,
 }
 
 /// Batching capacity of one invocation of a component.
@@ -1904,6 +1914,23 @@ pub enum StateGroupProperties {
         /// sliding window (StreamingLLM); 0 means no sink tokens.
         #[serde(default)]
         sink_tokens: usize,
+    },
+    /// Forward-compatible reverse-DNS state-group properties for future
+    /// attention or recurrent state mechanisms without mutating core `v1`.
+    /// Fails closed unless the runtime explicitly admits `(identity, version)`.
+    Extension {
+        /// Reverse-DNS extension identifier (e.g. `org.onnx.genai.ring-kv`).
+        #[schemars(
+            length(min = 3),
+            regex(pattern = r"^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)+$")
+        )]
+        identity: String,
+        /// Exact extension version (e.g. `"1"`).
+        #[schemars(length(min = 1), regex(pattern = r".*\S.*"))]
+        version: String,
+        /// Extension-owned structured configuration payload.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        config: BTreeMap<String, serde_json::Value>,
     },
 }
 

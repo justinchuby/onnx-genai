@@ -2301,6 +2301,10 @@ pub(super) fn validate_state_group_properties(
                 ));
             }
         }
+        (_, Some(StateGroupProperties::Extension { .. })) => {
+            // Syntactic identity/version validation and extension admission are
+            // enforced uniformly by `validate_extensions_and_admission`.
+        }
         (StateKind::CompressedAttention, None) => errors.push(format!(
             "state service group '{group_name}' has kind compressed_attention but declares no \
              compressed_attention properties"

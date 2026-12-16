@@ -720,7 +720,8 @@ pub(crate) fn package_execution_failure(capability: PackageExecutionError) -> Ap
             ApiError::conflict(capability.to_string())
         }
         PackageExecutionError::NoSessionState => ApiError::conflict(capability.to_string()),
-        PackageExecutionError::DFlashExecutionUnavailable { .. } => {
+        PackageExecutionError::DFlashExecutionUnavailable { .. }
+        | PackageExecutionError::SpeculativeExtensionUnavailable { .. } => {
             ApiError::conflict(capability.to_string())
         }
         PackageExecutionError::CandidateTreeExecutionUnavailable { .. } => {

@@ -259,24 +259,55 @@ Two rules prevent ambiguity:
 Comments are unrestricted review prose and have no parsed semantics. Adding a
 comment never creates an extension point or changes the canonical YAML object.
 
-### 4.3 Versioning and evolution
+### 4.3 Versioning and forward evolution
 
 The core schema uses a single unified `v1` (`schema_version: v1` or `1.0`)
 contract without linear minor-version feature floors. Every core schema struct
 enforces `deny_unknown_fields`, so an unrecognized core field or unsupported
-major/minor version fails closed at parse time.
+major/minor version fails closed before execution.
 
-Each entry in `profiles` additionally carries its own `version` and a
-`requirement`:
+Forward evolution follows a strict **4-tier model** so new model architectures,
+modalities, speculative schemes, and edge-accelerator hints can ship without
+mutating core `v1` or recreating a linear minor-version staircase:
 
-| `requirement` | Reader behavior |
-| --- | --- |
-| `required` | A reader that does not understand the profile **MUST** fail. |
-| `ignorable` | A reader that does not understand the profile **MUST** skip it and **MUST NOT** fail. |
+1. **Core schema version (`schema_version`)**:
+   - Bump **major** (`v1` → `v2`) only for breaking core structural or semantic
+     changes. A `v1` reader refuses `v2` before `serde` with a typed
+     `UnsupportedSchemaVersion` refusal.
+   - Bump **minor** (`v1.0` → `v1.1`) only if a new *core* field is ever added.
+     An older reader refuses a higher minor version before `serde` rather than
+     failing with a misleading `unknown field` error.
+   - Prefer Tiers 2–4 below so new capabilities require **no core version bump**.
+2. **Reverse-DNS `extensions` (`InferenceMetadata.extensions` & `WorkflowComponent.extensions`)**:
+   - Keyed by reverse-DNS identifier (`org.onnx.*`, `com.<vendor>.*`, at least
+     two dot-separated lowercase segments).
+   - Every entry explicitly declares `version`, `requirement: required | ignorable`,
+     and an optional `config` map.
+   - `requirement: required` fails closed unless the reader explicitly admits
+     that exact `(id, version)` pair (`validate_metadata_with_extensions`).
+   - `requirement: ignorable` is safely skipped by readers that do not implement
+     it and is excluded from `semantic_identity`.
+3. **Versioned `profiles` (`profiles.<name>`)**:
+   - Each profile carries `kind`, `version`, `requirement: required | ignorable`,
+     and an optional forward-compatible `config` map so future `ignorable`
+     profiles can carry arbitrary domain payloads without failing `serde` on
+     older readers. Built-in profiles at supported versions reject unexpected
+     `config` keys so typos still fail closed.
+4. **Typed extension variants on algorithmic geometry enums**:
+   - `StateGroupProperties::Extension { identity, version, config }` and
+     `SpeculativeProposalExecution::Extension { identity, version, config }`
+     let future state mechanisms or speculative proposal schemes evolve under
+     reverse-DNS identifiers while keeping built-in variants strictly typed and
+     failing closed unless admitted.
 
-This is the only ignorable surface. Unknown *core* fields still fail. A strict
-reader can therefore load a package that carries a newer optional profile
-without either guessing or refusing.
+| `requirement` | Reader behavior when `(id, version)` or profile is unknown | Included in `semantic_identity`? |
+| --- | --- | --- |
+| `required` | Reader **MUST** fail closed before execution. | Yes |
+| `ignorable` | Reader **MUST** skip it safely and **MUST NOT** fail. | No |
+
+Unknown *core* fields always fail via `deny_unknown_fields`. Serialized
+documents emit semantic fields explicitly rather than eliding defaults, so
+every package remains self-contained across future runtime versions.
 
 ### 4.3a Core conformance and extension admission
 

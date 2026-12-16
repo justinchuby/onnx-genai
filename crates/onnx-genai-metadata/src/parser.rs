@@ -195,6 +195,30 @@ fn reject_retired_capability_declarations(
     Ok(())
 }
 
+/// Whether `(parent_path, key)` enters an opaque extension or profile `config`
+/// payload that core pre-serde diagnostics must not inspect.
+fn is_opaque_config_boundary(
+    parent_path: &str,
+    key: &str,
+    parent_mapping: &serde_yaml::Mapping,
+) -> bool {
+    if key != "config" {
+        return false;
+    }
+    if parent_mapping
+        .get(serde_yaml::Value::from("kind"))
+        .and_then(serde_yaml::Value::as_str)
+        == Some("extension")
+    {
+        return true;
+    }
+    // Top-level `extensions.<id>.config`, `profiles.<name>.config`, or
+    // `pipeline.*.components.<c>.extensions.<id>.config`.
+    parent_path.starts_with("extensions.")
+        || parent_path.starts_with("profiles.")
+        || parent_path.contains(".extensions.")
+}
+
 /// `streaming_emit` was a redundant capability spelling: the output family
 /// alone decides whether a publication is an event or a revision. Refuse it
 /// before typed parsing so a producer gets a migration rather than a generic
@@ -205,6 +229,9 @@ fn reject_retired_streaming_emit(document: &serde_yaml::Value) -> Result<(), cra
             serde_yaml::Value::Mapping(mapping) => {
                 for (key, child) in mapping {
                     let key = key.as_str().unwrap_or("?");
+                    if is_opaque_config_boundary(&path, key, mapping) {
+                        continue;
+                    }
                     let child_path = if path.is_empty() {
                         key.to_string()
                     } else {
@@ -286,6 +313,9 @@ fn reject_invalid_tensor_contract_shapes(
 
             for (key, value) in mapping {
                 let segment = key.as_str().unwrap_or("?");
+                if is_opaque_config_boundary(&path, segment, mapping) {
+                    continue;
+                }
                 let child = if path.is_empty() {
                     segment.to_string()
                 } else {

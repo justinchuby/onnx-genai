@@ -353,3 +353,79 @@ let yaml = MetadataBuilder::new()
     .workflow(workflow)
     .to_yaml()?;
 ```
+
+---
+
+## 7. Forward Evolution & Custom Extensions
+
+Core `v1` enforces `deny_unknown_fields` on every core struct so typos fail
+immediately. To introduce new domain features, accelerator hints, or future
+algorithms **without** breaking older readers or bumping a linear core minor
+version, attach reverse-DNS extensions (`org.onnx.*` or `com.<vendor>.*`) with
+explicit `requirement: required | ignorable`:
+
+- **`requirement: ignorable`**: Advisory hints (for example edge NPU/CoreML
+  compilation hints or future optional task profiles). Older readers safely skip
+  them and compute the exact same `semantic_identity`.
+- **`requirement: required`**: Mandatory semantics. Readers that do not
+  explicitly admit the exact `(id, version)` pair fail closed with an actionable
+  diagnostic before allocating sessions or buffers.
+
+```yaml
+schema_version: v1
+extensions:
+  com.example.edge-metadata:
+    version: "1.0"
+    requirement: ignorable
+    config:
+      target_npu: hexagon_v79
+profiles:
+  future_task:
+    kind: spatial_audio
+    version: "1.0"
+    requirement: ignorable
+    config:
+      ambisonic_order: 3
+pipeline:
+  workflow:
+    inputs:
+      input_ids:
+        contract: { dtype: int64, shape: [batch, sequence], batch_layout: { kind: request_aligned, axis: 0 } }
+        role: { kind: runtime, version: "1.0", role: prompt_tokens }
+        source: { kind: request }
+    outputs:
+      embeddings:
+        contract: { dtype: float32, shape: [batch, sequence, 768], batch_layout: { kind: request_aligned, axis: 0 } }
+        role: tensor
+        stage: pre_adapter
+    components:
+      encoder:
+        implementation: { kind: onnx, artifact: encoder.onnx }
+        extensions:
+          com.apple.ane-hint:
+            version: "1"
+            requirement: ignorable
+            config:
+              compute_units: cpu_and_ne
+        ports:
+          inputs:
+            input_ids: { dtype: int64, shape: [batch, sequence], batch_layout: { kind: request_aligned, axis: 0 } }
+          outputs:
+            embeddings: { dtype: float32, shape: [batch, sequence, 768], batch_layout: { kind: request_aligned, axis: 0 } }
+    steps:
+      - kind: invoke
+        component: encoder
+        inputs: { input_ids: input_ids }
+        outputs: { embeddings: out.embeddings }
+      - kind: emit
+        value: out.embeddings
+        output: embeddings
+        mode: replace
+```
+
+For future state-group or speculative algorithms that need custom structured
+parameters under a `required` runtime contract, use
+`StateGroupProperties::Extension` (`kind: extension, identity, version, config`)
+or `SpeculativeProposalExecution::Extension` (`kind: extension, identity,
+version, config`).
+

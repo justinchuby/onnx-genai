@@ -658,6 +658,10 @@ pub(super) fn validate_speculative_rollback(
                     errors,
                 );
             }
+            crate::schema::SpeculativeProposalExecution::Extension { .. } => {
+                // Reverse-DNS identity/version validation and admission are
+                // enforced uniformly by `validate_extensions_and_admission`.
+            }
         }
     }
     if matches!(

@@ -99,6 +99,7 @@ pub(super) fn graph_component(
         row_scope: None,
         cache_affects_state: BTreeSet::new(),
         batch_capacity: None,
+        extensions: Default::default(),
     })
 }
 pub(super) fn invoke(
@@ -380,6 +381,7 @@ pub(super) fn attach(
         row_scope: None,
         cache_affects_state: BTreeSet::new(),
         batch_capacity: None,
+        extensions: Default::default(),
     };
     components.insert("image_preprocess".into(), preprocess);
     let mut vision_component = component(

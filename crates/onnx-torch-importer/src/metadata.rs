@@ -337,6 +337,7 @@ pub(crate) fn synthesize_inference_metadata(
             row_scope: None,
             cache_affects_state: Default::default(),
             batch_capacity: None,
+            extensions: Default::default(),
         },
     );
 

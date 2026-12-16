@@ -2678,6 +2678,21 @@
       ],
       "type": "object"
     },
+    "ExtensionRequirement": {
+      "description": "Whether a reader that does not implement an extension must fail closed or skip it.",
+      "oneOf": [
+        {
+          "const": "required",
+          "description": "A reader that does not implement this exact `(id, version)` pair must refuse the package.",
+          "type": "string"
+        },
+        {
+          "const": "ignorable",
+          "description": "A reader that does not implement this exact `(id, version)` pair must skip it safely.",
+          "type": "string"
+        }
+      ]
+    },
     "GenerationContract": {
       "additionalProperties": false,
       "description": "Authoritative generation defaults and the structural override surface.",
@@ -3363,6 +3378,32 @@
       "required": [
         "container",
         "encoding"
+      ],
+      "type": "object"
+    },
+    "MetadataExtension": {
+      "additionalProperties": false,
+      "description": "One reverse-DNS, versioned, requirement-explicit metadata extension.\n\nExtensions allow domain profiles, experimental techniques, and accelerator\nhints to evolve independently of core `v1` without bumping a linear minor\nversion or relaxing `deny_unknown_fields` on core structs.",
+      "properties": {
+        "config": {
+          "additionalProperties": true,
+          "description": "Extension-owned structured payload validated by the extension's consumer.",
+          "type": "object"
+        },
+        "requirement": {
+          "$ref": "#/$defs/ExtensionRequirement",
+          "description": "Explicit admission rule (`required` or `ignorable`), always serialized\nso every package document remains self-contained."
+        },
+        "version": {
+          "description": "Exact version of this extension's own contract (e.g. `\"1\"`, `\"1.0\"`).",
+          "minLength": 1,
+          "pattern": ".*\\S.*",
+          "type": "string"
+        }
+      },
+      "required": [
+        "version",
+        "requirement"
       ],
       "type": "object"
     },
@@ -5335,6 +5376,39 @@
             "topology"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Forward-compatible reverse-DNS speculative execution contract for future\nproposal schemes without modifying the core `v1` enum. Fails closed\nunless the runtime explicitly admits `(identity, version)`.",
+          "properties": {
+            "config": {
+              "additionalProperties": true,
+              "description": "Extension-owned structured configuration payload.",
+              "type": "object"
+            },
+            "identity": {
+              "description": "Reverse-DNS extension identifier (e.g. `org.onnx.genai.medusa`).",
+              "minLength": 3,
+              "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$",
+              "type": "string"
+            },
+            "kind": {
+              "const": "extension",
+              "type": "string"
+            },
+            "version": {
+              "description": "Exact extension version (e.g. `\"1\"`).",
+              "minLength": 1,
+              "pattern": ".*\\S.*",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "identity",
+            "version"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -5737,6 +5811,39 @@
           "required": [
             "kind",
             "window_size"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Forward-compatible reverse-DNS state-group properties for future\nattention or recurrent state mechanisms without mutating core `v1`.\nFails closed unless the runtime explicitly admits `(identity, version)`.",
+          "properties": {
+            "config": {
+              "additionalProperties": true,
+              "description": "Extension-owned structured configuration payload.",
+              "type": "object"
+            },
+            "identity": {
+              "description": "Reverse-DNS extension identifier (e.g. `org.onnx.genai.ring-kv`).",
+              "minLength": 3,
+              "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$",
+              "type": "string"
+            },
+            "kind": {
+              "const": "extension",
+              "type": "string"
+            },
+            "version": {
+              "description": "Exact extension version (e.g. `\"1\"`).",
+              "minLength": 1,
+              "pattern": ".*\\S.*",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "identity",
+            "version"
           ],
           "type": "object"
         }
@@ -6156,6 +6263,11 @@
       "additionalProperties": false,
       "description": "One executable task profile that shares the package's common facts.\n\nGenerative and non-generative tasks live in one document. Each profile\ncarries its own version and a requirement class so a strict reader can skip\nan optional profile it does not understand while still rejecting unknown\ncore fields.",
       "properties": {
+        "config": {
+          "additionalProperties": true,
+          "description": "Forward-compatible structured configuration payload for custom or future\nprofile kinds/versions. Built-in profiles at supported versions reject\nunexpected keys here so typos still fail closed, while unknown or\nfuture-version `ignorable` profiles can carry arbitrary domain config\nwithout failing deserialization on older readers.",
+          "type": "object"
+        },
         "decision": {
           "anyOf": [
             {
@@ -7265,6 +7377,17 @@
           },
           "type": "array"
         },
+        "extensions": {
+          "additionalProperties": {
+            "$ref": "#/$defs/MetadataExtension"
+          },
+          "description": "Reverse-DNS, versioned per-component extensions (e.g. accelerator hints\nor domain-specific component contracts) with explicit `required` vs.\n`ignorable` admission.",
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$",
+            "type": "string"
+          },
+          "type": "object"
+        },
         "implementation": {
           "$ref": "#/$defs/ComponentImplementation"
         },
@@ -7985,6 +8108,17 @@
         }
       ],
       "description": "Runtime-managed LoRA adapters for bare or composite model packages.\n\nThis is the migrated `InferenceMetadata.adapters` contract from native\nLoRA phases 1 and 2. Composite execution references workflow SSA inputs,\nbut artifact identity, target resolution, and lifecycle remain package\nmetadata rather than workflow control-flow nodes."
+    },
+    "extensions": {
+      "additionalProperties": {
+        "$ref": "#/$defs/MetadataExtension"
+      },
+      "description": "Reverse-DNS, versioned package extensions (`org.onnx.*`, `com.<vendor>.*`).\n\nEach entry explicitly declares `requirement: required | ignorable`.\nUnknown `required` extensions fail closed before execution; unknown\n`ignorable` extensions are safely skipped and excluded from\n`semantic_identity`.",
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$",
+        "type": "string"
+      },
+      "type": "object"
     },
     "generation": {
       "anyOf": [

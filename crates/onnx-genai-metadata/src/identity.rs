@@ -12,11 +12,10 @@
 //! change it.
 //!
 //! The normalization is deliberately *syntactic*: it works on the parsed
-//! document, not on the typed schema, because the schema is intentionally
-//! deserialize-only and has no serializer to round-trip through. One
-//! consequence is worth stating plainly: writing an optional field explicitly
-//! at its schema default is a different encoding than omitting it, and the two
-//! may carry different identities.
+//! document rather than re-deriving runtime defaults. One consequence is worth
+//! stating plainly: writing an optional field explicitly at its schema default
+//! is a different encoding than omitting it, and the two may carry different
+//! identities.
 //!
 //! That asymmetry is safe in the only direction that matters. This identity is
 //! consumed to decide whether a *disposable* artifact — a compiled plan, a
@@ -71,9 +70,96 @@ enum Path<'a> {
 }
 
 impl Path<'_> {
-    /// Whether this path is a member of the top-level `profiles` map.
-    fn is_profile(&self) -> bool {
-        matches!(self, Path::Key(Path::Root, "profiles"))
+    /// Whether this path holds requirement-gated entries (`profiles`, top-level
+    /// `extensions`, or per-component `extensions`) whose `requirement: ignorable`
+    /// members must be dropped from semantic identity so strict older readers
+    /// and newer readers compute the same hash.
+    fn is_ignorable_entry_map(&self) -> bool {
+        match self {
+            Path::Key(Path::Root, "profiles") | Path::Key(Path::Root, "extensions") => true,
+            Path::Key(
+                Path::Key(Path::Key(Path::Key(Path::Root, "pipeline"), "workflow"), "components"),
+                _,
+            ) => false,
+            Path::Key(
+                Path::Key(
+                    Path::Key(
+                        Path::Key(Path::Key(Path::Root, "pipeline"), "workflow"),
+                        "components",
+                    ),
+                    _,
+                ),
+                "extensions",
+            ) => true,
+            Path::Key(
+                Path::Key(
+                    Path::Key(
+                        Path::Key(
+                            Path::Key(Path::Key(Path::Root, "pipeline"), "additional_workflows"),
+                            _,
+                        ),
+                        "components",
+                    ),
+                    _,
+                ),
+                "extensions",
+            ) => true,
+            _ => false,
+        }
+    }
+    /// Whether `(self, key)` enters an opaque extension or profile `config`
+    /// payload whose values (`null`, `[]`, `{}`) must be preserved verbatim
+    /// with sorted object keys instead of dropping empty/null entries.
+    fn is_opaque_config_key(
+        &self,
+        key: &str,
+        parent_map: &serde_json::Map<String, serde_json::Value>,
+    ) -> bool {
+        if key != "config" {
+            return false;
+        }
+        if parent_map.get("kind").and_then(serde_json::Value::as_str) == Some("extension") {
+            return true;
+        }
+        match self {
+            Path::Key(parent, _) => parent.is_ignorable_entry_map(),
+            _ => false,
+        }
+    }
+}
+
+/// Canonicalize an opaque extension/profile `config` value: sort object keys
+/// deterministically while preserving `null`, empty containers, array
+/// positions, and exact JSON scalars so distinct required payloads never hash
+/// identically.
+fn canonicalize_opaque(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Null => "null".to_string(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        serde_json::Value::Number(n) => serde_json::to_string(n).unwrap_or_default(),
+        serde_json::Value::String(s) => serde_json::to_string(s).unwrap_or_default(),
+        serde_json::Value::Array(items) => {
+            let body = items
+                .iter()
+                .map(canonicalize_opaque)
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("[{body}]")
+        }
+        serde_json::Value::Object(map) => {
+            let body = map
+                .iter()
+                .map(|(k, v)| (k.as_str(), canonicalize_opaque(v)))
+                .collect::<BTreeMap<_, _>>()
+                .into_iter()
+                .map(|(k, v)| {
+                    let k = serde_json::to_string(k).unwrap_or_default();
+                    format!("{k}:{v}")
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{{{body}}}")
+        }
     }
 }
 
@@ -82,8 +168,8 @@ impl Path<'_> {
 /// A member carries no meaning when it is null, or when it is a container that
 /// normalizes to empty: every collection in this schema defaults to empty, so an
 /// absent one and an empty one say the same thing. That equivalence is what lets
-/// a reader that skips all of a document's ignorable profiles compute the same
-/// identity as a reader that never saw them.
+/// a reader that skips all of a document's ignorable profiles or extensions
+/// compute the same identity as a reader that never saw them.
 ///
 /// Object keys are sorted here rather than relying on `serde_json::Map`
 /// ordering, which depends on whether the `preserve_order` feature is enabled
@@ -94,9 +180,21 @@ fn canonicalize(value: &serde_json::Value, path: &Path<'_>) -> Option<String> {
         serde_json::Value::Object(map) => {
             let members = map
                 .iter()
-                .filter(|(_, member)| !(path.is_profile() && is_ignorable_profile(member)))
+                .filter(|(_, member)| {
+                    !(path.is_ignorable_entry_map() && is_ignorable_entry(member))
+                })
                 .filter_map(|(key, member)| {
-                    let encoded = canonicalize(member, &Path::Key(path, key))?;
+                    let encoded = if path.is_opaque_config_key(key, map) {
+                        // Treat empty `config: {}` identically to omitted `config`
+                        // on a retained entry, while preserving every key/null/[]
+                        // inside a non-empty opaque config verbatim.
+                        if member.as_object().is_some_and(serde_json::Map::is_empty) {
+                            return None;
+                        }
+                        canonicalize_opaque(member)
+                    } else {
+                        canonicalize(member, &Path::Key(path, key))?
+                    };
                     Some((key.as_str(), encoded))
                 })
                 .collect::<BTreeMap<_, _>>();
@@ -151,11 +249,8 @@ fn encode_number(number: f64) -> String {
     format!("{number}")
 }
 
-fn is_ignorable_profile(profile: &serde_json::Value) -> bool {
-    profile
-        .get("requirement")
-        .and_then(serde_json::Value::as_str)
-        == Some("ignorable")
+fn is_ignorable_entry(entry: &serde_json::Value) -> bool {
+    entry.get("requirement").and_then(serde_json::Value::as_str) == Some("ignorable")
 }
 
 #[cfg(test)]

@@ -352,6 +352,7 @@ fn token_context_invoke_rejects_shape_compatible_transformed_position_id_provena
             row_scope: None,
             cache_affects_state: Default::default(),
             batch_capacity: None,
+            extensions: Default::default(),
         },
     );
     workflow.steps.insert(
@@ -441,6 +442,7 @@ fn token_context_invoke_rejects_ambiguous_branch_provenance() {
                 row_scope: None,
                 cache_affects_state: Default::default(),
                 batch_capacity: None,
+                extensions: Default::default(),
             },
         );
     }
