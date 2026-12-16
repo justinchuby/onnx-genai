@@ -559,6 +559,61 @@ unsafe fn softmax_row_core(
     crate::dispatch_ledger::Isa::Scalar
 }
 
+/// Single row reducer shared by `LogSoftmax` in-place and out-of-place paths:
+/// find the row max, sum `exp(src - max)` in SIMD registers without writing
+/// intermediate exponentials, and store `(src - max) - ln(sum)` into `dst`.
+///
+/// # Safety
+/// `src` must be valid for `d` f32 reads and `dst` for `d` f32 writes. The two
+/// regions must be either identical (`src == dst`) or fully disjoint.
+#[inline]
+pub(super) unsafe fn log_softmax_row_core(src: *const f32, dst: *mut f32, d: usize) {
+    if d == 0 {
+        return;
+    }
+    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), not(miri)))]
+    {
+        if softmax_avx2::available() {
+            // SAFETY: runtime AVX2+FMA check; forwards identical/disjoint row contract.
+            unsafe { softmax_avx2::log_softmax_row(src, dst, d) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if d >= MIN_NEON_SOFTMAX_ROW && std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: runtime NEON check; forwards identical/disjoint row contract.
+        unsafe { softmax_neon::log_softmax_row(src, dst, d) };
+        return;
+    }
+    // SAFETY: forwards identical/disjoint row contract.
+    unsafe { log_softmax_row_scalar(src, dst, d) };
+}
+
+/// Scalar fallback for [`log_softmax_row_core`].
+///
+/// # Safety
+/// Same contract as [`log_softmax_row_core`].
+unsafe fn log_softmax_row_scalar(src: *const f32, dst: *mut f32, d: usize) {
+    let mut max = f32::NEG_INFINITY;
+    for i in 0..d {
+        // SAFETY: `i < d` and `src` is valid for `d` reads.
+        let v = unsafe { *src.add(i) };
+        if v > max {
+            max = v;
+        }
+    }
+    let mut sum = 0.0f32;
+    for i in 0..d {
+        // SAFETY: `i < d` and `src` is valid for `d` reads.
+        sum += (unsafe { *src.add(i) } - max).exp();
+    }
+    let log_sum = sum.ln();
+    for i in 0..d {
+        // SAFETY: `i < d`; `src` is read before `dst` is written so `src == dst` is sound.
+        unsafe { *dst.add(i) = (*src.add(i) - max) - log_sum };
+    }
+}
+
 /// Scalar reference reducer: one libm `exp` per element. This is the fallback
 /// for targets without a supported vector ISA and for short rows. Vector row
 /// kernels use the same libm formula for their incomplete final vector.
@@ -825,6 +880,97 @@ mod softmax_avx2 {
             }
             while i < d {
                 *dst.add(i) *= inv;
+                i += 1;
+            }
+        }
+    }
+
+    /// One `LogSoftmax` row: find max, accumulate `sum(exp(src - max))` in
+    /// registers without intermediate `dst` stores, then write `(src - max) - ln(sum)`.
+    ///
+    /// # Safety
+    /// AVX2+FMA must be available. `src` is valid for `d` f32 reads and `dst`
+    /// for `d` f32 writes; the two regions are identical or disjoint.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn log_softmax_row(src: *const f32, dst: *mut f32, d: usize) {
+        unsafe {
+            let ninf = _mm256_set1_ps(f32::NEG_INFINITY);
+            let mut m0 = ninf;
+            let mut m1 = ninf;
+            let mut m2 = ninf;
+            let mut m3 = ninf;
+            let mut i = 0usize;
+            while i + 32 <= d {
+                m0 = _mm256_max_ps(_mm256_loadu_ps(src.add(i)), m0);
+                m1 = _mm256_max_ps(_mm256_loadu_ps(src.add(i + 8)), m1);
+                m2 = _mm256_max_ps(_mm256_loadu_ps(src.add(i + 16)), m2);
+                m3 = _mm256_max_ps(_mm256_loadu_ps(src.add(i + 24)), m3);
+                i += 32;
+            }
+            let mut vmax = _mm256_max_ps(_mm256_max_ps(m0, m1), _mm256_max_ps(m2, m3));
+            while i + 8 <= d {
+                let v = _mm256_loadu_ps(src.add(i));
+                vmax = _mm256_max_ps(v, vmax);
+                i += 8;
+            }
+            let mut max = hmax(vmax);
+            while i < d {
+                let v = *src.add(i);
+                if v > max {
+                    max = v;
+                }
+                i += 1;
+            }
+
+            let vmaxb = _mm256_set1_ps(max);
+            // Accumulate exponentials in bounded 256-element SIMD blocks and fold
+            // each block into `f64` so wide rows do not accumulate f32 sum drift.
+            const SUM_BLOCK: usize = 256;
+            let mut total_sum = 0.0f64;
+            i = 0;
+            while i + 16 <= d {
+                let block_end = (i + SUM_BLOCK).min(d & !15);
+                let mut vsum0 = _mm256_setzero_ps();
+                let mut vsum1 = _mm256_setzero_ps();
+                while i < block_end {
+                    let e0 = exp8(_mm256_sub_ps(_mm256_loadu_ps(src.add(i)), vmaxb));
+                    let e1 = exp8(_mm256_sub_ps(_mm256_loadu_ps(src.add(i + 8)), vmaxb));
+                    vsum0 = _mm256_add_ps(vsum0, e0);
+                    vsum1 = _mm256_add_ps(vsum1, e1);
+                    i += 16;
+                }
+                total_sum += f64::from(hsum(_mm256_add_ps(vsum0, vsum1)));
+            }
+            if i + 8 <= d {
+                let e = exp8(_mm256_sub_ps(_mm256_loadu_ps(src.add(i)), vmaxb));
+                total_sum += f64::from(hsum(e));
+                i += 8;
+            }
+            while i < d {
+                total_sum += f64::from((*src.add(i) - max).exp());
+                i += 1;
+            }
+
+            let log_sum = total_sum.ln() as f32;
+            let vlog_sum = _mm256_set1_ps(log_sum);
+            i = 0;
+            while i + 16 <= d {
+                let y0 = _mm256_sub_ps(_mm256_sub_ps(_mm256_loadu_ps(src.add(i)), vmaxb), vlog_sum);
+                let y1 = _mm256_sub_ps(
+                    _mm256_sub_ps(_mm256_loadu_ps(src.add(i + 8)), vmaxb),
+                    vlog_sum,
+                );
+                _mm256_storeu_ps(dst.add(i), y0);
+                _mm256_storeu_ps(dst.add(i + 8), y1);
+                i += 16;
+            }
+            while i + 8 <= d {
+                let y = _mm256_sub_ps(_mm256_sub_ps(_mm256_loadu_ps(src.add(i)), vmaxb), vlog_sum);
+                _mm256_storeu_ps(dst.add(i), y);
+                i += 8;
+            }
+            while i < d {
+                *dst.add(i) = (*src.add(i) - max) - log_sum;
                 i += 1;
             }
         }

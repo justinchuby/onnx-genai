@@ -171,6 +171,106 @@ pub(super) unsafe fn softmax_row(src: *const f32, dst: *mut f32, d: usize) {
     unsafe { softmax_row_impl::<true, true>(src, dst, d) };
 }
 
+/// Four-lane native `LogSoftmax` row: find max, sum `exp(src - max)` directly
+/// in NEON registers (no intermediate `dst` write), then write `(src - max) - ln(sum)`.
+///
+/// # Safety
+/// NEON must be available; `src`/`dst` cover `d` `f32` elements and are
+/// identical or disjoint. Each vector load precedes its destination store.
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn log_softmax_row(src: *const f32, dst: *mut f32, d: usize) {
+    // SAFETY: all complete-vector and scalar accesses are bounded by `d`.
+    unsafe {
+        let mut maximum = vdupq_n_f32(f32::NEG_INFINITY);
+        let mut i = 0;
+        if d >= 16 {
+            let mut maximum1 = maximum;
+            let mut maximum2 = maximum;
+            let mut maximum3 = maximum;
+            while i + 16 <= d {
+                let x0 = vld1q_f32(src.add(i));
+                let x1 = vld1q_f32(src.add(i + 4));
+                let x2 = vld1q_f32(src.add(i + 8));
+                let x3 = vld1q_f32(src.add(i + 12));
+                maximum = vbslq_f32(vcgtq_f32(x0, maximum), x0, maximum);
+                maximum1 = vbslq_f32(vcgtq_f32(x1, maximum1), x1, maximum1);
+                maximum2 = vbslq_f32(vcgtq_f32(x2, maximum2), x2, maximum2);
+                maximum3 = vbslq_f32(vcgtq_f32(x3, maximum3), x3, maximum3);
+                i += 16;
+            }
+            // All four maxima ignored NaNs through ordered comparisons.
+            maximum = vmaxq_f32(vmaxq_f32(maximum, maximum1), vmaxq_f32(maximum2, maximum3));
+        }
+        while i + 4 <= d {
+            let value = vld1q_f32(src.add(i));
+            maximum = vbslq_f32(vcgtq_f32(value, maximum), value, maximum);
+            i += 4;
+        }
+        let mut max = vmaxvq_f32(maximum);
+        while i < d {
+            let value = *src.add(i);
+            if value > max {
+                max = value;
+            }
+            i += 1;
+        }
+
+        let vmax = vdupq_n_f32(max);
+        // Accumulate exponentials in bounded 256-element SIMD blocks and fold
+        // each block into `f64` so wide vocabulary rows (e.g. 128K-500K) do
+        // not accumulate f32 rounding drift.
+        const SUM_BLOCK: usize = 256;
+        let mut total_sum = 0.0f64;
+        i = 0;
+        while i + 8 <= d {
+            let block_end = (i + SUM_BLOCK).min(d & !7);
+            let mut sums0 = vdupq_n_f32(0.0);
+            let mut sums1 = vdupq_n_f32(0.0);
+            while i < block_end {
+                let e0 = exp4::<true>(vsubq_f32(vld1q_f32(src.add(i)), vmax));
+                let e1 = exp4::<true>(vsubq_f32(vld1q_f32(src.add(i + 4)), vmax));
+                sums0 = vaddq_f32(sums0, e0);
+                sums1 = vaddq_f32(sums1, e1);
+                i += 8;
+            }
+            total_sum += f64::from(vaddvq_f32(vaddq_f32(sums0, sums1)));
+        }
+        if i + 4 <= d {
+            let e = exp4::<true>(vsubq_f32(vld1q_f32(src.add(i)), vmax));
+            total_sum += f64::from(vaddvq_f32(e));
+            i += 4;
+        }
+        while i < d {
+            total_sum += f64::from((*src.add(i) - max).exp());
+            i += 1;
+        }
+
+        let log_sum = total_sum.ln() as f32;
+        let vlog_sum = vdupq_n_f32(log_sum);
+        i = 0;
+        while i + 16 <= d {
+            let y0 = vsubq_f32(vsubq_f32(vld1q_f32(src.add(i)), vmax), vlog_sum);
+            let y1 = vsubq_f32(vsubq_f32(vld1q_f32(src.add(i + 4)), vmax), vlog_sum);
+            let y2 = vsubq_f32(vsubq_f32(vld1q_f32(src.add(i + 8)), vmax), vlog_sum);
+            let y3 = vsubq_f32(vsubq_f32(vld1q_f32(src.add(i + 12)), vmax), vlog_sum);
+            vst1q_f32(dst.add(i), y0);
+            vst1q_f32(dst.add(i + 4), y1);
+            vst1q_f32(dst.add(i + 8), y2);
+            vst1q_f32(dst.add(i + 12), y3);
+            i += 16;
+        }
+        while i + 4 <= d {
+            let y = vsubq_f32(vsubq_f32(vld1q_f32(src.add(i)), vmax), vlog_sum);
+            vst1q_f32(dst.add(i), y);
+            i += 4;
+        }
+        while i < d {
+            *dst.add(i) = (*src.add(i) - max) - log_sum;
+            i += 1;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
