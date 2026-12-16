@@ -171,6 +171,45 @@ pub(super) unsafe fn softmax_row(src: *const f32, dst: *mut f32, d: usize) {
     unsafe { softmax_row_impl::<true, true>(src, dst, d) };
 }
 
+/// Sum `exp(src[i] - max)` in bounded 256-element NEON blocks folded into `f64`.
+///
+/// # Safety
+/// NEON must be available and `src` must be valid for `d` `f32` reads.
+#[inline]
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn sum_exp_shifted(src: *const f32, d: usize, max: f32) -> f64 {
+    const SUM_BLOCK: usize = 256;
+    let vmax = vdupq_n_f32(max);
+    let mut total_sum = 0.0f64;
+    let mut i = 0;
+    // SAFETY: all vector and scalar loads stay within `0..d`.
+    unsafe {
+        while i + 8 <= d {
+            let block_end = (i + SUM_BLOCK).min(d & !7);
+            let mut sums0 = vdupq_n_f32(0.0);
+            let mut sums1 = vdupq_n_f32(0.0);
+            while i < block_end {
+                let e0 = exp4::<true>(vsubq_f32(vld1q_f32(src.add(i)), vmax));
+                let e1 = exp4::<true>(vsubq_f32(vld1q_f32(src.add(i + 4)), vmax));
+                sums0 = vaddq_f32(sums0, e0);
+                sums1 = vaddq_f32(sums1, e1);
+                i += 8;
+            }
+            total_sum += f64::from(vaddvq_f32(vaddq_f32(sums0, sums1)));
+        }
+        if i + 4 <= d {
+            let e = exp4::<true>(vsubq_f32(vld1q_f32(src.add(i)), vmax));
+            total_sum += f64::from(vaddvq_f32(e));
+            i += 4;
+        }
+        while i < d {
+            total_sum += f64::from((*src.add(i) - max).exp());
+            i += 1;
+        }
+    }
+    total_sum
+}
+
 /// Four-lane native `LogSoftmax` row: find max, sum `exp(src - max)` directly
 /// in NEON registers (no intermediate `dst` write), then write `(src - max) - ln(sum)`.
 ///
@@ -216,34 +255,7 @@ pub(super) unsafe fn log_softmax_row(src: *const f32, dst: *mut f32, d: usize) {
         }
 
         let vmax = vdupq_n_f32(max);
-        // Accumulate exponentials in bounded 256-element SIMD blocks and fold
-        // each block into `f64` so wide vocabulary rows (e.g. 128K-500K) do
-        // not accumulate f32 rounding drift.
-        const SUM_BLOCK: usize = 256;
-        let mut total_sum = 0.0f64;
-        i = 0;
-        while i + 8 <= d {
-            let block_end = (i + SUM_BLOCK).min(d & !7);
-            let mut sums0 = vdupq_n_f32(0.0);
-            let mut sums1 = vdupq_n_f32(0.0);
-            while i < block_end {
-                let e0 = exp4::<true>(vsubq_f32(vld1q_f32(src.add(i)), vmax));
-                let e1 = exp4::<true>(vsubq_f32(vld1q_f32(src.add(i + 4)), vmax));
-                sums0 = vaddq_f32(sums0, e0);
-                sums1 = vaddq_f32(sums1, e1);
-                i += 8;
-            }
-            total_sum += f64::from(vaddvq_f32(vaddq_f32(sums0, sums1)));
-        }
-        if i + 4 <= d {
-            let e = exp4::<true>(vsubq_f32(vld1q_f32(src.add(i)), vmax));
-            total_sum += f64::from(vaddvq_f32(e));
-            i += 4;
-        }
-        while i < d {
-            total_sum += f64::from((*src.add(i) - max).exp());
-            i += 1;
-        }
+        let total_sum = sum_exp_shifted(src, d, max);
 
         let log_sum = total_sum.ln() as f32;
         let vlog_sum = vdupq_n_f32(log_sum);

@@ -589,6 +589,26 @@ pub(super) unsafe fn log_softmax_row_core(src: *const f32, dst: *mut f32, d: usi
     unsafe { log_softmax_row_scalar(src, dst, d) };
 }
 
+/// Sum `exp(v - max)` over `src` in `f64` using AVX2+FMA / NEON `exp` blocks
+/// (falling back to scalar for short slices or non-SIMD targets).
+#[inline]
+pub(super) fn sum_exp_shifted(src: &[f32], max: f32) -> f64 {
+    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), not(miri)))]
+    {
+        if src.len() >= 16 && softmax_avx2::available() {
+            // SAFETY: runtime AVX2+FMA check; `src` is valid for `src.len()` reads.
+            return unsafe { softmax_avx2::sum_exp_shifted(src.as_ptr(), src.len(), max) };
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if src.len() >= MIN_NEON_SOFTMAX_ROW && std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: runtime NEON check; `src` is valid for `src.len()` reads.
+        return unsafe { softmax_neon::sum_exp_shifted(src.as_ptr(), src.len(), max) };
+    }
+    src.iter()
+        .fold(0.0f64, |acc, &v| acc + f64::from((v - max).exp()))
+}
+
 /// Scalar fallback for [`log_softmax_row_core`].
 ///
 /// # Safety
@@ -885,6 +905,45 @@ mod softmax_avx2 {
         }
     }
 
+    /// Sum `exp(src[i] - max)` in bounded 256-element AVX2 blocks folded into `f64`.
+    ///
+    /// # Safety
+    /// AVX2+FMA must be available and `src` must be valid for `d` `f32` reads.
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn sum_exp_shifted(src: *const f32, d: usize, max: f32) -> f64 {
+        const SUM_BLOCK: usize = 256;
+        let vmaxb = _mm256_set1_ps(max);
+        let mut total_sum = 0.0f64;
+        let mut i = 0usize;
+        // SAFETY: all vector and scalar loads stay within `0..d`.
+        unsafe {
+            while i + 16 <= d {
+                let block_end = (i + SUM_BLOCK).min(d & !15);
+                let mut vsum0 = _mm256_setzero_ps();
+                let mut vsum1 = _mm256_setzero_ps();
+                while i < block_end {
+                    let e0 = exp8(_mm256_sub_ps(_mm256_loadu_ps(src.add(i)), vmaxb));
+                    let e1 = exp8(_mm256_sub_ps(_mm256_loadu_ps(src.add(i + 8)), vmaxb));
+                    vsum0 = _mm256_add_ps(vsum0, e0);
+                    vsum1 = _mm256_add_ps(vsum1, e1);
+                    i += 16;
+                }
+                total_sum += f64::from(hsum(_mm256_add_ps(vsum0, vsum1)));
+            }
+            if i + 8 <= d {
+                let e = exp8(_mm256_sub_ps(_mm256_loadu_ps(src.add(i)), vmaxb));
+                total_sum += f64::from(hsum(e));
+                i += 8;
+            }
+            while i < d {
+                total_sum += f64::from((*src.add(i) - max).exp());
+                i += 1;
+            }
+        }
+        total_sum
+    }
+
     /// One `LogSoftmax` row: find max, accumulate `sum(exp(src - max))` in
     /// registers without intermediate `dst` stores, then write `(src - max) - ln(sum)`.
     ///
@@ -923,33 +982,7 @@ mod softmax_avx2 {
             }
 
             let vmaxb = _mm256_set1_ps(max);
-            // Accumulate exponentials in bounded 256-element SIMD blocks and fold
-            // each block into `f64` so wide rows do not accumulate f32 sum drift.
-            const SUM_BLOCK: usize = 256;
-            let mut total_sum = 0.0f64;
-            i = 0;
-            while i + 16 <= d {
-                let block_end = (i + SUM_BLOCK).min(d & !15);
-                let mut vsum0 = _mm256_setzero_ps();
-                let mut vsum1 = _mm256_setzero_ps();
-                while i < block_end {
-                    let e0 = exp8(_mm256_sub_ps(_mm256_loadu_ps(src.add(i)), vmaxb));
-                    let e1 = exp8(_mm256_sub_ps(_mm256_loadu_ps(src.add(i + 8)), vmaxb));
-                    vsum0 = _mm256_add_ps(vsum0, e0);
-                    vsum1 = _mm256_add_ps(vsum1, e1);
-                    i += 16;
-                }
-                total_sum += f64::from(hsum(_mm256_add_ps(vsum0, vsum1)));
-            }
-            if i + 8 <= d {
-                let e = exp8(_mm256_sub_ps(_mm256_loadu_ps(src.add(i)), vmaxb));
-                total_sum += f64::from(hsum(e));
-                i += 8;
-            }
-            while i < d {
-                total_sum += f64::from((*src.add(i) - max).exp());
-                i += 1;
-            }
+            let total_sum = sum_exp_shifted(src, d, max);
 
             let log_sum = total_sum.ln() as f32;
             let vlog_sum = _mm256_set1_ps(log_sum);

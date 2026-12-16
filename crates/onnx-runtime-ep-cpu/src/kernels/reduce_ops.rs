@@ -16,12 +16,1169 @@
 //! dense buffer matches it element-for-element because reduced axes contribute
 //! either a retained size-1 dim (keepdims) or nothing (squeezed).
 
-use crate::dtype::{to_dense, to_dense_f32_widen, write_dense, write_dense_f32_narrow};
+use crate::dtype::{
+    output_direct_write_eligible, slice_byte_range, to_dense, to_dense_f32_widen,
+    validate_f32_widen_input, validate_host_output, write_dense, write_dense_f32_narrow,
+};
 use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node, compute_contiguous_strides};
+use std::mem::MaybeUninit;
 
 use super::{check_arity, to_dense_bytes, to_dense_i64, write_dense_bytes};
-use crate::strided::{next_index, numel};
+use crate::strided::next_index;
+
+/// Element threshold above which multi-slab contiguous reductions fan out
+/// across `task_runtime`, matching `Softmax` and `LogSoftmax`.
+#[cfg(not(miri))]
+const MIN_PARALLEL_REDUCE_ELEMENTS: usize = 16 * 1024;
+
+/// Target input tile size in bytes per parallel reduction task.
+#[cfg(not(miri))]
+const REDUCE_TILE_BYTES: usize = 32 * 1024;
+
+/// Minimum reduction length before entering SIMD lane loops on `inner == 1`.
+/// Keeps short rows bit-identical to serial order with zero prologue overhead.
+const MIN_SIMD_REDUCE_LEN: usize = 16;
+
+/// Unified operation tag shared by [`ReduceKernel`] and [`super::reduce::ReduceMeanKernel`]
+/// for contiguous `[outer, red, inner]` Float32 reductions.
+#[derive(Clone, Copy)]
+pub(super) enum ContiguousReduceOp {
+    Sum,
+    Mean,
+    Max,
+    Min,
+    Prod,
+    SumSquare,
+    L1,
+    L2,
+    LogSum,
+    LogSumExp,
+}
+
+/// Checks whether the non-trivial (`dim > 1`) reduced axes of `shape` form a
+/// single contiguous block, folding `shape` into `(outer, red, inner)` where
+/// `outer * red * inner == in_len` and `outer * inner == kept_count`.
+///
+/// Covers single-axis reductions, multi-axis spatial reductions (e.g. `[H, W]`),
+/// reduce-all, and singleton-axis combinations without per-element multi-index
+/// stepping. Caller must ensure `in_len > 0` and `shape.len() == reduce.len()`.
+pub(super) fn contiguous_reduce_geometry(
+    shape: &[usize],
+    reduce: &[bool],
+    in_len: usize,
+) -> Option<(usize, usize, usize)> {
+    debug_assert_eq!(shape.len(), reduce.len());
+    debug_assert!(in_len > 0);
+    let mut first = None;
+    let mut last = 0usize;
+    for (d, (&dim, &is_red)) in shape.iter().zip(reduce).enumerate() {
+        if is_red && dim > 1 {
+            if first.is_none() {
+                first = Some(d);
+            }
+            last = d;
+        }
+    }
+    let Some(first) = first else {
+        // No non-trivial axis is reduced: every input element maps 1:1 to an
+        // output slot (`red == 1`), still applying any per-element pre/post map.
+        return Some((in_len, 1, 1));
+    };
+    if (first..=last).any(|d| !reduce[d] && shape[d] > 1) {
+        return None;
+    }
+    let outer: usize = shape[..first].iter().product();
+    let red: usize = shape[first..=last].iter().product();
+    let inner: usize = shape[last + 1..].iter().product();
+    Some((outer, red, inner))
+}
+
+#[inline]
+fn max_f32_nan_prop(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() {
+        f32::NAN
+    } else if a == 0.0 && b == 0.0 {
+        // IEEE-754-2019 `maximum`: `+0.0 > -0.0` regardless of operand order.
+        f32::from_bits(a.to_bits() & b.to_bits())
+    } else if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+#[inline]
+fn min_f32_nan_prop(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() {
+        f32::NAN
+    } else if a == 0.0 && b == 0.0 {
+        // IEEE-754-2019 `minimum`: `-0.0 < +0.0` regardless of operand order.
+        f32::from_bits(a.to_bits() | b.to_bits())
+    } else if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+mod simd_reduce_neon {
+    use std::arch::aarch64::*;
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn l1_slice(src: &[f32]) -> f32 {
+        let ptr = src.as_ptr();
+        let n = src.len();
+        let mut acc0 = vdupq_n_f32(0.0);
+        let mut acc1 = vdupq_n_f32(0.0);
+        let mut i = 0usize;
+        // SAFETY: all loads stay within `0..n`.
+        unsafe {
+            while i + 8 <= n {
+                acc0 = vaddq_f32(acc0, vabsq_f32(vld1q_f32(ptr.add(i))));
+                acc1 = vaddq_f32(acc1, vabsq_f32(vld1q_f32(ptr.add(i + 4))));
+                i += 8;
+            }
+            let mut acc = vaddq_f32(acc0, acc1);
+            while i + 4 <= n {
+                acc = vaddq_f32(acc, vabsq_f32(vld1q_f32(ptr.add(i))));
+                i += 4;
+            }
+            let mut total = vaddvq_f32(acc);
+            while i < n {
+                total += (*ptr.add(i)).abs();
+                i += 1;
+            }
+            total
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn max_slice(src: &[f32]) -> f32 {
+        let ptr = src.as_ptr();
+        let n = src.len();
+        // IEEE FMAX / FMAXV propagate NaNs.
+        let mut acc0 = vdupq_n_f32(f32::NEG_INFINITY);
+        let mut acc1 = vdupq_n_f32(f32::NEG_INFINITY);
+        let mut i = 0usize;
+        // SAFETY: all loads stay within `0..n`.
+        unsafe {
+            while i + 8 <= n {
+                acc0 = vmaxq_f32(acc0, vld1q_f32(ptr.add(i)));
+                acc1 = vmaxq_f32(acc1, vld1q_f32(ptr.add(i + 4)));
+                i += 8;
+            }
+            let mut acc = vmaxq_f32(acc0, acc1);
+            while i + 4 <= n {
+                acc = vmaxq_f32(acc, vld1q_f32(ptr.add(i)));
+                i += 4;
+            }
+            let mut out = vmaxvq_f32(acc);
+            while i < n {
+                out = super::max_f32_nan_prop(out, *ptr.add(i));
+                i += 1;
+            }
+            out
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn min_slice(src: &[f32]) -> f32 {
+        let ptr = src.as_ptr();
+        let n = src.len();
+        // IEEE FMIN / FMINV propagate NaNs.
+        let mut acc0 = vdupq_n_f32(f32::INFINITY);
+        let mut acc1 = vdupq_n_f32(f32::INFINITY);
+        let mut i = 0usize;
+        // SAFETY: all loads stay within `0..n`.
+        unsafe {
+            while i + 8 <= n {
+                acc0 = vminq_f32(acc0, vld1q_f32(ptr.add(i)));
+                acc1 = vminq_f32(acc1, vld1q_f32(ptr.add(i + 4)));
+                i += 8;
+            }
+            let mut acc = vminq_f32(acc0, acc1);
+            while i + 4 <= n {
+                acc = vminq_f32(acc, vld1q_f32(ptr.add(i)));
+                i += 4;
+            }
+            let mut out = vminvq_f32(acc);
+            while i < n {
+                out = super::min_f32_nan_prop(out, *ptr.add(i));
+                i += 1;
+            }
+            out
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn prod_slice(src: &[f32]) -> f32 {
+        // Accumulate in f64x2 so parallel lanes never suffer intermediate f32
+        // underflow/overflow on representable products (e.g. 1e-24 * 1e-24 * 1e30).
+        let ptr = src.as_ptr();
+        let n = src.len();
+        let mut acc0 = vdupq_n_f64(1.0);
+        let mut acc1 = vdupq_n_f64(1.0);
+        let mut i = 0usize;
+        // SAFETY: all loads stay within `0..n`.
+        unsafe {
+            while i + 4 <= n {
+                let v = vld1q_f32(ptr.add(i));
+                acc0 = vmulq_f64(acc0, vcvt_f64_f32(vget_low_f32(v)));
+                acc1 = vmulq_f64(acc1, vcvt_high_f64_f32(v));
+                i += 4;
+            }
+            let acc = vmulq_f64(acc0, acc1);
+            let mut lanes = [0.0f64; 2];
+            vst1q_f64(lanes.as_mut_ptr(), acc);
+            let mut out = lanes[0] * lanes[1];
+            while i < n {
+                out *= f64::from(*ptr.add(i));
+                i += 1;
+            }
+            out as f32
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn add_assign(acc: &mut [f32], src: &[f32]) {
+        let n = acc.len();
+        let dst = acc.as_mut_ptr();
+        let s = src.as_ptr();
+        let mut i = 0usize;
+        // SAFETY: equal slice lengths bounded by `n`.
+        unsafe {
+            while i + 4 <= n {
+                vst1q_f32(
+                    dst.add(i),
+                    vaddq_f32(vld1q_f32(dst.add(i)), vld1q_f32(s.add(i))),
+                );
+                i += 4;
+            }
+            while i < n {
+                *dst.add(i) += *s.add(i);
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn max_assign(acc: &mut [f32], src: &[f32]) {
+        let n = acc.len();
+        let dst = acc.as_mut_ptr();
+        let s = src.as_ptr();
+        let mut i = 0usize;
+        // SAFETY: equal slice lengths bounded by `n`; FMAX propagates NaNs.
+        unsafe {
+            while i + 4 <= n {
+                vst1q_f32(
+                    dst.add(i),
+                    vmaxq_f32(vld1q_f32(dst.add(i)), vld1q_f32(s.add(i))),
+                );
+                i += 4;
+            }
+            while i < n {
+                *dst.add(i) = super::max_f32_nan_prop(*dst.add(i), *s.add(i));
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn min_assign(acc: &mut [f32], src: &[f32]) {
+        let n = acc.len();
+        let dst = acc.as_mut_ptr();
+        let s = src.as_ptr();
+        let mut i = 0usize;
+        // SAFETY: equal slice lengths bounded by `n`; FMIN propagates NaNs.
+        unsafe {
+            while i + 4 <= n {
+                vst1q_f32(
+                    dst.add(i),
+                    vminq_f32(vld1q_f32(dst.add(i)), vld1q_f32(s.add(i))),
+                );
+                i += 4;
+            }
+            while i < n {
+                *dst.add(i) = super::min_f32_nan_prop(*dst.add(i), *s.add(i));
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn mul_assign(acc: &mut [f32], src: &[f32]) {
+        let n = acc.len();
+        let dst = acc.as_mut_ptr();
+        let s = src.as_ptr();
+        let mut i = 0usize;
+        // SAFETY: equal slice lengths bounded by `n`.
+        unsafe {
+            while i + 4 <= n {
+                vst1q_f32(
+                    dst.add(i),
+                    vmulq_f32(vld1q_f32(dst.add(i)), vld1q_f32(s.add(i))),
+                );
+                i += 4;
+            }
+            while i < n {
+                *dst.add(i) *= *s.add(i);
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn add_sq_assign(acc: &mut [f32], src: &[f32]) {
+        let n = acc.len();
+        let dst = acc.as_mut_ptr();
+        let s = src.as_ptr();
+        let mut i = 0usize;
+        // SAFETY: equal slice lengths bounded by `n`.
+        unsafe {
+            while i + 4 <= n {
+                let v = vld1q_f32(s.add(i));
+                vst1q_f32(
+                    dst.add(i),
+                    vaddq_f32(vld1q_f32(dst.add(i)), vmulq_f32(v, v)),
+                );
+                i += 4;
+            }
+            while i < n {
+                let v = *s.add(i);
+                *dst.add(i) += v * v;
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn add_abs_assign(acc: &mut [f32], src: &[f32]) {
+        let n = acc.len();
+        let dst = acc.as_mut_ptr();
+        let s = src.as_ptr();
+        let mut i = 0usize;
+        // SAFETY: equal slice lengths bounded by `n`.
+        unsafe {
+            while i + 4 <= n {
+                vst1q_f32(
+                    dst.add(i),
+                    vaddq_f32(vld1q_f32(dst.add(i)), vabsq_f32(vld1q_f32(s.add(i)))),
+                );
+                i += 4;
+            }
+            while i < n {
+                *dst.add(i) += (*s.add(i)).abs();
+                i += 1;
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+mod simd_reduce_avx2 {
+    use std::arch::x86_64::*;
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn hsum(v: __m256) -> f32 {
+        let hi = _mm256_extractf128_ps::<1>(v);
+        let lo = _mm256_castps256_ps128(v);
+        let s = _mm_add_ps(lo, hi);
+        let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+        let s = _mm_add_ss(s, _mm_shuffle_ps::<0x55>(s, s));
+        _mm_cvtss_f32(s)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn l1_slice(src: &[f32]) -> f32 {
+        let ptr = src.as_ptr();
+        let n = src.len();
+        let sign = _mm256_set1_ps(-0.0);
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut i = 0usize;
+        // SAFETY: all loads stay within `0..n`.
+        unsafe {
+            while i + 16 <= n {
+                acc0 = _mm256_add_ps(acc0, _mm256_andnot_ps(sign, _mm256_loadu_ps(ptr.add(i))));
+                acc1 = _mm256_add_ps(
+                    acc1,
+                    _mm256_andnot_ps(sign, _mm256_loadu_ps(ptr.add(i + 8))),
+                );
+                i += 16;
+            }
+            let mut acc = _mm256_add_ps(acc0, acc1);
+            while i + 8 <= n {
+                acc = _mm256_add_ps(acc, _mm256_andnot_ps(sign, _mm256_loadu_ps(ptr.add(i))));
+                i += 8;
+            }
+            let mut total = hsum(acc);
+            while i < n {
+                total += (*ptr.add(i)).abs();
+                i += 1;
+            }
+            total
+        }
+    }
+
+    /// IEEE-754 signed-zero-consistent max on non-NaN lanes: `max(+0.0, -0.0) = +0.0`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn max_ps_zero_consistent(a: __m256, b: __m256) -> __m256 {
+        _mm256_and_ps(_mm256_max_ps(a, b), _mm256_max_ps(b, a))
+    }
+
+    /// IEEE-754 signed-zero-consistent min on non-NaN lanes: `min(+0.0, -0.0) = -0.0`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn min_ps_zero_consistent(a: __m256, b: __m256) -> __m256 {
+        _mm256_or_ps(_mm256_min_ps(a, b), _mm256_min_ps(b, a))
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn max_slice(src: &[f32]) -> f32 {
+        let ptr = src.as_ptr();
+        let n = src.len();
+        let mut acc0 = _mm256_set1_ps(f32::NEG_INFINITY);
+        let mut acc1 = _mm256_set1_ps(f32::NEG_INFINITY);
+        let mut nan_mask = _mm256_setzero_ps();
+        let mut i = 0usize;
+        // SAFETY: all loads stay within `0..n`. Track NaNs explicitly and enforce
+        // `max(+0.0, -0.0) = +0.0` to match NEON FMAX and Rust `f32::max`.
+        unsafe {
+            while i + 16 <= n {
+                let v0 = _mm256_loadu_ps(ptr.add(i));
+                let v1 = _mm256_loadu_ps(ptr.add(i + 8));
+                nan_mask = _mm256_or_ps(
+                    nan_mask,
+                    _mm256_or_ps(
+                        _mm256_cmp_ps::<_CMP_UNORD_Q>(v0, v0),
+                        _mm256_cmp_ps::<_CMP_UNORD_Q>(v1, v1),
+                    ),
+                );
+                acc0 = max_ps_zero_consistent(v0, acc0);
+                acc1 = max_ps_zero_consistent(v1, acc1);
+                i += 16;
+            }
+            let mut acc = max_ps_zero_consistent(acc0, acc1);
+            while i + 8 <= n {
+                let v = _mm256_loadu_ps(ptr.add(i));
+                nan_mask = _mm256_or_ps(nan_mask, _mm256_cmp_ps::<_CMP_UNORD_Q>(v, v));
+                acc = max_ps_zero_consistent(v, acc);
+                i += 8;
+            }
+            if _mm256_movemask_ps(nan_mask) != 0 {
+                return f32::NAN;
+            }
+            let mut lanes = [0.0f32; 8];
+            _mm256_storeu_ps(lanes.as_mut_ptr(), acc);
+            let mut out = lanes
+                .into_iter()
+                .fold(f32::NEG_INFINITY, super::max_f32_nan_prop);
+            while i < n {
+                out = super::max_f32_nan_prop(out, *ptr.add(i));
+                i += 1;
+            }
+            out
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn min_slice(src: &[f32]) -> f32 {
+        let ptr = src.as_ptr();
+        let n = src.len();
+        let mut acc0 = _mm256_set1_ps(f32::INFINITY);
+        let mut acc1 = _mm256_set1_ps(f32::INFINITY);
+        let mut nan_mask = _mm256_setzero_ps();
+        let mut i = 0usize;
+        // SAFETY: all loads stay within `0..n`. Track NaNs explicitly and enforce
+        // `min(+0.0, -0.0) = -0.0` to match NEON FMIN and Rust `f32::min`.
+        unsafe {
+            while i + 16 <= n {
+                let v0 = _mm256_loadu_ps(ptr.add(i));
+                let v1 = _mm256_loadu_ps(ptr.add(i + 8));
+                nan_mask = _mm256_or_ps(
+                    nan_mask,
+                    _mm256_or_ps(
+                        _mm256_cmp_ps::<_CMP_UNORD_Q>(v0, v0),
+                        _mm256_cmp_ps::<_CMP_UNORD_Q>(v1, v1),
+                    ),
+                );
+                acc0 = min_ps_zero_consistent(v0, acc0);
+                acc1 = min_ps_zero_consistent(v1, acc1);
+                i += 16;
+            }
+            let mut acc = min_ps_zero_consistent(acc0, acc1);
+            while i + 8 <= n {
+                let v = _mm256_loadu_ps(ptr.add(i));
+                nan_mask = _mm256_or_ps(nan_mask, _mm256_cmp_ps::<_CMP_UNORD_Q>(v, v));
+                acc = min_ps_zero_consistent(v, acc);
+                i += 8;
+            }
+            if _mm256_movemask_ps(nan_mask) != 0 {
+                return f32::NAN;
+            }
+            let mut lanes = [0.0f32; 8];
+            _mm256_storeu_ps(lanes.as_mut_ptr(), acc);
+            let mut out = lanes
+                .into_iter()
+                .fold(f32::INFINITY, super::min_f32_nan_prop);
+            while i < n {
+                out = super::min_f32_nan_prop(out, *ptr.add(i));
+                i += 1;
+            }
+            out
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn prod_slice(src: &[f32]) -> f32 {
+        // Accumulate in f64x4 so parallel lanes never suffer intermediate f32
+        // underflow/overflow on representable products.
+        let ptr = src.as_ptr();
+        let n = src.len();
+        let mut acc0 = _mm256_set1_pd(1.0);
+        let mut acc1 = _mm256_set1_pd(1.0);
+        let mut i = 0usize;
+        // SAFETY: all loads stay within `0..n`.
+        unsafe {
+            while i + 8 <= n {
+                acc0 = _mm256_mul_pd(acc0, _mm256_cvtps_pd(_mm_loadu_ps(ptr.add(i))));
+                acc1 = _mm256_mul_pd(acc1, _mm256_cvtps_pd(_mm_loadu_ps(ptr.add(i + 4))));
+                i += 8;
+            }
+            let mut acc = _mm256_mul_pd(acc0, acc1);
+            while i + 4 <= n {
+                acc = _mm256_mul_pd(acc, _mm256_cvtps_pd(_mm_loadu_ps(ptr.add(i))));
+                i += 4;
+            }
+            let mut lanes = [0.0f64; 4];
+            _mm256_storeu_pd(lanes.as_mut_ptr(), acc);
+            let mut out = (lanes[0] * lanes[1]) * (lanes[2] * lanes[3]);
+            while i < n {
+                out *= f64::from(*ptr.add(i));
+                i += 1;
+            }
+            out as f32
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn add_assign(acc: &mut [f32], src: &[f32]) {
+        let n = acc.len();
+        let dst = acc.as_mut_ptr();
+        let s = src.as_ptr();
+        let mut i = 0usize;
+        // SAFETY: equal slice lengths bounded by `n`.
+        unsafe {
+            while i + 8 <= n {
+                _mm256_storeu_ps(
+                    dst.add(i),
+                    _mm256_add_ps(_mm256_loadu_ps(dst.add(i)), _mm256_loadu_ps(s.add(i))),
+                );
+                i += 8;
+            }
+            while i < n {
+                *dst.add(i) += *s.add(i);
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn max_assign(acc: &mut [f32], src: &[f32]) {
+        let n = acc.len();
+        let dst = acc.as_mut_ptr();
+        let s = src.as_ptr();
+        let mut i = 0usize;
+        let nan = _mm256_set1_ps(f32::NAN);
+        // SAFETY: equal slice lengths bounded by `n`; explicit NaN propagation
+        // and `+0.0 > -0.0` tie breaking matching NEON FMAX / Rust `f32::max`.
+        unsafe {
+            while i + 8 <= n {
+                let a = _mm256_loadu_ps(dst.add(i));
+                let b = _mm256_loadu_ps(s.add(i));
+                let is_nan = _mm256_cmp_ps::<_CMP_UNORD_Q>(a, b);
+                let out = _mm256_blendv_ps(max_ps_zero_consistent(a, b), nan, is_nan);
+                _mm256_storeu_ps(dst.add(i), out);
+                i += 8;
+            }
+            while i < n {
+                *dst.add(i) = super::max_f32_nan_prop(*dst.add(i), *s.add(i));
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn min_assign(acc: &mut [f32], src: &[f32]) {
+        let n = acc.len();
+        let dst = acc.as_mut_ptr();
+        let s = src.as_ptr();
+        let mut i = 0usize;
+        let nan = _mm256_set1_ps(f32::NAN);
+        // SAFETY: equal slice lengths bounded by `n`; explicit NaN propagation
+        // and `-0.0 < +0.0` tie breaking matching NEON FMIN / Rust `f32::min`.
+        unsafe {
+            while i + 8 <= n {
+                let a = _mm256_loadu_ps(dst.add(i));
+                let b = _mm256_loadu_ps(s.add(i));
+                let is_nan = _mm256_cmp_ps::<_CMP_UNORD_Q>(a, b);
+                let out = _mm256_blendv_ps(min_ps_zero_consistent(a, b), nan, is_nan);
+                _mm256_storeu_ps(dst.add(i), out);
+                i += 8;
+            }
+            while i < n {
+                *dst.add(i) = super::min_f32_nan_prop(*dst.add(i), *s.add(i));
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn mul_assign(acc: &mut [f32], src: &[f32]) {
+        let n = acc.len();
+        let dst = acc.as_mut_ptr();
+        let s = src.as_ptr();
+        let mut i = 0usize;
+        // SAFETY: equal slice lengths bounded by `n`.
+        unsafe {
+            while i + 8 <= n {
+                _mm256_storeu_ps(
+                    dst.add(i),
+                    _mm256_mul_ps(_mm256_loadu_ps(dst.add(i)), _mm256_loadu_ps(s.add(i))),
+                );
+                i += 8;
+            }
+            while i < n {
+                *dst.add(i) *= *s.add(i);
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn add_sq_assign(acc: &mut [f32], src: &[f32]) {
+        let n = acc.len();
+        let dst = acc.as_mut_ptr();
+        let s = src.as_ptr();
+        let mut i = 0usize;
+        // SAFETY: equal slice lengths bounded by `n`.
+        unsafe {
+            while i + 8 <= n {
+                let v = _mm256_loadu_ps(s.add(i));
+                _mm256_storeu_ps(
+                    dst.add(i),
+                    _mm256_add_ps(_mm256_loadu_ps(dst.add(i)), _mm256_mul_ps(v, v)),
+                );
+                i += 8;
+            }
+            while i < n {
+                let v = *s.add(i);
+                *dst.add(i) += v * v;
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn add_abs_assign(acc: &mut [f32], src: &[f32]) {
+        let n = acc.len();
+        let dst = acc.as_mut_ptr();
+        let s = src.as_ptr();
+        let sign = _mm256_set1_ps(-0.0);
+        let mut i = 0usize;
+        // SAFETY: equal slice lengths bounded by `n`.
+        unsafe {
+            while i + 8 <= n {
+                _mm256_storeu_ps(
+                    dst.add(i),
+                    _mm256_add_ps(
+                        _mm256_loadu_ps(dst.add(i)),
+                        _mm256_andnot_ps(sign, _mm256_loadu_ps(s.add(i))),
+                    ),
+                );
+                i += 8;
+            }
+            while i < n {
+                *dst.add(i) += (*s.add(i)).abs();
+                i += 1;
+            }
+        }
+    }
+}
+
+#[inline]
+fn l1_slice(src: &[f32]) -> f32 {
+    if src.len() >= MIN_SIMD_REDUCE_LEN {
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: guarded by runtime AVX2 detection.
+            return unsafe { simd_reduce_avx2::l1_slice(src) };
+        }
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: guarded by runtime NEON detection.
+            return unsafe { simd_reduce_neon::l1_slice(src) };
+        }
+    }
+    src.iter().fold(0.0f32, |acc, &v| acc + v.abs())
+}
+
+#[inline]
+fn max_slice(src: &[f32]) -> f32 {
+    if src.len() >= MIN_SIMD_REDUCE_LEN {
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: guarded by runtime AVX2 detection.
+            return unsafe { simd_reduce_avx2::max_slice(src) };
+        }
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: guarded by runtime NEON detection.
+            return unsafe { simd_reduce_neon::max_slice(src) };
+        }
+    }
+    src.iter()
+        .fold(f32::NEG_INFINITY, |acc, &v| max_f32_nan_prop(acc, v))
+}
+
+#[inline]
+fn min_slice(src: &[f32]) -> f32 {
+    if src.len() >= MIN_SIMD_REDUCE_LEN {
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: guarded by runtime AVX2 detection.
+            return unsafe { simd_reduce_avx2::min_slice(src) };
+        }
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: guarded by runtime NEON detection.
+            return unsafe { simd_reduce_neon::min_slice(src) };
+        }
+    }
+    src.iter()
+        .fold(f32::INFINITY, |acc, &v| min_f32_nan_prop(acc, v))
+}
+
+#[inline]
+fn prod_slice(src: &[f32]) -> f32 {
+    if src.len() >= MIN_SIMD_REDUCE_LEN {
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: guarded by runtime AVX2 detection.
+            let p = unsafe { simd_reduce_avx2::prod_slice(src) };
+            // If even f64 lanes overflowed/underflowed into non-finite or zero,
+            // fall back to serial order so exact-zero / extreme products agree.
+            if p.is_finite() && p != 0.0 {
+                return p;
+            }
+        }
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: guarded by runtime NEON detection.
+            let p = unsafe { simd_reduce_neon::prod_slice(src) };
+            if p.is_finite() && p != 0.0 {
+                return p;
+            }
+        }
+    }
+    src.iter().fold(1.0f32, |acc, &v| acc * v)
+}
+
+#[inline]
+fn reduce_last_axis_slice(op: ContiguousReduceOp, src: &[f32]) -> f32 {
+    debug_assert!(!src.is_empty());
+    match op {
+        ContiguousReduceOp::Sum => {
+            let total = if src.len() >= MIN_SIMD_REDUCE_LEN {
+                // `+ 0.0` normalizes all-`-0.0` sums to `+0.0` to match `0.0 + x`.
+                super::layernorm::simd_row::row_sum(src) + 0.0
+            } else {
+                src.iter().fold(0.0f32, |acc, &v| acc + v)
+            };
+            if total.is_finite() {
+                total
+            } else {
+                // Recover finite sums whose parallel partials overflowed before cancelling.
+                src.iter().fold(0.0f64, |acc, &v| acc + f64::from(v)) as f32
+            }
+        }
+        ContiguousReduceOp::Mean => {
+            let denom = src.len() as f32;
+            if src.len() >= MIN_SIMD_REDUCE_LEN {
+                super::layernorm::simd_row::row_mean(src, denom) + 0.0
+            } else {
+                let total = src.iter().fold(0.0f32, |acc, &v| acc + v);
+                if total.is_finite() {
+                    total / denom
+                } else {
+                    (src.iter().fold(0.0f64, |acc, &v| acc + f64::from(v)) / src.len() as f64)
+                        as f32
+                }
+            }
+        }
+        ContiguousReduceOp::Max => max_slice(src),
+        ContiguousReduceOp::Min => min_slice(src),
+        ContiguousReduceOp::Prod => prod_slice(src),
+        ContiguousReduceOp::SumSquare => {
+            if src.len() >= MIN_SIMD_REDUCE_LEN {
+                super::simd_sumsq::sum_of_squares(src)
+            } else {
+                src.iter().fold(0.0f32, |acc, &v| acc + v * v)
+            }
+        }
+        ContiguousReduceOp::L1 => l1_slice(src),
+        ContiguousReduceOp::L2 => reduce_last_axis_slice(ContiguousReduceOp::SumSquare, src).sqrt(),
+        ContiguousReduceOp::LogSum => reduce_last_axis_slice(ContiguousReduceOp::Sum, src).ln(),
+        ContiguousReduceOp::LogSumExp => {
+            let max = max_slice(src);
+            if !max.is_finite() {
+                return max;
+            }
+            (f64::from(max) + super::softmax::sum_exp_shifted(src, max).ln()) as f32
+        }
+    }
+}
+
+#[inline]
+fn add_assign_slice(acc: &mut [f32], src: &[f32]) {
+    debug_assert_eq!(acc.len(), src.len());
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if acc.len() >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: guarded by runtime AVX2 detection and equal lengths.
+        unsafe { simd_reduce_avx2::add_assign(acc, src) };
+        return;
+    }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if acc.len() >= 4 && std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: guarded by runtime NEON detection and equal lengths.
+        unsafe { simd_reduce_neon::add_assign(acc, src) };
+        return;
+    }
+    for (a, &v) in acc.iter_mut().zip(src) {
+        *a += v;
+    }
+}
+
+#[inline]
+fn max_assign_slice(acc: &mut [f32], src: &[f32]) {
+    debug_assert_eq!(acc.len(), src.len());
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if acc.len() >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: guarded by runtime AVX2 detection and equal lengths.
+        unsafe { simd_reduce_avx2::max_assign(acc, src) };
+        return;
+    }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if acc.len() >= 4 && std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: guarded by runtime NEON detection and equal lengths.
+        unsafe { simd_reduce_neon::max_assign(acc, src) };
+        return;
+    }
+    for (a, &v) in acc.iter_mut().zip(src) {
+        *a = max_f32_nan_prop(*a, v);
+    }
+}
+
+#[inline]
+fn min_assign_slice(acc: &mut [f32], src: &[f32]) {
+    debug_assert_eq!(acc.len(), src.len());
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if acc.len() >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: guarded by runtime AVX2 detection and equal lengths.
+        unsafe { simd_reduce_avx2::min_assign(acc, src) };
+        return;
+    }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if acc.len() >= 4 && std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: guarded by runtime NEON detection and equal lengths.
+        unsafe { simd_reduce_neon::min_assign(acc, src) };
+        return;
+    }
+    for (a, &v) in acc.iter_mut().zip(src) {
+        *a = min_f32_nan_prop(*a, v);
+    }
+}
+
+#[inline]
+fn mul_assign_slice(acc: &mut [f32], src: &[f32]) {
+    debug_assert_eq!(acc.len(), src.len());
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if acc.len() >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: guarded by runtime AVX2 detection and equal lengths.
+        unsafe { simd_reduce_avx2::mul_assign(acc, src) };
+        return;
+    }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if acc.len() >= 4 && std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: guarded by runtime NEON detection and equal lengths.
+        unsafe { simd_reduce_neon::mul_assign(acc, src) };
+        return;
+    }
+    for (a, &v) in acc.iter_mut().zip(src) {
+        *a *= v;
+    }
+}
+
+#[inline]
+fn add_sq_assign_slice(acc: &mut [f32], src: &[f32]) {
+    debug_assert_eq!(acc.len(), src.len());
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if acc.len() >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: guarded by runtime AVX2 detection and equal lengths.
+        unsafe { simd_reduce_avx2::add_sq_assign(acc, src) };
+        return;
+    }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if acc.len() >= 4 && std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: guarded by runtime NEON detection and equal lengths.
+        unsafe { simd_reduce_neon::add_sq_assign(acc, src) };
+        return;
+    }
+    for (a, &v) in acc.iter_mut().zip(src) {
+        *a += v * v;
+    }
+}
+
+#[inline]
+fn add_abs_assign_slice(acc: &mut [f32], src: &[f32]) {
+    debug_assert_eq!(acc.len(), src.len());
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if acc.len() >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: guarded by runtime AVX2 detection and equal lengths.
+        unsafe { simd_reduce_avx2::add_abs_assign(acc, src) };
+        return;
+    }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if acc.len() >= 4 && std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: guarded by runtime NEON detection and equal lengths.
+        unsafe { simd_reduce_neon::add_abs_assign(acc, src) };
+        return;
+    }
+    for (a, &v) in acc.iter_mut().zip(src) {
+        *a += v.abs();
+    }
+}
+
+fn reduce_slab_inner(
+    op: ContiguousReduceOp,
+    slab: &[f32],
+    out_row: &mut [MaybeUninit<f32>],
+    red: usize,
+    inner: usize,
+) {
+    debug_assert_eq!(slab.len(), red * inner);
+    debug_assert_eq!(out_row.len(), inner);
+    let len = out_row.len();
+
+    if matches!(op, ContiguousReduceOp::LogSumExp) {
+        // Process interior columns in stack-resident tiles (zero heap allocation
+        // per slab) and accumulate shifted exponentials in `f64` so tall columns
+        // avoid `f32` summation drift.
+        const COL_TILE: usize = 256;
+        let mut max_tile = [f32::NEG_INFINITY; COL_TILE];
+        let mut sum_tile = [0.0f64; COL_TILE];
+        let mut col = 0usize;
+        while col < inner {
+            let w = (inner - col).min(COL_TILE);
+            let max_s = &mut max_tile[..w];
+            let sum_s = &mut sum_tile[..w];
+            max_s.copy_from_slice(&slab[col..col + w]);
+            for r in 1..red {
+                let row = &slab[r * inner + col..r * inner + col + w];
+                max_assign_slice(max_s, row);
+            }
+            sum_s.fill(0.0);
+            for r in 0..red {
+                let row = &slab[r * inner + col..r * inner + col + w];
+                for ((s, &v), &m) in sum_s.iter_mut().zip(row).zip(max_s.iter()) {
+                    if m.is_finite() {
+                        *s += f64::from((v - m).exp());
+                    }
+                }
+            }
+            for ((slot, &m), &s) in out_row[col..col + w]
+                .iter_mut()
+                .zip(max_s.iter())
+                .zip(sum_s.iter())
+            {
+                slot.write(if m.is_finite() {
+                    (f64::from(m) + s.ln()) as f32
+                } else {
+                    m
+                });
+            }
+            col += w;
+        }
+        return;
+    }
+
+    let row0 = &slab[..inner];
+    match op {
+        ContiguousReduceOp::Sum | ContiguousReduceOp::Mean | ContiguousReduceOp::LogSum => {
+            for (slot, &v) in out_row.iter_mut().zip(row0) {
+                slot.write(v + 0.0);
+            }
+        }
+        ContiguousReduceOp::Max | ContiguousReduceOp::Min | ContiguousReduceOp::Prod => {
+            for (slot, &v) in out_row.iter_mut().zip(row0) {
+                slot.write(v);
+            }
+        }
+        ContiguousReduceOp::SumSquare | ContiguousReduceOp::L2 => {
+            for (slot, &v) in out_row.iter_mut().zip(row0) {
+                slot.write(v * v);
+            }
+        }
+        ContiguousReduceOp::L1 => {
+            for (slot, &v) in out_row.iter_mut().zip(row0) {
+                slot.write(v.abs());
+            }
+        }
+        ContiguousReduceOp::LogSumExp => unreachable!(),
+    }
+
+    // SAFETY: every slot in `out_row` was initialized above.
+    let acc = unsafe { std::slice::from_raw_parts_mut(out_row.as_mut_ptr().cast::<f32>(), len) };
+    for r in 1..red {
+        let row = &slab[r * inner..(r + 1) * inner];
+        match op {
+            ContiguousReduceOp::Sum | ContiguousReduceOp::Mean | ContiguousReduceOp::LogSum => {
+                add_assign_slice(acc, row);
+            }
+            ContiguousReduceOp::Max => max_assign_slice(acc, row),
+            ContiguousReduceOp::Min => min_assign_slice(acc, row),
+            ContiguousReduceOp::Prod => mul_assign_slice(acc, row),
+            ContiguousReduceOp::SumSquare | ContiguousReduceOp::L2 => add_sq_assign_slice(acc, row),
+            ContiguousReduceOp::L1 => add_abs_assign_slice(acc, row),
+            ContiguousReduceOp::LogSumExp => unreachable!(),
+        }
+    }
+
+    match op {
+        ContiguousReduceOp::Sum => {
+            for (j, a) in acc.iter_mut().enumerate() {
+                if !a.is_finite() {
+                    let total_f64 =
+                        (0..red).fold(0.0f64, |s, r| s + f64::from(slab[r * inner + j]));
+                    *a = total_f64 as f32;
+                }
+            }
+        }
+        ContiguousReduceOp::Mean => {
+            let denom = red as f32;
+            let denom_f64 = red as f64;
+            for (j, a) in acc.iter_mut().enumerate() {
+                *a = if a.is_finite() {
+                    *a / denom
+                } else {
+                    let total_f64 =
+                        (0..red).fold(0.0f64, |s, r| s + f64::from(slab[r * inner + j]));
+                    (total_f64 / denom_f64) as f32
+                };
+            }
+        }
+        ContiguousReduceOp::L2 => {
+            for a in acc.iter_mut() {
+                *a = a.sqrt();
+            }
+        }
+        ContiguousReduceOp::LogSum => {
+            for (j, a) in acc.iter_mut().enumerate() {
+                let s = if a.is_finite() {
+                    *a
+                } else {
+                    (0..red).fold(0.0f64, |acc, r| acc + f64::from(slab[r * inner + j])) as f32
+                };
+                *a = s.ln();
+            }
+        }
+        _ => {}
+    }
+}
+
+fn reduce_contiguous_f32_uninit(
+    op: ContiguousReduceOp,
+    src: &[f32],
+    dst: &mut [MaybeUninit<f32>],
+    outer: usize,
+    red: usize,
+    inner: usize,
+) {
+    debug_assert_eq!(src.len(), outer * red * inner);
+    debug_assert_eq!(dst.len(), outer * inner);
+
+    let slab_elems = red * inner;
+    #[cfg(not(miri))]
+    if outer >= 2 && src.len() >= MIN_PARALLEL_REDUCE_ELEMENTS {
+        let slab_bytes = slab_elems.saturating_mul(size_of::<f32>()).max(1);
+        let min_slabs = (REDUCE_TILE_BYTES / slab_bytes).clamp(1, outer);
+        if outer / min_slabs >= 2 {
+            if inner == 1 {
+                crate::task_runtime::chunks_mut(dst, 1, min_slabs, |o, out_slot| {
+                    let base = o * red;
+                    out_slot[0].write(reduce_last_axis_slice(op, &src[base..base + red]));
+                });
+            } else {
+                crate::task_runtime::chunks_mut(dst, inner, min_slabs, |o, out_row| {
+                    let base = o * slab_elems;
+                    reduce_slab_inner(op, &src[base..base + slab_elems], out_row, red, inner);
+                });
+            }
+            return;
+        }
+    }
+
+    if inner == 1 {
+        for (slot, chunk) in dst.iter_mut().zip(src.chunks_exact(red)) {
+            slot.write(reduce_last_axis_slice(op, chunk));
+        }
+    } else {
+        for (o, out_row) in dst.chunks_exact_mut(inner).enumerate() {
+            let base = o * slab_elems;
+            reduce_slab_inner(op, &src[base..base + slab_elems], out_row, red, inner);
+        }
+    }
+}
+
+/// Executes a contiguous `[outer, red, inner]` floating reduction across Float32,
+/// Float16, BFloat16, and strided inputs, writing directly into disjoint
+/// uninitialized Float32 outputs without allocating an intermediate buffer.
+pub(super) fn execute_contiguous_f32(
+    op_name: &str,
+    op: ContiguousReduceOp,
+    input: &TensorView,
+    output: &mut TensorMut,
+    outer: usize,
+    red: usize,
+    inner: usize,
+    kept_count: usize,
+) -> Result<()> {
+    validate_host_output(op_name, output)?;
+    let x = to_dense_f32_widen(op_name, input)?;
+    if output_direct_write_eligible(output, kept_count, &[slice_byte_range(&x)]) {
+        // SAFETY: `output_direct_write_eligible` verified a contiguous, aligned,
+        // Host-accessible Float32 buffer of `kept_count` elements disjoint from `x`.
+        // Writing through `&mut [MaybeUninit<f32>]` stays sound on uninit outputs.
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(output.data_ptr_mut::<MaybeUninit<f32>>(), kept_count)
+        };
+        reduce_contiguous_f32_uninit(op, &x, dst, outer, red, inner);
+        return Ok(());
+    }
+    let mut out = vec![0.0f32; kept_count];
+    let len = out.len();
+    // SAFETY: `MaybeUninit<f32>` is `repr(transparent)` over `f32`, and
+    // `reduce_contiguous_f32_uninit` writes every slot.
+    let dst =
+        unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<MaybeUninit<f32>>(), len) };
+    reduce_contiguous_f32_uninit(op, &x, dst, outer, red, inner);
+    drop(x);
+    write_dense_f32_narrow(op_name, output, &out)
+}
 
 /// The reduction to apply over the selected axes.
 #[derive(Clone, Copy)]
@@ -38,6 +1195,20 @@ enum ReduceOp {
 }
 
 impl ReduceOp {
+    fn as_contiguous(self) -> ContiguousReduceOp {
+        match self {
+            ReduceOp::Sum => ContiguousReduceOp::Sum,
+            ReduceOp::Max => ContiguousReduceOp::Max,
+            ReduceOp::Min => ContiguousReduceOp::Min,
+            ReduceOp::Prod => ContiguousReduceOp::Prod,
+            ReduceOp::SumSquare => ContiguousReduceOp::SumSquare,
+            ReduceOp::L1 => ContiguousReduceOp::L1,
+            ReduceOp::L2 => ContiguousReduceOp::L2,
+            ReduceOp::LogSum => ContiguousReduceOp::LogSum,
+            ReduceOp::LogSumExp => ContiguousReduceOp::LogSumExp,
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             ReduceOp::Sum => "ReduceSum",
@@ -76,22 +1247,9 @@ impl ReduceOp {
             ReduceOp::L1 => acc + x.abs(),
             // This is replaced by the stable two-accumulator path in `execute`.
             ReduceOp::LogSumExp => acc + x.exp(),
-            // Max/Min propagate NaN (numpy semantics) — Rust's f32::max/min
-            // suppress it, so guard explicitly.
-            ReduceOp::Max => {
-                if acc.is_nan() || x.is_nan() {
-                    f32::NAN
-                } else {
-                    acc.max(x)
-                }
-            }
-            ReduceOp::Min => {
-                if acc.is_nan() || x.is_nan() {
-                    f32::NAN
-                } else {
-                    acc.min(x)
-                }
-            }
+            // Max/Min propagate NaN and use IEEE-754-2019 signed-zero order.
+            ReduceOp::Max => max_f32_nan_prop(acc, x),
+            ReduceOp::Min => min_f32_nan_prop(acc, x),
         }
     }
 
@@ -199,89 +1357,29 @@ impl Kernel for ReduceKernel {
             ))
         })?;
 
-        // Zero-allocation contiguous Float32 single-axis fast path for ReduceSum.
-        if matches!(self.op, ReduceOp::Sum)
-            && inputs[0].dtype == DataType::Float32
-            && outputs[0].dtype == DataType::Float32
-            && inputs[0].is_contiguous()
-            && outputs[0].is_contiguous()
-            && reduce.iter().filter(|&&r| r).count() == 1
-            && in_len > 0
+        if kept_count == 0 {
+            let _ = self.keepdims;
+            validate_f32_widen_input(self.op.name(), &inputs[0])?;
+            return write_dense_f32_narrow(self.op.name(), &mut outputs[0], &[]);
+        }
+
+        if in_len > 0
+            && let Some((outer, red, inner)) = contiguous_reduce_geometry(in_shape, &reduce, in_len)
         {
-            crate::strided::validate_host_storage::<f32>("ReduceSum", "X", &inputs[0])?;
-            crate::dtype::validate_host_output("ReduceSum", &outputs[0])?;
-            let in_ptr = inputs[0].data_ptr::<f32>();
-            let out_ptr = outputs[0].data_ptr_mut::<f32>();
-            let axis = reduce.iter().position(|&r| r).unwrap();
-            let outer: usize = in_shape[..axis].iter().product();
-            let red = in_shape[axis];
-            let inner: usize = in_shape[axis + 1..].iter().product();
-            let disjoint = !in_ptr.is_null()
-                && !out_ptr.is_null()
-                && in_ptr.is_aligned()
-                && out_ptr.is_aligned()
-                && outer * inner == outputs[0].numel()
-                && in_len
-                    .checked_mul(size_of::<f32>())
-                    .and_then(|ib| (in_ptr as usize).checked_add(ib))
-                    .zip(
-                        kept_count
-                            .checked_mul(size_of::<f32>())
-                            .and_then(|ob| (out_ptr as usize).checked_add(ob)),
-                    )
-                    .is_some_and(|(in_end, out_end)| {
-                        !((out_ptr as usize) < in_end && (in_ptr as usize) < out_end)
-                    });
-            if disjoint {
-                // SAFETY: validated disjoint contiguous aligned Float32 buffers.
-                // Writing through `&mut [MaybeUninit<f32>]` stays sound on
-                // uninitialized `HostAllocator` output buffers.
-                let src = unsafe { std::slice::from_raw_parts(in_ptr, in_len) };
-                let dst = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        out_ptr.cast::<std::mem::MaybeUninit<f32>>(),
-                        kept_count,
-                    )
-                };
-                if inner == 1 {
-                    for (o, chunk) in dst.iter_mut().zip(src.chunks_exact(red)) {
-                        let mut sum = 0.0f32;
-                        for &v in chunk {
-                            sum += v;
-                        }
-                        o.write(sum);
-                    }
-                } else {
-                    let outer_stride = red * inner;
-                    for o in 0..outer {
-                        let out_row = &mut dst[o * inner..(o + 1) * inner];
-                        let base = o * outer_stride;
-                        for (slot, &v) in out_row.iter_mut().zip(&src[base..base + inner]) {
-                            slot.write(v);
-                        }
-                        // SAFETY: every slot in `out_row` was just initialized above.
-                        let out_row = unsafe {
-                            std::slice::from_raw_parts_mut(
-                                out_row.as_mut_ptr().cast::<f32>(),
-                                inner,
-                            )
-                        };
-                        for r in 1..red {
-                            let row = &src[base + r * inner..base + (r + 1) * inner];
-                            for (acc, &v) in out_row.iter_mut().zip(row) {
-                                *acc += v;
-                            }
-                        }
-                    }
-                }
-                return Ok(());
-            }
+            let _ = self.keepdims;
+            return execute_contiguous_f32(
+                self.op.name(),
+                self.op.as_contiguous(),
+                &inputs[0],
+                &mut outputs[0],
+                outer,
+                red,
+                inner,
+                kept_count,
+            );
         }
 
         let x = to_dense_f32_widen(self.op.name(), &inputs[0])?;
-        if kept_count == 0 {
-            return write_dense_f32_narrow(self.op.name(), &mut outputs[0], &[]);
-        }
 
         let in_strides = compute_contiguous_strides(in_shape)?;
         let kept_out_strides = compute_contiguous_strides(&kept_shape)?;
@@ -353,7 +1451,6 @@ impl Kernel for ReduceKernel {
 
 impl ReduceKernel {
     fn execute_f64(&self, inputs: &[TensorView], output: &mut TensorMut) -> Result<()> {
-        let x = to_dense::<f64>(&inputs[0])?;
         let in_shape = inputs[0].shape;
         let rank = in_shape.len();
         let reduce = self.resolve_axes(inputs, rank)?;
@@ -361,13 +1458,30 @@ impl ReduceKernel {
             .filter(|&axis| !reduce[axis])
             .map(|axis| in_shape[axis])
             .collect::<Vec<_>>();
-        let kept_count = numel(&kept_shape);
+        let in_len = onnx_runtime_ir::checked_numel(in_shape).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "{}: input shape {in_shape:?} overflows element count; reduce tensor dimensions",
+                self.op.name()
+            ))
+        })?;
+        let kept_count = onnx_runtime_ir::checked_numel(&kept_shape).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "{}: output shape {kept_shape:?} overflows element count; reduce tensor dimensions",
+                self.op.name()
+            ))
+        })?;
+        if kept_count == 0 {
+            let _ = self.keepdims;
+            crate::strided::validate_host_storage::<f64>(self.op.name(), "X", &inputs[0])?;
+            return write_dense::<f64>(output, &[]);
+        }
+        let x = to_dense::<f64>(&inputs[0])?;
         let in_strides = compute_contiguous_strides(in_shape)?;
         let kept_strides = compute_contiguous_strides(&kept_shape)?;
-        let mut acc = vec![0.0f64; kept_count.max(1)];
-        let mut logsumexp_max = vec![f64::NEG_INFINITY; kept_count.max(1)];
+        let mut acc = vec![0.0f64; kept_count];
+        let mut logsumexp_max = vec![f64::NEG_INFINITY; kept_count];
 
-        if numel(in_shape) > 0 {
+        if in_len > 0 {
             let mut index = vec![0; rank];
             loop {
                 let mut input_offset = 0;
@@ -440,14 +1554,21 @@ impl ReduceKernel {
             }
             Some(axes) => {
                 for &axis in axes {
-                    let normalized = if axis < 0 { axis + rank as i64 } else { axis };
-                    if normalized < 0 || normalized as usize >= rank {
+                    let normalized = if axis < 0 {
+                        axis.checked_add(rank as i64)
+                    } else {
+                        Some(axis)
+                    };
+                    let Some(normalized) = normalized
+                        .and_then(|v| usize::try_from(v).ok())
+                        .filter(|&v| v < rank)
+                    else {
                         return Err(EpError::KernelFailed(format!(
                             "{}: axis {axis} out of range for rank {rank}",
                             self.op.name()
                         )));
-                    }
-                    reduce[normalized as usize] = true;
+                    };
+                    reduce[normalized] = true;
                 }
             }
             None => {
@@ -471,7 +1592,6 @@ impl ReduceKernel {
     /// Accumulation happens in `i64` regardless of the input width; the result
     /// is narrowed to whatever the output view declares.
     fn execute_integer(&self, inputs: &[TensorView], output: &mut TensorMut) -> Result<()> {
-        let x = to_dense_i64(&inputs[0])?;
         let in_shape = inputs[0].shape;
         let rank = in_shape.len();
         let reduce = self.resolve_axes(inputs, rank)?;
@@ -479,6 +1599,40 @@ impl ReduceKernel {
             .filter(|&axis| !reduce[axis])
             .map(|axis| in_shape[axis])
             .collect::<Vec<_>>();
+        let in_len = onnx_runtime_ir::checked_numel(in_shape).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "{}: input shape {in_shape:?} overflows element count; reduce tensor dimensions",
+                self.op.name()
+            ))
+        })?;
+        let kept = onnx_runtime_ir::checked_numel(&kept_shape).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "{}: output shape {kept_shape:?} overflows element count; reduce tensor dimensions",
+                self.op.name()
+            ))
+        })?;
+        if !matches!(output.dtype, DataType::Int64 | DataType::Int32) {
+            return Err(EpError::KernelFailed(format!(
+                "{}: integer reduction output must be Int64 or Int32, got {:?}",
+                self.op.name(),
+                output.dtype
+            )));
+        }
+        if kept == 0 {
+            let _ = self.keepdims;
+            inputs[0].validate().map_err(|e| {
+                EpError::KernelFailed(format!("{}: invalid X view: {e}", self.op.name()))
+            })?;
+            if !inputs[0].device.is_host_accessible() {
+                return Err(EpError::KernelFailed(format!(
+                    "{}: X on {:?} is not Host-accessible",
+                    self.op.name(),
+                    inputs[0].device
+                )));
+            }
+            return write_dense_bytes(output, &[]);
+        }
+        let x = to_dense_i64(&inputs[0])?;
         let in_strides = compute_contiguous_strides(in_shape)?;
         let kept_strides = compute_contiguous_strides(&kept_shape)?;
         let seed = match self.op {
@@ -488,8 +1642,8 @@ impl ReduceKernel {
             ReduceOp::Min => i64::MAX,
             _ => unreachable!("integer reduction is only valid for Sum/Max/Min/Prod"),
         };
-        let mut acc = vec![seed; numel(&kept_shape).max(1)];
-        if numel(in_shape) > 0 {
+        let mut acc = vec![seed; kept];
+        if in_len > 0 {
             let mut index = vec![0; rank];
             loop {
                 let mut input_offset = 0;
@@ -517,7 +1671,6 @@ impl ReduceKernel {
             }
         }
         let _ = self.keepdims;
-        let kept = numel(&kept_shape);
         let bytes = match output.dtype {
             DataType::Int64 => acc
                 .iter()
@@ -540,7 +1693,6 @@ impl ReduceKernel {
     }
 
     fn execute_bool(&self, inputs: &[TensorView], output: &mut TensorMut) -> Result<()> {
-        let x = to_dense_bytes(&inputs[0])?;
         let in_shape = inputs[0].shape;
         let rank = in_shape.len();
         let reduce = self.resolve_axes(inputs, rank)?;
@@ -548,13 +1700,38 @@ impl ReduceKernel {
             .filter(|&axis| !reduce[axis])
             .map(|axis| in_shape[axis])
             .collect::<Vec<_>>();
-        let kept_count = numel(&kept_shape);
+        let in_len = onnx_runtime_ir::checked_numel(in_shape).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "{}: input shape {in_shape:?} overflows element count; reduce tensor dimensions",
+                self.op.name()
+            ))
+        })?;
+        let kept_count = onnx_runtime_ir::checked_numel(&kept_shape).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "{}: output shape {kept_shape:?} overflows element count; reduce tensor dimensions",
+                self.op.name()
+            ))
+        })?;
+        if kept_count == 0 {
+            inputs[0].validate().map_err(|e| {
+                EpError::KernelFailed(format!("{}: invalid X view: {e}", self.op.name()))
+            })?;
+            if !inputs[0].device.is_host_accessible() {
+                return Err(EpError::KernelFailed(format!(
+                    "{}: X on {:?} is not Host-accessible",
+                    self.op.name(),
+                    inputs[0].device
+                )));
+            }
+            return write_dense_bytes(output, &[]);
+        }
+        let x = to_dense_bytes(&inputs[0])?;
         let in_strides = compute_contiguous_strides(in_shape)?;
         let kept_strides = compute_contiguous_strides(&kept_shape)?;
         let identity = matches!(self.op, ReduceOp::Min);
         let mut values = vec![identity; kept_count];
 
-        if numel(in_shape) > 0 {
+        if in_len > 0 {
             let mut index = vec![0; rank];
             loop {
                 let mut input_offset = 0;
@@ -1135,5 +2312,296 @@ mod tests {
         }
         .execute(&[big_in], std::slice::from_mut(&mut big_out))
         .unwrap();
+    }
+
+    #[test]
+    fn contiguous_geometry_classifies_contiguous_multi_axis_and_rejects_gapped() {
+        assert_eq!(
+            contiguous_reduce_geometry(&[2, 3, 5, 7], &[false, false, true, true], 210),
+            Some((6, 35, 1))
+        );
+        assert_eq!(
+            contiguous_reduce_geometry(&[1, 1, 4, 16], &[true, false, true, false], 64),
+            Some((1, 4, 16))
+        );
+        assert_eq!(
+            contiguous_reduce_geometry(&[2, 3, 4], &[true, true, true], 24),
+            Some((1, 24, 1))
+        );
+        assert_eq!(
+            contiguous_reduce_geometry(&[2, 3, 4], &[false, false, false], 24),
+            Some((24, 1, 1))
+        );
+        assert_eq!(
+            contiguous_reduce_geometry(&[2, 3, 4], &[true, false, true], 24),
+            None
+        );
+    }
+
+    #[test]
+    fn simd_and_parallel_contiguous_reductions_match_f64_reference_across_all_ops() {
+        let all_ops = [
+            ContiguousReduceOp::Sum,
+            ContiguousReduceOp::Mean,
+            ContiguousReduceOp::Max,
+            ContiguousReduceOp::Min,
+            ContiguousReduceOp::Prod,
+            ContiguousReduceOp::SumSquare,
+            ContiguousReduceOp::L1,
+            ContiguousReduceOp::L2,
+            ContiguousReduceOp::LogSum,
+            ContiguousReduceOp::LogSumExp,
+        ];
+        let reference = |op: ContiguousReduceOp, vals: &[f32]| -> f64 {
+            match op {
+                ContiguousReduceOp::Sum => vals.iter().map(|&v| f64::from(v)).sum(),
+                ContiguousReduceOp::Mean => {
+                    vals.iter().map(|&v| f64::from(v)).sum::<f64>() / vals.len() as f64
+                }
+                ContiguousReduceOp::Max => vals.iter().fold(f64::NEG_INFINITY, |a, &v| {
+                    let b = f64::from(v);
+                    if a.is_nan() || b.is_nan() {
+                        f64::NAN
+                    } else {
+                        a.max(b)
+                    }
+                }),
+                ContiguousReduceOp::Min => vals.iter().fold(f64::INFINITY, |a, &v| {
+                    let b = f64::from(v);
+                    if a.is_nan() || b.is_nan() {
+                        f64::NAN
+                    } else {
+                        a.min(b)
+                    }
+                }),
+                ContiguousReduceOp::Prod => vals.iter().fold(1.0f64, |a, &v| a * f64::from(v)),
+                ContiguousReduceOp::SumSquare => {
+                    vals.iter().map(|&v| f64::from(v) * f64::from(v)).sum()
+                }
+                ContiguousReduceOp::L1 => vals.iter().map(|&v| f64::from(v).abs()).sum(),
+                ContiguousReduceOp::L2 => vals
+                    .iter()
+                    .map(|&v| f64::from(v) * f64::from(v))
+                    .sum::<f64>()
+                    .sqrt(),
+                ContiguousReduceOp::LogSum => vals.iter().map(|&v| f64::from(v)).sum::<f64>().ln(),
+                ContiguousReduceOp::LogSumExp => {
+                    let m = vals
+                        .iter()
+                        .copied()
+                        .map(f64::from)
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    let s: f64 = vals.iter().map(|&v| (f64::from(v) - m).exp()).sum();
+                    m + s.ln()
+                }
+            }
+        };
+
+        // Case 1: inner == 1, parallel + SIMD (`[64, 275]` = 17,600 >= 16K).
+        let (outer1, red1) = if cfg!(miri) { (3, 19) } else { (64, 275) };
+        let src1: Vec<f32> = (0..outer1 * red1)
+            .map(|i| 0.95 + ((i * 17) % 23) as f32 * 0.005)
+            .collect();
+        for op in all_ops {
+            let mut dst = vec![MaybeUninit::<f32>::uninit(); outer1];
+            reduce_contiguous_f32_uninit(op, &src1, &mut dst, outer1, red1, 1);
+            for (o, slot) in dst.into_iter().enumerate() {
+                let got = unsafe { slot.assume_init() };
+                let want = reference(op, &src1[o * red1..(o + 1) * red1]);
+                let tol = (want.abs() * 1e-4).max(1e-4);
+                assert!(
+                    (f64::from(got) - want).abs() <= tol,
+                    "inner==1 o={o}: got={got} want={want}"
+                );
+            }
+        }
+
+        // Case 2: inner > 1, parallel + SIMD (`[32, 8, 67]` = 17,152 >= 16K).
+        let (outer2, red2, inner2) = if cfg!(miri) { (2, 4, 11) } else { (32, 8, 67) };
+        let src2: Vec<f32> = (0..outer2 * red2 * inner2)
+            .map(|i| 0.5 + ((i * 13) % 31) as f32 * 0.04)
+            .collect();
+        for op in all_ops {
+            let mut dst = vec![MaybeUninit::<f32>::uninit(); outer2 * inner2];
+            reduce_contiguous_f32_uninit(op, &src2, &mut dst, outer2, red2, inner2);
+            for o in 0..outer2 {
+                for j in 0..inner2 {
+                    let got = unsafe { dst[o * inner2 + j].assume_init() };
+                    let col: Vec<f32> = (0..red2)
+                        .map(|r| src2[(o * red2 + r) * inner2 + j])
+                        .collect();
+                    let want = reference(op, &col);
+                    let tol = (want.abs() * 1e-4).max(1e-4);
+                    assert!(
+                        (f64::from(got) - want).abs() <= tol,
+                        "inner>1 o={o} j={j}: got={got} want={want}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reduce_simd_edge_cases_nan_prod_zero_signed_zero_and_i64_min_axis() {
+        // 1. NaN propagation across SIMD Max / Min / LogSumExp (`inner == 1` and `inner > 1`).
+        let mut row = vec![1.0f32; 35];
+        row[19] = f32::NAN;
+        assert!(reduce_last_axis_slice(ContiguousReduceOp::Max, &row).is_nan());
+        assert!(reduce_last_axis_slice(ContiguousReduceOp::Min, &row).is_nan());
+        assert!(reduce_last_axis_slice(ContiguousReduceOp::LogSumExp, &row).is_nan());
+
+        let mut slab = vec![1.0f32; 3 * 19];
+        slab[19 + 11] = f32::NAN;
+        for op in [
+            ContiguousReduceOp::Max,
+            ContiguousReduceOp::Min,
+            ContiguousReduceOp::LogSumExp,
+        ] {
+            let mut out = vec![MaybeUninit::<f32>::uninit(); 19];
+            reduce_contiguous_f32_uninit(op, &slab, &mut out, 1, 3, 19);
+            assert!(unsafe { out[11].assume_init() }.is_nan());
+            assert!(unsafe { out[10].assume_init() }.is_finite());
+        }
+
+        // 2. Prod: overflow-then-zero stays 0.0 and tiny-pair-then-large stays representable.
+        let mut prod_row = vec![1.0f32; 20];
+        prod_row[0] = 1e30;
+        prod_row[1] = 0.0;
+        prod_row[8] = 1e30;
+        prod_row[16] = 1e30;
+        let p = reduce_last_axis_slice(ContiguousReduceOp::Prod, &prod_row);
+        assert_eq!(p, 0.0, "expected 0.0, got {p}");
+
+        let mut underflow_row = vec![1.0f32; 16];
+        underflow_row[0] = 1e-24;
+        underflow_row[1] = 1e30;
+        underflow_row[8] = 1e-24;
+        let p2 = reduce_last_axis_slice(ContiguousReduceOp::Prod, &underflow_row);
+        assert!(
+            (p2 - 1e-18).abs() <= 1e-23,
+            "representable product must not underflow to 0: got {p2:e}"
+        );
+
+        // 3. Sum / Mean overflow recovery is consistent across inner == 1 and inner > 1.
+        let mut alt = vec![0.0f32; 16];
+        for i in 0..8 {
+            alt[2 * i] = f32::MAX;
+            alt[2 * i + 1] = -f32::MAX;
+        }
+        assert_eq!(reduce_last_axis_slice(ContiguousReduceOp::Sum, &alt), 0.0);
+        let max_row = vec![f32::MAX; 16];
+        assert_eq!(
+            reduce_last_axis_slice(ContiguousReduceOp::Mean, &max_row),
+            f32::MAX
+        );
+        let mut interior_alt = vec![0.0f32; 16 * 8];
+        for r in 0..16 {
+            let val = if r % 2 == 0 { f32::MAX } else { -f32::MAX };
+            for j in 0..8 {
+                interior_alt[r * 8 + j] = val;
+            }
+        }
+        let mut out_alt = vec![MaybeUninit::<f32>::uninit(); 8];
+        reduce_contiguous_f32_uninit(
+            ContiguousReduceOp::Sum,
+            &interior_alt,
+            &mut out_alt,
+            1,
+            16,
+            8,
+        );
+        assert!(
+            out_alt
+                .into_iter()
+                .all(|s| unsafe { s.assume_init() } == 0.0)
+        );
+        let interior_max = vec![f32::MAX; 16 * 8];
+        let mut out_mean = vec![MaybeUninit::<f32>::uninit(); 8];
+        reduce_contiguous_f32_uninit(
+            ContiguousReduceOp::Mean,
+            &interior_max,
+            &mut out_mean,
+            1,
+            16,
+            8,
+        );
+        assert!(
+            out_mean
+                .into_iter()
+                .all(|s| unsafe { s.assume_init() } == f32::MAX)
+        );
+
+        // 4. Max / Min signed-zero tie consistency in both operand orders (`+0.0 > -0.0`).
+        for (a, b) in [(0.0f32, -0.0f32), (-0.0f32, 0.0f32)] {
+            let mut zrow = vec![a; 16];
+            zrow[9] = b;
+            assert_eq!(
+                reduce_last_axis_slice(ContiguousReduceOp::Max, &zrow).to_bits(),
+                0.0f32.to_bits()
+            );
+            assert_eq!(
+                reduce_last_axis_slice(ContiguousReduceOp::Min, &zrow).to_bits(),
+                (-0.0f32).to_bits()
+            );
+
+            let mut zslab = vec![a; 2 * 8];
+            for j in 0..8 {
+                zslab[8 + j] = b;
+            }
+            let mut zmax = vec![MaybeUninit::<f32>::uninit(); 8];
+            let mut zmin = vec![MaybeUninit::<f32>::uninit(); 8];
+            reduce_contiguous_f32_uninit(ContiguousReduceOp::Max, &zslab, &mut zmax, 1, 2, 8);
+            reduce_contiguous_f32_uninit(ContiguousReduceOp::Min, &zslab, &mut zmin, 1, 2, 8);
+            assert!(
+                zmax.into_iter()
+                    .all(|s| unsafe { s.assume_init() }.to_bits() == 0.0f32.to_bits())
+            );
+            assert!(
+                zmin.into_iter()
+                    .all(|s| unsafe { s.assume_init() }.to_bits() == (-0.0f32).to_bits())
+            );
+        }
+
+        // 5. All -0.0 Sum and Mean yield +0.0 (matching scalar 0.0 + x).
+        let neg_zeros = vec![-0.0f32; 24];
+        assert_eq!(
+            reduce_last_axis_slice(ContiguousReduceOp::Sum, &neg_zeros).to_bits(),
+            0.0f32.to_bits()
+        );
+        assert_eq!(
+            reduce_last_axis_slice(ContiguousReduceOp::Mean, &neg_zeros).to_bits(),
+            0.0f32.to_bits()
+        );
+
+        // 6. i64::MIN and 2^32 axes return clean KernelFailed instead of overflowing/truncating.
+        let x = Owned::f32(&[2, 3], &[1.0; 6]);
+        let mut out = Owned::zeros_f32(&[2, 1]);
+        for bad_axis in [i64::MIN, 1_i64 << 32] {
+            let err = ReduceKernel {
+                op: ReduceOp::Sum,
+                axes_attr: Some(vec![bad_axis]),
+                keepdims: true,
+                noop_with_empty_axes: false,
+            }
+            .execute(&[x.view()], &mut [out.view_mut()])
+            .unwrap_err();
+            assert!(err.to_string().contains("out of range"), "{err}");
+        }
+
+        // 7. Empty integer reduction still validates output dtype before returning.
+        let empty_i64 = Owned::i64(&[0, 2], &[]);
+        let mut wrong_f32 = Owned::zeros_f32(&[0, 1]);
+        let err = ReduceKernel {
+            op: ReduceOp::Sum,
+            axes_attr: Some(vec![1]),
+            keepdims: true,
+            noop_with_empty_axes: false,
+        }
+        .execute(&[empty_i64.view()], &mut [wrong_f32.view_mut()])
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Int64 or Int32"),
+            "empty integer reduction must reject Float32 output: {err}"
+        );
     }
 }
