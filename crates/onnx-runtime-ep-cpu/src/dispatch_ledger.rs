@@ -549,7 +549,7 @@ mod tests {
             let mut y = vec![0.; columns];
             crate::kernels::softmax::softmax_rows_serial_out_native(&x, &mut y, columns).unwrap();
             let expected = {
-                #[cfg(target_arch = "aarch64")]
+                #[cfg(all(target_arch = "aarch64", not(miri)))]
                 {
                     if columns >= 8 && std::arch::is_aarch64_feature_detected!("neon") {
                         Isa::Neon
@@ -568,7 +568,7 @@ mod tests {
                     }
                 }
                 #[cfg(not(any(
-                    target_arch = "aarch64",
+                    all(target_arch = "aarch64", not(miri)),
                     target_arch = "x86",
                     target_arch = "x86_64"
                 )))]
