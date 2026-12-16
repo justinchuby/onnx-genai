@@ -1146,7 +1146,7 @@ where
     run_on_task_runtime(input, output, chunk, &body);
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 #[path = "simd_activations_neon.rs"]
 mod neon_erf;
 
@@ -1156,10 +1156,8 @@ mod neon_erf;
 
 /// `MlasTanhConstants`, `onnxruntime/core/mlas/lib/tanh.cpp`.
 ///
-/// Consumed exclusively by the AVX2 module below, so it follows that module's
-/// gating: on a non-`x86_64` target these would be unreferenced constants, and
-/// CI builds with `-D warnings`.
-#[cfg(target_arch = "x86_64")]
+/// Shared by the x86 AVX2 and ARM64 NEON implementations.
+#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri))))]
 mod tanh_c {
     pub(super) const LOWER: f32 = -9.0;
     pub(super) const UPPER: f32 = 9.0;
@@ -1179,7 +1177,7 @@ mod tanh_c {
 /// `MlasLogisticConstants`, `onnxruntime/core/mlas/lib/logistic.cpp`.
 ///
 /// Shared by the x86 AVX2 and ARM64 NEON implementations.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri))))]
 mod logistic_c {
     pub(super) const LOWER: f32 = -18.0;
     pub(super) const UPPER: f32 = 18.0;
@@ -1210,7 +1208,7 @@ mod logistic_c {
 ///   `|x|` (again with the leading `1` folded into `BIG_P6_MINUS_ONE`), and
 ///   `exp` evaluated by the standard range-reduce/`2^k` scheme whose constants
 ///   follow.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri))))]
 mod erf_c {
     /// `erf` is within half an ulp of `±1` past this, so MLAS clamps `|x|` here
     /// and lets the big-branch polynomial return exactly `1`.
@@ -1251,13 +1249,12 @@ mod erf_c {
     pub(super) const EXP_C: f32 = 1.25829120e7;
 }
 
-#[cfg(target_arch = "x86_64")]
 /// Cephes `logf` constants.
 ///
 /// These are the same coefficients Eigen's `plog` carries, which is what ORT's
 /// CPU `Log` ultimately evaluates, so matching them is what buys us parity
-/// rather than merely accuracy.
-#[cfg(target_arch = "x86_64")]
+/// rather than merely accuracy. Shared by the x86 AVX2 and ARM64 NEON kernels.
+#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri))))]
 mod log_c {
     /// `sqrt(0.5)`. The mantissa is folded into `[sqrt(0.5), sqrt(2))` around
     /// this point so the polynomial argument `f = m - 1` stays small and
@@ -1292,7 +1289,7 @@ mod log_c {
 /// MLAS uses a separately refined polynomial plus XNNPACK's two-piece exponent
 /// reconstruction, which extends the representable output range down to
 /// `-103.972` (subnormal results) and up to `88.776` (overflow to `+Inf`).
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri))))]
 mod exp_c {
     /// Below this every result is `0`; `-Inf` clamps here.
     pub(super) const LOWER_RANGE: f32 = -103.9720840454;
@@ -1330,7 +1327,7 @@ const GELU_C: f32 = 0.044715;
 /// `1/√2`, the inner scale of exact GELU, rounded to `f32`. ORT's
 /// `Gelu(approximate="none")` CPU kernel scales by `M_SQRT1_2` in `float`
 /// before calling `MlasComputeErf`, so this matches its evaluation order.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri))))]
 const FRAC_1_SQRT_2_F32: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
 // ---------------------------------------------------------------------------
@@ -1370,7 +1367,7 @@ macro_rules! dispatch {
         dispatch!(@route false, $input, $output, $scalar, $vector)
     };
     (@route $observe:literal, $input:expr, $output:expr, $scalar:expr, $vector:expr, $neon:path) => {{
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
         {
             let input: &[f32] = $input;
             let output: &mut [f32] = $output;
@@ -1443,7 +1440,7 @@ macro_rules! dispatch {
 }
 /// `y = tanh(x)`.
 pub(crate) fn tanh_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(input, output, tanh_scalar, tanh_avx2);
+    dispatch!(input, output, tanh_scalar, tanh_avx2, neon_erf::tanh);
 }
 
 /// `y = √x`.
@@ -1495,7 +1492,7 @@ pub(crate) fn sigmoid_f32_slice(input: &[f32], output: &mut [f32]) {
 /// `88.7762626647950` overflow to `+Inf`, and arguments below
 /// `-103.9720840454` flush to `+0` through the subnormal range.
 pub(crate) fn exp_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(input, output, f32::exp, exp_avx2);
+    dispatch!(input, output, f32::exp, exp_avx2, neon_erf::exp);
 }
 
 /// `y = erf(x)`, the Gauss error function.
@@ -1543,7 +1540,13 @@ pub(crate) fn erf_gelu_f32_slice(input: &[f32], output: &mut [f32]) {
 /// `y = 0.5·x·(1 + tanh(√(2/π)·(x + 0.044715·x³)))`, the tanh GELU
 /// approximation used by `FastGelu`.
 pub(crate) fn tanh_gelu_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(input, output, tanh_gelu_scalar, tanh_gelu_avx2);
+    dispatch!(
+        input,
+        output,
+        tanh_gelu_scalar,
+        tanh_gelu_avx2,
+        neon_erf::tanh_gelu
+    );
 }
 
 /// `y = ln(x)`.
@@ -1551,12 +1554,12 @@ pub(crate) fn tanh_gelu_f32_slice(input: &[f32], output: &mut [f32]) {
 /// Vectorised rather than left to `f32::ln`: `Log` was the last unary op in
 /// this module still taking a `libm` call per element.
 pub(crate) fn log_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(input, output, log_scalar, log_avx2);
+    dispatch!(input, output, log_scalar, log_avx2, neon_erf::log);
 }
 
 /// `y = x·tanh(softplus(x))`, `Mish`.
 pub(crate) fn mish_f32_slice(input: &[f32], output: &mut [f32]) {
-    dispatch!(input, output, mish_scalar, mish_avx2);
+    dispatch!(input, output, mish_scalar, mish_avx2, neon_erf::mish);
 }
 
 /// `y = LeakyRelu(x, alpha)`.
@@ -1630,6 +1633,14 @@ pub(crate) fn selu_f32_slice(input: &[f32], output: &mut [f32], alpha: f32, gamm
             return;
         }
     }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if input.len() >= SIMD_MIN_LEN && std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: runtime NEON detection; map bounds every lane access.
+        run_chunked(input, output, |i, o| unsafe {
+            neon_erf::selu(i, o, alpha, gamma)
+        });
+        return;
+    }
     for (y, x) in output.iter_mut().zip(input) {
         *y = selu_scalar(*x, alpha, gamma);
     }
@@ -1645,6 +1656,12 @@ pub(crate) fn elu_f32_slice(input: &[f32], output: &mut [f32], alpha: f32) {
             run_chunked(input, output, |i, o| unsafe { elu_avx2(i, o, alpha) });
             return;
         }
+    }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if input.len() >= SIMD_MIN_LEN && std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: runtime NEON detection; map bounds every lane access.
+        run_chunked(input, output, |i, o| unsafe { neon_erf::elu(i, o, alpha) });
+        return;
     }
     for (y, x) in output.iter_mut().zip(input) {
         *y = elu_scalar(*x, alpha);
@@ -1666,6 +1683,12 @@ pub(crate) fn celu_f32_slice(input: &[f32], output: &mut [f32], alpha: f32) {
             return;
         }
     }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if input.len() >= SIMD_MIN_LEN && std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: runtime NEON detection; map bounds every lane access.
+        run_chunked(input, output, |i, o| unsafe { neon_erf::celu(i, o, alpha) });
+        return;
+    }
     run_chunked(input, output, |i, o| {
         for (o, &i) in o.iter_mut().zip(i) {
             *o = celu_scalar(i, alpha);
@@ -1685,6 +1708,14 @@ pub(crate) fn quick_gelu_f32_slice(input: &[f32], output: &mut [f32], alpha: f32
             });
             return;
         }
+    }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if input.len() >= SIMD_MIN_LEN && std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: runtime NEON detection; map bounds every lane access.
+        run_chunked(input, output, |i, o| unsafe {
+            neon_erf::quick_gelu(i, o, alpha)
+        });
+        return;
     }
     run_chunked(input, output, |i, o| {
         for (o, &i) in o.iter_mut().zip(i) {
@@ -1732,6 +1763,15 @@ pub(crate) fn tanh_gelu_bias_f32_slice(
             return;
         }
     }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if input.len() >= SIMD_MIN_LEN && std::arch::is_aarch64_feature_detected!("neon") {
+        // Choose on whole tensor length, exactly as the un-biased native op.
+        // SAFETY: runtime NEON detection; the row mapper bounds every tail.
+        run_chunked_rows(input, output, width, |i, o| unsafe {
+            neon_erf::tanh_gelu_bias(i, bias, width, o)
+        });
+        return;
+    }
     run_chunked_rows(input, output, width, |i, o| {
         for (row_in, row_out) in i.chunks(width).zip(o.chunks_mut(width)) {
             for ((o, &v), &b) in row_out.iter_mut().zip(row_in).zip(bias) {
@@ -1766,7 +1806,7 @@ pub(crate) fn erf_gelu_bias_f32_slice(
             return;
         }
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
     if input.len() >= SIMD_MIN_LEN && std::arch::is_aarch64_feature_detected!("neon") {
         // Choose on whole tensor length, exactly as the un-biased native op.
         // SAFETY: runtime NEON detection; the row mapper bounds every tail.
@@ -3484,7 +3524,16 @@ mod tests {
             log_f32_slice(&x, &mut o);
             false
         };
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        let simd_exercised = if std::arch::is_aarch64_feature_detected!("neon") {
+            // SAFETY: guarded by the runtime NEON detection above.
+            unsafe { neon_erf::log(&x, &mut o) };
+            true
+        } else {
+            log_f32_slice(&x, &mut o);
+            false
+        };
+        #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri)))))]
         let simd_exercised = {
             log_f32_slice(&x, &mut o);
             false

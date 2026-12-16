@@ -69,8 +69,15 @@ pub fn broadcast_apply<T: Copy>(
     mut f: impl FnMut(usize, T),
 ) -> Result<()> {
     let eff = broadcast_effective_strides(src_shape, out_shape)?;
+    if out_shape.contains(&0) {
+        return Ok(());
+    }
     let out_rank = out_shape.len();
-    let n = numel(out_shape);
+    let n = onnx_runtime_ir::checked_numel(out_shape).ok_or_else(|| {
+        EpError::KernelFailed(format!(
+            "broadcast output shape {out_shape:?} overflows dense element count; reduce tensor dimensions"
+        ))
+    })?;
     if n == 0 {
         return Ok(());
     }
