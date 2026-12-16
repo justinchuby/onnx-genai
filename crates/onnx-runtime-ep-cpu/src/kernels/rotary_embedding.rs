@@ -82,8 +82,8 @@ fn rotary_min_units_per_task(unit_elems: usize) -> usize {
 //
 //     real = cos*x1 - sin*x2      imag = sin*x1 + cos*x2
 //
-// The AVX2 arms deliberately use separate `_mm256_mul_ps` + `_mm256_sub_ps` /
-// `_mm256_add_ps` rather than FMA. FMA would drop the intermediate rounding of
+// Both AVX2 and NEON arms deliberately use separate multiply and add/sub
+// instructions rather than FMA. FMA would drop the intermediate rounding of
 // `cos*x1`, which makes the vector and scalar tails disagree in the last ulp on
 // the same tensor - a parity failure that is a nuisance to chase and buys
 // nothing here, because this kernel is bandwidth-bound (8 bytes moved per 3
@@ -102,18 +102,33 @@ fn rotate_split_half(
     sin_row: &[f32],
 ) {
     let half = lo_out.len();
-    debug_assert_eq!(hi_out.len(), half);
-    debug_assert!(lo_in.len() >= half && hi_in.len() >= half);
-    debug_assert!(cos_row.len() >= half && sin_row.len() >= half);
+    assert_eq!(hi_out.len(), half);
+    assert!(lo_in.len() >= half && hi_in.len() >= half);
+    assert!(cos_row.len() >= half && sin_row.len() >= half);
 
-    let mut k = 0;
-    #[cfg(target_arch = "x86_64")]
-    if vector_rotation_available() {
-        // SAFETY: guarded by the runtime AVX2 probe (the arms use no FMA and
-        // no AVX-512); every slice is asserted at least `half` long and the
-        // loop reads 8 lanes at a time only while `k + 8 <= half`.
-        k = unsafe { avx2::split_half(lo_in, hi_in, lo_out, hi_out, cos_row, sin_row, half) };
-    }
+    let mut k = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if vector_rotation_available() {
+                // SAFETY: guarded by the runtime AVX2 probe (the arms use no FMA and
+                // no AVX-512); every slice is asserted at least `half` long and the
+                // loop reads 8 lanes at a time only while `k + 8 <= half`.
+                unsafe { avx2::split_half(lo_in, hi_in, lo_out, hi_out, cos_row, sin_row, half) }
+            } else {
+                0
+            }
+        }
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        {
+            // SAFETY: NEON is baseline on AArch64; every slice is asserted at least
+            // `half` long and the vector loops stay within `half`.
+            unsafe { neon::split_half(lo_in, hi_in, lo_out, hi_out, cos_row, sin_row, half) }
+        }
+        #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri)))))]
+        {
+            0
+        }
+    };
     while k < half {
         let (cos, sin) = (cos_row[k], sin_row[k]);
         let (x1, x2) = (lo_in[k], hi_in[k]);
@@ -127,18 +142,33 @@ fn rotate_split_half(
 #[inline]
 fn rotate_interleaved(src: &[f32], dst: &mut [f32], cos_row: &[f32], sin_row: &[f32]) {
     let half = dst.len() / 2;
-    debug_assert!(src.len() >= 2 * half);
-    debug_assert!(cos_row.len() >= half && sin_row.len() >= half);
+    assert!(src.len() >= 2 * half);
+    assert!(cos_row.len() >= half && sin_row.len() >= half);
 
-    let mut k = 0;
-    #[cfg(target_arch = "x86_64")]
-    if vector_rotation_available() {
-        // SAFETY: guarded by the runtime AVX2 probe (the arms use no FMA and
-        // no AVX-512); the vector loop reads and writes `2 * 8` lanes only
-        // while `k + 8 <= half`, and `src`/`dst` are asserted at least
-        // `2 * half` long.
-        k = unsafe { avx2::interleaved(src, dst, cos_row, sin_row, half) };
-    }
+    let mut k = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if vector_rotation_available() {
+                // SAFETY: guarded by the runtime AVX2 probe (the arms use no FMA and
+                // no AVX-512); the vector loop reads and writes `2 * 8` lanes only
+                // while `k + 8 <= half`, and `src`/`dst` are asserted at least
+                // `2 * half` long.
+                unsafe { avx2::interleaved(src, dst, cos_row, sin_row, half) }
+            } else {
+                0
+            }
+        }
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        {
+            // SAFETY: NEON is baseline on AArch64; `src`/`dst` are asserted at
+            // least `2 * half` long and `cos_row`/`sin_row` at least `half`.
+            unsafe { neon::interleaved(src, dst, cos_row, sin_row, half) }
+        }
+        #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri)))))]
+        {
+            0
+        }
+    };
     while k < half {
         let (cos, sin) = (cos_row[k], sin_row[k]);
         let (x1, x2) = (src[2 * k], src[2 * k + 1]);
@@ -235,6 +265,96 @@ mod avx2 {
                 _mm256_storeu_ps(dst.as_mut_ptr().add(2 * k), _mm256_unpacklo_ps(rp, ip));
                 _mm256_storeu_ps(dst.as_mut_ptr().add(2 * k + 8), _mm256_unpackhi_ps(rp, ip));
                 k += 8;
+            }
+            k
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+mod neon {
+    use std::arch::aarch64::*;
+
+    /// Baseline NEON split-half rotation: 8 pairs per unrolled iteration, then
+    /// 4 pairs, leaving the `< 4` tail to the scalar loop. Uses separate
+    /// multiply and add/sub so every lane is bit-identical to the scalar loop.
+    ///
+    /// # Safety
+    /// Caller guarantees every slice holds at least `half` elements.
+    pub(super) unsafe fn split_half(
+        lo_in: &[f32],
+        hi_in: &[f32],
+        lo_out: &mut [f32],
+        hi_out: &mut [f32],
+        cos_row: &[f32],
+        sin_row: &[f32],
+        half: usize,
+    ) -> usize {
+        unsafe {
+            let mut k = 0;
+            while k + 8 <= half {
+                let c0 = vld1q_f32(cos_row.as_ptr().add(k));
+                let c1 = vld1q_f32(cos_row.as_ptr().add(k + 4));
+                let s0 = vld1q_f32(sin_row.as_ptr().add(k));
+                let s1 = vld1q_f32(sin_row.as_ptr().add(k + 4));
+                let x1_0 = vld1q_f32(lo_in.as_ptr().add(k));
+                let x1_1 = vld1q_f32(lo_in.as_ptr().add(k + 4));
+                let x2_0 = vld1q_f32(hi_in.as_ptr().add(k));
+                let x2_1 = vld1q_f32(hi_in.as_ptr().add(k + 4));
+                let real0 = vsubq_f32(vmulq_f32(c0, x1_0), vmulq_f32(s0, x2_0));
+                let real1 = vsubq_f32(vmulq_f32(c1, x1_1), vmulq_f32(s1, x2_1));
+                let imag0 = vaddq_f32(vmulq_f32(s0, x1_0), vmulq_f32(c0, x2_0));
+                let imag1 = vaddq_f32(vmulq_f32(s1, x1_1), vmulq_f32(c1, x2_1));
+                vst1q_f32(lo_out.as_mut_ptr().add(k), real0);
+                vst1q_f32(lo_out.as_mut_ptr().add(k + 4), real1);
+                vst1q_f32(hi_out.as_mut_ptr().add(k), imag0);
+                vst1q_f32(hi_out.as_mut_ptr().add(k + 4), imag1);
+                k += 8;
+            }
+            while k + 4 <= half {
+                let c = vld1q_f32(cos_row.as_ptr().add(k));
+                let s = vld1q_f32(sin_row.as_ptr().add(k));
+                let x1 = vld1q_f32(lo_in.as_ptr().add(k));
+                let x2 = vld1q_f32(hi_in.as_ptr().add(k));
+                let real = vsubq_f32(vmulq_f32(c, x1), vmulq_f32(s, x2));
+                let imag = vaddq_f32(vmulq_f32(s, x1), vmulq_f32(c, x2));
+                vst1q_f32(lo_out.as_mut_ptr().add(k), real);
+                vst1q_f32(hi_out.as_mut_ptr().add(k), imag);
+                k += 4;
+            }
+            k
+        }
+    }
+
+    /// Baseline NEON interleaved rotation: 4 pairs (8 floats) per iteration
+    /// via `vuzp1q_f32`/`vuzp2q_f32` de-interleave and `vzip1q_f32`/`vzip2q_f32`
+    /// re-interleave. Uses separate multiply and add/sub for bit-exact parity
+    /// with scalar.
+    ///
+    /// # Safety
+    /// Caller guarantees `src`/`dst` hold at least `2 * half` elements and
+    /// `cos_row`/`sin_row` at least `half`.
+    pub(super) unsafe fn interleaved(
+        src: &[f32],
+        dst: &mut [f32],
+        cos_row: &[f32],
+        sin_row: &[f32],
+        half: usize,
+    ) -> usize {
+        unsafe {
+            let mut k = 0;
+            while k + 4 <= half {
+                let a = vld1q_f32(src.as_ptr().add(2 * k));
+                let b = vld1q_f32(src.as_ptr().add(2 * k + 4));
+                let x1 = vuzp1q_f32(a, b);
+                let x2 = vuzp2q_f32(a, b);
+                let c = vld1q_f32(cos_row.as_ptr().add(k));
+                let s = vld1q_f32(sin_row.as_ptr().add(k));
+                let real = vsubq_f32(vmulq_f32(c, x1), vmulq_f32(s, x2));
+                let imag = vaddq_f32(vmulq_f32(s, x1), vmulq_f32(c, x2));
+                vst1q_f32(dst.as_mut_ptr().add(2 * k), vzip1q_f32(real, imag));
+                vst1q_f32(dst.as_mut_ptr().add(2 * k + 4), vzip2q_f32(real, imag));
+                k += 4;
             }
             k
         }
@@ -1048,6 +1168,84 @@ mod tests {
 
         for (a, b) in out_std.to_f32().iter().zip(out_contrib.to_f32().iter()) {
             assert!((a - b).abs() < 1e-6, "contrib {b} != standard {a}");
+        }
+    }
+
+    #[test]
+    fn simd_rotation_bit_exact_across_tail_lengths_and_edge_values() {
+        let edge_pool = [
+            0.0f32,
+            -0.0,
+            1.0,
+            -1.0,
+            1e-38,
+            -1e-38,
+            1e18,
+            -1e18,
+            0.375,
+            -0.625,
+            f32::NAN,
+        ];
+        for half in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 32, 64, 65] {
+            let lo_in: Vec<f32> = (0..half).map(|i| edge_pool[i % edge_pool.len()]).collect();
+            let hi_in: Vec<f32> = (0..half)
+                .map(|i| edge_pool[(i * 3 + 1) % edge_pool.len()])
+                .collect();
+            let cos_row: Vec<f32> = (0..half).map(|i| (i as f32 * 0.13).cos()).collect();
+            let sin_row: Vec<f32> = (0..half).map(|i| (i as f32 * 0.13).sin()).collect();
+
+            let mut lo_got = vec![0.0f32; half];
+            let mut hi_got = vec![0.0f32; half];
+            rotate_split_half(&lo_in, &hi_in, &mut lo_got, &mut hi_got, &cos_row, &sin_row);
+
+            let mut inter_in = Vec::with_capacity(2 * half);
+            for k in 0..half {
+                inter_in.push(lo_in[k]);
+                inter_in.push(hi_in[k]);
+            }
+            let mut inter_got = vec![0.0f32; 2 * half];
+            rotate_interleaved(&inter_in, &mut inter_got, &cos_row, &sin_row);
+
+            for k in 0..half {
+                let want_real = cos_row[k] * lo_in[k] - sin_row[k] * hi_in[k];
+                let want_imag = sin_row[k] * lo_in[k] + cos_row[k] * hi_in[k];
+                if want_real.is_nan() {
+                    assert!(lo_got[k].is_nan(), "split real NaN at half={half} k={k}");
+                    assert!(
+                        inter_got[2 * k].is_nan(),
+                        "interleaved real NaN at half={half} k={k}"
+                    );
+                } else {
+                    assert_eq!(
+                        lo_got[k].to_bits(),
+                        want_real.to_bits(),
+                        "split real mismatch at half={half} k={k}"
+                    );
+                    assert_eq!(
+                        inter_got[2 * k].to_bits(),
+                        want_real.to_bits(),
+                        "interleaved real mismatch at half={half} k={k}"
+                    );
+                }
+                if want_imag.is_nan() {
+                    assert!(hi_got[k].is_nan(), "split imag NaN at half={half} k={k}");
+                    assert!(
+                        inter_got[2 * k + 1].is_nan(),
+                        "interleaved imag NaN at half={half} k={k}"
+                    );
+                } else {
+                    assert_eq!(
+                        hi_got[k].to_bits(),
+                        want_imag.to_bits(),
+                        "split imag mismatch at half={half} k={k}"
+                    );
+                    assert_eq!(
+                        inter_got[2 * k + 1].to_bits(),
+                        want_imag.to_bits(),
+                        "interleaved imag mismatch at half={half} k={k}"
+                    );
+                }
+            }
         }
     }
 }
