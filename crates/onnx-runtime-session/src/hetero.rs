@@ -1740,18 +1740,45 @@ impl HeterogeneousExecutor {
         })?);
         let mut destination =
             ResidentValue::allocate(to_ep, source.dtype, source.shape.clone(), owner)?;
-        let bytes = source.buffer().len();
-        if transfer.to.device_type == DeviceType::Cpu && transfer.from != transfer.to {
+        let logical_bytes = source
+            .shape
+            .iter()
+            .try_fold(1usize, |product, &extent| product.checked_mul(extent))
+            .and_then(|elements| source.dtype.checked_storage_bytes(elements))
+            .ok_or_else(|| SessionError::ShapeOverflow {
+                value: format!("heterogeneous boundary value {}", value.0),
+                dims: source.shape.clone(),
+            })?;
+        if logical_bytes == 0 {
+            // Zero-element tensors allocate a 1-byte backing placeholder; do
+            // not read or transfer that uninitialized dummy byte.
+        } else if transfer.to.device_type == DeviceType::Cpu && transfer.from != transfer.to {
             let dst = destination.buffer_mut();
+            if dst.len() < logical_bytes {
+                return Err(SessionError::Internal(format!(
+                    "device-to-host transfer destination has {} bytes, expected at least {logical_bytes}",
+                    dst.len()
+                )));
+            }
+            let ptr = dst.as_mut_ptr().cast::<std::mem::MaybeUninit<u8>>();
+            if ptr.is_null() {
+                return Err(SessionError::Internal(
+                    "device-to-host transfer destination pointer is null".into(),
+                ));
+            }
             // SAFETY: the destination EP allocated `dst`, its device is
-            // host-accessible, and the mutable borrow is exclusive for `bytes`.
-            let host =
-                unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), bytes) };
-            source.owner.copy_to_host(source.buffer(), host)?;
+            // host-accessible, and the mutable borrow is exclusive for
+            // `logical_bytes`. `copy_to_host_uninit` stays sound on
+            // uninitialized `HostAllocator` buffers.
+            let host = unsafe { std::slice::from_raw_parts_mut(ptr, logical_bytes) };
+            source.owner.copy_to_host_uninit(source.buffer(), host)?;
         } else {
             let destination_owner = Arc::clone(&destination.owner);
-            let fence =
-                destination_owner.copy_async(source.buffer(), destination.buffer_mut(), bytes)?;
+            let fence = destination_owner.copy_async(
+                source.buffer(),
+                destination.buffer_mut(),
+                logical_bytes,
+            )?;
             destination_owner.wait_fence(&fence)?;
         }
         residents.insert((value, to_ep), destination);
