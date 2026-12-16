@@ -805,7 +805,7 @@ pub(super) mod simd_row {
     }
 
     #[inline]
-    fn row_sum(values: &[f32]) -> f32 {
+    pub(in crate::kernels) fn row_sum(values: &[f32]) -> f32 {
         if values.is_empty() {
             return 0.0;
         }
