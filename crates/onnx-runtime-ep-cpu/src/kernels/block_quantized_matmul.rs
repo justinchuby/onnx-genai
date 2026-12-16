@@ -1812,7 +1812,7 @@ pub(super) fn linear_packed_prepared(
     scratch: &mut ProjectionScratch<'_>,
     output: &mut [f32],
 ) -> Result<()> {
-    if fused_fp32::available() {
+    if fused_fp32::available_for(format) {
         return fused_fp32::linear_packed_prepared_fused(
             format,
             packed,
@@ -1868,7 +1868,7 @@ fn linear_packed_grouped(
     out_features: usize,
     bias: Option<&[f32]>,
 ) -> Result<Vec<f32>> {
-    if fused_fp32::available() {
+    if fused_fp32::available_for(format) {
         let plan = projection_plan();
         let [cols, dec] = plan.workspace_elements(rows, in_features, out_features)?;
         let mut backing = vec![0.0f32; cols + dec];
@@ -2051,8 +2051,8 @@ pub(super) unsafe fn project_col_strip_serial(
     if rows == 0 || col_len == 0 {
         return Ok(());
     }
-    if fused_fp32::available() {
-        // SAFETY: `fused_fp32::available()` is true and caller verified `dst_ptr` bounds.
+    if fused_fp32::available_for(format) {
+        // SAFETY: `fused_fp32::available_for(format)` is true and caller verified `dst_ptr` bounds.
         unsafe {
             fused_fp32::project_col_strip_avx2(
                 format,
@@ -2073,18 +2073,19 @@ pub(super) unsafe fn project_col_strip_serial(
     }
 
     if in_features == 0 {
+        let bias_strip = bias.map(|b| &b[col_start..col_start + col_len]);
         for r in 0..rows {
-            // SAFETY: caller verified `dst_ptr` bounds.
-            let dst_row = unsafe {
-                std::slice::from_raw_parts_mut(
-                    dst_ptr.add(r * dst_stride + dst_col_offset),
-                    col_len,
-                )
-            };
-            if let Some(b) = bias {
-                dst_row.copy_from_slice(&b[col_start..col_start + col_len]);
-            } else {
-                dst_row.fill(0.0);
+            // SAFETY: caller verified `dst_ptr` owns `dst_col_offset..+col_len` per row;
+            // `bias_strip` is bounds-checked above and raw-pointer writes keep uninit destinations sound.
+            unsafe {
+                let row_ptr = dst_ptr.add(r * dst_stride + dst_col_offset);
+                if let Some(strip) = bias_strip {
+                    std::ptr::copy_nonoverlapping(strip.as_ptr(), row_ptr, col_len);
+                } else {
+                    for c in 0..col_len {
+                        row_ptr.add(c).write(0.0);
+                    }
+                }
             }
         }
         return Ok(());
@@ -2112,12 +2113,13 @@ pub(super) unsafe fn project_col_strip_serial(
         let col = col_start + local_c;
         decode_row(col, w_buf)?;
         super::matmul::gemm_bt_serial(input, w_buf, col_out, rows, in_features, 1)?;
-        let b_val = bias.map_or(0.0, |b| b[col]);
+        let b_val = bias.map(|b| b[col]);
         let dst_c = dst_col_offset + local_c;
         for (r, &val) in col_out.iter().enumerate() {
+            let out = if let Some(b) = b_val { val + b } else { val };
             // SAFETY: caller verified `dst_ptr` owns `r * dst_stride + dst_c`.
             unsafe {
-                *dst_ptr.add(r * dst_stride + dst_c) = val + b_val;
+                dst_ptr.add(r * dst_stride + dst_c).write(out);
             }
         }
     }
