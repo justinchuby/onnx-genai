@@ -92,6 +92,14 @@ pub struct ImportOptions {
     pub artifact_name: Option<String>,
     /// Optional per-state metadata hints keyed by PyTorch FQN or state port name.
     pub state_hints: BTreeMap<String, StateHint>,
+    /// Opt in to zero-copy memory-mapped weight loading for on-disk uncompressed (`STORED`),
+    /// little-endian, contiguous, zero-offset `.pt2` entries (`WeightRef::External`).
+    ///
+    /// Default is `false` so `import_pt2` produces self-contained owned inline weights that remain
+    /// valid even if the `.pt2` file is deleted or modified after import. When `true`, callers
+    /// must keep the backing `.pt2` file unchanged on disk for the lifetime of the imported
+    /// `WeightStore` and any session built from it.
+    pub zero_copy_mmap: bool,
 }
 
 impl Default for ImportOptions {
@@ -103,6 +111,7 @@ impl Default for ImportOptions {
             metadata_policy: MetadataPolicy::Auto,
             artifact_name: None,
             state_hints: BTreeMap::new(),
+            zero_copy_mmap: false,
         }
     }
 }
@@ -190,19 +199,47 @@ pub fn list_pt2_models_bytes(bytes: &[u8]) -> Result<Vec<String>> {
 
 /// Import a `.pt2` archive from disk into ONNX IR (and optional `InferenceMetadata`).
 pub fn import_pt2(path: impl AsRef<Path>, options: &ImportOptions) -> Result<ImportedProgram> {
-    let mut archive = Pt2Archive::open(path)?;
-    import_from_archive(&mut archive, options)
+    let path_ref = path.as_ref();
+    if options.zero_copy_mmap {
+        let mut weights = WeightStore::new();
+        weights
+            .map_external(path_ref)
+            .map_err(|err| ImportError::InvalidArchive {
+                reason: format!(
+                    "failed to memory-map `.pt2` archive '{}' for zero-copy import: {err}",
+                    path_ref.display()
+                ),
+                suggestion: "Ensure the `.pt2` file exists and is readable on disk, or set `ImportOptions::zero_copy_mmap = false`.".to_string(),
+            })?;
+        // Parse the ZIP container directly from the exact immutable mmap backing held by
+        // `WeightStore`, avoiding any second open or pathname TOCTOU race.
+        let retained = weights.retained_external_mappings().next().ok_or_else(|| {
+            ImportError::InvalidArchive {
+                reason: format!(
+                    "WeightStore did not retain an external mapping for '{}'",
+                    path_ref.display()
+                ),
+                suggestion: "Retry with `ImportOptions::zero_copy_mmap = false`.".to_string(),
+            }
+        })?;
+        let mut archive = Pt2Archive::from_mapped_bytes(path_ref, retained.bytes())?;
+        return import_from_archive(&mut archive, options, weights, true);
+    }
+    let mut archive = Pt2Archive::open(path_ref)?;
+    import_from_archive(&mut archive, options, WeightStore::new(), false)
 }
 
 /// Import a `.pt2` archive from in-memory bytes into ONNX IR (and optional `InferenceMetadata`).
 pub fn import_pt2_bytes(bytes: &[u8], options: &ImportOptions) -> Result<ImportedProgram> {
     let mut archive = Pt2Archive::from_bytes(bytes)?;
-    import_from_archive(&mut archive, options)
+    import_from_archive(&mut archive, options, WeightStore::new(), false)
 }
 
 fn import_from_archive<R: Read + Seek>(
     archive: &mut Pt2Archive<R>,
     options: &ImportOptions,
+    weights: WeightStore,
+    zero_copy_mmap: bool,
 ) -> Result<ImportedProgram> {
     let model_name = archive.resolve_model_name(options.model_name.as_deref())?;
     let ep = archive.load_exported_program(&model_name)?;
@@ -212,8 +249,15 @@ fn import_from_archive<R: Read + Seek>(
     let mut graph = Graph::new();
     graph.name = model_name.clone();
 
-    let mut prepared =
-        signature::analyze_and_prepare(&mut graph, &ep, archive, &weights_cfg, &constants_cfg)?;
+    let mut prepared = signature::analyze_and_prepare(
+        &mut graph,
+        &ep,
+        archive,
+        &weights_cfg,
+        &constants_cfg,
+        weights,
+        zero_copy_mmap,
+    )?;
 
     {
         let mut builder = builder::IrBuilder::new(&mut graph);

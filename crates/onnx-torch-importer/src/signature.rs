@@ -211,6 +211,8 @@ pub(crate) fn analyze_and_prepare<R: Read + Seek>(
     archive: &mut Pt2Archive<R>,
     weights_cfg: &PayloadConfig,
     constants_cfg: &PayloadConfig,
+    mut weights: WeightStore,
+    zero_copy_mmap: bool,
 ) -> Result<PreparedSignature> {
     // Stamp ONNX IR version 14 (>= 4 for overridable initializer inputs) and opset 29.
     graph.ir_version = Some(DEFAULT_IMPORT_IR_VERSION);
@@ -305,8 +307,6 @@ pub(crate) fn analyze_and_prepare<R: Read + Seek>(
     let mut num_buffers = 0usize;
     let mut num_tensor_constants = 0usize;
     let mut user_input_index = 0usize;
-    let mut weights = WeightStore::new();
-    let mut mapped_archive = false;
 
     // 3. Process input_specs.
     let fx_graph = &ep.graph_module.graph;
@@ -364,8 +364,8 @@ pub(crate) fn analyze_and_prepare<R: Read + Seek>(
                 } else {
                     let (wref, dtype, dims) = load_weight_ref_or_inline(
                         archive,
-                        &mut weights,
-                        &mut mapped_archive,
+                        &weights,
+                        zero_copy_mmap,
                         weights_cfg,
                         constants_cfg,
                         true,
@@ -441,8 +441,8 @@ pub(crate) fn analyze_and_prepare<R: Read + Seek>(
                 } else {
                     let (wref, dtype, dims) = load_weight_ref_or_inline(
                         archive,
-                        &mut weights,
-                        &mut mapped_archive,
+                        &weights,
+                        zero_copy_mmap,
                         weights_cfg,
                         constants_cfg,
                         true,
@@ -464,8 +464,8 @@ pub(crate) fn analyze_and_prepare<R: Read + Seek>(
             InputSpec::TensorConstant(spec) => {
                 let (wref, dtype, dims) = load_weight_ref_or_inline(
                     archive,
-                    &mut weights,
-                    &mut mapped_archive,
+                    &weights,
+                    zero_copy_mmap,
                     weights_cfg,
                     constants_cfg,
                     false,
@@ -818,8 +818,8 @@ fn resolve_output_value(
 #[allow(clippy::too_many_arguments)]
 fn load_weight_ref_or_inline<R: Read + Seek>(
     archive: &mut Pt2Archive<R>,
-    weights: &mut WeightStore,
-    mapped_archive: &mut bool,
+    weights: &WeightStore,
+    zero_copy_mmap: bool,
     weights_cfg: &PayloadConfig,
     constants_cfg: &PayloadConfig,
     prefer_weights: bool,
@@ -852,27 +852,16 @@ fn load_weight_ref_or_inline<R: Read + Seek>(
         });
     };
 
-    if let Some(span) = archive.try_locate_zero_copy_payload(base_dir, fqn, meta)?
+    if zero_copy_mmap
+        && let Some(span) = archive.try_locate_zero_copy_payload(base_dir, fqn, meta)?
         && let (Ok(offset), Ok(tensor_length), Ok(entry_length)) = (
             usize::try_from(span.data_offset),
             usize::try_from(span.tensor_length),
             usize::try_from(span.entry_length),
         )
     {
-        if !*mapped_archive {
-            weights
-                .map_external(&span.path)
-                .map_err(|err| ImportError::InvalidArchive {
-                    reason: format!(
-                        "failed to memory-map `.pt2` archive '{}' for zero-copy weights: {err}",
-                        span.path.display()
-                    ),
-                    suggestion: "Ensure the `.pt2` file remains readable on disk during import."
-                        .to_string(),
-                })?;
-            *mapped_archive = true;
-        }
-        // Verify ZIP CRC32 directly against the mmap'd entry span without allocating a heap copy.
+        // Verify ZIP CRC32 directly against the already-mapped immutable backing held by
+        // `weights` (the exact same backing parsed by `archive`) without allocating a heap copy.
         let crc_probe = WeightRef::External {
             path: span.path.clone(),
             offset,

@@ -96,6 +96,15 @@ impl<'a> Pt2Archive<Cursor<&'a [u8]>> {
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self> {
         Self::new(Cursor::new(bytes))
     }
+
+    /// Open a `.pt2` archive backed by an already memory-mapped immutable file slice from
+    /// `WeightStore`, preserving `source_path` so Central Directory parsing and external weight
+    /// references share the exact same mapping without reopening the path.
+    pub(crate) fn from_mapped_bytes(path: impl AsRef<Path>, bytes: &'a [u8]) -> Result<Self> {
+        let mut archive = Self::new(Cursor::new(bytes))?;
+        archive.source_path = Some(path.as_ref().to_path_buf());
+        Ok(archive)
+    }
 }
 
 impl<R: Read + Seek> Pt2Archive<R> {
@@ -526,20 +535,19 @@ impl<R: Read + Seek> Pt2Archive<R> {
     }
 }
 
-/// Verify an expected IEEE CRC32 checksum directly against an already-mapped byte slice.
+/// Verify an expected IEEE CRC32 checksum directly against a byte slice (including `0`, which is
+/// a valid CRC32 value for empty and specific non-empty payloads).
 pub(crate) fn verify_crc32_slice(label: &str, expected_crc32: u32, bytes: &[u8]) -> Result<()> {
-    if expected_crc32 != 0 {
-        let actual_crc = crc32_ieee(bytes);
-        if actual_crc != expected_crc32 {
-            return Err(ImportError::InvalidArchive {
-                reason: format!(
-                    "CRC32 checksum mismatch for entry '{label}': expected 0x{expected_crc32:08x}, computed 0x{actual_crc:08x}"
-                ),
-                suggestion:
-                    "The `.pt2` archive payload is corrupted; re-export or re-download the archive."
-                        .to_string(),
-            });
-        }
+    let actual_crc = crc32_ieee(bytes);
+    if actual_crc != expected_crc32 {
+        return Err(ImportError::InvalidArchive {
+            reason: format!(
+                "CRC32 checksum mismatch for entry '{label}': expected 0x{expected_crc32:08x}, computed 0x{actual_crc:08x}"
+            ),
+            suggestion:
+                "The `.pt2` archive payload is corrupted; re-export or re-download the archive."
+                    .to_string(),
+        });
     }
     Ok(())
 }
@@ -1306,20 +1314,7 @@ fn read_entry_bytes<R: Read + Seek>(
         }
     };
 
-    if entry.crc32 != 0 {
-        let actual_crc = crc32_ieee(&decoded);
-        if actual_crc != entry.crc32 {
-            return Err(ImportError::InvalidArchive {
-                reason: format!(
-                    "CRC32 checksum mismatch for entry '{normalized_key}': expected 0x{:08x}, computed 0x{actual_crc:08x}",
-                    entry.crc32
-                ),
-                suggestion:
-                    "The `.pt2` archive payload is corrupted; re-export or re-download the archive."
-                        .to_string(),
-            });
-        }
-    }
+    verify_crc32_slice(normalized_key, entry.crc32, &decoded)?;
 
     Ok(decoded)
 }

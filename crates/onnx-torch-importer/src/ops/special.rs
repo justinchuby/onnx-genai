@@ -543,16 +543,12 @@ fn emit_ndtri(builder: &mut IrBuilder<'_>, x: ValueId) -> Result<ValueId> {
     let sqrt_2pi = builder.const_scalar((2.0 * PI).sqrt(), dt)?;
     let central = builder.mul(sum_c, sqrt_2pi);
 
-    let tiny = builder.const_scalar(
-        if dt == DataType::Float64 {
-            1e-300
-        } else {
-            1e-35
-        },
-        dt,
-    )?;
-    let tail_lo = builder.max2(y, tiny);
-    let tail_y = builder.min2(tail_lo, exp_m2_v);
+    // Only substitute a safe placeholder on invalid/endpoint inputs (`y <= 0` or `y > exp(-2)`);
+    // never clamp valid tiny positive values like `1e-40`!
+    let y_gt_0 = builder.greater(y, zero);
+    let y_le_em2 = builder.less_or_equal(y, exp_m2_v);
+    let valid_tail = builder.and(y_gt_0, y_le_em2);
+    let tail_y = builder.where_op(valid_tail, y, exp_m2_v);
     let neg2 = builder.const_scalar(-2.0, dt)?;
     let log_y = builder.log(tail_y);
     let v_2 = builder.mul(log_y, neg2);
@@ -915,11 +911,15 @@ fn emit_bessel_k(
 ) -> Result<ValueId> {
     let dt = builder.dtype(x);
     let zero = builder.const_scalar(0.0, dt)?;
+    let one = builder.const_scalar(1.0, dt)?;
     let two = builder.const_scalar(2.0, dt)?;
+    let ln2 = builder.const_scalar(LN_2, dt)?;
     let nan_v = builder.const_scalar(f64::NAN, dt)?;
     let pos_inf = builder.const_scalar(f64::INFINITY, dt)?;
-    let v_40 = builder.const_scalar(1e-30, dt)?;
-    let safe_x = builder.max2(x, v_40);
+    // Preserve valid tiny positive inputs (like 1e-40) without clamping; only substitute a safe
+    // placeholder when `x <= 0` (which is overwritten by +inf / NaN below).
+    let x_pos = builder.greater(x, zero);
+    let safe_x = builder.where_op(x_pos, x, one);
     let small_x = builder.min2(safe_x, two);
     let large_x = builder.max2(safe_x, two);
 
@@ -940,7 +940,9 @@ fn emit_bessel_k(
             ],
         )?;
         let i0_s = emit_bessel_i(builder, small_x, 0, false)?;
-        let log_t = builder.log(t);
+        // Compute log(x / 2) as log(x) - log(2) so tiny positive x never underflows before log.
+        let log_sx = builder.log(small_x);
+        let log_t = builder.sub(log_sx, ln2);
         let v_41 = builder.mul(log_t, i0_s);
         let k0_s = builder.sub(p, v_41);
         let sm = if scaled {
@@ -984,7 +986,8 @@ fn emit_bessel_k(
             ],
         )?;
         let i1_s = emit_bessel_i(builder, small_x, 1, false)?;
-        let log_t = builder.log(t);
+        let log_sx = builder.log(small_x);
+        let log_t = builder.sub(log_sx, ln2);
         let v_44 = builder.mul(log_t, i1_s);
         let v_45 = builder.div(p, small_x);
         let k1_s = builder.add(v_44, v_45);
@@ -1146,46 +1149,63 @@ fn emit_digamma(builder: &mut IrBuilder<'_>, x: ValueId) -> Result<ValueId> {
     Ok(builder.where_op(eq0, v_67, res))
 }
 
-/// Hurwitz zeta `zeta(s, q)` computed in Float64 via 10-step recurrence shift + Euler-Maclaurin
-/// (compact, loop-free, accurate to ~1e-12 across standard domains).
-fn emit_zeta(builder: &mut IrBuilder<'_>, s_in: ValueId, q_in: ValueId) -> Result<ValueId> {
-    let s = builder.cast(s_in, DataType::Float64);
-    let q = builder.cast(q_in, DataType::Float64);
-    let zero = builder.const_f64(0.0);
-    let half = builder.const_f64(0.5);
-    let one = builder.const_f64(1.0);
-    let nan_v = builder.const_f64(f64::NAN);
-    let inf_v = builder.const_f64(f64::INFINITY);
+/// Hurwitz zeta `zeta(s, q)` computed in Float64: dynamically shifts any negative non-integer
+/// `q` via `Loop` until `q + k > 0` (0 iterations when `q > 0`), then applies a 12-term direct
+/// sum + Euler-Maclaurin tail.
+fn emit_zeta(ctx: &mut LoweringCtx<'_, '_>, s_in: ValueId, q_in: ValueId) -> Result<ValueId> {
+    let dt = DataType::Float64;
+    let s_raw = ctx.builder.cast(s_in, dt);
+    let q_raw = ctx.builder.cast(q_in, dt);
+    let zero = ctx.builder.const_f64(0.0);
+    let half = ctx.builder.const_f64(0.5);
+    let one = ctx.builder.const_f64(1.0);
+    let nan_v = ctx.builder.const_f64(f64::NAN);
+    let inf_v = ctx.builder.const_f64(f64::INFINITY);
 
-    let q_fl = builder.floor(q);
-    let s_fl = builder.floor(s);
-    let v_68 = builder.greater(q, zero);
-    let v_69 = builder.equal(q, q_fl);
-    let v_70 = builder.not(v_69);
-    let v_71 = builder.equal(s, s_fl);
-    let v_72 = builder.and(v_70, v_71);
-    let valid_q = builder.or(v_68, v_72);
-    let v_73 = builder.greater(s, one);
-    let valid = builder.and(v_73, valid_q);
-    let safe_q = builder.where_op(valid, q, one);
-    let neg_s = builder.neg(s);
+    // Broadcast `s` and `q` to their common shape so loop carries have a single static rank/shape.
+    let q_sh = ctx.builder.shape(q_raw, None, None);
+    let q_zeros = ctx.builder.constant_of_shape(q_sh, 0.0, dt)?;
+    let s = ctx.builder.add(s_raw, q_zeros);
+    let common_sh = ctx.builder.shape(s, None, None);
+    let q = ctx.builder.expand(q_raw, common_sh);
 
-    // Sum first M=12 terms `sum_{k=0}^{11} (q + k)^(-s)` then Euler-Maclaurin tail from `a = q + 12`.
-    let mut total = builder.const_f64(0.0);
+    let q_fl = ctx.builder.floor(q);
+    let s_fl = ctx.builder.floor(s);
+    let v_68 = ctx.builder.greater(q, zero);
+    let v_69 = ctx.builder.equal(q, q_fl);
+    let v_70 = ctx.builder.not(v_69);
+    let v_71 = ctx.builder.equal(s, s_fl);
+    let v_72 = ctx.builder.and(v_70, v_71);
+    let valid_q = ctx.builder.or(v_68, v_72);
+    let v_73 = ctx.builder.greater(s, one);
+    let valid = ctx.builder.and(v_73, valid_q);
+    let init_q = ctx.builder.where_op(valid, q, one);
+    let neg_s = ctx.builder.neg(s);
+
+    // Dynamically shift negative non-integer `q` by +1 until `cur_q > 0`, accumulating `cur_q^(-s)`.
+    // For positive `q`, `init_cond` is false and the loop runs 0 iterations.
+    let q_le_0 = ctx.builder.less_or_equal(init_q, zero);
+    let init_active = ctx.builder.and(valid, q_le_0);
+    let init_sum = ctx.builder.constant_of_shape(common_sh, 0.0, dt)?;
+    let (safe_q, neg_shift_sum) =
+        run_zeta_shift_loop(ctx, s, neg_s, init_q, init_sum, init_active)?;
+
+    // Sum first M=12 terms `sum_{k=0}^{11} (safe_q + k)^(-s)` then Euler-Maclaurin tail from `a = safe_q + 12`.
+    let mut total = neg_shift_sum;
     for k in 0..12 {
-        let kv = builder.const_f64(k as f64);
-        let base = builder.add(safe_q, kv);
-        let term = builder.pow(base, neg_s);
-        total = builder.add(total, term);
+        let kv = ctx.builder.const_f64(k as f64);
+        let base = ctx.builder.add(safe_q, kv);
+        let term = ctx.builder.pow(base, neg_s);
+        total = ctx.builder.add(total, term);
     }
-    let v_74 = builder.const_f64(12.0);
-    let a = builder.add(safe_q, v_74);
-    let mut last = builder.pow(a, neg_s);
-    let s_m_1 = builder.sub(s, one);
-    let v_75 = builder.div(a, s_m_1);
-    let v_76 = builder.add(v_75, half);
-    let tail_lead = builder.mul(last, v_76);
-    let mut res = builder.add(total, tail_lead);
+    let v_74 = ctx.builder.const_f64(12.0);
+    let a = ctx.builder.add(safe_q, v_74);
+    let mut last = ctx.builder.pow(a, neg_s);
+    let s_m_1 = ctx.builder.sub(s, one);
+    let v_75 = ctx.builder.div(a, s_m_1);
+    let v_76 = ctx.builder.add(v_75, half);
+    let tail_lead = ctx.builder.mul(last, v_76);
+    let mut res = ctx.builder.add(total, tail_lead);
 
     let mut rising = one;
     let coeffs: &[f64] = &[
@@ -1198,29 +1218,108 @@ fn emit_zeta(builder: &mut IrBuilder<'_>, s_in: ValueId, q_in: ValueId) -> Resul
         7.47242496e10,
     ];
     for (i, &c) in coeffs.iter().enumerate() {
-        let v_77 = builder.const_f64((2 * i) as f64);
-        let s_2i = builder.add(s, v_77);
-        rising = builder.mul(rising, s_2i);
-        last = builder.div(last, a);
-        let cv = builder.const_f64(c);
-        let v_78 = builder.mul(rising, last);
-        let term = builder.div(v_78, cv);
-        res = builder.add(res, term);
-        let v_79 = builder.const_f64((2 * i + 1) as f64);
-        let s_2i1 = builder.add(s, v_79);
-        rising = builder.mul(rising, s_2i1);
-        last = builder.div(last, a);
+        let v_77 = ctx.builder.const_f64((2 * i) as f64);
+        let s_2i = ctx.builder.add(s, v_77);
+        rising = ctx.builder.mul(rising, s_2i);
+        last = ctx.builder.div(last, a);
+        let cv = ctx.builder.const_f64(c);
+        let v_78 = ctx.builder.mul(rising, last);
+        let term = ctx.builder.div(v_78, cv);
+        res = ctx.builder.add(res, term);
+        let v_79 = ctx.builder.const_f64((2 * i + 1) as f64);
+        let s_2i1 = ctx.builder.add(s, v_79);
+        rising = ctx.builder.mul(rising, s_2i1);
+        last = ctx.builder.div(last, a);
     }
 
-    res = builder.where_op(valid, res, nan_v);
-    let v_80 = builder.less_or_equal(q, zero);
-    let v_81 = builder.equal(q, q_fl);
-    let nonpos_int_q = builder.and(v_80, v_81);
-    res = builder.where_op(nonpos_int_q, inf_v, res);
-    let v_82 = builder.less(s, one);
-    res = builder.where_op(v_82, nan_v, res);
-    let v_83 = builder.equal(s, one);
-    Ok(builder.where_op(v_83, inf_v, res))
+    res = ctx.builder.where_op(valid, res, nan_v);
+    let v_80 = ctx.builder.less_or_equal(q, zero);
+    let v_81 = ctx.builder.equal(q, q_fl);
+    let nonpos_int_q = ctx.builder.and(v_80, v_81);
+    res = ctx.builder.where_op(nonpos_int_q, inf_v, res);
+    let v_82 = ctx.builder.less(s, one);
+    res = ctx.builder.where_op(v_82, nan_v, res);
+    let v_83 = ctx.builder.equal(s, one);
+    Ok(ctx.builder.where_op(v_83, inf_v, res))
+}
+
+fn run_zeta_shift_loop(
+    ctx: &mut LoweringCtx<'_, '_>,
+    s: ValueId,
+    neg_s: ValueId,
+    init_q: ValueId,
+    init_sum: ValueId,
+    init_active: ValueId,
+) -> Result<(ValueId, ValueId)> {
+    let mut body = Graph::new();
+    body.name = ctx.builder.fresh_name("zeta_shift_body");
+    body.ir_version = Some(DEFAULT_IMPORT_IR_VERSION);
+    body.set_opset_import("", DEFAULT_IMPORT_OPSET_VERSION);
+
+    let visible = ctx.builder.visible_value_names();
+    let start_id = ctx.builder.next_id();
+    let end_id;
+    {
+        let mut sub = IrBuilder::new_child(&mut body, start_id, visible);
+        let iter_n = sub.fresh_name("iter");
+        let iter = sub
+            .graph
+            .create_named_value(iter_n, DataType::Int64, Vec::new());
+        sub.graph.add_input(iter);
+        let cond_n = sub.fresh_name("cond");
+        let cond_in = sub
+            .graph
+            .create_named_value(cond_n, DataType::Bool, Vec::new());
+        sub.graph.add_input(cond_in);
+        let cur_q = add_loop_formal(ctx.builder, &mut sub, "cur_q", init_q);
+        let acc = add_loop_formal(ctx.builder, &mut sub, "acc", init_sum);
+
+        let cap_s = create_loop_capture(ctx.builder, &mut sub, s);
+        let cap_neg_s = create_loop_capture(ctx.builder, &mut sub, neg_s);
+
+        let zero = sub.const_f64(0.0);
+        let one = sub.const_f64(1.0);
+        let neg_one = sub.const_f64(-1.0);
+        let two = sub.const_f64(2.0);
+        let active = sub.less_or_equal(cur_q, zero);
+        let abs_q = sub.abs(cur_q);
+        let safe_abs_q = sub.where_op(active, abs_q, one);
+        let mag = sub.pow(safe_abs_q, cap_neg_s);
+        // For integer `s`, (-|q|)^(-s) = (-1)^s * |q|^(-s).
+        let half_s = sub.div(cap_s, two);
+        let half_s_fl = sub.floor(half_s);
+        let is_even = sub.equal(half_s, half_s_fl);
+        let neg_mag = sub.mul(neg_one, mag);
+        let signed_term = sub.where_op(is_even, mag, neg_mag);
+        let addend = sub.where_op(active, signed_term, zero);
+        let next_acc = sub.add(acc, addend);
+        let q_plus_1 = sub.add(cur_q, one);
+        let next_q = sub.where_op(active, q_plus_1, cur_q);
+        let still_neg = sub.less_or_equal(next_q, zero);
+        let cond_out = any_true(&mut sub, still_neg);
+
+        sub.graph.add_output(cond_out);
+        sub.graph.add_output(next_q);
+        sub.graph.add_output(next_acc);
+        end_id = sub.next_id();
+    }
+    ctx.builder.advance_next_id(end_id);
+
+    let max_trips = ctx.builder.const_i64(100_000);
+    let init_cond = any_true(ctx.builder, init_active);
+    let outs = ctx.builder.emit_with_subgraphs(
+        "Loop",
+        vec![
+            Some(max_trips),
+            Some(init_cond),
+            Some(init_q),
+            Some(init_sum),
+        ],
+        &[DataType::Float64, DataType::Float64],
+        Vec::new(),
+        vec![("body", body)],
+    );
+    Ok((outs[0], outs[1]))
 }
 
 /// Regularized incomplete gamma `gammainc(a, x)` / `gammaincc(a, x)` via ONNX `Loop` series +
@@ -1261,8 +1360,23 @@ fn emit_igamma(
     let v_88 = ctx.builder.add(safe_a, one);
     let lower = ctx.builder.less(safe_x, v_88);
 
-    // Series loop for x < a + 1: sum_{k=0..} x^k / prod_{j=1..k}(a + j)
-    let series_active = ctx.builder.and(valid, lower);
+    // Temme uniform asymptotic expansion for large `a >= 500` near `x ≈ a` (`0.25*a < x < 2.0*a`),
+    // where power-series/CF require O(sqrt(a)) iterations.
+    let c500 = ctx.builder.const_f64(500.0);
+    let qtr = ctx.builder.const_f64(0.25);
+    let two = ctx.builder.const_f64(2.0);
+    let a_ge_500 = ctx.builder.greater_or_equal(safe_a, c500);
+    let lam_raw = ctx.builder.div(safe_x, safe_a);
+    let lam_gt_qtr = ctx.builder.greater(lam_raw, qtr);
+    let lam_lt_2 = ctx.builder.less(lam_raw, two);
+    let lam_in_band = ctx.builder.and(lam_gt_qtr, lam_lt_2);
+    let temme_cond = ctx.builder.and(a_ge_500, lam_in_band);
+    let use_temme = ctx.builder.and(valid, temme_cond);
+    let not_temme = ctx.builder.not(use_temme);
+
+    // Series loop for x < a + 1 (excluding Temme band): sum_{k=0..} x^k / prod_{j=1..k}(a + j)
+    let valid_loop = ctx.builder.and(valid, not_temme);
+    let series_active = ctx.builder.and(valid_loop, lower);
     let one_tensor = ctx.builder.constant_of_shape(common_sh, 1.0, dt)?;
     let (_, summed, _) = run_igamma_series_loop(ctx, safe_a, safe_x, one_tensor, series_active)?;
 
@@ -1276,9 +1390,9 @@ fn emit_igamma(
     let v_94 = ctx.builder.exp(v_93);
     let p_val = ctx.builder.mul(summed, v_94);
 
-    // Continued fraction loop for x >= a + 1 (Lentz's method)
+    // Continued fraction loop for x >= a + 1 (excluding Temme band, Lentz's method)
     let v_95 = ctx.builder.not(lower);
-    let frac_active = ctx.builder.and(valid, v_95);
+    let frac_active = ctx.builder.and(valid_loop, v_95);
     let v_96 = ctx.builder.add(safe_x, one);
     let b0_inner = ctx.builder.sub(v_96, safe_a);
     let b0 = ctx.builder.where_op(frac_active, b0_inner, one);
@@ -1288,13 +1402,19 @@ fn emit_igamma(
     let v_97 = ctx.builder.exp(log_factor);
     let q_val = ctx.builder.mul(v_97, h);
 
-    let mut res = if complement {
+    let loop_res = if complement {
         let one_minus_p = ctx.builder.sub(one, p_val);
         ctx.builder.where_op(lower, one_minus_p, q_val)
     } else {
         let one_minus_q = ctx.builder.sub(one, q_val);
         ctx.builder.where_op(lower, p_val, one_minus_q)
     };
+
+    // Temme asymptotic value:
+    //   Q(a, x) = 0.5 * erfc(eta * sqrt(a / 2)) + exp(-0.5 * a * eta^2) / sqrt(2*pi*a) * (c0 + c1/a)
+    //   P(a, x) = 0.5 * erfc(-eta * sqrt(a / 2)) - exp(-0.5 * a * eta^2) / sqrt(2*pi*a) * (c0 + c1/a)
+    let temme_val = emit_igamma_temme(ctx.builder, safe_a, lam_raw, use_temme, complement)?;
+    let mut res = ctx.builder.where_op(use_temme, temme_val, loop_res);
 
     let low = ctx.builder.const_f64(if complement { 0.0 } else { 1.0 });
     let high = ctx.builder.const_f64(if complement { 1.0 } else { 0.0 });
@@ -1319,6 +1439,111 @@ fn emit_igamma(
     let x_lt0 = ctx.builder.less(x, zero);
     let neg = ctx.builder.or(a_lt0, x_lt0);
     Ok(ctx.builder.where_op(neg, nan_v, res))
+}
+
+fn emit_igamma_temme(
+    builder: &mut IrBuilder<'_>,
+    safe_a: ValueId,
+    lam_raw: ValueId,
+    use_temme: ValueId,
+    complement: bool,
+) -> Result<ValueId> {
+    let dt = DataType::Float64;
+    let zero = builder.const_f64(0.0);
+    let half = builder.const_f64(0.5);
+    let neg_half = builder.const_f64(-0.5);
+    let one = builder.const_f64(1.0);
+    let two = builder.const_f64(2.0);
+    let twelve = builder.const_f64(12.0);
+    let two_pi = builder.const_f64(2.0 * PI);
+    let small_mu_thresh = builder.const_f64(1e-4);
+    let c1_thresh = builder.const_f64(1e-2);
+
+    let lam = builder.where_op(use_temme, lam_raw, one);
+    let mu = builder.sub(lam, one);
+    let abs_mu = builder.abs(mu);
+    let mu_small = builder.less(abs_mu, small_mu_thresh);
+    let mu_safe = builder.where_op(mu_small, one, mu);
+
+    // Exact phi = mu - log1p(mu), eta = sign(mu) * sqrt(2 * phi)
+    let log1p_mu = builder.emit1("Log1p", vec![Some(mu)], dt, Vec::new());
+    let phi_raw = builder.sub(mu, log1p_mu);
+    let phi_pos = builder.max2(phi_raw, zero);
+    let two_phi = builder.mul(two, phi_pos);
+    let eta_mag = builder.sqrt(two_phi);
+    let mu_neg = builder.less(mu, zero);
+    let neg_eta_mag = builder.neg(eta_mag);
+    let eta_exact = builder.where_op(mu_neg, neg_eta_mag, eta_mag);
+
+    // Cancellation-free Taylor for |mu| < 1e-4
+    let eta_poly = poly(
+        builder,
+        mu,
+        &[4331.0 / 38880.0, -73.0 / 540.0, 7.0 / 36.0, -1.0 / 3.0, 1.0],
+    )?;
+    let eta_taylor = builder.mul(mu, eta_poly);
+    let eta = builder.where_op(mu_small, eta_taylor, eta_exact);
+
+    // c0(eta) = 1/mu - 1/eta (Taylor when |mu| < 1e-4)
+    let eta_safe = builder.where_op(mu_small, one, eta);
+    let inv_mu = builder.reciprocal(mu_safe);
+    let inv_eta = builder.reciprocal(eta_safe);
+    let c0_exact = builder.sub(inv_mu, inv_eta);
+    let c0_taylor = poly(
+        builder,
+        eta,
+        &[
+            -589.0 / 30240.0,
+            353.0 / 12960.0,
+            -23.0 / 540.0,
+            1.0 / 12.0,
+            -1.0 / 3.0,
+        ],
+    )?;
+    let c0 = builder.where_op(mu_small, c0_taylor, c0_exact);
+
+    // c1(eta) = 1/mu^3 + 1/mu^2 + 1/(12*mu) - 1/eta^3 (Taylor when |mu| < 1e-2)
+    let c1_small = builder.less(abs_mu, c1_thresh);
+    let mu_c1_safe = builder.where_op(c1_small, one, mu);
+    let eta_c1_safe = builder.where_op(c1_small, one, eta);
+    let im1 = builder.reciprocal(mu_c1_safe);
+    let im2 = builder.mul(im1, im1);
+    let im3 = builder.mul(im2, im1);
+    let ie1 = builder.reciprocal(eta_c1_safe);
+    let ie2 = builder.mul(ie1, ie1);
+    let ie3 = builder.mul(ie2, ie1);
+    let im_12 = builder.div(im1, twelve);
+    let s1 = builder.add(im3, im2);
+    let s2 = builder.add(s1, im_12);
+    let c1_exact = builder.sub(s2, ie3);
+    let c1_taylor = poly(builder, eta, &[1.0 / 288.0, 1.0 / 540.0])?;
+    let c1 = builder.where_op(c1_small, c1_taylor, c1_exact);
+
+    let c1_over_a = builder.div(c1, safe_a);
+    let series = builder.add(c0, c1_over_a);
+
+    let eta2 = builder.mul(eta, eta);
+    let a_eta2 = builder.mul(safe_a, eta2);
+    let exp_arg = builder.mul(neg_half, a_eta2);
+    let exp_term = builder.exp(exp_arg);
+    let two_pi_a = builder.mul(two_pi, safe_a);
+    let denom = builder.sqrt(two_pi_a);
+    let pre = builder.div(exp_term, denom);
+    let corr = builder.mul(pre, series);
+
+    let half_a = builder.mul(half, safe_a);
+    let sqrt_half_a = builder.sqrt(half_a);
+    let erfc_arg = builder.mul(eta, sqrt_half_a);
+    if complement {
+        let erfc_v = emit_erfc(builder, erfc_arg)?;
+        let lead = builder.mul(half, erfc_v);
+        Ok(builder.add(lead, corr))
+    } else {
+        let neg_arg = builder.neg(erfc_arg);
+        let erfc_v = emit_erfc(builder, neg_arg)?;
+        let lead = builder.mul(half, erfc_v);
+        Ok(builder.sub(lead, corr))
+    }
 }
 
 fn any_true(builder: &mut IrBuilder<'_>, mask: ValueId) -> ValueId {
@@ -1778,7 +2003,7 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
                 }
                 let sign = if n % 2 == 0 { -1.0 } else { 1.0 };
                 let s = ctx.builder.const_f64((n + 1) as f64);
-                let z = emit_zeta(ctx.builder, s, x)?;
+                let z = emit_zeta(ctx, s, x)?;
                 let scale = ctx.builder.const_f64(sign * fact);
                 ctx.builder.mul(scale, z)
             };
@@ -1806,7 +2031,7 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             let a = ctx.scalar_or_tensor_arg("self", 0)?;
             let b = ctx.scalar_or_tensor_arg("other", 1)?;
             let (av, bv, out_dt) = ctx.promote_pair_values(&a, &b, PromotionKind::IntToFloat)?;
-            let y = emit_zeta(ctx.builder, av, bv)?;
+            let y = emit_zeta(ctx, av, bv)?;
             Ok(vec![ctx.builder.cast(y, out_dt)])
         }
         "aten.igamma.default" | "aten.special_gammainc.default" | "prims.igamma.default" => {
@@ -1852,8 +2077,8 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             let a_zero = ctx.builder.equal(av, zero);
             let v_131 = ctx.builder.log(bv);
             let prod = ctx.builder.mul(av, v_131);
-            let with_nan = ctx.builder.where_op(b_nan, bv, prod);
-            Ok(vec![ctx.builder.where_op(a_zero, zero, with_nan)])
+            let with_zero = ctx.builder.where_op(a_zero, zero, prod);
+            Ok(vec![ctx.builder.where_op(b_nan, bv, with_zero)])
         }
         "aten.special_xlog1py.default"
         | "aten.special_xlog1py.other_scalar"
@@ -1868,8 +2093,8 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             let a_zero = ctx.builder.equal(av, zero);
             let log1p_b = ctx.builder.emit1("Log1p", vec![Some(bv)], dt, Vec::new());
             let prod = ctx.builder.mul(av, log1p_b);
-            let with_nan = ctx.builder.where_op(b_nan, bv, prod);
-            Ok(vec![ctx.builder.where_op(a_zero, zero, with_nan)])
+            let with_zero = ctx.builder.where_op(a_zero, zero, prod);
+            Ok(vec![ctx.builder.where_op(b_nan, bv, with_zero)])
         }
         "aten.special_entr.default" => {
             let (x, out_dt) = float_input(ctx, "self", 0)?;

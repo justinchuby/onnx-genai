@@ -183,18 +183,23 @@ pub(crate) fn lift_real(
 }
 
 /// Determine the common floating-point component dtype (`Float16`, `Float32`, or `Float64`) for a
-/// complex operation combining `operands`.
+/// complex operation combining `operands`, applying PyTorch's rank-aware promotion rule:
+/// dimensioned float/complex tensors determine width ahead of 0-D float/complex tensors
+/// (for example, 1-D `complex64` * 0-D `float64` -> `complex64`, not `complex128`).
 pub(crate) fn common_component_dtype(
     ctx: &LoweringCtx<'_, '_>,
     operands: &[&ScalarOrTensor],
 ) -> DataType {
-    let mut has_f64 = false;
-    let mut has_f32 = false;
-    let mut has_f16 = false;
-    let mut has_bf16 = false;
-    for op in operands {
-        if let ScalarOrTensor::Tensor(v) = op {
-            match ctx.builder.dtype(*v) {
+    let promote_float_slice = |dts: &[DataType]| -> Option<DataType> {
+        if dts.is_empty() {
+            return None;
+        }
+        let mut has_f64 = false;
+        let mut has_f32 = false;
+        let mut has_f16 = false;
+        let mut has_bf16 = false;
+        for &dt in dts {
+            match dt {
                 DataType::Float64 => has_f64 = true,
                 DataType::Float32 => has_f32 = true,
                 DataType::Float16 => has_f16 = true,
@@ -202,16 +207,55 @@ pub(crate) fn common_component_dtype(
                 _ => {}
             }
         }
+        if has_f64 {
+            Some(DataType::Float64)
+        } else if has_f32 || (has_f16 && has_bf16) {
+            Some(DataType::Float32)
+        } else if has_f16 {
+            Some(DataType::Float16)
+        } else if has_bf16 {
+            Some(DataType::Float32)
+        } else {
+            None
+        }
+    };
+
+    let mut dim_complex = Vec::new();
+    let mut dim_float = Vec::new();
+    let mut zero_d_complex = Vec::new();
+    let mut zero_d_float = Vec::new();
+
+    for op in operands {
+        if let ScalarOrTensor::Tensor(v) = op {
+            let dt = ctx.builder.dtype(*v);
+            if !dt.is_float() {
+                continue;
+            }
+            let is_dim = ctx.builder.logical_rank(*v).is_none_or(|r| r > 0);
+            let is_cplx = ctx.builder.is_complex(*v);
+            match (is_dim, is_cplx) {
+                (true, true) => dim_complex.push(dt),
+                (true, false) => dim_float.push(dt),
+                (false, true) => zero_d_complex.push(dt),
+                (false, false) => zero_d_float.push(dt),
+            }
+        }
     }
-    if has_f64 {
-        DataType::Float64
-    } else if has_f32 || (has_f16 && has_bf16) {
-        DataType::Float32
-    } else if has_f16 {
-        DataType::Float16
-    } else {
-        DataType::Float32
+
+    // PyTorch category hierarchy: Complex > Float > Int > Bool.
+    // Within Float+Complex, both share the floating/complex precision family for dimensioned tensors:
+    // any dimensioned float or complex tensor beats 0-D tensors of either category.
+    let mut dim_all = dim_complex;
+    dim_all.extend(dim_float);
+    if let Some(dt) = promote_float_slice(&dim_all) {
+        return dt;
     }
+    let mut zero_all = zero_d_complex;
+    zero_all.extend(zero_d_float);
+    if let Some(dt) = promote_float_slice(&zero_all) {
+        return dt;
+    }
+    DataType::Float32
 }
 
 /// Convert any [`ScalarOrTensor`] operand into a packed complex `[..., 2]` tensor of `comp_dt`.
@@ -292,27 +336,93 @@ fn logical_unsqueeze_axis(ctx: &LoweringCtx<'_, '_>, val: ValueId, axis: i64) ->
     }
 }
 
-/// Compute `atan2(y, x)` for floating tensors `y, x` of the same dtype.
+/// Exact IEEE-754 sign-bit check (`true` for `-0.0`, negative numbers, `-inf`, negative NaNs)
+/// using opset 26 `BitCast` to a same-width signed integer.
+pub(crate) fn emit_is_negative_sign(builder: &mut IrBuilder<'_>, x: ValueId) -> Result<ValueId> {
+    let dt = builder.dtype(x);
+    let int_dt = match dt {
+        DataType::Float16 | DataType::BFloat16 => DataType::Int16,
+        DataType::Float32 => DataType::Int32,
+        DataType::Float64 => DataType::Int64,
+        _ => {
+            let zero = builder.const_scalar(0.0, dt)?;
+            return Ok(builder.less(x, zero));
+        }
+    };
+    let bits = builder.emit1(
+        "BitCast",
+        vec![Some(x)],
+        int_dt,
+        vec![("to", Attribute::Int(i64::from(int_dt.to_onnx())))],
+    );
+    let zero_i = builder.const_int_scalar(0, int_dt)?;
+    Ok(builder.less(bits, zero_i))
+}
+
+/// IEEE-754 sign-bit-aware `atan2(y, x)` for floating tensors `y, x` of the same dtype,
+/// distinguishing `+0.0` vs `-0.0` branch cuts and handling zero/inf/NaN explicitly.
 pub(crate) fn emit_atan2(builder: &mut IrBuilder<'_>, yv: ValueId, xv: ValueId) -> Result<ValueId> {
     let dt = builder.dtype(yv);
     let zero = builder.const_scalar(0.0, dt)?;
+    let neg_zero = builder.const_scalar(-0.0, dt)?;
     let pi = builder.const_scalar(std::f64::consts::PI, dt)?;
+    let neg_pi = builder.const_scalar(-std::f64::consts::PI, dt)?;
     let half_pi = builder.const_scalar(std::f64::consts::FRAC_PI_2, dt)?;
     let neg_half_pi = builder.const_scalar(-std::f64::consts::FRAC_PI_2, dt)?;
-    let ratio = builder.div(yv, xv);
-    let base = builder.emit1("Atan", vec![Some(ratio)], dt, Vec::new());
+    let qtr_pi = builder.const_scalar(std::f64::consts::FRAC_PI_4, dt)?;
+    let neg_qtr_pi = builder.const_scalar(-std::f64::consts::FRAC_PI_4, dt)?;
+    let three_qtr_pi = builder.const_scalar(3.0 * std::f64::consts::FRAC_PI_4, dt)?;
+    let neg_three_qtr_pi = builder.const_scalar(-3.0 * std::f64::consts::FRAC_PI_4, dt)?;
+    let nan_v = builder.const_scalar(f64::NAN, dt)?;
+
+    let y_neg = emit_is_negative_sign(builder, yv)?;
+    let x_neg = emit_is_negative_sign(builder, xv)?;
+
     let x_gt_0 = builder.greater(xv, zero);
     let x_lt_0 = builder.less(xv, zero);
-    let y_ge_0 = builder.greater_or_equal(yv, zero);
-    let y_gt_0 = builder.greater(yv, zero);
-    let y_lt_0 = builder.less(yv, zero);
+    let y_eq_0 = builder.equal(yv, zero);
+
+    let ratio = builder.div(yv, xv);
+    let base = builder.emit1("Atan", vec![Some(ratio)], dt, Vec::new());
     let base_plus = builder.add(base, pi);
     let base_minus = builder.sub(base, pi);
-    let q2_or_q3 = builder.where_op(y_ge_0, base_plus, base_minus);
-    let y_neg_sel = builder.where_op(y_lt_0, neg_half_pi, zero);
-    let x_eq_0 = builder.where_op(y_gt_0, half_pi, y_neg_sel);
+    // When x < 0, y_neg distinguishes -0.0 (giving -pi) from +0.0 (giving +pi).
+    let q2_or_q3 = builder.where_op(y_neg, base_minus, base_plus);
+
+    // x == 0:
+    //   y != 0 -> +-pi/2
+    //   y == 0 -> x_neg ? (y_neg ? -pi : +pi) : (y_neg ? -0.0 : +0.0)
+    let signed_zero = builder.where_op(y_neg, neg_zero, zero);
+    let signed_pi = builder.where_op(y_neg, neg_pi, pi);
+    let signed_half_pi = builder.where_op(y_neg, neg_half_pi, half_pi);
+    let both_zero = builder.where_op(x_neg, signed_pi, signed_zero);
+    let x_eq_0 = builder.where_op(y_eq_0, both_zero, signed_half_pi);
+
     let non_pos = builder.where_op(x_lt_0, q2_or_q3, x_eq_0);
-    Ok(builder.where_op(x_gt_0, base, non_pos))
+    let mut res = builder.where_op(x_gt_0, base, non_pos);
+
+    // Infinity special cases per IEEE-754 / C99 atan2.
+    let x_inf = builder.emit1("IsInf", vec![Some(xv)], DataType::Bool, Vec::new());
+    let y_inf = builder.emit1("IsInf", vec![Some(yv)], DataType::Bool, Vec::new());
+    let both_inf = builder.and(x_inf, y_inf);
+    let not_y_inf = builder.not(y_inf);
+    let not_x_inf = builder.not(x_inf);
+    let only_x_inf = builder.and(x_inf, not_y_inf);
+    let only_y_inf = builder.and(y_inf, not_x_inf);
+
+    let pos_x_inf_y = builder.where_op(y_neg, neg_qtr_pi, qtr_pi);
+    let neg_x_inf_y = builder.where_op(y_neg, neg_three_qtr_pi, three_qtr_pi);
+    let both_inf_val = builder.where_op(x_neg, neg_x_inf_y, pos_x_inf_y);
+    let only_x_inf_val = builder.where_op(x_neg, signed_pi, signed_zero);
+
+    res = builder.where_op(only_y_inf, signed_half_pi, res);
+    res = builder.where_op(only_x_inf, only_x_inf_val, res);
+    res = builder.where_op(both_inf, both_inf_val, res);
+
+    let x_nan = builder.emit1("IsNaN", vec![Some(xv)], DataType::Bool, Vec::new());
+    let y_nan = builder.emit1("IsNaN", vec![Some(yv)], DataType::Bool, Vec::new());
+    let either_nan = builder.or(x_nan, y_nan);
+    Ok(builder.where_op(either_nan, nan_v, res))
 }
 
 /// Overflow-safe `hypot(a, b) = sqrt(a^2 + b^2)`.
@@ -533,33 +643,68 @@ fn lower(
             Ok(vec![pack_parts(ctx.builder, re, im)])
         }
         "aten.log.default" => {
-            // log(a + bi) = ln|z| + i atan2(b, a)
+            // Overflow-safe log(a + bi):
+            //   Re = log(max(|a|, |b|)) + 0.5 * log1p((min(|a|, |b|) / max(|a|, |b|))^2)
+            //   Im = atan2(b, a)
             let x = ctx.tensor_arg("self", 0)?;
+            let dt = ctx.builder.dtype(x);
             let (a, b) = split_parts(ctx.builder, x);
-            let mag = emit_hypot(ctx.builder, a, b)?;
-            let re = ctx.builder.log(mag);
+            let abs_a = ctx.builder.abs(a);
+            let abs_b = ctx.builder.abs(b);
+            let big = ctx.builder.max2(abs_a, abs_b);
+            let small = ctx.builder.min2(abs_a, abs_b);
+            let zero = ctx.builder.const_scalar(0.0, dt)?;
+            let one = ctx.builder.const_scalar(1.0, dt)?;
+            let half = ctx.builder.const_scalar(0.5, dt)?;
+            let big_is_zero = ctx.builder.equal(big, zero);
+            let big_is_inf =
+                ctx.builder
+                    .emit1("IsInf", vec![Some(big)], DataType::Bool, Vec::new());
+            let bad_denom = ctx.builder.or(big_is_zero, big_is_inf);
+            let safe_big = ctx.builder.where_op(bad_denom, one, big);
+            let raw_ratio = ctx.builder.div(small, safe_big);
+            let ratio = ctx.builder.where_op(bad_denom, zero, raw_ratio);
+            let r2 = ctx.builder.mul(ratio, ratio);
+            let log1p_r2 = ctx.builder.emit1("Log1p", vec![Some(r2)], dt, Vec::new());
+            let half_log1p = ctx.builder.mul(half, log1p_r2);
+            let log_big = ctx.builder.log(big);
+            let re = ctx.builder.add(log_big, half_log1p);
             let im = emit_atan2(ctx.builder, b, a)?;
             Ok(vec![pack_parts(ctx.builder, re, im)])
         }
         "aten.sqrt.default" => {
-            // sqrt(a + bi): r = |z|, re = sqrt(max((r+a)/2, 0)), im = copysign(sqrt(max((r-a)/2, 0)), b)
+            // Cancellation-free complex sqrt(a + bi) preserving the -0.0 branch cut:
+            //   r = hypot(a, b)
+            //   t = sqrt(0.5 * r + 0.5 * |a|)
+            //   q = |b| / (2 * t)
+            //   a >= 0 => re = t, im_mag = q
+            //   a <  0 => re = q, im_mag = t
+            //   im = copysign(im_mag, b) via BitCast sign bit
             let x = ctx.tensor_arg("self", 0)?;
             let dt = ctx.builder.dtype(x);
             let (a, b) = split_parts(ctx.builder, x);
             let r = emit_hypot(ctx.builder, a, b)?;
+            let abs_a = ctx.builder.abs(a);
+            let abs_b = ctx.builder.abs(b);
             let zero = ctx.builder.const_scalar(0.0, dt)?;
             let half = ctx.builder.const_scalar(0.5, dt)?;
-            let sum = ctx.builder.add(r, a);
-            let diff = ctx.builder.sub(r, a);
-            let sum_half = ctx.builder.mul(sum, half);
-            let diff_half = ctx.builder.mul(diff, half);
-            let re_sq = ctx.builder.max2(sum_half, zero);
-            let im_sq = ctx.builder.max2(diff_half, zero);
-            let re = ctx.builder.sqrt(re_sq);
-            let im_mag = ctx.builder.sqrt(im_sq);
-            let b_lt_0 = ctx.builder.less(b, zero);
+            let one = ctx.builder.const_scalar(1.0, dt)?;
+            let two = ctx.builder.const_scalar(2.0, dt)?;
+            let half_r = ctx.builder.mul(half, r);
+            let half_abs_a = ctx.builder.mul(half, abs_a);
+            let t_sq = ctx.builder.add(half_r, half_abs_a);
+            let t = ctx.builder.sqrt(t_sq);
+            let t_is_zero = ctx.builder.equal(t, zero);
+            let safe_t = ctx.builder.where_op(t_is_zero, one, t);
+            let two_t = ctx.builder.mul(two, safe_t);
+            let q_raw = ctx.builder.div(abs_b, two_t);
+            let q = ctx.builder.where_op(t_is_zero, zero, q_raw);
+            let a_ge_0 = ctx.builder.greater_or_equal(a, zero);
+            let re = ctx.builder.where_op(a_ge_0, t, q);
+            let im_mag = ctx.builder.where_op(a_ge_0, q, t);
+            let b_neg = emit_is_negative_sign(ctx.builder, b)?;
             let neg_im = ctx.builder.neg(im_mag);
-            let im = ctx.builder.where_op(b_lt_0, neg_im, im_mag);
+            let im = ctx.builder.where_op(b_neg, neg_im, im_mag);
             Ok(vec![pack_parts(ctx.builder, re, im)])
         }
         "aten.sin.default" => {
@@ -750,9 +895,31 @@ fn lower(
             let phys_dim = logical_axis_to_physical(ctx, x, dim)?;
             let start = ctx.int_arg("start", 2, None)?;
             let length = ctx.int_arg("length", 3, None)?;
-            let s_t = ctx.builder.const_i64_vec(&[start]);
-            let e_t = ctx.builder.const_i64_vec(&[start + length]);
             let a_t = ctx.builder.const_i64_vec(&[phys_dim]);
+            let (s_t, e_t) = if start >= 0 {
+                (
+                    ctx.builder.const_i64_vec(&[start]),
+                    ctx.builder.const_i64_vec(&[start + length]),
+                )
+            } else if let Some(axis_len) = ctx
+                .builder
+                .known_shape(x)
+                .and_then(|sh| sh.get(phys_dim as usize))
+                .and_then(|d| d.as_static())
+            {
+                let norm_start = axis_len as i64 + start;
+                (
+                    ctx.builder.const_i64_vec(&[norm_start]),
+                    ctx.builder.const_i64_vec(&[norm_start + length]),
+                )
+            } else {
+                let axis_len = ctx.builder.shape(x, Some(phys_dim), Some(phys_dim + 1));
+                let start_v = ctx.builder.const_i64_vec(&[start]);
+                let len_v = ctx.builder.const_i64_vec(&[length]);
+                let norm_start = ctx.builder.add(axis_len, start_v);
+                let end = ctx.builder.add(norm_start, len_v);
+                (norm_start, end)
+            };
             let out = ctx.builder.slice(x, s_t, e_t, Some(a_t), None);
             ctx.builder.mark_complex(out);
             Ok(vec![out])
@@ -818,18 +985,38 @@ fn lower(
             let x = ctx.tensor_arg("self", 0)?;
             let dim = ctx.int_arg("dim", 1, None)?;
             let phys = logical_axis_to_physical(ctx, x, dim)?;
-            let ax = ctx.builder.const_i64_vec(&[phys]);
-            let out = ctx.builder.squeeze(x, Some(ax));
+            // PyTorch leaves non-singleton axes unchanged; only emit Squeeze when singleton or unknown.
+            let is_non_unit = ctx
+                .builder
+                .known_shape(x)
+                .and_then(|sh| sh.get(phys as usize))
+                .and_then(|d| d.as_static())
+                .is_some_and(|extent| extent != 1);
+            let out = if is_non_unit {
+                ctx.builder.identity(x)
+            } else {
+                let ax = ctx.builder.const_i64_vec(&[phys]);
+                ctx.builder.squeeze(x, Some(ax))
+            };
             ctx.builder.mark_complex(out);
             Ok(vec![out])
         }
         "aten.squeeze.dims" => {
             let x = ctx.tensor_arg("self", 0)?;
             let dims = ctx.opt_ints_arg("dim", 1)?.unwrap_or_default();
-            let phys: Vec<i64> = dims
-                .into_iter()
-                .map(|d| logical_axis_to_physical(ctx, x, d))
-                .collect::<Result<_>>()?;
+            let sh = ctx.builder.known_shape(x).map(|s| s.to_vec());
+            let mut phys = Vec::new();
+            for d in dims {
+                let p = logical_axis_to_physical(ctx, x, d)?;
+                let is_non_unit = sh
+                    .as_ref()
+                    .and_then(|s| s.get(p as usize))
+                    .and_then(|dim_v| dim_v.as_static())
+                    .is_some_and(|extent| extent != 1);
+                if !is_non_unit && !phys.contains(&p) {
+                    phys.push(p);
+                }
+            }
             let out = if phys.is_empty() {
                 ctx.builder.identity(x)
             } else {
@@ -1008,31 +1195,58 @@ fn lower_div(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
             ctx.builder.mark_complex(out);
             Ok(vec![out])
         }
-        // (ar + ai*i) / (br + bi*i) = ((ar*br + ai*bi) + (ai*br - ar*bi)*i) / (br^2 + bi^2)
-        (Some(ai), Some(bi)) => {
-            let br2 = ctx.builder.mul(br, br);
-            let bi2 = ctx.builder.mul(bi, bi);
-            let denom = ctx.builder.add(br2, bi2);
-            let ar_br = ctx.builder.mul(ar, br);
-            let ai_bi = ctx.builder.mul(ai, bi);
-            let ai_br = ctx.builder.mul(ai, br);
-            let ar_bi = ctx.builder.mul(ar, bi);
-            let num_re = ctx.builder.add(ar_br, ai_bi);
-            let num_im = ctx.builder.sub(ai_br, ar_bi);
-            let re = ctx.builder.div(num_re, denom);
-            let im = ctx.builder.div(num_im, denom);
-            Ok(vec![pack_parts(ctx.builder, re, im)])
-        }
-        // real / complex: (ar*br - i*ar*bi) / (br^2 + bi^2)
-        (None, Some(bi)) => {
-            let br2 = ctx.builder.mul(br, br);
-            let bi2 = ctx.builder.mul(bi, bi);
-            let denom = ctx.builder.add(br2, bi2);
-            let num_re = ctx.builder.mul(ar, br);
-            let ar_bi = ctx.builder.mul(ar, bi);
-            let num_im = ctx.builder.neg(ar_bi);
-            let re = ctx.builder.div(num_re, denom);
-            let im = ctx.builder.div(num_im, denom);
+        // Smith's overflow/underflow-safe complex division shared by complex/complex and real/complex:
+        //   if |br| >= |bi|: r = bi / br, denom = br + bi * r,
+        //       re = (ar + ai * r) / denom, im = (ai - ar * r) / denom
+        //   else:            r = br / bi, denom = bi + br * r,
+        //       re = (ar * r + ai) / denom, im = (ai * r - ar) / denom
+        (ai_opt, Some(bi)) => {
+            let abs_br = ctx.builder.abs(br);
+            let abs_bi = ctx.builder.abs(bi);
+            let use_br = ctx.builder.greater_or_equal(abs_br, abs_bi);
+            let one = ctx.builder.const_scalar(1.0, comp_dt)?;
+            let safe_br = ctx.builder.where_op(use_br, br, one);
+            let safe_bi = ctx.builder.where_op(use_br, one, bi);
+
+            let r1 = ctx.builder.div(bi, safe_br);
+            let bi_r1 = ctx.builder.mul(bi, r1);
+            let d1 = ctx.builder.add(br, bi_r1);
+
+            let r2 = ctx.builder.div(br, safe_bi);
+            let br_r2 = ctx.builder.mul(br, r2);
+            let d2 = ctx.builder.add(bi, br_r2);
+
+            let (re1, im1, re2, im2) = if let Some(ai) = ai_opt {
+                let ai_r1 = ctx.builder.mul(ai, r1);
+                let num_re1 = ctx.builder.add(ar, ai_r1);
+                let ar_r1 = ctx.builder.mul(ar, r1);
+                let num_im1 = ctx.builder.sub(ai, ar_r1);
+
+                let ar_r2 = ctx.builder.mul(ar, r2);
+                let num_re2 = ctx.builder.add(ar_r2, ai);
+                let ai_r2 = ctx.builder.mul(ai, r2);
+                let num_im2 = ctx.builder.sub(ai_r2, ar);
+                (
+                    ctx.builder.div(num_re1, d1),
+                    ctx.builder.div(num_im1, d1),
+                    ctx.builder.div(num_re2, d2),
+                    ctx.builder.div(num_im2, d2),
+                )
+            } else {
+                let ar_r1 = ctx.builder.mul(ar, r1);
+                let neg_ar_r1 = ctx.builder.neg(ar_r1);
+                let ar_r2 = ctx.builder.mul(ar, r2);
+                let neg_ar = ctx.builder.neg(ar);
+                (
+                    ctx.builder.div(ar, d1),
+                    ctx.builder.div(neg_ar_r1, d1),
+                    ctx.builder.div(ar_r2, d2),
+                    ctx.builder.div(neg_ar, d2),
+                )
+            };
+
+            let re = ctx.builder.where_op(use_br, re1, re2);
+            let im = ctx.builder.where_op(use_br, im1, im2);
             Ok(vec![pack_parts(ctx.builder, re, im)])
         }
         (None, None) => Ok(vec![ctx.builder.div(ar, br)]),
@@ -1117,15 +1331,28 @@ fn lower_complex_split(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Ve
                     &vec![dt; sizes.len()],
                     vec![("axis", Attribute::Int(phys_dim))],
                 )
-            } else {
+            } else if num_outs == 1 {
+                let total_1d = ctx.builder.shape(x, Some(phys_dim), Some(phys_dim + 1));
                 ctx.builder.emit(
                     "Split",
-                    vec![Some(x)],
+                    vec![Some(x), Some(total_1d)],
+                    &[dt],
+                    vec![("axis", Attribute::Int(phys_dim))],
+                )
+            } else {
+                // Symbolic extent: preserve `split_size` for the first `num_outs - 1` chunks
+                // and compute the trailing remainder from runtime `Shape`.
+                let full_count = num_outs - 1;
+                let total_1d = ctx.builder.shape(x, Some(phys_dim), Some(phys_dim + 1));
+                let prefix_sum = ctx.builder.const_i64_vec(&[full_count as i64 * split_size]);
+                let rem = ctx.builder.sub(total_1d, prefix_sum);
+                let head = ctx.builder.const_i64_vec(&vec![split_size; full_count]);
+                let split_sizes = ctx.builder.concat(&[head, rem], 0);
+                ctx.builder.emit(
+                    "Split",
+                    vec![Some(x), Some(split_sizes)],
                     &vec![dt; num_outs],
-                    vec![
-                        ("axis", Attribute::Int(phys_dim)),
-                        ("num_outputs", Attribute::Int(num_outs as i64)),
-                    ],
+                    vec![("axis", Attribute::Int(phys_dim))],
                 )
             }
         }
@@ -1182,13 +1409,21 @@ fn lower_complex_split(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Ve
 }
 
 fn lower_complex_reduce(ctx: &mut LoweringCtx<'_, '_>, op_type: &str) -> Result<Vec<ValueId>> {
-    let x = ctx.tensor_arg("self", 0)?;
+    let mut x = ctx.tensor_arg("self", 0)?;
     let lrank = ctx
         .builder
         .logical_rank(x)
         .ok_or_else(|| ctx.err(format!("complex {op_type} requires known input rank")))?;
     let dims_opt = ctx.opt_ints_arg("dim", 1)?;
     let keepdim = ctx.bool_arg("keepdim", 2, Some(false))?;
+
+    // Cast packed lanes to the requested accumulation dtype *before* reducing
+    // (e.g. complex64.sum(dtype=complex128) must accumulate in Float64).
+    let req_dtype = ctx.opt_dtype_arg("dtype", 3)?;
+    if let Some(target_dt) = req_dtype {
+        x = ctx.builder.cast(x, target_dt);
+        ctx.builder.mark_complex(x);
+    }
 
     // Reduce ONLY logical axes `[0..lrank)` so the trailing `[real, imag]` lane is preserved!
     let phys_axes: Vec<i64> = match dims_opt {

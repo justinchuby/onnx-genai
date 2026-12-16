@@ -4,7 +4,7 @@
 use onnx_runtime_ir::{Attribute, DataType, ValueId};
 
 use crate::error::Result;
-use crate::ops::complex::{emit_conj, split_parts};
+use crate::ops::complex::emit_conj;
 use crate::ops::{DispatchOutcome, LoweringCtx};
 
 pub fn supports(target: &str) -> bool {
@@ -75,10 +75,10 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             lower_window(ctx, "HannWindow", target.ends_with(".periodic"))
         }
         "aten.hamming_window.default" | "aten.hamming_window.periodic" => {
-            lower_window(ctx, "HammingWindow", target.ends_with(".periodic"))
+            lower_hamming_window_explicit(ctx, target.ends_with(".periodic"), false, false)
         }
         "aten.hamming_window.periodic_alpha" | "aten.hamming_window.periodic_alpha_beta" => {
-            lower_hamming_window_alpha_beta(ctx, target.ends_with("_beta"))
+            lower_hamming_window_explicit(ctx, true, true, target.ends_with("_beta"))
         }
         "aten.blackman_window.default" | "aten.blackman_window.periodic" => {
             lower_window(ctx, "BlackmanWindow", target.ends_with(".periodic"))
@@ -348,8 +348,10 @@ fn emit_fft_c2r(
         let ax0 = ctx.builder.const_i64_vec(&[0]);
         x = ctx.builder.squeeze(x, Some(ax0));
     }
-    // Extract real component `[..., 0]`.
-    let (re, _) = split_parts(ctx.builder, x);
+    // ONNX `DFT(inverse=1, onesided=1)` emits a single trailing real lane `[..., 1]`;
+    // squeeze that lane directly instead of splitting a nonexistent imaginary lane 1.
+    let neg1 = ctx.builder.const_i64_vec(&[-1]);
+    let re = ctx.builder.squeeze(x, Some(neg1));
     Ok(re)
 }
 
@@ -370,12 +372,16 @@ fn lower_fft_c2r_raw(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
         .opt_ints_arg("dim", 1)?
         .ok_or_else(|| ctx.err("aten._fft_c2r requires 'dim'"))?;
     let norm = ctx.int_arg("normalization", 2, Some(0))?;
-    let last_dim = ctx.opt_tensor_arg("last_dim_size", 3)?;
-    let last_dim = match last_dim {
-        Some(v) => Some(ctx.builder.cast(v, DataType::Int64)),
-        None => ctx
-            .opt_int_arg("last_dim_size", 3)?
-            .map(|n| ctx.builder.const_i64(n)),
+    let last_dim = if let Some(n) = ctx.opt_int_arg("last_dim_size", 3)? {
+        if n == -1 {
+            None
+        } else {
+            Some(ctx.builder.const_i64(n))
+        }
+    } else if let Some(v) = ctx.opt_tensor_arg("last_dim_size", 3)? {
+        Some(ctx.builder.cast(v, DataType::Int64))
+    } else {
+        None
     };
     let lengths = vec![None; dims.len()];
     Ok(vec![emit_fft_c2r(ctx, x, &dims, &lengths, last_dim, norm)?])
@@ -404,7 +410,10 @@ enum Fft1dKind {
 
 fn lower_highlevel_fft1d(ctx: &mut LoweringCtx<'_, '_>, kind: Fft1dKind) -> Result<Vec<ValueId>> {
     let x = ctx.tensor_arg("self", 0)?;
-    let n_opt = ctx.opt_int_arg("n", 1)?.map(|n| ctx.builder.const_i64(n));
+    let n_opt = ctx
+        .opt_int_arg("n", 1)?
+        .filter(|&n| n != -1)
+        .map(|n| ctx.builder.const_i64(n));
     let dim = ctx.int_arg("dim", 2, Some(-1))?;
     let norm_str = ctx.opt_str_arg("norm", 3)?;
     let dims = [dim];
@@ -524,10 +533,18 @@ fn lower_highlevel_fftn(
             }
         }
     };
+    // PyTorch treats `s[i] == -1` as "use the input extent along `dims[i]`" (and on the final
+    // axis of `irfft*`, the inferred real length `2 * (in_size - 1)`), so map `-1` to `None`.
     let lengths: Vec<Option<ValueId>> = match s_opt {
         Some(s) => s
             .into_iter()
-            .map(|n| Some(ctx.builder.const_i64(n)))
+            .map(|n| {
+                if n == -1 {
+                    None
+                } else {
+                    Some(ctx.builder.const_i64(n))
+                }
+            })
             .collect(),
         None => vec![None; dims.len()],
     };
@@ -582,16 +599,18 @@ fn lower_highlevel_fftn(
 /// Lower `aten.stft.default` and `aten.stft.center` -> native ONNX `STFT`.
 fn lower_stft(ctx: &mut LoweringCtx<'_, '_>, has_center: bool) -> Result<Vec<ValueId>> {
     let mut x = ctx.tensor_arg("self", 0)?;
+    let is_complex_sig = ctx.builder.is_complex(x);
     let n_fft = ctx.int_arg("n_fft", 1, None)?;
     let hop_length = ctx.opt_int_arg("hop_length", 2)?.unwrap_or(n_fft / 4);
     let win_length = ctx.opt_int_arg("win_length", 3)?;
     let window = ctx.opt_tensor_arg("window", 4)?;
+    let default_onesided = !is_complex_sig;
     let (center, pad_mode, normalized, onesided, return_complex) = if has_center {
         (
             ctx.bool_arg("center", 5, Some(true))?,
             ctx.opt_str_arg("pad_mode", 6)?.unwrap_or("reflect"),
             ctx.bool_arg("normalized", 7, Some(false))?,
-            ctx.bool_arg("onesided", 8, Some(true))?,
+            ctx.bool_arg("onesided", 8, Some(default_onesided))?,
             ctx.bool_arg("return_complex", 9, Some(false))?,
         )
     } else {
@@ -599,20 +618,26 @@ fn lower_stft(ctx: &mut LoweringCtx<'_, '_>, has_center: bool) -> Result<Vec<Val
             false,
             "reflect",
             ctx.bool_arg("normalized", 5, Some(false))?,
-            ctx.bool_arg("onesided", 6, Some(true))?,
+            ctx.bool_arg("onesided", 6, Some(default_onesided))?,
             ctx.bool_arg("return_complex", 7, Some(false))?,
         )
     };
     let dt = ctx.builder.dtype(x);
-    let is_rank1 = ctx.builder.rank(x) == Some(1);
+    let is_rank1 = if is_complex_sig {
+        ctx.builder.logical_rank(x) == Some(1)
+    } else {
+        ctx.builder.rank(x) == Some(1)
+    };
 
-    // When `center=True`, pad signal symmetrically by `n_fft // 2` on the signal axis.
+    // When `center=True`, pad signal symmetrically by `n_fft // 2` on the signal axis
+    // (preserving the trailing lane `2` for packed complex signals `[..., 2]`).
     if center {
         let pad = n_fft / 2;
-        let pads = if is_rank1 {
-            ctx.builder.const_i64_vec(&[pad, pad])
-        } else {
-            ctx.builder.const_i64_vec(&[0, pad, 0, pad])
+        let pads = match (is_complex_sig, is_rank1) {
+            (false, true) => ctx.builder.const_i64_vec(&[pad, pad]),
+            (false, false) => ctx.builder.const_i64_vec(&[0, pad, 0, pad]),
+            (true, true) => ctx.builder.const_i64_vec(&[pad, 0, pad, 0]),
+            (true, false) => ctx.builder.const_i64_vec(&[0, pad, 0, 0, pad, 0]),
         };
         let onnx_mode = match pad_mode {
             "constant" => "constant",
@@ -627,14 +652,52 @@ fn lower_stft(ctx: &mut LoweringCtx<'_, '_>, has_center: bool) -> Result<Vec<Val
         );
     }
 
-    if is_rank1 {
-        x = ctx.builder.unsqueeze(x, &[0, -1]);
-    } else {
-        x = ctx.builder.unsqueeze(x, &[-1]);
-    }
+    // ONNX `STFT` expects 3-D `[B, L, C]` where `C == 1` (real) or `C == 2` (complex).
+    x = match (is_complex_sig, is_rank1) {
+        (false, true) => ctx.builder.unsqueeze(x, &[0, -1]),
+        (false, false) => ctx.builder.unsqueeze(x, &[-1]),
+        (true, true) => ctx.builder.unsqueeze(x, &[0]),
+        (true, false) => x,
+    };
 
+    // Center-pad supplied or default window to `n_fft` whenever `win_length < n_fft`.
     let win_ready = if let Some(w) = window {
-        ctx.builder.cast(w, dt)
+        let wc = ctx.builder.cast(w, dt);
+        let static_wl = ctx
+            .builder
+            .known_shape(wc)
+            .and_then(|s| s.first())
+            .and_then(|d| d.as_static())
+            .map(|v| v as i64)
+            .or(win_length);
+        match static_wl {
+            Some(wl) if wl == n_fft => wc,
+            Some(wl) if wl < n_fft => {
+                let left = (n_fft - wl) / 2;
+                let right = n_fft - left - wl;
+                let pads = ctx.builder.const_i64_vec(&[left, right]);
+                ctx.builder
+                    .emit1("Pad", vec![Some(wc), Some(pads)], dt, Vec::new())
+            }
+            Some(wl) => {
+                return Err(ctx.err(format!(
+                    "aten.stft window length {wl} exceeds n_fft={n_fft}"
+                )));
+            }
+            None => {
+                let wl_1d = ctx.builder.shape(wc, Some(0), Some(1));
+                let nfft_1d = ctx.builder.const_i64_vec(&[n_fft]);
+                let zero_1d = ctx.builder.const_i64_vec(&[0]);
+                let two_1d = ctx.builder.const_i64_vec(&[2]);
+                let diff = ctx.builder.sub(nfft_1d, wl_1d);
+                let pad_total = ctx.builder.max2(diff, zero_1d);
+                let left = ctx.builder.div(pad_total, two_1d);
+                let right = ctx.builder.sub(pad_total, left);
+                let pads = ctx.builder.concat(&[left, right], 0);
+                ctx.builder
+                    .emit1("Pad", vec![Some(wc), Some(pads)], dt, Vec::new())
+            }
+        }
     } else if let Some(wl) = win_length {
         if wl < n_fft {
             let left = (n_fft - wl) / 2;
@@ -678,14 +741,14 @@ fn lower_stft(ctx: &mut LoweringCtx<'_, '_>, has_center: bool) -> Result<Vec<Val
     Ok(vec![out])
 }
 
-/// Lower `aten.{hann,hamming,blackman}_window(.default/.periodic)` -> native ONNX `*Window`.
+/// Lower `aten.{hann,blackman}_window(.default/.periodic)` -> native ONNX `*Window`,
+/// preserving PyTorch's singleton `[1.0]` result when `window_length == 1`.
 fn lower_window(
     ctx: &mut LoweringCtx<'_, '_>,
     onnx_op: &str,
     has_periodic: bool,
 ) -> Result<Vec<ValueId>> {
-    let size = ctx.tensor_arg("window_length", 0)?;
-    let size_i64 = ctx.builder.cast(size, DataType::Int64);
+    let static_len = ctx.opt_int_arg("window_length", 0)?;
     let periodic = if has_periodic {
         ctx.bool_arg("periodic", 1, Some(true))?
     } else {
@@ -695,7 +758,15 @@ fn lower_window(
     let out_dt = ctx
         .opt_dtype_arg("dtype", dtype_pos)?
         .unwrap_or(DataType::Float32);
-    let out = ctx.builder.emit1(
+
+    if static_len == Some(1) {
+        let sh1 = ctx.builder.const_i64_vec(&[1]);
+        return Ok(vec![ctx.builder.constant_of_shape(sh1, 1.0, out_dt)?]);
+    }
+
+    let size = ctx.tensor_arg("window_length", 0)?;
+    let size_i64 = ctx.builder.cast(size, DataType::Int64);
+    let raw = ctx.builder.emit1(
         onnx_op,
         vec![Some(size_i64)],
         out_dt,
@@ -707,53 +778,65 @@ fn lower_window(
             ),
         ],
     );
-    Ok(vec![out])
+    if static_len.is_some() {
+        return Ok(vec![raw]);
+    }
+    let one_i = ctx.builder.const_i64(1);
+    let is_one = ctx.builder.equal(size_i64, one_i);
+    let one_f = ctx.builder.const_scalar(1.0, out_dt)?;
+    Ok(vec![ctx.builder.where_op(is_one, one_f, raw)])
 }
 
-/// Lower `aten.hamming_window.periodic_alpha` / `.periodic_alpha_beta`:
-/// emits native `HammingWindow` for default `(0.54, 0.46)` and exact cosine formula for custom `(alpha, beta)`.
-fn lower_hamming_window_alpha_beta(
+/// Lower all `aten.hamming_window.*` overloads using PyTorch 2.15's exact `(alpha, beta)` cosine
+/// formula (`alpha = 0.54`, `beta = 0.46` by default, returning `[1.0]` for `window_length == 1`).
+///
+/// Emits the explicit cosine formula rather than ONNX `HammingWindow` because the CPU EP's
+/// `HammingWindow` kernel uses opset-17 `25/46` (`~0.5435`) rather than PyTorch's `0.54 / 0.46`.
+fn lower_hamming_window_explicit(
     ctx: &mut LoweringCtx<'_, '_>,
+    has_periodic: bool,
+    has_alpha: bool,
     has_beta: bool,
 ) -> Result<Vec<ValueId>> {
-    let size = ctx.tensor_arg("window_length", 0)?;
-    let size_i64 = ctx.builder.cast(size, DataType::Int64);
-    let periodic = ctx.bool_arg("periodic", 1, Some(true))?;
-    let alpha = ctx.float_arg("alpha", 2, Some(0.54))?;
+    let static_len = ctx.opt_int_arg("window_length", 0)?;
+    let periodic = if has_periodic {
+        ctx.bool_arg("periodic", 1, Some(true))?
+    } else {
+        true
+    };
+    let alpha = if has_alpha {
+        ctx.float_arg("alpha", 2, Some(0.54))?
+    } else {
+        0.54
+    };
     let beta = if has_beta {
         ctx.float_arg("beta", 3, Some(0.46))?
     } else {
         0.46
     };
-    let dtype_pos = if has_beta { 4 } else { 3 };
+    let dtype_pos = match (has_periodic, has_alpha, has_beta) {
+        (false, false, false) => 1,
+        (true, false, false) => 2,
+        (true, true, false) => 3,
+        _ => 4,
+    };
     let out_dt = ctx
         .opt_dtype_arg("dtype", dtype_pos)?
         .unwrap_or(DataType::Float32);
 
-    // Native single-op fast path when using standard Hamming coefficients (0.54, 0.46).
-    if (alpha - 0.54).abs() < 1e-7 && (beta - 0.46).abs() < 1e-7 {
-        let out = ctx.builder.emit1(
-            "HammingWindow",
-            vec![Some(size_i64)],
-            out_dt,
-            vec![
-                ("periodic", Attribute::Int(i64::from(periodic))),
-                (
-                    "output_datatype",
-                    Attribute::Int(i64::from(out_dt.to_onnx())),
-                ),
-            ],
-        );
-        return Ok(vec![out]);
+    if static_len == Some(1) {
+        let sh1 = ctx.builder.const_i64_vec(&[1]);
+        return Ok(vec![ctx.builder.constant_of_shape(sh1, 1.0, out_dt)?]);
     }
 
-    // Custom (alpha, beta): `alpha - beta * cos(2*pi * n / denom)`.
+    let size = ctx.tensor_arg("window_length", 0)?;
+    let size_i64 = ctx.builder.cast(size, DataType::Int64);
     let zero = ctx.builder.const_i64(0);
     let one = ctx.builder.const_i64(1);
     let n = ctx.builder.range(zero, size_i64, one);
     let n_f = ctx.builder.cast(n, out_dt);
     let denom_i = if periodic {
-        size_i64
+        ctx.builder.max2(size_i64, one)
     } else {
         let m1 = ctx.builder.sub(size_i64, one);
         ctx.builder.max2(m1, one)
@@ -768,5 +851,11 @@ fn lower_hamming_window_alpha_beta(
     let alpha_v = ctx.builder.const_scalar(alpha, out_dt)?;
     let beta_v = ctx.builder.const_scalar(beta, out_dt)?;
     let term = ctx.builder.mul(beta_v, cos_v);
-    Ok(vec![ctx.builder.sub(alpha_v, term)])
+    let win = ctx.builder.sub(alpha_v, term);
+    if static_len.is_some() {
+        return Ok(vec![win]);
+    }
+    let is_one = ctx.builder.equal(size_i64, one);
+    let one_f = ctx.builder.const_scalar(1.0, out_dt)?;
+    Ok(vec![ctx.builder.where_op(is_one, one_f, win)])
 }

@@ -17,6 +17,7 @@ pub fn supports(target: &str) -> bool {
             | "aten.linalg_slogdet.default"
             | "aten.linalg_vector_norm.default"
             | "aten.linalg_matrix_norm.default"
+            | "aten.linalg_matrix_norm.str_ord"
             | "aten.linalg_norm.default"
             | "aten.norm.Scalar"
             | "aten.norm.ScalarOpt_dim"
@@ -82,17 +83,15 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
                 Vec::new(),
             )])
         }
-        "aten.linalg_slogdet.default" => {
-            let x = ctx.tensor_arg("self", 0)?;
-            let dt = ctx.builder.dtype(x);
-            let det = ctx.builder.emit1("Det", vec![Some(x)], dt, Vec::new());
-            let sign = ctx.builder.emit1("Sign", vec![Some(det)], dt, Vec::new());
-            let v_1 = ctx.builder.abs(det);
-            let logabs = ctx.builder.log(v_1);
-            Ok(vec![sign, logabs])
-        }
+        "aten.linalg_slogdet.default" => Err(ctx.err(
+            "aten.linalg_slogdet requires LU factorization (`pkg.torch.aten::linalg_lu_factor_ex`) \
+             to avoid determinant overflow/underflow on large or ill-conditioned matrices; \
+             deferred to Phase 3b",
+        )),
         "aten.linalg_vector_norm.default" => lower_vector_norm(ctx),
-        "aten.linalg_matrix_norm.default" => lower_matrix_norm(ctx),
+        "aten.linalg_matrix_norm.default" | "aten.linalg_matrix_norm.str_ord" => {
+            lower_matrix_norm(ctx)
+        }
         "aten.linalg_norm.default" | "aten.norm.Scalar" | "aten.norm.ScalarOpt_dim" => {
             lower_norm(ctx, target)
         }
@@ -139,19 +138,7 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
                 false,
             )])
         }
-        "aten.linalg_multi_dot.default" => {
-            let tensors = ctx.tensor_list_arg("tensors", 0)?;
-            if tensors.len() < 2 {
-                return Err(ctx.err("linalg_multi_dot requires at least 2 tensors"));
-            }
-            let mut acc = tensors[0];
-            for &t in &tensors[1..] {
-                let dt = ctx.builder.dtype(acc);
-                let tc = ctx.builder.cast(t, dt);
-                acc = ctx.builder.matmul(acc, tc);
-            }
-            Ok(vec![acc])
-        }
+        "aten.linalg_multi_dot.default" => lower_multi_dot(ctx),
         "aten.linalg_householder_product.default" => lower_householder_product(ctx),
         "aten.linalg_vander.default" => lower_vander(ctx),
         "aten.addbmm.default" => {
@@ -256,14 +243,7 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
         }
         "aten.gcd.default" => lower_gcd_lcm(ctx, false),
         "aten.lcm.default" => lower_gcd_lcm(ctx, true),
-        "aten.ldexp.Tensor" => {
-            let a = ctx.scalar_or_tensor_arg("self", 0)?;
-            let b = ctx.scalar_or_tensor_arg("other", 1)?;
-            let (av, bv, dt) = ctx.promote_pair_values(&a, &b, PromotionKind::IntToFloat)?;
-            let two = ctx.builder.const_scalar(2.0, dt)?;
-            let factor = ctx.builder.pow(two, bv);
-            Ok(vec![ctx.builder.mul(av, factor)])
-        }
+        "aten.ldexp.Tensor" => lower_ldexp(ctx),
         "aten.frexp.Tensor" => lower_frexp(ctx),
         "aten.renorm.default" => lower_renorm(ctx),
         "aten.take.default" => {
@@ -497,7 +477,126 @@ fn lower_matrix_norm(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
         }
         return Ok(vec![out]);
     }
-    emit_vector_norm(ctx, x, ord, Some(&dim), keepdim)
+    if (ord - 2.0).abs() == 0.0 || (ord + 2.0).abs() == 0.0 {
+        return Err(ctx.err(format!(
+            "aten.linalg_matrix_norm with spectral ord={ord} requires SVD (deferred to Phase 3b)"
+        )));
+    }
+    Err(ctx.err(format!(
+        "aten.linalg_matrix_norm unsupported numeric ord={ord}; supported matrix norm orders are \
+         \"fro\", 1, -1, inf, -inf (with \"nuc\", 2, -2 deferred to Phase 3b SVD)"
+    )))
+}
+
+/// Lower `aten.linalg_multi_dot(tensors)` using classic O(n^3) matrix-chain DP when static shapes
+/// are known (treating 1-D endpoint vectors as row/column matrices), falling back to left-to-right.
+fn lower_multi_dot(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
+    let tensors = ctx.tensor_list_arg("tensors", 0)?;
+    if tensors.len() < 2 {
+        return Err(ctx.err("linalg_multi_dot requires at least 2 tensors"));
+    }
+    let dt = ctx.builder.dtype(tensors[0]);
+    let casted: Vec<ValueId> = tensors.iter().map(|&t| ctx.builder.cast(t, dt)).collect();
+
+    let n = casted.len();
+    if n == 2 {
+        return Ok(vec![ctx.builder.matmul(casted[0], casted[1])]);
+    }
+
+    // Attempt to extract static matrix-chain dimensions `(p[0], p[1], ..., p[n])`.
+    let mut chain_dims: Option<Vec<u128>> = Some(Vec::with_capacity(n + 1));
+    for (idx, &t) in casted.iter().enumerate() {
+        let Some(sh) = ctx.builder.known_shape(t) else {
+            chain_dims = None;
+            break;
+        };
+        let (rows, cols) = match sh.len() {
+            1 if idx == 0 => {
+                let Some(k) = sh[0].as_static() else {
+                    chain_dims = None;
+                    break;
+                };
+                (1u128, k as u128)
+            }
+            1 if idx + 1 == n => {
+                let Some(k) = sh[0].as_static() else {
+                    chain_dims = None;
+                    break;
+                };
+                (k as u128, 1u128)
+            }
+            2 => {
+                let (Some(r), Some(c)) = (sh[0].as_static(), sh[1].as_static()) else {
+                    chain_dims = None;
+                    break;
+                };
+                (r as u128, c as u128)
+            }
+            _ => {
+                chain_dims = None;
+                break;
+            }
+        };
+        if let Some(ref mut p) = chain_dims {
+            if idx == 0 {
+                p.push(rows);
+                p.push(cols);
+            } else if *p.last().unwrap() == rows {
+                p.push(cols);
+            } else {
+                chain_dims = None;
+                break;
+            }
+        }
+    }
+
+    let Some(p) = chain_dims else {
+        let mut acc = casted[0];
+        for &t in &casted[1..] {
+            acc = ctx.builder.matmul(acc, t);
+        }
+        return Ok(vec![acc]);
+    };
+
+    // Standard matrix-chain multiplication DP.
+    let mut cost = vec![vec![0u128; n]; n];
+    let mut split = vec![vec![0usize; n]; n];
+    for len in 2..=n {
+        for i in 0..=(n - len) {
+            let j = i + len - 1;
+            let mut best_cost = u128::MAX;
+            let mut best_k = i;
+            for k in i..j {
+                let c = cost[i][k]
+                    .saturating_add(cost[k + 1][j])
+                    .saturating_add(p[i].saturating_mul(p[k + 1]).saturating_mul(p[j + 1]));
+                if c < best_cost {
+                    best_cost = c;
+                    best_k = k;
+                }
+            }
+            cost[i][j] = best_cost;
+            split[i][j] = best_k;
+        }
+    }
+
+    fn emit_chain(
+        builder: &mut IrBuilder<'_>,
+        mats: &[ValueId],
+        split: &[Vec<usize>],
+        i: usize,
+        j: usize,
+    ) -> ValueId {
+        if i == j {
+            return mats[i];
+        }
+        let k = split[i][j];
+        let lhs = emit_chain(builder, mats, split, i, k);
+        let rhs = emit_chain(builder, mats, split, k + 1, j);
+        builder.matmul(lhs, rhs)
+    }
+
+    Ok(vec![emit_chain(ctx.builder, &casted, &split, 0, n - 1)])
 }
 
 fn lower_norm(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
@@ -872,15 +971,86 @@ fn lower_gcd_lcm(ctx: &mut LoweringCtx<'_, '_>, is_lcm: bool) -> Result<Vec<Valu
     Ok(vec![ctx.builder.cast(lcm, orig_dt)])
 }
 
-/// Lower `aten.frexp.Tensor(self) -> (mantissa, exponent: Int32)`.
-fn lower_frexp(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
-    let x = ctx.tensor_arg("self", 0)?;
-    let dt = ctx.builder.dtype(x);
-    let zero = ctx.builder.const_scalar(0.0, dt)?;
-    let one = ctx.builder.const_scalar(1.0, dt)?;
-    let two = ctx.builder.const_scalar(2.0, dt)?;
-    let inv_ln2 = ctx.builder.const_scalar(1.0 / std::f64::consts::LN_2, dt)?;
+/// Overflow/underflow-safe `aten.ldexp(self, other)` = `self * 2^other` via 3-stage exponent
+/// splitting so intermediate powers of two never overflow or flush to zero (e.g., `ldexp(0.5, 128)
+/// == 2^127` in `Float32`, `ldexp(1.0, -149) == 2^-149`).
+fn lower_ldexp(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
+    let a = ctx.scalar_or_tensor_arg("self", 0)?;
+    let b = ctx.scalar_or_tensor_arg("other", 1)?;
+    let (av, bv, dt) = ctx.promote_pair_values(&a, &b, PromotionKind::IntToFloat)?;
+    let work_dt = if dt == DataType::Float64 {
+        DataType::Float64
+    } else {
+        DataType::Float32
+    };
+    let x = ctx.builder.cast(av, work_dt);
+    let e_i64 = ctx.builder.cast(bv, DataType::Int64);
 
+    // Clamp exponent to a bound wide enough to span subnormal->overflow while keeping each of the
+    // 3 integer parts strictly within normal finite exponent range (`[-100, 100]` for f32,
+    // `[-734, 734]` for f64).
+    let bound = if work_dt == DataType::Float64 {
+        2200i64
+    } else {
+        300i64
+    };
+    let lo_i = ctx.builder.const_i64(-bound);
+    let hi_i = ctx.builder.const_i64(bound);
+    let e_clamped = ctx.builder.clip(e_i64, Some(lo_i), Some(hi_i));
+    let three = ctx.builder.const_i64(3);
+    let two_i = ctx.builder.const_i64(2);
+    let e1 = ctx.builder.div(e_clamped, three);
+    let rem = ctx.builder.sub(e_clamped, e1);
+    let e2 = ctx.builder.div(rem, two_i);
+    let e3 = ctx.builder.sub(rem, e2);
+
+    let two_f = ctx.builder.const_scalar(2.0, work_dt)?;
+    let e1_f = ctx.builder.cast(e1, work_dt);
+    let e2_f = ctx.builder.cast(e2, work_dt);
+    let e3_f = ctx.builder.cast(e3, work_dt);
+    let p1 = ctx.builder.pow(two_f, e1_f);
+    let p2 = ctx.builder.pow(two_f, e2_f);
+    let p3 = ctx.builder.pow(two_f, e3_f);
+
+    let s1 = ctx.builder.mul(x, p1);
+    let s2 = ctx.builder.mul(s1, p2);
+    let scaled = ctx.builder.mul(s2, p3);
+
+    // Preserve special values (`x == 0`, `±inf`, `NaN`) so `ldexp(0, 1000) == 0`.
+    let zero = ctx.builder.const_scalar(0.0, work_dt)?;
+    let is_zero = ctx.builder.equal(x, zero);
+    let is_inf = ctx
+        .builder
+        .emit1("IsInf", vec![Some(x)], DataType::Bool, Vec::new());
+    let is_nan = ctx
+        .builder
+        .emit1("IsNaN", vec![Some(x)], DataType::Bool, Vec::new());
+    let inf_or_nan = ctx.builder.or(is_inf, is_nan);
+    let special = ctx.builder.or(is_zero, inf_or_nan);
+    let res = ctx.builder.where_op(special, x, scaled);
+    Ok(vec![ctx.builder.cast(res, dt)])
+}
+
+/// Exact subnormal-safe `aten.frexp.Tensor(self) -> (mantissa, exponent: Int32)` via opset 26
+/// `BitCast` + `BitwiseAnd`/`BitwiseOr` exponent extraction (so `frexp(2^-149) == (0.5, -148)`).
+fn lower_frexp(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
+    let x_orig = ctx.tensor_arg("self", 0)?;
+    let orig_dt = ctx.builder.dtype(x_orig);
+    let is_f64 = orig_dt == DataType::Float64;
+    let work_dt = if is_f64 {
+        DataType::Float64
+    } else {
+        DataType::Float32
+    };
+    let int_dt = if is_f64 {
+        DataType::Int64
+    } else {
+        DataType::Int32
+    };
+    let x = ctx.builder.cast(x_orig, work_dt);
+
+    let zero = ctx.builder.const_scalar(0.0, work_dt)?;
+    let one = ctx.builder.const_scalar(1.0, work_dt)?;
     let abs_x = ctx.builder.abs(x);
     let is_zero = ctx.builder.equal(x, zero);
     let is_inf = ctx
@@ -889,21 +1059,101 @@ fn lower_frexp(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let is_nan = ctx
         .builder
         .emit1("IsNaN", vec![Some(x)], DataType::Bool, Vec::new());
-    let v_13 = ctx.builder.or(is_inf, is_nan);
-    let special = ctx.builder.or(is_zero, v_13);
+    let inf_or_nan = ctx.builder.or(is_inf, is_nan);
+    let special = ctx.builder.or(is_zero, inf_or_nan);
 
-    let safe_abs = ctx.builder.where_op(special, one, abs_x);
-    let v_14 = ctx.builder.log(safe_abs);
-    let log2_x = ctx.builder.mul(v_14, inv_ln2);
-    let v_15 = ctx.builder.floor(log2_x);
-    let raw_exp = ctx.builder.add(v_15, one);
-    let exp_f = ctx.builder.where_op(special, zero, raw_exp);
-    let v_16 = ctx.builder.neg(exp_f);
-    let scale = ctx.builder.pow(two, v_16);
-    let mant_raw = ctx.builder.mul(x, scale);
+    // Normalize subnormals by scaling up by 2^24 (f32) or 2^54 (f64) and compensating the exponent.
+    let (
+        min_normal,
+        sub_scale,
+        sub_exp_adj,
+        exp_mask,
+        exp_div,
+        mant_clear_mask,
+        half_exp_bits,
+        bias_m1,
+    ) = if is_f64 {
+        (
+            f64::MIN_POSITIVE,
+            f64::from_bits(0x4350_0000_0000_0000), // 2^54
+            -54i64,
+            0x7FF0_0000_0000_0000i64,
+            1i64 << 52,
+            !0x7FF0_0000_0000_0000i64,
+            0x3FE0_0000_0000_0000i64,
+            1022i64,
+        )
+    } else {
+        (
+            f64::from(f32::MIN_POSITIVE),
+            f64::from(16_777_216.0f32), // 2^24
+            -24i64,
+            0x7F80_0000i64,
+            1i64 << 23,
+            i64::from(!0x7F80_0000i32),
+            0x3F00_0000i64,
+            126i64,
+        )
+    };
+
+    let min_norm_v = ctx.builder.const_scalar(min_normal, work_dt)?;
+    let sub_scale_v = ctx.builder.const_scalar(sub_scale, work_dt)?;
+    let not_special = ctx.builder.not(special);
+    let lt_min_norm = ctx.builder.less(abs_x, min_norm_v);
+    let is_subnormal = ctx.builder.and(not_special, lt_min_norm);
+    let scaled_sub = ctx.builder.mul(x, sub_scale_v);
+    let norm_or_x = ctx.builder.where_op(is_subnormal, scaled_sub, x);
+    let safe_norm = ctx.builder.where_op(special, one, norm_or_x);
+
+    let bits = ctx.builder.emit1(
+        "BitCast",
+        vec![Some(safe_norm)],
+        int_dt,
+        vec![("to", Attribute::Int(i64::from(int_dt.to_onnx())))],
+    );
+
+    let exp_mask_v = ctx.builder.const_int_scalar(exp_mask, int_dt)?;
+    let exp_div_v = ctx.builder.const_int_scalar(exp_div, int_dt)?;
+    let bias_v = ctx.builder.const_int_scalar(bias_m1, int_dt)?;
+    let sub_adj_v = ctx.builder.const_int_scalar(sub_exp_adj, int_dt)?;
+    let zero_i = ctx.builder.const_int_scalar(0, int_dt)?;
+
+    let exp_field = ctx.builder.emit1(
+        "BitwiseAnd",
+        vec![Some(bits), Some(exp_mask_v)],
+        int_dt,
+        Vec::new(),
+    );
+    let biased_exp = ctx.builder.div(exp_field, exp_div_v);
+    let base_exp = ctx.builder.sub(biased_exp, bias_v);
+    let adj = ctx.builder.where_op(is_subnormal, sub_adj_v, zero_i);
+    let raw_exp = ctx.builder.add(base_exp, adj);
+    let exp_final = ctx.builder.where_op(special, zero_i, raw_exp);
+    let exp_i32 = ctx.builder.cast(exp_final, DataType::Int32);
+
+    let mant_mask_v = ctx.builder.const_int_scalar(mant_clear_mask, int_dt)?;
+    let half_bits_v = ctx.builder.const_int_scalar(half_exp_bits, int_dt)?;
+    let stripped = ctx.builder.emit1(
+        "BitwiseAnd",
+        vec![Some(bits), Some(mant_mask_v)],
+        int_dt,
+        Vec::new(),
+    );
+    let mant_bits = ctx.builder.emit1(
+        "BitwiseOr",
+        vec![Some(stripped), Some(half_bits_v)],
+        int_dt,
+        Vec::new(),
+    );
+    let mant_raw = ctx.builder.emit1(
+        "BitCast",
+        vec![Some(mant_bits)],
+        work_dt,
+        vec![("to", Attribute::Int(i64::from(work_dt.to_onnx())))],
+    );
     let mant = ctx.builder.where_op(special, x, mant_raw);
-    let exp_i32 = ctx.builder.cast(exp_f, DataType::Int32);
-    Ok(vec![mant, exp_i32])
+    let mant_out = ctx.builder.cast(mant, orig_dt);
+    Ok(vec![mant_out, exp_i32])
 }
 
 /// Lower `aten.renorm(self, p, dim, maxnorm)`.
@@ -1045,17 +1295,24 @@ fn lower_unfold(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
         .ok_or_else(|| ctx.err("aten.unfold requires known input rank"))?;
     let norm_dim = ctx.normalize_axis(dim, rank)? as usize;
 
+    const STATIC_INDEX_CAP: usize = 4096;
     let idx_2d = if let Some(d_len) = ctx
         .builder
         .known_shape(x)
         .and_then(|s| s.get(norm_dim))
         .and_then(|d| d.as_static())
-        .map(|v| v as i64)
-        && d_len >= size
+        .and_then(|v| i64::try_from(v).ok())
+        && size >= 0
         && step > 0
+        && d_len >= size
+        && let Some(n_win) = (d_len - size)
+            .checked_div(step)
+            .and_then(|q| q.checked_add(1))
+        && let (Ok(n_win_u), Ok(size_u)) = (usize::try_from(n_win), usize::try_from(size))
+        && let Some(total_elems) = n_win_u.checked_mul(size_u)
+        && total_elems <= STATIC_INDEX_CAP
     {
-        let n_win = (d_len - size) / step + 1;
-        let mut bytes = Vec::with_capacity((n_win * size) as usize * 8);
+        let mut bytes = Vec::with_capacity(total_elems * 8);
         for w in 0..n_win {
             for k in 0..size {
                 bytes.extend_from_slice(&(w * step + k).to_le_bytes());
@@ -1064,7 +1321,7 @@ fn lower_unfold(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
         ctx.builder
             .constant_tensor(onnx_runtime_ir::TensorData::from_raw(
                 DataType::Int64,
-                vec![n_win as usize, size as usize],
+                vec![n_win_u, size_u],
                 bytes,
             ))
     } else {
@@ -1302,28 +1559,44 @@ fn lower_diff(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     Ok(vec![x])
 }
 
-/// Lower `aten.gradient.scalarint(self, spacing=1, dim=None, edge_order=1)` (1st-order central + boundary diffs).
+/// Lower `aten.gradient.scalarint(self, spacing=1, dim=None, edge_order=1)` supporting both
+/// `edge_order=1` (2-point) and `edge_order=2` (3-point one-sided) boundary differences,
+/// promoting integer inputs to floating-point before differencing.
 fn lower_gradient(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
-    let x = ctx.tensor_arg("self", 0)?;
+    let x_raw = ctx.tensor_arg("self", 0)?;
     let spacing = ctx.float_arg("spacing", 1, Some(1.0))?;
     let dims = match ctx.opt_ints_arg("dim", 2)? {
         Some(d) => d,
         None => {
             let r = ctx
                 .builder
-                .rank(x)
+                .rank(x_raw)
                 .ok_or_else(|| ctx.err("aten.gradient requires known input rank"))?;
             (0..r as i64).collect()
         }
     };
-    let dt = ctx.builder.dtype(x);
+    let edge_order = ctx.int_arg("edge_order", 3, Some(1))?;
+    if edge_order != 1 && edge_order != 2 {
+        return Err(ctx.err(format!(
+            "aten.gradient edge_order must be 1 or 2, got {edge_order}"
+        )));
+    }
+    let dt = if ctx.builder.dtype(x_raw).is_float() {
+        ctx.builder.dtype(x_raw)
+    } else {
+        DataType::Float32
+    };
+    let x = ctx.builder.cast(x_raw, dt);
+
     let h = ctx.builder.const_scalar(spacing, dt)?;
     let two_h = ctx.builder.const_scalar(2.0 * spacing, dt)?;
     let zero = ctx.builder.const_i64_vec(&[0]);
     let one = ctx.builder.const_i64_vec(&[1]);
     let two = ctx.builder.const_i64_vec(&[2]);
+    let three = ctx.builder.const_i64_vec(&[3]);
     let neg1 = ctx.builder.const_i64_vec(&[-1]);
     let neg2 = ctx.builder.const_i64_vec(&[-2]);
+    let neg3 = ctx.builder.const_i64_vec(&[-3]);
     let max_v = ctx.builder.const_i64_vec(&[i64::MAX]);
 
     let mut outs = Vec::with_capacity(dims.len());
@@ -1331,8 +1604,20 @@ fn lower_gradient(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
         let ax = ctx.builder.const_i64_vec(&[d]);
         let x0 = ctx.builder.slice(x, zero, one, Some(ax), None);
         let x1 = ctx.builder.slice(x, one, two, Some(ax), None);
-        let v_28 = ctx.builder.sub(x1, x0);
-        let first = ctx.builder.div(v_28, h);
+        let first = if edge_order == 2 {
+            // (-3*x[0] + 4*x[1] - x[2]) / (2*h)
+            let x2 = ctx.builder.slice(x, two, three, Some(ax), None);
+            let c_neg3 = ctx.builder.const_scalar(-3.0, dt)?;
+            let c_4 = ctx.builder.const_scalar(4.0, dt)?;
+            let t0 = ctx.builder.mul(c_neg3, x0);
+            let t1 = ctx.builder.mul(c_4, x1);
+            let s01 = ctx.builder.add(t0, t1);
+            let num = ctx.builder.sub(s01, x2);
+            ctx.builder.div(num, two_h)
+        } else {
+            let v_28 = ctx.builder.sub(x1, x0);
+            ctx.builder.div(v_28, h)
+        };
 
         let mid_hi = ctx.builder.slice(x, two, max_v, Some(ax), None);
         let mid_lo = ctx.builder.slice(x, zero, neg2, Some(ax), None);
@@ -1341,8 +1626,20 @@ fn lower_gradient(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
 
         let xn = ctx.builder.slice(x, neg1, max_v, Some(ax), None);
         let xn1 = ctx.builder.slice(x, neg2, neg1, Some(ax), None);
-        let v_30 = ctx.builder.sub(xn, xn1);
-        let last = ctx.builder.div(v_30, h);
+        let last = if edge_order == 2 {
+            // (x[-3] - 4*x[-2] + 3*x[-1]) / (2*h)
+            let xn2 = ctx.builder.slice(x, neg3, neg2, Some(ax), None);
+            let c_neg4 = ctx.builder.const_scalar(-4.0, dt)?;
+            let c_3 = ctx.builder.const_scalar(3.0, dt)?;
+            let t1 = ctx.builder.mul(c_neg4, xn1);
+            let t2 = ctx.builder.mul(c_3, xn);
+            let s01 = ctx.builder.add(xn2, t1);
+            let num = ctx.builder.add(s01, t2);
+            ctx.builder.div(num, two_h)
+        } else {
+            let v_30 = ctx.builder.sub(xn, xn1);
+            ctx.builder.div(v_30, h)
+        };
         outs.push(ctx.builder.concat(&[first, mid, last], d));
     }
     Ok(outs)
@@ -1360,7 +1657,12 @@ fn lower_trapezoid(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<Va
     let is_x = target == "aten.trapezoid.x";
     let is_cum = target.starts_with("aten.cumulative_trapezoid");
     let dim = ctx.int_arg("dim", 2, Some(-1))?;
-    let ax = ctx.builder.const_i64_vec(&[dim]);
+    let y_rank = ctx.builder.rank(yf);
+    let norm_dim = match y_rank {
+        Some(r) => ctx.normalize_axis(dim, r)?,
+        None => dim,
+    };
+    let ax = ctx.builder.const_i64_vec(&[norm_dim]);
     let zero = ctx.builder.const_i64_vec(&[0]);
     let one = ctx.builder.const_i64_vec(&[1]);
     let neg1 = ctx.builder.const_i64_vec(&[-1]);
@@ -1375,14 +1677,21 @@ fn lower_trapezoid(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<Va
     let step = if is_x {
         let x_raw = ctx.tensor_arg("x", 1)?;
         let x = ctx.builder.cast(x_raw, dt);
-        let x_ax = if ctx.builder.rank(x) == Some(1) {
-            zero
-        } else {
-            ax
-        };
+        let x_is_1d = ctx.builder.rank(x) == Some(1);
+        let x_ax = if x_is_1d { zero } else { ax };
         let x_lo = ctx.builder.slice(x, zero, neg1, Some(x_ax), None);
         let x_hi = ctx.builder.slice(x, one, max_v, Some(x_ax), None);
-        ctx.builder.sub(x_hi, x_lo)
+        let dx = ctx.builder.sub(x_hi, x_lo);
+        // Broadcast 1-D coordinate diffs along `norm_dim` when integrating higher-rank `y`.
+        if x_is_1d
+            && let Some(r) = y_rank
+            && r > 1
+        {
+            let unsq_axes: Vec<i64> = (0..r as i64).filter(|&i| i != norm_dim).collect();
+            ctx.builder.unsqueeze(dx, &unsq_axes)
+        } else {
+            dx
+        }
     } else {
         let dx = ctx.float_arg("dx", 1, Some(1.0))?;
         ctx.builder.const_scalar(dx, dt)?
@@ -1390,7 +1699,7 @@ fn lower_trapezoid(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<Va
 
     let areas = ctx.builder.mul(avg, step);
     if is_cum {
-        let dim_s = ctx.builder.const_i64(dim);
+        let dim_s = ctx.builder.const_i64(norm_dim);
         Ok(vec![ctx.builder.emit1(
             "CumSum",
             vec![Some(areas), Some(dim_s)],

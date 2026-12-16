@@ -182,6 +182,32 @@ fn f32_bytes_le(vals: &[f32]) -> Vec<u8> {
 }
 
 #[cfg(feature = "session")]
+fn t_f64(shape: &[usize], vals: &[f64]) -> Tensor {
+    let mut bytes = Vec::with_capacity(vals.len() * 8);
+    for &v in vals {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    Tensor::from_raw(DataType::Float64, shape.to_vec(), &bytes).unwrap()
+}
+
+#[cfg(feature = "session")]
+fn t_i32(shape: &[usize], vals: &[i32]) -> Tensor {
+    let mut bytes = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    Tensor::from_raw(DataType::Int32, shape.to_vec(), &bytes).unwrap()
+}
+
+#[cfg(feature = "session")]
+fn read_f64_vec(t: &Tensor) -> Vec<f64> {
+    t.as_bytes()
+        .chunks_exact(8)
+        .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+        .collect()
+}
+
+#[cfg(feature = "session")]
 fn run_cpu(bytes: &[u8], feeds: &[(&str, &Tensor)]) -> Vec<Tensor> {
     let prog = import_pt2_bytes(bytes, &ImportOptions::default()).unwrap();
     let mut session = prog
@@ -481,7 +507,6 @@ fn fft_rfft_irfft_and_windows_emit_native_opset29_ops() {
     let prog = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
     assert!(has_op(&prog.graph, "DFT"));
     assert!(has_op(&prog.graph, "HannWindow"));
-    assert!(has_op(&prog.graph, "HammingWindow"));
     assert!(has_op(&prog.graph, "BlackmanWindow"));
 
     #[cfg(feature = "session")]
@@ -492,12 +517,8 @@ fn fft_rfft_irfft_and_windows_emit_native_opset29_ops() {
         assert_close(&outs[0].to_vec_f32(), &signal, 1e-4);
         // Periodic Hann(4) = [0.0, 0.5, 1.0, 0.5]
         assert_close(&outs[1].to_vec_f32(), &[0.0, 0.5, 1.0, 0.5], 1e-4);
-        // Periodic ONNX HammingWindow(4): 25/46 - 21/46 * cos(2*pi*n/4)
-        assert_close(
-            &outs[2].to_vec_f32(),
-            &[4.0 / 46.0, 25.0 / 46.0, 1.0, 25.0 / 46.0],
-            1e-4,
-        );
+        // Periodic PyTorch Hamming(4): 0.54 - 0.46 * cos(2*pi*n/4) = [0.08, 0.54, 1.0, 0.54]
+        assert_close(&outs[2].to_vec_f32(), &[0.08, 0.54, 1.0, 0.54], 1e-5);
         // Periodic Blackman(4) = [0.0, 0.34, 1.0, 0.34]
         assert_close(&outs[3].to_vec_f32(), &[0.0, 0.34, 1.0, 0.34], 1e-3);
     }
@@ -764,9 +785,9 @@ fn linalg_std_and_core_gaps_execute_accurately() {
             "metadata": {}
         },
         {
-            "target": "torch.ops.aten.linalg_slogdet.default",
+            "target": "torch.ops.aten._linalg_det.default",
             "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "m"}}, "kind": 1}],
-            "outputs": [{"as_tensor": {"name": "sign"}}, {"as_tensor": {"name": "logabsdet"}}],
+            "outputs": [{"as_tensor": {"name": "det_v"}}],
             "metadata": {}
         },
         {
@@ -853,23 +874,12 @@ fn linalg_std_and_core_gaps_execute_accurately() {
             ("ib", 5, &[3]),
         ],
         &[
-            "vnorm",
-            "sign",
-            "logabsdet",
-            "vand",
-            "kr",
-            "td",
-            "g",
-            "l",
-            "df",
-            "trap",
-            "unf",
+            "vnorm", "det_v", "vand", "kr", "td", "g", "l", "df", "trap", "unf",
         ],
         nodes,
         vec![
             ("vnorm", 7, &[1, 1]),
-            ("sign", 7, &[]),
-            ("logabsdet", 7, &[]),
+            ("det_v", 7, &[]),
             ("vand", 7, &[3, 3]),
             ("kr", 7, &[9]),
             ("td", 7, &[2, 2]),
@@ -895,32 +905,31 @@ fn linalg_std_and_core_gaps_execute_accurately() {
         let outs = run_cpu(&bytes, &[("m", &m), ("v", &v), ("ia", &ia), ("ib", &ib)]);
         assert_eq!(outs[0].shape, &[1, 1]);
         assert_close(&outs[0].to_vec_f32(), &[30.0f32.sqrt()], 1e-5);
-        assert_close(&outs[1].to_vec_f32(), &[-1.0], 1e-5);
-        assert_close(&outs[2].to_vec_f32(), &[2.0f32.ln()], 1e-5);
+        assert_close(&outs[1].to_vec_f32(), &[-2.0], 1e-5);
         // vander([1, 2, 4], 3) = [[1,1,1],[1,2,4],[1,4,16]]
         assert_close(
-            &outs[3].to_vec_f32(),
+            &outs[2].to_vec_f32(),
             &[1.0, 1.0, 1.0, 1.0, 2.0, 4.0, 1.0, 4.0, 16.0],
             1e-5,
         );
         // kron([1,2,4],[1,2,4])
         assert_close(
-            &outs[4].to_vec_f32(),
+            &outs[3].to_vec_f32(),
             &[1.0, 2.0, 4.0, 2.0, 4.0, 8.0, 4.0, 8.0, 16.0],
             1e-5,
         );
         // m @ m = [[7, 10], [15, 22]]
-        assert_close(&outs[5].to_vec_f32(), &[7.0, 10.0, 15.0, 22.0], 1e-5);
+        assert_close(&outs[4].to_vec_f32(), &[7.0, 10.0, 15.0, 22.0], 1e-5);
         // gcd([12, 0, -15], [18, 7, 25]) = [6, 7, 5]
-        assert_eq!(outs[6].to_vec_i64(), &[6, 7, 5]);
+        assert_eq!(outs[5].to_vec_i64(), &[6, 7, 5]);
         // lcm([12, 0, -15], [18, 7, 25]) = [36, 0, 75]
-        assert_eq!(outs[7].to_vec_i64(), &[36, 0, 75]);
+        assert_eq!(outs[6].to_vec_i64(), &[36, 0, 75]);
         // diff([1, 2, 4]) = [1, 2]
-        assert_close(&outs[8].to_vec_f32(), &[1.0, 2.0], 1e-5);
+        assert_close(&outs[7].to_vec_f32(), &[1.0, 2.0], 1e-5);
         // trapezoid([1, 2, 4], dx=2) = (1.5 + 3.0) * 2 = 9.0
-        assert_close(&outs[9].to_vec_f32(), &[9.0], 1e-5);
+        assert_close(&outs[8].to_vec_f32(), &[9.0], 1e-5);
         // unfold([1, 2, 4], 0, 2, 1) = [[1, 2], [2, 4]]
-        assert_close(&outs[10].to_vec_f32(), &[1.0, 2.0, 2.0, 4.0], 1e-5);
+        assert_close(&outs[9].to_vec_f32(), &[1.0, 2.0, 2.0, 4.0], 1e-5);
     }
 }
 
@@ -999,8 +1008,22 @@ fn zero_copy_mmap_weights_for_stored_on_disk_pt2_and_inline_fallbacks() {
     std::fs::write(&stored_path, &stored_bytes).unwrap();
     std::fs::write(&deflated_path, &deflated_bytes).unwrap();
 
-    // 1. On-disk STORED archive -> zero-copy WeightRef::External backed by mmap!
-    let imported_stored = import_pt2(&stored_path, &ImportOptions::default()).unwrap();
+    // 0. Default ImportOptions (`zero_copy_mmap: false`) decodes owned WeightRef::Inline even for
+    //    on-disk STORED archives so callers may delete/mutate the `.pt2` file after import.
+    let imported_default = import_pt2(&stored_path, &ImportOptions::default()).unwrap();
+    let (_, default_ref) = imported_default.graph.initializers().iter().next().unwrap();
+    assert!(
+        matches!(default_ref, WeightRef::Inline(_)),
+        "default import_pt2 must produce safe owned WeightRef::Inline weights"
+    );
+
+    // 1. Opt-in `zero_copy_mmap: true` on an on-disk STORED archive -> single-backing mmap
+    //    WeightRef::External without reopening the path or copying into Vec<u8>!
+    let mmap_opts = ImportOptions {
+        zero_copy_mmap: true,
+        ..ImportOptions::default()
+    };
+    let imported_stored = import_pt2(&stored_path, &mmap_opts).unwrap();
     let (&w_vid, w_ref) = imported_stored
         .graph
         .initializers()
@@ -1040,7 +1063,7 @@ fn zero_copy_mmap_weights_for_stored_on_disk_pt2_and_inline_fallbacks() {
         .expect("weight bytes must exist verbatim in STORED archive");
     corrupt_bytes[pos] ^= 0xFF;
     std::fs::write(&corrupt_path, &corrupt_bytes).unwrap();
-    let err = import_pt2(&corrupt_path, &ImportOptions::default())
+    let err = import_pt2(&corrupt_path, &mmap_opts)
         .err()
         .expect("corrupted STORED weight must fail CRC32 check");
     assert!(
@@ -1048,8 +1071,39 @@ fn zero_copy_mmap_weights_for_stored_on_disk_pt2_and_inline_fallbacks() {
         "expected CRC32 mismatch diagnostic, got: {err}"
     );
 
-    // 3. On-disk DEFLATE archive -> clean fallback to WeightRef::Inline!
-    let imported_deflated = import_pt2(&deflated_path, &ImportOptions::default()).unwrap();
+    // 2b. Zeroed Central Directory CRC32 (0x0000_0000) on a non-empty entry must NOT bypass CRC32!
+    let mut zero_crc_bytes = stored_bytes.clone();
+    let cd_sig: &[u8] = &[0x50, 0x4b, 0x01, 0x02];
+    let mut patched = false;
+    let mut i = 0usize;
+    while i + 46 <= zero_crc_bytes.len() {
+        if &zero_crc_bytes[i..i + 4] == cd_sig {
+            let name_len =
+                u16::from_le_bytes([zero_crc_bytes[i + 28], zero_crc_bytes[i + 29]]) as usize;
+            let name =
+                std::str::from_utf8(&zero_crc_bytes[i + 46..i + 46 + name_len]).unwrap_or("");
+            if name.ends_with("w.bin") {
+                zero_crc_bytes[i + 16..i + 20].copy_from_slice(&0u32.to_le_bytes());
+                patched = true;
+            }
+        }
+        i += 1;
+    }
+    assert!(patched, "must locate w.bin Central Directory header");
+    let zero_crc_path = dir_path.join("zero_crc.pt2");
+    std::fs::write(&zero_crc_path, &zero_crc_bytes).unwrap();
+    for opts in [ImportOptions::default(), mmap_opts.clone()] {
+        let err = import_pt2(&zero_crc_path, &opts)
+            .err()
+            .expect("zeroed Central Directory CRC32 on non-empty entry must fail verification");
+        assert!(
+            err.to_string().contains("CRC32"),
+            "expected CRC32 mismatch when expected_crc32 == 0, got: {err}"
+        );
+    }
+
+    // 3. On-disk DEFLATE archive with `zero_copy_mmap: true` -> clean fallback to WeightRef::Inline!
+    let imported_deflated = import_pt2(&deflated_path, &mmap_opts).unwrap();
     let (_, def_ref) = imported_deflated
         .graph
         .initializers()
@@ -1062,7 +1116,7 @@ fn zero_copy_mmap_weights_for_stored_on_disk_pt2_and_inline_fallbacks() {
     );
 
     // 4. In-memory bytes import of STORED archive -> clean fallback to WeightRef::Inline!
-    let imported_mem = import_pt2_bytes(&stored_bytes, &ImportOptions::default()).unwrap();
+    let imported_mem = import_pt2_bytes(&stored_bytes, &mmap_opts).unwrap();
     let (_, mem_ref) = imported_mem.graph.initializers().iter().next().unwrap();
     assert!(
         matches!(mem_ref, WeightRef::Inline(_)),
@@ -1090,4 +1144,855 @@ fn zero_copy_mmap_weights_for_stored_on_disk_pt2_and_inline_fallbacks() {
     drop(imported_stored);
 
     let _ = std::fs::remove_dir_all(&dir_path);
+}
+
+// ============================================================================
+// 7. Self-Review Regression Tests (Items 3–21)
+// ============================================================================
+
+#[test]
+fn review_symbolic_domain_normalization_opset29_preservation_and_conflicts() {
+    // 1. `"ai.onnx"` normalizes to `""` and preserves opset 29 even when `version = 18` is passed.
+    let ok_nodes = json!([
+        {
+            "target": "torch.ops.onnx_symbolic._symbolic.default",
+            "inputs": [
+                {"name": "inputs", "arg": {"as_tensors": [{"name": "x"}]}, "kind": 1},
+                {"name": "op_type", "arg": {"as_string": "Elu"}, "kind": 1},
+                {"name": "onnx_dtype", "arg": {"as_int": 1}, "kind": 1},
+                {"name": "attr_keys", "arg": {"as_strings": ["alpha"]}, "kind": 2},
+                {"name": "attr_types", "arg": {"as_strings": ["f"]}, "kind": 2},
+                {"name": "attr_pos", "arg": {"as_int_lists": [[0, 1]]}, "kind": 2},
+                {"name": "attr_floats", "arg": {"as_floats": [1.5]}, "kind": 2},
+                {"name": "domain", "arg": {"as_string": "ai.onnx"}, "kind": 2},
+                {"name": "version", "arg": {"as_int": 18}, "kind": 2}
+            ],
+            "outputs": [{"as_tensor": {"name": "y"}}],
+            "metadata": {}
+        }
+    ]);
+    let ok_bytes = build_stateless_pt2(&[("x", 7, &[3])], &["y"], ok_nodes, vec![("y", 7, &[3])]);
+    let prog = import_pt2_bytes(&ok_bytes, &ImportOptions::default()).unwrap();
+    assert_eq!(prog.graph.opset_imports().get(""), Some(&29));
+    assert!(!prog.graph.opset_imports().contains_key("ai.onnx"));
+
+    // 2. Legacy incompatible default-domain schema (`Squeeze` with `axes` attr at opset 11) is rejected.
+    let bad_legacy = json!([
+        {
+            "target": "torch.ops.onnx_symbolic._symbolic.default",
+            "inputs": [
+                {"name": "inputs", "arg": {"as_tensors": [{"name": "x"}]}, "kind": 1},
+                {"name": "op_type", "arg": {"as_string": "Squeeze"}, "kind": 1},
+                {"name": "onnx_dtype", "arg": {"as_int": 1}, "kind": 1},
+                {"name": "attr_keys", "arg": {"as_strings": ["axes"]}, "kind": 2},
+                {"name": "attr_types", "arg": {"as_strings": ["is"]}, "kind": 2},
+                {"name": "attr_pos", "arg": {"as_int_lists": [[0, 1]]}, "kind": 2},
+                {"name": "attr_ints", "arg": {"as_ints": [0]}, "kind": 2},
+                {"name": "domain", "arg": {"as_string": "ai.onnx"}, "kind": 2},
+                {"name": "version", "arg": {"as_int": 11}, "kind": 2}
+            ],
+            "outputs": [{"as_tensor": {"name": "y"}}],
+            "metadata": {}
+        }
+    ]);
+    let bad_legacy_bytes = build_stateless_pt2(
+        &[("x", 7, &[1, 3])],
+        &["y"],
+        bad_legacy,
+        vec![("y", 7, &[3])],
+    );
+    let err = import_pt2_bytes(&bad_legacy_bytes, &ImportOptions::default())
+        .err()
+        .expect("incompatible legacy opset 11 Squeeze(axes=...) must be rejected");
+    assert!(err.to_string().contains("incompatible with opset 29"));
+
+    // 3. Conflicting custom-domain version requests are rejected instead of silently overwritten.
+    let conflict_nodes = json!([
+        {
+            "target": "torch.ops.onnx_symbolic._symbolic.default",
+            "inputs": [
+                {"name": "inputs", "arg": {"as_tensors": [{"name": "x"}]}, "kind": 1},
+                {"name": "op_type", "arg": {"as_string": "CustomA"}, "kind": 1},
+                {"name": "onnx_dtype", "arg": {"as_int": 1}, "kind": 1},
+                {"name": "domain", "arg": {"as_string": "com.custom"}, "kind": 2},
+                {"name": "version", "arg": {"as_int": 1}, "kind": 2}
+            ],
+            "outputs": [{"as_tensor": {"name": "h"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.onnx_symbolic._symbolic.default",
+            "inputs": [
+                {"name": "inputs", "arg": {"as_tensors": [{"name": "h"}]}, "kind": 1},
+                {"name": "op_type", "arg": {"as_string": "CustomB"}, "kind": 1},
+                {"name": "onnx_dtype", "arg": {"as_int": 1}, "kind": 1},
+                {"name": "domain", "arg": {"as_string": "com.custom"}, "kind": 2},
+                {"name": "version", "arg": {"as_int": 2}, "kind": 2}
+            ],
+            "outputs": [{"as_tensor": {"name": "y"}}],
+            "metadata": {}
+        }
+    ]);
+    let conflict_bytes = build_stateless_pt2(
+        &[("x", 7, &[3])],
+        &["y"],
+        conflict_nodes,
+        vec![("h", 7, &[3]), ("y", 7, &[3])],
+    );
+    let err = import_pt2_bytes(&conflict_bytes, &ImportOptions::default())
+        .err()
+        .expect("conflicting custom domain versions must fail");
+    assert!(err.to_string().contains("conflicting"));
+}
+
+#[cfg(feature = "session")]
+#[test]
+fn review_complex_div_sqrt_log_atan2_movement_and_promotion() {
+    // ScalarType: Float=7, Double=8, ComplexFloat=10, ComplexDouble=11
+    let nodes = json!([
+        // Overflow/underflow-safe Smith complex/complex and real/complex division
+        {
+            "target": "torch.ops.aten.div.Tensor",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "z_ext"}}, "kind": 1},
+                {"name": "other", "arg": {"as_tensor": {"name": "z_ext"}}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "z_self_div"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.div.Tensor",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "r_ext"}}, "kind": 1},
+                {"name": "other", "arg": {"as_tensor": {"name": "z_ext"}}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "r_over_z"}}],
+            "metadata": {}
+        },
+        // Cancellation-free sqrt & -0.0 branch cut
+        {
+            "target": "torch.ops.aten.sqrt.default",
+            "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "z_sqrt"}}, "kind": 1}],
+            "outputs": [{"as_tensor": {"name": "sq"}}],
+            "metadata": {}
+        },
+        // Overflow-safe log(3e38 + 3e38j) in complex64
+        {
+            "target": "torch.ops.aten.log.default",
+            "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "z_huge"}}, "kind": 1}],
+            "outputs": [{"as_tensor": {"name": "lg"}}],
+            "metadata": {}
+        },
+        // Sign-bit-aware angle(-1 - 0j) == -pi vs angle(-1 + 0j) == +pi
+        {
+            "target": "torch.ops.aten.angle.default",
+            "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "z_branch"}}, "kind": 1}],
+            "outputs": [{"as_tensor": {"name": "ang"}}],
+            "metadata": {}
+        },
+        // Non-singleton squeeze.dim is a no-op; negative narrow start normalizes before adding length
+        {
+            "target": "torch.ops.aten.squeeze.dim",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "z_seq"}}, "kind": 1},
+                {"name": "dim", "arg": {"as_int": 0}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "z_sqz"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.narrow.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "z_sqz"}}, "kind": 1},
+                {"name": "dim", "arg": {"as_int": 0}, "kind": 1},
+                {"name": "start", "arg": {"as_int": -2}, "kind": 1},
+                {"name": "length", "arg": {"as_int": 2}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "z_nar"}}],
+            "metadata": {}
+        },
+        // Rank-aware promotion: 1-D complex64 * 0-D float64 -> stays complex64 (Float32)
+        {
+            "target": "torch.ops.aten.mul.Tensor",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "z_seq"}}, "kind": 1},
+                {"name": "other", "arg": {"as_tensor": {"name": "f64_scalar"}}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "z_prom"}}],
+            "metadata": {}
+        },
+        // Complex sum with dtype=ComplexDouble (11) casts before reducing to Float64
+        {
+            "target": "torch.ops.aten.sum.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "z_seq"}}, "kind": 1},
+                {"name": "dtype", "arg": {"as_scalar_type": 11}, "kind": 2}
+            ],
+            "outputs": [{"as_tensor": {"name": "z_sum64"}}],
+            "metadata": {}
+        }
+    ]);
+    let bytes = build_stateless_pt2(
+        &[
+            ("z_ext", 10, &[2]),
+            ("r_ext", 7, &[2]),
+            ("z_sqrt", 10, &[2]),
+            ("z_huge", 10, &[1]),
+            ("z_branch", 10, &[2]),
+            ("z_seq", 10, &[4]),
+            ("f64_scalar", 8, &[]),
+        ],
+        &[
+            "z_self_div",
+            "r_over_z",
+            "sq",
+            "lg",
+            "ang",
+            "z_nar",
+            "z_prom",
+            "z_sum64",
+        ],
+        nodes,
+        vec![
+            ("z_self_div", 10, &[2]),
+            ("r_over_z", 10, &[2]),
+            ("sq", 10, &[2]),
+            ("lg", 10, &[1]),
+            ("ang", 7, &[2]),
+            ("z_sqz", 10, &[4]),
+            ("z_nar", 10, &[2]),
+            ("z_prom", 10, &[4]),
+            ("z_sum64", 11, &[]),
+        ],
+    );
+    let prog = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
+    assert_eq!(prog.signature.user_outputs[6].dtype, DataType::Float32);
+    assert_eq!(prog.signature.user_outputs[7].dtype, DataType::Float64);
+
+    let z_ext = Tensor::from_f32(&[2, 2], &[1e20, 1e20, 1e-30, 1e-30]).unwrap();
+    let r_ext = Tensor::from_f32(&[2], &[1e20, 1e-30]).unwrap();
+    let z_sqrt = Tensor::from_f32(&[2, 2], &[1e8, 1.0, -1.0, -0.0]).unwrap();
+    let z_huge = Tensor::from_f32(&[1, 2], &[3e38, 3e38]).unwrap();
+    let z_branch = Tensor::from_f32(&[2, 2], &[-1.0, -0.0, -1.0, 0.0]).unwrap();
+    let z_seq = Tensor::from_f32(&[4, 2], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]).unwrap();
+    let f64_scalar = t_f64(&[], &[2.0]);
+
+    let outs = run_cpu(
+        &bytes,
+        &[
+            ("z_ext", &z_ext),
+            ("r_ext", &r_ext),
+            ("z_sqrt", &z_sqrt),
+            ("z_huge", &z_huge),
+            ("z_branch", &z_branch),
+            ("z_seq", &z_seq),
+            ("f64_scalar", &f64_scalar),
+        ],
+    );
+    // Smith division: z/z == [1+0j, 1+0j], r/z == [0.5-0.5j, 0.5-0.5j]
+    assert_close(&outs[0].to_vec_f32(), &[1.0, 0.0, 1.0, 0.0], 1e-5);
+    assert_close(&outs[1].to_vec_f32(), &[0.5, -0.5, 0.5, -0.5], 1e-5);
+    // sqrt(1e8+1j) == 1e4 + 5e-5j; sqrt(-1-0j) == 0 - 1j
+    assert_close(&outs[2].to_vec_f32(), &[1e4, 5e-5, 0.0, -1.0], 1e-5);
+    // log(3e38+3e38j) stays finite: re = ln(3e38) + 0.5*ln(2) ≈ 88.9438, im = pi/4
+    let lg_v = outs[3].to_vec_f32();
+    assert!(lg_v[0].is_finite() && lg_v[1].is_finite());
+    assert_close(
+        &lg_v,
+        &[
+            (3e38_f64.ln() + 0.5 * 2.0_f64.ln()) as f32,
+            std::f32::consts::FRAC_PI_4,
+        ],
+        1e-3,
+    );
+    // angle(-1 - 0j) == -pi, angle(-1 + 0j) == +pi
+    assert_close(
+        &outs[4].to_vec_f32(),
+        &[-std::f32::consts::PI, std::f32::consts::PI],
+        1e-5,
+    );
+    // narrow(0, -2, 2) -> last 2 complex elements [5+6j, 7+8j]
+    assert_close(&outs[5].to_vec_f32(), &[5.0, 6.0, 7.0, 8.0], 1e-5);
+    // 1-D complex64 * 0-D float64 -> Float32 output
+    assert_eq!(outs[6].dtype, DataType::Float32);
+    assert_close(
+        &outs[6].to_vec_f32(),
+        &[2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0],
+        1e-5,
+    );
+    // sum(dtype=complex128) -> Float64 [16.0, 20.0]
+    assert_eq!(outs[7].dtype, DataType::Float64);
+    assert_eq!(read_f64_vec(&outs[7]), vec![16.0, 20.0]);
+}
+
+#[cfg(feature = "session")]
+#[test]
+fn review_complex_symbolic_split_and_fft_stft_window_edge_cases() {
+    // 1. Complex symbolic `split(split_size=6)` on runtime length 10 -> [6, 4] (NOT [5, 5]).
+    let sym_ep = wrap_ep(
+        json!({
+            "inputs": [{"as_tensor": {"name": "z"}}],
+            "outputs": [{"as_tensor": {"name": "p0"}}, {"as_tensor": {"name": "p1"}}],
+            "nodes": [{
+                "target": "torch.ops.aten.split.Tensor",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "z"}}, "kind": 1},
+                    {"name": "split_size", "arg": {"as_int": 6}, "kind": 1},
+                    {"name": "dim", "arg": {"as_int": 0}, "kind": 1}
+                ],
+                "outputs": [{"as_tensors": [{"name": "p0"}, {"name": "p1"}]}],
+                "metadata": {}
+            }],
+            "tensor_values": {
+                "z": {
+                    "dtype": 10,
+                    "sizes": [{"as_expr": {"expr_str": "Symbol('s0')"}}],
+                    "requires_grad": false,
+                    "device": {"type": "cpu", "index": null},
+                    "strides": [{"as_int": 1}],
+                    "storage_offset": {"as_int": 0},
+                    "layout": 7
+                },
+                "p0": {
+                    "dtype": 10,
+                    "sizes": [{"as_expr": {"expr_str": "Symbol('s1')"}}],
+                    "requires_grad": false,
+                    "device": {"type": "cpu", "index": null},
+                    "strides": [{"as_int": 1}],
+                    "storage_offset": {"as_int": 0},
+                    "layout": 7
+                },
+                "p1": {
+                    "dtype": 10,
+                    "sizes": [{"as_expr": {"expr_str": "Symbol('s2')"}}],
+                    "requires_grad": false,
+                    "device": {"type": "cpu", "index": null},
+                    "strides": [{"as_int": 1}],
+                    "storage_offset": {"as_int": 0},
+                    "layout": 7
+                }
+            },
+            "sym_int_values": {},
+            "sym_bool_values": {},
+            "is_single_tensor_return": false
+        }),
+        json!([{"user_input": {"arg": {"as_tensor": {"name": "z"}}}}]),
+        json!([
+            {"user_output": {"arg": {"as_tensor": {"name": "p0"}}}},
+            {"user_output": {"arg": {"as_tensor": {"name": "p1"}}}}
+        ]),
+    );
+    let mut b = Pt2Builder::new();
+    b.add_model(&sym_ep, &json!({"config": {}}));
+    let sym_bytes = b.build();
+    let z10 = Tensor::from_f32(&[10, 2], &(0..20).map(|i| i as f32).collect::<Vec<_>>()).unwrap();
+    let split_outs = run_cpu(&sym_bytes, &[("z", &z10)]);
+    assert_eq!(split_outs[0].shape, vec![6, 2]);
+    assert_eq!(split_outs[1].shape, vec![4, 2]);
+
+    // 2. FFT `irfft` with `optimize: false` (no DCE), `fftn`/`irfftn` with `s=[-1,-1]`,
+    //    STFT short supplied window & complex 1-D signal, and length-1 windows.
+    let nodes = json!([
+        {
+            "target": "torch.ops.aten.fft_rfftn.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "mat"}}, "kind": 1},
+                {"name": "s", "arg": {"as_ints": [-1, -1]}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "spec2"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.fft_irfftn.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "spec2"}}, "kind": 1},
+                {"name": "s", "arg": {"as_ints": [-1, -1]}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "recon2"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.stft.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "sig"}}, "kind": 1},
+                {"name": "n_fft", "arg": {"as_int": 4}, "kind": 1},
+                {"name": "hop_length", "arg": {"as_int": 2}, "kind": 1},
+                {"name": "win_length", "arg": {"as_int": 2}, "kind": 1},
+                {"name": "window", "arg": {"as_tensor": {"name": "short_win"}}, "kind": 1},
+                {"name": "normalized", "arg": {"as_bool": false}, "kind": 1},
+                {"name": "onesided", "arg": {"as_bool": true}, "kind": 1},
+                {"name": "return_complex", "arg": {"as_bool": false}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "stft_short"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.stft.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "csig"}}, "kind": 1},
+                {"name": "n_fft", "arg": {"as_int": 4}, "kind": 1},
+                {"name": "hop_length", "arg": {"as_int": 2}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "stft_cplx"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.hann_window.periodic",
+            "inputs": [
+                {"name": "window_length", "arg": {"as_int": 1}, "kind": 1},
+                {"name": "periodic", "arg": {"as_bool": false}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "h1"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.hamming_window.periodic",
+            "inputs": [
+                {"name": "window_length", "arg": {"as_int": 1}, "kind": 1},
+                {"name": "periodic", "arg": {"as_bool": true}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "hm1"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.blackman_window.periodic",
+            "inputs": [
+                {"name": "window_length", "arg": {"as_int": 1}, "kind": 1},
+                {"name": "periodic", "arg": {"as_bool": false}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "b1"}}],
+            "metadata": {}
+        }
+    ]);
+    let bytes = build_stateless_pt2(
+        &[
+            ("mat", 7, &[2, 4]),
+            ("sig", 7, &[1, 6]),
+            ("short_win", 7, &[2]),
+            ("csig", 10, &[6]),
+        ],
+        &["recon2", "stft_short", "stft_cplx", "h1", "hm1", "b1"],
+        nodes,
+        vec![
+            ("spec2", 10, &[2, 3]),
+            ("recon2", 7, &[2, 4]),
+            ("stft_short", 7, &[1, 3, 2, 2]),
+            ("stft_cplx", 7, &[4, 2, 2]),
+            ("h1", 7, &[1]),
+            ("hm1", 7, &[1]),
+            ("b1", 7, &[1]),
+        ],
+    );
+    // Run with `optimize: false` to ensure irfft's Squeeze(-1) never references lane 1!
+    let no_opt = ImportOptions {
+        optimize: false,
+        ..ImportOptions::default()
+    };
+    let prog = import_pt2_bytes(&bytes, &no_opt).unwrap();
+    let mut sess = prog
+        .into_session_builder()
+        .device(DevicePreference::Cpu)
+        .build()
+        .unwrap();
+    let mat_vals = [1.0f32, 2.0, -1.0, 0.5, 3.0, -2.0, 0.25, 1.5];
+    let mat = Tensor::from_f32(&[2, 4], &mat_vals).unwrap();
+    let sig = Tensor::from_f32(&[1, 6], &[1.0; 6]).unwrap();
+    let short_win = Tensor::from_f32(&[2], &[1.0, 1.0]).unwrap();
+    let csig = Tensor::from_f32(
+        &[6, 2],
+        &[1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0],
+    )
+    .unwrap();
+    let outs = sess
+        .run(&[
+            ("mat", &mat),
+            ("sig", &sig),
+            ("short_win", &short_win),
+            ("csig", &csig),
+        ])
+        .unwrap();
+    assert_close(&outs[0].to_vec_f32(), &mat_vals, 1e-4);
+    // Short window [0, 1, 1, 0] on constant 1.0 -> DC bin = (2, 0)
+    assert_close(&outs[1].to_vec_f32()[0..4], &[2.0, 0.0, 2.0, 0.0], 1e-4);
+    // Complex 1-D signal defaults to onesided=false -> shape [4, 2, 2]
+    assert_eq!(outs[2].shape, vec![4, 2, 2]);
+    // Length-1 windows all return [1.0]
+    assert_close(&outs[3].to_vec_f32(), &[1.0], 1e-6);
+    assert_close(&outs[4].to_vec_f32(), &[1.0], 1e-6);
+    assert_close(&outs[5].to_vec_f32(), &[1.0], 1e-6);
+}
+
+#[cfg(feature = "session")]
+#[test]
+fn review_special_xlogy_nan_large_gammainc_small_ndtri_k_and_negative_zeta() {
+    let nodes = json!([
+        {
+            "target": "torch.ops.aten.xlogy.Tensor",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "zero_f32"}}, "kind": 1},
+                {"name": "other", "arg": {"as_tensor": {"name": "nan_f32"}}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "xl"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.special_xlog1py.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "zero_f32"}}, "kind": 1},
+                {"name": "other", "arg": {"as_tensor": {"name": "nan_f32"}}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "xl1p"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.special_gammainc.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "big_a"}}, "kind": 1},
+                {"name": "other", "arg": {"as_tensor": {"name": "big_a"}}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "ginc"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.special_gammaincc.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "big_a"}}, "kind": 1},
+                {"name": "other", "arg": {"as_tensor": {"name": "big_a"}}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "gincc"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.special_ndtri.default",
+            "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "tiny_f64"}}, "kind": 1}],
+            "outputs": [{"as_tensor": {"name": "ndtri_tiny"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.special_modified_bessel_k0.default",
+            "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "tiny_f64"}}, "kind": 1}],
+            "outputs": [{"as_tensor": {"name": "k0_tiny"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.special_zeta.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "z_s"}}, "kind": 1},
+                {"name": "other", "arg": {"as_tensor": {"name": "z_q"}}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "zeta_neg"}}],
+            "metadata": {}
+        }
+    ]);
+    // ScalarType: Float=7, Double=8
+    let bytes = build_stateless_pt2(
+        &[
+            ("zero_f32", 7, &[1]),
+            ("nan_f32", 7, &[1]),
+            ("big_a", 8, &[1]),
+            ("tiny_f64", 8, &[1]),
+            ("z_s", 8, &[1]),
+            ("z_q", 8, &[1]),
+        ],
+        &[
+            "xl",
+            "xl1p",
+            "ginc",
+            "gincc",
+            "ndtri_tiny",
+            "k0_tiny",
+            "zeta_neg",
+        ],
+        nodes,
+        vec![
+            ("xl", 7, &[1]),
+            ("xl1p", 7, &[1]),
+            ("ginc", 8, &[1]),
+            ("gincc", 8, &[1]),
+            ("ndtri_tiny", 8, &[1]),
+            ("k0_tiny", 8, &[1]),
+            ("zeta_neg", 8, &[1]),
+        ],
+    );
+    let zero_f32 = Tensor::from_f32(&[1], &[0.0]).unwrap();
+    let nan_f32 = Tensor::from_f32(&[1], &[f32::NAN]).unwrap();
+    let big_a = t_f64(&[1], &[1e6]);
+    let tiny_f64 = t_f64(&[1], &[1e-40]);
+    let z_s = t_f64(&[1], &[2.0]);
+    let z_q = t_f64(&[1], &[-12.5]);
+    let outs = run_cpu(
+        &bytes,
+        &[
+            ("zero_f32", &zero_f32),
+            ("nan_f32", &nan_f32),
+            ("big_a", &big_a),
+            ("tiny_f64", &tiny_f64),
+            ("z_s", &z_s),
+            ("z_q", &z_q),
+        ],
+    );
+    assert!(
+        outs[0].to_vec_f32()[0].is_nan(),
+        "xlogy(0, NaN) must be NaN"
+    );
+    assert!(
+        outs[1].to_vec_f32()[0].is_nan(),
+        "xlog1py(0, NaN) must be NaN"
+    );
+    let ginc = read_f64_vec(&outs[2])[0];
+    let gincc = read_f64_vec(&outs[3])[0];
+    assert!(
+        (ginc - 0.50013298).abs() < 1e-5,
+        "gammainc(1e6, 1e6) got {ginc}"
+    );
+    assert!(
+        (gincc - 0.49986702).abs() < 1e-5,
+        "gammaincc(1e6, 1e6) got {gincc}"
+    );
+    // ndtri(1e-40) ≈ -13.3137 (NOT clamped to ndtri(1e-35) ≈ -12.42)
+    let nd = read_f64_vec(&outs[4])[0];
+    assert!((nd - (-13.3137)).abs() < 1e-2, "ndtri(1e-40) got {nd}");
+    // K0(1e-40) ≈ -ln(1e-40 / 2) - gamma ≈ 92.219 (NOT clamped to ~69.2)
+    let k0 = read_f64_vec(&outs[5])[0];
+    assert!((k0 - 92.219).abs() < 1e-2, "bessel_k0(1e-40) got {k0}");
+    // zeta(2, -12.5) ≈ 9.792719
+    let z = read_f64_vec(&outs[6])[0];
+    assert!((z - 9.79271918).abs() < 1e-5, "zeta(2, -12.5) got {z}");
+}
+
+#[test]
+fn review_linalg_and_core_fixes() {
+    // 1. Reject slogdet, matrix_norm spectral ord=2/-2, and nuclear ord="nuc" with actionable errors.
+    for (label, node) in [
+        (
+            "slogdet",
+            json!({
+                "target": "torch.ops.aten.linalg_slogdet.default",
+                "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "m"}}, "kind": 1}],
+                "outputs": [{"as_tensor": {"name": "s"}}, {"as_tensor": {"name": "l"}}],
+                "metadata": {}
+            }),
+        ),
+        (
+            "matrix_norm_spectral",
+            json!({
+                "target": "torch.ops.aten.linalg_matrix_norm.default",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "m"}}, "kind": 1},
+                    {"name": "ord", "arg": {"as_float": 2.0}, "kind": 1}
+                ],
+                "outputs": [{"as_tensor": {"name": "s"}}],
+                "metadata": {}
+            }),
+        ),
+        (
+            "matrix_norm_nuc",
+            json!({
+                "target": "torch.ops.aten.linalg_matrix_norm.str_ord",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "m"}}, "kind": 1},
+                    {"name": "ord", "arg": {"as_string": "nuc"}, "kind": 1}
+                ],
+                "outputs": [{"as_tensor": {"name": "s"}}],
+                "metadata": {}
+            }),
+        ),
+    ] {
+        let out_names: Vec<&str> = if label == "slogdet" {
+            vec!["s", "l"]
+        } else {
+            vec!["s"]
+        };
+        let bytes = build_stateless_pt2(
+            &[("m", 7, &[2, 2])],
+            &out_names,
+            Value::Array(vec![node]),
+            vec![("s", 7, &[]), ("l", 7, &[])],
+        );
+        let err = import_pt2_bytes(&bytes, &ImportOptions::default())
+            .err()
+            .unwrap_or_else(|| panic!("{label} must be rejected in Phase 3a"));
+        assert!(
+            err.to_string().contains("Phase 3b"),
+            "{label} error must reference Phase 3b: {err}"
+        );
+    }
+
+    // 2. Large `unfold` does NOT allocate a static index constant (emits `Range`), and
+    //    `multi_dot([1000,2], [2,1000], [1000,2])` parenthesizes the last two matrices first.
+    let struct_nodes = json!([
+        {
+            "target": "torch.ops.aten.unfold.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "big_vec"}}, "kind": 1},
+                {"name": "dimension", "arg": {"as_int": 0}, "kind": 1},
+                {"name": "size", "arg": {"as_int": 64}, "kind": 1},
+                {"name": "step", "arg": {"as_int": 1}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "big_unf"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_multi_dot.default",
+            "inputs": [{
+                "name": "tensors",
+                "arg": {"as_tensors": [{"name": "a"}, {"name": "b"}, {"name": "c"}]},
+                "kind": 1
+            }],
+            "outputs": [{"as_tensor": {"name": "md"}}],
+            "metadata": {}
+        }
+    ]);
+    let struct_bytes = build_stateless_pt2(
+        &[
+            ("big_vec", 7, &[100_000]),
+            ("a", 7, &[1000, 2]),
+            ("b", 7, &[2, 1000]),
+            ("c", 7, &[1000, 2]),
+        ],
+        &["big_unf", "md"],
+        struct_nodes,
+        vec![("big_unf", 7, &[99_937, 64]), ("md", 7, &[1000, 2])],
+    );
+    let struct_prog = import_pt2_bytes(&struct_bytes, &ImportOptions::default()).unwrap();
+    assert!(
+        has_op(&struct_prog.graph, "Range"),
+        "large unfold must emit Range instead of materializing an oversized static index table"
+    );
+    // Verify the first MatMul in multi_dot produces [2, 2] (b @ c), NOT [1000, 1000] (a @ b)!
+    let matmul_shapes: Vec<Vec<usize>> = struct_prog
+        .graph
+        .nodes()
+        .iter()
+        .filter(|(_, n)| n.op_type == "MatMul")
+        .map(|(_, n)| {
+            struct_prog
+                .graph
+                .value(n.outputs()[0].unwrap())
+                .shape()
+                .iter()
+                .filter_map(|d| d.as_static())
+                .collect()
+        })
+        .collect();
+    assert!(
+        matmul_shapes.iter().any(|s| s == &[2, 2]),
+        "multi_dot DP must multiply [2, 1000] @ [1000, 2] -> [2, 2] first; got shapes {matmul_shapes:?}"
+    );
+    assert!(
+        !matmul_shapes.iter().any(|s| s == &[1000, 1000]),
+        "multi_dot DP must not materialize [1000, 1000] intermediate; got shapes {matmul_shapes:?}"
+    );
+
+    // 3. Numerical execution of matrix_norm.str_ord("fro"), frexp(2^-149), ldexp(0.5, 128),
+    //    integer gradient(edge_order=2), and 2-D trapezoid.x with 1-D x along dim=0.
+    let exec_nodes = json!([
+        {
+            "target": "torch.ops.aten.linalg_matrix_norm.str_ord",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "m"}}, "kind": 1},
+                {"name": "ord", "arg": {"as_string": "fro"}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "fro"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.frexp.Tensor",
+            "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "sub_x"}}, "kind": 1}],
+            "outputs": [{"as_tensor": {"name": "fm"}}, {"as_tensor": {"name": "fe"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.ldexp.Tensor",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "half_x"}}, "kind": 1},
+                {"name": "other", "arg": {"as_tensor": {"name": "exp128"}}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "ld"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.gradient.scalarint",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "quad_i64"}}, "kind": 1},
+                {"name": "spacing", "arg": {"as_int": 1}, "kind": 2},
+                {"name": "edge_order", "arg": {"as_int": 2}, "kind": 2}
+            ],
+            "outputs": [{"as_tensor": {"name": "grad_q"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.trapezoid.x",
+            "inputs": [
+                {"name": "y", "arg": {"as_tensor": {"name": "y2d"}}, "kind": 1},
+                {"name": "x", "arg": {"as_tensor": {"name": "x1d"}}, "kind": 1},
+                {"name": "dim", "arg": {"as_int": 0}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "trap2d"}}],
+            "metadata": {}
+        }
+    ]);
+    // ScalarType: Int=4, Long=5, Float=7
+    let exec_bytes = build_stateless_pt2(
+        &[
+            ("m", 7, &[2, 2]),
+            ("sub_x", 7, &[2]),
+            ("half_x", 7, &[1]),
+            ("exp128", 4, &[1]),
+            ("quad_i64", 5, &[5]),
+            ("y2d", 7, &[2, 3]),
+            ("x1d", 7, &[2]),
+        ],
+        &["fro", "fm", "fe", "ld", "grad_q", "trap2d"],
+        exec_nodes,
+        vec![
+            ("fro", 7, &[]),
+            ("fm", 7, &[2]),
+            ("fe", 4, &[2]),
+            ("ld", 7, &[1]),
+            ("grad_q", 7, &[5]),
+            ("trap2d", 7, &[3]),
+        ],
+    );
+    let _ = import_pt2_bytes(&exec_bytes, &ImportOptions::default()).unwrap();
+
+    #[cfg(feature = "session")]
+    {
+        let m = Tensor::from_f32(&[2, 2], &[3.0, 4.0, 0.0, 0.0]).unwrap();
+        let min_sub = f32::from_bits(1); // 2^-149
+        let sub_x = Tensor::from_f32(&[2], &[min_sub, -3.0]).unwrap();
+        let half_x = Tensor::from_f32(&[1], &[0.5]).unwrap();
+        let exp128 = t_i32(&[1], &[128]);
+        let quad_i64 = Tensor::from_i64(&[5], &[0, 1, 4, 9, 16]).unwrap();
+        let y2d = Tensor::from_f32(&[2, 3], &[1.0, 2.0, 3.0, 5.0, 6.0, 7.0]).unwrap();
+        let x1d = Tensor::from_f32(&[2], &[0.0, 2.0]).unwrap();
+        let outs = run_cpu(
+            &exec_bytes,
+            &[
+                ("m", &m),
+                ("sub_x", &sub_x),
+                ("half_x", &half_x),
+                ("exp128", &exp128),
+                ("quad_i64", &quad_i64),
+                ("y2d", &y2d),
+                ("x1d", &x1d),
+            ],
+        );
+        // fro([[3,4],[0,0]]) == 5.0
+        assert_close(&outs[0].to_vec_f32(), &[5.0], 1e-5);
+        // frexp([2^-149, -3.0]) == ([0.5, -0.75], [-148, 2])
+        assert_close(&outs[1].to_vec_f32(), &[0.5, -0.75], 1e-6);
+        let fe_i32: Vec<i32> = outs[2]
+            .as_bytes()
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(fe_i32, vec![-148, 2]);
+        // ldexp(0.5, 128) == 2^127 (finite!)
+        assert_eq!(outs[3].to_vec_f32(), vec![2.0f32.powi(127)]);
+        // gradient([0, 1, 4, 9, 16], edge_order=2) == exact 2*x = [0, 2, 4, 6, 8]
+        assert_close(&outs[4].to_vec_f32(), &[0.0, 2.0, 4.0, 6.0, 8.0], 1e-5);
+        // trapezoid.x(y=[[1,2,3],[5,6,7]], x=[0,2], dim=0) == [6, 8, 10]
+        assert_close(&outs[5].to_vec_f32(), &[6.0, 8.0, 10.0], 1e-5);
+    }
 }
