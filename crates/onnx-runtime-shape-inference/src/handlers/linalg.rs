@@ -1767,14 +1767,14 @@ pub fn register(reg: &mut InferenceRegistry) {
     reg.register("com.microsoft", "CDist", 1, cdist);
     reg.register("com.microsoft", "Inverse", 1, inverse);
     let aten = onnx_runtime_ir::linalg_ops::TORCH_ATEN_DOMAIN;
-    reg.register(aten, "linalg_inv", 1, linalg_inv);
-    reg.register(aten, "linalg_cholesky_ex", 1, cholesky);
-    reg.register(aten, "linalg_solve_triangular", 1, triangular_solve);
-    reg.register(aten, "linalg_lu_factor_ex", 1, lu_factor);
-    reg.register(aten, "linalg_lu_solve", 1, lu_solve);
-    reg.register(aten, "linalg_qr", 1, qr);
-    reg.register(aten, "linalg_svd", 1, svd);
-    reg.register(aten, "linalg_eigh", 1, eigh);
+    reg.register_through(aten, "linalg_inv", 1, 1, linalg_inv);
+    reg.register_through(aten, "linalg_cholesky_ex", 1, 1, cholesky);
+    reg.register_through(aten, "linalg_solve_triangular", 1, 1, triangular_solve);
+    reg.register_through(aten, "linalg_lu_factor_ex", 1, 1, lu_factor);
+    reg.register_through(aten, "linalg_lu_solve", 1, 1, lu_solve);
+    reg.register_through(aten, "linalg_qr", 1, 1, qr);
+    reg.register_through(aten, "linalg_svd", 1, 1, svd);
+    reg.register_through(aten, "linalg_eigh", 1, 1, eigh);
     reg.register(
         "pkg.nxrt._private",
         "BlockQuantizedMatMul",

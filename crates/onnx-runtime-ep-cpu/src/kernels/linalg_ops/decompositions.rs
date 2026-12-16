@@ -814,6 +814,27 @@ pub(crate) fn qr_blocked<T: LinalgFloat>(
 ) {
     let k = m.min(n);
     let nb = T::BLOCK_SIZE.min(48);
+
+    // Scale extreme-magnitude inputs (near MAX or subnormal) to O(1) before
+    // Householder updates so `tau * dot` and WY GEMM intermediates cannot
+    // overflow or underflow; rescale only R afterward (`Q` is scale-invariant).
+    let mut max_abs = T::ZERO;
+    for &v in a.iter() {
+        if v.is_finite() {
+            let av = v.abs();
+            if av > max_abs {
+                max_abs = av;
+            }
+        }
+    }
+    let qr_scale =
+        if max_abs > T::ZERO && (max_abs > T::SAFE_SCALE_MAX || max_abs < T::SAFE_SCALE_MIN) {
+            div_by_scale(a, max_abs);
+            max_abs
+        } else {
+            T::ONE
+        };
+
     let mut taus = vec![T::ZERO; k];
     let mut col_tail = vec![T::ZERO; m];
     let mut v_buf = Vec::new();
@@ -890,12 +911,18 @@ pub(crate) fn qr_blocked<T: LinalgFloat>(
         j += jb;
     }
 
-    // 2. Extract R (`r_rows × n`).
+    // 2. Extract R (`r_rows × n`) and undo any outer scaling.
     if let Some(r_out) = r_out {
         r_out.fill(T::ZERO);
         for r in 0..r_rows.min(m) {
             let start = r.min(n);
-            r_out[r * n + start..r * n + n].copy_from_slice(&a[r * n + start..r * n + n]);
+            if qr_scale == T::ONE {
+                r_out[r * n + start..r * n + n].copy_from_slice(&a[r * n + start..r * n + n]);
+            } else {
+                for c in start..n {
+                    r_out[r * n + c] = a[r * n + c] * qr_scale;
+                }
+            }
         }
     }
 
@@ -1056,9 +1083,113 @@ pub(crate) fn eigh_single<T: LinalgFloat>(
         }
     }
 
+    // Split exact independent blocks *before* scaling so a huge block (e.g. 1e30)
+    // cannot underflow a small decoupled block (e.g. 1e-20) to zero during global
+    // normalization.
+    let mut visited = vec![false; n];
+    let mut components: Vec<Vec<usize>> = Vec::new();
+    let mut queue: Vec<usize> = Vec::new();
+    for start in 0..n {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        queue.clear();
+        queue.push(start);
+        let mut comp = vec![start];
+        let mut head = 0;
+        while head < queue.len() {
+            let u = queue[head];
+            head += 1;
+            let row = &z[u * n..(u + 1) * n];
+            for (v, &val) in row.iter().enumerate() {
+                if !visited[v] && v != u && val != T::ZERO {
+                    visited[v] = true;
+                    queue.push(v);
+                    comp.push(v);
+                }
+            }
+        }
+        comp.sort_unstable();
+        components.push(comp);
+    }
+
+    if components.len() == 1 {
+        return eigh_connected(&mut z, w_out, v_out, n, allow_parallel, scratch);
+    }
+
+    // Multiple exact decoupled blocks: solve each independently with its own scale,
+    // then sort the combined eigenpairs in ascending eigenvalue order.
+    let mut all_w = vec![T::ZERO; n];
+    let mut all_v_cols = v_out.as_ref().map(|_| vec![T::ZERO; n * n]);
+    let mut col_cursor = 0usize;
+
+    for comp in components {
+        let mc = comp.len();
+        if mc == 1 {
+            let idx = comp[0];
+            all_w[col_cursor] = z[idx * n + idx];
+            if let Some(cols) = all_v_cols.as_deref_mut() {
+                cols[col_cursor * n + idx] = T::ONE;
+            }
+            col_cursor += 1;
+        } else {
+            let mut sub = vec![T::ZERO; mc * mc];
+            for (ri, &r_orig) in comp.iter().enumerate() {
+                for (ci, &c_orig) in comp.iter().enumerate() {
+                    sub[ri * mc + ci] = z[r_orig * n + c_orig];
+                }
+            }
+            let mut sub_w = vec![T::ZERO; mc];
+            let mut sub_v = v_out.as_ref().map(|_| vec![T::ZERO; mc * mc]);
+            eigh_connected(
+                &mut sub,
+                &mut sub_w,
+                sub_v.as_deref_mut(),
+                mc,
+                allow_parallel,
+                scratch,
+            )?;
+            for k in 0..mc {
+                all_w[col_cursor + k] = sub_w[k];
+                if let (Some(cols), Some(sv)) = (all_v_cols.as_deref_mut(), sub_v.as_deref()) {
+                    for (ri, &r_orig) in comp.iter().enumerate() {
+                        cols[(col_cursor + k) * n + r_orig] = sv[ri * mc + k];
+                    }
+                }
+            }
+            col_cursor += mc;
+        }
+    }
+
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a_i, &b_i| all_w[a_i].total_cmp_val(&all_w[b_i]));
+    for (out_idx, &src_idx) in order.iter().enumerate() {
+        w_out[out_idx] = all_w[src_idx];
+    }
+    if let (Some(v_dst), Some(cols)) = (v_out, all_v_cols) {
+        for (col_idx, &src_idx) in order.iter().enumerate() {
+            let src_col = &cols[src_idx * n..(src_idx + 1) * n];
+            for (row_idx, &val) in src_col.iter().enumerate() {
+                v_dst[row_idx * n + col_idx] = val;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Core `Eigh` solver on a single connected symmetric component `z[n, n]`.
+fn eigh_connected<T: LinalgFloat>(
+    z: &mut [T],
+    w_out: &mut [T],
+    v_out: Option<&mut [T]>,
+    n: usize,
+    allow_parallel: bool,
+    scratch: &mut GemmScratch<T>,
+) -> Result<(), DecompError> {
     // Scale matrix to prevent overflow/underflow during Householder reduction.
     let mut scale = T::ZERO;
-    for &val in &z {
+    for &val in z.iter() {
         let av = val.abs();
         if av > scale {
             scale = av;
@@ -1074,7 +1205,7 @@ pub(crate) fn eigh_single<T: LinalgFloat>(
         }
         return Ok(());
     }
-    div_by_scale(&mut z, scale);
+    div_by_scale(z, scale);
 
     let mut d = vec![T::ZERO; n];
     let mut e = vec![T::ZERO; n]; // e[0..n-1] are off-diagonals; e[n-1] = 0.
@@ -1799,8 +1930,20 @@ fn svd_tall_direct<T: LinalgFloat>(
         return Ok(());
     }
 
+    // Scale only when `max_abs` is outside the safe normal range (and scale to
+    // `SAFE_SCALE_MAX` rather than 1.0 for huge inputs) so wide dynamic-range
+    // matrices like f32 [[1e20, 1e20], [0, 1e-20]] keep both entries normal.
     let mut a: Vec<T> = a_in.to_vec();
-    div_by_scale(&mut a, scale);
+    let scale_factor = if scale > T::SAFE_SCALE_MAX {
+        let factor = scale / T::SAFE_SCALE_MAX;
+        div_by_scale(&mut a, factor);
+        factor
+    } else if scale < T::SAFE_SCALE_MIN {
+        div_by_scale(&mut a, scale);
+        scale
+    } else {
+        T::ONE
+    };
     let mut d = vec![T::ZERO; n];
     let mut e = vec![T::ZERO; n]; // e[0..n-1] superdiagonal; e[n-1] = 0
     let mut tau_q = vec![T::ZERO; n];
@@ -2245,12 +2388,12 @@ fn svd_tall_direct<T: LinalgFloat>(
             });
         }
 
-        // Check only for an exact/underflowed zero diagonal inside [l..=k]
-        // (never zero small finite diagonals relative to `block_max`).
+        // Check only for an exact zero diagonal inside [l..=k]; never zero a
+        // small nonzero diagonal (including subnormals), which Demmel-Kahan
+        // zero-shift QR resolves to full relative accuracy.
         let mut zero_diag: Option<usize> = None;
-        for (i, d_i) in d.iter_mut().enumerate().take(k + 1).skip(l) {
-            if d_i.abs() <= T::MIN_POSITIVE {
-                *d_i = T::ZERO;
+        for (i, &d_i) in d.iter().enumerate().take(k + 1).skip(l) {
+            if d_i == T::ZERO {
                 zero_diag = Some(i);
                 break;
             }
@@ -2388,7 +2531,7 @@ fn svd_tall_direct<T: LinalgFloat>(
                 }
             }
         }
-        d[i] *= scale;
+        d[i] *= scale_factor;
     }
 
     let mut order: Vec<usize> = (0..n).collect();

@@ -1497,4 +1497,110 @@ fn numerical_accuracy_and_checked_contract_regressions() {
     ];
     run_op(&ep, &qr_r, &[&huge_empty], &mut qr_empty_outs).unwrap();
     assert!(qr_empty_outs[0].bytes.is_empty() && qr_empty_outs[1].bytes.is_empty());
+
+    // 9. f32 SVD wide dynamic range [[1e20, 1e20], [0, 1e-20]]: must NOT zero the
+    //    scaled diagonal and must return smallest singular value ~7.071e-21.
+    let a_f32_wide = Owned::f32(&[2, 2], &[1e20, 1e20, 0.0, 1e-20]);
+    let mut svd_f32_outs = [
+        poisoned_output(DataType::Float32, &[2, 2]),
+        poisoned_output(DataType::Float32, &[2]),
+        poisoned_output(DataType::Float32, &[2, 2]),
+    ];
+    run_op(&ep, &svd_thin, &[&a_f32_wide], &mut svd_f32_outs).unwrap();
+    let s_f32 = svd_f32_outs[1].to_f32();
+    let want_f32_s0 = std::f32::consts::SQRT_2 * 1e20;
+    let want_f32_s1 = std::f32::consts::FRAC_1_SQRT_2 * 1e-20;
+    assert!(
+        (s_f32[0] - want_f32_s0).abs() / want_f32_s0 < 1e-5,
+        "got {s_f32:?}, want s0={want_f32_s0}"
+    );
+    assert!(
+        (s_f32[1] - want_f32_s1).abs() / want_f32_s1 < 1e-5,
+        "got {s_f32:?}, want s1={want_f32_s1}"
+    );
+
+    // 10. f32 Eigh independent block splitting BEFORE scaling:
+    //     diag(1e30, [[0, 1e-20], [1e-20, 0]]) must return [-1e-20, 1e-20, 1e30].
+    let a_eigh_f32 = Owned::f32(&[3, 3], &[1e30, 0.0, 0.0, 0.0, 0.0, 1e-20, 0.0, 1e-20, 0.0]);
+    let mut eigh_f32_outs = [
+        poisoned_output(DataType::Float32, &[3]),
+        poisoned_output(DataType::Float32, &[3, 3]),
+    ];
+    run_op(&ep, &eigh_node, &[&a_eigh_f32], &mut eigh_f32_outs).unwrap();
+    let w_f32 = eigh_f32_outs[0].to_f32();
+    assert!((w_f32[0] + 1e-20).abs() / 1e-20 < 1e-5, "{w_f32:?}");
+    assert!((w_f32[1] - 1e-20).abs() / 1e-20 < 1e-5, "{w_f32:?}");
+    assert!((w_f32[2] - 1e30).abs() / 1e30 < 1e-5, "{w_f32:?}");
+
+    // 11. QR overflow-safe scaling: f64 [[8e307, 8e307], [8e307, 7e307]] must not overflow tau*dot.
+    let qr_node = make_node("linalg_qr", 1, out_slots(2), vec![]);
+    let a_qr_huge = Owned::f64(&[2, 2], &[8e307, 8e307, 8e307, 7e307]);
+    let mut qr_huge_outs = [
+        poisoned_output(DataType::Float64, &[2, 2]),
+        poisoned_output(DataType::Float64, &[2, 2]),
+    ];
+    run_op(&ep, &qr_node, &[&a_qr_huge], &mut qr_huge_outs).unwrap();
+    let q_h = qr_huge_outs[0].to_f64();
+    let r_h = qr_huge_outs[1].to_f64();
+    assert!(q_h.iter().all(|v| v.is_finite()), "Q overflowed: {q_h:?}");
+    assert!(r_h.iter().all(|v| v.is_finite()), "R overflowed: {r_h:?}");
+    let qtq = matmul_f64(&transpose_f64(&q_h, 2, 2), &q_h, 2, 2, 2);
+    assert!(max_eye_err(&qtq, 2) < 1e-12);
+    // Check Q @ (R / 1e307) == A / 1e307 without overflowing the reconstruction matmul.
+    let r_s: Vec<f64> = r_h.iter().map(|&v| v / 1e307).collect();
+    let a_s: Vec<f64> = [8.0, 8.0, 8.0, 7.0].to_vec();
+    assert!(max_abs_diff(&matmul_f64(&q_h, &r_s, 2, 2, 2), &a_s) < 1e-12);
+
+    // 12. Zero-aware batch product: [4294967296, 4294967296, 0, 1, 1] must not overflow
+    //     when executed with dynamic-shape runtime views.
+    let zero_batch_shape = [4_294_967_296usize, 4_294_967_296, 0, 1, 1];
+    let zb_in = Owned::f32(&zero_batch_shape, &[]);
+    let mut zb_out = Owned::f32(&zero_batch_shape, &[]);
+    let inv_kernel = ep
+        .get_kernel(&inv_node, &[zero_batch_shape.to_vec()], 1)
+        .unwrap();
+    inv_kernel
+        .execute(&[zb_in.view()], &mut [zb_out.view_mut()])
+        .unwrap();
+    assert!(zb_out.bytes.is_empty());
+
+    let chol_node = make_node("linalg_cholesky_ex", 1, out_slots(1), vec![]);
+    let mut zb_chol = Owned::f32(&zero_batch_shape, &[]);
+    let chol_kernel = ep
+        .get_kernel(&chol_node, &[zero_batch_shape.to_vec()], 1)
+        .unwrap();
+    chol_kernel
+        .execute(&[zb_in.view()], &mut [zb_chol.view_mut()])
+        .unwrap();
+    assert!(zb_chol.bytes.is_empty());
+
+    // 13. Direct identity write for empty complete QR ([2, 3, 0] -> Q[2, 3, 3] = I, R[2, 3, 0]).
+    let qr_comp = make_node(
+        "linalg_qr",
+        1,
+        out_slots(2),
+        vec![("mode", Attribute::String("complete".into()))],
+    );
+    let empty_3x0 = Owned::f16(&[2, 3, 0], &[]);
+    let mut qr_comp_outs = [
+        poisoned_output(DataType::Float16, &[2, 3, 3]),
+        Owned::zeros(DataType::Float16, &[2, 3, 0]),
+    ];
+    run_op(&ep, &qr_comp, &[&empty_3x0], &mut qr_comp_outs).unwrap();
+    let q_id = to_f64_vec(&qr_comp_outs[0]);
+    assert!(max_eye_err(&q_id[..9], 3) < 1e-6);
+    assert!(max_eye_err(&q_id[9..], 3) < 1e-6);
+
+    // 14. Exact opset-1 bound in CPU EP: pkg.torch.aten::linalg_inv@2 is rejected.
+    let claim_v2 = ep.supports_op(
+        &inv_node,
+        2,
+        &[static_shape([2, 2])],
+        &[DataType::Float32],
+        &[],
+    );
+    assert!(
+        !claim_v2.is_supported(),
+        "pkg.torch.aten::linalg_inv@2 must be rejected by CPU EP"
+    );
 }

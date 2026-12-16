@@ -73,6 +73,9 @@ fn try_zeros<T: Default + Clone>(op: &str, len: usize) -> Result<Vec<T>> {
 }
 
 fn checked_product(op: &str, dims: &[usize]) -> Result<usize> {
+    if dims.contains(&0) {
+        return Ok(0);
+    }
     dims.iter().try_fold(1usize, |acc, &d| {
         acc.checked_mul(d).ok_or_else(|| {
             failure(
@@ -157,45 +160,81 @@ fn write_empty_float(op: &str, out: &mut TensorMut) -> Result<()> {
     }
 }
 
+fn write_batched_identity_typed<T: Copy>(
+    out: &mut TensorMut,
+    batch_count: usize,
+    order: usize,
+    zero: T,
+    one: T,
+) -> Result<()> {
+    let elem_count = out.validate()?;
+    let mat_len = order * order;
+    if elem_count == 0 {
+        return Ok(());
+    }
+    let origin = out.data_ptr_mut::<T>();
+    if out.is_contiguous() {
+        let byte_len = elem_count * std::mem::size_of::<T>();
+        // SAFETY: `out.validate()` established a writable contiguous host span of
+        // `elem_count` elements (`byte_len` bytes). Zero-filling works for IEEE
+        // f16/bf16/f32/f64 (+0.0 is all zero bits).
+        unsafe {
+            std::ptr::write_bytes(origin.cast::<u8>(), 0, byte_len);
+            for b in 0..batch_count {
+                let base = b * mat_len;
+                for i in 0..order {
+                    origin.add(base + i * order + i).write_unaligned(one);
+                }
+            }
+        }
+    } else {
+        let shape = out.shape;
+        let strides = out.strides;
+        let rank = shape.len();
+        let mut idx = vec![0usize; rank];
+        loop {
+            let off = crate::strided::elem_offset(strides, &idx);
+            let val = if idx[rank - 2] == idx[rank - 1] {
+                one
+            } else {
+                zero
+            };
+            // SAFETY: `origin` is the element origin of a validated output view;
+            // `off` is an in-shape offset visited once by the row-major walk.
+            unsafe {
+                origin.offset(off).write_unaligned(val);
+            }
+            if !crate::strided::next_index(shape, &mut idx) {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn write_batched_identity_float(
     op: &str,
     out: &mut TensorMut,
     batch_count: usize,
     order: usize,
 ) -> Result<()> {
-    let mat_len = order.checked_mul(order).ok_or_else(|| {
-        failure(
-            op,
-            format_args!("identity matrix size {order}×{order} overflows usize"),
-        )
-    })?;
-    let total = batch_count.checked_mul(mat_len).ok_or_else(|| {
-        failure(
-            op,
-            format_args!("batched identity size {batch_count}×{order}×{order} overflows usize"),
-        )
-    })?;
     match out.dtype {
-        DataType::Float64 => {
-            let mut buf = try_zeros::<f64>(op, total)?;
-            for b in 0..batch_count {
-                let base = b * mat_len;
-                for i in 0..order {
-                    buf[base + i * order + i] = 1.0;
-                }
-            }
-            write_dense(out, &buf)
-        }
-        DataType::Float32 | DataType::Float16 | DataType::BFloat16 => {
-            let mut buf = try_zeros::<f32>(op, total)?;
-            for b in 0..batch_count {
-                let base = b * mat_len;
-                for i in 0..order {
-                    buf[base + i * order + i] = 1.0;
-                }
-            }
-            write_f32(op, out, &buf)
-        }
+        DataType::Float64 => write_batched_identity_typed(out, batch_count, order, 0.0f64, 1.0f64),
+        DataType::Float32 => write_batched_identity_typed(out, batch_count, order, 0.0f32, 1.0f32),
+        DataType::Float16 => write_batched_identity_typed(
+            out,
+            batch_count,
+            order,
+            half::f16::ZERO.to_bits(),
+            half::f16::ONE.to_bits(),
+        ),
+        DataType::BFloat16 => write_batched_identity_typed(
+            out,
+            batch_count,
+            order,
+            half::bf16::ZERO.to_bits(),
+            half::bf16::ONE.to_bits(),
+        ),
         other => Err(failure(
             op,
             format_args!("expected floating-point output tensor, got {other:?}"),

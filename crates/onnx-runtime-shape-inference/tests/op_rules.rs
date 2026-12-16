@@ -814,7 +814,13 @@ fn torch_aten_linalg_ops_infer_shapes_and_validate_contracts() {
         assert_eq!(out_dtype(&output), dtype);
     }
     assert!(try_run(&inv, vec![f32in(vec![c(2), c(5), c(4)])], 1).is_err());
-    assert!(try_run(&inv, vec![tin(DataType::Int32, shape)], 1).is_err());
+    assert!(try_run(&inv, vec![tin(DataType::Int32, shape.clone())], 1).is_err());
+    assert!(
+        InferenceRegistry::default_registry()
+            .get(domain, "linalg_inv", 2)
+            .is_none(),
+        "pkg.torch.aten::linalg_inv@2 must not match opset-1 rule"
+    );
 
     // linalg_cholesky_ex: 1 output or 2 outputs (L, info).
     let chol = with_domain(node("linalg_cholesky_ex", 1, 2), domain);
