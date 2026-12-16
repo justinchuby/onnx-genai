@@ -15,6 +15,7 @@ type Facts<'a> = BTreeMap<&'a str, Fact<'a>>;
 const GPT2: &str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)";
 const LLAMA3: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const QWEN2: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const GPT4O: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 struct Profile {
     patterns: &'static [&'static str],
     ignore_merges: bool,
@@ -39,6 +40,7 @@ fn profile(name: &str) -> Result<Profile> {
         | "jina-v5-nano" => (&[LLAMA3], true, true, true),
         "smaug-bpe" => (&[LLAMA3], false, false, true),
         "dbrx" => (&[LLAMA3], false, false, false),
+        "gpt-4o" | "o200k_base" => (&[GPT4O], false, false, false),
         "lfm2" => (&[LLAMA3], true, true, false),
         "qwen2" | "deepseek-r1-qwen" | "kormo" | "f2llmv2" | "domyn-edge" | "hunyuan" => {
             (&[QWEN2], false, false, false)
@@ -622,6 +624,10 @@ mod byte_bpe_profile_tests {
         // the unmerged whole piece `ab` (unlike `llama3`).
         assert_eq!(tokenizer("smaug-bpe")?.encode("ab")?, vec![0, 1]);
         assert_eq!(tokenizer("llama3")?.encode("ab")?, vec![2]);
+        let gpt4o = profile("gpt-4o")?;
+        assert_eq!(gpt4o.patterns, &[super::GPT4O]);
+        assert!(!gpt4o.ignore_merges && !gpt4o.add_bos && !gpt4o.clean_spaces);
+        assert_eq!(tokenizer("gpt-4o")?.encode("ab")?, vec![0, 1]);
         Ok(())
     }
 }

@@ -1519,19 +1519,21 @@ mod tests {
         assert_eq!(q8_k.arithmetics, [ActivationArithmetic::Q8K]);
         for (format, implemented) in [
             ("gguf:q4_k", true),
+            ("gguf:q5_k", true),
             ("gguf:q6_k", true),
             ("gguf:q4_0", false),
-            ("gguf:q5_k", false),
+            ("gguf:q3_k", false),
         ] {
             assert_eq!(q8_k.select(format).is_some(), implemented, "{format}");
         }
         let composite = policy("q8_k,q8_0").unwrap().unwrap();
         for (format, expected) in [
             ("gguf:q4_k", Some(ActivationArithmetic::Q8K)),
+            ("gguf:q5_k", Some(ActivationArithmetic::Q8K)),
             ("gguf:q6_k", Some(ActivationArithmetic::Q8K)),
             ("gguf:q8_0", Some(ActivationArithmetic::Q8_0)),
             ("gguf:q4_0", Some(ActivationArithmetic::Q8_0)),
-            ("gguf:q5_k", None),
+            ("gguf:q3_k", None),
         ] {
             assert_eq!(composite.select(format), expected, "{format}");
         }

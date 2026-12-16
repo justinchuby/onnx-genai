@@ -119,6 +119,7 @@ pub(super) mod q8_k_rows8 {
                 q8_k::KFormat::Q4K => (n >= q8_k::ROWS8 && k != 0)
                     .then(|| q8_k::q4_k_rows8_bytes(k, n))
                     .flatten(),
+                q8_k::KFormat::Q5K => q5_k_rows8::q5_k_rows8_bytes(k, n),
                 q8_k::KFormat::Q6K => q6_k_rows8::q6_k_rows8_bytes(k, n),
             },
             ActivationArithmetic::Q8_0 => DotFormat::from_format(format)
@@ -139,6 +140,7 @@ pub(super) mod q8_k_rows8 {
         match arithmetic {
             ActivationArithmetic::Q8K => match q8_k::KFormat::from_format(format)? {
                 q8_k::KFormat::Q4K => q8_k::repack_q4_k_rows8(packed, k, n, target),
+                q8_k::KFormat::Q5K => q5_k_rows8::repack_q5_k_rows8(packed, k, n, target),
                 q8_k::KFormat::Q6K => q6_k_rows8::repack_q6_k_rows8(packed, k, n, target),
             },
             ActivationArithmetic::Q8_0 => {
@@ -807,6 +809,20 @@ impl IntegerRowDot {
                 emit,
             );
         }
+        if matches!(self.kind, IntegerKind::Q8K(q8_k::KFormat::Q5K)) {
+            return q5_k_rows8::strip_rows8(
+                self,
+                packed,
+                rows8,
+                row_bytes,
+                n,
+                activations,
+                activation_stride,
+                rows,
+                features,
+                emit,
+            );
+        }
         if matches!(self.kind, IntegerKind::Q8K(q8_k::KFormat::Q6K)) {
             return q6_k_rows8::strip_rows8(
                 self,
@@ -1015,7 +1031,7 @@ pub(super) fn dispatch_row_major_columns(
     if width <= 1 || n <= 8 {
         return compute(0, n, output.as_mut_ptr());
     }
-    let target_shards = if n >= 32_768 {
+    let target_shards = if n >= 65_536 {
         width.saturating_mul(4)
     } else {
         width
@@ -1122,6 +1138,7 @@ fn project_q8(
 
 #[cfg(test)]
 thread_local! { static ACTIVATION_CONVERSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+mod q5_k_rows8;
 mod q6_k_rows8;
 #[cfg(target_arch = "x86_64")]
 mod q8_0_avx2;
