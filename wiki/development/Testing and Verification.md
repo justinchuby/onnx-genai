@@ -102,16 +102,17 @@ cargo test --locked \
 裸的 `cargo build` 和 `cargo test` 使用 workspace 的 `default-members`。这仍然
 比大多数代码改动所需的范围更广。请优先使用定向的包。
 
-CPU EP 默认启用内置(vendored)的 MLAS。在缺少所需 C++/汇编工具链的机器上,
-`--no-default-features` 可以运行纯 Rust 的回退路径,但它不能替代随发行版一起
-构建的 MLAS。
+`onnx-runtime-ep-cpu` 不再依赖 vendored MLAS，默认启用全部算子组（`full`）；若
+需要验证最小算子集裁剪，可使用 `--no-default-features` 并按需开启
+`ops-core` / `ops-transformer` / `ops-cnn` 等能力组。
 
 ## 格式化(以及 Windows 上的注意事项)
 
 CI 在 Linux 上运行 `cargo fmt --all -- --check`,那里工作正常。**但这条命令在本
-workspace 的 Windows 上无法工作。** `cargo fmt --all` 会把整个 workspace 的所有
-文件一次性传给单个 `rustfmt` 调用;本仓库有 54 个成员、约 970 个被跟踪的 `.rs`
-文件,参数列表会超出 Windows 约 32 KB 的命令行长度上限,命令随即失败:
+workspace 的 Windows 上无法工作。** `cargo fmt --all` 按 Rust edition 分组调用
+`rustfmt`,而在本仓库近 70 个成员下,最大的单个 edition 分组仍会向一次 `rustfmt`
+调用传入数百个目标根文件,参数列表超出 Windows 约 32 KB 的命令行长度上限,命令
+随即失败:
 
 ```
 The filename or extension is too long. (os error 206)
@@ -374,7 +375,7 @@ ruleset 里**去掉**一个 required 检查则从仓库内部看不见——这�
 |---|---|
 | 平台 | Windows 的路径/加载器行为 |
 | 架构 | ARM64 汇编或 target-feature 选择 |
-| 原生依赖 | ORT、MLAS 或插件加载器 |
+| 原生依赖 | ORT、`libclang`、C/C++ 绑定或插件加载器 |
 | feature 集合 | 默认构建对比 `cuda`/`native-backend` |
 | 硬件 | 编译成功但设备执行失败 |
 | 环境 | 下载的产物、缓存或 runner 容量 |

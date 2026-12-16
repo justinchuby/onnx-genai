@@ -1221,12 +1221,11 @@ mod tests {
                     .zip(skip.to_f32().iter())
                     .enumerate()
                     .map(|(index, (&x, &s))| {
-                        x + s
-                            + if with_bias {
-                                gamma_free_bias(&bias.to_f32(), index, hidden)
-                            } else {
-                                0.0
-                            }
+                        let mut value = x + s;
+                        if with_bias {
+                            value += gamma_free_bias(&bias.to_f32(), index, hidden);
+                        }
+                        value
                     })
                     .collect();
                 assert_eq!(bits(&sum.to_f32()), bits(&expected_sum), "shape {shape:?}");
