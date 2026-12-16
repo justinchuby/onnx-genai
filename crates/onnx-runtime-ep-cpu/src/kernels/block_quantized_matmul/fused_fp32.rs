@@ -38,6 +38,17 @@ pub(super) fn available() -> bool {
     }
 }
 
+#[inline]
+pub(super) fn supports_format(format: BlockFormat) -> bool {
+    let qk = format.qk();
+    qk > 0 && super::IQ_SUPER_QK.is_multiple_of(qk) && (qk >= 32 || 32_usize.is_multiple_of(qk))
+}
+
+#[inline]
+pub(super) fn available_for(format: BlockFormat) -> bool {
+    available() && supports_format(format)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn linear_packed_prepared_fused(
     format: BlockFormat,
@@ -81,9 +92,10 @@ pub(super) fn linear_packed_prepared_fused(
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        debug_assert!(available());
-        // SAFETY: `available()` verified runtime `avx2` + `fma` support, and
-        // `PackedProjectionRows::new` + `expected_out` proved all slice bounds.
+        debug_assert!(available_for(format));
+        // SAFETY: `available_for(format)` verified runtime `avx2` + `fma` support
+        // and block-width divisibility, and `PackedProjectionRows::new` + `expected_out`
+        // proved all slice bounds.
         unsafe {
             avx2::dispatch_projection(
                 format,
@@ -297,7 +309,7 @@ pub(super) fn choose_col_chunk(
 /// Rayon dispatch.
 ///
 /// # Safety
-/// - `fused_fp32::available()` must be `true`.
+/// - `fused_fp32::available_for(format)` must be `true`.
 /// - `dst_ptr` must be valid for exclusive writes at
 ///   `row * dst_stride + (dst_col_offset..dst_col_offset + col_len)` for every
 ///   `row in 0..rows`, with `dst_col_offset + col_len <= dst_stride`.
@@ -320,25 +332,27 @@ pub(super) unsafe fn project_col_strip_avx2(
         return;
     }
     if in_features == 0 {
+        let bias_strip = bias.map(|b| &b[col_start..col_start + col_len]);
         for r in 0..rows {
-            // SAFETY: caller guarantees `dst_ptr` owns `dst_col_offset..+col_len` per row.
-            let dst_row = unsafe {
-                std::slice::from_raw_parts_mut(
-                    dst_ptr.add(r * dst_stride + dst_col_offset),
-                    col_len,
-                )
-            };
-            if let Some(b) = bias {
-                dst_row.copy_from_slice(&b[col_start..col_start + col_len]);
-            } else {
-                dst_row.fill(0.0);
+            // SAFETY: caller guarantees `dst_ptr` owns `dst_col_offset..+col_len` per row;
+            // `bias_strip` is bounds-checked above and raw-pointer writes keep uninit destinations sound.
+            unsafe {
+                let row_ptr = dst_ptr.add(r * dst_stride + dst_col_offset);
+                if let Some(strip) = bias_strip {
+                    std::ptr::copy_nonoverlapping(strip.as_ptr(), row_ptr, col_len);
+                } else {
+                    for c in 0..col_len {
+                        row_ptr.add(c).write(0.0);
+                    }
+                }
             }
         }
         return;
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        // SAFETY: caller verified `fused_fp32::available()` and `dst_ptr` bounds.
+        debug_assert!(available_for(format));
+        // SAFETY: caller verified `fused_fp32::available_for(format)` and `dst_ptr` bounds.
         unsafe {
             avx2::project_col_strip(
                 format,
@@ -557,6 +571,11 @@ mod avx2 {
         acc[3] = _mm256_fmadd_ps(va[3], vw[3], acc[3]);
     }
 
+    #[inline]
+    fn apply_opt_bias(sum: f32, bias: Option<f32>) -> f32 {
+        if let Some(b) = bias { sum + b } else { sum }
+    }
+
     #[target_feature(enable = "avx2,fma")]
     #[inline]
     unsafe fn finish_tail_1m(
@@ -564,7 +583,7 @@ mod avx2 {
         a_tail: *const f32,
         w_tail: &[f32],
         tail_len: usize,
-        bias: f32,
+        bias: Option<f32>,
     ) -> f32 {
         unsafe {
             let w_ptr = w_tail.as_ptr();
@@ -588,7 +607,7 @@ mod avx2 {
                 sum += *a_tail.add(t) * *w_ptr.add(t);
                 t += 1;
             }
-            sum + bias
+            apply_opt_bias(sum, bias)
         }
     }
 
@@ -1467,34 +1486,67 @@ mod avx2 {
         }
     }
 
+    #[inline]
+    fn decode_generic_blocks(
+        w_row: &[u8],
+        first_blk: usize,
+        num_blks: usize,
+        qk: usize,
+        block_bytes: usize,
+        decode: fn(&[u8], &mut [f32]),
+        dst: &mut [f32],
+    ) {
+        debug_assert!(num_blks * qk <= dst.len());
+        for b in 0..num_blks {
+            let blk = first_blk + b;
+            decode(
+                &w_row[blk * block_bytes..(blk + 1) * block_bytes],
+                &mut dst[b * qk..(b + 1) * qk],
+            );
+        }
+    }
+
     #[target_feature(enable = "avx2,fma")]
     unsafe fn dot_1m_2n_generic(
         a: *const f32,
         w0: &[u8],
         w1: &[u8],
-        full_blocks: usize,
+        full_steps: usize,
         qk: usize,
         block_bytes: usize,
         decode: fn(&[u8], &mut [f32]),
     ) -> ([__m256; 4], [__m256; 4]) {
-        debug_assert!(qk.is_multiple_of(32) && qk <= KC);
+        let step = qk.max(32);
+        let blocks_per_step = step / qk;
+        debug_assert!(step.is_multiple_of(32) && step.is_multiple_of(qk) && step <= KC);
         unsafe {
             let mut acc0 = [_mm256_setzero_ps(); 4];
             let mut acc1 = [_mm256_setzero_ps(); 4];
             let mut buf0 = [0.0f32; KC];
             let mut buf1 = [0.0f32; KC];
-            for blk in 0..full_blocks {
-                decode(
-                    &w0[blk * block_bytes..(blk + 1) * block_bytes],
-                    &mut buf0[..qk],
+            for s in 0..full_steps {
+                let first_blk = s * blocks_per_step;
+                decode_generic_blocks(
+                    w0,
+                    first_blk,
+                    blocks_per_step,
+                    qk,
+                    block_bytes,
+                    decode,
+                    &mut buf0[..step],
                 );
-                decode(
-                    &w1[blk * block_bytes..(blk + 1) * block_bytes],
-                    &mut buf1[..qk],
+                decode_generic_blocks(
+                    w1,
+                    first_blk,
+                    blocks_per_step,
+                    qk,
+                    block_bytes,
+                    decode,
+                    &mut buf1[..step],
                 );
-                let ap = a.add(blk * qk);
+                let ap = a.add(s * step);
                 let mut t = 0usize;
-                while t < qk {
+                while t < step {
                     let va = load_4xf32(ap.add(t));
                     fmadd_4x(va, load_4xf32(buf0.as_ptr().add(t)), &mut acc0);
                     fmadd_4x(va, load_4xf32(buf1.as_ptr().add(t)), &mut acc1);
@@ -1509,23 +1561,31 @@ mod avx2 {
     unsafe fn dot_1m_1n_generic(
         a: *const f32,
         w0: &[u8],
-        full_blocks: usize,
+        full_steps: usize,
         qk: usize,
         block_bytes: usize,
         decode: fn(&[u8], &mut [f32]),
     ) -> [__m256; 4] {
-        debug_assert!(qk.is_multiple_of(32) && qk <= KC);
+        let step = qk.max(32);
+        let blocks_per_step = step / qk;
+        debug_assert!(step.is_multiple_of(32) && step.is_multiple_of(qk) && step <= KC);
         unsafe {
             let mut acc0 = [_mm256_setzero_ps(); 4];
             let mut buf0 = [0.0f32; KC];
-            for blk in 0..full_blocks {
-                decode(
-                    &w0[blk * block_bytes..(blk + 1) * block_bytes],
-                    &mut buf0[..qk],
+            for s in 0..full_steps {
+                let first_blk = s * blocks_per_step;
+                decode_generic_blocks(
+                    w0,
+                    first_blk,
+                    blocks_per_step,
+                    qk,
+                    block_bytes,
+                    decode,
+                    &mut buf0[..step],
                 );
-                let ap = a.add(blk * qk);
+                let ap = a.add(s * step);
                 let mut t = 0usize;
-                while t < qk {
+                while t < step {
                     fmadd_4x(
                         load_4xf32(ap.add(t)),
                         load_4xf32(buf0.as_ptr().add(t)),
@@ -1539,6 +1599,7 @@ mod avx2 {
     }
 
     #[target_feature(enable = "avx2,fma")]
+    #[allow(clippy::too_many_arguments)]
     unsafe fn project_1row_range(
         fast: FastFormat,
         rows_meta: PackedProjectionRows<'_>,
@@ -1546,98 +1607,125 @@ mod avx2 {
         in_features: usize,
         bias: Option<&[f32]>,
         col_start: usize,
-        out_chunk: &mut [f32],
+        col_len: usize,
+        out_ptr: *mut f32,
     ) {
         unsafe {
             let qk = rows_meta.block_values;
             let block_bytes = rows_meta.block_bytes;
             let stride = rows_meta.stride;
-            let full_blocks = in_features / qk;
-            let full_k = full_blocks * qk;
+            let step = qk.max(32);
+            let full_steps = in_features / step;
+            let full_k = full_steps * step;
             let tail_len = in_features - full_k;
+            let tail_first_blk = full_k / qk;
+            let tail_blks = tail_len.div_ceil(qk);
             let a_ptr = input.as_ptr();
             let mut tail_buf = [0.0f32; KC];
 
             let mut local_c = 0usize;
-            let chunk_len = out_chunk.len();
-            while local_c + 2 <= chunk_len {
+            while local_c + 2 <= col_len {
                 let c0 = col_start + local_c;
                 let c1 = c0 + 1;
                 let w0 = &rows_meta.packed[c0 * stride..(c0 + 1) * stride];
                 let w1 = &rows_meta.packed[c1 * stride..(c1 + 1) * stride];
 
                 let (acc0, acc1) = match fast {
-                    FastFormat::Q4K => dot_1m_2n_q4_k(a_ptr, w0, w1, full_blocks),
-                    FastFormat::Q6K => dot_1m_2n_q6_k(a_ptr, w0, w1, full_blocks),
-                    FastFormat::Q5K => dot_1m_2n_q5_k(a_ptr, w0, w1, full_blocks),
-                    FastFormat::Q8_0 => dot_1m_2n_q8_0(a_ptr, w0, w1, full_blocks),
-                    FastFormat::Q4_0 => dot_1m_2n_q4_0(a_ptr, w0, w1, full_blocks),
-                    FastFormat::Q5_0 => dot_1m_2n_q5_0(a_ptr, w0, w1, full_blocks),
+                    FastFormat::Q4K => dot_1m_2n_q4_k(a_ptr, w0, w1, full_steps),
+                    FastFormat::Q6K => dot_1m_2n_q6_k(a_ptr, w0, w1, full_steps),
+                    FastFormat::Q5K => dot_1m_2n_q5_k(a_ptr, w0, w1, full_steps),
+                    FastFormat::Q8_0 => dot_1m_2n_q8_0(a_ptr, w0, w1, full_steps),
+                    FastFormat::Q4_0 => dot_1m_2n_q4_0(a_ptr, w0, w1, full_steps),
+                    FastFormat::Q5_0 => dot_1m_2n_q5_0(a_ptr, w0, w1, full_steps),
                     FastFormat::Generic => dot_1m_2n_generic(
                         a_ptr,
                         w0,
                         w1,
-                        full_blocks,
+                        full_steps,
                         qk,
                         block_bytes,
                         rows_meta.decode,
                     ),
                 };
 
-                let b0 = bias.map_or(0.0, |b| b[c0]);
-                let b1 = bias.map_or(0.0, |b| b[c1]);
+                let b0 = bias.map(|b| b[c0]);
+                let b1 = bias.map(|b| b[c1]);
                 if tail_len == 0 {
-                    out_chunk[local_c] = reduce_4acc(acc0) + b0;
-                    out_chunk[local_c + 1] = reduce_4acc(acc1) + b1;
+                    out_ptr.add(local_c).write(apply_opt_bias(reduce_4acc(acc0), b0));
+                    out_ptr
+                        .add(local_c + 1)
+                        .write(apply_opt_bias(reduce_4acc(acc1), b1));
                 } else {
-                    let tail_off = full_blocks * block_bytes;
-                    (rows_meta.decode)(&w0[tail_off..tail_off + block_bytes], &mut tail_buf[..qk]);
-                    out_chunk[local_c] = finish_tail_1m(
+                    decode_generic_blocks(
+                        w0,
+                        tail_first_blk,
+                        tail_blks,
+                        qk,
+                        block_bytes,
+                        rows_meta.decode,
+                        &mut tail_buf,
+                    );
+                    out_ptr.add(local_c).write(finish_tail_1m(
                         acc0,
                         a_ptr.add(full_k),
                         &tail_buf[..tail_len],
                         tail_len,
                         b0,
+                    ));
+                    decode_generic_blocks(
+                        w1,
+                        tail_first_blk,
+                        tail_blks,
+                        qk,
+                        block_bytes,
+                        rows_meta.decode,
+                        &mut tail_buf,
                     );
-                    (rows_meta.decode)(&w1[tail_off..tail_off + block_bytes], &mut tail_buf[..qk]);
-                    out_chunk[local_c + 1] = finish_tail_1m(
+                    out_ptr.add(local_c + 1).write(finish_tail_1m(
                         acc1,
                         a_ptr.add(full_k),
                         &tail_buf[..tail_len],
                         tail_len,
                         b1,
-                    );
+                    ));
                 }
                 local_c += 2;
             }
 
-            if local_c < chunk_len {
+            if local_c < col_len {
                 let c0 = col_start + local_c;
                 let w0 = &rows_meta.packed[c0 * stride..(c0 + 1) * stride];
                 let acc0 = match fast {
-                    FastFormat::Q4K => dot_1m_1n_q4_k(a_ptr, w0, full_blocks),
-                    FastFormat::Q6K => dot_1m_1n_q6_k(a_ptr, w0, full_blocks),
-                    FastFormat::Q5K => dot_1m_1n_q5_k(a_ptr, w0, full_blocks),
-                    FastFormat::Q8_0 => dot_1m_1n_q8_0(a_ptr, w0, full_blocks),
-                    FastFormat::Q4_0 => dot_1m_1n_q4_0(a_ptr, w0, full_blocks),
-                    FastFormat::Q5_0 => dot_1m_1n_q5_0(a_ptr, w0, full_blocks),
+                    FastFormat::Q4K => dot_1m_1n_q4_k(a_ptr, w0, full_steps),
+                    FastFormat::Q6K => dot_1m_1n_q6_k(a_ptr, w0, full_steps),
+                    FastFormat::Q5K => dot_1m_1n_q5_k(a_ptr, w0, full_steps),
+                    FastFormat::Q8_0 => dot_1m_1n_q8_0(a_ptr, w0, full_steps),
+                    FastFormat::Q4_0 => dot_1m_1n_q4_0(a_ptr, w0, full_steps),
+                    FastFormat::Q5_0 => dot_1m_1n_q5_0(a_ptr, w0, full_steps),
                     FastFormat::Generic => {
-                        dot_1m_1n_generic(a_ptr, w0, full_blocks, qk, block_bytes, rows_meta.decode)
+                        dot_1m_1n_generic(a_ptr, w0, full_steps, qk, block_bytes, rows_meta.decode)
                     }
                 };
-                let b0 = bias.map_or(0.0, |b| b[c0]);
+                let b0 = bias.map(|b| b[c0]);
                 if tail_len == 0 {
-                    out_chunk[local_c] = reduce_4acc(acc0) + b0;
+                    out_ptr.add(local_c).write(apply_opt_bias(reduce_4acc(acc0), b0));
                 } else {
-                    let tail_off = full_blocks * block_bytes;
-                    (rows_meta.decode)(&w0[tail_off..tail_off + block_bytes], &mut tail_buf[..qk]);
-                    out_chunk[local_c] = finish_tail_1m(
+                    decode_generic_blocks(
+                        w0,
+                        tail_first_blk,
+                        tail_blks,
+                        qk,
+                        block_bytes,
+                        rows_meta.decode,
+                        &mut tail_buf,
+                    );
+                    out_ptr.add(local_c).write(finish_tail_1m(
                         acc0,
                         a_ptr.add(full_k),
                         &tail_buf[..tail_len],
                         tail_len,
                         b0,
-                    );
+                    ));
                 }
             }
         }
@@ -1663,9 +1751,13 @@ mod avx2 {
             let qk = rows_meta.block_values;
             let block_bytes = rows_meta.block_bytes;
             let stride = rows_meta.stride;
-            let full_blocks = in_features / qk;
-            let full_k = full_blocks * qk;
+            let step = qk.max(32);
+            let blocks_per_step = step / qk;
+            let full_blocks = in_features / step;
+            let full_k = full_blocks * step;
             let tail_len = in_features - full_k;
+            let tail_first_blk = full_k / qk;
+            let tail_blks = tail_len.div_ceil(qk);
             let a0 = input.as_ptr();
             let a1 = a0.add(in_features);
             let mask_0f = _mm256_set1_epi8(0x0f);
@@ -1850,45 +1942,61 @@ mod avx2 {
                         }
                     }
                     FastFormat::Generic => {
-                        for blk in 0..full_blocks {
-                            (rows_meta.decode)(
-                                &w[blk * block_bytes..(blk + 1) * block_bytes],
-                                &mut block_buf[..qk],
+                        for s in 0..full_blocks {
+                            decode_generic_blocks(
+                                w,
+                                s * blocks_per_step,
+                                blocks_per_step,
+                                qk,
+                                block_bytes,
+                                rows_meta.decode,
+                                &mut block_buf[..step],
                             );
-                            let off_blk = blk * qk;
+                            let off_step = s * step;
                             let mut t = 0usize;
-                            while t < qk {
+                            while t < step {
                                 let vw = load_4xf32(block_buf.as_ptr().add(t));
-                                fmadd_4x(load_4xf32(a0.add(off_blk + t)), vw, &mut acc_r0);
-                                fmadd_4x(load_4xf32(a1.add(off_blk + t)), vw, &mut acc_r1);
+                                fmadd_4x(load_4xf32(a0.add(off_step + t)), vw, &mut acc_r0);
+                                fmadd_4x(load_4xf32(a1.add(off_step + t)), vw, &mut acc_r1);
                                 t += 32;
                             }
                         }
                     }
                 }
 
-                let b_val = bias.map_or(0.0, |b| b[col]);
+                let b_val = bias.map(|b| b[col]);
                 let dst_c = dst_col_offset + (col - col_start);
                 if tail_len == 0 {
-                    *out_ptr.add(dst_c) = reduce_4acc(acc_r0) + b_val;
-                    *out_ptr.add(dst_stride + dst_c) = reduce_4acc(acc_r1) + b_val;
+                    out_ptr
+                        .add(dst_c)
+                        .write(apply_opt_bias(reduce_4acc(acc_r0), b_val));
+                    out_ptr
+                        .add(dst_stride + dst_c)
+                        .write(apply_opt_bias(reduce_4acc(acc_r1), b_val));
                 } else {
-                    let tail_off = full_blocks * block_bytes;
-                    (rows_meta.decode)(&w[tail_off..tail_off + block_bytes], &mut block_buf[..qk]);
-                    *out_ptr.add(dst_c) = finish_tail_1m(
+                    decode_generic_blocks(
+                        w,
+                        tail_first_blk,
+                        tail_blks,
+                        qk,
+                        block_bytes,
+                        rows_meta.decode,
+                        &mut block_buf,
+                    );
+                    out_ptr.add(dst_c).write(finish_tail_1m(
                         acc_r0,
                         a0.add(full_k),
                         &block_buf[..tail_len],
                         tail_len,
                         b_val,
-                    );
-                    *out_ptr.add(dst_stride + dst_c) = finish_tail_1m(
+                    ));
+                    out_ptr.add(dst_stride + dst_c).write(finish_tail_1m(
                         acc_r1,
                         a1.add(full_k),
                         &block_buf[..tail_len],
                         tail_len,
                         b_val,
-                    );
+                    ));
                 }
             }
         }
@@ -1912,57 +2020,68 @@ mod avx2 {
             let qk = rows_meta.block_values;
             let block_bytes = rows_meta.block_bytes;
             let w_row = &rows_meta.packed[col * rows_meta.stride..(col + 1) * rows_meta.stride];
-            if qk == KC {
-                let blk = p_base / KC;
-                let bytes = &w_row[blk * block_bytes..(blk + 1) * block_bytes];
-                match fast {
-                    FastFormat::Q4K => decode_q4_k_avx2(bytes, dst),
-                    FastFormat::Q6K => decode_q6_k_avx2(bytes, dst),
-                    FastFormat::Q5K => decode_q5_k_avx2(bytes, dst),
-                    _ => (rows_meta.decode)(bytes, dst),
+            match fast {
+                FastFormat::Q4K => {
+                    let blk = p_base / KC;
+                    decode_q4_k_avx2(&w_row[blk * block_bytes..(blk + 1) * block_bytes], dst);
                 }
-            } else {
-                debug_assert_eq!(qk, 32);
-                let first_blk = p_base / 32;
-                let num_blks = chunk_len.div_ceil(32);
-                let dst_ptr = dst.as_mut_ptr();
-                match fast {
-                    FastFormat::Q8_0 => {
-                        for b in 0..num_blks {
-                            let blk = first_blk + b;
-                            store_4xf32(
-                                dst_ptr.add(b * 32),
-                                unpack_q8_0_32(&w_row[blk * 34..(blk + 1) * 34]),
-                            );
-                        }
+                FastFormat::Q6K => {
+                    let blk = p_base / KC;
+                    decode_q6_k_avx2(&w_row[blk * block_bytes..(blk + 1) * block_bytes], dst);
+                }
+                FastFormat::Q5K => {
+                    let blk = p_base / KC;
+                    decode_q5_k_avx2(&w_row[blk * block_bytes..(blk + 1) * block_bytes], dst);
+                }
+                FastFormat::Q8_0 => {
+                    let first_blk = p_base / 32;
+                    let num_blks = chunk_len.div_ceil(32);
+                    let dst_ptr = dst.as_mut_ptr();
+                    for b in 0..num_blks {
+                        let blk = first_blk + b;
+                        store_4xf32(
+                            dst_ptr.add(b * 32),
+                            unpack_q8_0_32(&w_row[blk * 34..(blk + 1) * 34]),
+                        );
                     }
-                    FastFormat::Q4_0 => {
-                        for b in 0..num_blks {
-                            let blk = first_blk + b;
-                            store_4xf32(
-                                dst_ptr.add(b * 32),
-                                unpack_q4_0_32(&w_row[blk * 18..(blk + 1) * 18]),
-                            );
-                        }
+                }
+                FastFormat::Q4_0 => {
+                    let first_blk = p_base / 32;
+                    let num_blks = chunk_len.div_ceil(32);
+                    let dst_ptr = dst.as_mut_ptr();
+                    for b in 0..num_blks {
+                        let blk = first_blk + b;
+                        store_4xf32(
+                            dst_ptr.add(b * 32),
+                            unpack_q4_0_32(&w_row[blk * 18..(blk + 1) * 18]),
+                        );
                     }
-                    FastFormat::Q5_0 => {
-                        for b in 0..num_blks {
-                            let blk = first_blk + b;
-                            store_4xf32(
-                                dst_ptr.add(b * 32),
-                                unpack_q5_0_32(&w_row[blk * 22..(blk + 1) * 22]),
-                            );
-                        }
+                }
+                FastFormat::Q5_0 => {
+                    let first_blk = p_base / 32;
+                    let num_blks = chunk_len.div_ceil(32);
+                    let dst_ptr = dst.as_mut_ptr();
+                    for b in 0..num_blks {
+                        let blk = first_blk + b;
+                        store_4xf32(
+                            dst_ptr.add(b * 32),
+                            unpack_q5_0_32(&w_row[blk * 22..(blk + 1) * 22]),
+                        );
                     }
-                    _ => {
-                        for b in 0..num_blks {
-                            let blk = first_blk + b;
-                            (rows_meta.decode)(
-                                &w_row[blk * block_bytes..(blk + 1) * block_bytes],
-                                &mut dst[b * 32..(b + 1) * 32],
-                            );
-                        }
-                    }
+                }
+                FastFormat::Generic => {
+                    debug_assert!(qk > 0 && KC.is_multiple_of(qk));
+                    let first_blk = p_base / qk;
+                    let num_blks = chunk_len.div_ceil(qk);
+                    decode_generic_blocks(
+                        w_row,
+                        first_blk,
+                        num_blks,
+                        qk,
+                        block_bytes,
+                        rows_meta.decode,
+                        dst,
+                    );
                 }
             }
         }
@@ -2049,8 +2168,8 @@ mod avx2 {
                         for (r, row_accs) in accs.iter().take(mr).enumerate() {
                             let out_row = out_ptr.add((row_base + r) * dst_stride + dst_col_base);
                             for (c, acc_rc) in row_accs.iter().take(nc).enumerate() {
-                                let b_val = bias.map_or(0.0, |b| b[col_base + c]);
-                                *out_row.add(c) = reduce_4acc(*acc_rc) + b_val;
+                                let b_val = bias.map(|b| b[col_base + c]);
+                                out_row.add(c).write(apply_opt_bias(reduce_4acc(*acc_rc), b_val));
                             }
                         }
                     } else {
@@ -2068,9 +2187,14 @@ mod avx2 {
                             let a_tail = a_base_ptr.add((row_base + r) * in_features + p_base);
                             let out_row = out_ptr.add((row_base + r) * dst_stride + dst_col_base);
                             for (c, acc_rc) in row_accs.iter().take(nc).enumerate() {
-                                let b_val = bias.map_or(0.0, |b| b[col_base + c]);
-                                *out_row.add(c) =
-                                    finish_tail_1m(*acc_rc, a_tail, &w_tile[c][..rem], rem, b_val);
+                                let b_val = bias.map(|b| b[col_base + c]);
+                                out_row.add(c).write(finish_tail_1m(
+                                    *acc_rc,
+                                    a_tail,
+                                    &w_tile[c][..rem],
+                                    rem,
+                                    b_val,
+                                ));
                             }
                         }
                     }
@@ -2100,8 +2224,6 @@ mod avx2 {
         let fast = FastFormat::classify(format);
         unsafe {
             if !force_multirow && rows == 1 {
-                let out_slice =
-                    std::slice::from_raw_parts_mut(dst_ptr.add(dst_col_offset), col_len);
                 project_1row_range(
                     fast,
                     rows_meta,
@@ -2109,7 +2231,8 @@ mod avx2 {
                     in_features,
                     bias,
                     col_start,
-                    out_slice,
+                    col_len,
+                    dst_ptr.add(dst_col_offset),
                 );
             } else if !force_multirow && rows == 2 {
                 project_2rows_range(
@@ -2252,24 +2375,66 @@ mod tests {
                 BlockFormat::Q6K | BlockFormat::Onnx(Format::Q6K) => {
                     block[208..210].copy_from_slice(&s0);
                 }
-                BlockFormat::Onnx(Format::Q2K) => {
+                BlockFormat::Q2K | BlockFormat::Onnx(Format::Q2K) => {
                     block[80..82].copy_from_slice(&s0);
                     block[82..84].copy_from_slice(&s1);
                 }
-                BlockFormat::Onnx(Format::Q3K) => {
+                BlockFormat::Q3K | BlockFormat::Onnx(Format::Q3K) => {
                     block[108..110].copy_from_slice(&s0);
+                }
+                BlockFormat::Onnx(Format::Q8K) => {
+                    let f = half::f16::from_le_bytes(s0).to_f32();
+                    block[0..4].copy_from_slice(&f.to_le_bytes());
+                }
+                BlockFormat::Onnx(Format::Tq1_0) => {
+                    block[52..54].copy_from_slice(&s0);
+                }
+                BlockFormat::Onnx(Format::Tq2_0) => {
+                    block[64..66].copy_from_slice(&s0);
+                }
+                BlockFormat::Iq1M | BlockFormat::Onnx(Format::Iq1M) => {
+                    let bits = u16::from_le_bytes(s0);
+                    for g in 0..4 {
+                        let off = 48 + g * 2;
+                        let low12 = u16::from_le_bytes([block[off], block[off + 1]]) & 0x0fff;
+                        let nibble = (bits >> (g * 4)) & 0x000f;
+                        let packed = low12 | (nibble << 12);
+                        block[off..off + 2].copy_from_slice(&packed.to_le_bytes());
+                    }
+                }
+                BlockFormat::Onnx(Format::F8E4M3) => {
+                    if (block[0] & 0x7f) == 0x7f {
+                        block[0] &= 0xfe;
+                    }
                 }
                 BlockFormat::Q8_0
                 | BlockFormat::Onnx(Format::Q8_0)
+                | BlockFormat::Onnx(Format::Q8_1)
                 | BlockFormat::Onnx(Format::Q4_0)
                 | BlockFormat::Onnx(Format::Q5_0)
-                | BlockFormat::Iq4Nl => {
+                | BlockFormat::Onnx(Format::Q1_0)
+                | BlockFormat::Onnx(Format::Q2_0)
+                | BlockFormat::Iq4Nl
+                | BlockFormat::Onnx(Format::Iq4Nl)
+                | BlockFormat::Iq4Xs
+                | BlockFormat::Onnx(Format::Iq4Xs)
+                | BlockFormat::Iq3S
+                | BlockFormat::Onnx(Format::Iq3S)
+                | BlockFormat::Iq3Xxs
+                | BlockFormat::Onnx(Format::Iq3Xxs)
+                | BlockFormat::Iq2S
+                | BlockFormat::Onnx(Format::Iq2S)
+                | BlockFormat::Iq2Xs
+                | BlockFormat::Onnx(Format::Iq2Xs)
+                | BlockFormat::Iq2Xxs
+                | BlockFormat::Onnx(Format::Iq2Xxs)
+                | BlockFormat::Iq1S
+                | BlockFormat::Onnx(Format::Iq1S) => {
                     block[0..2].copy_from_slice(&s0);
                 }
-                BlockFormat::Iq4Xs => {
-                    block[0..2].copy_from_slice(&s0);
-                }
-                _ => {}
+                BlockFormat::Mxfp4
+                | BlockFormat::Onnx(Format::Mxfp4)
+                | BlockFormat::Onnx(Format::Nvfp4) => {}
             }
         }
         bytes
@@ -2378,25 +2543,34 @@ mod tests {
 
     #[test]
     fn fused_kernels_are_zero_ulp_bit_identical_across_formats_tails_rows_and_threads() {
-        let formats = [
-            BlockFormat::Onnx(Format::Q4K),
-            BlockFormat::Q6K,
-            BlockFormat::Onnx(Format::Q6K),
-            BlockFormat::Q5K,
-            BlockFormat::Onnx(Format::Q5K),
-            BlockFormat::Q8_0,
-            BlockFormat::Onnx(Format::Q8_0),
-            BlockFormat::Onnx(Format::Q4_0),
-            BlockFormat::Onnx(Format::Q2K),
-            BlockFormat::Onnx(Format::Q3K),
-            BlockFormat::Onnx(Format::Q4_1),
-            BlockFormat::Onnx(Format::Q5_0),
-            BlockFormat::Onnx(Format::Q5_1),
+        let mut formats: Vec<BlockFormat> = Format::ALL
+            .iter()
+            .copied()
+            .map(BlockFormat::Onnx)
+            .collect();
+        formats.extend([
             BlockFormat::Mxfp4,
             BlockFormat::Iq4Nl,
             BlockFormat::Iq4Xs,
-        ];
+            BlockFormat::Iq3S,
+            BlockFormat::Iq3Xxs,
+            BlockFormat::Iq2S,
+            BlockFormat::Iq2Xs,
+            BlockFormat::Iq2Xxs,
+            BlockFormat::Iq1S,
+            BlockFormat::Iq1M,
+            BlockFormat::Q2K,
+            BlockFormat::Q3K,
+            BlockFormat::Q5K,
+            BlockFormat::Q6K,
+            BlockFormat::Q8_0,
+        ]);
         for format in formats {
+            assert!(
+                supports_format(format),
+                "expected fused_fp32 to support {format:?} (qk={})",
+                format.qk()
+            );
             for &(rows, k, n, with_bias) in &[
                 (1, 256, 1, false),
                 (1, 256, 2, true),
@@ -2406,7 +2580,9 @@ mod tests {
                 (1, 40, 9, false),
                 (2, 256, 7, true),
                 (2, 263, 16, false),
+                (2, 31, 5, true),
                 (3, 256, 9, true),
+                (3, 128, 5, false),
                 (5, 295, 17, true),
                 (17, 256, 19, true),
                 (17, 71, 11, false),
@@ -2415,17 +2591,112 @@ mod tests {
             }
         }
 
-        // Exercise multi-threaded work-stealing dispatch across 16-aligned and odd column counts.
+        // Exercise multi-threaded work-stealing dispatch across 16-aligned and odd column counts,
+        // including 1/64/128-element block widths (F8E4M3, Nvfp4, Q2_0, Q1_0).
         for format in [
             BlockFormat::Onnx(Format::Q4K),
             BlockFormat::Q6K,
             BlockFormat::Q5K,
             BlockFormat::Q8_0,
             BlockFormat::Onnx(Format::Q4_0),
+            BlockFormat::Onnx(Format::Nvfp4),
+            BlockFormat::Onnx(Format::Q2_0),
+            BlockFormat::Onnx(Format::Q1_0),
+            BlockFormat::Onnx(Format::F8E4M3),
             BlockFormat::Mxfp4,
         ] {
             for &(rows, k, n) in &[(1, 512, 67), (2, 512, 51), (19, 520, 53)] {
                 assert_bit_identical(format, rows, k, n, true, 4);
+            }
+        }
+    }
+
+    #[test]
+    fn bias_free_projection_preserves_negative_zero_and_accepts_uninit_strip_destination() {
+        let format = BlockFormat::Onnx(Format::F8E4M3);
+        let neg_subnormal = f32::from_bits(0x8000_0001);
+        let bias_vals = [0.25f32, -0.5, 1.0];
+        for &rows in &[1usize, 2, 3] {
+            for &k in &[0usize, 1, 32, 33] {
+                for &with_bias in &[false, true] {
+                    let n = bias_vals.len();
+                    let packed = vec![0x01u8; n * k];
+                    let input = vec![neg_subnormal; rows * k];
+                    let bias = with_bias.then_some(bias_vals.as_slice());
+                    let rows_meta =
+                        PackedProjectionRows::new(format, &packed, &input, rows, k, n, bias)
+                            .unwrap();
+
+                    let mut uninit_dst = vec![std::mem::MaybeUninit::<f32>::uninit(); rows * n];
+                    // SAFETY: `uninit_dst` has exclusive writable space for `rows * n` f32 elements.
+                    unsafe {
+                        crate::kernels::block_quantized_matmul::project_col_strip_serial(
+                            format,
+                            rows_meta,
+                            &input,
+                            rows,
+                            false,
+                            k,
+                            bias,
+                            0,
+                            n,
+                            n,
+                            0,
+                            uninit_dst.as_mut_ptr().cast::<f32>(),
+                        )
+                        .unwrap();
+                    }
+                    let actual: Vec<f32> = uninit_dst
+                        .into_iter()
+                        .map(|v| unsafe { v.assume_init() })
+                        .collect();
+
+                    if k == 0 {
+                        for r in 0..rows {
+                            for c in 0..n {
+                                let expected = bias.map_or(0.0f32, |b| b[c]);
+                                assert_eq!(actual[r * n + c].to_bits(), expected.to_bits());
+                            }
+                        }
+                    } else {
+                        let plan = DecodedProjectionPlan::new(
+                            NonZeroUsize::new(1).unwrap(),
+                            NonZeroUsize::new(1).unwrap(),
+                        );
+                        let [cols, dec] = plan.workspace_elements(rows, k, n).unwrap();
+                        let mut ref_backing = vec![0.0f32; cols + dec];
+                        let mut ref_out = vec![1.0f32; rows * n];
+                        let mut ref_scratch = ProjectionScratch::test_binding(&mut ref_backing);
+                        linear_packed_prepared_tiled::<1>(
+                            format,
+                            &packed,
+                            &input,
+                            rows,
+                            k,
+                            n,
+                            bias,
+                            plan,
+                            &mut ref_scratch,
+                            &mut ref_out,
+                        )
+                        .unwrap();
+                        for (idx, (&a, &e)) in actual.iter().zip(&ref_out).enumerate() {
+                            assert_eq!(
+                                a.to_bits(),
+                                e.to_bits(),
+                                "rows={rows} k={k} bias={with_bias} idx={idx}: actual={:#010x} != expected={:#010x}",
+                                a.to_bits(),
+                                e.to_bits(),
+                            );
+                        }
+                        if !with_bias && k == 32 && available_for(format) {
+                            assert!(
+                                actual.iter().all(|&v| v.to_bits() == (-0.0f32).to_bits()),
+                                "bias-free underflow to -0.0 must preserve sign bit"
+                            );
+                        }
+                    }
+                }
             }
         }
     }

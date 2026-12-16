@@ -19,7 +19,9 @@ use super::{
 use onnx_runtime_ep_api::Result;
 
 pub(super) const ROWS8: usize = 8;
+#[cfg(target_arch = "x86_64")]
 pub(super) const GEMM_ROWS4: usize = 4;
+#[cfg(target_arch = "x86_64")]
 pub(super) const GEMM_ROWS8: usize = 8;
 
 /// `scales: [f32; 8]` (32 B) + 4-byte-interleaved `(w ^ 0x80)` quants (256 B).
@@ -1488,7 +1490,10 @@ pub(super) fn strip_rows8(
         while feature < features.end {
             if feature.is_multiple_of(ROWS8) && feature + ROWS8 <= features.end.min(grouped) {
                 let group = &rows8[feature / ROWS8 * group_stride..][..group_stride];
+                #[cfg(target_arch = "x86_64")]
                 let mut row = row_start;
+                #[cfg(not(target_arch = "x86_64"))]
+                let row = row_start;
                 #[cfg(target_arch = "x86_64")]
                 if use_gemm {
                     while row + GEMM_ROWS8 <= row_end {
