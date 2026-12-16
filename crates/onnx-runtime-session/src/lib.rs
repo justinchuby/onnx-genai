@@ -613,22 +613,25 @@ pub enum DecodePrecision {
 ///
 /// This is a generic, model-agnostic knob — no level ever special-cases a model
 /// name or op. Higher levels simply enable more of the device-independent pass
-/// pipeline from [`onnx_runtime_optimizer`]. Operator fusion is deliberately
-/// excluded here because provider-specific fused operators must be introduced
-/// only by the execution provider that can run them.
+/// pipeline from [`onnx_runtime_optimizer`]. [`OptimizationLevel::All`] adds
+/// portable standard-ONNX (`ai.onnx` opset 17–29) fusion via
+/// [`onnx_runtime_optimizer::StandardOpFusion`]; provider-private fused
+/// operators remain EP-scoped.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OptimizationLevel {
-    /// No passes — the `optimize` stage is a no-op (default).
-    #[default]
+    /// No passes — the `optimize` stage is a strict no-op escape hatch.
     None,
     /// Structure-preserving passes only: constant folding then dead-node
     /// elimination. No operator fusion, so the op set the executor sees is a
     /// subset of the loaded graph's.
     Basic,
-    /// The full device-independent pipeline. This currently matches
-    /// [`OptimizationLevel::Basic`]; provider-scoped fusion runs later through
+    /// The full device-independent pipeline (default): constant folding,
+    /// dead-node elimination, and portable standard-ONNX (`ai.onnx` opset
+    /// 17–29) operator fusion via [`onnx_runtime_optimizer::StandardOpFusion`].
+    /// Provider-scoped fusion still runs later through
     /// [`onnx_runtime_ep_api::ExecutionProvider::custom_passes`].
+    #[default]
     All,
 }
 
@@ -651,7 +654,7 @@ impl OptimizationLevel {
         match self {
             Self::None => Vec::new(),
             Self::Basic => vec![Box::new(ConstantFolding), Box::new(DeadNodeElimination)],
-            Self::All => vec![Box::new(ConstantFolding), Box::new(DeadNodeElimination)],
+            Self::All => onnx_runtime_optimizer::standard_fusion_passes(),
         }
     }
 }
@@ -999,17 +1002,18 @@ impl SessionBuilder {
     ///
     /// | Key                     | Values                       | Default  | Effect |
     /// |-------------------------|------------------------------|----------|--------|
-    /// | `"optimization"`        | `"none"`, `"basic"`, `"all"` | `"none"` | Graph optimization level (see [`OptimizationLevel`]). |
+    /// | `"optimization"`        | `"none"`, `"basic"`, `"all"` | `"all"`  | Graph optimization level (see [`OptimizationLevel`]). |
     /// | `"ep.context_enable"`   | `"0"`/`"1"`/`"false"`/`"true"` | `"0"`  | Dump a `*_ctx.onnx` EPContext model after compile (§21.4 / §55.4). |
     /// | `"ep.context_file_path"`| any path                     | `<orig>_ctx.onnx` | Output path for the generated context model. |
     /// | `"ep.context_embed_mode"`| `"0"` (external) / `"1"` (embed) | `"1"` | How the compiled blob is stored in each EPContext node. |
     ///
-    /// `"optimization"` = `"none"` (the default) leaves the loaded graph
-    /// untouched, so behavior is byte-identical to a runtime with no optimizer.
-    /// `"basic"` runs constant folding + dead-node elimination; `"all"` adds
-    /// operator fusion. When any pass runs, the session re-runs shape inference
-    /// on the rewritten graph before compiling so fused/introduced nodes get
-    /// inferred shapes.
+    /// `"optimization"` = `"all"` (the default) runs constant folding,
+    /// dead-node elimination, and portable standard-ONNX (`ai.onnx` opset
+    /// 17–29) operator fusion. `"basic"` runs constant folding + dead-node
+    /// elimination without fusion; `"none"` leaves the loaded graph untouched
+    /// as a strict no-op escape hatch. When any pass runs, the session re-runs
+    /// shape inference on the rewritten graph before compiling so
+    /// fused/introduced nodes get inferred shapes.
     pub fn option(mut self, key: &str, value: &str) -> Self {
         self.options.insert(key.to_string(), value.to_string());
         self
@@ -1033,7 +1037,7 @@ impl SessionBuilder {
     fn parse_options(
         options: &HashMap<String, String>,
     ) -> Result<(OptimizationLevel, EpContextDumpConfig)> {
-        let mut level = OptimizationLevel::None;
+        let mut level = OptimizationLevel::All;
         let mut ctx = EpContextDumpConfig::default();
         for (key, value) in options {
             match key.as_str() {
@@ -1303,8 +1307,8 @@ impl SessionBuilder {
             }
         }
 
-        // Optimize stage. Off by default; only runs when a level is selected.
-        optimize_graph(&mut graph, level)?;
+        // Optimize stage (defaults to OptimizationLevel::All; "none" is a no-op).
+        optimize_graph(&mut graph, &weights, level)?;
 
         let original_weights = std::sync::Arc::clone(&weights);
         let mut session = InferenceSession::from_parts(
@@ -1508,28 +1512,51 @@ fn parse_embed_mode(key: &str, value: &str) -> Result<u8> {
     }
 }
 
+struct SessionWeightResolver(std::sync::Arc<onnx_runtime_loader::WeightStore>);
+
+impl onnx_runtime_ir::graph_rewrite::InitializerResolver for SessionWeightResolver {
+    fn retained_bytes(
+        &self,
+        weight: &onnx_runtime_ir::WeightRef,
+    ) -> Option<onnx_runtime_ir::TensorBytes> {
+        self.0.retained_bytes(weight)
+    }
+
+    fn bytes<'a>(&'a self, weight: &'a onnx_runtime_ir::WeightRef) -> Option<&'a [u8]> {
+        self.0.bytes(weight)
+    }
+}
+
 /// Run the optimizer passes selected by `level`, then re-run shape inference so
 /// any rewritten values get a fully inferred shape/dtype before compile.
 ///
 /// A no-op when `level` is [`OptimizationLevel::None`] — the graph is returned
-/// untouched and no re-inference runs, keeping the default path byte-identical.
-fn optimize_graph(graph: &mut onnx_runtime_ir::Graph, level: OptimizationLevel) -> Result<()> {
+/// untouched and no re-inference runs.
+fn optimize_graph(
+    graph: &mut onnx_runtime_ir::Graph,
+    weights: &std::sync::Arc<onnx_runtime_loader::WeightStore>,
+    level: OptimizationLevel,
+) -> Result<()> {
     let passes = level.passes();
     if passes.is_empty() {
         return Ok(());
     }
+    // Do not run optimizer passes on an already-invalid input graph; let the
+    // session's structural validation / executor report the original graph error
+    // instead of a misleading optimizer postcondition failure.
+    if graph.validate().is_err() {
+        return Ok(());
+    }
 
     let registry = onnx_runtime_shape_inference::InferenceRegistry::native_runtime_registry();
-    let opset_imports = graph.opset_imports().clone();
+    let pass_ctx = onnx_runtime_ir::graph_rewrite::PassContext::new().with_initializer_resolver(
+        std::sync::Arc::new(SessionWeightResolver(std::sync::Arc::clone(weights))),
+    );
     loop {
         let nodes_before = graph.num_nodes();
         {
             let mut span = trace_span("session.optimize_graph", "session");
-            onnx_runtime_optimizer::run_passes(
-                graph,
-                &passes,
-                &onnx_runtime_ir::graph_rewrite::PassContext::new(),
-            )?;
+            onnx_runtime_optimizer::run_passes(graph, &passes, &pass_ctx)?;
             if let Some(span) = span.as_mut() {
                 span.set_args(
                     Args::new()
@@ -1540,15 +1567,24 @@ fn optimize_graph(graph: &mut onnx_runtime_ir::Graph, level: OptimizationLevel) 
             }
         }
 
-        // Re-infer shapes over the rewritten graph: fused nodes' outputs (and any
-        // value whose producer changed) must be re-resolved before compile.
+        // Re-infer shapes over the rewritten graph using the post-pass opset
+        // imports (StandardOpFusion may bump the default-domain opset).
+        // Best-effort on a clone so runtime-validated invalid op arguments
+        // still surface at execution time rather than aborting session build.
         {
+            let opset_imports = graph.opset_imports().clone();
             let mut span = trace_span("session.optimize_shape_inference", "session");
-            registry.infer_graph(
-                graph,
-                &opset_imports,
-                onnx_runtime_shape_inference::MergePolicy::Permissive,
-            )?;
+            let mut refreshed = graph.clone();
+            if registry
+                .infer_graph(
+                    &mut refreshed,
+                    &opset_imports,
+                    onnx_runtime_shape_inference::MergePolicy::Permissive,
+                )
+                .is_ok()
+            {
+                *graph = refreshed;
+            }
             if let Some(span) = span.as_mut() {
                 span.set_args(
                     Args::new()
@@ -1846,13 +1882,15 @@ impl InferenceSession {
     /// Initializer bytes are read from the graph's inline [`WeightRef`]s, so no
     /// on-disk model or weight store is required. Useful for programmatically
     /// constructed graphs and tests.
-    pub fn from_graph(graph: onnx_runtime_ir::Graph) -> Result<Self> {
+    pub fn from_graph(mut graph: onnx_runtime_ir::Graph) -> Result<Self> {
+        let weights = std::sync::Arc::new(onnx_runtime_loader::WeightStore::new());
+        optimize_graph(&mut graph, &weights, OptimizationLevel::All)?;
         // No on-disk model: `embed_mode=0` external EPContext blobs resolve
         // relative to the current directory (consistent with the loader's
         // in-memory `base_dir` default).
         Self::from_parts(
             graph,
-            std::sync::Arc::new(onnx_runtime_loader::WeightStore::new()),
+            weights,
             Path::new("."),
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
@@ -1899,12 +1937,13 @@ impl InferenceSession {
     /// The ordered path prefers a whole-graph provider. Numeric partitioning
     /// still requires `ONNX_GENAI_HETERO=1` and the supported static subset.
     pub fn from_graph_with_providers(
-        graph: onnx_runtime_ir::Graph,
+        mut graph: onnx_runtime_ir::Graph,
         weights: std::sync::Arc<onnx_runtime_loader::WeightStore>,
         model_dir: &Path,
         providers: ExecutionProviderOrder,
         fallback: Option<Provider>,
     ) -> Result<Self> {
+        optimize_graph(&mut graph, &weights, OptimizationLevel::All)?;
         Self::from_parts(
             graph,
             weights,
@@ -3648,7 +3687,8 @@ mod option_tests {
             vec![output],
         ));
 
-        optimize_graph(&mut graph, OptimizationLevel::Basic).unwrap();
+        let weights = std::sync::Arc::new(onnx_runtime_loader::WeightStore::new());
+        optimize_graph(&mut graph, &weights, OptimizationLevel::Basic).unwrap();
 
         let WeightRef::Inline(output_data) = &graph.initializers()[&output] else {
             panic!("expected an inline output for Shape(Slice(...))");
@@ -3657,8 +3697,8 @@ mod option_tests {
     }
 
     #[test]
-    fn optimization_defaults_to_none_when_unset() {
-        assert_eq!(level_of(&[]).unwrap(), OptimizationLevel::None);
+    fn optimization_defaults_to_all_when_unset() {
+        assert_eq!(level_of(&[]).unwrap(), OptimizationLevel::All);
     }
 
     #[test]
@@ -3772,10 +3812,13 @@ mod option_tests {
     }
 
     #[test]
-    fn none_level_selects_no_passes() {
+    fn optimization_level_selects_expected_passes() {
         assert!(OptimizationLevel::None.passes().is_empty());
         assert_eq!(OptimizationLevel::Basic.passes().len(), 2);
-        assert_eq!(OptimizationLevel::All.passes().len(), 2);
+        assert_eq!(
+            OptimizationLevel::All.passes().len(),
+            onnx_runtime_optimizer::standard_fusion_passes().len()
+        );
     }
 
     // ── EPContext dump options (§21.4 / §55.5) ────────────────────────────────
