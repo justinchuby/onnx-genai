@@ -896,16 +896,6 @@ pub(crate) mod bf16x {
             }
         }
     }
-
-    /// # Safety
-    /// The running CPU must support `avx2` (see [`available`]);
-    /// `src.len() == dst.len()`.
-    #[target_feature(enable = "avx2")]
-    pub unsafe fn narrow(src: &[f32], dst: &mut [u16]) {
-        debug_assert_eq!(src.len(), dst.len());
-        // SAFETY: `dst` is a valid aligned slice of `src.len()` writable `u16`s disjoint from `src`.
-        unsafe { narrow_ptr(src, dst.as_mut_ptr()) };
-    }
 }
 
 /// Widen a contiguous `f16` slice (as raw `u16` bit patterns) into an equal-length

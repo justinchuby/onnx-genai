@@ -512,35 +512,111 @@ impl Kernel for ActivationKernel {
 /// kernels are elementwise and would compute the right answer in place --
 /// forming `&[f32]` and `&mut [f32]` over the same bytes is undefined
 /// behaviour in Rust regardless of what the machine code would do.
+/// Run an elementwise f32 slice kernel directly between the two tensors using
+/// L1-resident staging and raw-pointer stores so uninitialized `HostAllocator`
+/// output buffers remain sound without forming `&mut [f32]` over `output`.
+///
+/// Returns `false` when that is not possible, leaving the caller to take the
+/// general path: either tensor not forward dense aligned Host f32, shapes or
+/// strides disagreeing, or the two overlapping in memory.
 fn contiguous_f32(
     input: &TensorView,
     output: &mut TensorMut,
-    kernel: impl FnOnce(&[f32], &mut [f32]),
+    kernel: impl Fn(&[f32], &mut [f32]) + Sync,
 ) -> bool {
     if input.dtype != DataType::Float32
         || output.dtype != DataType::Float32
         || input.shape != output.shape
         || input.strides != output.strides
+        || !input.device.is_host_accessible()
+        || !output.device.is_host_accessible()
+        || input.validate().is_err()
+        || output.validate().is_err()
         || !onnx_runtime_ir::is_dense(input.shape, input.strides)
+        || input
+            .shape
+            .iter()
+            .zip(input.strides)
+            .any(|(&dim, &stride)| dim > 1 && stride < 0)
     {
         return false;
     }
 
     let n = output.numel();
-    let bytes = n.saturating_mul(std::mem::size_of::<f32>());
-    let input_start = input.data_ptr::<f32>() as usize;
-    let input_end = input_start.saturating_add(bytes);
-    let output_start = output.data_ptr_mut::<f32>() as usize;
-    let output_end = output_start.saturating_add(bytes);
+    if n == 0 {
+        return true;
+    }
+    let in_ptr = input.data_ptr::<f32>();
+    let out_ptr = output.data_ptr_mut::<f32>();
+    if in_ptr.is_null() || out_ptr.is_null() || !in_ptr.is_aligned() || !out_ptr.is_aligned() {
+        return false;
+    }
+    let Some(bytes) = n.checked_mul(std::mem::size_of::<f32>()) else {
+        return false;
+    };
+    let input_start = in_ptr as usize;
+    let Some(input_end) = input_start.checked_add(bytes) else {
+        return false;
+    };
+    let output_start = out_ptr as usize;
+    let Some(output_end) = output_start.checked_add(bytes) else {
+        return false;
+    };
     if output_start < input_end && input_start < output_end {
         return false;
     }
 
-    // SAFETY: executor bounds checks plus equal contiguous f32 shapes prove both
-    // pointers span n elements; the range check proves output does not alias input.
-    let input = unsafe { std::slice::from_raw_parts(input.data_ptr::<f32>(), n) };
-    let output = unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<f32>(), n) };
-    kernel(input, output);
+    // SAFETY: validated forward dense aligned Host Float32 views spanning `n`
+    // elements; the checked byte-range test proves output does not alias input.
+    let input = unsafe { std::slice::from_raw_parts(in_ptr, n) };
+    let out_uninit =
+        unsafe { std::slice::from_raw_parts_mut(out_ptr.cast::<std::mem::MaybeUninit<f32>>(), n) };
+
+    const STAGE_CHUNK: usize = 8192;
+    const MIN_SIMD_TAIL: usize = crate::kernels::simd_activations::SIMD_MIN_LEN;
+    let run_staged = |src: &[f32], dst: &mut [std::mem::MaybeUninit<f32>]| {
+        let len = src.len();
+        let mut stage = [0.0f32; STAGE_CHUNK + MIN_SIMD_TAIL];
+        let mut start = 0;
+        while start < len {
+            let mut end = (start + STAGE_CHUNK).min(len);
+            if len - end < MIN_SIMD_TAIL {
+                end = len;
+            }
+            let chunk_len = end - start;
+            let buf = &mut stage[..chunk_len];
+            kernel(&src[start..end], buf);
+            // SAFETY: `dst[start..end]` is disjoint from `buf` and covers
+            // `chunk_len` aligned writable `f32` slots.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    buf.as_ptr(),
+                    dst[start..end].as_mut_ptr().cast::<f32>(),
+                    chunk_len,
+                );
+            }
+            start = end;
+        }
+    };
+
+    #[cfg(not(miri))]
+    {
+        const PAR_MIN_LEN: usize = crate::kernels::simd_activations::PAR_MIN_LEN;
+        const PAR_CHUNK: usize = 262_144;
+        if n >= PAR_MIN_LEN {
+            crate::task_runtime::chunks_mut(out_uninit, PAR_CHUNK, 1, |chunk, dst_chunk| {
+                let start = chunk * PAR_CHUNK;
+                let end = start + dst_chunk.len();
+                crate::kernels::simd_activations::serial_scope(|| {
+                    run_staged(&input[start..end], dst_chunk);
+                });
+            });
+            return true;
+        }
+    }
+    crate::kernels::simd_activations::serial_scope(|| {
+        run_staged(input, out_uninit);
+    });
     true
 }
 
@@ -553,7 +629,7 @@ fn contiguous_f32(
 /// 8192 f32 = 32 KiB, so a block and its input both stay inside L2 and the
 /// correction scan reads what the kernel just touched rather than making a second
 /// trip to DRAM.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 const SILU_CORRECTION_BLOCK: usize = 8192;
 
 pub(crate) fn silu_f32_slice(input: &[f32], output: &mut [f32]) {
@@ -568,7 +644,7 @@ pub(crate) fn silu_f32_chunk(input: &[f32], output: &mut [f32]) {
 }
 
 fn silu_native_chunk(input: &[f32], output: &mut [f32]) {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
     for (xs, ys) in input
         .chunks(SILU_CORRECTION_BLOCK)
         .zip(output.chunks_mut(SILU_CORRECTION_BLOCK))
@@ -590,7 +666,7 @@ fn silu_native_chunk(input: &[f32], output: &mut [f32]) {
             *output = silu(input);
         }
     }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[cfg(not(any(all(target_arch = "aarch64", not(miri)), target_arch = "x86_64")))]
     for (output, &input) in output.iter_mut().zip(input) {
         *output = silu(input);
     }
@@ -1444,10 +1520,115 @@ mod tests {
             "aliasing input/output must decline the fast path"
         );
 
+        // 4. reversed dense strides (negative stride on non-unit axis): origin
+        //    points at the end of storage, so forming a forward slice would OOB.
+        let mut rev_out = [0.0f32; 4];
+        let rev_strides = [-1i64];
+        let rev_iv = TensorView::new(
+            DevicePtr(unsafe { src.as_ptr().add(3).cast() }),
+            DataType::Float32,
+            &shape,
+            &rev_strides,
+            DeviceId::cpu(),
+        );
+        let mut rev_ov = TensorMut::new(
+            DevicePtrMut(unsafe { rev_out.as_mut_ptr().add(3).cast() }),
+            DataType::Float32,
+            &shape,
+            &rev_strides,
+            DeviceId::cpu(),
+        );
+        assert!(
+            !contiguous_f32(&rev_iv, &mut rev_ov, must_not_run),
+            "negative-stride dense view must decline the fast path"
+        );
+
+        // 5. non-host device and unaligned pointers must decline.
+        let cuda_iv = TensorView::new(
+            DevicePtr(src.as_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &dense,
+            DeviceId::cuda(0),
+        );
+        let mut host_ov = TensorMut::new(
+            DevicePtrMut(dst.as_mut_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &dense,
+            DeviceId::cpu(),
+        );
+        assert!(
+            !contiguous_f32(&cuda_iv, &mut host_ov, must_not_run),
+            "non-host device must decline the fast path"
+        );
+        let mut raw_bytes = [0u32; 8];
+        let mut unaligned_ov = TensorMut::new(
+            DevicePtrMut(unsafe { raw_bytes.as_mut_ptr().cast::<u8>().add(1).cast() }),
+            DataType::Float32,
+            &shape,
+            &dense,
+            DeviceId::cpu(),
+        );
+        assert!(
+            !contiguous_f32(
+                &TensorView::new(
+                    DevicePtr(src.as_ptr().cast()),
+                    DataType::Float32,
+                    &shape,
+                    &dense,
+                    DeviceId::cpu()
+                ),
+                &mut unaligned_ov,
+                must_not_run
+            ),
+            "unaligned output must decline the fast path"
+        );
+
+        // 6. empty tensor: null pointers decline so `validate()` surfaces
+        //    InvalidTensorView, while valid dangling pointers no-op safely.
+        let empty_shape = [0usize];
+        let null_iv = TensorView::new(
+            DevicePtr(std::ptr::null()),
+            DataType::Float32,
+            &empty_shape,
+            &dense,
+            DeviceId::cpu(),
+        );
+        let mut null_ov = TensorMut::new(
+            DevicePtrMut(std::ptr::null_mut()),
+            DataType::Float32,
+            &empty_shape,
+            &dense,
+            DeviceId::cpu(),
+        );
+        assert!(
+            !contiguous_f32(&null_iv, &mut null_ov, must_not_run),
+            "null pointer must decline the fast path even for empty shapes"
+        );
+        let empty_iv = TensorView::new(
+            DevicePtr(std::ptr::NonNull::<f32>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &empty_shape,
+            &dense,
+            DeviceId::cpu(),
+        );
+        let mut empty_ov = TensorMut::new(
+            DevicePtrMut(std::ptr::NonNull::<f32>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &empty_shape,
+            &dense,
+            DeviceId::cpu(),
+        );
+        assert!(
+            contiguous_f32(&empty_iv, &mut empty_ov, must_not_run),
+            "valid empty dense view should no-op without calling kernel"
+        );
+
         // Control: distinct dense f32 buffers of equal shape -- the fast path
-        // must run, and must be the thing that produced the output.
+        // must run, including on genuinely uninitialized output storage.
         let src = [1.0f32, 2.0, 3.0, 4.0];
-        let mut dst = [0.0f32; 4];
+        let mut dst = [std::mem::MaybeUninit::<f32>::uninit(); 4];
         let iv = TensorView::new(
             DevicePtr(src.as_ptr() as *const _),
             DataType::Float32,
@@ -1462,19 +1643,40 @@ mod tests {
             &dense,
             DeviceId::cpu(),
         );
-        let mut ran = false;
+        let ran = std::sync::atomic::AtomicBool::new(false);
         let took = contiguous_f32(&iv, &mut ov, |i, o| {
-            ran = true;
+            ran.store(true, std::sync::atomic::Ordering::Relaxed);
             o.copy_from_slice(i);
         });
         assert!(
-            took && ran,
+            took && ran.load(std::sync::atomic::Ordering::Relaxed),
             "distinct dense f32 tensors must take the fast path"
         );
+        let initialized: [f32; 4] = dst.map(|slot| unsafe { slot.assume_init() });
         assert_eq!(
-            dst, src,
+            initialized, src,
             "the fast-path kernel must have written the output"
         );
+
+        // End-to-end ActivationKernel::Silu on uninitialized output storage.
+        let mut silu_uninit = [std::mem::MaybeUninit::<f32>::uninit(); 4];
+        let mut silu_ov = TensorMut::new(
+            DevicePtrMut(silu_uninit.as_mut_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &dense,
+            DeviceId::cpu(),
+        );
+        ActivationKernel {
+            activation: Activation::Silu,
+        }
+        .execute(&[iv], std::slice::from_mut(&mut silu_ov))
+        .unwrap();
+        let silu_got: [f32; 4] = silu_uninit.map(|slot| unsafe { slot.assume_init() });
+        for (&g, &x) in silu_got.iter().zip(&src) {
+            let want = silu(x);
+            assert!((g - want).abs() <= 1e-5, "silu({x}): {g} vs {want}");
+        }
     }
 
     #[test]
@@ -1984,54 +2186,65 @@ mod gated {
                 if output_direct_write_eligible(&outputs[0], a.len(), &read_ranges) {
                     // SAFETY: `output_direct_write_eligible` verified host-accessible,
                     // aligned, contiguous Float32 storage of `a.len()` elements disjoint
-                    // from both `a` and `b_slice`.
+                    // from both `a` and `b_slice`. Writing through `&mut [MaybeUninit<f32>]`
+                    // stays sound on uninitialized `HostAllocator` outputs.
                     let dst = unsafe {
-                        std::slice::from_raw_parts_mut(outputs[0].data_ptr_mut::<f32>(), a.len())
+                        std::slice::from_raw_parts_mut(
+                            outputs[0].data_ptr_mut::<std::mem::MaybeUninit<f32>>(),
+                            a.len(),
+                        )
                     };
-                    let eval_pair = |a_in: &[f32], b_in: &[f32], out: &mut [f32]| match kind {
-                        Math::SwiGlu { alpha } => {
-                            for ((o, &av), &bv) in out.iter_mut().zip(a_in).zip(b_in) {
-                                let z = alpha * av;
-                                let e = (-z.abs()).exp();
-                                let sigmoid = if z >= 0. { 1. / (1. + e) } else { e / (1. + e) };
-                                *o = (av * sigmoid) * bv;
+                    let eval_pair =
+                        |a_in: &[f32], b_in: &[f32], out: &mut [std::mem::MaybeUninit<f32>]| {
+                            match kind {
+                                Math::SwiGlu { alpha } => {
+                                    for ((o, &av), &bv) in out.iter_mut().zip(a_in).zip(b_in) {
+                                        let z = alpha * av;
+                                        let e = (-z.abs()).exp();
+                                        let sigmoid =
+                                            if z >= 0. { 1. / (1. + e) } else { e / (1. + e) };
+                                        o.write((av * sigmoid) * bv);
+                                    }
+                                }
+                                Math::GeGlu { tanh } => {
+                                    for ((o, &xv), &bv) in out.iter_mut().zip(a_in).zip(b_in) {
+                                        let v = if tanh {
+                                            ((GELU_TANH_SCALE as f32)
+                                                * (xv + 0.044715_f32 * xv * xv * xv))
+                                                .tanh()
+                                        } else {
+                                            libm::erff(xv / (std::f64::consts::SQRT_2 as f32))
+                                        };
+                                        o.write((0.5 * xv * (1. + v)) * bv);
+                                    }
+                                }
+                                _ => unreachable!("registered gated activation"),
                             }
-                        }
-                        Math::GeGlu { tanh } => {
-                            for ((o, &xv), &bv) in out.iter_mut().zip(a_in).zip(b_in) {
-                                let v = if tanh {
-                                    ((GELU_TANH_SCALE as f32) * (xv + 0.044715_f32 * xv * xv * xv))
-                                        .tanh()
-                                } else {
-                                    libm::erff(xv / (std::f64::consts::SQRT_2 as f32))
-                                };
-                                *o = (0.5 * xv * (1. + v)) * bv;
-                            }
-                        }
-                        _ => unreachable!("registered gated activation"),
-                    };
+                        };
+                    #[cfg(not(miri))]
                     if dst.len() >= 16 * 1024 {
                         crate::task_runtime::chunks_mut(dst, 4096, 4, |chunk, out_chunk| {
                             let start = chunk * 4096;
                             let end = start + out_chunk.len();
                             eval_pair(&a[start..end], &b_slice[start..end], out_chunk);
                         });
-                    } else {
-                        eval_pair(&a, b_slice, dst);
+                        return Ok(());
                     }
+                    eval_pair(&a, b_slice, dst);
                     return Ok(());
                 }
 
                 let mut owned = a.into_owned();
+                #[cfg(not(miri))]
                 if owned.len() >= 16 * 1024 {
                     crate::task_runtime::chunks_mut(&mut owned, 4096, 4, |chunk, out_chunk| {
                         let start = chunk * 4096;
                         let end = start + out_chunk.len();
                         eval_f32(kind, out_chunk, &b_slice[start..end], |v| v);
                     });
-                } else {
-                    eval_f32(kind, &mut owned, b_slice, |v| v);
+                    return write_dense_f32_narrow(op, &mut outputs[0], &owned);
                 }
+                eval_f32(kind, &mut owned, b_slice, |v| v);
                 write_dense_f32_narrow(op, &mut outputs[0], &owned)
             } else {
                 let mut a = to_dense_f32_widen(op, x)?.into_owned();
@@ -2073,15 +2286,45 @@ mod gated {
 
         #[test]
         fn swiglu_and_geglu_direct_write_and_parallel_chunks_match_reference() {
-            let n = 16 * 1024 + 137;
+            use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+            use onnx_runtime_ir::DeviceId;
+
+            // 8 full 4096-elem chunks + 137 tail elements -> 9 chunks over grain 4
+            // = 2+ parallel worker tasks when `task_runtime::width() >= 2`.
+            let n: usize = 8 * 4096 + 137;
+            #[cfg(not(miri))]
+            {
+                let chunks = n.div_ceil(4096);
+                if crate::task_runtime::width() >= 2 {
+                    assert_ne!(
+                        crate::task_runtime::testing::planned_backend(chunks, 4),
+                        crate::task_runtime::Backend::Serial,
+                        "9 chunks over grain 4 must fan out across multiple workers"
+                    );
+                }
+            }
             let a_vals: Vec<f32> = (0..n)
                 .map(|i| ((i as f32 * 0.0173).sin() * 4.0) - 0.5)
                 .collect();
             let b_vals: Vec<f32> = (0..n)
                 .map(|i| ((i as f32 * 0.0211).cos() * 2.0) + 0.25)
                 .collect();
-            let a = Owned::f32(&[n], &a_vals);
-            let b = Owned::f32(&[n], &b_vals);
+            let shape = [n];
+            let strides = [1i64];
+            let av = TensorView::new(
+                DevicePtr(a_vals.as_ptr().cast()),
+                DataType::Float32,
+                &shape,
+                &strides,
+                DeviceId::cpu(),
+            );
+            let bv = TensorView::new(
+                DevicePtr(b_vals.as_ptr().cast()),
+                DataType::Float32,
+                &shape,
+                &strides,
+                DeviceId::cpu(),
+            );
 
             for kind in [
                 Math::SwiGlu { alpha: 1.0 },
@@ -2091,17 +2334,80 @@ mod gated {
                 let mut want = a_vals.clone();
                 eval_f32(kind, &mut want, &b_vals, |v| v);
 
-                let mut out = Owned::zeros_f32(&[n]);
+                // Typed f32 Vec guarantees 4-byte alignment so `output_direct_write_eligible`
+                // deterministically fires; NaN poison proves every slot is overwritten.
+                let mut out_buf = vec![f32::NAN; n];
+                let ov = TensorMut::new(
+                    DevicePtrMut(out_buf.as_mut_ptr().cast()),
+                    DataType::Float32,
+                    &shape,
+                    &strides,
+                    DeviceId::cpu(),
+                );
                 GatedActivationKernel(kind)
-                    .execute(&[a.view(), b.view()], &mut [out.view_mut()])
+                    .execute(&[av, bv], &mut [ov])
                     .unwrap();
-                let got = out.to_f32();
-                for (idx, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                for (idx, (&g, &w)) in out_buf.iter().zip(&want).enumerate() {
                     assert_eq!(
                         g.to_bits(),
                         w.to_bits(),
                         "{kind:?} mismatch at {idx}: got {g}, want {w}"
                     );
+                }
+            }
+        }
+
+        #[test]
+        fn gated_activation_direct_write_accepts_uninitialized_output_buffer() {
+            use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+            use onnx_runtime_ir::DeviceId;
+
+            let a_vals = [-2.0f32, -0.5, 0.0, 0.5, 2.0, 3.5];
+            let b_vals = [1.5f32, -1.0, 2.0, 0.25, -0.75, 1.25];
+            let shape = [6usize];
+            let strides = [1i64];
+            let av = TensorView::new(
+                DevicePtr(a_vals.as_ptr().cast()),
+                DataType::Float32,
+                &shape,
+                &strides,
+                DeviceId::cpu(),
+            );
+            let bv = TensorView::new(
+                DevicePtr(b_vals.as_ptr().cast()),
+                DataType::Float32,
+                &shape,
+                &strides,
+                DeviceId::cpu(),
+            );
+            for kind in [
+                Math::SwiGlu { alpha: 1.0 },
+                Math::GeGlu { tanh: false },
+                Math::GeGlu { tanh: true },
+            ] {
+                let mut uninit = vec![std::mem::MaybeUninit::<f32>::uninit(); 6];
+                let ov = TensorMut::new(
+                    DevicePtrMut(uninit.as_mut_ptr().cast()),
+                    DataType::Float32,
+                    &shape,
+                    &strides,
+                    DeviceId::cpu(),
+                );
+                GatedActivationKernel(kind)
+                    .execute(&[av, bv], &mut [ov])
+                    .unwrap();
+                let got: Vec<f32> = uninit
+                    .into_iter()
+                    .map(|s| unsafe { s.assume_init() })
+                    .collect();
+                let mut want = a_vals.to_vec();
+                eval_f32(kind, &mut want, &b_vals, |v| v);
+                for (&g, &w) in got.iter().zip(&want) {
+                    if cfg!(miri) {
+                        assert!((g - w).abs() <= 1e-5, "{kind:?}: {g} vs {w}");
+                    } else {
+                        assert_eq!(g.to_bits(), w.to_bits(), "{kind:?}: {g} vs {w}");
+                    }
                 }
             }
         }
