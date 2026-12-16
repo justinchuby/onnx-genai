@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use half::{bf16, f16};
+use onnx_runtime_ir::onnx::{TensorShapeProto, TypeProto, tensor_shape_proto, type_proto};
 use onnx_runtime_ir::{
     Attribute, DataType, Dim, Graph, Node, NodeId, Shape, TensorData, ValueId, WeightRef,
     static_shape,
@@ -12,30 +13,89 @@ use onnx_runtime_ir::{
 
 use crate::error::{ImportError, Result};
 
+/// Sequence element metadata tracked on [`IrBuilder`] for ONNX `Sequence<Tensor>` values.
+#[derive(Debug, Clone)]
+pub struct SequenceInfo {
+    pub elem_dtype: DataType,
+    pub elem_shape: Option<Shape>,
+}
+
 /// Builder wrapping a mutable [`onnx_runtime_ir::Graph`] for ATen -> ONNX IR lowering.
 pub struct IrBuilder<'g> {
     pub graph: &'g mut Graph,
     constants: HashMap<(DataType, Vec<usize>, Vec<u8>), ValueId>,
     complex_values: HashSet<ValueId>,
+    sequence_values: HashMap<ValueId, SequenceInfo>,
+    reserved_names: HashSet<String>,
     next_id: u64,
 }
 
 impl<'g> IrBuilder<'g> {
     /// Wrap `graph` in a fresh [`IrBuilder`].
     pub fn new(graph: &'g mut Graph) -> Self {
+        let reserved_names = graph
+            .values()
+            .iter()
+            .filter_map(|(_, v)| v.name.clone())
+            .collect();
         Self {
             graph,
             constants: HashMap::new(),
             complex_values: HashSet::new(),
+            sequence_values: HashMap::new(),
+            reserved_names,
             next_id: 0,
         }
     }
 
-    /// Generate a unique deterministic value name with the given prefix.
+    /// Wrap a child subgraph `graph` while reserving all ancestor SSA value names and
+    /// continuing from the parent's monotonic `next_id` so local names never collide with captures.
+    pub fn new_child(graph: &'g mut Graph, start_id: u64, reserved_names: HashSet<String>) -> Self {
+        Self {
+            graph,
+            constants: HashMap::new(),
+            complex_values: HashSet::new(),
+            sequence_values: HashMap::new(),
+            reserved_names,
+            next_id: start_id,
+        }
+    }
+
+    /// Current monotonic suffix counter (passed to child subgraph builders).
+    pub fn next_id(&self) -> u64 {
+        self.next_id
+    }
+
+    /// Advance the monotonic suffix counter after a child subgraph finishes building.
+    pub fn advance_next_id(&mut self, next_id: u64) {
+        if next_id > self.next_id {
+            self.next_id = next_id;
+        }
+    }
+
+    /// Collect all value names currently visible in this graph and any enclosing ancestor scopes.
+    pub fn visible_value_names(&self) -> HashSet<String> {
+        let mut names = self.reserved_names.clone();
+        for (_, v) in self.graph.values().iter() {
+            if let Some(n) = &v.name {
+                names.insert(n.clone());
+            }
+        }
+        names
+    }
+
+    /// Generate a unique deterministic value name with the given prefix that never collides
+    /// with any visible ancestor or local SSA value name.
     pub fn fresh_name(&mut self, prefix: &str) -> String {
-        let id = self.next_id;
-        self.next_id += 1;
-        format!("{prefix}_{id}")
+        loop {
+            let id = self.next_id;
+            self.next_id += 1;
+            let candidate = format!("{prefix}_{id}");
+            if !self.reserved_names.contains(&candidate) {
+                self.reserved_names.insert(candidate.clone());
+                return candidate;
+            }
+        }
     }
 
     /// Record whether `val` carries PyTorch complex values unpacked into `[..., 2]`.
@@ -46,6 +106,49 @@ impl<'g> IrBuilder<'g> {
     /// Whether `val` represents an unpacked complex tensor (`[..., 2]`).
     pub fn is_complex(&self, val: ValueId) -> bool {
         self.complex_values.contains(&val)
+    }
+
+    /// Whether `val` is an ONNX `Sequence<Tensor>` container value.
+    pub fn is_sequence(&self, val: ValueId) -> bool {
+        self.sequence_values.contains_key(&val)
+    }
+
+    /// Sequence element metadata for a tracked `Sequence<Tensor>` value.
+    pub fn sequence_info(&self, val: ValueId) -> Option<&SequenceInfo> {
+        self.sequence_values.get(&val)
+    }
+
+    /// Element dtype for either a tensor value or a `Sequence<Tensor>` value.
+    pub fn sequence_elem_dtype(&self, val: ValueId) -> Option<DataType> {
+        self.sequence_values.get(&val).map(|info| info.elem_dtype)
+    }
+
+    /// Create an output [`ValueId`] declared as an ONNX `Sequence<Tensor<elem_dtype>>`.
+    pub fn create_sequence_value(
+        &mut self,
+        prefix: &str,
+        elem_dtype: DataType,
+        elem_shape: Option<Shape>,
+    ) -> ValueId {
+        let name = self.fresh_name(prefix);
+        let id = self
+            .graph
+            .create_named_value(name, DataType::Undefined, Vec::new());
+        let tp = build_sequence_type_proto(self.graph, elem_dtype, elem_shape.as_deref());
+        {
+            let mut v = self.graph.value_mut(id);
+            v.clear_dtype();
+            v.clear_shape();
+            v.set_declared_type(Some(tp));
+        }
+        self.sequence_values.insert(
+            id,
+            SequenceInfo {
+                elem_dtype,
+                elem_shape,
+            },
+        );
+        id
     }
 
     /// Element [`DataType`] of `val` in the IR graph.
@@ -236,6 +339,94 @@ impl<'g> IrBuilder<'g> {
         }
         self.graph.insert_node(node);
         outputs
+    }
+
+    /// Emit an ONNX node in a non-default domain (e.g. `com.microsoft`), stamping its opset import.
+    pub fn emit_domain(
+        &mut self,
+        domain: &str,
+        opset_version: u64,
+        op_type: &str,
+        inputs: Vec<Option<ValueId>>,
+        output_dtypes: &[DataType],
+        attrs: Vec<(&str, Attribute)>,
+    ) -> Vec<ValueId> {
+        self.graph.set_opset_import(domain, opset_version);
+        let outputs: Vec<ValueId> = output_dtypes
+            .iter()
+            .map(|&dt| self.create_unknown_shape_value(op_type, dt))
+            .collect();
+        let mut node = Node::new(NodeId(0), op_type, inputs, outputs.clone());
+        node.set_domain(domain);
+        node.name = self.fresh_name(op_type);
+        for (k, v) in attrs {
+            node.attributes.insert(k.to_string(), v);
+        }
+        self.graph.insert_node(node);
+        outputs
+    }
+
+    /// Emit an ONNX control-flow node (`If`, `Loop`, `Scan`) with attached subgraph attributes.
+    pub fn emit_with_subgraphs(
+        &mut self,
+        op_type: &str,
+        inputs: Vec<Option<ValueId>>,
+        output_dtypes: &[DataType],
+        attrs: Vec<(&str, Attribute)>,
+        subgraphs: Vec<(&str, Graph)>,
+    ) -> Vec<ValueId> {
+        let outputs: Vec<ValueId> = output_dtypes
+            .iter()
+            .map(|&dt| self.create_unknown_shape_value(op_type, dt))
+            .collect();
+        let mut node = Node::new(NodeId(0), op_type, inputs, outputs.clone());
+        node.name = self.fresh_name(op_type);
+        for (k, v) in attrs {
+            node.attributes.insert(k.to_string(), v);
+        }
+        let node_id = self.graph.insert_node(node);
+        for (attr_name, sub) in subgraphs {
+            self.graph.set_subgraph(node_id, attr_name, sub);
+        }
+        outputs
+    }
+
+    /// Emit a node with optional output slots (`None` omits an unused ONNX optional output).
+    pub fn emit_with_optional_outputs(
+        &mut self,
+        op_type: &str,
+        inputs: Vec<Option<ValueId>>,
+        output_dtypes: &[Option<DataType>],
+        attrs: Vec<(&str, Attribute)>,
+    ) -> Vec<Option<ValueId>> {
+        let outputs: Vec<Option<ValueId>> = output_dtypes
+            .iter()
+            .map(|opt_dt| opt_dt.map(|dt| self.create_unknown_shape_value(op_type, dt)))
+            .collect();
+        let mut node = Node::new_with_output_slots(NodeId(0), op_type, inputs, outputs.clone());
+        node.name = self.fresh_name(op_type);
+        for (k, v) in attrs {
+            node.attributes.insert(k.to_string(), v);
+        }
+        self.graph.insert_node(node);
+        outputs
+    }
+
+    /// Emit a node producing a single pre-allocated output [`ValueId`] (used for `Sequence` outputs).
+    pub fn emit_into_value(
+        &mut self,
+        op_type: &str,
+        inputs: Vec<Option<ValueId>>,
+        output: ValueId,
+        attrs: Vec<(&str, Attribute)>,
+    ) -> ValueId {
+        let mut node = Node::new(NodeId(0), op_type, inputs, vec![output]);
+        node.name = self.fresh_name(op_type);
+        for (k, v) in attrs {
+            node.attributes.insert(k.to_string(), v);
+        }
+        self.graph.insert_node(node);
+        output
     }
 
     /// Emit a single-output ONNX node.
@@ -752,6 +943,225 @@ impl<'g> IrBuilder<'g> {
         )
     }
 
+    pub fn bit_cast(&mut self, x: ValueId, to: DataType) -> ValueId {
+        let out = self.emit1(
+            "BitCast",
+            vec![Some(x)],
+            to,
+            vec![("to", Attribute::Int(i64::from(to.to_onnx())))],
+        );
+        if let Some(shape) = self.known_shape(x).map(|s| s.to_vec()) {
+            self.set_value_meta(out, to, shape);
+        }
+        out
+    }
+
+    pub fn log_cum_sum_exp(&mut self, x: ValueId, axis: i64) -> ValueId {
+        let dt = self.dtype(x);
+        self.emit1(
+            "LogCumSumExp",
+            vec![Some(x)],
+            dt,
+            vec![("axis", Attribute::Int(axis))],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn quantize_linear(
+        &mut self,
+        x: ValueId,
+        scale: ValueId,
+        zero_point: Option<ValueId>,
+        out_dtype: DataType,
+        axis: Option<i64>,
+        block_size: Option<i64>,
+        output_dtype_attr: Option<DataType>,
+    ) -> ValueId {
+        let mut inputs = vec![Some(x), Some(scale)];
+        if let Some(zp) = zero_point {
+            inputs.push(Some(zp));
+        }
+        let mut attrs = Vec::new();
+        if let Some(ax) = axis {
+            attrs.push(("axis", Attribute::Int(ax)));
+        }
+        if let Some(bs) = block_size
+            && bs > 0
+        {
+            attrs.push(("block_size", Attribute::Int(bs)));
+        }
+        if let Some(odt) = output_dtype_attr {
+            attrs.push(("output_dtype", Attribute::Int(i64::from(odt.to_onnx()))));
+        }
+        self.emit1("QuantizeLinear", inputs, out_dtype, attrs)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dequantize_linear(
+        &mut self,
+        x: ValueId,
+        scale: ValueId,
+        zero_point: Option<ValueId>,
+        out_dtype: DataType,
+        axis: Option<i64>,
+        block_size: Option<i64>,
+        output_dtype_attr: Option<DataType>,
+    ) -> ValueId {
+        let mut inputs = vec![Some(x), Some(scale)];
+        if let Some(zp) = zero_point {
+            inputs.push(Some(zp));
+        }
+        let mut attrs = Vec::new();
+        if let Some(ax) = axis {
+            attrs.push(("axis", Attribute::Int(ax)));
+        }
+        if let Some(bs) = block_size
+            && bs > 0
+        {
+            attrs.push(("block_size", Attribute::Int(bs)));
+        }
+        if let Some(odt) = output_dtype_attr {
+            attrs.push(("output_dtype", Attribute::Int(i64::from(odt.to_onnx()))));
+        }
+        self.emit1("DequantizeLinear", inputs, out_dtype, attrs)
+    }
+
+    pub fn center_crop_pad(
+        &mut self,
+        x: ValueId,
+        shape: ValueId,
+        axes: Option<Vec<i64>>,
+    ) -> ValueId {
+        let dt = self.dtype(x);
+        let mut attrs = Vec::new();
+        if let Some(ax) = axes {
+            attrs.push(("axes", Attribute::Ints(ax)));
+        }
+        self.emit1("CenterCropPad", vec![Some(x), Some(shape)], dt, attrs)
+    }
+
+    pub fn sequence_empty(&mut self, elem_dtype: DataType) -> ValueId {
+        let out = self.create_sequence_value("SequenceEmpty", elem_dtype, None);
+        self.emit_into_value(
+            "SequenceEmpty",
+            Vec::new(),
+            out,
+            vec![("dtype", Attribute::Int(i64::from(elem_dtype.to_onnx())))],
+        )
+    }
+
+    pub fn sequence_construct(&mut self, items: &[ValueId], fallback_dtype: DataType) -> ValueId {
+        let elem_dtype = items
+            .first()
+            .map(|&v| self.dtype(v))
+            .unwrap_or(fallback_dtype);
+        let elem_shape = items.first().and_then(|&v| {
+            let first = self.known_shape(v)?.to_vec();
+            if items.iter().all(|&item| {
+                self.known_shape(item)
+                    .is_some_and(|s| s == first.as_slice())
+            }) {
+                Some(first)
+            } else {
+                None
+            }
+        });
+        let out = self.create_sequence_value("SequenceConstruct", elem_dtype, elem_shape);
+        self.emit_into_value(
+            "SequenceConstruct",
+            items.iter().copied().map(Some).collect(),
+            out,
+            Vec::new(),
+        )
+    }
+
+    pub fn sequence_at(&mut self, seq: ValueId, pos: ValueId) -> ValueId {
+        let elem_dtype = self.sequence_elem_dtype(seq).unwrap_or(DataType::Float32);
+        let pos_i64 = self.cast(pos, DataType::Int64);
+        self.emit1(
+            "SequenceAt",
+            vec![Some(seq), Some(pos_i64)],
+            elem_dtype,
+            Vec::new(),
+        )
+    }
+
+    pub fn sequence_length(&mut self, seq: ValueId) -> ValueId {
+        let out = self.emit1(
+            "SequenceLength",
+            vec![Some(seq)],
+            DataType::Int64,
+            Vec::new(),
+        );
+        self.set_value_meta(out, DataType::Int64, Vec::new());
+        out
+    }
+
+    pub fn sequence_insert(
+        &mut self,
+        seq: ValueId,
+        tensor: ValueId,
+        pos: Option<ValueId>,
+    ) -> ValueId {
+        let elem_dtype = self
+            .sequence_elem_dtype(seq)
+            .unwrap_or_else(|| self.dtype(tensor));
+        let out = self.create_sequence_value("SequenceInsert", elem_dtype, None);
+        let mut inputs = vec![Some(seq), Some(tensor)];
+        if let Some(p) = pos {
+            inputs.push(Some(self.cast(p, DataType::Int64)));
+        }
+        self.emit_into_value("SequenceInsert", inputs, out, Vec::new())
+    }
+
+    pub fn sequence_erase(&mut self, seq: ValueId, pos: Option<ValueId>) -> ValueId {
+        let elem_dtype = self.sequence_elem_dtype(seq).unwrap_or(DataType::Float32);
+        let elem_shape = self.sequence_info(seq).and_then(|i| i.elem_shape.clone());
+        let out = self.create_sequence_value("SequenceErase", elem_dtype, elem_shape);
+        let mut inputs = vec![Some(seq)];
+        if let Some(p) = pos {
+            inputs.push(Some(self.cast(p, DataType::Int64)));
+        }
+        self.emit_into_value("SequenceErase", inputs, out, Vec::new())
+    }
+
+    pub fn split_to_sequence(
+        &mut self,
+        x: ValueId,
+        split: Option<ValueId>,
+        axis: i64,
+        keepdims: bool,
+    ) -> ValueId {
+        let dt = self.dtype(x);
+        let out = self.create_sequence_value("SplitToSequence", dt, None);
+        let mut inputs = vec![Some(x)];
+        if let Some(sp) = split {
+            inputs.push(Some(self.cast(sp, DataType::Int64)));
+        }
+        self.emit_into_value(
+            "SplitToSequence",
+            inputs,
+            out,
+            vec![
+                ("axis", Attribute::Int(axis)),
+                ("keepdims", Attribute::Int(i64::from(keepdims))),
+            ],
+        )
+    }
+
+    pub fn concat_from_sequence(&mut self, seq: ValueId, axis: i64, new_axis: bool) -> ValueId {
+        let dt = self.sequence_elem_dtype(seq).unwrap_or(DataType::Float32);
+        self.emit1(
+            "ConcatFromSequence",
+            vec![Some(seq)],
+            dt,
+            vec![
+                ("axis", Attribute::Int(axis)),
+                ("new_axis", Attribute::Int(i64::from(new_axis))),
+            ],
+        )
+    }
+
     /// Build a 1-D `int64` shape tensor from a mix of static integers and scalar `ValueId`s.
     pub fn build_shape_tensor(&mut self, dims: &[ShapeElement]) -> ValueId {
         if dims.is_empty() {
@@ -858,5 +1268,49 @@ pub fn default_eps_for_dtype(dtype: DataType) -> f64 {
     match dtype {
         DataType::Float64 => f64::EPSILON,
         _ => f64::from(f32::EPSILON),
+    }
+}
+
+fn build_sequence_type_proto(
+    graph: &Graph,
+    elem_dtype: DataType,
+    elem_shape: Option<&[Dim]>,
+) -> TypeProto {
+    let shape_proto = elem_shape.map(|dims| TensorShapeProto {
+        dim: dims
+            .iter()
+            .map(|d| match d {
+                Dim::Static(n) => tensor_shape_proto::Dimension {
+                    value: Some(tensor_shape_proto::dimension::Value::DimValue(*n as i64)),
+                    denotation: String::new(),
+                },
+                Dim::Symbolic(sym) => {
+                    let param = graph
+                        .symbol_constraints
+                        .get(sym)
+                        .and_then(|c| c.name.clone())
+                        .unwrap_or_else(|| format!("s{}", sym.0));
+                    tensor_shape_proto::Dimension {
+                        value: Some(tensor_shape_proto::dimension::Value::DimParam(param)),
+                        denotation: String::new(),
+                    }
+                }
+            })
+            .collect(),
+    });
+    let elem_tp = TypeProto {
+        value: Some(type_proto::Value::TensorType(type_proto::Tensor {
+            elem_type: elem_dtype.to_onnx(),
+            shape: shape_proto,
+        })),
+        denotation: String::new(),
+    };
+    TypeProto {
+        value: Some(type_proto::Value::SequenceType(Box::new(
+            type_proto::Sequence {
+                elem_type: Some(Box::new(elem_tp)),
+            },
+        ))),
+        denotation: String::new(),
     }
 }

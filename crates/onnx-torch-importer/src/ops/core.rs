@@ -75,7 +75,6 @@ pub fn supports(target: &str) -> bool {
             | "aten.trunc.default"
             | "aten.frac.default"
             | "aten.sign.default"
-            | "aten.signbit.default"
             | "aten.clamp.default"
             | "aten.clamp.Tensor"
             | "aten.clamp_min.default"
@@ -188,18 +187,6 @@ pub fn supports(target: &str) -> bool {
             | "aten.repeat.default"
             | "aten.tile.default"
             | "aten.repeat_interleave.self_int"
-            | "aten.cat.default"
-            | "aten.concat.default"
-            | "aten.concatenate.default"
-            | "aten.stack.default"
-            | "aten.hstack.default"
-            | "aten.vstack.default"
-            | "aten.split.Tensor"
-            | "aten.split.default"
-            | "aten.split_with_sizes.default"
-            | "aten.unsafe_split.Tensor"
-            | "aten.chunk.default"
-            | "aten.unbind.int"
             | "aten.slice.Tensor"
             | "aten.select.int"
             | "aten.narrow.default"
@@ -639,12 +626,6 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
                 dt,
                 Vec::new(),
             )])
-        }
-        "aten.signbit.default" => {
-            let x = ctx.tensor_arg("self", 0)?;
-            let dt = ctx.builder.dtype(x);
-            let zero = ctx.builder.const_scalar(0.0, dt)?;
-            Ok(vec![ctx.builder.less(x, zero)])
         }
         "aten.clamp.default" | "aten.clamp.Tensor" => {
             let x = ctx.tensor_arg("self", 0)?;
@@ -1413,139 +1394,6 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             };
             Ok(vec![ctx.builder.reshape(tiled, out_shape, true)])
         }
-        "aten.cat.default" | "aten.concat.default" | "aten.concatenate.default" => {
-            let tensors = ctx.tensor_list_arg("tensors", 0)?;
-            let dim = ctx.int_arg("dim", 1, Some(0))?;
-            let promoted = promote_tensor_list(ctx, &tensors)?;
-            Ok(vec![ctx.builder.concat(&promoted, dim)])
-        }
-        "aten.stack.default" => {
-            let tensors = ctx.tensor_list_arg("tensors", 0)?;
-            let dim = ctx.int_arg("dim", 1, Some(0))?;
-            let promoted = promote_tensor_list(ctx, &tensors)?;
-            let unsqueezed: Vec<ValueId> = promoted
-                .into_iter()
-                .map(|v| ctx.builder.unsqueeze(v, &[dim]))
-                .collect();
-            Ok(vec![ctx.builder.concat(&unsqueezed, dim)])
-        }
-        "aten.hstack.default" => {
-            let tensors = ctx.tensor_list_arg("tensors", 0)?;
-            let promoted = promote_tensor_list(ctx, &tensors)?;
-            let axis = if promoted
-                .first()
-                .and_then(|&v| ctx.builder.rank(v))
-                .unwrap_or(1)
-                <= 1
-            {
-                0
-            } else {
-                1
-            };
-            Ok(vec![ctx.builder.concat(&promoted, axis)])
-        }
-        "aten.vstack.default" => {
-            let tensors = ctx.tensor_list_arg("tensors", 0)?;
-            let promoted = promote_tensor_list(ctx, &tensors)?;
-            let prepped: Vec<ValueId> = promoted
-                .into_iter()
-                .map(|v| match ctx.builder.rank(v) {
-                    Some(0) => ctx.builder.unsqueeze(v, &[0, 1]),
-                    Some(1) => ctx.builder.unsqueeze(v, &[0]),
-                    _ => v,
-                })
-                .collect();
-            Ok(vec![ctx.builder.concat(&prepped, 0)])
-        }
-        "aten.split.Tensor" | "aten.split.default" | "aten.unsafe_split.Tensor" => {
-            let x = ctx.tensor_arg("self", 0)?;
-            let split_size = ctx.int_arg("split_size", 1, None)?;
-            let dim = ctx.int_arg("dim", 2, Some(0))?;
-            let num_outs = expected_list_output_count(ctx);
-            let dt = ctx.builder.dtype(x);
-            let rank = ctx.builder.rank(x);
-            // If static dim size is known, emit exact split vector; otherwise derive remainder.
-            if let Some(shape) = ctx.builder.known_shape(x)
-                && let Ok(norm) = ctx.normalize_axis(dim, shape.len())
-                && let Some(total) = shape[norm as usize].as_static()
-            {
-                let mut sizes = Vec::new();
-                let mut rem = total as i64;
-                while rem > 0 {
-                    let take = rem.min(split_size);
-                    sizes.push(take);
-                    rem -= take;
-                }
-                let split_t = ctx.builder.const_i64_vec(&sizes);
-                return Ok(ctx.builder.emit(
-                    "Split",
-                    vec![Some(x), Some(split_t)],
-                    &vec![dt; sizes.len()],
-                    vec![("axis", Attribute::Int(dim))],
-                ));
-            }
-            let n = num_outs.max(1);
-            let _ = rank;
-            Ok(ctx.builder.emit(
-                "Split",
-                vec![Some(x)],
-                &vec![dt; n],
-                vec![
-                    ("axis", Attribute::Int(dim)),
-                    ("num_outputs", Attribute::Int(n as i64)),
-                ],
-            ))
-        }
-        "aten.split_with_sizes.default" => {
-            let x = ctx.tensor_arg("self", 0)?;
-            let sizes = ctx.symints_arg("split_sizes", 1)?;
-            let dim = ctx.int_arg("dim", 2, Some(0))?;
-            let dt = ctx.builder.dtype(x);
-            let split_t = ctx.builder.build_shape_tensor(&sizes);
-            Ok(ctx.builder.emit(
-                "Split",
-                vec![Some(x), Some(split_t)],
-                &vec![dt; sizes.len()],
-                vec![("axis", Attribute::Int(dim))],
-            ))
-        }
-        "aten.chunk.default" => {
-            let x = ctx.tensor_arg("self", 0)?;
-            let chunks = ctx.int_arg("chunks", 1, None)? as usize;
-            let dim = ctx.int_arg("dim", 2, Some(0))?;
-            let num_outs = expected_list_output_count(ctx);
-            let n = if num_outs > 0 { num_outs } else { chunks };
-            let dt = ctx.builder.dtype(x);
-            Ok(ctx.builder.emit(
-                "Split",
-                vec![Some(x)],
-                &vec![dt; n],
-                vec![
-                    ("axis", Attribute::Int(dim)),
-                    ("num_outputs", Attribute::Int(n as i64)),
-                ],
-            ))
-        }
-        "aten.unbind.int" => {
-            let x = ctx.tensor_arg("self", 0)?;
-            let dim = ctx.int_arg("dim", 1, Some(0))?;
-            let n = expected_list_output_count(ctx).max(1);
-            let dt = ctx.builder.dtype(x);
-            let parts = ctx.builder.emit(
-                "Split",
-                vec![Some(x)],
-                &vec![dt; n],
-                vec![
-                    ("axis", Attribute::Int(dim)),
-                    ("num_outputs", Attribute::Int(n as i64)),
-                ],
-            );
-            let ax = ctx.builder.const_i64_vec(&[dim]);
-            Ok(parts
-                .into_iter()
-                .map(|p| ctx.builder.squeeze(p, Some(ax)))
-                .collect())
-        }
         "aten.slice.Tensor" => {
             let x = ctx.tensor_arg("self", 0)?;
             let dim = ctx.int_arg("dim", 1, Some(0))?;
@@ -2024,20 +1872,18 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
                     ctx.bool_arg("descending", 2, Some(false))?,
                 )
             };
-            let x_shape = ctx.builder.shape(x, None, None);
-            let ax_idx = ctx.builder.const_i64_vec(&[dim]);
-            let k = ctx.builder.gather(x_shape, ax_idx, 0);
-            let dt = ctx.builder.dtype(x);
-            Ok(ctx.builder.emit(
-                "TopK",
-                vec![Some(x), Some(k)],
-                &[dt, DataType::Int64],
-                vec![
-                    ("axis", Attribute::Int(dim)),
-                    ("largest", Attribute::Int(i64::from(descending))),
-                    ("sorted", Attribute::Int(1)),
-                ],
-            ))
+            let k = if let Some(sh) = ctx.builder.known_shape(x)
+                && let Ok(norm) = ctx.normalize_axis(dim, sh.len())
+                && let Some(n) = sh[norm as usize].as_static()
+            {
+                ctx.builder.const_i64_vec(&[n as i64])
+            } else {
+                let x_shape = ctx.builder.shape(x, None, None);
+                let ax_idx = ctx.builder.const_i64_vec(&[dim]);
+                ctx.builder.gather(x_shape, ax_idx, 0)
+            };
+            let (vals, inds) = crate::ops::residual::topk_sorted(ctx, x, k, dim, descending);
+            Ok(vec![vals, inds])
         }
         "aten.var.default"
         | "aten.var.dim"
@@ -2341,27 +2187,6 @@ fn bitwise_bin(ctx: &mut LoweringCtx<'_, '_>, bool_op: &str, int_op: &str) -> Re
         dt,
         Vec::new(),
     )])
-}
-
-fn promote_tensor_list(ctx: &mut LoweringCtx<'_, '_>, tensors: &[ValueId]) -> Result<Vec<ValueId>> {
-    let ops: Vec<_> = tensors
-        .iter()
-        .map(|&v| ctx.to_promotion_operand(&ScalarOrTensor::Tensor(v)))
-        .collect();
-    let target_dt = promote_operands(&ops, PromotionKind::NoOpmath)?.result;
-    Ok(tensors
-        .iter()
-        .map(|&v| ctx.builder.cast(v, target_dt))
-        .collect())
-}
-
-fn expected_list_output_count(ctx: &LoweringCtx<'_, '_>) -> usize {
-    if ctx.node.outputs.len() == 1
-        && let crate::schema::Argument::AsTensors(list) = &ctx.node.outputs[0]
-    {
-        return list.len();
-    }
-    ctx.node.outputs.len()
 }
 
 fn opt_symint_elem(

@@ -53,26 +53,10 @@ pub fn supports(target: &str) -> bool {
             | "aten.replication_pad1d.default"
             | "aten.replication_pad2d.default"
             | "aten.replication_pad3d.default"
-            | "aten.upsample_nearest1d.default"
-            | "aten.upsample_nearest2d.default"
-            | "aten.upsample_nearest3d.default"
-            | "aten.upsample_nearest1d.vec"
-            | "aten.upsample_nearest2d.vec"
-            | "aten.upsample_nearest3d.vec"
-            | "aten.upsample_linear1d.default"
-            | "aten.upsample_linear1d.vec"
-            | "aten.upsample_bilinear2d.default"
-            | "aten.upsample_bilinear2d.vec"
-            | "aten.upsample_bicubic2d.default"
-            | "aten.upsample_bicubic2d.vec"
-            | "aten.upsample_trilinear3d.default"
-            | "aten.upsample_trilinear3d.vec"
             | "aten.scaled_dot_product_attention.default"
             | "aten._scaled_dot_product_flash_attention.default"
             | "aten._scaled_dot_product_flash_attention_for_cpu.default"
             | "aten._scaled_dot_product_efficient_attention.default"
-            | "aten.pixel_shuffle.default"
-            | "aten.pixel_unshuffle.default"
             | "aten.mse_loss.default"
             | "aten.cross_entropy_loss.default"
             | "aten.nll_loss.default"
@@ -571,38 +555,10 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             );
             Ok(vec![out])
         }
-        t if t.starts_with("aten.upsample_") => emit_upsample(ctx, target),
         "aten.scaled_dot_product_attention.default"
         | "aten._scaled_dot_product_flash_attention.default"
         | "aten._scaled_dot_product_flash_attention_for_cpu.default"
         | "aten._scaled_dot_product_efficient_attention.default" => emit_sdpa(ctx, target),
-        "aten.pixel_shuffle.default" => {
-            let x = ctx.tensor_arg("self", 0)?;
-            let r = ctx.int_arg("upscale_factor", 1, None)?;
-            let dt = ctx.builder.dtype(x);
-            let out = ctx.builder.emit1(
-                "DepthToSpace",
-                vec![Some(x)],
-                dt,
-                vec![
-                    ("blocksize", Attribute::Int(r)),
-                    ("mode", Attribute::String(b"CRD".to_vec())),
-                ],
-            );
-            Ok(vec![out])
-        }
-        "aten.pixel_unshuffle.default" => {
-            let x = ctx.tensor_arg("self", 0)?;
-            let r = ctx.int_arg("downscale_factor", 1, None)?;
-            let dt = ctx.builder.dtype(x);
-            let out = ctx.builder.emit1(
-                "SpaceToDepth",
-                vec![Some(x)],
-                dt,
-                vec![("blocksize", Attribute::Int(r))],
-            );
-            Ok(vec![out])
-        }
         "aten.mse_loss.default" => {
             let x = ctx.tensor_arg("self", 0)?;
             let y = ctx.tensor_arg("target", 1)?;
@@ -749,67 +705,6 @@ fn expand_n(vals: &[i64], n: usize, default: i64) -> Vec<i64> {
     } else {
         vals.to_vec()
     }
-}
-
-fn emit_upsample(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
-    let x = ctx.tensor_arg("self", 0)?;
-    let dt = ctx.builder.dtype(x);
-    let mode = if target.contains("nearest") {
-        "nearest"
-    } else if target.contains("bicubic") {
-        "cubic"
-    } else {
-        "linear"
-    };
-    let align_corners = if target.contains("nearest") {
-        false
-    } else {
-        ctx.bool_arg("align_corners", 2, Some(false))?
-    };
-    let coord_mode = if mode == "nearest" {
-        "asymmetric"
-    } else if align_corners {
-        "align_corners"
-    } else {
-        "pytorch_half_pixel"
-    };
-
-    let output_size = ctx.opt_ints_arg("output_size", 1)?;
-    let scale_factors = ctx.opt_floats_arg("scale_factors", 3).ok().flatten();
-
-    let (scales_opt, sizes_opt) = if let Some(out_spatial) = output_size {
-        let prefix = ctx.builder.shape(x, Some(0), Some(2));
-        let sp = ctx.builder.const_i64_vec(&out_spatial);
-        let full = ctx.builder.concat(&[prefix, sp], 0);
-        (None, Some(full))
-    } else if let Some(sf) = scale_factors {
-        let mut full = vec![1.0f32, 1.0f32];
-        for v in sf {
-            full.push(v as f32);
-        }
-        (Some(ctx.builder.const_f32_vec(&full)), None)
-    } else {
-        return Err(ctx.err("upsample requires either output_size or scale_factors"));
-    };
-
-    let inputs = match (scales_opt, sizes_opt) {
-        (Some(sc), None) => vec![Some(x), None, Some(sc)],
-        (None, Some(sz)) => vec![Some(x), None, None, Some(sz)],
-        _ => unreachable!(),
-    };
-    let out = ctx.builder.emit1(
-        "Resize",
-        inputs,
-        dt,
-        vec![
-            ("mode", Attribute::String(mode.as_bytes().to_vec())),
-            (
-                "coordinate_transformation_mode",
-                Attribute::String(coord_mode.as_bytes().to_vec()),
-            ),
-        ],
-    );
-    Ok(vec![out])
 }
 
 #[allow(clippy::too_many_arguments)]

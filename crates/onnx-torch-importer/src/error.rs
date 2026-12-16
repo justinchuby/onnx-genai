@@ -126,7 +126,7 @@ pub enum ImportError {
 
 fn format_unsupported_ops(ops: &[UnsupportedOp]) -> String {
     let mut out = format!(
-        "ExportedProgram contains {} unsupported operator(s) in onnx-torch-importer Phase 1:\n",
+        "ExportedProgram contains {} unsupported operator(s) in onnx-torch-importer:\n",
         ops.len()
     );
     for op in ops {

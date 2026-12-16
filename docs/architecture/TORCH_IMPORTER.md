@@ -40,8 +40,14 @@
   │    • Interns `SymInt` symbols & applies `range_constraints` to `SymbolConstraints`
   │    • Unpacks complex tensors to `[..., 2]` real representation; inlines `ConstantInput`
   │
-  ├─ Stage 4: ATen / Prims / SymOps Lowering (src/builder.rs, src/promotion.rs, src/ops/)
-  │    • Direct ONNX opset 29 lowering (`Log1p`, `Expm1`, `Swish`, `CumProd`, `ScatterElements(mean)`,
+  ├─ Stage 4: ATen / Prims / SymOps / HOP / Sequence / Quantized / Vision / Recurrent / Residual Lowering
+  │    (src/builder.rs, src/promotion.rs, src/ops/)
+  │    • Direct ONNX opset 29 lowering (`Log1p`, `Expm1`, `Swish`, `CumProd`, `LogCumSumExp`,
+  │      `BitCast`, `SpaceToDepth(CRD)`, `DepthToSpace(CRD)`, `ScatterElements(mean)`,
+  │      blockwise `QuantizeLinear`/`DequantizeLinear` (`axis` + `block_size` + `output_dtype`),
+  │      `GridSample`, `AffineGrid`, `Col2Im`, `Resize` (`axes`, `antialias`, `cubic_coeff_a`),
+  │      `DeformConv`, `RoiAlign`, `NonMaxSuppression`, `LSTM`/`GRU`/`RNN`, `If`/`Loop`,
+  │      `Sequence*`, `Unique`, `CenterCropPad`, `com.microsoft::CDist`/`MatMulNBits`,
   │      4-D MHA/GQA `Attention`, `Celu`, `Mish`, `Range`, `Mod`, `BitShift`, `Bitwise*`, `Einsum`)
   │    • Exact PyTorch dtype promotion (dimensioned > 0-D scalar > Python scalar, fp16+bf16->f32)
   │    • Exact `int64` scalar encoding and signed/unsigned floor division without float round-trips
@@ -88,7 +94,7 @@ When `stateful_io` is non-empty (or `ImportOptions::metadata_policy == MetadataP
 
 ## 5. ATen Lowering Coverage & Phased Roadmap
 
-Phase 1 ports the core lowering rules from `torch-onnx` (`_ir_builder.py`, `_promotion.py`, and `_torchlib/ops/`) directly into safe Rust:
+Lowering rules are ported directly from `torch-onnx` (`_ir_builder.py`, `_promotion.py`, and `_torchlib/ops/`) into safe Rust targeting ONNX IR 14 / opset 29 native operators:
 
 - **Phase 1 (implemented):**
   - `symops` (`torch.sym_*`, `aten.sym_size`, Python `operator.*`, `math.*`)
@@ -96,9 +102,16 @@ Phase 1 ports the core lowering rules from `torch-onnx` (`_ir_builder.py`, `_pro
   - `factories` (`arange`, `linspace`, `zeros`/`ones`/`empty`/`full` + `*_like` + `new_*`, `eye`, `scalar_tensor`)
   - `embedding` (`embedding`, `embedding_renorm`)
   - `normalization` (`conv1d/2d/3d`, `conv_transpose1d/2d/3d`, `convolution`, `layer_norm`, `native_layer_norm`, `rms_norm`, `group_norm`, `native_group_norm`, `instance_norm`, `batch_norm`, `native_batch_norm`, `_native_batch_norm_legit*`)
-  - `nn` / `neural` (`linear`, `relu`/`relu6`/`gelu`/`silu`/`sigmoid`/`elu`/`celu`/`selu`/`leaky_relu`/`hardtanh`/`hardsigmoid`/`hardswish`/`mish`/`softplus`/`log_sigmoid`/`glu`/`prelu`, `softmax`/`log_softmax`, `dropout`, `avg_pool*`/`max_pool*`/`adaptive_avg_pool*`, `pad`/`constant_pad_nd`/`reflection_pad*`/`replication_pad*`, `upsample_*`, `scaled_dot_product_attention` -> opset 23+ `Attention` for 4D non-dropout and math fallback for GQA/non-4D/dropout, `pixel_shuffle`/`pixel_unshuffle`, common losses)
-  - `core` (arithmetic, math, comparisons, logical/bitwise, casting, views/reshapes/slices/indexing/scatter/copy including `slice_scatter`/`select_scatter`/`index_put`/`scatter*`, matmul/mm/bmm/addmm/baddbmm/einsum, reductions/topk/sort/cumsum/var/std, plus pre-decomposition ATen ops like `aten.t`, `aten.mv`, `aten.addmm`, `aten.rsub`, `aten.contiguous`, `aten.alias`, `aten.detach`, `aten.clone`, `aten.to.dtype`, and common `*_` in-place variants)
-- **Deferred (Phases 2–3):** higher-order control flow (`hop` / `cond` / `scan` / `map`), `linalg`, `fft`, `special`, `torchao`, `quantized_decomposed`, `vision`, and `recurrent` cells. Any unimplemented op encountered in a graph is aggregated into a single `ImportError::UnsupportedOps` diagnostic listing every unique `(target, input dtypes/ranks)`.
+  - `nn` / `neural` (`linear`, `relu`/`relu6`/`gelu`/`silu`/`sigmoid`/`elu`/`celu`/`selu`/`leaky_relu`/`hardtanh`/`hardsigmoid`/`hardswish`/`mish`/`softplus`/`log_sigmoid`/`glu`/`prelu`, `softmax`/`log_softmax`, `dropout`, `avg_pool*`/`max_pool*`/`adaptive_avg_pool*`, `pad`/`constant_pad_nd`/`reflection_pad*`/`replication_pad*`, `scaled_dot_product_attention` -> opset 23+ `Attention` for 4D non-dropout and math fallback for GQA/non-4D/dropout, common losses)
+  - `core` (arithmetic, math, comparisons, logical/bitwise, casting, views/reshapes/slices/indexing/scatter/copy including `slice_scatter`/`select_scatter`/`index_put`/`scatter*`, matmul/mm/bmm/addmm/baddbmm/einsum, reductions/topk/sort/cumsum/cumprod/var/std, `tril`/`triu` -> `Trilu`, plus pre-decomposition ATen ops like `aten.t`, `aten.mv`, `aten.addmm`, `aten.rsub`, `aten.contiguous`, `aten.alias`, `aten.detach`, `aten.clone`, `aten.to.dtype`)
+- **Phase 2 (implemented):**
+  - `hop` (`src/ops/hop.rs`): `higher_order.cond` -> ONNX `If` (with `Graph::set_subgraph` & lexical outer captures), `higher_order.while_loop` -> ONNX `Loop`, `higher_order.scan` (forward + reverse) -> native ONNX `Scan`, `higher_order.invoke_subgraph` (inlined), `higher_order.auto_functionalized` & `higher_order.auto_functionalized_v2` (explicit mutation registry + strict slice-view reconstruction).
+  - `sequences` (`src/ops/sequences.rs`): first-class `SequenceType` `TypeProto` tracking in `IrBuilder` with ONNX `SequenceConstruct`, `SequenceEmpty`, `SequenceAt`, `SequenceInsert`, `SequenceErase`, `SequenceLength`, `SplitToSequence`, `ConcatFromSequence`; lowers `split`/`split_with_sizes`/`chunk`/`unbind`/`tensor_split`/`hsplit`/`vsplit`/`dsplit`/`cat`/`stack`/`hstack`/`vstack`/`dstack`/`atleast_*d.Sequence`/`repeat_interleave.Tensor`, preserving the variadic `Split` fast path when FX output tuple arity is statically known (and falling back to `Slice` for decreasing `tensor_split` indices).
+  - `quantized` (`src/ops/quantized.rs`): `quantized_decomposed.{quantize,dequantize}_per_{tensor,channel}*`, `choose_qparams*`, `aten.fake_quantize_*`, `torchao.{quantize,dequantize,choose_qparams}_affine`, `torchao.*_float8_non_decomposed`, `aten._weight_int8pack_mm`, and `torchao.int4_weight_only` / `aten._weight_int4pack_mm*` -> opset 29 native `QuantizeLinear`/`DequantizeLinear` with `axis`, `block_size`, and `output_dtype` (plus `com.microsoft::MatMulNBits` for packed 4-bit weights).
+  - `vision` (`src/ops/vision.rs`): `aten.grid_sampler*` -> `GridSample`, `aten.affine_grid_generator` -> `AffineGrid`, `aten.col2im` -> `Col2Im` & `aten.im2col` (batched & unbatched), `aten.upsample_*` / `aten._upsample_*` (including `_aa` & `nearest_exact`, symbolic `AsSymInts` sizes, and explicit scales) -> opset 29 `Resize` (`axes`, `antialias`, `cubic_coeff_a`, `nearest_mode`, `coordinate_transformation_mode`; note that native CPU execution of `Resize(antialias=1)` requires CPU EP `antialias=1` support), `torchvision.deform_conv2d` -> `DeformConv`, `torchvision.roi_align`/`ps_roi_align` -> `RoiAlign`, `torchvision.roi_pool` -> `MaxRoiPool`, `torchvision.nms` -> `NonMaxSuppression`, `aten.pixel_shuffle` -> `DepthToSpace(mode="CRD")`, `aten.pixel_unshuffle` -> opset 28/29 native `SpaceToDepth(mode="CRD")`.
+  - `recurrent` (`src/ops/recurrent.rs`): `aten.lstm.input`, `aten.gru.input`, `aten.rnn_tanh.input`, `aten.rnn_relu.input` -> native ONNX `LSTM`, `GRU` (`linear_before_reset=1`), and `RNN` with multi-layer, bidirectional, `batch_first`, bias, and PyTorch->ONNX gate reordering (native CPU execution of `LSTM`/`GRU` requires CPU EP `LSTM`/`GRU` kernels).
+  - `residual` (`src/ops/residual.rs`): opset 26 `BitCast` (`aten.view.dtype`, exact IEEE-754 `aten.signbit`, `aten.nextafter`, `aten.copysign`), opset 29 `LogCumSumExp` (`aten.logcumsumexp`), `com.microsoft::CDist` + general Lp `cdist`, `Unique` (`_unique`, `_unique2`, `unique_dim`) & `Compress` (`unique_consecutive`), `CenterCropPad`, `diag`/`diagonal`/`diag_embed`/`trace`, `bucketize`/`searchsorted`, `bincount` (weighted & unweighted), `histc`, `kthvalue`/`median`/`nanmedian`/`mode`/`argsort`, `hypot`/`heaviside`/`fmax`/`fmin`, `allclose`/`isclose` (with `equal_nan`), `equal`, `bilinear`, `complex`/`polar`, `linalg_cross`/`cross`, `rrelu_with_noise_functional`, `_grouped_mm`, `is_nonzero`, `det`/`logdet`, and `stft`.
+- **Deferred (Phase 3):** `linalg` (beyond `cross`/`det`/`logdet`), `fft` (beyond `stft`), and `special` functions. Any unimplemented op encountered in a graph is aggregated into a single `ImportError::UnsupportedOps` diagnostic listing every unique `(target, input dtypes/ranks)`.
 
 ## 6. Usage
 
