@@ -1,6 +1,6 @@
 # onnx-genai-scheduler
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Continuous batching, request admission, priority/preemption, byte-budgeting, and memory-pressure policy decisions.

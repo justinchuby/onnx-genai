@@ -1,6 +1,6 @@
 # onnx-runtime-qnn-sys
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Raw bindgen-generated C ABI bindings for Qualcomm QAIRT/QNN v2.x (zero SDK compile dependency).

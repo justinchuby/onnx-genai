@@ -1,6 +1,6 @@
 # onnx-runtime-operator-selection
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Shared native EP operator-selection catalog and selection metadata.

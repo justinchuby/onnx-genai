@@ -1,6 +1,6 @@
 # onnx-runtime-ep-cuda-plugin
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Thin cdylib wrapper exporting `onnx-runtime-ep-cuda` via `onnx-runtime-ep-plugin`.

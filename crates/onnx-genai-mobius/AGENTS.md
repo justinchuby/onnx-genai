@@ -1,9 +1,10 @@
 # onnx-genai-mobius
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Typed ONNX opset-29 model graph construction, architecture recipes, and GGUF-to-ONNX frontend lowering into `Graph` + `InferenceMetadata`.
+- Declaring explicit `StateAliasing` on fixed-capacity KV groups emitted into `InferenceMetadata` (checked by `.github/scripts/verify_hotpath_invariants.py`).
 
 ## Does not own
 - Inference execution, decode loops, KV scheduling, EP kernels, or emitting `com.microsoft` ops (Rule 2).

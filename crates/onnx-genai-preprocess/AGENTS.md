@@ -1,6 +1,6 @@
 # onnx-genai-preprocess
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Native multimodal preprocessing and media encoding/decoding (images, audio, video frames) driven by model metadata.

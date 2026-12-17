@@ -1,6 +1,6 @@
 # onnx-runtime-capi
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - C ABI surface for the standalone native ONNX runtime (`nxrt_*`) with strict FFI panic fences and retrievable error messages.

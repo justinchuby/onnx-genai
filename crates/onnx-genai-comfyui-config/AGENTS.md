@@ -1,6 +1,6 @@
 # onnx-genai-comfyui-config
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - One-way importer lowering ComfyUI API-format workflow JSON into canonical `onnx-genai-metadata` workflow declarations.

@@ -1,6 +1,6 @@
 # onnx-runtime-ir
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Core typed ONNX graph IR (`Graph`, `Node`, `Value`, symbolic shapes, strided layouts, device annotations), invariant-preserving graph mutations, and declarative pattern rewriter.

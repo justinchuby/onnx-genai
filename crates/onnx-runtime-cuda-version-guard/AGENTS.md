@@ -1,6 +1,6 @@
 # onnx-runtime-cuda-version-guard
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Build-time CUDA binding version guard and shared library discovery tables.

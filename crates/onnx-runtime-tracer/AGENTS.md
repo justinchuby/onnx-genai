@@ -1,6 +1,6 @@
 # onnx-runtime-tracer
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Unified pure-Rust runtime tracing (`TraceCollector` fan-out exporting Chrome Trace JSON, JSONL, Perfetto, CUPTI/ITT hooks).

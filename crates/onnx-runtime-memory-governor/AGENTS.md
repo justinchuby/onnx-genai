@@ -1,6 +1,6 @@
 # onnx-runtime-memory-governor
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Tiered VRAM/RAM/disk memory authority: capacity budgets, holder leases, pressure signals, and eviction/offloading governance.

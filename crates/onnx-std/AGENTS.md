@@ -1,6 +1,6 @@
 # onnx-std
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Pure-Rust ONNX standard library: ONNX model I/O, textual/textproto/JSON codecs, and extensible schema/spec validation built on `onnx-runtime-ir`.

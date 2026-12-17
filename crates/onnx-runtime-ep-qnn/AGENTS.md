@@ -1,6 +1,6 @@
 # onnx-runtime-ep-qnn
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Native pure-Rust Qualcomm QAIRT/QNN Execution Provider (`QnnHtp` NPU and `QnnGpu`): graph lowering, `rpcmem` buffers, and `QnnSharedContext` weight sharing.

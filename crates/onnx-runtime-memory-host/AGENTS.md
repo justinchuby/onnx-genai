@@ -1,6 +1,6 @@
 # onnx-runtime-memory-host
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Dynamic loader and safe Rust adapter for out-of-tree `nxmem` memory plugins.

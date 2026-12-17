@@ -1,6 +1,6 @@
 # onnx-runtime-session
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Native ONNX session construction, placement planning, `EpContext` caching, graph compilation, execution scheduling, and tensor ownership.

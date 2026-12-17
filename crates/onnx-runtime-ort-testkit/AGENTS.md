@@ -1,6 +1,6 @@
 # onnx-runtime-ort-testkit
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Test-only helpers for locating a real ONNX Runtime installation and built plugin cdylibs in conformance suites.

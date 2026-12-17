@@ -1,6 +1,6 @@
 # onnx-model-package
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Pure-Rust parsing, variant selection, path resolution, and validation of model-package directories and manifests.

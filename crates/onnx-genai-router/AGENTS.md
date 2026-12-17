@@ -1,6 +1,6 @@
 # onnx-genai-router
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Session- and prefix-aware HTTP cluster router and backend node poller/proxy for multi-instance `onnx-genai-server` deployments.

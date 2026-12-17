@@ -1,6 +1,6 @@
 # onnx-genai-cli
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Unified CLI and interactive REPL (`serve`, `generate`, `show`, `list`, `transcribe`, `profile`) mapping CLI arguments to engine/server APIs.
