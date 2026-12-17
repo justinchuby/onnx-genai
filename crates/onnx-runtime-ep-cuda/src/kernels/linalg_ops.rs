@@ -109,6 +109,131 @@ fn dtype_suffix(op: &str, dtype: DataType) -> Result<&'static str> {
     }
 }
 
+fn dtype_alignment(dtype: DataType) -> usize {
+    match dtype {
+        DataType::Float64 => align_of::<f64>(),
+        DataType::Float32 | DataType::Int32 => align_of::<f32>(),
+        DataType::Float16 | DataType::BFloat16 => align_of::<u16>(),
+        _ => 1,
+    }
+}
+
+fn check_lu_pivot_i32_bounds(op: &str, m: usize, n: usize, pivot: bool) -> Result<()> {
+    let max_i32 = i32::MAX as usize;
+    if pivot {
+        if m > max_i32 {
+            return Err(failure(
+                op,
+                format_args!(
+                    "row dimension M={m} exceeds i32::MAX ({max_i32}) for 1-based INT32 LAPACK pivots; \
+                     reduce matrix row count"
+                ),
+            ));
+        }
+    } else {
+        let k = m.min(n);
+        if k > max_i32 {
+            return Err(failure(
+                op,
+                format_args!(
+                    "min(M, N)={k} exceeds i32::MAX ({max_i32}) for 1-based INT32 LAPACK pivots; \
+                     reduce matrix dimensions"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_origin_alignment(
+    op: &str,
+    role: &str,
+    idx: usize,
+    dtype: DataType,
+    origin_addr: usize,
+    count: usize,
+) -> Result<()> {
+    if count == 0 {
+        return Ok(());
+    }
+    let align = dtype_alignment(dtype);
+    if !origin_addr.is_multiple_of(align) {
+        return Err(failure(
+            op,
+            format_args!(
+                "{role} {idx} ({dtype:?}) element origin {origin_addr:#x} is not {align}-byte aligned; \
+                 align base pointer and byte_offset to a multiple of {align} bytes"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_device_tensors(
+    op: &str,
+    device: DeviceId,
+    inputs: &[TensorView],
+    outputs: &[TensorMut],
+) -> Result<()> {
+    for (idx, input) in inputs.iter().enumerate() {
+        if input.is_absent() {
+            continue;
+        }
+        if input.device != device {
+            return Err(failure(
+                op,
+                format_args!(
+                    "input {idx} is on {:?}, expected {device:?}; explicitly transfer tensors to the execution device",
+                    input.device
+                ),
+            ));
+        }
+        let count = input.validate()?;
+        if !input.is_contiguous() {
+            return Err(failure(
+                op,
+                format_args!(
+                    "input {idx} is non-contiguous (strided); materialize contiguous tensors before CUDA execution"
+                ),
+            ));
+        }
+        check_origin_alignment(
+            op,
+            "input",
+            idx,
+            input.dtype,
+            input.data_ptr::<u8>() as usize,
+            count,
+        )?;
+    }
+    for (idx, output) in outputs.iter().enumerate() {
+        if output.is_absent() {
+            continue;
+        }
+        if output.device != device {
+            return Err(failure(
+                op,
+                format_args!(
+                    "output {idx} is on {:?}, expected {device:?}; bind device-resident CUDA output tensors",
+                    output.device
+                ),
+            ));
+        }
+        let count = output.validate()?;
+        if !output.is_contiguous() {
+            return Err(failure(
+                op,
+                format_args!(
+                    "output {idx} is non-contiguous (strided); bind contiguous output tensors for CUDA execution"
+                ),
+            ));
+        }
+        let origin_addr = (output.data.0 as *const u8).wrapping_add(output.byte_offset) as usize;
+        check_origin_alignment(op, "output", idx, output.dtype, origin_addr, count)?;
+    }
+    Ok(())
+}
+
 fn compute_scalar_size(op: &str, dtype: DataType) -> Result<usize> {
     match dtype {
         DataType::Float64 => Ok(size_of::<f64>()),
@@ -623,7 +748,7 @@ fn plan_workspace(
             plan.pool_offsets[0] = b.alloc_elems(slots, b_len, scalar)?; // x_pool
             plan.total_bytes = b.cursor;
         }
-        LinalgOp::LuFactor { .. } => {
+        LinalgOp::LuFactor { pivot } => {
             let [a_shape] = shapes else {
                 return Err(failure(
                     op_name,
@@ -642,6 +767,7 @@ fn plan_workspace(
             if batch_count == 0 || k == 0 {
                 return Ok(WorkspacePlan::EMPTY);
             }
+            check_lu_pivot_i32_bounds(op_name, m, n, pivot)?;
             let scalar = compute_scalar_size(op_name, dtypes[0])?;
             let slots = batch_count.min(MAX_BLOCKS);
             plan.slots = slots;
@@ -942,6 +1068,25 @@ pub(crate) fn unsupported_reason(
                 && x.len() < 2
             {
                 return Some(format!("CUDA {} requires input with rank >= 2", op.name()));
+            }
+            if let LinalgOp::LuFactor { pivot } = op
+                && let [x] = shapes
+                && let [batch @ .., m_dim, n_dim] = x.as_slice()
+                && !batch.iter().any(|d| d.as_static() == Some(0))
+                && m_dim.as_static() != Some(0)
+                && n_dim.as_static() != Some(0)
+            {
+                if pivot {
+                    if let Some(m) = m_dim.as_static()
+                        && let Err(err) = check_lu_pivot_i32_bounds(op.name(), m, 1, true)
+                    {
+                        return Some(err.to_string());
+                    }
+                } else if let (Some(m), Some(n)) = (m_dim.as_static(), n_dim.as_static())
+                    && let Err(err) = check_lu_pivot_i32_bounds(op.name(), m, n, false)
+                {
+                    return Some(err.to_string());
+                }
             }
         }
         LinalgOp::TriangularSolve { left, .. } => {
@@ -1244,55 +1389,12 @@ impl LinalgKernel {
         inputs: &[TensorView],
         outputs: &[TensorMut],
     ) -> Result<()> {
-        let op = self.op.name();
-        let device = DeviceId::cuda(self.runtime.ordinal());
-        for (idx, input) in inputs.iter().enumerate() {
-            if input.is_absent() {
-                continue;
-            }
-            if input.device != device {
-                return Err(failure(
-                    op,
-                    format_args!(
-                        "input {idx} is on {:?}, expected {device:?}; explicitly transfer tensors to the execution device",
-                        input.device
-                    ),
-                ));
-            }
-            input.validate()?;
-            if !input.is_contiguous() {
-                return Err(failure(
-                    op,
-                    format_args!(
-                        "input {idx} is non-contiguous (strided); materialize contiguous tensors before CUDA execution"
-                    ),
-                ));
-            }
-        }
-        for (idx, output) in outputs.iter().enumerate() {
-            if output.is_absent() {
-                continue;
-            }
-            if output.device != device {
-                return Err(failure(
-                    op,
-                    format_args!(
-                        "output {idx} is on {:?}, expected {device:?}; bind device-resident CUDA output tensors",
-                        output.device
-                    ),
-                ));
-            }
-            output.validate()?;
-            if !output.is_contiguous() {
-                return Err(failure(
-                    op,
-                    format_args!(
-                        "output {idx} is non-contiguous (strided); bind contiguous output tensors for CUDA execution"
-                    ),
-                ));
-            }
-        }
-        Ok(())
+        validate_device_tensors(
+            self.op.name(),
+            DeviceId::cuda(self.runtime.ordinal()),
+            inputs,
+            outputs,
+        )
     }
 
     fn bind_scratch(
@@ -1861,6 +1963,7 @@ impl LinalgKernel {
             }
             return Ok(());
         }
+        check_lu_pivot_i32_bounds(op, m, n, pivot)?;
 
         let eff_bindings = OutputBindings {
             has_info: info_out.is_some(),
@@ -3258,6 +3361,10 @@ mod tests {
         assert!(SOURCE.contains("DEFINE_LINALG_KERNELS(__nv_bfloat16, float, bf16)"));
         assert!(SOURCE.contains("__fsub_rn(acc, __fmul_rn(a, b))"));
         assert!(SOURCE.contains("__dsub_rn(acc, __dmul_rn(a, b))"));
+        assert!(SOURCE.contains("apply_householder_vec_scaled"));
+        assert!(SOURCE.contains("svd_demmel_kahan_split"));
+        assert!(SOURCE.contains("quiet_nan()"));
+        assert!(SOURCE.contains("if (factor != S(0))"));
         for kernel in [
             "batched_identity_",
             "linalg_inv_",
@@ -3274,5 +3381,165 @@ mod tests {
                 "linalg_ops.cu missing kernel entry prefix {kernel}"
             );
         }
+    }
+
+    #[test]
+    fn origin_alignment_validation_rejects_misaligned_f64_and_allows_empty() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+
+        let dev = DeviceId::cuda(0);
+        let mut backing = [0u64; 16];
+        let base_in = DevicePtr(backing.as_ptr().cast());
+        let mut out_backing = [0u64; 16];
+        let base_out = DevicePtrMut(out_backing.as_mut_ptr().cast());
+        let shape = [2usize, 2];
+        let strides = [2i64, 1];
+
+        // Aligned f64 input and output succeed.
+        let in_ok = TensorView::new(base_in, DataType::Float64, &shape, &strides, dev);
+        let out_ok = TensorMut::new(base_out, DataType::Float64, &shape, &strides, dev);
+        assert!(validate_device_tensors("linalg_inv", dev, &[in_ok], &[out_ok]).is_ok());
+
+        // Misaligned f64 input base pointer (passes TensorView::validate with byte_offset=0,
+        // caught by element-origin alignment check before typed CUDA kernel dereference).
+        let misaligned_in = DevicePtr(backing.as_ptr().cast::<u8>().wrapping_add(4).cast());
+        let in_bad = TensorView::new(misaligned_in, DataType::Float64, &shape, &strides, dev);
+        let out_ok = TensorMut::new(base_out, DataType::Float64, &shape, &strides, dev);
+        let err = validate_device_tensors("linalg_inv", dev, &[in_bad], &[out_ok]).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("input 0") && msg.contains("Float64") && msg.contains("8-byte aligned"),
+            "{msg}"
+        );
+
+        // Misaligned f64 output base pointer fails with actionable alignment message.
+        let in_ok = TensorView::new(base_in, DataType::Float64, &shape, &strides, dev);
+        let misaligned_out =
+            DevicePtrMut(out_backing.as_mut_ptr().cast::<u8>().wrapping_add(4).cast());
+        let out_bad = TensorMut::new(misaligned_out, DataType::Float64, &shape, &strides, dev);
+        let err = validate_device_tensors("linalg_inv", dev, &[in_ok], &[out_bad]).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("output 0") && msg.contains("Float64") && msg.contains("8-byte aligned"),
+            "{msg}"
+        );
+
+        // Empty tensor with unaligned base pointer is allowed (no device dereference occurs).
+        let empty_shape = [0usize, 2];
+        let empty_strides = [2i64, 1];
+        let in_empty = TensorView::new(
+            misaligned_in,
+            DataType::Float64,
+            &empty_shape,
+            &empty_strides,
+            dev,
+        );
+        let out_empty = TensorMut::new(
+            misaligned_out,
+            DataType::Float64,
+            &empty_shape,
+            &empty_strides,
+            dev,
+        );
+        assert!(validate_device_tensors("linalg_inv", dev, &[in_empty], &[out_empty]).is_ok());
+
+        // Touch backing arrays so they remain live through pointer checks.
+        backing[0] = 1;
+        out_backing[0] = 2;
+        assert_eq!(backing[0] + out_backing[0], 3);
+    }
+
+    #[test]
+    fn lu_factor_rejects_pivot_overflow_above_i32_max() {
+        let too_big = (i32::MAX as usize) + 1;
+        let bindings = OutputBindings {
+            has_info: false,
+            has_q: false,
+            has_u: false,
+            has_vh: false,
+            has_v: false,
+        };
+
+        // Pivoted LU rejects M > i32::MAX in both unsupported_reason and plan_workspace.
+        let piv_node = linalg_node(
+            "linalg_lu_factor_ex",
+            1,
+            vec![Some(ValueId(10)), Some(ValueId(11))],
+        );
+        let reason = unsupported_reason(
+            &piv_node,
+            1,
+            &[static_shape([too_big, 2])],
+            &[DataType::Float32],
+        )
+        .expect("pivoted LU with M > i32::MAX must be rejected");
+        assert!(reason.contains("i32::MAX"), "{reason}");
+
+        let err = plan_workspace(
+            LinalgOp::LuFactor { pivot: true },
+            bindings,
+            &[&[too_big, 2]],
+            &[DataType::Float32],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("i32::MAX"), "{err}");
+
+        // Empty batch [0, too_big, 2] or zero-column [too_big, 0] has zero pivots and is allowed.
+        assert_eq!(
+            unsupported_reason(
+                &piv_node,
+                1,
+                &[static_shape([0, too_big, 2])],
+                &[DataType::Float32],
+            ),
+            None
+        );
+        assert_eq!(
+            plan_workspace(
+                LinalgOp::LuFactor { pivot: true },
+                bindings,
+                &[&[0, too_big, 2]],
+                &[DataType::Float32],
+            )
+            .unwrap()
+            .requirement(),
+            WorkspaceRequirement::NONE
+        );
+
+        // Unpivoted LU allows M > i32::MAX when min(M, N) <= i32::MAX, but rejects min(M, N) > i32::MAX.
+        let mut nopiv_node = linalg_node(
+            "linalg_lu_factor_ex",
+            1,
+            vec![Some(ValueId(10)), Some(ValueId(11))],
+        );
+        nopiv_node
+            .attributes
+            .insert("pivot".into(), Attribute::Int(0));
+        assert_eq!(
+            unsupported_reason(
+                &nopiv_node,
+                1,
+                &[static_shape([too_big, 2])],
+                &[DataType::Float32],
+            ),
+            None
+        );
+        let reason = unsupported_reason(
+            &nopiv_node,
+            1,
+            &[static_shape([too_big, too_big])],
+            &[DataType::Float32],
+        )
+        .expect("unpivoted LU with min(M, N) > i32::MAX must be rejected");
+        assert!(reason.contains("i32::MAX"), "{reason}");
+
+        let err = plan_workspace(
+            LinalgOp::LuFactor { pivot: false },
+            bindings,
+            &[&[too_big, too_big]],
+            &[DataType::Float32],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("i32::MAX"), "{err}");
     }
 }

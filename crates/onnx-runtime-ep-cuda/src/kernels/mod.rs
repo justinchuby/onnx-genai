@@ -3063,10 +3063,17 @@ mod tests {
     fn torch_aten_linalg_ops_registration_matches_ir_contract() {
         use onnx_runtime_ir::linalg_ops::{FLOAT_DTYPES, OPS, TORCH_ATEN_DOMAIN};
 
+        const DOC: &str = include_str!("../../../../docs/execution/CUDA_COVERAGE.md");
+        let matrix_pairs = coverage_matrix_pairs(coverage_matrix(DOC));
+
         for &op in OPS {
             assert!(
                 CUDA_COVERED_OPS.contains(&op),
                 "{op} missing from CUDA_COVERED_OPS"
+            );
+            assert!(
+                matrix_pairs.contains(&(TORCH_ATEN_DOMAIN.to_string(), op.to_string())),
+                "{TORCH_ATEN_DOMAIN}::{op} missing from docs/execution/CUDA_COVERAGE.md coverage matrix"
             );
             let advertised = cuda_supported_dtypes_for_op(op, TORCH_ATEN_DOMAIN);
             for &dt in FLOAT_DTYPES {

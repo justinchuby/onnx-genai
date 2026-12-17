@@ -345,6 +345,7 @@ not yet wired) · **🔬 custom** (needs a fused NVRTC/CUTLASS kernel).
 | `ConvTranspose` | `` | ✅ | **NVRTC-custom** | Standalone: 1-D/2-D/3-D f16/f32/f64 and opset-22+ bf16; explicit pads, SAME_UPPER/SAME_LOWER, VALID, and explicit output shape. ORT plugin: existing v1 registration and 1-D/2-D f16/f32/bf16 subset. |
 | `DeformConv` | `` | ✅ | **NVRTC-custom** | Opsets 19 and 22; fused N-D interpolation and grouped accumulation, with a specialized 2-D kernel. Supports up to 32 spatial axes on contiguous tensors. |
 | `RoiAlign` | `` | ✅ | **NVRTC-custom** | Standalone nxrt only, opsets 10/16/22. Supports f16/f32/f64 (bf16 from opset 22), Int64 batch indices, average/max pooling, and fixed/adaptive sampling. Device-side index validation requires eager execution; the ORT CUDA plugin does not advertise this op. |
+| `linalg_inv`, `linalg_cholesky_ex`, `linalg_solve_triangular`, `linalg_lu_factor_ex`, `linalg_lu_solve`, `linalg_qr`, `linalg_svd`, `linalg_eigh` | `pkg.torch.aten` | ✅ | **NVRTC-custom** | Opset-1 batched linear-algebra kernels for Float16, BFloat16, Float32, and Float64 (f32 opmath for half storage, f64 for f64), matching the IR and CPU EP contracts (`linalg_ops.rs`). |
 
 <!-- CUDA_COVERAGE_MATRIX_END -->
 

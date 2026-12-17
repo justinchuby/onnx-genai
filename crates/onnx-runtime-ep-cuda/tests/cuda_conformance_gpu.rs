@@ -5839,6 +5839,223 @@ fn torch_aten_linalg_ops_cuda_parity_matches_cpu() {
         &[1.0, 3.0],
         1e-5,
     );
+
+    // Zero-factor skip prevents 0.0 * Inf = NaN from hiding the zero pivot at row 2.
+    let m_max = f32::MAX;
+    let singular_overflow = float_input(
+        DataType::Float32,
+        &[3, 3],
+        &[1.0, -m_max, -m_max, 1.0, m_max, m_max, 0.0, 0.0, 0.0],
+    );
+    assert!(
+        common::try_run_cuda(
+            &ep,
+            "linalg_inv",
+            TORCH_ATEN_DOMAIN,
+            1,
+            &[singular_overflow.clone()],
+            &[(DataType::Float32, vec![3, 3])],
+            &[],
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("singular")
+    );
+    let lu_sing_overflow = run_cuda(
+        &ep,
+        "linalg_lu_factor_ex",
+        TORCH_ATEN_DOMAIN,
+        1,
+        &[singular_overflow.clone()],
+        &[
+            (DataType::Float32, vec![3, 3]),
+            (DataType::Int32, vec![3]),
+            (DataType::Int32, vec![]),
+        ],
+        &[],
+    );
+    assert_eq!(lu_sing_overflow[2], common::raw(&[3i32]));
+    assert!(
+        common::try_run_cuda(
+            &ep,
+            "linalg_lu_factor_ex",
+            TORCH_ATEN_DOMAIN,
+            1,
+            &[singular_overflow],
+            &[(DataType::Float32, vec![3, 3]), (DataType::Int32, vec![3])],
+            &[],
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("singular")
+    );
+
+    // QR Householder leading-NaN preservation: [NaN, 0]^T must propagate NaN into R, never zero.
+    let qr_nan = run_cuda(
+        &ep,
+        "linalg_qr",
+        TORCH_ATEN_DOMAIN,
+        1,
+        &[float_input(
+            DataType::Float32,
+            &[2, 2],
+            &[f32::NAN, 1.0, 0.0, 2.0],
+        )],
+        &[
+            (DataType::Float32, vec![2, 2]),
+            (DataType::Float32, vec![2, 2]),
+        ],
+        &[],
+    );
+    let qr_nan_r = decode_floats(&qr_nan[1], DataType::Float32);
+    assert!(
+        qr_nan_r[0].is_nan(),
+        "QR must preserve leading NaN in R[0,0], got {qr_nan_r:?}"
+    );
+
+    // Extreme dynamic-range diagonal f32 diag(1e30, 1e-35) must not underflow in QR or SVD.
+    let extreme_diag = float_input(DataType::Float32, &[2, 2], &[1e30, 0.0, 0.0, 1e-35]);
+    let qr_extreme = run_cuda(
+        &ep,
+        "linalg_qr",
+        TORCH_ATEN_DOMAIN,
+        1,
+        &[extreme_diag.clone()],
+        &[
+            (DataType::Float32, vec![2, 2]),
+            (DataType::Float32, vec![2, 2]),
+        ],
+        &[],
+    );
+    let qr_extreme_r = decode_floats(&qr_extreme[1], DataType::Float32);
+    assert!(
+        (qr_extreme_r[0].abs() - 1e30).abs() <= 1e24,
+        "qr extreme R[0,0]={}",
+        qr_extreme_r[0]
+    );
+    assert!(
+        (qr_extreme_r[3].abs() - 1e-35).abs() <= 1e-41,
+        "qr extreme R[1,1]={}",
+        qr_extreme_r[3]
+    );
+
+    let svd_extreme_cuda = run_cuda(
+        &ep,
+        "linalg_svd",
+        TORCH_ATEN_DOMAIN,
+        1,
+        &[extreme_diag.clone()],
+        &[
+            (DataType::Float32, vec![2, 2]),
+            (DataType::Float32, vec![2]),
+            (DataType::Float32, vec![2, 2]),
+        ],
+        &[],
+    );
+    let svd_extreme_s = decode_floats(&svd_extreme_cuda[1], DataType::Float32);
+    assert!(
+        (svd_extreme_s[0] - 1e30).abs() <= 1e24,
+        "svd extreme S[0]={}",
+        svd_extreme_s[0]
+    );
+    assert!(
+        (svd_extreme_s[1] - 1e-35).abs() <= 1e-41,
+        "svd extreme S[1]={}",
+        svd_extreme_s[1]
+    );
+
+    // Graded Householder QR, coupled graded SVD, near-MAX SVD, and tridiagonal Eigh regressions.
+    let h_big = 2.0f32.powi(100);
+    let t_small = 2.0f32.powi(-60);
+    let qr_graded = run_cuda(
+        &ep,
+        "linalg_qr",
+        TORCH_ATEN_DOMAIN,
+        1,
+        &[float_input(
+            DataType::Float32,
+            &[3, 2],
+            &[0.0, 0.0, h_big, h_big, 0.0, t_small],
+        )],
+        &[
+            (DataType::Float32, vec![3, 2]),
+            (DataType::Float32, vec![2, 2]),
+        ],
+        &[],
+    );
+    let qr_graded_r = decode_floats(&qr_graded[1], DataType::Float32);
+    assert!(
+        (qr_graded_r[3].abs() - t_small).abs() <= t_small * 1e-5,
+        "qr graded R[1,1]={}",
+        qr_graded_r[3]
+    );
+
+    let t_tiny = 2.0f32.powi(-120);
+    let svd_graded = run_cuda(
+        &ep,
+        "linalg_svd",
+        TORCH_ATEN_DOMAIN,
+        1,
+        &[float_input(
+            DataType::Float32,
+            &[2, 2],
+            &[t_tiny, h_big, 0.0, h_big],
+        )],
+        &[(DataType::Float32, vec![2])],
+        &[("compute_uv", Attribute::Int(0))],
+    );
+    let svd_graded_s = decode_floats(&svd_graded[0], DataType::Float32);
+    let want_tiny = t_tiny / std::f32::consts::SQRT_2;
+    assert!(
+        (svd_graded_s[1] - want_tiny).abs() <= want_tiny * 1e-4,
+        "svd graded S={svd_graded_s:?}, want S[1]~={want_tiny}"
+    );
+
+    let svd_near_max = run_cuda(
+        &ep,
+        "linalg_svd",
+        TORCH_ATEN_DOMAIN,
+        1,
+        &[float_input(
+            DataType::Float32,
+            &[2, 2],
+            &[1.0, 3e38, 0.5, 3e38],
+        )],
+        &[(DataType::Float32, vec![2])],
+        &[("compute_uv", Attribute::Int(0))],
+    );
+    let svd_near_max_s = decode_floats(&svd_near_max[0], DataType::Float32);
+    assert!(
+        svd_near_max_s[1].is_finite() && (svd_near_max_s[1] - 0.353_553_4).abs() <= 1e-3,
+        "svd near-max S={svd_near_max_s:?}"
+    );
+
+    let eigh_tridiag = run_cuda(
+        &ep,
+        "linalg_eigh",
+        TORCH_ATEN_DOMAIN,
+        1,
+        &[float_input(
+            DataType::Float32,
+            &[3, 3],
+            &[3.0, 1.0, 0.0, 1.0, 3.0, 1.0, 0.0, 1.0, 3.0],
+        )],
+        &[
+            (DataType::Float32, vec![3]),
+            (DataType::Float32, vec![3, 3]),
+        ],
+        &[],
+    );
+    assert_f64_close(
+        "eigh tridiagonal 3x3",
+        &decode_f64(&eigh_tridiag[0], DataType::Float32),
+        &[
+            3.0 - std::f64::consts::SQRT_2,
+            3.0,
+            3.0 + std::f64::consts::SQRT_2,
+        ],
+        1e-5,
+    );
 }
 
 #[cfg_attr(not(feature = "gpu-tests"), ignore = "requires CUDA device")]

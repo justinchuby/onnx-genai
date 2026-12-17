@@ -47,6 +47,8 @@ struct ScalarTraits<float> {
     __device__ static inline float min_positive() { return 1.1754943508222875e-38f; }
     __device__ static inline float safe_scale_max() { return 1e15f; }
     __device__ static inline float safe_scale_min() { return 1e-15f; }
+    __device__ static inline float bdiag_scale_max() { return 1e35f; }
+    __device__ static inline float bdiag_scale_min() { return 1e-35f; }
     __device__ static inline float abs(float x) { return fabsf(x); }
     __device__ static inline float sqrt(float x) { return sqrtf(x); }
     __device__ static inline float hypot(float a, float b) { return hypotf(a, b); }
@@ -57,6 +59,7 @@ struct ScalarTraits<float> {
     }
     __device__ static inline float max(float a, float b) { return a > b ? a : b; }
     __device__ static inline bool is_finite(float x) { return isfinite(x); }
+    __device__ static inline float quiet_nan() { return nanf(""); }
 };
 
 template <>
@@ -65,6 +68,8 @@ struct ScalarTraits<double> {
     __device__ static inline double min_positive() { return 2.2250738585072014e-308; }
     __device__ static inline double safe_scale_max() { return 1e140; }
     __device__ static inline double safe_scale_min() { return 1e-140; }
+    __device__ static inline double bdiag_scale_max() { return 1e300; }
+    __device__ static inline double bdiag_scale_min() { return 1e-300; }
     __device__ static inline double abs(double x) { return fabs(x); }
     __device__ static inline double sqrt(double x) { return ::sqrt(x); }
     __device__ static inline double hypot(double a, double b) { return ::hypot(a, b); }
@@ -75,6 +80,7 @@ struct ScalarTraits<double> {
     }
     __device__ static inline double max(double a, double b) { return a > b ? a : b; }
     __device__ static inline bool is_finite(double x) { return isfinite(x); }
+    __device__ static inline double quiet_nan() { return nan(""); }
 };
 
 template <typename S, typename T>
@@ -275,13 +281,31 @@ __device__ inline void householder_vec_block(
     if (len <= 1ull) {
         out_beta = len == 1ull ? vec[0] : S(0);
         out_tau = S(0);
+        __syncthreads();
         return;
     }
     const unsigned int lane = threadIdx.x;
+    const S x0 = vec[0];
     S local_max = S(0);
+    int local_nan = 0;
     for (index_t k = lane; k < len; k += blockDim.x) {
-        S av = ScalarTraits<S>::abs(vec[k * stride]);
-        if (av > local_max) local_max = av;
+        S v = vec[k * stride];
+        if (isnan(v)) {
+            local_nan = 1;
+        } else {
+            S av = ScalarTraits<S>::abs(v);
+            if (av > local_max) local_max = av;
+        }
+    }
+    if (__syncthreads_or(local_nan)) {
+        S qnan = ScalarTraits<S>::quiet_nan();
+        for (index_t k = 1ull + lane; k < len; k += blockDim.x) {
+            vec[k * stride] = qnan;
+        }
+        __syncthreads();
+        out_beta = qnan;
+        out_tau = qnan;
+        return;
     }
     S scale = block_reduce_max(local_max, s_buf);
     if (scale == S(0)) {
@@ -298,7 +322,6 @@ __device__ inline void householder_vec_block(
         local_sigma += sv * sv;
     }
     S sigma = block_reduce_sum(local_sigma, s_buf);
-    S x0 = vec[0];
     if (sigma == S(0)) {
         out_beta = x0;
         out_tau = S(0);
@@ -328,6 +351,91 @@ __device__ inline void householder_vec_block(
     __syncthreads();
     out_beta = beta_s * scale;
     out_tau = tau;
+}
+
+// Apply Householder reflector (I - tau * [1; v_tail] * [1; v_tail]^T) to a single
+// strided vector `y[0..len]` using vector-local scaling so extreme magnitudes in
+// one column/row cannot overflow or underflow independent columns/rows.
+template <typename S>
+__device__ inline void apply_householder_vec_scaled(
+    const S* v_tail,
+    index_t v_stride,
+    S* y,
+    index_t y_stride,
+    index_t len,
+    S tau) {
+    S y_max = S(0);
+    bool nonfinite = isnan(tau) || !ScalarTraits<S>::is_finite(tau);
+    if (!nonfinite) {
+        for (index_t k = 0ull; k < len; ++k) {
+            S val = y[k * y_stride];
+            if (!ScalarTraits<S>::is_finite(val)) {
+                nonfinite = true;
+                break;
+            }
+            S av = ScalarTraits<S>::abs(val);
+            if (av > y_max) y_max = av;
+        }
+    }
+    if (nonfinite) {
+        S dot = y[0];
+        for (index_t k = 1ull; k < len; ++k) {
+            dot = ScalarTraits<S>::fma(v_tail[(k - 1ull) * v_stride], y[k * y_stride], dot);
+        }
+        S w = tau * dot;
+        y[0] -= w;
+        for (index_t k = 1ull; k < len; ++k) {
+            y[k * y_stride] -= w * v_tail[(k - 1ull) * v_stride];
+        }
+        return;
+    }
+    if (y_max == S(0)) return;
+    bool need_scale = y_max > ScalarTraits<S>::safe_scale_max()
+                      || y_max < ScalarTraits<S>::safe_scale_min();
+    if (!need_scale) {
+        S dot = y[0];
+        for (index_t k = 1ull; k < len; ++k) {
+            dot = ScalarTraits<S>::fma(v_tail[(k - 1ull) * v_stride], y[k * y_stride], dot);
+        }
+        S w = tau * dot;
+        y[0] -= w;
+        for (index_t k = 1ull; k < len; ++k) {
+            y[k * y_stride] -= w * v_tail[(k - 1ull) * v_stride];
+        }
+    } else {
+        S inv = S(1) / y_max;
+        bool inv_ok = ScalarTraits<S>::is_finite(inv);
+        S y0_s = inv_ok ? (y[0] * inv) : (y[0] / y_max);
+        S dot_s = y0_s;
+        for (index_t k = 1ull; k < len; ++k) {
+            S yk = y[k * y_stride];
+            S yk_s = inv_ok ? (yk * inv) : (yk / y_max);
+            dot_s = ScalarTraits<S>::fma(v_tail[(k - 1ull) * v_stride], yk_s, dot_s);
+        }
+        S w_s = tau * dot_s;
+        S w = w_s * y_max;
+        if (ScalarTraits<S>::is_finite(w)) {
+            // Apply correction to original entries without normalizing/rescaling them,
+            // preserving small entries on coordinates with zero or small reflector weight.
+            y[0] -= w;
+            for (index_t k = 1ull; k < len; ++k) {
+                S vk = v_tail[(k - 1ull) * v_stride];
+                if (vk != S(0)) {
+                    y[k * y_stride] -= w * vk;
+                }
+            }
+        } else {
+            y[0] = (y0_s - w_s) * y_max;
+            for (index_t k = 1ull; k < len; ++k) {
+                S vk = v_tail[(k - 1ull) * v_stride];
+                if (vk != S(0)) {
+                    S yk = y[k * y_stride];
+                    S yk_s = inv_ok ? (yk * inv) : (yk / y_max);
+                    y[k * y_stride] = (yk_s - w_s * vk) * y_max;
+                }
+            }
+        }
+    }
 }
 
 template <typename S>
@@ -523,8 +631,11 @@ __device__ void linalg_inv_impl(
             for (index_t idx = lane; idx < rem2; idx += blockDim.x) {
                 index_t r = k + 1ull + idx / rem;
                 index_t c = k + 1ull + idx % rem;
-                lu[r * n + c] =
-                    ScalarTraits<S>::mul_sub_rn(lu[r * n + c], lu[r * n + k], lu[k * n + c]);
+                S factor = lu[r * n + k];
+                if (factor != S(0)) {
+                    lu[r * n + c] =
+                        ScalarTraits<S>::mul_sub_rn(lu[r * n + c], factor, lu[k * n + c]);
+                }
             }
             __syncthreads();
         }
@@ -888,8 +999,11 @@ __device__ void linalg_lu_factor_impl(
             for (index_t idx = lane; idx < rem_total; idx += blockDim.x) {
                 index_t r = col + 1ull + idx / rem_c;
                 index_t c = col + 1ull + idx % rem_c;
-                lu[r * n + c] =
-                    ScalarTraits<S>::mul_sub_rn(lu[r * n + c], lu[r * n + col], lu[col * n + c]);
+                S factor = lu[r * n + col];
+                if (factor != S(0)) {
+                    lu[r * n + c] =
+                        ScalarTraits<S>::mul_sub_rn(lu[r * n + c], factor, lu[col * n + c]);
+                }
             }
             __syncthreads();
         }
@@ -1134,26 +1248,14 @@ __device__ void linalg_qr_impl(
     for (index_t b = blockIdx.x; b < batch_count; b += gridDim.x) {
         const T* src = a_in + b * a_len;
 
-        // 1. Load A and compute finite max_abs for extreme-scale protection.
-        S local_max = S(0);
+        // 1. Load A directly without whole-matrix scaling so columns with widely
+        //    different magnitudes (e.g. diag(1e30, 1e-35)) cannot underflow each other.
         for (index_t i = lane; i < a_len; i += blockDim.x) {
-            S v = load_scalar<S, T>(src[i]);
-            a[i] = v;
-            if (ScalarTraits<S>::is_finite(v)) {
-                S av = ScalarTraits<S>::abs(v);
-                if (av > local_max) local_max = av;
-            }
+            a[i] = load_scalar<S, T>(src[i]);
         }
-        S max_abs = block_reduce_max(local_max, s_buf);
-        S qr_scale = S(1);
-        if (max_abs > S(0)
-            && (max_abs > ScalarTraits<S>::safe_scale_max()
-                || max_abs < ScalarTraits<S>::safe_scale_min())) {
-            div_by_scale_block(a, a_len, max_abs);
-            qr_scale = max_abs;
-        }
+        __syncthreads();
 
-        // 2. Householder QR factorization.
+        // 2. Householder QR factorization with column-local scaling.
         for (index_t col = 0ull; col < k_min; ++col) {
             S beta, tau;
             householder_vec_block(a + col * n + col, m - col, n, s_buf, beta, tau);
@@ -1165,15 +1267,13 @@ __device__ void linalg_qr_impl(
 
             if (tau != S(0)) {
                 for (index_t c = col + 1ull + lane; c < n; c += blockDim.x) {
-                    S dot = a[col * n + c];
-                    for (index_t r = col + 1ull; r < m; ++r) {
-                        dot = ScalarTraits<S>::fma(a[r * n + col], a[r * n + c], dot);
-                    }
-                    S w = tau * dot;
-                    a[col * n + c] -= w;
-                    for (index_t r = col + 1ull; r < m; ++r) {
-                        a[r * n + c] -= w * a[r * n + col];
-                    }
+                    apply_householder_vec_scaled(
+                        a + (col + 1ull) * n + col,
+                        n,
+                        a + col * n + c,
+                        n,
+                        m - col,
+                        tau);
                 }
                 __syncthreads();
             }
@@ -1185,7 +1285,7 @@ __device__ void linalg_qr_impl(
             for (index_t idx = lane; idx < r_len; idx += blockDim.x) {
                 index_t r = idx / n;
                 index_t c = idx % n;
-                S val = (c >= r && r < m) ? (a[r * n + c] * qr_scale) : S(0);
+                S val = (c >= r && r < m) ? a[r * n + c] : S(0);
                 r_dst[idx] = store_scalar<T, S>(val);
             }
             __syncthreads();
@@ -1783,6 +1883,42 @@ __device__ void linalg_eigh_impl(
 
 // ─── Op 8: linalg_svd ────────────────────────────────────────────────────────
 
+template <typename S>
+__device__ inline bool svd_demmel_kahan_split(S* d, S* e, index_t l, index_t k) {
+    const S eps = ScalarTraits<S>::epsilon();
+    bool split = false;
+    S mu = ScalarTraits<S>::abs(d[l]);
+    for (index_t i = l; i < k; ++i) {
+        S ae = ScalarTraits<S>::abs(e[i]);
+        if (ae <= eps * mu) {
+            e[i] = S(0);
+            split = true;
+            mu = ScalarTraits<S>::abs(d[i + 1ull]);
+        } else {
+            S ratio = (ae > mu)
+                          ? ((mu / ae) / (S(1) + mu / ae))
+                          : ((mu > S(0)) ? (S(1) / (S(1) + ae / mu)) : S(0));
+            mu = ScalarTraits<S>::abs(d[i + 1ull]) * ratio;
+        }
+    }
+    S lam = ScalarTraits<S>::abs(d[k]);
+    for (index_t ii = k; ii > l; --ii) {
+        index_t i = ii - 1ull;
+        S ae = ScalarTraits<S>::abs(e[i]);
+        if (ae <= eps * lam) {
+            e[i] = S(0);
+            split = true;
+            lam = ScalarTraits<S>::abs(d[i]);
+        } else {
+            S ratio = (ae > lam)
+                          ? ((lam / ae) / (S(1) + lam / ae))
+                          : ((lam > S(0)) ? (S(1) / (S(1) + ae / lam)) : S(0));
+            lam = ScalarTraits<S>::abs(d[i]) * ratio;
+        }
+    }
+    return split;
+}
+
 template <typename T, typename S>
 __device__ void linalg_svd_impl(
     const T* a_in,
@@ -1815,6 +1951,9 @@ __device__ void linalg_svd_impl(
     __shared__ S s_buf[LINALG_BLOCK_THREADS];
     __shared__ index_t s_idx[LINALG_BLOCK_THREADS];
     __shared__ int s_action; // 0=done, 1=split, 2=zero_diag_left, 3=zero_diag_right, 4=zero_shift, 5=shifted, 6=fail
+    __shared__ index_t s_bs;
+    __shared__ index_t s_be;
+    __shared__ S s_bfactor;
     __shared__ index_t s_l;
     __shared__ index_t s_k;
     __shared__ index_t s_zi;
@@ -1960,17 +2099,31 @@ __device__ void linalg_svd_impl(
             continue;
         }
 
-        // 2. Scale only when outside safe normal range (matching CPU svd_tall_direct).
-        S scale_factor = S(1);
-        if (scale > ScalarTraits<S>::safe_scale_max()) {
-            scale_factor = scale / ScalarTraits<S>::safe_scale_max();
-            div_by_scale_block(a, a_len, scale_factor);
-        } else if (scale < ScalarTraits<S>::safe_scale_min()) {
-            scale_factor = scale;
-            div_by_scale_block(a, a_len, scale_factor);
+        // 2. Mild overflow/subnormal pre-scale ONLY when entries sit near MAX (avoiding
+        //    Inf in bidiagonalization without underflowing normal entries) or all entries
+        //    are subnormal-range (< bdiag_scale_min). Graded matrices like diag(1e30, 1e-35)
+        //    or [[2^-120, 2^100], [0, 2^100]] keep pre_scale = 1.
+        S pre_scale = S(1);
+        if (scale > ScalarTraits<S>::bdiag_scale_max()) {
+            S cand = scale / ScalarTraits<S>::bdiag_scale_max();
+            S local_min_nz = scale;
+            for (index_t idx = lane; idx < a_len; idx += blockDim.x) {
+                S av = ScalarTraits<S>::abs(a[idx]);
+                if (av > S(0) && av < local_min_nz) local_min_nz = av;
+            }
+            // Reduce min via negated max on shared buffer.
+            S min_nz = -block_reduce_max(-local_min_nz, s_buf);
+            if (min_nz / cand >= ScalarTraits<S>::min_positive()) {
+                pre_scale = cand;
+                div_by_scale_block(a, a_len, pre_scale);
+            }
+        } else if (scale < ScalarTraits<S>::bdiag_scale_min()) {
+            pre_scale = scale;
+            div_by_scale_block(a, a_len, pre_scale);
         }
 
-        // 3. Householder bidiagonalization (m >= n >= 2).
+        // 3. Householder bidiagonalization (m >= n >= 2) using vector-local scaling
+        //    so extreme magnitudes in one column/row cannot underflow independent blocks.
         for (index_t i = 0ull; i < n; ++i) {
             S beta_d, tq;
             householder_vec_block(a + i * n + i, m - i, n, s_buf, beta_d, tq);
@@ -1982,15 +2135,13 @@ __device__ void linalg_svd_impl(
 
             if (tq != S(0) && i + 1ull < n) {
                 for (index_t c = i + 1ull + lane; c < n; c += blockDim.x) {
-                    S dot = a[i * n + c];
-                    for (index_t r = i + 1ull; r < m; ++r) {
-                        dot = ScalarTraits<S>::fma(a[r * n + i], a[r * n + c], dot);
-                    }
-                    S w = tq * dot;
-                    a[i * n + c] -= w;
-                    for (index_t r = i + 1ull; r < m; ++r) {
-                        a[r * n + c] -= w * a[r * n + i];
-                    }
+                    apply_householder_vec_scaled(
+                        a + (i + 1ull) * n + i,
+                        n,
+                        a + i * n + c,
+                        n,
+                        m - i,
+                        tq);
                 }
                 __syncthreads();
             }
@@ -2006,16 +2157,13 @@ __device__ void linalg_svd_impl(
 
                 if (tp != S(0) && i + 1ull < m) {
                     for (index_t r = i + 1ull + lane; r < m; r += blockDim.x) {
-                        S* row = a + r * n + i + 1ull;
-                        S dot = row[0];
-                        for (index_t c = 1ull; c < n - (i + 1ull); ++c) {
-                            dot = ScalarTraits<S>::fma(row[c], a[i * n + i + 1ull + c], dot);
-                        }
-                        S w = tp * dot;
-                        row[0] -= w;
-                        for (index_t c = 1ull; c < n - (i + 1ull); ++c) {
-                            row[c] -= w * a[i * n + i + 1ull + c];
-                        }
+                        apply_householder_vec_scaled(
+                            a + i * n + i + 2ull,
+                            1ull,
+                            a + r * n + i + 1ull,
+                            1ull,
+                            n - (i + 1ull),
+                            tp);
                     }
                     __syncthreads();
                 }
@@ -2082,254 +2230,311 @@ __device__ void linalg_svd_impl(
             }
         }
 
-        // 5. Demmel-Kahan / Golub-Kahan implicit QR iteration on (d, e).
+        // 5. Demmel-Kahan / Golub-Kahan implicit QR iteration on (d, e),
+        //    splitting independent bidiagonal blocks and scaling each coupled block
+        //    locally so huge blocks never underflow tiny decoupled singular values.
         const index_t max_total_iters = 60ull * n;
         index_t total_iters = 0ull;
-        if (lane == 0u) s_k = n - 1ull;
+        if (lane == 0u) {
+            index_t run_l = 0ull;
+            while (run_l + 1ull < n) {
+                while (run_l + 1ull < n && e[run_l] == S(0)) run_l += 1ull;
+                if (run_l + 1ull >= n) break;
+                index_t run_k = run_l + 1ull;
+                while (run_k + 1ull < n && e[run_k] != S(0)) run_k += 1ull;
+                svd_demmel_kahan_split(d, e, run_l, run_k);
+                run_l = run_k + 1ull;
+            }
+            s_bs = 0ull;
+        }
         __syncthreads();
 
         bool svd_failed = false;
         while (true) {
             if (lane == 0u) {
-                index_t k = s_k;
-                while (k > 0ull && e[k - 1ull] == S(0)) k -= 1ull;
-                s_k = k;
-                if (k == 0ull) {
-                    s_action = 0;
+                index_t bs = s_bs;
+                while (bs < n && (bs + 1ull == n || e[bs] == S(0))) {
+                    bs += 1ull;
+                }
+                if (bs >= n) {
+                    s_bs = n;
+                    s_be = n;
+                    s_bfactor = S(1);
                 } else {
-                    index_t l = k;
-                    while (l > 0ull && e[l - 1ull] != S(0)) l -= 1ull;
-                    s_l = l;
-
-                    const S eps = ScalarTraits<S>::epsilon();
-                    bool split = false;
-                    S mu = ScalarTraits<S>::abs(d[l]);
-                    for (index_t i = l; i < k; ++i) {
-                        S ae = ScalarTraits<S>::abs(e[i]);
-                        if (ae <= eps * mu) {
-                            e[i] = S(0);
-                            split = true;
-                            mu = ScalarTraits<S>::abs(d[i + 1ull]);
-                        } else {
-                            mu = ScalarTraits<S>::abs(d[i + 1ull]) * (mu / (mu + ae));
+                    index_t be = bs + 1ull;
+                    while (be + 1ull < n && e[be] != S(0)) be += 1ull;
+                    S bscale = S(0);
+                    for (index_t i = bs; i <= be; ++i) {
+                        S ad = ScalarTraits<S>::abs(d[i]);
+                        if (ad > bscale) bscale = ad;
+                        if (i < be) {
+                            S ae = ScalarTraits<S>::abs(e[i]);
+                            if (ae > bscale) bscale = ae;
                         }
                     }
-                    S lam = ScalarTraits<S>::abs(d[k]);
-                    for (index_t ii = k; ii > l; --ii) {
-                        index_t i = ii - 1ull;
-                        S ae = ScalarTraits<S>::abs(e[i]);
-                        if (ae <= eps * lam) {
-                            e[i] = S(0);
-                            split = true;
-                            lam = ScalarTraits<S>::abs(d[i]);
-                        } else {
-                            lam = ScalarTraits<S>::abs(d[i]) * (lam / (lam + ae));
+                    S bfactor = S(1);
+                    if (bscale > ScalarTraits<S>::bdiag_scale_max()) {
+                        S cand = bscale / ScalarTraits<S>::bdiag_scale_max();
+                        S min_nz = bscale;
+                        for (index_t i = bs; i <= be; ++i) {
+                            S ad = ScalarTraits<S>::abs(d[i]);
+                            if (ad > S(0) && ad < min_nz) min_nz = ad;
+                            if (i < be) {
+                                S ae = ScalarTraits<S>::abs(e[i]);
+                                if (ae > S(0) && ae < min_nz) min_nz = ae;
+                            }
+                        }
+                        if (min_nz / cand >= ScalarTraits<S>::min_positive()) {
+                            bfactor = cand;
+                        }
+                    } else if (bscale > S(0) && bscale < ScalarTraits<S>::bdiag_scale_min()) {
+                        bfactor = bscale;
+                    }
+                    if (bfactor != S(1)) {
+                        S inv = S(1) / bfactor;
+                        bool inv_ok = ScalarTraits<S>::is_finite(inv);
+                        for (index_t i = bs; i <= be; ++i) {
+                            d[i] = inv_ok ? (d[i] * inv) : (d[i] / bfactor);
+                            if (i < be) e[i] = inv_ok ? (e[i] * inv) : (e[i] / bfactor);
                         }
                     }
+                    s_bs = bs;
+                    s_be = be;
+                    s_bfactor = bfactor;
+                    s_k = be;
+                }
+            }
+            __syncthreads();
+            index_t bs = s_bs;
+            index_t be = s_be;
+            S bfactor = s_bfactor;
+            __syncthreads();
+            if (bs >= n) break;
 
-                    if (split) {
-                        s_action = 1;
-                    } else if (total_iters >= max_total_iters) {
-                        s_action = 6;
+            while (true) {
+                if (lane == 0u) {
+                    index_t k = s_k;
+                    while (k > bs && e[k - 1ull] == S(0)) k -= 1ull;
+                    s_k = k;
+                    if (k <= bs) {
+                        s_action = 0;
                     } else {
-                        index_t zi = k + 1ull;
-                        for (index_t i = l; i <= k; ++i) {
-                            if (d[i] == S(0)) {
-                                zi = i;
-                                break;
-                            }
-                        }
-                        if (zi <= k) {
-                            s_zi = zi;
-                            if (zi < k) {
-                                s_f = e[zi];
-                                e[zi] = S(0);
-                                s_action = 2;
-                            } else {
-                                s_f = e[k - 1ull];
-                                e[k - 1ull] = S(0);
-                                s_action = 3;
-                            }
+                        index_t l = k;
+                        while (l > bs && e[l - 1ull] != S(0)) l -= 1ull;
+                        s_l = l;
+
+                        if (svd_demmel_kahan_split(d, e, l, k)) {
+                            s_action = 1;
+                        } else if (total_iters >= max_total_iters) {
+                            s_action = 6;
                         } else {
-                            S bscale = S(0);
+                            index_t zi = k + 1ull;
                             for (index_t i = l; i <= k; ++i) {
-                                S ad = ScalarTraits<S>::abs(d[i]);
-                                if (ad > bscale) bscale = ad;
-                                if (i < k) {
-                                    S ae = ScalarTraits<S>::abs(e[i]);
-                                    if (ae > bscale) bscale = ae;
+                                if (d[i] == S(0)) {
+                                    zi = i;
+                                    break;
                                 }
                             }
-                            S dkm1_s = d[k - 1ull] / bscale;
-                            S ekm1_s = e[k - 1ull] / bscale;
-                            S dk_s = d[k] / bscale;
-                            S sll = las2_min(dkm1_s, ekm1_s, dk_s);
-                            S dl_s = d[l] / bscale;
-                            S el_s = e[l] / bscale;
-                            bool use_zero = (sll == S(0))
-                                            || (sll <= S(1e-3))
-                                            || (ScalarTraits<S>::abs(dl_s) < S(1e-3))
-                                            || (total_iters % 15ull == 14ull);
-                            if (use_zero) {
-                                s_old_cs = S(1);
-                                s_old_sn = S(0);
-                                s_cs = S(1);
-                                s_action = 4;
+                            if (zi <= k) {
+                                s_zi = zi;
+                                if (zi < k) {
+                                    s_f = e[zi];
+                                    e[zi] = S(0);
+                                    s_action = 2;
+                                } else {
+                                    s_f = e[k - 1ull];
+                                    e[k - 1ull] = S(0);
+                                    s_action = 3;
+                                }
                             } else {
-                                s_f = dl_s * dl_s - sll * sll;
-                                s_g = dl_s * el_s;
-                                s_action = 5;
+                                S bscale = S(0);
+                                for (index_t i = l; i <= k; ++i) {
+                                    S ad = ScalarTraits<S>::abs(d[i]);
+                                    if (ad > bscale) bscale = ad;
+                                    if (i < k) {
+                                        S ae = ScalarTraits<S>::abs(e[i]);
+                                        if (ae > bscale) bscale = ae;
+                                    }
+                                }
+                                S dkm1_s = d[k - 1ull] / bscale;
+                                S ekm1_s = e[k - 1ull] / bscale;
+                                S dk_s = d[k] / bscale;
+                                S sll = las2_min(dkm1_s, ekm1_s, dk_s);
+                                S dl_s = d[l] / bscale;
+                                S el_s = e[l] / bscale;
+                                bool use_zero = (sll == S(0))
+                                                || (sll <= S(1e-3))
+                                                || (ScalarTraits<S>::abs(dl_s) < S(1e-3))
+                                                || (total_iters % 15ull == 14ull);
+                                if (use_zero) {
+                                    s_old_cs = S(1);
+                                    s_old_sn = S(0);
+                                    s_cs = S(1);
+                                    s_action = 4;
+                                } else {
+                                    s_f = dl_s * dl_s - sll * sll;
+                                    s_g = dl_s * el_s;
+                                    s_action = 5;
+                                }
                             }
                         }
                     }
                 }
+                __syncthreads();
+
+                int action = s_action;
+                index_t l = s_l;
+                index_t k = s_k;
+                index_t zi = s_zi;
+                __syncthreads();
+
+                if (action == 0) break;
+                if (action == 1) continue;
+                if (action == 6) {
+                    svd_failed = true;
+                    if (lane == 0u) {
+                        record_block_error(status, ERR_NO_CONVERGE, b, l, k);
+                    }
+                    __syncthreads();
+                    break;
+                }
+
+                if (action == 2) {
+                    for (index_t jj = zi + 1ull; jj <= k; ++jj) {
+                        if (lane == 0u) {
+                            S c, s, r;
+                            givens(d[jj], s_f, c, s, r);
+                            d[jj] = r;
+                            if (jj < k) {
+                                s_f = -s * e[jj];
+                                e[jj] = c * e[jj];
+                            }
+                            s_c1 = c;
+                            s_s1 = s;
+                        }
+                        __syncthreads();
+                        S c1 = s_c1;
+                        S s1 = s_s1;
+                        __syncthreads();
+                        if (ut != nullptr) {
+                            apply_givens_rows_block(ut, m, jj, zi, c1, s1);
+                        }
+                    }
+                } else if (action == 3) {
+                    for (index_t jjj = k; jjj > l; --jjj) {
+                        index_t jj = jjj - 1ull;
+                        if (lane == 0u) {
+                            S c, s, r;
+                            givens(d[jj], s_f, c, s, r);
+                            d[jj] = r;
+                            if (jj > l) {
+                                s_f = -s * e[jj - 1ull];
+                                e[jj - 1ull] = c * e[jj - 1ull];
+                            }
+                            s_c1 = c;
+                            s_s1 = s;
+                        }
+                        __syncthreads();
+                        S c1 = s_c1;
+                        S s1 = s_s1;
+                        __syncthreads();
+                        if (vh != nullptr) {
+                            apply_givens_rows_block(vh, n, jj, k, c1, s1);
+                        }
+                    }
+                } else if (action == 4) {
+                    for (index_t jj = l; jj < k; ++jj) {
+                        if (lane == 0u) {
+                            S c1, s1, r1;
+                            givens(d[jj] * s_cs, e[jj], c1, s1, r1);
+                            s_cs = c1;
+                            if (jj > l) e[jj - 1ull] = s_old_sn * r1;
+                            S c2, s2, r2;
+                            givens(s_old_cs * r1, d[jj + 1ull] * s1, c2, s2, r2);
+                            s_old_cs = c2;
+                            s_old_sn = s2;
+                            d[jj] = r2;
+                            s_c1 = c1;
+                            s_s1 = s1;
+                            s_c2 = c2;
+                            s_s2 = s2;
+                        }
+                        __syncthreads();
+                        S c1 = s_c1;
+                        S s1 = s_s1;
+                        S c2 = s_c2;
+                        S s2 = s_s2;
+                        __syncthreads();
+                        if (vh != nullptr) {
+                            apply_givens_rows_block(vh, n, jj, jj + 1ull, c1, s1);
+                        }
+                        if (ut != nullptr) {
+                            apply_givens_rows_block(ut, m, jj, jj + 1ull, c2, s2);
+                        }
+                    }
+                    if (lane == 0u) {
+                        S h = d[k] * s_cs;
+                        e[k - 1ull] = h * s_old_sn;
+                        d[k] = h * s_old_cs;
+                    }
+                    __syncthreads();
+                } else if (action == 5) {
+                    for (index_t jj = l; jj < k; ++jj) {
+                        if (lane == 0u) {
+                            S cr, sr, rr;
+                            givens(s_f, s_g, cr, sr, rr);
+                            if (jj > l) e[jj - 1ull] = rr;
+                            S f_val = cr * d[jj] + sr * e[jj];
+                            e[jj] = -sr * d[jj] + cr * e[jj];
+                            S g_val = sr * d[jj + 1ull];
+                            d[jj + 1ull] = cr * d[jj + 1ull];
+
+                            S cl, sl, rl;
+                            givens(f_val, g_val, cl, sl, rl);
+                            d[jj] = rl;
+                            s_f = cl * e[jj] + sl * d[jj + 1ull];
+                            d[jj + 1ull] = -sl * e[jj] + cl * d[jj + 1ull];
+                            if (jj + 1ull < k) {
+                                s_g = sl * e[jj + 1ull];
+                                e[jj + 1ull] = cl * e[jj + 1ull];
+                            }
+                            s_c1 = cr;
+                            s_s1 = sr;
+                            s_c2 = cl;
+                            s_s2 = sl;
+                        }
+                        __syncthreads();
+                        S c1 = s_c1;
+                        S s1 = s_s1;
+                        S c2 = s_c2;
+                        S s2 = s_s2;
+                        __syncthreads();
+                        if (vh != nullptr) {
+                            apply_givens_rows_block(vh, n, jj, jj + 1ull, c1, s1);
+                        }
+                        if (ut != nullptr) {
+                            apply_givens_rows_block(ut, m, jj, jj + 1ull, c2, s2);
+                        }
+                    }
+                    if (lane == 0u) {
+                        e[k - 1ull] = s_f;
+                    }
+                    __syncthreads();
+                }
+                total_iters += 1ull;
+            }
+            if (svd_failed) break;
+            if (lane == 0u) {
+                if (bfactor != S(1)) {
+                    for (index_t i = bs; i <= be; ++i) d[i] *= bfactor;
+                }
+                s_bs = be + 1ull;
             }
             __syncthreads();
-
-            int action = s_action;
-            index_t l = s_l;
-            index_t k = s_k;
-            index_t zi = s_zi;
-            __syncthreads();
-
-            if (action == 0) break;
-            if (action == 1) continue;
-            if (action == 6) {
-                svd_failed = true;
-                if (lane == 0u) {
-                    record_block_error(status, ERR_NO_CONVERGE, b, l, k);
-                }
-                __syncthreads();
-                break;
-            }
-
-            if (action == 2) {
-                for (index_t jj = zi + 1ull; jj <= k; ++jj) {
-                    if (lane == 0u) {
-                        S c, s, r;
-                        givens(d[jj], s_f, c, s, r);
-                        d[jj] = r;
-                        if (jj < k) {
-                            s_f = -s * e[jj];
-                            e[jj] = c * e[jj];
-                        }
-                        s_c1 = c;
-                        s_s1 = s;
-                    }
-                    __syncthreads();
-                    S c1 = s_c1;
-                    S s1 = s_s1;
-                    __syncthreads();
-                    if (ut != nullptr) {
-                        apply_givens_rows_block(ut, m, jj, zi, c1, s1);
-                    }
-                }
-            } else if (action == 3) {
-                for (index_t jjj = k; jjj > l; --jjj) {
-                    index_t jj = jjj - 1ull;
-                    if (lane == 0u) {
-                        S c, s, r;
-                        givens(d[jj], s_f, c, s, r);
-                        d[jj] = r;
-                        if (jj > l) {
-                            s_f = -s * e[jj - 1ull];
-                            e[jj - 1ull] = c * e[jj - 1ull];
-                        }
-                        s_c1 = c;
-                        s_s1 = s;
-                    }
-                    __syncthreads();
-                    S c1 = s_c1;
-                    S s1 = s_s1;
-                    __syncthreads();
-                    if (vh != nullptr) {
-                        apply_givens_rows_block(vh, n, jj, k, c1, s1);
-                    }
-                }
-            } else if (action == 4) {
-                for (index_t jj = l; jj < k; ++jj) {
-                    if (lane == 0u) {
-                        S c1, s1, r1;
-                        givens(d[jj] * s_cs, e[jj], c1, s1, r1);
-                        s_cs = c1;
-                        if (jj > l) e[jj - 1ull] = s_old_sn * r1;
-                        S c2, s2, r2;
-                        givens(s_old_cs * r1, d[jj + 1ull] * s1, c2, s2, r2);
-                        s_old_cs = c2;
-                        s_old_sn = s2;
-                        d[jj] = r2;
-                        s_c1 = c1;
-                        s_s1 = s1;
-                        s_c2 = c2;
-                        s_s2 = s2;
-                    }
-                    __syncthreads();
-                    S c1 = s_c1;
-                    S s1 = s_s1;
-                    S c2 = s_c2;
-                    S s2 = s_s2;
-                    __syncthreads();
-                    if (vh != nullptr) {
-                        apply_givens_rows_block(vh, n, jj, jj + 1ull, c1, s1);
-                    }
-                    if (ut != nullptr) {
-                        apply_givens_rows_block(ut, m, jj, jj + 1ull, c2, s2);
-                    }
-                }
-                if (lane == 0u) {
-                    S h = d[k] * s_cs;
-                    e[k - 1ull] = h * s_old_sn;
-                    d[k] = h * s_old_cs;
-                }
-                __syncthreads();
-            } else if (action == 5) {
-                for (index_t jj = l; jj < k; ++jj) {
-                    if (lane == 0u) {
-                        S cr, sr, rr;
-                        givens(s_f, s_g, cr, sr, rr);
-                        if (jj > l) e[jj - 1ull] = rr;
-                        S f_val = cr * d[jj] + sr * e[jj];
-                        e[jj] = -sr * d[jj] + cr * e[jj];
-                        S g_val = sr * d[jj + 1ull];
-                        d[jj + 1ull] = cr * d[jj + 1ull];
-
-                        S cl, sl, rl;
-                        givens(f_val, g_val, cl, sl, rl);
-                        d[jj] = rl;
-                        s_f = cl * e[jj] + sl * d[jj + 1ull];
-                        d[jj + 1ull] = -sl * e[jj] + cl * d[jj + 1ull];
-                        if (jj + 1ull < k) {
-                            s_g = sl * e[jj + 1ull];
-                            e[jj + 1ull] = cl * e[jj + 1ull];
-                        }
-                        s_c1 = cr;
-                        s_s1 = sr;
-                        s_c2 = cl;
-                        s_s2 = sl;
-                    }
-                    __syncthreads();
-                    S c1 = s_c1;
-                    S s1 = s_s1;
-                    S c2 = s_c2;
-                    S s2 = s_s2;
-                    __syncthreads();
-                    if (vh != nullptr) {
-                        apply_givens_rows_block(vh, n, jj, jj + 1ull, c1, s1);
-                    }
-                    if (ut != nullptr) {
-                        apply_givens_rows_block(ut, m, jj, jj + 1ull, c2, s2);
-                    }
-                }
-                if (lane == 0u) {
-                    e[k - 1ull] = s_f;
-                }
-                __syncthreads();
-            }
-            total_iters += 1ull;
         }
         if (svd_failed) continue;
 
-        // 6. Make singular values non-negative, rescale, and sort descending.
+        // 6. Make singular values non-negative and sort descending.
         for (index_t i = 0ull; i < n; ++i) {
             if (d[i] < S(0)) {
                 if (ut != nullptr) {
@@ -2344,9 +2549,10 @@ __device__ void linalg_svd_impl(
                 __syncthreads();
             }
         }
+        __syncthreads();
         if (lane == 0u) {
             for (index_t i = 0ull; i < n; ++i) {
-                d[i] *= scale_factor;
+                d[i] *= pre_scale;
                 order[i] = (int)i;
             }
             for (index_t i = 1ull; i < n; ++i) {
