@@ -650,7 +650,10 @@ impl PluginLibrary {
             ort::OrtCompiledModelCompatibility_EP_SUPPORTED_PREFER_RECOMPILATION => {
                 PluginModelCompatibility::PreferRecompilation
             }
-            _ => PluginModelCompatibility::Unsupported,
+            ort::OrtCompiledModelCompatibility_EP_UNSUPPORTED => {
+                PluginModelCompatibility::Unsupported
+            }
+            _ => PluginModelCompatibility::Unavailable,
         })
     }
 }

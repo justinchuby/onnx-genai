@@ -167,6 +167,17 @@ impl NativePluginSpec {
                 path: library.clone(),
                 reason: "plugin registration name contains an interior NUL byte; provide a valid registration name".into(),
             })?;
+        // Standard ORT session config contract: when CPU fallback is disabled
+        // (`Exclusive` / `StrictDevice`), inform plugin EPs via
+        // `session.disable_cpu_ep_fallback = "1"` so they do not intentionally
+        // leave graph-boundary Q/DQ or cast nodes for a CPU fallback EP.
+        let options = if !profile.allows_cpu_fallback()
+            && options.get("session.disable_cpu_ep_fallback").is_none()
+        {
+            options.with_entry("session.disable_cpu_ep_fallback", "1")?
+        } else {
+            options
+        };
         Ok(Self {
             library,
             registration,
