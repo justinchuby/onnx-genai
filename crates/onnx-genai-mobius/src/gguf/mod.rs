@@ -26,6 +26,7 @@ pub mod eagle3;
 mod exaone;
 mod gemma2;
 mod gemma2_companion;
+mod gemma4;
 mod gpt2;
 mod gptneox;
 mod internlm2;
@@ -247,6 +248,7 @@ pub struct ResolvedDecoder {
 }
 enum ResolvedKind {
     Dense(Box<model::DenseDecoder>),
+    Gemma4(Box<crate::models::gemma4::Gemma4>),
     Lfm3(Box<crate::models::lfm3::Lfm3>),
     Sequential(Box<crate::models::sequential_hybrid::SequentialHybrid>),
     Hybrid {
@@ -259,6 +261,7 @@ impl ResolvedDecoder {
     fn source_value_requirements(&self) -> Result<Vec<UnvalidatedSourceValue>> {
         let bindings = match &self.model {
             ResolvedKind::Dense(module) => module.rotary_factor_bindings(),
+            ResolvedKind::Gemma4(module) => module.rotary_factors.iter().collect(),
             ResolvedKind::Lfm3(module) => vec![&module.rotary_factors],
             ResolvedKind::Sequential(_) | ResolvedKind::Hybrid { .. } => Vec::new(),
         };
@@ -305,6 +308,7 @@ impl ResolvedDecoder {
     pub fn source_context(&self) -> usize {
         match &self.model {
             ResolvedKind::Dense(module) => module.source_context(),
+            ResolvedKind::Gemma4(module) => module.context,
             ResolvedKind::Lfm3(module) => module.context,
             ResolvedKind::Sequential(module) => module.source_context(),
             ResolvedKind::Hybrid { facts, .. } => facts.geometry().context,
@@ -464,6 +468,7 @@ impl ResolvedDecoder {
         let mut built = match &self.model {
             ResolvedKind::Dense(module) => model::CausalLMTask { options: task }
                 .build_with_logits_indices(module, limits, logits_indices_input),
+            ResolvedKind::Gemma4(module) => module.build(task, limits, logits_indices_input),
             ResolvedKind::Sequential(module) => {
                 module.build_with_logits_indices(task, limits, logits_indices_input)
             }
@@ -767,6 +772,14 @@ fn resolve_header_topology(
     }
     if matches!(
         index.metadata.get("general.architecture"),
+        Some(GgufMetadataValue::String("gemma4"))
+    ) {
+        return wrap(ResolvedKind::Gemma4(Box::new(gemma4::resolve(
+            index, options,
+        )?)));
+    }
+    if matches!(
+        index.metadata.get("general.architecture"),
         Some(GgufMetadataValue::String("lfm3"))
     ) {
         return wrap(ResolvedKind::Lfm3(Box::new(lfm3::resolve(index, options)?)));
@@ -923,6 +936,8 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
         ("gguf/internlm2.rs", include_bytes!("internlm2.rs")),
         ("gguf/orion.rs", include_bytes!("orion.rs")),
         ("gguf/linear_rope.rs", include_bytes!("linear_rope.rs")),
+        ("gguf/gemma4.rs", include_bytes!("gemma4.rs")),
+        ("models/gemma4.rs", include_bytes!("../models/gemma4.rs")),
         ("gguf/lfm3.rs", include_bytes!("lfm3.rs")),
         ("models/lfm3.rs", include_bytes!("../models/lfm3.rs")),
         ("gguf/qwen35.rs", include_bytes!("qwen35.rs")),

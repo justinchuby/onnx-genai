@@ -76,12 +76,20 @@ pub enum ExpertActivation {
 pub struct ExpertLinear {
     bank: Parameter,
     bias: Option<Parameter>,
+    scale: Option<Parameter>,
 }
 impl ExpertLinear {
     pub fn new(bank: Parameter) -> Result<Self> {
-        Self::with_bias(bank, None)
+        Self::with_bias_and_scale(bank, None, None)
     }
     pub fn with_bias(bank: Parameter, bias: Option<Parameter>) -> Result<Self> {
+        Self::with_bias_and_scale(bank, bias, None)
+    }
+    pub(crate) fn with_bias_and_scale(
+        bank: Parameter,
+        bias: Option<Parameter>,
+        scale: Option<Parameter>,
+    ) -> Result<Self> {
         bank.validate_geometry()?;
         let t = bank.binding();
         if t.logical_shape.len() != 3
@@ -120,7 +128,18 @@ impl ExpertLinear {
                 )));
             }
         }
-        Ok(Self { bank, bias })
+        if let Some(scale) = &scale {
+            scale.validate_geometry()?;
+            let experts = t.logical_shape[0];
+            let s = scale.binding().logical_shape.as_slice();
+            if s != [experts] && s != [experts, 1] && s != [1, experts] {
+                return Err(invalid(format!(
+                    "expert scale {:?} has shape {s:?}, expected [{experts}], [{experts}, 1], or [1, {experts}]",
+                    scale.binding().name
+                )));
+            }
+        }
+        Ok(Self { bank, bias, scale })
     }
     pub fn experts(&self) -> usize {
         self.bank.binding().logical_shape[0]
@@ -141,11 +160,24 @@ impl Module for ExpertLinear {
         // Declare model arithmetic with the canonical standard operators.
         // The EP optimizer owns packed selected-expert fusion eligibility.
         let bank = read_parameter(op, &self.bank, DataType::Float32)?;
-        let out = op.onnx(
+        let mut out = op.onnx(
             "GroupedMatMul",
             &[(&input).into(), (&bank).into(), (&ids).into()],
             &[("transB", Attribute::Int(1))],
         )?;
+        if let Some(scale) = &self.scale {
+            let mut table = read_parameter(op, scale, DataType::Float32)?;
+            if scale.binding().logical_shape.len() != 1 {
+                table = op.reshape_to(&table, &[self.experts() as i64])?;
+            }
+            let gathered = op.onnx(
+                "Gather",
+                &[(&table).into(), (&ids).into()],
+                &[("axis", Attribute::Int(0))],
+            )?;
+            let gathered = op.onnx("Unsqueeze", &[(&gathered).into(), Input::Ints(&[-1])], &[])?;
+            out = op.mul(&out, &gathered)?;
+        }
         match &self.bias {
             None => Ok(out),
             Some(bias) => {
