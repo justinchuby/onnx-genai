@@ -2528,6 +2528,49 @@ mod tests {
 
     /// Every standalone CUDA name must appear in the current matrix, not only
     /// in a historical wave note elsewhere in the document.
+    fn cpu_only_gap_pairs(doc: &str) -> BTreeSet<(String, String)> {
+        const GAP_START: &str = "<!-- CUDA_CPU_ONLY_GAPS_START -->";
+        const GAP_END: &str = "<!-- CUDA_CPU_ONLY_GAPS_END -->";
+        let (_, after_gap_start) = doc
+            .split_once(GAP_START)
+            .expect("CUDA coverage document must retain the CPU-only gap start marker");
+        let (gap_section, _) = after_gap_start
+            .split_once(GAP_END)
+            .expect("CUDA coverage document must retain the CPU-only gap end marker");
+        gap_section
+            .split('`')
+            .filter_map(|span| span.split_once("::"))
+            .map(|(domain, op)| {
+                (
+                    if domain == "ai.onnx" { "" } else { domain }.to_string(),
+                    op.to_string(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn documented_cpu_only_gap_pairs_match_cpu_registry_minus_coverage_matrix() {
+        const DOC: &str = include_str!("../../../../docs/execution/CUDA_COVERAGE.md");
+        let matrix_pairs = coverage_matrix_pairs(coverage_matrix(DOC));
+        let cpu_pairs: BTreeSet<(String, String)> =
+            onnx_runtime_ep_cpu::kernels::build_cpu_registry()
+                .unwrap()
+                .keys()
+                .map(|key| (key.domain.clone(), key.op_type.clone()))
+                .collect();
+        let expected_gaps: BTreeSet<(String, String)> =
+            cpu_pairs.difference(&matrix_pairs).cloned().collect();
+        let documented_gaps = cpu_only_gap_pairs(DOC);
+        let missing: Vec<_> = expected_gaps.difference(&documented_gaps).collect();
+        let extra: Vec<_> = documented_gaps.difference(&expected_gaps).collect();
+        assert!(
+            missing.is_empty() && extra.is_empty(),
+            "CPU-only gap pairs (cpu_registry - coverage_matrix) diverged from CUDA_CPU_ONLY_GAPS: \
+             missing={missing:?}; extra={extra:?}"
+        );
+    }
+
     #[test]
     fn every_cuda_covered_op_is_named_in_current_coverage_matrix() {
         const DOC: &str = include_str!("../../../../docs/execution/CUDA_COVERAGE.md");
@@ -2654,25 +2697,7 @@ mod tests {
                 .map(|key| (key.domain.clone(), key.op_type.clone()))
                 .collect();
         let cpu_only: BTreeSet<(String, String)> = cpu_pairs.difference(&pairs).cloned().collect();
-
-        const GAP_START: &str = "<!-- CUDA_CPU_ONLY_GAPS_START -->";
-        const GAP_END: &str = "<!-- CUDA_CPU_ONLY_GAPS_END -->";
-        let (_, after_gap_start) = DOC
-            .split_once(GAP_START)
-            .expect("CUDA coverage document must retain the CPU-only gap start marker");
-        let (gap_section, _) = after_gap_start
-            .split_once(GAP_END)
-            .expect("CUDA coverage document must retain the CPU-only gap end marker");
-        let documented_cpu_only: BTreeSet<(String, String)> = gap_section
-            .split('`')
-            .filter_map(|span| span.split_once("::"))
-            .map(|(domain, op)| {
-                (
-                    if domain == "ai.onnx" { "" } else { domain }.to_string(),
-                    op.to_string(),
-                )
-            })
-            .collect();
+        let documented_cpu_only = cpu_only_gap_pairs(DOC);
         assert_eq!(
             cpu_only, documented_cpu_only,
             "the source-derived CPU-only (domain, op) set and the documented gap set diverged"
