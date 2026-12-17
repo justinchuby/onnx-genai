@@ -38,6 +38,8 @@ refusal**),
 [`STRING_TENSOR_RUNTIME.md`](architecture/STRING_TENSOR_RUNTIME.md),
 [`TORCH_IMPORTER.md`](architecture/TORCH_IMPORTER.md)
 (**authoritative for pure-Rust PyTorch PT2 archive ingestion into ONNX IR 14 / opset 29 and stateful `InferenceMetadata`**),
+[`MICROSOFT_DOMAIN_LOWERING.md`](architecture/MICROSOFT_DOMAIN_LOWERING.md)
+(**authoritative for the ingress-only `com.microsoft` domain contract, pre-EP lowering to standard ONNX, and EP-side fusion requirements**),
 [`CRATE_RESERVATION.md`](architecture/CRATE_RESERVATION.md)).
 
 ### `memory/`

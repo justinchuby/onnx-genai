@@ -209,7 +209,7 @@ fn pin_subgraph_nodes(subgraph: &mut Graph, inherited_opset: u64) {
 /// bumping above a declared lower `initial_opset`, pre-existing default-domain
 /// nodes without an explicit `version` are pinned to their pre-bump effective
 /// opset in both the root graph and all descendant subgraphs.
-fn apply_default_opset_bump(
+pub(crate) fn apply_default_opset_bump(
     graph: &mut Graph,
     initial_opset: Option<u64>,
     highest_emitted: u64,
