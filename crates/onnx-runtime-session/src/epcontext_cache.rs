@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{Result, SessionError};
 
-const CACHE_SCHEMA_TAG: &[u8] = b"nxrt-epcontext-cache-v3";
+const CACHE_SCHEMA_TAG: &[u8] = b"nxrt-epcontext-cache-v4";
 const GROUP_MANIFEST_SCHEMA_VERSION: u32 = 1;
 const DIGEST_INDEX_SCHEMA_VERSION: u32 = 1;
 const ANCHOR_SAMPLE_BYTES: usize = 4096;
@@ -304,7 +304,11 @@ impl EpContextDiskCache {
     }
 
     pub fn entry(&self, key: &EpContextCacheKey) -> EpContextCacheEntry {
-        let ctx_onnx_path = self.root.join(format!("{}_ctx.onnx", key.as_str()));
+        // Isolate every cache key in its own subdirectory so plugin-written
+        // sidecars (e.g. `<fused_node_name>.ctx` or `*_qnn.bin`) cannot collide
+        // across distinct specializations such as AR-N prefill vs AR-1 decode.
+        let entry_dir = self.root.join(key.as_str());
+        let ctx_onnx_path = entry_dir.join("model_ctx.onnx");
         let compat_path = compat_sidecar_path(&ctx_onnx_path);
         EpContextCacheEntry {
             ctx_onnx_path,
@@ -614,12 +618,7 @@ fn hash_attr(
         }
         Attribute::Tensor(t) => {
             h.update([7u8]);
-            h.update((t.dtype.to_onnx() as u32).to_le_bytes());
-            h.update((t.dims.len() as u64).to_le_bytes());
-            for &d in &t.dims {
-                h.update((d as u64).to_le_bytes());
-            }
-            hash_bytes(h, t.data.as_slice());
+            hash_tensor_data(h, t);
         }
         Attribute::Graph(sub) => {
             h.update([8u8]);
@@ -638,6 +637,19 @@ fn hash_attr(
         }
     }
     Ok(())
+}
+
+fn hash_tensor_data(h: &mut Sha256, t: &onnx_runtime_ir::TensorData) {
+    h.update((t.dtype.to_onnx() as u32).to_le_bytes());
+    h.update((t.dims.len() as u64).to_le_bytes());
+    for &d in &t.dims {
+        h.update((d as u64).to_le_bytes());
+    }
+    hash_bytes(h, t.data.as_slice());
+    h.update((t.strings.len() as u64).to_le_bytes());
+    for s in t.strings.iter() {
+        hash_bytes(h, s);
+    }
 }
 
 fn hash_file_identity(h: &mut Sha256, path: &Path) {
@@ -669,8 +681,13 @@ fn hash_graph_body(
     weights: &WeightStore,
     fast_index: &mut Option<(&mut WeightDigestIndex, &mut bool)>,
 ) -> Result<()> {
-    // 1. IR version & opset imports (sorted).
+    // 1. IR version, model metadata properties, & opset imports (sorted).
     h.update(graph.ir_version.unwrap_or(0).to_le_bytes());
+    h.update((graph.model_metadata_props.len() as u64).to_le_bytes());
+    for prop in graph.model_metadata_props.iter() {
+        hash_str(h, &prop.key);
+        hash_str(h, &prop.value);
+    }
     let mut opsets: Vec<(&String, &u64)> = graph.opset_imports().iter().collect();
     opsets.sort_by_key(|(domain, _)| domain.as_str());
     h.update((opsets.len() as u64).to_le_bytes());
@@ -768,19 +785,31 @@ fn hash_graph_body(
     for (name, vid_raw, weight) in inits {
         h.update(vid_raw.to_le_bytes());
         hash_str(h, &name);
-        let storage_tag = match weight {
-            WeightRef::Inline(_) => 1u8,
-            WeightRef::External { .. } => 2u8,
+        match weight {
+            WeightRef::Inline(t)
+                if !t.strings.is_empty() || t.dtype == onnx_runtime_ir::DataType::String =>
+            {
+                h.update([3u8]);
+                hash_tensor_data(h, t);
+            }
+            WeightRef::Inline(_) => {
+                h.update([1u8]);
+                let fast_ref = fast_index.as_mut().map(|(idx, d)| (&mut **idx, &mut **d));
+                let digest = resolve_weight_digest(&name, weight, weights, fast_ref)?;
+                h.update(digest);
+            }
+            WeightRef::External { .. } => {
+                h.update([2u8]);
+                let fast_ref = fast_index.as_mut().map(|(idx, d)| (&mut **idx, &mut **d));
+                let digest = resolve_weight_digest(&name, weight, weights, fast_ref)?;
+                h.update(digest);
+            }
             WeightRef::Unresolved { .. } => {
                 return Err(SessionError::Internal(format!(
                     "cannot fingerprint unresolved initializer '{name}'; bind external weights before computing EPContext cache key"
                 )));
             }
-        };
-        h.update([storage_tag]);
-        let fast_ref = fast_index.as_mut().map(|(idx, d)| (&mut **idx, &mut **d));
-        let digest = resolve_weight_digest(&name, weight, weights, fast_ref)?;
-        h.update(digest);
+        }
     }
     Ok(())
 }
@@ -941,6 +970,7 @@ mod tests {
         else {
             panic!("expected initial cache miss");
         };
+        std::fs::create_dir_all(entry.ctx_onnx_path.parent().unwrap()).unwrap();
         std::fs::write(&entry.ctx_onnx_path, b"placeholder").unwrap();
         let EpContextCacheLookup::Hit(hit_path) =
             cache.lookup(&key, None, None, spec.device_type(), spec.profile())
@@ -1022,6 +1052,7 @@ mod tests {
         // Register AR-64 and AR-1 first.
         for (name, key) in [("ar64", &k64), ("ar1", &k1)] {
             let entry = cache.entry(key);
+            std::fs::create_dir_all(entry.ctx_onnx_path.parent().unwrap()).unwrap();
             std::fs::write(&entry.ctx_onnx_path, b"ctx-blob").unwrap();
             cache
                 .register_group_profile(
@@ -1042,6 +1073,7 @@ mod tests {
 
         // Incrementally add AR-128 without invalidating AR-64 or AR-1.
         let e128 = cache.entry(&k128);
+        std::fs::create_dir_all(e128.ctx_onnx_path.parent().unwrap()).unwrap();
         std::fs::write(&e128.ctx_onnx_path, b"ctx-blob-128").unwrap();
         let manifest = cache
             .register_group_profile(

@@ -1560,6 +1560,9 @@ impl SessionBuilder {
                 }
                 epcontext_cache::EpContextCacheLookup::Miss(entry) => entry.ctx_onnx_path,
             };
+            if let Some(parent) = write_target.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let _ = std::fs::create_dir_all(parent);
+            }
             if let Some(group) = &self.weight_sharing_group {
                 let profile_name = self
                     .weight_sharing_profile_name

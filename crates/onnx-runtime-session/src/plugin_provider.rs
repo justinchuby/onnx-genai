@@ -1354,17 +1354,28 @@ impl OptimizationPass for PluginFusionPass {
         // Standard ORT EPContext dump contract: write `*_ctx.onnx` only after
         // placement accepts the claims, using only accepted partitions.
         if spec.options().get("ep.context_enable") == Some("1") && !final_ep_context.is_empty() {
-            write_plugin_ep_context_model(
+            let write_res = write_plugin_ep_context_model(
                 graph,
                 &final_ep_context,
                 spec.options().get("ep.context_file_path"),
                 ctx.model_path(),
                 ctx.initializer_resolver(),
                 final_compat_info.as_deref(),
-            )
-            .map_err(|err| {
-                OptimizerError::Fusion(format!("write plugin EPContext model: {err}"))
-            })?;
+            );
+            if let Err(err) = write_res {
+                if matches!(self.ep_context_override, Some(EpContextOverride::DumpTo(_))) {
+                    // Optional host-side disk cache export is best-effort: keep
+                    // the compiled session runnable if the graph cannot be
+                    // serialized (e.g. mixed opsets on surviving CPU nodes).
+                    eprintln!(
+                        "[onnx-genai-warning] optional EPContext disk cache write skipped: {err}"
+                    );
+                } else {
+                    return Err(OptimizerError::Fusion(format!(
+                        "write plugin EPContext model: {err}"
+                    )));
+                }
+            }
         }
         let graph_outputs = graph.outputs().iter().copied().collect::<HashSet<_>>();
         // Declare the domain these fused nodes live in. While they were

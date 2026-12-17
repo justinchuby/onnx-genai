@@ -475,24 +475,29 @@ fn insert_activation_qdq(
     q_dtype: DataType,
     scale: f32,
     zp: i64,
+    local_version: Option<i64>,
 ) -> Option<ValueId> {
     let shape = graph.value(input).shape().to_vec();
     let s_id = scalar_scale_initializer(graph, float_dtype, scale);
     let z_id = scalar_zp_initializer(graph, q_dtype, zp)?;
     let q_val = graph.create_value(q_dtype, shape.clone());
     let dq_val = graph.create_value(float_dtype, shape);
-    graph.insert_node(Node::new(
+    let mut q_node = Node::new(
         NodeId(0),
         "QuantizeLinear",
         vec![Some(input), Some(s_id), Some(z_id)],
         vec![q_val],
-    ));
-    graph.insert_node(Node::new(
+    );
+    q_node.version = local_version;
+    graph.insert_node(q_node);
+    let mut dq_node = Node::new(
         NodeId(0),
         "DequantizeLinear",
         vec![Some(q_val), Some(s_id), Some(z_id)],
         vec![dq_val],
-    ));
+    );
+    dq_node.version = local_version;
+    graph.insert_node(dq_node);
     Some(dq_val)
 }
 
@@ -762,6 +767,7 @@ impl OptimizationPass for StandardBlockQuantizedQdqLowering {
                     cfg.dtype,
                     cfg.input_scale,
                     cfg.input_zero_point,
+                    local_qdq_version,
                 ) {
                     Some(v) => v,
                     None => continue,
