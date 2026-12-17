@@ -1266,9 +1266,10 @@ fn inverse(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 
 fn linalg_inv(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     use onnx_runtime_ir::linalg_ops::LinalgOp;
-    let LinalgOp::Inv =
+    const OP: &str = "linalg_inv";
+    let LinalgOp::Inv { complex } =
         LinalgOp::from_node(ctx.node).map_err(|detail| ShapeInferError::Invalid {
-            op: "linalg_inv".into(),
+            op: OP.into(),
             detail,
         })?
     else {
@@ -1277,15 +1278,15 @@ fn linalg_inv(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     let (Some(x), Some(dtype)) = (ctx.input_shape(0), ctx.input_dtype(0)) else {
         return Ok(());
     };
-    linalg_check_float("linalg_inv", dtype)?;
-    let [.., m, n] = x else {
-        return Err(ShapeInferError::Invalid {
-            op: "linalg_inv".into(),
-            detail: "input A must have rank >= 2 with shape [..., N, N]".into(),
-        });
-    };
-    linalg_check_square("linalg_inv", m, n)?;
-    let shape = x.to_vec();
+    linalg_check_float(OP, dtype, complex)?;
+    let (batch, m, n) = linalg_split_matrix(OP, "A", x, complex)?;
+    linalg_check_square(OP, m, n)?;
+    let mut shape = batch.to_vec();
+    shape.push(m.clone());
+    shape.push(n.clone());
+    if complex {
+        shape.push(DimExpr::constant(2));
+    }
     ctx.set_output(0, dtype, shape);
     Ok(())
 }
@@ -1300,21 +1301,61 @@ fn min_dim(ctx: &mut InferenceContext, m: &DimExpr, n: &DimExpr) -> DimExpr {
     }
 }
 
+fn linalg_split_matrix<'a>(
+    op: &str,
+    name: &str,
+    shape: &'a [DimExpr],
+    complex: bool,
+) -> Result<(&'a [DimExpr], &'a DimExpr, &'a DimExpr), ShapeInferError> {
+    if complex {
+        let [batch @ .., m, n, lane] = shape else {
+            return Err(ShapeInferError::Invalid {
+                op: op.into(),
+                detail: format!(
+                    "complex input {name} must have rank >= 3 with shape [..., M, N, 2]"
+                ),
+            });
+        };
+        if matches!(lane.as_const(), Some(d) if d != 2) {
+            return Err(ShapeInferError::Invalid {
+                op: op.into(),
+                detail: format!(
+                    "complex input {name} must have trailing real/imag lane dimension 2, got {lane:?}"
+                ),
+            });
+        }
+        Ok((batch, m, n))
+    } else {
+        let [batch @ .., m, n] = shape else {
+            return Err(ShapeInferError::Invalid {
+                op: op.into(),
+                detail: format!("input {name} must have rank >= 2 with shape [..., M, N]"),
+            });
+        };
+        Ok((batch, m, n))
+    }
+}
+
 fn linalg_check_square(op: &str, m: &DimExpr, n: &DimExpr) -> Result<(), ShapeInferError> {
     if matches!((m.as_const(), n.as_const()), (Some(a), Some(b)) if a != b) {
         return Err(ShapeInferError::Invalid {
             op: op.into(),
-            detail: "input trailing dimensions must be square [..., N, N]".into(),
+            detail: "input trailing matrix dimensions must be square [..., N, N]".into(),
         });
     }
     Ok(())
 }
 
-fn linalg_check_float(op: &str, dtype: DataType) -> Result<(), ShapeInferError> {
-    if !onnx_runtime_ir::linalg_ops::is_supported_float(dtype) {
+fn linalg_check_float(op: &str, dtype: DataType, complex: bool) -> Result<(), ShapeInferError> {
+    if !onnx_runtime_ir::linalg_ops::is_supported_dtype(dtype, complex) {
+        let expected = if complex {
+            "float32 or float64 (packed complex64/complex128)"
+        } else {
+            "float16, bfloat16, float32, or float64"
+        };
         return Err(ShapeInferError::Invalid {
             op: op.into(),
-            detail: format!("expected float16, bfloat16, float32, or float64 input, got {dtype:?}"),
+            detail: format!("expected {expected} input, got {dtype:?}"),
         });
     }
     Ok(())
@@ -1323,7 +1364,7 @@ fn linalg_check_float(op: &str, dtype: DataType) -> Result<(), ShapeInferError> 
 fn cholesky(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     use onnx_runtime_ir::linalg_ops::LinalgOp;
     const OP: &str = "linalg_cholesky_ex";
-    let LinalgOp::Cholesky { .. } =
+    let LinalgOp::Cholesky { complex, .. } =
         LinalgOp::from_node(ctx.node).map_err(|detail| ShapeInferError::Invalid {
             op: OP.into(),
             detail,
@@ -1334,15 +1375,15 @@ fn cholesky(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     let (Some(a), Some(dtype)) = (ctx.input_shape(0), ctx.input_dtype(0)) else {
         return Ok(());
     };
-    linalg_check_float(OP, dtype)?;
-    let [batch @ .., m, n] = a else {
-        return Err(ShapeInferError::Invalid {
-            op: OP.into(),
-            detail: "input A must have rank >= 2 with shape [..., N, N]".into(),
-        });
-    };
+    linalg_check_float(OP, dtype, complex)?;
+    let (batch, m, n) = linalg_split_matrix(OP, "A", a, complex)?;
     linalg_check_square(OP, m, n)?;
-    let out_shape = a.to_vec();
+    let mut out_shape = batch.to_vec();
+    out_shape.push(m.clone());
+    out_shape.push(n.clone());
+    if complex {
+        out_shape.push(DimExpr::constant(2));
+    }
     let batch_shape = batch.to_vec();
     ctx.set_output(0, dtype, out_shape);
     if ctx.node.outputs().len() >= 2 {
@@ -1354,7 +1395,7 @@ fn cholesky(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 fn triangular_solve(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     use onnx_runtime_ir::linalg_ops::LinalgOp;
     const OP: &str = "linalg_solve_triangular";
-    let LinalgOp::TriangularSolve { left, .. } =
+    let LinalgOp::TriangularSolve { left, complex, .. } =
         LinalgOp::from_node(ctx.node).map_err(|detail| ShapeInferError::Invalid {
             op: OP.into(),
             detail,
@@ -1370,7 +1411,7 @@ fn triangular_solve(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     ) else {
         return Ok(());
     };
-    linalg_check_float(OP, dtype_a)?;
+    linalg_check_float(OP, dtype_a, complex)?;
     if dtype_a != dtype_b {
         return Err(ShapeInferError::Invalid {
             op: OP.into(),
@@ -1379,18 +1420,8 @@ fn triangular_solve(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
             ),
         });
     }
-    let [a_batch @ .., am, an] = a.as_slice() else {
-        return Err(ShapeInferError::Invalid {
-            op: OP.into(),
-            detail: "input A must have rank >= 2 with shape [..., N, N]".into(),
-        });
-    };
-    let [b_batch @ .., bm, bn] = b.as_slice() else {
-        return Err(ShapeInferError::Invalid {
-            op: OP.into(),
-            detail: "input B must have rank >= 2".into(),
-        });
-    };
+    let (a_batch, am, an) = linalg_split_matrix(OP, "A", &a, complex)?;
+    let (b_batch, bm, bn) = linalg_split_matrix(OP, "B", &b, complex)?;
     linalg_check_square(OP, am, an)?;
     let n_ref = am.as_const().or_else(|| an.as_const());
     let b_match = if left { bm } else { bn };
@@ -1407,6 +1438,9 @@ fn triangular_solve(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     let mut out = ctx.broadcast(a_batch, b_batch)?;
     out.push(bm.clone());
     out.push(bn.clone());
+    if complex {
+        out.push(DimExpr::constant(2));
+    }
     ctx.set_output(0, dtype_a, out);
     Ok(())
 }
@@ -1414,7 +1448,7 @@ fn triangular_solve(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 fn lu_factor(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     use onnx_runtime_ir::linalg_ops::LinalgOp;
     const OP: &str = "linalg_lu_factor_ex";
-    let LinalgOp::LuFactor { .. } =
+    let LinalgOp::LuFactor { complex, .. } =
         LinalgOp::from_node(ctx.node).map_err(|detail| ShapeInferError::Invalid {
             op: OP.into(),
             detail,
@@ -1428,18 +1462,19 @@ fn lu_factor(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     ) else {
         return Ok(());
     };
-    linalg_check_float(OP, dtype)?;
-    let [batch @ .., m, n] = a.as_slice() else {
-        return Err(ShapeInferError::Invalid {
-            op: OP.into(),
-            detail: "input A must have rank >= 2 with shape [..., M, N]".into(),
-        });
-    };
+    linalg_check_float(OP, dtype, complex)?;
+    let (batch, m, n) = linalg_split_matrix(OP, "A", &a, complex)?;
     let k = min_dim(ctx, m, n);
+    let mut lu_shape = batch.to_vec();
+    lu_shape.push(m.clone());
+    lu_shape.push(n.clone());
+    if complex {
+        lu_shape.push(DimExpr::constant(2));
+    }
     let mut piv_shape = batch.to_vec();
     piv_shape.push(k);
     let info_shape = batch.to_vec();
-    ctx.set_output(0, dtype, a);
+    ctx.set_output(0, dtype, lu_shape);
     ctx.set_output(1, DataType::Int32, piv_shape);
     if ctx.node.outputs().len() >= 3 {
         ctx.set_output(2, DataType::Int32, info_shape);
@@ -1450,7 +1485,7 @@ fn lu_factor(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 fn lu_solve(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     use onnx_runtime_ir::linalg_ops::LinalgOp;
     const OP: &str = "linalg_lu_solve";
-    let LinalgOp::LuSolve { left, .. } =
+    let LinalgOp::LuSolve { left, complex, .. } =
         LinalgOp::from_node(ctx.node).map_err(|detail| ShapeInferError::Invalid {
             op: OP.into(),
             detail,
@@ -1468,7 +1503,7 @@ fn lu_solve(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     ) else {
         return Ok(());
     };
-    linalg_check_float(OP, dtype_lu)?;
+    linalg_check_float(OP, dtype_lu, complex)?;
     if dtype_piv != DataType::Int32 {
         return Err(ShapeInferError::Invalid {
             op: OP.into(),
@@ -1483,24 +1518,14 @@ fn lu_solve(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
             ),
         });
     }
-    let [lu_batch @ .., lu_m, lu_n] = lu.as_slice() else {
-        return Err(ShapeInferError::Invalid {
-            op: OP.into(),
-            detail: "LU must have rank >= 2 with shape [..., N, N]".into(),
-        });
-    };
+    let (lu_batch, lu_m, lu_n) = linalg_split_matrix(OP, "LU", &lu, complex)?;
     let [piv_batch @ .., piv_n] = piv.as_slice() else {
         return Err(ShapeInferError::Invalid {
             op: OP.into(),
             detail: "pivots must have rank >= 1 with shape [..., N]".into(),
         });
     };
-    let [b_batch @ .., bm, bn] = b.as_slice() else {
-        return Err(ShapeInferError::Invalid {
-            op: OP.into(),
-            detail: "B must have rank >= 2".into(),
-        });
-    };
+    let (b_batch, bm, bn) = linalg_split_matrix(OP, "B", &b, complex)?;
     linalg_check_square(OP, lu_m, lu_n)?;
     let n_ref = lu_m.as_const().or_else(|| lu_n.as_const());
     if matches!((n_ref, piv_n.as_const()), (Some(n), Some(pn)) if n != pn) {
@@ -1524,6 +1549,9 @@ fn lu_solve(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     let mut out = ctx.broadcast(&ab, b_batch)?;
     out.push(bm.clone());
     out.push(bn.clone());
+    if complex {
+        out.push(DimExpr::constant(2));
+    }
     ctx.set_output(0, dtype_lu, out);
     Ok(())
 }
@@ -1531,7 +1559,7 @@ fn lu_solve(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 fn qr(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     use onnx_runtime_ir::linalg_ops::{LinalgOp, QrMode};
     const OP: &str = "linalg_qr";
-    let LinalgOp::Qr { mode } =
+    let LinalgOp::Qr { mode, complex } =
         LinalgOp::from_node(ctx.node).map_err(|detail| ShapeInferError::Invalid {
             op: OP.into(),
             detail,
@@ -1545,13 +1573,8 @@ fn qr(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     ) else {
         return Ok(());
     };
-    linalg_check_float(OP, dtype)?;
-    let [batch @ .., m, n] = a.as_slice() else {
-        return Err(ShapeInferError::Invalid {
-            op: OP.into(),
-            detail: "input A must have rank >= 2 with shape [..., M, N]".into(),
-        });
-    };
+    linalg_check_float(OP, dtype, complex)?;
+    let (batch, m, n) = linalg_split_matrix(OP, "A", &a, complex)?;
     let k = min_dim(ctx, m, n);
     let (q_tail, r_tail) = match mode {
         QrMode::Reduced => ([m.clone(), k.clone()], [k, n.clone()]),
@@ -1560,9 +1583,15 @@ fn qr(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     };
     let mut q_shape = batch.to_vec();
     q_shape.extend(q_tail);
+    if complex {
+        q_shape.push(DimExpr::constant(2));
+    }
     ctx.set_output(0, dtype, q_shape);
     let mut r_shape = batch.to_vec();
     r_shape.extend(r_tail);
+    if complex {
+        r_shape.push(DimExpr::constant(2));
+    }
     ctx.set_output(1, dtype, r_shape);
     Ok(())
 }
@@ -1573,6 +1602,7 @@ fn svd(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     let LinalgOp::Svd {
         full_matrices,
         compute_uv,
+        complex,
     } = LinalgOp::from_node(ctx.node).map_err(|detail| ShapeInferError::Invalid {
         op: OP.into(),
         detail,
@@ -1586,14 +1616,10 @@ fn svd(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     ) else {
         return Ok(());
     };
-    linalg_check_float(OP, dtype)?;
-    let [batch @ .., m, n] = a.as_slice() else {
-        return Err(ShapeInferError::Invalid {
-            op: OP.into(),
-            detail: "input A must have rank >= 2 with shape [..., M, N]".into(),
-        });
-    };
+    linalg_check_float(OP, dtype, complex)?;
+    let (batch, m, n) = linalg_split_matrix(OP, "A", &a, complex)?;
     let k = min_dim(ctx, m, n);
+    // Singular values S are always real (no trailing complex lane).
     let mut s_shape = batch.to_vec();
     s_shape.push(k.clone());
     if !compute_uv && ctx.node.outputs().len() == 1 {
@@ -1608,6 +1634,9 @@ fn svd(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
         u_shape.push(DimExpr::constant(0));
         u_shape.push(DimExpr::constant(0));
     }
+    if complex {
+        u_shape.push(DimExpr::constant(2));
+    }
     ctx.set_output(0, dtype, u_shape);
     ctx.set_output(1, dtype, s_shape);
     let mut vh_shape = batch.to_vec();
@@ -1618,6 +1647,9 @@ fn svd(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
         vh_shape.push(DimExpr::constant(0));
         vh_shape.push(DimExpr::constant(0));
     }
+    if complex {
+        vh_shape.push(DimExpr::constant(2));
+    }
     ctx.set_output(2, dtype, vh_shape);
     Ok(())
 }
@@ -1625,7 +1657,7 @@ fn svd(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 fn eigh(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     use onnx_runtime_ir::linalg_ops::LinalgOp;
     const OP: &str = "linalg_eigh";
-    let LinalgOp::Eigh { .. } =
+    let LinalgOp::Eigh { complex, .. } =
         LinalgOp::from_node(ctx.node).map_err(|detail| ShapeInferError::Invalid {
             op: OP.into(),
             detail,
@@ -1639,19 +1671,21 @@ fn eigh(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
     ) else {
         return Ok(());
     };
-    linalg_check_float(OP, dtype)?;
-    let [batch @ .., m, n] = a.as_slice() else {
-        return Err(ShapeInferError::Invalid {
-            op: OP.into(),
-            detail: "input A must have rank >= 2 with shape [..., N, N]".into(),
-        });
-    };
+    linalg_check_float(OP, dtype, complex)?;
+    let (batch, m, n) = linalg_split_matrix(OP, "A", &a, complex)?;
     linalg_check_square(OP, m, n)?;
+    // Eigenvalues of a Hermitian matrix are always real (no trailing complex lane).
     let mut w_shape = batch.to_vec();
     w_shape.push(n.clone());
     ctx.set_output(0, dtype, w_shape);
     if ctx.node.outputs().len() >= 2 {
-        ctx.set_output(1, dtype, a);
+        let mut v_shape = batch.to_vec();
+        v_shape.push(m.clone());
+        v_shape.push(n.clone());
+        if complex {
+            v_shape.push(DimExpr::constant(2));
+        }
+        ctx.set_output(1, dtype, v_shape);
     }
     Ok(())
 }

@@ -10,16 +10,21 @@ pub const TORCH_ATEN_DOMAIN: &str = "pkg.torch.aten";
 /// Opset version for the `pkg.torch.aten` linear-algebra operators.
 pub const OPSET: u64 = 1;
 
-/// Floating-point element types supported by all `pkg.torch.aten` linear-algebra
-/// operators (`linalg_inv`, `linalg_cholesky_ex`, `linalg_solve_triangular`,
-/// `linalg_lu_factor_ex`, `linalg_lu_solve`, `linalg_qr`, `linalg_svd`,
-/// `linalg_eigh`).
+/// Floating-point element types supported by real (`complex=0`) `pkg.torch.aten`
+/// linear-algebra operators (`linalg_inv`, `linalg_cholesky_ex`,
+/// `linalg_solve_triangular`, `linalg_lu_factor_ex`, `linalg_lu_solve`,
+/// `linalg_qr`, `linalg_svd`, `linalg_eigh`).
 pub const FLOAT_DTYPES: &[DataType] = &[
     DataType::Float32,
     DataType::Float64,
     DataType::Float16,
     DataType::BFloat16,
 ];
+
+/// Underlying floating-point storage types supported for packed complex
+/// (`complex=1`, trailing dimension `2` = `[real, imag]`) linear-algebra ops
+/// (`Float32` for `complex64`, `Float64` for `complex128`).
+pub const COMPLEX_FLOAT_DTYPES: &[DataType] = &[DataType::Float32, DataType::Float64];
 
 /// Operator names governed by [`LinalgOp`].
 pub const OPS: &[&str] = &[
@@ -33,12 +38,27 @@ pub const OPS: &[&str] = &[
     "linalg_eigh",
 ];
 
-/// Whether `dtype` is one of the floating-point dtypes supported by linear-algebra ops.
+/// Whether `dtype` is one of the floating-point dtypes supported by real linear-algebra ops.
 pub const fn is_supported_float(dtype: DataType) -> bool {
     matches!(
         dtype,
         DataType::Float32 | DataType::Float64 | DataType::Float16 | DataType::BFloat16
     )
+}
+
+/// Whether `dtype` is one of the storage dtypes supported by packed complex (`complex=1`)
+/// linear-algebra ops (`Float32` for `complex64`, `Float64` for `complex128`).
+pub const fn is_supported_complex_float(dtype: DataType) -> bool {
+    matches!(dtype, DataType::Float32 | DataType::Float64)
+}
+
+/// Whether `dtype` is supported for the given `complex` mode.
+pub const fn is_supported_dtype(dtype: DataType, complex: bool) -> bool {
+    if complex {
+        is_supported_complex_float(dtype)
+    } else {
+        is_supported_float(dtype)
+    }
 }
 
 /// Output mode for `pkg.torch.aten::linalg_qr`.
@@ -64,31 +84,40 @@ pub enum Triangle {
 /// Validated attributes and identity for a `pkg.torch.aten` linear-algebra node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinalgOp {
-    Inv,
+    Inv {
+        complex: bool,
+    },
     Cholesky {
         upper: bool,
+        complex: bool,
     },
     TriangularSolve {
         upper: bool,
         left: bool,
         unitriangular: bool,
+        complex: bool,
     },
     LuFactor {
         pivot: bool,
+        complex: bool,
     },
     LuSolve {
         left: bool,
         adjoint: bool,
+        complex: bool,
     },
     Qr {
         mode: QrMode,
+        complex: bool,
     },
     Svd {
         full_matrices: bool,
         compute_uv: bool,
+        complex: bool,
     },
     Eigh {
         uplo: Triangle,
+        complex: bool,
     },
 }
 
@@ -136,8 +165,9 @@ impl LinalgOp {
                 if !matches!(node.outputs.as_slice(), [Some(_)]) {
                     return Err("requires exactly one output X[..., N, N]".into());
                 }
-                check_allowed_attrs(node, &[])?;
-                Ok(Self::Inv)
+                check_allowed_attrs(node, &["complex"])?;
+                let complex = parse_bool_int_attr(node, "complex", false)?;
+                Ok(Self::Inv { complex })
             }
             "linalg_cholesky_ex" => {
                 if !matches!(node.inputs.as_slice(), [Some(_)]) {
@@ -149,9 +179,10 @@ impl LinalgOp {
                             .into(),
                     );
                 }
-                check_allowed_attrs(node, &["upper"])?;
+                check_allowed_attrs(node, &["upper", "complex"])?;
                 let upper = parse_bool_int_attr(node, "upper", false)?;
-                Ok(Self::Cholesky { upper })
+                let complex = parse_bool_int_attr(node, "complex", false)?;
+                Ok(Self::Cholesky { upper, complex })
             }
             "linalg_solve_triangular" => {
                 if !matches!(node.inputs.as_slice(), [Some(_), Some(_)]) {
@@ -160,14 +191,16 @@ impl LinalgOp {
                 if !matches!(node.outputs.as_slice(), [Some(_)]) {
                     return Err("requires exactly one output X".into());
                 }
-                check_allowed_attrs(node, &["upper", "left", "unitriangular"])?;
+                check_allowed_attrs(node, &["upper", "left", "unitriangular", "complex"])?;
                 let upper = parse_bool_int_attr(node, "upper", false)?;
                 let left = parse_bool_int_attr(node, "left", true)?;
                 let unitriangular = parse_bool_int_attr(node, "unitriangular", false)?;
+                let complex = parse_bool_int_attr(node, "complex", false)?;
                 Ok(Self::TriangularSolve {
                     upper,
                     left,
                     unitriangular,
+                    complex,
                 })
             }
             "linalg_lu_factor_ex" => {
@@ -182,9 +215,10 @@ impl LinalgOp {
                         "requires outputs (LU, pivots) and an optional third output info".into(),
                     );
                 }
-                check_allowed_attrs(node, &["pivot"])?;
+                check_allowed_attrs(node, &["pivot", "complex"])?;
                 let pivot = parse_bool_int_attr(node, "pivot", true)?;
-                Ok(Self::LuFactor { pivot })
+                let complex = parse_bool_int_attr(node, "complex", false)?;
+                Ok(Self::LuFactor { pivot, complex })
             }
             "linalg_lu_solve" => {
                 if !matches!(node.inputs.as_slice(), [Some(_), Some(_), Some(_)]) {
@@ -193,16 +227,21 @@ impl LinalgOp {
                 if !matches!(node.outputs.as_slice(), [Some(_)]) {
                     return Err("requires exactly one output X".into());
                 }
-                check_allowed_attrs(node, &["left", "adjoint"])?;
+                check_allowed_attrs(node, &["left", "adjoint", "complex"])?;
                 let left = parse_bool_int_attr(node, "left", true)?;
                 let adjoint = parse_bool_int_attr(node, "adjoint", false)?;
-                Ok(Self::LuSolve { left, adjoint })
+                let complex = parse_bool_int_attr(node, "complex", false)?;
+                Ok(Self::LuSolve {
+                    left,
+                    adjoint,
+                    complex,
+                })
             }
             "linalg_qr" => {
                 if !matches!(node.inputs.as_slice(), [Some(_)]) {
                     return Err("requires exactly one input A[..., M, N]".into());
                 }
-                check_allowed_attrs(node, &["mode"])?;
+                check_allowed_attrs(node, &["mode", "complex"])?;
                 let mode = match node.attr("mode") {
                     None => QrMode::Reduced,
                     Some(attr) => match attr.as_str() {
@@ -216,6 +255,7 @@ impl LinalgOp {
                         }
                     },
                 };
+                let complex = parse_bool_int_attr(node, "complex", false)?;
                 let valid_outputs = match mode {
                     QrMode::R => matches!(node.outputs.as_slice(), [_, Some(_)]),
                     QrMode::Reduced | QrMode::Complete => {
@@ -231,15 +271,16 @@ impl LinalgOp {
                             .into(),
                     );
                 }
-                Ok(Self::Qr { mode })
+                Ok(Self::Qr { mode, complex })
             }
             "linalg_svd" => {
                 if !matches!(node.inputs.as_slice(), [Some(_)]) {
                     return Err("requires exactly one input A[..., M, N]".into());
                 }
-                check_allowed_attrs(node, &["full_matrices", "compute_uv"])?;
+                check_allowed_attrs(node, &["full_matrices", "compute_uv", "complex"])?;
                 let full_matrices = parse_bool_int_attr(node, "full_matrices", true)?;
                 let compute_uv = parse_bool_int_attr(node, "compute_uv", true)?;
+                let complex = parse_bool_int_attr(node, "complex", false)?;
                 let valid_outputs = if compute_uv {
                     node.outputs.len() == 3 && node.outputs.iter().any(Option::is_some)
                 } else {
@@ -257,6 +298,7 @@ impl LinalgOp {
                 Ok(Self::Svd {
                     full_matrices,
                     compute_uv,
+                    complex,
                 })
             }
             "linalg_eigh" => {
@@ -269,7 +311,7 @@ impl LinalgOp {
                             .into(),
                     );
                 }
-                check_allowed_attrs(node, &["uplo"])?;
+                check_allowed_attrs(node, &["uplo", "complex"])?;
                 let uplo = match node.attr("uplo") {
                     None => Triangle::Lower,
                     Some(attr) => match attr.as_str() {
@@ -282,7 +324,8 @@ impl LinalgOp {
                         }
                     },
                 };
-                Ok(Self::Eigh { uplo })
+                let complex = parse_bool_int_attr(node, "complex", false)?;
+                Ok(Self::Eigh { uplo, complex })
             }
             other => Err(format!(
                 "unknown {TORCH_ATEN_DOMAIN} linear-algebra operator `{other}`; expected one of: {}",
@@ -293,7 +336,7 @@ impl LinalgOp {
 
     pub const fn name(self) -> &'static str {
         match self {
-            Self::Inv => "linalg_inv",
+            Self::Inv { .. } => "linalg_inv",
             Self::Cholesky { .. } => "linalg_cholesky_ex",
             Self::TriangularSolve { .. } => "linalg_solve_triangular",
             Self::LuFactor { .. } => "linalg_lu_factor_ex",
@@ -301,6 +344,19 @@ impl LinalgOp {
             Self::Qr { .. } => "linalg_qr",
             Self::Svd { .. } => "linalg_svd",
             Self::Eigh { .. } => "linalg_eigh",
+        }
+    }
+
+    pub const fn is_complex(self) -> bool {
+        match self {
+            Self::Inv { complex }
+            | Self::Cholesky { complex, .. }
+            | Self::TriangularSolve { complex, .. }
+            | Self::LuFactor { complex, .. }
+            | Self::LuSolve { complex, .. }
+            | Self::Qr { complex, .. }
+            | Self::Svd { complex, .. }
+            | Self::Eigh { complex, .. } => complex,
         }
     }
 }
@@ -320,12 +376,25 @@ mod tests {
     #[test]
     fn parses_defaults_and_explicit_attributes() {
         let n = linalg_node("linalg_inv", 1, vec![Some(ValueId(10))]);
-        assert_eq!(LinalgOp::from_node(&n).unwrap(), LinalgOp::Inv);
+        assert_eq!(
+            LinalgOp::from_node(&n).unwrap(),
+            LinalgOp::Inv { complex: false }
+        );
+        let mut n = linalg_node("linalg_inv", 1, vec![Some(ValueId(10))]);
+        n.attributes.insert("complex".into(), Attribute::Int(1));
+        assert_eq!(
+            LinalgOp::from_node(&n).unwrap(),
+            LinalgOp::Inv { complex: true }
+        );
+        assert!(LinalgOp::from_node(&n).unwrap().is_complex());
 
         let n = linalg_node("linalg_cholesky_ex", 1, vec![Some(ValueId(10))]);
         assert_eq!(
             LinalgOp::from_node(&n).unwrap(),
-            LinalgOp::Cholesky { upper: false }
+            LinalgOp::Cholesky {
+                upper: false,
+                complex: false,
+            }
         );
 
         let mut n = linalg_node(
@@ -334,9 +403,13 @@ mod tests {
             vec![Some(ValueId(10)), Some(ValueId(11))],
         );
         n.attributes.insert("upper".into(), Attribute::Int(1));
+        n.attributes.insert("complex".into(), Attribute::Int(1));
         assert_eq!(
             LinalgOp::from_node(&n).unwrap(),
-            LinalgOp::Cholesky { upper: true }
+            LinalgOp::Cholesky {
+                upper: true,
+                complex: true,
+            }
         );
 
         let mut n = linalg_node("linalg_solve_triangular", 2, vec![Some(ValueId(10))]);
@@ -346,65 +419,98 @@ mod tests {
                 upper: false,
                 left: true,
                 unitriangular: false,
+                complex: false,
             }
         );
         n.attributes.insert("left".into(), Attribute::Int(0));
         n.attributes.insert("upper".into(), Attribute::Int(1));
         n.attributes
             .insert("unitriangular".into(), Attribute::Int(1));
+        n.attributes.insert("complex".into(), Attribute::Int(1));
         assert_eq!(
             LinalgOp::from_node(&n).unwrap(),
             LinalgOp::TriangularSolve {
                 upper: true,
                 left: false,
                 unitriangular: true,
+                complex: true,
             }
         );
 
-        let n = linalg_node(
+        let mut n = linalg_node(
             "linalg_lu_factor_ex",
             1,
             vec![Some(ValueId(10)), Some(ValueId(11)), Some(ValueId(12))],
         );
         assert_eq!(
             LinalgOp::from_node(&n).unwrap(),
-            LinalgOp::LuFactor { pivot: true }
+            LinalgOp::LuFactor {
+                pivot: true,
+                complex: false,
+            }
+        );
+        n.attributes.insert("complex".into(), Attribute::Int(1));
+        assert_eq!(
+            LinalgOp::from_node(&n).unwrap(),
+            LinalgOp::LuFactor {
+                pivot: true,
+                complex: true,
+            }
         );
 
-        let n = linalg_node("linalg_lu_solve", 3, vec![Some(ValueId(10))]);
+        let mut n = linalg_node("linalg_lu_solve", 3, vec![Some(ValueId(10))]);
         assert_eq!(
             LinalgOp::from_node(&n).unwrap(),
             LinalgOp::LuSolve {
                 left: true,
                 adjoint: false,
+                complex: false,
+            }
+        );
+        n.attributes.insert("adjoint".into(), Attribute::Int(1));
+        n.attributes.insert("complex".into(), Attribute::Int(1));
+        assert_eq!(
+            LinalgOp::from_node(&n).unwrap(),
+            LinalgOp::LuSolve {
+                left: true,
+                adjoint: true,
+                complex: true,
             }
         );
 
         let mut n = linalg_node("linalg_qr", 1, vec![None, Some(ValueId(11))]);
         n.attributes
             .insert("mode".into(), Attribute::String("r".into()));
+        n.attributes.insert("complex".into(), Attribute::Int(1));
         assert_eq!(
             LinalgOp::from_node(&n).unwrap(),
-            LinalgOp::Qr { mode: QrMode::R }
+            LinalgOp::Qr {
+                mode: QrMode::R,
+                complex: true,
+            }
         );
 
         let mut n = linalg_node("linalg_svd", 1, vec![Some(ValueId(10))]);
         n.attributes.insert("compute_uv".into(), Attribute::Int(0));
+        n.attributes.insert("complex".into(), Attribute::Int(1));
         assert_eq!(
             LinalgOp::from_node(&n).unwrap(),
             LinalgOp::Svd {
                 full_matrices: true,
                 compute_uv: false,
+                complex: true,
             }
         );
 
         let mut n = linalg_node("linalg_eigh", 1, vec![Some(ValueId(10)), Some(ValueId(11))]);
         n.attributes
             .insert("uplo".into(), Attribute::String("U".into()));
+        n.attributes.insert("complex".into(), Attribute::Int(1));
         assert_eq!(
             LinalgOp::from_node(&n).unwrap(),
             LinalgOp::Eigh {
-                uplo: Triangle::Upper
+                uplo: Triangle::Upper,
+                complex: true,
             }
         );
     }
@@ -414,6 +520,10 @@ mod tests {
         let mut n = linalg_node("linalg_inv", 1, vec![Some(ValueId(10))]);
         n.attributes.insert("extra".into(), Attribute::Int(0));
         assert!(LinalgOp::from_node(&n).unwrap_err().contains("unexpected"));
+
+        let mut n = linalg_node("linalg_inv", 1, vec![Some(ValueId(10))]);
+        n.attributes.insert("complex".into(), Attribute::Int(2));
+        assert!(LinalgOp::from_node(&n).unwrap_err().contains("0 or 1"));
 
         let mut n = linalg_node("linalg_cholesky_ex", 1, vec![Some(ValueId(10))]);
         n.attributes.insert("upper".into(), Attribute::Int(2));

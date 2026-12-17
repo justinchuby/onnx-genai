@@ -1604,3 +1604,957 @@ fn numerical_accuracy_and_checked_contract_regressions() {
         "pkg.torch.aten::linalg_inv@2 must be rejected by CPU EP"
     );
 }
+
+// ─── Complex (complex=1) unit tests ──────────────────────────────────────────
+
+type C64 = (f64, f64);
+
+fn cmul(a: C64, b: C64) -> C64 {
+    (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0)
+}
+
+fn cadd(a: C64, b: C64) -> C64 {
+    (a.0 + b.0, a.1 + b.1)
+}
+
+fn cconj(a: C64) -> C64 {
+    (a.0, -a.1)
+}
+
+fn cabs(a: C64) -> f64 {
+    a.0.hypot(a.1)
+}
+
+fn to_c64_vec(t: &Owned) -> Vec<C64> {
+    let flat = to_f64_vec(t);
+    assert_eq!(flat.len() % 2, 0);
+    flat.chunks_exact(2).map(|p| (p[0], p[1])).collect()
+}
+
+fn owned_complex(dtype: DataType, shape: &[usize], vals: &[C64]) -> Owned {
+    let mut flat = Vec::with_capacity(vals.len() * 2);
+    for &(re, im) in vals {
+        flat.push(re);
+        flat.push(im);
+    }
+    owned_float(dtype, shape, &flat)
+}
+
+fn make_complex_node(
+    op: &str,
+    num_inputs: usize,
+    outputs: Vec<Option<ValueId>>,
+    mut attrs: Vec<(&str, Attribute)>,
+) -> Node {
+    attrs.push(("complex", Attribute::Int(1)));
+    make_node(op, num_inputs, outputs, attrs)
+}
+
+fn gen_cvals(seed: u64, len: usize) -> Vec<C64> {
+    let raw = gen_vals(seed, len * 2);
+    raw.chunks_exact(2).map(|p| (p[0], p[1])).collect()
+}
+
+fn gen_c_well_conditioned(seed: u64, n: usize) -> Vec<C64> {
+    let mut a = gen_cvals(seed, n * n);
+    let scale = 1.0 / ((n as f64).sqrt().max(1.0));
+    for v in &mut a {
+        v.0 *= scale;
+        v.1 *= scale;
+    }
+    for i in 0..n {
+        a[i * n + i].0 += 2.5;
+    }
+    a
+}
+
+fn gen_hpd(seed: u64, n: usize) -> Vec<C64> {
+    let m = gen_cvals(seed, n * n);
+    let mut a = vec![(0.0, 0.0); n * n];
+    let denom = (n as f64).max(1.0);
+    for i in 0..n {
+        for j in 0..n {
+            let mut sum = (0.0, 0.0);
+            for k in 0..n {
+                sum = cadd(sum, cmul(cconj(m[k * n + i]), m[k * n + j]));
+            }
+            a[i * n + j] = (sum.0 / denom, sum.1 / denom);
+        }
+        a[i * n + i].0 += 2.5;
+        a[i * n + i].1 = 0.0;
+    }
+    a
+}
+
+fn cmatmul(a: &[C64], b: &[C64], m: usize, k: usize, n: usize) -> Vec<C64> {
+    let mut c = vec![(0.0, 0.0); m * n];
+    for i in 0..m {
+        for p in 0..k {
+            let av = a[i * k + p];
+            for j in 0..n {
+                c[i * n + j] = cadd(c[i * n + j], cmul(av, b[p * n + j]));
+            }
+        }
+    }
+    c
+}
+
+fn cconj_transpose(a: &[C64], m: usize, n: usize) -> Vec<C64> {
+    let mut h = vec![(0.0, 0.0); n * m];
+    for r in 0..m {
+        for c in 0..n {
+            h[c * m + r] = cconj(a[r * n + c]);
+        }
+    }
+    h
+}
+
+fn cmax_abs_diff(a: &[C64], b: &[C64]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(&(ar, ai), &(br, bi))| {
+            assert!(
+                ar.is_finite() && ai.is_finite() && br.is_finite() && bi.is_finite(),
+                "non-finite complex: ({ar},{ai}) vs ({br},{bi})"
+            );
+            cabs((ar - br, ai - bi))
+        })
+        .fold(0.0, f64::max)
+}
+
+fn cmax_eye_err(a: &[C64], n: usize) -> f64 {
+    let mut err = 0.0_f64;
+    for r in 0..n {
+        for c in 0..n {
+            let want = if r == c { (1.0, 0.0) } else { (0.0, 0.0) };
+            let got = a[r * n + c];
+            assert!(
+                got.0.is_finite() && got.1.is_finite(),
+                "non-finite at ({r},{c}): {got:?}"
+            );
+            err = err.max(cabs((got.0 - want.0, got.1 - want.1)));
+        }
+    }
+    err
+}
+
+#[test]
+fn complex_inv_cholesky_trsm_and_lu_all_modes() {
+    let ep = CpuExecutionProvider::new().unwrap();
+
+    with_parallel_pool(|| {
+        // 1. Complex linalg_inv (f32/f64, batched, large 80x80 blocked, Smith scaling, singular/empty)
+        let inv_node = make_complex_node("linalg_inv", 1, out_slots(1), vec![]);
+        for (dtype, tol) in [(DataType::Float64, 1e-11), (DataType::Float32, 2e-4)] {
+            let batch = 3;
+            let n = 10;
+            let mut raw = Vec::new();
+            for b in 0..batch {
+                raw.extend(gen_c_well_conditioned(2000 + b as u64, n));
+            }
+            let x = owned_complex(dtype, &[batch, n, n, 2], &raw);
+            let x_q = to_c64_vec(&x);
+            let mut y = poisoned_output(dtype, &[batch, n, n, 2]);
+            run_op(&ep, &inv_node, &[&x], std::slice::from_mut(&mut y)).unwrap();
+            let inv = to_c64_vec(&y);
+            for b in 0..batch {
+                let ab = &x_q[b * n * n..(b + 1) * n * n];
+                let ib = &inv[b * n * n..(b + 1) * n * n];
+                let err = cmax_eye_err(&cmatmul(ab, ib, n, n, n), n);
+                assert!(err <= tol, "complex inv {dtype:?} batch {b} err={err}");
+            }
+        }
+        // Large 80x80 complex inverse (blocked GEMM + TRSM path).
+        let a80 = gen_c_well_conditioned(2010, 80);
+        let x80 = owned_complex(DataType::Float64, &[80, 80, 2], &a80);
+        let mut y80 = poisoned_output(DataType::Float64, &[80, 80, 2]);
+        run_op(&ep, &inv_node, &[&x80], std::slice::from_mut(&mut y80)).unwrap();
+        assert!(cmax_eye_err(&cmatmul(&a80, &to_c64_vec(&y80), 80, 80, 80), 80) < 1e-11);
+
+        // Smith division scaling test: 1x1 [[1e200 + 1e200i]] must not overflow c^2+d^2.
+        let x_big = owned_complex(DataType::Float64, &[1, 1, 2], &[(1e200, 1e200)]);
+        let mut y_big = poisoned_output(DataType::Float64, &[1, 1, 2]);
+        run_op(&ep, &inv_node, &[&x_big], std::slice::from_mut(&mut y_big)).unwrap();
+        let inv_big = to_c64_vec(&y_big)[0];
+        assert!(
+            (inv_big.0 - 0.5e-200).abs() / 0.5e-200 < 1e-12
+                && (inv_big.1 + 0.5e-200).abs() / 0.5e-200 < 1e-12,
+            "Smith division failed: {inv_big:?}"
+        );
+
+        // Empty [2, 0, 0, 2].
+        let xe = Owned::f32(&[2, 0, 0, 2], &[]);
+        let mut ye = Owned::f32(&[2, 0, 0, 2], &[]);
+        run_op(&ep, &inv_node, &[&xe], std::slice::from_mut(&mut ye)).unwrap();
+        assert!(ye.bytes.is_empty());
+
+        // 2. Complex linalg_cholesky_ex (lower L L^H & upper U^H U, real positive diagonal, non-HPD)
+        for upper in [0i64, 1] {
+            let chol_node = make_complex_node(
+                "linalg_cholesky_ex",
+                1,
+                out_slots(2),
+                vec![("upper", Attribute::Int(upper))],
+            );
+            for (dtype, tol) in [(DataType::Float64, 1e-11), (DataType::Float32, 2e-4)] {
+                let batch = 3;
+                let n = 10;
+                let mut raw = Vec::new();
+                for b in 0..batch {
+                    raw.extend(gen_hpd(2100 + b as u64, n));
+                }
+                let a = owned_complex(dtype, &[batch, n, n, 2], &raw);
+                let a_q = to_c64_vec(&a);
+                let mut outs = [
+                    poisoned_output(dtype, &[batch, n, n, 2]),
+                    poisoned_output(DataType::Int32, &[batch]),
+                ];
+                run_op(&ep, &chol_node, &[&a], &mut outs).unwrap();
+                assert_eq!(to_i32_vec(&outs[1]), vec![0; batch]);
+                let f_all = to_c64_vec(&outs[0]);
+                for b in 0..batch {
+                    let ab = &a_q[b * n * n..(b + 1) * n * n];
+                    let fb = &f_all[b * n * n..(b + 1) * n * n];
+                    for r in 0..n {
+                        assert!(fb[r * n + r].0 > 0.0 && fb[r * n + r].1 == 0.0);
+                        for c in 0..n {
+                            if (upper == 0 && r < c) || (upper == 1 && r > c) {
+                                assert_eq!(fb[r * n + c], (0.0, 0.0));
+                            }
+                        }
+                    }
+                    let fh = cconj_transpose(fb, n, n);
+                    let recon = if upper == 0 {
+                        cmatmul(fb, &fh, n, n, n)
+                    } else {
+                        cmatmul(&fh, fb, n, n, n)
+                    };
+                    assert!(
+                        cmax_abs_diff(&recon, ab) <= tol,
+                        "complex chol upper={upper} {dtype:?} batch={b}"
+                    );
+                }
+            }
+        }
+        // Large 80x80 complex Cholesky.
+        let h80 = gen_hpd(2150, 80);
+        let ah80 = owned_complex(DataType::Float64, &[80, 80, 2], &h80);
+        let chol_l = make_complex_node("linalg_cholesky_ex", 1, out_slots(1), vec![]);
+        let mut l80 = poisoned_output(DataType::Float64, &[80, 80, 2]);
+        run_op(&ep, &chol_l, &[&ah80], std::slice::from_mut(&mut l80)).unwrap();
+        let l80v = to_c64_vec(&l80);
+        assert!(
+            cmax_abs_diff(
+                &cmatmul(&l80v, &cconj_transpose(&l80v, 80, 80), 80, 80, 80),
+                &h80
+            ) < 1e-11
+        );
+
+        // Non-HPD: info=2 when bound, actionable error when unbound.
+        let non_hpd = owned_complex(
+            DataType::Float64,
+            &[2, 2, 2],
+            &[(1.0, 0.0), (0.0, 2.0), (0.0, -2.0), (1.0, 0.0)],
+        );
+        let chol_ex = make_complex_node("linalg_cholesky_ex", 1, out_slots(2), vec![]);
+        let mut outs_nh = [
+            poisoned_output(DataType::Float64, &[2, 2, 2]),
+            poisoned_output(DataType::Int32, &[]),
+        ];
+        run_op(&ep, &chol_ex, &[&non_hpd], &mut outs_nh).unwrap();
+        assert_eq!(to_i32_vec(&outs_nh[1]), [2]);
+        let mut l_nh = poisoned_output(DataType::Float64, &[2, 2, 2]);
+        let err = run_op(&ep, &chol_l, &[&non_hpd], std::slice::from_mut(&mut l_nh)).unwrap_err();
+        assert!(err.to_string().contains("minor 2"), "{err}");
+
+        // 3. Complex linalg_solve_triangular (all 8 modes + batch broadcast)
+        for upper in [0i64, 1] {
+            for left in [0i64, 1] {
+                for unitriangular in [0i64, 1] {
+                    let trsm_node = make_complex_node(
+                        "linalg_solve_triangular",
+                        2,
+                        out_slots(1),
+                        vec![
+                            ("upper", Attribute::Int(upper)),
+                            ("left", Attribute::Int(left)),
+                            ("unitriangular", Attribute::Int(unitriangular)),
+                        ],
+                    );
+                    let n = 8;
+                    let k = 5;
+                    let batch = 3;
+                    let mut a_raw = gen_c_well_conditioned(2200, n);
+                    let mut a_eff = vec![(0.0, 0.0); n * n];
+                    for r in 0..n {
+                        for c in 0..n {
+                            let in_tri = if upper == 1 { r <= c } else { r >= c };
+                            if !in_tri {
+                                a_raw[r * n + c] = (1e9, -1e9);
+                            } else if r == c && unitriangular == 1 {
+                                a_raw[r * n + c] = (-999.0, 555.0);
+                                a_eff[r * n + c] = (1.0, 0.0);
+                            } else {
+                                a_eff[r * n + c] = a_raw[r * n + c];
+                            }
+                        }
+                    }
+                    let b_shape = if left == 1 {
+                        [batch, n, k, 2]
+                    } else {
+                        [batch, k, n, 2]
+                    };
+                    let b_raw = gen_cvals(2201, batch * n * k);
+                    let a = owned_complex(DataType::Float64, &[1, n, n, 2], &a_raw);
+                    let b = owned_complex(DataType::Float64, &b_shape, &b_raw);
+                    let mut x = poisoned_output(DataType::Float64, &b_shape);
+                    run_op(&ep, &trsm_node, &[&a, &b], std::slice::from_mut(&mut x)).unwrap();
+                    let x_all = to_c64_vec(&x);
+                    for bi in 0..batch {
+                        let xb = &x_all[bi * n * k..(bi + 1) * n * k];
+                        let bb = &b_raw[bi * n * k..(bi + 1) * n * k];
+                        let recon = if left == 1 {
+                            cmatmul(&a_eff, xb, n, n, k)
+                        } else {
+                            cmatmul(xb, &a_eff, k, n, n)
+                        };
+                        assert!(
+                            cmax_abs_diff(&recon, bb) < 1e-11,
+                            "complex trsm u={upper} l={left} unit={unitriangular}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 4 & 5. Complex linalg_lu_factor_ex (rectangular) + linalg_lu_solve (verifying A^H conjugate transpose!)
+        let lu_node = make_complex_node("linalg_lu_factor_ex", 1, out_slots(3), vec![]);
+        for (m, n) in [(7, 4), (4, 7)] {
+            let k = m.min(n);
+            let a_raw = gen_cvals(2300 + m as u64, m * n);
+            let a = owned_complex(DataType::Float64, &[m, n, 2], &a_raw);
+            let mut outs = [
+                poisoned_output(DataType::Float64, &[m, n, 2]),
+                poisoned_output(DataType::Int32, &[k]),
+                poisoned_output(DataType::Int32, &[]),
+            ];
+            run_op(&ep, &lu_node, &[&a], &mut outs).unwrap();
+            assert_eq!(to_i32_vec(&outs[2]), [0]);
+            let lu = to_c64_vec(&outs[0]);
+            let piv = to_i32_vec(&outs[1]);
+            let mut pa = a_raw.clone();
+            for (idx, &p) in piv.iter().enumerate() {
+                let pr = (p - 1) as usize;
+                if pr != idx {
+                    for c in 0..n {
+                        pa.swap(idx * n + c, pr * n + c);
+                    }
+                }
+            }
+            let mut l = vec![(0.0, 0.0); m * k];
+            let mut u = vec![(0.0, 0.0); k * n];
+            for r in 0..m {
+                for c in 0..k {
+                    l[r * k + c] = if r > c {
+                        lu[r * n + c]
+                    } else if r == c {
+                        (1.0, 0.0)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                }
+            }
+            for r in 0..k {
+                for c in r..n {
+                    u[r * n + c] = lu[r * n + c];
+                }
+            }
+            assert!(cmax_abs_diff(&cmatmul(&l, &u, m, k, n), &pa) < 1e-12);
+        }
+
+        let n = 10;
+        let k = 6;
+        let batch = 3;
+        let mut a_all = Vec::new();
+        for b in 0..batch {
+            a_all.extend(gen_c_well_conditioned(2350 + b as u64, n));
+        }
+        let a_t = owned_complex(DataType::Float64, &[batch, n, n, 2], &a_all);
+        let mut lu_outs = [
+            poisoned_output(DataType::Float64, &[batch, n, n, 2]),
+            poisoned_output(DataType::Int32, &[batch, n]),
+            poisoned_output(DataType::Int32, &[batch]),
+        ];
+        run_op(&ep, &lu_node, &[&a_t], &mut lu_outs).unwrap();
+
+        for left in [0i64, 1] {
+            for adjoint in [0i64, 1] {
+                let solve_node = make_complex_node(
+                    "linalg_lu_solve",
+                    3,
+                    out_slots(1),
+                    vec![
+                        ("left", Attribute::Int(left)),
+                        ("adjoint", Attribute::Int(adjoint)),
+                    ],
+                );
+                let b_shape = if left == 1 {
+                    [batch, n, k, 2]
+                } else {
+                    [batch, k, n, 2]
+                };
+                let b_raw = gen_cvals(2360, batch * n * k);
+                let b_t = owned_complex(DataType::Float64, &b_shape, &b_raw);
+                let mut x_t = poisoned_output(DataType::Float64, &b_shape);
+                run_op(
+                    &ep,
+                    &solve_node,
+                    &[&lu_outs[0], &lu_outs[1], &b_t],
+                    std::slice::from_mut(&mut x_t),
+                )
+                .unwrap();
+                let x_all = to_c64_vec(&x_t);
+                for bi in 0..batch {
+                    let ab = &a_all[bi * n * n..(bi + 1) * n * n];
+                    // adjoint=1 MUST solve with conjugate transpose A^H (not plain A^T)!
+                    let op_a = if adjoint == 1 {
+                        cconj_transpose(ab, n, n)
+                    } else {
+                        ab.to_vec()
+                    };
+                    let xb = &x_all[bi * n * k..(bi + 1) * n * k];
+                    let bb = &b_raw[bi * n * k..(bi + 1) * n * k];
+                    let recon = if left == 1 {
+                        cmatmul(&op_a, xb, n, n, k)
+                    } else {
+                        cmatmul(xb, &op_a, k, n, n)
+                    };
+                    assert!(
+                        cmax_abs_diff(&recon, bb) < 1e-11,
+                        "complex lu_solve left={left} adj={adjoint} batch={bi}"
+                    );
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn complex_qr_svd_eigh_and_supports_op_rejections() {
+    let ep = CpuExecutionProvider::new().unwrap();
+
+    with_parallel_pool(|| {
+        // 1. Complex linalg_qr (reduced, complete, r; tall, wide, square; blocked 80x64; empty complete identity)
+        for (m, n) in [(10, 6), (6, 10), (8, 8)] {
+            let k = m.min(n);
+            for mode in ["reduced", "complete", "r"] {
+                let qr_node = make_complex_node(
+                    "linalg_qr",
+                    1,
+                    out_slots(2),
+                    vec![("mode", Attribute::String(mode.into()))],
+                );
+                let batch = 3;
+                let a_raw = gen_cvals(2400 + (m * 7 + n) as u64, batch * m * n);
+                let a = owned_complex(DataType::Float64, &[batch, m, n, 2], &a_raw);
+                let (q_shape, r_shape) = match mode {
+                    "reduced" => ([batch, m, k, 2], [batch, k, n, 2]),
+                    "complete" => ([batch, m, m, 2], [batch, m, n, 2]),
+                    "r" => ([batch, 0, 0, 2], [batch, k, n, 2]),
+                    _ => unreachable!(),
+                };
+                let mut outs = [
+                    poisoned_output(DataType::Float64, &q_shape),
+                    poisoned_output(DataType::Float64, &r_shape),
+                ];
+                run_op(&ep, &qr_node, &[&a], &mut outs).unwrap();
+                if mode != "r" {
+                    let q_all = to_c64_vec(&outs[0]);
+                    let r_all = to_c64_vec(&outs[1]);
+                    let q_cols = q_shape[2];
+                    let r_rows = r_shape[1];
+                    for b in 0..batch {
+                        let ab = &a_raw[b * m * n..(b + 1) * m * n];
+                        let qb = &q_all[b * m * q_cols..(b + 1) * m * q_cols];
+                        let rb = &r_all[b * r_rows * n..(b + 1) * r_rows * n];
+                        let qh = cconj_transpose(qb, m, q_cols);
+                        assert!(
+                            cmax_eye_err(&cmatmul(&qh, qb, q_cols, m, q_cols), q_cols) < 1e-11,
+                            "complex qr {mode} {m}x{n} Q^H Q != I"
+                        );
+                        assert!(
+                            cmax_abs_diff(&cmatmul(qb, rb, m, q_cols, n), ab) < 1e-11,
+                            "complex qr {mode} {m}x{n} Q R != A"
+                        );
+                    }
+                } else {
+                    assert!(outs[0].bytes.is_empty());
+                }
+            }
+        }
+        // Empty complete complex QR: [2, 3, 0, 2] -> Q[2, 3, 3, 2] = I.
+        let qr_comp = make_complex_node(
+            "linalg_qr",
+            1,
+            out_slots(2),
+            vec![("mode", Attribute::String("complete".into()))],
+        );
+        let a_e = Owned::f32(&[2, 3, 0, 2], &[]);
+        let mut outs_e = [
+            poisoned_output(DataType::Float32, &[2, 3, 3, 2]),
+            Owned::f32(&[2, 3, 0, 2], &[]),
+        ];
+        run_op(&ep, &qr_comp, &[&a_e], &mut outs_e).unwrap();
+        let q_id = to_c64_vec(&outs_e[0]);
+        assert!(cmax_eye_err(&q_id[..9], 3) < 1e-6);
+        assert!(cmax_eye_err(&q_id[9..], 3) < 1e-6);
+
+        // 2. Complex linalg_svd (tall, wide, square, 1x5, 5x1, 1x1, full=0/1, compute_uv=0, 80x64 blocked)
+        for (m, n) in [(9, 5), (5, 9), (8, 8), (1, 5), (5, 1), (1, 1)] {
+            let k = m.min(n);
+            for full in [0i64, 1] {
+                let svd_node = make_complex_node(
+                    "linalg_svd",
+                    1,
+                    out_slots(3),
+                    vec![("full_matrices", Attribute::Int(full))],
+                );
+                let batch = 3;
+                let a_raw = gen_cvals(2500 + (m * 13 + n) as u64, batch * m * n);
+                let a = owned_complex(DataType::Float64, &[batch, m, n, 2], &a_raw);
+                let u_cols = if full == 1 { m } else { k };
+                let vh_rows = if full == 1 { n } else { k };
+                let mut outs = [
+                    poisoned_output(DataType::Float64, &[batch, m, u_cols, 2]),
+                    poisoned_output(DataType::Float64, &[batch, k]), // REAL S, NO trailing 2
+                    poisoned_output(DataType::Float64, &[batch, vh_rows, n, 2]),
+                ];
+                run_op(&ep, &svd_node, &[&a], &mut outs).unwrap();
+                let u_all = to_c64_vec(&outs[0]);
+                let s_all = outs[1].to_f64();
+                let vh_all = to_c64_vec(&outs[2]);
+                for b in 0..batch {
+                    let ab = &a_raw[b * m * n..(b + 1) * m * n];
+                    let ub = &u_all[b * m * u_cols..(b + 1) * m * u_cols];
+                    let sb = &s_all[b * k..(b + 1) * k];
+                    let vhb = &vh_all[b * vh_rows * n..(b + 1) * vh_rows * n];
+                    for i in 0..k {
+                        assert!(sb[i] >= 0.0);
+                        if i + 1 < k {
+                            assert!(sb[i] >= sb[i + 1] - 1e-12);
+                        }
+                    }
+                    let uh = cconj_transpose(ub, m, u_cols);
+                    assert!(
+                        cmax_eye_err(&cmatmul(&uh, ub, u_cols, m, u_cols), u_cols) < 1e-11,
+                        "complex svd {m}x{n} full={full} U^H U != I"
+                    );
+                    let v = cconj_transpose(vhb, vh_rows, n);
+                    assert!(
+                        cmax_eye_err(&cmatmul(vhb, &v, vh_rows, n, vh_rows), vh_rows) < 1e-11,
+                        "complex svd {m}x{n} full={full} Vh Vh^H != I"
+                    );
+                    let mut us = vec![(0.0, 0.0); m * k];
+                    for r in 0..m {
+                        for c in 0..k {
+                            let u_rc = ub[r * u_cols + c];
+                            us[r * k + c] = (u_rc.0 * sb[c], u_rc.1 * sb[c]);
+                        }
+                    }
+                    assert!(
+                        cmax_abs_diff(&cmatmul(&us, &vhb[..k * n], m, k, n), ab) < 1e-11,
+                        "complex svd {m}x{n} full={full} U S Vh != A"
+                    );
+                }
+            }
+        }
+        // Complex SVD blocked 80x64 (f32) and compute_uv=0 (1-output).
+        let a_big = gen_cvals(2550, 80 * 64);
+        let a_big_t = owned_complex(DataType::Float32, &[80, 64, 2], &a_big);
+        let svd_thin = make_complex_node(
+            "linalg_svd",
+            1,
+            out_slots(3),
+            vec![("full_matrices", Attribute::Int(0))],
+        );
+        let mut outs_big = [
+            poisoned_output(DataType::Float32, &[80, 64, 2]),
+            poisoned_output(DataType::Float32, &[64]),
+            poisoned_output(DataType::Float32, &[64, 64, 2]),
+        ];
+        run_op(&ep, &svd_thin, &[&a_big_t], &mut outs_big).unwrap();
+        let u_b = to_c64_vec(&outs_big[0]);
+        let s_b = to_f64_vec(&outs_big[1]);
+        let vh_b = to_c64_vec(&outs_big[2]);
+        let mut us_b = vec![(0.0, 0.0); 80 * 64];
+        for r in 0..80 {
+            for c in 0..64 {
+                us_b[r * 64 + c] = (u_b[r * 64 + c].0 * s_b[c], u_b[r * 64 + c].1 * s_b[c]);
+            }
+        }
+        assert!(cmax_abs_diff(&cmatmul(&us_b, &vh_b, 80, 64, 64), &to_c64_vec(&a_big_t)) < 5e-4);
+
+        let svd_vals = make_complex_node(
+            "linalg_svd",
+            1,
+            out_slots(1),
+            vec![("compute_uv", Attribute::Int(0))],
+        );
+        let mut s_only = poisoned_output(DataType::Float32, &[64]);
+        run_op(
+            &ep,
+            &svd_vals,
+            &[&a_big_t],
+            std::slice::from_mut(&mut s_only),
+        )
+        .unwrap();
+        assert!(max_abs_diff(&to_f64_vec(&s_only), &s_b) < 1e-4);
+
+        // 3. Complex linalg_eigh (uplo L & U, real ascending eigenvalues, diag imag ignored, 80x80, decoupled multi-scale)
+        for uplo in ["L", "U"] {
+            let eigh_node = make_complex_node(
+                "linalg_eigh",
+                1,
+                out_slots(2),
+                vec![("uplo", Attribute::String(uplo.into()))],
+            );
+            for (dtype, tol) in [(DataType::Float64, 1e-11), (DataType::Float32, 2e-4)] {
+                let batch = 3;
+                let n = 10;
+                let mut raw = Vec::new();
+                for b in 0..batch {
+                    let mut h = gen_hpd(2600 + b as u64, n);
+                    // Put garbage in the unread triangle and nonzero imaginary on diagonal.
+                    for r in 0..n {
+                        h[r * n + r].1 = 42.0;
+                        for c in 0..n {
+                            if (uplo == "L" && r < c) || (uplo == "U" && r > c) {
+                                h[r * n + c] = (99.0, -77.0);
+                            }
+                        }
+                    }
+                    raw.extend(h);
+                }
+                let a = owned_complex(dtype, &[batch, n, n, 2], &raw);
+                let a_q = to_c64_vec(&a);
+                let mut outs = [
+                    poisoned_output(dtype, &[batch, n]), // REAL w, NO trailing 2
+                    poisoned_output(dtype, &[batch, n, n, 2]),
+                ];
+                run_op(&ep, &eigh_node, &[&a], &mut outs).unwrap();
+                let w_all = to_f64_vec(&outs[0]);
+                let v_all = to_c64_vec(&outs[1]);
+                for b in 0..batch {
+                    let wb = &w_all[b * n..(b + 1) * n];
+                    let vb = &v_all[b * n * n..(b + 1) * n * n];
+                    let aq = &a_q[b * n * n..(b + 1) * n * n];
+                    let mut h_ref = vec![(0.0, 0.0); n * n];
+                    for r in 0..n {
+                        h_ref[r * n + r] = (aq[r * n + r].0, 0.0);
+                        for c in 0..r {
+                            let val = if uplo == "L" {
+                                aq[r * n + c]
+                            } else {
+                                cconj(aq[c * n + r])
+                            };
+                            h_ref[r * n + c] = val;
+                            h_ref[c * n + r] = cconj(val);
+                        }
+                    }
+                    for i in 0..n - 1 {
+                        assert!(wb[i] <= wb[i + 1] + tol);
+                    }
+                    let vh = cconj_transpose(vb, n, n);
+                    assert!(
+                        cmax_eye_err(&cmatmul(&vh, vb, n, n, n), n) <= tol,
+                        "complex eigh {uplo} {dtype:?} V^H V != I"
+                    );
+                    let mut vw = vec![(0.0, 0.0); n * n];
+                    for r in 0..n {
+                        for c in 0..n {
+                            vw[r * n + c] = (vb[r * n + c].0 * wb[c], vb[r * n + c].1 * wb[c]);
+                        }
+                    }
+                    assert!(
+                        cmax_abs_diff(&cmatmul(&vw, &vh, n, n, n), &h_ref) <= tol,
+                        "complex eigh {uplo} {dtype:?} V W V^H != A"
+                    );
+                }
+            }
+        }
+
+        // Decoupled multi-scale Hermitian block in f32: diag(1e30, [[0, 1e-20i], [-1e-20i, 0]]).
+        let eigh_l = make_complex_node("linalg_eigh", 1, out_slots(2), vec![]);
+        let a_multi = owned_complex(
+            DataType::Float32,
+            &[3, 3, 2],
+            &[
+                (1e30, 0.0),
+                (0.0, 0.0),
+                (0.0, 0.0),
+                (0.0, 0.0),
+                (0.0, 0.0),
+                (0.0, 1e-20),
+                (0.0, 0.0),
+                (0.0, -1e-20),
+                (0.0, 0.0),
+            ],
+        );
+        let mut outs_m = [
+            poisoned_output(DataType::Float32, &[3]),
+            poisoned_output(DataType::Float32, &[3, 3, 2]),
+        ];
+        run_op(&ep, &eigh_l, &[&a_multi], &mut outs_m).unwrap();
+        let w_m = outs_m[0].to_f32();
+        assert!((w_m[0] + 1e-20).abs() / 1e-20 < 1e-5, "{w_m:?}");
+        assert!((w_m[1] - 1e-20).abs() / 1e-20 < 1e-5, "{w_m:?}");
+        assert!((w_m[2] - 1e30).abs() / 1e30 < 1e-5, "{w_m:?}");
+
+        // Large 80x80 complex Hermitian Eigh (blocked ZLATRD path).
+        let h80 = gen_hpd(2650, 80);
+        let ah80 = owned_complex(DataType::Float64, &[80, 80, 2], &h80);
+        let mut outs80 = [
+            poisoned_output(DataType::Float64, &[80]),
+            poisoned_output(DataType::Float64, &[80, 80, 2]),
+        ];
+        run_op(&ep, &eigh_l, &[&ah80], &mut outs80).unwrap();
+        let w80 = outs80[0].to_f64();
+        let v80 = to_c64_vec(&outs80[1]);
+        let vh80 = cconj_transpose(&v80, 80, 80);
+        let mut vw80 = vec![(0.0, 0.0); 80 * 80];
+        for r in 0..80 {
+            for c in 0..80 {
+                vw80[r * 80 + c] = (v80[r * 80 + c].0 * w80[c], v80[r * 80 + c].1 * w80[c]);
+            }
+        }
+        assert!(cmax_abs_diff(&cmatmul(&vw80, &vh80, 80, 80, 80), &h80) < 1e-10);
+
+        // 4. supports_op rejections for complex=1 (f16/bf16, trailing dim != 2, rank < 3)
+        let inv_c = make_complex_node("linalg_inv", 1, out_slots(1), vec![]);
+        assert!(
+            !ep.supports_op(
+                &inv_c,
+                1,
+                &[static_shape([3, 3, 2])],
+                &[DataType::Float16],
+                &[]
+            )
+            .is_supported()
+        );
+        assert!(
+            !ep.supports_op(
+                &inv_c,
+                1,
+                &[static_shape([3, 3, 3])],
+                &[DataType::Float32],
+                &[]
+            )
+            .is_supported()
+        );
+        assert!(
+            !ep.supports_op(
+                &inv_c,
+                1,
+                &[static_shape([3, 3])],
+                &[DataType::Float32],
+                &[]
+            )
+            .is_supported()
+        );
+    });
+}
+
+#[test]
+fn complex_extreme_scaling_nan_and_cholesky_regressions() {
+    let ep = CpuExecutionProvider::new().unwrap();
+
+    // 1. Complex division / 1x1 inverse of 1e308 + 1e308i returns exact 5e-309 - 5e-309i (not 0).
+    let inv_node = make_complex_node("linalg_inv", 1, out_slots(1), vec![]);
+    let huge = owned_complex(DataType::Float64, &[1, 1, 2], &[(1e308, 1e308)]);
+    let mut inv_out = [poisoned_output(DataType::Float64, &[1, 1, 2])];
+    run_op(&ep, &inv_node, &[&huge], &mut inv_out).unwrap();
+    let inv_c = to_c64_vec(&inv_out[0]);
+    assert!(
+        (inv_c[0].0 - 5e-309).abs() <= 1e-320 && (inv_c[0].1 + 5e-309).abs() <= 1e-320,
+        "1/(1e308+1e308i) got {:?}",
+        inv_c[0]
+    );
+
+    // 2. Complex Householder tail norm: SVD of [[1, 1], [1e-200, 0]] preserves 7.071e-201.
+    let svd_node = make_complex_node("linalg_svd", 1, out_slots(3), vec![]);
+    let graded = owned_complex(
+        DataType::Float64,
+        &[2, 2, 2],
+        &[(1.0, 0.0), (1.0, 0.0), (1e-200, 0.0), (0.0, 0.0)],
+    );
+    let mut svd_outs = [
+        poisoned_output(DataType::Float64, &[2, 2, 2]),
+        poisoned_output(DataType::Float64, &[2]),
+        poisoned_output(DataType::Float64, &[2, 2, 2]),
+    ];
+    run_op(&ep, &svd_node, &[&graded], &mut svd_outs).unwrap();
+    let s = svd_outs[1].to_f64();
+    let want_s1 = 1e-200 / std::f64::consts::SQRT_2;
+    assert!(
+        (s[0] - std::f64::consts::SQRT_2).abs() <= 1e-12
+            && (s[1] - want_s1).abs() / want_s1 <= 1e-10,
+        "graded complex SVD S={s:?}, want S[1]={want_s1}"
+    );
+
+    // 3. Blocked 65x65 complex Cholesky with NaN ONLY in imaginary lane of diagonal [64, 64]
+    //    must report info = 65 (not clear the NaN during rank-k update).
+    for upper in [0i64, 1] {
+        let chol_node = make_complex_node(
+            "linalg_cholesky_ex",
+            1,
+            out_slots(2),
+            vec![("upper", Attribute::Int(upper))],
+        );
+        let n = 65usize;
+        let mut h = vec![(0.0, 0.0); n * n];
+        for i in 0..n {
+            h[i * n + i] = (1.0, 0.0);
+        }
+        h[(n - 1) * n + (n - 1)].1 = f64::NAN;
+        let a = owned_complex(DataType::Float64, &[n, n, 2], &h);
+        let mut outs = [
+            poisoned_output(DataType::Float64, &[n, n, 2]),
+            Owned::i32(&[], &[-1]),
+        ];
+        run_op(&ep, &chol_node, &[&a], &mut outs).unwrap();
+        assert_eq!(
+            outs[1].to_i32()[0],
+            65,
+            "65x65 Cholesky upper={upper} erased NaN in diagonal[64].im"
+        );
+    }
+
+    // 4. Failed complex Cholesky with info bound zeroes the unused triangle (matching PyTorch).
+    for upper in [0i64, 1] {
+        let chol_node = make_complex_node(
+            "linalg_cholesky_ex",
+            1,
+            out_slots(2),
+            vec![("upper", Attribute::Int(upper))],
+        );
+        let a = owned_complex(
+            DataType::Float64,
+            &[2, 2, 2],
+            &[(1.0, 0.0), (2.0, 3.0), (2.0, -3.0), (1.0, 0.0)],
+        );
+        let mut outs = [
+            poisoned_output(DataType::Float64, &[2, 2, 2]),
+            Owned::i32(&[], &[-1]),
+        ];
+        run_op(&ep, &chol_node, &[&a], &mut outs).unwrap();
+        assert_eq!(outs[1].to_i32()[0], 2);
+        let l = to_c64_vec(&outs[0]);
+        let off = if upper == 0 { l[1] } else { l[2] };
+        assert_eq!(
+            off,
+            (0.0, 0.0),
+            "failed Cholesky upper={upper} did not zero unused triangle: {l:?}"
+        );
+    }
+
+    // 5. Complex triangular solve with structural zero + Inf must not produce NaN.
+    let trsm_node = make_complex_node(
+        "linalg_solve_triangular",
+        2,
+        out_slots(1),
+        vec![
+            ("upper", Attribute::Int(1)),
+            ("left", Attribute::Int(0)),
+            ("unitriangular", Attribute::Int(1)),
+        ],
+    );
+    let eye2 = owned_complex(
+        DataType::Float64,
+        &[2, 2, 2],
+        &[(1.0, 0.0), (0.0, 0.0), (0.0, 0.0), (1.0, 0.0)],
+    );
+    let b_inf = owned_complex(
+        DataType::Float64,
+        &[1, 2, 2],
+        &[(f64::INFINITY, 0.0), (1.0, 0.0)],
+    );
+    let mut x_out = [poisoned_output(DataType::Float64, &[1, 2, 2])];
+    run_op(&ep, &trsm_node, &[&eye2, &b_inf], &mut x_out).unwrap();
+    let x = to_c64_vec(&x_out[0]);
+    assert!(x[0].0.is_infinite() && x[1] == (1.0, 0.0), "got {x:?}");
+
+    // 6. Wide dynamic-range diag(1e300, 1e-100) preserved in QR, Eigh, and Chan R-SVD.
+    let qr_node = make_complex_node("linalg_qr", 1, out_slots(2), vec![]);
+    let wide2 = owned_complex(
+        DataType::Float64,
+        &[2, 2, 2],
+        &[(1e300, 0.0), (0.0, 0.0), (0.0, 0.0), (1e-100, 0.0)],
+    );
+    let mut qr_outs = [
+        poisoned_output(DataType::Float64, &[2, 2, 2]),
+        poisoned_output(DataType::Float64, &[2, 2, 2]),
+    ];
+    run_op(&ep, &qr_node, &[&wide2], &mut qr_outs).unwrap();
+    let r2 = to_c64_vec(&qr_outs[1]);
+    let r11 = r2[3].0.hypot(r2[3].1);
+    assert!(
+        (r11 - 1e-100).abs() / 1e-100 <= 1e-12,
+        "wide QR lost 1e-100: R={r2:?}"
+    );
+
+    let eigh_node = make_complex_node("linalg_eigh", 1, out_slots(2), vec![]);
+    let wide_eigh = owned_complex(
+        DataType::Float64,
+        &[2, 2, 2],
+        &[(1e300, 0.0), (1e-200, 0.0), (1e-200, 0.0), (1e-100, 0.0)],
+    );
+    let mut eigh_outs = [
+        poisoned_output(DataType::Float64, &[2]),
+        poisoned_output(DataType::Float64, &[2, 2, 2]),
+    ];
+    run_op(&ep, &eigh_node, &[&wide_eigh], &mut eigh_outs).unwrap();
+    let ew = eigh_outs[0].to_f64();
+    assert!(
+        (ew[0] - 1e-100).abs() / 1e-100 <= 1e-12 && (ew[1] - 1e300).abs() / 1e300 <= 1e-12,
+        "wide Eigh lost 1e-100: {ew:?}"
+    );
+
+    // 33x16 padded diagonal exercises Chan R-SVD (`m > 2*n && n >= 16`).
+    let mut chan = vec![(0.0, 0.0); 33 * 16];
+    chan[0] = (1e300, 0.0);
+    for i in 1..15 {
+        chan[i * 16 + i] = (1.0, 0.0);
+    }
+    chan[15 * 16 + 15] = (1e-100, 0.0);
+    let chan_t = owned_complex(DataType::Float64, &[33, 16, 2], &chan);
+    let svd_s_only = make_complex_node(
+        "linalg_svd",
+        1,
+        vec![None, Some(ValueId(10)), None],
+        vec![("compute_uv", Attribute::Int(0))],
+    );
+    let mut chan_out = [poisoned_output(DataType::Float64, &[16])];
+    run_op(&ep, &svd_s_only, &[&chan_t], &mut chan_out).unwrap();
+    let cs = chan_out[0].to_f64();
+    assert!(
+        (cs[0] - 1e300).abs() / 1e300 <= 1e-12 && (cs[15] - 1e-100).abs() / 1e-100 <= 1e-12,
+        "wide Chan SVD lost 1e-100: S[0]={}, S[15]={}",
+        cs[0],
+        cs[15]
+    );
+
+    // 7. 1x1 complex QR of [NaN + 0i] preserves NaN in R[0,0] instead of zero.
+    let nan1 = owned_complex(DataType::Float64, &[1, 1, 2], &[(f64::NAN, 0.0)]);
+    let mut qr_nan_outs = [
+        poisoned_output(DataType::Float64, &[1, 1, 2]),
+        poisoned_output(DataType::Float64, &[1, 1, 2]),
+    ];
+    run_op(&ep, &qr_node, &[&nan1], &mut qr_nan_outs).unwrap();
+    let r_nan = to_c64_vec(&qr_nan_outs[1]);
+    assert!(
+        r_nan[0].0.is_nan(),
+        "1x1 complex QR collapsed NaN to {:?}",
+        r_nan[0]
+    );
+}

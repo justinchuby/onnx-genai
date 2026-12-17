@@ -969,6 +969,145 @@ fn torch_aten_linalg_ops_infer_shapes_and_validate_contracts() {
 }
 
 #[test]
+fn torch_aten_complex_linalg_ops_infer_shapes_and_reject_invalid() {
+    let domain = "pkg.torch.aten";
+    let with_complex = |mut n: Node| {
+        n.attributes.insert("complex".into(), Attribute::Int(1));
+        n
+    };
+
+    // linalg_inv (complex64 & complex128; reject f16/bf16 and trailing dim != 2)
+    let inv = with_complex(with_domain(node("linalg_inv", 1, 1), domain));
+    for dtype in [DataType::Float32, DataType::Float64] {
+        let shape = vec![sym(1), c(4), c(4), c(2)];
+        let out = run(&inv, vec![tin(dtype, shape.clone())], 1);
+        assert_eq!(out_shape(&out), shape);
+        assert_eq!(out_dtype(&out), dtype);
+    }
+    assert!(
+        try_run(
+            &inv,
+            vec![tin(DataType::Float16, vec![c(4), c(4), c(2)])],
+            1
+        )
+        .is_err()
+    );
+    assert!(try_run(&inv, vec![f32in(vec![c(4), c(4), c(3)])], 1).is_err());
+    assert!(try_run(&inv, vec![f32in(vec![c(4), c(4)])], 1).is_err());
+
+    // linalg_cholesky_ex: A[B, N, N, 2] -> (L[B, N, N, 2], info[B])
+    let chol = with_complex(with_domain(node("linalg_cholesky_ex", 1, 2), domain));
+    let out = run(
+        &chol,
+        vec![tin(DataType::Float64, vec![sym(1), c(4), c(4), c(2)])],
+        1,
+    );
+    assert_eq!(
+        out[0].type_info.as_ref().unwrap().shape,
+        vec![sym(1), c(4), c(4), c(2)]
+    );
+    assert_eq!(out[1].type_info.as_ref().unwrap().shape, vec![sym(1)]);
+    assert_eq!(out[1].type_info.as_ref().unwrap().dtype, DataType::Int32);
+
+    // linalg_solve_triangular: A[1, 4, 4, 2], B[3, 4, 2, 2] -> X[3, 4, 2, 2]
+    let trsm = with_complex(with_domain(node("linalg_solve_triangular", 2, 1), domain));
+    let out = run(
+        &trsm,
+        vec![
+            f32in(vec![c(1), c(4), c(4), c(2)]),
+            f32in(vec![c(3), c(4), c(2), c(2)]),
+        ],
+        1,
+    );
+    assert_eq!(out_shape(&out), vec![c(3), c(4), c(2), c(2)]);
+
+    // linalg_lu_factor_ex: A[2, 5, 3, 2] -> (LU[2, 5, 3, 2], pivots[2, 3], info[2])
+    let lu = with_complex(with_domain(node("linalg_lu_factor_ex", 1, 3), domain));
+    let out = run(&lu, vec![f32in(vec![c(2), c(5), c(3), c(2)])], 1);
+    assert_eq!(
+        out[0].type_info.as_ref().unwrap().shape,
+        vec![c(2), c(5), c(3), c(2)]
+    );
+    assert_eq!(out[1].type_info.as_ref().unwrap().shape, vec![c(2), c(3)]);
+    assert_eq!(out[1].type_info.as_ref().unwrap().dtype, DataType::Int32);
+    assert_eq!(out[2].type_info.as_ref().unwrap().shape, vec![c(2)]);
+
+    // linalg_lu_solve: LU[4, 4, 2], pivots[4], B[3, 4, 2, 2] -> X[3, 4, 2, 2]
+    let lusolve = with_complex(with_domain(node("linalg_lu_solve", 3, 1), domain));
+    let out = run(
+        &lusolve,
+        vec![
+            f32in(vec![c(4), c(4), c(2)]),
+            tin(DataType::Int32, vec![c(4)]),
+            f32in(vec![c(3), c(4), c(2), c(2)]),
+        ],
+        1,
+    );
+    assert_eq!(out_shape(&out), vec![c(3), c(4), c(2), c(2)]);
+
+    // linalg_qr: reduced / complete / r
+    let qr_red = with_complex(with_domain(node("linalg_qr", 1, 2), domain));
+    let out = run(&qr_red, vec![f32in(vec![c(2), c(5), c(3), c(2)])], 1);
+    assert_eq!(
+        out[0].type_info.as_ref().unwrap().shape,
+        vec![c(2), c(5), c(3), c(2)]
+    );
+    assert_eq!(
+        out[1].type_info.as_ref().unwrap().shape,
+        vec![c(2), c(3), c(3), c(2)]
+    );
+
+    let mut qr_r = with_complex(with_domain(node("linalg_qr", 1, 2), domain));
+    qr_r.attributes
+        .insert("mode".into(), Attribute::String("r".into()));
+    let out = run(&qr_r, vec![f32in(vec![c(2), c(5), c(3), c(2)])], 1);
+    assert_eq!(
+        out[0].type_info.as_ref().unwrap().shape,
+        vec![c(2), c(0), c(0), c(2)]
+    );
+    assert_eq!(
+        out[1].type_info.as_ref().unwrap().shape,
+        vec![c(2), c(3), c(3), c(2)]
+    );
+
+    // linalg_svd: U[..., M, K_u, 2], S[..., K] (REAL, no trailing 2), Vh[..., K_v, N, 2]
+    let svd_full = with_complex(with_domain(node("linalg_svd", 1, 3), domain));
+    let out = run(&svd_full, vec![f32in(vec![c(2), c(5), c(3), c(2)])], 1);
+    assert_eq!(
+        out[0].type_info.as_ref().unwrap().shape,
+        vec![c(2), c(5), c(5), c(2)]
+    );
+    assert_eq!(out[1].type_info.as_ref().unwrap().shape, vec![c(2), c(3)]);
+    assert_eq!(out[1].type_info.as_ref().unwrap().dtype, DataType::Float32);
+    assert_eq!(
+        out[2].type_info.as_ref().unwrap().shape,
+        vec![c(2), c(3), c(3), c(2)]
+    );
+
+    let mut svd_vals = with_complex(with_domain(node("linalg_svd", 1, 1), domain));
+    svd_vals
+        .attributes
+        .insert("compute_uv".into(), Attribute::Int(0));
+    let out = run(&svd_vals, vec![f32in(vec![c(2), c(3), c(5), c(2)])], 1);
+    assert_eq!(out_shape(&out), vec![c(2), c(3)]);
+
+    // linalg_eigh: w[..., N] (REAL, no trailing 2), V[..., N, N, 2]
+    let eigh = with_complex(with_domain(node("linalg_eigh", 1, 2), domain));
+    let out = run(
+        &eigh,
+        vec![tin(DataType::Float64, vec![c(2), c(4), c(4), c(2)])],
+        1,
+    );
+    assert_eq!(out[0].type_info.as_ref().unwrap().shape, vec![c(2), c(4)]);
+    assert_eq!(out[0].type_info.as_ref().unwrap().dtype, DataType::Float64);
+    assert_eq!(
+        out[1].type_info.as_ref().unwrap().shape,
+        vec![c(2), c(4), c(4), c(2)]
+    );
+    assert_eq!(out[1].type_info.as_ref().unwrap().dtype, DataType::Float64);
+}
+
+#[test]
 fn packed_ssm_shapes_preserve_tokens_and_compact_state_geometry() {
     let mut conv = node("VarlenCausalConvWithState", 6, 3);
     conv.set_domain("com.microsoft");

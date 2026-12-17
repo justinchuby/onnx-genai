@@ -6060,6 +6060,533 @@ fn torch_aten_linalg_ops_cuda_parity_matches_cpu() {
 
 #[cfg_attr(not(feature = "gpu-tests"), ignore = "requires CUDA device")]
 #[test]
+fn torch_aten_complex_linalg_ops_cuda_parity_matches_cpu() {
+    use onnx_runtime_ir::linalg_ops::TORCH_ATEN_DOMAIN;
+
+    let ep = require_cuda();
+
+    let encode_typed = |dtype: DataType, shape: &[usize], vals: &[f64]| -> Tensor {
+        match dtype {
+            DataType::Float64 => input(dtype, shape, vals),
+            DataType::Float32 => {
+                let f32s: Vec<f32> = vals.iter().map(|&v| v as f32).collect();
+                float_input(dtype, shape, &f32s)
+            }
+            other => panic!("unexpected complex storage dtype {other:?}"),
+        }
+    };
+    let decode_f64 = |bytes: &[u8], dtype: DataType| -> Vec<f64> {
+        match dtype {
+            DataType::Float64 => bytes
+                .chunks_exact(8)
+                .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+                .collect(),
+            DataType::Float32 => decode_floats(bytes, dtype)
+                .into_iter()
+                .map(f64::from)
+                .collect(),
+            other => panic!("unexpected complex storage dtype {other:?}"),
+        }
+    };
+    let tol_for = |dtype: DataType| -> f64 {
+        match dtype {
+            DataType::Float64 => 1e-10,
+            DataType::Float32 => 5e-4,
+            _ => 0.0,
+        }
+    };
+    let assert_f64_close = |label: &str, got: &[f64], want: &[f64], tol: f64| {
+        assert_eq!(got.len(), want.len(), "{label}: length mismatch");
+        for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+            assert!(
+                (g - w).abs() <= tol,
+                "{label}[{i}]: got {g}, want {w}, diff {} > tol {tol}",
+                (g - w).abs()
+            );
+        }
+    };
+    let cmatmul = |a: &[f64], b: &[f64], m: usize, k: usize, n: usize| -> Vec<f64> {
+        let mut out = vec![0.0; m * n * 2];
+        for r in 0..m {
+            for c in 0..n {
+                let (mut sr, mut si) = (0.0, 0.0);
+                for p in 0..k {
+                    let ar = a[(r * k + p) * 2];
+                    let ai = a[(r * k + p) * 2 + 1];
+                    let br = b[(p * n + c) * 2];
+                    let bi = b[(p * n + c) * 2 + 1];
+                    sr += ar * br - ai * bi;
+                    si += ar * bi + ai * br;
+                }
+                out[(r * n + c) * 2] = sr;
+                out[(r * n + c) * 2 + 1] = si;
+            }
+        }
+        out
+    };
+    let cconj_t = |a: &[f64], m: usize, n: usize| -> Vec<f64> {
+        let mut out = vec![0.0; m * n * 2];
+        for r in 0..m {
+            for c in 0..n {
+                out[(c * m + r) * 2] = a[(r * n + c) * 2];
+                out[(c * m + r) * 2 + 1] = -a[(r * n + c) * 2 + 1];
+            }
+        }
+        out
+    };
+    let c_eye = |n: usize| -> Vec<f64> {
+        let mut out = vec![0.0; n * n * 2];
+        for i in 0..n {
+            out[(i * n + i) * 2] = 1.0;
+        }
+        out
+    };
+
+    let c_dtypes = [DataType::Float32, DataType::Float64];
+
+    // 1. Complex linalg_inv (batched 2x3x3, empty, singular/NaN errors)
+    let c_inv_data: Vec<f64> = vec![
+        // batch 0 (3x3 complex)
+        4.0, 1.0, 0.5, -0.25, -0.5, 0.75, 0.25, 0.5, 3.0, -1.0, 0.5, 0.25, -0.5, 0.25, 0.25, -0.5,
+        2.5, 0.5, // batch 1 (3x3 complex)
+        2.0, -0.5, -0.5, 0.75, 0.25, 0.25, 0.5, -0.25, 3.5, 0.5, -0.5, 0.5, -0.25, 0.5, 0.5, 0.25,
+        4.0, -0.75,
+    ];
+    for dtype in c_dtypes {
+        let a = encode_typed(dtype, &[2, 3, 3, 2], &c_inv_data);
+        let attrs = [("complex", Attribute::Int(1))];
+        let cuda = run_cuda(
+            &ep,
+            "linalg_inv",
+            TORCH_ATEN_DOMAIN,
+            1,
+            &[a.clone()],
+            &[(dtype, vec![2, 3, 3, 2])],
+            &attrs,
+        );
+        let cpu = run_cpu(
+            "linalg_inv",
+            TORCH_ATEN_DOMAIN,
+            1,
+            &[a],
+            &[(dtype, vec![2, 3, 3, 2])],
+            &attrs,
+        );
+        assert_f64_close(
+            &format!("complex linalg_inv[{dtype:?}]"),
+            &decode_f64(&cuda[0], dtype),
+            &decode_f64(&cpu[0], dtype),
+            tol_for(dtype),
+        );
+    }
+    let empty_cinv = run_cuda(
+        &ep,
+        "linalg_inv",
+        TORCH_ATEN_DOMAIN,
+        1,
+        &[input::<f32>(DataType::Float32, &[2, 0, 0, 2], &[])],
+        &[(DataType::Float32, vec![2, 0, 0, 2])],
+        &[("complex", Attribute::Int(1))],
+    );
+    assert!(empty_cinv[0].is_empty());
+    assert!(
+        common::try_run_cuda(
+            &ep,
+            "linalg_inv",
+            TORCH_ATEN_DOMAIN,
+            1,
+            &[float_input(
+                DataType::Float32,
+                &[2, 2, 2],
+                &[1., 1., 2., 2., 2., 2., 4., 4.]
+            )],
+            &[(DataType::Float32, vec![2, 2, 2])],
+            &[("complex", Attribute::Int(1))],
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("singular")
+    );
+
+    // 2. Complex linalg_cholesky_ex (HPD lower & upper, non-HPD info/error)
+    let hpd_data: Vec<f64> = vec![
+        // batch 0: Hermitian positive definite
+        5.0, 0.0, 1.0, -1.5, 0.5, 0.25, 1.0, 1.5, 6.0, 0.0, -0.5, 0.75, 0.5, -0.25, -0.5, -0.75,
+        4.5, 0.0, // batch 1
+        4.0, 0.0, -0.5, 0.5, 0.25, -0.5, -0.5, -0.5, 5.0, 0.0, 0.5, -0.25, 0.25, 0.5, 0.5, 0.25,
+        6.0, 0.0,
+    ];
+    for dtype in c_dtypes {
+        for upper in [0i64, 1] {
+            let a = encode_typed(dtype, &[2, 3, 3, 2], &hpd_data);
+            let attrs = [
+                ("upper", Attribute::Int(upper)),
+                ("complex", Attribute::Int(1)),
+            ];
+            let outs = [(dtype, vec![2, 3, 3, 2]), (DataType::Int32, vec![2])];
+            let cuda = run_cuda(
+                &ep,
+                "linalg_cholesky_ex",
+                TORCH_ATEN_DOMAIN,
+                1,
+                &[a.clone()],
+                &outs,
+                &attrs,
+            );
+            let cpu = run_cpu(
+                "linalg_cholesky_ex",
+                TORCH_ATEN_DOMAIN,
+                1,
+                &[a],
+                &outs,
+                &attrs,
+            );
+            assert_eq!(cuda[1], cpu[1]);
+            assert_f64_close(
+                &format!("complex cholesky[{dtype:?},upper={upper}]"),
+                &decode_f64(&cuda[0], dtype),
+                &decode_f64(&cpu[0], dtype),
+                tol_for(dtype),
+            );
+        }
+    }
+    let non_hpd = float_input(
+        DataType::Float32,
+        &[2, 2, 2],
+        &[1.0, 0.0, 2.0, -1.0, 2.0, 1.0, 1.0, 0.0],
+    );
+    let non_hpd_info = run_cuda(
+        &ep,
+        "linalg_cholesky_ex",
+        TORCH_ATEN_DOMAIN,
+        1,
+        &[non_hpd.clone()],
+        &[
+            (DataType::Float32, vec![2, 2, 2]),
+            (DataType::Int32, vec![]),
+        ],
+        &[("complex", Attribute::Int(1))],
+    );
+    assert_eq!(non_hpd_info[1], common::raw(&[2i32]));
+    assert!(
+        common::try_run_cuda(
+            &ep,
+            "linalg_cholesky_ex",
+            TORCH_ATEN_DOMAIN,
+            1,
+            &[non_hpd],
+            &[(DataType::Float32, vec![2, 2, 2])],
+            &[("complex", Attribute::Int(1))],
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("not positive definite")
+    );
+
+    // 3. Complex linalg_solve_triangular (all 8 modes)
+    let tri_b_data: Vec<f64> = vec![
+        1.0, -0.5, 2.0, 0.25, -1.0, 0.75, 0.5, -1.0, 1.5, 0.5, -0.25, 0.5, // batch 0
+        0.25, 1.0, -0.5, -0.25, 2.0, -0.5, -1.5, 0.25, 0.75, -0.75, 1.0, 0.5, // batch 1
+    ];
+    for dtype in c_dtypes {
+        for upper in [0i64, 1] {
+            for left in [0i64, 1] {
+                for unitriangular in [0i64, 1] {
+                    let a = encode_typed(dtype, &[2, 3, 3, 2], &c_inv_data);
+                    let b_shape = if left == 1 {
+                        vec![2, 3, 2, 2]
+                    } else {
+                        vec![2, 2, 3, 2]
+                    };
+                    let b = encode_typed(dtype, &b_shape, &tri_b_data);
+                    let attrs = [
+                        ("upper", Attribute::Int(upper)),
+                        ("left", Attribute::Int(left)),
+                        ("unitriangular", Attribute::Int(unitriangular)),
+                        ("complex", Attribute::Int(1)),
+                    ];
+                    let cuda = run_cuda(
+                        &ep,
+                        "linalg_solve_triangular",
+                        TORCH_ATEN_DOMAIN,
+                        1,
+                        &[a.clone(), b.clone()],
+                        &[(dtype, b_shape.clone())],
+                        &attrs,
+                    );
+                    let cpu = run_cpu(
+                        "linalg_solve_triangular",
+                        TORCH_ATEN_DOMAIN,
+                        1,
+                        &[a, b],
+                        &[(dtype, b_shape)],
+                        &attrs,
+                    );
+                    assert_f64_close(
+                        &format!("complex trsm[{dtype:?},u={upper},l={left},unit={unitriangular}]"),
+                        &decode_f64(&cuda[0], dtype),
+                        &decode_f64(&cpu[0], dtype),
+                        tol_for(dtype) * 2.0,
+                    );
+                }
+            }
+        }
+    }
+
+    // 4 & 5. Complex linalg_lu_factor_ex + linalg_lu_solve (left=0/1, adjoint=0/1 conjugate transpose)
+    for dtype in c_dtypes {
+        let a = encode_typed(dtype, &[2, 3, 3, 2], &c_inv_data);
+        let lu_outs = [
+            (dtype, vec![2, 3, 3, 2]),
+            (DataType::Int32, vec![2, 3]),
+            (DataType::Int32, vec![2]),
+        ];
+        let c_attr = [("complex", Attribute::Int(1))];
+        let lu_cuda = run_cuda(
+            &ep,
+            "linalg_lu_factor_ex",
+            TORCH_ATEN_DOMAIN,
+            1,
+            &[a.clone()],
+            &lu_outs,
+            &c_attr,
+        );
+        let lu_cpu = run_cpu(
+            "linalg_lu_factor_ex",
+            TORCH_ATEN_DOMAIN,
+            1,
+            &[a],
+            &lu_outs,
+            &c_attr,
+        );
+        assert_eq!(lu_cuda[1], lu_cpu[1]);
+        assert_eq!(lu_cuda[2], lu_cpu[2]);
+        assert_f64_close(
+            &format!("complex lu_factor[{dtype:?}]"),
+            &decode_f64(&lu_cuda[0], dtype),
+            &decode_f64(&lu_cpu[0], dtype),
+            tol_for(dtype),
+        );
+
+        let lu_tensor = Tensor {
+            dtype,
+            shape: vec![2, 3, 3, 2],
+            bytes: lu_cuda[0].clone(),
+            absent: false,
+        };
+        let piv_tensor = Tensor {
+            dtype: DataType::Int32,
+            shape: vec![2, 3],
+            bytes: lu_cuda[1].clone(),
+            absent: false,
+        };
+        for left in [0i64, 1] {
+            for adjoint in [0i64, 1] {
+                let b_shape = if left == 1 {
+                    vec![2, 3, 2, 2]
+                } else {
+                    vec![2, 2, 3, 2]
+                };
+                let b = encode_typed(dtype, &b_shape, &tri_b_data);
+                let attrs = [
+                    ("left", Attribute::Int(left)),
+                    ("adjoint", Attribute::Int(adjoint)),
+                    ("complex", Attribute::Int(1)),
+                ];
+                let x_cuda = run_cuda(
+                    &ep,
+                    "linalg_lu_solve",
+                    TORCH_ATEN_DOMAIN,
+                    1,
+                    &[lu_tensor.clone(), piv_tensor.clone(), b.clone()],
+                    &[(dtype, b_shape.clone())],
+                    &attrs,
+                );
+                let x_cpu = run_cpu(
+                    "linalg_lu_solve",
+                    TORCH_ATEN_DOMAIN,
+                    1,
+                    &[lu_tensor.clone(), piv_tensor.clone(), b],
+                    &[(dtype, b_shape)],
+                    &attrs,
+                );
+                assert_f64_close(
+                    &format!("complex lu_solve[{dtype:?},left={left},adj={adjoint}]"),
+                    &decode_f64(&x_cuda[0], dtype),
+                    &decode_f64(&x_cpu[0], dtype),
+                    tol_for(dtype) * 2.0,
+                );
+            }
+        }
+    }
+
+    // 6. Complex linalg_qr (rectangular 4x3 reduced + complete, Q^H Q = I & Q R = A)
+    let rect_data: Vec<f64> = (0..24)
+        .map(|i| ((i as f64) * 0.73 + 0.5).sin() * 2.0)
+        .collect();
+    for dtype in c_dtypes {
+        for mode in ["reduced", "complete"] {
+            let k = if mode == "complete" { 4 } else { 3 };
+            let a = encode_typed(dtype, &[4, 3, 2], &rect_data);
+            let outs = [(dtype, vec![4, k, 2]), (dtype, vec![k, 3, 2])];
+            let attrs = [
+                ("mode", Attribute::String(mode.into())),
+                ("complex", Attribute::Int(1)),
+            ];
+            let cuda = run_cuda(
+                &ep,
+                "linalg_qr",
+                TORCH_ATEN_DOMAIN,
+                1,
+                &[a.clone()],
+                &outs,
+                &attrs,
+            );
+            let q = decode_f64(&cuda[0], dtype);
+            let r = decode_f64(&cuda[1], dtype);
+            let qh_q = cmatmul(&cconj_t(&q, 4, k), &q, k, 4, k);
+            assert_f64_close(
+                &format!("complex qr[{dtype:?},{mode}] Q^H Q"),
+                &qh_q,
+                &c_eye(k),
+                tol_for(dtype) * 3.0,
+            );
+            let qr = cmatmul(&q, &r, 4, k, 3);
+            assert_f64_close(
+                &format!("complex qr[{dtype:?},{mode}] Q R"),
+                &qr,
+                &decode_f64(&a.bytes, dtype),
+                tol_for(dtype) * 3.0,
+            );
+        }
+    }
+
+    // 7. Complex linalg_svd (rectangular 4x3 and 3x4, real S, unitary U/Vh, U diag(S) Vh = A)
+    for dtype in c_dtypes {
+        for (m, n) in [(4usize, 3usize), (3, 4)] {
+            let k = m.min(n);
+            let a = encode_typed(dtype, &[m, n, 2], &rect_data);
+            let outs = [
+                (dtype, vec![m, k, 2]),
+                (dtype, vec![k]),
+                (dtype, vec![k, n, 2]),
+            ];
+            let attrs = [
+                ("full_matrices", Attribute::Int(0)),
+                ("compute_uv", Attribute::Int(1)),
+                ("complex", Attribute::Int(1)),
+            ];
+            let cuda = run_cuda(
+                &ep,
+                "linalg_svd",
+                TORCH_ATEN_DOMAIN,
+                1,
+                &[a.clone()],
+                &outs,
+                &attrs,
+            );
+            let cpu = run_cpu(
+                "linalg_svd",
+                TORCH_ATEN_DOMAIN,
+                1,
+                &[a.clone()],
+                &outs,
+                &attrs,
+            );
+            let s_cuda = decode_f64(&cuda[1], dtype);
+            let s_cpu = decode_f64(&cpu[1], dtype);
+            assert_f64_close(
+                &format!("complex svd[{dtype:?},{m}x{n}] S"),
+                &s_cuda,
+                &s_cpu,
+                tol_for(dtype) * 3.0,
+            );
+            let u = decode_f64(&cuda[0], dtype);
+            let vh = decode_f64(&cuda[2], dtype);
+            let mut u_s = vec![0.0; m * k * 2];
+            for r in 0..m {
+                for c in 0..k {
+                    u_s[(r * k + c) * 2] = u[(r * k + c) * 2] * s_cuda[c];
+                    u_s[(r * k + c) * 2 + 1] = u[(r * k + c) * 2 + 1] * s_cuda[c];
+                }
+            }
+            let recon = cmatmul(&u_s, &vh, m, k, n);
+            assert_f64_close(
+                &format!("complex svd[{dtype:?},{m}x{n}] U S Vh"),
+                &recon,
+                &decode_f64(&a.bytes, dtype),
+                tol_for(dtype) * 5.0,
+            );
+        }
+    }
+
+    // 8. Complex linalg_eigh (Hermitian, uplo="L"/"U", real W, unitary V, V diag(W) V^H = A)
+    for dtype in c_dtypes {
+        for uplo in ["L", "U"] {
+            let a = encode_typed(dtype, &[2, 3, 3, 2], &hpd_data);
+            let outs = [(dtype, vec![2, 3]), (dtype, vec![2, 3, 3, 2])];
+            let attrs = [
+                ("uplo", Attribute::String(uplo.into())),
+                ("complex", Attribute::Int(1)),
+            ];
+            let cuda = run_cuda(
+                &ep,
+                "linalg_eigh",
+                TORCH_ATEN_DOMAIN,
+                1,
+                &[a.clone()],
+                &outs,
+                &attrs,
+            );
+            let cpu = run_cpu(
+                "linalg_eigh",
+                TORCH_ATEN_DOMAIN,
+                1,
+                &[a.clone()],
+                &outs,
+                &attrs,
+            );
+            let w_cuda = decode_f64(&cuda[0], dtype);
+            let w_cpu = decode_f64(&cpu[0], dtype);
+            assert_f64_close(
+                &format!("complex eigh[{dtype:?},uplo={uplo}] W"),
+                &w_cuda,
+                &w_cpu,
+                tol_for(dtype) * 3.0,
+            );
+            let v_all = decode_f64(&cuda[1], dtype);
+            let a_ref = decode_f64(&a.bytes, dtype);
+            for b in 0..2 {
+                let v = &v_all[b * 18..(b + 1) * 18];
+                let w = &w_cuda[b * 3..(b + 1) * 3];
+                let vh_v = cmatmul(&cconj_t(v, 3, 3), v, 3, 3, 3);
+                assert_f64_close(
+                    &format!("complex eigh[{dtype:?},uplo={uplo},b={b}] V^H V"),
+                    &vh_v,
+                    &c_eye(3),
+                    tol_for(dtype) * 3.0,
+                );
+                let mut v_w = vec![0.0; 18];
+                for r in 0..3 {
+                    for c in 0..3 {
+                        v_w[(r * 3 + c) * 2] = v[(r * 3 + c) * 2] * w[c];
+                        v_w[(r * 3 + c) * 2 + 1] = v[(r * 3 + c) * 2 + 1] * w[c];
+                    }
+                }
+                let recon = cmatmul(&v_w, &cconj_t(v, 3, 3), 3, 3, 3);
+                assert_f64_close(
+                    &format!("complex eigh[{dtype:?},uplo={uplo},b={b}] V W V^H"),
+                    &recon,
+                    &a_ref[b * 18..(b + 1) * 18],
+                    tol_for(dtype) * 5.0,
+                );
+            }
+        }
+    }
+}
+
+#[cfg_attr(not(feature = "gpu-tests"), ignore = "requires CUDA device")]
+#[test]
 fn celu12_native_cuda_preserves_legacy_float_dtypes() {
     let ep = require_cuda();
     let node = Node::new(NodeId(0), "Celu", vec![Some(ValueId(0))], vec![ValueId(1)]);
