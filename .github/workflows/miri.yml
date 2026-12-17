@@ -201,6 +201,8 @@ jobs:
             env ONNX_GENAI_CPU_TASK_THREADS=4 MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-num-cpus=4 -Zmiri-strict-provenance -Zmiri-ignore-leaks" cargo +nightly miri test --locked -p onnx-runtime-ep-cpu --lib kernels::indexing::tests::indexing_overflow_inplace_subshape_and_parallel_aliasing
           run_miri "onnx-runtime-ep-cpu parallel resize aliasing" \
             env ONNX_GENAI_CPU_TASK_THREADS=4 MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-num-cpus=4 -Zmiri-strict-provenance -Zmiri-ignore-leaks" cargo +nightly miri test --locked -p onnx-runtime-ep-cpu --lib kernels::resize::tests::resize_parallel_task_runtime_modes_validation_and_miri_aliasing
+          run_miri "onnx-runtime-ep-cpu parallel pooling aliasing" \
+            env ONNX_GENAI_CPU_TASK_THREADS=4 MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-num-cpus=4 -Zmiri-strict-provenance -Zmiri-ignore-leaks" cargo +nightly miri test --locked -p onnx-runtime-ep-cpu --lib kernels::pooling::tests::pooling_f64_precision_validation_overlap_2d_and_parallel_miri_aliasing
           # The lib step above covers the pool's own unsafe. It does not cover
           # `tests/`, and that is the gap #1377 actually escaped through: every
           # other step in this lane is `--lib`, so an integration test could
