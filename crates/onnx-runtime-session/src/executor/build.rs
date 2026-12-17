@@ -4000,21 +4000,25 @@ impl Executor {
         if input_index.is_empty() {
             return FastMap::default();
         }
-        // `(found_in_plan, all_physical_capacity, all_direct_padded)` per input.
-        let mut stats: FastMap<ValueId, (bool, bool, bool)> = FastMap::default();
+        // `(found_in_plan, all_physical_capacity, requires_physical_capacity, all_direct_padded)` per input.
+        let mut stats: FastMap<ValueId, (bool, bool, bool, bool)> = FastMap::default();
         stats.reserve(input_index.len());
         for &vid in input_index.values() {
-            stats.insert(vid, (false, true, true));
+            stats.insert(vid, (false, true, false, true));
         }
         for entry in plan {
             let node = graph.node(entry.node_id);
             for (slot, value) in entry.inputs.iter().enumerate() {
                 if let Some(vid) = value
-                    && let Some((found, all_physical, all_direct_padded)) = stats.get_mut(vid)
+                    && let Some((found, all_physical, requires_physical, all_direct_padded)) =
+                        stats.get_mut(vid)
                 {
                     *found = true;
                     if *all_physical && !kernel_input_uses_physical_capacity(node, slot) {
                         *all_physical = false;
+                    }
+                    if !*requires_physical && kernel_input_requires_physical_capacity(node, slot) {
+                        *requires_physical = true;
                     }
                     if *all_direct_padded && !kernel_input_uses_padded_capacity(node, slot) {
                         *all_direct_padded = false;
@@ -4025,8 +4029,9 @@ impl Executor {
         let mask_index = MaskConeIndex::new(graph);
         let mut policies: FastMap<ValueId, InputBindingShapePolicy> = FastMap::default();
         policies.reserve(stats.len());
-        for (vid, (found, all_physical, all_direct_padded)) in stats {
+        for (vid, (found, all_physical, requires_physical, all_direct_padded)) in stats {
             let uses_physical_capacity = found && all_physical;
+            let requires_physical_capacity = found && requires_physical;
             let uses_padded_capacity = (found
                 && all_direct_padded
                 && !mask_index.binding_shape_result_is_observed(graph, vid))
@@ -4037,10 +4042,41 @@ impl Executor {
                 vid,
                 InputBindingShapePolicy {
                     uses_physical_capacity,
+                    requires_physical_capacity,
                     uses_padded_capacity,
                     decode_freeze_safe_mask,
                 },
             );
+        }
+        // Any symbolic dimension shared with an input that always exposes its
+        // logical extent (e.g., sliding-window KV sharing `past_tokens` with
+        // full-attention KV) cannot simultaneously be bound to physical
+        // capacity by another input without causing `SymbolConflict`. Ignore
+        // axis 0 (`batch`), which agrees between physical and logical shapes,
+        // and never downgrade an input whose consumer *requires* physical
+        // capacity (such as `KvCacheCapacityAppend`).
+        let mut logical_only_symbols: HashSet<SymbolId> = HashSet::new();
+        for (&vid, policy) in &policies {
+            if !policy.uses_physical_capacity && !policy.uses_padded_capacity {
+                for dim in graph.value(vid).shape().iter().skip(1) {
+                    if let Dim::Symbolic(sym) = dim {
+                        logical_only_symbols.insert(*sym);
+                    }
+                }
+            }
+        }
+        if !logical_only_symbols.is_empty() {
+            for (&vid, policy) in &mut policies {
+                if !policy.requires_physical_capacity
+                    && (policy.uses_physical_capacity || policy.uses_padded_capacity)
+                    && graph.value(vid).shape().iter().skip(1).any(|dim| {
+                        matches!(dim, Dim::Symbolic(sym) if logical_only_symbols.contains(sym))
+                    })
+                {
+                    policy.uses_physical_capacity = false;
+                    policy.uses_padded_capacity = false;
+                }
+            }
         }
         policies
     }

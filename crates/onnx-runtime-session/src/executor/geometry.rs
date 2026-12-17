@@ -515,6 +515,15 @@ pub(super) fn kernel_input_uses_physical_capacity(node: &Node, input_index: usiz
         )
 }
 
+/// Returns `true` when the kernel *requires* the input extent to remain at
+/// physical capacity and cannot execute safely if downgraded to logical length.
+pub(super) fn kernel_input_requires_physical_capacity(node: &Node, input_index: usize) -> bool {
+    node.domain() == KV_CAPACITY_APPEND_DOMAIN
+        && node.op_type == KV_CAPACITY_APPEND_OP
+        && input_index == 0
+        && node.inputs().get(2).is_some_and(Option::is_some)
+}
+
 pub(super) fn kernel_input_uses_padded_capacity(node: &Node, input_index: usize) -> bool {
     // Persistent decode masks have a zero-filled suffix. Capacity-oriented
     // graphs intentionally read Shape at the allocation extent and ReduceSum is

@@ -1254,6 +1254,26 @@ impl DeviceIoBinding {
         Ok(())
     }
 
+    /// Read `derived` (for example a `device_argmax` or `device_token_writer`
+    /// buffer produced from `self` on the same execution provider) to host,
+    /// then consume any deferred device validation attached to `self` once the
+    /// stream-ordered transfer has synchronized that provider.
+    pub fn read_derived_bytes_into(
+        &self,
+        derived: &mut DeviceIoBinding,
+        bytes: &mut [u8],
+    ) -> Result<()> {
+        self.require_usable()?;
+        derived.require_usable()?;
+        if !Arc::ptr_eq(&self.allocator, &derived.allocator) {
+            return Err(SessionError::Internal(
+                "derived device binding read must belong to the same execution provider".into(),
+            ));
+        }
+        derived.read_bytes_into(bytes)?;
+        self.check_and_reset_device_validation()
+    }
+
     fn check_and_reset_device_validation(&self) -> Result<()> {
         let Some(token) = self.device_validation else {
             return Ok(());

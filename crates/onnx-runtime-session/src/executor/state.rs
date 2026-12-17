@@ -449,6 +449,7 @@ impl ProviderArtifactReadiness {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct InputBindingShapePolicy {
     pub(super) uses_physical_capacity: bool,
+    pub(super) requires_physical_capacity: bool,
     pub(super) uses_padded_capacity: bool,
     pub(super) decode_freeze_safe_mask: bool,
 }

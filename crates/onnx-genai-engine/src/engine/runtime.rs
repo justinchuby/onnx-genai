@@ -882,7 +882,7 @@ impl Engine {
                     .as_mut()
                     .context("native decoder session is unavailable")?;
                 native_session
-                    .generate_with_callback_and_staged_observer(
+                    .generate_bound_with_callback_and_staged_observer(
                         &prompt_tokens,
                         &options,
                         &chain,

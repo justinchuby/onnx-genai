@@ -2104,8 +2104,19 @@ impl Executor {
         if self.heterogeneous.is_some() {
             return Err(heterogeneous_api_error("mixed-provider device-graph reset"));
         }
-        self.finish_device_validation_boundary()?;
+        // Only upgrade a clean completed receipt here. If an earlier output read
+        // already observed a failed receipt, leave `AwaitingValidation` intact so
+        // `finish_device_validation_boundary()` below consumes and clears the
+        // failed boundary while still surfacing the error.
+        let _ = self.refresh_awaiting_workspace_completion();
         let token = self.cap().device_graph_token;
+        let has_pending_validation = self.pending_device_validation.is_some()
+            || self.workspace_completion == WorkspaceCompletion::AwaitingValidation;
+        if has_pending_validation {
+            self.finish_device_validation_boundary()?;
+        } else {
+            self.ep.sync()?;
+        }
         let reset = match token {
             Some(token) => self.ep.reset_owned_device_graph(token)?,
             None => false,
@@ -2542,6 +2553,56 @@ impl Executor {
                 value.len = len;
                 value.alignment = alignment;
                 value.device = device;
+            }
+        }
+        // If this run mixes logical-exposing and capacity-exposing device input
+        // bindings that share a non-batch symbolic dimension (e.g., an input-only
+        // binding and an output-aliasing binding sharing `past_tokens`), align the
+        // capacity-exposing peers to their logical shape so `bind_symbols` does
+        // not fail with `SymbolConflict`.
+        if !plan_capacity
+            && bindings
+                .iter()
+                .any(|b| b.binds_input() && b.exposes_logical_input_shape())
+            && bindings
+                .iter()
+                .any(|b| b.binds_input() && !b.exposes_logical_input_shape())
+        {
+            let mut logical_symbols = std::collections::HashSet::new();
+            for binding in bindings.iter() {
+                if !binding.binds_input() || !binding.exposes_logical_input_shape() {
+                    continue;
+                }
+                if let Some(&vid) = self.input_index.get(binding.input_name())
+                    && let Some(Some(shape)) = self.value_shapes.get(&vid)
+                {
+                    for dim in shape.iter().skip(1) {
+                        if let Dim::Symbolic(sym) = dim {
+                            logical_symbols.insert(*sym);
+                        }
+                    }
+                }
+            }
+            if !logical_symbols.is_empty() {
+                for binding in bindings.iter() {
+                    if !binding.binds_input() || binding.exposes_logical_input_shape() {
+                        continue;
+                    }
+                    if let Some(&vid) = self.input_index.get(binding.input_name())
+                        && !self
+                            .input_binding_shape_policies
+                            .get(&vid)
+                            .is_some_and(|p| p.requires_physical_capacity)
+                        && let Some(Some(shape)) = self.value_shapes.get(&vid)
+                        && shape.iter().skip(1).any(|dim| {
+                            matches!(dim, Dim::Symbolic(sym) if logical_symbols.contains(sym))
+                        })
+                        && let Some(value) = external.inputs.get_mut(&vid)
+                    {
+                        value.shape.clear();
+                        value.shape.extend_from_slice(binding.logical_shape());
+                    }
+                }
             }
         }
         external.device_bindings = bindings;

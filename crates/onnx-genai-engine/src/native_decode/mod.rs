@@ -3722,6 +3722,61 @@ impl NativeDecodeSession {
         callback: Option<&mut GenerateTokenCallback<'_>>,
         pipeline_request: Option<crate::pipeline::PipelineGenerateRequest>,
     ) -> anyhow::Result<GenerateResult> {
+        self.generate_from_zero_with_callback_and_staged_observer(
+            prompt_tokens,
+            options,
+            chain,
+            tokenizer,
+            runtime,
+            control,
+            staged_output_observer,
+            callback,
+            pipeline_request,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn generate_bound_with_callback_and_staged_observer(
+        &mut self,
+        prompt_tokens: &[TokenId],
+        options: &GenerateOptions,
+        chain: &ProcessorChain,
+        tokenizer: &Tokenizer,
+        runtime: &crate::pipeline::WorkflowRuntime,
+        control: Option<&crate::pipeline::GenerationControl>,
+        staged_output_observer: Option<&mut crate::pipeline::ToolCallStagedOutputObserver>,
+        callback: Option<&mut GenerateTokenCallback<'_>>,
+        pipeline_request: Option<crate::pipeline::PipelineGenerateRequest>,
+    ) -> anyhow::Result<GenerateResult> {
+        self.generate_from_zero_with_callback_and_staged_observer(
+            prompt_tokens,
+            options,
+            chain,
+            tokenizer,
+            runtime,
+            control,
+            staged_output_observer,
+            callback,
+            pipeline_request,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_from_zero_with_callback_and_staged_observer(
+        &mut self,
+        prompt_tokens: &[TokenId],
+        options: &GenerateOptions,
+        chain: &ProcessorChain,
+        tokenizer: &Tokenizer,
+        runtime: &crate::pipeline::WorkflowRuntime,
+        control: Option<&crate::pipeline::GenerationControl>,
+        staged_output_observer: Option<&mut crate::pipeline::ToolCallStagedOutputObserver>,
+        callback: Option<&mut GenerateTokenCallback<'_>>,
+        pipeline_request: Option<crate::pipeline::PipelineGenerateRequest>,
+        reset_owner: bool,
+    ) -> anyhow::Result<GenerateResult> {
         if prompt_tokens.is_empty()
             && !(pipeline_request.is_some()
                 && self
@@ -3730,7 +3785,20 @@ impl NativeDecodeSession {
         {
             bail!("native generation requires at least one prompt token");
         }
-        self.reset()?;
+        if reset_owner {
+            self.reset()?;
+        } else {
+            self.rewind(0)?;
+            self.prefill_progress = None;
+            self.last_verify_traces = None;
+            self.last_mtp_hidden = None;
+            self.last_mtp_hidden_rows = None;
+            self.last_tap_features = None;
+            if !(self.has_plugin_fused && self.shared_state_allocator.is_some()) {
+                self.shared_state_pool = None;
+            }
+            self.cpu_step_cache.clear();
+        }
         let device_loop_k = if chain.has_dynamic_passthrough() {
             0
         } else {
@@ -3788,7 +3856,7 @@ impl NativeDecodeSession {
         prompt_tokens: &[TokenId],
         query_rows: usize,
     ) -> anyhow::Result<onnx_runtime_session::WorkspacePreparationReport> {
-        self.prepare_generation_workspace_inner(prompt_tokens, query_rows, true)
+        self.prepare_generation_workspace_inner(prompt_tokens, query_rows, false)
     }
 
     pub(crate) fn prepare_generation_workspace_preserving_state(
@@ -3883,7 +3951,7 @@ impl NativeDecodeSession {
         } else {
             let resume_from = prefix.tokens().min(prompt_tokens.len());
             if resume_from == 0 || resume_from > self.current_len {
-                return self.generate_with_callback_and_staged_observer(
+                return self.generate_bound_with_callback_and_staged_observer(
                     prompt_tokens,
                     options,
                     chain,

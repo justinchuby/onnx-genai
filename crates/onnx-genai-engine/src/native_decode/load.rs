@@ -1404,9 +1404,7 @@ impl NativeDecodeSession {
             // (blocked on the vision Attention float-mask fixes), but those ports
             // are not declared on a text-decoder contract, so nothing to gate
             // here.
-            let attention_mask = attention_mask
-                .as_deref()
-                .context("native CUDA target decode requires a declared attention-mask input")?;
+            let attention_mask = attention_mask.as_deref();
             // Resolve the sequence input: token ids (Int64 `[1, 1]`) by default,
             // or a float `inputs_embeds` `[1, 1, hidden]` for a fused decoder.
             let inputs_embeds = if sequence_source == SequenceInputKind::InputsEmbeds {

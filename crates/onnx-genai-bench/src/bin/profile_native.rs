@@ -3188,8 +3188,13 @@ fn run_steady(args: &Args, model_dir: &Path, device: NativeDecodeDevice) -> Resu
     for run in 1..=args.runs {
         let start = Instant::now();
         let mut token_times = Vec::with_capacity(args.tokens);
-        let mut callback = |_| {
-            token_times.push(start.elapsed());
+        let mut callback = |token: onnx_genai_engine::GenerateToken| {
+            token_times.push(
+                token
+                    .timings
+                    .map(|t| t.prompt_elapsed + t.generation_elapsed)
+                    .unwrap_or_else(|| start.elapsed()),
+            );
             Ok(())
         };
         let result = engine
@@ -3418,8 +3423,6 @@ fn run_pipeline(args: &Args, model_dir: &Path) -> Result<()> {
     apply_vram_limit_env(&mut config)?;
     let mut engine = Engine::from_dir(model_dir, config)
         .with_context(|| format!("load pipeline engine {}", model_dir.display()))?;
-    let tokenizer =
-        Tokenizer::from_file(tokenizer_file(model_dir)).context("load pipeline tokenizer.json")?;
     // Resolve the prompt against the package's own tokenizer, then report the
     // length. Prefill numbers are meaningless without the token count they were
     // measured over, and a harness-side tokenizer is not guaranteed to be the
@@ -3430,8 +3433,8 @@ fn run_pipeline(args: &Args, model_dir: &Path) -> Result<()> {
         serde_json::from_str::<Vec<u32>>(raw.trim())
             .with_context(|| format!("parse prompt ids JSON from {}", ids_path.display()))?
     } else {
-        tokenizer
-            .encode(&args.prompt)
+        engine
+            .tokenize(&args.prompt)
             .context("tokenize pipeline prompt")?
     };
     if prompt_tokens.is_empty() {

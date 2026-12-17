@@ -714,14 +714,11 @@ impl PreparedImport {
         );
         let device = resolve_native_decode_device(config.native_device.clone(), session_options)
             .context("resolve Native device before admitting the bare GGUF source")?;
+        super::governor::ensure_native_decode_device_available(&device)
+            .context("verify Native device availability before admitting the bare GGUF source")?;
         ensure!(
-            matches!(
-                device,
-                crate::NativeDecodeDevice::Cpu
-                    | crate::NativeDecodeDevice::HybridExperts { .. }
-                    | crate::NativeDecodeDevice::Plugin { .. }
-            ),
-            "bare GGUF graph import has no original keyed source admission for {device:?}; select Native CPU, HybridExperts, or Plugin, or use a package supporting that device; no CPU fallback was performed"
+            device.supports_bare_gguf_import(),
+            "bare GGUF graph import has no original keyed source admission for {device:?}; select Native CPU, CUDA, HybridExperts, or Plugin, or use a package supporting that device; no CPU fallback was performed"
         );
         ensure!(
             config.startup_lora.is_empty() || config.mmproj.is_none(),
@@ -731,8 +728,11 @@ impl PreparedImport {
             config.package_variant.is_none(),
             "a bare GGUF file has no package variants; remove package_variant or select an authored model package"
         );
-        let planning =
-            super::governor::HostPlanningDomain::resolve(&config.limits, None, provider)?;
+        let planning = super::governor::HostPlanningDomain::resolve(
+            &config.limits,
+            device.cuda_index(),
+            provider,
+        )?;
         let mapping = planning.mapping_admission();
         let policy = &config.gguf_import;
         let selection_mmproj = config.mmproj.as_ref();

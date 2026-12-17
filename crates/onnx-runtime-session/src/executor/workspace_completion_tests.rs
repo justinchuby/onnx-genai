@@ -348,3 +348,120 @@ fn no_step_lane_still_preserves_pending_and_failed_generation_receipts() {
         assert_eq!(ep.workspace_registry_calls.load(Ordering::Relaxed), 0);
     }
 }
+
+#[test]
+fn read_derived_bytes_into_consumes_validation_and_rejects_mismatched_provider() {
+    let (mut executor, ep, _, _) = completed_workspace_fixture(true);
+    ep.completion_observation_enabled
+        .store(true, Ordering::Relaxed);
+    let mut bindings = bindings(&mut executor);
+    let mut derived = executor
+        .allocate_device_output_binding("derived".into(), DataType::Float32, vec![1], vec![1])
+        .unwrap();
+    derived.write_bytes(0, &42f32.to_le_bytes()).unwrap();
+
+    // Clean run: reading the derived buffer consumes `bindings[1]`'s pending
+    // device validation receipt so the next run is admitted cleanly.
+    executor
+        .run_with_device_bindings(&[], &mut bindings)
+        .unwrap();
+    let mut dst = [0u8; 4];
+    bindings[1]
+        .read_derived_bytes_into(&mut derived, &mut dst)
+        .unwrap();
+    assert_eq!(dst, 42f32.to_le_bytes());
+    executor
+        .run_with_device_bindings(&[], &mut bindings)
+        .unwrap();
+    bindings[1].read_bytes().unwrap();
+
+    // Failed run: reading a clean derived buffer still surfaces `bindings[1]`'s
+    // deferred device validation failure.
+    ep.fail_next.store(true, Ordering::Relaxed);
+    executor
+        .run_with_device_bindings(&[], &mut bindings)
+        .unwrap();
+    let err = bindings[1]
+        .read_derived_bytes_into(&mut derived, &mut dst)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("0x40"), "{err}");
+
+    // Mismatched provider: a derived buffer owned by a different allocator is
+    // rejected before any transfer.
+    let (other_executor, _, _, _) = completed_workspace_fixture(true);
+    let mut foreign = other_executor
+        .allocate_device_output_binding("foreign".into(), DataType::Float32, vec![1], vec![1])
+        .unwrap();
+    let err = bindings[1]
+        .read_derived_bytes_into(&mut foreign, &mut dst)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("same execution provider"), "{err}");
+}
+
+#[test]
+fn reset_device_graph_refreshes_clean_completion_and_skips_idle_validation_boundary() {
+    let (mut executor, ep, _, _) = completed_workspace_fixture(true);
+    ep.completion_observation_enabled
+        .store(true, Ordering::Relaxed);
+    let mut bindings = bindings(&mut executor);
+
+    // Prepare-only epoch leaves no pending validation; reset must not trip
+    // `finish_device_validation_boundary` or synchronize unnecessarily.
+    executor
+        .prepare_with_device_bindings(&[], &mut bindings)
+        .unwrap()
+        .require_complete()
+        .unwrap();
+    let consumes = ep.validation_consume_attempts.load(Ordering::Relaxed);
+    assert!(!executor.reset_device_graph().unwrap());
+    assert_eq!(
+        ep.validation_consume_attempts.load(Ordering::Relaxed),
+        consumes
+    );
+
+    // After a clean run whose completion receipt has been observed via output
+    // read, `reset_device_graph` refreshes the completed state and clears
+    // `pending_device_validation` cleanly without calling the validation
+    // consume path.
+    executor
+        .run_with_device_bindings(&[], &mut bindings)
+        .unwrap();
+    bindings[1].read_bytes().unwrap();
+    let consumes_after_read = ep.validation_consume_attempts.load(Ordering::Relaxed);
+    assert!(!executor.reset_device_graph().unwrap());
+    assert!(executor.pending_device_validation.is_none());
+    assert_eq!(
+        ep.validation_consume_attempts.load(Ordering::Relaxed),
+        consumes_after_read
+    );
+
+    // A genuinely failed pending epoch must still surface its error on reset.
+    ep.fail_next.store(true, Ordering::Relaxed);
+    executor
+        .run_with_device_bindings(&[], &mut bindings)
+        .unwrap();
+    let err = executor.reset_device_graph().unwrap_err().to_string();
+    assert!(err.contains("0x40"), "{err}");
+
+    // Even when an output read already observed the failed receipt before
+    // `reset_device_graph`, reset must surface the failure AND clear
+    // `AwaitingValidation` so a subsequent clean run recovers instead of
+    // staying stuck on the old failed epoch.
+    ep.fail_next.store(true, Ordering::Relaxed);
+    executor
+        .run_with_device_bindings(&[], &mut bindings)
+        .unwrap();
+    let read_err = bindings[1].read_bytes().unwrap_err().to_string();
+    assert!(read_err.contains("0x40"), "{read_err}");
+    let reset_err = executor.reset_device_graph().unwrap_err().to_string();
+    assert!(reset_err.contains("0x40"), "{reset_err}");
+    assert!(executor.workspace_completion != WorkspaceCompletion::AwaitingValidation);
+    assert!(executor.pending_device_validation.is_none());
+    executor
+        .run_with_device_bindings(&[], &mut bindings)
+        .unwrap();
+    bindings[1].read_bytes().unwrap();
+}
+

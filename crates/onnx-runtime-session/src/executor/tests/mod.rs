@@ -4347,6 +4347,7 @@ fn precomputed_input_binding_shape_policies_match_mask_and_kv_alias_semantics() 
             .get(&decode_safe_mask),
         Some(&InputBindingShapePolicy {
             uses_physical_capacity: false,
+            requires_physical_capacity: false,
             uses_padded_capacity: false,
             decode_freeze_safe_mask: true,
         })
@@ -4373,6 +4374,7 @@ fn precomputed_input_binding_shape_policies_match_mask_and_kv_alias_semantics() 
         exec_foreign.input_binding_shape_policies.get(&foreign_mask),
         Some(&InputBindingShapePolicy {
             uses_physical_capacity: false,
+            requires_physical_capacity: false,
             uses_padded_capacity: false,
             decode_freeze_safe_mask: false,
         })
@@ -4429,6 +4431,7 @@ fn precomputed_input_binding_shape_policies_match_mask_and_kv_alias_semantics() 
         exec_kv.input_binding_shape_policies.get(&mask),
         Some(&InputBindingShapePolicy {
             uses_physical_capacity: false,
+            requires_physical_capacity: false,
             uses_padded_capacity: true,
             decode_freeze_safe_mask: true,
         })
@@ -4437,6 +4440,7 @@ fn precomputed_input_binding_shape_policies_match_mask_and_kv_alias_semantics() 
         exec_kv.input_binding_shape_policies.get(&past_k),
         Some(&InputBindingShapePolicy {
             uses_physical_capacity: false,
+            requires_physical_capacity: false,
             uses_padded_capacity: false,
             decode_freeze_safe_mask: false,
         })
@@ -4473,6 +4477,133 @@ fn precomputed_input_binding_shape_policies_match_mask_and_kv_alias_semantics() 
         unsafe { exec_kv.device_binding_from_external_memory(spec_unknown) }.unwrap();
     assert!(!unknown_binding.exposes_logical_input_shape());
     assert!(!unknown_binding.mask_decode_freeze_safe());
+}
+
+#[test]
+fn shared_symbolic_kv_dim_downgrades_physical_capacity_when_any_peer_exposes_logical_extent() {
+    use onnx_runtime_ir::{Dim, SymbolId, static_shape};
+
+    let build_graph = |with_sliding_peer: bool| {
+        let mut g = Graph::new();
+        g.set_opset_import(String::new(), 25);
+        let batch = SymbolId(10);
+        let past_tokens = SymbolId(11);
+        let kv_shape = vec![
+            Dim::Symbolic(batch),
+            Dim::Static(1),
+            Dim::Symbolic(past_tokens),
+            Dim::Static(4),
+        ];
+        let q = g.create_named_value("q", DataType::Float32, static_shape([1, 1, 1, 4]));
+        let mask = g.create_named_value("mask", DataType::Bool, static_shape([1, 8]));
+        let full_k = g.create_named_value("full_k", DataType::Float32, kv_shape.clone());
+        let full_v = g.create_named_value("full_v", DataType::Float32, kv_shape.clone());
+        let peer_k = g.create_named_value("peer_k", DataType::Float32, kv_shape.clone());
+        let peer_v = g.create_named_value("peer_v", DataType::Float32, kv_shape);
+        for id in [q, mask, full_k, full_v, peer_k, peer_v] {
+            g.add_input(id);
+        }
+
+        let out_full = g.create_value(DataType::Float32, static_shape([1, 1, 1, 4]));
+        let out_full_k = g.create_value(DataType::Float32, static_shape([1, 1, 8, 4]));
+        let out_full_v =
+            g.create_named_value("out_full_v", DataType::Float32, static_shape([1, 1, 8, 4]));
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Attention",
+            vec![
+                Some(q),
+                Some(q),
+                Some(q),
+                Some(mask),
+                Some(full_k),
+                Some(full_v),
+            ],
+            vec![out_full, out_full_k, out_full_v],
+        ));
+
+        let out_peer = g.create_value(DataType::Float32, static_shape([1, 1, 1, 4]));
+        let out_peer_k = g.create_value(DataType::Float32, static_shape([1, 1, 8, 4]));
+        let out_peer_v = g.create_value(DataType::Float32, static_shape([1, 1, 8, 4]));
+        let mut peer_attn = Node::new(
+            NodeId(1),
+            "Attention",
+            vec![
+                Some(q),
+                Some(q),
+                Some(q),
+                Some(mask),
+                Some(peer_k),
+                Some(peer_v),
+            ],
+            vec![out_peer, out_peer_k, out_peer_v],
+        );
+        if with_sliding_peer {
+            peer_attn
+                .attributes
+                .insert("left_window_size".into(), Attribute::Int(128));
+        }
+        g.insert_node(peer_attn);
+        g.add_output(out_full);
+        g.add_output(out_full_v);
+        g.add_output(out_peer);
+
+        let exec = build_main_exec(g);
+        (exec, full_k, full_v, peer_k, peer_v)
+    };
+
+    // Control: when both peers use physical capacity, `past_tokens` binds
+    // uniformly to physical capacity.
+    let (exec_uniform, full_k, full_v, peer_k, peer_v) = build_graph(false);
+    for vid in [full_k, full_v, peer_k, peer_v] {
+        assert!(exec_uniform.binding_consumers_use_physical_capacity(vid));
+    }
+
+    // Mixed full + sliding-window attention (e.g. Gemma-3): sliding-window KV
+    // exposes logical extent, so full-attention KV sharing `past_tokens` must
+    // downgrade to logical extent too instead of triggering `SymbolConflict`.
+    let (exec_mixed, full_k, full_v, peer_k, peer_v) = build_graph(true);
+    for vid in [full_k, full_v, peer_k, peer_v] {
+        assert!(
+            !exec_mixed.binding_consumers_use_physical_capacity(vid),
+            "input {vid:?} sharing logical-only past_tokens must not bind physical capacity"
+        );
+    }
+
+    // Even when all peers statically support physical capacity on output-aliasing
+    // bindings (`exec_uniform`), binding one peer input-only (`exposes_logical == true`)
+    // and another output-aliasing (`exposes_logical == false`) with `logical < physical`
+    // must reconcile the shared `past_tokens` symbol to logical extent at bind time
+    // instead of failing `bind_symbols` with `SymbolConflict`.
+    let mut exec_mixed_mode = exec_uniform;
+    let full_k_binding = exec_mixed_mode
+        .allocate_device_binding(
+            "full_k".into(),
+            None,
+            DataType::Float32,
+            vec![1, 1, 8, 4],
+            vec![1, 1, 3, 4],
+        )
+        .unwrap();
+    let full_v_binding = exec_mixed_mode
+        .allocate_device_binding(
+            "full_v".into(),
+            Some("out_full_v".into()),
+            DataType::Float32,
+            vec![1, 1, 8, 4],
+            vec![1, 1, 3, 4],
+        )
+        .unwrap();
+    assert!(full_k_binding.exposes_logical_input_shape());
+    assert!(!full_v_binding.exposes_logical_input_shape());
+    let mut mixed_bindings = [full_k_binding, full_v_binding];
+    let external = exec_mixed_mode
+        .prepare_external_bindings_mode(&mut mixed_bindings, false)
+        .unwrap();
+    let bound = exec_mixed_mode
+        .bind_symbols::<&Tensor>(&[], &external)
+        .unwrap();
+    assert_eq!(bound.get(&SymbolId(11)), Some(&3));
 }
 
 #[test]

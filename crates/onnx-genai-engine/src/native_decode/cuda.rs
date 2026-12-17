@@ -503,6 +503,7 @@ pub(crate) struct DecodeCudaState {
     state_identity: CudaStateIdentity,
     scratch_journal_telemetry: Arc<CudaScratchJournalTelemetry>,
     pub(crate) auxiliary_binding_range: std::ops::Range<usize>,
+    pub(crate) mask_binding: Option<usize>,
     pub(crate) input_ids_binding: usize,
     pub(crate) position_ids_binding: Option<usize>,
     /// Coordinate rank of the `position_ids` device binding (`1` = `[1, 1]`
@@ -704,7 +705,7 @@ pub(crate) struct DecodeCudaIo<'a> {
     /// binding is allocated as a float `[1, 1, hidden]` embedding instead of an
     /// `Int64 [1, 1]` token id. `None` keeps the token-id path byte-identical.
     pub(crate) inputs_embeds: Option<CudaEmbedsBinding<'a>>,
-    pub(crate) attention_mask: &'a str,
+    pub(crate) attention_mask: Option<&'a str>,
     pub(crate) position_ids: Option<&'a str>,
     pub(crate) logits: &'a str,
     /// Routed non-KV step-input ports (Inc3c). Empty for a pure token-id or
@@ -1612,7 +1613,7 @@ impl NativeDecodeSession {
                 "native CUDA decoder forward pass failed{diagnosis}"
             )));
         }
-        let (token_id, capture_error) = state.read_greedy_result()?;
+        let (token_id, capture_error) = state.read_greedy_result(&mut self.session)?;
         if capture_error != 0 {
             let _ = state.invalidate_graph(&mut self.session);
             bail!(
@@ -1895,7 +1896,7 @@ impl NativeDecodeSession {
             // device-argmax read already returns the shared capture-error word;
             // reject the token before consumption if a captured sibling replay
             // latched a device-side violation.
-            let (token_id, capture_error) = state.read_greedy_result()?;
+            let (token_id, capture_error) = state.read_greedy_result(&mut self.session)?;
             if capture_error != 0 {
                 let _ = state.invalidate_graph(&mut self.session);
                 bail!(
@@ -1912,7 +1913,7 @@ impl NativeDecodeSession {
                 "native CUDA decoder forward pass failed{diagnosis}"
             )));
         }
-        let (token_id, capture_error) = state.read_greedy_result()?;
+        let (token_id, capture_error) = state.read_greedy_result(&mut self.session)?;
         if capture_error != 0 {
             let _ = state.invalidate_graph(&mut self.session);
             bail!(
@@ -2148,7 +2149,7 @@ impl NativeDecodeSession {
             .as_mut()
             .context("CUDA decode state is not initialized")?;
         let read_start = std::time::Instant::now();
-        let rows = state.read_greedy_result_batch()?;
+        let rows = state.read_greedy_result_batch(&mut self.session)?;
         step_wall.logits_read_ms = read_start.elapsed().as_secs_f64() * 1_000.0;
         for (sequence, (_, capture_error)) in rows.iter().enumerate() {
             if *capture_error != 0 {
@@ -2196,7 +2197,7 @@ impl NativeDecodeSession {
             .context("CUDA decode state is not initialized")?;
         // Detection-before-consumption: read the shared capture-error latch (the
         // argmax read-back carries it) and reject before touching the logits.
-        let guard = state.read_greedy_result_batch()?;
+        let guard = state.read_greedy_result_batch(&mut self.session)?;
         for (sequence, (_, capture_error)) in guard.iter().enumerate() {
             if *capture_error != 0 {
                 let _ = state.invalidate_graph(&mut self.session);
@@ -2271,6 +2272,17 @@ impl NativeDecodeSession {
             .copied()
             .max()
             .context("native CUDA ragged batch requires at least one row")?;
+        if state.mask_binding.is_none()
+            && state.batch > 1
+            && (valid_lens.iter().any(|&len| len != max_total)
+                || advances.windows(2).any(|w| w[0] != w[1]))
+        {
+            bail!(
+                "native CUDA ragged batch decode requires an attention_mask binding to isolate \
+                 per-row KV lengths; maskless models only support uniform-length batches with \
+                 matching advances (got past_lens={past_lens:?}, advances={advances:?})"
+            );
+        }
         if max_total > state.capacity.max_len {
             bail!("{}", state.capacity_exceeded_error(max_total));
         }
@@ -2792,64 +2804,69 @@ impl DecodeCudaState {
             initial_bucket_len
         };
         let max_len = reported_len;
-        // The mask binding is `[batch, len]`, so its committed / reserved byte
-        // extents span `batch` rows (stage 2b-impl-2, #750). Every current
-        // caller constructs at `batch == 1`, so the emitted byte counts are
-        // byte-identical to the previous single-row `len × i64` computation.
-        let mask_bytes = batch
-            .checked_mul(max_len)
-            .and_then(|elements| elements.checked_mul(std::mem::size_of::<i64>()))
-            .context("initial CUDA mask size overflow")?;
-        let mask = if kv_commits_on_demand {
-            // The VMM committed-range binding reserves the full logical mask
-            // island (`batch × vmm_reserved_max_len`) up front and commits only
-            // the initial bucket. `vmm_reserved_max_len` is the sentinel
-            // resolved to a concrete device-memory bound for a metadata-less
-            // model (issue #1266), so this reservation multiply is always
-            // bounded on the VMM path. The non-VMM binding below never reserves
-            // the full extent, so it must not compute this value at all
-            // (computing it unconditionally overflowed and aborted construction
-            // for any metadata-less model even though the non-VMM path never
-            // uses it).
-            let full_mask_bytes = batch
-                .checked_mul(vmm_reserved_max_len)
+        let mask = if let Some(attention_mask) = io.attention_mask {
+            // The mask binding is `[batch, len]`, so its committed / reserved byte
+            // extents span `batch` rows (stage 2b-impl-2, #750). Every current
+            // caller constructs at `batch == 1`, so the emitted byte counts are
+            // byte-identical to the previous single-row `len × i64` computation.
+            let mask_bytes = batch
+                .checked_mul(max_len)
                 .and_then(|elements| elements.checked_mul(std::mem::size_of::<i64>()))
-                .context("full CUDA mask reservation size overflow")?;
-            // Seq-major fixed stride commits the whole (tiny) mask at
-            // construction so the mask island is shape-static at the hard max
-            // and never grows; every other path commits only the initial mask
-            // bucket and grows it in place.
-            let mask_committed_bytes = if seq_major_fixed {
-                full_mask_bytes
+                .context("initial CUDA mask size overflow")?;
+            let binding = if kv_commits_on_demand {
+                // The VMM committed-range binding reserves the full logical mask
+                // island (`batch × vmm_reserved_max_len`) up front and commits only
+                // the initial bucket. `vmm_reserved_max_len` is the sentinel
+                // resolved to a concrete device-memory bound for a metadata-less
+                // model (issue #1266), so this reservation multiply is always
+                // bounded on the VMM path. The non-VMM binding below never reserves
+                // the full extent, so it must not compute this value at all
+                // (computing it unconditionally overflowed and aborted construction
+                // for any metadata-less model even though the non-VMM path never
+                // uses it).
+                let full_mask_bytes = batch
+                    .checked_mul(vmm_reserved_max_len)
+                    .and_then(|elements| elements.checked_mul(std::mem::size_of::<i64>()))
+                    .context("full CUDA mask reservation size overflow")?;
+                // Seq-major fixed stride commits the whole (tiny) mask at
+                // construction so the mask island is shape-static at the hard max
+                // and never grows; every other path commits only the initial mask
+                // bucket and grows it in place.
+                let mask_committed_bytes = if seq_major_fixed {
+                    full_mask_bytes
+                } else {
+                    mask_bytes
+                };
+                let committed = std::iter::once(0..mask_committed_bytes).collect::<Vec<_>>();
+                let binding = session.allocate_device_binding_committed(
+                    attention_mask,
+                    None::<String>,
+                    DataType::Int64,
+                    vec![batch, max_len],
+                    vec![batch, max_len],
+                    full_mask_bytes,
+                    committed,
+                )?;
+                native_cuda_memset_zero(binding.device_ptr() as usize, mask_committed_bytes)?;
+                binding
             } else {
-                mask_bytes
+                // The non-VMM binding allocates exactly `[batch, max_len]` and never
+                // reserves the full logical extent, so it never touches
+                // `capacity.max_len` (which is `usize::MAX` for a metadata-less
+                // model). Its committed region is the whole `mask_bytes` allocation.
+                let binding = session.allocate_device_binding(
+                    attention_mask,
+                    None::<String>,
+                    DataType::Int64,
+                    vec![batch, max_len],
+                    vec![batch, max_len],
+                )?;
+                native_cuda_memset_zero(binding.device_ptr() as usize, mask_bytes)?;
+                binding
             };
-            let committed = std::iter::once(0..mask_committed_bytes).collect::<Vec<_>>();
-            let binding = session.allocate_device_binding_committed(
-                io.attention_mask,
-                None::<String>,
-                DataType::Int64,
-                vec![batch, max_len],
-                vec![batch, max_len],
-                full_mask_bytes,
-                committed,
-            )?;
-            native_cuda_memset_zero(binding.device_ptr() as usize, mask_committed_bytes)?;
-            binding
+            Some(binding)
         } else {
-            // The non-VMM binding allocates exactly `[batch, max_len]` and never
-            // reserves the full logical extent, so it never touches
-            // `capacity.max_len` (which is `usize::MAX` for a metadata-less
-            // model). Its committed region is the whole `mask_bytes` allocation.
-            let binding = session.allocate_device_binding(
-                io.attention_mask,
-                None::<String>,
-                DataType::Int64,
-                vec![batch, max_len],
-                vec![batch, max_len],
-            )?;
-            native_cuda_memset_zero(binding.device_ptr() as usize, mask_bytes)?;
-            binding
+            None
         };
 
         let mut pairs = present_to_past
@@ -2863,7 +2880,11 @@ impl DecodeCudaState {
             .map(|spec| spec.past.as_str())
             .collect::<HashSet<_>>();
         let mut bindings = Vec::with_capacity(4 + pairs.len());
-        bindings.push(mask);
+        let mask_binding = mask.map(|binding| {
+            let index = bindings.len();
+            bindings.push(binding);
+            index
+        });
         let kv_start = bindings.len();
         for (present, past) in pairs.iter().filter(|(_, past)| {
             !fixed_state_inputs.contains(past) && !csa_record_inputs.contains(past.as_str())
@@ -3158,10 +3179,11 @@ impl DecodeCudaState {
         {
             Self::collect_unit_symbols(&meta.shape, false, &mut unit_symbols);
         }
-        if let Some(meta) = session
-            .inputs()
-            .iter()
-            .find(|meta| meta.name == io.attention_mask)
+        if let Some(attention_mask) = io.attention_mask
+            && let Some(meta) = session
+                .inputs()
+                .iter()
+                .find(|meta| meta.name == attention_mask)
         {
             Self::collect_unit_symbols(&meta.shape, true, &mut unit_symbols);
         }
@@ -3411,31 +3433,21 @@ impl DecodeCudaState {
         // the `has_dynamic_logical_input_shape` scan above; recognise it here from
         // the static policy so decode drives it at the growing logical length and,
         // like any growing logical input, forfeits CUDA-graph capture.
-        let mask_exposes_logical = bindings
-            .first()
-            .is_some_and(DeviceIoBinding::exposes_logical_input_shape);
-        // A logical-exposing mask that feeds *only* the additive causal-mask
-        // builder is still freeze-safe for a single-token decode step: the query
-        // window `Slice(CumSum(mask), Shape-q_seq, Shape)` saturates to the same
-        // position at `q_seq == 1` whether `Shape` is the logical length or the
-        // padded capacity (the `CumSum` plateaus across the zero-padding). So the
-        // decode step can freeze the mask to `max_len` (keeping `logical ==
-        // physical`, hence CUDA-graph capture-eligible) while prefill still exposes
-        // the logical length. Masks that reach a non-builder consumer (GLM-5.2's
-        // indexer `Add`) are not freeze-safe and keep forfeiting capture below.
-        let mask_decode_freeze_safe = bindings
-            .first()
-            .is_some_and(DeviceIoBinding::mask_decode_freeze_safe);
+        let mask_exposes_logical =
+            mask_binding.is_some_and(|index| bindings[index].exposes_logical_input_shape());
+        let mask_decode_freeze_safe =
+            mask_binding.is_none_or(|index| bindings[index].mask_decode_freeze_safe());
         if graph_capture.is_enabled()
             && csa_record_specs.is_empty()
             && mask_exposes_logical
             && !mask_decode_freeze_safe
+            && let Some(mask_index) = mask_binding
         {
             graph_capture.decline_if_enabled(
                 "attention_mask_consumers_are_capacity_aware",
                 format_args!(
                     "attention-mask binding '{}' exposes its logical valid length to a non-capacity-aware consumer",
-                    bindings[0].input_name()
+                    bindings[mask_index].input_name()
                 ),
             );
         }
@@ -3493,9 +3505,8 @@ impl DecodeCudaState {
         let input_ids_is_i64 = bindings[input_ids_binding].dtype == DataType::Int64;
         let position_is_i64 =
             position_ids_binding.is_some_and(|index| bindings[index].dtype == DataType::Int64);
-        let mask_is_i64 = bindings
-            .first()
-            .is_some_and(|binding| binding.dtype == DataType::Int64);
+        let mask_is_i64 =
+            mask_binding.is_some_and(|index| bindings[index].dtype == DataType::Int64);
         // When the model has a persistent position_ids binding it must be a
         // rank-1 i64 binding the writer can advance; when there is none, position
         // is derived from the mask alone (still byte-identical) and the writer
@@ -3569,6 +3580,7 @@ impl DecodeCudaState {
             },
             scratch_journal_telemetry: Arc::new(CudaScratchJournalTelemetry::default()),
             auxiliary_binding_range: auxiliary_start..auxiliary_end,
+            mask_binding,
             input_ids_binding,
             position_ids_binding,
             position_rank,
@@ -3680,6 +3692,9 @@ impl DecodeCudaState {
     }
 
     fn extend_mask(&mut self, start: usize, end: usize, expose_len: usize) -> anyhow::Result<()> {
+        let Some(mask_index) = self.mask_binding else {
+            return Ok(());
+        };
         if end > self.max_len || start > end || expose_len > self.max_len || end > expose_len {
             bail!(
                 "invalid CUDA mask update {start}..{end} (expose {expose_len}) for capacity {}",
@@ -3697,9 +3712,9 @@ impl DecodeCudaState {
         let row_stride = self.max_len * std::mem::size_of::<i64>();
         for sequence in 0..self.batch {
             let offset = sequence * row_stride + start * std::mem::size_of::<i64>();
-            self.bindings[0].write_bytes(offset, &ones)?;
+            self.bindings[mask_index].write_bytes(offset, &ones)?;
         }
-        self.bindings[0].set_logical_shape(vec![self.batch, expose_len])?;
+        self.bindings[mask_index].set_logical_shape(vec![self.batch, expose_len])?;
         Ok(())
     }
 
@@ -3728,6 +3743,9 @@ impl DecodeCudaState {
         valid_lens: &[usize],
         expose_len: usize,
     ) -> anyhow::Result<()> {
+        let Some(mask_index) = self.mask_binding else {
+            return Ok(());
+        };
         if valid_lens.len() != self.batch {
             bail!(
                 "ragged CUDA mask update expects {} per-row lengths, got {}",
@@ -3753,9 +3771,9 @@ impl DecodeCudaState {
                 .flat_map(|_| 1i64.to_le_bytes())
                 .collect::<Vec<_>>();
             let offset = sequence * row_stride;
-            self.bindings[0].write_bytes(offset, &ones)?;
+            self.bindings[mask_index].write_bytes(offset, &ones)?;
         }
-        self.bindings[0].set_logical_shape(vec![self.batch, expose_len])?;
+        self.bindings[mask_index].set_logical_shape(vec![self.batch, expose_len])?;
         Ok(())
     }
 
@@ -3804,10 +3822,13 @@ impl DecodeCudaState {
     /// same binding every step writes), so it changes no shape and does not
     /// disturb the captured graph or any peer row.
     fn zero_mask_row(&mut self, row: usize) -> anyhow::Result<()> {
+        let Some(mask_index) = self.mask_binding else {
+            return Ok(());
+        };
         let word = std::mem::size_of::<i64>();
         let row_stride = self.max_len * word;
         let zeros = vec![0u8; row_stride];
-        self.bindings[0].write_bytes(row * row_stride, &zeros)?;
+        self.bindings[mask_index].write_bytes(row * row_stride, &zeros)?;
         Ok(())
     }
 
@@ -3845,6 +3866,21 @@ impl DecodeCudaState {
                 self.batch
             );
         }
+        if self.batch > 1
+            && self.mask_binding.is_none()
+            && self
+                .row_lens
+                .iter()
+                .enumerate()
+                .any(|(peer, &len)| peer != row && len != 0)
+        {
+            bail!(
+                "native CUDA independent row reuse requires an attention_mask binding when \
+                 batch > 1; maskless models cannot isolate row {row} from sibling rows \
+                 (row_lens={:?})",
+                self.row_lens
+            );
+        }
         self.zero_mask_row(row)?;
         self.row_lens[row] = 0;
         self.row_active[row] = true;
@@ -3873,10 +3909,11 @@ impl DecodeCudaState {
 
     /// Whether every mutable batch-row participant can be restored
     /// independently. Fixed recurrent/convolution bindings are currently
-    /// shared device allocations without a row-slice snapshot seam, so they
-    /// must decline before a row is admitted.
+    /// shared device allocations without a row-slice snapshot seam, and
+    /// maskless decoders cannot isolate per-row KV visibility when `batch > 1`.
     pub(crate) fn supports_row_transactions(&self) -> bool {
         self.fixed_state_binding_range.is_empty()
+            && (self.batch <= 1 || self.mask_binding.is_some())
     }
 
     /// Restore one row's cursor, attention visibility, and activity without
@@ -3894,16 +3931,34 @@ impl DecodeCudaState {
                  baseline length {target_len}"
             );
         }
-        if target_len < current_len {
+        if self.batch > 1
+            && self.mask_binding.is_none()
+            && self
+                .row_lens
+                .iter()
+                .enumerate()
+                .any(|(peer, &len)| peer != row && len != target_len)
+        {
+            bail!(
+                "native CUDA independent row restore requires an attention_mask binding when \
+                 batch > 1; cannot restore row {row} to {target_len} with sibling row_lens={:?}",
+                self.row_lens
+            );
+        }
+        if target_len < current_len
+            && let Some(mask_index) = self.mask_binding
+        {
             let word = std::mem::size_of::<i64>();
             let row_stride = self.max_len * word;
             let zeros = vec![0u8; (current_len - target_len) * word];
-            self.bindings[0].write_bytes(row * row_stride + target_len * word, &zeros)?;
+            self.bindings[mask_index].write_bytes(row * row_stride + target_len * word, &zeros)?;
         }
         self.row_lens[row] = target_len;
         self.row_active[row] = active;
         let logical_len = self.row_lens.iter().copied().max().unwrap_or_default();
-        self.bindings[0].set_logical_shape(vec![self.batch, logical_len])?;
+        if let Some(mask_index) = self.mask_binding {
+            self.bindings[mask_index].set_logical_shape(vec![self.batch, logical_len])?;
+        }
         self.set_logical_len(logical_len)
     }
 
@@ -4128,20 +4183,22 @@ impl DecodeCudaState {
     }
 
     pub(crate) fn rewind(&mut self, target_len: usize) -> anyhow::Result<()> {
-        if target_len < self.logical_len {
-            // Clear the now-invalid mask tail on *every* row (the mask binding is
-            // physically `[batch, max_len]`). A uniform batch shares one length so
-            // one row would suffice, but a ragged batch (stage 3a, #750) can leave
-            // per-row `1`s beyond `target_len`; zeroing every row's tail keeps a
-            // reused batched session from inheriting a stale attend window.
-            let zeros = vec![0u8; (self.logical_len - target_len) * std::mem::size_of::<i64>()];
-            let row_stride = self.max_len * std::mem::size_of::<i64>();
-            for sequence in 0..self.batch {
-                let offset = sequence * row_stride + target_len * std::mem::size_of::<i64>();
-                self.bindings[0].write_bytes(offset, &zeros)?;
+        if let Some(mask_index) = self.mask_binding {
+            if target_len < self.logical_len {
+                // Clear the now-invalid mask tail on *every* row (the mask binding is
+                // physically `[batch, max_len]`). A uniform batch shares one length so
+                // one row would suffice, but a ragged batch (stage 3a, #750) can leave
+                // per-row `1`s beyond `target_len`; zeroing every row's tail keeps a
+                // reused batched session from inheriting a stale attend window.
+                let zeros = vec![0u8; (self.logical_len - target_len) * std::mem::size_of::<i64>()];
+                let row_stride = self.max_len * std::mem::size_of::<i64>();
+                for sequence in 0..self.batch {
+                    let offset = sequence * row_stride + target_len * std::mem::size_of::<i64>();
+                    self.bindings[mask_index].write_bytes(offset, &zeros)?;
+                }
             }
+            self.bindings[mask_index].set_logical_shape(vec![self.batch, target_len])?;
         }
-        self.bindings[0].set_logical_shape(vec![self.batch, target_len])?;
         // Ragged per-row lengths collapse back to the uniform rewind target
         // (stage 3a, #750): after a rewind every row shares `target_len`.
         self.row_lens.fill(target_len);
@@ -4197,7 +4254,8 @@ impl DecodeCudaState {
         telemetry_role: CudaScratchRole,
         complete: bool,
     ) -> anyhow::Result<Vec<(usize, OwnedCudaScratch)>> {
-        let dense = complete.then_some(0).into_iter().chain(
+        let mask_iter = complete.then_some(self.mask_binding).flatten().into_iter();
+        let dense = mask_iter.chain(
             complete
                 .then_some(self.kv_binding_range.clone())
                 .into_iter()
@@ -4209,7 +4267,7 @@ impl DecodeCudaState {
                 self.csa_record_binding_range.len()
                     + self.fixed_state_binding_range.len()
                     + if complete {
-                        1 + self.kv_binding_range.len()
+                        usize::from(self.mask_binding.is_some()) + self.kv_binding_range.len()
                     } else {
                         0
                     },
@@ -4236,8 +4294,11 @@ impl DecodeCudaState {
         Ok(scratch)
     }
 
-    fn allocate_rewind_mask_undo_scratch(&self) -> anyhow::Result<OwnedCudaScratch> {
-        let binding = &self.bindings[0];
+    fn allocate_rewind_mask_undo_scratch(&self) -> anyhow::Result<Option<OwnedCudaScratch>> {
+        let Some(mask_index) = self.mask_binding else {
+            return Ok(None);
+        };
+        let binding = &self.bindings[mask_index];
         let bytes =
             checked_shape_bytes(binding.physical_shape(), binding.dtype).with_context(|| {
                 format!(
@@ -4252,6 +4313,7 @@ impl DecodeCudaState {
             &self.scratch_journal_telemetry,
             || "allocate CUDA attention-mask restore undo scratch".to_string(),
         )
+        .map(Some)
     }
 
     pub(super) fn state_restore_poisoned(&self) -> bool {
@@ -4349,7 +4411,9 @@ impl DecodeCudaState {
     }
 
     fn sync_state_bindings(&self, operation: &str) -> anyhow::Result<()> {
-        self.bindings[0]
+        self.bindings
+            .first()
+            .context("CUDA state has no bindings to synchronize")?
             .allocator()
             .sync()
             .with_context(|| format!("{operation}: wait for CUDA state binding work to complete"))
@@ -4477,7 +4541,9 @@ impl DecodeCudaState {
             identity: self.state_identity,
             complete: complete.then(|| CudaCheckpointGeometry {
                 capacity: self.max_len,
-                mask_len: self.bindings[0].logical_shape()[1],
+                mask_len: self.mask_binding.map_or(self.logical_len, |index| {
+                    self.bindings[index].logical_shape()[1]
+                }),
                 row_len: self.row_lens[0],
             }),
             buffers: scratch,
@@ -4586,19 +4652,23 @@ impl DecodeCudaState {
             CudaScratchRole::RestoreUndo,
             complete.is_some(),
         )?;
-        let mut mask_undo = (target_len.is_some() && complete.is_none())
-            .then(|| self.allocate_rewind_mask_undo_scratch())
-            .transpose()?;
+        let mut mask_undo = if target_len.is_some() && complete.is_none() {
+            self.allocate_rewind_mask_undo_scratch()?
+        } else {
+            None
+        };
 
         let old_logical_len = self.logical_len;
-        let old_mask_len = self.bindings[0].logical_shape()[1];
+        let old_mask_len = self.mask_binding.map_or(self.logical_len, |index| {
+            self.bindings[index].logical_shape()[1]
+        });
         let mut old_row_lens = Vec::new();
         old_row_lens
             .try_reserve_exact(self.row_lens.len())
             .context("allocate CUDA row-length restore journal")?;
         old_row_lens.extend_from_slice(&self.row_lens);
-        if let Some(mask_undo) = &mut mask_undo {
-            let mask = &self.bindings[0];
+        if let (Some(mask_index), Some(mask_undo)) = (self.mask_binding, &mut mask_undo) {
+            let mask = &self.bindings[mask_index];
             let bytes = checked_shape_bytes(mask.physical_shape(), mask.dtype)
                 .context("CUDA attention-mask undo byte count")?;
             mask.snapshot_device_into(mask_undo.buffer_mut(), bytes)
@@ -4626,9 +4696,12 @@ impl DecodeCudaState {
         // A complete restore at the same cut changes bytes, not any captured
         // shape, address, or cursor. Keep the existing graph in that case.
         let same_complete_cut = complete.is_some_and(|geometry| {
+            let current_mask_len = self.mask_binding.map_or(self.logical_len, |index| {
+                self.bindings[index].logical_shape()[1]
+            });
             target_len == Some(self.logical_len)
                 && self.row_lens[0] == geometry.row_len
-                && self.bindings[0].logical_shape()[1] == geometry.mask_len
+                && current_mask_len == geometry.mask_len
         });
         if invalidate_graph && !same_complete_cut {
             self.invalidate_graph(
@@ -4666,7 +4739,10 @@ impl DecodeCudaState {
                     })?;
             }
             if let Some((geometry, len)) = complete.zip(target_len) {
-                self.bindings[0].set_logical_shape(vec![self.batch, geometry.mask_len])?;
+                if let Some(mask_index) = self.mask_binding {
+                    self.bindings[mask_index]
+                        .set_logical_shape(vec![self.batch, geometry.mask_len])?;
+                }
                 self.row_lens[0] = geometry.row_len;
                 self.set_logical_len(len)?;
             }
@@ -4677,8 +4753,8 @@ impl DecodeCudaState {
         };
 
         let mut undo_errors = Vec::new();
-        if let Some(mask_undo) = &mask_undo {
-            let mask = &mut self.bindings[0];
+        if let (Some(mask_index), Some(mask_undo)) = (self.mask_binding, &mask_undo) {
+            let mask = &mut self.bindings[mask_index];
             let bytes = checked_shape_bytes(mask.physical_shape(), mask.dtype)
                 .context("CUDA attention-mask undo byte count");
             match bytes {
@@ -4727,9 +4803,10 @@ impl DecodeCudaState {
             }
         }
         if target_len.is_some() {
-            if let Err(error) = self.bindings[0]
-                .set_logical_shape(vec![self.batch, old_mask_len])
-                .context("restore CUDA attention-mask logical shape after rollback failure")
+            if let Some(mask_index) = self.mask_binding
+                && let Err(error) = self.bindings[mask_index]
+                    .set_logical_shape(vec![self.batch, old_mask_len])
+                    .context("restore CUDA attention-mask logical shape after rollback failure")
             {
                 undo_errors.push(error);
             }
@@ -4761,35 +4838,37 @@ impl DecodeCudaState {
     }
 
     fn rewind_dense_state_only(&mut self, target_len: usize) -> anyhow::Result<()> {
-        if target_len < self.logical_len {
-            let bytes_per_word = std::mem::size_of::<i64>();
-            let tail_bytes = self
-                .logical_len
-                .checked_sub(target_len)
-                .and_then(|words| words.checked_mul(bytes_per_word))
-                .context("CUDA rewind mask tail byte count overflow")?;
-            let mut zeros = Vec::new();
-            zeros
-                .try_reserve_exact(tail_bytes)
-                .context("allocate CUDA rewind mask tail")?;
-            zeros.resize(tail_bytes, 0);
-            let row_stride = self
-                .max_len
-                .checked_mul(bytes_per_word)
-                .context("CUDA rewind mask row stride overflow")?;
-            for sequence in 0..self.batch {
-                let offset = sequence
-                    .checked_mul(row_stride)
-                    .and_then(|offset| {
-                        target_len
-                            .checked_mul(bytes_per_word)
-                            .and_then(|tail| offset.checked_add(tail))
-                    })
-                    .context("CUDA rewind mask offset overflow")?;
-                self.bindings[0].write_bytes(offset, &zeros)?;
+        if let Some(mask_index) = self.mask_binding {
+            if target_len < self.logical_len {
+                let bytes_per_word = std::mem::size_of::<i64>();
+                let tail_bytes = self
+                    .logical_len
+                    .checked_sub(target_len)
+                    .and_then(|words| words.checked_mul(bytes_per_word))
+                    .context("CUDA rewind mask tail byte count overflow")?;
+                let mut zeros = Vec::new();
+                zeros
+                    .try_reserve_exact(tail_bytes)
+                    .context("allocate CUDA rewind mask tail")?;
+                zeros.resize(tail_bytes, 0);
+                let row_stride = self
+                    .max_len
+                    .checked_mul(bytes_per_word)
+                    .context("CUDA rewind mask row stride overflow")?;
+                for sequence in 0..self.batch {
+                    let offset = sequence
+                        .checked_mul(row_stride)
+                        .and_then(|offset| {
+                            target_len
+                                .checked_mul(bytes_per_word)
+                                .and_then(|tail| offset.checked_add(tail))
+                        })
+                        .context("CUDA rewind mask offset overflow")?;
+                    self.bindings[mask_index].write_bytes(offset, &zeros)?;
+                }
             }
+            self.bindings[mask_index].set_logical_shape(vec![self.batch, target_len])?;
         }
-        self.bindings[0].set_logical_shape(vec![self.batch, target_len])?;
         self.row_lens.fill(target_len);
         self.set_logical_len(target_len)
     }
@@ -5113,6 +5192,9 @@ impl DecodeCudaState {
     /// No-op when the position is at/over physical capacity (the writer guarded
     /// it, so nothing was written).
     fn clear_trailing_mask_bit(&mut self, position: usize) -> anyhow::Result<()> {
+        let Some(mask_index) = self.mask_binding else {
+            return Ok(());
+        };
         if position >= self.max_len {
             return Ok(());
         }
@@ -5120,7 +5202,7 @@ impl DecodeCudaState {
         let row_stride = self.max_len * word;
         for sequence in 0..self.batch {
             let offset = sequence * row_stride + position * word;
-            self.bindings[0].write_bytes(offset, &0i64.to_le_bytes())?;
+            self.bindings[mask_index].write_bytes(offset, &0i64.to_le_bytes())?;
         }
         Ok(())
     }
@@ -5135,6 +5217,9 @@ impl DecodeCudaState {
             .device_token_loop_scratch
             .as_ref()
             .context("device token loop scratch is not allocated")?;
+        let mask_index = self
+            .mask_binding
+            .context("device token loop requires an attention_mask binding")?;
         let position_binding = if self.device_token_loop_write_position {
             let position_index = self
                 .position_ids_binding
@@ -5146,7 +5231,7 @@ impl DecodeCudaState {
         self.greedy_result.device_token_writer(
             &self.bindings[self.input_ids_binding],
             position_binding,
-            &self.bindings[0],
+            &self.bindings[mask_index],
             scratch,
             self.device_token_loop_k,
             next_position,
@@ -5166,7 +5251,7 @@ impl DecodeCudaState {
             .context("device token loop scratch is not allocated")?;
         let word = std::mem::size_of::<u32>();
         let mut bytes = vec![0_u8; (k + 1) * word];
-        scratch.read_bytes_into(&mut bytes)?;
+        self.bindings[self.logits_binding].read_derived_bytes_into(scratch, &mut bytes)?;
         let mut tokens = Vec::with_capacity(produced);
         for slot in 0..produced {
             let base = slot * word;
@@ -5207,7 +5292,10 @@ impl DecodeCudaState {
     /// latched capture-error bitmask (the kernel copies the one shared word into
     /// each slot). At `batch == 1` the argmax launch geometry and the 8-byte
     /// read-back are byte-identical to the previous single-sequence path.
-    fn read_greedy_result_batch(&mut self) -> anyhow::Result<Vec<(TokenId, u32)>> {
+    fn read_greedy_result_batch(
+        &mut self,
+        session: &mut InferenceSession,
+    ) -> anyhow::Result<Vec<(TokenId, u32)>> {
         let vocab = *self
             .logits_shape
             .last()
@@ -5219,7 +5307,15 @@ impl DecodeCudaState {
         )?;
         let word = std::mem::size_of::<u32>();
         let mut bytes = vec![0_u8; self.batch * 2 * word];
-        self.greedy_result.read_bytes_into(&mut bytes)?;
+        if let Err(error) = self.bindings[self.logits_binding]
+            .read_derived_bytes_into(&mut self.greedy_result, &mut bytes)
+        {
+            // Clear any failed device validation boundary immediately so caller
+            // rollback (`invalidate_graph` + KV length restore) does not trip
+            // the same stale receipt and poison an otherwise recoverable session.
+            let _ = self.invalidate_graph(session);
+            return Err(error.into());
+        }
         let mut rows = Vec::with_capacity(self.batch);
         for sequence in 0..self.batch {
             let base = sequence * 2 * word;
@@ -5238,8 +5334,11 @@ impl DecodeCudaState {
         Ok(rows)
     }
 
-    fn read_greedy_result(&mut self) -> anyhow::Result<(TokenId, u32)> {
-        let rows = self.read_greedy_result_batch()?;
+    fn read_greedy_result(
+        &mut self,
+        session: &mut InferenceSession,
+    ) -> anyhow::Result<(TokenId, u32)> {
+        let rows = self.read_greedy_result_batch(session)?;
         rows.into_iter()
             .next()
             .context("device argmax returned no rows")
