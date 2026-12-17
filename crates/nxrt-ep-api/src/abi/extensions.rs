@@ -54,6 +54,8 @@ pub const CAP_CREATE_CONFIGURED_FACTORY_V1: u64 = 1 << 11;
 pub const CAP_DEVICE_RUNTIME_V1: u64 = 1 << 12;
 /// Plugin can certify exact input/output device aliases for compiled plans.
 pub const CAP_DEVICE_ALIAS_V1: u64 = 1 << 13;
+/// Plugin provides explicit, factory-scoped virtual device backing operations.
+pub const CAP_DEVICE_BACKING_V1: u64 = 1 << 14;
 
 /// Mask of the initial 7 V1 capabilities present in the base prefix of
 /// [`NxrtEpExtensionsV1`] (up to `query_unload_readiness`).
@@ -80,7 +82,8 @@ pub const CAP_KNOWN_MASK: u64 = CAP_V1_BASE_MASK
     | CAP_DEVICE_GRAPH_V1
     | CAP_CREATE_CONFIGURED_FACTORY_V1
     | CAP_DEVICE_RUNTIME_V1
-    | CAP_DEVICE_ALIAS_V1;
+    | CAP_DEVICE_ALIAS_V1
+    | CAP_DEVICE_BACKING_V1;
 
 /// Return the largest complete V1 prefix byte size (`<= struct_size`) that ends
 /// cleanly on a whole callback-slot boundary (never splitting a function pointer).
@@ -99,6 +102,7 @@ pub const fn negotiated_v1_size(struct_size: u32) -> u32 {
         std::mem::offset_of!(NxrtEpExtensionsV1, create_configured_factory) as u32 + ptr_size,
         std::mem::offset_of!(NxrtEpExtensionsV1, query_device_runtime_api) as u32 + ptr_size,
         std::mem::offset_of!(NxrtEpExtensionsV1, query_device_alias) as u32 + ptr_size,
+        std::mem::offset_of!(NxrtEpExtensionsV1, query_device_backing_api) as u32 + ptr_size,
     ];
     let mut best = EP_EXTENSIONS_V1_BASE_SIZE;
     let mut i = 0;
@@ -149,6 +153,11 @@ pub const fn allowed_v1_capabilities_for_size(struct_size: u32) -> u64 {
     if struct_size >= std::mem::offset_of!(NxrtEpExtensionsV1, query_device_alias) as u32 + ptr_size
     {
         mask |= CAP_DEVICE_ALIAS_V1;
+    }
+    if struct_size
+        >= std::mem::offset_of!(NxrtEpExtensionsV1, query_device_backing_api) as u32 + ptr_size
+    {
+        mask |= CAP_DEVICE_BACKING_V1;
     }
     mask
 }
@@ -459,6 +468,67 @@ pub type QueryDeviceRuntimeApiV1 = unsafe extern "C" fn(out: *mut NxrtDeviceRunt
 pub type QueryDeviceAliasV1 =
     unsafe extern "C" fn(info: *const ort::OrtNodeComputeInfo, input: usize, output: usize) -> i32;
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NxrtByteRangeV1 {
+    pub offset: usize,
+    pub bytes: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NxrtDeviceCommitRangeV1 {
+    pub allocation: *const c_void,
+    pub range: NxrtByteRangeV1,
+}
+
+/// Virtual backing for allocations owned by the configured runtime factory.
+/// Reserve/commit do not replace an allocation with an eager device buffer.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NxrtDeviceBackingApiV1 {
+    pub struct_size: u32,
+    pub version: u32,
+    pub allocate_committed: Option<
+        unsafe extern "C" fn(
+            *mut ort::OrtEpFactory,
+            usize,
+            usize,
+            *const NxrtByteRangeV1,
+            usize,
+            *mut *mut c_void,
+        ) -> ort::OrtStatusPtr,
+    >,
+    pub commit_ranges: Option<
+        unsafe extern "C" fn(
+            *mut ort::OrtEpFactory,
+            *const NxrtDeviceCommitRangeV1,
+            usize,
+        ) -> ort::OrtStatusPtr,
+    >,
+    pub committed_bytes: Option<
+        unsafe extern "C" fn(
+            *mut ort::OrtEpFactory,
+            *const c_void,
+            *mut usize,
+        ) -> ort::OrtStatusPtr,
+    >,
+}
+
+impl Default for NxrtDeviceBackingApiV1 {
+    fn default() -> Self {
+        Self {
+            struct_size: std::mem::size_of::<Self>() as u32,
+            version: EP_EXTENSIONS_VERSION,
+            allocate_committed: None,
+            commit_ranges: None,
+            committed_bytes: None,
+        }
+    }
+}
+
+pub type QueryDeviceBackingApiV1 = unsafe extern "C" fn(out: *mut NxrtDeviceBackingApiV1) -> i32;
+
 /// Signature of the single optional [`EP_EXTENSIONS_SYMBOL`] entry point.
 ///
 /// The caller initializes `out->struct_size = sizeof(NxrtEpExtensionsV1)` and
@@ -492,6 +562,7 @@ pub struct NxrtEpExtensionsV1 {
     pub create_configured_factory: Option<CreateConfiguredFactoryV1>,
     pub query_device_runtime_api: Option<QueryDeviceRuntimeApiV1>,
     pub query_device_alias: Option<QueryDeviceAliasV1>,
+    pub query_device_backing_api: Option<QueryDeviceBackingApiV1>,
 }
 
 impl Default for NxrtEpExtensionsV1 {
@@ -514,6 +585,7 @@ impl Default for NxrtEpExtensionsV1 {
             create_configured_factory: None,
             query_device_runtime_api: None,
             query_device_alias: None,
+            query_device_backing_api: None,
         }
     }
 }
@@ -536,6 +608,7 @@ pub struct ResolvedPluginExtensions {
     pub create_configured_factory: Option<CreateConfiguredFactoryV1>,
     pub query_device_runtime_api: Option<QueryDeviceRuntimeApiV1>,
     pub query_device_alias: Option<QueryDeviceAliasV1>,
+    pub query_device_backing_api: Option<QueryDeviceBackingApiV1>,
 }
 
 /// Write a NUL-terminated UTF-8 diagnostic into a caller-supplied C buffer.
@@ -777,6 +850,13 @@ pub fn validate_extensions_table(
             "query_device_alias",
             table.query_device_alias,
         )?,
+        query_device_backing_api: require_slot(
+            path,
+            caps,
+            CAP_DEVICE_BACKING_V1,
+            "query_device_backing_api",
+            table.query_device_backing_api,
+        )?,
     })
 }
 
@@ -975,6 +1055,9 @@ mod tests {
     ) -> i32 {
         0
     }
+    unsafe extern "C" fn dummy_device_backing(_: *mut NxrtDeviceBackingApiV1) -> i32 {
+        0
+    }
 
     #[test]
     fn empty_table_is_valid_for_pure_ort_plugin() {
@@ -1003,6 +1086,7 @@ mod tests {
             create_configured_factory: Some(dummy_configured_factory),
             query_device_runtime_api: Some(dummy_device_runtime),
             query_device_alias: Some(dummy_device_alias),
+            query_device_backing_api: Some(dummy_device_backing),
             ..NxrtEpExtensionsV1::default()
         };
         let resolved = validate_extensions_table(Path::new("full.so"), &table).unwrap();
@@ -1020,6 +1104,7 @@ mod tests {
         assert!(resolved.create_configured_factory.is_some());
         assert!(resolved.query_device_runtime_api.is_some());
         assert!(resolved.query_device_alias.is_some());
+        assert!(resolved.query_device_backing_api.is_some());
         let live = unsafe { resolved.query_unload_readiness(Path::new("full.so")) }.unwrap();
         assert_eq!(live, Some(3));
     }

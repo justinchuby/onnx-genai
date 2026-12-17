@@ -11,6 +11,7 @@ use nxrt_ir::{DataType, DeviceId, Dim, Graph, SymbolId, ValueId, checked_expecte
 use nxrt_ort_sys as ort;
 
 use super::{
+    cuda_plugin::CudaPluginBuffer,
     host::{
         HostKernelContext, HostOrtValue, HostOrtValueStorage, HostTensorTypeAndShapeInfo,
         check_compute_status, status_error,
@@ -358,8 +359,7 @@ impl DeviceBoundary {
     fn accepts_resident(&self, buffer: &DeviceBuffer) -> bool {
         buffer.info == self.info
             && buffer
-                .allocator
-                .runtime
+                .runtime()
                 .device
                 .as_ref()
                 .is_some_and(|origin| Arc::ptr_eq(&origin.transaction, &self.transaction))
@@ -484,13 +484,36 @@ pub(super) struct DeviceBuffer {
     pub(super) token: *mut c_void,
     pub(super) len: usize,
     pub(super) info: *const ort::OrtMemoryInfo,
-    allocator: Rc<DeviceAllocator>,
+    owner: DeviceBufferOwner,
+}
+
+enum DeviceBufferOwner {
+    Ort(Rc<DeviceAllocator>),
+    ConfiguredCuda {
+        allocation: Box<CudaPluginBuffer>,
+        runtime: Arc<PluginRuntime>,
+    },
 }
 
 /// An opaque, completed allocation from a Native plugin invocation.
 /// It is thread-local and can be rebound to its originating runtime or another
 /// plan using the same configured CUDA factory and registered allocator.
 pub struct PluginDeviceTensor(HostOrtValue);
+
+impl PluginDeviceTensor {
+    /// Borrow the underlying configured-factory owner, if this tensor was
+    /// bound from a CUDA runtime allocation. Use it to grow backing without
+    /// replacing the tensor or changing its physical shape.
+    pub fn cuda_allocation(&self) -> Option<&CudaPluginBuffer> {
+        let HostOrtValueStorage::Resident(buffer) = &self.0.storage else {
+            unreachable!("a resident tensor owns a Device allocation");
+        };
+        match &buffer.owner {
+            DeviceBufferOwner::ConfiguredCuda { allocation, .. } => Some(allocation.as_ref()),
+            DeviceBufferOwner::Ort(_) => None,
+        }
+    }
+}
 
 /// A Host seed or completed device allocation for a resident invocation.
 pub enum PluginDeviceInput<'a> {
@@ -586,8 +609,15 @@ impl DeviceScratch {
 }
 
 impl DeviceBuffer {
+    fn runtime(&self) -> &Arc<PluginRuntime> {
+        match &self.owner {
+            DeviceBufferOwner::Ort(allocator) => &allocator.runtime,
+            DeviceBufferOwner::ConfiguredCuda { runtime, .. } => runtime,
+        }
+    }
+
     fn bind(self, runtime: &Arc<PluginRuntime>, spec: &TensorSpec) -> Result<HostOrtValue> {
-        if !Arc::ptr_eq(&self.allocator.runtime, runtime)
+        if !Arc::ptr_eq(self.runtime(), runtime)
             || !runtime
                 .device
                 .as_ref()
@@ -605,7 +635,9 @@ impl DeviceBuffer {
 
 impl Drop for DeviceBuffer {
     fn drop(&mut self) {
-        unsafe { (self.allocator.free)(self.allocator.raw, self.token) };
+        if let DeviceBufferOwner::Ort(allocator) = &self.owner {
+            unsafe { (allocator.free)(allocator.raw, self.token) };
+        }
     }
 }
 
@@ -798,6 +830,56 @@ impl Partition {
 
     pub(super) fn new(graph: &Graph) -> Result<Self> {
         PartitionTemplate::new(graph)?.resolve(&HashMap::new(), false)
+    }
+
+    pub(super) fn bind_cuda_input(
+        &self,
+        runtime: &Arc<PluginRuntime>,
+        index: usize,
+        allocation: CudaPluginBuffer,
+    ) -> Result<PluginDeviceTensor> {
+        self.require_resident()?;
+        let spec = self.inputs.get(index).ok_or_else(|| {
+            kernel_error(format!(
+                "CUDA input {index} is out of range for a {}-input Device invocation",
+                self.input_count()
+            ))
+        })?;
+        let factory = runtime.cuda_factory_owner.as_ref().ok_or_else(|| {
+            kernel_error(
+                "CUDA allocations require a Device graph compiled from their configured factory",
+            )
+        })?;
+        factory.verify_owned(&allocation, "bind_cuda_input", "input")?;
+        let info = runtime
+            .device
+            .as_ref()
+            .expect("configured Device boundary")
+            .info;
+        let descriptor = memory_info::identity(info)
+            .ok_or_else(|| {
+                kernel_error(
+                    "CUDA allocation has no registered device descriptor; recreate the factory",
+                )
+            })?
+            .0;
+        let alignment = descriptor.alignment.max(spec.dtype.byte_size());
+        if allocation.len() != spec.len || !allocation.as_ptr().addr().is_multiple_of(alignment) {
+            return Err(kernel_error(format!(
+                "CUDA input {index} with {:?} {:?} needs {} bytes aligned to {alignment}; allocate the exact compiled tensor",
+                spec.dtype, spec.shape, spec.len
+            )));
+        }
+        let buffer = DeviceBuffer {
+            token: allocation.as_ptr().cast_mut(),
+            len: allocation.len(),
+            info,
+            owner: DeviceBufferOwner::ConfiguredCuda {
+                allocation: Box::new(allocation),
+                runtime: Arc::clone(runtime),
+            },
+        };
+        buffer.bind(runtime, spec).map(resident_output)
     }
 }
 
@@ -1121,7 +1203,7 @@ impl DeviceAllocator {
             token,
             len: spec.len,
             info,
-            allocator: Rc::clone(self),
+            owner: DeviceBufferOwner::Ort(Rc::clone(self)),
         })
     }
 }
@@ -3069,12 +3151,12 @@ mod tests {
             token,
             len,
             info,
-            allocator: Rc::new(DeviceAllocator {
+            owner: DeviceBufferOwner::Ort(Rc::new(DeviceAllocator {
                 raw: ptr::null_mut(),
                 release,
                 free,
                 runtime: owner.clone(),
-            }),
+            })),
         };
         let spec = TensorSpec {
             dtype: DataType::Float32,

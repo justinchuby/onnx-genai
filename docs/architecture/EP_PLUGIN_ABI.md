@@ -27,6 +27,10 @@ Legacy plugins and C test fixtures that do not export `nxrt_ep_query_extensions_
 
 `CAP_DEVICE_ALIAS_V1` certifies exact device aliases for the actual compiled partition, not for an operator name. The writer must accept aliasing and no later operation may read the old input. The host checks exclusive ownership, registered allocator identity, and equal dense geometry before exposing the same allocation as a read-only input and writable output. An in-place step consumes its input owner and publishes the output only after completion; a failed step cannot restore the previous state.
 
+`CAP_DEVICE_BACKING_V1` exposes partial device backing through the configured factory. The host and plugin validate each byte range against its live allocation before an atomic growth operation. New mappings keep the virtual address and existing bytes intact; callers must initialize the new bytes before reading them. Factories without on-demand backing or with a governor that cannot admit the requested mapped growth reject the operation rather than substituting eager memory or dropping the budget requirement.
+
+Native Device invocations can consume a typed allocation from their own configured CUDA factory. An in-place step returns that same owner, not an ORT allocator wrapper around a borrowed pointer. Partial backing is permitted only when the caller can prove the actual kernel's read/write footprint is mapped and all previous work is ordered.
+
 ### Runtime Discovery for First-Party CUDA Plugin (`ONNX_GENAI_CUDA_EP_LIB`)
 
 `nxrt-ep-api::abi::cuda_plugin::discover_cuda_plugin_library()` locates `libnxrt_ep_cuda_plugin.so` / `nxrt_ep_cuda_plugin.dll` in deterministic order:

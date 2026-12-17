@@ -575,6 +575,30 @@ pub struct PreparedDeviceInvocation {
 }
 
 impl PreparedDeviceInvocation {
+    /// Bind an owned allocation from the same CUDA factory to one compiled input
+    /// without uploading, copying, or materializing the full tensor.
+    ///
+    /// # Safety
+    /// All prior device work using this allocation must have completed. No
+    /// outstanding capture, graph replay, or external pointer may access it
+    /// independently of this owner. Back and initialize every byte read by
+    /// the plan and back every byte written at each invocation, including
+    /// when rebinding an output as the next input.
+    pub unsafe fn bind_cuda_input(
+        &self,
+        index: usize,
+        allocation: super::cuda_plugin::CudaPluginBuffer,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<super::PluginDeviceTensor> {
+        let shared = &self.kernel.shared;
+        let partition = shared
+            .device_contract
+            .as_ref()
+            .expect("prepared Device invocation")
+            .invocation_partition(extents)?;
+        partition.bind_cuda_input(&shared.runtime, index, allocation)
+    }
+
     /// Run with Host seeds, read-only residents or exclusive in-place
     /// allocations in compiled input order. An in-place allocation is consumed
     /// even on failure; callers must not reuse a previous logical state after

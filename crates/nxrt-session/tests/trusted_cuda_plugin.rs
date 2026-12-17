@@ -335,7 +335,7 @@ fn trusted_cuda_plugin_reuses_resident_input() -> Result<(), Box<dyn std::error:
 
 #[test]
 #[ignore = "requires an NVIDIA GPU and a CUDA-enabled cdylib; set ONNX_GENAI_CUDA_EP_LIB"]
-fn configured_cuda_factory_updates_fixed_kv_without_reuploading_the_cache()
+fn configured_cuda_factory_updates_fixed_kv_in_its_growable_backing()
 -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ep_api::abi::{
         PluginDeviceAlias, PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition,
@@ -353,12 +353,13 @@ fn configured_cuda_factory_updates_fixed_kv_without_reuploading_the_cache()
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 13);
     graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
-    let past = graph.create_named_value("past", DataType::Float32, static_shape([1, 1, 4, 2]));
+    let capacity = 8 << 20;
+    let kv_shape = [1, 1, capacity, 2];
+    let past = graph.create_named_value("past", DataType::Float32, static_shape(kv_shape));
     let current =
         graph.create_named_value("current", DataType::Float32, static_shape([1, 1, 1, 2]));
     let pos = graph.create_named_value("pos", DataType::Int64, static_shape([1, 1]));
-    let present =
-        graph.create_named_value("present", DataType::Float32, static_shape([1, 1, 4, 2]));
+    let present = graph.create_named_value("present", DataType::Float32, static_shape(kv_shape));
     for input in [past, current, pos] {
         graph.add_input(input);
     }
@@ -372,7 +373,7 @@ fn configured_cuda_factory_updates_fixed_kv_without_reuploading_the_cache()
         )
         .with_domain(nxrt_ir::RUNTIME_DOMAIN),
     );
-    let (_, kernel) = factory.compile_device_graph(&graph, None, cpu.clone())?;
+    let (_, kernel) = factory.compile_device_graph(&graph, None, cpu)?;
     let plan = kernel.prepare_device_invocation_with_aliases(
         &[PluginOutputDisposition::Resident],
         &[PluginDeviceAlias {
@@ -396,30 +397,46 @@ fn configured_cuda_factory_updates_fixed_kv_without_reuploading_the_cache()
         };
         Ok::<_, nxrt_ep_api::EpError>(output)
     };
-    let seed = [0u8; 32];
-    let past = run(PluginDeviceInput::InPlaceHost(&seed), [1., 2.], 1)?;
-    let past = run(PluginDeviceInput::InPlace(past), [3., 4.], 3)?;
-
-    let mut readback = Graph::new();
-    readback.set_opset_import(String::new(), 13);
-    let x = readback.create_named_value("x", DataType::Float32, static_shape([1, 1, 4, 2]));
-    let y = readback.create_named_value("y", DataType::Float32, static_shape([1, 1, 4, 2]));
-    readback.add_input(x);
-    readback.add_output(y);
-    readback.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]));
-    let (_, kernel) = factory.compile_device_graph(&readback, None, cpu)?;
-    let outputs = kernel
-        .prepare_device_invocation(&[PluginOutputDisposition::Host])?
-        .run(vec![PluginDeviceInput::Resident(&past)], None)?;
-    let [PluginDeviceOutput::Host(result)] = outputs.as_slice() else {
-        panic!("expected one Host readback from the resident cache");
-    };
+    let row_bytes = 2 * size_of::<f32>();
+    let seed = [0u8; 16];
+    let mut allocation = factory.allocate_committed(
+        capacity * row_bytes,
+        256,
+        std::slice::from_ref(&(0..seed.len())),
+    )?;
+    let address = allocation.as_ptr();
+    factory.copy_from_host(&seed, &mut allocation)?;
+    // SAFETY: the seed upload is complete. KvCacheCapacityAppend only writes
+    // the selected row, which is mapped before each call; no graph borrows it.
+    let past = unsafe { plan.bind_cuda_input(0, allocation, None)? };
+    let past = run(PluginDeviceInput::InPlace(past), [1., 2.], 1)?;
+    let allocation = past
+        .cuda_allocation()
+        .expect("in-place update retains the allocation owner");
+    let offset = (capacity - 1) * row_bytes;
+    assert_eq!(allocation.as_ptr(), address);
+    factory.commit_allocation_ranges(&[(allocation, offset..offset + row_bytes)])?;
+    let past = run(
+        PluginDeviceInput::InPlace(past),
+        [3., 4.],
+        (capacity - 1) as i64,
+    )?;
+    let allocation = past
+        .cuda_allocation()
+        .expect("growth keeps the allocation owner");
+    assert_eq!(allocation.as_ptr(), address);
+    let mut first = [0; 16];
+    factory.copy_to_host(allocation, &mut first)?;
     assert_eq!(
-        result,
-        &[0_f32, 0., 1., 2., 0., 0., 3., 4.]
-            .map(f32::to_ne_bytes)
-            .concat()
+        first.as_slice(),
+        &[0_f32, 0., 1., 2.].map(f32::to_ne_bytes).concat()
     );
+    let mut tail = factory.allocate(row_bytes, 256)?;
+    factory.copy_device_to_device(allocation, offset, &mut tail, 0, row_bytes)?;
+    factory.sync()?;
+    let mut last = [0; 8];
+    factory.copy_to_host(&tail, &mut last)?;
+    assert_eq!(last.as_slice(), &[3_f32, 4.].map(f32::to_ne_bytes).concat());
     Ok(())
 }
 
@@ -471,5 +488,67 @@ fn configured_cuda_factory_shares_resident_tensors_between_plans()
         panic!("expected one explicit Host readback from the second CUDA plan");
     };
     assert_eq!(result, &[0_f32, 2., 0., 5.].map(f32::to_ne_bytes).concat());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires CUDA VMM on an NVIDIA GPU and the CUDA-enabled cdylib; set ONNX_GENAI_CUDA_EP_LIB"]
+fn configured_cuda_factory_grows_governed_backing_without_moving_data()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::{
+        abi::{
+            GovernedDeviceMemory,
+            cuda_plugin::{CUDA_EP_LIB_ENV, CudaPluginFactoryHandle},
+        },
+        offload::DeviceOffloadPolicy,
+    };
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+
+    if std::env::var_os(CUDA_EP_LIB_ENV).is_none() {
+        return Err("set ONNX_GENAI_CUDA_EP_LIB to the CUDA-enabled plugin cdylib".into());
+    }
+    let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
+    let governor = GovernedDeviceMemory::new(0, Arc::new(LedgerGovernor::new(ledger)))?;
+    let factory = CudaPluginFactoryHandle::open(
+        0,
+        Some(DeviceOffloadPolicy {
+            dynamic_kv_weight_lending: false,
+            ..DeviceOffloadPolicy::default()
+        }),
+        Some(governor),
+    )?;
+    let size = 64 << 20;
+    let offset = 32 << 20;
+    let mut state = factory.allocate_committed(size, 256, std::slice::from_ref(&(0..4)))?;
+    let base = state.as_ptr();
+    let initial = factory.allocation_committed_bytes(&state)?;
+    assert!(initial >= 4 && initial < size);
+    factory.copy_from_host(&[1, 2, 3, 4], &mut state)?;
+
+    assert!(
+        factory
+            .commit_allocation_ranges(&[(&state, offset..offset + 4), (&state, size..size + 4)])
+            .is_err()
+    );
+    assert_eq!(factory.allocation_committed_bytes(&state)?, initial);
+    factory.commit_allocation_ranges(&[(&state, offset..offset + 4)])?;
+    let grown = factory.allocation_committed_bytes(&state)?;
+    assert!(grown > initial && grown < size);
+    assert_eq!(state.as_ptr(), base);
+    factory.copy_from_host_at(&[5, 6, 7, 8], &mut state, offset)?;
+
+    let mut first = [0; 4];
+    factory.copy_to_host(&state, &mut first)?;
+    assert_eq!(first, [1, 2, 3, 4]);
+    let mut tail = factory.allocate(4, 256)?;
+    factory.copy_device_to_device(&state, offset, &mut tail, 0, 4)?;
+    factory.sync()?;
+    let mut last = [0; 4];
+    factory.copy_to_host(&tail, &mut last)?;
+    assert_eq!(last, [5, 6, 7, 8]);
+    factory.deallocate(tail)?;
+    factory.deallocate(state)?;
+    factory.wait_for_deferred_releases()?;
     Ok(())
 }

@@ -39,7 +39,8 @@ extern "C" {
 #define NXRT_EP_EXT_CAP_CREATE_CONFIGURED_FACTORY_V1 (1ULL << 11)
 #define NXRT_EP_EXT_CAP_DEVICE_RUNTIME_V1 (1ULL << 12)
 #define NXRT_EP_EXT_CAP_DEVICE_ALIAS_V1 (1ULL << 13)
-#define NXRT_EP_EXT_CAP_KNOWN_MASK ((1ULL << 14) - 1ULL)
+#define NXRT_EP_EXT_CAP_DEVICE_BACKING_V1 (1ULL << 14)
+#define NXRT_EP_EXT_CAP_KNOWN_MASK ((1ULL << 15) - 1ULL)
 
 struct OrtApiBase;
 struct OrtEpFactory;
@@ -119,6 +120,36 @@ typedef struct NxrtDeviceRuntimeApiV1 {
       uint64_t *previous_out, uint8_t *has_previous_out);
 } NxrtDeviceRuntimeApiV1;
 
+typedef struct NxrtByteRangeV1 {
+  size_t offset;
+  size_t bytes;
+} NxrtByteRangeV1;
+
+typedef struct NxrtDeviceCommitRangeV1 {
+  const void *allocation;
+  NxrtByteRangeV1 range;
+} NxrtDeviceCommitRangeV1;
+
+/* All allocations are owned by this exact factory and are released through
+ * NxrtDeviceRuntimeApiV1.deallocate. allocate_committed maps only the requested
+ * ranges (rounded to backing granules); an empty list reserves address space
+ * without committing. commit_ranges validates the entire batch, then maps it
+ * atomically without changing any allocation address. Neither initializes the
+ * newly committed bytes. committed_bytes reports this allocation's mapped
+ * extent, not a physical memory pressure or budget measurement. */
+typedef struct NxrtDeviceBackingApiV1 {
+  uint32_t struct_size;
+  uint32_t version;
+  struct OrtStatus *(*allocate_committed)(
+      struct OrtEpFactory *factory, size_t size, size_t alignment,
+      const NxrtByteRangeV1 *ranges, size_t count, void **out);
+  struct OrtStatus *(*commit_ranges)(
+      struct OrtEpFactory *factory,
+      const NxrtDeviceCommitRangeV1 *ranges, size_t count);
+  struct OrtStatus *(*committed_bytes)(
+      struct OrtEpFactory *factory, const void *allocation, size_t *out);
+} NxrtDeviceBackingApiV1;
+
 typedef struct NxrtEpExtensionsV1 {
   uint32_t struct_size;
   uint32_t version;
@@ -192,6 +223,9 @@ typedef struct NxrtEpExtensionsV1 {
    * exclusive ownership, matching geometry and device. */
   int32_t (*query_device_alias)(const struct OrtNodeComputeInfo *info,
                                 size_t input, size_t output);
+
+  /* CAP_DEVICE_BACKING_V1: optional virtual backing; caller initializes the size/version header. */
+  int32_t (*query_device_backing_api)(NxrtDeviceBackingApiV1 *out);
 } NxrtEpExtensionsV1;
 
 /* Populate *out and return 0 on success, or non-zero with a NUL-terminated

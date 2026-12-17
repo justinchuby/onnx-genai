@@ -2785,6 +2785,7 @@ dependencies = [
  "nxrt-ep-cuda",
  "nxrt-ep-plugin",
  "nxrt-ir",
+ "nxrt-memory-api",
  "nxrt-ort-sys",
  "nxrt-ort-testkit",
  "onnx-std",

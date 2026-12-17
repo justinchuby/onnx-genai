@@ -201,6 +201,7 @@ C 调用方完全可能把 `malloc` 出来的未初始化内存传给 `rt_copy_t
 | `nxrt-python`（含 `--features cuda`）移除对 `nxrt-ep-cuda` 的静态链接 | 已落地 |
 | `nxrt-session::load_cuda_plugin_provider`（host-staged 适配路径） | 已落地 |
 | `CudaPluginFactoryHandle::compile_device_graph` | 复用已配置的 factory 和设备描述符执行完整、已声明无隐式状态的图。来自同一 factory 和分配器的已完成只读张量可在计划间直接传递；不同 factory 即使使用同一设备编号也不能共享。 |
+| `CAP_DEVICE_BACKING_V1` | 已提供稳定虚拟地址的部分映射和成批扩容。初始映射及后续扩容使用同一 factory、分配记录和预算；不支持按需映射或预算授予时明确拒绝。 |
 | 原生 Session / GenAI decode 使用 CUDA 插件设备执行 | 未切换（[#3505](https://github.com/justinchuby/nxrt/issues/3505)）：`nxrt-session/cuda` 和 `nxrt-engine/native-cuda` 仍静态链接 `nxrt-ep-cuda`。还需接通设备缓冲区、VMM 和捕获生命周期，并在物理 CUDA 设备验证。 |
 
 CUDA 插件根据实际编译内核的节点状态绑定生成语义清单；持有隐式状态或无法确认状态的计划

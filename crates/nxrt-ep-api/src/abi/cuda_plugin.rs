@@ -6,16 +6,20 @@
 //! use this module to locate and load `nxrt-ep-cuda-plugin` at runtime
 //! instead of statically linking `nxrt-ep-cuda`.
 
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::{
+    ffi::c_void,
+    ops::Range,
+    path::{Path, PathBuf},
+};
 
 use nxrt_ir::{DataType, DeviceId};
 use nxrt_ort_sys as ort;
 
 use super::device::DeviceTransaction;
 use super::extensions::{
-    DeviceArgmaxV1, NxrtDeviceGraphApiV1, NxrtDeviceRuntimeApiV1, NxrtOffloadTelemetryV1,
-    ResolvedPluginExtensions,
+    DeviceArgmaxV1, NxrtByteRangeV1, NxrtDeviceBackingApiV1, NxrtDeviceCommitRangeV1,
+    NxrtDeviceGraphApiV1, NxrtDeviceRuntimeApiV1, NxrtOffloadTelemetryV1, ResolvedPluginExtensions,
 };
 use super::governed::GovernedDeviceMemory;
 use super::host::check_status;
@@ -365,6 +369,7 @@ struct CudaPluginFactoryInner {
     library: PluginLibrary,
     device: DeviceId,
     runtime_api: NxrtDeviceRuntimeApiV1,
+    backing_api: Option<NxrtDeviceBackingApiV1>,
     graph_api: Option<NxrtDeviceGraphApiV1>,
     device_argmax: Option<DeviceArgmaxV1>,
     // All attached Device plans submit to the factory's shared device runtime.
@@ -516,6 +521,25 @@ fn validate_graph_api_table(api: &NxrtDeviceGraphApiV1) -> bool {
         && api.has_graph.is_some()
 }
 
+fn validate_backing_api_table(api: &NxrtDeviceBackingApiV1) -> bool {
+    api.version == super::extensions::EP_EXTENSIONS_VERSION
+        && api.struct_size >= size_of::<NxrtDeviceBackingApiV1>() as u32
+        && api.allocate_committed.is_some()
+        && api.commit_ranges.is_some()
+        && api.committed_bytes.is_some()
+}
+
+fn backing_range(range: &Range<usize>, limit: usize) -> Result<NxrtByteRangeV1> {
+    let bytes = range.end.checked_sub(range.start).filter(|_| range.end <= limit)
+        .ok_or_else(|| EpError::KernelFailed(format!(
+            "CUDA backing range {range:?} is reversed or exceeds the {limit}-byte allocation; use an ordered range within the allocation"
+        )))?;
+    Ok(NxrtByteRangeV1 {
+        offset: range.start,
+        bytes,
+    })
+}
+
 impl CudaPluginFactoryHandle {
     /// Open the currently discovered CUDA plugin image and configure an
     /// isolated factory with device-runtime hooks.
@@ -537,6 +561,12 @@ impl CudaPluginFactoryHandle {
                 memory.ordinal()
             )));
         }
+        let offload_policy = offload_policy.or_else(|| {
+            governed.as_ref().map(|_| DeviceOffloadPolicy {
+                dynamic_kv_weight_lending: false,
+                ..DeviceOffloadPolicy::default()
+            })
+        });
         let options = PluginSessionOptions::new(
             cuda_plugin_pre_factory_pairs(ordinal, offload_policy)?
                 .into_iter()
@@ -571,6 +601,18 @@ impl CudaPluginFactoryHandle {
         }
         validate_runtime_api_table(&path, &runtime_api)?;
 
+        let backing_api = extensions.query_device_backing_api.map(|query| {
+            let mut api = NxrtDeviceBackingApiV1::default();
+            // SAFETY: this selected image owns the callback, and the versioned
+            // header and complete output storage belong to this call.
+            if unsafe { query(&mut api) } != 0 || !validate_backing_api_table(&api) {
+                return Err(fail(
+                    "CUDA plugin advertised CAP_DEVICE_BACKING_V1 but returned an invalid table; rebuild nxrt-ep-cuda-plugin against a compatible ABI".into()
+                ));
+            }
+            Ok(api)
+        }).transpose()?;
+
         let graph_api = extensions.query_device_graph_api.and_then(|query| {
             let mut api = NxrtDeviceGraphApiV1::default();
             (unsafe { query(&mut api) } == 0 && validate_graph_api_table(&api)).then_some(api)
@@ -584,8 +626,8 @@ impl CudaPluginFactoryHandle {
                     "CUDA plugin reported device {reported} for requested device {ordinal}; install a plugin that honors per-factory device configuration"
                 )));
             }
-            factory_runtime.register_device(true, Some(ordinal))?;
         }
+        factory_runtime.register_device(true, Some(ordinal))?;
 
         Ok(Self {
             inner: Arc::new(CudaPluginFactoryInner {
@@ -594,6 +636,7 @@ impl CudaPluginFactoryHandle {
                 library,
                 device: DeviceId::cuda(ordinal),
                 runtime_api,
+                backing_api,
                 graph_api,
                 transaction: Default::default(),
             }),
@@ -626,7 +669,7 @@ impl CudaPluginFactoryHandle {
         super::PluginExecutionPlan::compile_cuda_device_graph(graph, initializers, self, cpu)
     }
 
-    fn verify_owned(&self, buf: &CudaPluginBuffer, op: &str, role: &str) -> Result<()> {
+    pub(super) fn verify_owned(&self, buf: &CudaPluginBuffer, op: &str, role: &str) -> Result<()> {
         if !Arc::ptr_eq(&self.inner, &buf.owner) {
             return Err(EpError::KernelFailed(format!(
                 "{op}: {role} buffer belongs to a different CUDA plugin factory; \
@@ -659,6 +702,15 @@ impl CudaPluginFactoryHandle {
         let mut raw = std::ptr::null_mut();
         let status = unsafe { alloc(self.inner.factory(), size, alignment, &mut raw) };
         check_status(self.inner.path(), "cuda_plugin.allocate", status)?;
+        self.buffer_from_allocation(raw, size, alignment)
+    }
+
+    fn buffer_from_allocation(
+        &self,
+        raw: *mut c_void,
+        size: usize,
+        alignment: usize,
+    ) -> Result<CudaPluginBuffer> {
         if raw.is_null() {
             return Err(EpError::KernelFailed(
                 "CUDA plugin allocate returned null pointer".into(),
@@ -672,6 +724,97 @@ impl CudaPluginFactoryHandle {
             device: self.inner.device,
             released: false,
         })
+    }
+
+    fn backing_api(&self) -> Result<&NxrtDeviceBackingApiV1> {
+        self.inner.backing_api.as_ref().ok_or_else(|| EpError::KernelFailed(
+            "CUDA plugin did not negotiate CAP_DEVICE_BACKING_V1; rebuild the CUDA plugin or allocate an ordinary fully backed buffer".into()
+        ))
+    }
+
+    /// Reserve one stable address and map only the requested byte ranges.
+    /// Fails rather than substituting a full allocation without VMM support.
+    pub fn allocate_committed(
+        &self,
+        size: usize,
+        alignment: usize,
+        ranges: &[Range<usize>],
+    ) -> Result<CudaPluginBuffer> {
+        if size == 0 || !alignment.is_power_of_two() {
+            return Err(EpError::KernelFailed(format!(
+                "CUDA virtual allocation needs a nonzero size and power-of-two alignment, got {size} bytes with alignment {alignment}"
+            )));
+        }
+        let allocate = self
+            .backing_api()?
+            .allocate_committed
+            .expect("validated backing API");
+        let ranges = ranges
+            .iter()
+            .map(|range| backing_range(range, size))
+            .collect::<Result<Vec<_>>>()?;
+        let mut ptr = std::ptr::null_mut();
+        // SAFETY: the array is borrowed for the call; the factory owns the returned allocation.
+        let status = unsafe {
+            allocate(
+                self.inner.factory(),
+                size,
+                alignment,
+                ranges.as_ptr(),
+                ranges.len(),
+                &mut ptr,
+            )
+        };
+        check_status(self.inner.path(), "cuda_plugin.allocate_committed", status)?;
+        self.buffer_from_allocation(ptr, size, alignment)
+    }
+
+    /// Grow backing for one or more live allocations atomically without
+    /// remapping any existing data or initializing the new pages.
+    pub fn commit_allocation_ranges(
+        &self,
+        ranges: &[(&CudaPluginBuffer, Range<usize>)],
+    ) -> Result<()> {
+        let commit = self
+            .backing_api()?
+            .commit_ranges
+            .expect("validated backing API");
+        let ranges = ranges
+            .iter()
+            .map(|(buffer, range)| {
+                self.verify_owned(buffer, "cuda_plugin.commit_allocation_ranges", "target")?;
+                Ok(NxrtDeviceCommitRangeV1 {
+                    allocation: buffer.as_ptr(),
+                    range: backing_range(range, buffer.len())?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // SAFETY: each input allocation is retained by its borrowed owner.
+        let status = unsafe { commit(self.inner.factory(), ranges.as_ptr(), ranges.len()) };
+        check_status(
+            self.inner.path(),
+            "cuda_plugin.commit_allocation_ranges",
+            status,
+        )
+    }
+
+    /// Mapped bytes of this allocation, rounded to the backing granularity.
+    /// This is not an authority-wide physical memory or residency statistic.
+    pub fn allocation_committed_bytes(&self, buffer: &CudaPluginBuffer) -> Result<usize> {
+        self.verify_owned(buffer, "cuda_plugin.allocation_committed_bytes", "target")?;
+        let query = self
+            .backing_api()?
+            .committed_bytes
+            .expect("validated backing API");
+        let mut bytes = 0;
+        // SAFETY: the owner and writable output remain live for the call.
+        let status = unsafe { query(self.inner.factory(), buffer.as_ptr(), &mut bytes) };
+        check_status(
+            self.inner.path(),
+            "cuda_plugin.allocation_committed_bytes",
+            status,
+        )?;
+        Ok(bytes)
     }
 
     pub fn deallocate(&self, buffer: CudaPluginBuffer) -> Result<()> {
@@ -1096,11 +1239,79 @@ mod tests {
 
         use crate::abi::{device, host, memory_info};
 
-        #[repr(C)]
+        #[repr(C, align(64))]
         struct Factory {
             api: ort::OrtEpFactory,
             discoveries: AtomicU32,
             order: AtomicU32,
+            mapped: AtomicU32,
+        }
+
+        unsafe extern "C" fn allocate_committed(
+            factory: *mut ort::OrtEpFactory,
+            size: usize,
+            alignment: usize,
+            ranges: *const NxrtByteRangeV1,
+            count: usize,
+            out: *mut *mut c_void,
+        ) -> ort::OrtStatusPtr {
+            if size != 128 || alignment != 16 || count != 1 {
+                return host::status_error("unexpected virtual allocation geometry");
+            }
+            // SAFETY: the mock ABI receives one range and a writable output.
+            let range = unsafe { ranges.read() };
+            if range.offset != 0 || range.bytes != 16 {
+                return host::status_error("expected only the first range to be mapped");
+            }
+            unsafe {
+                (*factory.cast::<Factory>()).mapped.store(16, Relaxed);
+                out.write(factory.cast());
+            }
+            ptr::null_mut()
+        }
+
+        unsafe extern "C" fn commit_ranges(
+            factory: *mut ort::OrtEpFactory,
+            ranges: *const NxrtDeviceCommitRangeV1,
+            count: usize,
+        ) -> ort::OrtStatusPtr {
+            if count != 1 {
+                return host::status_error("expected one range to commit");
+            }
+            let request = unsafe { ranges.read() };
+            if request.allocation != factory.cast()
+                || request.range.offset != 16
+                || request.range.bytes != 32
+            {
+                return host::status_error("unexpected ownership or growth geometry");
+            }
+            unsafe { (*factory.cast::<Factory>()).mapped.fetch_add(32, Relaxed) };
+            ptr::null_mut()
+        }
+
+        unsafe extern "C" fn committed_bytes(
+            factory: *mut ort::OrtEpFactory,
+            allocation: *const c_void,
+            out: *mut usize,
+        ) -> ort::OrtStatusPtr {
+            if allocation != factory.cast() {
+                return host::status_error("query reached a foreign factory");
+            }
+            unsafe { out.write((*factory.cast::<Factory>()).mapped.load(Relaxed) as usize) };
+            ptr::null_mut()
+        }
+
+        unsafe extern "C" fn release_backing(
+            factory: *mut ort::OrtEpFactory,
+            allocation: *mut c_void,
+            size: usize,
+            alignment: usize,
+        ) -> ort::OrtStatusPtr {
+            if allocation != factory.cast() || size != 128 || alignment != 16 {
+                return host::status_error("backing release received a foreign owner");
+            }
+            unsafe { (*factory.cast::<Factory>()).mapped.store(0, Relaxed) };
+            ptr::null_mut()
         }
 
         unsafe extern "C" fn discover(
@@ -1214,6 +1425,7 @@ mod tests {
             },
             discoveries: AtomicU32::new(0),
             order: AtomicU32::new(0),
+            mapped: AtomicU32::new(0),
         };
         let mut fixture = fixture();
         let factory = ptr::from_mut(&mut fixture).cast::<ort::OrtEpFactory>();
@@ -1244,7 +1456,16 @@ mod tests {
                     factory_runtime,
                     library,
                     device: DeviceId::cuda(ordinal),
-                    runtime_api: NxrtDeviceRuntimeApiV1::default(),
+                    runtime_api: NxrtDeviceRuntimeApiV1 {
+                        deallocate: Some(release_backing),
+                        ..Default::default()
+                    },
+                    backing_api: Some(NxrtDeviceBackingApiV1 {
+                        allocate_committed: Some(allocate_committed),
+                        commit_ranges: Some(commit_ranges),
+                        committed_bytes: Some(committed_bytes),
+                        ..Default::default()
+                    }),
                     graph_api: None,
                     device_argmax: None,
                     transaction: Default::default(),
@@ -1264,7 +1485,23 @@ mod tests {
         assert_eq!(fixture.discoveries.swap(0, Relaxed), 1);
 
         let handle = make_handle(factory, 7).unwrap();
-        let runtime = PluginRuntime::load_from_cuda_factory(&handle).unwrap();
+        let buffer = handle
+            .allocate_committed(128, 16, std::slice::from_ref(&(0..16)))
+            .unwrap();
+        assert_eq!(handle.allocation_committed_bytes(&buffer).unwrap(), 16);
+        assert!(
+            handle
+                .commit_allocation_ranges(&[(&buffer, 120..140)])
+                .is_err()
+        );
+        assert_eq!(handle.allocation_committed_bytes(&buffer).unwrap(), 16);
+        handle
+            .clone()
+            .commit_allocation_ranges(&[(&buffer, 16..48)])
+            .unwrap();
+        assert_eq!(handle.allocation_committed_bytes(&buffer).unwrap(), 48);
+        assert_eq!(buffer.as_ptr(), factory.cast());
+        let runtime = Arc::new(PluginRuntime::load_from_cuda_factory(&handle).unwrap());
         let sibling = PluginRuntime::load_from_cuda_factory(&handle).unwrap();
         assert_eq!(runtime.factory, factory);
         assert_eq!(
@@ -1277,6 +1514,23 @@ mod tests {
         let first = runtime.device.as_ref().unwrap();
         let second = sibling.device.as_ref().unwrap();
         assert_eq!(first.info, second.info);
+        let mut graph = nxrt_ir::Graph::new();
+        graph.set_opset_import("", 13);
+        let input = graph.create_named_value("x", DataType::Float32, nxrt_ir::static_shape([32]));
+        let output = graph.create_named_value("y", DataType::Float32, nxrt_ir::static_shape([32]));
+        graph.add_input(input);
+        graph.add_output(output);
+        graph.insert_node(nxrt_ir::Node::new(
+            nxrt_ir::NodeId(0),
+            "Relu",
+            vec![Some(input)],
+            vec![output],
+        ));
+        let contract = device::Partition::new(&graph).unwrap();
+        let tensor = contract.bind_cuda_input(&runtime, 0, buffer).unwrap();
+        let owner = tensor.cuda_allocation().unwrap();
+        assert_eq!(handle.allocation_committed_bytes(owner).unwrap(), 48);
+        assert_eq!(owner.as_ptr(), factory.cast());
         *first.transaction.lock().unwrap() = DeviceTransaction::Quarantined;
         assert_eq!(
             *second.transaction.lock().unwrap(),
@@ -1286,6 +1540,9 @@ mod tests {
         drop(handle);
         assert_eq!(fixture.order.load(Relaxed), 11);
         drop(runtime);
+        assert_eq!(fixture.order.load(Relaxed), 11);
+        drop(tensor);
+        assert_eq!(fixture.mapped.load(Relaxed), 0);
         assert_eq!(fixture.order.load(Relaxed), 112);
         drop(sibling);
         assert_eq!(fixture.order.load(Relaxed), 11223);

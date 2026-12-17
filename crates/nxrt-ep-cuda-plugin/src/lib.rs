@@ -1112,9 +1112,17 @@ mod wheel_search_tests {
             assert!(resolved.device_argmax.is_some());
             assert!(resolved.query_device_graph_api.is_some());
             assert!(resolved.query_device_alias.is_some());
+            let query = resolved.query_device_backing_api.unwrap();
+            let mut backing = nxrt_ep_api::abi::extensions::NxrtDeviceBackingApiV1::default();
+            assert_eq!(unsafe { query(&mut backing) }, 0);
+            assert!(backing.allocate_committed.is_some() && backing.commit_ranges.is_some());
+            backing.struct_size = 8;
+            assert_ne!(unsafe { query(&mut backing) }, 0);
         }
         #[cfg(not(feature = "cuda"))]
-        assert!(resolved.query_device_alias.is_none());
+        assert!(
+            resolved.query_device_alias.is_none() && resolved.query_device_backing_api.is_none()
+        );
         #[cfg(not(feature = "cuda"))]
         assert_eq!(unsafe { nxrt_ep_probe_device_available_v1(0) }, 0);
 
@@ -1515,7 +1523,8 @@ mod cuda_ext_hooks {
     use std::ffi::c_void;
 
     use nxrt_ep_api::abi::extensions::{
-        NxrtDeviceGraphApiV1, NxrtDeviceRuntimeApiV1, NxrtOffloadTelemetryV1,
+        NxrtByteRangeV1, NxrtDeviceBackingApiV1, NxrtDeviceCommitRangeV1, NxrtDeviceGraphApiV1,
+        NxrtDeviceRuntimeApiV1, NxrtOffloadTelemetryV1,
     };
     use nxrt_ep_api::offload::{GlobalOffloadStats, WeightPagingTraceEntry};
     use nxrt_ep_api::{
@@ -2127,6 +2136,186 @@ mod cuda_ext_hooks {
         Ok((entry.len(), entry.alignment()))
     }
 
+    // Safety: a nonempty ABI array must be initialized and readable for count entries
+    // throughout this call, and no view may escape `read`.
+    unsafe fn with_input_ranges<T, R>(
+        ranges: *const T,
+        count: usize,
+        read: impl FnOnce(&[T]) -> Result<R, String>,
+    ) -> Result<R, String> {
+        if count == 0 {
+            return read(&[]);
+        }
+        if ranges.is_null()
+            || !ranges.is_aligned()
+            || count > isize::MAX as usize / size_of::<T>().max(1)
+        {
+            return Err("CUDA backing: pass an aligned, addressable range array".into());
+        }
+        read(unsafe { std::slice::from_raw_parts(ranges, count) })
+    }
+
+    fn checked_range(
+        range: NxrtByteRangeV1,
+        limit: usize,
+    ) -> Result<std::ops::Range<usize>, String> {
+        let end = range.offset.checked_add(range.bytes).filter(|&end| end <= limit)
+            .ok_or_else(|| format!(
+                "CUDA backing: offset {} and length {} exceed the {limit}-byte allocation; use ranges within the originally reserved extent",
+                range.offset, range.bytes
+            ))?;
+        Ok(range.offset..end)
+    }
+
+    fn with_runtime_allocations(
+        factory: *mut ort::OrtEpFactory,
+        op: &str,
+        run: impl FnOnce(
+            &dyn nxrt_ep_api::ExecutionProvider,
+            &mut std::collections::HashMap<usize, DeviceBuffer>,
+        ) -> Result<(), String>,
+    ) -> *mut ort::OrtStatus {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let reg = lookup_factory(factory)?;
+            reject_if_capture_active(&reg, op)?;
+            let ep = reg.ep.lock().map_err(|_| "CUDA plugin EP mutex poisoned")?;
+            reject_if_capture_active(&reg, op)?;
+            let mut buffers = reg
+                .live_buffers
+                .lock()
+                .map_err(|_| "CUDA plugin live buffer table poisoned")?;
+            run(ep.as_ref(), &mut buffers)
+        })) {
+            Ok(Ok(())) => std::ptr::null_mut(),
+            Ok(Err(reason)) => factory_fail_status(factory, &format!("{op}: {reason}")),
+            Err(_) => factory_fail_status(
+                factory,
+                &format!("{op}: CUDA backing operation panicked; recreate the factory"),
+            ),
+        }
+    }
+
+    fn require_vmm(ep: &dyn nxrt_ep_api::ExecutionProvider) -> Result<(), String> {
+        if !ep.commits_on_demand() {
+            return Err("this device allocator does not support on-demand mapping; use a CUDA VMM-capable device and factory".into());
+        }
+        Ok(())
+    }
+
+    unsafe extern "C" fn rt_allocate_committed(
+        factory: *mut ort::OrtEpFactory,
+        size: usize,
+        alignment: usize,
+        ranges: *const NxrtByteRangeV1,
+        count: usize,
+        out: *mut *mut c_void,
+    ) -> *mut ort::OrtStatus {
+        with_runtime_allocations(factory, "CUDA allocate_committed", |ep, buffers| {
+            if out.is_null() {
+                return Err("provide a writable allocation output slot".into());
+            }
+            unsafe { out.write(std::ptr::null_mut()) };
+            if size == 0 || !alignment.is_power_of_two() {
+                return Err(format!(
+                    "allocate a nonzero extent with power-of-two alignment, got {size} bytes aligned to {alignment}"
+                ));
+            }
+            require_vmm(ep)?;
+            let ranges = unsafe {
+                with_input_ranges(ranges, count, |ranges| {
+                    ranges
+                        .iter()
+                        .copied()
+                        .map(|range| checked_range(range, size))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+            }?;
+            let buffer = ep
+                .allocate_committed(size, alignment, &ranges)
+                .map_err(|e| e.to_string())?;
+            let address = buffer.as_ptr().cast_mut();
+            buffers.insert(address as usize, buffer);
+            unsafe { out.write(address) };
+            Ok(())
+        })
+    }
+
+    unsafe extern "C" fn rt_commit_ranges(
+        factory: *mut ort::OrtEpFactory,
+        ranges: *const NxrtDeviceCommitRangeV1,
+        count: usize,
+    ) -> *mut ort::OrtStatus {
+        with_runtime_allocations(factory, "CUDA commit_ranges", |ep, buffers| {
+            require_vmm(ep)?;
+            let ranges = unsafe {
+                with_input_ranges(ranges, count, |ranges| {
+                    ranges.iter().map(|request| {
+                        let buffer = buffers.get(&(request.allocation as usize)).ok_or_else(|| format!(
+                            "allocation {:p} is not owned by this factory; commit backing on the creating factory before releasing the buffer",
+                            request.allocation
+                        ))?;
+                        let range = checked_range(request.range, buffer.len())?;
+                        Ok((buffer, range.start, range.len()))
+                    }).collect::<Result<Vec<_>, String>>()
+                })
+            }?;
+            let mapped = ep
+                .mapped_bytes_for_allocation_ranges(&ranges)
+                .map_err(|e| e.to_string())?;
+            if let Some(mut grant) = ep.prepare_mapped_growth(mapped, nxrt_memory_api::MemoryRole::Workspace { step_scoped: false })
+                .map_err(|error| format!("mapped-growth admission refused: {error}; use a factory with an authority that supports mapped growth, or disable dynamic KV/weight lending"))?
+            {
+                let actual = ep.commit_allocation_ranges_with_mapped_growth(&ranges, &mut grant)
+                    .map_err(|e| e.to_string())?;
+                grant.commit_bytes(actual).map_err(|e| e.to_string())
+            } else {
+                ep.commit_allocation_ranges(&ranges).map_err(|e| e.to_string())
+            }
+        })
+    }
+
+    unsafe extern "C" fn rt_committed_bytes(
+        factory: *mut ort::OrtEpFactory,
+        allocation: *const c_void,
+        out: *mut usize,
+    ) -> *mut ort::OrtStatus {
+        with_runtime_allocations(factory, "CUDA committed_bytes", |ep, buffers| {
+            if out.is_null() {
+                return Err("provide a writable mapped byte count output slot".into());
+            }
+            let buffer = buffers.get(&(allocation as usize)).ok_or_else(|| format!(
+                "allocation {allocation:p} is not live on this factory; query its original allocation owner"
+            ))?;
+            require_vmm(ep)?;
+            unsafe { out.write(ep.allocation_committed_bytes(buffer)) };
+            Ok(())
+        })
+    }
+
+    pub(super) unsafe extern "C" fn query_device_backing_api(
+        out: *mut NxrtDeviceBackingApiV1,
+    ) -> i32 {
+        if out.is_null() || !out.is_aligned() {
+            return -1;
+        }
+        let expected = NxrtDeviceBackingApiV1::default();
+        // Read only the header before writing the complete versioned table.
+        let size = unsafe { std::ptr::addr_of!((*out).struct_size).read() };
+        let version = unsafe { std::ptr::addr_of!((*out).version).read() };
+        if size < expected.struct_size || version != expected.version {
+            return -2;
+        }
+        unsafe {
+            out.write(NxrtDeviceBackingApiV1 {
+                allocate_committed: Some(rt_allocate_committed),
+                commit_ranges: Some(rt_commit_ranges),
+                committed_bytes: Some(rt_committed_bytes),
+                ..expected
+            });
+        }
+        0
+    }
+
     unsafe extern "C" fn rt_allocate(
         factory: *mut ort::OrtEpFactory,
         size: usize,
@@ -2595,8 +2784,8 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
     #[cfg(feature = "cuda")]
     use nxrt_ep_api::abi::extensions::{
         CAP_CUDA_LEGACY_STREAM_FENCE_V1, CAP_DEVICE_ALIAS_V1, CAP_DEVICE_ARGMAX_V1,
-        CAP_DEVICE_GRAPH_V1, CAP_DEVICE_RUNTIME_V1, CAP_OFFLOAD_TELEMETRY_V1,
-        CAP_VALIDATE_EXTERNAL_DEVICE_RANGE_V1,
+        CAP_DEVICE_BACKING_V1, CAP_DEVICE_GRAPH_V1, CAP_DEVICE_RUNTIME_V1,
+        CAP_OFFLOAD_TELEMETRY_V1, CAP_VALIDATE_EXTERNAL_DEVICE_RANGE_V1,
     };
 
     #[cfg(feature = "cuda")]
@@ -2611,7 +2800,8 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
             | CAP_DEVICE_GRAPH_V1
             | CAP_CREATE_CONFIGURED_FACTORY_V1
             | CAP_DEVICE_RUNTIME_V1
-            | CAP_DEVICE_ALIAS_V1,
+            | CAP_DEVICE_ALIAS_V1
+            | CAP_DEVICE_BACKING_V1,
         configure: Some(nxrt_ep_configure_v1),
         create_governed_factory: Some(nxrt_ep_create_governed_factory_v1),
         cuda_legacy_stream_fence: Some(nxrt_ep_cuda_legacy_stream_fence_v1),
@@ -2623,6 +2813,7 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
         create_configured_factory: Some(nxrt_ep_create_configured_factory_v1),
         query_device_runtime_api: Some(cuda_ext_hooks::query_device_runtime_api),
         query_device_alias: Some(query_device_alias),
+        query_device_backing_api: Some(cuda_ext_hooks::query_device_backing_api),
         ..NxrtEpExtensionsV1::default()
     };
     #[cfg(not(feature = "cuda"))]
