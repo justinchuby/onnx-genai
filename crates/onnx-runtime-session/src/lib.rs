@@ -1377,6 +1377,10 @@ impl SessionBuilder {
                             .load_limits(self.load_limits)
                             .runtime_policy(self.runtime_policy)
                             .warmup(self.warmup_shapes.clone());
+                        for (port, axis, extent) in &self.dimension_overrides {
+                            reload_builder =
+                                reload_builder.dimension_override(port.clone(), *axis, *extent);
+                        }
                         if let Some(storage) = self.sibling_storage.clone() {
                             reload_builder = reload_builder.sibling_executor_storage(storage);
                         }
