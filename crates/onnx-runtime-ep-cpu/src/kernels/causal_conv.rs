@@ -348,33 +348,28 @@ impl Kernel for CausalConvWithStateKernel {
         // Fast parallel decode path for single-step depthwise conv (`B=1, L=1,
         // dilation=1`): fuses conv + state shift + optional SiLU per chunk across
         // the shared `task_runtime` pool (avoiding cross-pool thread contention).
-        #[cfg(not(miri))]
         if batch == 1
             && length == 1
             && dilation == 1
             && channels >= 256
             && (!self.standard || inputs[0].dtype == DataType::Float32)
             && !crate::kernels::decoded_projection::in_explicit_rayon_pool()
+            && crate::task_runtime::can_parallelize()
+            && crate::task_runtime::caller_has_standard_fp_mode()
         {
             // This path applies SiLU itself, so bypass the generic activation scratch.
             let out = activation_destination.unwrap_or(out);
-            let out_addr = out.as_mut_ptr() as usize;
-            let present_addr = present.as_deref_mut().map(|p| p.as_mut_ptr() as usize);
+            let present_base = present
+                .as_deref_mut()
+                .map(|p| crate::strided::SyncMutPtr(p.as_mut_ptr()));
             let x_ref: &[f32] = &x;
             let w_ref: &[f32] = &weight;
             let b_ref = bias.as_deref();
             let s_ref = state.as_deref();
             let apply_silu = self.activation == ConvActivation::Silu;
-            crate::task_runtime::for_each_range(channels, 256, |start, end| {
+            crate::task_runtime::chunk_runs_mut(out, 1, 256, |start, out_chunk| {
                 let mut stack_pre = [0.0f32; 256];
                 let mut stack_post = [0.0f32; 256];
-                // SAFETY: `[start..end)` is disjoint across workers.
-                let out_chunk = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        (out_addr as *mut std::mem::MaybeUninit<f32>).add(start),
-                        end - start,
-                    )
-                };
                 let mut offset = 0usize;
                 while offset < out_chunk.len() {
                     let take = (out_chunk.len() - offset).min(stack_pre.len());
@@ -389,13 +384,10 @@ impl Kernel for CausalConvWithStateKernel {
                             for (&wk, &sk) in w_row[..pad].iter().zip(s_row) {
                                 acc += wk * sk;
                             }
-                            if let Some(pa) = present_addr {
+                            if let Some(pb) = present_base {
                                 // SAFETY: disjoint `[c * pad .. (c + 1) * pad]` slice.
                                 let p_row = unsafe {
-                                    std::slice::from_raw_parts_mut(
-                                        (pa as *mut std::mem::MaybeUninit<f32>).add(c * pad),
-                                        pad,
-                                    )
+                                    std::slice::from_raw_parts_mut(pb.as_ptr().add(c * pad), pad)
                                 };
                                 if pad > 1 {
                                     for (slot, &val) in
@@ -408,19 +400,24 @@ impl Kernel for CausalConvWithStateKernel {
                                     p_row[pad - 1].write(xc);
                                 }
                             }
-                        } else if let Some(pa) = present_addr
-                            && pad > 0
-                        {
-                            let p_row = unsafe {
-                                std::slice::from_raw_parts_mut(
-                                    (pa as *mut std::mem::MaybeUninit<f32>).add(c * pad),
-                                    pad,
-                                )
-                            };
-                            for slot in &mut p_row[..pad - 1] {
-                                slot.write(0.0);
+                        } else {
+                            // Omitted history is semantically an all-zero tensor: still
+                            // multiply history taps by `0.0` so `Inf`/`NaN` weights produce `NaN`.
+                            for &wk in &w_row[..pad] {
+                                acc += wk * 0.0;
                             }
-                            p_row[pad - 1].write(xc);
+                            if let Some(pb) = present_base
+                                && pad > 0
+                            {
+                                // SAFETY: disjoint `[c * pad .. (c + 1) * pad]` slice.
+                                let p_row = unsafe {
+                                    std::slice::from_raw_parts_mut(pb.as_ptr().add(c * pad), pad)
+                                };
+                                for slot in &mut p_row[..pad - 1] {
+                                    slot.write(0.0);
+                                }
+                                p_row[pad - 1].write(xc);
+                            }
                         }
                         acc += w_row[pad] * xc;
                         *dst_slot = acc;
@@ -464,12 +461,17 @@ impl Kernel for CausalConvWithStateKernel {
         // slides over `[state | x]`; the accumulation order matches ORT's inner
         // `for k in 0..K` loop so the pre-activation values are bit-comparable.
         let total_rows = batch * channels;
-        let use_parallel_rows = !cfg!(miri)
-            && total_rows > 1
+        let in_rayon = crate::kernels::decoded_projection::in_explicit_rayon_pool();
+        let has_parallel_workers = if in_rayon {
+            rayon::current_num_threads() > 1
+        } else {
+            crate::task_runtime::can_parallelize()
+        };
+        let use_parallel_rows = total_rows > 1
             && length > 0
             && total_rows.saturating_mul(length) >= 16 * 1024
-            && (!crate::kernels::decoded_projection::in_explicit_rayon_pool()
-                || rayon::current_num_threads() > 1);
+            && has_parallel_workers
+            && crate::task_runtime::caller_has_standard_fp_mode();
         let apply_silu_fused = self.activation == ConvActivation::Silu
             && !out.is_empty()
             && !(self.standard
@@ -484,19 +486,10 @@ impl Kernel for CausalConvWithStateKernel {
             } else {
                 &mut *out
             };
-            #[derive(Clone, Copy)]
-            struct MutPtr(*mut std::mem::MaybeUninit<f32>);
-            impl MutPtr {
-                #[inline]
-                fn ptr(self) -> *mut std::mem::MaybeUninit<f32> {
-                    self.0
-                }
-            }
-            // SAFETY: each `bc` worker owns its disjoint `out_row` and `present_row`.
-            unsafe impl Send for MutPtr {}
-            unsafe impl Sync for MutPtr {}
-            let out_ptr = MutPtr(parallel_out.as_mut_ptr());
-            let present_ptr = present.as_deref_mut().map(|p| MutPtr(p.as_mut_ptr()));
+            let out_ptr = crate::strided::SyncMutPtr(parallel_out.as_mut_ptr());
+            let present_ptr = present
+                .as_deref_mut()
+                .map(|p| crate::strided::SyncMutPtr(p.as_mut_ptr()));
             let x_ref = &x;
             let w_ref = &weight;
             let bias_ref = bias.as_deref();
@@ -509,7 +502,7 @@ impl Kernel for CausalConvWithStateKernel {
                 let state_row = state_ref.map(|sv| &sv[bc * pad..(bc + 1) * pad]);
                 // SAFETY: disjoint `[bc * length .. (bc + 1) * length]` per `bc`.
                 let out_row = unsafe {
-                    std::slice::from_raw_parts_mut(out_ptr.ptr().add(bc * length), length)
+                    std::slice::from_raw_parts_mut(out_ptr.as_ptr().add(bc * length), length)
                 };
                 if dilation == 1 && length == 1 {
                     let mut acc = bias_c;
@@ -528,7 +521,7 @@ impl Kernel for CausalConvWithStateKernel {
                 {
                     // SAFETY: disjoint `[bc * pad .. (bc + 1) * pad]` per `bc`.
                     let present_row =
-                        unsafe { std::slice::from_raw_parts_mut(pp.ptr().add(bc * pad), pad) };
+                        unsafe { std::slice::from_raw_parts_mut(pp.as_ptr().add(bc * pad), pad) };
                     let (old, new) = present_row.split_at_mut(retained_history);
                     if let Some(state) = state_row {
                         for (slot, &val) in old.iter_mut().zip(&state[new_history..]) {
@@ -863,6 +856,50 @@ mod tests {
             assert_close(&y.to_f32(), &expected, "SPMD direct output");
             assert_eq!(present.to_f32(), expected_present);
         }
+    }
+
+    #[test]
+    fn omitted_history_matches_explicit_zero_state_with_infinite_history_tap() {
+        let channels = 260;
+        let x = Owned::f32(&[1, channels, 1], &vec![0.5f32; channels]);
+        let mut w_vals = vec![0.25f32; channels * 3];
+        // Put +Inf in a history tap on channel 7 (`0.0 * +Inf = NaN`).
+        w_vals[7 * 3] = f32::INFINITY;
+        let w = Owned::f32(&[channels, 1, 3], &w_vals);
+        let bias = Owned::f32(&[channels], &vec![0.1f32; channels]);
+        let zero_state = Owned::zeros_f32(&[1, channels, 2]);
+
+        let mut y_omitted = Owned::zeros_f32(&[1, channels, 1]);
+        let mut p_omitted = Owned::zeros_f32(&[1, channels, 2]);
+        kernel(false)
+            .execute(
+                &[x.view(), w.view(), bias.view()],
+                &mut [y_omitted.view_mut(), p_omitted.view_mut()],
+            )
+            .unwrap();
+
+        let mut y_zero = Owned::zeros_f32(&[1, channels, 1]);
+        let mut p_zero = Owned::zeros_f32(&[1, channels, 2]);
+        kernel(false)
+            .execute(
+                &[x.view(), w.view(), bias.view(), zero_state.view()],
+                &mut [y_zero.view_mut(), p_zero.view_mut()],
+            )
+            .unwrap();
+
+        for (c, (&got, &want)) in y_omitted
+            .to_f32()
+            .iter()
+            .zip(y_zero.to_f32().iter())
+            .enumerate()
+        {
+            assert!(
+                (got.is_nan() && want.is_nan()) || got.to_bits() == want.to_bits(),
+                "channel {c}: omitted={got:?}, zero={want:?}"
+            );
+        }
+        assert!(y_omitted.to_f32()[7].is_nan());
+        assert_eq!(p_omitted.to_f32(), p_zero.to_f32());
     }
 
     /// Persistent DeviceIoBindings may bind an input buffer onto an output

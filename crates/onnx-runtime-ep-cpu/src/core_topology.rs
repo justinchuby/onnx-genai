@@ -127,6 +127,9 @@ impl CoreTopology {
     /// Detect the running host's core topology, or `None` when this platform
     /// exposes none (which every caller reads as "do not cap").
     pub fn detect() -> Option<Self> {
+        if cfg!(miri) {
+            return None;
+        }
         #[cfg(target_os = "linux")]
         {
             Self::detect_linux()
