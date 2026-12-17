@@ -1,9 +1,9 @@
 //! Original canonical Phi3 GGUF with cold factor admission and Native/scalar arrays.
+use nxrt_ir::DataType;
+use nxrt_loader::{AdmittedGgufGroup, OpenedWeightSource};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_mobius::gguf::{self, BuildOptions};
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{AdmittedGgufGroup, OpenedWeightSource};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 #[allow(dead_code)] // Shared scalar fixture exposes features used by other profiles.
 mod oracle {
@@ -97,7 +97,7 @@ fn check(authored: Phi3Source, cap: usize, positions: [i64; 6], label: &str, sou
             .graph
             .initializers()
             .iter()
-            .filter(|(_, weight)| matches!(weight, onnx_runtime_ir::WeightRef::Unresolved { .. }))
+            .filter(|(_, weight)| matches!(weight, nxrt_ir::WeightRef::Unresolved { .. }))
             .map(|(id, _)| built.graph.value(*id).name.clone().unwrap())
             .collect::<std::collections::BTreeSet<_>>();
         let expected = index
@@ -395,7 +395,7 @@ fn phi3_both_original_banks_and_semantic_failures_refuse_before_build_then_valid
         let emitted = graph
             .initializers()
             .iter()
-            .filter(|(_, weight)| matches!(weight, onnx_runtime_ir::WeightRef::Unresolved { .. }))
+            .filter(|(_, weight)| matches!(weight, nxrt_ir::WeightRef::Unresolved { .. }))
             .filter_map(|(id, _)| graph.value(*id).name.as_deref())
             .filter(|name| name.starts_with("rope_factors_"))
             .collect::<std::collections::BTreeSet<_>>();
@@ -765,7 +765,7 @@ fn phi3_nonbinding_window_matches_full_causal_source_capacity_not_load_cap() {
             window.to_le_bytes().to_vec(),
         ));
         let bytes = oracle::phi3_container(&facts, &authored.tensors());
-        let index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+        let index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
         for cap in [6, 19] {
             let error = gguf::inspect_headers(&index, options(false, cap), None)
                 .err()

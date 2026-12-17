@@ -152,8 +152,8 @@ fn native_core_fork_stale_reset_close_and_semantic_version() -> anyhow::Result<(
 
 #[test]
 fn native_core_fork_funding_denial_and_shared_owner_lifetime() -> anyhow::Result<()> {
-    use onnx_runtime_memory_api::Tier;
-    use onnx_runtime_memory_governor::MemoryGovernor;
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::MemoryGovernor;
     let mut engine = engine("tiny-native-scalar-gqa")?;
     let source = engine.create_session()?;
     engine.generate_in_session(source, request([0], 2))?;

@@ -39,8 +39,8 @@ def metadata(packages: list[dict]):
 
 class PublishOrderTests(unittest.TestCase):
     def test_dependent_ep_requires_published_ep_api_before_it(self):
-        abi = "onnx-runtime-ep-api"
-        provider = "onnx-runtime-ep-cpu"
+        abi = "nxrt-ep-api"
+        provider = "nxrt-ep-cpu"
         self.assertNotIn(abi, check_publish_order.EXCLUDED_PUBLISHABLE_PACKAGES)
         graph = metadata([
             package(abi, f"/repo/{abi}/Cargo.toml"),

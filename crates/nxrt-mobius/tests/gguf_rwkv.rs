@@ -2,18 +2,18 @@
 //! RWKV-6 / RWKV-7 architectures (`rwkv6`, `rwkv6qwen2`, `rwkv7`, `arwkv7`),
 //! proving:
 //! 1. Mobius emits canonical `ai.ggml::RwkvWkv6` / `GatedLinearAttn` / `RwkvWkv7`
-//! 2. `onnx-runtime-session` seamlessly lowers and executes them on native CPU
+//! 2. `nxrt-session` seamlessly lowers and executes them on native CPU
 //! 3. Multi-token prefill logits match sequential single-token stateful decode
 //!    step-by-step to `< 1e-4` (exact recurrent state-carry invariance).
+use nxrt_ir::{DataType, ai_ggml};
+use nxrt_loader::{AdmittedGgufGroup, KeyedWeightFile, OpenedWeightSource};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_metadata::SequenceInputKind;
 use nxrt_mobius::{
     builder::Limits,
     gguf::{self, BuildOptions},
 };
-use onnx_runtime_ir::{DataType, ai_ggml};
-use onnx_runtime_loader::{AdmittedGgufGroup, KeyedWeightFile, OpenedWeightSource};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 #[path = "support/build_gguf_lora.rs"]

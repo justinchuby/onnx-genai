@@ -26,33 +26,33 @@ cuda = [
     "nxrt-model-io/cuda",
     "dep:libloading",
     "dep:cudarc",
-    "dep:onnx-runtime-cuda-memory",
+    "dep:nxrt-cuda-memory",
 ]
 # Weak passthroughs keep selecting a CUDA API version from activating the
 # optional cudarc dependency unless `cuda` is also enabled.
 cuda-12060 = [
     "cudarc?/cuda-12060",
-    "onnx-runtime-cuda-memory?/cuda-12060",
+    "nxrt-cuda-memory?/cuda-12060",
 ]
 cuda-12080 = [
     "cudarc?/cuda-12080",
-    "onnx-runtime-cuda-memory?/cuda-12080",
+    "nxrt-cuda-memory?/cuda-12080",
 ]
 cuda-12090 = [
     "cudarc?/cuda-12090",
-    "onnx-runtime-cuda-memory?/cuda-12090",
+    "nxrt-cuda-memory?/cuda-12090",
 ]
 cuda-13000 = [
     "cudarc?/cuda-13000",
-    "onnx-runtime-cuda-memory?/cuda-13000",
+    "nxrt-cuda-memory?/cuda-13000",
 ]
 
 [dependencies]
 nxrt-model-io = { workspace = true }
-onnx-runtime-memory-api = { workspace = true }
+nxrt-memory-api = { workspace = true }
 half = { workspace = true, features = ["use-intrinsics"] }
-onnx-runtime-memory-governor = { workspace = true }
-onnx-runtime-cuda-memory = { path = "../onnx-runtime-cuda-memory", version = "=0.1.0-dev.6", optional = true, default-features = false }
+nxrt-memory-governor = { workspace = true }
+nxrt-cuda-memory = { path = "../nxrt-cuda-memory", version = "=0.1.0-dev.6", optional = true, default-features = false }
 libloading = { workspace = true, optional = true }
 # Only compiled under the `cuda` feature. `dynamic-loading` dlopen's the driver
 # (nvcuda) and NVRTC at runtime, so `cargo build` needs no CUDA toolkit. We use
@@ -63,11 +63,11 @@ cudarc = { version = "0.19", default-features = false, features = ["std", "drive
 nxrt-kv = { workspace = true }
 # The shared absolute trace time base, so these spans land on the same timeline
 # as the ones the runtime and its execution providers record.
-onnx-runtime-tracer = { workspace = true }
+nxrt-tracer = { workspace = true }
 nxrt-metadata = { workspace = true }
 nxrt-runtime-config = { workspace = true }
-onnx-runtime-ort-sys = { workspace = true }
-onnx-runtime-loader = { workspace = true }
+nxrt-ort-sys = { workspace = true }
+nxrt-loader = { workspace = true }
 onnx-model-package = { workspace = true }
 onnx-std = { workspace = true }
 serde = { workspace = true }

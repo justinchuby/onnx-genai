@@ -366,7 +366,7 @@ with native CUDA is not implemented.
 Today the design is only partially realized:
 
 - native CPU/CUDA EP instances own allocator handles;
-- `onnx-runtime-memory-api::BindingRegistry` now provides narrow manager-issued
+- `nxrt-memory-api::BindingRegistry` now provides narrow manager-issued
   device/mechanism/context/authority bindings, lifetime pins, switch
   stability, allocation generations, and device-loss invalidation; existing
   EP paths adopt it incrementally rather than changing policy;

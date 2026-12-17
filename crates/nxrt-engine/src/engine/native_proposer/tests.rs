@@ -1,11 +1,9 @@
 use super::*;
 use crate::native_decode::{NativeDecodeDevice, NativeDecodeLoadOptions};
+use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
+use nxrt_memory_api::{DeviceKey, Tier};
+use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
 use nxrt_metadata::{DecoderAbi, KvOwnership, SequenceInputKind};
-use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
-use onnx_runtime_memory_api::{DeviceKey, Tier};
-use onnx_runtime_memory_governor::{
-    LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
-};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
@@ -57,7 +55,7 @@ impl Fixture {
             crate::native_model_source::NativeModelSource::File((path).to_path_buf()),
             NativeDecodeDevice::Cpu,
             NativeDecodeLoadOptions {
-                onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
+                onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),
                 state_scope: self.scope.clone(),
                 parameter_overlay_sources: &[],
                 external_mapping_admission: None,
@@ -72,7 +70,7 @@ impl Fixture {
                 io: Some(&io),
                 metadata_max_len: Some(64),
                 key_sequence_lengths_policy: crate::decode::KeySequenceLengthsPolicy::Canonical,
-                decode_precision: onnx_runtime_session::DecodePrecision::Model,
+                decode_precision: nxrt_session::DecodePrecision::Model,
                 decode_batch: Some(1),
             },
         )?;
@@ -631,7 +629,7 @@ fn draft_directory_with_limit(
 }
 fn draft_load_resources(fixture: &Fixture) -> NativeDraftLoadResources {
     NativeDraftLoadResources {
-        onnx_load_limits: onnx_runtime_loader::OnnxLoadLimits::default(),
+        onnx_load_limits: nxrt_loader::OnnxLoadLimits::default(),
         cpu: fixture.resources.clone(),
         mapping: None,
         scope: fixture.scope.clone(),
@@ -1109,8 +1107,8 @@ fn native_engine_draft_cancel_after_real_proposal_restores_main_and_initialized_
 #[test]
 fn native_engine_stateless_draft_private_owner_pressure_refuses_before_reset_and_preserves_source()
 -> anyhow::Result<()> {
-    use onnx_runtime_memory_api::Tier;
-    use onnx_runtime_memory_governor::MemoryGovernor;
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::MemoryGovernor;
     let target_fixture = Fixture::new()?;
     let draft_fixture = Fixture::new()?;
     let target = draft_directory(&target_fixture)?;

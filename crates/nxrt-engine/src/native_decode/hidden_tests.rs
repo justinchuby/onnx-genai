@@ -1,10 +1,8 @@
 use super::*;
-use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
-use onnx_runtime_memory_api::{DeviceKey, Tier};
-use onnx_runtime_memory_governor::{
-    LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
-};
-use onnx_runtime_session::{HostTensorAllocator, OwnedHostArray};
+use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
+use nxrt_memory_api::{DeviceKey, Tier};
+use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
+use nxrt_session::{HostTensorAllocator, OwnedHostArray};
 use std::io::{Cursor, Read};
 use std::sync::Mutex;
 
@@ -49,19 +47,18 @@ fn decoder_with_memory() -> (
         .unwrap();
     let shape = graph.value(logits).shape().to_vec();
     let hidden = graph.create_named_value("hidden", DataType::Float32, shape);
-    graph.insert_node(onnx_runtime_ir::Node::new(
-        onnx_runtime_ir::NodeId(0),
+    graph.insert_node(nxrt_ir::Node::new(
+        nxrt_ir::NodeId(0),
         "Identity",
         vec![Some(logits)],
         vec![hidden],
     ));
     graph.add_output(hidden);
     let extra = graph.create_named_value("feature.extra", DataType::Float32, vec![2.into()]);
-    let mut constant =
-        onnx_runtime_ir::Node::new(onnx_runtime_ir::NodeId(0), "Constant", vec![], vec![extra]);
+    let mut constant = nxrt_ir::Node::new(nxrt_ir::NodeId(0), "Constant", vec![], vec![extra]);
     constant.attributes.insert(
         "value".into(),
-        onnx_runtime_ir::Attribute::Tensor(onnx_runtime_ir::TensorData::from_raw(
+        nxrt_ir::Attribute::Tensor(nxrt_ir::TensorData::from_raw(
             DataType::Float32,
             vec![2],
             [7.0f32, 8.0]
@@ -75,7 +72,7 @@ fn decoder_with_memory() -> (
 
     let session = InferenceSession::from_graph_with_provider(
         graph,
-        Arc::new(onnx_runtime_loader::WeightStore::new()),
+        Arc::new(nxrt_loader::WeightStore::new()),
         Path::new("."),
         cpu,
         None,
@@ -473,13 +470,13 @@ fn read_target_payload(
     native: &NativeDecodeSession,
     source: &NativePastSnapshot,
     reader: &mut impl std::io::Read,
-    memory: &dyn onnx_runtime_memory_governor::MemoryGovernor,
+    memory: &dyn nxrt_memory_governor::MemoryGovernor,
 ) -> anyhow::Result<TargetPayload> {
     let limits = NativeStateFileLimits::default();
     let layout = source.portable_layout(limits, memory)?;
     let proof = native.validate_portable_layout(layout, limits, memory)?;
     let raw_metadata = Arc::new(memory.reserve(
-        onnx_runtime_memory_api::Tier::Host,
+        nxrt_memory_api::Tier::Host,
         0,
         crate::engine::Holder::NativeSessionSnapshot.role(),
         crate::engine::Holder::NativeSessionSnapshot.id(),

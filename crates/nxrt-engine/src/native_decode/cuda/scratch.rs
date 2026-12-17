@@ -102,7 +102,7 @@ pub(super) struct CudaScratchJournalTelemetry {
     pub(super) settled_bytes: std::sync::atomic::AtomicU64,
     pub(super) quarantined_allocations: std::sync::atomic::AtomicU64,
     pub(super) quarantined_bytes: std::sync::atomic::AtomicU64,
-    pub(super) allocators: std::sync::Mutex<Vec<Arc<dyn onnx_runtime_ep_api::ExecutionProvider>>>,
+    pub(super) allocators: std::sync::Mutex<Vec<Arc<dyn nxrt_ep_api::ExecutionProvider>>>,
 }
 
 #[cfg(all(test, feature = "native-cuda"))]
@@ -129,7 +129,7 @@ impl CudaScratchJournalTelemetry {
         self: &Arc<Self>,
         role: CudaScratchRole,
         bytes: usize,
-        allocator: &Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+        allocator: &Arc<dyn nxrt_ep_api::ExecutionProvider>,
     ) {
         match role {
             CudaScratchRole::Snapshot => {
@@ -250,7 +250,7 @@ impl CudaScratchJournalProbe {
 /// release queue. Keeping the provider beside the buffer therefore gives every
 /// rollback journal an exact-once teardown path without synchronizing in Drop.
 pub(crate) struct OwnedCudaScratch {
-    pub(super) allocator: Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
+    pub(super) allocator: Arc<dyn nxrt_ep_api::ExecutionProvider>,
     pub(super) buffer: Option<DeviceBuffer>,
     pub(super) bytes: usize,
     pub(super) telemetry: Arc<CudaScratchJournalTelemetry>,
@@ -410,7 +410,7 @@ impl CsaRecordLayout {
     }
 
     pub(super) fn csa_selected_indices_persistent_shape(
-        graph: &onnx_runtime_ir::Graph,
+        graph: &nxrt_ir::Graph,
         output_name: &str,
         batch: usize,
     ) -> Option<CsaSelectedIndicesLayout> {
@@ -421,7 +421,7 @@ impl CsaRecordLayout {
             .find(|&value_id| graph.value(value_id).name.as_deref() == Some(output_name))?;
         let producer = graph.value(value_id).producer()?;
         let node = graph.node(producer);
-        if node.domain() != onnx_runtime_ir::RUNTIME_DOMAIN
+        if node.domain() != nxrt_ir::RUNTIME_DOMAIN
             || node.op_type != "CompressedSparseAttention"
             || node.outputs().get(5).copied().flatten() != Some(value_id)
         {

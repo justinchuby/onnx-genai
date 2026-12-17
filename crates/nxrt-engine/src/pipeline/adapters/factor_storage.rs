@@ -21,11 +21,11 @@ impl FactorStorage {
         }
     }
 
-    pub(super) fn dtype(self) -> onnx_runtime_ir::DataType {
+    pub(super) fn dtype(self) -> nxrt_ir::DataType {
         match self {
-            Self::F32 => onnx_runtime_ir::DataType::Float32,
-            Self::F16 => onnx_runtime_ir::DataType::Float16,
-            Self::Bf16 => onnx_runtime_ir::DataType::BFloat16,
+            Self::F32 => nxrt_ir::DataType::Float32,
+            Self::F16 => nxrt_ir::DataType::Float16,
+            Self::Bf16 => nxrt_ir::DataType::BFloat16,
         }
     }
     pub(super) fn width(self) -> usize {

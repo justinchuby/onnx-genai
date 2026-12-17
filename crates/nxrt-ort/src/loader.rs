@@ -345,8 +345,7 @@ mod tests {
         write_tokenizer(&root, "assets/vocabulary.data", &bytes);
         assert!(!root.join("tokenizer.json").exists());
         let directory =
-            PipelineModelDirectory::load(&root, &onnx_runtime_loader::OnnxLoadLimits::default())
-                .unwrap();
+            PipelineModelDirectory::load(&root, &nxrt_loader::OnnxLoadLimits::default()).unwrap();
         assert_eq!(
             directory.tokenizer_assets.shared.as_ref().unwrap().format,
             nxrt_metadata::TokenizerArtifactFormat::GgufHuggingFaceJson
@@ -371,8 +370,7 @@ mod tests {
     fn resolved_pipeline_models_do_not_reread_metadata_after_admission() {
         let root = staged_legacy_pipeline("resolved-directory-is-authoritative");
         let directory =
-            PipelineModelDirectory::load(&root, &onnx_runtime_loader::OnnxLoadLimits::default())
-                .unwrap();
+            PipelineModelDirectory::load(&root, &nxrt_loader::OnnxLoadLimits::default()).unwrap();
         fs::remove_file(
             directory
                 .metadata_path

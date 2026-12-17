@@ -9,8 +9,8 @@ Python Mobius numerically passes the separate and fused-bias layouts. Its exact 
 From the repository root, use a fresh export directory and the development Python Mobius environment:
 
 ```sh
-NXRT_PHI2_ORACLE_DIR=/absolute/fresh/phi2 cargo test -p onnx-genai-mobius --test phi2_native -- --test-threads=1
-python crates/onnx-genai-mobius/tests/fixtures/phi2_reference.py /absolute/fresh/result --gguf /absolute/fresh/phi2/phi2-separate.gguf --native /absolute/fresh/phi2/phi2-separate-native.json
+NXRT_PHI2_ORACLE_DIR=/absolute/fresh/phi2 cargo test -p nxrt-mobius --test phi2_native -- --test-threads=1
+python crates/nxrt-mobius/tests/fixtures/phi2_reference.py /absolute/fresh/result --gguf /absolute/fresh/phi2/phi2-separate.gguf --native /absolute/fresh/phi2/phi2-separate-native.json
 ```
 
 Repeat the Python command with fresh result directories for `fused` and `fused-separate-bias`. `validation.json` and the per-layout receipts record actual counts, same-source hashes, complete-array comparisons, counterfactual sensitivity and the pinned Python Mobius commit. Python is development validation only; production GGUF loading builds the graph directly in Rust.

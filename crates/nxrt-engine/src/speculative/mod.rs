@@ -45,15 +45,15 @@ use crate::{
     SpeculativeMode,
 };
 use anyhow::Context;
+use nxrt_ir::DataType as IrDataType;
+#[cfg(feature = "native-backend")]
+use nxrt_ir::WeightRef;
 use nxrt_kv::KvCacheOps;
+use nxrt_loader::WeightStore;
 use nxrt_metadata::decoder_workflow::IterationPolicy;
 use nxrt_ort::{
     Eagle3DecodeOptions, Eagle3DecodeSession, MtpDecodeOptions, MtpDecodeSession, Session,
 };
-use onnx_runtime_ir::DataType as IrDataType;
-#[cfg(feature = "native-backend")]
-use onnx_runtime_ir::WeightRef;
-use onnx_runtime_loader::WeightStore;
 use std::sync::Arc;
 
 pub mod tree;
@@ -150,14 +150,14 @@ pub struct LinearLmHead {
 
 #[derive(Debug, Clone)]
 struct TargetInitializerMatrix {
-    source: onnx_runtime_loader::NamedInitializer,
+    source: nxrt_loader::NamedInitializer,
     rows: usize,
     cols: usize,
 }
 
 impl TargetInitializerMatrix {
     fn new(
-        source: onnx_runtime_loader::NamedInitializer,
+        source: nxrt_loader::NamedInitializer,
         rows: usize,
         cols: usize,
     ) -> anyhow::Result<Self> {
@@ -397,7 +397,7 @@ pub(crate) enum DraftProjectionDevice {
 pub(crate) struct DraftProjection {
     pub device: DraftProjectionDevice,
     #[cfg(feature = "native-backend")]
-    pub cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources,
+    pub cpu_resources: nxrt_ep_cpu::CpuMemoryResources,
 }
 
 fn is_dense_float_dtype(dtype: IrDataType) -> bool {
@@ -516,7 +516,7 @@ pub(crate) fn load_target_initializer_adapters(
 /// target, so an imperfect projection only lowers the acceptance rate.
 #[cfg(feature = "native-backend")]
 pub(crate) struct QuantizedDraftLmHead {
-    session: Arc<std::sync::Mutex<onnx_runtime_session::InferenceSession>>,
+    session: Arc<std::sync::Mutex<nxrt_session::InferenceSession>>,
     input_name: String,
     hidden: usize,
     vocab: usize,
@@ -565,7 +565,7 @@ impl LmHead for QuantizedDraftLmHead {
                 self.vocab
             );
         }
-        let input = onnx_runtime_session::Tensor::from_f32(&[1, self.hidden], hidden)
+        let input = nxrt_session::Tensor::from_f32(&[1, self.hidden], hidden)
             .context("build draft lm-head projection input")?;
         let mut session = self
             .session
@@ -607,9 +607,9 @@ impl LmHead for QuantizedDraftLmHead {
 /// stays alive.
 #[cfg(feature = "native-backend")]
 #[derive(Debug)]
-struct ProjectionScaleBytes(onnx_runtime_ep_cpu::CpuOwnedBytes);
+struct ProjectionScaleBytes(nxrt_ep_cpu::CpuOwnedBytes);
 #[cfg(feature = "native-backend")]
-impl onnx_runtime_ir::TensorByteStorage for ProjectionScaleBytes {
+impl nxrt_ir::TensorByteStorage for ProjectionScaleBytes {
     fn as_bytes(&self) -> &[u8] {
         self.0.as_slice()
     }
@@ -620,15 +620,15 @@ impl onnx_runtime_ir::TensorByteStorage for ProjectionScaleBytes {
 // admissions. It never changes production allocation policy.
 #[cfg(all(test, feature = "native-backend"))]
 thread_local! {
-    static SCALE_CONVERSION_PRESSURE: std::cell::RefCell<Option<(onnx_runtime_memory_governor::ProcessMemoryManager, u64)>> = const { std::cell::RefCell::new(None) };
+    static SCALE_CONVERSION_PRESSURE: std::cell::RefCell<Option<(nxrt_memory_governor::ProcessMemoryManager, u64)>> = const { std::cell::RefCell::new(None) };
 }
 #[cfg(all(test, feature = "native-backend"))]
 fn with_scale_conversion_pressure_for_test<T>(
-    manager: &onnx_runtime_memory_governor::ProcessMemoryManager,
+    manager: &nxrt_memory_governor::ProcessMemoryManager,
     expected_bytes: u64,
     run: impl FnOnce() -> T,
 ) -> T {
-    struct Guard(Option<(onnx_runtime_memory_governor::ProcessMemoryManager, u64)>);
+    struct Guard(Option<(nxrt_memory_governor::ProcessMemoryManager, u64)>);
     impl Drop for Guard {
         fn drop(&mut self) {
             SCALE_CONVERSION_PRESSURE.with(|slot| *slot.borrow_mut() = self.0.take());
@@ -645,14 +645,14 @@ fn widen_projection_scales(
     source: &WeightRef,
     raw: &[u8],
     name: &str,
-    resources: &onnx_runtime_ep_cpu::CpuMemoryResources,
+    resources: &nxrt_ep_cpu::CpuMemoryResources,
 ) -> anyhow::Result<WeightRef> {
     let dtype = source.dtype();
     anyhow::ensure!(
         matches!(dtype, IrDataType::Float16 | IrDataType::BFloat16),
         "quantised LM-head scales '{name}' require Float16 or BFloat16 widening, got {dtype:?}; pass an explicit supported source dtype"
     );
-    let expected=onnx_runtime_ir::checked_expected_bytes(dtype,source.dims()).with_context(||format!("quantised LM-head scales '{name}' shape {:?} overflows its source byte length; repair initializer geometry",source.dims()))?;
+    let expected=nxrt_ir::checked_expected_bytes(dtype,source.dims()).with_context(||format!("quantised LM-head scales '{name}' shape {:?} overflows its source byte length; repair initializer geometry",source.dims()))?;
     anyhow::ensure!(
         raw.len() == expected,
         "quantised LM-head scales '{name}' byte length {} does not match {expected} bytes for {:?} {dtype:?}; repair initializer payload",
@@ -669,11 +669,11 @@ fn widen_projection_scales(
             bytes == expected_bytes && bytes > 0,
             "scale conversion pressure fixture expected {expected_bytes} bytes, got {bytes}; derive its bound from the actual initializer"
         );
-        let used = manager.process_used(onnx_runtime_memory_api::Tier::Host);
+        let used = manager.process_used(nxrt_memory_api::Tier::Host);
         let limit = used
             .checked_add(bytes - 1)
             .context("scale conversion pressure fixture limit overflows")?;
-        manager.set_process_limit(onnx_runtime_memory_api::Tier::Host, limit)?;
+        manager.set_process_limit(nxrt_memory_api::Tier::Host, limit)?;
         eprintln!(
             "scale conversion pressure: actual process base={used}, required={bytes}, available={}",
             bytes - 1
@@ -682,9 +682,9 @@ fn widen_projection_scales(
     // Actual manager allocation/admission precedes conversion. The immutable
     // IR owner keeps the complete Weights-role capacity and original domain.
     let bytes = if let Some(domain) = resources.buffer_memory() {
-        let mut bytes=domain.owned_bytes(output_bytes,onnx_runtime_memory_api::MemoryRole::Weights).with_context(||format!("admit {output_bytes} Host weight bytes before converting quantised LM-head scales '{name}' from {dtype:?} to Float32; release Host/process headroom"))?;
+        let mut bytes=domain.owned_bytes(output_bytes,nxrt_memory_api::MemoryRole::Weights).with_context(||format!("admit {output_bytes} Host weight bytes before converting quantised LM-head scales '{name}' from {dtype:?} to Float32; release Host/process headroom"))?;
         fill_projection_scales(dtype, raw, bytes.as_mut_slice());
-        onnx_runtime_ir::TensorBytes::from_storage(ProjectionScaleBytes(bytes))
+        nxrt_ir::TensorBytes::from_storage(ProjectionScaleBytes(bytes))
     } else {
         // Explicit standalone resources retain existing no-policy semantics.
         let mut bytes = Vec::new();
@@ -693,7 +693,7 @@ fn widen_projection_scales(
         fill_projection_scales(dtype, raw, &mut bytes);
         bytes.into()
     };
-    Ok(WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData {
+    Ok(WeightRef::Inline(Arc::new(nxrt_ir::TensorData {
         name: None,
         dtype: IrDataType::Float32,
         dims: source.dims().to_vec(),
@@ -721,7 +721,7 @@ fn build_quantized_draft_lm_head(
     hidden_size: usize,
     projection: DraftProjection,
 ) -> anyhow::Result<(QuantizedDraftLmHead, usize)> {
-    use onnx_runtime_ir::{Attribute, Node, NodeId, static_shape};
+    use nxrt_ir::{Attribute, Node, NodeId, static_shape};
 
     // The native loader lowers int4 `MatMulNBits` into an explicit dequant +
     // dense `MatMul` subgraph (BitShift / BitwiseAnd / Cast / Sub / Mul), so the
@@ -799,11 +799,9 @@ fn build_quantized_draft_lm_head(
     // Both converted constants and CPU execution/fallback use the exact same
     // resources, not a newly-created default Host budget.
     let cpu_resources = projection.cpu_resources;
-    let cpu: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = Arc::new(
-        onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(
-            cpu_resources.clone(),
-        )
-        .context("initialize draft projection CPU and fallback resources")?,
+    let cpu: Arc<dyn nxrt_ep_api::ExecutionProvider> = Arc::new(
+        nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(cpu_resources.clone())
+            .context("initialize draft projection CPU and fallback resources")?,
     );
     let scales_ref = match scales_ref.dtype() {
         IrDataType::Float32 => scales_ref,
@@ -815,7 +813,7 @@ fn build_quantized_draft_lm_head(
         }
         _ => unreachable!("validated supported scale dtype"),
     };
-    let mut projection_graph = onnx_runtime_ir::Graph::default();
+    let mut projection_graph = nxrt_ir::Graph::default();
     projection_graph.set_opset_import("com.microsoft", 1);
     let hidden_value = projection_graph.create_named_value(
         "draft_hidden",
@@ -823,7 +821,7 @@ fn build_quantized_draft_lm_head(
         static_shape([1, k]),
     );
     projection_graph.add_input(hidden_value);
-    let add_initializer = |graph: &mut onnx_runtime_ir::Graph, name: &str, weight: &WeightRef| {
+    let add_initializer = |graph: &mut nxrt_ir::Graph, name: &str, weight: &WeightRef| {
         let value = graph.create_named_value(
             name,
             weight.dtype(),
@@ -865,11 +863,11 @@ fn build_quantized_draft_lm_head(
     projection_graph.insert_node(projection_node);
     projection_graph.add_output(logits_value);
 
-    let provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = match projection.device {
+    let provider: Arc<dyn nxrt_ep_api::ExecutionProvider> = match projection.device {
         DraftProjectionDevice::Cpu => Arc::clone(&cpu),
         #[cfg(feature = "native-cuda")]
         DraftProjectionDevice::Cuda { index } => Arc::new(
-            onnx_runtime_ep_cuda::CudaExecutionProvider::initialized(index)
+            nxrt_ep_cuda::CudaExecutionProvider::initialized(index)
                 .context("initialize CUDA EP for int4 draft LM-head projection")?,
         ),
         #[cfg(not(feature = "native-cuda"))]
@@ -877,7 +875,7 @@ fn build_quantized_draft_lm_head(
             "int4 draft LM-head projection on CUDA requires the `native-cuda` feature"
         ),
     };
-    let session = onnx_runtime_session::InferenceSession::builder()
+    let session = nxrt_session::InferenceSession::builder()
         .model_graph(projection_graph, store)
         .execution_provider(provider)
         .cpu_fallback_provider(cpu)
@@ -3052,9 +3050,9 @@ mod tests {
             GeneratePrompt, GenerateRequest, MemoryAuthorityProvider, NativeDecodeDevice,
             ResourceLimit, ResourceLimits,
         };
-        use onnx_runtime_loader::proto::onnx;
-        use onnx_runtime_memory_api::{MemoryRole, Tier};
-        use onnx_runtime_memory_governor::{ProcessMemoryLimits, ProcessMemoryManager};
+        use nxrt_loader::proto::onnx;
+        use nxrt_memory_api::{MemoryRole, Tier};
+        use nxrt_memory_governor::{ProcessMemoryLimits, ProcessMemoryManager};
         use prost::Message;
         struct Policy(ProcessMemoryManager);
         impl MemoryAuthorityProvider for Policy {
@@ -3132,9 +3130,9 @@ mod tests {
         // Keep the target computation untouched. The canonical original source
         // catalog must retain these declared auxiliary initializers even after
         // execution preparation drops graph-unreferenced values.
-        let raw = onnx_runtime_loader::read_model_binary(
+        let raw = nxrt_loader::read_model_binary(
             fixture.join("model.onnx.textproto"),
-            &onnx_runtime_loader::OnnxLoadLimits::default(),
+            &nxrt_loader::OnnxLoadLimits::default(),
         )?;
         let mut model = onnx::ModelProto::decode(raw.as_slice())?;
         let graph = model.graph.as_mut().unwrap();
@@ -3201,7 +3199,7 @@ mod tests {
         assert!(
             early
                 .chain()
-                .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>()),
+                .any(|cause| cause.is::<nxrt_memory_api::MemoryError>()),
             "{early:#}"
         );
         assert_eq!(
@@ -3283,22 +3281,21 @@ mod tests {
     fn projection_scale_resources(
         limit: u64,
     ) -> (
-        onnx_runtime_ep_cpu::CpuMemoryResources,
-        onnx_runtime_memory_governor::ProcessMemoryManager,
-        Arc<onnx_runtime_memory_governor::LedgerGovernor>,
+        nxrt_ep_cpu::CpuMemoryResources,
+        nxrt_memory_governor::ProcessMemoryManager,
+        Arc<nxrt_memory_governor::LedgerGovernor>,
     ) {
-        use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+        use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
         let manager = ProcessMemoryManager::new().unwrap();
         let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
-            onnx_runtime_memory_api::DeviceKey::HOST,
+            nxrt_memory_api::DeviceKey::HOST,
             0,
             limit,
             0,
         )));
-        let domain =
-            onnx_runtime_ep_cpu::CpuBufferMemory::governed(&manager, governor.clone()).unwrap();
+        let domain = nxrt_ep_cpu::CpuBufferMemory::governed(&manager, governor.clone()).unwrap();
         (
-            onnx_runtime_ep_cpu::CpuMemoryResources::default()
+            nxrt_ep_cpu::CpuMemoryResources::default()
                 .with_buffer_memory(domain)
                 .unwrap(),
             manager,
@@ -3310,8 +3307,8 @@ mod tests {
     #[cfg(feature = "native-backend")]
     fn half_projection_scales_admit_before_conversion_and_retain_final_physical_owner()
     -> anyhow::Result<()> {
-        use onnx_runtime_memory_api::{MemoryRole, Tier};
-        use onnx_runtime_memory_governor::MemoryGovernor;
+        use nxrt_memory_api::{MemoryRole, Tier};
+        use nxrt_memory_governor::MemoryGovernor;
         for (dtype, raw) in [
             (IrDataType::Float16, vec![0x00, 0x3c, 0x00, 0xc0]),
             (IrDataType::BFloat16, vec![0x80, 0x3f, 0x00, 0xc0]),
@@ -3321,7 +3318,7 @@ mod tests {
                 .buffer_memory()
                 .unwrap()
                 .owned_bytes(9, MemoryRole::Activation)?;
-            let source = WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData::from_raw(
+            let source = WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
                 dtype,
                 vec![2],
                 raw.clone(),
@@ -3373,8 +3370,8 @@ mod tests {
     #[cfg(feature = "native-backend")]
     fn half_projection_scale_validation_and_nonfinite_bits_preserve_source_semantics()
     -> anyhow::Result<()> {
-        use onnx_runtime_memory_api::Tier;
-        use onnx_runtime_memory_governor::MemoryGovernor;
+        use nxrt_memory_api::Tier;
+        use nxrt_memory_governor::MemoryGovernor;
         let (resources, manager, governor) = projection_scale_resources(16);
         for (dtype, raw) in [
             (
@@ -3386,7 +3383,7 @@ mod tests {
                 vec![0x80, 0x7f, 0x80, 0xff, 0xc0, 0x7f],
             ),
         ] {
-            let source = WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData::from_raw(
+            let source = WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
                 dtype,
                 vec![3],
                 raw.clone(),
@@ -3406,7 +3403,7 @@ mod tests {
             );
             drop(converted);
         }
-        let wrong = WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData::from_raw(
+        let wrong = WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
             IrDataType::Float16,
             vec![2],
             vec![0; 3],
@@ -3417,7 +3414,7 @@ mod tests {
                 .to_string()
                 .contains("bad-length")
         );
-        let overflow = WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData::from_raw(
+        let overflow = WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
             IrDataType::Float16,
             vec![usize::MAX],
             vec![],
@@ -3428,7 +3425,7 @@ mod tests {
                 .to_string()
                 .contains("bad-shape")
         );
-        let wrong_dtype = WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData::from_raw(
+        let wrong_dtype = WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
             IrDataType::Float32,
             vec![1],
             vec![0; 4],
@@ -3448,8 +3445,8 @@ mod tests {
     #[cfg(feature = "native-backend")]
     fn native_half_scale_projection_uses_actual_host_domain_after_source_drop() -> anyhow::Result<()>
     {
-        use onnx_runtime_memory_api::{MemoryRole, Tier};
-        use onnx_runtime_memory_governor::MemoryGovernor;
+        use nxrt_memory_api::{MemoryRole, Tier};
+        use nxrt_memory_governor::MemoryGovernor;
         for (dtype, raw) in [
             (IrDataType::Float16, vec![0x00, 0x3c, 0x00, 0xc0]),
             (IrDataType::BFloat16, vec![0x80, 0x3f, 0x00, 0xc0]),
@@ -3458,8 +3455,8 @@ mod tests {
             let mut store = WeightStore::new();
             store.insert_named_initializer(
                 "lm_head.weight".into(),
-                onnx_runtime_ir::ValueId(0),
-                WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData::from_raw(
+                nxrt_ir::ValueId(0),
+                WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
                     IrDataType::Uint8,
                     vec![2, 1, 16],
                     vec![0xaa; 32],
@@ -3467,8 +3464,8 @@ mod tests {
             )?;
             store.insert_named_initializer(
                 "lm_head.scales".into(),
-                onnx_runtime_ir::ValueId(1),
-                WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData::from_raw(
+                nxrt_ir::ValueId(1),
+                WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
                     dtype,
                     vec![2, 1],
                     raw.clone(),
@@ -3545,7 +3542,7 @@ mod tests {
     #[cfg(feature = "native-backend")]
     #[test]
     fn quantized_draft_lm_head_projects_int4_argmax() -> anyhow::Result<()> {
-        use onnx_runtime_ir::{
+        use nxrt_ir::{
             Attribute, DataType, Graph, Node, NodeId, TensorData, WeightRef, static_shape,
         };
 
@@ -3632,8 +3629,8 @@ mod tests {
             k,
             DraftProjection {
                 device: DraftProjectionDevice::Cpu,
-                cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources::default()
-                    .with_cache_retention(onnx_runtime_ep_cpu::CpuCacheRetention::new(true)),
+                cpu_resources: nxrt_ep_cpu::CpuMemoryResources::default()
+                    .with_cache_retention(nxrt_ep_cpu::CpuCacheRetention::new(true)),
             },
         )?;
         assert_eq!(vocab, n);
@@ -4115,14 +4112,12 @@ mod tests {
         store
             .insert_named_initializer(
                 "oversized_dense".into(),
-                onnx_runtime_ir::ValueId(0),
-                onnx_runtime_ir::WeightRef::Inline(Arc::new(
-                    onnx_runtime_ir::TensorData::from_raw(
-                        IrDataType::Float32,
-                        vec![rows, 1],
-                        Vec::new(),
-                    ),
-                )),
+                nxrt_ir::ValueId(0),
+                nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
+                    IrDataType::Float32,
+                    vec![rows, 1],
+                    Vec::new(),
+                ))),
             )
             .unwrap();
         let source = Arc::new(store)
@@ -4146,11 +4141,9 @@ mod tests {
     #[test]
     fn mtp_dense_catalog_preserves_all_float_storage_and_source_lifetime() -> anyhow::Result<()> {
         use crate::{ProcessorAllocationRole, ProcessorAllocationScope, ProcessorArray};
-        use onnx_runtime_ir::{
-            DataType, TensorByteStorage, TensorBytes, TensorData, ValueId, WeightRef,
-        };
-        use onnx_runtime_memory_api::{DeviceKey, Tier};
-        use onnx_runtime_memory_governor::{
+        use nxrt_ir::{DataType, TensorByteStorage, TensorBytes, TensorData, ValueId, WeightRef};
+        use nxrt_memory_api::{DeviceKey, Tier};
+        use nxrt_memory_governor::{
             LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
         };
         #[derive(Debug)]
@@ -4291,9 +4284,9 @@ mod tests {
     fn mtp_package_references_borrow_target_initializers() -> anyhow::Result<()> {
         let fixture =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-mtp-full");
-        let (graph, store) = onnx_runtime_loader::load_model_with_weights(
+        let (graph, store) = nxrt_loader::load_model_with_weights(
             fixture.join("model.onnx.textproto"),
-            &onnx_runtime_loader::OnnxLoadLimits::default(),
+            &nxrt_loader::OnnxLoadLimits::default(),
         )?;
         drop(graph);
         let (embedder, lm_head, vocab_size) = load_target_initializer_adapters(

@@ -1,4 +1,6 @@
 //! Native complete indexer->causal ranks->physical mask->Attention equations.
+use nxrt_ir::DataType;
+use nxrt_loader::KeyedWeightFile;
 use nxrt_mobius::{
     builder::{GraphBuilder, Limits, Module, Parameter},
     component::TensorBinding,
@@ -8,9 +10,7 @@ use nxrt_mobius::{
         PooledKeyIndexerConfig, PooledKeyIndexerInputs, PooledKeyIndexerWeights,
     },
 };
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::KeyedWeightFile;
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::collections::BTreeMap;
 const T: usize = 8;
 const H: usize = 2;

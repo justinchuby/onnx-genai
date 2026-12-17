@@ -13,7 +13,7 @@ use crate::{
     },
     nn::Activation,
 };
-use onnx_runtime_loader::{GgufIndex, GgufMetadataValue as M};
+use nxrt_loader::{GgufIndex, GgufMetadataValue as M};
 fn bad(field: &str, detail: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!("Gemma2 GGUF {field:?}: {detail}"))
 }

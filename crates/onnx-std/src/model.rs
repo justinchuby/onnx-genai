@@ -1,12 +1,12 @@
 //! Owned model type and ergonomic model I/O (ONNX_RS §3 / §4).
 //!
 //! `onnx-std` deliberately does **not** own an IR: the graph, node, value, tensor
-//! and weight types all come from the shared [`onnx_runtime_ir`] crate
+//! and weight types all come from the shared [`nxrt_ir`] crate
 //! (ONNX_RS §4.1 "Shared Crate"), and the protobuf parse/encode stack is reused
-//! from [`onnx_runtime_loader`] (ONNX_RS §3.4 "Built-in: Protobuf Format").
+//! from [`nxrt_loader`] (ONNX_RS §3.4 "Built-in: Protobuf Format").
 //!
 //! What this module adds is an *owned, self-contained* [`Model`] — the loader's
-//! [`onnx_runtime_loader::Model`] only borrows a `Graph`, which is awkward to
+//! [`nxrt_loader::Model`] only borrows a `Graph`, which is awkward to
 //! pass around — plus the thin [`load_model`] / [`save_model`] entry points that
 //! preserve model-level metadata (`ir_version`, producer, `metadata_props`, …)
 //! across a round-trip. The loader's `load_model` drops that metadata, so we
@@ -15,9 +15,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use onnx_runtime_ir::Graph;
-use onnx_runtime_loader::proto::{ModelProto, decode_model};
-use onnx_runtime_loader::{
+use nxrt_ir::Graph;
+use nxrt_loader::proto::{ModelProto, decode_model};
+use nxrt_loader::{
     Model as EncoderModel, ModelMetadata, WeightStore, encode_model_proto,
     load_model_ir_bytes_with_weights,
 };
@@ -32,22 +32,22 @@ use crate::text::{self, PrintOptions};
 /// These are the wire-authoritative Rust types compiled from the vendored ONNX
 /// schema. Re-exporting them here lets callers construct distributed annotations
 /// without depending directly on the runtime loader's protobuf module.
-pub use onnx_runtime_loader::proto::onnx::{
+pub use nxrt_loader::proto::onnx::{
     DeviceConfigurationProto, IntIntListEntryProto, NodeDeviceConfigurationProto, ShardedDimProto,
     ShardingSpecProto, SimpleShardedDimProto, simple_sharded_dim_proto,
 };
 
 /// ONNX-ML opaque type payload (`TypeProto.opaque_type`, field 7).
-pub type OpaqueProto = onnx_runtime_loader::proto::onnx::type_proto::Opaque;
+pub type OpaqueProto = nxrt_loader::proto::onnx::type_proto::Opaque;
 
 /// An owned ONNX model: the shared-IR [`Graph`] plus the model-level metadata
 /// and (optionally) the live weight store backing external initializers.
 ///
-/// Unlike [`onnx_runtime_loader::Model`], which borrows a `&Graph`, this type
+/// Unlike [`nxrt_loader::Model`], which borrows a `&Graph`, this type
 /// owns its graph so it can be returned from [`load_model`], inspected, dumped
 /// to text, validated, and written back out.
 pub struct Model {
-    /// The computation graph, in the shared [`onnx_runtime_ir`] IR.
+    /// The computation graph, in the shared [`nxrt_ir`] IR.
     pub graph: Graph,
     /// Model-level metadata not carried by the [`Graph`] itself.
     pub metadata: ModelMetadata,
@@ -102,10 +102,10 @@ impl Model {
     /// uses the source-preserving loader without execution lowering or lossy
     /// fallback. Malformed IR/function metadata returns an error.
     pub fn from_proto(proto: ModelProto) -> Result<Self> {
-        let limits = onnx_runtime_loader::OnnxLoadLimits::default();
+        let limits = nxrt_loader::OnnxLoadLimits::default();
         let requested = proto.encoded_len();
         if requested > limits.binary_bytes.get() {
-            return Err(onnx_runtime_loader::LoaderError::LoadLimit {
+            return Err(nxrt_loader::LoaderError::LoadLimit {
                 limit: "binary_bytes",
                 requested,
                 maximum: limits.binary_bytes.get(),
@@ -184,8 +184,8 @@ impl Model {
 /// backing memory maps are kept alive on the returned [`Model`].
 pub fn load_model(path: impl AsRef<Path>) -> Result<Model> {
     let path = path.as_ref();
-    let limits = onnx_runtime_loader::OnnxLoadLimits::default();
-    let bytes = onnx_runtime_loader::read_model_binary(path, &limits)?;
+    let limits = nxrt_loader::OnnxLoadLimits::default();
+    let bytes = nxrt_loader::read_model_binary(path, &limits)?;
     let proto = decode_model(&bytes, &limits)?;
     let metadata = metadata_from_proto(&proto);
     let model_dir = path.parent().unwrap_or_else(|| Path::new("."));
@@ -245,7 +245,7 @@ fn metadata_from_proto(proto: &ModelProto) -> ModelMetadata {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_runtime_ir::{DataType, Node, NodeId, static_shape};
+    use nxrt_ir::{DataType, Node, NodeId, static_shape};
 
     /// Build a tiny `Z = Add(X, Y)` model and round-trip it through disk.
     fn add_graph() -> Graph {
@@ -305,7 +305,7 @@ mod tests {
             .expect("missing model must fail");
         assert!(matches!(
             error,
-            Error::Loader(onnx_runtime_loader::LoaderError::Io { .. })
+            Error::Loader(nxrt_loader::LoaderError::Io { .. })
         ));
         assert!(
             error

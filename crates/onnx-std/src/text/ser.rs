@@ -19,9 +19,7 @@
 
 use std::fmt::Write as _;
 
-use onnx_runtime_ir::{
-    Attribute, DataType, Dim, Graph, NodeId, ValueId, WeightRef, is_default_domain,
-};
+use nxrt_ir::{Attribute, DataType, Dim, Graph, NodeId, ValueId, WeightRef, is_default_domain};
 
 use crate::model::Model;
 
@@ -219,7 +217,7 @@ fn print_node(out: &mut String, graph: &Graph, nid: NodeId, depth: usize, opts: 
                         .subgraphs()
                         .get(&(
                             nid,
-                            onnx_runtime_ir::GraphAttribute::element(attr_name.clone(), index),
+                            nxrt_ir::GraphAttribute::element(attr_name.clone(), index),
                         ))
                         .unwrap_or(fallback);
                     let _ = writeln!(
@@ -406,8 +404,8 @@ fn dtype_name(dtype: DataType) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_runtime_ir::{Node, TensorData, static_shape};
-    use onnx_runtime_loader::ModelMetadata;
+    use nxrt_ir::{Node, TensorData, static_shape};
+    use nxrt_loader::ModelMetadata;
 
     fn add_model() -> Model {
         let mut g = Graph::new();

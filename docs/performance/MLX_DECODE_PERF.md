@@ -150,7 +150,7 @@ run where Metal devices are accessible:
 
 ```sh
 NXRT_MLX_PLUGIN_PATH=/path/to/libonnxruntime_mlx_ep.dylib \
-  cargo test -p onnx-runtime-session --lib \
+  cargo test -p nxrt-session --lib \
   executor::native_graph_tests::mlx_tensor_body_executes_runtime_experts_without_cpu_fallback \
   -- --ignored --exact --test-threads=1
 ```

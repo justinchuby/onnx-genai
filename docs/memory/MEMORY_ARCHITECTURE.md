@@ -62,12 +62,12 @@ establish that those configurations remain available today.
 
 | Contract | Canonical owner | Responsibility |
 |---|---|---|
-| `DeviceAllocator`, `VirtualBacking`, `SharedMapping`, binding and release contracts | `onnx-runtime-memory-api` | Selected allocation mechanism and its independently discovered capabilities |
-| `ReservationBacking` | `onnx-runtime-virtual-memory` | Reservation-level reserve/commit/decommit operations with an associated reservation type |
-| `MemoryGovernor`, leases, mapped allowances and growth grants | `onnx-runtime-memory-governor` | Capacity policy and physical/mapped accounting |
-| `ProcessMemoryManager` | `onnx-runtime-memory-governor` | Registration, allocation transactions and process quotas |
-| `CudaVirtualBacking`, `CudaVmmAllocator`, physical-handle pool | `onnx-runtime-cuda-memory` | CUDA reservations, mappings, suballocation and retained physical ownership |
-| Weight residency and deferred-release queue | `onnx-runtime-ep-cuda` | Cache policy and stream-ordered retirement |
+| `DeviceAllocator`, `VirtualBacking`, `SharedMapping`, binding and release contracts | `nxrt-memory-api` | Selected allocation mechanism and its independently discovered capabilities |
+| `ReservationBacking` | `nxrt-virtual-memory` | Reservation-level reserve/commit/decommit operations with an associated reservation type |
+| `MemoryGovernor`, leases, mapped allowances and growth grants | `nxrt-memory-governor` | Capacity policy and physical/mapped accounting |
+| `ProcessMemoryManager` | `nxrt-memory-governor` | Registration, allocation transactions and process quotas |
+| `CudaVirtualBacking`, `CudaVmmAllocator`, physical-handle pool | `nxrt-cuda-memory` | CUDA reservations, mappings, suballocation and retained physical ownership |
+| Weight residency and deferred-release queue | `nxrt-ep-cuda` | Cache policy and stream-ordered retirement |
 
 `ReservationBacking` and the allocator's object-safe `VirtualBacking` capability
 operate at different levels. The former implements reservation mechanics; the
@@ -1775,16 +1775,16 @@ when in fact it is 1955 lines.
 
 | layer | designed in | status | where |
 |---|---|---|---|
-| L1 EP memory | §2 | **implemented** | `ExecutionProvider::{allocate, deallocate, copy}` in `onnx-runtime-ep-api` |
+| L1 EP memory | §2 | **implemented** | `ExecutionProvider::{allocate, deallocate, copy}` in `nxrt-ep-api` |
 | L2 Weight residency | §3 | **design only** | no `WeightResidencyManager` type exists |
 | L3a DeviceGovernor | §4 | **implemented under its old name** | `ResourceGovernor`, `crates/nxrt-scheduler/src/governor.rs` |
 | L3b HostGovernor | §5 | **implemented; adapter in `HostLeaseGovernor`** | `crates/nxrt-scheduler/src/pressure.rs`, 1955 lines, modelled in `specs/tla/PressureProtocol.tla` |
 | L4 ClusterCoordinator | §6 | **design only** | no type exists |
-| Lease contract | §1.1 | **implemented** | `crates/onnx-runtime-memory-governor` |
-| Memory mechanism contracts | #1186 Phases 1-2 | **implemented** | low-dependency `crates/onnx-runtime-memory-api`; existing governor paths re-export the moved types and traits |
-| Process memory manager | #1186 Phase 5 | **implemented for registration plus session workspace transactions** | `ProcessMemoryManager` in `onnx-runtime-memory-governor`; native CUDA and `onnx-runtime-session` workspace preparation use manager-issued scoped bindings, while remaining generic allocation adapters are reported as compatibility/unattributed |
+| Lease contract | §1.1 | **implemented** | `crates/nxrt-memory-governor` |
+| Memory mechanism contracts | #1186 Phases 1-2 | **implemented** | low-dependency `crates/nxrt-memory-api`; existing governor paths re-export the moved types and traits |
+| Process memory manager | #1186 Phase 5 | **implemented for registration plus session workspace transactions** | `ProcessMemoryManager` in `nxrt-memory-governor`; native CUDA and `nxrt-session` workspace preparation use manager-issued scoped bindings, while remaining generic allocation adapters are reported as compatibility/unattributed |
 | Allocator capabilities | §1.2, §1.3, §1.5 | **implemented on all three backends** | minimal `DeviceAllocator` plus optional `VirtualBacking` and independent `SharedMapping`; CPU/eager implements only the minimum, while CUDA VMM discovers capabilities from its selected allocator |
-| Virtual contiguity | §1.6 | **implemented; managed no-spill VMM is the default for native CUDA (#755)** | `crates/onnx-runtime-virtual-memory`; `CudaVmmAllocator` in `onnx-runtime-cuda-memory` reserves one range and maps 2 MiB granules on demand, leasing each before it maps it. On native CUDA the authority-governed VMM/pool path is now selected **by default, without a flag** (#755): memory-strategy inference runs unconditionally (#752) and drives policy, so a plain `serve` gets managed **no-spill** mode and does not rely on WDDM shared-memory fallback. An explicit `serve --vram-limit <bytes>` now **overrides the inferred device budget** rather than being the trigger. When the resolved budget cannot hold the package weights the runtime **automatically enables weight streaming/offload** instead of failing, so being larger than the budget is a supported configuration; a model that fits stays `FullResident` and does **not** page. **Exception (#864): on Windows/WDDM the OS shared-memory fallback pages over-budget weights from host RAM over PCIe ~30× faster than managed streaming for the single-touch decode access pattern, so managed weight streaming is *not* auto-enabled there — the effective strategy becomes `Compatibility` (`weight_offload_enabled=false`, `managed_no_spill=false`).** This affects only the *inferred* default: an explicit `ONNX_GENAI_WEIGHT_OFFLOAD=1`, `--vram-limit`, or device-budget override still selects managed streaming, and `ONNX_GENAI_MANAGED_WEIGHT_STREAMING=1` forces it. On Linux there is no shared-memory fallback, so the managed path is unchanged (#783). Failure to construct the VMM arena/pool is fatal at provider construction and names the device, the driver error, the support boundary and any requested limit; it never silently falls back to ungoverned `cuMemAlloc`. **Since #1186 Phase 7 there is no built-in eager allocator to fall back to at all** — `ONNX_GENAI_LEGACY_ALLOCATOR=1` and `ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING=0` still select the non-lending arena configuration, but they no longer select a different *mechanism*. A caller who needs eager `cuMemAlloc` implements `DeviceAllocator` and injects it through `CudaProviderConfig::memory`, which is authoritative. The resolved budget, chosen strategy and offload state are printed at startup and exposed in `/v1/resources` (`memory_strategy`). |
+| Virtual contiguity | §1.6 | **implemented; managed no-spill VMM is the default for native CUDA (#755)** | `crates/nxrt-virtual-memory`; `CudaVmmAllocator` in `nxrt-cuda-memory` reserves one range and maps 2 MiB granules on demand, leasing each before it maps it. On native CUDA the authority-governed VMM/pool path is now selected **by default, without a flag** (#755): memory-strategy inference runs unconditionally (#752) and drives policy, so a plain `serve` gets managed **no-spill** mode and does not rely on WDDM shared-memory fallback. An explicit `serve --vram-limit <bytes>` now **overrides the inferred device budget** rather than being the trigger. When the resolved budget cannot hold the package weights the runtime **automatically enables weight streaming/offload** instead of failing, so being larger than the budget is a supported configuration; a model that fits stays `FullResident` and does **not** page. **Exception (#864): on Windows/WDDM the OS shared-memory fallback pages over-budget weights from host RAM over PCIe ~30× faster than managed streaming for the single-touch decode access pattern, so managed weight streaming is *not* auto-enabled there — the effective strategy becomes `Compatibility` (`weight_offload_enabled=false`, `managed_no_spill=false`).** This affects only the *inferred* default: an explicit `ONNX_GENAI_WEIGHT_OFFLOAD=1`, `--vram-limit`, or device-budget override still selects managed streaming, and `ONNX_GENAI_MANAGED_WEIGHT_STREAMING=1` forces it. On Linux there is no shared-memory fallback, so the managed path is unchanged (#783). Failure to construct the VMM arena/pool is fatal at provider construction and names the device, the driver error, the support boundary and any requested limit; it never silently falls back to ungoverned `cuMemAlloc`. **Since #1186 Phase 7 there is no built-in eager allocator to fall back to at all** — `ONNX_GENAI_LEGACY_ALLOCATOR=1` and `ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING=0` still select the non-lending arena configuration, but they no longer select a different *mechanism*. A caller who needs eager `cuMemAlloc` implements `DeviceAllocator` and injects it through `CudaProviderConfig::memory`, which is authoritative. The resolved budget, chosen strategy and offload state are printed at startup and exposed in `/v1/resources` (`memory_strategy`). |
 | Composability of the memory paths | — | **authority-governed native path implemented** | The historical independent VMM and weight-offload toggles did not compose (#704). On native CUDA — by default under #755, or under an explicit byte limit — native CUDA constructs one authority before the allocator, charges the physical-handle pool once, registers reloadable weight residency explicitly, and admits KV/workspace growth transactionally. The legacy-allocator opt-out changes lending policy while retaining the built-in VMM mechanism; a different allocator must be explicitly injected. Performance parity with WDDM remains separate work. |
 | Weight offload vs the OS | — | **fixed 2026-08-12: WDDM shared memory is now the default on Windows for inferred-over-budget models (#874)** | Measured directly on `qwen14b-zp` (8.33 GB weights vs a 7.73 GB budget), same binary, same prompt, byte-identical output, solo with `nvidia-smi` verified empty before every run: **WDDM 8.09/7.78 tok/s with `htod_bytes_per_token = 0`** (true zero-copy — the kernel reads weights in place from host RAM over PCIe) against **managed streaming 0.11 tok/s**. On `main` immediately prior the managed default measured 0.05–0.08 tok/s, so the end-to-end effect on this box is ~100×. **The cause is structural, not a tuning gap:** each weight is read *exactly once per decode step* (922 initializers, ~867 lookups/step, `SequentialDense`), so both paths move the same bytes over the same link, but ours adds a CPU memcpy into pinned staging, a VRAM allocation, a `cuMemMap`, an eviction and a synchronize — to buy VRAM residency that is discarded before it is ever re-read. **Copying to VRAM only pays off when the data is re-read from VRAM before eviction, and there is no intra-step reuse.** #874 therefore stops auto-enabling managed streaming on Windows when the OS fallback is available; explicit requests (`ONNX_GENAI_WEIGHT_OFFLOAD=1`, `--vram-limit`, a device-budget override) are still honoured, and `ONNX_GENAI_MANAGED_WEIGHT_STREAMING=1` forces the managed path back (parsed so an *unrecognized* value keeps the fast default — the inverse of the `ASYNC_PAGEIN` trap). Linux is unchanged and must stay so: with no shared-memory fallback an over-budget model simply fails there, so managed streaming competes with "does not run", not with something faster (#783's lesson about not inheriting a platform-specific conclusion). Trade stated plainly: the `Compatibility` arm has **no device budget** (`managed_limit_bytes=None`), so on a host short of RAM an over-budget model can thrash, and the governor cannot see system-wide pressure (#863). Keeping the no-spill arena while merely disabling offload is **not** an option — the physical-handle pool is a hard cap and `cuMemCreate` cannot spill, so with nothing paging the remainder the load fails outright. The durable fix remains the hybrid in #864: a resident hot set **plus zero-copy cold reads**, which is what would beat the OS rather than merely stop losing to it — **and which has since been built and measured to fail here; see the CLOSED NEGATIVE note at the end of this row.** **Feasibility is measured** (`scripts/zero_copy_host_map_probe.py`, #877; real-kernel follow-up #880): `cuMemHostRegister(READ_ONLY|DEVICEMAP)` on a read-only weight mapping succeeds and costs 3.1 ms per GiB, and **CUDA graph capture with a host-mapped weight pointer is supported, replaying bit-identically to eager** (#880) — so the cold path does not forfeit the `captures > 0` / `fallbacks == 0` gates. On bandwidth, **the sequential-proxy figure was optimistic by ~2× and is superseded**: #877 measured 11.41 GB/s with a `cuMemcpyDtoD` *from* mapped host memory, but #880 ran the **real strided int4 GEMV** — the exact kernel and launch config the engine selects — with only the weight pointer differing, and measured **~5.6 GB/s steady-state** from host-mapped memory against **~100–133 GB/s** resident, outputs bit-identical at every size. **Use 5.6 GB/s, not 11.4, when sizing the hybrid's cold path.** The correction is corroborated independently: WDDM reaches ~8 tok/s on qwen14b-zp by keeping ~7.7 GB resident and reading the ~0.6 GB remainder from host each step ≈ 4.8 GB/s of PCIe traffic — the same order, and impossible if zero-copy were ~1 GB/s. Sweeping the packed size mattered: the realistic ~12 MiB per-tensor read fits this GPU's L2, so a single-point measurement there compares a cached read against a PCIe read; the ≥64 MiB points are the honest ones, since the real 8.33 GB layer walk reads each weight once and vastly exceeds L2. Two consequences, the second of which **reverses the priority order originally assumed on #864**: zero-copy is **not** a bandwidth win (1.01× against an explicit copy) — it removes the copy's *second* pass and its machinery (staging fill, VRAM alloc, `cuMemMap`, eviction, synchronize), which subsumes #837 items 1–2 rather than competing with them; and **the resident hot set is worth ~9.7× at the realistic per-op shape, rising to ~15–24× at large N**, so maximising residency comes first and de-copying the remainder second. Registering all 8.33 GB of referenced weights also page-locks that much host RAM, which needs a policy on smaller hosts. **CLOSED NEGATIVE 2026-08-13 (#912): the hybrid was built end-to-end on this reasoning and it does not beat the OS here.** Both feasibility findings above held — real strided GEMV at ~5.6 GB/s, capture bit-identical with host-mapped pointers — so what defeated it was a limit neither probe looked for: **aggregate distinct host-mapped bytes read per decode step above ~0.44–0.65 GB silently return stale data** (48 cold weights collapsed generation 16 → 3 tokens; a single read stays bit-identical at 1/8/16/32, and a copy-instead A/B places the fault on the read), and capped at a provably safe 256 MiB the arm measured **0.73 tok/s against WDDM's 7.84** in the same session. The safe aperture (0.26 GB/step) is smaller than the traffic it must displace (~0.6 GB/step), so the lever is short by construction. It ships default-OFF behind `ONNX_GENAI_ZERO_COPY_HYBRID` with the conservative budget, as instrumentation for parts with larger host apertures — **re-measure there rather than inheriting this result in either direction.** **The closure is WDDM-scoped, and the Linux question is now answered (#925, default raised in #936).** On Linux there is no shared-memory fallback, so the 7.84 tok/s comparison arm does not exist: the hybrid's competitor is managed streaming or outright failure — and it wins by **~8×, 67 tok/s against ~8.5 median**. The aperture ceiling is a VidMm behaviour, as #863 suggested (it measured WDDM demoting our own VMM granules; a host registration being silently remapped is the same family), and it is **measured absent** on H200 (driver 580.105.08, CUDA 13, kernel 6.6): byte-identical to baseline with `fallbacks=0` up to **6.795 GB** of distinct host-mapped weights bound and re-read per decode step (704 `cuMemHostRegister` binds, n=3, all byte-identical) — ~15× the WDDM ~0.44 GB onset. The default budget is now platform-conditional: 256 MiB on Windows, 2 GiB elsewhere, deliberately bounded at >3× under the measured-safe figure because only one GPU class was tested. #783's lesson applied in both directions — the WDDM negative was not inherited onto Linux, and the Linux positive is not extrapolated past its hardware. With the hybrid closed on WDDM, the remaining levers on this row are **batching** (which creates the intra-step reuse that makes residency pay at all, #884/#891) and the **admission** side of the residency gap (~90% of it, #901). Historical figures this row previously carried (6.01 tok/s WDDM, 27× behind, `h2d_copy` 18.8% / `staging_fill` 9.0% / `vram_free` 9.0% / `vram_alloc` 2.3%, capture disabled under offload) are superseded: capture now runs under offload (#796) and the eviction-policy defect was fixed (#723). #705, #864, #874, #877, #880, #912, #925 |
 | `--vram-limit` | — | **override, not trigger; managed no-spill is the default (#755)** | Under #755 memory-strategy inference runs on every native CUDA load and selects managed no-spill by default; `--vram-limit` now **overrides** the inferred device budget rather than being what turns the managed path on. If package weights exceed the resolved budget, weight offload is enabled automatically and its allowance is derived as `budget − governed device state`; the same authority owns physical VMM handles, mapped weights, KV, and workspace. A 6 GiB qwen2.5-14b int4 live run loaded, generated the expected `Paris`, stayed at 5,534,384,128 owned bytes, rejected an 8K request pre-header with 429, and completed four queued short requests without overlap-only rejection. Crossing the first physical KV-growth boundary transferred 201,326,592 bytes through one grant and reported 201,326,592 mapped KV bytes; later governed capacity exhaustion returned 429 rather than 500/OOM. Managed initialization failure is an early arithmetic/provider error, while `ONNX_GENAI_LEGACY_ALLOCATOR=1` or `ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING=0` disables dynamic lending while retaining the VMM arena; neither restores an eager allocator. Limitation: the native server's FIFO per-request engine queue verified ordering and absence of overlap-only rejection, but did not demonstrate simultaneous live KV accumulation. Caveat carried, not closed: `activations_bytes=unknown` and `runtime_overhead_bytes=unknown` are not subtracted (#514). PRs #717, #736. |
@@ -1793,7 +1793,7 @@ when in fact it is 1955 lines.
 | Weight residency cache (CUDA) | — | **had a 0% hit rate for its entire life; fixed 2026-08-06** | `evict_to_fit` was a plain LRU evicting from the least-recently-used end, while the decode weight walk is a **cyclic sequential scan** over the layers — the pessimal pairing, which returns the hit rate to zero at *every* capacity. Measured: **6,936 page-ins, 0 hits, at both 3 GB and 6 GB budgets**, with staged bytes identical (7,870,916,608 per step) because miss traffic under this pathology is invariant to capacity. Rivals eliminated on hardware: the budget knob works (peak resident 3.0 vs 6.0 GB) and staged bytes reconcile with `page_ins × page size`. A stable-resident-subset policy measures **74.18%** against a `B/W ≈ 76%` ceiling, page-ins 6,936 → 1,791, evictions 6,286 → **0**. #720, PR #723 |
 | KV page storage | — | **contract opened 2026-08-06; still host-only** | `nxrt-kv` implements paging, ref-counting/CoW, prefix sharing and quantization layout, and **never touched device memory**: storage was host `Vec`, `Device::Gpu(0)` a label on a struct field, and a tier migration one enum assignment moving zero bytes. Documented as a placeholder in `tiered.rs` from the start — the seam was designed in and the GPU backend behind it was never built. `PageTable` now holds `Box<dyn KvPageStore>` so a third party can supply a store without patching the crate; host stores expose slices, device stores expose an opaque span, and a host view of a device page requires explicit materialization. Stage status in #721: stage 1 (store extraction) merged in #726, stage 2 (real tier migration, charged to the governor) merged in #742, and **stages 3–4 superseded** — a `CudaPageStore` and a native CUDA decode that consumes `PageTable` are not the native-CUDA architecture, because device KV paging is owned by the VMM layer below (next sentence). Do not build them; the issue body carries the authoritative status. Device KV paging is **not** owned by `nxrt-kv`: under the VMM design it is owned by the CUDA VMM layer (`CudaVmmAllocator`, the #740 physical-handle pool), with committed-granule admission (#745) and growth grants (#748). `native_decode/cuda.rs` still has no `PageTable`/`PagedKvCache` consumer, and `paged_gqa.rs` is a batch-1 CPU primitive. |
 | Captured graphs across a VMM remap | — | **verified on hardware 2026-08-06** | A CUDA graph instantiated before `cuMemUnmap`/`cuMemCreate`/`cuMemMap` at the same virtual address replays correctly afterwards and writes into the **new** physical pages — sentinel-proven, closing the page-recycling confound. The growth-shaped case passes, and one physical handle mapped at two virtual addresses is readable by captured work through either. Untested and treated as unsafe: unmapping while a replay is in flight. `cuMemMap` during capture returns `CUDA_SUCCESS` but is **not** proven replayable, so growth is issued outside the captured segment. This is the premise under #721 stage 4 and under re-scoping #716, and its stated falsifier did not fire. PR #727 |
-| Activation planning | — | **wired for measurement; not yet allocating** | `crates/onnx-runtime-memory` now has a consumer: the session executor builds a `ViewMap`, runs the planner, and reports peak vs naive. Measured 2.4x-2.7x on qwen2.5-0.5b, though see #671 for a review finding that may inflate that. Sharing slots for real is #670 |
+| Activation planning | — | **wired for measurement; not yet allocating** | `crates/nxrt-memory` now has a consumer: the session executor builds a `ViewMap`, runs the planner, and reports peak vs naive. Measured 2.4x-2.7x on qwen2.5-0.5b, though see #671 for a review finding that may inflate that. Sharing slots for real is #670 |
 | Native KV page size | — | **wrong unit** | `governor_kv_config` puts a token count in `page_size_bytes` when the geometry is unknown, so the native `bytes_per_token` is 1 (#628) |
 | Governor integration, server path | — | **fixed 2026-08-06** | `/metrics` reported `vram_used_bytes = 0` while a 14B was loaded and generating, because the server read the scheduler's `ByteBudget` rather than the engine's lease ledger. Admission therefore saw a permanently empty card and never applied back-pressure: 16 concurrent requests cost **12.8x** the wall clock of 8, with zero rejections. Fixed in #711 (16-concurrent 472.8 s → 126.4 s median); the tail is still bad (#706) |
 | Prefix reuse | — | **implemented and measured** | The one part of this document with an unambiguous end-to-end win. On qwen2.5-0.5b with a 5,122-token shared prefix, a warm request prefilled **9 tokens instead of 5,131** and TTFT fell from 137,850 ms to **2,758 ms** — a 44x reduction. Served by native-session KV rewind; the recurrent-state snapshots of #650/#672 are a separate path that native CUDA does not currently hit (`lookups=0`). Confirmed on the HTTP server too: hit rate **0.9886** across a concurrency sweep |
@@ -2848,7 +2848,7 @@ use the same domain; other explicit raw runtime consumers remain separate.
 
 ### Physical release pins are independent of the runtime graph registry
 
-The deferred release queue lives in `onnx-runtime-cuda-memory` and is shared by
+The deferred release queue lives in `nxrt-cuda-memory` and is shared by
 Native CUDA and the ORT managed allocator. CUDA provider-context registrations
 pin the release queue, whose fence
 source owns only the actual CUDA context, compute/copy streams and a shared
@@ -2952,18 +2952,18 @@ and generic f32 dequantization no longer own raw scratch.
 
 Updated through #736 (default-domain `Attention` staged K/V) on 2026-08-12.
 
-Scope: production code in `crates/onnx-runtime-ep-cuda`,
-`crates/onnx-runtime-session`, and CUDA kernel launch support. Test-only
+Scope: production code in `crates/nxrt-ep-cuda`,
+`crates/nxrt-session`, and CUDA kernel launch support. Test-only
 `alloc_raw` calls under `#[cfg(test)]` are excluded. The only direct `cuMemAlloc`
 entry points in this scope are `CudaRuntime::alloc_raw`
-(`crates/onnx-runtime-ep-cuda/src/runtime.rs`, kernel metadata uploads) and the
-cuDNN workspace (`crates/onnx-runtime-ep-cuda/src/cudnn/mod.rs`). Since #1186
+(`crates/nxrt-ep-cuda/src/runtime.rs`, kernel metadata uploads) and the
+cuDNN workspace (`crates/nxrt-ep-cuda/src/cudnn/mod.rs`). Since #1186
 Phase 7 there is **no** eager `cuMemAlloc` allocator behind the EP allocation
 authority seam at all: the VMM allocator is the sole built-in mechanism there,
 and the two sites above are kernel scratch, not the allocation authority. The
 exact set is pinned by
-`crates/onnx-runtime-ep-cuda/tests/no_built_in_eager_allocator.rs`, so adding a
-third site fails a test rather than quietly widening this paragraph. `crates/onnx-runtime-session` has no CUDA raw allocation
+`crates/nxrt-ep-cuda/tests/no_built_in_eager_allocator.rs`, so adding a
+third site fails a test rather than quietly widening this paragraph. `crates/nxrt-session` has no CUDA raw allocation
 call; it owns the governed workspace preparation path
 (`executor/bindings.rs:16`, `executor/dispatch.rs:1538`).
 
@@ -3486,7 +3486,7 @@ measured 2 MiB CUDA granule:
 > computes, per binding, the live-prefix commit ranges the layout implies on a
 > **fixed full-context stride**: seq-major is one dense run
 > `0..ceil(live_bytes/granule)`; head-major stays one live fragment per head
-> stripe. The GPU test `vmm_kv_layout_residency_gpu` (in `onnx-runtime-cuda-memory`)
+> stripe. The GPU test `vmm_kv_layout_residency_gpu` (in `nxrt-cuda-memory`)
 > maps those ranges on the real 2 MiB granule and confirms, deterministically:
 >
 > | Model | Per-binding head-major | Per-binding seq-major | Ratio | Model-wide head-major | Model-wide seq-major |
@@ -3856,7 +3856,7 @@ Layout sets `fragment_bytes` (and the cost) but **not** the possibility. The two
 genuine requirements are a **VMM-backed** KV buffer and `fragment_bytes ≥
 granule` on the platform, with the granule **queried** from the driver rather
 than assumed (#822). This is a tested predicate,
-`onnx_runtime_memory_governor::shareability::evaluate_prefix_shareability`, that
+`nxrt_memory_governor::shareability::evaluate_prefix_shareability`, that
 replaces any "is this seq-major" check; a KV path refuses with a reason when the
 arithmetic says a configuration is not shareable rather than making N private
 copies. Layout only sets fragment size and cost:
@@ -3896,7 +3896,7 @@ kernel fault. Measured answers are in
 `create_shared_prefix`/`commit_shared_prefix` through the optional
 `SharedMapping` capability; pool-less allocators report `None`. The
 **seq-major** fused fp16 GQA GPU parity test
-(`crates/onnx-runtime-ep-cuda/tests/gqa_shared_prefix_parity_gpu.rs`) drives the
+(`crates/nxrt-ep-cuda/tests/gqa_shared_prefix_parity_gpu.rs`) drives the
 real kernel over shared-prefix VMM KV and proves two sharing requests plus one
 private-fallback request, each decoded for two interleaved steps, produce
 **byte-identical** output to independent GPU caches and the CPU reference.
@@ -3952,7 +3952,7 @@ mutual exclusion for the managed no-spill authority path: each retained weight
 granules are committed on page-in and decommitted on eviction under the same VA
 (mechanism proven survivable by #727; isolated end-to-end for a captured read
 that tracks repaged granules in
-`crates/onnx-runtime-cuda-memory/tests/vmm_stable_va_weight_slot_gpu.rs`, and at
+`crates/nxrt-cuda-memory/tests/vmm_stable_va_weight_slot_gpu.rs`, and at
 the residency level in `weight_paging.rs`'s
 `vmm_retained_weight_key_keeps_a_stable_virtual_address_across_repage`). Physical
 granules still come from the #740 authority-scoped pool through `carve()`
@@ -4243,7 +4243,7 @@ two mechanisms:
 - **Single-stream discipline for device tests.** Route *every* device operation
   a test performs — baseline fills, captured-graph launches, memsets, readbacks,
   tail writes — through one stream, so a single `cuStreamSynchronize` is a total
-  order. `onnx-runtime-cuda-memory::test_support::TestStream` makes this the easy
+  order. `nxrt-cuda-memory::test_support::TestStream` makes this the easy
   path and documents the default-vs-non-blocking exemption at the call site.
 
 After the second instance in a week the response is, again, a guard rather than
@@ -4300,7 +4300,7 @@ gap that reads as "already handled" from the prose:
   charges a private ledger; swapping that for the adapter changes runtime
   behaviour and is deliberately a separate change.
 - **Activations can now be sized, and still are not.** §4.6's
-  `VramBreakdown.activations_bytes` is hardcoded to `0`. `onnx-runtime-memory`
+  `VramBreakdown.activations_bytes` is hardcoded to `0`. `nxrt-memory`
   is a liveness-based activation planner, and it now has
   `peak_activation_bytes_at_bounds` so it can answer for a *dynamic* graph —
   planning from static shapes alone defers on any symbolic dimension, which is
@@ -4508,14 +4508,14 @@ party sees and stops compiling if the contract closes again.
 
 Phases 1-5 of #1186 establish the dependency, capability, binding-lifetime,
 ordered-release, and process-transaction boundaries.
-`onnx-runtime-memory-api` owns `Tier`, `MemoryRole`, `MemoryError`, the primitive
+`nxrt-memory-api` owns `Tier`, `MemoryRole`, `MemoryError`, the primitive
 allocation/prefix types, the minimal `DeviceAllocator`, `HostAllocator`, and the
 optional `VirtualBacking`/`SharedMapping` traits. It also owns the narrow
 `BindingRegistry`: manager-issued registration/binding identity and the
 lifetime pins needed to keep one selected mechanism usable. Governor-specific
 capacity tokens, holder identities, ledgers, grants, leases, pressure
 responders, shareability analysis, and policy remain in
-`onnx-runtime-memory-governor`; its former paths re-export the memory-API public
+`nxrt-memory-governor`; its former paths re-export the memory-API public
 surface for compatibility.
 
 Capability coherence is a trusted part of the raw-pointer allocator boundary.
@@ -4992,7 +4992,7 @@ would pin weights in RAM, which is the opposite of what streaming needs.
 The `ExecutionProvider` trait exposes raw device memory operations. This is the
 lowest layer — purely local, no cross-session awareness, no policy.
 
-**Reference:** `crates/onnx-runtime-ep-api/src/provider.rs`
+**Reference:** `crates/nxrt-ep-api/src/provider.rs`
 
 ```rust
 pub trait ExecutionProvider: Send + Sync {
@@ -5055,7 +5055,7 @@ default-domain `Attention` fp32 scores were the one slice where the bytes are
 re-derive it: #800 found **this document** had been wrong — it described the
 Attention Phase-2a scores as fp16-sized when the kernel sizes them from the
 tensor dtype (`elem_size = dtype.element_size()`,
-`crates/onnx-runtime-ep-cuda/src/kernels/attention.rs:368`); the audit table and
+`crates/nxrt-ep-cuda/src/kernels/attention.rs:368`); the audit table and
 formulas above now carry `elem_size`, not a fixed fp16 width.
 
 **Audit guidance (design intent, derived from #751, #795, and #799):**
@@ -5078,7 +5078,7 @@ concurrency on the multi-request-serving axis measured by #750 and #777.
 
 **Implemented today.** The executor has one central
 `is_planned_workspace_node` predicate
-(`crates/onnx-runtime-session/src/executor/bindings.rs`) covering QMoE,
+(`crates/nxrt-session/src/executor/bindings.rs`) covering QMoE,
 IndexShare, Attention cuBLASLt/softmax, GQA (`WS_SCORES`, packed QKV-projection staging,
 and BNSH-transpose scratch folded into one composite
 reservation), the
@@ -7036,7 +7036,7 @@ struct ShardingSpec {
 - If Mobius or other exporters annotate models with sharding specs, the partitioner
   can skip expensive graph analysis and use the hints directly.
 - The `onnx-std` crate already validates these annotations (`MultiDeviceConfigurationRule`)
-  but the runtime IR (`onnx-runtime-ir`) currently drops them after parsing. The
+  but the runtime IR (`nxrt-ir`) currently drops them after parsing. The
   loader should preserve them into `NodeDeviceHints` when present.
 - Without annotations, the runtime falls back to automatic placement — no regression.
 
@@ -7369,7 +7369,7 @@ All questions consolidated from source documents, with decisions.
 - [MOE_EXPERT_PARALLELISM.md](../quantization/MOE_EXPERT_PARALLELISM.md) — Session-per-GPU MoE architecture (DispatchTransport deprecated)
 - [DISTRIBUTED_RUNTIME.md](../distributed/DISTRIBUTED_RUNTIME.md) — Communicator abstraction & multi-device inference
 - [SCHEDULING.md](../genai/SCHEDULING.md) — Adaptive scheduling, EP negotiation protocol
-- `crates/onnx-runtime-ep-api/src/provider.rs` — ExecutionProvider trait
+- `crates/nxrt-ep-api/src/provider.rs` — ExecutionProvider trait
 - `crates/nxrt-scheduler/src/governor.rs` — DeviceGovernor implementation (originally ResourceGovernor)
 
 ### Ordinary-lease pressure capability
@@ -7501,7 +7501,7 @@ A functional bounded-arena test is not a latency or throughput measurement.
 
 The C resource view API is negotiated with
 `OrtApi.GetExecutionProviderApi("nxrt", 1, ...)`; its contract is
-[`nxrt_resources.h`](../../crates/onnx-runtime-ep-api/include/nxrt_resources.h).
+[`nxrt_resources.h`](../../crates/nxrt-ep-api/include/nxrt_resources.h).
 Borrowed views expire with their graph/Compute callback. A plugin retaining a
 scope passes its original Compute context, which validates the scope's origin
 and supplies its caller code image. This adds no quota request.

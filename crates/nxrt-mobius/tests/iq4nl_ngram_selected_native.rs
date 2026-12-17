@@ -1,20 +1,20 @@
 //! Real original IQ4_NL GGUF table -> standard DQ29/Gather -> actual CPU fusion.
 //! The 1MiB guard covers managed numeric buffers/workspace, not process RSS or
 //! the separate retained original mapping. No huge sparse file or full model.
+use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
+use nxrt_ir::{DataType, Graph};
+use nxrt_loader::{AdmittedWeightSource, KeyedWeightFile, OpenedWeightSource, gguf_index};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
+use nxrt_memory_api::{DeviceKey, MemoryError, Tier};
+use nxrt_memory_governor::{
+    HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+};
 use nxrt_mobius::{
     builder::{GraphBuilder, Limits, Module, Parameter},
     component::TensorBinding,
     nn::{NGramConfig, NGramInputs, NGramLookup},
 };
-use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
-use onnx_runtime_ir::{DataType, Graph};
-use onnx_runtime_loader::{AdmittedWeightSource, KeyedWeightFile, OpenedWeightSource, gguf_index};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_memory_api::{DeviceKey, MemoryError, Tier};
-use onnx_runtime_memory_governor::{
-    HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
-};
-use onnx_runtime_session::{InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use std::{
     error::Error,
     path::Path,
@@ -197,7 +197,7 @@ fn session(
     resources: &Resources,
     optimization: &str,
     expose_full_table: bool,
-) -> std::result::Result<InferenceSession, Box<onnx_runtime_session::SessionError>> {
+) -> std::result::Result<InferenceSession, Box<nxrt_session::SessionError>> {
     let mut graph = graph(source);
     if expose_full_table {
         // A public full-table output must survive provider passes. The session

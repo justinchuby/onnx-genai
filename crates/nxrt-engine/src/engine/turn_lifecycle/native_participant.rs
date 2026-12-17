@@ -172,7 +172,7 @@ pub(crate) struct NativeDecoderTurnParticipant {
     pub(crate) baseline: NativeTurnBaseline,
     node_undo: Option<(
         Vec<crate::native_decode::NativeNodeState>,
-        onnx_runtime_memory_governor::MemoryLease,
+        nxrt_memory_governor::MemoryLease,
     )>,
     proposer_undo: Option<crate::engine::native_proposer_state::NativeProposerState>,
     speculative_stats: SpeculativeStats,
@@ -288,7 +288,7 @@ pub(crate) enum NativeTurnBaseline {
     },
     Complete {
         snapshot: crate::native_decode::NativePastSnapshot,
-        _lease: onnx_runtime_memory_governor::MemoryLease,
+        _lease: nxrt_memory_governor::MemoryLease,
     },
 }
 
@@ -548,9 +548,9 @@ impl NativeDecoderTurnParticipant {
                     return Err(PackageExecutionError::NativePromptReplacementUnavailable.into());
                 }
                 let bytes = native.snapshot_reservation_bytes()?;
-                let lease = onnx_runtime_memory_governor::MemoryGovernor::reserve(
+                let lease = nxrt_memory_governor::MemoryGovernor::reserve(
                     engine.governor.memory(),
-                    onnx_runtime_memory_api::Tier::Host,
+                    nxrt_memory_api::Tier::Host,
                     bytes,
                     Holder::DecoderTurnSnapshot.role(),
                     Holder::DecoderTurnSnapshot.id(),
@@ -599,9 +599,9 @@ impl NativeDecoderTurnParticipant {
             {
                 None
             } else {
-                let lease = onnx_runtime_memory_governor::MemoryGovernor::reserve(
+                let lease = nxrt_memory_governor::MemoryGovernor::reserve(
                     engine.governor.memory(),
-                    onnx_runtime_memory_api::Tier::Host,
+                    nxrt_memory_api::Tier::Host,
                     bytes,
                     Holder::DecoderTurnSnapshot.role(),
                     Holder::DecoderTurnSnapshot.id(),

@@ -12,7 +12,7 @@ use crate::{
     models::clip::{AttentionWeights, FfnWeights, NormKind, NormWeights},
     nn::{self, Activation, LayerNorm, Linear, Mlp, RmsNorm},
 };
-use onnx_runtime_ir::{Attribute, DataType};
+use nxrt_ir::{Attribute, DataType};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug)]
@@ -730,7 +730,7 @@ fn stack_audio_frames(
     )?;
     // Right-pad time axis so T % k == 0: rem = T % k; pad = (k - rem) % k.
     let rem = op.onnx("Mod", &[Input::Value(&t_1d), Input::Ints(&[k])], &[])?;
-    let k_const = op.constant(&onnx_runtime_ir::TensorData::from_raw(
+    let k_const = op.constant(&nxrt_ir::TensorData::from_raw(
         DataType::Int64,
         vec![1],
         k.to_le_bytes().to_vec(),
@@ -899,7 +899,7 @@ impl AudioMmprojModel {
                     )?;
                     let rem =
                         op.onnx("Mod", &[Input::Value(&t_1d), Input::Ints(&[cs_i64])], &[])?;
-                    let cs_const = op.constant(&onnx_runtime_ir::TensorData::from_raw(
+                    let cs_const = op.constant(&nxrt_ir::TensorData::from_raw(
                         DataType::Int64,
                         vec![1],
                         cs_i64.to_le_bytes().to_vec(),
@@ -1063,7 +1063,7 @@ impl AudioMmprojModel {
                 let inv_freq: Vec<f32> = (0..half)
                     .map(|i| 1.0f32 / theta.powf((2 * i) as f32 / (head_dim as f32)))
                     .collect();
-                let freq = op.constant(&onnx_runtime_ir::TensorData::from_raw(
+                let freq = op.constant(&nxrt_ir::TensorData::from_raw(
                     DataType::Float32,
                     vec![1, half],
                     inv_freq.iter().flat_map(|v| v.to_le_bytes()).collect(),

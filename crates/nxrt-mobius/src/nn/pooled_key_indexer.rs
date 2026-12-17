@@ -7,7 +7,7 @@ use crate::{
     Result,
     builder::{Input, Module, OpBuilder, Parameter, Value},
 };
-use onnx_runtime_ir::{Attribute, DataType};
+use nxrt_ir::{Attribute, DataType};
 pub enum IndexProjectionWeights {
     Separate { query: Parameter, key: Parameter },
     Concatenated(Parameter),

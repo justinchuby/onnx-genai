@@ -1,19 +1,19 @@
 use super::*;
-use onnx_runtime_session::{PendingHostArray, PendingHostTensor};
+use nxrt_session::{PendingHostArray, PendingHostTensor};
 
 /// CPU-owned execution payloads use the actual session domain. CUDA's existing
 /// Host staging remains explicitly standalone until its own migration.
 pub(crate) fn host_tensors_for_session(
     session: &InferenceSession,
-) -> anyhow::Result<onnx_runtime_session::HostTensorAllocator> {
+) -> anyhow::Result<nxrt_session::HostTensorAllocator> {
     if session.device_id().is_host_accessible() {
         Ok(session.host_tensor_allocator()?)
     } else {
-        Ok(onnx_runtime_session::HostTensorAllocator::standalone())
+        Ok(nxrt_session::HostTensorAllocator::standalone())
     }
 }
 pub(super) fn copy_step_tensor(
-    allocator: &onnx_runtime_session::HostTensorAllocator,
+    allocator: &nxrt_session::HostTensorAllocator,
     source: &Tensor,
 ) -> anyhow::Result<Tensor> {
     if source.dtype == DataType::String {
@@ -29,7 +29,7 @@ pub(super) fn copy_step_tensor(
     Ok(allocator.copy_tensor(source)?)
 }
 pub(super) fn i64_tensor_with(
-    allocator: &onnx_runtime_session::HostTensorAllocator,
+    allocator: &nxrt_session::HostTensorAllocator,
     shape: Vec<usize>,
     mut value: impl FnMut(usize) -> i64,
 ) -> anyhow::Result<Tensor> {
@@ -44,7 +44,7 @@ pub(super) fn i64_tensor_with(
 /// Coordinates keep the graph's declared integer dtype. Validate the range
 /// before allocating backing, never narrow by wrapping or truncation.
 pub(super) fn position_tensor_with(
-    allocator: &onnx_runtime_session::HostTensorAllocator,
+    allocator: &nxrt_session::HostTensorAllocator,
     shape: Vec<usize>,
     dtype: DataType,
     name: &str,
@@ -78,18 +78,15 @@ pub(super) fn position_tensor_with(
 
 fn owned_f32_values(
     tensor: PendingHostTensor,
-    allocator: &onnx_runtime_session::HostTensorAllocator,
-) -> anyhow::Result<(
-    onnx_runtime_session::OwnedHostArray<f32>,
-    Option<PendingHostTensor>,
-)> {
+    allocator: &nxrt_session::HostTensorAllocator,
+) -> anyhow::Result<(nxrt_session::OwnedHostArray<f32>, Option<PendingHostTensor>)> {
     anyhow::ensure!(
         tensor.tensor().layout.is_contiguous(&tensor.tensor().shape),
         "Native owned logits require contiguous output storage; gather the declared output layout first"
     );
     if tensor.tensor().dtype == DataType::Float32 {
         return Ok((
-            onnx_runtime_session::OwnedHostArray::from_tensor(tensor.publish())?,
+            nxrt_session::OwnedHostArray::from_tensor(tensor.publish())?,
             None,
         ));
     }
@@ -101,7 +98,7 @@ fn owned_f32_values(
         "native logits must be Float32, Float16, or BFloat16, got {:?}",
         tensor.tensor().dtype
     );
-    let count = onnx_runtime_ir::checked_numel(&tensor.tensor().shape)
+    let count = nxrt_ir::checked_numel(&tensor.tensor().shape)
         .context("native owned logits shape overflows")?;
     let mut output = PendingHostArray::new(allocator.array::<f32>(count)?);
     let source = tensor.tensor().as_bytes();
@@ -117,7 +114,7 @@ fn owned_f32_values(
 }
 pub(super) fn extract_owned_logits(
     tensor: Tensor,
-    allocator: &onnx_runtime_session::HostTensorAllocator,
+    allocator: &nxrt_session::HostTensorAllocator,
 ) -> anyhow::Result<LogitsBatch> {
     let tensor = PendingHostTensor::new(tensor);
     let (rows, width) = match tensor.tensor().shape.as_slice() {
@@ -137,7 +134,7 @@ pub(super) fn extract_owned_logits(
 pub(super) fn extract_owned_batch_row_logits(
     tensor: Tensor,
     batch: usize,
-    allocator: &onnx_runtime_session::HostTensorAllocator,
+    allocator: &nxrt_session::HostTensorAllocator,
 ) -> anyhow::Result<LogitsBatch> {
     let tensor = PendingHostTensor::new(tensor);
     let width = match tensor.tensor().shape.as_slice() {
@@ -1288,8 +1285,8 @@ pub(super) fn row_values_at(
     if width == 0 {
         bail!("tensor final feature dimension must be positive");
     }
-    let count = onnx_runtime_ir::checked_numel(&tensor.shape)
-        .context("native hidden output shape overflows")?;
+    let count =
+        nxrt_ir::checked_numel(&tensor.shape).context("native hidden output shape overflows")?;
     if count < width || !count.is_multiple_of(width) {
         bail!(
             "tensor element count {count} is not a positive multiple of final feature width {width}"
@@ -1344,16 +1341,16 @@ pub(crate) fn extract_last_row(tensor: &Tensor) -> anyhow::Result<Vec<f32>> {
 #[cfg(test)]
 pub(super) fn extract_owned_last_row(
     tensor: &Tensor,
-    allocator: &onnx_runtime_session::HostTensorAllocator,
-) -> anyhow::Result<onnx_runtime_session::OwnedHostArray<f32>> {
+    allocator: &nxrt_session::HostTensorAllocator,
+) -> anyhow::Result<nxrt_session::OwnedHostArray<f32>> {
     extract_owned_row_at(tensor, allocator, None)
 }
 
 pub(super) fn extract_owned_row_at(
     tensor: &Tensor,
-    allocator: &onnx_runtime_session::HostTensorAllocator,
+    allocator: &nxrt_session::HostTensorAllocator,
     row_index: Option<usize>,
-) -> anyhow::Result<onnx_runtime_session::OwnedHostArray<f32>> {
+) -> anyhow::Result<nxrt_session::OwnedHostArray<f32>> {
     let values = row_values_at(tensor, row_index)?;
     let mut owned = allocator.array::<f32>(values.len()).context(
         "admit Native hidden final row before copying output values; release Host headroom",
@@ -1525,7 +1522,7 @@ pub(crate) fn recurrent_state_bytes_per_sequence(
 
 #[cfg(feature = "native-cuda")]
 pub(crate) fn recurrent_state_bytes_from_graph(
-    graph: &onnx_runtime_ir::Graph,
+    graph: &nxrt_ir::Graph,
     io: Option<&nxrt_metadata::DecoderAbi>,
 ) -> anyhow::Result<u64> {
     let declared: std::collections::HashSet<&str> = io
@@ -1808,7 +1805,7 @@ fn f16_to_f32(bits: u16) -> f32 {
 }
 
 pub(crate) fn prefix_slice(
-    allocator: &onnx_runtime_session::HostTensorAllocator,
+    allocator: &nxrt_session::HostTensorAllocator,
     tensor: &Tensor,
     axis: usize,
     len: usize,
@@ -1865,12 +1862,12 @@ pub(crate) fn prefix_slice(
     let mut shape = tensor.shape.clone();
     shape[axis] = len;
     allocator.fill(tensor.dtype, shape, |destination| {
-        if destination.len() != retained_bytes { return Err(onnx_runtime_session::SessionError::Internal("native KV prefix dtype requires different byte packing; use a byte-addressable cache representation".into()).into()); }
+        if destination.len() != retained_bytes { return Err(nxrt_session::SessionError::Internal("native KV prefix dtype requires different byte packing; use a byte-addressable cache representation".into()).into()); }
         for index in 0..outer {
             // Geometry above checked all products before backing admission.
             let start = index * source_stride;
             let end = start + kept_stride;
-            let row = source.get(start..end).ok_or_else(|| onnx_runtime_session::SessionError::Internal(format!("native KV prefix source range {start}..{end} exceeds {} bytes; match the cache geometry", source.len())))?;
+            let row = source.get(start..end).ok_or_else(|| nxrt_session::SessionError::Internal(format!("native KV prefix source range {start}..{end} exceeds {} bytes; match the cache geometry", source.len())))?;
             destination[index * kept_stride..(index + 1) * kept_stride].copy_from_slice(row);
         }
         Ok(())
@@ -1885,20 +1882,20 @@ pub(crate) fn prefix_slice(
 /// by the multi-threaded MLAS GEMM, which gains nothing from the SPMD pool's
 /// pinned, spinning workers and is slowed by them; such models take the bounded
 /// dense decode pool instead (see
-/// `onnx_runtime_ep_cpu::with_decode_pool_scope`). The check keys off a
+/// `nxrt_ep_cpu::with_decode_pool_scope`). The check keys off a
 /// structural graph property, never off a specific model, so it generalizes
 /// across every quantized and f32 model. Subgraphs (e.g. `If` branches) are
 /// scanned too so control-flow-wrapped decoders are classified correctly.
-pub(crate) fn graph_uses_decode_pool(graph: &onnx_runtime_ir::Graph) -> bool {
+pub(crate) fn graph_uses_decode_pool(graph: &nxrt_ir::Graph) -> bool {
     for (_, node) in graph.nodes().iter() {
-        if onnx_runtime_session::plugin_interop::is_plugin_fused_node(node) {
+        if nxrt_session::plugin_interop::is_plugin_fused_node(node) {
             return false;
         }
         if matches!(node.op_type.as_str(), "MatMulNBits" | "QMoE") {
             return true;
         }
         for attr in node.attributes.values() {
-            if let onnx_runtime_ir::Attribute::Graph(subgraph) = attr
+            if let nxrt_ir::Attribute::Graph(subgraph) = attr
                 && graph_uses_decode_pool(subgraph)
             {
                 return true;
@@ -1908,11 +1905,11 @@ pub(crate) fn graph_uses_decode_pool(graph: &onnx_runtime_ir::Graph) -> bool {
     false
 }
 
-pub(crate) fn graph_has_plugin_fused(graph: &onnx_runtime_ir::Graph) -> bool {
+pub(crate) fn graph_has_plugin_fused(graph: &nxrt_ir::Graph) -> bool {
     graph.nodes().iter().any(|(_, node)| {
-        onnx_runtime_session::plugin_interop::is_plugin_fused_node(node)
+        nxrt_session::plugin_interop::is_plugin_fused_node(node)
             || node.attributes.values().any(|attr| {
-                matches!(attr, onnx_runtime_ir::Attribute::Graph(subgraph) if graph_has_plugin_fused(subgraph))
+                matches!(attr, nxrt_ir::Attribute::Graph(subgraph) if graph_has_plugin_fused(subgraph))
             })
     })
 }
@@ -1934,8 +1931,8 @@ pub(crate) fn diagnose_native_failure(session: &InferenceSession, error: &str) -
 #[cfg(test)]
 mod kv_convert_tests {
     use super::{f32_slice_to_dtype_bytes, kv_dtype_to_f32};
-    use onnx_runtime_ir::DataType;
-    use onnx_runtime_session::Tensor;
+    use nxrt_ir::DataType;
+    use nxrt_session::Tensor;
 
     fn f16_tensor(bits: &[u16]) -> Tensor {
         let bytes: Vec<u8> = bits.iter().flat_map(|bit| bit.to_le_bytes()).collect();

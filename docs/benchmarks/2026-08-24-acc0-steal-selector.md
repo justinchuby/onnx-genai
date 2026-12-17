@@ -5,7 +5,7 @@
 **Host:** 32 logical CPUs (16 physical cores, SMT), single NUMA node, two 32 MiB
 L3 domains. Quiet, held under `scripts/hostlock.sh --gate 6`.
 **Binary:** `int4_decode_loop_ab`, release, default features (**no `mlas`**).
-**Probe:** `crates/onnx-runtime-ep-cpu/benches/acc0_w16_steal_ab.py`
+**Probe:** `crates/nxrt-ep-cpu/benches/acc0_w16_steal_ab.py`
 **Raw data:** `bb/steal_gran.json` (8/arm), `bb/steal_gran60.json` (60/arm)
 
 ## Summary

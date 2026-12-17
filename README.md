@@ -173,8 +173,8 @@ hard process RSS ceiling.
 
 | Area | Source |
 | --- | --- |
-| Graph representation, loading, optimization | `crates/onnx-runtime-ir`, `onnx-runtime-loader`, `onnx-runtime-optimizer` |
-| Sessions and execution providers | `crates/onnx-runtime-session`, `onnx-runtime-ep-*` |
+| Graph representation, loading, optimization | `crates/nxrt-ir`, `nxrt-loader`, `nxrt-optimizer` |
+| Sessions and execution providers | `crates/nxrt-session`, `onnx-runtime-ep-*` |
 | Memory and resource control | `crates/onnx-runtime-memory-*` |
 | Model construction | `crates/nxrt-mobius` |
 | Generation and workflows | `crates/nxrt-engine`, `nxrt-metadata` |
@@ -201,7 +201,7 @@ hardware, backend, and measurement conditions.
 For a focused runtime development check:
 
 ```bash
-cargo test --locked -p onnx-runtime-ir
+cargo test --locked -p nxrt-ir
 cargo fmt --all -- --check
 ```
 

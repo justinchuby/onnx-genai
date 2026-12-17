@@ -7,15 +7,15 @@
 //!   `muse-spark`, `laguna`, `grovemoe`, `minimax-01`, `minimax-m3`,
 //!   `k2-horizon`, `beam`, `ergo`, `inkling2`, `plamo2`, `zaya1`,
 //!   `clover_moe`, `clef`.
+use nxrt_ir::DataType;
+use nxrt_loader::{AdmittedGgufGroup, KeyedWeightFile, OpenedWeightSource};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_metadata::SequenceInputKind;
 use nxrt_mobius::{
     builder::Limits,
     gguf::{self, BuildOptions},
 };
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{AdmittedGgufGroup, KeyedWeightFile, OpenedWeightSource};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 #[path = "support/build_gguf_lora.rs"]
@@ -441,8 +441,8 @@ fn wavtokenizer_kokoro_tiny_voca_and_cohere_asr_v2_execute_on_native_cpu() {
 
 fn run_causal_prefill_and_decode(
     arch: &str,
-    graph: onnx_runtime_ir::Graph,
-    source: onnx_runtime_loader::AdmittedWeightSource,
+    graph: nxrt_ir::Graph,
+    source: nxrt_loader::AdmittedWeightSource,
     policy: Arc<Mapping>,
     vocab: usize,
 ) {

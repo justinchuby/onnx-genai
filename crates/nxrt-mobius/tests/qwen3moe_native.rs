@@ -1,10 +1,10 @@
 //! Complete routed-expert Native decoder against the canonical independent scalar.
 //! The authored/exported source is also consumed unchanged by the Python oracle driver.
+use nxrt_ir::DataType;
+use nxrt_loader::{KeyedWeightFile, OpenedWeightSource};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_mobius::gguf::{self, BuildOptions};
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{KeyedWeightFile, OpenedWeightSource};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -293,7 +293,7 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
         .unwrap()
         .admit_and_map(policy.clone(), || Ok(()))
         .unwrap();
-    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+    let admitted_group = nxrt_loader::AdmittedGgufGroup::from_sources(
         std::slice::from_ref(&source),
         1,
         source.bytes().len(),
@@ -352,7 +352,7 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
             .nodes()
             .iter()
             .filter(|(_, node)| {
-                node.domain() == onnx_runtime_ir::gguf_functions::DOMAIN
+                node.domain() == nxrt_ir::gguf_functions::DOMAIN
                     && matches!(
                         node.op_type.as_str(),
                         "MulMat" | "MulMatId" | "GetRows" | "Dequantize"
@@ -369,8 +369,7 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
                 .nodes()
                 .iter()
                 .filter(|(_, node)| {
-                    node.domain() == onnx_runtime_ir::gguf_functions::DOMAIN
-                        && node.op_type == "MulMatId"
+                    node.domain() == nxrt_ir::gguf_functions::DOMAIN && node.op_type == "MulMatId"
                 })
                 .count(),
             3 * fixture.head_dims.len()
@@ -595,7 +594,7 @@ fn qwen3moe_invalid_expert_source_and_topk_refuse_then_valid_retry() {
     invalid.routed_experts = Some((4, 5));
     for fixture in [missing, invalid] {
         let bytes = fixture.gguf_bytes();
-        let index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+        let index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
         let error = match gguf::inspect_headers(
             &index,
             BuildOptions {
@@ -618,10 +617,10 @@ fn qwen3moe_invalid_expert_source_and_topk_refuse_then_valid_retry() {
         );
     }
     let bytes = valid.gguf_bytes();
-    let mut unknown = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+    let mut unknown = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
     unknown.metadata.insert(
         "qwen3moe.expert_shared_count",
-        onnx_runtime_loader::GgufMetadataValue::Uint32(1),
+        nxrt_loader::GgufMetadataValue::Uint32(1),
     );
     let error = match gguf::inspect_headers(
         &unknown,

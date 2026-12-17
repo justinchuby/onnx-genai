@@ -3,21 +3,21 @@
 All twelve crates use version `0.1.0-dev.0`. Their internal dependencies are
 exact-pinned to that version, so they must be published in dependency order:
 
-1. `onnx-runtime-ir`
-2. `onnx-runtime-cpuinfo`
-3. `onnx-runtime-tracer`
-4. `onnx-runtime-shape-inference`
-5. `onnx-runtime-loader`
-6. `onnx-runtime-optimizer`
-7. `onnx-runtime-ep-api`
-8. `onnx-runtime-ep-cpu`
-9. `onnx-runtime-ep-cuda`
-10. `onnx-runtime-eager`
-11. `onnx-runtime-session`
-12. `onnx-runtime-capi`
+1. `nxrt-ir`
+2. `nxrt-cpuinfo`
+3. `nxrt-tracer`
+4. `nxrt-shape-inference`
+5. `nxrt-loader`
+6. `nxrt-optimizer`
+7. `nxrt-ep-api`
+8. `nxrt-ep-cpu`
+9. `nxrt-ep-cuda`
+10. `nxrt-eager`
+11. `nxrt-session`
+12. `nxrt-capi`
 
-`onnx-runtime-cpuinfo` and `onnx-runtime-tracer` are **foundational** crates
-like `onnx-runtime-ir`: they have **no internal (`onnx-runtime-*`)
+`nxrt-cpuinfo` and `nxrt-tracer` are **foundational** crates
+like `nxrt-ir`: they have **no internal (`onnx-runtime-*`)
 dependencies**, so they can be published early, before anything depends on
 them.
 
@@ -25,40 +25,40 @@ Authenticate with either `cargo login <token>` or by setting
 `CARGO_REGISTRY_TOKEN`. Then run:
 
 ```sh
-cargo publish -p onnx-runtime-ir
-cargo publish -p onnx-runtime-cpuinfo
-cargo publish -p onnx-runtime-tracer
-cargo publish -p onnx-runtime-shape-inference
-cargo publish -p onnx-runtime-loader
-cargo publish -p onnx-runtime-optimizer
-cargo publish -p onnx-runtime-ep-api
-cargo publish -p onnx-runtime-ep-cpu
-cargo publish -p onnx-runtime-ep-cuda
-cargo publish -p onnx-runtime-eager
-cargo publish -p onnx-runtime-session
-cargo publish -p onnx-runtime-capi
+cargo publish -p nxrt-ir
+cargo publish -p nxrt-cpuinfo
+cargo publish -p nxrt-tracer
+cargo publish -p nxrt-shape-inference
+cargo publish -p nxrt-loader
+cargo publish -p nxrt-optimizer
+cargo publish -p nxrt-ep-api
+cargo publish -p nxrt-ep-cpu
+cargo publish -p nxrt-ep-cuda
+cargo publish -p nxrt-eager
+cargo publish -p nxrt-session
+cargo publish -p nxrt-capi
 ```
 
 Wait for each version to appear in the crates.io index before publishing the
 next crate that depends on it; propagation can take a short time.
 
-> **`onnx-runtime-python`** is intentionally **not** in this list. It is a
+> **`nxrt-python`** is intentionally **not** in this list. It is a
 > `cdylib` PyO3 extension (`publish = false`) distributed as the `nxrt` **wheel
 > on PyPI** via `maturin`, not as a crate on crates.io — see
-> `crates/onnx-runtime-python/README.md`.
+> `crates/nxrt-python/README.md`.
 
-`onnx-runtime-shape-inference` has a test-only dependency on
-`onnx-runtime-loader` that is intentionally path-only, with no version. Cargo
+`nxrt-shape-inference` has a test-only dependency on
+`nxrt-loader` that is intentionally path-only, with no version. Cargo
 omits that dev-dependency from the published manifest, breaking the otherwise
 cyclic publish requirement while preserving local tests. This is why shape
 inference can be published before the loader in the order above.
 
-## `onnx-runtime-ep-cuda` — publish & build considerations
+## `nxrt-ep-cuda` — publish & build considerations
 
-`onnx-runtime-ep-cuda` (the CUDA execution provider, `docs/architecture/ORT2.md` §15) only
-depends on `onnx-runtime-ir` and `onnx-runtime-ep-api` among the internal
-crates, so it publishes any time after `onnx-runtime-ep-api` (it is placed right
-after `onnx-runtime-ep-cpu` above, mirroring the CPU EP). Its one notable
+`nxrt-ep-cuda` (the CUDA execution provider, `docs/architecture/ORT2.md` §15) only
+depends on `nxrt-ir` and `nxrt-ep-api` among the internal
+crates, so it publishes any time after `nxrt-ep-api` (it is placed right
+after `nxrt-ep-cpu` above, mirroring the CPU EP). Its one notable
 external dependency is **`cudarc`** (pinned to the `0.19` line), used with
 `default-features = false` and the features
 `["std", "driver", "cublaslt", "f16", "dynamic-loading"]` plus exactly one
@@ -80,9 +80,9 @@ crate feature selecting the CUDA binding version:
   kernels are compiled at runtime with NVRTC, so the build host does not need
   a CUDA toolkit.
 
-## `onnx-runtime-ep-cpu` — publish considerations
+## `nxrt-ep-cpu` — publish considerations
 
-`onnx-runtime-ep-cpu` publishes as a **pure-Rust, offline** crate by default: its
+`nxrt-ep-cpu` publishes as a **pure-Rust, offline** crate by default: its
 default GEMM backend is the Generic blocked/register-tiled, rayon-parallelized
 kernel (`docs/architecture/ORT2.md` §25.2), so `cargo publish`/`cargo build` need no external
 library, C++ toolchain, or network beyond crates.io.
@@ -146,7 +146,7 @@ verification and outstanding compiler/runtime boundaries are recorded in
 
 ## Canonical Python surface
 
-`onnx-runtime-python` owns the single `nxrt` distribution: inference sessions,
+`nxrt-python` owns the single `nxrt` distribution: inference sessions,
 eager operations and generation under `nxrt.genai`. The high-level binding uses
 the same Rust engine and retains its dedicated owner-thread boundary. There is
 no second Python Engine distribution or legacy import alias.

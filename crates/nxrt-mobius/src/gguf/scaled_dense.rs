@@ -12,7 +12,7 @@ use crate::{
     },
     nn::Activation,
 };
-use onnx_runtime_loader::{GgufIndex, GgufMetadataValue as M};
+use nxrt_loader::{GgufIndex, GgufMetadataValue as M};
 pub(super) struct Defaults {
     pub embedding: f32,
     pub residual: f32,

@@ -1,7 +1,7 @@
 //! Inspect saved factor identities and geometry without reading their payload.
 //! These descriptors are source facts, not an executable ONNX target catalogue.
 use super::*;
-use onnx_runtime_loader::KeyedTensorMetadata;
+use nxrt_loader::KeyedTensorMetadata;
 use std::{collections::BTreeMap, sync::Arc};
 
 use super::super::source_inventory::{SourceFactor, SourceFactors};
@@ -43,7 +43,7 @@ pub(crate) fn discover(
                 .and_then(|n| total.checked_add(n))
         })
         .context("PEFT discovered descriptor byte budget overflow")?;
-    let lease = authority.reserve(onnx_runtime_memory_api::Tier::Host, u64::try_from(bytes)?, super::super::Holder::CpuDerivedWeights.role(), super::super::Holder::CpuDerivedWeights.id())
+    let lease = authority.reserve(nxrt_memory_api::Tier::Host, u64::try_from(bytes)?, super::super::Holder::CpuDerivedWeights.role(), super::super::Holder::CpuDerivedWeights.id())
         .context("admit PEFT source descriptors before discovering saved factor pairs; release Host owners or increase the Host budget")?;
     let mut entries = Vec::new();
     entries
@@ -216,7 +216,7 @@ pub(crate) fn inspect_source(
     let staging_bytes = input_len
         .checked_mul(16)
         .context("PEFT header parsing reservation overflow")?;
-    let _header_lease = authority.reserve(onnx_runtime_memory_api::Tier::Host, staging_bytes, super::super::Holder::CpuDerivedWeights.role(), super::super::Holder::CpuDerivedWeights.id())
+    let _header_lease = authority.reserve(nxrt_memory_api::Tier::Host, staging_bytes, super::super::Holder::CpuDerivedWeights.role(), super::super::Holder::CpuDerivedWeights.id())
         .with_context(|| format!("admit PEFT header/index parsing before reading {} header bytes from {}; release Host owners or increase Host capacity", input_len, path.display()))?;
     let length = usize::try_from(input_len).context("PEFT header exceeds host address space")?;
     let mut header = Vec::new();
@@ -228,7 +228,7 @@ pub(crate) fn inspect_source(
     file.read_exact(&mut header[8..]).context(
         "read complete admitted PEFT SafeTensors header; replace source files atomically",
     )?;
-    let index = onnx_runtime_loader::safetensors_index(&header, metadata.len())
+    let index = nxrt_loader::safetensors_index(&header, metadata.len())
         .context("validate PEFT factor header/ranges without reading payload")?;
     let factors = discover(config, artifact, &index, authority)?;
     Ok(PeftSourceInventory {
@@ -241,8 +241,8 @@ pub(crate) fn inspect_source(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_runtime_ir::DataType;
-    use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_ir::DataType;
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
     use serde_json::json;
     fn fixture() -> (
         serde_json::Map<String, Value>,
@@ -288,9 +288,9 @@ mod tests {
             ),
             (3, 5, 1, 1.0)
         );
-        assert!(governor.used(onnx_runtime_memory_api::Tier::Host) > 0);
+        assert!(governor.used(nxrt_memory_api::Tier::Host) > 0);
         drop(found);
-        assert_eq!(governor.used(onnx_runtime_memory_api::Tier::Host), 0);
+        assert_eq!(governor.used(nxrt_memory_api::Tier::Host), 0);
     }
     #[test]
     fn peft_source_inspection_reads_only_admitted_header_of_large_sparse_container() {
@@ -341,9 +341,9 @@ mod tests {
                 &[&(header.len() as u64).to_le_bytes()[..], header.as_slice()].concat()
             )
         );
-        assert!(governor.used(onnx_runtime_memory_api::Tier::Host) < 64 * 1024);
+        assert!(governor.used(nxrt_memory_api::Tier::Host) < 64 * 1024);
         drop(facts);
-        assert_eq!(governor.used(onnx_runtime_memory_api::Tier::Host), 0);
+        assert_eq!(governor.used(nxrt_memory_api::Tier::Host), 0);
     }
 
     #[test]
@@ -355,7 +355,7 @@ mod tests {
             error.to_string().contains("admit PEFT source descriptors"),
             "{error:#}"
         );
-        assert_eq!(tiny.used(onnx_runtime_memory_api::Tier::Host), 0);
+        assert_eq!(tiny.used(nxrt_memory_api::Tier::Host), 0);
         let governor = LedgerGovernor::new(LeaseLedger::new(0, 1 << 20, 0));
         let b = index
             .get_mut("base_model.model.模块.投影.lora_B.weight")
@@ -365,13 +365,13 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.to_string().contains("configured rank 1"), "{error:#}");
-        assert_eq!(governor.used(onnx_runtime_memory_api::Tier::Host), 0);
+        assert_eq!(governor.used(nxrt_memory_api::Tier::Host), 0);
         index.remove("base_model.model.模块.投影.lora_B.weight");
         let error = discover(&config, &artifact, &index, &governor)
             .err()
             .unwrap();
         assert!(error.to_string().contains("has no paired"), "{error:#}");
-        assert_eq!(governor.used(onnx_runtime_memory_api::Tier::Host), 0);
+        assert_eq!(governor.used(nxrt_memory_api::Tier::Host), 0);
     }
     #[test]
     fn peft_discovery_rejects_canonical_wrapper_collisions_and_refunds_before_retry() {
@@ -402,7 +402,7 @@ mod tests {
         ] {
             assert!(message.contains(required), "{message}");
         }
-        assert_eq!(governor.used(onnx_runtime_memory_api::Tier::Host), 0);
+        assert_eq!(governor.used(nxrt_memory_api::Tier::Host), 0);
         index.remove("模块.投影.lora_A.weight");
         index.remove("模块.投影.lora_B.weight");
         let restored = discover(&config, &artifact, &index, &governor).unwrap();
@@ -412,7 +412,7 @@ mod tests {
             "模块.投影.weight"
         );
         drop(restored);
-        assert_eq!(governor.used(onnx_runtime_memory_api::Tier::Host), 0);
+        assert_eq!(governor.used(nxrt_memory_api::Tier::Host), 0);
     }
 
     #[test]
@@ -451,6 +451,6 @@ mod tests {
         );
         assert_eq!(found.entries.len(), 3);
         drop(found);
-        assert_eq!(governor.used(onnx_runtime_memory_api::Tier::Host), 0);
+        assert_eq!(governor.used(nxrt_memory_api::Tier::Host), 0);
     }
 }

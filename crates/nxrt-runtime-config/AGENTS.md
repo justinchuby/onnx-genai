@@ -9,4 +9,4 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Execution logic, hardware probing, model I/O, or mutable runtime state.
 
 ## Dependency boundary
-- Low-dependency GenAI foundation; must not depend on `nxrt-engine`, `onnx-runtime-session`, or EPs.
+- Low-dependency GenAI foundation; must not depend on `nxrt-engine`, `nxrt-session`, or EPs.

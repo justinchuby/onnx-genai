@@ -1,9 +1,9 @@
 use super::*;
-use onnx_runtime_ep_cpu::{LayerWeightRegions, PlacementPlan, plan_placement};
-use onnx_runtime_ir::{Graph, Node, WeightRef};
+use nxrt_ep_cpu::{LayerWeightRegions, PlacementPlan, plan_placement};
+use nxrt_ir::{Graph, Node, WeightRef};
 
-use onnx_runtime_ir::weight_layout::{WeightRegionCatalog, qmoe_expert_tensor_layout};
-use onnx_runtime_session::InferenceSession;
+use nxrt_ir::weight_layout::{WeightRegionCatalog, qmoe_expert_tensor_layout};
+use nxrt_session::InferenceSession;
 
 impl From<PlacementPlan> for WeightPlacementReport {
     fn from(plan: PlacementPlan) -> Self {
@@ -218,10 +218,7 @@ fn optional_initializer<'a>(
     ))
 }
 
-fn initializer_or_initializer_cast(
-    graph: &Graph,
-    value: onnx_runtime_ir::ValueId,
-) -> Option<&WeightRef> {
+fn initializer_or_initializer_cast(graph: &Graph, value: nxrt_ir::ValueId) -> Option<&WeightRef> {
     if let Some(weight) = graph.initializers().get(&value) {
         return Some(weight);
     }
@@ -255,7 +252,7 @@ fn int_attr(node: &Node, name: &'static str, default: i64) -> anyhow::Result<i64
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_runtime_ir::{Attribute, DataType, NodeId, TensorData, static_shape};
+    use nxrt_ir::{Attribute, DataType, NodeId, TensorData, static_shape};
 
     #[test]
     fn qmoe_static_placement_accepts_cast_backed_scale_initializers() {
@@ -304,11 +301,7 @@ mod tests {
         assert_eq!(layers[0].regions.len(), 4);
     }
 
-    fn initializer(
-        graph: &mut Graph,
-        dtype: DataType,
-        dims: Vec<usize>,
-    ) -> onnx_runtime_ir::ValueId {
+    fn initializer(graph: &mut Graph, dtype: DataType, dims: Vec<usize>) -> nxrt_ir::ValueId {
         let value = graph.create_value(dtype, static_shape(dims.iter().copied()));
         graph.set_initializer(
             value,
@@ -322,7 +315,7 @@ mod tests {
         source_dtype: DataType,
         cast_dtype: DataType,
         dims: Vec<usize>,
-    ) -> onnx_runtime_ir::ValueId {
+    ) -> nxrt_ir::ValueId {
         let source = initializer(graph, source_dtype, dims.clone());
         let cast_output = graph.create_value(cast_dtype, static_shape(dims.iter().copied()));
         graph.insert_node(Node::new(

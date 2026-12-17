@@ -9,9 +9,9 @@ keywords = ["gguf", "inference", "onnx", "genai"]
 categories = ["science", "parser-implementations"]
 
 [dependencies]
-onnx-runtime-loader = { workspace = true }
-onnx-runtime-ir = { workspace = true }
-onnx-runtime-shape-inference = { workspace = true }
+nxrt-loader = { workspace = true }
+nxrt-ir = { workspace = true }
+nxrt-shape-inference = { workspace = true }
 nxrt-metadata = { workspace = true }
 minijinja = { workspace = true, features = ["json", "preserve_order", "fuel", "serde", "unstable_machinery"] }
 minijinja-contrib = { workspace = true, features = ["pycompat"] }
@@ -21,11 +21,11 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 nxrt-preprocess = { workspace = true }
-onnx-runtime-ep-cpu = { workspace = true }
-onnx-runtime-optimizer = { workspace = true }
-onnx-runtime-memory-api = { workspace = true }
-onnx-runtime-memory-governor = { workspace = true }
-onnx-runtime-session = { workspace = true }
+nxrt-ep-cpu = { workspace = true }
+nxrt-optimizer = { workspace = true }
+nxrt-memory-api = { workspace = true }
+nxrt-memory-governor = { workspace = true }
+nxrt-session = { workspace = true }
 half = { workspace = true }
 tempfile = "3"
 

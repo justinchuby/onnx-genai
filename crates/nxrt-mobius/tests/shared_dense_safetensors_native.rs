@@ -1,12 +1,12 @@
 //! Actual format-independent dense topology consumption through public semantic
 //! roles and SafeTensors. This is not a complete Hugging Face input frontend.
+use nxrt_ir::DataType;
+use nxrt_loader::{KeyedWeightFile, safetensors_index};
 use nxrt_mobius::component::{LinearWeights, TensorBinding};
 use nxrt_mobius::models::dense::{
     self, DenseDefinition, DenseLayerDefinition, DenseWeights, NormalizationWeights, QueryKeyNorm,
 };
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{KeyedWeightFile, safetensors_index};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{collections::BTreeMap, path::Path};
 // The canonical scalar fixture also carries reusable wire helpers. This test
 // deliberately uses only its parameter arrays and independent scalar math.

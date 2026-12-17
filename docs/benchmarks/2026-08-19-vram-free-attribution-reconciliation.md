@@ -141,7 +141,7 @@ shared `weight_paging.rs` / VMM-lending path that #1315/#1325 touched.
 
 ## Instrumentation added (diagnostic; kept for reproducibility)
 
-- `crates/onnx-runtime-cuda-memory/src/virtual_memory.rs` — `GLOBAL_UNMAP_NS/_CALLS`,
+- `crates/nxrt-cuda-memory/src/virtual_memory.rs` — `GLOBAL_UNMAP_NS/_CALLS`,
   `GLOBAL_HANDLE_DISPOSE_NS/_CALLS`, `global_unmap_driver_stats()`,
   `reset_global_unmap_driver_stats()`; `Instant` timers around the two `cuMemUnmap` sites and the
   handle-disposal loop in `release`/`decommit`. Overhead is negligible (ns timer around ms-scale

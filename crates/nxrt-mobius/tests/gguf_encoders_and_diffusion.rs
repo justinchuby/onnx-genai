@@ -5,15 +5,15 @@
 //! 2. Exact scalar f64 numerical parity on BERT and T5 relative-position bias
 //! 3. T5 encoder + cross-attention causal decoder with KV cache updates
 //! 4. Masked diffusion full-sequence logits (`dream`, `llada`, `llada-moe`, `rnd1`)
+use nxrt_ir::DataType;
+use nxrt_loader::{AdmittedGgufGroup, KeyedWeightFile, OpenedWeightSource};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_metadata::SequenceInputKind;
 use nxrt_mobius::{
     builder::Limits,
     gguf::{self, BuildOptions},
 };
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{AdmittedGgufGroup, KeyedWeightFile, OpenedWeightSource};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 #[path = "support/build_gguf_lora.rs"]
@@ -100,11 +100,7 @@ impl GgufBuilder {
         &self,
         dir: &Path,
         filename: &str,
-    ) -> (
-        onnx_runtime_loader::AdmittedWeightSource,
-        Arc<Mapping>,
-        usize,
-    ) {
+    ) -> (nxrt_loader::AdmittedWeightSource, Arc<Mapping>, usize) {
         let path = dir.join(filename);
         let bytes = wire::container(&self.facts, &self.tensors);
         std::fs::write(&path, &bytes).unwrap();

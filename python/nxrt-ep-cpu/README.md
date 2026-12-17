@@ -1,8 +1,8 @@
 # nxrt-ep-cpu
 
 A pip-installable **ONNX Runtime plugin execution provider (CPU)**. The wheel
-bundles the compiled `onnx-runtime-ep-cpu-plugin` shared library
-(`libonnx_runtime_ep_cpu_plugin.{so,dll,dylib}`) and exposes the absolute path
+bundles the compiled `nxrt-ep-cpu-plugin` shared library
+(`libnxrt_ep_cpu_plugin.{so,dll,dylib}`) and exposes the absolute path
 to it so ONNX Runtime can load it via
 `RegisterExecutionProviderLibrary(registration_name, library_path)`.
 

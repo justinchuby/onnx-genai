@@ -31,7 +31,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-use onnx_runtime_protocol_trace::{
+use nxrt_protocol_trace::{
     ActorId, CONTRACT_REVISION, EventEnvelope, EventId, EventSequence, HostId, LedgerOperation,
     LedgerOperationKind, LocalDeviceId, LogicalTimestamp, MailboxId, MailboxMessage, MailboxSend,
     NullTraceSink, PhysicalAllocationId, PressureEvent, PressureGeneration, PressurePayload,
@@ -418,7 +418,7 @@ pub struct HostGovernor {
 }
 
 struct HostGovernorInner {
-    memory_authority_id: onnx_runtime_memory_governor::MemoryAuthorityId,
+    memory_authority_id: nxrt_memory_governor::MemoryAuthorityId,
     ledger: Mutex<Ledger>,
     mailbox: Mutex<CancelMailbox>,
     sink: Arc<dyn ProtocolTraceSink>,
@@ -489,8 +489,8 @@ impl HostGovernor {
 
         Ok(Self {
             inner: Arc::new(HostGovernorInner {
-                memory_authority_id: onnx_runtime_memory_governor::MemoryAuthorityId::new(
-                    onnx_runtime_memory_api::DeviceKey::HOST,
+                memory_authority_id: nxrt_memory_governor::MemoryAuthorityId::new(
+                    nxrt_memory_api::DeviceKey::HOST,
                 ),
                 ledger: Mutex::new(ledger),
                 mailbox: Mutex::new(CancelMailbox::new(config.mailbox_capacity)?),
@@ -506,7 +506,7 @@ impl HostGovernor {
         })
     }
 
-    pub(crate) fn memory_authority_id(&self) -> onnx_runtime_memory_governor::MemoryAuthorityId {
+    pub(crate) fn memory_authority_id(&self) -> nxrt_memory_governor::MemoryAuthorityId {
         self.inner.memory_authority_id
     }
 
@@ -1547,9 +1547,7 @@ impl Drop for PressureTicket {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_runtime_protocol_trace::{
-        InvariantViolation, ReplayHarness, ReplayReducer, ReplayViolation,
-    };
+    use nxrt_protocol_trace::{InvariantViolation, ReplayHarness, ReplayReducer, ReplayViolation};
     use std::sync::{TryLockError, mpsc};
     use std::thread;
     use std::time::Duration;

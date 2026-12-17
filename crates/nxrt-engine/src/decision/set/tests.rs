@@ -1,8 +1,8 @@
 //! Native numerical/ownership tests over the committed dynamic ONNX head.
 use super::*;
 use crate::decision::set_layout::OutputLabelAuthority;
-use onnx_runtime_memory_api::Tier;
-use onnx_runtime_memory_governor::MemoryGovernor;
+use nxrt_memory_api::Tier;
+use nxrt_memory_governor::MemoryGovernor;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 fn fixture(mode: &str, attention: &str, multi_label: bool) -> tempfile::TempDir {

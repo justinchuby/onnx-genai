@@ -293,7 +293,7 @@ pub(crate) struct NativePrefixSnapshot {
     pub(crate) snapshot: crate::native_decode::NativePastSnapshot,
     pub(crate) loaded_identity: Option<[u8; 32]>,
     pub(crate) origin: std::sync::Arc<()>,
-    pub(crate) _lease: onnx_runtime_memory_governor::MemoryLease,
+    pub(crate) _lease: nxrt_memory_governor::MemoryLease,
 }
 
 /// Per-conversation state for native session-persistent KV reuse.
@@ -350,7 +350,7 @@ impl NativeRetainedExecution {
     pub(crate) fn new(
         mut snapshot: crate::native_decode::NativePastSnapshot,
         proposer: super::native_proposer_state::NativeProposerState,
-        lease: Option<onnx_runtime_memory_governor::MemoryLease>,
+        lease: Option<nxrt_memory_governor::MemoryLease>,
         physical_origin: std::sync::Arc<()>,
     ) -> Self {
         if let Some(lease) = lease {
@@ -716,10 +716,10 @@ pub(crate) struct SidecarLoadContext {
     pub(crate) context_limit: Option<std::num::NonZeroUsize>,
     pub(crate) kv_storage: super::ImportedKvStorage,
     pub(crate) gguf_import: super::GgufImportPolicy,
-    pub(crate) onnx_load_limits: onnx_runtime_loader::OnnxLoadLimits,
+    pub(crate) onnx_load_limits: nxrt_loader::OnnxLoadLimits,
     /// Admitted trunk GGUF sources for sidecars (such as DFlash2) that share
     /// `token_embd.weight` and `output.weight` zero-copy with the trunk.
-    pub(crate) trunk_gguf_sources: Vec<onnx_runtime_loader::AdmittedWeightSource>,
+    pub(crate) trunk_gguf_sources: Vec<nxrt_loader::AdmittedWeightSource>,
     /// Ordered layer indices exported in the trunk's `hidden_tap_features` port.
     pub(crate) trunk_tap_layers: Vec<usize>,
 }

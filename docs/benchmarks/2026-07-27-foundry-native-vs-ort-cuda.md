@@ -132,7 +132,7 @@ Foundry model's token port (`input_ids` and `attention_mask` are both
 engine's `genai_config.json`-derived `model.io.token_input` resolves). So the
 trace was captured through the real engine via the supported CLI timeline
 (`--profile-trace`, which merges the engine's ORT-profiler spans with the native
-runtime's per-operator `onnx-runtime-tracer` spans — the same `write_merged_trace`
+runtime's per-operator `nxrt-tracer` spans — the same `write_merged_trace`
 the interactive CLI uses). No source was modified.
 
 ```bash
@@ -180,7 +180,7 @@ post-prefill step (`k_seq=10`), so it is **not** a steady-state cost.
 
 ## #1 time sink — GroupQueryAttention decode (33.1%)
 
-- **Kernel:** `crates/onnx-runtime-ep-cuda/src/kernels/group_query_attention.rs`,
+- **Kernel:** `crates/nxrt-ep-cuda/src/kernels/group_query_attention.rs`,
   entry `attention_gqa_decode_fp16_splitk` (~L2233; module `gqa_decode_fp16`,
   `MAX_SPLITS = 16`).
 - **Capture:** captured in the CUDA graph. Reason string:
@@ -198,7 +198,7 @@ post-prefill step (`k_seq=10`), so it is **not** a steady-state cost.
 
 ## #2 time sink — MatMulNBits int4 GEMV family (66.9%; largest single variant o_proj `gemv_f16_general`, 19.5%)
 
-- **Kernel:** `crates/onnx-runtime-ep-cuda/src/kernels/matmul_nbits.rs`. The
+- **Kernel:** `crates/nxrt-ep-cuda/src/kernels/matmul_nbits.rs`. The
   o_proj lands on `gemv_f16_general` because it is **square** (K=N=3584) and so
   fails the tall-skinny gate: reason
   *"variant=general; class=not(tall_skinny K>N & block_size=32 & scales=fp16 &

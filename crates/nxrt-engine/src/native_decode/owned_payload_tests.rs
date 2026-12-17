@@ -1,9 +1,7 @@
 use super::*;
-use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
-use onnx_runtime_memory_api::{DeviceKey, Tier};
-use onnx_runtime_memory_governor::{
-    LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
-};
+use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
+use nxrt_memory_api::{DeviceKey, Tier};
+use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
 use std::sync::Arc;
 
 fn resources(
@@ -66,7 +64,7 @@ fn managed_tiny_with_memory(
     drop(original);
     let session = InferenceSession::from_graph_with_provider(
         graph,
-        Arc::new(onnx_runtime_loader::WeightStore::new()),
+        Arc::new(nxrt_loader::WeightStore::new()),
         std::path::Path::new("."),
         cpu,
         None,
@@ -174,8 +172,8 @@ fn multi_binding_prefix_staging_denial_publishes_no_partial_candidate() {
 
 #[test]
 fn actual_routed_numeric_views_preserve_transposed_and_padded_layouts_under_admission() {
-    use onnx_runtime_ep_api::DeviceBuffer;
-    use onnx_runtime_ir::{Dim, TensorLayout};
+    use nxrt_ep_api::DeviceBuffer;
+    use nxrt_ir::{Dim, TensorLayout};
     for (physical, strides, expected) in [
         (
             vec![10_f32, 20., 30., 40.],
@@ -209,7 +207,7 @@ fn actual_routed_numeric_views_preserve_transposed_and_padded_layouts_under_admi
         }
         let session = InferenceSession::from_graph_with_provider(
             graph,
-            Arc::new(onnx_runtime_loader::WeightStore::new()),
+            Arc::new(nxrt_loader::WeightStore::new()),
             std::path::Path::new("."),
             cpu,
             None,
@@ -226,13 +224,13 @@ fn actual_routed_numeric_views_preserve_transposed_and_padded_layouts_under_admi
         let buffer = unsafe {
             DeviceBuffer::from_borrowed_parts(
                 physical.as_ptr() as *mut std::ffi::c_void,
-                onnx_runtime_ir::DeviceId::cpu(),
+                nxrt_ir::DeviceId::cpu(),
                 physical.len() * 4,
                 4,
             )
         };
         let routed = Tensor::from_borrowed_parts_with_guard(
-            onnx_runtime_session::cpu_allocator(),
+            nxrt_session::cpu_allocator(),
             DataType::Float32,
             vec![1, 2, 2],
             TensorLayout::strided(strides),
@@ -435,7 +433,7 @@ fn cpu_binding_partial_growth_retains_exact_owners_and_retry_does_not_regrow_suc
     assert!(
         error
             .chain()
-            .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>()),
+            .any(|cause| cause.is::<nxrt_memory_api::MemoryError>()),
         "{error:#}"
     );
     assert_eq!(state.max_len, capacity);

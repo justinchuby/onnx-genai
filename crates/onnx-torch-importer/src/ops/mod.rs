@@ -24,7 +24,7 @@ pub mod vision;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use onnx_runtime_ir::{DataType, ValueId};
+use nxrt_ir::{DataType, ValueId};
 
 use crate::builder::{IrBuilder, ShapeElement};
 use crate::error::{ImportError, Result, UnsupportedOp};

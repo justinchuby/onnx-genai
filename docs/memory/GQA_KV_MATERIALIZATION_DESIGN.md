@@ -2,7 +2,7 @@
 
 Author: Roy (CPU-kernel performance)
 Status: Tier A implemented; Tier B runtime-managed (paged) KV slice implemented (#62) — live-session wiring and CUDA GQA Tier B deferred
-Kernel: `crates/onnx-runtime-ep-cpu/src/kernels/group_query_attention.rs`
+Kernel: `crates/nxrt-ep-cpu/src/kernels/group_query_attention.rs`
 
 ## 1. Problem
 
@@ -134,7 +134,7 @@ Two composable forms of this land in the pure-Rust CPU path:
    allocated only when the previous fills), and attention reads each attended
    token's row **in place** from its owning page (`head_token_row`) via the
    shared, accessor-based SDPA core
-   (`onnx_runtime_ep_cpu::kernels::sdpa::sdpa_decode_row_accessor`). The
+   (`nxrt_ep_cpu::kernels::sdpa::sdpa_decode_row_accessor`). The
    accessor runs the exact `dot`/`scale`/`softcap`/f64-softmax/`axpy` sequence as
    the contiguous `sdpa_decode_row`, so the output is **bit-for-bit identical**
    to the Tier A fresh-present path (proven across multi-step decode, group
@@ -220,9 +220,9 @@ append-only KV), where the O(S²) term is actually eliminated.
 
 ### Test status
 
-- `cargo test -p onnx-runtime-ep-cpu`: **633 passed / 1 ignored** (== baseline),
+- `cargo test -p nxrt-ep-cpu`: **633 passed / 1 ignored** (== baseline),
   all `group_query_attention` tests green.
 - 3 ignored e2e wiring tests (deepseek_e2e, glm_tiny_quant_e2e,
   glm_tiny_qmoe_e2e): **all pass**.
-- `cargo build --release -p onnx-runtime-ep-cpu`: clean, 0 warnings on touched
+- `cargo build --release -p nxrt-ep-cpu`: clean, 0 warnings on touched
   code.

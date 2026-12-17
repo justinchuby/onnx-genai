@@ -1,3 +1,5 @@
+use nxrt_ir::DataType;
+use nxrt_loader::KeyedWeightFile;
 use nxrt_metadata::{
     ComponentImplementation, DecoderAbi, LiteralValue, ScalarValue, SequenceInputKind, StateUpdate,
     TensorDimension, TokenFacts,
@@ -6,9 +8,7 @@ use nxrt_mobius::{
     gguf::{self, BuildOptions},
     metadata,
 };
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::KeyedWeightFile;
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::collections::{BTreeMap, BTreeSet};
 pub fn options() -> BuildOptions {
     BuildOptions {
@@ -69,11 +69,11 @@ pub fn run_with_graph(
     path: &std::path::Path,
     chunks: &[usize],
     tokens: &[i64],
-    rewrite: impl FnOnce(&mut onnx_runtime_ir::Graph),
+    rewrite: impl FnOnce(&mut nxrt_ir::Graph),
 ) -> (Vec<f32>, Vec<f32>, Vec<serde_json::Value>) {
     let source = admitted_source::open(path);
     let bytes = source.bytes();
-    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+    let admitted_group = nxrt_loader::AdmittedGgufGroup::from_sources(
         std::slice::from_ref(&source),
         1,
         bytes.len(),
@@ -90,10 +90,10 @@ pub fn run_with_graph(
         .get("qwen4exp.attention.compress_ratios")
         .unwrap()
     {
-        onnx_runtime_loader::GgufMetadataValue::Array(values) => values
+        nxrt_loader::GgufMetadataValue::Array(values) => values
             .iter()
             .map(|v| match v.unwrap() {
-                onnx_runtime_loader::GgufMetadataValue::Uint32(n) => n as usize,
+                nxrt_loader::GgufMetadataValue::Uint32(n) => n as usize,
                 other => panic!(
                     "fixture compression array must retain its actual U32 wire type: {other:?}"
                 ),

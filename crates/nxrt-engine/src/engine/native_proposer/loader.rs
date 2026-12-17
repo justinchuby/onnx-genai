@@ -13,15 +13,14 @@ use std::sync::Arc;
 /// Actual auxiliary resources supplied by the owning Engine. This does not
 /// claim ownership of inline/IR weights outside the existing loader profile.
 pub(crate) struct NativeDraftLoadResources {
-    pub(crate) onnx_load_limits: onnx_runtime_loader::OnnxLoadLimits,
-    pub(crate) cpu: onnx_runtime_ep_cpu::CpuMemoryResources,
-    pub(crate) mapping:
-        Option<Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission>>,
+    pub(crate) onnx_load_limits: nxrt_loader::OnnxLoadLimits,
+    pub(crate) cpu: nxrt_ep_cpu::CpuMemoryResources,
+    pub(crate) mapping: Option<Arc<dyn nxrt_memory_api::source_mapping::ExternalMappingAdmission>>,
     pub(crate) scope: ProcessorAllocationScope,
     #[cfg(feature = "native-cuda")]
-    pub(crate) governor: Arc<dyn onnx_runtime_memory_governor::MemoryGovernor + Send + Sync>,
+    pub(crate) governor: Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync>,
     #[cfg(feature = "native-cuda")]
-    pub(crate) process: onnx_runtime_memory_governor::ProcessMemoryManager,
+    pub(crate) process: nxrt_memory_governor::ProcessMemoryManager,
 }
 
 impl NativeDraftExecutor {

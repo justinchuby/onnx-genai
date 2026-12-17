@@ -97,20 +97,20 @@ pub use value::OrtValueExt;
 /// for CLI diagnostics such as `nxrt version`.
 #[must_use]
 pub fn onnxruntime_library_report() -> String {
-    let previous_report_setting = onnx_runtime_ort_sys::set_ort_selection_report_enabled(false);
-    let load_error = onnx_runtime_ort_sys::ort_load_error();
-    onnx_runtime_ort_sys::set_ort_selection_report_enabled(previous_report_setting);
+    let previous_report_setting = nxrt_ort_sys::set_ort_selection_report_enabled(false);
+    let load_error = nxrt_ort_sys::ort_load_error();
+    nxrt_ort_sys::set_ort_selection_report_enabled(previous_report_setting);
     match load_error {
         Some(error) => format!("failed to load ({error})"),
         None => {
-            let path = onnx_runtime_ort_sys::loaded_ort_path()
+            let path = nxrt_ort_sys::loaded_ort_path()
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|| "<unknown path>".to_owned());
-            let version = onnx_runtime_ort_sys::loaded_ort_version()
-                .unwrap_or_else(|| "unknown version".to_owned());
-            let api = onnx_runtime_ort_sys::loaded_ort_api_version()
+            let version =
+                nxrt_ort_sys::loaded_ort_version().unwrap_or_else(|| "unknown version".to_owned());
+            let api = nxrt_ort_sys::loaded_ort_api_version()
                 .map_or_else(|| "unknown".to_owned(), |api| api.to_string());
-            let reason = onnx_runtime_ort_sys::loaded_ort_reason()
+            let reason = nxrt_ort_sys::loaded_ort_reason()
                 .unwrap_or_else(|| "dynamic loader default search path".to_owned());
             format!("{version} (API {api}) from {path} ({reason})")
         }

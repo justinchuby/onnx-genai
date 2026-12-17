@@ -108,7 +108,7 @@ Neither applies to the runs above, but both are real and worth a guard:
    builds the pool **once per process**, at first decode, from whatever the
    environment said at that moment. A harness that loops widths inside one
    process reports the first width for every later cell. Launch a fresh process
-   per cell. (`crates/onnx-runtime-ep-cpu/benches/acc0_gap_matrix.py` already
+   per cell. (`crates/nxrt-ep-cpu/benches/acc0_gap_matrix.py` already
    does — its `native()` shells out per cell.)
 
 2. **`THREADS=N` on an exactly-N-CPU cpuset**, via
@@ -152,7 +152,7 @@ document already identifies as special-casing `t=1` — so in production `=2` an
 ### This does not retract anything above
 
 The measurements in this document are correct **for the harness they were taken
-on**, and the 1.96x stands. `crates/onnx-runtime-ep-cpu/benches/int4_decode_loop_ab.rs`
+on**, and the 1.96x stands. `crates/nxrt-ep-cpu/benches/int4_decode_loop_ab.rs`
 never calls `EpFactory::initialize()`; it constructs `CpuExecutionProvider` and
 enters the decode scope through `with_decode_pool_scope` directly. So
 `bound_process_to_decode_budget()` never runs there, the process keeps the 16

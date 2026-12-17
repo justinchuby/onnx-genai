@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use onnx_runtime_loader::proto::onnx::{
+use nxrt_loader::proto::onnx::{
     DeviceConfigurationProto, GraphProto, ModelProto, NodeProto, TensorShapeProto, type_proto,
 };
 
@@ -233,7 +233,7 @@ fn check_multi_device_node<'a>(
 }
 
 fn check_sharding_devices(
-    sharding: &onnx_runtime_loader::proto::onnx::ShardingSpecProto,
+    sharding: &nxrt_loader::proto::onnx::ShardingSpecProto,
     configuration: &DeviceConfigurationProto,
     graph_name: &str,
     node: &NodeProto,
@@ -380,7 +380,7 @@ fn node_has_device_annotations(node: &NodeProto) -> bool {
         })
 }
 
-fn type_rank(value: &onnx_runtime_loader::proto::onnx::TypeProto) -> Option<usize> {
+fn type_rank(value: &nxrt_loader::proto::onnx::TypeProto) -> Option<usize> {
     match value.value.as_ref()? {
         type_proto::Value::TensorType(tensor) => tensor.shape.as_ref().map(shape_rank),
         type_proto::Value::SparseTensorType(tensor) => tensor.shape.as_ref().map(shape_rank),

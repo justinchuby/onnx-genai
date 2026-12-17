@@ -40,7 +40,7 @@
 
 use std::collections::HashMap;
 
-use onnx_runtime_loader::proto::onnx::{
+use nxrt_loader::proto::onnx::{
     GraphProto, NodeProto, TensorProto, tensor_proto, tensor_shape_proto, type_proto,
 };
 
@@ -401,10 +401,9 @@ trait WithIntAttribute {
 impl WithIntAttribute for NodeProto {
     fn with_int_attribute(mut self, name: &str, value: i64) -> Self {
         self.attribute
-            .push(onnx_runtime_loader::proto::onnx::AttributeProto {
+            .push(nxrt_loader::proto::onnx::AttributeProto {
                 name: name.to_string(),
-                r#type: onnx_runtime_loader::proto::onnx::attribute_proto::AttributeType::Int
-                    as i32,
+                r#type: nxrt_loader::proto::onnx::attribute_proto::AttributeType::Int as i32,
                 i: Some(value),
                 ..Default::default()
             });
@@ -415,7 +414,7 @@ impl WithIntAttribute for NodeProto {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_runtime_loader::proto::onnx::{TensorShapeProto, TypeProto, ValueInfoProto};
+    use nxrt_loader::proto::onnx::{TensorShapeProto, TypeProto, ValueInfoProto};
 
     pub(super) fn tensor_input(name: &str, dims: &[Option<i64>]) -> ValueInfoProto {
         ValueInfoProto {

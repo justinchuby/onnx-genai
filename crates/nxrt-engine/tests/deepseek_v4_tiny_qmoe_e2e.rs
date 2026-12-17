@@ -15,7 +15,7 @@
 //! experts, `com.microsoft::MatMulNBits` for every other quantized Linear) --
 //! no native-only custom op at all, so unlike the GLM-5.2 DSA/IndexShare
 //! fixture, this graph is loadable and runnable by native CPU, native CUDA,
-//! *and* stock ORT alike. (`onnx_runtime_loader::load_model` further
+//! *and* stock ORT alike. (`nxrt_loader::load_model` further
 //! function-inlines `MatMulNBits` into its primitive decomposition at load
 //! time -- see `assert_current_emission`'s doc comment below -- so the
 //! *loaded* native-engine graph never actually contains a `MatMulNBits` node,
@@ -152,7 +152,7 @@ fn generate(engine: &mut Engine) -> anyhow::Result<nxrt_engine::TokenIds> {
 /// than a hardcoded layer number, so this gate does not silently stop
 /// meaning anything if the tiny config's layer count ever changes.
 ///
-/// Note: `onnx_runtime_loader::load_model` function-inlines `MatMulNBits`
+/// Note: `nxrt_loader::load_model` function-inlines `MatMulNBits`
 /// into its primitive decomposition (`BitwiseAnd`/`BitShift` unpack +
 /// `DequantizeLinear` + `MatMul`) at load time -- confirmed empirically: the
 /// *loaded* graph has zero `MatMulNBits` nodes of any domain even though the
@@ -165,8 +165,7 @@ fn generate(engine: &mut Engine) -> anyhow::Result<nxrt_engine::TokenIds> {
 fn assert_current_emission(dir: &Path) -> anyhow::Result<()> {
     let model = resolve_model_path(dir)
         .ok_or_else(|| anyhow::anyhow!("{} has no model.onnx(.textproto)", dir.display()))?;
-    let graph =
-        onnx_runtime_loader::load_model(&model, &onnx_runtime_loader::OnnxLoadLimits::default())?;
+    let graph = nxrt_loader::load_model(&model, &nxrt_loader::OnnxLoadLimits::default())?;
     assert_eq!(
         graph
             .nodes()
@@ -313,7 +312,7 @@ fn deepseek_v4_tiny_native_cpu_eager_decode_locks_anchor_ids() -> anyhow::Result
 /// append -- widening its own declared output shape made that arithmetic
 /// check fail (`cuda_ep Concat: output dtype or shape mismatch`).
 ///
-/// **Actual fix** (`onnx-runtime-session/src/executor/{geometry,dispatch}.rs`):
+/// **Actual fix** (`nxrt-session/src/executor/{geometry,dispatch}.rs`):
 /// decouple the two concerns the first attempt conflated. `geometry.rs` gained
 /// `is_kv_cache_growth_concat`/`derives_from_kv_cache_growth` -- a structural
 /// (not model-specific) recognizer for "a plain `Concat` whose input 0 is a
@@ -352,7 +351,7 @@ fn deepseek_v4_tiny_native_cpu_eager_decode_locks_anchor_ids() -> anyhow::Result
 /// rather than becoming capture-safe.
 ///
 /// The fix is `rewrite_kv_capacity_appends`
-/// (`onnx-runtime-session/src/executor/build.rs`), invoked from `place_graph`
+/// (`nxrt-session/src/executor/build.rs`), invoked from `place_graph`
 /// right after EP-scoped passes run. It structurally identifies every
 /// KV-cache-growth `Concat` the existing #1838 mask-cone classifier already
 /// proves capacity-safe (`geometry::kv_capacity_write_eligible_concats` --
@@ -361,7 +360,7 @@ fn deepseek_v4_tiny_native_cpu_eager_decode_locks_anchor_ids() -> anyhow::Result
 /// walk) and, only when the active EP's `supports_op` actually accepts the
 /// new op (a per-candidate capability gate, not a model/op-name allowlist),
 /// replaces it in place with `pkg.nxrt._private::KvCacheCapacityAppend`. That op's CUDA
-/// kernel (`onnx-runtime-ep-cuda/src/kernels/kv_cache_capacity_append.rs`)
+/// kernel (`nxrt-ep-cuda/src/kernels/kv_cache_capacity_append.rs`)
 /// resolves the one legitimately step-varying quantity -- the destination
 /// row -- from `position_ids`'s *device memory contents* at execute time,
 /// instead of baking it into host-side launch parameters the way `Concat`'s
@@ -385,7 +384,7 @@ fn deepseek_v4_tiny_native_cuda_matches_cpu() -> anyhow::Result<()> {
     let Some(dir) = fixture_dir() else {
         return Ok(());
     };
-    if let Err(error) = onnx_runtime_ep_cuda::CudaExecutionProvider::new(0) {
+    if let Err(error) = nxrt_ep_cuda::CudaExecutionProvider::new(0) {
         eprintln!("skipping DeepSeek-V4 tiny native CUDA regression: CUDA is unavailable: {error}");
         return Ok(());
     }

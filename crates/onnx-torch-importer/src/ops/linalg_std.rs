@@ -1,7 +1,7 @@
 //! Lowering for standard ONNX linalg operators (no `com.microsoft` additions) and
 //! remaining `core.py` ATen operators.
 
-use onnx_runtime_ir::{Attribute, DataType, Graph, ValueId};
+use nxrt_ir::{Attribute, DataType, Graph, ValueId};
 
 use crate::builder::IrBuilder;
 use crate::error::Result;
@@ -686,13 +686,11 @@ fn lower_householder_product(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueI
             eye_bytes.extend_from_slice(&td.data);
         }
     }
-    let mut q = ctx
-        .builder
-        .constant_tensor(onnx_runtime_ir::TensorData::from_raw(
-            dt,
-            vec![m as usize, n as usize],
-            eye_bytes,
-        ));
+    let mut q = ctx.builder.constant_tensor(nxrt_ir::TensorData::from_raw(
+        dt,
+        vec![m as usize, n as usize],
+        eye_bytes,
+    ));
     if rank > 2 {
         let mut lead = vec![1i64; rank - 2];
         lead.push(m);
@@ -895,13 +893,11 @@ fn lower_tri_indices(ctx: &mut LoweringCtx<'_, '_>, upper: bool) -> Result<Vec<V
     for &c in &cols {
         bytes.extend_from_slice(&c.to_le_bytes());
     }
-    let t = ctx
-        .builder
-        .constant_tensor(onnx_runtime_ir::TensorData::from_raw(
-            DataType::Int64,
-            vec![2, k],
-            bytes,
-        ));
+    let t = ctx.builder.constant_tensor(nxrt_ir::TensorData::from_raw(
+        DataType::Int64,
+        vec![2, k],
+        bytes,
+    ));
     Ok(vec![ctx.builder.cast(t, out_dt)])
 }
 
@@ -1391,12 +1387,11 @@ fn lower_unfold(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
                 bytes.extend_from_slice(&(w * step + k).to_le_bytes());
             }
         }
-        ctx.builder
-            .constant_tensor(onnx_runtime_ir::TensorData::from_raw(
-                DataType::Int64,
-                vec![n_win_u, size_u],
-                bytes,
-            ))
+        ctx.builder.constant_tensor(nxrt_ir::TensorData::from_raw(
+            DataType::Int64,
+            vec![n_win_u, size_u],
+            bytes,
+        ))
     } else {
         let d_1d = ctx
             .builder
@@ -1538,13 +1533,11 @@ fn lower_combinations(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
             bytes.extend_from_slice(&idx.to_le_bytes());
         }
     }
-    let idx_t = ctx
-        .builder
-        .constant_tensor(onnx_runtime_ir::TensorData::from_raw(
-            DataType::Int64,
-            vec![m, r],
-            bytes,
-        ));
+    let idx_t = ctx.builder.constant_tensor(nxrt_ir::TensorData::from_raw(
+        DataType::Int64,
+        vec![m, r],
+        bytes,
+    ));
     Ok(vec![ctx.builder.gather(x, idx_t, 0)])
 }
 
@@ -1553,7 +1546,7 @@ fn lower_block_diag(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let tensors = ctx.tensor_list_arg("tensors", 0)?;
     if tensors.is_empty() {
         return Ok(vec![ctx.builder.constant_tensor(
-            onnx_runtime_ir::TensorData::from_raw(DataType::Float32, vec![1, 0], Vec::new()),
+            nxrt_ir::TensorData::from_raw(DataType::Float32, vec![1, 0], Vec::new()),
         )]);
     }
     let promoted = crate::ops::sequences::promote_tensor_list(ctx, &tensors)?;

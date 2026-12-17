@@ -2,7 +2,7 @@
 //! shorter logical views retain the whole backing until the final owner drops.
 use super::*;
 #[cfg(test)]
-use onnx_runtime_memory_governor::MemoryGovernor;
+use nxrt_memory_governor::MemoryGovernor;
 
 impl Engine {
     pub(super) fn admit_native_token_history(
@@ -25,7 +25,7 @@ mod tests {
         EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest, NativeDecodeDevice,
         ResourceLimit,
     };
-    use onnx_runtime_memory_api::Tier;
+    use nxrt_memory_api::Tier;
     use std::sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -107,7 +107,7 @@ mod tests {
         assert!(
             error
                 .chain()
-                .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>()),
+                .any(|cause| cause.is::<nxrt_memory_api::MemoryError>()),
             "history quota must preserve its typed resource cause: {error:#}"
         );
         assert!(forwards.load(Ordering::SeqCst) > 0);

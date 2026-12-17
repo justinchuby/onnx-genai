@@ -682,7 +682,7 @@ mod tests {
     fn native_conditioning_changes_precede_workspace_on_all_engine_entry_paths()
     -> anyhow::Result<()> {
         use crate::native_decode::{NativeDecodeSession, NativeRequestInputValues};
-        use onnx_runtime_session::Tensor;
+        use nxrt_session::Tensor;
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/onnx_genai_workflows/audio_reasoning_decoder");
         let metadata: serde_json::Value =
@@ -829,7 +829,7 @@ mod tests {
         for (name, (shape, dtype, bytes)) in &actual {
             if let Some((_, _, expected_bytes)) = expected.get(name)
                 && bytes != expected_bytes
-                && *dtype == onnx_runtime_ir::DataType::Float32
+                && *dtype == nxrt_ir::DataType::Float32
                 && bytes.len() == expected_bytes.len()
             {
                 let mut different = 0usize;
@@ -1198,7 +1198,7 @@ mod tests {
                     observed.fetch_add(1, Ordering::SeqCst);
                     let available = scope
                         .memory_governor()
-                        .available(onnx_runtime_memory_api::Tier::Host);
+                        .available(nxrt_memory_api::Tier::Host);
                     let bytes = available.checked_sub(free).context(
                         "probability fixture requires room for a real bounded pressure allocation",
                     )?;
@@ -2178,13 +2178,13 @@ mod tests {
                     {
                         let available = scope
                             .memory_governor()
-                            .available(onnx_runtime_memory_api::Tier::Host);
+                            .available(nxrt_memory_api::Tier::Host);
                         anyhow::ensure!(available > 0, "pressure fixture needs positive real canonical headroom before it can exhaust it");
                         *held.lock().unwrap() = Some(scope.reserve_external(
                             available,
                             crate::ProcessorAllocationRole::Scratch,
                         )?);
-                        anyhow::ensure!(scope.memory_governor().available(onnx_runtime_memory_api::Tier::Host) == 0, "real canonical Host headroom must be exhausted before publication admission");
+                        anyhow::ensure!(scope.memory_governor().available(nxrt_memory_api::Tier::Host) == 0, "real canonical Host headroom must be exhausted before publication admission");
                     }
                     Ok(())
                 })

@@ -15,7 +15,7 @@
 //!    emitting only `cand_vals [1, B, K]`, `cand_ids [1, B, K]`, and
 //!    `gate [1, B, rank]` (~9 KiB readback).
 
-use onnx_runtime_ir::{Attribute, DataType, Graph, TensorData};
+use nxrt_ir::{Attribute, DataType, Graph, TensorData};
 
 use crate::{
     MobiusError, Result,

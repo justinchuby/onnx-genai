@@ -10,6 +10,10 @@ mod fixture;
 #[path = "logical_attention_prefix.rs"]
 mod logical_prefix;
 #[cfg(test)]
+use nxrt_ir::DataType;
+use nxrt_ir::graph_io::{GraphTensorInfo, ModelGraphInfo};
+use nxrt_loader::{AdmittedGgufGroup, AdmittedWeightSource, KeyedWeightFile};
+#[cfg(test)]
 use nxrt_metadata::SequenceInputKind;
 use nxrt_metadata::{
     ShapeRecurrence, StateAliasing, StateKind, StatePortRole, StateUpdate, TensorDimension,
@@ -20,11 +24,7 @@ use nxrt_mobius::{
     models::decoder::BuiltModel,
 };
 #[cfg(test)]
-use onnx_runtime_ir::DataType;
-use onnx_runtime_ir::graph_io::{GraphTensorInfo, ModelGraphInfo};
-use onnx_runtime_loader::{AdmittedGgufGroup, AdmittedWeightSource, KeyedWeightFile};
-#[cfg(test)]
-use onnx_runtime_session::{DevicePreference, InferenceSession};
+use nxrt_session::{DevicePreference, InferenceSession};
 use std::num::NonZeroUsize;
 
 #[cfg(test)]
@@ -77,9 +77,7 @@ impl CapacityPair {
             let inline_bytes = model.graph.initializers().values().try_fold(
                 0usize,
                 |total, weight| match weight {
-                    onnx_runtime_ir::WeightRef::Inline(value) => {
-                        total.checked_add(value.data.len())
-                    }
+                    nxrt_ir::WeightRef::Inline(value) => total.checked_add(value.data.len()),
                     _ => Some(total),
                 },
             );

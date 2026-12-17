@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use anyhow::Context as _;
-use onnx_runtime_ir::{Attribute, DataType, Graph, Node, NodeId, TensorData, ValueId, WeightRef};
+use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, TensorData, ValueId, WeightRef};
 use onnx_std::Model;
 
 pub const PROPOSER_FILE: &str = "proposer.onnx.textproto";

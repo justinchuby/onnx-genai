@@ -5,7 +5,7 @@ converted this round (microbenchmark + one isolating GPU floor test only, per
 scope). References **#750** (multi-request batching), **#777** (page-level prefix
 sharing), **#783** (KV layout as a stride descriptor); builds directly on the
 merged **#772** head-major floor
-(`crates/onnx-runtime-cuda-memory/tests/vmm_kv_contiguous_tail_gpu.rs`), **#776**
+(`crates/nxrt-cuda-memory/tests/vmm_kv_contiguous_tail_gpu.rs`), **#776**
 granularity probe (`vmm_granularity_gpu.rs`), and the landed **#782** seq-major
 decode pair and the #778 seq-major investigation.
 
@@ -139,7 +139,7 @@ qualitative conclusion — stride-independent, DRAM-bound reads — is what tran
 
 ## 3. The floor claim — VERIFIED ON HARDWARE (owner item 3)
 
-`crates/onnx-runtime-cuda-memory/tests/vmm_kv_token_major_floor_gpu.rs` extends
+`crates/nxrt-cuda-memory/tests/vmm_kv_token_major_floor_gpu.rs` extends
 the merged #772 pattern, but through the **real #740 authority-scoped
 physical-handle pool via `carve()` suballocation** (`CudaVmmAllocator`), not raw
 driver calls — no second allocator, no per-sequence physical reservation — and
@@ -391,7 +391,7 @@ cd bench-tokenmajor
 cargo run --release            # prints the stride×L bandwidth table
 
 # floor proof (§3), through the real #740 pool
-cargo test -p onnx-runtime-cuda-memory --features gpu-tests \
+cargo test -p nxrt-cuda-memory --features gpu-tests \
   --test vmm_kv_token_major_floor_gpu -- --nocapture
 ```
 The §5 prefix-sharing numbers are closed-form from

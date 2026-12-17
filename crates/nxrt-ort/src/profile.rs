@@ -20,7 +20,7 @@ use nxrt_runtime_config::runtime_config;
 
 /// How much detail a timeline records. Re-exported so callers can name a level
 /// without depending on the tracer crate directly.
-pub use onnx_runtime_tracer::TraceVerbosity;
+pub use nxrt_tracer::TraceVerbosity;
 
 /// Returns whether profiling is enabled, reading `ONNX_GENAI_PROFILE` once.
 pub fn enabled() -> bool {
@@ -117,13 +117,13 @@ pub fn tracing_enabled() -> bool {
 /// Convert a monotonic [`Instant`] to the shared absolute trace axis.
 ///
 /// These spans share a timeline with the ones the runtime and its execution
-/// providers record through `onnx-runtime-tracer`, so they have to be stamped
+/// providers record through `nxrt-tracer`, so they have to be stamped
 /// against the same origin rather than a private one. This module used to fix
 /// its own epoch on first use; that only ever agreed with the runtime's by
 /// coincidence, because both happened to be created near process start.
 fn absolute_us(at: Instant) -> u64 {
     let ago = Instant::now().saturating_duration_since(at).as_micros() as u64;
-    onnx_runtime_tracer::absolute_now_us().saturating_sub(ago)
+    nxrt_tracer::absolute_now_us().saturating_sub(ago)
 }
 
 /// One recorded timeline event, rendered later as a Chrome `X` (complete) event.
@@ -152,7 +152,7 @@ fn trace_sink() -> &'static Mutex<Vec<TraceEvent>> {
 /// and a Chrome trace groups lanes by `pid` then `tid`: numbering threads
 /// separately put the same thread on two lanes and two threads on one.
 fn thread_trace_id() -> u64 {
-    onnx_runtime_tracer::thread_lane_id()
+    nxrt_tracer::thread_lane_id()
 }
 
 /// Record a single timeline event. No-op unless tracing is enabled.
@@ -208,7 +208,7 @@ pub fn trace_document() -> serde_json::Value {
                     "ph": "X",
                     "ts": event.ts_us,
                     "dur": event.dur_us,
-                    "pid": onnx_runtime_tracer::process_id(),
+                    "pid": nxrt_tracer::process_id(),
                     "tid": event.tid,
                 });
                 if !event.args.is_empty() {

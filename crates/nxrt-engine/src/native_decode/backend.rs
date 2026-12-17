@@ -5,7 +5,7 @@ pub(super) fn stage_host_prefix_rewind(
     past: &HashMap<String, Tensor>,
     skip_names: &HashSet<String>,
     target_len: usize,
-    allocator: &onnx_runtime_session::HostTensorAllocator,
+    allocator: &nxrt_session::HostTensorAllocator,
 ) -> anyhow::Result<Vec<(String, Tensor)>> {
     let mut rewound = Vec::new();
     for (name, tensor) in past {
@@ -19,7 +19,7 @@ pub(super) fn stage_host_prefix_rewind(
             .with_context(|| format!("native KV tensor '{name}' rank is below 2"))?;
         rewound.push((
             name.clone(),
-            onnx_runtime_session::PendingHostTensor::new(
+            nxrt_session::PendingHostTensor::new(
                 prefix_slice(allocator, tensor, axis, target_len)
                     .with_context(|| format!("rewind native KV tensor '{name}'"))?,
             ),
@@ -544,7 +544,7 @@ impl DecodeLoopBackend for NativeLoopAdapter<'_> {
         impl Drop for InvocationInputs {
             fn drop(&mut self) {
                 for (_, tensor) in self.0.drain(..) {
-                    drop(onnx_runtime_session::PendingHostTensor::new(tensor));
+                    drop(nxrt_session::PendingHostTensor::new(tensor));
                 }
             }
         }

@@ -5,8 +5,8 @@ use super::super::{
     source_inventory::{SourceFactor, SourceFactors},
 };
 use super::*;
+use nxrt_loader::{GgufIndex, GgufTensorMetadata};
 use nxrt_metadata::{AdapterFactorStoragePair, AdapterWeightFormat};
-use onnx_runtime_loader::{GgufIndex, GgufTensorMetadata};
 use std::sync::Arc;
 
 pub(crate) struct GgufSourceInventory {
@@ -14,7 +14,7 @@ pub(crate) struct GgufSourceInventory {
     pub(crate) header_digest: [u8; 32],
 }
 fn encoding(value: &GgufTensorMetadata) -> anyhow::Result<AdapterFactorStorage> {
-    use onnx_runtime_ir::DataType;
+    use nxrt_ir::DataType;
     let result = match (value.storage.dtype, value.packed_format) {
         (DataType::Float32, None) => AdapterFactorStorage::Float32,
         (DataType::Float16, None) => AdapterFactorStorage::Float16,
@@ -73,7 +73,7 @@ fn discover(
                 .and_then(|n| total.checked_add(n))
         })
         .context("GGUF discovered source descriptor byte budget overflow")?;
-    let lease = authority.reserve(onnx_runtime_memory_api::Tier::Host, u64::try_from(bytes)?, Holder::CpuDerivedWeights.role(), Holder::CpuDerivedWeights.id()).context("admit GGUF source descriptors before deriving factor pairs; release Host owners or increase the Host budget")?;
+    let lease = authority.reserve(nxrt_memory_api::Tier::Host, u64::try_from(bytes)?, Holder::CpuDerivedWeights.role(), Holder::CpuDerivedWeights.id()).context("admit GGUF source descriptors before deriving factor pairs; release Host owners or increase the Host budget")?;
     let mut entries = Vec::new();
     entries
         .try_reserve_exact(index.tensors.len() / 2)
@@ -151,7 +151,7 @@ pub(crate) fn inspect_source(
         .with_context(|| format!("open GGUF discovery source {}", path.display()))?;
     let mut source =
         HeaderSource::new(file, authority).context("create funded GGUF header source")?;
-    onnx_runtime_loader::scan_gguf_header(&mut source)
+    nxrt_loader::scan_gguf_header(&mut source)
         .context("read only admitted GGUF header; no payload target is authorized yet")?;
     let header_digest = super::super::content_digest(source.bytes());
     let bytes = source
@@ -161,13 +161,13 @@ pub(crate) fn inspect_source(
         .context("GGUF header index budget overflow")?;
     let _parse_lease = authority
         .reserve(
-            onnx_runtime_memory_api::Tier::Host,
+            nxrt_memory_api::Tier::Host,
             u64::try_from(bytes)?,
             Holder::CpuDerivedWeights.role(),
             Holder::CpuDerivedWeights.id(),
         )
         .context("admit GGUF metadata index before parsing header descriptors")?;
-    let index = onnx_runtime_loader::gguf_index(source.bytes(), source.file_len())
+    let index = nxrt_loader::gguf_index(source.bytes(), source.file_len())
         .context("validate GGUF header and actual opened payload ranges")?;
     let factors = discover(&index, artifact, weight, authority)?;
     Ok(GgufSourceInventory {
@@ -179,8 +179,8 @@ pub(crate) fn inspect_source(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_runtime_memory_api::Tier;
-    use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
     fn string(bytes: &mut Vec<u8>, value: &str) {
         bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
         bytes.extend_from_slice(value.as_bytes());

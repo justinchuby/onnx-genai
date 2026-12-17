@@ -15,8 +15,8 @@ use crate::{
         ProjectionPair, RmsNorm, ShortConvActivation, SlidingWindowMask,
     },
 };
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{AdmittedGgufGroup, GgufMetadataValue as M};
+use nxrt_ir::DataType;
+use nxrt_loader::{AdmittedGgufGroup, GgufMetadataValue as M};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Semantic source facts not stored by the original GGUF audio exporter.

@@ -1,6 +1,6 @@
 # Native IR pattern recognition
 
-`onnx_runtime_ir::pattern` is a reusable **match-only** engine. It compiles typed
+`nxrt_ir::pattern` is a reusable **match-only** engine. It compiles typed
 definitions or parses text once into immutable plans, and matches an unchanged
 `Graph` through a prepared `MatchSession`. There is no rewriting, partition
 selection, constant folding, kernel dispatch, or C++/Python dependency.
@@ -28,8 +28,8 @@ inspects the selected capture:
 
 ```rust
 use std::sync::LazyLock;
-use onnx_runtime_ir::{DataType, Graph, Node, NodeId};
-use onnx_runtime_ir::pattern::{
+use nxrt_ir::{DataType, Graph, Node, NodeId};
+use nxrt_ir::pattern::{
     BoundaryPolicy, MatchBudget, MatchBudgetScope, MatchOptions, MatchSession, Pattern,
 };
 
@@ -71,9 +71,9 @@ with rustdoc from the repository root (the `rust,ignore` fragments below
 require an existing caller graph/match and are intentionally excluded):
 
 ```sh
-cargo build --locked -p onnx-runtime-ir --target-dir target
+cargo build --locked -p nxrt-ir --target-dir target
 rustdoc --edition=2024 --test docs/architecture/IR_PATTERNS.md \
-  --extern onnx_runtime_ir=target/debug/libonnx_runtime_ir.rlib \
+  --extern nxrt_ir=target/debug/libnxrt_ir.rlib \
   -L dependency=target/debug/deps
 ```
 
@@ -85,7 +85,7 @@ shares the text compiler's SSA, connectivity, arity,
 annotation and graph-body validation, capture API and matcher:
 
 ```rust
-use onnx_runtime_ir::pattern::{Pattern, PatternError};
+use nxrt_ir::pattern::{Pattern, PatternError};
 
 fn activation_chain(operators: &[&str]) -> Result<Pattern, PatternError> {
     let mut p = Pattern::builder();
@@ -114,7 +114,7 @@ output's name names the operator instance.
 Uncommon constraints stay explicit:
 
 ```rust
-use onnx_runtime_ir::pattern::{AttributeType, Pattern};
+use nxrt_ir::pattern::{AttributeType, Pattern};
 let mut p = Pattern::builder();
 let x = p.input("x");
 let axis = p.optional_attribute("axis", AttributeType::Int);
@@ -149,7 +149,7 @@ Operator and passthrough alternatives preserve declaration order and share the
 compiler's rollback and 64-plan expansion budget:
 
 ```rust
-use onnx_runtime_ir::pattern::{Input, Pattern};
+use nxrt_ir::pattern::{Input, Pattern};
 let mut p = Pattern::builder();
 let x = p.input("x");
 let args = p.slot_sequence("args", 0, None);
@@ -178,7 +178,7 @@ Build control-flow bodies in independent builders. Finished bodies are immutable
 and reusable; each attribute matches in its own scope:
 
 ```rust
-use onnx_runtime_ir::pattern::Pattern;
+use nxrt_ir::pattern::Pattern;
 let mut branch = Pattern::builder();
 let x = branch.input("x");
 let y = branch.op("Identity", [x]);
@@ -238,7 +238,7 @@ The reference contracts are the pinned [ORT documentation][ort-doc] and
 operator assignments (`BindOperator`) and deterministic frontier selection
 (`MatchPattern`). The [upstream tests][ort-tests] pin optional-slot and global
 annotation-alternative behavior. Fixtures under
-`crates/onnx-runtime-ir/tests/fixtures/patterns/` preserve literal example text
+`crates/nxrt-ir/tests/fixtures/patterns/` preserve literal example text
 with MIT attribution. Rust fixtures reproduce those published expectations;
 they **do not** execute or build the upstream ORT implementation.
 
@@ -374,7 +374,7 @@ Libraries require an operator-registry callback to disambiguate unresolved bare
 calls from misspelled pattern names. This avoids an IR-to-schema dependency:
 
 ```rust
-use onnx_runtime_ir::pattern::PatternLibrary;
+use nxrt_ir::pattern::PatternLibrary;
 
 let source = r"
     interface Unary(x) -> (y)
@@ -475,7 +475,7 @@ For example, select the native frontend explicitly; portable parsing reports an
 unsupported feature rather than silently changing the meaning:
 
 ```rust
-use onnx_runtime_ir::pattern::{Pattern, PatternErrorKind};
+use nxrt_ir::pattern::{Pattern, PatternErrorKind};
 
 let source = r"
     (head, xs:slots[0:*], tail) => {
@@ -510,7 +510,7 @@ let accepted = session.match_at_where(&pattern, root, MatchOptions::default(), |
 See the compiled doctest on `pattern` and the executable:
 
 ```sh
-cargo run -p onnx-runtime-ir --example pattern_qdq
+cargo run -p nxrt-ir --example pattern_qdq
 ```
 
 `match_at` returns the first match at the specified live root. `visit_at` visits
@@ -643,7 +643,7 @@ side-effect, opset, numerical, shape/layout and kernel-support guards.
 ### Built-in provider consumers
 
 CPU and CUDA recognition uses shared `RecognitionRule` adapters in
-`onnx-runtime-optimizer`; reusable textual rules are compiled once, and dynamic
+`nxrt-optimizer`; reusable textual rules are compiled once, and dynamic
 operator chains compile when their `FusionPattern` is constructed. Single-op
 dispatch and ordinary constant folding remain separate.
 
@@ -662,7 +662,7 @@ Affine grouped matmul can combine weight and zero-point decoders that share
 intermediates. It matches each decoder structurally and uses
 `MatchSession::first_escaping_use` (also used by `OrtBoundary`) on the exact
 combined rewrite region, retaining the projection output. To investigate a
-specific missed fusion, call `onnx_runtime_optimizer::quantized_grouped::explain_at`
+specific missed fusion, call `nxrt_optimizer::quantized_grouped::explain_at`
 on the original graph and `GroupedMatMul` node. It reports a topology near
 miss, an eligibility rejection, or the first escaping value and its use,
 without logging every candidate or printing initializer contents.
@@ -723,7 +723,7 @@ retain unknown/empty-symbol presence and denotations. `dtype`/`shape` are separa
 dense-tensor inference facts, never replacements for a container descriptor.
 TYPE_PROTO attributes use the same schema messages.
 
-Use `onnx_runtime_loader::load_model_ir_bytes` (or its path/weight variants) for
+Use `nxrt_loader::load_model_ir_bytes` (or its path/weight variants) for
 structural analysis and round trips. These source-preserving entry points do not
 run shape inference or expand local functions. Existing execution loaders
 deliberately lower functions and infer shapes; they are not source-preserving
@@ -833,7 +833,7 @@ Tensor comparison accounting includes names, dimensions, string payloads and
 per-string metadata, not just numeric data buffers.
 There is no recursive user pattern or unbounded variadic splitting.
 
-The parser/compiler is fuzzed with cargo-fuzz (`crates/onnx-runtime-ir/fuzz`):
+The parser/compiler is fuzzed with cargo-fuzz (`crates/nxrt-ir/fuzz`):
 every input must yield `Ok` or a `PatternError` whose span is a valid,
 character-aligned byte range of the source — never a panic, stack overflow, hang
 or RSS blowup. `.github/workflows/fuzz.yml` runs `fuzz/ci.sh` (replay committed
@@ -856,9 +856,9 @@ execution backends shipped here.
 For a reproducible small measurement:
 
 ```sh
-cargo build --release -p onnx-runtime-ir --example pattern_qdq
+cargo build --release -p nxrt-ir --example pattern_qdq
 scripts/hostlock.sh run --owner ir-patterns --reason "IR matcher microbenchmark" -- \
-  cargo run --quiet --release -p onnx-runtime-ir --example pattern_qdq -- --bench
+  cargo run --quiet --release -p nxrt-ir --example pattern_qdq -- --bench
 ```
 
 The example asserts hit and same-root-op miss controls, then reports five batches

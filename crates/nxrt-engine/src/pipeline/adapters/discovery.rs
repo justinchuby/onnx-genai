@@ -2,8 +2,8 @@
 //! No authored target manifest is synthesized to cross that boundary.
 use super::binding_view::ResolvedAdapterBinding;
 use super::*;
+use nxrt_ir::parameter_overlay::ParameterSource;
 use nxrt_metadata::{AdapterSourceParameterIdentity, AdapterTargetRequest};
-use onnx_runtime_ir::parameter_overlay::ParameterSource;
 
 struct SourceTarget {
     identity: Arc<str>,
@@ -530,7 +530,7 @@ impl NativeAdapterPlan {
 }
 
 fn reserve(authority: &dyn MemoryGovernor, bytes: usize) -> anyhow::Result<MemoryLease> {
-    authority.reserve(onnx_runtime_memory_api::Tier::Host, u64::try_from(bytes)?, Holder::CpuDerivedWeights.role(), Holder::CpuDerivedWeights.id())
+    authority.reserve(nxrt_memory_api::Tier::Host, u64::try_from(bytes)?, Holder::CpuDerivedWeights.role(), Holder::CpuDerivedWeights.id())
         .context("admit Native automatic adapter catalogue metadata before allocating derived source/target descriptors; release Host owners or increase the Host budget")
 }
 

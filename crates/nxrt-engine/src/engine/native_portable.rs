@@ -2,7 +2,7 @@
 use super::native_proposer_state::{NativeProposerPortableLayout, NativeProposerState};
 use super::*;
 use crate::native_decode::{NativePastPortableLayout, NativePastSnapshot, NativeStateFileLimits};
-use onnx_runtime_memory_governor::{MemoryGovernor, MemoryLease};
+use nxrt_memory_governor::{MemoryGovernor, MemoryLease};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};

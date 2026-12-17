@@ -12,14 +12,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use nxrt_memory_api::Tier;
+use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
 use nxrt_model_io::DataType;
 use nxrt_model_io::Value;
 use nxrt_ort::governed_allocator::{
     AllocationRoles, GovernedAllocator, register_governed_allocator,
 };
 use nxrt_ort::{Environment, MemoryInfo, Session, SessionOptions, USE_ENV_ALLOCATORS};
-use onnx_runtime_memory_api::Tier;
-use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
 
 fn tiny_llm() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-llm/model.onnx.textproto")

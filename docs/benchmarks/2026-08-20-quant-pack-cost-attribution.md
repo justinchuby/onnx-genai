@@ -95,7 +95,7 @@ eight columns.
 ## Reproduce
 
 ```bash
-cargo build --release -p onnx-runtime-ep-cpu --bench int4_prefill_route_ab
+cargo build --release -p nxrt-ep-cpu --bench int4_prefill_route_ab
 PROBE_BITS=8 PROBE_SHAPE=big PROBE_M_LIST=8,16,32,64,256 \
   ./target/release/deps/int4_prefill_route_ab-*
 ```

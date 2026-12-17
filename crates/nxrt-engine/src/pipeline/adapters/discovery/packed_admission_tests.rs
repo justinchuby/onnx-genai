@@ -43,8 +43,8 @@ fn observed(
 #[test]
 fn packed_saved_factors_admit_host_backing_before_forward_and_retry_same_engine()
 -> anyhow::Result<()> {
-    use onnx_runtime_memory_api::{MemoryRole, Tier};
-    use onnx_runtime_memory_governor::{HolderId, MemoryGovernor};
+    use nxrt_memory_api::{MemoryRole, Tier};
+    use nxrt_memory_governor::{HolderId, MemoryGovernor};
     for bits in [2, 4, 8] {
         let root = tempfile::tempdir()?;
         let tokens = fixture::build(root.path(), &source(), bits)?;
@@ -54,7 +54,7 @@ fn packed_saved_factors_admit_host_backing_before_forward_and_retry_same_engine(
         );
         let policy = std::sync::Arc::new(SharedHostPolicy {
             host: crate::HostMemoryAuthority::new(64 * 1024 * 1024, 0),
-            manager: onnx_runtime_memory_governor::ProcessMemoryManager::new()?,
+            manager: nxrt_memory_governor::ProcessMemoryManager::new()?,
         });
         let mut configuration = config();
         configuration.limits.host_ram_limit = crate::ResourceLimit::Bytes(64 * 1024 * 1024);
@@ -94,7 +94,7 @@ fn packed_saved_factors_admit_host_backing_before_forward_and_retry_same_engine(
             HolderId::new(990),
         ) {
             Ok(lease) => drop(lease),
-            Err(onnx_runtime_memory_api::MemoryError::TierExhausted { .. }) => {}
+            Err(nxrt_memory_api::MemoryError::TierExhausted { .. }) => {}
             Err(error) => return Err(error.into()),
         }
         eprintln!(
@@ -151,13 +151,13 @@ fn packed_saved_factors_admit_host_backing_before_forward_and_retry_same_engine(
 
 struct SharedHostPolicy {
     host: crate::HostMemoryAuthority,
-    manager: onnx_runtime_memory_governor::ProcessMemoryManager,
+    manager: nxrt_memory_governor::ProcessMemoryManager,
 }
 impl crate::MemoryAuthorityProvider for SharedHostPolicy {
     fn host_authority(&self, _: u64, _: u64) -> anyhow::Result<crate::HostMemoryAuthority> {
         Ok(self.host.clone())
     }
-    fn process_memory_manager(&self) -> onnx_runtime_memory_governor::ProcessMemoryManager {
+    fn process_memory_manager(&self) -> nxrt_memory_governor::ProcessMemoryManager {
         self.manager.clone()
     }
     fn validate_limit(

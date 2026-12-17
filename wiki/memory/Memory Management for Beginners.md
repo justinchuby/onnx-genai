@@ -462,10 +462,10 @@ Holders / Policies
 └── workspace arenas
 ```
 
-底层契约适合放入低依赖的 `onnx-runtime-memory-api`：
+底层契约适合放入低依赖的 `nxrt-memory-api`：
 
 ```text
-onnx-runtime-memory-api
+nxrt-memory-api
         ▲
         ├── memory-governor
         ├── ep-api
@@ -477,7 +477,7 @@ onnx-runtime-memory-api
 
 ## 推荐迁移顺序
 
-1. **提取 `onnx-runtime-memory-api`**：纯接口和类型移动，不改变行为。
+1. **提取 `nxrt-memory-api`**：纯接口和类型移动，不改变行为。
 2. **拆分 capabilities**：最小 allocator、可选 backing、可选 shared mapping。
 3. **建立 provider/context pinning**：allocation 存活时 context 不会先销毁。
 4. **实现 deferred-free queue**：设备工作完成后才真正释放。
@@ -523,5 +523,5 @@ onnx-runtime-memory-api
 - [Memory Architecture](../../docs/memory/MEMORY_ARCHITECTURE.md)
 - [Memory Management Model Design](../../docs/memory/MEMORY_MANAGEMENT_MODEL_DESIGN.md)
 - [Weight Offload](../../docs/memory/WEIGHT_OFFLOAD.md)
-- [`DeviceAllocator` implementation](../../crates/onnx-runtime-memory-api/src/allocator.rs)
-- [`ExecutionProvider` and `DeviceBuffer`](../../crates/onnx-runtime-ep-api/src/provider.rs)
+- [`DeviceAllocator` implementation](../../crates/nxrt-memory-api/src/allocator.rs)
+- [`ExecutionProvider` and `DeviceBuffer`](../../crates/nxrt-ep-api/src/provider.rs)

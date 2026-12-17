@@ -20,7 +20,7 @@ This note deliberately does **not** invent contracts. Where a detail is
 genuinely undefined it is deferred to
 [Decisions for Justin](#decisions-for-justin). A prior agent was rejected for
 guessing `GatherBlockQuantized` shapes; that failure mode is respected here
-([custom_ops.rs:1-6](../../crates/onnx-runtime-shape-inference/src/handlers/custom_ops.rs#L1-L6)).
+([custom_ops.rs:1-6](../../crates/nxrt-shape-inference/src/handlers/custom_ops.rs#L1-L6)).
 
 ---
 
@@ -70,7 +70,7 @@ dispatch** (evaluate only routed experts).
 It is implemented on the CPU reference backend and native CUDA backend and is
 the sole boundary the lazy initializer/offload seam already recognizes
 ([GLM_READINESS_GAPS.md:166](../models/GLM_READINESS_GAPS.md#L166),
-[weight.rs:94-104](../../crates/onnx-runtime-ep-api/src/weight.rs#L94-L104)).
+[weight.rs:94-104](../../crates/nxrt-ep-api/src/weight.rs#L94-L104)).
 Expert-indexed device residency remains the missing part of the ordered
 smoothness plan:
 `BlockQuantizedMoE → selected-token IndexShare DSA → liveness planner → MTP`
@@ -80,14 +80,14 @@ Three existing contracts are the load-bearing precedents this ABI mirrors:
 
 1. **QMoE CPU kernel** — input ordering, activation/SwiGLU semantics, and the
    route-first offload path
-   ([qmoe.rs:103-160](../../crates/onnx-runtime-ep-cpu/src/kernels/qmoe.rs#L103-L160),
-   [qmoe.rs:307-420](../../crates/onnx-runtime-ep-cpu/src/kernels/qmoe.rs#L307-L420)).
+   ([qmoe.rs:103-160](../../crates/nxrt-ep-cpu/src/kernels/qmoe.rs#L103-L160),
+   [qmoe.rs:307-420](../../crates/nxrt-ep-cpu/src/kernels/qmoe.rs#L307-L420)).
 2. **`BlockQuantizedMatMul`** — the native IQ/MXFP4 block decoders to reuse
-   verbatim ([block_quantized_matmul.rs:51-141](../../crates/onnx-runtime-ep-cpu/src/kernels/block_quantized_matmul.rs#L51-L141)).
+   verbatim ([block_quantized_matmul.rs:51-141](../../crates/nxrt-ep-cpu/src/kernels/block_quantized_matmul.rs#L51-L141)).
 3. **The lazy weight seam** — `LazyWeightBoundary::BlockQuantizedMoe` and the
    `LazyDeviceWeightBinder` trait
-   ([weight.rs:94-104](../../crates/onnx-runtime-ep-api/src/weight.rs#L94-L104),
-   [weight.rs:205-241](../../crates/onnx-runtime-ep-api/src/weight.rs#L205-L241)).
+   ([weight.rs:94-104](../../crates/nxrt-ep-api/src/weight.rs#L94-L104),
+   [weight.rs:205-241](../../crates/nxrt-ep-api/src/weight.rs#L205-L241)).
 
 ---
 
@@ -101,21 +101,21 @@ with no compatibility shim.
 
 - **Domain:** `pkg.nxrt._private`
 - **Op type:** `BlockQuantizedMoE` (exact string the seam matches at
-  [weight.rs:101-105](../../crates/onnx-runtime-ep-api/src/weight.rs#L101-L105))
+  [weight.rs:101-105](../../crates/nxrt-ep-api/src/weight.rs#L101-L105))
 - **Version:** 1
 
 ### 1.1 Weight-representation deviation from QMoE (the key structural change)
 
 `QMoE` carries **separate `*_scales` (and optional `*_zero_points`) inputs**
 because affine-int dequant is `w = (q - zp) * scale`
-([qmoe.rs:120-150](../../crates/onnx-runtime-ep-cpu/src/kernels/qmoe.rs#L120-L150)).
+([qmoe.rs:120-150](../../crates/nxrt-ep-cpu/src/kernels/qmoe.rs#L120-L150)).
 IQ/MXFP4 blocks are **self-describing**: each serialized llama.cpp block embeds
 its own scale bytes, and the codebook grids are **compile-time constants**, not
-tensors ([block_quantized_matmul.rs:11-13](../../crates/onnx-runtime-ep-cpu/src/kernels/block_quantized_matmul.rs#L11-L13),
-[lib.rs:7](../../crates/onnx-runtime-quantization/src/lib.rs#L7)). `BlockQuantizedMatMul`
+tensors ([block_quantized_matmul.rs:11-13](../../crates/nxrt-ep-cpu/src/kernels/block_quantized_matmul.rs#L11-L13),
+[lib.rs:7](../../crates/nxrt-quantization/src/lib.rs#L7)). `BlockQuantizedMatMul`
 therefore has **no scales input and no codebook input** — only `packed_B` with
 layout `[N, blocks, block_bytes]`
-([block_quantized_matmul.rs:202-207](../../crates/onnx-runtime-ep-cpu/src/kernels/block_quantized_matmul.rs#L202-L207)).
+([block_quantized_matmul.rs:202-207](../../crates/nxrt-ep-cpu/src/kernels/block_quantized_matmul.rs#L202-L207)).
 
 **Consequence for v1:** `BlockQuantizedMoE` **drops** the QMoE `*_scales`,
 `*_zero_points`, and any codebook inputs. Each expert weight tensor is a single
@@ -133,29 +133,29 @@ scales. `packed_*` tensors are `uint8`; all float tensors are `float32`
 
 | Idx | Name | Type | Req? | Shape | Mirrors QMoE |
 |---:|---|---|---|---|---|
-| 0 | `input` (hidden states) | f32 | **required** | `[rows, H]` or `[B,S,H]` | idx 0 ([qmoe.rs:107](../../crates/onnx-runtime-ep-cpu/src/kernels/qmoe.rs#L107)) |
-| 1 | `router_logits` | f32 | **required** | `[rows, E]` | idx 1 ([qmoe.rs:108,298](../../crates/onnx-runtime-ep-cpu/src/kernels/qmoe.rs#L108)) |
+| 0 | `input` (hidden states) | f32 | **required** | `[rows, H]` or `[B,S,H]` | idx 0 ([qmoe.rs:107](../../crates/nxrt-ep-cpu/src/kernels/qmoe.rs#L107)) |
+| 1 | `router_logits` | f32 | **required** | `[rows, E]` | idx 1 ([qmoe.rs:108,298](../../crates/nxrt-ep-cpu/src/kernels/qmoe.rs#L108)) |
 | 2 | `fc1_experts_weights` (gate/up, packed) | u8 | **required** | `[E, fc1_out, blocks1, block_bytes]` | idx 2 |
 | 3 | `fc1_experts_bias` | f32 | optional | `[E, fc1_out]` | idx 4 (bias) |
 | 4 | `fc2_experts_weights` (down, packed) | u8 | **required** | `[E, H, blocks2, block_bytes]` | idx 5 |
 | 5 | `fc2_experts_bias` | f32 | optional | `[E, H]` | idx 7 |
 | 6 | `fc3_experts_weights` (separate gate, packed) | u8 | optional | `[E, inter, blocks3, block_bytes]` | idx 8 |
 | 7 | `fc3_experts_bias` | f32 | optional | `[E, inter]` | idx 10 |
-| 8 | `router_weights` (aggregation weights) | f32 | optional | `[rows, E]` | idx 14 ([qmoe.rs:293-294](../../crates/onnx-runtime-ep-cpu/src/kernels/qmoe.rs#L293-L294)) |
+| 8 | `router_weights` (aggregation weights) | f32 | optional | `[rows, E]` | idx 14 ([qmoe.rs:293-294](../../crates/nxrt-ep-cpu/src/kernels/qmoe.rs#L293-L294)) |
 
 Notes:
 
 - **Contiguous packing chosen over QMoE's sparse layout.** QMoE interleaves
   bias/scales/zero_points across indices 2–14 with FP4/FP8 modes reserved at
-  15+ ([qmoe.rs:130-160](../../crates/onnx-runtime-ep-cpu/src/kernels/qmoe.rs#L130-L160)).
+  15+ ([qmoe.rs:130-160](../../crates/nxrt-ep-cpu/src/kernels/qmoe.rs#L130-L160)).
   Because IQ formats carry no scales/zero_points, v1 has no such reserved gaps;
   a dense 0–8 ordering is clearer. This is a deviation flagged for sign-off
   (Decision 1).
 - `fc1` follows the QMoE/MoE convention: when SwiGLU is **fused**,
   `fc1_out = 2 * inter`; otherwise `fc1_out = inter`
-  ([moe.rs:287-298](../../crates/onnx-runtime-ep-cpu/src/kernels/moe.rs#L287-L298)).
+  ([moe.rs:287-298](../../crates/nxrt-ep-cpu/src/kernels/moe.rs#L287-L298)).
   `fc3` is present only for **unfused** SwiGLU / gated-GLU, exactly as QMoE
-  gates it ([qmoe.rs:254-291](../../crates/onnx-runtime-ep-cpu/src/kernels/qmoe.rs#L254-L291)).
+  gates it ([qmoe.rs:254-291](../../crates/nxrt-ep-cpu/src/kernels/qmoe.rs#L254-L291)).
 - Each projection carries its **own** native block format: `fc1_format`
   (gate/up), `fc2_format` (down), and `fc3_format` (the separate gate of an
   unfused SwiGLU / gated-GLU, present iff `fc3_experts_weights` is wired). The
@@ -177,7 +177,7 @@ Notes:
 - Each projection's packed shape is `[E, N, blocksN, block_bytesN]` where
   `blocksN = KN / qk(fmt)` and `block_bytesN = block_bytes(fmt)` for that
   projection's own `fmt`. Partial block tails are rejected.
-  ([block_quantized_matmul.rs:84-112](../../crates/onnx-runtime-ep-cpu/src/kernels/block_quantized_matmul.rs#L84-L112)),
+  ([block_quantized_matmul.rs:84-112](../../crates/nxrt-ep-cpu/src/kernels/block_quantized_matmul.rs#L84-L112)),
   where `KN` is the input-feature width of that projection
   (H for fc1/fc3, inter for fc2). All byte offsets, per-row and per-expert
   strides are derived from one property-typed `ProjectionLayout` contract shared
@@ -186,24 +186,24 @@ Notes:
 ### 1.3 Attributes
 
 All attributes reuse the QMoE/`MoeAttributes` parse contract
-([moe.rs:57-107](../../crates/onnx-runtime-ep-cpu/src/kernels/moe.rs#L57-L107))
+([moe.rs:57-107](../../crates/nxrt-ep-cpu/src/kernels/moe.rs#L57-L107))
 except the per-projection format attributes and `block_layout_version`, which
 reuse `BlockQuantizedMatMul`'s `BlockFormat::parse`
-([block_quantized_matmul.rs:155-169](../../crates/onnx-runtime-ep-cpu/src/kernels/block_quantized_matmul.rs#L155-L169)).
+([block_quantized_matmul.rs:155-169](../../crates/nxrt-ep-cpu/src/kernels/block_quantized_matmul.rs#L155-L169)).
 
 | Attribute | Type | Default | Source precedent |
 |---|---|---|---|
-| `fc1_format` | string enum | *required* | `BlockFormat::parse` — IQ formats plus `q2_k, q3_k, q5_k, q6_k, q8_0` ([block_quantized_matmul.rs](../../crates/onnx-runtime-ep-cpu/src/kernels/block_quantized_matmul.rs)) |
+| `fc1_format` | string enum | *required* | `BlockFormat::parse` — IQ formats plus `q2_k, q3_k, q5_k, q6_k, q8_0` ([block_quantized_matmul.rs](../../crates/nxrt-ep-cpu/src/kernels/block_quantized_matmul.rs)) |
 | `fc2_format` | string enum | *required* | same enum as `fc1_format` |
 | `fc3_format` | string enum | required **iff** `fc3_experts_weights` wired; forbidden otherwise | same enum as `fc1_format` |
-| `block_layout_version` | int | 1 | must equal 1 ([block_quantized_matmul.rs:157-162](../../crates/onnx-runtime-ep-cpu/src/kernels/block_quantized_matmul.rs#L157-L162)) |
-| `k` (top_k) | int | 1 | `MoeAttributes.k`, must be `>0` and `<= E` ([moe.rs:59-62](../../crates/onnx-runtime-ep-cpu/src/kernels/moe.rs#L59-L62), [qmoe.rs:192-197](../../crates/onnx-runtime-ep-cpu/src/kernels/qmoe.rs#L192-L197)) |
-| `activation_type` | string | `relu` | `relu, gelu, silu, swiglu, identity` ([moe.rs:63-80](../../crates/onnx-runtime-ep-cpu/src/kernels/moe.rs#L63-L80)) |
-| `normalize_routing_weights` | int(bool) | 0 | ([moe.rs:81](../../crates/onnx-runtime-ep-cpu/src/kernels/moe.rs#L81)) |
-| `swiglu_fusion` | int | 0 | `0..=2`; nonzero only with swiglu ([moe.rs:87-97](../../crates/onnx-runtime-ep-cpu/src/kernels/moe.rs#L87-L97)) |
-| `activation_alpha` | float | 1.0 | ([moe.rs:103](../../crates/onnx-runtime-ep-cpu/src/kernels/moe.rs#L103)) |
-| `activation_beta` | float | 0.0 | ([moe.rs:104](../../crates/onnx-runtime-ep-cpu/src/kernels/moe.rs#L104)) |
-| `swiglu_limit` | float | `f32::MAX` | ([moe.rs](../../crates/onnx-runtime-ep-cpu/src/kernels/moe.rs)) |
+| `block_layout_version` | int | 1 | must equal 1 ([block_quantized_matmul.rs:157-162](../../crates/nxrt-ep-cpu/src/kernels/block_quantized_matmul.rs#L157-L162)) |
+| `k` (top_k) | int | 1 | `MoeAttributes.k`, must be `>0` and `<= E` ([moe.rs:59-62](../../crates/nxrt-ep-cpu/src/kernels/moe.rs#L59-L62), [qmoe.rs:192-197](../../crates/nxrt-ep-cpu/src/kernels/qmoe.rs#L192-L197)) |
+| `activation_type` | string | `relu` | `relu, gelu, silu, swiglu, identity` ([moe.rs:63-80](../../crates/nxrt-ep-cpu/src/kernels/moe.rs#L63-L80)) |
+| `normalize_routing_weights` | int(bool) | 0 | ([moe.rs:81](../../crates/nxrt-ep-cpu/src/kernels/moe.rs#L81)) |
+| `swiglu_fusion` | int | 0 | `0..=2`; nonzero only with swiglu ([moe.rs:87-97](../../crates/nxrt-ep-cpu/src/kernels/moe.rs#L87-L97)) |
+| `activation_alpha` | float | 1.0 | ([moe.rs:103](../../crates/nxrt-ep-cpu/src/kernels/moe.rs#L103)) |
+| `activation_beta` | float | 0.0 | ([moe.rs:104](../../crates/nxrt-ep-cpu/src/kernels/moe.rs#L104)) |
+| `swiglu_limit` | float | `f32::MAX` | ([moe.rs](../../crates/nxrt-ep-cpu/src/kernels/moe.rs)) |
 
 The claim validator rejects any node carrying the obsolete single `format`
 attribute (it is no longer in the attribute whitelist) — there is no silent
@@ -212,19 +212,19 @@ fallback to a uniform format.
 **Intentionally NOT present** (justified): `expert_weight_bits`, `block_size`,
 `quant_type`, and `use_sparse_mixer`. The first three are affine-int-only knobs
 that IQ/MXFP4 self-description makes meaningless
-([qmoe.rs:67-89](../../crates/onnx-runtime-ep-cpu/src/kernels/qmoe.rs#L67-L89));
+([qmoe.rs:67-89](../../crates/nxrt-ep-cpu/src/kernels/qmoe.rs#L67-L89));
 sparse-mixer normalization is lowered outside the op (§7).
 `expert_dim`/`inter_dim` are **not** attributes: like QMoE they are inferred
 from weight shapes (inter from fc2's packed width, hidden from input), not
-declared ([qmoe.rs:174-222](../../crates/onnx-runtime-ep-cpu/src/kernels/qmoe.rs#L174-L222)).
+declared ([qmoe.rs:174-222](../../crates/nxrt-ep-cpu/src/kernels/qmoe.rs#L174-L222)).
 Adding them as redundant attributes is offered as Decision 6.
 
 ### 1.4 Output
 
 Single output `output : f32`, shape **equal to `input`**
 (`[rows,H]` or `[B,S,H]`), identical to MoE/QMoE
-([qmoe.rs:168-173](../../crates/onnx-runtime-ep-cpu/src/kernels/qmoe.rs#L168-L173),
-[custom_ops.rs:15-22](../../crates/onnx-runtime-shape-inference/src/handlers/custom_ops.rs#L15-L22)).
+([qmoe.rs:168-173](../../crates/nxrt-ep-cpu/src/kernels/qmoe.rs#L168-L173),
+[custom_ops.rs:15-22](../../crates/nxrt-shape-inference/src/handlers/custom_ops.rs#L15-L22)).
 
 ---
 
@@ -233,7 +233,7 @@ Single output `output : f32`, shape **equal to `input`**
 ### 2.1 Routing
 
 Routing reuses `routing_weights` unchanged
-([moe.rs:394-434](../../crates/onnx-runtime-ep-cpu/src/kernels/moe.rs#L394-L434)):
+([moe.rs:394-434](../../crates/nxrt-ep-cpu/src/kernels/moe.rs#L394-L434)):
 top-`k` selection over `router_logits`; when `router_weights` (idx 8) is present
 it supplies aggregation weights, otherwise a softmax over logits is used;
 `normalize_routing_weights` renormalizes over the selected `k`.
@@ -241,54 +241,54 @@ it supplies aggregation weights, otherwise a softmax over logits is used;
 ### 2.2 Evaluate only routed experts
 
 The portable/QMoE-eval-all path loops every expert per row
-([moe.rs:244-278](../../crates/onnx-runtime-ep-cpu/src/kernels/moe.rs#L244-L278)).
+([moe.rs:244-278](../../crates/nxrt-ep-cpu/src/kernels/moe.rs#L244-L278)).
 v1 adopts QMoE's **route-first grouping** as the *always-on* semantic (not just
 the offload path): compute all routes, bucket tokens by selected expert into a
 `BTreeMap<expert, Vec<(row, slot, weight)>>`, then iterate experts in ascending
 index, decoding each selected expert's weights **once** and accumulating all its
-routed tokens ([qmoe.rs:311-402](../../crates/onnx-runtime-ep-cpu/src/kernels/qmoe.rs#L311-L402)).
+routed tokens ([qmoe.rs:311-402](../../crates/nxrt-ep-cpu/src/kernels/qmoe.rs#L311-L402)).
 Experts with no routed token are never decoded — this is the win over QMoE,
 which still materializes all experts unless offload is enabled.
 
 ### 2.3 Lazy selected-slice binding (weight lease seam)
 
 The offload boundary is recognized as `LazyWeightBoundary::BlockQuantizedMoe`
-([weight.rs:94-105](../../crates/onnx-runtime-ep-api/src/weight.rs#L94-L105)), but
+([weight.rs:94-105](../../crates/nxrt-ep-api/src/weight.rs#L94-L105)), but
 the current binder cannot lease a selected expert slice. The contract between
 the op and the lazy weight handle:
 
 1. **Negotiation.** The executor delivers each expert weight as a
    `WeightHandle`. An EP advertising `NXRT_WEIGHT_PAGING_CAPABILITY` receives
    `NegotiatedWeight::Lazy`; otherwise it transparently materializes resident
-   ([weight.rs:171-203](../../crates/onnx-runtime-ep-api/src/weight.rs#L171-L203)).
+   ([weight.rs:171-203](../../crates/nxrt-ep-api/src/weight.rs#L171-L203)).
    A non-paging EP is therefore always correct, just resident.
 2. **Required per-expert lease seam extension.** Today
    `try_bind_device` passes only the whole `&LazyWeight` to
    `bind_block_quantized_moe`; that method has no expert index, projection, or
-   byte-range argument ([weight.rs:205-227](../../crates/onnx-runtime-ep-api/src/weight.rs#L205-L227)).
+   byte-range argument ([weight.rs:205-227](../../crates/nxrt-ep-api/src/weight.rs#L205-L227)).
    `LazyWeight` exposes a region list and a whole-weight resident materializer,
-   not per-expert materialization ([weight.rs:121-161](../../crates/onnx-runtime-ep-api/src/weight.rs#L121-L161)).
+   not per-expert materialization ([weight.rs:121-161](../../crates/nxrt-ep-api/src/weight.rs#L121-L161)).
    Before live selected-expert paging, extend
    `bind_block_quantized_moe` with an expert-indexed slice descriptor
    (projection plus byte range), and make `LazyWeight` resolve that descriptor
    against its regions. Only then can the kernel request each selected
    expert's projection slice, analogous to QMoE's host-cache lease of one
-   expert window ([qmoe.rs:356-402](../../crates/onnx-runtime-ep-cpu/src/kernels/qmoe.rs#L356-L402)).
+   expert window ([qmoe.rs:356-402](../../crates/nxrt-ep-cpu/src/kernels/qmoe.rs#L356-L402)).
 3. **Current granularity = whole weight.** Until that extension lands, a lazy
    weight can only use its resident materializer for the entire weight
-   ([weight.rs:158-161](../../crates/onnx-runtime-ep-api/src/weight.rs#L158-L161));
+   ([weight.rs:158-161](../../crates/nxrt-ep-api/src/weight.rs#L158-L161));
    per-expert page-in is not available through this seam.
 4. **Phase staging of the binder.** v1 CPU ships with the
    `Phase3aHostOnlyBinder` semantics: the device binder returns
    `Unsupported` and callers use the host materialization route
-   ([weight.rs:229-241](../../crates/onnx-runtime-ep-api/src/weight.rs#L229-L241)).
+   ([weight.rs:229-241](../../crates/nxrt-ep-api/src/weight.rs#L229-L241)).
    Live device paging (`try_bind_device` returning real CUDA bindings) is
    Phase 3b and is **out of v1 scope** (Decision 7).
 
 **Determinism note on grouping:** the `BTreeMap` gives ascending expert
 *processing* order, but QMoE assigns slots during top-k route discovery and
 reduces them in that route-slot order
-([qmoe.rs:312-335,356,404-420](../../crates/onnx-runtime-ep-cpu/src/kernels/qmoe.rs#L312-L335)).
+([qmoe.rs:312-335,356,404-420](../../crates/nxrt-ep-cpu/src/kernels/qmoe.rs#L312-L335)).
 The ascending-expert reduction rule for this op is specified separately in §4.
 
 ---
@@ -308,20 +308,20 @@ Every format maps to the shared `BlockQuantizedMatMul` decoder surface. This
 slice extends that surface with the required GGML K-quants and Q8_0. The kernel
 calls `BlockFormat::parse` then
 `BlockFormat::decoder()` / `scalar_decoder()`
-([block_quantized_matmul.rs:114-141](../../crates/onnx-runtime-ep-cpu/src/kernels/block_quantized_matmul.rs#L114-L141)):
+([block_quantized_matmul.rs:114-141](../../crates/nxrt-ep-cpu/src/kernels/block_quantized_matmul.rs#L114-L141)):
 
 | Format | Decoder fn (reused) | Codebook grid (compile-time) |
 |---|---|---|
-| `mxfp4` | `decode_mxfp4_block` (+AVX2 dispatch) | E2M1/E8M0 via `decode_e2m1`/`decode_e8m0_scale` ([block_dequant.rs:14-24](../../crates/onnx-runtime-ep-cpu/src/kernels/block_dequant.rs#L14-L24)) |
-| `iq4_nl` | `decode_iq4_nl_block` (+AVX2) | `IQ4_NL_CODEBOOK` ([block_quantized_matmul.rs:45-47](../../crates/onnx-runtime-ep-cpu/src/kernels/block_quantized_matmul.rs#L45-L47)) |
+| `mxfp4` | `decode_mxfp4_block` (+AVX2 dispatch) | E2M1/E8M0 via `decode_e2m1`/`decode_e8m0_scale` ([block_dequant.rs:14-24](../../crates/nxrt-ep-cpu/src/kernels/block_dequant.rs#L14-L24)) |
+| `iq4_nl` | `decode_iq4_nl_block` (+AVX2) | `IQ4_NL_CODEBOOK` ([block_quantized_matmul.rs:45-47](../../crates/nxrt-ep-cpu/src/kernels/block_quantized_matmul.rs#L45-L47)) |
 | `iq4_xs` | `decode_iq4_xs_block` (+AVX2) | `IQ4_NL_CODEBOOK` |
-| `iq3_s` | `decode_iq3_s_block` | `IQ3S_GRID` ([lib.rs:1219](../../crates/onnx-runtime-quantization/src/lib.rs#L1219)) |
-| `iq3_xxs` | `decode_iq3_xxs_block` | `IQ3XXS_GRID` ([lib.rs:915](../../crates/onnx-runtime-quantization/src/lib.rs#L915)) |
-| `iq2_s` | `decode_iq2_s_block` | `IQ2S_GRID` ([lib.rs:655](../../crates/onnx-runtime-quantization/src/lib.rs#L655)) |
-| `iq2_xs` | `decode_iq2_xs_block` | `IQ2XS_GRID`/`IQ2XS_SIGNS` ([lib.rs:523,950](../../crates/onnx-runtime-quantization/src/lib.rs#L523)) |
-| `iq2_xxs` | `decode_iq2_xxs_block` | `IQ2XXS_GRID` ([lib.rs:960](../../crates/onnx-runtime-quantization/src/lib.rs#L960)) |
-| `iq1_s` | `decode_iq1_s_block` | `IQ1S_GRID` ([lib.rs:7](../../crates/onnx-runtime-quantization/src/lib.rs#L7)) |
-| `iq1_m` | `decode_iq1_m_block` | `IQ1S_GRID` + `IQ1_M_DELTA` ([block_quantized_matmul.rs:38-39](../../crates/onnx-runtime-ep-cpu/src/kernels/block_quantized_matmul.rs#L38-L39)) |
+| `iq3_s` | `decode_iq3_s_block` | `IQ3S_GRID` ([lib.rs:1219](../../crates/nxrt-quantization/src/lib.rs#L1219)) |
+| `iq3_xxs` | `decode_iq3_xxs_block` | `IQ3XXS_GRID` ([lib.rs:915](../../crates/nxrt-quantization/src/lib.rs#L915)) |
+| `iq2_s` | `decode_iq2_s_block` | `IQ2S_GRID` ([lib.rs:655](../../crates/nxrt-quantization/src/lib.rs#L655)) |
+| `iq2_xs` | `decode_iq2_xs_block` | `IQ2XS_GRID`/`IQ2XS_SIGNS` ([lib.rs:523,950](../../crates/nxrt-quantization/src/lib.rs#L523)) |
+| `iq2_xxs` | `decode_iq2_xxs_block` | `IQ2XXS_GRID` ([lib.rs:960](../../crates/nxrt-quantization/src/lib.rs#L960)) |
+| `iq1_s` | `decode_iq1_s_block` | `IQ1S_GRID` ([lib.rs:7](../../crates/nxrt-quantization/src/lib.rs#L7)) |
+| `iq1_m` | `decode_iq1_m_block` | `IQ1S_GRID` + `IQ1_M_DELTA` ([block_quantized_matmul.rs:38-39](../../crates/nxrt-ep-cpu/src/kernels/block_quantized_matmul.rs#L38-L39)) |
 | `q2_k` | `decode_q2_k_block` | embedded 4-bit scales/mins |
 | `q3_k` | `decode_q3_k_block` | embedded 6-bit signed scales |
 | `q5_k` | `decode_q5_k_block` | embedded 6-bit scales/mins |
@@ -337,17 +337,17 @@ calls `BlockFormat::parse` then
 - **New (thin):** (a) an *expert-major, per-expert* iteration wrapper that
   slices `[E, N, blocks, block_bytes]` into one `[N, blocks, block_bytes]`
   weight per selected expert and feeds `dequantize_weight_kn`
-  ([block_quantized_matmul.rs:255-260](../../crates/onnx-runtime-ep-cpu/src/kernels/block_quantized_matmul.rs#L255-L260));
+  ([block_quantized_matmul.rs:255-260](../../crates/nxrt-ep-cpu/src/kernels/block_quantized_matmul.rs#L255-L260));
   (b) fusion of the decoded gate/up→activation→down pipeline (reuse
   `MoeAttributes::swiglu` / `accumulate_expert`,
-  [moe.rs:109-113](../../crates/onnx-runtime-ep-cpu/src/kernels/moe.rs#L109-L113),
-  [qmoe.rs:931](../../crates/onnx-runtime-ep-cpu/src/kernels/qmoe.rs#L931));
+  [moe.rs:109-113](../../crates/nxrt-ep-cpu/src/kernels/moe.rs#L109-L113),
+  [qmoe.rs:931](../../crates/nxrt-ep-cpu/src/kernels/qmoe.rs#L931));
   (c) the lease integration of §2.3. No new numeric kernel.
 
 To avoid cross-crate churn, the shared decode routines should be lifted to a
 `pub(crate)`/module-visible surface reachable by both kernels; today
 `BlockFormat` and its decoders are private to `block_quantized_matmul.rs`
-([block_quantized_matmul.rs:51-141](../../crates/onnx-runtime-ep-cpu/src/kernels/block_quantized_matmul.rs#L51-L141)).
+([block_quantized_matmul.rs:51-141](../../crates/nxrt-ep-cpu/src/kernels/block_quantized_matmul.rs#L51-L141)).
 That refactor is mechanical and behavior-preserving.
 
 ---
@@ -358,15 +358,15 @@ Bit-reproducible CPU-side and CPU↔CUDA parity-testable. Rules:
 
 1. **f32 accumulation everywhere.** GEMM and expert accumulation run in f32,
    matching QMoE/`BlockQuantizedMatMul` (`vec![0.0f32; …]`, f32 `gemm`)
-   ([block_quantized_matmul.rs:238-239](../../crates/onnx-runtime-ep-cpu/src/kernels/block_quantized_matmul.rs#L238-L239),
-   [qmoe.rs:355](../../crates/onnx-runtime-ep-cpu/src/kernels/qmoe.rs#L355)).
+   ([block_quantized_matmul.rs:238-239](../../crates/nxrt-ep-cpu/src/kernels/block_quantized_matmul.rs#L238-L239),
+   [qmoe.rs:355](../../crates/nxrt-ep-cpu/src/kernels/qmoe.rs#L355)).
 2. **Fixed reduction order.** v1 introduces (rather than inherits from QMoE)
    an ascending-selected-expert-index reduction rule: after routing, it orders
    each token's selected contributions by expert index before assigning fixed
    slots and sums those slots in that order, independent of routing/threading
    order. QMoE processes its `BTreeMap` in ascending expert order but assigns
    slots in top-k route order and reduces in slot order
-   ([qmoe.rs:312-335,356,404-420](../../crates/onnx-runtime-ep-cpu/src/kernels/qmoe.rs#L312-L335)).
+   ([qmoe.rs:312-335,356,404-420](../../crates/nxrt-ep-cpu/src/kernels/qmoe.rs#L312-L335)).
    The route-first design has all selected routes before evaluation (§2.2), so
    it can impose this canonical order; the tradeoff is the per-token
    reordering step. Within a projection, dot-product accumulation follows the
@@ -375,7 +375,7 @@ Bit-reproducible CPU-side and CPU↔CUDA parity-testable. Rules:
    router scores, the **lower expert index wins**. This is the existing rule:
    `sort_unstable_by(|&a,&b| logits[b].total_cmp(&logits[a]).then_with(|| a.cmp(&b)))`
    — descending score via `total_cmp` (NaN-total-ordered, no UB), ties broken by
-   ascending index ([moe.rs:400-402](../../crates/onnx-runtime-ep-cpu/src/kernels/moe.rs#L400-L402)).
+   ascending index ([moe.rs:400-402](../../crates/nxrt-ep-cpu/src/kernels/moe.rs#L400-L402)).
    v1 inherits this verbatim; it must be documented in the schema so CUDA
    reproduces it.
 4. **CPU is the parity oracle.** Phase 1 CPU output is the golden reference;
@@ -383,14 +383,14 @@ Bit-reproducible CPU-side and CPU↔CUDA parity-testable. Rules:
    ([GLM_READINESS_GAPS.md:363-365](../models/GLM_READINESS_GAPS.md#L363-L365)). Decoders
    are already vendored byte-for-byte from a pinned llama.cpp commit, which
    anchors cross-backend agreement
-   ([block_quantized_matmul.rs:44-49](../../crates/onnx-runtime-ep-cpu/src/kernels/block_quantized_matmul.rs#L44-L49)).
+   ([block_quantized_matmul.rs:44-49](../../crates/nxrt-ep-cpu/src/kernels/block_quantized_matmul.rs#L44-L49)).
 
 ---
 
 ## 5. Shape-inference contract
 
 Mirror the `moe` handler style — the single output preserves the activation
-tensor ([custom_ops.rs:15-22](../../crates/onnx-runtime-shape-inference/src/handlers/custom_ops.rs#L15-L22)).
+tensor ([custom_ops.rs:15-22](../../crates/nxrt-shape-inference/src/handlers/custom_ops.rs#L15-L22)).
 
 ```
 pub fn block_quantized_moe(ctx):
@@ -400,17 +400,17 @@ pub fn block_quantized_moe(ctx):
 ```
 
 Registered alongside the others
-([custom_ops.rs:297-313](../../crates/onnx-runtime-shape-inference/src/handlers/custom_ops.rs#L297-L313)):
+([custom_ops.rs:297-313](../../crates/nxrt-shape-inference/src/handlers/custom_ops.rs#L297-L313)):
 `reg.register("pkg.nxrt._private", "BlockQuantizedMoE", 1, block_quantized_moe)`.
 
 **Derived by inference:** output rank/dims/dtype = `input`.
 **Deliberately left unresolved (kernel-time only):** `E`, `inter`, and
 `block_bytes` consistency across experts/projections. Like QMoE, these come from
 weight tensor shapes the shape-inference pass does not fully constrain
-([qmoe.rs:205-222](../../crates/onnx-runtime-ep-cpu/src/kernels/qmoe.rs#L205-L222));
+([qmoe.rs:205-222](../../crates/nxrt-ep-cpu/src/kernels/qmoe.rs#L205-L222));
 encoding them in shape inference would require guessing packed-layout invariants
 and is intentionally avoided (the `GatherBlockQuantized` lesson,
-[custom_ops.rs:1-6](../../crates/onnx-runtime-shape-inference/src/handlers/custom_ops.rs#L1-L6)).
+[custom_ops.rs:1-6](../../crates/nxrt-shape-inference/src/handlers/custom_ops.rs#L1-L6)).
 
 ---
 
@@ -430,7 +430,7 @@ Staged exactly like QMoE Phase 1/2
 - **Interface:** `Kernel::execute(inputs, outputs)` +
   `set_constant_inputs` for constant packed weights (as
   `BlockQuantizedMatMul` caches constant weight KN,
-  [block_quantized_matmul.rs:182-232](../../crates/onnx-runtime-ep-cpu/src/kernels/block_quantized_matmul.rs#L182-L232)).
+  [block_quantized_matmul.rs:182-232](../../crates/nxrt-ep-cpu/src/kernels/block_quantized_matmul.rs#L182-L232)).
 
 **Phase 2 — CUDA correctness.**
 - Add `BlockQuantizedMoE` to the CUDA registry next to `qmoe`/`qmoe_gemm`/
@@ -447,7 +447,7 @@ Staged exactly like QMoE Phase 1/2
 **Phase 3b (out of v1 scope) — live device paging.**
 - First extend `LazyDeviceWeightBinder` and `LazyWeight` for an
   expert-indexed slice descriptor (§2.3); their current interface binds only a
-  whole `LazyWeight` ([weight.rs:121-161,205-227](../../crates/onnx-runtime-ep-api/src/weight.rs#L121-L161)).
+  whole `LazyWeight` ([weight.rs:121-161,205-227](../../crates/nxrt-ep-api/src/weight.rs#L121-L161)).
 - Then implement a real CUDA binder that pages selected expert slices to device
   on demand.
 
@@ -518,7 +518,7 @@ latency or speedup claim is made.
 ## 7. `sparse_mixer` interaction (P1 #9)
 
 The QMoE/MoE Phase-1 CPU reference **rejects** `use_sparse_mixer=1`
-([moe.rs:82-86](../../crates/onnx-runtime-ep-cpu/src/kernels/moe.rs#L82-L86)).
+([moe.rs:82-86](../../crates/nxrt-ep-cpu/src/kernels/moe.rs#L82-L86)).
 sparse_mixer is a *routing-normalization* transform, orthogonal to expert
 arithmetic.
 
@@ -546,12 +546,12 @@ Each item lists a recommended default. Sign-off requested before kernel work.
    *Recommend:* name the required input `router_logits` and apply softmax
    internally, with optional `router_weights` overriding aggregation — identical
    in semantics to QMoE without the misleading `router_probs` name
-   ([qmoe.rs:293-322](../../crates/onnx-runtime-ep-cpu/src/kernels/qmoe.rs#L293-L322)).
+   ([qmoe.rs:293-322](../../crates/nxrt-ep-cpu/src/kernels/qmoe.rs#L293-L322)).
    **Default: logits in, optional aggregation weights.**
 
 3. **Block-format enum encoding: string attribute vs. int enum.**
    *Recommend:* reuse `BlockQuantizedMatMul`'s **string** `format`
-   ([block_quantized_matmul.rs:66-82](../../crates/onnx-runtime-ep-cpu/src/kernels/block_quantized_matmul.rs#L66-L82))
+   ([block_quantized_matmul.rs:66-82](../../crates/nxrt-ep-cpu/src/kernels/block_quantized_matmul.rs#L66-L82))
    for consistency and readability. *Alt:* int enum for compactness.
    **Default: string `format`.**
 
@@ -575,19 +575,19 @@ Each item lists a recommended default. Sign-off requested before kernel work.
 
 6. **`inter`/`expert_dim` inferred vs. declared attributes.**
    *Recommend:* **inferred from weight shapes** (QMoE precedent,
-   [qmoe.rs:205-222](../../crates/onnx-runtime-ep-cpu/src/kernels/qmoe.rs#L205-L222)),
+   [qmoe.rs:205-222](../../crates/nxrt-ep-cpu/src/kernels/qmoe.rs#L205-L222)),
    not redundant attributes. **Default: inferred.**
 
 7. **v1 lazy-offload requirement: resident-only first, or require paging?**
    *Recommend:* v1 supports **resident-only** correctness on any EP via
    `WeightHandle::negotiate` fallback
-   ([weight.rs:171-203](../../crates/onnx-runtime-ep-api/src/weight.rs#L171-L203)),
+   ([weight.rs:171-203](../../crates/nxrt-ep-api/src/weight.rs#L171-L203)),
    while device paging is deferred to Phase 3b
-   (`Phase3aHostOnlyBinder`, [weight.rs:229-241](../../crates/onnx-runtime-ep-api/src/weight.rs#L229-L241)).
+   (`Phase3aHostOnlyBinder`, [weight.rs:229-241](../../crates/nxrt-ep-api/src/weight.rs#L229-L241)).
    **Prerequisite for selected-expert device paging:** extend the binder and
    `LazyWeight` as §2.3 specifies; the current whole-`LazyWeight` binder
    signature cannot select an expert slice
-   ([weight.rs:121-161,205-227](../../crates/onnx-runtime-ep-api/src/weight.rs#L121-L161)).
+   ([weight.rs:121-161,205-227](../../crates/nxrt-ep-api/src/weight.rs#L121-L161)).
    **Default: resident-first correctness for the GLM/IQ profile; require that
    seam extension before paging or production-scale K3 claims.**
 

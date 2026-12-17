@@ -10,7 +10,7 @@
 //!    `ctx_v [1, kv_heads, C, head_dim]`, emitting `prenorm [1, S, hidden]`,
 //!    `present_k`, `present_v`, and last-row `top1_id` (`ArgMax` in draft vocab).
 
-use onnx_runtime_ir::{Attribute, DataType, Graph, TensorData};
+use nxrt_ir::{Attribute, DataType, Graph, TensorData};
 
 use crate::{
     MobiusError, Result,

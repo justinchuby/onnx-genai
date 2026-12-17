@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use half::{bf16, f16};
-use onnx_runtime_ir::onnx::{TensorShapeProto, TypeProto, tensor_shape_proto, type_proto};
-use onnx_runtime_ir::{
+use nxrt_ir::onnx::{TensorShapeProto, TypeProto, tensor_shape_proto, type_proto};
+use nxrt_ir::{
     Attribute, DataType, Dim, Graph, Node, NodeId, Shape, TensorData, ValueId, WeightRef,
     static_shape,
 };
@@ -20,7 +20,7 @@ pub struct SequenceInfo {
     pub elem_shape: Option<Shape>,
 }
 
-/// Builder wrapping a mutable [`onnx_runtime_ir::Graph`] for ATen -> ONNX IR lowering.
+/// Builder wrapping a mutable [`nxrt_ir::Graph`] for ATen -> ONNX IR lowering.
 pub struct IrBuilder<'g> {
     pub graph: &'g mut Graph,
     constants: HashMap<(DataType, Vec<usize>, Vec<u8>), ValueId>,
@@ -186,7 +186,7 @@ impl<'g> IrBuilder<'g> {
     }
 
     /// Create an output [`ValueId`] with known dtype and unknown shape (to be refined by
-    /// `onnx-runtime-shape-inference` or attached from PyTorch `TensorMeta`).
+    /// `nxrt-shape-inference` or attached from PyTorch `TensorMeta`).
     pub fn create_unknown_shape_value(&mut self, prefix: &str, dtype: DataType) -> ValueId {
         let name = self.fresh_name(prefix);
         let id = self.graph.create_named_value(name, dtype, Vec::new());

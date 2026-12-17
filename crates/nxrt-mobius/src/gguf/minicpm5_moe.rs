@@ -16,8 +16,8 @@ use crate::{
     },
     nn::{Activation, RouterScore, Routing, SelectedNormalization},
 };
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{GgufIndex, GgufMetadataValue as M};
+use nxrt_ir::DataType;
+use nxrt_loader::{GgufIndex, GgufMetadataValue as M};
 
 const ARCH: &str = "minicpm5_moe";
 const FACTS: &[&str] = &[

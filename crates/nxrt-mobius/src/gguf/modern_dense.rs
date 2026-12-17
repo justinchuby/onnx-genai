@@ -20,7 +20,7 @@ use crate::models::dense::{
 };
 use crate::nn::Activation;
 use crate::{MobiusError, Result};
-use onnx_runtime_loader::{GgufIndex, GgufMetadataValue as M};
+use nxrt_loader::{GgufIndex, GgufMetadataValue as M};
 use std::collections::BTreeMap;
 
 pub(super) fn invalid(field: &str, reason: impl std::fmt::Display) -> MobiusError {

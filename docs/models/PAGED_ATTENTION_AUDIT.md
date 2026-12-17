@@ -242,7 +242,7 @@ does not: it aliases the caller's KV buffers and never allocates a cache.
 The rejections are decided by the **query‑dependent‑selection** property in §2, so
 they generalize to any future model with the same shape and do not depend on a
 name allowlist. (The `pkg.nxrt._private::*` custom ops referenced above exist in‑tree:
-`crates/onnx-runtime-ep-cpu/src/kernels/{index_share,compressed_sparse_attention,sparse_kv_gather}.rs`,
+`crates/nxrt-ep-cpu/src/kernels/{index_share,compressed_sparse_attention,sparse_kv_gather}.rs`,
 registered under domain `pkg.nxrt._private` in `provider.rs`.)
 
 ## 6. Providers: who executes it
@@ -264,7 +264,7 @@ registered under domain `pkg.nxrt._private` in `provider.rs`.)
   `cpu_contrib_kernels.cc` registers no `PagedAttention`. A native CPU reference
   is therefore permitted **for tests only**; it must not be claimed as upstream
   CPU support.
-- **Native `onnx-runtime-ep-cuda`** currently claims `GroupQueryAttention`, not
+- **Native `nxrt-ep-cuda`** currently claims `GroupQueryAttention`, not
   `PagedAttention`. The engine's decode classifier already treats `PagedAttention`
   as explicit‑valid‑length attention (`decode/metadata.rs::graph_uses_explicit_kv_length_attention`)
   — classification only; it does not execute the op.
@@ -286,7 +286,7 @@ slice without explicit reviewer approval** (reviewer ≠ Sapper, ≠ Leon).
   partial RoPE); block boundaries (pow2 ≥ 16); `slot_mapping = -1` skip; invalid
   tables/lengths; `head_sink` / q/k‑norm; explicit rejection of unimplemented
   modes. **This slice is implemented and green in this revision.**
-- **Slice 3 — CUDA `LATENT` subset** on `onnx-runtime-ep-cuda`, reusing
+- **Slice 3 — CUDA `LATENT` subset** on `nxrt-ep-cuda`, reusing
   `nxrt-kv` page/block/slot authorities per §4 (token‑major + LATENT page
   layout, block‑table/slot‑mapping emitter). Capture/replay‑safe: stable buffers,
   no host sync or allocation inside capture; `attention_metadata` supplies the

@@ -1,13 +1,13 @@
 //! Public nn modules: real SafeTensors binding and CPU Native execution.
 //! Source-only candidate: execution must be positively discovered by its runner.
+use nxrt_ir::{DataType, Graph};
+use nxrt_loader::KeyedWeightFile;
 use nxrt_mobius::{
     builder::{GraphBuilder, Limits, Module, Parameter, Value},
     component::TensorBinding,
     nn::{Activation, GatedMlp, LayerNorm, Linear, Mlp, RmsNorm},
 };
-use onnx_runtime_ir::{DataType, Graph};
-use onnx_runtime_loader::KeyedWeightFile;
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 const INPUT: [f32; 4] = [0.75, -1.25, -0.4, 0.9];
@@ -604,7 +604,7 @@ fn original_activation_views(dtype: DataType) {
             graph
                 .initializers()
                 .values()
-                .filter(|w| matches!(w, onnx_runtime_ir::WeightRef::Unresolved { .. }))
+                .filter(|w| matches!(w, nxrt_ir::WeightRef::Unresolved { .. }))
                 .count(),
             3
         );
@@ -837,7 +837,7 @@ fn concatenated_gated_mlp_keeps_whole_original_affine_and_both_biases() {
     let actual_names = graph
         .initializers()
         .iter()
-        .filter(|(_, w)| matches!(w, onnx_runtime_ir::WeightRef::Unresolved { .. }))
+        .filter(|(_, w)| matches!(w, nxrt_ir::WeightRef::Unresolved { .. }))
         .map(|(id, _)| graph.value(*id).name.clone().unwrap())
         .collect::<std::collections::BTreeSet<_>>();
     let names = [
@@ -942,7 +942,7 @@ fn non_affine_layer_norm_and_original_head_scales_execute_with_one_shared_scalar
         .initializers()
         .values()
         .filter_map(|w| {
-            if let onnx_runtime_ir::WeightRef::Inline(t) = w {
+            if let nxrt_ir::WeightRef::Inline(t) = w {
                 Some(t.data.len())
             } else {
                 None

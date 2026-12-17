@@ -1,8 +1,8 @@
 # EP Plugin Export Architecture
 
 > **Status (2026-08-10, Roy re-verified — branch `squad/ep-plugin-export`):**
-> Both adapter crates **compile cleanly** (`cargo check -p onnx-runtime-ep-plugin`
-> and `cargo check -p onnx-runtime-ep-cpu-plugin` pass with warnings only).
+> Both adapter crates **compile cleanly** (`cargo check -p nxrt-ep-plugin`
+> and `cargo check -p nxrt-ep-cpu-plugin` pass with warnings only).
 > Upstream ORT 1.27.0 now loads, registers, and executes our Rust CPU EP as a
 > real plugin library via `RegisterExecutionProviderLibrary` → `GetEpDevices` →
 > `SessionOptionsAppendExecutionProvider_V2` → `CreateSession` → `Run`.
@@ -128,9 +128,9 @@ Overridable inputs are not owned constants. The stock ORT path keeps its
 existing initializer routing.
 
 On a CUDA runner, build the producer separately with
-`cargo build -p onnx-runtime-ep-cuda-plugin --features cuda`. Set
+`cargo build -p nxrt-ep-cuda-plugin --features cuda`. Set
 `NXRT_CUDA_PLUGIN_PATH` to the resulting library and run
-`cargo test -p onnx-runtime-session --test trusted_cuda_plugin governed_cuda_plugin_denies_then_runs_with_host_funding -- --ignored`.
+`cargo test -p nxrt-session --test trusted_cuda_plugin governed_cuda_plugin_denies_then_runs_with_host_funding -- --ignored`.
 
 To exercise the Engine's named append-growing decoder on CUDA device 0, use
 the same trusted shared image and run:
@@ -150,8 +150,8 @@ These facts were verified personally by running the commands below on the branch
 
 | Claim | Evidence |
 |-------|---------|
-| Both crates compile | `cargo check -p onnx-runtime-ep-cpu-plugin` exits 0 |
-| 82 unit tests pass in `onnx-runtime-ep-plugin` | `cargo test -p onnx-runtime-ep-plugin --lib` |
+| Both crates compile | `cargo check -p nxrt-ep-cpu-plugin` exits 0 |
+| 82 unit tests pass in `nxrt-ep-plugin` | `cargo test -p nxrt-ep-plugin --lib` |
 | 10 ORT integration tests pass | individual `cargo test --test plugin_ort_e2e -- <name>` |
 | ORT loads and runs our EP end-to-end | `ort_loads_our_ep_and_runs_model` passes |
 | `GetEpDevices` finds `cpu_ep` | `ort_register_ep_library` passes |
@@ -172,9 +172,9 @@ These facts were verified personally by running the commands below on the branch
 
 ## Problem
 
-Our in-repo execution providers (`onnx-runtime-ep-cpu`, `onnx-runtime-ep-cuda`)
+Our in-repo execution providers (`nxrt-ep-cpu`, `nxrt-ep-cuda`)
 implement the `ExecutionProvider` Rust trait
-(`crates/onnx-runtime-ep-api/src/provider.rs`). They are consumable natively
+(`crates/nxrt-ep-api/src/provider.rs`). They are consumable natively
 inside nxrt, but **upstream ONNX Runtime cannot load them at all**: no crate
 exports `CreateEpFactories` / `ReleaseEpFactory`, no `Cargo.toml` sets
 `crate-type = ["cdylib"]`, and no code projects the Rust trait through the ORT
@@ -200,29 +200,29 @@ The **outbound** direction (upstream ORT loads our EPs as plugins) is the gap.
 
 | Crate | `crate-type` | Purpose |
 |-------|-------------|---------|
-| `onnx-runtime-ep-plugin` | `["lib"]` | Shared adapter: owns 100% of the `unsafe` FFI that projects any `ExecutionProvider` out through the ORT plugin-EP C ABI. Pure Rust library; no `cdylib`. |
-| `onnx-runtime-ep-cpu-plugin` | `["cdylib", "lib"]` | Thin shim: instantiates `CpuExecutionProvider`, calls the adapter, and exports `CreateEpFactories` / `ReleaseEpFactory`. |
-| `onnx-runtime-ep-cuda-plugin` | `["cdylib", "lib"]` | Same pattern for `CudaExecutionProvider`. |
+| `nxrt-ep-plugin` | `["lib"]` | Shared adapter: owns 100% of the `unsafe` FFI that projects any `ExecutionProvider` out through the ORT plugin-EP C ABI. Pure Rust library; no `cdylib`. |
+| `nxrt-ep-cpu-plugin` | `["cdylib", "lib"]` | Thin shim: instantiates `CpuExecutionProvider`, calls the adapter, and exports `CreateEpFactories` / `ReleaseEpFactory`. |
+| `nxrt-ep-cuda-plugin` | `["cdylib", "lib"]` | Same pattern for `CudaExecutionProvider`. |
 
 ### Dependency graph
 
 ```
-onnx-runtime-ep-cpu-plugin (cdylib)
-  └── onnx-runtime-ep-plugin (adapter, lib)
-        └── onnx-runtime-ep-api (trait + abi types)
-        └── onnx-runtime-ort-sys (vendored ORT C types)
-  └── onnx-runtime-ep-cpu (the real EP)
+nxrt-ep-cpu-plugin (cdylib)
+  └── nxrt-ep-plugin (adapter, lib)
+        └── nxrt-ep-api (trait + abi types)
+        └── nxrt-ort-sys (vendored ORT C types)
+  └── nxrt-ep-cpu (the real EP)
 
-onnx-runtime-ep-cuda-plugin (cdylib)
-  └── onnx-runtime-ep-plugin (adapter, lib)
-  └── onnx-runtime-ep-cuda (the real EP)
+nxrt-ep-cuda-plugin (cdylib)
+  └── nxrt-ep-plugin (adapter, lib)
+  └── nxrt-ep-cuda (the real EP)
 ```
 
 ### Why one shared adapter crate
 
 The ORT plugin-EP C ABI has ~15 callback slots and requires careful lifetime
 management of factory/EP/compute-info objects. Writing this once in
-`onnx-runtime-ep-plugin` means:
+`nxrt-ep-plugin` means:
 
 1. Each EP's shim crate is **mechanical**: instantiate the EP, call
    `ep_plugin::export(ep)`, done.
@@ -234,15 +234,15 @@ management of factory/EP/compute-info objects. Writing this once in
 Each `cdylib` shim crate contains exactly one file:
 
 ```rust
-// crates/onnx-runtime-ep-cpu-plugin/src/lib.rs
-use onnx_runtime_ep_cpu::CpuExecutionProvider;
-use onnx_runtime_ep_plugin::export_ep_factories;
+// crates/nxrt-ep-cpu-plugin/src/lib.rs
+use nxrt_ep_cpu::CpuExecutionProvider;
+use nxrt_ep_plugin::export_ep_factories;
 
 // Generates #[unsafe(no_mangle)] CreateEpFactories and ReleaseEpFactory.
-export_ep_factories!(|| CpuExecutionProvider::with_resources_and_backend(Default::default(), onnx_runtime_ep_cpu::CpuBackend::detect()));
+export_ep_factories!(|| CpuExecutionProvider::with_resources_and_backend(Default::default(), nxrt_ep_cpu::CpuBackend::detect()));
 ```
 
-The `export_ep_factories!` macro (defined in `onnx-runtime-ep-plugin`) expands
+The `export_ep_factories!` macro (defined in `nxrt-ep-plugin`) expands
 to the two required C entry points and all interior callback wiring.
 
 ## 2. ABI Surface — Outbound Entry Points
@@ -313,10 +313,10 @@ path already uses).
 
 ### Where it lives
 
-All new outbound code lives in `crates/onnx-runtime-ep-plugin/src/`:
+All new outbound code lives in `crates/nxrt-ep-plugin/src/`:
 
 ```
-crates/onnx-runtime-ep-plugin/
+crates/nxrt-ep-plugin/
   src/
     lib.rs          -- export_ep_factories! macro, public API
     factory.rs      -- ExportedFactory, CreateEpFactories / ReleaseEpFactory
@@ -357,23 +357,23 @@ An EP simultaneously serves three consumers:
 
 | Consumer | Mechanism | Crate involved |
 |----------|-----------|---------------|
-| **nxrt native (in-process)** | Direct Rust trait call via `EpRegistry::register(Box::new(CpuExecutionProvider::with_resources_and_backend(Default::default(), onnx_runtime_ep_cpu::CpuBackend::detect())))` | `onnx-runtime-ep-cpu` (lib) |
-| **Upstream ORT (plugin dylib)** | `dlopen("libnxrt_ep_cpu.so")` → `CreateEpFactories` | `onnx-runtime-ep-cpu-plugin` (cdylib) |
+| **nxrt native (in-process)** | Direct Rust trait call via `EpRegistry::register(Box::new(CpuExecutionProvider::with_resources_and_backend(Default::default(), nxrt_ep_cpu::CpuBackend::detect())))` | `nxrt-ep-cpu` (lib) |
+| **Upstream ORT (plugin dylib)** | `dlopen("libnxrt_ep_cpu.so")` → `CreateEpFactories` | `nxrt-ep-cpu-plugin` (cdylib) |
 | **Future nxrt dynamic ABI** | `dlopen` + nxrt-native C ABI entry points (not yet designed) | Same cdylib, additional symbols |
 
 ### Feature-flag / crate-type strategy
 
-- The EP crate (`onnx-runtime-ep-cpu`) stays `crate-type = ["lib"]`. A normal
+- The EP crate (`nxrt-ep-cpu`) stays `crate-type = ["lib"]`. A normal
   `cargo build` or `cargo test` never produces a dylib and never requires ORT
   headers or an ORT C library.
-- The plugin shim crate (`onnx-runtime-ep-cpu-plugin`) adds
+- The plugin shim crate (`nxrt-ep-cpu-plugin`) adds
   `crate-type = ["cdylib", "lib"]`. Building it produces `libnxrt_ep_cpu.so` /
   `nxrt_ep_cpu.dll` / `libnxrt_ep_cpu.dylib`. The `lib` target lets the shim's
   own unit tests run without `cdylib` link constraints.
 - The shim crate is **not** a workspace default member. `cargo build` at the
   workspace root does not build it. An explicit
-  `cargo build -p onnx-runtime-ep-cpu-plugin` produces the dylib.
-- The adapter crate (`onnx-runtime-ep-plugin`) depends on `onnx-runtime-ort-sys`
+  `cargo build -p nxrt-ep-cpu-plugin` produces the dylib.
+- The adapter crate (`nxrt-ep-plugin`) depends on `nxrt-ort-sys`
   for the C type definitions, but does **not** require a linked ORT library at
   build time — it only uses the type definitions and `ORT_API_VERSION` constant,
   which are generated from vendored headers by `ort-sys`'s `build.rs`.
@@ -386,10 +386,10 @@ crate can export both sets of symbols:
 
 ```rust
 // ORT plugin ABI (backward compat)
-export_ep_factories!(|| CpuExecutionProvider::with_resources_and_backend(Default::default(), onnx_runtime_ep_cpu::CpuBackend::detect()));
+export_ep_factories!(|| CpuExecutionProvider::with_resources_and_backend(Default::default(), nxrt_ep_cpu::CpuBackend::detect()));
 
 // nxrt native ABI (future)
-// export_nxrt_ep!(|| CpuExecutionProvider::with_resources_and_backend(Default::default(), onnx_runtime_ep_cpu::CpuBackend::detect()));
+// export_nxrt_ep!(|| CpuExecutionProvider::with_resources_and_backend(Default::default(), nxrt_ep_cpu::CpuBackend::detect()));
 ```
 
 The ORT ABI evolves toward the nxrt one by adding optional callback slots
@@ -440,8 +440,8 @@ version supports them.
 **Both crates compile cleanly.**
 
 ```
-cargo check -p onnx-runtime-ep-plugin   # → Finished (1 unused-fn warning)
-cargo check -p onnx-runtime-ep-cpu-plugin  # → Finished (no new errors)
+cargo check -p nxrt-ep-plugin   # → Finished (1 unused-fn warning)
+cargo check -p nxrt-ep-cpu-plugin  # → Finished (no new errors)
 ```
 
 Previously (before this branch), `ep.rs:34` was missing 9 optional `OrtEp`
@@ -461,7 +461,7 @@ resolved.
 | `OrtNodeComputeInfo` (`CreateState`, `Compute`, `ReleaseState`) | `compute.rs` | **Exercised** — all conformance tests |
 | `OutboundGraphReader` (ORT `OrtGraph*` → nxrt node/shape/dtype) | `graph_reader.rs` | **Exercised** — shape-inference tests |
 | `OutboundKernelContext` (`OrtKernelContext` ↔ `TensorView`/`TensorMut`) | `kernel_ctx.rs` | **Exercised** — kernel read/write roundtrip tests |
-| CPU EP shim (`export_ep_factories!(|| CpuExecutionProvider::with_resources_and_backend(Default::default(), onnx_runtime_ep_cpu::CpuBackend::detect()))`) | `onnx-runtime-ep-cpu-plugin/src/lib.rs` | **Exercised** — full e2e suite |
+| CPU EP shim (`export_ep_factories!(|| CpuExecutionProvider::with_resources_and_backend(Default::default(), nxrt_ep_cpu::CpuBackend::detect()))`) | `nxrt-ep-cpu-plugin/src/lib.rs` | **Exercised** — full e2e suite |
 
 ### Known gaps and open issues
 
@@ -477,14 +477,14 @@ resolved.
 
 ### M0: Adapter crate skeleton — ✅ DONE
 
-Created `crates/onnx-runtime-ep-plugin/` with the `export_ep_factories!` macro,
+Created `crates/nxrt-ep-plugin/` with the `export_ep_factories!` macro,
 `ExportedFactory` / `ExportedEp` / callback scaffolding, and all ABI fields.
 Unit test: macro expands, `CreateEpFactories` returns a valid factory pointer
 with correct `ort_version_supported`. 82 unit tests pass.
 
 ### M1: CPU EP end-to-end through ORT — ✅ DONE
 
-`crates/onnx-runtime-ep-cpu-plugin/` (cdylib shim) builds and runs:
+`crates/nxrt-ep-cpu-plugin/` (cdylib shim) builds and runs:
 - `OutboundGraphReader`: reads ORT's `OrtGraph*` into shapes/dtypes.
 - `OutboundKernelContext`: `OrtKernelContext` ↔ `TensorView` / `TensorMut`.
 - `GetCapability` → `query_capabilities` → shape inference pipeline (22 rules).
@@ -572,7 +572,7 @@ initializer axes remain runtime operands. Planning specializes a temporary node
 without injecting non-schema attributes into the IR used by fusion matching.
 Device plugins retain the existing
 host-value-reading shape-rule rejection.
-- Integration: ORT loads `libonnx_runtime_ep_cpu_plugin.so`, registers it,
+- Integration: ORT loads `libnxrt_ep_cpu_plugin.so`, registers it,
   finds `cpu_ep` via `GetEpDevices`, runs Add/MatMul/broadcast/int32 models,
   outputs verified correct.
 
@@ -580,8 +580,8 @@ host-value-reading shape-rule rejection.
 
 | EP | Status | Blocker |
 |----|--------|---------|
-| `onnx-runtime-ep-cpu-plugin` | **READY (security-pending)** | Holden re-audit: 3 open findings |
-| `onnx-runtime-ep-cuda` | **BLOCKED** | No CUDA toolkit/GPU on this host |
+| `nxrt-ep-cpu-plugin` | **READY (security-pending)** | Holden re-audit: 3 open findings |
+| `nxrt-ep-cuda` | **BLOCKED** | No CUDA toolkit/GPU on this host |
 
 ### CUDA EP design (no hardware needed)
 

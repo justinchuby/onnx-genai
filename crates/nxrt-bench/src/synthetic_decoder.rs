@@ -1,10 +1,10 @@
 use std::path::Path;
 
 use anyhow::Result;
-use onnx_runtime_ir::{
+use nxrt_ir::{
     Attribute, DataType, Dim, Graph, Node, NodeId, Shape, TensorData, ValueId, WeightRef,
 };
-use onnx_runtime_loader::{Model, write_model};
+use nxrt_loader::{Model, write_model};
 
 pub const HIDDEN_SIZE: usize = 64;
 pub const QUERY_HEADS: usize = 4;
@@ -344,8 +344,8 @@ fn op(
 fn rms_norm(
     graph: &mut Graph,
     input: ValueId,
-    batch: onnx_runtime_ir::SymbolId,
-    sequence: onnx_runtime_ir::SymbolId,
+    batch: nxrt_ir::SymbolId,
+    sequence: nxrt_ir::SymbolId,
     seed: usize,
 ) -> ValueId {
     let scale = initializer(
@@ -378,8 +378,8 @@ fn linear(
     input: ValueId,
     in_features: usize,
     out_features: usize,
-    batch: onnx_runtime_ir::SymbolId,
-    sequence: onnx_runtime_ir::SymbolId,
+    batch: nxrt_ir::SymbolId,
+    sequence: nxrt_ir::SymbolId,
     seed: usize,
 ) -> ValueId {
     let weight = initializer(
@@ -426,8 +426,8 @@ fn rotary(
     position_ids: ValueId,
     heads: usize,
     width: usize,
-    batch: onnx_runtime_ir::SymbolId,
-    sequence: onnx_runtime_ir::SymbolId,
+    batch: nxrt_ir::SymbolId,
+    sequence: nxrt_ir::SymbolId,
 ) -> ValueId {
     let output = value(
         graph,

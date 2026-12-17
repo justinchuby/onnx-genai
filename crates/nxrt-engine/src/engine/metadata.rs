@@ -14,7 +14,7 @@ enum MetadataDevice {
 /// model's initializer payloads.
 pub(crate) fn load_model_metadata_hints(
     model_path: &Path,
-    limits: &onnx_runtime_loader::OnnxLoadLimits,
+    limits: &nxrt_loader::OnnxLoadLimits,
 ) -> anyhow::Result<MetadataHints> {
     let model =
         scan_model_proto(model_path, limits).context("read admitted ONNX metadata hints")?;
@@ -39,19 +39,19 @@ pub(crate) fn load_model_metadata_hints(
 /// runs before the selective prost projection and checks every skipped payload.
 fn scan_model_proto(
     path: &Path,
-    limits: &onnx_runtime_loader::OnnxLoadLimits,
+    limits: &nxrt_loader::OnnxLoadLimits,
 ) -> anyhow::Result<ScanModelProto> {
     use prost::Message;
-    if onnx_runtime_loader::is_textproto_path(path) {
-        let bytes = onnx_runtime_loader::read_model_binary(path, limits)?;
-        onnx_runtime_loader::proto::admit_model(&bytes, limits)?;
+    if nxrt_loader::is_textproto_path(path) {
+        let bytes = nxrt_loader::read_model_binary(path, limits)?;
+        nxrt_loader::proto::admit_model(&bytes, limits)?;
         return Ok(ScanModelProto::decode(bytes.as_slice())?);
     }
     let file = std::fs::File::open(path)
         .with_context(|| format!("open ONNX metadata '{}'", path.display()))?;
     let requested = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
     if requested > limits.binary_bytes.get() {
-        return Err(onnx_runtime_loader::LoaderError::LoadLimit {
+        return Err(nxrt_loader::LoaderError::LoadLimit {
             limit: "binary_bytes",
             requested,
             maximum: limits.binary_bytes.get(),
@@ -62,7 +62,7 @@ fn scan_model_proto(
     // admission and selective decoding; no payload owner or pointer escapes.
     let bytes = unsafe { memmap2::Mmap::map(&file) }
         .with_context(|| format!("map ONNX metadata '{}'", path.display()))?;
-    onnx_runtime_loader::proto::admit_model(&bytes, limits)?;
+    nxrt_loader::proto::admit_model(&bytes, limits)?;
     Ok(ScanModelProto::decode(&bytes[..])?)
 }
 
@@ -394,18 +394,18 @@ fn metadata_device_name(device: MetadataDevice) -> String {
 #[cfg(any(feature = "native-backend", test))]
 pub(crate) fn decoder_graph_info_from_model_path(
     model_path: &Path,
-    limits: &onnx_runtime_loader::OnnxLoadLimits,
-) -> anyhow::Result<Option<onnx_runtime_ir::graph_io::ModelGraphInfo>> {
-    let graph = match onnx_runtime_loader::read_declared_graph_ports(model_path, limits) {
+    limits: &nxrt_loader::OnnxLoadLimits,
+) -> anyhow::Result<Option<nxrt_ir::graph_io::ModelGraphInfo>> {
+    let graph = match nxrt_loader::read_declared_graph_ports(model_path, limits) {
         Ok(graph) => graph,
-        Err(error @ onnx_runtime_loader::LoaderError::LoadLimit { .. }) => return Err(error.into()),
+        Err(error @ nxrt_loader::LoaderError::LoadLimit { .. }) => return Err(error.into()),
         Err(_) => return Ok(None),
     };
     let (inputs, outputs) = dense_port_contracts(&graph, model_path)?;
     let convert = |ports: Vec<DensePortContract>| {
         ports
             .into_iter()
-            .map(|port| onnx_runtime_ir::graph_io::GraphTensorInfo {
+            .map(|port| nxrt_ir::graph_io::GraphTensorInfo {
                 name: port.name,
                 dtype: ir_dtype_name(port.dtype).to_owned(),
                 dimensions: port
@@ -419,15 +419,15 @@ pub(crate) fn decoder_graph_info_from_model_path(
             })
             .collect()
     };
-    Ok(Some(onnx_runtime_ir::graph_io::ModelGraphInfo {
+    Ok(Some(nxrt_ir::graph_io::ModelGraphInfo {
         inputs: convert(inputs),
         outputs: convert(outputs),
     }))
 }
 
-/// Canonical lowercase dtype spelling for an `onnx_runtime_ir` graph dtype.
-pub(crate) fn ir_dtype_name(dtype: onnx_runtime_ir::DataType) -> &'static str {
-    use onnx_runtime_ir::DataType;
+/// Canonical lowercase dtype spelling for an `nxrt_ir` graph dtype.
+pub(crate) fn ir_dtype_name(dtype: nxrt_ir::DataType) -> &'static str {
+    use nxrt_ir::DataType;
     match dtype {
         DataType::Float32 => "float32",
         DataType::Float16 => "float16",
@@ -459,7 +459,7 @@ pub(crate) fn ir_dtype_name(dtype: onnx_runtime_ir::DataType) -> &'static str {
 pub(crate) fn configure_ort_cuda_graph(
     options: &mut SessionOptions,
     model_path: &Path,
-    limits: &onnx_runtime_loader::OnnxLoadLimits,
+    limits: &nxrt_loader::OnnxLoadLimits,
 ) -> anyhow::Result<()> {
     if options.selects_cuda()
         && options.graph_capture
@@ -484,7 +484,7 @@ pub(crate) fn configure_ort_cuda_graph(
 /// than risking ORT's pathological uncaptured per-Run path.
 pub(crate) fn model_has_control_flow_nodes(
     model_path: &Path,
-    limits: &onnx_runtime_loader::OnnxLoadLimits,
+    limits: &nxrt_loader::OnnxLoadLimits,
 ) -> anyhow::Result<bool> {
     Ok(scan_top_level_control_flow(model_path, limits)?.unwrap_or(true))
 }
@@ -582,14 +582,14 @@ struct ScanStringEntryProto {
 /// large inline-weight models (a ~20% decode-throughput loss).
 pub(crate) fn scan_top_level_control_flow(
     model_path: &Path,
-    limits: &onnx_runtime_loader::OnnxLoadLimits,
+    limits: &nxrt_loader::OnnxLoadLimits,
 ) -> anyhow::Result<Option<bool>> {
     let model = match scan_model_proto(model_path, limits) {
         Ok(model) => model,
         Err(error)
             if matches!(
-                error.downcast_ref::<onnx_runtime_loader::LoaderError>(),
-                Some(onnx_runtime_loader::LoaderError::LoadLimit { .. })
+                error.downcast_ref::<nxrt_loader::LoaderError>(),
+                Some(nxrt_loader::LoaderError::LoadLimit { .. })
             ) =>
         {
             return Err(error);
@@ -612,15 +612,14 @@ pub(crate) fn scan_top_level_control_flow(
 /// strictly worse than not converting.
 pub fn graph_port_contracts(
     model_path: &Path,
-    limits: &onnx_runtime_loader::OnnxLoadLimits,
+    limits: &nxrt_loader::OnnxLoadLimits,
 ) -> anyhow::Result<std::collections::BTreeMap<String, nxrt_metadata::TensorContract>> {
-    let graph =
-        onnx_runtime_loader::read_declared_graph_ports(model_path, limits).with_context(|| {
-            format!(
-                "Failed to inspect ONNX graph ports in '{}'",
-                model_path.display()
-            )
-        })?;
+    let graph = nxrt_loader::read_declared_graph_ports(model_path, limits).with_context(|| {
+        format!(
+            "Failed to inspect ONNX graph ports in '{}'",
+            model_path.display()
+        )
+    })?;
     let (inputs, outputs) = dense_port_contracts(&graph, model_path)?;
     Ok(inputs
         .into_iter()
@@ -642,18 +641,18 @@ pub fn graph_port_contracts(
 
 struct DensePortContract {
     name: String,
-    dtype: onnx_runtime_ir::DataType,
+    dtype: nxrt_ir::DataType,
     shape: Vec<nxrt_metadata::TensorDimension>,
 }
 
 /// Project declarations without lowering a graph or materializing any weights.
 fn dense_port_contracts(
-    graph: &onnx_runtime_loader::DeclaredGraphPorts,
+    graph: &nxrt_loader::DeclaredGraphPorts,
     model_path: &Path,
 ) -> anyhow::Result<(Vec<DensePortContract>, Vec<DensePortContract>)> {
+    use nxrt_loader::proto::onnx::{tensor_shape_proto::dimension::Value, type_proto};
     use nxrt_metadata::TensorDimension;
-    use onnx_runtime_loader::proto::onnx::{tensor_shape_proto::dimension::Value, type_proto};
-    let port = |value: &onnx_runtime_loader::DeclaredPort,
+    let port = |value: &nxrt_loader::DeclaredPort,
                 direction: &str|
      -> anyhow::Result<DensePortContract> {
         let tensor = match value
@@ -672,7 +671,7 @@ fn dense_port_contracts(
             "Cannot derive portable metadata from ONNX model '{}': graph {direction} port '{}' has unknown rank/shape. Portable metadata requires an explicit shape/rank; `shape: []` is reserved for a known scalar.", model_path.display(), value.name
         ))?;
         let dtype_code = tensor.elem_type;
-        let dtype = onnx_runtime_ir::DataType::from_onnx(dtype_code).ok_or_else(|| anyhow::anyhow!(
+        let dtype = nxrt_ir::DataType::from_onnx(dtype_code).ok_or_else(|| anyhow::anyhow!(
             "Cannot inspect ONNX model '{}': graph {direction} port '{}' has unsupported dtype code {dtype_code}; declare a supported tensor element type", model_path.display(), value.name
         ))?;
         let shape = shape
@@ -710,7 +709,7 @@ fn dense_port_contracts(
 #[cfg(test)]
 mod graph_port_contract_tests {
     use super::*;
-    use onnx_runtime_loader::proto::onnx;
+    use nxrt_loader::proto::onnx;
     use prost::Message;
 
     #[test]
@@ -724,7 +723,7 @@ mod graph_port_contract_tests {
             ..Default::default()
         });
         std::fs::write(&path, model.encode_to_vec())?;
-        let limits = onnx_runtime_loader::OnnxLoadLimits::default();
+        let limits = nxrt_loader::OnnxLoadLimits::default();
         for error in [
             graph_port_contracts(&path, &limits).unwrap_err(),
             decoder_graph_info_from_model_path(&path, &limits).unwrap_err(),
@@ -746,7 +745,7 @@ mod graph_port_contract_tests {
         let root = tempfile::tempdir()?;
         let path = root.path().join("model.onnx");
         std::fs::write(&path, port_model(false).encode_to_vec())?;
-        let limits = onnx_runtime_loader::OnnxLoadLimits {
+        let limits = nxrt_loader::OnnxLoadLimits {
             binary_bytes: std::num::NonZeroUsize::new(1).unwrap(),
             ..Default::default()
         };
@@ -759,8 +758,8 @@ mod graph_port_contract_tests {
         for error in errors {
             assert!(
                 matches!(
-                    error.downcast_ref::<onnx_runtime_loader::LoaderError>(),
-                    Some(onnx_runtime_loader::LoaderError::LoadLimit { .. })
+                    error.downcast_ref::<nxrt_loader::LoaderError>(),
+                    Some(nxrt_loader::LoaderError::LoadLimit { .. })
                 ),
                 "{error:#}"
             );
@@ -779,15 +778,15 @@ mod graph_port_contract_tests {
                 ..Default::default()
             });
         std::fs::write(&path, model.encode_to_vec())?;
-        let limits = onnx_runtime_loader::OnnxLoadLimits {
+        let limits = nxrt_loader::OnnxLoadLimits {
             inline_tensor_bytes: std::num::NonZeroUsize::new(32).unwrap(),
             ..Default::default()
         };
         let error = load_model_metadata_hints(&path, &limits).unwrap_err();
         assert!(
             matches!(
-                error.downcast_ref::<onnx_runtime_loader::LoaderError>(),
-                Some(onnx_runtime_loader::LoaderError::LoadLimit {
+                error.downcast_ref::<nxrt_loader::LoaderError>(),
+                Some(nxrt_loader::LoaderError::LoadLimit {
                     limit: "inline_tensor_bytes",
                     ..
                 })
@@ -826,7 +825,7 @@ mod graph_port_contract_tests {
         });
         graph.input.push(value_info("sparse_weight", Some(&[1])));
         std::fs::write(&path, model.encode_to_vec())?;
-        let limits = onnx_runtime_loader::OnnxLoadLimits::default();
+        let limits = nxrt_loader::OnnxLoadLimits::default();
         let contracts = graph_port_contracts(&path, &limits)?;
         let decoder = decoder_graph_info_from_model_path(&path, &limits)?.unwrap();
         assert!(!contracts.contains_key("weight"));
@@ -887,7 +886,7 @@ mod graph_port_contract_tests {
             _ => unreachable!(),
         }
         std::fs::write(&path, model.encode_to_vec())?;
-        let limits = onnx_runtime_loader::OnnxLoadLimits::default();
+        let limits = nxrt_loader::OnnxLoadLimits::default();
         let contracts = graph_port_contracts(&path, &limits)?;
         assert_eq!(contracts["matrix_input"].dtype, "float64");
         assert_eq!(
@@ -920,14 +919,14 @@ mod graph_port_contract_tests {
         for (name, limits) in [
             (
                 "binary_bytes",
-                onnx_runtime_loader::OnnxLoadLimits {
+                nxrt_loader::OnnxLoadLimits {
                     binary_bytes: std::num::NonZeroUsize::new(1).unwrap(),
                     ..Default::default()
                 },
             ),
             (
                 "proto_items",
-                onnx_runtime_loader::OnnxLoadLimits {
+                nxrt_loader::OnnxLoadLimits {
                     proto_items: std::num::NonZeroUsize::new(1).unwrap(),
                     ..Default::default()
                 },
@@ -938,12 +937,12 @@ mod graph_port_contract_tests {
                 graph_port_contracts(&path, &limits).unwrap_err(),
             ] {
                 assert!(
-                    matches!(error.downcast_ref::<onnx_runtime_loader::LoaderError>(), Some(onnx_runtime_loader::LoaderError::LoadLimit { limit, .. }) if *limit == name),
+                    matches!(error.downcast_ref::<nxrt_loader::LoaderError>(), Some(nxrt_loader::LoaderError::LoadLimit { limit, .. }) if *limit == name),
                     "{error:#}"
                 );
             }
         }
-        let limits = onnx_runtime_loader::OnnxLoadLimits::default();
+        let limits = nxrt_loader::OnnxLoadLimits::default();
         assert!(decoder_graph_info_from_model_path(&path, &limits)?.is_some());
         assert_eq!(graph_port_contracts(&path, &limits)?.len(), 4);
         Ok(())
@@ -1057,7 +1056,7 @@ mod graph_port_contract_tests {
     fn graph_port_contracts_preserves_known_shapes_and_rejects_unknown_rank() -> anyhow::Result<()>
     {
         let contracts = with_port_model("graph_port_contracts_known.onnx", false, |path| {
-            graph_port_contracts(path, &onnx_runtime_loader::OnnxLoadLimits::default())
+            graph_port_contracts(path, &nxrt_loader::OnnxLoadLimits::default())
         })?;
         assert!(contracts["scalar_input"].shape.is_empty());
         assert!(contracts["scalar_output"].shape.is_empty());
@@ -1078,11 +1077,9 @@ mod graph_port_contract_tests {
 
         let (path, message) = with_port_model("graph_port_contracts_unknown.onnx", true, |path| {
             let path = path.display().to_string();
-            let error = graph_port_contracts(
-                Path::new(&path),
-                &onnx_runtime_loader::OnnxLoadLimits::default(),
-            )
-            .expect_err("unknown rank must not become scalar metadata");
+            let error =
+                graph_port_contracts(Path::new(&path), &nxrt_loader::OnnxLoadLimits::default())
+                    .expect_err("unknown rank must not become scalar metadata");
             Ok((path, format!("{error:#}")))
         })?;
         assert_unknown_shape_error(&message, &path);
@@ -1092,11 +1089,8 @@ mod graph_port_contract_tests {
     #[test]
     fn decoder_graph_info_preserves_known_shapes_and_rejects_unknown_rank() -> anyhow::Result<()> {
         let graph = with_port_model("decoder_graph_info_known.onnx", false, |path| {
-            decoder_graph_info_from_model_path(
-                path,
-                &onnx_runtime_loader::OnnxLoadLimits::default(),
-            )?
-            .ok_or_else(|| anyhow::anyhow!("known test model must produce graph information"))
+            decoder_graph_info_from_model_path(path, &nxrt_loader::OnnxLoadLimits::default())?
+                .ok_or_else(|| anyhow::anyhow!("known test model must produce graph information"))
         })?;
         assert!(
             graph
@@ -1139,7 +1133,7 @@ mod graph_port_contract_tests {
             let path = path.display().to_string();
             let error = decoder_graph_info_from_model_path(
                 Path::new(&path),
-                &onnx_runtime_loader::OnnxLoadLimits::default(),
+                &nxrt_loader::OnnxLoadLimits::default(),
             )
             .expect_err("unknown rank must not become scalar graph information");
             Ok((path, format!("{error:#}")))
@@ -1209,8 +1203,7 @@ mod metadata_hint_tests {
         let path = directory.join("metadata_hints_scan.onnx");
         std::fs::write(&path, model.encode_to_vec())?;
 
-        let hints =
-            load_model_metadata_hints(&path, &onnx_runtime_loader::OnnxLoadLimits::default())?;
+        let hints = load_model_metadata_hints(&path, &nxrt_loader::OnnxLoadLimits::default())?;
         std::fs::remove_file(path)?;
 
         assert!(hints.warnings.is_empty());
@@ -1259,8 +1252,7 @@ mod metadata_hint_tests {
         let path = directory.join("metadata_hints_subgraph_scan.onnx");
         std::fs::write(&path, model.encode_to_vec())?;
 
-        let hints =
-            load_model_metadata_hints(&path, &onnx_runtime_loader::OnnxLoadLimits::default())?;
+        let hints = load_model_metadata_hints(&path, &nxrt_loader::OnnxLoadLimits::default())?;
         std::fs::remove_file(path)?;
 
         assert!(hints.warnings.is_empty());
@@ -1321,8 +1313,7 @@ mod metadata_hint_tests {
         let path = directory.join("metadata_hints_collision.onnx");
         std::fs::write(&path, model.encode_to_vec())?;
 
-        let hints =
-            load_model_metadata_hints(&path, &onnx_runtime_loader::OnnxLoadLimits::default())?;
+        let hints = load_model_metadata_hints(&path, &nxrt_loader::OnnxLoadLimits::default())?;
         std::fs::remove_file(path)?;
 
         assert_eq!(hints.nodes.len(), 2);
@@ -1370,8 +1361,7 @@ mod metadata_hint_tests {
         let path = directory.join("metadata_hints_warnings.onnx");
         std::fs::write(&path, model.encode_to_vec())?;
 
-        let hints =
-            load_model_metadata_hints(&path, &onnx_runtime_loader::OnnxLoadLimits::default())?;
+        let hints = load_model_metadata_hints(&path, &nxrt_loader::OnnxLoadLimits::default())?;
         std::fs::remove_file(path)?;
 
         assert!(hints.warnings.iter().any(|warning| matches!(
@@ -1420,8 +1410,7 @@ mod metadata_hint_tests {
         let path = directory.join("metadata_hints_anonymous.onnx");
         std::fs::write(&path, model.encode_to_vec())?;
 
-        let hints =
-            load_model_metadata_hints(&path, &onnx_runtime_loader::OnnxLoadLimits::default())?;
+        let hints = load_model_metadata_hints(&path, &nxrt_loader::OnnxLoadLimits::default())?;
         std::fs::remove_file(path)?;
 
         assert_eq!(hints.nodes.len(), 2);

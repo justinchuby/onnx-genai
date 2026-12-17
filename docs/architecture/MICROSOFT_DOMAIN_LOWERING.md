@@ -19,7 +19,7 @@ Execution Providers (see [`RULES.md`](../../RULES.md) §2 and
 
 2. **Pre-EP lowering to standard ONNX.**
    Before handing a graph to Execution Providers, the device-independent
-   optimization stage runs `onnx_runtime_optimizer::MicrosoftDomainLowering` to
+   optimization stage runs `nxrt_optimizer::MicrosoftDomainLowering` to
    rewrite eligible `com.microsoft` operators into exact standard `ai.onnx`
    (opset 17–29) operators—or `pkg.torch.aten` (opset 1, with a portable
    model-local `FunctionProto` when exported) when no standard ONNX operator
@@ -33,7 +33,7 @@ Execution Providers (see [`RULES.md`](../../RULES.md) §2 and
    Execution Providers must not depend on `com.microsoft` operators being
    present in the graph to hit fast paths. Instead, each EP matches and fuses
    standard ONNX subgraphs inside its own claim/compile passes using
-   `onnx-runtime-ir::pattern` / `RecognitionRule` into standard fused ops or
+   `nxrt-ir::pattern` / `RecognitionRule` into standard fused ops or
    private `pkg.nxrt._private` kernels so throughput and latency match or
    exceed legacy `com.microsoft` paths.
 
@@ -79,7 +79,7 @@ when `allow_opset_bump = false`):
 | `SkipSimplifiedLayerNormalization(X, skip, gamma[, bias])` | `sum = Add(Add(X, skip), bias)` (or `Add(X, skip)`) → `ai.onnx::RMSNormalization(sum, gamma)` | `""` @ 23 | Requires unused `mean`/`inv_std_var` (including recursive lexical captures) and `Float32`/`Float64` (keeps narrow FP16/BF16 intact); CUDA also re-fuses standard `Add → RMSNormalization` via `CudaSkipRmsNormFusion` (BF16, 1-D `[hidden]` scale) and `CudaSkipRmsNormMatMulFusion` (FP16, slot-0 activation consumers) |
 | `RotaryEmbedding(X, pos, cos, sin)` | `ai.onnx::RotaryEmbedding(X, cos, sin, pos)` | `""` @ 23 | Reorders inputs; proves opset-23 geometry (rank-2 `[B, S]` `position_ids` + rank-2 caches, or absent `position_ids` + rank-3 caches, and `num_heads > 0` for 3-D `X`; declines 1-D scalar-start `position_ids` and non-standard `scale != 1.0` / `is_packed_batching != 0`) |
 | `LinearAttention(...)` | `ai.onnx::LinearAttention(...)` | `""` @ 29 | Declines positive `v_num_heads != kv_num_heads` (stripping redundant `v_num_heads`), inverse GQA, contrib-only packed-key layouts, and non-standard attrs/arity/dtypes |
-| `FusedMatMul(A, B)` | `[Transpose(A)]`, `[Transpose(B)]` → `ai.onnx::MatMul` [→ `Mul(·, alpha)`] | `""` @ 13 | Uses `onnx_runtime_ir::matmul::fused_operand_axes`; requires known operand ranks when transposing |
+| `FusedMatMul(A, B)` | `[Transpose(A)]`, `[Transpose(B)]` → `ai.onnx::MatMul` [→ `Mul(·, alpha)`] | `""` @ 13 | Uses `nxrt_ir::matmul::fused_operand_axes`; requires known operand ranks when transposing |
 | `FusedMatMulBias(A, B, bias)` | `Add(MatMul(A, B), bias)` | `""` @ 13 | CPU re-fuses via `OpFusion`; CUDA recovers FP32 single-launch cuBLASLt `FusedMatMulBias` via opt-in `ONNX_GENAI_CUDA_ENABLE_FUSED_GEMM_FUSION=1` (off by default so capturable 2-D `MatMul` chains keep CUDA graph capture and FP16/BF16 rounding is preserved) |
 | `FusedGemm(A, B, bias)` | `Relu(Add(MatMul(A, B), bias))` | `""` @ 13 | CPU re-fuses via `OpFusion`; CUDA recovers FP32 single-launch cuBLASLt `FusedGemm` via opt-in `ONNX_GENAI_CUDA_ENABLE_FUSED_GEMM_FUSION=1` (same capture/rounding guard) |
 | `Inverse(X)` | `pkg.torch.aten::linalg_inv(X)` | `pkg.torch.aten` @ 1 | Only when `MatrixOp::from_node` succeeds and `allow_opset_bump = true` (skipped in single-opset `EPContext` export where no portable `FunctionProto` fallback is attached) |

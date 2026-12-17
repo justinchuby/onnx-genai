@@ -4557,7 +4557,7 @@ mod tests {
     #[test]
     fn grammar_backend_extent_refuses_huge_compact_domains_before_dense_expansion()
     -> anyhow::Result<()> {
-        use onnx_runtime_memory_api::Tier;
+        use nxrt_memory_api::Tier;
         let ids = nxrt_model_io::TokenIdInventory::from_ids([2, 40, 200]);
         let mut rows = crate::tokenization::TokenRows::new(
             ids,

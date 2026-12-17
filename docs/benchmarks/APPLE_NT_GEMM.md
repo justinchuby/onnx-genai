@@ -79,11 +79,11 @@ checks, route red, raw numerical output and exploratory C probe are preserved in
 [`apple-nt-gemm`](apple-nt-gemm/).
 
 ```sh
-cargo test --locked -p onnx-runtime-ep-cpu --lib \
+cargo test --locked -p nxrt-ep-cpu --lib \
   kernels::matmul::accelerate_gemm::tests::sgemm -- --list
-cargo test --locked -p onnx-runtime-ep-cpu --release --lib \
+cargo test --locked -p nxrt-ep-cpu --release --lib \
   kernels::matmul::accelerate_gemm::tests::sgemm -- --nocapture
-cargo test --locked -p onnx-runtime-session --lib \
+cargo test --locked -p nxrt-session --lib \
   executor::tests::apple_nbits_prefill_and_decode_share_one_dense_expansion \
   -- --exact --nocapture
 # Complete --lib suites and strict --all-targets Clippy are also run for CPU

@@ -6,8 +6,8 @@ use crate::{
     component::{GraphArtifact, TensorBinding},
     nn::{self, Linear, RmsNorm},
 };
+use nxrt_ir::DataType;
 use nxrt_metadata::DecoderStateGroup;
-use onnx_runtime_ir::DataType;
 
 pub(crate) struct AudioCodec {
     pub codebooks: usize,

@@ -1,9 +1,9 @@
 //! Original Qwen2MoE banks and shared vector gate; actual Native versus scalar.
+use nxrt_ir::DataType;
+use nxrt_loader::{KeyedWeightFile, OpenedWeightSource};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_mobius::gguf::{self, BuildOptions};
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{KeyedWeightFile, OpenedWeightSource};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 mod fixture {
     include!(concat!(
@@ -58,7 +58,7 @@ fn check(fused_qkv: bool, fused_experts: bool, bias: bool, zero_shared: bool) {
         .admit_and_map(admission.clone(), || Ok(()))
         .unwrap();
     let index = source.gguf_index().unwrap();
-    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+    let admitted_group = nxrt_loader::AdmittedGgufGroup::from_sources(
         std::slice::from_ref(&source),
         1,
         source.bytes().len(),
@@ -247,8 +247,7 @@ fn check(fused_qkv: bool, fused_experts: bool, bias: bool, zero_shared: bool) {
     );
     // Invalid source inventory must fail before an execution session is built.
     // Counterfactual fixtures use a fresh plain index; the admitted source stays immutable.
-    let mut index =
-        onnx_runtime_loader::gguf_index(source.bytes(), source.bytes().len() as u64).unwrap();
+    let mut index = nxrt_loader::gguf_index(source.bytes(), source.bytes().len() as u64).unwrap();
     let missing = if fused_qkv {
         "blk.0.attn_qkv.weight"
     } else {
@@ -318,7 +317,7 @@ fn check(fused_qkv: bool, fused_experts: bool, bias: bool, zero_shared: bool) {
         .metadata
         .insert(
             "qwen2moe.expert_count",
-            onnx_runtime_loader::GgufMetadataValue::Uint32(0),
+            nxrt_loader::GgufMetadataValue::Uint32(0),
         )
         .unwrap();
     assert!(gguf::inspect_headers(&index, options(false), None).is_err());
@@ -327,7 +326,7 @@ fn check(fused_qkv: bool, fused_experts: bool, bias: bool, zero_shared: bool) {
         .metadata
         .insert(
             "qwen2moe.feed_forward_length",
-            onnx_runtime_loader::GgufMetadataValue::String("12"),
+            nxrt_loader::GgufMetadataValue::String("12"),
         )
         .unwrap();
     assert!(gguf::inspect_headers(&index, options(false), None).is_err());
@@ -360,7 +359,7 @@ fn check(fused_qkv: bool, fused_experts: bool, bias: bool, zero_shared: bool) {
         .metadata
         .insert(
             "qwen2moe.expert_used_count",
-            onnx_runtime_loader::GgufMetadataValue::Uint32((E + 1) as u32),
+            nxrt_loader::GgufMetadataValue::Uint32((E + 1) as u32),
         )
         .unwrap();
     assert!(gguf::inspect_headers(&index, options(false), None).is_err());

@@ -25,7 +25,7 @@ the full architecture and companion-component port remains open.
   admitted weight mappings. Reuse those capabilities rather than reopening the
   filename, copying all weights, or creating another GGUF parser.
 - Mobius resolves architecture declarations into explicit structural parameters
-  and builds the existing `onnx-runtime-ir` graph in memory. Geometry comes from
+  and builds the existing `nxrt-ir` graph in memory. Geometry comes from
   GGUF metadata and tensor contracts. Architecture names belong to the converter
   registry, never to generic kernels, execution providers or session dispatch.
 - The conversion product contains graphs, canonical inference contracts and

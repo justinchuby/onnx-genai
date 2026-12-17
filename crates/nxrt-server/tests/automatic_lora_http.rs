@@ -2094,7 +2094,7 @@ async fn native_startup_lora_external_file_signed_defaults_deferred_apply_reset_
 /// Extend only this authored tiny fixture's learned positions. All original
 /// rows are retained; added rows are explicit zero test data, not loader guesses.
 fn extend_multiple_sample_fixture_context(root: &Path, capacity: usize) {
-    use onnx_runtime_loader::proto::onnx;
+    use nxrt_loader::proto::onnx;
     use prost::Message;
     let path = root.join("model.onnx");
     let mut model = onnx::ModelProto::decode(std::fs::read(&path).unwrap().as_slice()).unwrap();

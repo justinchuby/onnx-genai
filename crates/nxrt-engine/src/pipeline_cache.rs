@@ -211,7 +211,7 @@ const NON_DETERMINISTIC_OPERATORS: &[&str] = &[
 /// are random" is fixed by the specification. A custom-domain operator is taken
 /// at face value; a package whose encoder contains a non-deterministic custom
 /// operator should set `pipeline_cache_bytes` to `0`.
-pub fn graph_is_deterministic(model: &onnx_runtime_loader::proto::ModelProto) -> bool {
+pub fn graph_is_deterministic(model: &nxrt_loader::proto::ModelProto) -> bool {
     let main_graph = model
         .graph
         .as_ref()
@@ -225,11 +225,11 @@ pub fn graph_is_deterministic(model: &onnx_runtime_loader::proto::ModelProto) ->
             .all(|function| nodes_are_deterministic(&function.node))
 }
 
-fn graph_nodes_are_deterministic(graph: &onnx_runtime_loader::proto::onnx::GraphProto) -> bool {
+fn graph_nodes_are_deterministic(graph: &nxrt_loader::proto::onnx::GraphProto) -> bool {
     nodes_are_deterministic(&graph.node)
 }
 
-fn nodes_are_deterministic(nodes: &[onnx_runtime_loader::proto::onnx::NodeProto]) -> bool {
+fn nodes_are_deterministic(nodes: &[nxrt_loader::proto::onnx::NodeProto]) -> bool {
     nodes.iter().all(|node| {
         !NON_DETERMINISTIC_OPERATORS.contains(&node.op_type.as_str())
             && node.attribute.iter().all(|attribute| {
@@ -467,8 +467,8 @@ mod tests {
 
     mod determinism {
         use super::super::graph_is_deterministic;
-        use onnx_runtime_loader::proto::ModelProto;
-        use onnx_runtime_loader::proto::onnx::{
+        use nxrt_loader::proto::ModelProto;
+        use nxrt_loader::proto::onnx::{
             AttributeProto, FunctionProto, GraphProto, NodeProto, attribute_proto,
         };
 

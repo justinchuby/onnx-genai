@@ -469,13 +469,13 @@ Readers:
 
 The repository already has important pieces:
 
-- `onnx-runtime-loader` parses ONNX, resolves external initializer files with a
+- `nxrt-loader` parses ONNX, resolves external initializer files with a
   path-confinement guard, memory-maps them into `WeightStore`, and exposes typed
   EPContext views/resolution.
-- `onnx-runtime-ep-api` has runtime `EpContext`, `context_source_keys()`,
+- `nxrt-ep-api` has runtime `EpContext`, `context_source_keys()`,
   `save_context()`, `load_context()`, and a reject-duplicate
   `EpContextRegistry`.
-- `onnx-runtime-session` consumes EPContext nodes before executor construction
+- `nxrt-session` consumes EPContext nodes before executor construction
   and can dump `*_ctx.onnx` from `ep.context_*` session options. The current
   concrete executor auto-detects only the CPU EP, so real compiled-EP reuse
   awaits a compiled EP.
@@ -500,9 +500,9 @@ Proposed ownership:
 |---|---|
 | `onnx-model-package` (new, leaf) | Pure-Rust ORT 1.x manifest parsing/authoring, path resolver, hashing, validation, archive envelope, typed package/component/variant views. No session dependency. |
 | `onnx-std` | Register `ModelPackageFormat`; graph-only inspection; save/pack entry points built on shared IR. |
-| `onnx-runtime-loader` | Load the selected model path, external weights, and EPContext blobs through already-resolved package paths; preserve `mmap`. |
-| `onnx-runtime-ep-api` | EP compatibility validation contract and compiled-context save/load. |
-| `onnx-runtime-session` | Device intent, variant ranking, EPContext validation/reuse, generic fallback selection, and session lifetime ownership of the package handle/cache lease. |
+| `nxrt-loader` | Load the selected model path, external weights, and EPContext blobs through already-resolved package paths; preserve `mmap`. |
+| `nxrt-ep-api` | EP compatibility validation contract and compiled-context save/load. |
+| `nxrt-session` | Device intent, variant ranking, EPContext validation/reuse, generic fallback selection, and session lifetime ownership of the package handle/cache lease. |
 | `nxrt-model-io` | Resolve native model metadata, declared ports, workflow assets, and tokenizer sources without a backend dependency. |
 | `nxrt-engine` | Resolve package component(s), native metadata, tokenizer, adapters, and draft/pipeline models before constructing sessions. |
 | Python/CLI (`nxrt`) | `pack`, `unpack`, `inspect`, `validate`, and package-aware `load`. |

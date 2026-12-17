@@ -1,6 +1,6 @@
 //! Actual task graph and its canonical decoder contract, shared by topology families.
 use crate::{Result, component::TensorBinding};
-use onnx_runtime_ir::Graph;
+use nxrt_ir::Graph;
 /// Task construction choices independent of original model facts and weights.
 #[derive(Clone, Copy, Debug)]
 pub struct TaskOptions {

@@ -2,7 +2,7 @@
 
 Date: 2026-08-24 · Owner: Roy · Base: `41bdccb27` (+ `squad/roy-straggler-lead`)
 Probes:
-`crates/onnx-runtime-ep-cpu/benches/acc0_w16_straggler_identity.py`,
+`crates/nxrt-ep-cpu/benches/acc0_w16_straggler_identity.py`,
 `acc0_w16_straggler_aslr.py`,
 `acc0_w16_straggler_window.py`
 
@@ -279,18 +279,18 @@ record acquires weight it has not earned.
 B=target/release/deps/int4_decode_loop_ab-<hash>   # absolute path required:
                                                    # the harness runs with cwd=HERE
 scripts/hostlock.sh run --owner <you> --reason "straggler" --wait --gate 6 -- \
-  python3 crates/onnx-runtime-ep-cpu/benches/acc0_w16_straggler_identity.py \
+  python3 crates/nxrt-ep-cpu/benches/acc0_w16_straggler_identity.py \
     --binary "$PWD/$B" --launches 24 --tokens 192 --reps 2 --out ident.json
 
 scripts/hostlock.sh run --owner <you> --reason "straggler aslr" --wait --gate 6 -- \
-  python3 crates/onnx-runtime-ep-cpu/benches/acc0_w16_straggler_aslr.py \
+  python3 crates/nxrt-ep-cpu/benches/acc0_w16_straggler_aslr.py \
     --binary "$PWD/$B" --launches 16 --tokens 192 --reps 2 --out aslr.json
 
 scripts/hostlock.sh run --owner <you> --reason "straggler window" --wait --gate 6 -- \
-  python3 crates/onnx-runtime-ep-cpu/benches/acc0_w16_straggler_window.py \
+  python3 crates/nxrt-ep-cpu/benches/acc0_w16_straggler_window.py \
     --binary "$PWD/$B" --launches 10 --short 192 --long 768 --out window.json
 
 # re-score without running anything
-python3 crates/onnx-runtime-ep-cpu/benches/acc0_w16_straggler_window.py \
+python3 crates/nxrt-ep-cpu/benches/acc0_w16_straggler_window.py \
     --binary x --replay window.json
 ```

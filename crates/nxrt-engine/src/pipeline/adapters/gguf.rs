@@ -4,10 +4,10 @@ pub(super) mod inventory;
 
 use super::{Holder, JsonTarget, MemoryGovernor, factor_storage::FactorStorage};
 use anyhow::{Context, ensure};
+use nxrt_loader::GgufMetadataValue;
 use nxrt_metadata::{
     AdapterArtifact, AdapterFactorStorage, AdapterScaleEncoding, AdapterWeightArtifact,
 };
-use onnx_runtime_loader::GgufMetadataValue;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -97,7 +97,7 @@ pub(super) fn load(
     bytes: &[u8],
 ) -> anyhow::Result<HashMap<String, JsonTarget>> {
     let storage = FactorStorage::declared(artifact)?;
-    let views = onnx_runtime_loader::gguf_views(bytes).with_context(|| {
+    let views = nxrt_loader::gguf_views(bytes).with_context(|| {
         format!(
             "parse GGUF LoRA {}@{} source {:?}",
             artifact.identity, artifact.version, weight.location
@@ -156,7 +156,7 @@ pub(super) fn load(
 }
 
 fn decode_factor(
-    view: &onnx_runtime_loader::KeyedTensorView<'_>,
+    view: &nxrt_loader::KeyedTensorView<'_>,
     shape: [usize; 2],
     encoding: AdapterFactorStorage,
 ) -> anyhow::Result<Vec<f32>> {
@@ -179,16 +179,16 @@ fn decode_factor(
         | AdapterFactorStorage::GgufQ6K => None,
     };
     let packed = match encoding {
-        AdapterFactorStorage::GgufQ4_0 => Some(onnx_runtime_ir::dequantize_packed::Format::Q4_0),
-        AdapterFactorStorage::GgufQ4_1 => Some(onnx_runtime_ir::dequantize_packed::Format::Q4_1),
-        AdapterFactorStorage::GgufQ5_0 => Some(onnx_runtime_ir::dequantize_packed::Format::Q5_0),
-        AdapterFactorStorage::GgufQ5_1 => Some(onnx_runtime_ir::dequantize_packed::Format::Q5_1),
-        AdapterFactorStorage::GgufQ8_0 => Some(onnx_runtime_ir::dequantize_packed::Format::Q8_0),
-        AdapterFactorStorage::GgufQ2K => Some(onnx_runtime_ir::dequantize_packed::Format::Q2K),
-        AdapterFactorStorage::GgufQ3K => Some(onnx_runtime_ir::dequantize_packed::Format::Q3K),
-        AdapterFactorStorage::GgufQ4K => Some(onnx_runtime_ir::dequantize_packed::Format::Q4K),
-        AdapterFactorStorage::GgufQ5K => Some(onnx_runtime_ir::dequantize_packed::Format::Q5K),
-        AdapterFactorStorage::GgufQ6K => Some(onnx_runtime_ir::dequantize_packed::Format::Q6K),
+        AdapterFactorStorage::GgufQ4_0 => Some(nxrt_ir::dequantize_packed::Format::Q4_0),
+        AdapterFactorStorage::GgufQ4_1 => Some(nxrt_ir::dequantize_packed::Format::Q4_1),
+        AdapterFactorStorage::GgufQ5_0 => Some(nxrt_ir::dequantize_packed::Format::Q5_0),
+        AdapterFactorStorage::GgufQ5_1 => Some(nxrt_ir::dequantize_packed::Format::Q5_1),
+        AdapterFactorStorage::GgufQ8_0 => Some(nxrt_ir::dequantize_packed::Format::Q8_0),
+        AdapterFactorStorage::GgufQ2K => Some(nxrt_ir::dequantize_packed::Format::Q2K),
+        AdapterFactorStorage::GgufQ3K => Some(nxrt_ir::dequantize_packed::Format::Q3K),
+        AdapterFactorStorage::GgufQ4K => Some(nxrt_ir::dequantize_packed::Format::Q4K),
+        AdapterFactorStorage::GgufQ5K => Some(nxrt_ir::dequantize_packed::Format::Q5K),
+        AdapterFactorStorage::GgufQ6K => Some(nxrt_ir::dequantize_packed::Format::Q6K),
         _ => None,
     };
     if let Some(storage) = scalar {
@@ -216,7 +216,7 @@ fn decode_factor(
         );
     } else {
         ensure!(
-            view.dtype == onnx_runtime_ir::DataType::Uint8
+            view.dtype == nxrt_ir::DataType::Uint8
                 && view.packed_format == packed.map(|format| format.name()),
             "saved dtype {:?}/packing {:?} must exactly match explicitly declared {:?}; declare the actual supported factor encoding",
             view.dtype,
@@ -249,7 +249,7 @@ fn decode_factor(
         // The factor cache lease is held before parsing/conversion. Initialize
         // the exact destination directly; never allocate an uncharged decoded copy.
         factor.resize(elements, 0.0);
-        onnx_runtime_quantization::dequantize_gguf_rows(
+        nxrt_quantization::dequantize_gguf_rows(
             packed.expect("packed encoding selected by the exhaustive storage classification"),
             view.data,
             shape[0],
@@ -295,7 +295,7 @@ pub(super) fn verify_identity(
     );
     let _lease = authority
         .reserve(
-            onnx_runtime_memory_api::Tier::Host,
+            nxrt_memory_api::Tier::Host,
             8192,
             Holder::CpuDerivedWeights.role(),
             Holder::CpuDerivedWeights.id(),

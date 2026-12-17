@@ -11,7 +11,7 @@ use crate::{
     component::{GraphArtifact, LinearWeights, TensorBinding},
     nn::{self, Activation, LayerNorm, Linear, Mlp, RmsNorm},
 };
-use onnx_runtime_ir::{Attribute, DataType, TensorData};
+use nxrt_ir::{Attribute, DataType, TensorData};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

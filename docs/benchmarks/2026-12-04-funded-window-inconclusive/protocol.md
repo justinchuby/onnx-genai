@@ -6,7 +6,7 @@ This tests synchronous whole-Session latency and host process CPU for one concre
 
 ## 1. One common benchmark, two production implementations
 
-Reuse `crates/onnx-runtime-session/benches/expert_cost_calibration.rs`; do not add a production switch to disable/enable the optimization. Build one baseline at the pinned parent, and one candidate at the accepted optimization commit. Apply exactly the same declared benchmark-only changes to both. Pin the benchmark source SHA, Cargo target stanza/features and protocol/runner/analyzer SHA. Baseline production code must equal its base outside the explicit common harness allowlist. Candidate production difference must be exactly the funded-window implementation and accepted tests.
+Reuse `crates/nxrt-session/benches/expert_cost_calibration.rs`; do not add a production switch to disable/enable the optimization. Build one baseline at the pinned parent, and one candidate at the accepted optimization commit. Apply exactly the same declared benchmark-only changes to both. Pin the benchmark source SHA, Cargo target stanza/features and protocol/runner/analyzer SHA. Baseline production code must equal its base outside the explicit common harness allowlist. Candidate production difference must be exactly the funded-window implementation and accepted tests.
 
 Do not take the entire candidate worktree and call one binary baseline. Do not compare an old static benchmark against a new dynamic benchmark. Do not drop the candidate implementation merely by changing placement: that would be a different operation, not an implementation A/B.
 

@@ -47,7 +47,7 @@ nxrt consumes onnx-std as a library; they are separate concerns.
 ### What this is NOT
 
 - NOT a runtime (that's nxrt)
-- NOT a model optimizer (that's `onnx-runtime-optimizer`)
+- NOT a model optimizer (that's `nxrt-optimizer`)
 - NOT onnxscript/torchscript (graph construction DSLs are out of scope)
 
 This is the **standard library** for working with ONNX models as data.
@@ -377,13 +377,13 @@ impl WeightConverter {
 
 ## 4. IR Layer
 
-Reuse the design from `onnx-runtime-ir` (which was based on Justin's onnx-ir-py) but
+Reuse the design from `nxrt-ir` (which was based on Justin's onnx-ir-py) but
 with a key difference: **this IR is for the ONNX standard library** (validate, transform,
 convert), not for runtime execution.
 
 ### 4.1 What's Shared vs. What's Different
 
-| Concept | onnx-std IR | onnx-runtime-ir (nxrt) |
+| Concept | onnx-std IR | nxrt-ir (nxrt) |
 |---------|-----------|------------------------|
 | Graph, Node, Value | ✅ Same core types | ✅ Same |
 | TensorLayout / strides | ❌ Not needed | ✅ Runtime concern |
@@ -832,7 +832,7 @@ checker.add_rule(MaxGraphDepthRule { max_depth: 5 });
 
 ### 9.1 Delegates to Existing Crate
 
-Shape inference reuses `onnx-runtime-shape-inference` (already being built for nxrt).
+Shape inference reuses `nxrt-shape-inference` (already being built for nxrt).
 onnx-std wraps it with a higher-level API:
 
 ```rust
@@ -1376,7 +1376,7 @@ onnx-std/                          # Workspace root
 
 - `onnx-ir` is the shared dependency — both onnx-std and nxrt use the same IR types
 - nxrt's loader can delegate to `onnx-proto` for parsing
-- nxrt's shape inference IS `onnx-runtime-shape-inference`, which onnx-std wraps
+- nxrt's shape inference IS `nxrt-shape-inference`, which onnx-std wraps
 - nxrt adds runtime-specific layers (layout, device, memory) on top of the shared IR
 - onnx-std never depends on nxrt; nxrt may optionally depend on onnx-std components
 
@@ -1390,7 +1390,7 @@ onnx-std/                          # Workspace root
 - [ ] `onnx-proto`: ModelLoader with mmap + external data support
 - [ ] `onnx-proto`: Safetensors weight backend
 - [ ] `onnx-proto`: ModelSaver with WeightStrategy
-- [ ] `onnx-ir`: Factor out shared IR from `onnx-runtime-ir` (or decide to keep one crate)
+- [ ] `onnx-ir`: Factor out shared IR from `nxrt-ir` (or decide to keep one crate)
 - [ ] `onnx-std`: Umbrella crate, `onnx_std::load()` / `onnx_std::save()`
 - [ ] Basic round-trip test: load .onnx → save .onnx → binary identical
 
@@ -1418,7 +1418,7 @@ onnx-std/                          # Workspace root
 - [x] `onnx-version-converter`: Framework + adapter registration
 - [x] `onnx-version-converter`: Initial core adapter (Reshape v5/v13 → v14) + schema-compatible bumps
 - [x] Custom op registration API
-- [ ] Shape inference integration (wrap `onnx-runtime-shape-inference`)
+- [ ] Shape inference integration (wrap `nxrt-shape-inference`)
 - [ ] `onnx-std-python`: PyO3 bindings
 - [ ] `onnx-cli`: `onnx convert`, `onnx diff` commands
 - [ ] Benchmark: load time vs Python `onnx.load()` on large models

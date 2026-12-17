@@ -7,8 +7,8 @@ const MIN_TEXTPROTO_FIXTURES: usize = 200;
 const SENTINEL_FIXTURES: &[&str] = &[
     "crates/nxrt-engine/tests/fixtures/model-package-cpu/cpu/model.onnx.textproto",
     "crates/nxrt-metadata/tests/fixtures/validator_package/identity.onnx.textproto",
-    "crates/onnx-runtime-ep-cuda-plugin/tests/fixtures/unique_all_outputs/model.onnx.textproto",
-    "crates/onnx-runtime-session/tests/fixtures/bert_toy/model.onnx.textproto",
+    "crates/nxrt-ep-cuda-plugin/tests/fixtures/unique_all_outputs/model.onnx.textproto",
+    "crates/nxrt-session/tests/fixtures/bert_toy/model.onnx.textproto",
     "tests/fixtures/onnx_genai_workflows/diffusion/denoiser/model.onnx.textproto",
     "tests/fixtures/tiny-llm/model.onnx.textproto",
 ];

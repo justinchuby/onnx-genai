@@ -4,7 +4,7 @@ use crate::{
     Result,
     builder::{Input, Module, OpBuilder, Value},
 };
-use onnx_runtime_ir::{Attribute, DataType, TensorData};
+use nxrt_ir::{Attribute, DataType, TensorData};
 pub struct CompressionQueryBoundaries {
     layout: CompressionCountLayout,
 }

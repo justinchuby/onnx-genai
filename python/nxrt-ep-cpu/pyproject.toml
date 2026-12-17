@@ -1,7 +1,7 @@
 # nxrt-ep-cpu — packaging for the ORT plugin-EP (CPU) shared library.
 #
-# The wheel bundles the compiled `onnx-runtime-ep-cpu-plugin` cdylib
-# (`libonnx_runtime_ep_cpu_plugin.{so,dll,dylib}`), which exports the ORT
+# The wheel bundles the compiled `nxrt-ep-cpu-plugin` cdylib
+# (`libnxrt_ep_cpu_plugin.{so,dll,dylib}`), which exports the ORT
 # plugin-EP C ABI (`CreateEpFactories` / `ReleaseEpFactory`). It is NOT a PyO3
 # extension, so we build it with plain cargo (see setup.py) and vendor the
 # shared library as package data. A thin pure-Python `__init__` exposes
@@ -64,6 +64,6 @@ skip = "*-musllinux_*"
 test-command = 'python {package}/check_wheel.py'
 
 [tool.cibuildwheel.linux]
-# manylinux container needs libclang (bindgen, via onnx-runtime-ort-sys) and Rust.
+# manylinux container needs libclang (bindgen, via nxrt-ort-sys) and Rust.
 before-all = "dnf install -y clang-devel && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal"
 environment = { PATH = "$HOME/.cargo/bin:$PATH" }

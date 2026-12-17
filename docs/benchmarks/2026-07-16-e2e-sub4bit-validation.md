@@ -90,7 +90,7 @@ formats executed.
    export.
 
 3. **Runtime shape inference is missing for both quantized matmuls.**
-   `onnx-runtime-shape-inference` has no rules for
+   `nxrt-shape-inference` has no rules for
    `BlockQuantizedMatMul` or `MatMulNBits`, so Mobius models with unresolved
    intermediate shapes fail at execution (`Y ... got []`). The script
    temporarily registers the shared rule `A.shape[..-1] + [N]`, then restores

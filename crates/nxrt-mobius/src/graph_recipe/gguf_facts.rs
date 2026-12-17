@@ -1,7 +1,7 @@
 //! Selected, bounded graph facts from the canonical GGUF header index. Neither
 //! tensor payloads nor unrequested tokenizer vocabularies are copied here.
 use crate::{MobiusError, Result};
-use onnx_runtime_loader::{GgufIndex, GgufMetadataValue, GgufTensorMetadata};
+use nxrt_loader::{GgufIndex, GgufMetadataValue, GgufTensorMetadata};
 use serde_json::{Map, Number, Value};
 use std::collections::HashSet;
 
@@ -280,7 +280,7 @@ pub fn gguf_graph_facts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_runtime_loader::gguf_index;
+    use nxrt_loader::gguf_index;
     use std::collections::BTreeMap;
     const LIMITS: FactLimits = FactLimits {
         max_values: 128,

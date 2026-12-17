@@ -1,6 +1,7 @@
 //! Source-authored turn-based program. Every neural stage is an ordinary invoke;
 //! quanta commit explicit session carries through the universal interpreter.
 use anyhow::{Context, Result};
+use nxrt_ir::Graph;
 use nxrt_metadata::*;
 use nxrt_mobius::{
     gguf::{
@@ -11,7 +12,6 @@ use nxrt_mobius::{
         audio_codec::BuiltAudioCodec, causal_audio::BuiltCausalAudio, depthformer::BuiltDepthformer,
     },
 };
-use onnx_runtime_ir::Graph;
 use std::collections::{BTreeMap, BTreeSet};
 
 fn tensor(dtype: &str, shape: &[i64]) -> TensorContract {

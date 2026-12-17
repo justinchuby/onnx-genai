@@ -79,7 +79,7 @@ fn vram_budget_bytes() -> u64 {
 
 struct Run {
     token_ids: Vec<u32>,
-    stats: onnx_runtime_ep_api::offload::GlobalOffloadStats,
+    stats: nxrt_ep_api::offload::GlobalOffloadStats,
     elapsed: Duration,
 }
 
@@ -92,12 +92,12 @@ fn decode_once(dir: &std::path::Path, budget: u64, capture: bool) -> anyhow::Res
         std::env::set_var("ONNX_GENAI_EP", "cuda");
         // Managed no-spill comes from the explicit byte vram_limit below, not the
         // env offload knobs — clear them so this measures the #716 path only.
-        std::env::remove_var(onnx_runtime_ep_api::offload::WEIGHT_OFFLOAD_ENV);
-        std::env::remove_var(onnx_runtime_ep_api::offload::WEIGHT_OFFLOAD_DEVICE_BYTES_ENV);
+        std::env::remove_var(nxrt_ep_api::offload::WEIGHT_OFFLOAD_ENV);
+        std::env::remove_var(nxrt_ep_api::offload::WEIGHT_OFFLOAD_DEVICE_BYTES_ENV);
         // Force capture ON/OFF explicitly; `_explicit` honors an explicit 0.
         std::env::set_var("ONNX_GENAI_CUDA_GRAPH", if capture { "1" } else { "0" });
     }
-    onnx_runtime_ep_cuda::reset_global_offload_stats();
+    nxrt_ep_cuda::reset_global_offload_stats();
 
     let load = Engine::from_dir(
         dir,
@@ -142,7 +142,7 @@ fn decode_once(dir: &std::path::Path, budget: u64, capture: bool) -> anyhow::Res
         }
     };
     let elapsed = start.elapsed();
-    let stats = onnx_runtime_ep_cuda::global_offload_stats();
+    let stats = nxrt_ep_cuda::global_offload_stats();
     Ok(Some(Run {
         token_ids: result.token_ids.as_slice().to_vec(),
         stats,
@@ -179,7 +179,7 @@ fn offloaded_decode_is_token_identical_with_capture_off_and_on() -> anyhow::Resu
     let Some(dir) = model_dir() else {
         return Ok(());
     };
-    if let Err(error) = onnx_runtime_ep_cuda::CudaExecutionProvider::new(0) {
+    if let Err(error) = nxrt_ep_cuda::CudaExecutionProvider::new(0) {
         eprintln!("skipping stable-VA capture+offload e2e: CUDA unavailable: {error}");
         return Ok(());
     }

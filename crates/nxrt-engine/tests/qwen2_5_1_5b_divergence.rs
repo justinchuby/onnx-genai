@@ -206,7 +206,7 @@ fn qwen2_5_1_5b_native_cuda_matches_acc1_fp32_oracle() -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    if let Err(error) = onnx_runtime_ep_cuda::CudaExecutionProvider::new(0) {
+    if let Err(error) = nxrt_ep_cuda::CudaExecutionProvider::new(0) {
         eprintln!("skipping Qwen2.5-1.5B divergence lock: CUDA unavailable: {error}");
         return Ok(());
     }
@@ -253,7 +253,7 @@ fn qwen2_5_1_5b_benchmark_prompt_native_cuda_matches_acc1_fp32_oracle() -> anyho
         );
         return Ok(());
     }
-    if let Err(error) = onnx_runtime_ep_cuda::CudaExecutionProvider::new(0) {
+    if let Err(error) = nxrt_ep_cuda::CudaExecutionProvider::new(0) {
         eprintln!("skipping Qwen2.5-1.5B benchmark divergence lock: CUDA unavailable: {error}");
         return Ok(());
     }

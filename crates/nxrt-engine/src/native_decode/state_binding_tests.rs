@@ -1,13 +1,13 @@
 //! Real Native state participants: nonzero typed seed, low rank, bounded replace
 //! and token KV append together. This is an ABI fixture, not a Qwen4 model.
 use super::*;
+use nxrt_ir::{Attribute, Graph};
 use nxrt_metadata::{
     BatchLayout, DecoderStateGroup, DecoderStateInitializer, DecoderStatePort, LiteralValue,
     LoopStatePair, ScalarValue, ShapeRecurrence, StateAliasing, StateKind, StateUpdate,
     TensorContract, TensorDimension,
 };
 use nxrt_mobius::builder::{GraphBuilder, Input, Limits};
-use onnx_runtime_ir::{Attribute, Graph};
 fn build_graph() -> anyhow::Result<Graph> {
     build_graph_with_width_control(false)
 }
@@ -312,7 +312,7 @@ fn native_from_io(io: DecoderAbi) -> anyhow::Result<NativeDecodeSession> {
     let session = InferenceSession::builder()
         .model_graph(
             build_graph()?,
-            Arc::new(onnx_runtime_loader::WeightStore::default()),
+            Arc::new(nxrt_loader::WeightStore::default()),
         )
         .device(DevicePreference::Cpu)
         .option("optimization", "none")
@@ -470,7 +470,7 @@ fn native_bounded_state_full_snapshot_and_accepted_prefix_zero_partial_all_resto
 #[test]
 fn native_typed_state_portable_import_keeps_i64_and_bounded_extent_and_rejects_corruption_then_retry()
 -> anyhow::Result<()> {
-    use onnx_runtime_memory_api::Tier;
+    use nxrt_memory_api::Tier;
     let mut n = native()?;
     n.decode(&[2, 3, 4], 0)?;
     let snapshot = n.snapshot_past()?;

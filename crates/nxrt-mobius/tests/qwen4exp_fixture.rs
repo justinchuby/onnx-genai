@@ -4,8 +4,8 @@ mod fixture {
     include!("support/qwen4exp_fixture.rs");
 }
 use fixture::SyntheticQwen4Fixture;
+use nxrt_loader::{GgufMetadataValue as M, gguf_index};
 use nxrt_mobius::gguf::qwen4exp_facts::{FactLimits, MixerRoles, Qwen4ExpDefinition};
-use onnx_runtime_loader::{GgufMetadataValue as M, gguf_index};
 fn limits() -> FactLimits {
     FactLimits {
         max_layers: 4,

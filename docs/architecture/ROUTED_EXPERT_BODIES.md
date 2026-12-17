@@ -95,7 +95,7 @@ external-KV, workflow and expert-body creation. Empty options preserve backend
 settings; keys and values must be UTF-8 without NUL and keys must be unique.
 
 ```rust
-use onnx_runtime_ep_api::abi::PluginSessionOptions;
+use nxrt_ep_api::abi::PluginSessionOptions;
 let options = PluginSessionOptions::new([
     ("ep.mlx.cache_limit_bytes".into(), "536870912".into()),
 ])?;
@@ -138,9 +138,9 @@ workspace pool; it does not replace the Host provider used by the plugin.
 
 ```rust
 use std::{path::PathBuf, sync::Arc};
-use onnx_runtime_ep_api::{ExpertPlacementPolicy, Result};
-use onnx_runtime_ep_cpu::CpuExecutionProvider;
-use onnx_runtime_session::{HostPluginPlacement, NativePluginSpec, PluginExecutionProvider};
+use nxrt_ep_api::{ExpertPlacementPolicy, Result};
+use nxrt_ep_cpu::CpuExecutionProvider;
+use nxrt_session::{HostPluginPlacement, NativePluginSpec, PluginExecutionProvider};
 
 fn place_expert_one(
     host: &Arc<CpuExecutionProvider>,
@@ -443,7 +443,7 @@ nested If captures, actual target invocation and stable compile counts.
 
 ```sh
 NXRT_MLX_PLUGIN_PATH=/path/to/libonnxruntime_mlx_ep.dylib \
-  cargo test -p onnx-runtime-session --lib \
+  cargo test -p nxrt-session --lib \
   executor::native_graph_tests::mlx_routed_dispatch_matches_original_grouped_matmul_source \
   -- --ignored --exact --test-threads=1
 ```
@@ -471,7 +471,7 @@ fresh trace path:
 ```sh
 NXRT_MLX_PLUGIN_PATH=/path/to/libonnxruntime_mlx_ep.dylib \
 ONNXRUNTIME_EP_MLX_TRACE=/tmp/fresh-expert-imports.json \
-  cargo test -p onnx-runtime-session --lib \
+  cargo test -p nxrt-session --lib \
   executor::native_graph_tests::expert_dispatch_fixture::source_import_tests::placed_mlx_experts_reuse_certified_sources_across_routes_and_mapping_owners \
   -- --ignored --exact --test-threads=1
 ```
@@ -497,7 +497,7 @@ grouped-projection and routed-MoE fusions with generic optimization disabled.
 ```sh
 NXRT_MLX_PLUGIN_PATH=/path/to/libonnxruntime_mlx_ep.dylib \
 ONNXRUNTIME_EP_MLX_TRACE=/tmp/fresh-loaded-expert-imports.json \
-  cargo test -p onnx-runtime-session --lib \
+  cargo test -p nxrt-session --lib \
   executor::native_graph_tests::expert_dispatch_fixture::loaded_source_tests::loaded_external_moe_runs_placed_mlx_experts_and_reuses_source_views \
   -- --ignored --exact --test-threads=1
 ```
@@ -598,7 +598,7 @@ The explicit choice requires Native support and rejects an ORT backend selection
 ```rust
 use nxrt_engine::{EngineConfig, EngineDecodeBackend, NativeDecodeDevice,
     NativePluginHostArenaCapacities};
-use onnx_runtime_ep_api::{CapacityRange, ExpertCachePolicy};
+use nxrt_ep_api::{CapacityRange, ExpertCachePolicy};
 
 let config = EngineConfig {
     decode_backend: EngineDecodeBackend::Native,

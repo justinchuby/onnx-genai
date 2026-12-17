@@ -62,9 +62,9 @@ use nxrt_bench::decode_gap::{
 use nxrt_bench::model_io::{
     F16_EPSILON, build_arm, build_inputs, build_ort_inputs, compare_outputs, parse_shape,
 };
+use nxrt_ep_cpu::{dispatch_ledger, task_runtime};
 use nxrt_ort::{Environment, Session, SessionOptions, ep_selection};
-use onnx_runtime_ep_cpu::{dispatch_ledger, task_runtime};
-use onnx_runtime_session::InferenceSession;
+use nxrt_session::InferenceSession;
 
 /// The native CPU EP's decode-pool width knob, read once into a `OnceLock` by
 /// the EP, so it must be set before the first session is built.
@@ -476,7 +476,7 @@ fn run_native_arm(args: &Args, label: &str) -> Result<ArmResult> {
     let mut phases = PhaseCensus::new(args.census_phases);
     phases.mark("process-start");
     let runtime_config = nxrt_runtime_config::runtime_config();
-    let runtime_policy = onnx_runtime_session::SessionRuntimePolicy::default()
+    let runtime_policy = nxrt_session::SessionRuntimePolicy::default()
         .with_require_cuda(runtime_config.require_cuda)
         .with_log_growing_symbols(runtime_config.log_growing_symbols);
     let mut sessions = (0..args.sessions.max(1))
@@ -614,7 +614,7 @@ fn run_native_arm(args: &Args, label: &str) -> Result<ArmResult> {
 fn run_concurrent_native(
     args: &Args,
     sessions: Vec<InferenceSession>,
-    owned_inputs: Vec<(String, onnx_runtime_session::Tensor)>,
+    owned_inputs: Vec<(String, nxrt_session::Tensor)>,
 ) -> Result<ArmResult> {
     use std::sync::{Arc, Barrier};
 
@@ -718,7 +718,7 @@ fn build_timed_inputs(
     session: &InferenceSession,
     model: &std::path::Path,
     override_shape: Option<&[usize]>,
-) -> Result<Vec<(String, onnx_runtime_session::Tensor)>> {
+) -> Result<Vec<(String, nxrt_session::Tensor)>> {
     let environment = Environment::new("bench-decode-gap-inputs")?;
     let options =
         SessionOptions::with_execution_provider(ep_selection("cpu")).with_intra_op_threads(1);

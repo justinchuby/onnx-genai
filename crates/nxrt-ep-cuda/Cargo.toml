@@ -1,0 +1,88 @@
+[package]
+name = "nxrt-ep-cuda"
+description = "CUDA execution provider for the ONNX runtime using dynamically loaded NVIDIA libraries and NVRTC kernels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["onnx", "cuda", "execution-provider", "cublaslt", "runtime"]
+categories = ["science", "hardware-support"]
+
+[features]
+default = ["cuda-13000"]
+# Forwarded so the device-memory crate is built for the same target as the
+# kernels that allocate from it.
+cuda = ["nxrt-cuda-memory/cuda"]
+cuda-12060 = [
+    "cudarc/cuda-12060",
+    "nxrt-cuda-version-guard/cuda-12060",
+    "nxrt-cuda-memory/cuda-12060",
+]
+cuda-12080 = [
+    "cudarc/cuda-12080",
+    "nxrt-cuda-version-guard/cuda-12080",
+    "nxrt-cuda-memory/cuda-12080",
+]
+cuda-12090 = [
+    "cudarc/cuda-12090",
+    "nxrt-cuda-version-guard/cuda-12090",
+    "nxrt-cuda-memory/cuda-12090",
+]
+cuda-13000 = [
+    "cudarc/cuda-13000",
+    "nxrt-cuda-version-guard/cuda-13000",
+    "nxrt-cuda-memory/cuda-13000",
+]
+# Opt-in for real CUDA integration tests. Without this feature they are reported as ignored.
+# Enables this crate's test-only CUDA hooks, including the isolated capture-error
+# reset, and forwards to nxrt-cuda-memory so its `gpu-tests`-gated APIs
+# (e.g. `CudaVmmAllocator::install_driver_faults`, used by `weight_paging.rs`
+# fault-injection tests) compile only for the explicit GPU-test contract.
+gpu-tests = ["nxrt-cuda-memory/gpu-tests"]
+
+[dependencies]
+nxrt-memory-api = { workspace = true }
+nxrt-ir = { workspace = true }
+nxrt-ep-api = { path = "../nxrt-ep-api", version = "=0.1.0-dev.6", default-features = false }
+nxrt-ep-ops = { workspace = true }
+nxrt-virtual-memory = { workspace = true }
+nxrt-cuda-memory = { path = "../nxrt-cuda-memory", version = "=0.1.0-dev.6", default-features = false }
+nxrt-memory-governor = { workspace = true }
+nxrt-ep-cpu = { workspace = true }
+nxrt-optimizer = { workspace = true }
+nxrt-quantization = { workspace = true }
+thiserror = { workspace = true }
+half = { workspace = true }
+libloading = { workspace = true }
+arc-swap = { workspace = true }
+# Canonical CUDA runtime (`cudart`) library-name table and compile-time CUDA
+# version guard live here, shared with `nxrt-ort` so the two loaders can
+# never drift (issue #1180). Enabling `cuda` enforces that exactly one `cuda-*`
+# feature is selected without needing a separate unused build-dependency.
+nxrt-cuda-version-guard = { path = "../nxrt-cuda-version-guard", version = "=0.1.0-dev.6", features = ["cuda"] }
+
+# cudarc: pure-Rust CUDA bindings (docs/architecture/ORT2.md §15.2). `dynamic-loading` means
+# `cargo build` needs NO CUDA toolkit — the driver and cuBLASLt are dlopen'd at
+# runtime. `f16` pulls in `half` for f16/bf16 GEMM. Select exactly one CUDA API
+# version with this crate's `cuda-*` features; the default is CUDA 13.0.
+# `cudnn` adds the library-first softmax/reduce/conv/pool backend; it is also
+# dlopen'd and is not required until a cuDNN-backed op is invoked.
+# `nvrtc` compiles the fused attention softmax kernel from a CUDA-C source
+# string to PTX at runtime (libnvrtc dlopen'd), preserving the no-build-time-
+# toolkit property.
+[dependencies.cudarc]
+version = "0.19"
+default-features = false
+features = ["std", "driver", "cublaslt", "cudnn", "nvrtc", "f16", "dynamic-loading"]
+
+[dev-dependencies]
+nxrt-loader = { workspace = true }
+nxrt-quantization = { workspace = true, features = ["test-conformance"] }
+nxrt-einsum-conformance = { workspace = true }
+nxrt-shape-inference = { workspace = true }
+nxrt-cuda-memory = { path = "../nxrt-cuda-memory", version = "=0.1.0-dev.6", default-features = false }
+nxrt-memory-governor = { workspace = true }
+nxrt-paged-attention-conformance = { path = "../nxrt-paged-attention-conformance", version = "=0.1.0-dev.6" }
+
+[lints]
+workspace = true

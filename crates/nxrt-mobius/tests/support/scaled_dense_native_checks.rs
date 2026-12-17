@@ -1,9 +1,9 @@
 // Original scaled dense GGUF, independent RMS scalar and actual Native arrays.
 use nxrt_mobius::gguf::{self, BuildOptions};
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{KeyedWeightFile, OpenedWeightSource};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_ir::DataType;
+use nxrt_loader::{KeyedWeightFile, OpenedWeightSource};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 #[allow(dead_code)] // Shared scalar fixture exposes features used by other profiles.
 mod oracle {
@@ -70,7 +70,7 @@ fn check(authored: ScaledDenseSource, export: bool) {
         .admit_and_map(admission.clone(), || Ok(()))
         .unwrap();
     let index = source.gguf_index().unwrap();
-    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+    let admitted_group = nxrt_loader::AdmittedGgufGroup::from_sources(
         std::slice::from_ref(&source),
         1,
         source.bytes().len(),
@@ -101,7 +101,7 @@ fn check(authored: ScaledDenseSource, export: bool) {
             .graph
             .initializers()
             .iter()
-            .filter(|(_, weight)| matches!(weight, onnx_runtime_ir::WeightRef::Unresolved { .. }))
+            .filter(|(_, weight)| matches!(weight, nxrt_ir::WeightRef::Unresolved { .. }))
             .map(|(id, _)| built.graph.value(*id).name.clone().unwrap())
             .collect::<std::collections::BTreeSet<_>>();
         let mut expected_sources = index
@@ -352,10 +352,10 @@ fn granite_minicpm_original_scaling_full_arrays_cache_embeddings_and_source_owne
 }
 #[test]
 fn granite_minicpm_original_scaling_facts_roles_and_nonfinite_refuse_then_mapped_retry() {
-    use onnx_runtime_loader::GgufMetadataValue as M;
+    use nxrt_loader::GgufMetadataValue as M;
     let source = ScaledDenseSource::cohorts().remove(0);
     let bytes = source.bytes();
-    let mut index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+    let mut index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
     for (field, value, diagnostic) in [
         ("granite.embedding_scale", M::Bool(true), "numeric scalar"),
         ("granite.embedding_scale", M::Float64(f64::MAX), "Float32"),
@@ -420,7 +420,7 @@ fn granite_minicpm_original_scaling_facts_roles_and_nonfinite_refuse_then_mapped
     head.2 = vec![6, 24];
     head.3.truncate(6 * 24 * 4);
     let bytes = trimmed.bytes();
-    let index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+    let index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
     let error = gguf::inspect_headers(&index, options(false), None)
         .err()
         .unwrap();

@@ -1,6 +1,6 @@
 // Test-only ordinary decoder: explicit provenance, real low-rank source, no map.
 use anyhow::Context;
-use onnx_runtime_loader::proto::onnx;
+use nxrt_loader::proto::onnx;
 use prost::Message;
 use serde_json::json;
 use std::path::Path;
@@ -46,9 +46,9 @@ pub fn build(root: &Path, source: &Path) -> anyhow::Result<FixtureTokens> {
             .as_str()
             .context("fixture requires its declared ONNX artifact")?
             .to_owned();
-    let bytes = onnx_runtime_loader::read_model_binary(
+    let bytes = nxrt_loader::read_model_binary(
         root.join(&artifact),
-        &onnx_runtime_loader::OnnxLoadLimits::default(),
+        &nxrt_loader::OnnxLoadLimits::default(),
     )?;
     let mut model = onnx::ModelProto::decode(bytes.as_slice())?;
     let graph = model.graph.as_mut().context("fixture has no graph")?;

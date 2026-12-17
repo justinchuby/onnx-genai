@@ -3481,7 +3481,7 @@ fn multiple_native_cpu_workers_have_distinct_physical_slots() {
 
 #[cfg(feature = "native-backend")]
 pub(crate) fn external_weight_mtp_worker_fixture() -> tempfile::TempDir {
-    use onnx_runtime_loader::proto::onnx;
+    use nxrt_loader::proto::onnx;
     use prost::Message;
     let source =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-mtp-full");
@@ -3501,9 +3501,9 @@ pub(crate) fn external_weight_mtp_worker_fixture() -> tempfile::TempDir {
         metadata.replace("artifact: model.onnx.textproto", "artifact: model.onnx"),
     )
     .unwrap();
-    let bytes = onnx_runtime_loader::read_model_binary(
+    let bytes = nxrt_loader::read_model_binary(
         source.join("model.onnx.textproto"),
-        &onnx_runtime_loader::OnnxLoadLimits::default(),
+        &nxrt_loader::OnnxLoadLimits::default(),
     )
     .unwrap();
     let mut model = onnx::ModelProto::decode(bytes.as_slice()).unwrap();
@@ -3580,7 +3580,7 @@ pub(crate) fn explicit_native_mtp_worker_config(path: &std::path::Path) -> Engin
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_parallel_shared_host_quota_rolls_back_failed_model_and_same_load_retries() {
     use nxrt_engine::MemoryAuthorityProvider;
-    use onnx_runtime_memory_api::Tier;
+    use nxrt_memory_api::Tier;
     let package = external_weight_mtp_worker_fixture();
     let path = package.path().to_path_buf();
     let spec = |id: &str, eager| ModelSpec {
@@ -3617,7 +3617,7 @@ async fn native_parallel_shared_host_quota_rolls_back_failed_model_and_same_load
             .external_capacities
             .iter()
             .any(
-                |allocation| allocation.role == onnx_runtime_memory_api::MemoryRole::Weights
+                |allocation| allocation.role == nxrt_memory_api::MemoryRole::Weights
                     && allocation.bytes > 0
             ),
         "the explicit canonical MTP loader must own real governed CPU Weights, not merely pool metadata"

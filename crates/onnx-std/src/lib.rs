@@ -8,8 +8,8 @@
 //!
 //! `onnx-std` does **not** define its own IR. Per ONNX_RS §4.1 ("Shared Crate"),
 //! the `Graph` / `Node` / `Value` / `Tensor` / `WeightRef` types are reused
-//! verbatim from [`onnx_runtime_ir`], and the protobuf parse/encode stack is
-//! reused from [`onnx_runtime_loader`]. `onnx-std` is the *standard-library*
+//! verbatim from [`nxrt_ir`], and the protobuf parse/encode stack is
+//! reused from [`nxrt_loader`]. `onnx-std` is the *standard-library*
 //! layer on top: ergonomic model I/O, a human-readable text format, and a
 //! checker — the concerns the design assigns to the ONNX library rather than the
 //! inference runtime.
@@ -17,8 +17,8 @@
 //! ```text
 //! onnx-std  ──(standard lib: load/save/print/check)
 //!    │
-//!    └─ depends on ─▶ onnx-runtime-ir      (shared Graph/Node/Value IR)
-//!    └─ depends on ─▶ onnx-runtime-loader  (protobuf serde + weight mmap)
+//!    └─ depends on ─▶ nxrt-ir      (shared Graph/Node/Value IR)
+//!    └─ depends on ─▶ nxrt-loader  (protobuf serde + weight mmap)
 //! ```
 //!
 //! ## What this wave covers
@@ -83,8 +83,8 @@ pub use model::{
 // Re-export the shared IR and the metadata/weight types so downstream users can
 // build and inspect models without depending on the runtime crates directly
 // (ONNX_RS §4.1: the IR is shared, not re-defined here).
-pub use onnx_runtime_ir as ir;
-pub use onnx_runtime_loader::{ModelMetadata, WeightStore};
+pub use nxrt_ir as ir;
+pub use nxrt_loader::{ModelMetadata, WeightStore};
 
 pub use check::{OnnxChecker, Severity, ValidationResult, ValidationRule, Violation};
 pub use codec::{Json, Text, TextCodec, TextProto};

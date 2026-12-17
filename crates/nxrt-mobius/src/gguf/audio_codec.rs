@@ -8,7 +8,7 @@ use crate::{
     models::audio_codec::{AudioCodec, BuiltAudioCodec},
     nn::SlidingWindowMask,
 };
-use onnx_runtime_loader::{AdmittedGgufGroup, GgufMetadataValue as M};
+use nxrt_loader::{AdmittedGgufGroup, GgufMetadataValue as M};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy)]

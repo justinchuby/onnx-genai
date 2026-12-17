@@ -1,8 +1,8 @@
 //! Construct a graph from complete GGUF header prefixes and declared full file lengths.
 //! This does not load weight payloads or execute the model.
+use nxrt_ir::DataType;
+use nxrt_loader::{GgufMemberHeader, gguf_group_index};
 use nxrt_mobius::gguf::{self, BuildOptions};
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{GgufMemberHeader, gguf_group_index};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1).collect::<Vec<_>>();
     let mut cpu_plan = false;
@@ -86,7 +86,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect();
     let group = gguf_group_index(members).map_err(|source| {
-        onnx_runtime_loader::LoaderError::OpenedSourceValidation {
+        nxrt_loader::LoaderError::OpenedSourceValidation {
             label: format!(
                 "GGUF header prefixes [{}]",
                 args.chunks_exact(2)
@@ -125,7 +125,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Unresolved original weights remain declarations: no initializer resolver,
         // payload mapping, session compilation, or model execution is involved.
         let mut passes = Vec::new();
-        for pass in onnx_runtime_ep_cpu::optimizer::cpu_optimization_passes() {
+        for pass in nxrt_ep_cpu::optimizer::cpu_optimization_passes() {
             let name = pass.name().to_owned();
             pass.run(model.graph_mut(), &Default::default())
                 .map_err(|errors| format!("header-only CPU rewrite pass {name:?} failed: {errors:?}; inspect the declared graph and pass diagnostics"))?;
@@ -145,7 +145,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     | "BlockQuantizedMatMul"
                     | "SoftmaxFirstRoutedMoE"
             ) {
-                let describe = |id: onnx_runtime_ir::ValueId| {
+                let describe = |id: nxrt_ir::ValueId| {
                     let value = model.graph().value(id);
                     serde_json::json!({"name":value.name,"dtype":format!("{:?}",value.dtype()),"shape":format!("{:?}",value.tensor_shape()),"initializer":model.graph().initializers().contains_key(&id)})
                 };
@@ -155,7 +155,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .attributes
                     .iter()
                     .filter_map(|(name, value)| {
-                        use onnx_runtime_ir::Attribute;
+                        use nxrt_ir::Attribute;
                         let value = match value {
                             Attribute::Int(v) => serde_json::json!(v),
                             Attribute::Ints(v) => serde_json::json!(v),
@@ -186,12 +186,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// Select a candidate region using source node identities, derive its complete
 /// boundary, and pass it through the same closure check used by tensor bodies.
 fn inspect_body(
-    source: &onnx_runtime_ir::Graph,
+    source: &nxrt_ir::Graph,
     range: std::ops::RangeInclusive<u32>,
     plugin: Option<std::path::PathBuf>,
     dimensions: Vec<(String, usize, usize)>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use onnx_runtime_ir::{Graph, ValueId};
+    use nxrt_ir::{Graph, ValueId};
     use std::collections::{BTreeMap, BTreeSet, HashSet};
 
     let order = source.topological_order()?;
@@ -238,14 +238,12 @@ fn inspect_body(
             .filter(|id| {
                 !matches!(
                     region.initializers().get(id),
-                    Some(onnx_runtime_ir::WeightRef::Inline(_))
+                    Some(nxrt_ir::WeightRef::Inline(_))
                 )
             })
             .collect();
         region.set_inputs(runtime_inputs);
-        region.retain_initializers(|_, weight| {
-            matches!(weight, onnx_runtime_ir::WeightRef::Inline(_))
-        });
+        region.retain_initializers(|_, weight| matches!(weight, nxrt_ir::WeightRef::Inline(_)));
         return compile_region(region, plugin, dimensions);
     }
     let describe = |graph: &Graph, id: ValueId| {
@@ -288,12 +286,12 @@ fn inspect_body(
 }
 
 fn compile_region(
-    region: onnx_runtime_ir::Graph,
+    region: nxrt_ir::Graph,
     plugin: std::path::PathBuf,
     dimensions: Vec<(String, usize, usize)>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use onnx_runtime_ep_cpu::CpuExecutionProvider;
-    use onnx_runtime_session::{InferenceSession, PluginExecutionProvider};
+    use nxrt_ep_cpu::CpuExecutionProvider;
+    use nxrt_session::{InferenceSession, PluginExecutionProvider};
     use std::sync::Arc;
 
     if std::env::var("NXRT_DRIFT_COMPILE_PARTITION").as_deref() != Ok("1") {
@@ -301,13 +299,13 @@ fn compile_region(
     }
     let nodes = region.nodes().len();
     let provider = PluginExecutionProvider::new(
-        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
+        nxrt_session::plugin_interop::NativePluginSpec::host(
             plugin,
             Some("ml_drift:metal".into()),
             "ml_drift",
             "metal",
             Default::default(),
-            onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive,
+            nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
         )?,
         Arc::new(CpuExecutionProvider::new()?),
     )?;
@@ -322,12 +320,12 @@ fn compile_region(
     let partitions = graph
         .nodes()
         .values()
-        .filter(|node| onnx_runtime_session::plugin_interop::is_plugin_fused_node(node))
+        .filter(|node| nxrt_session::plugin_interop::is_plugin_fused_node(node))
         .count();
     let deferred_shapes: Vec<_> = graph
         .nodes()
         .values()
-        .filter_map(onnx_runtime_session::plugin_interop::plugin_shape_graph)
+        .filter_map(nxrt_session::plugin_interop::plugin_shape_graph)
         .flat_map(|body| {
             body.topological_order()
                 .into_iter()

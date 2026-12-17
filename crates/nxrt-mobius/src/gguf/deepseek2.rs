@@ -15,7 +15,7 @@ use crate::models::sequential_hybrid::{
     MlaSources, SequentialHybrid,
 };
 use crate::nn::{Activation, ExpertActivation, RouterScore};
-use onnx_runtime_loader::GgufIndex;
+use nxrt_loader::GgufIndex;
 
 pub(super) fn supports(arch: &str) -> bool {
     matches!(arch, "deepseek2" | "mistral4" | "minicpm3" | "plm")

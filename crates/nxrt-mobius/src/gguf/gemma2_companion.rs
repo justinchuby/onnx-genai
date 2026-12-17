@@ -4,7 +4,7 @@ use super::{
     dense::{layer_integer, number, scalar},
 };
 use crate::{MobiusError, Result, component::TensorBinding};
-use onnx_runtime_loader::GgufIndex;
+use nxrt_loader::GgufIndex;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 struct Facts {

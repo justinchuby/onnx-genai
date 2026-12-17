@@ -652,7 +652,7 @@ mod admission_tests {
     #[test]
     fn i32_max_owners_are_refused_by_real_host_backing_before_additional_workers() {
         use nxrt_engine::MemoryAuthorityProvider;
-        use onnx_runtime_memory_api::Tier;
+        use nxrt_memory_api::Tier;
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-native-scalar-gqa");
         let mut config = nxrt_engine::EngineConfig {
@@ -736,7 +736,7 @@ mod admission_tests {
     #[test]
     fn native_partial_startup_joins_owner_and_releases_canonical_memory() {
         use nxrt_engine::MemoryAuthorityProvider;
-        use onnx_runtime_memory_api::Tier;
+        use nxrt_memory_api::Tier;
         let package = crate::tests::external_weight_mtp_worker_fixture();
         let path = package.path().to_path_buf();
         let config = crate::tests::explicit_native_mtp_worker_config(&path);
@@ -900,13 +900,13 @@ mod admission_tests {
             DriverFailure::from_engine_error(&backend).kind,
             DriverFailureKind::Internal
         );
-        let memory = anyhow::Error::new(onnx_runtime_memory_api::MemoryError::TierExhausted {
+        let memory = anyhow::Error::new(nxrt_memory_api::MemoryError::TierExhausted {
             tier: "host",
             requested: 4096,
             used: 8192,
             limit: 8192,
             available: 0,
-            role: onnx_runtime_memory_api::MemoryRole::Workspace { step_scoped: false },
+            role: nxrt_memory_api::MemoryRole::Workspace { step_scoped: false },
         })
         .context("prepare context-capped Native workspace");
         assert_eq!(
@@ -1010,13 +1010,13 @@ mod admission_tests {
             DriverFailure::from_engine_error(&memory_error).kind,
             DriverFailureKind::MemoryOverload
         );
-        let workspace_error: anyhow::Error = onnx_runtime_memory_api::MemoryError::TierExhausted {
+        let workspace_error: anyhow::Error = nxrt_memory_api::MemoryError::TierExhausted {
             tier: "device",
             requested: 4096,
             used: 8192,
             limit: 8192,
             available: 0,
-            role: onnx_runtime_memory_api::MemoryRole::Workspace { step_scoped: false },
+            role: nxrt_memory_api::MemoryRole::Workspace { step_scoped: false },
         }
         .into();
         assert_eq!(
@@ -1024,32 +1024,30 @@ mod admission_tests {
             DriverFailureKind::MemoryOverload
         );
         let mapped_physical_error: anyhow::Error =
-            onnx_runtime_memory_api::MemoryError::CapacityUnavailable {
+            nxrt_memory_api::MemoryError::CapacityUnavailable {
                 tier: "device",
                 requested: 4096,
                 available: 0,
-                role: onnx_runtime_memory_api::MemoryRole::Workspace { step_scoped: false },
+                role: nxrt_memory_api::MemoryRole::Workspace { step_scoped: false },
                 detail: "cuMemMap could not grow the physical handle pool".into(),
                 // Shaped the way the allocator actually reports this: the
                 // governor's refusal is carried whole, so classification must
                 // not depend on the wording of `detail`.
-                source: Some(Box::new(
-                    onnx_runtime_memory_api::MemoryError::TierExhausted {
-                        tier: "device",
-                        requested: 4096,
-                        used: 0,
-                        limit: 0,
-                        available: 0,
-                        role: onnx_runtime_memory_api::MemoryRole::Workspace { step_scoped: false },
-                    },
-                )),
+                source: Some(Box::new(nxrt_memory_api::MemoryError::TierExhausted {
+                    tier: "device",
+                    requested: 4096,
+                    used: 0,
+                    limit: 0,
+                    available: 0,
+                    role: nxrt_memory_api::MemoryRole::Workspace { step_scoped: false },
+                })),
             }
             .into();
         assert_eq!(
             DriverFailure::from_engine_error(&mapped_physical_error).kind,
             DriverFailureKind::MemoryOverload
         );
-        let invalid_error: anyhow::Error = onnx_runtime_memory_api::MemoryError::InvalidRequest {
+        let invalid_error: anyhow::Error = nxrt_memory_api::MemoryError::InvalidRequest {
             tier: "device",
             requested: 1,
             reason: "invalid allocation range",
@@ -1074,8 +1072,8 @@ mod admission_tests {
     #[test]
     fn actual_process_capacity_refusal_preserves_typed_source_and_memory_overload()
     -> anyhow::Result<()> {
-        use onnx_runtime_memory_api::{DeviceKey, MemoryError, MemoryRole, Tier};
-        use onnx_runtime_memory_governor::{
+        use nxrt_memory_api::{DeviceKey, MemoryError, MemoryRole, Tier};
+        use nxrt_memory_governor::{
             LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryLimits, ProcessMemoryManager,
         };
         let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
@@ -1198,7 +1196,7 @@ mod admission_tests {
         .expect("load declared audio decoder fixture");
         let directory = nxrt_model_io::PipelineModelDirectory::load_if_declared(
             &model_dir,
-            &onnx_runtime_loader::OnnxLoadLimits::default(),
+            &nxrt_loader::OnnxLoadLimits::default(),
         )
         .unwrap()
         .unwrap();

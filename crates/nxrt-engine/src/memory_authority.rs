@@ -1,12 +1,12 @@
 use std::{fmt, sync::Arc};
 
-use nxrt_scheduler::{GovernorSnapshot, ResourceLimit, TierSnapshot};
-use onnx_runtime_memory_api::{DeviceKey, MemoryError, MemoryRole, Tier};
-use onnx_runtime_memory_governor::{
+use nxrt_memory_api::{DeviceKey, MemoryError, MemoryRole, Tier};
+use nxrt_memory_governor::{
     HolderId, LeaseLedger, LedgerGovernor, MappedAllowance, MappedGrowthGrant, MappedGrowthMetrics,
     MappedHolderRegistration, MemoryAuthorityId, MemoryGovernor, MemoryLease, ProcessMemoryManager,
     ReclaimableMappedHolder,
 };
+use nxrt_scheduler::{GovernorSnapshot, ResourceLimit, TierSnapshot};
 
 /// Physical-device compatibility domain for a shared device memory authority.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -110,24 +110,21 @@ impl DeviceMemoryAuthority {
         self.governor.mapped_growth_metrics().unwrap_or_default()
     }
 
-    pub fn pause_reconfiguration(&self) -> onnx_runtime_memory_governor::LeaseLimitGuard<'_> {
+    pub fn pause_reconfiguration(&self) -> nxrt_memory_governor::LeaseLimitGuard<'_> {
         self.governor.ledger().pause_claims(Tier::Device)
     }
 
     pub fn pause_mapped_growth(
         &self,
-    ) -> Result<onnx_runtime_memory_governor::MappedGrowthOperationGuard, MemoryError> {
+    ) -> Result<nxrt_memory_governor::MappedGrowthOperationGuard, MemoryError> {
         self.governor.pause_mapped_growth()
     }
 
     pub fn trim_unmapped_bytes(&self, bytes: u64) -> anyhow::Result<u64> {
         #[cfg(feature = "native-cuda")]
         {
-            onnx_runtime_cuda_memory::virtual_memory::trim_physical_handle_pools(
-                self.authority_id(),
-                bytes,
-            )
-            .map_err(anyhow::Error::new)
+            nxrt_cuda_memory::virtual_memory::trim_physical_handle_pools(self.authority_id(), bytes)
+                .map_err(anyhow::Error::new)
         }
 
         #[cfg(not(feature = "native-cuda"))]
@@ -140,7 +137,7 @@ impl DeviceMemoryAuthority {
     pub fn releasable_unmapped_bytes(&self) -> u64 {
         #[cfg(feature = "native-cuda")]
         {
-            onnx_runtime_cuda_memory::virtual_memory::pooled_unmapped_bytes_for_authority(
+            nxrt_cuda_memory::virtual_memory::pooled_unmapped_bytes_for_authority(
                 self.authority_id(),
             )
         }
@@ -153,7 +150,7 @@ impl DeviceMemoryAuthority {
 
     #[cfg(feature = "native-cuda")]
     pub fn physical_pool_operation_gate(&self) -> std::sync::Arc<std::sync::RwLock<()>> {
-        onnx_runtime_cuda_memory::virtual_memory::physical_pool_authority_gate(self.authority_id())
+        nxrt_cuda_memory::virtual_memory::physical_pool_authority_gate(self.authority_id())
     }
 
     /// Lower the device limit after releasing any retained, unmapped CUDA
@@ -184,10 +181,7 @@ impl DeviceMemoryAuthority {
 }
 
 impl MemoryGovernor for DeviceMemoryAuthority {
-    fn pressure_registry(
-        &self,
-        tier: Tier,
-    ) -> Option<onnx_runtime_memory_governor::PressureRegistry> {
+    fn pressure_registry(&self, tier: Tier) -> Option<nxrt_memory_governor::PressureRegistry> {
         self.governor.pressure_registry(tier)
     }
 
@@ -208,7 +202,7 @@ impl MemoryGovernor for DeviceMemoryAuthority {
     fn try_reserve_range(
         &self,
         tier: Tier,
-        capacity: onnx_runtime_memory_governor::CapacityRange,
+        capacity: nxrt_memory_governor::CapacityRange,
         role: MemoryRole,
         holder: HolderId,
     ) -> Result<Option<MemoryLease>, MemoryError> {
@@ -411,10 +405,7 @@ impl EngineMemoryAccounting {
 }
 
 impl MemoryGovernor for EngineMemoryGovernor {
-    fn pressure_registry(
-        &self,
-        tier: Tier,
-    ) -> Option<onnx_runtime_memory_governor::PressureRegistry> {
+    fn pressure_registry(&self, tier: Tier) -> Option<nxrt_memory_governor::PressureRegistry> {
         self.governor(tier).pressure_registry(tier)
     }
 
@@ -435,7 +426,7 @@ impl MemoryGovernor for EngineMemoryGovernor {
     fn try_reserve_range(
         &self,
         tier: Tier,
-        capacity: onnx_runtime_memory_governor::CapacityRange,
+        capacity: nxrt_memory_governor::CapacityRange,
         role: MemoryRole,
         holder: HolderId,
     ) -> Result<Option<MemoryLease>, MemoryError> {
@@ -512,7 +503,7 @@ mod tests {
             payload: Mutex<Option<(Vec<u8>, MemoryLease)>>,
             calls: AtomicUsize,
         }
-        impl onnx_runtime_memory_governor::PressureResponder for Idle {
+        impl nxrt_memory_governor::PressureResponder for Idle {
             fn on_pressure(&self, tier: Tier, _want: u64) -> Result<u64, MemoryError> {
                 assert_eq!(tier, Tier::Host);
                 self.calls.fetch_add(1, Ordering::Relaxed);
@@ -543,7 +534,7 @@ mod tests {
                 .validate(second.authority_id(Tier::Host), Tier::Host)
                 .is_err()
         );
-        let responder: Arc<dyn onnx_runtime_memory_governor::PressureResponder> = idle.clone();
+        let responder: Arc<dyn nxrt_memory_governor::PressureResponder> = idle.clone();
         let _registration = registry.register(&responder).unwrap();
         let other = second
             .reserve(Tier::Host, 16, MemoryRole::KvCache, HolderId::new(2))
@@ -604,9 +595,9 @@ mod tests {
         let first = EngineMemoryGovernor::new(device.clone(), 100, 80);
         let second = EngineMemoryGovernor::new(device, 100, 80);
         let holder = HolderId::new(13);
-        let resources = onnx_runtime_ep_cpu::CpuMemoryResources::new(
-            onnx_runtime_ep_cpu::DerivedWeightMemory::governed(&first, holder).unwrap(),
-            onnx_runtime_ep_cpu::CpuWeightCacheLimits {
+        let resources = nxrt_ep_cpu::CpuMemoryResources::new(
+            nxrt_ep_cpu::DerivedWeightMemory::governed(&first, holder).unwrap(),
+            nxrt_ep_cpu::CpuWeightCacheLimits {
                 expert_bytes: 8,
                 ..Default::default()
             },
@@ -717,8 +708,8 @@ mod tests {
     #[cfg(feature = "native-backend")]
     #[test]
     fn engine_cpu_workspace_range_uses_existing_host_books_and_leaves_device_untouched() {
-        use onnx_runtime_ep_api::ExecutionProvider;
-        use onnx_runtime_memory_governor::{CapacityRange, HostWorkspacePool, ProcessMemoryLimits};
+        use nxrt_ep_api::ExecutionProvider;
+        use nxrt_memory_governor::{CapacityRange, HostWorkspacePool, ProcessMemoryLimits};
         let device = DeviceMemoryAuthority::new(DeviceCompatibilityDomain::Cuda(0), 128);
         let memory = EngineMemoryGovernor::new(device.clone(), 48, 0);
         let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
@@ -729,13 +720,12 @@ mod tests {
         let pool = HostWorkspacePool::governed(&manager, Arc::new(memory.clone())).unwrap();
         assert_eq!(pool.authority_id(), Some(memory.authority_id(Tier::Host)));
         let weights =
-            onnx_runtime_ep_cpu::DerivedWeightMemory::governed(&memory, HolderId::new(7)).unwrap();
-        let resources = onnx_runtime_ep_cpu::CpuMemoryResources::new(weights, Default::default())
+            nxrt_ep_cpu::DerivedWeightMemory::governed(&memory, HolderId::new(7)).unwrap();
+        let resources = nxrt_ep_cpu::CpuMemoryResources::new(weights, Default::default())
             .unwrap()
             .with_workspace_pool(pool.clone())
             .unwrap();
-        let cpu = onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources)
-            .unwrap();
+        let cpu = nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources).unwrap();
         let loan = cpu
             .allocate_workspace(
                 CapacityRange::new(16, 96).unwrap(),

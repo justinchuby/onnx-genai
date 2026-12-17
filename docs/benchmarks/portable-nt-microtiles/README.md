@@ -106,7 +106,7 @@ on this ARM host; existing runtime ISA dispatch remains intact.
 
 For reproduction, copy `measured-operators.rs` to the CPU crate's `examples/`
 as `nxrt_serial_operators.rs` (its common-module path is relative to that
-location), build with `cargo build --release -p onnx-runtime-ep-cpu --example
+location), build with `cargo build --release -p nxrt-ep-cpu --example
 nxrt_serial_operators`, without the MLAS feature, then invoke:
 
 ```sh

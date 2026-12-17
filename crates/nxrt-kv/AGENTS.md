@@ -9,4 +9,4 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Graph execution, EP kernels, tokenization, scheduling admission, or HTTP/CLI transport.
 
 ## Dependency boundary
-- GenAI policy crate; depends downward on memory contracts/governor. Must stay independently testable without `nxrt-engine` or `onnx-runtime-session`.
+- GenAI policy crate; depends downward on memory contracts/governor. Must stay independently testable without `nxrt-engine` or `nxrt-session`.

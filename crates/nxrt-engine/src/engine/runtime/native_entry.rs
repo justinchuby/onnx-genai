@@ -46,12 +46,12 @@ impl Engine {
         if let Some(hook) = TEST_NATIVE_OWNER_ADMISSION.with(|slot| slot.borrow_mut().take()) {
             hook(bytes)?;
         }
-        let lease = match onnx_runtime_memory_governor::MemoryGovernor::reserve(
-            self.governor.memory(), onnx_runtime_memory_api::Tier::Host, bytes,
+        let lease = match nxrt_memory_governor::MemoryGovernor::reserve(
+            self.governor.memory(), nxrt_memory_api::Tier::Host, bytes,
             Holder::NativeSessionSnapshot.role(), Holder::NativeSessionSnapshot.id(),
         ) {
             Ok(lease) => Some(lease),
-            Err(onnx_runtime_memory_api::MemoryError::TierExhausted { .. }) if !required => {
+            Err(nxrt_memory_api::MemoryError::TierExhausted { .. }) if !required => {
                 // Ordinary replay already reconstructs this graph's KV. Its
                 // retained boundary is advisory; refusing that cache must
                 // not turn an otherwise admissible owner switch into an
@@ -298,9 +298,9 @@ impl Engine {
                     // whole-`self` accessor borrow would conflict.
                     let governor_memory = self.governor.memory();
                     let reserve_snapshot = || {
-                        onnx_runtime_memory_governor::MemoryGovernor::reserve(
+                        nxrt_memory_governor::MemoryGovernor::reserve(
                             governor_memory,
-                            onnx_runtime_memory_api::Tier::Host,
+                            nxrt_memory_api::Tier::Host,
                             reservation_bytes,
                             Holder::RecurrentPrefixSnapshot.role(),
                             Holder::RecurrentPrefixSnapshot.id(),

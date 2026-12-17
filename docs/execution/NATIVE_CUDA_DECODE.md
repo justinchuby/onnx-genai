@@ -16,17 +16,17 @@ The native runtime already has a substantial CUDA execution provider, but the
 session executor cannot use it. `SessionBuilder` accepts a GPU preference and
 then discards it, `InferenceSession::from_parts` always creates the CPU EP, and
 `Executor` stores `Arc<CpuExecutionProvider>` rather than the execution-provider
-trait ([session builder, lines 451-477](../../crates/onnx-runtime-session/src/lib.rs#L451-L477),
-[session construction, lines 669-695](../../crates/onnx-runtime-session/src/lib.rs#L669-L695),
-[executor, lines 209-227](../../crates/onnx-runtime-session/src/executor.rs#L209-L227)).
+trait ([session builder, lines 451-477](../../crates/nxrt-session/src/lib.rs#L451-L477),
+[session construction, lines 669-695](../../crates/nxrt-session/src/lib.rs#L669-L695),
+[executor, lines 209-227](../../crates/nxrt-session/src/executor.rs#L209-L227)).
 
 The recommended wiring seam is **dynamic dispatch through one selected
 `Arc<dyn ExecutionProvider>` per executor**. The trait is already object-safe,
 the tensor owner already stores `Arc<dyn ExecutionProvider>`, and kernels are
 already cached as `Box<dyn Kernel>` ([EP trait, lines
-258-339](../../crates/onnx-runtime-ep-api/src/provider.rs#L258-L339), [tensor owner,
-lines 118-141](../../crates/onnx-runtime-session/src/tensor.rs#L118-L141), [kernel
-cache, lines 145-205](../../crates/onnx-runtime-session/src/executor.rs#L145-L205)).
+258-339](../../crates/nxrt-ep-api/src/provider.rs#L258-L339), [tensor owner,
+lines 118-141](../../crates/nxrt-session/src/tensor.rs#L118-L141), [kernel
+cache, lines 145-205](../../crates/nxrt-session/src/executor.rs#L145-L205)).
 This avoids making the recursive control-flow executor generic, does not couple
 the session crate to a closed backend enum, and adds no virtual dispatch inside
 CUDA kernels. The cached `Kernel::execute` call is already virtual; EP calls on
@@ -42,14 +42,14 @@ that every buffer is host-readable:
 - graph outputs are read back through `host_bytes`.
 
 Those assumptions are visible in the initializer path ([executor, lines
-682-728](../../crates/onnx-runtime-session/src/executor.rs#L682-L728)), input binding
-([lines 1160-1168](../../crates/onnx-runtime-session/src/executor.rs#L1160-L1168)),
-view construction ([lines 1384-1401](../../crates/onnx-runtime-session/src/executor.rs#L1384-L1401),
-[lines 1544-1569](../../crates/onnx-runtime-session/src/executor.rs#L1544-L1569)),
+682-728](../../crates/nxrt-session/src/executor.rs#L682-L728)), input binding
+([lines 1160-1168](../../crates/nxrt-session/src/executor.rs#L1160-L1168)),
+view construction ([lines 1384-1401](../../crates/nxrt-session/src/executor.rs#L1384-L1401),
+[lines 1544-1569](../../crates/nxrt-session/src/executor.rs#L1544-L1569)),
 and output collection ([lines
-1210-1241](../../crates/onnx-runtime-session/src/executor.rs#L1210-L1241)).
+1210-1241](../../crates/nxrt-session/src/executor.rs#L1210-L1241)).
 `write_host` and `host_bytes` deliberately reject non-host devices
-([tensor.rs, lines 59-109](../../crates/onnx-runtime-session/src/tensor.rs#L59-L109)).
+([tensor.rs, lines 59-109](../../crates/nxrt-session/src/tensor.rs#L59-L109)).
 
 The first target should therefore be an **all-CUDA, hard-fail decode plan** for
 Qwen2.5-0.5B int4:
@@ -141,14 +141,14 @@ The earlier gap report records the same graph size and op distribution before
 CUDA `Gather`, `Shape`, and `Constant` landed ([CUDA gap report, lines
 38-68](../benchmarks/2026-07-16-cuda-int4-decode.md#L38-L68)). Current source now
 registers all three ([CUDA registry, lines
-161-186](../../crates/onnx-runtime-ep-cuda/src/kernels/mod.rs#L161-L186)).
+161-186](../../crates/nxrt-ep-cuda/src/kernels/mod.rs#L161-L186)).
 
 The representative GQA node uses packed QKV: input 0 is present while key and
 value inputs 1 and 2 are omitted. It has `num_heads=14`, `kv_num_heads=2`,
 `do_rotary=1`, and receives cosine/sine caches. This matters because the current
 CUDA GQA kernel explicitly rejects omitted key/value inputs and requires
 unpacked rank-3 Q, K, and V ([group_query_attention.rs, lines
-290-332](../../crates/onnx-runtime-ep-cuda/src/kernels/group_query_attention.rs#L290-L332)).
+290-332](../../crates/nxrt-ep-cuda/src/kernels/group_query_attention.rs#L290-L332)).
 Therefore “GQA is registered” does **not** yet mean the target model is
 executable.
 
@@ -158,19 +158,19 @@ The CUDA crate already contains the principal backend layers:
 
 | Source | What exists today |
 |---|---|
-| `provider.rs` | `CudaExecutionProvider`, registry-based kernel matching, CUDA allocation/free, D2D copy, and stream synchronization ([lines 57-85](../../crates/onnx-runtime-ep-cuda/src/provider.rs#L57-L85), [lines 87-157](../../crates/onnx-runtime-ep-cuda/src/provider.rs#L87-L157), [lines 159-229](../../crates/onnx-runtime-ep-cuda/src/provider.rs#L159-L229)). |
-| `runtime.rs` | one context/default stream, cuBLASLt, cuDNN, NVRTC module cache, raw allocation, H2D, D2H, and D2D helpers ([lines 49-88](../../crates/onnx-runtime-ep-cuda/src/runtime.rs#L49-L88), [lines 165-233](../../crates/onnx-runtime-ep-cuda/src/runtime.rs#L165-L233)). |
-| `blas.rs` | full-f32-accumulating cuBLASLt GEMM plumbing, including row-major mapping and fused epilogues ([lines 1-47](../../crates/onnx-runtime-ep-cuda/src/blas.rs#L1-L47), [lines 59-100](../../crates/onnx-runtime-ep-cuda/src/blas.rs#L59-L100)). |
-| `cudnn/` | lazily created, stream-bound cuDNN backend for softmax, reduction, convolution, and pooling ([cudnn/mod.rs, lines 1-21](../../crates/onnx-runtime-ep-cuda/src/cudnn/mod.rs#L1-L21), [lines 343-471](../../crates/onnx-runtime-ep-cuda/src/cudnn/mod.rs#L343-L471), [lines 618-661](../../crates/onnx-runtime-ep-cuda/src/cudnn/mod.rs#L618-L661)). |
-| `capture.rs` | an all-kernels eligibility predicate; it does **not** yet begin, instantiate, launch, or destroy CUDA graphs ([lines 1-11](../../crates/onnx-runtime-ep-cuda/src/capture.rs#L1-L11)). |
-| `kernels/` | 65 advertised op names, including transformer-critical matmul, int4 matmul, GQA, normalization, elementwise, cast, gather, shape, constant, reduction, and softmax ([mod.rs, lines 49-145](../../crates/onnx-runtime-ep-cuda/src/kernels/mod.rs#L49-L145)). |
+| `provider.rs` | `CudaExecutionProvider`, registry-based kernel matching, CUDA allocation/free, D2D copy, and stream synchronization ([lines 57-85](../../crates/nxrt-ep-cuda/src/provider.rs#L57-L85), [lines 87-157](../../crates/nxrt-ep-cuda/src/provider.rs#L87-L157), [lines 159-229](../../crates/nxrt-ep-cuda/src/provider.rs#L159-L229)). |
+| `runtime.rs` | one context/default stream, cuBLASLt, cuDNN, NVRTC module cache, raw allocation, H2D, D2H, and D2D helpers ([lines 49-88](../../crates/nxrt-ep-cuda/src/runtime.rs#L49-L88), [lines 165-233](../../crates/nxrt-ep-cuda/src/runtime.rs#L165-L233)). |
+| `blas.rs` | full-f32-accumulating cuBLASLt GEMM plumbing, including row-major mapping and fused epilogues ([lines 1-47](../../crates/nxrt-ep-cuda/src/blas.rs#L1-L47), [lines 59-100](../../crates/nxrt-ep-cuda/src/blas.rs#L59-L100)). |
+| `cudnn/` | lazily created, stream-bound cuDNN backend for softmax, reduction, convolution, and pooling ([cudnn/mod.rs, lines 1-21](../../crates/nxrt-ep-cuda/src/cudnn/mod.rs#L1-L21), [lines 343-471](../../crates/nxrt-ep-cuda/src/cudnn/mod.rs#L343-L471), [lines 618-661](../../crates/nxrt-ep-cuda/src/cudnn/mod.rs#L618-L661)). |
+| `capture.rs` | an all-kernels eligibility predicate; it does **not** yet begin, instantiate, launch, or destroy CUDA graphs ([lines 1-11](../../crates/nxrt-ep-cuda/src/capture.rs#L1-L11)). |
+| `kernels/` | 65 advertised op names, including transformer-critical matmul, int4 matmul, GQA, normalization, elementwise, cast, gather, shape, constant, reduction, and softmax ([mod.rs, lines 49-145](../../crates/nxrt-ep-cuda/src/kernels/mod.rs#L49-L145)). |
 
 `CudaExecutionProvider::copy` is currently D2D-only in practice: it asserts that
 both buffers belong to the CUDA device ([provider.rs, lines
-192-218](../../crates/onnx-runtime-ep-cuda/src/provider.rs#L192-L218)). The trait
+192-218](../../crates/nxrt-ep-cuda/src/provider.rs#L192-L218)). The trait
 describes `copy` as host/device-capable, but its two `DeviceBuffer` arguments do
 not identify two owning EPs ([EP API, lines
-283-294](../../crates/onnx-runtime-ep-api/src/provider.rs#L283-L294)). The CUDA
+283-294](../../crates/nxrt-ep-api/src/provider.rs#L283-L294)). The CUDA
 runtime has concrete H2D/D2H helpers, but those helpers are unavailable through
 `dyn ExecutionProvider`. A device-polymorphic executor therefore needs an
 explicit host-transfer API before CUDA can be wired safely.
@@ -181,18 +181,18 @@ explicit host-transfer API before CUDA can be wired safely.
 
 | Target operation | CUDA implementation | Target readiness | Capture readiness |
 |---|---|---|---|
-| `MatMulNBits` | Registered. Supports standard 4-bit layout, f32 activation/output, optional zp/g_idx/bias ([matmul_nbits.rs, lines 59-96](../../crates/onnx-runtime-ep-cuda/src/kernels/matmul_nbits.rs#L59-L96), [lines 108-203](../../crates/onnx-runtime-ep-cuda/src/kernels/matmul_nbits.rs#L108-L203)). | **Correctness candidate, not decode-efficient.** It allocates a full `K*N` f32 weight and cuBLAS workspace, dequantizes, runs GEMM, synchronizes, and frees on every invocation ([lines 205-263](../../crates/onnx-runtime-ep-cuda/src/kernels/matmul_nbits.rs#L205-L263)). Packed weights can be uploaded once, but the current compute path still expands them every token. | **No.** Explicitly false ([lines 324-335](../../crates/onnx-runtime-ep-cuda/src/kernels/matmul_nbits.rs#L324-L335)). |
-| `GroupQueryAttention` | Registered. Includes cache construction, RoPE, attention, and BNSH/BSH transforms ([group_query_attention.rs, lines 19-98](../../crates/onnx-runtime-ep-cuda/src/kernels/group_query_attention.rs#L19-L98)). | **Blocked for the target.** Packed QKV is rejected. The current cache kernel also scans and rewrites the complete present cache, rather than appending one token ([lines 33-54](../../crates/onnx-runtime-ep-cuda/src/kernels/group_query_attention.rs#L33-L54), [lines 615-645](../../crates/onnx-runtime-ep-cuda/src/kernels/group_query_attention.rs#L615-L645)). | **No.** It performs D2H reads of sequence/position metadata and per-call scratch allocations ([lines 236-260](../../crates/onnx-runtime-ep-cuda/src/kernels/group_query_attention.rs#L236-L260), [lines 526-551](../../crates/onnx-runtime-ep-cuda/src/kernels/group_query_attention.rs#L526-L551)); it does not override the default `cuda_graph_compatible=false` ([EP kernel API, lines 165-168](../../crates/onnx-runtime-ep-api/src/kernel.rs#L165-L168)). |
-| RMSNorm / `SimplifiedLayerNormalization` | A fused f32 kernel exists, but the registry maps standard-domain `RMSNormalization` and `com.microsoft::SimplifiedLayerNormalization` only ([registry, lines 322-335](../../crates/onnx-runtime-ep-cuda/src/kernels/mod.rs#L322-L335), [normalization.rs, lines 479-609](../../crates/onnx-runtime-ep-cuda/src/kernels/normalization.rs#L479-L609)). | **Missing target registration.** The inspected model uses standard-domain `ai.onnx::SimplifiedLayerNormalization`; add the exact domain/opset registration after verifying its contract matches the existing kernel. | The kernel advertises true, but its body synchronizes after launch ([lines 578-608](../../crates/onnx-runtime-ep-cuda/src/kernels/normalization.rs#L578-L608)); the capture implementation must remove per-op synchronization. |
-| `SkipSimplifiedLayerNormalization` | Registered fused residual RMSNorm ([registry, lines 337-349](../../crates/onnx-runtime-ep-cuda/src/kernels/mod.rs#L337-L349)). | **Available**; GPU tests already cover its output contract. Verify the target's omitted optional outputs. | Advertised true; audit synchronization before capture. |
-| RoPE | No standalone `RotaryEmbedding` registration. | **Available only inside CUDA GQA** when `do_rotary=1`; that is sufficient for this target after packed-QKV support lands ([group_query_attention.rs, lines 457-520](../../crates/onnx-runtime-ep-cuda/src/kernels/group_query_attention.rs#L457-L520), [lines 648-671](../../crates/onnx-runtime-ep-cuda/src/kernels/group_query_attention.rs#L648-L671)). A future decomposed-RoPE export remains a gap. | Blocked with GQA. |
-| SiLU / activation | `Sigmoid` exists; `Mul` exists; no `Silu`/`Swish` is registered in the CUDA registry ([registry, lines 224-278](../../crates/onnx-runtime-ep-cuda/src/kernels/mod.rs#L224-L278)). | **Prerequisite.** `Executor::build` always rewrites the target's `x*Sigmoid(x)` pattern to `Silu` before planning ([executor, lines 602-675](../../crates/onnx-runtime-session/src/executor.rs#L602-L675)). Either add CUDA `Silu` or make that rewrite conditional on selected-EP support. Adding the trivial fused kernel is preferred. | A pure pointwise SiLU launch should be capturable after warmup and after removing per-op stream synchronization. |
-| `Add` / `Mul` / `Sub` | Registered broadcast binary kernel ([elementwise.rs, lines 356-473](../../crates/onnx-runtime-ep-cuda/src/kernels/elementwise.rs#L356-L473)). | **Available** for target dtypes/shapes; verify all broadcast forms. | **No today.** It allocates/uploads/frees broadcast metadata every call and returns false ([lines 421-458](../../crates/onnx-runtime-ep-cuda/src/kernels/elementwise.rs#L421-L458), [lines 471-473](../../crates/onnx-runtime-ep-cuda/src/kernels/elementwise.rs#L471-L473)). Cache metadata in the compiled kernel or use fixed inline parameters. |
-| `Cast` | Registered broad dtype conversion ([registry, lines 351-359](../../crates/onnx-runtime-ep-cuda/src/kernels/mod.rs#L351-L359)). | **Available**; verify the mask subgraph's exact int64/int32 conversions. | Advertised true, but execution synchronizes ([cast.rs, lines 290-314](../../crates/onnx-runtime-ep-cuda/src/kernels/cast.rs#L290-L314)). |
-| `Gather` / embedding | Registered axis-parametric device kernel ([gather.rs, lines 61-139](../../crates/onnx-runtime-ep-cuda/src/kernels/gather.rs#L61-L139)). | **Available** for int64 token indices and f32 embedding data. | **No.** It downloads indices for bounds validation and synchronizes ([lines 140-167](../../crates/onnx-runtime-ep-cuda/src/kernels/gather.rs#L140-L167), [lines 218-230](../../crates/onnx-runtime-ep-cuda/src/kernels/gather.rs#L218-L230)). For captured decode, validate token ids at the host boundary and use a trusted no-D2H execution path, or perform device-side validation without host sync. |
-| `Softmax` | Registered cuDNN/NVRTC implementation ([registry, lines 294-309](../../crates/onnx-runtime-ep-cuda/src/kernels/mod.rs#L294-L309)). | The target has no standalone Softmax node; GQA uses its attention engine. Keep standalone support for other exports. | Advertised true ([softmax.rs, lines 332-343](../../crates/onnx-runtime-ep-cuda/src/kernels/softmax.rs#L332-L343)); audit synchronization. |
-| `Shape` / `Constant` | Registered host-compute + H2D kernels ([shape.rs, lines 31-80](../../crates/onnx-runtime-ep-cuda/src/kernels/shape.rs#L31-L80), [constant.rs, lines 59-93](../../crates/onnx-runtime-ep-cuda/src/kernels/constant.rs#L59-L93)). | **Available**, but constant folding should remove `Constant` where possible. | Default false. Prefer load-time constant folding and static metadata specialization before capture. |
-| `ReduceSum` | Registered CUDA reduction ([registry, lines 361-385](../../crates/onnx-runtime-ep-cuda/src/kernels/mod.rs#L361-L385)). | **Available**; verify the one mask reduction. | Verify. Capture metadata alone is not proof that cuDNN workspace/descriptor behavior is capture-safe. |
+| `MatMulNBits` | Registered. Supports standard 4-bit layout, f32 activation/output, optional zp/g_idx/bias ([matmul_nbits.rs, lines 59-96](../../crates/nxrt-ep-cuda/src/kernels/matmul_nbits.rs#L59-L96), [lines 108-203](../../crates/nxrt-ep-cuda/src/kernels/matmul_nbits.rs#L108-L203)). | **Correctness candidate, not decode-efficient.** It allocates a full `K*N` f32 weight and cuBLAS workspace, dequantizes, runs GEMM, synchronizes, and frees on every invocation ([lines 205-263](../../crates/nxrt-ep-cuda/src/kernels/matmul_nbits.rs#L205-L263)). Packed weights can be uploaded once, but the current compute path still expands them every token. | **No.** Explicitly false ([lines 324-335](../../crates/nxrt-ep-cuda/src/kernels/matmul_nbits.rs#L324-L335)). |
+| `GroupQueryAttention` | Registered. Includes cache construction, RoPE, attention, and BNSH/BSH transforms ([group_query_attention.rs, lines 19-98](../../crates/nxrt-ep-cuda/src/kernels/group_query_attention.rs#L19-L98)). | **Blocked for the target.** Packed QKV is rejected. The current cache kernel also scans and rewrites the complete present cache, rather than appending one token ([lines 33-54](../../crates/nxrt-ep-cuda/src/kernels/group_query_attention.rs#L33-L54), [lines 615-645](../../crates/nxrt-ep-cuda/src/kernels/group_query_attention.rs#L615-L645)). | **No.** It performs D2H reads of sequence/position metadata and per-call scratch allocations ([lines 236-260](../../crates/nxrt-ep-cuda/src/kernels/group_query_attention.rs#L236-L260), [lines 526-551](../../crates/nxrt-ep-cuda/src/kernels/group_query_attention.rs#L526-L551)); it does not override the default `cuda_graph_compatible=false` ([EP kernel API, lines 165-168](../../crates/nxrt-ep-api/src/kernel.rs#L165-L168)). |
+| RMSNorm / `SimplifiedLayerNormalization` | A fused f32 kernel exists, but the registry maps standard-domain `RMSNormalization` and `com.microsoft::SimplifiedLayerNormalization` only ([registry, lines 322-335](../../crates/nxrt-ep-cuda/src/kernels/mod.rs#L322-L335), [normalization.rs, lines 479-609](../../crates/nxrt-ep-cuda/src/kernels/normalization.rs#L479-L609)). | **Missing target registration.** The inspected model uses standard-domain `ai.onnx::SimplifiedLayerNormalization`; add the exact domain/opset registration after verifying its contract matches the existing kernel. | The kernel advertises true, but its body synchronizes after launch ([lines 578-608](../../crates/nxrt-ep-cuda/src/kernels/normalization.rs#L578-L608)); the capture implementation must remove per-op synchronization. |
+| `SkipSimplifiedLayerNormalization` | Registered fused residual RMSNorm ([registry, lines 337-349](../../crates/nxrt-ep-cuda/src/kernels/mod.rs#L337-L349)). | **Available**; GPU tests already cover its output contract. Verify the target's omitted optional outputs. | Advertised true; audit synchronization before capture. |
+| RoPE | No standalone `RotaryEmbedding` registration. | **Available only inside CUDA GQA** when `do_rotary=1`; that is sufficient for this target after packed-QKV support lands ([group_query_attention.rs, lines 457-520](../../crates/nxrt-ep-cuda/src/kernels/group_query_attention.rs#L457-L520), [lines 648-671](../../crates/nxrt-ep-cuda/src/kernels/group_query_attention.rs#L648-L671)). A future decomposed-RoPE export remains a gap. | Blocked with GQA. |
+| SiLU / activation | `Sigmoid` exists; `Mul` exists; no `Silu`/`Swish` is registered in the CUDA registry ([registry, lines 224-278](../../crates/nxrt-ep-cuda/src/kernels/mod.rs#L224-L278)). | **Prerequisite.** `Executor::build` always rewrites the target's `x*Sigmoid(x)` pattern to `Silu` before planning ([executor, lines 602-675](../../crates/nxrt-session/src/executor.rs#L602-L675)). Either add CUDA `Silu` or make that rewrite conditional on selected-EP support. Adding the trivial fused kernel is preferred. | A pure pointwise SiLU launch should be capturable after warmup and after removing per-op stream synchronization. |
+| `Add` / `Mul` / `Sub` | Registered broadcast binary kernel ([elementwise.rs, lines 356-473](../../crates/nxrt-ep-cuda/src/kernels/elementwise.rs#L356-L473)). | **Available** for target dtypes/shapes; verify all broadcast forms. | **No today.** It allocates/uploads/frees broadcast metadata every call and returns false ([lines 421-458](../../crates/nxrt-ep-cuda/src/kernels/elementwise.rs#L421-L458), [lines 471-473](../../crates/nxrt-ep-cuda/src/kernels/elementwise.rs#L471-L473)). Cache metadata in the compiled kernel or use fixed inline parameters. |
+| `Cast` | Registered broad dtype conversion ([registry, lines 351-359](../../crates/nxrt-ep-cuda/src/kernels/mod.rs#L351-L359)). | **Available**; verify the mask subgraph's exact int64/int32 conversions. | Advertised true, but execution synchronizes ([cast.rs, lines 290-314](../../crates/nxrt-ep-cuda/src/kernels/cast.rs#L290-L314)). |
+| `Gather` / embedding | Registered axis-parametric device kernel ([gather.rs, lines 61-139](../../crates/nxrt-ep-cuda/src/kernels/gather.rs#L61-L139)). | **Available** for int64 token indices and f32 embedding data. | **No.** It downloads indices for bounds validation and synchronizes ([lines 140-167](../../crates/nxrt-ep-cuda/src/kernels/gather.rs#L140-L167), [lines 218-230](../../crates/nxrt-ep-cuda/src/kernels/gather.rs#L218-L230)). For captured decode, validate token ids at the host boundary and use a trusted no-D2H execution path, or perform device-side validation without host sync. |
+| `Softmax` | Registered cuDNN/NVRTC implementation ([registry, lines 294-309](../../crates/nxrt-ep-cuda/src/kernels/mod.rs#L294-L309)). | The target has no standalone Softmax node; GQA uses its attention engine. Keep standalone support for other exports. | Advertised true ([softmax.rs, lines 332-343](../../crates/nxrt-ep-cuda/src/kernels/softmax.rs#L332-L343)); audit synchronization. |
+| `Shape` / `Constant` | Registered host-compute + H2D kernels ([shape.rs, lines 31-80](../../crates/nxrt-ep-cuda/src/kernels/shape.rs#L31-L80), [constant.rs, lines 59-93](../../crates/nxrt-ep-cuda/src/kernels/constant.rs#L59-L93)). | **Available**, but constant folding should remove `Constant` where possible. | Default false. Prefer load-time constant folding and static metadata specialization before capture. |
+| `ReduceSum` | Registered CUDA reduction ([registry, lines 361-385](../../crates/nxrt-ep-cuda/src/kernels/mod.rs#L361-L385)). | **Available**; verify the one mask reduction. | Verify. Capture metadata alone is not proof that cuDNN workspace/descriptor behavior is capture-safe. |
 
 The largest correctness prerequisite is **target-compatible packed-QKV GQA**;
 the smaller standard-domain `SimplifiedLayerNormalization` registration gap and
@@ -204,29 +204,29 @@ path that does not expand every weight matrix to f32 on every token**.
 
 The executor's module comment claims execution-provider generality, but concrete
 types and CPU assumptions remain throughout ([executor, lines
-1-11](../../crates/onnx-runtime-session/src/executor.rs#L1-L11)):
+1-11](../../crates/nxrt-session/src/executor.rs#L1-L11)):
 
 1. `KernelCache::get_or_create` takes `&CpuExecutionProvider` ([lines
-   162-174](../../crates/onnx-runtime-session/src/executor.rs#L162-L174)).
+   162-174](../../crates/nxrt-session/src/executor.rs#L162-L174)).
 2. `Executor.ep` and `Executor::build` use `Arc<CpuExecutionProvider>` ([lines
-   211-227](../../crates/onnx-runtime-session/src/executor.rs#L211-L227), [lines
-   666-672](../../crates/onnx-runtime-session/src/executor.rs#L666-L672)).
+   211-227](../../crates/nxrt-session/src/executor.rs#L211-L227), [lines
+   666-672](../../crates/nxrt-session/src/executor.rs#L666-L672)).
 3. `auto_detect_cpu_ep` is the only construction path ([lines
-   3126-3133](../../crates/onnx-runtime-session/src/executor.rs#L3126-L3133)).
+   3126-3133](../../crates/nxrt-session/src/executor.rs#L3126-L3133)).
 4. Every `TensorView`/`TensorMut` is marked CPU, even when its pointer would be a
    CUDA device address ([lines
-   1392-1400](../../crates/onnx-runtime-session/src/executor.rs#L1392-L1400), [lines
-   1596-1603](../../crates/onnx-runtime-session/src/executor.rs#L1596-L1603)).
+   1392-1400](../../crates/nxrt-session/src/executor.rs#L1392-L1400), [lines
+   1596-1603](../../crates/nxrt-session/src/executor.rs#L1596-L1603)).
 5. Initializers may borrow host mmap bytes while labeling the buffer with
    `ep.device_id()` ([lines
-   703-723](../../crates/onnx-runtime-session/src/executor.rs#L703-L723)). That is
+   703-723](../../crates/nxrt-session/src/executor.rs#L703-L723)). That is
    valid for CPU/unified memory, but a CUDA kernel cannot treat a normal host
    mmap pointer as a CUDA allocation.
 6. Dynamic-shape value reads, view materialization, control flow, sequence ops,
    and graph-output collection use host dereferences ([lines
-   1525-1541](../../crates/onnx-runtime-session/src/executor.rs#L1525-L1541), [lines
-   1643-1653](../../crates/onnx-runtime-session/src/executor.rs#L1643-L1653), [lines
-   2334-2412](../../crates/onnx-runtime-session/src/executor.rs#L2334-L2412)).
+   1525-1541](../../crates/nxrt-session/src/executor.rs#L1525-L1541), [lines
+   1643-1653](../../crates/nxrt-session/src/executor.rs#L1643-L1653), [lines
+   2334-2412](../../crates/nxrt-session/src/executor.rs#L2334-L2412)).
 
 The M1 skeleton must fix these facts, not merely change the field type.
 
@@ -253,7 +253,7 @@ struct Executor<EP: ExecutionProvider> {
 
 - `CompiledSubgraph` recursively owns `Executor`, so the generic parameter
   propagates through control-flow state ([executor, lines
-  321-331](../../crates/onnx-runtime-session/src/executor.rs#L321-L331));
+  321-331](../../crates/nxrt-session/src/executor.rs#L321-L331));
 - `InferenceSession`, C API, Python bindings, tests, and constructors either
   become generic or need a type-erased wrapper;
 - every EP monomorphizes the 3,000-line executor, increasing build time and code
@@ -278,12 +278,12 @@ struct Executor {
 
 - the trait is already object-safe: it has no generic methods, associated types,
   or `Self` return values ([provider.rs, lines
-  258-339](../../crates/onnx-runtime-ep-api/src/provider.rs#L258-L339));
+  258-339](../../crates/nxrt-ep-api/src/provider.rs#L258-L339));
 - `Tensor` already uses exactly this ownership form ([tensor.rs, lines
-  118-141](../../crates/onnx-runtime-session/src/tensor.rs#L118-L141));
+  118-141](../../crates/nxrt-session/src/tensor.rs#L118-L141));
 - the eager runtime already stores EPs as `Vec<Arc<dyn ExecutionProvider>>`
   ([eager context, lines
-  59-89](../../crates/onnx-runtime-eager/src/lib.rs#L59-L89));
+  59-89](../../crates/nxrt-eager/src/lib.rs#L59-L89));
 - small surgical diff through `Executor`, `KernelCache`, child executors, and
   session construction;
 - naturally extends later to an EP registry and `NodePlan.ep_id`.
@@ -325,7 +325,7 @@ enum SessionEp {
 - duplicates the existing `ExecutionProvider` abstraction;
 - incompatible with plugin/third-party EPs and the existing dynamic EP registry
   ([registry.rs, lines
-  94-153](../../crates/onnx-runtime-ep-api/src/registry.rs#L94-L153)).
+  94-153](../../crates/nxrt-ep-api/src/registry.rs#L94-L153)).
 
 This should be rejected.
 
@@ -349,19 +349,19 @@ this mechanical polymorphism step with a general placement planner.
 Provider construction should remain feature-gated:
 
 ```text
-onnx-runtime-session/default  -> CPU EP only
-onnx-runtime-session/cuda     -> optional onnx-runtime-ep-cuda dependency
+nxrt-session/default  -> CPU EP only
+nxrt-session/cuda     -> optional nxrt-ep-cuda dependency
 DevicePreference::Gpu         -> CUDA EP or an actionable unavailable error
 DevicePreference::Auto        -> CUDA when compiled+initializable, else CPU
 ```
 
 Today the session crate depends only on the CPU EP
 ([session Cargo.toml, lines
-11-18](../../crates/onnx-runtime-session/Cargo.toml#L11-L18)), while the engine and
+11-18](../../crates/nxrt-session/Cargo.toml#L11-L18)), while the engine and
 benchmark already carry optional CUDA EP dependencies ([engine Cargo.toml, lines
 11-33](../../crates/nxrt-engine/Cargo.toml#L11-L33), [benchmark Cargo.toml,
 lines 10-34](../../crates/nxrt-bench/Cargo.toml#L10-L34)). Wire those features
-through to `onnx-runtime-session/cuda`; do not make CUDA a default build
+through to `nxrt-session/cuda`; do not make CUDA a default build
 dependency.
 
 ### 4.3 Required transfer seam
@@ -408,7 +408,7 @@ After polymorphism:
    pointer.
 8. Keep buffer addresses stable across same-shape runs, as the existing
    `ensure_buffer` reuse rule already intends ([executor, lines
-   863-879](../../crates/onnx-runtime-session/src/executor.rs#L863-L879)).
+   863-879](../../crates/nxrt-session/src/executor.rs#L863-L879)).
 
 ## 5. Device memory and KV cache
 
@@ -461,7 +461,7 @@ would cause context-sized KV transfers every token.
 The CUDA GQA kernel also currently builds each present cache by scanning the
 entire present capacity and copying old entries before inserting current K/V
 ([group_query_attention.rs, lines
-33-54](../../crates/onnx-runtime-ep-cuda/src/kernels/group_query_attention.rs#L33-L54)).
+33-54](../../crates/nxrt-ep-cuda/src/kernels/group_query_attention.rs#L33-L54)).
 That remains O(context) or O(capacity) device work even if no PCIe transfer
 occurs.
 
@@ -502,7 +502,7 @@ For the target graph, a fixed-capacity attention mask makes physical capacity
 and valid sequence length different. The current CUDA GQA implementation
 requires `total_sequence_length == max(seqlens_k + 1)` and derives present
 capacity from that value ([group_query_attention.rs, lines
-397-443](../../crates/onnx-runtime-ep-cuda/src/kernels/group_query_attention.rs#L397-L443)).
+397-443](../../crates/nxrt-ep-cuda/src/kernels/group_query_attention.rs#L397-L443)).
 M3 must split these concepts: the Shape-derived scalar may describe buffer
 capacity, while the ReduceSum-derived value describes the valid prefix.
 
@@ -573,7 +573,7 @@ subgraph_graph_capturable(kernels)
     == kernels.iter().all(|kernel| kernel.cuda_graph_compatible())
 ```
 
-([capture.rs, lines 1-11](../../crates/onnx-runtime-ep-cuda/src/capture.rs#L1-L11)).
+([capture.rs, lines 1-11](../../crates/nxrt-ep-cuda/src/capture.rs#L1-L11)).
 Keep this as the mandatory eligibility gate. It is not a capture executor.
 
 M4 must add CUDA runtime ownership for:
@@ -708,8 +708,8 @@ CUDA support matching is registry-based:
   cache miss.
 
 See [CUDA provider, lines
-113-157](../../crates/onnx-runtime-ep-cuda/src/provider.rs#L113-L157) and [executor
-cache, lines 162-205](../../crates/onnx-runtime-session/src/executor.rs#L162-L205).
+113-157](../../crates/nxrt-ep-cuda/src/provider.rs#L113-L157) and [executor
+cache, lines 162-205](../../crates/nxrt-session/src/executor.rs#L162-L205).
 
 M2 should add a build-time CUDA preflight over the optimized target graph and
 report every incompatible node, including shape/attribute incompatibility. A
@@ -719,7 +719,7 @@ counterexample.
 `CudaExecutionProvider::supports_op` currently checks registry presence for
 almost every op and has an extra shape gate only for fused GEMM
 ([provider.rs, lines
-113-146](../../crates/onnx-runtime-ep-cuda/src/provider.rs#L113-L146)). It therefore
+113-146](../../crates/nxrt-ep-cuda/src/provider.rs#L113-L146)). It therefore
 claims the packed-QKV GQA node even though `execute` later rejects it. M2 must
 make `KernelMatch` honest for supported input forms, not rely on a late runtime
 failure.
@@ -749,7 +749,7 @@ ordered EP registry
 
 `EpRegistry::candidates_for_op` already exposes ordered candidates
 ([registry.rs, lines
-94-153](../../crates/onnx-runtime-ep-api/src/registry.rs#L94-L153)). Extend
+94-153](../../crates/nxrt-ep-api/src/registry.rs#L94-L153)). Extend
 `NodePlan` with an `EpId`; do not discover fallback reactively inside
 `exec_kernel_node`.
 
@@ -763,7 +763,7 @@ to require full target coverage first.
 
 M1 must be behavior-neutral for CPU:
 
-- all existing `onnx-runtime-session` tests pass unchanged;
+- all existing `nxrt-session` tests pass unchanged;
 - CPU graph outputs remain byte-identical;
 - borrowed aligned initializer mmap behavior remains enabled only for
   host-accessible EPs;
@@ -785,11 +785,11 @@ Use tolerances already established by CUDA tests rather than inventing one
 global threshold. Existing tests use approximately `2e-4` for
 `MatMulNBits`, `1e-3` for GQA, and `1e-5` for skip-RMSNorm
 ([matmul_nbits GPU test, lines
-253-259](../../crates/onnx-runtime-ep-cuda/tests/matmul_nbits_gpu.rs#L253-L259),
+253-259](../../crates/nxrt-ep-cuda/tests/matmul_nbits_gpu.rs#L253-L259),
 [GQA GPU test, line
-302](../../crates/onnx-runtime-ep-cuda/tests/group_query_attention_gpu.rs#L302),
+302](../../crates/nxrt-ep-cuda/tests/group_query_attention_gpu.rs#L302),
 [skip-RMSNorm GPU test, lines
-253-260](../../crates/onnx-runtime-ep-cuda/tests/skip_simplified_layer_norm_gpu.rs#L253-L260)).
+253-260](../../crates/nxrt-ep-cuda/tests/skip_simplified_layer_norm_gpu.rs#L253-L260)).
 Full-model logits should report max absolute/relative error and top-k agreement;
 greedy token identity is the final behavioral gate.
 
@@ -876,7 +876,7 @@ change.
    not generic `Executor<EP>` and not an enum.
 2. **Choose the first GPU floor.** `CudaRuntime` currently asks NVRTC for
    `compute_90`, explicitly targeting Hopper ([runtime.rs, lines
-   115-145](../../crates/onnx-runtime-ep-cuda/src/runtime.rs#L115-L145)). Decide
+   115-145](../../crates/nxrt-ep-cuda/src/runtime.rs#L115-L145)). Decide
    whether M1-M5 target H100/H200 only or must support Ampere/Ada at launch.
 3. **Choose KV capacity.** 4K costs 96 MiB and 32K costs 768 MiB for this model's
    f32 KV. Decide the default and whether allocation is eager or request-scoped.
@@ -884,7 +884,7 @@ change.
    in native GPU decode.
 5. **Choose cudarc graph ownership strategy.** The crate requests cudarc `0.19` with the
    CUDA 13 dynamic-loading feature set ([CUDA Cargo.toml, lines
-   17-29](../../crates/onnx-runtime-ep-cuda/Cargo.toml#L17-L29)); the lockfile
+   17-29](../../crates/nxrt-ep-cuda/Cargo.toml#L17-L29)); the lockfile
    resolves `0.19.8` ([Cargo.lock, lines
    563-566](../../Cargo.lock#L563-L566)). The basic lifecycle is already available:
    `CudaStream::begin_capture`/`end_capture` and
@@ -934,7 +934,7 @@ become visible after graph capture. GPU top-k/sampling is a later optimization.
 
 `Fence` is currently only an id, and CUDA `copy_async` performs a synchronous
 D2D copy ([provider.rs, lines
-220-229](../../crates/onnx-runtime-ep-cuda/src/provider.rs#L220-L229)). M1 should be
+220-229](../../crates/nxrt-ep-cuda/src/provider.rs#L220-L229)). M1 should be
 synchronous and correct. M5 may introduce real events/fences, but ownership and
 stream ordering need a separate review.
 

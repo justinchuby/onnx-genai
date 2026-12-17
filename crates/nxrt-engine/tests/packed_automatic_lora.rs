@@ -91,7 +91,7 @@ fn observed(
     engine.generate(request)
 }
 struct ProcessPolicy {
-    manager: onnx_runtime_memory_governor::ProcessMemoryManager,
+    manager: nxrt_memory_governor::ProcessMemoryManager,
 }
 impl nxrt_engine::MemoryAuthorityProvider for ProcessPolicy {
     fn host_authority(
@@ -101,7 +101,7 @@ impl nxrt_engine::MemoryAuthorityProvider for ProcessPolicy {
     ) -> anyhow::Result<nxrt_engine::HostMemoryAuthority> {
         Ok(nxrt_engine::HostMemoryAuthority::new(host, disk))
     }
-    fn process_memory_manager(&self) -> onnx_runtime_memory_governor::ProcessMemoryManager {
+    fn process_memory_manager(&self) -> nxrt_memory_governor::ProcessMemoryManager {
         self.manager.clone()
     }
     fn validate_limit(
@@ -126,8 +126,8 @@ impl nxrt_engine::MemoryAuthorityProvider for ProcessPolicy {
 #[test]
 fn square_packed_axes_refuse_in_out_and_valid_reload_reuses_process_authority() -> anyhow::Result<()>
 {
-    use onnx_runtime_memory_api::Tier;
-    use onnx_runtime_memory_governor::{ProcessMemoryLimits, ProcessMemoryManager};
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::{ProcessMemoryLimits, ProcessMemoryManager};
     let root = tempfile::tempdir()?;
     fixture::build(root.path(), &source(), 4)?;
     fixture::square(root.path(), "in_out")?;

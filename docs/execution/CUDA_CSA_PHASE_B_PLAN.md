@@ -13,9 +13,9 @@ into ordered sub-phases **B0…B7**, each of which:
 - has an explicit **done / pass bar** and a **rollback story**.
 
 The CPU kernel
-`crates/onnx-runtime-ep-cpu/src/kernels/compressed_sparse_attention.rs` is the
+`crates/nxrt-ep-cpu/src/kernels/compressed_sparse_attention.rs` is the
 temporary Phase B implementation oracle, exactly as it was for Phase A
-(`crates/onnx-runtime-ep-cuda/tests/compressed_sparse_attention_gpu.rs`). The
+(`crates/nxrt-ep-cuda/tests/compressed_sparse_attention_gpu.rs`). The
 official BF16 reference remains the production numerical contract; B7
 switchover requires official-golden parity or prior reconciliation of the CPU
 oracle.

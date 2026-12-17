@@ -2,6 +2,7 @@
 use super::prepared_import::{HF_CONFIG, PreparedImport, hash_compiler_source};
 use crate::pipeline::{NativeComponentGraph, PreparedWorkflow};
 use anyhow::{Context, ensure};
+use nxrt_loader::AdmittedGgufGroup;
 use nxrt_metadata::{
     ProfileRequirement, RealtimeInputs, RealtimeMode, RealtimeSelections, RealtimeSpec, TaskProfile,
 };
@@ -10,7 +11,6 @@ use nxrt_mobius::{
     gguf::{self, CompanionModelConfig, omni},
     models::embedding::{EmbeddingAssembler, EmbeddingTask, SequenceAssembly},
 };
-use onnx_runtime_loader::AdmittedGgufGroup;
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 const PROCESSOR: &str = "processor";
@@ -239,16 +239,16 @@ pub(super) fn turn_audio_chunk_samples(
 }
 
 pub(super) fn graph_component(
-    graph: &onnx_runtime_ir::Graph,
+    graph: &nxrt_ir::Graph,
 ) -> anyhow::Result<nxrt_metadata::WorkflowComponent> {
     super::prepared_image::graph_component(graph, None, &[])
 }
 
 fn projection_region(
-    graph: &onnx_runtime_ir::Graph,
-    outputs: &[onnx_runtime_ir::ValueId],
-    stop: Option<onnx_runtime_ir::ValueId>,
-) -> anyhow::Result<onnx_runtime_ir::Graph> {
+    graph: &nxrt_ir::Graph,
+    outputs: &[nxrt_ir::ValueId],
+    stop: Option<nxrt_ir::ValueId>,
+) -> anyhow::Result<nxrt_ir::Graph> {
     use std::collections::BTreeSet;
     let captures = graph.captured_inputs_by_node();
     let mut pending = outputs.to_vec();
@@ -279,7 +279,7 @@ fn projection_region(
             })
             .collect(),
     );
-    region.validate().map_err(onnx_runtime_ir::IrError::GraphInvalid)
+    region.validate().map_err(nxrt_ir::IrError::GraphInvalid)
         .context("source projection region is invalid; preserve its complete input and initializer boundary")?;
     Ok(region)
 }
@@ -586,7 +586,7 @@ pub(super) fn attach(
 }
 #[test]
 fn vocabulary_projection_is_lazy_without_dropping_recurrent_outputs_or_weight_owners() {
-    use onnx_runtime_ir::{DataType, Graph, Node, NodeId, TensorData, WeightRef, static_shape};
+    use nxrt_ir::{DataType, Graph, Node, NodeId, TensorData, WeightRef, static_shape};
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 24);
     let input = graph.create_named_value("input", DataType::Float32, static_shape([1, 2]));

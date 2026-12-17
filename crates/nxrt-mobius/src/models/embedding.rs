@@ -6,7 +6,7 @@ use crate::{
     component::GraphArtifact,
     nn,
 };
-use onnx_runtime_ir::{Attribute, DataType, TensorData};
+use nxrt_ir::{Attribute, DataType, TensorData};
 #[derive(Clone, Copy)]
 pub enum SequenceAssembly {
     Tokens,

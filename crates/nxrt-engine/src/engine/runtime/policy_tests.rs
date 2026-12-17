@@ -360,8 +360,8 @@ mod native_owner_pressure_tests {
 
     #[test]
     fn ordinary_native_load_does_not_silently_select_replay_payload_policy() -> anyhow::Result<()> {
-        use onnx_runtime_memory_api::Tier;
-        use onnx_runtime_memory_governor::MemoryGovernor;
+        use nxrt_memory_api::Tier;
+        use nxrt_memory_governor::MemoryGovernor;
         let engine = engine("tiny-native-engine")?;
         let target = engine
             .native_session
@@ -394,8 +394,8 @@ mod native_owner_pressure_tests {
     #[test]
     fn native_abort_restore_panic_attempts_proposer_undo_and_poisons_named_none()
     -> anyhow::Result<()> {
-        use onnx_runtime_memory_api::Tier;
-        use onnx_runtime_memory_governor::MemoryGovernor;
+        use nxrt_memory_api::Tier;
+        use nxrt_memory_governor::MemoryGovernor;
         for (poison_head, recovery_fault) in [
             (false, None),
             (true, None),
@@ -577,8 +577,8 @@ mod native_owner_pressure_tests {
     fn native_core_fork_required_owner_admission_failure_preserves_whole_request_boundary()
     -> anyhow::Result<()> {
         use crate::pipeline::StreamingGenerationControl;
-        use onnx_runtime_memory_api::Tier;
-        use onnx_runtime_memory_governor::MemoryGovernor;
+        use nxrt_memory_api::Tier;
+        use nxrt_memory_governor::MemoryGovernor;
         let original = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-native-random-state");
         let directory = tempfile::tempdir()?;

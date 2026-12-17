@@ -1,7 +1,7 @@
 //! Original GGUF roles -> reusable hybrid modules. No tensor payload transforms.
 use super::qwen4exp_facts::*;
 use crate::{MobiusError, Result, builder::Parameter, models::hybrid::*, nn::*};
-use onnx_runtime_ir::DataType;
+use nxrt_ir::DataType;
 fn invalid(v: &TensorView, what: &str) -> MobiusError {
     MobiusError::InvalidArgument(format!(
         "GGUF role {:?}: {what}; preserve its original source and use an explicit supported activation view",

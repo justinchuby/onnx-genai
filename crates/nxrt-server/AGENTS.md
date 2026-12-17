@@ -10,4 +10,4 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Media encoding/muxing codecs, tool/reasoning protocol dialects, or direct CUDA memory management (keep in shared core crates so CLI/Python/C ABI share identical behavior).
 
 ## Dependency boundary
-- Top-level surface; production dependencies flow downward to `nxrt-engine` and GenAI policy crates. Retire existing `onnx-runtime-loader` / `onnx-runtime-cuda-memory` edges rather than expanding them.
+- Top-level surface; production dependencies flow downward to `nxrt-engine` and GenAI policy crates. Retire existing `nxrt-loader` / `nxrt-cuda-memory` edges rather than expanding them.

@@ -70,7 +70,7 @@ fn qwen2_5_0_5b_native_cuda_speculative_generates_past_kv_bucket_growth() -> any
         return Ok(());
     };
     let model_dir = std::path::PathBuf::from(model_dir);
-    if onnx_runtime_ep_cuda::CudaExecutionProvider::new(0).is_err() {
+    if nxrt_ep_cuda::CudaExecutionProvider::new(0).is_err() {
         eprintln!("skipping: CUDA unavailable");
         return Ok(());
     }

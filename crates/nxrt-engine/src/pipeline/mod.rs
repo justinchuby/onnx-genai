@@ -537,7 +537,7 @@ mod dflash_constructor_admission_tests {
     fn supported_dflash_v1_reaches_component_model_admission() {
         let root = fixture();
         let directory_error =
-            PipelineModelDirectory::load(&root, &onnx_runtime_loader::OnnxLoadLimits::default())
+            PipelineModelDirectory::load(&root, &nxrt_loader::OnnxLoadLimits::default())
                 .expect_err("the deliberate missing_lm_head reference must fail model admission");
         let message = directory_error.to_string();
         assert!(
@@ -1094,7 +1094,7 @@ impl HostedWorkflowSource<'_> {
     }
     pub(crate) fn memory_profile(
         &self,
-        limits: &onnx_runtime_loader::OnnxLoadLimits,
+        limits: &nxrt_loader::OnnxLoadLimits,
     ) -> anyhow::Result<(u64, crate::engine::GraphMemoryEvidence)> {
         match self {
             Self::Keyed(product) => Ok((
@@ -1117,7 +1117,7 @@ impl HostedWorkflowSource<'_> {
 fn file_workflow_memory_profile(
     directory: &PipelineModelDirectory,
     weights: &crate::keyed_weights::GraphWeightFiles,
-    limits: &onnx_runtime_loader::OnnxLoadLimits,
+    limits: &nxrt_loader::OnnxLoadLimits,
 ) -> anyhow::Result<(u64, crate::engine::GraphMemoryEvidence)> {
     let bytes = directory
         .model_paths
@@ -1192,7 +1192,7 @@ pub(crate) struct PreparedWorkflow {
     pub(crate) directory: PipelineModelDirectory,
     pub(crate) graphs: BTreeMap<String, native_component::NativeComponentGraph>,
     pub(crate) tokenizer: nxrt_model_io::Tokenizer,
-    pub(crate) mapping: Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission>,
+    pub(crate) mapping: Arc<dyn nxrt_memory_api::source_mapping::ExternalMappingAdmission>,
     /// Unique original admitted container bytes, not a per-component sum.
     pub(crate) source_bytes: u64,
 }
@@ -1461,7 +1461,7 @@ impl WorkflowRuntime {
             scope.clone(),
         )?;
         let resources = governor.managed_cpu_memory_resources(
-            onnx_runtime_ep_cpu::CpuCacheRetention::new(memory_plan.f32_weight_cache_admitted),
+            nxrt_ep_cpu::CpuCacheRetention::new(memory_plan.f32_weight_cache_admitted),
         )?;
         let mut components = match prepared {
             HostedWorkflowSource::Keyed(product) => {
@@ -1766,7 +1766,7 @@ impl WorkflowRuntime {
         let residency_ceiling_bytes = resolve_memory_strategy_hot_tier_bytes(&config.limits, None)?;
         #[cfg(feature = "native-cuda")]
         let memory_strategy_overrides = crate::engine::memory_strategy_overrides_from_cuda_env(
-            onnx_runtime_ep_api::offload::DeviceOffloadPolicy::from_env(),
+            nxrt_ep_api::offload::DeviceOffloadPolicy::from_env(),
         );
         #[cfg(not(feature = "native-cuda"))]
         let memory_strategy_overrides = crate::engine::MemoryStrategyOverrides::default();
@@ -1794,7 +1794,7 @@ impl WorkflowRuntime {
             minimum_useful_weight_budget_bytes,
             #[cfg(feature = "native-cuda")]
             default_dynamic_device_budget_bytes: Some(
-                onnx_runtime_ep_api::offload::DEFAULT_DEVICE_OFFLOAD_BUDGET_BYTES,
+                nxrt_ep_api::offload::DEFAULT_DEVICE_OFFLOAD_BUDGET_BYTES,
             ),
             #[cfg(not(feature = "native-cuda"))]
             default_dynamic_device_budget_bytes: None,
@@ -1829,9 +1829,9 @@ impl WorkflowRuntime {
             None,
         )?;
         if runtime_manages_initializer_residency {
-            let available = onnx_runtime_memory_governor::MemoryGovernor::available(
+            let available = nxrt_memory_governor::MemoryGovernor::available(
                 &resource_governor.device_authority(),
-                onnx_runtime_memory_api::Tier::Device,
+                nxrt_memory_api::Tier::Device,
             );
             anyhow::ensure!(
                 model_weights_bytes <= available,
@@ -1943,9 +1943,9 @@ impl WorkflowRuntime {
             .checked_sub(source_initializer_reservation)
             .context("workflow initializer reservation accounting underflow")?;
         let island_reservation_admitted = if runtime_manages_initializer_residency {
-            let available = onnx_runtime_memory_governor::MemoryGovernor::available(
+            let available = nxrt_memory_governor::MemoryGovernor::available(
                 &resource_governor.device_authority(),
-                onnx_runtime_memory_api::Tier::Device,
+                nxrt_memory_api::Tier::Device,
             );
             if maximum_island_initializer_bytes <= available {
                 true
@@ -2049,7 +2049,7 @@ impl WorkflowRuntime {
                 },
                 device,
                 {
-                    let retention = onnx_runtime_ep_cpu::CpuCacheRetention::new(
+                    let retention = nxrt_ep_cpu::CpuCacheRetention::new(
                         memory_strategy_plan.f32_weight_cache_admitted,
                     );
                     match if workflow.storage_policy == nxrt_metadata::WorkflowStoragePolicy::PrivateHost
@@ -2246,9 +2246,9 @@ impl WorkflowRuntime {
     #[cfg(feature = "native-backend")]
     pub(crate) fn processor_host_tensor_allocator(
         &self,
-        authority: onnx_runtime_memory_governor::MemoryAuthorityId,
-        manager: &onnx_runtime_memory_governor::ProcessMemoryManager,
-    ) -> anyhow::Result<Option<onnx_runtime_session::HostTensorAllocator>> {
+        authority: nxrt_memory_governor::MemoryAuthorityId,
+        manager: &nxrt_memory_governor::ProcessMemoryManager,
+    ) -> anyhow::Result<Option<nxrt_session::HostTensorAllocator>> {
         self.backend.native_components.as_ref()
             .context("Native workflow processor payloads require loaded Native components; reload the package with its declared Native backend")?
             .borrow().host_tensor_allocator(authority, manager)
@@ -2261,7 +2261,7 @@ impl WorkflowRuntime {
     #[cfg(test)]
     pub(crate) fn inspect_native_component_sessions(
         &self,
-        inspect: &mut dyn FnMut(&str, &onnx_runtime_session::InferenceSession),
+        inspect: &mut dyn FnMut(&str, &nxrt_session::InferenceSession),
     ) {
         if let Some(components) = &self.backend.native_components {
             components.borrow().inspect_sessions(inspect);

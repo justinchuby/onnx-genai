@@ -203,7 +203,7 @@ depend on any of it, so they are separate.
 ## 5. Reproduce
 
 ```bash
-cargo test -p onnx-runtime-ep-cpu --lib --release bench_qgemm_ab -- --ignored --nocapture
+cargo test -p nxrt-ep-cpu --lib --release bench_qgemm_ab -- --ignored --nocapture
 ```
 
 Knobs: `QGEMM_AB_SHAPES` (`mxkxn`, comma-separated), `QGEMM_AB_THREADS`,

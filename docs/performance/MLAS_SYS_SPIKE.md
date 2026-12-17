@@ -5,7 +5,7 @@
 
 ## Question
 
-Our pure-Rust CPU GEMM (`onnx-runtime-ep-cpu` `SimdX86`, AVX2/FMA only) is
+Our pure-Rust CPU GEMM (`nxrt-ep-cpu` `SimdX86`, AVX2/FMA only) is
 ~2.2× slower single-thread than ONNX Runtime (which uses MLAS) on this host
 (Intel Sapphire Rapids Xeon 8480C: AVX-512 F/DQ/BW/VL/VNNI/BF16/FP16 + AMX).
 Can we get **parity by construction** by vendoring MLAS's real MIT-licensed
@@ -102,7 +102,7 @@ archives (~14 object archives). Incremental Rust rebuilds are unaffected
 ## What a real integration needs (beyond this spike)
 
 Rough effort estimate: **~1–2 focused weeks** to a production-quality
-`onnx-runtime-ep-cpu` backend, dominated by threading and the build matrix, not
+`nxrt-ep-cpu` backend, dominated by threading and the build matrix, not
 the GEMM itself.
 
 1. **Threadpool integration (M).** This spike passes a NULL threadpool
@@ -153,7 +153,7 @@ the GEMM itself.
 **GO.** Vendoring MLAS as an FFI crate is feasible with a plain `cc` build, is
 correct, and delivers ORT-class (parity/slightly-better) single-thread f32
 SGEMM on this AVX-512 host by using ORT's own kernels. Proceed to a real
-`onnx-runtime-ep-cpu` backend behind a Cargo feature, tackling threadpool
+`nxrt-ep-cpu` backend behind a Cargo feature, tackling threadpool
 integration first and deferring the Windows MASM build until a Windows target
 is required.
 

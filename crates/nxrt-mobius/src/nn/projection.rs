@@ -4,7 +4,7 @@ use crate::{
     MobiusError, Result,
     builder::{Input, Module, OpBuilder, Parameter, Value},
 };
-use onnx_runtime_ir::{Attribute, DataType};
+use nxrt_ir::{Attribute, DataType};
 fn invalid(message: &str) -> MobiusError {
     MobiusError::InvalidArgument(format!("three-way projection: {message}"))
 }
@@ -337,7 +337,7 @@ mod tests {
         builder::{GraphBuilder, Limits},
         component::TensorBinding,
     };
-    use onnx_runtime_ir::{DataType, WeightRef};
+    use nxrt_ir::{DataType, WeightRef};
     fn weight() -> Parameter {
         Parameter::new(TensorBinding {
             name: "original fused matrix".into(),

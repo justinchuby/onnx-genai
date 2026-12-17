@@ -4,7 +4,7 @@ use nxrt_engine::{
     CompressedStatePathStats, NativeDecodeCudaOptions, NativeDecodeDevice, NativeDecodeSession,
     compressed_state_map_lookups, native_cuda_provider_construction_attempts,
 };
-use onnx_runtime_session::DeviceBindingTransferStats;
+use nxrt_session::DeviceBindingTransferStats;
 
 static CUDA_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

@@ -130,7 +130,7 @@ def self_test(packages) -> int:
         ("cargo build -p nxrt-cli --features no-such-feature", "no feature"),
         ("cargo build -p nxrt-bench --bin no_such_bin", "no bin"),
         ("cargo test -p onnx-genai-nonexistent", "unknown package"),
-        ("cargo bench -p onnx-runtime-ep-cpu --bench no_such_bench", "no bench"),
+        ("cargo bench -p nxrt-ep-cpu --bench no_such_bench", "no bench"),
         ("cargo test -p nxrt-engine --features nxrt-ort/no-such", "no feature"),
     ]
     failures = 0

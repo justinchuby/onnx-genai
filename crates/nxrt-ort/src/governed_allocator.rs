@@ -38,10 +38,8 @@ use std::io::Write;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use onnx_runtime_memory_api::{
-    AllocationReleaseOutcome, DeviceAllocator, HostAllocator, MemoryRole, Tier,
-};
-use onnx_runtime_memory_governor::{HolderId, MemoryGovernor, MemoryLease};
+use nxrt_memory_api::{AllocationReleaseOutcome, DeviceAllocator, HostAllocator, MemoryRole, Tier};
+use nxrt_memory_governor::{HolderId, MemoryGovernor, MemoryLease};
 
 use crate::allocator::MemoryInfo;
 
@@ -221,7 +219,7 @@ impl Drop for GovernedAllocatorState {
 #[repr(C)]
 pub struct GovernedAllocator {
     /// Must be first: ORT treats `&self` as an `OrtAllocator`.
-    base: onnx_runtime_ort_sys::OrtAllocator,
+    base: nxrt_ort_sys::OrtAllocator,
     memory_info: crate::allocator::ResolvedMemoryInfo,
     state: Arc<GovernedAllocatorState>,
 }
@@ -270,7 +268,7 @@ impl GovernedAllocator {
     /// knowing which backend it got.
     ///
     /// [`new`]: Self::new
-    /// [`DeviceAllocator::commits_on_demand`]: onnx_runtime_memory_api::DeviceAllocator::commits_on_demand
+    /// [`DeviceAllocator::commits_on_demand`]: nxrt_memory_api::DeviceAllocator::commits_on_demand
     pub fn on_device(
         memory_info: MemoryInfo,
         memory: Arc<dyn DeviceAllocator>,
@@ -345,8 +343,8 @@ impl GovernedAllocator {
             )));
         }
         let mut allocator = Box::new(Self {
-            base: onnx_runtime_ort_sys::OrtAllocator {
-                version: onnx_runtime_ort_sys::ORT_API_VERSION,
+            base: nxrt_ort_sys::OrtAllocator {
+                version: nxrt_ort_sys::ORT_API_VERSION,
                 Alloc: Some(governed_alloc),
                 Free: Some(governed_free),
                 Info: Some(governed_info),
@@ -386,7 +384,7 @@ impl GovernedAllocator {
     /// This is the seam a caller replaces. Governance is unchanged — the same
     /// leases, roles and counters — only the source of the bytes moves.
     ///
-    /// The allocator's [`DeviceKey`](onnx_runtime_memory_api::DeviceKey)
+    /// The allocator's [`DeviceKey`](nxrt_memory_api::DeviceKey)
     /// must agree with the tier this allocator was built for. ONNX Runtime
     /// decides from the memory info whether a pointer is a host address, so an
     /// allocator returning device memory under host memory info turns a kernel
@@ -428,7 +426,7 @@ impl GovernedAllocator {
     pub fn commits_on_demand(&self) -> bool {
         self.state.memory.commits_on_demand()
     }
-    pub fn as_ort_allocator(&mut self) -> *mut onnx_runtime_ort_sys::OrtAllocator {
+    pub fn as_ort_allocator(&mut self) -> *mut nxrt_ort_sys::OrtAllocator {
         std::ptr::from_mut(&mut self.base)
     }
 
@@ -475,7 +473,7 @@ impl GovernedAllocator {
 /// `this` must be a pointer previously produced by
 /// [`GovernedAllocator::as_ort_allocator`].
 unsafe fn allocator_from_base<'a>(
-    this: *const onnx_runtime_ort_sys::OrtAllocator,
+    this: *const nxrt_ort_sys::OrtAllocator,
 ) -> &'a GovernedAllocator {
     // SAFETY: `base` is the first field of a `#[repr(C)]` struct, so the two
     // addresses coincide.
@@ -484,7 +482,7 @@ unsafe fn allocator_from_base<'a>(
 
 /// ORT's `Alloc`: memory taken during `Run`.
 unsafe extern "C" fn governed_alloc(
-    this: *mut onnx_runtime_ort_sys::OrtAllocator,
+    this: *mut nxrt_ort_sys::OrtAllocator,
     size: usize,
 ) -> *mut c_void {
     // SAFETY: ORT only calls this with a pointer we registered.
@@ -503,7 +501,7 @@ unsafe extern "C" fn governed_alloc(
 /// be charged to different roles, which is what eviction ordering needs — see
 /// [`AllocationRoles`].
 unsafe extern "C" fn governed_reserve(
-    this: *mut onnx_runtime_ort_sys::OrtAllocator,
+    this: *mut nxrt_ort_sys::OrtAllocator,
     size: usize,
 ) -> *mut c_void {
     // SAFETY: ORT only calls this with a pointer we registered.
@@ -607,7 +605,7 @@ unsafe fn governed_alloc_as(
     }
 }
 
-unsafe extern "C" fn governed_free(this: *mut onnx_runtime_ort_sys::OrtAllocator, p: *mut c_void) {
+unsafe extern "C" fn governed_free(this: *mut nxrt_ort_sys::OrtAllocator, p: *mut c_void) {
     if p.is_null() {
         return;
     }
@@ -686,9 +684,9 @@ unsafe extern "C" fn governed_free(this: *mut onnx_runtime_ort_sys::OrtAllocator
 /// than reported as zero: this allocator has no arena, and a zero would read as
 /// "an arena that never extended".
 unsafe extern "C" fn governed_get_stats(
-    this: *const onnx_runtime_ort_sys::OrtAllocator,
-    out: *mut *mut onnx_runtime_ort_sys::OrtKeyValuePairs,
-) -> onnx_runtime_ort_sys::OrtStatusPtr {
+    this: *const nxrt_ort_sys::OrtAllocator,
+    out: *mut *mut nxrt_ort_sys::OrtKeyValuePairs,
+) -> nxrt_ort_sys::OrtStatusPtr {
     // SAFETY: ORT only calls this with a pointer we registered.
     let allocator = unsafe { allocator_from_base(this) };
     let state = &allocator.state;
@@ -747,13 +745,13 @@ unsafe extern "C" fn governed_get_stats(
 /// device-backed allocator lands it *will* have an arena, and this is the hook
 /// its pressure response belongs in.
 unsafe extern "C" fn governed_shrink(
-    _this: *mut onnx_runtime_ort_sys::OrtAllocator,
-) -> onnx_runtime_ort_sys::OrtStatusPtr {
+    _this: *mut nxrt_ort_sys::OrtAllocator,
+) -> nxrt_ort_sys::OrtStatusPtr {
     std::ptr::null_mut()
 }
 unsafe extern "C" fn governed_info(
-    this: *const onnx_runtime_ort_sys::OrtAllocator,
-) -> *const onnx_runtime_ort_sys::OrtMemoryInfo {
+    this: *const nxrt_ort_sys::OrtAllocator,
+) -> *const nxrt_ort_sys::OrtMemoryInfo {
     // SAFETY: ORT only calls this with a pointer we registered.
     let allocator = unsafe { allocator_from_base(this) };
     allocator.memory_info.as_ptr()
@@ -925,7 +923,7 @@ pub fn register_governed_allocator(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
     use std::sync::Mutex;
 
     /// A device allocator must not be described to ONNX Runtime as host memory,
@@ -950,9 +948,9 @@ mod tests {
                 &self,
                 _bytes: usize,
                 _align: usize,
-            ) -> std::result::Result<std::ptr::NonNull<u8>, onnx_runtime_memory_api::MemoryError>
+            ) -> std::result::Result<std::ptr::NonNull<u8>, nxrt_memory_api::MemoryError>
             {
-                Err(onnx_runtime_memory_api::MemoryError::InvalidRequest {
+                Err(nxrt_memory_api::MemoryError::InvalidRequest {
                     tier: "device",
                     requested: 0,
                     reason: "test double",
@@ -964,14 +962,14 @@ mod tests {
                 _ptr: std::ptr::NonNull<u8>,
                 _bytes: usize,
                 _align: usize,
-            ) -> onnx_runtime_memory_api::AllocationReleaseOutcome {
-                onnx_runtime_memory_api::AllocationReleaseOutcome::complete(
-                    onnx_runtime_memory_api::ReleaseAccounting::eager(_bytes as u64),
+            ) -> nxrt_memory_api::AllocationReleaseOutcome {
+                nxrt_memory_api::AllocationReleaseOutcome::complete(
+                    nxrt_memory_api::ReleaseAccounting::eager(_bytes as u64),
                 )
             }
 
-            fn device(&self) -> onnx_runtime_memory_api::DeviceKey {
-                onnx_runtime_memory_api::DeviceKey::device(0)
+            fn device(&self) -> nxrt_memory_api::DeviceKey {
+                nxrt_memory_api::DeviceKey::device(0)
             }
 
             fn commits_on_demand(&self) -> bool {
@@ -1464,11 +1462,11 @@ mod tests {
         seen: Arc<Mutex<Vec<MemoryRole>>>,
     }
 
-    impl onnx_runtime_memory_governor::MemoryGovernor for RecordingGovernor {
+    impl nxrt_memory_governor::MemoryGovernor for RecordingGovernor {
         fn authority_id(
             &self,
-            tier: onnx_runtime_memory_api::Tier,
-        ) -> onnx_runtime_memory_governor::MemoryAuthorityId {
+            tier: nxrt_memory_api::Tier,
+        ) -> nxrt_memory_governor::MemoryAuthorityId {
             self.inner.authority_id(tier)
         }
 
@@ -1478,7 +1476,7 @@ mod tests {
             bytes: u64,
             role: MemoryRole,
             holder: HolderId,
-        ) -> Result<MemoryLease, onnx_runtime_memory_api::MemoryError> {
+        ) -> Result<MemoryLease, nxrt_memory_api::MemoryError> {
             let lease = self.inner.reserve(tier, bytes, role, holder)?;
             self.seen.lock().expect("roles").push(role);
             Ok(lease)
@@ -1615,7 +1613,7 @@ mod tests {
             &self,
             bytes: usize,
             align: usize,
-        ) -> Result<std::ptr::NonNull<u8>, onnx_runtime_memory_api::MemoryError> {
+        ) -> Result<std::ptr::NonNull<u8>, nxrt_memory_api::MemoryError> {
             let ptr = self.inner.allocate(bytes, align)?;
             self.allocations.fetch_add(1, Ordering::Relaxed);
             self.live_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
@@ -1627,12 +1625,12 @@ mod tests {
             ptr: std::ptr::NonNull<u8>,
             bytes: usize,
             align: usize,
-        ) -> onnx_runtime_memory_api::AllocationReleaseOutcome {
+        ) -> nxrt_memory_api::AllocationReleaseOutcome {
             // SAFETY: forwarded unchanged from this method's own contract.
             let outcome = unsafe { self.inner.release(ptr, bytes, align) };
             if matches!(
                 outcome,
-                onnx_runtime_memory_api::AllocationReleaseOutcome::Complete { .. }
+                nxrt_memory_api::AllocationReleaseOutcome::Complete { .. }
             ) {
                 self.deallocations.fetch_add(1, Ordering::Relaxed);
                 self.live_bytes.fetch_sub(bytes as u64, Ordering::Relaxed);
@@ -1640,8 +1638,8 @@ mod tests {
             outcome
         }
 
-        fn device(&self) -> onnx_runtime_memory_api::DeviceKey {
-            onnx_runtime_memory_api::DeviceKey::HOST
+        fn device(&self) -> nxrt_memory_api::DeviceKey {
+            nxrt_memory_api::DeviceKey::HOST
         }
     }
 
@@ -1654,7 +1652,7 @@ mod tests {
             &self,
             _bytes: usize,
             _align: usize,
-        ) -> Result<std::ptr::NonNull<u8>, onnx_runtime_memory_api::MemoryError> {
+        ) -> Result<std::ptr::NonNull<u8>, nxrt_memory_api::MemoryError> {
             unreachable!("the tier check must refuse this allocator before it is used")
         }
 
@@ -1663,12 +1661,12 @@ mod tests {
             _ptr: std::ptr::NonNull<u8>,
             _bytes: usize,
             _align: usize,
-        ) -> onnx_runtime_memory_api::AllocationReleaseOutcome {
+        ) -> nxrt_memory_api::AllocationReleaseOutcome {
             unreachable!("the tier check must refuse this allocator before it is used")
         }
 
-        fn device(&self) -> onnx_runtime_memory_api::DeviceKey {
-            onnx_runtime_memory_api::DeviceKey::device(0)
+        fn device(&self) -> nxrt_memory_api::DeviceKey {
+            nxrt_memory_api::DeviceKey::device(0)
         }
     }
 }

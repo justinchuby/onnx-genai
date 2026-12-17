@@ -289,9 +289,7 @@ fn check_resident_named_turn(growing: bool) -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires NVIDIA CUDA device 0 and a trusted CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn resident_named_growing_governed_cuda_shared_image() -> anyhow::Result<()> {
-    use onnx_runtime_session::{
-        plugin_interop::PluginDeviceFactory, plugin_interop::PluginDeviceGeometry,
-    };
+    use nxrt_session::{plugin_interop::PluginDeviceFactory, plugin_interop::PluginDeviceGeometry};
     let path = std::env::var_os("NXRT_CUDA_PLUGIN_PATH")
         .context("set NXRT_CUDA_PLUGIN_PATH to the separately built CUDA-enabled plugin cdylib")?;
     let library = std::path::PathBuf::from(path)
@@ -299,8 +297,7 @@ fn resident_named_growing_governed_cuda_shared_image() -> anyhow::Result<()> {
         .context("resolve NXRT_CUDA_PLUGIN_PATH to an existing trusted CUDA plugin image")?;
     let authority =
         crate::DeviceMemoryAuthority::new(crate::DeviceCompatibilityDomain::Cuda(0), 64 << 20);
-    let memory =
-        onnx_runtime_ep_api::abi::GovernedDeviceMemory::new(0, Arc::new(authority.clone()))?;
+    let memory = nxrt_ep_api::abi::GovernedDeviceMemory::new(0, Arc::new(authority.clone()))?;
     // SAFETY: the runner supplies the trusted CUDA plugin. Its Cast/Concat
     // path checks concrete output geometry and fences work before readback.
     let trusted = unsafe {
@@ -308,7 +305,7 @@ fn resident_named_growing_governed_cuda_shared_image() -> anyhow::Result<()> {
             library,
             None,
             "cuda_ep",
-            onnx_runtime_ir::DeviceType::Cuda,
+            nxrt_ir::DeviceType::Cuda,
             Default::default(),
             PluginDeviceFactory::Governed(memory),
             PluginDeviceGeometry::Symbolic,
@@ -797,7 +794,7 @@ fn prediction_time_limit_stop_observers_trim_unpublished_speculative_kv_before_c
 
 #[cfg(feature = "native-backend")]
 fn content_dependent_kv_fixture(source: &str) -> anyhow::Result<String> {
-    use onnx_runtime_loader::proto::onnx::{AttributeProto, attribute_proto::AttributeType};
+    use nxrt_loader::proto::onnx::{AttributeProto, attribute_proto::AttributeType};
     let mut model = onnx_std::textproto::from_textproto(source)?.to_proto()?;
     let graph = model
         .graph
@@ -891,12 +888,7 @@ fn native_cancelled_prompt_replacement_restores_exact_kv_contents() -> anyhow::R
         .context("warm KV")?;
     assert_eq!(baseline.0, [0.0]);
     let memory = engine.governor.memory().clone();
-    let used = || {
-        onnx_runtime_memory_governor::MemoryGovernor::used(
-            &memory,
-            onnx_runtime_memory_api::Tier::Host,
-        )
-    };
+    let used = || nxrt_memory_governor::MemoryGovernor::used(&memory, nxrt_memory_api::Tier::Host);
     let before = used();
     let mut append = engine.native_sessions[&session].tokens.to_vec();
     append.push(0);
@@ -1671,7 +1663,7 @@ fn request_cancellation_stops_cold_native_and_prompt_lookup_without_publication(
 
 #[cfg(feature = "native-backend")]
 fn native_speculative_per_position_fixture(directory: &Path) -> anyhow::Result<Engine> {
-    use onnx_runtime_loader::proto::onnx::{self, AttributeProto, NodeProto, TensorProto};
+    use nxrt_loader::proto::onnx::{self, AttributeProto, NodeProto, TensorProto};
     let source =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-native-engine");
     for file in ["inference_metadata.yaml", "tokenizer.json"] {
@@ -2658,13 +2650,11 @@ fn prompt_only_prefill_cache_restore_budget_shortfall_recomputes_honestly() -> a
     let prompt = [2, 4, 3];
     engine.prefill(prefill_request(&prompt))?;
     let memory = engine.governor.memory();
-    let available = onnx_runtime_memory_governor::MemoryGovernor::available(
+    let available =
+        nxrt_memory_governor::MemoryGovernor::available(memory, nxrt_memory_api::Tier::Host);
+    let _pressure = nxrt_memory_governor::MemoryGovernor::reserve(
         memory,
-        onnx_runtime_memory_api::Tier::Host,
-    );
-    let _pressure = onnx_runtime_memory_governor::MemoryGovernor::reserve(
-        memory,
-        onnx_runtime_memory_api::Tier::Host,
+        nxrt_memory_api::Tier::Host,
         available,
         Holder::OrtPrefixSnapshot.role(),
         Holder::OrtPrefixSnapshot.id(),

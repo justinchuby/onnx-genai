@@ -12,7 +12,7 @@ use crate::{
         read_parameter_rows,
     },
 };
-use onnx_runtime_ir::{Attribute, DataType, Graph, TensorData};
+use nxrt_ir::{Attribute, DataType, Graph, TensorData};
 use std::collections::BTreeMap;
 
 fn bad(detail: impl std::fmt::Display) -> MobiusError {

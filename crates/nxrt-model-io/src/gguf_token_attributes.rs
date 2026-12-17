@@ -183,12 +183,10 @@ pub(super) struct ResolvedTokenAttributes {
     pub primary_eos_token_id: Option<u32>,
     pub facts: Result<nxrt_metadata::TokenFacts>,
 }
-pub(super) fn numeric_id_value(
-    value: Option<&onnx_runtime_loader::GgufMetadataValue<'_>>,
-) -> Option<u32> {
+pub(super) fn numeric_id_value(value: Option<&nxrt_loader::GgufMetadataValue<'_>>) -> Option<u32> {
     match value {
-        Some(onnx_runtime_loader::GgufMetadataValue::Uint32(id)) => Some(*id),
-        Some(onnx_runtime_loader::GgufMetadataValue::Int32(id)) => u32::try_from(*id).ok(),
+        Some(nxrt_loader::GgufMetadataValue::Uint32(id)) => Some(*id),
+        Some(nxrt_loader::GgufMetadataValue::Int32(id)) => u32::try_from(*id).ok(),
         _ => None,
     }
 }
@@ -412,7 +410,7 @@ pub(super) fn resolve(
 #[cfg(test)]
 mod resolved_facts_tests {
     use super::*;
-    use onnx_runtime_loader::GgufMetadataValue as Fact;
+    use nxrt_loader::GgufMetadataValue as Fact;
     #[test]
     fn resolved_eog_keeps_distinct_numeric_roles_registered_rules_and_original_kinds() {
         let tokens: Vec<_> = [

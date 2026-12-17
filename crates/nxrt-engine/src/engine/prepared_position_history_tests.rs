@@ -69,7 +69,7 @@ fn original_position_history_native_full_snapshot_fork_foreign_authority_and_par
         Engine::from_prepared_with_memory_authority_provider(prepared, policy, provider)?;
     // Real source inputs near Int32 max; state records coordinates, not indices.
     let positions = [i32::MAX - 3, i32::MAX - 2];
-    let routed = onnx_runtime_session::Tensor::from_i64(
+    let routed = nxrt_session::Tensor::from_i64(
         &[1, 2],
         &positions.iter().map(|v| i64::from(*v)).collect::<Vec<_>>(),
     )?;
@@ -92,7 +92,7 @@ fn original_position_history_native_full_snapshot_fork_foreign_authority_and_par
         .snapshot_past()?;
     assert_real_position_snapshot(&baseline, &positions);
     let step =
-        || onnx_runtime_session::Tensor::from_i64(&[1, 1], &[i64::from(i32::MAX - 1)]).unwrap();
+        || nxrt_session::Tensor::from_i64(&[1, 1], &[i64::from(i32::MAX - 1)]).unwrap();
     let first = primary
         .native_decode_session_mut()
         .unwrap()

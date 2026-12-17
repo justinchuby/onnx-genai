@@ -1,7 +1,7 @@
 //! Format-independent stateless graph artifact. Execution and actual source
 //! admission stay with the canonical runtime loader and caller.
 use crate::{ModelGraphInfo, Result};
-use onnx_runtime_ir::{DataType, Graph};
+use nxrt_ir::{DataType, Graph};
 
 /// Original keyed initializer geometry. Storage and decoded logical dimensions
 /// remain distinct; actual source offsets/authority belong to the input frontend

@@ -13,7 +13,7 @@ use crate::{
         StreamGeometry, StreamMixer, read_parameter_rows,
     },
 };
-use onnx_runtime_ir::{Attribute, DataType};
+use nxrt_ir::{Attribute, DataType};
 fn invalid(detail: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!("hybrid stream backbone: {detail}"))
 }

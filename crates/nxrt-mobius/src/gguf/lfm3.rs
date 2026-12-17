@@ -17,8 +17,8 @@ use crate::{
         ShortConvActivation, SlidingWindowMask,
     },
 };
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{GgufIndex, GgufMetadataValue as M};
+use nxrt_ir::DataType;
+use nxrt_loader::{GgufIndex, GgufMetadataValue as M};
 use std::collections::{BTreeMap, BTreeSet};
 
 const F32: DataType = DataType::Float32;

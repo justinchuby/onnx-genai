@@ -12,10 +12,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
+use nxrt_ir::{DataType, Graph};
+use nxrt_loader::AdmittedWeightSource;
 use nxrt_mobius::gguf as mobius_gguf;
-use onnx_runtime_ir::{DataType, Graph};
-use onnx_runtime_loader::AdmittedWeightSource;
-use onnx_runtime_session::{DevicePreference, InferenceSession, KeyedWeightFile, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, KeyedWeightFile, Tensor};
 
 use crate::TokenId;
 use crate::engine::{EngineResourceGovernor, GgufImportPolicy, ImportedKvStorage};
@@ -30,9 +30,9 @@ fn build_eagle3_session(
     graph: Graph,
     keyed_files: &[KeyedWeightFile],
     device: &crate::NativeDecodeDevice,
-    mapping: Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission>,
+    mapping: Arc<dyn nxrt_memory_api::source_mapping::ExternalMappingAdmission>,
     governor: &Arc<EngineResourceGovernor>,
-    onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits,
+    onnx_load_limits: &nxrt_loader::OnnxLoadLimits,
 ) -> anyhow::Result<InferenceSession> {
     let cpu_resources = governor.cpu_memory_resources(Default::default());
     let state_scope = crate::ProcessorAllocationScope::external_host(
@@ -55,25 +55,21 @@ fn build_eagle3_session(
     let header_funding = state_scope
         .host_resource_funding()
         .context("prepare Host funding for EAGLE-3 sidecar session")?;
-    builder =
-        builder.sibling_executor_storage(onnx_runtime_session::SiblingStoragePolicy::HostFunding(
-            onnx_runtime_session::HostExecutorFunding::new(header_funding)
-                .context("validate Host funding for EAGLE-3 sidecar session")?,
-        ));
+    builder = builder.sibling_executor_storage(nxrt_session::SiblingStoragePolicy::HostFunding(
+        nxrt_session::HostExecutorFunding::new(header_funding)
+            .context("validate Host funding for EAGLE-3 sidecar session")?,
+    ));
     let host = Arc::new(
-        onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(cpu_resources)
+        nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(cpu_resources)
             .context("initialize CPU execution provider for EAGLE-3 sidecar")?,
     );
-    let cpu_ep: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = Arc::clone(&host) as _;
+    let cpu_ep: Arc<dyn nxrt_ep_api::ExecutionProvider> = Arc::clone(&host) as _;
     builder = builder.cpu_fallback_provider(Arc::clone(&cpu_ep));
     match device {
         crate::NativeDecodeDevice::Cpu => {
             if let Some(domain) = cpu_ep.resource_domain() {
                 builder = builder.execution_resources(Arc::new(
-                    onnx_runtime_ep_api::resources::ExecutionResources::new(
-                        domain.clone(),
-                        vec![],
-                    )?,
+                    nxrt_ep_api::resources::ExecutionResources::new(domain.clone(), vec![])?,
                 ));
             }
             builder = builder.execution_provider(Arc::clone(&cpu_ep));
@@ -111,11 +107,8 @@ fn build_eagle3_session(
         }
         crate::NativeDecodeDevice::TrustedDevicePlugin(config) => {
             let ep = Arc::new(
-                onnx_runtime_session::PluginExecutionProvider::new(
-                    config.clone(),
-                    Arc::clone(&cpu_ep),
-                )?
-                .with_fusion_min_net_score(i64::MIN),
+                nxrt_session::PluginExecutionProvider::new(config.clone(), Arc::clone(&cpu_ep))?
+                    .with_fusion_min_net_score(i64::MIN),
             );
             builder = builder.execution_provider(ep);
         }
@@ -128,7 +121,7 @@ fn build_eagle3_session(
 }
 
 fn read_d2t_table(
-    group: &onnx_runtime_loader::AdmittedGgufGroup<'_>,
+    group: &nxrt_loader::AdmittedGgufGroup<'_>,
     draft_vocab: usize,
     target_vocab: usize,
 ) -> anyhow::Result<Vec<TokenId>> {
@@ -209,7 +202,7 @@ impl GgufEagle3Runner {
         context_limit: Option<std::num::NonZeroUsize>,
         kv_storage: ImportedKvStorage,
         policy: &GgufImportPolicy,
-        onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits,
+        onnx_load_limits: &nxrt_loader::OnnxLoadLimits,
         governor: &Arc<EngineResourceGovernor>,
     ) -> anyhow::Result<Self> {
         let mapping = governor.mapping_admission();
@@ -224,7 +217,7 @@ impl GgufEagle3Runner {
             "eagle3-sidecar.gguf",
         )
         .with_context(|| format!("admit EAGLE-3 sidecar GGUF '{}'", path.display()))?;
-        let eagle_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+        let eagle_group = nxrt_loader::AdmittedGgufGroup::from_sources(
             &eagle_sources,
             policy.max_shards.get(),
             policy.header_bytes.get(),
@@ -249,7 +242,7 @@ impl GgufEagle3Runner {
                 path.display()
             );
             Some(
-                onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+                nxrt_loader::AdmittedGgufGroup::from_sources(
                     trunk_sources,
                     policy.max_shards.get(),
                     policy.header_bytes.get(),

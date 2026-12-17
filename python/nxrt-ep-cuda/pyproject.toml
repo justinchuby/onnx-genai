@@ -1,7 +1,7 @@
 # nxrt-ep-cuda — packaging for the ORT plugin-EP (CUDA) shared library.
 #
 # EXPERIMENTAL / PRE-RELEASE. The wheel bundles the compiled
-# `onnx-runtime-ep-cuda-plugin` cdylib built WITH the `cuda` cargo feature
+# `nxrt-ep-cuda-plugin` cdylib built WITH the `cuda` cargo feature
 # (CUDA 13). It exports the ORT plugin-EP C ABI (`CreateEpFactories` /
 # `ReleaseEpFactory`) and is consumed by ONNX Runtime via
 # `RegisterExecutionProviderLibrary`. It is NOT a PyO3 extension, so we build
@@ -85,7 +85,7 @@ test-command = 'python -c "import nxrt_ep_cuda, os; p=nxrt_ep_cuda.get_library_p
 
 [tool.cibuildwheel.linux]
 # manylinux container needs libclang (bindgen) + Rust. NO CUDA toolkit is
-# required: onnx-runtime-ep-cuda uses cudarc's `dynamic-loading`, so
+# required: nxrt-ep-cuda uses cudarc's `dynamic-loading`, so
 # `cargo build --features cuda` compiles without nvcc/headers and without a GPU
 # (CUDA libs are dlopen'd at runtime). Matches the nxrt-ep-cpu before-all.
 before-all = "dnf install -y clang-devel && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal"

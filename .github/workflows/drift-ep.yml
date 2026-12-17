@@ -9,14 +9,14 @@ on:
       - "Cargo.lock"
       - "Cargo.toml"
       - "crates/nxrt-engine/**"
-      - "crates/onnx-runtime-ep-api/**"
-      - "crates/onnx-runtime-ep-cpu/**"
-      - "crates/onnx-runtime-ep-drift-plugin/**"
-      - "crates/onnx-runtime-ep-plugin/**"
-      - "crates/onnx-runtime-ir/**"
-      - "crates/onnx-runtime-loader/**"
-      - "crates/onnx-runtime-session/**"
-      - "crates/onnx-runtime-shape-inference/**"
+      - "crates/nxrt-ep-api/**"
+      - "crates/nxrt-ep-cpu/**"
+      - "crates/nxrt-ep-drift-plugin/**"
+      - "crates/nxrt-ep-plugin/**"
+      - "crates/nxrt-ir/**"
+      - "crates/nxrt-loader/**"
+      - "crates/nxrt-session/**"
+      - "crates/nxrt-shape-inference/**"
   workflow_dispatch:
 
 permissions:
@@ -24,7 +24,7 @@ permissions:
 
 env:
   BAZEL: bazelisk
-  DRIFT_CRATE: crates/onnx-runtime-ep-drift-plugin
+  DRIFT_CRATE: crates/nxrt-ep-drift-plugin
   DRIFT_CHECKOUT: .drift-build/upstream
   DRIFT_REVISION: a575efa02cd528d9e3bbe7f6e1d2d865fcd6cb3a
 
@@ -43,15 +43,15 @@ jobs:
           - os: ubuntu-24.04
             backend: opencl
             library: libnxrt_drift_opencl.so
-            plugin: libonnx_runtime_ep_drift_plugin.so
+            plugin: libnxrt_ep_drift_plugin.so
           - os: windows-2025
             backend: opencl
             library: nxrt_drift_opencl.dll
-            plugin: onnx_runtime_ep_drift_plugin.dll
+            plugin: nxrt_ep_drift_plugin.dll
           - os: macos-15
             backend: metal
             library: libnxrt_drift_metal.dylib
-            plugin: libonnx_runtime_ep_drift_plugin.dylib
+            plugin: libnxrt_ep_drift_plugin.dylib
 
     steps:
       - uses: actions/checkout@v7
@@ -86,8 +86,8 @@ jobs:
           mkdir -p drift-artifacts
           "$DRIFT_CRATE/native/build-backend.sh" "$DRIFT_CHECKOUT" "$BACKEND" \
             "drift-artifacts/$BACKEND_LIBRARY" -- --jobs=4
-          cargo build --locked --release -p onnx-runtime-ep-drift-plugin --lib
-          cargo test --locked --release -p onnx-runtime-ep-drift-plugin --lib
+          cargo build --locked --release -p nxrt-ep-drift-plugin --lib
+          cargo test --locked --release -p nxrt-ep-drift-plugin --lib
           cp "target/release/$PLUGIN_LIBRARY" drift-artifacts/
       - name: Build Linux OpenGL ES backend
         if: runner.os == 'Linux'
@@ -104,25 +104,25 @@ jobs:
           NXRT_ML_DRIFT_TEST_DEVICE: opengl_es
         run: |
           export NXRT_ML_DRIFT_BACKEND_LIBRARY="$PWD/drift-artifacts/libnxrt_drift_opengl_es.so"
-          export NXRT_ML_DRIFT_TEST_PLUGIN="$PWD/drift-artifacts/libonnx_runtime_ep_drift_plugin.so"
+          export NXRT_ML_DRIFT_TEST_PLUGIN="$PWD/drift-artifacts/libnxrt_ep_drift_plugin.so"
           for test in strict_session strict_numeric_cast; do
             log="drift-artifacts/${test//_/-}.log"
-            cargo test --locked --release -p onnx-runtime-ep-drift-plugin \
+            cargo test --locked --release -p nxrt-ep-drift-plugin \
               --test strict_session -- "$test" --exact --ignored --nocapture \
               | tee "$log"
             grep -F '1 passed; 0 failed' "$log"
           done
-          cargo test --locked --release -p onnx-runtime-ep-drift-plugin \
+          cargo test --locked --release -p nxrt-ep-drift-plugin \
             --test trilu_dtypes -- trilu_preserves_fixed_width_bits_and_runtime_diagonals \
             --exact --ignored --nocapture | tee drift-artifacts/trilu-dtypes.log
           grep -F 'test trilu_preserves_fixed_width_bits_and_runtime_diagonals ... ok' drift-artifacts/trilu-dtypes.log
           grep -F 'test result: ok. 1 passed; 0 failed;' drift-artifacts/trilu-dtypes.log
       - name: Verify native model-function admission rules
         if: runner.os == 'Linux'
-        run: cargo test --locked --release -p onnx-runtime-ir --lib
+        run: cargo test --locked --release -p nxrt-ir --lib
       - name: Verify native FP64 matrix fallback
         if: runner.os == 'Linux'
-        run: cargo test --locked --release -p onnx-runtime-session --test host_matrix_fp64
+        run: cargo test --locked --release -p nxrt-session --test host_matrix_fp64
       - name: Compile the native GenAI Engine integration
         if: runner.os == 'Linux'
         run: |
@@ -133,7 +133,7 @@ jobs:
         shell: bash
         run: |
           nm -gU drift-artifacts/libnxrt_drift_metal.dylib > drift-backend-symbols.txt
-          nm -gU drift-artifacts/libonnx_runtime_ep_drift_plugin.dylib > drift-plugin-symbols.txt
+          nm -gU drift-artifacts/libnxrt_ep_drift_plugin.dylib > drift-plugin-symbols.txt
           test "$(awk '/ _nxrt_drift_/ { print $NF }' drift-backend-symbols.txt | sort)" = "$(printf '%s\n' _nxrt_drift_api_v5 _nxrt_drift_borrow_host_buffer_v1)"
           grep -E ' _CreateEpFactories$' drift-plugin-symbols.txt
           grep -E ' _ReleaseEpFactory$' drift-plugin-symbols.txt
@@ -151,9 +151,9 @@ jobs:
               !($backendExports -match 'Name: nxrt_drift_borrow_host_buffer_v1$')) {
             throw 'Unexpected Drift OpenCL DLL exports.'
           }
-          $symbols = & $reader --coff-exports 'drift-artifacts/onnx_runtime_ep_drift_plugin.dll'
+          $symbols = & $reader --coff-exports 'drift-artifacts/nxrt_ep_drift_plugin.dll'
           if ($LASTEXITCODE -ne 0) {
-            throw 'Could not inspect exports in onnx_runtime_ep_drift_plugin.dll.'
+            throw 'Could not inspect exports in nxrt_ep_drift_plugin.dll.'
           }
           foreach ($entry in @('CreateEpFactories', 'ReleaseEpFactory')) {
             if (!($symbols -match "Name: ${entry}$")) {
@@ -202,11 +202,11 @@ jobs:
           ios_sdk=$(xcrun --sdk iphoneos --show-sdk-path)
           export BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="-isysroot $ios_sdk"
           cargo build --locked --release --target aarch64-apple-ios \
-            -p onnx-runtime-ep-drift-plugin --lib
+            -p nxrt-ep-drift-plugin --lib
           cargo test --locked --release --target aarch64-apple-ios \
-            -p onnx-runtime-ep-drift-plugin --test strict_session --no-run \
+            -p nxrt-ep-drift-plugin --test strict_session --no-run \
             --message-format=json-render-diagnostics > drift-ios-artifacts.jsonl
-          cp target/aarch64-apple-ios/release/libonnx_runtime_ep_drift_plugin.dylib drift-artifacts/
+          cp target/aarch64-apple-ios/release/libnxrt_ep_drift_plugin.dylib drift-artifacts/
           python3 .github/scripts/drift_cargo_artifacts.py copy-test \
             drift-ios-artifacts.jsonl strict_session drift-artifacts/strict_session
           for artifact in drift-artifacts/*; do
@@ -266,12 +266,12 @@ jobs:
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
           export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--sysroot=$toolchain/sysroot"
           cargo build --locked --release --target aarch64-linux-android \
-            -p onnx-runtime-ep-drift-plugin --lib
+            -p nxrt-ep-drift-plugin --lib
           cargo test --locked --release --target aarch64-linux-android \
-            -p onnx-runtime-ep-drift-plugin --test strict_session --no-run \
+            -p nxrt-ep-drift-plugin --test strict_session --no-run \
             --message-format=json-render-diagnostics > drift-android-artifacts.jsonl
           release=target/aarch64-linux-android/release
-          cp "$release/libonnx_runtime_ep_drift_plugin.so" drift-artifacts/
+          cp "$release/libnxrt_ep_drift_plugin.so" drift-artifacts/
           cp "$toolchain/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" drift-artifacts/
           python3 .github/scripts/drift_cargo_artifacts.py copy-test \
             drift-android-artifacts.jsonl strict_session drift-artifacts/strict_session
@@ -327,7 +327,7 @@ jobs:
           const wasmExports = name => new Set(WebAssembly.Module.exports(
             new WebAssembly.Module(readFileSync(`drift-artifacts/${name}`)),
           ).map(item => item.name));
-          const plugin = wasmExports('onnx_runtime_ep_drift_plugin.wasm');
+          const plugin = wasmExports('nxrt_ep_drift_plugin.wasm');
           const expected = JSON.parse(readFileSync(
             `${process.env.DRIFT_CRATE}/native/emscripten/plugin.exports.json`, 'utf8',
           ));

@@ -74,7 +74,7 @@ impl TensorLayout {
         Ok(result)
     }
     fn dtype(&self) -> anyhow::Result<DataType> {
-        let kind = onnx_runtime_ir::DataType::from_onnx(i32::from(self.dtype))
+        let kind = nxrt_ir::DataType::from_onnx(i32::from(self.dtype))
             .context("workflow file has an unknown numeric dtype; use an intact supported file")?;
         super::device_ops::workflow_value_dtype(kind)
             .context("workflow file dtype is not carried by the workflow Value ABI")

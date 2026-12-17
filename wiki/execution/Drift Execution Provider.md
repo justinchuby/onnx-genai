@@ -20,18 +20,18 @@ updated: 2026-12-17
 # Drift Execution Provider
 
 > [!summary] 回答的问题
-> `onnx-runtime-ep-drift-plugin` 如何通过双层动态插件架构把 ONNX 图下沉到 Metal、OpenCL、OpenGL ES 与 WebGPU 等可移植 GPU 后端，同时保持算子重写、shader 生成与共享张量绑定的边界清晰？
+> `nxrt-ep-drift-plugin` 如何通过双层动态插件架构把 ONNX 图下沉到 Metal、OpenCL、OpenGL ES 与 WebGPU 等可移植 GPU 后端，同时保持算子重写、shader 生成与共享张量绑定的边界清晰？
 
 ## 一、双层动态架构：Rust 负责语义与下沉，Native Bridge 负责设备原语
 
-与直接静态调用 CUDA Driver API 的 `onnx-runtime-ep-cuda` 不同，ML Drift EP 采用**两层动态边界**，
+与直接静态调用 CUDA Driver API 的 `nxrt-ep-cuda` 不同，ML Drift EP 采用**两层动态边界**，
 将跨平台图编译与具体 GPU API 解耦：
 
 ```mermaid
 flowchart TB
-    SESSION[onnx-runtime-session<br/>PluginExecutionProvider]
-    PLUGIN[onnx-runtime-ep-drift-plugin cdylib<br/>CreateEpFactories · ReleaseEpFactory · nxrt_ep_query_extensions_v1]
-    LOWER[Rust 图重写 + 算子下沉 + Shader 生成<br/>src/drift/* · src/region/* · src/operators/*<br/>bindings via onnx-runtime-mldrift-sys]
+    SESSION[nxrt-session<br/>PluginExecutionProvider]
+    PLUGIN[nxrt-ep-drift-plugin cdylib<br/>CreateEpFactories · ReleaseEpFactory · nxrt_ep_query_extensions_v1]
+    LOWER[Rust 图重写 + 算子下沉 + Shader 生成<br/>src/drift/* · src/region/* · src/operators/*<br/>bindings via nxrt-mldrift-sys]
     BACKEND[外部 Native Backend 库<br/>NXRT_ML_DRIFT_BACKEND_LIBRARY<br/>metal · opencl · opengl_es · webgpu]
 
     SESSION -. ORT Plugin C ABI + nxrt_ep_query_extensions_v1 .-> PLUGIN
@@ -39,8 +39,8 @@ flowchart TB
     PLUGIN -. dlopen nxrt_drift_api_v5 .-> BACKEND
 ```
 
-- **外层边界（Host ↔ `onnx-runtime-ep-drift-plugin`）**：导出标准 ORT 插件入口
-  `CreateEpFactories` / `ReleaseEpFactory`（内部复用 `onnx-runtime-ep-plugin` 的共享
+- **外层边界（Host ↔ `nxrt-ep-drift-plugin`）**：导出标准 ORT 插件入口
+  `CreateEpFactories` / `ReleaseEpFactory`（内部复用 `nxrt-ep-plugin` 的共享
   `ExportedFactory`，向 ORT 报告固定工厂名 `"ml_drift"` 与 `DeviceSupport::cpu_only()`），
   并通过 `nxrt_ep_query_extensions_v1` 精确声明两项扩展能力：
   - `CAP_RETAIN_MODEL_FUNCTION_V1`（`nxrt_plugin_retain_model_function`）：有选择地保留
@@ -49,15 +49,15 @@ flowchart TB
   - `CAP_SHARED_TENSOR_ALLOCATOR_V1`（`shared_tensor::nxrt_get_shared_tensor_allocator`）：
     在支持的后端上暴露共享张量分配器（另有独立原生导出如 `nxrt_get_semantic_state_api`、
     `nxrt_query_host_alias_v1`，不属于 `nxrt_ep_query_extensions_v1` 表内条目）。
-- **内层边界（`onnx-runtime-ep-drift-plugin` ↔ Native Backend）**：在桌面/原生平台上，
+- **内层边界（`nxrt-ep-drift-plugin` ↔ Native Backend）**：在桌面/原生平台上，
   插件本身直接 `dlopen` 环境变量 `NXRT_ML_DRIFT_BACKEND_LIBRARY` 指定的动态库
-  （`onnx-runtime-mldrift-sys` 仅提供 `mldrift.h` 的 Rust FFI 绑定，不负责加载）；当宿主
+  （`nxrt-mldrift-sys` 仅提供 `mldrift.h` 的 Rust FFI 绑定，不负责加载）；当宿主
   传入带 `ml_drift:` 前缀的注册名（如 `ml_drift:metal`、`ml_drift:opengl_es`）时，后缀用于
   **校验**所加载后端的 `backend.name`（不匹配即拒绝，但不负责选择文件）。插件必须解析到
   `nxrt_drift_api_v5`，并可选解析 `nxrt_drift_borrow_host_buffer_v1`。（浏览器 WebGPU 场景
   则通过 Emscripten 预加载 Wasm side module，而非打开桌面动态库。）
 
-支持的 Native Backend 源码位于 `crates/onnx-runtime-ep-drift-plugin/native/`：
+支持的 Native Backend 源码位于 `crates/nxrt-ep-drift-plugin/native/`：
 - `metal_backend.mm`（`metal`，macOS / iOS）
 - `opencl_backend.cc`（`opencl`，Linux / Windows / Android）
 - `gl_backend.cc`（`opengl_es`，OpenGL ES）
@@ -69,7 +69,7 @@ flowchart TB
 是 Drift 内部替换节点使用的 opset-1 私有算子域，刻意与跨 EP 共享的 `pkg.nxrt._private` 隔离）：
 
 1. **Provider 级与整图 IR 重写 pass**：`src/drift/rewrite.rs` 提供共享的模式匹配与替换辅助
-   （复用 `onnx-runtime-ir::pattern` 与 `onnx-runtime-optimizer::RecognitionRule`）。实际在
+   （复用 `nxrt-ir::pattern` 与 `nxrt-optimizer::RecognitionRule`）。实际在
    IR 上执行的 rewrite pass 包括 `RankHistogramLookup`、`visibility::Fuse`（生成
    `IndexVisibility`）、`ShareIndexExpressions`、`HalfConvFusion`（将
    `Cast(BF16/FP16 -> FP32) -> Conv3d` 融合为 `pkg.nxrt._private.drift::HalfConv`，在支持
@@ -88,7 +88,7 @@ flowchart TB
    - 整分区编译默认开启但属于**机会式（opportunistic）**：能力或图条件不满足时跳过，准备期
      错误可回落到常规下沉；设置 `NXRT_DRIFT_COMPILE_PARTITION=0` 可关闭，设为 `1` 则对已认领
      分区的准备错误 fail closed（并不强制让所有图都合规）。
-   - `onnx-runtime-ep-plugin/src/compile_optimizer.rs` 中的 `rewritten_whole_graph_claim`
+   - `nxrt-ep-plugin/src/compile_optimizer.rs` 中的 `rewritten_whole_graph_claim`
      会在调用 `provider.admits_whole_partition(...)` 前先经 `seed_metadata` 注入常量
      initializer 元数据；配合 `src/drift/graph.rs` 中可由 `ConstantFolding` 求值的 `INT64`
      形状/参数子图、`CastLike` 归一化、平铺半精度/整型 `Gather` 与零元素 `Concat` 裁剪，
@@ -116,9 +116,9 @@ flowchart TB
      控制流循环条件与位置自增触发逐算子同步 GPU 往返。
    - **Metal 4 Direct-Device 半精度 GEMM、3D/1D 空间加速与 Apple Silicon 4B 零拷贝权重**：
      - 在支持 tensor ops 的 Metal 4 设备上，`operators/packed_matmul.rs` 通过 `Builder::pack_half_rowmajor`（在 `Builder` 内按输入张量与 dtype 缓存，跨 Q/K/V 与 Gate/Up 共享）将激活转为扁平行主序半精度缓冲，再经 `mpp::tensor_ops::matmul2d` 直接从设备内存计算 `32×32` / `64×32` / `64×64` 分块矩阵乘；当且仅当同时满足外层分块准入（`rows >= 4` 且设备支持 128 线程工作组）、`depth >= 8192`（且可被 `3072`/`4096`/`2048` 整除以获得 `split_k > 1`）、`rows <= 64`、`columns >= 32` 且 `columns % 32 == 0` 以及 `(ceil(rows / 64) * ceil(columns / 32)) <= 256` 时，启用 Split-K 归约路径。同时，在支持 subgroup 与 32 线程工作组的 Metal 设备上，`operators/packed_matmul.rs` 对单行解码（`rows == 1`）的 `Q4_K` 与 `Q6_K` 打包权重启用 32-lane 协作 Metal GEMV shader（列 slice 不少于 4 且设备支持 128 线程工作组时选用 4-simdgroup 配置，否则退回 1-simdgroup），整图编译器（`drift/graph.rs`）已泛化非 `Q8_0` 打包矩阵乘调度并支持经验证的 `pkg.gguf` 算子、无索引 `RotaryEmbedding`、`Gelu`（`none`/`tanh`）、`LayerNormalization`（FP32 stash）及分组 2D/3D `Conv`（同时对覆盖原语的非法 `model_functions` fail closed）。
-     - 跨会话与工作流放置优化：`onnx-runtime-session/src/plugin_provider.rs` 在插件代价模型的 `boundary_bytes` 与 `all_boundary_inputs_on_plugin` 计算中经 `is_runtime_input` 剔除常量 initializer，避免含权重的静态形状分区被误判为每步 Host↔Device 搬运开销；`nxrt-engine` 的 `WorkflowRuntime::interpreted_prepared` 现支持 `Plugin` / `TrustedDevicePlugin` 放置，且 `WorkflowNode::Branch` 改为原地作用域执行（仅保存静态写入键、O(1) 钉住活跃 `External` 别名，不再整表克隆张量）并缓存静态定形 `>= 4 KiB` 标量字面量。
-     - Apple Silicon（`MTLGPUFamilyApple1`）上 `metal_backend.mm` 将打包 `kInt32` 权重端口的 `ImportFlatInput` 对齐从 16 字节放宽至 4 字节，并配合 `operators/cast.rs` 的 1/2 字节标量解包消除 8 字节对齐 safetensors 权重分片的 `ImportAlignedCopy` 副本；同时 `onnx-runtime-session/src/executor/build.rs` 的 `fold_constant_weight_subgraphs` 在分区前于 CPU 上一次性折叠多算子纯常量权重派生子图（如 `weight_norm`），保留单算子半精度 `Cast` 融合。
-     - 3D/1D 音视频解码与整图编译覆盖：`region/spatial.rs` 与 `drift/graph.rs` 共用 `build_conv3d_half_program` / `build_conv3d_fp32_program`，使 5D `[1, C, T, H, W]` `Conv2d`/`Conv3d`（含 `Cast(BF16|FP16->F32) -> Conv` 权重/偏置融合与水平/垂直 tap 边界守卫；在具备 subgroup 支持的设备上，`build_conv3d_half_program` 的通用分块 `simdgroup_float8x8` 路径已扩展至准入水平填充形状 `pl >= 0, pl <= i32::MAX - 32, ow <= i32::MAX - 31, sw == 1, dw == 1, 1 <= kw <= 12`，原生 `simdgroup_bfloat8x8` BF16 MMA 则额外要求设备支持 tensor ops、BF16 权重且 `kw <= 3`——两者均采用零钳位 `InRow` 加载配合 shader 内 `!isfinite` 边界修复，跳过越界填充 tap 重算非有限边界车道以与标量卷积一致并避免填充位 `0 * Inf -> NaN`，将 Cosmos3-Nano `vae/decoder` 在 Apple M5 Ultra Metal 4 上的总 GPU 耗时降低 41% 至 `3,574 ms`；`pair_rows` 保持仅在无水平/垂直填充时启用）、非分组 1D `Conv`/`ConvTranspose`、单遍合并 `Program::Swish` 与 `ReduceL2`（单条非通道轴走单遍合并 shader，通道轴或多轴走 `Mul -> Sum -> Sqrt`；标量输入在默认 `noop_with_empty_axes=0` 时计算 `Abs`，`noop_with_empty_axes=1` 时原样透传；rank-5+ 轴满足可折叠条件时一并准入）、rank-5+ `Pad`/`Clip`、多输出 `Split`、nearest `Resize` 以及超过 4 条非单位轴的折叠 N-D `Tile`/`Transpose` 均可在整图单分区内下沉到 Metal（例如 621 节点 3D 视频 VAE 可整图单分区编译）；同时 `operators/window.rs` 通过共享 `onnx_runtime_ep_api::window::parse_hamming_coeffs` 支持 `HammingWindow` opset 17–28 与 opset 29+（`alpha`/`beta` 属性及对称 `size = 1 -> 1.0`）。
+     - 跨会话与工作流放置优化：`nxrt-session/src/plugin_provider.rs` 在插件代价模型的 `boundary_bytes` 与 `all_boundary_inputs_on_plugin` 计算中经 `is_runtime_input` 剔除常量 initializer，避免含权重的静态形状分区被误判为每步 Host↔Device 搬运开销；`nxrt-engine` 的 `WorkflowRuntime::interpreted_prepared` 现支持 `Plugin` / `TrustedDevicePlugin` 放置，且 `WorkflowNode::Branch` 改为原地作用域执行（仅保存静态写入键、O(1) 钉住活跃 `External` 别名，不再整表克隆张量）并缓存静态定形 `>= 4 KiB` 标量字面量。
+     - Apple Silicon（`MTLGPUFamilyApple1`）上 `metal_backend.mm` 将打包 `kInt32` 权重端口的 `ImportFlatInput` 对齐从 16 字节放宽至 4 字节，并配合 `operators/cast.rs` 的 1/2 字节标量解包消除 8 字节对齐 safetensors 权重分片的 `ImportAlignedCopy` 副本；同时 `nxrt-session/src/executor/build.rs` 的 `fold_constant_weight_subgraphs` 在分区前于 CPU 上一次性折叠多算子纯常量权重派生子图（如 `weight_norm`），保留单算子半精度 `Cast` 融合。
+     - 3D/1D 音视频解码与整图编译覆盖：`region/spatial.rs` 与 `drift/graph.rs` 共用 `build_conv3d_half_program` / `build_conv3d_fp32_program`，使 5D `[1, C, T, H, W]` `Conv2d`/`Conv3d`（含 `Cast(BF16|FP16->F32) -> Conv` 权重/偏置融合与水平/垂直 tap 边界守卫；在具备 subgroup 支持的设备上，`build_conv3d_half_program` 的通用分块 `simdgroup_float8x8` 路径已扩展至准入水平填充形状 `pl >= 0, pl <= i32::MAX - 32, ow <= i32::MAX - 31, sw == 1, dw == 1, 1 <= kw <= 12`，原生 `simdgroup_bfloat8x8` BF16 MMA 则额外要求设备支持 tensor ops、BF16 权重且 `kw <= 3`——两者均采用零钳位 `InRow` 加载配合 shader 内 `!isfinite` 边界修复，跳过越界填充 tap 重算非有限边界车道以与标量卷积一致并避免填充位 `0 * Inf -> NaN`，将 Cosmos3-Nano `vae/decoder` 在 Apple M5 Ultra Metal 4 上的总 GPU 耗时降低 41% 至 `3,574 ms`；`pair_rows` 保持仅在无水平/垂直填充时启用）、非分组 1D `Conv`/`ConvTranspose`、单遍合并 `Program::Swish` 与 `ReduceL2`（单条非通道轴走单遍合并 shader，通道轴或多轴走 `Mul -> Sum -> Sqrt`；标量输入在默认 `noop_with_empty_axes=0` 时计算 `Abs`，`noop_with_empty_axes=1` 时原样透传；rank-5+ 轴满足可折叠条件时一并准入）、rank-5+ `Pad`/`Clip`、多输出 `Split`、nearest `Resize` 以及超过 4 条非单位轴的折叠 N-D `Tile`/`Transpose` 均可在整图单分区内下沉到 Metal（例如 621 节点 3D 视频 VAE 可整图单分区编译）；同时 `operators/window.rs` 通过共享 `nxrt_ep_api::window::parse_hamming_coeffs` 支持 `HammingWindow` opset 17–28 与 opset 29+（`alpha`/`beta` 属性及对称 `size = 1 -> 1.0`）。
 
 ## 三、设备对象生命周期与共享张量边界
 
@@ -149,7 +149,7 @@ flowchart TB
   `ONNX_GENAI_ORT_SESSION_OPTIONS='session.disable_cpu_ep_fallback=1'`）；注意关闭 CPU EP
   fallback 不等于所有算子都在 GPU 执行，因为 Drift 插件自身会在 host 上直接求值 `Shape` 与
   `Size` 等元数据算子。
-- 严格回归测试位于 `crates/onnx-runtime-ep-drift-plugin/tests/strict_session.rs`（测试内部
+- 严格回归测试位于 `crates/nxrt-ep-drift-plugin/tests/strict_session.rs`（测试内部
   自行选择 `Exclusive` 放置，需显式设置 `NXRT_ML_DRIFT_BACKEND_LIBRARY`、
   `NXRT_ML_DRIFT_TEST_PLUGIN` 与 `NXRT_ML_DRIFT_TEST_DEVICE=metal` 并携带 `--ignored` 运行）。
 
@@ -185,11 +185,11 @@ flowchart TB
 
 ## 正式来源
 
-- [`crates/onnx-runtime-ep-drift-plugin/README.md`](../../crates/onnx-runtime-ep-drift-plugin/README.md)
-- [`crates/onnx-runtime-ep-drift-plugin/src/lib.rs`](../../crates/onnx-runtime-ep-drift-plugin/src/lib.rs)
-- [`crates/onnx-runtime-ep-drift-plugin/src/drift/mod.rs`](../../crates/onnx-runtime-ep-drift-plugin/src/drift/mod.rs)
-- [`crates/onnx-runtime-ep-drift-plugin/src/shared_tensor.rs`](../../crates/onnx-runtime-ep-drift-plugin/src/shared_tensor.rs)
-- [`crates/onnx-runtime-mldrift-sys/include/mldrift.h`](../../crates/onnx-runtime-mldrift-sys/include/mldrift.h)
+- [`crates/nxrt-ep-drift-plugin/README.md`](../../crates/nxrt-ep-drift-plugin/README.md)
+- [`crates/nxrt-ep-drift-plugin/src/lib.rs`](../../crates/nxrt-ep-drift-plugin/src/lib.rs)
+- [`crates/nxrt-ep-drift-plugin/src/drift/mod.rs`](../../crates/nxrt-ep-drift-plugin/src/drift/mod.rs)
+- [`crates/nxrt-ep-drift-plugin/src/shared_tensor.rs`](../../crates/nxrt-ep-drift-plugin/src/shared_tensor.rs)
+- [`crates/nxrt-mldrift-sys/include/mldrift.h`](../../crates/nxrt-mldrift-sys/include/mldrift.h)
 - [`.github/workflows/drift-ep.yml`](../../.github/workflows/drift-ep.yml)
 
 ## 相关笔记

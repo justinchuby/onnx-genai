@@ -32,8 +32,8 @@
 //! the caller's responsibility", and the callers were three `HolderId::new(N)`
 //! constants with hand-picked numbers in two different files.
 
-use onnx_runtime_memory_api::{MemoryError, MemoryRole, Tier};
-use onnx_runtime_memory_governor::{HolderId, MemoryGovernor};
+use nxrt_memory_api::{MemoryError, MemoryRole, Tier};
+use nxrt_memory_governor::{HolderId, MemoryGovernor};
 
 /// Declares the holder registry from one list, so the enum, [`Holder::ALL`] and
 /// [`Holder::id`] cannot disagree.
@@ -287,7 +287,7 @@ struct PlanEntry {
     /// Set when the tier was a fact about the running system rather than about
     /// the holder -- see [`ModelMemoryPlan::reserve_on`].
     tier: Option<Tier>,
-    lease: onnx_runtime_memory_governor::MemoryLease,
+    lease: nxrt_memory_governor::MemoryLease,
 }
 
 #[cfg(feature = "native-cuda")]

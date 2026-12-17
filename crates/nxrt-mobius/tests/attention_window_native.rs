@@ -1,11 +1,11 @@
 //! Actual Native execution of the same local mask module across canonical layouts.
+use nxrt_ir::{DataType, Graph};
 use nxrt_mobius::{
     Result,
     builder::{GraphBuilder, Limits, Module},
     nn::{PrefixWindowInputs, PrefixWindowMask, SlidingWindowMask, WindowInputs},
 };
-use onnx_runtime_ir::{DataType, Graph};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 
 fn task() -> Result<Graph> {
     let mut graph = GraphBuilder::new(Limits {

@@ -494,7 +494,7 @@ fn resolve_graph_symbols(
     root: &Path,
 ) -> anyhow::Result<BTreeMap<String, i64>> {
     let mut symbols: BTreeMap<String, i64> = BTreeMap::new();
-    let mut graphs: HashMap<String, onnx_runtime_ir::Graph> = HashMap::new();
+    let mut graphs: HashMap<String, nxrt_ir::Graph> = HashMap::new();
     for step in walk_invokes(&workflow.steps) {
         let WorkflowStep::Invoke {
             component, inputs, ..
@@ -512,17 +512,14 @@ fn resolve_graph_symbols(
             Some(graph) => graph,
             None => {
                 let path: PathBuf = root.join(artifact);
-                let graph = onnx_runtime_loader::load_model(
-                    &path,
-                    &onnx_runtime_loader::OnnxLoadLimits::default(),
-                )
-                .with_context(|| {
-                    format!(
-                        "failed to read component '{component}' at {} to resolve its declared \
+                let graph = nxrt_loader::load_model(&path, &nxrt_loader::OnnxLoadLimits::default())
+                    .with_context(|| {
+                        format!(
+                            "failed to read component '{component}' at {} to resolve its declared \
                          extents",
-                        path.display()
-                    )
-                })?;
+                            path.display()
+                        )
+                    })?;
                 graphs.entry(component.clone()).or_insert(graph)
             }
         };
@@ -544,7 +541,7 @@ fn resolve_graph_symbols(
 }
 
 /// A graph input's declared dimensions, `None` where the graph is symbolic.
-fn graph_input_shape(graph: &onnx_runtime_ir::Graph, port: &str) -> Option<Vec<Option<i64>>> {
+fn graph_input_shape(graph: &nxrt_ir::Graph, port: &str) -> Option<Vec<Option<i64>>> {
     let value = graph
         .inputs()
         .iter()

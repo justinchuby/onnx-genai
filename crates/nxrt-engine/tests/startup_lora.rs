@@ -75,7 +75,7 @@ fn package(
             .remove(serde_yaml::Value::String("adapters".into()));
         let path = root.join("model.onnx");
         let mut model =
-            onnx_runtime_loader::proto::onnx::ModelProto::decode(std::fs::read(&path)?.as_slice())?;
+            nxrt_loader::proto::onnx::ModelProto::decode(std::fs::read(&path)?.as_slice())?;
         let graph = model.graph.as_mut().unwrap();
         for initializer in &mut graph.initializer {
             if initializer.name == "exported.opaque.matrix" {
@@ -215,7 +215,7 @@ fn startup_lora_invalid_source_does_not_publish_and_corrected_registration_retri
 }
 
 struct ProcessPolicy {
-    manager: onnx_runtime_memory_governor::ProcessMemoryManager,
+    manager: nxrt_memory_governor::ProcessMemoryManager,
     host: std::sync::Mutex<Option<nxrt_engine::HostMemoryAuthority>>,
     device: std::sync::Mutex<Option<nxrt_engine::DeviceMemoryAuthority>>,
 }
@@ -234,7 +234,7 @@ impl nxrt_engine::MemoryAuthorityProvider for ProcessPolicy {
         );
         Ok(authority.clone())
     }
-    fn process_memory_manager(&self) -> onnx_runtime_memory_governor::ProcessMemoryManager {
+    fn process_memory_manager(&self) -> nxrt_memory_governor::ProcessMemoryManager {
         self.manager.clone()
     }
     fn validate_limit(
@@ -262,8 +262,8 @@ impl nxrt_engine::MemoryAuthorityProvider for ProcessPolicy {
 
 #[test]
 fn startup_lora_process_budget_refusal_releases_and_same_authority_retries() -> anyhow::Result<()> {
-    use onnx_runtime_memory_api::Tier;
-    use onnx_runtime_memory_governor::{ProcessMemoryLimits, ProcessMemoryManager};
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::{ProcessMemoryLimits, ProcessMemoryManager};
     let root = tempfile::tempdir()?;
     let external = tempfile::tempdir()?;
     let path = external.path().join("budgeted.gguf");
@@ -287,7 +287,7 @@ fn startup_lora_process_budget_refusal_releases_and_same_authority_retries() -> 
     eprintln!("actual startup request process-admission refusal: {error:#}");
     assert!(
         error.chain().any(|cause| cause
-            .downcast_ref::<onnx_runtime_memory_api::MemoryError>()
+            .downcast_ref::<nxrt_memory_api::MemoryError>()
             .is_some()),
         "{error:#}"
     );
@@ -375,7 +375,7 @@ enum ProjectionLayout {
 }
 fn projection_layout(root: &Path, layout: ProjectionLayout) -> anyhow::Result<()> {
     use ProjectionLayout::*;
-    use onnx_runtime_loader::proto::onnx;
+    use nxrt_loader::proto::onnx;
     let left = matches!(layout, LeftStoredOutIn | LeftViewOfInOut);
     let view = matches!(layout, RightViewOfOutIn | LeftViewOfInOut);
     let path = root.join("model.onnx");
@@ -473,8 +473,8 @@ fn projection_layout(root: &Path, layout: ProjectionLayout) -> anyhow::Result<()
 #[test]
 fn startup_lora_worker_factory_rejects_changed_external_payload_and_retries_same_proof()
 -> anyhow::Result<()> {
-    use onnx_runtime_memory_api::Tier;
-    use onnx_runtime_memory_governor::{ProcessMemoryLimits, ProcessMemoryManager};
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::{ProcessMemoryLimits, ProcessMemoryManager};
     let root = tempfile::tempdir()?;
     let external = tempfile::tempdir()?;
     let path = external.path().join("frozen.gguf");

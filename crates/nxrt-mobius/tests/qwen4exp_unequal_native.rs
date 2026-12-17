@@ -6,7 +6,7 @@ mod fixture {
 #[path = "support/qwen4exp_native_task.rs"]
 mod task;
 use fixture::{UNEQUAL_CHUNKS as CHUNKS, UNEQUAL_TOKENS as TOKENS};
-use onnx_runtime_loader::gguf_index;
+use nxrt_loader::gguf_index;
 #[test]
 fn qwen4_mixed_unequal_attention_index_partial_rope_native_all_states_and_eos_chunks() {
     let bytes = fixture::MixedQwen4Fixture::unequal_widths().single_file();
@@ -92,6 +92,8 @@ fn qwen4_mixed_unequal_attention_index_partial_rope_native_all_states_and_eos_ch
 
 #[test]
 fn qwen4_unequal_indexer_actual_scores_use_index_width_and_partial_rotary_prefix() {
+    use nxrt_ir::DataType;
+    use nxrt_loader::KeyedWeightFile;
     use nxrt_mobius::{
         builder::{GraphBuilder, Limits, Module, Parameter},
         component::TensorBinding,
@@ -101,9 +103,7 @@ fn qwen4_unequal_indexer_actual_scores_use_index_width_and_partial_rotary_prefix
             PooledKeyIndexerConfig, PooledKeyIndexerInputs, PooledKeyIndexerWeights,
         },
     };
-    use onnx_runtime_ir::DataType;
-    use onnx_runtime_loader::KeyedWeightFile;
-    use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+    use nxrt_session::{DevicePreference, InferenceSession, Tensor};
     let bytes = fixture::MixedQwen4Fixture::unequal_widths().single_file();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("unequal-indexer.gguf");

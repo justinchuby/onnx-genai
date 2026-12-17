@@ -7,7 +7,7 @@
 **Method:** two harnesses, both driving the production entry point
 (`ExecutionProvider::get_kernel` + `Kernel::execute`), arms selected by
 environment inside **one** build:
-  * `cargo bench -p onnx-runtime-ep-cpu --bench int8_prefill_route_ab` — kernel-level, median of 7 timed calls per arm per shape, reported as the median of 3 interleaved arm-pairs.
+  * `cargo bench -p nxrt-ep-cpu --bench int8_prefill_route_ab` — kernel-level, median of 7 timed calls per arm per shape, reported as the median of 3 interleaved arm-pairs.
   * `scripts/ort_ab/ab.py` — native/ORT ratio measured inside one process on one graph, arms interleaved trial by trial.
 
 ## What was wrong

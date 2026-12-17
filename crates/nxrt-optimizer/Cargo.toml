@@ -1,0 +1,20 @@
+[package]
+name = "nxrt-optimizer"
+description = "Device-independent graph→graph optimization passes for the ORT 2.0 runtime: dead-node elimination, bounded constant folding, and op fusion over nxrt-ir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["onnx", "optimizer", "fusion", "inference", "runtime"]
+categories = ["science", "compilers"]
+
+[dependencies]
+nxrt-ir = { workspace = true }
+nxrt-tracer = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+nxrt-loader = { workspace = true }
+
+[lints]
+workspace = true

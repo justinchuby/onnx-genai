@@ -18,13 +18,13 @@ use nxrt_engine::{
     GenerateRequest, NativeDecodeDevice, NativeDecodeSession, PipelineGenerateRequest,
     ProcessorChain, SpeculativeMode, SpeculativeStats, parse_resource_limit,
 };
+use nxrt_ep_api::RawDeviceAllocationSiteStats;
 use nxrt_metadata::{DecoderAbi, KvOwnership, SequenceInputKind};
 use nxrt_model_io::DataType;
 use nxrt_model_io::Tokenizer;
 use nxrt_model_io::Value;
 use nxrt_ort::{available_execution_providers, profile};
-use onnx_runtime_ep_api::RawDeviceAllocationSiteStats;
-use onnx_runtime_session::InferenceSession;
+use nxrt_session::InferenceSession;
 
 /// Honor `ONNX_GENAI_VRAM_LIMIT` in the profiler, mirroring the server CLI.
 ///
@@ -179,7 +179,7 @@ struct Args {
     /// measure prefill; leave it off to measure warm-cache serving.
     #[arg(long)]
     no_prefix_cache: bool,
-    /// When set, capture an `onnx-runtime-tracer` timeline of a single traced
+    /// When set, capture an `nxrt-tracer` timeline of a single traced
     /// generation and write it as Chrome JSON to this path. Surfaces the per-op
     /// executor spans with `kernel_variant` / `capture_status` fields. Tracing
     /// is left OFF for the timed warmup/measurement runs so throughput is
@@ -3176,8 +3176,8 @@ fn run_steady(args: &Args, model_dir: &Path, device: NativeDecodeDevice) -> Resu
         );
     }
     profile::reset();
-    onnx_runtime_session::diagnostics::reset_exec_phase_profile();
-    onnx_runtime_session::diagnostics::reset_dense_prefetch_gap_stats();
+    nxrt_session::diagnostics::reset_exec_phase_profile();
+    nxrt_session::diagnostics::reset_dense_prefetch_gap_stats();
     reset_cuda_offload_stats();
     let cuda_before = engine.native_cuda_debug_stats();
 
@@ -3266,7 +3266,7 @@ fn run_steady(args: &Args, model_dir: &Path, device: NativeDecodeDevice) -> Resu
     if profile::enabled() {
         println!("{}", profile::report(generated as u64));
     }
-    onnx_runtime_session::diagnostics::print_exec_phase_profile();
+    nxrt_session::diagnostics::print_exec_phase_profile();
     Ok(())
 }
 
@@ -3898,10 +3898,10 @@ fn main() -> Result<()> {
         // so the resulting timeline contains real decode-op variant + capture
         // reasons. We disable tracing again immediately afterwards so the timed
         // warmup/measurement loops below run with zero tracing overhead.
-        let (ctx, collector) = onnx_runtime_tracer::TraceContext::in_memory();
+        let (ctx, collector) = nxrt_tracer::TraceContext::in_memory();
         session.set_trace_context(ctx);
         std::hint::black_box(generate(&mut session, &prompt_tokens, args.tokens, &args)?);
-        session.set_trace_context(onnx_runtime_tracer::TraceContext::noop());
+        session.set_trace_context(nxrt_tracer::TraceContext::noop());
         let json = collector.to_chrome_json();
         std::fs::write(trace_path, &json)
             .with_context(|| format!("failed to write trace to {}", trace_path.display()))?;
@@ -3918,7 +3918,7 @@ fn main() -> Result<()> {
     profile::reset();
     reset_cuda_offload_stats();
 
-    onnx_runtime_session::diagnostics::reset_dense_prefetch_gap_stats();
+    nxrt_session::diagnostics::reset_dense_prefetch_gap_stats();
     reset_cuda_offload_stats();
 
     let stats_before = session.cuda_kv_debug_stats();

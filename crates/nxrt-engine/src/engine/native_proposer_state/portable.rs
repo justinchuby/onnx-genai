@@ -1,7 +1,7 @@
 //! Portable codecs for exactly the independently loaded Native proposer.
 use super::*;
 use crate::native_decode::NativeStateFileLimits;
-use onnx_runtime_memory_governor::{MemoryGovernor, MemoryLease};
+use nxrt_memory_governor::{MemoryGovernor, MemoryLease};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::sync::Arc;

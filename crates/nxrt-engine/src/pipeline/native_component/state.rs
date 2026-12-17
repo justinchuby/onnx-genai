@@ -49,15 +49,13 @@ pub(super) fn component_metadata_bound(
                         (codec.portable_schema().len() as u64)
                             .checked_mul(16)
                             .ok_or_else(|| {
-                                onnx_runtime_session::SessionError::Internal(
+                                nxrt_session::SessionError::Internal(
                                     "codec identity size overflows".into(),
                                 )
                             })?,
                     )
                     .ok_or_else(|| {
-                        onnx_runtime_session::SessionError::Internal(
-                            "node metadata size overflows".into(),
-                        )
+                        nxrt_session::SessionError::Internal("node metadata size overflows".into())
                     })?;
                 for step in path.graphs.iter() {
                     node = node
@@ -66,15 +64,13 @@ pub(super) fn component_metadata_bound(
                             n.checked_add((step.attribute.name.len() as u64).checked_mul(16)?)
                         })
                         .ok_or_else(|| {
-                            onnx_runtime_session::SessionError::Internal(
+                            nxrt_session::SessionError::Internal(
                                 "lexical metadata size overflows".into(),
                             )
                         })?;
                 }
                 bytes = bytes.checked_add(node).ok_or_else(|| {
-                    onnx_runtime_session::SessionError::Internal(
-                        "component metadata size overflows".into(),
-                    )
+                    nxrt_session::SessionError::Internal("component metadata size overflows".into())
                 })?;
                 Ok(())
             })?;

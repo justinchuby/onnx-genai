@@ -9,8 +9,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{GgufIndex, GgufMetadataValue, GgufTensorMetadata};
+use nxrt_ir::DataType;
+use nxrt_loader::{GgufIndex, GgufMetadataValue, GgufTensorMetadata};
 
 use crate::{MobiusError, Result, component::TensorBinding};
 

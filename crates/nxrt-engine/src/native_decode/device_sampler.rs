@@ -9,13 +9,13 @@
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
-use nxrt_ort::DeviceSampleParams;
-use onnx_runtime_ep_api::ExecutionProvider;
-use onnx_runtime_ir::{
+use nxrt_ep_api::ExecutionProvider;
+use nxrt_ir::{
     DataType, Dim, Graph, Node, NodeId, RUNTIME_DOMAIN, Shape,
     sample_logits::{self, MAX_FAST_TOP_K, PARAMS_LEN, RESULT_LEN},
 };
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_ort::DeviceSampleParams;
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 
 use crate::logits::TokenId;
 
@@ -199,12 +199,9 @@ impl DeviceLogitsSampler {
         );
         let l_id = graph.create_value(DataType::Float32, ir_shape);
         graph.value_mut(l_id).set_name(Some("logits".into()));
-        let p_id = graph.create_value(
-            DataType::Float32,
-            onnx_runtime_ir::static_shape([PARAMS_LEN]),
-        );
+        let p_id = graph.create_value(DataType::Float32, nxrt_ir::static_shape([PARAMS_LEN]));
         graph.value_mut(p_id).set_name(Some("params".into()));
-        let r_id = graph.create_value(DataType::Int32, onnx_runtime_ir::static_shape([RESULT_LEN]));
+        let r_id = graph.create_value(DataType::Int32, nxrt_ir::static_shape([RESULT_LEN]));
         graph.value_mut(r_id).set_name(Some("result".into()));
         graph.add_input(l_id);
         graph.add_input(p_id);
@@ -220,7 +217,7 @@ impl DeviceLogitsSampler {
         graph.insert_node(node);
 
         let session = InferenceSession::builder()
-            .model_graph(graph, Arc::new(onnx_runtime_loader::WeightStore::default()))
+            .model_graph(graph, Arc::new(nxrt_loader::WeightStore::default()))
             .device(DevicePreference::Cpu)
             .option("optimization", "basic")
             .execution_provider(ep)

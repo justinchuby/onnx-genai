@@ -1,12 +1,12 @@
 //! Canonical compressed-attention state lowering for native decode.
 
 use super::*;
+use nxrt_ir::Dim;
 use nxrt_metadata::{
     CompressedRecordFormat, CompressionRatio, CompressionRecurrence, DecoderStateGroup,
     StateAliasing, StateGroupProperties, StateKind, StatePortRole, StateUpdate,
 };
-use onnx_runtime_ir::Dim;
-use onnx_runtime_session::{IoMeta, Tensor};
+use nxrt_session::{IoMeta, Tensor};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1269,8 +1269,8 @@ pub(super) fn refuse_compressed_records_on_cuda(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nxrt_ir::static_shape;
     use nxrt_metadata::{DecoderStatePort, StateGroupCapabilities, StateGroupProperties};
-    use onnx_runtime_ir::static_shape;
 
     fn meta(name: &str, dtype: DataType, shape: &[usize]) -> IoMeta {
         IoMeta {
@@ -2235,10 +2235,9 @@ mod tests {
             .cloned()
             .expect("fixture carries dense KV");
         let rank = session.past[&dense_name].shape.len();
-        session.past.set_layout_for_test(
-            &dense_name,
-            onnx_runtime_ir::TensorLayout::strided(vec![0; rank]),
-        )?;
+        session
+            .past
+            .set_layout_for_test(&dense_name, nxrt_ir::TensorLayout::strided(vec![0; rank]))?;
         let before = identity(&session);
         let before_len = session.current_len();
         let error = session

@@ -55,7 +55,7 @@ use nxrt_model_io::Value;
 /// value pool does not carry (`Float64`, `String`, sub-byte ints). `None` says
 /// so, and lets each caller name the artifact, initializer or port it was
 /// reading rather than emitting one context-free diagnostic for all of them.
-pub(crate) fn workflow_value_dtype(dtype: onnx_runtime_ir::DataType) -> Option<DataType> {
+pub(crate) fn workflow_value_dtype(dtype: nxrt_ir::DataType) -> Option<DataType> {
     nxrt_model_io::dtype::require_workflow_dtype(dtype)
         .ok()
         .map(|()| dtype)

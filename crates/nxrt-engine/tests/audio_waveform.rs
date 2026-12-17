@@ -460,8 +460,8 @@ fn native_mp4_edit_crop_and_rejected_timeline_recover_through_authored_audio_hea
         GenerationCancelled, GenerationControl, HostMemoryAuthority, MemoryAuthorityProvider,
         NativeDecodeDevice, ResourceLimit,
     };
-    use onnx_runtime_memory_api::Tier;
-    use onnx_runtime_memory_governor::ProcessMemoryManager;
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::ProcessMemoryManager;
     use std::sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},

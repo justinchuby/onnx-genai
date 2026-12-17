@@ -6,7 +6,7 @@ use crate::{
     MobiusError, Result,
     builder::{Input, Module, OpBuilder, Value},
 };
-use onnx_runtime_ir::{Attribute, DataType, TensorData};
+use nxrt_ir::{Attribute, DataType, TensorData};
 
 pub struct RankToPhysical;
 pub struct RankToPhysicalInputs {

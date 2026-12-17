@@ -2,7 +2,7 @@
 //! its grant have one owner; geometric replacement funds old + new backing
 //! before copying. No tensor payload or alignment padding is read.
 use super::{Holder, MemoryGovernor, MemoryLease};
-use onnx_runtime_loader::GgufHeaderSource;
+use nxrt_loader::GgufHeaderSource;
 use std::{
     alloc::{Layout, alloc_zeroed, dealloc},
     fs::File,
@@ -25,7 +25,7 @@ impl Backing {
         })?;
         let lease = authority
             .reserve(
-                onnx_runtime_memory_api::Tier::Host,
+                nxrt_memory_api::Tier::Host,
                 u64::try_from(capacity).map_err(io::Error::other)?,
                 Holder::CpuDerivedWeights.role(),
                 Holder::CpuDerivedWeights.id(),
@@ -200,16 +200,16 @@ pub(super) fn digest(bytes: &[u8]) -> anyhow::Result<[u8; 32]> {
         }
     }
     let mut source = Slice { bytes, position: 0 };
-    let length = onnx_runtime_loader::scan_gguf_header(&mut source)?;
+    let length = nxrt_loader::scan_gguf_header(&mut source)?;
     Ok(super::content_digest(&bytes[..length]))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_runtime_loader::scan_gguf_header;
-    use onnx_runtime_memory_api::Tier;
-    use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_loader::scan_gguf_header;
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
     use std::io::{Seek, Write};
 
     fn fixture() -> (tempfile::NamedTempFile, usize) {
@@ -244,7 +244,7 @@ mod tests {
         let capacity = source.backing.as_ref().unwrap().layout.size();
         assert_eq!(books.used(Tier::Host), capacity as u64);
         assert!(capacity < 4096 && source.file_len() == 1 << 26);
-        let index = onnx_runtime_loader::gguf_index(source.bytes(), source.file_len()).unwrap();
+        let index = nxrt_loader::gguf_index(source.bytes(), source.file_len()).unwrap();
         assert_eq!(
             index.tensors["literal.weight.lora_a"].storage.shape,
             [2, 32]

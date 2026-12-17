@@ -21,11 +21,11 @@ use crate::{
         Routing, ShortConvActivation, ShortConvInputs, SlidingWindowMask, Softcap, read_parameter,
     },
 };
+use nxrt_ir::{Attribute, DataType};
 use nxrt_metadata::{
     DecoderAbi, KvCacheLayout, KvNamedLayout, SequenceInputKind, StateAliasing, StatePortRole,
     StateUpdate,
 };
-use onnx_runtime_ir::{Attribute, DataType};
 use std::collections::{BTreeMap, BTreeSet};
 fn bad(why: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!("sequential hybrid decoder: {why}"))

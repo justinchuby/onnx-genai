@@ -147,7 +147,7 @@ which the metadata crate must not depend on, so it cannot live where the old
 
 The ORT implementation is a behaviour-preserving wrapper over the existing
 `Session::run` / `run_stable_component` paths. The native implementation wraps an
-`onnx-runtime-session::InferenceSession` and bridges values at the boundary.
+`nxrt-session::InferenceSession` and bridges values at the boundary.
 
 ### Buffered workflow tracing
 

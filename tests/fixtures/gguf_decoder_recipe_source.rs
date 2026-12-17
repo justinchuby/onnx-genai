@@ -4,7 +4,7 @@ use nxrt_mobius::graph_recipe::{
     gguf_facts::{FactLimits, FactSelection, gguf_graph_facts},
     render_graph_recipe_into,
 };
-use onnx_runtime_loader::{gguf_index, proto::textproto_to_binary};
+use nxrt_loader::{gguf_index, proto::textproto_to_binary};
 use serde_json::json;
 use std::num::NonZeroU64;
 impl Fixture {
@@ -99,7 +99,7 @@ impl Fixture {
         .unwrap();
         let binary = textproto_to_binary(
             std::str::from_utf8(&scratch[..len]).unwrap(),
-            &onnx_runtime_loader::OnnxLoadLimits::default(),
+            &nxrt_loader::OnnxLoadLimits::default(),
         )
         .unwrap();
         (container, binary)

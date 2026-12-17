@@ -282,7 +282,7 @@ fn non_affine_dense_qkv_clip_matches_original_full_arrays_and_cold_guards() {
                         .graph
                         .initializers()
                         .iter()
-                        .filter(|(_, w)| matches!(w, onnx_runtime_ir::WeightRef::Unresolved { .. }))
+                        .filter(|(_, w)| matches!(w, nxrt_ir::WeightRef::Unresolved { .. }))
                         .map(|(id, _)| built.graph.value(*id).name.clone().unwrap())
                         .collect::<std::collections::BTreeSet<_>>();
                     let expected_sources = roles

@@ -138,7 +138,7 @@ pub(super) fn inspect_source(
         .checked_mul(16)
         .and_then(|n| n.checked_add(4096))
         .context("JSON discovery parser budget overflow")?;
-    let _parse_lease=authority.reserve(onnx_runtime_memory_api::Tier::Host,parse_bytes,Holder::CpuDerivedWeights.role(),Holder::CpuDerivedWeights.id()).context("admit streaming JSON LoRA source inspection before parsing; release Host owners or increase the Host budget")?;
+    let _parse_lease=authority.reserve(nxrt_memory_api::Tier::Host,parse_bytes,Holder::CpuDerivedWeights.role(),Holder::CpuDerivedWeights.id()).context("admit streaming JSON LoRA source inspection before parsing; release Host owners or increase the Host budget")?;
     let buffered = std::io::BufReader::with_capacity(4096, file.take(bound));
     let mut reader = HashReader {
         reader: buffered,
@@ -173,7 +173,7 @@ pub(super) fn inspect_source(
         .context("JSON source descriptor byte budget overflow")?;
     let lease = authority
         .reserve(
-            onnx_runtime_memory_api::Tier::Host,
+            nxrt_memory_api::Tier::Host,
             u64::try_from(bytes)?,
             Holder::CpuDerivedWeights.role(),
             Holder::CpuDerivedWeights.id(),
@@ -226,8 +226,8 @@ pub(super) fn inspect_source(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_runtime_memory_api::Tier;
-    use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
 
     fn artifact() -> AdapterArtifact {
         AdapterArtifact {

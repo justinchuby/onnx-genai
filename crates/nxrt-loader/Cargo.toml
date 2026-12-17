@@ -1,0 +1,36 @@
+[package]
+name = "nxrt-loader"
+description = "ONNX protobuf loader for the ORT 2.0 runtime: model parsing, weight mmap, and shape inference into nxrt-ir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["onnx", "loader", "protobuf", "inference", "runtime"]
+categories = ["science", "parser-implementations"]
+
+[dependencies]
+nxrt-memory-api = { workspace = true }
+nxrt-ir = { workspace = true }
+nxrt-shape-inference = { workspace = true }
+nxrt-tracer = { workspace = true }
+thiserror = { workspace = true }
+prost = { workspace = true }
+prost-reflect = { workspace = true, features = ["text-format"] }
+memmap2 = { workspace = true }
+sha2 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# sha2 0.10 selects its runtime-detected ARM SHA256 backend only with asm.
+# The assembly crate does not support Windows; all other targets keep the
+# existing feature selection, and ARM still has a software fallback.
+[target.'cfg(all(target_arch = "aarch64", not(target_os = "windows")))'.dependencies]
+sha2 = { workspace = true, features = ["asm"] }
+
+[dev-dependencies]
+tempfile = "3"
+prost = { workspace = true }
+nxrt-einsum-conformance = { workspace = true }
+
+[lints]
+workspace = true

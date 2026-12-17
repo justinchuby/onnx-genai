@@ -4,7 +4,7 @@ use crate::{
     Result,
     builder::{Input, Module, OpBuilder, Value},
 };
-use onnx_runtime_ir::{Attribute, DataType};
+use nxrt_ir::{Attribute, DataType};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompressionCountLayout {
     /// Full [B,L] counts; candidate capacity ceil(current S/G).

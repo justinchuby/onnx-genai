@@ -5,11 +5,11 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use nxrt_ir::{DataType as NativeDataType, Dim};
 use nxrt_model_io::DataType as OrtDataType;
 use nxrt_model_io::Value;
 use nxrt_ort::{Environment, Session, SessionOptions, ep_selection};
-use onnx_runtime_ir::{DataType as NativeDataType, Dim};
-use onnx_runtime_session::{InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 
 #[derive(Debug, Parser)]
 #[command(about = "Compare native nxrt and ONNX Runtime CPU inference on a vision model")]
@@ -414,7 +414,7 @@ fn main() -> Result<()> {
     let mut native_session = InferenceSession::builder()
         .model(&args.model)
         .runtime_policy(
-            onnx_runtime_session::SessionRuntimePolicy::default()
+            nxrt_session::SessionRuntimePolicy::default()
                 .with_require_cuda(runtime_config.require_cuda)
                 .with_log_growing_symbols(runtime_config.log_growing_symbols),
         )
@@ -555,10 +555,10 @@ mod tests {
     #[test]
     fn resolves_dynamic_batch_and_spatial_dimensions() {
         let shape = [
-            Dim::Symbolic(onnx_runtime_ir::SymbolId(0)),
+            Dim::Symbolic(nxrt_ir::SymbolId(0)),
             Dim::Static(3),
-            Dim::Symbolic(onnx_runtime_ir::SymbolId(1)),
-            Dim::Symbolic(onnx_runtime_ir::SymbolId(2)),
+            Dim::Symbolic(nxrt_ir::SymbolId(1)),
+            Dim::Symbolic(nxrt_ir::SymbolId(2)),
         ];
         assert_eq!(resolved_shape(&shape, None).unwrap(), [1, 3, 224, 224]);
     }

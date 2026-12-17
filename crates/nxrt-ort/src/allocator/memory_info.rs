@@ -46,7 +46,7 @@ impl MemoryDescriptor {
         )
     }
 
-    fn create_handle(&self) -> Result<NonNull<onnx_runtime_ort_sys::OrtMemoryInfo>> {
+    fn create_handle(&self) -> Result<NonNull<nxrt_ort_sys::OrtMemoryInfo>> {
         let api = crate::error::api()?;
         let mut ptr = std::ptr::null_mut();
         match self {
@@ -55,13 +55,13 @@ impl MemoryDescriptor {
                     .CreateCpuMemoryInfo
                     .ok_or(OrtError::ApiUnavailable("CreateCpuMemoryInfo"))?;
                 let kind = match allocator {
-                    AllocatorType::Arena => onnx_runtime_ort_sys::OrtArenaAllocator,
-                    AllocatorType::Device => onnx_runtime_ort_sys::OrtDeviceAllocator,
+                    AllocatorType::Arena => nxrt_ort_sys::OrtArenaAllocator,
+                    AllocatorType::Device => nxrt_ort_sys::OrtDeviceAllocator,
                 };
                 // SAFETY: ptr is a live out-parameter. Successful creation
                 // transfers one handle to ResolvedMemoryInfo's shared owner.
                 crate::error::check_status(unsafe {
-                    create(kind, onnx_runtime_ort_sys::OrtMemTypeDefault, &mut ptr)
+                    create(kind, nxrt_ort_sys::OrtMemTypeDefault, &mut ptr)
                 })?;
             }
             Self::Device {
@@ -79,16 +79,16 @@ impl MemoryDescriptor {
                     .CreateMemoryInfo
                     .ok_or(OrtError::ApiUnavailable("CreateMemoryInfo"))?;
                 let memory_type = match memory_type {
-                    MemoryType::CpuInput => onnx_runtime_ort_sys::OrtMemTypeCPUInput,
-                    MemoryType::CpuOutput => onnx_runtime_ort_sys::OrtMemTypeCPUOutput,
-                    MemoryType::Default => onnx_runtime_ort_sys::OrtMemTypeDefault,
+                    MemoryType::CpuInput => nxrt_ort_sys::OrtMemTypeCPUInput,
+                    MemoryType::CpuOutput => nxrt_ort_sys::OrtMemTypeCPUOutput,
+                    MemoryType::Default => nxrt_ort_sys::OrtMemTypeDefault,
                 };
                 // SAFETY: name lives through the call and ptr is a valid
                 // out-parameter; all other arguments are explicit descriptor data.
                 crate::error::check_status(unsafe {
                     create(
                         name.as_ptr(),
-                        onnx_runtime_ort_sys::OrtDeviceAllocator,
+                        nxrt_ort_sys::OrtDeviceAllocator,
                         *id,
                         memory_type,
                         &mut ptr,
@@ -105,12 +105,12 @@ impl MemoryDescriptor {
                 crate::error::check_status(unsafe {
                     create(
                         c"WebGPU_Buffer".as_ptr(),
-                        onnx_runtime_ort_sys::OrtMemoryInfoDeviceType_GPU,
+                        nxrt_ort_sys::OrtMemoryInfoDeviceType_GPU,
                         0,
                         0,
-                        onnx_runtime_ort_sys::OrtDeviceMemoryType_DEFAULT,
+                        nxrt_ort_sys::OrtDeviceMemoryType_DEFAULT,
                         0,
-                        onnx_runtime_ort_sys::OrtDeviceAllocator,
+                        nxrt_ort_sys::OrtDeviceAllocator,
                         &mut ptr,
                     )
                 })?;
@@ -122,7 +122,7 @@ impl MemoryDescriptor {
 
 #[derive(Debug)]
 struct ResolvedHandle {
-    ptr: NonNull<onnx_runtime_ort_sys::OrtMemoryInfo>,
+    ptr: NonNull<nxrt_ort_sys::OrtMemoryInfo>,
     descriptor: Rc<MemoryDescriptor>,
 }
 
@@ -144,7 +144,7 @@ impl Drop for ResolvedHandle {
 #[derive(Clone, Debug)]
 pub(crate) struct ResolvedMemoryInfo(Rc<ResolvedHandle>);
 impl ResolvedMemoryInfo {
-    pub(crate) fn as_ptr(&self) -> *const onnx_runtime_ort_sys::OrtMemoryInfo {
+    pub(crate) fn as_ptr(&self) -> *const nxrt_ort_sys::OrtMemoryInfo {
         self.0.ptr.as_ptr()
     }
     pub(crate) fn is_arena(&self) -> bool {
@@ -380,13 +380,13 @@ mod tests {
             assert_eq!(ready.as_ptr(), copy.as_ptr());
             assert_eq!(ready.is_arena(), arena);
             let api = crate::error::api().unwrap();
-            let mut kind = onnx_runtime_ort_sys::OrtInvalidAllocator;
+            let mut kind = nxrt_ort_sys::OrtInvalidAllocator;
             // SAFETY: ready is a resolved owner and kind is a live out-parameter.
             crate::error::check_status(unsafe {
                 api.MemoryInfoGetType.unwrap()(ready.as_ptr(), &mut kind)
             })
             .unwrap();
-            assert_eq!(kind == onnx_runtime_ort_sys::OrtArenaAllocator, arena);
+            assert_eq!(kind == nxrt_ort_sys::OrtArenaAllocator, arena);
             drop(description);
             drop(copy);
             // The remaining owner still keeps the real ORT handle valid.

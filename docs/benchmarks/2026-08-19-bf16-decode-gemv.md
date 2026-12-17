@@ -17,7 +17,7 @@
 **Host:** AMD EPYC 9V74, 32 vCPU / 16 physical cores, AVX2 + FMA + F16C. No AVX-512, no
 AVX512-BF16, no VNNI, no AMX. Linux, `--release`, default features (no `mlas`).
 **Kernel:** `MatMul`, `M = 1` (decode), contiguous 2-D `[1, K] x [K, N]`, 16-bit storage.
-**Harness:** `crates/onnx-runtime-ep-cpu/benches/half_decode_gemv_ab.rs`, driven through
+**Harness:** `crates/nxrt-ep-cpu/benches/half_decode_gemv_ab.rs`, driven through
 `ExecutionProvider::get_kernel` + `Kernel::execute` — the dispatch decision and the output
 narrowing are inside the timed region, because production pays for both.
 
@@ -216,10 +216,10 @@ count.
 ## Reproducing
 
 ```bash
-cargo bench -p onnx-runtime-ep-cpu --bench half_decode_gemv_ab
-ONNX_GENAI_CPU_MM_HALF_GEBP=0 cargo bench -p onnx-runtime-ep-cpu --bench half_decode_gemv_ab
+cargo bench -p nxrt-ep-cpu --bench half_decode_gemv_ab
+ONNX_GENAI_CPU_MM_HALF_GEBP=0 cargo bench -p nxrt-ep-cpu --bench half_decode_gemv_ab
 ONNX_GENAI_CPU_MM_HALF_GEMV=0 ONNX_GENAI_CPU_MM_HALF_GEBP=0 \
-    cargo bench -p onnx-runtime-ep-cpu --bench half_decode_gemv_ab
+    cargo bench -p nxrt-ep-cpu --bench half_decode_gemv_ab
 ```
 
 `PROBE_SHAPE=tiny|square|mlp|lm_head|low|full|sweep|cross` selects a shape set. `low` and `full`

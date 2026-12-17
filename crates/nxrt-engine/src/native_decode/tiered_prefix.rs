@@ -10,9 +10,9 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, bail};
+use nxrt_ir::DataType;
 use nxrt_kv::{TieredPrefixBlock, compute_prefix_block_chain};
-use onnx_runtime_ir::DataType;
-use onnx_runtime_session::Tensor;
+use nxrt_session::Tensor;
 use sha2::{Digest, Sha256};
 
 use super::NativeDecodeSession;
@@ -473,7 +473,7 @@ impl NativeDecodeSession {
                 for (axis, (dim, &actual)) in
                     info.shape.iter().zip(entry.full_shape.iter()).enumerate()
                 {
-                    if let onnx_runtime_ir::Dim::Static(expected_dim) = dim {
+                    if let nxrt_ir::Dim::Static(expected_dim) = dim {
                         anyhow::ensure!(
                             actual == *expected_dim,
                             "tiered prefix tensor '{}' axis {axis} extent {actual} != fixed {expected_dim}",
@@ -512,9 +512,8 @@ impl NativeDecodeSession {
                     }
                 }
             }
-            let expected_full =
-                onnx_runtime_ir::checked_expected_bytes(entry.dtype, &entry.full_shape)
-                    .with_context(|| format!("shape overflow for '{}'", entry.name))?;
+            let expected_full = nxrt_ir::checked_expected_bytes(entry.dtype, &entry.full_shape)
+                .with_context(|| format!("shape overflow for '{}'", entry.name))?;
             if let Some(active) = entry.active_axis2 {
                 anyhow::ensure!(
                     self.is_trimmable_fixed_kv(&entry.name, &entry.full_shape),

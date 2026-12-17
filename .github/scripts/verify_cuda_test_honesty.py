@@ -16,12 +16,12 @@ from functools import lru_cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-CUDA_CRATE = ROOT / "crates" / "onnx-runtime-ep-cuda"
+CUDA_CRATE = ROOT / "crates" / "nxrt-ep-cuda"
 # Device memory moved to its own crate so that using an allocator does not drag
 # in every kernel. Its GPU tests moved with it, and a check naming only the
 # execution provider would stop seeing them -- which is precisely the hole this
 # script exists to close.
-MEMORY_CRATE = ROOT / "crates" / "onnx-runtime-cuda-memory"
+MEMORY_CRATE = ROOT / "crates" / "nxrt-cuda-memory"
 CUDA_CRATES = (CUDA_CRATE, MEMORY_CRATE)
 TESTS = CUDA_CRATE / "tests"
 TEST_DIRS = tuple(crate / "tests" for crate in CUDA_CRATES)
@@ -254,7 +254,7 @@ class ActiveResult(LibtestResult):
 
 BASE_CONFIG = FeatureConfig("without-gpu-tests", "cuda")
 GPU_CONFIG = FeatureConfig("with-gpu-tests", "cuda,gpu-tests")
-CUDA_PLUGIN_PACKAGE = "onnx-runtime-ep-cuda-plugin"
+CUDA_PLUGIN_PACKAGE = "nxrt-ep-cuda-plugin"
 CUDA_PLUGIN_TARGET = "cuda_unique_ort_e2e"
 CUDA_PLUGIN_FEATURES = "cuda"
 CUDA_CANARY_FEATURES = "cuda,cuda-13000"
@@ -267,7 +267,7 @@ CUDA_PLUGIN_EXPECTED_TESTS = frozenset(
         "cuda_unique_optional_outputs_stay_positional_through_real_ort_plugin",
     }
 )
-SESSION_PACKAGE = "onnx-runtime-session"
+SESSION_PACKAGE = "nxrt-session"
 SESSION_HETERO_TARGET = "hetero_cuda_gpu"
 SESSION_HETERO_SOURCE = ROOT / "crates" / SESSION_PACKAGE / "tests" / f"{SESSION_HETERO_TARGET}.rs"
 SESSION_BASE_FEATURES = "cuda,cuda-13000"
@@ -379,7 +379,7 @@ def policed_cuda_targets_by_dir() -> dict[Path, tuple[Path, ...]]:
 
     The census needs per-directory counts, not a total. These crates have
     split before -- the GPU tests moved out of the execution provider into
-    `onnx-runtime-cuda-memory`, which is why TEST_DIRS names two directories
+    `nxrt-cuda-memory`, which is why TEST_DIRS names two directories
     -- and a total cannot distinguish "both present" from "one emptied and the
     other still large enough to look healthy".
 
@@ -845,7 +845,7 @@ def suite_isolation_errors(
 
     for target in sorted(expected & actual):
         lock_function, lock_static = configured[target]
-        relative = Path("crates") / "onnx-runtime-ep-cuda" / "tests" / f"{target}.rs"
+        relative = Path("crates") / "nxrt-ep-cuda" / "tests" / f"{target}.rs"
         source = sources.get(target)
         if source is None:
             errors.append(
@@ -1363,12 +1363,12 @@ def verify_production_feature_targets() -> tuple[list[str], list[str]]:
     errors: list[str] = []
 
     canary_binary = build_named_test_binary(
-        "onnx-runtime-ep-cuda", "suite_canary_gpu", CUDA_CANARY_FEATURES
+        "nxrt-ep-cuda", "suite_canary_gpu", CUDA_CANARY_FEATURES
     )
     canary_inventory = list_inventory(canary_binary)
     errors.extend(
         named_inventory_errors(
-            f"onnx-runtime-ep-cuda/suite_canary_gpu with {CUDA_CANARY_FEATURES}",
+            f"nxrt-ep-cuda/suite_canary_gpu with {CUDA_CANARY_FEATURES}",
             canary_inventory,
             ALWAYS_RUN_EXPECTED_TESTS["suite_canary_gpu"],
         )
@@ -1499,7 +1499,7 @@ def verify_production_feature_targets() -> tuple[list[str], list[str]]:
     discard_consumed_binaries([engine_gpu_binary])
 
     summaries = [
-        "onnx-runtime-ep-cuda/suite_canary_gpu: "
+        "nxrt-ep-cuda/suite_canary_gpu: "
         f"{len(canary_inventory)} always-run test(s) compiled with {CUDA_CANARY_FEATURES}",
         f"{CUDA_PLUGIN_PACKAGE}/{CUDA_PLUGIN_TARGET}: "
         f"{len(plugin_inventory)} test(s) compiled with {CUDA_PLUGIN_FEATURES}",
@@ -1523,9 +1523,9 @@ def build_test_binaries(config: FeatureConfig) -> list[TestBinary]:
             "test",
             "--locked",
             "-p",
-            "onnx-runtime-ep-cuda",
+            "nxrt-ep-cuda",
             "-p",
-            "onnx-runtime-cuda-memory",
+            "nxrt-cuda-memory",
             "--features",
             config.features,
             "--tests",
@@ -1657,7 +1657,7 @@ def declares_gpu_tests_feature(manifest: str) -> bool:
     version matched the literal string `gpu-tests = []`, which silently
     conflated "declares the feature" with "declares it with an empty value" and
     so rejected the legitimate forwarding form
-    `gpu-tests = ["onnx-runtime-cuda-memory/gpu-tests"]`.
+    `gpu-tests = ["nxrt-cuda-memory/gpu-tests"]`.
 
     The key is looked for only inside the `[features]` table. A file-wide match
     would accept a *dependency* named `gpu-tests`, or one under a
@@ -1684,7 +1684,7 @@ def self_test() -> None:
         )
     for manifest, expected in (
         ("[features]\ngpu-tests = []\n", True),
-        ('[features]\ngpu-tests = ["onnx-runtime-cuda-memory/gpu-tests"]\n', True),
+        ('[features]\ngpu-tests = ["nxrt-cuda-memory/gpu-tests"]\n', True),
         ("[features]\ngpu-tests = [\n    \"dep/gpu-tests\",\n]\n", True),
         ('[dependencies]\nfoo = "1"\n\n[features]\ngpu-tests = []\n', True),
         ('[features]\ngpu-tests = []\n\n[dependencies]\nfoo = "1"\n', True),
@@ -1803,7 +1803,7 @@ def self_test() -> None:
                 {
                     "reason": "compiler-artifact",
                     "target": {
-                        "name": "onnx_runtime_ep_cuda",
+                        "name": "nxrt_ep_cuda",
                         "kind": ["lib"],
                         "src_path": str(CUDA_CRATE / "src" / "lib.rs"),
                     },

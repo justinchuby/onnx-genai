@@ -3,9 +3,9 @@
 use std::{cell::RefCell, rc::Rc};
 
 use anyhow::{Context, ensure};
+use nxrt_ir::SymbolId;
 use nxrt_metadata::{ShapeRecurrence, StateUpdate};
-use onnx_runtime_ir::SymbolId;
-use onnx_runtime_session::{
+use nxrt_session::{
     PluginExecutionProvider, plugin_interop::PluginDeviceInput, plugin_interop::PluginDeviceOutput,
     plugin_interop::PluginDeviceTensor, plugin_interop::PluginOutputDisposition,
     plugin_interop::PreparedDeviceInvocation,
@@ -98,7 +98,7 @@ impl NativeDecodeSession {
             "trusted Device decoder requires exactly one logits output and one output per recurrent state port"
         );
         let logits = &outputs[logits_slot];
-        let logits_shape = onnx_runtime_ir::as_static_shape(&logits.shape)
+        let logits_shape = nxrt_ir::as_static_shape(&logits.shape)
             .context("trusted Device decoder logits must have a fixed single-token shape")?;
         ensure!(
             logits.dtype == DataType::Float32
@@ -108,7 +108,7 @@ impl NativeDecodeSession {
         let mut growth = Growth::default();
         let replacements = self.session.inputs().iter().map(|input| {
             if !self.kv_inputs.contains(&input.name) {
-                ensure!(onnx_runtime_ir::as_static_shape(&input.shape).is_some(),
+                ensure!(nxrt_ir::as_static_shape(&input.shape).is_some(),
                     "trusted Device decoder input '{}' must have static dimensions outside authored append state", input.name);
                 return Ok(None);
             }
@@ -125,7 +125,7 @@ impl NativeDecodeSession {
                 "trusted Device state '{}' must have an authored seed and a same-dtype successor distinct from logits", input.name);
             match (&binding.update, &port.recurrence) {
                 (StateUpdate::Replace, ShapeRecurrence::Invariant) => ensure!(
-                    input.shape == output.shape && onnx_runtime_ir::as_static_shape(&input.shape).is_some(),
+                    input.shape == output.shape && nxrt_ir::as_static_shape(&input.shape).is_some(),
                     "trusted Device replacement '{}' must match its successor's fixed shape", input.name
                 ),
                 (StateUpdate::Append, ShapeRecurrence::Growing { axis, .. }) if explicit_extents => {
@@ -351,7 +351,7 @@ pub(crate) fn fixture_decoder(
     governor: &crate::EngineResourceGovernor,
     growing: bool,
 ) -> anyhow::Result<(tempfile::TempDir, NativeDecodeSession)> {
-    use onnx_runtime_session::{
+    use nxrt_session::{
         plugin_interop::PluginDeviceEnumeration, plugin_interop::PluginDeviceFactory,
         plugin_interop::PluginDeviceGeometry,
     };
@@ -370,7 +370,7 @@ pub(crate) fn fixture_decoder(
                 .into(),
             ),
             "fixture",
-            onnx_runtime_ir::DeviceType::Custom(42),
+            nxrt_ir::DeviceType::Custom(42),
             Default::default(),
             PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
             if growing {
@@ -512,7 +512,7 @@ pub(crate) fn load_resident_fixture(
             io: Some(&io),
             metadata_max_len: Some(16),
             key_sequence_lengths_policy: crate::decode::KeySequenceLengthsPolicy::Canonical,
-            decode_precision: onnx_runtime_session::DecodePrecision::Model,
+            decode_precision: nxrt_session::DecodePrecision::Model,
             decode_batch: Some(1),
         },
     )
@@ -530,8 +530,8 @@ mod tests {
         ensure!(
             std::process::Command::new("cc")
                 .args(["-shared", "-fPIC", "-I"])
-                .arg(crates.join("onnx-runtime-ort-sys/third_party/onnxruntime/include"))
-                .arg(crates.join("onnx-runtime-session/tests/fixtures/plugin_device_profile.c"))
+                .arg(crates.join("nxrt-ort-sys/third_party/onnxruntime/include"))
+                .arg(crates.join("nxrt-session/tests/fixtures/plugin_device_profile.c"))
                 .arg("-o")
                 .arg(&library)
                 .status()?
@@ -544,15 +544,13 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn resident_plugin_handoff_abort_and_commit() -> anyhow::Result<()> {
-        use onnx_runtime_session::{
+        use nxrt_session::{
             InferenceSession, plugin_interop::PluginDeviceEnumeration,
             plugin_interop::PluginDeviceFactory, plugin_interop::PluginDeviceGeometry,
         };
         let (directory, library) = fixture_library()?;
         let cpu = Arc::new(
-            onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(
-                Default::default(),
-            )?,
+            nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(Default::default())?,
         );
         // SAFETY: the fixture finishes transfer and compute before each stream is released.
         let spec = unsafe {
@@ -560,7 +558,7 @@ mod tests {
                 library,
                 Some("resident-mixed".into()),
                 "fixture",
-                onnx_runtime_ir::DeviceType::Custom(42),
+                nxrt_ir::DeviceType::Custom(42),
                 Default::default(),
                 PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
                 PluginDeviceGeometry::Static,
@@ -585,7 +583,7 @@ mod tests {
         )?;
         let session = InferenceSession::builder()
             .model(model)
-            .device(onnx_runtime_session::DevicePreference::Cpu)
+            .device(nxrt_session::DevicePreference::Cpu)
             .execution_provider(provider.clone())
             .build()?;
         let plan = ResidentPlan {

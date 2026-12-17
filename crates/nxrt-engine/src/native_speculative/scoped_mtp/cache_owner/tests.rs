@@ -3,17 +3,15 @@ use crate::native_decode::NativeDecodeDevice;
 use crate::pipeline::{NativeProposerGraph, NativeProposerGraphLoad};
 use crate::{ProcessorAllocationRole, ProcessorExternalAdmission};
 use anyhow::Context;
+use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
+use nxrt_memory_api::{DeviceKey, Tier};
+use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
 use nxrt_ort::{MtpDecodeOptions, MtpDecodeSession, MtpDraftKvMode, MtpStepOutput};
-use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
-use onnx_runtime_memory_api::{DeviceKey, Tier};
-use onnx_runtime_memory_governor::{
-    LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
-};
 use std::{collections::BTreeMap, sync::Arc};
 const LIMIT: u64 = 8 * 1024 * 1024;
 fn allocation_rows(
-    snapshot: &onnx_runtime_memory_governor::ProcessMemorySnapshot,
-) -> std::collections::HashMap<onnx_runtime_memory_api::AllocationIdentity, serde_json::Value> {
+    snapshot: &nxrt_memory_governor::ProcessMemorySnapshot,
+) -> std::collections::HashMap<nxrt_memory_api::AllocationIdentity, serde_json::Value> {
     snapshot
         .allocations
         .iter()
@@ -30,7 +28,7 @@ fn allocation_rows(
         .collect()
 }
 fn external_rows(
-    snapshot: &onnx_runtime_memory_governor::ProcessMemorySnapshot,
+    snapshot: &nxrt_memory_governor::ProcessMemorySnapshot,
 ) -> std::collections::BTreeMap<u64, serde_json::Value> {
     snapshot
         .external_capacities
@@ -101,7 +99,7 @@ impl Fixture {
     )> {
         let path = self.root.path().join("head.onnx.textproto");
         let head = NativeProposerGraph::load(NativeProposerGraphLoad {
-            onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
+            onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),
             component_name: "mtp_head",
             path: &path,
             package_root: self.root.path(),
@@ -772,7 +770,7 @@ node {op_type:"Add" input:"logits.pre_rng" input:"target.noise" output:"logits"}
             crate::native_model_source::NativeModelSource::File((path).to_path_buf()),
             NativeDecodeDevice::Cpu,
             NativeDecodeLoadOptions {
-                onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
+                onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),
                 state_scope: self.scope.clone(),
                 parameter_overlay_sources: &[],
                 external_mapping_admission: None,
@@ -787,7 +785,7 @@ node {op_type:"Add" input:"logits.pre_rng" input:"target.noise" output:"logits"}
                 io: Some(&io),
                 metadata_max_len: Some(64),
                 key_sequence_lengths_policy: crate::decode::KeySequenceLengthsPolicy::Canonical,
-                decode_precision: onnx_runtime_session::DecodePrecision::Model,
+                decode_precision: nxrt_session::DecodePrecision::Model,
                 decode_batch: Some(1),
             },
         )?;

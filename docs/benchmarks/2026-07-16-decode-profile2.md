@@ -291,7 +291,7 @@ kernel. The tiling code was therefore reverted; the simpler one-column direct
 kernel remains.
 
 The three targeted direct-int4 tests passed for both candidates. After the
-revert, `cargo test -p onnx-runtime-ep-cpu` passed all 411 unit tests (plus one
+revert, `cargo test -p nxrt-ep-cpu` passed all 411 unit tests (plus one
 ignored doctest), and the release native benchmark build passed.
 
 ### Ranked remaining levers

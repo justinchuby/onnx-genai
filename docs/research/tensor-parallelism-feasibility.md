@@ -160,7 +160,7 @@ today** and is the entire content of the precondition.
 ## 4. Integration difficulty in THIS codebase (honest assessment)
 
 **4.1 Comm layer — abstraction exists, backend + wiring do NOT.**
-`crates/onnx-runtime-comm/` ships a complete `Communicator` trait with every
+`crates/nxrt-comm/` ships a complete `Communicator` trait with every
 collective (`all_reduce`, `all_gather`, `reduce_scatter`, `all_to_all`, p2p,
 barrier — `communicator.rs:52-171`), an `InProcessCommunicator` reference backend +
 deterministic reduction + collective ordering + TLA+-checked ownership registry
@@ -181,7 +181,7 @@ makes it fiddly. Effort: **M–L.**
 
 **4.3 Inserting all-reduce into the executor/graph.** Collective nodes must be
 inserted after O-proj and down-proj. The executor already has a capture/seam model
-(`onnx-runtime-session/src/executor/capture.rs`) and whole-step capture gating
+(`nxrt-session/src/executor/capture.rs`) and whole-step capture gating
 (`nxrt-engine/src/native_decode/cuda.rs:30-116`). A collective becomes a new
 node kind dispatched through the `Communicator`. Effort: **M.**
 
@@ -202,7 +202,7 @@ kernel insertion. This is the single hardest integration point.
 KV heads, feeding its local GQA decode). Clean at **N=2** (1 KV head/GPU). At **N≥4
 KV must be replicated** (only 2 KV heads) — standard for GQA, but the KV *capacity*
 saving then applies only at N=2. Integrates with the existing per-head KV layout
-(`gqa_decode.rs`, `native_decode/paged_gqa.rs`, `onnx-runtime-cuda-memory` VMM KV).
+(`gqa_decode.rs`, `native_decode/paged_gqa.rs`, `nxrt-cuda-memory` VMM KV).
 
 ---
 
@@ -291,6 +291,6 @@ the Regime-B precondition.**
   (byte-fold −75%→+2.8%, 15% roofline, Muse config), `docs/research/dense-decode-megakernel-feasibility.md`
   (2568-node ~8.2 µs/node latency chain; cooperative-launch-in-capture CLEARED).
 - Comm design: `docs/DISTRIBUTED_RUNTIME.md` (Communicator, NCCL Phase 2, NCCL-in-graph plan).
-- `crates/onnx-runtime-comm/` (trait + in-process backend, no NCCL, zero inbound edges).
+- `crates/nxrt-comm/` (trait + in-process backend, no NCCL, zero inbound edges).
 - NCCL + CUDA Graphs: https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/cuda-graphs.html (NCCL ≥2.9, CUDA ≥11.3; identical capture/replay per rank; 1 GPU/process recommended).
 - Rule 11 portability: `RULES.md:107-117`.

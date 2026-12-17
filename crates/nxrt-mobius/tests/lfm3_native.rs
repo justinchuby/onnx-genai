@@ -1,9 +1,9 @@
 //! Original GGUF -> Native CPU versus independent scalar token-step LFM3.
+use nxrt_ir::DataType;
+use nxrt_loader::{AdmittedGgufGroup, KeyedWeightFile, gguf_index};
 use nxrt_metadata::SequenceInputKind;
 use nxrt_mobius::gguf::{self, BuildOptions};
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{AdmittedGgufGroup, KeyedWeightFile, gguf_index};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{collections::BTreeMap, num::NonZeroUsize};
 
 #[path = "support/native_projection_inventory.rs"]

@@ -1,7 +1,7 @@
 //! Import declared SentencePiece BPE facts; no model architecture inference.
 use super::{Facts, error, flag, read_error, token_id, vocabulary};
 use crate::{Result, TokenEventDecodePolicy, TokenEventKind, TokenEventPrependScheme, Tokenizer};
-use onnx_runtime_loader::{GgufMetadataValue as Fact, GgufScalarType};
+use nxrt_loader::{GgufMetadataValue as Fact, GgufScalarType};
 use serde_json::{Map, Value, json};
 
 pub(super) fn declared_types(facts: &Facts<'_>, count: usize) -> Result<Vec<TokenEventKind>> {

@@ -4,15 +4,15 @@
 //! 2. Zero consecutive `Reshape -> Reshape` chains in built graphs
 //! 3. Namescoped node names, `graph.name` model identifier, and `ai.ggml.gguf.*` metadata
 //! 4. Both plain F32 and packed Q4_0 weight execution
+use nxrt_ir::{DataType, Graph};
+use nxrt_loader::{AdmittedGgufGroup, KeyedWeightFile, OpenedWeightSource};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_metadata::SequenceInputKind;
 use nxrt_mobius::{
     builder::Limits,
     gguf::{self, BuildOptions},
 };
-use onnx_runtime_ir::{DataType, Graph};
-use onnx_runtime_loader::{AdmittedGgufGroup, KeyedWeightFile, OpenedWeightSource};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 #[path = "support/build_gguf_lora.rs"]
@@ -175,7 +175,7 @@ fn assert_graph_hygiene(graph: &Graph, expected_name: &str, expected_arch: &str)
     );
 
     // Every node should have a non-empty name, and zero consecutive Reshape -> Reshape chains.
-    let mut producer_op: BTreeMap<onnx_runtime_ir::ValueId, &str> = BTreeMap::new();
+    let mut producer_op: BTreeMap<nxrt_ir::ValueId, &str> = BTreeMap::new();
     for (_, node) in graph.nodes().iter() {
         assert!(
             !node.name.is_empty(),
@@ -270,7 +270,7 @@ fn build_and_run_prefill_decode(
             .iter()
             .enumerate()
             .map(|(axis, dim)| match dim {
-                onnx_runtime_ir::Dim::Static(n) => *n,
+                nxrt_ir::Dim::Static(n) => *n,
                 _ => {
                     if axis == 0 {
                         1
@@ -993,7 +993,7 @@ fn build_graph_from_gguf(
 ) -> (
     tempfile::TempDir,
     Arc<Mapping>,
-    onnx_runtime_loader::AdmittedWeightSource,
+    nxrt_loader::AdmittedWeightSource,
     Graph,
 ) {
     let dir = tempfile::tempdir().unwrap();
@@ -1032,7 +1032,7 @@ fn build_graph_from_gguf(
 
 fn run_session_tokens(
     graph: Graph,
-    source: onnx_runtime_loader::AdmittedWeightSource,
+    source: nxrt_loader::AdmittedWeightSource,
     policy: Arc<Mapping>,
     token_steps: &[Vec<i64>],
 ) -> Vec<Vec<f32>> {
@@ -1061,7 +1061,7 @@ fn run_session_tokens(
             .iter()
             .enumerate()
             .map(|(axis, dim)| match dim {
-                onnx_runtime_ir::Dim::Static(n) => *n,
+                nxrt_ir::Dim::Static(n) => *n,
                 _ => usize::from(axis == 0),
             })
             .collect();
@@ -1177,7 +1177,7 @@ fn package_gguf_functions_executes_directly_on_cpu_ep_with_optimization_none() {
             "Mobius graph must never emit EP-private pkg.nxrt ops: {}",
             node.domain()
         );
-        if node.domain() == onnx_runtime_ir::gguf_functions::DOMAIN {
+        if node.domain() == nxrt_ir::gguf_functions::DOMAIN {
             assert!(
                 node.verified_function_specialization().is_some(),
                 "pkg.gguf node {} must be stamped verified",
@@ -1212,32 +1212,31 @@ fn package_gguf_functions_executes_directly_on_cpu_ep_with_optimization_none() {
     // Round-trip `ref_pkg_graph` through ONNX protobuf with `retain = false` so
     // every `pkg.gguf` model-local function inlines to pure standard ONNX opset 29,
     // then verify numerical parity against direct CPU EP execution (`optimization=none`).
-    let (bound_ref_graph, bound_weights) = onnx_runtime_loader::bind_graph_keyed_weights(
+    let (bound_ref_graph, bound_weights) = nxrt_loader::bind_graph_keyed_weights(
         ref_pkg_graph,
         &[KeyedWeightFile::gguf_source(source2.clone())],
         Some(policy2.clone()),
-        &onnx_runtime_loader::OnnxLoadLimits::default(),
+        &nxrt_loader::OnnxLoadLimits::default(),
     )
     .expect("bind keyed weights for reference export");
-    let model_bytes = onnx_runtime_loader::encode_model(
-        &onnx_runtime_loader::Model::new(&bound_ref_graph).with_weights(&bound_weights),
+    let model_bytes = nxrt_loader::encode_model(
+        &nxrt_loader::Model::new(&bound_ref_graph).with_weights(&bound_weights),
     )
     .expect("encode packaged pkg.gguf model");
-    let (ref_graph, ref_weights) =
-        onnx_runtime_loader::load_model_bytes_with_keyed_weights_filtered(
-            &model_bytes,
-            _dir2.path(),
-            &[],
-            &|_, _, _, _, _| false,
-            Some(policy2.clone()),
-            &onnx_runtime_loader::OnnxLoadLimits::default(),
-        )
-        .expect("inline pkg.gguf model-local functions to opset 29");
+    let (ref_graph, ref_weights) = nxrt_loader::load_model_bytes_with_keyed_weights_filtered(
+        &model_bytes,
+        _dir2.path(),
+        &[],
+        &|_, _, _, _, _| false,
+        Some(policy2.clone()),
+        &nxrt_loader::OnnxLoadLimits::default(),
+    )
+    .expect("inline pkg.gguf model-local functions to opset 29");
     assert!(
         ref_graph
             .nodes()
             .values()
-            .all(|n| n.domain() != onnx_runtime_ir::gguf_functions::DOMAIN),
+            .all(|n| n.domain() != nxrt_ir::gguf_functions::DOMAIN),
         "inlined reference graph must contain zero pkg.gguf nodes"
     );
 

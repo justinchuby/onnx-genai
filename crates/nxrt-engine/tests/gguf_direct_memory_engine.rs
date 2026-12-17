@@ -7,8 +7,8 @@ use nxrt_engine::{
     NativeDecodeDevice,
     pipeline::{GenerationBoundary, GenerationControl},
 };
+use nxrt_ir::DataType;
 use nxrt_scheduler::{ResourceLimit, ResourceLimits};
-use onnx_runtime_ir::DataType;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},

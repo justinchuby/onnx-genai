@@ -7,8 +7,8 @@
 
 use super::kv_commit::KvCommitLayout;
 use anyhow::{Context, bail};
+use nxrt_ir::DataType;
 use nxrt_metadata::KvOwnership;
-use onnx_runtime_ir::DataType;
 
 /// Below this the forward is so cheap that the padded rows cost more than the
 /// recompile they avoid.

@@ -2933,7 +2933,7 @@ mod tests {
     #[test]
     fn semantic_state_key_excludes_late_program_profile_and_real_funding_mutation()
     -> anyhow::Result<()> {
-        use onnx_runtime_memory_api::Tier;
+        use nxrt_memory_api::Tier;
         use std::{
             collections::HashMap,
             hash::{DefaultHasher, Hash, Hasher},
@@ -3731,8 +3731,8 @@ mod tests {
     #[test]
     fn literal_workspace_admission_enforces_actual_shared_process_quota_and_publisher_clone_lifetime()
     -> anyhow::Result<()> {
-        use onnx_runtime_memory_api::{DeviceKey, Tier};
-        use onnx_runtime_memory_governor::{
+        use nxrt_memory_api::{DeviceKey, Tier};
+        use nxrt_memory_governor::{
             LeaseLedger, LedgerGovernor, MemoryGovernor as _, ProcessMemoryLimits,
             ProcessMemoryManager,
         };
@@ -4202,8 +4202,8 @@ mod tests {
     #[test]
     fn empty_replace_workspace_enforces_process_quota_and_publisher_clone_lifetime()
     -> anyhow::Result<()> {
-        use onnx_runtime_memory_api::{DeviceKey, Tier};
-        use onnx_runtime_memory_governor::{
+        use nxrt_memory_api::{DeviceKey, Tier};
+        use nxrt_memory_governor::{
             LeaseLedger, LedgerGovernor, MemoryGovernor as _, ProcessMemoryLimits,
             ProcessMemoryManager,
         };

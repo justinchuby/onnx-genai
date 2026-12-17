@@ -343,8 +343,8 @@ impl Engine {
         // Small headers, probabilities and views need no individual credits.
         let bytes = staging_bytes(&layouts, &request)?;
         let holder = crate::engine::memory_plan::Holder::Activations;
-        let _staging_memory = onnx_runtime_memory_governor::MemoryGovernor::reserve(
-            self.governor.memory(), onnx_runtime_memory_api::Tier::Host,
+        let _staging_memory = nxrt_memory_governor::MemoryGovernor::reserve(
+            self.governor.memory(), nxrt_memory_api::Tier::Host,
             u64::try_from(bytes)?, holder.role(), holder.id(),
         ).context("admit decision batch input staging; reduce set/input/media sizes or increase --host-ram-limit")?;
         let shared_media = contract

@@ -231,13 +231,13 @@ The CPU EP already registers the standard operations used by the fallback,
 including `MatMul`, `MatMulNBits`, `Add`, `Mul`, `Div`, `Sqrt`, `Cast`,
 `CastLike`, `Reshape`, `Transpose`, `Split`, `Concat`, `Expand`, `Slice`,
 `Softmax`, `Gather`, `GatherElements`, `TopK`, and `RMSNormalization`
-([registry lines 199-220](../../crates/onnx-runtime-ep-cpu/src/kernels/mod.rs#L199-L220),
-[lines 325-430](../../crates/onnx-runtime-ep-cpu/src/kernels/mod.rs#L325-L430),
-[lines 623-681](../../crates/onnx-runtime-ep-cpu/src/kernels/mod.rs#L623-L681)).
+([registry lines 199-220](../../crates/nxrt-ep-cpu/src/kernels/mod.rs#L199-L220),
+[lines 325-430](../../crates/nxrt-ep-cpu/src/kernels/mod.rs#L325-L430),
+[lines 623-681](../../crates/nxrt-ep-cpu/src/kernels/mod.rs#L623-L681)).
 Native IQ/MXFP4 projections are also available through the private
 `BlockQuantizedMatMul` v1 contract
-([kernel lines 20-22](../../crates/onnx-runtime-ep-cpu/src/kernels/block_quantized_matmul.rs#L20-L22),
-[lines 150-214](../../crates/onnx-runtime-ep-cpu/src/kernels/block_quantized_matmul.rs#L150-L214)).
+([kernel lines 20-22](../../crates/nxrt-ep-cpu/src/kernels/block_quantized_matmul.rs#L20-L22),
+[lines 150-214](../../crates/nxrt-ep-cpu/src/kernels/block_quantized_matmul.rs#L150-L214)).
 
 Therefore the zero-valued compressor/indexer anchors and dense attention
 decomposition are representable on CPU. That is a correctness fallback, not
@@ -255,10 +255,10 @@ softcap. It explicitly rejects:
 - smooth softmax; and
 - QK capture.
 
-([kernel lines 1-6](../../crates/onnx-runtime-ep-cpu/src/kernels/group_query_attention.rs#L1-L6),
-[lines 332-367](../../crates/onnx-runtime-ep-cpu/src/kernels/group_query_attention.rs#L332-L367)).
+([kernel lines 1-6](../../crates/nxrt-ep-cpu/src/kernels/group_query_attention.rs#L1-L6),
+[lines 332-367](../../crates/nxrt-ep-cpu/src/kernels/group_query_attention.rs#L332-L367)).
 Its core allocates dense present K/V and loops over the contiguous key range
-([lines 527-608](../../crates/onnx-runtime-ep-cpu/src/kernels/group_query_attention.rs#L527-L608)).
+([lines 527-608](../../crates/nxrt-ep-cpu/src/kernels/group_query_attention.rs#L527-L608)).
 
 The ordinary `Gather`, `GatherND`, `GatherElements`, `ScatterElements`, and
 `TopK` kernels do not close the gap. They have no persistent compressed-cache

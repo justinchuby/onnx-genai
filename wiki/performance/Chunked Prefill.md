@@ -75,8 +75,8 @@ Decoder-only 模型会掩掉位置 `i` 对任何 `> i` 位置的 attention。把
 
 `GroupQueryAttention` 用**把容量和长度分开**绕过了这件事:`past_key` / `past_value`
 在整个生成期间都按**物理容量**绑定,真实有效位置数由另一个输入 `seqlens_k` 携带。
-这个事实在 `onnx-runtime-session` 里是写死的 ——
-`crates/onnx-runtime-session/src/executor/geometry.rs` 里的
+这个事实在 `nxrt-session` 里是写死的 ——
+`crates/nxrt-session/src/executor/geometry.rs` 里的
 `kernel_input_uses_physical_capacity` 对 GQA 的 input 3 和 4 返回 `true`。
 
 这条的实际后果值得说白:
@@ -118,7 +118,7 @@ runtime_configurable:
 余数是"prompt 长度对块宽取模",也就是说,**基本上每个请求一个新数字**。
 
 这件事之所以要命,是因为 kernel cache 是按**节点 + 输入形状**做 key 的
-(`crates/onnx-runtime-session/src/executor/kernel_cache.rs` 里的 `KernelKey`)。
+(`crates/nxrt-session/src/executor/kernel_cache.rs` 里的 `KernelKey`)。
 一个没人跑过的查询宽度,会在图里**每一个节点**上 miss;对 30B decoder 来说,
 就是每个请求重新编译约 890 个 kernel,永远如此。更糟的是,每个编译出来的 kernel
 自己持有 device scratch,所以这个 cache 同时也是**资源治理器完全看不见的显存** ——

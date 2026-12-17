@@ -33,7 +33,7 @@ using a resource-enabled plugin and fresh trace filenames:
 ```sh
 NXRT_MLX_PLUGIN_PATH=/absolute/path/libonnxruntime_mlx_ep.dylib \
 ONNXRUNTIME_EP_MLX_TRACE=/absolute/path/fresh-trace.json \
-cargo test --release -p onnx-runtime-session --no-default-features \
+cargo test --release -p nxrt-session --no-default-features \
   --features cuda-13000 --lib \
   executor::native_graph_tests::mlx_whole_packed_moe_reuses_fixed_encoded_banks \
   -- --ignored --exact --nocapture

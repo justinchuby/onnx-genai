@@ -12,17 +12,17 @@ Validation uses the shared Darwin lock, two Cargo build jobs, incremental off,
 dev/test debug information off, and an isolated target directory. Commands run
 offline, serially:
 
-- `cargo test -p onnx-runtime-optimizer --lib grouped_matmul:: --offline -- --test-threads=1`:
+- `cargo test -p nxrt-optimizer --lib grouped_matmul:: --offline -- --test-threads=1`:
   7 passed, including cycle-bounded standalone diagnostics, known historical
   Transpose revisions, nonzero transB, chain parity, exact symbolic geometry,
   shared consumers, graph outputs and lexical captures.
-- `cargo test -p onnx-runtime-ep-cpu --lib partition_preparation --offline -- --test-threads=1`:
+- `cargo test -p nxrt-ep-cpu --lib partition_preparation --offline -- --test-threads=1`:
   4 passed. The compiled provider unit binary with `provider::partition_tests`
   selected 5 passing tests; overlap means 6 distinct tests across these runs.
-- `cargo test -p onnx-runtime-session --test affine_moe --offline -- --test-threads=1`:
+- `cargo test -p nxrt-session --test affine_moe --offline -- --test-threads=1`:
   27 passed. Transposed affine, packed and mixed source banks still fuse and
   match unfused Native arithmetic; existing control-flow coverage remains.
-- `cargo test -p onnx-runtime-session --lib cache_selection:: --offline -- --include-ignored --test-threads=1`:
+- `cargo test -p nxrt-session --lib cache_selection:: --offline -- --include-ignored --test-threads=1`:
   34 passed, none ignored, including 5 real MLX tests. Both orientations, bias,
   observed transpose outputs, warm target calls and CPU cache misses are checked
   against the source oracle. Expert-axis permutations still reject placement

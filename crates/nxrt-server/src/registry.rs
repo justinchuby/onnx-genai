@@ -3570,7 +3570,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_workers_and_models_share_preload_host_disk_books_but_servers_are_isolated() {
         use nxrt_engine::MemoryAuthorityProvider;
-        use onnx_runtime_memory_api::{MemoryRole, Tier};
+        use nxrt_memory_api::{MemoryRole, Tier};
         let package = crate::tests::external_weight_mtp_worker_fixture();
         let path = package.path().to_path_buf();
         let make_config = || {
@@ -3609,7 +3609,7 @@ mod tests {
         assert!(alpha.engine.native_slots.iter().all(Option::is_some));
         assert_eq!(a.host_authority_id(), canonical.host_authority_id());
         assert_eq!(a.disk_authority_id(), canonical.disk_authority_id());
-        let weights = |manager: &onnx_runtime_memory_governor::ProcessMemoryManager| {
+        let weights = |manager: &nxrt_memory_governor::ProcessMemoryManager| {
             manager
                 .snapshot()
                 .unwrap()

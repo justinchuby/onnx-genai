@@ -3,7 +3,7 @@ use crate::{
     MobiusError, Result,
     builder::{Input, Module, OpBuilder, Parameter, Value},
 };
-use onnx_runtime_ir::{Attribute, DataType};
+use nxrt_ir::{Attribute, DataType};
 #[derive(Clone)]
 pub struct LearnedAbsolutePosition {
     table: Parameter,
@@ -63,7 +63,7 @@ mod tests {
         builder::{GraphBuilder, Limits},
         component::TensorBinding,
     };
-    use onnx_runtime_ir::WeightRef;
+    use nxrt_ir::WeightRef;
     #[test]
     fn absolute_position_preflight_rejects_bad_ids_then_reuses_original_parameter() -> Result<()> {
         let module = LearnedAbsolutePosition::new(Parameter::new(TensorBinding {

@@ -78,7 +78,7 @@ fn qwen3_0_6b_native_cuda_is_coherent_and_matches_ort_for_32_tokens() -> anyhow:
     let Some(dir) = model_dir() else {
         return Ok(());
     };
-    if let Err(error) = onnx_runtime_ep_cuda::CudaExecutionProvider::new(0) {
+    if let Err(error) = nxrt_ep_cuda::CudaExecutionProvider::new(0) {
         eprintln!("skipping Qwen3-0.6B native CUDA regression: CUDA unavailable: {error}");
         return Ok(());
     }

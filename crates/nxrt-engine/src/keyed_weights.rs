@@ -2,7 +2,7 @@
 //! Consumers receive canonical graph/file bindings, never unvalidated paths.
 use anyhow::{Context, Result, ensure};
 use nxrt_metadata::{InferenceMetadata, KeyedWeightFormat};
-use onnx_runtime_session::KeyedWeightFile;
+use nxrt_session::KeyedWeightFile;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},

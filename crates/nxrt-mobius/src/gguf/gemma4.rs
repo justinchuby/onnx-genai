@@ -20,8 +20,8 @@ use crate::nn::{
     Linear, Projection3, ProjectionPair, RmsNorm, RoutedMlp, RouterScore, Routing,
     SelectedNormalization, SlidingWindowMask, Softcap,
 };
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::GgufIndex;
+use nxrt_ir::DataType;
+use nxrt_loader::GgufIndex;
 use std::collections::{BTreeMap, BTreeSet};
 
 const F32: DataType = DataType::Float32;

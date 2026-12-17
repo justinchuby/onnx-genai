@@ -106,7 +106,7 @@ impl StepOffloadSnapshot {
     fn read() -> Self {
         #[cfg(feature = "native-cuda")]
         {
-            let stats = onnx_runtime_ep_cuda::global_offload_stats();
+            let stats = nxrt_ep_cuda::global_offload_stats();
             Self {
                 materialize_ns: stats.materialize_ns,
                 htod_ns: stats.htod_ns,
@@ -182,8 +182,8 @@ impl CudaStepProfile {
         // decode steps this profiler exists to time. A caller that wants its
         // stats asks for them with `enable_activation_memory_plan_for_process`
         // or `NXRT_ACTIVATION_MEMORY_PLAN=1`.
-        onnx_runtime_session::diagnostics::enable_exec_phase_profile_for_process();
-        onnx_runtime_session::diagnostics::reset_exec_phase_profile();
+        nxrt_session::diagnostics::enable_exec_phase_profile_for_process();
+        nxrt_session::diagnostics::reset_exec_phase_profile();
         Some(Self {
             past_len,
             total_len,
@@ -201,7 +201,7 @@ impl CudaStepProfile {
         let vram_alloc_ms = ns_to_ms(delta.vram_alloc_ns);
         let vram_free_ms = ns_to_ms(delta.vram_free_ns);
         let vram_free_sync_ms = ns_to_ms(delta.vram_free_sync_ns);
-        let phase_stats = onnx_runtime_session::diagnostics::exec_phase_stats();
+        let phase_stats = nxrt_session::diagnostics::exec_phase_stats();
         let phase_ms = |phase: &str| -> f64 {
             phase_stats
                 .iter()
@@ -389,7 +389,7 @@ pub struct CudaGraphDebugStats {
     pub growth_keeps: u64,
     pub allocation_counts: DeviceAllocationCounts,
     /// Opt-in source attribution for eager allocations outside DeviceAllocator.
-    pub raw_allocation_sites: Vec<onnx_runtime_ep_api::RawDeviceAllocationSiteStats>,
+    pub raw_allocation_sites: Vec<nxrt_ep_api::RawDeviceAllocationSiteStats>,
     /// Named decode-level predicate that declined capture, whether before the
     /// first attempt or during the runtime capture audit.
     pub decline_reason: Option<String>,
@@ -896,7 +896,7 @@ impl NativeDecodeSession {
     pub(crate) fn prepare_cuda_prefill_workspace(
         &mut self,
         token_ids: &[TokenId],
-    ) -> anyhow::Result<onnx_runtime_session::WorkspacePreparationReport> {
+    ) -> anyhow::Result<nxrt_session::WorkspacePreparationReport> {
         self.prepare_cuda_prefill_workspace_with_step_inputs(token_ids, 0, &[])
     }
 
@@ -905,7 +905,7 @@ impl NativeDecodeSession {
         token_ids: &[TokenId],
         past_len: usize,
         step_inputs: &[(String, Tensor)],
-    ) -> anyhow::Result<onnx_runtime_session::WorkspacePreparationReport> {
+    ) -> anyhow::Result<nxrt_session::WorkspacePreparationReport> {
         // A generation runs *two* forward shapes against the same session with
         // distinct governed-workspace lifetimes: the multi-token prefill/verify
         // shape here, and the steady-state single-token decode step. The
@@ -961,11 +961,11 @@ impl NativeDecodeSession {
         token_ids: &[TokenId],
         past_len: usize,
         step_inputs: &[(String, Tensor)],
-    ) -> anyhow::Result<onnx_runtime_session::WorkspacePreparationReport> {
+    ) -> anyhow::Result<nxrt_session::WorkspacePreparationReport> {
         if self.has_eager_step_inputs() {
             let workspace_nodes = self.session.workspace_node_locations();
             if workspace_nodes.is_empty() {
-                return Ok(onnx_runtime_session::WorkspacePreparationReport::NONE);
+                return Ok(nxrt_session::WorkspacePreparationReport::NONE);
             }
         }
         let position_input = self
@@ -3460,7 +3460,7 @@ impl DecodeCudaState {
             // id + capture-error pair per sequence) plus per-sequence scratch
             // (stage 2b-impl-3, #750). At `batch == 1` this is byte-identical to
             // the previous `2 + scratch_words(vocab)` allocation.
-            2 * batch + onnx_runtime_ep_api::offload::device_argmax_scratch_words(vocab, batch)
+            2 * batch + nxrt_ep_api::offload::device_argmax_scratch_words(vocab, batch)
         };
         #[cfg(not(feature = "native-cuda"))]
         let argmax_words = 2 * batch;

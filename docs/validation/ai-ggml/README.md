@@ -45,14 +45,14 @@ numerical comparison only. The generator emits `activation.f32`, `routes.i32`,
 and `ggml.f32`.
 
 Build the plugin and Metal backend following the
-[Drift provider README](../../../crates/onnx-runtime-ep-drift-plugin/README.md).
+[Drift provider README](../../../crates/nxrt-ep-drift-plugin/README.md).
 Under the shared host lock run:
 
 ```sh
 NXRT_GGML_PROJECTION_DIR="$FIXTURE" \
 NXRT_ML_DRIFT_BACKEND_LIBRARY="$DRIFT_BACKEND" \
 NXRT_ML_DRIFT_TEST_PLUGIN="$DRIFT_PLUGIN" \
-  cargo test --release --locked -p onnx-runtime-ep-drift-plugin \
+  cargo test --release --locked -p nxrt-ep-drift-plugin \
   --test ggml_projection ggml_projection_metal -- --exact --ignored --nocapture
 ```
 
@@ -545,7 +545,7 @@ and duplicate routes must agree.
 NXRT_GGML_PROJECTION_DIR="$FIXTURE" \
 NXRT_ML_DRIFT_BACKEND_LIBRARY="$DRIFT_BACKEND" \
 NXRT_ML_DRIFT_TEST_PLUGIN="$DRIFT_PLUGIN" \
-  cargo test --release --locked -p onnx-runtime-ep-drift-plugin \
+  cargo test --release --locked -p nxrt-ep-drift-plugin \
   --test ggml_projection ggml_serialized_biased_expert_metal -- --exact --ignored --nocapture
 ```
 

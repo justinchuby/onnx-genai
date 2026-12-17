@@ -4,7 +4,7 @@ use super::{
     scaled_dense::{self, Defaults, Profile},
 };
 use crate::{Result, models::dense::ResolvedDenseModel};
-use onnx_runtime_loader::GgufIndex;
+use nxrt_loader::GgufIndex;
 pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<ResolvedDenseModel> {
     scaled_dense::resolve(
         index,

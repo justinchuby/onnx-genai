@@ -3,13 +3,13 @@
 //!
 //! When `onnx-torch-importer` emits a `pkg.torch.aten::*` node, it attaches a self-contained
 //! standard-ONNX (`ai.onnx` opset 29) `FunctionProto` to `graph.model_functions`. Runtimes with
-//! native `pkg.torch.aten` kernels (such as `onnx-runtime-ep-cpu`) claim and execute the fast
+//! native `pkg.torch.aten` kernels (such as `nxrt-ep-cpu`) claim and execute the fast
 //! BLAS-3 operator directly without inlining, while generic ONNX runtimes can inline the attached
 //! model-local function and obtain numerically equivalent results using only standard ONNX ops.
 
-use onnx_runtime_ir::linalg_ops::TORCH_ATEN_DOMAIN;
-use onnx_runtime_ir::onnx::{AttributeProto, FunctionProto, OperatorSetIdProto, attribute_proto};
-use onnx_runtime_ir::{Attribute, DataType, Graph, ModelFunction, ModelFunctionKey, ValueId};
+use nxrt_ir::linalg_ops::TORCH_ATEN_DOMAIN;
+use nxrt_ir::onnx::{AttributeProto, FunctionProto, OperatorSetIdProto, attribute_proto};
+use nxrt_ir::{Attribute, DataType, Graph, ModelFunction, ModelFunctionKey, ValueId};
 
 use crate::DEFAULT_IMPORT_OPSET_VERSION;
 use crate::builder::IrBuilder;

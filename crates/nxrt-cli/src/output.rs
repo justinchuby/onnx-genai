@@ -306,7 +306,7 @@ pub(super) fn load_chat_template(model_dir: &Path, raw: bool) -> Option<ChatTemp
 /// Write one timeline holding both the engine's spans and the runtime's.
 ///
 /// The engine records through the ORT profiler while the native runtime and its
-/// execution providers record through `onnx-runtime-tracer`. Exporting only the
+/// execution providers record through `nxrt-tracer`. Exporting only the
 /// first is what left `native.session_run` an opaque block, so the two event
 /// lists are concatenated here — the one place that already sees both. They
 /// share a process and each thread keeps its own lane, so Perfetto nests the

@@ -3,7 +3,7 @@ use crate::{
     NativeStateFileLimits, NativeStateFilePolicy,
 };
 use anyhow::{Context, Result, ensure};
-use onnx_runtime_loader::proto::onnx;
+use nxrt_loader::proto::onnx;
 use prost::Message;
 use serde_json::json;
 use std::{
@@ -73,9 +73,9 @@ fn package(format: &str) -> Result<Package> {
         .unwrap()
         .to_owned();
     let mut model = onnx::ModelProto::decode(
-        onnx_runtime_loader::read_model_binary(
+        nxrt_loader::read_model_binary(
             &original.model_path,
-            &onnx_runtime_loader::OnnxLoadLimits::default(),
+            &nxrt_loader::OnnxLoadLimits::default(),
         )?
         .as_slice(),
     )?;
@@ -159,7 +159,7 @@ fn package(format: &str) -> Result<Package> {
     assert_eq!(
         nxrt_model_io::model_weight_bytes(
             &root.path().join("model.onnx"),
-            &onnx_runtime_loader::OnnxLoadLimits::default()
+            &nxrt_loader::OnnxLoadLimits::default()
         )
         .unwrap(),
         std::fs::metadata(root.path().join("model.onnx"))?.len() + payload.len() as u64

@@ -9,8 +9,8 @@
 > yet recommended for production.
 
 A pip-installable **ONNX Runtime plugin execution provider (CUDA 13)**. The
-wheel bundles the compiled `onnx-runtime-ep-cuda-plugin` shared library
-(`libonnx_runtime_ep_cuda_plugin.{so,dll}`) built with the `cuda` cargo feature
+wheel bundles the compiled `nxrt-ep-cuda-plugin` shared library
+(`libnxrt_ep_cuda_plugin.{so,dll}`) built with the `cuda` cargo feature
 and exposes the absolute path to it so ONNX Runtime can load it via
 `RegisterExecutionProviderLibrary(registration_name, library_path)`.
 

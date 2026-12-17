@@ -1,8 +1,8 @@
 //! Actual converted GGUF versus independently executed HF CLIP + affine MLP.
+use nxrt_loader::{KeyedWeightFile, OpenedWeightSource};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_mobius::gguf::clip::{self, BuildOptions};
-use onnx_runtime_loader::{KeyedWeightFile, OpenedWeightSource};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 #[derive(Debug)]
 struct OriginalMapping;
@@ -156,7 +156,7 @@ fn clip_frontend_rejects_geometry_and_resource_limits_then_healthy_retry() {
         max_nodes: 1024,
         max_inline_bytes: 65536,
     };
-    let mut facts = onnx_runtime_loader::gguf_index(
+    let mut facts = nxrt_loader::gguf_index(
         source.mapping().bytes(),
         u64::try_from(source.mapping().bytes().len()).unwrap(),
     )
@@ -232,7 +232,7 @@ fn clip_modules_reuse_parameters_within_a_graph_and_across_graphs() {
             let input = graph
                 .input(
                     &format!("image_{copy}"),
-                    onnx_runtime_ir::DataType::Float32,
+                    nxrt_ir::DataType::Float32,
                     vec![1.into(), 3.into(), 4.into(), 4.into()],
                 )
                 .unwrap();

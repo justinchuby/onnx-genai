@@ -3,12 +3,12 @@ use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Value},
 };
+use nxrt_ir::DataType;
 use nxrt_metadata::{
     BatchLayout, DecoderStateGroup, DecoderStateInitializer, DecoderStatePort, LiteralValue,
     ScalarValue, ShapeRecurrence, StateAliasing, StateGroupCapabilities, StateKind, StatePortRole,
     StateReuse, StateUpdate, TensorContract, TensorDimension,
 };
-use onnx_runtime_ir::DataType;
 use std::collections::BTreeSet;
 fn invalid(s: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!("causal state port: {s}"))
@@ -153,8 +153,8 @@ pub(crate) fn group(name: String, ports: Vec<DecoderStatePort>, append: bool) ->
 /// append. Its empty initializer has no invented coordinate values.
 pub(crate) fn position_history(
     graph: &mut GraphBuilder,
-    batch: onnx_runtime_ir::Dim,
-    past: onnx_runtime_ir::Dim,
+    batch: nxrt_ir::Dim,
+    past: nxrt_ir::Dim,
     max: usize,
 ) -> Result<(Value, DecoderStateGroup)> {
     if max == 0 || i64::try_from(max).is_err() {

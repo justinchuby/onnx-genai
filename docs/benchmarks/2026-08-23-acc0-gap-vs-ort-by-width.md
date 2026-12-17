@@ -2,7 +2,7 @@
 
 **Date:** 2026-08-23 · **Host:** AMD EPYC 9V74, 16 physical / 32 logical, single
 NUMA, AVX2+FMA+F16C (no AVX-512) · **Main:** `e189244ba` · **Harness:**
-`crates/onnx-runtime-ep-cpu/benches/int4_decode_loop_ab.rs` +
+`crates/nxrt-ep-cpu/benches/int4_decode_loop_ab.rs` +
 `benches/ort_matmulnbits_baseline.py`
 
 ## Result
@@ -471,16 +471,16 @@ acceptance threshold, the first thing to do next rather than a footnote.
 The gap matrix:
 
 ```bash
-cargo build --release -p onnx-runtime-ep-cpu --bench int4_decode_loop_ab
+cargo build --release -p nxrt-ep-cpu --bench int4_decode_loop_ab
 BIN=target/release/deps/int4_decode_loop_ab-<hash>
 
 # invocation 1 — widths 1, 4, 8
-python3 crates/onnx-runtime-ep-cpu/benches/acc0_gap_matrix.py --binary "$BIN" \
+python3 crates/nxrt-ep-cpu/benches/acc0_gap_matrix.py --binary "$BIN" \
     --models llama --threads 1,4,8 --sessions 1 --acc 0 --block 32 \
     --tokens 1:64,4:192,8:384 --reps 2 --launches 3 --aa --ort-pin both
 
 # invocation 2 — widths 4, 16
-python3 crates/onnx-runtime-ep-cpu/benches/acc0_gap_matrix.py --binary "$BIN" \
+python3 crates/nxrt-ep-cpu/benches/acc0_gap_matrix.py --binary "$BIN" \
     --models llama --threads 4,16 --sessions 1 --acc 0 --block 32 \
     --tokens 4:192,16:384 --reps 2 --launches 3 --aa --ort-pin both
 ```
@@ -507,9 +507,9 @@ The old-versus-new kernel A/B:
 
 ```bash
 git worktree add ../old-tree e9754e7ef
-git -C ../old-tree submodule update --init crates/onnx-runtime-cpuinfo/vendor/cpuinfo
+git -C ../old-tree submodule update --init crates/nxrt-cpuinfo/vendor/cpuinfo
 cargo build --release --manifest-path ../old-tree/Cargo.toml \
-    -p onnx-runtime-ep-cpu --bench int4_decode_loop_ab
+    -p nxrt-ep-cpu --bench int4_decode_loop_ab
 ```
 
 Then run both binaries alternately with `PROBE_REPS=1` on each (the old tree

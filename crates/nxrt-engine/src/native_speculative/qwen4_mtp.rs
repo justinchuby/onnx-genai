@@ -20,9 +20,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
+use nxrt_ir::DataType;
 use nxrt_mobius::gguf as mobius_gguf;
-use onnx_runtime_ir::DataType;
-use onnx_runtime_session::Tensor;
+use nxrt_session::Tensor;
 
 use crate::TokenId;
 use crate::engine::{EngineResourceGovernor, GgufImportPolicy, ImportedKvStorage};
@@ -43,7 +43,7 @@ pub(crate) struct Qwen4MtpRunner {
     /// exist alongside fixed KV; unused for dense fixed QSA (`ctx <= 8192`).
     sparse_snapshot: Option<RecurrentStateSnapshot>,
     /// Keep admitted GGUF source mmap alive for the lifetime of `session`.
-    _sources: Vec<onnx_runtime_loader::AdmittedWeightSource>,
+    _sources: Vec<nxrt_loader::AdmittedWeightSource>,
 }
 
 impl Qwen4MtpRunner {
@@ -54,7 +54,7 @@ impl Qwen4MtpRunner {
         context_limit: Option<NonZeroUsize>,
         kv_storage: ImportedKvStorage,
         policy: &GgufImportPolicy,
-        onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits,
+        onnx_load_limits: &nxrt_loader::OnnxLoadLimits,
         governor: &Arc<EngineResourceGovernor>,
     ) -> anyhow::Result<Self> {
         let selection = crate::GgufSourceSelection::Discover(path.to_path_buf());
@@ -68,7 +68,7 @@ impl Qwen4MtpRunner {
             "mtp-sidecar.gguf",
         )
         .with_context(|| format!("admit Qwen4 MTP sidecar GGUF '{}'", path.display()))?;
-        let group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+        let group = nxrt_loader::AdmittedGgufGroup::from_sources(
             &sources,
             policy.max_shards.get(),
             policy.header_bytes.get(),
@@ -151,7 +151,7 @@ impl Qwen4MtpRunner {
                 io: Some(&decoder_abi),
                 metadata_max_len: Some(max_len),
                 key_sequence_lengths_policy: crate::decode::KeySequenceLengthsPolicy::Canonical,
-                decode_precision: onnx_runtime_session::DecodePrecision::Model,
+                decode_precision: nxrt_session::DecodePrecision::Model,
                 decode_batch: None,
             },
         )

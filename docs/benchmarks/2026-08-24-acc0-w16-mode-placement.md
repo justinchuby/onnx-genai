@@ -1,7 +1,7 @@
 # acc0 width-16 bimodality is not a worker-placement difference
 
 Date: 2026-08-24 · Owner: Roy · Base: `eee5da8c6`
-Probe: `crates/onnx-runtime-ep-cpu/benches/acc0_w16_mode_placement.py`
+Probe: `crates/nxrt-ep-cpu/benches/acc0_w16_mode_placement.py`
 
 ## Question
 

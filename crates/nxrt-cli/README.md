@@ -162,7 +162,7 @@ CUDA has two independent switches:
 1. Build-time features select which CUDA code is compiled in. `--features cuda`
    enables ONNX Runtime's built-in `CUDAExecutionProvider` path only. `--features
    native-cuda` enables the native backend plus the project's hand-written CUDA
-   EP (`onnx-runtime-ep-cuda`).
+   EP (`nxrt-ep-cuda`).
 2. Runtime settings select which path to use. `ONNX_GENAI_EP=cuda` asks the ORT
    session to use CUDA, while `--backend auto|ort|native` selects the decoder
    for `generate` and `transcribe`. Speech transcription uses the same
@@ -271,7 +271,7 @@ line by default; use `--profile` for their timing and throughput diagnostics.
 ### Tests
 
 Always name packages explicitly. A bare `--workspace` pulls in `mlas-sys`, whose
-build script is x86-64-Linux-only, and `onnx-runtime-cpuinfo`, which needs its
+build script is x86-64-Linux-only, and `nxrt-cpuinfo`, which needs its
 git submodule checked out:
 
 ```bash

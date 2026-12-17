@@ -1,10 +1,10 @@
 //! Header/semantic-role tests, not a Qwen4 execution or full support claim.
+use nxrt_ir::DataType;
+use nxrt_loader::{GgufMetadataValue, gguf_index};
 use nxrt_mobius::gguf::qwen4exp_facts::{
     FactLimits, MixerRoles, Qwen4ExpDefinition, StateGeometry, ValueHeadOrder, View,
 };
 use nxrt_mobius::nn::GatedDeltaOutputGate;
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{GgufMetadataValue, gguf_index};
 #[allow(dead_code)] // Canonical wire fixture also exposes adapter helpers unused by this header test.
 mod wire {
     include!("support/build_gguf_lora.rs");

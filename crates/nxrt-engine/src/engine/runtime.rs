@@ -16,7 +16,7 @@ struct OrtPrefixTensor {
 struct OrtPrefixSnapshot {
     length: usize,
     tensors: Vec<OrtPrefixTensor>,
-    _lease: onnx_runtime_memory_governor::MemoryLease,
+    _lease: nxrt_memory_governor::MemoryLease,
 }
 
 fn generate_uses_scheduler(_backend: EngineDecodeBackend) -> bool {

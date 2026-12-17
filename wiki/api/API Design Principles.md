@@ -110,8 +110,8 @@ Rust 使用带类型的 crate 错误;编排层可以加上 `anyhow::Context`;C �
 - [`nxrt` facade](../../crates/nxrt/src/lib.rs)
 - [`nxrt-server`](../../crates/nxrt-server/src/lib.rs)
 - [`PYTHON.md`](../../docs/architecture/PYTHON.md)
-- [`onnx-runtime-capi`](../../crates/onnx-runtime-capi/src/lib.rs)
 - [`nxrt-capi`](../../crates/nxrt-capi/src/lib.rs)
+- [`nxrt-genai-capi`](../../crates/nxrt-genai-capi/src/lib.rs)
 - [`ERROR_AND_LOGGING_CONVENTIONS.md`](../../docs/architecture/ERROR_AND_LOGGING_CONVENTIONS.md)
 
 ## 相关笔记

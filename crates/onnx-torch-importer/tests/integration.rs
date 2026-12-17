@@ -6,15 +6,15 @@
 use std::collections::BTreeMap;
 use std::io::{Cursor, Write};
 
+use nxrt_ir::DataType;
+#[cfg(feature = "session")]
+use nxrt_loader::{OnnxLoadLimits, load_model_ir};
 use nxrt_metadata::{
     LiteralValue, ScalarValue, ShapeRecurrence, StateAliasing, StateKind, StateManagement,
     StateReleaseBoundary, WorkflowStateScope, parse_metadata,
 };
-use onnx_runtime_ir::DataType;
 #[cfg(feature = "session")]
-use onnx_runtime_loader::{OnnxLoadLimits, load_model_ir};
-#[cfg(feature = "session")]
-use onnx_runtime_session::{DevicePreference, Tensor};
+use nxrt_session::{DevicePreference, Tensor};
 use onnx_torch_importer::promotion::{
     PromotionKind, PromotionOperand, ScalarCategory, promote_operands,
 };

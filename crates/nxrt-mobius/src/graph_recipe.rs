@@ -131,7 +131,7 @@ pub fn render_graph_recipe_into(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_runtime_loader::proto::{decode_model, textproto_to_binary};
+    use nxrt_loader::proto::{decode_model, textproto_to_binary};
     use serde_json::json;
 
     #[test]
@@ -164,10 +164,10 @@ mod tests {
         let model = decode_model(
             &textproto_to_binary(
                 std::str::from_utf8(&output[..len]).unwrap(),
-                &onnx_runtime_loader::OnnxLoadLimits::default(),
+                &nxrt_loader::OnnxLoadLimits::default(),
             )
             .unwrap(),
-            &onnx_runtime_loader::OnnxLoadLimits::default(),
+            &nxrt_loader::OnnxLoadLimits::default(),
         )
         .unwrap();
         let graph = model.graph.unwrap();
@@ -175,10 +175,10 @@ mod tests {
         let io = crate::io::model_graph_info_from_bytes(
             &textproto_to_binary(
                 std::str::from_utf8(&output[..len]).unwrap(),
-                &onnx_runtime_loader::OnnxLoadLimits::default(),
+                &nxrt_loader::OnnxLoadLimits::default(),
             )
             .unwrap(),
-            &onnx_runtime_loader::OnnxLoadLimits::default(),
+            &nxrt_loader::OnnxLoadLimits::default(),
         )
         .unwrap();
         assert_eq!(

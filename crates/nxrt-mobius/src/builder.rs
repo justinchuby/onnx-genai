@@ -1,11 +1,11 @@
 // Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 //! Value-oriented modeling, with task-only named ports and source parameters.
 use crate::{MobiusError, Result, component::TensorBinding};
-use onnx_runtime_ir::{
+use nxrt_ir::{
     AI_ONNX_DOMAIN, Attribute, DataType, Dim, Graph, Node, NodeId, Shape, SymbolConstraints,
     TensorData, ValueId, WeightRef,
 };
-use onnx_runtime_shape_inference::{
+use nxrt_shape_inference::{
     DimExpr, InferenceRegistry, MergePolicy, NodeIo, ShapeData, SymbolInterner, TypeInfo,
 };
 use std::{
@@ -161,7 +161,7 @@ impl GraphBuilder {
     pub fn set_model_metadata_props(&mut self, props: Vec<(String, String)>) {
         self.graph.model_metadata_props = props
             .into_iter()
-            .map(|(key, value)| onnx_runtime_ir::onnx::StringStringEntryProto { key, value })
+            .map(|(key, value)| nxrt_ir::onnx::StringStringEntryProto { key, value })
             .collect::<Vec<_>>()
             .into();
     }
@@ -350,9 +350,7 @@ impl GraphBuilder {
             if let Some(ty) = &facts.type_info {
                 let shape = ty.shape.iter().map(|d| interner.lower(d)).collect();
                 self.graph.value_mut(id).set_tensor_facts(ty.dtype, shape);
-            } else if let Some(onnx_runtime_shape_inference::ValueType::Tensor(t)) =
-                &facts.value_type
-            {
+            } else if let Some(nxrt_shape_inference::ValueType::Tensor(t)) = &facts.value_type {
                 self.graph.value_mut(id).set_dtype(t.dtype);
                 self.graph.mark_value_type_known(id);
                 if let Some(shape) = &t.shape {
@@ -1147,7 +1145,7 @@ impl OpBuilder<'_> {
                 operator.name
             )));
         }
-        if inferred.iter().any(|v|matches!(&v.value_type,Some(t) if !matches!(t,onnx_runtime_shape_inference::ValueType::Tensor(_)))){return Err(invalid(format!("{} produces a container; this tensor modeling builder requires an explicit container-capable task contract",operator.name)));}
+        if inferred.iter().any(|v|matches!(&v.value_type,Some(t) if !matches!(t,nxrt_shape_inference::ValueType::Tensor(_)))){return Err(invalid(format!("{} produces a container; this tensor modeling builder requires an explicit container-capable task contract",operator.name)));}
         if interner
             .fresh_symbols()
             .windows(2)
@@ -1686,8 +1684,8 @@ mod tests {
     #[test]
     fn explicit_registry_contract_and_unknown_rank_remain_honest() -> Result<()> {
         fn contract(
-            _: &mut onnx_runtime_shape_inference::InferenceContext,
-        ) -> std::result::Result<(), onnx_runtime_shape_inference::ShapeInferError> {
+            _: &mut nxrt_shape_inference::InferenceContext,
+        ) -> std::result::Result<(), nxrt_shape_inference::ShapeInferError> {
             Ok(())
         }
         let mut registry = InferenceRegistry::default_registry();

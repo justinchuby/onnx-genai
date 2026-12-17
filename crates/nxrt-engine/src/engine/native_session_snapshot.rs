@@ -2,8 +2,8 @@
 //! admission remains above the engine; opaque captures cannot cross engines.
 
 use super::*;
-use onnx_runtime_memory_api::Tier;
-use onnx_runtime_memory_governor::{MemoryGovernor, MemoryLease};
+use nxrt_memory_api::Tier;
+use nxrt_memory_governor::{MemoryGovernor, MemoryLease};
 
 /// Reusable exact checkpoint for one named Native session and reset epoch.
 /// The immutable boundary is tied to its original physical decoder.

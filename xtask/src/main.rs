@@ -5,7 +5,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
-use onnx_runtime_operator_selection::{find_cpu_operator, normalize_domain};
+use nxrt_operator_selection::{find_cpu_operator, normalize_domain};
 use serde::{Deserialize, Serialize};
 
 #[derive(Parser)]
@@ -232,7 +232,7 @@ fn minimal_build(arguments: MinimalBuildArguments) -> Result<()> {
         .current_dir(workspace)
         .arg("build")
         .arg("--package")
-        .arg("onnx-runtime-ep-cpu")
+        .arg("nxrt-ep-cpu")
         .arg("--no-default-features")
         .arg("--features")
         .arg(manifest.cargo_features.join(","))

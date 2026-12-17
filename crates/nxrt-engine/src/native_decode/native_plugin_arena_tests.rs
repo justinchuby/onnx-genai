@@ -1,13 +1,13 @@
 use super::*;
 use crate::{Engine, EngineConfig, EngineDecodeBackend, NativePluginHostArenaCapacities};
-use onnx_runtime_memory_governor::ProcessMemoryManager;
+use nxrt_memory_governor::ProcessMemoryManager;
 use std::collections::BTreeSet;
 
 fn capacities(bytes: u64) -> NativePluginHostArenaCapacities {
     NativePluginHostArenaCapacities {
-        weights: onnx_runtime_ep_api::CapacityRange::exact(bytes),
-        session_workspace: onnx_runtime_ep_api::CapacityRange::exact(bytes),
-        step_workspace: onnx_runtime_ep_api::CapacityRange::exact(bytes),
+        weights: nxrt_ep_api::CapacityRange::exact(bytes),
+        session_workspace: nxrt_ep_api::CapacityRange::exact(bytes),
+        step_workspace: nxrt_ep_api::CapacityRange::exact(bytes),
     }
 }
 
@@ -43,7 +43,7 @@ fn package_with_external_layout(
         file_bytes >= offset + 8,
         "external fixture must retain both bias values"
     );
-    use onnx_runtime_ir::WeightRef;
+    use nxrt_ir::WeightRef;
     let root = tempfile::tempdir()?;
     let source = tiny_decoder(false);
     let mut graph = source.graph().clone();
@@ -86,8 +86,7 @@ fn package_with_external_layout(
     let mut outputs = graph.outputs().to_vec();
     outputs[0] = logits;
     graph.set_outputs(outputs);
-    let mut model =
-        onnx_runtime_loader::encode_model_proto(&onnx_runtime_loader::Model::new(&graph))?;
+    let mut model = nxrt_loader::encode_model_proto(&nxrt_loader::Model::new(&graph))?;
     let bias = model
         .graph
         .as_mut()
@@ -105,7 +104,7 @@ fn package_with_external_layout(
     ]
     .into_iter()
     .map(
-        |(key, value)| onnx_runtime_loader::proto::onnx::StringStringEntryProto {
+        |(key, value)| nxrt_loader::proto::onnx::StringStringEntryProto {
             key: key.into(),
             value,
         },
@@ -135,7 +134,7 @@ fn arena_grants(manager: &ProcessMemoryManager, minimum: u64) -> BTreeSet<u64> {
         .unwrap()
         .external_capacities
         .into_iter()
-        .filter(|row| row.tier == onnx_runtime_memory_api::Tier::Host && row.bytes >= minimum)
+        .filter(|row| row.tier == nxrt_memory_api::Tier::Host && row.bytes >= minimum)
         .map(|row| row.id)
         .collect()
 }
@@ -172,7 +171,7 @@ fn decoder_on(
         crate::native_model_source::NativeModelSource::File((path).to_path_buf()),
         device,
         NativeDecodeLoadOptions {
-            onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
+            onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),
             state_scope: crate::ProcessorAllocationScope::external_host(
                 Arc::new(governor.memory().clone()),
                 &governor.process_memory_manager(),
@@ -190,7 +189,7 @@ fn decoder_on(
             io: Some(&io),
             metadata_max_len: Some(16),
             key_sequence_lengths_policy: crate::decode::KeySequenceLengthsPolicy::Canonical,
-            decode_precision: onnx_runtime_session::DecodePrecision::Model,
+            decode_precision: nxrt_session::DecodePrecision::Model,
             decode_batch: Some(1),
         },
     )
@@ -287,9 +286,9 @@ fn plugin_scope_shortage_recovers_and_new_sessions_own_independent_arenas() -> a
     };
     assert!(format!("{error:#}").contains("Host arena"), "{error:#}");
     let mut preferred = capacities(4 << 20);
-    preferred.weights = onnx_runtime_ep_api::CapacityRange::new(4 << 20, 16 << 20)?;
-    preferred.session_workspace = onnx_runtime_ep_api::CapacityRange::new(4 << 20, 8 << 20)?;
-    preferred.step_workspace = onnx_runtime_ep_api::CapacityRange::new(4 << 20, 8 << 20)?;
+    preferred.weights = nxrt_ep_api::CapacityRange::new(4 << 20, 16 << 20)?;
+    preferred.session_workspace = nxrt_ep_api::CapacityRange::new(4 << 20, 8 << 20)?;
+    preferred.step_workspace = nxrt_ep_api::CapacityRange::new(4 << 20, 8 << 20)?;
     let mut recovered = decoder(&path, &small, preferred)?;
     assert_eq!(
         arena_grants(&small.process_memory_manager(), 4 << 20).len(),
@@ -368,8 +367,7 @@ fn legacy_plugin_cannot_certify_opaque_semantic_state() -> anyhow::Result<()> {
 fn random_plugin_claim_cannot_certify_stateless_inventory() -> anyhow::Result<()> {
     let root = package()?;
     let path = root.path().join("decoder.onnx");
-    let mut model =
-        onnx_runtime_loader::proto::onnx::ModelProto::decode(std::fs::read(&path)?.as_slice())?;
+    let mut model = nxrt_loader::proto::onnx::ModelProto::decode(std::fs::read(&path)?.as_slice())?;
     let graph = model.graph.as_mut().unwrap();
     let logits = graph
         .node
@@ -377,22 +375,18 @@ fn random_plugin_claim_cannot_certify_stateless_inventory() -> anyhow::Result<()
         .find(|node| node.output.iter().any(|name| name == "logits"))
         .unwrap();
     logits.output[0] = "deterministic_logits".into();
-    graph
-        .node
-        .push(onnx_runtime_loader::proto::onnx::NodeProto {
-            op_type: "RandomNormalLike".into(),
-            input: vec!["deterministic_logits".into()],
-            output: vec!["random_logits".into()],
-            ..Default::default()
-        });
-    graph
-        .node
-        .push(onnx_runtime_loader::proto::onnx::NodeProto {
-            op_type: "Add".into(),
-            input: vec!["deterministic_logits".into(), "random_logits".into()],
-            output: vec!["logits".into()],
-            ..Default::default()
-        });
+    graph.node.push(nxrt_loader::proto::onnx::NodeProto {
+        op_type: "RandomNormalLike".into(),
+        input: vec!["deterministic_logits".into()],
+        output: vec!["random_logits".into()],
+        ..Default::default()
+    });
+    graph.node.push(nxrt_loader::proto::onnx::NodeProto {
+        op_type: "Add".into(),
+        input: vec!["deterministic_logits".into(), "random_logits".into()],
+        output: vec!["logits".into()],
+        ..Default::default()
+    });
     std::fs::write(&path, model.encode_to_vec())?;
     let governor = governor(64 << 20)?;
     let mut random = decoder(&path, &governor, capacities(8 << 20))?;

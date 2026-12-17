@@ -148,7 +148,7 @@ ABI foundation for the CUDA EP (pending hardware and design).
 
 ## What Changed
 
-### FFI hardening (`crates/onnx-runtime-ep-plugin/src/`)
+### FFI hardening (`crates/nxrt-ep-plugin/src/`)
 
 **Files:** `lib.rs`, `ep.rs`, `factory.rs`, `compute.rs`, `status.rs`, `kernel_ctx.rs`
 
@@ -163,7 +163,7 @@ ABI foundation for the CUDA EP (pending hardware and design).
 - Removed unsound `unsafe impl Send + Sync` on `OutboundGraphReader`. Holden
   finding H3: **resolved**.
 
-### Safety fix: `validate_dims` now actually called (`crates/onnx-runtime-ep-plugin/src/kernel_ctx.rs`)
+### Safety fix: `validate_dims` now actually called (`crates/nxrt-ep-plugin/src/kernel_ctx.rs`)
 
 **This is a genuine safety fix, not cleanup.** `validate_dims()` existed but was
 never called — `read_inputs` still cast ORT dims with `d as usize`, so a `-1`
@@ -172,7 +172,7 @@ dynamic-dim sentinel would wrap to `usize::MAX`. Leon wired `validate_dims` into
 status instead of silently producing garbage shapes. Eight tests verify the boundary
 conditions (negative dim, overflow, zero-dim scalar, ND batch).
 
-### Real compute path (`crates/onnx-runtime-ep-plugin/src/compute.rs`)
+### Real compute path (`crates/nxrt-ep-plugin/src/compute.rs`)
 
 Previously `CreateState`/`Compute`/`ReleaseState` returned `ORT_NOT_IMPLEMENTED`.
 Now:
@@ -183,7 +183,7 @@ Now:
 - Two shape-resolution strategies chosen at Compile time per op:
   `ElementwiseBroadcast` (numpy-style multi-input) and `SameAsInput(idx)`.
 
-### Device enumeration (`crates/onnx-runtime-ep-plugin/src/factory.rs`, `ep.rs`)
+### Device enumeration (`crates/nxrt-ep-plugin/src/factory.rs`, `ep.rs`)
 
 `GetSupportedDevices` previously returned 0 devices, which caused ORT to segfault
 during registration. Now it creates a real `OrtEpDevice` with:
@@ -193,7 +193,7 @@ during registration. Now it creates a real `OrtEpDevice` with:
   `OrtDeviceMemoryType_DEFAULT` / `OrtDeviceAllocator` (not the legacy
   `CreateCpuMemoryInfo`, which does not populate the fields ORT reads)
 
-### OrtMemoryInfo lifetime fix (`crates/onnx-runtime-ep-plugin/src/factory.rs`, commit `c92838d`)
+### OrtMemoryInfo lifetime fix (`crates/nxrt-ep-plugin/src/factory.rs`, commit `c92838d`)
 
 **Root cause of the "DeviceType:-112 garbage" use-after-free bug:**
 `EpDevice_AddAllocatorInfo` stores the `OrtMemoryInfo` pointer inside the
@@ -204,7 +204,7 @@ immediately after `AddAllocatorInfo`, leaving a dangling pointer. Fixed by keepi
 release paths are mutually exclusive; no leak, no double-free
 (see `docs/ep-plugin/EP_PLUGIN_EXPORT_SECURITY_AUDIT.md`).
 
-### Shape inference (`crates/onnx-runtime-ep-plugin/src/ep.rs`)
+### Shape inference (`crates/nxrt-ep-plugin/src/ep.rs`)
 
 22 shape-inference rules wired via `for_node`, covering elementwise broadcast,
 unary identity, Reshape/Flatten/Squeeze/Unsqueeze with attribute-based dims,
@@ -214,7 +214,7 @@ we decline the op rather than silently accepting it. This fixed the `NonZero`
 over-claiming bug (was accepting ops whose shapes we could not resolve, then
 panicking at runtime).
 
-### Conformance suite (`crates/onnx-runtime-ep-cpu-plugin/tests/plugin_ort_e2e.rs`)
+### Conformance suite (`crates/nxrt-ep-cpu-plugin/tests/plugin_ort_e2e.rs`)
 
 Integration tests covering:
 - Broadcast: `[1,4]` + `[3,4]` → `[3,4]`, verified values
@@ -238,11 +238,11 @@ Integration tests covering:
 All commands run by Roy on `squad/ep-plugin-parity-cuda` at commit `c1d2556b5`,
 2026-08-11T01:08Z. Output is quoted verbatim.
 
-### `cargo clippy -p onnx-runtime-ep-plugin --all-targets -- -D warnings`
+### `cargo clippy -p nxrt-ep-plugin --all-targets -- -D warnings`
 
 ```
-Checking onnx-runtime-ep-cpu v0.1.0-dev.5 (.../crates/onnx-runtime-ep-cpu)
-Checking onnx-runtime-ep-plugin v0.1.0-dev.5 (.../crates/onnx-runtime-ep-plugin)
+Checking nxrt-ep-cpu v0.1.0-dev.5 (.../crates/nxrt-ep-cpu)
+Checking nxrt-ep-plugin v0.1.0-dev.5 (.../crates/nxrt-ep-plugin)
 Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.56s
 ```
 
@@ -250,7 +250,7 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.56s
 errors at `ep.rs:1041,1047` that blocked M2 at `5a5b40877` are resolved (fixed by
 Deckard in `3ab0ded68`).
 
-### `cargo test -p onnx-runtime-ep-plugin`
+### `cargo test -p nxrt-ep-plugin`
 
 ```
 running 154 tests
@@ -273,7 +273,7 @@ Doc-tests: 0 passed; 0 failed; 1 ignored
 
 154 lib tests + 9 trait↔C-ABI parity tests = **163 total**, zero failures.
 
-### `cargo test -p onnx-runtime-ep-cpu-plugin`
+### `cargo test -p nxrt-ep-cpu-plugin`
 
 ```
 running 0 tests
@@ -316,7 +316,7 @@ Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.25s
 ```
 
 Workspace compiles cleanly (warnings in unrelated `nxrt-bench/src/bin/compare.rs`
-— pre-existing, not introduced by this branch). The `onnx-runtime-ep-cuda-plugin`
+— pre-existing, not introduced by this branch). The `nxrt-ep-cuda-plugin`
 crate compiles because it is feature-gated behind `cuda`; `cargo check --workspace`
 uses the default feature set, which excludes it. No CUDA toolkit required for the
 workspace-level build.
@@ -375,7 +375,7 @@ Three commits on top of M1: `2da0c4e7f`, `577047a74`, `5a5b40877`. A fourth comm
 
 ### Trait↔C-ABI parity — PROVEN (Pris)
 
-`crates/onnx-runtime-ep-plugin/tests/trait_cabi_parity.rs` — 9 tests, all passing.
+`crates/nxrt-ep-plugin/tests/trait_cabi_parity.rs` — 9 tests, all passing.
 The tests verify the pinned §524 rule:
 
 > `C_ABI_claims = trait_claims ∩ { nodes where ShapeInference::for_node != Declined }`
@@ -421,9 +421,9 @@ and `DeviceSyncStream` (OrtSyncStreamImpl). Integrated into `factory.rs`.
 Exercised by mock GPU/CPU EPs in device tests (`device::tests::*`, 30 tests)
 on a machine with no GPU.
 
-### New `onnx-runtime-ep-cuda-plugin` crate (Nabil)
+### New `nxrt-ep-cuda-plugin` crate (Nabil)
 
-`crates/onnx-runtime-ep-cuda-plugin/` — feature-gated behind `cuda`, workspace
+`crates/nxrt-ep-cuda-plugin/` — feature-gated behind `cuda`, workspace
 member but not a default member. `cargo check --workspace` passes with no CUDA
 toolkit because the default feature set excludes it.
 
@@ -440,7 +440,7 @@ toolkit because the default feature set excludes it.
 
 ## Known Limitations / Not In Scope
 
-- **CUDA EP:** The `onnx-runtime-ep-cuda-plugin` shim crate exists (M2) but is
+- **CUDA EP:** The `nxrt-ep-cuda-plugin` shim crate exists (M2) but is
   **implementation-blocked**. Four defects prevent correct operation on any host,
   GPU or not (see `docs/execution/CUDA_EP_STATUS.md` §1). The plugin now fails closed: zero
   factories, actionable error status. Design work for context/stream sharing,
@@ -503,8 +503,8 @@ All commands re-run by Roy at HEAD `c1d2556b5` (confirmed via `git rev-parse --s
 |-------|-----|-------------|---------|-------|----------|
 | `onnx-runtime-ep-nxrt-abi` | 32 | — | 4 (doc) | 32 | 0 |
 | `onnx-runtime-ep-nxrt-host` | 10 | — | — | 10 | 0 |
-| `onnx-runtime-ep-plugin` | 154 | 9 (parity) | 3 (doc) | 163 | 0 |
-| `onnx-runtime-ep-cpu-plugin` | 0 | 6 + 20 | 1 (LayerNorm Mean) | 26 | 0 |
+| `nxrt-ep-plugin` | 154 | 9 (parity) | 3 (doc) | 163 | 0 |
+| `nxrt-ep-cpu-plugin` | 0 | 6 + 20 | 1 (LayerNorm Mean) | 26 | 0 |
 | **Total** | | | | **231** | **0** |
 
 The one ignored test is `conformance_layernorm_mean` — EP shape inference produces

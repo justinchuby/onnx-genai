@@ -1,10 +1,10 @@
+use nxrt_ir::DataType;
+use nxrt_loader::KeyedWeightFile;
 use nxrt_mobius::{
     component::TensorBinding,
     models::embedding::{self, SequenceAssembly},
 };
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::KeyedWeightFile;
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::collections::BTreeMap;
 #[test]
 fn structured_span_native_inserts_only_prefill_and_decodes_through_zero_feature_axis() {

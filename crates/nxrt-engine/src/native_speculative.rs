@@ -2932,21 +2932,21 @@ fn check_compact_driver_prefix_equivalence(mut decoder: NativeDecodeSession) -> 
 #[test]
 #[ignore = "requires generated token-only ONNX fixture, external retained-tail plugin dylib, and Metal"]
 fn compact_driver_checks_plugin_token_decoder_inventory() -> anyhow::Result<()> {
+    use nxrt_ep_api::{
+        CapacityRange, ExecutionProvider,
+        abi::native_arena::NativeArenaFactory,
+        resources::{ExecutionResources, ResourceClass},
+    };
+    use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
     use nxrt_metadata::{
         BatchLayout, DecoderAbi, DecoderStateGroup, DecoderStateInitializer,
         DecoderStateInitializerOrigin, DecoderStatePort, KvOwnership, LiteralValue, LoopStatePair,
         ScalarValue, ShapeRecurrence, StateAliasing, StateKind, StatePortRole, StateUpdate,
         TargetVerification, TensorContract, TensorDimension,
     };
-    use onnx_runtime_ep_api::{
-        CapacityRange, ExecutionProvider,
-        abi::native_arena::NativeArenaFactory,
-        resources::{ExecutionResources, ResourceClass},
-    };
-    use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
-    use onnx_runtime_memory_api::DeviceKey;
-    use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
-    use onnx_runtime_session::{InferenceSession, PluginExecutionProvider};
+    use nxrt_session::{InferenceSession, PluginExecutionProvider};
     use std::{path::PathBuf, sync::Arc};
 
     let path = PathBuf::from(
@@ -3003,13 +3003,13 @@ fn compact_driver_checks_plugin_token_decoder_inventory() -> anyhow::Result<()> 
         .map(|class| factory.prepare_scope(&funding, class, CapacityRange::exact(8 << 20)))
         .collect::<Result<Vec<_>, _>>()?;
         let plugin = Arc::new(PluginExecutionProvider::new(
-            onnx_runtime_session::plugin_interop::NativePluginSpec::host(
+            nxrt_session::plugin_interop::NativePluginSpec::host(
                 path.clone(),
                 None,
                 "token_decoder_fixture",
                 "plugin",
                 Default::default(),
-                onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive,
+                nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
             )?,
             cpu,
         )?);

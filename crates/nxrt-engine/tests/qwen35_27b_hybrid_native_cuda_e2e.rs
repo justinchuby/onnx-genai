@@ -74,7 +74,7 @@ fn resolve_dir(env: &str, default: &str) -> Option<PathBuf> {
 }
 
 fn cuda_available() -> bool {
-    match onnx_runtime_ep_cuda::CudaExecutionProvider::new(0) {
+    match nxrt_ep_cuda::CudaExecutionProvider::new(0) {
         Ok(_) => true,
         Err(error) => {
             eprintln!("skipping Qwen3.5-27B hybrid native-CUDA lock: CUDA unavailable: {error}");

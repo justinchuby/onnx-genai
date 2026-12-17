@@ -2,7 +2,7 @@
 
 **Date:** 2026-08-25 (busy-host arm added 2026-08-27) · **Refs:** #1809 (merged
 `71bbec062`), #1676, #1802
-**Reproduce:** `crates/onnx-runtime-ep-cpu/benches/int4_modulo_arms.sh`, then
+**Reproduce:** `crates/nxrt-ep-cpu/benches/int4_modulo_arms.sh`, then
 `int4_modulo_matrix.py` (add `--co-tenant smt|dram` for the busy-host arms).
 For an independent layout, rebuild the arms with
 `RUSTFLAGS=-Cllvm-args=-align-all-functions=5 MOD_ARMS_OUT=...`
@@ -599,12 +599,12 @@ measure them, and covering that regime needs a different instrument.
 ### Reproducing
 
 ```bash
-crates/onnx-runtime-ep-cpu/benches/int4_modulo_arms.sh
+crates/nxrt-ep-cpu/benches/int4_modulo_arms.sh
 for mode in none smt dram; do
-  crates/onnx-runtime-ep-cpu/benches/int4_modulo_matrix.py \
+  crates/nxrt-ep-cpu/benches/int4_modulo_matrix.py \
       --rounds 61 --block 16 --m-list 1,8,16 --skip-decode \
       --co-tenant "$mode" --out target/int4-modulo-arms/cot_prefill_$mode.json
-  crates/onnx-runtime-ep-cpu/benches/int4_modulo_matrix.py \
+  crates/nxrt-ep-cpu/benches/int4_modulo_matrix.py \
       --skip-prefill --block 16 --decode-rounds 15 --tokens 32 \
       --co-tenant "$mode" --out target/int4-modulo-arms/cot_decode_$mode.json
 done

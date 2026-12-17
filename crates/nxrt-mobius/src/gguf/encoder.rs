@@ -19,7 +19,7 @@ use crate::models::encoder::{
     PerLayerEmbedInput, PerLayerEmbedLayer, T5CrossDecoderLayer, T5DecoderDefinition,
 };
 use crate::nn::Activation;
-use onnx_runtime_loader::{GgufIndex, GgufMetadataValue as M};
+use nxrt_loader::{GgufIndex, GgufMetadataValue as M};
 use std::collections::BTreeMap;
 
 pub(crate) fn supports(arch: &str) -> bool {

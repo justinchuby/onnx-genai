@@ -76,7 +76,7 @@ impl FixedKvAppend {
 
 fn scoped_native_host_inputs<'input>(
     inputs: &[(&'input str, &'input Tensor)],
-) -> anyhow::Result<Vec<(&'input str, onnx_runtime_session::HostTensorRef<'input>)>> {
+) -> anyhow::Result<Vec<(&'input str, nxrt_session::HostTensorRef<'input>)>> {
     inputs
         .iter()
         .map(|&(name, tensor)| scoped_native_host_input(name, tensor, false))
@@ -94,7 +94,7 @@ fn scoped_native_host_input<'input>(
     name: &'input str,
     tensor: &'input Tensor,
     retain_original: bool,
-) -> anyhow::Result<(&'input str, onnx_runtime_session::HostTensorRef<'input>)> {
+) -> anyhow::Result<(&'input str, nxrt_session::HostTensorRef<'input>)> {
     let borrow_context = || {
         format!(
             "borrow Native input '{name}' {:?} {:?} for this synchronous forward",
@@ -102,10 +102,10 @@ fn scoped_native_host_input<'input>(
         )
     };
     let input = if retain_original {
-        onnx_runtime_session::HostTensorRef::from_tensor(tensor)
+        nxrt_session::HostTensorRef::from_tensor(tensor)
     } else {
         let bytes = tensor.try_as_host_bytes().with_context(borrow_context)?;
-        onnx_runtime_session::HostTensorRef::new(tensor.dtype, &tensor.shape, bytes)
+        nxrt_session::HostTensorRef::new(tensor.dtype, &tensor.shape, bytes)
     }
     .with_context(borrow_context)?;
     Ok((name, input))
@@ -116,7 +116,7 @@ fn scoped_native_host_input<'input>(
 pub(super) enum NativeCpuForwardPurpose<'a> {
     Generation,
     NextToken,
-    HistoricalReplay(&'a onnx_runtime_session::HostArenaTicket),
+    HistoricalReplay(&'a nxrt_session::HostArenaTicket),
 }
 
 pub(crate) enum NativeCpuDecodeResult {
@@ -246,7 +246,7 @@ impl CpuStepInputCache {
 
     fn attention_mask(
         &mut self,
-        allocator: &onnx_runtime_session::HostTensorAllocator,
+        allocator: &nxrt_session::HostTensorAllocator,
         total_len: usize,
     ) -> anyhow::Result<Tensor> {
         let current_cap = self.ones_mask.as_ref().map_or(0, |t| t.numel());
@@ -280,7 +280,7 @@ impl CpuStepInputCache {
 
     fn last_logits_index(
         &mut self,
-        allocator: &onnx_runtime_session::HostTensorAllocator,
+        allocator: &nxrt_session::HostTensorAllocator,
     ) -> anyhow::Result<Tensor> {
         if self.last_logits_index.is_none() {
             let tensor = tensor::i64_tensor_with(allocator, vec![1], |_| -1)?;
@@ -295,7 +295,7 @@ impl CpuStepInputCache {
 
     fn single_valid_tokens(
         &mut self,
-        allocator: &onnx_runtime_session::HostTensorAllocator,
+        allocator: &nxrt_session::HostTensorAllocator,
     ) -> anyhow::Result<Tensor> {
         if self.single_valid_tokens.is_none() {
             let tensor = tensor::i64_tensor_with(allocator, vec![1], |_| 1)?;
@@ -310,7 +310,7 @@ impl CpuStepInputCache {
 
     fn single_token(
         &mut self,
-        allocator: &onnx_runtime_session::HostTensorAllocator,
+        allocator: &nxrt_session::HostTensorAllocator,
         token: TokenId,
     ) -> anyhow::Result<Tensor> {
         if let Some(mut tensor) = self.single_token.take()
@@ -326,7 +326,7 @@ impl CpuStepInputCache {
 
     fn single_position(
         &mut self,
-        allocator: &onnx_runtime_session::HostTensorAllocator,
+        allocator: &nxrt_session::HostTensorAllocator,
         rank: usize,
         dtype: DataType,
         name: &str,
@@ -438,9 +438,8 @@ pub(super) struct CpuKvSnapshotEntry {
 pub(super) struct CpuKvSnapshotRows {
     blocks: usize,
     row_bytes: usize,
-    backing: Option<
-        crate::native_file_publication::NativeFilePayload<onnx_runtime_session::OwnedHostArray<u8>>,
-    >,
+    backing:
+        Option<crate::native_file_publication::NativeFilePayload<nxrt_session::OwnedHostArray<u8>>>,
 }
 /// Rows copied for an incomplete snapshot or a private binding-growth step.
 struct PendingCpuKvRows(Option<CpuKvSnapshotRows>);
@@ -484,14 +483,14 @@ impl CpuKvSnapshotRows {
         usize::from(self.backing.is_some()) * std::mem::size_of::<usize>()
     }
     pub(super) fn new(
-        allocator: &onnx_runtime_session::HostTensorAllocator,
+        allocator: &nxrt_session::HostTensorAllocator,
         blocks: usize,
         row_bytes: usize,
     ) -> anyhow::Result<Self> {
         Self::new_with_publication(allocator, blocks, row_bytes, None)
     }
     pub(super) fn read_candidate(
-        allocator: &onnx_runtime_session::HostTensorAllocator,
+        allocator: &nxrt_session::HostTensorAllocator,
         blocks: usize,
         row_bytes: usize,
         publication: crate::native_file_publication::NativeFileReadLease,
@@ -499,7 +498,7 @@ impl CpuKvSnapshotRows {
         Self::new_with_publication(allocator, blocks, row_bytes, Some(publication))
     }
     fn new_with_publication(
-        allocator: &onnx_runtime_session::HostTensorAllocator,
+        allocator: &nxrt_session::HostTensorAllocator,
         blocks: usize,
         row_bytes: usize,
         publication: Option<crate::native_file_publication::NativeFileReadLease>,
@@ -538,7 +537,7 @@ impl CpuKvSnapshotRows {
         Ok(())
     }
     fn capture(
-        allocator: &onnx_runtime_session::HostTensorAllocator,
+        allocator: &nxrt_session::HostTensorAllocator,
         binding: &mut DeviceIoBinding,
         live: usize,
         purpose: super::NativeSnapshotPurpose,
@@ -676,7 +675,7 @@ impl DecodeCpuKvState {
 
     pub(super) fn snapshot(
         &mut self,
-        allocator: &onnx_runtime_session::HostTensorAllocator,
+        allocator: &nxrt_session::HostTensorAllocator,
         purpose: super::NativeSnapshotPurpose,
     ) -> anyhow::Result<CpuKvSnapshot> {
         let mut entries = Vec::new();
@@ -1205,13 +1204,13 @@ pub(crate) fn cpu_inplace_kv_max_len_from_env() -> anyhow::Result<usize> {
 /// alone) causes the executor to expose logical extent 0 on K while exposing
 /// physical capacity on V, which GQA rejects as mismatched cache extents.
 pub(crate) fn all_pasts_consumed_by_gqa(
-    graph: &onnx_runtime_ir::Graph,
+    graph: &nxrt_ir::Graph,
     present_to_past: &HashMap<String, String>,
 ) -> Result<(), String> {
     if present_to_past.is_empty() {
         return Err("decoder has no growable KV pairs".to_string());
     }
-    fn subgraph_mentions_name(graph: &onnx_runtime_ir::Graph, name: &str) -> bool {
+    fn subgraph_mentions_name(graph: &nxrt_ir::Graph, name: &str) -> bool {
         graph.subgraphs().values().any(|sub| {
             sub.values()
                 .values()
@@ -1219,7 +1218,7 @@ pub(crate) fn all_pasts_consumed_by_gqa(
                 || subgraph_mentions_name(sub, name)
         })
     }
-    let mut matched_gqa: HashMap<onnx_runtime_ir::NodeId, (bool, bool)> = HashMap::new();
+    let mut matched_gqa: HashMap<nxrt_ir::NodeId, (bool, bool)> = HashMap::new();
     for (present, past) in present_to_past {
         let Some(&past_id) = graph
             .inputs()
@@ -1299,11 +1298,11 @@ pub(crate) fn all_pasts_consumed_by_gqa(
 /// that node. Non-append replacement/bounded states are excluded so hybrid
 /// decoders keep them in `self.past` while appending full-attention KV in place.
 fn eligible_storage_attention_kv_pairs(
-    graph: &onnx_runtime_ir::Graph,
+    graph: &nxrt_ir::Graph,
     present_to_past: &HashMap<String, String>,
     state_bindings: &state_bindings::NativeStateBindings,
 ) -> Vec<(String, String)> {
-    fn subgraph_mentions_name(graph: &onnx_runtime_ir::Graph, name: &str) -> bool {
+    fn subgraph_mentions_name(graph: &nxrt_ir::Graph, name: &str) -> bool {
         graph.subgraphs().values().any(|sub| {
             sub.values()
                 .values()
@@ -1312,8 +1311,7 @@ fn eligible_storage_attention_kv_pairs(
         })
     }
     type KvPair = (String, String);
-    let mut by_node: HashMap<onnx_runtime_ir::NodeId, (Option<KvPair>, Option<KvPair>)> =
-        HashMap::new();
+    let mut by_node: HashMap<nxrt_ir::NodeId, (Option<KvPair>, Option<KvPair>)> = HashMap::new();
     for (present, past) in present_to_past {
         if !matches!(
             state_bindings.get(past).map(|s| &s.update),
@@ -1346,18 +1344,18 @@ fn eligible_storage_attention_kv_pairs(
             continue;
         };
         let node = graph.node(consumer_id);
-        let is_storage_attn = node.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
-            && node.op_type == onnx_runtime_ir::storage_attention::OP;
+        let is_storage_attn = node.domain() == nxrt_ir::RUNTIME_DOMAIN
+            && node.op_type == nxrt_ir::storage_attention::OP;
         let is_standard_f32_attn = node.is_default_domain()
             && node.op_type == "Attention"
-            && graph.value(past_id).dtype() == onnx_runtime_ir::DataType::Float32
-            && graph.value(present_id).dtype() == onnx_runtime_ir::DataType::Float32
+            && graph.value(past_id).dtype() == nxrt_ir::DataType::Float32
+            && graph.value(present_id).dtype() == nxrt_ir::DataType::Float32
             && node
                 .inputs()
                 .first()
                 .copied()
                 .flatten()
-                .is_some_and(|q| graph.value(q).dtype() == onnx_runtime_ir::DataType::Float32);
+                .is_some_and(|q| graph.value(q).dtype() == nxrt_ir::DataType::Float32);
         if (!is_storage_attn && !is_standard_f32_attn) || !matches!(slot, 4 | 5) {
             continue;
         }
@@ -1390,8 +1388,8 @@ pub(super) struct CpuKvBindingGeometry {
 }
 impl CpuKvBindingGeometry {
     pub(super) fn resolve(
-        past: &onnx_runtime_session::IoMeta,
-        present: Option<&onnx_runtime_session::IoMeta>,
+        past: &nxrt_session::IoMeta,
+        present: Option<&nxrt_session::IoMeta>,
         max_len: usize,
     ) -> Result<Self, String> {
         if !matches!(
@@ -1532,8 +1530,7 @@ impl NativeDecodeSession {
                 return Ok(None);
             };
             if !(bytes.as_ptr() as usize).is_multiple_of(2)
-                || onnx_runtime_ir::checked_expected_bytes(tensor.dtype, &tensor.shape)
-                    != Some(bytes.len())
+                || nxrt_ir::checked_expected_bytes(tensor.dtype, &tensor.shape) != Some(bytes.len())
             {
                 return Ok(None);
             }
@@ -1654,10 +1651,8 @@ impl NativeDecodeSession {
                     )
                 })?;
                 anyhow::ensure!(
-                    onnx_runtime_ir::checked_expected_bytes(
-                        DataType::Float16,
-                        &[1, *heads, rows, *width]
-                    ) == Some(bytes.len()),
+                    nxrt_ir::checked_expected_bytes(DataType::Float16, &[1, *heads, rows, *width])
+                        == Some(bytes.len()),
                     "compact Native KV output '{}' does not cover exactly {rows} draft rows; fix the provider's v1 output geometry",
                     meta.name
                 );
@@ -2153,7 +2148,7 @@ impl NativeDecodeSession {
         &self,
         owned: &mut Vec<(String, Tensor)>,
         purpose: NativeCpuForwardPurpose<'_>,
-    ) -> Option<(String, onnx_runtime_session::PendingHostTensor)> {
+    ) -> Option<(String, nxrt_session::PendingHostTensor)> {
         if !matches!(purpose, NativeCpuForwardPurpose::HistoricalReplay(_)) {
             return None;
         }
@@ -2163,7 +2158,7 @@ impl NativeDecodeSession {
             .find(|binding| binding.source == NativeStepInputSource::TokenIds)?;
         let index = owned.iter().position(|(name, _)| name == &token.name)?;
         let (name, tensor) = owned.swap_remove(index);
-        Some((name, onnx_runtime_session::PendingHostTensor::new(tensor)))
+        Some((name, nxrt_session::PendingHostTensor::new(tensor)))
     }
 
     /// Turn the raw logits / hidden outputs of a CPU forward pass into a decode
@@ -2403,11 +2398,8 @@ impl NativeDecodeSession {
         &mut self,
         token_ids: &[TokenId],
         past_len: usize,
-        kv: &mut [onnx_runtime_session::ExternalTensorBinding<'_>],
-    ) -> anyhow::Result<(
-        LogitsBatch,
-        Vec<onnx_runtime_session::DeviceBindingTransferStats>,
-    )> {
+        kv: &mut [nxrt_session::ExternalTensorBinding<'_>],
+    ) -> anyhow::Result<(LogitsBatch, Vec<nxrt_session::DeviceBindingTransferStats>)> {
         anyhow::ensure!(
             !token_ids.is_empty(),
             "external KV decode requires at least one token"
@@ -2535,7 +2527,7 @@ impl NativeDecodeSession {
     fn run_with_shared_state(
         session: &mut InferenceSession,
         bindings: &[(&str, &Tensor)],
-        allocator: &Arc<onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>,
+        allocator: &Arc<nxrt_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>,
         scope: &crate::ProcessorAllocationScope,
         present_to_past: &HashMap<String, String>,
         state_bindings: &state_bindings::NativeStateBindings,
@@ -2545,7 +2537,7 @@ impl NativeDecodeSession {
         total_len: usize,
         pool: Option<&shared_state_pool::Pool>,
         states: &mut [(&str, &str, &mut Tensor)],
-    ) -> anyhow::Result<onnx_runtime_session::DeviceBindingOutputs> {
+    ) -> anyhow::Result<nxrt_session::DeviceBindingOutputs> {
         // Enforce that every previous forward's `StepTransient` pooled outputs
         // (such as `last_verify_traces`) have been dropped back into the pool
         // before acquiring buffers for this forward.
@@ -2605,7 +2597,7 @@ impl NativeDecodeSession {
                 continue;
             };
             let Some(bytes) =
-                onnx_runtime_ir::checked_expected_bytes(dtype, &shape).filter(|&bytes| bytes > 0)
+                nxrt_ir::checked_expected_bytes(dtype, &shape).filter(|&bytes| bytes > 0)
             else {
                 continue;
             };
@@ -2616,7 +2608,7 @@ impl NativeDecodeSession {
                 lifetime,
                 bytes,
                 || {
-                    use onnx_runtime_ep_api::ExternalDeviceAllocation;
+                    use nxrt_ep_api::ExternalDeviceAllocation;
                     let funding = scope.reserve_external(u64::try_from(bytes)?, role)?;
                     let allocation = allocator.allocate(dtype, &shape)?;
                     // Pre-fault pages once on initial allocation so Apple
@@ -2636,11 +2628,11 @@ impl NativeDecodeSession {
         let mut external: Vec<_> = scratch
             .iter_mut()
             .map(|(_, name, dtype, shape, buffer)| {
-                onnx_runtime_session::ExternalTensorBinding::output(name, *dtype, shape, buffer)
+                nxrt_session::ExternalTensorBinding::output(name, *dtype, shape, buffer)
             })
             .collect();
         external.extend(states.iter_mut().map(|(past, present, tensor)| {
-            onnx_runtime_session::ExternalTensorBinding::alias_host(past, present, tensor)
+            nxrt_session::ExternalTensorBinding::alias_host(past, present, tensor)
         }));
         // SAFETY: the selected plugin owns these fresh allocations and executes
         // synchronously. The scratch loans are exclusively writable until return.
@@ -2911,7 +2903,7 @@ impl NativeDecodeSession {
                             ) else {
                                 return false;
                             };
-                            onnx_runtime_session::plugin_interop::plugin_supports_host_alias(
+                            nxrt_session::plugin_interop::plugin_supports_host_alias(
                                 session_graph.node(producer),
                                 name,
                                 present,
@@ -2973,7 +2965,7 @@ impl NativeDecodeSession {
                     (*past, *present, tensor)
                 })
                 .collect::<Vec<_>>();
-            let mut run = || -> anyhow::Result<onnx_runtime_session::DeviceBindingOutputs> {
+            let mut run = || -> anyhow::Result<nxrt_session::DeviceBindingOutputs> {
                 let outputs = match (purpose, &scoped_inputs) {
                     (NativeCpuForwardPurpose::HistoricalReplay(ticket), Some(inputs)) => {
                         self.session.run_in_temporary_host_arena(ticket, inputs)?
@@ -3006,7 +2998,7 @@ impl NativeDecodeSession {
                             let mut external: Vec<_> = states
                                 .iter_mut()
                                 .map(|(past, present, tensor)| {
-                                    onnx_runtime_session::ExternalTensorBinding::alias_host(
+                                    nxrt_session::ExternalTensorBinding::alias_host(
                                         past, present, tensor,
                                     )
                                 })
@@ -3026,7 +3018,7 @@ impl NativeDecodeSession {
             };
             if sequence_rows == 1 && !self.has_plugin_fused {
                 let uses_decode_pool = self.uses_decode_pool;
-                onnx_runtime_ep_cpu::with_decode_pool_scope(uses_decode_pool, &mut run)
+                nxrt_ep_cpu::with_decode_pool_scope(uses_decode_pool, &mut run)
             } else {
                 run()
             }
@@ -3519,7 +3511,7 @@ impl NativeDecodeSession {
                 // inlined-body sibling exec (eager), binding the identical
                 // persistent KV/state buffers so recurrent-state continuity is
                 // preserved across the prefill→decode boundary (design §3).
-                onnx_runtime_ep_cpu::with_decode_pool_scope(uses_decode_pool, || {
+                nxrt_ep_cpu::with_decode_pool_scope(uses_decode_pool, || {
                     match &scoped_inputs {
                         Some(inputs) => self
                             .session
@@ -3534,7 +3526,7 @@ impl NativeDecodeSession {
                     .map_err(anyhow::Error::from)
                 })
             } else if sequence_rows == 1 && !self.has_plugin_fused {
-                onnx_runtime_ep_cpu::with_decode_pool_scope(uses_decode_pool, || {
+                nxrt_ep_cpu::with_decode_pool_scope(uses_decode_pool, || {
                     match &scoped_inputs {
                         Some(inputs) => self
                             .session
@@ -3683,8 +3675,8 @@ impl NativeDecodeSession {
     }
 }
 
-fn single_row_logits_shape(declared: &[onnx_runtime_ir::Dim]) -> Option<Vec<usize>> {
-    use onnx_runtime_ir::Dim;
+fn single_row_logits_shape(declared: &[nxrt_ir::Dim]) -> Option<Vec<usize>> {
+    use nxrt_ir::Dim;
     match declared {
         [
             Dim::Static(1),
@@ -3767,7 +3759,7 @@ mod fixed_kv_append_tests {
 
     #[test]
     fn fixed_kv_append_uses_the_actual_position_and_checks_capacity() -> anyhow::Result<()> {
-        let allocator = onnx_runtime_session::HostTensorAllocator::standalone();
+        let allocator = nxrt_session::HostTensorAllocator::standalone();
         let position = |value| tensor::i64_tensor_with(&allocator, vec![1, 1], |_| value);
         let step = position(3)?;
         let append = FixedKvAppend::admit(&step, 3, 4).context("one contiguous position")?;

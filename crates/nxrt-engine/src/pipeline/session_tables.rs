@@ -639,7 +639,7 @@ pub(super) fn fixture_table<K: FixtureKey, V: FixtureValue>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_runtime_memory_api::Tier;
+    use nxrt_memory_api::Tier;
     fn write(
         scope: &ProcessorAllocationScope,
         value: u64,

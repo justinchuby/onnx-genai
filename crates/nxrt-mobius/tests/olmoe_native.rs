@@ -1,9 +1,9 @@
 //! Original OLMoE banks/full QK RMS; actual Native versus independent scalar.
+use nxrt_ir::DataType;
+use nxrt_loader::{KeyedWeightFile, OpenedWeightSource};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_mobius::gguf::{self, BuildOptions};
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{KeyedWeightFile, OpenedWeightSource};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 mod fixture {
     include!(concat!(
@@ -51,8 +51,8 @@ fn check(fused_qkv: bool, bias: bool) {
     let fixture = Fixture::new(fused_qkv, bias);
     let bytes = fixture.bytes();
     let wrapped = fixture.bytes_with_tokenizer();
-    let original_index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
-    let wrapped_index = onnx_runtime_loader::gguf_index(&wrapped, wrapped.len() as u64).unwrap();
+    let original_index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+    let wrapped_index = nxrt_loader::gguf_index(&wrapped, wrapped.len() as u64).unwrap();
     assert_eq!(original_index.tensors.len(), wrapped_index.tensors.len());
     assert!(
         !original_index
@@ -85,7 +85,7 @@ fn check(fused_qkv: bool, bias: bool) {
         .admit_and_map(admission.clone(), || Ok(()))
         .unwrap();
     let index = source.gguf_index().unwrap();
-    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+    let admitted_group = nxrt_loader::AdmittedGgufGroup::from_sources(
         std::slice::from_ref(&source),
         1,
         source.bytes().len(),
@@ -130,7 +130,7 @@ fn check(fused_qkv: bool, bias: bool) {
             .graph
             .initializers()
             .iter()
-            .filter(|(_, weight)| matches!(weight, onnx_runtime_ir::WeightRef::Unresolved { .. }))
+            .filter(|(_, weight)| matches!(weight, nxrt_ir::WeightRef::Unresolved { .. }))
             .map(|(id, _)| {
                 built
                     .graph
@@ -367,8 +367,7 @@ fn check(fused_qkv: bool, bias: bool) {
     );
     // Invalid source inventory must fail before an execution session is built.
     // Counterfactual fixtures use a fresh plain index; the admitted source stays immutable.
-    let mut index =
-        onnx_runtime_loader::gguf_index(source.bytes(), source.bytes().len() as u64).unwrap();
+    let mut index = nxrt_loader::gguf_index(source.bytes(), source.bytes().len() as u64).unwrap();
     let missing = if fused_qkv {
         "blk.0.attn_qkv.weight"
     } else {
@@ -403,7 +402,7 @@ fn check(fused_qkv: bool, bias: bool) {
         .metadata
         .insert(
             "olmoe.expert_count",
-            onnx_runtime_loader::GgufMetadataValue::Uint32(0),
+            nxrt_loader::GgufMetadataValue::Uint32(0),
         )
         .unwrap();
     assert!(gguf::inspect_headers(&index, options(false), None).is_err());
@@ -412,7 +411,7 @@ fn check(fused_qkv: bool, bias: bool) {
         .metadata
         .insert(
             "olmoe.feed_forward_length",
-            onnx_runtime_loader::GgufMetadataValue::String("12"),
+            nxrt_loader::GgufMetadataValue::String("12"),
         )
         .unwrap();
     assert!(gguf::inspect_headers(&index, options(false), None).is_err());
@@ -421,7 +420,7 @@ fn check(fused_qkv: bool, bias: bool) {
         .metadata
         .insert(
             "olmoe.expert_used_count",
-            onnx_runtime_loader::GgufMetadataValue::Uint32((E + 1) as u32),
+            nxrt_loader::GgufMetadataValue::Uint32((E + 1) as u32),
         )
         .unwrap();
     assert!(gguf::inspect_headers(&index, options(false), None).is_err());
@@ -439,7 +438,7 @@ fn check(fused_qkv: bool, bias: bool) {
     ] {
         let previous = index
             .metadata
-            .insert(field, onnx_runtime_loader::GgufMetadataValue::Uint32(value))
+            .insert(field, nxrt_loader::GgufMetadataValue::Uint32(value))
             .unwrap();
         assert!(
             gguf::inspect_headers(&index, options(false), None).is_err(),
@@ -459,7 +458,7 @@ fn check(fused_qkv: bool, bias: bool) {
         assert!(
             index
                 .metadata
-                .insert(field, onnx_runtime_loader::GgufMetadataValue::Bool(true))
+                .insert(field, nxrt_loader::GgufMetadataValue::Bool(true))
                 .is_none()
         );
         assert!(
@@ -502,8 +501,7 @@ fn check(fused_qkv: bool, bias: bool) {
     ));
     let counterfactual_bytes = with_router_bias.bytes();
     let mut counterfactual =
-        onnx_runtime_loader::gguf_index(&counterfactual_bytes, counterfactual_bytes.len() as u64)
-            .unwrap();
+        nxrt_loader::gguf_index(&counterfactual_bytes, counterfactual_bytes.len() as u64).unwrap();
     let error = gguf::inspect_headers(&counterfactual, options(false), None)
         .err()
         .unwrap()
@@ -533,7 +531,7 @@ fn check(fused_qkv: bool, bias: bool) {
     head.3.truncate((V - 1) * H * 4);
     let trimmed_bytes = trimmed_head.bytes();
     let trimmed_index =
-        onnx_runtime_loader::gguf_index(&trimmed_bytes, trimmed_bytes.len() as u64).unwrap();
+        nxrt_loader::gguf_index(&trimmed_bytes, trimmed_bytes.len() as u64).unwrap();
     assert_eq!(
         trimmed_index.tensors["output.weight"].storage.shape,
         vec![V - 1, H]

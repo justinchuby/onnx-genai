@@ -261,7 +261,7 @@ fn cuda_model_dir(model_dir_env: &str) -> Option<PathBuf> {
         );
         return None;
     }
-    if let Err(error) = onnx_runtime_ep_cuda::CudaExecutionProvider::new(0) {
+    if let Err(error) = nxrt_ep_cuda::CudaExecutionProvider::new(0) {
         eprintln!("skipping decode lock for {model_dir_env}: CUDA unavailable: {error}");
         return None;
     }

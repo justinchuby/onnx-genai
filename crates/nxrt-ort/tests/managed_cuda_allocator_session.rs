@@ -4,15 +4,15 @@ use nxrt_ort::OrtValueExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use nxrt_memory_api::DeviceKey;
+use nxrt_memory_governor::{
+    LeaseLedger, LedgerGovernor, ProcessMemoryLimits, ProcessMemoryManager,
+};
 use nxrt_model_io::DataType;
 use nxrt_model_io::Value;
 use nxrt_ort::{
     Environment, ManagedCudaAllocatorConfig, Session, SessionOptions,
     available_execution_providers, ep_selection,
-};
-use onnx_runtime_memory_api::DeviceKey;
-use onnx_runtime_memory_governor::{
-    LeaseLedger, LedgerGovernor, ProcessMemoryLimits, ProcessMemoryManager,
 };
 
 fn tiny_llm() -> PathBuf {

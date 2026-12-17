@@ -1,7 +1,7 @@
 //! The canonical ONNX dtype lives in IR. Workflow storage explicitly admits
 //! its existing fixed-width subset; having an enum variant does not add support.
 use crate::{ModelIoError, Result};
-pub use onnx_runtime_ir::DataType;
+pub use nxrt_ir::DataType;
 pub fn require_workflow_dtype(dtype: DataType) -> Result<()> {
     if matches!(
         dtype,

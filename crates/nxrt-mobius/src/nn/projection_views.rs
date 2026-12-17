@@ -4,7 +4,7 @@ use crate::{
     Result,
     builder::{Input, Module, OpBuilder, Value},
 };
-use onnx_runtime_ir::Attribute;
+use nxrt_ir::Attribute;
 
 /// Original affine rows are [group,field0,field1,...], with potentially
 /// unequal positive field widths. Each output is [prefix,group*field_width],

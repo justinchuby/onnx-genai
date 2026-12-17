@@ -2,7 +2,7 @@
 use super::*;
 use crate::native_decode::NativeStateFileLimits;
 use crate::pipeline::NativeGraphPortableLayout;
-use onnx_runtime_memory_governor::{MemoryGovernor, MemoryLease};
+use nxrt_memory_governor::{MemoryGovernor, MemoryLease};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 
@@ -227,7 +227,7 @@ impl NativeEagleState {
 }
 fn check_authority(physical: &EaglePhysical, memory: &dyn MemoryGovernor) -> anyhow::Result<()> {
     let actual = physical.scope.host_authority_id();
-    let supplied = memory.authority_id(onnx_runtime_memory_api::Tier::Host);
+    let supplied = memory.authority_id(nxrt_memory_api::Tier::Host);
     anyhow::ensure!(
         actual == supplied,
         "Native EAGLE portable metadata authority {supplied:?} differs from its actual Host owner {actual:?}; use the owning Engine allocation domain"

@@ -32,12 +32,12 @@ WORKFLOW = ROOT / ".github/workflows/publish.yml"
 # from Cargo metadata and do not need to be repeated here.
 EXCLUDED_PUBLISHABLE_PACKAGES = frozenset(
     {
-        "nxrt-capi",
-        "onnx-runtime-ep-cpu-plugin",
-        "onnx-runtime-ep-cuda-plugin",
-        "onnx-runtime-ep-plugin",
-        "onnx-runtime-memory-abi",
-        "onnx-runtime-memory-host",
+        "nxrt-genai-capi",
+        "nxrt-ep-cpu-plugin",
+        "nxrt-ep-cuda-plugin",
+        "nxrt-ep-plugin",
+        "nxrt-memory-abi",
+        "nxrt-memory-host",
     }
 )
 PUBLISH_LINE = re.compile(r"^\s*publish_crate\s+([A-Za-z0-9_-]+)\s*(?:#.*)?$")

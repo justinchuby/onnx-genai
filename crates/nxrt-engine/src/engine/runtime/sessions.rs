@@ -390,7 +390,7 @@ impl Engine {
     pub fn vmm_arena_stats(&self) -> Option<crate::VmmArenaStats> {
         #[cfg(feature = "native-cuda")]
         {
-            let stats = onnx_runtime_cuda_memory::vmm_allocator::global_vmm_stats();
+            let stats = nxrt_cuda_memory::vmm_allocator::global_vmm_stats();
             Some(crate::VmmArenaStats {
                 commits: stats.commits,
                 releases: stats.releases,
@@ -622,9 +622,9 @@ impl Engine {
             {
                 let materialized = matched.min(prompt_tokens.len().saturating_sub(1));
                 if materialized > 0
-                    && let Ok(_staging) = onnx_runtime_memory_governor::MemoryGovernor::reserve(
+                    && let Ok(_staging) = nxrt_memory_governor::MemoryGovernor::reserve(
                         self.governor.memory(),
-                        onnx_runtime_memory_api::Tier::Host,
+                        nxrt_memory_api::Tier::Host,
                         snapshot._lease.bytes().checked_mul(2).context("ORT prefix restore staging size overflows")?,
                         Holder::OrtPrefixSnapshot.role(),
                         Holder::OrtPrefixSnapshot.id(),
@@ -1375,9 +1375,9 @@ impl Engine {
         let bytes = state.decode_state.runner_prefix_bytes(length)?;
         let memory = self.governor.memory();
         let reserve = || {
-            onnx_runtime_memory_governor::MemoryGovernor::reserve(
+            nxrt_memory_governor::MemoryGovernor::reserve(
                 memory,
-                onnx_runtime_memory_api::Tier::Host,
+                nxrt_memory_api::Tier::Host,
                 bytes,
                 Holder::OrtPrefixSnapshot.role(),
                 Holder::OrtPrefixSnapshot.id(),

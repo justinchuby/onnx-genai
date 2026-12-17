@@ -1,0 +1,30 @@
+[package]
+name = "authority-unification-hostile-fixture"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+default = []
+session = ["nxrt-session/cuda-13000"]
+cuda = [
+    "session",
+    "nxrt-session/cuda",
+    "nxrt-ep-cuda/cuda",
+]
+gpu-tests = [
+    "cuda",
+    "nxrt-session/gpu-tests",
+    "nxrt-ep-cuda/gpu-tests",
+]
+workspace-unified = [
+    "gpu-tests",
+]
+
+[dependencies]
+nxrt-ep-api = { path = "../../.." }
+nxrt-ep-cuda = { path = "../../../../nxrt-ep-cuda", default-features = false, features = ["cuda-13000"] }
+nxrt-session = { path = "../../../../nxrt-session", default-features = false }
+nxrt-ir = { path = "../../../../nxrt-ir" }

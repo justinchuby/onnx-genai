@@ -57,7 +57,7 @@ pub(super) fn configuration(
     let length = metadata.len();
     let lease = authority
         .reserve(
-            onnx_runtime_memory_api::Tier::Host,
+            nxrt_memory_api::Tier::Host,
             length
                 .checked_mul(16)
                 .context("PEFT config parsing byte budget overflow")?,
@@ -246,8 +246,8 @@ pub(super) fn load(
         rank_patterns,
         alpha_patterns,
     } = options(config, authority)?;
-    let views = onnx_runtime_loader::safetensors_views(bytes)
-        .context("parse HF PEFT safetensors factors")?;
+    let views =
+        nxrt_loader::safetensors_views(bytes).context("parse HF PEFT safetensors factors")?;
     let mut used = HashSet::new();
     let mut targets = HashMap::new();
     for binding in bindings.iter() {

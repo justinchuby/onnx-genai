@@ -12,7 +12,7 @@ use crate::{
     },
     nn::Activation,
 };
-use onnx_runtime_loader::{GgufIndex, GgufMetadataValue as M};
+use nxrt_loader::{GgufIndex, GgufMetadataValue as M};
 fn bad(field: &str, why: &str) -> MobiusError {
     MobiusError::InvalidArgument(format!(
         "OLMo2 GGUF {field:?}: {why}; provide the matching original OLMo2 contract or implement the declared extension"

@@ -127,7 +127,7 @@ overhead** (launch + round-trip latency + fill/drain). **This is ≫ the 25% gat
 
 ## 3. Phase B — fusion-mechanism micro-benchmark (measured)
 
-A **throwaway** CUDA-event micro-bench (`crates/onnx-runtime-ep-cuda/tests/megakernel_headroom_gpu.rs`,
+A **throwaway** CUDA-event micro-bench (`crates/nxrt-ep-cuda/tests/megakernel_headroom_gpu.rs`,
 `#[ignore]`, **not wired into any pipeline** — run with `--ignored --nocapture`) isolates
 the recoverable costs on a faithful model of one layer's glue chain: G=22 glue ops per
 layer, each reading+rewriting the H=6656 bf16 vector, vs one fused kernel that loads H
@@ -817,7 +817,7 @@ failed to reproduce): fold-scale entries `..._foldscale_splitk` / `..._foldscale
 - Env: `source /home/justinchu/nxrt/.cudaenv.sh`; `CUDA_VISIBLE_DEVICES=0 ONNX_GENAI_CUDA_DEVICE=0`.
 - Baseline/eager/op-mix: `profile_native` as in §1 (`ONNX_GENAI_CUDA_GRAPH=0/1`, `ONNX_GENAI_PROFILE_OPS=1`).
 - Phase B / P1.5 / P2-prototype micro-bench (throwaway, `#[ignore]`, never shipped):
-  `cargo test --release -p onnx-runtime-ep-cuda --features cuda --test megakernel_headroom_gpu -- --ignored --nocapture`.
+  `cargo test --release -p nxrt-ep-cuda --features cuda --test megakernel_headroom_gpu -- --ignored --nocapture`.
   Tests: `megakernel_headroom_probe` (glue), `megakernel_int4_mlp_probe` (fused single-CTA int4 MLP vs per-op),
   `grid_sync_capture_gate_probe` (cooperative-launch-under-capture gate),
   `megakernel_multicta_mlp_probe` (§7: persistent multi-CTA cooperative MLP vs per-op + grid.sync barrier cost),

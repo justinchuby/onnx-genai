@@ -7,7 +7,7 @@
 
 use std::f64::consts::{FRAC_2_PI, LN_2, PI, SQRT_2};
 
-use onnx_runtime_ir::{DataType, Graph, ValueId};
+use nxrt_ir::{DataType, Graph, ValueId};
 
 use crate::builder::IrBuilder;
 use crate::error::Result;

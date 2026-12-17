@@ -802,7 +802,7 @@ pub struct EngineConfig {
     /// unchanged and applies this ceiling only to logical requests.
     pub context_limit: Option<std::num::NonZeroUsize>,
     /// Explicit cold ONNX ingestion limits, shared by preflight and execution.
-    pub onnx_load_limits: onnx_runtime_loader::OnnxLoadLimits,
+    pub onnx_load_limits: nxrt_loader::OnnxLoadLimits,
     /// Explicit cache/scratch policy for regular-file GGUF import. Disk authority remains in limits.
     pub gguf_import: crate::GgufImportPolicy,
     /// Explicit original vision GGUF companion. No model/marker name is inferred.
@@ -859,14 +859,14 @@ pub struct EngineConfig {
     /// Hashes model/declared external weights once; disabled by default.
     pub native_state_files: NativeStateFilePolicy,
     /// Decoder-wide numeric precision for the native decode session
-    /// (see [`onnx_runtime_session::DecodePrecision`]). Defaults to
-    /// [`DecodePrecision::Model`](onnx_runtime_session::DecodePrecision::Model)
+    /// (see [`nxrt_session::DecodePrecision`]). Defaults to
+    /// [`DecodePrecision::Model`](nxrt_session::DecodePrecision::Model)
     /// (graph as authored); selecting
-    /// [`Fp16`](onnx_runtime_session::DecodePrecision::Fp16) opts an
+    /// [`Fp16`](nxrt_session::DecodePrecision::Fp16) opts an
     /// fp32-activation int4/block-32 GPU decoder onto the fp16-fused kernels.
     /// A strict no-op for every other model, so the default path is unchanged.
     #[cfg(feature = "native-backend")]
-    pub decode_precision: onnx_runtime_session::DecodePrecision,
+    pub decode_precision: nxrt_session::DecodePrecision,
     /// Tokens per KV page.
     pub page_size: usize,
     /// Scheduler config.
@@ -954,7 +954,7 @@ pub enum BackendConfig {
     Native {
         device: Option<crate::NativeDecodeDevice>,
         decode_batch: Option<usize>,
-        decode_precision: onnx_runtime_session::DecodePrecision,
+        decode_precision: nxrt_session::DecodePrecision,
     },
 }
 
@@ -977,7 +977,7 @@ impl EngineConfig {
                 {
                     self.native_shared_kv_axes = None;
                     self.native_shared_kv_profile_cache = None;
-                    self.decode_precision = onnx_runtime_session::DecodePrecision::Model;
+                    self.decode_precision = nxrt_session::DecodePrecision::Model;
                 }
             }
             #[cfg(feature = "native-backend")]
@@ -1112,7 +1112,7 @@ impl Default for EngineConfig {
     fn default() -> Self {
         Self {
             context_limit: None,
-            onnx_load_limits: onnx_runtime_loader::OnnxLoadLimits::default(),
+            onnx_load_limits: nxrt_loader::OnnxLoadLimits::default(),
             gguf_import: crate::GgufImportPolicy::default(),
             mmproj: None,
             startup_lora: Vec::new(),
@@ -1133,7 +1133,7 @@ impl Default for EngineConfig {
             native_decode_batch: None,
             native_state_files: NativeStateFilePolicy::Disabled,
             #[cfg(feature = "native-backend")]
-            decode_precision: onnx_runtime_session::DecodePrecision::Model,
+            decode_precision: nxrt_session::DecodePrecision::Model,
             page_size: 16,
             scheduler: SchedulerConfig::default(),
             draft_model: None,

@@ -758,14 +758,14 @@ fn managed_native_file_fixture(
     limit: u64,
 ) -> anyhow::Result<(
     NativeDecodeSession,
-    onnx_runtime_memory_governor::ProcessMemoryManager,
-    Arc<onnx_runtime_memory_governor::LedgerGovernor>,
+    nxrt_memory_governor::ProcessMemoryManager,
+    Arc<nxrt_memory_governor::LedgerGovernor>,
 )> {
-    use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
-    use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
     let manager = ProcessMemoryManager::new()?;
     let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
-        onnx_runtime_memory_api::DeviceKey::HOST,
+        nxrt_memory_api::DeviceKey::HOST,
         0,
         limit,
         0,
@@ -779,7 +779,7 @@ fn managed_native_file_fixture(
     drop(original);
     let session = InferenceSession::from_graph_with_provider(
         graph,
-        Arc::new(onnx_runtime_loader::WeightStore::new()),
+        Arc::new(nxrt_loader::WeightStore::new()),
         Path::new("."),
         provider,
         None,
@@ -956,7 +956,7 @@ fn read_target_payload(
     native: &NativeDecodeSession,
     source: &NativePastSnapshot,
     reader: &mut impl std::io::Read,
-    memory: &dyn onnx_runtime_memory_governor::MemoryGovernor,
+    memory: &dyn nxrt_memory_governor::MemoryGovernor,
 ) -> anyhow::Result<TargetPayload> {
     let limits = NativeStateFileLimits::default();
     let layout = source.portable_layout(limits, memory)?;

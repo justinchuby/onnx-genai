@@ -24,8 +24,8 @@ for required in model.onnx model.onnx.data tokenizer.json inference_metadata.yam
   }
 done
 
-SHAPE_FILE="$ROOT/crates/onnx-runtime-shape-inference/src/handlers/linalg.rs"
-KERNEL_FILE="$ROOT/crates/onnx-runtime-ep-cpu/src/kernels/block_quantized_matmul.rs"
+SHAPE_FILE="$ROOT/crates/nxrt-shape-inference/src/handlers/linalg.rs"
+KERNEL_FILE="$ROOT/crates/nxrt-ep-cpu/src/kernels/block_quantized_matmul.rs"
 TEST_FILE="$ROOT/crates/nxrt-engine/tests/e2e_sub4bit_generated.rs"
 BACKUP_DIR="$ARTIFACT_ROOT/source-backups-$$"
 

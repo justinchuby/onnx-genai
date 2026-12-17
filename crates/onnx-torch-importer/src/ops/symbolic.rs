@@ -1,7 +1,7 @@
 //! Lowering for PyTorch `torch.ops.onnx_symbolic._symbolic` and `_symbolic_multi_out`
 //! passthrough nodes directly into ONNX IR nodes with encoded attributes and dtypes.
 
-use onnx_runtime_ir::{Attribute, DataType, ValueId};
+use nxrt_ir::{Attribute, DataType, ValueId};
 
 use crate::DEFAULT_IMPORT_OPSET_VERSION;
 use crate::error::Result;

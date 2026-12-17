@@ -1,17 +1,17 @@
 //! The executable graph source, independent of decoder/component purpose.
 //! This selection configures the caller's existing session builder; placement,
 //! source admission, resources, limits and cancellation remain with the caller.
-use onnx_runtime_session::{KeyedWeightFile, SessionBuilder};
+use nxrt_session::{KeyedWeightFile, SessionBuilder};
 use std::path::PathBuf;
 
 #[derive(Clone)]
 pub(crate) enum NativeModelSource {
     File(PathBuf),
-    KeyedGraph(Box<onnx_runtime_ir::Graph>),
+    KeyedGraph(Box<nxrt_ir::Graph>),
     /// An already loaded graph with its original immutable initializer owner.
     BoundGraph {
-        graph: Box<onnx_runtime_ir::Graph>,
-        weights: std::sync::Arc<onnx_runtime_loader::WeightStore>,
+        graph: Box<nxrt_ir::Graph>,
+        weights: std::sync::Arc<nxrt_loader::WeightStore>,
     },
 }
 impl NativeModelSource {
@@ -60,6 +60,6 @@ impl NativeModelSource {
 #[derive(Clone)]
 pub(crate) struct NativeExecutorContext {
     pub(crate) device: crate::native_decode::NativeDecodeDevice,
-    pub(crate) cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources,
-    pub(crate) limits: onnx_runtime_loader::OnnxLoadLimits,
+    pub(crate) cpu_resources: nxrt_ep_cpu::CpuMemoryResources,
+    pub(crate) limits: nxrt_loader::OnnxLoadLimits,
 }

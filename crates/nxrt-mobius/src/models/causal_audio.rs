@@ -11,8 +11,8 @@ use crate::{
     component::GraphArtifact,
     nn::{self, LayerNorm, Linear, Mlp, RmsNorm},
 };
+use nxrt_ir::{Attribute, DataType};
 use nxrt_metadata::DecoderStateGroup;
-use onnx_runtime_ir::{Attribute, DataType};
 
 pub(crate) struct SpatialConv {
     pub(crate) weight: Parameter,

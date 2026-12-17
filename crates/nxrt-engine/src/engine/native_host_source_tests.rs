@@ -1,18 +1,18 @@
 //! Original mapping-domain propagation through early planning and real file Run.
 use super::*;
-use onnx_runtime_ep_api::{
+use nxrt_ep_api::{
     DeviceBuffer, EpConfig, ExecutionProvider, Kernel, KernelMatch, TensorMut, TensorView,
     resources::{ExecutionResources, KernelExecutionContext, ResourceDomain},
 };
-use onnx_runtime_ir::{DataType, DeviceId, DeviceType, Node, Shape};
+use nxrt_ir::{DataType, DeviceId, DeviceType, Node, Shape};
 
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_session::{InferenceSession, Tensor};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
+use nxrt_session::{InferenceSession, Tensor};
 use prost::Message;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct Probe {
-    inner: Arc<onnx_runtime_ep_cpu::CpuExecutionProvider>,
+    inner: Arc<nxrt_ep_cpu::CpuExecutionProvider>,
     identity: Arc<AtomicUsize>,
     certified: bool,
 }
@@ -22,7 +22,7 @@ struct ProbeKernel {
     certified: bool,
 }
 impl Kernel for ProbeKernel {
-    fn execute(&self, _: &[TensorView], _: &mut [TensorMut]) -> onnx_runtime_ep_api::Result<()> {
+    fn execute(&self, _: &[TensorView], _: &mut [TensorMut]) -> nxrt_ep_api::Result<()> {
         panic!("source witness needs actual execution context")
     }
     fn execute_in_context(
@@ -30,7 +30,7 @@ impl Kernel for ProbeKernel {
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
         context: KernelExecutionContext<'_>,
-    ) -> onnx_runtime_ep_api::Result<()> {
+    ) -> nxrt_ep_api::Result<()> {
         let source = context.input_source(&inputs[1])?;
         assert_eq!(source.is_some(), self.certified);
         if let Some(source) = source {
@@ -51,10 +51,10 @@ impl ExecutionProvider for Probe {
     fn device_id(&self) -> DeviceId {
         DeviceId::cpu()
     }
-    fn initialize(&mut self, _: &EpConfig) -> onnx_runtime_ep_api::Result<()> {
+    fn initialize(&mut self, _: &EpConfig) -> nxrt_ep_api::Result<()> {
         Ok(())
     }
-    fn shutdown(&mut self) -> onnx_runtime_ep_api::Result<()> {
+    fn shutdown(&mut self) -> nxrt_ep_api::Result<()> {
         Ok(())
     }
     fn resource_domain(&self) -> Option<&ResourceDomain> {
@@ -66,7 +66,7 @@ impl ExecutionProvider for Probe {
         opset: u64,
         shapes: &[Shape],
         dtypes: &[DataType],
-        layouts: &[onnx_runtime_ir::TensorLayout],
+        layouts: &[nxrt_ir::TensorLayout],
     ) -> KernelMatch {
         self.inner.supports_op(node, opset, shapes, dtypes, layouts)
     }
@@ -75,17 +75,17 @@ impl ExecutionProvider for Probe {
         node: &Node,
         shapes: &[Vec<usize>],
         opset: u64,
-    ) -> onnx_runtime_ep_api::Result<Box<dyn Kernel>> {
+    ) -> nxrt_ep_api::Result<Box<dyn Kernel>> {
         Ok(Box::new(ProbeKernel {
             inner: self.inner.get_kernel(node, shapes, opset)?,
             identity: self.identity.clone(),
             certified: self.certified,
         }))
     }
-    fn allocate(&self, size: usize, alignment: usize) -> onnx_runtime_ep_api::Result<DeviceBuffer> {
+    fn allocate(&self, size: usize, alignment: usize) -> nxrt_ep_api::Result<DeviceBuffer> {
         self.inner.allocate(size, alignment)
     }
-    fn deallocate(&self, buffer: DeviceBuffer) -> onnx_runtime_ep_api::Result<()> {
+    fn deallocate(&self, buffer: DeviceBuffer) -> nxrt_ep_api::Result<()> {
         self.inner.deallocate(buffer)
     }
     fn copy_async(
@@ -93,10 +93,10 @@ impl ExecutionProvider for Probe {
         src: &DeviceBuffer,
         dst: &mut DeviceBuffer,
         size: usize,
-    ) -> onnx_runtime_ep_api::Result<onnx_runtime_ep_api::Fence> {
+    ) -> nxrt_ep_api::Result<nxrt_ep_api::Fence> {
         self.inner.copy_async(src, dst, size)
     }
-    fn sync(&self) -> onnx_runtime_ep_api::Result<()> {
+    fn sync(&self) -> nxrt_ep_api::Result<()> {
         self.inner.sync()
     }
     fn copy(
@@ -104,7 +104,7 @@ impl ExecutionProvider for Probe {
         src: &DeviceBuffer,
         dst: &mut DeviceBuffer,
         size: usize,
-    ) -> onnx_runtime_ep_api::Result<()> {
+    ) -> nxrt_ep_api::Result<()> {
         self.inner.copy(src, dst, size)
     }
 }
@@ -121,7 +121,7 @@ impl ExternalMappingAdmission for CustomReceipt {
 }
 #[test]
 fn early_mapping_domain_reaches_final_provider_and_real_external_file_run() -> anyhow::Result<()> {
-    use onnx_runtime_ir::{Dim, Graph, NodeId, TensorData, WeightRef};
+    use nxrt_ir::{Dim, Graph, NodeId, TensorData, WeightRef};
     let root = tempfile::tempdir()?;
     let mut bytes = vec![0u8; 64];
     bytes.extend(2_f32.to_le_bytes());
@@ -143,8 +143,7 @@ fn early_mapping_domain_reaches_final_provider_and_real_external_file_run() -> a
         ))),
     );
     graph.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(w)], vec![y]));
-    let mut model =
-        onnx_runtime_loader::encode_model_proto(&onnx_runtime_loader::Model::new(&graph))?;
+    let mut model = nxrt_loader::encode_model_proto(&nxrt_loader::Model::new(&graph))?;
     let initializer = &mut model.graph.as_mut().unwrap().initializer[0];
     initializer.raw_data.clear();
     initializer.data_location = 1;
@@ -155,7 +154,7 @@ fn early_mapping_domain_reaches_final_provider_and_real_external_file_run() -> a
     ]
     .into_iter()
     .map(
-        |(key, value)| onnx_runtime_loader::proto::onnx::StringStringEntryProto {
+        |(key, value)| nxrt_loader::proto::onnx::StringStringEntryProto {
             key: key.into(),
             value: value.into(),
         },
@@ -179,7 +178,7 @@ fn early_mapping_domain_reaches_final_provider_and_real_external_file_run() -> a
         &path,
         &[],
         policy.clone(),
-        &onnx_runtime_loader::OnnxLoadLimits::default(),
+        &nxrt_loader::OnnxLoadLimits::default(),
     )?;
     assert!(early.graph().is_ok());
     drop(early); // Release the planning map before final load.
@@ -196,13 +195,13 @@ fn early_mapping_domain_reaches_final_provider_and_real_external_file_run() -> a
     )?;
     assert!(Arc::ptr_eq(&policy, &governor.mapping_admission()));
     let inner = Arc::new(
-        onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(
+        nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(
             governor.cpu_memory_resources(Default::default()),
         )?,
     );
     assert!(domain.is_same_domain(inner.resource_domain().unwrap()));
     // Final CPU clones and managed auxiliaries must retain the original domain.
-    let managed = onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(
+    let managed = nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(
         governor.managed_cpu_memory_resources(Default::default())?,
     )?;
     assert!(domain.is_same_domain(managed.resource_domain().unwrap()));
@@ -247,16 +246,16 @@ fn scoped_plugin_admits_external_sources_before_loading_its_library() -> anyhow:
         Engine, EngineConfig, EngineDecodeBackend, NativeDecodeDevice,
         NativePluginHostArenaCapacities, ResourceLimit,
     };
-    use onnx_runtime_loader::proto::onnx;
+    use nxrt_loader::proto::onnx;
     let root = tempfile::tempdir()?;
     let fixture =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-native-engine");
-    let mut model = onnx_runtime_loader::proto::decode_model(
-        &onnx_runtime_loader::read_model_binary(
+    let mut model = nxrt_loader::proto::decode_model(
+        &nxrt_loader::read_model_binary(
             fixture.join("model.onnx.textproto"),
-            &onnx_runtime_loader::OnnxLoadLimits::default(),
+            &nxrt_loader::OnnxLoadLimits::default(),
         )?,
-        &onnx_runtime_loader::OnnxLoadLimits::default(),
+        &nxrt_loader::OnnxLoadLimits::default(),
     )?;
     const SOURCE_BYTES: u64 = 32 << 20;
     // A valid unused initializer is still a real original file mapping, not
@@ -304,9 +303,9 @@ fn scoped_plugin_admits_external_sources_before_loading_its_library() -> anyhow:
     let canonical_weights_path = std::fs::canonicalize(&weights_path)?;
     use crate::NativePluginHostResources::{Arenas, MappedWeights};
     let arenas = Arenas(NativePluginHostArenaCapacities {
-        weights: onnx_runtime_ep_api::CapacityRange::exact(64 << 10),
-        session_workspace: onnx_runtime_ep_api::CapacityRange::exact(64 << 10),
-        step_workspace: onnx_runtime_ep_api::CapacityRange::exact(64 << 10),
+        weights: nxrt_ep_api::CapacityRange::exact(64 << 10),
+        session_workspace: nxrt_ep_api::CapacityRange::exact(64 << 10),
+        step_workspace: nxrt_ep_api::CapacityRange::exact(64 << 10),
     });
     for (resources, host_bytes, expect_source_refusal) in [
         (Some(arenas), 8 << 20, true),
@@ -340,8 +339,8 @@ fn scoped_plugin_admits_external_sources_before_loading_its_library() -> anyhow:
             Err(error) => error,
             Ok(_) => panic!("invalid library must not load"),
         };
-        let refused_source = matches!(error.downcast_ref::<onnx_runtime_loader::LoaderError>(),
-            Some(onnx_runtime_loader::LoaderError::ExternalMappingAdmission { path, bytes, .. })
+        let refused_source = matches!(error.downcast_ref::<nxrt_loader::LoaderError>(),
+            Some(nxrt_loader::LoaderError::ExternalMappingAdmission { path, bytes, .. })
                 if path == &canonical_weights_path && *bytes == SOURCE_BYTES);
         if expect_source_refusal {
             assert!(

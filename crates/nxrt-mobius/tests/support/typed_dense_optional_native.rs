@@ -465,7 +465,7 @@ fn optional_dense_stages_keep_sparse_original_cache_ids_and_match_full_native_ar
                         .initializers()
                         .iter()
                         .filter(|(_, weight)| {
-                            matches!(weight, onnx_runtime_ir::WeightRef::Unresolved { .. })
+                            matches!(weight, nxrt_ir::WeightRef::Unresolved { .. })
                         })
                         .map(|(id, _)| built.graph.value(*id).name.clone().unwrap())
                         .collect::<std::collections::BTreeSet<_>>();

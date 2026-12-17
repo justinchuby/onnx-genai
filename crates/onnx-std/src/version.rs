@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use onnx_runtime_ir::{Attribute, DataType, Dim, Graph, Node, NodeId};
+use nxrt_ir::{Attribute, DataType, Dim, Graph, Node, NodeId};
 
 use crate::{Model, SchemaRegistry};
 
@@ -230,7 +230,7 @@ impl VersionConverter {
                     Attribute::Graph(subgraph) => {
                         self.convert_graph(subgraph, source_opset, target_opset, report)?;
                         vec![(
-                            onnx_runtime_ir::GraphAttribute::single(attribute_name.clone()),
+                            nxrt_ir::GraphAttribute::single(attribute_name.clone()),
                             (**subgraph).clone(),
                         )]
                     }
@@ -239,10 +239,7 @@ impl VersionConverter {
                         for (index, subgraph) in subgraphs.iter_mut().enumerate() {
                             self.convert_graph(subgraph, source_opset, target_opset, report)?;
                             converted.push((
-                                onnx_runtime_ir::GraphAttribute::element(
-                                    attribute_name.clone(),
-                                    index,
-                                ),
+                                nxrt_ir::GraphAttribute::element(attribute_name.clone(), index),
                                 subgraph.clone(),
                             ));
                         }
@@ -616,7 +613,7 @@ fn reject(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_runtime_ir::{DataType, Node, static_shape};
+    use nxrt_ir::{DataType, Node, static_shape};
 
     struct If13To14Adapter;
 

@@ -12,7 +12,7 @@ use crate::models::rwkv::{
     Rwkv6Lerp, Rwkv6TimeMix, Rwkv7TimeMix, RwkvChannelMix, RwkvDecoder, RwkvDefinition,
     RwkvLayerDefinition, RwkvNorm, RwkvTimeMix,
 };
-use onnx_runtime_loader::GgufIndex;
+use nxrt_loader::GgufIndex;
 use std::collections::BTreeMap;
 
 pub(crate) fn supports(arch: &str) -> bool {

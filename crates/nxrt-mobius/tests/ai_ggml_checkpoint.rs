@@ -4,14 +4,14 @@ mod admitted_source;
 #[path = "support/ai_ggml_wire.rs"]
 mod ai_ggml_wire;
 
+use nxrt_ep_cpu::CpuExecutionProvider;
+use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
+use nxrt_ir::{DataType, Graph, ai_ggml, quantized_grouped};
+use nxrt_loader::{AdmittedGgufGroup, KeyedWeightFile};
 use nxrt_metadata::SequenceInputKind;
 use nxrt_mobius::gguf::{self, BuildOptions};
-use onnx_runtime_ep_cpu::CpuExecutionProvider;
-use onnx_runtime_ir::graph_rewrite::{OptimizationPass, PassContext};
-use onnx_runtime_ir::{DataType, Graph, ai_ggml, quantized_grouped};
-use onnx_runtime_loader::{AdmittedGgufGroup, KeyedWeightFile};
-use onnx_runtime_optimizer::quantized_grouped::PackedGroupedSwiGluFusion;
-use onnx_runtime_session::{DevicePreference, InferenceSession, PluginExecutionProvider, Tensor};
+use nxrt_optimizer::quantized_grouped::PackedGroupedSwiGluFusion;
+use nxrt_session::{DevicePreference, InferenceSession, PluginExecutionProvider, Tensor};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -71,13 +71,13 @@ fn compare_fused_experts(checkpoint_env: &str, reference_env: &str, selections: 
         quantized_grouped::PACKED_SWIGLU_OP,
     ] {
         let provider = PluginExecutionProvider::new(
-            onnx_runtime_session::plugin_interop::NativePluginSpec::host(
+            nxrt_session::plugin_interop::NativePluginSpec::host(
                 plugin.clone(),
                 Some("ml_drift:metal".into()),
                 "ml_drift",
                 "metal",
                 Default::default(),
-                onnx_runtime_session::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+                nxrt_session::plugin_interop::HostPluginPlacement::AllowCpuFallback,
             )
             .unwrap(),
             Arc::new(CpuExecutionProvider::new().unwrap()),
@@ -99,24 +99,23 @@ fn compare_fused_experts(checkpoint_env: &str, reference_env: &str, selections: 
 }
 
 fn encode_fused_experts(graph: &mut Graph, fusion: &str, selections: usize) -> Option<String> {
-    let accepts: fn(&onnx_runtime_ir::Node) -> bool =
-        if fusion == quantized_grouped::PACKED_EXPERT_MLP_OP {
-            |node| node.op_type == quantized_grouped::PACKED_EXPERT_MLP_OP
-        } else {
-            |node| node.op_type == quantized_grouped::PACKED_SWIGLU_OP
-        };
+    let accepts: fn(&nxrt_ir::Node) -> bool = if fusion == quantized_grouped::PACKED_EXPERT_MLP_OP {
+        |node| node.op_type == quantized_grouped::PACKED_EXPERT_MLP_OP
+    } else {
+        |node| node.op_type == quantized_grouped::PACKED_SWIGLU_OP
+    };
     PackedGroupedSwiGluFusion::selecting(accepts)
         .run(graph, &PassContext::new())
         .unwrap();
     let mut fused = 0;
     let mut coefficients = None;
     for mut node in graph.nodes_mut() {
-        if node.domain() == onnx_runtime_ir::RUNTIME_DOMAIN && node.op_type == fusion {
+        if node.domain() == nxrt_ir::RUNTIME_DOMAIN && node.op_type == fusion {
             node.set_domain(ai_ggml::DOMAIN);
             node.set_op_type(if fusion == quantized_grouped::PACKED_EXPERT_MLP_OP {
                 assert_eq!(
                     node.attr("mixture_selections")
-                        .and_then(onnx_runtime_ir::Attribute::as_int),
+                        .and_then(nxrt_ir::Attribute::as_int),
                     Some(selections as i64),
                     "fuse the weighted mixture with the requested expert count"
                 );
@@ -195,11 +194,9 @@ fn compare_checkpoint(
             .graph()
             .nodes()
             .values()
-            .filter_map(onnx_runtime_session::plugin_interop::plugin_shape_graph)
+            .filter_map(nxrt_session::plugin_interop::plugin_shape_graph)
             .flat_map(|region| region.nodes().values())
-            .filter(|node| {
-                node.domain() == onnx_runtime_ir::RUNTIME_DOMAIN && node.op_type == fusion
-            })
+            .filter(|node| node.domain() == nxrt_ir::RUNTIME_DOMAIN && node.op_type == fusion)
             .count();
         assert_eq!(metal_experts, 28, "Drift must compile every {fusion} node");
     }

@@ -1,9 +1,9 @@
 //! Execute the authored GGUF topology against an independent scalar decoder.
 //! Direct recipe sessions are separate from the Engine/HTTP front-door acceptance.
 #![cfg(feature = "native-backend")]
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::KeyedWeightFile;
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_ir::DataType;
+use nxrt_loader::KeyedWeightFile;
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::collections::BTreeMap;
 mod oracle {
     include!(concat!(

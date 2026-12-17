@@ -1,10 +1,10 @@
 //! Actual Native upper_bound results, independently enumerated from boundaries.
+use nxrt_ir::{DataType, Graph};
 use nxrt_mobius::{
     builder::{GraphBuilder, Limits, Module, Operator},
     nn::rank_to_physical::{RankToPhysical, RankToPhysicalInputs},
 };
-use onnx_runtime_ir::{DataType, Graph};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 fn limits() -> Limits {
     Limits {
         max_nodes: 100,
@@ -179,7 +179,7 @@ fn physical_rank_lookup_reuses_dynamic_boundary_axis_and_preserves_empty_selecti
 }
 #[test]
 fn physical_rank_lookup_rejects_foreign_unknown_and_bad_contracts_before_healthy_retry() {
-    use onnx_runtime_shape_inference::{InferenceContext, InferenceRegistry, ShapeInferError};
+    use nxrt_shape_inference::{InferenceContext, InferenceRegistry, ShapeInferError};
     fn unknown(_: &mut InferenceContext) -> std::result::Result<(), ShapeInferError> {
         Ok(())
     }

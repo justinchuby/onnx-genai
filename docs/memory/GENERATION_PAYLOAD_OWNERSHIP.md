@@ -85,7 +85,7 @@ does not establish it or justify a new hidden grammar limit.
 
 ## Fixed sources and auxiliary weights
 
-[`WeightRef::Inline`](../../crates/onnx-runtime-ir/src/lib.rs) shares an
+[`WeightRef::Inline`](../../crates/nxrt-ir/src/lib.rs) shares an
 `Arc<TensorData>`. `TensorBytes` retains immutable physical backing. Shape-only
 metadata changes share that backing; a physical transpose, repack or conversion
 must create a new byte owner. Standalone Vec-backed IR construction remains
@@ -108,7 +108,7 @@ Half-scale widening writes directly into admitted CPU owned bytes. Actual Native
 auxiliary projections use a retained auxiliary domain over the engine's real
 Host authority and process manager, not an unrelated default allocator.
 
-[`CpuOwnedBytes`](../../crates/onnx-runtime-ep-cpu/src/buffer_memory.rs) releases
+[`CpuOwnedBytes`](../../crates/nxrt-ep-cpu/src/buffer_memory.rs) releases
 its managed allocation through structured settlement while its domain remains
 alive. Dropping a bare DeviceBuffer is not equivalent: unresolved ownership is
 quarantined, not refunded. Failed or incomplete releases retain authoritative
@@ -151,7 +151,7 @@ validation run passed:
   and [MTP mapping lifetime tests](../../crates/nxrt-engine/src/pipeline/native_component.rs).
 - [Dense-file admission tests](../../crates/nxrt-engine/src/model_f32_weights.rs),
   [half-scale and actual engine projection tests](../../crates/nxrt-engine/src/speculative/mod.rs),
-  and [CPU owned-byte settlement tests](../../crates/onnx-runtime-ep-cpu/src/buffer_memory.rs).
+  and [CPU owned-byte settlement tests](../../crates/nxrt-ep-cpu/src/buffer_memory.rs).
 
 See [Native workflow execution](../architecture/NATIVE_WORKFLOW_BACKEND.md) for
 backend capability boundaries and [Native session state](../NATIVE_SESSION_STATE.md)

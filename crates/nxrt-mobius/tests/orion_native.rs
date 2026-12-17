@@ -1,9 +1,9 @@
 //! Original Orion GGUF, independent affine LayerNorm scalar and actual Native arrays.
+use nxrt_ir::DataType;
+use nxrt_loader::{KeyedWeightFile, OpenedWeightSource};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_mobius::gguf::{self, BuildOptions};
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{KeyedWeightFile, OpenedWeightSource};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 #[allow(dead_code)] // Shared scalar fixture exposes features used by other profiles.
 mod oracle {
@@ -68,7 +68,7 @@ fn check(label: &str, kv: usize, ff: usize, fused: bool, bias: bool, defaults: b
         .admit_and_map(admission.clone(), || Ok(()))
         .unwrap();
     let index = source.gguf_index().unwrap();
-    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+    let admitted_group = nxrt_loader::AdmittedGgufGroup::from_sources(
         std::slice::from_ref(&source),
         1,
         source.bytes().len(),
@@ -295,10 +295,10 @@ fn orion_original_mha_gqa_affine_layernorm_native_arrays_and_source_owners() {
 }
 #[test]
 fn orion_unsupported_semantics_and_roles_refuse_then_valid_source_retries() {
-    use onnx_runtime_loader::GgufMetadataValue as M;
+    use nxrt_loader::GgufMetadataValue as M;
     let f = OrionSource::new(2, 37, false, false);
     let bytes = f.bytes(false, 1.);
-    let mut index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+    let mut index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
     for (key, value, diagnostic) in [
         ("orion.rope.dimension_count", M::Uint32(4), "dimensions"),
         ("orion.attention.head_count_kv", M::Uint32(3), "head_count"),
@@ -352,7 +352,7 @@ fn orion_unsupported_semantics_and_roles_refuse_then_valid_source_retries() {
     output.2 = vec![6, 24];
     output.3.truncate(6 * 24 * 4);
     let raw = trimmed.bytes(false, 1.);
-    let bad = onnx_runtime_loader::gguf_index(&raw, raw.len() as u64).unwrap();
+    let bad = nxrt_loader::gguf_index(&raw, raw.len() as u64).unwrap();
     let error = gguf::inspect_headers(&bad, options(false), None)
         .err()
         .unwrap();
@@ -364,7 +364,7 @@ fn orion_unsupported_semantics_and_roles_refuse_then_valid_source_retries() {
             .wire
             .push((role.into(), 0, vec![24], vec![0; 24 * 4]));
         let raw = wrong.bytes(false, 1.);
-        let bad = onnx_runtime_loader::gguf_index(&raw, raw.len() as u64).unwrap();
+        let bad = nxrt_loader::gguf_index(&raw, raw.len() as u64).unwrap();
         let error = gguf::inspect_headers(&bad, options(false), None)
             .err()
             .unwrap();
@@ -380,7 +380,7 @@ fn orion_unsupported_semantics_and_roles_refuse_then_valid_source_retries() {
     key.2 = vec![6, 24];
     key.3.truncate(6 * 24 * 4);
     let raw = wrong.bytes(false, 1.);
-    let bad = onnx_runtime_loader::gguf_index(&raw, raw.len() as u64).unwrap();
+    let bad = nxrt_loader::gguf_index(&raw, raw.len() as u64).unwrap();
     let error = gguf::inspect_headers(&bad, options(false), None)
         .err()
         .unwrap();
@@ -397,7 +397,7 @@ fn orion_unsupported_semantics_and_roles_refuse_then_valid_source_retries() {
         values.iter().flat_map(|v| v.to_le_bytes()).collect(),
     ));
     let raw = wrong.bytes(false, 1.);
-    let bad = onnx_runtime_loader::gguf_index(&raw, raw.len() as u64).unwrap();
+    let bad = nxrt_loader::gguf_index(&raw, raw.len() as u64).unwrap();
     let error = gguf::inspect_headers(&bad, options(false), None)
         .err()
         .unwrap();
@@ -421,7 +421,7 @@ fn orion_unsupported_semantics_and_roles_refuse_then_valid_source_retries() {
         .wire
         .push(("blk.0.attn_q.bias".into(), 0, vec![24], vec![0; 24 * 4]));
     let raw = mixed.bytes(true, 1.);
-    let mixed_index = onnx_runtime_loader::gguf_index(&raw, raw.len() as u64).unwrap();
+    let mixed_index = nxrt_loader::gguf_index(&raw, raw.len() as u64).unwrap();
     let error = gguf::inspect_headers(&mixed_index, options(false), None)
         .err()
         .unwrap();

@@ -1,0 +1,28 @@
+[package]
+name = "nxrt-ep-shared-mock-plugin"
+description = "Test-only CPU-backed shared-EP plugin cdylib used for real-ORT conformance of the shared-EP ownership path"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+nxrt-ep-api = { workspace = true }
+nxrt-ep-plugin = { path = "../nxrt-ep-plugin", version = "=0.1.0-dev.6" }
+nxrt-ir = { workspace = true }
+nxrt-memory-governor = { workspace = true }
+
+[dev-dependencies]
+nxrt-ep-cpu = { workspace = true }
+nxrt-session = { workspace = true }
+libloading = { workspace = true }
+nxrt-ort-sys = { workspace = true }
+nxrt-ort-testkit = { workspace = true }
+onnx-std = { workspace = true }
+
+[lints]
+workspace = true

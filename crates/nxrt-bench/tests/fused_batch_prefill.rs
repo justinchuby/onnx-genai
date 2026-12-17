@@ -16,7 +16,7 @@
 use nxrt_bench::synthetic_decoder;
 use nxrt_engine::NativeDecodeSession;
 use nxrt_metadata::{DecoderAbi, KvOwnership, SequenceInputKind};
-use onnx_runtime_session::InferenceSession;
+use nxrt_session::InferenceSession;
 use std::collections::BTreeMap;
 
 /// Explicit I/O contract for the synthetic decoder. Its `input_ids`,

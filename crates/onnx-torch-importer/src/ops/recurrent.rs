@@ -1,7 +1,7 @@
 //! Lowering for PyTorch recurrent operators (`aten.lstm.input`, `aten.gru.input`,
 //! `aten.rnn_tanh.input`, `aten.rnn_relu.input`) onto native ONNX `LSTM`, `GRU`, and `RNN`.
 
-use onnx_runtime_ir::{Attribute, DataType, ValueId};
+use nxrt_ir::{Attribute, DataType, ValueId};
 
 use crate::error::Result;
 use crate::ops::{DispatchOutcome, LoweringCtx};

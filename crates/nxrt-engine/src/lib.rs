@@ -14,7 +14,7 @@ pub(crate) mod batched;
 pub mod byte_grammar;
 mod byte_stream;
 pub mod config;
-pub use onnx_runtime_loader::OnnxLoadLimits;
+pub use nxrt_loader::OnnxLoadLimits;
 mod startup_lora;
 pub use startup_lora::StartupLoraAdapter;
 pub(crate) mod connector_bridge;
@@ -202,12 +202,12 @@ pub use platform_capacity::{
 /// backend-agnostic generation and session management.
 pub mod interop {
     #[cfg(feature = "native-backend")]
-    pub use onnx_runtime_ep_api::ExternalDeviceAllocation;
+    pub use nxrt_ep_api::ExternalDeviceAllocation;
     #[cfg(feature = "native-backend")]
-    pub use onnx_runtime_ep_cpu::set_decode_thread_budget as set_cpu_decode_thread_budget;
+    pub use nxrt_ep_cpu::set_decode_thread_budget as set_cpu_decode_thread_budget;
 }
-pub use onnx_runtime_memory_governor::MappedGrowthMetrics;
-pub use onnx_runtime_memory_governor::ProcessMemoryManager;
+pub use nxrt_memory_governor::MappedGrowthMetrics;
+pub use nxrt_memory_governor::ProcessMemoryManager;
 
 /// Executor phase costs from the native runtime, as `(phase, total_ns, calls)`.
 ///
@@ -223,7 +223,7 @@ pub use onnx_runtime_memory_governor::ProcessMemoryManager;
 pub fn executor_phase_stats() -> Vec<(&'static str, u128, u64)> {
     #[cfg(feature = "native-backend")]
     {
-        onnx_runtime_session::diagnostics::exec_phase_stats()
+        nxrt_session::diagnostics::exec_phase_stats()
     }
     #[cfg(not(feature = "native-backend"))]
     {
@@ -242,8 +242,8 @@ pub struct ActivationMemoryPlanSummary {
 }
 
 #[cfg(feature = "native-backend")]
-impl From<onnx_runtime_session::ActivationMemoryPlanStats> for ActivationMemoryPlanSummary {
-    fn from(stats: onnx_runtime_session::ActivationMemoryPlanStats) -> Self {
+impl From<nxrt_session::ActivationMemoryPlanStats> for ActivationMemoryPlanSummary {
+    fn from(stats: nxrt_session::ActivationMemoryPlanStats) -> Self {
         Self {
             complete: stats.complete,
             peak_bytes: stats.peak_bytes as u64,
@@ -289,7 +289,7 @@ pub struct VmmArenaStats {
 }
 
 #[cfg(feature = "native-backend")]
-pub use onnx_runtime_session::DecodePrecision;
+pub use nxrt_session::DecodePrecision;
 pub use pipeline::{
     AdapterActivation, AdapterLifecycleDiagnostic, AdapterSelection, AudioOutputFormat,
     EncodedAudio, GenerationBoundary, GenerationCancelled, GenerationControl, GenerationStopReason,

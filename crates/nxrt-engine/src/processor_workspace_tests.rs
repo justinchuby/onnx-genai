@@ -1,7 +1,7 @@
 //! Tests of the actual algorithms and quota ordering, not an inference mock.
 use super::*;
-use onnx_runtime_memory_api::{DeviceKey, Tier};
-use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor};
+use nxrt_memory_api::{DeviceKey, Tier};
+use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor};
 use std::sync::Arc;
 
 #[test]
@@ -76,7 +76,7 @@ fn failed_late_preflight_preserves_mirostat_probability_owner_and_xtc_rng_then_r
         limit as u64,
         0,
     )));
-    let manager = onnx_runtime_memory_governor::ProcessMemoryManager::new().unwrap();
+    let manager = nxrt_memory_governor::ProcessMemoryManager::new().unwrap();
     let scope = ProcessorAllocationScope::external_host(books.clone(), &manager).unwrap();
     let mirostat = Arc::new(MirostatProcessor::new(2., 0.1, MirostatVersion::V2));
     let xtc = Arc::new(XtcProcessor::new(1., 0.1, Some(7)));

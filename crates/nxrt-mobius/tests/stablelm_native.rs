@@ -2,12 +2,12 @@
 // HeaderInspection graphs below are used only for explicit counterfactual IR
 // controls. Canonical positive Native graphs use the original admitted group.
 
+use nxrt_ir::DataType;
+use nxrt_loader::{KeyedWeightFile, OpenedWeightSource};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_mobius::gguf::{self, BuildOptions};
 use nxrt_mobius::models::dense::QueryKeyNorm;
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{KeyedWeightFile, OpenedWeightSource};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -235,9 +235,8 @@ fn check_with_missing_qk(
         .unwrap()
         .admit_and_map(policy.clone(), || Ok(()))
         .unwrap();
-    let mut index =
-        onnx_runtime_loader::gguf_index(source.bytes(), source.bytes().len() as u64).unwrap();
-    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+    let mut index = nxrt_loader::gguf_index(source.bytes(), source.bytes().len() as u64).unwrap();
+    let admitted_group = nxrt_loader::AdmittedGgufGroup::from_sources(
         std::slice::from_ref(&source),
         1,
         source.bytes().len(),
@@ -334,7 +333,7 @@ fn check_with_missing_qk(
         .metadata
         .insert(
             "stablelm.rope.dimension_count",
-            onnx_runtime_loader::GgufMetadataValue::Uint32(8),
+            nxrt_loader::GgufMetadataValue::Uint32(8),
         )
         .unwrap();
     let mut wrong = make(
@@ -408,7 +407,7 @@ fn check_with_missing_qk(
         .metadata
         .insert(
             "stablelm.use_parallel_residual",
-            onnx_runtime_loader::GgufMetadataValue::Bool(!parallel),
+            nxrt_loader::GgufMetadataValue::Bool(!parallel),
         )
         .unwrap();
     assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_err());
@@ -438,12 +437,12 @@ fn stablelm_native_independent_query_or_key_layernorm() {
 fn stablelm_invalid_norm_geometry_fact_and_container_refuse_then_retry() {
     let f = Fixture::stablelm(false, true);
     let bytes = f.stablelm_bytes(false);
-    let mut index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+    let mut index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
     let old = index
         .metadata
         .insert(
             "stablelm.attention.head_count",
-            onnx_runtime_loader::GgufMetadataValue::Uint32(0),
+            nxrt_loader::GgufMetadataValue::Uint32(0),
         )
         .unwrap();
     assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_err());
@@ -453,13 +452,13 @@ fn stablelm_invalid_norm_geometry_fact_and_container_refuse_then_retry() {
     index.tensors.insert("blk.0.attn_q_norm.weight".into(), q);
     index.metadata.insert(
         "stablelm.unimplemented_fact",
-        onnx_runtime_loader::GgufMetadataValue::Uint32(1),
+        nxrt_loader::GgufMetadataValue::Uint32(1),
     );
     assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_err());
     index.metadata.remove("stablelm.unimplemented_fact");
     index.metadata.insert(
         "general.type",
-        onnx_runtime_loader::GgufMetadataValue::String("adapter"),
+        nxrt_loader::GgufMetadataValue::String("adapter"),
     );
     assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_err());
     index.metadata.remove("general.type");
@@ -472,8 +471,7 @@ fn stablelm_invalid_norm_geometry_fact_and_container_refuse_then_retry() {
         .unwrap()
         .2 = vec![16];
     let wrong_bytes = wrong_shape.stablelm_bytes(false);
-    let wrong_index =
-        onnx_runtime_loader::gguf_index(&wrong_bytes, wrong_bytes.len() as u64).unwrap();
+    let wrong_index = nxrt_loader::gguf_index(&wrong_bytes, wrong_bytes.len() as u64).unwrap();
     assert!(
         gguf::inspect_headers(&wrong_index, options(DataType::Float32), None).is_err(),
         "rank-one same-count shared scale must not impersonate original head-specific scale"

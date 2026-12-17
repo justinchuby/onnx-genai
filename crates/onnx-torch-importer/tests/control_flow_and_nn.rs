@@ -9,9 +9,9 @@
 
 use std::io::{Cursor, Write};
 
-use onnx_runtime_ir::DataType;
+use nxrt_ir::DataType;
 #[cfg(feature = "session")]
-use onnx_runtime_session::{DevicePreference, Tensor};
+use nxrt_session::{DevicePreference, Tensor};
 use onnx_torch_importer::{ImportOptions, import_pt2_bytes};
 use serde_json::{Value, json};
 use zip::ZipWriter;
@@ -152,7 +152,7 @@ fn build_stateless_pt2(
     b.build()
 }
 
-fn has_op(graph: &onnx_runtime_ir::Graph, op_type: &str) -> bool {
+fn has_op(graph: &nxrt_ir::Graph, op_type: &str) -> bool {
     graph.nodes().iter().any(|(_, n)| n.op_type == op_type)
 }
 
@@ -2154,7 +2154,7 @@ fn residual_and_quantized_additional_ops_execution() {
 
 #[test]
 fn static_fast_paths_emit_minimal_opset29_graphs() {
-    let non_const_ops = |graph: &onnx_runtime_ir::Graph| -> Vec<String> {
+    let non_const_ops = |graph: &nxrt_ir::Graph| -> Vec<String> {
         graph
             .nodes()
             .iter()

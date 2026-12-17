@@ -4,7 +4,7 @@ use crate::{
     MobiusError, Result,
     builder::{Input, Module, OpBuilder, Value},
 };
-use onnx_runtime_ir::{Attribute, DataType, TensorData};
+use nxrt_ir::{Attribute, DataType, TensorData};
 
 fn invalid(message: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!("causal grouped selection: {message}"))

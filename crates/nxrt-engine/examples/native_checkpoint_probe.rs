@@ -9,8 +9,8 @@ use nxrt_engine::{
 use std::{collections::BTreeMap, io::Write, num::NonZeroUsize, path::PathBuf};
 
 #[cfg(feature = "staged-kv-tail-test-probe")]
-fn report_staged_kv_tail(graph: &onnx_runtime_ir::Graph) {
-    use onnx_runtime_session::{
+fn report_staged_kv_tail(graph: &nxrt_ir::Graph) {
+    use nxrt_session::{
         plugin_interop::plugin_host_kv_tail_rows, plugin_interop::plugin_shape_graph,
         plugin_interop::plugin_staged_caller_sized_kv_tail_rows_for_test,
         plugin_interop::plugin_uses_kernel_sized_outputs_for_test,
@@ -74,8 +74,8 @@ fn report_staged_kv_tail(graph: &onnx_runtime_ir::Graph) {
 }
 
 /// A byte count is exact; MIN:PREFERRED explicitly permits a smaller arena.
-fn parse_arena_capacity(value: &str) -> anyhow::Result<onnx_runtime_ep_api::CapacityRange> {
-    use onnx_runtime_ep_api::CapacityRange;
+fn parse_arena_capacity(value: &str) -> anyhow::Result<nxrt_ep_api::CapacityRange> {
+    use nxrt_ep_api::CapacityRange;
     let parse = |text: &str| -> anyhow::Result<u64> {
         ensure!(
             !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()),
@@ -103,11 +103,11 @@ mod arena_capacity_tests {
     fn explicit_arena_bounds_are_validated_before_model_load() {
         assert_eq!(
             parse_arena_capacity("1024").unwrap(),
-            onnx_runtime_ep_api::CapacityRange::exact(1024)
+            nxrt_ep_api::CapacityRange::exact(1024)
         );
         assert_eq!(
             parse_arena_capacity("512:1024").unwrap(),
-            onnx_runtime_ep_api::CapacityRange::new(512, 1024).unwrap()
+            nxrt_ep_api::CapacityRange::new(512, 1024).unwrap()
         );
         for value in [
             "0",
@@ -283,7 +283,7 @@ fn main() -> anyhow::Result<()> {
                     provider_name: args[2].clone(),
                     device_label: args[3].clone(),
                     offload_graph: false,
-                    cache: onnx_runtime_ep_api::ExpertCachePolicy::new(
+                    cache: nxrt_ep_api::ExpertCachePolicy::new(
                         args[4]
                             .parse()
                             .context("parse per-operation encoded expert cache bytes")?,
@@ -307,7 +307,7 @@ fn main() -> anyhow::Result<()> {
         }
     }
     let has_plugin_options = !plugin_entries.is_empty();
-    let session_options = onnx_runtime_ep_api::abi::PluginSessionOptions::new(plugin_entries)?;
+    let session_options = nxrt_ep_api::abi::PluginSessionOptions::new(plugin_entries)?;
     match &mut device {
         NativeDecodeDevice::Plugin {
             session_options: selected,
@@ -476,7 +476,7 @@ fn main() -> anyhow::Result<()> {
                 .attributes
                 .iter()
                 .filter_map(|(name, value)| {
-                    use onnx_runtime_ir::Attribute;
+                    use nxrt_ir::Attribute;
                     let value = match value {
                         Attribute::Int(value) => serde_json::json!(value),
                         Attribute::Ints(value) => serde_json::json!(value),
@@ -496,17 +496,17 @@ fn main() -> anyhow::Result<()> {
                 "op": node.op_type,
                 "inputs": node.inputs().iter().map(|id| id.map(|id| serde_json::json!({"name":graph.value(id).name,"shape":format!("{:?}",graph.value(id).shape()),"dtype":format!("{:?}",graph.value(id).dtype())}))).collect::<Vec<_>>(),
                 "attributes": attributes,
-                "stream_decoded_rows": node.attr("_nxrt_stream_decoded_rows").and_then(onnx_runtime_ir::Attribute::as_int),
+                "stream_decoded_rows": node.attr("_nxrt_stream_decoded_rows").and_then(nxrt_ir::Attribute::as_int),
             }));
         }
     }
     // Retain actual claim boundaries, not inferred device labels. A consumer
     // can audit packed source/consumer co-location before permitting forward.
     let partitions: Vec<_> = graph.nodes().iter().filter_map(|(id, node)| {
-        let source = onnx_runtime_session::plugin_interop::plugin_shape_graph(node)?;
+        let source = nxrt_session::plugin_interop::plugin_shape_graph(node)?;
         let nodes: Vec<_> = source.nodes().iter().map(|(id, node)| {
             let packed = if node.is_default_domain() && node.op_type == "DequantizePacked" {
-                Some(onnx_runtime_ir::dequantize_packed::Metadata::from_node(node).map_or_else(
+                Some(nxrt_ir::dequantize_packed::Metadata::from_node(node).map_or_else(
                     |error| serde_json::json!({"error":error}),
                     |m| serde_json::json!({"shape":m.shape(),"format":format!("{:?}",m.format()),"encoded_bytes":m.packed_bytes()}),
                 ))
@@ -519,7 +519,7 @@ fn main() -> anyhow::Result<()> {
             "inputs":source.inputs().iter().map(|v| v.0).collect::<Vec<_>>(),
             "outputs":source.outputs().iter().map(|v| v.0).collect::<Vec<_>>(),"nodes":nodes}))
     }).collect();
-    let state_ports = |ports: &[onnx_runtime_ir::ValueId], prefixes: &[&str]| {
+    let state_ports = |ports: &[nxrt_ir::ValueId], prefixes: &[&str]| {
         ports
             .iter()
             .filter_map(|&port| {

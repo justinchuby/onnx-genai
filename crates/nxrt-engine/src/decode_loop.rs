@@ -1025,10 +1025,10 @@ mod tests {
     #[test]
     fn managed_probability_partial_admission_retires_candidates_and_preserves_old_owners()
     -> anyhow::Result<()> {
-        use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
-        use onnx_runtime_ir::{DataType, Graph, static_shape};
-        use onnx_runtime_memory_api::{DeviceKey, Tier};
-        use onnx_runtime_memory_governor::{
+        use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
+        use nxrt_ir::{DataType, Graph, static_shape};
+        use nxrt_memory_api::{DeviceKey, Tier};
+        use nxrt_memory_governor::{
             LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
         };
         use std::sync::Arc;
@@ -1049,9 +1049,9 @@ mod tests {
             let input = graph.create_named_value("input", DataType::Uint8, static_shape([0]));
             graph.add_input(input);
             graph.add_output(input);
-            let session = onnx_runtime_session::InferenceSession::from_graph_with_provider(
+            let session = nxrt_session::InferenceSession::from_graph_with_provider(
                 graph,
-                Arc::new(onnx_runtime_loader::WeightStore::new()),
+                Arc::new(nxrt_loader::WeightStore::new()),
                 std::path::Path::new("."),
                 cpu,
                 None,
@@ -1159,7 +1159,7 @@ mod tests {
     #[test]
     fn numeric_probability_workspace_refunds_failed_admission_and_retains_cloned_payload()
     -> anyhow::Result<()> {
-        use onnx_runtime_memory_api::Tier;
+        use nxrt_memory_api::Tier;
         let scope = crate::ProcessorAllocationScope::standalone(64);
         let logits = LogitsRow::from_host_row(vec![1., 2., 3.]);
         let options = crate::GenerateOptions {
@@ -1257,7 +1257,7 @@ mod tests {
     #[test]
     fn sparse_high_id_probability_reports_filter_holes_preserve_model_mass_and_funded_seeded_retry()
     -> anyhow::Result<()> {
-        use onnx_runtime_memory_api::Tier;
+        use nxrt_memory_api::Tier;
         let tokenizer = nxrt_model_io::Tokenizer::from_json_bytes(
             &serde_json::to_vec(&serde_json::json!({
                 "version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":{"type":"Fuse"},
@@ -1433,10 +1433,10 @@ mod tests {
     #[test]
     fn model_snapshot_cow_refusal_preserves_working_rng_before_processor_or_sampler_mutation()
     -> anyhow::Result<()> {
-        use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
-        use onnx_runtime_ir::{DataType, Graph, static_shape};
-        use onnx_runtime_memory_api::{DeviceKey, Tier};
-        use onnx_runtime_memory_governor::{
+        use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
+        use nxrt_ir::{DataType, Graph, static_shape};
+        use nxrt_memory_api::{DeviceKey, Tier};
+        use nxrt_memory_governor::{
             LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
         };
         use std::sync::{
@@ -1495,9 +1495,9 @@ mod tests {
                         graph.create_named_value("input", DataType::Uint8, static_shape([0]));
                     graph.add_input(input);
                     graph.add_output(input);
-                    let session = onnx_runtime_session::InferenceSession::from_graph_with_provider(
+                    let session = nxrt_session::InferenceSession::from_graph_with_provider(
                         graph,
-                        Arc::new(onnx_runtime_loader::WeightStore::new()),
+                        Arc::new(nxrt_loader::WeightStore::new()),
                         Path::new("."),
                         cpu,
                         None,
@@ -1586,7 +1586,7 @@ mod tests {
                     assert!(
                         error
                             .chain()
-                            .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>()),
+                            .any(|cause| cause.is::<nxrt_memory_api::MemoryError>()),
                         "{message}"
                     );
                     let mut actual_rng = state.rng.clone();

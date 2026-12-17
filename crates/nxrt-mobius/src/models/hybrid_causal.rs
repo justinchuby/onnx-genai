@@ -7,11 +7,11 @@ use crate::{
     models::{decoder::BuiltModel, hybrid::*},
     nn::Linear,
 };
+use nxrt_ir::{Attribute, DataType, TensorData};
 use nxrt_metadata::{
     DecoderAbi, KvCacheLayout, KvNamedLayout, SequenceInputKind, StateAliasing, StatePortRole,
     StateUpdate,
 };
-use onnx_runtime_ir::{Attribute, DataType, TensorData};
 use std::collections::BTreeSet;
 fn invalid(s: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!("hybrid causal task: {s}"))

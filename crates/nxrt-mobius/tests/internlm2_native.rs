@@ -1,9 +1,9 @@
 //! Original converted InternLM2 GGUF, independent scalar and actual Native arrays.
+use nxrt_ir::DataType;
+use nxrt_loader::{KeyedWeightFile, OpenedWeightSource};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_mobius::gguf::{self, BuildOptions};
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{KeyedWeightFile, OpenedWeightSource};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 #[allow(dead_code)] // Shared scalar fixture exposes features used by other profiles.
 mod oracle {
@@ -66,7 +66,7 @@ fn check(geometry: (usize, usize, usize, usize, usize), fused: bool, bias: bool,
         .admit_and_map(admission.clone(), || Ok(()))
         .unwrap();
     let index = source.gguf_index().unwrap();
-    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+    let admitted_group = nxrt_loader::AdmittedGgufGroup::from_sources(
         std::slice::from_ref(&source),
         1,
         source.bytes().len(),
@@ -291,10 +291,10 @@ fn internlm2_explicit_linear_rope_uses_original_metadata_and_cached_positions() 
 }
 #[test]
 fn internlm2_unsupported_semantics_and_roles_refuse_then_valid_source_retries() {
-    use onnx_runtime_loader::GgufMetadataValue as M;
+    use nxrt_loader::GgufMetadataValue as M;
     let f = Internlm2Source::new(24, 4, 2, 6, 40, false);
     let bytes = f.bytes(false, 1.);
-    let mut index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+    let mut index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
     for (key, value, diagnostic) in [
         ("internlm2.rope.dimension_count", M::Uint32(4), "dimensions"),
         (
@@ -356,7 +356,7 @@ fn internlm2_unsupported_semantics_and_roles_refuse_then_valid_source_retries() 
     output.2 = vec![6, 24];
     output.3.truncate(6 * 24 * 4);
     let raw = trimmed.bytes(false, 1.);
-    let bad = onnx_runtime_loader::gguf_index(&raw, raw.len() as u64).unwrap();
+    let bad = nxrt_loader::gguf_index(&raw, raw.len() as u64).unwrap();
     let error = gguf::inspect_headers(&bad, options(false), None)
         .err()
         .unwrap();
@@ -368,7 +368,7 @@ fn internlm2_unsupported_semantics_and_roles_refuse_then_valid_source_retries() 
             .wire
             .push((role.into(), 0, vec![24], vec![0; 24 * 4]));
         let raw = wrong.bytes(false, 1.);
-        let bad = onnx_runtime_loader::gguf_index(&raw, raw.len() as u64).unwrap();
+        let bad = nxrt_loader::gguf_index(&raw, raw.len() as u64).unwrap();
         let error = gguf::inspect_headers(&bad, options(false), None)
             .err()
             .unwrap();
@@ -384,7 +384,7 @@ fn internlm2_unsupported_semantics_and_roles_refuse_then_valid_source_retries() 
     key.2 = vec![6, 24];
     key.3.truncate(6 * 24 * 4);
     let raw = wrong.bytes(false, 1.);
-    let bad = onnx_runtime_loader::gguf_index(&raw, raw.len() as u64).unwrap();
+    let bad = nxrt_loader::gguf_index(&raw, raw.len() as u64).unwrap();
     let error = gguf::inspect_headers(&bad, options(false), None)
         .err()
         .unwrap();
@@ -401,7 +401,7 @@ fn internlm2_unsupported_semantics_and_roles_refuse_then_valid_source_retries() 
         values.iter().flat_map(|v| v.to_le_bytes()).collect(),
     ));
     let raw = wrong.bytes(false, 1.);
-    let bad = onnx_runtime_loader::gguf_index(&raw, raw.len() as u64).unwrap();
+    let bad = nxrt_loader::gguf_index(&raw, raw.len() as u64).unwrap();
     let error = gguf::inspect_headers(&bad, options(false), None)
         .err()
         .unwrap();

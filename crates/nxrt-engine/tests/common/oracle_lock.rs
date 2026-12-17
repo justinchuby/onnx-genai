@@ -41,7 +41,7 @@ pub fn resolve_model_dir(env: &str, default: &str) -> Option<PathBuf> {
 /// otherwise.
 #[allow(dead_code)]
 pub fn cuda_available() -> bool {
-    match onnx_runtime_ep_cuda::CudaExecutionProvider::new(0) {
+    match nxrt_ep_cuda::CudaExecutionProvider::new(0) {
         Ok(_) => true,
         Err(error) => {
             eprintln!("skipping DeepSeek-R1 divergence lock: CUDA unavailable: {error}");

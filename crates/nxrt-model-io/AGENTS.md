@@ -10,4 +10,4 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Hardware/driver probing (avoid expanding coupling to CUDA version guards or EPs).
 
 ## Dependency boundary
-- GenAI ingress/policy crate; depends downward on `nxrt-metadata`, `onnx-model-package`, `onnx-runtime-loader`, and `onnx-runtime-ir`. Must not depend on `nxrt-engine` or `onnx-runtime-session`.
+- GenAI ingress/policy crate; depends downward on `nxrt-metadata`, `onnx-model-package`, `nxrt-loader`, and `nxrt-ir`. Must not depend on `nxrt-engine` or `nxrt-session`.

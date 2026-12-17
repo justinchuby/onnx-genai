@@ -26,7 +26,7 @@ pub fn ep_selection(name: impl Into<String>) -> EpSelection {
 #[derive(Debug, Clone)]
 pub struct SessionOptions {
     /// Cold ONNX decoding bounds, including GraphIO and textproto preflight.
-    pub onnx_load_limits: onnx_runtime_loader::OnnxLoadLimits,
+    pub onnx_load_limits: nxrt_loader::OnnxLoadLimits,
     /// Execution providers in priority order, resolved to capabilities.
     pub execution_providers: Vec<ResolvedEp>,
     /// Graph optimization level (0=none, 1=basic, 2=extended, 99=all).
@@ -208,7 +208,7 @@ pub(super) fn auto_default_execution_providers() -> Option<Vec<ResolvedEp>> {
 impl SessionOptions {
     pub(super) fn cpu() -> Self {
         Self {
-            onnx_load_limits: onnx_runtime_loader::OnnxLoadLimits::default(),
+            onnx_load_limits: nxrt_loader::OnnxLoadLimits::default(),
             execution_providers: vec![resolve_execution_provider(&ep_selection("cpu"))],
             optimization_level: 99,
             intra_op_num_threads: 0, // ORT decides

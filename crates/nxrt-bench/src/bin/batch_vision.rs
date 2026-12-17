@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use nxrt_model_io::Value as OrtValue;
 use nxrt_ort::{Environment, Session, SessionOptions, ep_selection};
-use onnx_runtime_session::{InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 use serde_json::{Value, json};
 
 #[derive(Debug, Parser)]
@@ -95,7 +95,7 @@ fn main() -> Result<()> {
     let mut native_session = InferenceSession::builder()
         .model(model_path)
         .runtime_policy(
-            onnx_runtime_session::SessionRuntimePolicy::default()
+            nxrt_session::SessionRuntimePolicy::default()
                 .with_require_cuda(runtime_config.require_cuda)
                 .with_log_growing_symbols(runtime_config.log_growing_symbols),
         )

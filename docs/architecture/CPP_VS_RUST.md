@@ -47,13 +47,13 @@ and ships*, not as code for ORT to consume.
 
 | Layer | Crate(s) | Rust LOC | `unsafe` | Tests | Nature |
 |---|---|---:|---:|---:|---|
-| ONNX IR | `onnx-runtime-ir` | 2,113 | 1 | 40 | pure logic |
-| Graph optimizer | `onnx-runtime-optimizer` | 3,273 | 1 | 47 | pure logic |
-| Memory planner | `onnx-runtime-memory` | 1,190 | 2 | 13 | pure logic |
-| CPU EP + kernels | `onnx-runtime-ep-cpu` | 16,122 | 29 | 328 | **real compute** (elementwise, pooling, softmax, …) |
+| ONNX IR | `nxrt-ir` | 2,113 | 1 | 40 | pure logic |
+| Graph optimizer | `nxrt-optimizer` | 3,273 | 1 | 47 | pure logic |
+| Memory planner | `nxrt-memory` | 1,190 | 2 | 13 | pure logic |
+| CPU EP + kernels | `nxrt-ep-cpu` | 16,122 | 29 | 328 | **real compute** (elementwise, pooling, softmax, …) |
 | Paged KV cache | `nxrt-kv` | 5,718 | **0** | 56 | pure logic (paged + quantized KV) |
 | Scheduler | `nxrt-scheduler` | 965 | **0** | 13 | pure logic |
-| C-ABI / CUDA bridges | `onnx-runtime-capi`, `nxrt-ort`, `onnx-runtime-ep-cuda` | — | 139 / 98 / 70 | — | **FFI boundary** |
+| C-ABI / CUDA bridges | `nxrt-capi`, `nxrt-ort`, `nxrt-ep-cuda` | — | 139 / 98 / 70 | — | **FFI boundary** |
 | MLX plugin EP (sibling repo) | `onnxruntime-ep-mlx` | 22,180 | 521 | 1000+ | **FFI-heavy** (every MLX op is a C call) |
 
 The shape of the numbers is the whole argument: **the pieces that are pure logic are almost entirely
@@ -229,11 +229,11 @@ verdict as "promising fit, with early-but-favorable perf signal, pending the ful
 
 | Component type | Rust advantage | Verdict (qualitative) |
 |---|---|---|
-| Graph IR / optimizer / partitioner | Sum types + exhaustive `match` model op-graphs perfectly; refactors are compiler-checked | **Strong Rust fit** (see `onnx-runtime-ir`, `-optimizer`) |
+| Graph IR / optimizer / partitioner | Sum types + exhaustive `match` model op-graphs perfectly; refactors are compiler-checked | **Strong Rust fit** (see `nxrt-ir`, `-optimizer`) |
 | KV cache / scheduler / batching | Ownership models buffer lifetimes and aliasing; 0 `unsafe`, no data races | **Strong Rust fit** (`nxrt-kv`: 0 unsafe) |
 | Session / EP glue / C-ABI | Must speak C ABI → `unsafe`, but contained; safe wrappers above it | **Rust fit, with a caveat** |
 | Sampling / detokenize / serving | Async + `Result` error handling + no GC pauses | **Rust fit** |
-| Elementwise / shape / movement kernels | Safe Rust is maintainable; perf parity for these simple kernels is plausible but unbenchmarked here | **Likely Rust fit** (`onnx-runtime-ep-cpu`) |
+| Elementwise / shape / movement kernels | Safe Rust is maintainable; perf parity for these simple kernels is plausible but unbenchmarked here | **Likely Rust fit** (`nxrt-ep-cpu`) |
 | GEMM / conv / attention hot kernels | No mature Rust ecosystem; vendor libs win | **C++ / reuse via FFI** |
 | CUDA / Metal device kernels | Written in CUDA/Metal regardless of host language | **Neutral** (host glue can be Rust) |
 
@@ -248,9 +248,9 @@ precisely where the experiment draws it.
 The reflexive objection is: "you still write `unsafe`, so what did safety buy you?" Two answers:
 
 1. **Containment is the point.** The ~650 `unsafe` occurrences are *concentrated at FFI boundaries*, not
-   spread through the logic. Five C-ABI / kernel crates (`onnx-runtime-ep-cuda`, `nxrt-ort`,
-   `onnx-runtime-capi`, `onnx-runtime-ep-cpu`, `onnx-runtime-dlpack`) hold roughly 80% of them, while the
-   pure-logic crates are near-zero: `nxrt-engine` has 2 `unsafe` in ~18k lines, `onnx-runtime-ir` /
+   spread through the logic. Five C-ABI / kernel crates (`nxrt-ep-cuda`, `nxrt-ort`,
+   `nxrt-capi`, `nxrt-ep-cpu`, `nxrt-dlpack`) hold roughly 80% of them, while the
+   pure-logic crates are near-zero: `nxrt-engine` has 2 `unsafe` in ~18k lines, `nxrt-ir` /
    `-optimizer` / `-shape-inference` have 1 each, `nxrt-kv` has 0. `unsafe` is greppable and lives
    at named boundaries, so reviewers spend their memory-safety attention where it actually applies. This
    is *not* a claim that the rest is bug-free — safe Rust still has logic, panic, arithmetic, and
@@ -443,14 +443,14 @@ substantially easier for Rust consumers, and no worse for everyone else.
 **Why Rust helps:**
 
 - **Cargo + crates.io is frictionless library reuse.** Every component is an independently versioned
-  crate. A collaborator who only wants graph fusion writes `onnx-runtime-ir = "…"` (+ `-optimizer`) in
+  crate. A collaborator who only wants graph fusion writes `nxrt-ir = "…"` (+ `-optimizer`) in
   `Cargo.toml` and has it — no vendoring, no CMake, no ABI matching, no system deps, no "which ORT
   build did you link against" (this holds for the pure-Rust crates like `-ir`/`-optimizer`; crates that
   bind ORT/CUDA/MLX still carry those native toolchain requirements). The experiment already proved the
   publish path end-to-end: the MLX EP is on crates.io, installable with `cargo add`. The C++ story is
   heavier — consume ORT and you link (or vendor) the monolith and match its ABI and compiler.
 - **Fine-grained crates = take only what you need.** The workspace is 31 crates with real boundaries
-  (`onnx-runtime-ir`, `-memory`, `-optimizer`, `-ep-cpu`, `-ep-cuda`, `nxrt-kv`, `-scheduler`,
+  (`nxrt-ir`, `-memory`, `-optimizer`, `-ep-cpu`, `-ep-cuda`, `nxrt-kv`, `-scheduler`,
   `-engine`, `-preprocess`, `-router`…). Depend on the three you use; the rest never enters your build.
   Feature flags (`default-features = false` + opt-in) trim further — a CUDA-free build, a tracer-free
   build. This cuts the *other* way too, and it's a lived contrast from building the experiment:
@@ -479,7 +479,7 @@ substantially easier for Rust consumers, and no worse for everyone else.
 **Honest caveats:**
 
 - **Rust source-level reuse is for Rust consumers.** A collaborator writing in C++/Python cannot `impl`
-  a Rust trait; they consume the same **C ABI** the runtime already exposes (`onnx-runtime-capi`, the
+  a Rust trait; they consume the same **C ABI** the runtime already exposes (`nxrt-capi`, the
   plugin-EP ABI). So Rust makes reuse *much* easier for Rust users and *no harder* for cross-language
   users — but the cross-language plugin story is the C ABI, exactly as today (and it works: the MLX EP
   is a C-ABI plugin loaded by unmodified C++ ORT). Python bindings (PyO3) can re-export the ergonomic
@@ -780,6 +780,6 @@ grep -rn 'unsafe' crates --include='*.rs' | grep -v test | wc -l
 # tests
 grep -rn '#\[test\]\|#\[tokio::test\]' crates --include='*.rs' | wc -l
 # per-crate unsafe (shows the boundary concentration)
-for c in onnx-runtime-ir onnx-runtime-optimizer nxrt-kv onnx-runtime-capi onnx-runtime-ep-cuda; do
+for c in nxrt-ir nxrt-optimizer nxrt-kv nxrt-capi nxrt-ep-cuda; do
   echo "$c: $(grep -rn unsafe crates/$c --include='*.rs' | wc -l) unsafe"; done
 ```

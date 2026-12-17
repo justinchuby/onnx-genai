@@ -12,7 +12,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, ValueEnum};
-use onnx_runtime_loader::proto;
+use nxrt_loader::proto;
 use prost::Message;
 use serde_json::{Value, json};
 use tokenizers::Tokenizer;

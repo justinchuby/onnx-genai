@@ -12,7 +12,7 @@ does it cost?
 
 ## Method
 
-`crates/onnx-runtime-ep-cpu/benches/half_decode_gemv_ab.rs` with
+`crates/nxrt-ep-cpu/benches/half_decode_gemv_ab.rs` with
 `PROBE_OP=fused_matmul_bias`, driven by an interleaved A/B harness that runs
 three arms **in one process, alternating**, so drift and thermal state hit all
 arms equally:

@@ -11,11 +11,11 @@ use nxrt_engine::{
     CompressedRecordStateInfo, NativeDecodeDevice, NativeDecodeSession, NativeStateOperation,
     NativeStateOperationRefusal, native_cuda_provider_construction_attempts,
 };
+use nxrt_ir::DataType;
+use nxrt_memory_api::Tier;
 use nxrt_metadata::{CompressionRatio, StateGroupProperties, StateKind, StatePortRole};
-use onnx_runtime_ir::DataType;
-use onnx_runtime_memory_api::Tier;
 #[cfg(feature = "native-cuda")]
-use onnx_runtime_session::{DevicePreference, InferenceSession};
+use nxrt_session::{DevicePreference, InferenceSession};
 
 static CUDA_METADATA_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -162,14 +162,14 @@ fn schedule_fixture_dir() -> PathBuf {
 #[cfg(feature = "native-cuda")]
 #[test]
 fn cuda_native_five_output_ratio4_scatter_preserves_fixed_stride_state() {
-    if let Err(error) = onnx_runtime_ep_cuda::CudaExecutionProvider::new(0) {
+    if let Err(error) = nxrt_ep_cuda::CudaExecutionProvider::new(0) {
         eprintln!("skipping native fixed-stride five-output CSA test: {error}");
         return;
     }
     let dir = five_output_fixture_dir(&fixture_dir());
-    let graph = onnx_runtime_loader::load_model(
+    let graph = nxrt_loader::load_model(
         dir.join("model.onnx.textproto"),
-        &onnx_runtime_loader::OnnxLoadLimits::default(),
+        &nxrt_loader::OnnxLoadLimits::default(),
     )
     .expect("load fixture");
     let ratio4 = graph
@@ -177,7 +177,7 @@ fn cuda_native_five_output_ratio4_scatter_preserves_fixed_stride_state() {
         .iter()
         .map(|(_, node)| node)
         .find(|node| {
-            node.domain() == onnx_runtime_ir::RUNTIME_DOMAIN
+            node.domain() == nxrt_ir::RUNTIME_DOMAIN
                 && node.op_type == "CompressedSparseAttention"
                 && node
                     .attr("compression_ratio")
@@ -604,7 +604,7 @@ fn native_cuda_loader_materializes_all_governed_state_once() {
     let _serial = CUDA_METADATA_TEST_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    onnx_runtime_cuda_memory::vmm_allocator::reset_global_vmm_stats();
+    nxrt_cuda_memory::vmm_allocator::reset_global_vmm_stats();
     let constructions = native_cuda_provider_construction_attempts();
     let mut session = NativeDecodeSession::load_with_resolved_io(
         fixture_dir().join("model.onnx.textproto"),
@@ -680,7 +680,7 @@ fn native_cuda_loader_materializes_all_governed_state_once() {
     assert_eq!(warmed.cuda_decode_submissions, 9);
     assert_eq!(warmed.csa_record_growth_events, 2);
 
-    let vmm = onnx_runtime_cuda_memory::vmm_allocator::global_vmm_stats();
+    let vmm = nxrt_cuda_memory::vmm_allocator::global_vmm_stats();
     assert!(vmm.reserved_bytes > 0);
     assert!(vmm.allocations > 0);
     eprintln!(
@@ -761,7 +761,7 @@ fn malformed_state_metadata_refuses_before_cuda_provider_and_vmm_construction() 
     for (label, metadata, expected) in cases {
         let scratch = scratch_fixture(label, Some(&metadata));
         for loader in ["resolved", "default", "kv-max", "cuda-options"] {
-            onnx_runtime_cuda_memory::vmm_allocator::reset_global_vmm_stats();
+            nxrt_cuda_memory::vmm_allocator::reset_global_vmm_stats();
             let constructions = native_cuda_provider_construction_attempts();
             let result = match loader {
                 "resolved" => NativeDecodeSession::load_with_resolved_io(
@@ -825,7 +825,7 @@ fn malformed_state_metadata_refuses_before_cuda_provider_and_vmm_construction() 
                 "{label}/{loader} crossed CUDA provider construction"
             );
             assert_eq!(
-                onnx_runtime_cuda_memory::vmm_allocator::global_vmm_stats(),
+                nxrt_cuda_memory::vmm_allocator::global_vmm_stats(),
                 Default::default(),
                 "{label}/{loader} crossed VMM construction"
             );
