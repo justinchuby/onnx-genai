@@ -240,6 +240,45 @@ pub fn htp_graph_enable_dlbc_weights(enabled: bool) -> QnnHtpGraph_CustomConfig_
     }
 }
 
+/// Construct an HTP graph custom config for System-Level Cache (SLC) allocator.
+pub fn htp_graph_enable_slc_allocator(enabled: bool) -> QnnHtpGraph_CustomConfig_t {
+    QnnHtpGraph_CustomConfig_t {
+        option: QNN_HTP_GRAPH_CONFIG_OPTION_OPTIMIZATION,
+        __bindgen_anon_1: QnnHtpGraph_CustomConfig_t__bindgen_ty_1 {
+            optimizationOption: QnnHtpGraph_OptimizationOption_t {
+                type_: QNN_HTP_GRAPH_OPTIMIZATION_TYPE_ENABLE_SLC_ALLOCATOR,
+                floatValue: if enabled { 1.0 } else { 0.0 },
+            },
+        },
+    }
+}
+
+/// Construct an HTP graph custom config to retain VTCM contents across executions.
+pub fn htp_graph_enable_vtcm_retention(enabled: bool) -> QnnHtpGraph_CustomConfig_t {
+    QnnHtpGraph_CustomConfig_t {
+        option: QNN_HTP_GRAPH_CONFIG_OPTION_OPTIMIZATION,
+        __bindgen_anon_1: QnnHtpGraph_CustomConfig_t__bindgen_ty_1 {
+            optimizationOption: QnnHtpGraph_OptimizationOption_t {
+                type_: QNN_HTP_GRAPH_OPTIMIZATION_TYPE_ENABLE_VTCM_RETENTION,
+                floatValue: if enabled { 1.0 } else { 0.0 },
+            },
+        },
+    }
+}
+
+/// Construct an HTP graph custom config to cache weights across executions.
+pub fn htp_graph_enable_cached_weights(enabled: bool) -> QnnHtpGraph_CustomConfig_t {
+    QnnHtpGraph_CustomConfig_t {
+        option: QNN_HTP_GRAPH_CONFIG_OPTION_OPTIMIZATION,
+        __bindgen_anon_1: QnnHtpGraph_CustomConfig_t__bindgen_ty_1 {
+            optimizationOption: QnnHtpGraph_OptimizationOption_t {
+                type_: QNN_HTP_GRAPH_OPTIMIZATION_TYPE_ENABLE_CACHED_WEIGHTS,
+                floatValue: if enabled { 1.0 } else { 0.0 },
+            },
+        },
+    }
+}
+
 /// Construct an HTP graph custom config for float precision (e.g. `QNN_PRECISION_FLOAT16`).
 pub fn htp_graph_precision(precision: Qnn_Precision_t) -> QnnHtpGraph_CustomConfig_t {
     QnnHtpGraph_CustomConfig_t {

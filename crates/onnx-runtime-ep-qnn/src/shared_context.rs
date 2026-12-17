@@ -37,7 +37,8 @@ use crate::ffi::{
     QnnGpuGraph_CustomConfig_t, QnnGraph_Config_t, QnnGraph_Config_t__bindgen_ty_1,
     QnnHtpContext_CustomConfig_t, QnnHtpGraph_CustomConfig_t, htp_context_io_mem_estimation,
     htp_context_share_resources, htp_context_weight_sharing, htp_graph_advanced_activation_fusion,
-    htp_graph_enable_dlbc, htp_graph_enable_dlbc_weights, htp_graph_num_hvx_threads,
+    htp_graph_enable_cached_weights, htp_graph_enable_dlbc, htp_graph_enable_dlbc_weights,
+    htp_graph_enable_slc_allocator, htp_graph_enable_vtcm_retention, htp_graph_num_hvx_threads,
     htp_graph_optimization_level, htp_graph_precision, htp_graph_vtcm_size_mb,
     htp_graph_weights_packing, qnn_client_buffer_null, qnn_dtype_storage_bytes,
     qnn_quantize_params_undefined, qnn_tensor_id,
@@ -1352,6 +1353,15 @@ fn create_graph_with_backend_config(
             }
             if htp.advanced_activation_fusion {
                 customs.push(htp_graph_advanced_activation_fusion(true));
+            }
+            if htp.enable_slc_allocator {
+                customs.push(htp_graph_enable_slc_allocator(true));
+            }
+            if htp.enable_vtcm_retention {
+                customs.push(htp_graph_enable_vtcm_retention(true));
+            }
+            if htp.enable_cached_weights {
+                customs.push(htp_graph_enable_cached_weights(true));
             }
             if customs.is_empty() {
                 // SAFETY: NULL config requests default HTP graph settings.

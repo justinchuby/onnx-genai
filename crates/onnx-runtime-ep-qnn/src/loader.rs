@@ -244,7 +244,7 @@ impl QnnSystemLibrary {
             // SAFETY: header fields (`providerName`, `systemApiVersion`) precede the union in all v1.x ABIs.
             let sys_ver = unsafe { std::ptr::addr_of!((*entry_ptr).systemApiVersion).read() };
             last_seen = Some(sys_ver);
-            if sys_ver.major != 1 || sys_ver.minor < 15 {
+            if sys_ver.major != 1 || sys_ver.minor < 2 {
                 continue;
             }
             let name_ptr = unsafe { std::ptr::addr_of!((*entry_ptr).providerName).read() };
@@ -256,8 +256,25 @@ impl QnnSystemLibrary {
                     .to_string_lossy()
                     .into_owned()
             };
-            // SAFETY: verified `systemApiVersion >= 1.15`, so `v1_15` is fully in-bounds.
-            let vtable = unsafe { std::ptr::addr_of!((*entry_ptr).__bindgen_anon_1.v1_15).read() };
+            // Copy only the prefix guaranteed to exist for `sys_ver.minor`:
+            // `v1_2`..`v1_14` guarantee the first 4 `systemContext*` slots; `v1_15+` guarantees the full struct.
+            let vtable = if sys_ver.minor >= 15 {
+                // SAFETY: verified `systemApiVersion >= 1.15`, so `v1_15` is fully in-bounds.
+                unsafe { std::ptr::addr_of!((*entry_ptr).__bindgen_anon_1.v1_15).read() }
+            } else {
+                let prefix_bytes = std::mem::offset_of!(QnnSystemInterfaceV1_t, systemContextFree)
+                    + std::mem::size_of::<crate::ffi::QnnSystemContext_FreeFn_t>();
+                let mut vt: QnnSystemInterfaceV1_t = unsafe { std::mem::zeroed() };
+                // SAFETY: `systemApiVersion >= 1.2` guarantees the first 4 `systemContext*` function pointers.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        std::ptr::addr_of!((*entry_ptr).__bindgen_anon_1.v1_15).cast::<u8>(),
+                        (&mut vt as *mut QnnSystemInterfaceV1_t).cast::<u8>(),
+                        prefix_bytes,
+                    );
+                }
+                vt
+            };
             let replace = match &selected {
                 None => true,
                 Some((_, prev, _)) => (sys_ver.minor, sys_ver.patch) > (prev.minor, prev.patch),
@@ -357,7 +374,7 @@ unsafe fn select_v2_interface(
         let api_version = unsafe { std::ptr::addr_of!((*entry_ptr).apiVersion).read() };
         let core = api_version.coreApiVersion;
         last_seen = Some(core);
-        if core.major != 2 || core.minor < 40 {
+        if core.major != 2 || core.minor < 15 {
             continue;
         }
         if backend_id != expected_backend_id {
@@ -372,8 +389,26 @@ unsafe fn select_v2_interface(
                 .to_string_lossy()
                 .into_owned()
         };
-        // SAFETY: verified `coreApiVersion >= 2.40` and matching `backendId`, so `v2_40` is in-bounds.
-        let vtable = unsafe { std::ptr::addr_of!((*entry_ptr).__bindgen_anon_1.v2_40).read() };
+        // Copy only the prefix guaranteed to be present for `core.minor`:
+        // QNN Core API `2.15..2.39` guarantee every field through `errorFreeVerboseMessage`
+        // (all entries used by this crate); `2.40+` guarantees the entire `v2_40` table.
+        let vtable = if core.minor >= 40 {
+            // SAFETY: verified `coreApiVersion >= 2.40` and matching `backendId`.
+            unsafe { std::ptr::addr_of!((*entry_ptr).__bindgen_anon_1.v2_40).read() }
+        } else {
+            let prefix_bytes = std::mem::offset_of!(QnnInterfaceV2_t, errorFreeVerboseMessage)
+                + std::mem::size_of::<crate::ffi::QnnError_FreeVerboseMessageFn_t>();
+            let mut vt: QnnInterfaceV2_t = unsafe { std::mem::zeroed() };
+            // SAFETY: `coreApiVersion >= 2.15` guarantees all slots through `errorFreeVerboseMessage`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    std::ptr::addr_of!((*entry_ptr).__bindgen_anon_1.v2_40).cast::<u8>(),
+                    (&mut vt as *mut QnnInterfaceV2_t).cast::<u8>(),
+                    prefix_bytes,
+                );
+            }
+            vt
+        };
         let candidate = SelectedInterface {
             provider_name,
             backend_id,

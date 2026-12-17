@@ -357,12 +357,9 @@ struct FastLmHead {
 
 struct LmHeadShared {
     use_q8: bool,
-    /// For Q4_0: 4-row-interleaved tiles `[row_group][block 0..28][4 * 16B]`.
+    /// For Q4_0: single-stream interleaved 4-row tiles `[group][block 0..28][8B (4×u16 scales) | 64B (4×16B nibbles)]`.
     /// For Q8_0: row-major `[row][block 0..28][32B]`.
     weights: Vec<u8>,
-    /// For Q4_0: 4-row-interleaved `f16` scales `[row_group][block 0..28][4 * u16]`.
-    /// For Q8_0: row-major `f32` scales `[row][28]`.
-    scales_f16: Vec<u16>,
     scales_f32: Vec<f32>,
     x_scales: std::cell::UnsafeCell<[f32; HIDDEN / 32]>,
     x_q8: std::cell::UnsafeCell<[i8; HIDDEN]>,
@@ -375,11 +372,16 @@ struct LmHeadShared {
 unsafe impl Sync for LmHeadShared {}
 unsafe impl Send for LmHeadShared {}
 
+const Q4_TILE_BLOCK_BYTES: usize = 72; // 8B (4×f16 scales) + 64B (4×16B packed Q4_0 nibbles)
+const Q4_TILE_BYTES: usize = 28 * Q4_TILE_BLOCK_BYTES; // 2016 B per 4-row lossless Q4_0 tile
+
+/// Lossless 4-row single-stream interleaved ARMv8.2 NEON SDOT `Q4_0` (`bs=32`) kernel:
+/// preserves exact GGUF `Q4_0` block scales while keeping scales + nibbles in ONE sequential
+/// cache-line stream (`72 B/block`) with branchless NEON SIMD `f16 -> f32`.
 #[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "dotprod")]
-unsafe fn dot_q4_0_4tile_sdot(
-    tile_w: *const u8,
-    tile_s: *const u16,
+#[target_feature(enable = "dotprod", enable = "fp16")]
+unsafe fn dot_q4_0_interleaved_4tile_sdot(
+    tile_ptr: *const u8,
     x_scales: &[f32; 28],
     x_q8: &[i8; 896],
 ) -> [f32; 4] {
@@ -388,15 +390,14 @@ unsafe fn dot_q4_0_4tile_sdot(
         let mask_0f = vdupq_n_u8(0x0F);
         let sub_8 = vdupq_n_s8(8);
         let zero = vdupq_n_s32(0);
-        let sign_mask = vdupq_n_u32(0x8000);
-        let mag_mask = vdupq_n_u32(0x7FFF);
-        let exp_bias = vdupq_n_u32(0x1C000);
         let mut acc = vdupq_n_f32(0.0);
+        let xp_base = x_q8.as_ptr();
         for b in 0..28 {
-            let xp = x_q8.as_ptr().add(b * 32);
+            let xp = xp_base.add(b * 32);
             let x_lo = vld1q_s8(xp);
             let x_hi = vld1q_s8(xp.add(16));
-            let wp = tile_w.add(b * 64);
+            let bp = tile_ptr.add(b * Q4_TILE_BLOCK_BYTES);
+            let wp = bp.add(8);
 
             let raw0 = vld1q_u8(wp);
             let d0 = vdotq_s32(
@@ -439,22 +440,16 @@ unsafe fn dot_q4_0_4tile_sdot(
                 x_hi,
             );
 
-            // Pairwise horizontal sum of 4 rows into one `int32x4_t` -> `float32x4_t`!
-            let p01 = vpaddq_s32(d0, d1);
-            let p23 = vpaddq_s32(d2, d3);
-            let sums_f = vcvtq_f32_s32(vpaddq_s32(p01, p23));
-
-            // Branchless NEON SIMD f16 -> f32 for 4 normal/zero Q4_0 scales (zero `asm!` barrier!).
-            let h16 = vld1_u16(tile_s.add(b * 4));
-            let h32 = vmovl_u16(h16);
-            let mag = vandq_u32(h32, mag_mask);
-            let nz = vtstq_u32(mag, mag);
-            let sgn = vshlq_n_u32::<16>(vandq_u32(h32, sign_mask));
-            let f_bits = vandq_u32(
-                nz,
-                vorrq_u32(sgn, vshlq_n_u32::<13>(vaddq_u32(mag, exp_bias))),
+            let sums_f = vcvtq_f32_s32(vpaddq_s32(vpaddq_s32(d0, d1), vpaddq_s32(d2, d3)));
+            let h16 = vld1_u16(bp as *const u16);
+            let s_f32: float32x4_t;
+            core::arch::asm!(
+                "fcvtl {out:v}.4s, {inp:v}.4h",
+                inp = in(vreg) h16,
+                out = out(vreg) s_f32,
+                options(pure, nomem, nostack),
             );
-            let s_vec = vmulq_n_f32(vreinterpretq_f32_u32(f_bits), *x_scales.get_unchecked(b));
+            let s_vec = vmulq_n_f32(s_f32, *x_scales.get_unchecked(b));
             acc = vfmaq_f32(acc, sums_f, s_vec);
         }
         let mut out = [0.0f32; 4];
@@ -481,9 +476,8 @@ fn scan_shard(
         {
             for g in g_start..g_end {
                 let vals = unsafe {
-                    dot_q4_0_4tile_sdot(
-                        st.weights.as_ptr().add(g * 28 * 64),
-                        st.scales_f16.as_ptr().add(g * 28 * 4),
+                    dot_q4_0_interleaved_4tile_sdot(
+                        st.weights.as_ptr().add(g * Q4_TILE_BYTES),
                         xs,
                         xq,
                     )
@@ -498,21 +492,26 @@ fn scan_shard(
             }
             return (best_id, best_val);
         }
-        // Scalar fallback on tiled layout.
+        // Scalar fallback.
         for g in g_start..g_end {
             let base = g * 4;
             for k in 0..4 {
                 let mut acc = 0.0f32;
                 for b in 0..28 {
-                    let blk = &st.weights[g * 28 * 64 + b * 64 + k * 16..][..16];
+                    let blk_off = g * Q4_TILE_BYTES + b * Q4_TILE_BLOCK_BYTES;
+                    let sw = half::f16::from_le_bytes([
+                        st.weights[blk_off + k * 2],
+                        st.weights[blk_off + k * 2 + 1],
+                    ])
+                    .to_f32();
+                    let wblk = &st.weights[blk_off + 8 + k * 16..][..16];
                     let xq_b = &xq[b * 32..(b + 1) * 32];
                     let mut sumi = 0i32;
                     for j in 0..16 {
-                        let byte = blk[j];
+                        let byte = wblk[j];
                         sumi += (((byte & 0x0F) as i32) - 8) * (xq_b[j] as i32)
                             + (((byte >> 4) as i32) - 8) * (xq_b[16 + j] as i32);
                     }
-                    let sw = half::f16::from_bits(st.scales_f16[g * 28 * 4 + b * 4 + k]).to_f32();
                     acc += (sumi as f32) * (sw * xs[b]);
                 }
                 if acc > best_val {
@@ -608,23 +607,24 @@ fn dot_q8_0_row(w_row: &[u8], s_row: &[f32], x_scales: &[f32; 28], x_q8: &[i8; 8
 impl FastLmHead {
     fn new(raw_gguf_weights: &[u8], use_q8: bool, n_threads: usize) -> Self {
         let nb = HIDDEN / 32; // 28
-        let (weights, scales_f16, scales_f32) = if !use_q8 {
+        let (weights, scales_f32) = if !use_q8 {
             assert_eq!(VOCAB_SIZE % 4, 0);
             let n_groups = VOCAB_SIZE / 4;
-            let mut w = vec![0u8; n_groups * nb * 64];
-            let mut sf16 = vec![0u16; n_groups * nb * 4];
+            let mut w = vec![0u8; n_groups * Q4_TILE_BYTES];
             for g in 0..n_groups {
                 for k in 0..4 {
                     let row = g * 4 + k;
                     let r_src = &raw_gguf_weights[row * nb * 18..(row + 1) * nb * 18];
                     for b in 0..nb {
                         let blk = &r_src[b * 18..(b + 1) * 18];
-                        sf16[g * nb * 4 + b * 4 + k] = u16::from_le_bytes([blk[0], blk[1]]);
-                        w[g * nb * 64 + b * 64 + k * 16..][..16].copy_from_slice(&blk[2..]);
+                        let dst_blk = g * Q4_TILE_BYTES + b * Q4_TILE_BLOCK_BYTES;
+                        w[dst_blk + k * 2..dst_blk + k * 2 + 2].copy_from_slice(&blk[0..2]);
+                        w[dst_blk + 8 + k * 16..dst_blk + 8 + (k + 1) * 16]
+                            .copy_from_slice(&blk[2..]);
                     }
                 }
             }
-            (w, sf16, Vec::new())
+            (w, Vec::new())
         } else {
             let mut w = vec![0u8; VOCAB_SIZE * nb * 32];
             let mut sf32 = vec![0.0f32; VOCAB_SIZE * nb];
@@ -636,13 +636,12 @@ impl FastLmHead {
                     w[row * nb * 32 + b * 32..][..32].copy_from_slice(&blk[2..]);
                 }
             }
-            (w, Vec::new(), sf32)
+            (w, sf32)
         };
         let n_threads = n_threads.max(1);
         let state = Arc::new(LmHeadShared {
             use_q8,
             weights,
-            scales_f16,
             scales_f32,
             x_scales: std::cell::UnsafeCell::new([0.0f32; HIDDEN / 32]),
             x_q8: std::cell::UnsafeCell::new([0i8; HIDDEN]),
@@ -678,7 +677,7 @@ impl FastLmHead {
                             return;
                         }
                         spins += 1;
-                        if spins < 20_000 {
+                        if spins < 4_000 {
                             std::hint::spin_loop();
                         } else {
                             std::thread::yield_now();
@@ -748,7 +747,7 @@ impl FastLmHead {
     }
 
     fn weight_bytes(&self) -> usize {
-        self.state.weights.len() + self.state.scales_f16.len() * 2 + self.state.scales_f32.len() * 4
+        self.state.weights.len() + self.state.scales_f32.len() * 4
     }
 }
 
@@ -881,6 +880,7 @@ fn add_qdq_u8(g: &mut Graph, tag: &str, src: ValueId, shape: &[usize], sc: ActSc
     dq_vid
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_qwen25_fused_body_graph(
     gguf: &GgufModel,
     scales_map: &HashMap<String, ActScale>,
@@ -888,7 +888,9 @@ fn build_qwen25_fused_body_graph(
     kv_cap: usize,
     weight_only_fp16: bool,
     gqa_2matmul: bool,
-    a8_mode: u8, // 0 = A16W4, 1 = A8W4 on FFN (GateUp+Down), 2 = A8W4 on all 4 linears
+    a8_mode: u8,
+    unfuse_gu: bool,
+    include_npu_lm_head: bool,
 ) -> Graph {
     let mut g = Graph::new();
     g.ensure_opset_import("", 23);
@@ -900,6 +902,19 @@ fn build_qwen25_fused_body_graph(
         vec![1, seq, HEAD_DIM, HEAD_DIM]
     };
     let rope_mat = add_val(&mut g, "rope_mat", DataType::Float16, &rope_shape);
+    let cos_in = add_val(
+        &mut g,
+        "cos_in",
+        DataType::Float16,
+        &[1, 1, seq, HEAD_DIM / 2],
+    );
+    let sin_in = add_val(
+        &mut g,
+        "sin_in",
+        DataType::Float16,
+        &[1, 1, seq, HEAD_DIM / 2],
+    );
+    let use_elem_rope = std::env::var("QNN_BENCH_ELEM_ROPE").as_deref() == Ok("1");
     let attn_mask = add_val(
         &mut g,
         "attn_mask",
@@ -944,8 +959,25 @@ fn build_qwen25_fused_body_graph(
 
     let attn_scale = 1.0 / (HEAD_DIM as f32).sqrt();
 
-    let mut h = if weight_only_fp16 {
+    let pure_a8 = a8_mode == 6;
+    let smart_a8 = a8_mode == 7; // FP16 residual stream + span-driven A8W4
+    let ffn_smart_a8 = a8_mode == 8; // u16 QKV+O+Residuals + span-driven A8W4 on smooth FFNs (81% of weights!)
+    let span_of = |key: &str| -> f32 {
+        scales_map
+            .get(key)
+            .map(|s| s.scale * 65535.0)
+            .unwrap_or(999.0)
+    };
+    let mut h = if weight_only_fp16 || smart_a8 {
         hidden_in
+    } else if pure_a8 {
+        add_qdq_u8(
+            &mut g,
+            "emb_in_qdq",
+            hidden_in,
+            &[1, seq, HIDDEN],
+            scales_map["emb_out"],
+        )
     } else {
         add_qdq_u16(
             &mut g,
@@ -1008,13 +1040,7 @@ fn build_qwen25_fused_body_graph(
             vec![mm_out],
         ));
 
-        let mm_res = if weight_only_fp16 {
-            mm_out
-        } else if out_u8 {
-            add_qdq_u8(g, &format!("{tag}_oq"), mm_out, &[1, seq, total_n], out_sc)
-        } else {
-            add_qdq_u16(g, &format!("{tag}_oq"), mm_out, &[1, seq, total_n], out_sc)
-        };
+        let mut b_all_opt: Option<Vec<f32>> = None;
         if let Some(bnames) = bias_names {
             let mut b_all = Vec::with_capacity(total_n);
             for (&bn, &extra) in bnames.iter().zip(extra_scales.iter()) {
@@ -1022,6 +1048,17 @@ fn build_qwen25_fused_body_graph(
                     b_all.push(v * extra);
                 }
             }
+            b_all_opt = Some(b_all);
+        }
+
+        let mm_res = if weight_only_fp16 {
+            mm_out
+        } else if out_u8 {
+            add_qdq_u8(g, &format!("{tag}_oq"), mm_out, &[1, seq, total_n], out_sc)
+        } else {
+            add_qdq_u16(g, &format!("{tag}_oq"), mm_out, &[1, seq, total_n], out_sc)
+        };
+        if let Some(b_all) = b_all_opt {
             let b_vid = add_init(
                 g,
                 &format!("{tag}_bias"),
@@ -1074,9 +1111,32 @@ fn build_qwen25_fused_body_graph(
         rn1.attributes
             .insert("epsilon".into(), Attribute::Float(RMS_EPS));
         g.insert_node(rn1);
+        // Span-driven A8W4/A16W4 selection for `smart_a8` (general, model-agnostic):
+        // smooth blocks (`span <= 120`) run on HMX A8W4; outlier spike blocks (`l2/l3/l21`)
+        // stay on A16W4, and the residual stream stays in crisp FP16!
+        let attn_u8 = pure_a8
+            || (smart_a8
+                && span_of(&format!("{lp}_rn1")) <= 120.0
+                && span_of(&format!("{lp}_q")) <= 120.0
+                && span_of(&format!("{lp}_k")) <= 120.0
+                && span_of(&format!("{lp}_v")) <= 120.0);
+        let o_u8 = pure_a8
+            || (smart_a8
+                && l >= 1
+                && span_of(&format!("{lp}_ctx")) <= 60.0
+                && span_of(&format!("{lp}_o")) <= 60.0);
+        let ffn_u8 = pure_a8
+            || ((smart_a8 || ffn_smart_a8)
+                && l >= 1
+                && span_of(&format!("{lp}_rn2")) <= 80.0
+                && span_of(&format!("{lp}_g")) <= 80.0
+                && span_of(&format!("{lp}_u")) <= 80.0
+                && span_of(&format!("{lp}_act")) <= 80.0
+                && span_of(&format!("{lp}_d")) <= 80.0);
+
         let rn1_dq = if weight_only_fp16 {
             rn1_out
-        } else if a8_mode == 2 || a8_mode == 3 {
+        } else if attn_u8 || a8_mode == 2 || a8_mode == 3 {
             add_qdq_u8(
                 &mut g,
                 &format!("{lp}_rn1_qdq"),
@@ -1094,82 +1154,227 @@ fn build_qwen25_fused_body_graph(
             )
         };
 
-        // 2. ONE fused QKV projection `[1, seq, 896] @ [896, 1152]` + ONE BiasAdd!
-        //    `Q` columns (0..896) fold `1/sqrt(64)` so ZERO `Mul(attn_scale)` ops exist.
-        let q_max = scales_map[&format!("{lp}_q")].scale * 65535.0 * attn_scale;
-        let k_max = scales_map[&format!("{lp}_k")].scale * 65535.0;
-        let v_max = scales_map[&format!("{lp}_v")].scale * 65535.0;
-        let qkv_sc = ActScale {
-            scale: (q_max.max(k_max).max(v_max) / 65535.0).max(1e-5),
-            zp: 32768,
-        };
+        // 2. Q, K, V projections (`Q` folds `1/sqrt(64)` so ZERO `Mul(attn_scale)` ops exist).
+        //    When `pure_a8`, `smart_a8`, or `unfuse_gu`, keep `Q`, `K`, `V` separate so `V` (`±0.3`)
+        //    never shares a quantization scale with `K` (`±143`, 516× wider!).
         let qn = format!("blk.{l}.attn_q.weight");
         let kn = format!("blk.{l}.attn_k.weight");
         let vn = format!("blk.{l}.attn_v.weight");
         let qb = format!("blk.{l}.attn_q.bias");
         let kb = format!("blk.{l}.attn_k.bias");
         let vb = format!("blk.{l}.attn_v.bias");
-        let qkv_out = add_fused_linear(
-            &mut g,
-            &[&qn, &kn, &vn],
-            &[Q_HEADS * HEAD_DIM, KV_HEADS * HEAD_DIM, KV_HEADS * HEAD_DIM],
-            &[attn_scale, 1.0, 1.0],
-            Some(&[&qb, &kb, &vb]),
-            &format!("{lp}_qkv"),
-            rn1_dq,
-            HIDDEN,
-            qkv_sc,
-            a8_mode == 2 || a8_mode == 3,
-        );
+        let (qk_flat, v_flat) = if pure_a8 || smart_a8 || unfuse_gu {
+            let mut q_sc = scales_map[&format!("{lp}_q")];
+            q_sc.scale *= attn_scale;
+            let k_sc = scales_map[&format!("{lp}_k")];
+            let v_sc = scales_map[&format!("{lp}_v")];
+            let q_out = add_fused_linear(
+                &mut g,
+                &[&qn],
+                &[Q_HEADS * HEAD_DIM],
+                &[attn_scale],
+                Some(&[&qb]),
+                &format!("{lp}_q"),
+                rn1_dq,
+                HIDDEN,
+                q_sc,
+                attn_u8,
+            );
+            let k_out = add_fused_linear(
+                &mut g,
+                &[&kn],
+                &[KV_HEADS * HEAD_DIM],
+                &[1.0],
+                Some(&[&kb]),
+                &format!("{lp}_k"),
+                rn1_dq,
+                HIDDEN,
+                k_sc,
+                attn_u8,
+            );
+            let v_out = add_fused_linear(
+                &mut g,
+                &[&vn],
+                &[KV_HEADS * HEAD_DIM],
+                &[1.0],
+                Some(&[&vb]),
+                &format!("{lp}_v"),
+                rn1_dq,
+                HIDDEN,
+                v_sc,
+                attn_u8,
+            );
+            let qk_cat = add_val(
+                &mut g,
+                &format!("{lp}_qk"),
+                DataType::Float16,
+                &[1, seq, (Q_HEADS + KV_HEADS) * HEAD_DIM],
+            );
+            let mut cat = Node::new(
+                NodeId(0),
+                "Concat",
+                vec![Some(q_out), Some(k_out)],
+                vec![qk_cat],
+            );
+            cat.attributes.insert("axis".into(), Attribute::Int(2));
+            g.insert_node(cat);
+            (qk_cat, v_out)
+        } else {
+            let q_max = scales_map[&format!("{lp}_q")].scale * 65535.0 * attn_scale;
+            let k_max = scales_map[&format!("{lp}_k")].scale * 65535.0;
+            let v_max = scales_map[&format!("{lp}_v")].scale * 65535.0;
+            let qkv_sc = ActScale {
+                scale: (q_max.max(k_max).max(v_max) / 65535.0).max(1e-5),
+                zp: 32768,
+            };
+            let qkv_out = add_fused_linear(
+                &mut g,
+                &[&qn, &kn, &vn],
+                &[Q_HEADS * HEAD_DIM, KV_HEADS * HEAD_DIM, KV_HEADS * HEAD_DIM],
+                &[attn_scale, 1.0, 1.0],
+                Some(&[&qb, &kb, &vb]),
+                &format!("{lp}_qkv"),
+                rn1_dq,
+                HIDDEN,
+                qkv_sc,
+                a8_mode == 2 || a8_mode == 3,
+            );
+            let qk_flat = add_val(
+                &mut g,
+                &format!("{lp}_qk"),
+                DataType::Float16,
+                &[1, seq, (Q_HEADS + KV_HEADS) * HEAD_DIM],
+            );
+            let v_flat = add_val(
+                &mut g,
+                &format!("{lp}_vf"),
+                DataType::Float16,
+                &[1, seq, KV_HEADS * HEAD_DIM],
+            );
+            let mut sp_qkv = Node::new(
+                NodeId(0),
+                "Split",
+                vec![Some(qkv_out)],
+                vec![qk_flat, v_flat],
+            );
+            sp_qkv.attributes.insert("axis".into(), Attribute::Int(2));
+            g.insert_node(sp_qkv);
+            (qk_flat, v_flat)
+        };
 
-        // Split `[QK(1024), V(128)]` along axis 2.
-        let qk_flat = add_val(
-            &mut g,
-            &format!("{lp}_qk"),
-            DataType::Float16,
-            &[1, seq, (Q_HEADS + KV_HEADS) * HEAD_DIM],
-        );
-        let v_flat = add_val(
-            &mut g,
-            &format!("{lp}_vf"),
-            DataType::Float16,
-            &[1, seq, KV_HEADS * HEAD_DIM],
-        );
-        let mut sp_qkv = Node::new(
-            NodeId(0),
-            "Split",
-            vec![Some(qkv_out)],
-            vec![qk_flat, v_flat],
-        );
-        sp_qkv.attributes.insert("axis".into(), Attribute::Int(2));
-        g.insert_node(sp_qkv);
-
-        // 3. ONE Matrix RoPE MatMul rotating all 16 heads (`14 Q + 2 K`) simultaneously!
+        // 3. Combined `[14 Q + 2 K]` RoPE (either single-tensor elementwise `[1, 16, 1, 64]`
+        //    with 32× fewer FLOPs, or `MatRoPE` `[1, 16, 64] @ R[64, 64]`).
         let (q_gqa, k_rot, nk_t, vt) = if seq == 1 {
-            let qk_3d = add_val(
-                &mut g,
-                &format!("{lp}_qk3"),
-                DataType::Float16,
-                &[1, Q_HEADS + KV_HEADS, HEAD_DIM],
-            );
-            g.insert_node(Node::new(
-                NodeId(0),
-                "Reshape",
-                vec![Some(qk_flat)],
-                vec![qk_3d],
-            ));
-            let qk_rot = add_val(
-                &mut g,
-                &format!("{lp}_qkr"),
-                DataType::Float16,
-                &[1, Q_HEADS + KV_HEADS, HEAD_DIM],
-            );
-            g.insert_node(Node::new(
-                NodeId(0),
-                "MatMul",
-                vec![Some(qk_3d), Some(rope_mat)],
-                vec![qk_rot],
-            ));
+            let qk_rot = if use_elem_rope {
+                let qk_4d = add_val(
+                    &mut g,
+                    &format!("{lp}_qk4"),
+                    DataType::Float16,
+                    &[1, Q_HEADS + KV_HEADS, 1, HEAD_DIM],
+                );
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "Reshape",
+                    vec![Some(qk_flat)],
+                    vec![qk_4d],
+                ));
+                let hshp = &[1, Q_HEADS + KV_HEADS, 1, HEAD_DIM / 2];
+                let x1 = add_val(&mut g, &format!("{lp}_rx1"), DataType::Float16, hshp);
+                let x2 = add_val(&mut g, &format!("{lp}_rx2"), DataType::Float16, hshp);
+                let mut sp = Node::new(NodeId(0), "Split", vec![Some(qk_4d)], vec![x1, x2]);
+                sp.attributes.insert("axis".into(), Attribute::Int(3));
+                g.insert_node(sp);
+                let x1c = add_val(&mut g, &format!("{lp}_rx1c"), DataType::Float16, hshp);
+                let x2s = add_val(&mut g, &format!("{lp}_rx2s"), DataType::Float16, hshp);
+                let x2c = add_val(&mut g, &format!("{lp}_rx2c"), DataType::Float16, hshp);
+                let x1s = add_val(&mut g, &format!("{lp}_rx1s"), DataType::Float16, hshp);
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "Mul",
+                    vec![Some(x1), Some(cos_in)],
+                    vec![x1c],
+                ));
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "Mul",
+                    vec![Some(x2), Some(sin_in)],
+                    vec![x2s],
+                ));
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "Mul",
+                    vec![Some(x2), Some(cos_in)],
+                    vec![x2c],
+                ));
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "Mul",
+                    vec![Some(x1), Some(sin_in)],
+                    vec![x1s],
+                ));
+                let r1 = add_val(&mut g, &format!("{lp}_rr1"), DataType::Float16, hshp);
+                let r2 = add_val(&mut g, &format!("{lp}_rr2"), DataType::Float16, hshp);
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "Sub",
+                    vec![Some(x1c), Some(x2s)],
+                    vec![r1],
+                ));
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "Add",
+                    vec![Some(x2c), Some(x1s)],
+                    vec![r2],
+                ));
+                let rot4 = add_val(
+                    &mut g,
+                    &format!("{lp}_qkr4"),
+                    DataType::Float16,
+                    &[1, Q_HEADS + KV_HEADS, 1, HEAD_DIM],
+                );
+                let mut cat = Node::new(NodeId(0), "Concat", vec![Some(r1), Some(r2)], vec![rot4]);
+                cat.attributes.insert("axis".into(), Attribute::Int(3));
+                g.insert_node(cat);
+                let rot3 = add_val(
+                    &mut g,
+                    &format!("{lp}_qkr"),
+                    DataType::Float16,
+                    &[1, Q_HEADS + KV_HEADS, HEAD_DIM],
+                );
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "Reshape",
+                    vec![Some(rot4)],
+                    vec![rot3],
+                ));
+                rot3
+            } else {
+                let qk_3d = add_val(
+                    &mut g,
+                    &format!("{lp}_qk3"),
+                    DataType::Float16,
+                    &[1, Q_HEADS + KV_HEADS, HEAD_DIM],
+                );
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "Reshape",
+                    vec![Some(qk_flat)],
+                    vec![qk_3d],
+                ));
+                let qk_rot = add_val(
+                    &mut g,
+                    &format!("{lp}_qkr"),
+                    DataType::Float16,
+                    &[1, Q_HEADS + KV_HEADS, HEAD_DIM],
+                );
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "MatMul",
+                    vec![Some(qk_3d), Some(rope_mat)],
+                    vec![qk_rot],
+                ));
+                qk_rot
+            };
 
             let q_rot = add_val(
                 &mut g,
@@ -1610,7 +1815,7 @@ fn build_qwen25_fused_body_graph(
         }
         let ctx_dq = if weight_only_fp16 {
             ctx_flat16
-        } else if a8_mode == 2 {
+        } else if o_u8 || a8_mode == 2 {
             add_qdq_u8(
                 &mut g,
                 &format!("{lp}_ctx_qdq"),
@@ -1640,7 +1845,7 @@ fn build_qwen25_fused_body_graph(
             ctx_dq,
             HIDDEN,
             scales_map[&format!("{lp}_o")],
-            a8_mode == 2,
+            o_u8 || a8_mode == 2,
         );
         let r1_raw = add_val(
             &mut g,
@@ -1654,8 +1859,16 @@ fn build_qwen25_fused_body_graph(
             vec![Some(h), Some(o_out)],
             vec![r1_raw],
         ));
-        let r1 = if weight_only_fp16 {
+        let r1 = if weight_only_fp16 || smart_a8 {
             r1_raw
+        } else if pure_a8 {
+            add_qdq_u8(
+                &mut g,
+                &format!("{lp}_r1_qdq"),
+                r1_raw,
+                &[1, seq, HIDDEN],
+                scales_map[&format!("{lp}_r1")],
+            )
         } else {
             add_qdq_u16(
                 &mut g,
@@ -1666,7 +1879,7 @@ fn build_qwen25_fused_body_graph(
             )
         };
 
-        // 6. FFN RMSNorm + ONE fused GateUp `[1, seq, 896] @ [896, 9728]` -> u16 Split -> u16 SwiGLU -> down!
+        // 6. FFN RMSNorm + Gate / Up / SwiGLU / Down.
         let rn2_w = add_init(
             &mut g,
             &format!("{lp}_rn2_w"),
@@ -1692,7 +1905,7 @@ fn build_qwen25_fused_body_graph(
         g.insert_node(rn2);
         let rn2_dq = if weight_only_fp16 {
             rn2_out
-        } else if a8_mode >= 1 {
+        } else if ffn_u8 || (a8_mode >= 1 && !smart_a8 && !ffn_smart_a8) {
             add_qdq_u8(
                 &mut g,
                 &format!("{lp}_rn2_qdq"),
@@ -1712,210 +1925,389 @@ fn build_qwen25_fused_body_graph(
 
         let g_sc = scales_map[&format!("{lp}_g")];
         let u_sc = scales_map[&format!("{lp}_u")];
+        let g_min = -(g_sc.zp as f32) * g_sc.scale;
+        let g_max = (65535.0 - g_sc.zp as f32) * g_sc.scale;
+        let u_min = -(u_sc.zp as f32) * u_sc.scale;
+        let u_max = (65535.0 - u_sc.zp as f32) * u_sc.scale;
+        let gu_min = g_min.min(u_min).min(0.0);
+        let gu_max = g_max.max(u_max).max(0.0);
+        let gu_span = (gu_max - gu_min).max(1e-6);
         let gu_sc = ActScale {
-            scale: g_sc.scale.max(u_sc.scale),
-            zp: 32768,
+            scale: gu_span / 65535.0,
+            zp: ((-gu_min) / (gu_span / 65535.0))
+                .round()
+                .clamp(0.0, 65535.0) as u16,
         };
         let gn = format!("blk.{l}.ffn_gate.weight");
         let un = format!("blk.{l}.ffn_up.weight");
-        let gu_out = add_fused_linear(
-            &mut g,
-            &[&gn, &un],
-            &[INTER, INTER],
-            &[1.0, 1.0],
-            None,
-            &format!("{lp}_gu"),
-            rn2_dq,
-            HIDDEN,
-            gu_sc,
-            a8_mode >= 1,
-        );
-        let gate_raw = add_val(
-            &mut g,
-            &format!("{lp}_gsp"),
-            DataType::Float16,
-            &[1, seq, INTER],
-        );
-        let up_raw = add_val(
-            &mut g,
-            &format!("{lp}_usp"),
-            DataType::Float16,
-            &[1, seq, INTER],
-        );
-        let mut sp_gu = Node::new(
-            NodeId(0),
-            "Split",
-            vec![Some(gu_out)],
-            vec![gate_raw, up_raw],
-        );
-        sp_gu.attributes.insert("axis".into(), Attribute::Int(2));
-        g.insert_node(sp_gu);
 
-        let act_dq = if weight_only_fp16 {
-            let silu = add_val(
+        let act_dq = if unfuse_gu {
+            // Unfused Gate & Up: avoids the 9,728-wide `Split` VTCM stall on HTP v73 and
+            // gives each projection its own exact calibrated scale!
+            let gu_u8 = ffn_u8 || (a8_mode >= 1 && !smart_a8);
+            let gate_out = add_fused_linear(
                 &mut g,
-                &format!("{lp}_silu"),
-                DataType::Float16,
-                &[1, seq, INTER],
+                &[&gn],
+                &[INTER],
+                &[1.0],
+                None,
+                &format!("{lp}_gate"),
+                rn2_dq,
+                HIDDEN,
+                g_sc,
+                gu_u8,
             );
-            g.insert_node(Node::new(
-                NodeId(0),
-                "Silu",
-                vec![Some(gate_raw)],
-                vec![silu],
-            ));
-            let sw = add_val(
+            let up_out = add_fused_linear(
                 &mut g,
-                &format!("{lp}_sw"),
-                DataType::Float16,
-                &[1, seq, INTER],
+                &[&un],
+                &[INTER],
+                &[1.0],
+                None,
+                &format!("{lp}_up"),
+                rn2_dq,
+                HIDDEN,
+                u_sc,
+                gu_u8,
             );
-            g.insert_node(Node::new(
-                NodeId(0),
-                "Mul",
-                vec![Some(silu), Some(up_raw)],
-                vec![sw],
-            ));
-            sw
-        } else if a8_mode == 1 || a8_mode == 2 {
-            let gate_q = add_qdq_u8(
-                &mut g,
-                &format!("{lp}_gq"),
-                gate_raw,
-                &[1, seq, INTER],
-                gu_sc,
-            );
-            let up_q = add_qdq_u8(&mut g, &format!("{lp}_uq"), up_raw, &[1, seq, INTER], gu_sc);
-            let sig = add_val(
-                &mut g,
-                &format!("{lp}_sig"),
-                DataType::Float16,
-                &[1, seq, INTER],
-            );
-            g.insert_node(Node::new(
-                NodeId(0),
-                "Sigmoid",
-                vec![Some(gate_q)],
-                vec![sig],
-            ));
-            let sig_q = add_qdq_u8(
-                &mut g,
-                &format!("{lp}_sigq"),
-                sig,
-                &[1, seq, INTER],
-                ActScale {
-                    scale: 1.0 / 65535.0,
-                    zp: 0,
-                },
-            );
-            let silu = add_val(
-                &mut g,
-                &format!("{lp}_silu"),
-                DataType::Float16,
-                &[1, seq, INTER],
-            );
-            g.insert_node(Node::new(
-                NodeId(0),
-                "Mul",
-                vec![Some(gate_q), Some(sig_q)],
-                vec![silu],
-            ));
-            let silu_q = add_qdq_u8(
-                &mut g,
-                &format!("{lp}_siluq"),
-                silu,
-                &[1, seq, INTER],
-                gu_sc,
-            );
-            let sw = add_val(
-                &mut g,
-                &format!("{lp}_sw"),
-                DataType::Float16,
-                &[1, seq, INTER],
-            );
-            g.insert_node(Node::new(
-                NodeId(0),
-                "Mul",
-                vec![Some(silu_q), Some(up_q)],
-                vec![sw],
-            ));
-            add_qdq_u8(
-                &mut g,
-                &format!("{lp}_actq"),
-                sw,
-                &[1, seq, INTER],
-                scales_map[&format!("{lp}_act")],
-            )
+            if weight_only_fp16 {
+                let silu = add_val(
+                    &mut g,
+                    &format!("{lp}_silu"),
+                    DataType::Float16,
+                    &[1, seq, INTER],
+                );
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "Silu",
+                    vec![Some(gate_out)],
+                    vec![silu],
+                ));
+                let sw = add_val(
+                    &mut g,
+                    &format!("{lp}_sw"),
+                    DataType::Float16,
+                    &[1, seq, INTER],
+                );
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "Mul",
+                    vec![Some(silu), Some(up_out)],
+                    vec![sw],
+                ));
+                sw
+            } else if ffn_u8 || a8_mode == 1 || a8_mode == 2 {
+                let sig = add_val(
+                    &mut g,
+                    &format!("{lp}_sig"),
+                    DataType::Float16,
+                    &[1, seq, INTER],
+                );
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "Sigmoid",
+                    vec![Some(gate_out)],
+                    vec![sig],
+                ));
+                let sig_q = add_qdq_u8(
+                    &mut g,
+                    &format!("{lp}_sigq"),
+                    sig,
+                    &[1, seq, INTER],
+                    ActScale {
+                        scale: 1.0 / 65535.0,
+                        zp: 0,
+                    },
+                );
+                let silu = add_val(
+                    &mut g,
+                    &format!("{lp}_silu"),
+                    DataType::Float16,
+                    &[1, seq, INTER],
+                );
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "Mul",
+                    vec![Some(gate_out), Some(sig_q)],
+                    vec![silu],
+                ));
+                let silu_q =
+                    add_qdq_u8(&mut g, &format!("{lp}_siluq"), silu, &[1, seq, INTER], g_sc);
+                let sw = add_val(
+                    &mut g,
+                    &format!("{lp}_sw"),
+                    DataType::Float16,
+                    &[1, seq, INTER],
+                );
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "Mul",
+                    vec![Some(silu_q), Some(up_out)],
+                    vec![sw],
+                ));
+                add_qdq_u8(
+                    &mut g,
+                    &format!("{lp}_actq"),
+                    sw,
+                    &[1, seq, INTER],
+                    scales_map[&format!("{lp}_act")],
+                )
+            } else {
+                let sig = add_val(
+                    &mut g,
+                    &format!("{lp}_sig"),
+                    DataType::Float16,
+                    &[1, seq, INTER],
+                );
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "Sigmoid",
+                    vec![Some(gate_out)],
+                    vec![sig],
+                ));
+                let sig_q = add_qdq_u16(
+                    &mut g,
+                    &format!("{lp}_sigq"),
+                    sig,
+                    &[1, seq, INTER],
+                    ActScale {
+                        scale: 1.0 / 65535.0,
+                        zp: 0,
+                    },
+                );
+                let silu = add_val(
+                    &mut g,
+                    &format!("{lp}_silu"),
+                    DataType::Float16,
+                    &[1, seq, INTER],
+                );
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "Mul",
+                    vec![Some(gate_out), Some(sig_q)],
+                    vec![silu],
+                ));
+                let silu_q =
+                    add_qdq_u16(&mut g, &format!("{lp}_siluq"), silu, &[1, seq, INTER], g_sc);
+                let sw = add_val(
+                    &mut g,
+                    &format!("{lp}_sw"),
+                    DataType::Float16,
+                    &[1, seq, INTER],
+                );
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "Mul",
+                    vec![Some(silu_q), Some(up_out)],
+                    vec![sw],
+                ));
+                add_qdq_u16(
+                    &mut g,
+                    &format!("{lp}_actq"),
+                    sw,
+                    &[1, seq, INTER],
+                    scales_map[&format!("{lp}_act")],
+                )
+            }
         } else {
-            // `a8_mode == 0` or `a8_mode == 3`: keep SwiGLU & down_proj in full 16-bit `UFIXED_POINT_16`!
-            let gate_q = add_qdq_u16(
+            let gu_u8 = ffn_u8 || (a8_mode >= 1 && !smart_a8 && !ffn_smart_a8);
+            let gu_out = add_fused_linear(
                 &mut g,
-                &format!("{lp}_gq"),
-                gate_raw,
-                &[1, seq, INTER],
+                &[&gn, &un],
+                &[INTER, INTER],
+                &[1.0, 1.0],
+                None,
+                &format!("{lp}_gu"),
+                rn2_dq,
+                HIDDEN,
                 gu_sc,
+                gu_u8,
             );
-            let up_q = add_qdq_u16(&mut g, &format!("{lp}_uq"), up_raw, &[1, seq, INTER], gu_sc);
-            let sig = add_val(
+            let gate_raw = add_val(
                 &mut g,
-                &format!("{lp}_sig"),
+                &format!("{lp}_gsp"),
                 DataType::Float16,
                 &[1, seq, INTER],
             );
-            g.insert_node(Node::new(
-                NodeId(0),
-                "Sigmoid",
-                vec![Some(gate_q)],
-                vec![sig],
-            ));
-            let sig_q = add_qdq_u16(
+            let up_raw = add_val(
                 &mut g,
-                &format!("{lp}_sigq"),
-                sig,
-                &[1, seq, INTER],
-                ActScale {
-                    scale: 1.0 / 65535.0,
-                    zp: 0,
-                },
-            );
-            let silu = add_val(
-                &mut g,
-                &format!("{lp}_silu"),
+                &format!("{lp}_usp"),
                 DataType::Float16,
                 &[1, seq, INTER],
             );
-            g.insert_node(Node::new(
+            let mut sp_gu = Node::new(
                 NodeId(0),
-                "Mul",
-                vec![Some(gate_q), Some(sig_q)],
-                vec![silu],
-            ));
-            let silu_q = add_qdq_u16(
-                &mut g,
-                &format!("{lp}_siluq"),
-                silu,
-                &[1, seq, INTER],
-                gu_sc,
+                "Split",
+                vec![Some(gu_out)],
+                vec![gate_raw, up_raw],
             );
-            let sw = add_val(
-                &mut g,
-                &format!("{lp}_sw"),
-                DataType::Float16,
-                &[1, seq, INTER],
-            );
-            g.insert_node(Node::new(
-                NodeId(0),
-                "Mul",
-                vec![Some(silu_q), Some(up_q)],
-                vec![sw],
-            ));
-            add_qdq_u16(
-                &mut g,
-                &format!("{lp}_actq"),
-                sw,
-                &[1, seq, INTER],
-                scales_map[&format!("{lp}_act")],
-            )
+            sp_gu.attributes.insert("axis".into(), Attribute::Int(2));
+            g.insert_node(sp_gu);
+            if weight_only_fp16 {
+                let silu = add_val(
+                    &mut g,
+                    &format!("{lp}_silu"),
+                    DataType::Float16,
+                    &[1, seq, INTER],
+                );
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "Silu",
+                    vec![Some(gate_raw)],
+                    vec![silu],
+                ));
+                let sw = add_val(
+                    &mut g,
+                    &format!("{lp}_sw"),
+                    DataType::Float16,
+                    &[1, seq, INTER],
+                );
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "Mul",
+                    vec![Some(silu), Some(up_raw)],
+                    vec![sw],
+                ));
+                sw
+            } else if gu_u8 {
+                let gate_q = add_qdq_u8(
+                    &mut g,
+                    &format!("{lp}_gq"),
+                    gate_raw,
+                    &[1, seq, INTER],
+                    gu_sc,
+                );
+                let up_q = add_qdq_u8(&mut g, &format!("{lp}_uq"), up_raw, &[1, seq, INTER], gu_sc);
+                let sig = add_val(
+                    &mut g,
+                    &format!("{lp}_sig"),
+                    DataType::Float16,
+                    &[1, seq, INTER],
+                );
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "Sigmoid",
+                    vec![Some(gate_q)],
+                    vec![sig],
+                ));
+                let sig_q = add_qdq_u8(
+                    &mut g,
+                    &format!("{lp}_sigq"),
+                    sig,
+                    &[1, seq, INTER],
+                    ActScale {
+                        scale: 1.0 / 65535.0,
+                        zp: 0,
+                    },
+                );
+                let silu = add_val(
+                    &mut g,
+                    &format!("{lp}_silu"),
+                    DataType::Float16,
+                    &[1, seq, INTER],
+                );
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "Mul",
+                    vec![Some(gate_q), Some(sig_q)],
+                    vec![silu],
+                ));
+                let silu_q = add_qdq_u8(
+                    &mut g,
+                    &format!("{lp}_siluq"),
+                    silu,
+                    &[1, seq, INTER],
+                    gu_sc,
+                );
+                let sw = add_val(
+                    &mut g,
+                    &format!("{lp}_sw"),
+                    DataType::Float16,
+                    &[1, seq, INTER],
+                );
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "Mul",
+                    vec![Some(silu_q), Some(up_q)],
+                    vec![sw],
+                ));
+                add_qdq_u8(
+                    &mut g,
+                    &format!("{lp}_actq"),
+                    sw,
+                    &[1, seq, INTER],
+                    scales_map[&format!("{lp}_act")],
+                )
+            } else {
+                let gate_q = add_qdq_u16(
+                    &mut g,
+                    &format!("{lp}_gq"),
+                    gate_raw,
+                    &[1, seq, INTER],
+                    gu_sc,
+                );
+                let up_q =
+                    add_qdq_u16(&mut g, &format!("{lp}_uq"), up_raw, &[1, seq, INTER], gu_sc);
+                let sig = add_val(
+                    &mut g,
+                    &format!("{lp}_sig"),
+                    DataType::Float16,
+                    &[1, seq, INTER],
+                );
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "Sigmoid",
+                    vec![Some(gate_q)],
+                    vec![sig],
+                ));
+                let sig_q = add_qdq_u16(
+                    &mut g,
+                    &format!("{lp}_sigq"),
+                    sig,
+                    &[1, seq, INTER],
+                    ActScale {
+                        scale: 1.0 / 65535.0,
+                        zp: 0,
+                    },
+                );
+                let silu = add_val(
+                    &mut g,
+                    &format!("{lp}_silu"),
+                    DataType::Float16,
+                    &[1, seq, INTER],
+                );
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "Mul",
+                    vec![Some(gate_q), Some(sig_q)],
+                    vec![silu],
+                ));
+                let silu_q = add_qdq_u16(
+                    &mut g,
+                    &format!("{lp}_siluq"),
+                    silu,
+                    &[1, seq, INTER],
+                    gu_sc,
+                );
+                let sw = add_val(
+                    &mut g,
+                    &format!("{lp}_sw"),
+                    DataType::Float16,
+                    &[1, seq, INTER],
+                );
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "Mul",
+                    vec![Some(silu_q), Some(up_q)],
+                    vec![sw],
+                ));
+                add_qdq_u16(
+                    &mut g,
+                    &format!("{lp}_actq"),
+                    sw,
+                    &[1, seq, INTER],
+                    scales_map[&format!("{lp}_act")],
+                )
+            }
         };
 
         let dn = format!("blk.{l}.ffn_down.weight");
@@ -1929,7 +2321,7 @@ fn build_qwen25_fused_body_graph(
             act_dq,
             INTER,
             scales_map[&format!("{lp}_d")],
-            a8_mode == 1 || a8_mode == 2,
+            ffn_u8 || a8_mode == 1 || a8_mode == 2,
         );
         let r2_raw = add_val(
             &mut g,
@@ -1943,8 +2335,16 @@ fn build_qwen25_fused_body_graph(
             vec![Some(r1), Some(down_out)],
             vec![r2_raw],
         ));
-        h = if weight_only_fp16 {
+        h = if weight_only_fp16 || smart_a8 {
             r2_raw
+        } else if pure_a8 {
+            add_qdq_u8(
+                &mut g,
+                &format!("{lp}_r2_qdq"),
+                r2_raw,
+                &[1, seq, HIDDEN],
+                scales_map[&format!("{lp}_r2")],
+            )
         } else {
             add_qdq_u16(
                 &mut g,
@@ -2007,8 +2407,51 @@ fn build_qwen25_fused_body_graph(
     cat_nv.attributes.insert("axis".into(), Attribute::Int(0));
     g.insert_node(cat_nv);
 
-    g.set_inputs(vec![hidden_in, rope_mat, attn_mask, past_k_all, past_v_all]);
-    g.set_outputs(vec![hidden_out, new_k_all, new_v_all]);
+    let primary_out = if include_npu_lm_head && seq == 1 {
+        let fn_dq = add_qdq_u16(
+            &mut g,
+            "final_rn_qdq",
+            hidden_out,
+            &[1, 1, HIDDEN],
+            scales_map.get("final_rn").copied().unwrap_or(ActScale {
+                scale: 20.0 / 65535.0,
+                zp: 32768,
+            }),
+        );
+        let logits_sc = scales_map.get("logits").copied().unwrap_or(ActScale {
+            scale: 64.0 / 65535.0,
+            zp: 32768,
+        });
+        let logits = add_fused_linear(
+            &mut g,
+            &["token_embd.weight"],
+            &[VOCAB_SIZE],
+            &[1.0],
+            None,
+            "lm_head",
+            fn_dq,
+            HIDDEN,
+            logits_sc,
+            false,
+        );
+        let top_tok = add_val(&mut g, "next_tok", DataType::Int32, &[1, 1]);
+        let mut am = Node::new(NodeId(0), "ArgMax", vec![Some(logits)], vec![top_tok]);
+        am.attributes.insert("axis".into(), Attribute::Int(-1));
+        am.attributes.insert("keepdims".into(), Attribute::Int(0));
+        g.insert_node(am);
+        top_tok
+    } else {
+        hidden_out
+    };
+
+    if use_elem_rope && seq == 1 {
+        g.set_inputs(vec![
+            hidden_in, cos_in, sin_in, attn_mask, past_k_all, past_v_all,
+        ]);
+    } else {
+        g.set_inputs(vec![hidden_in, rope_mat, attn_mask, past_k_all, past_v_all]);
+    }
+    g.set_outputs(vec![primary_out, new_k_all, new_v_all]);
     g
 }
 
@@ -2031,9 +2474,15 @@ fn htp_real_hardware_qwen25_05b_fused_fast_benchmark() {
     let kv_cap: usize = std::env::var("QNN_BENCH_KV_CAP")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(256);
+        .unwrap_or(128);
     let gqa_2matmul = std::env::var("QNN_BENCH_GQA2").as_deref() != Ok("0");
     let ar64_fp16 = std::env::var("QNN_BENCH_AR64_FP16").as_deref() != Ok("0");
+    let unfuse_gu = std::env::var("QNN_BENCH_UNFUSE_GU").as_deref() == Ok("1");
+    let npu_lm_head = std::env::var("QNN_BENCH_NPU_LM_HEAD").as_deref() == Ok("1");
+    let rpc_lat_us: u32 = std::env::var("QNN_BENCH_RPC_LAT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(10);
     let a8_mode: u8 = std::env::var("QNN_BENCH_A8")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -2060,7 +2509,16 @@ fn htp_real_hardware_qwen25_05b_fused_fast_benchmark() {
             .ok()
             .and_then(|s| s.parse().ok());
         h.enable_dlbc = std::env::var("QNN_BENCH_DLBC").as_deref() != Ok("0");
-        h.rpc_control_latency_us = 100;
+        h.enable_slc_allocator = std::env::var("QNN_BENCH_SLC").as_deref() == Ok("1");
+        h.enable_vtcm_retention = std::env::var("QNN_BENCH_VTCM_RET").as_deref() == Ok("1");
+        h.enable_cached_weights = std::env::var("QNN_BENCH_CACHED_W").as_deref() == Ok("1");
+        h.hmx_timeout_interval_us = std::env::var("QNN_BENCH_HMX_TO")
+            .ok()
+            .and_then(|s| s.parse().ok());
+        h.ddr_perf_mode = std::env::var("QNN_BENCH_DDR_PERF")
+            .ok()
+            .and_then(|s| s.parse().ok());
+        h.rpc_control_latency_us = rpc_lat_us;
         h.rpc_polling_time_us = 9999;
     });
     let runtime = QnnRuntime::new(cfg).expect("init HTP");
@@ -2074,11 +2532,22 @@ fn htp_real_hardware_qwen25_05b_fused_fast_benchmark() {
         ar64_fp16,
         gqa_2matmul,
         a8_mode,
+        unfuse_gu,
+        false,
     );
-    let g_ar1 =
-        build_qwen25_fused_body_graph(&gguf, &scales_map, 1, kv_cap, false, gqa_2matmul, a8_mode);
+    let g_ar1 = build_qwen25_fused_body_graph(
+        &gguf,
+        &scales_map,
+        1,
+        kv_cap,
+        false,
+        gqa_2matmul,
+        a8_mode,
+        unfuse_gu,
+        npu_lm_head,
+    );
     println!(
-        "=== Fused QKV+GateUp+MatRoPE Qwen2.5-0.5B (kv_cap={kv_cap}, gqa2={gqa_2matmul}, ar64_fp16={ar64_fp16}, a8={a8_mode}) ==="
+        "=== Qwen2.5-0.5B (kv_cap={kv_cap}, gqa2={gqa_2matmul}, ar64_fp16={ar64_fp16}, unfuse_gu={unfuse_gu}, npu_lm_head={npu_lm_head}, rpc_lat={rpc_lat_us}us, a8={a8_mode}) ==="
     );
     println!(
         "Graphs: AR-64={} nodes, AR-1={} nodes",
@@ -2254,16 +2723,70 @@ fn htp_real_hardware_qwen25_05b_fused_fast_benchmark() {
     for _ in 0..3 {
         let _ = lm_head.argmax(&last_h);
     }
-    let (first_tok, _) = lm_head.argmax(&last_h);
+    let (first_tok, first_val) = lm_head.argmax(&last_h);
+    // Exact CPU f32 Q4_0 argmax sanity check on `last_h` (runs once, < 5 ms).
+    let (ref_tok, ref_val) = {
+        let nb = HIDDEN / 32;
+        let mut best_id = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for row in 0..VOCAB_SIZE {
+            let r_src = &emb_q4_0[row * nb * 18..(row + 1) * nb * 18];
+            let mut acc = 0.0f32;
+            for b in 0..nb {
+                let blk = &r_src[b * 18..(b + 1) * 18];
+                let d = half::f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                let mut sum = 0.0f32;
+                for j in 0..16 {
+                    let byte = blk[2 + j];
+                    sum += (((byte & 0x0F) as i8 - 8) as f32) * last_h[b * 32 + j]
+                        + (((byte >> 4) as i8 - 8) as f32) * last_h[b * 32 + 16 + j];
+                }
+                acc += sum * d;
+            }
+            if acc > best_v {
+                best_v = acc;
+                best_id = row;
+            }
+        }
+        (best_id, best_v)
+    };
+    println!(
+        "[first_tok check] FastLmHead={first_tok:?} ({:?}, {first_val:.2}) vs exact_f32={ref_tok:?} ({:?}, {ref_val:.2}) | last_h[0..4]={:?}",
+        gguf.decode_tokens(&[first_tok]),
+        gguf.decode_tokens(&[ref_tok]),
+        &last_h[..4]
+    );
 
+    let use_elem_rope = std::env::var("QNN_BENCH_ELEM_ROPE").as_deref() == Ok("1");
+    let fill_cos_sin_1 = |pos: usize, cos_b: &mut [u8], sin_b: &mut [u8]| {
+        let half_d = HEAD_DIM / 2;
+        for i in 0..half_d {
+            let freq = 1.0 / ROPE_THETA.powf((2 * i) as f64 / HEAD_DIM as f64);
+            let angle = (pos as f64) * freq;
+            cos_b[i * 2..i * 2 + 2]
+                .copy_from_slice(&half::f16::from_f32(angle.cos() as f32).to_le_bytes());
+            sin_b[i * 2..i * 2 + 2]
+                .copy_from_slice(&half::f16::from_f32(angle.sin() as f32).to_le_bytes());
+        }
+    };
     let mut hidden_1 = vec![0u8; HIDDEN * 2];
     let mut rope_1 = vec![0u8; HEAD_DIM * HEAD_DIM * 2];
+    let mut cos_1 = vec![0u8; HEAD_DIM];
+    let mut sin_1 = vec![0u8; HEAD_DIM];
     let mut mask_1 = vec![0u8; (kv_cap + 1) * 2];
-    let mut out_1 = vec![0u8; HIDDEN * 2];
+    let mut out_1 = if npu_lm_head {
+        vec![0u8; 4]
+    } else {
+        vec![0u8; HIDDEN * 2]
+    };
     let mut nk_1 = vec![0u8; N_LAYERS * KV_HEADS * HEAD_DIM * 2];
     let mut nv_1 = vec![0u8; N_LAYERS * KV_HEADS * HEAD_DIM * 2];
 
-    fill_rope_mat_f16(prompt_len, 1, &mut rope_1);
+    if use_elem_rope {
+        fill_cos_sin_1(prompt_len, &mut cos_1, &mut sin_1);
+    } else {
+        fill_rope_mat_f16(prompt_len, 1, &mut rope_1);
+    }
     for c in 0..(kv_cap + 1) {
         let val = if c < prompt_len || c == kv_cap {
             zero_f16
@@ -2273,12 +2796,21 @@ fn htp_real_hardware_qwen25_05b_fused_fast_benchmark() {
         mask_1[c * 2..c * 2 + 2].copy_from_slice(&val);
     }
     for _ in 0..5 {
-        run_ar1
-            .execute_raw(
-                &[&hidden_1, &rope_1, &mask_1, &past_k, &past_v],
-                &mut [&mut out_1, &mut nk_1, &mut nv_1],
-            )
-            .unwrap();
+        if use_elem_rope {
+            run_ar1
+                .execute_raw(
+                    &[&hidden_1, &cos_1, &sin_1, &mask_1, &past_k, &past_v],
+                    &mut [&mut out_1, &mut nk_1, &mut nv_1],
+                )
+                .unwrap();
+        } else {
+            run_ar1
+                .execute_raw(
+                    &[&hidden_1, &rope_1, &mask_1, &past_k, &past_v],
+                    &mut [&mut out_1, &mut nk_1, &mut nv_1],
+                )
+                .unwrap();
+        }
     }
 
     let gen_steps = 64usize;
@@ -2298,7 +2830,11 @@ fn htp_real_hardware_qwen25_05b_fused_fast_benchmark() {
         for (j, &v) in emb_tmp.iter().enumerate() {
             hidden_1[j * 2..j * 2 + 2].copy_from_slice(&half::f16::from_f32(v).to_le_bytes());
         }
-        fill_rope_mat_f16(pos, 1, &mut rope_1);
+        if use_elem_rope {
+            fill_cos_sin_1(pos, &mut cos_1, &mut sin_1);
+        } else {
+            fill_rope_mat_f16(pos, 1, &mut rope_1);
+        }
         for c in 0..(kv_cap + 1) {
             let val = if c < pos || c == kv_cap {
                 zero_f16
@@ -2310,12 +2846,21 @@ fn htp_real_hardware_qwen25_05b_fused_fast_benchmark() {
         emb_ms += t0.elapsed().as_secs_f64() * 1e3;
 
         let t1 = Instant::now();
-        run_ar1
-            .execute_raw(
-                &[&hidden_1, &rope_1, &mask_1, &past_k, &past_v],
-                &mut [&mut out_1, &mut nk_1, &mut nv_1],
-            )
-            .unwrap();
+        if use_elem_rope {
+            run_ar1
+                .execute_raw(
+                    &[&hidden_1, &cos_1, &sin_1, &mask_1, &past_k, &past_v],
+                    &mut [&mut out_1, &mut nk_1, &mut nv_1],
+                )
+                .unwrap();
+        } else {
+            run_ar1
+                .execute_raw(
+                    &[&hidden_1, &rope_1, &mask_1, &past_k, &past_v],
+                    &mut [&mut out_1, &mut nk_1, &mut nv_1],
+                )
+                .unwrap();
+        }
         npu_ms += t1.elapsed().as_secs_f64() * 1e3;
 
         let t2 = Instant::now();
@@ -2339,10 +2884,14 @@ fn htp_real_hardware_qwen25_05b_fused_fast_benchmark() {
         kv_ms += t2.elapsed().as_secs_f64() * 1e3;
 
         let t3 = Instant::now();
-        for i in 0..HIDDEN {
-            last_h[i] = half::f16::from_le_bytes([out_1[i * 2], out_1[i * 2 + 1]]).to_f32();
-        }
-        let (next_tok, _) = lm_head.argmax(&last_h);
+        let next_tok = if npu_lm_head {
+            u32::from_le_bytes(out_1[..4].try_into().unwrap()) as usize
+        } else {
+            for i in 0..HIDDEN {
+                last_h[i] = half::f16::from_le_bytes([out_1[i * 2], out_1[i * 2 + 1]]).to_f32();
+            }
+            lm_head.argmax(&last_h).0
+        };
         lm_ms += t3.elapsed().as_secs_f64() * 1e3;
 
         generated.push(next_tok);

@@ -1277,33 +1277,100 @@ pub fn try_lower_qdq_residual_at_quantize(
             consumed.push(b_dq_id);
         }
 
+        let a_tensor = LoweredTensor::OnnxValue {
+            value_id: a_q,
+            data_type: a_dt,
+            dims: a_dims.clone(),
+            quant: a_enc.clone(),
+        };
+        let b_tensor = LoweredTensor::OnnxValue {
+            value_id: b_q,
+            data_type: b_dt,
+            dims: b_dims.clone(),
+            quant: b_enc.clone(),
+        };
+        let out_tensor = LoweredTensor::OnnxValue {
+            value_id: out_q,
+            data_type: o_dt,
+            dims: o_dims,
+            quant: o_enc,
+        };
+
+        // When one operand is `UFIXED_POINT_8` and the other + output are `UFIXED_POINT_16`
+        // (mixed-precision A8/A16 transformer residual path), insert a single native QNN
+        // `Convert` op (`u8 -> u16`, exact lossless widening) so HTP keeps the residual add
+        // completely inside fixed-point VTCM with zero FP16 round-trip!
+        let mut ops = Vec::with_capacity(2);
+        let (eff_a, eff_b) = if a_dt != b_dt
+            && o_dt == crate::ffi::QNN_DATATYPE_UFIXED_POINT_16
+            && ((a_dt == crate::ffi::QNN_DATATYPE_UFIXED_POINT_8
+                && b_dt == crate::ffi::QNN_DATATYPE_UFIXED_POINT_16)
+                || (b_dt == crate::ffi::QNN_DATATYPE_UFIXED_POINT_8
+                    && a_dt == crate::ffi::QNN_DATATYPE_UFIXED_POINT_16))
+        {
+            let widen_u8_to_u16 = |enc: &QuantEncoding| -> QuantEncoding {
+                match *enc {
+                    QuantEncoding::ScaleOffset { scale, offset } => {
+                        // Exact power-of-two IEEE-754 exponent shift (`scale / 256.0`, `offset * 256`)
+                        // avoids mantissa rounding drift; fall back to original encoding if subnormal.
+                        let shifted = scale * (1.0f32 / 256.0);
+                        if shifted.is_normal() && offset.checked_mul(256).is_some() {
+                            QuantEncoding::ScaleOffset {
+                                scale: shifted,
+                                offset: offset * 256,
+                            }
+                        } else {
+                            QuantEncoding::ScaleOffset { scale, offset }
+                        }
+                    }
+                    _ => enc.clone(),
+                }
+            };
+            if a_dt == crate::ffi::QNN_DATATYPE_UFIXED_POINT_8 {
+                let wide = LoweredTensor::Internal {
+                    name: format!("qnn_{}_cvt_a_u16", res_id.0),
+                    data_type: crate::ffi::QNN_DATATYPE_UFIXED_POINT_16,
+                    dims: a_dims,
+                    quant: widen_u8_to_u16(&a_enc),
+                };
+                ops.push(LoweredQnnOp {
+                    name: format!("qnn_{}_Qdq_ConvertA", res_id.0),
+                    qnn_op_type: "Convert",
+                    params: Vec::new(),
+                    inputs: vec![a_tensor],
+                    outputs: vec![wide.clone()],
+                });
+                (wide, b_tensor)
+            } else {
+                let wide = LoweredTensor::Internal {
+                    name: format!("qnn_{}_cvt_b_u16", res_id.0),
+                    data_type: crate::ffi::QNN_DATATYPE_UFIXED_POINT_16,
+                    dims: b_dims,
+                    quant: widen_u8_to_u16(&b_enc),
+                };
+                ops.push(LoweredQnnOp {
+                    name: format!("qnn_{}_Qdq_ConvertB", res_id.0),
+                    qnn_op_type: "Convert",
+                    params: Vec::new(),
+                    inputs: vec![b_tensor],
+                    outputs: vec![wide.clone()],
+                });
+                (a_tensor, wide)
+            }
+        } else {
+            (a_tensor, b_tensor)
+        };
+
+        ops.push(LoweredQnnOp {
+            name: format!("qnn_{}_Qdq_{qnn_op_type}", res_id.0),
+            qnn_op_type,
+            params: Vec::new(),
+            inputs: vec![eff_a, eff_b],
+            outputs: vec![out_tensor],
+        });
         let unit = LoweredUnit {
             consumed_nodes: consumed,
-            ops: vec![LoweredQnnOp {
-                name: format!("qnn_{}_Qdq_{qnn_op_type}", res_id.0),
-                qnn_op_type,
-                params: Vec::new(),
-                inputs: vec![
-                    LoweredTensor::OnnxValue {
-                        value_id: a_q,
-                        data_type: a_dt,
-                        dims: a_dims,
-                        quant: a_enc,
-                    },
-                    LoweredTensor::OnnxValue {
-                        value_id: b_q,
-                        data_type: b_dt,
-                        dims: b_dims,
-                        quant: b_enc,
-                    },
-                ],
-                outputs: vec![LoweredTensor::OnnxValue {
-                    value_id: out_q,
-                    data_type: o_dt,
-                    dims: o_dims,
-                    quant: o_enc,
-                }],
-            }],
+            ops,
         };
         return Some(validate_lowered_unit(runtime, graph, resolver, &unit).map(|()| unit));
     }

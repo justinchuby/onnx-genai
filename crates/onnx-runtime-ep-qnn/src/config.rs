@@ -133,6 +133,17 @@ pub struct HtpConfig {
     pub weights_packing: bool,
     /// Enable HTP advanced activation fusion (`QNN_HTP_GRAPH_CONFIG_OPTION_ADVANCED_ACTIVATION_FUSION`).
     pub advanced_activation_fusion: bool,
+    /// Enable HTP System-Level Cache (SLC) allocator (`QNN_HTP_GRAPH_OPTIMIZATION_TYPE_ENABLE_SLC_ALLOCATOR`).
+    pub enable_slc_allocator: bool,
+    /// Retain VTCM allocations across graph executions (`QNN_HTP_GRAPH_OPTIMIZATION_TYPE_ENABLE_VTCM_RETENTION`).
+    pub enable_vtcm_retention: bool,
+    /// Keep weights cached across graph executions (`QNN_HTP_GRAPH_OPTIMIZATION_TYPE_ENABLE_CACHED_WEIGHTS`).
+    pub enable_cached_weights: bool,
+    /// Optional HMX idle power-gating timeout in microseconds (e.g., `100_000` keeps HMX warm
+    /// across consecutive decode steps).
+    pub hmx_timeout_interval_us: Option<u32>,
+    /// Optional DDR performance mode (`QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DDR_PERF_MODE`).
+    pub ddr_perf_mode: Option<u32>,
     /// Attempt `rpcmem` zero-copy shared memory registration (`QnnMem_register`) for graph I/O.
     /// Gracefully falls back to `QNN_TENSORMEMTYPE_RAW` when `rpcmem` is absent.
     pub enable_rpcmem_zero_copy: bool,
@@ -157,6 +168,11 @@ impl Default for HtpConfig {
             enable_dlbc_weights: false,
             weights_packing: false,
             advanced_activation_fusion: false,
+            enable_slc_allocator: false,
+            enable_vtcm_retention: false,
+            enable_cached_weights: false,
+            hmx_timeout_interval_us: None,
+            ddr_perf_mode: None,
             enable_rpcmem_zero_copy: true,
             rpc_control_latency_us: 100,
             rpc_polling_time_us:

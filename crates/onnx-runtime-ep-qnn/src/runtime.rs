@@ -253,6 +253,8 @@ impl QnnRuntime {
                 initial_mode,
                 config.htp.rpc_control_latency_us,
                 config.htp.rpc_polling_time_us,
+                config.htp.hmx_timeout_interval_us,
+                config.htp.ddr_perf_mode,
             )
         } else {
             None
@@ -362,6 +364,8 @@ impl QnnRuntime {
                 mode,
                 self.config.htp.rpc_control_latency_us,
                 self.config.htp.rpc_polling_time_us,
+                self.config.htp.hmx_timeout_interval_us,
+                self.config.htp.ddr_perf_mode,
             );
             if applied {
                 *mode_guard = mode;
@@ -375,6 +379,8 @@ impl QnnRuntime {
             mode,
             self.config.htp.rpc_control_latency_us,
             self.config.htp.rpc_polling_time_us,
+            self.config.htp.hmx_timeout_interval_us,
+            self.config.htp.ddr_perf_mode,
         );
         let ok = new_vote.is_some();
         if ok {
@@ -555,6 +561,14 @@ impl Drop for QnnRuntime {
     }
 }
 
+/// Boundary tensor metadata for one graph inside a serialized QNN context binary.
+#[derive(Clone, Debug)]
+pub struct ContextGraphMetadata {
+    pub name: String,
+    pub inputs: Vec<crate::shared_context::IoTensorSpec>,
+    pub outputs: Vec<crate::shared_context::IoTensorSpec>,
+}
+
 /// Metadata extracted from a serialized QNN context binary via `QnnSystemContext`.
 #[derive(Clone, Debug)]
 pub struct ContextBinaryMetadata {
@@ -565,6 +579,7 @@ pub struct ContextBinaryMetadata {
     pub soc_version: Option<String>,
     pub num_context_tensors: u32,
     pub graph_names: Vec<String>,
+    pub graphs: Vec<ContextGraphMetadata>,
 }
 
 impl PartialEq for ContextBinaryMetadata {
@@ -726,25 +741,196 @@ fn inspect_binary_with_system(
         }
     };
 
+    let parse_tensor_specs = |ptr: *mut crate::ffi::Qnn_Tensor_t,
+                              count: u32|
+     -> Result<Vec<crate::shared_context::IoTensorSpec>> {
+        let mut specs = Vec::new();
+        if ptr.is_null() {
+            return Ok(specs);
+        }
+        for j in 0..count as usize {
+            // SAFETY: `ptr.add(j)` points to element `j` owned by `handle`. Read only the
+            // initialized header/metadata fields via `addr_of!` so optional fields like
+            // `Qnn_TensorV2_t::isProduced` (which QNN may leave uninitialized) are never read.
+            let t_ptr = unsafe { ptr.add(j) };
+            let version = unsafe { std::ptr::addr_of!((*t_ptr).version).read() };
+            let (id, name_ptr, dtype, rank, dims_ptr, qparams) = match version {
+                crate::ffi::QNN_TENSOR_VERSION_1 => unsafe {
+                    let v1_ptr = std::ptr::addr_of!((*t_ptr).__bindgen_anon_1.v1);
+                    (
+                        std::ptr::addr_of!((*v1_ptr).id).read(),
+                        std::ptr::addr_of!((*v1_ptr).name).read(),
+                        std::ptr::addr_of!((*v1_ptr).dataType).read(),
+                        std::ptr::addr_of!((*v1_ptr).rank).read(),
+                        std::ptr::addr_of!((*v1_ptr).dimensions).read(),
+                        std::ptr::addr_of!((*v1_ptr).quantizeParams).read(),
+                    )
+                },
+                crate::ffi::QNN_TENSOR_VERSION_2 => unsafe {
+                    let v2_ptr = std::ptr::addr_of!((*t_ptr).__bindgen_anon_1.v2);
+                    (
+                        std::ptr::addr_of!((*v2_ptr).id).read(),
+                        std::ptr::addr_of!((*v2_ptr).name).read(),
+                        std::ptr::addr_of!((*v2_ptr).dataType).read(),
+                        std::ptr::addr_of!((*v2_ptr).rank).read(),
+                        std::ptr::addr_of!((*v2_ptr).dimensions).read(),
+                        std::ptr::addr_of!((*v2_ptr).quantizeParams).read(),
+                    )
+                },
+                other => {
+                    return Err(QnnError::ApiFailed {
+                        backend,
+                        operation: "QnnSystemContext_getMetadata",
+                        raw_handle: 0,
+                        code: 0,
+                        category: "QNN_SYSTEM_ERROR",
+                        detail: format!(
+                            "unsupported Qnn_Tensor_t version {other} in graph metadata"
+                        ),
+                    });
+                }
+            };
+            let qnn_name = cstr_opt(name_ptr).unwrap_or_default();
+            let dims = if !dims_ptr.is_null() && rank > 0 {
+                // SAFETY: `dims_ptr` points to `rank` u32s owned by `handle`.
+                unsafe { std::slice::from_raw_parts(dims_ptr, rank as usize) }.to_vec()
+            } else {
+                Vec::new()
+            };
+            let quant = match qparams.quantizationEncoding {
+                crate::ffi::QNN_QUANTIZATION_ENCODING_UNDEFINED => {
+                    crate::shared_context::QuantEncoding::None
+                }
+                crate::ffi::QNN_QUANTIZATION_ENCODING_SCALE_OFFSET => {
+                    // SAFETY: tag verified as `SCALE_OFFSET`.
+                    let so = unsafe { qparams.__bindgen_anon_1.scaleOffsetEncoding };
+                    crate::shared_context::QuantEncoding::ScaleOffset {
+                        scale: so.scale,
+                        offset: so.offset,
+                    }
+                }
+                crate::ffi::QNN_QUANTIZATION_ENCODING_AXIS_SCALE_OFFSET => {
+                    // SAFETY: tag verified as `AXIS_SCALE_OFFSET`.
+                    let ax = unsafe { qparams.__bindgen_anon_1.axisScaleOffsetEncoding };
+                    let entries = if !ax.scaleOffset.is_null() && ax.numScaleOffsets > 0 {
+                        // SAFETY: `ax.scaleOffset` has `ax.numScaleOffsets` elements owned by `handle`.
+                        unsafe {
+                            std::slice::from_raw_parts(ax.scaleOffset, ax.numScaleOffsets as usize)
+                        }
+                        .iter()
+                        .map(|so| (so.scale, so.offset))
+                        .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    crate::shared_context::QuantEncoding::AxisScaleOffset {
+                        axis: ax.axis,
+                        scale_offsets: entries,
+                    }
+                }
+                other => {
+                    return Err(QnnError::ApiFailed {
+                        backend,
+                        operation: "QnnSystemContext_getMetadata",
+                        raw_handle: 0,
+                        code: 0,
+                        category: "QNN_SYSTEM_ERROR",
+                        detail: format!(
+                            "unsupported quantization encoding {other} on graph I/O tensor '{qnn_name}'"
+                        ),
+                    });
+                }
+            };
+            let mut elem_count = 1usize;
+            for &d in &dims {
+                let d_usize = usize::try_from(d).map_err(|_| QnnError::InvalidConfig {
+                    field: "graph_io.dims",
+                    reason: format!("dimension {d} overflows usize on tensor '{qnn_name}'"),
+                })?;
+                elem_count =
+                    elem_count
+                        .checked_mul(d_usize)
+                        .ok_or_else(|| QnnError::InvalidConfig {
+                            field: "graph_io.dims",
+                            reason: format!(
+                                "element count overflow for dims {dims:?} on tensor '{qnn_name}'"
+                            ),
+                        })?;
+            }
+            let byte_len =
+                crate::ffi::qnn_dtype_storage_bytes(dtype, elem_count).ok_or_else(|| {
+                    QnnError::InvalidConfig {
+                        field: "graph_io.dataType",
+                        reason: format!(
+                            "unsupported QNN dtype 0x{dtype:x} on graph I/O tensor '{qnn_name}'"
+                        ),
+                    }
+                })?;
+            specs.push(crate::shared_context::IoTensorSpec {
+                onnx_name: qnn_name.clone(),
+                qnn_name,
+                qnn_id: id,
+                data_type: dtype,
+                dims,
+                quant,
+                byte_len,
+            });
+        }
+        Ok(specs)
+    };
+
     let mut graph_names = Vec::with_capacity(num_graphs as usize);
+    let mut graphs = Vec::with_capacity(num_graphs as usize);
     if !graphs_ptr.is_null() {
         for i in 0..num_graphs as usize {
             // SAFETY: `graphs_ptr` has `num_graphs` elements owned by `handle`.
             let g: QnnSystemContext_GraphInfo_t = unsafe { *graphs_ptr.add(i) };
-            let name_ptr = match g.version {
+            let (name_ptr, n_in, p_in, n_out, p_out) = match g.version {
                 QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_1 => unsafe {
-                    g.__bindgen_anon_1.graphInfoV1.graphName
+                    let v = g.__bindgen_anon_1.graphInfoV1;
+                    (
+                        v.graphName,
+                        v.numGraphInputs,
+                        v.graphInputs,
+                        v.numGraphOutputs,
+                        v.graphOutputs,
+                    )
                 },
                 QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_2 => unsafe {
-                    g.__bindgen_anon_1.graphInfoV2.graphName
+                    let v = g.__bindgen_anon_1.graphInfoV2;
+                    (
+                        v.graphName,
+                        v.numGraphInputs,
+                        v.graphInputs,
+                        v.numGraphOutputs,
+                        v.graphOutputs,
+                    )
                 },
                 QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_3 => unsafe {
-                    g.__bindgen_anon_1.graphInfoV3.graphName
+                    let v = g.__bindgen_anon_1.graphInfoV3;
+                    (
+                        v.graphName,
+                        v.numGraphInputs,
+                        v.graphInputs,
+                        v.numGraphOutputs,
+                        v.graphOutputs,
+                    )
                 },
-                _ => std::ptr::null(),
+                _ => (
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                ),
             };
             if let Some(name) = cstr_opt(name_ptr) {
-                graph_names.push(name);
+                graph_names.push(name.clone());
+                graphs.push(ContextGraphMetadata {
+                    name,
+                    inputs: parse_tensor_specs(p_in, n_in)?,
+                    outputs: parse_tensor_specs(p_out, n_out)?,
+                });
             }
         }
     }
@@ -757,6 +943,7 @@ fn inspect_binary_with_system(
         soc_version: cstr_opt(soc_ptr),
         num_context_tensors: num_ctx_tensors,
         graph_names,
+        graphs,
     })
 }
 
@@ -834,6 +1021,8 @@ fn configure_htp_perf_infrastructure(
     mode: HtpPerformanceMode,
     rpc_control_latency_us: u32,
     rpc_polling_time_us: u32,
+    hmx_timeout_interval_us: Option<u32>,
+    ddr_perf_mode: Option<u32>,
 ) -> Option<HtpPerfVote> {
     if mode == HtpPerformanceMode::Disabled {
         return None;
@@ -869,6 +1058,8 @@ fn configure_htp_perf_infrastructure(
         mode,
         rpc_control_latency_us,
         rpc_polling_time_us,
+        hmx_timeout_interval_us,
+        ddr_perf_mode,
     );
     let vote = HtpPerfVote {
         perf_infra,
@@ -890,6 +1081,8 @@ fn apply_htp_power_profile(
     mode: HtpPerformanceMode,
     rpc_control_latency_us: u32,
     rpc_polling_time_us: u32,
+    hmx_timeout_interval_us: Option<u32>,
+    ddr_perf_mode: Option<u32>,
 ) -> bool {
     let Some(set_power) = perf_infra.setPowerConfig else {
         return false;
@@ -906,11 +1099,11 @@ fn apply_htp_power_profile(
             setSleepDisable: 1,
             sleepDisable: 1,
             setBusParams: 1,
-            busVoltageCornerMin: DCVS_VOLTAGE_VCORNER_TURBO_PLUS,
+            busVoltageCornerMin: DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER,
             busVoltageCornerTarget: DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER,
             busVoltageCornerMax: DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER,
             setCoreParams: 1,
-            coreVoltageCornerMin: DCVS_VOLTAGE_VCORNER_TURBO_PLUS,
+            coreVoltageCornerMin: DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER,
             coreVoltageCornerTarget: DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER,
             coreVoltageCornerMax: DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER,
         },
@@ -1014,22 +1207,25 @@ fn apply_htp_power_profile(
     };
 
     // SAFETY: all power config structs live on the stack for the synchronous `setPowerConfig` call.
+    let mut effective_dcvs_cfg = dcvs_cfg;
     let mut status = unsafe { set_power(power_config_id, configs.as_mut_ptr()) };
     if status != QNN_SUCCESS && matches!(mode, HtpPerformanceMode::Burst) {
         // Older HTP architectures cap at `TURBO_PLUS` rather than `MAX_VOLTAGE_CORNER`.
         let mut fallback_dcvs = dcvs;
+        fallback_dcvs.busVoltageCornerMin = DCVS_VOLTAGE_VCORNER_TURBO_PLUS;
         fallback_dcvs.busVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_TURBO_PLUS;
         fallback_dcvs.busVoltageCornerMax = DCVS_VOLTAGE_VCORNER_TURBO_PLUS;
+        fallback_dcvs.coreVoltageCornerMin = DCVS_VOLTAGE_VCORNER_TURBO_PLUS;
         fallback_dcvs.coreVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_TURBO_PLUS;
         fallback_dcvs.coreVoltageCornerMax = DCVS_VOLTAGE_VCORNER_TURBO_PLUS;
-        let fallback_cfg = QnnHtpPerfInfrastructure_PowerConfig_t {
+        effective_dcvs_cfg = QnnHtpPerfInfrastructure_PowerConfig_t {
             option: QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3,
             __bindgen_anon_1: QnnHtpPerfInfrastructure_PowerConfig_t__bindgen_ty_1 {
                 dcvsV3Config: fallback_dcvs,
             },
         };
         let mut fallback_configs: [*const QnnHtpPerfInfrastructure_PowerConfig_t; 4] = [
-            &fallback_cfg,
+            &effective_dcvs_cfg,
             &rpc_latency_cfg,
             &rpc_polling_cfg,
             std::ptr::null(),
@@ -1042,6 +1238,60 @@ fn apply_htp_power_profile(
             "QnnHtpPerfInfrastructure setPowerConfig returned non-success; continuing with default clocks"
         );
         return false;
+    }
+    // Best-effort optional HMX timeout and DDR perf mode votes (applied separately so older
+    // HTP architectures that reject either option still keep the core DCVS v3 vote intact).
+    if let Some(hmx_us) = hmx_timeout_interval_us
+        && matches!(
+            mode,
+            HtpPerformanceMode::Burst | HtpPerformanceMode::SustainedHighPerformance
+        )
+    {
+        let hmx_cfg = QnnHtpPerfInfrastructure_PowerConfig_t {
+            option:
+                crate::ffi::QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_HMX_TIMEOUT_INTERVAL_US,
+            __bindgen_anon_1: QnnHtpPerfInfrastructure_PowerConfig_t__bindgen_ty_1 {
+                hmxTimeoutIntervalUsConfig: hmx_us,
+            },
+        };
+        let mut opt_cfgs: [*const QnnHtpPerfInfrastructure_PowerConfig_t; 2] =
+            [&hmx_cfg, std::ptr::null()];
+        let hmx_status = unsafe { set_power(power_config_id, opt_cfgs.as_mut_ptr()) };
+        if hmx_status != QNN_SUCCESS {
+            tracing::debug!(
+                status = hmx_status & 0xFFFF,
+                hmx_us,
+                "QnnHtpPerfInfrastructure rejected optional HMX timeout config"
+            );
+        }
+    }
+    if let Some(ddr_mode) = ddr_perf_mode
+        && matches!(
+            mode,
+            HtpPerformanceMode::Burst | HtpPerformanceMode::SustainedHighPerformance
+        )
+    {
+        let ddr_cfg = QnnHtpPerfInfrastructure_PowerConfig_t {
+            option: crate::ffi::QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DDR_PERF_MODE,
+            __bindgen_anon_1: QnnHtpPerfInfrastructure_PowerConfig_t__bindgen_ty_1 {
+                ddrPerfModeConfig: ddr_mode,
+            },
+        };
+        // QAIRT requires the active DCVS v3 config alongside `DDR_PERF_MODE`.
+        let mut opt_cfgs: [*const QnnHtpPerfInfrastructure_PowerConfig_t; 4] = [
+            &effective_dcvs_cfg,
+            &rpc_polling_cfg,
+            &ddr_cfg,
+            std::ptr::null(),
+        ];
+        let ddr_status = unsafe { set_power(power_config_id, opt_cfgs.as_mut_ptr()) };
+        if ddr_status != QNN_SUCCESS {
+            tracing::debug!(
+                status = ddr_status & 0xFFFF,
+                ddr_mode,
+                "QnnHtpPerfInfrastructure rejected optional DDR perf mode config"
+            );
+        }
     }
     true
 }
