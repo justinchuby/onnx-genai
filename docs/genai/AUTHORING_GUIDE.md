@@ -301,6 +301,29 @@ Always list every state cell that must roll back together in `rollback_state`
 and link coupled hybrid groups (e.g., attention KV + SSM + causal conv) via
 `capabilities.cascade`.
 
+### Supporting Continuous Batching & Speculative Decoding ON/OFF in One Package
+
+One ONNX artifact and one `inference_metadata.yaml` can run with both features
+enabled or disabled at runtime (including per request):
+
+- **Continuous batching (ON / OFF)**: Declare symbolic `batch` dimensions with
+  `batch_layout: { kind: request_aligned, axis: 0 }` and a `serving` block
+  (`active`, `done`, `accepted_len`, `state_service.groups`). Never encode
+  batching enablement in metadata — the runtime switches the same loop between
+  `IterationPolicy::SingleToken` (off) and `IterationPolicy::ContinuousBatch`
+  (on).
+- **Speculative decoding (ON / OFF)**: Keep `pipeline.workflow` as the ordinary
+  target autoregressive decoder loop (with `capabilities.rollback_positions`,
+  `snapshot`, and `cascade` on its `state_service` groups), register the
+  proposer under `components`, and declare compatibility under top-level
+  `speculative:`. Because `speculative:` declares compatibility and rollback
+  bounds rather than mandatory enablement, the runtime runs plain decoding
+  (`SpeculativeMode::None` / `IterationPolicy::SingleToken`) when off and
+  speculative verification (`IterationPolicy::SpeculativeBlock`) when on.
+- **Avoid hardwiring `proposer -> verifier` into root `steps`** if you want
+  speculation toggleable off; keep the root workflow as the standard target loop
+  (or expose the standalone target loop under `pipeline.additional_workflows`).
+
 ---
 
 ## 6. Generating Metadata Programmatically (Rust Builder API)
