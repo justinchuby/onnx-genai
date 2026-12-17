@@ -60,6 +60,7 @@ __device__ float op_celu(float v, float alpha, float unused) {
     return fmaxf(v, 0.0f) + fminf(0.0f, alpha * (expf(v / alpha) - 1.0f));
 }
 __device__ float op_swish(float v, float alpha, float unused) {
+    if (alpha > 0.0f && isinf(v) && v < 0.0f) return 0.0f;
     const float z = alpha * v;
     float s;
     if (z >= 0.0f) {

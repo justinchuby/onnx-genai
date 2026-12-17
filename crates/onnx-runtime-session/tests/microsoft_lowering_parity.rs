@@ -375,7 +375,7 @@ fn parity_norms_layernorm_simplified_skip_and_skip_simplified() {
         );
     }
 
-    // 3. com.microsoft::SkipLayerNormalization (with beta, bias, mean, inv, sum; default eps=1e-12)
+    // 3. com.microsoft::SkipLayerNormalization (with explicit epsilon, beta, bias, mean, inv, sum)
     {
         let mut g = Graph::new();
         g.set_opset_import("", 14);
@@ -395,11 +395,13 @@ fn parity_norms_layernorm_simplified_skip_and_skip_simplified() {
         for v in [y, m, iv, sum] {
             g.add_output(v);
         }
+        let mut attrs = HashMap::new();
+        attrs.insert("epsilon".into(), Attribute::Float(1e-5));
         g.insert_node(contrib_node(
             "SkipLayerNormalization",
             vec![Some(x), Some(skip), Some(gamma), Some(beta), Some(bias)],
             vec![Some(y), Some(m), Some(iv), Some(sum)],
-            HashMap::new(),
+            attrs,
         ));
         assert_lowering_parity(
             "SkipLayerNormalization",
@@ -870,4 +872,242 @@ fn ep_context_export_preserves_single_opset_on_opset17_contrib_silu() {
     assert_eq!(exported, temp);
     assert!(temp.exists());
     let _ = std::fs::remove_file(&temp);
+}
+
+#[test]
+fn fp16_skip_norms_preserve_fp32_intermediate_residual_precision() {
+    // FP16 X=[2048, 2048], skip=[1, 0], bias=[-2048, -2048]:
+    // In FP16, 2048 + 1 rounds back to 2048, giving sum=[0, 0].
+    // Legacy FP32 accumulation produces sum=[1, 0], which must be preserved.
+    let x_t = tensor_f16(&[1, 2], &[2048.0, 2048.0]);
+    let skip_t = tensor_f16(&[1, 2], &[1.0, 0.0]);
+    let gamma_t = tensor_f16(&[2], &[1.0, 1.0]);
+    let beta_t = tensor_f16(&[2], &[0.0, 0.0]);
+    let bias_t = tensor_f16(&[2], &[-2048.0, -2048.0]);
+
+    for (op_name, has_beta) in [
+        ("SkipLayerNormalization", true),
+        ("SkipSimplifiedLayerNormalization", false),
+    ] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 23);
+        g.set_opset_import(MICROSOFT_DOMAIN, 1);
+        let x = g.create_named_value("x", DataType::Float16, static_shape([1, 2]));
+        let skip = g.create_named_value("skip", DataType::Float16, static_shape([1, 2]));
+        let gamma = g.create_named_value("gamma", DataType::Float16, static_shape([2]));
+        let bias = g.create_named_value("bias", DataType::Float16, static_shape([2]));
+        let y = g.create_named_value("y", DataType::Float16, static_shape([1, 2]));
+        let sum = g.create_named_value("sum", DataType::Float16, static_shape([1, 2]));
+        let mut inputs = vec![Some(x), Some(skip), Some(gamma)];
+        let mut feeds: Vec<(&str, &Tensor)> =
+            vec![("x", &x_t), ("skip", &skip_t), ("gamma", &gamma_t)];
+        for v in [x, skip, gamma] {
+            g.add_input(v);
+        }
+        if has_beta {
+            let beta = g.create_named_value("beta", DataType::Float16, static_shape([2]));
+            g.add_input(beta);
+            inputs.push(Some(beta));
+            feeds.push(("beta", &beta_t));
+        }
+        g.add_input(bias);
+        inputs.push(Some(bias));
+        feeds.push(("bias", &bias_t));
+        g.add_output(y);
+        g.add_output(sum);
+        let mut attrs = HashMap::new();
+        attrs.insert("epsilon".into(), Attribute::Float(1e-5));
+        g.insert_node(contrib_node(
+            op_name,
+            inputs,
+            vec![Some(y), None, None, Some(sum)],
+            attrs,
+        ));
+
+        let mut session = InferenceSession::from_graph(g).unwrap();
+        let out = session.run(&feeds).unwrap();
+        assert_eq!(
+            to_f64_vec(&out[1]),
+            vec![1.0, 0.0],
+            "{op_name}: FP16 residual sum must preserve FP32 accumulation precision"
+        );
+    }
+}
+
+#[test]
+fn scaled_silu_fp16_preserves_exact_fp32_scale_product_bits() {
+    // Bitwise contract: FP16 X=5.625, FP32 scale=1.70183 -> round_f16(5.625 * 1.70183) = 9.5703125
+    // -> Swish(9.5703125) = 9.5703125 (0x48c9), NOT 9.578125 (0x48ca) from pre-rounding scale to f16.
+    let mut g = Graph::new();
+    g.set_opset_import("", 17);
+    g.set_opset_import(MICROSOFT_DOMAIN, 1);
+    let x = g.create_named_value("x", DataType::Float16, static_shape([1]));
+    let scale = g.create_named_value("scale", DataType::Float32, Shape::new());
+    let y = g.create_named_value("y", DataType::Float16, static_shape([1]));
+    g.add_input(x);
+    g.add_input(scale);
+    g.add_output(y);
+    g.insert_node(contrib_node(
+        "ScaledSiLU",
+        vec![Some(x), Some(scale)],
+        vec![Some(y)],
+        HashMap::new(),
+    ));
+
+    let mut session = InferenceSession::from_graph(g).unwrap();
+    assert_eq!(count_msft(session.graph()), 0);
+    let x_t = tensor_f16(&[1], &[5.625]);
+    let s_t = Tensor::from_f32(&[], &[1.70183]).unwrap();
+    let out = session.run(&[("x", &x_t), ("scale", &s_t)]).unwrap();
+    let want = tensor_f16(&[1], &[9.5703125]);
+    assert_eq!(out[0].as_bytes(), want.as_bytes());
+}
+
+#[test]
+fn quick_gelu_infinities_match_legacy_across_positive_zero_and_negative_alpha() {
+    let vals = [f32::NEG_INFINITY, f32::INFINITY, f32::NAN, -1.0, 0.0, 1.0];
+    let x_t = Tensor::from_f32(&[6], &vals).unwrap();
+
+    for (alpha, expect_lowered) in [(1.702f32, true), (0.0f32, false), (-1.0f32, false)] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 17);
+        g.set_opset_import(MICROSOFT_DOMAIN, 1);
+        let x = g.create_named_value("x", DataType::Float32, static_shape([6]));
+        let y = g.create_named_value("y", DataType::Float32, static_shape([6]));
+        g.add_input(x);
+        g.add_output(y);
+        let mut attrs = HashMap::new();
+        attrs.insert("alpha".into(), Attribute::Float(alpha));
+        g.insert_node(contrib_node(
+            "QuickGelu",
+            vec![Some(x)],
+            vec![Some(y)],
+            attrs,
+        ));
+
+        let bytes = encode_model(&Model::new(&g)).unwrap();
+        let mut legacy = InferenceSession::builder()
+            .model_bytes(bytes.clone())
+            .option("optimization", "none")
+            .build()
+            .unwrap();
+        let expected = legacy.run(&[("x", &x_t)]).unwrap();
+
+        let mut opt = InferenceSession::builder()
+            .model_bytes(bytes)
+            .build()
+            .unwrap();
+        if expect_lowered {
+            assert_eq!(count_msft(opt.graph()), 0, "alpha={alpha} should lower");
+        } else {
+            assert_eq!(
+                count_msft(opt.graph()),
+                1,
+                "alpha={alpha} must stay unlowered"
+            );
+        }
+        let actual = opt.run(&[("x", &x_t)]).unwrap();
+        let av = actual[0].to_vec_f32();
+        let ev = expected[0].to_vec_f32();
+        for (i, (&a, &e)) in av.iter().zip(&ev).enumerate() {
+            if e.is_nan() {
+                assert!(a.is_nan(), "alpha={alpha} idx={i}: expected NaN, got {a}");
+            } else if e.is_infinite() {
+                assert_eq!(a, e, "alpha={alpha} idx={i}: infinity mismatch");
+            } else {
+                assert!((a - e).abs() <= 1e-6, "alpha={alpha} idx={i}: {a} != {e}");
+            }
+        }
+    }
+}
+
+#[test]
+fn simplified_norm_stash_type_10_does_not_overflow_fp32_inputs() {
+    // FP32 [256, 256]: 256^2 = 65536 overflows FP16 (max 65504) if lowered to
+    // standard RMSNormalization(stash_type=10). Legacy CPU SimplifiedLayerNormalization
+    // ignores stash_type=10 and accumulates in FP32, producing finite [1.0, 1.0].
+    let mut g = Graph::new();
+    g.set_opset_import("", 23);
+    g.set_opset_import(MICROSOFT_DOMAIN, 1);
+    let x = g.create_named_value("x", DataType::Float32, static_shape([1, 2]));
+    let s = g.create_named_value("s", DataType::Float32, static_shape([2]));
+    let y = g.create_named_value("y", DataType::Float32, static_shape([1, 2]));
+    g.add_input(x);
+    g.add_input(s);
+    g.add_output(y);
+    let mut attrs = HashMap::new();
+    attrs.insert("stash_type".into(), Attribute::Int(10));
+    g.insert_node(contrib_node(
+        "SimplifiedLayerNormalization",
+        vec![Some(x), Some(s)],
+        vec![Some(y)],
+        attrs,
+    ));
+
+    let mut session = InferenceSession::from_graph(g).unwrap();
+    assert_eq!(count_msft(session.graph()), 1);
+    let x_t = Tensor::from_f32(&[1, 2], &[256.0, 256.0]).unwrap();
+    let s_t = Tensor::from_f32(&[2], &[1.0, 1.0]).unwrap();
+    let out = session.run(&[("x", &x_t), ("s", &s_t)]).unwrap();
+    let vals = out[0].to_vec_f32();
+    assert!(
+        vals.iter().all(|v| v.is_finite() && (v - 1.0).abs() < 1e-4),
+        "{vals:?}"
+    );
+}
+
+#[test]
+fn linear_attention_v_num_heads_mismatch_preserves_legacy_state_geometry() {
+    // Legacy com.microsoft::LinearAttention ignores positive v_num_heads != kv_num_heads
+    // (keeping state head count == kv_num_heads = 2), whereas opset-29 would change
+    // state head count to v_num_heads = 4. Ensure it stays unlowered and matches legacy.
+    let mut g = Graph::new();
+    g.set_opset_import("", 17);
+    g.set_opset_import(MICROSOFT_DOMAIN, 1);
+    let q = g.create_named_value("q", DataType::Float32, static_shape([1, 2, 4]));
+    let k = g.create_named_value("k", DataType::Float32, static_shape([1, 2, 4]));
+    let v = g.create_named_value("v", DataType::Float32, static_shape([1, 2, 4]));
+    let past = g.create_named_value("past", DataType::Float32, static_shape([1, 2, 2, 2]));
+    let y = g.create_named_value("y", DataType::Float32, static_shape([1, 2, 4]));
+    let present = g.create_named_value("present", DataType::Float32, static_shape([1, 2, 2, 2]));
+    for val in [q, k, v, past] {
+        g.add_input(val);
+    }
+    g.add_output(y);
+    g.add_output(present);
+    let mut attrs = HashMap::new();
+    attrs.insert("q_num_heads".into(), Attribute::Int(2));
+    attrs.insert("kv_num_heads".into(), Attribute::Int(2));
+    attrs.insert("v_num_heads".into(), Attribute::Int(4));
+    attrs.insert("update_rule".into(), Attribute::String("linear".into()));
+    g.insert_node(contrib_node(
+        "LinearAttention",
+        vec![Some(q), Some(k), Some(v), Some(past)],
+        vec![Some(y), Some(present)],
+        attrs,
+    ));
+
+    let q_t =
+        Tensor::from_f32(&[1, 2, 4], &[0.5, -0.25, 0.75, 0.1, -0.5, 0.25, 0.3, -0.2]).unwrap();
+    let k_t = Tensor::from_f32(&[1, 2, 4], &[0.2, 0.4, -0.3, 0.6, 0.1, -0.5, 0.2, 0.3]).unwrap();
+    let v_t = Tensor::from_f32(&[1, 2, 4], &[1.0, 2.0, -1.0, 0.5, 0.25, -0.75, 1.5, -0.5]).unwrap();
+    let past_t =
+        Tensor::from_f32(&[1, 2, 2, 2], &[0.1, 0.2, 0.3, 0.4, -0.1, -0.2, 0.5, 0.6]).unwrap();
+    let feeds = [("q", &q_t), ("k", &k_t), ("v", &v_t), ("past", &past_t)];
+
+    let bytes = encode_model(&Model::new(&g)).unwrap();
+    let mut legacy = InferenceSession::builder()
+        .model_bytes(bytes.clone())
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let expected = legacy.run(&feeds).unwrap();
+
+    let mut opt = InferenceSession::builder()
+        .model_bytes(bytes)
+        .build()
+        .unwrap();
+    assert_eq!(count_msft(opt.graph()), 1);
+    let actual = opt.run(&feeds).unwrap();
+    assert_close("LinearAttention(v_num_heads!=kv)", &actual, &expected, 1e-6);
 }

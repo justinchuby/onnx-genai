@@ -110,6 +110,7 @@ impl OptimizationPass for MicrosoftDomainLowering {
     fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> Result<()> {
         let contrib_opset = graph.opset_imports().get(MICROSOFT_DOMAIN).copied();
         let initial_default_opset = graph.opset_imports().get("").copied();
+        let captured = collect_captured_values(graph);
         let mut highest_emitted: u64 = 0;
         let mut emitted = HashSet::new();
         let mut changed = false;
@@ -145,6 +146,7 @@ impl OptimizationPass for MicrosoftDomainLowering {
                     id,
                     initial_default_opset,
                     OPSET_GELU,
+                    &captured,
                     &mut emitted,
                     lower_gelu,
                 ),
@@ -153,6 +155,7 @@ impl OptimizationPass for MicrosoftDomainLowering {
                     id,
                     initial_default_opset,
                     OPSET_GELU,
+                    &captured,
                     &mut emitted,
                     lower_fast_gelu,
                 ),
@@ -161,6 +164,7 @@ impl OptimizationPass for MicrosoftDomainLowering {
                     id,
                     initial_default_opset,
                     OPSET_GELU,
+                    &captured,
                     &mut emitted,
                     lower_bias_gelu,
                 ),
@@ -169,6 +173,7 @@ impl OptimizationPass for MicrosoftDomainLowering {
                     id,
                     initial_default_opset,
                     OPSET_SWISH,
+                    &captured,
                     &mut emitted,
                     lower_quick_gelu,
                 ),
@@ -177,6 +182,7 @@ impl OptimizationPass for MicrosoftDomainLowering {
                     id,
                     initial_default_opset,
                     OPSET_SWISH,
+                    &captured,
                     &mut emitted,
                     lower_silu,
                 ),
@@ -185,6 +191,7 @@ impl OptimizationPass for MicrosoftDomainLowering {
                     id,
                     initial_default_opset,
                     OPSET_SWISH,
+                    &captured,
                     &mut emitted,
                     lower_scaled_silu,
                 ),
@@ -193,6 +200,7 @@ impl OptimizationPass for MicrosoftDomainLowering {
                     id,
                     initial_default_opset,
                     OPSET_BASIC,
+                    &captured,
                     &mut emitted,
                     lower_bias_add,
                 ),
@@ -201,6 +209,7 @@ impl OptimizationPass for MicrosoftDomainLowering {
                     id,
                     initial_default_opset,
                     OPSET_LAYER_NORM,
+                    &captured,
                     &mut emitted,
                     lower_layer_norm,
                 ),
@@ -209,6 +218,7 @@ impl OptimizationPass for MicrosoftDomainLowering {
                     id,
                     initial_default_opset,
                     OPSET_RMS_NORM,
+                    &captured,
                     &mut emitted,
                     lower_simplified_layer_norm,
                 ),
@@ -217,6 +227,7 @@ impl OptimizationPass for MicrosoftDomainLowering {
                     id,
                     initial_default_opset,
                     OPSET_LAYER_NORM,
+                    &captured,
                     &mut emitted,
                     lower_skip_layer_norm,
                 ),
@@ -225,6 +236,7 @@ impl OptimizationPass for MicrosoftDomainLowering {
                     id,
                     initial_default_opset,
                     OPSET_RMS_NORM,
+                    &captured,
                     &mut emitted,
                     lower_skip_simplified_layer_norm,
                 ),
@@ -233,6 +245,7 @@ impl OptimizationPass for MicrosoftDomainLowering {
                     id,
                     initial_default_opset,
                     OPSET_ROTARY_EMBEDDING,
+                    &captured,
                     &mut emitted,
                     lower_rotary_embedding,
                 ),
@@ -241,6 +254,7 @@ impl OptimizationPass for MicrosoftDomainLowering {
                     id,
                     initial_default_opset,
                     OPSET_LINEAR_ATTENTION,
+                    &captured,
                     &mut emitted,
                     lower_linear_attention,
                 ),
@@ -249,6 +263,7 @@ impl OptimizationPass for MicrosoftDomainLowering {
                     id,
                     initial_default_opset,
                     OPSET_BASIC,
+                    &captured,
                     &mut emitted,
                     lower_fused_matmul,
                 ),
@@ -257,6 +272,7 @@ impl OptimizationPass for MicrosoftDomainLowering {
                     id,
                     initial_default_opset,
                     OPSET_BASIC,
+                    &captured,
                     &mut emitted,
                     lower_fused_matmul_bias,
                 ),
@@ -265,10 +281,14 @@ impl OptimizationPass for MicrosoftDomainLowering {
                     id,
                     initial_default_opset,
                     OPSET_BASIC,
+                    &captured,
                     &mut emitted,
                     lower_fused_gemm,
                 ),
-                "Inverse" => {
+                // Do not introduce an uncovered `pkg.torch.aten::linalg_inv`
+                // without a portable `FunctionProto` fallback during
+                // single-opset / EPContext export (`allow_opset_bump = false`).
+                "Inverse" if self.config.allow_opset_bump => {
                     if lower_inverse(graph, id) {
                         changed = true;
                     }
@@ -294,14 +314,16 @@ impl OptimizationPass for MicrosoftDomainLowering {
 }
 
 impl MicrosoftDomainLowering {
+    #[allow(clippy::too_many_arguments)]
     fn try_lower(
         &self,
         graph: &mut Graph,
         id: NodeId,
         initial_default_opset: Option<u64>,
         required_opset: u64,
+        captured: &HashSet<ValueId>,
         emitted: &mut HashSet<NodeId>,
-        lower: fn(&mut Graph, NodeId, &mut HashSet<NodeId>) -> bool,
+        lower: fn(&mut Graph, NodeId, &HashSet<ValueId>, &mut HashSet<NodeId>) -> bool,
     ) -> Option<u64> {
         if !self
             .config
@@ -309,14 +331,56 @@ impl MicrosoftDomainLowering {
         {
             return None;
         }
-        lower(graph, id, emitted).then_some(required_opset)
+        lower(graph, id, captured, emitted).then_some(required_opset)
     }
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
-fn is_value_used(graph: &Graph, value: ValueId) -> bool {
-    !graph.value(value).consumers().is_empty() || graph.outputs().contains(&value)
+/// Collect every outer-scope [`ValueId`] lexically captured by descendant
+/// subgraphs stored either in `Graph::subgraphs` or in node `Attribute::Graph` /
+/// `Attribute::Graphs` attributes.
+fn collect_captured_values(graph: &Graph) -> HashSet<ValueId> {
+    let mut captured: HashSet<ValueId> = graph
+        .captured_inputs_by_node()
+        .into_values()
+        .flatten()
+        .collect();
+    let names: HashMap<&str, ValueId> = graph
+        .values()
+        .iter()
+        .filter_map(|(id, v)| v.name.as_deref().map(|name| (name, id)))
+        .collect();
+    for node in graph.nodes().values() {
+        for attr in node.attributes.values() {
+            match attr {
+                Attribute::Graph(body) => {
+                    for name in body.required_outer_names() {
+                        if let Some(&vid) = names.get(name.as_str()) {
+                            captured.insert(vid);
+                        }
+                    }
+                }
+                Attribute::Graphs(bodies) => {
+                    for body in bodies {
+                        for name in body.required_outer_names() {
+                            if let Some(&vid) = names.get(name.as_str()) {
+                                captured.insert(vid);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    captured
+}
+
+fn is_value_used(graph: &Graph, captured: &HashSet<ValueId>, value: ValueId) -> bool {
+    !graph.value(value).consumers().is_empty()
+        || graph.outputs().contains(&value)
+        || captured.contains(&value)
 }
 
 fn is_float_dtype(dtype: DataType) -> bool {
@@ -324,6 +388,10 @@ fn is_float_dtype(dtype: DataType) -> bool {
         dtype,
         DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64
     )
+}
+
+fn is_full_precision_float(dtype: DataType) -> bool {
+    matches!(dtype, DataType::Float32 | DataType::Float64)
 }
 
 fn is_standard_compute_float(dtype: DataType) -> bool {
@@ -462,7 +530,12 @@ fn trim_trailing_none(mut values: Vec<Option<ValueId>>) -> Vec<Option<ValueId>> 
 
 // ─── Activations ─────────────────────────────────────────────────────────────
 
-fn lower_gelu(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<NodeId>) -> bool {
+fn lower_gelu(
+    graph: &mut Graph,
+    id: NodeId,
+    _captured: &HashSet<ValueId>,
+    emitted: &mut HashSet<NodeId>,
+) -> bool {
     let node = graph.node(id);
     if !node.attributes.is_empty() {
         return false;
@@ -481,7 +554,12 @@ fn lower_gelu(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<NodeId>) -> b
     true
 }
 
-fn lower_fast_gelu(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<NodeId>) -> bool {
+fn lower_fast_gelu(
+    graph: &mut Graph,
+    id: NodeId,
+    _captured: &HashSet<ValueId>,
+    emitted: &mut HashSet<NodeId>,
+) -> bool {
     let node = graph.node(id);
     if !node.attributes.is_empty() {
         return false;
@@ -497,10 +575,13 @@ fn lower_fast_gelu(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<NodeId>)
         _ => return false,
     };
 
-    if let Some(b) = bias
-        && !dtypes_compatible(graph.value(x).dtype(), graph.value(b).dtype())
-    {
-        return false;
+    if let Some(b) = bias {
+        let x_dtype = graph.value(x).dtype();
+        // Legacy biased FastGelu accumulates `X + bias` in FP32 before GELU;
+        // splitting into `Add(narrow) + Gelu(narrow)` loses precision on FP16/BF16.
+        if !is_full_precision_float(x_dtype) || graph.value(b).dtype() != x_dtype {
+            return false;
+        }
     }
 
     let gelu_input = if let Some(b) = bias {
@@ -527,7 +608,12 @@ fn lower_fast_gelu(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<NodeId>)
     true
 }
 
-fn lower_bias_gelu(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<NodeId>) -> bool {
+fn lower_bias_gelu(
+    graph: &mut Graph,
+    id: NodeId,
+    _captured: &HashSet<ValueId>,
+    emitted: &mut HashSet<NodeId>,
+) -> bool {
     let node = graph.node(id);
     if !node.attributes.is_empty() {
         return false;
@@ -539,7 +625,10 @@ fn lower_bias_gelu(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<NodeId>)
         return false;
     };
     let (x, bias, y) = (*x, *bias, *y);
-    if !dtypes_compatible(graph.value(x).dtype(), graph.value(bias).dtype()) {
+    let x_dtype = graph.value(x).dtype();
+    // Legacy BiasGelu accumulates `X + bias` in FP32 before GELU; only lower
+    // full-precision float tensors so FP16/BF16 intermediate precision is preserved.
+    if !is_full_precision_float(x_dtype) || graph.value(bias).dtype() != x_dtype {
         return false;
     }
     let name = node.name.clone();
@@ -560,14 +649,22 @@ fn lower_bias_gelu(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<NodeId>)
     true
 }
 
-fn lower_quick_gelu(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<NodeId>) -> bool {
+fn lower_quick_gelu(
+    graph: &mut Graph,
+    id: NodeId,
+    _captured: &HashSet<ValueId>,
+    emitted: &mut HashSet<NodeId>,
+) -> bool {
     let node = graph.node(id);
     if node.attributes.keys().any(|k| k != "alpha") {
         return false;
     }
+    // Legacy CPU/CUDA QuickGelu maps `X = -inf -> 0.0` unconditionally, while
+    // `Swish(X, alpha)` matches that limit only for `alpha > 0.0` (for `alpha <= 0`,
+    // `x * sigmoid(alpha * x) -> -inf` as `x -> -inf`). Decline non-positive alpha.
     let alpha = match node.attr("alpha") {
         None => 1.702f32,
-        Some(Attribute::Float(v)) if v.is_finite() => *v,
+        Some(Attribute::Float(v)) if v.is_finite() && *v > 0.0 => *v,
         _ => return false,
     };
     let [Some(x)] = node.inputs() else {
@@ -588,7 +685,12 @@ fn lower_quick_gelu(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<NodeId>
     true
 }
 
-fn lower_silu(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<NodeId>) -> bool {
+fn lower_silu(
+    graph: &mut Graph,
+    id: NodeId,
+    _captured: &HashSet<ValueId>,
+    emitted: &mut HashSet<NodeId>,
+) -> bool {
     let node = graph.node(id);
     if !node.attributes.is_empty() {
         return false;
@@ -607,10 +709,42 @@ fn lower_silu(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<NodeId>) -> b
     true
 }
 
+fn emit_cast(
+    graph: &mut Graph,
+    src: ValueId,
+    to: DataType,
+    name: String,
+    emitted: &mut HashSet<NodeId>,
+) -> ValueId {
+    let out = match graph.value(src).tensor_shape().cloned() {
+        Some(shape) => graph.create_value(to, shape),
+        None => {
+            let v = graph.create_value(to, Shape::new());
+            graph.mark_value_shape_unknown(v);
+            v
+        }
+    };
+    let mut attrs = HashMap::new();
+    attrs.insert("to".into(), Attribute::Int(i64::from(to as u8)));
+    let cast = make_default_node("Cast", vec![Some(src)], vec![Some(out)], attrs, name);
+    let cast_id = graph.insert_node(cast);
+    emitted.insert(cast_id);
+    out
+}
+
 /// `com.microsoft::ScaledSiLU(X[, scale], alpha=1.0)` computes
-/// `z = X * factor; Y = z * sigmoid(z) = Swish(z, alpha=1.0)`, where `factor`
-/// is the runtime scalar `scale` input if provided, otherwise attribute `alpha`.
-fn lower_scaled_silu(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<NodeId>) -> bool {
+/// `z = round_to_x_dtype(f32(X) * f32(factor)); Y = Swish(z, alpha=1.0)`, where
+/// `factor` is the runtime scalar `scale` input if provided, otherwise `alpha`.
+///
+/// For narrow (`Float16`/`BFloat16`) activations multiplied by a higher-precision
+/// `Float32` scale or `f32` `alpha` attribute, the multiply runs in `Float32`
+/// before rounding `z` back to `X`'s dtype so the result is bit-exact.
+fn lower_scaled_silu(
+    graph: &mut Graph,
+    id: NodeId,
+    _captured: &HashSet<ValueId>,
+    emitted: &mut HashSet<NodeId>,
+) -> bool {
     let node = graph.node(id);
     if node.attributes.keys().any(|k| k != "alpha") {
         return false;
@@ -641,37 +775,80 @@ fn lower_scaled_silu(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<NodeId
             return false;
         }
         let scale_dtype = graph.value(scale_val).dtype();
-        let factor = if scale_dtype != x_dtype {
-            if !is_float_dtype(x_dtype) || !is_float_dtype(scale_dtype) {
-                return false;
-            }
-            let cast_out = graph.create_value(x_dtype, Shape::new());
-            let mut cast_attrs = HashMap::new();
-            cast_attrs.insert("to".into(), Attribute::Int(i64::from(x_dtype as u8)));
-            let cast = make_default_node(
-                "Cast",
-                vec![Some(scale_val)],
-                vec![Some(cast_out)],
-                cast_attrs,
-                helper_name(&name, "scale_cast"),
-            );
-            let cast_id = graph.insert_node(cast);
-            emitted.insert(cast_id);
-            cast_out
-        } else {
-            scale_val
-        };
+        if !is_float_dtype(x_dtype) || !is_float_dtype(scale_dtype) {
+            return false;
+        }
 
-        let z = create_value_like(graph, x);
-        let mul = make_default_node(
-            "Mul",
-            vec![Some(x), Some(factor)],
-            vec![Some(z)],
-            HashMap::new(),
-            helper_name(&name, "scale_mul"),
-        );
-        let mul_id = graph.insert_node(mul);
-        emitted.insert(mul_id);
+        let z = if scale_dtype == x_dtype {
+            let z = create_value_like(graph, x);
+            let mul = make_default_node(
+                "Mul",
+                vec![Some(x), Some(scale_val)],
+                vec![Some(z)],
+                HashMap::new(),
+                helper_name(&name, "scale_mul"),
+            );
+            let mul_id = graph.insert_node(mul);
+            emitted.insert(mul_id);
+            z
+        } else if is_full_precision_float(x_dtype) {
+            let factor = emit_cast(
+                graph,
+                scale_val,
+                x_dtype,
+                helper_name(&name, "scale_cast"),
+                emitted,
+            );
+            let z = create_value_like(graph, x);
+            let mul = make_default_node(
+                "Mul",
+                vec![Some(x), Some(factor)],
+                vec![Some(z)],
+                HashMap::new(),
+                helper_name(&name, "scale_mul"),
+            );
+            let mul_id = graph.insert_node(mul);
+            emitted.insert(mul_id);
+            z
+        } else {
+            // Narrow X (FP16/BF16) with higher-precision or distinct scale dtype:
+            // multiply in FP32 and round `z` back to X's dtype before Swish.
+            let x_f32 = emit_cast(
+                graph,
+                x,
+                DataType::Float32,
+                helper_name(&name, "x_f32"),
+                emitted,
+            );
+            let factor_f32 = if scale_dtype == DataType::Float32 {
+                scale_val
+            } else {
+                emit_cast(
+                    graph,
+                    scale_val,
+                    DataType::Float32,
+                    helper_name(&name, "scale_f32"),
+                    emitted,
+                )
+            };
+            let z_f32 = create_value_like(graph, x_f32);
+            let mul = make_default_node(
+                "Mul",
+                vec![Some(x_f32), Some(factor_f32)],
+                vec![Some(z_f32)],
+                HashMap::new(),
+                helper_name(&name, "scale_mul"),
+            );
+            let mul_id = graph.insert_node(mul);
+            emitted.insert(mul_id);
+            emit_cast(
+                graph,
+                z_f32,
+                x_dtype,
+                helper_name(&name, "z_narrow"),
+                emitted,
+            )
+        };
 
         let swish = make_default_node("Swish", vec![Some(z)], vec![Some(y)], HashMap::new(), name);
         let swish_id = graph.replace_node(id, swish);
@@ -680,20 +857,55 @@ fn lower_scaled_silu(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<NodeId
     }
 
     let swish_input = if alpha != 1.0 {
-        let Some(alpha_val) = create_scalar_float_initializer(graph, x_dtype, alpha) else {
+        if !is_float_dtype(x_dtype) {
             return false;
-        };
-        let z = create_value_like(graph, x);
-        let mul = make_default_node(
-            "Mul",
-            vec![Some(x), Some(alpha_val)],
-            vec![Some(z)],
-            HashMap::new(),
-            helper_name(&name, "alpha_mul"),
-        );
-        let mul_id = graph.insert_node(mul);
-        emitted.insert(mul_id);
-        z
+        }
+        if is_full_precision_float(x_dtype) {
+            let Some(alpha_val) = create_scalar_float_initializer(graph, x_dtype, alpha) else {
+                return false;
+            };
+            let z = create_value_like(graph, x);
+            let mul = make_default_node(
+                "Mul",
+                vec![Some(x), Some(alpha_val)],
+                vec![Some(z)],
+                HashMap::new(),
+                helper_name(&name, "alpha_mul"),
+            );
+            let mul_id = graph.insert_node(mul);
+            emitted.insert(mul_id);
+            z
+        } else {
+            // Preserve exact f32 alpha multiply precision on FP16/BF16 X.
+            let Some(alpha_f32) = create_scalar_float_initializer(graph, DataType::Float32, alpha)
+            else {
+                return false;
+            };
+            let x_f32 = emit_cast(
+                graph,
+                x,
+                DataType::Float32,
+                helper_name(&name, "x_f32"),
+                emitted,
+            );
+            let z_f32 = create_value_like(graph, x_f32);
+            let mul = make_default_node(
+                "Mul",
+                vec![Some(x_f32), Some(alpha_f32)],
+                vec![Some(z_f32)],
+                HashMap::new(),
+                helper_name(&name, "alpha_mul"),
+            );
+            let mul_id = graph.insert_node(mul);
+            emitted.insert(mul_id);
+            emit_cast(
+                graph,
+                z_f32,
+                x_dtype,
+                helper_name(&name, "z_narrow"),
+                emitted,
+            )
+        }
     } else {
         x
     };
@@ -710,7 +922,12 @@ fn lower_scaled_silu(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<NodeId
     true
 }
 
-fn lower_bias_add(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<NodeId>) -> bool {
+fn lower_bias_add(
+    graph: &mut Graph,
+    id: NodeId,
+    _captured: &HashSet<ValueId>,
+    emitted: &mut HashSet<NodeId>,
+) -> bool {
     let node = graph.node(id);
     if !node.attributes.is_empty() {
         return false;
@@ -725,6 +942,24 @@ fn lower_bias_add(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<NodeId>) 
     let x_dtype = graph.value(x).dtype();
     if !dtypes_compatible(x_dtype, graph.value(bias).dtype())
         || !dtypes_compatible(x_dtype, graph.value(skip).dtype())
+    {
+        return false;
+    }
+    // `com.microsoft::BiasAdd` requires exact `[N, S, C]` / `[C]` / `[N, S, C]`
+    // geometry (no general broadcasting). Validate ranks and dimensions so
+    // malformed broadcasting inputs are not silently accepted by `Add`.
+    let (Some(x_shape), Some(bias_shape), Some(skip_shape)) = (
+        graph.value(x).tensor_shape(),
+        graph.value(bias).tensor_shape(),
+        graph.value(skip).tensor_shape(),
+    ) else {
+        return false;
+    };
+    if x_shape.len() != 3
+        || bias_shape.len() != 1
+        || skip_shape.len() != 3
+        || bias_shape[0] != x_shape[2]
+        || skip_shape != x_shape
     {
         return false;
     }
@@ -754,7 +989,12 @@ fn lower_bias_add(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<NodeId>) 
 
 // ─── Normalization ───────────────────────────────────────────────────────────
 
-fn lower_layer_norm(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<NodeId>) -> bool {
+fn lower_layer_norm(
+    graph: &mut Graph,
+    id: NodeId,
+    _captured: &HashSet<ValueId>,
+    emitted: &mut HashSet<NodeId>,
+) -> bool {
     let node = graph.node(id);
     if node
         .attributes
@@ -773,11 +1013,13 @@ fn lower_layer_norm(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<NodeId>
         return false;
     }
 
-    let expected_stats_dtype = match node.attr("stash_type") {
-        None | Some(Attribute::Int(1)) => DataType::Float32,
-        Some(Attribute::Int(16)) => DataType::BFloat16,
-        Some(_) => return false,
-    };
+    // Require absent or FLOAT (1) stash_type so provider-specific accumulation
+    // precision is never silently altered.
+    if let Some(attr) = node.attr("stash_type")
+        && attr.as_int() != Some(1)
+    {
+        return false;
+    }
     if let Some(attr) = node.attr("axis")
         && attr.as_int().is_none()
     {
@@ -790,11 +1032,11 @@ fn lower_layer_norm(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<NodeId>
     }
 
     // Standard opset-17 LayerNormalization types optional Mean/InvStdDev
-    // outputs with `stash_type`; skip lowering if an explicit stats output
-    // carries a different concrete dtype.
+    // outputs with `stash_type` (Float32); skip lowering if an explicit stats
+    // output carries a different concrete dtype.
     for stats_out in node.outputs().iter().skip(1).flatten() {
         let dtype = graph.value(*stats_out).dtype();
-        if dtype != DataType::Undefined && dtype != expected_stats_dtype {
+        if dtype != DataType::Undefined && dtype != DataType::Float32 {
             return false;
         }
     }
@@ -812,6 +1054,7 @@ fn lower_layer_norm(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<NodeId>
 fn lower_simplified_layer_norm(
     graph: &mut Graph,
     id: NodeId,
+    captured: &HashSet<ValueId>,
     emitted: &mut HashSet<NodeId>,
 ) -> bool {
     let node = graph.node(id);
@@ -829,7 +1072,7 @@ fn lower_simplified_layer_norm(
     let (y, dropped_inv) = match node.outputs() {
         [Some(y)] | [Some(y), None] => (*y, None),
         [Some(y), Some(inv)] => {
-            if is_value_used(graph, *inv) {
+            if is_value_used(graph, captured, *inv) {
                 return false;
             }
             (*y, Some(*inv))
@@ -847,8 +1090,11 @@ fn lower_simplified_layer_norm(
     {
         return false;
     }
+    // Legacy CPU SimplifiedLayerNormalization ignores non-FLOAT stash_type,
+    // whereas standard RMSNormalization honors `stash_type=10` (FP16) and can
+    // overflow on FP32 inputs. Only lower absent or FLOAT (1) stash_type.
     if let Some(attr) = node.attr("stash_type")
-        && !matches!(attr.as_int(), Some(1 | 10 | 11 | 16))
+        && attr.as_int() != Some(1)
     {
         return false;
     }
@@ -878,18 +1124,23 @@ fn lower_simplified_layer_norm(
     true
 }
 
-fn lower_skip_layer_norm(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<NodeId>) -> bool {
+fn lower_skip_layer_norm(
+    graph: &mut Graph,
+    id: NodeId,
+    captured: &HashSet<ValueId>,
+    emitted: &mut HashSet<NodeId>,
+) -> bool {
     let node = graph.node(id);
     if node.attributes.keys().any(|k| k != "epsilon") {
         return false;
     }
-    // `com.microsoft::SkipLayerNormalization` defaults epsilon to 1e-12,
-    // whereas `ai.onnx::LayerNormalization` defaults epsilon to 1e-5.
-    let epsilon = match node.attr("epsilon") {
-        None => 1e-12f32,
-        Some(Attribute::Float(v)) => *v,
-        _ => return false,
+    // CPU defaulted SkipLayerNormalization `epsilon` to 1e-12 while CUDA
+    // defaulted to 1e-5; require an explicit `epsilon` so lowering never
+    // changes provider-specific defaults.
+    let Some(Attribute::Float(epsilon)) = node.attr("epsilon") else {
+        return false;
     };
+    let epsilon = *epsilon;
     if !(3..=5).contains(&node.inputs().len()) {
         return false;
     }
@@ -909,14 +1160,20 @@ fn lower_skip_layer_norm(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<No
     let inv_std_out = node.outputs().get(2).copied().flatten();
     let sum_out = node.outputs().get(3).copied().flatten();
 
+    // Legacy SkipLayerNormalization accumulates `input + skip + bias` in FP32
+    // before normalizing and narrowing `sum`. Keep narrow FP16/BF16 intact so
+    // intermediate residual precision is not lost.
     let dtype = graph.value(input).dtype();
+    if !is_full_precision_float(dtype) {
+        return false;
+    }
     for v in [skip, gamma].into_iter().chain(beta).chain(bias) {
-        if !dtypes_compatible(dtype, graph.value(v).dtype()) {
+        if graph.value(v).dtype() != dtype {
             return false;
         }
     }
     for stats_out in [mean_out, inv_std_out].into_iter().flatten() {
-        if is_value_used(graph, stats_out) {
+        if is_value_used(graph, captured, stats_out) {
             let sd = graph.value(stats_out).dtype();
             if sd != DataType::Undefined && sd != DataType::Float32 {
                 return false;
@@ -925,14 +1182,14 @@ fn lower_skip_layer_norm(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<No
     }
 
     let name = node.name.clone();
-    let keep_mean = mean_out.filter(|&v| is_value_used(graph, v));
-    let keep_inv = inv_std_out.filter(|&v| is_value_used(graph, v));
-    let keep_sum = sum_out.filter(|&v| is_value_used(graph, v));
+    let keep_mean = mean_out.filter(|&v| is_value_used(graph, captured, v));
+    let keep_inv = inv_std_out.filter(|&v| is_value_used(graph, captured, v));
+    let keep_sum = sum_out.filter(|&v| is_value_used(graph, captured, v));
 
     let dropped: Vec<ValueId> = [mean_out, inv_std_out, sum_out]
         .into_iter()
         .flatten()
-        .filter(|&v| !is_value_used(graph, v))
+        .filter(|&v| !is_value_used(graph, captured, v))
         .collect();
 
     let sum_val = keep_sum.unwrap_or_else(|| create_value_like(graph, input));
@@ -1000,6 +1257,7 @@ fn lower_skip_layer_norm(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<No
 fn lower_skip_simplified_layer_norm(
     graph: &mut Graph,
     id: NodeId,
+    captured: &HashSet<ValueId>,
     emitted: &mut HashSet<NodeId>,
 ) -> bool {
     let node = graph.node(id);
@@ -1030,15 +1288,22 @@ fn lower_skip_simplified_layer_norm(
     let sum_out = node.outputs().get(3).copied().flatten();
 
     // `ai.onnx::RMSNormalization` does not emit `mean` or `inv_std_var`.
-    if mean_out.is_some_and(|v| is_value_used(graph, v))
-        || inv_std_out.is_some_and(|v| is_value_used(graph, v))
+    if mean_out.is_some_and(|v| is_value_used(graph, captured, v))
+        || inv_std_out.is_some_and(|v| is_value_used(graph, captured, v))
     {
         return false;
     }
 
+    // Legacy SkipSimplifiedLayerNormalization accumulates `input + skip + bias`
+    // in FP32 on CPU (and on CUDA's bias path) and feeds CUDA's FP16
+    // `SkipSimplifiedLayerNormalization -> MatMulNBits` prologue fusion. Only
+    // lower full-precision float tensors here so narrow precision is preserved.
     let dtype = graph.value(input).dtype();
+    if !is_full_precision_float(dtype) {
+        return false;
+    }
     for v in [skip, gamma].into_iter().chain(bias) {
-        if !dtypes_compatible(dtype, graph.value(v).dtype()) {
+        if graph.value(v).dtype() != dtype {
             return false;
         }
     }
@@ -1052,11 +1317,11 @@ fn lower_skip_simplified_layer_norm(
     }
 
     let name = node.name.clone();
-    let keep_sum = sum_out.filter(|&v| is_value_used(graph, v));
+    let keep_sum = sum_out.filter(|&v| is_value_used(graph, captured, v));
     let dropped: Vec<ValueId> = [mean_out, inv_std_out, sum_out]
         .into_iter()
         .flatten()
-        .filter(|&v| !is_value_used(graph, v))
+        .filter(|&v| !is_value_used(graph, captured, v))
         .collect();
 
     let sum_val = keep_sum.unwrap_or_else(|| create_value_like(graph, input));
@@ -1116,7 +1381,19 @@ fn lower_skip_simplified_layer_norm(
 
 // ─── Attention / Positional ──────────────────────────────────────────────────
 
-fn lower_rotary_embedding(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<NodeId>) -> bool {
+fn dims_compatible(a: Dim, b: Dim) -> bool {
+    match (a, b) {
+        (Dim::Static(x), Dim::Static(y)) => x == y,
+        _ => true,
+    }
+}
+
+fn lower_rotary_embedding(
+    graph: &mut Graph,
+    id: NodeId,
+    _captured: &HashSet<ValueId>,
+    emitted: &mut HashSet<NodeId>,
+) -> bool {
     let node = graph.node(id);
     // com.microsoft::RotaryEmbedding: (input, position_ids, cos_cache, sin_cache)
     let [Some(x), pos_ids, Some(cos_cache), Some(sin_cache)] = node.inputs() else {
@@ -1129,6 +1406,7 @@ fn lower_rotary_embedding(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<N
 
     // Reject any contrib-only attribute with non-default semantics or unknown attr.
     let mut new_attrs = HashMap::new();
+    let mut num_heads = 0i64;
     for (k, v) in &node.attributes {
         match k.as_str() {
             "interleaved" => match v.as_int() {
@@ -1137,7 +1415,14 @@ fn lower_rotary_embedding(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<N
                 }
                 _ => return false,
             },
-            "num_heads" | "rotary_embedding_dim" => match v.as_int() {
+            "num_heads" => match v.as_int() {
+                Some(n) if n >= 0 => {
+                    num_heads = n;
+                    new_attrs.insert(k.clone(), v.clone());
+                }
+                _ => return false,
+            },
+            "rotary_embedding_dim" => match v.as_int() {
                 Some(n) if n >= 0 => {
                     new_attrs.insert(k.clone(), v.clone());
                 }
@@ -1153,6 +1438,39 @@ fn lower_rotary_embedding(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<N
             },
             _ => return false,
         }
+    }
+
+    // Prove strict opset-23 geometry before lowering:
+    // - `X` must be rank 3 (with positive `num_heads`) or rank 4.
+    // - Present `position_ids` must be rank 2 `[B, S]` with rank-2 caches
+    //   (declines 1-D scalar-start `position_ids = [start]` which opset 23 rejects).
+    // - Absent `position_ids` requires rank-3 caches `[B, S, rotary_dim/2]`.
+    let (Some(x_shape), Some(cos_shape), Some(sin_shape)) = (
+        graph.value(x).tensor_shape(),
+        graph.value(cos_cache).tensor_shape(),
+        graph.value(sin_cache).tensor_shape(),
+    ) else {
+        return false;
+    };
+    let (x_batch, x_seq) = match x_shape.as_slice() {
+        [b, _, s, _] => (*b, *s),
+        [b, s, _] if num_heads > 0 => (*b, *s),
+        _ => return false,
+    };
+    if let Some(pos) = pos_ids {
+        let Some(pos_shape) = graph.value(pos).tensor_shape() else {
+            return false;
+        };
+        if pos_shape.len() != 2
+            || cos_shape.len() != 2
+            || sin_shape.len() != 2
+            || !dims_compatible(pos_shape[0], x_batch)
+            || !dims_compatible(pos_shape[1], x_seq)
+        {
+            return false;
+        }
+    } else if cos_shape.len() != 3 || sin_shape.len() != 3 {
+        return false;
     }
 
     // ai.onnx::RotaryEmbedding (opset 23): (X, cos_cache, sin_cache[, position_ids])
@@ -1173,7 +1491,12 @@ fn lower_rotary_embedding(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<N
     true
 }
 
-fn lower_linear_attention(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<NodeId>) -> bool {
+fn lower_linear_attention(
+    graph: &mut Graph,
+    id: NodeId,
+    _captured: &HashSet<ValueId>,
+    emitted: &mut HashSet<NodeId>,
+) -> bool {
     let node = graph.node(id);
     // Reject contrib-only attributes (e.g. `state_window`) or unknown attrs.
     if node.attributes.keys().any(|k| {
@@ -1185,8 +1508,32 @@ fn lower_linear_attention(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<N
         return false;
     }
 
+    // Legacy `com.microsoft::LinearAttention` ignores `v_num_heads` (state head
+    // count is always `kv_num_heads`), whereas opset-29 `ai.onnx::LinearAttention`
+    // uses positive `v_num_heads` to change the recurrent state head count.
+    // Decline lowering if a positive `v_num_heads != kv_num_heads` is present,
+    // and strip redundant `v_num_heads` (0 or equal to `kv_num_heads`) so opset
+    // 29 matches legacy geometry.
+    let kv_heads = node.attr("kv_num_heads").and_then(Attribute::as_int);
+    if let Some(attr) = node.attr("v_num_heads") {
+        match attr.as_int() {
+            Some(0) => {}
+            Some(v) if v > 0 && Some(v) == kv_heads => {}
+            _ => return false,
+        }
+    }
+
+    let mut cleaned_attrs = node.attributes.clone();
+    cleaned_attrs.remove("v_num_heads");
+    let mut probe = Node::new_with_output_slots(
+        NodeId(0),
+        "LinearAttention",
+        node.inputs().to_vec(),
+        node.outputs().to_vec(),
+    );
+    probe.attributes = cleaned_attrs.clone();
     // Must satisfy standard opset-29 head geometry (rejects inverse GQA etc.).
-    let Ok(heads) = Heads::from_node(node, Some(OPSET_LINEAR_ATTENTION)) else {
+    let Ok(heads) = Heads::from_node(&probe, Some(OPSET_LINEAR_ATTENTION)) else {
         return false;
     };
 
@@ -1292,9 +1639,8 @@ fn lower_linear_attention(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<N
 
     let inputs = node.inputs().to_vec();
     let outputs = node.outputs().to_vec();
-    let attrs = node.attributes.clone();
     let name = node.name.clone();
-    let replacement = make_default_node("LinearAttention", inputs, outputs, attrs, name);
+    let replacement = make_default_node("LinearAttention", inputs, outputs, cleaned_attrs, name);
     let new_id = graph.replace_node(id, replacement);
     emitted.insert(new_id);
     true
@@ -1302,7 +1648,12 @@ fn lower_linear_attention(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<N
 
 // ─── Matrix / GEMM ───────────────────────────────────────────────────────────
 
-fn lower_fused_matmul(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<NodeId>) -> bool {
+fn lower_fused_matmul(
+    graph: &mut Graph,
+    id: NodeId,
+    _captured: &HashSet<ValueId>,
+    emitted: &mut HashSet<NodeId>,
+) -> bool {
     let node = graph.node(id);
     if node.attributes.keys().any(|k| {
         !matches!(
@@ -1480,7 +1831,12 @@ fn lower_fused_matmul(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<NodeI
     true
 }
 
-fn lower_fused_matmul_bias(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<NodeId>) -> bool {
+fn lower_fused_matmul_bias(
+    graph: &mut Graph,
+    id: NodeId,
+    _captured: &HashSet<ValueId>,
+    emitted: &mut HashSet<NodeId>,
+) -> bool {
     let node = graph.node(id);
     if !node.attributes.is_empty() {
         return false;
@@ -1522,7 +1878,12 @@ fn lower_fused_matmul_bias(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<
     true
 }
 
-fn lower_fused_gemm(graph: &mut Graph, id: NodeId, emitted: &mut HashSet<NodeId>) -> bool {
+fn lower_fused_gemm(
+    graph: &mut Graph,
+    id: NodeId,
+    _captured: &HashSet<ValueId>,
+    emitted: &mut HashSet<NodeId>,
+) -> bool {
     let node = graph.node(id);
     if !node.attributes.is_empty() {
         return false;
@@ -1719,9 +2080,12 @@ mod tests {
         let bias = g.create_named_value("bias", DataType::Float16, static_shape([4]));
         let skip = g.create_named_value("skip", DataType::Float16, static_shape([1, 2, 4]));
         let scale = g.create_named_value("scale", DataType::Float32, Shape::new());
-        for v in [x, bias, skip, scale] {
+        let x32 = g.create_named_value("x32", DataType::Float32, static_shape([1, 2, 4]));
+        let b32 = g.create_named_value("b32", DataType::Float32, static_shape([4]));
+        for v in [x, bias, skip, scale, x32, b32] {
             g.add_input(v);
         }
+        // BiasAdd lowers cleanly for exact [N,S,C]/[C]/[N,S,C] FP16 shapes.
         let y1 = g.create_value(DataType::Float16, static_shape([1, 2, 4]));
         g.insert_node(contrib_node(
             "BiasAdd",
@@ -1729,6 +2093,8 @@ mod tests {
             vec![Some(y1)],
             HashMap::new(),
         ));
+        // Narrow FP16 BiasGelu and biased FastGelu stay unlowered to preserve
+        // FP32 intermediate accumulation precision.
         let y2 = g.create_value(DataType::Float16, static_shape([1, 2, 4]));
         g.insert_node(contrib_node(
             "BiasGelu",
@@ -1743,6 +2109,23 @@ mod tests {
             vec![Some(y3)],
             HashMap::new(),
         ));
+        // FP32 BiasGelu and biased FastGelu lower cleanly.
+        let y32_1 = g.create_value(DataType::Float32, static_shape([1, 2, 4]));
+        g.insert_node(contrib_node(
+            "BiasGelu",
+            vec![Some(x32), Some(b32)],
+            vec![Some(y32_1)],
+            HashMap::new(),
+        ));
+        let y32_2 = g.create_value(DataType::Float32, static_shape([1, 2, 4]));
+        g.insert_node(contrib_node(
+            "FastGelu",
+            vec![Some(y32_1), Some(b32)],
+            vec![Some(y32_2)],
+            HashMap::new(),
+        ));
+        // FP16 ScaledSiLU with FP32 scale / f32 alpha lowers via FP32 multiply
+        // + narrow Cast so exact FP32 product precision is preserved.
         let y4 = g.create_value(DataType::Float16, static_shape([1, 2, 4]));
         g.insert_node(contrib_node(
             "ScaledSiLU",
@@ -1760,15 +2143,20 @@ mod tests {
             alpha_attr,
         ));
         g.add_output(y5);
+        g.add_output(y32_2);
 
         run(&mut g);
 
-        assert_eq!(count_domain(&g, MICROSOFT_DOMAIN), 0);
+        assert_eq!(
+            count_domain(&g, MICROSOFT_DOMAIN),
+            2,
+            "narrow FP16 BiasGelu and biased FastGelu must stay unlowered"
+        );
         assert_eq!(g.opset_imports().get("").copied(), Some(OPSET_SWISH));
         assert_eq!(
             g.nodes().values().filter(|n| n.op_type == "Cast").count(),
-            1,
-            "FP32 scale onto FP16 X must insert a Cast"
+            4,
+            "FP16 ScaledSiLU with FP32 scale/alpha wraps Mul in Cast(f32)+Cast(f16)"
         );
         assert_eq!(
             g.nodes().values().filter(|n| n.op_type == "Swish").count(),
@@ -1817,11 +2205,13 @@ mod tests {
         let mean = g.create_value(DataType::Float32, static_shape([2, 1]));
         let inv = g.create_value(DataType::Float32, static_shape([2, 1]));
         let sum1 = g.create_value(DataType::Float32, static_shape([2, 4]));
+        let mut skip_ln_attrs = HashMap::new();
+        skip_ln_attrs.insert("epsilon".into(), Attribute::Float(1e-12));
         g.insert_node(contrib_node(
             "SkipLayerNormalization",
             vec![Some(x), Some(skip), Some(gamma), Some(beta), Some(bias)],
             vec![Some(y1), Some(mean), Some(inv), Some(sum1)],
-            HashMap::new(),
+            skip_ln_attrs,
         ));
 
         let y2 = g.create_value(DataType::Float32, static_shape([2, 4]));
@@ -2110,5 +2500,253 @@ mod tests {
         assert_eq!(f32_to_f16_bits(0.0), 0x0000);
         assert_eq!(f32_to_bf16_bits(1.5), 0x3fc0);
         assert_eq!(f32_to_bf16_bits(-0.5), 0xbf00);
+    }
+
+    #[test]
+    fn lexical_captures_preserve_skip_sum_and_block_simplified_norm_lowering() {
+        let mut g = Graph::new();
+        g.set_opset_import("", 23);
+        g.set_opset_import(MICROSOFT_DOMAIN, 1);
+        let cond = g.create_named_value("cond", DataType::Bool, Shape::new());
+        let x = g.create_named_value("x", DataType::Float32, static_shape([2, 4]));
+        let skip = g.create_named_value("skip", DataType::Float32, static_shape([2, 4]));
+        let gamma = g.create_named_value("gamma", DataType::Float32, static_shape([4]));
+        for v in [cond, x, skip, gamma] {
+            g.add_input(v);
+        }
+
+        // SkipSimplifiedLayerNormalization whose residual sum is ONLY consumed
+        // via lexical capture inside an If branch (not a direct root consumer
+        // or root output).
+        let y_skip = g.create_named_value("y_skip", DataType::Float32, static_shape([2, 4]));
+        let captured_sum =
+            g.create_named_value("captured_sum", DataType::Float32, static_shape([2, 4]));
+        g.insert_node(contrib_node(
+            "SkipSimplifiedLayerNormalization",
+            vec![Some(x), Some(skip), Some(gamma)],
+            vec![Some(y_skip), None, None, Some(captured_sum)],
+            HashMap::new(),
+        ));
+
+        // SimplifiedLayerNormalization whose inv_std_var is ONLY consumed via
+        // lexical capture inside an If branch — must NOT lower to RMSNormalization.
+        let y_rms = g.create_named_value("y_rms", DataType::Float32, static_shape([2, 4]));
+        let captured_inv =
+            g.create_named_value("captured_inv", DataType::Float32, static_shape([2, 1]));
+        g.insert_node(contrib_node(
+            "SimplifiedLayerNormalization",
+            vec![Some(y_skip), Some(gamma)],
+            vec![Some(y_rms), Some(captured_inv)],
+            HashMap::new(),
+        ));
+
+        // Build If branches capturing both `captured_sum` and `captured_inv`.
+        let make_branch = |outer_name: &str, shape: [usize; 2]| {
+            let mut b = Graph::new();
+            b.set_opset_import("", 23);
+            let cap = b.create_named_value(outer_name, DataType::Float32, static_shape(shape));
+            let out = b.create_named_value("branch_out", DataType::Float32, static_shape(shape));
+            b.insert_node(Node::new(NodeId(0), "Identity", vec![Some(cap)], vec![out]));
+            b.add_output(out);
+            b
+        };
+        let if_sum_out = g.create_named_value("if_sum", DataType::Float32, static_shape([2, 4]));
+        let if_sum_id = g.insert_node(Node::new(
+            NodeId(0),
+            "If",
+            vec![Some(cond)],
+            vec![if_sum_out],
+        ));
+        g.set_subgraph(
+            if_sum_id,
+            "then_branch",
+            make_branch("captured_sum", [2, 4]),
+        );
+        g.set_subgraph(
+            if_sum_id,
+            "else_branch",
+            make_branch("captured_sum", [2, 4]),
+        );
+
+        let if_inv_out = g.create_named_value("if_inv", DataType::Float32, static_shape([2, 1]));
+        let if_inv_id = g.insert_node(Node::new(
+            NodeId(0),
+            "If",
+            vec![Some(cond)],
+            vec![if_inv_out],
+        ));
+        g.set_subgraph(
+            if_inv_id,
+            "then_branch",
+            make_branch("captured_inv", [2, 1]),
+        );
+        g.set_subgraph(
+            if_inv_id,
+            "else_branch",
+            make_branch("captured_inv", [2, 1]),
+        );
+
+        g.add_output(y_rms);
+        g.add_output(if_sum_out);
+        g.add_output(if_inv_out);
+
+        run(&mut g);
+
+        // SkipSimplifiedLayerNormalization lowered AND preserved `captured_sum`!
+        assert!(
+            g.values().contains(captured_sum),
+            "lexically captured residual sum must be preserved"
+        );
+        assert!(
+            g.value(captured_sum).producer().is_some(),
+            "lexically captured residual sum must still have its Add producer"
+        );
+        // SimplifiedLayerNormalization stayed unlowered because `captured_inv` is captured!
+        assert_eq!(count_domain(&g, MICROSOFT_DOMAIN), 1);
+        assert!(
+            g.nodes()
+                .values()
+                .any(|n| n.domain() == MICROSOFT_DOMAIN
+                    && n.op_type == "SimplifiedLayerNormalization")
+        );
+    }
+
+    #[test]
+    fn guards_reject_ambiguous_defaults_invalid_shapes_and_unsafe_variants() {
+        let mut g = Graph::new();
+        g.set_opset_import("", 24);
+        g.set_opset_import(MICROSOFT_DOMAIN, 1);
+
+        let x = g.create_named_value("x", DataType::Float32, static_shape([1, 2, 4]));
+        let skip_bad = g.create_named_value("skip_bad", DataType::Float32, static_shape([3, 2, 4]));
+        let bias = g.create_named_value("bias", DataType::Float32, static_shape([4]));
+        let x2d = g.create_named_value("x2d", DataType::Float32, static_shape([2, 4]));
+        let skip2d = g.create_named_value("skip2d", DataType::Float32, static_shape([2, 4]));
+        let gamma = g.create_named_value("gamma", DataType::Float32, static_shape([4]));
+        let pos1d = g.create_named_value("pos1d", DataType::Int64, static_shape([1]));
+        let cos2d = g.create_named_value("cos2d", DataType::Float32, static_shape([16, 2]));
+        let sin2d = g.create_named_value("sin2d", DataType::Float32, static_shape([16, 2]));
+        let x4d = g.create_named_value("x4d", DataType::Float32, static_shape([1, 2, 3, 4]));
+        let q = g.create_named_value("q", DataType::Float32, static_shape([1, 2, 4]));
+        let k = g.create_named_value("k", DataType::Float32, static_shape([1, 2, 4]));
+        let v = g.create_named_value("v", DataType::Float32, static_shape([1, 2, 4]));
+        for val in [
+            x, skip_bad, bias, x2d, skip2d, gamma, pos1d, cos2d, sin2d, x4d, q, k, v,
+        ] {
+            g.add_input(val);
+        }
+
+        // 1. BiasAdd with mismatched broadcasting skip shape -> declined.
+        let y_ba = g.create_value(DataType::Float32, static_shape([3, 2, 4]));
+        g.insert_node(contrib_node(
+            "BiasAdd",
+            vec![Some(x), Some(bias), Some(skip_bad)],
+            vec![Some(y_ba)],
+            HashMap::new(),
+        ));
+
+        // 2. SkipLayerNormalization without explicit epsilon -> declined.
+        let y_sln = g.create_value(DataType::Float32, static_shape([2, 4]));
+        g.insert_node(contrib_node(
+            "SkipLayerNormalization",
+            vec![Some(x2d), Some(skip2d), Some(gamma)],
+            vec![Some(y_sln)],
+            HashMap::new(),
+        ));
+
+        // 3. SimplifiedLayerNormalization with non-FLOAT stash_type=10 -> declined.
+        let y_simp = g.create_value(DataType::Float32, static_shape([2, 4]));
+        let mut simp_attrs = HashMap::new();
+        simp_attrs.insert("stash_type".into(), Attribute::Int(10));
+        g.insert_node(contrib_node(
+            "SimplifiedLayerNormalization",
+            vec![Some(x2d), Some(gamma)],
+            vec![Some(y_simp)],
+            simp_attrs,
+        ));
+
+        // 4. RotaryEmbedding with 1-D scalar-start position_ids=[7] -> declined.
+        let y_rot = g.create_value(DataType::Float32, static_shape([1, 2, 3, 4]));
+        g.insert_node(contrib_node(
+            "RotaryEmbedding",
+            vec![Some(x4d), Some(pos1d), Some(cos2d), Some(sin2d)],
+            vec![Some(y_rot)],
+            HashMap::new(),
+        ));
+
+        // 5. LinearAttention with positive v_num_heads != kv_num_heads -> declined.
+        let y_la = g.create_value(DataType::Float32, static_shape([1, 2, 8]));
+        let s_la = g.create_value(DataType::Float32, static_shape([1, 4, 2, 2]));
+        let mut la_attrs = HashMap::new();
+        la_attrs.insert("q_num_heads".into(), Attribute::Int(2));
+        la_attrs.insert("kv_num_heads".into(), Attribute::Int(2));
+        la_attrs.insert("v_num_heads".into(), Attribute::Int(4));
+        la_attrs.insert("update_rule".into(), Attribute::String("linear".into()));
+        g.insert_node(contrib_node(
+            "LinearAttention",
+            vec![Some(q), Some(k), Some(v)],
+            vec![Some(y_la), Some(s_la)],
+            la_attrs,
+        ));
+
+        // 6. QuickGelu with alpha <= 0 -> declined.
+        let y_qg0 = g.create_value(DataType::Float32, static_shape([2, 4]));
+        let mut qg0_attrs = HashMap::new();
+        qg0_attrs.insert("alpha".into(), Attribute::Float(0.0));
+        g.insert_node(contrib_node(
+            "QuickGelu",
+            vec![Some(x2d)],
+            vec![Some(y_qg0)],
+            qg0_attrs,
+        ));
+        let y_qgn = g.create_value(DataType::Float32, static_shape([2, 4]));
+        let mut qgn_attrs = HashMap::new();
+        qgn_attrs.insert("alpha".into(), Attribute::Float(-1.0));
+        g.insert_node(contrib_node(
+            "QuickGelu",
+            vec![Some(x2d)],
+            vec![Some(y_qgn)],
+            qgn_attrs,
+        ));
+
+        for out in [y_ba, y_sln, y_simp, y_rot, y_la, s_la, y_qg0, y_qgn] {
+            g.add_output(out);
+        }
+
+        run(&mut g);
+
+        assert_eq!(
+            count_domain(&g, MICROSOFT_DOMAIN),
+            7,
+            "all 7 guarded non-standard / unsafe contrib nodes must remain unlowered"
+        );
+    }
+
+    #[test]
+    fn allow_opset_bump_false_skips_inverse_for_ep_context_portability() {
+        let mut g = Graph::new();
+        g.set_opset_import("", 17);
+        g.set_opset_import(MICROSOFT_DOMAIN, 1);
+        let sq = g.create_named_value("sq", DataType::Float64, static_shape([2, 2]));
+        let out = g.create_named_value("out", DataType::Float64, static_shape([2, 2]));
+        g.add_input(sq);
+        g.add_output(out);
+        g.insert_node(contrib_node(
+            "Inverse",
+            vec![Some(sq)],
+            vec![Some(out)],
+            HashMap::new(),
+        ));
+
+        MicrosoftDomainLowering::with_config(MicrosoftDomainLoweringConfig {
+            allow_opset_bump: false,
+            max_opset: Some(29),
+        })
+        .run(&mut g, &PassContext::new())
+        .unwrap();
+
+        assert_eq!(count_domain(&g, MICROSOFT_DOMAIN), 1);
+        assert_eq!(count_domain(&g, TORCH_ATEN_DOMAIN), 0);
+        assert!(!g.opset_imports().contains_key(TORCH_ATEN_DOMAIN));
     }
 }
