@@ -830,12 +830,13 @@ struct ImportedInput {
 // pinning overlapping 4 GiB MTLBuffers in MTLResidencySet.
 std::optional<ImportedInput> ImportFlatInput(
     const std::shared_ptr<MetalDevice> &metal_device,
-    const MappedInput &mapping, const void *input, size_t bytes) {
+    const MappedInput &mapping, const void *input, size_t bytes,
+    size_t min_align = 16) {
   id<MTLDevice> device = metal_device->device;
   const size_t page = getpagesize();
   const uintptr_t base = reinterpret_cast<uintptr_t>(mapping.base);
   const uintptr_t data = reinterpret_cast<uintptr_t>(input);
-  if (base % page != 0 || data < base || data % 16 != 0)
+  if (base % page != 0 || data < base || data % min_align != 0)
     return std::nullopt;
   const size_t offset = data - base;
   const size_t complete_bytes = mapping.bytes / page * page;
@@ -1596,8 +1597,19 @@ public:
           }
           ForgetSharedBindingLocked(*ext);
           auto descriptor = idle.GetDescriptor();
+          // Apple Silicon Metal `setBuffer:offset:` requires 4-byte alignment
+          // (vs 16-byte for float4/int4 vector reads). Packed raw-word weight
+          // ports (`kInt32`, e.g. 8-byte-aligned BF16/FP16/Q8 safetensors
+          // weights read via `ushort*`/`packed_ushort4*`/`bfloat*`/`Q8Block*`)
+          // can bind directly from the NoCopy shard slab at 4-byte alignment,
+          // avoiding multi-GB `ImportAlignedCopy` duplication and swap pressure.
+          const size_t min_align =
+              (port.dtype == ml_drift::DataType::kInt32 &&
+               [device_->device supportsFamily:MTLGPUFamilyApple1])
+                  ? 4
+                  : 16;
           auto imported = mapping ? ImportFlatInput(device_, *mapping,
-                                                    inputs[i], bytes)
+                                                    inputs[i], bytes, min_align)
                                   : std::nullopt;
           if (!imported && mapping && mapping->cache) {
             imported = ImportAlignedCopy(device_, *mapping, inputs[i], bytes);
