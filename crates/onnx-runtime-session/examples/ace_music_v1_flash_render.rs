@@ -607,258 +607,408 @@ fn main() {
             let dit_steps: usize = job["dit_steps"].as_u64().unwrap_or(16) as usize;
             let dit_sampler = job["dit_sampler"].as_str().unwrap_or("ab3");
             let seed: u64 = job["seed"].as_u64().unwrap_or(42);
+            let min_frames: usize =
+                job["min_frames"].as_u64().unwrap_or(num_frames as u64) as usize;
+            let codes_cache = job["codes_cache"].as_str().map(PathBuf::from);
+            let latents_cache = job["latents_cache"].as_str().map(PathBuf::from);
             let noise = read_f32_bin(Path::new(job["noise_bin"].as_str().unwrap()));
-            assert_eq!(noise.len(), num_frames * 128);
+            assert!(
+                noise.len() >= num_frames * 128,
+                "noise_bin must contain at least {num_frames}x128 floats"
+            );
 
             let total_start = Instant::now();
 
             // ---- Stage 1: Real Looped Qwen3.5-2B LM (opset 29) ----
-            eprintln!("[Stage 1/4] Loading Looped Qwen3.5-2B LM (opset 29)...");
-            let t_s1 = Instant::now();
-            let mut prelude = InferenceSession::load(model_dir.join("lm_prelude.onnx")).unwrap();
-            let mut recurrent =
-                InferenceSession::load(model_dir.join("lm_recurrent_block.onnx")).unwrap();
-            let mut coda = InferenceSession::load(model_dir.join("lm_coda.onnx")).unwrap();
-            let mut st_pre = StageState::new_empty();
-            let mut st_p0 = StageState::new_empty();
-            let mut st_p1 = StageState::new_empty();
-            let mut st_coda = StageState::new_empty();
-            eprintln!(
-                "  LM loaded in {:.2}s; prefilling {} tokens...",
-                t_s1.elapsed().as_secs_f64(),
-                lm_prompt_ids.len()
-            );
-
-            let t_pre = Instant::now();
-            let pre_t = Tensor::from_i64(&[1, lm_prompt_ids.len()], &lm_prompt_ids).unwrap();
-            let mut logits = run_lm_step(
-                &mut prelude,
-                &mut recurrent,
-                &mut coda,
-                &mut st_pre,
-                &mut st_p0,
-                &mut st_p1,
-                &mut st_coda,
-                &pre_t,
-            );
-            eprintln!(
-                "  LM prefill done in {:.2}s; generating {} music tokens (25 Hz = {:.2}s audio)...",
-                t_pre.elapsed().as_secs_f64(),
-                num_frames,
-                num_frames as f64 / 25.0
-            );
-
-            let mut rng = XorShift64::new(seed);
-            let mut raw_ids: Vec<i64> = Vec::with_capacity(num_frames);
-            let mut music_codes: Vec<i64> = Vec::with_capacity(num_frames);
-            let t_dec = Instant::now();
-            for step in 0..num_frames {
-                let tok = sample_music_token(
-                    &logits,
-                    &raw_ids,
-                    first_music,
-                    last_music,
-                    &eos_ids,
-                    1.0,
-                    100,
-                    0.95,
-                    1.2,
-                    50,
-                    false, // render exact requested duration
-                    &mut rng,
+            let (music_codes, lm_secs) = if let Some(cache) =
+                codes_cache.as_ref().filter(|p| p.exists())
+            {
+                let cached: Vec<i64> =
+                    serde_json::from_str(&fs::read_to_string(cache).unwrap()).unwrap();
+                eprintln!(
+                    "[Stage 1/4] Loaded {} cached music codes ({:.2}s audio) from {}",
+                    cached.len(),
+                    cached.len() as f64 / 25.0,
+                    cache.display()
                 );
-                raw_ids.push(tok);
-                music_codes.push(tok - first_music as i64);
-                if (step + 1) % 25 == 0 || step + 1 == num_frames {
-                    let dt = t_dec.elapsed().as_secs_f64();
-                    eprintln!(
-                        "  LM token {}/{} ({:.2} tok/s) latest_code={}",
-                        step + 1,
-                        num_frames,
-                        (step + 1) as f64 / dt,
-                        music_codes.last().unwrap()
+                (cached, 0.0f64)
+            } else {
+                eprintln!("[Stage 1/4] Loading Looped Qwen3.5-2B LM (opset 29)...");
+                let t_s1 = Instant::now();
+                let mut prelude =
+                    InferenceSession::load(model_dir.join("lm_prelude.onnx")).unwrap();
+                let mut recurrent =
+                    InferenceSession::load(model_dir.join("lm_recurrent_block.onnx")).unwrap();
+                let mut coda = InferenceSession::load(model_dir.join("lm_coda.onnx")).unwrap();
+                let mut st_pre = StageState::new_empty();
+                let mut st_p0 = StageState::new_empty();
+                let mut st_p1 = StageState::new_empty();
+                let mut st_coda = StageState::new_empty();
+                eprintln!(
+                    "  LM loaded in {:.2}s; prefilling {} tokens...",
+                    t_s1.elapsed().as_secs_f64(),
+                    lm_prompt_ids.len()
+                );
+
+                let t_pre = Instant::now();
+                let pre_t = Tensor::from_i64(&[1, lm_prompt_ids.len()], &lm_prompt_ids).unwrap();
+                let mut logits = run_lm_step(
+                    &mut prelude,
+                    &mut recurrent,
+                    &mut coda,
+                    &mut st_pre,
+                    &mut st_p0,
+                    &mut st_p1,
+                    &mut st_coda,
+                    &pre_t,
+                );
+                eprintln!(
+                    "  LM prefill done in {:.2}s; generating {min_frames}..{num_frames} music tokens (25 Hz = {:.2}..{:.2}s audio)...",
+                    t_pre.elapsed().as_secs_f64(),
+                    min_frames as f64 / 25.0,
+                    num_frames as f64 / 25.0
+                );
+
+                let mut rng = XorShift64::new(seed);
+                let mut raw_ids: Vec<i64> = Vec::with_capacity(num_frames);
+                let mut codes: Vec<i64> = Vec::with_capacity(num_frames);
+                let t_dec = Instant::now();
+                for step in 0..num_frames {
+                    let allow_eos = step >= min_frames;
+                    let tok = sample_music_token(
+                        &logits,
+                        &raw_ids,
+                        first_music,
+                        last_music,
+                        &eos_ids,
+                        1.0,
+                        100,
+                        0.95,
+                        1.2,
+                        50,
+                        allow_eos,
+                        &mut rng,
                     );
+                    if allow_eos && eos_ids.contains(&(tok as usize)) {
+                        eprintln!(
+                            "  LM emitted natural EOS at step {} ({:.2}s audio)",
+                            step,
+                            step as f64 / 25.0
+                        );
+                        break;
+                    }
+                    raw_ids.push(tok);
+                    codes.push(tok - first_music as i64);
+                    if (step + 1) % 50 == 0 || step + 1 == num_frames {
+                        let dt = t_dec.elapsed().as_secs_f64();
+                        eprintln!(
+                            "  LM token {}/{} ({:.2} tok/s, {:.1}s audio) latest_code={}",
+                            step + 1,
+                            num_frames,
+                            (step + 1) as f64 / dt,
+                            (step + 1) as f64 / 25.0,
+                            codes.last().unwrap()
+                        );
+                    }
+                    if step + 1 < num_frames {
+                        let step_t = Tensor::from_i64(&[1, 1], &[tok]).unwrap();
+                        logits = run_lm_step(
+                            &mut prelude,
+                            &mut recurrent,
+                            &mut coda,
+                            &mut st_pre,
+                            &mut st_p0,
+                            &mut st_p1,
+                            &mut st_coda,
+                            &step_t,
+                        );
+                    }
                 }
-                if step + 1 < num_frames {
-                    let step_t = Tensor::from_i64(&[1, 1], &[tok]).unwrap();
-                    logits = run_lm_step(
-                        &mut prelude,
-                        &mut recurrent,
-                        &mut coda,
-                        &mut st_pre,
-                        &mut st_p0,
-                        &mut st_p1,
-                        &mut st_coda,
-                        &step_t,
-                    );
+                let elapsed = t_dec.elapsed().as_secs_f64();
+                if let Some(cache) = codes_cache.as_ref() {
+                    fs::write(cache, serde_json::to_string(&codes).unwrap()).unwrap();
+                    eprintln!("  Saved {} music codes to {}", codes.len(), cache.display());
                 }
-            }
-            let lm_secs = t_dec.elapsed().as_secs_f64();
-            drop(prelude);
-            drop(recurrent);
-            drop(coda);
-            drop(st_pre);
-            drop(st_p0);
-            drop(st_p1);
-            drop(st_coda);
-
-            // ---- Stage 2: Real Text & Lyrics Encoders (opset 29) ----
-            eprintln!(
-                "[Stage 2/4] Encoding caption ({} tok) & lyrics ({} tok)...",
-                dit_prompt_ids.len(),
-                dit_lyric_ids.len()
-            );
-            let t_s2 = Instant::now();
-            let mut p_enc = InferenceSession::load(model_dir.join("prompt_encoder.onnx")).unwrap();
-            let p_h = p_enc
-                .run(&[(
-                    "input_ids",
-                    &Tensor::from_i64(&[1, dit_prompt_ids.len()], &dit_prompt_ids).unwrap(),
-                )])
-                .unwrap()
-                .pop()
-                .unwrap();
-            drop(p_enc);
-            let mut l_enc = InferenceSession::load(model_dir.join("lyrics_encoder.onnx")).unwrap();
-            let l_h = l_enc
-                .run(&[(
-                    "input_ids",
-                    &Tensor::from_i64(&[1, dit_lyric_ids.len()], &dit_lyric_ids).unwrap(),
-                )])
-                .unwrap()
-                .pop()
-                .unwrap();
-            drop(l_enc);
-            let text_secs = t_s2.elapsed().as_secs_f64();
-            eprintln!("  Text towers encoded in {text_secs:.2}s");
-
-            // ---- Stage 3: Real Bidirectional Refiner DiT Flow Matching (opset 29) ----
-            eprintln!(
-                "[Stage 3/4] Running Flow-Matching DiT ({dit_steps} steps, sampler={dit_sampler}, {num_frames} frames)..."
-            );
-            let t_s3 = Instant::now();
-            let mut prep = InferenceSession::load(model_dir.join("dit_prepare.onnx")).unwrap();
-            let m_t = Tensor::from_i64(&[num_frames], &music_codes).unwrap();
-            let mut prep_outs = prep
-                .run(&[
-                    ("prompt_h", &p_h),
-                    ("lyric_h", &l_h),
-                    ("music_tokens", &m_t),
-                ])
-                .unwrap();
-            let music_h = prep_outs.pop().unwrap();
-            let static_tail = prep_outs.pop().unwrap();
-            let prefix_h = prep_outs.pop().unwrap();
-            drop(prep);
-
-            let mut dit = InferenceSession::load(model_dir.join("dit_step.onnx")).unwrap();
-            let mut predict = |x0: &[f32], eps: &[f32], raw_t: f32| -> Vec<f32> {
-                let state: Vec<f32> = x0
-                    .iter()
-                    .zip(eps)
-                    .map(|(&a, &b)| (1.0 - raw_t) * a + raw_t * b)
-                    .collect();
-                let val_t = Tensor::from_f32(&[num_frames, 128], &state).unwrap();
-                let time_t = Tensor::from_f32(&[1], &[raw_t]).unwrap();
-                dit.run(&[
-                    ("value", &val_t),
-                    ("time", &time_t),
-                    ("prefix_h", &prefix_h),
-                    ("static_tail", &static_tail),
-                    ("music_h", &music_h),
-                ])
-                .unwrap()
-                .pop()
-                .unwrap()
-                .to_vec_f32()
+                (codes, elapsed)
             };
 
-            let n = noise.len();
-            let mut x0 = vec![0.0f32; n];
-            let mut eps = noise.clone();
-            if dit_sampler == "ab3" {
-                let times = euler_times(dit_steps - 1, 1.0);
-                let mut history: Vec<(f32, Vec<f32>)> = Vec::new();
-                for idx in 0..(times.len() - 1) {
-                    let t_step = Instant::now();
-                    let time = times[idx];
-                    let step_dt = time - times[idx + 1];
-                    let state: Vec<f32> = x0
-                        .iter()
-                        .zip(&eps)
-                        .map(|(&a, &b)| (1.0 - time) * a + time * b)
-                        .collect();
-                    let vel = predict(&x0, &eps, time);
-                    history.insert(0, (time, vel));
-                    if history.len() > 3 {
-                        history.truncate(3);
-                    }
-                    let increment = if idx == 0 {
-                        let v0 = &history[0].1;
-                        let half_x0: Vec<f32> =
-                            state.iter().zip(v0).map(|(&s, &v)| s - time * v).collect();
-                        let half_eps: Vec<f32> = state
-                            .iter()
-                            .zip(v0)
-                            .map(|(&s, &v)| s + (1.0 - time) * v)
-                            .collect();
-                        predict(&half_x0, &half_eps, time - step_dt * 0.5)
+            let total_frames = music_codes.len();
+
+            // ---- Stage 2 & Stage 3: Text Encoders + Overlapping Streaming DiT (opset 29) ----
+            let (full_latents, text_secs, dit_secs) = if let Some(cache) =
+                latents_cache.as_ref().filter(|p| p.exists())
+            {
+                let cached = read_f32_bin(cache);
+                assert_eq!(cached.len(), total_frames * 128);
+                eprintln!(
+                    "[Stage 2-3/4] Loaded cached latents ({total_frames}x128) from {}",
+                    cache.display()
+                );
+                (cached, 0.0f64, 0.0f64)
+            } else {
+                eprintln!(
+                    "[Stage 2/4] Encoding caption ({} tok) & lyrics ({} tok)...",
+                    dit_prompt_ids.len(),
+                    dit_lyric_ids.len()
+                );
+                let t_s2 = Instant::now();
+                let mut p_enc =
+                    InferenceSession::load(model_dir.join("prompt_encoder.onnx")).unwrap();
+                let p_h = p_enc
+                    .run(&[(
+                        "input_ids",
+                        &Tensor::from_i64(&[1, dit_prompt_ids.len()], &dit_prompt_ids).unwrap(),
+                    )])
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                drop(p_enc);
+                let mut l_enc =
+                    InferenceSession::load(model_dir.join("lyrics_encoder.onnx")).unwrap();
+                let l_h = l_enc
+                    .run(&[(
+                        "input_ids",
+                        &Tensor::from_i64(&[1, dit_lyric_ids.len()], &dit_lyric_ids).unwrap(),
+                    )])
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                drop(l_enc);
+                let t_text = t_s2.elapsed().as_secs_f64();
+                eprintln!("  Text towers encoded in {t_text:.2}s");
+
+                // Upstream ACE-Music-V1-Flash overlapping streaming windows:
+                // CONTEXT = 256, HOP = 512, WINDOW_FRAMES = 768, redo = 16 -> locked = overlap - redo.
+                const CONTEXT: usize = 256;
+                const HOP: usize = 512;
+                const WINDOW_FRAMES: usize = CONTEXT + HOP; // 768
+                const REDO: usize = 16;
+
+                let mut windows: Vec<(usize, usize, usize, usize)> = Vec::new(); // (start, end, overlap, locked)
+                let mut written = 0usize;
+                while written < total_frames {
+                    let overlap = written.min(CONTEXT);
+                    let w_start = written - overlap;
+                    let w_end = (w_start + WINDOW_FRAMES).min(total_frames);
+                    let redo = overlap.min(REDO);
+                    let locked = overlap - redo;
+                    windows.push((w_start, w_end, overlap, locked));
+                    written = w_end;
+                }
+
+                eprintln!(
+                    "[Stage 3/4] Running Flow-Matching DiT ({dit_steps} NFE, sampler={dit_sampler}, {total_frames} frames across {} overlapping windows)...",
+                    windows.len()
+                );
+                let t_s3 = Instant::now();
+                let mut prep = InferenceSession::load(model_dir.join("dit_prepare.onnx")).unwrap();
+                let mut dit = InferenceSession::load(model_dir.join("dit_step.onnx")).unwrap();
+                let mut song_latents = vec![0.0f32; total_frames * 128];
+
+                for (win_i, &(w_start, w_end, overlap, locked)) in windows.iter().enumerate() {
+                    let w_len = w_end - w_start;
+                    let t_win = Instant::now();
+                    eprintln!(
+                        "  Window {}/{}: frames [{w_start}..{w_end}) (len={w_len}, overlap={overlap}, locked={locked})",
+                        win_i + 1,
+                        windows.len()
+                    );
+                    let m_t = Tensor::from_i64(&[w_len], &music_codes[w_start..w_end]).unwrap();
+                    let mut prep_outs = prep
+                        .run(&[
+                            ("prompt_h", &p_h),
+                            ("lyric_h", &l_h),
+                            ("music_tokens", &m_t),
+                        ])
+                        .unwrap();
+                    let music_h = prep_outs.pop().unwrap();
+                    let static_tail = prep_outs.pop().unwrap();
+                    let prefix_h = prep_outs.pop().unwrap();
+
+                    let win_noise = &noise[w_start * 128..w_end * 128];
+                    let reference: Vec<f32> = if locked > 0 {
+                        song_latents[w_start * 128..(w_start + locked) * 128].to_vec()
                     } else {
-                        let nodes: Vec<f32> = history.iter().map(|&(t, _)| t).collect();
-                        let weights = adams_bashforth_weights(&nodes, time, time - step_dt);
-                        let mut acc = vec![0.0f32; n];
-                        for (&w, (_, v)) in weights.iter().zip(&history) {
-                            for i in 0..n {
-                                acc[i] += w * v[i];
+                        Vec::new()
+                    };
+
+                    let mut predict = |x0: &[f32], eps: &[f32], raw_t: f32| -> Vec<f32> {
+                        let mut state: Vec<f32> = x0
+                            .iter()
+                            .zip(eps)
+                            .map(|(&a, &b)| (1.0 - raw_t) * a + raw_t * b)
+                            .collect();
+                        if locked > 0 {
+                            let locked_elems = locked * 128;
+                            for i in 0..locked_elems {
+                                state[i] = (1.0 - raw_t) * reference[i] + raw_t * win_noise[i];
                             }
                         }
-                        acc
+                        let val_t = Tensor::from_f32(&[w_len, 128], &state).unwrap();
+                        let time_t = Tensor::from_f32(&[1], &[raw_t]).unwrap();
+                        dit.run(&[
+                            ("value", &val_t),
+                            ("time", &time_t),
+                            ("prefix_h", &prefix_h),
+                            ("static_tail", &static_tail),
+                            ("music_h", &music_h),
+                        ])
+                        .unwrap()
+                        .pop()
+                        .unwrap()
+                        .to_vec_f32()
                     };
-                    for i in 0..n {
-                        x0[i] = state[i] - time * increment[i];
-                        eps[i] = state[i] + (1.0 - time) * increment[i];
-                    }
-                    eprintln!(
-                        "  DiT AB3 interval {}/{} ({:.2}s)",
-                        idx + 1,
-                        times.len() - 1,
-                        t_step.elapsed().as_secs_f64()
-                    );
-                }
-            } else {
-                let times = euler_times(dit_steps, 1.0);
-                for (idx, &time) in times.iter().enumerate().take(times.len() - 1) {
-                    let t_step = Instant::now();
-                    let vel = predict(&x0, &eps, time);
-                    for i in 0..n {
-                        let state = (1.0 - time) * x0[i] + time * eps[i];
-                        x0[i] = state - time * vel[i];
-                        eps[i] = state + (1.0 - time) * vel[i];
-                    }
-                    eprintln!(
-                        "  DiT Euler step {}/{} ({:.2}s)",
-                        idx + 1,
-                        dit_steps,
-                        t_step.elapsed().as_secs_f64()
-                    );
-                }
-            }
-            let dit_secs = t_s3.elapsed().as_secs_f64();
-            drop(dit);
 
-            // ---- Stage 4: Real EAR-VAE2 Spectral Audio Decoder + 4096-pt iSTFT (opset 29) ----
-            eprintln!("[Stage 4/4] Decoding {num_frames} latent frames to 48 kHz stereo PCM...");
+                    let n = w_len * 128;
+                    let mut x0 = vec![0.0f32; n];
+                    let mut eps = win_noise.to_vec();
+                    if dit_sampler == "ab3" {
+                        let times = euler_times(dit_steps - 1, 1.0);
+                        let mut history: Vec<(f32, Vec<f32>)> = Vec::new();
+                        for idx in 0..(times.len() - 1) {
+                            let t_step = Instant::now();
+                            let time = times[idx];
+                            let step_dt = time - times[idx + 1];
+                            let state: Vec<f32> = x0
+                                .iter()
+                                .zip(&eps)
+                                .map(|(&a, &b)| (1.0 - time) * a + time * b)
+                                .collect();
+                            let vel = predict(&x0, &eps, time);
+                            history.insert(0, (time, vel));
+                            if history.len() > 3 {
+                                history.truncate(3);
+                            }
+                            let increment = if idx == 0 {
+                                let v0 = &history[0].1;
+                                let half_x0: Vec<f32> =
+                                    state.iter().zip(v0).map(|(&s, &v)| s - time * v).collect();
+                                let half_eps: Vec<f32> = state
+                                    .iter()
+                                    .zip(v0)
+                                    .map(|(&s, &v)| s + (1.0 - time) * v)
+                                    .collect();
+                                predict(&half_x0, &half_eps, time - step_dt * 0.5)
+                            } else {
+                                let nodes: Vec<f32> = history.iter().map(|&(t, _)| t).collect();
+                                let weights = adams_bashforth_weights(&nodes, time, time - step_dt);
+                                let mut acc = vec![0.0f32; n];
+                                for (&w, (_, v)) in weights.iter().zip(&history) {
+                                    for i in 0..n {
+                                        acc[i] += w * v[i];
+                                    }
+                                }
+                                acc
+                            };
+                            for i in 0..n {
+                                x0[i] = state[i] - time * increment[i];
+                                eps[i] = state[i] + (1.0 - time) * increment[i];
+                            }
+                            eprintln!(
+                                "    W{} AB3 interval {}/{} ({:.2}s)",
+                                win_i + 1,
+                                idx + 1,
+                                times.len() - 1,
+                                t_step.elapsed().as_secs_f64()
+                            );
+                        }
+                    } else {
+                        let times = euler_times(dit_steps, 1.0);
+                        for (idx, &time) in times.iter().enumerate().take(times.len() - 1) {
+                            let t_step = Instant::now();
+                            let vel = predict(&x0, &eps, time);
+                            for i in 0..n {
+                                let state = (1.0 - time) * x0[i] + time * eps[i];
+                                x0[i] = state - time * vel[i];
+                                eps[i] = state + (1.0 - time) * vel[i];
+                            }
+                            eprintln!(
+                                "    W{} Euler step {}/{} ({:.2}s)",
+                                win_i + 1,
+                                idx + 1,
+                                dit_steps,
+                                t_step.elapsed().as_secs_f64()
+                            );
+                        }
+                    }
+                    // Preserve locked overlap from prior window; copy fresh editable tail + new hop.
+                    let write_from = locked;
+                    song_latents[(w_start + write_from) * 128..w_end * 128]
+                        .copy_from_slice(&x0[write_from * 128..]);
+                    eprintln!(
+                        "  Window {} finished in {:.2}s",
+                        win_i + 1,
+                        t_win.elapsed().as_secs_f64()
+                    );
+                }
+                let t_dit = t_s3.elapsed().as_secs_f64();
+                if let Some(cache) = latents_cache.as_ref() {
+                    write_f32_bin(cache, &song_latents);
+                    eprintln!("  Saved full latents to {}", cache.display());
+                }
+                (song_latents, t_text, t_dit)
+            };
+
+            // ---- Stage 4: Chunked EAR-VAE2 Spectral Audio Decoder + 4096-pt iSTFT (opset 29) ----
+            // Matches upstream `audio_decoder.py::iter_pcm` (chunk=128, overlap=32, spl=1920).
+            const DEC_CHUNK: usize = 128;
+            const DEC_OVERLAP: usize = 32;
+            const SPL: usize = 1920;
+            let last_start = total_frames.saturating_sub(DEC_CHUNK);
+            let mut starts: Vec<usize> = (0..last_start).step_by(DEC_CHUNK - DEC_OVERLAP).collect();
+            starts.push(last_start);
+
+            eprintln!(
+                "[Stage 4/4] Decoding {total_frames} latent frames in {} chunks (chunk={DEC_CHUNK}, overlap={DEC_OVERLAP})...",
+                starts.len()
+            );
             let t_s4 = Instant::now();
             let mut dec = InferenceSession::load(model_dir.join("audio_decoder.onnx")).unwrap();
-            let lat_t = Tensor::from_f32(&[1, num_frames, 128], &x0).unwrap();
-            let pcm = dec
-                .run(&[("latent", &lat_t)])
-                .unwrap()
-                .pop()
-                .unwrap()
-                .to_vec_f32();
+            let total_samples = total_frames * SPL;
+            let mut full_l = Vec::with_capacity(total_samples);
+            let mut full_r = Vec::with_capacity(total_samples);
+            let mut position = 0usize;
+
+            for (ci, &start) in starts.iter().enumerate() {
+                let end = (start + DEC_CHUNK).min(total_frames);
+                let stable_end = if start == last_start {
+                    end
+                } else {
+                    end - DEC_OVERLAP / 2
+                };
+                if stable_end * SPL <= position {
+                    continue;
+                }
+                let c_len = end - start;
+                let t_c = Instant::now();
+                let lat_t =
+                    Tensor::from_f32(&[1, c_len, 128], &full_latents[start * 128..end * 128])
+                        .unwrap();
+                let chunk_pcm = dec
+                    .run(&[("latent", &lat_t)])
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+                    .to_vec_f32();
+                let c_samples = c_len * SPL;
+                let rel_start = position - start * SPL;
+                let rel_end = (stable_end - start) * SPL;
+                full_l.extend_from_slice(&chunk_pcm[rel_start..rel_end]);
+                full_r.extend_from_slice(&chunk_pcm[c_samples + rel_start..c_samples + rel_end]);
+                position = stable_end * SPL;
+                eprintln!(
+                    "  Decoder chunk {}/{}: frames [{start}..{end}) -> published {:.2}s ({:.2}s)",
+                    ci + 1,
+                    starts.len(),
+                    position as f64 / 48_000.0,
+                    t_c.elapsed().as_secs_f64()
+                );
+            }
             let dec_secs = t_s4.elapsed().as_secs_f64();
-            let num_samples = pcm.len() / 2;
+            let num_samples = full_l.len();
+            let mut pcm = Vec::with_capacity(num_samples * 2);
+            pcm.extend_from_slice(&full_l);
+            pcm.extend_from_slice(&full_r);
             write_wav_stereo_48k_pcm16(&out_wav, &pcm, num_samples);
 
             let peak = pcm.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
@@ -877,7 +1027,11 @@ fn main() {
             eprintln!(
                 "Timings: LM={:.2}s ({:.2} tok/s) | Text={:.2}s | DiT={:.2}s | Decoder={:.2}s | Total={:.2}s",
                 lm_secs,
-                num_frames as f64 / lm_secs,
+                if lm_secs > 0.0 {
+                    total_frames as f64 / lm_secs
+                } else {
+                    0.0
+                },
                 text_secs,
                 dit_secs,
                 dec_secs,

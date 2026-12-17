@@ -2,6 +2,7 @@
 
 use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{Attribute, DataType, Node};
+use rayon::prelude::*;
 
 use crate::dispatch_float;
 use crate::dtype::{
@@ -482,7 +483,7 @@ impl ConvTransposeKernel {
         }
 
         if n > 0 && k > 0 && m > 0 {
-            const MAX_COL_BYTES: usize = 16 * 1024 * 1024;
+            const MAX_COL_BYTES: usize = 64 * 1024 * 1024;
             let bytes_per_col = m.saturating_mul(std::mem::size_of::<f32>());
             if bytes_per_col == 0 || bytes_per_col > MAX_COL_BYTES {
                 return dispatch_float!(inputs[0].dtype, "ConvTranspose", T => {
@@ -511,15 +512,20 @@ impl ConvTransposeKernel {
 
             for g in 0..self.group {
                 let w_base = g * ic_g * m;
-                for c in 0..k {
-                    let src_row = &w[w_base + c * m..w_base + (c + 1) * m];
-                    for row in 0..m {
-                        w_t[row * k + c] = src_row[row];
-                    }
-                }
+                let w_group = &w[w_base..w_base + k * m];
+                // Transpose [ic_g, oc_g * kh * kw] -> [oc_g * kh * kw, ic_g] in parallel across rows.
+                w_t.par_chunks_mut(k)
+                    .enumerate()
+                    .for_each(|(row, dst_row)| {
+                        for c in 0..k {
+                            dst_row[c] = w_group[c * m + row];
+                        }
+                    });
                 for b in 0..batch {
                     let x_base = (b * ic + g * ic_g) * n;
                     let x_group = &x[x_base..x_base + k * n];
+                    let out_group_start = (b * output_channels + g * oc_g) * out_hw;
+                    let out_group = &mut output[out_group_start..out_group_start + oc_g * out_hw];
                     let mut n0 = 0usize;
                     while n0 < n {
                         let cur_n = (n - n0).min(tile_n);
@@ -527,10 +533,12 @@ impl ConvTransposeKernel {
                         let x_src: &[f32] = if cur_n == n {
                             x_group
                         } else {
-                            for c in 0..k {
-                                x_tile[c * cur_n..(c + 1) * cur_n]
-                                    .copy_from_slice(&x_group[c * n + n0..c * n + n0 + cur_n]);
-                            }
+                            x_tile[..k * cur_n]
+                                .par_chunks_mut(cur_n)
+                                .enumerate()
+                                .for_each(|(c, dst)| {
+                                    dst.copy_from_slice(&x_group[c * n + n0..c * n + n0 + cur_n]);
+                                });
                             &x_tile[..k * cur_n]
                         };
                         if cur_n == tile_n {
@@ -543,29 +551,69 @@ impl ConvTransposeKernel {
                             tail_bound.run_f32(&w_t, x_src, col_slice)?;
                         }
 
-                        // 2D col2im scatter-add for spatial indices [n0..n0 + cur_n).
-                        for o in 0..oc_g {
-                            let out_ch = g * oc_g + o;
-                            let out_slice =
-                                &mut output[(b * output_channels + out_ch) * out_hw..][..out_hw];
+                        // Parallel 2D col2im scatter-add across output channels without per-pixel division.
+                        let col_ref: &[f32] = col_slice;
+                        let start_ih = n0 / in_w;
+                        let start_iw = n0 % in_w;
+                        let scatter_channel = |(o, out_slice): (usize, &mut [f32])| {
                             for khi in 0..kh {
                                 let kh_off = (khi * dh) as i64 - pad_h;
                                 for kwi in 0..kw {
                                     let kw_off = (kwi * dw) as i64 - pad_w;
                                     let col_row =
-                                        &col_slice[((o * kh + khi) * kw + kwi) * cur_n..][..cur_n];
-                                    for (idx, &val) in col_row.iter().enumerate() {
-                                        let flat = n0 + idx;
-                                        let ih = flat / in_w;
-                                        let iw = flat % in_w;
+                                        &col_ref[((o * kh + khi) * kw + kwi) * cur_n..][..cur_n];
+                                    let mut idx = 0usize;
+                                    let mut ih = start_ih;
+                                    let mut iw_begin = start_iw;
+                                    while idx < cur_n {
+                                        let row_rem = (in_w - iw_begin).min(cur_n - idx);
                                         let oh = (ih * sh) as i64 + kh_off;
-                                        let ow = (iw * sw) as i64 + kw_off;
-                                        if oh >= 0 && oh < out_h_i64 && ow >= 0 && ow < out_w_i64 {
-                                            out_slice[oh as usize * out_w + ow as usize] += val;
+                                        if oh >= 0 && oh < out_h_i64 {
+                                            let out_row =
+                                                &mut out_slice[oh as usize * out_w..][..out_w];
+                                            let src = &col_row[idx..idx + row_rem];
+                                            if sw == 1 {
+                                                let ow0 = iw_begin as i64 + kw_off;
+                                                let skip_l = (-ow0).max(0) as usize;
+                                                if skip_l < row_rem {
+                                                    let dst_l = (ow0 + skip_l as i64) as usize;
+                                                    if dst_l < out_w {
+                                                        let count =
+                                                            (row_rem - skip_l).min(out_w - dst_l);
+                                                        let d = &mut out_row[dst_l..dst_l + count];
+                                                        let s = &src[skip_l..skip_l + count];
+                                                        for (dv, &sv) in d.iter_mut().zip(s) {
+                                                            *dv += sv;
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                for (k_i, &val) in src.iter().enumerate() {
+                                                    let ow =
+                                                        ((iw_begin + k_i) * sw) as i64 + kw_off;
+                                                    if ow >= 0 && ow < out_w_i64 {
+                                                        out_row[ow as usize] += val;
+                                                    }
+                                                }
+                                            }
                                         }
+                                        idx += row_rem;
+                                        ih += 1;
+                                        iw_begin = 0;
                                     }
                                 }
                             }
+                        };
+                        if oc_g >= 4 && cur_n * kh * kw >= 2048 {
+                            out_group
+                                .par_chunks_mut(out_hw)
+                                .enumerate()
+                                .for_each(scatter_channel);
+                        } else {
+                            out_group
+                                .chunks_mut(out_hw)
+                                .enumerate()
+                                .for_each(scatter_channel);
                         }
                         n0 += cur_n;
                     }
@@ -941,6 +989,57 @@ mod tests {
                 );
             }
         }
+
+        // Exercise the parallel Rayon col2im branch (`oc_g >= 4 && cur_n * kh * kw >= 2048`)
+        // under an explicit 2-thread pool so it runs even when `RAYON_NUM_THREADS=1`.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let k = ConvTransposeKernel {
+                auto_pad: AutoPad::NotSet,
+                dilations: vec![1, 1],
+                group: 1,
+                kernel_shape: vec![4, 4],
+                output_padding: vec![0, 0],
+                output_shape: None,
+                pads: vec![1, 1, 1, 1],
+                strides: vec![2, 2],
+            };
+            let (batch, ic, oc, in_h, in_w) = (1usize, 4usize, 8usize, 16usize, 16usize);
+            let (out_spatial, _) = k.output_geometry(&[in_h, in_w]).unwrap();
+            let x_vals: Vec<f32> = (0..batch * ic * in_h * in_w)
+                .map(|i| ((i * 23 + 11) % 37) as f32 * 0.05 - 0.9)
+                .collect();
+            let w_vals: Vec<f32> = (0..ic * oc * 16)
+                .map(|i| ((i * 19 + 3) % 29) as f32 * 0.04 - 0.5)
+                .collect();
+            let b_vals: Vec<f32> = (0..oc).map(|i| i as f32 * 0.1 - 0.3).collect();
+            let out_shape = [batch, oc, out_spatial[0], out_spatial[1]];
+            let out_len: usize = out_shape.iter().product();
+            let x = Owned::f32(&[batch, ic, in_h, in_w], &x_vals);
+            let w = Owned::f32(&[ic, oc, 4, 4], &w_vals);
+            let b = Owned::f32(&[oc], &b_vals);
+            let mut fast = Owned::f32(&out_shape, &vec![f32::NAN; out_len]);
+            let mut reference = Owned::f32(&out_shape, &vec![f32::NAN; out_len]);
+            k.execute_2d_gemm(&[x.view(), w.view(), b.view()], &mut [fast.view_mut()])
+                .unwrap();
+            k.execute_typed::<f32>(&[x.view(), w.view(), b.view()], &mut [reference.view_mut()])
+                .unwrap();
+            for (idx, (&a, &e)) in fast
+                .to_f32()
+                .iter()
+                .zip(reference.to_f32().iter())
+                .enumerate()
+            {
+                assert!(a.is_finite(), "parallel 2D output left NaN at idx={idx}");
+                assert!(
+                    (a - e).abs() < 1e-4,
+                    "parallel 2D idx={idx}: fast={a}, ref={e}"
+                );
+            }
+        });
     }
 
     #[test]
