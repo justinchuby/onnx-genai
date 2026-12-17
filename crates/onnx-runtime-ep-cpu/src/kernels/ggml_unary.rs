@@ -4,8 +4,6 @@ use onnx_runtime_ir::{
     ai_ggml::unary::{Kind, Unary},
 };
 
-use crate::dtype::{to_dense_f32_widen, write_dense_f32_narrow};
-
 pub(super) struct Factory;
 
 struct UnaryKernel {
@@ -79,7 +77,25 @@ fn apply(kind: Kind, x: f32) -> f32 {
     }
 }
 
+#[inline]
+fn gelu_f32_fp16_table(x: f32) -> f32 {
+    // The pinned ggml FLOAT path uses its FP16 GELU table
+    // between the two exact saturation branches.
+    if x <= -10.0 {
+        0.0
+    } else if x >= 10.0 {
+        x
+    } else {
+        let lane = half::f16::from_f32(x).to_f32();
+        half::f16::from_f32(apply(Kind::Gelu, lane)).to_f32()
+    }
+}
+
 impl Kernel for UnaryKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let name = self.spec.kind.name();
         let invalid = |detail: &str| EpError::KernelFailed(format!("{name}: {detail}"));
@@ -96,36 +112,175 @@ impl Kernel for UnaryKernel {
                 "bind matching FLOAT, FLOAT16 or BFLOAT16 input and output shapes and dtypes",
             ));
         }
-        let input = to_dense_f32_widen(name, x)?;
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(input.len())
-            .map_err(|_| invalid("cannot allocate output staging; reduce tensor size"))?;
-        if let Some([alpha_n, alpha_p, beta, eps]) = self.spec.xielu {
-            values.extend(input.iter().map(|&x| {
-                if x > 0.0 {
-                    alpha_p * x * x + beta * x
+
+        let xielu = self.spec.xielu;
+        let kind = self.spec.kind;
+        let eval_common = move |v: f32| -> f32 {
+            if let Some([alpha_n, alpha_p, beta, eps]) = xielu {
+                if v > 0.0 {
+                    alpha_p * v * v + beta * v
                 } else {
-                    (x.min(eps).exp_m1() - x) * alpha_n + beta * x
+                    (v.min(eps).exp_m1() - v) * alpha_n + beta * v
                 }
-            }));
-        } else if self.spec.kind == Kind::Gelu && x.dtype == DataType::Float32 {
-            values.extend(input.iter().map(|&x| {
-                // The pinned ggml FLOAT path uses its FP16 GELU table
-                // between the two exact saturation branches.
-                if x <= -10.0 {
-                    0.0
-                } else if x >= 10.0 {
-                    x
+            } else {
+                apply(kind, v)
+            }
+        };
+
+        match x.dtype {
+            DataType::Float32 => {
+                if xielu.is_none() && kind == Kind::Gelu {
+                    super::unary_math::execute_typed_unary::<f32>(
+                        name,
+                        x,
+                        out,
+                        true,
+                        gelu_f32_fp16_table,
+                    )
                 } else {
-                    let lane = half::f16::from_f32(x).to_f32();
-                    half::f16::from_f32(apply(Kind::Gelu, lane)).to_f32()
+                    super::unary_math::execute_typed_unary::<f32>(name, x, out, true, eval_common)
                 }
-            }));
-        } else {
-            let kind = self.spec.kind;
-            values.extend(input.iter().map(|&x| apply(kind, x)));
+            }
+            DataType::Float16 => {
+                super::unary_math::execute_typed_unary::<half::f16>(name, x, out, true, move |v| {
+                    half::f16::from_f32(eval_common(v.to_f32()))
+                })
+            }
+            DataType::BFloat16 => {
+                super::unary_math::execute_typed_unary::<half::bf16>(name, x, out, true, move |v| {
+                    half::bf16::from_f32(eval_common(v.to_f32()))
+                })
+            }
+            _ => unreachable!("dtype validated above"),
         }
-        write_dense_f32_narrow(name, out, &values)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+    use onnx_runtime_ir::DeviceId;
+    use std::mem::MaybeUninit;
+
+    #[test]
+    fn ggml_unary_direct_uninit_inplace_parallel_and_host_miri() {
+        let n = if cfg!(miri) { 80usize } else { 70_000usize };
+        let vals: Vec<f32> = (0..n).map(|i| ((i % 29) as f32 - 14.0) * 0.25).collect();
+        let shape = [n];
+        let strides = [1i64];
+
+        // 1. Direct MaybeUninit<f32> + parallel dispatch on Silu and Xielu.
+        for spec in [
+            Unary {
+                kind: Kind::Silu,
+                xielu: None,
+            },
+            Unary {
+                kind: Kind::Xielu,
+                xielu: Some([0.5, 0.25, 0.5, 1.0e-4]),
+            },
+        ] {
+            let kind = spec.kind;
+            let xielu = spec.xielu;
+            let kernel = UnaryKernel { spec };
+            assert!(!kernel.uses_workspace());
+            let mut uninit = vec![MaybeUninit::<f32>::uninit(); n];
+            let iv = TensorView::new(
+                DevicePtr(vals.as_ptr().cast()),
+                DataType::Float32,
+                &shape,
+                &strides,
+                DeviceId::cpu(),
+            );
+            let ov = TensorMut::new(
+                DevicePtrMut(uninit.as_mut_ptr().cast()),
+                DataType::Float32,
+                &shape,
+                &strides,
+                DeviceId::cpu(),
+            );
+            kernel.execute(&[iv], &mut [ov]).unwrap();
+            let got: Vec<f32> = uninit
+                .into_iter()
+                .map(|s| unsafe { s.assume_init() })
+                .collect();
+            for (&x, &g) in vals.iter().zip(&got) {
+                let w = if let Some([an, ap, b, e]) = xielu {
+                    if x > 0.0 {
+                        ap * x * x + b * x
+                    } else {
+                        (x.min(e).exp_m1() - x) * an + b * x
+                    }
+                } else {
+                    apply(kind, x)
+                };
+                assert!(
+                    (g - w).abs() <= 1e-5 * w.abs().max(1.0),
+                    "x={x}: {g} vs {w}"
+                );
+            }
+        }
+
+        // 2. Exact same-origin in-place BFloat16 (pure Rust, Miri-safe).
+        let mut bf_buf: Vec<half::bf16> = vals[..16]
+            .iter()
+            .map(|&v| half::bf16::from_f32(v))
+            .collect();
+        let expected_bf: Vec<u16> = bf_buf
+            .iter()
+            .map(|&v| half::bf16::from_f32(apply(Kind::Relu, v.to_f32())).to_bits())
+            .collect();
+        let ptr = bf_buf.as_mut_ptr();
+        let iv_bf = TensorView::new(
+            DevicePtr(ptr.cast_const().cast()),
+            DataType::BFloat16,
+            &[16],
+            &[1],
+            DeviceId::cpu(),
+        );
+        let ov_bf = TensorMut::new(
+            DevicePtrMut(ptr.cast()),
+            DataType::BFloat16,
+            &[16],
+            &[1],
+            DeviceId::cpu(),
+        );
+        UnaryKernel {
+            spec: Unary {
+                kind: Kind::Relu,
+                xielu: None,
+            },
+        }
+        .execute(&[iv_bf], &mut [ov_bf])
+        .unwrap();
+        let got_bf: Vec<u16> = bf_buf.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(got_bf, expected_bf);
+
+        // 3. Non-host output rejected cleanly.
+        let mut gpu_out = TensorMut::new(
+            DevicePtrMut(std::ptr::NonNull::<f32>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            DeviceId::cuda(0),
+        );
+        let iv = TensorView::new(
+            DevicePtr(vals.as_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        );
+        assert!(
+            UnaryKernel {
+                spec: Unary {
+                    kind: Kind::Neg,
+                    xielu: None,
+                },
+            }
+            .execute(&[iv], std::slice::from_mut(&mut gpu_out))
+            .is_err()
+        );
     }
 }

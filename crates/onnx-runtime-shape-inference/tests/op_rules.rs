@@ -1226,7 +1226,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     let registry = InferenceRegistry::default_registry();
     assert_eq!(
         registry.operator_count(),
-        335,
+        344,
         "shape-inference operator count moved: `left` is the live registry, `right` is this \
          pin. If you added or removed a handler, repin to `left` in the same commit and cover \
          the rule with a test (RULES.md §8); if you did not, a registration changed by \
@@ -1235,7 +1235,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        400,
+        409,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -5583,6 +5583,42 @@ fn cast_changes_dtype_keeps_shape_and_shape_data() {
     let sd = outs[0].shape_data.as_ref().unwrap();
     assert_eq!(sd.dtype, DataType::Int32);
     assert_eq!(sd.elems, vec![sym(0), c(8)]);
+
+    // `to` attribute with high bits set must not silently truncate to Float32 (1).
+    let bad_n = with_attr(node("Cast", 1, 1), "to", Attribute::Int((1i64 << 32) | 1));
+    let reg = InferenceRegistry::default_registry();
+    let mut imports = HashMap::new();
+    imports.insert(String::new(), 13u64);
+    let mut interner = SymbolInterner::new(0x8000_0000);
+    assert!(
+        reg.infer_node(
+            &bad_n,
+            &imports,
+            vec![f32in(vec![c(2)])],
+            MergePolicy::Strict,
+            &mut interner,
+        )
+        .is_err()
+    );
+
+    // `output_dtype` on QuantizeLinear must not silently truncate i64 -> i32.
+    let bad_q = with_attr(
+        node("QuantizeLinear", 2, 1),
+        "output_dtype",
+        Attribute::Int((1i64 << 32) | 2),
+    );
+    let mut q_imports = HashMap::new();
+    q_imports.insert(String::new(), 21u64);
+    assert!(
+        reg.infer_node(
+            &bad_q,
+            &q_imports,
+            vec![f32in(vec![c(4)]), f32in(vec![])],
+            MergePolicy::Strict,
+            &mut interner,
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -9165,6 +9201,15 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("", "Upsample", 9),
     ("", "Where", 1),
     ("", "Xor", 1),
+    ("ai.ggml", "Dsv4HcComb", 1),
+    ("ai.ggml", "Dsv4HcPost", 1),
+    ("ai.ggml", "Dsv4HcPre", 1),
+    ("ai.ggml", "Dsv4HcPreGated", 1),
+    ("ai.ggml", "GatedLinearAttn", 1),
+    ("ai.ggml", "LightningIndexer", 1),
+    ("ai.ggml", "RwkvWkv6", 1),
+    ("ai.ggml", "RwkvWkv7", 1),
+    ("ai.ggml", "TopKMask", 1),
     ("ai.onnx.ml", "ArrayFeatureExtractor", 1),
     ("ai.onnx.ml", "Binarizer", 1),
     ("ai.onnx.ml", "CategoryMapper", 1),

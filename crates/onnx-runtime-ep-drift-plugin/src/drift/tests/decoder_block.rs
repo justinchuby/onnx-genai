@@ -13315,5 +13315,192 @@ fn metal_whole_graph_rotary_gelu_layernorm_and_grouped_conv_match_cpu_reference(
         );
         assert!(g_out.iter().all(|v| v.is_finite()));
     }
+
+    // 4. Horizontally padded BF16 Conv2d (pads=[1,1,1,1], kw=3, width=40) exercises
+    //    the simdgroup_bfloat8x8 MMA fast path with zero-clamped InRow loads AND
+    //    verifies IEEE-754 border repair when an Inf weight sits on a padded tap.
+    let (pic, poc, ph, pw, pkh, pkw) = (32usize, 32usize, 4usize, 40usize, 3usize, 3usize);
+    let px: Vec<f32> = (0..pic * ph * pw)
+        .map(|i| ((i as f32 * 0.11).sin()) * 0.5)
+        .collect();
+    let pw_f32: Vec<f32> = (0..poc * pic * pkh * pkw)
+        .map(|i| ((i as f32 * 0.17).cos()) * 0.25)
+        .collect();
+    let pw_bf16: Vec<u16> = pw_f32
+        .iter()
+        .map(|&v| half::bf16::from_f32(v).to_bits())
+        .collect();
+    let pb_bf16: Vec<u16> = (0..poc)
+        .map(|i| half::bf16::from_f32((i as f32 - 16.0) * 0.02).to_bits())
+        .collect();
+    let mut pg = Graph::new();
+    pg.ensure_opset_import("", 24);
+    let px_id = pg.create_named_value("px", DataType::Float32, static_shape([1, pic, ph, pw]));
+    let pw_raw = pg.create_named_value(
+        "pw_raw",
+        DataType::BFloat16,
+        static_shape([poc, pic, pkh, pkw]),
+    );
+    let pw_f32_id = pg.create_value(DataType::Float32, static_shape([poc, pic, pkh, pkw]));
+    let pb_raw = pg.create_named_value("pb_raw", DataType::BFloat16, static_shape([poc]));
+    let pb_f32_id = pg.create_value(DataType::Float32, static_shape([poc]));
+    let py_id = pg.create_named_value("py", DataType::Float32, static_shape([1, poc, ph, pw]));
+    pg.add_input(px_id);
+    pg.set_initializer(
+        pw_raw,
+        WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(
+            DataType::BFloat16,
+            vec![poc, pic, pkh, pkw],
+            pw_bf16.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        ))),
+    );
+    pg.set_initializer(
+        pb_raw,
+        WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(
+            DataType::BFloat16,
+            vec![poc],
+            pb_bf16.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        ))),
+    );
+    pg.add_output(py_id);
+    let mut cast_w = Node::new(NodeId(0), "Cast", vec![Some(pw_raw)], vec![pw_f32_id]);
+    cast_w.attributes.insert("to".into(), Attribute::Int(1));
+    pg.insert_node(cast_w);
+    let mut cast_b = Node::new(NodeId(1), "Cast", vec![Some(pb_raw)], vec![pb_f32_id]);
+    cast_b.attributes.insert("to".into(), Attribute::Int(1));
+    pg.insert_node(cast_b);
+    let mut pconv = Node::new(
+        NodeId(2),
+        "Conv",
+        vec![Some(px_id), Some(pw_f32_id), Some(pb_f32_id)],
+        vec![py_id],
+    );
+    pconv
+        .attributes
+        .insert("pads".into(), Attribute::Ints(vec![1, 1, 1, 1]));
+    pg.insert_node(pconv);
+    assert!(crate::drift::graph::admits_source(&pg));
+    let pkernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &pg)?;
+    let mut pactual = vec![f32::NAN; poc * ph * pw];
+    pkernel.execute(
+        &[TensorView::new(
+            DevicePtr(px.as_ptr().cast()),
+            DataType::Float32,
+            &[1, pic, ph, pw],
+            &[(pic * ph * pw) as i64, (ph * pw) as i64, pw as i64, 1],
+            cpu,
+        )],
+        &mut [TensorMut::new(
+            DevicePtrMut(pactual.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[1, poc, ph, pw],
+            &[(poc * ph * pw) as i64, (ph * pw) as i64, pw as i64, 1],
+            cpu,
+        )],
+    )?;
+    let mut pexpected = vec![0.0f32; poc * ph * pw];
+    for oc in 0..poc {
+        let bv = half::bf16::from_bits(pb_bf16[oc]).to_f32();
+        for oy in 0..ph {
+            for ox in 0..pw {
+                let mut acc = bv;
+                for ic in 0..pic {
+                    for ky in 0..pkh {
+                        let iy = oy as isize + ky as isize - 1;
+                        if iy < 0 || iy >= ph as isize {
+                            continue;
+                        }
+                        for kx in 0..pkw {
+                            let ix = ox as isize + kx as isize - 1;
+                            if ix < 0 || ix >= pw as isize {
+                                continue;
+                            }
+                            let xv = px[(ic * ph + iy as usize) * pw + ix as usize];
+                            let wv = half::bf16::from_bits(
+                                pw_bf16[((oc * pic + ic) * pkh + ky) * pkw + kx],
+                            )
+                            .to_f32();
+                            acc += xv * wv;
+                        }
+                    }
+                }
+                pexpected[(oc * ph + oy) * pw + ox] = acc;
+            }
+        }
+    }
+    let pmax_err = pactual
+        .iter()
+        .zip(&pexpected)
+        .map(|(a, e)| (a - e).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        pactual.iter().all(|v| v.is_finite()) && pmax_err < 2e-2,
+        "horizontally padded BF16 simdgroup Conv2d mismatch: max_err={pmax_err}"
+    );
+
+    // Verify padded-border IEEE-754 repair when an Inf weight sits on a skipped
+    // left-pad tap (kx=0 at ox=0) while interior weights remain finite.
+    let mut pw_inf = vec![half::bf16::from_f32(0.0).to_bits(); poc * pic * pkh * pkw];
+    // At oc=0, ic=0, ky=1, kx=0 put +Inf (skipped at ox=0); at kx=1 put 2.0 (hits ox=0).
+    pw_inf[pkw] = half::bf16::INFINITY.to_bits();
+    pw_inf[pkw + 1] = half::bf16::from_f32(2.0).to_bits();
+    let mut pg_inf = Graph::new();
+    pg_inf.ensure_opset_import("", 24);
+    let ix_id = pg_inf.create_named_value("ix", DataType::Float32, static_shape([1, pic, ph, pw]));
+    let iw_raw = pg_inf.create_named_value(
+        "iw_raw",
+        DataType::BFloat16,
+        static_shape([poc, pic, pkh, pkw]),
+    );
+    let iw_f32 = pg_inf.create_value(DataType::Float32, static_shape([poc, pic, pkh, pkw]));
+    let iy_id = pg_inf.create_named_value("iy", DataType::Float32, static_shape([1, poc, ph, pw]));
+    pg_inf.add_input(ix_id);
+    pg_inf.set_initializer(
+        iw_raw,
+        WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(
+            DataType::BFloat16,
+            vec![poc, pic, pkh, pkw],
+            pw_inf.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        ))),
+    );
+    pg_inf.add_output(iy_id);
+    let mut cw_inf = Node::new(NodeId(0), "Cast", vec![Some(iw_raw)], vec![iw_f32]);
+    cw_inf.attributes.insert("to".into(), Attribute::Int(1));
+    pg_inf.insert_node(cw_inf);
+    let mut c_inf = Node::new(
+        NodeId(1),
+        "Conv",
+        vec![Some(ix_id), Some(iw_f32)],
+        vec![iy_id],
+    );
+    c_inf
+        .attributes
+        .insert("pads".into(), Attribute::Ints(vec![1, 1, 1, 1]));
+    pg_inf.insert_node(c_inf);
+    let k_inf = crate::drift::graph::prepare(backend.primitive_api.clone(), &pg_inf)?;
+    let mut px_inf = vec![0.0f32; pic * ph * pw];
+    px_inf[0] = 3.5; // ic=0, y=0, x=0
+    let mut py_inf = vec![f32::NAN; poc * ph * pw];
+    k_inf.execute(
+        &[TensorView::new(
+            DevicePtr(px_inf.as_ptr().cast()),
+            DataType::Float32,
+            &[1, pic, ph, pw],
+            &[(pic * ph * pw) as i64, (ph * pw) as i64, pw as i64, 1],
+            cpu,
+        )],
+        &mut [TensorMut::new(
+            DevicePtrMut(py_inf.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[1, poc, ph, pw],
+            &[(poc * ph * pw) as i64, (ph * pw) as i64, pw as i64, 1],
+            cpu,
+        )],
+    )?;
+    assert!(
+        (py_inf[0] - 7.0).abs() < 1e-3,
+        "padded border tap with Inf weight must skip 0*Inf and yield 7.0, got {}",
+        py_inf[0]
+    );
     Ok(())
 }

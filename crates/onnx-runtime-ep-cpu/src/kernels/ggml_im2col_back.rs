@@ -1,7 +1,7 @@
 use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node, ai_ggml::im2col::Backward};
 
-use crate::dtype::{to_dense_f32_widen, write_dense};
+use crate::dtype::{to_dense_f32_widen, validate_host_output, write_dense};
 
 pub(super) struct Factory;
 struct Im2ColBack(Backward);
@@ -19,10 +19,15 @@ impl KernelFactory for Factory {
 }
 
 impl Kernel for Im2ColBack {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let ([dy], [dx]) = (inputs, outputs) else {
             return Err(invalid("bind DY and DX"));
         };
+        validate_host_output("Im2ColBack", dx)?;
         let spec = &self.0;
         if dy.dtype != DataType::Float32
             || dx.dtype != DataType::Float32
@@ -38,7 +43,12 @@ impl Kernel for Im2ColBack {
         let [batch, channels] = spec.batch_channels;
         let height = &spec.height;
         let width = &spec.width;
-        let elements = batch * channels * height.input() * width.input();
+        let elements =
+            onnx_runtime_ir::checked_numel(&[batch, channels, height.input(), width.input()])
+                .ok_or_else(|| invalid("DX element count overflows usize"))?;
+        if elements == 0 {
+            return Ok(());
+        }
         let mut grad = Vec::new();
         grad.try_reserve_exact(elements)
             .map_err(|_| invalid("cannot allocate DX; reduce the output shape"))?;

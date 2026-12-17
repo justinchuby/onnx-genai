@@ -356,20 +356,25 @@ fn build_conv3d_half_program(
         _ => "0.0f".to_string(),
     };
 
-    // Only use the unmasked simdgroup tile when every horizontal tap for every
-    // valid output pixel lies strictly inside [0, iw) and fits in InRow[32][44]
-    // (`kw <= 12`), so an Inf/NaN weight on a padded border tap can never be
-    // multiplied by 0.0f and threadgroup staging never indexes past column 43.
+    // Keep horizontally padded Conv2d/3d (e.g. VAE upsample layers with
+    // `pads=[1,1,1,1]`) on the tiled `simdgroup` MMA fast path whenever `sw==1`,
+    // `dw==1`, and `kw <= 12` (fits `InRow[32][44]`). Falling back to the
+    // 6-nested-loop scalar shader for padded layers caused >1.3 s single-dispatch
+    // Metal GPU lockups that froze macOS WindowServer for ~84 frames at a time.
+    // The `i32::MAX - 32` / `i32::MAX - 31` bounds prevent signed 32-bit overflow
+    // in `(ow + 31) / 32` and the shader's `s_first` floor-division on extreme pads.
     let last_h_tap = (ow as i64 - 1)
         .checked_mul(sw as i64)
-        .and_then(|a| a.checked_add((kw as i64 - 1).checked_mul(dw as i64)?));
-    let no_horizontal_pad = supports_subgroup
+        .and_then(|a| a.checked_add((kw as i64 - 1).checked_mul(dw as i64)?))
+        .and_then(|a| a.checked_sub(pl as i64));
+    let no_horizontal_pad = pl == 0 && last_h_tap.is_some_and(|t| t >= 0 && t < iw as i64);
+    let can_use_subgroup_tile = supports_subgroup
         && sw == 1
         && dw == 1
         && (1..=12).contains(&kw)
-        && pl == 0
-        && last_h_tap.is_some_and(|t| t < iw as i64);
-    if !no_horizontal_pad {
+        && (0..=i32::MAX - 32).contains(&pl)
+        && ow <= i32::MAX - 31;
+    if !can_use_subgroup_tile {
         let bias_scalar = match bias_dtype {
             Some(DataType::Float32) => "args.bias.Read(0, c, 0, 0).x".to_string(),
             Some(dt @ (DataType::BFloat16 | DataType::Float16)) => widen(
@@ -430,7 +435,8 @@ fn build_conv3d_half_program(
         .checked_mul(sh as i64)
         .and_then(|a| a.checked_add((kh as i64 - 1).checked_mul(dh as i64)?));
     let no_vertical_pad = pt == 0 && last_v_tap.is_some_and(|t| t < ih as i64);
-    let pair_rows = no_vertical_pad && ow <= 16 && oh % 2 == 0 && (16 + kw - 1) <= 23;
+    let pair_rows =
+        no_horizontal_pad && no_vertical_pad && ow <= 16 && oh % 2 == 0 && (16 + kw - 1) <= 23;
     let x_tiles = if pair_rows { 1 } else { (ow + 31) / 32 };
     let y_tiles_per_d = if pair_rows { oh / 2 } else { oh };
     let y_per_batch = od * y_tiles_per_d * x_tiles;
@@ -469,6 +475,49 @@ fn build_conv3d_half_program(
             w_load_fx.as_str(),
         )
     };
+    // Padded-border IEEE-754 repair: zero-clamped `InRow` staging lets the fast
+    // MMA loop run unbranched, but a padded border tap can multiply `0.0 * Inf`
+    // (-> NaN) or overflow intermediate BF16/pre-bias terms (-> ±Inf) where the
+    // exact masked FP32 scalar accumulation stays finite. Guard with `!isfinite`
+    // (not just `isnan`) so finite normal borders incur only one cheap register
+    // test while non-finite border lanes recompute the exact masked FP32 sum.
+    let border_repair = |vec_name: &str, base_col: &str| -> String {
+        if no_horizontal_pad {
+            String::new()
+        } else {
+            format!(
+                r#"
+      for (int ln = 0; ln < 4; ++ln) {{
+        int ox = ({base_col}) + ln;
+        if (ox < {ow} && (ox < {pl} || ox + {kw} - 1 - {pl} >= {iw}) && !isfinite({vec_name}[ln])) {{
+          float rsum = b_val;
+          for (int fz = 0; fz < {kd}; ++fz) {{
+            int iz = od_idx * {sd} + fz * {dd} - {pd};
+            if (iz < 0 || iz >= {id}) continue;
+            for (int fy = 0; fy < {kh}; ++fy) {{
+              int iy = oy * {sh} + fy * {dh} - {pt};
+              if (iy < 0 || iy >= {ih}) continue;
+              int src_row = iz * {ih} + iy;
+              int w_row = fz * {kh} + fy;
+              for (int ic_w = 0; ic_w < {ic}; ++ic_w) {{
+                int w_base = ((out_oc * {ic} + ic_w) * {kd_kh} + w_row) * {kw};
+                for (int fx = 0; fx < {kw}; ++fx) {{
+                  int ix = ox + fx - {pl};
+                  if (ix < 0 || ix >= {iw}) continue;
+                  rsum += args.src.Read(src_row, ic_w, ix / 4, b)[ix % 4] * ({w_load_fx});
+                }}
+              }}
+            }}
+          }}
+          {vec_name}[ln] = rsum;
+        }}
+      }}"#
+            )
+        }
+    };
+    let repair_v0 = border_repair("v0", "ox0 + p0");
+    let repair_v1 = border_repair("v1", "ox0 + p0 + 4");
+
     let code = if use_native_half_mma && !pair_rows {
         format!(
             r#"
@@ -482,10 +531,11 @@ MAIN_FUNCTION($0) {{
   int y = local_y / {x_tiles};
   int x_tile = local_y % {x_tiles};
   int ox0 = x_tile * 32;
+  int ix_start = ox0 - {pl};
+  int s_first = (ix_start >= 0) ? (ix_start / 4) : -(((-ix_start) + 3) / 4);
   int oc0 = ucl::GetGroupId<2>() * 32;
   int od_idx = y / {oh};
   int oy = y % {oh};
-  int s_first = ox0 >> 2;
   device const ushort* w_ptr = reinterpret_cast<device const ushort*>(args.weights.GetHandle());
 
   simdgroup_float8x8 c0 = simdgroup_float8x8(0.0f);
@@ -517,15 +567,15 @@ MAIN_FUNCTION($0) {{
         #pragma unroll
         for (int s_step = 0; s_step < 3; ++s_step) {{
           int sl = s_first + sub + s_step * 4;
-          float4 v = (ch_valid && sl < {src_slices})
+          float4 v = (ch_valid && sl >= 0 && sl < {src_slices})
               ? args.src.Read(src_row, ic_load, sl, b)
               : float4(0.0f);
           int ix0 = sl * 4;
-          int p0 = ix0 - ox0;
-          if (p0 < {tile_in_row_w}) InRow[ch_local][p0] = (ix0 < {iw}) ? {cast_in}(v.x) : {zero_sram};
-          if (p0 + 1 < {tile_in_row_w}) InRow[ch_local][p0 + 1] = (ix0 + 1 < {iw}) ? {cast_in}(v.y) : {zero_sram};
-          if (p0 + 2 < {tile_in_row_w}) InRow[ch_local][p0 + 2] = (ix0 + 2 < {iw}) ? {cast_in}(v.z) : {zero_sram};
-          if (p0 + 3 < {tile_in_row_w}) InRow[ch_local][p0 + 3] = (ix0 + 3 < {iw}) ? {cast_in}(v.w) : {zero_sram};
+          int p0 = ix0 - ix_start;
+          if (p0 >= 0 && p0 < {tile_in_row_w}) InRow[ch_local][p0] = (ix0 >= 0 && ix0 < {iw}) ? {cast_in}(v.x) : {zero_sram};
+          if (p0 + 1 >= 0 && p0 + 1 < {tile_in_row_w}) InRow[ch_local][p0 + 1] = (ix0 + 1 >= 0 && ix0 + 1 < {iw}) ? {cast_in}(v.y) : {zero_sram};
+          if (p0 + 2 >= 0 && p0 + 2 < {tile_in_row_w}) InRow[ch_local][p0 + 2] = (ix0 + 2 >= 0 && ix0 + 2 < {iw}) ? {cast_in}(v.z) : {zero_sram};
+          if (p0 + 3 >= 0 && p0 + 3 < {tile_in_row_w}) InRow[ch_local][p0 + 3] = (ix0 + 3 >= 0 && ix0 + 3 < {iw}) ? {cast_in}(v.w) : {zero_sram};
         }}
         int ic_w = ic0 + lane;
         bool ic_valid = ic_w < {ic};
@@ -579,11 +629,11 @@ MAIN_FUNCTION($0) {{
     int s0 = (ox0 >> 2) + sub * 2;
     int p0 = sub * 8;
     if (s0 < args.output.Slices()) {{
-      float4 v0 = float4(OutTile[ch_local][p0], OutTile[ch_local][p0 + 1], OutTile[ch_local][p0 + 2], OutTile[ch_local][p0 + 3]) + b_val;
+      float4 v0 = float4(OutTile[ch_local][p0], OutTile[ch_local][p0 + 1], OutTile[ch_local][p0 + 2], OutTile[ch_local][p0 + 3]) + b_val;{repair_v0}
       args.output.Write(v0, y, out_oc, s0, b);
     }}
     if (s0 + 1 < args.output.Slices()) {{
-      float4 v1 = float4(OutTile[ch_local][p0 + 4], OutTile[ch_local][p0 + 5], OutTile[ch_local][p0 + 6], OutTile[ch_local][p0 + 7]) + b_val;
+      float4 v1 = float4(OutTile[ch_local][p0 + 4], OutTile[ch_local][p0 + 5], OutTile[ch_local][p0 + 6], OutTile[ch_local][p0 + 7]) + b_val;{repair_v1}
       args.output.Write(v1, y, out_oc, s0 + 1, b);
     }}
   }}
@@ -748,10 +798,11 @@ MAIN_FUNCTION($0) {{
   int y = local_y / {x_tiles};
   int x_tile = local_y % {x_tiles};
   int ox0 = x_tile * 32;
+  int ix_start = ox0 - {pl};
+  int s_first = (ix_start >= 0) ? (ix_start / 4) : -(((-ix_start) + 3) / 4);
   int oc0 = ucl::GetGroupId<2>() * 32;
   int od_idx = y / {oh};
   int oy = y % {oh};
-  int s_first = ox0 >> 2;
   device const ushort* w_ptr = reinterpret_cast<device const ushort*>(args.weights.GetHandle());
 
   simdgroup_float8x8 c0 = simdgroup_float8x8(0.0f);
@@ -782,15 +833,15 @@ MAIN_FUNCTION($0) {{
         #pragma unroll
         for (int s_step = 0; s_step < 3; ++s_step) {{
           int sl = s_first + sub + s_step * 4;
-          float4 v = (ch_valid && sl < {src_slices})
+          float4 v = (ch_valid && sl >= 0 && sl < {src_slices})
               ? args.src.Read(src_row, ic_load, sl, b)
               : float4(0.0f);
           int ix0 = sl * 4;
-          int p0 = ix0 - ox0;
-          if (p0 < {tile_in_row_w}) InRow[ch_local][p0] = (ix0 < {iw}) ? v.x : 0.0f;
-          if (p0 + 1 < {tile_in_row_w}) InRow[ch_local][p0 + 1] = (ix0 + 1 < {iw}) ? v.y : 0.0f;
-          if (p0 + 2 < {tile_in_row_w}) InRow[ch_local][p0 + 2] = (ix0 + 2 < {iw}) ? v.z : 0.0f;
-          if (p0 + 3 < {tile_in_row_w}) InRow[ch_local][p0 + 3] = (ix0 + 3 < {iw}) ? v.w : 0.0f;
+          int p0 = ix0 - ix_start;
+          if (p0 >= 0 && p0 < {tile_in_row_w}) InRow[ch_local][p0] = (ix0 >= 0 && ix0 < {iw}) ? v.x : 0.0f;
+          if (p0 + 1 >= 0 && p0 + 1 < {tile_in_row_w}) InRow[ch_local][p0 + 1] = (ix0 + 1 >= 0 && ix0 + 1 < {iw}) ? v.y : 0.0f;
+          if (p0 + 2 >= 0 && p0 + 2 < {tile_in_row_w}) InRow[ch_local][p0 + 2] = (ix0 + 2 >= 0 && ix0 + 2 < {iw}) ? v.z : 0.0f;
+          if (p0 + 3 >= 0 && p0 + 3 < {tile_in_row_w}) InRow[ch_local][p0 + 3] = (ix0 + 3 >= 0 && ix0 + 3 < {iw}) ? v.w : 0.0f;
         }}
         int ic_w = ic0 + lane;
         bool ic_valid = ic_w < {ic};
@@ -849,11 +900,11 @@ MAIN_FUNCTION($0) {{
     int s0 = (ox0 >> 2) + sub * 2;
     int p0 = sub * 8;
     if (s0 < args.output.Slices()) {{
-      float4 v0 = float4(Ws[ch_local][p0], Ws[ch_local][p0 + 1], Ws[ch_local][p0 + 2], Ws[ch_local][p0 + 3]) + b_val;
+      float4 v0 = float4(Ws[ch_local][p0], Ws[ch_local][p0 + 1], Ws[ch_local][p0 + 2], Ws[ch_local][p0 + 3]) + b_val;{repair_v0}
       args.output.Write(v0, y, out_oc, s0, b);
     }}
     if (s0 + 1 < args.output.Slices()) {{
-      float4 v1 = float4(Ws[ch_local][p0 + 4], Ws[ch_local][p0 + 5], Ws[ch_local][p0 + 6], Ws[ch_local][p0 + 7]) + b_val;
+      float4 v1 = float4(Ws[ch_local][p0 + 4], Ws[ch_local][p0 + 5], Ws[ch_local][p0 + 6], Ws[ch_local][p0 + 7]) + b_val;{repair_v1}
       args.output.Write(v1, y, out_oc, s0 + 1, b);
     }}
   }}
