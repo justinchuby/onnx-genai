@@ -356,42 +356,46 @@ impl Kernel for HalfWeightMatMul {
                     .saturating_mul(self.width)
                     .saturating_mul(self.depth)
                     >= 64 * 1024
-                && (crate::decode_spmd::pools().is_some() || rayon::current_num_threads() > 1)
+                && crate::task_runtime::caller_has_standard_fp_mode()
+                && use_neon_half_aarch64(format)
             {
-                use rayon::prelude::*;
-                #[derive(Clone, Copy)]
-                struct MutPtr(*mut std::mem::MaybeUninit<f32>);
-                impl MutPtr {
-                    #[inline]
-                    fn ptr(self) -> *mut std::mem::MaybeUninit<f32> {
-                        self.0
-                    }
-                }
-                // SAFETY: each `row` owns its disjoint `[row * width .. (row + 1) * width]` slice.
-                unsafe impl Send for MutPtr {}
-                unsafe impl Sync for MutPtr {}
-                let out_ptr = MutPtr(direct_out.as_mut_ptr());
+                let width = self.width;
+                let depth = self.depth;
                 // SAFETY: `x.is_contiguous()` and `Rows::new` validated `x` holds
                 // `rows_count * self.depth` aligned Host `f32` elements.
                 let x_flat = unsafe {
                     std::slice::from_raw_parts(x.data_ptr::<f32>(), rows_count * self.depth)
                 };
-                let width = self.width;
-                let depth = self.depth;
-                let run_row = |row: usize| {
-                    let activation = &x_flat[row * depth..(row + 1) * depth];
-                    // SAFETY: disjoint `[row * width .. (row + 1) * width]` per `row`.
-                    let out = unsafe {
-                        std::slice::from_raw_parts_mut(out_ptr.ptr().add(row * width), width)
-                    };
-                    gemv_half_nk_4row_aarch64_serial(format, activation, w_bits, out, depth, width);
-                };
-                if let Some(spmd) = crate::decode_spmd::pools() {
-                    spmd.dispatch_index_tasks(rows_count, &run_row);
-                } else {
-                    (0..rows_count).into_par_iter().for_each(run_row);
+                if crate::kernels::decoded_projection::in_explicit_rayon_pool() {
+                    if rayon::current_num_threads() > 1 {
+                        use rayon::prelude::*;
+                        direct_out.par_chunks_exact_mut(width).enumerate().for_each(
+                            |(row, out)| {
+                                let activation = &x_flat[row * depth..(row + 1) * depth];
+                                gemv_half_nk_chunk_aarch64(
+                                    format, activation, w_bits, 0, out, depth,
+                                );
+                            },
+                        );
+                        return Ok(());
+                    }
+                } else if crate::task_runtime::can_parallelize() {
+                    crate::task_runtime::chunk_runs_mut(
+                        direct_out,
+                        width,
+                        1,
+                        |row_start, out_run| {
+                            for (offset, out) in out_run.chunks_exact_mut(width).enumerate() {
+                                let row = row_start + offset;
+                                let activation = &x_flat[row * depth..(row + 1) * depth];
+                                gemv_half_nk_chunk_aarch64(
+                                    format, activation, w_bits, 0, out, depth,
+                                );
+                            }
+                        },
+                    );
+                    return Ok(());
                 }
-                return Ok(());
             }
             for (row, out) in direct_out.chunks_exact_mut(self.width).enumerate() {
                 let activation = x_rows.get(row, &mut [])?;
@@ -742,181 +746,95 @@ unsafe fn dot_4rows_f16_neon(a: *const f32, w_base: *const u16, k: usize, out: *
 }
 
 #[cfg(all(target_arch = "aarch64", not(miri)))]
-fn gemv_half_nk_4row_aarch64(
-    format: HalfFormat,
-    a: &[f32],
-    w_bits: &[u16],
-    out: &mut [std::mem::MaybeUninit<f32>],
-    k: usize,
-    n: usize,
-) {
-    let use_neon = std::arch::is_aarch64_feature_detected!("neon")
-        && (format == HalfFormat::Bf16 || std::arch::is_aarch64_feature_detected!("fp16"));
-    if !use_neon {
-        super::half_gemv::gemv_half_nk_uninit(format, a, w_bits, out, k, n);
-        return;
-    }
-    let compute_chunk = |j0: usize, dst: &mut [std::mem::MaybeUninit<f32>]| {
-        let mut local = 0usize;
-        if format == HalfFormat::Bf16 {
-            let full8 = dst.len() / 8 * 8;
-            while local < full8 {
-                let row = j0 + local;
-                if local + 8 < full8 {
-                    let next_base = unsafe { w_bits.as_ptr().add((row + 8) * k) };
-                    unsafe {
-                        std::arch::asm!(
-                            "prfm pldl1strm, [{p0}]",
-                            "prfm pldl1strm, [{p0}, #128]",
-                            "prfm pldl1strm, [{p1}]",
-                            "prfm pldl1strm, [{p1}, #128]",
-                            "prfm pldl1strm, [{p2}]",
-                            "prfm pldl1strm, [{p2}, #128]",
-                            "prfm pldl1strm, [{p3}]",
-                            "prfm pldl1strm, [{p3}, #128]",
-                            "prfm pldl1strm, [{p4}]",
-                            "prfm pldl1strm, [{p4}, #128]",
-                            "prfm pldl1strm, [{p5}]",
-                            "prfm pldl1strm, [{p5}, #128]",
-                            "prfm pldl1strm, [{p6}]",
-                            "prfm pldl1strm, [{p6}, #128]",
-                            "prfm pldl1strm, [{p7}]",
-                            "prfm pldl1strm, [{p7}, #128]",
-                            p0 = in(reg) next_base,
-                            p1 = in(reg) next_base.add(k),
-                            p2 = in(reg) next_base.add(k * 2),
-                            p3 = in(reg) next_base.add(k * 3),
-                            p4 = in(reg) next_base.add(k * 4),
-                            p5 = in(reg) next_base.add(k * 5),
-                            p6 = in(reg) next_base.add(k * 6),
-                            p7 = in(reg) next_base.add(k * 7),
-                            options(nostack, readonly, preserves_flags),
-                        );
-                    }
-                }
-                // SAFETY: row + 7 < n, w_bits.len() == n * k, and NEON detected.
-                unsafe {
-                    dot_8rows_bf16_neon(
-                        a.as_ptr(),
-                        w_bits.as_ptr().add(row * k),
-                        k,
-                        dst.as_mut_ptr().cast::<f32>().add(local),
-                    );
-                }
-                local += 8;
-            }
-        }
-        let full4 = dst.len() / 4 * 4;
-        while local < full4 {
-            let row = j0 + local;
-            // SAFETY: row + 3 < n, w_bits.len() == n * k, and NEON (+FP16 for F16) detected.
-            unsafe {
-                match format {
-                    HalfFormat::Bf16 => dot_4rows_bf16_neon(
-                        a.as_ptr(),
-                        w_bits.as_ptr().add(row * k),
-                        k,
-                        dst.as_mut_ptr().cast::<f32>().add(local),
-                    ),
-                    HalfFormat::F16 => dot_4rows_f16_neon(
-                        a.as_ptr(),
-                        w_bits.as_ptr().add(row * k),
-                        k,
-                        dst.as_mut_ptr().cast::<f32>().add(local),
-                    ),
-                }
-            }
-            local += 4;
-        }
-        for (off, slot) in dst[full4..].iter_mut().enumerate() {
-            let row = j0 + full4 + off;
-            let w_row = &w_bits[row * k..(row + 1) * k];
-            let mut sum = 0.0f32;
-            for (&av, &bits) in a.iter().zip(w_row) {
-                let wv = match format {
-                    HalfFormat::F16 => half::f16::from_bits(bits).to_f32(),
-                    HalfFormat::Bf16 => f32::from_bits((bits as u32) << 16),
-                };
-                sum = wv.mul_add(av, sum);
-            }
-            slot.write(sum);
-        }
-    };
-    if k.saturating_mul(n) >= 32 * 1024
-        && let Some(spmd) = crate::decode_spmd::pools()
-    {
-        let grain = if format == HalfFormat::Bf16 && n > 256 {
-            8
-        } else {
-            4
-        };
-        spmd.dispatch_output_rows_indexed(out, grain, &|_worker, j0, dst| {
-            compute_chunk(j0, dst);
-        });
-        return;
-    }
-    compute_chunk(0, out);
+#[inline]
+fn use_neon_half_aarch64(format: HalfFormat) -> bool {
+    std::arch::is_aarch64_feature_detected!("neon")
+        && (format == HalfFormat::Bf16 || std::arch::is_aarch64_feature_detected!("fp16"))
 }
 
 #[cfg(all(target_arch = "aarch64", not(miri)))]
-fn gemv_half_nk_4row_aarch64_serial(
+fn gemv_half_nk_chunk_aarch64(
     format: HalfFormat,
     a: &[f32],
     w_bits: &[u16],
-    out: &mut [std::mem::MaybeUninit<f32>],
+    j0: usize,
+    dst: &mut [std::mem::MaybeUninit<f32>],
     k: usize,
-    n: usize,
 ) {
     let mut local = 0usize;
     if format == HalfFormat::Bf16 {
-        let full8 = n / 8 * 8;
+        let full8 = dst.len() / 8 * 8;
         while local < full8 {
-            // SAFETY: local + 7 < n, w_bits.len() == n * k, and NEON detected.
+            let row = j0 + local;
+            if local + 8 < full8 {
+                let next_base = unsafe { w_bits.as_ptr().add((row + 8) * k) };
+                unsafe {
+                    std::arch::asm!(
+                        "prfm pldl1strm, [{p0}]",
+                        "prfm pldl1strm, [{p0}, #128]",
+                        "prfm pldl1strm, [{p1}]",
+                        "prfm pldl1strm, [{p1}, #128]",
+                        "prfm pldl1strm, [{p2}]",
+                        "prfm pldl1strm, [{p2}, #128]",
+                        "prfm pldl1strm, [{p3}]",
+                        "prfm pldl1strm, [{p3}, #128]",
+                        "prfm pldl1strm, [{p4}]",
+                        "prfm pldl1strm, [{p4}, #128]",
+                        "prfm pldl1strm, [{p5}]",
+                        "prfm pldl1strm, [{p5}, #128]",
+                        "prfm pldl1strm, [{p6}]",
+                        "prfm pldl1strm, [{p6}, #128]",
+                        "prfm pldl1strm, [{p7}]",
+                        "prfm pldl1strm, [{p7}, #128]",
+                        p0 = in(reg) next_base,
+                        p1 = in(reg) next_base.add(k),
+                        p2 = in(reg) next_base.add(k * 2),
+                        p3 = in(reg) next_base.add(k * 3),
+                        p4 = in(reg) next_base.add(k * 4),
+                        p5 = in(reg) next_base.add(k * 5),
+                        p6 = in(reg) next_base.add(k * 6),
+                        p7 = in(reg) next_base.add(k * 7),
+                        options(nostack, readonly, preserves_flags),
+                    );
+                }
+            }
+            // SAFETY: row + 7 < n, w_bits.len() == n * k, and NEON detected.
             unsafe {
                 dot_8rows_bf16_neon(
                     a.as_ptr(),
-                    w_bits.as_ptr().add(local * k),
+                    w_bits.as_ptr().add(row * k),
                     k,
-                    out.as_mut_ptr().cast::<f32>().add(local),
+                    dst.as_mut_ptr().cast::<f32>().add(local),
                 );
             }
             local += 8;
         }
     }
-    let full4 = n / 4 * 4;
-    let f16_hw = format == HalfFormat::F16 && std::arch::is_aarch64_feature_detected!("fp16");
+    let full4 = dst.len() / 4 * 4;
     while local < full4 {
-        // SAFETY: local + 3 < n, w_bits.len() == n * k.
+        let row = j0 + local;
+        // SAFETY: row + 3 < n, w_bits.len() == n * k, and NEON (+FP16 for F16) detected.
         unsafe {
             match format {
                 HalfFormat::Bf16 => dot_4rows_bf16_neon(
                     a.as_ptr(),
-                    w_bits.as_ptr().add(local * k),
+                    w_bits.as_ptr().add(row * k),
                     k,
-                    out.as_mut_ptr().cast::<f32>().add(local),
+                    dst.as_mut_ptr().cast::<f32>().add(local),
                 ),
-                HalfFormat::F16 if f16_hw => dot_4rows_f16_neon(
+                HalfFormat::F16 => dot_4rows_f16_neon(
                     a.as_ptr(),
-                    w_bits.as_ptr().add(local * k),
+                    w_bits.as_ptr().add(row * k),
                     k,
-                    out.as_mut_ptr().cast::<f32>().add(local),
+                    dst.as_mut_ptr().cast::<f32>().add(local),
                 ),
-                HalfFormat::F16 => {
-                    for off in 0..4 {
-                        let w_row = &w_bits[(local + off) * k..(local + off + 1) * k];
-                        let mut sum = 0.0f32;
-                        for (&av, &bits) in a.iter().zip(w_row) {
-                            sum = half::f16::from_bits(bits).to_f32().mul_add(av, sum);
-                        }
-                        out[local + off].write(sum);
-                    }
-                }
             }
         }
         local += 4;
     }
-    for (offset, slot) in out[full4..].iter_mut().enumerate() {
-        let w_row = &w_bits[(full4 + offset) * k..(full4 + offset + 1) * k];
+    for (off, slot) in dst[full4..].iter_mut().enumerate() {
+        let row = j0 + full4 + off;
+        let w_row = &w_bits[row * k..(row + 1) * k];
         let mut sum = 0.0f32;
         for (&av, &bits) in a.iter().zip(w_row) {
             let wv = match format {
@@ -927,6 +845,48 @@ fn gemv_half_nk_4row_aarch64_serial(
         }
         slot.write(sum);
     }
+}
+
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+fn gemv_half_nk_4row_aarch64(
+    format: HalfFormat,
+    a: &[f32],
+    w_bits: &[u16],
+    out: &mut [std::mem::MaybeUninit<f32>],
+    k: usize,
+    n: usize,
+) {
+    if !use_neon_half_aarch64(format) {
+        super::half_gemv::gemv_half_nk_uninit(format, a, w_bits, out, k, n);
+        return;
+    }
+    if k.saturating_mul(n) >= 32 * 1024 && crate::task_runtime::caller_has_standard_fp_mode() {
+        // Keep BF16 aligned to 8 rows across every chunk so non-tail columns always
+        // use `dot_8rows_bf16_neon` regardless of worker count (bit-identical to serial).
+        let grain = if format == HalfFormat::Bf16 { 8 } else { 4 };
+        if crate::kernels::decoded_projection::in_explicit_rayon_pool() {
+            if rayon::current_num_threads() > 1 {
+                use rayon::prelude::*;
+                let stripe = n
+                    .div_ceil(rayon::current_num_threads().max(1) * 4)
+                    .div_ceil(grain)
+                    .max(1)
+                    * grain;
+                out.par_chunks_mut(stripe)
+                    .enumerate()
+                    .for_each(|(tile, dst)| {
+                        gemv_half_nk_chunk_aarch64(format, a, w_bits, tile * stripe, dst, k);
+                    });
+                return;
+            }
+        } else if crate::task_runtime::can_parallelize() {
+            crate::task_runtime::chunk_runs_mut(out, grain, 1, |chunk_start, dst| {
+                gemv_half_nk_chunk_aarch64(format, a, w_bits, chunk_start * grain, dst, k);
+            });
+            return;
+        }
+    }
+    gemv_half_nk_chunk_aarch64(format, a, w_bits, 0, out, k);
 }
 
 #[cfg(test)]
@@ -947,7 +907,7 @@ mod tests {
                 Owned::bf16 as fn(&[usize], &[f32]) -> Owned,
             ),
         ] {
-            for (rows, width, depth) in [(1, 7, 35), (3, 19, 67)] {
+            for (rows, width, depth) in [(1, 7, 35), (3, 19, 67), (1, 267, 131), (4, 139, 131)] {
                 let mut node = Node::new(NodeId(0), HALF_OP, vec![], vec![]);
                 node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
                 node.version = Some(1);
@@ -967,11 +927,6 @@ mod tests {
                     .collect();
                 let x = Owned::f32(&[rows, depth], &x_vals);
                 let w = make_w(&[width, depth], &w_vals);
-                let mut y = Owned::zeros_f32(&[rows, width]);
-                kernel
-                    .execute_prepared(&[x.view(), w.view()], &mut [y.view_mut()])
-                    .unwrap();
-
                 let w_roundtrip: Vec<f32> = w_vals
                     .iter()
                     .map(|&v| match dtype {
@@ -990,15 +945,105 @@ mod tests {
                         expected[r * width + c] = sum;
                     }
                 }
+
+                // Exercise default task_runtime dispatch and explicit Rayon pool dispatch.
+                let mut y = Owned::zeros_f32(&[rows, width]);
+                kernel
+                    .execute_prepared(&[x.view(), w.view()], &mut [y.view_mut()])
+                    .unwrap();
                 let got = y.to_f32();
                 for (idx, (&a, &b)) in got.iter().zip(&expected).enumerate() {
                     assert!(
                         (a - b).abs() < 1e-4,
-                        "{dtype:?} rows={rows} width={width} depth={depth} idx={idx}: got={a} expected={b}"
+                        "{dtype:?} task_runtime rows={rows} width={width} depth={depth} idx={idx}: got={a} expected={b}"
                     );
                 }
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(2)
+                    .build()
+                    .unwrap();
+                let mut y_rayon = Owned::zeros_f32(&[rows, width]);
+                let rayon_kernel = HalfFactory.create(&node, &[]).unwrap();
+                pool.install(move || {
+                    rayon_kernel
+                        .execute_prepared(&[x.view(), w.view()], &mut [y_rayon.view_mut()])
+                        .unwrap();
+                    let got_rayon = y_rayon.to_f32();
+                    for (idx, (&a, &b)) in got_rayon.iter().zip(&expected).enumerate() {
+                        assert!(
+                            (a - b).abs() < 1e-4,
+                            "{dtype:?} rayon rows={rows} width={width} depth={depth} idx={idx}: got={a} expected={b}"
+                        );
+                    }
+                    assert_eq!(
+                        got_rayon.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "{dtype:?} rows={rows} width={width} depth={depth}: rayon vs task_runtime bits diverged"
+                    );
+                });
             }
         }
+    }
+
+    #[test]
+    fn narrow_bf16_decode_is_bit_identical_across_serial_rayon_and_task_runtime() {
+        let (width, depth) = (64usize, 2048usize);
+        let mut node = Node::new(NodeId(0), HALF_OP, vec![], vec![]);
+        node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
+        node.version = Some(1);
+        node.attributes.insert(
+            "shape".into(),
+            Attribute::Ints(vec![width as i64, depth as i64]),
+        );
+        node.attributes.insert(
+            "weight_dtype".into(),
+            Attribute::Int(DataType::BFloat16 as i64),
+        );
+        let mut x_vals = vec![0.0f32; depth];
+        let big = 2.0f32.powi(127);
+        x_vals[0] = big;
+        x_vals[4] = -big;
+        x_vals[8] = big;
+        x_vals[12] = -big;
+        let x = Owned::f32(&[1, depth], &x_vals);
+        let w = Owned::bf16(&[width, depth], &vec![1.0f32; width * depth]);
+
+        let serial_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let serial_kernel = HalfFactory.create(&node, &[]).unwrap();
+        let (x_ref, w_ref) = (&x, &w);
+        let serial_bits: Vec<u32> = serial_pool.install(move || {
+            let mut y = Owned::zeros_f32(&[1, width]);
+            serial_kernel
+                .execute_prepared(&[x_ref.view(), w_ref.view()], &mut [y.view_mut()])
+                .unwrap();
+            y.to_f32().into_iter().map(f32::to_bits).collect()
+        });
+
+        let mut y_task = Owned::zeros_f32(&[1, width]);
+        HalfFactory
+            .create(&node, &[])
+            .unwrap()
+            .execute_prepared(&[x.view(), w.view()], &mut [y_task.view_mut()])
+            .unwrap();
+        let task_bits: Vec<u32> = y_task.to_f32().into_iter().map(f32::to_bits).collect();
+        assert_eq!(task_bits, serial_bits);
+
+        let par_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let par_kernel = HalfFactory.create(&node, &[]).unwrap();
+        let par_bits: Vec<u32> = par_pool.install(move || {
+            let mut y = Owned::zeros_f32(&[1, width]);
+            par_kernel
+                .execute_prepared(&[x_ref.view(), w_ref.view()], &mut [y.view_mut()])
+                .unwrap();
+            y.to_f32().into_iter().map(f32::to_bits).collect()
+        });
+        assert_eq!(par_bits, serial_bits);
     }
 
     #[test]
