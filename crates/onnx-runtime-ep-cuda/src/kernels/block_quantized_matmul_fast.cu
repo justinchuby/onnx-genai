@@ -28,15 +28,23 @@
 #define FMT_MXFP4      12
 #define FMT_ONNX_MXFP4 13
 
-__device__ __constant__ signed char fast_e2m1_doubled[16] = {
-    0, 1, 2, 3, 4, 6, 8, 12,
-    0, -1, -2, -3, -4, -6, -8, -12,
-};
+// Register-resident 16-entry signed int8 LUTs (zero __constant__ memory warp
+// serialization when 32 lanes decode 16 distinct 4-bit nibbles in parallel).
+__device__ __forceinline__ int fast_e2m1_doubled_lookup(unsigned int idx) {
+    // [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12]
+    const unsigned int lo = (idx & 4u) ? 0x0c080604u : 0x03020100u;
+    const unsigned int hi = (idx & 4u) ? 0xf4f8fafcu : 0xfdfeff00u;
+    const unsigned int word = (idx & 8u) ? hi : lo;
+    return (int)(signed char)((word >> ((idx & 3u) << 3)) & 0xffu);
+}
 
-__device__ __constant__ signed char fast_iq4_nl_codebook[16] = {
-    -127, -104, -83, -65, -49, -35, -22, -10,
-    1, 13, 25, 38, 53, 69, 89, 113,
-};
+__device__ __forceinline__ int fast_iq4_nl_lookup(unsigned int idx) {
+    // [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
+    const unsigned int lo = (idx & 4u) ? 0xf6eaddcfu : 0xbfad9881u;
+    const unsigned int hi = (idx & 4u) ? 0x71594535u : 0x26190d01u;
+    const unsigned int word = (idx & 8u) ? hi : lo;
+    return (int)(signed char)((word >> ((idx & 3u) << 3)) & 0xffu);
+}
 
 __device__ __forceinline__ unsigned short fast_load_u16_le(const unsigned char* p) {
     return (unsigned short)p[0] | ((unsigned short)p[1] << 8);
@@ -615,16 +623,16 @@ __device__ __forceinline__ void step_block_dot(
     const int elem_lo = block_base_elem + subblock * 32 + word * 4;
     accum4<TILE_M, GUARD>(
         acc, act_base, k_u64, k, row_count, elem_lo,
-        subscale * (float)fast_iq4_nl_codebook[b0 & 15u],
-        subscale * (float)fast_iq4_nl_codebook[b1 & 15u],
-        subscale * (float)fast_iq4_nl_codebook[b2 & 15u],
-        subscale * (float)fast_iq4_nl_codebook[b3 & 15u]);
+        subscale * (float)fast_iq4_nl_lookup(b0 & 15u),
+        subscale * (float)fast_iq4_nl_lookup(b1 & 15u),
+        subscale * (float)fast_iq4_nl_lookup(b2 & 15u),
+        subscale * (float)fast_iq4_nl_lookup(b3 & 15u));
     accum4<TILE_M, GUARD>(
         acc, act_base, k_u64, k, row_count, elem_lo + 16,
-        subscale * (float)fast_iq4_nl_codebook[b0 >> 4],
-        subscale * (float)fast_iq4_nl_codebook[b1 >> 4],
-        subscale * (float)fast_iq4_nl_codebook[b2 >> 4],
-        subscale * (float)fast_iq4_nl_codebook[b3 >> 4]);
+        subscale * (float)fast_iq4_nl_lookup(b0 >> 4),
+        subscale * (float)fast_iq4_nl_lookup(b1 >> 4),
+        subscale * (float)fast_iq4_nl_lookup(b2 >> 4),
+        subscale * (float)fast_iq4_nl_lookup(b3 >> 4));
 }
 
 template<bool GUARD>
@@ -652,16 +660,16 @@ __device__ __forceinline__ void step_block_dequant(
     const int elem_lo = block_base_elem + subblock * 32 + word * 4;
     store4<GUARD>(
         out_row, k, elem_lo,
-        subscale * (float)fast_iq4_nl_codebook[b0 & 15u],
-        subscale * (float)fast_iq4_nl_codebook[b1 & 15u],
-        subscale * (float)fast_iq4_nl_codebook[b2 & 15u],
-        subscale * (float)fast_iq4_nl_codebook[b3 & 15u]);
+        subscale * (float)fast_iq4_nl_lookup(b0 & 15u),
+        subscale * (float)fast_iq4_nl_lookup(b1 & 15u),
+        subscale * (float)fast_iq4_nl_lookup(b2 & 15u),
+        subscale * (float)fast_iq4_nl_lookup(b3 & 15u));
     store4<GUARD>(
         out_row, k, elem_lo + 16,
-        subscale * (float)fast_iq4_nl_codebook[b0 >> 4],
-        subscale * (float)fast_iq4_nl_codebook[b1 >> 4],
-        subscale * (float)fast_iq4_nl_codebook[b2 >> 4],
-        subscale * (float)fast_iq4_nl_codebook[b3 >> 4]);
+        subscale * (float)fast_iq4_nl_lookup(b0 >> 4),
+        subscale * (float)fast_iq4_nl_lookup(b1 >> 4),
+        subscale * (float)fast_iq4_nl_lookup(b2 >> 4),
+        subscale * (float)fast_iq4_nl_lookup(b3 >> 4));
 }
 
 #elif FAST_FMT == FMT_Q8_0
@@ -748,18 +756,18 @@ __device__ __forceinline__ void decode_halfwarp_pair(
 #elif FAST_FMT == FMT_IQ4_NL
     const float d = fast_fp16_to_fp32(fast_load_u16_le(data));
     const unsigned char q = data[2 + sub];
-    *w_lo = d * (float)fast_iq4_nl_codebook[q & 15u];
-    *w_hi = d * (float)fast_iq4_nl_codebook[q >> 4];
+    *w_lo = d * (float)fast_iq4_nl_lookup(q & 15u);
+    *w_hi = d * (float)fast_iq4_nl_lookup(q >> 4);
 #elif FAST_FMT == FMT_MXFP4
     const float d = fast_e8m0_half_scale(data[0]);
     const unsigned char q = data[1 + sub];
-    *w_lo = (float)fast_e2m1_doubled[q & 15u] * d;
-    *w_hi = (float)fast_e2m1_doubled[q >> 4] * d;
+    *w_lo = (float)fast_e2m1_doubled_lookup(q & 15u) * d;
+    *w_hi = (float)fast_e2m1_doubled_lookup(q >> 4) * d;
 #elif FAST_FMT == FMT_ONNX_MXFP4
     const float d = fast_onnx_e8m0_half_scale(data[0]);
     const unsigned char q = data[1 + sub];
-    *w_lo = d * (float)fast_e2m1_doubled[q & 15u];
-    *w_hi = d * (float)fast_e2m1_doubled[q >> 4];
+    *w_lo = d * (float)fast_e2m1_doubled_lookup(q & 15u);
+    *w_hi = d * (float)fast_e2m1_doubled_lookup(q >> 4);
 #endif
 }
 
