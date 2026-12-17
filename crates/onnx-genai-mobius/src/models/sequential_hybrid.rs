@@ -2306,4 +2306,147 @@ impl SequentialHybrid {
             max_sequence_length: context,
         })
     }
+
+    /// Build a prefill-only non-generative decision graph emitting calibrated
+    /// `probabilities: float32 [options]` with zero KV/recurrent state ports.
+    pub fn build_decision(
+        &self,
+        context_limit: Option<std::num::NonZeroUsize>,
+        head: &super::decision::DecisionHeadSpec,
+        limits: Limits,
+    ) -> Result<super::decision::BuiltDecisionModel> {
+        let context = context_limit.map_or(self.context, |limit| self.context.min(limit.get()));
+        let mut graph = GraphBuilder::new(limits);
+        let s = graph.symbol("tokens")?;
+        let input_ids = graph.input("input_ids", DataType::Int64, vec![1.into(), s])?;
+        let option_count = if head.needs_option_count() {
+            Some(graph.input("option_count", DataType::Int64, vec![1.into()])?)
+        } else {
+            None
+        };
+        let mut op = graph.ops();
+        let (_seq_len, last_idx, positions) =
+            super::decision::build_prefill_positions(&mut op, &input_ids, DataType::Int64)?;
+        let mut carries = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+            match layer.carry {
+                CarryKind::None => carries.push(Carry::None),
+                CarryKind::Kv {
+                    heads,
+                    key_width,
+                    value_width,
+                } => {
+                    let key = super::decision::zero_tensor(
+                        &mut op,
+                        &[1, heads as i64, 0, key_width as i64],
+                        DataType::Float32,
+                    )?;
+                    let value = super::decision::zero_tensor(
+                        &mut op,
+                        &[1, heads as i64, 0, value_width as i64],
+                        DataType::Float32,
+                    )?;
+                    carries.push(Carry::Kv(KvValues { key, value }));
+                }
+                CarryKind::ShortConv { channels, history } => {
+                    let conv = super::decision::zero_tensor(
+                        &mut op,
+                        &[1, channels as i64, history as i64],
+                        DataType::Float32,
+                    )?;
+                    carries.push(Carry::ShortConv(conv));
+                }
+                CarryKind::Delta {
+                    channels,
+                    history,
+                    heads,
+                    key_width,
+                    value_width,
+                } => {
+                    let convolution = super::decision::zero_tensor(
+                        &mut op,
+                        &[1, channels as i64, history as i64],
+                        DataType::Float32,
+                    )?;
+                    let recurrent = super::decision::zero_tensor(
+                        &mut op,
+                        &[1, heads as i64, key_width as i64, value_width as i64],
+                        DataType::Float32,
+                    )?;
+                    carries.push(Carry::Delta {
+                        convolution,
+                        recurrent,
+                    });
+                }
+                CarryKind::ParallelKvDelta {
+                    kv_heads,
+                    kv_width,
+                    channels,
+                    history,
+                    heads,
+                    key_width,
+                    value_width,
+                } => {
+                    let key = super::decision::zero_tensor(
+                        &mut op,
+                        &[1, kv_heads as i64, 0, kv_width as i64],
+                        DataType::Float32,
+                    )?;
+                    let value = super::decision::zero_tensor(
+                        &mut op,
+                        &[1, kv_heads as i64, 0, kv_width as i64],
+                        DataType::Float32,
+                    )?;
+                    let convolution = super::decision::zero_tensor(
+                        &mut op,
+                        &[1, channels as i64, history as i64],
+                        DataType::Float32,
+                    )?;
+                    let recurrent = super::decision::zero_tensor(
+                        &mut op,
+                        &[1, heads as i64, key_width as i64, value_width as i64],
+                        DataType::Float32,
+                    )?;
+                    carries.push(Carry::ParallelKvDelta {
+                        kv: KvValues { key, value },
+                        convolution,
+                        recurrent,
+                    });
+                }
+            }
+        }
+        let embeddings = op.with_scope("model/embed_tokens", |op| {
+            super::embedding::TokenEmbedding::new(self.embedding.clone())?
+                .forward(op, input_ids.clone())
+        })?;
+        let logits_indices = match head {
+            super::decision::DecisionHeadSpec::KevPointer { .. } => None,
+            super::decision::DecisionHeadSpec::LogitLabels { .. } => Some(&last_idx),
+        };
+        let result = self.forward_with_logits_indices(
+            &mut op,
+            Inputs {
+                embeddings,
+                positions,
+                carries,
+            },
+            logits_indices,
+        )?;
+        let probabilities = super::decision::apply_decision_head(
+            &mut op,
+            &input_ids,
+            &last_idx,
+            &result.logits,
+            option_count.as_ref(),
+            head,
+        )?;
+        graph.output("probabilities", &probabilities)?;
+        Ok(super::decision::BuiltDecisionModel {
+            graph: graph.finish()?,
+            source_bindings: self.sources.clone(),
+            input_vocab: self.input_vocab,
+            max_sequence_length: context,
+            needs_option_count: head.needs_option_count(),
+        })
+    }
 }

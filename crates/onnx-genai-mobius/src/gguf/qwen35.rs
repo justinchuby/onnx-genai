@@ -196,9 +196,19 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
         }
     };
     let namespace = format!("{prefix}.");
+    let decision_type = index
+        .metadata
+        .get(format!("{prefix}.decision.type").as_str())
+        .and_then(|v| match v {
+            M::String(s) => Some(*s),
+            _ => None,
+        });
+    let has_decision = decision_type.is_some();
     for key in index.metadata.keys() {
         if let Some(suffix) = key.strip_prefix(namespace.as_str())
             && (!FACTS.contains(&suffix) || (!moe && suffix.starts_with("expert")))
+            && !(has_decision
+                && (suffix.starts_with("decision.") || suffix == "embedding_length_out"))
         {
             return Err(bad(
                 key,
@@ -301,10 +311,11 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
         );
     }
     let tensors = bindings(index);
-    if let Some(name) = tensors
-        .keys()
-        .find(|name| name.ends_with(".bias") && !name.ends_with(".ssm_dt.bias"))
-    {
+    if let Some(name) = tensors.keys().find(|name| {
+        name.ends_with(".bias")
+            && !name.ends_with(".ssm_dt.bias")
+            && !(has_decision && name.as_str() == "cls.output.bias")
+    }) {
         return Err(bad(
             name,
             "the conventional source topology is bias-free except original SSM dt bias; export the actual supported contract rather than silently extending its affine semantics",
@@ -652,8 +663,32 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
             declared_ffn,
         });
     }
-    let output = if tensors.contains_key("output.weight") {
+    let output = if decision_type == Some("kev") && tensors.contains_key("cls.output.weight") {
+        let proj = projection(&tensors, "cls.output");
+        if let Some(declared_out) = index
+            .metadata
+            .get(key("embedding_length_out").as_str())
+            .map(|v| integer(*v, &key("embedding_length_out")))
+            .transpose()?
+        {
+            let actual_rows = tensors
+                .get("cls.output.weight")
+                .and_then(|t| t.logical_shape.first().copied())
+                .unwrap_or(0);
+            if declared_out != actual_rows {
+                return Err(bad(
+                    "embedding_length_out",
+                    format!(
+                        "declared {declared_out} disagrees with cls.output.weight rows {actual_rows}"
+                    ),
+                ));
+            }
+        }
+        proj
+    } else if tensors.contains_key("output.weight") {
         projection(&tensors, "output")
+    } else if has_decision && tensors.contains_key("cls.output.weight") {
+        projection(&tensors, "cls.output")
     } else {
         crate::component::LinearWeights {
             weight: "token_embd.weight".into(),

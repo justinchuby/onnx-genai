@@ -1921,6 +1921,20 @@ impl Executor {
             })
             .transpose()?;
 
+        // Pre-evaluate multi-op pure-constant weight derivation subgraphs
+        // (such as PyTorch `weight_norm` `weight_g * weight_v / ||weight_v||_2`
+        // and constant Snake/activation parameters) once on CPU before EP
+        // partitioning so they never allocate transient accelerator buffers or
+        // recompute constant weights on every call.
+        if ep.device_type() != DeviceType::Cpu {
+            fold_constant_weight_subgraphs(
+                &mut graph,
+                &weights,
+                fallback_ep.as_ref(),
+                &load_limits,
+            );
+        }
+
         let execution_provider_fallback_report = Self::place_graph(
             &mut graph,
             &weights,
@@ -4208,5 +4222,540 @@ impl Executor {
         let empty = HashMap::new();
         let resolved = self.resolve_all(&empty)?;
         self.ensure_provider_artifacts_ready(&resolved)
+    }
+}
+
+/// Pre-evaluate deterministic multi-op pure-constant weight derivation
+/// subgraphs (e.g. PyTorch `weight_norm` `weight_g * weight_v / ||weight_v||_2`
+/// or constant Snake activation factors) once on CPU before accelerator EP
+/// partitioning.
+///
+/// Guards preserve compact BF16/FP16/FP8 `Cast -> Conv/MatMul` fusions
+/// (single-op widening `Cast`s feeding runtime nodes are never folded), skip
+/// graphs with control-flow subgraphs, and bound materialized bytes to
+/// `dead_source_bytes + 64 MiB` so folding never inflates small constants.
+fn fold_constant_weight_subgraphs(
+    graph: &mut Graph,
+    weights: &Arc<WeightStore>,
+    fallback_ep: Option<&Arc<dyn ExecutionProvider>>,
+    limits: &onnx_runtime_loader::OnnxLoadLimits,
+) {
+    if graph.num_nodes() < 4 || graph.initializers().is_empty() {
+        return;
+    }
+    // Skip graphs with any inline or indexed subgraphs (lexical capture safety).
+    if !graph.subgraphs().is_empty()
+        || graph.nodes().values().any(|n| {
+            n.attributes.values().any(|a| {
+                matches!(
+                    a,
+                    onnx_runtime_ir::Attribute::Graph(_) | onnx_runtime_ir::Attribute::Graphs(_)
+                )
+            })
+        })
+    {
+        return;
+    }
+    let Ok(order) = graph.topological_order() else {
+        return;
+    };
+    let graph_inputs: HashSet<ValueId> = graph.inputs().iter().copied().collect();
+    let graph_outputs: HashSet<ValueId> = graph.outputs().iter().copied().collect();
+
+    let is_foldable_op = |n: &Node| -> bool {
+        n.is_default_domain()
+            && n.overload.is_empty()
+            && !n.has_runtime_artifact()
+            && matches!(
+                n.op_type.as_str(),
+                "Cast"
+                    | "CastLike"
+                    | "Mul"
+                    | "Add"
+                    | "Sub"
+                    | "Div"
+                    | "Max"
+                    | "Min"
+                    | "ReduceSum"
+                    | "ReduceMean"
+                    | "ReduceL2"
+                    | "Sqrt"
+                    | "Exp"
+                    | "Reciprocal"
+                    | "Abs"
+                    | "Neg"
+                    | "Pow"
+                    | "Sigmoid"
+                    | "Tanh"
+                    | "Sin"
+                    | "Cos"
+                    | "Reshape"
+                    | "Unsqueeze"
+                    | "Squeeze"
+                    | "Transpose"
+                    | "Slice"
+                    | "Concat"
+                    | "Clip"
+            )
+    };
+
+    let mut const_val_depth: HashMap<ValueId, usize> = HashMap::new();
+    for &vid in graph.initializers().keys() {
+        if graph.is_constant_initializer(vid)
+            && graph.value(vid).producer().is_none()
+            && !graph_inputs.contains(&vid)
+            && !matches!(
+                graph.value(vid).dtype(),
+                DataType::String | DataType::Undefined
+            )
+        {
+            const_val_depth.insert(vid, 0);
+        }
+    }
+
+    let mut candidate_nodes: Vec<(NodeId, usize)> = Vec::new();
+    let mut candidate_set: HashSet<NodeId> = HashSet::new();
+    for &nid in &order {
+        let node = graph.node(nid);
+        if !is_foldable_op(node) {
+            continue;
+        }
+        let non_empty_ins: Vec<ValueId> = node.inputs().iter().copied().flatten().collect();
+        if node.outputs().is_empty() || node.outputs().iter().any(Option::is_none) {
+            continue;
+        }
+        let non_empty_outs: Vec<ValueId> = node.outputs().iter().copied().flatten().collect();
+        if non_empty_ins.is_empty() {
+            continue;
+        }
+        if !non_empty_ins
+            .iter()
+            .all(|v| const_val_depth.contains_key(v))
+        {
+            continue;
+        }
+        if non_empty_outs.iter().any(|&v| {
+            graph_outputs.contains(&v)
+                || matches!(
+                    graph.value(v).dtype(),
+                    DataType::String | DataType::Undefined
+                )
+        }) {
+            continue;
+        }
+        let max_in_depth = non_empty_ins
+            .iter()
+            .map(|v| const_val_depth[v])
+            .max()
+            .unwrap_or(0);
+        let depth = max_in_depth + 1;
+        for &out in &non_empty_outs {
+            const_val_depth.insert(out, depth);
+        }
+        candidate_nodes.push((nid, depth));
+        candidate_set.insert(nid);
+    }
+
+    // Drop single-op widening Cast(BF16/FP16/FP8 -> F32) nodes whose outputs
+    // feed runtime nodes directly so HalfConv3d / TransposedHalfMatMul keep
+    // compact 2-byte weights.
+    let mut folded_set = candidate_set;
+    loop {
+        let before = folded_set.len();
+        let next: HashSet<NodeId> = folded_set
+            .iter()
+            .copied()
+            .filter(|&nid| {
+                let node = graph.node(nid);
+                let is_bare_half_widen = node.op_type == "Cast"
+                    && node.inputs().first().copied().flatten().is_some_and(|src| {
+                        matches!(
+                            graph.value(src).dtype(),
+                            DataType::BFloat16 | DataType::Float16 | DataType::Float8E4M3FN
+                        )
+                    })
+                    && node
+                        .outputs()
+                        .first()
+                        .copied()
+                        .flatten()
+                        .is_some_and(|dst| graph.value(dst).dtype() == DataType::Float32);
+                if is_bare_half_widen {
+                    let dst = node.outputs()[0].unwrap();
+                    let consumers = graph.consumers(dst);
+                    if consumers.is_empty() || consumers.iter().any(|c| !folded_set.contains(c)) {
+                        return false;
+                    }
+                }
+                node.inputs().iter().copied().flatten().all(|v| {
+                    const_val_depth.get(&v).copied() == Some(0)
+                        || graph
+                            .value(v)
+                            .producer()
+                            .is_some_and(|p| folded_set.contains(&p))
+                })
+            })
+            .collect();
+        folded_set = next;
+        if folded_set.len() == before {
+            break;
+        }
+    }
+
+    let folded_nodes: Vec<NodeId> = candidate_nodes
+        .iter()
+        .filter(|(nid, _)| folded_set.contains(nid))
+        .map(|&(nid, _)| nid)
+        .collect();
+    let max_depth = candidate_nodes
+        .iter()
+        .filter(|(nid, _)| folded_set.contains(nid))
+        .map(|&(_, d)| d)
+        .max()
+        .unwrap_or(0);
+    if folded_nodes.len() < 4 || max_depth < 2 {
+        return;
+    }
+    // Wait: ensure `sub` runs `prepare_execution` (normalizes `CastLike` / domains).
+
+    // Collect boundary values (produced by folded_set, consumed outside folded_set).
+    let mut boundary_values: Vec<ValueId> = Vec::new();
+    let mut boundary_seen: HashSet<ValueId> = HashSet::new();
+    for &nid in &folded_nodes {
+        for out in graph.node(nid).outputs().iter().copied().flatten() {
+            if graph.consumers(out).iter().any(|c| !folded_set.contains(c))
+                && boundary_seen.insert(out)
+            {
+                boundary_values.push(out);
+            }
+        }
+    }
+    if boundary_values.is_empty() {
+        return;
+    }
+
+    // Estimate memory bound: materialized boundary bytes must not inflate past
+    // dead source initializer bytes + 64 MiB.
+    let value_static_bytes = |vid: ValueId| -> Option<usize> {
+        let v = graph.value(vid);
+        let dims = onnx_runtime_ir::as_static_shape(v.tensor_shape()?)?;
+        let numel = onnx_runtime_ir::checked_numel(&dims)?;
+        v.dtype().checked_storage_bytes(numel)
+    };
+    let mut boundary_bytes = 0usize;
+    for &vid in &boundary_values {
+        let Some(b) = value_static_bytes(vid) else {
+            return;
+        };
+        boundary_bytes = boundary_bytes.saturating_add(b);
+    }
+
+    let mut source_inits: Vec<ValueId> = Vec::new();
+    let mut source_init_set: HashSet<ValueId> = HashSet::new();
+    for &nid in &folded_nodes {
+        for inp in graph.node(nid).inputs().iter().copied().flatten() {
+            if const_val_depth.get(&inp).copied() == Some(0) && source_init_set.insert(inp) {
+                source_inits.push(inp);
+            }
+        }
+    }
+    let mut dead_inits: Vec<ValueId> = Vec::new();
+    let mut dead_source_bytes = 0usize;
+    for &vid in &source_inits {
+        if !graph_outputs.contains(&vid)
+            && graph.consumers(vid).iter().all(|c| folded_set.contains(c))
+        {
+            dead_inits.push(vid);
+            if let Some(b) = value_static_bytes(vid) {
+                dead_source_bytes = dead_source_bytes.saturating_add(b);
+            }
+        }
+    }
+    // Bound both materialized boundary outputs AND peak single-node CPU
+    // intermediate size so small constants cannot expand into huge CPU
+    // temporaries before reduction/slicing.
+    let max_intermediate_cap = dead_source_bytes
+        .max(64 << 20)
+        .saturating_mul(2)
+        .min(2 << 30);
+    for &nid in &folded_nodes {
+        for out in graph.node(nid).outputs().iter().copied().flatten() {
+            let Some(out_bytes) = value_static_bytes(out) else {
+                return;
+            };
+            if out_bytes > max_intermediate_cap {
+                return;
+            }
+        }
+    }
+    if boundary_bytes == 0 || boundary_bytes > dead_source_bytes.saturating_add(64 << 20) {
+        return;
+    }
+
+    let Ok(cpu_ep) = resolve_cpu_fallback(fallback_ep) else {
+        return;
+    };
+
+    // Build an isolated zero-input CPU graph containing only `folded_nodes`.
+    let mut sub = Graph::new();
+    for (domain, version) in graph.opset_imports() {
+        sub.set_opset_import(domain.clone(), *version);
+    }
+    let mut vid_map: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut map_val = |sub: &mut Graph, orig: ValueId| -> ValueId {
+        if let Some(&mapped) = vid_map.get(&orig) {
+            return mapped;
+        }
+        let v = graph.value(orig);
+        let mapped = match &v.name {
+            Some(name) => sub.create_named_value(
+                name.clone(),
+                v.dtype(),
+                v.tensor_shape().map(|s| s.to_vec()).unwrap_or_default(),
+            ),
+            None => sub.create_value(
+                v.dtype(),
+                v.tensor_shape().map(|s| s.to_vec()).unwrap_or_default(),
+            ),
+        };
+        vid_map.insert(orig, mapped);
+        mapped
+    };
+    for &orig in &source_inits {
+        let mapped = map_val(&mut sub, orig);
+        if let Some(w) = graph.initializers().get(&orig) {
+            sub.set_initializer(mapped, w.clone());
+        }
+    }
+    for (idx, &nid) in folded_nodes.iter().enumerate() {
+        let orig = graph.node(nid);
+        let ins: Vec<Option<ValueId>> = orig
+            .inputs()
+            .iter()
+            .map(|opt| opt.map(|v| map_val(&mut sub, v)))
+            .collect();
+        let outs: Vec<ValueId> = orig
+            .outputs()
+            .iter()
+            .map(|opt| {
+                opt.map(|v| map_val(&mut sub, v))
+                    .unwrap_or_else(|| sub.create_value(DataType::Undefined, vec![]))
+            })
+            .collect();
+        let mut cloned = Node::new(NodeId(idx as u32), orig.op_type.clone(), ins, outs);
+        cloned.name = orig.name.clone();
+        cloned.attributes = orig.attributes.clone();
+        cloned.version = orig.version;
+        sub.insert_node(cloned);
+    }
+    for &orig in &boundary_values {
+        let mapped = vid_map[&orig];
+        sub.add_output(mapped);
+    }
+    if prepare_execution(&mut sub).is_err() {
+        return;
+    }
+
+    let Ok(mut sub_exec) = Executor::build_single(
+        sub,
+        Arc::clone(weights),
+        cpu_ep,
+        BuildPlacement {
+            require_cuda: false,
+            log_growing_symbols: false,
+            hetero_enabled: false,
+            ordered_probe: false,
+            preserve_single_opset: false,
+        },
+        None,
+        None,
+        None,
+        limits,
+    ) else {
+        return;
+    };
+    let Ok(tensors) = sub_exec.run(&[]) else {
+        return;
+    };
+    if tensors.len() != boundary_values.len() {
+        return;
+    }
+
+    // Splice evaluated boundary tensors into `graph` as immutable initializers
+    // and remove all folded constant nodes + dead source initializers.
+    graph.remove_nodes(&folded_nodes);
+    for (orig_vid, tensor) in boundary_values.into_iter().zip(tensors) {
+        let data = onnx_runtime_ir::TensorData::from_raw(
+            tensor.dtype,
+            tensor.shape.clone(),
+            tensor.as_bytes().to_vec(),
+        );
+        graph.set_initializer(orig_vid, WeightRef::Inline(Arc::new(data)));
+    }
+    for dead in dead_inits {
+        if graph.consumers(dead).is_empty() {
+            graph.remove_initializer(dead);
+        }
+    }
+}
+
+#[cfg(test)]
+mod constant_weight_fold_tests {
+    use super::*;
+    use onnx_runtime_ir::{
+        Attribute, DataType, Graph, Node, NodeId, TensorData, WeightRef, static_shape,
+    };
+
+    #[test]
+    fn fold_constant_weight_subgraphs_folds_weight_norm_and_preserves_bare_half_cast() {
+        let mut g = Graph::new();
+        g.set_opset_import(String::new(), 24);
+        let x = g.create_named_value("x", DataType::Float32, static_shape([1, 2, 4]));
+        let wv = g.create_named_value("wv", DataType::Float32, static_shape([2, 2, 1]));
+        let wg = g.create_named_value("wg", DataType::Float32, static_shape([2, 1, 1]));
+        let axes = g.create_named_value("axes", DataType::Int64, static_shape([2]));
+        let eps = g.create_named_value("eps", DataType::Float32, static_shape([1]));
+        g.add_input(x);
+        g.set_initializer(
+            wv,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Float32,
+                vec![2, 2, 1],
+                [3.0f32, 4.0, 0.0, 5.0]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect(),
+            ))),
+        );
+        g.set_initializer(
+            wg,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Float32,
+                vec![2, 1, 1],
+                [10.0f32, 2.0]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect(),
+            ))),
+        );
+        g.set_initializer(
+            axes,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Int64,
+                vec![2],
+                [1i64, 2].iter().flat_map(|v| v.to_le_bytes()).collect(),
+            ))),
+        );
+        g.set_initializer(
+            eps,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Float32,
+                vec![1],
+                1e-12f32.to_le_bytes().to_vec(),
+            ))),
+        );
+
+        let sq = g.create_value(DataType::Float32, static_shape([2, 2, 1]));
+        let sum = g.create_value(DataType::Float32, static_shape([2, 1, 1]));
+        let norm = g.create_value(DataType::Float32, static_shape([2, 1, 1]));
+        let clamped = g.create_value(DataType::Float32, static_shape([2, 1, 1]));
+        let unit = g.create_value(DataType::Float32, static_shape([2, 2, 1]));
+        let w_eff = g.create_value(DataType::Float32, static_shape([2, 2, 1]));
+        let y = g.create_named_value("y", DataType::Float32, static_shape([1, 2, 4]));
+
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Mul",
+            vec![Some(wv), Some(wv)],
+            vec![sq],
+        ));
+        let mut rsum = Node::new(
+            NodeId(1),
+            "ReduceSum",
+            vec![Some(sq), Some(axes)],
+            vec![sum],
+        );
+        rsum.attributes.insert("keepdims".into(), Attribute::Int(1));
+        g.insert_node(rsum);
+        g.insert_node(Node::new(NodeId(2), "Sqrt", vec![Some(sum)], vec![norm]));
+        g.insert_node(Node::new(
+            NodeId(3),
+            "Max",
+            vec![Some(norm), Some(eps)],
+            vec![clamped],
+        ));
+        g.insert_node(Node::new(
+            NodeId(4),
+            "Div",
+            vec![Some(wv), Some(clamped)],
+            vec![unit],
+        ));
+        g.insert_node(Node::new(
+            NodeId(5),
+            "Mul",
+            vec![Some(unit), Some(wg)],
+            vec![w_eff],
+        ));
+        g.insert_node(Node::new(
+            NodeId(6),
+            "Conv",
+            vec![Some(x), Some(w_eff)],
+            vec![y],
+        ));
+        g.add_output(y);
+
+        // Also attach a bare BF16 -> F32 Cast feeding a runtime Add; must NOT be folded.
+        let bf = g.create_named_value("bf", DataType::BFloat16, static_shape([1, 2, 4]));
+        g.set_initializer(
+            bf,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::BFloat16,
+                vec![1, 2, 4],
+                vec![0u8; 16],
+            ))),
+        );
+        let bf_f32 = g.create_value(DataType::Float32, static_shape([1, 2, 4]));
+        let mut cast = Node::new(NodeId(7), "Cast", vec![Some(bf)], vec![bf_f32]);
+        cast.attributes.insert(
+            "to".into(),
+            Attribute::Int(DataType::Float32.to_onnx() as i64),
+        );
+        g.insert_node(cast);
+        let y2 = g.create_named_value("y2", DataType::Float32, static_shape([1, 2, 4]));
+        g.insert_node(Node::new(
+            NodeId(8),
+            "Add",
+            vec![Some(y), Some(bf_f32)],
+            vec![y2],
+        ));
+        g.add_output(y2);
+
+        let weights = Arc::new(WeightStore::new());
+        fold_constant_weight_subgraphs(
+            &mut g,
+            &weights,
+            None,
+            &onnx_runtime_loader::OnnxLoadLimits::default(),
+        );
+
+        // All 6 weight_norm nodes folded into `w_eff`; dead source initializers removed;
+        // bare BF16 Cast remains untouched.
+        assert_eq!(
+            g.num_nodes(),
+            3,
+            "only Conv, bare BF16 Cast, and Add should remain"
+        );
+        assert!(g.initializers().contains_key(&w_eff));
+        assert!(!g.initializers().contains_key(&wv));
+        assert!(!g.initializers().contains_key(&wg));
+        let folded_bytes = weights
+            .bytes(g.initializers().get(&w_eff).unwrap())
+            .unwrap();
+        let vals: Vec<f32> = folded_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        // [3/5*10, 4/5*10, 0/5*2, 5/5*2] = [6.0, 8.0, 0.0, 2.0]
+        assert_eq!(vals, vec![6.0, 8.0, 0.0, 2.0]);
     }
 }

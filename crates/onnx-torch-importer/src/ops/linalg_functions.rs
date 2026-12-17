@@ -490,10 +490,10 @@ fn emit_trsm_both_sides(
     let is_right = b.equal(left_i, zero_s);
     let is_left = b.not(is_right);
 
-    // Phase 1 (`left == 1`): solves `A X = B`; runs 0 iterations when `left == 0`.
+    // Pass 1 (`left == 1`): solves `A X = B`; runs 0 iterations when `left == 0`.
     let after_left = emit_trsm_left_loop_gated(b, a3, b3, upper_i, unit_i, is_left);
 
-    // Phase 2 (`left == 0`): solves `A^T X^T = B^T` with `!upper`; runs 0 iterations when `left == 1`.
+    // Pass 2 (`left == 0`): solves `A^T X^T = B^T` with `!upper`; runs 0 iterations when `left == 1`.
     let at = b.transpose(a3, vec![0, 2, 1]);
     let bt = b.transpose(after_left, vec![0, 2, 1]);
     let flip_u = b.sub(one_s, upper_i);

@@ -286,6 +286,7 @@ pub(crate) fn diagnose_source_rejection(graph: &Graph) -> String {
                     || crate::scatter::is_scatter_elements(node, version)
                     || crate::scatter::is_tensor_scatter(node, version)
                     || onnx_runtime_ir::packed_matmul::is_transposed_gemm(graph, node)
+                    || is_graph_conv1d_or_transpose(graph, node)
                     || (node.op_type == "ConstantOfShape"
                         && matches!(
                             node.outputs(),
@@ -381,6 +382,7 @@ pub(crate) fn has_gpu_compute(graph: &Graph) -> bool {
             || crate::causal_conv::matches(node, version)
             || crate::linear_attention::matches(node, version)
             || onnx_runtime_ir::packed_matmul::is_transposed_gemm(graph, node)
+            || is_graph_conv1d_or_transpose(graph, node)
             || (node.is_default_domain()
                 && matches!(
                     node.op_type.as_str(),
@@ -445,6 +447,7 @@ pub(crate) fn admits_source(graph: &Graph) -> bool {
                 || crate::scatter::is_scatter_elements(node, version)
                 || crate::scatter::is_tensor_scatter(node, version)
                 || onnx_runtime_ir::packed_matmul::is_transposed_gemm(graph, node)
+                || is_graph_conv1d_or_transpose(graph, node)
                 || (node.op_type == "ConstantOfShape"
                     && matches!(
                         node.outputs(),
@@ -6502,7 +6505,11 @@ MAIN_FUNCTION($0) {{
             }
             if slot.is_none()
                 && node.is_default_domain()
-                && (node.op_type == "Clip" || (node.op_type == "TensorScatter" && index == 2))
+                && (node.op_type == "Clip"
+                    || (matches!(
+                        node.op_type.as_str(),
+                        "TensorScatter" | "Conv" | "ConvTranspose"
+                    ) && index == 2))
             {
                 continue;
             }
@@ -9889,6 +9896,9 @@ fn emit(
             .emit_graph(builder, inputs)
             .map_err(|error| unsupported(node, error));
     }
+    if is_graph_conv1d_or_transpose(graph, node) {
+        return emit_graph_conv1d_or_transpose(graph, builder, node, inputs, output);
+    }
     let rank = first.len();
     let kept = retained_axes(&first);
     let axis = |raw: i64| {
@@ -10216,6 +10226,425 @@ pub(crate) fn prepare(api: Api, graph: &Graph) -> Result<Box<dyn Kernel>> {
         }));
     }
     prepare_concrete(api, graph)
+}
+
+/// Whole-graph admission for rank-3 ungrouped FP32 1D `Conv` and 1D
+/// `ConvTranspose` (e.g. Oobleck / HiFi-GAN / EnCodec audio decoders).
+fn is_graph_conv1d_or_transpose(graph: &Graph, node: &Node) -> bool {
+    if !node.is_default_domain()
+        || !matches!(node.op_type.as_str(), "Conv" | "ConvTranspose")
+        || !matches!(node.inputs().len(), 2 | 3)
+        || node.outputs().len() != 1
+    {
+        return false;
+    }
+    let (Some(Some(x_id)), Some(Some(w_id)), Some(Some(y_id))) = (
+        node.inputs().first(),
+        node.inputs().get(1),
+        node.outputs().first(),
+    ) else {
+        return false;
+    };
+    let (xv, wv, yv) = (graph.value(*x_id), graph.value(*w_id), graph.value(*y_id));
+    if xv.dtype() != DataType::Float32
+        || wv.dtype() != DataType::Float32
+        || yv.dtype() != DataType::Float32
+    {
+        return false;
+    }
+    if let Some(Some(b_id)) = node.inputs().get(2)
+        && graph.value(*b_id).dtype() != DataType::Float32
+    {
+        return false;
+    }
+    let is_rank3 = |v: &onnx_runtime_ir::Value| v.tensor_shape().is_some_and(|s| s.len() == 3);
+    if !is_rank3(xv) || !is_rank3(wv) || !is_rank3(yv) {
+        return false;
+    }
+    if node.attr("group").and_then(|a| a.as_int()).unwrap_or(1) != 1 {
+        return false;
+    }
+    if node
+        .attr("auto_pad")
+        .and_then(|a| a.as_str())
+        .is_some_and(|s| s != "NOTSET")
+    {
+        return false;
+    }
+    if node.op_type == "ConvTranspose"
+        && (node.attr("output_shape").is_some()
+            || node
+                .attr("dilations")
+                .and_then(|a| a.as_ints())
+                .is_some_and(|d| d != [1]))
+    {
+        return false;
+    }
+    true
+}
+
+fn emit_graph_conv1d_bias(
+    builder: &mut Builder,
+    y: &Value,
+    bias: &Value,
+    batch: usize,
+    oc: usize,
+    ow: usize,
+) -> Result<Value> {
+    let b_flat = builder.reshape(bias, [1, 1, 1, oc as i32])?;
+    let out_shape = [1, batch as i32, oc as i32, ow as i32];
+    let slices = ow.div_ceil(4) as u32;
+    let shader = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int s = ucl::GetGlobalId<0>();
+  int c = ucl::GetGlobalId<1>();
+  int b = ucl::GetGlobalId<2>();
+  if (s >= args.output.Slices() || c >= {oc} || b >= {batch}) return;
+  float4 v = args.src.Read(c, b, s, 0);
+  float bv = args.bias.Read(0, 0, c / 4, 0)[c % 4];
+  args.output.Write(v + ucl::Init<float4>(bv), c, b, s, 0);
+}}
+"#
+    );
+    // SAFETY: coordinates are bounds-checked against exact `[1, batch, oc, ow]` and `[1, 1, 1, oc]` extents.
+    let res = unsafe {
+        builder.shader(
+            &shader,
+            &[(c"src", y), (c"bias", &b_flat)],
+            &[(c"output", Tensor::new(out_shape, Scalar::F32)?)],
+            Some([slices, oc as u32, batch as u32]),
+            None,
+        )
+    }?;
+    Ok(res[0].clone())
+}
+
+fn emit_graph_conv1d_or_transpose(
+    graph: &Graph,
+    builder: &mut Builder,
+    node: &Node,
+    inputs: &[Value],
+    output: ValueId,
+) -> Result<Value> {
+    let transposed = node.op_type == "ConvTranspose";
+    let (x, w, bias) = match inputs {
+        [x, w] => (x, w, None),
+        [x, w, b] => (x, w, Some(b)),
+        _ => return Err(unsupported(node, "Conv1d expects 2 or 3 inputs")),
+    };
+    let x_shape = logical_shape(graph, node.inputs()[0].unwrap())?;
+    let w_shape = logical_shape(graph, node.inputs()[1].unwrap())?;
+    let y_shape = logical_shape(graph, output)?;
+    let ([batch, ic, iw], [w0, w1, kw], [out_b, oc, ow]) =
+        (x_shape.as_slice(), w_shape.as_slice(), y_shape.as_slice())
+    else {
+        return Err(unsupported(node, "Conv1d expects rank-3 tensors"));
+    };
+    let (&batch, &ic, &iw, &w0, &w1, &kw, &out_b, &oc, &ow) =
+        (batch, ic, iw, w0, w1, kw, out_b, oc, ow);
+    if batch == 0 || out_b != batch || ic == 0 || oc == 0 || kw == 0 || iw == 0 || ow == 0 {
+        return Err(unsupported(node, "Conv1d expects nonempty dimensions"));
+    }
+    if transposed {
+        if w0 != ic || w1 != oc {
+            return Err(unsupported(node, "ConvTranspose1d weight shape mismatch"));
+        }
+    } else if w0 != oc || w1 != ic {
+        return Err(unsupported(node, "Conv1d weight shape mismatch"));
+    }
+    let sw = node
+        .attr("strides")
+        .and_then(|a| a.as_ints())
+        .and_then(|s| s.first().copied())
+        .unwrap_or(1) as i32;
+    let dw = node
+        .attr("dilations")
+        .and_then(|a| a.as_ints())
+        .and_then(|d| d.first().copied())
+        .unwrap_or(1) as i32;
+    let pl = node
+        .attr("pads")
+        .and_then(|a| a.as_ints())
+        .and_then(|p| p.first().copied())
+        .unwrap_or(0) as i32;
+    let pr = node
+        .attr("pads")
+        .and_then(|a| a.as_ints())
+        .and_then(|p| p.get(1).copied())
+        .unwrap_or(pl as i64) as i32;
+    if sw <= 0 || dw <= 0 || pl < 0 || pr < 0 {
+        return Err(unsupported(node, "Conv1d invalid stride/dilation/pad"));
+    }
+
+    let x_4d = builder.reshape(x, [1, batch as i32, ic as i32, iw as i32])?;
+    let out_shape = [1, batch as i32, oc as i32, ow as i32];
+    let slices = ow.div_ceil(4) as u32;
+
+    if transposed {
+        if batch == 1
+            && dw == 1
+            && let Some(oc_kw) = oc.checked_mul(kw)
+            && oc_kw.checked_mul(iw).is_some_and(|n| n <= 16_000_000)
+        {
+            // Fast GEMM + col2im path (covers all Oobleck/HiFi-GAN upsample layers).
+            let w_flat = builder.reshape(w, [1, 1, ic as i32, oc_kw as i32])?;
+            let w_t = builder.transpose(&w_flat, [0, 1, 3, 2])?;
+            let col = builder.matmul(&w_t, &x_4d)?;
+            let bias_expr = if bias.is_some() {
+                "args.bias.Read(0, 0, c / 4, 0)[c % 4]"
+            } else {
+                "0.0f"
+            };
+            let shader = format!(
+                r#"
+MAIN_FUNCTION($0) {{
+  int s = ucl::GetGlobalId<0>();
+  int c = ucl::GetGlobalId<1>();
+  if (s >= args.output.Slices() || c >= {oc}) return;
+  float b_val = {bias_expr};
+  float4 res = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {{
+    int ox = s * 4 + lane;
+    if (ox >= {ow}) continue;
+    int x_pad = ox + {pl};
+    int kx0 = (x_pad >= 0) ? (x_pad % {sw}) : (({sw} - ((-x_pad) % {sw})) % {sw});
+    int ix = (x_pad - kx0) / {sw};
+    float sum = b_val;
+    int row_base = c * {kw};
+    for (int kx = kx0; kx < {kw}; kx += {sw}) {{
+      if (ix < 0) break;
+      if (ix < {iw}) {{
+        sum += args.col.Read(row_base + kx, 0, ix / 4, 0)[ix % 4];
+      }}
+      ix -= 1;
+    }}
+    res[lane] = sum;
+  }}
+  args.output.Write(res, c, 0, s, 0);
+}}
+"#
+            );
+            let b_flat = bias
+                .map(|b| builder.reshape(b, [1, 1, 1, oc as i32]))
+                .transpose()?;
+            let mut sh_ins: Vec<(&std::ffi::CStr, &Value)> = vec![(c"col", &col)];
+            if let Some(bf) = b_flat.as_ref() {
+                sh_ins.push((c"bias", bf));
+            }
+            // SAFETY: all coordinates are checked against `[1, 1, oc*kw, iw]` and `[1, 1, oc, ow]`.
+            let res = unsafe {
+                builder.shader(
+                    &shader,
+                    &sh_ins,
+                    &[(c"output", Tensor::new(out_shape, Scalar::F32)?)],
+                    Some([slices, oc as u32, 1]),
+                    None,
+                )
+            }?;
+            return Ok(res[0].clone());
+        }
+        // General direct 1D ConvTranspose fallback.
+        let w_4d = builder.reshape(w, [1, ic as i32, oc as i32, kw as i32])?;
+        let bias_expr = if bias.is_some() {
+            "args.bias.Read(0, 0, c / 4, 0)[c % 4]"
+        } else {
+            "0.0f"
+        };
+        let shader = format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  int s = ucl::GetGlobalId<0>();
+  int c = ucl::GetGlobalId<1>();
+  int b = ucl::GetGlobalId<2>();
+  if (s >= args.output.Slices() || c >= {oc} || b >= {batch}) return;
+  float b_val = {bias_expr};
+  float4 res = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {{
+    int ox = s * 4 + lane;
+    if (ox >= {ow}) continue;
+    int x_pad = ox + {pl};
+    int kx0 = (x_pad >= 0) ? (x_pad % {sw}) : (({sw} - ((-x_pad) % {sw})) % {sw});
+    int ix0 = (x_pad - kx0) / {sw};
+    float sum = b_val;
+    for (int ic_i = 0; ic_i < {ic}; ++ic_i) {{
+      int ix = ix0;
+      for (int kx = kx0; kx < {kw}; kx += {sw}) {{
+        if (ix < 0) break;
+        if (ix < {iw}) {{
+          float xv = args.src.Read(ic_i, b, ix / 4, 0)[ix % 4];
+          float wv = args.weights.Read(c, ic_i, kx / 4, 0)[kx % 4];
+          sum += xv * wv;
+        }}
+        ix -= 1;
+      }}
+    }}
+    res[lane] = sum;
+  }}
+  args.output.Write(res, c, b, s, 0);
+}}
+"#
+        );
+        let b_flat = bias
+            .map(|b| builder.reshape(b, [1, 1, 1, oc as i32]))
+            .transpose()?;
+        let mut sh_ins: Vec<(&std::ffi::CStr, &Value)> = vec![(c"src", &x_4d), (c"weights", &w_4d)];
+        if let Some(bf) = b_flat.as_ref() {
+            sh_ins.push((c"bias", bf));
+        }
+        // SAFETY: coordinates are checked against `[1, batch, ic, iw]`, `[1, ic, oc, kw]`, `[1, batch, oc, ow]`.
+        let res = unsafe {
+            builder.shader(
+                &shader,
+                &sh_ins,
+                &[(c"output", Tensor::new(out_shape, Scalar::F32)?)],
+                Some([slices, oc as u32, batch as u32]),
+                None,
+            )
+        }?;
+        return Ok(res[0].clone());
+    }
+
+    // Non-transposed 1D Conv:
+    // Case 1: Pointwise kw==1, sw==1, pads==0 -> direct GPU GEMM.
+    if batch == 1 && kw == 1 && sw == 1 && pl == 0 && pr == 0 && iw == ow {
+        let w_mat = builder.reshape(w, [1, 1, oc as i32, ic as i32])?;
+        let y = builder.matmul(&w_mat, &x_4d)?;
+        return match bias {
+            Some(b) => emit_graph_conv1d_bias(builder, &y, b, batch, oc, ow),
+            None => Ok(y),
+        };
+    }
+
+    // Case 2: im2col + GPU GEMM (fast tiled Metal matmul). When `ic * kw * ow`
+    // exceeds 16M floats (e.g. final 48 kHz waveform layers with L=36480),
+    // chunk along `ow` into <=16M-element tiles and concat outputs so scratch
+    // stays <=64 MiB while running at full GEMM throughput.
+    if batch == 1
+        && let Some(ic_kw) = ic.checked_mul(kw)
+        && ic_kw > 0
+        && ic_kw <= 16_000_000 / 64
+    {
+        let w_mat = builder.reshape(w, [1, 1, oc as i32, ic_kw as i32])?;
+        let emit_im2col_chunk = |builder: &mut Builder,
+                                 x_4d: &Value,
+                                 start_ox: usize,
+                                 chunk_w: usize|
+         -> Result<Value> {
+            let col_shape = [1, 1, ic_kw as i32, chunk_w as i32];
+            let chunk_slices = chunk_w.div_ceil(4) as u32;
+            let im2col_shader = format!(
+                r#"
+MAIN_FUNCTION($0) {{
+  int s = ucl::GetGlobalId<0>();
+  int row = ucl::GetGlobalId<1>();
+  if (s >= args.output.Slices() || row >= {ic_kw}) return;
+  int ic_i = row / {kw};
+  int fx = row % {kw};
+  int tap_off = fx * {dw} - {pl};
+  float4 res = ucl::Init<float4>(0.0f);
+  for (int lane = 0; lane < 4; ++lane) {{
+    int local_ox = s * 4 + lane;
+    if (local_ox >= {chunk_w}) continue;
+    int ox = {start_ox} + local_ox;
+    int ix = ox * {sw} + tap_off;
+    if (ix >= 0 && ix < {iw}) {{
+      res[lane] = args.src.Read(ic_i, 0, ix / 4, 0)[ix % 4];
+    }}
+  }}
+  args.output.Write(res, row, 0, s, 0);
+}}
+"#
+            );
+            // SAFETY: `row < ic*kw` and `0 <= ix < iw` are explicitly guarded.
+            let col = unsafe {
+                builder.shader(
+                    &im2col_shader,
+                    &[(c"src", x_4d)],
+                    &[(c"output", Tensor::new(col_shape, Scalar::F32)?)],
+                    Some([chunk_slices, ic_kw as u32, 1]),
+                    None,
+                )
+            }?;
+            builder.matmul(&w_mat, &col[0])
+        };
+
+        let y = if ic_kw.checked_mul(ow).is_some_and(|n| n <= 16_000_000) {
+            emit_im2col_chunk(builder, &x_4d, 0, ow)?
+        } else {
+            let max_chunk_w = ((16_000_000 / ic_kw) & !3).max(64);
+            let mut chunks = Vec::new();
+            let mut pos = 0usize;
+            while pos < ow {
+                let cw = (ow - pos).min(max_chunk_w);
+                chunks.push(emit_im2col_chunk(builder, &x_4d, pos, cw)?);
+                pos += cw;
+            }
+            builder.concat(&chunks, 3)?
+        };
+        return match bias {
+            Some(b) => emit_graph_conv1d_bias(builder, &y, b, batch, oc, ow),
+            None => Ok(y),
+        };
+    }
+
+    // Case 3: Zero-scratch direct weight-hoisted 1D Conv for long sequences
+    // (e.g. final 48 kHz waveform layers with L=36480, IC<=320).
+    let w_4d = builder.reshape(w, [1, oc as i32, ic as i32, kw as i32])?;
+    let bias_expr = if bias.is_some() {
+        "args.bias.Read(0, 0, c / 4, 0)[c % 4]"
+    } else {
+        "0.0f"
+    };
+    let shader = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int s = ucl::GetGlobalId<0>();
+  int c = ucl::GetGlobalId<1>();
+  int b = ucl::GetGlobalId<2>();
+  if (s >= args.output.Slices() || c >= {oc} || b >= {batch}) return;
+  float b_val = {bias_expr};
+  float4 res = ucl::Init<float4>(b_val);
+  int ox0 = s * 4;
+  for (int ic_i = 0; ic_i < {ic}; ++ic_i) {{
+    for (int fx = 0; fx < {kw}; ++fx) {{
+      float wv = args.weights.Read(ic_i, c, fx / 4, 0)[fx % 4];
+      int tap_off = fx * {dw} - {pl};
+      for (int lane = 0; lane < 4; ++lane) {{
+        int ox = ox0 + lane;
+        if (ox >= {ow}) continue;
+        int ix = ox * {sw} + tap_off;
+        if (ix >= 0 && ix < {iw}) {{
+          res[lane] += args.src.Read(ic_i, b, ix / 4, 0)[ix % 4] * wv;
+        }}
+      }}
+    }}
+  }}
+  for (int lane = 0; lane < 4; ++lane) {{
+    if (ox0 + lane >= {ow}) res[lane] = 0.0f;
+  }}
+  args.output.Write(res, c, b, s, 0);
+}}
+"#
+    );
+    let b_flat = bias
+        .map(|b| builder.reshape(b, [1, 1, 1, oc as i32]))
+        .transpose()?;
+    let mut sh_ins: Vec<(&std::ffi::CStr, &Value)> = vec![(c"src", &x_4d), (c"weights", &w_4d)];
+    if let Some(bf) = b_flat.as_ref() {
+        sh_ins.push((c"bias", bf));
+    }
+    // SAFETY: all source/weight/output accesses are explicitly bounds-checked.
+    let res = unsafe {
+        builder.shader(
+            &shader,
+            &sh_ins,
+            &[(c"output", Tensor::new(out_shape, Scalar::F32)?)],
+            Some([slices, oc as u32, batch as u32]),
+            None,
+        )
+    }?;
+    Ok(res[0].clone())
 }
 
 fn mapped_weight_slots(graph: &Graph) -> Vec<usize> {

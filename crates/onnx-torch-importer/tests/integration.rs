@@ -2468,7 +2468,7 @@ fn flash_dead_slots_efficient_attn_negative_scale_and_cpu_flash_lse() {
 
 #[cfg(feature = "session")]
 #[test]
-fn review_pass2_math_alpha_empty_dims_int8_scatter_gn_and_complex_copy() {
+fn math_alpha_empty_dims_int8_scatter_gn_and_complex_copy() {
     let big_alpha: i64 = 9_007_199_254_740_993; // 2^53 + 1
     let exact_f64: f64 = 1.234_567_890_123_456_7;
     let ep = wrap_ep(
