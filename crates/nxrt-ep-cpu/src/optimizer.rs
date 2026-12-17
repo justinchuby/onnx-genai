@@ -53,66 +53,18 @@ static SIBLING_PROJECTION: LazyLock<RecognitionRule> = LazyLock::new(|| {
 
 const PROJECTION_FUSION_ENV: &str = "ONNX_GENAI_PROJECTION_FUSION";
 const MICROSOFT_DOMAIN: &str = "com.microsoft";
-/// Explicit opt-in packed activation arithmetic for lowered GGUF projections.
-/// Unset or float32 keeps the default float32 arithmetic. The value may be one
-/// arithmetic or an ordered comma-separated composite such as `q8_k,q8_0`:
-/// each projection gets the first listed arithmetic the CPU implements for its
-/// weight format, and formats none implement keep float32. q8_k lowers
-/// Q4_K/Q6_K to ggml Q8_K integer activation dots; q8_0 lowers Q4_0/Q8_0 to
-/// per-32 f16-scale Q8_0 activation dots. Both can change outputs.
-pub const PACKED_ACTIVATION_ARITHMETIC_ENV: &str = "ONNX_GENAI_CPU_PACKED_ACTIVATION_ARITHMETIC";
 
+/// The CPU's packed arithmetic policy from the shared
+/// [`nxrt_optimizer::quantized_matmul::PACKED_ACTIVATION_ARITHMETIC_ENV`]
+/// opt-in: q8_k lowers Q4_K/Q5_K/Q6_K to ggml Q8_K integer activation dots and
+/// q8_0 lowers Q4_0/Q5_0/Q8_0 to per-32 f16-scale Q8_0 activation dots.
 fn packed_arithmetic_policy(
     value: Option<std::ffi::OsString>,
 ) -> Result<Option<nxrt_optimizer::quantized_matmul::PackedArithmeticPolicy>, String> {
-    use nxrt_ir::packed_arithmetic::ActivationArithmetic;
-    let Some(value) = value else {
-        return Ok(None);
-    };
-    let remedy = "set 'float32' (default), 'q8_k', 'q8_0', or an ordered comma-separated list of distinct integer arithmetics such as 'q8_k,q8_0', or unset it";
-    let text = value.to_str().ok_or_else(|| {
-        format!("{PACKED_ACTIVATION_ARITHMETIC_ENV}={value:?} is not UTF-8; {remedy}")
-    })?;
-    if text == "float32" {
-        return Ok(None);
-    }
-    let mut arithmetics = Vec::new();
-    for item in text.split(',') {
-        let arithmetic = ActivationArithmetic::parse(item)
-            .filter(|arithmetic| *arithmetic != ActivationArithmetic::Float32)
-            .ok_or_else(|| {
-                format!(
-                    "{PACKED_ACTIVATION_ARITHMETIC_ENV}={text:?}: {item:?} is not an integer packed activation arithmetic (float32 is only valid alone); {remedy}"
-                )
-            })?;
-        if arithmetics.contains(&arithmetic) {
-            return Err(format!(
-                "{PACKED_ACTIVATION_ARITHMETIC_ENV}={text:?} lists '{}' more than once; {remedy}",
-                arithmetic.name()
-            ));
-        }
-        arithmetics.push(arithmetic);
-    }
-    Ok(Some(
-        nxrt_optimizer::quantized_matmul::PackedArithmeticPolicy {
-            arithmetics,
-            implements: crate::kernels::block_quantized_matmul::implements_packed_arithmetic,
-        },
-    ))
-}
-
-/// Fails optimization when a CPU policy environment value is invalid, so a
-/// misspelled opt-in cannot silently run the default arithmetic.
-struct InvalidCpuPolicy(String);
-
-impl OptimizationPass for InvalidCpuPolicy {
-    fn name(&self) -> &str {
-        "InvalidCpuPolicy"
-    }
-
-    fn run(&self, _graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
-        Err(OptimizerError::Fusion(self.0.clone()))
-    }
+    nxrt_optimizer::quantized_matmul::PackedArithmeticPolicy::parse(
+        value.as_deref(),
+        crate::kernels::block_quantized_matmul::implements_packed_arithmetic,
+    )
 }
 
 /// CPU-only gate/up `MatMulNBits` fusion.
@@ -180,14 +132,17 @@ pub(crate) fn cpu_compute_optimization_passes() -> Vec<Box<dyn OptimizationPass>
     // Preserve immutable quantized RHS topology before generic MatMul+Add
     // becomes FusedMatMulBias. Packed bases keep two inputs and the original
     // Add, including its broadcasting and overlay/base-output identity.
-    let packed_arithmetic =
-        match packed_arithmetic_policy(std::env::var_os(PACKED_ACTIVATION_ARITHMETIC_ENV)) {
-            Ok(policy) => policy,
-            Err(message) => {
-                passes.push(Box::new(InvalidCpuPolicy(message)));
-                None
-            }
-        };
+    let packed_arithmetic = match packed_arithmetic_policy(std::env::var_os(
+        nxrt_optimizer::quantized_matmul::PACKED_ACTIVATION_ARITHMETIC_ENV,
+    )) {
+        Ok(policy) => policy,
+        Err(message) => {
+            passes.push(Box::new(
+                nxrt_optimizer::quantized_matmul::InvalidPackedArithmeticPolicy(message),
+            ));
+            None
+        }
+    };
     if let Some(policy) = packed_arithmetic.clone() {
         passes.push(Box::new(
             nxrt_optimizer::quantized_matmul::PackedGroupedArithmeticStamp { policy },
@@ -1545,7 +1500,7 @@ mod tests {
         for invalid in ["Q8_K", "fast", "q8_k,float32", "q8_k,q8_k", "q8_k,", ""] {
             let error = policy(invalid).unwrap_err();
             assert!(
-                error.contains(super::PACKED_ACTIVATION_ARITHMETIC_ENV)
+                error.contains(nxrt_optimizer::quantized_matmul::PACKED_ACTIVATION_ARITHMETIC_ENV)
                     && error.contains("q8_k,q8_0"),
                 "{error}"
             );
