@@ -341,7 +341,7 @@ impl<'g> IrBuilder<'g> {
         outputs
     }
 
-    /// Emit an ONNX node in a non-default domain (e.g. `com.microsoft`), stamping its opset import.
+    /// Emit an ONNX node in a non-default domain (e.g. `pkg.torch.aten`), stamping its opset import.
     pub fn emit_domain(
         &mut self,
         domain: &str,

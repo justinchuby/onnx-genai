@@ -2060,6 +2060,42 @@ pub struct RegistryBuildOutcome {
 
 /// Requires the ORT host API to be set (called after `set_host_api`).
 /// Returns `None` registry if the entries slice is empty or ORT API is unavailable.
+/// Resolve the ORT schema type-constraint names and allowed dtypes to export
+/// on `OrtKernelDefBuilder` for a registry entry.
+///
+/// Most standard operators constrain a single parameter `"T"`. Operators whose
+/// ONNX schema declares separate named input/output constraints (such as the
+/// window generators `T1` for integer `size` and `T2` for the output tensor)
+/// must export those exact names so ORT's kernel type resolver can match them.
+fn ort_type_constraints_for_entry(
+    entry: &KernelRegistryEntry,
+) -> Vec<(&'static std::ffi::CStr, &'static [DataType])> {
+    if entry.domain.is_empty()
+        && matches!(
+            entry.op_type,
+            "HannWindow" | "HammingWindow" | "BlackmanWindow"
+        )
+    {
+        let mut constraints = Vec::with_capacity(2);
+        if let Some((_, size_dtypes)) = entry.input_dtype_constraints.iter().find(|(s, _)| *s == 0)
+        {
+            constraints.push((c"T1", *size_dtypes));
+        }
+        if let Some((_, out_dtypes)) = entry.output_dtype_constraints.iter().find(|(s, _)| *s == 0)
+        {
+            constraints.push((c"T2", *out_dtypes));
+        } else if !entry.supported_dtypes.is_empty() {
+            constraints.push((c"T2", entry.supported_dtypes));
+        }
+        return constraints;
+    }
+    if entry.supported_dtypes.is_empty() {
+        Vec::new()
+    } else {
+        vec![(c"T", entry.supported_dtypes)]
+    }
+}
+
 /// Any per-entry failures are reported in `failures` rather than silently swallowed.
 ///
 /// The returned registry is valid for the EP's lifetime. ORT never frees it;
@@ -2304,35 +2340,41 @@ pub fn build_ort_kernel_registry(
             continue;
         }
 
-        // Build OrtDataType* array for the type constraint "T".
-        let mut ort_dtypes: Vec<*const ort::OrtDataType> = Vec::new();
-        for &dtype in entry.supported_dtypes {
-            let onnx_elem = dtype_to_onnx_tensor_elem(dtype);
-            let mut dt_ptr: *const ort::OrtDataType = ptr::null();
-            let s = unsafe { get_tensor_data_type(onnx_elem, &mut dt_ptr) };
-            if s.is_null() && !dt_ptr.is_null() {
-                ort_dtypes.push(dt_ptr);
+        // Export ORT kernel type constraints matching the operator's ONNX schema.
+        let type_constraints = ort_type_constraints_for_entry(entry);
+        let mut constraint_failed = false;
+        for (constraint_name, dtypes) in type_constraints {
+            let mut ort_dtypes: Vec<*const ort::OrtDataType> = Vec::new();
+            for &dtype in dtypes {
+                let onnx_elem = dtype_to_onnx_tensor_elem(dtype);
+                let mut dt_ptr: *const ort::OrtDataType = ptr::null();
+                let s = unsafe { get_tensor_data_type(onnx_elem, &mut dt_ptr) };
+                if s.is_null() && !dt_ptr.is_null() {
+                    ort_dtypes.push(dt_ptr);
+                }
+            }
+            if !ort_dtypes.is_empty() {
+                let s = unsafe {
+                    add_type_constraint(
+                        builder,
+                        constraint_name.as_ptr(),
+                        ort_dtypes.as_ptr(),
+                        ort_dtypes.len(),
+                    )
+                };
+                if !s.is_null() {
+                    unsafe { release_builder(builder) };
+                    failures.push(format!(
+                        "{}/{}: AddTypeConstraint({constraint_name:?}) failed",
+                        entry.domain, entry.op_type
+                    ));
+                    constraint_failed = true;
+                    break;
+                }
             }
         }
-
-        if !ort_dtypes.is_empty() {
-            let constraint_name = c"T";
-            let s = unsafe {
-                add_type_constraint(
-                    builder,
-                    constraint_name.as_ptr(),
-                    ort_dtypes.as_ptr(),
-                    ort_dtypes.len(),
-                )
-            };
-            if !s.is_null() {
-                unsafe { release_builder(builder) };
-                failures.push(format!(
-                    "{}/{}: AddTypeConstraint failed",
-                    entry.domain, entry.op_type
-                ));
-                continue;
-            }
+        if constraint_failed {
+            continue;
         }
 
         let mut kernel_def: *mut ort::OrtKernelDef = ptr::null_mut();
@@ -3416,6 +3458,79 @@ mod tests {
                 accepted,
                 "{dtype:?}"
             );
+        }
+    }
+
+    #[test]
+    fn dtype_filter_admits_window_ops_with_int_size_and_numeric_outputs() {
+        let (_, descriptors) = onnx_runtime_ep_cpu::build_cpu_registry_with_descriptors().unwrap();
+        for op in ["HannWindow", "HammingWindow", "BlackmanWindow"] {
+            let entries: Vec<KernelRegistryEntry> = descriptors
+                .iter()
+                .filter(|d| d.op_type == op && d.domain.is_empty())
+                .map(|d| KernelRegistryEntry {
+                    op_type: op,
+                    domain: "",
+                    since_version: i32::try_from(d.since_version).unwrap(),
+                    end_version: i32::try_from(d.end_version).unwrap_or(i32::MAX),
+                    supported_dtypes: d.supported_dtypes,
+                    input_dtype_constraints:
+                        onnx_runtime_ep_cpu::kernels::input_dtype_constraints_for_op(op, ""),
+                    output_dtype_constraints:
+                        onnx_runtime_ep_cpu::kernels::output_dtype_constraints_for_op(op, ""),
+                })
+                .collect();
+            assert!(!entries.is_empty(), "missing descriptor for {op}");
+            for opset in [17_i64, 29_i64] {
+                for size_dt in [DataType::Int32, DataType::Int64] {
+                    for out_dt in [
+                        DataType::Float32,
+                        DataType::Float64,
+                        DataType::Float16,
+                        DataType::BFloat16,
+                        DataType::Int32,
+                        DataType::Int64,
+                        DataType::Uint8,
+                    ] {
+                        let (mut g, id) = graph_with_node(op, "", &[size_dt], &[out_dt]);
+                        g.node_mut(id).set_version(Some(opset));
+                        assert!(
+                            super::node_passes_dtype_filter(g.node(id), &g, &entries),
+                            "{op}@{opset} size={size_dt:?} out={out_dt:?} must pass plugin dtype filter"
+                        );
+                    }
+                }
+                // Non-integer size input and non-numeric output must be rejected.
+                let (mut g_bad_in, id_bad_in) =
+                    graph_with_node(op, "", &[DataType::Float32], &[DataType::Float32]);
+                g_bad_in.node_mut(id_bad_in).set_version(Some(opset));
+                assert!(!super::node_passes_dtype_filter(
+                    g_bad_in.node(id_bad_in),
+                    &g_bad_in,
+                    &entries
+                ));
+                let (mut g_bad_out, id_bad_out) =
+                    graph_with_node(op, "", &[DataType::Int64], &[DataType::Bool]);
+                g_bad_out.node_mut(id_bad_out).set_version(Some(opset));
+                assert!(!super::node_passes_dtype_filter(
+                    g_bad_out.node(id_bad_out),
+                    &g_bad_out,
+                    &entries
+                ));
+            }
+            for entry in &entries {
+                let exported = super::ort_type_constraints_for_entry(entry);
+                let names: Vec<_> = exported.iter().map(|(name, _)| *name).collect();
+                assert_eq!(
+                    names,
+                    vec![c"T1", c"T2"],
+                    "{op} must export ONNX schema constraints T1 (size) and T2 (output)"
+                );
+                assert!(exported[0].1.contains(&DataType::Int32));
+                assert!(exported[0].1.contains(&DataType::Int64));
+                assert!(exported[1].1.contains(&DataType::Float32));
+                assert!(exported[1].1.contains(&DataType::Float64));
+            }
         }
     }
 

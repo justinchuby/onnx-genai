@@ -365,6 +365,7 @@ fn configured_impl(
     let session = crate::InferenceSession::builder()
         .model_graph(graph, Arc::new(WeightStore::new()))
         .execution_provider(cpu)
+        .option("optimization", "none")
         .build()
         .unwrap();
     (session, observation)

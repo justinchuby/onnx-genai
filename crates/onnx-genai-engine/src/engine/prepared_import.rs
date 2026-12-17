@@ -812,9 +812,12 @@ impl PreparedImport {
         };
         let tokenizer_product = asset.load_from_gguf_source(source)?;
         let tokenizer = tokenizer_product.tokenizer;
-        let chat_template = match index.metadata.get("tokenizer.chat_template") {
-            None => None,
-            Some(onnx_runtime_loader::GgufMetadataValue::String(template)) => {
+        let chat_template = match (
+            index.metadata.get("tokenizer.chat_template"),
+            index.metadata.get("tokenizer.chat_template.tool_use"),
+        ) {
+            (None, None) => None,
+            (Some(onnx_runtime_loader::GgufMetadataValue::String(template)), tool_use) => {
                 let primary_eos = tokenizer_product.primary_eos_token_id;
                 ensure!(
                     primary_eos.is_some(),
@@ -825,15 +828,43 @@ impl PreparedImport {
                     .bos_token_id
                     .and_then(|id| tokenizer.inner().id_to_token(id));
                 let eos = primary_eos.and_then(|id| tokenizer.inner().id_to_token(id));
+                let mut tmpl = onnx_genai_model_io::ChatTemplate::from_source_with_special_tokens(
+                    *template, bos, eos,
+                );
+                if let Some(tool_val) = tool_use {
+                    let onnx_runtime_loader::GgufMetadataValue::String(tool_src) = tool_val else {
+                        anyhow::bail!(
+                            "GGUF tokenizer.chat_template.tool_use must be STRING, got {tool_val:?}"
+                        );
+                    };
+                    tmpl = tmpl.with_tool_source(*tool_src);
+                }
+                Some(tmpl)
+            }
+            (None, Some(onnx_runtime_loader::GgufMetadataValue::String(tool_src))) => {
+                let primary_eos = tokenizer_product.primary_eos_token_id;
+                ensure!(
+                    primary_eos.is_some(),
+                    "GGUF tokenizer.chat_template.tool_use requires an actual resolved primary EOS id; declare tokenizer.ggml.eos_token_id"
+                );
+                let bos = tokenizer_product
+                    .facts
+                    .bos_token_id
+                    .and_then(|id| tokenizer.inner().id_to_token(id));
+                let eos = primary_eos.and_then(|id| tokenizer.inner().id_to_token(id));
                 Some(
                     onnx_genai_model_io::ChatTemplate::from_source_with_special_tokens(
-                        *template, bos, eos,
-                    ),
+                        *tool_src, bos, eos,
+                    )
+                    .with_tool_source(*tool_src),
                 )
             }
-            value => anyhow::bail!(
+            (Some(value), _) => anyhow::bail!(
                 "GGUF tokenizer.chat_template must be STRING, got {value:?}; provide an authored executable Jinja template rather than an unsupported representation"
             ),
+            (None, Some(value)) => {
+                anyhow::bail!("GGUF tokenizer.chat_template.tool_use must be STRING, got {value:?}")
+            }
         };
         let byte_level = matches!(
             tokenizer.inner().get_model(),
@@ -882,6 +913,155 @@ impl PreparedImport {
             == onnx_genai_metadata::SequenceInputKind::TokenIds
             && module.supports_logits_indices())
         .then_some("logits_indices");
+        if let Some(decision_cfg) = module.decision_config().cloned() {
+            ensure!(
+                config.mmproj.is_none() && config.startup_lora.is_empty(),
+                "bare GGUF decision import does not yet combine with mmproj or startup LoRAs; load the decision GGUF directly"
+            );
+            let ordered_sources: Vec<_> = group
+                .index()
+                .source_order
+                .iter()
+                .map(|&ordinal| sources[ordinal].clone())
+                .collect();
+            let digests: Vec<[u8; 32]> = ordered_sources.iter().map(|s| s.digest()).collect();
+            let source_bytes = ordered_sources.iter().try_fold(0u64, |total, source| {
+                total
+                    .checked_add(source.source().length())
+                    .context("decision GGUF source group length overflows")
+            })?;
+            let keyed_files = group.keyed_files();
+            let (graph, metadata, workflow, identity, effective_context) =
+                super::prepared_decision::build_decision_workflow(
+                    &module,
+                    &decision_cfg,
+                    &tokenizer,
+                    &tokenizer_product.facts,
+                    byte_level,
+                    onnx_genai_mobius::builder::Limits {
+                        max_nodes: options.max_nodes,
+                        max_inline_bytes: options.max_inline_bytes,
+                    },
+                    policy.metadata_bytes,
+                    root,
+                    keyed_files.clone(),
+                    Arc::clone(&mapping),
+                    source_bytes,
+                    &format!(
+                        "cache_dtype={:?}|kv_storage={:?}|ctx={:?}|device={:?}",
+                        options.cache_dtype, policy.kv_storage, options.context_limit, device
+                    ),
+                    &digests,
+                )?;
+            drop(module);
+            drop(group);
+            checkpoint(ModelLoadPhase::ParseMetadata)?;
+            let directory = ModelDirectory {
+                root: root.to_path_buf(),
+                model_path: source.source().path().to_path_buf(),
+                tokenizer_asset: asset,
+                metadata_path: None,
+            };
+            return Ok(Self {
+                paired_workflow: Some(Arc::new(workflow)),
+                companion_sources: Vec::new(),
+                config_sources,
+                companion_selection: None,
+                image_geometry: None,
+                adapter_product: None,
+                directory,
+                metadata,
+                tokenizer,
+                chat_template,
+                sources: ordered_sources,
+                build_options: options,
+                onnx_load_limits: config.onnx_load_limits,
+                keyed_files,
+                planning,
+                mapping,
+                identity,
+                kv_storage: policy.kv_storage,
+                source_context,
+                effective_context,
+                exported_tap_layers: Vec::new(),
+                device,
+                graph,
+            });
+        }
+        if module.is_non_causal_encoder() && !module.is_masked_diffusion() {
+            ensure!(
+                config.mmproj.is_none() && config.startup_lora.is_empty(),
+                "bare GGUF encoder/embedding import does not combine with mmproj or startup LoRAs; load the encoder GGUF directly"
+            );
+            let ordered_sources: Vec<_> = group
+                .index()
+                .source_order
+                .iter()
+                .map(|&ordinal| sources[ordinal].clone())
+                .collect();
+            let digests: Vec<[u8; 32]> = ordered_sources.iter().map(|s| s.digest()).collect();
+            let source_bytes = ordered_sources.iter().try_fold(0u64, |total, source| {
+                total
+                    .checked_add(source.source().length())
+                    .context("encoder GGUF source group length overflows")
+            })?;
+            let keyed_files = group.keyed_files();
+            let (graph, metadata, workflow, identity, effective_context) =
+                super::prepared_embedding::build_embedding_workflow(
+                    &module,
+                    &tokenizer,
+                    &tokenizer_product.facts,
+                    byte_level,
+                    onnx_genai_mobius::builder::Limits {
+                        max_nodes: options.max_nodes,
+                        max_inline_bytes: options.max_inline_bytes,
+                    },
+                    policy.metadata_bytes,
+                    root,
+                    keyed_files.clone(),
+                    Arc::clone(&mapping),
+                    source_bytes,
+                    &format!(
+                        "cache_dtype={:?}|kv_storage={:?}|ctx={:?}|device={:?}",
+                        options.cache_dtype, policy.kv_storage, options.context_limit, device
+                    ),
+                    &digests,
+                )?;
+            drop(module);
+            drop(group);
+            checkpoint(ModelLoadPhase::ParseMetadata)?;
+            let directory = ModelDirectory {
+                root: root.to_path_buf(),
+                model_path: source.source().path().to_path_buf(),
+                tokenizer_asset: asset,
+                metadata_path: None,
+            };
+            return Ok(Self {
+                paired_workflow: Some(Arc::new(workflow)),
+                companion_sources: Vec::new(),
+                config_sources,
+                companion_selection: None,
+                image_geometry: None,
+                adapter_product: None,
+                directory,
+                metadata,
+                tokenizer,
+                chat_template,
+                sources: ordered_sources,
+                build_options: options,
+                onnx_load_limits: config.onnx_load_limits,
+                keyed_files,
+                planning,
+                mapping,
+                identity,
+                kv_storage: policy.kv_storage,
+                source_context,
+                effective_context,
+                exported_tap_layers: Vec::new(),
+                device,
+                graph,
+            });
+        }
         let fixed_qsa = matches!(&device, crate::NativeDecodeDevice::Plugin { .. });
         let profile_context = options
             .context_limit
@@ -1094,13 +1274,39 @@ impl PreparedImport {
         {
             hash_compiler_source(&mut hash, label, bytes);
         }
-        if format == TokenizerArtifactFormat::GgufVocabulary {
-            hash_compiler_source(
-                &mut hash,
-                "model-io/gguf_vocabulary.rs",
-                include_bytes!("../../../onnx-genai-model-io/src/gguf_vocabulary.rs"),
-            );
-        }
+        hash_compiler_source(
+            &mut hash,
+            "ir/gguf_functions.rs",
+            include_bytes!("../../../onnx-runtime-ir/src/gguf_functions.rs"),
+        );
+        // Both raw GGUF vocabularies and embedded Hugging Face JSON paths invoke
+        // `gguf_vocabulary` + token-attribute/SentencePiece helpers (e.g.
+        // `generation_facts_for_json`), so always hash all three sources.
+        hash_compiler_source(
+            &mut hash,
+            "model-io/gguf_vocabulary.rs",
+            include_bytes!("../../../onnx-genai-model-io/src/gguf_vocabulary.rs"),
+        );
+        hash_compiler_source(
+            &mut hash,
+            "model-io/gguf_token_attributes.rs",
+            include_bytes!("../../../onnx-genai-model-io/src/gguf_token_attributes.rs"),
+        );
+        hash_compiler_source(
+            &mut hash,
+            "model-io/gguf_sentencepiece_asset.rs",
+            include_bytes!("../../../onnx-genai-model-io/src/gguf_sentencepiece_asset.rs"),
+        );
+        hash_compiler_source(
+            &mut hash,
+            "model-io/gguf_sentencepiece.rs",
+            include_bytes!("../../../onnx-genai-model-io/src/gguf_sentencepiece.rs"),
+        );
+        hash_compiler_source(
+            &mut hash,
+            "model-io/tokenizer_model.rs",
+            include_bytes!("../../../onnx-genai-model-io/src/tokenizer_model.rs"),
+        );
         if let Some(product) = &adapter_product {
             crate::state_identity::part(&mut hash, product.identity());
             hash_compiler_source(

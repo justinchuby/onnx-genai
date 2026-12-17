@@ -724,6 +724,15 @@ impl Engine {
         WorkflowRuntime::adapter_lifecycle_diagnostic(&self.workflow)
     }
 
+    /// Effective runtime ceiling on simultaneously resident adapters in the LRU cache.
+    pub fn adapter_cache_max_entries(&self) -> usize {
+        #[cfg(feature = "native-backend")]
+        if let Some(adapters) = &self.native_adapters {
+            return adapters.max_entries();
+        }
+        WorkflowRuntime::adapter_cache_max_entries(&self.workflow)
+    }
+
     /// Execution-island diagnostics for a workflow package, empty otherwise.
     pub fn execution_island_diagnostics(&self) -> Vec<crate::pipeline::ExecutionIslandDiagnostic> {
         WorkflowRuntime::execution_island_diagnostics(&self.workflow)

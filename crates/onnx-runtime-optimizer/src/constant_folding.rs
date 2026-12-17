@@ -227,7 +227,9 @@ fn unresolved_inputs(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<Vec<
         "Constant" => Some(Vec::new()),
         "Shape" => {
             let input = node.inputs().first().copied().flatten()?;
-            let shape = &graph.try_value(input)?.shape();
+            let Some(shape) = graph.try_value(input)?.tensor_shape() else {
+                return Some(vec![input]);
+            };
             if shape.len() <= MAX_FOLD_ELEMS && is_fully_static(shape) {
                 Some(Vec::new())
             } else {
@@ -558,7 +560,7 @@ fn eval_constant(node: &onnx_runtime_ir::Node) -> Option<TensorData> {
 /// values clamp).
 fn fold_shape(graph: &Graph, node: &onnx_runtime_ir::Node) -> Option<TensorData> {
     let input = node.inputs().first().copied().flatten()?;
-    let shape = &graph.try_value(input)?.shape();
+    let shape = graph.try_value(input)?.tensor_shape()?;
     let dims = as_static_shape(shape)?;
     if dims.len() > MAX_FOLD_ELEMS {
         return None;
@@ -2169,6 +2171,44 @@ mod tests {
                 .flat_map(u32::to_le_bytes)
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn does_not_fold_shape_of_unknown_rank_overridable_initializer() {
+        let mut graph = Graph::new();
+        graph.set_opset_import(String::new(), 17);
+        // Unknown-rank overridable initializer: placeholder shape is `&[]` but
+        // `tensor_shape()` is `None` (shape unknown).
+        let x = graph.create_named_value("x", DataType::Float32, vec![]);
+        graph.value_mut(x).clear_shape();
+        graph.add_input(x);
+        graph.set_initializer(
+            x,
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Float32, vec![2, 3], vec![0u8; 24]).into(),
+            ),
+        );
+        let shape_out = graph.create_named_value("shape_out", DataType::Int64, vec![]);
+        graph.value_mut(shape_out).clear_shape();
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Shape",
+            vec![Some(x)],
+            vec![shape_out],
+        ));
+        graph.add_output(shape_out);
+
+        assert!(graph.value(x).tensor_shape().is_none());
+        ConstantFolding
+            .run(&mut graph, &PassContext::new())
+            .unwrap();
+
+        assert_eq!(
+            graph.num_nodes(),
+            1,
+            "Shape on an unknown-rank input must NOT fold to a 0-element tensor"
+        );
+        assert!(inline_const(&graph, shape_out).is_none());
     }
 
     fn scatter_case(

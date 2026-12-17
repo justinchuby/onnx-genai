@@ -202,49 +202,10 @@ impl UnaryMathKernel {
                 }
             }),
         };
-        // Zero-copy fast path for forward dense aligned non-aliasing Float32 tensors.
-        let inp = &inputs[0];
-        let out = &mut outputs[0];
-        if inp.dtype == DataType::Float32
-            && out.dtype == DataType::Float32
-            && inp.shape == out.shape
-            && inp.strides == out.strides
-            && inp.device.is_host_accessible()
-            && out.device.is_host_accessible()
-            && inp.validate().is_ok()
-            && out.validate().is_ok()
-            && onnx_runtime_ir::is_dense(inp.shape, inp.strides)
-            && !inp
-                .shape
-                .iter()
-                .zip(inp.strides)
-                .any(|(&dim, &stride)| dim > 1 && stride < 0)
-        {
-            let n = out.numel();
-            if n == 0 {
-                return Ok(());
-            }
-            let in_ptr = inp.data_ptr::<f32>();
-            let out_ptr = out.data_ptr_mut::<f32>();
-            if !in_ptr.is_null()
-                && !out_ptr.is_null()
-                && in_ptr.is_aligned()
-                && out_ptr.is_aligned()
-                && let Some(bytes) = n.checked_mul(std::mem::size_of::<f32>())
-                && let Some(in_end) = (in_ptr as usize).checked_add(bytes)
-                && let Some(out_end) = (out_ptr as usize).checked_add(bytes)
-                && !((out_ptr as usize) < in_end && (in_ptr as usize) < out_end)
-            {
-                // SAFETY: validated forward dense aligned non-aliasing Float32 views.
-                // Writing through `&mut [MaybeUninit<f32>]` stays sound on
-                // uninitialized `HostAllocator` outputs.
-                let x = unsafe { std::slice::from_raw_parts(in_ptr, n) };
-                let y = unsafe {
-                    std::slice::from_raw_parts_mut(out_ptr.cast::<std::mem::MaybeUninit<f32>>(), n)
-                };
-                simd_activations::write_f32_staged_uninit(x, y, run_slice);
-                return Ok(());
-            }
+        // Zero-copy fast path for forward dense (including unit-dim non-canonical
+        // strides) and 2D row-strided non-aliasing Float32 tensors.
+        if super::activations::contiguous_f32(&inputs[0], &mut outputs[0], run_slice) {
+            return Ok(());
         }
         let x = to_dense_f32_widen(name, &inputs[0])?;
         simd_activations::write_mapped!(name, &mut outputs[0], &x, |x, y| run_slice(x, y))
@@ -623,6 +584,60 @@ mod tests {
         // Golden BF16 values generated independently from log(1 + exp(x)) in
         // f64, then rounded to nearest-even BF16.
         assert_eq!(out.to_u16_bits(), vec![0x3ea0, 0x3f31, 0x3fa8, 0x42a0]);
+    }
+
+    #[test]
+    fn unary_math_unit_dim_and_row_strided_slices_match_contiguous_on_uninit_output() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
+        use std::mem::MaybeUninit;
+
+        // Backing [1, 4, 32] with an uninitialized padding half per row to prove
+        // the 2D row-strided fast path never forms a slice over inter-row gaps.
+        let (rows, cols, row_stride) = (4usize, 16usize, 32usize);
+        let mut backing = vec![MaybeUninit::<f32>::uninit(); rows * row_stride];
+        for r in 0..rows {
+            for c in 0..cols {
+                backing[r * row_stride + c].write(((r * cols + c) as f32 - 30.0) * 0.1);
+            }
+        }
+        let shape = [1, rows, cols];
+        let in_strides = [(rows * row_stride) as i64, row_stride as i64, 1];
+        let out_strides = [(rows * cols) as i64, cols as i64, 1];
+
+        let mut out_uninit = vec![MaybeUninit::<f32>::uninit(); rows * cols];
+        let inp = TensorView::new(
+            DevicePtr(backing.as_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &in_strides,
+            DeviceId::cpu(),
+        );
+        let out = TensorMut::new(
+            DevicePtrMut(out_uninit.as_mut_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &out_strides,
+            DeviceId::cpu(),
+        );
+        UnaryMathKernel {
+            op: MathOp::Exp,
+            opset: None,
+        }
+        .execute(&[inp], &mut [out])
+        .unwrap();
+        for r in 0..rows {
+            for c in 0..cols {
+                // SAFETY: initialized above.
+                let x = unsafe { backing[r * row_stride + c].assume_init() };
+                let got = unsafe { out_uninit[r * cols + c].assume_init() };
+                let want = x.exp();
+                assert!(
+                    (got - want).abs() <= 1e-5 * want.abs().max(1.0),
+                    "row={r} col={c}: got {got} != want {want}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -322,6 +322,77 @@ pub fn planning_width() -> usize {
     built_pool().map_or_else(resolve_width_cached, TaskPool::width)
 }
 
+/// Whether a fan-out outside an explicit Rayon pool can use more than one
+/// worker, accounting for both an active ORT host pool and the native pool
+/// without building the native pool or mutating host probe state.
+pub(crate) fn can_parallelize() -> bool {
+    if testing::forced_serial() || host_parallel::in_host_task() || in_task() {
+        return false;
+    }
+    if host_parallel::current().is_some() && cached_host_parallelism() > 1 {
+        return true;
+    }
+    if let Some(pool) = built_pool() {
+        return pool.width() > 1;
+    }
+    if resolve_width_cached() > 1 {
+        return true;
+    }
+    // Before the native pool exists, an inferred width of 1 may reflect an
+    // earlier temporarily pinned caller; re-check live affinity before refusing.
+    resolve_width_live() > 1
+}
+
+/// Whether the calling thread uses the default IEEE-754 floating-point control
+/// mode (round-to-nearest-even, no FTZ/DAZ/DN/AHP/AH overrides).
+///
+/// Pool workers inherit default FP control settings; kernels that depend on
+/// rounding or subnormal behavior stay serial on the caller thread whenever
+/// this returns `false`.
+#[inline]
+pub(crate) fn caller_has_standard_fp_mode() -> bool {
+    #[cfg(all(not(miri), target_arch = "aarch64"))]
+    {
+        let fpcr: u64;
+        // SAFETY: `mrs fpcr` is an unprivileged EL0 register read on AArch64.
+        unsafe {
+            std::arch::asm!(
+                "mrs {}, fpcr",
+                out(reg) fpcr,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        // RMode[23:22], FZ[24], DN[25], AHP[26], FZ16[19], AH[1], FIZ[0] must all be 0.
+        (fpcr & ((3 << 22) | (1 << 24) | (1 << 25) | (1 << 26) | (1 << 19) | (1 << 1) | 1)) == 0
+    }
+    #[cfg(all(not(miri), target_arch = "x86_64"))]
+    {
+        let mut mxcsr = 0u32;
+        // SAFETY: `stmxcsr` stores the 32-bit MXCSR to a valid aligned stack slot
+        // (SSE2 is baseline on x86_64).
+        unsafe {
+            std::arch::asm!(
+                "stmxcsr [{}]",
+                in(reg) &mut mxcsr,
+                options(nostack, preserves_flags),
+            );
+        }
+        // DAZ[6], RC[14:13] (RNE == 0), and FTZ[15] must all be 0.
+        (mxcsr & ((1 << 6) | (3 << 13) | (1 << 15))) == 0
+    }
+    #[cfg(all(not(miri), target_arch = "x86"))]
+    {
+        false
+    }
+    #[cfg(any(
+        miri,
+        not(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))
+    ))]
+    {
+        true
+    }
+}
+
 /// Non-activating upper bound for either reachable dispatch backend. Metadata
 /// preparation may run outside the Host scope used by the actual compute call.
 /// Does not create the native pool or advance a Host preference probe.

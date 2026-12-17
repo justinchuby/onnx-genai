@@ -108,10 +108,15 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
         | "torchao.quantize_affine_float8_non_decomposed" => lower_torchao_quantize_fp8(ctx),
         "torchao.dequantize_affine_float8_non_decomposed.default"
         | "torchao.dequantize_affine_float8_non_decomposed" => lower_torchao_dequantize_fp8(ctx),
-        "torchao.int4_weight_only.default"
-        | "torchao.int4_weight_only"
-        | "aten._weight_int4pack_mm.default"
-        | "aten._weight_int4pack_mm_for_cpu.default" => lower_int4_weight_only(ctx),
+        "torchao.int4_weight_only.default" | "torchao.int4_weight_only" => {
+            lower_int4_weight_only(ctx)
+        }
+        "aten._weight_int4pack_mm.default" | "aten._weight_int4pack_mm_for_cpu.default" => Err(ctx
+            .err(format!(
+                "{target} uses an opaque hardware-specific tiled int4 weight packing layout that \
+                 cannot be portably decoded as row-major nibbles; export using portable \
+                 `torchao.int4_weight_only` or `torchao.dequantize_affine` instead"
+            ))),
         "aten._weight_int8pack_mm.default" => lower_int8pack_mm(ctx),
         _ => unreachable!(),
     }
@@ -1333,18 +1338,45 @@ fn lower_int8pack_mm(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     Ok(vec![ctx.builder.matmul(a, b_ready)])
 }
 
-/// Lower `torchao.int4_weight_only` / `aten._weight_int4pack_mm[_for_cpu]`.
+/// Unpack a `Uint8` tensor of packed low/high 4-bit nibbles into `[..., 2]` `Uint8` values.
+fn unpack_u8_nibbles(ctx: &mut LoweringCtx<'_, '_>, packed: ValueId) -> Result<ValueId> {
+    let p_u8 = ctx.builder.cast(packed, DataType::Uint8);
+    let mask_0f = ctx.builder.const_int_scalar(0x0F, DataType::Uint8)?;
+    let shift_4 = ctx.builder.const_int_scalar(4, DataType::Uint8)?;
+    let lo = ctx.builder.emit1(
+        "BitwiseAnd",
+        vec![Some(p_u8), Some(mask_0f)],
+        DataType::Uint8,
+        Vec::new(),
+    );
+    let hi = ctx.builder.emit1(
+        "BitShift",
+        vec![Some(p_u8), Some(shift_4)],
+        DataType::Uint8,
+        vec![("direction", Attribute::String(b"RIGHT".to_vec()))],
+    );
+    let lo_u = ctx.builder.unsqueeze(lo, &[-1]);
+    let hi_u = ctx.builder.unsqueeze(hi, &[-1]);
+    Ok(ctx.builder.concat(&[lo_u, hi_u], -1))
+}
+
+/// Lower `torchao.int4_weight_only`.
 ///
-/// Emits `com.microsoft::MatMulNBits` when the packed uint8 weight layout matches `(N, K/block, block/2)`,
-/// or portable opset 29 blockwise `DequantizeLinear` + `MatMul` for unpacked integer weights.
+/// Always emits portable standard opset-29 blockwise `DequantizeLinear` + `MatMul` (zero
+/// `com.microsoft` ops): directly for unpacked `[N, K]` weights, or after nibble-unpacking
+/// row-major packed `[N, K / group_size, group_size / 2]` `Uint8` weights.
 fn lower_int4_weight_only(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let a = ctx.tensor_arg("self", 0)?;
     let b = ctx.tensor_arg("mat2", 1)?;
     let group_size = ctx.int_arg("qGroupSize", 2, Some(32))?;
     let scales_and_zeros = ctx.tensor_arg("qScaleAndZeros", 3)?;
     let a_dt = ctx.builder.dtype(a);
+    let sc_dt = match a_dt {
+        DataType::Float16 | DataType::BFloat16 | DataType::Float32 => a_dt,
+        _ => DataType::Float32,
+    };
 
-    // Case 1: Unpacked int8/uint8/int4 weights `[N, K]` with separate scale `[N, K/group_size]`
+    // Case 1: Unpacked integer weights `[N, K]` with separate scale `[N, K/group_size]`
     // (and optional zero_point) -> portable opset 29 blockwise DequantizeLinear + Transpose + MatMul.
     if let (Some(a_sh), Some(b_sh)) = (ctx.builder.known_shape(a), ctx.builder.known_shape(b))
         && b_sh.len() == 2
@@ -1352,10 +1384,6 @@ fn lower_int4_weight_only(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>>
             (a_sh.last().and_then(|d| d.as_static()), b_sh[1].as_static())
         && k_a == k_b
     {
-        let sc_dt = match a_dt {
-            DataType::Float16 | DataType::BFloat16 | DataType::Float32 => a_dt,
-            _ => DataType::Float32,
-        };
         let zp_opt = ctx.opt_tensor_arg("zero_points", 4)?;
         let sc = ctx.builder.cast(scales_and_zeros, sc_dt);
         let b_deq = ctx.builder.dequantize_linear(
@@ -1372,7 +1400,8 @@ fn lower_int4_weight_only(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>>
         return Ok(vec![ctx.builder.matmul(a, b_ready)]);
     }
 
-    // Case 2: Packed 4-bit weights (`[N, n_blocks, block_bytes]` Uint8) -> `com.microsoft::MatMulNBits`.
+    // Case 2: Packed 4-bit `Uint8` weights (`[N, G, group_size/2]`) -> unpack low/high nibbles
+    // to `Uint8` `[N, K]` and run portable opset-29 blockwise `DequantizeLinear` + `MatMul`.
     let a_sh = ctx
         .builder
         .known_shape(a)
@@ -1389,51 +1418,129 @@ fn lower_int4_weight_only(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>>
         .first()
         .and_then(|d| d.as_static())
         .ok_or_else(|| ctx.err("int4_weight_only requires static N dimension"))? as i64;
+    if group_size <= 0 || group_size % 2 != 0 {
+        return Err(ctx.err(format!(
+            "int4_weight_only requires positive even group_size, got group_size={group_size}"
+        )));
+    }
+    let n_groups = ((k as u64).div_ceil(group_size as u64)) as i64;
+    let padded_k = n_groups.checked_mul(group_size).ok_or_else(|| {
+        ctx.err(format!(
+            "int4_weight_only padded K overflows i64 for K={k}, group_size={group_size}"
+        ))
+    })?;
+    let expected_packed_bytes = (n as u128).checked_mul(padded_k as u128).map(|v| v / 2);
+    if let (Some(expected), Some(actual)) = (
+        expected_packed_bytes,
+        b_sh.iter()
+            .try_fold(1u128, |acc, d| acc.checked_mul(d.as_static()? as u128)),
+    ) && actual != expected
+    {
+        return Err(ctx.err(format!(
+            "int4_weight_only packed weight element count {actual} does not match N={n}, K={k}, group_size={group_size} (expected {expected} bytes)"
+        )));
+    }
 
-    // Extract scales (and optional zero points) from `qScaleAndZeros` if last dim == 2 `[G, N, 2]`,
-    // otherwise treat it directly as `[N, G]` scales.
-    let (scales_1d, zp_opt) = if let Some(sz_sh) = ctx.builder.known_shape(scales_and_zeros)
+    let pairs = unpack_u8_nibbles(ctx, b)?;
+    let nk_padded_sh = ctx.builder.const_i64_vec(&[n, padded_k]);
+    let unpacked_u8 = ctx.builder.reshape(pairs, nk_padded_sh, false);
+    let ng_sh = ctx.builder.const_i64_vec(&[n, n_groups]);
+
+    // Extract scales `[N, G]` and zero points `[N, G]` from `qScaleAndZeros`:
+    // - `[G, N, 2]` (scale + float offset): `w = (q - 8) * scale + offset`
+    // - `[N, G]` (separate scales, optional `zero_points` arg 4):
+    //   defaults omitted `zero_points` to unsigned 4-bit midpoint `8`, and unpacks nibble-packed
+    //   `Uint8` `zero_points` (`[N, ceil(G/2)]` or flat `[N * ceil(G/2)]`, including single-group
+    //   weights where the high nibble is padding) into `[N, G]`.
+    let b_deq_padded = if let Some(sz_sh) = ctx.builder.known_shape(scales_and_zeros)
         && sz_sh.len() == 3
         && sz_sh[2].as_static() == Some(2)
     {
         let zero_idx = ctx.builder.const_i64(0);
         let one_idx = ctx.builder.const_i64(1);
         let sc_gn = ctx.builder.gather(scales_and_zeros, zero_idx, 2);
-        let zp_gn = ctx.builder.gather(scales_and_zeros, one_idx, 2);
-        let sc_ng = ctx.builder.transpose(sc_gn, vec![1, 0]);
-        let zp_ng = ctx.builder.transpose(zp_gn, vec![1, 0]);
-        let neg1 = ctx.builder.const_i64_vec(&[-1]);
-        let sc_cast = ctx.builder.cast(sc_ng, a_dt);
-        let zp_cast = ctx.builder.cast(zp_ng, a_dt);
-        (
-            ctx.builder.reshape(sc_cast, neg1, false),
-            Some(ctx.builder.reshape(zp_cast, neg1, false)),
-        )
+        let off_gn = ctx.builder.gather(scales_and_zeros, one_idx, 2);
+        let sc_t = ctx.builder.transpose(sc_gn, vec![1, 0]);
+        let sc_ng = ctx.builder.cast(sc_t, sc_dt);
+        let off_t = ctx.builder.transpose(off_gn, vec![1, 0]);
+        let off_ng = ctx.builder.cast(off_t, sc_dt);
+        let zp8 = ctx
+            .builder
+            .constant_of_shape_int(ng_sh, 8, DataType::Uint8)?;
+        let centered = ctx.builder.dequantize_linear(
+            unpacked_u8,
+            sc_ng,
+            Some(zp8),
+            sc_dt,
+            Some(1),
+            Some(group_size),
+            Some(sc_dt),
+        );
+        let ngg_sh = ctx.builder.const_i64_vec(&[n, n_groups, group_size]);
+        let centered_3d = ctx.builder.reshape(centered, ngg_sh, false);
+        let off_3d = ctx.builder.unsqueeze(off_ng, &[-1]);
+        let shifted = ctx.builder.add(centered_3d, off_3d);
+        ctx.builder.reshape(shifted, nk_padded_sh, false)
     } else {
-        let neg1 = ctx.builder.const_i64_vec(&[-1]);
-        let sc_cast = ctx.builder.cast(scales_and_zeros, a_dt);
-        (
-            ctx.builder.reshape(sc_cast, neg1, false),
-            ctx.opt_tensor_arg("zero_points", 4)?,
+        let sc_cast = ctx.builder.cast(scales_and_zeros, sc_dt);
+        let sc_ng = ctx.builder.reshape(sc_cast, ng_sh, false);
+        let zp_u8 = match ctx.opt_tensor_arg("zero_points", 4)? {
+            None => ctx
+                .builder
+                .constant_of_shape_int(ng_sh, 8, DataType::Uint8)?,
+            Some(z) => {
+                let z_dt = ctx.builder.dtype(z);
+                let packed_g = (n_groups + 1) / 2;
+                let is_packed_nibbles = z_dt == DataType::Uint8
+                    && ctx.builder.known_shape(z).is_some_and(|sh| {
+                        let static_dims: Option<Vec<i64>> =
+                            sh.iter().map(|d| d.as_static().map(|v| v as i64)).collect();
+                        match static_dims.as_deref() {
+                            Some([r, c]) => *r == n && *c == packed_g,
+                            Some([flat]) => *flat == n * packed_g,
+                            _ => false,
+                        }
+                    });
+                if is_packed_nibbles {
+                    let z_2d_sh = ctx.builder.const_i64_vec(&[n, packed_g]);
+                    let z_2d = ctx.builder.reshape(z, z_2d_sh, false);
+                    let z_pairs = unpack_u8_nibbles(ctx, z_2d)?;
+                    let even_sh = ctx.builder.const_i64_vec(&[n, packed_g * 2]);
+                    let full = ctx.builder.reshape(z_pairs, even_sh, false);
+                    if packed_g * 2 == n_groups {
+                        full
+                    } else {
+                        let s = ctx.builder.const_i64_vec(&[0]);
+                        let e = ctx.builder.const_i64_vec(&[n_groups]);
+                        let ax = ctx.builder.const_i64_vec(&[1]);
+                        ctx.builder.slice(full, s, e, Some(ax), None)
+                    }
+                } else {
+                    let z_cast = ctx.builder.cast(z, DataType::Uint8);
+                    ctx.builder.reshape(z_cast, ng_sh, false)
+                }
+            }
+        };
+        ctx.builder.dequantize_linear(
+            unpacked_u8,
+            sc_ng,
+            Some(zp_u8),
+            sc_dt,
+            Some(1),
+            Some(group_size),
+            Some(sc_dt),
         )
     };
 
-    let mut inputs = vec![Some(a), Some(b), Some(scales_1d)];
-    if let Some(zp) = zp_opt {
-        inputs.push(Some(zp));
-    }
-    let out = ctx.builder.emit_domain(
-        "com.microsoft",
-        1,
-        "MatMulNBits",
-        inputs,
-        &[a_dt],
-        vec![
-            ("K", Attribute::Int(k)),
-            ("N", Attribute::Int(n)),
-            ("bits", Attribute::Int(4)),
-            ("block_size", Attribute::Int(group_size)),
-        ],
-    )[0];
-    Ok(vec![out])
+    let b_deq = if padded_k == k {
+        b_deq_padded
+    } else {
+        let s = ctx.builder.const_i64_vec(&[0]);
+        let e = ctx.builder.const_i64_vec(&[k]);
+        let ax = ctx.builder.const_i64_vec(&[1]);
+        ctx.builder.slice(b_deq_padded, s, e, Some(ax), None)
+    };
+    let b_t = ctx.builder.transpose(b_deq, vec![1, 0]);
+    let b_ready = ctx.builder.cast(b_t, a_dt);
+    Ok(vec![ctx.builder.matmul(a, b_ready)])
 }

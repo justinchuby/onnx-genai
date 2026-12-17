@@ -6,6 +6,7 @@ pub mod causal_audio;
 mod command_r;
 mod companion;
 mod deci;
+pub mod decision;
 mod deepseek2;
 pub mod depthformer;
 mod granite;
@@ -23,9 +24,11 @@ pub use companion::CompanionModelConfig;
 mod dense;
 pub mod dflash;
 pub mod eagle3;
+pub mod encoder;
 mod exaone;
 mod gemma2;
 mod gemma2_companion;
+mod gemma4;
 mod gpt2;
 mod gptneox;
 mod internlm2;
@@ -244,11 +247,14 @@ pub struct ResolvedDecoder {
     context_limit: Option<std::num::NonZeroUsize>,
     graph_name: String,
     model_metadata_props: Vec<(String, String)>,
+    decision: Option<decision::DecisionGgufConfig>,
 }
 enum ResolvedKind {
     Dense(Box<model::DenseDecoder>),
+    Gemma4(Box<crate::models::gemma4::Gemma4>),
     Lfm3(Box<crate::models::lfm3::Lfm3>),
     Sequential(Box<crate::models::sequential_hybrid::SequentialHybrid>),
+    Encoder(Box<crate::models::encoder::NonCausalEncoder>),
     Hybrid {
         facts: Box<qwen4exp_facts::Qwen4ExpDefinition>,
         module: Box<crate::models::hybrid::HybridBackbone>,
@@ -259,8 +265,11 @@ impl ResolvedDecoder {
     fn source_value_requirements(&self) -> Result<Vec<UnvalidatedSourceValue>> {
         let bindings = match &self.model {
             ResolvedKind::Dense(module) => module.rotary_factor_bindings(),
+            ResolvedKind::Gemma4(module) => module.rotary_factors.iter().collect(),
             ResolvedKind::Lfm3(module) => vec![&module.rotary_factors],
-            ResolvedKind::Sequential(_) | ResolvedKind::Hybrid { .. } => Vec::new(),
+            ResolvedKind::Sequential(_)
+            | ResolvedKind::Encoder(_)
+            | ResolvedKind::Hybrid { .. } => Vec::new(),
         };
         let mut requirements = std::collections::BTreeMap::new();
         for binding in bindings {
@@ -302,11 +311,126 @@ impl ResolvedDecoder {
             })
             .collect())
     }
+    pub fn decision_config(&self) -> Option<&decision::DecisionGgufConfig> {
+        self.decision.as_ref()
+    }
+    /// Build a prefill-only non-generative decision graph emitting calibrated
+    /// `probabilities: float32 [options]` with packaged `pkg.gguf` functions.
+    pub fn build_decision(
+        &self,
+        head: &crate::models::decision::DecisionHeadSpec,
+        limits: crate::builder::Limits,
+    ) -> Result<crate::models::decision::BuiltDecisionModel> {
+        let mut built = match &self.model {
+            ResolvedKind::Sequential(module) => {
+                module.build_decision(self.context_limit, head, limits)
+            }
+            ResolvedKind::Dense(module) => model::CausalLMTask {
+                options: crate::models::decoder::TaskOptions {
+                    sequence_source: onnx_genai_metadata::SequenceInputKind::TokenIds,
+                    context_limit: self.context_limit,
+                },
+            }
+            .build_decision(module, head, limits),
+            _ => Err(MobiusError::InvalidArgument(
+                "bare GGUF decision graph construction is currently implemented for Dense and SequentialHybrid backbones".into(),
+            )),
+        }?;
+        if !self.graph_name.is_empty() {
+            built.graph.name = self.graph_name.clone();
+        }
+        if !self.model_metadata_props.is_empty() {
+            let mut props: Vec<onnx_runtime_ir::onnx::StringStringEntryProto> =
+                built.graph.model_metadata_props.iter().cloned().collect();
+            for (key, value) in &self.model_metadata_props {
+                if let Some(existing) = props.iter_mut().find(|entry| entry.key == *key) {
+                    existing.value = value.clone();
+                } else {
+                    props.push(onnx_runtime_ir::onnx::StringStringEntryProto {
+                        key: key.clone(),
+                        value: value.clone(),
+                    });
+                }
+            }
+            built.graph.model_metadata_props = props.into();
+        }
+        package_functions::package_gguf_functions(&mut built.graph)?;
+        Ok(built)
+    }
+    pub fn is_non_causal_encoder(&self) -> bool {
+        matches!(&self.model, ResolvedKind::Encoder(_))
+    }
+
+    pub fn is_masked_diffusion(&self) -> bool {
+        matches!(&self.model, ResolvedKind::Encoder(enc) if enc.is_diffusion())
+    }
+
+    pub fn has_t5_decoder(&self) -> bool {
+        matches!(&self.model, ResolvedKind::Encoder(enc) if enc.has_t5_decoder())
+    }
+
+    /// Build a non-causal bidirectional encoder or masked diffusion graph with
+    /// packaged `pkg.gguf` model-local functions and `ai.ggml.gguf.*` metadata.
+    pub fn build_encoder(
+        &self,
+        limits: crate::builder::Limits,
+    ) -> Result<crate::models::encoder::BuiltEncoderModel> {
+        let ResolvedKind::Encoder(enc) = &self.model else {
+            return Err(MobiusError::InvalidArgument(
+                "build_encoder requires a resolved non-causal encoder or masked diffusion GGUF"
+                    .into(),
+            ));
+        };
+        let mut built = enc.build(self.context_limit, limits)?;
+        self.stamp_graph_metadata(&mut built.graph);
+        package_functions::package_gguf_functions(&mut built.graph)?;
+        Ok(built)
+    }
+
+    /// Build the cross-attention causal T5 decoder graph for `t5` GGUFs.
+    pub fn build_t5_decoder(
+        &self,
+        limits: crate::builder::Limits,
+    ) -> Result<crate::models::encoder::BuiltT5DecoderModel> {
+        let ResolvedKind::Encoder(enc) = &self.model else {
+            return Err(MobiusError::InvalidArgument(
+                "build_t5_decoder requires a resolved T5 encoder-decoder GGUF".into(),
+            ));
+        };
+        let mut built = enc.build_t5_decoder(self.context_limit, limits)?;
+        self.stamp_graph_metadata(&mut built.graph);
+        package_functions::package_gguf_functions(&mut built.graph)?;
+        Ok(built)
+    }
+
+    fn stamp_graph_metadata(&self, graph: &mut onnx_runtime_ir::Graph) {
+        if !self.graph_name.is_empty() {
+            graph.name = self.graph_name.clone();
+        }
+        if !self.model_metadata_props.is_empty() {
+            let mut props: Vec<onnx_runtime_ir::onnx::StringStringEntryProto> =
+                graph.model_metadata_props.iter().cloned().collect();
+            for (key, value) in &self.model_metadata_props {
+                if let Some(existing) = props.iter_mut().find(|entry| entry.key == *key) {
+                    existing.value = value.clone();
+                } else {
+                    props.push(onnx_runtime_ir::onnx::StringStringEntryProto {
+                        key: key.clone(),
+                        value: value.clone(),
+                    });
+                }
+            }
+            graph.model_metadata_props = props.into();
+        }
+    }
+
     pub fn source_context(&self) -> usize {
         match &self.model {
             ResolvedKind::Dense(module) => module.source_context(),
+            ResolvedKind::Gemma4(module) => module.context,
             ResolvedKind::Lfm3(module) => module.context,
             ResolvedKind::Sequential(module) => module.source_context(),
+            ResolvedKind::Encoder(module) => module.source_context(),
             ResolvedKind::Hybrid { facts, .. } => facts.geometry().context,
         }
     }
@@ -464,10 +588,16 @@ impl ResolvedDecoder {
         let mut built = match &self.model {
             ResolvedKind::Dense(module) => model::CausalLMTask { options: task }
                 .build_with_logits_indices(module, limits, logits_indices_input),
+            ResolvedKind::Gemma4(module) => module.build(task, limits, logits_indices_input),
             ResolvedKind::Sequential(module) => {
                 module.build_with_logits_indices(task, limits, logits_indices_input)
             }
             ResolvedKind::Lfm3(module) => module.build(task, limits, logits_indices_input),
+            ResolvedKind::Encoder(_) => {
+                return Err(MobiusError::InvalidArgument(
+                    "non-causal encoder / masked diffusion GGUF requires build_encoder() rather than the causal KV-cached decoder task".into(),
+                ));
+            }
             ResolvedKind::Hybrid {
                 facts,
                 module,
@@ -735,20 +865,31 @@ fn resolve_header_topology(
     }
     let graph_name = gguf_graph_name(index);
     let model_metadata_props = gguf_model_metadata_props(index);
+    let decision = match index.metadata.get("general.architecture") {
+        Some(GgufMetadataValue::String(arch)) => decision::parse_decision_config(index, arch)?,
+        _ => None,
+    };
     let wrap = |model| {
         Ok(ResolvedDecoder {
             model,
             context_limit: options.context_limit,
             graph_name,
             model_metadata_props,
+            decision,
         })
     };
-    if matches!(
-        index.metadata.get("general.architecture"),
-        Some(GgufMetadataValue::String("deepseek2"))
-    ) {
+    if let Some(GgufMetadataValue::String(arch)) = index.metadata.get("general.architecture")
+        && encoder::supports(arch)
+    {
+        return wrap(ResolvedKind::Encoder(Box::new(encoder::resolve(
+            index, arch, options,
+        )?)));
+    }
+    if let Some(GgufMetadataValue::String(arch)) = index.metadata.get("general.architecture")
+        && deepseek2::supports(arch)
+    {
         return wrap(ResolvedKind::Sequential(Box::new(deepseek2::resolve(
-            index, options,
+            index, arch, options,
         )?)));
     }
     if let Some(GgufMetadataValue::String(arch)) = index.metadata.get("general.architecture")
@@ -763,6 +904,14 @@ fn resolve_header_topology(
         Some(GgufMetadataValue::String("minicpm5_moe"))
     ) {
         return wrap(ResolvedKind::Sequential(Box::new(minicpm5_moe::resolve(
+            index, options,
+        )?)));
+    }
+    if matches!(
+        index.metadata.get("general.architecture"),
+        Some(GgufMetadataValue::String("gemma4"))
+    ) {
+        return wrap(ResolvedKind::Gemma4(Box::new(gemma4::resolve(
             index, options,
         )?)));
     }
@@ -905,9 +1054,6 @@ fn resolve_dense(
         Some(GgufMetadataValue::String("gemma3n")) => Err(MobiusError::InvalidArgument(
             "GGUF architecture \"gemma3n\" is not compatible with the standard Gemma 3 dense builder (it requires AltUp, Laurel, per-layer embeddings, and KV-cache sharing); use a Gemma 3 dense GGUF or add a dedicated Gemma 3n builder".into(),
         )),
-        Some(GgufMetadataValue::String("jamba")) => Err(MobiusError::InvalidArgument(
-            "GGUF architecture \"jamba\" uses Mamba-1 SSM layers (ssm_x.weight, 2*d_inner in_proj, [d_state, d_inner] A) and is not compatible with the Mamba-2 hybrid builder; implement a dedicated Mamba-1 recurrence builder rather than routing Jamba through Mamba-2".into(),
-        )),
         Some(GgufMetadataValue::String(architecture)) => Err(MobiusError::InvalidArgument(format!(
             "GGUF architecture {architecture:?} has no direct typed builder in this revision; implement its complete declared topology, tensor transforms and state contract rather than treating it as LLAMA"
         ))),
@@ -921,18 +1067,26 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
     vec![
         ("gguf/mod.rs", include_bytes!("mod.rs")),
         ("gguf/mmproj.rs", include_bytes!("mmproj.rs")),
+        (
+            "gguf/package_functions.rs",
+            include_bytes!("package_functions.rs"),
+        ),
         ("gguf/source_values.rs", include_bytes!("source_values.rs")),
         ("gguf/gpt2.rs", include_bytes!("gpt2.rs")),
         ("gguf/gptneox.rs", include_bytes!("gptneox.rs")),
         ("gguf/internlm2.rs", include_bytes!("internlm2.rs")),
         ("gguf/orion.rs", include_bytes!("orion.rs")),
         ("gguf/linear_rope.rs", include_bytes!("linear_rope.rs")),
+        ("gguf/gemma4.rs", include_bytes!("gemma4.rs")),
+        ("models/gemma4.rs", include_bytes!("../models/gemma4.rs")),
         ("gguf/lfm3.rs", include_bytes!("lfm3.rs")),
         ("models/lfm3.rs", include_bytes!("../models/lfm3.rs")),
         ("gguf/qwen35.rs", include_bytes!("qwen35.rs")),
         ("gguf/qwen2moe.rs", include_bytes!("qwen2moe.rs")),
         ("gguf/minicpm5_moe.rs", include_bytes!("minicpm5_moe.rs")),
         ("gguf/deepseek2.rs", include_bytes!("deepseek2.rs")),
+        ("gguf/encoder.rs", include_bytes!("encoder.rs")),
+        ("models/encoder.rs", include_bytes!("../models/encoder.rs")),
         ("gguf/modern_dense.rs", include_bytes!("modern_dense.rs")),
         ("gguf/modern_hybrid.rs", include_bytes!("modern_hybrid.rs")),
         ("gguf/modern_moe.rs", include_bytes!("modern_moe.rs")),
@@ -989,9 +1143,19 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
             include_bytes!("../nn/linear_distance_bias.rs"),
         ),
         ("models/mod.rs", include_bytes!("../models/mod.rs")),
+        (
+            "models/decision.rs",
+            include_bytes!("../models/decision.rs"),
+        ),
         ("models/dense.rs", include_bytes!("../models/dense.rs")),
+        ("gguf/decision.rs", include_bytes!("decision.rs")),
         ("builder.rs", include_bytes!("../builder.rs")),
         ("nn.rs", include_bytes!("../nn.rs")),
+        (
+            "nn/indexed_sparse_attention.rs",
+            include_bytes!("../nn/indexed_sparse_attention.rs"),
+        ),
+        ("nn/mamba1.rs", include_bytes!("../nn/mamba1.rs")),
         ("nn/mamba2.rs", include_bytes!("../nn/mamba2.rs")),
         ("nn/routed.rs", include_bytes!("../nn/routed.rs")),
         ("component.rs", include_bytes!("../component.rs")),
@@ -1064,3 +1228,110 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
 pub mod clip;
 
 mod qwen4exp;
+
+#[cfg(test)]
+mod compiler_identity_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+
+    fn collect_rs_files(root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
+        for entry in std::fs::read_dir(dir).expect("read mobius src directory") {
+            let path = entry.expect("read dir entry").path();
+            if path.is_dir() {
+                collect_rs_files(root, &path, out);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                let rel = path
+                    .strip_prefix(root)
+                    .expect("path under src root")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(rel);
+            }
+        }
+    }
+
+    #[test]
+    fn compiler_source_inputs_covers_all_gguf_decoder_sources() {
+        let src_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut all_sources = BTreeSet::new();
+        collect_rs_files(&src_root, &src_root, &mut all_sources);
+
+        let mut covered = BTreeSet::new();
+        for (label, bytes) in compiler_source_inputs() {
+            assert!(
+                covered.insert(label.to_owned()),
+                "duplicate compiler_source_inputs label {label:?}; remove duplicate entry"
+            );
+            let expected = std::fs::read(src_root.join(label))
+                .unwrap_or_else(|e| panic!("read src/{label}: {e}"));
+            assert_eq!(
+                bytes,
+                expected.as_slice(),
+                "compiler_source_inputs entry {label:?} embeds bytes that do not match src/{label}"
+            );
+        }
+        for (label, bytes) in crate::compiler_source_inputs() {
+            let rel = label
+                .strip_prefix("mobius/")
+                .expect("crate compiler_source_inputs labels start with mobius/");
+            assert!(
+                covered.insert(rel.to_owned()),
+                "duplicate crate compiler_source_inputs label {label:?}"
+            );
+            let expected =
+                std::fs::read(src_root.join(rel)).unwrap_or_else(|e| panic!("read src/{rel}: {e}"));
+            assert_eq!(
+                bytes,
+                expected.as_slice(),
+                "crate compiler_source_inputs entry {label:?} embeds bytes that do not match src/{rel}"
+            );
+        }
+
+        // Files outside the main text-decoder GGUF pipeline (separate sidecars,
+        // vision/audio frontends, transitional regression oracle, and unit tests).
+        const NON_TEXT_DECODER_SOURCES: &[&str] = &[
+            "gguf/audio_codec.rs",
+            "gguf/causal_audio.rs",
+            "gguf/clip.rs",
+            "gguf/depthformer.rs",
+            "gguf/dflash.rs",
+            "gguf/eagle3.rs",
+            "gguf/omni.rs",
+            "graph_recipe.rs",
+            "graph_recipe/catalog.rs",
+            "graph_recipe/gguf_facts.rs",
+            "graph_recipe/metadata.rs",
+            "graph_recipe/recipe_tests.rs",
+            "models/audio_codec.rs",
+            "models/causal_audio.rs",
+            "models/causal_stack.rs",
+            "models/clip.rs",
+            "models/dense/position_history_tests.rs",
+            "models/depthformer.rs",
+            "models/dflash2.rs",
+            "models/eagle3.rs",
+        ];
+
+        for &exempt in NON_TEXT_DECODER_SOURCES {
+            assert!(
+                all_sources.contains(exempt),
+                "stale NON_TEXT_DECODER_SOURCES entry {exempt:?}; remove deleted file from allowlist"
+            );
+            assert!(
+                !covered.contains(exempt),
+                "file {exempt:?} is in both compiler_source_inputs() and NON_TEXT_DECODER_SOURCES"
+            );
+        }
+
+        let exempt_set: BTreeSet<&str> = NON_TEXT_DECODER_SOURCES.iter().copied().collect();
+        let uncovered: Vec<&String> = all_sources
+            .iter()
+            .filter(|rel| !covered.contains(rel.as_str()) && !exempt_set.contains(rel.as_str()))
+            .collect();
+        assert!(
+            uncovered.is_empty(),
+            "GGUF decoder source file(s) missing from gguf::compiler_source_inputs(): {uncovered:?}; add them so prepared GGUF cache digests invalidate on compiler changes"
+        );
+    }
+}

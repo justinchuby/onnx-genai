@@ -2263,6 +2263,19 @@ nxrt validate model.onnx --inputs input.npz --reference-output ort_output.npz --
 
 ### 18.1 Pass Pipeline
 
+Before handing a graph to Execution Providers, the device-independent
+optimization stage runs `MicrosoftDomainLowering` followed by
+`StandardOpFusion` (bracketed by `ConstantFolding` and `DeadNodeElimination`).
+`com.microsoft` is treated as an ingress-only legacy compatibility domain
+(except `com.microsoft::EPContext` as the ORT precompiled-context interchange
+container): eligible `com.microsoft` nodes are lowered to standard `ai.onnx`
+(opset 17–29) or `pkg.torch.aten` equivalents before EP claim/compile. Each EP
+then matches and fuses standard ONNX subgraphs inside its own claim/compile
+passes (`onnx-runtime-ir::pattern` / `RecognitionRule` into standard fused ops
+or private `pkg.nxrt._private` kernels) so lowering never causes performance
+regressions. See
+[`MICROSOFT_DOMAIN_LOWERING.md`](MICROSOFT_DOMAIN_LOWERING.md).
+
 ```rust
 pub trait OptimizationPass: Send + Sync {
     fn name(&self) -> &str;
@@ -2277,37 +2290,32 @@ pub struct PassContext {
     pub target_devices: Vec<DeviceId>,
 }
 
-/// No optimization levels — we always run the full pass pipeline.
-pub fn default_passes() -> Vec<Box<dyn OptimizationPass>> {
+/// Device-independent pre-EP pipeline (OptimizationLevel::All).
+pub fn standard_fusion_passes() -> Vec<Box<dyn OptimizationPass>> {
     vec![
-        // Graph normalization
+        // Graph normalization & legacy contrib lowering
+        Box::new(GroupedMatMulTransposeFusion),
         Box::new(ConstantFolding),
-        Box::new(ShapeInference),
         Box::new(DeadNodeElimination),
-        // Fusion
-        Box::new(OpFusion),
-        Box::new(AttentionFusionPass),
-        // Layout and placement
-        Box::new(LayoutPropagation),
-        Box::new(PlacementOptimizer::new()),
-        Box::new(TransferInsertion),
-        // Memory
-        Box::new(InPlaceDetection),
-        Box::new(MemoryPlanning),
-        // Performance
-        Box::new(CudaGraphRegionDetection),
-        Box::new(OverlapScheduling),
+        Box::new(MicrosoftDomainLowering::new()),
+        // Portable standard-ONNX fusion (opset 17–29)
+        Box::new(StandardOpFusion::new()),
+        Box::new(ConstantFolding),
+        Box::new(DeadNodeElimination),
     ]
 }
 ```
 
 ### 18.2 Fusion Pattern Matching
 
-`OpFusion` runs in an EP's custom-pass registry, so its private fused operators
-are introduced only by a provider that implements them. Generic session passes
-remain provider-independent. Recognition and rewriting use the IR pattern
-engine; the pass scans eligible regions to a fixpoint and refreshes affected
-matches after each rewrite.
+Provider-private fusion (`OpFusion` and EP-specific passes) runs in an EP's
+custom-pass registry, so private fused operators are introduced only by a
+provider that implements them. Generic session passes remain
+provider-independent and emit only standard `ai.onnx` (or `pkg.torch.aten` for
+linear algebra with no standard ONNX op). EPs must match standard ONNX
+subgraphs rather than depending on `com.microsoft` op inputs for performance.
+Recognition and rewriting use the IR pattern engine; the pass scans eligible
+regions to a fixpoint and refreshes affected matches after each rewrite.
 
 ```rust
 OpFusion::new().run(graph, context)?;

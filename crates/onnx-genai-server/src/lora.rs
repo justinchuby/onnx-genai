@@ -67,6 +67,7 @@ impl LoraState {
         contract: &AdapterServiceContract,
         capabilities: AdapterCapabilities,
         startup: Option<&AdapterSelection>,
+        runtime_max_entries: Option<usize>,
     ) -> anyhow::Result<Arc<Self>> {
         let mut entries = Vec::new();
         for (alias, artifact) in &contract.artifacts {
@@ -85,10 +86,12 @@ impl LoraState {
             });
         }
         entries.sort_by_key(|e| e.id);
+        let authored_max = contract.selection.max_adapters();
+        let max_active = runtime_max_entries.map_or(authored_max, |cap| authored_max.min(cap));
         Ok(Arc::new(Self {
             entries,
             capabilities,
-            max_active: contract.selection.max_adapters(),
+            max_active,
             defaults: RwLock::new(Vec::new()),
         }))
     }
@@ -259,8 +262,11 @@ mod tests {
                 "../../../tests/fixtures/onnx_genai_workflows/adapter/inference_metadata.yaml"
             ))
             .unwrap();
-        let mut contract = contract.adapters.take().unwrap();
-        contract.cache.max_entries = 1;
+        let contract = contract.adapters.take().unwrap();
+        assert!(
+            contract.selection.max_adapters() >= 2,
+            "fixture must allow at least 2 adapters so the runtime cap is exercised"
+        );
         let state = LoraState::new(
             &contract,
             AdapterCapabilities {
@@ -269,6 +275,7 @@ mod tests {
                 embeddings: false,
             },
             None,
+            Some(1),
         )
         .unwrap();
         assert!(

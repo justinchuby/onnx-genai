@@ -219,7 +219,7 @@ fn constant_fp8_tensor_checks_original_opsets_before_inlining() {
             other.attribute.push(onnx::AttributeProto {
                 name: "value_int".into(),
                 r#type: onnx::attribute_proto::AttributeType::Int as i32,
-                i: 1,
+                i: Some(1),
                 ..Default::default()
             });
             function.node.push(other);

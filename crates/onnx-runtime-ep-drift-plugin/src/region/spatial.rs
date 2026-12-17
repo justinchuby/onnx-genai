@@ -308,19 +308,19 @@ pub(super) fn convolution(
     builder.named_shader([(c"src", input), (c"weights", weights)], output, &code)
 }
 
-/// Fused 3D convolution (+ optional bias) operating directly on contiguous
-/// `[B, C, D, H, W]` tensors viewed as 4D `[B, C, D * H, W]` buffers with zero copy.
-/// Direct zero-copy half-precision (BF16/FP16) 3D convolution reading flat
-/// row-major packed weights from a `[1, 1, 1, numel/2]` I32 port (no FP32
-/// weight copy or C-padding repack). Uses tiled `simdgroup_float8x8` when all
-/// horizontal taps are strictly in-bounds (preserving IEEE-754 `0 * Inf`
-/// semantics on padded borders via a masked scalar fallback).
+struct Conv3dProgram {
+    code: String,
+    output_shape: [i32; 4],
+    workgroup: Option<([i32; 3], [u32; 3])>,
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(super) fn convolution_3d_half(
-    builder: &mut Builder<'_>,
-    input: Value,
-    weights: Value,
-    bias: Option<(Value, onnx_runtime_ir::DataType)>,
+fn build_conv3d_half_program(
+    supports_subgroup: bool,
+    supports_tensor_ops: bool,
+    batch: i32,
+    ic: i32,
+    bias_dtype: Option<onnx_runtime_ir::DataType>,
     weight_dtype: onnx_runtime_ir::DataType,
     in_dhw: [i32; 3],
     k_dhw: [i32; 3],
@@ -329,9 +329,8 @@ pub(super) fn convolution_3d_half(
     dilations: [i32; 3],
     pads: [i32; 3],
     oc: i32,
-) -> Result<Value> {
+) -> Conv3dProgram {
     use onnx_runtime_ir::DataType;
-    let [batch, ic, _, _] = input.shape();
     let [id, ih, iw] = in_dhw;
     let [kd, kh, kw] = k_dhw;
     let [od, oh, ow] = out_dhw;
@@ -348,23 +347,32 @@ pub(super) fn convolution_3d_half(
         }
     };
     let w_load_fx = widen("w_ptr[w_base + fx]", weight_dtype);
-    let bias_epilogue = match bias {
-        Some((_, DataType::Float32)) => "args.bias.Read(0, out_oc, 0, 0).x".to_string(),
-        Some((_, dt @ (DataType::BFloat16 | DataType::Float16))) => widen(
+    let bias_epilogue = match bias_dtype {
+        Some(DataType::Float32) => "args.bias.Read(0, out_oc, 0, 0).x".to_string(),
+        Some(dt @ (DataType::BFloat16 | DataType::Float16)) => widen(
             "reinterpret_cast<device const ushort*>(args.bias.GetHandle())[out_oc]",
             dt,
         ),
         _ => "0.0f".to_string(),
     };
 
-    // Only use the unmasked simdgroup_float8x8 tile when every horizontal tap
-    // for every valid output pixel lies strictly inside [0, iw), so an Inf/NaN
-    // weight on a padded border tap can never be multiplied by 0.0f.
-    let no_horizontal_pad = pl == 0 && (ow - 1) * sw + (kw - 1) * dw < iw;
+    // Only use the unmasked simdgroup tile when every horizontal tap for every
+    // valid output pixel lies strictly inside [0, iw) and fits in InRow[32][44]
+    // (`kw <= 12`), so an Inf/NaN weight on a padded border tap can never be
+    // multiplied by 0.0f and threadgroup staging never indexes past column 43.
+    let last_h_tap = (ow as i64 - 1)
+        .checked_mul(sw as i64)
+        .and_then(|a| a.checked_add((kw as i64 - 1).checked_mul(dw as i64)?));
+    let no_horizontal_pad = supports_subgroup
+        && sw == 1
+        && dw == 1
+        && (1..=12).contains(&kw)
+        && pl == 0
+        && last_h_tap.is_some_and(|t| t < iw as i64);
     if !no_horizontal_pad {
-        let bias_scalar = match bias {
-            Some((_, DataType::Float32)) => "args.bias.Read(0, c, 0, 0).x".to_string(),
-            Some((_, dt @ (DataType::BFloat16 | DataType::Float16))) => widen(
+        let bias_scalar = match bias_dtype {
+            Some(DataType::Float32) => "args.bias.Read(0, c, 0, 0).x".to_string(),
+            Some(dt @ (DataType::BFloat16 | DataType::Float16)) => widen(
                 "reinterpret_cast<device const ushort*>(args.bias.GetHandle())[c]",
                 dt,
             ),
@@ -408,26 +416,21 @@ pub(super) fn convolution_3d_half(
 }}
 "#
         );
-        return if let Some((bias_val, _)) = bias {
-            builder.named_shader(
-                [(c"src", input), (c"weights", weights), (c"bias", bias_val)],
-                output_shape,
-                &code,
-            )
-        } else {
-            builder.named_shader(
-                [(c"src", input), (c"weights", weights)],
-                output_shape,
-                &code,
-            )
+        return Conv3dProgram {
+            code,
+            output_shape,
+            workgroup: None,
         };
     }
 
-    // When width <= 16 and height is even (e.g. 16x16 mid-block / up_block_0
-    // 1024x1024 Conv3d layers), pack two output rows into one 32-pixel
-    // simdgroup tile so every weight load is reused across 32 active pixels
-    // instead of 16, halving DRAM weight traffic.
-    let pair_rows = ow <= 16 && oh % 2 == 0 && (16 + kw - 1) <= 23;
+    // When width <= 16, height is even, and all vertical taps are strictly in
+    // bounds (so neither paired row can multiply a padded 0.0f by an Inf weight),
+    // pack two output rows into one 32-pixel simdgroup tile to halve DRAM weight traffic.
+    let last_v_tap = (oh as i64 - 1)
+        .checked_mul(sh as i64)
+        .and_then(|a| a.checked_add((kh as i64 - 1).checked_mul(dh as i64)?));
+    let no_vertical_pad = pt == 0 && last_v_tap.is_some_and(|t| t < ih as i64);
+    let pair_rows = no_vertical_pad && ow <= 16 && oh % 2 == 0 && (16 + kw - 1) <= 23;
     let x_tiles = if pair_rows { 1 } else { (ow + 31) / 32 };
     let y_tiles_per_d = if pair_rows { oh / 2 } else { oh };
     let y_per_batch = od * y_tiles_per_d * x_tiles;
@@ -440,7 +443,154 @@ pub(super) fn convolution_3d_half(
     let valid_in_row_w = if pair_rows { ow + kw - 1 } else { 32 + kw - 1 };
     let row_stride = 48; // bank-conflict-free >= 24 + 23
     let src_slices = (iw + 3) / 4;
-    let code = if pair_rows {
+    // When Metal 3.1+/4.0 is available (`supports_tensor_ops`), `kw <= 3`, and
+    // weights are BFloat16 (same 8-bit exponent range as FP32, so narrowing
+    // FP32 activations to `bfloat` never overflows finite values like `70000.0`
+    // to `inf`), stage activations and all `kw` horizontal weight taps directly
+    // in `bfloat` SRAM (`Ws[kw][32][36]`), eliminating 5 of 6 barriers per
+    // `ic0` step and executing mixed-precision `simdgroup_bfloat8x8` ->
+    // `simdgroup_float8x8` FMAs at 2x throughput. Keep FP32 activations for
+    // Float16 weights to preserve full FP32 dynamic range.
+    let use_native_half_mma = supports_tensor_ops && kw <= 3 && weight_dtype == DataType::BFloat16;
+    let (sram_ty, mma_ty, zero_sram, cast_in, w_load_sram) = if use_native_half_mma {
+        (
+            "bfloat",
+            "simdgroup_bfloat8x8",
+            "bfloat(0.0bf)",
+            "bfloat",
+            "as_type<bfloat>(w_ptr[w_base + fx])",
+        )
+    } else {
+        (
+            "float",
+            "simdgroup_float8x8",
+            "0.0f",
+            "float",
+            w_load_fx.as_str(),
+        )
+    };
+    let code = if use_native_half_mma && !pair_rows {
+        format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  int tid = ucl::GetLocalId<0>();
+  int sg = tid >> 5;
+  int lane = tid & 31;
+  int group_y = ucl::GetGroupId<1>();
+  int b = group_y / {y_per_batch};
+  int local_y = group_y % {y_per_batch};
+  int y = local_y / {x_tiles};
+  int x_tile = local_y % {x_tiles};
+  int ox0 = x_tile * 32;
+  int oc0 = ucl::GetGroupId<2>() * 32;
+  int od_idx = y / {oh};
+  int oy = y % {oh};
+  int s_first = ox0 >> 2;
+  device const ushort* w_ptr = reinterpret_cast<device const ushort*>(args.weights.GetHandle());
+
+  simdgroup_float8x8 c0 = simdgroup_float8x8(0.0f);
+  simdgroup_float8x8 c1 = simdgroup_float8x8(0.0f);
+  simdgroup_float8x8 c2 = simdgroup_float8x8(0.0f);
+  simdgroup_float8x8 c3 = simdgroup_float8x8(0.0f);
+  threadgroup {sram_ty} InRow[32][44];
+  threadgroup {sram_ty} Ws[{kw}][32][36];
+  threadgroup float OutTile[32][36];
+
+  int ch_local = tid >> 2;
+  int sub = tid & 3;
+  int oc_idx = oc0 + ch_local;
+  bool oc_valid = oc_idx < {oc};
+
+  for (int fz = 0; fz < {kd}; ++fz) {{
+    int iz = od_idx * {sd} + fz * {dd} - {pd};
+    if (iz < 0 || iz >= {id}) continue;
+    int z_src_base = iz * {ih};
+    int z_w_base = fz * {kh};
+    for (int fy = 0; fy < {kh}; ++fy) {{
+      int iy = oy * {sh} + fy * {dh} - {pt};
+      if (iy < 0 || iy >= {ih}) continue;
+      int src_row = z_src_base + iy;
+      int w_row = z_w_base + fy;
+      for (int ic0 = 0; ic0 < {ic}; ic0 += 32) {{
+        int ic_load = ic0 + ch_local;
+        bool ch_valid = ic_load < {ic};
+        #pragma unroll
+        for (int s_step = 0; s_step < 3; ++s_step) {{
+          int sl = s_first + sub + s_step * 4;
+          float4 v = (ch_valid && sl < {src_slices})
+              ? args.src.Read(src_row, ic_load, sl, b)
+              : float4(0.0f);
+          int ix0 = sl * 4;
+          int p0 = ix0 - ox0;
+          if (p0 < {tile_in_row_w}) InRow[ch_local][p0] = (ix0 < {iw}) ? {cast_in}(v.x) : {zero_sram};
+          if (p0 + 1 < {tile_in_row_w}) InRow[ch_local][p0 + 1] = (ix0 + 1 < {iw}) ? {cast_in}(v.y) : {zero_sram};
+          if (p0 + 2 < {tile_in_row_w}) InRow[ch_local][p0 + 2] = (ix0 + 2 < {iw}) ? {cast_in}(v.z) : {zero_sram};
+          if (p0 + 3 < {tile_in_row_w}) InRow[ch_local][p0 + 3] = (ix0 + 3 < {iw}) ? {cast_in}(v.w) : {zero_sram};
+        }}
+        int ic_w = ic0 + lane;
+        bool ic_valid = ic_w < {ic};
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {{
+          int oc_r = oc0 + sg * 8 + r;
+          if (oc_r < {oc} && ic_valid) {{
+            int w_base = ((oc_r * {ic} + ic_w) * {kd_kh} + w_row) * {kw};
+            #pragma unroll
+            for (int fx = 0; fx < {kw}; ++fx) {{
+              Ws[fx][sg * 8 + r][lane] = {w_load_sram};
+            }}
+          }} else {{
+            #pragma unroll
+            for (int fx = 0; fx < {kw}; ++fx) {{
+              Ws[fx][sg * 8 + r][lane] = {zero_sram};
+            }}
+          }}
+        }}
+        ucl::SyncThreads<WorkGroup, Local>();
+        #pragma unroll
+        for (int fx = 0; fx < {kw}; ++fx) {{
+          #pragma unroll
+          for (int kk = 0; kk < 32; kk += 8) {{
+            {mma_ty} w_mat, x0, x1, x2, x3;
+            simdgroup_load(w_mat, &Ws[fx][sg * 8][kk], 36);
+            simdgroup_load(x0, &InRow[kk][fx + 0], 44);
+            simdgroup_load(x1, &InRow[kk][fx + 8], 44);
+            simdgroup_load(x2, &InRow[kk][fx + 16], 44);
+            simdgroup_load(x3, &InRow[kk][fx + 24], 44);
+            simdgroup_multiply_accumulate(c0, w_mat, x0, c0);
+            simdgroup_multiply_accumulate(c1, w_mat, x1, c1);
+            simdgroup_multiply_accumulate(c2, w_mat, x2, c2);
+            simdgroup_multiply_accumulate(c3, w_mat, x3, c3);
+          }}
+        }}
+        ucl::SyncThreads<WorkGroup, Local>();
+      }}
+    }}
+  }}
+
+  simdgroup_store(c0, &OutTile[sg * 8][0], 36);
+  simdgroup_store(c1, &OutTile[sg * 8][8], 36);
+  simdgroup_store(c2, &OutTile[sg * 8][16], 36);
+  simdgroup_store(c3, &OutTile[sg * 8][24], 36);
+  ucl::SyncThreads<WorkGroup, Local>();
+
+  int out_oc = oc_idx;
+  if (oc_valid) {{
+    float b_val = {bias_epilogue};
+    int s0 = (ox0 >> 2) + sub * 2;
+    int p0 = sub * 8;
+    if (s0 < args.output.Slices()) {{
+      float4 v0 = float4(OutTile[ch_local][p0], OutTile[ch_local][p0 + 1], OutTile[ch_local][p0 + 2], OutTile[ch_local][p0 + 3]) + b_val;
+      args.output.Write(v0, y, out_oc, s0, b);
+    }}
+    if (s0 + 1 < args.output.Slices()) {{
+      float4 v1 = float4(OutTile[ch_local][p0 + 4], OutTile[ch_local][p0 + 5], OutTile[ch_local][p0 + 6], OutTile[ch_local][p0 + 7]) + b_val;
+      args.output.Write(v1, y, out_oc, s0 + 1, b);
+    }}
+  }}
+}}
+"#
+        )
+    } else if pair_rows {
         format!(
             r#"
 MAIN_FUNCTION($0) {{
@@ -711,32 +861,148 @@ MAIN_FUNCTION($0) {{
 "#
         )
     };
-    let grid = [128, y_groups, z_groups];
-    if let Some((bias_val, _)) = bias {
-        builder.named_shader_workgroup(
-            [(c"src", input), (c"weights", weights), (c"bias", bias_val)],
-            output_shape,
-            grid,
-            [128, 1, 1],
-            &code,
-        )
-    } else {
-        builder.named_shader_workgroup(
-            [(c"src", input), (c"weights", weights)],
-            output_shape,
-            grid,
-            [128, 1, 1],
-            &code,
-        )
+    Conv3dProgram {
+        code,
+        output_shape,
+        workgroup: Some(([128, y_groups, z_groups], [128, 1, 1])),
     }
 }
 
+/// Fused 3D convolution (+ optional bias) operating directly on contiguous
+/// `[B, C, D, H, W]` tensors viewed as 4D `[B, C, D * H, W]` buffers with zero copy.
+/// Direct zero-copy half-precision (BF16/FP16) 3D convolution reading flat
+/// row-major packed weights from a `[1, 1, 1, numel/2]` I32 port (no FP32
+/// weight copy or C-padding repack). Uses tiled `simdgroup_float8x8` when all
+/// horizontal taps are strictly in-bounds (preserving IEEE-754 `0 * Inf`
+/// semantics on padded borders via a masked scalar fallback).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn convolution_3d(
+pub(super) fn convolution_3d_half(
     builder: &mut Builder<'_>,
     input: Value,
     weights: Value,
-    bias: Option<Value>,
+    bias: Option<(Value, onnx_runtime_ir::DataType)>,
+    weight_dtype: onnx_runtime_ir::DataType,
+    in_dhw: [i32; 3],
+    k_dhw: [i32; 3],
+    out_dhw: [i32; 3],
+    strides: [i32; 3],
+    dilations: [i32; 3],
+    pads: [i32; 3],
+    oc: i32,
+) -> Result<Value> {
+    let [batch, ic, _, _] = input.shape();
+    let program = build_conv3d_half_program(
+        builder.supports_subgroup(),
+        builder.supports_tensor_ops(),
+        batch,
+        ic,
+        bias.map(|(_, dt)| dt),
+        weight_dtype,
+        in_dhw,
+        k_dhw,
+        out_dhw,
+        strides,
+        dilations,
+        pads,
+        oc,
+    );
+    match (program.workgroup, bias) {
+        (Some((grid, group)), Some((bias_val, _))) => builder.named_shader_workgroup(
+            [(c"src", input), (c"weights", weights), (c"bias", bias_val)],
+            program.output_shape,
+            grid,
+            group,
+            &program.code,
+        ),
+        (Some((grid, group)), None) => builder.named_shader_workgroup(
+            [(c"src", input), (c"weights", weights)],
+            program.output_shape,
+            grid,
+            group,
+            &program.code,
+        ),
+        (None, Some((bias_val, _))) => builder.named_shader(
+            [(c"src", input), (c"weights", weights), (c"bias", bias_val)],
+            program.output_shape,
+            &program.code,
+        ),
+        (None, None) => builder.named_shader(
+            [(c"src", input), (c"weights", weights)],
+            program.output_shape,
+            &program.code,
+        ),
+    }
+}
+
+/// Whole-graph entry point sharing the exact same verified half-precision 3D
+/// convolution shader (`simdgroup_bfloat8x8` MMA / `simdgroup_float8x8` /
+/// masked scalar fallback) without duplicating shader source.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_graph_conv3d_half(
+    builder: &mut crate::drift::builder::Builder,
+    supports_subgroup: bool,
+    input: &crate::drift::builder::Value,
+    weights: &crate::drift::builder::Value,
+    bias: Option<(&crate::drift::builder::Value, onnx_runtime_ir::DataType)>,
+    weight_dtype: onnx_runtime_ir::DataType,
+    in_dhw: [i32; 3],
+    k_dhw: [i32; 3],
+    out_dhw: [i32; 3],
+    strides: [i32; 3],
+    dilations: [i32; 3],
+    pads: [i32; 3],
+    oc: i32,
+) -> Result<crate::drift::builder::Value> {
+    use crate::drift::builder::{Scalar, Tensor};
+    let [batch, ic, _, _] = input.shape();
+    let supports_tensor_ops = builder.supports_tensor_ops()?;
+    let program = build_conv3d_half_program(
+        supports_subgroup,
+        supports_tensor_ops,
+        batch,
+        ic,
+        bias.map(|(_, dt)| dt),
+        weight_dtype,
+        in_dhw,
+        k_dhw,
+        out_dhw,
+        strides,
+        dilations,
+        pads,
+        oc,
+    );
+    let out_desc = Tensor::new(program.output_shape, Scalar::F32)?;
+    let (grid, group) = match program.workgroup {
+        Some((g, wg)) => (Some([g[0] as u32, g[1] as u32, g[2] as u32]), Some(wg)),
+        None => (None, None),
+    };
+    let mut sh_ins: Vec<(&std::ffi::CStr, &crate::drift::builder::Value)> =
+        vec![(c"src", input), (c"weights", weights)];
+    if let Some((b, _)) = bias {
+        sh_ins.push((c"bias", b));
+    }
+    // SAFETY: coordinates and packed weight/bias indices are validated against
+    // exact `[batch, ic, id*ih, iw]`, `[oc, ic, kd, kh, kw]`, and `[batch, oc, od*oh, ow]` extents.
+    let res = unsafe {
+        builder.shader(
+            &program.code,
+            &sh_ins,
+            &[(c"output", out_desc)],
+            grid,
+            group,
+        )
+    }?;
+    Ok(res[0].clone())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_conv3d_fp32_program(
+    supports_subgroup: bool,
+    batch: i32,
+    ic: i32,
+    oc: i32,
+    ic_g: i32,
+    has_bias: bool,
     in_dhw: [i32; 3],
     k_dhw: [i32; 3],
     out_dhw: [i32; 3],
@@ -744,9 +1010,7 @@ pub(super) fn convolution_3d(
     dilations: [i32; 3],
     pads: [i32; 3],
     groups: i32,
-) -> Result<Value> {
-    let [batch, ic, _, _] = input.shape();
-    let [oc, ic_g, _, _] = weights.shape();
+) -> Conv3dProgram {
     let [id, ih, iw] = in_dhw;
     let [kd, kh, kw] = k_dhw;
     let [od, oh, ow] = out_dhw;
@@ -756,39 +1020,10 @@ pub(super) fn convolution_3d(
     let oc_g = oc / groups;
     let output_shape = [batch, oc, od * oh, ow];
 
-    // Pointwise 1x1x1 ungrouped 3D Conv is an exact zero-copy GEMM:
-    // weights [1, 1, OC, IC] x input [1, 1, IC, D*H*W] -> output [1, OC, D*H, W].
-    if batch == 1
-        && groups == 1
-        && kd == 1
-        && kh == 1
-        && kw == 1
-        && sd == 1
-        && sh == 1
-        && sw == 1
-        && pd == 0
-        && pt == 0
-        && pl == 0
-        && id == od
-        && ih == oh
-        && iw == ow
-        && let Some(spatial) = id.checked_mul(ih).and_then(|dh| dh.checked_mul(iw))
-    {
-        let w_mat = builder.reshape(weights, [1, 1, oc, ic])?;
-        let x_mat = builder.reshape(input, [1, 1, ic, spatial])?;
-        let y_mat = builder.batched_matmul(w_mat, x_mat, [1, 1, oc, spatial])?;
-        let y = builder.reshape(y_mat, output_shape)?;
-        return if let Some(bias) = bias {
-            builder.elementwise(ElementwiseOperation::Add, y, bias, output_shape)
-        } else {
-            Ok(y)
-        };
-    }
-
     // Tiled Apple Silicon `simdgroup_float8x8` implicit-GEMM 3D convolution
     // for strictly interior (no horizontal padding) shapes so Inf/NaN weights
     // on skipped border taps never multiply by 0.0f.
-    if builder.supports_subgroup()
+    if supports_subgroup
         && batch == 1
         && groups == 1
         && sw == 1
@@ -804,7 +1039,7 @@ pub(super) fn convolution_3d(
     {
         let in_row_w = 32 + kw - 1;
         let src_slices = (iw + 3) / 4;
-        let bias_epilogue = if bias.is_some() {
+        let bias_epilogue = if has_bias {
             "args.bias.Read(0, out_oc, 0, 0).x"
         } else {
             "0.0f"
@@ -916,27 +1151,14 @@ MAIN_FUNCTION($0) {{
 }}
 "#
         );
-        let grid = [128, y_groups, z_groups];
-        return if let Some(bias) = bias {
-            builder.named_shader_workgroup(
-                [(c"src", input), (c"weights", weights), (c"bias", bias)],
-                output_shape,
-                grid,
-                [128, 1, 1],
-                &code,
-            )
-        } else {
-            builder.named_shader_workgroup(
-                [(c"src", input), (c"weights", weights)],
-                output_shape,
-                grid,
-                [128, 1, 1],
-                &code,
-            )
+        return Conv3dProgram {
+            code,
+            output_shape,
+            workgroup: Some(([128, y_groups, z_groups], [128, 1, 1])),
         };
     }
 
-    let bias_init = if bias.is_some() {
+    let bias_init = if has_bias {
         "args.bias.Read(0, c, 0, 0).x"
     } else {
         "0.0f"
@@ -1010,19 +1232,197 @@ MAIN_FUNCTION($0) {{
 "#
         )
     };
-    if let Some(bias) = bias {
-        builder.named_shader(
-            [(c"src", input), (c"weights", weights), (c"bias", bias)],
-            output_shape,
-            &code,
-        )
-    } else {
-        builder.named_shader(
-            [(c"src", input), (c"weights", weights)],
-            output_shape,
-            &code,
-        )
+    Conv3dProgram {
+        code,
+        output_shape,
+        workgroup: None,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn convolution_3d(
+    builder: &mut Builder<'_>,
+    input: Value,
+    weights: Value,
+    bias: Option<Value>,
+    in_dhw: [i32; 3],
+    k_dhw: [i32; 3],
+    out_dhw: [i32; 3],
+    strides: [i32; 3],
+    dilations: [i32; 3],
+    pads: [i32; 3],
+    groups: i32,
+) -> Result<Value> {
+    let [batch, ic, _, _] = input.shape();
+    let [oc, ic_g, _, _] = weights.shape();
+    let [id, ih, iw] = in_dhw;
+    let [kd, kh, kw] = k_dhw;
+    let [od, oh, ow] = out_dhw;
+    let [sd, sh, sw] = strides;
+    let [pd, pt, pl] = pads;
+    let output_shape = [batch, oc, od * oh, ow];
+
+    if batch == 1
+        && groups == 1
+        && kd == 1
+        && kh == 1
+        && kw == 1
+        && sd == 1
+        && sh == 1
+        && sw == 1
+        && pd == 0
+        && pt == 0
+        && pl == 0
+        && id == od
+        && ih == oh
+        && iw == ow
+        && let Some(spatial) = id.checked_mul(ih).and_then(|dh| dh.checked_mul(iw))
+    {
+        let w_mat = builder.reshape(weights, [1, 1, oc, ic])?;
+        let x_mat = builder.reshape(input, [1, 1, ic, spatial])?;
+        let y_mat = builder.batched_matmul(w_mat, x_mat, [1, 1, oc, spatial])?;
+        let y = builder.reshape(y_mat, output_shape)?;
+        return if let Some(bias) = bias {
+            builder.elementwise(ElementwiseOperation::Add, y, bias, output_shape)
+        } else {
+            Ok(y)
+        };
+    }
+
+    let program = build_conv3d_fp32_program(
+        builder.supports_subgroup(),
+        batch,
+        ic,
+        oc,
+        ic_g,
+        bias.is_some(),
+        in_dhw,
+        k_dhw,
+        out_dhw,
+        strides,
+        dilations,
+        pads,
+        groups,
+    );
+    match (program.workgroup, bias) {
+        (Some((grid, group)), Some(bias)) => builder.named_shader_workgroup(
+            [(c"src", input), (c"weights", weights), (c"bias", bias)],
+            program.output_shape,
+            grid,
+            group,
+            &program.code,
+        ),
+        (Some((grid, group)), None) => builder.named_shader_workgroup(
+            [(c"src", input), (c"weights", weights)],
+            program.output_shape,
+            grid,
+            group,
+            &program.code,
+        ),
+        (None, Some(bias)) => builder.named_shader(
+            [(c"src", input), (c"weights", weights), (c"bias", bias)],
+            program.output_shape,
+            &program.code,
+        ),
+        (None, None) => builder.named_shader(
+            [(c"src", input), (c"weights", weights)],
+            program.output_shape,
+            &program.code,
+        ),
+    }
+}
+
+/// Whole-graph entry point sharing the exact same verified FP32 3D convolution
+/// shader (`1x1x1` GEMM / `simdgroup_float8x8` / contiguous tap / general).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_graph_conv3d(
+    builder: &mut crate::drift::builder::Builder,
+    supports_subgroup: bool,
+    input: &crate::drift::builder::Value,
+    weights: &crate::drift::builder::Value,
+    bias: Option<&crate::drift::builder::Value>,
+    in_dhw: [i32; 3],
+    k_dhw: [i32; 3],
+    out_dhw: [i32; 3],
+    strides: [i32; 3],
+    dilations: [i32; 3],
+    pads: [i32; 3],
+    groups: i32,
+) -> Result<crate::drift::builder::Value> {
+    use crate::drift::builder::{Binary, Scalar, Tensor};
+    let [batch, ic, _, _] = input.shape();
+    let [oc, ic_g, _, _] = weights.shape();
+    let [id, ih, iw] = in_dhw;
+    let [kd, kh, kw] = k_dhw;
+    let [od, oh, ow] = out_dhw;
+    let [sd, sh, sw] = strides;
+    let [pd, pt, pl] = pads;
+    let output_shape = [batch, oc, od * oh, ow];
+
+    if batch == 1
+        && groups == 1
+        && kd == 1
+        && kh == 1
+        && kw == 1
+        && sd == 1
+        && sh == 1
+        && sw == 1
+        && pd == 0
+        && pt == 0
+        && pl == 0
+        && id == od
+        && ih == oh
+        && iw == ow
+        && let Some(spatial) = id.checked_mul(ih).and_then(|dh| dh.checked_mul(iw))
+    {
+        let w_mat = builder.reshape(weights, [1, 1, oc, ic])?;
+        let x_mat = builder.reshape(input, [1, 1, ic, spatial])?;
+        let y_mat = builder.matmul(&w_mat, &x_mat)?;
+        let y = builder.reshape(&y_mat, output_shape)?;
+        return if let Some(bias) = bias {
+            builder.binary(Binary::Add, &y, bias)
+        } else {
+            Ok(y)
+        };
+    }
+
+    let program = build_conv3d_fp32_program(
+        supports_subgroup,
+        batch,
+        ic,
+        oc,
+        ic_g,
+        bias.is_some(),
+        in_dhw,
+        k_dhw,
+        out_dhw,
+        strides,
+        dilations,
+        pads,
+        groups,
+    );
+    let out_desc = Tensor::new(program.output_shape, Scalar::F32)?;
+    let (grid, group) = match program.workgroup {
+        Some((g, wg)) => (Some([g[0] as u32, g[1] as u32, g[2] as u32]), Some(wg)),
+        None => (None, None),
+    };
+    let mut sh_ins: Vec<(&std::ffi::CStr, &crate::drift::builder::Value)> =
+        vec![(c"src", input), (c"weights", weights)];
+    if let Some(b) = bias {
+        sh_ins.push((c"bias", b));
+    }
+    // SAFETY: coordinates are validated against exact `[batch, ic, id*ih, iw]`,
+    // `[oc, ic_g, kd*kh, kw]`, and `[batch, oc, od*oh, ow]` extents.
+    let res = unsafe {
+        builder.shader(
+            &program.code,
+            &sh_ins,
+            &[(c"output", out_desc)],
+            grid,
+            group,
+        )
+    }?;
+    Ok(res[0].clone())
 }
 
 pub(super) fn pool(

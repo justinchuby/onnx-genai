@@ -64,7 +64,7 @@ impl Case<'_> {
     fn model(&self, opset: i64) -> Vec<u8> {
         let attr = |name: &str, i| onnx::AttributeProto {
             name: name.into(),
-            i,
+            i: Some(i),
             r#type: onnx::attribute_proto::AttributeType::Int as i32,
             ..Default::default()
         };

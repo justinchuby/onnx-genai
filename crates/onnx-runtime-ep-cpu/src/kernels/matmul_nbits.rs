@@ -14244,7 +14244,7 @@ mod tests {
         assert!(
             attribute
                 .iter()
-                .any(|attr| attr.name == "accuracy_level" && attr.i == 4)
+                .any(|attr| attr.name == "accuracy_level" && attr.i == Some(4))
         );
         (graph, node)
     }

@@ -2066,11 +2066,16 @@ impl Engine {
                 .as_deref()
                 .context("startup LoRA target service was not admitted")?
                 .clone();
+            let cache_max_entries = config.adapter_cache_max_entries.map_or(
+                crate::pipeline::DEFAULT_ADAPTER_CACHE_ENTRIES,
+                std::num::NonZeroUsize::get,
+            );
             let sources = crate::pipeline::register_startup_lora(
                 service,
                 &config.startup_lora,
                 governor.memory(),
                 config.startup_lora_init_without_apply,
+                cache_max_entries,
             )?;
             Some(sources)
         };
@@ -2181,6 +2186,9 @@ impl Engine {
                     catalogue,
                     std::rc::Rc::new(governor.memory().clone()),
                 );
+                if let Some(max_entries) = config.adapter_cache_max_entries {
+                    runtime = runtime.with_max_entries(max_entries.get());
+                }
                 runtime.preload_startup()?;
                 Ok::<_, anyhow::Error>(runtime)
             })

@@ -51,6 +51,104 @@ pub fn numel(shape: &[usize]) -> usize {
     shape.iter().product()
 }
 
+/// Whether two stride slices agree on every non-unit (`dim > 1`) axis of `shape`.
+///
+/// Axes with `dim <= 1` have at most index `0`, so differing strides on unit
+/// axes (for example from zero-copy `Slice` views) do not change physical
+/// traversal order.
+#[inline]
+pub(crate) fn strides_match_nonunit(shape: &[usize], a: &[i64], b: &[i64]) -> bool {
+    a.len() == shape.len()
+        && b.len() == shape.len()
+        && shape
+            .iter()
+            .enumerate()
+            .all(|(i, &dim)| dim <= 1 || a[i] == b[i])
+}
+
+/// Decompose a forward host view into `(rows, cols, row_stride)` when its
+/// trailing non-unit dimensions are contiguous (`cols` elements, stride 1) and
+/// its outer non-unit dimensions step uniformly by `row_stride >= cols`.
+#[inline]
+pub(crate) fn row_strided_layout(
+    shape: &[usize],
+    strides: &[i64],
+) -> Option<(usize, usize, usize)> {
+    if shape.len() != strides.len() || shape.contains(&0) {
+        return None;
+    }
+    let mut cols = 1usize;
+    let mut idx = shape.len();
+    while idx > 0 {
+        idx -= 1;
+        let dim = shape[idx];
+        if dim == 1 {
+            continue;
+        }
+        let stride = usize::try_from(strides[idx]).ok()?;
+        if stride == cols {
+            cols = cols.checked_mul(dim)?;
+        } else {
+            let row_stride = stride;
+            if row_stride < cols {
+                return None;
+            }
+            let mut rows = dim;
+            let mut expected = row_stride.checked_mul(dim)?;
+            while idx > 0 {
+                idx -= 1;
+                let outer_dim = shape[idx];
+                if outer_dim == 1 {
+                    continue;
+                }
+                if usize::try_from(strides[idx]).ok()? != expected {
+                    return None;
+                }
+                rows = rows.checked_mul(outer_dim)?;
+                expected = expected.checked_mul(outer_dim)?;
+            }
+            return Some((rows, cols, row_stride));
+        }
+    }
+    Some((1, cols, cols))
+}
+
+/// Provenance-preserving `Send + Sync` wrapper around a read-only raw pointer
+/// for scoped parallel row-strided kernels that must not form slices over
+/// inter-row padding gaps.
+#[derive(Clone, Copy)]
+pub(crate) struct SyncConstPtr<T>(pub(crate) *const T);
+
+impl<T> SyncConstPtr<T> {
+    #[inline(always)]
+    pub(crate) fn as_ptr(&self) -> *const T {
+        self.0
+    }
+}
+
+// SAFETY: Callers guarantee the pointed-to rows remain live and immutable for
+// the duration of the synchronous parallel scope.
+unsafe impl<T> Send for SyncConstPtr<T> {}
+unsafe impl<T> Sync for SyncConstPtr<T> {}
+
+/// Provenance-preserving `Send + Sync` wrapper around a mutable raw pointer
+/// for scoped parallel kernels whose workers write strictly disjoint index
+/// ranges across two synchronized outputs or exact-alias buffers.
+#[derive(Clone, Copy)]
+pub(crate) struct SyncMutPtr<T>(pub(crate) *mut T);
+
+impl<T> SyncMutPtr<T> {
+    #[inline(always)]
+    pub(crate) fn as_ptr(&self) -> *mut T {
+        self.0
+    }
+}
+
+// SAFETY: Callers guarantee the pointed-to buffer remains live for the
+// synchronous parallel scope and workers access strictly disjoint elements.
+unsafe impl<T> Send for SyncMutPtr<T> {}
+unsafe impl<T> Sync for SyncMutPtr<T> {}
+
 /// Verify that every byte a view of `shape`/`strides`/`byte_offset` can address
 /// falls within `[0, buffer_len)` for an element size of `esize` bytes.
 ///

@@ -15,17 +15,20 @@ use super::{
 
 pub(super) const OPEN_CALL: &str = "<tool_call>";
 pub(super) const CLOSE_CALL: &str = "</tool_call>";
+pub(super) const SEED_OPEN_CALL: &str = "<seed:tool_call>";
+pub(super) const SEED_CLOSE_CALL: &str = "</seed:tool_call>";
 const OPEN_FUNCTION: &str = "<function=";
 const CLOSE_FUNCTION: &str = "</function>";
 const OPEN_PARAMETER: &str = "<parameter=";
 const CLOSE_PARAMETER: &str = "</parameter>";
 
 pub(super) const MARKERS: &[&str] = &[OPEN_CALL, CLOSE_CALL];
+pub(super) const SEED_MARKERS: &[&str] = &[SEED_OPEN_CALL, SEED_CLOSE_CALL];
 
 /// Length of the longest suffix of `text` that is a non-empty strict prefix of
 /// `needle` (or equal to `needle`). Used to hold back partial `<tool_call>`
 /// triggers during incremental streaming so they never leak into `content`.
-fn trailing_prefix_len(text: &str, needle: &str) -> usize {
+pub(super) fn trailing_prefix_len(text: &str, needle: &str) -> usize {
     let max_len = text.len().min(needle.len());
     for len in (1..=max_len).rev() {
         if text.is_char_boundary(text.len() - len)
@@ -37,16 +40,20 @@ fn trailing_prefix_len(text: &str, needle: &str) -> usize {
     0
 }
 
-/// Safe visible content strictly before the first `<tool_call>` (or partial
-/// trailing prefix of `<tool_call>`).
-pub(super) fn prefix(input: &str) -> Option<&str> {
-    if let Some(pos) = input.find(OPEN_CALL) {
+/// Safe visible content strictly before the first `open_call` (or partial
+/// trailing prefix of `open_call`).
+pub(super) fn prefix_with_tag<'a>(input: &'a str, open_call: &str) -> Option<&'a str> {
+    if let Some(pos) = input.find(open_call) {
         let before = &input[..pos];
         return (!before.is_empty()).then_some(before);
     }
-    let hold = trailing_prefix_len(input, OPEN_CALL);
+    let hold = trailing_prefix_len(input, open_call);
     let safe = &input[..input.len() - hold];
     (!safe.is_empty()).then_some(safe)
+}
+
+pub(super) fn prefix(input: &str) -> Option<&str> {
+    prefix_with_tag(input, OPEN_CALL)
 }
 
 enum ScanResult {
@@ -69,7 +76,7 @@ fn unwrap_parameter_body(raw: &str) -> &str {
         .unwrap_or(s)
 }
 
-fn order_parameters(
+pub(super) fn order_parameters(
     mut params: Map<String, Value>,
     schemas: Option<&BTreeMap<String, Value>>,
     function_name: &str,
@@ -136,6 +143,16 @@ fn expected_param_type(
     }
 }
 
+pub(super) fn decode_parameter_value_with_schema(
+    raw: &str,
+    schemas: Option<&BTreeMap<String, Value>>,
+    function_name: &str,
+    parameter_name: &str,
+) -> Value {
+    let expected = expected_param_type(schemas, function_name, parameter_name);
+    decode_parameter_value(raw, expected)
+}
+
 fn decode_parameter_value(raw: &str, expected: ExpectedParamType) -> Value {
     let body = unwrap_parameter_body(raw);
     if body.is_empty() || expected == ExpectedParamType::String {
@@ -185,8 +202,18 @@ fn scan(
     terminal: bool,
     schemas: Option<&BTreeMap<String, Value>>,
 ) -> Result<ScanResult, String> {
-    let Some(first_call) = input.find(OPEN_CALL) else {
-        if !terminal && trailing_prefix_len(input, OPEN_CALL) > 0 {
+    scan_with_tags(input, terminal, schemas, OPEN_CALL, CLOSE_CALL)
+}
+
+fn scan_with_tags(
+    input: &str,
+    terminal: bool,
+    schemas: Option<&BTreeMap<String, Value>>,
+    open_call: &str,
+    close_call: &str,
+) -> Result<ScanResult, String> {
+    let Some(first_call) = input.find(open_call) else {
+        if !terminal && trailing_prefix_len(input, open_call) > 0 {
             return Ok(ScanResult::Incomplete(Vec::new()));
         }
         return Ok(ScanResult::NoCall);
@@ -203,8 +230,8 @@ fn scan(
             ));
         }
         let after_open_call = rest
-            .strip_prefix(OPEN_CALL)
-            .expect("checked opening <tool_call>")
+            .strip_prefix(open_call)
+            .expect("checked opening call tag")
             .trim_start();
 
         if after_open_call.is_empty() || OPEN_FUNCTION.starts_with(after_open_call) {
@@ -330,8 +357,8 @@ fn scan(
         let arguments =
             serde_json::to_string(&Value::Object(ordered)).map_err(|error| error.to_string())?;
         let after_fn = body.trim_start();
-        let Some(after_close_call) = after_fn.strip_prefix(CLOSE_CALL) else {
-            if !terminal && (after_fn.is_empty() || CLOSE_CALL.starts_with(after_fn)) {
+        let Some(after_close_call) = after_fn.strip_prefix(close_call) else {
+            if !terminal && (after_fn.is_empty() || close_call.starts_with(after_fn)) {
                 fragments.push(ToolCallFragment {
                     index: fragments.len(),
                     id: None,
@@ -341,7 +368,9 @@ fn scan(
                 });
                 return Ok(ScanResult::Incomplete(fragments));
             }
-            return Err("tagged-function-xml@v1 requires </tool_call> after </function>".into());
+            return Err(format!(
+                "tagged-function-xml@v1 requires {close_call} after </function>"
+            ));
         };
 
         fragments.push(ToolCallFragment {
@@ -360,11 +389,11 @@ fn scan(
                 suffix: String::new(),
             });
         }
-        if trimmed_after.starts_with(OPEN_CALL) {
+        if trimmed_after.starts_with(open_call) {
             rest = trimmed_after;
             continue;
         }
-        if !terminal && OPEN_CALL.starts_with(trimmed_after) {
+        if !terminal && open_call.starts_with(trimmed_after) {
             if fragments.len() == MAX_TOOL_CALLS {
                 return Err(format!(
                     "tagged-function-xml@v1 exceeds {MAX_TOOL_CALLS} calls"
@@ -372,13 +401,12 @@ fn scan(
             }
             return Ok(ScanResult::Incomplete(fragments));
         }
-        if trimmed_after.contains(OPEN_CALL) {
-            return Err(
-                "tagged-function-xml@v1 has non-whitespace text between <tool_call> envelopes"
-                    .into(),
-            );
+        if trimmed_after.contains(open_call) {
+            return Err(format!(
+                "tagged-function-xml@v1 has non-whitespace text between {open_call} envelopes"
+            ));
         }
-        if !terminal && trailing_prefix_len(trimmed_after, OPEN_CALL) > 0 {
+        if !terminal && trailing_prefix_len(trimmed_after, open_call) > 0 {
             return Ok(ScanResult::Incomplete(fragments));
         }
         return Ok(ScanResult::Complete {
@@ -462,7 +490,63 @@ pub(super) fn fragments_with_schemas(
 }
 
 pub(super) fn content_parts(input: &str) -> Result<ToolContentParts, ToolProtocolError> {
-    match scan(input, true, None) {
+    content_parts_with_tags(input, OPEN_CALL, CLOSE_CALL)
+}
+
+pub(super) fn parse_with_schemas_and_tags(
+    input: &str,
+    schemas: Option<&BTreeMap<String, Value>>,
+    open_call: &str,
+    close_call: &str,
+) -> ToolParseOutcome {
+    match scan_with_tags(input, false, schemas, open_call, close_call) {
+        Ok(ScanResult::NoCall) => ToolParseOutcome::NoCall,
+        Ok(ScanResult::Incomplete(_)) => ToolParseOutcome::Incomplete,
+        Ok(ScanResult::Complete { fragments, .. }) => match fragments_to_calls(fragments) {
+            Ok(calls) => ToolParseOutcome::CompleteSoFar(calls),
+            Err(error) => ToolParseOutcome::Malformed(error),
+        },
+        Err(error) => ToolParseOutcome::Malformed(error),
+    }
+}
+
+pub(super) fn parse_terminal_with_schemas_and_tags(
+    input: &str,
+    schemas: Option<&BTreeMap<String, Value>>,
+    open_call: &str,
+    close_call: &str,
+) -> ToolParseOutcome {
+    match scan_with_tags(input, true, schemas, open_call, close_call) {
+        Ok(ScanResult::NoCall) => ToolParseOutcome::NoCall,
+        Ok(ScanResult::Incomplete(_)) => {
+            ToolParseOutcome::Malformed("tagged-function-xml@v1 envelope did not close".into())
+        }
+        Ok(ScanResult::Complete { fragments, .. }) => match fragments_to_calls(fragments) {
+            Ok(calls) => ToolParseOutcome::CompleteSoFar(calls),
+            Err(error) => ToolParseOutcome::Malformed(error),
+        },
+        Err(error) => ToolParseOutcome::Malformed(error),
+    }
+}
+
+pub(super) fn fragments_with_schemas_and_tags(
+    input: &str,
+    schemas: Option<&BTreeMap<String, Value>>,
+    open_call: &str,
+    close_call: &str,
+) -> Result<Vec<ToolCallFragment>, String> {
+    match scan_with_tags(input, false, schemas, open_call, close_call)? {
+        ScanResult::NoCall => Ok(Vec::new()),
+        ScanResult::Incomplete(fragments) | ScanResult::Complete { fragments, .. } => Ok(fragments),
+    }
+}
+
+pub(super) fn content_parts_with_tags(
+    input: &str,
+    open_call: &str,
+    close_call: &str,
+) -> Result<ToolContentParts, ToolProtocolError> {
+    match scan_with_tags(input, true, None, open_call, close_call) {
         Ok(ScanResult::NoCall) => Ok(ToolContentParts {
             prefix: input.to_owned(),
             suffix: String::new(),

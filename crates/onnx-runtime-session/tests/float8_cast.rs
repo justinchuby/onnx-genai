@@ -28,7 +28,7 @@ fn value(name: &str, dtype: DataType, count: usize) -> onnx::ValueInfoProto {
 fn int(name: &str, i: i64) -> onnx::AttributeProto {
     onnx::AttributeProto {
         name: name.into(),
-        i,
+        i: Some(i),
         r#type: onnx::attribute_proto::AttributeType::Int as i32,
         ..Default::default()
     }
@@ -37,7 +37,7 @@ fn int(name: &str, i: i64) -> onnx::AttributeProto {
 fn mode(mode: &str) -> onnx::AttributeProto {
     onnx::AttributeProto {
         name: "round_mode".into(),
-        s: mode.as_bytes().to_vec(),
+        s: Some(mode.as_bytes().to_vec()),
         r#type: onnx::attribute_proto::AttributeType::String as i32,
         ..Default::default()
     }

@@ -828,7 +828,7 @@ fn content_dependent_kv_fixture(source: &str) -> anyhow::Result<String> {
         node.input = vec![format!("past_key_values.0.{kind}"), "current_kv".into()];
         node.attribute = vec![AttributeProto {
             name: "axis".into(),
-            i: 2,
+            i: Some(2),
             r#type: AttributeType::Int as i32,
             ..AttributeProto::default()
         }];
@@ -1708,7 +1708,7 @@ fn native_speculative_per_position_fixture(directory: &Path) -> anyhow::Result<E
             output: vec!["logits_shape".into()],
             attribute: vec![AttributeProto {
                 name: "axis".into(),
-                i: 0,
+                i: Some(0),
                 r#type: onnx::attribute_proto::AttributeType::Int as i32,
                 ..Default::default()
             }],

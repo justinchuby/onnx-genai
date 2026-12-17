@@ -70,7 +70,42 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "emscripten")))]
+#[cfg(all(
+    miri,
+    not(any(target_os = "linux", target_os = "android", target_os = "emscripten"))
+))]
+mod platform {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Condvar, Mutex, OnceLock};
+
+    fn parking() -> &'static (Mutex<()>, Condvar) {
+        static PARKING: OnceLock<(Mutex<()>, Condvar)> = OnceLock::new();
+        PARKING.get_or_init(|| (Mutex::new(()), Condvar::new()))
+    }
+
+    #[inline]
+    pub(super) fn wait(atomic: &AtomicU32, expected: u32) {
+        let (lock, cvar) = parking();
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if atomic.load(Ordering::Acquire) == expected {
+            drop(cvar.wait(guard));
+        }
+    }
+
+    #[inline]
+    pub(super) fn wake_all(_atomic: &AtomicU32) {
+        let (lock, cvar) = parking();
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        cvar.notify_all();
+    }
+}
+
+#[cfg(not(any(
+    miri,
+    target_os = "linux",
+    target_os = "android",
+    target_os = "emscripten"
+)))]
 mod platform {
     use std::sync::atomic::AtomicU32;
 

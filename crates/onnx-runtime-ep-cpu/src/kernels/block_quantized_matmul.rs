@@ -72,7 +72,7 @@ static BLOCK_QUANTIZED_MATMUL_DENSE_F32_TEST_HITS: std::sync::atomic::AtomicUsiz
     std::sync::atomic::AtomicUsize::new(0);
 
 // SIMD decoder uses doubled E2M1 integers with half the shared E8M0 scale.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const E2M1_DOUBLED: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
 // Vendored byte-for-byte from llama.cpp commit b15ca938, ggml-common.h.
@@ -200,6 +200,15 @@ impl BlockFormat {
                 Self::Mxfp4 => decode_mxfp4_block_avx2_dispatch,
                 Self::Iq4Nl => decode_iq4_nl_block_avx2_dispatch,
                 Self::Iq4Xs => decode_iq4_xs_block_avx2_dispatch,
+                _ => self.scalar_decoder(),
+            };
+        }
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            return match self {
+                Self::Mxfp4 => decode_mxfp4_block_neon_dispatch,
+                Self::Iq4Nl => decode_iq4_nl_block_neon_dispatch,
+                Self::Iq4Xs => decode_iq4_xs_block_neon_dispatch,
                 _ => self.scalar_decoder(),
             };
         }
@@ -2212,15 +2221,28 @@ fn decode_mxfp4_value(code: u8, scale: f32) -> f32 {
     if value == 0.0 { 0.0 } else { value * scale }
 }
 
-#[cfg(any(target_arch = "x86_64", test))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
 fn e8m0_half_scale(exponent: u8) -> f32 {
     decode_e8m0_scale(exponent) * 0.5
+}
+
+#[inline(always)]
+fn f16_le_to_f32(b0: u8, b1: u8) -> f32 {
+    let value = half::f16::from_le_bytes([b0, b1]);
+    #[cfg(miri)]
+    {
+        value.to_f32_const()
+    }
+    #[cfg(not(miri))]
+    {
+        value.to_f32()
+    }
 }
 
 fn decode_iq4_nl_block(block: &[u8], output: &mut [f32]) {
     debug_assert_eq!(block.len(), IQ4_NL_BLOCK_BYTES);
     debug_assert_eq!(output.len(), IQ4_NL_QK);
-    let scale = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
+    let scale = f16_le_to_f32(block[0], block[1]);
     for j in 0..16 {
         let packed = block[2 + j];
         output[j] = scale * IQ4_NL_CODEBOOK[(packed & 0x0f) as usize] as f32;
@@ -2231,7 +2253,7 @@ fn decode_iq4_nl_block(block: &[u8], output: &mut [f32]) {
 fn decode_iq4_xs_block(block: &[u8], output: &mut [f32]) {
     debug_assert_eq!(block.len(), IQ4_XS_BLOCK_BYTES);
     debug_assert_eq!(output.len(), IQ_SUPER_QK);
-    let scale = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
+    let scale = f16_le_to_f32(block[0], block[1]);
     let scales_h = u16::from_le_bytes([block[2], block[3]]);
     let scales_l = &block[4..8];
     let quants = &block[8..];
@@ -2271,6 +2293,11 @@ fn decode_iq4_xs_block_avx2_dispatch(block: &[u8], output: &mut [f32]) {
 unsafe fn decode_mxfp4_block_avx2(block: &[u8], output: &mut [f32]) {
     debug_assert_eq!(block.len(), MXFP4_BLOCK_BYTES);
     debug_assert_eq!(output.len(), MXFP4_QK);
+    if block[0] == 0xff {
+        // Preserve `0.0 * NaN -> 0.0` semantics from `decode_mxfp4_value`.
+        decode_mxfp4_block(block, output);
+        return;
+    }
     let half_scale = e8m0_half_scale(block[0]);
     // SAFETY: the block and output lengths above cover the 16-byte load and 32 outputs.
     unsafe {
@@ -2283,7 +2310,7 @@ unsafe fn decode_mxfp4_block_avx2(block: &[u8], output: &mut [f32]) {
 unsafe fn decode_iq4_nl_block_avx2(block: &[u8], output: &mut [f32]) {
     debug_assert_eq!(block.len(), IQ4_NL_BLOCK_BYTES);
     debug_assert_eq!(output.len(), IQ4_NL_QK);
-    let scale = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
+    let scale = f16_le_to_f32(block[0], block[1]);
     // SAFETY: the block and output lengths above cover the 16-byte load and 32 outputs.
     unsafe {
         decode_nibbles_scaled_avx2(&block[2..], &IQ4_NL_CODEBOOK, scale, output);
@@ -2295,7 +2322,7 @@ unsafe fn decode_iq4_nl_block_avx2(block: &[u8], output: &mut [f32]) {
 unsafe fn decode_iq4_xs_block_avx2(block: &[u8], output: &mut [f32]) {
     debug_assert_eq!(block.len(), IQ4_XS_BLOCK_BYTES);
     debug_assert_eq!(output.len(), IQ_SUPER_QK);
-    let scale = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
+    let scale = f16_le_to_f32(block[0], block[1]);
     let scales_h = u16::from_le_bytes([block[2], block[3]]);
     let scales_l = &block[4..8];
     let quants = &block[8..];
@@ -2350,6 +2377,142 @@ unsafe fn decode_nibbles_scaled_avx2(
         _mm256_storeu_ps(output.as_mut_ptr().add(8), _mm256_mul_ps(low1, scale));
         _mm256_storeu_ps(output.as_mut_ptr().add(16), _mm256_mul_ps(high0, scale));
         _mm256_storeu_ps(output.as_mut_ptr().add(24), _mm256_mul_ps(high1, scale));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn decode_mxfp4_block_neon_dispatch(block: &[u8], output: &mut [f32]) {
+    // SAFETY: BlockFormat::decoder selects this wrapper only after NEON detection.
+    unsafe { decode_mxfp4_block_neon(block, output) }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn decode_iq4_nl_block_neon_dispatch(block: &[u8], output: &mut [f32]) {
+    // SAFETY: BlockFormat::decoder selects this wrapper only after NEON detection.
+    unsafe { decode_iq4_nl_block_neon(block, output) }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn decode_iq4_xs_block_neon_dispatch(block: &[u8], output: &mut [f32]) {
+    // SAFETY: BlockFormat::decoder selects this wrapper only after NEON detection.
+    unsafe { decode_iq4_xs_block_neon(block, output) }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn decode_mxfp4_block_neon(block: &[u8], output: &mut [f32]) {
+    debug_assert_eq!(block.len(), MXFP4_BLOCK_BYTES);
+    debug_assert_eq!(output.len(), MXFP4_QK);
+    if block[0] == 0xff {
+        // Preserve `0.0 * NaN -> 0.0` semantics from `decode_mxfp4_value`.
+        decode_mxfp4_block(block, output);
+        return;
+    }
+    let half_scale = e8m0_half_scale(block[0]);
+    // SAFETY: the block and output lengths above cover the 16-byte load and 32 outputs.
+    unsafe {
+        decode_nibbles_scaled_neon(&block[1..], &E2M1_DOUBLED, half_scale, output);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn decode_iq4_nl_block_neon(block: &[u8], output: &mut [f32]) {
+    debug_assert_eq!(block.len(), IQ4_NL_BLOCK_BYTES);
+    debug_assert_eq!(output.len(), IQ4_NL_QK);
+    let scale = f16_le_to_f32(block[0], block[1]);
+    // SAFETY: the block and output lengths above cover the 16-byte load and 32 outputs.
+    unsafe {
+        decode_nibbles_scaled_neon(&block[2..], &IQ4_NL_CODEBOOK, scale, output);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn decode_iq4_xs_block_neon(block: &[u8], output: &mut [f32]) {
+    debug_assert_eq!(block.len(), IQ4_XS_BLOCK_BYTES);
+    debug_assert_eq!(output.len(), IQ_SUPER_QK);
+    let scale = f16_le_to_f32(block[0], block[1]);
+    let scales_h = u16::from_le_bytes([block[2], block[3]]);
+    let scales_l = &block[4..8];
+    let quants = &block[8..];
+    for subblock in 0..8 {
+        let low = (scales_l[subblock / 2] >> (4 * (subblock % 2))) & 0x0f;
+        let high = ((scales_h >> (2 * subblock)) & 0x03) as u8;
+        let subscale = scale * f32::from((low | (high << 4)) as i8 - 32);
+        // SAFETY: each subblock owns 16 packed bytes and 32 decoded outputs.
+        unsafe {
+            decode_nibbles_scaled_neon(
+                &quants[subblock * 16..][..16],
+                &IQ4_NL_CODEBOOK,
+                subscale,
+                &mut output[subblock * 32..][..32],
+            );
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn decode_nibbles_scaled_neon(
+    packed: &[u8],
+    codebook: &[i8; 16],
+    scale: f32,
+    output: &mut [f32],
+) {
+    use std::arch::aarch64::*;
+
+    debug_assert!(packed.len() >= 16);
+    debug_assert!(output.len() >= 32);
+    // SAFETY: callers provide at least 16 packed bytes and 32 output elements.
+    unsafe {
+        let bytes = vld1q_u8(packed.as_ptr());
+        let mask = vdupq_n_u8(0x0f);
+        let low_indices = vandq_u8(bytes, mask);
+        let high_indices = vshrq_n_u8::<4>(bytes);
+        let table = vld1q_s8(codebook.as_ptr());
+        let low_i8 = vqtbl1q_s8(table, low_indices);
+        let high_i8 = vqtbl1q_s8(table, high_indices);
+        let vscale = vdupq_n_f32(scale);
+
+        let dst = output.as_mut_ptr();
+        let lo01 = vmovl_s8(vget_low_s8(low_i8));
+        let lo23 = vmovl_high_s8(low_i8);
+        let hi01 = vmovl_s8(vget_low_s8(high_i8));
+        let hi23 = vmovl_high_s8(high_i8);
+
+        vst1q_f32(
+            dst,
+            vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo01))), vscale),
+        );
+        vst1q_f32(
+            dst.add(4),
+            vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(lo01)), vscale),
+        );
+        vst1q_f32(
+            dst.add(8),
+            vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo23))), vscale),
+        );
+        vst1q_f32(
+            dst.add(12),
+            vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(lo23)), vscale),
+        );
+        vst1q_f32(
+            dst.add(16),
+            vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi01))), vscale),
+        );
+        vst1q_f32(
+            dst.add(20),
+            vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(hi01)), vscale),
+        );
+        vst1q_f32(
+            dst.add(24),
+            vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi23))), vscale),
+        );
+        vst1q_f32(
+            dst.add(28),
+            vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(hi23)), vscale),
+        );
     }
 }
 
@@ -3250,11 +3413,14 @@ pub(super) unsafe fn project_q8_0_f32_neon(
     const STACK_BLOCKS: usize = 512; // covers k <= 16384 with zero heap allocs
     let blocks = k / Q8_0_QK;
     let row_stride = blocks * Q8_0_BLOCK_BYTES;
-    let threads = rayon::current_num_threads().max(1);
+    let threads = crate::kernels::decoded_projection::active_projection_pool_width().max(1);
     let has_fp16 = std::arch::is_aarch64_feature_detected!("fp16");
     let has_dotprod = has_fp16 && std::arch::is_aarch64_feature_detected!("dotprod");
-    let chunk_cols = n.div_ceil(threads * 4).next_multiple_of(4).clamp(16, 256);
-    let parallel = n.saturating_mul(k) >= 32 * 1024 && threads > 1;
+    let chunk_cols = n.div_ceil(threads * 4).next_multiple_of(8).clamp(16, 256);
+    let parallel = n.saturating_mul(k) >= 32 * 1024
+        && threads > 1
+        && crate::task_runtime::caller_has_standard_fp_mode()
+        && !crate::task_runtime::in_task();
     if rows >= 2 && has_dotprod && n >= 16 {
         // Multi-token prefill: quantize all activation rows once, then run a
         // single parallel pass over 32-column (128-byte cache-line-aligned) tiles
@@ -3363,10 +3529,14 @@ pub(super) unsafe fn project_q8_0_f32_neon(
                 }
             };
             if parallel && num_tiles > 1 {
-                if let Some(spmd) = crate::decode_spmd::pools() {
-                    spmd.dispatch_index_tasks(num_tiles, &run_tile);
-                } else {
+                if crate::kernels::decoded_projection::in_explicit_rayon_pool() {
                     (0..num_tiles).into_par_iter().for_each(run_tile);
+                } else {
+                    crate::task_runtime::for_each_range(num_tiles, 1, |start, end| {
+                        for tile in start..end {
+                            run_tile(tile);
+                        }
+                    });
                 }
             } else {
                 for tile in 0..num_tiles {
@@ -3518,15 +3688,29 @@ pub(super) unsafe fn project_q8_0_f32_neon(
             }
         };
         if parallel {
-            if let Some(spmd) = crate::decode_spmd::pools() {
-                let grain = if y.len() <= 512 { 4 } else { 8 };
-                spmd.dispatch_output_rows_indexed(y, grain, &|_worker, col_start, dst| {
-                    compute_chunk(col_start, dst);
-                });
-            } else {
-                y.par_chunks_mut(chunk_cols)
-                    .enumerate()
-                    .for_each(|(chunk, dst)| compute_chunk(chunk * chunk_cols, dst));
+            // Split strictly on 8-column boundaries so every interior chunk
+            // takes the same SDOT8 path as serial execution (no thread-count-
+            // dependent SDOT8/SDOT4 rounding drift).
+            let aligned = (y.len() / 8) * 8;
+            let (y_aligned, y_tail) = y.split_at_mut(aligned);
+            if !y_aligned.is_empty() {
+                if crate::kernels::decoded_projection::in_explicit_rayon_pool() {
+                    y_aligned
+                        .par_chunks_mut(chunk_cols)
+                        .enumerate()
+                        .for_each(|(chunk, dst)| compute_chunk(chunk * chunk_cols, dst));
+                } else {
+                    let min_groups = (chunk_cols / 8).max(1);
+                    crate::task_runtime::chunk_runs_mut(
+                        y_aligned,
+                        8,
+                        min_groups,
+                        |first_group, dst| compute_chunk(first_group * 8, dst),
+                    );
+                }
+            }
+            if !y_tail.is_empty() {
+                compute_chunk(aligned, y_tail);
             }
         } else {
             compute_chunk(0, y);
@@ -4045,6 +4229,86 @@ mod tests {
         assert_eq!(e8m0_half_scale(128), 1.0);
         assert_eq!((e8m0_half_scale(254) * 2.0).to_bits(), 0x7f00_0000);
         assert!(e8m0_half_scale(255).is_nan());
+    }
+
+    #[test]
+    fn simd_nibble_decoders_match_scalar_bit_exact_for_all_exponents_and_scales() {
+        // Exhaustively verify MXFP4 across all 256 E8M0 exponents (including 0, 1,
+        // 253, 254, and 255 where zero nibbles must decode to +0.0 rather than NaN).
+        let mxfp4_simd = BlockFormat::Mxfp4.decoder();
+        let mxfp4_scalar = BlockFormat::Mxfp4.scalar_decoder();
+        let mut mxfp4_block = [0u8; MXFP4_BLOCK_BYTES];
+        for j in 0..16 {
+            mxfp4_block[1 + j] = (j as u8) | (((15 - j) as u8) << 4);
+        }
+        for exp in 0u8..=255 {
+            mxfp4_block[0] = exp;
+            let mut got = [0.0f32; MXFP4_QK];
+            let mut want = [0.0f32; MXFP4_QK];
+            mxfp4_simd(&mxfp4_block, &mut got);
+            mxfp4_scalar(&mxfp4_block, &mut want);
+            for (lane, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                assert!(
+                    (g.is_nan() && w.is_nan()) || g.to_bits() == w.to_bits(),
+                    "Mxfp4 exp={exp} lane={lane}: got={g:?} ({:#x}), want={w:?} ({:#x})",
+                    g.to_bits(),
+                    w.to_bits()
+                );
+            }
+        }
+
+        // Verify IQ4_NL and IQ4_XS across normal, negative, zero, subnormal, Inf, and NaN FP16 scales.
+        let fp16_scales: [u16; 8] = [
+            0x0000, // +0.0
+            0x8000, // -0.0
+            0x0001, // smallest subnormal
+            0x3c00, // 1.0
+            0xbc00, // -1.0
+            0x7bff, // max finite
+            0x7c00, // +Inf
+            0x7e00, // NaN
+        ];
+        let iq4_nl_simd = BlockFormat::Iq4Nl.decoder();
+        let iq4_nl_scalar = BlockFormat::Iq4Nl.scalar_decoder();
+        let mut iq4_nl_block = [0u8; IQ4_NL_BLOCK_BYTES];
+        for j in 0..16 {
+            iq4_nl_block[2 + j] = (j as u8) | (((j * 5 + 3) as u8 & 0x0f) << 4);
+        }
+        for scale_bits in fp16_scales {
+            iq4_nl_block[..2].copy_from_slice(&scale_bits.to_le_bytes());
+            let mut got = [0.0f32; IQ4_NL_QK];
+            let mut want = [0.0f32; IQ4_NL_QK];
+            iq4_nl_simd(&iq4_nl_block, &mut got);
+            iq4_nl_scalar(&iq4_nl_block, &mut want);
+            for (lane, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                assert!(
+                    (g.is_nan() && w.is_nan()) || g.to_bits() == w.to_bits(),
+                    "Iq4Nl scale={scale_bits:#06x} lane={lane}: got={g:?}, want={w:?}"
+                );
+            }
+        }
+
+        let iq4_xs_simd = BlockFormat::Iq4Xs.decoder();
+        let iq4_xs_scalar = BlockFormat::Iq4Xs.scalar_decoder();
+        let mut iq4_xs_block = [0u8; IQ4_XS_BLOCK_BYTES];
+        iq4_xs_block[2..4].copy_from_slice(&0b11_10_01_00_11_10_01_00u16.to_le_bytes());
+        iq4_xs_block[4..8].copy_from_slice(&[0x1f, 0x37, 0x82, 0xe4]);
+        for (i, byte) in iq4_xs_block[8..].iter_mut().enumerate() {
+            *byte = ((i * 37 + 11) & 0xff) as u8;
+        }
+        for scale_bits in fp16_scales {
+            iq4_xs_block[..2].copy_from_slice(&scale_bits.to_le_bytes());
+            let mut got = [0.0f32; IQ_SUPER_QK];
+            let mut want = [0.0f32; IQ_SUPER_QK];
+            iq4_xs_simd(&iq4_xs_block, &mut got);
+            iq4_xs_scalar(&iq4_xs_block, &mut want);
+            for (lane, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                assert!(
+                    (g.is_nan() && w.is_nan()) || g.to_bits() == w.to_bits(),
+                    "Iq4Xs scale={scale_bits:#06x} lane={lane}: got={g:?}, want={w:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@ use onnx_runtime_ir::{DataType, Node};
 
 use super::{Backend, DeviceGraph, diagnostic, region::builder::Builder};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Hann,
     Hamming,
@@ -17,6 +17,8 @@ enum Kind {
 pub(super) struct Window {
     kind: Kind,
     periodic: bool,
+    alpha: f32,
+    beta: f32,
 }
 
 impl Window {
@@ -26,10 +28,6 @@ impl Window {
             || !matches!(node.inputs(), [Some(_)])
             || !matches!(node.outputs(), [Some(_)])
             || !matches!(shapes, [size] if size.is_empty())
-            || node
-                .attributes
-                .keys()
-                .any(|key| !matches!(key.as_str(), "periodic" | "output_datatype"))
         {
             return None;
         }
@@ -39,6 +37,12 @@ impl Window {
             "BlackmanWindow" => Kind::Blackman,
             _ => return None,
         };
+        if node.attributes.keys().any(|key| {
+            !matches!(key.as_str(), "periodic" | "output_datatype")
+                && !(kind == Kind::Hamming && matches!(key.as_str(), "alpha" | "beta"))
+        }) {
+            return None;
+        }
         let periodic = match node.attr("periodic").map(|attr| attr.as_int()) {
             None | Some(Some(1)) => true,
             Some(Some(0)) => false,
@@ -50,7 +54,19 @@ impl Window {
         {
             return None;
         }
-        Some(Self { kind, periodic })
+        let (alpha, beta) = match kind {
+            Kind::Hamming => {
+                let (a, b) = onnx_runtime_ep_api::window::parse_hamming_coeffs(node, opset).ok()?;
+                (a as f32, b as f32)
+            }
+            Kind::Hann | Kind::Blackman => (0.0, 0.0),
+        };
+        Some(Self {
+            kind,
+            periodic,
+            alpha,
+            beta,
+        })
     }
 
     pub(super) fn supports(dtypes: &[DataType]) -> bool {
@@ -111,7 +127,8 @@ impl Kernel for WindowKernel {
         if count == 0 {
             return Ok(());
         }
-        let parameter = count as f32 - f32::from(u8::from(!self.spec.periodic));
+        let denominator = count as f32 - f32::from(u8::from(!self.spec.periodic));
+        let parameters = [denominator, self.spec.alpha, self.spec.beta, 0.0_f32];
         let mut cache = self
             .graph
             .lock()
@@ -121,7 +138,7 @@ impl Kernel for WindowKernel {
             Some((cached, graph)) if *cached == count => graph,
             _ => {
                 let mut builder = Builder::new(&self.backend.builder_api)?;
-                let parameter = builder.float_input([1, 1, 1, 1])?;
+                let parameter = builder.float_input([1, 1, 1, 4])?;
                 let source = window_source(self.spec.kind);
                 let result = builder.named_word_shader(
                     [(c"parameter", parameter)],
@@ -149,13 +166,11 @@ impl Kernel for WindowKernel {
             staging.resize(count as usize, 0.0);
             staging.as_mut_ptr()
         };
-        // SAFETY: the scalar parameter and output cover the compiled ports.
+        // SAFETY: the 4-float parameter block and output cover the compiled ports.
         let status = unsafe {
-            graph.handle.run(
-                &[std::ptr::from_ref(&parameter).cast()],
-                &[pointer.cast()],
-                &mut error,
-            )
+            graph
+                .handle
+                .run(&[parameters.as_ptr().cast()], &[pointer.cast()], &mut error)
         };
         if status != 0 {
             return Err(diagnostic("execute window", &error));
@@ -183,13 +198,14 @@ fn window_source(kind: Kind) -> String {
 MAIN_FUNCTION($0) {
   int slice = ucl::GetGlobalId<2>();
   if (slice >= args.output.Slices()) return;
-  float denominator = args.parameter.Read(0, 0, 0).x;
+  float4 params = args.parameter.Read(0, 0, 0);
+  float denominator = params.x;
   int4 result = ucl::Init<int4>(0);
   for (int lane = 0; lane < 4; ++lane) {
     int index = slice * 4 + lane;
     if (index < args.output.Channels()) {
       if (denominator == 0.0f) {
-        result[lane] = 2143289344;
+        result[lane] = ucl::Reinterpret<float, int>(1.0f);
       } else {
         float n = ucl::Convert<float>(index);
         float pi = 3.14159265358979323846f;
@@ -209,8 +225,9 @@ MAIN_FUNCTION($0) {
             append_wave("wave", "n * pi * 2.0f / denominator", false);
             source.push_str(
                 r#"
-        float alpha = 25.0f / 46.0f;
-        result[lane] = ucl::Reinterpret<float, int>(alpha - wave * (1.0f - alpha));
+        float alpha = params.y;
+        float beta = params.z;
+        result[lane] = ucl::Reinterpret<float, int>(alpha - wave * beta);
 "#,
             );
         }
@@ -236,4 +253,63 @@ MAIN_FUNCTION($0) {
 "#,
     );
     source
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use onnx_runtime_ir::{Attribute, NodeId, ValueId};
+
+    fn make_node(op: &str, attrs: &[(&str, Attribute)]) -> Node {
+        let mut node = Node::new(NodeId(0), op, vec![Some(ValueId(0))], vec![ValueId(1)]);
+        for (name, value) in attrs {
+            node.attributes.insert((*name).into(), value.clone());
+        }
+        node
+    }
+
+    #[test]
+    fn hamming_parse_handles_opset17_and_opset29_coefficients() {
+        let shapes = [vec![]];
+
+        let w17 = Window::parse(&make_node("HammingWindow", &[]), 17, &shapes)
+            .expect("opset 17 default HammingWindow");
+        assert!((w17.alpha - 25.0_f32 / 46.0_f32).abs() <= 1e-7);
+        assert!((w17.beta - 21.0_f32 / 46.0_f32).abs() <= 1e-7);
+
+        let w29_default = Window::parse(&make_node("HammingWindow", &[]), 29, &shapes)
+            .expect("opset 29 default HammingWindow");
+        assert_eq!(w29_default.alpha, 0.54_f32);
+        assert_eq!(w29_default.beta, 0.46_f32);
+
+        let custom = make_node(
+            "HammingWindow",
+            &[
+                ("alpha", Attribute::Float(0.5)),
+                ("beta", Attribute::Float(0.5)),
+            ],
+        );
+        assert!(
+            Window::parse(&custom, 28, &shapes).is_none(),
+            "opset < 29 must reject alpha/beta"
+        );
+        let w29_custom =
+            Window::parse(&custom, 29, &shapes).expect("opset 29 custom HammingWindow");
+        assert_eq!(w29_custom.alpha, 0.5_f32);
+        assert_eq!(w29_custom.beta, 0.5_f32);
+
+        let bad_type = make_node("HammingWindow", &[("alpha", Attribute::Int(1))]);
+        assert!(Window::parse(&bad_type, 29, &shapes).is_none());
+
+        let hann_with_alpha = make_node("HannWindow", &[("alpha", Attribute::Float(0.5))]);
+        assert!(Window::parse(&hann_with_alpha, 29, &shapes).is_none());
+    }
+
+    #[test]
+    fn window_shader_uses_one_for_symmetric_size_one_and_parameterized_hamming() {
+        let src = window_source(Kind::Hamming);
+        assert!(src.contains("ucl::Reinterpret<float, int>(1.0f)"), "{src}");
+        assert!(src.contains("params.y"), "{src}");
+        assert!(src.contains("params.z"), "{src}");
+    }
 }

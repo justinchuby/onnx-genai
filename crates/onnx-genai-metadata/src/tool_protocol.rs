@@ -9,8 +9,10 @@ use std::{collections::BTreeSet, fmt, path::Path};
 use crate::{
     ToolProtocolDeclaration,
     extensions::{
-        ATEM_XML_V1, CHANNEL_XML_V1, ExtensionConsumerSupport, ExtensionSurface,
-        FUNCTION_KEY_JSON_V1, TAGGED_FUNCTION_XML_V1, TAGGED_JSON_V1, admit_exact,
+        ATEM_XML_V1, CHANNEL_XML_V1, DEEPSEEK_TOOL_CALLS_V1, ExtensionConsumerSupport,
+        ExtensionSurface, FUNCTION_KEY_JSON_V1, GEMMA4_CALL_V1, GLM_ARG_XML_V1,
+        GRANITE_TOOL_CALL_V1, HARMONY_CALL_V1, MISTRAL_TOOL_CALLS_V1, PYTHONIC_CALL_V1,
+        SEED_FUNCTION_XML_V1, TAGGED_FUNCTION_XML_V1, TAGGED_JSON_V1, admit_exact,
     },
 };
 
@@ -19,6 +21,7 @@ pub mod channel_xml;
 mod function_key;
 pub use function_key::{encode_function_key_calls, function_key_history_blocks};
 
+mod gguf_dialects;
 mod tagged_function_xml;
 
 mod canonical_xml;
@@ -77,6 +80,14 @@ pub enum ToolParseOutcome {
 pub enum ToolProtocol {
     TaggedJsonV1,
     TaggedFunctionXmlV1,
+    SeedFunctionXmlV1,
+    GlmArgXmlV1,
+    Gemma4CallV1,
+    HarmonyCallV1,
+    MistralToolCallsV1,
+    DeepSeekToolCallsV1,
+    GraniteToolCallV1,
+    PythonicCallV1,
     AtemXmlV1,
     FunctionKeyJsonV1,
     /// Requires an explicitly seeded canonical channel cursor.
@@ -97,10 +108,31 @@ impl ToolProtocol {
         match self {
             Self::TaggedJsonV1 => TAGGED_JSON_MARKERS,
             Self::TaggedFunctionXmlV1 => tagged_function_xml::MARKERS,
+            Self::SeedFunctionXmlV1 => tagged_function_xml::SEED_MARKERS,
+            Self::GlmArgXmlV1 => gguf_dialects::GLM_MARKERS,
+            Self::Gemma4CallV1 => gguf_dialects::GEMMA4_MARKERS,
+            Self::HarmonyCallV1 => gguf_dialects::HARMONY_MARKERS,
+            Self::MistralToolCallsV1 => gguf_dialects::MISTRAL_MARKERS,
+            Self::DeepSeekToolCallsV1 => gguf_dialects::DEEPSEEK_MARKERS,
+            Self::GraniteToolCallV1 => gguf_dialects::GRANITE_MARKERS,
+            Self::PythonicCallV1 => gguf_dialects::PYTHONIC_MARKERS,
             Self::AtemXmlV1 => ATEM_XML_MARKERS,
             Self::FunctionKeyJsonV1 => function_key::MARKERS,
             Self::ChannelXmlV1 => channel_xml::MARKERS,
         }
+    }
+
+    fn gguf_dialect(self) -> Option<gguf_dialects::Dialect> {
+        Some(match self {
+            Self::GlmArgXmlV1 => gguf_dialects::Dialect::GlmArgXml,
+            Self::Gemma4CallV1 => gguf_dialects::Dialect::Gemma4,
+            Self::HarmonyCallV1 => gguf_dialects::Dialect::Harmony,
+            Self::MistralToolCallsV1 => gguf_dialects::Dialect::Mistral,
+            Self::DeepSeekToolCallsV1 => gguf_dialects::Dialect::DeepSeek,
+            Self::GraniteToolCallV1 => gguf_dialects::Dialect::Granite,
+            Self::PythonicCallV1 => gguf_dialects::Dialect::Pythonic,
+            _ => return None,
+        })
     }
 
     /// Return surrounding assistant content for protocols whose envelope can
@@ -109,11 +141,21 @@ impl ToolProtocol {
         self,
         input: &str,
     ) -> Result<Option<ToolContentParts>, ToolProtocolError> {
+        if let Some(dialect) = self.gguf_dialect() {
+            return gguf_dialects::content_parts(dialect, input).map(Some);
+        }
         match self {
             Self::FunctionKeyJsonV1 => function_key::content_parts(input).map(Some),
             Self::TaggedFunctionXmlV1 => tagged_function_xml::content_parts(input).map(Some),
+            Self::SeedFunctionXmlV1 => tagged_function_xml::content_parts_with_tags(
+                input,
+                tagged_function_xml::SEED_OPEN_CALL,
+                tagged_function_xml::SEED_CLOSE_CALL,
+            )
+            .map(Some),
             Self::TaggedJsonV1 | Self::AtemXmlV1 => Ok(None),
             Self::ChannelXmlV1 => Err(ToolProtocolError("channel-xml@v1 surrounding content requires the actual seeded ChannelXmlCursor; consume its typed channels".into())),
+            _ => unreachable!("handled by gguf_dialect"),
         }
     }
     pub fn surrounding_content(self, input: &str) -> Result<Option<String>, ToolProtocolError> {
@@ -125,6 +167,14 @@ impl ToolProtocol {
         match self {
             Self::TaggedJsonV1 => ("tagged-json", "v1"),
             Self::TaggedFunctionXmlV1 => ("tagged-function-xml", "v1"),
+            Self::SeedFunctionXmlV1 => ("seed-function-xml", "v1"),
+            Self::GlmArgXmlV1 => ("glm-arg-xml", "v1"),
+            Self::Gemma4CallV1 => ("gemma4-call", "v1"),
+            Self::HarmonyCallV1 => ("harmony-call", "v1"),
+            Self::MistralToolCallsV1 => ("mistral-tool-calls", "v1"),
+            Self::DeepSeekToolCallsV1 => ("deepseek-tool-calls", "v1"),
+            Self::GraniteToolCallV1 => ("granite-tool-call", "v1"),
+            Self::PythonicCallV1 => ("pythonic-call", "v1"),
             Self::AtemXmlV1 => ("atem-xml", "v1"),
             Self::FunctionKeyJsonV1 => ("function-key-json", "v1"),
             Self::ChannelXmlV1 => ("channel-xml", "v1"),
@@ -135,6 +185,25 @@ impl ToolProtocol {
     /// present in a model-authored chat template (for self-contained GGUF
     /// sources without an external `metadata.json`).
     pub fn from_chat_template_source(source: &str) -> Option<Self> {
+        if source.contains("<|channel_start|>tools<|content|>") && source.contains("<toolcalls>") {
+            return Some(Self::ChannelXmlV1);
+        }
+        if source.contains("<|tool_call>call:") && source.contains("<tool_call|>") {
+            return Some(Self::Gemma4CallV1);
+        }
+        if source.contains("<|call|>")
+            && (source.contains("to=functions.")
+                || (source.contains("<|channel|>") && source.contains("<|message|>")))
+        {
+            return Some(Self::HarmonyCallV1);
+        }
+        if source.contains("<seed:tool_call>")
+            && source.contains("</seed:tool_call>")
+            && source.contains("<function=")
+            && source.contains("</function>")
+        {
+            return Some(Self::SeedFunctionXmlV1);
+        }
         if source.contains("<tool_call>")
             && source.contains("</tool_call>")
             && source.contains("<function=")
@@ -144,11 +213,36 @@ impl ToolProtocol {
         {
             return Some(Self::TaggedFunctionXmlV1);
         }
+        if source.contains("<tool_call>")
+            && source.contains("</tool_call>")
+            && source.contains("<arg_key>")
+            && source.contains("</arg_key>")
+            && source.contains("<arg_value>")
+            && source.contains("</arg_value>")
+        {
+            return Some(Self::GlmArgXmlV1);
+        }
         if source.contains("<tool_call>") && source.contains("</tool_call>") {
             return Some(Self::TaggedJsonV1);
         }
-        if source.contains("<|channel_start|>tools<|content|>") && source.contains("<toolcalls>") {
-            return Some(Self::ChannelXmlV1);
+        if source.contains("<｜tool▁call▁begin｜>") && source.contains("<｜tool▁call▁end｜>")
+        {
+            return Some(Self::DeepSeekToolCallsV1);
+        }
+        if source.contains("[TOOL_CALLS]") {
+            return Some(Self::MistralToolCallsV1);
+        }
+        if source.contains("<|tool_call|>") {
+            return Some(Self::GraniteToolCallV1);
+        }
+        if (source.contains("<|tool_call_start|>") && source.contains("<|tool_call_end|>"))
+            || (source.contains("<|tool_list_start|>")
+                && source.contains("<|tool_response_start|>"))
+            || source.contains("<|python_tag|>")
+            || source.contains("tool_call.name + '('")
+            || source.contains("tool_call.name + \"(\"")
+        {
+            return Some(Self::PythonicCallV1);
         }
         None
     }
@@ -167,12 +261,22 @@ impl ToolProtocol {
                 "tool output exceeds the {MAX_TOOL_PAYLOAD_BYTES}-byte protocol limit; reduce the model envelope"
             ));
         }
+        if let Some(dialect) = self.gguf_dialect() {
+            return gguf_dialects::parse_with_schemas(dialect, input, false, schemas);
+        }
         match self {
             Self::TaggedJsonV1 => parse_tagged_json(input),
             Self::TaggedFunctionXmlV1 => tagged_function_xml::parse_with_schemas(input, schemas),
+            Self::SeedFunctionXmlV1 => tagged_function_xml::parse_with_schemas_and_tags(
+                input,
+                schemas,
+                tagged_function_xml::SEED_OPEN_CALL,
+                tagged_function_xml::SEED_CLOSE_CALL,
+            ),
             Self::AtemXmlV1 => parse_atem_xml(input),
             Self::FunctionKeyJsonV1 => function_key::parse(input),
             Self::ChannelXmlV1 => channel_xml::parse_document(input, false),
+            _ => unreachable!("handled by gguf_dialect"),
         }
     }
 
@@ -181,21 +285,37 @@ impl ToolProtocol {
         input: &str,
         schemas: Option<&std::collections::BTreeMap<String, serde_json::Value>>,
     ) -> ToolParseOutcome {
+        if let Some(dialect) = self.gguf_dialect() {
+            return gguf_dialects::parse_with_schemas(dialect, input, true, schemas);
+        }
         match self {
             Self::ChannelXmlV1 => channel_xml::parse_document(input, true),
             Self::FunctionKeyJsonV1 => function_key::parse_terminal(input),
             Self::TaggedFunctionXmlV1 => {
                 tagged_function_xml::parse_terminal_with_schemas(input, schemas)
             }
+            Self::SeedFunctionXmlV1 => tagged_function_xml::parse_terminal_with_schemas_and_tags(
+                input,
+                schemas,
+                tagged_function_xml::SEED_OPEN_CALL,
+                tagged_function_xml::SEED_CLOSE_CALL,
+            ),
             Self::TaggedJsonV1 | Self::AtemXmlV1 => self.parse(input),
+            _ => unreachable!("handled by gguf_dialect"),
         }
     }
     /// Borrow safe text before a fully recognized explicit envelope trigger.
     /// A provisional transport calls this only after argument-prefix admission.
     pub fn content_prefix_before_envelope(self, input: &str) -> Option<&str> {
+        if let Some(dialect) = self.gguf_dialect() {
+            return gguf_dialects::prefix(dialect, input);
+        }
         match self {
             Self::FunctionKeyJsonV1 => function_key::prefix(input),
             Self::TaggedFunctionXmlV1 => tagged_function_xml::prefix(input),
+            Self::SeedFunctionXmlV1 => {
+                tagged_function_xml::prefix_with_tag(input, tagged_function_xml::SEED_OPEN_CALL)
+            }
             _ => None,
         }
     }
@@ -349,6 +469,14 @@ pub fn resolve(
     match admitted.descriptor.id {
         TAGGED_JSON_V1 => Ok(ToolProtocol::TaggedJsonV1),
         TAGGED_FUNCTION_XML_V1 => Ok(ToolProtocol::TaggedFunctionXmlV1),
+        SEED_FUNCTION_XML_V1 => Ok(ToolProtocol::SeedFunctionXmlV1),
+        GLM_ARG_XML_V1 => Ok(ToolProtocol::GlmArgXmlV1),
+        GEMMA4_CALL_V1 => Ok(ToolProtocol::Gemma4CallV1),
+        HARMONY_CALL_V1 => Ok(ToolProtocol::HarmonyCallV1),
+        MISTRAL_TOOL_CALLS_V1 => Ok(ToolProtocol::MistralToolCallsV1),
+        DEEPSEEK_TOOL_CALLS_V1 => Ok(ToolProtocol::DeepSeekToolCallsV1),
+        GRANITE_TOOL_CALL_V1 => Ok(ToolProtocol::GraniteToolCallV1),
+        PYTHONIC_CALL_V1 => Ok(ToolProtocol::PythonicCallV1),
         ATEM_XML_V1 => Ok(ToolProtocol::AtemXmlV1),
         FUNCTION_KEY_JSON_V1 => Ok(ToolProtocol::FunctionKeyJsonV1),
         CHANNEL_XML_V1 => Ok(ToolProtocol::ChannelXmlV1),
