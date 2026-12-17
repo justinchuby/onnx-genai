@@ -176,7 +176,7 @@ remain 4 MiB output and the existing default workspace/program policies.
 
 ```rust,ignore
 use std::num::NonZeroUsize;
-let mut config = onnx_genai_server::ServerConfig::default();
+let mut config = nxrt_server::ServerConfig::default();
 config.realtime.text.decoder_workspace_bytes = NonZeroUsize::new(8 * 1024 * 1024);
 config.realtime.text.decoder_program_bytes = NonZeroUsize::new(4 * 1024 * 1024);
 ```

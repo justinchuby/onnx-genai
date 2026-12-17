@@ -11,7 +11,7 @@ Local int4 deployment targets, and localize bottlenecks where native is slower.
 | --- | --- |
 | GPU | NVIDIA H200 (device 0, pinned `CUDA_VISIBLE_DEVICES=0 taskset -c 0`) |
 | ONNX Runtime | 1.27.0 (API 27), CUDA EP — `.ort-cuda-1.27/root/lib/libonnxruntime.so.1.27.0` |
-| Tool | `onnx-genai-bench` `profile_native` (`--features bench-native,bench-ort,cuda`) |
+| Tool | `nxrt-bench` `profile_native` (`--features bench-native,bench-ort,cuda`) |
 | Mode | `--steady` steady-state decode, `--tokens 128 --warmups 2 --runs 3` (median of 3 internal runs) |
 | Prompt | "Explain the theory of relativity in detail." |
 | Sampling | OFF (greedy, byte-identical fast path) |
@@ -99,10 +99,10 @@ baseline (separate reviewed PR).
 ## Reproduction
 
 ```bash
-source /home/justinchu/onnx-genai/.cudaenv.sh
+source /home/justinchu/nxrt/.cudaenv.sh
 export ONNX_GENAI_ORT_LIB="$ORT_ROOT/lib/libonnxruntime.so.1.27.0"
-cd /home/justinchu/onnx-genai
-cargo build --release -p onnx-genai-bench \
+cd /home/justinchu/nxrt
+cargo build --release -p nxrt-bench \
   --features bench-native,bench-ort,cuda --bin profile_native
 
 for backend in native ort; do
@@ -132,16 +132,16 @@ Foundry model's token port (`input_ids` and `attention_mask` are both
 engine's `genai_config.json`-derived `model.io.token_input` resolves). So the
 trace was captured through the real engine via the supported CLI timeline
 (`--profile-trace`, which merges the engine's ORT-profiler spans with the native
-runtime's per-operator `onnx-runtime-tracer` spans — the same `write_merged_trace`
+runtime's per-operator `nxrt-tracer` spans — the same `write_merged_trace`
 the interactive CLI uses). No source was modified.
 
 ```bash
-source /home/justinchu/onnx-genai/.cudaenv.sh
+source /home/justinchu/nxrt/.cudaenv.sh
 export ONNX_GENAI_ORT_LIB="$ORT_ROOT/lib/libonnxruntime.so.1.27.0"
-cargo build --release -p onnx-genai-cli --features native-cuda --bin onnx-genai
+cargo build --release -p nxrt-cli --features native-cuda --bin nxrt
 CUDA_VISIBLE_DEVICES=1 taskset -c 1 \
   env ONNX_GENAI_EP=cuda ONNX_GENAI_TRACE_VERBOSITY=full \
-  target/release/onnx-genai --profile --profile-trace qwen7b-native.json \
+  target/release/nxrt --profile --profile-trace qwen7b-native.json \
     generate --backend native --raw --greedy --max-new-tokens 64 \
     --prompt "Explain the theory of relativity in detail." \
     /home/justinchu/.foundry/cache/models/Microsoft/qwen2.5-7b-instruct-cuda-gpu-4/v4
@@ -180,7 +180,7 @@ post-prefill step (`k_seq=10`), so it is **not** a steady-state cost.
 
 ## #1 time sink — GroupQueryAttention decode (33.1%)
 
-- **Kernel:** `crates/onnx-runtime-ep-cuda/src/kernels/group_query_attention.rs`,
+- **Kernel:** `crates/nxrt-ep-cuda/src/kernels/group_query_attention.rs`,
   entry `attention_gqa_decode_fp16_splitk` (~L2233; module `gqa_decode_fp16`,
   `MAX_SPLITS = 16`).
 - **Capture:** captured in the CUDA graph. Reason string:
@@ -198,7 +198,7 @@ post-prefill step (`k_seq=10`), so it is **not** a steady-state cost.
 
 ## #2 time sink — MatMulNBits int4 GEMV family (66.9%; largest single variant o_proj `gemv_f16_general`, 19.5%)
 
-- **Kernel:** `crates/onnx-runtime-ep-cuda/src/kernels/matmul_nbits.rs`. The
+- **Kernel:** `crates/nxrt-ep-cuda/src/kernels/matmul_nbits.rs`. The
   o_proj lands on `gemv_f16_general` because it is **square** (K=N=3584) and so
   fails the tall-skinny gate: reason
   *"variant=general; class=not(tall_skinny K>N & block_size=32 & scales=fp16 &

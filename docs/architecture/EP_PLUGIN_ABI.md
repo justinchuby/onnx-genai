@@ -8,14 +8,14 @@ Every EP plugin `cdylib` speaks the **standard ONNX Runtime Plugin EP C ABI** as
 
 - Required base symbols: `CreateEpFactories` (and `ReleaseEpFactory` for factory teardown), returning standard `OrtEpFactory` / `OrtEp` / `OrtNodeComputeInfo` vtables.
 - **Third-party compatibility**: Any standard ORT EP plugin loads into `nxrt` with zero nxrt-specific exports.
-- **Upstream compatibility**: First-party plugins (`onnx-runtime-ep-cpu-plugin`, `onnx-runtime-ep-cuda-plugin`, `onnx-runtime-ep-drift-plugin`) remain standard ORT EP plugins usable inside upstream ONNX Runtime.
+- **Upstream compatibility**: First-party plugins (`nxrt-ep-cpu-plugin`, `nxrt-ep-cuda-plugin`, `nxrt-ep-drift-plugin`) remain standard ORT EP plugins usable inside upstream ONNX Runtime.
 
 ### Single Extension Discovery Entry Point (`nxrt_ep_query_extensions_v1`)
 
 Plugins that opt into nxrt-native capabilities export **one** additional C symbol alongside `CreateEpFactories`:
 
-- C header: [`crates/onnx-runtime-ep-api/include/nxrt_ep_extensions.h`](../../crates/onnx-runtime-ep-api/include/nxrt_ep_extensions.h)
-- Rust contract: `onnx_runtime_ep_api::abi::extensions` (`NxrtEpExtensionsV1`, `QueryEpExtensionsV1`)
+- C header: [`crates/nxrt-ep-api/include/nxrt_ep_extensions.h`](../../crates/nxrt-ep-api/include/nxrt_ep_extensions.h)
+- Rust contract: `nxrt_ep_api::abi::extensions` (`NxrtEpExtensionsV1`, `QueryEpExtensionsV1`)
 
 Design invariants (fail-closed):
 1. **Size & version negotiation**: The host initializes `struct_size = sizeof(NxrtEpExtensionsV1)` and `version = 1`. Mismatched `version` or truncated `struct_size` fails load immediately.
@@ -27,14 +27,14 @@ Legacy plugins and C test fixtures that do not export `nxrt_ep_query_extensions_
 
 ### Runtime Discovery for First-Party CUDA Plugin (`ONNX_GENAI_CUDA_EP_LIB`)
 
-`onnx-runtime-ep-api::abi::cuda_plugin::discover_cuda_plugin_library()` locates `libonnx_runtime_ep_cuda_plugin.so` / `onnx_runtime_ep_cuda_plugin.dll` in deterministic order:
+`nxrt-ep-api::abi::cuda_plugin::discover_cuda_plugin_library()` locates `libnxrt_ep_cuda_plugin.so` / `nxrt_ep_cuda_plugin.dll` in deterministic order:
 1. `ONNX_GENAI_CUDA_EP_LIB` (explicit full path override; fails closed if missing).
 2. Registered search roots (`set_cuda_plugin_search_paths`, e.g. installed Python wheel roots).
 3. Sibling of `current_exe()` (covers `target/{debug,release}` and colocated binary distributions).
 
 ## 2. External Memory Mechanisms (`nxmem`)
 
-External memory allocators (ordinary allocation, optional lazy virtual backing, optional shared physical prefix mapping) are orthogonal to EP graph execution and use the standalone dependency-free `nxmem` C ABI (`crates/onnx-runtime-memory-abi`, `crates/onnx-runtime-memory-host`).
+External memory allocators (ordinary allocation, optional lazy virtual backing, optional shared physical prefix mapping) are orthogonal to EP graph execution and use the standalone dependency-free `nxmem` C ABI (`crates/nxrt-memory-abi`, `crates/nxrt-memory-host`).
 
 ## 3. Retired Parallel EP ABI
 

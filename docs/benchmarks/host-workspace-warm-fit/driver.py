@@ -1,7 +1,7 @@
 import os,pathlib,subprocess,hashlib,shutil,json,statistics,math
 root=pathlib.Path('/tmp/nxrt-qmoe-workspace');os.chdir(root)
 out=pathlib.Path('/tmp/nxrt-host-warm-fit-perf')
-env=dict(os.environ,CARGO_TARGET_DIR='/tmp/nxrt-erf-nan-target',CARGO_INCREMENTAL='0',ORT_ROOT='/Users/justinc/Documents/GitHub/onnx-genai/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt')
+env=dict(os.environ,CARGO_TARGET_DIR='/tmp/nxrt-erf-nan-target',CARGO_INCREMENTAL='0',ORT_ROOT='/Users/justinc/Documents/GitHub/nxrt/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt')
 env['ONNX_GENAI_ORT_LIB']=env['ORT_ROOT']+'/lib/libonnxruntime.1.32.0.dylib'
 paths=['crates/onnx-runtime-memory-governor/src/manager.rs','crates/onnx-runtime-memory-governor/src/workspace.rs']
 candidate={p:(root/p).read_bytes() for p in paths};baseline={p:subprocess.check_output(['git','show','HEAD:'+p]) for p in paths}

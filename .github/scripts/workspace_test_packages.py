@@ -106,11 +106,11 @@ WORKFLOW_JOB_INVENTORY: dict[str, tuple[str, ...]] = {
     ),
     "publish.yml": (
         "Build nxrt (${{ matrix.name }})",
-        "Build onnx-genai-server (${{ matrix.platform.name }})",
+        "Build nxrt-server (${{ matrix.platform.name }})",
         "Publish nxrt CPU wheels to PyPI",
         "Publish nxrt sdist to PyPI",
-        "Publish onnx-genai-server sdist to PyPI",
-        "Publish onnx-genai-server wheels to PyPI",
+        "Publish nxrt-server sdist to PyPI",
+        "Publish nxrt-server wheels to PyPI",
         "publish",
     ),
     "squad-ci.yml": (
@@ -218,14 +218,14 @@ MANUAL_ONLY_WORKFLOWS: frozenset[str] = frozenset(
 DENYLIST: dict[str, str] = {
     # Benchmark crate includes CUDA/native performance entry points; benchmark
     # execution belongs in explicit perf/GPU jobs, not every PR test lane.
-    "onnx-genai-bench": "benchmark/perf crate; not a unit-test CI target",
+    "nxrt-bench": "benchmark/perf crate; not a unit-test CI target",
     # CUDA EP tests require a CUDA device. Compile coverage is handled by the
     # CUDA compile job; runtime GPU honesty is checked separately.
-    "onnx-runtime-ep-cuda": "runtime tests require a CUDA GPU",
+    "nxrt-ep-cuda": "runtime tests require a CUDA GPU",
     # PyO3 extension crates need wheel/extension-module packaging so the test
     # binary can find the generated module and runtime DLLs. Plain cargo test on
     # CI is not the right harness.
-    "onnx-runtime-python": "PyO3 extension crate requires wheel packaging/runtime DLL staging",
+    "nxrt-python": "PyO3 extension crate requires wheel packaging/runtime DLL staging",
 }
 
 # Crates the lint lane must skip, and the only kind of reason that qualifies.
@@ -236,10 +236,10 @@ DENYLIST: dict[str, str] = {
 # binary -- and restored lint coverage to 21 tested crates that had lost it for
 # a reason that did not apply. That argument was never extended to the denied
 # crates themselves, so `lint` stayed `packages - DENYLIST` and four members
-# ended up linted by nothing at all: onnx-genai-bench, onnx-runtime-ort-sys,
-# onnx-runtime-python (the single canonical Python extension).
+# ended up linted by nothing at all: nxrt-bench, nxrt-ort-sys,
+# nxrt-python (the single canonical Python extension).
 #
-# That gap is not theoretical. #2132 left `onnx-runtime-python` uncompilable on
+# That gap is not theoretical. #2132 left `nxrt-python` uncompilable on
 # every platform for 22 commits. The only job that builds it is `CUDA compile`,
 # which is not a required check: it went red on the breaking merge and did not
 # block it. Lint coverage puts that same breakage in front of `Rust quality`,
@@ -253,12 +253,12 @@ LINT_EXEMPT: dict[str, str] = {
     # `Rust quality` runner does not install. Linted by the CUDA compile job,
     # which does. Verified locally only on a box that has `nvcc`, so a local
     # pass here is not evidence about the required runner.
-    "onnx-runtime-ep-cuda": "build script requires a CUDA toolchain absent from the quality runner",
+    "nxrt-ep-cuda": "build script requires a CUDA toolchain absent from the quality runner",
     # Not a toolchain limit: 28 dead-code findings in `src/bin/compare.rs`
     # (a whole `Direct*` reporting path that nothing constructs). Tracked in
     # #2242. Remove this entry when they are resolved -- it is debt, not an
     # exemption on the merits.
-    "onnx-genai-bench": "not yet clippy-clean: dead-code backlog in src/bin/compare.rs (#2242)",
+    "nxrt-bench": "not yet clippy-clean: dead-code backlog in src/bin/compare.rs (#2242)",
 }
 
 # Packages that need the ORT-backed lane because they directly or transitively
@@ -266,13 +266,13 @@ LINT_EXEMPT: dict[str, str] = {
 # the offline lanes to keep native SDK downloads in the ORT-backed jobs.
 ORT_BACKED = frozenset(
     {
-        "onnx-genai",
-        "onnx-genai-capi",
-        "onnx-genai-cli",
-        "onnx-genai-engine",
-        "onnx-genai-ort",
-        "onnx-runtime-ort-sys",
-        "onnx-genai-server",
+        "nxrt",
+        "nxrt-genai-capi",
+        "nxrt-cli",
+        "nxrt-engine",
+        "nxrt-ort",
+        "nxrt-ort-sys",
+        "nxrt-server",
     }
 )
 
@@ -496,23 +496,56 @@ def linted_packages() -> set[str]:
     return linted
 
 
-# Explicit, shrinking allowlist of pre-existing `onnx-runtime-* -> onnx-genai-*`
+# Explicit GenAI-layer package set used to enforce the one-way
+# `runtime -> genai` prohibition after all runtime crates unified on `nxrt-*`.
+GENAI_LAYER_PACKAGES = frozenset(
+    {
+        "nxrt",
+        "nxrt-bench",
+        "nxrt-cli",
+        "nxrt-comfyui-config",
+        "nxrt-engine",
+        "nxrt-genai-capi",
+        "nxrt-kv",
+        "nxrt-metadata",
+        "nxrt-mobius",
+        "nxrt-model-io",
+        "nxrt-ort",
+        "nxrt-preprocess",
+        "nxrt-router",
+        "nxrt-runtime-config",
+        "nxrt-scheduler",
+        "nxrt-server",
+        "nxrt-fancy-regex",
+        "nxrt-llguidance",
+        "nxrt-minijinja",
+        "nxrt-minijinja-contrib",
+        "nxrt-regex-automata",
+        "nxrt-symphonia-isomp4",
+        "nxrt-symphonia-mkv",
+        "nxrt-symphonia-ogg",
+        "nxrt-tokenizers",
+        "nxrt-toktrie-hf-tokenizers",
+    }
+)
+
+# Explicit, shrinking allowlist of pre-existing `runtime -> genai`
 # dependency edges (`(crate, section, dep)`). Any new inverted runtime->genai
 # dependency is rejected by `verify()`, and stale entries must be removed as
 # each edge is retired.
 ALLOWED_RUNTIME_TO_GENAI_DEPS = frozenset(
     {
-        ("onnx-runtime-python", "dependencies", "onnx-genai-engine"),
+        ("nxrt-python", "dependencies", "nxrt-engine"),
     }
 )
 
 
 def extract_runtime_to_genai_dep_edges(metadata: dict) -> set[tuple[str, str, str]]:
-    """Extract canonical `(package, section, dep)` edges from `onnx-runtime-*` to `onnx-genai-*`.
+    """Extract canonical `(package, section, dep)` edges from runtime crates to GenAI crates.
 
     Uses Cargo's resolved metadata so target-specific dependencies and renamed
-    dependencies (`foo = { package = "onnx-genai-..." }`) are inspected by
-    canonical package name rather than raw TOML keys.
+    dependencies (`foo = { package = "..." }`) are inspected by canonical
+    package name rather than raw TOML keys.
     """
     kind_to_section = {
         None: "dependencies",
@@ -522,11 +555,11 @@ def extract_runtime_to_genai_dep_edges(metadata: dict) -> set[tuple[str, str, st
     edges: set[tuple[str, str, str]] = set()
     for package in metadata.get("packages", []):
         name = package.get("name", "")
-        if not name.startswith("onnx-runtime-"):
+        if not (name.startswith("nxrt-") and name not in GENAI_LAYER_PACKAGES):
             continue
         for dep in package.get("dependencies", []):
             dep_name = dep.get("name", "")
-            if dep_name.startswith("onnx-genai-"):
+            if dep_name in GENAI_LAYER_PACKAGES:
                 section = kind_to_section.get(dep.get("kind"), str(dep.get("kind")))
                 edges.add((name, section, dep_name))
     return edges
@@ -2993,7 +3026,7 @@ def _probe_guarded_assignment(used: bool = True) -> int:
     invocation = (
         "cargo test --locked $packages -- --test-threads=1"
         if used
-        else "cargo test --locked -p onnx-genai-cli"
+        else "cargo test --locked -p nxrt-cli"
     )
     block = "\n".join(
         [
@@ -3003,7 +3036,7 @@ def _probe_guarded_assignment(used: bool = True) -> int:
         ]
     )
     tested = packages_tested_by([block])
-    want = set(ORT_BACKED) if used else {"onnx-genai-cli"}
+    want = set(ORT_BACKED) if used else {"nxrt-cli"}
     if tested != want:
         print(
             "attribution mismatch: "
@@ -3046,23 +3079,23 @@ def _probe_clippy_generator_var(shape: str = "referenced") -> int:
         want = set(lane_packages("ort-backed"))
     elif shape == "unreferenced":
         lines = step + [
-            "          cargo clippy --locked --all-targets -p onnx-genai-cli -- -D warnings"
+            "          cargo clippy --locked --all-targets -p nxrt-cli -- -D warnings"
         ]
-        want = {"onnx-genai-cli"}
+        want = {"nxrt-cli"}
     elif shape == "prefix":
         lines = step + [
-            '          packages_extra="-p onnx-genai-cli"',
+            '          packages_extra="-p nxrt-cli"',
             "          cargo clippy --locked --all-targets $packages_extra"
-            " -p onnx-genai-cli -- -D warnings",
+            " -p nxrt-cli -- -D warnings",
         ]
-        want = {"onnx-genai-cli"}
+        want = {"nxrt-cli"}
     elif shape == "shadowed":
         lines = step + [
-            '          packages="-p onnx-genai-cli"',
+            '          packages="-p nxrt-cli"',
             "          cargo clippy --locked --all-targets $packages"
-            " -p onnx-genai-cli -- -D warnings",
+            " -p nxrt-cli -- -D warnings",
         ]
-        want = {"onnx-genai-cli"}
+        want = {"nxrt-cli"}
     elif shape == "neighbour":
         lines = step + [
             "          cargo test --locked $packages",
@@ -3150,20 +3183,20 @@ def _self_test_arms() -> tuple[int, int]:
     arms: list[tuple[str, object, dict, int, list[str]]] = [
         ("verify (control)", verify, {}, 0, []),
         (
-            "verify --simulate-missing onnx-genai-engine",
+            "verify --simulate-missing nxrt-engine",
             verify,
-            {"simulate_missing": "onnx-genai-engine"},
+            {"simulate_missing": "nxrt-engine"},
             1,
-            ["onnx-genai-engine"],
+            ["nxrt-engine"],
         ),
         (
-            "verify --simulate-unlinted onnx-runtime-ep-cpu",
+            "verify --simulate-unlinted nxrt-ep-cpu",
             verify,
-            {"simulate_unlinted": "onnx-runtime-ep-cpu"},
+            {"simulate_unlinted": "nxrt-ep-cpu"},
             1,
-            ["onnx-runtime-ep-cpu"],
+            ["nxrt-ep-cpu"],
         ),
-        # The discriminator for #2158's shape. `onnx-runtime-python` is on the
+        # The discriminator for #2158's shape. `nxrt-python` is on the
         # DENYLIST, so under the previous `unlinted = tested - linted` domain a
         # denied crate could not appear in that set no matter what: this arm
         # returned 0 and named nobody. It is the only arm here whose verdict
@@ -3171,34 +3204,34 @@ def _self_test_arms() -> tuple[int, int]:
         # a `verify` that no longer subtracts LINT_EXEMPT, the widening has
         # been reverted and four crates are silently unlinted again.
         (
-            "verify --simulate-unlinted onnx-runtime-python (a denied crate)",
+            "verify --simulate-unlinted nxrt-python (a denied crate)",
             verify,
-            {"simulate_unlinted": "onnx-runtime-python"},
+            {"simulate_unlinted": "nxrt-python"},
             1,
-            ["onnx-runtime-python"],
+            ["nxrt-python"],
         ),
         # A LINT_EXEMPT crate must *not* be demanded: exempting it is the whole
         # point, and without this arm the widened domain could quietly grow to
         # include crates the quality runner cannot build.
         (
-            "verify --simulate-unlinted onnx-genai-bench (lint-exempt)",
+            "verify --simulate-unlinted nxrt-bench (lint-exempt)",
             verify,
-            {"simulate_unlinted": "onnx-genai-bench"},
+            {"simulate_unlinted": "nxrt-bench"},
             0,
             [],
         ),
         (
-            "verify --simulate-inverted-dep onnx-runtime-session -> onnx-genai-runtime-config",
+            "verify --simulate-inverted-dep nxrt-session -> nxrt-runtime-config",
             verify,
             {
                 "simulate_inverted_dep": (
-                    "onnx-runtime-session",
+                    "nxrt-session",
                     "dependencies",
-                    "onnx-genai-runtime-config",
+                    "nxrt-runtime-config",
                 )
             },
             1,
-            ["onnx-runtime-session", "onnx-genai-runtime-config"],
+            ["nxrt-session", "nxrt-runtime-config"],
         ),
         ("verify-required-tier (control)", verify_required_tier, {}, 0, []),
         # Driven through the real entry point, not the helper: the defect this
@@ -3271,7 +3304,7 @@ def _self_test_arms() -> tuple[int, int]:
             _probe_guarded_assignment,
             {"used": False},
             0,
-            ["onnx-genai-cli"],
+            ["nxrt-cli"],
         ),
         (
             "linted_packages credits a lane the clippy call reads from a variable",
@@ -3285,21 +3318,21 @@ def _self_test_arms() -> tuple[int, int]:
             _probe_clippy_generator_var,
             {"shape": "unreferenced"},
             0,
-            ["onnx-genai-cli"],
+            ["nxrt-cli"],
         ),
         (
             "linted_packages refuses a variable whose name is only a prefix",
             _probe_clippy_generator_var,
             {"shape": "prefix"},
             0,
-            ["onnx-genai-cli"],
+            ["nxrt-cli"],
         ),
         (
             "linted_packages refuses a generator a plain assignment shadowed",
             _probe_clippy_generator_var,
             {"shape": "shadowed"},
             0,
-            ["onnx-genai-cli"],
+            ["nxrt-cli"],
         ),
         (
             "linted_packages refuses a variable assigned by the previous step",

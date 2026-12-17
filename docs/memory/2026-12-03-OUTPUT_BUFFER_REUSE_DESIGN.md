@@ -133,7 +133,7 @@ be used in preference to Option A.
 
 ## Reviewable implementation plan
 
-1. In `crates/onnx-runtime-ep-cpu/src/kernels/matmul.rs`, factor geometry and the
+1. In `crates/nxrt-ep-cpu/src/kernels/matmul.rs`, factor geometry and the
    existing batch loop into an `into` helper accepting `&mut [f32]`; retain the
    owned-vector wrapper for `matmul_dense` and fused-attention callers.
 2. Add a prepacked `into` helper and make `MatMulKernel::execute` choose it for a
@@ -144,7 +144,7 @@ be used in preference to Option A.
    existing f16/bf16/f64 cases to prove narrowing remains unchanged.  Add a test
    that a mismatched output length errors before write if the test tensor harness
    can observe it.
-4. Run `cargo test -p onnx-runtime-ep-cpu`, the numeric-regression integration
+4. Run `cargo test -p nxrt-ep-cpu`, the numeric-regression integration
    test, and the MLAS-gated MatMul tests.  No registry changes are needed; retain
    the `reg.len() == PHASE1_OPS.len() + 85` invariant.
 5. Re-run the Criterion f32 MatMul MLAS, SimdX86, and Generic rows in dedicated
@@ -157,7 +157,7 @@ The benchmark harness times full `Kernel::execute` and creates dedicated Rayon
 pools of 1 and 8 workers.  This investigation ran:
 
 ```text
-cargo bench -p onnx-runtime-ep-cpu --features mlas --bench kernels -- \
+cargo bench -p nxrt-ep-cpu --features mlas --bench kernels -- \
   'matmul/(medium|large)/mlas/f32'
 cargo test -p mlas-sys --release -- --ignored --nocapture perf_sgemm_multithread
 ```

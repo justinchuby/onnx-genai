@@ -18,7 +18,7 @@
 
 | runtime | endpoint | model | format / quantization | execution settings | status |
 |---|---|---|---|---|---|
-| onnx-genai | `http://127.0.0.1:8080/v1` | `qwen2.5-0.5b` | ONNX f32, dynamic KV cache (1.98 GB) | CPU EP; ORT default threads; onnx-genai 0.1.0 | available (qwen2.5-0.5b) |
+| nxrt | `http://127.0.0.1:8080/v1` | `qwen2.5-0.5b` | ONNX f32, dynamic KV cache (1.98 GB) | CPU EP; ORT default threads; nxrt 0.1.0 | available (qwen2.5-0.5b) |
 | Ollama (llama.cpp) | `http://127.0.0.1:11434/v1` | `qwen2.5:0.5b-q8-bench` | GGUF Q8_0 (531.1 MB) | Metal/default threads; Ollama 0.12.6 | available (qwen2.5:0.5b-q8-bench, qwen2.5:0.5b, gemma3:1b, qwen2.5:latest) |
 | LM Studio | `http://127.0.0.1:1234/v1` | `qwen2.5-0.5b-q8-bench` | same GGUF Q8_0 (531.1 MB) | llama.cpp Metal 2.24.0; GPU offload=max; context=2048; parallel=1 | available (qwen2.5-0.5b-q8-bench, bartowski/qwen2.5-0.5b-instruct, ollama/qwen2.5-0.5b-instruct, gemma-4-12b-it, text-embedding-nomic-embed-text-v1.5) |
 
@@ -35,14 +35,14 @@
 
 | prompt | prompt tokens | runtime | TTFT ms ↓ | decode tok/s ↑ | total ms ↓ | estimated prefill tok/s ↑ | output tokens |
 |---|---:|---|---:|---:|---:|---:|---:|
-| short | 59 | onnx-genai | 167.4 / 174.8 | 44.29 / 44.58 | 1588.3 / 1609.4 | 352.4 / 355.2 | 64 / 64 |
+| short | 59 | nxrt | 167.4 / 174.8 | 44.29 / 44.58 | 1588.3 / 1609.4 | 352.4 / 355.2 | 64 / 64 |
 | short | 59 | Ollama (llama.cpp) | 91.7 / 104.2 | 160.72 / 161.11 | 483.2 / 497.7 | 643.5 / 677.2 | 64 / 64 |
 | short | 59 | LM Studio | **60.1 / 62.8** | **211.43 / 215.92** | **356.2 / 359.0** | **981.0 / 1004.2** | 64 / 64 |
-| long | 858 | onnx-genai | 2441.8 / 2780.6 | 37.29 / 40.87 | 4172.4 / 4706.6 | 351.4 / 370.2 | 64 / 64 |
+| long | 858 | nxrt | 2441.8 / 2780.6 | 37.29 / 40.87 | 4172.4 / 4706.6 | 351.4 / 370.2 | 64 / 64 |
 | long | 858 | Ollama (llama.cpp) | 98.5 / 99.4 | 147.29 / 147.63 | 526.9 / 531.8 | 8708.9 / 9109.7 | 64 / 64 |
 | long | 858 | LM Studio | **66.1 / 77.9** | **212.65 / 216.65** | **362.8 / 375.0** | **12971.7 / 13550.4** | 64 / 64 |
 
-## Automatic comparison against onnx-genai
+## Automatic comparison against nxrt
 
 | prompt | competitor | TTFT | decode throughput | total latency | estimated prefill |
 |---|---|---:|---:|---:|---:|
@@ -59,13 +59,13 @@
 
 ## Verdict
 
-onnx-genai is **not faster** than either llama.cpp runtime in this baseline, and it wins no
+nxrt is **not faster** than either llama.cpp runtime in this baseline, and it wins no
 reported median metric. Its short-prompt TTFT is 82.6% higher than Ollama and 178.4% higher
 than LM Studio. Decode is 72.4% slower than Ollama and 79.0% slower than LM Studio for the
 short prompt; the long-prompt gap is 74.7% and 82.5%. Long-context TTFT is the largest
-deficit: 2.44 s for onnx-genai versus 98.5 ms for Ollama and 66.1 ms for LM Studio.
+deficit: 2.44 s for nxrt versus 98.5 ms for Ollama and 66.1 ms for LM Studio.
 
-The comparison uses the closest practical formats available today: onnx-genai's 1.98 GB
+The comparison uses the closest practical formats available today: nxrt's 1.98 GB
 f32 ONNX model versus one identical 531.1 MB Q8_0 GGUF file imported into both competitors.
 The GGUF was downloaded once through LM Studio; Ollama reused that local file when creating
 `qwen2.5:0.5b-q8-bench`. This is an honest deployment comparison rather than

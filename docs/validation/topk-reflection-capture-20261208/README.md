@@ -95,7 +95,7 @@ nxrt workspace does not consume it. Build that external plugin with:
 
 ```sh
 cargo +1.100.1 build --release --offline --manifest-path /path/to/source/rust/Cargo.toml \
-  --config 'patch.crates-io.onnx-runtime-ir.path="/path/to/nxrt/crates/onnx-runtime-ir"'
+  --config 'patch.crates-io.nxrt-ir.path="/path/to/nxrt/crates/nxrt-ir"'
 ```
 
 `qualify.py` is the exact local orchestration, with its recorded local paths.

@@ -16,8 +16,8 @@ remain outside each complete MatMulNBits projection body.
   an independent scalar decoder and verify optional zeros, odd three-block rows,
   duplicate routes, cache hit/CPU miss execution, target failure and healthy retry,
   and invalid scales even for empty row/selection batches.
-- Strict library Clippy passed for `onnx-runtime-ir`, `onnx-runtime-ep-cpu` and
-  `onnx-runtime-session` with `-D warnings`.
+- Strict library Clippy passed for `nxrt-ir`, `nxrt-ep-cpu` and
+  `nxrt-session` with `-D warnings`.
 - Changed Rust files pass rustfmt; `git diff --check` passes.
 
 The initial full-path Session filter selected zero tests. This was not counted
@@ -35,7 +35,7 @@ bodies (three passed, none ignored). The affine-only command is:
 ```sh
 NXRT_HYBRID_MOE_TEST_PLUGIN=/path/to/libonnxruntime_mlx_ep.dylib \
 NXRT_HYBRID_MOE_TEST_PROVIDER=mlx NXRT_HYBRID_MOE_TEST_DEVICE=mlx \
-cargo test -p onnx-runtime-session --lib \
+cargo test -p nxrt-session --lib \
   affine_hybrid_cache_gpu_uses_original_codes_scales_and_optional_zeros \
   -- --ignored --test-threads=1
 ```

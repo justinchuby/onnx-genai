@@ -7,7 +7,7 @@ Batty (Engine — PR #830 revision 4), Gaff (Review — evidence harness, revisi
 **Branch:** `squad/cuda-plugin-runtime` (draft PR #830, follows merged #762, #832)
 
 > **Read this first.** The situation changed on 2026-08-12: PR
-> [#832](https://github.com/justinchuby/onnx-genai/pull/832) (`2b62c6204`) was
+> [#832](https://github.com/justinchuby/nxrt/pull/832) (`2b62c6204`) was
 > merged to `main` after being **validated on a physical NVIDIA H200**. It is
 > now the authority for the CUDA EP's core execution path — including plugin-EP
 > graph execution in ORT. This document describes what #832 established and,
@@ -40,14 +40,14 @@ Batty (Engine — PR #830 revision 4), Gaff (Review — evidence harness, revisi
 | Claim | Evidence class | Where |
 |---|---|---|
 | Native CUDA EP runs a 52-layer bf16 int4 decoder with zero CPU fallback | **H200-validated** (#832) | §1 |
-| ORT loads `libonnx_runtime_ep_cuda_plugin.so` and discovers 8× `cuda_ep` H200 devices | **H200-validated** (#832) | §1 |
+| ORT loads `libnxrt_ep_cuda_plugin.so` and discovers 8× `cuda_ep` H200 devices | **H200-validated** (#832) | §1 |
 | `CreateEp` succeeds for a shared EP and reuses the factory's EP instance | **H200-validated** (#832) — session executed on-device | §2 |
 | Fused multi-node subgraph intermediates are device memory via `KernelContext_GetScratchBuffer` | **H200-validated** (#832) — single- and multi-node models produced correct on-device results | §2 |
 | `CreateEp` hands back the *same* shared instance (not a name match) | **Host-tested** falsifier for the above | §6.1 |
 | Two ORT sessions share exactly one EP instance | **Host-tested** (real ORT) | §6.2 |
 | Step-scoped kernel workspaces are served from ORT scratch, correctly aligned | **Host-tested** (real ORT + demonstrated falsifiers) | §4, §6.3 |
 | `SessionPersistent` workspaces are declined, never downgraded | **Host-tested** (real ORT + demonstrated falsifier) | §4, §6.3 |
-| Which CUDA kernels decline, and what each does about it | **Source audit** of `onnx-runtime-ep-cuda` (not a runtime measurement) | §4.1 |
+| Which CUDA kernels decline, and what each does about it | **Source audit** of `nxrt-ep-cuda` (not a runtime measurement) | §4.1 |
 | A workspace plan is computed once per (node, operand signature), not once per dispatch | **Host-tested** (real ORT counter + 10 unit falsifiers, all demonstrated red) | §4, §6.3 |
 | Workspace memory info comes from the dispatching node's own ORT **inputs**, resolved only after the zero-byte and `StepScoped` gates | **Host-tested** (compiles + ORT E2E; two placement-query falsifiers); the multi-input agreement check is **compile-verified only** — no host test produces divergent operands | §4 |
 | Fused-subgraph *intermediates* use subgraph input 0's memory info | **H200-validated as-is** (#832); **no** device guard claimed | §4 |
@@ -83,7 +83,7 @@ PR #832 ran the native CUDA EP and the ORT plugin-EP on an **NVIDIA H200**
   (integer), `MatMulNBits` (bf16 activations), `GroupQueryAttention` (bf16
   rotary cache), `SkipSimplifiedLayerNormalization` (bf16).
 
-Issue [#768](https://github.com/justinchuby/onnx-genai/issues/768) is no longer
+Issue [#768](https://github.com/justinchuby/nxrt/issues/768) is no longer
 a blanket "CUDA EP unvalidated" tracker. Its remaining scope is the items in §7.
 
 ---
@@ -444,7 +444,7 @@ unit test.
 
 ## 6. Conformance
 
-### 6.1 Vtable-level (`onnx-runtime-ep-plugin/tests/shared_gpu_conformance.rs`)
+### 6.1 Vtable-level (`nxrt-ep-plugin/tests/shared_gpu_conformance.rs`)
 
 Drives our `extern "C"` callbacks directly, using a real dlopen'd ORT only to
 build genuine `OrtValue`/`OrtMemoryDevice` objects, backed by a `MockCudaLikeEp`
@@ -459,7 +459,7 @@ This is the **CPU-runnable falsifier for #832's `CreateEp` fix** — it fails on
 any host if the shared-instance invariant or release ordering regresses. It
 proves ABI wiring and ownership; it proves nothing about CUDA.
 
-### 6.2 Real ORT end-to-end (`onnx-runtime-ep-shared-mock-plugin`)
+### 6.2 Real ORT end-to-end (`nxrt-ep-shared-mock-plugin`)
 
 A shared-EP plugin (`publish = false`) built as a real cdylib and loaded by ORT
 through the supported path:
@@ -543,7 +543,7 @@ Each mutation was reverted and the suite re-run green before committing.
 > **Stale-cdylib hazard.** `cargo test -p <pkg> --test <name>` builds the test
 > binary and the rlib but does **not** refresh the crate's `cdylib`, so an
 > integration test can silently validate a stale `.so` — this masked the first
-> falsification attempt. `onnx_runtime_ort_testkit::find_plugin_cdylib` always
+> falsification attempt. `nxrt_ort_testkit::find_plugin_cdylib` always
 > runs `cargo build -p <package>` first (memoised; `NXRT_SKIP_PLUGIN_REBUILD=1`
 > opts out), and derives the target dir, profile and `--target` triple from
 > `current_exe()` so the rebuild refreshes the artifact the test actually loads.
@@ -554,8 +554,8 @@ Each mutation was reverted and the suite re-run green before committing.
 
 ```sh
 NXRT_REQUIRE_ORT_TESTS=1 cargo test \
-  -p onnx-runtime-ep-plugin -p onnx-runtime-ep-cpu-plugin \
-  -p onnx-runtime-ep-shared-mock-plugin -p onnx-runtime-ort-testkit \
+  -p nxrt-ep-plugin -p nxrt-ep-cpu-plugin \
+  -p nxrt-ep-shared-mock-plugin -p nxrt-ort-testkit \
   --no-fail-fast
 ```
 
@@ -628,9 +628,9 @@ Everything in this list is about the PR #830 delta or was never in #832's scope:
 covers all of it in one command:
 
 ```sh
-cargo build --release -p onnx-runtime-ep-cuda-plugin --features cuda
+cargo build --release -p nxrt-ep-cuda-plugin --features cuda
 python scripts/validate_ep_workspace_h200.py \
-    --lib target/release/libonnx_runtime_ep_cuda_plugin.so \
+    --lib target/release/libnxrt_ep_cuda_plugin.so \
     --nsys --cuda-profiler-range
 ```
 
@@ -638,8 +638,8 @@ For a separate Native Session smoke test on Linux with an NVIDIA GPU, build
 the release cdylib as above, then run:
 
 ```sh
-NXRT_CUDA_PLUGIN_PATH="$PWD/target/release/libonnx_runtime_ep_cuda_plugin.so" \
-    cargo test --locked -p onnx-runtime-session --test trusted_cuda_plugin -- --ignored
+NXRT_CUDA_PLUGIN_PATH="$PWD/target/release/libnxrt_ep_cuda_plugin.so" \
+    cargo test --locked -p nxrt-session --test trusted_cuda_plugin -- --ignored
 ```
 
 Run the build and test as separate Cargo invocations without enabling the
@@ -680,7 +680,7 @@ The harness self-tests on a host with no GPU, against the CPU shared-mock
 plugin, so it can be checked before it is trusted on hardware:
 
 ```sh
-cargo build -p onnx-runtime-ep-shared-mock-plugin
+cargo build -p nxrt-ep-shared-mock-plugin
 python scripts/validate_ep_workspace_h200.py --self-test
 ```
 
@@ -726,5 +726,5 @@ no credential for. PR #830 stays **Draft** until the harness above is run there.
 
 ## 8. `prefetch_lazy_weight` — Stub Decision Record
 
-**Location:** `crates/onnx-runtime-ep-cuda/src/provider.rs`. Returns
+**Location:** `crates/nxrt-ep-cuda/src/provider.rs`. Returns
 `Ok(false)` — "no transfer enqueued". Deferred to post-Phase-2a.

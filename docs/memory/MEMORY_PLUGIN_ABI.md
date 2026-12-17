@@ -4,9 +4,9 @@ Phase 6 of the memory architecture refactor (issue #1186).
 
 A *memory plugin* is a shared library that publishes allocation **mechanisms**
 to an ONNX GenAI host. This document is the contract; the machine-readable
-version is [`nxmem_memory_abi.h`](../../crates/onnx-runtime-memory-abi/include/nxmem_memory_abi.h),
+version is [`nxmem_memory_abi.h`](../../crates/nxrt-memory-abi/include/nxmem_memory_abi.h),
 and the smallest correct implementation is
-[`minimal_plugin.c`](../../crates/onnx-runtime-memory-abi/examples/minimal_plugin.c).
+[`minimal_plugin.c`](../../crates/nxrt-memory-abi/examples/minimal_plugin.c).
 
 ## Why an ABI at all
 
@@ -22,14 +22,14 @@ plugs into the *existing* governance machinery without the governor learning
 that it is talking to a plugin at all.
 
 ```
-onnx-runtime-memory-abi        #[repr(C)] structs, vtables, versioning.
+nxrt-memory-abi        #[repr(C)] structs, vtables, versioning.
    (no dependencies)           Shared verbatim by host and plugin.
         │
-        ├── onnx-runtime-memory-host        loads a cdylib, negotiates, and
+        ├── nxrt-memory-host        loads a cdylib, negotiates, and
         │      (libloading)                 wraps its vtables in the traits
-        │                                   from onnx-runtime-memory-api
+        │                                   from nxrt-memory-api
         │
-        └── onnx-runtime-memory-testplugin  a cdylib exercising every rule,
+        └── nxrt-memory-testplugin  a cdylib exercising every rule,
                (cdylib)                     including the ones about failing
 ```
 
@@ -235,7 +235,7 @@ invites the host to unmap code that is about to run.
 
 ## Test plugin
 
-`onnx-runtime-memory-testplugin` is a `cdylib` loaded at runtime by the ABI
+`nxrt-memory-testplugin` is a `cdylib` loaded at runtime by the ABI
 tests — out-of-tree in the way that matters (`dlopen`, no workspace linking),
 in-tree in the way that does not (it lives in the repo so it is built and
 linted with everything else). It publishes twelve named mechanisms rather than

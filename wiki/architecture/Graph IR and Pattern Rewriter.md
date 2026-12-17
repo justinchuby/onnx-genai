@@ -20,11 +20,11 @@ updated: 2026-12-16
 # Graph IR and Pattern Rewriter
 
 > [!summary] 回答的问题
-> `onnx-runtime-ir` 如何通过只读视图与受控变更原语在优化期保证 SSA 图不变量不被破坏，以及各 execution provider（执行提供者，EP）如何基于同一套声明式 `Pattern` 引擎完成算子识别、子图隔离与安全重写？
+> `nxrt-ir` 如何通过只读视图与受控变更原语在优化期保证 SSA 图不变量不被破坏，以及各 execution provider（执行提供者，EP）如何基于同一套声明式 `Pattern` 引擎完成算子识别、子图隔离与安全重写？
 
 ## 一、为什么 IR 必须把“图结构不变量”收口到类型系统
 
-在 `onnx-genai` 的原生运行时中，`crates/onnx-runtime-ir` 是 loader、shape inference、optimizer、session 与所有 EP（CPU、CUDA、Drift 及插件 EP）共同依赖的纯安全 Rust（`#![forbid(unsafe_code)]`）稳定契约，参见 [[architecture/Crate Architecture]]。
+在 `nxrt` 的原生运行时中，`crates/nxrt-ir` 是 loader、shape inference、optimizer、session 与所有 EP（CPU、CUDA、Drift 及插件 EP）共同依赖的纯安全 Rust（`#![forbid(unsafe_code)]`）稳定契约，参见 [[architecture/Crate Architecture]]。
 
 图 IR 同时服务两个阶段：
 
@@ -33,7 +33,7 @@ updated: 2026-12-16
 
 如果 `Graph`、`Node` 或 `Value` 把内部集合直接暴露成 `pub` 可变字段，任何一处重写代码只要改了 `node.inputs` 却忘了同步 `value.consumers`，或者覆写了 `value.dtype` 却忘了更新推断形状/类型已知标记，就会留下悬空边、重复 SSA 输出、孤立子图或前后矛盾的推断事实——而且这类破坏往往不会在重写当下报错，而是在下游切分或内核调度阶段才以隐蔽错误爆发。
 
-因此，`onnx-runtime-ir` 采用**编译期窄句柄 + 运行期图自检**双层防护：所有跨对象拓扑变更收口到 `Graph` 的受控方法，活节点/活值只暴露无 `DerefMut` 的窄句柄以杜绝绕过 `Graph` 的字段篡改；同时由 `Graph::validate()` 在运行期兜底检测跨节点一致性（例如 `insert_node` 误用已被其他节点占用的输出 `ValueId` 时的 `DuplicateOutput`）。
+因此，`nxrt-ir` 采用**编译期窄句柄 + 运行期图自检**双层防护：所有跨对象拓扑变更收口到 `Graph` 的受控方法，活节点/活值只暴露无 `DerefMut` 的窄句柄以杜绝绕过 `Graph` 的字段篡改；同时由 `Graph::validate()` 在运行期兜底检测跨节点一致性（例如 `insert_node` 误用已被其他节点占用的输出 `ValueId` 时的 `DuplicateOutput`）。
 
 ## 二、核心对象模型与封装边界
 
@@ -53,7 +53,7 @@ flowchart TB
 
 ### 1. `Graph`：只读访问 + 集中式拓扑维护
 
-`Graph`（`crates/onnx-runtime-ir/src/graph.rs`）对所有结构字段提供只读访问器：
+`Graph`（`crates/nxrt-ir/src/graph.rs`）对所有结构字段提供只读访问器：
 
 | 访问类别 | 只读方法 | 受控变更入口 |
 |---|---|---|
@@ -64,7 +64,7 @@ flowchart TB
 | 控制流子图 | `subgraphs()`, `subgraph(owner, attr)` | `set_subgraph`（断言宿主 `NodeId` 存活，防止写入悬空子图）, `remove_subgraph` |
 
 > [!important] 关键不变量：无 `DerefMut` 的可变句柄
-> `Graph::node_mut` 返回 `NodeMut<'_>`（`crates/onnx-runtime-ir/src/node.rs`），`Graph::value_mut` 返回 `ValueMut<'_>`（`crates/onnx-runtime-ir/src/value.rs`）。两者都只实现 `Deref` 而不实现 `DerefMut`：
+> `Graph::node_mut` 返回 `NodeMut<'_>`（`crates/nxrt-ir/src/node.rs`），`Graph::value_mut` 返回 `ValueMut<'_>`（`crates/nxrt-ir/src/value.rs`）。两者都只实现 `Deref` 而不实现 `DerefMut`：
 > - 无法通过 `std::mem::swap` / `*handle = ...` 整体覆盖活节点或活值；
 > - 无法绕过 `Graph` 修改 `Node::{id, inputs, outputs}` 或 `Value::{id, producer, consumers, is_graph_input, is_graph_output}`；
 > - `Value::new` 限定为 `pub(crate)`，所有图内值必须经 `Graph::create_value*` 分配。
@@ -80,7 +80,7 @@ flowchart TB
 
 当编译器或 EP 需要把图中的一片区域单独抽出做 graph-backed compilation（图级编译）或算子融合验证时，不能靠“顺着 producer 递归猜测依赖”来凑子图——那样容易把不该卷入的外部权重、跨区复用值或控制流词法捕获悄悄拉进区域。
 
-`Graph::isolate_region(nodes, boundary, outputs)`（`crates/onnx-runtime-ir/src/graph_extraction.rs`）实现了**源图只读、边界显式声明**的区域提取：
+`Graph::isolate_region(nodes, boundary, outputs)`（`crates/nxrt-ir/src/graph_extraction.rs`）实现了**源图只读、边界显式声明**的区域提取：
 
 1. **显式边界完备性**：区域外的所有依赖——包括不可变 initializer 与嵌套控制流子图引用的 lexical captures（词法捕获）——都必须显式列入 `boundary`；遗漏任意一项或把区域内产生的值错填进 `boundary` 都会返回 `IrError::GraphExtraction`。
 2. **严格保序与拷贝成本边界**：提取后的独立 `Graph` 按调用方给定的 `boundary` 和 `outputs` 顺序暴露端口，保留原始节点属性、符号与权重引用句柄，且不修改源图。对于稠密权重，底层 `WeightRef` 只复制引用句柄而**不拷贝**大张量 payload；但实现上会先克隆整图元数据再裁剪非选中项，因此自持 `Vec` 载荷的稀疏 protobuf 权重（`SparseTensorData`）即使位于区域之外也会在裁剪前被克隆一次。
@@ -88,7 +88,7 @@ flowchart TB
 
 ## 四、声明式模式匹配与融合重写
 
-在 `onnx-runtime-ir` 中，图模式识别刻意设计为**纯只读匹配引擎**（`crates/onnx-runtime-ir/src/pattern/`），不包含常量折叠、重写突变、切分决策或任何 C++/Python 依赖；重写逻辑留在 `crates/onnx-runtime-optimizer` 与各 EP 中。
+在 `nxrt-ir` 中，图模式识别刻意设计为**纯只读匹配引擎**（`crates/nxrt-ir/src/pattern/`），不包含常量折叠、重写突变、切分决策或任何 C++/Python 依赖；重写逻辑留在 `crates/nxrt-optimizer` 与各 EP 中。
 
 ### 1. 两种前端，同一套不可变计划与执行器
 
@@ -111,14 +111,14 @@ flowchart TB
 
 | 层次 | 所在 crate | 职责 |
 |---|---|---|
-| 声明式识别 | `onnx-runtime-ir::pattern` | 编译不可变 `Pattern`，通过 `MatchSession` 校验拓扑、模式中声明的 dtype/shape/literal 约束与所选 `BoundaryPolicy`，并返回命名值/属性/子图捕获 |
-| 规则绑定与遍历锚点 | `onnx-runtime-optimizer::recognition` | `RecognitionRule::parse` / `from_pattern` 绑定目标模式与遍历锚点，供共享和私有优化 pass 复用 |
-| 可移植入口降级与标准融合（设备无关） | `onnx-runtime-optimizer::{microsoft_lowering,standard_fusion}` | `MicrosoftDomainLowering` 将 16 个等价的入口 `com.microsoft` opset-1 算子降级为标准 `ai.onnx`（opset 13–29）或 `pkg.torch.aten`（opset 1，`Inverse -> linalg_inv`）；随后 `StandardOpFusion` 将分解后的标准子图重写为标准 `ai.onnx` opset 17–29 融合算子，均由 `OptimizationLevel::All`（session 默认）与 `onnx-torch-importer` 默认启用 |
-| 重写资格校验与私有融合 | 各 EP（如 `onnx-runtime-ep-cpu`、`onnx-runtime-ep-cuda`、`onnx-runtime-ep-drift-plugin`） | 检查模式未表达的数值语义、广播/对齐、设备放置与内核能力准入，再调用 `Graph` 受控变更原语替换为私有融合算子（如 `pkg.nxrt._private` / `pkg.nxrt._private.drift`） |
+| 声明式识别 | `nxrt-ir::pattern` | 编译不可变 `Pattern`，通过 `MatchSession` 校验拓扑、模式中声明的 dtype/shape/literal 约束与所选 `BoundaryPolicy`，并返回命名值/属性/子图捕获 |
+| 规则绑定与遍历锚点 | `nxrt-optimizer::recognition` | `RecognitionRule::parse` / `from_pattern` 绑定目标模式与遍历锚点，供共享和私有优化 pass 复用 |
+| 可移植入口降级与标准融合（设备无关） | `nxrt-optimizer::{microsoft_lowering,standard_fusion}` | `MicrosoftDomainLowering` 将 16 个等价的入口 `com.microsoft` opset-1 算子降级为标准 `ai.onnx`（opset 13–29）或 `pkg.torch.aten`（opset 1，`Inverse -> linalg_inv`）；随后 `StandardOpFusion` 将分解后的标准子图重写为标准 `ai.onnx` opset 17–29 融合算子，均由 `OptimizationLevel::All`（session 默认）与 `onnx-torch-importer` 默认启用 |
+| 重写资格校验与私有融合 | 各 EP（如 `nxrt-ep-cpu`、`nxrt-ep-cuda`、`nxrt-ep-drift-plugin`） | 检查模式未表达的数值语义、广播/对齐、设备放置与内核能力准入，再调用 `Graph` 受控变更原语替换为私有融合算子（如 `pkg.nxrt._private` / `pkg.nxrt._private.drift`） |
 
 ### 4. 标准 ONNX Opset 17–29 融合（`StandardOpFusion`）
 
-与发射私有 `com.microsoft::*` contrib 算子的旧式 `OpFusion` 不同，`StandardOpFusion`（`crates/onnx-runtime-optimizer/src/standard_fusion.rs`）只发射跨 CPU / CUDA EP 原生支持的标准 `ai.onnx` 算子：
+与发射私有 `com.microsoft::*` contrib 算子的旧式 `OpFusion` 不同，`StandardOpFusion`（`crates/nxrt-optimizer/src/standard_fusion.rs`）只发射跨 CPU / CUDA EP 原生支持的标准 `ai.onnx` 算子：
 
 | 目标标准算子（`ai.onnx`） | 所需 opset | 识别模式与边界保证 |
 |---|---:|---|
@@ -130,18 +130,18 @@ flowchart TB
 | `Gelu` | 20 | 精确 `Erf`（`approximate="none"`）与 `Tanh`（`approximate="tanh"`）近似 |
 | `Swish` | 24 | `x * Sigmoid(x)` 与 `x * Sigmoid(alpha * x)` |
 
-`standard_fusion_passes()` 按固定顺序执行 `GroupedMatMulTransposeFusion -> ConstantFolding -> DeadNodeElimination -> MicrosoftDomainLowering -> StandardOpFusion -> ConstantFolding -> DeadNodeElimination`。其中 `MicrosoftDomainLowering`（`crates/onnx-runtime-optimizer/src/microsoft_lowering.rs`，详见 `docs/architecture/MICROSOFT_DOMAIN_LOWERING.md`）贯彻“`com.microsoft` 仅作入口兼容域（除 `EPContext` 外不新增/不自发射）”契约，在 EP 认领之前把等价的 `Gelu`/`FastGelu`/`BiasGelu`/`Silu`/`ScaledSiLU`/`BiasAdd`/`LayerNormalization`/`SimplifiedLayerNormalization`/`SkipLayerNormalization`/`SkipSimplifiedLayerNormalization`/`RotaryEmbedding`/`LinearAttention`/`FusedMatMul`/`FusedMatMulBias`/`FusedGemm`/`Inverse` 降级为标准 `ai.onnx`（opset 13–29）或 `pkg.torch.aten`（opset 1），并严格按精度/布局/逃逸输出守卫跳过不等价情形（例如保留 `-inf -> 0` 语义不同的 `QuickGelu` 与窄精度 FP16/BF16 融合跳连/偏置 GELU）。两者共用 `apply_default_opset_bump`：当 `StandardOpFusionConfig::allow_opset_bump` 为 `true`（默认，且受 `max_opset = Some(29)` 上限约束）时，如果原图默认域 opset 低于新发射算子的要求，pass 会升级 `graph.opset_imports[""]` 并把既有默认域节点（含继承外层 opset 的子图节点）通过 `Node.version` 钉住到升级前的原始 opset，避免改变旧算子的修订语义；当导出单一 opset 产物（如 EPContext）需要禁止升版时，可设 `allow_opset_bump: false`。
+`standard_fusion_passes()` 按固定顺序执行 `GroupedMatMulTransposeFusion -> ConstantFolding -> DeadNodeElimination -> MicrosoftDomainLowering -> StandardOpFusion -> ConstantFolding -> DeadNodeElimination`。其中 `MicrosoftDomainLowering`（`crates/nxrt-optimizer/src/microsoft_lowering.rs`，详见 `docs/architecture/MICROSOFT_DOMAIN_LOWERING.md`）贯彻“`com.microsoft` 仅作入口兼容域（除 `EPContext` 外不新增/不自发射）”契约，在 EP 认领之前把等价的 `Gelu`/`FastGelu`/`BiasGelu`/`Silu`/`ScaledSiLU`/`BiasAdd`/`LayerNormalization`/`SimplifiedLayerNormalization`/`SkipLayerNormalization`/`SkipSimplifiedLayerNormalization`/`RotaryEmbedding`/`LinearAttention`/`FusedMatMul`/`FusedMatMulBias`/`FusedGemm`/`Inverse` 降级为标准 `ai.onnx`（opset 13–29）或 `pkg.torch.aten`（opset 1），并严格按精度/布局/逃逸输出守卫跳过不等价情形（例如保留 `-inf -> 0` 语义不同的 `QuickGelu` 与窄精度 FP16/BF16 融合跳连/偏置 GELU）。两者共用 `apply_default_opset_bump`：当 `StandardOpFusionConfig::allow_opset_bump` 为 `true`（默认，且受 `max_opset = Some(29)` 上限约束）时，如果原图默认域 opset 低于新发射算子的要求，pass 会升级 `graph.opset_imports[""]` 并把既有默认域节点（含继承外层 opset 的子图节点）通过 `Node.version` 钉住到升级前的原始 opset，避免改变旧算子的修订语义；当导出单一 opset 产物（如 EPContext）需要禁止升版时，可设 `allow_opset_bump: false`。
 
 > [!tip] 区分匹配器已保证的约束与重写器独有的资格校验
 > `MatchSession::match_at` 会验证模式内声明的拓扑、dtype/shape/literal 谓词以及（在 `OrtBoundary` 下）非返回中间值不逃逸；但它**不**替代调用方的重写正确性校验——数值近似误差（如 epsilon、NaN 语义）、硬件布局/对齐与 EP 能力准入仍必须由重写 pass 的资格谓词独立把关，参见 [[execution/Execution Provider Contract]]。
 
 ## 五、相关笔记与源码证据
 
-- [[architecture/Crate Architecture]] —— `onnx-runtime-ir` 在 workspace 依赖分层中的位置
+- [[architecture/Crate Architecture]] —— `nxrt-ir` 在 workspace 依赖分层中的位置
 - [[architecture/PyTorch PT2 Pure-Rust Importer]] —— 导入阶段默认调用 `standard_fusion_passes()` 融合标准 opset 17–29 算子
 - [[execution/Execution Provider Contract]] —— EP 如何基于图 IR 声明能力并消费优化后的子图
 - [[development/Testing and Verification]] —— 图验证与重写回归测试的组织方式
-- `crates/onnx-runtime-ir/src/{graph.rs,node.rs,value.rs,graph_extraction.rs}` —— `Graph`、`NodeMut`/`ValueMut` 与 `isolate_region` 实现
-- `crates/onnx-runtime-optimizer/src/{microsoft_lowering.rs,standard_fusion.rs}` —— `MicrosoftDomainLowering`、`StandardOpFusion` 与 `standard_fusion_passes()` 实现
+- `crates/nxrt-ir/src/{graph.rs,node.rs,value.rs,graph_extraction.rs}` —— `Graph`、`NodeMut`/`ValueMut` 与 `isolate_region` 实现
+- `crates/nxrt-optimizer/src/{microsoft_lowering.rs,standard_fusion.rs}` —— `MicrosoftDomainLowering`、`StandardOpFusion` 与 `standard_fusion_passes()` 实现
 - `docs/architecture/MICROSOFT_DOMAIN_LOWERING.md` —— `com.microsoft` 入口兼容域契约与预 EP 降级表
-- `docs/architecture/IR_PATTERNS.md` —— `onnx_runtime_ir::pattern` 的完整语法、builder API 与可运行 `rustdoc` 示例
+- `docs/architecture/IR_PATTERNS.md` —— `nxrt_ir::pattern` 的完整语法、builder API 与可运行 `rustdoc` 示例

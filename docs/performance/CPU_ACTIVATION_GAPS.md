@@ -38,7 +38,7 @@ results remain historical and have not been remeasured with this command.
 ```sh
 NXRT_MM_BENCH=1 \
 NXRT_MM_BENCH_CASE=f32_1m NXRT_MM_BENCH_ITERS=31 taskset -c 8-15 \
-cargo test --release -p onnx-runtime-ep-cpu-plugin --test plugin_ort_e2e \
+cargo test --release -p nxrt-ep-cpu-plugin --test plugin_ort_e2e \
   plugin_path_ab_vs_plain_ort -- --nocapture --ignored
 ```
 
@@ -58,7 +58,7 @@ them are comparable with each other.
 *16 CGUs* and *1 CGU* are the same session-level harness
 (`plugin_path_ab_vs_plain_ort`, `intra_op = 1` on both sides, 31 interleaved
 iterations, p50 of whole-`Run`) on the same commit, differing only in whether
-`codegen-units = 1` is pinned for `onnx-runtime-ep-cpu`. That pair is a
+`codegen-units = 1` is pinned for `nxrt-ep-cpu`. That pair is a
 controlled A/B and the improvement between them is the claim: the default
 sixteen codegen units de-vectorize these loops, and the pin recovers 1.4–1.9x of
 it.
@@ -195,7 +195,7 @@ mechanism it plugged into standing: `ClaimPreference::DeferToHost`, the
 `claim_preference` / `claim_preference_node` trait methods on
 `ExecutionProvider`, and the `host_fallback_available` plumbing that switched
 the gate off under `session.disable_cpu_ep_fallback=1`. All of it is gone from
-`onnx-runtime-ep-api` and `onnx-runtime-ep-plugin`, so an EP can no longer
+`nxrt-ep-api` and `nxrt-ep-plugin`, so an EP can no longer
 decline a node it supports by overriding a default — there is no default left
 to override, and `supports_op` is the only claim-time answer. The
 `session.disable_cpu_ep_fallback` special case went with it: the gate it
@@ -213,7 +213,7 @@ must leave the counter at zero, which is what keeps the assertion non-vacuous.
 
 **Filter 2 — the shape table.** Drops any claim containing a node whose
 `ShapeInference::for_node` returns `Declined`
-(`onnx-runtime-ep-plugin/src/ep.rs`). That table matches on op name and ends in
+(`nxrt-ep-plugin/src/ep.rs`). That table matches on op name and ends in
 `_ => Declined`, so **an op the CPU EP registers a kernel for, but which is
 absent from the table, is silently handed to ORT** — whatever `supports_op`
 answers. This is the same mechanism that made the `com.microsoft` activations
@@ -252,7 +252,7 @@ silent: the ops map to `FLOAT_DTYPES`, but `RotaryEmbedding`'s `position_ids` is
 int64 and `GroupQueryAttention`'s `seqlens_k` / `total_sequence_length` are
 int32, so the integer slots failed the float test and **both ops were handed to
 ORT on every real session** while every pure-Rust test passed.
-`input_dtype_constraints_for_op` (`onnx-runtime-ep-cpu/src/kernels/mod.rs`) now
+`input_dtype_constraints_for_op` (`nxrt-ep-cpu/src/kernels/mod.rs`) now
 carries per-slot tables for `RotaryEmbedding` in both domains — their slot
 orders differ — plus `GroupQueryAttention` (including `position_ids` at slot
 **9**, which a first pass missed because it only listed the two slots the
@@ -303,7 +303,7 @@ recovered ops against ORT's own kernels rather than only checking placement.
 
 **64 registered ops remain in the shape-table gap.** The list is not prose: it is asserted
 exactly by `every_registered_op_has_a_shape_rule_or_is_a_known_gap`
-(`crates/onnx-runtime-ep-cpu-plugin/tests/shape_inference_coverage.rs`), which
+(`crates/nxrt-ep-cpu-plugin/tests/shape_inference_coverage.rs`), which
 enumerates `OpRegistry::keys()` — the same set `supports_op` consults — and
 fails if an op is registered without a shape rule *or* a shape rule is added
 without updating the list. Read that test for the current contents; the summary

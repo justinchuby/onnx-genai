@@ -1,8 +1,8 @@
 //! # `onnx-torch-importer`
 //!
 //! Pure, safe Rust importer for PyTorch 2.15 PT2 archives (`.pt2`) directly into
-//! [`onnx_runtime_ir::Graph`], [`onnx_runtime_session::InferenceSession`], and
-//! [`onnx_genai_metadata::InferenceMetadata`] — with zero Python or `libtorch` runtime
+//! [`nxrt_ir::Graph`], [`nxrt_session::InferenceSession`], and
+//! [`nxrt_metadata::InferenceMetadata`] — with zero Python or `libtorch` runtime
 //! dependencies.
 //!
 //! ## Pipeline
@@ -22,12 +22,12 @@
 //!    model-local `FunctionProto` fallbacks for matrix decompositions) with PyTorch dtype
 //!    promotion semantics, collecting all unsupported ops across the graph in one actionable
 //!    diagnostic.
-//! 5. **Shape Inference & Optimization**: Runs `onnx-runtime-shape-inference`
+//! 5. **Shape Inference & Optimization**: Runs `nxrt-shape-inference`
 //!    (`native_runtime_registry`, `MergePolicy::Permissive`) and optional `ConstantFolding` +
-//!    `DeadNodeElimination` via `onnx-runtime-optimizer`.
+//!    `DeadNodeElimination` via `nxrt-optimizer`.
 //! 6. **Stateful Metadata Synthesis** ([`metadata`]): For stateful models (or whenever requested),
-//!    emits canonical [`onnx_genai_metadata::InferenceMetadata`] validated through
-//!    [`onnx_genai_metadata::parse_metadata_json`].
+//!    emits canonical [`nxrt_metadata::InferenceMetadata`] validated through
+//!    [`nxrt_metadata::parse_metadata_json`].
 
 #![forbid(unsafe_code)]
 
@@ -45,12 +45,12 @@ use std::io::{Read, Seek};
 use std::path::Path;
 use std::sync::Arc;
 
-use onnx_genai_metadata::InferenceMetadata;
-use onnx_runtime_ir::graph_rewrite::PassContext;
-use onnx_runtime_ir::{Graph, TensorData, WeightRef};
-use onnx_runtime_loader::{Model, ModelMetadata, WeightStore, write_model};
-use onnx_runtime_optimizer::{default_passes, run_passes, standard_fusion_passes};
-use onnx_runtime_shape_inference::{InferenceRegistry, MergePolicy};
+use nxrt_ir::graph_rewrite::PassContext;
+use nxrt_ir::{Graph, TensorData, WeightRef};
+use nxrt_loader::{Model, ModelMetadata, WeightStore, write_model};
+use nxrt_metadata::InferenceMetadata;
+use nxrt_optimizer::{default_passes, run_passes, standard_fusion_passes};
+use nxrt_shape_inference::{InferenceRegistry, MergePolicy};
 
 /// Default ONNX IR version emitted by `onnx-torch-importer` (IR version 14).
 pub const DEFAULT_IMPORT_IR_VERSION: i64 = 14;
@@ -83,7 +83,7 @@ pub struct ImportOptions {
     /// Specific model name to import from a multi-model `.pt2` archive (`models/<name>.json`).
     /// When `None`, selects the sole model or `"model"`.
     pub model_name: Option<String>,
-    /// Run `onnx-runtime-shape-inference` after lowering (default: `true`).
+    /// Run `nxrt-shape-inference` after lowering (default: `true`).
     pub run_shape_inference: bool,
     /// Run `ConstantFolding` + `DeadNodeElimination` (and [`Self::fuse_standard_ops`] when
     /// enabled) after shape inference (default: `true`).
@@ -144,14 +144,14 @@ pub struct ImportedProgram {
 }
 
 impl ImportedProgram {
-    /// Build an [`onnx_runtime_session::SessionBuilder`] bound directly to the imported graph
+    /// Build an [`nxrt_session::SessionBuilder`] bound directly to the imported graph
     /// and weights without writing an intermediate `.onnx` file.
     #[cfg(feature = "session")]
-    pub fn into_session_builder(self) -> onnx_runtime_session::SessionBuilder {
-        onnx_runtime_session::InferenceSession::builder().model_graph(self.graph, self.weights)
+    pub fn into_session_builder(self) -> nxrt_session::SessionBuilder {
+        nxrt_session::InferenceSession::builder().model_graph(self.graph, self.weights)
     }
 
-    /// Borrow this imported program as an [`onnx_runtime_loader::Model`] ready for serialization.
+    /// Borrow this imported program as an [`nxrt_loader::Model`] ready for serialization.
     pub fn to_onnx_model(&self) -> Model<'_> {
         let mut meta = ModelMetadata {
             ir_version: self.graph.ir_version.unwrap_or(DEFAULT_IMPORT_IR_VERSION),
@@ -162,7 +162,7 @@ impl ImportedProgram {
         };
         if let Some(json) = &self.metadata_json {
             meta.metadata_props
-                .push(("onnx_genai.inference_metadata".to_string(), json.clone()));
+                .push(("nxrt.inference_metadata".to_string(), json.clone()));
         }
         Model::new(&self.graph)
             .with_metadata(meta)

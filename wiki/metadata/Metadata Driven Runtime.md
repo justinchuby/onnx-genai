@@ -10,7 +10,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-17
-updated: 2026-12-16
+updated: 2026-12-17
 ---
 
 # Metadata Driven Runtime
@@ -29,7 +29,7 @@ updated: 2026-12-16
 - token/embedding 输入与 logits/hidden 输出;
 - KV 与递归状态(recurrent state)的所有权;
 - attention/KV 的几何结构与轴;
-- tokenizer/chat-template 行为;
+- tokenizer/chat-template 行为，以及多模态工作流输入级的模型自定义 Jinja `prompt_template`（`WorkflowInput::prompt_template`，限定挂载于 `prompt_tokens` / `negative_prompt_tokens` 且必须非空，使图像/视频/音频/动作工作流无需在服务器硬编码模型族提示包装）;
 - 图像/音频预处理程序;
 - 生成默认值与约束;
 - 投机式(speculative)proposer 契约;
@@ -87,7 +87,7 @@ Tensor 端口名称是数据,而非语义。解析应优先:
 
 ## Schema、统一 v1 契约与扩展演化
 
-`onnx-genai-metadata` 提供带类型的 Rust 结构、校验以及确定性的 JSON Schema
+`nxrt-metadata` 提供带类型的 Rust 结构、校验以及确定性的 JSON Schema
 生成。推理元数据采用**统一的 `v1` 核心契约**：发射端统一写入
 `SCHEMA_VERSION = "v1"`，读取端在交给 `serde` 反序列化之前先由
 `version::gate()` 与 `version::normalize()` 校验并规范化（缺省或字符串形式的
@@ -114,7 +114,7 @@ proposer 等）携带各自独立的标识符与版本，而不再通过递增�
 
 ## 形式化来源
 
-- [`onnx-genai-metadata`](../../crates/onnx-genai-metadata/src/lib.rs)
+- [`nxrt-metadata`](../../crates/nxrt-metadata/src/lib.rs)
 - [`MODEL_METADATA.md`](../../docs/genai/MODEL_METADATA.md)
 - [`MODEL_PACKAGE.md`](../../docs/genai/MODEL_PACKAGE.md)
 - [`RULES.md`](../../RULES.md)

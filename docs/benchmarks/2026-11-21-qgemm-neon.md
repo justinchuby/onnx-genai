@@ -65,7 +65,7 @@ exploratory run using that old harness is invalid evidence and is not included.
 First prove the selector exists:
 
 ```sh
-cargo test -p onnx-runtime-ep-cpu --release --lib bench_qgemm_ab -- --list
+cargo test -p nxrt-ep-cpu --release --lib bench_qgemm_ab -- --list
 ```
 
 Hold the host measurement lock for the complete sweep. On Linux use
@@ -78,11 +78,11 @@ prebuilt location and did not select a different arithmetic backend.
 QGEMM_AB_ITERS=21 QGEMM_AB_THREADS=1,4 \
 QGEMM_AB_TYPES=u8xu8,u8xi8,i8xu8,i8xi8 \
 QGEMM_AB_SHAPES=1x513x257,2x513x257,3x513x257,4x513x257,9x513x257,16x2048x2048,128x2048x2048 \
-cargo test -p onnx-runtime-ep-cpu --release --lib bench_qgemm_ab -- --ignored --nocapture
+cargo test -p nxrt-ep-cpu --release --lib bench_qgemm_ab -- --ignored --nocapture
 
 QGEMM_AB_ITERS=21 QGEMM_AB_THREADS=1,4 QGEMM_AB_TYPES=u8xu8 \
 QGEMM_AB_SHAPES=1x2048x2048,4x5120x5120,128x5120x5120,128x1024x14336 \
-cargo test -p onnx-runtime-ep-cpu --release --lib bench_qgemm_ab -- --ignored --nocapture
+cargo test -p nxrt-ep-cpu --release --lib bench_qgemm_ab -- --ignored --nocapture
 ```
 
 Correctness checks cover all byte signedness combinations, ragged row/column

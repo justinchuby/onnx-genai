@@ -1,8 +1,8 @@
 import os,subprocess,pathlib,sys
 os.chdir('/tmp/nxrt-cpu-float-unaligned')
-env=dict(os.environ,CARGO_TARGET_DIR='/tmp/nxrt-erf-nan-target',CARGO_INCREMENTAL='0',ORT_ROOT='/Users/justinc/Documents/GitHub/onnx-genai/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt')
+env=dict(os.environ,CARGO_TARGET_DIR='/tmp/nxrt-erf-nan-target',CARGO_INCREMENTAL='0',ORT_ROOT='/Users/justinc/Documents/GitHub/nxrt/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt')
 out=pathlib.Path('/tmp/nxrt-shared-view-validation');out.mkdir(exist_ok=True)
-commands=[('native',['test','-p','onnx-runtime-ep-cpu','--lib']),('session',['test','-p','onnx-runtime-session','--lib']),('mlas',['test','-p','onnx-runtime-ep-cpu','--features','mlas','--lib']),('clippy',['clippy','-p','onnx-runtime-ep-cpu','-p','onnx-runtime-session','--all-targets','--','-D','warnings']),('mlas-clippy',['clippy','-p','onnx-runtime-ep-cpu','--features','mlas','--all-targets','--','-D','warnings'])]
+commands=[('native',['test','-p','nxrt-ep-cpu','--lib']),('session',['test','-p','nxrt-session','--lib']),('mlas',['test','-p','nxrt-ep-cpu','--features','mlas','--lib']),('clippy',['clippy','-p','nxrt-ep-cpu','-p','nxrt-session','--all-targets','--','-D','warnings']),('mlas-clippy',['clippy','-p','nxrt-ep-cpu','--features','mlas','--all-targets','--','-D','warnings'])]
 for name,args in commands:
  print(name,flush=True)
  with (out/f'{name}.log').open('w') as log:r=subprocess.run(['cargo','--offline',*args],env=env,stdout=log,stderr=subprocess.STDOUT)

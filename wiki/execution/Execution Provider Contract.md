@@ -19,7 +19,7 @@ updated: 2026-08-19
 > 一个 execution provider 必须向原生运行时承诺什么?哪些职责应留在 EP 之外?
 
 execution provider(执行提供者,EP)把图节点转化为针对某一类设备的可执行 kernel。
-共享契约位于 `onnx-runtime-ep-api`;CPU、CUDA 与动态 provider 的差别在于实现,而不
+共享契约位于 `nxrt-ep-api`;CPU、CUDA 与动态 provider 的差别在于实现,而不
 在于 session 的概念模型。
 
 ## 核心生命周期
@@ -128,9 +128,9 @@ EP 不应决定:
 
 ## 正式来源
 
-- [`onnx-runtime-ep-api`](../../crates/onnx-runtime-ep-api/src/lib.rs)
-- [`ExecutionProvider`](../../crates/onnx-runtime-ep-api/src/provider.rs)
-- [`Kernel`](../../crates/onnx-runtime-ep-api/src/kernel.rs)
+- [`nxrt-ep-api`](../../crates/nxrt-ep-api/src/lib.rs)
+- [`ExecutionProvider`](../../crates/nxrt-ep-api/src/provider.rs)
+- [`Kernel`](../../crates/nxrt-ep-api/src/kernel.rs)
 - [`EP_CONFORMANCE.md`](../../docs/execution/EP_CONFORMANCE.md)
 - [`NXRT_ABI.md`](../../docs/architecture/NXRT_ABI.md)
 

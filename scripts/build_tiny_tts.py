@@ -216,7 +216,7 @@ def build_decoder(path: Path) -> None:
         name="tiny_tts_decoder",
     )
     save_model(
-        ir.Model(graph, ir_version=8, producer_name="onnx-genai tiny-tts fixture"),
+        ir.Model(graph, ir_version=8, producer_name="nxrt tiny-tts fixture"),
         path,
     )
 
@@ -261,7 +261,7 @@ def build_vocoder(path: Path) -> None:
         name="tiny_tts_vocoder",
     )
     save_model(
-        ir.Model(graph, ir_version=8, producer_name="onnx-genai tiny-tts fixture"),
+        ir.Model(graph, ir_version=8, producer_name="nxrt tiny-tts fixture"),
         path,
     )
 

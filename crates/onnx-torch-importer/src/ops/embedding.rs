@@ -1,6 +1,6 @@
 //! Lowering for ATen embedding ops (ported from `torch-onnx/_torchlib/ops/embedding.py`).
 
-use onnx_runtime_ir::{DataType, ValueId};
+use nxrt_ir::{DataType, ValueId};
 
 use super::{DispatchOutcome, LoweringCtx};
 use crate::error::Result;

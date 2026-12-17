@@ -6,7 +6,7 @@ where every failure in this area has actually lived. This page records the
 run that closes it, and how to reproduce it.
 
 The gate is
-`crates/onnx-genai-engine/tests/chained_speculative_real_evidence.rs`, driven by
+`crates/nxrt-engine/tests/chained_speculative_real_evidence.rs`, driven by
 the package-agnostic harness in `tests/common/real_workflow.rs`. Nothing in
 either knows a model: geometry is read from the package's declared contracts and
 its graphs' own static dimensions, never written down.
@@ -57,7 +57,7 @@ export ONNX_GENAI_REQUIRE_SPECULATIVE_EVIDENCE=1
 export ONNX_GENAI_CHAINED_WORKFLOW_PACKAGE=<composite package dir>
 export ONNX_GENAI_SPECULATIVE_TARGET_PACKAGE=<target-only package dir>
 
-cargo test -p onnx-genai-engine --features native-cuda \
+cargo test -p nxrt-engine --features native-cuda \
   --test chained_speculative_real_evidence -- --nocapture
 ```
 

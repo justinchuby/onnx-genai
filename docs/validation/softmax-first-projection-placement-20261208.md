@@ -19,14 +19,14 @@ migrated and the former private helper removed.
 
 ## Validation
 
-- `cargo test -p onnx-runtime-session --test affine_moe -- --test-threads=1`:
+- `cargo test -p nxrt-session --test affine_moe -- --test-threads=1`:
   26 passed, none ignored. Includes ordinary whole-fusion/source reload,
   affine/packed/mixed preservation, source observability and routing guards,
   non-exportable geometry, dynamic/empty/non-finite inputs and complete control
   flow graph claiming. The numeric projection test exposes the whole Exp as an
   additional output, preventing subsequent ordinary CPU preparation from
   re-fusing the graph and comparing the activation itself against the source.
-- `cargo test -p onnx-runtime-session --lib cache_selection:: -- --test-threads=1`:
+- `cargo test -p nxrt-session --lib cache_selection:: -- --test-threads=1`:
   20 passed, 4 hardware-only tests ignored. New standard-graph tests verify one
   Softmax/TopK/Exp/ReduceSum and two original affine projections; actual target
   calls, cache hit/CPU miss splitting, zero/non-finite probabilities, target
@@ -49,7 +49,7 @@ assert zero target calls. Larger flattened down batches exercise cache bypass.
 ```sh
 NXRT_HYBRID_MOE_TEST_PLUGIN=/path/to/libonnxruntime_mlx_ep.dylib \
 NXRT_HYBRID_MOE_TEST_PROVIDER=mlx NXRT_HYBRID_MOE_TEST_DEVICE=mlx \
-cargo test -p onnx-runtime-session --lib cache_selection:: \
+cargo test -p nxrt-session --lib cache_selection:: \
   -- --ignored --test-threads=1
 ```
 

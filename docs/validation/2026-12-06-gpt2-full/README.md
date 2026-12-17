@@ -15,8 +15,8 @@ The compiled graph still has 48 DequantizePacked plus 48 FusedMatMulBias nodes, 
 Use the source revisions and asset hashes in `download-source.json`; weights and tokenizer assets are not copied into this repository. The actual Native CPU-only build commands were:
 
 ```sh
-cargo +1.98.0 build --locked --offline -j1 -p onnx-genai-cli --no-default-features --features native-backend --bin onnx-genai
-cargo +1.98.0 build --locked --offline -j1 -p onnx-genai-engine --no-default-features --features native-backend --example native_checkpoint_probe
+cargo +1.98.0 build --locked --offline -j1 -p nxrt-cli --no-default-features --features native-backend --bin onnx-genai
+cargo +1.98.0 build --locked --offline -j1 -p nxrt-engine --no-default-features --features native-backend --example native_checkpoint_probe
 ```
 
 Run the probe against the original model with a fresh output prefix, conservative 4 GiB backing admission and context 64:

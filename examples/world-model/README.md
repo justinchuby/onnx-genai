@@ -1,7 +1,7 @@
 # Omnimodal World Model Studio
 
 [`index.html`](index.html) is a self-contained browser UI (no framework, build
-step, CDN, or stored credentials) for driving `onnx-genai-server` across every
+step, CDN, or stored credentials) for driving `nxrt-server` across every
 world-model and multimodal API route:
 
 | Tab | Route(s) | Ecosystem | Modalities |
@@ -14,11 +14,11 @@ world-model and multimodal API route:
 
 ## Launch
 
-1. Start `onnx-genai-server` pointing at an exported omnimodal package (for
+1. Start `nxrt-server` pointing at an exported omnimodal package (for
    example an exported `nvidia/Cosmos3-Nano` package from `onnxruntime/mobius`):
 
    ```bash
-   cargo run --release -p onnx-genai-server -- \
+   cargo run --release -p nxrt-server -- \
      /path/to/cosmos3-nano-onnx --backend native --device cpu \
      --addr 127.0.0.1:8080 --model-id cosmos3-nano
    ```

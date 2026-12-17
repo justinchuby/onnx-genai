@@ -1,6 +1,6 @@
-"""Numeric parity: onnx-genai's EulerSchedule vs diffusers EulerDiscreteScheduler.
+"""Numeric parity: nxrt's EulerSchedule vs diffusers EulerDiscreteScheduler.
 
-Replicates the exact Rust formulas (crates/onnx-genai-engine/src/pipeline.rs
+Replicates the exact Rust formulas (crates/nxrt-engine/src/pipeline.rs
 `EulerSchedule`) in Python and drives both schedulers through an identical
 multi-step denoise loop with a fixed pseudo-model, then asserts the final latents
 match to floating-point tolerance.
@@ -74,7 +74,7 @@ def main():
         eps = pseudo_model(scaled)
         ref_lat = ref.step(eps, t, ref_lat).prev_sample
 
-    # --- onnx-genai port ---
+    # --- nxrt port ---
     sigmas = rust_sigmas(NUM_TRAIN, BETA_START, BETA_END, NUM_STEPS)
     my_lat = noise.clone() * sigmas[0]  # init_noise_sigma == sigmas[0]
     for step in range(NUM_STEPS):
@@ -90,7 +90,7 @@ def main():
     lat_diff = float((ref_lat - my_lat).abs().max())
 
     print(f"diffusers sigmas: {ref_sigmas}")
-    print(f"onnx-genai sigmas: {my_sigmas}")
+    print(f"nxrt sigmas: {my_sigmas}")
     print(f"init_noise_sigma  ref={float(ref.init_noise_sigma):.6f}  ours={sigmas[0]:.6f}")
     print(f"max |Δsigma|   = {sig_diff:.3e}")
     print(f"max |Δlatent|  = {lat_diff:.3e}")
@@ -99,7 +99,7 @@ def main():
     # ~1e-5 relative rounding gap on sigmas (~O(10)) is expected and harmless.
     assert sig_diff < 1e-4, f"sigma schedule mismatch: {sig_diff}"
     assert lat_diff < 1e-4, f"latent mismatch: {lat_diff}"
-    print("\nPARITY OK: onnx-genai Euler matches diffusers EulerDiscreteScheduler")
+    print("\nPARITY OK: nxrt Euler matches diffusers EulerDiscreteScheduler")
 
 
 if __name__ == "__main__":

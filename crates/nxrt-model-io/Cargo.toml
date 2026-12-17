@@ -1,0 +1,33 @@
+[package]
+name = "nxrt-model-io"
+description = "Backend-neutral model text and workflow I/O contracts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+[features]
+default = []
+cuda = ["dep:libloading", "dep:nxrt-cuda-version-guard"]
+[dependencies]
+tracing = { workspace = true }
+onnx-model-package = { workspace = true }
+onnx-std = { workspace = true }
+nxrt-ir = { workspace = true }
+libloading = { workspace = true, optional = true }
+nxrt-cuda-version-guard = { path = "../nxrt-cuda-version-guard", version = "=0.1.0-dev.6", optional = true }
+half = { workspace = true, features = ["use-intrinsics"] }
+minijinja = { workspace = true, features = ["json", "preserve_order", "fuel", "serde", "unstable_machinery"] }
+minijinja-contrib = { workspace = true, features = ["pycompat"] }
+nxrt-metadata = { workspace = true }
+nxrt-loader = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokenizers = { workspace = true }
+[dev-dependencies]
+nxrt-memory-api = { workspace = true }
+prost = { workspace = true }
+serde_yaml = { workspace = true }
+tempfile = "3"
+[lints]
+workspace = true

@@ -1,6 +1,6 @@
 # Native Einsum semantic and planning contract
 
-`onnx-runtime-ir::EinsumPlan` is the typed, execution-provider-neutral
+`nxrt-ir::EinsumPlan` is the typed, execution-provider-neutral
 contract for ONNX `Einsum`. `EinsumShapePlan` is the corresponding shape-only
 contract for factories that do not receive dtypes. Both carry an explicit
 `EinsumSchema` proof; model-facing paths resolve that proof from the effective

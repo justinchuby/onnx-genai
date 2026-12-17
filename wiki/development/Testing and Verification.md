@@ -89,20 +89,20 @@ Add all tightly coupled crates to one invocation when the runner supports it:
 
 ```bash
 cargo test --locked \
-  -p onnx-runtime-memory \
-  -p onnx-runtime-memory-governor
+  -p nxrt-memory \
+  -p nxrt-memory-governor
 ```
 
 > [!warning] workspace 不是一套可移植的测试集
 > 不要随意用裸的 `cargo test --workspace` 替换 CI 中显式的包选择。部分成员需要
-> 额外的宿主原生工具链或依赖（例如 `onnx-runtime-ort-sys` 依赖 `libclang` 基于
+> 额外的宿主原生工具链或依赖（例如 `nxrt-ort-sys` 依赖 `libclang` 基于
 > 仓库内头文件生成绑定，部分原生 crate 还会构建 C/C++ 依赖）。权威的离线包集合由
 > `.github/scripts/workspace_test_packages.py` 生成。
 
 裸的 `cargo build` 和 `cargo test` 使用 workspace 的 `default-members`。这仍然
 比大多数代码改动所需的范围更广。请优先使用定向的包。
 
-`onnx-runtime-ep-cpu` 不再依赖 vendored MLAS，默认启用全部算子组（`full`）；若
+`nxrt-ep-cpu` 不再依赖 vendored MLAS，默认启用全部算子组（`full`）；若
 需要验证最小算子集裁剪，可使用 `--no-default-features` 并按需开启
 `ops-core` / `ops-transformer` / `ops-cnn` 等能力组。
 
@@ -130,9 +130,9 @@ later`)。只有 cargo 知道每个包声明的 edition,因此按包驱动检查
 
 ```bash
 # 只检查你改动过的包(Windows 安全):
-cargo fmt -p onnx-runtime-memory -- --check
+cargo fmt -p nxrt-memory -- --check
 # 对同一批包应用修复:
-cargo fmt -p onnx-runtime-memory
+cargo fmt -p nxrt-memory
 ```
 
 本地的 pre-commit 闸门正是把这套流程自动化了。安装一次即可:
@@ -158,9 +158,9 @@ feature 边界:
 
 ```bash
 cargo check --locked \
-  -p onnx-runtime-ep-cuda \
-  -p onnx-runtime-python \
-  --features onnx-runtime-python/cuda
+  -p nxrt-ep-cuda \
+  -p nxrt-python \
+  --features nxrt-python/cuda
 ```
 
 本仓库的 CUDA crate 使用动态加载。Linux 和 Windows CI 可以在没有 CUDA
@@ -210,7 +210,7 @@ issue #1875 之下先后需要四个 PR 才收干净(#1881、#1911、#1920、#19
    更危险:通道是绿的,而它绿是因为测试不在那里。需要 feature 的应当是**辅助
    函数**,用双分支 shim 包起来——两个分支同名同签名,测试本身及其调用点在两种
    配置下都原样保留(取自
-   `crates/onnx-runtime-cuda-memory/tests/vmm_release_quarantine_gpu.rs`):
+   `crates/nxrt-cuda-memory/tests/vmm_release_quarantine_gpu.rs`):
 
    ```rust
    #[cfg(feature = "gpu-tests")]
@@ -303,10 +303,10 @@ trace,并通过 [[contracts/Formal Verification with TLA+]] 中描述的独立�
 
 这不是理论问题。#1982 把一个失败的 `shape_dispatch_gate` 合进了 `main`,两个
 required 检查全绿;唯一变红的是 advisory 的 `CLI ORT`。当时
-`onnx-genai`、`-capi`、`-cli`、`-engine`、`-ort`、`-server` 这六个 crate 的测试
+`nxrt`、`-capi`、`-cli`、`-engine`、`-ort`、`-server` 这六个 crate 的测试
 不被任何 required 通道执行:`Fast` 的包集合按定义是**整个 workspace 减去**这
-六个(当时会触发 ORT 绑定 crate——现 `onnx-runtime-ort-sys`——的 ORT 下载),而 `Rust quality` 原有的
-三个 `cargo test` 步骤全是 `-p onnx-runtime-ep-cpu`。见 #2015。
+六个(当时会触发 ORT 绑定 crate——现 `nxrt-ort-sys`——的 ORT 下载),而 `Rust quality` 原有的
+三个 `cargo test` 步骤全是 `-p nxrt-ep-cpu`。见 #2015。
 
 上一节那句话在这里的推论是:**一条不能拦住合并的检查,和一条没人及时读的
 检查,失效方式相同**——只是前者更隐蔽,因为它的输出确实存在,只是没有约束力。
@@ -389,10 +389,10 @@ ruleset 里**去掉**一个 required 检查则从仓库内部看不见——这�
 优先使用精确、可复现的陈述:
 
 ```text
-cargo test --locked -p onnx-runtime-memory-governor
+cargo test --locked -p nxrt-memory-governor
 64 passed; 0 failed
 
-cargo check --locked -p onnx-runtime-ep-cuda --features cuda
+cargo check --locked -p nxrt-ep-cuda --features cuda
 compile-only; no GPU runtime exercised
 ```
 

@@ -8,15 +8,15 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-17
-updated: 2026-12-16
+updated: 2026-12-17
 ---
 
-# onnx-genai Wiki
+# nxrt Wiki
 
 本目录是一个兼容 Obsidian 的知识库,收录解释性笔记、学习路径,以及实现概念之间的
 关联。它**不替代** `docs/` 下的规范、实测证据与已接受的设计文档。
 
-发布后的读者请从 [[index|onnx-genai Knowledge Base]] 开始。
+发布后的读者请从 [[index|nxrt Knowledge Base]] 开始。
 
 笔记只在这里编辑。站点由
 [justinchuby/onnx-genai-wiki](https://github.com/justinchuby/onnx-genai-wiki)
@@ -49,6 +49,7 @@ updated: 2026-12-16
 - **CPU EP:** [[execution/CPU Execution Provider]]
 - **CUDA EP:** [[execution/CUDA Execution Provider]]
 - **Drift EP:** [[execution/Drift Execution Provider]]
+- **QNN EP 与异构 NPU 调度:** [[execution/QNN Execution Provider and Heterogeneous NPU Placement]]
 - **插件 EP:** [[execution/Plugin Execution Providers]]
 - **动态 CUDA 插件:** [[execution/Dynamic CUDA Plugin Architecture]]
 - **内存:** [[memory/Memory Management for Beginners]]
@@ -56,6 +57,7 @@ updated: 2026-12-16
 - **两层 KV 前缀缓存:** [[memory/Tiered KV Prefix Cache]]
 - **MoE 路由倾斜:** [[memory/MoE Router Skew and Always-On Experts]]
 - **对话模板:** [[prompting/Chat Templates]]
+- **工具调用协议与方言:** [[prompting/Tool-Call Protocols and Dialects]]
 - **追踪:** [[observability/Tracing and Profiling]]
 - **性能工程:** [[performance/Performance Engineering Playbook]]
 - **分块 prefill:** [[performance/Chunked Prefill]]

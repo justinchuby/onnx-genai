@@ -71,7 +71,7 @@ Full distributions, compiler/feature data, executable and source SHA-256 hashes,
 Acquire the shared host scheduling lock used by the other sessions, then run:
 
 ```sh
-RAYON_NUM_THREADS=4 cargo test --release -p onnx-runtime-ep-cpu --lib \
+RAYON_NUM_THREADS=4 cargo test --release -p nxrt-ep-cpu --lib \
   kernels::grouped_matmul::packed::tests::snapshot_tiles_cpu_release_ab \
   -- --exact --ignored --nocapture --test-threads=1
 ```

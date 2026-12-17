@@ -147,8 +147,8 @@ class TokenizerDistributionBoundaryTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.root.joinpath("Cargo.toml").write_text(
             (fixtures.ROOT / "Cargo.toml").read_text(encoding="utf-8"), encoding="utf-8")
-        source = fixtures.ROOT / "crates/onnx-genai-tokenizers"
-        self.crate = self.root / "crates/onnx-genai-tokenizers"
+        source = fixtures.ROOT / "crates/nxrt-tokenizers"
+        self.crate = self.root / "crates/nxrt-tokenizers"
         shutil.copytree(source, self.crate, ignore=lambda directory, names:
                         [name for name in names if name == "__pycache__" or
                          (Path(directory) == source and name == "data")])
@@ -186,7 +186,7 @@ class TokenizerDistributionBoundaryTests(unittest.TestCase):
 
     def test_synthetic_wheel_leak_rejected_without_hiding_testdata(self):
         import zipfile
-        prefix = "package/_third_party/onnx-genai-tokenizers-0.1.0-dev.6/"
+        prefix = "package/_third_party/nxrt-tokenizers-0.1.0-dev.6/"
         for extra, reject in (("testdata/kept-source", False), ("data/gpt2-vocab.json", True)):
             with self.subTest(extra=extra):
                 path = self.root / "synthetic.whl"

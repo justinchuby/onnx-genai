@@ -9,7 +9,7 @@ repository.workspace = true
 
 [features]
 default = ["session"]
-session = ["dep:onnx-runtime-session", "dep:clap"]
+session = ["dep:nxrt-session", "dep:clap"]
 
 [[bin]]
 name = "onnx-torch-importer"
@@ -17,12 +17,12 @@ path = "src/main.rs"
 required-features = ["session"]
 
 [dependencies]
-onnx-runtime-ir = { workspace = true }
-onnx-runtime-loader = { workspace = true }
-onnx-runtime-shape-inference = { workspace = true }
-onnx-runtime-optimizer = { workspace = true }
-onnx-genai-metadata = { workspace = true }
-onnx-runtime-session = { workspace = true, optional = true }
+nxrt-ir = { workspace = true }
+nxrt-loader = { workspace = true }
+nxrt-shape-inference = { workspace = true }
+nxrt-optimizer = { workspace = true }
+nxrt-metadata = { workspace = true }
+nxrt-session = { workspace = true, optional = true }
 clap = { workspace = true, optional = true }
 half = { workspace = true }
 serde = { workspace = true }

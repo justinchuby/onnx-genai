@@ -107,7 +107,7 @@ uses runtime-dispatched VNNI on x86-64. The model already contains
 The release benchmark used 4 generated tokens, 1 warmup, and 2 measured runs:
 
 ```text
-cargo run --release -p onnx-genai-bench --features bench-native \
+cargo run --release -p nxrt-bench --features bench-native \
   --bin profile_native -- \
   --model /home/justinchu/qwen2.5-0.5b-int4-onnx \
   --tokens 4 --warmups 1 --runs 2 \

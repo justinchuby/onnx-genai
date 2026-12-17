@@ -5,7 +5,7 @@
 //! of rules and can be extended with custom ones (§8.3). The built-in rules
 //! include schema-driven node conformance (see [`rules`]).
 //!
-//! Note: the runtime [`onnx_runtime_loader`] already rejects many malformed
+//! Note: the runtime [`nxrt_loader`] already rejects many malformed
 //! models *at load time* (dangling refs, duplicate producers, missing opset
 //! imports, cycles, …). This checker is complementary: it runs against an
 //! already-built [`Model`] so tools can validate graphs they *constructed in
@@ -239,7 +239,7 @@ mod tests {
     }
 
     fn empty_model() -> Model {
-        let mut g = onnx_runtime_ir::Graph::new();
+        let mut g = nxrt_ir::Graph::new();
         g.set_opset_import(String::new(), 21);
         Model::new(g)
     }

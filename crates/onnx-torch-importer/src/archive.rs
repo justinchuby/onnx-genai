@@ -11,7 +11,7 @@ use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use flate2::read::DeflateDecoder;
-use onnx_runtime_ir::{DataType, TensorData};
+use nxrt_ir::{DataType, TensorData};
 
 use crate::error::{ImportError, Result};
 use crate::schema::{ExportedProgram, Layout, PayloadConfig, PayloadMeta, TensorMeta};
@@ -422,12 +422,11 @@ impl<R: Read + Seek> Pt2Archive<R> {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let numel = onnx_runtime_ir::checked_numel(&sizes).ok_or_else(|| {
-            ImportError::InvalidTensorData {
+        let numel =
+            nxrt_ir::checked_numel(&sizes).ok_or_else(|| ImportError::InvalidTensorData {
                 fqn: fqn.to_string(),
                 detail: format!("element count overflows usize for shape {sizes:?}"),
-            }
-        })?;
+            })?;
         if numel == 0 {
             return Ok(None);
         }
@@ -604,11 +603,10 @@ pub fn decode_raw_tensor(
         out_dims.push(2);
     }
 
-    let numel =
-        onnx_runtime_ir::checked_numel(&sizes).ok_or_else(|| ImportError::InvalidTensorData {
-            fqn: fqn.to_string(),
-            detail: format!("element count overflows usize for shape {sizes:?}"),
-        })?;
+    let numel = nxrt_ir::checked_numel(&sizes).ok_or_else(|| ImportError::InvalidTensorData {
+        fqn: fqn.to_string(),
+        detail: format!("element count overflows usize for shape {sizes:?}"),
+    })?;
 
     if numel == 0 {
         let mut td = TensorData::from_raw(onnx_dtype, out_dims, Vec::new());

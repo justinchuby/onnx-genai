@@ -13,23 +13,23 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-12-15
-updated: 2026-12-16
+updated: 2026-12-17
 ---
 
 # Workflow Orchestration and Zero-Copy Loops
 
 > [!summary] 本篇回答的问题
-> `onnx-genai-engine` 的通用类型化 workflow 解释器如何在不硬编码模型拓扑的前提下编排多组件生成（自回归解码、扩散去噪、多模态条件分支与后处理），并确保跨循环迭代传递的大体量状态张量（如定容 KV cache）保持唯一所有权、实现零拷贝原地更新？
+> `nxrt-engine` 的通用类型化 workflow 解释器如何在不硬编码模型拓扑的前提下编排多组件生成（自回归解码、扩散去噪、多模态条件分支与后处理），并确保跨循环迭代传递的大体量状态张量（如定容 KV cache）保持唯一所有权、实现零拷贝原地更新？
 
 ## 一、为什么需要统一的声明式 Workflow 解释器
 
 现代生成模型早已超越“单个解码器 ONNX 文件”的形态：一个多模态或世界模型包可能包含文本/视觉编码器、自回归 Reasoner、扩散 Denoiser、时空 VAE、音频解码器与条件路由子图。如果运行时为每种模型家族编写专用控制流，每新增一种架构就必须修改引擎代码，违背 [[metadata/Metadata Driven Runtime]] 的核心原则。
 
-`onnx-genai-engine/src/pipeline/workflow/` 实现了一套通用的类型化 workflow 解释器（`WorkflowRuntime` 与 `WorkflowExecutionPlan`），它只消费 `onnx-genai-metadata` 声明并校验通过的 `WorkflowSpec` / 编译后 `WorkflowNode` 图：
+`nxrt-engine/src/pipeline/workflow/` 实现了一套通用的类型化 workflow 解释器（`WorkflowRuntime` 与 `WorkflowExecutionPlan`），它只消费 `nxrt-metadata` 声明并校验通过的 `WorkflowSpec` / 编译后 `WorkflowNode` 图：
 
 ```mermaid
 flowchart TB
-    META[onnx-genai-metadata<br/>WorkflowSpec · TensorContract · WorkflowStateCell]
+    META[nxrt-metadata<br/>WorkflowSpec · TensorContract · WorkflowStateCell]
     PLAN[WorkflowExecutionPlan<br/>请求/字面量绑定 · 符号解析 · 组件校验]
     EXEC[WorkflowRuntime 解释执行<br/>Sequence · Invoke · Loop · Branch · Emit + 内部 Transfer · ExecutionIsland]
     BRIDGE[Device Bridge & StableComponentBinding<br/>ORT CUDA IoBinding · GraphCaptureId · 设备缓冲复用]
@@ -51,12 +51,12 @@ flowchart TB
 
 ## 二、编译期准备与热路径复用：`WorkflowExecutionPlan` 与 `StableComponentBinding`
 
-为了避免每次请求重复解析元数据、校验形状符号或重建设备绑定，workflow 运行时把执行拆成“准备一次、多次运行”两层（见 `crates/onnx-genai-engine/src/pipeline/workflow/device_bridge.rs`）：
+为了避免每次请求重复解析元数据、校验形状符号或重建设备绑定，workflow 运行时把执行拆成“准备一次、多次运行”两层（见 `crates/nxrt-engine/src/pipeline/workflow/device_bridge.rs`）：
 
 1. **加载期共享索引（`WorkflowFastIndex`，`fast_index.rs`）与请求期计划（`WorkflowExecutionPlan`）分层**：
    - 模型加载冻结共享 `Arc<WorkflowPlan>` 时，一次性构建只读 `WorkflowFastIndex`：为每个 `WorkflowNode::Loop` 预计算 `CompiledLoopAnalysis`（`emits_generation_tokens` 以及每个 carry 单元的 `CompiledCarryFlags`：`unique_next_when_all_active`、`input_shared_in_body`、`drop_stale_body_output_when_all_active`、`can_move_output_when_all_active`、`drop_body_input_before_move`、`has_service_group`），消除每步 token 的整图 AST 遍历；同时为每个组件预计算 `CompiledComponentMeta`（`stage_key`、`shared_aliased_ports`、`shared_aliased_inputs`、`output_ownership_companions`）以及全局 `final_state_writer_bindings` / `indexed_scatter_components`，并用 `upsert_tensor_value` 复用已有 `String` 键分配，避免每步 `Invoke` 重复格式化字符串或线性扫描 `state_plan`。
    - 每次请求进入 `WorkflowExecutionPlan::new_hosted` 时，再结合该次请求完成组件覆盖校验、请求/字面量输入绑定、输入合约校验、动态符号解析与输入槽位初始化；随后每次 `execute()` 仅保留持久化输入，执行结束后清理瞬态 SSA 与 emit 值。
-2. **输入角色绑定与采样投影（`values.rs`）**：`bind_workflow_inputs` 优先采用调用方显式传入的张量（包括媒体、尺寸、帧率、动作输入，以及显式覆盖的采样张量），仅在未显式提供时才通过 `workflow_request_value` 从 `GenerateRequest` 投影控制类 `RuntimeInputRole`（如 `PromptTokens`、`EosTokenIds`、`EosTokenLengths`、`MaxIterations`、`Seed` 与采样参数；对于 `VideoMedia`、`Width`、`Height`、`Fps`、`ActionInput` 等角色，`workflow_request_value` 返回 `None`）。当采样输入由请求投影提供且 `GenerateOptions::greedy` 为真时，由于图内采样器无法直接看到该布尔开关，`effective_sampling()` 会将其投影为 `temperature = 0.0`、`top_k = 1`、`top_p = 1.0`、`min_p = 0.0`，确保合规采样图严格执行 argmax。
+2. **输入角色绑定、模型自定义提示模板与采样投影（`values.rs` & server 路由）**：`bind_workflow_inputs` 优先采用调用方显式传入的张量（包括媒体、尺寸、帧率、动作输入，以及显式覆盖的采样张量），仅在未显式提供时才通过 `workflow_request_value` 从 `GenerateRequest` 投影控制类 `RuntimeInputRole`（如 `PromptTokens`、`EosTokenIds`、`EosTokenLengths`、`MaxIterations`、`Seed` 与采样参数；对于 `VideoMedia`、`Width`、`Height`、`Fps`、`ActionInput` 等角色，`workflow_request_value` 返回 `None`）。对于多模态扩散与世界模型工作流（`generate_image`、`generate_video`、`generate_video_audio`、`generate_action`），元数据可在 `prompt_tokens` / `negative_prompt_tokens` 角色对应的 `WorkflowInput` 上声明非空的模型自定义 Jinja `prompt_template`；`nxrt-server` 在分词前通过 `ChatTemplate::render_with_limited_kwargs` 注入路由对应的请求上下文，避免服务器侧硬编码模型族逻辑：专用图像管线（`/v1/images/generations` 对应纯图像模型及 `/sdapi/v1/txt2img`、`/sdapi/v1/img2img`）提供 `prompt`、`negative_prompt`、`steps`、`guidance_scale` 及可选解析后的 `width`/`height`；世界模型管线（`/v1/videos`、`/v1/videos/sync`、`/v1/actions/generations`、`/v1/infer`，以及加载世界模型时的 `/v1/images/generations`）提供 `prompt`、`negative_prompt`、`steps` 及条件键 `width`/`height`、`num_frames`、`fps`、`seconds`（仅当解析后的 `num_frames > 0 && fps > 0` 时注入）、`enable_audio` 与 `guidance_scale`。当采样输入由请求投影提供且 `GenerateOptions::greedy` 为真时，由于图内采样器无法直接看到该布尔开关，`effective_sampling()` 会将其投影为 `temperature = 0.0`、`top_k = 1`、`top_p = 1.0`、`min_p = 0.0`，确保合规采样图严格执行 argmax。
 3. **设备桥接与稳定绑定（`compile_device_bridge_components` / `StableComponentBinding`）**：
    - `compile_device_bridge_components` 采用启发式两跳上游追踪，查找 `ExecutionIsland` 前方在循环内复用的前置组件（当某输入生产者未解析时可回退选中前一条调用），以尽量在设备端衔接张量；
    - `StableComponentBinding` 仅面向符合条件的 ORT CUDA session 且命中 `(component, input_shapes)` 绑定键时启用：它通过 `Arc<Session>` 与 `Arc<Allocator>` 共同持有组件会话及持久 `IoBinding`，记录 `service_generation`（`PassId`）与 `graph_id`（`GraphCaptureId`），用于复用稳定的设备输出缓冲；若输出形状无法预先解析则退回常规 `session.run`，即使命中绑定缓存也可能仍需拷贝输入，且 graph replay 额外取决于 `session.graph_capture()`；
@@ -64,7 +64,7 @@ flowchart TB
 
 ## 三、循环执行的两阶段模型与零拷贝状态结转
 
-循环在 workflow 中被抽象为 `WorkflowLoopPlan`（`crates/onnx-genai-engine/src/pipeline/workflow/native_publication.rs`），拆成 `begin_workflow_loop`、`advance_workflow_loop`、`end_workflow_loop` 三个阶段，使通用解释器与调度器按 token 驱动的步进循环共享同一套语义：
+循环在 workflow 中被抽象为 `WorkflowLoopPlan`（`crates/nxrt-engine/src/pipeline/workflow/native_publication.rs`），拆成 `begin_workflow_loop`、`advance_workflow_loop`、`end_workflow_loop` 三个阶段，使通用解释器与调度器按 token 驱动的步进循环共享同一套语义：
 
 - **`begin_workflow_loop`**：先执行 `setup` 子图、将 `max_iterations` 物化为宿主标量，再按 `WorkflowLoopCarrySource`（`PriorState` / `Initializer` / `Explicit`）为每个 `carry` 单元装配初始状态并写入 `carry.next`。若某个状态单元的读者声明为服务组件端口（`StateReader::ComponentPort`）且尚无物化源，则跳过物化克隆，直接由底层服务在端口处供给。
 - **`advance_workflow_loop`**：
@@ -119,12 +119,12 @@ flowchart LR
 
 ## 形式化来源
 
-- [`crates/onnx-genai-engine/src/pipeline/workflow/mod.rs`](../../crates/onnx-genai-engine/src/pipeline/workflow/mod.rs)
-- [`crates/onnx-genai-engine/src/pipeline/workflow/fast_index.rs`](../../crates/onnx-genai-engine/src/pipeline/workflow/fast_index.rs)
-- [`crates/onnx-genai-engine/src/pipeline/workflow/native_publication.rs`](../../crates/onnx-genai-engine/src/pipeline/workflow/native_publication.rs)
-- [`crates/onnx-genai-engine/src/pipeline/workflow/device_bridge.rs`](../../crates/onnx-genai-engine/src/pipeline/workflow/device_bridge.rs)
-- [`crates/onnx-genai-engine/src/pipeline/workflow/values.rs`](../../crates/onnx-genai-engine/src/pipeline/workflow/values.rs)
-- [`crates/onnx-genai-metadata/src/validation/workflow.rs`](../../crates/onnx-genai-metadata/src/validation/workflow.rs)
+- [`crates/nxrt-engine/src/pipeline/workflow/mod.rs`](../../crates/nxrt-engine/src/pipeline/workflow/mod.rs)
+- [`crates/nxrt-engine/src/pipeline/workflow/fast_index.rs`](../../crates/nxrt-engine/src/pipeline/workflow/fast_index.rs)
+- [`crates/nxrt-engine/src/pipeline/workflow/native_publication.rs`](../../crates/nxrt-engine/src/pipeline/workflow/native_publication.rs)
+- [`crates/nxrt-engine/src/pipeline/workflow/device_bridge.rs`](../../crates/nxrt-engine/src/pipeline/workflow/device_bridge.rs)
+- [`crates/nxrt-engine/src/pipeline/workflow/values.rs`](../../crates/nxrt-engine/src/pipeline/workflow/values.rs)
+- [`crates/nxrt-metadata/src/validation/workflow.rs`](../../crates/nxrt-metadata/src/validation/workflow.rs)
 
 ## 相关笔记
 

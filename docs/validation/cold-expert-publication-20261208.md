@@ -17,9 +17,9 @@ The body reference and guard cannot escape the closure's unit result.
 
 ## Validation
 
-- `cargo test -p onnx-runtime-session --lib does_not_publish_a_cached_expert --offline -- --test-threads=1`:
+- `cargo test -p nxrt-session --lib does_not_publish_a_cached_expert --offline -- --test-threads=1`:
   3 passed for cold preparation error, execution error and unwind in selected MoE.
-- `cargo test -p onnx-runtime-session --lib cache_selection:: --offline -- --include-ignored --test-threads=1`:
+- `cargo test -p nxrt-session --lib cache_selection:: --offline -- --include-ignored --test-threads=1`:
   46 passed, none ignored, including 8 actual MLX tests. The additional dense case
   exercises both bank orientations with bias across all three failure phases.
   Failure cases execute original nonzero arithmetic and compare healthy outputs
@@ -28,7 +28,7 @@ The body reference and guard cannot escape the closure's unit result.
   must compile again, and healthy retries restore the expected cache. Warm errors
   keep known-good entries without recompilation. Session teardown drops wrappers.
 - Strict CPU EP/session library/test Clippy passed:
-  `cargo clippy -p onnx-runtime-ep-cpu -p onnx-runtime-session --lib --tests --offline -- -D warnings`.
+  `cargo clippy -p nxrt-ep-cpu -p nxrt-session --lib --tests --offline -- -D warnings`.
 - Rustfmt and `git diff --check` passed.
 
 Runs use the shared Darwin lock, offline Cargo, two jobs, incremental off,

@@ -13,7 +13,7 @@ kernels.
 
 It used to be the evidence behind an assignment policy: ranges this EP measured slower than ORT
 were declined at `GetCapability` so ORT's CPU EP ran them instead, and every row below was asserted
-by a test in `crates/onnx-runtime-ep-cpu/src/assignment_policy.rs`.
+by a test in `crates/nxrt-ep-cpu/src/assignment_policy.rs`.
 
 **That policy is gone.** When this EP is selected it claims every node it supports and never hands
 one to ORT's CPU EP. Splitting a graph across an EP boundary costs a partition, and it forfeits the
@@ -29,7 +29,7 @@ None, at assignment time. Everything supported is claimed.
 
 There is also no longer a mechanism to express anything else: `ClaimPreference`,
 `ExecutionProvider::claim_preference{,_node}` and the `host_fallback_available`
-plumbing were deleted from `onnx-runtime-ep-api` / `onnx-runtime-ep-plugin`, so
+plumbing were deleted from `nxrt-ep-api` / `nxrt-ep-plugin`, so
 a future "just this one shape" deferral would have to reintroduce the machinery
 first. `supports_op` — a *capability* answer — is all that remains.
 
@@ -928,8 +928,8 @@ Not measurable on this host, and therefore **not claimed anywhere**:
 > with `--native-threads` / `--ort-intra-threads` flags. No such binary exists,
 > and `git log` finds no commit that ever added or removed one, so the numbers
 > above cannot be reproduced as written. The closest surviving native-vs-ORT
-> harness is `onnx-genai-bench --bin compare`; see
-> [`crates/onnx-genai-bench/README.md`](../../crates/onnx-genai-bench/README.md).
+> harness is `nxrt-bench --bin compare`; see
+> [`crates/nxrt-bench/README.md`](../../crates/nxrt-bench/README.md).
 
 `native/ort` in the result line is the ratio quoted here; `parity` must read `PASS`.
 
@@ -948,7 +948,7 @@ export NXRT_ORT_LIB_DIR=<ort-prebuilt>/lib
 NXRT_REQUIRE_ORT_TESTS=1 NXRT_MM_BENCH=1 NXRT_MM_BENCH_CASE=qlinear \
   NXRT_MM_BENCH_ITERS=61 \
   RAYON_NUM_THREADS=1 \
-  taskset -c 8-15 cargo test --release -p onnx-runtime-ep-cpu-plugin \
+  taskset -c 8-15 cargo test --release -p nxrt-ep-cpu-plugin \
   --test plugin_ort_e2e plugin_path_ab_vs_plain_ort -- --ignored --nocapture
 ```
 
@@ -960,7 +960,7 @@ prove every kernel's realized budget. The historical kernel-level scaling table 
 from
 
 ```sh
-QGEMM_AB_ITERS=21 taskset -c 0-15 cargo test --release -p onnx-runtime-ep-cpu --lib \
+QGEMM_AB_ITERS=21 taskset -c 0-15 cargo test --release -p nxrt-ep-cpu --lib \
   bench_qgemm_ab -- --ignored --nocapture
 ```
 
@@ -972,7 +972,7 @@ which is a native-vs-native comparison rather than a ratio against ORT:
 
 ```sh
 python3 scripts/ort_ab/gen_f16_gemv.py --out <models>
-cargo build --release -p onnx-genai-bench --features bench-native \
+cargo build --release -p nxrt-bench --features bench-native \
   --bin bench_generic --bin roofline_bandwidth
 ./target/release/roofline_bandwidth --threads 1,2,4,8,16,32 --mib 1024 --seconds 3
 python3 scripts/ort_ab/ab.py --native-only --null-control \
@@ -3305,7 +3305,7 @@ Full report:
   int4 tests stayed green. The premise about the invariant is exactly right and
   matches the code comment; the claim about the tests is not. Mutating
   `dequant_panel_avx2`'s clip four ways and running
-  `cargo test -p onnx-runtime-ep-cpu --lib int4_`:
+  `cargo test -p nxrt-ep-cpu --lib int4_`:
 
   | mutant | result |
   | --- | --- |
@@ -3537,7 +3537,7 @@ Both halves dissolve under measurement.
   tests measures how much SIMD there is, not how much is unchecked.
 
 **The instrument is the compiler, and it costs one command:**
-`cargo check --target aarch64-unknown-linux-gnu --tests -p onnx-runtime-ep-cpu`. On aarch64
+`cargo check --target aarch64-unknown-linux-gnu --tests -p nxrt-ep-cpu`. On aarch64
 `Int4Weight` and `NR` simply do not resolve. This was not a thought experiment — the first draft of
 the fix moved the packer's differential test outside the arch gate to "close the hole", and that
 draft failed to compile for the target because *the code under test does not exist there*. The
@@ -3547,7 +3547,7 @@ proposed remedy and the reported defect were the same misreading.
 allowlist of arch-excluded test names was suggested, so that a newly gated-out test fails the build.
 `scripts/check_cross_compile.sh` already does better: CI runs
 `cargo clippy --target aarch64-unknown-linux-gnu --all-targets -- -D warnings` with
-`onnx-runtime-ep-cpu` in scope (`:91`), and `--all-targets` covers test code. It uses the compiler as
+`nxrt-ep-cpu` in scope (`:91`), and `--all-targets` covers test code. It uses the compiler as
 the oracle instead of a regex over source, so it cannot be defeated by a comment or a formatting
 change — the failure mode that has already cost a review round elsewhere in this repo. The draft
 above would have been caught on the way in. No new guard was added; adding one would have duplicated

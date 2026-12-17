@@ -99,7 +99,7 @@ rebuilding selected libraries. It is entirely excluded and preserved separately
 in [invalid-bench-reuse](invalid-bench-reuse/README.md). This rerun is an
 instrument correction, not replacement of unfavourable valid measurements.
 The same defect in the earlier layout comparison was explicitly withdrawn in
-[#2908](https://github.com/justinchuby/onnx-genai/pull/2908); it supplies no layout
+[#2908](https://github.com/justinchuby/nxrt/pull/2908); it supplies no layout
 candidate-performance conclusion.
 
 The corrected runner invalidates the benchmark's own tiny checksum, requires

@@ -83,7 +83,7 @@ This covers INT4/INT8/UINT8/FP8 with per-tensor or per-channel granularity.
                                  │ load
                                  ▼
 ┌────────────────────────────────────────────────────────────────┐
-│  Runtime (onnx-genai)                                          │
+│  Runtime (nxrt)                                          │
 │                                                                │
 │  Execution Resolution Order                                    │
 │    1. EP native kernel (recognizes encoding.family)             │
@@ -351,7 +351,7 @@ Gather(CUSTOM_QUANT) → DequantizeExtensible → MatMul
 → fused: QuantizedMoEMatMul(packed_experts, indices, tokens, gate_scores)
 ```
 
-This aligns with the onnx-genai MoE architecture where expert dispatch happens
+This aligns with the nxrt MoE architecture where expert dispatch happens
 at the runtime session level — each session loads only its assigned experts, and
 block-aligned gather works identically for single-node and distributed MoE.
 

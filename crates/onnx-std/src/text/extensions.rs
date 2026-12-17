@@ -1,6 +1,6 @@
 //! Lossless patches for protobuf fields outside the native graph DSL.
 
-use onnx_runtime_loader::proto::onnx::{
+use nxrt_loader::proto::onnx::{
     AttributeProto, GraphProto, ModelProto, NodeProto, TensorProto, TensorShapeProto, TypeProto,
     ValueInfoProto, attribute_proto, type_proto,
 };

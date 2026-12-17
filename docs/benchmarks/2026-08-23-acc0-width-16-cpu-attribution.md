@@ -1,8 +1,8 @@
 # Where native loses at width 16: CPU-seconds attribution, and a spin-wait that hides a third of the pool
 
 **Date:** 2026-08-23
-**Harnesses:** `crates/onnx-runtime-ep-cpu/benches/acc0_w8_w16_cpu_split.py`,
-`crates/onnx-runtime-ep-cpu/benches/acc0_w16_blocktime_ab.py`
+**Harnesses:** `crates/nxrt-ep-cpu/benches/acc0_w8_w16_cpu_split.py`,
+`crates/nxrt-ep-cpu/benches/acc0_w16_blocktime_ab.py`
 **Instrument:** `benches/common/mod.rs::process_cpu_time`,
 `benches/int4_decode_loop_ab.rs`, `benches/ort_matmulnbits_baseline.py`
 **Answers the open question in:** [2026-08-23-acc0-gap-at-width-16.md](2026-08-23-acc0-gap-at-width-16.md)
@@ -267,12 +267,12 @@ Two follow-ups, in priority order:
 
 ```bash
 scripts/hostlock.sh run --owner <you> --reason "acc0 cpu split" --wait --gate 6 -- \
-  python3 crates/onnx-runtime-ep-cpu/benches/acc0_w8_w16_cpu_split.py \
+  python3 crates/nxrt-ep-cpu/benches/acc0_w8_w16_cpu_split.py \
     --binary target/release/deps/int4_decode_loop_ab-<hash> \
     --blocktime 0 --launches 12 --tokens 384 --reps 3
 
 scripts/hostlock.sh run --owner <you> --reason "blocktime ab" --wait --gate 6 -- \
-  python3 crates/onnx-runtime-ep-cpu/benches/acc0_w16_blocktime_ab.py \
+  python3 crates/nxrt-ep-cpu/benches/acc0_w16_blocktime_ab.py \
     --binary target/release/deps/int4_decode_loop_ab-<hash> --launches 10
 ```
 

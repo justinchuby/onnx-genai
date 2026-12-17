@@ -23,11 +23,11 @@ regions — and VMM `cuMemMap`/`cuMemUnmap` churn is a known binding limiter her
 - **Box:** RTX 4060 Laptop 8 GB (driver 591.55, CUDA 13.1), Intel i7-13800H (14C/20T).
   CUDA runtime on PATH via the anaconda `nvidia/cu13` + `cudnn`.
 - **Path exercised:** the real `CudaWeightResidency` VMM arena
-  (`crates/onnx-runtime-ep-cuda/src/weight_paging.rs`) — stable-VA slots (#716),
+  (`crates/nxrt-ep-cuda/src/weight_paging.rs`) — stable-VA slots (#716),
   physical granules mapped on page-in / unmapped on eviction at the **2 MiB device
   granule** (#776). Page-in = VMM map + stream-ordered H2D; eviction = VMM unmap. Same
   mechanism the live decoder would use.
-- **Harness:** `crates/onnx-runtime-ep-cuda/tests/weight_offload_churn_gpu.rs`
+- **Harness:** `crates/nxrt-ep-cuda/tests/weight_offload_churn_gpu.rs`
   (`gpu-tests`, `--nocapture`). Each arm builds 32 distinct expert weights in one mmap,
   requests routed experts per step through `residency.resident(expert_id, …)`, and reads
   `residency.stats()` + `global_offload_stats()`. Warm-up step excluded from timing.

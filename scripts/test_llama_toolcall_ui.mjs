@@ -23,7 +23,7 @@ assert(
 );
 const embedded = flags.includes("--embedded");
 const vendor = resolve(
-  vendorArg ?? "crates/onnx-genai-server/vendor/llama-chat",
+  vendorArg ?? "crates/nxrt-server/vendor/llama-chat",
 );
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const nativeEnvironment = {

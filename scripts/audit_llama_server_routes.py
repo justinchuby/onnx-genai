@@ -255,7 +255,7 @@ def main() -> None:
                 "upstream route fixture differs from pinned source; regenerate and review all contracts"
             )
     rows = contracts(
-        fixture, (ROOT / "crates/onnx-genai-server/src/lib.rs").read_text()
+        fixture, (ROOT / "crates/nxrt-server/src/lib.rs").read_text()
     )
     report = render(fixture, rows)
     if args.write:

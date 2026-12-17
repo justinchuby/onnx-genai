@@ -159,7 +159,7 @@ remain required work; Q8_1/Q8_K storage or activation usage does not prove weigh
 matmul support.
 
 Source-linked regression definitions include `gguf_blocks::tests::` in
-`crates/onnx-runtime-quantization/src/gguf_blocks.rs`,
+`crates/nxrt-quantization/src/gguf_blocks.rs`,
 `native_gguf_q4_q5_` in the engine GGUF suite and
 `native_http_gguf_mixed_f16_q4_q5_factors_preserve_generation_and_raw_embedding_goldens`
 in the server LoRA container suite. These are synthetic Native CPU fixture

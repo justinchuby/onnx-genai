@@ -1,7 +1,7 @@
 # Inference metadata JSON Schema
 
 `inference_metadata.schema.json` is generated from the Rust types in
-`crates/onnx-genai-metadata/src/schema/` with `schemars`. Do not edit the JSON
+`crates/nxrt-metadata/src/schema/` with `schemars`. Do not edit the JSON
 file by hand.
 
 The normative contract these types encode is
@@ -11,14 +11,14 @@ invariants — row-scope derivability, effect/speculation bounds, state lifetime
 cache dependencies. `validate_metadata` is authoritative:
 
 ```sh
-cargo run -p onnx-genai-metadata --bin validate_metadata -- <package-or-file>
+cargo run -p nxrt-metadata --bin validate_metadata -- <package-or-file>
 ```
 
 Regenerate it from the repository root:
 
 ```sh
-cargo run -p onnx-genai-metadata --bin gen_schema
+cargo run -p nxrt-metadata --bin gen_schema
 ```
 
-`cargo test -p onnx-genai-metadata` includes a sync test that fails when the
+`cargo test -p nxrt-metadata` includes a sync test that fails when the
 committed schema differs from the Rust source.

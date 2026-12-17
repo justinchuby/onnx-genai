@@ -61,7 +61,7 @@ def build_denoiser(path: Path) -> None:
         opset_imports={"": 13},
         name="tiny_diffusion_denoiser",
     )
-    save_model(ir.Model(graph, ir_version=8, producer_name="onnx-genai tiny-diffusion"), path)
+    save_model(ir.Model(graph, ir_version=8, producer_name="nxrt tiny-diffusion"), path)
 
 
 def build_denoiser_multi(path: Path) -> None:
@@ -91,7 +91,7 @@ def build_denoiser_multi(path: Path) -> None:
         opset_imports={"": 13},
         name="tiny_diffusion_denoiser_multi",
     )
-    save_model(ir.Model(graph, ir_version=8, producer_name="onnx-genai tiny-diffusion"), path)
+    save_model(ir.Model(graph, ir_version=8, producer_name="nxrt tiny-diffusion"), path)
 
 
 def build_denoiser_dualcond(path: Path) -> None:
@@ -116,7 +116,7 @@ def build_denoiser_dualcond(path: Path) -> None:
         opset_imports={"": 13},
         name="tiny_diffusion_denoiser_dualcond",
     )
-    save_model(ir.Model(graph, ir_version=8, producer_name="onnx-genai tiny-diffusion"), path)
+    save_model(ir.Model(graph, ir_version=8, producer_name="nxrt tiny-diffusion"), path)
 
 
 def build_denoiser_step(path: Path) -> None:
@@ -138,7 +138,7 @@ def build_denoiser_step(path: Path) -> None:
         opset_imports={"": 13},
         name="tiny_diffusion_denoiser_step",
     )
-    save_model(ir.Model(graph, ir_version=8, producer_name="onnx-genai tiny-diffusion"), path)
+    save_model(ir.Model(graph, ir_version=8, producer_name="nxrt tiny-diffusion"), path)
 
 
 def build_vae(path: Path) -> None:
@@ -159,7 +159,7 @@ def build_vae(path: Path) -> None:
         opset_imports={"": 13},
         name="tiny_diffusion_vae",
     )
-    save_model(ir.Model(graph, ir_version=8, producer_name="onnx-genai tiny-diffusion"), path)
+    save_model(ir.Model(graph, ir_version=8, producer_name="nxrt tiny-diffusion"), path)
 
 
 METADATA = """\

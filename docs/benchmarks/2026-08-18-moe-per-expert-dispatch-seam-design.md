@@ -17,14 +17,14 @@ sweep numbers are invented here.**
 ## TL;DR (answering the owner's five questions)
 
 1. **Where the seam lives:** three named points, all already threaded for whole-bank
-   paging — `build_weight_handles` (`crates/onnx-runtime-session/src/executor/build.rs`
+   paging — `build_weight_handles` (`crates/nxrt-session/src/executor/build.rs`
    ~L371–410) constructs the `LazyWeight` with **one** region and **one** key;
-   `page_lazy_weight` dispatch (`crates/onnx-runtime-session/src/executor/dispatch.rs`
+   `page_lazy_weight` dispatch (`crates/nxrt-session/src/executor/dispatch.rs`
    ~L920–930) calls the pager **once per initializer** keyed by `vid.0 as u64`;
-   `bind_block_quantized_moe` (`crates/onnx-runtime-ep-cuda/src/weight_paging.rs`
+   `bind_block_quantized_moe` (`crates/nxrt-ep-cuda/src/weight_paging.rs`
    ~L1668) streams **all** regions into **one** contiguous page. Per-expert geometry
    *already exists* in `onnx_runtime_loader` (`WeightRegionCatalog` /
-   `ExpertTensorLayout` / `ExpertWeightRegion`, `crates/onnx-runtime-loader/src/weights.rs`
+   `ExpertTensorLayout` / `ExpertWeightRegion`, `crates/nxrt-loader/src/weights.rs`
    L89–260) but is **not wired into the CUDA paging path** (that path has zero `expert`
    references today).
 
@@ -39,7 +39,7 @@ sweep numbers are invented here.**
 3. **Is per-expert keying enough, or must the QMoE kernel change? — the decisive
    question. Answer: keying alone is NOT enough. The kernel must change, OR routing
    must be lifted out of the fused op.** The `com.microsoft::QMoE` kernel
-   (`crates/onnx-runtime-ep-cuda/src/kernels/qmoe.rs`) fuses routing **and** expert
+   (`crates/nxrt-ep-cuda/src/kernels/qmoe.rs`) fuses routing **and** expert
    GEMV into one dispatch and indexes `fc1_experts_weights` as **one contiguous base
    pointer** (`packed[expert_row * packed_in + …]`, `expert_row = expert*out+…`). The
    executor hands it a single `base_ptr` (dispatch.rs L940) and the kernel decides
@@ -153,7 +153,7 @@ on a larger MoE whose bank far exceeds VRAM the same mechanism gives a deeper kn
 ## The path a QMoE weight travels today (read from source)
 
 1. **Candidate classification.** `lazy_weight_candidates(graph)`
-   (`crates/onnx-runtime-ep-api/src/weight.rs` ~L170) marks an initializer pageable iff
+   (`crates/nxrt-ep-api/src/weight.rs` ~L170) marks an initializer pageable iff
    it is consumed only by a `LazyWeightBoundary` op. That enum includes `QMoe` and
    `BlockQuantizedMoe`, so `fc1_experts_weights` / `fc2_experts_weights` of a
    `com.microsoft::QMoE` node **are** eligible.
@@ -169,7 +169,7 @@ on a larger MoE whose bank far exceeds VRAM the same mechanism gives a deeper kn
 3. **Per-node paging drive (ONE call per tensor).** During decode,
    dispatch.rs L920–930 finds the lazy handle for the input `vid`, then calls
    `self.ep.page_lazy_weight(vid.0 as u64, lazy, source)`. The `key` doc on the trait
-   (`crates/onnx-runtime-ep-api/src/provider.rs` L436) is explicit: *"`key` is a stable
+   (`crates/nxrt-ep-api/src/provider.rs` L436) is explicit: *"`key` is a stable
    per-weight identity (the executor passes the initializer's value id)."* One value id
    ⇒ one key ⇒ whole bank.
 
@@ -205,7 +205,7 @@ to a per-expert list:
 | Region geometry | `onnx_runtime_loader::WeightRegionCatalog::classify` (weights.rs L165) → feed into `build_weight_handles` (build.rs L385–408) | Replace the single `vec![region]` with the **N per-expert** `ExpertWeightRegion`s the catalog already computes for an ExpertMajor QMoE tensor. `LazyWeight.regions` is already a `Vec`. |
 | Keying | `page_lazy_weight` call site (dispatch.rs L926) + `CudaWeightResidency::resident_mapped` (weight_paging.rs L2552) | Key residency by **(value_id, expert_index)** rather than `value_id` alone, so an expert can be resident/evicted independently. Measured **neutral** (arm B, #1308). |
 | Binding / residency | `bind_block_quantized_moe` (weight_paging.rs L1668) + VMM arena | Map only the **resident** experts' granules; leave cold experts unmapped within the stable VA (§Q3/§Q4). |
-| Policy input | new, at load: `plan_placement`-adjacent (`crates/onnx-runtime-ep-cpu/src/weight_offload/placement.rs`) already models per-expert `RegionPlacement` | Supply the **static hot set** (see §Q2). |
+| Policy input | new, at load: `plan_placement`-adjacent (`crates/nxrt-ep-cpu/src/weight_offload/placement.rs`) already models per-expert `RegionPlacement` | Supply the **static hot set** (see §Q2). |
 
 The per-expert **representation already exists and is validated** in the loader
 (`ExpertTensorLayout { experts, rows_per_expert, storage_elements_per_row, order:

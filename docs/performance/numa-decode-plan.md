@@ -105,7 +105,7 @@ Neither is universally better, which is why it is a selector and not a constant.
 Measured with four DRAM-bandwidth hogs on a 16-core/32-thread host, `compact`
 ran 4.54 ms/token against `spread`'s 5.03--6.26; with eight hogs covering both
 halves the ranking inverts (`compact` 15.92 against `spread` 6.08). The full
-table is in `crates/onnx-runtime-ep-cpu/src/core_topology.rs`'s module docs.
+table is in `crates/nxrt-ep-cpu/src/core_topology.rs`'s module docs.
 
 An unrecognized value is a configuration error. CPU EP initialization fails
 with a diagnostic that names the variable, rejected value, and accepted modes;

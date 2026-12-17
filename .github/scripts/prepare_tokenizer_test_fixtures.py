@@ -142,7 +142,7 @@ def main():
     args = parser.parse_args()
     try:
         files = load_manifest()
-        prepare(files, args.cache_dir, ROOT / "crates/onnx-genai-tokenizers/data")
+        prepare(files, args.cache_dir, ROOT / "crates/nxrt-tokenizers/data")
     except (OSError, ValueError, RuntimeError) as error:
         parser.exit(1, f"Tokenizer fixture setup failed: {error}\n")
     print(f"Verified {len(files)} upstream tokenizer fixtures ({TOTAL_BYTES} bytes); Cargo tests need no fixture network")

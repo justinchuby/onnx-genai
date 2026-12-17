@@ -10,7 +10,7 @@ it names each concrete linearization point in code.
 
 ## Module layout
 
-### Deliverable A — `crates/onnx-runtime-protocol-trace` (new crate, `publish = false`)
+### Deliverable A — `crates/nxrt-protocol-trace` (new crate, `publish = false`)
 
 Protocol-agnostic. Reused by future distributed-runtime slices (Communicator
 `BufferOwnership` / `CollectiveOrdering`) without a revision bump.
@@ -26,7 +26,7 @@ The **envelope + identity types are normal public API**; only the checker harnes
 is feature-gated so downstream production code links the envelope cheaply while
 test crates opt into `features = ["conformance"]`.
 
-### Deliverable B — `crates/onnx-genai-scheduler` (extended, not rewritten)
+### Deliverable B — `crates/nxrt-scheduler` (extended, not rewritten)
 
 | File | Change |
 |------|--------|

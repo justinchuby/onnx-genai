@@ -161,8 +161,8 @@ the capture-unsafe tiled seam GEMM is itself M-independent for M≤16.
 
 **Backend neutrality (DRY).** *Measured:* native CUDA decode. *Inferred:* the seam and its fix
 are in the **shared** CUDA kernel (`MatMulNBits` `capture_support` / `run_f16_gate_up_swiglu` in
-`onnx-runtime-ep-cuda`), not in a native-only decode-loop branch. CUDA-graph capture and
-`replay_device_graph` live in `onnx-runtime-session`, which both the native and ORT decode
+`nxrt-ep-cuda`), not in a native-only decode-loop branch. CUDA-graph capture and
+`replay_device_graph` live in `nxrt-session`, which both the native and ORT decode
 drivers use on the CUDA EP. So the fixed penalty and its removal apply to **both** backends
 identically — a route-aware technique built on it would not be left native-only. (The ORT batch
 decode path was not separately measured here; that neutrality claim is inferred from the shared

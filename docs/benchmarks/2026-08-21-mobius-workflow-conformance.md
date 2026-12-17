@@ -181,7 +181,7 @@ Two checks are easy to confuse, and only one of them answers the question:
   open and must not be used for either question.
 
 Because that branch is rebased on someone else's schedule, reachability is not
-ours to rely on. The tag `mobius-pr478-pin` in `justinchuby/onnx-genai` anchors
+ours to rely on. The tag `mobius-pr478-pin` in `justinchuby/nxrt` anchors
 the exact commit this workflow pins, so the object survives any rebase of the
 branch it came from. The workflow still pins the SHA rather than the tag: the
 SHA is what makes the run reproducible, and the tag exists only to keep it

@@ -56,13 +56,13 @@ YAML
 
 # --- Build ---
 # `ort-cuda` is ONNX Runtime's CUDA EP, which is what this script exercises; see
-# docs/build-features.md. The `onnx-genai` binary lives in `onnx-genai-cli`, not
-# in the `onnx-genai` package -- that package only ships the diffusion bins.
-cargo build --release -p onnx-genai-cli --bin onnx-genai --features ort-cuda
+# docs/build-features.md. The `nxrt` binary lives in `nxrt-cli`, not
+# in the `nxrt` package -- that package only ships the diffusion bins.
+cargo build --release -p nxrt-cli --bin nxrt --features ort-cuda
 
 # --- Generate ---
 # The model directory is positional; `generate` has no `--model` flag.
-exec "$ROOT/target/release/onnx-genai" generate \
+exec "$ROOT/target/release/nxrt" generate \
   --max-new-tokens "$MAX_NEW_TOKENS" \
   "$TARGET_DIR" \
   "$PROMPT"

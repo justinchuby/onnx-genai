@@ -40,15 +40,15 @@ did not share an implementation:
    session-scoped state, adapters, effects, and session checkpointing. It is
    *universal over workflows* but **not** over backends: it reaches an ORT
    `Session` directly through `self.models.session(name)` and threads
-   `onnx_genai_ort::Value` as its only tensor currency
+   `nxrt_ort::Value` as its only tensor currency
    (`type PipelineTensors = HashMap<String, Value>`). `run_stable_component`
    additionally owns the ORT `IoBinding` / CUDA-graph execution-island path.
 
-2. **`ComponentSession` / `ComponentTensor`** — `onnx-genai-metadata`. A second,
+2. **`ComponentSession` / `ComponentTensor`** — `nxrt-metadata`. A second,
    *backend-neutral* component seam that was introduced to let the engine drive
    a component through either backend. It is **host-resident only**
    (`ComponentTensor` carries raw little-endian bytes), it has exactly one
-   implementor (`OrtComponentSession` in `onnx-genai-ort`), and — critically —
+   implementor (`OrtComponentSession` in `nxrt-ort`), and — critically —
    **the interpreter never calls it.** It is duplicated state: a second answer
    to "how do I invoke a component" that forces a host round-trip and is wired
    to nothing.
@@ -103,7 +103,7 @@ One interpreter, one value currency, one component-execution seam.
         └─────────────────────┘      └─────────────────────────────────┘
 ```
 
-**Value currency stays `onnx_genai_ort::Value`.** This is deliberate and is the
+**Value currency stays `nxrt_ort::Value`.** This is deliberate and is the
 reason the interpreter does *not* need a rewrite. `Value` is already a
 device-capable *handle*, not an ORT-compute-specific container: it exposes
 `is_host_resident`, `device_id`, `copy_from_cuda`, aliasing (`try_alias_clone`,
@@ -135,7 +135,7 @@ the direct `Engine`; §6 describes folding it under the interpreter's decoder
 
 ## 3. The seam
 
-`WorkflowComponentBackend` is engine-internal (it speaks `onnx_genai_ort::Value`,
+`WorkflowComponentBackend` is engine-internal (it speaks `nxrt_ort::Value`,
 which the metadata crate must not depend on, so it cannot live where the old
 `ComponentSession` did). It exposes only what `invoke_onnx_component` needs:
 
@@ -147,7 +147,7 @@ which the metadata crate must not depend on, so it cannot live where the old
 
 The ORT implementation is a behaviour-preserving wrapper over the existing
 `Session::run` / `run_stable_component` paths. The native implementation wraps an
-`onnx-runtime-session::InferenceSession` and bridges values at the boundary.
+`nxrt-session::InferenceSession` and bridges values at the boundary.
 
 ### Buffered workflow tracing
 
@@ -222,7 +222,7 @@ workflow outputs. Durable state capture still copies mutable payloads.
     unsupported constructs.
   * **Remove** the redundant host-only `ComponentSession` / `ComponentTensor` /
     `ComponentIo` / `ComponentError` (metadata) and `OrtComponentSession`
-    (onnx-genai-ort). They have no callers; keeping them would be exactly the
+    (nxrt-ort). They have no callers; keeping them would be exactly the
     "duplicate old symbol just in case" that Rule 3 forbids. The still-useful
     `DataType ⇔ ir::DataType` mapping is retained where the native bridge needs
     it.

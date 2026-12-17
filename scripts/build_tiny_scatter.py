@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build a tiny static-cache (TensorScatter) decoder fixture with Mobius.
 
-Default command from the onnx-genai repo root:
+Default command from the nxrt repo root:
 
     PYTHONPATH=/Users/justinc/Documents/GitHub/mobius/src \
       python scripts/build_tiny_scatter.py

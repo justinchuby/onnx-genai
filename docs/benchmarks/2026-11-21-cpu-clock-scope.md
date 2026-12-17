@@ -1,7 +1,7 @@
 # CPU accounting boundaries on Apple M1 Max
 
 This standalone diagnostic investigates the unresolved CPU A/A variation in the
-[SiLU repair experiment](https://github.com/justinchuby/onnx-genai/blob/658e6b165b5851091e4a3a08388b1390169af829/docs/benchmarks/2026-11-21-silu-density-repair.md).
+[SiLU repair experiment](https://github.com/justinchuby/nxrt/blob/658e6b165b5851091e4a3a08388b1390169af829/docs/benchmarks/2026-11-21-silu-density-repair.md).
 It does not benchmark inference, change runtime instrumentation, or establish the
 cause of every SiLU sample. Switching from `getrusage(RUSAGE_SELF)` to
 `clock_gettime(CLOCK_PROCESS_CPUTIME_ID)` alone is not supported as a fix: both

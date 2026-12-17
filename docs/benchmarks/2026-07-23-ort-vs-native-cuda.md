@@ -389,7 +389,7 @@ recorded above rather than called smooth. The three per-run Phi samples were
 ## Method and validity checks
 
 - Source: current `bench/ort-vs-native-cuda` checkout; release build:
-  `cargo build --release -p onnx-genai-bench --features bench-native,cuda --bin profile_native`.
+  `cargo build --release -p nxrt-bench --features bench-native,cuda --bin profile_native`.
 - Models were the four requested Foundry `Microsoft/.../v4` or `v5` directories.
 - GPU: physical GPU 0 of the shared 8x H200 host; load averages ranged from
   `12.21` to `29.00` during native samples. Phi was remeasured after an initially

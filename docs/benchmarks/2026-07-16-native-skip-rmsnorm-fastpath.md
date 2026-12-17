@@ -5,7 +5,7 @@
 - Model: `/home/justinchu/qwen2.5-0.5b-int4-onnx`
 - Host: dual-socket 2×48-core Xeon
 - `RAYON_NUM_THREADS=24`
-- Release build: `onnx-genai-bench --features bench-native`
+- Release build: `nxrt-bench --features bench-native`
 - Profiler: `profile_native --tokens 8 --warmups 1 --runs 3`
 - The one-time first-step weight-prepack sample was excluded from op medians.
 
@@ -46,4 +46,4 @@ dual-socket host, so the op-local reduction is the more stable measurement.
 
 Greedy output stayed identical. The first four decode tokens remained
 `[11576, 42740, 11, 358]`; all 24 checked tokens matched before and after.
-`cargo test -p onnx-runtime-ep-cpu` passed 413 tests.
+`cargo test -p nxrt-ep-cpu` passed 413 tests.

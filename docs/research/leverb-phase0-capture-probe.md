@@ -5,7 +5,7 @@
 **Branch:** `squad/leverb-phase0-capture-probe` (worktree `deckard-captureverify`, based on `main` 2689e8e8)
 **Model:** glm-4-9b-int4-cuda (`/home/justinchu/glm-e2e-artifacts/glm-4-9b-int4-cuda`) — the decode-bound reference from the speculative KILL test. vocab 151552, 40 GQA layers, `num_kv_heads=2`, `head_dim=128`.
 **HW:** 1× H200 (verified idle, pinned via `CUDA_VISIBLE_DEVICES`). Numbers reproduced on GPUs 7 and 6.
-**Probe:** `crates/onnx-genai-engine/src/native_decode/leverb_phase0_probe.rs` (`#[ignore]`d, UN-WIRED) + throwaway `NativeDecodeSession::leverb_phase0_capture_attempt` (cuda.rs, `#[cfg(test)]`).
+**Probe:** `crates/nxrt-engine/src/native_decode/leverb_phase0_probe.rs` (`#[ignore]`d, UN-WIRED) + throwaway `NativeDecodeSession::leverb_phase0_capture_attempt` (cuda.rs, `#[cfg(test)]`).
 
 ---
 
@@ -24,16 +24,16 @@ Acceptance logic, draft models, KV-commit correctness, and the exact-greedy near
 ## 1. Exact commands
 
 ```bash
-cd /home/justinchu/onnx-genai/.worktrees/deckard-captureverify
-source /home/justinchu/onnx-genai/.cudaenv.sh
+cd /home/justinchu/nxrt/.worktrees/deckard-captureverify
+source /home/justinchu/nxrt/.cudaenv.sh
 # ALWAYS re-check idle + pin a high-index idle GPU before every run:
 nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv,noheader
 
-cargo test -p onnx-genai-engine --features native-cuda --release --no-run
+cargo test -p nxrt-engine --features native-cuda --release --no-run
 
 CUDA_VISIBLE_DEVICES=7 ONNX_GENAI_RUN_CUDA_SMOKE=1 \
   ONNX_GENAI_LEVERB_MODEL=/home/justinchu/glm-e2e-artifacts/glm-4-9b-int4-cuda \
-  cargo test -p onnx-genai-engine --features native-cuda --release \
+  cargo test -p nxrt-engine --features native-cuda --release \
   --lib leverb_phase0_capture_probe -- --ignored --nocapture
 ```
 
@@ -114,7 +114,7 @@ Increment-0 is cheap (it is a strict prerequisite of Lever B anyway) and convert
 
 ## 5. Reproducibility / artifacts
 
-- Probe test: `crates/onnx-genai-engine/src/native_decode/leverb_phase0_probe.rs` (`#[ignore]`, gated on `ONNX_GENAI_RUN_CUDA_SMOKE=1`).
+- Probe test: `crates/nxrt-engine/src/native_decode/leverb_phase0_probe.rs` (`#[ignore]`, gated on `ONNX_GENAI_RUN_CUDA_SMOKE=1`).
 - Throwaway capture-attempt entry point: `NativeDecodeSession::leverb_phase0_capture_attempt` (`native_decode/cuda.rs`, `#[cfg(test)]`) + test-support loader `load_with_cuda_options_and_io_spec` (`native_decode/load.rs`, `#[cfg(all(test, feature = "cuda"))]`).
 - None of the above is wired into any decode path.
 - Raw run (GPU 6), verbatim:

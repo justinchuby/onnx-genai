@@ -25,7 +25,7 @@ touches none of its files.
 `com.microsoft::QMoE` fuses routing **and** expert GEMV into one dispatch. The
 route kernel is the *only* place the routed set is materialised:
 
-- `crates/onnx-runtime-ep-cuda/src/kernels/qmoe.rs:115` — `qmoe_route(const float* router_probs, …, int* selected_experts, float* selected_weights, rows, experts, top_k, normalize)`.
+- `crates/nxrt-ep-cuda/src/kernels/qmoe.rs:115` — `qmoe_route(const float* router_probs, …, int* selected_experts, float* selected_weights, rows, experts, top_k, normalize)`.
   One CUDA block cooperatively top-k-selects one row (grid-strided over rows);
   it writes `selected_experts + row*top_k` (`qmoe.rs:133`), i.e. an
   **`int32[rows, top_k]`** buffer, flattened to `routes = rows * top_k`.
@@ -35,7 +35,7 @@ route kernel is the *only* place the routed set is materialised:
   expert bank is then indexed `packed[expert*out_features*packed_in + …]`
   (`qmoe.rs` linear kernels; see §1.3).
 - `BlockQuantizedMoE` mirrors this exactly:
-  `crates/onnx-runtime-ep-cuda/src/kernels/block_quantized_moe.rs:79`
+  `crates/nxrt-ep-cuda/src/kernels/block_quantized_moe.rs:79`
   (`bqmoe_route(… int* selected_experts …)`, `int32[rows, top_k]`) consumed at
   `block_quantized_moe.rs:183` (`const int expert = selected_experts[route];`)
   and in `bqmoe_combine`.
@@ -68,7 +68,7 @@ base pointer**, and the kernel derives every expert's rows by arithmetic on it
 (`packed[expert*out_features*packed_in + …]`). This is documented in
 `docs/benchmarks/2026-08-18-moe-per-expert-dispatch-seam-design.md` (§Q3) and
 re-confirmed by the zero-copy spike's contract note
-(`crates/onnx-runtime-ep-cuda/tests/qmoe_zero_copy_cold_expert_spike_gpu.rs`
+(`crates/nxrt-ep-cuda/tests/qmoe_zero_copy_cold_expert_spike_gpu.rs`
 header: "one whole `LazyWeight` → one contiguous device pointer"). Slices 1–5
 keep the **virtual** address contiguous and change only which granules are
 device- vs host-backed. **Any telemetry design that rewrites expert ids to slot
@@ -286,7 +286,7 @@ cache) and its `flashlib.kernels.slot_cache` / `freetoken.moe.offload_kernels`
 | Device **epoch/step** clock to reason about freshness | `self.step` `offload_cache.py:163` | §2.3 `epoch`; §3 VALIDATE |
 | **Bounded** overflow discipline | `num_indices`/`cache_size` cap | §2.2 `overflow` bit + §3 fail-closed |
 
-### 5.3 Rejected assumptions (and why they do not fit onnx-genai)
+### 5.3 Rejected assumptions (and why they do not fit nxrt)
 
 | FreeToken assumption | Why rejected here |
 |---|---|
@@ -294,7 +294,7 @@ cache) and its `flashlib.kernels.slot_cache` / `freetoken.moe.offload_kernels`
 | **`copy_missing` H2D mover as the cache-fill authority** | A second byte-mover with its own accounting. PMM/VMM already owns mapping/accounting/rollback (§4); a rival mover is exactly the duplicated-state anti-pattern. |
 | **Per-token / per-step remap** (slots churn every `ensure_experts`) | The measured intra-layer prediction window on this codebase is ≈0 (`docs/benchmarks/2026-08-18-moe-per-expert-dispatch-seam-design.md` §Q2, citing `-moe-prediction-window.md`), so demand paging cannot hide latency. Residency changes only at **coarse safe boundaries** (Slices 4/5), and remap-during-capture is forbidden (§3). |
 | **`rebuild` as an elastic second allocator** | Elastic device/host granule composition is already PMM/VMM's job under one stable VA (Slice 1–5). |
-| **FTW fast-weight format / O_DIRECT host loading** | onnx-genai has its own loader + VMM granules; the host weight format is orthogonal to route observation. |
+| **FTW fast-weight format / O_DIRECT host loading** | nxrt has its own loader + VMM granules; the host weight format is orthogonal to route observation. |
 | **`decode_freq` per-expert host scatter** (`offload_cache.py:764-767`) | FreeToken itself flags it "only accurate with CUDA graphs disabled" — the host `scatter_add_` is not replayed. We take the graph-safe device path (`lru_stats` analog) and never the host-scatter path. |
 | **CPU/hybrid `q★` co-execution** (`decode_target`, `hybrid_max_fetch`) | A larger execution-placement decision; out of scope for a route *observer*. |
 
@@ -308,7 +308,7 @@ cache) and its `flashlib.kernels.slot_cache` / `freetoken.moe.offload_kernels`
 |---|---|---|---|---|---|
 | tiny DeepSeek-V4 QMoE (repo fixture) | **4** | **2** | (tiny) | (tiny) | `tests/fixtures/tiny-deepseek-v4-qmoe/model.onnx.textproto` (`fc1_experts_weights dims[0]=4`, QMoE `k=2`, `block_size=16`, `expert_weight_bits=4`) |
 | DeepSeek-V4-Flash (full) | **256** | **6** | 4096 | 2048 | `config.json@60d8d70` (`n_routed_experts=256`, `num_experts_per_tok=6`, `num_hidden_layers=43`, `expert_dtype=fp4`, `norm_topk_prob=true`) |
-| GLM-5.2 (full) | **256** | **8** | 6144 | 2048 | `crates/onnx-runtime-ep-cuda/tests/qmoe_gpu.rs:1741` (`GLM_5_2_MOE`, cited `zai-org/GLM-5.2/config.json`) |
+| GLM-5.2 (full) | **256** | **8** | 6144 | 2048 | `crates/nxrt-ep-cuda/tests/qmoe_gpu.rs:1741` (`GLM_5_2_MOE`, cited `zai-org/GLM-5.2/config.json`) |
 | DeepSeek-V2-Lite (tiny stand-in) | **64** | **6** | 2048 | 1408 | `qmoe_gpu.rs:1727` (`DEEPSEEK_V2_LITE_MOE`, cited `DeepSeek-V2-Lite/config.json`) |
 
 ### 6.2 Telemetry footprint and per-step work
@@ -365,7 +365,7 @@ speedup is claimed here.
 
 ## 7. Inert proof harness (this slice's code)
 
-`crates/onnx-runtime-ep-cuda/tests/expert_route_telemetry_probe_gpu.rs` — a
+`crates/nxrt-ep-cuda/tests/expert_route_telemetry_probe_gpu.rs` — a
 **new, test-only** integration test. It is a separate compilation unit: it needs
 **no change to `src/lib.rs`, `weight_paging.rs`, `coarse_residency.rs`,
 `vmm_allocator.rs`, or `ep-api`** (all PR #1854 files) and wires **no production
@@ -393,7 +393,7 @@ Contents:
 Run (solo, idle GPU):
 
 ```bash
-CUDA_VISIBLE_DEVICES=<idle> cargo test -p onnx-runtime-ep-cuda \
+CUDA_VISIBLE_DEVICES=<idle> cargo test -p nxrt-ep-cuda \
   --features cuda-13000,gpu-tests --release \
   --test expert_route_telemetry_probe_gpu -- --ignored --nocapture --test-threads=1
 ```

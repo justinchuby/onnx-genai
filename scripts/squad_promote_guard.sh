@@ -84,7 +84,7 @@ self_check() {
     fi
   done
   # And must not match something plainly allowed, or it would match everything.
-  if printf '%s\n' "crates/onnx-runtime-ep-cpu/src/lib.rs" | grep -qE "$re"; then
+  if printf '%s\n' "crates/nxrt-ep-cpu/src/lib.rs" | grep -qE "$re"; then
     echo "::error::forbidden-path self-check failed: '$re' matches an ordinary source path." >&2
     rc=1
   fi

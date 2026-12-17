@@ -2,8 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use onnx_runtime_ir::{Attribute, Graph, ValueId};
-use onnx_runtime_loader::proto::onnx::{
+use nxrt_ir::{Attribute, Graph, ValueId};
+use nxrt_loader::proto::onnx::{
     AttributeProto, GraphProto, NodeProto, StringStringEntryProto, TensorProto, TensorShapeProto,
     TypeProto, ValueInfoProto, attribute_proto, tensor_proto, type_proto,
 };
@@ -157,44 +157,44 @@ fn check_graph_type_constraints(
     violations
 }
 
-fn concrete_tensor_dtype(type_str: &str) -> Option<onnx_runtime_ir::DataType> {
+fn concrete_tensor_dtype(type_str: &str) -> Option<nxrt_ir::DataType> {
     let dtype = type_str.strip_prefix("tensor(")?.strip_suffix(')')?;
     Some(match dtype {
-        "float" => onnx_runtime_ir::DataType::Float32,
-        "double" => onnx_runtime_ir::DataType::Float64,
-        "float16" => onnx_runtime_ir::DataType::Float16,
-        "bfloat16" => onnx_runtime_ir::DataType::BFloat16,
-        "uint8" => onnx_runtime_ir::DataType::Uint8,
-        "uint16" => onnx_runtime_ir::DataType::Uint16,
-        "uint32" => onnx_runtime_ir::DataType::Uint32,
-        "uint64" => onnx_runtime_ir::DataType::Uint64,
-        "int8" => onnx_runtime_ir::DataType::Int8,
-        "int16" => onnx_runtime_ir::DataType::Int16,
-        "int32" => onnx_runtime_ir::DataType::Int32,
-        "int64" => onnx_runtime_ir::DataType::Int64,
-        "bool" => onnx_runtime_ir::DataType::Bool,
-        "string" => onnx_runtime_ir::DataType::String,
-        "complex64" => onnx_runtime_ir::DataType::Complex64,
-        "complex128" => onnx_runtime_ir::DataType::Complex128,
-        "float8e4m3fn" => onnx_runtime_ir::DataType::Float8E4M3FN,
-        "float8e4m3fnuz" => onnx_runtime_ir::DataType::Float8E4M3FNUZ,
-        "float8e5m2" => onnx_runtime_ir::DataType::Float8E5M2,
-        "float8e5m2fnuz" => onnx_runtime_ir::DataType::Float8E5M2FNUZ,
-        "uint4" => onnx_runtime_ir::DataType::Uint4,
-        "int4" => onnx_runtime_ir::DataType::Int4,
-        "float4e2m1" => onnx_runtime_ir::DataType::Float4E2M1,
-        "float6e2m3" => onnx_runtime_ir::DataType::Float6E2M3,
-        "float6e3m2" => onnx_runtime_ir::DataType::Float6E3M2,
-        "float8e8m0" => onnx_runtime_ir::DataType::Float8E8M0,
-        "uint2" => onnx_runtime_ir::DataType::Uint2,
-        "int2" => onnx_runtime_ir::DataType::Int2,
+        "float" => nxrt_ir::DataType::Float32,
+        "double" => nxrt_ir::DataType::Float64,
+        "float16" => nxrt_ir::DataType::Float16,
+        "bfloat16" => nxrt_ir::DataType::BFloat16,
+        "uint8" => nxrt_ir::DataType::Uint8,
+        "uint16" => nxrt_ir::DataType::Uint16,
+        "uint32" => nxrt_ir::DataType::Uint32,
+        "uint64" => nxrt_ir::DataType::Uint64,
+        "int8" => nxrt_ir::DataType::Int8,
+        "int16" => nxrt_ir::DataType::Int16,
+        "int32" => nxrt_ir::DataType::Int32,
+        "int64" => nxrt_ir::DataType::Int64,
+        "bool" => nxrt_ir::DataType::Bool,
+        "string" => nxrt_ir::DataType::String,
+        "complex64" => nxrt_ir::DataType::Complex64,
+        "complex128" => nxrt_ir::DataType::Complex128,
+        "float8e4m3fn" => nxrt_ir::DataType::Float8E4M3FN,
+        "float8e4m3fnuz" => nxrt_ir::DataType::Float8E4M3FNUZ,
+        "float8e5m2" => nxrt_ir::DataType::Float8E5M2,
+        "float8e5m2fnuz" => nxrt_ir::DataType::Float8E5M2FNUZ,
+        "uint4" => nxrt_ir::DataType::Uint4,
+        "int4" => nxrt_ir::DataType::Int4,
+        "float4e2m1" => nxrt_ir::DataType::Float4E2M1,
+        "float6e2m3" => nxrt_ir::DataType::Float6E2M3,
+        "float6e3m2" => nxrt_ir::DataType::Float6E3M2,
+        "float8e8m0" => nxrt_ir::DataType::Float8E8M0,
+        "uint2" => nxrt_ir::DataType::Uint2,
+        "int2" => nxrt_ir::DataType::Int2,
         _ => return None,
     })
 }
 
 fn schema_value_bindings<'a>(
     schema: &'a OpSchema,
-    node: &'a onnx_runtime_ir::Node,
+    node: &'a nxrt_ir::Node,
 ) -> Vec<(&'a str, ValueId)> {
     let mut bindings = Vec::new();
     for (index, spec) in schema.inputs.iter().enumerate() {
@@ -300,7 +300,7 @@ fn check_graph_initializer_types(graph: &Graph, rule_id: &str) -> Vec<Violation>
     violations
 }
 
-fn initializer_shape_mismatch(declared: &[onnx_runtime_ir::Dim], actual: &[usize]) -> bool {
+fn initializer_shape_mismatch(declared: &[nxrt_ir::Dim], actual: &[usize]) -> bool {
     declared.len() != actual.len()
         || declared
             .iter()
@@ -1000,7 +1000,7 @@ fn check_tensor_type(
         for (index, dim) in shape.dim.iter().enumerate() {
             if matches!(
                 dim.value,
-                Some(onnx_runtime_loader::proto::onnx::tensor_shape_proto::dimension::Value::DimValue(value))
+                Some(nxrt_loader::proto::onnx::tensor_shape_proto::dimension::Value::DimValue(value))
                     if value < 0
             ) {
                 invalid(
@@ -1071,7 +1071,7 @@ fn imported_opset(opsets: &HashMap<String, u64>, domain: &str) -> Option<u64> {
 
 fn check_node_arity(
     schema: &OpSchema,
-    node: &onnx_runtime_ir::Node,
+    node: &nxrt_ir::Node,
     graph_name: &str,
     rule_id: &str,
     violations: &mut Vec<Violation>,
@@ -1139,7 +1139,7 @@ fn check_node_arity(
 
 fn check_node_attributes(
     schema: &OpSchema,
-    node: &onnx_runtime_ir::Node,
+    node: &nxrt_ir::Node,
     graph_name: &str,
     rule_id: &str,
     violations: &mut Vec<Violation>,

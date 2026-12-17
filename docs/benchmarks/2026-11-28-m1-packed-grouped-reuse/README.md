@@ -24,7 +24,7 @@ The operation still uses one admitted workspace lane. This fixture adds 64 bytes
 Use the benchmark source in this change for both revisions; the parent version did not include repeated-route input data. Runtime source and executable SHA-256 hashes, the shared benchmark hash, raw samples, and CPU-time observations are in [results.json](results.json).
 
 ```sh
-RAYON_NUM_THREADS=4 cargo test --release -p onnx-runtime-session \
+RAYON_NUM_THREADS=4 cargo test --release -p nxrt-session \
   --test packed_fusion_perf packed_fusion_cpu_release_ab \
   -- --exact --ignored --nocapture --test-threads=1
 ```

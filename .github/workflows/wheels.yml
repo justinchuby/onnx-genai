@@ -43,7 +43,7 @@ jobs:
           # re-add an x86_64 / macos-13 / macos-15-intel row without first sourcing
           # an Intel-macOS ONNX Runtime; a job that can never pass just trains
           # everyone to ignore a red pipeline.
-          # See .squad/decisions.md and crates/onnx-runtime-python/README.md.
+          # See .squad/decisions.md and crates/nxrt-python/README.md.
           # macos-15 is the oldest supported GitHub-hosted Apple Silicon runner.
           - name: macOS arm64
             os: macos-15
@@ -87,20 +87,20 @@ jobs:
       - name: Build and smoke-test CPU wheel
         uses: pypa/cibuildwheel@v4.3.5
         with:
-          package-dir: crates/onnx-runtime-python
+          package-dir: crates/nxrt-python
           output-dir: wheelhouse
 
       - name: Check wheel notices and corresponding reader source
         run: |
-          python crates/onnx-genai-symphonia-mkv/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-symphonia-isomp4/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-symphonia-ogg/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-fancy-regex/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-regex-automata/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-toktrie-hf-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-minijinja/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-minijinja-contrib/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-symphonia-mkv/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-symphonia-isomp4/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-symphonia-ogg/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-fancy-regex/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-regex-automata/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-toktrie-hf-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-minijinja/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-minijinja-contrib/verify_distribution.py --source-root . --directory wheelhouse
 
       - name: Upload CPU wheel
         uses: actions/upload-artifact@v7
@@ -155,28 +155,28 @@ jobs:
       - name: Build and import-test CUDA wheel
         uses: pypa/cibuildwheel@v4.3.5
         with:
-          package-dir: crates/onnx-runtime-python
+          package-dir: crates/nxrt-python
           output-dir: wheelhouse
         env:
           CIBW_BEFORE_BUILD: 'python "{package}/stage_cuda_plugin.py"'
 
       - name: Verify CUDA plugin in repaired wheels
-        run: python crates/onnx-runtime-python/stage_cuda_plugin.py --verify wheelhouse
+        run: python crates/nxrt-python/stage_cuda_plugin.py --verify wheelhouse
 
       # CUDA and CPU currently share the nxrt distribution name and wheel tag.
       # Keep CUDA artifacts separate until release engineering chooses a distinct
       # distribution name, version suffix/index, and GPU validation environment.
       - name: Check wheel notices and corresponding reader source
         run: |
-          python crates/onnx-genai-symphonia-mkv/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-symphonia-isomp4/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-symphonia-ogg/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-fancy-regex/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-regex-automata/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-toktrie-hf-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-minijinja/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-minijinja-contrib/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-symphonia-mkv/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-symphonia-isomp4/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-symphonia-ogg/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-fancy-regex/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-regex-automata/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-toktrie-hf-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-minijinja/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-minijinja-contrib/verify_distribution.py --source-root . --directory wheelhouse
 
       - name: Upload CUDA wheel candidate
         uses: actions/upload-artifact@v7

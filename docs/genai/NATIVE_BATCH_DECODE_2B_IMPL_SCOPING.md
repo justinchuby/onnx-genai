@@ -86,7 +86,7 @@ current-main anchor for a 2b-impl PR.
 ## 2. Why "one PR" is not achievable: the decode step is atomic at the
 "produces correct tokens" level
 
-The stage 2a/2b guards in `crates/onnx-genai-bench/tests/fused_batch_prefill.rs`
+The stage 2a/2b guards in `crates/nxrt-bench/tests/fused_batch_prefill.rs`
 exercise the **stateless** `session.run` fused-forward
 (`NativeDecodeSession::run_fused_batch_forward`, `mod.rs:265`), which already
 accepts `[N, …]` shapes because it hands owned inputs straight to ONNX. **That is
@@ -162,20 +162,20 @@ IO bindings, the device argmax, and capture-symbol pinning.
    `[N,vocab]`.
 5. **Greedy device argmax — crosses crates.** `read_greedy_result`
    (`cuda.rs:3227`) calls `binding.device_argmax(vocab, …)` returning one token;
-   the kernel + `device_argmax_scratch_words` live in **`onnx-runtime-ep-cuda`**
-   (its own CI clippy gate, `-p onnx-runtime-ep-cuda --features cuda`). Batched
+   the kernel + `device_argmax_scratch_words` live in **`nxrt-ep-cuda`**
+   (its own CI clippy gate, `-p nxrt-ep-cuda --features cuda`). Batched
    argmax = N results → separate crate change.
 6. **VMM growth/commit request geometry.** `vmm_growth_requests` (`cuda.rs:1971`)
    commits a flat `0..bytes` per binding — fine for a dense head-major bucket at
    any batch (contiguous from 0), but `grow_vmm_mask_in_place` and the seq-major
    commit path `seq_major_kv_commit_requests` (`cuda.rs:1624`, via
-   `kv_commit::live_prefix_ranges` in `onnx-genai-kv`) produce **one dense prefix
+   `kv_commit::live_prefix_ranges` in `nxrt-kv`) produce **one dense prefix
    per batch row**; at N>1 seq-major yields N scattered fragments per binding.
    `live_prefix_ranges` must be proven batch-correct (another crate).
 
    > **Corrected by #920.** `live_prefix_ranges` is in *this* crate —
-   > `crates/onnx-genai-engine/src/native_decode/kv_commit.rs:122` — not
-   > `onnx-genai-kv`, so no cross-crate coordination was needed. It now takes
+   > `crates/nxrt-engine/src/native_decode/kv_commit.rs:122` — not
+   > `nxrt-kv`, so no cross-crate coordination was needed. It now takes
    > `batch` and emits one dense run per sequence at a fixed full-context
    > stride, which is relocation-free; see the correction on §3 for why the
    > growing-bucket path is the one that cannot be made batch-general in
@@ -209,7 +209,7 @@ turns batch-N on.
 - **2b-impl-2 — batched KV growth/commit.** Generalize `vmm_growth_requests`,
   `grow_vmm_mask_in_place`, and the seq-major `live_prefix_ranges` path to N,
   with pure unit tests on the range math (CPU-testable arithmetic) plus mobius.
-- **2b-impl-3 — batched device argmax.** `onnx-runtime-ep-cuda` batched argmax +
+- **2b-impl-3 — batched device argmax.** `nxrt-ep-cuda` batched argmax +
   `read_greedy_result` returning N; guarded by its own clippy gate and a device
   test.
 - **2b-impl-4 — batch symbol pinning, entry points, row-identity guard.** Flip

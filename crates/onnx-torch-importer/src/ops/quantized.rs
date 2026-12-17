@@ -2,7 +2,7 @@
 //! quantization operators onto native ONNX opset 29 `QuantizeLinear` / `DequantizeLinear`
 //! (including native `axis`, `block_size`, and `output_dtype` attributes).
 
-use onnx_runtime_ir::{Attribute, DataType, ValueId};
+use nxrt_ir::{Attribute, DataType, ValueId};
 
 use crate::error::Result;
 use crate::ops::{DispatchOutcome, LoweringCtx};

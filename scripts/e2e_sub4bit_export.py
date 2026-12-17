@@ -34,7 +34,7 @@ def main() -> None:
 
     import mobius.integrations.gguf._builder as gguf_builder
     from mobius.integrations.gguf._tensor_mapping import map_gguf_to_hf_names
-    from mobius.integrations.onnx_genai import write_inference_metadata
+    from mobius.integrations.nxrt import write_inference_metadata
 
     logging.basicConfig(level=logging.INFO)
     args.artifact_root.mkdir(parents=True, exist_ok=True)
