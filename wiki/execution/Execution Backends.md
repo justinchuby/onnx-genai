@@ -11,7 +11,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-17
-updated: 2026-12-15
+updated: 2026-12-17
 ---
 
 # Execution Backends
@@ -75,8 +75,10 @@ CPU, CUDA or plugin EP kernels
 
 ## Execution provider
 
-`onnx-runtime-ep-api` 定义了原生 EP/kernel 契约。具体的 provider 包括 CPU 与
-CUDA。插件 crate 桥接外部/动态 provider。
+`onnx-runtime-ep-api` 定义了原生 EP/kernel 与 `SharedWeightGroup` 契约。具体的原生
+provider 包括 CPU、CUDA 与 QAIRT/QNN（HTP NPU + Adreno GPU）；动态插件 crate 桥接
+Drift 与外部 ORT 风格 provider。`onnx-runtime-session` 提供按需接入的
+`PlacementPlanner`，可结合 `onnx-runtime-cost-model` 与可选内存预算完成异构凸分区放置。
 
 一个 EP 通常拥有或提供:
 
@@ -121,6 +123,7 @@ CLI 支持分别选择后端与 EP。更换模型、后端或 EP 需要重新加
 ## 相关笔记
 
 - [[execution/Drift Execution Provider]]
+- [[execution/QNN Execution Provider and Heterogeneous NPU Placement]]
 - [[execution/Plugin Execution Providers]]
 - [[architecture/Crate Architecture]]
 - [[architecture/Inference Request Lifecycle]]
