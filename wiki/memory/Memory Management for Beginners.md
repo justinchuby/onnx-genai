@@ -158,7 +158,7 @@ trait VirtualBacking: Send + Sync {
 
 ## “拆分 capabilities”是什么意思
 
-Phase 2 已经把这些职责拆开：`DeviceAllocator` 只包含 device identity、
+运行时的内存抽象已将职责拆分为正交 trait：`DeviceAllocator` 只包含 device identity、
 普通 allocation 和整个 allocation 的最终 release。lazy commit/decommit 与
 committed-byte 查询属于可选 `VirtualBacking`；shared-prefix 属于独立可选
 `SharedMapping`。
@@ -291,9 +291,8 @@ allocator 真正释放
 
 ## CUDA 的内建机制只有 VMM 一种
 
-从 memory refactor 的最后一个阶段（issue #1186 Phase 7）开始，**CUDA EP 内建的
-device 内存机制只有 VMM arena**。原先那个 eager 的 `cuMemAlloc` allocator
-（`CudaDeviceAllocator`）以及用来在两者之间切换的开关 `ONNX_GENAI_CUDA_VMM`
+当前 **CUDA EP 内建的 device 内存机制只有 VMM arena**。原先的 eager `cuMemAlloc`
+allocator（`CudaDeviceAllocator`）以及用来在两者之间切换的开关 `ONNX_GENAI_CUDA_VMM`
 都已经删除。
 
 ### 这意味着什么
