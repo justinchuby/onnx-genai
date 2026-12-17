@@ -8,7 +8,7 @@ pub(crate) mod matmul_shader;
 mod plan;
 mod projection;
 mod rewrites;
-mod spatial;
+pub(crate) mod spatial;
 pub(crate) mod word_cast_shader;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -2062,6 +2062,19 @@ impl Clip {
                 })
                 .collect::<Option<_>>()?,
             shapes: selected,
+        })
+    }
+
+    pub(crate) fn new_graph(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
+        let (bounds, slots) = Self::signature(node, opset)?;
+        if shapes.len() != slots.len() || shapes[1..].iter().any(|shape| !shape.is_empty()) {
+            return None;
+        }
+        Some(Self {
+            bounds,
+            slots,
+            inputs: Vec::new(),
+            shapes: shapes.to_vec(),
         })
     }
 

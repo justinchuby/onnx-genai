@@ -219,6 +219,14 @@ impl Reduction {
         matches!(self.operation, Operation::CumSum) && self.scan.is_some()
     }
 
+    pub(crate) fn graph_l2(&self) -> bool {
+        !self.spatial_only && self.scan.is_none() && matches!(self.operation, Operation::L2)
+    }
+
+    pub(crate) fn is_noop_empty_axes(&self) -> bool {
+        self.noop_empty_axes
+    }
+
     pub(crate) fn emit_graph_int64_scan(
         &self,
         builder: &mut crate::drift::builder::Builder,
@@ -290,14 +298,14 @@ impl Reduction {
         Ok(result[0].clone())
     }
 
-    pub(crate) fn graph_axes(
+    pub(crate) fn graph_axes_collapsed(
         &self,
         input: &[usize],
         axes: Option<&[i64]>,
-    ) -> Result<(u32, Vec<usize>)> {
+    ) -> Result<(u32, Vec<usize>, Vec<usize>)> {
         let axes = axes.or(self.axes.as_deref()).unwrap_or_default();
-        let ([mask, ..], shape) = self.plan(input, axes)?;
-        Ok((mask as u32, shape))
+        let ([mask, ..], shape, collapsed) = self.plan_with_collapsed(input, axes)?;
+        Ok((mask as u32, shape, collapsed))
     }
 
     pub(super) fn supports(&self, shapes: &[Shape], types: &[DataType]) -> bool {
@@ -341,6 +349,7 @@ impl Reduction {
         }
     }
 
+    #[cfg(test)]
     fn plan(&self, input: &[usize], axes: &[i64]) -> Result<([i32; 4], Vec<usize>)> {
         let (geometry, output, _) = self.plan_with_collapsed(input, axes)?;
         Ok((geometry, output))
