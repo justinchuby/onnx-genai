@@ -12830,3 +12830,490 @@ fn metal_v5_tensor_scatter_whole_graph_linear_circular_and_in_place_kv() -> anyh
     }
     Ok(())
 }
+
+#[test]
+fn admits_source_allows_verified_gguf_model_functions_and_rejects_shadowed_primitives() {
+    use onnx_runtime_ir::{
+        DataType, Graph, ModelFunction, ModelFunctionKey, Node, NodeId, onnx::FunctionProto,
+        static_shape,
+    };
+
+    // Unused model_functions entry must not cause admits_source to reject a valid graph.
+    let mut graph = Graph::new();
+    graph.ensure_opset_import("", 24);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 4]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 4]));
+    graph.add_input(x);
+    graph.add_output(y);
+    graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]));
+    let unused_decl = FunctionProto {
+        domain: "example.unused".into(),
+        name: "Helper".into(),
+        ..Default::default()
+    };
+    graph.model_functions.insert(
+        ModelFunctionKey::from_function(&unused_decl),
+        ModelFunction {
+            declaration: unused_decl,
+            body: Graph::new(),
+        },
+    );
+    assert!(
+        crate::drift::graph::admits_source(&graph),
+        "unused model_functions should not fail admits_source"
+    );
+
+    // Shadowing a called primitive (Relu) in model_functions must fail closed.
+    let shadow_decl = FunctionProto {
+        domain: String::new(),
+        name: "Relu".into(),
+        ..Default::default()
+    };
+    graph.model_functions.insert(
+        ModelFunctionKey::from_function(&shadow_decl),
+        ModelFunction {
+            declaration: shadow_decl,
+            body: Graph::new(),
+        },
+    );
+    assert!(
+        !crate::drift::graph::admits_source(&graph),
+        "shadowing a called primitive in model_functions must fail closed"
+    );
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_q4k_and_q6k_simdgroup_gemv_match_cpu_reference() -> anyhow::Result<()> {
+    use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use onnx_runtime_ir::{
+        Attribute, DataType, DeviceId, Graph, Node, NodeId, TensorData, WeightRef,
+        dequantize_packed::Format, static_shape,
+    };
+
+    let (_, backend) = crate::selected_backend(None).map_err(anyhow::Error::msg)?;
+    let cpu = DeviceId::cpu();
+
+    // Non-multiple-of-4 N (13) and multi-superblock K (512 = 2 * 256) exercise
+    // both the 4-column SIMD-group fast path and the tail-column guard.
+    let n = 13usize;
+    let k = 512usize;
+    let x_f32: Vec<f32> = (0..k).map(|i| ((i as f32 * 0.037).sin()) * 0.5).collect();
+
+    for (fmt_name, fmt, blk_bytes) in [
+        ("Q4_K", Format::Q4K, 144usize),
+        ("Q6_K", Format::Q6K, 210usize),
+    ] {
+        let blocks_per_row = k / 256;
+        let row_bytes = blocks_per_row * blk_bytes;
+        let mut w_bytes = vec![0u8; n * row_bytes];
+        for row in 0..n {
+            for b in 0..blocks_per_row {
+                let off = row * row_bytes + b * blk_bytes;
+                if fmt_name == "Q4_K" {
+                    // Valid positive FP16 d and dmin + varied scales & qs.
+                    let d = half::f16::from_f32(0.05 + 0.01 * ((row + b) % 5) as f32).to_le_bytes();
+                    let dmin = half::f16::from_f32(0.01 * ((row + 1) % 3) as f32).to_le_bytes();
+                    w_bytes[off..off + 2].copy_from_slice(&d);
+                    w_bytes[off + 2..off + 4].copy_from_slice(&dmin);
+                    for i in 4..blk_bytes {
+                        w_bytes[off + i] = ((row * 31 + b * 17 + i * 13) & 0xff) as u8;
+                    }
+                } else {
+                    // Q6_K: ql[128], qh[64], scales[16], d[2] at offset 208.
+                    for i in 0..208 {
+                        w_bytes[off + i] = ((row * 29 + b * 19 + i * 7) & 0xff) as u8;
+                    }
+                    let d =
+                        half::f16::from_f32(0.02 + 0.005 * ((row + b) % 4) as f32).to_le_bytes();
+                    w_bytes[off + 208..off + 210].copy_from_slice(&d);
+                }
+            }
+        }
+
+        let mut graph = Graph::new();
+        graph.ensure_opset_import("", 24);
+        graph.ensure_opset_import(onnx_runtime_ir::RUNTIME_DOMAIN, 1);
+        let x_id = graph.create_named_value("x", DataType::Float32, static_shape([1, 1, k]));
+        let w_id = graph.create_named_value("w", DataType::Uint8, static_shape([n * row_bytes]));
+        let y_id = graph.create_named_value("y", DataType::Float32, static_shape([1, 1, n]));
+        graph.add_input(x_id);
+        graph.set_initializer(
+            w_id,
+            WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(
+                DataType::Uint8,
+                vec![n * row_bytes],
+                w_bytes.clone(),
+            ))),
+        );
+        graph.add_output(y_id);
+        let mut node = Node::new(
+            NodeId(0),
+            onnx_runtime_ir::packed_matmul::OP,
+            vec![Some(x_id), Some(w_id)],
+            vec![y_id],
+        );
+        node.set_domain(onnx_runtime_ir::RUNTIME_DOMAIN);
+        node.version = Some(1);
+        node.attributes.insert(
+            "format".into(),
+            Attribute::String(fmt.name().as_bytes().to_vec()),
+        );
+        node.attributes
+            .insert("shape".into(), Attribute::Ints(vec![n as i64, k as i64]));
+        graph.insert_node(node);
+
+        // Compute CPU reference directly via Native CPU EP on the exact same graph.
+        let mut cpu_session = onnx_runtime_session::InferenceSession::builder()
+            .model_graph_with_keyed_weights(graph.clone(), Vec::new())
+            .device(onnx_runtime_session::DevicePreference::Cpu)
+            .build()?;
+        let x_tensor = onnx_runtime_session::Tensor::from_f32(&[1, 1, k], &x_f32)?;
+        let cpu_out = cpu_session.run(&[("x", &x_tensor)])?;
+        let expected = cpu_out[0].to_vec_f32();
+
+        assert!(
+            crate::drift::graph::admits_source(&graph),
+            "{fmt_name} whole-graph GEMV must be admitted"
+        );
+        let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &graph)?;
+        let mut actual = vec![f32::NAN; n];
+        kernel.execute(
+            &[TensorView::new(
+                DevicePtr(x_f32.as_ptr().cast()),
+                DataType::Float32,
+                &[1, 1, k],
+                &[k as i64, k as i64, 1],
+                cpu,
+            )],
+            &mut [TensorMut::new(
+                DevicePtrMut(actual.as_mut_ptr().cast()),
+                DataType::Float32,
+                &[1, 1, n],
+                &[n as i64, n as i64, 1],
+                cpu,
+            )],
+        )?;
+
+        let max_err = actual
+            .iter()
+            .zip(&expected)
+            .map(|(a, e)| (a - e).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            actual.iter().all(|v| v.is_finite()) && max_err < 1e-3,
+            "{fmt_name} Metal SIMD-group GEMV mismatch: max_err={max_err} actual={actual:?} expected={expected:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_whole_graph_rotary_gelu_layernorm_and_grouped_conv_match_cpu_reference()
+-> anyhow::Result<()> {
+    use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use onnx_runtime_ir::{
+        Attribute, DataType, DeviceId, Graph, Node, NodeId, TensorData, WeightRef, static_shape,
+    };
+
+    let (_, backend) = crate::selected_backend(None).map_err(anyhow::Error::msg)?;
+    let cpu = DeviceId::cpu();
+
+    // 1. Whole-graph RotaryEmbedding (interleaved=0) -> LayerNormalization -> Gelu.
+    let seq = 3usize;
+    let heads = 2usize;
+    let hd = 8usize;
+    let x_vals: Vec<f32> = (0..seq * heads * hd)
+        .map(|i| ((i as f32 * 0.13).cos()) * 0.7)
+        .collect();
+    let cos_vals: Vec<f32> = (0..seq * (hd / 2))
+        .map(|i| (i as f32 * 0.21).cos())
+        .collect();
+    let sin_vals: Vec<f32> = (0..seq * (hd / 2))
+        .map(|i| (i as f32 * 0.21).sin())
+        .collect();
+    let gamma: Vec<f32> = (0..hd).map(|i| 0.8 + 0.05 * i as f32).collect();
+    let beta: Vec<f32> = (0..hd).map(|i| -0.1 + 0.03 * i as f32).collect();
+
+    let mut graph = Graph::new();
+    graph.ensure_opset_import("", 24);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([1, heads, seq, hd]));
+    let cos = graph.create_named_value("cos", DataType::Float32, static_shape([1, seq, hd / 2]));
+    let sin = graph.create_named_value("sin", DataType::Float32, static_shape([1, seq, hd / 2]));
+    let g_id = graph.create_named_value("gamma", DataType::Float32, static_shape([hd]));
+    let b_id = graph.create_named_value("beta", DataType::Float32, static_shape([hd]));
+    let rot_y = graph.create_value(DataType::Float32, static_shape([1, heads, seq, hd]));
+    let ln_y = graph.create_value(DataType::Float32, static_shape([1, heads, seq, hd]));
+    let out = graph.create_named_value("out", DataType::Float32, static_shape([1, heads, seq, hd]));
+    graph.add_input(x);
+    graph.add_input(cos);
+    graph.add_input(sin);
+    graph.set_initializer(
+        g_id,
+        WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![hd],
+            gamma.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        ))),
+    );
+    graph.set_initializer(
+        b_id,
+        WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![hd],
+            beta.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        ))),
+    );
+    graph.add_output(out);
+    let mut rot = Node::new(
+        NodeId(0),
+        "RotaryEmbedding",
+        vec![Some(x), Some(cos), Some(sin)],
+        vec![rot_y],
+    );
+    rot.attributes
+        .insert("interleaved".into(), Attribute::Int(0));
+    graph.insert_node(rot);
+    let mut ln = Node::new(
+        NodeId(1),
+        "LayerNormalization",
+        vec![Some(rot_y), Some(g_id), Some(b_id)],
+        vec![ln_y],
+    );
+    ln.attributes.insert("axis".into(), Attribute::Int(-1));
+    ln.attributes
+        .insert("epsilon".into(), Attribute::Float(1e-5));
+    graph.insert_node(ln);
+    let mut gelu = Node::new(NodeId(2), "Gelu", vec![Some(ln_y)], vec![out]);
+    gelu.attributes
+        .insert("approximate".into(), Attribute::String(b"none".to_vec()));
+    graph.insert_node(gelu);
+
+    assert!(crate::drift::graph::admits_source(&graph));
+    let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &graph)?;
+    let mut actual = vec![f32::NAN; x_vals.len()];
+    kernel.execute(
+        &[
+            TensorView::new(
+                DevicePtr(x_vals.as_ptr().cast()),
+                DataType::Float32,
+                &[1, heads, seq, hd],
+                &[(heads * seq * hd) as i64, (seq * hd) as i64, hd as i64, 1],
+                cpu,
+            ),
+            TensorView::new(
+                DevicePtr(cos_vals.as_ptr().cast()),
+                DataType::Float32,
+                &[1, seq, hd / 2],
+                &[(seq * hd / 2) as i64, (hd / 2) as i64, 1],
+                cpu,
+            ),
+            TensorView::new(
+                DevicePtr(sin_vals.as_ptr().cast()),
+                DataType::Float32,
+                &[1, seq, hd / 2],
+                &[(seq * hd / 2) as i64, (hd / 2) as i64, 1],
+                cpu,
+            ),
+        ],
+        &mut [TensorMut::new(
+            DevicePtrMut(actual.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[1, heads, seq, hd],
+            &[(heads * seq * hd) as i64, (seq * hd) as i64, hd as i64, 1],
+            cpu,
+        )],
+    )?;
+
+    // Scalar reference for RotaryEmbedding -> LayerNormalization -> Gelu.
+    let mut expected = vec![0.0f32; x_vals.len()];
+    for h in 0..heads {
+        for s in 0..seq {
+            let base = (h * seq + s) * hd;
+            let mut r = vec![0.0f32; hd];
+            for d in 0..hd / 2 {
+                let c = cos_vals[s * (hd / 2) + d];
+                let sn = sin_vals[s * (hd / 2) + d];
+                let x0 = x_vals[base + d];
+                let x1 = x_vals[base + hd / 2 + d];
+                r[d] = x0 * c - x1 * sn;
+                r[hd / 2 + d] = x0 * sn + x1 * c;
+            }
+            let mean: f32 = r.iter().sum::<f32>() / hd as f32;
+            let var: f32 = r.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / hd as f32;
+            let inv = 1.0 / (var + 1e-5f32).sqrt();
+            for d in 0..hd {
+                let z = (r[d] - mean) * inv * gamma[d] + beta[d];
+                let erf_arg = f64::from(z) / std::f64::consts::SQRT_2;
+                // Abramowitz & Stegun erf approximation (error < 1.5e-7).
+                let sign = erf_arg.signum();
+                let ax = erf_arg.abs();
+                let t = 1.0 / (1.0 + 0.3275911 * ax);
+                let poly = t
+                    * (0.254829592
+                        + t * (-0.284496736
+                            + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+                let erf = (sign * (1.0 - poly * (-ax * ax).exp())) as f32;
+                expected[base + d] = 0.5 * z * (1.0 + erf);
+            }
+        }
+    }
+    let max_err = actual
+        .iter()
+        .zip(&expected)
+        .map(|(a, e)| (a - e).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        actual.iter().all(|v| v.is_finite()) && max_err < 1e-3,
+        "RotaryEmbedding+LayerNorm+Gelu mismatch: max_err={max_err}"
+    );
+
+    // 2. Grouped 2D Conv (group=2, depthwise-style 4ch -> 4ch, 3x3).
+    let (cin, cout, grp, h, w, kh, kw) = (4usize, 4usize, 2usize, 5usize, 6usize, 3usize, 3usize);
+    let conv_x: Vec<f32> = (0..cin * h * w)
+        .map(|i| ((i as f32 * 0.19).sin()) * 0.5)
+        .collect();
+    let conv_w: Vec<f32> = (0..cout * (cin / grp) * kh * kw)
+        .map(|i| ((i as f32 * 0.23).cos()) * 0.4)
+        .collect();
+    let conv_b: Vec<f32> = vec![0.1, -0.2, 0.3, -0.05];
+    let mut cg = Graph::new();
+    cg.ensure_opset_import("", 24);
+    let cx = cg.create_named_value("cx", DataType::Float32, static_shape([1, cin, h, w]));
+    let cw = cg.create_named_value(
+        "cw",
+        DataType::Float32,
+        static_shape([cout, cin / grp, kh, kw]),
+    );
+    let cb = cg.create_named_value("cb", DataType::Float32, static_shape([cout]));
+    let cy = cg.create_named_value("cy", DataType::Float32, static_shape([1, cout, h, w]));
+    cg.add_input(cx);
+    cg.set_initializer(
+        cw,
+        WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![cout, cin / grp, kh, kw],
+            conv_w.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        ))),
+    );
+    cg.set_initializer(
+        cb,
+        WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![cout],
+            conv_b.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        ))),
+    );
+    cg.add_output(cy);
+    let mut cnode = Node::new(
+        NodeId(0),
+        "Conv",
+        vec![Some(cx), Some(cw), Some(cb)],
+        vec![cy],
+    );
+    cnode
+        .attributes
+        .insert("group".into(), Attribute::Int(grp as i64));
+    cnode
+        .attributes
+        .insert("pads".into(), Attribute::Ints(vec![1, 1, 1, 1]));
+    cg.insert_node(cnode);
+    assert!(crate::drift::graph::admits_source(&cg));
+    let ckernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &cg)?;
+    let mut cactual = vec![f32::NAN; cout * h * w];
+    ckernel.execute(
+        &[TensorView::new(
+            DevicePtr(conv_x.as_ptr().cast()),
+            DataType::Float32,
+            &[1, cin, h, w],
+            &[(cin * h * w) as i64, (h * w) as i64, w as i64, 1],
+            cpu,
+        )],
+        &mut [TensorMut::new(
+            DevicePtrMut(cactual.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[1, cout, h, w],
+            &[(cout * h * w) as i64, (h * w) as i64, w as i64, 1],
+            cpu,
+        )],
+    )?;
+
+    let mut cexpected = vec![0.0f32; cout * h * w];
+    let cin_g = cin / grp;
+    let cout_g = cout / grp;
+    for oc in 0..cout {
+        let g = oc / cout_g;
+        for oy in 0..h {
+            for ox in 0..w {
+                let mut acc = conv_b[oc];
+                for ic_l in 0..cin_g {
+                    let ic = g * cin_g + ic_l;
+                    for ky in 0..kh {
+                        for kx in 0..kw {
+                            let iy = oy as isize + ky as isize - 1;
+                            let ix = ox as isize + kx as isize - 1;
+                            if iy >= 0 && iy < h as isize && ix >= 0 && ix < w as isize {
+                                let xv = conv_x[(ic * h + iy as usize) * w + ix as usize];
+                                let wv = conv_w[((oc * cin_g + ic_l) * kh + ky) * kw + kx];
+                                acc += xv * wv;
+                            }
+                        }
+                    }
+                }
+                cexpected[(oc * h + oy) * w + ox] = acc;
+            }
+        }
+    }
+    let cmax_err = cactual
+        .iter()
+        .zip(&cexpected)
+        .map(|(a, e)| (a - e).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        cactual.iter().all(|v| v.is_finite()) && cmax_err < 1e-4,
+        "grouped Conv2d mismatch: max_err={cmax_err}"
+    );
+
+    // 3. Whole-graph Gelu(-inf) must return 0.0 (never NaN) for both modes.
+    for approx in ["none", "tanh"] {
+        let mut gg = Graph::new();
+        gg.ensure_opset_import("", 24);
+        let gx = gg.create_named_value("gx", DataType::Float32, static_shape([1, 4]));
+        let gy = gg.create_named_value("gy", DataType::Float32, static_shape([1, 4]));
+        gg.add_input(gx);
+        gg.add_output(gy);
+        let mut gnode = Node::new(NodeId(0), "Gelu", vec![Some(gx)], vec![gy]);
+        gnode.attributes.insert(
+            "approximate".into(),
+            Attribute::String(approx.as_bytes().to_vec()),
+        );
+        gg.insert_node(gnode);
+        let gkernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &gg)?;
+        let g_in = [f32::NEG_INFINITY, -1.0f32, 0.0, 2.0];
+        let mut g_out = [f32::NAN; 4];
+        gkernel.execute(
+            &[TensorView::new(
+                DevicePtr(g_in.as_ptr().cast()),
+                DataType::Float32,
+                &[1, 4],
+                &[4, 1],
+                cpu,
+            )],
+            &mut [TensorMut::new(
+                DevicePtrMut(g_out.as_mut_ptr().cast()),
+                DataType::Float32,
+                &[1, 4],
+                &[4, 1],
+                cpu,
+            )],
+        )?;
+        assert_eq!(
+            g_out[0], 0.0,
+            "Gelu(approximate={approx})(-inf) must return 0.0, got {}",
+            g_out[0]
+        );
+        assert!(g_out.iter().all(|v| v.is_finite()));
+    }
+    Ok(())
+}

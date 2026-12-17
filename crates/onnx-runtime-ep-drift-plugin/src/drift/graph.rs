@@ -231,9 +231,48 @@ pub(crate) fn diagnose_default_rejection(graph: &Graph) -> String {
     bad.join(", ")
 }
 
+fn specialize_gguf_for_graph(node: &Node) -> Option<Node> {
+    let specialized = onnx_runtime_ep_nxrt_ops::gguf::specialize_verified(node)?;
+    if crate::packed_matmul::accepts_graph(&specialized)
+        || crate::packed_grouped::accepts_graph(&specialized)
+        || crate::packed_codecs::is_dequantize_gather(&specialized, 1)
+        || crate::packed_codecs::is_dequantize(&specialized, 29)
+    {
+        Some(specialized)
+    } else {
+        None
+    }
+}
+
+fn is_graph_layer_norm(node: &Node, version: u64) -> bool {
+    node.is_default_domain()
+        && node.op_type == "LayerNormalization"
+        && version >= 17
+        && node.outputs().len() == 1
+        && node
+            .attr("stash_type")
+            .and_then(|a| a.as_int())
+            .unwrap_or(1)
+            == 1
+}
+
+fn has_unspecialized_model_function_call(graph: &Graph) -> bool {
+    !graph.model_functions.is_empty()
+        && graph.nodes().values().any(|node| {
+            let key = onnx_runtime_ir::ModelFunctionKey::from_node(node);
+            graph.model_functions.contains_key(&key)
+                && (onnx_runtime_ir::gguf_functions::verify_model_function_in_catalog(
+                    &graph.model_functions,
+                    &key,
+                )
+                .is_none()
+                    || specialize_gguf_for_graph(node).is_none())
+        })
+}
+
 pub(crate) fn diagnose_source_rejection(graph: &Graph) -> String {
-    if !graph.model_functions.is_empty() {
-        return "has model_functions".into();
+    if has_unspecialized_model_function_call(graph) {
+        return "has unspecialized model_functions call".into();
     }
     if let Err(errs) = graph.validate() {
         return format!("invalid IR: {:?}", &errs[..errs.len().min(3)]);
@@ -262,37 +301,47 @@ pub(crate) fn diagnose_source_rejection(graph: &Graph) -> String {
     }
     for node in graph.nodes().values() {
         let version = graph.effective_opset(node).unwrap_or(0);
-        let ok = node.overload.is_empty()
-            && !node.has_runtime_artifact()
-            && !node.attributes.values().any(|attr| {
+        let specialized = specialize_gguf_for_graph(node);
+        let effective = specialized.as_ref().unwrap_or(node);
+        let eff_version = if specialized.is_some() {
+            if effective.is_default_domain() { 29 } else { 1 }
+        } else {
+            version
+        };
+        let ok = effective.overload.is_empty()
+            && !effective.has_runtime_artifact()
+            && !effective.attributes.values().any(|attr| {
                 matches!(
                     attr,
                     onnx_runtime_ir::Attribute::Graph(_) | onnx_runtime_ir::Attribute::Graphs(_)
                 )
             })
-            && if !node.is_default_domain() {
-                crate::packed_codecs::is_dequantize_gather(node, version)
-                    || crate::packed_grouped::accepts_graph(node)
+            && if !effective.is_default_domain() {
+                crate::packed_codecs::is_dequantize_gather(effective, eff_version)
+                    || crate::packed_matmul::accepts_graph(effective)
+                    || crate::packed_grouped::accepts_graph(effective)
             } else {
-                is_static_view(node)
-                    || graph_reduction(graph, node).is_some()
-                    || crate::cast::cast_target(node, version).is_some()
-                    || crate::cast::is_cast_like(node, version)
-                    || crate::SelectOp::for_node(node, version).is_some()
-                    || crate::attention::AttentionSpec::parse(node, version).is_some()
-                    || (crate::causal_conv::matches(node, version)
-                        && crate::causal_conv::Spec::parse(node, version).is_ok())
-                    || (crate::linear_attention::matches(node, version)
-                        && crate::linear_attention::Spec::parse(node, version).is_ok())
-                    || crate::gather_elements::is_gather_elements(node, version)
-                    || crate::scatter::is_scatter_elements(node, version)
-                    || crate::scatter::is_tensor_scatter(node, version)
-                    || onnx_runtime_ir::packed_matmul::is_transposed_gemm(graph, node)
-                    || is_graph_conv_or_transpose(graph, node)
-                    || is_graph_resize(graph, node)
-                    || (node.op_type == "ConstantOfShape"
+                is_static_view(effective)
+                    || graph_reduction(graph, effective).is_some()
+                    || crate::cast::cast_target(effective, eff_version).is_some()
+                    || crate::cast::is_cast_like(effective, eff_version)
+                    || crate::SelectOp::for_node(effective, eff_version).is_some()
+                    || crate::attention::AttentionSpec::parse(effective, eff_version).is_some()
+                    || crate::rotary::Rotary::accepts_graph_node(effective, eff_version)
+                    || (crate::causal_conv::matches(effective, eff_version)
+                        && crate::causal_conv::Spec::parse(effective, eff_version).is_ok())
+                    || (crate::linear_attention::matches(effective, eff_version)
+                        && crate::linear_attention::Spec::parse(effective, eff_version).is_ok())
+                    || crate::gather_elements::is_gather_elements(effective, eff_version)
+                    || crate::scatter::is_scatter_elements(effective, eff_version)
+                    || crate::scatter::is_tensor_scatter(effective, eff_version)
+                    || onnx_runtime_ir::packed_matmul::is_transposed_gemm(graph, effective)
+                    || is_graph_conv_or_transpose(graph, effective)
+                    || is_graph_layer_norm(effective, eff_version)
+                    || is_graph_resize(graph, effective)
+                    || (effective.op_type == "ConstantOfShape"
                         && matches!(
-                            node.outputs(),
+                            effective.outputs(),
                             [Some(out)]
                                 if matches!(
                                     graph.value(*out).dtype(),
@@ -300,7 +349,7 @@ pub(crate) fn diagnose_source_rejection(graph: &Graph) -> String {
                                 )
                         ))
                     || matches!(
-                        node.op_type.as_str(),
+                        effective.op_type.as_str(),
                         "Shape"
                             | "Constant"
                             | "Range"
@@ -312,6 +361,7 @@ pub(crate) fn diagnose_source_rejection(graph: &Graph) -> String {
                             | "Cos"
                             | "DequantizePacked"
                             | "Div"
+                            | "Gelu"
                             | "GroupedMatMul"
                             | "MatMul"
                             | "Max"
@@ -382,16 +432,20 @@ pub(crate) fn has_gpu_compute(graph: &Graph) -> bool {
         let Some(version) = graph.effective_opset(node) else {
             return false;
         };
-        crate::attention::AttentionSpec::parse(node, version).is_some()
-            || crate::scatter::is_scatter_elements(node, version)
-            || crate::scatter::is_tensor_scatter(node, version)
-            || crate::causal_conv::matches(node, version)
-            || crate::linear_attention::matches(node, version)
-            || onnx_runtime_ir::packed_matmul::is_transposed_gemm(graph, node)
-            || is_graph_conv_or_transpose(graph, node)
-            || (node.is_default_domain()
+        let specialized = specialize_gguf_for_graph(node);
+        let effective = specialized.as_ref().unwrap_or(node);
+        crate::attention::AttentionSpec::parse(effective, version).is_some()
+            || crate::packed_matmul::accepts_graph(effective)
+            || crate::packed_grouped::accepts_graph(effective)
+            || crate::scatter::is_scatter_elements(effective, version)
+            || crate::scatter::is_tensor_scatter(effective, version)
+            || crate::causal_conv::matches(effective, version)
+            || crate::linear_attention::matches(effective, version)
+            || onnx_runtime_ir::packed_matmul::is_transposed_gemm(graph, effective)
+            || is_graph_conv_or_transpose(graph, effective)
+            || (effective.is_default_domain()
                 && matches!(
-                    node.op_type.as_str(),
+                    effective.op_type.as_str(),
                     "MatMul" | "GroupedMatMul" | "DequantizePacked" | "RMSNormalization"
                 ))
     })
@@ -406,7 +460,7 @@ pub(crate) fn backend_supports_whole_graph(api: &Api) -> bool {
 }
 
 pub(crate) fn admits_source(graph: &Graph) -> bool {
-    graph.model_functions.is_empty()
+    !has_unspecialized_model_function_call(graph)
         && graph.validate().is_ok()
         && graph.inputs().iter().chain(graph.outputs()).all(|&id| {
             let value = graph.value(id);
@@ -422,9 +476,17 @@ pub(crate) fn admits_source(graph: &Graph) -> bool {
                 )
         })
         && graph.nodes().values().all(|node| {
-            if !node.overload.is_empty()
-                || node.has_runtime_artifact()
-                || node.attributes.values().any(|attr| {
+            let version = graph.effective_opset(node).unwrap_or(0);
+            let specialized = specialize_gguf_for_graph(node);
+            let effective = specialized.as_ref().unwrap_or(node);
+            let eff_version = if specialized.is_some() {
+                if effective.is_default_domain() { 29 } else { 1 }
+            } else {
+                version
+            };
+            if !effective.overload.is_empty()
+                || effective.has_runtime_artifact()
+                || effective.attributes.values().any(|attr| {
                     matches!(
                         attr,
                         onnx_runtime_ir::Attribute::Graph(_)
@@ -434,30 +496,32 @@ pub(crate) fn admits_source(graph: &Graph) -> bool {
             {
                 return false;
             }
-            let version = graph.effective_opset(node).unwrap_or(0);
-            if !node.is_default_domain() {
-                return crate::packed_codecs::is_dequantize_gather(node, version)
-                    || crate::packed_grouped::accepts_graph(node);
+            if !effective.is_default_domain() {
+                return crate::packed_codecs::is_dequantize_gather(effective, eff_version)
+                    || crate::packed_matmul::accepts_graph(effective)
+                    || crate::packed_grouped::accepts_graph(effective);
             }
-            is_static_view(node)
-                || graph_reduction(graph, node).is_some()
-                || crate::cast::cast_target(node, version).is_some()
-                || crate::cast::is_cast_like(node, version)
-                || crate::SelectOp::for_node(node, version).is_some()
-                || crate::attention::AttentionSpec::parse(node, version).is_some()
-                || (crate::causal_conv::matches(node, version)
-                    && crate::causal_conv::Spec::parse(node, version).is_ok())
-                || (crate::linear_attention::matches(node, version)
-                    && crate::linear_attention::Spec::parse(node, version).is_ok())
-                || crate::gather_elements::is_gather_elements(node, version)
-                || crate::scatter::is_scatter_elements(node, version)
-                || crate::scatter::is_tensor_scatter(node, version)
-                || onnx_runtime_ir::packed_matmul::is_transposed_gemm(graph, node)
-                || is_graph_conv_or_transpose(graph, node)
-                || is_graph_resize(graph, node)
-                || (node.op_type == "ConstantOfShape"
+            is_static_view(effective)
+                || graph_reduction(graph, effective).is_some()
+                || crate::cast::cast_target(effective, eff_version).is_some()
+                || crate::cast::is_cast_like(effective, eff_version)
+                || crate::SelectOp::for_node(effective, eff_version).is_some()
+                || crate::attention::AttentionSpec::parse(effective, eff_version).is_some()
+                || crate::rotary::Rotary::accepts_graph_node(effective, eff_version)
+                || (crate::causal_conv::matches(effective, eff_version)
+                    && crate::causal_conv::Spec::parse(effective, eff_version).is_ok())
+                || (crate::linear_attention::matches(effective, eff_version)
+                    && crate::linear_attention::Spec::parse(effective, eff_version).is_ok())
+                || crate::gather_elements::is_gather_elements(effective, eff_version)
+                || crate::scatter::is_scatter_elements(effective, eff_version)
+                || crate::scatter::is_tensor_scatter(effective, eff_version)
+                || onnx_runtime_ir::packed_matmul::is_transposed_gemm(graph, effective)
+                || is_graph_conv_or_transpose(graph, effective)
+                || is_graph_layer_norm(effective, eff_version)
+                || is_graph_resize(graph, effective)
+                || (effective.op_type == "ConstantOfShape"
                     && matches!(
-                        node.outputs(),
+                        effective.outputs(),
                         [Some(out)]
                             if matches!(
                                 graph.value(*out).dtype(),
@@ -465,7 +529,7 @@ pub(crate) fn admits_source(graph: &Graph) -> bool {
                             )
                     ))
                 || matches!(
-                    node.op_type.as_str(),
+                    effective.op_type.as_str(),
                     "Shape"
                         | "Constant"
                         | "Range"
@@ -477,6 +541,7 @@ pub(crate) fn admits_source(graph: &Graph) -> bool {
                         | "Cos"
                         | "DequantizePacked"
                         | "Div"
+                        | "Gelu"
                         | "GroupedMatMul"
                         | "MatMul"
                         | "Max"
@@ -2178,6 +2243,11 @@ fn compile_graph(
         .nodes()
         .values()
         .any(|node| node.is_default_domain() && node.op_type == "CastLike");
+    let gguf_rewrites: Vec<(NodeId, Node)> = graph
+        .nodes()
+        .iter()
+        .filter_map(|(node_id, node)| specialize_gguf_for_graph(node).map(|n| (node_id, n)))
+        .collect();
     let fuse_packed = graph.nodes().values().any(|node| {
         node.is_default_domain()
             && matches!(
@@ -2198,6 +2268,7 @@ fn compile_graph(
     let rewritten;
     let graph = if fold_shapes
         || normalize_cast_like
+        || !gguf_rewrites.is_empty()
         || fuse_packed
         || fuse_writeback
         || fuse_stream_slices
@@ -2205,6 +2276,9 @@ fn compile_graph(
     {
         let mut candidate = graph.clone();
         let context = PassContext::new();
+        for (node_id, specialized) in gguf_rewrites {
+            candidate.replace_node(node_id, specialized);
+        }
         if normalize_cast_like {
             let cast_like_rewrites: Vec<(NodeId, Node)> = candidate
                 .nodes()
@@ -3141,6 +3215,13 @@ fn compile_graph(
                 continue;
             }
             if let Some(ig) = match_q8_vector_input_gate(graph, proj, &skipped_views) {
+                if ig.skipped.iter().any(|s| {
+                    q8_swiglu_pairs.contains_key(s)
+                        || gated_norms.contains_key(s)
+                        || q8_gated_projs.contains_key(s)
+                }) {
+                    continue;
+                }
                 skipped_views.extend(ig.skipped.iter().copied());
                 q8_input_gated_projs.insert(nid, ig);
             }
@@ -5685,6 +5766,10 @@ MAIN_FUNCTION($0) {{
                     && crate::packed_matmul::accepts_graph(projection)
                     && matches!(projection.inputs(), [Some(_), Some(weights)]
                         if graph.value(*weights).dtype() == DataType::Uint8)
+                    && onnx_runtime_ir::dequantize_packed::Metadata::from_node(projection)
+                        .is_ok_and(|meta| {
+                            meta.format() == onnx_runtime_ir::dequantize_packed::Format::Q8_0
+                        })
             });
             if recurrent_value || packed_projection {
                 let backing =
@@ -6531,6 +6616,7 @@ MAIN_FUNCTION($0) {{
             if slot.is_none()
                 && node.is_default_domain()
                 && (node.op_type == "Clip"
+                    || (node.op_type == "RotaryEmbedding" && index == 3)
                     || (matches!(
                         node.op_type.as_str(),
                         "TensorScatter" | "Conv" | "ConvTranspose"
@@ -9994,6 +10080,21 @@ fn emit(
             .emit_graph(builder, inputs)
             .map_err(|error| unsupported(node, error));
     }
+    if crate::rotary::Rotary::accepts_graph_node(node, version) {
+        let mut shapes = Vec::with_capacity(node.inputs().len());
+        let mut dtypes = Vec::with_capacity(node.inputs().len());
+        for slot in node.inputs() {
+            if let Some(id) = slot {
+                shapes.push(logical_shape(graph, *id)?);
+                dtypes.push(graph.value(*id).dtype());
+            } else {
+                shapes.push(Vec::new());
+                dtypes.push(DataType::Float32);
+            }
+        }
+        return crate::rotary::Rotary::emit_graph(builder, node, version, inputs, &shapes, &dtypes)
+            .map_err(|error| unsupported(node, error));
+    }
     if is_graph_resize(graph, node) {
         let [x] = inputs else {
             return Err(unsupported(node, "Resize expects one data operand"));
@@ -10149,6 +10250,112 @@ MAIN_FUNCTION($0) {{
                 broadcast_binary(builder, node, op, &left, &right)
             } else {
                 broadcast_binary(builder, node, op, a, b)
+            }
+        }
+        ("Gelu", [x]) if version >= 20 => {
+            let approx = node
+                .attr("approximate")
+                .and_then(|a| a.as_str())
+                .unwrap_or("none");
+            let [b, h, w, c] = x.shape();
+            let slices = (c as usize).div_ceil(4) as u32;
+            let body = match approx {
+                "tanh" => {
+                    r#"
+  float4 v = args.src.Read(x, y, s, b);
+  float4 k = ucl::Init<float4>(0.7978845608f) * (v + ucl::Init<float4>(0.044715f) * v * v * v);
+  float4 res = select(ucl::Init<float4>(0.5f) * v * (ucl::Init<float4>(1.0f) + tanh(k)), ucl::Init<float4>(0.0f), isinf(v) && (v < ucl::Init<float4>(0.0f)));
+  args.output.Write(res, x, y, s, b);
+"#
+                }
+                "none" => {
+                    r#"
+  float4 v = args.src.Read(x, y, s, b);
+  float4 z = fabs(v) * ucl::Init<float4>(0.7071067811865475f);
+  float4 t = ucl::Init<float4>(1.0f) / (ucl::Init<float4>(1.0f) + ucl::Init<float4>(0.3275911f) * z);
+  float4 poly = t * (ucl::Init<float4>(0.254829592f) + t * (ucl::Init<float4>(-0.284496736f) + t * (ucl::Init<float4>(1.421413741f) + t * (ucl::Init<float4>(-1.453152027f) + t * ucl::Init<float4>(1.061405429f)))));
+  float4 erf_abs = ucl::Init<float4>(1.0f) - poly * exp(-z * z);
+  float4 erf_v = copysign(erf_abs, v);
+  float4 res = select(ucl::Init<float4>(0.5f) * v * (ucl::Init<float4>(1.0f) + erf_v), ucl::Init<float4>(0.0f), isinf(v) && (v < ucl::Init<float4>(0.0f)));
+  args.output.Write(res, x, y, s, b);
+"#
+                }
+                _ => return Err(unsupported(node, "unsupported Gelu approximate mode")),
+            };
+            let shader = format!(
+                r#"
+MAIN_FUNCTION($0) {{
+  int s = ucl::GetGlobalId<0>();
+  int x = ucl::GetGlobalId<1>();
+  int b_y = ucl::GetGlobalId<2>();
+  int b = b_y / {h};
+  int y = b_y % {h};
+  if (s >= args.output.Slices() || x >= {w} || b >= {b}) return;
+{body}}}
+"#
+            );
+            // SAFETY: grid coordinates match exact `[b, h, w, c]` tensor bounds.
+            unsafe {
+                builder.shader(
+                    &shader,
+                    &[(c"src", x)],
+                    &[(c"output", Tensor::new(x.shape(), Scalar::F32)?)],
+                    Some([slices, w as u32, (b * h) as u32]),
+                    None,
+                )
+            }
+            .map(|mut outs| outs.pop().expect("gelu output"))
+        }
+        ("LayerNormalization", [x, scale] | [x, scale, _])
+            if version >= 17
+                && node.outputs().len() == 1
+                && node
+                    .attr("stash_type")
+                    .and_then(|a| a.as_int())
+                    .unwrap_or(1)
+                    == 1 =>
+        {
+            let raw_axis = node.attr("axis").and_then(|a| a.as_int()).unwrap_or(-1);
+            let norm_axis = onnx_runtime_ir::squeeze::normalize_axes(&[raw_axis], rank)
+                .map_err(|error| unsupported(node, error))?[0];
+            let eps = node
+                .attr("epsilon")
+                .and_then(|a| a.as_float())
+                .unwrap_or(1e-5);
+            if !eps.is_finite() || eps < 0.0 || kept.len() > 4 {
+                return Err(unsupported(
+                    node,
+                    "LayerNormalization invalid epsilon or rank",
+                ));
+            }
+            let mut mask = 0u32;
+            for (slot, &logical) in kept.iter().enumerate() {
+                if logical >= norm_axis {
+                    mask |= 1u32 << (4 - kept.len() + slot);
+                }
+            }
+            let mean = builder.reduce(crate::drift::builder::Reduction::Mean, x, mask)?;
+            let centered = builder.binary(Binary::Sub, x, &mean)?;
+            let sq = builder.binary(Binary::Mul, &centered, &centered)?;
+            let var = builder.reduce(crate::drift::builder::Reduction::Mean, &sq, mask)?;
+            let eps_c = builder.constant(Tensor::new([1; 4], Scalar::F32)?, &eps.to_le_bytes())?;
+            let var_eps = builder.binary(Binary::Add, &var, &eps_c)?;
+            let std = builder.unary(Unary::Sqrt, &var_eps)?;
+            let normed = builder.binary(Binary::Div, &centered, &std)?;
+            let scale_shape = logical_shape(graph, node.inputs()[1].unwrap())?;
+            let scale_wire = aligned_wire(&scale_shape, &first)
+                .ok_or_else(|| unsupported(node, "LayerNormalization scale exceeds BHWC limits"))?;
+            let scale_aligned = builder.reshape(scale, scale_wire)?;
+            let scaled = builder.binary(Binary::Mul, &normed, &scale_aligned)?;
+            if let Some(bias) = inputs.get(2) {
+                let bias_shape = logical_shape(graph, node.inputs()[2].unwrap())?;
+                let bias_wire = aligned_wire(&bias_shape, &first).ok_or_else(|| {
+                    unsupported(node, "LayerNormalization bias exceeds BHWC limits")
+                })?;
+                let bias_aligned = builder.reshape(bias, bias_wire)?;
+                builder.binary(Binary::Add, &scaled, &bias_aligned)
+            } else {
+                Ok(scaled)
             }
         }
         ("RMSNormalization", [x, scale]) => {
@@ -10385,7 +10592,8 @@ fn is_graph_conv_or_transpose(graph: &Graph, node: &Node) -> bool {
     if !rank_ok {
         return false;
     }
-    if node.attr("group").and_then(|a| a.as_int()).unwrap_or(1) != 1 {
+    let group = node.attr("group").and_then(|a| a.as_int()).unwrap_or(1);
+    if group < 1 || (rank == 3 && group != 1) {
         return false;
     }
     if node
@@ -10449,6 +10657,7 @@ fn half_conv_weight_source(graph: &Graph, value: ValueId) -> Option<(ValueId, Da
         slot == 1
             && is_graph_conv_or_transpose(graph, consumer)
             && consumer.op_type == "Conv"
+            && consumer.attr("group").and_then(|a| a.as_int()).unwrap_or(1) == 1
             && consumer
                 .inputs()
                 .first()
@@ -10477,6 +10686,7 @@ fn half_conv_source(graph: &Graph, value: ValueId) -> Option<(ValueId, DataType)
         let consumer = graph.node(consumer_id);
         if !is_graph_conv_or_transpose(graph, consumer)
             || consumer.op_type != "Conv"
+            || consumer.attr("group").and_then(|a| a.as_int()).unwrap_or(1) != 1
             || !matches!(slot, 1 | 2)
         {
             return false;
@@ -10572,11 +10782,17 @@ fn emit_graph_conv2d_or_3d(
             ),
             _ => return Err(unsupported(node, "Conv expects rank 4 or 5 tensors")),
         };
+    let group = usize::try_from(node.attr("group").and_then(|a| a.as_int()).unwrap_or(1))
+        .ok()
+        .filter(|&g| g >= 1)
+        .ok_or_else(|| unsupported(node, "Conv invalid group"))?;
     if batch == 0
         || out_b != batch
         || ic == 0
-        || w_ic != ic
+        || !ic.is_multiple_of(group)
+        || w_ic != ic / group
         || oc == 0
+        || !oc.is_multiple_of(group)
         || out_oc != oc
         || id == 0
         || ih == 0
@@ -10710,7 +10926,10 @@ fn emit_graph_conv2d_or_3d(
         let kd_kh = k_dhw[0]
             .checked_mul(k_dhw[1])
             .ok_or_else(|| unsupported(node, "Conv kd*kh overflow"))?;
-        let w_4d = builder.reshape(w, [oc_i32, ic_i32, kd_kh, k_dhw[2]])?;
+        let w_ic_i32 = i32::try_from(w_ic).map_err(|_| unsupported(node, "Conv w_ic overflow"))?;
+        let group_i32 =
+            i32::try_from(group).map_err(|_| unsupported(node, "Conv group overflow"))?;
+        let w_4d = builder.reshape(w, [oc_i32, w_ic_i32, kd_kh, k_dhw[2]])?;
         let b_4d = bias
             .map(|b_val| builder.reshape(b_val, [1, oc_i32, 1, 1]))
             .transpose()?;
@@ -10726,7 +10945,7 @@ fn emit_graph_conv2d_or_3d(
             strides,
             dilations,
             pads_before,
-            1,
+            group_i32,
         )?
     };
     let target = tensor(graph, output)?.shape();

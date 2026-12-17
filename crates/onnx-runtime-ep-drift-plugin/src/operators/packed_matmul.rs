@@ -164,8 +164,11 @@ pub(super) fn admit(node: &Node, shapes: &[Shape], dtypes: &[DataType]) -> Resul
 /// The weight port retains its original GGUF bytes, viewed as little-endian words.
 pub(crate) fn accepts_graph(node: &Node) -> bool {
     matches(node)
-        && Matrix::from_node(node)
-            .is_ok_and(|m| m.weights != DataType::Float32 && (m.n * m.row_bytes).is_multiple_of(4))
+        && Matrix::from_node(node).is_ok_and(|m| {
+            m.weights != DataType::Float32
+                && (m.n * m.row_bytes).is_multiple_of(4)
+                && m.format.is_none_or(|f| !packed_codecs::iq::needs_grid(f))
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -634,6 +637,92 @@ pub(crate) fn emit_graph_with_gate(
                 )
             }?;
             builder.matmul(&activation, &rhs[0])?
+        };
+        return builder.reshape(&result, output_shape);
+    }
+    let format = matrix.format.unwrap_or(Format::Q8_0);
+    if format != Format::Q8_0 {
+        if head_view.is_some() || input_gate.is_some() || scalar_sigmoid_gate.is_some() {
+            return Err(invalid("fused head/gate projections require Q8_0 format"));
+        }
+        let (block, _) = format.block();
+        let blocks = depth / block;
+        // Fast 32-lane cooperative SIMD-group GEMV for Q4_K and Q6_K (all 32 lanes
+        // cooperate across each 256-element superblock with 4 columns/simdgroup and
+        // 4 simdgroups/workgroup, reusing activation loads 4x across columns).
+        if rows == 1
+            && subgroup
+            && matches!(format, Format::Q4K | Format::Q6K)
+            && builder.supports_x_workgroup(32)?
+        {
+            let slices = columns.div_ceil(4);
+            let sg_per_wg = if slices >= 4 && builder.supports_x_workgroup(128)? {
+                4usize
+            } else {
+                1usize
+            };
+            let wg_threads = (sg_per_wg * 32) as u32;
+            let groups_z = slices.div_ceil(sg_per_wg) as u32;
+            let source = if format == Format::Q4K {
+                metal_q4k_gemv_4col(columns, blocks, matrix.row_bytes, sg_per_wg)
+            } else {
+                metal_q6k_gemv_4col(columns, blocks, matrix.row_bytes, sg_per_wg)
+            };
+            // SAFETY: reads validated `[1, 1, 1, depth]` FP32 activations and exact
+            // block-aligned packed Q4_K/Q6_K weights (`columns * row_bytes`).
+            let result = unsafe {
+                builder.shader(
+                    &source,
+                    &[(c"x", &activation), (c"weights", weights)],
+                    &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
+                    Some([wg_threads, 1, groups_z]),
+                    Some([wg_threads, 1, 1]),
+                )
+            }?;
+            return builder.reshape(&result[0], output_shape);
+        }
+        let blocks_per_partial = (32 * BLOCKS_PER_PARTIAL / block).max(1);
+        let partials = blocks.div_ceil(blocks_per_partial).min(MAX_PARTIALS);
+        let use_subgroup =
+            rows == 1 && partials > 1 && subgroup && builder.supports_x_workgroup(32)?;
+        let source = projection_shader(
+            columns,
+            blocks,
+            partials,
+            use_subgroup,
+            &codec_dot(format, matrix.row_bytes),
+        );
+        let (out_desc, grid, group) = if use_subgroup {
+            (
+                Tensor::new(output_wire, Scalar::F32)?,
+                Some([32, rows as u32, columns.div_ceil(4) as u32]),
+                Some([32, 1, 1]),
+            )
+        } else {
+            (
+                Tensor::new(
+                    [1, partials as i32, rows as i32, columns as i32],
+                    Scalar::F32,
+                )?,
+                None,
+                None,
+            )
+        };
+        // SAFETY: projection_shader reads validated `[1, 1, rows, depth]` activations and
+        // exact block-aligned packed GGUF weights.
+        let partial = unsafe {
+            builder.shader(
+                &source,
+                &[(c"x", &activation), (c"weights", weights)],
+                &[(c"output", out_desc)],
+                grid,
+                group,
+            )
+        }?;
+        let result = if use_subgroup || partials == 1 {
+            partial[0].clone()
+        } else {
+            builder.reduce(crate::drift::builder::Reduction::Sum, &partial[0], 1 << 1)?
         };
         return builder.reshape(&result, output_shape);
     }
@@ -1230,6 +1319,155 @@ impl Kernel for PackedMatMul {
         EXECUTIONS.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
+}
+
+fn metal_q4k_gemv_4col(
+    columns: usize,
+    blocks: usize,
+    row_bytes: usize,
+    sg_per_wg: usize,
+) -> String {
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int tid = ucl::GetLocalId<0>();
+  int sg = tid >> 5;
+  int lane = tid & 31;
+  int slice = ucl::GetGroupId<2>() * {sg_per_wg} + sg;
+  int col0 = slice * 4;
+  if (col0 >= {columns}) return;
+  device const uchar* w_base = reinterpret_cast<device const uchar*>(args.weights.GetHandle());
+  int g = lane >> 3;
+  int j_idx = lane & 7;
+  int j4 = j_idx * 4;
+  int sub_lo = g * 2;
+  int sub_hi = sub_lo + 1;
+  int q_off = 16 + g * 32 + j4;
+  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+  int c0 = col0;
+  int c1 = min(col0 + 1, {columns} - 1);
+  int c2 = min(col0 + 2, {columns} - 1);
+  int c3 = min(col0 + 3, {columns} - 1);
+  device const uchar* r0 = w_base + (size_t)c0 * {row_bytes}u;
+  device const uchar* r1 = w_base + (size_t)c1 * {row_bytes}u;
+  device const uchar* r2 = w_base + (size_t)c2 * {row_bytes}u;
+  device const uchar* r3 = w_base + (size_t)c3 * {row_bytes}u;
+  for (int blk = 0; blk < {blocks}; ++blk) {{
+    int x_base = blk * 64 + g * 16 + j_idx;
+    float4 xl = args.x.Read(0, 0, x_base, 0);
+    float4 xh = args.x.Read(0, 0, x_base + 8, 0);
+    float sxl = xl.x + xl.y + xl.z + xl.w;
+    float sxh = xh.x + xh.y + xh.z + xh.w;
+    size_t boff = (size_t)blk * 144u;
+    #define Q4K_COL(ROW_PTR, ACC) {{ \
+      device const uchar* p = (ROW_PTR) + boff; \
+      float d = float(*reinterpret_cast<device const half*>(p)); \
+      float dm = float(*reinterpret_cast<device const half*>(p + 2)); \
+      uint sl, ml, sh, mh; \
+      if (g < 2) {{ \
+        sl = p[4 + sub_lo] & 63u; ml = p[8 + sub_lo] & 63u; \
+        sh = p[4 + sub_hi] & 63u; mh = p[8 + sub_hi] & 63u; \
+      }} else {{ \
+        int s0 = sub_lo - 4; int s1 = sub_hi - 4; \
+        sl = (p[12 + s0] & 15u) | ((p[4 + s0] >> 6u) << 4u); \
+        ml = (p[12 + s0] >> 4u) | ((p[8 + s0] >> 6u) << 4u); \
+        sh = (p[12 + s1] & 15u) | ((p[4 + s1] >> 6u) << 4u); \
+        mh = (p[12 + s1] >> 4u) | ((p[8 + s1] >> 6u) << 4u); \
+      }} \
+      uint q4 = *reinterpret_cast<device const uint*>(p + q_off); \
+      float dl = float(q4 & 15u) * xl.x + float((q4 >> 8u) & 15u) * xl.y \
+               + float((q4 >> 16u) & 15u) * xl.z + float((q4 >> 24u) & 15u) * xl.w; \
+      float dh = float((q4 >> 4u) & 15u) * xh.x + float((q4 >> 12u) & 15u) * xh.y \
+               + float((q4 >> 20u) & 15u) * xh.z + float((q4 >> 28u) & 15u) * xh.w; \
+      (ACC) += d * (float(sl) * dl + float(sh) * dh) - dm * (float(ml) * sxl + float(mh) * sxh); \
+    }}
+    Q4K_COL(r0, acc0);
+    Q4K_COL(r1, acc1);
+    Q4K_COL(r2, acc2);
+    Q4K_COL(r3, acc3);
+    #undef Q4K_COL
+  }}
+  float4 res = float4(simd_sum(acc0), simd_sum(acc1), simd_sum(acc2), simd_sum(acc3));
+  if (lane == 0) {{
+    args.output.Write(res, 0, 0, slice, 0);
+  }}
+}}
+"#
+    )
+}
+
+fn metal_q6k_gemv_4col(
+    columns: usize,
+    blocks: usize,
+    row_bytes: usize,
+    sg_per_wg: usize,
+) -> String {
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int tid = ucl::GetLocalId<0>();
+  int sg = tid >> 5;
+  int lane = tid & 31;
+  int slice = ucl::GetGroupId<2>() * {sg_per_wg} + sg;
+  int col0 = slice * 4;
+  if (col0 >= {columns}) return;
+  device const uchar* w_base = reinterpret_cast<device const uchar*>(args.weights.GetHandle());
+  int g = lane >> 3;
+  int j_idx = lane & 7;
+  int j4 = j_idx * 4;
+  int half_idx = g >> 1;
+  uint nib_sh = uint((g & 1) * 4);
+  uint qh_sh_a = uint((g & 1) * 4);
+  uint qh_sh_b = qh_sh_a + 2u;
+  int ql_off = half_idx * 64 + j4;
+  int qh_off = 128 + half_idx * 32 + j4;
+  int sc_a_off = 192 + g * 4 + (j4 >> 4);
+  int sc_b_off = sc_a_off + 2;
+  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+  int c0 = col0;
+  int c1 = min(col0 + 1, {columns} - 1);
+  int c2 = min(col0 + 2, {columns} - 1);
+  int c3 = min(col0 + 3, {columns} - 1);
+  device const uchar* r0 = w_base + (size_t)c0 * {row_bytes}u;
+  device const uchar* r1 = w_base + (size_t)c1 * {row_bytes}u;
+  device const uchar* r2 = w_base + (size_t)c2 * {row_bytes}u;
+  device const uchar* r3 = w_base + (size_t)c3 * {row_bytes}u;
+  for (int blk = 0; blk < {blocks}; ++blk) {{
+    int x_base = blk * 64 + g * 16 + j_idx;
+    float4 xa = args.x.Read(0, 0, x_base, 0);
+    float4 xb = args.x.Read(0, 0, x_base + 8, 0);
+    size_t boff = (size_t)blk * 210u;
+    #define Q6K_COL(ROW_PTR, ACC) {{ \
+      device const uchar* p = (ROW_PTR) + boff; \
+      float d = float(*reinterpret_cast<device const half*>(p + 208)); \
+      float sca = float(as_type<char>(p[sc_a_off])); \
+      float scb = float(as_type<char>(p[sc_b_off])); \
+      device const uchar* qla = p + ql_off; \
+      device const uchar* qlb = qla + 32; \
+      device const uchar* qhp = p + qh_off; \
+      float da = float(int(((qla[0] >> nib_sh) & 15u) | (((qhp[0] >> qh_sh_a) & 3u) << 4u)) - 32) * xa.x \
+               + float(int(((qla[1] >> nib_sh) & 15u) | (((qhp[1] >> qh_sh_a) & 3u) << 4u)) - 32) * xa.y \
+               + float(int(((qla[2] >> nib_sh) & 15u) | (((qhp[2] >> qh_sh_a) & 3u) << 4u)) - 32) * xa.z \
+               + float(int(((qla[3] >> nib_sh) & 15u) | (((qhp[3] >> qh_sh_a) & 3u) << 4u)) - 32) * xa.w; \
+      float db = float(int(((qlb[0] >> nib_sh) & 15u) | (((qhp[0] >> qh_sh_b) & 3u) << 4u)) - 32) * xb.x \
+               + float(int(((qlb[1] >> nib_sh) & 15u) | (((qhp[1] >> qh_sh_b) & 3u) << 4u)) - 32) * xb.y \
+               + float(int(((qlb[2] >> nib_sh) & 15u) | (((qhp[2] >> qh_sh_b) & 3u) << 4u)) - 32) * xb.z \
+               + float(int(((qlb[3] >> nib_sh) & 15u) | (((qhp[3] >> qh_sh_b) & 3u) << 4u)) - 32) * xb.w; \
+      (ACC) += d * (sca * da + scb * db); \
+    }}
+    Q6K_COL(r0, acc0);
+    Q6K_COL(r1, acc1);
+    Q6K_COL(r2, acc2);
+    Q6K_COL(r3, acc3);
+    #undef Q6K_COL
+  }}
+  float4 res = float4(simd_sum(acc0), simd_sum(acc1), simd_sum(acc2), simd_sum(acc3));
+  if (lane == 0) {{
+    args.output.Write(res, 0, 0, slice, 0);
+  }}
+}}
+"#
+    )
 }
 
 fn codec_dot(format: Format, row_bytes: usize) -> String {

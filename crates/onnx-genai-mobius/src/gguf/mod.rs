@@ -600,7 +600,9 @@ impl ResolvedDecoder {
             ResolvedKind::Sequential(module) => {
                 module.build_with_logits_indices(task, limits, logits_indices_input)
             }
-            ResolvedKind::Lfm3(module) => module.build(task, limits, logits_indices_input),
+            ResolvedKind::Lfm3(module) => {
+                module.build_with_fixed_kv(task, limits, logits_indices_input, prefer_fixed_qsa)
+            }
             ResolvedKind::Rwkv(module) => module.build(task, limits, logits_indices_input),
             ResolvedKind::DsaMhc(module) => module.build(task, limits, logits_indices_input),
             ResolvedKind::Encoder(_) => {
