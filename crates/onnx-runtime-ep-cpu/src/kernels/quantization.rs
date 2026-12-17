@@ -1,10 +1,55 @@
 //! Standard ONNX linear quantization kernels.
 
+use std::borrow::Cow;
+use std::mem::MaybeUninit;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
 use onnx_runtime_ir::int16_quantization as q16;
 use onnx_runtime_ir::{DataType, Node};
 
-use super::{check_arity, to_dense_bytes, write_dense_bytes};
+use super::{check_arity, outputs_actually_overlap, to_dense_bytes, write_dense_bytes};
+use crate::dtype::{
+    NumericElem, output_direct_write_eligible_typed, slice_byte_range, to_dense_borrowed,
+    to_dense_f32_widen, validate_host_output, write_dense,
+};
+
+#[cfg(not(miri))]
+const MIN_PARALLEL_QUANT_ELEMS: usize = 32 * 1024;
+#[cfg(miri)]
+const MIN_PARALLEL_QUANT_ELEMS: usize = 32;
+
+#[cfg(not(miri))]
+const QUANT_TASK_WORK_ELEMS: usize = 16 * 1024;
+#[cfg(miri)]
+const QUANT_TASK_WORK_ELEMS: usize = 16;
+
+#[cfg(test)]
+static PARALLEL_QUANT_NATIVE_DISPATCHES: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn record_parallel_quant_dispatch(backend: crate::task_runtime::Backend) {
+    #[cfg(test)]
+    if backend == crate::task_runtime::Backend::Native {
+        PARALLEL_QUANT_NATIVE_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+    }
+    #[cfg(not(test))]
+    let _ = backend;
+}
+
+fn validate_host_input(op: &str, slot: usize, input: &TensorView) -> Result<()> {
+    input.validate()?;
+    if !input.device.is_host_accessible() {
+        return Err(EpError::InvalidTensorView {
+            reason: format!(
+                "{op}: input {slot} is on non-host device {:?}; transfer it to CPU first",
+                input.device
+            ),
+        });
+    }
+    Ok(())
+}
 
 pub struct QuantizeLinearKernel {
     axis: i64,
@@ -107,15 +152,30 @@ impl KernelFactory for DynamicQuantizeLinearFactory {
 }
 
 impl Kernel for QuantizeLinearKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("QuantizeLinear", inputs, outputs, 2, 3, 1)?;
+        for (slot, input) in inputs.iter().enumerate() {
+            if slot == 2 && input.is_absent() {
+                continue;
+            }
+            validate_host_input("QuantizeLinear", slot, input)?;
+        }
+        validate_host_output("QuantizeLinear", &outputs[0])?;
+        if outputs[0].shape != inputs[0].shape {
+            return Err(EpError::KernelFailed(format!(
+                "QuantizeLinear: output shape {:?} must match input shape {:?}",
+                outputs[0].shape, inputs[0].shape
+            )));
+        }
         if let Some((revision, node)) = &self.int16
             && q16::is_code(outputs[0].dtype)
         {
             return self.quantize_int16(*revision, node, inputs, &mut outputs[0]);
         }
-        let x = read_floats("QuantizeLinear", &inputs[0])?;
-        let scale = read_floats("QuantizeLinear", &inputs[1])?;
         let zp_dtype = if inputs.len() == 3 && !inputs[2].is_absent() {
             inputs[2].dtype
         } else {
@@ -127,34 +187,239 @@ impl Kernel for QuantizeLinearKernel {
                 outputs[0].dtype
             )));
         }
+        if !matches!(
+            inputs[0].dtype,
+            DataType::Float32 | DataType::Float16 | DataType::BFloat16
+        ) {
+            return Err(EpError::KernelFailed(format!(
+                "QuantizeLinear: only Float32, Float16, and BFloat16 inputs are supported, got {:?}",
+                inputs[0].dtype
+            )));
+        }
+        if !matches!(
+            inputs[1].dtype,
+            DataType::Float32 | DataType::Float16 | DataType::BFloat16
+        ) {
+            return Err(EpError::KernelFailed(format!(
+                "QuantizeLinear: only Float32, Float16, and BFloat16 scales are supported, got {:?}",
+                inputs[1].dtype
+            )));
+        }
+        // Validate parameter shapes up front before materializing `scale` or `zp`
+        // so oversized invalid strided views fail immediately without allocating.
+        let zp_shape = inputs.get(2).filter(|v| !v.is_absent()).map(|v| v.shape);
+        let params = Params::from_shapes(
+            "QuantizeLinear",
+            inputs[0].shape,
+            inputs[1].shape,
+            zp_shape,
+            self.axis,
+            self.block_size,
+        )?;
         let zp = if inputs.len() == 3 && !inputs[2].is_absent() {
             read_integers("QuantizeLinear", &inputs[2], false)?
         } else {
             vec![0]
         };
-        let params = Params::new(
-            "QuantizeLinear",
-            inputs[0].shape,
-            inputs[1].shape,
-            &scale,
-            inputs.get(2).filter(|v| !v.is_absent()).map(|v| v.shape),
-            &zp,
-            self.axis,
-            self.block_size,
-        )?;
-        let mut bytes = Vec::with_capacity(x.len() * zp_dtype.byte_size());
-        for (i, value) in x.into_iter().enumerate() {
-            let p = params.at(i);
-            let quantized =
-                (value / scale[p]).round_ties_even() as i64 + zp[if zp.len() == 1 { 0 } else { p }];
-            write_integer(&mut bytes, zp_dtype, quantized)?;
+        let mut staged_u8: Vec<u8> = Vec::new();
+        let mut staged_i8: Vec<i8> = Vec::new();
+        let mut staged_i32: Vec<i32> = Vec::new();
+        let direct;
+        {
+            let scale_cow = to_dense_f32_widen("QuantizeLinear", &inputs[1])?;
+            let scale: &[f32] = &scale_cow;
+            validate_scale_and_zp("QuantizeLinear", scale, &zp)?;
+            let len = onnx_runtime_ir::checked_numel(inputs[0].shape).ok_or_else(|| {
+                EpError::KernelFailed(format!(
+                    "QuantizeLinear: input shape {:?} overflows element count",
+                    inputs[0].shape
+                ))
+            })?;
+            if len == 0 {
+                if !matches!(zp_dtype, DataType::Int8 | DataType::Uint8 | DataType::Int32) {
+                    return Err(EpError::KernelFailed(format!(
+                        "QuantizeLinear: unsupported output dtype {zp_dtype:?}"
+                    )));
+                }
+                return Ok(());
+            }
+            let x_cow = to_dense_f32_widen("QuantizeLinear", &inputs[0])?;
+            let x: &[f32] = &x_cow;
+            let mut read_ranges = Vec::with_capacity(2);
+            if let Cow::Borrowed(s) = &x_cow {
+                read_ranges.push(slice_byte_range(s));
+            }
+            if let Cow::Borrowed(s) = &scale_cow {
+                read_ranges.push(slice_byte_range(s));
+            }
+
+            match zp_dtype {
+                DataType::Uint8 => {
+                    direct =
+                        output_direct_write_eligible_typed::<u8>(&outputs[0], len, &read_ranges);
+                    if direct {
+                        // SAFETY: disjoint aligned contiguous host output of `len` u8s.
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                outputs[0].data_ptr_mut::<MaybeUninit<u8>>(),
+                                len,
+                            )
+                        };
+                        quantize_f32_into(x, scale, &zp, &params, dst, |q| {
+                            q.clamp(0, i64::from(u8::MAX)) as u8
+                        });
+                    } else {
+                        staged_u8.try_reserve_exact(len).map_err(|_| {
+                            EpError::KernelFailed(format!(
+                                "QuantizeLinear: failed to allocate {len} output elements"
+                            ))
+                        })?;
+                        quantize_f32_into(
+                            x,
+                            scale,
+                            &zp,
+                            &params,
+                            &mut staged_u8.spare_capacity_mut()[..len],
+                            |q| q.clamp(0, i64::from(u8::MAX)) as u8,
+                        );
+                        // SAFETY: initialized all `len` slots.
+                        unsafe { staged_u8.set_len(len) };
+                    }
+                }
+                DataType::Int8 => {
+                    direct =
+                        output_direct_write_eligible_typed::<i8>(&outputs[0], len, &read_ranges);
+                    if direct {
+                        // SAFETY: disjoint aligned contiguous host output of `len` i8s.
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                outputs[0].data_ptr_mut::<MaybeUninit<i8>>(),
+                                len,
+                            )
+                        };
+                        quantize_f32_into(x, scale, &zp, &params, dst, |q| {
+                            q.clamp(i64::from(i8::MIN), i64::from(i8::MAX)) as i8
+                        });
+                    } else {
+                        staged_i8.try_reserve_exact(len).map_err(|_| {
+                            EpError::KernelFailed(format!(
+                                "QuantizeLinear: failed to allocate {len} output elements"
+                            ))
+                        })?;
+                        quantize_f32_into(
+                            x,
+                            scale,
+                            &zp,
+                            &params,
+                            &mut staged_i8.spare_capacity_mut()[..len],
+                            |q| q.clamp(i64::from(i8::MIN), i64::from(i8::MAX)) as i8,
+                        );
+                        // SAFETY: initialized all `len` slots.
+                        unsafe { staged_i8.set_len(len) };
+                    }
+                }
+                DataType::Int32 => {
+                    direct =
+                        output_direct_write_eligible_typed::<i32>(&outputs[0], len, &read_ranges);
+                    if direct {
+                        // SAFETY: disjoint aligned contiguous host output of `len` i32s.
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                outputs[0].data_ptr_mut::<MaybeUninit<i32>>(),
+                                len,
+                            )
+                        };
+                        quantize_f32_into(x, scale, &zp, &params, dst, |q| {
+                            q.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+                        });
+                    } else {
+                        staged_i32.try_reserve_exact(len).map_err(|_| {
+                            EpError::KernelFailed(format!(
+                                "QuantizeLinear: failed to allocate {len} output elements"
+                            ))
+                        })?;
+                        quantize_f32_into(
+                            x,
+                            scale,
+                            &zp,
+                            &params,
+                            &mut staged_i32.spare_capacity_mut()[..len],
+                            |q| q.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                        );
+                        // SAFETY: initialized all `len` slots.
+                        unsafe { staged_i32.set_len(len) };
+                    }
+                }
+                other => {
+                    return Err(EpError::KernelFailed(format!(
+                        "QuantizeLinear: unsupported output dtype {other:?}"
+                    )));
+                }
+            }
         }
-        write_dense_bytes(&mut outputs[0], &bytes)
+        if direct {
+            return Ok(());
+        }
+        match zp_dtype {
+            DataType::Uint8 => write_dense::<u8>(&mut outputs[0], &staged_u8),
+            DataType::Int8 => write_dense::<i8>(&mut outputs[0], &staged_i8),
+            DataType::Int32 => write_dense::<i32>(&mut outputs[0], &staged_i32),
+            _ => unreachable!(),
+        }
     }
 
     fn supports_strided_input(&self, _input_idx: usize) -> bool {
         true
     }
+}
+
+fn quantize_f32_into<Out: Copy + Send>(
+    x: &[f32],
+    scale: &[f32],
+    zp: &[i64],
+    params: &Params,
+    dst: &mut [MaybeUninit<Out>],
+    clamp: fn(i64) -> Out,
+) {
+    let len = x.len();
+    let scalar_params = params.count == 1;
+    let scalar_zp = zp.len() == 1;
+    let zp0 = zp[0];
+    let s0 = scale[0];
+
+    let run_range = |start: usize, out_slice: &mut [MaybeUninit<Out>]| {
+        if scalar_params {
+            for (i, slot) in out_slice.iter_mut().enumerate() {
+                let q = ((x[start + i] / s0).round_ties_even() as i64).saturating_add(zp0);
+                slot.write(clamp(q));
+            }
+        } else if scalar_zp {
+            for (i, slot) in out_slice.iter_mut().enumerate() {
+                let p = params.at(start + i);
+                let q = ((x[start + i] / scale[p]).round_ties_even() as i64).saturating_add(zp0);
+                slot.write(clamp(q));
+            }
+        } else {
+            for (i, slot) in out_slice.iter_mut().enumerate() {
+                let p = params.at(start + i);
+                let q = ((x[start + i] / scale[p]).round_ties_even() as i64).saturating_add(zp[p]);
+                slot.write(clamp(q));
+            }
+        }
+    };
+
+    if len >= MIN_PARALLEL_QUANT_ELEMS && crate::task_runtime::caller_has_standard_fp_mode() {
+        let min_elems = QUANT_TASK_WORK_ELEMS.clamp(1, len);
+        if len / min_elems >= 2 {
+            let backend = crate::task_runtime::chunk_runs_mut(dst, 1, min_elems, |start, run| {
+                let _fp = crate::task_runtime::StandardFpModeGuard::enter();
+                run_range(start, run);
+            });
+            record_parallel_quant_dispatch(backend);
+            return;
+        }
+    }
+    run_range(0, dst);
 }
 
 impl QuantizeLinearKernel {
@@ -192,6 +457,14 @@ impl QuantizeLinearKernel {
             inputs[1].dtype,
         )
         .map_err(invalid)?;
+        let params = Params::from_shapes(
+            op,
+            inputs[0].shape,
+            inputs[1].shape,
+            zp.map(|v| v.shape),
+            self.axis,
+            self.block_size,
+        )?;
         let read = |view: &TensorView| -> Result<Vec<f64>> {
             if view.dtype == DataType::Int32 {
                 Ok(read_integers(op, view, false)?
@@ -202,19 +475,13 @@ impl QuantizeLinearKernel {
                 Ok(read_floats(op, view)?.into_iter().map(f64::from).collect())
             }
         };
-        let x = read(&inputs[0])?;
         let scale = read(&inputs[1])?;
         let zeros = zp.map_or_else(|| Ok(vec![0]), |view| read_integers(op, view, true))?;
-        let params = Params::new(
-            op,
-            inputs[0].shape,
-            inputs[1].shape,
-            &scale,
-            zp.map(|v| v.shape),
-            &zeros,
-            self.axis,
-            self.block_size,
-        )?;
+        validate_scale_and_zp(op, &scale, &zeros)?;
+        if inputs[0].shape.contains(&0) {
+            return Ok(());
+        }
+        let x = read(&inputs[0])?;
         let narrow = |value: f64| match precision {
             DataType::Float16 => half::f16::from_f64(value).to_f64(),
             DataType::BFloat16 => half::bf16::from_f64(value).to_f64(),
@@ -237,8 +504,25 @@ impl QuantizeLinearKernel {
 }
 
 impl Kernel for DequantizeLinearKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("DequantizeLinear", inputs, outputs, 2, 3, 1)?;
+        for (slot, input) in inputs.iter().enumerate() {
+            if slot == 2 && input.is_absent() {
+                continue;
+            }
+            validate_host_input("DequantizeLinear", slot, input)?;
+        }
+        validate_host_output("DequantizeLinear", &outputs[0])?;
+        if outputs[0].shape != inputs[0].shape {
+            return Err(EpError::KernelFailed(format!(
+                "DequantizeLinear: output shape {:?} must match input shape {:?}",
+                outputs[0].shape, inputs[0].shape
+            )));
+        }
         let accepts_int16 = self.int16.is_some();
         if let Some((revision, node)) = &self.int16
             && q16::is_code(inputs[0].dtype)
@@ -248,8 +532,15 @@ impl Kernel for DequantizeLinearKernel {
                 .map_err(invalid)?;
             q16::validate_dequantize_scale(*revision, inputs[1].dtype).map_err(invalid)?;
         }
-        let x = read_integers("DequantizeLinear", &inputs[0], accepts_int16)?;
-        let scale = read_floats("DequantizeLinear", &inputs[1])?;
+        if !matches!(
+            inputs[1].dtype,
+            DataType::Float32 | DataType::Float16 | DataType::BFloat16
+        ) {
+            return Err(EpError::KernelFailed(format!(
+                "DequantizeLinear: only Float32, Float16, and BFloat16 scales are supported, got {:?}",
+                inputs[1].dtype
+            )));
+        }
         let output_dtype = self.output_dtype.unwrap_or(inputs[1].dtype);
         if outputs[0].dtype != output_dtype {
             return Err(EpError::KernelFailed(format!(
@@ -257,6 +548,15 @@ impl Kernel for DequantizeLinearKernel {
                 outputs[0].dtype
             )));
         }
+        let zp_shape = inputs.get(2).filter(|v| !v.is_absent()).map(|v| v.shape);
+        let params = Params::from_shapes(
+            "DequantizeLinear",
+            inputs[0].shape,
+            inputs[1].shape,
+            zp_shape,
+            self.axis,
+            self.block_size,
+        )?;
         let zp = if inputs.len() == 3 && !inputs[2].is_absent() {
             if inputs[2].dtype != inputs[0].dtype {
                 return Err(EpError::KernelFailed(format!(
@@ -264,29 +564,88 @@ impl Kernel for DequantizeLinearKernel {
                     inputs[2].dtype, inputs[0].dtype
                 )));
             }
-            read_integers("DequantizeLinear", &inputs[2], accepts_int16)?
+            let values = read_integers("DequantizeLinear", &inputs[2], accepts_int16)?;
+            if inputs[0].dtype == DataType::Int32 && values.iter().any(|&v| v != 0) {
+                return Err(EpError::KernelFailed(
+                    "DequantizeLinear: Int32 zero_point must be all zeros per the ONNX specification"
+                        .into(),
+                ));
+            }
+            values
         } else {
             vec![0]
         };
-        let params = Params::new(
-            "DequantizeLinear",
-            inputs[0].shape,
-            inputs[1].shape,
-            &scale,
-            inputs.get(2).filter(|v| !v.is_absent()).map(|v| v.shape),
-            &zp,
-            self.axis,
-            self.block_size,
-        )?;
-        let out: Vec<f32> = x
-            .into_iter()
-            .enumerate()
-            .map(|(i, value)| {
-                let p = params.at(i);
-                (value - zp[if zp.len() == 1 { 0 } else { p }]) as f32 * scale[p]
-            })
-            .collect();
-        write_floats(&mut outputs[0], &out)
+        let len = onnx_runtime_ir::checked_numel(inputs[0].shape).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "DequantizeLinear: input shape {:?} overflows element count",
+                inputs[0].shape
+            ))
+        })?;
+        match inputs[0].dtype {
+            DataType::Uint8 => dequantize_dispatch_out::<u8>(
+                &params,
+                inputs,
+                &mut outputs[0],
+                &zp,
+                len,
+                output_dtype,
+            ),
+            DataType::Int8 => dequantize_dispatch_out::<i8>(
+                &params,
+                inputs,
+                &mut outputs[0],
+                &zp,
+                len,
+                output_dtype,
+            ),
+            DataType::Int16 if accepts_int16 => dequantize_dispatch_out::<i16>(
+                &params,
+                inputs,
+                &mut outputs[0],
+                &zp,
+                len,
+                output_dtype,
+            ),
+            DataType::Uint16 if accepts_int16 => dequantize_dispatch_out::<u16>(
+                &params,
+                inputs,
+                &mut outputs[0],
+                &zp,
+                len,
+                output_dtype,
+            ),
+            DataType::Int32 => dequantize_dispatch_out::<i32>(
+                &params,
+                inputs,
+                &mut outputs[0],
+                &zp,
+                len,
+                output_dtype,
+            ),
+            DataType::Int4 | DataType::Uint4 => {
+                let scale = read_floats("DequantizeLinear", &inputs[1])?;
+                validate_scale_and_zp("DequantizeLinear", &scale, &zp)?;
+                if len == 0 {
+                    return Ok(());
+                }
+                let x = read_integers("DequantizeLinear", &inputs[0], accepts_int16)?;
+                let out: Vec<f32> = x
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, value)| {
+                        let p = params.at(i);
+                        (value - zp[if zp.len() == 1 { 0 } else { p }]) as f32 * scale[p]
+                    })
+                    .collect();
+                write_floats(&mut outputs[0], &out)
+            }
+            other => {
+                let extra = if accepts_int16 { "Int16, Uint16, " } else { "" };
+                Err(EpError::KernelFailed(format!(
+                    "DequantizeLinear: expected Int4, Uint4, Int8, Uint8, {extra}or Int32 quantized tensors, got {other:?}"
+                )))
+            }
+        }
     }
 
     fn supports_strided_input(&self, _input_idx: usize) -> bool {
@@ -294,9 +653,212 @@ impl Kernel for DequantizeLinearKernel {
     }
 }
 
+fn dequantize_dispatch_out<In: NumericElem + Copy + Send + Sync + Into<i64>>(
+    params: &Params,
+    inputs: &[TensorView],
+    output: &mut TensorMut,
+    zp: &[i64],
+    len: usize,
+    output_dtype: DataType,
+) -> Result<()> {
+    match output_dtype {
+        DataType::Float32 => dequantize_typed::<In, f32>(params, inputs, output, zp, len, |v| v),
+        DataType::Float16 => {
+            dequantize_typed::<In, half::f16>(params, inputs, output, zp, len, half::f16::from_f32)
+        }
+        DataType::BFloat16 => dequantize_typed::<In, half::bf16>(
+            params,
+            inputs,
+            output,
+            zp,
+            len,
+            half::bf16::from_f32,
+        ),
+        other => Err(EpError::KernelFailed(format!(
+            "DequantizeLinear: floating output must be Float32, Float16, or BFloat16, got {other:?}"
+        ))),
+    }
+}
+
+fn dequantize_typed<
+    In: NumericElem + Copy + Send + Sync + Into<i64>,
+    Out: NumericElem + Copy + Send,
+>(
+    params: &Params,
+    inputs: &[TensorView],
+    output: &mut TensorMut,
+    zp: &[i64],
+    len: usize,
+    narrow: fn(f32) -> Out,
+) -> Result<()> {
+    let mut staged: Vec<Out> = Vec::new();
+    let direct;
+    {
+        let scale_cow = to_dense_f32_widen("DequantizeLinear", &inputs[1])?;
+        let scale: &[f32] = &scale_cow;
+        validate_scale_and_zp("DequantizeLinear", scale, zp)?;
+        if len == 0 {
+            return Ok(());
+        }
+        let x_cow = to_dense_borrowed::<In>("DequantizeLinear", &inputs[0])?;
+        let x: &[In] = &x_cow;
+        let mut read_ranges = Vec::with_capacity(2);
+        if let Cow::Borrowed(s) = &x_cow {
+            read_ranges.push(slice_byte_range(s));
+        }
+        if let Cow::Borrowed(s) = &scale_cow {
+            read_ranges.push(slice_byte_range(s));
+        }
+        direct = output_direct_write_eligible_typed::<Out>(output, len, &read_ranges);
+
+        let scalar_params = params.count == 1;
+        let scalar_zp = zp.len() == 1;
+        let zp0 = zp[0];
+        let s0 = scale[0];
+
+        let run_range = |start: usize, out_slice: &mut [MaybeUninit<Out>]| {
+            if scalar_params {
+                for (i, slot) in out_slice.iter_mut().enumerate() {
+                    let v = (x[start + i].into() - zp0) as f32 * s0;
+                    slot.write(narrow(v));
+                }
+            } else if scalar_zp {
+                for (i, slot) in out_slice.iter_mut().enumerate() {
+                    let p = params.at(start + i);
+                    let v = (x[start + i].into() - zp0) as f32 * scale[p];
+                    slot.write(narrow(v));
+                }
+            } else {
+                for (i, slot) in out_slice.iter_mut().enumerate() {
+                    let p = params.at(start + i);
+                    let v = (x[start + i].into() - zp[p]) as f32 * scale[p];
+                    slot.write(narrow(v));
+                }
+            }
+        };
+
+        let fill = |dst: &mut [MaybeUninit<Out>]| {
+            if len >= MIN_PARALLEL_QUANT_ELEMS && crate::task_runtime::caller_has_standard_fp_mode()
+            {
+                let min_elems = QUANT_TASK_WORK_ELEMS.clamp(1, len);
+                if len / min_elems >= 2 {
+                    let backend =
+                        crate::task_runtime::chunk_runs_mut(dst, 1, min_elems, |start, run| {
+                            let _fp = crate::task_runtime::StandardFpModeGuard::enter();
+                            run_range(start, run);
+                        });
+                    record_parallel_quant_dispatch(backend);
+                    return;
+                }
+            }
+            run_range(0, dst);
+        };
+
+        if direct {
+            // SAFETY: disjoint aligned contiguous host output of `len` `Out`s.
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(output.data_ptr_mut::<MaybeUninit<Out>>(), len)
+            };
+            fill(dst);
+        } else {
+            staged.try_reserve_exact(len).map_err(|_| {
+                EpError::KernelFailed(format!(
+                    "DequantizeLinear: failed to allocate {len} output elements"
+                ))
+            })?;
+            fill(&mut staged.spare_capacity_mut()[..len]);
+            // SAFETY: `fill` initialized all `len` slots.
+            unsafe { staged.set_len(len) };
+        }
+    }
+    if direct {
+        Ok(())
+    } else {
+        write_dense::<Out>(output, &staged)
+    }
+}
+
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+/// Exact O(rank) disjointness check between a potentially large strided tensor
+/// and a scalar output, avoiding the 65,536-element cap of general enumeration
+/// when regular stride periodicity proves the scalar sits strictly in a gap.
+fn strided_tensor_overlaps_scalar(tensor: &TensorMut, scalar: &TensorMut) -> bool {
+    if tensor.shape.contains(&0) {
+        return false;
+    }
+    let s_size = scalar.dtype.byte_size();
+    let t_size = tensor.dtype.byte_size();
+    if s_size == 0 || t_size == 0 {
+        return false;
+    }
+    let Some(s_start) = (scalar.data.0 as usize).checked_add(scalar.byte_offset) else {
+        return true;
+    };
+    let Some(s_end) = s_start.checked_add(s_size) else {
+        return true;
+    };
+    let Some(t_origin) = (tensor.data.0 as usize).checked_add(tensor.byte_offset) else {
+        return true;
+    };
+    let mut min_off = 0i128;
+    let mut max_off = 0i128;
+    let mut stride_gcd = 0u128;
+    for (&dim, &stride) in tensor.shape.iter().zip(tensor.strides.iter()) {
+        if dim <= 1 || stride == 0 {
+            continue;
+        }
+        let step_bytes = i128::from(stride) * (t_size as i128);
+        let span = step_bytes * ((dim - 1) as i128);
+        if span < 0 {
+            min_off += span;
+        } else {
+            max_off += span;
+        }
+        stride_gcd = gcd_u128(stride_gcd, step_bytes.unsigned_abs());
+    }
+    let t_min = (t_origin as i128) + min_off;
+    let t_max_end = (t_origin as i128) + max_off + (t_size as i128);
+    if (s_end as i128) <= t_min || t_max_end <= (s_start as i128) {
+        return false;
+    }
+    // Every written element of `tensor` starts at `t_origin + k * stride_gcd`.
+    // If `stride_gcd > t_size` and no byte in `[s_start, s_end)` falls inside
+    // `[0, t_size)` modulo `stride_gcd`, the scalar sits strictly in a stride gap.
+    if stride_gcd > t_size as u128 {
+        let mut any_hit = false;
+        for addr in s_start..s_end {
+            let rem = ((addr as i128) - (t_origin as i128)).rem_euclid(stride_gcd as i128) as u128;
+            if rem < t_size as u128 {
+                any_hit = true;
+                break;
+            }
+        }
+        if !any_hit {
+            return false;
+        }
+    }
+    outputs_actually_overlap(tensor, scalar)
+}
+
 impl Kernel for DynamicQuantizeLinearKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("DynamicQuantizeLinear", inputs, outputs, 1, 1, 3)?;
+        validate_host_input("DynamicQuantizeLinear", 0, &inputs[0])?;
+        for out in outputs.iter() {
+            validate_host_output("DynamicQuantizeLinear", out)?;
+        }
         if inputs[0].dtype != DataType::Float32 {
             return Err(EpError::KernelFailed(format!(
                 "DynamicQuantizeLinear: input dtype must be Float32 per the ONNX schema, got {:?}; \
@@ -312,22 +874,111 @@ impl Kernel for DynamicQuantizeLinearKernel {
                 "DynamicQuantizeLinear: output dtypes must be Uint8, Float32, Uint8".into(),
             ));
         }
-        let x = read_floats("DynamicQuantizeLinear", &inputs[0])?;
-        let (mut min, mut max) = (0.0f32, 0.0f32);
-        for &value in &x {
-            min = min.min(value);
-            max = max.max(value);
+        if outputs[0].shape != inputs[0].shape {
+            return Err(EpError::KernelFailed(format!(
+                "DynamicQuantizeLinear: output 0 shape {:?} must match input shape {:?}",
+                outputs[0].shape, inputs[0].shape
+            )));
         }
-        let scale = (max - min) / 255.0;
-        let scale = if scale == 0.0 { 1.0 } else { scale };
-        let zp = (-min / scale).round_ties_even().clamp(0.0, 255.0) as u8;
-        let y: Vec<u8> = x
-            .iter()
-            .map(|&value| ((value / scale).round_ties_even() + zp as f32).clamp(0.0, 255.0) as u8)
-            .collect();
-        write_dense_bytes(&mut outputs[0], &y)?;
-        write_floats(&mut outputs[1], &[scale])?;
-        write_dense_bytes(&mut outputs[2], &[zp])
+        if !outputs[1].shape.is_empty() || !outputs[2].shape.is_empty() {
+            return Err(EpError::KernelFailed(format!(
+                "DynamicQuantizeLinear: scale and zero_point outputs must be scalars, got {:?} and {:?}",
+                outputs[1].shape, outputs[2].shape
+            )));
+        }
+        if strided_tensor_overlaps_scalar(&outputs[0], &outputs[1])
+            || strided_tensor_overlaps_scalar(&outputs[0], &outputs[2])
+            || outputs_actually_overlap(&outputs[1], &outputs[2])
+        {
+            return Err(EpError::KernelFailed(
+                "DynamicQuantizeLinear: output buffers must not overlap".into(),
+            ));
+        }
+
+        let len = onnx_runtime_ir::checked_numel(inputs[0].shape).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "DynamicQuantizeLinear: input shape {:?} overflows element count",
+                inputs[0].shape
+            ))
+        })?;
+        let mut staged_y: Vec<u8> = Vec::new();
+        let mut direct_y = false;
+        let (scale, zp);
+        {
+            let x_cow = to_dense_borrowed::<f32>("DynamicQuantizeLinear", &inputs[0])?;
+            let x: &[f32] = &x_cow;
+            let (mut min, mut max) = (0.0f32, 0.0f32);
+            for &value in x {
+                min = min.min(value);
+                max = max.max(value);
+            }
+            let raw_scale = (max - min) / 255.0;
+            scale = if raw_scale == 0.0 { 1.0 } else { raw_scale };
+            zp = (-min / scale).round_ties_even().clamp(0.0, 255.0) as u8;
+            let zp_f32 = zp as f32;
+
+            if len > 0 {
+                let mut read_ranges = Vec::with_capacity(1);
+                if let Cow::Borrowed(s) = &x_cow {
+                    read_ranges.push(slice_byte_range(s));
+                }
+                direct_y = output_direct_write_eligible_typed::<u8>(&outputs[0], len, &read_ranges);
+                let fill = |dst: &mut [MaybeUninit<u8>]| {
+                    if len >= MIN_PARALLEL_QUANT_ELEMS
+                        && crate::task_runtime::caller_has_standard_fp_mode()
+                    {
+                        let min_elems = QUANT_TASK_WORK_ELEMS.clamp(1, len);
+                        if len / min_elems >= 2 {
+                            let backend = crate::task_runtime::chunk_runs_mut(
+                                dst,
+                                1,
+                                min_elems,
+                                |start, run| {
+                                    let _fp = crate::task_runtime::StandardFpModeGuard::enter();
+                                    for (i, slot) in run.iter_mut().enumerate() {
+                                        let q = ((x[start + i] / scale).round_ties_even() + zp_f32)
+                                            .clamp(0.0, 255.0)
+                                            as u8;
+                                        slot.write(q);
+                                    }
+                                },
+                            );
+                            record_parallel_quant_dispatch(backend);
+                            return;
+                        }
+                    }
+                    for (&value, slot) in x.iter().zip(dst.iter_mut()) {
+                        slot.write(
+                            ((value / scale).round_ties_even() + zp_f32).clamp(0.0, 255.0) as u8,
+                        );
+                    }
+                };
+                if direct_y {
+                    // SAFETY: disjoint aligned contiguous host output of `len` u8s.
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            outputs[0].data_ptr_mut::<MaybeUninit<u8>>(),
+                            len,
+                        )
+                    };
+                    fill(dst);
+                } else {
+                    staged_y.try_reserve_exact(len).map_err(|_| {
+                        EpError::KernelFailed(format!(
+                            "DynamicQuantizeLinear: failed to allocate {len} output bytes"
+                        ))
+                    })?;
+                    fill(&mut staged_y.spare_capacity_mut()[..len]);
+                    // SAFETY: `fill` initialized all `len` bytes.
+                    unsafe { staged_y.set_len(len) };
+                }
+            }
+        }
+        if len > 0 && !direct_y {
+            write_dense::<u8>(&mut outputs[0], &staged_y)?;
+        }
+        write_dense::<f32>(&mut outputs[1], &[scale])?;
+        write_dense::<u8>(&mut outputs[2], &[zp])
     }
 
     fn supports_strided_input(&self, _input_idx: usize) -> bool {
@@ -343,31 +994,32 @@ struct Params {
     blocked: bool,
 }
 
+fn validate_scale_and_zp<T: Into<f64> + Copy>(op: &str, scale: &[T], zp: &[i64]) -> Result<()> {
+    if scale.iter().any(|&s| {
+        let s = s.into();
+        s <= 0.0 || !s.is_finite()
+    }) {
+        return Err(EpError::KernelFailed(format!(
+            "{op}: scale values must be finite and positive"
+        )));
+    }
+    if zp.len() != 1 && zp.len() != scale.len() {
+        return Err(EpError::KernelFailed(format!(
+            "{op}: zero_point must be scalar or have the same length as scale"
+        )));
+    }
+    Ok(())
+}
+
 impl Params {
-    #[allow(clippy::too_many_arguments)]
-    fn new<T: Into<f64> + Copy>(
+    fn from_shapes(
         op: &str,
         x_shape: &[usize],
         scale_shape: &[usize],
-        scale: &[T],
         zp_shape: Option<&[usize]>,
-        zp: &[i64],
         axis: i64,
         block_size: Option<usize>,
     ) -> Result<Self> {
-        if scale.iter().any(|&s| {
-            let s = s.into();
-            s <= 0.0 || !s.is_finite()
-        }) {
-            return Err(EpError::KernelFailed(format!(
-                "{op}: scale values must be finite and positive"
-            )));
-        }
-        if zp.len() != 1 && zp.len() != scale.len() {
-            return Err(EpError::KernelFailed(format!(
-                "{op}: zero_point must be scalar or have the same length as scale"
-            )));
-        }
         if let Some(shape) = zp_shape
             && shape != scale_shape
         {
@@ -375,7 +1027,12 @@ impl Params {
                 "{op}: zero_point shape {shape:?} must match scale shape {scale_shape:?}"
             )));
         }
-        if block_size.is_none() && scale_shape.is_empty() && scale.len() == 1 {
+        let scale_len = onnx_runtime_ir::checked_numel(scale_shape).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "{op}: scale shape {scale_shape:?} overflows element count"
+            ))
+        })?;
+        if block_size.is_none() && scale_shape.is_empty() && scale_len == 1 {
             return Ok(Self {
                 axis_dim: 1,
                 inner: 1,
@@ -403,11 +1060,23 @@ impl Params {
                 "{op}: scale shape {scale_shape:?} must be {expected_shape:?} for axis {axis} and block_size {block_size}"
             )));
         }
+        // Empty tensors never compute parameter indices, so avoid multiplying
+        // trailing extents that might overflow on valid empty strided views.
+        let inner = if x_shape.contains(&0) {
+            0
+        } else {
+            onnx_runtime_ir::checked_numel(&x_shape[axis + 1..]).ok_or_else(|| {
+                EpError::KernelFailed(format!(
+                    "{op}: trailing shape {:?} overflows element count",
+                    &x_shape[axis + 1..]
+                ))
+            })?
+        };
         Ok(Self {
             axis_dim,
-            inner: x_shape[axis + 1..].iter().product(),
+            inner,
             block_size,
-            count: scale.len(),
+            count: scale_len,
             blocked,
         })
     }
@@ -458,7 +1127,15 @@ fn read_floats(op: &str, view: &TensorView) -> Result<Vec<f32>> {
 fn read_integers(op: &str, view: &TensorView, int16: bool) -> Result<Vec<i64>> {
     if matches!(view.dtype, DataType::Int4 | DataType::Uint4) {
         view.validate()?;
-        if !view.device.is_host_accessible() || !view.is_contiguous() {
+        if !view.device.is_host_accessible() {
+            return Err(EpError::KernelFailed(format!(
+                "{op}: sub-byte inputs must be host-accessible"
+            )));
+        }
+        if view.numel() == 0 {
+            return Ok(Vec::new());
+        }
+        if !view.is_contiguous() {
             return Err(EpError::KernelFailed(format!(
                 "{op}: sub-byte inputs must be contiguous and host-accessible"
             )));
@@ -862,5 +1539,365 @@ mod tests {
             )
             .unwrap_err();
         assert!(format!("{error}").contains("Float32 per the ONNX schema"));
+    }
+
+    #[test]
+    fn quantization_saturating_add_parallel_uninit_and_host_miri() {
+        use onnx_runtime_ep_api::{DeviceId, DevicePtr, DevicePtrMut};
+
+        let pool_width = crate::task_runtime::testing::pool_width();
+        if cfg!(miri) {
+            assert!(
+                pool_width >= 2,
+                "parallel quantization Miri test requires at least 2 task workers (got {pool_width})"
+            );
+        }
+        let expect_native = pool_width >= 2;
+
+        // 1. Regression: +inf / huge positive float with positive zero_point must saturate to 255, not wrap/panic.
+        let extreme = Owned::f32(&[4], &[f32::INFINITY, f32::MAX, f32::NEG_INFINITY, -1e38]);
+        let s = Owned::f32(&[], &[1.0]);
+        let zp = Owned::u8(&[], &[128]);
+        let mut out_ext = Owned::zeros(DataType::Uint8, &[4]);
+        QuantizeLinearKernel {
+            int16: None,
+            output_dtype: None,
+            precision: Ok(None),
+            axis: 1,
+            block_size: None,
+        }
+        .execute(
+            &[extreme.view(), s.view(), zp.view()],
+            &mut [out_ext.view_mut()],
+        )
+        .unwrap();
+        assert_eq!(out_ext.to_u8(), [255, 255, 0, 0]);
+
+        // 2. Parallel QuantizeLinear + DequantizeLinear + DynamicQuantizeLinear into MaybeUninit outputs.
+        let n = if cfg!(miri) { 96usize } else { 65_536usize };
+        let vals: Vec<f32> = (0..n).map(|i| ((i % 20) as f32 - 10.0) * 0.5).collect();
+        let shape = [n];
+        let x_owned = Owned::f32(&shape, &vals);
+
+        let mut q_uninit = vec![MaybeUninit::<u8>::uninit(); n];
+        let mut q_out = TensorMut::new(
+            DevicePtrMut(q_uninit.as_mut_ptr().cast()),
+            DataType::Uint8,
+            &shape,
+            &[1],
+            DeviceId::cpu(),
+        );
+        let before = PARALLEL_QUANT_NATIVE_DISPATCHES.load(Ordering::Relaxed);
+        QuantizeLinearKernel {
+            int16: None,
+            output_dtype: None,
+            precision: Ok(None),
+            axis: 0,
+            block_size: None,
+        }
+        .execute(
+            &[x_owned.view(), s.view(), zp.view()],
+            std::slice::from_mut(&mut q_out),
+        )
+        .unwrap();
+        let after = PARALLEL_QUANT_NATIVE_DISPATCHES.load(Ordering::Relaxed);
+        if expect_native {
+            assert!(
+                after > before,
+                "QuantizeLinear expected Backend::Native parallel dispatch"
+            );
+        }
+        let q_bytes: Vec<u8> = q_uninit
+            .iter()
+            .map(|s| unsafe { s.assume_init() })
+            .collect();
+        let q_owned = Owned::u8(&shape, &q_bytes);
+
+        let mut dq_uninit = vec![MaybeUninit::<f32>::uninit(); n];
+        let mut dq_out = TensorMut::new(
+            DevicePtrMut(dq_uninit.as_mut_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &[1],
+            DeviceId::cpu(),
+        );
+        let before = PARALLEL_QUANT_NATIVE_DISPATCHES.load(Ordering::Relaxed);
+        DequantizeLinearKernel {
+            int16: None,
+            output_dtype: None,
+            axis: 0,
+            block_size: None,
+        }
+        .execute(
+            &[q_owned.view(), s.view(), zp.view()],
+            std::slice::from_mut(&mut dq_out),
+        )
+        .unwrap();
+        let after = PARALLEL_QUANT_NATIVE_DISPATCHES.load(Ordering::Relaxed);
+        if expect_native {
+            assert!(
+                after > before,
+                "DequantizeLinear expected Backend::Native parallel dispatch"
+            );
+        }
+        for (i, slot) in dq_uninit.iter().enumerate() {
+            let expected = (i64::from(q_bytes[i]) - 128) as f32;
+            assert_eq!(unsafe { slot.assume_init() }, expected);
+        }
+
+        // 3. DynamicQuantizeLinear into uninit outputs + parallel dispatch + shape/host checks.
+        let mut dyn_y = vec![MaybeUninit::<u8>::uninit(); n];
+        let mut dyn_scale = MaybeUninit::<f32>::uninit();
+        let mut dyn_zp = MaybeUninit::<u8>::uninit();
+        let before = PARALLEL_QUANT_NATIVE_DISPATCHES.load(Ordering::Relaxed);
+        DynamicQuantizeLinearKernel
+            .execute(
+                &[x_owned.view()],
+                &mut [
+                    TensorMut::new(
+                        DevicePtrMut(dyn_y.as_mut_ptr().cast()),
+                        DataType::Uint8,
+                        &shape,
+                        &[1],
+                        DeviceId::cpu(),
+                    ),
+                    TensorMut::new(
+                        DevicePtrMut(dyn_scale.as_mut_ptr().cast()),
+                        DataType::Float32,
+                        &[],
+                        &[],
+                        DeviceId::cpu(),
+                    ),
+                    TensorMut::new(
+                        DevicePtrMut(dyn_zp.as_mut_ptr().cast()),
+                        DataType::Uint8,
+                        &[],
+                        &[],
+                        DeviceId::cpu(),
+                    ),
+                ],
+            )
+            .unwrap();
+        let after = PARALLEL_QUANT_NATIVE_DISPATCHES.load(Ordering::Relaxed);
+        if expect_native {
+            assert!(
+                after > before,
+                "DynamicQuantizeLinear expected Backend::Native parallel dispatch"
+            );
+        }
+        assert!(unsafe { dyn_scale.assume_init() } > 0.0);
+        let _ = unsafe { dyn_zp.assume_init() };
+        let _ = unsafe { dyn_y[0].assume_init() };
+
+        // 4. Reject mismatched output shape and non-host input.
+        let mut bad_shape = Owned::zeros(DataType::Uint8, &[2, 2]);
+        assert!(
+            QuantizeLinearKernel {
+                int16: None,
+                output_dtype: None,
+                precision: Ok(None),
+                axis: 0,
+                block_size: None,
+            }
+            .execute(&[extreme.view(), s.view()], &mut [bad_shape.view_mut()])
+            .is_err()
+        );
+        let gpu_in = TensorView::new(
+            DevicePtr(std::ptr::NonNull::<f32>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &[4],
+            &[1],
+            DeviceId::cuda(0),
+        );
+        assert!(
+            QuantizeLinearKernel {
+                int16: None,
+                output_dtype: None,
+                precision: Ok(None),
+                axis: 0,
+                block_size: None,
+            }
+            .execute(&[gpu_in, s.view()], &mut [out_ext.view_mut()])
+            .is_err()
+        );
+
+        // 5. Real shared-backing aliasing under Stacked Borrows:
+        //    (a) QuantizeLinear output aliasing input x
+        let mut q_alias = [1.0f32, -2.0, 3.0, 4.0];
+        let ptr = q_alias.as_mut_ptr();
+        QuantizeLinearKernel {
+            int16: None,
+            output_dtype: None,
+            precision: Ok(None),
+            axis: 0,
+            block_size: None,
+        }
+        .execute(
+            &[
+                TensorView::new(
+                    DevicePtr(ptr.cast()),
+                    DataType::Float32,
+                    &[4],
+                    &[1],
+                    DeviceId::cpu(),
+                ),
+                s.view(),
+                zp.view(),
+            ],
+            &mut [TensorMut::new(
+                DevicePtrMut(ptr.cast()),
+                DataType::Uint8,
+                &[4],
+                &[1],
+                DeviceId::cpu(),
+            )],
+        )
+        .unwrap();
+        let q_alias_bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), 4) };
+        assert_eq!(q_alias_bytes, &[129, 126, 131, 132]);
+
+        //    (b) DequantizeLinear output aliasing input x
+        let mut dq_alias = [129u8, 126, 131, 132, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let dq_ptr = dq_alias.as_mut_ptr();
+        DequantizeLinearKernel {
+            int16: None,
+            output_dtype: None,
+            axis: 0,
+            block_size: None,
+        }
+        .execute(
+            &[
+                TensorView::new(
+                    DevicePtr(dq_ptr.cast()),
+                    DataType::Uint8,
+                    &[4],
+                    &[1],
+                    DeviceId::cpu(),
+                ),
+                s.view(),
+                zp.view(),
+            ],
+            &mut [TensorMut::new(
+                DevicePtrMut(dq_ptr.cast()),
+                DataType::Float32,
+                &[4],
+                &[1],
+                DeviceId::cpu(),
+            )],
+        )
+        .unwrap();
+        let dq_got: Vec<f32> = dq_alias
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(dq_got, [1.0, -2.0, 3.0, 4.0]);
+
+        //    (c) DynamicQuantizeLinear: y, scale, and zp each alias input x while staying mutually disjoint.
+        let mut dyn_alias = [0.0f32, 255.0, 127.5, 63.75]; // 16 bytes
+        let dptr = dyn_alias.as_mut_ptr().cast::<u8>();
+        DynamicQuantizeLinearKernel
+            .execute(
+                &[TensorView::new(
+                    DevicePtr(dptr.cast()),
+                    DataType::Float32,
+                    &[4],
+                    &[1],
+                    DeviceId::cpu(),
+                )],
+                &mut [
+                    // y at bytes 0..4
+                    TensorMut::new(
+                        DevicePtrMut(dptr.cast()),
+                        DataType::Uint8,
+                        &[4],
+                        &[1],
+                        DeviceId::cpu(),
+                    ),
+                    // scale at bytes 8..12 (4-byte aligned)
+                    TensorMut::new(
+                        DevicePtrMut(dptr.cast()),
+                        DataType::Float32,
+                        &[],
+                        &[],
+                        DeviceId::cpu(),
+                    )
+                    .with_byte_offset(8),
+                    // zp at byte 12
+                    TensorMut::new(
+                        DevicePtrMut(dptr.cast()),
+                        DataType::Uint8,
+                        &[],
+                        &[],
+                        DeviceId::cpu(),
+                    )
+                    .with_byte_offset(12),
+                ],
+            )
+            .unwrap();
+        let dyn_bytes = unsafe { std::slice::from_raw_parts(dptr, 16) };
+        assert_eq!(&dyn_bytes[0..2], &[0, 255]);
+        assert_eq!(
+            f32::from_le_bytes(dyn_bytes[8..12].try_into().unwrap()),
+            1.0
+        );
+        assert_eq!(dyn_bytes[12], 0);
+
+        // 6. Strided DynamicQuantizeLinear output overlapping scalar zp must reject without mutating.
+        let x2 = Owned::f32(&[2], &[0.0, 1.0]);
+        let mut strided_buf = [0xaa_u8; 4];
+        let sptr = strided_buf.as_mut_ptr();
+        let mut sc_buf = [0.0f32; 1];
+        assert!(
+            DynamicQuantizeLinearKernel
+                .execute(
+                    &[x2.view()],
+                    &mut [
+                        // y writes bytes 0 and 2
+                        TensorMut::new(
+                            DevicePtrMut(sptr.cast()),
+                            DataType::Uint8,
+                            &[2],
+                            &[2],
+                            DeviceId::cpu(),
+                        ),
+                        TensorMut::new(
+                            DevicePtrMut(sc_buf.as_mut_ptr().cast()),
+                            DataType::Float32,
+                            &[],
+                            &[],
+                            DeviceId::cpu(),
+                        ),
+                        // zp writes byte 2 -> overlaps y!
+                        TensorMut::new(
+                            DevicePtrMut(sptr.cast()),
+                            DataType::Uint8,
+                            &[],
+                            &[],
+                            DeviceId::cpu(),
+                        )
+                        .with_byte_offset(2),
+                    ],
+                )
+                .is_err()
+        );
+        assert_eq!(strided_buf, [0xaa; 4]);
+
+        // 7. DequantizeLinear rejects nonzero Int32 zero_point per ONNX spec.
+        let i32_x = Owned::i32(&[1], &[7]);
+        let i32_zp = Owned::i32(&[], &[2]);
+        let mut f32_out = Owned::zeros_f32(&[1]);
+        assert!(
+            DequantizeLinearKernel {
+                int16: None,
+                output_dtype: None,
+                axis: 0,
+                block_size: None,
+            }
+            .execute(
+                &[i32_x.view(), s.view(), i32_zp.view()],
+                &mut [f32_out.view_mut()],
+            )
+            .is_err()
+        );
     }
 }
