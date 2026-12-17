@@ -4,7 +4,7 @@ use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, Ten
 use onnx_runtime_ir::{DataType, Node};
 
 use super::check_arity;
-use crate::dtype::{FloatElem, to_dense_f32_widen, to_dense_float, write_dense_float};
+use crate::dtype::{FloatElem, NumericElem, to_dense_f32_widen};
 
 const SELU_ALPHA_DEFAULT: f32 = 1.673_263_2;
 const SELU_GAMMA_DEFAULT: f32 = 1.050_701;
@@ -54,6 +54,7 @@ impl Activation {
         }
     }
 
+    #[cfg(test)]
     fn apply(self, x: f32) -> f32 {
         match self {
             // `exp(x) - 1`, not `exp_m1`: shared with the AVX2 slice path, which
@@ -77,8 +78,9 @@ impl Activation {
             Self::ThresholdedRelu { alpha } => {
                 crate::kernels::simd_activations::thresholded_relu_scalar(x, alpha)
             }
-            // Swish/SiLU: x·sigmoid(alpha·x), evaluated via the numerically
-            // stable logistic to avoid overflow at large-magnitude inputs.
+            // Swish-24: `Mul(X, Sigmoid(alpha * X))`, evaluated via the
+            // numerically stable logistic while preserving exact IEEE final
+            // multiplication semantics (`±Inf * 0 = NaN`, `-finite * +0 = -0`).
             Self::Swish { alpha } => {
                 let z = alpha * x;
                 let s = if z >= 0.0 {
@@ -323,27 +325,31 @@ impl KernelFactory for Celu28Factory {
     }
 }
 
-fn celu28_f32<T: FloatElem>(alpha: f32, input: &TensorView, output: &mut TensorMut) -> Result<()> {
+fn celu28_f32<T: FloatElem + NumericElem + Copy + Send + Sync>(
+    alpha: f32,
+    input: &TensorView,
+    output: &mut TensorMut,
+) -> Result<()> {
     let round = |value| T::from_f32(value).to_f32();
     let alpha = round(alpha);
-    let y: Vec<T> = to_dense_float::<T>(input)?
-        .into_iter()
-        .map(|x| {
-            // The schema casts alpha and materializes Div, Exp, Sub and Mul
-            // outputs in the tensor dtype. Do not fuse away those roundings.
-            let scaled = round(x.to_f32() / alpha);
-            let elu = if scaled < 0.0 {
-                round(round(scaled.exp()) - 1.0)
-            } else {
-                scaled
-            };
-            T::from_f32(alpha * elu)
-        })
-        .collect();
-    write_dense_float::<T>(output, &y)
+    super::unary_math::execute_typed_unary::<T>("Celu-28", input, output, true, move |x| {
+        // The schema casts alpha and materializes Div, Exp, Sub and Mul
+        // outputs in the tensor dtype. Do not fuse away those roundings.
+        let scaled = round(x.to_f32() / alpha);
+        let elu = if scaled < 0.0 {
+            round(round(scaled.exp()) - 1.0)
+        } else {
+            scaled
+        };
+        T::from_f32(alpha * elu)
+    })
 }
 
 impl Kernel for Celu28Kernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("Celu-28", inputs, outputs, 1, 1, 1)?;
         let input = &inputs[0];
@@ -360,9 +366,12 @@ impl Kernel for Celu28Kernel {
             DataType::BFloat16 => celu28_f32::<half::bf16>(self.alpha, input, output),
             DataType::Float64 => {
                 let alpha = f64::from(self.alpha);
-                let y: Vec<f64> = to_dense_float::<f64>(input)?
-                    .into_iter()
-                    .map(|x| {
+                super::unary_math::execute_typed_unary::<f64>(
+                    "Celu-28",
+                    input,
+                    output,
+                    true,
+                    move |x| {
                         let scaled = x / alpha;
                         alpha
                             * if scaled < 0.0 {
@@ -370,9 +379,8 @@ impl Kernel for Celu28Kernel {
                             } else {
                                 scaled
                             }
-                    })
-                    .collect();
-                write_dense_float::<f64>(output, &y)
+                    },
+                )
             }
             other => Err(EpError::KernelFailed(format!(
                 "Celu-28: X dtype {other:?} is unsupported; use Float16, BFloat16, Float32, or Float64"
@@ -463,17 +471,22 @@ impl Kernel for ActivationKernel {
             }
             // `Swish(alpha)` with alpha != 1 stays on its exact stable formula;
             // `SwishFactory` canonicalizes alpha == 1 to `Silu`.
-            Activation::Swish { .. } => false,
+            Activation::Swish { alpha } => contiguous_f32(&inputs[0], &mut outputs[0], |i, o| {
+                crate::kernels::simd_activations::swish_f32_slice(i, o, alpha);
+            }),
         };
         if ran {
             return Ok(());
         }
         if inputs[0].dtype == DataType::Float64 {
-            let y = to_dense_float::<f64>(&inputs[0])?
-                .into_iter()
-                .map(|x| self.activation.apply_f64(x))
-                .collect::<Vec<_>>();
-            return write_dense_float::<f64>(&mut outputs[0], &y);
+            let activation = self.activation;
+            return super::unary_math::execute_typed_unary::<f64>(
+                activation.name(),
+                &inputs[0],
+                &mut outputs[0],
+                true,
+                move |x| activation.apply_f64(x),
+            );
         }
         let op = self.activation.name();
         let input = to_dense_f32_widen(op, &inputs[0])?;
@@ -548,10 +561,14 @@ impl Kernel for ActivationKernel {
                     |i, o| crate::kernels::simd_activations::selu_f32_slice(i, o, alpha, gamma),
                 )?
             }
-            Activation::Swish { .. } => {
-                let activation = self.activation;
-                let y = input.iter().map(|x| activation.apply(*x)).collect();
-                crate::kernels::simd_activations::PreparedMapped::Owned(y)
+            Activation::Swish { alpha } => {
+                crate::kernels::simd_activations::prepare_mapped_reading(
+                    op,
+                    &mut outputs[0],
+                    &input,
+                    &[],
+                    |i, o| crate::kernels::simd_activations::swish_f32_slice(i, o, alpha),
+                )?
             }
         };
         drop(input);
@@ -2220,6 +2237,187 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn activations_f64_celu28_swish_parallel_inplace_and_host_miri() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
+        use std::mem::MaybeUninit;
+
+        // 1. Float64 ActivationKernel: parallel direct uninit write + exact in-place + Swish ±Inf.
+        let n = if cfg!(miri) { 80usize } else { 70_000usize };
+        let vals: Vec<f64> = (0..n)
+            .map(|i| match i {
+                0 => f64::NEG_INFINITY,
+                1 => f64::INFINITY,
+                2 => f64::NAN,
+                3 => -0.0,
+                _ => ((i % 31) as f64 - 15.0) * 0.35,
+            })
+            .collect();
+        let shape = [n];
+        let strides = [1i64];
+        for act in [
+            Activation::Swish { alpha: 2.0 },
+            Activation::Swish { alpha: -1.5 },
+            Activation::Elu { alpha: 1.25 },
+            Activation::Mish,
+            Activation::Silu,
+        ] {
+            let mut uninit = vec![MaybeUninit::<f64>::uninit(); n];
+            let iv = TensorView::new(
+                DevicePtr(vals.as_ptr().cast()),
+                DataType::Float64,
+                &shape,
+                &strides,
+                DeviceId::cpu(),
+            );
+            let ov = TensorMut::new(
+                DevicePtrMut(uninit.as_mut_ptr().cast()),
+                DataType::Float64,
+                &shape,
+                &strides,
+                DeviceId::cpu(),
+            );
+            let kernel = ActivationKernel { activation: act };
+            assert!(!kernel.uses_workspace());
+            kernel.execute(&[iv], &mut [ov]).unwrap();
+            let got: Vec<f64> = uninit
+                .into_iter()
+                .map(|s| unsafe { s.assume_init() })
+                .collect();
+            for (&x, &g) in vals.iter().zip(&got) {
+                let w = act.apply_f64(x);
+                if w.is_nan() {
+                    assert!(g.is_nan(), "{}: x={x} got={g}", act.name());
+                } else if w.is_infinite() {
+                    assert_eq!(g, w, "{}: x={x}", act.name());
+                } else {
+                    assert!(
+                        (g - w).abs() <= 1e-13 * w.abs().max(1.0),
+                        "{}: x={x} got={g} want={w}",
+                        act.name()
+                    );
+                }
+            }
+            // ONNX Swish-24 preserves exact IEEE `Mul(X, Sigmoid(alpha * X))`
+            // semantics (`±Inf * 0 = NaN`).
+            if let Activation::Swish { alpha } = act {
+                if alpha > 0.0 {
+                    assert!(got[0].is_nan());
+                    assert_eq!(got[1], f64::INFINITY);
+                } else {
+                    assert_eq!(got[0], f64::NEG_INFINITY);
+                    assert!(got[1].is_nan());
+                }
+            }
+        }
+
+        // Exact same-origin in-place f64.
+        let mut inplace = vals.clone();
+        let ptr = inplace.as_mut_ptr();
+        let iv = TensorView::new(
+            DevicePtr(ptr.cast_const().cast()),
+            DataType::Float64,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        );
+        let ov = TensorMut::new(
+            DevicePtrMut(ptr.cast()),
+            DataType::Float64,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        );
+        ActivationKernel {
+            activation: Activation::Swish { alpha: 1.5 },
+        }
+        .execute(&[iv], &mut [ov])
+        .unwrap();
+        assert!(inplace[0].is_nan());
+        assert!(inplace[2].is_nan());
+
+        // 2. Swish f32 contiguous fast path: preserves ONNX Swish-24 `±Inf * 0 = NaN`
+        //    and `-finite * +0 = -0.0`.
+        let swish_in = Owned::f32(&[4], &[f32::NEG_INFINITY, f32::INFINITY, -1.0e38, 2.0]);
+        let mut swish_out = Owned::zeros_f32(&[4]);
+        ActivationKernel {
+            activation: Activation::Swish { alpha: 2.0 },
+        }
+        .execute(&[swish_in.view()], &mut [swish_out.view_mut()])
+        .unwrap();
+        assert!(swish_out.to_f32()[0].is_nan());
+        assert_eq!(swish_out.to_f32()[1], f32::INFINITY);
+        assert_eq!(swish_out.to_f32()[2].to_bits(), (-0.0f32).to_bits());
+
+        // 3. Celu28Kernel: uses_workspace() == false, direct uninit bf16/f64, in-place, host guard.
+        // (`half::f16::from_f32` emits aarch64 `fcvt` inline asm unsupported by Miri.)
+        let celu28 = Celu28Kernel { alpha: 1.5 };
+        assert!(!celu28.uses_workspace());
+        let bf16_in: Vec<half::bf16> = [-2.0f32, -0.5, 0.0, 1.5]
+            .into_iter()
+            .map(half::bf16::from_f32)
+            .collect();
+        let mut bf16_uninit = [MaybeUninit::<half::bf16>::uninit(); 4];
+        let iv_bf = TensorView::new(
+            DevicePtr(bf16_in.as_ptr().cast()),
+            DataType::BFloat16,
+            &[4],
+            &[1],
+            DeviceId::cpu(),
+        );
+        let ov_bf = TensorMut::new(
+            DevicePtrMut(bf16_uninit.as_mut_ptr().cast()),
+            DataType::BFloat16,
+            &[4],
+            &[1],
+            DeviceId::cpu(),
+        );
+        celu28.execute(&[iv_bf], &mut [ov_bf]).unwrap();
+        let got_bf: Vec<f32> = bf16_uninit
+            .into_iter()
+            .map(|s| unsafe { s.assume_init() }.to_f32())
+            .collect();
+        assert_eq!(got_bf[2], 0.0);
+        assert_eq!(got_bf[3], 1.5);
+
+        let mut f64_uninit = vec![MaybeUninit::<f64>::uninit(); n];
+        let iv64 = TensorView::new(
+            DevicePtr(vals.as_ptr().cast()),
+            DataType::Float64,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        );
+        let ov64 = TensorMut::new(
+            DevicePtrMut(f64_uninit.as_mut_ptr().cast()),
+            DataType::Float64,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        );
+        celu28.execute(&[iv64], &mut [ov64]).unwrap();
+        let got64: Vec<f64> = f64_uninit
+            .into_iter()
+            .map(|s| unsafe { s.assume_init() })
+            .collect();
+        assert_eq!(got64[1], f64::INFINITY);
+        assert!(got64[2].is_nan());
+
+        let mut gpu_out = TensorMut::new(
+            DevicePtrMut(std::ptr::NonNull::<f64>::dangling().as_ptr().cast()),
+            DataType::Float64,
+            &shape,
+            &strides,
+            DeviceId::cuda(0),
+        );
+        assert!(
+            celu28
+                .execute(&[iv64], std::slice::from_mut(&mut gpu_out))
+                .is_err()
+        );
     }
 }
 

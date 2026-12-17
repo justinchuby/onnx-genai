@@ -1126,6 +1126,30 @@ pub(crate) fn run_chunked_fn(input: &[f32], output: &mut [f32], body: fn(&[f32],
     run_chunked(input, output, body);
 }
 
+/// Chunk a parameterized `Swish(x; alpha) = x * sigmoid(alpha * x)` slice kernel.
+pub(crate) fn swish_f32_slice(input: &[f32], output: &mut [f32], alpha: f32) {
+    let eval = |src: &[f32], dst: &mut [f32]| {
+        for (o, &x) in dst.iter_mut().zip(src) {
+            let z = alpha * x;
+            let s = if z >= 0.0 {
+                1.0 / (1.0 + (-z).exp())
+            } else {
+                let e = z.exp();
+                e / (1.0 + e)
+            };
+            *o = x * s;
+        }
+    };
+    if !crate::task_runtime::caller_has_standard_fp_mode() {
+        eval(input, output);
+        return;
+    }
+    run_chunked(input, output, |src, dst| {
+        let _fp = crate::task_runtime::StandardFpModeGuard::enter();
+        eval(src, dst);
+    });
+}
+
 /// How many times this thread has reached [`run_chunked`]'s parallel branch.
 #[cfg(test)]
 pub(crate) fn parallel_dispatches() -> usize {

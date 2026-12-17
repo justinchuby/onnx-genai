@@ -12,7 +12,7 @@ use super::{check_arity, contiguous_f32_slice, to_dense_f32, to_dense_i64, write
 use crate::dispatch_arith;
 use crate::dtype::{
     NumericElem, output_direct_write_eligible_typed, slice_byte_range, to_dense, to_dense_bool,
-    to_dense_borrowed, to_dense_f32_widen, validate_host_output, write_dense,
+    to_dense_borrowed, validate_host_output, write_dense,
 };
 
 #[cfg(not(miri))]
@@ -113,7 +113,7 @@ fn validate_clip_storage<T: NumericElem>(
     Ok(input.elements())
 }
 
-fn clip_execute<T: NumericElem + PartialOrd>(
+fn clip_execute<T: NumericElem + PartialOrd + Copy + Send + Sync>(
     kernel: &ClipKernel,
     inputs: &[TensorView],
     outputs: &mut [TensorMut],
@@ -201,11 +201,13 @@ pub static CLIP_F32_FAST_TEST_HITS: std::sync::atomic::AtomicU64 =
 /// Bulk f32 clamp: dst[i] = clamp(src[i], minimum, maximum).
 /// Uses NEON fmax/fmin on aarch64; scalar loop elsewhere.
 #[inline]
-fn clip_typed<T: NumericElem + PartialOrd>(
+fn clip_typed<T: NumericElem + PartialOrd + Copy + Send + Sync>(
     kernel: &ClipKernel,
     inputs: &[TensorView],
     outputs: &mut [TensorMut],
 ) -> Result<()> {
+    // Read scalar bounds before `execute_typed_unary` mutates `outputs[0]` so
+    // even a min/max scalar aliasing the output buffer stays sound.
     let min = if inputs.len() > 1 && !inputs[1].is_absent() {
         Some(scalar_typed::<T>("Clip min", &inputs[1])?)
     } else {
@@ -224,9 +226,16 @@ fn clip_typed<T: NumericElem + PartialOrd>(
         ));
     }
 
-    let y = to_dense::<T>(&inputs[0])?
-        .into_iter()
-        .map(|x| {
+    let fp_guarded = matches!(
+        T::DTYPE,
+        DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64
+    );
+    super::unary_math::execute_typed_unary::<T>(
+        "Clip",
+        &inputs[0],
+        &mut outputs[0],
+        fp_guarded,
+        move |x| {
             let x = if let Some(min) = min {
                 if x < min { min } else { x }
             } else {
@@ -237,9 +246,8 @@ fn clip_typed<T: NumericElem + PartialOrd>(
             } else {
                 x
             }
-        })
-        .collect::<Vec<_>>();
-    write_dense::<T>(&mut outputs[0], &y)
+        },
+    )
 }
 
 fn scalar_typed<T: NumericElem>(name: &str, view: &TensorView) -> Result<T> {
@@ -287,6 +295,10 @@ impl KernelFactory for ArgMinFactory {
     }
 }
 impl Kernel for ArgKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let name = match self.op {
             ArgOp::Max => "ArgMax",
@@ -826,8 +838,13 @@ impl KernelFactory for NonMaxSuppressionFactory {
 }
 
 impl Kernel for NonMaxSuppressionKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("NonMaxSuppression", inputs, outputs, 2, 5, 1)?;
+        validate_host_output("NonMaxSuppression", &outputs[0])?;
         let owned = self.compute_owned_output(inputs)?;
         if outputs[0].dtype != owned.dtype || outputs[0].shape != owned.shape {
             return Err(EpError::KernelFailed(format!(
@@ -1655,6 +1672,93 @@ fn topk_order_f64(a: f64, b: f64, ia: usize, ib: usize, largest: bool) -> Orderi
     order.then_with(|| ia.cmp(&ib))
 }
 
+#[cfg(target_endian = "little")]
+fn collect_nonzero_typed<T: NumericElem + Copy>(
+    input: &TensorView,
+    is_nonzero: impl Fn(T) -> bool,
+) -> Result<Vec<usize>> {
+    let values = to_dense_borrowed::<T>("NonZero", input)?;
+    let mut nonzero = Vec::new();
+    for (idx, &v) in values.iter().enumerate() {
+        if is_nonzero(v) {
+            nonzero.push(idx);
+        }
+    }
+    Ok(nonzero)
+}
+
+#[cfg(not(target_endian = "little"))]
+fn collect_nonzero_le_bytes(input: &TensorView) -> Result<Vec<usize>> {
+    let bytes = super::to_dense_bytes(input)?;
+    let elem = super::elem_size(input.dtype)?;
+    let mut nonzero = Vec::new();
+    match input.dtype {
+        DataType::Float16 | DataType::BFloat16 => {
+            for (idx, chunk) in bytes.chunks_exact(2).enumerate() {
+                if (u16::from_le_bytes([chunk[0], chunk[1]]) & 0x7FFF) != 0 {
+                    nonzero.push(idx);
+                }
+            }
+        }
+        DataType::Float32 => {
+            for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+                if (u32::from_le_bytes(chunk.try_into().unwrap()) & 0x7FFF_FFFF) != 0 {
+                    nonzero.push(idx);
+                }
+            }
+        }
+        DataType::Float64 => {
+            for (idx, chunk) in bytes.chunks_exact(8).enumerate() {
+                if (u64::from_le_bytes(chunk.try_into().unwrap()) & 0x7FFF_FFFF_FFFF_FFFF) != 0 {
+                    nonzero.push(idx);
+                }
+            }
+        }
+        _ => {
+            for (idx, chunk) in bytes.chunks_exact(elem).enumerate() {
+                if chunk.iter().any(|&b| b != 0) {
+                    nonzero.push(idx);
+                }
+            }
+        }
+    }
+    Ok(nonzero)
+}
+
+fn fill_nonzero_coords(
+    nonzero: &[usize],
+    shape: &[usize],
+    strides: &[usize],
+    dst: &mut [MaybeUninit<i64>],
+) {
+    let rank = shape.len();
+    let nnz = nonzero.len();
+    if rank == 1 {
+        for (&linear, slot) in nonzero.iter().zip(dst.iter_mut()) {
+            slot.write(linear as i64);
+        }
+        return;
+    }
+    for d in 0..rank {
+        let row = &mut dst[d * nnz..(d + 1) * nnz];
+        let stride = strides[d];
+        let dim = shape[d];
+        if d == 0 {
+            for (&linear, slot) in nonzero.iter().zip(row.iter_mut()) {
+                slot.write((linear / stride) as i64);
+            }
+        } else if d + 1 == rank {
+            for (&linear, slot) in nonzero.iter().zip(row.iter_mut()) {
+                slot.write((linear % dim) as i64);
+            }
+        } else {
+            for (&linear, slot) in nonzero.iter().zip(row.iter_mut()) {
+                slot.write(((linear / stride) % dim) as i64);
+            }
+        }
+    }
+}
+
 pub struct NonZeroKernel;
 pub struct NonZeroFactory;
 impl KernelFactory for NonZeroFactory {
@@ -1663,45 +1767,194 @@ impl KernelFactory for NonZeroFactory {
     }
 }
 impl Kernel for NonZeroKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("NonZero", inputs, outputs, 1, 1, 1)?;
-        if outputs[0].dtype != DataType::Int64 {
+        let input = &inputs[0];
+        let output = &mut outputs[0];
+        input.validate()?;
+        if !input.device.is_host_accessible() {
+            return Err(EpError::InvalidTensorView {
+                reason: format!(
+                    "NonZero: input 0 is on non-host device {:?}; transfer it to CPU first",
+                    input.device
+                ),
+            });
+        }
+        validate_host_output("NonZero", output)?;
+        if output.dtype != DataType::Int64 {
             return Err(EpError::KernelFailed(
                 "NonZero: output must be Int64".into(),
             ));
         }
-        let rank = inputs[0].shape.len();
-        let strides = contiguous(inputs[0].shape);
-        // `NonZero` is defined for every tensor type. Boolean masks are stored as
-        // one byte per element and fall outside the numeric widen dispatch, so
-        // read them directly; all other supported dtypes widen to f32.
-        let nonzero_flags: Vec<bool> = if inputs[0].dtype == DataType::Bool {
-            to_dense_bool(&inputs[0])?
-                .into_iter()
-                .map(|b| b != 0)
-                .collect()
-        } else {
-            to_dense_f32_widen("NonZero", &inputs[0])?
-                .iter()
-                .map(|&v| v != 0.)
-                .collect()
-        };
-        let mut coordinates = vec![Vec::new(); rank];
-        for (linear, &is_nonzero) in nonzero_flags.iter().enumerate() {
-            if is_nonzero {
-                let mut rem = linear;
-                for d in 0..rank {
-                    coordinates[d].push((rem / strides[d]) as i64);
-                    rem %= strides[d];
-                }
+        let rank = input.shape.len();
+        let numel = onnx_runtime_ir::checked_numel(input.shape).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "NonZero: input shape {:?} overflows element count",
+                input.shape
+            ))
+        })?;
+        for &dim in input.shape {
+            if dim > 0 && i64::try_from(dim - 1).is_err() {
+                return Err(EpError::KernelFailed(format!(
+                    "NonZero: input dimension {dim} exceeds Int64 coordinate range"
+                )));
             }
         }
-        let bytes: Vec<u8> = coordinates
-            .into_iter()
-            .flatten()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        write_dense_bytes(&mut outputs[0], &bytes)
+
+        // Evaluate non-zero natively per dtype using integer bit-masks for
+        // floating types so Float64 small values never underflow through f32
+        // and subnormals remain nonzero even under DAZ FP control modes.
+        let nonzero: Vec<usize> = if numel == 0 {
+            Vec::new()
+        } else {
+            #[cfg(not(target_endian = "little"))]
+            {
+                match input.dtype {
+                    DataType::Bool
+                    | DataType::Uint8
+                    | DataType::Int8
+                    | DataType::Uint16
+                    | DataType::Int16
+                    | DataType::Uint32
+                    | DataType::Int32
+                    | DataType::Uint64
+                    | DataType::Int64
+                    | DataType::Float16
+                    | DataType::BFloat16
+                    | DataType::Float32
+                    | DataType::Float64 => collect_nonzero_le_bytes(input)?,
+                    other => {
+                        return Err(EpError::KernelFailed(format!(
+                            "NonZero: unsupported input dtype {other:?}"
+                        )));
+                    }
+                }
+            }
+            #[cfg(target_endian = "little")]
+            match input.dtype {
+                DataType::Bool => {
+                    let can_borrow = input.is_contiguous()
+                        && numel <= isize::MAX as usize
+                        && (input.data.0 as usize)
+                            .checked_add(input.byte_offset)
+                            .and_then(|start| start.checked_add(numel))
+                            .is_some();
+                    if can_borrow {
+                        // SAFETY: validated contiguous host-accessible Bool tensor of
+                        // `numel <= isize::MAX` bytes with non-wrapping span.
+                        let bytes =
+                            unsafe { std::slice::from_raw_parts(input.data_ptr::<u8>(), numel) };
+                        let mut indices = Vec::new();
+                        for (idx, &b) in bytes.iter().enumerate() {
+                            if b != 0 {
+                                indices.push(idx);
+                            }
+                        }
+                        indices
+                    } else {
+                        to_dense_bool(input)?
+                            .into_iter()
+                            .enumerate()
+                            .filter_map(|(idx, b)| (b != 0).then_some(idx))
+                            .collect()
+                    }
+                }
+                DataType::Uint8 => collect_nonzero_typed::<u8>(input, |v| v != 0)?,
+                DataType::Int8 => collect_nonzero_typed::<i8>(input, |v| v != 0)?,
+                DataType::Uint16 => collect_nonzero_typed::<u16>(input, |v| v != 0)?,
+                DataType::Int16 => collect_nonzero_typed::<i16>(input, |v| v != 0)?,
+                DataType::Uint32 => collect_nonzero_typed::<u32>(input, |v| v != 0)?,
+                DataType::Int32 => collect_nonzero_typed::<i32>(input, |v| v != 0)?,
+                DataType::Uint64 => collect_nonzero_typed::<u64>(input, |v| v != 0)?,
+                DataType::Int64 => collect_nonzero_typed::<i64>(input, |v| v != 0)?,
+                DataType::Float16 => {
+                    collect_nonzero_typed::<half::f16>(input, |v| (v.to_bits() & 0x7FFF) != 0)?
+                }
+                DataType::BFloat16 => {
+                    collect_nonzero_typed::<half::bf16>(input, |v| (v.to_bits() & 0x7FFF) != 0)?
+                }
+                DataType::Float32 => {
+                    collect_nonzero_typed::<f32>(input, |v| (v.to_bits() & 0x7FFF_FFFF) != 0)?
+                }
+                DataType::Float64 => collect_nonzero_typed::<f64>(input, |v| {
+                    (v.to_bits() & 0x7FFF_FFFF_FFFF_FFFF) != 0
+                })?,
+                other => {
+                    return Err(EpError::KernelFailed(format!(
+                        "NonZero: unsupported input dtype {other:?}"
+                    )));
+                }
+            }
+        };
+
+        let nnz = nonzero.len();
+        if output.shape != [rank, nnz] {
+            return Err(EpError::KernelFailed(format!(
+                "NonZero: output shape {:?} does not match expected [{rank}, {nnz}]",
+                output.shape
+            )));
+        }
+        if rank == 0 || nnz == 0 {
+            return Ok(());
+        }
+        let total_out = rank.checked_mul(nnz).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "NonZero: output element count overflow ({rank} * {nnz})"
+            ))
+        })?;
+        let strides = contiguous(input.shape);
+
+        #[cfg(target_endian = "little")]
+        if output_direct_write_eligible_typed::<i64>(output, total_out, &[]) {
+            // SAFETY: input borrow ended before Pass 2, and `output_direct_write_eligible_typed`
+            // verified a contiguous aligned host-accessible Int64 output of `total_out` slots.
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(output.data_ptr_mut::<MaybeUninit<i64>>(), total_out)
+            };
+            fill_nonzero_coords(&nonzero, input.shape, &strides, dst);
+            return Ok(());
+        }
+
+        let mut staged = Vec::<i64>::new();
+        staged.try_reserve_exact(total_out).map_err(|_| {
+            EpError::KernelFailed(format!(
+                "NonZero: failed to allocate {total_out} output indices; reduce tensor size"
+            ))
+        })?;
+        fill_nonzero_coords(
+            &nonzero,
+            input.shape,
+            &strides,
+            &mut staged.spare_capacity_mut()[..total_out],
+        );
+        // SAFETY: `fill_nonzero_coords` initialized all `total_out` slots.
+        unsafe { staged.set_len(total_out) };
+        #[cfg(target_endian = "little")]
+        {
+            write_dense::<i64>(output, &staged)
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let byte_len = total_out
+                .checked_mul(std::mem::size_of::<i64>())
+                .ok_or_else(|| {
+                    EpError::KernelFailed("NonZero: output byte length overflow".into())
+                })?;
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(byte_len).map_err(|_| {
+                EpError::KernelFailed(format!(
+                    "NonZero: failed to allocate {byte_len} output bytes; reduce tensor size"
+                ))
+            })?;
+            for &v in &staged {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            write_dense_bytes(output, &bytes)
+        }
     }
     fn supports_strided_input(&self, _: usize) -> bool {
         true
@@ -3488,6 +3741,180 @@ mod tests {
         assert!(result[2].is_nan(), "NaN must propagate (index 2)");
         assert!(result[3].is_nan(), "-NaN must propagate (index 3)");
         assert_eq!(result[4], 3.0);
+    }
+
+    #[test]
+    fn clip_f64_int_parallel_inplace_and_nonzero_f64_direct_miri() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
+
+        // 1. Clip Float64 & Int32: parallel direct uninit write, exact in-place,
+        //    and NaN propagation.
+        let n = if cfg!(miri) { 80usize } else { 70_000usize };
+        let f64_in: Vec<f64> = (0..n)
+            .map(|i| match i {
+                0 => f64::NAN,
+                1 => -1.0e100,
+                2 => 1.0e100,
+                _ => ((i % 25) as f64 - 12.0) * 1.25,
+            })
+            .collect();
+        let lo = -5.0f64;
+        let hi = 7.5f64;
+        let shape = [n];
+        let strides = [1i64];
+        let mut uninit = vec![MaybeUninit::<f64>::uninit(); n];
+        let iv = TensorView::new(
+            DevicePtr(f64_in.as_ptr().cast()),
+            DataType::Float64,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        );
+        let lo_v = TensorView::new(
+            DevicePtr((&lo as *const f64).cast()),
+            DataType::Float64,
+            &[],
+            &[],
+            DeviceId::cpu(),
+        );
+        let hi_v = TensorView::new(
+            DevicePtr((&hi as *const f64).cast()),
+            DataType::Float64,
+            &[],
+            &[],
+            DeviceId::cpu(),
+        );
+        let ov = TensorMut::new(
+            DevicePtrMut(uninit.as_mut_ptr().cast()),
+            DataType::Float64,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        );
+        let clip = ClipKernel {
+            min: None,
+            max: None,
+        };
+        clip.execute(&[iv, lo_v, hi_v], &mut [ov]).unwrap();
+        let got: Vec<f64> = uninit
+            .into_iter()
+            .map(|s| unsafe { s.assume_init() })
+            .collect();
+        assert!(got[0].is_nan());
+        assert_eq!(got[1], lo);
+        assert_eq!(got[2], hi);
+        assert_eq!(got[3], -5.0);
+
+        // Exact same-origin in-place Int32 Clip with scalar bound aliasing output.
+        let mut i32_buf: Vec<i32> = (0..n).map(|i| (i as i32 % 17) - 8).collect();
+        let i32_ptr = i32_buf.as_mut_ptr();
+        let iv_i = TensorView::new(
+            DevicePtr(i32_ptr.cast_const().cast()),
+            DataType::Int32,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        );
+        let ov_i = TensorMut::new(
+            DevicePtrMut(i32_ptr.cast()),
+            DataType::Int32,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        );
+        // Scalar min points into element 4 (value -4) of the aliased output buffer.
+        let min_alias = TensorView::new(
+            DevicePtr(unsafe { i32_ptr.add(4) }.cast_const().cast()),
+            DataType::Int32,
+            &[],
+            &[],
+            DeviceId::cpu(),
+        );
+        let max_val = 3i32;
+        let max_v = TensorView::new(
+            DevicePtr((&max_val as *const i32).cast()),
+            DataType::Int32,
+            &[],
+            &[],
+            DeviceId::cpu(),
+        );
+        clip.execute(&[iv_i, min_alias, max_v], &mut [ov_i])
+            .unwrap();
+        assert_eq!(i32_buf[0], -4);
+        assert_eq!(i32_buf[16], 3);
+
+        // 2. NonZero: Float64 subnormal/1e-100 must NOT underflow to zero, ±0.0 are zero,
+        //    NaN is nonzero, direct MaybeUninit<i64> writes, and host/shape guards.
+        assert!(!NonZeroKernel.uses_workspace());
+        assert!(
+            !ArgKernel {
+                op: ArgOp::Max,
+                axis: 0,
+                keepdims: false,
+                select_last_index: false,
+            }
+            .uses_workspace()
+        );
+        assert!(
+            !NonMaxSuppressionKernel {
+                center_point_box: 0,
+            }
+            .uses_workspace()
+        );
+
+        let nz_f64 = [
+            0.0f64,
+            1.0e-100,
+            -0.0,
+            f64::from_bits(1), // smallest positive subnormal
+            f64::NAN,
+            0.0,
+        ];
+        let nz_in = TensorView::new(
+            DevicePtr(nz_f64.as_ptr().cast()),
+            DataType::Float64,
+            &[2, 3],
+            &[3, 1],
+            DeviceId::cpu(),
+        );
+        let mut nz_uninit = [MaybeUninit::<i64>::uninit(); 6];
+        let nz_out = TensorMut::new(
+            DevicePtrMut(nz_uninit.as_mut_ptr().cast()),
+            DataType::Int64,
+            &[2, 3],
+            &[3, 1],
+            DeviceId::cpu(),
+        );
+        NonZeroKernel.execute(&[nz_in], &mut [nz_out]).unwrap();
+        let coords: Vec<i64> = nz_uninit
+            .into_iter()
+            .map(|s| unsafe { s.assume_init() })
+            .collect();
+        // Nonzero positions: (0, 1), (1, 0), (1, 1)
+        assert_eq!(coords, [0, 1, 1, 1, 0, 1]);
+
+        // Shape mismatch rejected cleanly.
+        let mut bad_shape = Owned::zeros(DataType::Int64, &[2, 2]);
+        assert!(
+            NonZeroKernel
+                .execute(&[nz_in], &mut [bad_shape.view_mut()])
+                .is_err()
+        );
+
+        // Non-host output rejected cleanly.
+        let mut gpu_out = TensorMut::new(
+            DevicePtrMut(std::ptr::NonNull::<i64>::dangling().as_ptr().cast()),
+            DataType::Int64,
+            &[2, 3],
+            &[3, 1],
+            DeviceId::cuda(0),
+        );
+        assert!(
+            NonZeroKernel
+                .execute(&[nz_in], std::slice::from_mut(&mut gpu_out))
+                .is_err()
+        );
     }
 
     #[test]
