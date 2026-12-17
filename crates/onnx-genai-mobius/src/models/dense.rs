@@ -1860,38 +1860,76 @@ impl Rotary {
         op: &mut OpBuilder<'_>,
         positions: &Value,
     ) -> Result<(Value, Value)> {
-        let positions = op.cast(positions, DataType::Float32)?;
-        let scaled = op.onnx(
-            "Div",
-            &[Input::Value(&positions), Input::F32(self.scale)],
-            &[],
-        )?;
-        let column = op.onnx(
-            "Unsqueeze",
-            &[Input::Value(&scaled), Input::Ints(&[-1])],
-            &[],
-        )?;
-        let mut frequencies = op.constant(&self.frequencies)?;
+        let mut key = Vec::with_capacity(64 + self.frequencies.data.len());
+        key.extend_from_slice(b"rotary_phases\0");
+        key.extend_from_slice(&self.scale.to_bits().to_le_bytes());
+        key.extend_from_slice(&self.cos_sin_scale.to_bits().to_le_bytes());
+        key.extend_from_slice(&(self.frequencies.data.len() as u64).to_le_bytes());
+        key.extend_from_slice(&self.frequencies.data);
         if let Some(factors) = &self.factors {
-            let factors = nn::read_parameter(op, factors, DataType::Float32)?;
-            frequencies = op.div(&frequencies, &factors)?;
+            let b = factors.binding();
+            key.push(1);
+            key.extend_from_slice(&(b.name.len() as u64).to_le_bytes());
+            key.extend_from_slice(b.name.as_bytes());
+            key.extend_from_slice(&(b.storage_dtype as u32).to_le_bytes());
+            key.extend_from_slice(&(b.storage_shape.len() as u64).to_le_bytes());
+            for &dim in &b.storage_shape {
+                key.extend_from_slice(&(dim as u64).to_le_bytes());
+            }
+            key.extend_from_slice(&(b.logical_shape.len() as u64).to_le_bytes());
+            for &dim in &b.logical_shape {
+                key.extend_from_slice(&(dim as u64).to_le_bytes());
+            }
+            match &b.packed_format {
+                Some(fmt) => {
+                    key.push(1);
+                    key.extend_from_slice(&(fmt.len() as u64).to_le_bytes());
+                    key.extend_from_slice(fmt.as_bytes());
+                }
+                None => key.push(0),
+            }
+        } else {
+            key.push(0);
         }
-        let angles = op.mul(&column, &frequencies)?;
-        let mut cos = op.unary("Cos", &angles)?;
-        let mut sin = op.unary("Sin", &angles)?;
-        if self.cos_sin_scale != 1. {
-            cos = op.onnx(
-                "Mul",
-                &[Input::Value(&cos), Input::F32(self.cos_sin_scale)],
+
+        op.memo_pair(positions, key, |op| {
+            let positions = op.cast(positions, DataType::Float32)?;
+            let scaled = if self.scale == 1.0 {
+                positions
+            } else {
+                op.onnx(
+                    "Div",
+                    &[Input::Value(&positions), Input::F32(self.scale)],
+                    &[],
+                )?
+            };
+            let column = op.onnx(
+                "Unsqueeze",
+                &[Input::Value(&scaled), Input::Ints(&[-1])],
                 &[],
             )?;
-            sin = op.onnx(
-                "Mul",
-                &[Input::Value(&sin), Input::F32(self.cos_sin_scale)],
-                &[],
-            )?;
-        }
-        Ok((cos, sin))
+            let mut frequencies = op.constant(&self.frequencies)?;
+            if let Some(factors) = &self.factors {
+                let factors = nn::read_parameter(op, factors, DataType::Float32)?;
+                frequencies = op.div(&frequencies, &factors)?;
+            }
+            let angles = op.mul(&column, &frequencies)?;
+            let mut cos = op.unary("Cos", &angles)?;
+            let mut sin = op.unary("Sin", &angles)?;
+            if self.cos_sin_scale != 1. {
+                cos = op.onnx(
+                    "Mul",
+                    &[Input::Value(&cos), Input::F32(self.cos_sin_scale)],
+                    &[],
+                )?;
+                sin = op.onnx(
+                    "Mul",
+                    &[Input::Value(&sin), Input::F32(self.cos_sin_scale)],
+                    &[],
+                )?;
+            }
+            Ok((cos, sin))
+        })
     }
     pub(crate) fn rotate(
         &self,

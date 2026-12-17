@@ -596,20 +596,20 @@ impl FastBlockFormat {
 
     const fn module_key(self) -> &'static str {
         match self {
-            Self::Q4K => "bqmm_fast_q4_k_v1",
-            Self::Q6K => "bqmm_fast_q6_k_v1",
-            Self::Q5K => "bqmm_fast_q5_k_v1",
-            Self::Q3K => "bqmm_fast_q3_k_v1",
-            Self::Q2K => "bqmm_fast_q2_k_v1",
-            Self::Iq4Xs => "bqmm_fast_iq4_xs_v1",
-            Self::Q8_0 => "bqmm_fast_q8_0_v1",
-            Self::Q4_0 => "bqmm_fast_q4_0_v1",
-            Self::Q4_1 => "bqmm_fast_q4_1_v1",
-            Self::Q5_0 => "bqmm_fast_q5_0_v1",
-            Self::Q5_1 => "bqmm_fast_q5_1_v1",
-            Self::Iq4Nl => "bqmm_fast_iq4_nl_v1",
-            Self::Mxfp4 => "bqmm_fast_mxfp4_v1",
-            Self::OnnxMxfp4 => "bqmm_fast_onnx_mxfp4_v1",
+            Self::Q4K => "bqmm_fast_q4_k_v2",
+            Self::Q6K => "bqmm_fast_q6_k_v2",
+            Self::Q5K => "bqmm_fast_q5_k_v2",
+            Self::Q3K => "bqmm_fast_q3_k_v2",
+            Self::Q2K => "bqmm_fast_q2_k_v2",
+            Self::Iq4Xs => "bqmm_fast_iq4_xs_v2",
+            Self::Q8_0 => "bqmm_fast_q8_0_v2",
+            Self::Q4_0 => "bqmm_fast_q4_0_v2",
+            Self::Q4_1 => "bqmm_fast_q4_1_v2",
+            Self::Q5_0 => "bqmm_fast_q5_0_v2",
+            Self::Q5_1 => "bqmm_fast_q5_1_v2",
+            Self::Iq4Nl => "bqmm_fast_iq4_nl_v2",
+            Self::Mxfp4 => "bqmm_fast_mxfp4_v2",
+            Self::OnnxMxfp4 => "bqmm_fast_onnx_mxfp4_v2",
         }
     }
 
@@ -1044,16 +1044,21 @@ impl BlockQuantizedMatMulKernel {
         blocks: i32,
     ) -> Result<()> {
         let blocks_usize = blocks as usize;
-        let (entry, tile_m, warps_per_col) = if m == 1 {
+        let row_bytes = blocks_usize.saturating_mul(self.format.block_bytes());
+        let (entry, tile_m, warps_per_col, cols_per_warp) = if m == 1 {
             match self.arch.decode_warps_per_col(self.n, blocks_usize) {
-                4 => ("bqmm_fast_m1_w4", 1u32, 4u32),
-                2 => ("bqmm_fast_m1_w2", 1u32, 2u32),
-                _ => ("bqmm_fast_m1_w1", 1u32, 1u32),
+                4 => ("bqmm_fast_m1_w4", 1u32, 4u32, 1u32),
+                2 => ("bqmm_fast_m1_w2", 1u32, 2u32, 1u32),
+                _ => match self.arch.decode_cols_per_warp(self.n, row_bytes) {
+                    4 => ("bqmm_fast_m1_c4", 1u32, 1u32, 4u32),
+                    2 => ("bqmm_fast_m1_c2", 1u32, 1u32, 2u32),
+                    _ => ("bqmm_fast_m1_w1", 1u32, 1u32, 1u32),
+                },
             }
         } else if m <= 4 {
-            ("bqmm_fast_m4_w1", 4u32, 1u32)
+            ("bqmm_fast_m4_w1", 4u32, 1u32, 1u32)
         } else {
-            ("bqmm_fast_m8_w1", 8u32, 1u32)
+            ("bqmm_fast_m8_w1", 8u32, 1u32, 1u32)
         };
 
         let source = fast_fmt.source();
@@ -1062,10 +1067,11 @@ impl BlockQuantizedMatMulKernel {
             .nvrtc_function(fast_fmt.module_key(), &source, entry)?;
         let m_u64 = as_u64("M", m)?;
         let (grid_x, block_x) = if warps_per_col == 1 {
-            let cols_per_cta = self.arch.decode_cols_per_cta;
-            let gx = u32::try_from(self.n.div_ceil(cols_per_cta as usize))
+            let warps_per_cta = self.arch.decode_cols_per_cta;
+            let cols_per_cta = (warps_per_cta * cols_per_warp) as usize;
+            let gx = u32::try_from(self.n.div_ceil(cols_per_cta))
                 .map_err(|_| error(format!("N={} exceeds CUDA gridDim.x limits", self.n)))?;
-            (gx, cols_per_cta * 32)
+            (gx, warps_per_cta * 32)
         } else {
             (as_grid_x("N", n)?, warps_per_col * 32)
         };
@@ -1812,6 +1818,246 @@ mod tests {
         .to_string();
         assert!(output_error.contains("Y byte count"));
         assert!(output_error.contains("exceeds isize::MAX"));
+    }
+
+    #[test]
+    #[ignore = "GPU bandwidth microbenchmark; run with --ignored --nocapture on an idle CUDA GPU"]
+    fn bqmm_decode_bandwidth_probe() {
+        use cudarc::driver::result::event;
+        use cudarc::driver::sys;
+        use cudarc::driver::sys::CUdeviceptr;
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+
+        let Ok(provider) = crate::CudaExecutionProvider::new_default() else {
+            eprintln!("skipping bqmm_decode_bandwidth_probe: CUDA unavailable");
+            return;
+        };
+        let runtime = provider.runtime();
+        runtime.bind().unwrap();
+
+        let device = onnx_runtime_ep_api::DeviceId::cuda(0);
+        use onnx_runtime_ir::dequantize_packed::Format;
+        let formats: &[(&str, BlockFormat)] = &[
+            ("q4_k", BlockFormat::Onnx(Format::Q4K)),
+            ("q6_k", BlockFormat::Onnx(Format::Q6K)),
+            ("q8_0", BlockFormat::Onnx(Format::Q8_0)),
+            ("iq4_xs", BlockFormat::Onnx(Format::Iq4Xs)),
+            ("q5_k", BlockFormat::Onnx(Format::Q5K)),
+            ("q4_0", BlockFormat::Onnx(Format::Q4_0)),
+            ("mxfp4", BlockFormat::Mxfp4),
+        ];
+        // Qwen3-1.7B projection shapes: (K, N, calls_per_token, label)
+        let shapes: &[(usize, usize, usize, &str)] = &[
+            (2048, 1024, 56, "k/v"),
+            (2048, 2048, 56, "q/o"),
+            (2048, 6144, 56, "gate/up"),
+            (6144, 2048, 28, "down"),
+            (2048, 151936, 1, "lm_head"),
+        ];
+
+        struct BenchItem {
+            kernel: BlockQuantizedMatMulKernel,
+            k: usize,
+            n: usize,
+            blocks: usize,
+            block_bytes: usize,
+            act_dev: CUdeviceptr,
+            packed_dev: CUdeviceptr,
+            out_dev: CUdeviceptr,
+            weight_bytes: f64,
+        }
+
+        impl BenchItem {
+            fn launch(&self, device: onnx_runtime_ep_api::DeviceId) {
+                let a_shape = [1usize, self.k];
+                let a_strides = [self.k as i64, 1];
+                let b_shape = [self.n, self.blocks, self.block_bytes];
+                let b_strides = [
+                    (self.blocks * self.block_bytes) as i64,
+                    self.block_bytes as i64,
+                    1,
+                ];
+                let y_shape = [1usize, self.n];
+                let y_strides = [self.n as i64, 1];
+                let inputs = [
+                    TensorView::new(
+                        DevicePtr(self.act_dev as usize as *const c_void),
+                        DataType::Float32,
+                        &a_shape,
+                        &a_strides,
+                        device,
+                    ),
+                    TensorView::new(
+                        DevicePtr(self.packed_dev as usize as *const c_void),
+                        DataType::Uint8,
+                        &b_shape,
+                        &b_strides,
+                        device,
+                    ),
+                ];
+                let mut outputs = [TensorMut::new(
+                    DevicePtrMut(self.out_dev as usize as *mut c_void),
+                    DataType::Float32,
+                    &y_shape,
+                    &y_strides,
+                    device,
+                )];
+                self.kernel.run(&inputs, &mut outputs, None).unwrap();
+            }
+
+            fn measure_captured_us(
+                &self,
+                device: onnx_runtime_ep_api::DeviceId,
+                reps: usize,
+            ) -> f64 {
+                const BATCH: usize = 32;
+                let runtime = &self.kernel.runtime;
+                // Warm NVRTC compilation before graph capture.
+                self.launch(device);
+                runtime.synchronize().unwrap();
+
+                runtime.reset_graph().unwrap();
+                runtime.begin_graph_capture(&[&self.kernel]).unwrap();
+                for _ in 0..BATCH {
+                    self.launch(device);
+                }
+                runtime.end_graph_capture().unwrap();
+
+                let mut samples = Vec::with_capacity(reps);
+                for _ in 0..reps {
+                    let start = event::create(sys::CUevent_flags::CU_EVENT_DEFAULT).unwrap();
+                    let end = event::create(sys::CUevent_flags::CU_EVENT_DEFAULT).unwrap();
+                    // SAFETY: events belong to the bound CUDA context and stream.
+                    unsafe {
+                        event::record(start, runtime.stream_ptr()).unwrap();
+                        runtime.replay_graph().unwrap();
+                        event::record(end, runtime.stream_ptr()).unwrap();
+                        event::synchronize(end).unwrap();
+                        samples
+                            .push(event::elapsed(start, end).unwrap() as f64 * 1e3 / BATCH as f64);
+                        event::destroy(start).ok();
+                        event::destroy(end).ok();
+                    }
+                }
+                runtime.reset_graph().ok();
+                samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                samples[samples.len() / 2]
+            }
+        }
+
+        let make_item = |fmt: BlockFormat, k: usize, n: usize| -> BenchItem {
+            let blocks = k.div_ceil(fmt.qk());
+            let block_bytes = fmt.block_bytes();
+            let packed_bytes = n * blocks * block_bytes;
+            let act_bytes = k * 4;
+            let out_bytes = n * 4;
+            let act_dev = runtime.alloc_raw(act_bytes).unwrap();
+            let packed_dev = runtime.alloc_raw(packed_bytes).unwrap();
+            let out_dev = runtime.alloc_raw(out_bytes).unwrap();
+            // SAFETY: pointers are valid allocations from `alloc_raw` above.
+            unsafe {
+                cudarc::driver::result::memset_d8_async(
+                    act_dev,
+                    0,
+                    act_bytes,
+                    runtime.stream_ptr(),
+                )
+                .unwrap();
+                cudarc::driver::result::memset_d8_async(
+                    packed_dev,
+                    0,
+                    packed_bytes,
+                    runtime.stream_ptr(),
+                )
+                .unwrap();
+                cudarc::driver::result::memset_d8_async(
+                    out_dev,
+                    0,
+                    out_bytes,
+                    runtime.stream_ptr(),
+                )
+                .unwrap();
+            }
+            runtime.synchronize().unwrap();
+            let kernel = BlockQuantizedMatMulKernel {
+                runtime: runtime.clone(),
+                arch: crate::arch::BlockMatmulArchConfig::for_capabilities(runtime.capabilities()),
+                format: fmt,
+                k,
+                n,
+                prefill_plan: std::sync::Mutex::new(None),
+            };
+            BenchItem {
+                kernel,
+                k,
+                n,
+                blocks,
+                block_bytes,
+                act_dev,
+                packed_dev,
+                out_dev,
+                weight_bytes: packed_bytes as f64,
+            }
+        };
+
+        let free_item = |item: BenchItem| {
+            // SAFETY: each pointer came from `alloc_raw` above and is freed once.
+            unsafe {
+                runtime.free_raw(item.act_dev).ok();
+                runtime.free_raw(item.packed_dev).ok();
+                runtime.free_raw(item.out_dev).ok();
+            }
+        };
+
+        // Ramp GPU clocks for >= 5s before taking timed measurements.
+        let ramp = make_item(BlockFormat::Onnx(Format::Q4K), 2048, 6144);
+        let ramp_start = std::time::Instant::now();
+        while ramp_start.elapsed() < std::time::Duration::from_secs(5) {
+            let _ = ramp.measure_captured_us(device, 5);
+        }
+        let first_q4k_us = ramp.measure_captured_us(device, 15);
+        eprintln!(
+            "\n=== BlockQuantizedMatMul M=1 Captured-Graph Bandwidth Probe (SMs={}, L2={} KiB) ===",
+            runtime.capabilities().multiprocessor_count(),
+            runtime.capabilities().l2_cache_size() / 1024,
+        );
+        eprintln!(
+            "{:<8} {:<10} {:>6} {:>7} {:>9} {:>9} {:>9}",
+            "format", "shape", "K", "N", "MiB", "med_us", "GB/s"
+        );
+
+        for &(fmt_name, fmt) in formats {
+            let mut total_token_us = 0.0f64;
+            for &(k, n, calls, label) in shapes {
+                let item = make_item(fmt, k, n);
+                let med_us = item.measure_captured_us(device, 15);
+                let gbps = item.weight_bytes / (med_us * 1e3);
+                eprintln!(
+                    "{:<8} {:<10} {:>6} {:>7} {:>9.2} {:>9.2} {:>9.1}",
+                    fmt_name,
+                    label,
+                    k,
+                    n,
+                    item.weight_bytes / (1024.0 * 1024.0),
+                    med_us,
+                    gbps,
+                );
+                total_token_us += med_us * calls as f64;
+                free_item(item);
+            }
+            eprintln!(
+                "  -> {fmt_name} implied Qwen3-1.7B GEMV-only time: {:.2} ms/tok ({:.1} tok/s ceiling)",
+                total_token_us / 1e3,
+                1e6 / total_token_us,
+            );
+        }
+
+        let end_q4k_us = ramp.measure_captured_us(device, 15);
+        let drift_pct = (end_q4k_us - first_q4k_us) / first_q4k_us * 100.0;
+        eprintln!(
+            "Clock drift check (q4_k gate/up): start={first_q4k_us:.2} us, end={end_q4k_us:.2} us ({drift_pct:+.1}%)\n"
+        );
+        free_item(ramp);
     }
 }
 

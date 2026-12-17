@@ -430,3 +430,90 @@ fn position_history_requires_exact_coordinate_cache_contract_before_nodes_then_v
     assert!(graph.nodes().iter().any(|(_, n)| n.op_type == "Attention"));
     Ok(())
 }
+
+#[test]
+fn rotary_phases_deduplicate_identical_configs_and_preserve_distinct_ones() -> Result<()> {
+    let mut graph = GraphBuilder::new(Limits {
+        max_nodes: 256,
+        max_inline_bytes: 4096,
+    });
+    let positions = graph.input("position_ids", DataType::Int64, vec![1.into(), 4.into()])?;
+    let r_a1 = Rotary::new(8, 10000., 1., RotaryLayout::AdjacentPairs, None, 1.)?;
+    let r_a2 = Rotary::new(8, 10000., 1., RotaryLayout::AdjacentPairs, None, 1.)?;
+    let r_scaled = Rotary::new(8, 10000., 2., RotaryLayout::AdjacentPairs, None, 1.)?;
+    let r_theta = Rotary::new(8, 1000000., 1., RotaryLayout::AdjacentPairs, None, 1.)?;
+
+    let (cos_a1, sin_a1) = r_a1.phases(&mut graph.ops(), &positions)?;
+    let (cos_a2, sin_a2) = r_a2.phases(&mut graph.ops(), &positions)?;
+    let (cos_s, sin_s) = r_scaled.phases(&mut graph.ops(), &positions)?;
+    let (cos_t, sin_t) = r_theta.phases(&mut graph.ops(), &positions)?;
+
+    assert_eq!(cos_a1, cos_a2, "identical rotary configs must reuse cos");
+    assert_eq!(sin_a1, sin_a2, "identical rotary configs must reuse sin");
+    assert_ne!(cos_a1, cos_s, "distinct scale must not alias cos");
+    assert_ne!(cos_a1, cos_t, "distinct base must not alias cos");
+
+    for (name, v) in [
+        ("cos_a", cos_a1),
+        ("sin_a", sin_a1),
+        ("cos_s", cos_s),
+        ("sin_s", sin_s),
+        ("cos_t", cos_t),
+        ("sin_t", sin_t),
+    ] {
+        graph.output(name, &v)?;
+    }
+    let built = graph.finish()?;
+    let count = |op: &str| built.nodes().values().filter(|n| n.op_type == op).count();
+    assert_eq!(count("Cos"), 3, "two identical configs share one Cos");
+    assert_eq!(count("Sin"), 3, "two identical configs share one Sin");
+    assert_eq!(
+        count("Div"),
+        1,
+        "scale == 1.0 elides Div; only scale == 2.0 emits Div"
+    );
+
+    // Conflicting factor descriptors with the same name and logical shape must
+    // still miss the memo cache and trigger OpBuilder's parameter conflict error.
+    let mut conflict_graph = GraphBuilder::new(Limits {
+        max_nodes: 256,
+        max_inline_bytes: 4096,
+    });
+    let c_pos = conflict_graph.input("position_ids", DataType::Int64, vec![1.into(), 4.into()])?;
+    let f32_factors = Parameter::new(TensorBinding {
+        name: "rope_factors".into(),
+        storage_dtype: DataType::Float32,
+        storage_shape: vec![4],
+        logical_shape: vec![4],
+        packed_format: None,
+    });
+    let f16_factors = Parameter::new(TensorBinding {
+        name: "rope_factors".into(),
+        storage_dtype: DataType::Float16,
+        storage_shape: vec![4],
+        logical_shape: vec![4],
+        packed_format: None,
+    });
+    let r_f32 = Rotary::new(
+        8,
+        10000.,
+        1.,
+        RotaryLayout::AdjacentPairs,
+        Some(f32_factors),
+        1.,
+    )?;
+    let r_f16 = Rotary::new(
+        8,
+        10000.,
+        1.,
+        RotaryLayout::AdjacentPairs,
+        Some(f16_factors),
+        1.,
+    )?;
+    let _ = r_f32.phases(&mut conflict_graph.ops(), &c_pos)?;
+    assert!(
+        r_f16.phases(&mut conflict_graph.ops(), &c_pos).is_err(),
+        "conflicting rotary factor storage_dtype must not silently hit memo cache"
+    );
+    Ok(())
+}

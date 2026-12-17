@@ -550,3 +550,69 @@ fn fp16_layernorm_matches_serial_f32_reference_for_half_and_float_affine() {
         }
     }
 }
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
+fn f32_rmsnorm_parallel_vectorized_and_unaligned_paths_match_reference() {
+    let epsilon = 1e-6f32;
+    // Covers 16-byte-aligned float4 fast path ([1, 2048], [16, 128], [2, 3072])
+    // and non-multiple-of-4 unaligned scalar fallback ([3, 131]).
+    for (num_groups, norm_size, with_inv_std) in [
+        (1usize, 2048usize, false),
+        (16, 128, false),
+        (3, 131, true),
+        (2, 3072, true),
+    ] {
+        let total = num_groups * norm_size;
+        let input = (0..total)
+            .map(|i| ((i * 37 + 11) % 257) as f32 / 64.0 - 2.0)
+            .collect::<Vec<_>>();
+        let scale = (0..norm_size)
+            .map(|i| 0.75 + (i % 29) as f32 / 64.0)
+            .collect::<Vec<_>>();
+        let expected = rms_reference(&input, &scale, norm_size, epsilon);
+        let shape = [num_groups, norm_size];
+        let mut output_specs = vec![(DataType::Float32, shape.to_vec())];
+        if with_inv_std {
+            output_specs.push((DataType::Float32, vec![num_groups]));
+        }
+        let outputs = run_norm(
+            "RMSNormalization",
+            23,
+            &[
+                float_tensor(&shape, &input),
+                float_tensor(&[norm_size], &scale),
+            ],
+            &output_specs,
+            &[
+                ("axis", Attribute::Int(-1)),
+                ("epsilon", Attribute::Float(epsilon)),
+            ],
+        )
+        .unwrap();
+        let error = max_abs_error(&decode_float(&outputs[0]), &expected);
+        assert!(
+            error <= 1e-5,
+            "f32 RMSNorm [{num_groups}, {norm_size}] max_abs_error={error:.9e} exceeded 1e-5"
+        );
+        if with_inv_std {
+            let inv_std = decode_float(&outputs[1]);
+            assert_eq!(inv_std.len(), num_groups);
+            for (g, (&got, group)) in inv_std
+                .iter()
+                .zip(input.chunks_exact(norm_size))
+                .enumerate()
+            {
+                let ss = group.iter().fold(0.0f32, |acc, &v| acc + v * v);
+                let want = 1.0 / (ss / norm_size as f32 + epsilon).sqrt();
+                assert!(
+                    (got - want).abs() <= 1e-5,
+                    "f32 RMSNorm [{num_groups}, {norm_size}] group {g} inv_std {got} != {want}"
+                );
+            }
+        }
+    }
+}

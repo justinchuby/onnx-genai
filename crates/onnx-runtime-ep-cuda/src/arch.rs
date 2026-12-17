@@ -280,13 +280,28 @@ pub struct BlockMatmulArchConfig {
     pub decode_cols_per_cta: u32,
 }
 
+/// Resident warps per SM for `BlockQuantizedMatMul` occupancy heuristics.
+///
+/// Separate from [`decode_resident_warps_per_sm`] so `DecodeTilingProfile` and
+/// the frozen `sm_90` profile remain untouched while consumer Blackwell
+/// (`sm_120`, RTX 50, 48 warps/SM per NVIDIA Blackwell Tuning Guide) is sized
+/// accurately alongside datacenter Ampere/Hopper/Blackwell (`sm_80`/`sm_90`/`sm_100`, 64 warps/SM).
+#[must_use]
+fn block_matmul_resident_warps_per_sm((major, minor): (u32, u32)) -> u32 {
+    match (major, minor) {
+        (8, 0) | (9, _) | (10, _) => 64,
+        _ => 48,
+    }
+}
+
 impl BlockMatmulArchConfig {
     /// Build a `BlockQuantizedMatMul` configuration from probed device properties.
     #[must_use]
     pub fn for_capabilities(capabilities: CudaDeviceCapabilities) -> Self {
         let tier = capabilities.arch_tier();
         let multiprocessor_count = capabilities.multiprocessor_count().max(1);
-        let resident_warps_per_sm = decode_resident_warps_per_sm(capabilities.compute_capability());
+        let resident_warps_per_sm =
+            block_matmul_resident_warps_per_sm(capabilities.compute_capability());
         let l2_cache_bytes = capabilities.l2_cache_size();
         // Aim for ~25% of L2 so dequantized weights stay resident in L2 alongside
         // activations and outputs while bounding peak transient prefill VRAM.
@@ -324,6 +339,38 @@ impl BlockMatmulArchConfig {
             4
         } else {
             2
+        }
+    }
+
+    /// Number of output columns processed per warp on the `M == 1` decode fast path
+    /// when `decode_warps_per_col == 1`.
+    ///
+    /// Reuses register-loaded FP32 activations (and affine sums) across `2` or `4`
+    /// adjacent output columns while increasing memory-level parallelism, gated by:
+    /// 1. the GPU's resident warp wave so narrow projections never starve SMs, and
+    /// 2. per-warp row-stride working set when weights stream cold from DRAM
+    ///    (`total_weight_bytes > l2_cache_bytes`), preventing L1/DRAM row-buffer
+    ///    thrashing on wide rows such as 8-bit `lm_head`.
+    #[must_use]
+    pub fn decode_cols_per_warp(self, n: usize, row_bytes: usize) -> u32 {
+        let target_warps = (self.multiprocessor_count as usize)
+            .saturating_mul(self.resident_warps_per_sm as usize);
+        let max_by_wave = if n >= target_warps * 2 {
+            4
+        } else if n >= target_warps / 2 {
+            2
+        } else {
+            1
+        };
+        let total_weight_bytes = n.saturating_mul(row_bytes);
+        let l2_bytes = self.l2_cache_bytes as usize;
+        let streams_from_dram = l2_bytes > 0 && total_weight_bytes > l2_bytes;
+        if streams_from_dram && row_bytes > 2048 {
+            1
+        } else if streams_from_dram && row_bytes > 1536 {
+            max_by_wave.min(2)
+        } else {
+            max_by_wave
         }
     }
 
@@ -607,5 +654,51 @@ mod tests {
         let tiny =
             DecodeTilingProfile::for_capabilities(CudaDeviceCapabilities::for_test((8, 9), 0, 0));
         assert_eq!(tiny.one_wave_ctas(256), 6);
+    }
+
+    #[test]
+    fn decode_cols_per_warp_tracks_sm_occupancy_and_l2_row_stride() {
+        // RTX 4060 Laptop (Ada, 24 SMs, 32 MiB L2): target_warps = 24 * 48 = 1152.
+        let rtx4060 = BlockMatmulArchConfig::for_capabilities(CudaDeviceCapabilities::for_test(
+            (8, 9),
+            24,
+            32 * 1024 * 1024,
+        ));
+        // Small projections fit L2 -> pick COLS=1 below target/2, COLS=2 at target/2..2*target,
+        // and COLS=4 once N >= 2*target_warps (target_warps = 1152).
+        assert_eq!(rtx4060.decode_cols_per_warp(512, 1152), 1);
+        assert_eq!(rtx4060.decode_cols_per_warp(1024, 1152), 2);
+        assert_eq!(rtx4060.decode_cols_per_warp(6144, 1152), 4);
+        // Large lm_head spilling 32 MiB L2:
+        // - Q4_K row_bytes = 8 * 144 = 1152 (<= 1536) stays at COLS=4.
+        assert_eq!(rtx4060.decode_cols_per_warp(151_936, 1152), 4);
+        // - Q6_K row_bytes = 8 * 210 = 1680 (1537..=2048) caps to COLS=2.
+        assert_eq!(rtx4060.decode_cols_per_warp(151_936, 1680), 2);
+        // - Q8_0 row_bytes = 64 * 34 = 2176 (> 2048) caps to COLS=1.
+        assert_eq!(rtx4060.decode_cols_per_warp(151_936, 2176), 1);
+
+        // H200 (Hopper, 132 SMs, 50 MiB L2): target_warps = 132 * 64 = 8448.
+        let h200 = BlockMatmulArchConfig::for_capabilities(CudaDeviceCapabilities::for_test(
+            (9, 0),
+            132,
+            50 * 1024 * 1024,
+        ));
+        // Below target/2 (4224) stays at COLS=1 to feed all 132 SMs; 6144 picks COLS=2.
+        assert_eq!(h200.decode_cols_per_warp(2048, 1152), 1);
+        assert_eq!(h200.decode_cols_per_warp(6144, 1152), 2);
+        // Large vocab N=151_936 saturates 132 SMs even at COLS=4, with same L2 stride cap.
+        assert_eq!(h200.decode_cols_per_warp(151_936, 1152), 4);
+        assert_eq!(h200.decode_cols_per_warp(151_936, 1680), 2);
+        assert_eq!(h200.decode_cols_per_warp(151_936, 2176), 1);
+
+        // RTX 5090 (Blackwell consumer sm_120, 170 SMs, 96 MiB L2): 48 warps/SM -> target_warps = 8160.
+        let rtx5090 = BlockMatmulArchConfig::for_capabilities(CudaDeviceCapabilities::for_test(
+            (12, 0),
+            170,
+            96 * 1024 * 1024,
+        ));
+        assert_eq!(rtx5090.resident_warps_per_sm, 48);
+        assert_eq!(rtx5090.decode_cols_per_warp(4096, 288), 2);
+        assert_eq!(rtx5090.decode_cols_per_warp(2048, 288), 1);
     }
 }
