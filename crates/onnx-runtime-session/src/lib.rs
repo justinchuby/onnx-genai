@@ -29,13 +29,28 @@ pub use epcontext::{
 };
 pub use epcontext_cache::{
     EpContextCacheEntry, EpContextCacheKey, EpContextCacheLookup, EpContextDiskCache,
-    compat_sidecar_path, compute_model_fingerprint,
+    EpContextGroupManifest, EpContextProfileEntry, collect_graph_weight_ids, compat_sidecar_path,
+    compute_model_fingerprint,
 };
 pub use error::SessionError;
 pub use executor::{
     ActivationMemoryPlanStats, CacheStats, CaptureDecline, CaptureDeclineReport, CapturePathKind,
     ControlFlowStats, DeviceAllocationCounts, DeviceGraphCaptureResult, ExecutionProviderDecline,
     ExecutionProviderFallbackReport, HostArenaTicket, NativeGraphCompiler, SeamReason,
+};
+pub use onnx_runtime_cost_model::{
+    DynamicShapeSupport, EpHardwareProfile, ExecutionPhase, MemoryTopology, PhaseKind,
+    PlacementCostModel, QuantizationFormat, RooflineRegime, WorkloadClass,
+};
+pub use onnx_runtime_ep_api::{
+    EpArtifactNamespace, SharedEpContextArtifact, SharedEpWeightArtifact, SharedWeightGroup,
+    SharedWeightGroupStats, SharedWeightRecord, SharedWeightRegistration, SharedWeightSessionGuard,
+    WeightId,
+};
+pub use placement::{
+    EpCandidate, EpResourceSummary, KvPlacementPreference, PartitionPlacementRecord,
+    PhasePlacementOverride, PlacementControl, PlacementPlan, PlacementPlanner, PlacementRationale,
+    RegionSelector,
 };
 pub mod diagnostics {
     //! Process-wide executor profiling, dense-weight prefetch telemetry, and
@@ -117,6 +132,7 @@ mod external_tensor_binding;
 mod fp16_decode;
 pub mod hetero;
 mod input;
+pub mod placement;
 mod plugin_provider;
 pub mod sequence;
 mod tensor;
@@ -728,6 +744,8 @@ struct SessionExecutionConfig {
     providers: ExecutionProviderOrder,
     fallback_provider: Option<Provider>,
     execution_resources: Option<std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
+    shared_weights: Option<std::sync::Arc<SharedWeightSessionGuard>>,
+    placement_plan: Option<PlacementPlan>,
 }
 
 /// An admitted ONNX source with its graph, model metadata and weight owners.
@@ -795,6 +813,10 @@ pub struct SessionBuilder {
     warmup_shapes: Vec<WarmupShape>,
     decode_precision: DecodePrecision,
     ep_context_cache_dir: Option<PathBuf>,
+    weight_sharing_group: Option<SharedWeightGroup>,
+    weight_sharing_profile_name: Option<String>,
+    placement_control: Option<PlacementControl>,
+    placement_cost_model: Option<PlacementCostModel>,
     options: HashMap<String, String>,
 }
 
@@ -1019,6 +1041,39 @@ impl SessionBuilder {
     /// only takes effect on a GPU fp32-activation quantized decoder.
     pub fn decode_precision(mut self, precision: DecodePrecision) -> Self {
         self.decode_precision = precision;
+        self
+    }
+
+    /// Join a general cross-session [`SharedWeightGroup`] so immutable weights
+    /// (keyed by content [`WeightId`]), EP-compiled weight artifacts, and
+    /// multi-graph shared binary contexts are deduplicated across arbitrary
+    /// sibling sessions (prefill + decode, multi-context buckets, speculative
+    /// draft + verify, LoRA/overlay siblings, or concurrent serving sessions).
+    pub fn weight_sharing_group(mut self, group: &SharedWeightGroup) -> Self {
+        self.weight_sharing_group = Some(group.clone());
+        self
+    }
+
+    /// Optional profile label identifying this session within its
+    /// [`SharedWeightGroup`] and on-disk [`EpContextGroupManifest`] (e.g.
+    /// `"prefill-ar64"`, `"decode-ar1"`, `"ar128"`).
+    pub fn weight_sharing_profile_name(mut self, name: impl Into<String>) -> Self {
+        self.weight_sharing_profile_name = Some(name.into());
+        self
+    }
+
+    /// Attach dynamic caller [`PlacementControl`] (hard region pins, EP
+    /// exclusions, exclusive EP requirement, device byte ceilings, latency vs.
+    /// memory bias, KV placement policy, and phase overrides).
+    pub fn placement_control(mut self, control: PlacementControl) -> Self {
+        self.placement_control = Some(control);
+        self
+    }
+
+    /// Supply a calibrated [`PlacementCostModel`] used when evaluating
+    /// [`Self::placement_control`] during session construction.
+    pub fn placement_cost_model(mut self, cost_model: PlacementCostModel) -> Self {
+        self.placement_cost_model = Some(cost_model);
         self
     }
 
@@ -1345,6 +1400,80 @@ impl SessionBuilder {
         optimize_graph(&mut graph, level)?;
 
         let mut providers = providers;
+        let shared_weight_guard: Option<std::sync::Arc<SharedWeightSessionGuard>> =
+            if let Some(group) = &self.weight_sharing_group {
+                providers
+                    .primary
+                    .attach_shared_weight_group(group)
+                    .map_err(SessionError::Ep)?;
+                for extra in &providers.additional {
+                    extra
+                        .attach_shared_weight_group(group)
+                        .map_err(SessionError::Ep)?;
+                }
+                let label = self
+                    .weight_sharing_profile_name
+                    .clone()
+                    .or_else(|| {
+                        model_path
+                            .as_deref()
+                            .and_then(Path::file_stem)
+                            .and_then(|s| s.to_str())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| "session".to_owned());
+                let guard = std::sync::Arc::new(group.attach_session(label));
+                for (&vid, wref) in graph.initializers() {
+                    if let Some(digest) = weights.content_digest(wref) {
+                        let wid = WeightId::from_digest(digest);
+                        let byte_len = weights.bytes(wref).map_or(0, |b| b.len());
+                        let host_backing = weights.retained_bytes(wref).map(|tb| {
+                            std::sync::Arc::new(tb)
+                                as std::sync::Arc<dyn std::any::Any + Send + Sync>
+                        });
+                        group.register_weight(
+                            guard.as_ref(),
+                            wid,
+                            wref.dtype(),
+                            wref.dims().to_vec(),
+                            byte_len,
+                            host_backing,
+                        );
+                        let _ = vid;
+                    }
+                }
+                Some(guard)
+            } else {
+                None
+            };
+
+        let placement_plan = if let Some(mut control) = self.placement_control.take() {
+            if control.shared_weight_group.is_none()
+                && let Some(group) = &self.weight_sharing_group
+            {
+                control.shared_weight_group = Some(group.clone());
+            }
+            let candidates: Vec<EpCandidate> = std::iter::once(&providers.primary)
+                .chain(providers.additional.iter())
+                .enumerate()
+                .map(|(idx, ep)| {
+                    EpCandidate::from_provider(
+                        onnx_runtime_ep_api::EpId(idx as u32),
+                        std::sync::Arc::clone(ep),
+                    )
+                })
+                .collect();
+            let mut planner = PlacementPlanner::new(candidates).with_control(control);
+            if let Some(cost_model) = self.placement_cost_model.take() {
+                planner = planner.with_cost_model(cost_model);
+            }
+            Some(planner.plan(&graph, Some(weights.as_ref()), &self.load_limits)?)
+        } else {
+            None
+        };
+
+        let mut pending_manifest_profile: Option<(PathBuf, String, EpContextProfileEntry)> = None;
+
         if let Some(cache_dir) = self.ep_context_cache_dir.as_deref()
             && parameter_inputs.is_empty()
             && !graph
@@ -1357,8 +1486,8 @@ impl SessionBuilder {
                 .and_then(|any| any.downcast_ref::<PluginExecutionProvider>())
             && plugin.spec().options().get("ep.context_enable") != Some("1")
         {
-            let key = epcontext_cache::compute_model_fingerprint(&graph, &weights, plugin.spec())?;
             let cache = epcontext_cache::EpContextDiskCache::new(cache_dir);
+            let key = cache.compute_fingerprint_fast(&graph, &weights, plugin.spec())?;
             let lookup = cache.lookup(
                 &key,
                 plugin.library().ok(),
@@ -1387,6 +1516,13 @@ impl SessionBuilder {
                         if let Some(cpu) = self.cpu_fallback_provider.clone() {
                             reload_builder = reload_builder.cpu_fallback_provider(cpu);
                         }
+                        if let Some(group) = &self.weight_sharing_group {
+                            reload_builder = reload_builder.weight_sharing_group(group);
+                        }
+                        if let Some(profile_name) = &self.weight_sharing_profile_name {
+                            reload_builder =
+                                reload_builder.weight_sharing_profile_name(profile_name.clone());
+                        }
                         reload_builder.execution_resources = self.execution_resources.clone();
                         if let Ok(cached_session) = reload_builder.build() {
                             return Ok((cached_session, parameter_inputs));
@@ -1400,6 +1536,32 @@ impl SessionBuilder {
                 }
                 epcontext_cache::EpContextCacheLookup::Miss(entry) => entry.ctx_onnx_path,
             };
+            if let Some(group) = &self.weight_sharing_group {
+                let profile_name = self
+                    .weight_sharing_profile_name
+                    .clone()
+                    .unwrap_or_else(|| key.as_str()[..16].to_owned());
+                let weight_ids = epcontext_cache::collect_graph_weight_ids(&graph, &weights)?
+                    .into_iter()
+                    .map(|id| id.to_hex())
+                    .collect();
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                pending_manifest_profile = Some((
+                    cache_dir.to_path_buf(),
+                    group.group_id().to_owned(),
+                    EpContextProfileEntry {
+                        profile_name,
+                        cache_key: key,
+                        ctx_onnx_path: write_target.clone(),
+                        compat_path: epcontext_cache::compat_sidecar_path(&write_target),
+                        plugin_provider: plugin.spec().provider_name().to_owned(),
+                        weight_ids,
+                        added_at_unix_secs: now_secs,
+                    },
+                ));
+            }
             let dump_ep = plugin
                 .with_ep_context_cache_target(&write_target)
                 .map_err(SessionError::Ep)?;
@@ -1421,8 +1583,16 @@ impl SessionBuilder {
                 providers,
                 fallback_provider: self.cpu_fallback_provider,
                 execution_resources: self.execution_resources,
+                shared_weights: shared_weight_guard,
+                placement_plan,
             },
         )?;
+        if let Some((cache_dir, group_id, profile_entry)) = pending_manifest_profile
+            && profile_entry.ctx_onnx_path.is_file()
+        {
+            let cache = epcontext_cache::EpContextDiskCache::new(cache_dir);
+            let _ = cache.register_group_profile(&group_id, profile_entry, None);
+        }
         // Packed overlay capabilities are published only after the actual
         // provider has compiled the base without expanding its original matrix.
         for ports in &parameter_inputs {
@@ -1870,6 +2040,12 @@ pub struct InferenceSession {
     /// default so an ordinary session never touches the dump path.
     ep_context_config: EpContextDumpConfig,
     sibling_storage: Option<SiblingStoragePolicy>,
+    /// RAII membership handle keeping this session's references in its
+    /// [`SharedWeightGroup`] alive until the session drops.
+    shared_weights: Option<std::sync::Arc<SharedWeightSessionGuard>>,
+    /// Explicit inspectable [`PlacementPlan`] when built with
+    /// [`SessionBuilder::placement_control`].
+    placement_plan: Option<PlacementPlan>,
 }
 
 fn io_meta(graph: &onnx_runtime_ir::Graph, values: &[onnx_runtime_ir::ValueId]) -> Vec<IoMeta> {
@@ -1964,6 +2140,8 @@ impl InferenceSession {
                 providers: ExecutionProviderOrder::new(executor::auto_detect_cpu_ep()?),
                 fallback_provider: None,
                 execution_resources: None,
+                shared_weights: None,
+                placement_plan: None,
             },
         )
     }
@@ -2019,6 +2197,8 @@ impl InferenceSession {
                 providers,
                 fallback_provider: fallback,
                 execution_resources: None,
+                shared_weights: None,
+                placement_plan: None,
             },
         )
     }
@@ -2058,6 +2238,8 @@ impl InferenceSession {
             providers,
             fallback_provider,
             execution_resources,
+            shared_weights,
+            placement_plan,
         } = execution;
         // Establish the canonical-domain invariant for programmatically built
         // graphs (the loader already normalizes at proto-materialization time):
@@ -2128,6 +2310,7 @@ impl InferenceSession {
                 runtime_policy,
                 &load_limits,
                 model_path,
+                shared_weights.clone(),
             )?;
             if let Some(span) = span.as_mut() {
                 span.set_args(Args::new().with("cache_entries", exec.cache_stats().entries as u64));
@@ -2143,7 +2326,22 @@ impl InferenceSession {
             sibling_storage,
             verify_exec: None,
             ep_context_config,
+            shared_weights,
+            placement_plan,
         })
+    }
+
+    /// Return the [`SharedWeightGroup`] this session participates in, if any.
+    pub fn weight_sharing_group(&self) -> Option<&SharedWeightGroup> {
+        self.shared_weights
+            .as_deref()
+            .map(SharedWeightSessionGuard::group)
+    }
+
+    /// Return the inspectable [`PlacementPlan`] computed during session build,
+    /// if [`SessionBuilder::placement_control`] was supplied.
+    pub fn placement_plan(&self) -> Option<&PlacementPlan> {
+        self.placement_plan.as_ref()
     }
 
     /// Start a configuration builder.
@@ -3175,6 +3373,8 @@ mod device_binding_tests {
                 providers: ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
                 fallback_provider: None,
                 execution_resources: None,
+                shared_weights: None,
+                placement_plan: None,
             },
         )
         .unwrap();
@@ -3261,6 +3461,8 @@ mod device_binding_tests {
                 providers: ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
                 fallback_provider: None,
                 execution_resources: None,
+                shared_weights: None,
+                placement_plan: None,
             },
         )
         .unwrap();
@@ -3377,6 +3579,8 @@ mod device_binding_tests {
                 providers: ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
                 fallback_provider: None,
                 execution_resources: None,
+                shared_weights: None,
+                placement_plan: None,
             },
         )
         .unwrap();
@@ -3542,6 +3746,8 @@ mod device_binding_tests {
                 providers: ExecutionProviderOrder::new(std::sync::Arc::new(ep)),
                 fallback_provider: None,
                 execution_resources: None,
+                shared_weights: None,
+                placement_plan: None,
             },
         )
         .unwrap();

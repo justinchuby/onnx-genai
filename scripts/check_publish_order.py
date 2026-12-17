@@ -33,7 +33,6 @@ WORKFLOW = ROOT / ".github/workflows/publish.yml"
 EXCLUDED_PUBLISHABLE_PACKAGES = frozenset(
     {
         "onnx-genai-capi",
-        "onnx-runtime-cost-model",
         "onnx-runtime-ep-cpu-plugin",
         "onnx-runtime-ep-cuda-plugin",
         "onnx-runtime-ep-plugin",

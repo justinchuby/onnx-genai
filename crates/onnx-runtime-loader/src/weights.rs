@@ -10,13 +10,14 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock, Weak};
 
 use memmap2::{Mmap, MmapOptions};
 use onnx_runtime_ir::{
     DataType, ExternalMmapRegion, TensorByteStorage, TensorBytes, TensorData, ValueId, WeightRef,
 };
+use sha2::{Digest, Sha256};
 
 use crate::proto::onnx::{ModelProto, TensorProto, tensor_proto};
 use crate::{LoaderError, pathsafe::guarded_join};
@@ -24,6 +25,26 @@ use crate::{LoaderError, pathsafe::guarded_join};
 use onnx_runtime_memory_api::source_mapping::{
     ExternalMappingAdmission, ExternalMappingLease, ImmutableSourceMapping,
 };
+
+const WEIGHT_DIGEST_TAG: &[u8] = b"nxrt-weight-v1";
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ExternalDigestKey {
+    mapping_id: usize,
+    offset: usize,
+    length: usize,
+    dtype_onnx: i32,
+    dims: Vec<usize>,
+}
+
+#[derive(Debug)]
+struct InlineDigestEntry {
+    owner: Weak<TensorData>,
+    dtype_onnx: i32,
+    dims: Vec<usize>,
+    len: usize,
+    digest: [u8; 32],
+}
 
 fn checked_mapping_capacity(current: u64, added: u64) -> Result<u64, LoaderError> {
     current.checked_add(added).ok_or_else(||LoaderError::Mmap(format!("external mapping capacity {current}+{added} overflows; reduce backing files before loading")))
@@ -40,6 +61,12 @@ pub struct WeightStore {
     /// Live memory maps for external-data files, keyed by absolute path.
     mmaps: HashMap<PathBuf, Arc<MappedFile>>,
     mapping_aliases: HashMap<PathBuf, PathBuf>,
+    /// Verified SHA-256 content digests cached per immutable external mmap span
+    /// so warm/sibling sessions skip re-hashing multi-GB weight files.
+    external_digests: RwLock<HashMap<ExternalDigestKey, [u8; 32]>>,
+    /// Verified SHA-256 content digests cached per live `Arc<TensorData>` owner
+    /// (guarded by `Weak::upgrade` + `Arc::ptr_eq` to prevent ABA reuse).
+    inline_digests: RwLock<HashMap<usize, InlineDigestEntry>>,
     // Last: callbacks/registration remain alive through mapping/grant teardown.
     mapping_admission: Option<Arc<dyn ExternalMappingAdmission>>,
 }
@@ -390,6 +417,169 @@ impl WeightStore {
                 .entry(alias.clone())
                 .or_insert_with(|| canonical.clone());
         }
+        if let (Ok(src_digests), Ok(mut dst_digests)) = (
+            source.external_digests.read(),
+            self.external_digests.write(),
+        ) {
+            for (key, &digest) in src_digests.iter() {
+                dst_digests.entry(key.clone()).or_insert(digest);
+            }
+        }
+    }
+
+    /// Compute the canonical content-addressed SHA-256 digest of a weight's
+    /// `(dtype, dims, payload_bytes)`. Matches `onnx_runtime_ep_api::WeightId`.
+    pub fn compute_content_digest(dtype: DataType, dims: &[usize], bytes: &[u8]) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(WEIGHT_DIGEST_TAG);
+        h.update((dtype.to_onnx() as u32).to_le_bytes());
+        h.update((dims.len() as u64).to_le_bytes());
+        for &d in dims {
+            h.update((d as u64).to_le_bytes());
+        }
+        h.update((bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+        h.finalize().into()
+    }
+
+    /// Return the verified canonical SHA-256 content digest for `weight`,
+    /// reusing the cached digest for immutable external mappings and live
+    /// inline `Arc<TensorData>` owners so sibling sessions avoid re-hashing
+    /// multi-GB weights. Returns `None` if `weight` is unbound or unresolved.
+    pub fn content_digest(&self, weight: &WeightRef) -> Option<[u8; 32]> {
+        match weight {
+            WeightRef::Inline(tensor) => {
+                let ptr_key = Arc::as_ptr(tensor) as usize;
+                let dtype_onnx = tensor.dtype.to_onnx();
+                let len = tensor.data.len();
+                if let Ok(cache) = self.inline_digests.read()
+                    && let Some(entry) = cache.get(&ptr_key)
+                    && entry.dtype_onnx == dtype_onnx
+                    && entry.len == len
+                    && entry.dims == tensor.dims
+                    && entry
+                        .owner
+                        .upgrade()
+                        .is_some_and(|arc| Arc::ptr_eq(&arc, tensor))
+                {
+                    return Some(entry.digest);
+                }
+                let digest = Self::compute_content_digest(
+                    tensor.dtype,
+                    &tensor.dims,
+                    tensor.data.as_slice(),
+                );
+                if let Ok(mut cache) = self.inline_digests.write() {
+                    cache.insert(
+                        ptr_key,
+                        InlineDigestEntry {
+                            owner: Arc::downgrade(tensor),
+                            dtype_onnx,
+                            dims: tensor.dims.clone(),
+                            len,
+                            digest,
+                        },
+                    );
+                }
+                Some(digest)
+            }
+            WeightRef::External {
+                path,
+                offset,
+                length,
+                dtype,
+                dims,
+            } => {
+                let mapped = self.mapped_file(path)?;
+                let end = offset.checked_add(*length)?;
+                let slice = mapped.mmap.get(*offset..end)?;
+                let key = ExternalDigestKey {
+                    mapping_id: mapped.id,
+                    offset: *offset,
+                    length: *length,
+                    dtype_onnx: dtype.to_onnx(),
+                    dims: dims.clone(),
+                };
+                if let Ok(cache) = self.external_digests.read()
+                    && let Some(&digest) = cache.get(&key)
+                {
+                    return Some(digest);
+                }
+                let digest = Self::compute_content_digest(*dtype, dims, slice);
+                if let Ok(mut cache) = self.external_digests.write() {
+                    cache.insert(key, digest);
+                }
+                Some(digest)
+            }
+            WeightRef::Unresolved { .. } => None,
+        }
+    }
+
+    /// Pre-seed a verified content digest for an already-mapped external weight
+    /// span (for example, validated against a persistent disk digest index).
+    /// Returns `true` if `weight` resolved to a live external mapping in this
+    /// store and the digest was recorded.
+    pub fn record_verified_external_digest(&self, weight: &WeightRef, digest: [u8; 32]) -> bool {
+        let WeightRef::External {
+            path,
+            offset,
+            length,
+            dtype,
+            dims,
+        } = weight
+        else {
+            return false;
+        };
+        let Some(mapped) = self.mapped_file(path) else {
+            return false;
+        };
+        let Some(end) = offset.checked_add(*length) else {
+            return false;
+        };
+        if end > mapped.mmap.len() {
+            return false;
+        }
+        let key = ExternalDigestKey {
+            mapping_id: mapped.id,
+            offset: *offset,
+            length: *length,
+            dtype_onnx: dtype.to_onnx(),
+            dims: dims.clone(),
+        };
+        if let Ok(mut cache) = self.external_digests.write() {
+            cache.insert(key, digest);
+            return true;
+        }
+        false
+    }
+
+    /// Resolve the canonical file path, byte offset, and length of a bound
+    /// external initializer, if `weight` is backed by a live external mapping.
+    pub fn external_backing_location(&self, weight: &WeightRef) -> Option<(PathBuf, usize, usize)> {
+        let WeightRef::External {
+            path,
+            offset,
+            length,
+            ..
+        } = weight
+        else {
+            return None;
+        };
+        let resolved = self
+            .mapping_aliases
+            .get(path)
+            .cloned()
+            .unwrap_or_else(|| path.clone());
+        let mapped = self.mmaps.get(&resolved)?;
+        let end = offset.checked_add(*length)?;
+        (end <= mapped.mmap.len()).then_some((resolved, *offset, *length))
+    }
+
+    /// Number of verified weight digests currently cached in this store.
+    pub fn cached_digest_count(&self) -> usize {
+        let ext = self.external_digests.read().map_or(0, |m| m.len());
+        let inline = self.inline_digests.read().map_or(0, |m| m.len());
+        ext + inline
     }
 
     /// Construct a store whose future external maps all require this policy.

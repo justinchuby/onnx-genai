@@ -2945,3 +2945,55 @@ fn re_review_four_fixes_execution() {
     #[cfg(not(feature = "session"))]
     let _ = imp;
 }
+
+#[test]
+fn packed_int4_weight_only_lowers_to_standard_dequantize_linear_matmul_without_ms_ops() {
+    // Packed 4-bit weights [N=2, n_blocks=1, block_bytes=2] (K=4, group_size=4)
+    // and [N=2, G=1] scales with zero_points [N=2, G=1].
+    let pt2 = build_stateless_pt2(
+        &[
+            ("x", 7, &[1, 4]),
+            ("w_packed", 1, &[2, 1, 2]),
+            ("scales", 7, &[2, 1]),
+            ("zps", 1, &[2, 1]),
+        ],
+        &["y"],
+        json!([
+            {
+                "target": "torch.ops.torchao.int4_weight_only.default",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "x"}}},
+                    {"name": "mat2", "arg": {"as_tensor": {"name": "w_packed"}}},
+                    {"name": "qGroupSize", "arg": {"as_int": 4}},
+                    {"name": "qScaleAndZeros", "arg": {"as_tensor": {"name": "scales"}}},
+                    {"name": "zero_points", "arg": {"as_tensor": {"name": "zps"}}}
+                ],
+                "outputs": [{"as_tensor": {"name": "y"}}],
+                "name": "int4_mm"
+            }
+        ]),
+        vec![("y", 7, &[1, 2])],
+    );
+    let imp = import_pt2_bytes(&pt2, &ImportOptions::default()).unwrap();
+    let ops: Vec<(&str, &str)> = imp
+        .graph
+        .nodes()
+        .values()
+        .map(|n| (n.domain(), n.op_type.as_str()))
+        .collect();
+    assert!(
+        !ops.iter().any(|(d, op)| {
+            *d == "com.microsoft" && (*op == "MatMulNBits" || *op == "GroupQueryAttention")
+        }),
+        "importer must never emit com.microsoft::MatMulNBits or GroupQueryAttention, got {ops:?}"
+    );
+    assert!(
+        ops.iter()
+            .any(|(d, op)| d.is_empty() && *op == "DequantizeLinear"),
+        "packed int4_weight_only must emit standard ONNX DequantizeLinear, got {ops:?}"
+    );
+    assert!(
+        ops.iter().any(|(d, op)| d.is_empty() && *op == "MatMul"),
+        "packed int4_weight_only must emit standard ONNX MatMul, got {ops:?}"
+    );
+}

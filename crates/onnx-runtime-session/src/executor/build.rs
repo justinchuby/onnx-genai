@@ -1150,6 +1150,7 @@ struct BuildEnvironment {
     fallback_ep: Option<Arc<dyn ExecutionProvider>>,
     execution_resources: Option<Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
     model_path: Option<std::path::PathBuf>,
+    shared_weights: Option<Arc<onnx_runtime_ep_api::SharedWeightSessionGuard>>,
 }
 
 fn validate_native_execution_resources(
@@ -1251,6 +1252,7 @@ impl Executor {
         runtime_policy: crate::SessionRuntimePolicy,
         limits: &onnx_runtime_loader::OnnxLoadLimits,
         model_path: Option<std::path::PathBuf>,
+        shared_weights: Option<Arc<onnx_runtime_ep_api::SharedWeightSessionGuard>>,
     ) -> Result<Self> {
         Self::build_ordered_with_policy(
             graph,
@@ -1262,6 +1264,7 @@ impl Executor {
             execution_resources.clone(),
             limits,
             model_path,
+            shared_weights,
         )
     }
 
@@ -1292,6 +1295,7 @@ impl Executor {
             execution_resources,
             limits,
             None,
+            None,
         )
     }
 
@@ -1311,6 +1315,7 @@ impl Executor {
         >,
         limits: &onnx_runtime_loader::OnnxLoadLimits,
         model_path: Option<std::path::PathBuf>,
+        shared_weights: Option<Arc<onnx_runtime_ep_api::SharedWeightSessionGuard>>,
     ) -> Result<Self> {
         use crate::hetero::{PlacementDecision, ProviderPlacement};
         use onnx_runtime_ep_api::EpId;
@@ -1351,6 +1356,7 @@ impl Executor {
                     node_state_scope: None,
                     execution_resources,
                     model_path,
+                    shared_weights,
                 },
             );
         }
@@ -1376,6 +1382,7 @@ impl Executor {
                     node_state_scope: None,
                     execution_resources,
                     model_path,
+                    shared_weights,
                 },
             );
         }
@@ -1400,6 +1407,7 @@ impl Executor {
                 execution_resources.clone(),
                 limits,
                 model_path.clone(),
+                shared_weights.clone(),
             ) {
                 Ok(exec) => return Ok(exec),
                 Err(error @ SessionError::OrderedProviderDeclined { .. }) => {
@@ -1435,6 +1443,7 @@ impl Executor {
                     node_state_scope: None,
                     execution_resources,
                     model_path,
+                    shared_weights,
                 },
             );
         }
@@ -1499,6 +1508,7 @@ impl Executor {
                 execution_resources.clone(),
                 limits,
                 model_path,
+                shared_weights,
             )
         } else if let Some(cpu) = fallback_ep {
             Self::build_with_mode_and_state(
@@ -1517,6 +1527,7 @@ impl Executor {
                     node_state_scope: None,
                     execution_resources,
                     model_path,
+                    shared_weights,
                 },
             )
         } else {
@@ -1603,6 +1614,7 @@ impl Executor {
                 node_state_scope: Some(child_scope),
                 execution_resources: None,
                 model_path: None,
+                shared_weights: None,
             },
         )?;
         Ok((exec, parent_scope.ensure_inventory()))
@@ -1638,6 +1650,7 @@ impl Executor {
                 node_state_scope: None,
                 execution_resources,
                 model_path: None,
+                shared_weights: None,
             },
         )
     }
@@ -1698,6 +1711,7 @@ impl Executor {
                 node_state_scope: Some(state),
                 execution_resources,
                 model_path: None,
+                shared_weights: None,
             },
         )
     }
@@ -1715,6 +1729,7 @@ impl Executor {
             node_state_scope,
             execution_resources,
             model_path,
+            shared_weights,
         } = environment;
         let BuildPlacement {
             require_cuda,
@@ -1780,6 +1795,7 @@ impl Executor {
             execution_resources.clone(),
             &load_limits,
             model_path,
+            shared_weights,
         )
     }
 
@@ -1799,6 +1815,7 @@ impl Executor {
         >,
         limits: &onnx_runtime_loader::OnnxLoadLimits,
         model_path: Option<std::path::PathBuf>,
+        shared_weights: Option<Arc<onnx_runtime_ep_api::SharedWeightSessionGuard>>,
     ) -> Result<Self> {
         ensure_provider_supports_initializer_defaults(&graph, ep.as_ref())?;
         let instance_id = issue_executor_instance_id()?;
@@ -1818,6 +1835,7 @@ impl Executor {
                 execution_resources,
                 node_state_scope,
                 model_path,
+                shared_weights,
             },
         );
         match build {
@@ -1904,6 +1922,7 @@ impl Executor {
             fallback_ep,
             execution_resources,
             model_path,
+            shared_weights,
         } = environment;
         validate_native_execution_resources(ep.as_ref(), execution_resources.as_deref())?;
         // Bind the final loader-owned mappings once at this common cold leaf
@@ -2266,12 +2285,39 @@ impl Executor {
                         })
                     })
                     .collect::<Vec<_>>();
-                if let Some(state) = exec.ep.prepare_static_constants(
-                    node,
-                    effective_opset(&exec.graph, node),
-                    &constant_inputs,
-                    &constants,
-                )? {
+                let prepared = if let Some(guard) = shared_weights.as_deref() {
+                    let weight_ids: Vec<Option<onnx_runtime_ep_api::WeightId>> = node_plan
+                        .inputs
+                        .iter()
+                        .map(|input| {
+                            let value = (*input)?;
+                            if !is_immutable_initializer(&exec.graph, value) {
+                                return None;
+                            }
+                            let wref = exec.graph.initializers().get(&value)?;
+                            exec.weights
+                                .content_digest(wref)
+                                .map(onnx_runtime_ep_api::WeightId::from_digest)
+                        })
+                        .collect();
+                    exec.ep.prepare_shared_static_constants(
+                        node,
+                        effective_opset(&exec.graph, node),
+                        &constant_inputs,
+                        &constants,
+                        &weight_ids,
+                        guard.group(),
+                        guard,
+                    )?
+                } else {
+                    exec.ep.prepare_static_constants(
+                        node,
+                        effective_opset(&exec.graph, node),
+                        &constant_inputs,
+                        &constants,
+                    )?
+                };
+                if let Some(state) = prepared {
                     exec.cache
                         .constant_states
                         .entry(node.id())

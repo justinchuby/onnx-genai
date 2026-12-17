@@ -19,9 +19,11 @@ use std::time::Duration;
 use onnx_runtime_ir::{DataType, DeviceId};
 use serde::{Deserialize, Serialize};
 
+use crate::analysis::tensor_storage_bytes;
 use crate::device::DeviceKey;
+use crate::hardware::EpHardwareProfile;
 use crate::profile::DeviceProfile;
-use crate::structure::{Cost, KernelStructure};
+use crate::structure::{Cost, CostEstimate, KernelStructure, RooflineRegime};
 use crate::transfer::{HostMemoryKind, TransferCostMatrix, TransferProfile};
 
 /// Errors from loading or saving a cost model.
@@ -45,6 +47,8 @@ pub enum CostModelError {
 pub struct PlacementCostModel {
     #[serde(with = "crate::serde_util::map_as_seq")]
     device_profiles: BTreeMap<DeviceKey, DeviceProfile>,
+    #[serde(default, with = "crate::serde_util::map_as_seq")]
+    hardware_profiles: BTreeMap<DeviceKey, EpHardwareProfile>,
     transfer_matrix: TransferCostMatrix,
 }
 
@@ -57,12 +61,32 @@ impl PlacementCostModel {
 
     /// Insert or replace a device's rate profile.
     pub fn set_device_profile(&mut self, device: DeviceKey, profile: DeviceProfile) {
+        if let Some(hw) = self.hardware_profiles.get_mut(&device) {
+            hw.device_profile = profile.clone();
+        }
         self.device_profiles.insert(device, profile);
+    }
+
+    /// Insert or replace a full EP hardware capability + rate profile, keeping
+    /// its underlying [`DeviceProfile`] synchronized for rate queries.
+    pub fn set_hardware_profile(&mut self, device: DeviceKey, profile: EpHardwareProfile) {
+        self.device_profiles
+            .insert(device.clone(), profile.device_profile.clone());
+        self.hardware_profiles.insert(device, profile);
+    }
+
+    /// The full hardware profile for a device, or `None` if not registered.
+    pub fn hardware_profile(&self, device: &DeviceKey) -> Option<&EpHardwareProfile> {
+        self.hardware_profiles.get(device)
     }
 
     /// The rate profile for a device, or `None` if the device is unknown.
     pub fn device_profile(&self, device: &DeviceKey) -> Option<&DeviceProfile> {
-        self.device_profiles.get(device)
+        self.device_profiles.get(device).or_else(|| {
+            self.hardware_profiles
+                .get(device)
+                .map(|h| &h.device_profile)
+        })
     }
 
     /// Mutable access to a device profile, inserting a blank named profile if
@@ -124,35 +148,81 @@ impl PlacementCostModel {
         device: &DeviceKey,
         parallelism: u32,
     ) -> Option<Cost> {
-        let profile = self.device_profiles.get(device)?;
+        self.op_cost_detailed(structure, device, parallelism)
+            .map(|estimate| estimate.cost)
+    }
+
+    /// Detailed roofline cost estimate including [`RooflineRegime`], kernel
+    /// arithmetic intensity, and device ridge point for placement diagnostics.
+    pub fn op_cost_detailed(
+        &self,
+        structure: &KernelStructure,
+        device: &DeviceKey,
+        parallelism: u32,
+    ) -> Option<CostEstimate> {
+        let profile = self.device_profile(device)?;
         let bandwidth = profile.memory_bandwidth.at_parallelism(parallelism)?;
         let memory_time = structure.bytes_moved as f64 / bandwidth;
 
-        let compute_time = match (structure.flops, structure.compute_dtype) {
-            (Some(flops), Some(dtype)) => profile
-                .compute_throughput
-                .get(dtype)
-                .map(|tp| flops as f64 / tp),
+        let compute_tp = structure
+            .compute_dtype
+            .and_then(|dtype| profile.compute_throughput.get(dtype));
+        let compute_time = match (structure.flops, compute_tp) {
+            (Some(flops), Some(tp)) => Some(flops as f64 / tp),
             _ => None,
         };
+        let ridge_point = compute_tp
+            .filter(|&tp| tp > 0.0 && bandwidth > 0.0)
+            .map(|tp| tp / bandwidth);
 
-        let mut seconds = compute_time.map_or(memory_time, |ct| ct.max(memory_time));
-        // The compute term is omitted whenever FLOPs / dtype throughput were
-        // unknown; the launch term is omitted whenever launch latency was never
-        // measured. Both omissions only ever *lower* the estimate, so a cost
-        // missing either is a lower bound, not a point estimate.
+        let body_seconds = compute_time.map_or(memory_time, |ct| ct.max(memory_time));
         let compute_omitted = compute_time.is_none();
         let launch_omitted = profile.launch_overhead.is_none();
-        if let Some(launch) = profile.launch_overhead {
-            seconds += launch.as_secs_f64() * structure.launch_count.max(1) as f64;
-        }
+        let launch_seconds = profile.launch_overhead.map_or(0.0, |launch| {
+            launch.as_secs_f64() * structure.launch_count.max(1) as f64
+        });
+        let seconds = body_seconds + launch_seconds;
+
+        let regime = if launch_seconds > body_seconds && launch_seconds > 0.0 {
+            RooflineRegime::LaunchBound
+        } else if let Some(ct) = compute_time {
+            if ct >= memory_time && ct > 0.0 {
+                RooflineRegime::ComputeBound
+            } else {
+                RooflineRegime::MemoryBound
+            }
+        } else if memory_time > 0.0 {
+            RooflineRegime::MemoryBound
+        } else {
+            RooflineRegime::Unknown
+        };
 
         let time = Duration::from_secs_f64(seconds);
-        Some(if compute_omitted || launch_omitted {
+        let cost = if compute_omitted || launch_omitted {
             Cost::lower_bound(time, structure.bytes_moved)
         } else {
             Cost::estimate(time, structure.bytes_moved)
+        };
+        Some(CostEstimate {
+            cost,
+            regime,
+            arithmetic_intensity: structure.arithmetic_intensity(),
+            ridge_point,
         })
+    }
+
+    /// Compute the roofline ridge point (`FLOP/s / (B/s)`) for `(device, dtype,
+    /// parallelism)`, or `None` if either rate was not measured.
+    pub fn device_ridge_point(
+        &self,
+        device: &DeviceKey,
+        dtype: DataType,
+        parallelism: u32,
+    ) -> Option<f64> {
+        let profile = self.device_profile(device)?;
+        let bw = profile.memory_bandwidth.at_parallelism(parallelism)?;
+        let tp = profile.compute_throughput.get(dtype)?;
+        (bw > 0.0 && tp > 0.0).then_some(tp / bw)
     }
 
     /// Estimate a host<->device transfer of `bytes` from `src` to `dst` using
@@ -202,8 +272,8 @@ impl PlacementCostModel {
     }
 
     /// Convenience: the roofline cost of a dense `MatMul` (`[m,k] x [k,n]`),
-    /// deriving the [`KernelStructure`] (`2*m*n*k` FLOPs, real dtype byte
-    /// traffic) and applying [`op_cost`](Self::op_cost).
+    /// deriving the [`KernelStructure`] (`2*m*n*k` FLOPs, real sub-byte-aware
+    /// dtype byte traffic) and applying [`op_cost`](Self::op_cost).
     pub fn matmul_cost(
         &self,
         m: u64,
@@ -213,15 +283,15 @@ impl PlacementCostModel {
         device: &DeviceKey,
         parallelism: u32,
     ) -> Option<Cost> {
-        let elem = dtype.byte_size() as u64;
-        let bytes_read = (m.saturating_mul(k).saturating_add(k.saturating_mul(n))) * elem;
-        let bytes_written = m.saturating_mul(n) * elem;
-        let structure = KernelStructure {
-            bytes_moved: bytes_read.saturating_add(bytes_written),
-            flops: Some(2u64.saturating_mul(m).saturating_mul(n).saturating_mul(k)),
-            compute_dtype: Some(dtype),
-            launch_count: 1,
-        };
+        let a_bytes = tensor_storage_bytes(dtype, m.saturating_mul(k));
+        let b_bytes = tensor_storage_bytes(dtype, k.saturating_mul(n));
+        let c_bytes = tensor_storage_bytes(dtype, m.saturating_mul(n));
+        let structure =
+            KernelStructure::from_bytes(a_bytes.saturating_add(b_bytes).saturating_add(c_bytes))
+                .with_weight_bytes(b_bytes)
+                .with_activation_bytes(a_bytes.saturating_add(c_bytes))
+                .with_flops(2u64.saturating_mul(m).saturating_mul(n).saturating_mul(k))
+                .with_compute_dtype(dtype);
         self.op_cost(&structure, device, parallelism)
     }
 
@@ -309,14 +379,12 @@ mod tests {
         let mut model = PlacementCostModel::new();
         model.set_device_profile(DeviceKey::cuda(0), cuda_profile());
         // Compute-heavy: 2e13 FLOP / 2e13 = 1 s dominates the tiny memory term.
-        let s = KernelStructure {
-            bytes_moved: 8,
-            flops: Some(20_000_000_000_000),
-            compute_dtype: Some(DataType::Float16),
-            launch_count: 1,
-        };
-        let cost = model.op_cost(&s, &DeviceKey::cuda(0), 1).unwrap();
-        assert!(cost.time.as_secs_f64() >= 1.0, "{cost:?}");
+        let s = KernelStructure::from_bytes(8)
+            .with_flops(20_000_000_000_000)
+            .with_compute_dtype(DataType::Float16);
+        let est = model.op_cost_detailed(&s, &DeviceKey::cuda(0), 1).unwrap();
+        assert!(est.cost.time.as_secs_f64() >= 1.0, "{est:?}");
+        assert_eq!(est.regime, RooflineRegime::ComputeBound);
     }
 
     #[test]
@@ -446,13 +514,27 @@ mod tests {
         let mut model = PlacementCostModel::new();
         model.set_device_profile(DeviceKey::cuda(0), cuda_profile());
         // FLOPs + dtype throughput + launch overhead all known → point estimate.
-        let s = KernelStructure {
-            bytes_moved: 8,
-            flops: Some(1_000_000),
-            compute_dtype: Some(DataType::Float16),
-            launch_count: 1,
-        };
+        let s = KernelStructure::from_bytes(8)
+            .with_flops(1_000_000)
+            .with_compute_dtype(DataType::Float16);
         let cost = model.op_cost(&s, &DeviceKey::cuda(0), 1).unwrap();
         assert!(!cost.is_lower_bound, "{cost:?}");
+    }
+
+    #[test]
+    fn hardware_profile_syncs_rates_and_computes_ridge_point() {
+        let mut model = PlacementCostModel::new();
+        let hw = EpHardwareProfile::from_device_profile(cuda_profile())
+            .with_memory_capacity_bytes(16 * 1024 * 1024 * 1024);
+        model.set_hardware_profile(DeviceKey::cuda(0), hw.clone());
+        assert_eq!(model.hardware_profile(&DeviceKey::cuda(0)), Some(&hw));
+        let ridge = model
+            .device_ridge_point(&DeviceKey::cuda(0), DataType::Float16, 1)
+            .unwrap();
+        assert!((ridge - 20.0).abs() < 1e-6);
+
+        let json = model.to_json().unwrap();
+        let reloaded = PlacementCostModel::from_json(&json).unwrap();
+        assert_eq!(model, reloaded);
     }
 }
