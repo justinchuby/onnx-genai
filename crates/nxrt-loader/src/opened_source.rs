@@ -213,10 +213,8 @@ impl OpenedWeightSource {
         let mapping = RetainedExternalMapping::map_opened(self.clone(), admission)?;
         let mut hash = Sha256::new();
         const HASH_BLOCK_BYTES: usize = 64 * 1024;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         {
-            use std::os::unix::fs::FileExt;
-
             // Hash through the same pinned descriptor so identity validation
             // does not fault cold weight pages into the long-lived mapping.
             let length = mapping.bytes().len();
@@ -224,16 +222,16 @@ impl OpenedWeightSource {
             for offset in (0..length).step_by(HASH_BLOCK_BYTES) {
                 check(&mut checkpoint)?;
                 let block = &mut buffer[..(length - offset).min(HASH_BLOCK_BYTES)];
-                self.file()
-                    .read_exact_at(block, offset as u64)
-                    .map_err(|source| LoaderError::OpenedSourceValidation {
+                read_digest_block(self.file(), block, offset as u64).map_err(|source| {
+                    LoaderError::OpenedSourceValidation {
                         label: self.logical_label().into(),
                         source: Box::new(source),
-                    })?;
+                    }
+                })?;
                 hash.update(block);
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         for block in mapping.bytes().chunks(HASH_BLOCK_BYTES) {
             check(&mut checkpoint)?;
             hash.update(block);
@@ -247,6 +245,41 @@ impl OpenedWeightSource {
         })
     }
 }
+
+#[cfg(target_os = "macos")]
+fn read_digest_block(file: &std::fs::File, block: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(block, offset)
+}
+
+#[cfg(windows)]
+fn read_digest_block(
+    file: &std::fs::File,
+    mut block: &mut [u8],
+    mut offset: u64,
+) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !block.is_empty() {
+        match file.seek_read(block, offset) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "weight source ended at byte {offset} while hashing; restore the complete file"
+                    ),
+                ));
+            }
+            Ok(n) => {
+                offset += n as u64;
+                block = &mut block[n..];
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 /// One actual admitted map, its confined source and actual complete-byte SHA256.
 /// Clones share backing and its original grant; no path opens or new payloads.
 #[derive(Debug, Clone)]
