@@ -193,7 +193,7 @@ fn generate_f32(kind: WindowKind, size: usize, periodic: bool, alpha: f32, beta:
     if size == 0 {
         return Vec::new();
     }
-    if size == 1 {
+    if size == 1 && !periodic {
         return vec![1.0_f32];
     }
     let denominator = if periodic {
@@ -224,7 +224,7 @@ fn generate_f64(kind: WindowKind, size: usize, periodic: bool, alpha: f64, beta:
     if size == 0 {
         return Vec::new();
     }
-    if size == 1 {
+    if size == 1 && !periodic {
         return vec![1.0_f64];
     }
     let denominator = if periodic {
@@ -429,36 +429,59 @@ mod tests {
     }
 
     #[test]
-    fn windows_size_one_return_one_for_both_periodic_and_symmetric() {
+    fn windows_size_one_match_onnx_periodic_and_symmetric_spec() {
         let size_one = Owned::i64(&[], &[1]);
         let size_zero = Owned::i64(&[], &[0]);
-        for kind in [WindowKind::Hann, WindowKind::Hamming, WindowKind::Blackman] {
-            for periodic in [true, false] {
+        for (kind, alpha, beta, expected_periodic) in [
+            (WindowKind::Hann, 0.0, 0.0, 0.0_f64),
+            (
+                WindowKind::Hamming,
+                HAMMING_OPSET17_ALPHA,
+                HAMMING_OPSET17_BETA,
+                HAMMING_OPSET17_ALPHA - HAMMING_OPSET17_BETA,
+            ),
+            (
+                WindowKind::Hamming,
+                HAMMING_OPSET29_ALPHA,
+                HAMMING_OPSET29_BETA,
+                HAMMING_OPSET29_ALPHA - HAMMING_OPSET29_BETA,
+            ),
+            (WindowKind::Hamming, 0.6, 0.25, 0.35_f64),
+            (WindowKind::Blackman, 0.0, 0.0, 0.0_f64),
+        ] {
+            for (periodic, expected) in [(false, 1.0_f64), (true, expected_periodic)] {
                 let mut out_f32 = Owned::f32(&[1], &[f32::NAN]);
                 WindowKernel {
                     kind,
                     periodic,
                     output_dtype: Some(DataType::Float32),
-                    alpha: HAMMING_OPSET29_ALPHA,
-                    beta: HAMMING_OPSET29_BETA,
+                    alpha,
+                    beta,
                 }
                 .execute(&[size_one.view()], &mut [out_f32.view_mut()])
                 .unwrap();
-                assert_eq!(out_f32.to_f32(), [1.0]);
+                assert!(
+                    (out_f32.to_f32()[0] - expected as f32).abs() <= 1e-6,
+                    "{} periodic={periodic}: got {}, expected {expected}",
+                    kind.name(),
+                    out_f32.to_f32()[0]
+                );
 
                 let mut out_f64 = Owned::zeros(DataType::Float64, &[1]);
                 WindowKernel {
                     kind,
                     periodic,
                     output_dtype: Some(DataType::Float64),
-                    alpha: HAMMING_OPSET29_ALPHA,
-                    beta: HAMMING_OPSET29_BETA,
+                    alpha,
+                    beta,
                 }
                 .execute(&[size_one.view()], &mut [out_f64.view_mut()])
                 .unwrap();
-                assert_eq!(
-                    crate::dtype::to_dense::<f64>(&out_f64.view()).unwrap(),
-                    [1.0_f64]
+                let val_f64 = crate::dtype::to_dense::<f64>(&out_f64.view()).unwrap()[0];
+                assert!(
+                    (val_f64 - expected).abs() <= 1e-12,
+                    "{} f64 periodic={periodic}: got {val_f64}, expected {expected}",
+                    kind.name()
                 );
 
                 let mut empty = Owned::zeros_f32(&[0]);
@@ -466,8 +489,8 @@ mod tests {
                     kind,
                     periodic,
                     output_dtype: Some(DataType::Float32),
-                    alpha: HAMMING_OPSET29_ALPHA,
-                    beta: HAMMING_OPSET29_BETA,
+                    alpha,
+                    beta,
                 }
                 .execute(&[size_zero.view()], &mut [empty.view_mut()])
                 .unwrap();

@@ -297,6 +297,8 @@ pub fn input_dtype_constraints_for_op(
     // signal, dft_length?, axis? (DFT-20 axis is strictly int64).
     static DFT_SLOTS: &[(usize, &[DataType])] =
         &[(0, FLOAT_DTYPES), (1, INDEX_DTYPES), (2, I64_ONLY)];
+    // size (int32 or int64 scalar).
+    static WINDOW_SLOTS: &[(usize, &[DataType])] = &[(0, INDEX_DTYPES)];
     // signal, frame_step, window?, frame_length?
     static STFT_SLOTS: &[(usize, &[DataType])] = &[
         (0, FLOAT_COMPUTE_DTYPES),
@@ -357,6 +359,7 @@ pub fn input_dtype_constraints_for_op(
         ("PackedMultiHeadAttention", "com.microsoft") => PACKED_MHA_SLOTS,
         ("QMoE", "com.microsoft") => QMOE_SLOTS,
         ("DFT", "") => DFT_SLOTS,
+        ("HannWindow", "") | ("HammingWindow", "") | ("BlackmanWindow", "") => WINDOW_SLOTS,
         ("STFT", "") => STFT_SLOTS,
         (onnx_runtime_ep_api::negative_log_likelihood_loss::OP, "") => {
             onnx_runtime_ep_api::negative_log_likelihood_loss::INPUT_DTYPES
@@ -396,6 +399,7 @@ pub fn output_dtype_constraints_for_op(
     domain: &str,
 ) -> &'static [(usize, &'static [DataType])] {
     static DFT_OUTPUTS: &[(usize, &[DataType])] = &[(0, FLOAT_DTYPES)];
+    static WINDOW_OUTPUTS: &[(usize, &[DataType])] = &[(0, ARITH_DTYPES)];
     static DSA_INDEX_SELECT_OUTPUTS: &[(usize, &[DataType])] = &[(0, I64_ONLY)];
     static REGEX_OUTPUTS: &[(usize, &[DataType])] = &[(0, &[DataType::Bool])];
     static STRING_SPLIT_OUTPUTS: &[(usize, &[DataType])] = &[(0, STRING_ONLY), (1, I64_ONLY)];
@@ -414,6 +418,7 @@ pub fn output_dtype_constraints_for_op(
             LINALG_LU_SOLVE_OUTPUTS
         }
         ("DFT", "") => DFT_OUTPUTS,
+        ("HannWindow", "") | ("HammingWindow", "") | ("BlackmanWindow", "") => WINDOW_OUTPUTS,
         ("DequantizePacked", "") => onnx_runtime_ir::dequantize_packed::OUTPUT_DTYPES,
         (
             onnx_runtime_ir::packed_matmul::OP | onnx_runtime_ir::packed_matmul::HALF_OP,
@@ -685,8 +690,9 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
         ("CumProd", "") => CUM_PROD_TYPES,
         ("BitCast", "") => BIT_CAST_TYPES,
 
-        // Window functions.
-        ("HannWindow", "") | ("HammingWindow", "") | ("BlackmanWindow", "") => FLOAT_DTYPES,
+        // Window functions: size input is int32/int64 (slot 0), output is any
+        // numeric dtype (ARITH_DTYPES) per ONNX schema and dispatch_arith!.
+        ("HannWindow", "") | ("HammingWindow", "") | ("BlackmanWindow", "") => ARITH_DTYPES,
         ("DFT", "") => DFT_DTYPES,
         ("STFT", "") => STFT_DTYPES,
 

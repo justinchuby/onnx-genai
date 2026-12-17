@@ -613,7 +613,7 @@ macro_rules! recurrence {
                                         ),
                                         act_f,
                                     );
-                                    let h_new = ot * $act(c_new, act_h);
+                                    let h_new = ot * $act(clamp_clip(c_new), act_h);
                                     prev_c[h_off + j] = c_new;
                                     prev_h[h_off + j] = h_new;
                                 }
@@ -1261,5 +1261,109 @@ mod tests {
                 assert_close_slice(&y.to_f32(), &y_expected, 1e-4);
             }
         });
+    }
+
+    #[test]
+    fn gru_and_lstm_accept_omitted_hidden_size_and_enforce_gate_dims() {
+        let ep = CpuExecutionProvider::new().unwrap();
+        let x = Owned::f32(&[2, 1, 2], &[1.0, 0.5, -0.5, 0.25]);
+        for (op, gates, outputs) in [("GRU", 3usize, 2usize), ("LSTM", 4usize, 3usize)] {
+            // Node with NO hidden_size attribute; H=3 inferred from R.shape[2].
+            let node = Node::new_with_output_slots(
+                NodeId(0),
+                op,
+                vec![Some(ValueId(0)), Some(ValueId(1)), Some(ValueId(2))],
+                (0..outputs).map(|i| Some(ValueId(10 + i as u32))).collect(),
+            );
+            let shapes = [
+                static_shape([2, 1, 2]),
+                static_shape([1, gates * 3, 2]),
+                static_shape([1, gates * 3, 3]),
+            ];
+            assert!(
+                ep.supports_op(&node, 22, &shapes, &[DataType::Float32; 3], &[])
+                    .is_supported(),
+                "{op} should accept omitted hidden_size at opset 22"
+            );
+            let k = ep.get_kernel(&node, &[], 22).unwrap();
+            let w = Owned::f32(&[1, gates * 3, 2], &vec![0.1; gates * 6]);
+            let r = Owned::f32(&[1, gates * 3, 3], &vec![0.05; gates * 9]);
+            let mut y = Owned::f32(&[2, 1, 1, 3], &[f32::NAN; 6]);
+            let mut yh = Owned::f32(&[1, 1, 3], &[f32::NAN; 3]);
+            let mut yc = Owned::f32(&[1, 1, 3], &[f32::NAN; 3]);
+            if outputs == 3 {
+                k.execute(
+                    &[x.view(), w.view(), r.view()],
+                    &mut [y.view_mut(), yh.view_mut(), yc.view_mut()],
+                )
+                .unwrap();
+                assert!(yc.to_f32().iter().all(|v| v.is_finite()));
+            } else {
+                k.execute(
+                    &[x.view(), w.view(), r.view()],
+                    &mut [y.view_mut(), yh.view_mut()],
+                )
+                .unwrap();
+            }
+            assert!(yh.to_f32().iter().all(|v| v.is_finite()));
+
+            // Mismatched gate dimension in R (not gates * H) must still fail.
+            let bad_r = Owned::f32(&[1, gates * 3 - 1, 3], &vec![0.05; (gates * 3 - 1) * 3]);
+            let err = k
+                .execute(
+                    &[x.view(), w.view(), bad_r.view()],
+                    &mut [y.view_mut(), yh.view_mut()],
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("R shape must be"), "{err}");
+        }
+    }
+
+    #[test]
+    fn lstm_clip_applies_to_cell_entering_hidden_activation_not_stored_cell() {
+        let ep = CpuExecutionProvider::new().unwrap();
+        // With W=0, R=0, B=[bi=-10, bo=10, bf=10, bc=0, 0..0], initial_c=[5.0], clip=1.0:
+        //   it = sigmoid(clip(-10) = -1.0) = sigmoid(-1.0)
+        //   ft = sigmoid(clip(10)  =  1.0) = sigmoid(1.0)
+        //   ct_cand = tanh(0) = 0
+        //   c_new = ft * 5.0 = 5.0 * sigmoid(1.0) ~= 3.655293 (> clip=1.0)
+        //   ot = sigmoid(clip(10) = 1.0) = sigmoid(1.0)
+        //   h_new = ot * tanh(clip(c_new) = 1.0) = sigmoid(1.0) * tanh(1.0)
+        //   Y_c must preserve unclipped c_new (~3.655293), whereas Y_h uses clipped c_new (1.0).
+        let mut node = recurrent_node("LSTM", 3, 1);
+        node.attributes.insert("clip".into(), Attribute::Float(1.0));
+        let k = ep.get_kernel(&node, &[], 22).unwrap();
+        let x = Owned::f32(&[1, 1, 1], &[0.0]);
+        let w = Owned::zeros_f32(&[1, 4, 1]);
+        let r = Owned::zeros_f32(&[1, 4, 1]);
+        let b = Owned::f32(&[1, 8], &[-10.0, 10.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let h0 = Owned::zeros_f32(&[1, 1, 1]);
+        let c0 = Owned::f32(&[1, 1, 1], &[5.0]);
+        let mut y = Owned::f32(&[1, 1, 1, 1], &[f32::NAN]);
+        let mut yh = Owned::f32(&[1, 1, 1], &[f32::NAN]);
+        let mut yc = Owned::f32(&[1, 1, 1], &[f32::NAN]);
+        k.execute(
+            &[
+                x.view(),
+                w.view(),
+                r.view(),
+                b.view(),
+                TensorView::absent(DataType::Int32),
+                h0.view(),
+                c0.view(),
+            ],
+            &mut [y.view_mut(), yh.view_mut(), yc.view_mut()],
+        )
+        .unwrap();
+        let sig1 = 1.0_f32 / (1.0 + (-1.0_f32).exp());
+        let expected_c = sig1 * 5.0;
+        let expected_h = sig1 * 1.0_f32.tanh();
+        assert_close_slice(&yc.to_f32(), &[expected_c], 1e-6);
+        assert_close_slice(&yh.to_f32(), &[expected_h], 1e-6);
+        assert_close_slice(&y.to_f32(), &[expected_h], 1e-6);
+        assert!(
+            (yh.to_f32()[0] - sig1 * expected_c.tanh()).abs() > 0.1,
+            "test must distinguish clipped vs unclipped cell input to h()"
+        );
     }
 }

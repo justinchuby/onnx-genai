@@ -780,12 +780,7 @@ impl Kernel for TopKKernel {
             DataType::Float64 => {
                 let x = to_dense::<f64>(&inputs[0])?;
                 let (values, indices) = select_top_k(&x, outer, width, inner, k, |a, b, ia, ib| {
-                    let order = if self.largest {
-                        b.total_cmp(&a)
-                    } else {
-                        a.total_cmp(&b)
-                    };
-                    order.then_with(|| ia.cmp(&ib))
+                    topk_order_f64(a, b, ia, ib, self.largest)
                 });
                 write_dense(&mut outputs[0], &values)?;
                 indices
@@ -868,17 +863,29 @@ fn select_top_k<T: Copy + Default>(
     }
     (values, indices)
 }
-pub(super) fn topk_order(a: f32, b: f32, ia: usize, ib: usize, largest: bool) -> Ordering {
-    let order = if largest {
-        b.total_cmp(&a)
-    } else {
-        a.total_cmp(&b)
-    };
-    if order == Ordering::Equal {
-        ia.cmp(&ib)
-    } else {
-        order
+#[inline]
+fn cmp_float_asc_f64(a: f64, b: f64) -> Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        // Neither operand is NaN, so `partial_cmp` is total and treats -0.0 == +0.0.
+        (false, false) => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
     }
+}
+
+pub(super) fn topk_order(a: f32, b: f32, ia: usize, ib: usize, largest: bool) -> Ordering {
+    topk_order_f64(f64::from(a), f64::from(b), ia, ib, largest)
+}
+
+#[inline]
+fn topk_order_f64(a: f64, b: f64, ia: usize, ib: usize, largest: bool) -> Ordering {
+    let order = if largest {
+        cmp_float_asc_f64(b, a)
+    } else {
+        cmp_float_asc_f64(a, b)
+    };
+    order.then_with(|| ia.cmp(&ib))
 }
 
 pub struct NonZeroKernel;
@@ -1762,6 +1769,130 @@ mod tests {
             [1e10_f64 + 2.0, 1e10_f64 + 1.0]
         );
         assert_eq!(f64_idx.to_i64(), [2, 1]);
+    }
+
+    #[test]
+    fn topk_float_treats_signed_zeros_as_ties_and_ranks_all_nans_above_numbers() {
+        let k2 = Owned::i64(&[1], &[2]);
+        let k5 = Owned::i64(&[1], &[5]);
+        let neg_nan_f32 = f32::from_bits(0xffc0_0001);
+        let pos_nan_f32 = f32::from_bits(0x7fc0_0002);
+        let neg_nan_f64 = f64::from_bits(0xfff8_0000_0000_0001);
+        let pos_nan_f64 = f64::from_bits(0x7ff8_0000_0000_0002);
+
+        // Signed-zero ties: [-0.0, +0.0] must select index 0 first for both largest=1 and largest=0.
+        let zeros_f32 = Owned::f32(&[2], &[-0.0, 0.0]);
+        for largest in [true, false] {
+            let mut v = Owned::zeros_f32(&[2]);
+            let mut idx = Owned::zeros(DataType::Int64, &[2]);
+            TopKKernel { axis: -1, largest }
+                .execute(
+                    &[zeros_f32.view(), k2.view()],
+                    &mut [v.view_mut(), idx.view_mut()],
+                )
+                .unwrap();
+            assert_eq!(idx.to_i64(), [0, 1], "f32 signed zero largest={largest}");
+        }
+
+        let zeros_f64 = Owned {
+            bytes: [-0.0_f64, 0.0_f64]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            shape: vec![2],
+            strides: vec![1],
+            dtype: DataType::Float64,
+        };
+        for largest in [true, false] {
+            let mut v = Owned::zeros(DataType::Float64, &[2]);
+            let mut idx = Owned::zeros(DataType::Int64, &[2]);
+            TopKKernel { axis: -1, largest }
+                .execute(
+                    &[zeros_f64.view(), k2.view()],
+                    &mut [v.view_mut(), idx.view_mut()],
+                )
+                .unwrap();
+            assert_eq!(idx.to_i64(), [0, 1], "f64 signed zero largest={largest}");
+        }
+
+        // Negative and positive NaNs rank above all numbers (including +/-inf)
+        // and tie-break by ascending index in both largest=true and largest=false.
+        let nans_f32 = Owned::f32(
+            &[5],
+            &[
+                1.0,
+                neg_nan_f32,
+                pos_nan_f32,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+            ],
+        );
+        let mut v_max = Owned::zeros_f32(&[5]);
+        let mut idx_max = Owned::zeros(DataType::Int64, &[5]);
+        TopKKernel {
+            axis: -1,
+            largest: true,
+        }
+        .execute(
+            &[nans_f32.view(), k5.view()],
+            &mut [v_max.view_mut(), idx_max.view_mut()],
+        )
+        .unwrap();
+        assert_eq!(idx_max.to_i64(), [1, 2, 3, 0, 4]);
+
+        let mut v_min = Owned::zeros_f32(&[5]);
+        let mut idx_min = Owned::zeros(DataType::Int64, &[5]);
+        TopKKernel {
+            axis: -1,
+            largest: false,
+        }
+        .execute(
+            &[nans_f32.view(), k5.view()],
+            &mut [v_min.view_mut(), idx_min.view_mut()],
+        )
+        .unwrap();
+        assert_eq!(idx_min.to_i64(), [4, 0, 3, 1, 2]);
+
+        let nans_f64 = Owned {
+            bytes: [
+                1.0_f64,
+                neg_nan_f64,
+                pos_nan_f64,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            ]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect(),
+            shape: vec![5],
+            strides: vec![1],
+            dtype: DataType::Float64,
+        };
+        let mut v64_max = Owned::zeros(DataType::Float64, &[5]);
+        let mut idx64_max = Owned::zeros(DataType::Int64, &[5]);
+        TopKKernel {
+            axis: -1,
+            largest: true,
+        }
+        .execute(
+            &[nans_f64.view(), k5.view()],
+            &mut [v64_max.view_mut(), idx64_max.view_mut()],
+        )
+        .unwrap();
+        assert_eq!(idx64_max.to_i64(), [1, 2, 3, 0, 4]);
+
+        let mut v64_min = Owned::zeros(DataType::Float64, &[5]);
+        let mut idx64_min = Owned::zeros(DataType::Int64, &[5]);
+        TopKKernel {
+            axis: -1,
+            largest: false,
+        }
+        .execute(
+            &[nans_f64.view(), k5.view()],
+            &mut [v64_min.view_mut(), idx64_min.view_mut()],
+        )
+        .unwrap();
+        assert_eq!(idx64_min.to_i64(), [4, 0, 3, 1, 2]);
     }
 
     #[test]

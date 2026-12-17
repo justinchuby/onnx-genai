@@ -1259,20 +1259,30 @@ fn recurrent_only_sets_declared_outputs() {
 
 #[test]
 fn rnn_infers_optional_hidden_size_from_recurrent_weights() {
-    let outputs = run(
-        &node("RNN", 3, 2),
-        vec![
-            f32in(vec![c(5), c(3), c(7)]),
-            f32in(vec![c(1), sym(90), c(7)]),
-            f32in(vec![c(1), sym(90), sym(90)]),
-        ],
-        22,
-    );
-    assert_eq!(out_shape(&outputs), vec![c(5), c(1), c(3), sym(90)]);
-    assert_eq!(
-        outputs[1].type_info.as_ref().unwrap().shape,
-        vec![c(1), c(3), sym(90)]
-    );
+    for (op, gates, output_count) in [("RNN", 1, 2), ("GRU", 3, 2), ("LSTM", 4, 3)] {
+        let outputs = run(
+            &node(op, 3, output_count),
+            vec![
+                f32in(vec![c(5), c(3), c(7)]),
+                f32in(vec![c(1), c(gates * 11), c(7)]),
+                f32in(vec![c(1), c(gates * 11), sym(90)]),
+            ],
+            22,
+        );
+        assert_eq!(out_shape(&outputs), vec![c(5), c(1), c(3), sym(90)], "{op}");
+        assert_eq!(
+            outputs[1].type_info.as_ref().unwrap().shape,
+            vec![c(1), c(3), sym(90)],
+            "{op} Y_h"
+        );
+        if op == "LSTM" {
+            assert_eq!(
+                outputs[2].type_info.as_ref().unwrap().shape,
+                vec![c(1), c(3), sym(90)],
+                "LSTM Y_c"
+            );
+        }
+    }
 }
 
 #[test]
