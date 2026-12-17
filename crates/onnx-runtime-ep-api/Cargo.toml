@@ -19,12 +19,14 @@ staged-kv-tail-test-probe = []
 
 [dependencies]
 getrandom = "0.3"
+onnx-runtime-cost-model = { workspace = true }
 onnx-runtime-memory-api = { workspace = true }
 onnx-runtime-memory-governor = { workspace = true }
 libloading = { workspace = true, optional = true }
 onnx-runtime-ort-sys = { workspace = true, optional = true }
 onnx-runtime-ir = { workspace = true }
 onnx-runtime-tracer = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 
 [[example]]

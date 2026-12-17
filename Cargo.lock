@@ -3146,12 +3146,14 @@ version = "0.1.0-dev.6"
 dependencies = [
  "getrandom 0.3.4",
  "libloading 0.8.9",
+ "onnx-runtime-cost-model",
  "onnx-runtime-ir",
  "onnx-runtime-loader",
  "onnx-runtime-memory-api",
  "onnx-runtime-memory-governor",
  "onnx-runtime-ort-sys",
  "onnx-runtime-tracer",
+ "sha2",
  "thiserror 2.0.21",
 ]
 
@@ -3486,6 +3488,7 @@ dependencies = [
  "half",
  "libc",
  "libloading 0.8.9",
+ "onnx-runtime-cost-model",
  "onnx-runtime-cuda-memory",
  "onnx-runtime-ep-api",
  "onnx-runtime-ep-cpu",
@@ -3502,6 +3505,7 @@ dependencies = [
  "onnx-runtime-tracer",
  "prost",
  "rayon",
+ "serde",
  "serde_json",
  "sha2",
  "smallvec",

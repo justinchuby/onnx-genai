@@ -20,7 +20,7 @@ use onnx_runtime_memory_api::{
 use onnx_runtime_memory_governor::ManagedAllocation;
 
 /// Index of an EP within an [`crate::registry::EpRegistry`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct EpId(pub u32);
 
 /// Process-unique identity of one executor instance sharing an execution
@@ -3127,6 +3127,51 @@ pub trait ExecutionProvider: Send + Sync {
         Err(EpError::UnsupportedContext {
             ep: self.name().to_string(),
         })
+    }
+
+    /// Optional hardware capability and rate profile advertised by this EP for
+    /// resource- and capability-aware placement planning. Returns `None` when
+    /// the EP does not self-describe hardware rates/limits (the planner then
+    /// uses caller-supplied or calibrated [`onnx_runtime_cost_model::EpHardwareProfile`]s).
+    fn hardware_profile(&self) -> Option<onnx_runtime_cost_model::EpHardwareProfile> {
+        None
+    }
+
+    /// Artifact isolation namespace used when storing compiled weights or
+    /// multi-graph contexts in a [`crate::SharedWeightGroup`].
+    fn shared_weight_namespace(&self) -> crate::shared_weights::EpArtifactNamespace {
+        crate::shared_weights::EpArtifactNamespace::new(self.name(), self.device_id(), "")
+    }
+
+    /// Notify this EP that a session belonging to `group` is being built so it
+    /// can bind to shared compiled weights or a multi-graph shared binary
+    /// context (`QnnContext`-style weight sharing).
+    fn attach_shared_weight_group(
+        &self,
+        _group: &crate::shared_weights::SharedWeightGroup,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Group-aware counterpart to [`Self::prepare_static_constants`].
+    ///
+    /// When a session belongs to a [`crate::SharedWeightGroup`], the executor
+    /// calls this hook with the content-addressed [`crate::WeightId`] of each
+    /// constant input so the EP can compile/repack/upload once into `group` and
+    /// return the shared `Arc` to all sibling sessions with zero duplicate copies.
+    /// The default delegates to [`Self::prepare_static_constants`].
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_shared_static_constants(
+        &self,
+        node: &Node,
+        opset: u64,
+        constant_inputs: &[bool],
+        constants: &[Option<crate::KernelConstantInput<'_>>],
+        _weight_ids: &[Option<crate::shared_weights::WeightId>],
+        _group: &crate::shared_weights::SharedWeightGroup,
+        _session: &crate::shared_weights::SharedWeightSessionGuard,
+    ) -> Result<Option<Arc<dyn Any + Send + Sync>>> {
+        self.prepare_static_constants(node, opset, constant_inputs, constants)
     }
 }
 

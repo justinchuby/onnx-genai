@@ -21,6 +21,7 @@ cuda-12090 = ["cudarc/cuda-12090", "onnx-runtime-ep-cuda?/cuda-12090"]
 cuda-13000 = ["cudarc/cuda-13000", "onnx-runtime-ep-cuda?/cuda-13000"]
 
 [dependencies]
+onnx-runtime-cost-model = { workspace = true }
 onnx-runtime-memory-api = { workspace = true }
 onnx-runtime-memory-governor = { workspace = true }
 onnx-runtime-memory = { workspace = true }
@@ -36,6 +37,8 @@ onnx-runtime-tracer = { workspace = true }
 # materialization in `executor/geometry.rs` is a bulk memory move on the
 # graph-output path and has to scale with cores the way the kernels do.
 rayon = "1"
+serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 half = { workspace = true }
 smallvec = { workspace = true }
@@ -45,7 +48,6 @@ sha2 = { workspace = true }
 
 [dev-dependencies]
 # Cold benchmark bank provenance only; never part of timed Session.run.
-serde_json = { workspace = true }
 libc = "0.2"
 onnx-runtime-hostmon = { workspace = true }
 onnx-runtime-ort-testkit = { workspace = true }

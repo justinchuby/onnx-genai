@@ -61,6 +61,7 @@ pub mod reverse_sequence;
 pub mod rnn;
 pub mod routed_execution;
 pub mod routed_experts;
+pub mod shared_weights;
 pub mod slice;
 pub mod sources;
 pub mod standard_activation;
@@ -114,6 +115,11 @@ pub use provider::{
     HostWorkspaceExecutionProof, NestedGraphPolicy, RawDeviceAllocationSiteStats,
     SealedDeviceAllocation, StableInputBacking, StructuralCaptureDecline, SynchronousHostWorkspace,
     TensorBodyOutputStorage, TensorBodyRequest, WorkspaceAllocation, WorkspaceUpgradeAttempts,
+};
+pub use shared_weights::{
+    EpArtifactNamespace, SharedEpContextArtifact, SharedEpWeightArtifact, SharedWeightGroup,
+    SharedWeightGroupStats, SharedWeightRecord, SharedWeightRegistration, SharedWeightSessionGuard,
+    WeightId,
 };
 mod expert_placement;
 pub use expert_placement::{ExpertCachePolicy, ExpertCostEstimate, ExpertPlacementPolicy};

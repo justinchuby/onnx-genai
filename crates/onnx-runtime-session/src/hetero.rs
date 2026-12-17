@@ -248,7 +248,11 @@ fn node_capability_inputs(
     (shapes, dtypes, layouts)
 }
 
-fn node_capability(graph: &Graph, node: &Node, provider: &dyn ExecutionProvider) -> KernelMatch {
+pub(crate) fn node_capability(
+    graph: &Graph,
+    node: &Node,
+    provider: &dyn ExecutionProvider,
+) -> KernelMatch {
     use crate::executor::host_strings::{MANAGED_STRING_DEVICE_DECLINE, uses_managed_strings};
     if !provider.device_id().is_host_accessible() && uses_managed_strings(graph, node) {
         return KernelMatch::unsupported(MANAGED_STRING_DEVICE_DECLINE);
@@ -258,7 +262,7 @@ fn node_capability(graph: &Graph, node: &Node, provider: &dyn ExecutionProvider)
     provider.supports_op(node, opset, &shapes, &dtypes, &layouts)
 }
 
-fn executor_owns_node(node: &Node) -> bool {
+pub(crate) fn executor_owns_node(node: &Node) -> bool {
     crate::executor::is_control_flow_op(&node.op_type, node.domain())
         || crate::executor::is_container_op(&node.op_type, node.domain())
         || onnx_runtime_loader::is_ep_context_op(&node.op_type, node.domain())
@@ -1065,7 +1069,7 @@ pub(crate) fn legalize_declined_model_functions(
     legalize_function_fallbacks(graph, &providers, bound, &mut budget, 0)
 }
 
-fn legalize_for_placement(
+pub(crate) fn legalize_for_placement(
     graph: &Graph,
     providers: &[ProviderPlacement],
     limits: &OnnxLoadLimits,
@@ -1087,7 +1091,7 @@ fn legalize_for_placement(
     Ok((planned_graph, legalized))
 }
 
-fn plan_assigned(
+pub(crate) fn plan_assigned(
     planned_graph: Graph,
     legalized: bool,
     providers: &[ProviderPlacement],
@@ -1521,9 +1525,14 @@ impl HeterogeneousExecutor {
             execution_resources,
             false,
             limits,
+            None,
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Cold heterogeneous construction carries immutable load limits and optional shared-weight session guard independently of execution resources."
+    )]
     pub(crate) fn build_with_logging(
         plan: HeterogeneousPlan,
         graph: &Graph,
@@ -1532,6 +1541,7 @@ impl HeterogeneousExecutor {
         execution_resources: Option<Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
         log_growing_symbols: bool,
         limits: &OnnxLoadLimits,
+        shared_weights: Option<Arc<onnx_runtime_ep_api::SharedWeightSessionGuard>>,
     ) -> Result<Self> {
         let graph = plan
             .legalized_graph
@@ -1652,7 +1662,7 @@ impl HeterogeneousExecutor {
                 ))
             })?;
             let extraction = extract_subgraph(&graph, partition);
-            let executor = Executor::build_with_policy_and_mode(
+            let executor = Executor::build_with_policy_and_mode_and_shared_weights(
                 extraction.graph,
                 Arc::clone(weights),
                 Arc::clone(provider),
@@ -1666,6 +1676,7 @@ impl HeterogeneousExecutor {
                     .map(|entry| Arc::clone(&entry.provider)),
                 execution_resources.clone(),
                 limits,
+                shared_weights.clone(),
             )?;
             partition_executors.push(PartitionExecutor {
                 partition: partition.clone(),
