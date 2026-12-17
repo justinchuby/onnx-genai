@@ -2165,3 +2165,59 @@ fn ldexp_fp16_hamming_int64_gradient_bessel_k_and_negative_zeta() {
         );
     }
 }
+
+/// Float64 `hamming_window` with custom non-f32-representable `alpha = 1e40` stays finite in
+/// `Float64` instead of narrowing `alpha` to `f32::INFINITY`, while default `Float64` uses native
+/// opset-29 `HammingWindow` with exact `f64` defaults.
+#[test]
+fn float64_hamming_window_custom_non_f32_alpha_and_default_native() {
+    let nodes = json!([
+        {
+            "target": "torch.ops.aten.hamming_window.periodic_alpha_beta",
+            "inputs": [
+                {"name": "window_length", "arg": {"as_int": 4}, "kind": 1},
+                {"name": "periodic", "arg": {"as_bool": true}, "kind": 1},
+                {"name": "alpha", "arg": {"as_float": 1e40}, "kind": 1},
+                {"name": "beta", "arg": {"as_float": 0.46}, "kind": 1},
+                {"name": "dtype", "arg": {"as_scalar_type": 8}, "kind": 2}
+            ],
+            "outputs": [{"as_tensor": {"name": "ham_huge"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.hamming_window.default",
+            "inputs": [
+                {"name": "window_length", "arg": {"as_int": 4}, "kind": 1},
+                {"name": "dtype", "arg": {"as_scalar_type": 8}, "kind": 2}
+            ],
+            "outputs": [{"as_tensor": {"name": "ham_f64_def"}}],
+            "metadata": {}
+        }
+    ]);
+    let bytes = build_stateless_pt2(
+        &[],
+        &["ham_huge", "ham_f64_def"],
+        nodes,
+        vec![("ham_huge", 8, &[4]), ("ham_f64_def", 8, &[4])],
+    );
+    let prog = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
+    assert!(prog.graph.nodes().iter().any(|(_, n)| {
+        n.op_type == "HammingWindow" && n.attr("alpha").is_none() && n.attr("beta").is_none()
+    }));
+
+    #[cfg(feature = "session")]
+    {
+        let outs = run_cpu(&bytes, &[]);
+        let huge = read_f64_vec(&outs[0]);
+        assert_eq!(huge.len(), 4);
+        assert!(
+            huge.iter()
+                .all(|v| v.is_finite() && (*v - 1e40).abs() <= 1e26),
+            "Float64 hamming_window(alpha=1e40) must remain finite ~1e40, got {huge:?}"
+        );
+        let def_v = read_f64_vec(&outs[1]);
+        for (a, e) in def_v.iter().zip([0.08_f64, 0.54, 1.0, 0.54]) {
+            assert!((a - e).abs() < 1e-12, "f64 default mismatch: {a} vs {e}");
+        }
+    }
+}

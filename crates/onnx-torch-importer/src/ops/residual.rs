@@ -305,64 +305,126 @@ fn lower_logcumsumexp(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
 
 /// Lower `aten._cdist_forward` / `aten.cdist` using standard ONNX opset-29 operators
 /// (for both 2-D and batched rank >= 3 inputs across `p == 0`, `1`, `2`, `+inf`, and general `p`).
+///
+/// - Widens `Float16`/`BFloat16` to `Float32` for intermediate math to prevent squaring overflow.
+/// - Matches PyTorch 2.15 NaN semantics for `p == 0` (propagates NaN) and `p == +inf` (ignores NaN).
+/// - For `p == 2.0`, uses the Gram `MatMul` identity (`sqrt(max(0, ||x1||^2 + ||x2||^2 - 2 x1 @ x2^T))`)
+///   when `compute_mode == 1` (`use_mm_for_euclid_dist`) or when `compute_mode` is default (`None`/`0`)
+///   and `M > 25 || N > 25`, matching PyTorch's exact threshold to avoid giant `[..., M, N, D]` buffers.
 fn lower_cdist(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
-    let x1 = ctx.tensor_arg("x1", 0)?;
-    let x2 = ctx.tensor_arg("x2", 1)?;
+    let x1_in = ctx.tensor_arg("x1", 0)?;
+    let x2_in = ctx.tensor_arg("x2", 1)?;
     let p = ctx.float_arg("p", 2, Some(2.0))?;
-    let dt = ctx.builder.dtype(x1);
-    let x2 = ctx.builder.cast(x2, dt);
-
-    let x1_u = ctx.builder.unsqueeze(x1, &[-2]);
-    let x2_u = ctx.builder.unsqueeze(x2, &[-3]);
-    let raw_diff = ctx.builder.sub(x1_u, x2_u);
+    let compute_mode = ctx.opt_int_arg("compute_mode", 3)?;
+    let dt = ctx.builder.dtype(x1_in);
+    let work_dt = match dt {
+        DataType::Float16 | DataType::BFloat16 => DataType::Float32,
+        other => other,
+    };
+    let x1 = ctx.builder.cast(x1_in, work_dt);
+    let x2 = ctx.builder.cast(x2_in, work_dt);
     let last_ax = ctx.builder.const_i64_vec(&[-1]);
 
     if (p - 2.0).abs() == 0.0 {
+        let rank_x2 = ctx.builder.rank(x2);
+        let large_mn = match (ctx.builder.known_shape(x1), ctx.builder.known_shape(x2)) {
+            (Some(s1), Some(s2)) if s1.len() >= 2 && s2.len() >= 2 => {
+                let m = s1[s1.len() - 2].as_static().unwrap_or(0);
+                let n = s2[s2.len() - 2].as_static().unwrap_or(0);
+                m > 25 || n > 25
+            }
+            _ => false,
+        };
+        let use_gram = rank_x2.is_some_and(|r| r >= 2)
+            && match compute_mode {
+                Some(1) => true,
+                Some(2) => false,
+                _ => large_mn,
+            };
+        if use_gram {
+            let r = rank_x2.unwrap();
+            let mut perm: Vec<i64> = (0..r as i64).collect();
+            perm.swap(r - 2, r - 1);
+            let x1_sq_elem = ctx.builder.mul(x1, x1);
+            let x1_norm2 = ctx
+                .builder
+                .reduce("ReduceSum", x1_sq_elem, Some(last_ax), true, false);
+            let x2_sq_elem = ctx.builder.mul(x2, x2);
+            let x2_norm2 = ctx
+                .builder
+                .reduce("ReduceSum", x2_sq_elem, Some(last_ax), true, false);
+            let x2_norm2_t = ctx.builder.transpose(x2_norm2, perm.clone());
+            let x2_t = ctx.builder.transpose(x2, perm);
+            let gram = ctx.builder.matmul(x1, x2_t);
+            let two = ctx.builder.const_scalar(2.0, work_dt)?;
+            let two_gram = ctx.builder.mul(two, gram);
+            let sum_norms = ctx.builder.add(x1_norm2, x2_norm2_t);
+            let dist_sq = ctx.builder.sub(sum_norms, two_gram);
+            // Clamp negative cancellation artifacts to 0 without overwriting NaN.
+            let zero = ctx.builder.const_scalar(0.0, work_dt)?;
+            let is_neg = ctx.builder.less(dist_sq, zero);
+            let clamped = ctx.builder.where_op(is_neg, zero, dist_sq);
+            let out = ctx.builder.sqrt(clamped);
+            return Ok(vec![ctx.builder.cast(out, dt)]);
+        }
+
+        let x1_u = ctx.builder.unsqueeze(x1, &[-2]);
+        let x2_u = ctx.builder.unsqueeze(x2, &[-3]);
+        let raw_diff = ctx.builder.sub(x1_u, x2_u);
         let sq = ctx.builder.mul(raw_diff, raw_diff);
         let sum_sq = ctx
             .builder
             .reduce("ReduceSum", sq, Some(last_ax), false, false);
-        return Ok(vec![ctx.builder.sqrt(sum_sq)]);
+        let out = ctx.builder.sqrt(sum_sq);
+        return Ok(vec![ctx.builder.cast(out, dt)]);
     }
 
+    let x1_u = ctx.builder.unsqueeze(x1, &[-2]);
+    let x2_u = ctx.builder.unsqueeze(x2, &[-3]);
+    let raw_diff = ctx.builder.sub(x1_u, x2_u);
     let diff = ctx.builder.abs(raw_diff);
 
     if p == 0.0 {
-        let zero = ctx.builder.const_scalar(0.0, dt)?;
+        let zero = ctx.builder.const_scalar(0.0, work_dt)?;
+        let nan_v = ctx.builder.const_scalar(f64::NAN, work_dt)?;
+        let is_nan = ctx
+            .builder
+            .emit1("IsNaN", vec![Some(diff)], DataType::Bool, Vec::new());
         let eq_z = ctx.builder.equal(diff, zero);
         let neq = ctx.builder.not(eq_z);
-        let neq_f = ctx.builder.cast(neq, dt);
-        return Ok(vec![ctx.builder.reduce(
-            "ReduceSum",
-            neq_f,
-            Some(last_ax),
-            false,
-            false,
-        )]);
+        let neq_f = ctx.builder.cast(neq, work_dt);
+        let elem = ctx.builder.where_op(is_nan, nan_v, neq_f);
+        let out = ctx
+            .builder
+            .reduce("ReduceSum", elem, Some(last_ax), false, false);
+        return Ok(vec![ctx.builder.cast(out, dt)]);
     }
     if p.is_infinite() && p.is_sign_positive() {
+        let zero = ctx.builder.const_scalar(0.0, work_dt)?;
+        let is_nan = ctx
+            .builder
+            .emit1("IsNaN", vec![Some(diff)], DataType::Bool, Vec::new());
+        let clean = ctx.builder.where_op(is_nan, zero, diff);
         let max_v = ctx
             .builder
-            .reduce("ReduceMax", diff, Some(last_ax), false, false);
-        let zero = ctx.builder.const_scalar(0.0, dt)?;
-        return Ok(vec![ctx.builder.max2(max_v, zero)]);
+            .reduce("ReduceMax", clean, Some(last_ax), false, false);
+        let out = ctx.builder.max2(max_v, zero);
+        return Ok(vec![ctx.builder.cast(out, dt)]);
     }
     if (p - 1.0).abs() == 0.0 {
-        return Ok(vec![ctx.builder.reduce(
-            "ReduceSum",
-            diff,
-            Some(last_ax),
-            false,
-            false,
-        )]);
+        let out = ctx
+            .builder
+            .reduce("ReduceSum", diff, Some(last_ax), false, false);
+        return Ok(vec![ctx.builder.cast(out, dt)]);
     }
-    let p_v = ctx.builder.const_scalar(p, dt)?;
-    let inv_p = ctx.builder.const_scalar(1.0 / p, dt)?;
+    let p_v = ctx.builder.const_scalar(p, work_dt)?;
+    let inv_p = ctx.builder.const_scalar(1.0 / p, work_dt)?;
     let powered = ctx.builder.pow(diff, p_v);
     let summed = ctx
         .builder
         .reduce("ReduceSum", powered, Some(last_ax), false, false);
-    Ok(vec![ctx.builder.pow(summed, inv_p)])
+    let out = ctx.builder.pow(summed, inv_p);
+    Ok(vec![ctx.builder.cast(out, dt)])
 }
 
 /// Lower `aten._unique`, `aten._unique2`, and `aten.unique_dim` via native ONNX `Unique`.

@@ -829,6 +829,44 @@ fn lower_hamming_window_explicit(
 
     let size = ctx.tensor_arg("window_length", 0)?;
     let size_i64 = ctx.builder.cast(size, DataType::Int64);
+
+    let is_default_coeffs = alpha == 0.54 && beta == 0.46;
+    let lossless_in_f32 = f64::from(alpha as f32) == alpha && f64::from(beta as f32) == beta;
+    // ONNX `HammingWindow` attributes `alpha`/`beta` are 32-bit floats; for `Float64` outputs with
+    // custom coefficients that do not round-trip losslessly through `f32` (e.g. `alpha = 1e40`),
+    // evaluate the cosine formula directly in `Float64` instead of narrowing to `f32`.
+    if out_dt == DataType::Float64 && !(is_default_coeffs || lossless_in_f32) {
+        let zero = ctx.builder.const_i64(0);
+        let one = ctx.builder.const_i64(1);
+        let n = ctx.builder.range(zero, size_i64, one);
+        let n_f = ctx.builder.cast(n, DataType::Float64);
+        let denom_i = if periodic {
+            ctx.builder.max2(size_i64, one)
+        } else {
+            let m1 = ctx.builder.sub(size_i64, one);
+            ctx.builder.max2(m1, one)
+        };
+        let denom_f = ctx.builder.cast(denom_i, DataType::Float64);
+        let two_pi = ctx
+            .builder
+            .const_scalar(std::f64::consts::TAU, DataType::Float64)?;
+        let num = ctx.builder.mul(n_f, two_pi);
+        let angle = ctx.builder.div(num, denom_f);
+        let cos_v = ctx
+            .builder
+            .emit1("Cos", vec![Some(angle)], DataType::Float64, Vec::new());
+        let alpha_v = ctx.builder.const_scalar(alpha, DataType::Float64)?;
+        let beta_v = ctx.builder.const_scalar(beta, DataType::Float64)?;
+        let term = ctx.builder.mul(beta_v, cos_v);
+        let win = ctx.builder.sub(alpha_v, term);
+        if static_len.is_some() {
+            return Ok(vec![win]);
+        }
+        let is_one = ctx.builder.equal(size_i64, one);
+        let one_f = ctx.builder.const_scalar(1.0, DataType::Float64)?;
+        return Ok(vec![ctx.builder.where_op(is_one, one_f, win)]);
+    }
+
     let mut attrs = vec![
         ("periodic", Attribute::Int(i64::from(periodic))),
         (
@@ -836,12 +874,10 @@ fn lower_hamming_window_explicit(
             Attribute::Int(i64::from(out_dt.to_onnx())),
         ),
     ];
-    // At opset 29, `HammingWindow` defaults to `alpha=0.54`, `beta=0.46`; emit explicit float
-    // attributes when custom values are requested (or for float32/half/bf16 where exact f32 matches).
-    if has_alpha || (alpha - 0.54).abs() > 0.0 || out_dt != DataType::Float64 {
+    // At opset 29, `HammingWindow` defaults to `alpha=0.54`, `beta=0.46`; omit them for `Float64`
+    // defaults so the kernel uses exact `f64` constants, and emit explicit `f32` attributes otherwise.
+    if !(out_dt == DataType::Float64 && is_default_coeffs) {
         attrs.push(("alpha", Attribute::Float(alpha as f32)));
-    }
-    if has_beta || (beta - 0.46).abs() > 0.0 || out_dt != DataType::Float64 {
         attrs.push(("beta", Attribute::Float(beta as f32)));
     }
     let raw = ctx
