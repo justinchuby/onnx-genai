@@ -2660,3 +2660,762 @@ fn alibi_rejects_invalid_head_counts_cleanly() {
         "expected actionable ALiBi head_count error, got: {err}"
     );
 }
+
+#[test]
+fn wave2a_dense_architectures_build_and_execute() {
+    const V: usize = 16;
+    const D: usize = 16;
+    const H: usize = 2;
+    const HD: usize = 8;
+    const FF: usize = 16;
+
+    // 1. BLOOM (LayerNorm + token_embd_norm + ALiBi + Plain GELU, no RoPE)
+    {
+        let mut g = GgufBuilder::new("bloom", "bloom-test", 0);
+        g.u32("bloom.block_count", 1);
+        g.u32("bloom.embedding_length", D as u32);
+        g.u32("bloom.context_length", 32);
+        g.u32("bloom.vocab_size", V as u32);
+        g.u32("bloom.feed_forward_length", FF as u32);
+        g.u32("bloom.attention.head_count", H as u32);
+        g.f32("bloom.attention.layer_norm_epsilon", 1e-5);
+        g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
+        g.add_ones("token_embd_norm.weight", &[D]);
+        g.add_f32("token_embd_norm.bias", &[D], 2, 0.01);
+        g.add_ones("output_norm.weight", &[D]);
+        g.add_f32("output_norm.bias", &[D], 3, 0.01);
+        g.add_ones("blk.0.attn_norm.weight", &[D]);
+        g.add_f32("blk.0.attn_norm.bias", &[D], 4, 0.01);
+        g.add_ones("blk.0.ffn_norm.weight", &[D]);
+        g.add_f32("blk.0.ffn_norm.bias", &[D], 5, 0.01);
+        g.add_f32("blk.0.attn_qkv.weight", &[3 * D, D], 6, 0.03);
+        g.add_f32("blk.0.attn_output.weight", &[D, D], 7, 0.03);
+        g.add_f32("blk.0.ffn_up.weight", &[FF, D], 8, 0.03);
+        g.add_f32("blk.0.ffn_down.weight", &[D, FF], 9, 0.03);
+        let bytes = g.finish();
+        let (_d, _p, _s, graph) = build_graph_from_gguf(&bytes);
+        assert!(
+            graph
+                .nodes()
+                .values()
+                .any(|n| n.name.contains("embedding_norm")),
+            "BLOOM must emit token_embd_norm"
+        );
+        assert!(
+            graph
+                .nodes()
+                .values()
+                .all(|n| n.op_type != "RotaryEmbedding"),
+            "BLOOM uses ALiBi without RoPE"
+        );
+        build_and_run_prefill_decode(&bytes, "bloom-test", "bloom", V);
+    }
+
+    // 2. BitNet (RMSNorm + attn_sub_norm + ffn_sub_norm + SwiGLU + NEOX RoPE)
+    {
+        let mut g = GgufBuilder::new("bitnet", "bitnet-test", 0);
+        g.u32("bitnet.block_count", 1);
+        g.u32("bitnet.embedding_length", D as u32);
+        g.u32("bitnet.context_length", 32);
+        g.u32("bitnet.vocab_size", V as u32);
+        g.u32("bitnet.feed_forward_length", FF as u32);
+        g.u32("bitnet.attention.head_count", H as u32);
+        g.u32("bitnet.attention.head_count_kv", 1);
+        g.f32("bitnet.attention.layer_norm_rms_epsilon", 1e-5);
+        g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
+        g.add_ones("output_norm.weight", &[D]);
+        g.add_ones("blk.0.attn_norm.weight", &[D]);
+        g.add_ones("blk.0.attn_sub_norm.weight", &[D]);
+        g.add_ones("blk.0.ffn_norm.weight", &[D]);
+        g.add_ones("blk.0.ffn_sub_norm.weight", &[FF]);
+        g.add_f32("blk.0.attn_q.weight", &[H * HD, D], 2, 0.04);
+        g.add_f32("blk.0.attn_k.weight", &[HD, D], 3, 0.04);
+        g.add_f32("blk.0.attn_v.weight", &[HD, D], 4, 0.04);
+        g.add_f32("blk.0.attn_output.weight", &[D, H * HD], 5, 0.04);
+        g.add_f32("blk.0.ffn_gate.weight", &[FF, D], 6, 0.04);
+        g.add_f32("blk.0.ffn_up.weight", &[FF, D], 7, 0.04);
+        g.add_f32("blk.0.ffn_down.weight", &[D, FF], 8, 0.04);
+        let bytes = g.finish();
+        let (_d, _p, _s, graph) = build_graph_from_gguf(&bytes);
+        assert!(
+            graph
+                .nodes()
+                .values()
+                .any(|n| n.name.contains("attn_sub_norm")),
+            "BitNet must emit attn_sub_norm before o_proj"
+        );
+        assert!(
+            graph
+                .nodes()
+                .values()
+                .any(|n| n.name.contains("ffn_sub_norm")),
+            "BitNet must emit ffn_sub_norm before ffn_down"
+        );
+        build_and_run_prefill_decode(&bytes, "bitnet-test", "bitnet", V);
+    }
+
+    // 3. MainCoder (post-RoPE weighted per-head Q/K RMSNorm + NORM RoPE)
+    {
+        let mut g = GgufBuilder::new("maincoder", "maincoder-test", 0);
+        g.u32("maincoder.block_count", 1);
+        g.u32("maincoder.embedding_length", D as u32);
+        g.u32("maincoder.context_length", 32);
+        g.u32("maincoder.vocab_size", V as u32);
+        g.u32("maincoder.feed_forward_length", FF as u32);
+        g.u32("maincoder.attention.head_count", H as u32);
+        g.u32("maincoder.attention.head_count_kv", 1);
+        g.f32("maincoder.attention.layer_norm_rms_epsilon", 1e-5);
+        g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
+        g.add_ones("output_norm.weight", &[D]);
+        g.add_ones("blk.0.attn_norm.weight", &[D]);
+        g.add_ones("blk.0.ffn_norm.weight", &[D]);
+        g.add_ones("blk.0.attn_q_norm.weight", &[HD]);
+        g.add_ones("blk.0.attn_k_norm.weight", &[HD]);
+        g.add_f32("blk.0.attn_q.weight", &[H * HD, D], 2, 0.04);
+        g.add_f32("blk.0.attn_k.weight", &[HD, D], 3, 0.04);
+        g.add_f32("blk.0.attn_v.weight", &[HD, D], 4, 0.04);
+        g.add_f32("blk.0.attn_output.weight", &[D, H * HD], 5, 0.04);
+        g.add_f32("blk.0.ffn_gate.weight", &[FF, D], 6, 0.04);
+        g.add_f32("blk.0.ffn_up.weight", &[FF, D], 7, 0.04);
+        g.add_f32("blk.0.ffn_down.weight", &[D, FF], 8, 0.04);
+        let bytes = g.finish();
+        let (_d, _p, _s, graph) = build_graph_from_gguf(&bytes);
+        assert!(
+            graph
+                .nodes()
+                .values()
+                .any(|n| n.name.contains("post_rotary_qk_norm")),
+            "MainCoder must apply Q/K RMSNorm after RoPE"
+        );
+        build_and_run_prefill_decode(&bytes, "maincoder-test", "maincoder", V);
+    }
+
+    // 4. JAIS (LayerNorm + ALiBi + 1/head_dim attention scaling + SwiGLU, no RoPE)
+    {
+        let mut g = GgufBuilder::new("jais", "jais-test", 0);
+        g.u32("jais.block_count", 1);
+        g.u32("jais.embedding_length", D as u32);
+        g.u32("jais.context_length", 32);
+        g.u32("jais.vocab_size", V as u32);
+        g.u32("jais.feed_forward_length", FF as u32);
+        g.u32("jais.attention.head_count", H as u32);
+        g.f32("jais.attention.max_alibi_bias", 8.0);
+        g.f32("jais.attention.layer_norm_epsilon", 1e-5);
+        g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
+        g.add_ones("output_norm.weight", &[D]);
+        g.add_ones("blk.0.attn_norm.weight", &[D]);
+        g.add_ones("blk.0.ffn_norm.weight", &[D]);
+        g.add_f32("blk.0.attn_qkv.weight", &[3 * D, D], 2, 0.04);
+        g.add_f32("blk.0.attn_output.weight", &[D, D], 3, 0.04);
+        g.add_f32("blk.0.ffn_gate.weight", &[FF, D], 4, 0.04);
+        g.add_f32("blk.0.ffn_up.weight", &[FF, D], 5, 0.04);
+        g.add_f32("blk.0.ffn_down.weight", &[D, FF], 6, 0.04);
+        build_and_run_prefill_decode(&g.finish(), "jais-test", "jais", V);
+    }
+
+    // 5. PLaMo (ParallelSharedNorm + RMSNorm + SwiGLU) & PLaMo 3 (fused QKV + fused gate/up + post-norms + SWA)
+    {
+        let mut g = GgufBuilder::new("plamo", "plamo-test", 0);
+        g.u32("plamo.block_count", 1);
+        g.u32("plamo.embedding_length", D as u32);
+        g.u32("plamo.context_length", 32);
+        g.u32("plamo.vocab_size", V as u32);
+        g.u32("plamo.feed_forward_length", FF as u32);
+        g.u32("plamo.attention.head_count", H as u32);
+        g.u32("plamo.attention.head_count_kv", 1);
+        g.f32("plamo.attention.layer_norm_rms_epsilon", 1e-5);
+        g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
+        g.add_ones("output_norm.weight", &[D]);
+        g.add_ones("blk.0.attn_norm.weight", &[D]);
+        g.add_f32("blk.0.attn_q.weight", &[H * HD, D], 2, 0.04);
+        g.add_f32("blk.0.attn_k.weight", &[HD, D], 3, 0.04);
+        g.add_f32("blk.0.attn_v.weight", &[HD, D], 4, 0.04);
+        g.add_f32("blk.0.attn_output.weight", &[D, H * HD], 5, 0.04);
+        g.add_f32("blk.0.ffn_gate.weight", &[FF, D], 6, 0.04);
+        g.add_f32("blk.0.ffn_up.weight", &[FF, D], 7, 0.04);
+        g.add_f32("blk.0.ffn_down.weight", &[D, FF], 8, 0.04);
+        build_and_run_prefill_decode(&g.finish(), "plamo-test", "plamo", V);
+    }
+    {
+        let mut g = GgufBuilder::new("plamo3", "plamo3-test", 0);
+        g.u32("plamo3.block_count", 2);
+        g.u32("plamo3.embedding_length", D as u32);
+        g.u32("plamo3.context_length", 32);
+        g.u32("plamo3.vocab_size", V as u32);
+        g.u32("plamo3.feed_forward_length", FF as u32);
+        g.u32("plamo3.attention.head_count", H as u32);
+        g.u32("plamo3.attention.head_count_kv", 1);
+        g.u32("plamo3.attention.sliding_window", 4);
+        g.f32("plamo3.attention.layer_norm_rms_epsilon", 1e-5);
+        g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
+        g.add_ones("output_norm.weight", &[D]);
+        for i in 0..2 {
+            g.add_ones(&format!("blk.{i}.attn_norm.weight"), &[D]);
+            // Upstream `plamo3.cpp:50,53`: unsuffixed post_attention_norm & post_ffw_norm
+            g.add_ones(&format!("blk.{i}.post_attention_norm"), &[D]);
+            g.add_ones(&format!("blk.{i}.ffn_norm.weight"), &[D]);
+            g.add_ones(&format!("blk.{i}.post_ffw_norm"), &[D]);
+            g.add_ones(&format!("blk.{i}.attn_q_norm.weight"), &[HD]);
+            g.add_ones(&format!("blk.{i}.attn_k_norm.weight"), &[HD]);
+            g.add_f32(
+                &format!("blk.{i}.attn_qkv.weight"),
+                &[H * HD + 2 * HD, D],
+                2 + i,
+                0.04,
+            );
+            g.add_f32(
+                &format!("blk.{i}.attn_output.weight"),
+                &[D, H * HD],
+                4 + i,
+                0.04,
+            );
+            g.add_f32(&format!("blk.{i}.ffn_up.weight"), &[2 * FF, D], 6 + i, 0.04);
+            g.add_f32(&format!("blk.{i}.ffn_down.weight"), &[D, FF], 8 + i, 0.04);
+        }
+        build_and_run_prefill_decode(&g.finish(), "plamo3-test", "plamo3", V);
+    }
+
+    // 5b. Nanbeige4.2 (num_loops=2 expands 1 physical block into 2 logical KV layers + inter-loop output_norm)
+    {
+        let mut g = GgufBuilder::new("nanbeige", "nanbeige-loop-test", 0);
+        g.u32("nanbeige.block_count", 1);
+        g.u32("nanbeige.num_loops", 2);
+        g.bool("nanbeige.skip_loop_final_norm", false);
+        g.u32("nanbeige.embedding_length", D as u32);
+        g.u32("nanbeige.context_length", 32);
+        g.u32("nanbeige.vocab_size", V as u32);
+        g.u32("nanbeige.feed_forward_length", FF as u32);
+        g.u32("nanbeige.attention.head_count", H as u32);
+        g.u32("nanbeige.attention.head_count_kv", 1);
+        g.f32("nanbeige.attention.layer_norm_rms_epsilon", 1e-5);
+        g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
+        g.add_ones("output_norm.weight", &[D]);
+        g.add_ones("blk.0.attn_norm.weight", &[D]);
+        g.add_ones("blk.0.ffn_norm.weight", &[D]);
+        g.add_f32("blk.0.attn_q.weight", &[H * HD, D], 2, 0.04);
+        g.add_f32("blk.0.attn_k.weight", &[HD, D], 3, 0.04);
+        g.add_f32("blk.0.attn_v.weight", &[HD, D], 4, 0.04);
+        g.add_f32("blk.0.attn_output.weight", &[D, H * HD], 5, 0.04);
+        g.add_f32("blk.0.ffn_gate.weight", &[FF, D], 6, 0.04);
+        g.add_f32("blk.0.ffn_up.weight", &[FF, D], 7, 0.04);
+        g.add_f32("blk.0.ffn_down.weight", &[D, FF], 8, 0.04);
+        let bytes = g.finish();
+        let (_d, _p, _s, graph) = build_graph_from_gguf(&bytes);
+        assert!(
+            graph.nodes().values().any(|n| n.name.contains("loop_norm")),
+            "Nanbeige4.2 with num_loops=2 and skip_loop_final_norm=false must emit inter-loop norm"
+        );
+        let kv_inputs = graph
+            .inputs()
+            .iter()
+            .filter(|v| {
+                graph
+                    .value(**v)
+                    .name
+                    .as_deref()
+                    .is_some_and(|s| s.contains("past_key_values."))
+            })
+            .count();
+        assert_eq!(
+            kv_inputs, 4,
+            "Nanbeige4.2 num_loops=2 must allocate 2 logical layers (4 KV inputs)"
+        );
+        build_and_run_prefill_decode(&bytes, "nanbeige-loop-test", "nanbeige", V);
+    }
+
+    // 6. CodeShell (LayerNorm + Plain GELU + NEOX RoPE), Refact (RMSNorm + ALiBi), and remaining
+    //    SwiGLU dense / VLM-text-backbone architectures (xverse, openelm, pangu-embedded, nanbeige,
+    //    hunyuan_vl, qwen2vl, qwen3vl, paddleocr, moshi, cogvlm).
+    {
+        let mut g = GgufBuilder::new("codeshell", "codeshell-test", 0);
+        g.u32("codeshell.block_count", 1);
+        g.u32("codeshell.embedding_length", D as u32);
+        g.u32("codeshell.context_length", 32);
+        g.u32("codeshell.vocab_size", V as u32);
+        g.u32("codeshell.feed_forward_length", FF as u32);
+        g.u32("codeshell.attention.head_count", H as u32);
+        g.u32("codeshell.attention.head_count_kv", 1);
+        g.f32("codeshell.attention.layer_norm_epsilon", 1e-5);
+        g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
+        g.add_ones("output_norm.weight", &[D]);
+        g.add_ones("blk.0.attn_norm.weight", &[D]);
+        g.add_ones("blk.0.ffn_norm.weight", &[D]);
+        g.add_f32("blk.0.attn_q.weight", &[H * HD, D], 2, 0.04);
+        g.add_f32("blk.0.attn_k.weight", &[HD, D], 3, 0.04);
+        g.add_f32("blk.0.attn_v.weight", &[HD, D], 4, 0.04);
+        g.add_f32("blk.0.attn_output.weight", &[D, H * HD], 5, 0.04);
+        g.add_f32("blk.0.ffn_up.weight", &[FF, D], 6, 0.04);
+        g.add_f32("blk.0.ffn_down.weight", &[D, FF], 7, 0.04);
+        build_and_run_prefill_decode(&g.finish(), "codeshell-test", "codeshell", V);
+    }
+
+    for &(arch, fused_qkv, qk_norm, swa) in &[
+        ("refact", false, false, false),
+        ("xverse", false, false, false),
+        ("openelm", true, true, false),
+        ("pangu-embedded", false, false, false),
+        ("nanbeige", false, false, false),
+        ("hunyuan_vl", false, true, false),
+        ("qwen2vl", false, false, false),
+        ("qwen3vl", false, true, false),
+        ("paddleocr", false, false, false),
+        ("moshi", false, false, true),
+        ("cogvlm", true, false, false),
+    ] {
+        let mut g = GgufBuilder::new(arch, &format!("{arch}-test"), 0);
+        g.u32(&format!("{arch}.block_count"), 1);
+        g.u32(&format!("{arch}.embedding_length"), D as u32);
+        g.u32(&format!("{arch}.context_length"), 32);
+        g.u32(&format!("{arch}.vocab_size"), V as u32);
+        g.u32(&format!("{arch}.feed_forward_length"), FF as u32);
+        g.u32(&format!("{arch}.attention.head_count"), H as u32);
+        g.u32(&format!("{arch}.attention.head_count_kv"), 1);
+        if swa {
+            g.u32(&format!("{arch}.attention.sliding_window"), 4);
+        }
+        if arch == "hunyuan_vl" {
+            g.f32("hunyuan_vl.rope.scaling.alpha", 1000.0);
+        }
+        g.f32(&format!("{arch}.attention.layer_norm_rms_epsilon"), 1e-5);
+        g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
+        g.add_ones("output_norm.weight", &[D]);
+        g.add_ones("blk.0.attn_norm.weight", &[D]);
+        g.add_ones("blk.0.ffn_norm.weight", &[D]);
+        if qk_norm {
+            g.add_ones("blk.0.attn_q_norm.weight", &[HD]);
+            g.add_ones("blk.0.attn_k_norm.weight", &[HD]);
+        }
+        if fused_qkv {
+            g.add_f32("blk.0.attn_qkv.weight", &[H * HD + 2 * HD, D], 2, 0.04);
+        } else {
+            g.add_f32("blk.0.attn_q.weight", &[H * HD, D], 2, 0.04);
+            g.add_f32("blk.0.attn_k.weight", &[HD, D], 3, 0.04);
+            g.add_f32("blk.0.attn_v.weight", &[HD, D], 4, 0.04);
+        }
+        g.add_f32("blk.0.attn_output.weight", &[D, H * HD], 5, 0.04);
+        g.add_f32("blk.0.ffn_gate.weight", &[FF, D], 6, 0.04);
+        g.add_f32("blk.0.ffn_up.weight", &[FF, D], 7, 0.04);
+        g.add_f32("blk.0.ffn_down.weight", &[D, FF], 8, 0.04);
+        build_and_run_prefill_decode(&g.finish(), &format!("{arch}-test"), arch, V);
+    }
+}
+
+#[test]
+fn wave2a_moe_and_mla_architectures_build_and_execute() {
+    const V: usize = 16;
+    const D: usize = 16;
+    const H: usize = 2;
+    const HD: usize = 8;
+    const FF: usize = 16;
+    const E: usize = 4;
+
+    // 1. Cohere 2 MoE (ParallelSharedNorm + fused ffn_gate_up_exps + 0.5x shared sum + logit_scale + dense-first SWA)
+    {
+        let mut g = GgufBuilder::new("cohere2moe", "cohere2moe-test", 0);
+        g.u32("cohere2moe.block_count", 2);
+        g.u32("cohere2moe.embedding_length", D as u32);
+        g.u32("cohere2moe.context_length", 32);
+        g.u32("cohere2moe.vocab_size", V as u32);
+        g.u32("cohere2moe.feed_forward_length", FF as u32);
+        g.u32("cohere2moe.expert_feed_forward_length", FF as u32);
+        g.u32("cohere2moe.expert_count", E as u32);
+        g.u32("cohere2moe.expert_used_count", 2);
+        g.u32("cohere2moe.leading_dense_block_count", 1);
+        g.u32("cohere2moe.attention.head_count", H as u32);
+        g.u32("cohere2moe.attention.head_count_kv", 1);
+        g.u32("cohere2moe.attention.sliding_window", 4);
+        g.f32("cohere2moe.logit_scale", 0.5);
+        g.f32("cohere2moe.attention.layer_norm_rms_epsilon", 1e-5);
+        g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
+        g.add_ones("output_norm.weight", &[D]);
+        for i in 0..2 {
+            g.add_ones(&format!("blk.{i}.attn_norm.weight"), &[D]);
+            g.add_f32(&format!("blk.{i}.attn_q.weight"), &[H * HD, D], 2 + i, 0.04);
+            g.add_f32(&format!("blk.{i}.attn_k.weight"), &[HD, D], 4 + i, 0.04);
+            g.add_f32(&format!("blk.{i}.attn_v.weight"), &[HD, D], 6 + i, 0.04);
+            g.add_f32(
+                &format!("blk.{i}.attn_output.weight"),
+                &[D, H * HD],
+                8 + i,
+                0.04,
+            );
+            if i == 0 {
+                g.add_f32("blk.0.ffn_gate.weight", &[FF, D], 10, 0.04);
+                g.add_f32("blk.0.ffn_up.weight", &[FF, D], 11, 0.04);
+                g.add_f32("blk.0.ffn_down.weight", &[D, FF], 12, 0.04);
+            } else {
+                g.add_f32("blk.1.ffn_gate_inp.weight", &[E, D], 13, 0.04);
+                g.add_f32("blk.1.ffn_gate_up_exps.weight", &[E, 2 * FF, D], 14, 0.03);
+                g.add_f32("blk.1.ffn_down_exps.weight", &[E, D, FF], 15, 0.03);
+                g.add_f32("blk.1.ffn_gate_shexp.weight", &[FF, D], 16, 0.04);
+                g.add_f32("blk.1.ffn_up_shexp.weight", &[FF, D], 17, 0.04);
+                g.add_f32("blk.1.ffn_down_shexp.weight", &[D, FF], 18, 0.04);
+            }
+        }
+        build_and_run_prefill_decode(&g.finish(), "cohere2moe-test", "cohere2moe", V);
+    }
+
+    // 2. Step3.5 (per-head sigmoid attn_gate [H, D] + SWA + global half-RoPE + SwiGLU clamps + NextN)
+    {
+        let mut g = GgufBuilder::new("step35", "step35-test", 0);
+        g.u32("step35.block_count", 3);
+        g.u32("step35.nextn_predict_layers", 1);
+        g.u32("step35.embedding_length", D as u32);
+        g.u32("step35.context_length", 32);
+        g.u32("step35.vocab_size", V as u32);
+        g.u32("step35.expert_feed_forward_length", FF as u32);
+        g.u32("step35.expert_count", E as u32);
+        g.u32("step35.expert_used_count", 2);
+        g.u32("step35.attention.head_count", H as u32);
+        g.u32("step35.attention.head_count_kv", 1);
+        g.u32("step35.attention.sliding_window", 4);
+        g.bool_array(
+            "step35.attention.sliding_window_pattern",
+            &[true, false, true],
+        );
+        g.f32_array("step35.swiglu_clamp_exp", &[7.0, 7.0, 7.0]);
+        g.f32_array("step35.swiglu_clamp_shexp", &[16.0, 16.0, 16.0]);
+        g.f32("step35.attention.layer_norm_rms_epsilon", 1e-5);
+        g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
+        g.add_ones("output_norm.weight", &[D]);
+        for i in 0..2 {
+            g.add_ones(&format!("blk.{i}.attn_norm.weight"), &[D]);
+            g.add_ones(&format!("blk.{i}.ffn_norm.weight"), &[D]);
+            g.add_ones(&format!("blk.{i}.attn_q_norm.weight"), &[HD]);
+            g.add_ones(&format!("blk.{i}.attn_k_norm.weight"), &[HD]);
+            g.add_f32(&format!("blk.{i}.attn_q.weight"), &[H * HD, D], 2 + i, 0.04);
+            g.add_f32(&format!("blk.{i}.attn_k.weight"), &[HD, D], 3 + i, 0.04);
+            g.add_f32(&format!("blk.{i}.attn_v.weight"), &[HD, D], 4 + i, 0.04);
+            g.add_f32(&format!("blk.{i}.attn_gate.weight"), &[H, D], 5 + i, 0.04);
+            g.add_f32(
+                &format!("blk.{i}.attn_output.weight"),
+                &[D, H * HD],
+                6 + i,
+                0.04,
+            );
+            g.add_f32(
+                &format!("blk.{i}.ffn_gate_inp.weight"),
+                &[E, D],
+                7 + i,
+                0.04,
+            );
+            g.add_f32(&format!("blk.{i}.exp_probs_b.bias"), &[E], 8 + i, 0.02);
+            g.add_f32(
+                &format!("blk.{i}.ffn_gate_exps.weight"),
+                &[E, FF, D],
+                9 + i,
+                0.03,
+            );
+            g.add_f32(
+                &format!("blk.{i}.ffn_up_exps.weight"),
+                &[E, FF, D],
+                10 + i,
+                0.03,
+            );
+            g.add_f32(
+                &format!("blk.{i}.ffn_down_exps.weight"),
+                &[E, D, FF],
+                11 + i,
+                0.03,
+            );
+            g.add_f32(
+                &format!("blk.{i}.ffn_gate_shexp.weight"),
+                &[FF, D],
+                12 + i,
+                0.04,
+            );
+            g.add_f32(
+                &format!("blk.{i}.ffn_up_shexp.weight"),
+                &[FF, D],
+                13 + i,
+                0.04,
+            );
+            g.add_f32(
+                &format!("blk.{i}.ffn_down_shexp.weight"),
+                &[D, FF],
+                14 + i,
+                0.04,
+            );
+        }
+        // Bundled NextN draft block (blk.2.*) must be ignored by trunk builder
+        g.add_f32("blk.2.nextn.eh_proj.weight", &[D, 2 * D], 30, 0.02);
+        let bytes = g.finish();
+        let (_d, _p, _s, graph) = build_graph_from_gguf(&bytes);
+        assert!(
+            graph.nodes().values().any(|n| n.name.contains("attn_gate")),
+            "Step3.5 must emit per-head attn_gate"
+        );
+        let rot_dims: Vec<i64> = graph
+            .nodes()
+            .values()
+            .filter(|n| n.op_type == "RotaryEmbedding")
+            .filter_map(|n| n.attributes.get("rotary_embedding_dim")?.as_int())
+            .collect();
+        assert!(
+            rot_dims.contains(&(HD as i64)) && rot_dims.contains(&((HD / 2) as i64)),
+            "Step3.5 must use full rotary width on SWA layer and half rotary width on global layer, got {rot_dims:?}"
+        );
+        build_and_run_prefill_decode(&bytes, "step35-test", "step35", V);
+    }
+
+    // 2b. MiMo2 (unequal key_length=12 != value_length=8 + attention.value_scale=0.707 + sinks)
+    {
+        const DK: usize = 12;
+        const DV: usize = 8;
+        let mut g = GgufBuilder::new("mimo2", "mimo2-unequal-kv-test", 0);
+        g.u32("mimo2.block_count", 1);
+        g.u32("mimo2.embedding_length", D as u32);
+        g.u32("mimo2.context_length", 32);
+        g.u32("mimo2.vocab_size", V as u32);
+        g.u32("mimo2.expert_feed_forward_length", FF as u32);
+        g.u32("mimo2.expert_count", E as u32);
+        g.u32("mimo2.expert_used_count", 2);
+        g.u32("mimo2.attention.head_count", H as u32);
+        g.u32("mimo2.attention.head_count_kv", 1);
+        g.u32("mimo2.attention.key_length", DK as u32);
+        g.u32("mimo2.attention.value_length", DV as u32);
+        g.f32("mimo2.attention.value_scale", 0.707);
+        g.u32("mimo2.attention.sliding_window", 4);
+        g.bool_array("mimo2.attention.sliding_window_pattern", &[true]);
+        g.f32("mimo2.attention.layer_norm_rms_epsilon", 1e-5);
+        g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
+        g.add_ones("output_norm.weight", &[D]);
+        g.add_ones("blk.0.attn_norm.weight", &[D]);
+        g.add_ones("blk.0.ffn_norm.weight", &[D]);
+        g.add_f32("blk.0.attn_q.weight", &[H * DK, D], 2, 0.04);
+        g.add_f32("blk.0.attn_k.weight", &[DK, D], 3, 0.04);
+        g.add_f32("blk.0.attn_v.weight", &[DV, D], 4, 0.04);
+        g.add_f32("blk.0.attn_sinks.weight", &[H], 5, 0.05);
+        g.add_f32("blk.0.attn_output.weight", &[D, H * DV], 6, 0.04);
+        g.add_f32("blk.0.ffn_gate_inp.weight", &[E, D], 7, 0.04);
+        g.add_f32("blk.0.ffn_gate_exps.weight", &[E, FF, D], 8, 0.03);
+        g.add_f32("blk.0.ffn_up_exps.weight", &[E, FF, D], 9, 0.03);
+        g.add_f32("blk.0.ffn_down_exps.weight", &[E, D, FF], 10, 0.03);
+        build_and_run_prefill_decode(&g.finish(), "mimo2-unequal-kv-test", "mimo2", V);
+    }
+
+    // 3. Granite SWA (both dense-only without expert_count AND routed with fused gate_up_exps + fused shexp)
+    {
+        let mut g = GgufBuilder::new("granite_swa", "granite-swa-dense-test", 0);
+        g.u32("granite_swa.block_count", 1);
+        g.u32("granite_swa.embedding_length", D as u32);
+        g.u32("granite_swa.context_length", 32);
+        g.u32("granite_swa.vocab_size", V as u32);
+        g.u32("granite_swa.feed_forward_length", FF as u32);
+        g.u32("granite_swa.attention.head_count", H as u32);
+        g.u32("granite_swa.attention.head_count_kv", 1);
+        g.u32("granite_swa.attention.sliding_window", 4);
+        g.bool_array("granite_swa.attention.sliding_window_pattern", &[true]);
+        g.f32("granite_swa.logit_scale", 4.0);
+        g.f32("granite_swa.attention.layer_norm_rms_epsilon", 1e-5);
+        g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
+        g.add_ones("output_norm.weight", &[D]);
+        g.add_ones("blk.0.attn_norm.weight", &[D]);
+        g.add_ones("blk.0.ffn_norm.weight", &[D]);
+        g.add_f32("blk.0.attn_q.weight", &[H * HD, D], 2, 0.04);
+        g.add_f32("blk.0.attn_k.weight", &[HD, D], 3, 0.04);
+        g.add_f32("blk.0.attn_v.weight", &[HD, D], 4, 0.04);
+        g.add_f32("blk.0.attn_output.weight", &[D, H * HD], 5, 0.04);
+        g.add_f32("blk.0.ffn_gate.weight", &[FF, D], 6, 0.04);
+        g.add_f32("blk.0.ffn_up.weight", &[FF, D], 7, 0.04);
+        g.add_f32("blk.0.ffn_down.weight", &[D, FF], 8, 0.04);
+        build_and_run_prefill_decode(&g.finish(), "granite-swa-dense-test", "granite_swa", V);
+    }
+    {
+        let mut g = GgufBuilder::new("granite_swa", "granite-swa-test", 0);
+        g.u32("granite_swa.block_count", 1);
+        g.u32("granite_swa.embedding_length", D as u32);
+        g.u32("granite_swa.context_length", 32);
+        g.u32("granite_swa.vocab_size", V as u32);
+        g.u32("granite_swa.expert_feed_forward_length", FF as u32);
+        g.u32("granite_swa.expert_count", E as u32);
+        g.u32("granite_swa.expert_used_count", 2);
+        g.u32("granite_swa.attention.head_count", H as u32);
+        g.u32("granite_swa.attention.head_count_kv", 1);
+        g.u32("granite_swa.attention.sliding_window", 4);
+        g.bool_array("granite_swa.attention.sliding_window_pattern", &[true]);
+        g.f32("granite_swa.embedding_scale", 2.0);
+        g.f32("granite_swa.residual_scale", 0.5);
+        g.f32("granite_swa.logit_scale", 4.0);
+        g.f32("granite_swa.attention.layer_norm_rms_epsilon", 1e-5);
+        g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
+        g.add_ones("output_norm.weight", &[D]);
+        g.add_ones("blk.0.attn_norm.weight", &[D]);
+        g.add_ones("blk.0.ffn_norm.weight", &[D]);
+        g.add_f32("blk.0.attn_q.weight", &[H * HD, D], 2, 0.04);
+        g.add_f32("blk.0.attn_k.weight", &[HD, D], 3, 0.04);
+        g.add_f32("blk.0.attn_v.weight", &[HD, D], 4, 0.04);
+        g.add_f32("blk.0.attn_sinks.weight", &[H], 5, 0.05);
+        g.add_f32("blk.0.attn_output.weight", &[D, H * HD], 6, 0.04);
+        g.add_f32("blk.0.ffn_gate_inp.weight", &[E, D], 7, 0.04);
+        g.add_f32("blk.0.ffn_gate_up_exps.weight", &[E, 2 * FF, D], 8, 0.03);
+        g.add_f32("blk.0.ffn_down_exps.weight", &[E, D, FF], 9, 0.03);
+        g.add_f32("blk.0.ffn_up_shexp.weight", &[2 * FF, D], 10, 0.04);
+        g.add_f32("blk.0.ffn_down_shexp.weight", &[D, FF], 11, 0.04);
+        build_and_run_prefill_decode(&g.finish(), "granite-swa-test", "granite_swa", V);
+    }
+
+    // 4. Remaining Wave 2A MoE architectures: exaone-moe, qwen3vlmoe, deepseek2-ocr (NEOX RoPE),
+    //    flint, hy_v3, mellum, maple (swiglu_clamp_exp), bienenelfe1/kolibri1 (logit-space bias), maion-coder.
+    for &(arch, qk_norm, sinks, post_norms, latent, swa) in &[
+        ("exaone-moe", true, false, false, false, true),
+        ("qwen3vlmoe", true, false, false, false, false),
+        ("deepseek2-ocr", false, false, false, false, false),
+        ("flint", true, true, false, false, true),
+        ("hy_v3", true, false, false, false, false),
+        ("mellum", true, false, false, false, true),
+        ("maple", true, false, false, false, true),
+        ("bienenelfe1", true, false, true, false, true),
+        ("kolibri1", true, false, true, false, true),
+        ("maion-coder", true, false, true, true, true),
+    ] {
+        let mut g = GgufBuilder::new(arch, &format!("{arch}-test"), 0);
+        g.u32(&format!("{arch}.block_count"), 1);
+        g.u32(&format!("{arch}.embedding_length"), D as u32);
+        g.u32(&format!("{arch}.context_length"), 32);
+        g.u32(&format!("{arch}.vocab_size"), V as u32);
+        g.u32(&format!("{arch}.expert_feed_forward_length"), FF as u32);
+        g.u32(&format!("{arch}.expert_count"), E as u32);
+        g.u32(&format!("{arch}.expert_used_count"), 2);
+        g.u32(&format!("{arch}.attention.head_count"), H as u32);
+        g.u32(&format!("{arch}.attention.head_count_kv"), 1);
+        if swa {
+            g.u32(&format!("{arch}.attention.sliding_window"), 4);
+            g.bool_array(&format!("{arch}.attention.sliding_window_pattern"), &[true]);
+        }
+        if arch == "maple" {
+            g.f32_array("maple.swiglu_clamp_exp", &[7.0]);
+        }
+        g.f32(&format!("{arch}.attention.layer_norm_rms_epsilon"), 1e-5);
+        g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
+        g.add_ones("output_norm.weight", &[D]);
+        g.add_ones("blk.0.attn_norm.weight", &[D]);
+        g.add_ones("blk.0.ffn_norm.weight", &[D]);
+        if post_norms {
+            g.add_ones("blk.0.post_attention_norm.weight", &[D]);
+            g.add_ones("blk.0.post_ffw_norm.weight", &[D]);
+        }
+        if qk_norm {
+            g.add_ones("blk.0.attn_q_norm.weight", &[HD]);
+            g.add_ones("blk.0.attn_k_norm.weight", &[HD]);
+        }
+        if sinks {
+            g.add_f32("blk.0.attn_sinks.weight", &[H], 2, 0.05);
+        }
+        g.add_f32("blk.0.attn_q.weight", &[H * HD, D], 3, 0.04);
+        g.add_f32("blk.0.attn_k.weight", &[HD, D], 4, 0.04);
+        g.add_f32("blk.0.attn_v.weight", &[HD, D], 5, 0.04);
+        g.add_f32("blk.0.attn_output.weight", &[D, H * HD], 6, 0.04);
+        g.add_f32("blk.0.ffn_gate_inp.weight", &[E, D], 7, 0.04);
+        if arch == "bienenelfe1" || arch == "kolibri1" {
+            g.add_f32("blk.0.exp_probs_b.bias", &[E], 70, 0.1);
+        }
+        let exp_in = if latent {
+            const LAT: usize = 8;
+            g.add_f32("blk.0.ffn_latent_down.weight", &[LAT, D], 8, 0.04);
+            g.add_f32("blk.0.ffn_latent_up.weight", &[D, LAT], 9, 0.04);
+            LAT
+        } else {
+            D
+        };
+        g.add_f32("blk.0.ffn_gate_exps.weight", &[E, FF, exp_in], 10, 0.03);
+        g.add_f32("blk.0.ffn_up_exps.weight", &[E, FF, exp_in], 11, 0.03);
+        g.add_f32("blk.0.ffn_down_exps.weight", &[E, exp_in, FF], 12, 0.03);
+        let bytes = g.finish();
+        if arch == "deepseek2-ocr" {
+            let (_d, _p, _s, graph) = build_graph_from_gguf(&bytes);
+            assert!(
+                graph
+                    .nodes()
+                    .values()
+                    .filter(|n| n.op_type == "RotaryEmbedding")
+                    .all(|n| n.attributes.get("interleaved").and_then(|a| a.as_int()) == Some(0)),
+                "DeepSeek2-OCR must use NEOX (interleaved=0) RoPE"
+            );
+        }
+        build_and_run_prefill_decode(&bytes, &format!("{arch}-test"), arch, V);
+    }
+
+    // 5. MiniCPM3 (omitted attention.value_length defaults to D/H + LongRoPE short/long factors + gains)
+    {
+        const Q_LORA: usize = 8;
+        const KV_LORA: usize = 8;
+        const NOPE: usize = 4;
+        const ROPE: usize = 4;
+        const DK: usize = NOPE + ROPE;
+        const DV: usize = D / H;
+        let mut g = GgufBuilder::new("minicpm3", "minicpm3-test", 0);
+        g.u32("minicpm3.block_count", 1);
+        g.u32("minicpm3.embedding_length", D as u32);
+        g.u32("minicpm3.context_length", 32);
+        g.u32("minicpm3.rope.scaling.original_context_length", 16);
+        g.u32("minicpm3.vocab_size", V as u32);
+        g.u32("minicpm3.feed_forward_length", FF as u32);
+        g.u32("minicpm3.attention.head_count", H as u32);
+        g.u32("minicpm3.attention.q_lora_rank", Q_LORA as u32);
+        g.u32("minicpm3.attention.kv_lora_rank", KV_LORA as u32);
+        g.u32("minicpm3.attention.key_length", DK as u32);
+        g.u32("minicpm3.rope.dimension_count", ROPE as u32);
+        g.f32("minicpm3.attention.layer_norm_rms_epsilon", 1e-5);
+        g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
+        g.add_ones("output_norm.weight", &[D]);
+        g.add_ones("rope_factors_short.weight", &[ROPE / 2]);
+        g.add_ones("rope_factors_long.weight", &[ROPE / 2]);
+        g.add_ones("blk.0.attn_norm.weight", &[D]);
+        g.add_ones("blk.0.ffn_norm.weight", &[D]);
+        g.add_f32("blk.0.attn_q_a.weight", &[Q_LORA, D], 2, 0.04);
+        g.add_ones("blk.0.attn_q_a_norm.weight", &[Q_LORA]);
+        g.add_f32("blk.0.attn_q_b.weight", &[H * DK, Q_LORA], 3, 0.04);
+        g.add_f32("blk.0.attn_kv_a_mqa.weight", &[KV_LORA + ROPE, D], 4, 0.04);
+        g.add_ones("blk.0.attn_kv_a_norm.weight", &[KV_LORA]);
+        g.add_f32(
+            "blk.0.attn_kv_b.weight",
+            &[H * (NOPE + DV), KV_LORA],
+            5,
+            0.04,
+        );
+        g.add_f32("blk.0.attn_output.weight", &[D, H * DV], 6, 0.04);
+        g.add_f32("blk.0.ffn_gate.weight", &[FF, D], 7, 0.04);
+        g.add_f32("blk.0.ffn_up.weight", &[FF, D], 8, 0.04);
+        g.add_f32("blk.0.ffn_down.weight", &[D, FF], 9, 0.04);
+        build_and_run_prefill_decode(&g.finish(), "minicpm3-test", "minicpm3", V);
+    }
+
+    // 6. PLM (MLA direct wq + fused attn_kv_b + NORM RoPE + Plain ReLU² FFN)
+    {
+        const KV_LORA: usize = 8;
+        const NOPE: usize = 4;
+        const ROPE: usize = 4;
+        const DK: usize = NOPE + ROPE;
+        const DV: usize = 8;
+        let mut g = GgufBuilder::new("plm", "plm-test", 0);
+        g.u32("plm.block_count", 1);
+        g.u32("plm.embedding_length", D as u32);
+        g.u32("plm.context_length", 32);
+        g.u32("plm.vocab_size", V as u32);
+        g.u32("plm.feed_forward_length", FF as u32);
+        g.u32("plm.attention.head_count", H as u32);
+        g.u32("plm.attention.kv_lora_rank", KV_LORA as u32);
+        g.u32("plm.attention.key_length", DK as u32);
+        g.u32("plm.attention.value_length", DV as u32);
+        g.u32("plm.rope.dimension_count", ROPE as u32);
+        g.f32("plm.attention.layer_norm_rms_epsilon", 1e-5);
+        g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
+        g.add_ones("output_norm.weight", &[D]);
+        g.add_ones("blk.0.attn_norm.weight", &[D]);
+        g.add_ones("blk.0.ffn_norm.weight", &[D]);
+        g.add_f32("blk.0.attn_q.weight", &[H * DK, D], 2, 0.04);
+        g.add_f32("blk.0.attn_kv_a_mqa.weight", &[KV_LORA + ROPE, D], 3, 0.04);
+        g.add_ones("blk.0.attn_kv_a_norm.weight", &[KV_LORA]);
+        g.add_f32(
+            "blk.0.attn_kv_b.weight",
+            &[H * (NOPE + DV), KV_LORA],
+            4,
+            0.04,
+        );
+        g.add_f32("blk.0.attn_output.weight", &[D, H * DV], 5, 0.04);
+        g.add_f32("blk.0.ffn_up.weight", &[FF, D], 6, 0.04);
+        g.add_f32("blk.0.ffn_down.weight", &[D, FF], 7, 0.04);
+        build_and_run_prefill_decode(&g.finish(), "plm-test", "plm", V);
+    }
+}

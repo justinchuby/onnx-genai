@@ -414,9 +414,28 @@ pub struct GatedMlp {
     pair: ProjectionPair,
     down: Linear,
     activation: Activation,
+    sub_norm: Option<RmsNorm>,
+    swiglu_clamp: Option<(f32, bool)>,
 }
 impl GatedMlp {
     pub fn new(pair: ProjectionPair, down: Linear, activation: Activation) -> Result<Self> {
+        Self::with_options(pair, down, activation, None, None)
+    }
+    pub(crate) fn with_sub_norm(
+        pair: ProjectionPair,
+        down: Linear,
+        activation: Activation,
+        sub_norm: Option<RmsNorm>,
+    ) -> Result<Self> {
+        Self::with_options(pair, down, activation, sub_norm, None)
+    }
+    pub(crate) fn with_options(
+        pair: ProjectionPair,
+        down: Linear,
+        activation: Activation,
+        sub_norm: Option<RmsNorm>,
+        swiglu_clamp: Option<(f32, bool)>,
+    ) -> Result<Self> {
         let widths = pair.output_widths();
         if widths[0] != widths[1] || down.input_width() != widths[0] {
             return Err(invalid(format!(
@@ -424,10 +443,29 @@ impl GatedMlp {
                 down.input_width()
             )));
         }
+        if let Some(norm) = &sub_norm
+            && norm.scale.binding().logical_shape != [down.input_width()]
+        {
+            return Err(invalid(format!(
+                "gated MLP sub-norm {:?} has shape {:?}, expected intermediate width [{}]",
+                norm.scale.binding().name,
+                norm.scale.binding().logical_shape,
+                down.input_width()
+            )));
+        }
+        if let Some((limit, _)) = swiglu_clamp
+            && !(limit.is_finite() && limit > 0.0)
+        {
+            return Err(invalid(
+                "gated MLP SwiGLU clamp limit must be finite and positive",
+            ));
+        }
         Ok(Self {
             pair,
             down,
             activation,
+            sub_norm,
+            swiglu_clamp,
         })
     }
 }
@@ -437,8 +475,35 @@ impl Module for GatedMlp {
     fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
         op.type_info(&input)?;
         let (gate, up) = self.pair.forward(op, input)?;
-        let gate = self.activation.forward(op, gate)?;
-        let product = op.mul(&gate, &up)?;
+        let mut product = if let Some((limit, clamp_after_silu)) = self.swiglu_clamp {
+            let up = op.onnx(
+                "Clip",
+                &[Input::Value(&up), Input::F32(-limit), Input::F32(limit)],
+                &[],
+            )?;
+            let gate_act = if clamp_after_silu {
+                let act = self.activation.forward(op, gate)?;
+                op.onnx(
+                    "Clip",
+                    &[Input::Value(&act), Input::Missing, Input::F32(limit)],
+                    &[],
+                )?
+            } else {
+                let clamped = op.onnx(
+                    "Clip",
+                    &[Input::Value(&gate), Input::Missing, Input::F32(limit)],
+                    &[],
+                )?;
+                self.activation.forward(op, clamped)?
+            };
+            op.mul(&gate_act, &up)?
+        } else {
+            let gate = self.activation.forward(op, gate)?;
+            op.mul(&gate, &up)?
+        };
+        if let Some(sub_norm) = &self.sub_norm {
+            product = op.with_scope("ffn_sub_norm", |op| sub_norm.forward(op, product))?;
+        }
         self.down.forward(op, product)
     }
 }

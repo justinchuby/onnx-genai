@@ -144,6 +144,8 @@ pub struct DenseSharedWeights {
     pub down: LinearWeights,
     pub scalar_gate: Option<String>,
     pub activation: Activation,
+    pub sum_scale: f32,
+    pub swiglu_clamp: Option<(f32, bool)>,
 }
 #[doc(hidden)]
 #[derive(Clone, Debug)]
@@ -151,6 +153,7 @@ pub struct RoutedCustomWeights {
     pub router: LinearWeights,
     pub gate: Option<String>,
     pub gate_bias: Option<String>,
+    pub gate_up_fused: bool,
     pub up: String,
     pub up_bias: Option<String>,
     pub down: String,
@@ -196,8 +199,16 @@ pub(crate) struct LayerAttentionExtensions {
     pub rotary: LayerRotary,
     pub temp_tuning: Option<AttentionTempTuning>,
     pub post_rotary_qk_norm_epsilon: Option<f32>,
+    pub post_rotary_qk_norm: Option<QueryKeyNorm>,
+    pub attention_sub_norm: Option<NormalizationWeights>,
+    pub attention_value_scale: Option<f32>,
+    pub loop_post_norm: Option<NormalizationWeights>,
     pub sinks: Option<String>,
     pub attn_gate: Option<LinearWeights>,
+}
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DenseModelExtensions {
+    pub embedding_norm: Option<NormalizationWeights>,
 }
 #[derive(Clone, Debug)]
 pub enum GateUpWeights {
@@ -219,6 +230,13 @@ pub enum FeedForwardWeights {
         gate_up: GateUpWeights,
         down: LinearWeights,
     },
+    #[doc(hidden)]
+    GatedSubNorm {
+        gate_up: GateUpWeights,
+        sub_norm: String,
+        sub_norm_epsilon: f32,
+        down: LinearWeights,
+    },
     Routed(RoutedWeights),
     #[doc(hidden)]
     RoutedCustom(Box<RoutedCustomWeights>),
@@ -235,7 +253,7 @@ pub enum FeedForwardWeights {
 #[derive(Clone)]
 pub(crate) enum FeedForwardModule {
     Plain(Mlp),
-    Gated(GatedMlp),
+    Gated(Box<GatedMlp>),
     Routed(Box<RoutedMlp>),
     RoutedShared(Box<RoutedWithShared>),
     XIelu(XIeluMlp),
@@ -432,6 +450,7 @@ struct ResolvedCausalAttention {
     projection: Projection3,
     rotary_width: Option<usize>,
     head_width: usize,
+    value_width: usize,
 }
 #[derive(Clone, Debug)]
 enum ResolvedAttention {
@@ -462,6 +481,7 @@ struct DenseLayer {
 #[derive(Clone, Debug)]
 pub struct ResolvedDenseModel {
     normalization: NormalizationKind,
+    embedding_norm: Option<NormalizationWeights>,
     embedding_gain: f32,
     residual_gain: f32,
     logits_gain: f32,
@@ -639,7 +659,45 @@ pub(crate) fn feed_forward(
                 "gated MLP input/output widths must match the residual hidden width",
             )?;
             Ok((
-                FeedForwardModule::Gated(GatedMlp::new(pair, down, activation)?),
+                FeedForwardModule::Gated(Box::new(GatedMlp::new(pair, down, activation)?)),
+                width,
+            ))
+        }
+        FeedForwardWeights::GatedSubNorm {
+            gate_up,
+            sub_norm,
+            sub_norm_epsilon,
+            down,
+        } => {
+            let down = source_affine(tensors, down, used)?;
+            let width = down.input_width();
+            let pair = match gate_up {
+                GateUpWeights::Separate { gate, up } => crate::nn::ProjectionPair::separate(
+                    source_affine(tensors, gate, used)?,
+                    source_affine(tensors, up, used)?,
+                )?,
+                GateUpWeights::Concatenated { projection } => {
+                    crate::nn::ProjectionPair::concatenated(
+                        source_affine(tensors, projection, used)?,
+                        [width, width],
+                    )?
+                }
+            };
+            require(
+                "feed forward residual",
+                pair.input_width() == hidden && down.output_width() == hidden,
+                "gated MLP input/output widths must match the residual hidden width",
+            )?;
+            let sub_norm_param = source_parameter(tensors, sub_norm)?;
+            used.insert(sub_norm.clone());
+            let sub_norm = RmsNorm::new(sub_norm_param, *sub_norm_epsilon, DataType::Float32)?;
+            Ok((
+                FeedForwardModule::Gated(Box::new(GatedMlp::with_sub_norm(
+                    pair,
+                    down,
+                    activation,
+                    Some(sub_norm),
+                )?)),
                 width,
             ))
         }
@@ -683,7 +741,20 @@ pub(crate) fn feed_forward(
                 .transpose()?;
             let up = ExpertLinear::with_bias(source_parameter(tensors, &weights.up)?, up_bias)?;
             used.insert(weights.up.clone());
-            let gate_up = if let Some(gate_name) = &weights.gate {
+            let down_bias = weights
+                .down_bias
+                .as_deref()
+                .map(|n| {
+                    used.insert(n.into());
+                    source_parameter(tensors, n)
+                })
+                .transpose()?;
+            let down =
+                ExpertLinear::with_bias(source_parameter(tensors, &weights.down)?, down_bias)?;
+            used.insert(weights.down.clone());
+            let gate_up = if weights.gate_up_fused {
+                ExpertGateUp::concatenated(up, down.input_width())?
+            } else if let Some(gate_name) = &weights.gate {
                 let gate_bias = weights
                     .gate_bias
                     .as_deref()
@@ -699,17 +770,6 @@ pub(crate) fn feed_forward(
             } else {
                 ExpertGateUp::plain(up)
             };
-            let down_bias = weights
-                .down_bias
-                .as_deref()
-                .map(|n| {
-                    used.insert(n.into());
-                    source_parameter(tensors, n)
-                })
-                .transpose()?;
-            let down =
-                ExpertLinear::with_bias(source_parameter(tensors, &weights.down)?, down_bias)?;
-            used.insert(weights.down.clone());
             let selection_bias = weights
                 .selection_bias
                 .as_deref()
@@ -755,10 +815,30 @@ pub(crate) fn feed_forward(
             if let Some(shared) = &weights.shared {
                 let shared_up = source_affine(tensors, &shared.up, used)?;
                 let shared_down = source_affine(tensors, &shared.down, used)?;
-                let module = if let Some(shared_gate) = &shared.gate {
+                let shared_gated = if let Some(shared_gate) = &shared.gate {
                     let shared_gate = source_affine(tensors, shared_gate, used)?;
                     let pair = crate::nn::ProjectionPair::separate(shared_gate, shared_up)?;
-                    let gated = GatedMlp::new(pair, shared_down, shared.activation)?;
+                    Some(GatedMlp::with_options(
+                        pair,
+                        shared_down,
+                        shared.activation,
+                        None,
+                        shared.swiglu_clamp,
+                    )?)
+                } else if shared_up.output_width() == shared_down.input_width().saturating_mul(2) {
+                    let w = shared_down.input_width();
+                    let pair = crate::nn::ProjectionPair::concatenated(shared_up, [w, w])?;
+                    Some(GatedMlp::with_options(
+                        pair,
+                        shared_down,
+                        shared.activation,
+                        None,
+                        shared.swiglu_clamp,
+                    )?)
+                } else {
+                    None
+                };
+                let module = if let Some(gated) = shared_gated {
                     if let Some(scalar_gate_name) = &shared.scalar_gate {
                         let p = source_parameter(tensors, scalar_gate_name)?;
                         used.insert(scalar_gate_name.clone());
@@ -772,9 +852,12 @@ pub(crate) fn feed_forward(
                         RoutedWithShared::ungated(routed, gated, DataType::Float32)?
                     }
                 } else {
+                    let shared_up = source_affine(tensors, &shared.up, used)?;
+                    let shared_down = source_affine(tensors, &shared.down, used)?;
                     let plain = Mlp::new(shared_up, shared_down, shared.activation)?;
                     RoutedWithShared::ungated_plain(routed, plain, DataType::Float32)?
                 };
+                let module = module.with_sum_scale(shared.sum_scale)?;
                 Ok((FeedForwardModule::RoutedShared(Box::new(module)), width))
             } else {
                 Ok((FeedForwardModule::Routed(Box::new(routed)), width))
@@ -886,8 +969,25 @@ pub(crate) fn resolve_with_extensions(
     def: DenseDefinition,
     max_layers: usize,
     max_tensors: usize,
+    single_head_layer_norms: BTreeMap<usize, SingleHeadLayerNorm>,
+    attention_extensions: BTreeMap<usize, LayerAttentionExtensions>,
+) -> Result<ResolvedDenseModel> {
+    resolve_with_model_extensions(
+        def,
+        max_layers,
+        max_tensors,
+        single_head_layer_norms,
+        attention_extensions,
+        DenseModelExtensions::default(),
+    )
+}
+pub(crate) fn resolve_with_model_extensions(
+    def: DenseDefinition,
+    max_layers: usize,
+    max_tensors: usize,
     mut single_head_layer_norms: BTreeMap<usize, SingleHeadLayerNorm>,
     mut attention_extensions: BTreeMap<usize, LayerAttentionExtensions>,
+    model_extensions: DenseModelExtensions,
 ) -> Result<ResolvedDenseModel> {
     require(
         "layers",
@@ -1034,6 +1134,9 @@ pub(crate) fn resolve_with_extensions(
         def.hidden,
         &mut used,
     )?;
+    if let Some(slot) = &model_extensions.embedding_norm {
+        validate_normalization_slot(&def.tensors, def.normalization, slot, def.hidden, &mut used)?;
+    }
     let (output_vocab, output_width) = linear_shape(&def.tensors, &def.weights.output, &mut used)?;
     require(
         "output projection",
@@ -1118,10 +1221,12 @@ pub(crate) fn resolve_with_extensions(
                     "projection inputs or output/head grouping disagree",
                 )?;
                 let width = q / qh;
+                let value_width = v / kh;
+                let q_val = qh * value_width;
                 require(
                     "head width",
-                    width > 0 && k / kh == width && v / kh == width,
-                    "complete Q/K/V head widths must match and be positive",
+                    width > 0 && k / kh == width && value_width > 0,
+                    "complete Q/K head widths must match and Q/K/V head widths must be positive",
                 )?;
                 if let QueryKeyNorm::PerHeadRms {
                     query,
@@ -1241,9 +1346,77 @@ pub(crate) fn resolve_with_extensions(
                     let (go, gi) = linear_shape(&def.tensors, gate, &mut used)?;
                     require(
                         "attention gate",
-                        gi == def.hidden && go == q,
-                        "attention output gate must project residual hidden width to query width",
+                        gi == def.hidden && (go == q_val || go == qh),
+                        "attention output gate must project residual hidden width to attention value width or query head count",
                     )?;
+                }
+                if let Some(sub_norm) = &ext.attention_sub_norm {
+                    validate_normalization_slot(
+                        &def.tensors,
+                        def.normalization,
+                        sub_norm,
+                        q_val,
+                        &mut used,
+                    )?;
+                }
+                if let Some(v_scale) = ext.attention_value_scale {
+                    require(
+                        "attention value scale",
+                        v_scale.is_finite(),
+                        "attention value scale must be finite",
+                    )?;
+                }
+                if let Some(loop_norm) = &ext.loop_post_norm {
+                    validate_normalization_slot(
+                        &def.tensors,
+                        def.normalization,
+                        loop_norm,
+                        def.hidden,
+                        &mut used,
+                    )?;
+                }
+                if let Some(post_qk) = &ext.post_rotary_qk_norm {
+                    match post_qk {
+                        QueryKeyNorm::PerHeadRms {
+                            query,
+                            key,
+                            epsilon,
+                        } => {
+                            require(
+                                "post-rotary query/key norm epsilon",
+                                epsilon.is_finite() && *epsilon > 0.,
+                                "post-rotary per-head RMS epsilon must be finite and positive",
+                            )?;
+                            for role in [query, key] {
+                                require(
+                                    role,
+                                    shape(&def.tensors, role)? == [width],
+                                    "post-rotary per-head RMS scales must match head width",
+                                )?;
+                                used.insert(role.clone());
+                            }
+                        }
+                        QueryKeyNorm::FullRms {
+                            query,
+                            key,
+                            epsilon,
+                        } => {
+                            require(
+                                "post-rotary full query/key RMS epsilon",
+                                epsilon.is_finite() && *epsilon > 0.,
+                                "post-rotary full-width RMS epsilon must be finite and positive",
+                            )?;
+                            for (role, extent) in [(query, q), (key, k)] {
+                                require(
+                                    role,
+                                    shape(&def.tensors, role)? == [extent],
+                                    "post-rotary full query/key RMS scales must match projection width",
+                                )?;
+                                used.insert(role.clone());
+                            }
+                        }
+                        QueryKeyNorm::PerHeadLayer { .. } | QueryKeyNorm::None => {}
+                    }
                 }
                 if let Some(tuning) = ext.temp_tuning {
                     require(
@@ -1257,14 +1430,16 @@ pub(crate) fn resolve_with_extensions(
                 require(
                     "declared head width",
                     attention.declared_key_width.is_none_or(|n| n == width)
-                        && attention.declared_value_width.is_none_or(|n| n == width),
+                        && attention
+                            .declared_value_width
+                            .is_none_or(|n| n == value_width),
                     "declared head geometry differs from source projections",
                 )?;
                 let (o, oi) = linear_shape(&def.tensors, &attention.output, &mut used)?;
                 require(
                     "attention output",
-                    o == def.hidden && oi == q,
-                    "attention projection does not match concatenated query heads/residual width",
+                    o == def.hidden && oi == q_val,
+                    "attention projection does not match concatenated value heads/residual width",
                 )?;
 
                 require(
@@ -1368,6 +1543,7 @@ pub(crate) fn resolve_with_extensions(
                     projection,
                     rotary_width,
                     head_width: width,
+                    value_width,
                 }))
             }
             AttentionDefinition::Projection {
@@ -1456,6 +1632,7 @@ pub(crate) fn resolve_with_extensions(
     }
     Ok(ResolvedDenseModel {
         normalization: def.normalization,
+        embedding_norm: model_extensions.embedding_norm,
         embedding_gain: def.embedding_gain,
         residual_gain: def.residual_gain,
         logits_gain: def.logits_gain,
@@ -2196,11 +2373,13 @@ struct CausalBlock {
     qkv_clip: Option<f32>,
     mask: ResolvedCausalMask,
     attention_norm: Option<NormalizationModule>,
+    attention_sub_norm: Option<NormalizationModule>,
     attention_post_norm: Option<NormalizationModule>,
     attention_softcap: Option<f32>,
     qkv: Projection3,
     output: Linear,
     query_key_normalizer: Option<QueryKeyNormalizer>,
+    post_rotary_qk_normalizer: Option<QueryKeyNormalizer>,
     rotary: Option<RotarySpec>,
     temp_tuning: Option<AttentionTempTuning>,
     post_rotary_qk_norm_epsilon: Option<f32>,
@@ -2209,8 +2388,10 @@ struct CausalBlock {
     query_heads: usize,
     kv_heads: usize,
     width: usize,
+    value_width: usize,
     cache_dtype: DataType,
     attention_scale: Option<f32>,
+    attention_value_scale: Option<f32>,
 }
 impl CausalBlock {
     fn forward(
@@ -2252,6 +2433,11 @@ impl CausalBlock {
                     let query = rotary.rotate(op, &query, &cos, &sin, self.query_heads)?;
                     let key = rotary.rotate(op, &key, &cos, &sin, self.kv_heads)?;
                     Ok((query, key))
+                })?;
+            }
+            if let Some(norm) = &self.post_rotary_qk_normalizer {
+                (query, key) = op.with_scope("post_rotary_qk_norm", |op| {
+                    norm.forward(op, query, key, self.query_heads, self.kv_heads, self.width)
                 })?;
             }
             if let Some(eps) = self.post_rotary_qk_norm_epsilon {
@@ -2371,13 +2557,36 @@ impl CausalBlock {
                         let g = attn_gate.forward(op, normalized.clone())?;
                         op.unary("Sigmoid", &g)
                     })?;
-                    context = op.mul(&context, &gate)?;
+                    if attn_gate.output_width() == self.query_heads && self.value_width > 1 {
+                        let ctx_4d = op.reshape_to(
+                            &context,
+                            &[0, 0, self.query_heads as i64, self.value_width as i64],
+                        )?;
+                        let gate_4d =
+                            op.reshape_to(&gate, &[0, 0, self.query_heads as i64, 1])?;
+                        let gated = op.mul(&ctx_4d, &gate_4d)?;
+                        context = op.reshape_to(&gated, &[0, 0, -1])?;
+                    } else {
+                        context = op.mul(&context, &gate)?;
+                    }
                 }
-                let projected = op.with_scope("o_proj", |op| self.output.forward(op, context))?;
-                Some(match &self.attention_post_norm {
-                    Some(norm) => op.with_scope("post_norm", |op| norm.forward(op, projected))?,
-                    None => projected,
-                })
+                if let Some(sub_norm) = &self.attention_sub_norm {
+                    context = op.with_scope("attn_sub_norm", |op| sub_norm.forward(op, context))?;
+                }
+                let mut projected = op.with_scope("o_proj", |op| self.output.forward(op, context))?;
+                if let Some(norm) = &self.attention_post_norm {
+                    projected = op.with_scope("post_norm", |op| norm.forward(op, projected))?;
+                }
+                if let Some(v_scale) = self.attention_value_scale
+                    && v_scale != 1.0
+                {
+                    projected = op.onnx(
+                        "Mul",
+                        &[Input::Value(&projected), Input::F32(v_scale)],
+                        &[],
+                    )?;
+                }
+                Some(projected)
             } else {
                 None
             };
@@ -2428,6 +2637,7 @@ struct DenseBlock {
     residual: ResidualKind,
     attention: AttentionModule,
     finish: FinishModule,
+    loop_post_norm: Option<NormalizationModule>,
 }
 impl DenseBlock {
     fn forward(
@@ -2523,6 +2733,11 @@ impl DenseBlock {
                 op.add(&original, &branches)?
             }
         };
+        let hidden = if let Some(loop_norm) = &self.loop_post_norm {
+            op.with_scope("loop_norm", |op| loop_norm.forward(op, hidden))?
+        } else {
+            hidden
+        };
         Ok(BlockOutputs { hidden, cache })
     }
 }
@@ -2532,6 +2747,7 @@ impl DenseBlock {
 pub struct DenseDecoder {
     logits_gain: f32,
     pub input_embedding: Parameter,
+    embedding_norm: Option<NormalizationModule>,
     learned_position: Option<nn::LearnedAbsolutePosition>,
     blocks: Vec<DenseBlock>,
     cache_layers: Vec<usize>,
@@ -2767,11 +2983,49 @@ impl DenseDecoder {
                             }
                         },
                         attention_norm: slot(&weights.norm)?,
+                        attention_sub_norm: slot(&causal.extensions.attention_sub_norm)?,
                         attention_post_norm: slot(&weights.post_norm)?,
                         attention_softcap: c.attention_softcap,
                         qkv: causal.projection.clone(),
                         output: affine(&c, &weights.output)?,
                         query_key_normalizer,
+                        post_rotary_qk_normalizer: match &causal.extensions.post_rotary_qk_norm {
+                            Some(QueryKeyNorm::PerHeadRms {
+                                query,
+                                key,
+                                epsilon,
+                            }) => Some(QueryKeyNormalizer {
+                                extent: NormalizationExtent::HeadFeatures,
+                                query: Some(NormalizationModule::Rms(RmsNorm::new(
+                                    parameter(&c, query)?,
+                                    *epsilon,
+                                    DataType::Float32,
+                                )?)),
+                                key: Some(NormalizationModule::Rms(RmsNorm::new(
+                                    parameter(&c, key)?,
+                                    *epsilon,
+                                    DataType::Float32,
+                                )?)),
+                            }),
+                            Some(QueryKeyNorm::FullRms {
+                                query,
+                                key,
+                                epsilon,
+                            }) => Some(QueryKeyNormalizer {
+                                extent: NormalizationExtent::FullProjection,
+                                query: Some(NormalizationModule::Rms(RmsNorm::new(
+                                    parameter(&c, query)?,
+                                    *epsilon,
+                                    DataType::Float32,
+                                )?)),
+                                key: Some(NormalizationModule::Rms(RmsNorm::new(
+                                    parameter(&c, key)?,
+                                    *epsilon,
+                                    DataType::Float32,
+                                )?)),
+                            }),
+                            _ => None,
+                        },
                         rotary,
                         temp_tuning: causal.extensions.temp_tuning,
                         post_rotary_qk_norm_epsilon: causal.extensions.post_rotary_qk_norm_epsilon,
@@ -2790,8 +3044,10 @@ impl DenseDecoder {
                         query_heads: weights.query_heads,
                         kv_heads: weights.kv_heads,
                         width: causal.head_width,
+                        value_width: causal.value_width,
                         cache_dtype: c.cache_dtype,
                         attention_scale: c.attention_scale,
+                        attention_value_scale: causal.extensions.attention_value_scale,
                     }))
                 }
                 ResolvedAttention::Projection {
@@ -2804,6 +3060,10 @@ impl DenseDecoder {
                     post_norm: slot(post_norm)?,
                 },
                 ResolvedAttention::Absent => AttentionModule::Absent,
+            };
+            let loop_post_norm = match &layer.attention {
+                ResolvedAttention::Causal(causal) => slot(&causal.extensions.loop_post_norm)?,
+                _ => None,
             };
             let finish = match &layer.finish {
                 ResolvedFinish::FeedForward {
@@ -2822,11 +3082,13 @@ impl DenseDecoder {
                 residual: layer.residual,
                 attention,
                 finish,
+                loop_post_norm,
             });
         }
         Ok(Self {
             logits_gain: c.logits_gain,
             input_embedding: parameter(&c, &c.weights.embedding)?,
+            embedding_norm: slot(&c.embedding_norm)?,
             learned_position: match &c.position {
                 PositionEncoding::LearnedAbsolute { embedding } => {
                     Some(nn::LearnedAbsolutePosition::new(parameter(&c, embedding)?)?)
@@ -2982,6 +3244,9 @@ impl DenseForward<'_> {
                 &[],
             )?
         };
+        if let Some(emb_norm) = &decoder.embedding_norm {
+            hidden = op.with_scope("embedding_norm", |op| emb_norm.forward(op, hidden))?;
+        }
         if let Some(position) = &decoder.learned_position {
             let ids = if decoder.position_history {
                 op.cast(&input.positions, DataType::Int64)?
@@ -3120,9 +3385,10 @@ impl CausalLMTask {
             };
             let key_name = format!("past_key_values.{i}.key");
             let value_name = format!("past_key_values.{i}.value");
-            let shape = vec![batch, layer.kv_heads.into(), past, layer.width.into()];
-            let key = graph.input(&key_name, module.cache_dtype, shape.clone())?;
-            let value = graph.input(&value_name, module.cache_dtype, shape)?;
+            let key_shape = vec![batch, layer.kv_heads.into(), past, layer.width.into()];
+            let value_shape = vec![batch, layer.kv_heads.into(), past, layer.value_width.into()];
+            let key = graph.input(&key_name, module.cache_dtype, key_shape)?;
+            let value = graph.input(&value_name, module.cache_dtype, value_shape)?;
             caches.push(KvValues { key, value });
             let dtype = match module.cache_dtype {
                 DataType::Float32 => "float32",
@@ -3135,16 +3401,18 @@ impl CausalLMTask {
                     ));
                 }
             };
-            for (input, output, role) in [
+            for (input, output, role, width) in [
                 (
                     key_name,
                     format!("present.{i}.key"),
                     onnx_genai_metadata::StatePortRole::Key,
+                    layer.width,
                 ),
                 (
                     value_name,
                     format!("present.{i}.value"),
                     onnx_genai_metadata::StatePortRole::Value,
+                    layer.value_width,
                 ),
             ] {
                 cache_bindings.push(onnx_genai_metadata::DecoderStatePort {
@@ -3159,7 +3427,7 @@ impl CausalLMTask {
                             onnx_genai_metadata::TensorDimension::Symbol("batch".into()),
                             onnx_genai_metadata::TensorDimension::Fixed(layer.kv_heads as i64),
                             onnx_genai_metadata::TensorDimension::Symbol("past_tokens".into()),
-                            onnx_genai_metadata::TensorDimension::Fixed(layer.width as i64),
+                            onnx_genai_metadata::TensorDimension::Fixed(width as i64),
                         ],
                         optional: false,
                         batch_layout: onnx_genai_metadata::BatchLayout::RequestAligned { axis: 0 },

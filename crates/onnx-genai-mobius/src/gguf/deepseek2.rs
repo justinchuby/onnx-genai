@@ -1,7 +1,6 @@
 // Copyright (c) Microsoft Corporation. Licensed under the MIT License.
-//! GGUF frontend for Multi-Head Latent Attention (MLA) architectures (`deepseek2`):
-//! DeepSeek-V2, DeepSeek-V2-Lite, DeepSeek-V2.5, DeepSeek-V3, DeepSeek-R1,
-//! DeepSeek-V3.1/V3.2, Moonlight, and Kimi-K2.
+//! GGUF frontend for Multi-Head Latent Attention (MLA) architectures (`deepseek2`, `minicpm3`,
+//! `plm`): DeepSeek-V2/V3/R1, Moonlight, Kimi-K2, MiniCPM3, and PLM.
 use super::BuildOptions;
 use super::dense::{bindings, layer_integer, optional_layer_integer, projection, scalar};
 use super::modern_dense::{
@@ -18,14 +17,32 @@ use crate::models::sequential_hybrid::{
 use crate::nn::{Activation, ExpertActivation, RouterScore};
 use onnx_runtime_loader::GgufIndex;
 
-pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<SequentialHybrid> {
-    let p = "deepseek2";
+pub(super) fn supports(arch: &str) -> bool {
+    matches!(arch, "deepseek2" | "minicpm3" | "plm")
+}
+
+pub(super) fn resolve(
+    index: &GgufIndex<'_>,
+    arch: &str,
+    options: BuildOptions,
+) -> Result<SequentialHybrid> {
+    let p = arch;
+    let rotary_layout = if arch == "minicpm3" {
+        RotaryLayout::SplitHalves
+    } else {
+        RotaryLayout::AdjacentPairs
+    };
+    let activation = if arch == "plm" {
+        Activation::ReluSquared
+    } else {
+        Activation::Silu
+    };
     let key = |s: &str| format!("{p}.{s}");
     let count = validate_common_header(index, p, options)?;
     let hidden = scalar(index, &key("embedding_length"))?;
     let context = scalar(index, &key("context_length"))?;
     let epsilon = norm_epsilon(index, p, NormalizationKind::Rms)?;
-    let tensors = bindings(index);
+    let mut tensors = bindings(index);
     let rope = parse_rope(index, p, context, &tensors, 10_000.0)?;
 
     let q_lora_rank = opt_usize(index, &key("attention.q_lora_rank"))?.unwrap_or(0);
@@ -41,12 +58,45 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
             "missing MLA key head length",
         )
     })?;
-    let value_length = mla_v.or(cache_v).ok_or_else(|| {
-        invalid(
-            &key("attention.value_length_mla"),
-            "missing MLA value head length",
-        )
-    })?;
+    let head_count_0 = layer_integer(index, &key("attention.head_count"), 0, count, None)?;
+    let value_length = match mla_v.or(cache_v) {
+        Some(v) => v,
+        None if arch == "minicpm3" && head_count_0 > 0 && hidden.is_multiple_of(head_count_0) => {
+            // Upstream `minicpm3.cpp:45` defaults `n_embd_head_v = n_embd / n_head`
+            // because the upstream converter omits `attention.value_length`.
+            hidden / head_count_0
+        }
+        None => {
+            return Err(invalid(
+                &key("attention.value_length_mla"),
+                "missing MLA value head length",
+            ));
+        }
+    };
+
+    // MiniCPM3 LongRoPE (`minicpm3.cpp:54-55`): pick long factors when effective context
+    // exceeds `rope.scaling.original_context_length`, otherwise short factors, and drop the
+    // unselected factor tensor from the trunk binding map.
+    let orig_ctx = opt_usize(index, &key("rope.scaling.original_context_length"))?;
+    let effective_ctx = options
+        .context_limit
+        .map_or(context, |limit| context.min(limit.get()));
+    let use_long_factors = orig_ctx.is_some_and(|orig| effective_ctx > orig);
+    let selected_rope_factors = if tensors.contains_key("rope_factors_long.weight")
+        && tensors.contains_key("rope_factors_short.weight")
+    {
+        let (keep, drop_key) = if use_long_factors {
+            ("rope_factors_long.weight", "rope_factors_short.weight")
+        } else {
+            ("rope_factors_short.weight", "rope_factors_long.weight")
+        };
+        tensors.remove(drop_key);
+        Some(keep.to_string())
+    } else if tensors.contains_key("rope_freqs.weight") {
+        Some("rope_freqs.weight".to_string())
+    } else {
+        None
+    };
     if let (Some(_), Some(ck)) = (mla_k, cache_k)
         && ck != key_length
         && ck != kv_lora_rank + rope_width
@@ -84,7 +134,11 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
     let mla_yarn = rope
         .yarn
         .map(|(orig_ctx, beta_fast, beta_slow, _)| (orig_ctx, beta_fast, beta_slow, 1.0f32));
-    let mscale = rope.yarn_mscale;
+    let mscale = if arch == "deepseek2" {
+        rope.yarn_mscale
+    } else {
+        1.0
+    };
     let attention_scale = if let Some(explicit) = opt_f64(index, &key("attention.scale"))?
         && explicit > 0.0
     {
@@ -140,7 +194,8 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
             value_width: value_length,
             rotary_base: rope.base,
             rotary_scale: rope.scale,
-            rotary_layout: RotaryLayout::AdjacentPairs,
+            rotary_layout,
+            rotary_factors: selected_rope_factors.clone(),
             yarn: mla_yarn,
             attention_scale,
         }));
@@ -156,9 +211,11 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
                 RouterScore::Softmax,
                 true,
                 crate::nn::ExpertWeightPlacement::Output,
-                ExpertActivation::Gated(Activation::Silu),
-                Activation::Silu,
+                ExpertActivation::Gated(activation),
+                activation,
                 false,
+                1.0,
+                None,
             )?;
             (
                 FfnSources::Dense(routed),
@@ -182,18 +239,26 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Se
         });
     }
 
+    // Upstream `minicpm3.cpp:65-67,81,187,231`:
+    //   embedding_gain = 12.0, residual_gain = 1.4 / sqrt(n_layer), logits_gain = 256 / n_embd.
+    let (embedding_gain, residual_gain, logits_gain) = if arch == "minicpm3" {
+        (12.0, 1.4 / (count as f32).sqrt(), 256.0 / (hidden as f32))
+    } else {
+        (1.0, 1.0, 1.0)
+    };
+
     let sources = DecoderSources {
         hidden,
         context,
         input_vocab: opt_usize(index, &key("vocab_size"))?,
         epsilon,
-        activation: Activation::Silu,
+        activation,
         embedding: "token_embd.weight".into(),
         output_norm: "output_norm.weight".into(),
         output: resolve_output_head(&tensors),
-        embedding_gain: 1.0,
-        residual_gain: 1.0,
-        logits_gain: 1.0,
+        embedding_gain,
+        residual_gain,
+        logits_gain,
         final_softcap: None,
         tensors,
     };

@@ -743,12 +743,11 @@ fn resolve_header_topology(
             model_metadata_props,
         })
     };
-    if matches!(
-        index.metadata.get("general.architecture"),
-        Some(GgufMetadataValue::String("deepseek2"))
-    ) {
+    if let Some(GgufMetadataValue::String(arch)) = index.metadata.get("general.architecture")
+        && deepseek2::supports(arch)
+    {
         return wrap(ResolvedKind::Sequential(Box::new(deepseek2::resolve(
-            index, options,
+            index, arch, options,
         )?)));
     }
     if let Some(GgufMetadataValue::String(arch)) = index.metadata.get("general.architecture")

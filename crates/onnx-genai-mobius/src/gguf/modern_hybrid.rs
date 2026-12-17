@@ -413,6 +413,8 @@ pub(super) fn resolve(
                 exp_act,
                 profile.activation,
                 false,
+                1.0,
+                None,
             )?;
             (
                 Some(FfnSources::Dense(routed)),
