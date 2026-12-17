@@ -1,6 +1,6 @@
 # onnx-runtime-mldrift-sys
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Raw C ABI bindings for the MLDrift C/C++ runtime bridge.

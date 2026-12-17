@@ -1,6 +1,6 @@
 # onnx-runtime-memory-abi
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Stable, versioned C ABI structs and vtables for dynamic `nxmem` memory plugins (allocator, virtual backing, shared mapping).

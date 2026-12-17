@@ -1,6 +1,6 @@
 # onnx-runtime-optimizer
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Device-independent graph-to-graph optimization passes over `onnx-runtime-ir` (DCE, bounded constant folding, pre-EP `com.microsoft` lowering, structural rewrites).

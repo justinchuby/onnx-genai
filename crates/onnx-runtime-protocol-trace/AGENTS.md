@@ -1,6 +1,6 @@
 # onnx-runtime-protocol-trace
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Shared protocol-conformance trace envelope/identity types (used by `onnx-runtime-comm`) and the independent replay-checker harness.

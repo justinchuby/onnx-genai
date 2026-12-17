@@ -1,6 +1,6 @@
 # onnx-genai-kv
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Paged KV cache management: page tables, prefix sharing, fork/rewind, FP8 KV encoding, and tiered RAM+SSD prefix storage/connectors.

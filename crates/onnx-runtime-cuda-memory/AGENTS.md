@@ -1,6 +1,6 @@
 # onnx-runtime-cuda-memory
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - CUDA device allocators, CUDA VMM backing/handle pools, capture-gated deferred release, and GPU device capability probing.

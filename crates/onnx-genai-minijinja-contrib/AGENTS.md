@@ -1,6 +1,6 @@
 # onnx-genai-minijinja-contrib
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Maintained upstream `minijinja-contrib` filters/globals fork used alongside `onnx-genai-minijinja`.

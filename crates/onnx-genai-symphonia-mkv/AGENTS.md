@@ -1,6 +1,6 @@
 # onnx-genai-symphonia-mkv
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Maintained upstream Symphonia Matroska/WebM demuxer fork with explicit bounded Opus presentation.

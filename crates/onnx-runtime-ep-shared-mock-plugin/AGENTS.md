@@ -1,6 +1,6 @@
 # onnx-runtime-ep-shared-mock-plugin
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Test-only CPU-backed mock plugin cdylib for real-ORT conformance testing of shared-EP ownership and control flow.

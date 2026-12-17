@@ -1,6 +1,6 @@
 # onnx-genai-runtime-config
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Typed, process-wide runtime environment configuration snapshot read lazily once and shared consistently across GenAI crates.

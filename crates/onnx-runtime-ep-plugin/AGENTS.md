@@ -1,6 +1,6 @@
 # onnx-runtime-ep-plugin
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Outbound adapter projecting any nxrt `ExecutionProvider` through the standard ORT plugin-EP C ABI (plus versioned `nxrt` extensions) for dynamic cdylib loading.

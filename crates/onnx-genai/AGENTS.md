@@ -1,6 +1,6 @@
 # onnx-genai
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Public Rust leaf facade re-exporting high-level GenAI engine, KV, metadata, ORT, and preprocessing APIs for external Rust consumers.

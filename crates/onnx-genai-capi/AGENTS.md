@@ -1,6 +1,6 @@
 # onnx-genai-capi
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - C ABI surface for GenAI generation (`nxrt_*`), panic-fencing Rust errors into machine-parseable status codes and retrievable messages.

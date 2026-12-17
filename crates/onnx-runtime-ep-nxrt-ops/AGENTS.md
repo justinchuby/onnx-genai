@@ -1,6 +1,6 @@
 # onnx-runtime-ep-nxrt-ops
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Shared private `pkg.nxrt._private` operator registrations and shared helper contracts used across multiple native EPs.

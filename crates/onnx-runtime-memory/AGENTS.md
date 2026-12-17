@@ -1,6 +1,6 @@
 # onnx-runtime-memory
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Pure, deterministic liveness-based activation memory planner computing buffer-sharing plans and peak activation bytes.

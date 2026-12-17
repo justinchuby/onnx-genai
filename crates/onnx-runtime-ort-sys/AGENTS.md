@@ -1,6 +1,6 @@
 # onnx-runtime-ort-sys
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Raw C FFI bindings and dynamic library discovery (`OrtSearchEnv`) for the ONNX Runtime C API.

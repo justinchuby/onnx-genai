@@ -1,6 +1,6 @@
 # onnx-runtime-dlpack
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - DLPack v1.0 C ABI structs and memory-owning `DLManagedTensor` import/export.

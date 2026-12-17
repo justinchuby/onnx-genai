@@ -1,6 +1,6 @@
 # onnx-runtime-memory-api
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Low-dependency Rust memory mechanism traits (allocators, bindings, deferred release, source mapping, capabilities) shared by governors, sessions, and EPs.

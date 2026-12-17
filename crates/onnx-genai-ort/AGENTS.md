@@ -1,6 +1,6 @@
 # onnx-genai-ort
 
-Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 12: Separation of Responsibility).
+Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
 - Safe Rust adapter over ONNX Runtime (`onnx-runtime-ort-sys`) for ORT-backed inference, I/O binding, and ORT allocator integration.
