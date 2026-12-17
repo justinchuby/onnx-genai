@@ -593,7 +593,7 @@ fn epcontext_disk_cache_manifest_tracks_shared_group_profiles() {
         .collect();
     assert_eq!(wids.len(), 1);
 
-    let key_a = onnx_runtime_session::EpContextCacheKey::from_hex("a".repeat(64));
+    let key_a = onnx_runtime_session::EpContextCacheKey::from_hex("a".repeat(64)).unwrap();
     let entry_a = cache.entry(&key_a);
     let manifest = cache
         .register_group_profile(
@@ -614,4 +614,233 @@ fn epcontext_disk_cache_manifest_tracks_shared_group_profiles() {
     assert_eq!(manifest.shared_weight_ids.len(), 1);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn session_execution_honors_hard_placement_constraints_and_shares_weights_across_mixed_partitions()
+{
+    struct CountingCpuEp {
+        name: String,
+        inner: CpuExecutionProvider,
+        kernel_calls: Arc<AtomicUsize>,
+        compile_calls: Arc<AtomicUsize>,
+        artifact_drops: Arc<AtomicUsize>,
+    }
+
+    impl CountingCpuEp {
+        fn new(name: &str) -> (Arc<Self>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+            let mut inner = CpuExecutionProvider::new().unwrap();
+            inner.initialize(&EpConfig::default()).unwrap();
+            let kernel_calls = Arc::new(AtomicUsize::new(0));
+            let compile_calls = Arc::new(AtomicUsize::new(0));
+            let ep = Arc::new(Self {
+                name: name.to_string(),
+                inner,
+                kernel_calls: Arc::clone(&kernel_calls),
+                compile_calls: Arc::clone(&compile_calls),
+                artifact_drops: Arc::new(AtomicUsize::new(0)),
+            });
+            (ep, kernel_calls, compile_calls)
+        }
+    }
+
+    impl ExecutionProvider for CountingCpuEp {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn device_type(&self) -> DeviceType {
+            self.inner.device_type()
+        }
+        fn device_id(&self) -> DeviceId {
+            self.inner.device_id()
+        }
+        fn initialize(&mut self, config: &EpConfig) -> EpResult<()> {
+            self.inner.initialize(config)
+        }
+        fn shutdown(&mut self) -> EpResult<()> {
+            self.inner.shutdown()
+        }
+        fn supports_op(
+            &self,
+            op: &Node,
+            opset: u64,
+            shapes: &[Shape],
+            input_dtypes: &[DataType],
+            layouts: &[TensorLayout],
+        ) -> KernelMatch {
+            self.inner
+                .supports_op(op, opset, shapes, input_dtypes, layouts)
+        }
+        fn get_kernel(
+            &self,
+            op: &Node,
+            shapes: &[Vec<usize>],
+            opset: u64,
+        ) -> EpResult<Box<dyn Kernel>> {
+            self.kernel_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.get_kernel(op, shapes, opset)
+        }
+        fn allocate(&self, size: usize, alignment: usize) -> EpResult<DeviceBuffer> {
+            self.inner.allocate(size, alignment)
+        }
+        fn deallocate(&self, buffer: DeviceBuffer) -> EpResult<()> {
+            self.inner.deallocate(buffer)
+        }
+        fn copy(&self, src: &DeviceBuffer, dst: &mut DeviceBuffer, size: usize) -> EpResult<()> {
+            self.inner.copy(src, dst, size)
+        }
+        fn copy_async(
+            &self,
+            src: &DeviceBuffer,
+            dst: &mut DeviceBuffer,
+            size: usize,
+        ) -> EpResult<Fence> {
+            self.inner.copy_async(src, dst, size)
+        }
+        fn sync(&self) -> EpResult<()> {
+            self.inner.sync()
+        }
+        fn prepare_shared_static_constants(
+            &self,
+            _node: &Node,
+            _opset: u64,
+            _constant_inputs: &[bool],
+            constants: &[Option<KernelConstantInput<'_>>],
+            weight_ids: &[Option<WeightId>],
+            group: &SharedWeightGroup,
+            session: &SharedWeightSessionGuard,
+        ) -> EpResult<Option<Arc<dyn Any + Send + Sync>>> {
+            let ns = self.shared_weight_namespace();
+            let mut last = None;
+            for (constant, wid) in constants.iter().zip(weight_ids.iter()) {
+                let (Some(c), Some(wid)) = (constant, wid) else {
+                    continue;
+                };
+                let bytes = c.bytes.len();
+                let (art, _) =
+                    group.get_or_compile_ep_weight::<_, EpError>(session, &ns, *wid, || {
+                        self.compile_calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(Arc::new(SharedRepackedWeight {
+                            bytes,
+                            drops: Arc::clone(&self.artifact_drops),
+                        }))
+                    })?;
+                last = Some(art as Arc<dyn Any + Send + Sync>);
+            }
+            Ok(last)
+        }
+    }
+
+    let mut base_w = vec![0.0f32; 16];
+    for i in 0..4 {
+        base_w[i * 4 + i] = 2.0;
+    }
+    let bias = [1.0f32, 2.0, 3.0, 4.0];
+
+    // 1. Two eligible EPs: require_exclusive(EpId(1)) MUST execute ONLY on ep1, never ep0!
+    let (ep0, k0, _) = CountingCpuEp::new("ep_zero");
+    let (ep1, k1, _) = CountingCpuEp::new("ep_one");
+    let order = ExecutionProviderOrder::new(ep0 as Arc<dyn ExecutionProvider>)
+        .then(ep1 as Arc<dyn ExecutionProvider>);
+    let mut sess = SessionBuilder::new()
+        .model_graph(
+            make_linear_graph(1, &base_w, Some(&bias)),
+            Arc::new(WeightStore::new()),
+        )
+        .execution_providers(order)
+        .placement_control(PlacementControl::new().require_exclusive(EpId(1)))
+        .build()
+        .unwrap();
+    let x = Tensor::from_f32(&[1, 1, 4], &[1.0, 2.0, 3.0, 4.0]).unwrap();
+    let outs = sess.run(&[("x", &x)]).unwrap();
+    assert_eq!(outs[0].to_vec_f32(), vec![3.0, 6.0, 9.0, 12.0]);
+    assert_eq!(
+        k0.load(Ordering::SeqCst),
+        0,
+        "EpId(0) must never execute when require_exclusive(EpId(1)) is active"
+    );
+    assert!(
+        k1.load(Ordering::SeqCst) > 0,
+        "EpId(1) must execute all kernels when require_exclusive(EpId(1)) is active"
+    );
+
+    // 2. Mixed 2-EP split via pin_region + SharedWeightGroup across TWO sibling sessions:
+    //    - Both EPs execute their assigned partitions (MatMul on ep_a, Add on ep_b)
+    //    - SharedWeightGroup threads into mixed partitions so base_w compiles ONCE on ep_a
+    //      and bias compiles ONCE on ep_b across both sessions
+    //    - Inline Arc<TensorData> host backing is literally deduplicated (Arc::ptr_eq)!
+    let (ep_a, ka, ca) = CountingCpuEp::new("ep_a");
+    let (ep_b, kb, cb) = CountingCpuEp::new("ep_b");
+    let group = SharedWeightGroup::new("mixed-split-group");
+
+    let build_mixed_sibling = |seq: usize, name: &str| {
+        let g = make_linear_graph(seq, &base_w, Some(&bias));
+        let add_node = g
+            .nodes()
+            .iter()
+            .find_map(|(id, n)| (n.op_type == "Add").then_some(id))
+            .unwrap();
+        let order = ExecutionProviderOrder::new(Arc::clone(&ep_a) as Arc<dyn ExecutionProvider>)
+            .then(Arc::clone(&ep_b) as Arc<dyn ExecutionProvider>);
+        SessionBuilder::new()
+            .model_graph(g, Arc::new(WeightStore::new()))
+            .execution_providers(order)
+            .weight_sharing_group(&group)
+            .weight_sharing_profile_name(name)
+            .placement_control(PlacementControl::new().pin_region(
+                RegionSelector::Nodes(std::collections::BTreeSet::from([add_node])),
+                EpId(1),
+            ))
+            .build()
+            .unwrap()
+    };
+
+    let mut s1 = build_mixed_sibling(1, "split-ar1");
+    let mut s2 = build_mixed_sibling(4, "split-ar4");
+
+    assert!(
+        ka.load(Ordering::SeqCst) > 0,
+        "ep_a must run MatMul partition"
+    );
+    assert!(kb.load(Ordering::SeqCst) > 0, "ep_b must run Add partition");
+    assert_eq!(
+        ca.load(Ordering::SeqCst),
+        1,
+        "mixed partition ep_a must compile base_w ONCE across both sibling sessions"
+    );
+    assert_eq!(
+        cb.load(Ordering::SeqCst),
+        1,
+        "mixed partition ep_b must compile bias ONCE across both sibling sessions"
+    );
+
+    // Verify inline host Arc<TensorData> is genuinely deduplicated across s1 and s2!
+    let find_inline_arc = |sess: &onnx_runtime_session::InferenceSession, name: &str| {
+        let g = sess.graph();
+        g.initializers()
+            .iter()
+            .find_map(|(&vid, wref)| {
+                if g.value(vid).name.as_deref() == Some(name)
+                    && let WeightRef::Inline(arc) = wref
+                {
+                    Some(Arc::clone(arc))
+                } else {
+                    None
+                }
+            })
+            .unwrap()
+    };
+    assert!(
+        Arc::ptr_eq(
+            &find_inline_arc(&s1, "base_w"),
+            &find_inline_arc(&s2, "base_w")
+        ),
+        "SharedWeightGroup must deduplicate inline Arc<TensorData> host backing across sibling sessions"
+    );
+
+    let out1 = s1.run(&[("x", &x)]).unwrap();
+    assert_eq!(out1[0].to_vec_f32(), vec![3.0, 6.0, 9.0, 12.0]);
+    let x4 = Tensor::from_f32(&[1, 4, 4], &[1.0f32; 16]).unwrap();
+    let out2 = s2.run(&[("x", &x4)]).unwrap();
+    assert_eq!(out2[0].shape, vec![1, 4, 4]);
 }

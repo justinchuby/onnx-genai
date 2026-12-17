@@ -256,7 +256,10 @@ struct EpContextArtifactEntry {
     artifact: Arc<dyn SharedEpContextArtifact>,
     sessions: BTreeSet<u64>,
     profiles: BTreeSet<String>,
+    owned_weights: BTreeSet<WeightId>,
 }
+
+type MappingDigestKey = (usize, usize, usize, i32, Vec<usize>);
 
 #[derive(Default)]
 struct SharedWeightGroupState {
@@ -264,6 +267,10 @@ struct SharedWeightGroupState {
     weights: HashMap<WeightId, WeightEntry>,
     ep_weights: HashMap<(EpArtifactNamespace, WeightId), EpWeightArtifactEntry>,
     ep_contexts: HashMap<(EpArtifactNamespace, String), EpContextArtifactEntry>,
+    /// Verified content digests cached per immutable process-unique
+    /// `(mapping_id, offset, length, dtype_onnx, dims)` so sibling sessions
+    /// sharing an admitted mmap never re-hash multi-GB weights.
+    mapping_digests: HashMap<MappingDigestKey, WeightId>,
     total_registrations: u64,
     deduplicated_hits: u64,
     deduplicated_bytes_saved: u64,
@@ -606,10 +613,46 @@ impl SharedWeightGroup {
             .contains_key(&(namespace.clone(), weight_id))
     }
 
+    /// Look up a verified content [`WeightId`] previously cached for an
+    /// immutable process-unique external mapping span
+    /// `(mapping_id, offset, length, dtype_onnx, dims)`.
+    pub fn cached_mapping_digest(
+        &self,
+        mapping_id: usize,
+        offset: usize,
+        length: usize,
+        dtype_onnx: i32,
+        dims: &[usize],
+    ) -> Option<WeightId> {
+        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .mapping_digests
+            .get(&(mapping_id, offset, length, dtype_onnx, dims.to_vec()))
+            .copied()
+    }
+
+    /// Record a verified content [`WeightId`] computed from an admitted
+    /// immutable external mapping span so sibling sessions skip re-hashing.
+    pub fn record_mapping_digest(
+        &self,
+        mapping_id: usize,
+        offset: usize,
+        length: usize,
+        dtype_onnx: i32,
+        dims: Vec<usize>,
+        weight_id: WeightId,
+    ) {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .mapping_digests
+            .insert((mapping_id, offset, length, dtype_onnx, dims), weight_id);
+    }
+
     /// Total bytes among `candidate_weights` that are *already* resident in
-    /// `namespace` (either as EP-compiled artifacts or registered shared weights
-    /// on that namespace), allowing `PlacementPlanner` to credit shared weights
-    /// at 0 incremental device memory cost for sibling sessions.
+    /// `namespace` — either as an explicit EP-compiled weight artifact for
+    /// `(namespace, wid)` or explicitly listed in `owned_weights` of a live
+    /// shared EP binary context in `namespace`. Never credits unrelated
+    /// host-only weights merely because some other context exists in `namespace`.
     pub fn resident_weight_bytes_for_namespace(
         &self,
         namespace: &EpArtifactNamespace,
@@ -625,10 +668,11 @@ impl SharedWeightGroup {
             if let Some(ep_entry) = state.ep_weights.get(&(namespace.clone(), wid)) {
                 bytes = bytes.saturating_add(ep_entry.artifact.byte_size() as u64);
             } else if let Some(w_entry) = state.weights.get(&wid) {
-                // If an active EP context exists for this namespace, shared
-                // weights in the group are already resident inside that context.
-                let has_ns_context = state.ep_contexts.keys().any(|(ns, _)| ns == namespace);
-                if has_ns_context {
+                let owned_by_ns_context = state
+                    .ep_contexts
+                    .iter()
+                    .any(|((ns, _), ctx)| ns == namespace && ctx.owned_weights.contains(&wid));
+                if owned_by_ns_context {
                     bytes = bytes.saturating_add(w_entry.byte_len as u64);
                 }
             }
@@ -636,15 +680,17 @@ impl SharedWeightGroup {
         bytes
     }
 
-    /// Register or attach `session` (with optional `profile_name`) to a
-    /// multi-graph shared EP binary context (such as a shared `QnnContext`
-    /// hosting AR-64 + AR-1 + AR-128 graphs over one weight buffer).
+    /// Register or attach `session` (with optional `profile_name` and the exact
+    /// set of `owned_weights` resident inside that context) to a multi-graph
+    /// shared EP binary context (such as a shared `QnnContext` hosting AR-64 +
+    /// AR-1 + AR-128 graphs over one weight buffer).
     pub fn get_or_create_ep_context<F, E>(
         &self,
         session: &SharedWeightSessionGuard,
         namespace: &EpArtifactNamespace,
         context_key: impl Into<String>,
         profile_name: impl Into<String>,
+        owned_weights: impl IntoIterator<Item = WeightId>,
         create: F,
     ) -> std::result::Result<(Arc<dyn SharedEpContextArtifact>, bool), E>
     where
@@ -656,6 +702,7 @@ impl SharedWeightGroup {
         );
         let context_key = context_key.into();
         let profile_name = profile_name.into();
+        let owned: BTreeSet<WeightId> = owned_weights.into_iter().collect();
         let key = (namespace.clone(), context_key);
         {
             let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -664,6 +711,7 @@ impl SharedWeightGroup {
                 if !profile_name.is_empty() {
                     existing.profiles.insert(profile_name);
                 }
+                existing.owned_weights.extend(owned);
                 return Ok((Arc::clone(&existing.artifact), true));
             }
         }
@@ -675,6 +723,7 @@ impl SharedWeightGroup {
             if !profile_name.is_empty() {
                 existing.profiles.insert(profile_name);
             }
+            existing.owned_weights.extend(owned);
             return Ok((Arc::clone(&existing.artifact), true));
         }
         let mut sessions = BTreeSet::new();
@@ -689,6 +738,7 @@ impl SharedWeightGroup {
                 artifact: Arc::clone(&built),
                 sessions,
                 profiles,
+                owned_weights: owned,
             },
         );
         Ok((built, false))
@@ -896,19 +946,31 @@ mod tests {
 
         // Shared multi-graph EP binary context across AR-64 + AR-1 + LoRA.
         let (c1, chit1) = group
-            .get_or_create_ep_context::<_, EpError>(&s_prefill, &ns, "ctx-main", "ar64", || {
-                Ok(Arc::new(DummyEpContext {
-                    id: "ctx-main".into(),
-                    bytes: 4_194_304,
-                    drops: Arc::clone(&ctx_drops),
-                }))
-            })
+            .get_or_create_ep_context::<_, EpError>(
+                &s_prefill,
+                &ns,
+                "ctx-main",
+                "ar64",
+                [wid],
+                || {
+                    Ok(Arc::new(DummyEpContext {
+                        id: "ctx-main".into(),
+                        bytes: 4_194_304,
+                        drops: Arc::clone(&ctx_drops),
+                    }))
+                },
+            )
             .unwrap();
         assert!(!chit1);
         let (c2, chit2) = group
-            .get_or_create_ep_context::<_, EpError>(&s_decode, &ns, "ctx-main", "ar1", || {
-                unreachable!("must reuse shared EP context")
-            })
+            .get_or_create_ep_context::<_, EpError>(
+                &s_decode,
+                &ns,
+                "ctx-main",
+                "ar1",
+                [wid],
+                || unreachable!("must reuse shared EP context"),
+            )
             .unwrap();
         assert!(chit2);
         assert!(Arc::ptr_eq(&c1, &c2));
@@ -917,14 +979,25 @@ mod tests {
             vec!["ar1".to_string(), "ar64".to_string()]
         );
 
+        // An unrelated host-registered weight NOT owned by `ctx-main` must NOT
+        // be credited as resident on `ns`!
+        let adapter_wid = WeightId::from_bytes(DataType::Float16, &[16, 16], &[9u8; 32]);
+        group.register_weight(
+            &s_lora,
+            adapter_wid,
+            DataType::Float16,
+            vec![16, 16],
+            512,
+            None,
+        );
         assert_eq!(
-            group.resident_weight_bytes_for_namespace(&ns, &[wid]),
+            group.resident_weight_bytes_for_namespace(&ns, &[wid, adapter_wid]),
             2_097_152
         );
 
         let stats = group.stats();
-        assert_eq!(stats.unique_weights, 1);
-        assert_eq!(stats.total_registrations, 3);
+        assert_eq!(stats.unique_weights, 2);
+        assert_eq!(stats.total_registrations, 4);
         assert_eq!(stats.deduplicated_hits, 2);
         assert_eq!(stats.deduplicated_bytes_saved, 2 * 2_097_152);
         assert_eq!(stats.active_sessions, 3);

@@ -161,6 +161,17 @@ impl PlacementCostModel {
         parallelism: u32,
     ) -> Option<CostEstimate> {
         let profile = self.device_profile(device)?;
+        Self::op_cost_detailed_with_profile(structure, profile, parallelism)
+    }
+
+    /// Detailed roofline cost estimate evaluated directly against a caller-
+    /// supplied [`DeviceProfile`] (used when multiple EPs share the same
+    /// physical [`DeviceKey`] with distinct calibrated rates).
+    pub fn op_cost_detailed_with_profile(
+        structure: &KernelStructure,
+        profile: &DeviceProfile,
+        parallelism: u32,
+    ) -> Option<CostEstimate> {
         let bandwidth = profile.memory_bandwidth.at_parallelism(parallelism)?;
         let memory_time = structure.bytes_moved as f64 / bandwidth;
 

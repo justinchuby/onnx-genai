@@ -1266,6 +1266,7 @@ impl Executor {
         limits: &onnx_runtime_loader::OnnxLoadLimits,
         model_path: Option<std::path::PathBuf>,
         shared_weights: Option<Arc<onnx_runtime_ep_api::SharedWeightSessionGuard>>,
+        explicit_plan: Option<crate::hetero::HeterogeneousPlan>,
     ) -> Result<Self> {
         Self::build_ordered_with_policy(
             graph,
@@ -1279,6 +1280,7 @@ impl Executor {
             limits,
             model_path,
             shared_weights,
+            explicit_plan,
         )
     }
 
@@ -1311,6 +1313,7 @@ impl Executor {
             limits,
             None,
             None,
+            None,
         )
     }
 
@@ -1332,6 +1335,7 @@ impl Executor {
         limits: &onnx_runtime_loader::OnnxLoadLimits,
         model_path: Option<std::path::PathBuf>,
         shared_weights: Option<Arc<onnx_runtime_ep_api::SharedWeightSessionGuard>>,
+        explicit_plan: Option<crate::hetero::HeterogeneousPlan>,
     ) -> Result<Self> {
         use crate::hetero::{PlacementDecision, ProviderPlacement};
         use onnx_runtime_ep_api::EpId;
@@ -1342,6 +1346,74 @@ impl Executor {
             primary,
             additional,
         } = providers;
+
+        // Honor an explicit PlacementPlanner assignment directly so hard
+        // caller controls (require_exclusive, exclude_ep, pin_region, budget
+        // spills) govern actual execution rather than being ignored.
+        if let Some(plan) = explicit_plan {
+            let slots: Vec<ProviderPlacement> = std::iter::once(Arc::clone(&primary))
+                .chain(additional.iter().cloned())
+                .enumerate()
+                .map(|(idx, provider)| ProviderPlacement {
+                    ep: EpId(idx as u32),
+                    provider,
+                })
+                .collect();
+            let distinct: std::collections::BTreeSet<EpId> =
+                plan.node_placement.values().copied().collect();
+            if distinct.len() <= 1 {
+                let target_ep = distinct.into_iter().next().unwrap_or(EpId(0));
+                let chosen = slots
+                    .iter()
+                    .find(|s| s.ep == target_ep)
+                    .map(|s| Arc::clone(&s.provider))
+                    .ok_or_else(|| {
+                        SessionError::Internal(format!(
+                            "PlacementPlan selected unknown EpId({}); ensure candidate order matches ExecutionProviderOrder",
+                            target_ep.0
+                        ))
+                    })?;
+                let effective_graph = plan.legalized_graph.as_deref().cloned().unwrap_or(graph);
+                return Self::build_single(
+                    effective_graph,
+                    weights,
+                    chosen,
+                    BuildPlacement {
+                        require_cuda,
+                        log_growing_symbols,
+                        hetero_enabled: false,
+                        ordered_probe: false,
+                        preserve_single_opset,
+                    },
+                    fallback_ep,
+                    None,
+                    execution_resources,
+                    limits,
+                    model_path,
+                    shared_weights,
+                );
+            }
+            let effective_graph = plan.legalized_graph.as_deref().unwrap_or(&graph);
+            crate::hetero::validate_execution_subset(effective_graph)?;
+            let cpu = match slots
+                .iter()
+                .find(|s| s.provider.device_type() == DeviceType::Cpu)
+            {
+                Some(slot) => Arc::clone(&slot.provider),
+                None => resolve_cpu_fallback(fallback_ep.as_ref())?,
+            };
+            return Self::build_mixed(
+                plan,
+                &graph,
+                &weights,
+                &slots,
+                &cpu,
+                execution_resources,
+                log_growing_symbols,
+                limits,
+                shared_weights,
+            );
+        }
         if !additional.is_empty() && require_cuda && primary.device_type() != DeviceType::Cuda {
             return Err(SessionError::ExecutionProviderUnavailable(format!(
                 "SessionRuntimePolicy::require_cuda requires a CUDA primary in the ordered provider list; '{}' is bound to {:?}. Configure CUDA first or disable require_cuda",
@@ -1496,6 +1568,7 @@ impl Executor {
                             execution_resources.clone(),
                             log_growing_symbols,
                             limits,
+                            shared_weights.clone(),
                         )
                         .map(Some)
                     }
@@ -1657,6 +1730,34 @@ impl Executor {
         execution_resources: Option<Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
         limits: &onnx_runtime_loader::OnnxLoadLimits,
     ) -> Result<Self> {
+        Self::build_with_policy_and_mode_and_shared_weights(
+            graph,
+            weights,
+            ep,
+            runtime_policy,
+            hetero_enabled,
+            fallback_ep,
+            execution_resources,
+            limits,
+            None,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Cold construction carries immutable load limits and optional shared-weight session guard independently of execution resources."
+    )]
+    pub(crate) fn build_with_policy_and_mode_and_shared_weights(
+        graph: Graph,
+        weights: Arc<WeightStore>,
+        ep: Arc<dyn ExecutionProvider>,
+        runtime_policy: crate::SessionRuntimePolicy,
+        hetero_enabled: bool,
+        fallback_ep: Option<Arc<dyn ExecutionProvider>>,
+        execution_resources: Option<Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
+        limits: &onnx_runtime_loader::OnnxLoadLimits,
+        shared_weights: Option<Arc<onnx_runtime_ep_api::SharedWeightSessionGuard>>,
+    ) -> Result<Self> {
         Self::build_with_mode_and_state(
             graph,
             weights,
@@ -1674,7 +1775,7 @@ impl Executor {
                 node_state_scope: None,
                 execution_resources,
                 model_path: None,
-                shared_weights: None,
+                shared_weights,
             },
         )
     }
@@ -1798,6 +1899,7 @@ impl Executor {
                     execution_resources.clone(),
                     log_growing_symbols,
                     &load_limits,
+                    shared_weights,
                 )?;
                 if let Some(scope) = &node_state_scope {
                     scope.mark_mixed_placement()?;
@@ -1883,7 +1985,7 @@ impl Executor {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "Mixed coordinator carries explicit logging policy alongside immutable load limits."
+        reason = "Mixed coordinator carries explicit logging policy, immutable load limits, and optional shared-weight session guard."
     )]
     fn build_mixed(
         plan: crate::hetero::HeterogeneousPlan,
@@ -1896,6 +1998,7 @@ impl Executor {
         >,
         log_growing_symbols: bool,
         limits: &onnx_runtime_loader::OnnxLoadLimits,
+        shared_weights: Option<Arc<onnx_runtime_ep_api::SharedWeightSessionGuard>>,
     ) -> Result<Self> {
         if graph.overridable_initializer_inputs().next().is_some() {
             return Err(SessionError::UnsupportedModel { reason: "heterogeneous execution does not support overridable initializer inputs; select a single provider declaring mutable parameter-default support or export immutable initializers".into() });
@@ -1909,6 +2012,7 @@ impl Executor {
             execution_resources.clone(),
             log_growing_symbols,
             limits,
+            shared_weights,
         )?;
         // No whole-model CPU kernels, weights or activations in the coordinator.
         let mut coordinator = Self::build_with_policy_and_mode(

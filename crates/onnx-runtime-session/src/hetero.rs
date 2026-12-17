@@ -1525,9 +1525,14 @@ impl HeterogeneousExecutor {
             execution_resources,
             false,
             limits,
+            None,
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Cold heterogeneous construction carries immutable load limits and optional shared-weight session guard independently of execution resources."
+    )]
     pub(crate) fn build_with_logging(
         plan: HeterogeneousPlan,
         graph: &Graph,
@@ -1536,6 +1541,7 @@ impl HeterogeneousExecutor {
         execution_resources: Option<Arc<onnx_runtime_ep_api::resources::ExecutionResources>>,
         log_growing_symbols: bool,
         limits: &OnnxLoadLimits,
+        shared_weights: Option<Arc<onnx_runtime_ep_api::SharedWeightSessionGuard>>,
     ) -> Result<Self> {
         let graph = plan
             .legalized_graph
@@ -1656,7 +1662,7 @@ impl HeterogeneousExecutor {
                 ))
             })?;
             let extraction = extract_subgraph(&graph, partition);
-            let executor = Executor::build_with_policy_and_mode(
+            let executor = Executor::build_with_policy_and_mode_and_shared_weights(
                 extraction.graph,
                 Arc::clone(weights),
                 Arc::clone(provider),
@@ -1670,6 +1676,7 @@ impl HeterogeneousExecutor {
                     .map(|entry| Arc::clone(&entry.provider)),
                 execution_resources.clone(),
                 limits,
+                shared_weights.clone(),
             )?;
             partition_executors.push(PartitionExecutor {
                 partition: partition.clone(),

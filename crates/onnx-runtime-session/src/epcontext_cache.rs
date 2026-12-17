@@ -9,29 +9,34 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CStr;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 
-use onnx_runtime_ep_api::WeightId;
 use onnx_runtime_ep_api::abi::{
     NativePluginProfile, NativePluginSpec, PluginLibrary, PluginModelCompatibility,
 };
+use onnx_runtime_ep_api::{SharedWeightGroup, WeightId};
 use onnx_runtime_ir::{Attribute, Dim, Graph, WeightRef};
 use onnx_runtime_loader::WeightStore;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use crate::error::{Result, SessionError};
 
 const CACHE_SCHEMA_TAG: &[u8] = b"nxrt-epcontext-cache-v4";
 const GROUP_MANIFEST_SCHEMA_VERSION: u32 = 1;
-const DIGEST_INDEX_SCHEMA_VERSION: u32 = 1;
-const ANCHOR_SAMPLE_BYTES: usize = 4096;
+
+static MANIFEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Stable 64-hex-character SHA-256 fingerprint identifying one compiled
 /// `(model, static shape profile, plugin EP)` artifact.
-#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+///
+/// Validated at every construction and deserialization boundary so a malformed
+/// manifest can never smuggle path separators or traversal segments into the
+/// cache root.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct EpContextCacheKey {
     hex: String,
 }
@@ -41,8 +46,38 @@ impl EpContextCacheKey {
         &self.hex
     }
 
-    pub fn from_hex(hex: impl Into<String>) -> Self {
-        Self { hex: hex.into() }
+    /// Parse and validate a 64-character hexadecimal SHA-256 cache key.
+    pub fn from_hex(hex: impl AsRef<str>) -> Result<Self> {
+        let raw = hex.as_ref();
+        if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(SessionError::Internal(format!(
+                "invalid EPContextCacheKey {raw:?}: expected exactly 64 hexadecimal characters; reject malformed or untrusted cache manifest keys"
+            )));
+        }
+        Ok(Self {
+            hex: raw.to_ascii_lowercase(),
+        })
+    }
+}
+
+impl Serialize for EpContextCacheKey {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Repr<'a> {
+            hex: &'a str,
+        }
+        Repr { hex: &self.hex }.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for EpContextCacheKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Repr {
+            hex: String,
+        }
+        let repr = Repr::deserialize(deserializer)?;
+        Self::from_hex(&repr.hex).map_err(serde::de::Error::custom)
     }
 }
 
@@ -115,26 +150,6 @@ impl EpContextGroupManifest {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-struct VerifiedExternalDigestEntry {
-    file_len: u64,
-    mtime_nanos: u128,
-    offset: usize,
-    length: usize,
-    dtype_onnx: i32,
-    dims: Vec<usize>,
-    anchor_sha256_hex: String,
-    full_digest_hex: String,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-struct WeightDigestIndex {
-    schema_version: u32,
-    /// Keyed by `"{canonical_path}|{offset}|{length}|{dtype_onnx}"`.
-    #[serde(default)]
-    entries: BTreeMap<String, VerifiedExternalDigestEntry>,
-}
-
 fn encode_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -142,18 +157,6 @@ fn encode_hex(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{b:02x}");
     }
     out
-}
-
-fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
-    if hex.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (idx, pair) in hex.as_bytes().chunks_exact(2).enumerate() {
-        let s = std::str::from_utf8(pair).ok()?;
-        out[idx] = u8::from_str_radix(s, 16).ok()?;
-    }
-    Some(out)
 }
 
 fn sanitize_group_filename(group_id: &str) -> String {
@@ -173,8 +176,11 @@ fn sanitize_group_filename(group_id: &str) -> String {
     }
 }
 
+/// Write `json` to a unique temporary sibling file and atomically replace `path`.
+/// Caller must hold the manifest lock when performing read-merge-write updates.
 fn atomic_write_json(path: &Path, json: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
         std::fs::create_dir_all(parent).map_err(|e| {
             SessionError::Internal(format!(
                 "failed to create EPContext cache directory '{}': {e}",
@@ -182,84 +188,70 @@ fn atomic_write_json(path: &Path, json: &str) -> Result<()> {
             ))
         })?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("manifest");
+    let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
+    let tmp = match parent {
+        Some(p) => p.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    };
     std::fs::write(&tmp, json).map_err(|e| {
         SessionError::Internal(format!(
             "failed to write temporary EPContext cache file '{}': {e}",
             tmp.display()
         ))
     })?;
-    // Replace destination atomically; on Windows remove target first if present.
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(path);
-        std::fs::rename(&tmp, path).map_err(|e2| {
-            let _ = std::fs::remove_file(&tmp);
-            SessionError::Internal(format!(
-                "failed to commit EPContext cache file '{}': {err}; retry error: {e2}",
-                path.display()
-            ))
-        })?;
+    if let Err(err) = replace_file_atomically(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(SessionError::Internal(format!(
+            "failed to commit EPContext cache file '{}': {err}",
+            path.display()
+        )));
     }
     Ok(())
 }
 
-/// Fast 3-point anchor SHA-256 over the first, middle, and last 4 KiB of an
-/// external weight span (reads at most 12 KiB instead of gigabytes).
-fn compute_external_span_anchor(path: &Path, offset: usize, length: usize) -> Option<String> {
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut h = Sha256::new();
-    h.update(b"nxrt-anchor-v1");
-    h.update((offset as u64).to_le_bytes());
-    h.update((length as u64).to_le_bytes());
+#[cfg(unix)]
+fn replace_file_atomically(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::rename(tmp, dst)
+}
 
-    let mut buf = vec![0u8; ANCHOR_SAMPLE_BYTES];
-    let read_window = |file: &mut std::fs::File,
-                       start: u64,
-                       len: usize,
-                       buf: &mut [u8],
-                       h: &mut Sha256|
-     -> Option<()> {
-        if len == 0 {
-            return Some(());
-        }
-        file.seek(SeekFrom::Start(start)).ok()?;
-        let n = len.min(buf.len());
-        file.read_exact(&mut buf[..n]).ok()?;
-        h.update(&buf[..n]);
-        Some(())
-    };
-
-    if length <= ANCHOR_SAMPLE_BYTES * 3 {
-        // Small span: read the entire span directly into the anchor.
-        let mut small = vec![0u8; length];
-        file.seek(SeekFrom::Start(offset as u64)).ok()?;
-        file.read_exact(&mut small).ok()?;
-        h.update(&small);
-    } else {
-        let head = offset as u64;
-        let mid = (offset + (length / 2).saturating_sub(ANCHOR_SAMPLE_BYTES / 2)) as u64;
-        let tail = (offset + length - ANCHOR_SAMPLE_BYTES) as u64;
-        read_window(&mut file, head, ANCHOR_SAMPLE_BYTES, &mut buf, &mut h)?;
-        read_window(&mut file, mid, ANCHOR_SAMPLE_BYTES, &mut buf, &mut h)?;
-        read_window(&mut file, tail, ANCHOR_SAMPLE_BYTES, &mut buf, &mut h)?;
+#[cfg(windows)]
+fn replace_file_atomically(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    // On Windows, MoveFileExW with MOVEFILE_REPLACE_EXISTING replaces `dst`
+    // atomically without unlinking `dst` on failure.
+    use std::os::windows::ffi::OsStrExt;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    unsafe extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
     }
-
-    Some(encode_hex(&h.finalize()))
+    let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
-fn digest_index_entry_key(path: &Path, offset: usize, length: usize, dtype_onnx: i32) -> String {
-    format!("{}|{offset}|{length}|{dtype_onnx}", path.display())
-}
-
-fn file_stat_identity(path: &Path) -> Option<(u64, u128)> {
-    let meta = std::fs::metadata(path).ok()?;
-    let mtime_nanos = meta
-        .modified()
-        .ok()?
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_nanos();
-    Some((meta.len(), mtime_nanos))
+#[cfg(not(any(unix, windows)))]
+fn replace_file_atomically(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::rename(tmp, dst)
 }
 
 /// On-disk file paths for one cache entry.
@@ -362,11 +354,6 @@ impl EpContextDiskCache {
         self.root.join(sanitize_group_filename(group_id))
     }
 
-    /// Path to the persistent verified external-weight digest index.
-    pub fn weight_digest_index_path(&self) -> PathBuf {
-        self.root.join("weight_digests.json")
-    }
-
     /// Load an existing group manifest from disk, or `Ok(None)` if none exists yet.
     pub fn load_group_manifest(&self, group_id: &str) -> Result<Option<EpContextGroupManifest>> {
         let path = self.group_manifest_path(group_id);
@@ -390,12 +377,48 @@ impl EpContextDiskCache {
 
     /// Incrementally register a compiled profile in `group_id`'s manifest
     /// without invalidating previously cached sibling profiles.
+    ///
+    /// Serializes the full read-merge-write transaction across both threads
+    /// (in-process mutex) and processes (advisory lock on `<manifest>.lock`) so
+    /// concurrent session builds never overwrite each other's profiles.
     pub fn register_group_profile(
         &self,
         group_id: &str,
         profile: EpContextProfileEntry,
         shared_context_blob_path: Option<PathBuf>,
     ) -> Result<EpContextGroupManifest> {
+        let manifest_path = self.group_manifest_path(group_id);
+        if let Some(parent) = manifest_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                SessionError::Internal(format!(
+                    "failed to create EPContext cache directory '{}': {e}",
+                    parent.display()
+                ))
+            })?;
+        }
+        let _in_proc_guard = MANIFEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lock_os = manifest_path.as_os_str().to_os_string();
+        lock_os.push(".lock");
+        let lock_path = PathBuf::from(lock_os);
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| {
+                SessionError::Internal(format!(
+                    "failed to open EPContext group manifest lock '{}': {e}",
+                    lock_path.display()
+                ))
+            })?;
+        lock_file.lock().map_err(|e| {
+            SessionError::Internal(format!(
+                "failed to acquire exclusive lock on EPContext group manifest '{}': {e}",
+                lock_path.display()
+            ))
+        })?;
+
         let mut manifest = self
             .load_group_manifest(group_id)?
             .unwrap_or_else(|| EpContextGroupManifest::new(group_id));
@@ -408,7 +431,9 @@ impl EpContextDiskCache {
                 "failed to serialize EPContext group manifest for '{group_id}': {e}"
             ))
         })?;
-        atomic_write_json(&self.group_manifest_path(group_id), &json)?;
+        let commit_res = atomic_write_json(&manifest_path, &json);
+        let _ = lock_file.unlock();
+        commit_res?;
         Ok(manifest)
     }
 
@@ -438,45 +463,20 @@ impl EpContextDiskCache {
         )))
     }
 
-    /// Compute the deterministic model fingerprint using `WeightStore`'s
-    /// in-memory verified digest cache plus this disk cache's persistent
-    /// `weight_digests.json` index so warm reloads skip full multi-GB raw
-    /// external-file re-hashing whenever file size, mtime, and 3-point anchor
-    /// bytes match. Any mismatch transparently falls back to full SHA-256.
-    pub fn compute_fingerprint_fast(
+    /// Compute the deterministic model fingerprint using exact verified SHA-256
+    /// content digests cached on `WeightStore` and `shared_group` (keyed by
+    /// immutable process-unique external mapping IDs and live `Arc<TensorData>`
+    /// owners). Never reopens pathnames or substitutes partial-window heuristics,
+    /// eliminating TOCTOU and silent collision risks while skipping redundant
+    /// multi-GB re-hashing across sibling sessions and warm profile builds.
+    pub fn compute_fingerprint_with_group(
         &self,
         graph: &Graph,
         weights: &WeightStore,
         plugin: &NativePluginSpec,
+        shared_group: Option<&SharedWeightGroup>,
     ) -> Result<EpContextCacheKey> {
-        let index_path = self.weight_digest_index_path();
-        let mut index = if index_path.is_file() {
-            std::fs::read_to_string(&index_path)
-                .ok()
-                .and_then(|s| serde_json::from_str::<WeightDigestIndex>(&s).ok())
-                .filter(|idx| idx.schema_version == DIGEST_INDEX_SCHEMA_VERSION)
-                .unwrap_or_else(|| WeightDigestIndex {
-                    schema_version: DIGEST_INDEX_SCHEMA_VERSION,
-                    entries: BTreeMap::new(),
-                })
-        } else {
-            WeightDigestIndex {
-                schema_version: DIGEST_INDEX_SCHEMA_VERSION,
-                entries: BTreeMap::new(),
-            }
-        };
-
-        let mut dirty = false;
-        let key = compute_model_fingerprint_inner(
-            graph,
-            weights,
-            plugin,
-            Some((&mut index, &mut dirty)),
-        )?;
-        if dirty && let Ok(json) = serde_json::to_string_pretty(&index) {
-            let _ = atomic_write_json(&index_path, &json);
-        }
-        Ok(key)
+        compute_model_fingerprint_inner(graph, weights, plugin, shared_group)
     }
 }
 
@@ -507,55 +507,35 @@ fn resolve_weight_digest(
     name: &str,
     weight: &WeightRef,
     weights: &WeightStore,
-    mut fast_index: Option<(&mut WeightDigestIndex, &mut bool)>,
+    shared_group: Option<&SharedWeightGroup>,
 ) -> Result<[u8; 32]> {
     if matches!(weight, WeightRef::Unresolved { .. }) {
         return Err(SessionError::Internal(format!(
             "cannot fingerprint unresolved initializer '{name}'; bind external weights before computing EPContext cache key"
         )));
     }
-    if let (WeightRef::External { dtype, dims, .. }, Some((index, dirty))) =
-        (weight, fast_index.as_mut())
-        && let Some((canonical_path, offset, length)) = weights.external_backing_location(weight)
-        && let Some((file_len, mtime_nanos)) = file_stat_identity(&canonical_path)
-        && let Some(anchor_hex) = compute_external_span_anchor(&canonical_path, offset, length)
+    if let (Some(group), WeightRef::External { dims, .. }) = (shared_group, weight)
+        && let Some((mapping_id, offset, length, dtype_onnx)) = weights.external_mapping_key(weight)
     {
-        let entry_key = digest_index_entry_key(&canonical_path, offset, length, dtype.to_onnx());
-        if let Some(cached) = index.entries.get(&entry_key)
-            && cached.file_len == file_len
-            && cached.mtime_nanos == mtime_nanos
-            && cached.offset == offset
-            && cached.length == length
-            && cached.dtype_onnx == dtype.to_onnx()
-            && cached.dims == *dims
-            && cached.anchor_sha256_hex == anchor_hex
-            && let Some(digest) = decode_hex_32(&cached.full_digest_hex)
+        if let Some(wid) = group.cached_mapping_digest(mapping_id, offset, length, dtype_onnx, dims)
         {
+            let digest = *wid.as_bytes();
             weights.record_verified_external_digest(weight, digest);
             return Ok(digest);
         }
-
-        // Cache miss or changed file/anchor: compute exact full SHA-256 and
-        // record it in both WeightStore and the persistent digest index.
         let digest = weights.content_digest(weight).ok_or_else(|| {
             SessionError::Internal(format!(
                 "cannot fingerprint unbound external initializer '{name}'; bind external weights before computing EPContext cache key"
             ))
         })?;
-        index.entries.insert(
-            entry_key,
-            VerifiedExternalDigestEntry {
-                file_len,
-                mtime_nanos,
-                offset,
-                length,
-                dtype_onnx: dtype.to_onnx(),
-                dims: dims.clone(),
-                anchor_sha256_hex: anchor_hex,
-                full_digest_hex: encode_hex(&digest),
-            },
+        group.record_mapping_digest(
+            mapping_id,
+            offset,
+            length,
+            dtype_onnx,
+            dims.clone(),
+            WeightId::from_digest(digest),
         );
-        **dirty = true;
         return Ok(digest);
     }
 
@@ -580,7 +560,7 @@ fn hash_attr(
     h: &mut Sha256,
     attr: &Attribute,
     weights: &WeightStore,
-    fast_index: &mut Option<(&mut WeightDigestIndex, &mut bool)>,
+    shared_group: Option<&SharedWeightGroup>,
 ) -> Result<()> {
     match attr {
         Attribute::Int(v) => {
@@ -622,13 +602,13 @@ fn hash_attr(
         }
         Attribute::Graph(sub) => {
             h.update([8u8]);
-            hash_graph_body(h, sub, weights, fast_index)?;
+            hash_graph_body(h, sub, weights, shared_group)?;
         }
         Attribute::Graphs(subs) => {
             h.update([9u8]);
             h.update((subs.len() as u64).to_le_bytes());
             for sub in subs {
-                hash_graph_body(h, sub, weights, fast_index)?;
+                hash_graph_body(h, sub, weights, shared_group)?;
             }
         }
         _ => {
@@ -679,7 +659,7 @@ fn hash_graph_body(
     h: &mut Sha256,
     graph: &Graph,
     weights: &WeightStore,
-    fast_index: &mut Option<(&mut WeightDigestIndex, &mut bool)>,
+    shared_group: Option<&SharedWeightGroup>,
 ) -> Result<()> {
     // 1. IR version, model metadata properties, & opset imports (sorted).
     h.update(graph.ir_version.unwrap_or(0).to_le_bytes());
@@ -742,7 +722,7 @@ fn hash_graph_body(
         h.update((attrs.len() as u64).to_le_bytes());
         for (k, v) in attrs {
             hash_str(h, k);
-            hash_attr(h, v, weights, fast_index)?;
+            hash_attr(h, v, weights, shared_group)?;
         }
         let mut subs: Vec<(&onnx_runtime_ir::GraphAttribute, &Graph)> = graph
             .subgraphs()
@@ -754,7 +734,7 @@ fn hash_graph_body(
         for (loc, sub) in subs {
             hash_str(h, &loc.name);
             h.update(loc.index.map_or(u64::MAX, |i| i as u64).to_le_bytes());
-            hash_graph_body(h, sub, weights, fast_index)?;
+            hash_graph_body(h, sub, weights, shared_group)?;
         }
     }
 
@@ -794,14 +774,12 @@ fn hash_graph_body(
             }
             WeightRef::Inline(_) => {
                 h.update([1u8]);
-                let fast_ref = fast_index.as_mut().map(|(idx, d)| (&mut **idx, &mut **d));
-                let digest = resolve_weight_digest(&name, weight, weights, fast_ref)?;
+                let digest = resolve_weight_digest(&name, weight, weights, shared_group)?;
                 h.update(digest);
             }
             WeightRef::External { .. } => {
                 h.update([2u8]);
-                let fast_ref = fast_index.as_mut().map(|(idx, d)| (&mut **idx, &mut **d));
-                let digest = resolve_weight_digest(&name, weight, weights, fast_ref)?;
+                let digest = resolve_weight_digest(&name, weight, weights, shared_group)?;
                 h.update(digest);
             }
             WeightRef::Unresolved { .. } => {
@@ -833,12 +811,12 @@ fn compute_model_fingerprint_inner(
     graph: &Graph,
     weights: &WeightStore,
     plugin: &NativePluginSpec,
-    mut fast_index: Option<(&mut WeightDigestIndex, &mut bool)>,
+    shared_group: Option<&SharedWeightGroup>,
 ) -> Result<EpContextCacheKey> {
     let mut h = Sha256::new();
     h.update(CACHE_SCHEMA_TAG);
 
-    hash_graph_body(&mut h, graph, weights, &mut fast_index)?;
+    hash_graph_body(&mut h, graph, weights, shared_group)?;
 
     // Target plugin identity & effective options (excluding ep.context_*).
     hash_str(&mut h, plugin.provider_name());
@@ -1121,7 +1099,18 @@ mod tests {
     }
 
     #[test]
-    fn fast_fingerprint_reuses_verified_external_digest_and_invalidates_on_change() {
+    fn cache_key_rejects_malformed_or_traversal_hex_on_parse_and_deserialization() {
+        assert!(EpContextCacheKey::from_hex("../escape").is_err());
+        assert!(EpContextCacheKey::from_hex("z".repeat(64)).is_err());
+        assert!(EpContextCacheKey::from_hex("a/b").is_err());
+        let bad_json = r#"{"hex":"../../etc/passwd"}"#;
+        assert!(serde_json::from_str::<EpContextCacheKey>(bad_json).is_err());
+        let ok = EpContextCacheKey::from_hex("A".repeat(64)).unwrap();
+        assert_eq!(ok.as_str(), "a".repeat(64));
+    }
+
+    #[test]
+    fn verified_mapping_digest_cache_handles_sibling_reuse_and_live_replacement_safely() {
         let dir = std::env::temp_dir().join(format!(
             "nxrt-epctx-fast-digest-test-{}",
             std::process::id()
@@ -1164,34 +1153,116 @@ mod tests {
 
         let cache = EpContextDiskCache::new(&dir);
         let spec = make_spec(&[]);
+        let group = SharedWeightGroup::new("digest-sharing-group");
 
-        // Cold run populates both WeightStore digest cache and disk weight_digests.json.
+        // 1. Cold run computes exact SHA-256 and caches it on both WeightStore
+        //    and SharedWeightGroup keyed by immutable mapping_id.
         let (g1, store1) = build_ext_graph(&ext_path);
         let k_strict = compute_model_fingerprint(&g1, &store1, &spec).unwrap();
-        let k_fast_cold = cache.compute_fingerprint_fast(&g1, &store1, &spec).unwrap();
-        assert_eq!(k_strict, k_fast_cold);
-        assert!(cache.weight_digest_index_path().is_file());
+        let k_group1 = cache
+            .compute_fingerprint_with_group(&g1, &store1, &spec, Some(&group))
+            .unwrap();
+        assert_eq!(k_strict, k_group1);
         assert_eq!(store1.cached_digest_count(), 1);
 
-        // Warm reload with brand-new WeightStore reuses verified disk digest index.
-        let (g2, store2) = build_ext_graph(&ext_path);
-        assert_eq!(store2.cached_digest_count(), 0);
-        let k_fast_warm = cache.compute_fingerprint_fast(&g2, &store2, &spec).unwrap();
-        assert_eq!(k_fast_warm, k_strict);
-        assert_eq!(store2.cached_digest_count(), 1);
-        drop((g1, store1, g2, store2));
+        // 2. Sibling store sharing the exact same admitted Arc<MappedFile> reuses
+        //    the verified digest without re-hashing!
+        let mut store_sib = WeightStore::new();
+        store_sib.seed_shared_external_mappings_from(&store1);
+        let k_sib = cache
+            .compute_fingerprint_with_group(&g1, &store_sib, &spec, Some(&group))
+            .unwrap();
+        assert_eq!(k_sib, k_strict);
+        assert_eq!(store_sib.cached_digest_count(), 1);
 
-        // Mutate the middle anchor of the external file -> digest index invalidates!
-        payload[payload_len / 2] ^= 0xFF;
+        // 3. Even if the pathname on disk is replaced while `store1` is live,
+        //    and a single interior byte outside any head/mid/tail window changes,
+        //    a fresh mapping MUST produce a distinct fingerprint (zero TOCTOU /
+        //    zero anchor collision!).
+        payload[10_001] ^= 0x01;
         std::fs::write(&ext_path, &payload).unwrap();
-        let (g3, store3) = build_ext_graph(&ext_path);
-        let k_after_mutation = cache.compute_fingerprint_fast(&g3, &store3, &spec).unwrap();
+        let (g2, store2) = build_ext_graph(&ext_path);
+        let k_after_interior_edit = cache
+            .compute_fingerprint_with_group(&g2, &store2, &spec, Some(&group))
+            .unwrap();
         assert_ne!(
-            k_after_mutation, k_strict,
-            "modifying external weight anchor bytes must invalidate fast digest cache"
+            k_after_interior_edit, k_strict,
+            "interior single-byte edit on new mapping must never collide"
         );
-        drop((g3, store3));
+        // Live original mapping still hashes its own exact admitted bytes.
+        let k_live_orig = cache
+            .compute_fingerprint_with_group(&g1, &store1, &spec, Some(&group))
+            .unwrap();
+        assert_eq!(k_live_orig, k_strict);
+        drop((g1, store1, store_sib, g2, store2));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn distinct_string_initializers_produce_distinct_weight_ids() {
+        let make_str_graph = |s: &[u8]| {
+            let mut g = Graph::new();
+            g.set_opset_import("", 21);
+            let v = g.create_named_value("tok", DataType::String, static_shape([1]));
+            let mut td = TensorData::from_raw(DataType::String, vec![1], Vec::new());
+            td.strings = Arc::new(vec![s.to_vec()]);
+            g.set_initializer(v, WeightRef::Inline(Arc::new(td)));
+            g.add_output(v);
+            g
+        };
+        let store = WeightStore::new();
+        let ids_a = collect_graph_weight_ids(&make_str_graph(b"alpha"), &store).unwrap();
+        let ids_b = collect_graph_weight_ids(&make_str_graph(b"bravo"), &store).unwrap();
+        assert_ne!(
+            ids_a, ids_b,
+            "same-shaped string initializers with distinct payloads must have distinct WeightIds"
+        );
+    }
+
+    #[test]
+    fn concurrent_group_manifest_updates_preserve_all_profiles() {
+        let dir = std::env::temp_dir().join(format!(
+            "nxrt-epctx-concurrent-manifest-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let workers: Vec<_> = (0..8)
+            .map(|i| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    let cache = EpContextDiskCache::new(&dir);
+                    let key = EpContextCacheKey::from_hex(format!("{i:064x}")).unwrap();
+                    let entry = cache.entry(&key);
+                    cache
+                        .register_group_profile(
+                            "concurrent-group",
+                            EpContextProfileEntry {
+                                profile_name: format!("profile-{i}"),
+                                cache_key: key,
+                                ctx_onnx_path: entry.ctx_onnx_path,
+                                compat_path: entry.compat_path,
+                                plugin_provider: "TestEp".into(),
+                                weight_ids: vec![format!("{i:064x}")],
+                                added_at_unix_secs: i as u64,
+                            },
+                            None,
+                        )
+                        .unwrap();
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+        let cache = EpContextDiskCache::new(&dir);
+        let manifest = cache
+            .load_group_manifest("concurrent-group")
+            .unwrap()
+            .unwrap();
+        assert_eq!(manifest.profiles.len(), 8);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -138,6 +138,33 @@ impl RegionSelector {
         }
     }
 
+    fn validate_against_graph(&self, graph: &Graph) -> Result<()> {
+        match self {
+            Self::Nodes(ids) => {
+                for &nid in ids {
+                    if graph.try_node(nid).is_none() {
+                        return Err(SessionError::Internal(format!(
+                            "PlacementControl::pin_region({}) references stale or missing node#{}; select live NodeIds from the current graph revision",
+                            self.describe(),
+                            nid.0
+                        )));
+                    }
+                }
+            }
+            Self::ValueRegion(vid) => {
+                if graph.try_value(*vid).is_none() {
+                    return Err(SessionError::Internal(format!(
+                        "PlacementControl::pin_region({}) references stale or missing value#{}; select live ValueIds from the current graph revision",
+                        self.describe(),
+                        vid.0
+                    )));
+                }
+            }
+            Self::TopologicalSlice { .. } | Self::Workload(_) => {}
+        }
+        Ok(())
+    }
+
     fn matches(
         &self,
         graph: &Graph,
@@ -148,7 +175,10 @@ impl RegionSelector {
         match self {
             Self::Nodes(ids) => ids.contains(&node_id),
             Self::ValueRegion(vid) => {
-                let is_producer = graph.value(*vid).producer() == Some(node_id);
+                let Some(val) = graph.try_value(*vid) else {
+                    return false;
+                };
+                let is_producer = val.producer() == Some(node_id);
                 let is_consumer = graph
                     .node(node_id)
                     .inputs()
@@ -588,32 +618,52 @@ struct NodeDecision {
 impl PlacementPlanner {
     /// Create a planner over an ordered set of candidate EPs (front = highest
     /// default priority when calibrated costs are absent or tied).
+    ///
+    /// Each candidate keeps its own [`EpHardwareProfile`] so multiple EPs on
+    /// the same physical [`DeviceKey`] never clobber one another's calibration.
     pub fn new(candidates: Vec<EpCandidate>) -> Self {
-        let mut cost_model = PlacementCostModel::new();
-        for cand in &candidates {
-            let key = DeviceKey::from(cand.provider.device_id());
-            cost_model.set_hardware_profile(key, cand.hardware_profile.clone());
-        }
         Self {
             candidates,
-            cost_model,
+            cost_model: PlacementCostModel::new(),
             control: PlacementControl::default(),
         }
     }
 
-    /// Supply a calibrated [`PlacementCostModel`] (rates + transfer matrix).
-    /// Hardware profiles attached to candidates are preserved if absent from
-    /// `model`, while calibrated rates from `model` take precedence.
+    /// Supply a calibrated [`PlacementCostModel`] (device-wide default rates +
+    /// cross-device transfer matrix). A candidate's own calibrated rates take
+    /// precedence over device-wide defaults when both are present.
     #[must_use]
-    pub fn with_cost_model(mut self, mut model: PlacementCostModel) -> Self {
-        for cand in &self.candidates {
-            let key = DeviceKey::from(cand.provider.device_id());
-            if model.device_profile(&key).is_none() {
-                model.set_hardware_profile(key, cand.hardware_profile.clone());
-            }
-        }
+    pub fn with_cost_model(mut self, model: PlacementCostModel) -> Self {
         self.cost_model = model;
         self
+    }
+
+    /// Resolve the effective [`onnx_runtime_cost_model::DeviceProfile`] for one
+    /// candidate EP without cross-candidate overwriting on shared physical devices.
+    fn effective_device_profile<'a>(
+        &'a self,
+        cand: &'a EpCandidate,
+    ) -> &'a onnx_runtime_cost_model::DeviceProfile {
+        if cand
+            .hardware_profile
+            .device_profile
+            .memory_bandwidth
+            .is_known()
+            || cand
+                .hardware_profile
+                .device_profile
+                .compute_throughput
+                .is_known()
+        {
+            &cand.hardware_profile.device_profile
+        } else if let Some(dev_prof) = self
+            .cost_model
+            .device_profile(&DeviceKey::from(cand.provider.device_id()))
+        {
+            dev_prof
+        } else {
+            &cand.hardware_profile.device_profile
+        }
     }
 
     /// Constrain every candidate EP's budget using live available bytes from
@@ -741,6 +791,9 @@ impl PlacementPlanner {
 
         // Legalize model-local function fallbacks via the shared hetero path.
         let (planned_graph, legalized) = legalize_for_placement(graph, &provider_slots, limits)?;
+        for (selector, _) in &active_pins {
+            selector.validate_against_graph(&planned_graph)?;
+        }
         let topo_order = planned_graph.topological_order()?;
 
         // Precompute whole-graph structural workload analysis ONCE via shared
@@ -967,10 +1020,12 @@ impl PlacementPlanner {
                     all_calibrated = false;
                 }
                 let ridge = analysis.structure.compute_dtype.and_then(|dt| {
-                    cand.hardware_profile.ridge_point_flops_per_byte(
-                        dt,
-                        cand.hardware_profile.effective_parallelism(),
-                    )
+                    let eff = self.effective_device_profile(cand);
+                    let bw = eff
+                        .memory_bandwidth
+                        .at_parallelism(cand.hardware_profile.effective_parallelism())?;
+                    let tp = eff.compute_throughput.get(dt)?;
+                    (bw > 0.0 && tp > 0.0).then_some(tp / bw)
                 });
                 raw_evals.push((cand, cand_idx, compute_cost, transfer_cost, regime, ridge));
             }
@@ -1243,45 +1298,55 @@ impl PlacementPlanner {
         // Pass 2: enforce per-EP resource budgets with deterministic
         // value-density spilling (lowest benefit-per-byte spills first).
         let mut spilled_nodes: HashMap<NodeId, (EpId, u64, u64)> = HashMap::new();
-        let compute_ep_footprint =
-            |ep: EpId, decisions: &HashMap<NodeId, NodeDecision>| -> (u64, u64, u64) {
-                let cand = self.candidates.iter().find(|c| c.ep == ep).unwrap();
-                let mut seen_inits: BTreeSet<ValueId> = BTreeSet::new();
-                let mut weight_bytes = 0u64;
-                let mut peak_activation_bytes = 0u64;
-                let mut shared_saved = 0u64;
+        let compute_ep_footprint = |ep: EpId,
+                                    decisions: &HashMap<NodeId, NodeDecision>,
+                                    trial_add: Option<NodeId>|
+         -> (u64, u64, u64) {
+            let cand = self.candidates.iter().find(|c| c.ep == ep).unwrap();
+            let mut seen_inits: BTreeSet<ValueId> = BTreeSet::new();
+            let mut weight_bytes = 0u64;
+            let mut peak_activation_bytes = 0u64;
+            let mut shared_saved = 0u64;
 
-                for (&nid, dec) in decisions {
-                    if dec.ep != ep {
-                        continue;
-                    }
-                    let analysis = &analyses[&nid];
-                    peak_activation_bytes =
-                        peak_activation_bytes.max(analysis.structure.activation_bytes);
-                    for &iv in &analysis.initializer_values {
-                        if seen_inits.insert(iv) {
-                            weight_bytes = weight_bytes
-                                .saturating_add(init_byte_sizes.get(&iv).copied().unwrap_or(0));
-                        }
+            let mut account_node = |nid: NodeId| {
+                let analysis = &analyses[&nid];
+                peak_activation_bytes =
+                    peak_activation_bytes.max(analysis.structure.activation_bytes);
+                for &iv in &analysis.initializer_values {
+                    if seen_inits.insert(iv) {
+                        weight_bytes = weight_bytes
+                            .saturating_add(init_byte_sizes.get(&iv).copied().unwrap_or(0));
                     }
                 }
-                if let Some(group) = &self.control.shared_weight_group {
-                    let ns = cand.provider.shared_weight_namespace();
-                    let wids: Vec<WeightId> = seen_inits
-                        .iter()
-                        .filter_map(|v| init_weight_ids.get(v).copied())
-                        .collect();
-                    shared_saved = group
-                        .resident_weight_bytes_for_namespace(&ns, &wids)
-                        .min(weight_bytes);
-                }
-                let net_weights = weight_bytes.saturating_sub(shared_saved);
-                (
-                    net_weights.saturating_add(peak_activation_bytes),
-                    net_weights,
-                    shared_saved,
-                )
             };
+
+            for (&nid, dec) in decisions {
+                if dec.ep == ep {
+                    account_node(nid);
+                }
+            }
+            if let Some(extra_nid) = trial_add
+                && decisions.get(&extra_nid).is_none_or(|d| d.ep != ep)
+            {
+                account_node(extra_nid);
+            }
+            if let Some(group) = &self.control.shared_weight_group {
+                let ns = cand.provider.shared_weight_namespace();
+                let wids: Vec<WeightId> = seen_inits
+                    .iter()
+                    .filter_map(|v| init_weight_ids.get(v).copied())
+                    .collect();
+                shared_saved = group
+                    .resident_weight_bytes_for_namespace(&ns, &wids)
+                    .min(weight_bytes);
+            }
+            let net_weights = weight_bytes.saturating_sub(shared_saved);
+            (
+                net_weights.saturating_add(peak_activation_bytes),
+                net_weights,
+                shared_saved,
+            )
+        };
 
         // Iterate until every bounded EP fits within its budget.
         let max_spill_iters = topo_order.len().saturating_mul(self.candidates.len()) + 1;
@@ -1291,7 +1356,7 @@ impl PlacementPlanner {
                 let Some(budget) = effective_budgets.get(&cand.ep).copied().flatten() else {
                     continue;
                 };
-                let (total_used, _, _) = compute_ep_footprint(cand.ep, &decisions);
+                let (total_used, _, _) = compute_ep_footprint(cand.ep, &decisions, None);
                 if total_used <= budget {
                     continue;
                 }
@@ -1315,19 +1380,21 @@ impl PlacementPlanner {
                     let analysis = &analyses[&nid];
                     let (node_bytes, _) = node_incremental_bytes(cand, analysis);
 
-                    // Find the best alternative EP that has enough budget room.
+                    // Evaluate trial-move footprint on `alt_ep` using the exact
+                    // same initializer-deduplicating + peak-activation formula
+                    // as final accounting so destinations already holding the
+                    // weight are never spuriously rejected.
                     let best_fallback = dec.ranked_alternatives.iter().find_map(
                         |&(alt_ep, alt_score, alt_comp, alt_reg)| {
                             if alt_ep == cand.ep {
                                 return None;
                             }
-                            let alt_cand = self.candidates.iter().find(|c| c.ep == alt_ep)?;
                             if let Some(alt_budget) =
                                 effective_budgets.get(&alt_ep).copied().flatten()
                             {
-                                let (alt_used, _, _) = compute_ep_footprint(alt_ep, &decisions);
-                                let (alt_add, _) = node_incremental_bytes(alt_cand, analysis);
-                                if alt_used.saturating_add(alt_add) > alt_budget {
+                                let (trial_total, _, _) =
+                                    compute_ep_footprint(alt_ep, &decisions, Some(nid));
+                                if trial_total > alt_budget {
                                     return None;
                                 }
                             }
@@ -1578,7 +1645,7 @@ impl PlacementPlanner {
             .iter()
             .map(|cand| {
                 let (total_assigned, net_weights, shared_saved) =
-                    compute_ep_footprint(cand.ep, &decisions);
+                    compute_ep_footprint(cand.ep, &decisions, None);
                 let act = total_assigned.saturating_sub(net_weights);
                 EpResourceSummary {
                     ep: cand.ep,
@@ -1614,11 +1681,13 @@ impl PlacementPlanner {
         analysis: &NodeWorkloadAnalysis,
         value_producer_ep: &HashMap<ValueId, EpId>,
     ) -> (Option<Cost>, Option<Cost>, RooflineRegime) {
-        let dst_key = DeviceKey::from(cand.provider.device_id());
         let par = cand.hardware_profile.effective_parallelism();
-        let detailed = self
-            .cost_model
-            .op_cost_detailed(&analysis.structure, &dst_key, par);
+        let eff_profile = self.effective_device_profile(cand);
+        let detailed = PlacementCostModel::op_cost_detailed_with_profile(
+            &analysis.structure,
+            eff_profile,
+            par,
+        );
         let (compute_cost, regime) = match detailed {
             Some(est) => (Some(est.cost), est.regime),
             None => (None, RooflineRegime::Unknown),
@@ -2206,5 +2275,105 @@ mod tests {
         let p1 = plan.isolate_partition(&g, 1).unwrap();
         assert_eq!(p0.num_nodes(), 3);
         assert_eq!(p1.num_nodes(), 1);
+    }
+
+    #[test]
+    fn stale_value_region_selector_fails_closed_without_panicking() {
+        let (candidates, model) = calibrated_accel_and_cpu();
+        let (g, _, _) = make_two_matmul_graph(16, 64, 64);
+        let err = PlacementPlanner::new(candidates)
+            .with_cost_model(model)
+            .with_control(
+                PlacementControl::new()
+                    .pin_region(RegionSelector::ValueRegion(ValueId(9999)), EpId(0)),
+            )
+            .plan(&g, None, &OnnxLoadLimits::default())
+            .expect_err("stale ValueId selector must fail closed instead of panicking");
+        assert!(err.to_string().contains("value#9999"), "{err}");
+    }
+
+    #[test]
+    fn same_device_candidates_preserve_independent_calibration_profiles() {
+        // Two providers on cpu:0 with distinct calibrated rates must NOT
+        // overwrite each other in PlacementPlanner.
+        let mut fast_dp = DeviceProfile::new("fast_cpu");
+        fast_dp.memory_bandwidth = MemoryBandwidth::from_samples([(1, 200.0e9)]);
+        fast_dp.compute_throughput.set(DataType::Float16, 4.0e12);
+        fast_dp.launch_overhead = Some(Duration::from_micros(1));
+
+        let mut slow_dp = DeviceProfile::new("slow_cpu");
+        slow_dp.memory_bandwidth = MemoryBandwidth::from_samples([(1, 20.0e9)]);
+        slow_dp.compute_throughput.set(DataType::Float16, 0.1e12);
+        slow_dp.launch_overhead = Some(Duration::from_micros(10));
+
+        // Put slow first in priority order, fast second; fast must win on cost!
+        let candidates = vec![
+            EpCandidate::new(
+                EpId(0),
+                MockEp::new("slow_cpu", DeviceId::cpu(), &["MatMul"]),
+                EpHardwareProfile::from_device_profile(slow_dp),
+            ),
+            EpCandidate::new(
+                EpId(1),
+                MockEp::new("fast_cpu", DeviceId::cpu(), &["MatMul"]),
+                EpHardwareProfile::from_device_profile(fast_dp),
+            ),
+        ];
+        let (g, n1, n2) = make_two_matmul_graph(64, 128, 128);
+        let plan = PlacementPlanner::new(candidates)
+            .with_control(PlacementControl::new().latency_vs_memory_bias(1.0))
+            .plan(&g, None, &OnnxLoadLimits::default())
+            .unwrap();
+        assert_eq!(plan.heterogeneous.node_placement[&n1], EpId(1));
+        assert_eq!(plan.heterogeneous.node_placement[&n2], EpId(1));
+    }
+
+    #[test]
+    fn spill_admission_reuses_shared_initializer_already_on_destination() {
+        // Two MatMuls sharing the EXACT same 64 KiB weight initializer `w`:
+        // n1 is pinned to EpId(1) (which has a 100 KiB budget: holds `w` 64 KiB + 16 KiB act = 80 KiB).
+        // n2 initially prefers EpId(0) (which only has a 32 KiB budget -> must spill to EpId(1)).
+        // Naive admission would add 80 KiB + 80 KiB = 160 KiB > 100 KiB and reject!
+        // Exact trial-move accounting sees `w` is ALREADY on EpId(1) and activation peak stays 16 KiB
+        // (total 80 KiB <= 100 KiB), so spilling succeeds!
+        let (candidates, model) = calibrated_accel_and_cpu();
+        let mut g = Graph::new();
+        g.set_opset_import("", 21);
+        let x = g.create_named_value("x", DataType::Float16, static_shape([1, 32, 128]));
+        g.add_input(x);
+        let w = g.create_named_value("shared_w", DataType::Float16, static_shape([128, 128]));
+        g.set_initializer(w, zero_weight(DataType::Float16, vec![128, 128])); // 32 KiB
+        let h = g.create_named_value("h", DataType::Float16, static_shape([1, 32, 128]));
+        let n1 = g.insert_node(Node::new(
+            NodeId(0),
+            "MatMul",
+            vec![Some(x), Some(w)],
+            vec![h],
+        ));
+        let y = g.create_named_value("y", DataType::Float16, static_shape([1, 32, 128]));
+        let n2 = g.insert_node(Node::new(
+            NodeId(0),
+            "MatMul",
+            vec![Some(h), Some(w)],
+            vec![y],
+        ));
+        g.add_output(y);
+
+        // w = 32 KiB, each MatMul act = 16 KiB -> total on EpId(1) with BOTH nodes = 48 KiB.
+        // Give EpId(1) 52 KiB budget (< 2 * 48 KiB) and EpId(0) 16 KiB budget (cannot hold w).
+        let plan = PlacementPlanner::new(candidates)
+            .with_cost_model(model)
+            .with_control(
+                PlacementControl::new()
+                    .phase(ExecutionPhase::Prefill { token_count: 32 })
+                    .latency_vs_memory_bias(1.0)
+                    .pin_region(RegionSelector::Nodes(BTreeSet::from([n1])), EpId(1))
+                    .max_device_bytes(EpId(0), 16 * 1024)
+                    .max_device_bytes(EpId(1), 52 * 1024),
+            )
+            .plan(&g, None, &OnnxLoadLimits::default())
+            .unwrap();
+        assert_eq!(plan.heterogeneous.node_placement[&n1], EpId(1));
+        assert_eq!(plan.heterogeneous.node_placement[&n2], EpId(1));
     }
 }

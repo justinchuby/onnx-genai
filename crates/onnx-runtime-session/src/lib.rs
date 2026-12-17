@@ -1447,15 +1447,26 @@ impl SessionBuilder {
                     })
                     .unwrap_or_else(|| "session".to_owned());
                 let guard = std::sync::Arc::new(group.attach_session(label));
+                let mut deduplicated_inline: Vec<(
+                    onnx_runtime_ir::ValueId,
+                    std::sync::Arc<onnx_runtime_ir::TensorData>,
+                )> = Vec::new();
                 for (&vid, wref) in graph.initializers() {
                     if let Some(digest) = weights.content_digest(wref) {
                         let wid = WeightId::from_digest(digest);
                         let byte_len = weights.bytes(wref).map_or(0, |b| b.len());
-                        let host_backing = weights.retained_bytes(wref).map(|tb| {
-                            std::sync::Arc::new(tb)
-                                as std::sync::Arc<dyn std::any::Any + Send + Sync>
-                        });
-                        group.register_weight(
+                        let host_backing: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> =
+                            match wref {
+                                onnx_runtime_ir::WeightRef::Inline(tensor) => {
+                                    Some(std::sync::Arc::clone(tensor)
+                                        as std::sync::Arc<dyn std::any::Any + Send + Sync>)
+                                }
+                                _ => weights.retained_bytes(wref).map(|tb| {
+                                    std::sync::Arc::new(tb)
+                                        as std::sync::Arc<dyn std::any::Any + Send + Sync>
+                                }),
+                            };
+                        let reg = group.register_weight(
                             guard.as_ref(),
                             wid,
                             wref.dtype(),
@@ -1463,8 +1474,24 @@ impl SessionBuilder {
                             byte_len,
                             host_backing,
                         );
-                        let _ = vid;
+                        // Rebind duplicate inline initializers to the group's
+                        // canonical `Arc<TensorData>` so sibling sessions truly
+                        // share one physical host allocation.
+                        if reg.was_deduplicated
+                            && matches!(wref, onnx_runtime_ir::WeightRef::Inline(_))
+                            && let Some(canonical_any) = reg.canonical_backing
+                            && let Ok(canonical_tensor) =
+                                canonical_any.downcast::<onnx_runtime_ir::TensorData>()
+                            && canonical_tensor.dtype == wref.dtype()
+                            && canonical_tensor.dims == wref.dims()
+                        {
+                            deduplicated_inline.push((vid, canonical_tensor));
+                        }
                     }
+                }
+                for (vid, canonical_tensor) in deduplicated_inline {
+                    graph
+                        .set_initializer(vid, onnx_runtime_ir::WeightRef::Inline(canonical_tensor));
                 }
                 Some(guard)
             } else {
@@ -1498,7 +1525,15 @@ impl SessionBuilder {
 
         let mut pending_manifest_profile: Option<(PathBuf, String, EpContextProfileEntry)> = None;
 
+        let plan_allows_primary_plugin_cache = placement_plan.as_ref().is_none_or(|plan| {
+            plan.heterogeneous
+                .node_placement
+                .values()
+                .all(|&ep| ep == onnx_runtime_ep_api::EpId(0))
+        });
+
         if let Some(cache_dir) = self.ep_context_cache_dir.as_deref()
+            && plan_allows_primary_plugin_cache
             && parameter_inputs.is_empty()
             && !graph
                 .nodes()
@@ -1511,7 +1546,12 @@ impl SessionBuilder {
             && plugin.spec().options().get("ep.context_enable") != Some("1")
         {
             let cache = epcontext_cache::EpContextDiskCache::new(cache_dir);
-            let key = cache.compute_fingerprint_fast(&graph, &weights, plugin.spec())?;
+            let key = cache.compute_fingerprint_with_group(
+                &graph,
+                &weights,
+                plugin.spec(),
+                self.weight_sharing_group.as_ref(),
+            )?;
             let lookup = cache.lookup(
                 &key,
                 plugin.library().ok(),
@@ -1519,6 +1559,36 @@ impl SessionBuilder {
                 plugin.spec().device_type(),
                 plugin.spec().profile(),
             );
+            let make_manifest_profile =
+                |target_path: &Path| -> Result<Option<(PathBuf, String, EpContextProfileEntry)>> {
+                    let Some(group) = &self.weight_sharing_group else {
+                        return Ok(None);
+                    };
+                    let profile_name = self
+                        .weight_sharing_profile_name
+                        .clone()
+                        .unwrap_or_else(|| key.as_str()[..16].to_owned());
+                    let weight_ids = epcontext_cache::collect_graph_weight_ids(&graph, &weights)?
+                        .into_iter()
+                        .map(|id| id.to_hex())
+                        .collect();
+                    let now_secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    Ok(Some((
+                        cache_dir.to_path_buf(),
+                        group.group_id().to_owned(),
+                        EpContextProfileEntry {
+                            profile_name,
+                            cache_key: key.clone(),
+                            ctx_onnx_path: target_path.to_path_buf(),
+                            compat_path: epcontext_cache::compat_sidecar_path(target_path),
+                            plugin_provider: plugin.spec().provider_name().to_owned(),
+                            weight_ids,
+                            added_at_unix_secs: now_secs,
+                        },
+                    )))
+                };
             let write_target = match lookup {
                 epcontext_cache::EpContextCacheLookup::Hit(ctx_path) => {
                     if let Ok(reload_ep) = plugin.without_ep_context_dump() {
@@ -1548,7 +1618,18 @@ impl SessionBuilder {
                                 reload_builder.weight_sharing_profile_name(profile_name.clone());
                         }
                         reload_builder.execution_resources = self.execution_resources.clone();
-                        if let Ok(cached_session) = reload_builder.build() {
+                        if let Ok(mut cached_session) = reload_builder.build() {
+                            cached_session.placement_plan = placement_plan;
+                            if let Some((dir, group_id, profile_entry)) =
+                                make_manifest_profile(&ctx_path)?
+                            {
+                                let manifest_cache = epcontext_cache::EpContextDiskCache::new(dir);
+                                manifest_cache.register_group_profile(
+                                    &group_id,
+                                    profile_entry,
+                                    None,
+                                )?;
+                            }
                             return Ok((cached_session, parameter_inputs));
                         }
                     }
@@ -1563,32 +1644,7 @@ impl SessionBuilder {
             if let Some(parent) = write_target.parent().filter(|p| !p.as_os_str().is_empty()) {
                 let _ = std::fs::create_dir_all(parent);
             }
-            if let Some(group) = &self.weight_sharing_group {
-                let profile_name = self
-                    .weight_sharing_profile_name
-                    .clone()
-                    .unwrap_or_else(|| key.as_str()[..16].to_owned());
-                let weight_ids = epcontext_cache::collect_graph_weight_ids(&graph, &weights)?
-                    .into_iter()
-                    .map(|id| id.to_hex())
-                    .collect();
-                let now_secs = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs());
-                pending_manifest_profile = Some((
-                    cache_dir.to_path_buf(),
-                    group.group_id().to_owned(),
-                    EpContextProfileEntry {
-                        profile_name,
-                        cache_key: key,
-                        ctx_onnx_path: write_target.clone(),
-                        compat_path: epcontext_cache::compat_sidecar_path(&write_target),
-                        plugin_provider: plugin.spec().provider_name().to_owned(),
-                        weight_ids,
-                        added_at_unix_secs: now_secs,
-                    },
-                ));
-            }
+            pending_manifest_profile = make_manifest_profile(&write_target)?;
             let dump_ep = plugin
                 .with_ep_context_cache_target(&write_target)
                 .map_err(SessionError::Ep)?;
@@ -1618,7 +1674,7 @@ impl SessionBuilder {
             && profile_entry.ctx_onnx_path.is_file()
         {
             let cache = epcontext_cache::EpContextDiskCache::new(cache_dir);
-            let _ = cache.register_group_profile(&group_id, profile_entry, None);
+            cache.register_group_profile(&group_id, profile_entry, None)?;
         }
         // Packed overlay capabilities are published only after the actual
         // provider has compiled the base without expanding its original matrix.
@@ -2390,6 +2446,7 @@ impl InferenceSession {
                 &load_limits,
                 model_path,
                 shared_weights.clone(),
+                placement_plan.as_ref().map(|p| p.heterogeneous.clone()),
             )?;
             if let Some(span) = span.as_mut() {
                 span.set_args(Args::new().with("cache_entries", exec.cache_stats().entries as u64));
