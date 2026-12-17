@@ -541,10 +541,10 @@ pub(super) fn check_attribute_proto(
         return;
     }
     let populated = [
-        (attribute.f != 0.0, attribute_proto::AttributeType::Float),
-        (attribute.i != 0, attribute_proto::AttributeType::Int),
+        (attribute.f.is_some(), attribute_proto::AttributeType::Float),
+        (attribute.i.is_some(), attribute_proto::AttributeType::Int),
         (
-            !attribute.s.is_empty(),
+            attribute.s.is_some(),
             attribute_proto::AttributeType::String,
         ),
         (

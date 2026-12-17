@@ -266,7 +266,7 @@ impl<'a> Matcher<'a> {
                 AttributeProto {
                     name: "scale".into(),
                     r#type: attribute_proto::AttributeType::Float as i32,
-                    f: scale,
+                    f: Some(scale),
                     ..Default::default()
                 },
             ];
@@ -444,7 +444,7 @@ fn integer(name: &str, value: i64) -> AttributeProto {
     AttributeProto {
         name: name.into(),
         r#type: attribute_proto::AttributeType::Int as i32,
-        i: value,
+        i: Some(value),
         ..Default::default()
     }
 }
@@ -452,6 +452,7 @@ fn integer(name: &str, value: i64) -> AttributeProto {
 fn equivalent_attribute(expected: &AttributeProto, actual: &AttributeProto) -> bool {
     let mut normalized = actual.clone();
     normalized.doc_string.clear();
+    crate::onnx::normalize_legacy_scalar_defaults(&mut normalized);
     if let Some((tensor, expected)) = normalized.t.as_mut().zip(expected.t.as_ref()) {
         tensor.name.clear();
         tensor.doc_string.clear();
@@ -494,4 +495,70 @@ fn equivalent_attribute(expected: &AttributeProto, actual: &AttributeProto) -> b
         }
     }
     normalized == *expected
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn equivalent_attribute_accepts_legacy_omitted_zero_scalars() {
+        let legacy_zero_int = AttributeProto {
+            name: "is_causal".into(),
+            r#type: attribute_proto::AttributeType::Int as i32,
+            i: None,
+            ..Default::default()
+        };
+        assert!(equivalent_attribute(
+            &integer("is_causal", 0),
+            &legacy_zero_int
+        ));
+        assert!(!equivalent_attribute(
+            &integer("is_causal", 1),
+            &legacy_zero_int
+        ));
+
+        let legacy_zero_float = AttributeProto {
+            name: "scale".into(),
+            r#type: attribute_proto::AttributeType::Float as i32,
+            f: None,
+            ..Default::default()
+        };
+        let canonical_zero_float = AttributeProto {
+            name: "scale".into(),
+            r#type: attribute_proto::AttributeType::Float as i32,
+            f: Some(0.0),
+            ..Default::default()
+        };
+        assert!(equivalent_attribute(
+            &canonical_zero_float,
+            &legacy_zero_float
+        ));
+
+        let legacy_empty_string = AttributeProto {
+            name: "mode".into(),
+            r#type: attribute_proto::AttributeType::String as i32,
+            s: None,
+            ..Default::default()
+        };
+        let canonical_empty_string = AttributeProto {
+            name: "mode".into(),
+            r#type: attribute_proto::AttributeType::String as i32,
+            s: Some(Vec::new()),
+            ..Default::default()
+        };
+        assert!(equivalent_attribute(
+            &canonical_empty_string,
+            &legacy_empty_string
+        ));
+
+        let ref_attr = AttributeProto {
+            name: "is_causal".into(),
+            ref_attr_name: "is_causal".into(),
+            r#type: attribute_proto::AttributeType::Int as i32,
+            i: None,
+            ..Default::default()
+        };
+        assert!(!equivalent_attribute(&integer("is_causal", 0), &ref_attr));
+    }
 }

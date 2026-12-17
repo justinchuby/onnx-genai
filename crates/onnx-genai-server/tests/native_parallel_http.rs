@@ -390,7 +390,7 @@ fn use_exact_quantized_cycle_head(root: &Path) {
     .into_iter()
     .map(|(name, i)| onnx::AttributeProto {
         name: name.into(),
-        i,
+        i: Some(i),
         r#type: onnx::attribute_proto::AttributeType::Int as i32,
         ..Default::default()
     })

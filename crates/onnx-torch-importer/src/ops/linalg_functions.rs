@@ -42,7 +42,7 @@ fn int_attr_default(name: &str, default: i64) -> AttributeProto {
     AttributeProto {
         name: name.to_string(),
         r#type: attribute_proto::AttributeType::Int as i32,
-        i: default,
+        i: Some(default),
         ..Default::default()
     }
 }

@@ -103,10 +103,33 @@ fn residual_node(mut node: NodeProto) -> NodeProto {
 fn residual_attribute(mut attr: AttributeProto) -> AttributeProto {
     use attribute_proto::AttributeType;
 
+    if !attr.ref_attr_name.is_empty() {
+        return attr;
+    }
+
     match AttributeType::try_from(attr.r#type).unwrap_or(AttributeType::Undefined) {
-        AttributeType::Float => attr.f = 0.0,
-        AttributeType::Int => attr.i = 0,
-        AttributeType::String if std::str::from_utf8(&attr.s).is_ok() => attr.s.clear(),
+        // Clear both value and type discriminator for present scalar attributes
+        // so the DSL body remains authoritative. Keep `type` (with the scalar
+        // field still `None`) only when the source proto omitted the scalar
+        // payload, allowing `merge_attribute` to preserve absent presence on an
+        // unchanged round-trip while still letting explicit edits win.
+        AttributeType::Float if attr.f.is_some() => {
+            attr.f = None;
+            attr.r#type = AttributeType::Undefined as i32;
+        }
+        AttributeType::Int if attr.i.is_some() => {
+            attr.i = None;
+            attr.r#type = AttributeType::Undefined as i32;
+        }
+        AttributeType::String
+            if attr
+                .s
+                .as_deref()
+                .is_some_and(|value| std::str::from_utf8(value).is_ok()) =>
+        {
+            attr.s = None;
+            attr.r#type = AttributeType::Undefined as i32;
+        }
         AttributeType::Tensor => attr.t = attr.t.map(residual_tensor),
         AttributeType::Graph => attr.g = attr.g.map(|graph| residual_graph(graph, false)),
         AttributeType::Floats => attr.floats.clear(),
@@ -127,6 +150,8 @@ fn residual_attribute(mut attr: AttributeProto) -> AttributeProto {
                 .collect()
         }
         AttributeType::Undefined
+        | AttributeType::Float
+        | AttributeType::Int
         | AttributeType::String
         | AttributeType::SparseTensor
         | AttributeType::TypeProto
@@ -230,10 +255,42 @@ fn merge_attribute(residual: AttributeProto, mut native: AttributeProto) -> Attr
     // cardinality always win. Add back only payload details the DSL omits.
     native.doc_string = residual.doc_string;
     match AttributeType::try_from(native.r#type).unwrap_or(AttributeType::Undefined) {
-        AttributeType::String if is_opaque_string_placeholder(&native.s) => {
-            let mut value = residual.s;
-            value.resize(native.s.len(), 0);
-            native.s = value;
+        AttributeType::Float
+            if residual.r#type == AttributeType::Float as i32
+                && residual.ref_attr_name.is_empty()
+                && residual.f.is_none()
+                && native
+                    .f
+                    .is_some_and(|value| value.to_bits() == 0.0_f32.to_bits()) =>
+        {
+            native.f = None;
+        }
+        AttributeType::Int
+            if residual.r#type == AttributeType::Int as i32
+                && residual.ref_attr_name.is_empty()
+                && residual.i.is_none()
+                && native.i == Some(0) =>
+        {
+            native.i = None;
+        }
+        AttributeType::String
+            if native
+                .s
+                .as_deref()
+                .is_some_and(is_opaque_string_placeholder) =>
+        {
+            let target_len = native.s.as_ref().map_or(0, Vec::len);
+            let mut value = residual.s.unwrap_or_default();
+            value.resize(target_len, 0);
+            native.s = Some(value);
+        }
+        AttributeType::String
+            if residual.r#type == AttributeType::String as i32
+                && residual.ref_attr_name.is_empty()
+                && residual.s.is_none()
+                && native.s.as_deref() == Some(&[][..]) =>
+        {
+            native.s = None;
         }
         AttributeType::Tensor => {
             native.t = match (residual.t, native.t.take()) {
