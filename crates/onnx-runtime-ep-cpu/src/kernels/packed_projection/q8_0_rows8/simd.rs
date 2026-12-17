@@ -3,12 +3,17 @@ use std::arch::x86_64::*;
 
 #[inline]
 pub(super) fn has_avx512_vnni_f16c() -> bool {
-    super::super::rows8_common::has_avx512_vnni() && std::arch::is_x86_feature_detected!("f16c")
+    super::super::rows8_common::has_avx512_vnni_f16c()
+}
+
+#[inline]
+pub(super) fn has_avx_vnni_f16c() -> bool {
+    super::super::rows8_common::has_avx_vnni_f16c()
 }
 
 #[inline]
 pub(super) fn has_avx2_f16c() -> bool {
-    super::super::rows8_common::has_avx2() && std::arch::is_x86_feature_detected!("f16c")
+    super::super::rows8_common::has_avx2_f16c()
 }
 
 #[inline]
@@ -893,3 +898,157 @@ pub(super) unsafe fn rows8_dot_avx2(
     unsafe { _mm256_storeu_ps(out.as_mut_ptr(), sums) };
     out
 }
+
+/// 256-bit `vpdpbusd` `rows8` GEMM/GEMV for Intel client CPUs without AVX-512
+/// (Alder Lake, Raptor Lake, Meteor Lake, Arrow Lake, Lunar Lake).
+/// Parameterized on the `dpbusd` intrinsic so `#[cfg(test)]` also executes the
+/// exact same source body on AVX-512 VNNI hosts that mask VEX `avxvnni`.
+macro_rules! define_q8_0_vnni256 {
+    ($fn_gemm:ident, $fn_m1:ident, $features:literal, $dpbusd:ident) => {
+        #[target_feature(enable = $features)]
+        pub(super) unsafe fn $fn_gemm<const M: usize>(
+            format: DotFormat,
+            group: &[u8],
+            activations: [&[u8]; M],
+        ) -> [[f32; ROWS8]; M] {
+            let g_bytes = group_block_bytes(format);
+            let blocks = activations[0].len() / ACTIVATION_BYTES;
+            let mut sums = [_mm256_setzero_ps(); M];
+            let zero = _mm256_setzero_si256();
+            let ones_b = _mm256_set1_epi8(1);
+            let m0f = _mm256_set1_epi8(0x0f);
+            let byte_sel = _mm256_setr_epi8(
+                0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3,
+                3, 3, 3, 3,
+            );
+            let bit_mask = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
+            let bit16 = _mm256_set1_epi8(0x10);
+            let g_ptr = group.as_ptr();
+            for b in 0..blocks {
+                let bp = unsafe { g_ptr.add(b * g_bytes) };
+                let w_scales = unsafe { _mm256_loadu_ps(bp.cast()) };
+                let a_off = b * ACTIVATION_BYTES;
+                let a_scales: [__m256; M] = std::array::from_fn(|r| {
+                    let act = &activations[r][a_off..a_off + ACTIVATION_BYTES];
+                    _mm256_set1_ps(unsafe { f16_scalar(act) })
+                });
+                let a_sums: [i32; M] = std::array::from_fn(|r| {
+                    let ap = unsafe { activations[r].as_ptr().add(a_off + 2) };
+                    let a_vec = unsafe { _mm256_loadu_si256(ap.cast()) };
+                    unsafe { hsum256_i32($dpbusd(zero, ones_b, a_vec)) }
+                });
+                let mut acc = [zero; M];
+                let shift = match format {
+                    DotFormat::Q8_0 => {
+                        for t in 0..8 {
+                            let w_u8 = unsafe { _mm256_loadu_si256(bp.add(32 + 32 * t).cast()) };
+                            for r in 0..M {
+                                let ap = unsafe { activations[r].as_ptr().add(a_off + 2 + 4 * t) };
+                                let a_t = _mm256_set1_epi32(unsafe {
+                                    std::ptr::read_unaligned(ap.cast())
+                                });
+                                acc[r] = $dpbusd(acc[r], w_u8, a_t);
+                            }
+                        }
+                        7u32
+                    }
+                    DotFormat::Q4_0 => {
+                        for t in 0..4 {
+                            let ql = unsafe { _mm256_loadu_si256(bp.add(32 + 32 * t).cast()) };
+                            let q_lo = _mm256_and_si256(ql, m0f);
+                            let q_hi = _mm256_and_si256(_mm256_srli_epi16::<4>(ql), m0f);
+                            for r in 0..M {
+                                let ap = unsafe { activations[r].as_ptr().add(a_off + 2) };
+                                let a_lo = _mm256_set1_epi32(unsafe {
+                                    std::ptr::read_unaligned(ap.add(4 * t).cast())
+                                });
+                                let a_hi = _mm256_set1_epi32(unsafe {
+                                    std::ptr::read_unaligned(ap.add(16 + 4 * t).cast())
+                                });
+                                acc[r] = $dpbusd(acc[r], q_lo, a_lo);
+                                acc[r] = $dpbusd(acc[r], q_hi, a_hi);
+                            }
+                        }
+                        3u32
+                    }
+                    DotFormat::Q5_0 => {
+                        for t in 0..4 {
+                            let ql = unsafe { _mm256_loadu_si256(bp.add(32 + 32 * t).cast()) };
+                            let m_lo = _mm256_set1_epi32(unsafe {
+                                std::ptr::read_unaligned(bp.add(160 + 4 * t).cast::<i32>())
+                            });
+                            let m_hi = _mm256_set1_epi32(unsafe {
+                                std::ptr::read_unaligned(bp.add(176 + 4 * t).cast::<i32>())
+                            });
+                            let hi_lo = _mm256_and_si256(
+                                _mm256_cmpeq_epi8(
+                                    _mm256_and_si256(_mm256_shuffle_epi8(m_lo, byte_sel), bit_mask),
+                                    bit_mask,
+                                ),
+                                bit16,
+                            );
+                            let hi_hi = _mm256_and_si256(
+                                _mm256_cmpeq_epi8(
+                                    _mm256_and_si256(_mm256_shuffle_epi8(m_hi, byte_sel), bit_mask),
+                                    bit_mask,
+                                ),
+                                bit16,
+                            );
+                            let q_lo = _mm256_or_si256(_mm256_and_si256(ql, m0f), hi_lo);
+                            let q_hi = _mm256_or_si256(
+                                _mm256_and_si256(_mm256_srli_epi16::<4>(ql), m0f),
+                                hi_hi,
+                            );
+                            for r in 0..M {
+                                let ap = unsafe { activations[r].as_ptr().add(a_off + 2) };
+                                let a_lo = _mm256_set1_epi32(unsafe {
+                                    std::ptr::read_unaligned(ap.add(4 * t).cast())
+                                });
+                                let a_hi = _mm256_set1_epi32(unsafe {
+                                    std::ptr::read_unaligned(ap.add(16 + 4 * t).cast())
+                                });
+                                acc[r] = $dpbusd(acc[r], q_lo, a_lo);
+                                acc[r] = $dpbusd(acc[r], q_hi, a_hi);
+                            }
+                        }
+                        4u32
+                    }
+                };
+                for r in 0..M {
+                    let dots = _mm256_sub_epi32(acc[r], _mm256_set1_epi32(a_sums[r] << shift));
+                    let scales = _mm256_mul_ps(w_scales, a_scales[r]);
+                    sums[r] =
+                        _mm256_add_ps(sums[r], _mm256_mul_ps(_mm256_cvtepi32_ps(dots), scales));
+                }
+            }
+            let mut out = [[0.0f32; ROWS8]; M];
+            for r in 0..M {
+                unsafe { _mm256_storeu_ps(out[r].as_mut_ptr(), sums[r]) };
+            }
+            out
+        }
+
+        #[target_feature(enable = $features)]
+        pub(super) unsafe fn $fn_m1(
+            format: DotFormat,
+            group: &[u8],
+            activations: &[u8],
+        ) -> [f32; ROWS8] {
+            unsafe { $fn_gemm::<1>(format, group, [activations])[0] }
+        }
+    };
+}
+
+define_q8_0_vnni256!(
+    rows8_gemm_avx_vnni,
+    rows8_dot_avx_vnni,
+    "avx2,avxvnni,f16c",
+    _mm256_dpbusd_avx_epi32
+);
+#[cfg(test)]
+define_q8_0_vnni256!(
+    rows8_gemm_evex256_test,
+    rows8_dot_evex256_test,
+    "avx512vl,avx512vnni,avx2,f16c",
+    _mm256_dpbusd_epi32
+);

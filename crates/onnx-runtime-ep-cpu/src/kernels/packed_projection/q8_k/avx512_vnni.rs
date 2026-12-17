@@ -74,7 +74,7 @@ unsafe fn load_rows8_mins_pairs(block: &[u8]) -> [__m256i; 4] {
 
 /// Compute 8-lane Q4_K `minimum` sums via 4 `vpdpwssd` instructions.
 #[inline]
-#[target_feature(enable = "avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2")]
 unsafe fn rows8_minimum_vnni(
     mins_pairs: &[__m256i; 4],
     activation: &[u8],
@@ -111,7 +111,7 @@ unsafe fn q6_k_offset_avx2(scales: &[u8], activation: &[u8]) -> i32 {
     32 * _mm_cvtsi128_si32(s)
 }
 
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2")]
 pub(super) unsafe fn q4_k_row(weights: &[u8], activations: &[u8]) -> f32 {
     let mut sum = 0f32;
     let nibbles = _mm256_set1_epi8(0x0f);
@@ -138,7 +138,7 @@ pub(super) unsafe fn q4_k_row(weights: &[u8], activations: &[u8]) -> f32 {
     sum
 }
 
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2")]
 pub(super) unsafe fn q4_k_rows8(group: &[u8], activations: &[u8]) -> [f32; ROWS8] {
     let nibbles = _mm256_set1_epi8(0x0f);
     let ones = _mm256_set1_epi16(1);
@@ -207,7 +207,7 @@ pub(super) unsafe fn q4_k_rows8(group: &[u8], activations: &[u8]) -> [f32; ROWS8
     out
 }
 
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2")]
 pub(super) unsafe fn q4_k_rows16(
     g0: &[u8],
     g1: &[u8],
@@ -329,7 +329,7 @@ unsafe fn hsum4_512_to_128(a0: __m512i, a1: __m512i, a2: __m512i, a3: __m512i) -
 
 /// 4-row AVX-512 VNNI `vpdpbusd` prefill microkernel for 8 repacked Q4_K
 /// weight rows with zero horizontal reductions.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2")]
 pub(super) unsafe fn q4_k_rows8_gemm(
     group: &[u8],
     activations: [&[u8]; GEMM_ROWS],
@@ -339,7 +339,7 @@ pub(super) unsafe fn q4_k_rows8_gemm(
 
 /// Zero-spill 4x4 register-blocked AVX-512 VNNI prefill microkernel for 4
 /// activation rows x 4 non-repacked Q4_K weight rows.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2")]
 pub(super) unsafe fn q4_k_tile_gemm4(
     weights: [&[u8]; TILE],
     activations: [&[u8]; GEMM_ROWS],
@@ -394,7 +394,7 @@ pub(super) unsafe fn q4_k_tile_gemm4(
 /// activation rows x 4 Q6_K weight rows: loads each activation half once
 /// across all 4 weight rows, fuses scale MAC via `vpdpwssd`, and uses
 /// 4-lane `hsum4_512_to_128` + vectorized `q6_k_offset_avx2`.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2")]
 pub(super) unsafe fn q6_k_tile_gemm4(
     weights: [&[u8]; TILE],
     activations: [&[u8]; GEMM_ROWS],
@@ -481,7 +481,7 @@ pub(super) unsafe fn q6_k_tile_gemm4(
 
 /// Wide `M`-row AVX-512 VNNI `vpdpbusd` prefill microkernel for 8 repacked
 /// Q4_K weight rows (4-byte interleaved layout, zero horizontal reductions).
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2")]
 pub(super) unsafe fn q4_k_rows8_gemm_m<const M: usize>(
     group: &[u8],
     activations: [&[u8]; M],
@@ -564,7 +564,7 @@ pub(super) unsafe fn q4_k_rows8_gemm_m<const M: usize>(
 /// 4-byte activation chunk broadcasts uniformly across all 16 `i32` lanes
 /// (zero `vpermd`, zero horizontal reductions, peak Port 0+5 `vpdpbusd`
 /// throughput).
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2")]
 pub(super) unsafe fn q4_k_rows16_gemm_m<const M: usize>(
     group0: &[u8],
     group1: &[u8],
@@ -661,7 +661,7 @@ pub(super) unsafe fn q4_k_rows16_gemm_m<const M: usize>(
     out
 }
 
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2")]
 pub(super) unsafe fn q4_k_tile_gemm_m<const M: usize>(
     weights: [&[u8]; TILE],
     activations: [&[u8]; M],
@@ -699,7 +699,7 @@ pub(super) unsafe fn q4_k_tile_gemm_m<const M: usize>(
     sums
 }
 
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2")]
 pub(super) unsafe fn q6_k_tile_gemm_m<const M: usize>(
     weights: [&[u8]; TILE],
     activations: [&[u8]; M],
@@ -782,7 +782,7 @@ pub(super) unsafe fn q6_k_tile_gemm_m<const M: usize>(
     sums
 }
 
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2")]
 pub(super) unsafe fn q4_k_tile(weights: [&[u8]; TILE], activations: &[u8]) -> [f32; TILE] {
     let mut sums = [0f32; TILE];
     let nibbles = _mm256_set1_epi8(0x0f);
@@ -814,7 +814,7 @@ pub(super) unsafe fn q4_k_tile(weights: [&[u8]; TILE], activations: &[u8]) -> [f
     sums
 }
 
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2")]
 pub(super) unsafe fn q6_k_tile(weights: [&[u8]; TILE], activations: &[u8]) -> [f32; TILE] {
     let mut sums = [0f32; TILE];
     let nibbles512 = _mm512_set1_epi8(0x0f);
@@ -870,7 +870,7 @@ pub(super) unsafe fn q6_k_tile(weights: [&[u8]; TILE], activations: &[u8]) -> [f
     sums
 }
 
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2")]
 pub(super) unsafe fn q6_k_row(weights: &[u8], activations: &[u8]) -> f32 {
     let mut sum = 0f32;
     let nibbles512 = _mm512_set1_epi8(0x0f);

@@ -179,6 +179,9 @@ pub(super) fn rows8_dot() -> Rows8Dot {
         if has_avx512_vnni() {
             return q4_k_rows8_avx512_dispatch;
         }
+        if super::rows8_common::has_avx_vnni() {
+            return q4_k_rows8_avx_vnni_dispatch;
+        }
         if std::arch::is_x86_feature_detected!("avx2") {
             return q4_k_rows8_avx2_dispatch;
         }
@@ -188,8 +191,13 @@ pub(super) fn rows8_dot() -> Rows8Dot {
 
 pub(super) fn rows16_dot() -> Option<Rows16Dot> {
     #[cfg(target_arch = "x86_64")]
-    if has_avx512_vnni() {
-        return Some(q4_k_rows16_avx512_dispatch);
+    {
+        if has_avx512_vnni() {
+            return Some(q4_k_rows16_avx512_dispatch);
+        }
+        if super::rows8_common::has_avx_vnni() {
+            return Some(q4_k_rows16_avx_vnni_dispatch);
+        }
     }
     None
 }
@@ -208,6 +216,9 @@ pub(super) fn rows8_gemm_dot() -> Rows8GemmDot {
     {
         if has_avx512_vnni() {
             return q4_k_rows8_gemm_avx512_dispatch;
+        }
+        if super::rows8_common::has_avx_vnni() {
+            return q4_k_rows8_gemm_avx_vnni_dispatch;
         }
         if std::arch::is_x86_feature_detected!("avx2") {
             return q4_k_rows8_gemm_avx2_dispatch;
@@ -628,6 +639,9 @@ pub(super) fn q6_k_row_scalar(weights: &[u8], activations: &[u8]) -> f32 {
 mod avx2;
 
 #[cfg(target_arch = "x86_64")]
+mod avx_vnni;
+
+#[cfg(target_arch = "x86_64")]
 mod avx512_vnni;
 
 #[cfg(target_arch = "x86_64")]
@@ -782,6 +796,31 @@ fn q4_k_row_avx2_dispatch(weights: &[u8], activations: &[u8]) -> f32 {
 fn q6_k_row_avx2_dispatch(weights: &[u8], activations: &[u8]) -> f32 {
     // SAFETY: selected only after runtime AVX2 detection.
     unsafe { avx2::q6_k_row(weights, activations) }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn q4_k_rows8_avx_vnni_dispatch(group: &[u8], activations: &[u8]) -> [f32; ROWS8] {
+    // SAFETY: selected only after runtime AVX2 + AVX-VNNI detection.
+    unsafe { avx_vnni::q4_k_rows8(group, activations) }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn q4_k_rows16_avx_vnni_dispatch(
+    g0: &[u8],
+    g1: &[u8],
+    activations: &[u8],
+) -> ([f32; ROWS8], [f32; ROWS8]) {
+    // SAFETY: selected only after runtime AVX2 + AVX-VNNI detection.
+    unsafe { avx_vnni::q4_k_rows16(g0, g1, activations) }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn q4_k_rows8_gemm_avx_vnni_dispatch(
+    group: &[u8],
+    activations: [&[u8]; GEMM_ROWS],
+) -> [[f32; ROWS8]; GEMM_ROWS] {
+    // SAFETY: selected only after runtime AVX2 + AVX-VNNI detection.
+    unsafe { avx_vnni::q4_k_rows8_gemm(group, activations) }
 }
 
 #[cfg(target_arch = "x86_64")]

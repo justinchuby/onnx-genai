@@ -38,19 +38,50 @@ pub(super) fn u32_le(bytes: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
 }
 
+/// Haswell / Broadwell / Skylake / Kaby / Coffee / Comet Lake (and newer):
+/// requires both base `avx` and `avx2`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(super) fn has_avx2() -> bool {
+    std::arch::is_x86_feature_detected!("avx") && std::arch::is_x86_feature_detected!("avx2")
+}
+
+/// Cascade Lake / Ice Lake / Tiger Lake / Rocket Lake / Sapphire+ Rapids:
+/// 512-bit + 256-bit EVEX VNNI with AVX + AVX2 support.
 #[cfg(target_arch = "x86_64")]
 #[inline]
 pub(super) fn has_avx512_vnni() -> bool {
-    std::arch::is_x86_feature_detected!("avx512f")
+    has_avx2()
+        && std::arch::is_x86_feature_detected!("avx512f")
         && std::arch::is_x86_feature_detected!("avx512bw")
         && std::arch::is_x86_feature_detected!("avx512vl")
         && std::arch::is_x86_feature_detected!("avx512vnni")
 }
 
+/// Alder Lake / Raptor Lake / Meteor Lake / Arrow Lake / Lunar Lake (and
+/// Sapphire+ Rapids when exposed): 256-bit VEX `vpdpbusd` without requiring AVX-512.
 #[cfg(target_arch = "x86_64")]
 #[inline]
-pub(super) fn has_avx2() -> bool {
-    std::arch::is_x86_feature_detected!("avx2")
+pub(super) fn has_avx_vnni() -> bool {
+    has_avx2() && std::arch::is_x86_feature_detected!("avxvnni")
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(super) fn has_avx512_vnni_f16c() -> bool {
+    has_avx512_vnni() && std::arch::is_x86_feature_detected!("f16c")
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(super) fn has_avx_vnni_f16c() -> bool {
+    has_avx_vnni() && std::arch::is_x86_feature_detected!("f16c")
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(super) fn has_avx2_f16c() -> bool {
+    has_avx2() && std::arch::is_x86_feature_detected!("f16c")
 }
 
 /// Repack `num_groups` 8-row weight groups into `target`, parallelizing via the
