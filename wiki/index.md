@@ -69,6 +69,10 @@ MoE 模型测量专家选择的倾斜,以及为什么它决定了一项驻留策
 多模态占位符的变体、按接收方限定作用域的 channel(`to=self` / `to=user` /
 `to=<tool>`),以及工具调用如何被渲染并回喂。
 
+[[prompting/Tool-Call Protocols and Dialects]] 深入讲解 13 种版本化
+`ToolProtocol` 线协议扩展、GGUF 模板自动探测与消歧规则、有界流式解析、
+强制 `tool_choice` 与约束解码语法的协调,以及多轮历史回喂契约。
+
 [[performance/Chunked Prefill]] 解释了为什么一段 prompt 可以分块 prefill,而不必
 重算某一块所要 attend 的 KV;限制 query 宽度换来了什么;以及为什么最后那个残余
 块必须补齐到一个固定的阶梯上,kernel cache 才能不再在每次请求时重新编译图。
