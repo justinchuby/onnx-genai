@@ -9,6 +9,7 @@ pub mod depthformer;
 pub mod dflash2;
 pub mod eagle3;
 pub mod embedding;
+pub mod encoder;
 pub mod hybrid;
 
 pub mod decoder;

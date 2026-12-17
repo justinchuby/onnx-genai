@@ -988,6 +988,80 @@ impl PreparedImport {
                 graph,
             });
         }
+        if module.is_non_causal_encoder() && !module.is_masked_diffusion() {
+            ensure!(
+                config.mmproj.is_none() && config.startup_lora.is_empty(),
+                "bare GGUF encoder/embedding import does not combine with mmproj or startup LoRAs; load the encoder GGUF directly"
+            );
+            let ordered_sources: Vec<_> = group
+                .index()
+                .source_order
+                .iter()
+                .map(|&ordinal| sources[ordinal].clone())
+                .collect();
+            let digests: Vec<[u8; 32]> = ordered_sources.iter().map(|s| s.digest()).collect();
+            let source_bytes = ordered_sources.iter().try_fold(0u64, |total, source| {
+                total
+                    .checked_add(source.source().length())
+                    .context("encoder GGUF source group length overflows")
+            })?;
+            let keyed_files = group.keyed_files();
+            let (graph, metadata, workflow, identity, effective_context) =
+                super::prepared_embedding::build_embedding_workflow(
+                    &module,
+                    &tokenizer,
+                    &tokenizer_product.facts,
+                    byte_level,
+                    onnx_genai_mobius::builder::Limits {
+                        max_nodes: options.max_nodes,
+                        max_inline_bytes: options.max_inline_bytes,
+                    },
+                    policy.metadata_bytes,
+                    root,
+                    keyed_files.clone(),
+                    Arc::clone(&mapping),
+                    source_bytes,
+                    &format!(
+                        "cache_dtype={:?}|kv_storage={:?}|ctx={:?}|device={:?}",
+                        options.cache_dtype, policy.kv_storage, options.context_limit, device
+                    ),
+                    &digests,
+                )?;
+            drop(module);
+            drop(group);
+            checkpoint(ModelLoadPhase::ParseMetadata)?;
+            let directory = ModelDirectory {
+                root: root.to_path_buf(),
+                model_path: source.source().path().to_path_buf(),
+                tokenizer_asset: asset,
+                metadata_path: None,
+            };
+            return Ok(Self {
+                paired_workflow: Some(Arc::new(workflow)),
+                companion_sources: Vec::new(),
+                config_sources,
+                companion_selection: None,
+                image_geometry: None,
+                adapter_product: None,
+                directory,
+                metadata,
+                tokenizer,
+                chat_template,
+                sources: ordered_sources,
+                build_options: options,
+                onnx_load_limits: config.onnx_load_limits,
+                keyed_files,
+                planning,
+                mapping,
+                identity,
+                kv_storage: policy.kv_storage,
+                source_context,
+                effective_context,
+                exported_tap_layers: Vec::new(),
+                device,
+                graph,
+            });
+        }
         let fixed_qsa = matches!(&device, crate::NativeDecodeDevice::Plugin { .. });
         let profile_context = options
             .context_limit

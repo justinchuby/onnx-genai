@@ -551,9 +551,15 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufT
     if model == "llama" {
         return sentencepiece::load(facts, origin);
     }
+    if model == "bert" {
+        return load_wordpiece(facts, origin);
+    }
+    if model == "t5" {
+        return load_unigram(facts, origin);
+    }
     if model != "gpt2" && model != "gemma4" {
         return Err(error(format!(
-            "GGUF tokenizer.ggml.model={model:?} is not an implemented byte-BPE algorithm; use a supported vocabulary algorithm or embedded Hugging Face JSON"
+            "GGUF tokenizer.ggml.model={model:?} is not an implemented vocabulary algorithm; supported algorithms are gpt2, gemma4, llama, bert, t5, or embedded Hugging Face JSON"
         )));
     }
     let profile = selected_profile(facts, model)?;
@@ -888,6 +894,387 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufT
         facts: token_facts,
         primary_eos_token_id,
     })
+}
+
+fn load_wordpiece(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufTokenizer> {
+    let tokens = vocabulary(facts)?;
+    let count = tokens.len();
+    if count == 0 || u32::try_from(count).is_err() {
+        return Err(error(format!(
+            "GGUF WordPiece vocabulary has invalid cardinality {count}; provide a nonempty u32-addressable vocabulary"
+        )));
+    }
+    let declared = bpe_declared_types(facts, count, true)?;
+    let sep_id = attributes::numeric_id_value(facts.get("tokenizer.ggml.seperator_token_id"))
+        .or_else(|| attributes::numeric_id_value(facts.get("tokenizer.ggml.eos_token_id")))
+        .and_then(|id| usize::try_from(id).ok())
+        .filter(|&id| id < count);
+    let cls_id = attributes::numeric_id_value(facts.get("tokenizer.ggml.cls_token_id"))
+        .or_else(|| attributes::numeric_id_value(facts.get("tokenizer.ggml.bos_token_id")))
+        .and_then(|id| usize::try_from(id).ok())
+        .filter(|&id| id < count);
+    let resolved = attributes::resolve(facts, &tokens, &declared, sep_id)?;
+    let primary_eos_token_id = resolved.primary_eos_token_id;
+    let types = resolved.kinds;
+    let token_facts = resolved.facts;
+    let unk_id = attributes::numeric_id_value(facts.get("tokenizer.ggml.unknown_token_id"))
+        .and_then(|id| usize::try_from(id).ok())
+        .filter(|&id| id < count)
+        .or_else(|| tokens.iter().position(|t| t.as_ref() == "[UNK]"))
+        .ok_or_else(|| {
+            error(
+                "GGUF WordPiece tokenizer requires a valid tokenizer.ggml.unknown_token_id or [UNK] vocabulary entry"
+                    .into(),
+            )
+        })?;
+    let unk_token = tokens[unk_id].as_ref();
+
+    // Upstream llama.cpp BERT conversion exports word-start pieces with leading
+    // `▁` (U+2581) and strips `##` from continuation pieces. Detect that layout
+    // and map back into Hugging Face WordPiece spellings while preserving exact
+    // token IDs (retaining the last ID for duplicate spellings per llama.cpp).
+    let uses_gguf_phantom_space = tokens.iter().zip(types.iter().copied()).any(|(t, k)| {
+        k == crate::TokenEventKind::Normal && t.starts_with('▁') && t.len() > '▁'.len_utf8()
+    });
+    let mut vocab = BTreeMap::<String, usize>::new();
+    let mut has_uppercase_word = false;
+    for (id, (token, kind)) in tokens.iter().zip(types.iter().copied()).enumerate() {
+        let piece = if uses_gguf_phantom_space && kind == crate::TokenEventKind::Normal {
+            if let Some(stripped) = token.strip_prefix('▁') {
+                if !stripped.is_empty() {
+                    if stripped.chars().any(|c| c.is_uppercase()) {
+                        has_uppercase_word = true;
+                    }
+                    stripped.to_owned()
+                } else {
+                    token.as_ref().to_owned()
+                }
+            } else {
+                format!("##{token}")
+            }
+        } else {
+            if kind == crate::TokenEventKind::Normal && token.chars().any(|c| c.is_uppercase()) {
+                has_uppercase_word = true;
+            }
+            token.as_ref().to_owned()
+        };
+        vocab.insert(piece, id);
+    }
+    let lowercase = !has_uppercase_word;
+    let added: Vec<Value> = tokens
+        .iter()
+        .zip(types.iter().copied())
+        .enumerate()
+        .filter(|(_, (_, kind))| {
+            matches!(
+                kind,
+                crate::TokenEventKind::Unknown
+                    | crate::TokenEventKind::Control
+                    | crate::TokenEventKind::UserDefined
+            )
+        })
+        .map(|(id, (token, kind))| {
+            json!({
+                "id": id,
+                "content": token,
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": kind.is_special(),
+            })
+        })
+        .collect();
+
+    let add_bos = flag(facts, "tokenizer.ggml.add_bos_token", true)?;
+    let add_sep = flag(facts, "tokenizer.ggml.add_sep_token", true)?;
+    let mut single = Vec::new();
+    let mut pair = Vec::new();
+    let mut special = Map::new();
+    if add_bos && let Some(id) = cls_id {
+        let tok = tokens[id].as_ref();
+        special.insert(
+            tok.to_owned(),
+            json!({"id": tok, "ids": [id], "tokens": [tok]}),
+        );
+        single.push(json!({"SpecialToken": {"id": tok, "type_id": 0}}));
+        pair.push(json!({"SpecialToken": {"id": tok, "type_id": 0}}));
+    }
+    single.push(json!({"Sequence": {"id": "A", "type_id": 0}}));
+    pair.push(json!({"Sequence": {"id": "A", "type_id": 0}}));
+    if add_sep && let Some(id) = sep_id {
+        let tok = tokens[id].as_ref();
+        special.insert(
+            tok.to_owned(),
+            json!({"id": tok, "ids": [id], "tokens": [tok]}),
+        );
+        single.push(json!({"SpecialToken": {"id": tok, "type_id": 0}}));
+        pair.push(json!({"SpecialToken": {"id": tok, "type_id": 0}}));
+    }
+    pair.push(json!({"Sequence": {"id": "B", "type_id": 1}}));
+    if add_sep && let Some(id) = sep_id {
+        let tok = tokens[id].as_ref();
+        pair.push(json!({"SpecialToken": {"id": tok, "type_id": 1}}));
+    }
+    let post_processor = if !special.is_empty() {
+        json!({
+            "type": "TemplateProcessing",
+            "single": single,
+            "pair": pair,
+            "special_tokens": special,
+        })
+    } else {
+        Value::Null
+    };
+
+    #[derive(serde::Serialize)]
+    struct WordPieceModel<'a> {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        unk_token: &'a str,
+        continuing_subword_prefix: &'static str,
+        max_input_chars_per_word: usize,
+        vocab: BTreeMap<String, usize>,
+    }
+    #[derive(serde::Serialize)]
+    struct WordPieceDocument<'a> {
+        version: &'static str,
+        truncation: (),
+        padding: (),
+        added_tokens: Vec<Value>,
+        normalizer: Value,
+        pre_tokenizer: Value,
+        post_processor: Value,
+        decoder: Value,
+        model: WordPieceModel<'a>,
+    }
+    let document = WordPieceDocument {
+        version: "1.0",
+        truncation: (),
+        padding: (),
+        added_tokens: added,
+        normalizer: json!({
+            "type": "BertNormalizer",
+            "clean_text": true,
+            "handle_chinese_chars": true,
+            "strip_accents": Value::Null,
+            "lowercase": lowercase
+        }),
+        pre_tokenizer: json!({"type": "BertPreTokenizer"}),
+        post_processor,
+        decoder: json!({"type": "WordPiece", "prefix": "##", "cleanup": true}),
+        model: WordPieceModel {
+            kind: "WordPiece",
+            unk_token,
+            continuing_subword_prefix: "##",
+            max_input_chars_per_word: 100,
+            vocab,
+        },
+    };
+    let bytes = serde_json::to_vec(&document).map_err(|e| {
+        error(format!(
+            "construct GGUF WordPiece tokenizer {origin}: {e}; restore valid vocabulary facts"
+        ))
+    })?;
+    let tokenizer = Tokenizer::from_json_bytes(&bytes, origin)?;
+    Ok(super::LoadedGgufTokenizer {
+        tokenizer,
+        facts: token_facts,
+        primary_eos_token_id,
+    })
+}
+
+fn load_unigram(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufTokenizer> {
+    let tokens = vocabulary(facts)?;
+    let count = tokens.len();
+    if count == 0 || u32::try_from(count).is_err() {
+        return Err(error(format!(
+            "GGUF Unigram vocabulary has invalid cardinality {count}; provide a nonempty u32-addressable vocabulary"
+        )));
+    }
+    let mut scores = vec![0.0f64; count];
+    if let Some(Fact::Array(array)) = facts.get("tokenizer.ggml.scores") {
+        for (i, item) in array.iter().take(count).enumerate() {
+            if let Ok(Fact::Float32(v)) = item
+                && v.is_finite()
+            {
+                scores[i] = f64::from(v);
+            }
+        }
+    }
+    let declared = bpe_declared_types(facts, count, true)?;
+    let eos_id = attributes::numeric_id_value(facts.get("tokenizer.ggml.eos_token_id"))
+        .and_then(|id| usize::try_from(id).ok())
+        .filter(|&id| id < count);
+    let resolved = attributes::resolve(facts, &tokens, &declared, eos_id)?;
+    let primary_eos_token_id = resolved.primary_eos_token_id;
+    let types = resolved.kinds;
+    let token_facts = resolved.facts;
+    let unk_id = attributes::numeric_id_value(facts.get("tokenizer.ggml.unknown_token_id"))
+        .and_then(|id| usize::try_from(id).ok())
+        .filter(|&id| id < count)
+        .ok_or_else(|| {
+            error("GGUF Unigram tokenizer requires a valid tokenizer.ggml.unknown_token_id".into())
+        })?;
+    let added: Vec<Value> = tokens
+        .iter()
+        .zip(types.iter().copied())
+        .enumerate()
+        .filter(|(_, (_, kind))| {
+            matches!(
+                kind,
+                crate::TokenEventKind::Unknown
+                    | crate::TokenEventKind::Control
+                    | crate::TokenEventKind::UserDefined
+            )
+        })
+        .map(|(id, (token, kind))| {
+            json!({
+                "id": id,
+                "content": token,
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": kind.is_special(),
+            })
+        })
+        .collect();
+    let add_space_prefix = flag(facts, "tokenizer.ggml.add_space_prefix", true)?;
+    let remove_extra_ws = flag(facts, "tokenizer.ggml.remove_extra_whitespaces", true)?;
+    let add_eos = flag(facts, "tokenizer.ggml.add_eos_token", true)?;
+    let mut normalizers = Vec::new();
+    if let Some(Fact::Array(arr)) = facts.get("tokenizer.ggml.precompiled_charsmap")
+        && !arr.is_empty()
+    {
+        let mut raw = Vec::with_capacity(arr.len());
+        for item in arr.iter() {
+            if let Ok(Fact::Uint8(b)) = item {
+                raw.push(b);
+            }
+        }
+        if !raw.is_empty() {
+            normalizers.push(json!({
+                "type": "Precompiled",
+                "precompiled_charsmap": encode_base64(&raw),
+            }));
+        }
+    }
+    if remove_extra_ws {
+        normalizers.push(json!({
+            "type": "Replace",
+            "pattern": {"Regex": " {2,}"},
+            "content": " "
+        }));
+    }
+    let normalizer = if normalizers.is_empty() {
+        Value::Null
+    } else if normalizers.len() == 1 {
+        normalizers.pop().unwrap()
+    } else {
+        json!({"type": "Sequence", "normalizers": normalizers})
+    };
+    let prepend = if add_space_prefix { "always" } else { "never" };
+    let post_processor = if add_eos && let Some(id) = eos_id {
+        let tok = tokens[id].as_ref();
+        let mut special = Map::new();
+        special.insert(
+            tok.to_owned(),
+            json!({"id": tok, "ids": [id], "tokens": [tok]}),
+        );
+        json!({
+            "type": "TemplateProcessing",
+            "single": [
+                {"Sequence": {"id": "A", "type_id": 0}},
+                {"SpecialToken": {"id": tok, "type_id": 0}}
+            ],
+            "pair": [
+                {"Sequence": {"id": "A", "type_id": 0}},
+                {"SpecialToken": {"id": tok, "type_id": 0}},
+                {"Sequence": {"id": "B", "type_id": 0}},
+                {"SpecialToken": {"id": tok, "type_id": 0}}
+            ],
+            "special_tokens": special,
+        })
+    } else {
+        Value::Null
+    };
+    let vocab: Vec<(&str, f64)> = tokens
+        .iter()
+        .zip(scores.iter().copied())
+        .map(|(t, s)| (t.as_ref(), s))
+        .collect();
+    #[derive(serde::Serialize)]
+    struct UnigramModel<'a> {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        unk_id: usize,
+        vocab: Vec<(&'a str, f64)>,
+        byte_fallback: bool,
+    }
+    #[derive(serde::Serialize)]
+    struct UnigramDocument<'a> {
+        version: &'static str,
+        truncation: (),
+        padding: (),
+        added_tokens: Vec<Value>,
+        normalizer: Value,
+        pre_tokenizer: Value,
+        post_processor: Value,
+        decoder: Value,
+        model: UnigramModel<'a>,
+    }
+    let document = UnigramDocument {
+        version: "1.0",
+        truncation: (),
+        padding: (),
+        added_tokens: added,
+        normalizer,
+        pre_tokenizer: json!({"type": "Metaspace", "replacement": "▁", "prepend_scheme": prepend, "split": true}),
+        post_processor,
+        decoder: json!({"type": "Metaspace", "replacement": "▁", "prepend_scheme": prepend, "split": true}),
+        model: UnigramModel {
+            kind: "Unigram",
+            unk_id,
+            vocab,
+            byte_fallback: false,
+        },
+    };
+    let bytes = serde_json::to_vec(&document).map_err(|e| {
+        error(format!(
+            "construct GGUF Unigram tokenizer {origin}: {e}; restore valid vocabulary facts"
+        ))
+    })?;
+    let tokenizer = Tokenizer::from_json_bytes(&bytes, origin)?;
+    Ok(super::LoadedGgufTokenizer {
+        tokenizer,
+        facts: token_facts,
+        primary_eos_token_id,
+    })
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 #[cfg(test)]
