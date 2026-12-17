@@ -80,9 +80,6 @@ impl Activation {
             // Swish/SiLU: x·sigmoid(alpha·x), evaluated via the numerically
             // stable logistic to avoid overflow at large-magnitude inputs.
             Self::Swish { alpha } => {
-                if alpha > 0.0 && x == f32::NEG_INFINITY {
-                    return 0.0;
-                }
                 let z = alpha * x;
                 let s = if z >= 0.0 {
                     1.0 / (1.0 + (-z).exp())
@@ -142,9 +139,6 @@ impl Activation {
                 }
             }
             Self::Swish { alpha } => {
-                if alpha > 0.0 && x == f64::NEG_INFINITY {
-                    return 0.0;
-                }
                 let z = f64::from(alpha) * x;
                 let s = if z >= 0.0 {
                     1.0 / (1.0 + (-z).exp())

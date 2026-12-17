@@ -255,32 +255,7 @@ fn parity_activations_gelu_fastgelu_biasgelu_quickgelu_silu() {
         assert_lowering_parity("BiasGelu", g, &[("x", &x_t), ("b", &b_t)], true, 1e-6);
     }
 
-    // 5. com.microsoft::QuickGelu (default alpha=1.702 and explicit alpha=2.5) -> Swish
-    for (label, alpha) in [
-        ("QuickGelu(default)", None),
-        ("QuickGelu(alpha=2.5)", Some(2.5f32)),
-    ] {
-        let mut g = Graph::new();
-        g.set_opset_import("", 17);
-        g.set_opset_import(MICROSOFT_DOMAIN, 1);
-        let x = g.create_named_value("x", DataType::Float32, static_shape([2, 4]));
-        let y = g.create_named_value("y", DataType::Float32, static_shape([2, 4]));
-        g.add_input(x);
-        g.add_output(y);
-        let mut attrs = HashMap::new();
-        if let Some(a) = alpha {
-            attrs.insert("alpha".into(), Attribute::Float(a));
-        }
-        g.insert_node(contrib_node(
-            "QuickGelu",
-            vec![Some(x)],
-            vec![Some(y)],
-            attrs,
-        ));
-        assert_lowering_parity(label, g, &[("x", &x_t)], true, 1e-6);
-    }
-
-    // 6. com.microsoft::Silu -> ai.onnx::Swish(alpha=1.0)
+    // 5. com.microsoft::Silu -> ai.onnx::Swish(alpha=1.0)
     {
         let mut g = Graph::new();
         g.set_opset_import("", 17);
@@ -964,11 +939,15 @@ fn scaled_silu_fp16_preserves_exact_fp32_scale_product_bits() {
 }
 
 #[test]
-fn quick_gelu_infinities_match_legacy_across_positive_zero_and_negative_alpha() {
+fn quick_gelu_stays_unlowered_and_preserves_neg_inf_semantics_across_all_alphas() {
+    // QuickGelu returns 0.0 at X = -inf across all alphas, while standard ONNX
+    // Swish evaluates `-inf * 0 = NaN` (alpha > 0) or `-inf` (alpha <= 0).
+    // QuickGelu stays unlowered so standard Swish semantics are untouched and
+    // QuickGelu matches legacy execution bit-for-bit.
     let vals = [f32::NEG_INFINITY, f32::INFINITY, f32::NAN, -1.0, 0.0, 1.0];
     let x_t = Tensor::from_f32(&[6], &vals).unwrap();
 
-    for (alpha, expect_lowered) in [(1.702f32, true), (0.0f32, false), (-1.0f32, false)] {
+    for alpha in [1.702f32, 0.0f32, -1.0f32] {
         let mut g = Graph::new();
         g.set_opset_import("", 17);
         g.set_opset_import(MICROSOFT_DOMAIN, 1);
@@ -997,27 +976,14 @@ fn quick_gelu_infinities_match_legacy_across_positive_zero_and_negative_alpha() 
             .model_bytes(bytes)
             .build()
             .unwrap();
-        if expect_lowered {
-            assert_eq!(count_msft(opt.graph()), 0, "alpha={alpha} should lower");
-        } else {
-            assert_eq!(
-                count_msft(opt.graph()),
-                1,
-                "alpha={alpha} must stay unlowered"
-            );
-        }
+        assert_eq!(
+            count_msft(opt.graph()),
+            1,
+            "QuickGelu(alpha={alpha}) must stay unlowered to preserve -inf -> 0.0"
+        );
         let actual = opt.run(&[("x", &x_t)]).unwrap();
-        let av = actual[0].to_vec_f32();
-        let ev = expected[0].to_vec_f32();
-        for (i, (&a, &e)) in av.iter().zip(&ev).enumerate() {
-            if e.is_nan() {
-                assert!(a.is_nan(), "alpha={alpha} idx={i}: expected NaN, got {a}");
-            } else if e.is_infinite() {
-                assert_eq!(a, e, "alpha={alpha} idx={i}: infinity mismatch");
-            } else {
-                assert!((a - e).abs() <= 1e-6, "alpha={alpha} idx={i}: {a} != {e}");
-            }
-        }
+        assert_eq!(actual[0].as_bytes(), expected[0].as_bytes());
+        assert_eq!(actual[0].to_vec_f32()[0], 0.0);
     }
 }
 

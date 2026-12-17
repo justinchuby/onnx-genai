@@ -71,7 +71,6 @@ __device__ float op_sigmoid(float x) {
     return e / (1.0f + e);
 }
 __device__ float op_silu(float x) {
-    if (isinf(x) && x < 0.0f) return 0.0f;
     if (x >= 0.0f) {
         const float denominator =
             __fadd_rn(1.0f, (float)exp((double)-x));
@@ -82,11 +81,9 @@ __device__ float op_silu(float x) {
     return __fdiv_rn(numerator, __fadd_rn(1.0f, e));
 }
 __device__ float op_gelu(float x) {
-    if (isinf(x) && x < 0.0f) return 0.0f;
     return x * 0.5f * (1.0f + erff(x * 0.7071067811865475f));
 }
 __device__ float op_gelu_tanh(float x) {
-    if (isinf(x) && x < 0.0f) return 0.0f;
     const float cube = x * x * x;
     const float inner = 0.7978845608028654f * (x + 0.044715f * cube);
     return x * 0.5f * (1.0f + tanhf(inner));

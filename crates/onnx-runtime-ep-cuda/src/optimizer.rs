@@ -1384,8 +1384,12 @@ impl CudaSkipRmsNormFusion {
         if graph.value(normalized_out).is_graph_output() {
             return None;
         }
-        // The fused kernel is byte-exact only for bf16 activations.
-        if graph.value(norm_input).dtype() != DataType::BFloat16 {
+        // The fused kernel is byte-exact only for bf16 activations and outputs
+        // (standalone `RMSNormalization` with fp32 scale can emit an fp32 output,
+        // whereas `SkipSimplifiedLayerNormalization` always matches `X`'s dtype).
+        if graph.value(norm_input).dtype() != DataType::BFloat16
+            || graph.value(normalized_out).dtype() != DataType::BFloat16
+        {
             return None;
         }
         // gamma must be bf16 or f32 (a final multiplicand only; both are read at
@@ -1418,8 +1422,10 @@ impl CudaSkipRmsNormFusion {
             return None;
         }
         // The hidden (last) dim must be known; per-group stat outputs then span
-        // the leading dims.
-        if sum_meta.shape().is_empty() {
+        // the leading dims. `SkipSimplifiedLayerNormalization` requires a 1-D
+        // `[hidden]` scale vector (standalone `RMSNormalization` accepts `[1, hidden]`).
+        let hidden_dim = *sum_meta.shape().last()?;
+        if graph.value(gamma).tensor_shape().map(Vec::as_slice) != Some(&[hidden_dim]) {
             return None;
         }
         let last_axis = (sum_meta.shape().len() - 1) as i64;
@@ -2424,10 +2430,11 @@ impl OptimizationPass for CudaSkipRmsNormMatMulFusion {
             })
             .collect();
 
+        let captured = collect_captured_values(graph);
         let mut plans: Vec<SkipRmsNormPlan> = Vec::new();
         let mut used_nodes: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
         for norm_id in norm_nodes {
-            if let Some(plan) = self.plan_fusion(graph, norm_id, &projections) {
+            if let Some(plan) = self.plan_fusion(graph, norm_id, &projections, &captured) {
                 // Keep plans node-disjoint so overlapping rewrites cannot race.
                 if std::iter::once(plan.preceding_id)
                     .chain(std::iter::once(plan.skip_id))
@@ -2541,6 +2548,7 @@ impl CudaSkipRmsNormMatMulFusion {
         graph: &Graph,
         skip_id: NodeId,
         projections: &std::collections::HashSet<NodeId>,
+        captured: &std::collections::HashSet<ValueId>,
     ) -> Option<SkipRmsNormPlan> {
         let skip = graph.try_node(skip_id)?;
         let (add_id, input_value, skip_value, gamma, normalized_out, sum_out) = if skip.op_type
@@ -2563,7 +2571,10 @@ impl CudaSkipRmsNormMatMulFusion {
             let normalized_out = skip.outputs().first().copied().flatten()?;
             for stat in skip.outputs().iter().skip(1).take(2) {
                 let Some(stat) = *stat else { continue };
-                if !graph.consumers(stat).is_empty() || graph.value(stat).is_graph_output() {
+                if !graph.consumers(stat).is_empty()
+                    || graph.value(stat).is_graph_output()
+                    || captured.contains(&stat)
+                {
                     return None;
                 }
             }
@@ -2631,11 +2642,11 @@ impl CudaSkipRmsNormMatMulFusion {
             )
         };
 
-        if graph.value(normalized_out).is_graph_output() {
+        if graph.value(normalized_out).is_graph_output() || captured.contains(&normalized_out) {
             return None;
         }
         if let Some(sum_out) = sum_out
-            && graph.value(sum_out).is_graph_output()
+            && (graph.value(sum_out).is_graph_output() || captured.contains(&sum_out))
         {
             return None;
         }
@@ -2694,7 +2705,7 @@ impl CudaSkipRmsNormMatMulFusion {
             (Err(_), Ok(preceding)) => (preceding, skip_value, input_value),
             _ => return None,
         };
-        if graph.value(residual).dtype() != DataType::Float16 {
+        if graph.value(residual).dtype() != DataType::Float16 || captured.contains(&preceding_out) {
             return None;
         }
 
@@ -2710,12 +2721,19 @@ impl CudaSkipRmsNormMatMulFusion {
         let preceding_zero_points = preceding.inputs().get(3).copied().flatten();
 
         // The normalized output must feed at least one, and only, prologue-capable
-        // following GEMV(s).
+        // following GEMV(s), strictly and exclusively in activation input slot 0
+        // (never as bias or any other slot).
         let following_ids = graph.consumers(normalized_out);
         if following_ids.is_empty() {
             return None;
         }
         for following_id in &following_ids {
+            let following = graph.node(*following_id);
+            if following.inputs().first().copied().flatten() != Some(normalized_out)
+                || following.inputs()[1..].contains(&Some(normalized_out))
+            {
+                return None;
+            }
             if !self.following_gemv_is_fusable(graph, *following_id, projections) {
                 if std::env::var_os("ONNX_GENAI_CUDA_DEBUG_RMSNORM_FOLD").is_some() {
                     let n = graph.node(*following_id);
@@ -4060,11 +4078,107 @@ fn dims_bytes(dims: &[usize], elem: usize) -> Option<usize> {
     dims.iter().product::<usize>().checked_mul(elem)
 }
 
-/// Recover CUDA cuBLASLt `FusedGemm` (`MatMul + Add + Relu`) and
-/// `FusedMatMulBias` (`MatMul + Add`) from standard ONNX subgraphs.
+/// Recursively collect outer-scope value names captured by `graph` or any
+/// descendant subgraph (both `Graph::subgraphs` and inline `Attribute::Graph` /
+/// `Attribute::Graphs` attributes).
+fn required_outer_names_recursive(graph: &Graph) -> std::collections::HashSet<String> {
+    let formal: std::collections::HashSet<ValueId> = graph.inputs().iter().copied().collect();
+    let local_names: std::collections::HashSet<&str> = graph
+        .values()
+        .iter()
+        .filter_map(|(_, v)| v.name.as_deref())
+        .collect();
+    let mut required = std::collections::HashSet::new();
+    for (id, value) in graph.values().iter() {
+        if value.producer().is_none()
+            && !formal.contains(&id)
+            && !graph.initializers().contains_key(&id)
+            && let Some(name) = value.name.as_deref()
+        {
+            required.insert(name.to_owned());
+        }
+    }
+    let mut visit_child = |child: &Graph| {
+        for name in required_outer_names_recursive(child) {
+            if !local_names.contains(name.as_str()) {
+                required.insert(name);
+            }
+        }
+    };
+    for child in graph.subgraphs().values() {
+        visit_child(child);
+    }
+    for node in graph.nodes().values() {
+        for attr in node.attributes.values() {
+            match attr {
+                Attribute::Graph(body) => visit_child(body),
+                Attribute::Graphs(bodies) => {
+                    for body in bodies {
+                        visit_child(body);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    required
+}
+
+/// Collect every outer-scope [`ValueId`] lexically captured by any descendant
+/// subgraph of `graph`.
+fn collect_captured_values(graph: &Graph) -> std::collections::HashSet<ValueId> {
+    let mut captured: std::collections::HashSet<ValueId> = graph
+        .captured_inputs_by_node()
+        .into_values()
+        .flatten()
+        .collect();
+    let names: std::collections::HashMap<&str, ValueId> = graph
+        .values()
+        .iter()
+        .filter_map(|(id, v)| v.name.as_deref().map(|name| (name, id)))
+        .collect();
+    let mut record_child = |body: &Graph| {
+        for name in required_outer_names_recursive(body) {
+            if let Some(&vid) = names.get(name.as_str()) {
+                captured.insert(vid);
+            }
+        }
+    };
+    for body in graph.subgraphs().values() {
+        record_child(body);
+    }
+    for node in graph.nodes().values() {
+        for attr in node.attributes.values() {
+            match attr {
+                Attribute::Graph(body) => record_child(body),
+                Attribute::Graphs(bodies) => {
+                    for body in bodies {
+                        record_child(body);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    captured
+}
+
+const FUSED_GEMM_FUSION_ENABLE_ENV: &str = "ONNX_GENAI_CUDA_ENABLE_FUSED_GEMM_FUSION";
+
+fn fused_gemm_fusion_enabled() -> bool {
+    std::env::var_os(FUSED_GEMM_FUSION_ENABLE_ENV)
+        .is_some_and(|value| value != "0" && !value.is_empty())
+}
+
+/// Opt-in recovery of CUDA cuBLASLt FP32 `FusedGemm` (`MatMul + Add + Relu`)
+/// and `FusedMatMulBias` (`MatMul + Add`) from standard ONNX subgraphs.
 ///
-/// Eligibility is gated directly by [`crate::kernels::fused_gemm::unsupported_reason`]
-/// so the pass never introduces a fused node that CUDA's claim path would reject.
+/// Off by default (`ONNX_GENAI_CUDA_ENABLE_FUSED_GEMM_FUSION=1` to enable) so
+/// capturable dense 2-D `MatMul` chains retain CUDA graph capture (cuBLASLt
+/// `FusedMatMulBias`/`FusedGemm` decline capture). Restricted strictly to
+/// `Float32` so narrow FP16/BF16 graphs keep unfused ONNX intermediate rounding
+/// between `MatMul` and `Add`. Eligibility is gated directly by
+/// [`crate::kernels::fused_gemm::unsupported_reason`].
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct CudaFusedGemmFusion;
 
@@ -4080,6 +4194,9 @@ impl OptimizationPass for CudaFusedGemmFusion {
     }
 
     fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
+        if !fused_gemm_fusion_enabled() {
+            return Ok(());
+        }
         let mut changed = false;
 
         // Fuse the longer `MatMul + Add + Relu → FusedGemm` pattern first so
@@ -4170,16 +4287,12 @@ fn plan_cuda_fused_gemm(
             return None;
         }
     }
-    let dtype = graph.value(a).dtype();
-    if !matches!(
-        dtype,
-        DataType::Float32 | DataType::Float16 | DataType::BFloat16
-    ) {
-        return None;
-    }
-    if [b, bias, out]
-        .into_iter()
-        .any(|v| graph.value(v).dtype() != dtype)
+    // Restrict to Float32 so narrow Float16/BFloat16 intermediate rounding
+    // between MatMul and Add is never silently altered by cuBLASLt FP32 epilogue.
+    if graph.value(a).dtype() != DataType::Float32
+        || [b, bias, out]
+            .into_iter()
+            .any(|v| graph.value(v).dtype() != DataType::Float32)
     {
         return None;
     }
@@ -8687,8 +8800,7 @@ mod tests {
 
     #[test]
     fn cuda_skip_rmsnorm_matmul_fusion_recovers_standard_add_rms_normalization() {
-        let _guard = EnvVarGuard::with_var(RMSNORM_FUSION_MIN_HIDDEN_ENV, "128");
-        let hidden = 256usize;
+        let hidden = RMSNORM_FUSION_MIN_HIDDEN;
         let n_blocks = hidden / 32;
         let blob = 16usize;
         let mut graph = Graph::new();
@@ -8879,6 +8991,13 @@ mod tests {
         graph.insert_node(gelu);
         graph.add_output(y);
 
+        // Off by default so capturable 2-D MatMul chains keep CUDA graph capture.
+        CudaFusedGemmFusion
+            .run(&mut graph, &PassContext::new())
+            .unwrap();
+        assert_eq!(graph.num_nodes(), 7, "CudaFusedGemmFusion must be opt-in");
+
+        let _guard = EnvVarGuard::with_var(FUSED_GEMM_FUSION_ENABLE_ENV, "1");
         CudaFusedGemmFusion
             .run(&mut graph, &PassContext::new())
             .unwrap();
@@ -8898,5 +9017,298 @@ mod tests {
             .map(|id| graph.node(id).op_type.as_str())
             .collect();
         assert_eq!(ops, vec!["FusedGemm", "FusedMatMulBias", "FastGelu"]);
+    }
+
+    #[test]
+    fn cuda_fused_gemm_declines_narrow_fp16_and_bf16() {
+        let _guard = EnvVarGuard::with_var(FUSED_GEMM_FUSION_ENABLE_ENV, "1");
+        for dtype in [DataType::Float16, DataType::BFloat16] {
+            let mut graph = Graph::new();
+            graph.set_opset_import(String::new(), 17);
+            let a = graph.create_named_value("a", dtype, static_shape([2, 3]));
+            let b = graph.create_named_value("b", dtype, static_shape([3, 4]));
+            let bias = graph.create_named_value("bias", dtype, static_shape([4]));
+            let mm = graph.create_value(dtype, static_shape([2, 4]));
+            let y = graph.create_named_value("y", dtype, static_shape([2, 4]));
+            for v in [a, b, bias] {
+                graph.add_input(v);
+            }
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "MatMul",
+                vec![Some(a), Some(b)],
+                vec![mm],
+            ));
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "Add",
+                vec![Some(mm), Some(bias)],
+                vec![y],
+            ));
+            graph.add_output(y);
+
+            CudaFusedGemmFusion
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+
+            assert_eq!(
+                graph.num_nodes(),
+                2,
+                "{dtype:?} MatMul+Add must stay unfused to preserve intermediate rounding"
+            );
+        }
+    }
+
+    #[test]
+    fn cuda_skip_rmsnorm_declines_2d_scale_and_fp32_output() {
+        let _guard = EnvVarGuard::with_var(SKIP_RMSNORM_FUSION_ENABLE_ENV, "1");
+        for (gamma_shape, out_dtype, label) in [
+            (
+                vec![Dim::Static(1), Dim::Static(16)],
+                DataType::BFloat16,
+                "2D [1,16] scale",
+            ),
+            (vec![Dim::Static(16)], DataType::Float32, "FP32 norm output"),
+        ] {
+            let mut graph = Graph::new();
+            graph.set_opset_import(String::new(), 23);
+            let a = graph.create_named_value("a", DataType::BFloat16, static_shape([1, 4, 16]));
+            let b = graph.create_named_value("b", DataType::BFloat16, static_shape([1, 4, 16]));
+            let gamma = graph.create_named_value("gamma", out_dtype, gamma_shape);
+            let sum = graph.create_named_value("sum", DataType::BFloat16, static_shape([1, 4, 16]));
+            let norm = graph.create_named_value("norm", out_dtype, static_shape([1, 4, 16]));
+            let out = graph.create_named_value("out", out_dtype, static_shape([1, 4, 16]));
+            for v in [a, b, gamma] {
+                graph.add_input(v);
+            }
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "Add",
+                vec![Some(a), Some(b)],
+                vec![sum],
+            ));
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "RMSNormalization",
+                vec![Some(sum), Some(gamma)],
+                vec![norm],
+            ));
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "Identity",
+                vec![Some(norm)],
+                vec![out],
+            ));
+            graph.add_output(out);
+
+            CudaSkipRmsNormFusion
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+
+            assert!(
+                graph
+                    .nodes()
+                    .values()
+                    .any(|n| n.op_type == "RMSNormalization"),
+                "{label} must NOT fuse into SkipSimplifiedLayerNormalization"
+            );
+        }
+    }
+
+    #[test]
+    fn cuda_skip_rmsnorm_matmul_fusion_declines_captured_value_and_non_slot0_consumer() {
+        let hidden = RMSNORM_FUSION_MIN_HIDDEN;
+        let n_blocks = hidden / 32;
+        let blob = 16usize;
+
+        let build_base = || {
+            let mut graph = Graph::new();
+            graph.set_opset_import(String::new(), 23);
+            graph.set_opset_import(MICROSOFT_DOMAIN, 1);
+            let cond = graph.create_named_value("cond", DataType::Bool, Vec::new());
+            let x = graph.create_named_value("x", DataType::Float16, static_shape([1, 1, hidden]));
+            let residual = graph.create_named_value(
+                "residual",
+                DataType::Float16,
+                static_shape([1, 1, hidden]),
+            );
+            let gamma =
+                graph.create_named_value("gamma", DataType::Float16, static_shape([hidden]));
+            for v in [cond, x, residual, gamma] {
+                graph.add_input(v);
+            }
+            let mk_w = |g: &mut Graph, tag: &str| {
+                let b = g.create_named_value(
+                    format!("{tag}_b"),
+                    DataType::Uint8,
+                    static_shape([hidden, n_blocks, blob]),
+                );
+                let s = g.create_named_value(
+                    format!("{tag}_s"),
+                    DataType::Float16,
+                    static_shape([hidden, n_blocks]),
+                );
+                g.set_initializer(
+                    b,
+                    WeightRef::Inline(
+                        TensorData::from_raw(
+                            DataType::Uint8,
+                            vec![hidden, n_blocks, blob],
+                            vec![0u8; hidden * n_blocks * blob],
+                        )
+                        .into(),
+                    ),
+                );
+                g.set_initializer(
+                    s,
+                    WeightRef::Inline(
+                        TensorData::from_raw(
+                            DataType::Float16,
+                            vec![hidden, n_blocks],
+                            vec![0u8; hidden * n_blocks * 2],
+                        )
+                        .into(),
+                    ),
+                );
+                (b, s)
+            };
+            let (b1, s1) = mk_w(&mut graph, "pre");
+            let (b2, s2) = mk_w(&mut graph, "post");
+            let pre_out = graph.create_named_value(
+                "pre_out",
+                DataType::Float16,
+                static_shape([1, 1, hidden]),
+            );
+            let mut pre = Node::new(
+                NodeId(0),
+                "MatMulNBits",
+                vec![Some(x), Some(b1), Some(s1)],
+                vec![pre_out],
+            );
+            pre.set_domain(MICROSOFT_DOMAIN);
+            pre.attributes
+                .insert("K".into(), Attribute::Int(hidden as i64));
+            pre.attributes
+                .insert("N".into(), Attribute::Int(hidden as i64));
+            pre.attributes.insert("bits".into(), Attribute::Int(4));
+            pre.attributes
+                .insert("block_size".into(), Attribute::Int(32));
+            graph.insert_node(pre);
+
+            let sum =
+                graph.create_named_value("sum", DataType::Float16, static_shape([1, 1, hidden]));
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "Add",
+                vec![Some(pre_out), Some(residual)],
+                vec![sum],
+            ));
+            let norm =
+                graph.create_named_value("norm", DataType::Float16, static_shape([1, 1, hidden]));
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "RMSNormalization",
+                vec![Some(sum), Some(gamma)],
+                vec![norm],
+            ));
+            (graph, cond, x, norm, b2, s2)
+        };
+
+        // Case 1: `sum` is lexically captured by an `If` branch -> decline fusion.
+        {
+            let (mut graph, cond, _x, norm, b2, s2) = build_base();
+            let post_out = graph.create_named_value(
+                "post_out",
+                DataType::Float16,
+                static_shape([1, 1, hidden]),
+            );
+            let mut post = Node::new(
+                NodeId(0),
+                "MatMulNBits",
+                vec![Some(norm), Some(b2), Some(s2)],
+                vec![post_out],
+            );
+            post.set_domain(MICROSOFT_DOMAIN);
+            post.attributes
+                .insert("K".into(), Attribute::Int(hidden as i64));
+            post.attributes
+                .insert("N".into(), Attribute::Int(hidden as i64));
+            post.attributes.insert("bits".into(), Attribute::Int(4));
+            post.attributes
+                .insert("block_size".into(), Attribute::Int(32));
+            graph.insert_node(post);
+
+            let mut branch = Graph::new();
+            branch.set_opset_import(String::new(), 23);
+            let cap =
+                branch.create_named_value("sum", DataType::Float16, static_shape([1, 1, hidden]));
+            let bout =
+                branch.create_named_value("bout", DataType::Float16, static_shape([1, 1, hidden]));
+            branch.insert_node(Node::new(
+                NodeId(0),
+                "Identity",
+                vec![Some(cap)],
+                vec![bout],
+            ));
+            branch.add_output(bout);
+            let if_out =
+                graph.create_named_value("if_out", DataType::Float16, static_shape([1, 1, hidden]));
+            let if_id =
+                graph.insert_node(Node::new(NodeId(0), "If", vec![Some(cond)], vec![if_out]));
+            graph.set_subgraph(if_id, "then_branch", branch.clone());
+            graph.set_subgraph(if_id, "else_branch", branch);
+            graph.add_output(post_out);
+            graph.add_output(if_out);
+
+            CudaSkipRmsNormMatMulFusion::for_device(None)
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+
+            assert!(
+                graph
+                    .nodes()
+                    .values()
+                    .any(|n| n.op_type == "RMSNormalization"),
+                "captured residual sum must block FP16 RMS-to-MatMulNBits fusion"
+            );
+        }
+
+        // Case 2: `norm` feeds MatMulNBits in slot 5 (bias) instead of slot 0 -> decline fusion.
+        {
+            let (mut graph, _cond, x, norm, b2, s2) = build_base();
+            let post_out = graph.create_named_value(
+                "post_out",
+                DataType::Float16,
+                static_shape([1, 1, hidden]),
+            );
+            let mut post = Node::new(
+                NodeId(0),
+                "MatMulNBits",
+                vec![Some(x), Some(b2), Some(s2), None, None, Some(norm)],
+                vec![post_out],
+            );
+            post.set_domain(MICROSOFT_DOMAIN);
+            post.attributes
+                .insert("K".into(), Attribute::Int(hidden as i64));
+            post.attributes
+                .insert("N".into(), Attribute::Int(hidden as i64));
+            post.attributes.insert("bits".into(), Attribute::Int(4));
+            post.attributes
+                .insert("block_size".into(), Attribute::Int(32));
+            graph.insert_node(post);
+            graph.add_output(post_out);
+
+            CudaSkipRmsNormMatMulFusion::for_device(None)
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+
+            assert!(
+                graph
+                    .nodes()
+                    .values()
+                    .any(|n| n.op_type == "RMSNormalization"),
+                "MatMulNBits consuming norm in bias slot 5 (not slot 0) must block fusion"
+            );
+        }
     }
 }

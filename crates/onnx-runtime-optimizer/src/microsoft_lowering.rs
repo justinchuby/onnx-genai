@@ -168,15 +168,9 @@ impl OptimizationPass for MicrosoftDomainLowering {
                     &mut emitted,
                     lower_bias_gelu,
                 ),
-                "QuickGelu" => self.try_lower(
-                    graph,
-                    id,
-                    initial_default_opset,
-                    OPSET_SWISH,
-                    &captured,
-                    &mut emitted,
-                    lower_quick_gelu,
-                ),
+                // `com.microsoft::QuickGelu` maps `X = -inf -> 0.0`, whereas
+                // standard `ai.onnx::Swish` evaluates `-inf * 0 = NaN` (and
+                // `-inf` for `alpha <= 0`); leave QuickGelu unlowered.
                 "Silu" => self.try_lower(
                     graph,
                     id,
@@ -337,9 +331,57 @@ impl MicrosoftDomainLowering {
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
+/// Recursively collect every outer-scope value name required by `graph` or any
+/// descendant subgraph stored either in `Graph::subgraphs` or in inline
+/// `Attribute::Graph` / `Attribute::Graphs` attributes at any nesting depth.
+fn required_outer_names_recursive(graph: &Graph) -> HashSet<String> {
+    let formal: HashSet<ValueId> = graph.inputs().iter().copied().collect();
+    let local_names: HashSet<&str> = graph
+        .values()
+        .iter()
+        .filter_map(|(_, v)| v.name.as_deref())
+        .collect();
+
+    let mut required = HashSet::new();
+    for (id, value) in graph.values().iter() {
+        if value.producer().is_none()
+            && !formal.contains(&id)
+            && !graph.initializers().contains_key(&id)
+            && let Some(name) = value.name.as_deref()
+        {
+            required.insert(name.to_owned());
+        }
+    }
+
+    let mut visit_child = |child: &Graph| {
+        for name in required_outer_names_recursive(child) {
+            if !local_names.contains(name.as_str()) {
+                required.insert(name);
+            }
+        }
+    };
+    for child in graph.subgraphs().values() {
+        visit_child(child);
+    }
+    for node in graph.nodes().values() {
+        for attr in node.attributes.values() {
+            match attr {
+                Attribute::Graph(body) => visit_child(body),
+                Attribute::Graphs(bodies) => {
+                    for body in bodies {
+                        visit_child(body);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    required
+}
+
 /// Collect every outer-scope [`ValueId`] lexically captured by descendant
-/// subgraphs stored either in `Graph::subgraphs` or in node `Attribute::Graph` /
-/// `Attribute::Graphs` attributes.
+/// subgraphs stored either in `Graph::subgraphs` or in inline node
+/// `Attribute::Graph` / `Attribute::Graphs` attributes at any nesting depth.
 fn collect_captured_values(graph: &Graph) -> HashSet<ValueId> {
     let mut captured: HashSet<ValueId> = graph
         .captured_inputs_by_node()
@@ -351,23 +393,23 @@ fn collect_captured_values(graph: &Graph) -> HashSet<ValueId> {
         .iter()
         .filter_map(|(id, v)| v.name.as_deref().map(|name| (name, id)))
         .collect();
+    let mut record_child = |body: &Graph| {
+        for name in required_outer_names_recursive(body) {
+            if let Some(&vid) = names.get(name.as_str()) {
+                captured.insert(vid);
+            }
+        }
+    };
+    for body in graph.subgraphs().values() {
+        record_child(body);
+    }
     for node in graph.nodes().values() {
         for attr in node.attributes.values() {
             match attr {
-                Attribute::Graph(body) => {
-                    for name in body.required_outer_names() {
-                        if let Some(&vid) = names.get(name.as_str()) {
-                            captured.insert(vid);
-                        }
-                    }
-                }
+                Attribute::Graph(body) => record_child(body),
                 Attribute::Graphs(bodies) => {
                     for body in bodies {
-                        for name in body.required_outer_names() {
-                            if let Some(&vid) = names.get(name.as_str()) {
-                                captured.insert(vid);
-                            }
-                        }
+                        record_child(body);
                     }
                 }
                 _ => {}
@@ -646,42 +688,6 @@ fn lower_bias_gelu(
     let gelu = make_default_node("Gelu", vec![Some(sum)], vec![Some(y)], HashMap::new(), name);
     let gelu_id = graph.replace_node(id, gelu);
     emitted.insert(gelu_id);
-    true
-}
-
-fn lower_quick_gelu(
-    graph: &mut Graph,
-    id: NodeId,
-    _captured: &HashSet<ValueId>,
-    emitted: &mut HashSet<NodeId>,
-) -> bool {
-    let node = graph.node(id);
-    if node.attributes.keys().any(|k| k != "alpha") {
-        return false;
-    }
-    // Legacy CPU/CUDA QuickGelu maps `X = -inf -> 0.0` unconditionally, while
-    // `Swish(X, alpha)` matches that limit only for `alpha > 0.0` (for `alpha <= 0`,
-    // `x * sigmoid(alpha * x) -> -inf` as `x -> -inf`). Decline non-positive alpha.
-    let alpha = match node.attr("alpha") {
-        None => 1.702f32,
-        Some(Attribute::Float(v)) if v.is_finite() && *v > 0.0 => *v,
-        _ => return false,
-    };
-    let [Some(x)] = node.inputs() else {
-        return false;
-    };
-    let [Some(y)] = node.outputs() else {
-        return false;
-    };
-    let (x, y) = (*x, *y);
-    let name = node.name.clone();
-    let mut attrs = HashMap::new();
-    if alpha != 1.0 {
-        attrs.insert("alpha".into(), Attribute::Float(alpha));
-    }
-    let swish = make_default_node("Swish", vec![Some(x)], vec![Some(y)], attrs, name);
-    let swish_id = graph.replace_node(id, swish);
-    emitted.insert(swish_id);
     true
 }
 
@@ -2026,19 +2032,12 @@ mod tests {
         ));
         let g3 = g.create_value(DataType::Float32, static_shape([2, 4]));
         g.insert_node(contrib_node(
-            "QuickGelu",
+            "Silu",
             vec![Some(g2)],
             vec![Some(g3)],
             HashMap::new(),
         ));
-        let g4 = g.create_value(DataType::Float32, static_shape([2, 4]));
-        g.insert_node(contrib_node(
-            "Silu",
-            vec![Some(g3)],
-            vec![Some(g4)],
-            HashMap::new(),
-        ));
-        g.add_output(g4);
+        g.add_output(g3);
 
         run(&mut g);
 
@@ -2065,7 +2064,6 @@ mod tests {
                 ("Relu", None, None),
                 ("Gelu", None, None),
                 ("Gelu", Some("tanh"), None),
-                ("Swish", None, Some(1.702)),
                 ("Swish", None, None),
             ]
         );
@@ -2689,7 +2687,16 @@ mod tests {
             la_attrs,
         ));
 
-        // 6. QuickGelu with alpha <= 0 -> declined.
+        // 6. QuickGelu (default alpha=1.702, alpha=0, alpha=-1) stays unlowered
+        // because legacy QuickGelu maps `-inf -> 0.0` while standard Swish
+        // evaluates `-inf * 0 = NaN` / `-inf`.
+        let y_qg_def = g.create_value(DataType::Float32, static_shape([2, 4]));
+        g.insert_node(contrib_node(
+            "QuickGelu",
+            vec![Some(x2d)],
+            vec![Some(y_qg_def)],
+            HashMap::new(),
+        ));
         let y_qg0 = g.create_value(DataType::Float32, static_shape([2, 4]));
         let mut qg0_attrs = HashMap::new();
         qg0_attrs.insert("alpha".into(), Attribute::Float(0.0));
@@ -2709,7 +2716,9 @@ mod tests {
             qgn_attrs,
         ));
 
-        for out in [y_ba, y_sln, y_simp, y_rot, y_la, s_la, y_qg0, y_qgn] {
+        for out in [
+            y_ba, y_sln, y_simp, y_rot, y_la, s_la, y_qg_def, y_qg0, y_qgn,
+        ] {
             g.add_output(out);
         }
 
@@ -2717,8 +2726,117 @@ mod tests {
 
         assert_eq!(
             count_domain(&g, MICROSOFT_DOMAIN),
-            7,
-            "all 7 guarded non-standard / unsafe contrib nodes must remain unlowered"
+            8,
+            "all 8 guarded non-standard / unsafe contrib nodes must remain unlowered"
+        );
+    }
+
+    #[test]
+    fn nested_inline_graph_attribute_captures_preserve_sum_and_block_norm_lowering() {
+        let mut g = Graph::new();
+        g.set_opset_import("", 23);
+        g.set_opset_import(MICROSOFT_DOMAIN, 1);
+        let cond = g.create_named_value("cond", DataType::Bool, Shape::new());
+        let x = g.create_named_value("x", DataType::Float32, static_shape([2, 4]));
+        let skip = g.create_named_value("skip", DataType::Float32, static_shape([2, 4]));
+        let gamma = g.create_named_value("gamma", DataType::Float32, static_shape([4]));
+        for v in [cond, x, skip, gamma] {
+            g.add_input(v);
+        }
+
+        let y_skip = g.create_named_value("y_skip", DataType::Float32, static_shape([2, 4]));
+        let gc_sum = g.create_named_value("gc_sum", DataType::Float32, static_shape([2, 4]));
+        g.insert_node(contrib_node(
+            "SkipSimplifiedLayerNormalization",
+            vec![Some(x), Some(skip), Some(gamma)],
+            vec![Some(y_skip), None, None, Some(gc_sum)],
+            HashMap::new(),
+        ));
+
+        let y_rms = g.create_named_value("y_rms", DataType::Float32, static_shape([2, 4]));
+        let gc_inv = g.create_named_value("gc_inv", DataType::Float32, static_shape([2, 1]));
+        g.insert_node(contrib_node(
+            "SimplifiedLayerNormalization",
+            vec![Some(y_skip), Some(gamma)],
+            vec![Some(y_rms), Some(gc_inv)],
+            HashMap::new(),
+        ));
+
+        // Build grandchild inline Attribute::Graph inside a child inline
+        // Attribute::Graph (two levels deep, NOT in Graph::subgraphs).
+        let make_nested_if = |outer_name: &str, shape: [usize; 2]| {
+            let mut grandchild = Graph::new();
+            grandchild.set_opset_import("", 23);
+            let cap =
+                grandchild.create_named_value(outer_name, DataType::Float32, static_shape(shape));
+            let gc_out =
+                grandchild.create_named_value("gc_out", DataType::Float32, static_shape(shape));
+            grandchild.insert_node(Node::new(
+                NodeId(0),
+                "Identity",
+                vec![Some(cap)],
+                vec![gc_out],
+            ));
+            grandchild.add_output(gc_out);
+
+            let mut child = Graph::new();
+            child.set_opset_import("", 23);
+            let child_cond = child.create_named_value("cond", DataType::Bool, Shape::new());
+            let child_out =
+                child.create_named_value("child_out", DataType::Float32, static_shape(shape));
+            let mut inner_if = Node::new(NodeId(0), "If", vec![Some(child_cond)], vec![child_out]);
+            inner_if.attributes.insert(
+                "then_branch".into(),
+                Attribute::Graph(Box::new(grandchild.clone())),
+            );
+            inner_if
+                .attributes
+                .insert("else_branch".into(), Attribute::Graph(Box::new(grandchild)));
+            child.insert_node(inner_if);
+            child.add_output(child_out);
+            child
+        };
+
+        let out_sum = g.create_named_value("out_sum", DataType::Float32, static_shape([2, 4]));
+        let mut outer_if_sum = Node::new(NodeId(0), "If", vec![Some(cond)], vec![out_sum]);
+        let child_sum = make_nested_if("gc_sum", [2, 4]);
+        outer_if_sum.attributes.insert(
+            "then_branch".into(),
+            Attribute::Graph(Box::new(child_sum.clone())),
+        );
+        outer_if_sum
+            .attributes
+            .insert("else_branch".into(), Attribute::Graph(Box::new(child_sum)));
+        g.insert_node(outer_if_sum);
+
+        let out_inv = g.create_named_value("out_inv", DataType::Float32, static_shape([2, 1]));
+        let mut outer_if_inv = Node::new(NodeId(0), "If", vec![Some(cond)], vec![out_inv]);
+        let child_inv = make_nested_if("gc_inv", [2, 1]);
+        outer_if_inv.attributes.insert(
+            "then_branch".into(),
+            Attribute::Graph(Box::new(child_inv.clone())),
+        );
+        outer_if_inv
+            .attributes
+            .insert("else_branch".into(), Attribute::Graph(Box::new(child_inv)));
+        g.insert_node(outer_if_inv);
+
+        g.add_output(y_rms);
+        g.add_output(out_sum);
+        g.add_output(out_inv);
+
+        run(&mut g);
+
+        assert!(
+            g.values().contains(gc_sum) && g.value(gc_sum).producer().is_some(),
+            "grandchild inline-graph capture must preserve residual sum ValueId and producer"
+        );
+        assert_eq!(count_domain(&g, MICROSOFT_DOMAIN), 1);
+        assert!(
+            g.nodes()
+                .values()
+                .any(|n| n.domain() == MICROSOFT_DOMAIN
+                    && n.op_type == "SimplifiedLayerNormalization")
         );
     }
 

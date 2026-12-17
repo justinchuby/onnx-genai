@@ -67,26 +67,27 @@ when `allow_opset_bump = false`):
 
 | Ingress op (`com.microsoft` opset 1) | Lowered target | Required opset | Guards / exactness notes |
 | --- | --- | --- | --- |
-| `Gelu(X)` | `ai.onnx::Gelu(X, approximate="none")` | `""` @ 20 | 1-to-1 (`-inf → 0` preserved across CPU/CUDA) |
+| `Gelu(X)` | `ai.onnx::Gelu(X, approximate="none")` | `""` @ 20 | 1-to-1 |
 | `FastGelu(X[, bias])` | `[Add(X, bias) →] ai.onnx::Gelu(·, approximate="tanh")` | `""` @ 20 | 1-to-1 for all float dtypes when `bias` absent; biased form lowers `Float32`/`Float64` only (keeps narrow FP16/BF16 intact to preserve FP32 accumulation precision) |
 | `BiasGelu(X, bias)` | `Add(X, bias) → ai.onnx::Gelu(·, approximate="none")` | `""` @ 20 | Lowers `Float32`/`Float64` only (keeps narrow FP16/BF16 intact to preserve FP32 accumulation precision); CUDA recovers FP32 single-launch `BiasGelu`/`FastGelu` via `CudaBiasGeluFusion` |
-| `QuickGelu(X, alpha=1.702)` | `ai.onnx::Swish(X, alpha)` | `""` @ 24 | Lowers when `alpha > 0` (matching `-inf → 0` limit across CPU/CUDA `Swish`); declines `alpha <= 0` where legacy `-inf → 0` differs from `Swish` |
 | `Silu(X)` | `ai.onnx::Swish(X, alpha=1.0)` | `""` @ 24 | 1-to-1 |
 | `ScaledSiLU(X[, scale], alpha=1.0)` | `[Cast(f32) →] Mul(X, factor) [→ Cast] → Swish(·, alpha=1.0)` | `""` @ 24 | Preserves exact FP32 multiply precision before rounding `z` to `X`'s dtype for narrow FP16/BF16 inputs with FP32 scale or `alpha != 1.0` |
 | `BiasAdd(X, bias, skip)` | `Add(Add(X, bias), skip)` | `""` @ 13 | Requires exact `[N, S, C]` / `[C]` / `[N, S, C]` geometry (`bias[0] == X[2]`, `skip.shape == X.shape`) so invalid broadcasts are not silently accepted |
 | `LayerNormalization(X, scale[, B])` | `ai.onnx::LayerNormalization` | `""` @ 17 | Requires absent or `FLOAT` (`1`) `stash_type` and matching `Float32` stats outputs |
-| `SimplifiedLayerNormalization(X, scale)` | `ai.onnx::RMSNormalization` | `""` @ 23 | Only when `inv_std_var` output 1 is absent/unused (including lexical captures) and `stash_type` is absent or `FLOAT` (`1`) |
+| `SimplifiedLayerNormalization(X, scale)` | `ai.onnx::RMSNormalization` | `""` @ 23 | Only when `inv_std_var` output 1 is absent/unused (including recursive lexical captures) and `stash_type` is absent or `FLOAT` (`1`) |
 | `SkipLayerNormalization(X, skip, gamma[, beta[, bias]])` | `sum = Add(Add(X, skip), bias)` (or `Add(X, skip)`) → `ai.onnx::LayerNormalization(sum, gamma[, beta])` | `""` @ 17 | Requires explicit `epsilon` (avoiding CPU `1e-12` vs CUDA `1e-5` default drift) and `Float32`/`Float64` (keeps narrow FP16/BF16 intact to preserve FP32 accumulation precision); preserves lexically captured outputs |
-| `SkipSimplifiedLayerNormalization(X, skip, gamma[, bias])` | `sum = Add(Add(X, skip), bias)` (or `Add(X, skip)`) → `ai.onnx::RMSNormalization(sum, gamma)` | `""` @ 23 | Requires unused `mean`/`inv_std_var` (including lexical captures) and `Float32`/`Float64` (keeps narrow FP16/BF16 intact); CUDA also re-fuses standard `Add → RMSNormalization` via `CudaSkipRmsNormFusion` (BF16) and `CudaSkipRmsNormMatMulFusion` (FP16) |
+| `SkipSimplifiedLayerNormalization(X, skip, gamma[, bias])` | `sum = Add(Add(X, skip), bias)` (or `Add(X, skip)`) → `ai.onnx::RMSNormalization(sum, gamma)` | `""` @ 23 | Requires unused `mean`/`inv_std_var` (including recursive lexical captures) and `Float32`/`Float64` (keeps narrow FP16/BF16 intact); CUDA also re-fuses standard `Add → RMSNormalization` via `CudaSkipRmsNormFusion` (BF16, 1-D `[hidden]` scale) and `CudaSkipRmsNormMatMulFusion` (FP16, slot-0 activation consumers) |
 | `RotaryEmbedding(X, pos, cos, sin)` | `ai.onnx::RotaryEmbedding(X, cos, sin, pos)` | `""` @ 23 | Reorders inputs; proves opset-23 geometry (rank-2 `[B, S]` `position_ids` + rank-2 caches, or absent `position_ids` + rank-3 caches, and `num_heads > 0` for 3-D `X`; declines 1-D scalar-start `position_ids` and non-standard `scale != 1.0` / `is_packed_batching != 0`) |
 | `LinearAttention(...)` | `ai.onnx::LinearAttention(...)` | `""` @ 29 | Declines positive `v_num_heads != kv_num_heads` (stripping redundant `v_num_heads`), inverse GQA, contrib-only packed-key layouts, and non-standard attrs/arity/dtypes |
 | `FusedMatMul(A, B)` | `[Transpose(A)]`, `[Transpose(B)]` → `ai.onnx::MatMul` [→ `Mul(·, alpha)`] | `""` @ 13 | Uses `onnx_runtime_ir::matmul::fused_operand_axes`; requires known operand ranks when transposing |
-| `FusedMatMulBias(A, B, bias)` | `Add(MatMul(A, B), bias)` | `""` @ 13 | CPU (`OpFusion`) and CUDA (`CudaFusedGemmFusion`) both re-fuse eligible dense `MatMul + Add` into single-launch bias-epilogue GEMM |
-| `FusedGemm(A, B, bias)` | `Relu(Add(MatMul(A, B), bias))` | `""` @ 13 | CPU (`OpFusion`) and CUDA (`CudaFusedGemmFusion`) both re-fuse eligible dense `MatMul + Add + Relu` into single-launch GEMM+ReLU |
+| `FusedMatMulBias(A, B, bias)` | `Add(MatMul(A, B), bias)` | `""` @ 13 | CPU re-fuses via `OpFusion`; CUDA recovers FP32 single-launch cuBLASLt `FusedMatMulBias` via opt-in `ONNX_GENAI_CUDA_ENABLE_FUSED_GEMM_FUSION=1` (off by default so capturable 2-D `MatMul` chains keep CUDA graph capture and FP16/BF16 rounding is preserved) |
+| `FusedGemm(A, B, bias)` | `Relu(Add(MatMul(A, B), bias))` | `""` @ 13 | CPU re-fuses via `OpFusion`; CUDA recovers FP32 single-launch cuBLASLt `FusedGemm` via opt-in `ONNX_GENAI_CUDA_ENABLE_FUSED_GEMM_FUSION=1` (same capture/rounding guard) |
 | `Inverse(X)` | `pkg.torch.aten::linalg_inv(X)` | `pkg.torch.aten` @ 1 | Only when `MatrixOp::from_node` succeeds and `allow_opset_bump = true` (skipped in single-opset `EPContext` export where no portable `FunctionProto` fallback is attached) |
 
-Unlowered `com.microsoft` ops (such as `EPContext`, `MatMulNBits`,
-`GroupQueryAttention`, `PagedAttention`, `QMoE`, `CDist`, narrow FP16/BF16
-fused skip/bias-GELU ops pending bit-exact EP recovery, or any op whose
-attributes/outputs/shapes fall outside the standard ONNX schema) are left
-untouched and continue to dispatch to existing compatibility kernels.
+Unlowered `com.microsoft` ops — including `EPContext`, `MatMulNBits`,
+`GroupQueryAttention`, `PagedAttention`, `QMoE`, `CDist`, `QuickGelu` (whose
+legacy `-inf → 0` contract diverges from standard `ai.onnx::Swish`'s
+`-inf * 0 = NaN`), narrow FP16/BF16 fused skip/bias-GELU ops pending bit-exact
+EP recovery, and any op whose attributes/outputs/shapes fall outside the
+standard ONNX schema — are left untouched and continue to dispatch to existing
+compatibility kernels.
