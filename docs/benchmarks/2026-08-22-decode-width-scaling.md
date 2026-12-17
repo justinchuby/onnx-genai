@@ -138,7 +138,7 @@ Measured through the production sequence, under the *same* outer
 `taskset -c 0,2,...,30` this document's runs used:
 
 ```
-onnx-genai: CPU decode budget 2 confined the process to 2 CPUs [0, 2]
+nxrt: CPU decode budget 2 confined the process to 2 CPUs [0, 2]
 PROD budget=2 allowed_before=Some(16) allowed_after=Some(2) spmd_threads=1
 PROD budget=4 allowed_before=Some(16) allowed_after=Some(4) spmd_threads=3
 PROD budget=8 allowed_before=Some(16) allowed_after=Some(8) spmd_threads=7

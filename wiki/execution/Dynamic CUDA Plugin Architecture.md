@@ -24,7 +24,7 @@ updated: 2026-12-15
 ## 一、为什么要摆脱对 `onnx-runtime-ep-cuda` 的静态链接
 
 将 CUDA execution provider(执行提供者,EP) 直接静态链接进上层宿主（如 `onnx-runtime-python`、
-`onnx-runtime-session` 或 `onnx-genai-engine`）会同时带来三类结构性耦合：
+`onnx-runtime-session` 或 `nxrt-engine`）会同时带来三类结构性耦合：
 
 1. **构建与分发耦合**：CUDA 工具链版本（`cuda-12060`、`cuda-12080` 等）、NVRTC/cuBLAS/cuDNN
    wheel 搜索根和目标 GPU 架构会渗透进原本可移植的宿主二进制与 Python wheel。
@@ -36,12 +36,12 @@ updated: 2026-12-15
 解法是把**纯数据策略与契约**留在轻量共享层 `onnx-runtime-ep-api::offload`（零 CUDA 依赖），
 将动态加载路径上的 CUDA 实现封装进单一动态库 `onnx-runtime-ep-cuda-plugin`（`cdylib`），
 由宿主按需 `dlopen` 发现并协商能力（`onnx-runtime-python` 已彻底移除对 `onnx-runtime-ep-cuda`
-的静态依赖；`onnx-runtime-session/cuda` 与 `onnx-genai-engine/native-cuda` 目前在显式开启时仍
+的静态依赖；`onnx-runtime-session/cuda` 与 `nxrt-engine/native-cuda` 目前在显式开启时仍
 静态链接 `onnx-runtime-ep-cuda`，直至单 factory 设备常驻插件路径完成实机验证）。
 
 ```mermaid
 flowchart TB
-    HOST[Host crates<br/>onnx-runtime-python · onnx-runtime-session · onnx-genai-engine]
+    HOST[Host crates<br/>onnx-runtime-python · onnx-runtime-session · nxrt-engine]
     API[onnx-runtime-ep-api<br/>offload 纯数据类型 + abi::extensions + abi::cuda_plugin]
     PLUGIN[onnx-runtime-ep-cuda-plugin cdylib<br/>CreateEpFactories · ReleaseEpFactory · nxrt_ep_query_extensions_v1]
     ADAPTER[onnx-runtime-ep-plugin<br/>ORT C ABI 导出与 ExportedFactory 生命周期]
@@ -200,7 +200,7 @@ C 调用方完全可能把 `malloc` 出来的未初始化内存传给 `rt_copy_t
 | `onnx-runtime-ep-cuda-plugin` 完整 V1 扩展（见上表） | 已落地 |
 | `onnx-runtime-python`（含 `--features cuda`）移除对 `onnx-runtime-ep-cuda` 的静态链接 | 已落地 |
 | `onnx-runtime-session::load_cuda_plugin_provider`（host-staged 适配路径） | 已落地 |
-| 单 factory 直传 `DeviceId::cuda(ordinal)` 设备指针的 `PluginRuntime` `Compute` 执行模式 + 物理 CUDA 实机 decode/graph/residency 对等验证 | **未实现 / 待实机验证（见 issue #3505）**：在此之前，`onnx-runtime-session/cuda` 与 `onnx-genai-engine/native-cuda` 仍保留显式 opt-in 的静态 `onnx-runtime-ep-cuda` 依赖，绝不用"双 factory + host-staged"的伪设备常驻包装替代 |
+| 单 factory 直传 `DeviceId::cuda(ordinal)` 设备指针的 `PluginRuntime` `Compute` 执行模式 + 物理 CUDA 实机 decode/graph/residency 对等验证 | **未实现 / 待实机验证（见 issue #3505）**：在此之前，`onnx-runtime-session/cuda` 与 `nxrt-engine/native-cuda` 仍保留显式 opt-in 的静态 `onnx-runtime-ep-cuda` 依赖，绝不用"双 factory + host-staged"的伪设备常驻包装替代 |
 
 为什么不在实机验证前用一个临时 `ExecutionProvider` 包装去拼接 `CudaPluginFactoryHandle`
 与 `PluginExecutionProvider`？因为两者各自拥有独立的 `OrtEpFactory`、`CudaRuntime` stream

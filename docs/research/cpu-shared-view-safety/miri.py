@@ -1,7 +1,7 @@
 import pathlib,subprocess,os,hashlib,json,sys
 root=pathlib.Path('/tmp/nxrt-cpu-float-unaligned');os.chdir(root)
 out=pathlib.Path('/tmp/nxrt-shared-view-validation');out.mkdir(exist_ok=True)
-env=dict(os.environ,CARGO_TARGET_DIR='/tmp/nxrt-miri-shared-view-target',CARGO_INCREMENTAL='0',ORT_ROOT='/Users/justinc/Documents/GitHub/onnx-genai/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt');env.pop('MIRIFLAGS',None)
+env=dict(os.environ,CARGO_TARGET_DIR='/tmp/nxrt-miri-shared-view-target',CARGO_INCREMENTAL='0',ORT_ROOT='/Users/justinc/Documents/GitHub/nxrt/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt');env.pop('MIRIFLAGS',None)
 path=root/'crates/onnx-runtime-ep-cpu/src/kernels/mod.rs';candidate=path.read_bytes();text=candidate.decode();marker='    #[test]\n    fn dense_roundtrip_contiguous()';start=text.index('    #[test]\n    fn shared_numeric_accessors_accept_unaligned_origins_and_strides()');end=text.index(marker,start)
 base=subprocess.check_output(['git','show','HEAD:crates/onnx-runtime-ep-cpu/src/kernels/mod.rs']).decode();assert marker in base
 red=base.replace(marker,text[start:end]+marker);assert red.encode()!=candidate

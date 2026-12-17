@@ -7,7 +7,7 @@ Batty (Engine — PR #830 revision 4), Gaff (Review — evidence harness, revisi
 **Branch:** `squad/cuda-plugin-runtime` (draft PR #830, follows merged #762, #832)
 
 > **Read this first.** The situation changed on 2026-08-12: PR
-> [#832](https://github.com/justinchuby/onnx-genai/pull/832) (`2b62c6204`) was
+> [#832](https://github.com/justinchuby/nxrt/pull/832) (`2b62c6204`) was
 > merged to `main` after being **validated on a physical NVIDIA H200**. It is
 > now the authority for the CUDA EP's core execution path — including plugin-EP
 > graph execution in ORT. This document describes what #832 established and,
@@ -83,7 +83,7 @@ PR #832 ran the native CUDA EP and the ORT plugin-EP on an **NVIDIA H200**
   (integer), `MatMulNBits` (bf16 activations), `GroupQueryAttention` (bf16
   rotary cache), `SkipSimplifiedLayerNormalization` (bf16).
 
-Issue [#768](https://github.com/justinchuby/onnx-genai/issues/768) is no longer
+Issue [#768](https://github.com/justinchuby/nxrt/issues/768) is no longer
 a blanket "CUDA EP unvalidated" tracker. Its remaining scope is the items in §7.
 
 ---

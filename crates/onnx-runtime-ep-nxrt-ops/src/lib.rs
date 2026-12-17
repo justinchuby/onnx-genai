@@ -7,7 +7,7 @@
 //! providers (`onnx-runtime-ep-cpu`, `onnx-runtime-ep-cuda`,
 //! `onnx-runtime-ep-drift-plugin`, etc.). Core runtime crates
 //! (`onnx-runtime-ir`, `onnx-runtime-loader`, `onnx-runtime-shape-inference`,
-//! `onnx-runtime-session`) and model translators (`onnx-genai-mobius`) keep
+//! `onnx-runtime-session`) and model translators (`nxrt-mobius`) keep
 //! graphs in portable ONNX / `pkg.gguf` / `ai.ggml` form and never depend on
 //! this crate.
 //!

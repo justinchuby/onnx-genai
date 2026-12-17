@@ -19,7 +19,7 @@ replacement='''        let compare = |&a: &usize, &b: &usize| {
         };'''
 s=original.decode();assert s.count(needle)==1;s=s.replace(needle,replacement)+'\n'+reference+'\n'+(out/'probe.rs').read_text()
 (out/'instrumented.rs.gz').write_bytes(gzip.compress(s.encode(),mtime=0));(out/'candidate.rs.gz').write_bytes(gzip.compress(original,mtime=0));(out/'baseline.rs.gz').write_bytes(gzip.compress(old.encode(),mtime=0))
-ort='/Users/justinc/Documents/GitHub/onnx-genai/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt';env=os.environ|{'ORT_ROOT':ort,'ONNX_GENAI_ORT_LIB':ort+'/lib/libonnxruntime.1.32.0.dylib','NXRT_ORT_LIB_DIR':ort+'/lib','NXRT_REQUIRE_ORT_TESTS':'1','CARGO_INCREMENTAL':'0','CARGO_BUILD_JOBS':'1','CARGO_PROFILE_DEV_DEBUG':'0','CARGO_PROFILE_TEST_DEBUG':'0','CARGO_TARGET_DIR':'/tmp/nxrt-qmoe-main-target'};env['PATH']='/opt/homebrew/Caskroom/miniconda/base/bin:'+env['PATH']
+ort='/Users/justinc/Documents/GitHub/nxrt/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt';env=os.environ|{'ORT_ROOT':ort,'ONNX_GENAI_ORT_LIB':ort+'/lib/libonnxruntime.1.32.0.dylib','NXRT_ORT_LIB_DIR':ort+'/lib','NXRT_REQUIRE_ORT_TESTS':'1','CARGO_INCREMENTAL':'0','CARGO_BUILD_JOBS':'1','CARGO_PROFILE_DEV_DEBUG':'0','CARGO_PROFILE_TEST_DEBUG':'0','CARGO_TARGET_DIR':'/tmp/nxrt-qmoe-main-target'};env['PATH']='/opt/homebrew/Caskroom/miniconda/base/bin:'+env['PATH']
 command=['cargo','test','--offline','-p','onnx-runtime-ep-cpu','--lib','kernels::moe::selection_comparison_probe::count_ordering_work_without_assuming_latency','--','--exact','--nocapture']
 try:
  (root/path).write_text(s);print('RUN exact comparison-count diagnostic; no timing claim',flush=True)

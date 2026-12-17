@@ -86,7 +86,7 @@ current-main anchor for a 2b-impl PR.
 ## 2. Why "one PR" is not achievable: the decode step is atomic at the
 "produces correct tokens" level
 
-The stage 2a/2b guards in `crates/onnx-genai-bench/tests/fused_batch_prefill.rs`
+The stage 2a/2b guards in `crates/nxrt-bench/tests/fused_batch_prefill.rs`
 exercise the **stateless** `session.run` fused-forward
 (`NativeDecodeSession::run_fused_batch_forward`, `mod.rs:265`), which already
 accepts `[N, …]` shapes because it hands owned inputs straight to ONNX. **That is
@@ -169,13 +169,13 @@ IO bindings, the device argmax, and capture-symbol pinning.
    commits a flat `0..bytes` per binding — fine for a dense head-major bucket at
    any batch (contiguous from 0), but `grow_vmm_mask_in_place` and the seq-major
    commit path `seq_major_kv_commit_requests` (`cuda.rs:1624`, via
-   `kv_commit::live_prefix_ranges` in `onnx-genai-kv`) produce **one dense prefix
+   `kv_commit::live_prefix_ranges` in `nxrt-kv`) produce **one dense prefix
    per batch row**; at N>1 seq-major yields N scattered fragments per binding.
    `live_prefix_ranges` must be proven batch-correct (another crate).
 
    > **Corrected by #920.** `live_prefix_ranges` is in *this* crate —
-   > `crates/onnx-genai-engine/src/native_decode/kv_commit.rs:122` — not
-   > `onnx-genai-kv`, so no cross-crate coordination was needed. It now takes
+   > `crates/nxrt-engine/src/native_decode/kv_commit.rs:122` — not
+   > `nxrt-kv`, so no cross-crate coordination was needed. It now takes
    > `batch` and emits one dense run per sequence at a fixed full-context
    > stride, which is relocation-free; see the correction on §3 for why the
    > growing-bucket path is the one that cannot be made batch-general in

@@ -14,12 +14,12 @@ do not expand the admitted device, composite or persistence capabilities.
 
 **Two prerequisites have already merged, and the text reflects that rather than
 proposing them again.**
-[#2012](https://github.com/justinchuby/onnx-genai/pull/2012) (`1bf87c86`) built
+[#2012](https://github.com/justinchuby/nxrt/pull/2012) (`1bf87c86`) built
 the worker abstraction, `WorkerId`/`SessionPlacement`, and a `WorkerPool` of one
 — §1.1 and §4 are written on top of it.
-[#2019](https://github.com/justinchuby/onnx-genai/pull/2019) (`27b8945e2` +
+[#2019](https://github.com/justinchuby/nxrt/pull/2019) (`27b8945e2` +
 `f3c89255a`) gave session-derived ORT handles a structural `Arc<Session>`
-ownership edge and shipped `crates/onnx-genai-ort/src/thread_affinity.rs`. The
+ownership edge and shipped `crates/nxrt-ort/src/thread_affinity.rs`. The
 remaining engine primary/draft/EAGLE-3 holders and their persistent runners now
 use that shared ownership too, so §3.4 Rule A's holder conversion is complete.
 The explicit `Value`→allocator and environment ordering caveats remain, and the
@@ -116,11 +116,11 @@ The runtime implements that refusal. `SessionLeaseGuard::acquire` inserts into
 the lease set or returns
 `PackageCapabilityError::ExclusiveLeaseConflict { session }`, and `Drop` removes
 the entry so a pass that fails or panics does not strand the session
-(`crates/onnx-genai-engine/src/pipeline/workflow.rs:598-633`, acquired at
+(`crates/nxrt-engine/src/pipeline/workflow.rs:598-633`, acquired at
 `workflow.rs:1363`). The error is typed, is marked retryable
-(`crates/onnx-genai-engine/src/engine/capability.rs:50-61`), and the server maps
+(`crates/nxrt-engine/src/engine/capability.rs:50-61`), and the server maps
 it to HTTP 409 by matching the variant rather than the wording
-(`crates/onnx-genai-server/src/routes/mod.rs:523-525`).
+(`crates/nxrt-server/src/routes/mod.rs:523-525`).
 
 **Two separate facts stop that from being Decision 3, and the second is the one
 that is easy to miss.**
@@ -129,7 +129,7 @@ that is easy to miss.**
 
 > `// 3. ExclusiveLeaseConflict — the driver serializes passes, so this is`
 > `//    raised where it is decided and mapped where it is answered.`
-> — `crates/onnx-genai-server/src/tests.rs:4858-4859`
+> — `crates/nxrt-server/src/tests.rs:4858-4859`
 
 The test constructs the error by hand and checks the mapping, because no HTTP
 request sequence can produce it. A `RefCell<HashSet<String>>` on a
@@ -140,12 +140,12 @@ lease does not cover most sessions.** The worker's lease set is read at
 exactly one place, and only under two conditions:
 
 ```rust
-let session_state = onnx_genai_metadata::classify_session_state(workflow);
+let session_state = nxrt_metadata::classify_session_state(workflow);
 let _session_lease = match (self.session_id.as_deref(), session_state.carries_any()) {
     (Some(session_id), true) => {
         match SessionLeaseGuard::acquire(&engine.worker.session_leases, session_id) {
 ```
-— `crates/onnx-genai-engine/src/pipeline/workflow.rs:1390-1397`
+— `crates/nxrt-engine/src/pipeline/workflow.rs:1390-1397`
 
 The guard is taken only when the *interpreted workflow* declares session-scoped
 cells that carry. That path is reached only when the engine does **not** hold a
@@ -156,7 +156,7 @@ if !self.holds_decode_core() {
     ...
     return self.generate_in_workflow_session(
 ```
-— `crates/onnx-genai-engine/src/engine/runtime.rs:1231-1237`
+— `crates/nxrt-engine/src/engine/runtime.rs:1231-1237`
 
 A decode-core package — the ordinary LLM case — takes the other branch, keeps
 its conversation in `Engine::sessions: HashMap<SessionId, EngineSession>`
@@ -169,7 +169,7 @@ itself at `workflow.rs:631-660`).
 The two even use different identifier types. The interpreter's lease set is
 keyed by `String` (`pipeline/runtime_state.rs:279`, and `session_id: Option<String>` at
 `workflow.rs:258`); the decode core is keyed by
-`SessionId = SequenceId = u64` (`config.rs:389`, `onnx-genai-kv/src/lib.rs:61`).
+`SessionId = SequenceId = u64` (`config.rs:389`, `nxrt-kv/src/lib.rs:61`).
 The interpreter is handed a stringified copy of the numeric id at the boundary
 (`engine/runtime.rs:780`), so the two spaces agree by convention, not by type.
 
@@ -214,8 +214,8 @@ code rather than from folklore.
 
 | Handle | Location | Claim |
 |---|---|---|
-| `Session` (ORT) | `crates/onnx-genai-ort/src/session/mod.rs:1389-1396` (`Send`), `:1397-1406` (`Sync`) | `Send` unconditionally; `Sync` because "ORT documents concurrent `Run` on one session as safe *when the providers underneath it are*, which is precisely what `Session::supports_concurrent_run` reports" |
-| `Environment` (ORT) | `crates/onnx-genai-ort/src/env.rs:326-335` | `Send + Sync`; process-level handle ORT permits from multiple threads |
+| `Session` (ORT) | `crates/nxrt-ort/src/session/mod.rs:1389-1396` (`Send`), `:1397-1406` (`Sync`) | `Send` unconditionally; `Sync` because "ORT documents concurrent `Run` on one session as safe *when the providers underneath it are*, which is precisely what `Session::supports_concurrent_run` reports" |
+| `Environment` (ORT) | `crates/nxrt-ort/src/env.rs:326-335` | `Send + Sync`; process-level handle ORT permits from multiple threads |
 | `CublasLt` | `crates/onnx-runtime-ep-cuda/src/blas.rs:97-101` | "a cuBLASLt handle is not thread-affine" |
 | `PinnedStaging` | `crates/onnx-runtime-ep-cuda/src/runtime.rs:2123-2127` | a page-locked host allocation; the pointer is a plain address |
 
@@ -229,7 +229,7 @@ That is now a fact about the types rather than a hope: all three are structurall
 `!Send + !Sync`, as the `thread_affinity` module records — *"Rust already forbids
 that for a value the compiler can see: `IoBinding`, `Allocator`, and `Value` are
 `!Send + !Sync`, so a shared reference cannot reach a second thread"*
-(`crates/onnx-genai-ort/src/thread_affinity.rs:11-13`). Decision 4 therefore
+(`crates/nxrt-ort/src/thread_affinity.rs:11-13`). Decision 4 therefore
 places `IoBinding`, `Allocator` and `Value` in the per-worker category (§3.2)
 even though `Session` itself may be shared.
 
@@ -295,7 +295,7 @@ the wrong thread.
 ### 1.4 The lifecycle defect that set the precedent, and how it was fixed
 
 The categories in §1.3 are not theoretical. Until
-[#2019](https://github.com/justinchuby/onnx-genai/pull/2019) — landed as
+[#2019](https://github.com/justinchuby/nxrt/pull/2019) — landed as
 `27b8945e2` and `f3c89255a` — there was a live drop-order defect at `W = 1`. It
 is fixed. It is kept here in the past tense because it is the sharpest available
 evidence for why §3's ownership rules are structural rather than documented, and
@@ -328,18 +328,18 @@ enum BindingSession<'s> {
     Shared(Arc<Session>),
 }
 ```
-— `crates/onnx-genai-ort/src/binding.rs:17-26`
+— `crates/nxrt-ort/src/binding.rs:17-26`
 
 `Allocator` carries the same distinction as `AllocatorOrigin::{ProcessDefault,
-SessionBorrowed, SessionShared}` (`crates/onnx-genai-ort/src/allocator.rs:207-219`),
+SessionBorrowed, SessionShared}` (`crates/nxrt-ort/src/allocator.rs:207-219`),
 which decides both who releases the allocator and how long the session behind it
 must live. `PipelineModels::sessions` is now `BTreeMap<String, Arc<Session>>` so
-component code can take the owning form (`crates/onnx-genai-ort/src/loader.rs:429-436`),
+component code can take the owning form (`crates/nxrt-ort/src/loader.rs:429-436`),
 handed out by `shared_session` (`loader.rs:581-587`).
 `ExecutionIsland::session` is an `Arc<Session>` whose doc comment states the
 rule in the type's own words — *"`bindings` and `device_allocator` below each
 hold their own `Arc<Session>` and the refcount, not the field list, decides"*
-(`crates/onnx-genai-engine/src/pipeline/islands.rs:75-83`) — and
+(`crates/nxrt-engine/src/pipeline/islands.rs:75-83`) — and
 `StableIslandBinding` holds an `IoBinding<'static>` that co-owns it
 (`islands.rs:117-119`). A `compile_fail` doctest with a positive control holds
 the borrowed form to its lifetime (`binding.rs:46-70`).
@@ -357,7 +357,7 @@ The `Drop` impl now says exactly that:
 > allocator whose memory it holds, so ORT still requires every value to be
 > released before that allocator. Nothing in the type system says so, which is
 > exactly why it is done here explicitly instead of left to the field list.
-> — `crates/onnx-genai-engine/src/pipeline/mod.rs:189-208`
+> — `crates/nxrt-engine/src/pipeline/mod.rs:189-208`
 
 That is the correct scope for the remaining manual code: it no longer papers over
 a session/binding ordering problem that the types now solve, and it survives only
@@ -392,8 +392,8 @@ reason.
   bounded by `native_max_sessions` (`engine/model.rs:78-100`,
   `engine/runtime.rs:621-640`).
 - **`SessionId` is not its own type.** `pub type SessionId = SequenceId`
-  (`crates/onnx-genai-engine/src/config.rs:389`) and
-  `pub type SequenceId = u64` (`crates/onnx-genai-kv/src/lib.rs:61`). On the ORT
+  (`crates/nxrt-engine/src/config.rs:389`) and
+  `pub type SequenceId = u64` (`crates/nxrt-kv/src/lib.rs:61`). On the ORT
   path `create_session` *returns the KV sequence id directly*
   (`engine/runtime.rs:1538`), so the session identifier and the paged-KV
   sequence identifier are the same number. This matters in §4.1.
@@ -413,14 +413,14 @@ reason.
   `ByteBudget` is already `Arc<Mutex<BudgetState>>` and documents itself as *"A
   shared, dynamic, cross-session KV byte budget"* whose clones "account against a
   single running total"
-  (`crates/onnx-genai-scheduler/src/byte_budget.rs:122-133`), `HostGovernor`
+  (`crates/nxrt-scheduler/src/byte_budget.rs:122-133`), `HostGovernor`
   keeps its ledger behind `Mutex<Ledger>`
-  (`crates/onnx-genai-scheduler/src/pressure.rs:416-431`), and
+  (`crates/nxrt-scheduler/src/pressure.rs:416-431`), and
   `HostGovernorAccounting` bridges to it through `Mutex<Outstanding>`
-  (`crates/onnx-genai-scheduler/src/host_lease.rs:50-60`).
+  (`crates/nxrt-scheduler/src/host_lease.rs:50-60`).
 - **KV is one table per worker.** `PagedKvCache` owns a `PageTable` whose
   sequence ids are unique within that instance
-  (`crates/onnx-genai-kv/src/paged_cache.rs:57-62`). `SessionPlacement` supplies
+  (`crates/nxrt-kv/src/paged_cache.rs:57-62`). `SessionPlacement` supplies
   the worker qualification outside it.
 - **Continuous batching does not carry sessions.** `run_static_engine_driver`
   states plainly that *"The current `ContinuousBatchManager` API accepts
@@ -450,7 +450,7 @@ reason.
   leaves named histories intact. Neither primitive provides Native fork plans.
 - **Copy-on-write leases are refused at load.** The policy enum admits
   `copy_on_write` (`schema/inference_metadata.schema.json:3248-3254`) and the
-  loader rejects it (`crates/onnx-genai-engine/tests/workflow_session_continuation.rs:695-702`).
+  loader rejects it (`crates/nxrt-engine/tests/workflow_session_continuation.rs:695-702`).
 
 ---
 
@@ -598,11 +598,11 @@ edge in exactly the shape this rule asks for:
 
 - `IoBinding` replaced its non-owning `*const Session` with
   `BindingSession { Borrowed(&'s Session), Shared(Arc<Session>) }`
-  (`crates/onnx-genai-ort/src/binding.rs:17-26`), and
+  (`crates/nxrt-ort/src/binding.rs:17-26`), and
   `IoBinding::for_shared_session` yields the `IoBinding<'static>` a worker needs
   (`binding.rs:100-102`).
 - `Allocator` carries `AllocatorOrigin { ProcessDefault, SessionBorrowed(&'s Session), SessionShared(Arc<Session>) }`
-  (`crates/onnx-genai-ort/src/allocator.rs:207-219`) instead of nothing, with
+  (`crates/nxrt-ort/src/allocator.rs:207-219`) instead of nothing, with
   `Allocator::for_shared_session_device` producing `Allocator<'static>`
   (`allocator.rs:294-300`).
 - `Session::shared_device_allocator` is callable only on an `Arc<Session>`
@@ -611,15 +611,15 @@ edge in exactly the shape this rule asks for:
   declared first"* (`session/mod.rs:1175-1177`).
 - The holders that hand these out were converted with it:
   `PipelineModels::sessions: BTreeMap<String, Arc<Session>>`
-  (`crates/onnx-genai-ort/src/loader.rs:435`) and
+  (`crates/nxrt-ort/src/loader.rs:435`) and
   `ExecutionIsland::session: Arc<Session>`
-  (`crates/onnx-genai-engine/src/pipeline/islands.rs:83`).
+  (`crates/nxrt-engine/src/pipeline/islands.rs:83`).
 
 **One edge is still missing, and it bounds what Rule A currently buys.** `Value`
 does not hold a back-reference to the `Allocator` it was allocated from, so a
 device `Value` can still outlive its allocator by field order. The `Drop for
 WorkflowRuntime` doc comment states this as the reason its manual clears remain
-(`crates/onnx-genai-engine/src/pipeline/mod.rs:189-200`), and the ORT test helper
+(`crates/nxrt-engine/src/pipeline/mod.rs:189-200`), and the ORT test helper
 spells out the order a caller must keep: *"`Value` (frees memory through the
 allocator), then the `Allocator`, then …"* (`value.rs:2443-2448`). §4.3 therefore
 carries "release values before their allocator" as an explicit worker obligation
@@ -631,9 +631,9 @@ rather than treating Rule A as complete.
 |---|---|---|
 | `Engine::session` | `Option<Arc<Session>>` | `engine/model.rs` |
 | `Eagle3Model::session` | `Arc<Session>` | `engine/model.rs` |
-| `DraftModel::session` | `Arc<Session>` | `crates/onnx-genai-engine/src/session.rs` |
+| `DraftModel::session` | `Arc<Session>` | `crates/nxrt-engine/src/session.rs` |
 | `MtpModel::session` | `Arc<Session>` | `engine/model.rs` |
-| stored runner session owner | `OrtSessionOwner::Shared(Arc<Session>)` | `crates/onnx-genai-ort/src/session_owner.rs` |
+| stored runner session owner | `OrtSessionOwner::Shared(Arc<Session>)` | `crates/nxrt-ort/src/session_owner.rs` |
 
 The engine no longer extends a borrowed `&Session` to `'static` for persistent
 decode runners. `DecodeSession`, `StaticCacheDecodeSession`,
@@ -678,7 +678,7 @@ repository structurally enforces that.** The requirement is written down:
 > ORT requires the `OrtEnv` to outlive every `OrtSession`. Releasing the session
 > after its environment is a use-after-free that crashes with
 > STATUS_ACCESS_VIOLATION at `ReleaseSession`.
-> — `crates/onnx-genai-ort/src/value.rs:2394-2397` (and again at `:2443-2448`)
+> — `crates/nxrt-ort/src/value.rs:2394-2397` (and again at `:2443-2448`)
 
 And `Environment`'s own SAFETY comment describes the discipline it depends on:
 it *"releases it once from `Drop` after owning structs have dropped their
@@ -701,7 +701,7 @@ fix, because any other owner that forgets to keep it last is wrong again.
 The environment lives in a process-wide
 `OnceLock<Mutex<EnvironmentLifecycle>>` (`env.rs:45-48`), and EP plugin
 registration is likewise ambient — *"ORT plugin registration is process-global"*
-(`crates/onnx-genai-ort/src/session/plugin.rs:120-123`), serialized through a
+(`crates/nxrt-ort/src/session/plugin.rs:120-123`), serialized through a
 global registry (`env.rs:50-55`, `:255-257`).
 
 So session → environment is exactly the same category of defect as §1.4's
@@ -733,7 +733,7 @@ Until one is chosen, two things follow, and both are normative:
 `Drop`.** Affinity is enforced in three layers, in order of preference.
 
 **This rule is no longer a proposal for the ORT layer.** #2019 shipped
-`crates/onnx-genai-ort/src/thread_affinity.rs`, which implements all three layers
+`crates/nxrt-ort/src/thread_affinity.rs`, which implements all three layers
 in the shape below. What this section now does is (a) state the semantics
 precisely, because a reader who assumes "pinning" will design the wrong routing
 layer, and (b) scope the remaining work, which is the native/CUDA handles and
@@ -777,7 +777,7 @@ Structural `!Send` is not always achievable — ORT's `Session` is `Send + Sync`
 another. Where it is achievable it is mandatory; where it is not, B.2 and B.3
 apply. **The remaining B.1 work is the container, not the leaf**: the module doc
 names it — *"What the compiler cannot see is a resource smuggled inside a
-container that carries its own `unsafe impl Send` (`onnx_genai_engine::Engine`
+container that carries its own `unsafe impl Send` (`nxrt_engine::Engine`
 does), and that is the case this module names"* (`thread_affinity.rs:13-15`).
 §10 is that case.
 
@@ -948,7 +948,7 @@ recreated; it is not silently rebound to a healthy worker.
 ### 4.2 The routing lease
 
 ✅ **Shipped (Phase 2).** The lease described below exists as
-`crates/onnx-genai-server/src/lease.rs`: `SessionLeases`, a sharded map of
+`crates/nxrt-server/src/lease.rs`: `SessionLeases`, a sharded map of
 `ModelSessionPlacement`, owned by the `SessionRegistry` — the one routing-layer
 map of client id → conversation, shared by every loaded model — and acquired
 through `SessionRegistry::acquire` before any command is built. `SessionLeaseGuard` is the RAII half, and it is `#[must_use]`. The
@@ -1321,7 +1321,7 @@ separate contracts; see [Native session state](../NATIVE_SESSION_STATE.md).
 
 The server maps client `X-Session-Id` strings to conversations through
 `SessionRegistry`, an `Arc<Mutex<SessionRegistryInner>>` with its own LRU
-(`crates/onnx-genai-server/src/session.rs:11-20`,
+(`crates/nxrt-server/src/session.rs:11-20`,
 `routes/completions.rs:1310-1340`). That map is already thread-safe and already
 handles the create race explicitly with `SessionClaim::{Existing, Claimed}`, a
 loser closing the session it opened rather than leaking it
@@ -1533,7 +1533,7 @@ is intra-worker; the other is inter-worker.
 The resulting structure: each worker runs its own continuous batch loop over its
 own rows, of the shape `ContinuousBatchManager` already implements — a FIFO queue
 admitted into a fixed number of physical decode rows
-(`crates/onnx-genai-engine/src/batched.rs:167-173`), stepped by advancing every
+(`crates/nxrt-engine/src/batched.rs:167-173`), stepped by advancing every
 row with pending logits (`batched.rs:381`). The pool multiplies the number of
 such loops; it does not change any one of them.
 
@@ -1597,7 +1597,7 @@ sentence is false for three of the five: `IoBinding`, `Allocator` and `Value` ar
 `!Send + !Sync` and carry `OwnerThread` records (§3.4). The `thread_affinity`
 module names the situation explicitly — *"What the compiler cannot see is a
 resource smuggled inside a container that carries its own `unsafe impl Send`
-(`onnx_genai_engine::Engine` does), and that is the case this module names"*
+(`nxrt_engine::Engine` does), and that is the case this module names"*
 (`thread_affinity.rs:13-15`). The runtime guard now catches a violation and
 reports it; §10's job is to make the violation unrepresentable, and until it is
 done the `unsafe impl` is the thing standing between the compiler and a bug it
@@ -1608,7 +1608,7 @@ was *"The engine is moved exactly once into the dedicated driver thread"*.
 `EngineDriver::start` now passes a `Send` load closure to `WorkerHandle::spawn`;
 the worker constructs the engine, reports a typed ready result, runs it, and
 drops it before exiting. There is no cross-thread engine move to justify, and
-`onnx-genai-server` now uses `#![forbid(unsafe_code)]`.
+`nxrt-server` now uses `#![forbid(unsafe_code)]`.
 
 **`unsafe impl Send for Engine` (`engine/model.rs:221-229`) remains until Phase
 3, where `Engine` is decomposed.** What remains after that split is:
@@ -1740,7 +1740,7 @@ sufficient.
 **The condition for revisiting.** This rejection is contingent, and the condition
 is precise: if every handle a session transitively owns proves `Send + Sync`
 *with an audited justification of the kind ORT's `Session` already carries*
-(`onnx-genai-ort/src/session/mod.rs:1389-1406`) — meaning no bound context, no
+(`nxrt-ort/src/session/mod.rs:1389-1406`) — meaning no bound context, no
 owning stream, no thread-local capture state — then a lock-based design becomes
 sound, and grounds 3 and 4 fall away. Grounds 1 and 2 would still stand. Today
 that condition is not met, and the evidence is in the table in §1.3.
@@ -1784,7 +1784,7 @@ model checker over a simulated scheduler would not exercise the thread-affinity
 constraints that are the whole point. The house pattern is real threads with
 barriers — for example `crates/mlas-sys/tests/concurrent_dispatch.rs:57-105`
 (`std::thread::scope`, asserts no dispatch returns with unwritten slots),
-`crates/onnx-genai-scheduler/tests/pressure_conformance.rs:1011-1023` (spawns a
+`crates/nxrt-scheduler/tests/pressure_conformance.rs:1011-1023` (spawns a
 reclaim thread, asserts the waiter wakes), and
 `crates/onnx-runtime-comm/tests/collective_ordering_conformance.rs:418-445`
 (per-rank threads, asserts the concurrent trace replays). These tests follow it.
@@ -1900,7 +1900,7 @@ tasks on a multi-threaded Tokio runtime (`flavor = "multi_thread"`) on a
 13. **Session-derived resources keep the session alive.** ✅ **Shipped by #2019
     for ORT** — `a_shared_binding_keeps_its_session_alive_past_the_owners_last_handle`
     and `a_shared_allocator_keeps_its_session_alive_and_releases_before_it`
-    (`crates/onnx-genai-ort/tests/session_thread_contract.rs:203-245`) drop the
+    (`crates/nxrt-ort/tests/session_thread_contract.rs:203-245`) drop the
     caller's last `Session` handle first and assert the derived resource still
     tears down cleanly. What this design adds is the same test for the holders
     §3.4 has not converted (`Engine::session`, `Eagle3Model`, `DraftModel`), and
@@ -2027,7 +2027,7 @@ The gates, stated so they are both meetable and meaningful:
   is the gate that makes the phased rollout in §13 reversible.
 
 Both backends are selected as CI already selects them:
-`cargo test --locked -p onnx-genai-engine --features native-backend --
+`cargo test --locked -p nxrt-engine --features native-backend --
 --test-threads=1` for native, and the ORT-backed package set likewise with
 `--test-threads=1` (`.github/workflows/ci.yml:960-968` and `:949-953`
 respectively). Note the irony and handle it explicitly: the harness pins
@@ -2048,7 +2048,7 @@ tier-scoped and no single device generalizes.
 - **`W=1` throughput and TTFT** against the pre-migration driver, measured on
   the same host. The existing absolute floors are the model for how this is
   expressed: `NATIVE_CPU_DECODE_FLOOR_TOK_PER_S = 18.0` and its roofline
-  fraction (`crates/onnx-genai-bench/tests/profile_native.rs:15-16`), which
+  fraction (`crates/nxrt-bench/tests/profile_native.rs:15-16`), which
   protect against catastrophic regressions rather than measuring goodness.
 - **Single-session latency at `W>1`.** A session alone in the pool must not pay
   for the pool's existence. Routing overhead is one atomic read and a channel
@@ -2104,7 +2104,7 @@ already complete.**
 (`binding.rs:17-26`, `allocator.rs:207-219`), the `thread_affinity` module
 supplies structural `!Send`, typed affinity errors and a non-panicking teardown
 form (§3.4, Rule B), and §12.1's tests 13–15 exist in
-`crates/onnx-genai-ort/tests/session_thread_contract.rs`. Phase 1 no longer
+`crates/nxrt-ort/tests/session_thread_contract.rs`. Phase 1 no longer
 blocks on it, and Phase 2 no longer waits for it.
 
 ✅ **Done: the remaining engine session holders and persistent runners now use
@@ -2204,7 +2204,7 @@ The gate is §12.2's `W = 1` bit-identity requirement against the pre-migration
 driver, which is unconditional at `W = 1` and therefore a real gate.
 
 ✅ **Landed: the routing lease itself, and the refusal it makes reachable.**
-`crates/onnx-genai-server/src/lease.rs` holds `SessionLeases` (a sharded map
+`crates/nxrt-server/src/lease.rs` holds `SessionLeases` (a sharded map
 keyed by `ModelSessionPlacement`) and the `#[must_use]` RAII `SessionLeaseGuard`.
 The `SessionRegistry` owns the one map, because §4.2 requires it be readable
 before a command exists and §5.1 requires the same map answer for every loaded
@@ -2320,7 +2320,7 @@ rows in flight.
   session-concurrency claim.
 - The C ABI exposes no session lifecycle today
   (its entire exported surface runs from `oge_last_error` to `oge_string_free`,
-  `crates/onnx-genai-capi/src/lib.rs:79-423`, with no `oge_session_*` entry
+  `crates/nxrt-capi/src/lib.rs:79-423`, with no `oge_session_*` entry
   point), so it gains a thread-safety
   guarantee and loses nothing. Its thread-local `oge_last_error`
   (`capi/src/lib.rs:54-68`) is already correct for a multi-threaded caller.

@@ -13,7 +13,7 @@ Host: 2-socket Intel Xeon Platinum 8480C (96 cores visible), NVIDIA H200 present
 Command:
 
 ```text
-cargo build --release -p onnx-genai-bench --features bench-native --bin profile_native
+cargo build --release -p nxrt-bench --features bench-native --bin profile_native
 ./target/release/profile_native --synthetic --tokens 64 --warmups 1 --runs 5 --ep cpu
 ```
 
@@ -33,7 +33,7 @@ hardware execution path, model/workload, and batch size.
 
 ## Synthetic decoder
 
-`onnx-genai-bench::synthetic_decoder` builds the model with the native IR
+`nxrt-bench::synthetic_decoder` builds the model with the native IR
 `Value`/`Node`/`Graph` API and constructs an encoder `Model` to write an inspectable
 ONNX artifact (about 344 KiB). The timed session is built from that same IR graph
 with `InferenceSession::from_graph`, then wrapped by

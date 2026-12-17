@@ -5,7 +5,7 @@ Status: **Normative**
 This is the normative specification of the portable inference-metadata contract.
 It defines the target contract independently of any current parser, runtime,
 exporter, or optimization. Implementation and conformance work is tracked in
-[#2303](https://github.com/justinchuby/onnx-genai/issues/2303).
+[#2303](https://github.com/justinchuby/nxrt/issues/2303).
 
 Requirement keywords (**MUST**, **MUST NOT**, **SHOULD**, **MAY**) are used in
 the RFC 2119 sense.
@@ -312,7 +312,7 @@ runtime may decline them and use a generic or isolated path.
 
 ### 4.4 Semantic identity
 
-`onnx_genai_metadata::identity::semantic_identity` computes a canonical hash
+`nxrt_metadata::identity::semantic_identity` computes a canonical hash
 over the *normalized* document:
 
 - keys sorted;
@@ -818,7 +818,7 @@ A prefix cache entry is only reusable if everything that could have changed the
 state is the same. Enumerating that by hand is how caches go wrong, so the
 dependency set is **derived**:
 
-`onnx_genai_metadata::cache::cache_dependencies` walks the workflow SSA graph
+`nxrt_metadata::cache::cache_dependencies` walks the workflow SSA graph
 and the component dataflow backwards from every emitted value and every state
 write, through producers and value aliases (phi merges and lowered transfers),
 and collects:
@@ -1961,7 +1961,7 @@ it implements completely. Unsupported identifiers, versions, state/effect
 participants, output protocols, proposal forms, and optimization preconditions
 fail before semantic mutation. Implementation slices, fixtures, diagnostics,
 and acceptance evidence are tracked in
-[#2303](https://github.com/justinchuby/onnx-genai/issues/2303), not in this
+[#2303](https://github.com/justinchuby/nxrt/issues/2303), not in this
 specification.
 
 ## Appendix A: examples

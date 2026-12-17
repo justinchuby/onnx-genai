@@ -73,7 +73,7 @@ worker. Workers stay warm and steal-ready across all 121 projections.
 
 ### Chosen seam and gating
 
-Seam: **`onnx-genai-engine` `native_decode.rs`**, wrapping
+Seam: **`nxrt-engine` `native_decode.rs`**, wrapping
 `self.session.run(&bindings)` in `with_decode_pool_scope(...)` **only when
 `token_ids.len() == 1`** (the M=1 single-token decode case).
 

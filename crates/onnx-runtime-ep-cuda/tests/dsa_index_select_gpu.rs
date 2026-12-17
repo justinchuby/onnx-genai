@@ -1539,7 +1539,7 @@ fn supports_op_declines_malformed_nodes_at_capability_time() {
 // This is a perf probe: it is `#[ignore]`d and only runs when invoked
 // explicitly. It makes **no** full-size tok/s claim; it reports per-launch
 // microseconds and the fixed scratch VRAM for tiny and real GLM indexer
-// dimensions only. onnx-genai-kv remains the sole page authority — this op
+// dimensions only. nxrt-kv remains the sole page authority — this op
 // allocates no pages, only a `B*S*T` f32 score buffer plus a `B*S*T` u8 allowed
 // mask in the executor-owned SessionPersistent workspace.
 // ---------------------------------------------------------------------------

@@ -15,7 +15,7 @@ The tokenizer maps ``<image>`` to the placeholder id and the ordinary word
 ``img`` to the image token id, both inside the decoder's 8-token vocabulary, so
 the expanded prompt stays decodable and the generated text is printable.
 
-This is the fixture behind `crates/onnx-genai-cli`'s image-input coverage and
+This is the fixture behind `crates/nxrt-cli`'s image-input coverage and
 mirrors exactly what the OpenAI-compatible server derives for `image_url`
 content parts.
 """

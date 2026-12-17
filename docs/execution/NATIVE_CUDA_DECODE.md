@@ -359,8 +359,8 @@ Today the session crate depends only on the CPU EP
 ([session Cargo.toml, lines
 11-18](../../crates/onnx-runtime-session/Cargo.toml#L11-L18)), while the engine and
 benchmark already carry optional CUDA EP dependencies ([engine Cargo.toml, lines
-11-33](../../crates/onnx-genai-engine/Cargo.toml#L11-L33), [benchmark Cargo.toml,
-lines 10-34](../../crates/onnx-genai-bench/Cargo.toml#L10-L34)). Wire those features
+11-33](../../crates/nxrt-engine/Cargo.toml#L11-L33), [benchmark Cargo.toml,
+lines 10-34](../../crates/nxrt-bench/Cargo.toml#L10-L34)). Wire those features
 through to `onnx-runtime-session/cuda`; do not make CUDA a default build
 dependency.
 
@@ -454,7 +454,7 @@ happen before capture, never between replays.
 full attention mask on the host, passes all past tensors through
 `InferenceSession::run`, collects every present output, and rotates those
 outputs into the next step ([native_decode.rs, lines
-225-307](../../crates/onnx-genai-engine/src/native_decode.rs#L225-L307)). On CPU
+225-307](../../crates/nxrt-engine/src/native_decode.rs#L225-L307)). On CPU
 this is correct. On CUDA, if implemented through ordinary graph boundaries, it
 would cause context-sized KV transfers every token.
 
@@ -547,7 +547,7 @@ The desired steady-state boundary is:
 
 Before M3, the native adapter constructed an attention-mask vector of
 `total_len` on every step ([native_decode.rs, lines
-235-253](../../crates/onnx-genai-engine/src/native_decode.rs#L235-L253)). For graph
+235-253](../../crates/nxrt-engine/src/native_decode.rs#L235-L253)). For graph
 capture, this must be a fixed-capacity mask whose newly valid element is updated
 each token, or a mask subgraph specialized to scalar sequence lengths.
 
@@ -656,17 +656,17 @@ conceptually, without reusing its implementation:
 
 1. **Process-unique capture identity.** Each decode session claims a unique
    positive graph id; prefill uses a no-capture sentinel ([ORT decode, lines
-   18-37](../../crates/onnx-genai-ort/src/decode.rs#L18-L37)).
+   18-37](../../crates/nxrt-ort/src/decode.rs#L18-L37)).
 2. **Persistent fixed-address buffers.** Captured input, mask, logits, and shared
    KV values live for the capture's lifetime ([lines
-   138-168](../../crates/onnx-genai-ort/src/decode.rs#L138-L168)).
+   138-168](../../crates/nxrt-ort/src/decode.rs#L138-L168)).
 3. **Refresh CPU inputs every step.** ORT's captured graph replays against
    stable internal device inputs, so the CPU bindings must be refreshed or the
    first token freezes ([lines
-   431-465](../../crates/onnx-genai-ort/src/decode.rs#L431-L465)).
+   431-465](../../crates/nxrt-ort/src/decode.rs#L431-L465)).
 4. **Device KV makes the step O(1) in cache movement.** Shared buffers are
    allocated through the device allocator and bound as both past and present
-   ([lines 810-858](../../crates/onnx-genai-ort/src/decode.rs#L810-L858)).
+   ([lines 810-858](../../crates/nxrt-ort/src/decode.rs#L810-L858)).
 
 For native CUDA, assign a process-unique `CaptureId`, own one graph executable
 per live generation, and invalidate/recreate it after reset or a structural

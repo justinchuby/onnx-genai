@@ -2452,7 +2452,7 @@ shapes is unattributed and is the next thing to chase on this axis.
 > measured. The main table in §29.3, and every ratio in §18 and §27, is an **MLAS-arm**
 > number. See §31.6 for exactly which tables are affected.
 
-`onnx-genai-bench` declares `required-features = ["mlas"]`, so `bench_generic` can only
+`nxrt-bench` declares `required-features = ["mlas"]`, so `bench_generic` can only
 be built with MLAS linked in. Every ratio published in this document - including §27's
 66-cell grid - was therefore produced by the **MLAS-linked build**, and where a kernel
 has an MLAS arm (`softmax_rows_serial` does) that arm is what was measured.
@@ -2578,7 +2578,7 @@ evidence the test is sound until you know *why* it did not fire.
 
 ### 31.1 The defect
 
-`crates/onnx-genai-bench/Cargo.toml` declared:
+`crates/nxrt-bench/Cargo.toml` declared:
 
 ```toml
 [[bin]]
@@ -4875,7 +4875,7 @@ the routing code, with no timing at all, and the answer is no:
   `with_decode_pool_scope`. Neither is a process-global, so no other thread's
   decode loop can turn this on for the benchmark's engine thread.
 * The only production callers of that scope are under
-  `onnx-genai-engine/src/native_decode/` -- the generation loop in `cpu.rs`
+  `nxrt-engine/src/native_decode/` -- the generation loop in `cpu.rs`
   (445, 578, 584) and the speculative proposer (`proposer.rs:325`).
   `bench_generic` never mentions `native_decode`; it drives graphs through
   `onnx-runtime-session`.
@@ -4974,7 +4974,7 @@ while the native arm has nowhere else to go. And like reason 1 it grows with
 stands its auto-mask down:
 
 ```
-onnx-genai: CPU decode budget 16 bounds the prefill/MLAS Rayon pool; process
+nxrt: CPU decode budget 16 bounds the prefill/MLAS Rayon pool; process
 CPU affinity is left to the explicit ONNX_GENAI_CPU_DECODE_AFFINITY setting
 ```
 

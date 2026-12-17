@@ -314,11 +314,11 @@ jobs:
       - name: Build Linux offline crates
         run: >-
           cargo build --locked
-          -p onnx-genai-comfyui-config
-          -p onnx-genai-metadata
-          -p onnx-genai-kv
-          -p onnx-genai-runtime-config
-          -p onnx-genai-scheduler
+          -p nxrt-comfyui-config
+          -p nxrt-metadata
+          -p nxrt-kv
+          -p nxrt-runtime-config
+          -p nxrt-scheduler
           -p onnx-runtime-protocol-trace
           -p onnx-runtime-ir
           -p onnx-runtime-ep-api
@@ -329,9 +329,9 @@ jobs:
           -p onnx-runtime-quantization
           -p onnx-runtime-session
           -p onnx-runtime-tracer
-          -p onnx-genai-preprocess
+          -p nxrt-preprocess
           -p onnx-std
-          -p onnx-genai-router
+          -p nxrt-router
           -p onnx-runtime-memory -p onnx-runtime-virtual-memory -p onnx-runtime-memory-api -p onnx-runtime-memory-governor -p onnx-runtime-cuda-memory
           -p onnx-runtime-cpuinfo
           -p onnx-runtime-eager
@@ -349,7 +349,7 @@ jobs:
       - name: Build the native profiling bin
         run: >-
           cargo build --locked
-          -p onnx-genai-bench --features bench-native --bin profile_native
+          -p nxrt-bench --features bench-native --bin profile_native
       # The broad offline package run below includes this target, but a
       # dedicated guarded step keeps the repository-wide fixture census visible
       # in a required check and refuses a zero-test target. The guard checks a
@@ -362,7 +362,7 @@ jobs:
           . ./scripts/test_step.sh
           run_test_step "checked-in ONNX fixture census" \
             cargo test --locked \
-            -p onnx-genai-metadata \
+            -p nxrt-metadata \
             --test textproto_fixtures
       # The package set is resolved into a variable before use, never
       # substituted inline. As `cargo test $(resolver ...)` a resolver failure
@@ -756,13 +756,13 @@ jobs:
           shellcheck scripts/test_step.sh scripts/test_step_test.sh
           bash scripts/test_step_test.sh
 
-      # onnx-genai-engine's native decode path only compiles when this feature
+      # nxrt-engine's native decode path only compiles when this feature
       # is on. Without this step a refactor can leave it uncompilable while
       # every other job still passes -- which is exactly what happened when
       # native_decode.rs and engine.rs were split into module trees.
       #
-      # onnx-genai-server was added after the same thing happened to it: a
-      # `#[cfg(feature = "native-backend")]` test in `onnx-genai-server/src/tests.rs`
+      # nxrt-server was added after the same thing happened to it: a
+      # `#[cfg(feature = "native-backend")]` test in `nxrt-server/src/tests.rs`
       # called `EngineDriver::generate` with the arity it had before a third
       # parameter was added, and `main` sat uncompilable under this feature while
       # Fast, Rust quality and every coverage lane stayed green (#1944). This
@@ -772,8 +772,8 @@ jobs:
       - name: Check the native backend compiles
         run: >-
           python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1 --locked --all-targets
-          -p onnx-genai-engine -p onnx-genai-server
-          --features onnx-genai-engine/native-backend,onnx-genai-server/native-backend
+          -p nxrt-engine -p nxrt-server
+          --features nxrt-engine/native-backend,nxrt-server/native-backend
           -- -D warnings
 
       # The mirror image of the step above, and the other half of the same hole.
@@ -802,7 +802,7 @@ jobs:
       - name: Check the default features compile clean
         run: >-
           python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1 --locked --all-targets
-          -p onnx-genai-engine -p onnx-genai-server
+          -p nxrt-engine -p nxrt-server
           -- -D warnings
 
       # Preserve exact refusal evidence without uploading source staging or
@@ -825,7 +825,7 @@ jobs:
             ${{ runner.temp }}/nxrt-maintained-lint/*/original-units/*.json
             ${{ runner.temp }}/nxrt-maintained-lint/*/original-units/*.stderr
 
-      # onnx-genai, -capi, -cli, -engine, -ort and -server were executed by no
+      # nxrt, -capi, -cli, -engine, -ort and -server were executed by no
       # required status check: `Fast (Linux x86_64)` derives its set as
       # everything *minus* these (their tests require explicit ORT reference
       # execution), the test
@@ -1278,8 +1278,8 @@ jobs:
 
       # Build the Native-default CLI without downloading an ORT runtime. This
       # reference test lane provisions its pinned comparison library explicitly.
-      - name: Build onnx-genai-cli
-        run: cargo build --locked -p onnx-genai-cli
+      - name: Build nxrt-cli
+        run: cargo build --locked -p nxrt-cli
       - name: Provision explicit ORT reference runtime
         shell: bash
         run: |
@@ -1289,8 +1289,8 @@ jobs:
           echo "ONNX_GENAI_ORT_LIB_DIR=$reference_lib" >> "$GITHUB_ENV"
           echo "NXRT_ORT_LIB_DIR=$reference_lib" >> "$GITHUB_ENV"
           echo "$reference_lib" >> "$GITHUB_PATH"
-      - name: Test onnx-genai-cli with coverage
-        run: cargo llvm-cov --locked --no-clean --codecov --output-path codecov-cli-ort.json -p onnx-genai-cli
+      - name: Test nxrt-cli with coverage
+        run: cargo llvm-cov --locked --no-clean --codecov --output-path codecov-cli-ort.json -p nxrt-cli
       # These crates use the explicitly provisioned ONNX Runtime reference above.
       # The set is still derived from the workspace inventory, not hand-copied
       # here; adding a new ORT-backed crate means classifying it in the script.
@@ -1312,16 +1312,16 @@ jobs:
         env:
           MOBIUS_WORKFLOW_CONFORMANCE_DIR: ${{ github.workspace }}/tests/fixtures/onnx_genai_workflows
         run: >-
-          cargo test --locked -p onnx-genai-engine
+          cargo test --locked -p nxrt-engine
           --test onnx_genai_workflow_conformance
       # `native-backend` is CPU-runnable: it selects the native CPU EP/session
       # crates, while CUDA-only engine integration tests are behind
       # required-features = ["native-cuda"] and are not selected here.
       # Serialize these tests because native session selection uses process-wide
       # environment overrides; parallel execution can interfere across tests.
-      - name: Test onnx-genai-engine native backend
+      - name: Test nxrt-engine native backend
         run: >-
-          cargo test --locked -p onnx-genai-engine --features native-backend
+          cargo test --locked -p nxrt-engine --features native-backend
           -- --test-threads=1
       # `!cancelled()` rather than the implicit `success()`: this is the only
       # job that sets `NXRT_REQUIRE_ORT_TESTS=1` with ORT present, so it is the
@@ -1353,13 +1353,13 @@ jobs:
           flags: ${{ matrix.coverage_flag }}
           fail_ci_if_error: false
           token: ${{ secrets.CODECOV_TOKEN }}
-      - name: Clippy onnx-genai-cli
-        run: python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1 --locked -p onnx-genai-cli --all-targets -- -D warnings
+      - name: Clippy nxrt-cli
+        run: python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1 --locked -p nxrt-cli --all-targets -- -D warnings
       # The step above builds these crates with their *default* features, under
       # which every `#[cfg(feature = "native-cuda")]` block evaluates to false
       # and is therefore never parsed as code -- it cannot be type-checked or
       # linted, so a defect there is invisible rather than red. #1632 closed
-      # that hole for `onnx-genai-engine` on the CUDA job; these two crates
+      # that hole for `nxrt-engine` on the CUDA job; these two crates
       # could not go there because both link the downloaded ONNX Runtime, which
       # that job deliberately excludes. This is their home instead.
       #
@@ -1367,14 +1367,14 @@ jobs:
       # default configuration is what ships, so it must keep being checked on
       # its own rather than being replaced by a union of both.
       #
-      # `onnx-genai-cli/native-cuda` pulls in `onnx-genai-server/native-cuda`
+      # `nxrt-cli/native-cuda` pulls in `nxrt-server/native-cuda`
       # transitively, but `-D warnings` is only enforced for packages named
       # with `-p`, so the server is listed explicitly.
-      - name: Clippy onnx-genai-cli and onnx-genai-server with native CUDA
+      - name: Clippy nxrt-cli and nxrt-server with native CUDA
         run: >-
           python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1 --locked
-          -p onnx-genai-cli -p onnx-genai-server
-          --features onnx-genai-cli/native-cuda,onnx-genai-server/native-cuda
+          -p nxrt-cli -p nxrt-server
+          --features nxrt-cli/native-cuda,nxrt-server/native-cuda
           --all-targets -- -D warnings
 
   cuda-compile-linux:
@@ -1589,7 +1589,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: >-
           python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1 --locked
-          -p onnx-genai-engine
+          -p nxrt-engine
           --features native-cuda
           --all-targets
           -- -D warnings

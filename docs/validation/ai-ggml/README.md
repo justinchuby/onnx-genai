@@ -728,7 +728,7 @@ The Rust fixture also verifies rank-three selection, local negative
 indices and rejection of IDs that would spill into another batch.
 
 The complete mixed GGUF fixture runs with
-`cargo test --locked -p onnx-genai-mobius --test qwen4exp_mixed_native qwen4_mixed_ai_ggml_packed_projections_and_complete_state`.
+`cargo test --locked -p nxrt-mobius --test qwen4exp_mixed_native qwen4_mixed_ai_ggml_packed_projections_and_complete_state`.
 It uses the original keyed checkpoint and the independent NumPy oracle
 for both whole and cached chunked execution.
 
@@ -809,7 +809,7 @@ cc -Wno-deprecated-declarations -I "$LLAMA_SRC/include" -I "$LLAMA_SRC/ggml/incl
 "$FIXTURE/llama_logits" --dequantize "$MODEL" "$FIXTURE/smollm2-dequantized.gguf"
 "$FIXTURE/llama_logits" "$FIXTURE/smollm2-dequantized.gguf" "$FIXTURE/smollm2-llama.f32"
 NXRT_AI_GGML_CHECKPOINT="$MODEL" NXRT_AI_GGML_LLAMA_LOGITS="$FIXTURE/smollm2-llama.f32" \
-  cargo test --release --locked -p onnx-genai-mobius --test ai_ggml_checkpoint \
+  cargo test --release --locked -p nxrt-mobius --test ai_ggml_checkpoint \
   smollm2_q4_k_m_ai_ggml_logits -- --ignored --nocapture
 ```
 
@@ -850,7 +850,7 @@ git -C "$LLAMA_SRC" apply --unidiff-zero "$(pwd)/docs/validation/ai-ggml/llama_f
 # Build llama and link llama_logits to that build before running it.
 "$FIXTURE/llama_logits" "$MODEL" "$FIXTURE/huihui-moe-llama-f32.f32"
 NXRT_AI_GGML_MOE_CHECKPOINT="$MODEL" NXRT_AI_GGML_MOE_LLAMA_LOGITS="$FIXTURE/huihui-moe-llama-f32.f32" \
-  cargo test --release --locked -p onnx-genai-mobius --test ai_ggml_checkpoint \
+  cargo test --release --locked -p nxrt-mobius --test ai_ggml_checkpoint \
   huihui_moe_q4_k_m_ai_ggml_logits -- --ignored --nocapture
 ```
 
@@ -870,7 +870,7 @@ For both fused graphs the three complete logits rows had a maximum
 absolute error of 0.000032 and a worst-row RMS error of 0.000007.
 
 ```sh
-NXRT_AI_GGML_MOE_CHECKPOINT="$MODEL" NXRT_AI_GGML_MOE_LLAMA_LOGITS="$FIXTURE/huihui-moe-llama-f32.f32"   NXRT_ML_DRIFT_BACKEND_LIBRARY="$DRIFT_BACKEND" NXRT_ML_DRIFT_TEST_PLUGIN="$DRIFT_PLUGIN"   cargo test --release --locked -p onnx-genai-mobius --test ai_ggml_checkpoint   huihui_moe_q4_k_m_ai_ggml_fused_metal_logits -- --ignored --nocapture
+NXRT_AI_GGML_MOE_CHECKPOINT="$MODEL" NXRT_AI_GGML_MOE_LLAMA_LOGITS="$FIXTURE/huihui-moe-llama-f32.f32"   NXRT_ML_DRIFT_BACKEND_LIBRARY="$DRIFT_BACKEND" NXRT_ML_DRIFT_TEST_PLUGIN="$DRIFT_PLUGIN"   cargo test --release --locked -p nxrt-mobius --test ai_ggml_checkpoint   huihui_moe_q4_k_m_ai_ggml_fused_metal_logits -- --ignored --nocapture
 ```
 
 To exercise two selected experts with the same weights, copy the
@@ -898,7 +898,7 @@ printf '%s  %s\n' eb493e90a20438f04b25aa9541f694bf79552392243914688ab66b42207f85
 "$FIXTURE/llama_logits" "$TOP2" "$FIXTURE/huihui-moe-top2-llama-f32.f32"
 NXRT_AI_GGML_MOE_TOP2_CHECKPOINT="$TOP2" NXRT_AI_GGML_MOE_TOP2_LLAMA_LOGITS="$FIXTURE/huihui-moe-top2-llama-f32.f32" \
   NXRT_ML_DRIFT_BACKEND_LIBRARY="$DRIFT_BACKEND" NXRT_ML_DRIFT_TEST_PLUGIN="$DRIFT_PLUGIN" \
-  cargo test --release --locked -p onnx-genai-mobius --test ai_ggml_checkpoint \
+  cargo test --release --locked -p nxrt-mobius --test ai_ggml_checkpoint \
   huihui_moe_top2_ai_ggml_fused_metal_logits -- --ignored --nocapture
 ```
 

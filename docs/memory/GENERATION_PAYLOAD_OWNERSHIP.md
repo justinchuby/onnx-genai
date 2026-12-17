@@ -7,11 +7,11 @@ backend are separate decisions.
 
 ## Processor inputs and allocation scopes
 
-[`ProcessorContext`](../../crates/onnx-genai-engine/src/logits.rs) borrows the
+[`ProcessorContext`](../../crates/nxrt-engine/src/logits.rs) borrows the
 current prompt, generated tokens and text. Processors must not recreate an owned
 history merely to inspect that view. Retained history has a separate owner.
 
-[`ProcessorAllocationScope`](../../crates/onnx-genai-engine/src/processor_memory.rs)
+[`ProcessorAllocationScope`](../../crates/nxrt-engine/src/processor_memory.rs)
 selects one explicit storage policy:
 
 - **Host** uses the Native session's host tensor allocator. Matching requires
@@ -36,7 +36,7 @@ not excuse an additional opaque allocation: the latter needs its own admission.
 
 ## Results, snapshots and publication
 
-[`TokenIds`, `OwnedBytes` and `Utf8Text`](../../crates/onnx-genai-engine/src/generation_payload.rs)
+[`TokenIds`, `OwnedBytes` and `Utf8Text`](../../crates/nxrt-engine/src/generation_payload.rs)
 are immutable shared payloads. Slicing retains the complete physical owner's
 funding, including capacity outside the visible range; dropping a parent does
 not invalidate a child or refund that backing. UTF-8 ranges validate character
@@ -49,15 +49,15 @@ append must consume the corresponding preparation; a stale preparation is not a
 license to mutate a changed owner. Immutable sharing is not a promise that
 later mutation is allocation-free.
 
-[`PreparedPublicationDecoder`](../../crates/onnx-genai-engine/src/publication_decoder.rs)
+[`PreparedPublicationDecoder`](../../crates/nxrt-engine/src/publication_decoder.rs)
 retains prepared decoding capability. Decoder snapshots use fallible
 `TokenTextDecoder::try_clone`, admitting independent mutable state before
 copying it. Shared immutable catalogues retain their owner. Publication and
 canonical replay must use the prepared capability, rather than compiling a new
 pipeline at the first emitted token. See also
-[`canonical_decode_bound.rs`](../../crates/onnx-genai-engine/src/canonical_decode_bound.rs).
+[`canonical_decode_bound.rs`](../../crates/nxrt-engine/src/canonical_decode_bound.rs).
 
-[`GenerationLogprobs`](../../crates/onnx-genai-engine/src/generation_probabilities.rs)
+[`GenerationLogprobs`](../../crates/nxrt-engine/src/generation_probabilities.rs)
 retains already prepared token-text fragments checked against the committed IDs,
 so consumers do not rebuild token text decoding after generation. Its numeric records are still
 Vec-backed: this increment does not deliver a numeric structure-of-arrays owner,
@@ -67,11 +67,11 @@ The workflow's staged observer checks the whole incoming atomic token block
 against its budget before observing a stopping prefix. Tool observation sees
 only that observed prefix. This coexists with scoped history and prepared output
 owners; neither an early stop nor a delayed callback removes the admission
-obligation. See [`pipeline/generation.rs`](../../crates/onnx-genai-engine/src/pipeline/generation.rs).
+obligation. See [`pipeline/generation.rs`](../../crates/nxrt-engine/src/pipeline/generation.rs).
 
 ## Compiled grammar scope
 
-The [GBNF replay program](../../crates/onnx-genai-engine/src/gbnf/replay.rs)
+The [GBNF replay program](../../crates/nxrt-engine/src/gbnf/replay.rs)
 admits its typed Node storage, scalar ranges and multi-edge payloads. Typed
 objects are initialized and destroyed as their actual Rust types; enum layouts
 are not cast into primitive arrays. Immutable program sharing retains its full
@@ -99,7 +99,7 @@ owner. Early CPU planning and final engine loading reuse the actual Host books
 and process manager. Unsupported planning evidence remains available for final
 validation; admission failures must not trigger an unfunded retry.
 
-[`F32Weights`](../../crates/onnx-genai-engine/src/model_f32_weights.rs) retains
+[`F32Weights`](../../crates/nxrt-engine/src/model_f32_weights.rs) retains
 an immutable typed physical owner. Managed dense-file loading admits destination
 capacity before opening the payload, checks geometry and actual length, and
 streams little-endian values into initialized native-endian f32 storage with a
@@ -144,13 +144,13 @@ allocation isolation, or a whole-process RSS bound.
 The following are source-linked test definitions, not a claim that a particular
 validation run passed:
 
-- [Payload range, COW, UTF-8 and direct token materialization tests](../../crates/onnx-genai-engine/src/generation_payload.rs).
-- [Scope matching, opaque admission and process-capacity tests](../../crates/onnx-genai-engine/src/processor_memory.rs).
-- [External mapping/planning tests](../../crates/onnx-genai-engine/src/engine/fixed_weights.rs),
-  [auxiliary-domain tests](../../crates/onnx-genai-engine/src/engine/governor.rs),
-  and [MTP mapping lifetime tests](../../crates/onnx-genai-engine/src/pipeline/native_component.rs).
-- [Dense-file admission tests](../../crates/onnx-genai-engine/src/model_f32_weights.rs),
-  [half-scale and actual engine projection tests](../../crates/onnx-genai-engine/src/speculative/mod.rs),
+- [Payload range, COW, UTF-8 and direct token materialization tests](../../crates/nxrt-engine/src/generation_payload.rs).
+- [Scope matching, opaque admission and process-capacity tests](../../crates/nxrt-engine/src/processor_memory.rs).
+- [External mapping/planning tests](../../crates/nxrt-engine/src/engine/fixed_weights.rs),
+  [auxiliary-domain tests](../../crates/nxrt-engine/src/engine/governor.rs),
+  and [MTP mapping lifetime tests](../../crates/nxrt-engine/src/pipeline/native_component.rs).
+- [Dense-file admission tests](../../crates/nxrt-engine/src/model_f32_weights.rs),
+  [half-scale and actual engine projection tests](../../crates/nxrt-engine/src/speculative/mod.rs),
   and [CPU owned-byte settlement tests](../../crates/onnx-runtime-ep-cpu/src/buffer_memory.rs).
 
 See [Native workflow execution](../architecture/NATIVE_WORKFLOW_BACKEND.md) for

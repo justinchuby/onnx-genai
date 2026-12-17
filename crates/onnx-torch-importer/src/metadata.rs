@@ -1,10 +1,10 @@
-//! Stage 6: Synthesize canonical `onnx-genai-metadata` (`InferenceMetadata`) for imported models,
+//! Stage 6: Synthesize canonical `nxrt-metadata` (`InferenceMetadata`) for imported models,
 //! especially stateful models with mutated buffers, parameters, or user inputs.
 
 use std::collections::BTreeMap;
 
 use half::{bf16, f16};
-use onnx_genai_metadata::{
+use nxrt_metadata::{
     BatchLayout, ComponentImplementation, ComponentPorts, InferenceMetadata, LiteralValue,
     OutputStage, ScalarValue, SemanticInputRole, SessionLeaseContract, SessionMutationPolicy,
     ShapeRecurrence, StateAliasing, StateKind, StateManagement, StatePortAccess, StatePortAlias,
@@ -368,7 +368,7 @@ pub(crate) fn synthesize_inference_metadata(
         obj.insert("serving".to_string(), serving_val);
     }
 
-    let schema_version = onnx_genai_metadata::SCHEMA_VERSION;
+    let schema_version = nxrt_metadata::SCHEMA_VERSION;
 
     let doc = json!({
         "schema_version": schema_version,
@@ -380,7 +380,7 @@ pub(crate) fn synthesize_inference_metadata(
     let metadata_json = serde_json::to_string_pretty(&doc).map_err(ser_err)?;
     let parsed = parse_metadata_json(&doc).map_err(|err| {
         ImportError::MetadataSynthesis(format!(
-            "synthesized InferenceMetadata failed onnx-genai-metadata validation: {err}"
+            "synthesized InferenceMetadata failed nxrt-metadata validation: {err}"
         ))
     })?;
     Ok((parsed, metadata_json))
@@ -444,7 +444,7 @@ fn onnx_dtype_to_metadata_str(dtype: DataType) -> Result<&'static str> {
         // only when unsupported, per Rule 4.
         other => {
             return Err(ImportError::MetadataSynthesis(format!(
-                "dtype {other:?} is not supported in onnx-genai-metadata TensorContract vocabulary; \
+                "dtype {other:?} is not supported in nxrt-metadata TensorContract vocabulary; \
                  cast state/boundary tensors to float32/float16/bfloat16/int*/uint*/bool before exporting"
             )));
         }

@@ -35,7 +35,7 @@ Two things the owner greenlit, kept honest and separated **measured** from **inf
 - **Build:** `--release` for every headline number (a debug build inflates our-side per-granule
   bookkeeping ~2×, see below). Feature set `bench-native,cuda`. Single process, single thread.
 - **Forced-growth recipe:** `ONNX_GENAI_CUDA_VMM=1 ONNX_GENAI_CUDA_GRAPH=0 ONNX_GENAI_KV_MIN_BUCKET=8`.
-- **Tests:** `onnx-genai-engine` lib, governor module — **13 passed, 0 failed, 0 ignored**
+- **Tests:** `nxrt-engine` lib, governor module — **13 passed, 0 failed, 0 ignored**
   (3 new). The GPU decode runs below are functional runs, not the `cuda,native-backend` unit suite;
   pre-existing failures out of scope here are #1284 (three harness) and #1305 (four kernel).
 
@@ -187,10 +187,10 @@ Two release samples (same box, same 6GiB-limit streaming regime, single-thread) 
 
 ## Files
 
-- `crates/onnx-genai-engine/src/engine/governor.rs` — the cap: `clamp_ceiling_to_usable_vram`,
+- `crates/nxrt-engine/src/engine/governor.rs` — the cap: `clamp_ceiling_to_usable_vram`,
   `usable_mapped_safe_fraction`, `DEFAULT_VMM_MAPPED_FRACTION`, applied at the device-ceiling
   derivation; 3 new tests.
 - `crates/onnx-runtime-ep-cuda/src/weight_paging.rs` — `GLOBAL_VRAM_FREE_SYNC_NS`, the
   `release_allocation` re-bracketing, `vram_free_sync_ns` on `GlobalOffloadStats`.
-- `crates/onnx-genai-engine/src/native_decode/cuda.rs`,
-  `crates/onnx-genai-bench/src/bin/profile_native.rs` — surface `vram_free_sync_ms`.
+- `crates/nxrt-engine/src/native_decode/cuda.rs`,
+  `crates/nxrt-bench/src/bin/profile_native.rs` — surface `vram_free_sync_ms`.

@@ -118,7 +118,7 @@ campaigns are the implementation-side refinement gate.
 
 - `onnx-runtime-comm`: 27 unit tests, 15 buffer-ownership conformance tests,
   and 13 collective-ordering conformance tests.
-- `onnx-genai-scheduler`: 33 unit tests and 15 pressure-conformance tests.
+- `nxrt-scheduler`: 33 unit tests and 15 pressure-conformance tests.
 - `onnx-runtime-protocol-trace`: shared envelope/checker crate builds and its
   doctests pass.
 - Required package build is warning-free. Touched communication/trace crates are

@@ -2,7 +2,7 @@
 
 **Author:** Roy (Lead)  
 **Date:** 2026-07-27  
-**Scope:** Real-model, multi-turn integration stress for `onnx-genai` CLI/engine backends.
+**Scope:** Real-model, multi-turn integration stress for `nxrt` CLI/engine backends.
 
 ## Invariant catalogue
 
@@ -38,9 +38,9 @@ Use pairwise/default sweeps, not a full Cartesian product. Each scenario chooses
 Recommended scenario names:
 
 1. `ci_tiny_reasoning_pressure_cpu_ort`: **new fixture to create**, not currently on disk: a tiny reasoning LLM with `<think>` behavior, ORT CPU, 8-12 turns, low context, greedy + one stochastic seed.
-2. `ci_tiny_plain_multiturn_cpu_ort`: `tests/fixtures/tiny-llm` (`model.onnx.textproto`, tokenizer, manifest), 8-12 turns, `/stats` and history consistency. Existing `crates/onnx-genai-cli/tests/repl_e2e.rs` already uses this fixture.
+2. `ci_tiny_plain_multiturn_cpu_ort`: `tests/fixtures/tiny-llm` (`model.onnx.textproto`, tokenizer, manifest), 8-12 turns, `/stats` and history consistency. Existing `crates/nxrt-cli/tests/repl_e2e.rs` already uses this fixture.
 3. `ci_tiny_plain_multiturn_native`: use an exact native fixture, not a wildcard: `tiny-native-engine` / `tiny-native-sub4-engine` / `tiny-native-cuda-engine` are textproto fixtures; `tiny-native-scalar-gqa` is serialized `model.onnx`. Pick the one the engine-level harness can load for the feature under test.
-4. `ci_tiny_vlm_prefix_cpu_ort`: `tests/fixtures/tiny-vlm-image-input` (`decoder.onnx.textproto` + `encoder.onnx.textproto`), repeated image follow-up, encoder/prefix cache invariants. Existing `crates/onnx-genai-cli/tests/repl_e2e.rs` already exercises this shape.
+4. `ci_tiny_vlm_prefix_cpu_ort`: `tests/fixtures/tiny-vlm-image-input` (`decoder.onnx.textproto` + `encoder.onnx.textproto`), repeated image follow-up, encoder/prefix cache invariants. Existing `crates/nxrt-cli/tests/repl_e2e.rs` already exercises this shape.
 5. `nightly_qmoe_scheduler_pressure`: committed `tests/fixtures/tiny-glm52-qmoe-indexshare` (`model.onnx` + external data) or `GLM_TINY_QMOE_E2E_DIR`, multi-turn plus small KV budget.
 6. `nightly_real_reasoning_native_cuda`: `ONNX_GENAI_QWEN3_0_6B_FOUNDRY_DIR` and `QWEN3_0_6B_CUDA_E2E_DIR` are confirmed native-CUDA test env vars today; they are not CPU ORT fixtures. Add a CPU/ORT real-reasoning env var only when such a test exists.
 7. `self_hosted_cuda_deepseek_reasoning`: DeepSeek R1 Distill Qwen 1.5B on native CUDA and ORT CUDA, reproducing Justin's two observed failures. No committed fixture or env-var test exists for this exact model today.
@@ -51,8 +51,8 @@ This inventory was checked against `tests/fixtures/` and the crate tree on 2026-
 
 | Tier | Fixtures / env vars | Confirmed format | Use |
 |---|---|---|---|
-| Tier 0 Phase-1-ready text | `tests/fixtures/tiny-llm` | `model.onnx.textproto`, `tokenizer.json`, `manifest.json`; **no `model.onnx`** | Per-PR CLI REPL/history/stats invariant plumbing. Existing `crates/onnx-genai-cli/tests/repl_e2e.rs` uses it, so it is usable by that harness, but implementers must not assume serialized ONNX. |
-| Tier 0 Phase-1-ready VLM | `tests/fixtures/tiny-vlm-image-input` | `decoder.onnx.textproto`, `encoder.onnx.textproto`, `inference_metadata.yaml`, `tokenizer.json` | Per-PR repeated-image/encoder-cache REPL stress. Existing `crates/onnx-genai-cli/tests/repl_e2e.rs` uses it. |
+| Tier 0 Phase-1-ready text | `tests/fixtures/tiny-llm` | `model.onnx.textproto`, `tokenizer.json`, `manifest.json`; **no `model.onnx`** | Per-PR CLI REPL/history/stats invariant plumbing. Existing `crates/nxrt-cli/tests/repl_e2e.rs` uses it, so it is usable by that harness, but implementers must not assume serialized ONNX. |
+| Tier 0 Phase-1-ready VLM | `tests/fixtures/tiny-vlm-image-input` | `decoder.onnx.textproto`, `encoder.onnx.textproto`, `inference_metadata.yaml`, `tokenizer.json` | Per-PR repeated-image/encoder-cache REPL stress. Existing `crates/nxrt-cli/tests/repl_e2e.rs` uses it. |
 | Tier 0 serialized ONNX text/state | `tiny-llm-scatter`, `tiny-llm-sharedbuffer` | `tiny-llm-scatter` has both `model.onnx` and `model.onnx.textproto`; `tiny-llm-sharedbuffer` has `model.onnx` + `model.onnx.data` | Use when a proposed stress harness needs serialized ONNX instead of textproto, especially scatter/shared-buffer state. |
 | Tier 0 native-backend fixtures | Exact names: `tiny-native-engine`, `tiny-native-cuda-engine`, `tiny-native-sub4-engine`, `tiny-native-scalar-gqa` | First three are `model.onnx.textproto`; `tiny-native-scalar-gqa` is `model.onnx` + metadata | Native engine stress candidates. Do not cite `tiny-native-*` as if all have the same format. |
 | Tier 0.5 missing high-value fixture | Tiny reasoning LLM | **Does not exist today** | Work to create first: emits/handles `<think>`, can close or fail to close reasoning, and has deliberately small context. |
@@ -110,7 +110,7 @@ I still recommend the tiny reasoning fixture as the first new fixture. The exist
 
 ## Where it runs
 
-- **Per-PR fast CI:** CPU-only, committed fixtures only. Use `crates/onnx-genai-cli/tests/repl_e2e.rs` for CLI session behavior and a small engine harness for state/KV invariants. The `cli-ort` Linux/Windows lane must continue to fail loudly if ORT is missing; do not silently skip the promised ORT tests.
+- **Per-PR fast CI:** CPU-only, committed fixtures only. Use `crates/nxrt-cli/tests/repl_e2e.rs` for CLI session behavior and a small engine harness for state/KV invariants. The `cli-ort` Linux/Windows lane must continue to fail loudly if ORT is missing; do not silently skip the promised ORT tests.
 - **Per-PR slow CI / required before merge for risky changes:** longer tiny-fixture runs, stochastic flag distribution smoke, native CPU when the feature set is compiled, and feature overlays for prefix caching/speculative/rewind.
 - **Nightly:** env-var real-model tests on machines that actually provision the model directories. If a nightly lane advertises `ONNX_GENAI_QWEN3_0_6B_FOUNDRY_DIR`, absence is a job failure, not a skip.
 - **Self-hosted/manual GPU:** CUDA native/ORT and Metal. GitHub runners do not provide CUDA GPUs, so the DeepSeek native CUDA repetition bug and ORT CUDA shared-GQA admission failure cannot be fully covered in hosted CI.
@@ -120,20 +120,20 @@ I still recommend the tiny reasoning fixture as the first new fixture. The exist
 
 Build on existing machinery instead of parallel tools:
 
-- Extend confirmed harness `crates/onnx-genai-cli/tests/repl_e2e.rs` for user-visible CLI invariants: turn commit/drop behavior, `/session`, `/stats`, `/profile`, `/backend`, `/ep`, and error text.
+- Extend confirmed harness `crates/nxrt-cli/tests/repl_e2e.rs` for user-visible CLI invariants: turn commit/drop behavior, `/session`, `/stats`, `/profile`, `/backend`, `/ep`, and error text.
 - Add an engine-level stress harness for invariants that need direct state: KV valid length, scheduler admission, prefix/speculative/rewind counters, and token positions.
-- Reuse confirmed bench crate binaries (`crates/onnx-genai-bench/src/bin/profile_native.rs`, `compare.rs`) for backend identity, profile JSON shape, and native-vs-ORT diagnostics. `profile_native` is gated by the bench crate `bench-native` feature. Do not make benchmark throughput the pass/fail criterion except for explicit perf jobs.
+- Reuse confirmed bench crate binaries (`crates/nxrt-bench/src/bin/profile_native.rs`, `compare.rs`) for backend identity, profile JSON shape, and native-vs-ORT diagnostics. `profile_native` is gated by the bench crate `bench-native` feature. Do not make benchmark throughput the pass/fail criterion except for explicit perf jobs.
 - Treat profile/stats JSON as the artifact schema. If a needed field is missing, add it once and make all stress tests consume the same schema.
 
 Confirmed concrete references:
 
 | Reference | Confirmed location / status |
 |---|---|
-| CLI REPL harness | `crates/onnx-genai-cli/tests/repl_e2e.rs` exists and currently uses `tiny-llm` and `tiny-vlm-image-input`. |
-| `cli-ort` CI lane | `.github/workflows/ci.yml` defines `cli-ort` for Linux x86_64 and Windows x86_64 and builds/tests `onnx-genai-cli`. |
-| Bench binaries | `crates/onnx-genai-bench/src/bin/profile_native.rs` and `compare.rs` exist; `profile_native` requires the `bench-native` feature in `crates/onnx-genai-bench/Cargo.toml`. |
-| `QWEN3_0_6B_CUDA_E2E_DIR` | Used by `crates/onnx-genai-engine/tests/qwen3_0_6b_native_cuda_e2e.rs`; CUDA + native-backend gated; expects `model.onnx`, `model.onnx.data`, metadata, tokenizer. |
-| `ONNX_GENAI_QWEN3_0_6B_FOUNDRY_DIR` | Used by `crates/onnx-genai-engine/tests/qwen3_0_6b_foundry_native_cuda_lock.rs`; CUDA + native-backend gated Foundry native-CUDA golden lock. |
+| CLI REPL harness | `crates/nxrt-cli/tests/repl_e2e.rs` exists and currently uses `tiny-llm` and `tiny-vlm-image-input`. |
+| `cli-ort` CI lane | `.github/workflows/ci.yml` defines `cli-ort` for Linux x86_64 and Windows x86_64 and builds/tests `nxrt-cli`. |
+| Bench binaries | `crates/nxrt-bench/src/bin/profile_native.rs` and `compare.rs` exist; `profile_native` requires the `bench-native` feature in `crates/nxrt-bench/Cargo.toml`. |
+| `QWEN3_0_6B_CUDA_E2E_DIR` | Used by `crates/nxrt-engine/tests/qwen3_0_6b_native_cuda_e2e.rs`; CUDA + native-backend gated; expects `model.onnx`, `model.onnx.data`, metadata, tokenizer. |
+| `ONNX_GENAI_QWEN3_0_6B_FOUNDRY_DIR` | Used by `crates/nxrt-engine/tests/qwen3_0_6b_foundry_native_cuda_lock.rs`; CUDA + native-backend gated Foundry native-CUDA golden lock. |
 | `GLM_TINY_QMOE_E2E_DIR` | Used by `glm_tiny_qmoe_e2e.rs` and `glm_tiny_qmoe_native_cuda_e2e.rs`; can override the committed `tiny-glm52-qmoe-indexshare` fixture for GLM/QMoE tests. |
 
 
@@ -142,12 +142,12 @@ Confirmed concrete references:
 Every stress run writes one artifact directory under `target/integration-stress/<scenario>/<timestamp-or-ci-run>/` containing:
 
 - `manifest.json`: git SHA, scenario name, OS/arch, command line, seed, turn count, model path/id/hash where available, backend, EP, feature flags, max tokens, context/KV budget.
-- `runtime.json`: `onnx-genai version` output, resolved backend, available ORT providers, and the actual ORT library path/version loaded.
+- `runtime.json`: `nxrt version` output, resolved backend, available ORT providers, and the actual ORT library path/version loaded.
 - `turns.jsonl`: one record per turn with prompt id/text hash, generated token count, visible answer length, finish reason, elapsed time, token positions, KV/page stats, scheduler admission outcome, prefix/speculative/rewind counters, repetition metrics, and any dropped-turn reason.
 - `transcript.txt`: redacted enough for logs if needed, but complete for local runs.
 - `failure.json`: invariant name, turn index, threshold, observed values, and the minimal command to reproduce.
 
-Determinism rule: every stochastic scenario has an explicit seed and records the sampler parameters. Reproduction is `cargo test ... -- --exact <module::path::to::scenario>` or an emitted `onnx-genai run/generate/profile_native` command with the same seed, model, backend, EP, and feature flags. The filter has to be the scenario's *full* module path: `--exact` against a bare name whose test lives in a module matches nothing, runs zero tests, and still exits 0, so a renamed or mistyped scenario reproduces as a green run that measured nothing (see [`measurement-discipline`](../../../.github/skills/measurement-discipline/SKILL.md) §9).
+Determinism rule: every stochastic scenario has an explicit seed and records the sampler parameters. Reproduction is `cargo test ... -- --exact <module::path::to::scenario>` or an emitted `nxrt run/generate/profile_native` command with the same seed, model, backend, EP, and feature flags. The filter has to be the scenario's *full* module path: `--exact` against a bare name whose test lives in a module matches nothing, runs zero tests, and still exits 0, so a renamed or mistyped scenario reproduces as a green run that measured nothing (see [`measurement-discipline`](../../../.github/skills/measurement-discipline/SKILL.md) §9).
 
 ## Cost and cadence
 
@@ -174,7 +174,7 @@ Determinism rule: every stochastic scenario has an explicit seed and records the
 ### Phase 1 — highest-value slice
 
 1. Add the tiny reasoning fixture.
-2. Add per-PR CPU ORT stress in `crates/onnx-genai-cli/tests/repl_e2e.rs`: 8-12 turns, low context/max tokens, `/stats` enabled, assertions for termination, non-empty committed turns, message/token consistency, and no excessive reasoning repetition.
+2. Add per-PR CPU ORT stress in `crates/nxrt-cli/tests/repl_e2e.rs`: 8-12 turns, low context/max tokens, `/stats` enabled, assertions for termination, non-empty committed turns, message/token consistency, and no excessive reasoning repetition.
 3. Add a small stochastic flag observability test against a tiny fixture.
 4. Make artifacts mandatory on invariant failure.
 

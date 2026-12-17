@@ -47,7 +47,7 @@ python3 scripts/audit_hf_metadata_collection.py \
   --max-onnx-bytes 67108864 \
   --metadata-dir hf-audit-metadata \
   --output hf-audit.json
-cargo run -q -p onnx-genai-metadata --bin validate_metadata -- \
+cargo run -q -p nxrt-metadata --bin validate_metadata -- \
   --metadata-only hf-audit-metadata/*/inference_metadata.yaml
 ```
 
@@ -178,7 +178,7 @@ Download an immutable package, including LFS objects:
 
 ```bash
 hf download REPO_ID --revision EXACT_SHA --local-dir MODEL_DIR
-cargo run -q -p onnx-genai-metadata --bin validate_metadata -- MODEL_DIR
+cargo run -q -p nxrt-metadata --bin validate_metadata -- MODEL_DIR
 ```
 
 The second command is package validation, not execution. The live audit in this
@@ -195,8 +195,8 @@ system/user role separation, so it should not be used where that separation
 matters. Revision pinning makes the downloaded contents reproducible, not
 trusted or safe by itself; review and trust model packages before running them.
 
-With onnx-genai source
-[`3dabd2c0`](https://github.com/justinchuby/onnx-genai/commit/3dabd2c0c2066183407c6bd98372e18e59c9571a)
+With nxrt source
+[`3dabd2c0`](https://github.com/justinchuby/nxrt/commit/3dabd2c0c2066183407c6bd98372e18e59c9571a)
 (workspace version `0.1.0-dev.5`), a fresh download of Qwen revision
 `1eabeec267303a75170ae1b43acf59cb01b47a63` and this public command shape
 produced a coherent, non-empty response on CPU ORT without a
@@ -208,7 +208,7 @@ hf download justinchuby/qwen2.5-0.5b-instruct-onnx-genai \
   --local-dir ./qwen2.5-0.5b-instruct-onnx-genai
 
 ONNX_GENAI_EP=cpu ONNX_GENAI_KV_MAX_LEN=128 \
-onnx-genai generate ./qwen2.5-0.5b-instruct-onnx-genai \
+nxrt generate ./qwen2.5-0.5b-instruct-onnx-genai \
   --backend ort \
   --max-new-tokens 16 \
   --temperature 0 \
@@ -217,13 +217,13 @@ onnx-genai generate ./qwen2.5-0.5b-instruct-onnx-genai \
 ```
 
 Native was not available and was not tested; this is CPU-ORT evidence only.
-The current-package CLI smoke above is known-tested only on onnx-genai source
+The current-package CLI smoke above is known-tested only on nxrt source
 `3dabd2c0` (workspace version `0.1.0-dev.5`). The model card's historical
 `nxrt==0.1.0.dev3` output predates the current workflow-metadata revision and
 does not demonstrate an nxrt compatibility floor for this snapshot.
 
 The user's exact missing input name remains unreproduced and must not be
-invented. Current onnx-genai source builds its CLI bindings against ORT
+invented. Current nxrt source builds its CLI bindings against ORT
 1.29/API29 and rejects an incompatible loaded runtime/API; ORT 1.28/API28 versus
 1.29/API29 is therefore a CLI binary/build/API compatibility boundary, not a
 workflow-metadata requirement. That boundary is distinct from a defect in the

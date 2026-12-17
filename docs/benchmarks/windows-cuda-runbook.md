@@ -1,6 +1,6 @@
 # Windows CUDA runbook (native EP, pip-wheel CUDA)
 
-A copy-pasteable procedure to run the onnx-genai **native CUDA execution
+A copy-pasteable procedure to run the nxrt **native CUDA execution
 provider** on a **Windows** development box where there is **no CUDA toolkit
 installed** — every CUDA library comes from pip wheels under an Anaconda
 `site-packages\nvidia` tree. This is the Windows counterpart to
@@ -114,7 +114,7 @@ Build the native profiler once (the `cuda` feature enables the CUDA EP; the
 default `cuda-13000` API-version feature is already on):
 
 ```powershell
-cargo build --release -p onnx-genai-bench --features native-cuda --bin profile_native
+cargo build --release -p nxrt-bench --features native-cuda --bin profile_native
 ```
 
 Then, in the **same shell** as the §1 block, run one short decode. Validated
@@ -293,13 +293,13 @@ needs more than a `PATH` reorder:
   `onnxruntime_providers_cuda.dll` anywhere in `target\`.
 - **Verified:** `ort-sys` loads ONNX Runtime by **explicit path** via
   `libloading::Library::new(&candidate.path)` (see
-  `crates\onnx-genai-ort\ort-sys\src\lib.rs`), driven by `ONNX_GENAI_ORT_LIB` /
+  `crates\nxrt-ort\ort-sys\src\lib.rs`), driven by `ONNX_GENAI_ORT_LIB` /
   `ONNX_GENAI_ORT_LIB_DIR`. Because the library is chosen by absolute path
   *before the first ORT API call*, **reordering `PATH` alone cannot change which
   `onnxruntime.dll` is used** — you must point `ONNX_GENAI_ORT_LIB_DIR` at a
   CUDA-enabled ORT install.
 - **Verified:** `ONNX_GENAI_EP_FALLBACK` and `ONNX_GENAI_ORT_LIB_DIR` are real,
-  documented runtime-config env vars (`crates\onnx-genai-runtime-config`), and
+  documented runtime-config env vars (`crates\nxrt-runtime-config`), and
   the EP-selection code tells you to set `ONNX_GENAI_EP_FALLBACK=1` to opt into a
   visible CPU retry.
 

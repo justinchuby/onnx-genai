@@ -594,7 +594,7 @@ Q2 (Split encoding): Always materialize an explicit int64 split initializer (no 
 
 Q3 (rollout): Guard behind ONNX_GENAI_PROJECTION_FUSION=1; default-on only after Qwen validation.
 
-Q4 (prefill/TTFT): ≤2% TTFT-regression release gate + prefer packed-GQA bypass to minimize prefill materialization. Multi-turn exposure is bounded because prefix caching (PrefixCache in onnx-genai-kv, wired in engine.rs, tracks prefix_cache_hit_len) already limits per-turn prefill to newly-added tokens.
+Q4 (prefill/TTFT): ≤2% TTFT-regression release gate + prefer packed-GQA bypass to minimize prefill materialization. Multi-turn exposure is bounded because prefix caching (PrefixCache in nxrt-kv, wired in engine.rs, tracks prefix_cache_hit_len) already limits per-turn prefill to newly-added tokens.
 
 Q5 (packed GQA scope): First version does gate/up only (benchmark Qwen QKV is already packed). Separate-QKV → packed-GQA rewiring is Phase 2.
 

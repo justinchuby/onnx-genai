@@ -2,7 +2,7 @@ use onnx_runtime_loader::{GgufMetadataValue as V, GgufScalarType, gguf_index, gg
 mod wire {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../onnx-genai-mobius/tests/support/build_gguf_lora.rs"
+        "/../nxrt-mobius/tests/support/build_gguf_lora.rs"
     ));
 }
 fn header(facts: &[wire::Fact]) -> Vec<u8> {

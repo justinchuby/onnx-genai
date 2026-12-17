@@ -122,7 +122,7 @@ def _assert_private_owned(path: str, *, expect_dir: bool) -> None:
 def cached_probe_binary() -> str:
     digest = hashlib.sha256(PROBE_SOURCE.encode("utf-8")).hexdigest()[:12]
     home = os.path.expanduser("~")
-    cache_dir = os.path.join(home, ".cache", "onnx-genai", "metal-ui-probe")
+    cache_dir = os.path.join(home, ".cache", "nxrt", "metal-ui-probe")
     os.makedirs(cache_dir, mode=0o700, exist_ok=True)
     os.chmod(cache_dir, 0o700)
     _assert_private_owned(cache_dir, expect_dir=True)

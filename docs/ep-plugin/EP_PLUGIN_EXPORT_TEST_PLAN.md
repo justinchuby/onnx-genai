@@ -28,7 +28,7 @@ pip install onnxruntime  →  ORT 1.28.0 wheel installed successfully
 
 Library path on this machine:
 ```
-/workspace/dev/onnx-genai/.ort-probe/lib/python3.12/site-packages/onnxruntime/capi/libonnxruntime.so.1.28.0
+/workspace/dev/nxrt/.ort-probe/lib/python3.12/site-packages/onnxruntime/capi/libonnxruntime.so.1.28.0
 ```
 
 **Public dynamic-symbol table** (`nm -D`):

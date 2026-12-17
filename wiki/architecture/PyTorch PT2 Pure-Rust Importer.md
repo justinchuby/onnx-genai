@@ -25,8 +25,8 @@ updated: 2026-12-16
 
 传统把 PyTorch 模型送入 ONNX 运行时的路径，必须在导出侧挂载 Python 进程与庞大的 PyTorch 运行时依赖，并在导出器内部维护跨多个历史 opset 的分支逻辑。`crates/onnx-torch-importer` 采取了更紧凑的工程边界：
 
-- **纯 Rust、零 `unsafe`、无 Python/`libtorch`**：整个 crate 声明 `#![forbid(unsafe_code)]`，禁用默认 `session` feature（`default-features = false`）时可去掉 `onnx-runtime-session` 与 `clap`，仅保留 5 个工作区依赖（`onnx-runtime-ir`、`onnx-runtime-loader`、`onnx-runtime-shape-inference`、`onnx-runtime-optimizer` 与 `onnx-genai-metadata`）及 `half`/`serde`/`serde_json`/`thiserror`/`flate2` 等基础纯 Rust 依赖；启用默认 `session` feature 则额外提供 `ImportedProgram::into_session_builder()` 与独立 CLI（`inspect` / `convert` / `run`）。
-- **单一目标 ONNX IR 14 / Opset 29**：每张导入图固定打标 `ir_version = 14` 与 `ai.onnx` opset 29（与 `onnx-genai-mobius` 共享 opset 29 目标；后者当前打标 IR 11）。导入器内部不维护多 opset 兼容分支，仓库也不提供向旧版 opset 降级的转换路径（`onnx-std::version::VersionConverter` 遇到更低目标 opset 会返回 `DowngradeUnsupported`）。
+- **纯 Rust、零 `unsafe`、无 Python/`libtorch`**：整个 crate 声明 `#![forbid(unsafe_code)]`，禁用默认 `session` feature（`default-features = false`）时可去掉 `onnx-runtime-session` 与 `clap`，仅保留 5 个工作区依赖（`onnx-runtime-ir`、`onnx-runtime-loader`、`onnx-runtime-shape-inference`、`onnx-runtime-optimizer` 与 `nxrt-metadata`）及 `half`/`serde`/`serde_json`/`thiserror`/`flate2` 等基础纯 Rust 依赖；启用默认 `session` feature 则额外提供 `ImportedProgram::into_session_builder()` 与独立 CLI（`inspect` / `convert` / `run`）。
+- **单一目标 ONNX IR 14 / Opset 29**：每张导入图固定打标 `ir_version = 14` 与 `ai.onnx` opset 29（与 `nxrt-mobius` 共享 opset 29 目标；后者当前打标 IR 11）。导入器内部不维护多 opset 兼容分支，仓库也不提供向旧版 opset 降级的转换路径（`onnx-std::version::VersionConverter` 遇到更低目标 opset 会返回 `DowngradeUnsupported`）。
 - **确定性与 fail-closed**：拒绝包含 pickle（`use_pickle: true`）、`custom_obj_*` 或 `opaque_obj_*` 的不安全载荷，拒绝未函数化的原地修改算子（`aten.*_`）；顶层图在单次导入中按 `(target, input summary)` 汇总所有不支持算子一次性报错（高阶子图在遇到首个不支持算子时立即返回单条 `UnsupportedOps`）。
 
 ## 二、六阶段导入管线
@@ -61,7 +61,7 @@ PyTorch `ExportedProgram` 通过 `OutputSpec::BufferMutation` 与 `OutputSpec::P
 2. **元数据层面（`metadata.rs` → 统一 `v1` `InferenceMetadata`）**：
    - 当图包含有状态 I/O（或启用 `MetadataPolicy::Always`）时，自动合成单组件 `WorkflowSpec`、`WorkflowStateCell`（`Semantic` / `Session` / `Runtime` / `Exclusive` 租约）以及针对 rank `>= 1` 状态单元的 `serving.state_service.groups`。
    - 初始状态编码方面，均匀初值压缩为 `LiteralValue::Scalar`，非均匀初值仅在不超过 65,536 元素且数据类型/值可无损表示为元数据字面量时内联为 `LiteralValue::Elements`（超出上限或不可无损表达时会拒绝合成；若仅需在图中保留 IR >= 4 初始化器而跳过元数据合成，可设置 `ImportOptions::metadata_policy = MetadataPolicy::Never`）。
-   - 合成文档统一写入 `onnx_genai_metadata::SCHEMA_VERSION`（`"v1"`，读取方规范化为 `v1.0`），并立即经过 `parse_metadata_json` 校验，确保产物与运行时消费方完全同源。
+   - 合成文档统一写入 `nxrt_metadata::SCHEMA_VERSION`（`"v1"`，读取方规范化为 `v1.0`），并立即经过 `parse_metadata_json` 校验，确保产物与运行时消费方完全同源。
 
 > [!important] 精确类型提升与数值语义保持
 > `promotion.rs` 复现 PyTorch 的三层提升优先级（高维张量 > 0-D 标量张量 > Python 标量，以及 `float16 + bfloat16 -> float32`）。对于 `int64` 标量与有符号/无符号地板除（floor division），降级代码避免经由浮点往返，防止大整数精度丢失。

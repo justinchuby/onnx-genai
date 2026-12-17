@@ -81,10 +81,10 @@ ARCH_TARGET="aarch64-unknown-linux-gnu"
 # tree contains no ort-sys/CUDA dependency that needs a native toolchain.
 # Keep this native package list aligned with the offline CI lane.
 CRATES_FULL=(
-    onnx-genai-metadata
-    onnx-genai-kv
-    onnx-genai-runtime-config
-    onnx-genai-scheduler
+    nxrt-metadata
+    nxrt-kv
+    nxrt-runtime-config
+    nxrt-scheduler
     onnx-runtime-protocol-trace
     onnx-runtime-ep-api
     onnx-runtime-ep-cpu
@@ -95,9 +95,9 @@ CRATES_FULL=(
     onnx-runtime-quantization
     onnx-runtime-tracer
     onnx-runtime-session
-    onnx-genai-preprocess
+    nxrt-preprocess
     onnx-std
-    onnx-genai-router
+    nxrt-router
     onnx-runtime-memory
     onnx-runtime-cpuinfo
     onnx-runtime-eager
@@ -119,10 +119,10 @@ CRATES_FULL=(
 #   onnx-runtime-eager                       — depends on onnx-runtime-ort-sys
 #   onnx-runtime-cpuinfo                     — cmake build script needs gcc
 CRATES_NO_FFI=(
-    onnx-genai-metadata
-    onnx-genai-kv
-    onnx-genai-runtime-config
-    onnx-genai-scheduler
+    nxrt-metadata
+    nxrt-kv
+    nxrt-runtime-config
+    nxrt-scheduler
     onnx-runtime-protocol-trace
     onnx-runtime-ir
     onnx-runtime-optimizer
@@ -130,9 +130,9 @@ CRATES_NO_FFI=(
     onnx-runtime-shape-inference
     onnx-runtime-quantization
     onnx-runtime-tracer
-    onnx-genai-preprocess
+    nxrt-preprocess
     onnx-std
-    onnx-genai-router
+    nxrt-router
     onnx-runtime-memory
     onnx-runtime-dlpack
     onnx-runtime-comm

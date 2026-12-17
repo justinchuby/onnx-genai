@@ -292,7 +292,7 @@ SESSION_METADATA_EXPECTED_TESTS = SESSION_METADATA_GPU_TESTS | frozenset(
         "size_earlier_opset_accepts_packed_input",
     }
 )
-ENGINE_PACKAGE = "onnx-genai-engine"
+ENGINE_PACKAGE = "nxrt-engine"
 ENGINE_DEFAULT_OFF_TARGET = "native_cuda_default_off_state_capture_gpu"
 ENGINE_BASE_FEATURES = "native-cuda,cuda-13000"
 ENGINE_GPU_FEATURES = "gpu-tests,cuda-13000"

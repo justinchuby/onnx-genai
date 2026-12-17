@@ -147,6 +147,6 @@ is the committed raw tally (`decode_counts`, `total_decode_steps`, `num_experts`
 - Open question answered: [`docs/memory/MEMORY_MANAGEMENT_MODEL_DESIGN.md`](../memory/MEMORY_MANAGEMENT_MODEL_DESIGN.md)
 - Paging cost / granule floor / skew-invisibility: [`2026-08-18-moe-per-expert-paging-churn.md`](2026-08-18-moe-per-expert-paging-churn.md)
 - Whole-bank keying today: [`crates/onnx-runtime-ep-cuda/src/weight_paging.rs`](../../crates/onnx-runtime-ep-cuda/src/weight_paging.rs) (`bind_block_quantized_moe`)
-- Per-key `reads_per_step` trace for the native path: [`crates/onnx-genai-bench/src/bin/profile_native.rs`](../../crates/onnx-genai-bench/src/bin/profile_native.rs)
+- Per-key `reads_per_step` trace for the native path: [`crates/nxrt-bench/src/bin/profile_native.rs`](../../crates/nxrt-bench/src/bin/profile_native.rs)
 - Reproduction: [`scripts/moe_router_skew.py`](../../scripts/moe_router_skew.py), [`scripts/moe_router_skew_counts.json`](../../scripts/moe_router_skew_counts.json)
 - Beginner-facing explanation: [`wiki/memory/MoE Router Skew and Always-On Experts.md`](../../wiki/memory/MoE%20Router%20Skew%20and%20Always-On%20Experts.md)

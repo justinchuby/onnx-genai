@@ -10,7 +10,7 @@
 //! `onnx-runtime-memory-host`; the internal traits themselves live in
 //! `onnx-runtime-memory-api` and never cross this boundary.
 //!
-//! [header]: https://github.com/justinchuby/onnx-genai/blob/main/crates/onnx-runtime-memory-abi/include/nxmem_memory_abi.h
+//! [header]: https://github.com/justinchuby/nxrt/blob/main/crates/onnx-runtime-memory-abi/include/nxmem_memory_abi.h
 //!
 //! # What may cross the boundary
 //!

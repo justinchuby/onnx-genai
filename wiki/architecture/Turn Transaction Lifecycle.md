@@ -41,14 +41,14 @@ updated: 2026-12-15
 “准入快照 → 执行 → 提交/中止 → 结算/发布”契约，由三类驱动入口分别落地：
 
 1. **外层解码与 prefill 裁决器（`resolve_turn` / `resolve_turn_without_publication`）**：
-   位于 `crates/onnx-genai-engine/src/engine/turn_lifecycle/mod.rs`，覆盖 5 条生产路径——
+   位于 `crates/nxrt-engine/src/engine/turn_lifecycle/mod.rs`，覆盖 5 条生产路径——
    ORT 生成、Native 冷启动生成（含成对 Native workflow 派发的外层解码）、Native 命名/预热
    会话生成、ORT prompt-only prefill 与 Native prompt-only prefill（后两者经无发布的
    `resolve_turn_without_publication` 包装，Native 冷启动的部分准入前 setup 失败在进入该
    helper 之前单独处理）。
-2. **Workflow 解释器**：`crates/onnx-genai-engine/src/pipeline/workflow/mod.rs` 直接驱动
+2. **Workflow 解释器**：`crates/nxrt-engine/src/pipeline/workflow/mod.rs` 直接驱动
    `TurnTransaction::commit` 与 `abort_workflow_turn`。
-3. **显式 Native 流式提交片循环**：`crates/onnx-genai-engine/src/engine/runtime/native_stream.rs`
+3. **显式 Native 流式提交片循环**：`crates/nxrt-engine/src/engine/runtime/native_stream.rs`
    通过 `StreamingGenerationControl` 按提交片（quantum）分别提交或中止。
 
 ```mermaid
@@ -99,7 +99,7 @@ flowchart TB
 取消请求可能来自异步 HTTP 断连或外部取消探针，随时与提交竞争。整轮模式与流式模式分别
 使用独立的提交门控：
 
-- **整轮模式（`GenerationControl`，`crates/onnx-genai-engine/src/pipeline/mod.rs`）**：
+- **整轮模式（`GenerationControl`，`crates/nxrt-engine/src/pipeline/mod.rs`）**：
   用单个原子状态机在 `GENERATION_ACTIVE`、`GENERATION_CANCELLED`、`GENERATION_COMMITTING`
   与 `GENERATION_COMMITTED` 之间流转，并配合 `GenerationBoundary` 检查点（如
   `BeforeWorkflowNode`、`AfterDecoderForward`、`BeforeProposer`、`AfterVerifier`、
@@ -111,7 +111,7 @@ flowchart TB
   - 提交拿到门控进入 `GENERATION_COMMITTING` 后，直接调用 `cancel()` 会被拒绝；但若提交本身
     失败，`abort_commit()` 仍可把状态从 `GENERATION_COMMITTING` 转为 `GENERATION_CANCELLED`。
   - 提交完成进入 `GENERATION_COMMITTED` 后，后续取消不再影响已提交的这一轮。
-- **流式提交片模式（`StreamingGenerationControl`，`crates/onnx-genai-engine/src/pipeline/stream_control.rs`）**：
+- **流式提交片模式（`StreamingGenerationControl`，`crates/nxrt-engine/src/pipeline/stream_control.rs`）**：
   `GenerationControl::into_streaming` 要求独占、非流式且处于 `Active` 或 `Cancelled` 状态的
   控制句柄。转换后不能再提交整轮，而是由 `StreamingQuantum::begin_commit` 消费单个提交片
   并在互斥锁下与取消仲裁；取消可以在某个提交片提交期间锁存（latch），不会撤回当前已胜出的
@@ -121,7 +121,7 @@ flowchart TB
 
 ### 1. Workflow 事务：`TurnTransaction`
 
-在 `crates/onnx-genai-engine/src/pipeline/turn_transaction.rs` 中，workflow 解释器把可变值
+在 `crates/nxrt-engine/src/pipeline/turn_transaction.rs` 中，workflow 解释器把可变值
 留在单次执行私有的 SSA 映射里，绝不直接改写持久会话表。
 
 - **准入快照（`TurnCommittedBaseline`）**：为本轮分配 `TurnTransactionId` 与
@@ -143,7 +143,7 @@ flowchart TB
 
 ### 2. ORT 解码参与者：`DecoderTurnParticipant`
 
-在 `crates/onnx-genai-engine/src/engine/turn_lifecycle/ort_participant.rs` 中，ORT decoder
+在 `crates/nxrt-engine/src/engine/turn_lifecycle/ort_participant.rs` 中，ORT decoder
 会话的 KV 页与 runner 状态无法表示成 workflow `Value`，由 `DecoderTurnParticipant` 协同
 `TurnTransaction` 维护两层保护：
 
@@ -160,7 +160,7 @@ flowchart TB
 
 ### 3. Native 解码参与者：`NativeDecoderTurnParticipant`
 
-在 `crates/onnx-genai-engine/src/engine/turn_lifecycle/native_participant.rs` 中，原生 `nxrt`
+在 `crates/nxrt-engine/src/engine/turn_lifecycle/native_participant.rs` 中，原生 `nxrt`
 解码器需要同时处理 CPU 序列状态、受限的 CUDA decoder 替换、proposer 状态与输出权威：
 
 - **分档物理基线（`NativeTurnBaseline`）**：按会话状态形态记录最小且完备的恢复点，涵盖
@@ -197,11 +197,11 @@ flowchart TB
 
 ## 正式来源
 
-- [`engine::turn_lifecycle`](../../crates/onnx-genai-engine/src/engine/turn_lifecycle/mod.rs)
-- [`NativeDecoderTurnParticipant`](../../crates/onnx-genai-engine/src/engine/turn_lifecycle/native_participant.rs)
-- [`DecoderTurnParticipant`](../../crates/onnx-genai-engine/src/engine/turn_lifecycle/ort_participant.rs)
-- [`pipeline::turn_transaction`](../../crates/onnx-genai-engine/src/pipeline/turn_transaction.rs)
-- [`GenerationControl` & `GenerationBoundary`](../../crates/onnx-genai-engine/src/pipeline/mod.rs)
+- [`engine::turn_lifecycle`](../../crates/nxrt-engine/src/engine/turn_lifecycle/mod.rs)
+- [`NativeDecoderTurnParticipant`](../../crates/nxrt-engine/src/engine/turn_lifecycle/native_participant.rs)
+- [`DecoderTurnParticipant`](../../crates/nxrt-engine/src/engine/turn_lifecycle/ort_participant.rs)
+- [`pipeline::turn_transaction`](../../crates/nxrt-engine/src/pipeline/turn_transaction.rs)
+- [`GenerationControl` & `GenerationBoundary`](../../crates/nxrt-engine/src/pipeline/mod.rs)
 
 ## 相关笔记
 

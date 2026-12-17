@@ -12,7 +12,7 @@ decode throughput can be reported.
 Command:
 
 ```text
-cargo run --release -p onnx-genai-bench --features bench-native \
+cargo run --release -p nxrt-bench --features bench-native \
   --bin profile_native -- \
   --model /home/justinchu/qwen2.5-0.5b-int4-onnx \
   --tokens 4 --warmups 1 --runs 2 \

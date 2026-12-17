@@ -1,7 +1,7 @@
 # MoE Expert Parallelism: Session-Per-GPU Architecture
 
 > Companion to [SCHEDULING.md](../genai/SCHEDULING.md) and [DESIGN.md](../architecture/DESIGN.md) §14.3 (Multi-GPU).
-> Covers expert-parallel deployment of large Mixture-of-Experts models using onnx-genai
+> Covers expert-parallel deployment of large Mixture-of-Experts models using nxrt
 > as the orchestrator and ORT sessions as per-GPU execution units.
 
 **Status:** Design Proposal
@@ -32,7 +32,7 @@
 
 ## 1. Problem Statement
 
-Frontier MoE models break assumptions baked into current onnx-genai:
+Frontier MoE models break assumptions baked into current nxrt:
 
 | Property | Dense 70B | MoE 2.8T (K3-class) |
 |---|---|---|
@@ -47,7 +47,7 @@ Frontier MoE models break assumptions baked into current onnx-genai:
 spread across many devices. The challenge is *routing tokens to the right experts
 on the right GPUs* with minimal communication overhead.
 
-Current onnx-genai treats each ORT session as a self-contained execution unit on one
+Current nxrt treats each ORT session as a self-contained execution unit on one
 device. This document proposes leveraging that constraint rather than fighting it:
 **each GPU runs an ORT session holding a shard of experts, and genai-server orchestrates
 the token dispatch externally.**

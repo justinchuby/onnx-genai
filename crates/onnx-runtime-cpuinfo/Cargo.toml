@@ -4,7 +4,7 @@ version.workspace = true
 edition = "2024"
 description = "CPU hardware detection via pytorch/cpuinfo FFI bindings"
 license = "MIT"
-repository = "https://github.com/justinchuby/onnx-genai"
+repository = "https://github.com/justinchuby/nxrt"
 exclude = [
     "vendor/cpuinfo/test/**",
     "vendor/cpuinfo/bench/**",

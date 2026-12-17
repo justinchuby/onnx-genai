@@ -137,12 +137,12 @@ standard or a limit on the port's scope.
 
 Rust acceptance uses actual Native execution, including full logits, hidden
 states and KV values across prefill and cached decode. See
-[`direct_dense_native.rs`](../../crates/onnx-genai-mobius/tests/direct_dense_native.rs),
-[`python_dense_native.rs`](../../crates/onnx-genai-mobius/tests/python_dense_native.rs)
+[`direct_dense_native.rs`](../../crates/nxrt-mobius/tests/direct_dense_native.rs),
+[`python_dense_native.rs`](../../crates/nxrt-mobius/tests/python_dense_native.rs)
 (the same committed GGUF bytes as the Python oracle), and
-[`shared_dense_safetensors_native.rs`](../../crates/onnx-genai-mobius/tests/shared_dense_safetensors_native.rs).
-Qwen2 additionally has [split-half/bias Native tests](../../crates/onnx-genai-mobius/tests/qwen2_native.rs)
-and [same-GGUF Python provenance](../../crates/onnx-genai-mobius/tests/fixtures/QWEN2_PROVENANCE.md).
+[`shared_dense_safetensors_native.rs`](../../crates/nxrt-mobius/tests/shared_dense_safetensors_native.rs).
+Qwen2 additionally has [split-half/bias Native tests](../../crates/nxrt-mobius/tests/qwen2_native.rs)
+and [same-GGUF Python provenance](../../crates/nxrt-mobius/tests/fixtures/QWEN2_PROVENANCE.md).
 Actual Python Mobius and independent NumPy agree on 15 logits/KV comparisons
 (maximum absolute error `9.5367431640625e-7`); NumPy separately supplies hidden
 states absent from that Python model output. Native tests compare every
@@ -155,10 +155,10 @@ Their small numerical fixtures do not establish real-weight parity for every
 LLAMA/Qwen2/Qwen3 variant or every quantization format. Unsupported architecture fields and
 state/topology variants must continue to fail explicitly.
 
-Qwen3's [Native primitive tests](../../crates/onnx-genai-mobius/tests/qwen3_native.rs)
+Qwen3's [Native primitive tests](../../crates/nxrt-mobius/tests/qwen3_native.rs)
 exercise F32/representative Q4 and F32/F16/BF16 KV, including actual execution of
 a structurally valid wrong-no-QK-normalization graph that must disagree. The
-[same-GGUF Python/NumPy provenance](../../crates/onnx-genai-mobius/tests/fixtures/QWEN3_PROVENANCE.md)
+[same-GGUF Python/NumPy provenance](../../crates/nxrt-mobius/tests/fixtures/QWEN3_PROVENANCE.md)
 records the exported source identity, all logits/hidden/KV arrays and scope.
 The bias-bearing primitive fixture and bias-free public Engine fixture are
 separate artifacts; do not transfer a same-byte claim between them. Public
@@ -184,10 +184,10 @@ Reproduce the Python count by importing the leaf registry and enumerating
 IDs. Count the actual `LLM_ARCH_NAMES` map separately, excluding its sentinel.
 Do not count AST factory templates or infer runtime support from either census.
 
-Gemma's [primitive tests](../../crates/onnx-genai-mobius/tests/gemma_native.rs)
+Gemma's [primitive tests](../../crates/nxrt-mobius/tests/gemma_native.rs)
 check all logits/hidden/KV, actual unrounded gain initializer bits, a real
 wrong-gain graph and a hidden32 non-square gain control. Its
-[Python provenance](../../crates/onnx-genai-mobius/tests/fixtures/GEMMA_PROVENANCE.md)
+[Python provenance](../../crates/nxrt-mobius/tests/fixtures/GEMMA_PROVENANCE.md)
 limits actual cross-implementation evidence to the same exported hidden64 GGUF
 (exact gain8), preserving Python's rounded-gain difference for hidden32.
 LLAMA/Qwen2/Qwen3 use SwiGLU; this Gemma profile uses tanh GeGLU. No result
@@ -203,11 +203,11 @@ public IO. Dense, CLIP and embedding construction use the same canonical
 operator inference registry. Original weight backing stays in the canonical
 keyed loader and Native session. See the
 [modeling contract](../architecture/MOBIUS_MODELING.md) and
-[actual module tests](../../crates/onnx-genai-mobius/tests/nn_modules_native.rs).
+[actual module tests](../../crates/nxrt-mobius/tests/nn_modules_native.rs).
 
 An earlier source-primitive cohort passed all 86 Native crate tests with ORT
 unavailable and no ignored tests, including four tests in
-[`qwen3moe_native.rs`](../../crates/onnx-genai-mobius/tests/qwen3moe_native.rs),
+[`qwen3moe_native.rs`](../../crates/nxrt-mobius/tests/qwen3moe_native.rs),
 its same-GGUF Native golden, parameter-geometry controls, standard-op routed
 MoE, grouped residual half-stage rounding, stateful n-gram lookup, causal
 convolution and grouped selection. Separately scoped results passed 567 metadata
@@ -230,9 +230,9 @@ Actual pinned Python Mobius and independent NumPy passed 15 logits/KV comparison
 (maximum absolute error `1.1920928955078125e-6`). NumPy separately supplies hidden
 states: the frozen JSON preserves all 18 arrays and shapes from the actual NPZ.
 Removing selected-weight normalization differs by `0.025756001472473145` in logits.
-[Provenance](../../crates/onnx-genai-mobius/tests/fixtures/QWEN3MOE_PROVENANCE.md)
+[Provenance](../../crates/nxrt-mobius/tests/fixtures/QWEN3MOE_PROVENANCE.md)
 and the new case in
-[`python_dense_native.rs`](../../crates/onnx-genai-mobius/tests/python_dense_native.rs)
+[`python_dense_native.rs`](../../crates/nxrt-mobius/tests/python_dense_native.rs)
 provide reproducible repository inputs. The same-original-GGUF Native case
 also passed in that earlier 86-test cohort, checking every committed reference
 array; this is a distinct actual Native result alongside the Python comparison.
@@ -247,7 +247,7 @@ The GGUF route is `qwen4exp`. The current text trunk is a dense-valid B1/F32
 profile. Shared backbone and public Task execute the same original synthetic
 GGUF against an independent NumPy reference: 50 full arrays each across whole
 and four cached steps, including all eight state tensors. See
-[provenance and reproduction](../../crates/onnx-genai-mobius/tests/fixtures/qwen4/PROVENANCE.md).
+[provenance and reproduction](../../crates/nxrt-mobius/tests/fixtures/qwen4/PROVENANCE.md).
 Public Engine tests exercise actual cached decode, source mapping lifetime and
 post-forward cancellation/retry; Hub HTTP tests exercise metadata-only shard
 zero, missing-member recovery and real Native buffered/SSE generation.
@@ -266,10 +266,10 @@ StarCoder2 now has bounded original-source Native and independent reference acce
 companion-component and multimedia coverage stays an active goal; this text
 profile and paired CLIP product do not close it.
 
-Explicit scalar `llama.attention.sliding_window` selects the same shared local mask; missing/zero remains full causal attention. Positive uniform windows preserve full retained KV. Native tests cross the window during prefill and decode in F32/F16/BF16 and with nonconsecutive RoPE positions. Alternating/nonuniform window declarations remain explicit unsupported profiles. This is explicit-field support, not a claim that the pinned upstream Mistral converter exports the field or that its llama.cpp path honors it. See the [StarCoder2 reference](../../crates/onnx-genai-mobius/tests/fixtures/starcoder2/PROVENANCE.md).
+Explicit scalar `llama.attention.sliding_window` selects the same shared local mask; missing/zero remains full causal attention. Positive uniform windows preserve full retained KV. Native tests cross the window during prefill and decode in F32/F16/BF16 and with nonconsecutive RoPE positions. Alternating/nonuniform window declarations remain explicit unsupported profiles. This is explicit-field support, not a claim that the pinned upstream Mistral converter exports the field or that its llama.cpp path honors it. See the [StarCoder2 reference](../../crates/nxrt-mobius/tests/fixtures/starcoder2/PROVENANCE.md).
 
-Qwen4 also has a separately authored original-storage cohort mixing Q4_K expert banks, Q8_0 affine/embedding weights, IQ4_NL PLE rows, BF16 weights and F32 norms/controls. Its complete Native Task passes50 independent NumPy output/state arrays across whole and EOS-crossing cached schedules; ordinary Cargo tests use the committed [reference](../../crates/onnx-genai-mobius/tests/fixtures/qwen4_mixed/PROVENANCE.md). Public Native Engine tests exercise this source's real tiny tokenizer/template, readonly/no-Disk loading and after-forward cancellation/retry. This closes the composed-storage proof gap for the bounded synthetic profile. Its equal QSA/index/rotary widths remain separately scoped from the unequal-width cohort below and full checkpoint/device support.
+Qwen4 also has a separately authored original-storage cohort mixing Q4_K expert banks, Q8_0 affine/embedding weights, IQ4_NL PLE rows, BF16 weights and F32 norms/controls. Its complete Native Task passes50 independent NumPy output/state arrays across whole and EOS-crossing cached schedules; ordinary Cargo tests use the committed [reference](../../crates/nxrt-mobius/tests/fixtures/qwen4_mixed/PROVENANCE.md). Public Native Engine tests exercise this source's real tiny tokenizer/template, readonly/no-Disk loading and after-forward cancellation/retry. This closes the composed-storage proof gap for the bounded synthetic profile. Its equal QSA/index/rotary widths remain separately scoped from the unequal-width cohort below and full checkpoint/device support.
 
-The unequal Qwen4 cohort uses QSA256/index128/rotary64 plus independent GDN8, preserving the nonrotary suffix and group-first phase across17 tokens and5 cached appends. Independent original-source NumPy validates60 complete Task arrays and3 separately observable Native indexer arrays;13 wrong-math controls distinguish ranking, attention scale, partial rotation and group phase. The committed [reference](../../crates/onnx-genai-mobius/tests/fixtures/qwen4_unequal/PROVENANCE.md) is checked by ordinary Cargo tests. This establishes three independent component widths; it does not execute the full public40-block weights.
+The unequal Qwen4 cohort uses QSA256/index128/rotary64 plus independent GDN8, preserving the nonrotary suffix and group-first phase across17 tokens and5 cached appends. Independent original-source NumPy validates60 complete Task arrays and3 separately observable Native indexer arrays;13 wrong-math controls distinguish ranking, attention scale, partial rotation and group phase. The committed [reference](../../crates/nxrt-mobius/tests/fixtures/qwen4_unequal/PROVENANCE.md) is checked by ordinary Cargo tests. This establishes three independent component widths; it does not execute the full public40-block weights.
 
 Complete GGUF groups resolve actual split-zero quantization version and alignment before finalizing member offsets. Nonzero shards may omit shared encoding metadata, while standalone files remain strict. A private admitted-group proof survives keyed binding, workers and paired paths; discovery probes expose only split facts. Real pinned Q4_K_M headers (all882 tensors) now build an11,686-node graph with248,320 input/output vocabulary. This is actual header-only construction; no payload download/execution or checkpoint numeric parity is implied. Native synthetic32/64/128 alignment, source mapping, nonzero discovery, workers and cached roles have separate runtime tests.

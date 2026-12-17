@@ -26,7 +26,7 @@ The **envelope + identity types are normal public API**; only the checker harnes
 is feature-gated so downstream production code links the envelope cheaply while
 test crates opt into `features = ["conformance"]`.
 
-### Deliverable B — `crates/onnx-genai-scheduler` (extended, not rewritten)
+### Deliverable B — `crates/nxrt-scheduler` (extended, not rewritten)
 
 | File | Change |
 |------|--------|

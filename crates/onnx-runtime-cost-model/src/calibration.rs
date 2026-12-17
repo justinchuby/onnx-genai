@@ -1,7 +1,7 @@
 //! Calibration (`docs/architecture/ORT2.md` §6.4): fill a
 //! [`PlacementCostModel`]'s rates from **hardware probes**, never from literals.
 //!
-//! The two probes that feed this live in `onnx-genai-bench`:
+//! The two probes that feed this live in `nxrt-bench`:
 //!   * `roofline_bandwidth` — host DRAM read bandwidth vs. thread count, which
 //!     becomes a device's parallelism-qualified [`MemoryBandwidth`].
 //!   * `roofline_transfer` — host<->device H2D/D2H bandwidth for pinned and

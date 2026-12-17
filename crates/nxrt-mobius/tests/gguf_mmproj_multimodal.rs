@@ -1,0 +1,984 @@
+//! Native CPU execution tests covering modern GGUF `mmproj` vision, audio,
+//! quantized (`pkg.gguf` Q8_0), multi-image batched, and combined dual-modality
+//! splicing workflows.
+#[path = "support/build_gguf_lora.rs"]
+mod wire;
+use nxrt_mobius::{
+    builder::{Limits, Parameter},
+    component::TensorBinding,
+    gguf::{
+        MmprojFrontend, audio_mmproj,
+        clip::{self, BuildOptions},
+        mmproj_frontend,
+    },
+    models::embedding::{EmbeddingAssembler, EmbeddingTask, SequenceAssembly},
+};
+use onnx_runtime_ir::DataType;
+use onnx_runtime_loader::{KeyedWeightFile, OpenedWeightSource};
+use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
+use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use std::{path::Path, sync::Arc};
+
+#[derive(Debug)]
+struct Mapping;
+impl ExternalMappingAdmission for Mapping {
+    fn reserve(
+        &self,
+        _: &Path,
+        _: u64,
+    ) -> Result<Box<dyn ExternalMappingLease>, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(Box::new(()))
+    }
+}
+
+fn opts() -> BuildOptions {
+    BuildOptions {
+        max_layers: 8,
+        max_tensors: 512,
+        max_nodes: 8192,
+        max_inline_bytes: 2 * 1024 * 1024,
+    }
+}
+
+struct MmprojBuilder {
+    facts: Vec<wire::Fact>,
+    tensors: Vec<wire::Tensor>,
+}
+
+impl MmprojBuilder {
+    fn new() -> Self {
+        let mut s = Self {
+            facts: Vec::new(),
+            tensors: Vec::new(),
+        };
+        s.str("general.architecture", "clip");
+        s.str("general.name", "tiny-mmproj");
+        s
+    }
+    fn str(&mut self, k: &str, v: &str) {
+        self.facts.push((k.into(), 8, wire::string(v)));
+    }
+    fn bool(&mut self, k: &str, v: bool) {
+        self.facts.push((k.into(), 7, vec![u8::from(v)]));
+    }
+    fn u32(&mut self, k: &str, v: u32) {
+        self.facts.push((k.into(), 4, v.to_le_bytes().to_vec()));
+    }
+    fn f32(&mut self, k: &str, v: f32) {
+        self.facts.push((k.into(), 6, v.to_le_bytes().to_vec()));
+    }
+    fn f32_arr(&mut self, k: &str, vals: &[f32]) {
+        let mut raw = Vec::with_capacity(12 + vals.len() * 4);
+        raw.extend(6u32.to_le_bytes());
+        raw.extend((vals.len() as u64).to_le_bytes());
+        for v in vals {
+            raw.extend(v.to_le_bytes());
+        }
+        self.facts.push((k.into(), 9, raw));
+    }
+    fn add_f32(&mut self, name: &str, logical_shape: &[usize], seed: u32, scale: f32) {
+        let count: usize = logical_shape.iter().product();
+        let mut bytes = Vec::with_capacity(count * 4);
+        let mut state = seed.wrapping_mul(0x9E37_79B9).wrapping_add(17);
+        for _ in 0..count {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let v = (((state >> 8) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0) * scale;
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let dims: Vec<u64> = logical_shape.iter().map(|&d| d as u64).collect();
+        self.tensors.push((name.into(), 0, dims, bytes));
+    }
+    fn add_ones(&mut self, name: &str, shape: &[usize]) {
+        let count: usize = shape.iter().product();
+        let mut bytes = Vec::with_capacity(count * 4);
+        for _ in 0..count {
+            bytes.extend_from_slice(&1.0f32.to_le_bytes());
+        }
+        let dims: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
+        self.tensors.push((name.into(), 0, dims, bytes));
+    }
+    fn add_zeros(&mut self, name: &str, shape: &[usize]) {
+        let count: usize = shape.iter().product();
+        let bytes = vec![0u8; count * 4];
+        let dims: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
+        self.tensors.push((name.into(), 0, dims, bytes));
+    }
+    /// Add a Q8_0 quantized 2D weight `[rows, cols]` (requires `cols % 32 == 0`).
+    fn add_q8_0(&mut self, name: &str, rows: usize, cols: usize, seed: u32) {
+        assert_eq!(cols % 32, 0);
+        let blocks = rows * (cols / 32);
+        let mut bytes = Vec::with_capacity(blocks * 34);
+        let mut state = seed.wrapping_mul(0x9E37_79B9).wrapping_add(31);
+        for _ in 0..blocks {
+            // IEEE-754 f16 bits for 0.01f32 (~0x211F)
+            let d_bits: u16 = 0x211F;
+            bytes.extend_from_slice(&d_bits.to_le_bytes());
+            for _ in 0..32 {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let q = (((state >> 24) as i8) % 16) as u8;
+                bytes.push(q);
+            }
+        }
+        self.tensors
+            .push((name.into(), 8, vec![rows as u64, cols as u64], bytes));
+    }
+    fn build_source(&self, dir: &Path, name: &str) -> (Arc<Mapping>, OpenedWeightSource) {
+        let bytes = wire::container(&self.facts, &self.tensors);
+        std::fs::write(dir.join(name), &bytes).unwrap();
+        let policy = Arc::new(Mapping);
+        let source = OpenedWeightSource::open_confined(dir, name, name).unwrap();
+        (policy, source)
+    }
+}
+
+fn run_vision_case(
+    name: &str,
+    b: &MmprojBuilder,
+    img_size: usize,
+    expected_rows: usize,
+    proj_dim: usize,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (policy, opened) = b.build_source(dir.path(), &format!("{name}.gguf"));
+    let source = opened.admit_and_map(policy.clone(), || Ok(())).unwrap();
+    let idx = source.gguf_index().unwrap();
+    assert_eq!(
+        mmproj_frontend(&idx).unwrap(),
+        MmprojFrontend::Vision,
+        "{name}"
+    );
+    let built = clip::build(&idx, opts()).unwrap_or_else(|e| panic!("build {name} failed: {e}"));
+    assert_eq!(built.model.patch_rows, expected_rows, "{name} output rows");
+    assert_eq!(
+        built.model.projected_width, proj_dim,
+        "{name} projected width"
+    );
+
+    let mut session = InferenceSession::builder()
+        .model_graph_with_keyed_weights(
+            built.model.artifact.graph,
+            vec![KeyedWeightFile::gguf_source(source)],
+        )
+        .external_weight_mapping_admission(policy)
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap_or_else(|e| panic!("session build {name} failed: {e}"));
+
+    let n = 3 * img_size * img_size;
+    let pix1: Vec<f32> = (0..n).map(|i| ((i % 13) as f32) * 0.05 - 0.3).collect();
+    let pix2: Vec<f32> = (0..n).map(|i| ((i % 11) as f32) * 0.09 - 0.4).collect();
+    let t1 = Tensor::from_f32(&[1, 3, img_size, img_size], &pix1).unwrap();
+    let t2 = Tensor::from_f32(&[1, 3, img_size, img_size], &pix2).unwrap();
+    let out1 = session
+        .run(&[("pixel_values", &t1)])
+        .unwrap_or_else(|e| panic!("run {name} failed: {e}"));
+    let out2 = session.run(&[("pixel_values", &t2)]).unwrap();
+    assert_eq!(out1[0].shape, vec![expected_rows, proj_dim], "{name} shape");
+    let v1 = out1[0].to_vec_f32();
+    let v2 = out2[0].to_vec_f32();
+    assert!(v1.iter().all(|v| v.is_finite()), "{name} non-finite");
+    let diff = v1
+        .iter()
+        .zip(&v2)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(diff > 1e-5, "{name} output insensitive to input pixels");
+}
+
+#[test]
+fn vision_mmproj_families_execute_on_native_cpu() {
+    let (h, ff, proj, img, patch) = (8usize, 16usize, 12usize, 8usize, 2usize);
+    let grid = img / patch; // 4x4 = 16 patches
+
+    // 1. Gemma 3 (SigLIP + AvgPool2d kernel=2 + RMSNorm + transposed input_projection) -> 4 tokens
+    {
+        let mut b = MmprojBuilder::new();
+        b.bool("clip.has_vision_encoder", true);
+        b.str("clip.vision.projector_type", "gemma3");
+        b.u32("clip.vision.image_size", img as u32);
+        b.u32("clip.vision.patch_size", patch as u32);
+        b.u32("clip.vision.embedding_length", h as u32);
+        b.u32("clip.vision.feed_forward_length", ff as u32);
+        b.u32("clip.vision.projection_dim", proj as u32);
+        b.u32("clip.vision.attention.head_count", 2);
+        b.u32("clip.vision.block_count", 1);
+        b.u32("clip.vision.spatial_merge_size", 2);
+        b.f32("clip.vision.attention.layer_norm_epsilon", 1e-6);
+        b.f32_arr("clip.vision.image_mean", &[0.5, 0.5, 0.5]);
+        b.f32_arr("clip.vision.image_std", &[0.5, 0.5, 0.5]);
+        b.add_f32("v.patch_embd.weight", &[h, 3, patch, patch], 1, 0.08);
+        b.add_f32("v.position_embd.weight", &[grid * grid, h], 2, 0.02);
+        b.add_ones("v.post_ln.weight", &[h]);
+        b.add_zeros("v.post_ln.bias", &[h]);
+        b.add_ones("v.blk.0.ln1.weight", &[h]);
+        b.add_zeros("v.blk.0.ln1.bias", &[h]);
+        b.add_f32("v.blk.0.attn_q.weight", &[h, h], 3, 0.05);
+        b.add_f32("v.blk.0.attn_k.weight", &[h, h], 4, 0.05);
+        b.add_f32("v.blk.0.attn_v.weight", &[h, h], 5, 0.05);
+        b.add_f32("v.blk.0.attn_out.weight", &[h, h], 6, 0.05);
+        b.add_ones("v.blk.0.ln2.weight", &[h]);
+        b.add_zeros("v.blk.0.ln2.bias", &[h]);
+        b.add_f32("v.blk.0.ffn_up.weight", &[ff, h], 7, 0.05);
+        b.add_f32("v.blk.0.ffn_down.weight", &[h, ff], 8, 0.05);
+        b.add_ones("mm.soft_emb_norm.weight", &[h]);
+        b.add_f32("mm.input_projection.weight", &[h, proj], 9, 0.06); // transposed [h, proj]
+        b.add_f32("mm.input_projection.bias", &[proj], 10, 0.05); // bias matches resolved output width!
+        run_vision_case("gemma3", &b, img, 4, proj);
+    }
+
+    // 2. Gemma 4V (input 2*x-1, separable 2D pos embd, 2D NeoX RoPE, RMSNorm, gated GeGLU, kq_scale=1.0, AvgPool2d)
+    {
+        let mut b = MmprojBuilder::new();
+        b.bool("clip.has_vision_encoder", true);
+        b.str("clip.vision.projector_type", "gemma4v");
+        b.u32("clip.vision.image_size", img as u32);
+        b.u32("clip.vision.patch_size", patch as u32);
+        b.u32("clip.vision.embedding_length", h as u32);
+        b.u32("clip.vision.feed_forward_length", ff as u32);
+        b.u32("clip.vision.projection_dim", proj as u32);
+        b.u32("clip.vision.attention.head_count", 2);
+        b.u32("clip.vision.block_count", 1);
+        b.u32("clip.vision.spatial_merge_size", 2);
+        b.f32("clip.vision.attention.layer_norm_epsilon", 1e-6);
+        b.add_f32("v.patch_embd.weight", &[h, 3, patch, patch], 11, 0.08);
+        b.add_f32("v.position_embd.weight", &[2, grid, h], 12, 0.02);
+        b.add_ones("v.blk.0.ln1.weight", &[h]);
+        b.add_f32("v.blk.0.attn_q.weight", &[h, h], 13, 0.05);
+        b.add_f32("v.blk.0.attn_k.weight", &[h, h], 14, 0.05);
+        b.add_f32("v.blk.0.attn_v.weight", &[h, h], 15, 0.05);
+        b.add_f32("v.blk.0.attn_out.weight", &[h, h], 16, 0.05);
+        b.add_ones("v.blk.0.ln2.weight", &[h]);
+        b.add_f32("v.blk.0.ffn_gate.weight", &[ff, h], 17, 0.05);
+        b.add_f32("v.blk.0.ffn_up.weight", &[ff, h], 18, 0.05);
+        b.add_f32("v.blk.0.ffn_down.weight", &[h, ff], 19, 0.05);
+        b.add_ones("mm.soft_emb_norm.weight", &[h]);
+        b.add_f32("mm.input_projection.weight", &[proj, h], 20, 0.06);
+        run_vision_case("gemma4v", &b, img, 4, proj);
+    }
+
+    // 3. Qwen2.5-VL (temporal patch merge weight.1 + fused attn_qkv + RMSNorm + SwiGLU + 2D RoPE + 2x2 SpatialMerge MLP)
+    {
+        let mut b = MmprojBuilder::new();
+        b.bool("clip.has_vision_encoder", true);
+        b.str("clip.vision.projector_type", "qwen2.5vl_merger");
+        b.u32("clip.vision.image_size", img as u32);
+        b.u32("clip.vision.patch_size", patch as u32);
+        b.u32("clip.vision.embedding_length", h as u32);
+        b.u32("clip.vision.feed_forward_length", ff as u32);
+        b.u32("clip.vision.projection_dim", proj as u32);
+        b.u32("clip.vision.attention.head_count", 2);
+        b.u32("clip.vision.block_count", 1);
+        b.u32("clip.vision.spatial_merge_size", 2);
+        b.f32("clip.vision.attention.layer_norm_epsilon", 1e-6);
+        b.add_f32("v.patch_embd.weight", &[h, 3, patch, patch], 21, 0.06);
+        b.add_f32("v.patch_embd.weight.1", &[h, 3, patch, patch], 22, 0.06);
+        b.add_ones("v.blk.0.ln1.weight", &[h]);
+        b.add_f32("v.blk.0.attn_qkv.weight", &[3 * h, h], 23, 0.05);
+        b.add_zeros("v.blk.0.attn_qkv.bias", &[3 * h]);
+        b.add_f32("v.blk.0.attn_out.weight", &[h, h], 24, 0.05);
+        b.add_ones("v.blk.0.ln2.weight", &[h]);
+        b.add_f32("v.blk.0.ffn_gate.weight", &[ff, h], 25, 0.05);
+        b.add_f32("v.blk.0.ffn_up.weight", &[ff, h], 26, 0.05);
+        b.add_f32("v.blk.0.ffn_down.weight", &[h, ff], 27, 0.05);
+        b.add_ones("mm.input_norm.weight", &[h]); // norm before merge
+        b.add_f32("mm.0.weight", &[h * 4, h * 4], 28, 0.05);
+        b.add_zeros("mm.0.bias", &[h * 4]);
+        b.add_f32("mm.2.weight", &[proj, h * 4], 29, 0.05);
+        b.add_zeros("mm.2.bias", &[proj]);
+        run_vision_case("qwen25vl", &b, img, 4, proj);
+    }
+
+    // 4. Pixtral / Mistral Small 3.1 (pure 2D RoPE + RMSNorm + SwiGLU + PatchMergerMlp)
+    {
+        let mut b = MmprojBuilder::new();
+        b.bool("clip.has_vision_encoder", true);
+        b.str("clip.vision.projector_type", "pixtral");
+        b.u32("clip.vision.image_size", img as u32);
+        b.u32("clip.vision.patch_size", patch as u32);
+        b.u32("clip.vision.embedding_length", h as u32);
+        b.u32("clip.vision.feed_forward_length", ff as u32);
+        b.u32("clip.vision.projection_dim", proj as u32);
+        b.u32("clip.vision.attention.head_count", 2);
+        b.u32("clip.vision.block_count", 1);
+        b.u32("clip.vision.spatial_merge_size", 2);
+        b.f32("clip.vision.attention.layer_norm_epsilon", 1e-5);
+        b.add_f32("v.patch_embd.weight", &[h, 3, patch, patch], 31, 0.08);
+        b.add_ones("v.pre_ln.weight", &[h]);
+        b.add_ones("v.blk.0.ln1.weight", &[h]);
+        b.add_f32("v.blk.0.attn_q.weight", &[h, h], 32, 0.05);
+        b.add_f32("v.blk.0.attn_k.weight", &[h, h], 33, 0.05);
+        b.add_f32("v.blk.0.attn_v.weight", &[h, h], 34, 0.05);
+        b.add_f32("v.blk.0.attn_out.weight", &[h, h], 35, 0.05);
+        b.add_ones("v.blk.0.ln2.weight", &[h]);
+        b.add_f32("v.blk.0.ffn_gate.weight", &[ff, h], 36, 0.05);
+        b.add_f32("v.blk.0.ffn_up.weight", &[ff, h], 37, 0.05);
+        b.add_f32("v.blk.0.ffn_down.weight", &[h, ff], 38, 0.05);
+        b.add_ones("mm.input_norm.weight", &[h]);
+        b.add_f32("mm.patch_merger.weight", &[h, h * 4], 39, 0.05);
+        b.add_f32("mm.1.weight", &[proj, h], 40, 0.05);
+        b.add_zeros("mm.1.bias", &[proj]);
+        b.add_f32("mm.2.weight", &[proj, proj], 41, 0.05);
+        b.add_zeros("mm.2.bias", &[proj]);
+        run_vision_case("pixtral", &b, img, 4, proj);
+    }
+
+    // 5. InternVL (CLS prefix + LayerScale ls1/ls2 + 2x2 pixel-shuffle + mm.0 LN + mm.1/mm.3 MLP)
+    {
+        let mut b = MmprojBuilder::new();
+        b.bool("clip.has_vision_encoder", true);
+        b.str("clip.vision.projector_type", "internvl");
+        b.u32("clip.vision.image_size", img as u32);
+        b.u32("clip.vision.patch_size", patch as u32);
+        b.u32("clip.vision.embedding_length", h as u32);
+        b.u32("clip.vision.feed_forward_length", ff as u32);
+        b.u32("clip.vision.projection_dim", proj as u32);
+        b.u32("clip.vision.attention.head_count", 2);
+        b.u32("clip.vision.block_count", 1);
+        b.u32("clip.vision.spatial_merge_size", 2);
+        b.f32("clip.vision.attention.layer_norm_epsilon", 1e-6);
+        b.add_f32("v.patch_embd.weight", &[h, 3, patch, patch], 42, 0.08);
+        b.add_f32("v.class_embd", &[h], 43, 0.03);
+        b.add_f32("v.position_embd.weight", &[grid * grid + 1, h], 44, 0.02);
+        b.add_ones("v.blk.0.ln1.weight", &[h]);
+        b.add_zeros("v.blk.0.ln1.bias", &[h]);
+        b.add_f32("v.blk.0.attn_qkv.weight", &[3 * h, h], 45, 0.05);
+        b.add_f32("v.blk.0.attn_out.weight", &[h, h], 46, 0.05);
+        b.add_ones("v.blk.0.ls1", &[h]);
+        b.add_ones("v.blk.0.ln2.weight", &[h]);
+        b.add_zeros("v.blk.0.ln2.bias", &[h]);
+        b.add_f32("v.blk.0.ffn_up.weight", &[ff, h], 47, 0.05);
+        b.add_f32("v.blk.0.ffn_down.weight", &[h, ff], 48, 0.05);
+        b.add_ones("v.blk.0.ls2", &[h]);
+        b.add_ones("mm.0.weight", &[h * 4]);
+        b.add_zeros("mm.0.bias", &[h * 4]);
+        b.add_f32("mm.1.weight", &[proj, h * 4], 49, 0.05);
+        b.add_zeros("mm.1.bias", &[proj]);
+        b.add_f32("mm.3.weight", &[proj, proj], 50, 0.05);
+        b.add_zeros("mm.3.bias", &[proj]);
+        run_vision_case("internvl", &b, img, 4, proj);
+    }
+
+    // 6. Idefics3 / SmolVLM (2x2 pixel-shuffle + single linear mm.model.fc)
+    {
+        let mut b = MmprojBuilder::new();
+        b.bool("clip.has_vision_encoder", true);
+        b.str("clip.vision.projector_type", "idefics3");
+        b.u32("clip.vision.image_size", img as u32);
+        b.u32("clip.vision.patch_size", patch as u32);
+        b.u32("clip.vision.embedding_length", h as u32);
+        b.u32("clip.vision.feed_forward_length", ff as u32);
+        b.u32("clip.vision.projection_dim", proj as u32);
+        b.u32("clip.vision.attention.head_count", 2);
+        b.u32("clip.vision.block_count", 1);
+        b.u32("clip.vision.spatial_merge_size", 2);
+        b.f32("clip.vision.attention.layer_norm_epsilon", 1e-6);
+        b.add_f32("v.patch_embd.weight", &[h, 3, patch, patch], 51, 0.08);
+        b.add_f32("v.position_embd.weight", &[grid * grid, h], 52, 0.02);
+        b.add_ones("v.blk.0.ln1.weight", &[h]);
+        b.add_zeros("v.blk.0.ln1.bias", &[h]);
+        b.add_f32("v.blk.0.attn_q.weight", &[h, h], 53, 0.05);
+        b.add_f32("v.blk.0.attn_k.weight", &[h, h], 54, 0.05);
+        b.add_f32("v.blk.0.attn_v.weight", &[h, h], 55, 0.05);
+        b.add_f32("v.blk.0.attn_out.weight", &[h, h], 56, 0.05);
+        b.add_ones("v.blk.0.ln2.weight", &[h]);
+        b.add_zeros("v.blk.0.ln2.bias", &[h]);
+        b.add_f32("v.blk.0.ffn_up.weight", &[ff, h], 57, 0.05);
+        b.add_f32("v.blk.0.ffn_down.weight", &[h, ff], 58, 0.05);
+        b.add_f32("mm.model.fc.weight", &[proj, h * 4], 59, 0.05);
+        run_vision_case("idefics3", &b, img, 4, proj);
+    }
+
+    // 7. Cohere2V (2x2 pixel-shuffle + SwiGLU-swapped mm.1 + mm.2)
+    {
+        let mut b = MmprojBuilder::new();
+        b.bool("clip.has_vision_encoder", true);
+        b.str("clip.vision.projector_type", "cohere2v");
+        b.u32("clip.vision.image_size", img as u32);
+        b.u32("clip.vision.patch_size", patch as u32);
+        b.u32("clip.vision.embedding_length", h as u32);
+        b.u32("clip.vision.feed_forward_length", ff as u32);
+        b.u32("clip.vision.projection_dim", proj as u32);
+        b.u32("clip.vision.attention.head_count", 2);
+        b.u32("clip.vision.block_count", 1);
+        b.u32("clip.vision.spatial_merge_size", 2);
+        b.f32("clip.vision.attention.layer_norm_epsilon", 1e-6);
+        b.add_f32("v.patch_embd.weight", &[h, 3, patch, patch], 61, 0.08);
+        b.add_f32("v.position_embd.weight", &[grid * grid, h], 62, 0.02);
+        b.add_ones("v.blk.0.ln1.weight", &[h]);
+        b.add_zeros("v.blk.0.ln1.bias", &[h]);
+        b.add_f32("v.blk.0.attn_q.weight", &[h, h], 63, 0.05);
+        b.add_f32("v.blk.0.attn_k.weight", &[h, h], 64, 0.05);
+        b.add_f32("v.blk.0.attn_v.weight", &[h, h], 65, 0.05);
+        b.add_f32("v.blk.0.attn_out.weight", &[h, h], 66, 0.05);
+        b.add_ones("v.blk.0.ln2.weight", &[h]);
+        b.add_zeros("v.blk.0.ln2.bias", &[h]);
+        b.add_f32("v.blk.0.ffn_up.weight", &[ff, h], 67, 0.05);
+        b.add_f32("v.blk.0.ffn_down.weight", &[h, ff], 68, 0.05);
+        b.add_f32("mm.1.weight", &[2 * proj, h * 4], 69, 0.05);
+        b.add_zeros("mm.1.bias", &[2 * proj]);
+        b.add_f32("mm.2.weight", &[proj, proj], 70, 0.05);
+        b.add_zeros("mm.2.bias", &[proj]);
+        run_vision_case("cohere2v", &b, img, 4, proj);
+    }
+
+    // 8. MiniCPMV Perceiver Resampler (`resampler.query` with 6 learned queries)
+    {
+        let mut b = MmprojBuilder::new();
+        b.bool("clip.has_vision_encoder", true);
+        b.str("clip.vision.projector_type", "resampler");
+        b.u32("clip.vision.image_size", img as u32);
+        b.u32("clip.vision.patch_size", patch as u32);
+        b.u32("clip.vision.embedding_length", h as u32);
+        b.u32("clip.vision.feed_forward_length", ff as u32);
+        b.u32("clip.vision.projection_dim", proj as u32);
+        b.u32("clip.vision.attention.head_count", 2);
+        b.u32("clip.vision.resampler.head_count", 2);
+        b.u32("clip.vision.block_count", 1);
+        b.f32("clip.vision.attention.layer_norm_epsilon", 1e-6);
+        b.add_f32("v.patch_embd.weight", &[h, 3, patch, patch], 71, 0.08);
+        b.add_f32("v.position_embd.weight", &[grid * grid, h], 72, 0.02);
+        b.add_ones("v.blk.0.ln1.weight", &[h]);
+        b.add_zeros("v.blk.0.ln1.bias", &[h]);
+        b.add_f32("v.blk.0.attn_q.weight", &[h, h], 73, 0.05);
+        b.add_f32("v.blk.0.attn_k.weight", &[h, h], 74, 0.05);
+        b.add_f32("v.blk.0.attn_v.weight", &[h, h], 75, 0.05);
+        b.add_f32("v.blk.0.attn_out.weight", &[h, h], 76, 0.05);
+        b.add_ones("v.blk.0.ln2.weight", &[h]);
+        b.add_zeros("v.blk.0.ln2.bias", &[h]);
+        b.add_f32("v.blk.0.ffn_up.weight", &[ff, h], 77, 0.05);
+        b.add_f32("v.blk.0.ffn_down.weight", &[h, ff], 78, 0.05);
+        b.add_f32("resampler.query", &[6, h], 79, 0.05);
+        b.add_f32("resampler.kv.weight", &[h, h], 80, 0.05);
+        b.add_ones("resampler.ln_q.weight", &[h]);
+        b.add_zeros("resampler.ln_q.bias", &[h]);
+        b.add_ones("resampler.ln_kv.weight", &[h]);
+        b.add_zeros("resampler.ln_kv.bias", &[h]);
+        b.add_f32("resampler.attn.q.weight", &[h, h], 81, 0.05);
+        b.add_f32("resampler.attn.k.weight", &[h, h], 82, 0.05);
+        b.add_f32("resampler.attn.v.weight", &[h, h], 83, 0.05);
+        b.add_f32("resampler.attn.out.weight", &[h, h], 84, 0.05);
+        b.add_ones("resampler.ln_post.weight", &[h]);
+        b.add_zeros("resampler.ln_post.bias", &[h]);
+        b.add_f32("resampler.proj.weight", &[proj, h], 85, 0.05);
+        run_vision_case("minicpmv_resampler", &b, img, 6, proj);
+    }
+
+    // 9. Quantized Q8_0 Vision mmproj (`qwen3vl_merger` via pkg.gguf) + multi-image batched parity!
+    {
+        let (qh, qff, qproj) = (32usize, 64usize, 32usize);
+        let mut b = MmprojBuilder::new();
+        b.bool("clip.has_vision_encoder", true);
+        b.u32("general.quantization_version", 2);
+        b.str("clip.vision.projector_type", "qwen3vl_merger");
+        b.u32("clip.vision.image_size", img as u32);
+        b.u32("clip.vision.patch_size", patch as u32);
+        b.u32("clip.vision.embedding_length", qh as u32);
+        b.u32("clip.vision.feed_forward_length", qff as u32);
+        b.u32("clip.vision.projection_dim", qproj as u32);
+        b.u32("clip.vision.attention.head_count", 4);
+        b.u32("clip.vision.block_count", 1);
+        b.u32("clip.vision.spatial_merge_size", 2);
+        b.f32("clip.vision.attention.layer_norm_epsilon", 1e-6);
+        b.add_f32("v.patch_embd.weight", &[qh, 3, patch, patch], 91, 0.05);
+        b.add_zeros("v.patch_embd.bias", &[qh]);
+        b.add_f32("v.position_embd.weight", &[9, qh], 92, 0.02); // 3x3 resized to 4x4!
+        b.add_ones("v.blk.0.ln1.weight", &[qh]);
+        b.add_zeros("v.blk.0.ln1.bias", &[qh]);
+        b.add_q8_0("v.blk.0.attn_qkv.weight", 3 * qh, qh, 93);
+        b.add_q8_0("v.blk.0.attn_out.weight", qh, qh, 94);
+        b.add_ones("v.blk.0.ln2.weight", &[qh]);
+        b.add_zeros("v.blk.0.ln2.bias", &[qh]);
+        b.add_q8_0("v.blk.0.ffn_up.weight", qff, qh, 95);
+        b.add_q8_0("v.blk.0.ffn_down.weight", qh, qff, 96);
+        b.add_q8_0("mm.0.weight", qh * 4, qh * 4, 97);
+        b.add_q8_0("mm.2.weight", qproj, qh * 4, 98);
+        run_vision_case("qwen3vl_q8_0", &b, img, 4, qproj);
+
+        // Multi-image batched execution matches independent per-image runs
+        let dir = tempfile::tempdir().unwrap();
+        let (policy, opened) = b.build_source(dir.path(), "qwen3vl_batched.gguf");
+        let source = opened.admit_and_map(policy.clone(), || Ok(())).unwrap();
+        let idx = source.gguf_index().unwrap();
+        let built = clip::build_with_batch(&idx, opts(), true).unwrap();
+        assert!(
+            built
+                .model
+                .artifact
+                .graph
+                .model_functions
+                .keys()
+                .any(|f| f.domain == "pkg.gguf"),
+            "quantized vision mmproj must carry packaged pkg.gguf model-local functions"
+        );
+        let mut session = InferenceSession::builder()
+            .model_graph_with_keyed_weights(
+                built.model.artifact.graph,
+                vec![KeyedWeightFile::gguf_source(source)],
+            )
+            .external_weight_mapping_admission(policy)
+            .device(DevicePreference::Cpu)
+            .option("optimization", "none")
+            .build()
+            .unwrap();
+        let n = 3 * img * img;
+        let p0: Vec<f32> = (0..n).map(|i| (i as f32) * 0.01 - 0.5).collect();
+        let p1: Vec<f32> = (0..n).map(|i| ((i * 7) % 19) as f32 * 0.05 - 0.4).collect();
+        let mut p_both = p0.clone();
+        p_both.extend_from_slice(&p1);
+        let r0 = session
+            .run(&[(
+                "pixel_values",
+                &Tensor::from_f32(&[1, 3, img, img], &p0).unwrap(),
+            )])
+            .unwrap()[0]
+            .to_vec_f32();
+        let r1 = session
+            .run(&[(
+                "pixel_values",
+                &Tensor::from_f32(&[1, 3, img, img], &p1).unwrap(),
+            )])
+            .unwrap()[0]
+            .to_vec_f32();
+        let rb = session
+            .run(&[(
+                "pixel_values",
+                &Tensor::from_f32(&[2, 3, img, img], &p_both).unwrap(),
+            )])
+            .unwrap()[0]
+            .to_vec_f32();
+        assert_eq!(rb.len(), r0.len() + r1.len());
+        for (i, (&got, &want)) in rb.iter().zip(r0.iter().chain(&r1)).enumerate() {
+            assert!(
+                (got - want).abs() <= 1e-4,
+                "batched multi-image mismatch at {i}: got={got}, want={want}"
+            );
+        }
+    }
+}
+
+fn run_audio_case(name: &str, b: &MmprojBuilder, n_mel: usize, frames: usize, proj_dim: usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let (policy, opened) = b.build_source(dir.path(), &format!("{name}.gguf"));
+    let source = opened.admit_and_map(policy.clone(), || Ok(())).unwrap();
+    let idx = source.gguf_index().unwrap();
+    assert_eq!(
+        mmproj_frontend(&idx).unwrap(),
+        MmprojFrontend::Audio,
+        "{name}"
+    );
+    let built = audio_mmproj::build(&idx, opts())
+        .unwrap_or_else(|e| panic!("build audio {name} failed: {e}"));
+    assert_eq!(built.model.projected_width, proj_dim, "{name} proj dim");
+
+    let mut session = InferenceSession::builder()
+        .model_graph_with_keyed_weights(
+            built.model.artifact.graph,
+            vec![KeyedWeightFile::gguf_source(source)],
+        )
+        .external_weight_mapping_admission(policy)
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap_or_else(|e| panic!("session build audio {name} failed: {e}"));
+
+    let m1: Vec<f32> = (0..(n_mel * frames))
+        .map(|i| ((i % 17) as f32) * 0.04 - 0.3)
+        .collect();
+    let m2: Vec<f32> = (0..(n_mel * frames))
+        .map(|i| ((i % 13) as f32) * 0.08 - 0.4)
+        .collect();
+    let o1 = session
+        .run(&[(
+            "input_features",
+            &Tensor::from_f32(&[1, n_mel, frames], &m1).unwrap(),
+        )])
+        .unwrap_or_else(|e| panic!("run audio {name} failed: {e}"));
+    let o2 = session
+        .run(&[(
+            "input_features",
+            &Tensor::from_f32(&[1, n_mel, frames], &m2).unwrap(),
+        )])
+        .unwrap();
+    assert_eq!(o1[0].shape.len(), 2, "{name} rank");
+    assert!(o1[0].shape[0] > 0, "{name} zero audio tokens");
+    assert_eq!(o1[0].shape[1], proj_dim, "{name} proj width");
+    let v1 = o1[0].to_vec_f32();
+    let v2 = o2[0].to_vec_f32();
+    assert!(v1.iter().all(|v| v.is_finite()), "{name} non-finite");
+    let diff = v1
+        .iter()
+        .zip(&v2)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(diff > 1e-5, "{name} audio output insensitive to input");
+}
+
+#[test]
+fn audio_mmproj_families_execute_on_native_cpu() {
+    let (h, ff, proj, n_mel) = (8usize, 16usize, 12usize, 8usize);
+
+    // 1. Ultravox (Whisper 2x Conv1D + biasless K + stack_factor=2 on ODD frame length 10->5->pad to 6->3 tokens + SwiGLU-swapped)
+    {
+        let mut b = MmprojBuilder::new();
+        b.bool("clip.has_audio_encoder", true);
+        b.str("clip.audio.projector_type", "ultravox");
+        b.u32("clip.audio.num_mel_bins", n_mel as u32);
+        b.u32("clip.audio.embedding_length", h as u32);
+        b.u32("clip.audio.attention.head_count", 2);
+        b.u32("clip.audio.block_count", 1);
+        b.u32("clip.audio.projector.stack_factor", 2);
+        b.u32("clip.audio.projection_dim", proj as u32);
+        b.add_f32("a.conv1d.0.weight", &[h, n_mel, 3], 1, 0.08);
+        b.add_zeros("a.conv1d.0.bias", &[h]);
+        b.add_f32("a.conv1d.1.weight", &[h, h, 3], 2, 0.08);
+        b.add_zeros("a.conv1d.1.bias", &[h]);
+        b.add_f32("a.position_embd.weight", &[32, h], 3, 0.02);
+        b.add_ones("a.blk.0.ln1.weight", &[h]);
+        b.add_zeros("a.blk.0.ln1.bias", &[h]);
+        b.add_f32("a.blk.0.attn_q.weight", &[h, h], 4, 0.05);
+        b.add_zeros("a.blk.0.attn_q.bias", &[h]);
+        b.add_f32("a.blk.0.attn_k.weight", &[h, h], 5, 0.05); // biasless K!
+        b.add_f32("a.blk.0.attn_v.weight", &[h, h], 6, 0.05);
+        b.add_zeros("a.blk.0.attn_v.bias", &[h]);
+        b.add_f32("a.blk.0.attn_out.weight", &[h, h], 7, 0.05);
+        b.add_ones("a.blk.0.ln2.weight", &[h]);
+        b.add_zeros("a.blk.0.ln2.bias", &[h]);
+        b.add_f32("a.blk.0.ffn_up.weight", &[ff, h], 8, 0.05);
+        b.add_f32("a.blk.0.ffn_down.weight", &[h, ff], 9, 0.05);
+        b.add_ones("mm.a.norm_pre.weight", &[h * 2]);
+        b.add_f32("mm.a.1.weight", &[2 * proj, h * 2], 10, 0.05);
+        b.add_ones("mm.a.norm_mid.weight", &[proj]);
+        b.add_f32("mm.a.2.weight", &[proj, proj], 11, 0.05);
+        run_audio_case("ultravox", &b, n_mel, 10, proj);
+    }
+
+    // 2. Qwen3-Audio (3-layer Conv2D stem + conv_out + 2-layer GELU MLP)
+    {
+        let mut b = MmprojBuilder::new();
+        b.bool("clip.has_audio_encoder", true);
+        b.str("clip.audio.projector_type", "qwen3a");
+        b.u32("clip.audio.num_mel_bins", 16);
+        b.u32("clip.audio.embedding_length", h as u32);
+        b.u32("clip.audio.attention.head_count", 2);
+        b.u32("clip.audio.block_count", 1);
+        b.u32("clip.audio.projection_dim", proj as u32);
+        b.add_f32("a.conv2d.0.weight", &[4, 1, 3, 3], 21, 0.35);
+        b.add_zeros("a.conv2d.0.bias", &[4]);
+        b.add_f32("a.conv2d.1.weight", &[4, 4, 3, 3], 22, 0.35);
+        b.add_zeros("a.conv2d.1.bias", &[4]);
+        b.add_f32("a.conv2d.2.weight", &[4, 4, 3, 3], 23, 0.35);
+        b.add_zeros("a.conv2d.2.bias", &[4]);
+        // freq: 16 -> 8 -> 4 -> 2, channels=4 => 4*2 = 8
+        b.add_f32("a.conv_out.weight", &[h, 8], 24, 0.35);
+        b.add_ones("a.blk.0.ln1.weight", &[h]);
+        b.add_zeros("a.blk.0.ln1.bias", &[h]);
+        b.add_f32("a.blk.0.attn_q.weight", &[h, h], 25, 0.05);
+        b.add_f32("a.blk.0.attn_k.weight", &[h, h], 26, 0.05);
+        b.add_f32("a.blk.0.attn_v.weight", &[h, h], 27, 0.05);
+        b.add_f32("a.blk.0.attn_out.weight", &[h, h], 28, 0.05);
+        b.add_ones("a.blk.0.ln2.weight", &[h]);
+        b.add_zeros("a.blk.0.ln2.bias", &[h]);
+        b.add_f32("a.blk.0.ffn_up.weight", &[ff, h], 29, 0.05);
+        b.add_f32("a.blk.0.ffn_down.weight", &[h, ff], 30, 0.05);
+        b.add_f32("mm.a.0.weight", &[proj, h], 31, 0.05);
+        b.add_zeros("mm.a.0.bias", &[proj]);
+        b.add_f32("mm.a.2.weight", &[proj, proj], 32, 0.05);
+        b.add_zeros("mm.a.2.bias", &[proj]);
+        run_audio_case("qwen3a", &b, 16, 16, proj);
+
+        // Verify Qwen3A 100-frame chunking: 200 frames -> 2 chunks * 13 = 26 output tokens (NOT 25)!
+        let dir = tempfile::tempdir().unwrap();
+        let (policy, opened) = b.build_source(dir.path(), "qwen3a_chunk.gguf");
+        let source = opened.admit_and_map(policy.clone(), || Ok(())).unwrap();
+        let idx = source.gguf_index().unwrap();
+        let built = audio_mmproj::build(&idx, opts()).unwrap();
+        let mut session = InferenceSession::builder()
+            .model_graph_with_keyed_weights(
+                built.model.artifact.graph,
+                vec![KeyedWeightFile::gguf_source(source)],
+            )
+            .external_weight_mapping_admission(policy)
+            .device(DevicePreference::Cpu)
+            .option("optimization", "none")
+            .build()
+            .unwrap();
+        let mel200 = Tensor::from_f32(&[1, 16, 200], &vec![0.1f32; 16 * 200]).unwrap();
+        let out200 = session.run(&[("input_features", &mel200)]).unwrap();
+        assert_eq!(
+            out200[0].shape,
+            vec![26, proj],
+            "qwen3a 2x100-frame chunks must yield 26 rows"
+        );
+    }
+
+    // 3. Conformer / Parakeet (Conv2D subsampling + macaron FFN + depthwise Conv1D module + ReLU MLP)
+    {
+        let mut b = MmprojBuilder::new();
+        b.bool("clip.has_audio_encoder", true);
+        b.str("clip.audio.projector_type", "conformer");
+        b.u32("clip.audio.num_mel_bins", 8);
+        b.u32("clip.audio.embedding_length", h as u32);
+        b.u32("clip.audio.attention.head_count", 2);
+        b.u32("clip.audio.block_count", 1);
+        b.u32("clip.audio.projection_dim", proj as u32);
+        b.add_f32("a.pre_encode.conv.0.weight", &[4, 1, 3, 3], 41, 0.08);
+        b.add_zeros("a.pre_encode.conv.0.bias", &[4]);
+        b.add_f32("a.pre_encode.conv.2.weight", &[4, 1, 3, 3], 42, 0.08); // depthwise
+        b.add_zeros("a.pre_encode.conv.2.bias", &[4]);
+        b.add_f32("a.pre_encode.conv.3.weight", &[4, 4, 1, 1], 43, 0.08); // pointwise
+        b.add_zeros("a.pre_encode.conv.3.bias", &[4]);
+        // freq: 8 -> 4 -> 2 -> 2, channels=4 => 8
+        b.add_f32("a.pre_encode.out.weight", &[h, 8], 44, 0.05);
+        b.add_ones("a.blk.0.ffn_norm_1.weight", &[h]);
+        b.add_zeros("a.blk.0.ffn_norm_1.bias", &[h]);
+        b.add_f32("a.blk.0.ffn_up_1.weight", &[ff, h], 45, 0.05);
+        b.add_f32("a.blk.0.ffn_down_1.weight", &[h, ff], 46, 0.05);
+        b.add_ones("a.blk.0.ln1.weight", &[h]);
+        b.add_zeros("a.blk.0.ln1.bias", &[h]);
+        b.add_f32("a.blk.0.attn_q.weight", &[h, h], 47, 0.05);
+        b.add_f32("a.blk.0.attn_k.weight", &[h, h], 48, 0.05);
+        b.add_f32("a.blk.0.attn_v.weight", &[h, h], 49, 0.05);
+        b.add_f32("a.blk.0.attn_out.weight", &[h, h], 50, 0.05);
+        b.add_ones("a.blk.0.conv_norm.weight", &[h]);
+        b.add_zeros("a.blk.0.conv_norm.bias", &[h]);
+        b.add_f32("a.blk.0.conv_pw1.weight", &[2 * h, h], 51, 0.05);
+        b.add_f32("a.blk.0.conv_dw.weight", &[h, 1, 3], 52, 0.08);
+        b.add_f32("a.blk.0.conv_pw2.weight", &[h, h], 53, 0.05);
+        b.add_ones("a.blk.0.ln2.weight", &[h]);
+        b.add_zeros("a.blk.0.ln2.bias", &[h]);
+        b.add_f32("a.blk.0.ffn_up.weight", &[ff, h], 54, 0.05);
+        b.add_f32("a.blk.0.ffn_down.weight", &[h, ff], 55, 0.05);
+        b.add_ones("a.blk.0.norm_out.weight", &[h]);
+        b.add_zeros("a.blk.0.norm_out.bias", &[h]);
+        b.add_f32("mm.a.0.weight", &[proj, h], 56, 0.05);
+        b.add_f32("mm.a.2.weight", &[proj, proj], 57, 0.05);
+        run_audio_case("conformer", &b, 8, 12, proj);
+    }
+
+    // 4. Gemma 4A (1D RoPE + RMSNorm + Gated FFN + SingleLinear)
+    {
+        let mut b = MmprojBuilder::new();
+        b.bool("clip.has_audio_encoder", true);
+        b.str("clip.audio.projector_type", "gemma4a");
+        b.u32("clip.audio.num_mel_bins", n_mel as u32);
+        b.u32("clip.audio.embedding_length", h as u32);
+        b.u32("clip.audio.attention.head_count", 2);
+        b.u32("clip.audio.block_count", 1);
+        b.u32("clip.audio.projection_dim", proj as u32);
+        b.add_f32("a.input_proj.weight", &[h, n_mel], 61, 0.08);
+        b.add_ones("a.blk.0.ln1.weight", &[h]);
+        b.add_f32("a.blk.0.attn_qkv.weight", &[3 * h, h], 62, 0.05);
+        b.add_f32("a.blk.0.attn_out.weight", &[h, h], 63, 0.05);
+        b.add_ones("a.blk.0.ln2.weight", &[h]);
+        b.add_f32("a.blk.0.ffn_gate.weight", &[ff, h], 64, 0.05);
+        b.add_f32("a.blk.0.ffn_up.weight", &[ff, h], 65, 0.05);
+        b.add_f32("a.blk.0.ffn_down.weight", &[h, ff], 66, 0.05);
+        b.add_ones("a.post_ln.weight", &[h]);
+        b.add_f32("mm.a.fc.weight", &[proj, h], 67, 0.06);
+        run_audio_case("gemma4a", &b, n_mel, 7, proj);
+    }
+
+    // 5. Higgs-Audio (Whisper Conv1D + depthwise Conv1D downsample + ReLU MLP)
+    {
+        let mut b = MmprojBuilder::new();
+        b.bool("clip.has_audio_encoder", true);
+        b.str("clip.audio.projector_type", "higgs_audio");
+        b.u32("clip.audio.num_mel_bins", n_mel as u32);
+        b.u32("clip.audio.embedding_length", h as u32);
+        b.u32("clip.audio.attention.head_count", 2);
+        b.u32("clip.audio.block_count", 1);
+        b.u32("clip.audio.projection_dim", proj as u32);
+        b.add_f32("a.conv1d.0.weight", &[h, n_mel, 3], 71, 0.08);
+        b.add_f32("a.conv1d.1.weight", &[h, h, 3], 72, 0.08);
+        b.add_ones("a.blk.0.ln1.weight", &[h]);
+        b.add_zeros("a.blk.0.ln1.bias", &[h]);
+        b.add_f32("a.blk.0.attn_q.weight", &[h, h], 73, 0.05);
+        b.add_f32("a.blk.0.attn_k.weight", &[h, h], 74, 0.05);
+        b.add_f32("a.blk.0.attn_v.weight", &[h, h], 75, 0.05);
+        b.add_f32("a.blk.0.attn_out.weight", &[h, h], 76, 0.05);
+        b.add_ones("a.blk.0.ln2.weight", &[h]);
+        b.add_zeros("a.blk.0.ln2.bias", &[h]);
+        b.add_f32("a.blk.0.ffn_up.weight", &[ff, h], 77, 0.05);
+        b.add_f32("a.blk.0.ffn_down.weight", &[h, ff], 78, 0.05);
+        b.add_f32("mm.a.downsample_conv.weight", &[h, 1, 3], 79, 0.35);
+        b.add_ones("mm.a.downsample_conv.bias", &[h]);
+        b.add_f32("mm.a.1.weight", &[proj, h], 80, 0.35);
+        b.add_ones("mm.a.1.bias", &[proj]);
+        b.add_f32("mm.a.2.weight", &[proj, proj], 81, 0.35);
+        run_audio_case("higgs_audio", &b, n_mel, 12, proj);
+    }
+
+    // 6. MeraLion (Whisper Conv1D + stack_factor=2 + LN + linear0(SiLU) + gate_up(GLU) + linear2)
+    {
+        let mut b = MmprojBuilder::new();
+        b.bool("clip.has_audio_encoder", true);
+        b.str("clip.audio.projector_type", "meralion");
+        b.u32("clip.audio.num_mel_bins", n_mel as u32);
+        b.u32("clip.audio.embedding_length", h as u32);
+        b.u32("clip.audio.attention.head_count", 2);
+        b.u32("clip.audio.block_count", 1);
+        b.u32("clip.audio.projector.stack_factor", 2);
+        b.u32("clip.audio.projection_dim", proj as u32);
+        b.add_f32("a.conv1d.0.weight", &[h, n_mel, 3], 82, 0.25);
+        b.add_f32("a.conv1d.1.weight", &[h, h, 3], 83, 0.25);
+        b.add_ones("a.blk.0.ln1.weight", &[h]);
+        b.add_zeros("a.blk.0.ln1.bias", &[h]);
+        b.add_f32("a.blk.0.attn_q.weight", &[h, h], 84, 0.15);
+        b.add_f32("a.blk.0.attn_k.weight", &[h, h], 85, 0.15);
+        b.add_f32("a.blk.0.attn_v.weight", &[h, h], 86, 0.15);
+        b.add_f32("a.blk.0.attn_out.weight", &[h, h], 87, 0.15);
+        b.add_ones("a.blk.0.ln2.weight", &[h]);
+        b.add_zeros("a.blk.0.ln2.bias", &[h]);
+        b.add_f32("a.blk.0.ffn_up.weight", &[ff, h], 88, 0.15);
+        b.add_f32("a.blk.0.ffn_down.weight", &[h, ff], 89, 0.15);
+        b.add_ones("mm.a.ln.weight", &[h * 2]);
+        b.add_zeros("mm.a.ln.bias", &[h * 2]);
+        b.add_f32("mm.a.mlp.0.weight", &[proj, h * 2], 90, 0.25);
+        b.add_f32("mm.a.mlp.gate.weight", &[2 * proj, proj], 91, 0.25);
+        b.add_f32("mm.a.mlp.2.weight", &[proj, proj], 92, 0.25);
+        run_audio_case("meralion", &b, n_mel, 12, proj);
+    }
+}
+
+#[test]
+fn dual_modality_dynamic_feature_splice_preserves_order_and_decode_zero_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let hidden = 4usize;
+    let vocab = 6usize;
+    // Build tiny token embedding table where row i has constant value (i + 1) as f32
+    let mut table_bytes = Vec::with_capacity(vocab * hidden * 4);
+    for row in 0..vocab {
+        for _ in 0..hidden {
+            table_bytes.extend_from_slice(&((row + 1) as f32).to_le_bytes());
+        }
+    }
+    let bytes = wire::container(
+        &[("general.architecture".into(), 8, wire::string("llama"))],
+        &[(
+            "token_embd.weight".into(),
+            0,
+            vec![vocab as u64, hidden as u64],
+            table_bytes,
+        )],
+    );
+    std::fs::write(dir.path().join("emb.gguf"), &bytes).unwrap();
+    let policy = Arc::new(Mapping);
+    let source = OpenedWeightSource::open_confined(dir.path(), "emb.gguf", "emb.gguf")
+        .unwrap()
+        .admit_and_map(policy.clone(), || Ok(()))
+        .unwrap();
+
+    let binding = TensorBinding {
+        name: "token_embd.weight".into(),
+        storage_dtype: DataType::Float32,
+        storage_shape: vec![vocab, hidden],
+        logical_shape: vec![vocab, hidden],
+        packed_format: None,
+    };
+    let asm = EmbeddingAssembler::new(
+        Parameter::new(binding),
+        SequenceAssembly::InsertTwoDynamicFeatures,
+    )
+    .unwrap();
+    let built = EmbeddingTask
+        .build(
+            &asm,
+            Limits {
+                max_nodes: 2048,
+                max_inline_bytes: 65536,
+            },
+        )
+        .unwrap();
+    let mut session = InferenceSession::builder()
+        .model_graph_with_keyed_weights(built.graph, vec![KeyedWeightFile::gguf_source(source)])
+        .external_weight_mapping_admission(policy)
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+
+    // Text tokens [0, 1, 2] -> rows [1.0, 2.0, 3.0]
+    // Image features: 2 rows of 10.0 inserted at index 1
+    // Audio features: 3 rows of 20.0 inserted at index 2 (in original text indices!)
+    // Expected order: [T0=1, I0=10, I1=10, T1=2, A0=20, A1=20, A2=20, T2=3]
+    let out = session
+        .run(&[
+            ("token_ids", &Tensor::from_i64(&[1, 3], &[0, 1, 2]).unwrap()),
+            ("position_offset", &Tensor::from_i64(&[1], &[0]).unwrap()),
+            ("iteration", &Tensor::from_i64(&[1], &[0]).unwrap()),
+            (
+                "features",
+                &Tensor::from_f32(&[2, hidden], &[10.0; 8]).unwrap(),
+            ),
+            ("insert_at", &Tensor::from_i64(&[1], &[1]).unwrap()),
+            (
+                "secondary_features",
+                &Tensor::from_f32(&[3, hidden], &[20.0; 12]).unwrap(),
+            ),
+            (
+                "secondary_insert_at",
+                &Tensor::from_i64(&[1], &[2]).unwrap(),
+            ),
+        ])
+        .unwrap();
+    let emb = out[0].to_vec_f32();
+    let row_heads: Vec<f32> = (0..8).map(|r| emb[r * hidden]).collect();
+    assert_eq!(row_heads, vec![1.0, 10.0, 10.0, 2.0, 20.0, 20.0, 20.0, 3.0]);
+    assert_eq!(out[2].to_vec_i64(), vec![8]);
+
+    // Reverse order: audio BEFORE image (insert_at=2 for image, secondary_insert_at=1 for audio)
+    // Expected: [T0=1, A0=20, A1=20, A2=20, T1=2, I0=10, I1=10, T2=3]
+    let out_rev = session
+        .run(&[
+            ("token_ids", &Tensor::from_i64(&[1, 3], &[0, 1, 2]).unwrap()),
+            ("position_offset", &Tensor::from_i64(&[1], &[0]).unwrap()),
+            ("iteration", &Tensor::from_i64(&[1], &[0]).unwrap()),
+            (
+                "features",
+                &Tensor::from_f32(&[2, hidden], &[10.0; 8]).unwrap(),
+            ),
+            ("insert_at", &Tensor::from_i64(&[1], &[2]).unwrap()),
+            (
+                "secondary_features",
+                &Tensor::from_f32(&[3, hidden], &[20.0; 12]).unwrap(),
+            ),
+            (
+                "secondary_insert_at",
+                &Tensor::from_i64(&[1], &[1]).unwrap(),
+            ),
+        ])
+        .unwrap();
+    let emb_rev = out_rev[0].to_vec_f32();
+    let row_heads_rev: Vec<f32> = (0..8).map(|r| emb_rev[r * hidden]).collect();
+    assert_eq!(
+        row_heads_rev,
+        vec![1.0, 20.0, 20.0, 20.0, 2.0, 10.0, 10.0, 3.0]
+    );
+
+    // Decode step (iteration = 1): zero media rows spliced, only token 4 -> [5.0] at pos 8
+    let out_dec = session
+        .run(&[
+            ("token_ids", &Tensor::from_i64(&[1, 1], &[4]).unwrap()),
+            ("position_offset", &Tensor::from_i64(&[1], &[8]).unwrap()),
+            ("iteration", &Tensor::from_i64(&[1], &[1]).unwrap()),
+            (
+                "features",
+                &Tensor::from_f32(&[2, hidden], &[10.0; 8]).unwrap(),
+            ),
+            ("insert_at", &Tensor::from_i64(&[1], &[1]).unwrap()),
+            (
+                "secondary_features",
+                &Tensor::from_f32(&[3, hidden], &[20.0; 12]).unwrap(),
+            ),
+            (
+                "secondary_insert_at",
+                &Tensor::from_i64(&[1], &[2]).unwrap(),
+            ),
+        ])
+        .unwrap();
+    assert_eq!(out_dec[0].shape, vec![1, 1, hidden]);
+    assert_eq!(out_dec[0].to_vec_f32(), vec![5.0; hidden]);
+    assert_eq!(out_dec[1].to_vec_i64(), vec![8]);
+    assert_eq!(out_dec[2].to_vec_i64(), vec![9]);
+}

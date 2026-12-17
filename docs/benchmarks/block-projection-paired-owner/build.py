@@ -25,7 +25,7 @@ pub fn diagnostic_factory_stats()->(usize,usize) { DIAGNOSTIC_FACTORIES.with(std
         DIAGNOSTIC_FACTORIES.with(|v| { let (a,b)=v.get();v.set((a,b+1)); });
 '''
  s=s[:body]+branch+s[body:];i=s.index('#[cfg(test)]\nmod tests {');s=s[:i]+helpers+frozen+'\n\n'+s[i:];(root/p).write_text(s);(out/'instrumented.rs.gz').write_bytes(gzip.compress(s.encode(),mtime=0))
- ort='/Users/justinc/Documents/GitHub/onnx-genai/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt';env=os.environ|{'ORT_ROOT':ort,'ONNX_GENAI_ORT_LIB':ort+'/lib/libonnxruntime.1.32.0.dylib','CARGO_TARGET_DIR':'/tmp/nxrt-erf-nan-target','CARGO_INCREMENTAL':'0','CARGO_BUILD_JOBS':'1'}
+ ort='/Users/justinc/Documents/GitHub/nxrt/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt';env=os.environ|{'ORT_ROOT':ort,'ONNX_GENAI_ORT_LIB':ort+'/lib/libonnxruntime.1.32.0.dylib','CARGO_TARGET_DIR':'/tmp/nxrt-erf-nan-target','CARGO_INCREMENTAL':'0','CARGO_BUILD_JOBS':'1'}
  with (out/'build.jsonl').open('w') as f,(out/'build.log').open('w') as e:r=subprocess.run(['cargo','build','--offline','--release','--manifest-path',str(out/'probe/Cargo.toml'),'--message-format=json-render-diagnostics'],cwd=root,env=env,stdout=f,stderr=e)
  if r.returncode:print((out/'build.log').read_text()[-6000:],flush=True);raise SystemExit(r.returncode)
  records=[json.loads(l) for l in (out/'build.jsonl').read_text().splitlines() if l.startswith('{')];bins=[r['executable'] for r in records if r.get('reason')=='compiler-artifact' and r.get('executable') and r['target']['name']=='nxrt-qmoe-fc-banks-probe'];assert len(bins)==1;shutil.copy2(bins[0],out/'paired.binary')

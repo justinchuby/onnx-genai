@@ -23,7 +23,7 @@
 | source SHA-256 | `7671c0c304e6ce5a7fc577bcb12aba01e2c155cc2efd29b2213c95b18edaf6ed` |
 | GGUF tensor types | 169 Q4_0, 121 F32, 1 Q8_0 |
 | Mobius commit | `e21e5b2b7fb8831c7bb6e980735e8cf0e5cfef9b` |
-| conversion result | 168 `com.microsoft.MatMulNBits` nodes; loaded successfully by onnx-genai with ORT 1.27.0 |
+| conversion result | 168 `com.microsoft.MatMulNBits` nodes; loaded successfully by nxrt with ORT 1.27.0 |
 | ONNX SHA-256 | graph `dfd0ab7bde182bd15154d56e0c89270d3a1a9c5d8f0a28bb49f205a34926eea5`; data `dd553f4598bbce08e1ff83cd5489626d06443560568aee33348dc0b1d0e6265d` |
 
 The first-choice Q4_K_M file was not used because the current Mobius conversion failed
@@ -41,7 +41,7 @@ penalizes ONNX memory traffic and output-head decode performance and must not be
 
 | runtime | endpoint | model | format / quantization | execution settings | status |
 |---|---|---|---|---|---|
-| onnx-genai | `http://127.0.0.1:8080/v1` | `qwen2.5-0.5b-q4-1to1` | same-source ONNX; 168 Q4_0 `MatMulNBits` projections | CPU EP; ORT 1.27.0 default threads | available (qwen2.5-0.5b-q4-1to1) |
+| nxrt | `http://127.0.0.1:8080/v1` | `qwen2.5-0.5b-q4-1to1` | same-source ONNX; 168 Q4_0 `MatMulNBits` projections | CPU EP; ORT 1.27.0 default threads | available (qwen2.5-0.5b-q4-1to1) |
 | Ollama (llama.cpp) | `http://127.0.0.1:11434/v1` | `qwen05-q4-1to1:latest` | exact source GGUF Q4_0 | Metal/default threads; Ollama 0.12.6; imported from same file | available (qwen05-q4-1to1:latest, qwen2.5:0.5b-q8-bench, qwen2.5:0.5b, gemma3:1b, qwen2.5:latest) |
 | LM Studio | `http://127.0.0.1:1234/v1` | `qwen05-q4-1to1` | exact source GGUF Q4_0 | llama.cpp Metal 2.24.0; GPU offload=max; context=2048; parallel=1 | available (qwen05-q4-1to1, qwen2.5-0.5b-instruct@q4_0, qwen/qwen2.5-0.5b-instruct@q8_0, bartowski/qwen2.5-0.5b-instruct, ollama/qwen2.5-0.5b-instruct, gemma-4-12b-it, text-embedding-nomic-embed-text-v1.5) |
 
@@ -58,14 +58,14 @@ penalizes ONNX memory traffic and output-head decode performance and must not be
 
 | prompt | prompt tokens | runtime | TTFT ms ↓ | decode tok/s ↑ | total ms ↓ | estimated prefill tok/s ↑ | output tokens |
 |---|---:|---|---:|---:|---:|---:|---:|
-| short | 59 | onnx-genai | 170.1 / 171.1 | 43.78 / 43.84 | 1609.1 / 1624.4 | 346.9 / 348.6 | 64 / 64 |
+| short | 59 | nxrt | 170.1 / 171.1 | 43.78 / 43.84 | 1609.1 / 1624.4 | 346.9 / 348.6 | 64 / 64 |
 | short | 59 | Ollama (llama.cpp) | 86.7 / 97.3 | **210.43 / 212.69** | **385.6 / 403.7** | 680.5 / 688.0 | 64 / 64 |
 | short | 59 | LM Studio | **62.8 / 69.1** | 191.99 / 200.04 | 396.4 / 430.9 | **939.2 / 1078.2** | 64 / 64 |
-| long | 858 | onnx-genai | 2253.9 / 2462.1 | 40.66 / 41.26 | 3803.3 / 4028.5 | 380.7 / 385.4 | 64 / 64 |
+| long | 858 | nxrt | 2253.9 / 2462.1 | 40.66 / 41.26 | 3803.3 / 4028.5 | 380.7 / 385.4 | 64 / 64 |
 | long | 858 | Ollama (llama.cpp) | 110.1 / 131.1 | 187.84 / 188.86 | 445.5 / 479.5 | 7791.1 / 9052.6 | 64 / 64 |
 | long | 858 | LM Studio | **74.0 / 79.7** | **203.80 / 219.58** | **385.0 / 422.1** | **11593.3 / 12761.2** | 64 / 64 |
 
-## Automatic comparison against onnx-genai
+## Automatic comparison against nxrt
 
 | prompt | competitor | TTFT | decode throughput | total latency | estimated prefill |
 |---|---|---:|---:|---:|---:|
@@ -80,14 +80,14 @@ penalizes ONNX memory traffic and output-head decode performance and must not be
   those same bytes and preserves all 168 transformer projection matrices as Q4_0
   `MatMulNBits`. Mobius currently expands the quantized embedding and output head to fp32;
   this is the only known weight-format mismatch.
-- onnx-genai used ORT CPU EP while both llama.cpp deployments used Apple Metal. The result
+- nxrt used ORT CPU EP while both llama.cpp deployments used Apple Metal. The result
   measures the deployable runtime/backend stacks, not an identical CPU-only kernel backend.
 - This is single-request latency/decode performance, not concurrent serving throughput. Background load, thermals, power source, and model residency affect results.
 - Default runtime threading is intentional because this measures deployment behavior. The single-thread ORT setting used by exact-equality tests is not used here.
 
 ## Verdict
 
-onnx-genai loaded and executed the `MatMulNBits` graph, but it is still slower on every
+nxrt loaded and executed the `MatMulNBits` graph, but it is still slower on every
 reported median metric. For the short prompt, its 43.78 tok/s decode is 79.2% slower than
 Ollama and 77.2% slower than LM Studio; TTFT is 96.2% and 170.8% higher. For the long
 prompt, decode is 78.4% and 80.0% slower, while TTFT is 20.5x and 30.5x the competitor
@@ -113,7 +113,7 @@ now use the same source Q4_0 codes.
 ## Reproduce
 
 ```bash
-cd /Users/justinc/Documents/GitHub/onnx-genai
+cd /Users/justinc/Documents/GitHub/nxrt
 mkdir -p models/gguf
 curl -L --fail -o models/gguf/qwen2.5-0.5b-instruct-q4_0.gguf \
   https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_0.gguf
@@ -123,16 +123,16 @@ conda run -n onnx python -m pip install \
   'onnx-shape-inference==0.2.0' 'onnxscript==0.7.1' 'gguf==0.19.0'
 cd /Users/justinc/Documents/GitHub/mobius
 PYTHONPATH=src conda run -n onnx python -m mobius build-gguf \
-  /Users/justinc/Documents/GitHub/onnx-genai/models/gguf/qwen2.5-0.5b-instruct-q4_0.gguf \
-  --output /Users/justinc/Documents/GitHub/onnx-genai/models/qwen2.5-0.5b-q4-onnx \
+  /Users/justinc/Documents/GitHub/nxrt/models/gguf/qwen2.5-0.5b-instruct-q4_0.gguf \
+  --output /Users/justinc/Documents/GitHub/nxrt/models/qwen2.5-0.5b-q4-onnx \
   --keep-quantized
-cd /Users/justinc/Documents/GitHub/onnx-genai
+cd /Users/justinc/Documents/GitHub/nxrt
 conda run -n onnx python -c \
   "import onnx; m=onnx.load('models/qwen2.5-0.5b-q4-onnx/model.onnx', load_external_data=False); print(sum(n.domain == 'com.microsoft' and n.op_type == 'MatMulNBits' for n in m.graph.node))"
 
 cp models/qwen2.5-0.5b/{tokenizer.json,tokenizer_config.json,vocab.json,merges.txt,genai_config.json} \
   models/qwen2.5-0.5b-q4-onnx/
-ONNX_GENAI_EP=cpu cargo run --release -p onnx-genai-server -- \
+ONNX_GENAI_EP=cpu cargo run --release -p nxrt-server -- \
   --model models/qwen2.5-0.5b-q4-onnx \
   --model-id qwen2.5-0.5b-q4-1to1 \
   --addr 127.0.0.1:8080
@@ -141,7 +141,7 @@ ONNX_GENAI_EP=cpu cargo run --release -p onnx-genai-server -- \
 In separate shells, import/load the exact same GGUF:
 
 ```bash
-cd /Users/justinc/Documents/GitHub/onnx-genai
+cd /Users/justinc/Documents/GitHub/nxrt
 printf 'FROM %s\n' "$PWD/models/gguf/qwen2.5-0.5b-instruct-q4_0.gguf" \
   > models/benchmarks/Modelfile.q4-1to1
 ollama create qwen05-q4-1to1 -f models/benchmarks/Modelfile.q4-1to1
@@ -159,10 +159,10 @@ lms load 'qwen2.5-0.5b-instruct@q4_0' \
 Run the harness:
 
 ```bash
-cd /Users/justinc/Documents/GitHub/onnx-genai
+cd /Users/justinc/Documents/GitHub/nxrt
 RUNS=5 WARMUPS=1 MAX_TOKENS=64 \
 OUTPUT=docs/benchmarks/2026-07-12-JustindeMacBook-Pro-1to1-q4.md \
-ONNX_RUNTIME='onnx-genai|http://127.0.0.1:8080/v1|qwen2.5-0.5b-q4-1to1|same-source ONNX MatMulNBits Q4_0|CPU EP; ORT default threads' \
+ONNX_RUNTIME='nxrt|http://127.0.0.1:8080/v1|qwen2.5-0.5b-q4-1to1|same-source ONNX MatMulNBits Q4_0|CPU EP; ORT default threads' \
 OLLAMA_RUNTIME='Ollama (llama.cpp)|http://127.0.0.1:11434/v1|qwen05-q4-1to1:latest|exact source GGUF Q4_0|Metal/default threads' \
 LM_STUDIO_RUNTIME='LM Studio|http://127.0.0.1:1234/v1|qwen05-q4-1to1|exact source GGUF Q4_0|Metal; context=2048; parallel=1' \
 scripts/compare_runtimes.sh

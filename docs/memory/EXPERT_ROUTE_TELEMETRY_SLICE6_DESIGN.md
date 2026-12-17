@@ -286,7 +286,7 @@ cache) and its `flashlib.kernels.slot_cache` / `freetoken.moe.offload_kernels`
 | Device **epoch/step** clock to reason about freshness | `self.step` `offload_cache.py:163` | §2.3 `epoch`; §3 VALIDATE |
 | **Bounded** overflow discipline | `num_indices`/`cache_size` cap | §2.2 `overflow` bit + §3 fail-closed |
 
-### 5.3 Rejected assumptions (and why they do not fit onnx-genai)
+### 5.3 Rejected assumptions (and why they do not fit nxrt)
 
 | FreeToken assumption | Why rejected here |
 |---|---|
@@ -294,7 +294,7 @@ cache) and its `flashlib.kernels.slot_cache` / `freetoken.moe.offload_kernels`
 | **`copy_missing` H2D mover as the cache-fill authority** | A second byte-mover with its own accounting. PMM/VMM already owns mapping/accounting/rollback (§4); a rival mover is exactly the duplicated-state anti-pattern. |
 | **Per-token / per-step remap** (slots churn every `ensure_experts`) | The measured intra-layer prediction window on this codebase is ≈0 (`docs/benchmarks/2026-08-18-moe-per-expert-dispatch-seam-design.md` §Q2, citing `-moe-prediction-window.md`), so demand paging cannot hide latency. Residency changes only at **coarse safe boundaries** (Slices 4/5), and remap-during-capture is forbidden (§3). |
 | **`rebuild` as an elastic second allocator** | Elastic device/host granule composition is already PMM/VMM's job under one stable VA (Slice 1–5). |
-| **FTW fast-weight format / O_DIRECT host loading** | onnx-genai has its own loader + VMM granules; the host weight format is orthogonal to route observation. |
+| **FTW fast-weight format / O_DIRECT host loading** | nxrt has its own loader + VMM granules; the host weight format is orthogonal to route observation. |
 | **`decode_freq` per-expert host scatter** (`offload_cache.py:764-767`) | FreeToken itself flags it "only accurate with CUDA graphs disabled" — the host `scatter_add_` is not replayed. We take the graph-safe device path (`lru_stats` analog) and never the host-scatter path. |
 | **CPU/hybrid `q★` co-execution** (`decode_target`, `hybrid_max_fetch`) | A larger execution-placement decision; out of scope for a route *observer*. |
 

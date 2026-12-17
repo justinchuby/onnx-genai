@@ -33,7 +33,7 @@ K/V.
 Build:
 
 ```bash
-cargo build --release -p onnx-genai-bench \
+cargo build --release -p nxrt-bench \
   --features bench-native,cuda --bin profile_native
 ```
 

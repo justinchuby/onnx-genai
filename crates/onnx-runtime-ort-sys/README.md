@@ -23,7 +23,7 @@ To provision the pinned reference runtime deliberately:
 cargo run --locked -p onnx-runtime-ort-sys --example provision_runtime -- /new/reference-ort
 export ONNX_GENAI_ORT_LIB_DIR=/new/reference-ort/lib
 cargo test --locked -p onnx-runtime-ort-sys --test runtime
-cargo test --locked -p onnx-genai-ort --test runtime_upgrade
+cargo test --locked -p nxrt-ort --test runtime_upgrade
 ```
 
 The destination must be new and its parent must exist. The opt-in utility uses
@@ -64,7 +64,7 @@ PATH="$scratch/deny-tools:$PATH" \
 CARGO_TARGET_DIR="$scratch/target" \
 ORT_ROOT="$scratch/absent-install" ORT_LIB_DIR="$scratch/absent-libraries" \
 ONNX_GENAI_ORT_LIB="$scratch/absent-reference-library" \
-cargo test --locked --offline -p onnx-genai-server \
+cargo test --locked --offline -p nxrt-server \
   --no-default-features --features metrics,native-backend,cuda-13000 \
   --test http native_http_generation_does_not_load_ort -- --exact --nocapture
 # Require exactly one passed test; zero selected tests are not evidence.

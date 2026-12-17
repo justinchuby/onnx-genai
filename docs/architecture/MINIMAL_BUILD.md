@@ -7,7 +7,7 @@
 
 ## 1. Goal and scope
 
-onnx-genai should support building a CPU runtime containing only the operators
+nxrt should support building a CPU runtime containing only the operators
 required by one model or a known group of models. The purpose is a smaller
 deployable binary, especially for CPU and edge deployments where binary size is
 a product metric. CUDA should use the same selection model later.

@@ -144,7 +144,7 @@ the caller to error handling rather than crashing the launch.
 ## Validation performed (H200 / GPU0)
 
 * `cargo build --release -p onnx-runtime-ep-cuda --features cuda` — green.
-* `cargo build --release -p onnx-genai-bench --features bench-native,bench-ort,cuda --bin profile_native` — green.
+* `cargo build --release -p nxrt-bench --features bench-native,bench-ort,cuda --bin profile_native` — green.
 * `cargo test --release -p onnx-runtime-ep-cuda --features cuda --lib` — **215 passed, 0 failed** (incl. the new smem test).
 * `cargo test --release -p onnx-runtime-ep-cuda --features cuda` — only the two
   **pre-existing** `int8_block32` GPU tolerance failures

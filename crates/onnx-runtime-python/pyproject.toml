@@ -52,12 +52,12 @@ cuda = [
 ]
 
 [project.urls]
-repository = "https://github.com/justinchuby/onnx-genai"
+repository = "https://github.com/justinchuby/nxrt"
 
 [tool.maturin]
 # Retain notices and corresponding maintained source for the linked genai stack.
 include = [
-    { path = "onnx-genai-engine-notices/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-engine" },
+    { path = "nxrt-engine-notices/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "nxrt-engine" },
     { path = "onnx-genai-symphonia-isomp4-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-symphonia-isomp4" },
     { path = "onnx-genai-symphonia-mkv-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-symphonia-mkv" },
     { path = "onnx-genai-symphonia-ogg-*/**/*", from = "out-dir", to = "nxrt/_third_party", crate_name = "onnx-genai-symphonia-ogg" },

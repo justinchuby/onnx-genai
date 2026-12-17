@@ -2465,6 +2465,365 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "830b246a0e5f20af87141b25c173cd1b609bd7779a4617d6ec582abaf90870f3"
 
 [[package]]
+name = "nxrt"
+version = "0.1.0-dev.6"
+dependencies = [
+ "anyhow",
+ "nxrt-comfyui-config",
+ "nxrt-engine",
+ "nxrt-kv",
+ "nxrt-metadata",
+ "nxrt-model-io",
+ "nxrt-ort",
+ "nxrt-preprocess",
+ "nxrt-scheduler",
+ "serde_json",
+]
+
+[[package]]
+name = "nxrt-bench"
+version = "0.1.0-dev.6"
+dependencies = [
+ "anyhow",
+ "clap",
+ "criterion 0.5.1",
+ "cudarc",
+ "half",
+ "nxrt-engine",
+ "nxrt-kv",
+ "nxrt-metadata",
+ "nxrt-model-io",
+ "nxrt-ort",
+ "nxrt-runtime-config",
+ "onnx-genai-tokenizers",
+ "onnx-runtime-ep-api",
+ "onnx-runtime-ep-cpu",
+ "onnx-runtime-hostmon",
+ "onnx-runtime-ir",
+ "onnx-runtime-loader",
+ "onnx-runtime-session",
+ "onnx-runtime-tracer",
+ "prost",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "nxrt-capi"
+version = "0.1.0-dev.6"
+dependencies = [
+ "anyhow",
+ "nxrt-engine",
+]
+
+[[package]]
+name = "nxrt-cli"
+version = "0.1.0-dev.6"
+dependencies = [
+ "anyhow",
+ "clap",
+ "ctrlc",
+ "half",
+ "image",
+ "libc",
+ "nix 0.31.3",
+ "nxrt-engine",
+ "nxrt-kv",
+ "nxrt-metadata",
+ "nxrt-model-io",
+ "nxrt-ort",
+ "nxrt-preprocess",
+ "nxrt-server",
+ "pyo3",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing-subscriber",
+ "unicode-width 0.2.3",
+]
+
+[[package]]
+name = "nxrt-comfyui-config"
+version = "0.1.0-dev.6"
+dependencies = [
+ "nxrt-metadata",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nxrt-engine"
+version = "0.1.0-dev.6"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "fancy-regex 0.17.0",
+ "half",
+ "libc",
+ "memmap2",
+ "nxrt-kv",
+ "nxrt-metadata",
+ "nxrt-mobius",
+ "nxrt-model-io",
+ "nxrt-ort",
+ "nxrt-preprocess",
+ "nxrt-runtime-config",
+ "nxrt-scheduler",
+ "onnx-genai-fancy-regex",
+ "onnx-genai-llguidance",
+ "onnx-genai-regex-automata",
+ "onnx-genai-tokenizers",
+ "onnx-genai-toktrie-hf-tokenizers",
+ "onnx-runtime-cuda-memory",
+ "onnx-runtime-ep-api",
+ "onnx-runtime-ep-cpu",
+ "onnx-runtime-ep-cuda",
+ "onnx-runtime-ir",
+ "onnx-runtime-loader",
+ "onnx-runtime-memory-api",
+ "onnx-runtime-memory-governor",
+ "onnx-runtime-quantization",
+ "onnx-runtime-session",
+ "onnx-runtime-tracer",
+ "onnx-std",
+ "proptest",
+ "prost",
+ "rand 0.9.5",
+ "regex",
+ "regex-syntax",
+ "same-file",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokenizers",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "nxrt-kv"
+version = "0.1.0-dev.6"
+dependencies = [
+ "async-trait",
+ "cap-std",
+ "libc",
+ "onnx-runtime-memory-api",
+ "onnx-runtime-memory-governor",
+ "sha2",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "nxrt-metadata"
+version = "0.1.0-dev.6"
+dependencies = [
+ "jsonschema 0.48.5",
+ "schemars",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "serde_yaml",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nxrt-mobius"
+version = "0.1.0-dev.6"
+dependencies = [
+ "half",
+ "nxrt-metadata",
+ "nxrt-preprocess",
+ "onnx-genai-minijinja",
+ "onnx-genai-minijinja-contrib",
+ "onnx-runtime-ep-cpu",
+ "onnx-runtime-ir",
+ "onnx-runtime-loader",
+ "onnx-runtime-memory-api",
+ "onnx-runtime-memory-governor",
+ "onnx-runtime-optimizer",
+ "onnx-runtime-session",
+ "onnx-runtime-shape-inference",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nxrt-model-io"
+version = "0.1.0-dev.6"
+dependencies = [
+ "half",
+ "libloading 0.8.9",
+ "nxrt-metadata",
+ "onnx-genai-minijinja",
+ "onnx-genai-minijinja-contrib",
+ "onnx-genai-tokenizers",
+ "onnx-model-package",
+ "onnx-runtime-cuda-version-guard",
+ "onnx-runtime-ir",
+ "onnx-runtime-loader",
+ "onnx-runtime-memory-api",
+ "onnx-std",
+ "prost",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "nxrt-ort"
+version = "0.1.0-dev.6"
+dependencies = [
+ "cudarc",
+ "half",
+ "libloading 0.8.9",
+ "nxrt-kv",
+ "nxrt-metadata",
+ "nxrt-model-io",
+ "nxrt-runtime-config",
+ "onnx-model-package",
+ "onnx-runtime-cuda-memory",
+ "onnx-runtime-loader",
+ "onnx-runtime-memory-api",
+ "onnx-runtime-memory-governor",
+ "onnx-runtime-ort-sys",
+ "onnx-runtime-tracer",
+ "onnx-std",
+ "prost",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "nxrt-preprocess"
+version = "0.1.0-dev.6"
+dependencies = [
+ "anyhow",
+ "hound",
+ "image",
+ "nxrt-metadata",
+ "onnx-genai-symphonia-isomp4",
+ "onnx-genai-symphonia-mkv",
+ "onnx-genai-symphonia-ogg",
+ "rustfft",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "symphonia",
+ "symphonia-opus",
+]
+
+[[package]]
+name = "nxrt-router"
+version = "0.1.0-dev.6"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bytes",
+ "clap",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "nxrt-runtime-config"
+version = "0.1.0-dev.6"
+
+[[package]]
+name = "nxrt-scheduler"
+version = "0.1.0-dev.6"
+dependencies = [
+ "nxrt-kv",
+ "onnx-runtime-memory-api",
+ "onnx-runtime-memory-governor",
+ "onnx-runtime-protocol-trace",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "nxrt-server"
+version = "0.1.0-dev.6"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "cap-std",
+ "clap",
+ "cudarc",
+ "futures-util",
+ "getrandom 0.3.4",
+ "half",
+ "hyper",
+ "hyper-util",
+ "image",
+ "libc",
+ "nxrt-engine",
+ "nxrt-metadata",
+ "nxrt-model-io",
+ "nxrt-ort",
+ "nxrt-preprocess",
+ "nxrt-scheduler",
+ "onnx-genai-fancy-regex",
+ "onnx-model-package",
+ "onnx-runtime-cuda-memory",
+ "onnx-runtime-loader",
+ "onnx-runtime-memory-api",
+ "onnx-runtime-memory-governor",
+ "onnx-runtime-virtual-memory",
+ "prost",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "serde_yaml",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokenizers",
+ "tokio",
+ "tokio-stream",
+ "tokio-tungstenite",
+ "toml 0.8.23",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "objc2"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2523,147 +2882,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "onnx-genai"
-version = "0.1.0-dev.6"
-dependencies = [
- "anyhow",
- "onnx-genai-comfyui-config",
- "onnx-genai-engine",
- "onnx-genai-kv",
- "onnx-genai-metadata",
- "onnx-genai-model-io",
- "onnx-genai-ort",
- "onnx-genai-preprocess",
- "onnx-genai-scheduler",
- "serde_json",
-]
-
-[[package]]
-name = "onnx-genai-bench"
-version = "0.1.0-dev.6"
-dependencies = [
- "anyhow",
- "clap",
- "criterion 0.5.1",
- "cudarc",
- "half",
- "onnx-genai-engine",
- "onnx-genai-kv",
- "onnx-genai-metadata",
- "onnx-genai-model-io",
- "onnx-genai-ort",
- "onnx-genai-runtime-config",
- "onnx-genai-tokenizers",
- "onnx-runtime-ep-api",
- "onnx-runtime-ep-cpu",
- "onnx-runtime-hostmon",
- "onnx-runtime-ir",
- "onnx-runtime-loader",
- "onnx-runtime-session",
- "onnx-runtime-tracer",
- "prost",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "onnx-genai-capi"
-version = "0.1.0-dev.6"
-dependencies = [
- "anyhow",
- "onnx-genai-engine",
-]
-
-[[package]]
-name = "onnx-genai-cli"
-version = "0.1.0-dev.6"
-dependencies = [
- "anyhow",
- "clap",
- "ctrlc",
- "half",
- "image",
- "libc",
- "nix 0.31.3",
- "onnx-genai-engine",
- "onnx-genai-kv",
- "onnx-genai-metadata",
- "onnx-genai-model-io",
- "onnx-genai-ort",
- "onnx-genai-preprocess",
- "onnx-genai-server",
- "pyo3",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing-subscriber",
- "unicode-width 0.2.3",
-]
-
-[[package]]
-name = "onnx-genai-comfyui-config"
-version = "0.1.0-dev.6"
-dependencies = [
- "onnx-genai-metadata",
- "serde",
- "serde_json",
- "serde_yaml",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "onnx-genai-engine"
-version = "0.1.0-dev.6"
-dependencies = [
- "anyhow",
- "async-trait",
- "fancy-regex 0.17.0",
- "half",
- "libc",
- "memmap2",
- "onnx-genai-fancy-regex",
- "onnx-genai-kv",
- "onnx-genai-llguidance",
- "onnx-genai-metadata",
- "onnx-genai-mobius",
- "onnx-genai-model-io",
- "onnx-genai-ort",
- "onnx-genai-preprocess",
- "onnx-genai-regex-automata",
- "onnx-genai-runtime-config",
- "onnx-genai-scheduler",
- "onnx-genai-tokenizers",
- "onnx-genai-toktrie-hf-tokenizers",
- "onnx-runtime-cuda-memory",
- "onnx-runtime-ep-api",
- "onnx-runtime-ep-cpu",
- "onnx-runtime-ep-cuda",
- "onnx-runtime-ir",
- "onnx-runtime-loader",
- "onnx-runtime-memory-api",
- "onnx-runtime-memory-governor",
- "onnx-runtime-quantization",
- "onnx-runtime-session",
- "onnx-runtime-tracer",
- "onnx-std",
- "proptest",
- "prost",
- "rand 0.9.5",
- "regex",
- "regex-syntax",
- "same-file",
- "serde",
- "serde_json",
- "serde_yaml",
- "sha2",
- "tempfile",
- "thiserror 2.0.21",
- "tokenizers",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "onnx-genai-fancy-regex"
 version = "0.1.0-dev.6"
 dependencies = [
@@ -2674,21 +2892,6 @@ dependencies = [
  "quickcheck",
  "regex",
  "regex-syntax",
-]
-
-[[package]]
-name = "onnx-genai-kv"
-version = "0.1.0-dev.6"
-dependencies = [
- "async-trait",
- "cap-std",
- "libc",
- "onnx-runtime-memory-api",
- "onnx-runtime-memory-governor",
- "sha2",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -2709,21 +2912,6 @@ dependencies = [
  "serde",
  "serde_json",
  "toktrie",
-]
-
-[[package]]
-name = "onnx-genai-metadata"
-version = "0.1.0-dev.6"
-dependencies = [
- "jsonschema 0.48.5",
- "schemars",
- "serde",
- "serde_json",
- "serde_path_to_error",
- "serde_yaml",
- "sha2",
- "tempfile",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2758,101 +2946,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "onnx-genai-mobius"
-version = "0.1.0-dev.6"
-dependencies = [
- "half",
- "onnx-genai-metadata",
- "onnx-genai-minijinja",
- "onnx-genai-minijinja-contrib",
- "onnx-genai-preprocess",
- "onnx-runtime-ep-cpu",
- "onnx-runtime-ir",
- "onnx-runtime-loader",
- "onnx-runtime-memory-api",
- "onnx-runtime-memory-governor",
- "onnx-runtime-optimizer",
- "onnx-runtime-session",
- "onnx-runtime-shape-inference",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "onnx-genai-model-io"
-version = "0.1.0-dev.6"
-dependencies = [
- "half",
- "libloading 0.8.9",
- "onnx-genai-metadata",
- "onnx-genai-minijinja",
- "onnx-genai-minijinja-contrib",
- "onnx-genai-tokenizers",
- "onnx-model-package",
- "onnx-runtime-cuda-version-guard",
- "onnx-runtime-ir",
- "onnx-runtime-loader",
- "onnx-runtime-memory-api",
- "onnx-std",
- "prost",
- "serde",
- "serde_json",
- "serde_yaml",
- "tempfile",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
-name = "onnx-genai-ort"
-version = "0.1.0-dev.6"
-dependencies = [
- "cudarc",
- "half",
- "libloading 0.8.9",
- "onnx-genai-kv",
- "onnx-genai-metadata",
- "onnx-genai-model-io",
- "onnx-genai-runtime-config",
- "onnx-model-package",
- "onnx-runtime-cuda-memory",
- "onnx-runtime-loader",
- "onnx-runtime-memory-api",
- "onnx-runtime-memory-governor",
- "onnx-runtime-ort-sys",
- "onnx-runtime-tracer",
- "onnx-std",
- "prost",
- "serde",
- "serde_json",
- "serde_yaml",
- "tempfile",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
-name = "onnx-genai-preprocess"
-version = "0.1.0-dev.6"
-dependencies = [
- "anyhow",
- "hound",
- "image",
- "onnx-genai-metadata",
- "onnx-genai-symphonia-isomp4",
- "onnx-genai-symphonia-mkv",
- "onnx-genai-symphonia-ogg",
- "rustfft",
- "serde",
- "serde_json",
- "serde_yaml",
- "symphonia",
- "symphonia-opus",
-]
-
-[[package]]
 name = "onnx-genai-regex-automata"
 version = "0.1.0-dev.6"
 dependencies = [
@@ -2866,99 +2959,6 @@ dependencies = [
  "quickcheck",
  "regex-syntax",
  "regex-test",
-]
-
-[[package]]
-name = "onnx-genai-router"
-version = "0.1.0-dev.6"
-dependencies = [
- "anyhow",
- "axum",
- "bytes",
- "clap",
- "futures-util",
- "http-body-util",
- "hyper",
- "hyper-util",
- "serde",
- "serde_json",
- "serde_yaml",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-stream",
- "tower",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "onnx-genai-runtime-config"
-version = "0.1.0-dev.6"
-
-[[package]]
-name = "onnx-genai-scheduler"
-version = "0.1.0-dev.6"
-dependencies = [
- "onnx-genai-kv",
- "onnx-runtime-memory-api",
- "onnx-runtime-memory-governor",
- "onnx-runtime-protocol-trace",
- "serde_json",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
-name = "onnx-genai-server"
-version = "0.1.0-dev.6"
-dependencies = [
- "anyhow",
- "axum",
- "base64 0.22.1",
- "cap-std",
- "clap",
- "cudarc",
- "futures-util",
- "getrandom 0.3.4",
- "half",
- "hyper",
- "hyper-util",
- "image",
- "libc",
- "onnx-genai-engine",
- "onnx-genai-fancy-regex",
- "onnx-genai-metadata",
- "onnx-genai-model-io",
- "onnx-genai-ort",
- "onnx-genai-preprocess",
- "onnx-genai-scheduler",
- "onnx-model-package",
- "onnx-runtime-cuda-memory",
- "onnx-runtime-loader",
- "onnx-runtime-memory-api",
- "onnx-runtime-memory-governor",
- "onnx-runtime-virtual-memory",
- "prost",
- "regex",
- "reqwest",
- "serde",
- "serde_json",
- "serde_path_to_error",
- "serde_yaml",
- "sha2",
- "subtle",
- "tempfile",
- "thiserror 2.0.21",
- "tokenizers",
- "tokio",
- "tokio-stream",
- "tokio-tungstenite",
- "toml 0.8.23",
- "tower",
- "tracing",
- "tracing-subscriber",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3481,7 +3481,7 @@ dependencies = [
 name = "onnx-runtime-python"
 version = "0.1.0-dev.6"
 dependencies = [
- "onnx-genai-engine",
+ "nxrt-engine",
  "onnx-runtime-dlpack",
  "onnx-runtime-eager",
  "onnx-runtime-ep-api",
@@ -3603,7 +3603,7 @@ dependencies = [
  "clap",
  "flate2",
  "half",
- "onnx-genai-metadata",
+ "nxrt-metadata",
  "onnx-runtime-ir",
  "onnx-runtime-loader",
  "onnx-runtime-optimizer",

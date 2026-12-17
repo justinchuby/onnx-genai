@@ -29,5 +29,5 @@ and exact sample geometry are recorded in `tests/fixtures/manifest.json`.
 ```sh
 python3 crates/onnx-genai-symphonia-ogg/verify_upstream.py
 cargo test -p onnx-genai-symphonia-ogg
-cargo test -p onnx-genai-preprocess --test audio_ogg_presentation
+cargo test -p nxrt-preprocess --test audio_ogg_presentation
 ```

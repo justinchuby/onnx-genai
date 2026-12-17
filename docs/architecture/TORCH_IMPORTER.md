@@ -1,16 +1,16 @@
 # `onnx-torch-importer` Architecture
 
-**Authoritative for:** Pure-Rust ingestion of PyTorch 2.15 PT2 archives (`.pt2`) into `onnx-runtime-ir`, `onnx-runtime-session`, and `onnx-genai-metadata`.
+**Authoritative for:** Pure-Rust ingestion of PyTorch 2.15 PT2 archives (`.pt2`) into `onnx-runtime-ir`, `onnx-runtime-session`, and `nxrt-metadata`.
 
 ## 1. Goals and Boundaries
 
 `crates/onnx-torch-importer` imports [PyTorch 2.15 PT2 Archive](https://docs.pytorch.org/docs/2.15/user_guide/torch_compiler/export/pt2_archive.html#export-pt2-archive) packages directly into native ONNX IR without Python or `libtorch` at runtime (`#![forbid(unsafe_code)]`).
 
 - **Library + CLI surface:**
-  - Pure-IR library consumers can disable default features (`default-features = false`) to depend only on `onnx-runtime-ir`, `onnx-runtime-loader`, `onnx-runtime-shape-inference`, `onnx-runtime-optimizer`, and `onnx-genai-metadata`.
+  - Pure-IR library consumers can disable default features (`default-features = false`) to depend only on `onnx-runtime-ir`, `onnx-runtime-loader`, `onnx-runtime-shape-inference`, `onnx-runtime-optimizer`, and `nxrt-metadata`.
   - The default `session` feature adds `onnx-runtime-session` (`ImportedProgram::into_session_builder()`) and builds the standalone `onnx-torch-importer` CLI binary (`inspect`, `convert`, `run`).
 - **Single-target ONNX IR 14 / Opset 29 policy:**
-  - Every imported graph stamps **`graph.ir_version = Some(14)`** (`DEFAULT_IMPORT_IR_VERSION`) and **`ai.onnx` opset 29** (`DEFAULT_IMPORT_OPSET_VERSION`), matching `onnx-genai-mobius`.
+  - Every imported graph stamps **`graph.ir_version = Some(14)`** (`DEFAULT_IMPORT_IR_VERSION`) and **`ai.onnx` opset 29** (`DEFAULT_IMPORT_OPSET_VERSION`), matching `nxrt-mobius`.
   - Lowering targets opset 29 directly with no multi-opset or legacy-opset branches. Any future down-versioning for older execution providers is outside the importer's scope (handled by a separate version converter / `onnx-std::version`).
 
 ## 2. Six-Stage Import Pipeline
@@ -95,13 +95,13 @@ For each mutated buffer or mutated parameter `fqn`:
 
 ## 4. Stateful I/O to `InferenceMetadata` Synthesis
 
-When `stateful_io` is non-empty (or `ImportOptions::metadata_policy == MetadataPolicy::Always`), `src/metadata.rs` synthesizes a canonical `onnx_genai_metadata::InferenceMetadata` document and validates it through `onnx_genai_metadata::parse_metadata_json`:
+When `stateful_io` is non-empty (or `ImportOptions::metadata_policy == MetadataPolicy::Always`), `src/metadata.rs` synthesizes a canonical `nxrt_metadata::InferenceMetadata` document and validates it through `nxrt_metadata::parse_metadata_json`:
 
 - **Single component:** `pipeline.workflow.components.<model_name>` with `ComponentImplementation::Onnx { artifact }` and exact `ComponentPorts` (`TensorContract` dtype, fixed/symbolic dimensions, and `BatchLayout`).
 - **State cells (`workflow.state`):** Each `StatePortPair` becomes a `WorkflowStateCell` with:
   - `class: Semantic`, `scope: Session`, `management: Runtime`, `release_boundary: Some(Session)`
   - `session: Some(SessionLeaseContract { policy: Exclusive, .. })`
-  - `recurrence`: `ShapeRecurrence::Invariant` by default (or `Bounded`/`Growing` via `ImportOptions::state_hints`; all synthesized documents stamp unified schema `"v1"` via `onnx_genai_metadata::SCHEMA_VERSION`, normalized by readers to `v1.0`).
+  - `recurrence`: `ShapeRecurrence::Invariant` by default (or `Bounded`/`Growing` via `ImportOptions::state_hints`; all synthesized documents stamp unified schema `"v1"` via `nxrt_metadata::SCHEMA_VERSION`, normalized by readers to `v1.0`).
 - **Serving state service (`workflow.serving.state_service.groups`):** Rank `>= 1` state cells bind a `StateGroupContract` (default group `"model_state"`, `StateKind::Recurrent`, `StateAliasing::Forbidden`, `StateUpdate::Replace`) with `StatePortAlias { input: state_in_*, output: Some(state_out_*), access: ReadWrite }`. Callers can override group, kind, aliasing, layout, sequence axis, recurrence, role, and layer index via `ImportOptions::state_hints`.
 
 ## 5. ATen Lowering Coverage

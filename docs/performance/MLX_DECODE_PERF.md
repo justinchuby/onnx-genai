@@ -1,4 +1,4 @@
-# MLX EP decode performance — levers for onnx-genai
+# MLX EP decode performance — levers for nxrt
 
 **2026-12-08 status:** the [current-code full-model qualification](../validation/current-mlx-full-model-20261208/README.md)
 now verifies original-checkpoint numerical agreement and real packed-region
@@ -92,7 +92,7 @@ It is worth revisiting only for **batched / multi-request serving**, where
 ### 3.4 Quantized KV cache with a start threshold (long context)
 `mlx-lm` keeps KV in fp16 early and switches to an **int8 KV cache**
 (`group_size = 64`) after `quantized_kv_start ≈ 5000` tokens, halving KV
-bandwidth once the cache is large. `onnx-genai-kv` already has quantized KV
+bandwidth once the cache is large. `nxrt-kv` already has quantized KV
 pages (per-(component, head, token) scales). **Action:** wire a
 `quantized_kv_start` threshold so decode uses fp16 KV early (accuracy) and
 switches to int8 KV for long context (bandwidth), and confirm the MLX EP
@@ -130,7 +130,7 @@ is about memory safety on long prompts, not throughput.)
 6. **§3.3** `RunAsync` — deprioritized for single-stream; revisit for batched serving.
 
 The EP-side `mlx_compile` (onnxruntime-mlx) lands independently and removes most
-of the host graph-build overhead; these onnx-genai items address the KV/boundary/
+of the host graph-build overhead; these nxrt items address the KV/boundary/
 sampling/speculative side that the EP cannot own.
 
 

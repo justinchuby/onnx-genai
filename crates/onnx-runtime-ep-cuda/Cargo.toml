@@ -56,7 +56,7 @@ half = { workspace = true }
 libloading = { workspace = true }
 arc-swap = { workspace = true }
 # Canonical CUDA runtime (`cudart`) library-name table and compile-time CUDA
-# version guard live here, shared with `onnx-genai-ort` so the two loaders can
+# version guard live here, shared with `nxrt-ort` so the two loaders can
 # never drift (issue #1180). Enabling `cuda` enforces that exactly one `cuda-*`
 # feature is selected without needing a separate unused build-dependency.
 onnx-runtime-cuda-version-guard = { path = "../onnx-runtime-cuda-version-guard", version = "=0.1.0-dev.6", features = ["cuda"] }

@@ -1,7 +1,7 @@
 import os,subprocess,pathlib,json,hashlib,shutil,statistics,math,re
 root=pathlib.Path('/tmp/nxrt-compact-wire-grants');os.chdir(root)
 raw=pathlib.Path('/tmp/nxrt-neon-eight-perf');raw.mkdir(exist_ok=True)
-env=os.environ.copy();env.update(CARGO_TARGET_DIR='/tmp/nxrt-erf-nan-target',CARGO_INCREMENTAL='0',ORT_ROOT='/Users/justinc/Documents/GitHub/onnx-genai/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt',RAYON_NUM_THREADS='1',MLAS_NUM_THREADS='1',OMP_NUM_THREADS='1',VECLIB_MAXIMUM_THREADS='1',ONNX_GENAI_MLAS_THREADPOOL_THREADS='1')
+env=os.environ.copy();env.update(CARGO_TARGET_DIR='/tmp/nxrt-erf-nan-target',CARGO_INCREMENTAL='0',ORT_ROOT='/Users/justinc/Documents/GitHub/nxrt/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt',RAYON_NUM_THREADS='1',MLAS_NUM_THREADS='1',OMP_NUM_THREADS='1',VECLIB_MAXIMUM_THREADS='1',ONNX_GENAI_MLAS_THREADPOOL_THREADS='1')
 def git(*a):return subprocess.check_output(['git',*a],text=True).strip()
 def sha(b):return hashlib.sha256(b).hexdigest()
 def audit_symbols(symbols):

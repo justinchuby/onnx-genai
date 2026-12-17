@@ -332,7 +332,7 @@ pub fn build_from_env(threads: Option<usize>) -> Option<NumaDecodePools> {
 fn report_numa_fallback(message: &str) {
     static REPORTED: OnceLock<()> = OnceLock::new();
     if REPORTED.set(()).is_ok() {
-        eprintln!("onnx-genai: numa-split decode unavailable; {message}");
+        eprintln!("nxrt: numa-split decode unavailable; {message}");
     }
 }
 

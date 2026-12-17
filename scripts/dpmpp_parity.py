@@ -3,7 +3,7 @@
 Drives diffusers `DPMSolverMultistepScheduler` (algorithm_type="dpmsolver++",
 solver_order=2) and a hand-rolled Python port through an identical denoise loop
 with a deterministic pseudo-model, and asserts the final latents match. Once this
-passes, the same math is ported to onnx-genai's `Dpmpp2m` scheduler.
+passes, the same math is ported to nxrt's `Dpmpp2m` scheduler.
 
 Run:  conda run -n onnx python scripts/dpmpp_parity.py
 """

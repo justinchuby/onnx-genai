@@ -6,7 +6,7 @@ gaps exposed and worked around by the validation script.
 
 ## Model and revisions
 
-- Runtime: `onnx-genai` `bca068c3c406b46adb684d51cbab588ec72a9a2a`
+- Runtime: `nxrt` `bca068c3c406b46adb684d51cbab588ec72a9a2a`
 - Exporter: Mobius PR #406,
   `5705eed3722574014be92afca3ee12604a5fbc8d`
 - Model: `bartowski/Qwen2.5-0.5B-Instruct-GGUF`,
@@ -24,8 +24,8 @@ norm/bias tensors.
 ```bash
 cd /home/justinchu/onnx-genai-wt-pris
 MOBIUS_ROOT=/home/justinchu/mobius-wt-pris \
-CARGO_TARGET_DIR=/home/justinchu/onnx-genai/target-pris \
-E2E_ARTIFACT_ROOT=/home/justinchu/onnx-genai/target-pris/e2e-sub4bit-full-repro \
+CARGO_TARGET_DIR=/home/justinchu/nxrt/target-pris \
+E2E_ARTIFACT_ROOT=/home/justinchu/nxrt/target-pris/e2e-sub4bit-full-repro \
 E2E_MAX_NEW_TOKENS=16 \
 scripts/e2e-sub4bit-validation.sh
 ```

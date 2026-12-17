@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate the tiny decoder-only ONNX fixture using Mobius.
 
-Default command from the onnx-genai repo root:
+Default command from the nxrt repo root:
 
     PYTHONPATH=/Users/justinc/Documents/GitHub/mobius/src \
       python tests/fixtures/tiny-llm/generate_tiny_llm.py

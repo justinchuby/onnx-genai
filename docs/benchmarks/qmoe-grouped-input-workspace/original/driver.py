@@ -1,7 +1,7 @@
 import os,subprocess,pathlib,json,hashlib,shutil,math,statistics,time
 root=pathlib.Path('/tmp/nxrt-qmoe-workspace');os.chdir(root)
 artifact=pathlib.Path('/tmp/nxrt-qmoe-gather-session-perf');artifact.mkdir(exist_ok=True)
-env=os.environ.copy();env.update(CARGO_TARGET_DIR='/tmp/nxrt-erf-nan-target',CARGO_INCREMENTAL='0',ORT_ROOT='/Users/justinc/Documents/GitHub/onnx-genai/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt')
+env=os.environ.copy();env.update(CARGO_TARGET_DIR='/tmp/nxrt-erf-nan-target',CARGO_INCREMENTAL='0',ORT_ROOT='/Users/justinc/Documents/GitHub/nxrt/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt')
 env['ONNX_GENAI_ORT_LIB']=env['ORT_ROOT']+'/lib/libonnxruntime.1.32.0.dylib'
 def git(*a):return subprocess.check_output(['git',*a],text=True).strip()
 def sha(data):return hashlib.sha256(data).hexdigest()

@@ -111,7 +111,7 @@ until the full milestone is complete, including the native nxrt dynamic ABI.
 clippy is clean. See Validation below.
 
 **Push is confirmed working:** `gh` is authenticated, both branches are on origin,
-and draft PR #762 is open at https://github.com/justinchuby/onnx-genai/pull/762.
+and draft PR #762 is open at https://github.com/justinchuby/nxrt/pull/762.
 
 ---
 
@@ -315,7 +315,7 @@ bus; it does not affect correctness.
 Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.25s
 ```
 
-Workspace compiles cleanly (warnings in unrelated `onnx-genai-bench/src/bin/compare.rs`
+Workspace compiles cleanly (warnings in unrelated `nxrt-bench/src/bin/compare.rs`
 — pre-existing, not introduced by this branch). The `onnx-runtime-ep-cuda-plugin`
 crate compiles because it is feature-gated behind `cuda`; `cargo check --workspace`
 uses the default feature set, which excludes it. No CUDA toolkit required for the
@@ -512,7 +512,7 @@ Mean shape `[2,4]` vs kernel output of 2 elements. Being fixed concurrently by B
 
 ### `cargo check --workspace`
 
-Clean (pre-existing warning in `onnx-genai-bench/src/bin/compare.rs` only).
+Clean (pre-existing warning in `nxrt-bench/src/bin/compare.rs` only).
 
 ### CUDA conformance runner
 

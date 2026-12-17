@@ -78,7 +78,7 @@ packets; the workspace tests add independent full-channel libopus PCM references
 python3 crates/onnx-genai-symphonia-isomp4/verify_upstream.py
 python3 -m unittest discover -s crates/onnx-genai-symphonia-isomp4/tests -p 'test_*.py'
 cargo test -p onnx-genai-symphonia-isomp4
-cargo test -p onnx-genai-preprocess --test audio_mp4_presentation
+cargo test -p nxrt-preprocess --test audio_mp4_presentation
 ```
 
 The affine PCM profile evaluates only global output-grid timestamps inside each

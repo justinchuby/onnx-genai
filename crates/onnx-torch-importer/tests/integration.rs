@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::io::{Cursor, Write};
 
-use onnx_genai_metadata::{
+use nxrt_metadata::{
     LiteralValue, ScalarValue, ShapeRecurrence, StateAliasing, StateKind, StateManagement,
     StateReleaseBoundary, WorkflowStateScope, parse_metadata,
 };

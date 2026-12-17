@@ -36,7 +36,7 @@ token from the vocabulary`.
 ## Path confirmation
 
 The profiler was built with the bench crate's `mlas` feature, which forwards
-`onnx-genai-engine/mlas` and `onnx-runtime-ep-cpu/mlas`. ONNX inspection found
+`nxrt-engine/mlas` and `onnx-runtime-ep-cpu/mlas`. ONNX inspection found
 121 `com.microsoft::MatMulNBits` nodes in Qwen, all `bits=4`,
 `block_size=32`, `accuracy_level=4`, with no `g_idx`. Therefore the baseline
 uses auto-detected SimdX86, while `NXRT_CPU_GEMM_BACKEND=mlas` satisfies the
@@ -46,7 +46,7 @@ line, so confirmation is from the build/runtime gates and graph attributes.
 ## Commands
 
 ```bash
-cargo build --release -p onnx-genai-bench --features mlas --bin profile_native
+cargo build --release -p nxrt-bench --features mlas --bin profile_native
 
 env -u NXRT_CPU_GEMM_BACKEND ./target/release/profile_native \
   --model /home/justinchu/qwen2.5-0.5b-int4-onnx \
@@ -156,7 +156,7 @@ Historical flag notice: `NXRT_SQNBIT_DECODE_MIN` has been removed and is not imp
 ### Commands
 
 ```bash
-cargo build --release -p onnx-genai-bench --features mlas --bin profile_native
+cargo build --release -p nxrt-bench --features mlas --bin profile_native
 
 # baseline
 env -u NXRT_CPU_GEMM_BACKEND ./target/release/profile_native \

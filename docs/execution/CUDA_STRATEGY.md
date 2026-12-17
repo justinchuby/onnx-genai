@@ -119,7 +119,7 @@ the lazy `cudnn().with_handle(...)` backend and return the actionable
 missing-library error if cuDNN is absent. Including cuDNN in the CUDA package
 set makes those advertised kernels executable; it does not make the
 claim-then-fail behavior an acceptable capability contract. Issue
-[#2198](https://github.com/justinchuby/onnx-genai/issues/2198) tracks moving
+[#2198](https://github.com/justinchuby/nxrt/issues/2198) tracks moving
 that failure before execution.
 
 ## 5. Backend decision rules

@@ -2,7 +2,7 @@ name: Benchmarks
 
 # Informational micro-benchmark comparison, posted as a PR comment.
 # Does NOT block CI — the real regression gates live in
-# crates/onnx-genai-bench/tests/profile_native.rs (throughput floors +
+# crates/nxrt-bench/tests/profile_native.rs (throughput floors +
 # dispatch-reachability tests on real hardware).
 #
 # MANUAL ONLY — the automatic `pull_request` trigger was removed.
@@ -96,7 +96,9 @@ jobs:
         run: cargo bench -p onnx-runtime-ep-cpu --bench kernels -- --noplot
 
       - name: Benchmark merge-base (genai-bench no_model)
-        run: cargo bench -p onnx-genai-bench --bench no_model -- --noplot
+        run: |
+          BENCH_PKG=$([ -d crates/nxrt-bench ] && echo nxrt-bench || echo onnx-genai-bench)
+          cargo bench -p "$BENCH_PKG" --bench no_model -- --noplot
 
       - name: Save base criterion results
         run: cp -R target/criterion base-criterion
@@ -109,10 +111,10 @@ jobs:
         run: cargo bench -p onnx-runtime-ep-cpu --bench kernels -- --noplot
 
       - name: Benchmark PR head (genai-bench no_model)
-        run: cargo bench -p onnx-genai-bench --bench no_model -- --noplot
+        run: cargo bench -p nxrt-bench --bench no_model -- --noplot
 
       - name: Smoke-check PR model benchmarks
-        run: cargo bench -p onnx-genai-bench --features bench-ort --bench model -- --test
+        run: cargo bench -p nxrt-bench --features bench-ort --bench model -- --test
 
       - name: Save PR criterion results
         run: cp -R target/criterion pr-criterion

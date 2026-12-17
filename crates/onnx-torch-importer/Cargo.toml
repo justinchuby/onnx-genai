@@ -21,7 +21,7 @@ onnx-runtime-ir = { workspace = true }
 onnx-runtime-loader = { workspace = true }
 onnx-runtime-shape-inference = { workspace = true }
 onnx-runtime-optimizer = { workspace = true }
-onnx-genai-metadata = { workspace = true }
+nxrt-metadata = { workspace = true }
 onnx-runtime-session = { workspace = true, optional = true }
 clap = { workspace = true, optional = true }
 half = { workspace = true }

@@ -91,7 +91,7 @@ pub(crate) fn candidates(library: CudaLibrary) -> &'static [&'static str] {
 fn candidates_for(os: TargetOs, library: CudaLibrary) -> &'static [&'static str] {
     match (os, library) {
         // The CUDA runtime (`cudart`) candidate list is the single canonical
-        // table in `onnx-runtime-cuda-version-guard`, shared with `onnx-genai-ort`'s
+        // table in `onnx-runtime-cuda-version-guard`, shared with `nxrt-ort`'s
         // dynamically-loaded cudart shim so the two loaders can never drift
         // (see issue #1180).
         (os, CudaLibrary::Runtime) => cudart_candidates_for(host_os(os)),

@@ -41,7 +41,7 @@ interpreter's `Loop`.
 | proposal block | `onnx-genai.speculative-block` | `Engine::advance_speculative_block` (`speculative/mod.rs`) and `NativeSpeculativeDriver::advance_block` (`native_speculative.rs`) |
 
 The bodies are **authored**, not inferred.
-`onnx_genai_metadata::decoder_workflow::iteration_variant` re-authors a
+`nxrt_metadata::decoder_workflow::iteration_variant` re-authors a
 package's own declared generation loop into the body that names a given
 `IterationPolicy`: the bound, the liveness predicate, the carried cells, the
 termination and the emits stay byte-identical, and only the body's node changes.
@@ -100,7 +100,7 @@ sat the step out.
 
 ### Measured, not asserted
 
-`crates/onnx-genai-engine/tests/authored_body_selects_executor.rs` measures the
+`crates/nxrt-engine/tests/authored_body_selects_executor.rs` measures the
 original property: three packages declaring three different loop bodies are
 driven through one entry point, and the per-contract execution counter recorded
 inside the interpreter's node dispatch shows each one selecting a different
@@ -108,7 +108,7 @@ executor set. A package whose sampler and termination predicate are ONNX
 components shows **zero** contract executions — if that ever became non-zero,
 the runtime would be supplying a step the package declared a graph for.
 
-`crates/onnx-genai-engine/tests/authored_iteration_executors.rs` measures the
+`crates/nxrt-engine/tests/authored_iteration_executors.rs` measures the
 comparative half for the three *iteration algorithms*: the same runtime, driven
 as a single-token generation, a continuous batch and a speculative request,
 produces three **disjoint** contract sets. A batched generation that produced
@@ -116,7 +116,7 @@ the right tokens would keep passing if Rust went back to picking the row-major
 loop from `ModelDecodePath::StaticCache`; a count against
 `onnx-genai.continuous-batch` cannot be produced by a shape `match`.
 
-`crates/onnx-genai-engine/tests/authored_iteration_e2e.rs` measures that the
+`crates/nxrt-engine/tests/authored_iteration_e2e.rs` measures that the
 executors still do the job: a batched row stops on a declared end token that is
 **not** the first one listed, rows with different budgets finish independently,
 and a wider declared draft width proposes more candidates per block while the
@@ -131,7 +131,7 @@ liveness rule above: with a per-slot bit it fails on the row-wise emit
 cross-check, which is the only place the failure is visible — the caller's event
 stream comes from the executor, not from the emit.
 
-`crates/onnx-genai-engine/tests/shape_dispatch_gate.rs` keeps the removed
+`crates/nxrt-engine/tests/shape_dispatch_gate.rs` keeps the removed
 vocabulary out. `lowered_workflow`, `canonical_decode`, `WorkflowShape` and
 `is_workflow` no longer exist anywhere in the tree; the gate's allowance is
 empty but for the gate itself, and it may only shrink.
@@ -238,7 +238,7 @@ records what replaced them.
 
 2. **The remaining split is `Engine` (plain / `model.io` decoder) vs
    `PipelineEngine` (`pipeline.workflow`).** `model.io` is already the *legacy*
-   ABI — `onnx-genai-metadata` rejects it beside a workflow and calls the
+   ABI — `nxrt-metadata` rejects it beside a workflow and calls the
    workflow canonical (`validation.rs:852-895`). But collapsing the two engines
    is **not** a shim removal: `Engine` provides paged KV, the batch scheduler,
    multi-turn sessions, speculative decode (draft / MTP / EAGLE-3 / shared-KV),
@@ -289,7 +289,7 @@ that constructs and runs a canonical workflow.
 - **Phase 0 — delete the native-session compatibility facade (this change).**
   Remove `create_native_session`, `close_native_session`,
   `generate_native_in_session`, `generate_native_in_session_with_callback`,
-  `rewind_native_session`; migrate the only caller (`onnx-genai-bench`
+  `rewind_native_session`; migrate the only caller (`nxrt-bench`
   `multiturn`) to `create_session` / `generate_in_session_with_callback` /
   `close_session`. Proven by the existing native decode/session tests and the
   bench build. No behavior change — the shims already delegated.
@@ -298,7 +298,7 @@ that constructs and runs a canonical workflow.
   The folded/threaded draft loop used to live in a direct-`Engine` Rust
   `propose()` bound to ORT `Session`s, which the backend-neutral component seam
   could not drive — a fork. It now lives in
-  `crates/onnx-genai-engine/src/pipeline/speculative.rs`, and every proposer step
+  `crates/nxrt-engine/src/pipeline/speculative.rs`, and every proposer step
   runs through `PipelineEngine::invoke_component_values` ->
   `invoke_onnx_component`, so ORT and native execute the identical chain.
 
@@ -362,8 +362,8 @@ that constructs and runs a canonical workflow.
   `SharedKvProposerModel`, `load_shared_kv_proposer`,
   `shared_kv_slices_from_materialized`, `NativeSharedKvProposerModel` /
   `NativeSpeculationKind::SharedKv` (already unreachable — the field was
-  hard-wired to `None` at load), `onnx-genai-ort::shared_kv_proposer`,
-  `onnx-genai-ort::gemma4_assistant` (the model-name-gated
+  hard-wired to `None` at load), `nxrt-ort::shared_kv_proposer`,
+  `nxrt-ort::gemma4_assistant` (the model-name-gated
   `Gemma4SharedKvSpec` / `Gemma4AssistantSignature` path, an orphan file never
   compiled), `native_decode::proposer` and `NativeDecodeSession::shared_kv_inputs`,
   `SpeculativeProposerContext::shared_kv_slices`, and the metadata parser's
@@ -413,7 +413,7 @@ that constructs and runs a canonical workflow.
   `migrate_model_io` conversion. No lowering runs at load.
 
 - **Phase 3 — migrate callers to the sole runtime — LANDED.** Point server, CLI, bench,
-  C ABI (`onnx-genai-capi`), and Python (`nxrt.genai` in `onnx-runtime-python`) at the workflow
+  C ABI (`nxrt-capi`), and Python (`nxrt.genai` in `onnx-runtime-python`) at the workflow
   runtime (directly for workflow packages, via the synthesized workflow for
   plain decoders). Collapse the server's `if handle.pipeline { … } else { … }`
   dispatch (`routes/completions.rs`) into one path. Prove server text-gen and
@@ -454,20 +454,20 @@ Phases 1b-4 were code, not a plan. This is the surface each one actually
 touched, so a reviewer can check the claim rather than take it.
 
 **Phase 1b — the declared loop, executed.**
-- `crates/onnx-genai-engine/src/pipeline/generation.rs`:
+- `crates/nxrt-engine/src/pipeline/generation.rs`:
   `validate_generation_workflow` refuses at load a loop this runtime would
   silently override, naming the field; `GenerationNodeHost` is the decode
   core as *node executors*, advancing exactly one declared node per call;
   `run_declared_generation` is the one drive, with or without a core.
   `pipeline/canonical_decode.rs` — which owned a loop of its own — is deleted.
-- `crates/onnx-genai-engine/src/decode_loop.rs`: `run_decode_loop` and
+- `crates/nxrt-engine/src/decode_loop.rs`: `run_decode_loop` and
   `step_decode_loop` are **deleted**. What is left is the per-step split the
   canonical body is built from — `forward_step` (one forward pass, including
   the device greedy/sampling fast paths) and `select_and_commit_step` (the
   processor chain, sampler, logprobs, KV commit, stop/EOS) — plus
   `DecodeLoopBackend` / `SessionDecodeLoopBackend`, which are now purely
   *backend executors*, not loop owners.
-- `crates/onnx-genai-engine/src/processors.rs`: `select_next_token*`,
+- `crates/nxrt-engine/src/processors.rs`: `select_next_token*`,
   `finish_reason_after_token`, `commit_selected_token` — the one sampling /
   stopping / commit policy, unchanged and still the only one.
 
@@ -476,26 +476,26 @@ touched, so a reviewer can check the claim rather than take it.
   is `pub(crate) pipeline::WorkflowRuntime`, held by `Engine`.
 - `Engine::from_dir` resolves the package shape itself, so no caller runs
   `PipelineModelDirectory::load_if_declared` and picks a constructor.
-- `crates/onnx-genai-server/src/driver.rs`: one `DriverCommand::Generate`
+- `crates/nxrt-server/src/driver.rs`: one `DriverCommand::Generate`
   carrying an optional session and optional bound tensors, one
   `run_generation`, and one `run_engine_driver` whose only question is whether
   the decode path reports it can batch — a capability, not a package kind.
-- `crates/onnx-genai-server/src/routes/completions.rs`: the four
+- `crates/nxrt-server/src/routes/completions.rs`: the four
   `if handle.pipeline` branches are one `submit_generation` call. `sessions.rs`
   and `admin.rs` ask the runtime. `ModelHandle::pipeline` is deleted.
 - CLI (`interactive.rs`, `transcribe.rs`), `run_comfyui`, `profile_native`, the
   workflow example, and 40+ tests name one type.
 - The C ABI and Python bindings never referenced `PipelineEngine`; they route
   through `Engine` and inherit the collapse with no migration of their own.
-- Pinned by `crates/onnx-genai-engine/tests/one_runtime_e2e.rs` (5 cases).
+- Pinned by `crates/nxrt-engine/tests/one_runtime_e2e.rs` (5 cases).
 
 **Phase 4 — delete the superseded orchestration.**
-- `crates/onnx-genai-engine/src/engine/runtime.rs`: the runtime guard every
+- `crates/nxrt-engine/src/engine/runtime.rs`: the runtime guard every
   decode entry point used to call is **gone**, because the state it checked for
   is no longer representable. `Engine` holds one non-optional interpreter, and
   `Engine::declared_workflow` refuses a package declaring no workflow before an
   engine exists — so there is nothing downstream to check.
-- `crates/onnx-genai-engine/src/session.rs`: `ActiveGenerate` carries a
+- `crates/nxrt-engine/src/session.rs`: `ActiveGenerate` carries a
   `WorkflowGenerationCursor`, so the prioritized drive advances the *same*
   declared loop the run-to-completion path drives, one iteration per call.
 
@@ -553,7 +553,7 @@ speculative decode, none of which has an in-graph representation, without
 needing a second package shape to hold them.
 
 **Recognition is structural, and there is one of it.**
-`onnx_genai_metadata::classify_workflow` reads a workflow once and reports two
+`nxrt_metadata::classify_workflow` reads a workflow once and reports two
 nested layers: layer 1 (`is_single_decoder`) asks whether the workflow executes
 exactly one ONNX graph whose declared port `roles` make it a decoder — it
 consumes the autoregressive sequence and either produces logits or owns

@@ -2,7 +2,7 @@
 
 The Native CPU model front door opens a regular immutable GGUF source and builds
 an executable typed graph with canonical inference metadata in memory. Shared
-Rust builders live in `onnx-genai-mobius`; GGUF is an input frontend. This path
+Rust builders live in `nxrt-mobius`; GGUF is an input frontend. This path
 uses neither a generated ONNX file nor a writable conversion-cache directory.
 Ordinary ONNX/package resolution retains its existing confinement rules.
 
@@ -22,7 +22,7 @@ before source admission, without silently selecting CPU.
 ## Resources
 
 ```sh
-onnx-genai serve /read-only/models/model.gguf --backend native --device cpu \
+nxrt serve /read-only/models/model.gguf --backend native --device cpu \
   --host-ram-limit 1GiB
 ```
 
@@ -234,8 +234,8 @@ via three controls:
   bare-metal hosts also pin imported `NoCopy` weight slabs via
   `MTLResidencySet`).
 - `NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR` (default
-  `$XDG_CACHE_HOME/onnx-genai/metal-pipelines` or
-  `~/.cache/onnx-genai/metal-pipelines`, or `NSCachesDirectory` on iOS; set to
+  `$XDG_CACHE_HOME/nxrt/metal-pipelines` or
+  `~/.cache/nxrt/metal-pipelines`, or `NSCachesDirectory` on iOS; set to
   `0`, `off`, `none`, or empty to disable): persistent on-disk
   `MTLBinaryArchive` compute-pipeline cache keyed by Metal device, OS build,
   and Metal language version. Stored in a private user-owned `0700` directory

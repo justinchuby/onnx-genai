@@ -222,7 +222,7 @@ fn cache_dir() -> Option<&'static Path> {
         }
         let dir = match std::env::var_os("ONNX_GENAI_KERNEL_CACHE_DIR") {
             Some(dir) => PathBuf::from(dir),
-            None => base_cache_dir()?.join("onnx-genai").join("nvrtc"),
+            None => base_cache_dir()?.join("nxrt").join("nvrtc"),
         };
         std::fs::create_dir_all(&dir).ok()?;
         Some(dir)

@@ -4,7 +4,7 @@ Build and run the committed four-model greedy-decode regression:
 
 ```bash
 source .cudaenv.sh
-cargo build --release -p onnx-genai-bench \
+cargo build --release -p nxrt-bench \
   --features native-cuda --bin profile_native
 python3 scripts/check_native_ort_parity.py --gpu 0
 ```

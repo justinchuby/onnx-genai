@@ -127,7 +127,7 @@ class DistributionTests(unittest.TestCase):
         # https://github.com/PyO3/maturin/blob/v1.14.1/src/pyproject_toml.rs#L52-L81
         for package, module in [
             ("onnx-runtime-python", "nxrt"),
-            ("onnx-genai-cli", "onnx_genai_server"),
+            ("nxrt-cli", "nxrt_server"),
         ]:
             project = tomllib.loads(
                 (ROOT / "crates" / package / "pyproject.toml").read_text()

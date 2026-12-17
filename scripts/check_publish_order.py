@@ -32,7 +32,7 @@ WORKFLOW = ROOT / ".github/workflows/publish.yml"
 # from Cargo metadata and do not need to be repeated here.
 EXCLUDED_PUBLISHABLE_PACKAGES = frozenset(
     {
-        "onnx-genai-capi",
+        "nxrt-capi",
         "onnx-runtime-ep-cpu-plugin",
         "onnx-runtime-ep-cuda-plugin",
         "onnx-runtime-ep-plugin",

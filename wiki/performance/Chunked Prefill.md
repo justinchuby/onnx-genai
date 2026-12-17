@@ -105,7 +105,7 @@ runtime_configurable:
 ```
 
 在本仓库里,`NativeDecodeSession::set_prefill_chunk_size` 读取它,
-`decode_argmax`(`crates/onnx-genai-engine/src/native_decode/backend.rs`)在 prompt
+`decode_argmax`(`crates/nxrt-engine/src/native_decode/backend.rs`)在 prompt
 长于一块时用 `token_ids.chunks(chunk)` 切开。
 
 ## 三、分块留下的窟窿
@@ -146,7 +146,7 @@ Cache 本身有自我约束:每个节点只保留最近的若干个 variant,其�
 序列长度,而是按固定容量跑,把真实长度放在旁边带着。Prefill 完全可以照做:
 **按取整后的宽度跑,把真实行数放在旁边带着。**
 
-`prefill_query_width`(在 `crates/onnx-genai-engine/src/native_decode/cuda_policy.rs`)
+`prefill_query_width`(在 `crates/nxrt-engine/src/native_decode/cuda_policy.rs`)
 把一次前向的行数向上取整到块宽以下的三个等距档位 —— 块宽 512 时是
 `{171, 342, 512}`。多出来的行用重复最后一个真实 token 填满,任何随请求送进来的
 per-token 端口(`inputs_embeds`,以及其他形如 `[1, rows, …]` 的张量)按同样方式加宽。

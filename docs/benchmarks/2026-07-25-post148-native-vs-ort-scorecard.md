@@ -104,11 +104,11 @@ controlled A/B, but the exact-commit A/B above is the attribution authority.
 ## Reproduction
 
 ```bash
-source /home/justinchu/onnx-genai/.cudaenv.sh
+source /home/justinchu/nxrt/.cudaenv.sh
 cd /home/justinchu/wt-hicks-sweep
 
 CARGO_TARGET_DIR=target/post148 cargo build --release \
-  -p onnx-genai-bench --features bench-native,bench-ort,cuda \
+  -p nxrt-bench --features bench-native,bench-ort,cuda \
   --bin profile_native
 
 BIN=target/post148/release/profile_native

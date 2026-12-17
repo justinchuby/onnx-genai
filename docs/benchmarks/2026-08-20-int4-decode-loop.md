@@ -1,10 +1,10 @@
 # int4 decode (`m = 1`) through the prefill GEBP — decode-loop A/B
 
-Closes [#1565](https://github.com/justinchuby/onnx-genai/issues/1565).
+Closes [#1565](https://github.com/justinchuby/nxrt/issues/1565).
 
 ## The question
 
-[#1563](https://github.com/justinchuby/onnx-genai/pull/1563) measured GEBP 2.51x/4.62x faster than
+[#1563](https://github.com/justinchuby/nxrt/pull/1563) measured GEBP 2.51x/4.62x faster than
 the incumbent at `m = 1` for 16-element blocks, and then deliberately set
 `INT4_PREFILL_GEBP_MIN_ROWS_UNBLOCKED = 2` anyway — refusing its own measurement. The reason: the
 number came from `int4_prefill_route_ab.rs`, a **single-op prefill** bench. GEBP returns before

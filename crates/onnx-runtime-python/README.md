@@ -290,7 +290,7 @@ cd onnx-tests
 pip install -e .            # + hypothesis, spox
 
 # point the suite at nxrt (adapter is in this crate's tests/ dir)
-export PYTHONPATH=/path/to/onnx-genai/crates/onnx-runtime-python/tests
+export PYTHONPATH=/path/to/nxrt/crates/onnx-runtime-python/tests
 RUN_CANDIDATE=nxrt_runtime.run_nxrt pytest tests/ -q
 ```
 
@@ -334,7 +334,7 @@ recursive calls fail fast rather than queuing or deadlocking. Result text and
 token IDs retain their Rust owners until explicitly converted for Python.
 
 `nxrt.genai` is the canonical generation API; the independent
-`onnx-genai-server` wheel continues to provide the `onnx-genai` CLI and server.
+`nxrt-server` wheel continues to provide the `nxrt` CLI and server.
 The `ort`, `ort-cuda`, and `mlx` extras install optional reference/plugin packages.
 Reference CUDA additionally requires a build with the `ort-cuda` Cargo feature;
 Native CUDA wheels select `cuda`. Library paths/backend selection are explicit

@@ -78,7 +78,7 @@ const DENSE_FOLD_PASS_ELEMS: usize = 512 * 1024;
 /// Correctness-wise this bound is deliberately generous. It has no *load-time
 /// cost* budget attached: `"basic"` optimization (this pass plus dead-node
 /// elimination) now runs unconditionally on the production native-decode load
-/// path (`onnx-genai-engine::native_decode::{load,proposer}`), so a real
+/// path (`nxrt-engine::native_decode::{load,proposer}`), so a real
 /// (non-tiny) model with a long `Reshape`/`Transpose` weight-relayout chain
 /// over large expert tensors folds every time that model loads, not just
 /// once. That is a legitimate follow-up (a byte/time budget, or scoping the

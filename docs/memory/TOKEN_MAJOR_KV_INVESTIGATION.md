@@ -170,7 +170,7 @@ What must change to make token-major a production layout:
 
 1. **`KvLayout` becomes a stride descriptor, not a third enum variant — side with
    #783.** Today `KvLayout::{HeadMajorBnsh, SeqMajorBsnh}`
-   (`crates/onnx-genai-metadata/src/schema/model_io.rs`) is a two-value enum that
+   (`crates/nxrt-metadata/src/schema/model_io.rs`) is a two-value enum that
    maps to a `kv_layout` GQA attribute (`0`/`1`). A third `TokenMajorAllLayers`
    variant would work but is brittle: token-major is not "another BNSH/BSNH
    permutation", it collapses the per-(layer,side) buffer boundary that both
@@ -183,7 +183,7 @@ What must change to make token-major a production layout:
    layout — only different stride constants. A bare third enum variant would force
    a third hand-written index path into every kernel in the inventory below.
 2. **KV bindings become sub-ranges of one reservation.** Today each layer's K and
-   V are separate allocations. `crates/onnx-genai-engine/src/engine/model_io.rs`
+   V are separate allocations. `crates/nxrt-engine/src/engine/model_io.rs`
    declares `key_cache_*` / `value_cache_*` as **per-layer positionally-paired
    vectors**, and downstream code (host-mirror/seed, spill, kernel bindings)
    indexes them per layer. **Per-layer bindings must survive as *views into* the

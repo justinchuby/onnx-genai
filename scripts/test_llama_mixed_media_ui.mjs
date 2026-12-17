@@ -12,7 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { unusedPort, waitForServer, executionSnapshot } from './test_llama_chat.mjs';
 
 const root = process.cwd();
-const binary = await realpath(resolve(process.argv[3] ?? 'target/debug/onnx-genai'));
+const binary = await realpath(resolve(process.argv[3] ?? 'target/debug/nxrt'));
 assert(process.argv[4], 'Pass an external receipt path after the Playwright module and CLI binary');
 const receiptPath = resolve(process.argv[4]);
 for (const output of [receiptPath, ...(process.argv[5] ? [resolve(process.argv[5])] : [])]) {
@@ -27,7 +27,7 @@ const source = { head: git('rev-parse', 'HEAD'), tree: git('rev-parse', 'HEAD^{t
 const fixture = resolve('tests/fixtures/onnx_genai_workflows/mixed_media_decoder');
 const proof = { status: 'running', source, binary: { path: binary, sha256: hash(await readFile(binary)) }, fixture: {}, cases: [] };
 for (const name of ['model.onnx.textproto', 'inference_metadata.yaml', 'tokenizer.json', 'tokenizer_config.json', 'transcription_config.json', 'policies/kv_initializer.onnx.textproto', 'policies/sequence_inputs.onnx.textproto']) proof.fixture[name] = hash(await readFile(resolve(fixture, name)));
-const assets = resolve('crates/onnx-genai-server/vendor/llama-chat');
+const assets = resolve('crates/nxrt-server/vendor/llama-chat');
 const manifest = JSON.parse(await readFile(resolve(assets, 'SHA256SUMS.json'), 'utf8'));
 for (const [name, expected] of Object.entries(manifest)) assert.equal(hash(await readFile(resolve(assets, 'assets', name))), expected, `official asset changed: ${name}`);
 proof.officialUi = JSON.parse(await readFile(resolve(assets, 'PROVENANCE.json'), 'utf8'));

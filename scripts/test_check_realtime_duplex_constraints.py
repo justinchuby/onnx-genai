@@ -19,14 +19,14 @@ class SourceBindingTests(unittest.TestCase):
         self.tree.mkdir()
         for name in [
             "Cargo.toml", "Cargo.lock",
-            "crates/onnx-genai-server/Cargo.toml",
-            "crates/onnx-genai-engine/Cargo.toml",
-            "crates/onnx-genai-server/src/realtime.rs",
-            "crates/onnx-genai-server/src/realtime/tools.rs",
-            "crates/onnx-genai-server/src/realtime/websocket.rs",
-            "crates/onnx-genai-engine/src/realtime.rs",
-            "crates/onnx-genai-engine/src/byte_grammar.rs",
-            "crates/onnx-genai-engine/src/other.rs",
+            "crates/nxrt-server/Cargo.toml",
+            "crates/nxrt-engine/Cargo.toml",
+            "crates/nxrt-server/src/realtime.rs",
+            "crates/nxrt-server/src/realtime/tools.rs",
+            "crates/nxrt-server/src/realtime/websocket.rs",
+            "crates/nxrt-engine/src/realtime.rs",
+            "crates/nxrt-engine/src/byte_grammar.rs",
+            "crates/nxrt-engine/src/other.rs",
         ]:
             path = self.tree / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -48,10 +48,10 @@ class SourceBindingTests(unittest.TestCase):
     def test_clean_tree_binds_all_tracked_source_and_rejects_dirty_or_new_files(self):
         initial = self.snapshot()
         self.assertIn("Cargo.lock", initial["source_sha256"])
-        self.assertIn("crates/onnx-genai-engine/Cargo.toml", initial["source_sha256"])
+        self.assertIn("crates/nxrt-engine/Cargo.toml", initial["source_sha256"])
         # An engine file outside the explicit digest list is still bound by the
         # clean tree hash. Dirty changes reject; committing changes differs.
-        other = self.tree / "crates/onnx-genai-engine/src/other.rs"
+        other = self.tree / "crates/nxrt-engine/src/other.rs"
         other.write_text("changed\n")
         with self.assertRaisesRegex(ValueError, "clean worktree"):
             self.snapshot()
@@ -97,7 +97,7 @@ class SourceBindingTests(unittest.TestCase):
 
     def test_mutation_during_command_refuses_verified_evidence(self):
         import sys
-        source = self.tree / "crates/onnx-genai-engine/src/other.rs"
+        source = self.tree / "crates/nxrt-engine/src/other.rs"
         for change in ["source", "config", "environment"]:
             with self.subTest(change=change):
                 def process(command, change=change, **kwargs):

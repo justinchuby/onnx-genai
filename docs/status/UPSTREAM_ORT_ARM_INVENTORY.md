@@ -15,7 +15,7 @@
 
 ---
 
-## 1. Our ARM-Specific Work (onnx-genai)
+## 1. Our ARM-Specific Work (nxrt)
 
 We have **genuine, non-trivial NEON intrinsics** in our Rust CPU EP — this is not merely "portable code that compiles on ARM." Key files (all under `crates/onnx-runtime-ep-cpu/src/kernels/`):
 
@@ -33,7 +33,7 @@ We have **genuine, non-trivial NEON intrinsics** in our Rust CPU EP — this is 
 
 Supporting infrastructure:
 - `crates/onnx-runtime-cpuinfo/src/lib.rs`: NEON/SVE/SVE2/dotprod/fp16_arith detection via cpuinfo (lines 115–200)
-- `crates/onnx-genai-ort/src/session/env_config.rs`: Windows ARM64 concurrency tuning (line 130+)
+- `crates/nxrt-ort/src/session/env_config.rs`: Windows ARM64 concurrency tuning (line 130+)
 - `crates/mlas-sys/build.rs`: ARM64 cross-compilation support
 
 **However**: All of this is **Rust code using `std::arch::aarch64`**, not C/C++. Upstream ORT's MLAS is C++ with hand-written NEON intrinsics and assembly. Our Rust implementations are **not directly portable** — upstreaming would require a complete rewrite in C++, which is not "upstreaming our work" but "writing new C++ kernels inspired by our Rust ones."
@@ -172,7 +172,7 @@ This is an honest "ARM is already well covered upstream" conclusion, and is a ge
 
 ## Appendix: Methodology
 
-- **Verified**: All file references checked against actual files in upstream worktree (`/workspace/upstream/ort-cuda`) and our repo (`/workspace/dev/onnx-genai`). SIMD macro/intrinsic presence confirmed with grep.
+- **Verified**: All file references checked against actual files in upstream worktree (`/workspace/upstream/ort-cuda`) and our repo (`/workspace/dev/nxrt`). SIMD macro/intrinsic presence confirmed with grep.
 - **Verified**: In-flight PRs checked via GitHub search against `microsoft/onnxruntime`.
 - **Verified**: Issue #29076 (SiLU/Swish) and #29613 (flash attention ARM) confirmed via GitHub search.
 - **Unverified**: Whether Q4GEMM is truly legacy vs. actively used — inferred from the existence of the newer NxBit GEMM infrastructure.

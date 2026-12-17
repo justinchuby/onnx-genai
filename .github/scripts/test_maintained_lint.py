@@ -210,10 +210,10 @@ class DiagnosticContract(unittest.TestCase):
 
 class CargoRouting(unittest.TestCase):
     def test_other_primaries_keep_literal_deny_and_full_entry_has_no_skip(self):
-        command = ["cargo", "clippy", "-p", PACKAGES[0], "-p", "onnx-genai-engine", "--", "-D", "warnings"]
+        command = ["cargo", "clippy", "-p", PACKAGES[0], "-p", "nxrt-engine", "--", "-D", "warnings"]
         result, routed = entry.strict_remaining(command)
         self.assertEqual(routed, [PACKAGES[0]])
-        self.assertIn("onnx-genai-engine", result)
+        self.assertIn("nxrt-engine", result)
         self.assertNotIn(PACKAGES[0], result)
         self.assertEqual(result[-3:], ["--", "-D", "warnings"])
         self.assertIn("--no-deps", result)
@@ -256,7 +256,7 @@ class CargoRouting(unittest.TestCase):
         self.assertNotIn("cap-lints", json.dumps(raw))
 
     def test_native_default_deny_is_collected_without_allow_or_strict_mutation(self):
-        strict = ["cargo", "clippy", "-p", "onnx-genai-engine", "--", "-D", "warnings"]
+        strict = ["cargo", "clippy", "-p", "nxrt-engine", "--", "-D", "warnings"]
         original = strict.copy()
         raw = entry.collection_command(strict)
         self.assertEqual(strict, original)
@@ -742,11 +742,11 @@ class MiniJinjaTypedPairPolicy(unittest.TestCase):
     def graph(self, root):
         version="0.1.0-dev.6"
         def entry(name): return {"name":name,"version":version,"source":None,"manifest_path":str(root/"crates"/name/"Cargo.toml"),"dependencies":[]}
-        core=entry("onnx-genai-minijinja");contrib=entry("onnx-genai-minijinja-contrib");ort=entry("onnx-genai-ort");owner=entry("onnx-genai-model-io")
+        core=entry("onnx-genai-minijinja");contrib=entry("onnx-genai-minijinja-contrib");ort=entry("nxrt-ort");owner=entry("nxrt-model-io")
         def edge(target,alias,kind=None): return {"name":target["name"],"rename":alias,"kind":kind,"path":str(Path(target["manifest_path"]).parent),"source":None,"req":"="+version}
         contrib["dependencies"]=[edge(core,"minijinja"),edge(core,"minijinja","dev")]
         owner["dependencies"]=[edge(core,"minijinja"),edge(contrib,"minijinja-contrib")]
-        ort["dependencies"]=[edge(owner,"onnx-genai-model-io")]
+        ort["dependencies"]=[edge(owner,"nxrt-model-io")]
         return {"packages":[core,contrib,ort,owner]}
     def test_exact_current_and_original_pair_share_each_own_canonical_type(self):
         for root in (Path('/current'),Path('/original')):
@@ -755,7 +755,7 @@ class MiniJinjaTypedPairPolicy(unittest.TestCase):
     def test_model_io_owns_templates_without_requiring_the_optional_ort_adapter(self):
         root = Path('/current')
         graph = self.graph(root)
-        graph['packages'] = [p for p in graph['packages'] if p['name'] != 'onnx-genai-ort']
+        graph['packages'] = [p for p in graph['packages'] if p['name'] != 'nxrt-ort']
         validate_minijinja_pair(graph, root)
 
     def test_foreign_dev_source_registry_alias_or_second_implementation_refuses(self):
@@ -785,10 +785,10 @@ class MiniJinjaTypedPairPolicy(unittest.TestCase):
         with self.assertRaisesRegex(ProvenanceError,'new or modified'):
             diagnostic_signature(warning(),lambda _:('onnx-genai-minijinja','src/value/object.rs'),lambda *_:{},lambda *_:())
     def test_new_pair_routing_keeps_literal_deny_for_every_other_primary(self):
-        command=['cargo','clippy','-p','onnx-genai-minijinja','-p','onnx-genai-minijinja-contrib','-p','onnx-genai-ort','--','-Dwarnings']
+        command=['cargo','clippy','-p','onnx-genai-minijinja','-p','onnx-genai-minijinja-contrib','-p','nxrt-ort','--','-Dwarnings']
         strict,routed=entry.strict_remaining(command)
         self.assertEqual(routed,['onnx-genai-minijinja','onnx-genai-minijinja-contrib'])
-        self.assertIn('onnx-genai-ort',strict);self.assertEqual(strict[-1],'-Dwarnings')
+        self.assertIn('nxrt-ort',strict);self.assertEqual(strict[-1],'-Dwarnings')
 
 
 if __name__ == "__main__":

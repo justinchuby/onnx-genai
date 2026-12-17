@@ -11,9 +11,9 @@ error-message requirements apply to every failure path.
 Most library crates expose a crate-specific error enum derived with
 [`thiserror::Error`](https://docs.rs/thiserror):
 
-- `onnx-genai-ort` defines `OrtError` and `pub type Result<T> =
+- `nxrt-ort` defines `OrtError` and `pub type Result<T> =
   std::result::Result<T, OrtError>` in
-  [`crates/onnx-genai-ort/src/error.rs`](../../crates/onnx-genai-ort/src/error.rs).
+  [`crates/nxrt-ort/src/error.rs`](../../crates/nxrt-ort/src/error.rs).
 - `onnx-runtime-session` keeps `SessionError` and its `Result<T>` alias in its
   private `error` module in
   [`crates/onnx-runtime-session/src/lib.rs`](../../crates/onnx-runtime-session/src/lib.rs).
@@ -29,7 +29,7 @@ them.
 This is a predominant pattern, not a universal rule. Some code uses
 `anyhow::Result` for orchestration and application-style paths; for example,
 the native decode shared-KV helper adds context with `with_context` in
-[`crates/onnx-genai-engine/src/native_decode/mod.rs`](../../crates/onnx-genai-engine/src/native_decode/mod.rs).
+[`crates/nxrt-engine/src/native_decode/mod.rs`](../../crates/nxrt-engine/src/native_decode/mod.rs).
 Do not introduce a public enum merely to wrap an internal one-off operation.
 
 ### Preserve causes and useful context
@@ -39,11 +39,11 @@ Do not introduce a public enum merely to wrap an internal one-off operation.
   loader, EP, IR, optimizer, and shape-inference errors in
   [`crates/onnx-runtime-session/src/lib.rs`](../../crates/onnx-runtime-session/src/lib.rs).
   `OrtError::Io(#[from] std::io::Error)` is a smaller example in
-  [`crates/onnx-genai-ort/src/error.rs`](../../crates/onnx-genai-ort/src/error.rs).
+  [`crates/nxrt-ort/src/error.rs`](../../crates/nxrt-ort/src/error.rs).
 - Add a variant or `map_err` context when crossing an operation boundary. The
   ORT shared-batch path maps failures to messages such as
   `bind input_ids '{name}'` in
-  [`crates/onnx-genai-ort/src/decode/shared_batch.rs`](../../crates/onnx-genai-ort/src/decode/shared_batch.rs).
+  [`crates/nxrt-ort/src/decode/shared_batch.rs`](../../crates/nxrt-ort/src/decode/shared_batch.rs).
 - Make displays actionable. Loader errors commonly state what failed, why, and
   how to fix it; see `NodeVersionNotRepresentable` and model-validation
   variants in
@@ -65,9 +65,9 @@ Recent decode and tensor paths illustrate the rule:
 
 - Decode validation turns absent cache state and capture graph IDs into
   `OrtError`/`CapturedStepError` with `ok_or_else`, rather than panicking, in
-  [`crates/onnx-genai-ort/src/decode/dynamic.rs`](../../crates/onnx-genai-ort/src/decode/dynamic.rs).
+  [`crates/nxrt-ort/src/decode/dynamic.rs`](../../crates/nxrt-ort/src/decode/dynamic.rs).
 - Decode byte-slice conversions use `map_err(|_| anyhow::anyhow!(...))?` in
-  [`crates/onnx-genai-engine/src/native_decode/cuda.rs`](../../crates/onnx-genai-engine/src/native_decode/cuda.rs).
+  [`crates/nxrt-engine/src/native_decode/cuda.rs`](../../crates/nxrt-engine/src/native_decode/cuda.rs).
 - `Tensor::try_clone` reports shape, allocation, and tensor-creation failures;
   callers in fallible control flow should choose it over `Clone`. See
   [`crates/onnx-runtime-session/src/tensor.rs`](../../crates/onnx-runtime-session/src/tensor.rs).
@@ -97,23 +97,23 @@ pins `tracing` and `tracing-subscriber` in `Cargo.toml`. The server, router, and
 CLI install `tracing_subscriber::fmt()` with an `EnvFilter` whose default is
 `info`; see:
 
-- [`crates/onnx-genai-server/src/main.rs`](../../crates/onnx-genai-server/src/main.rs)
-- [`crates/onnx-genai-router/src/main.rs`](../../crates/onnx-genai-router/src/main.rs)
-- [`crates/onnx-genai-cli/src/lib.rs`](../../crates/onnx-genai-cli/src/lib.rs)
+- [`crates/nxrt-server/src/main.rs`](../../crates/nxrt-server/src/main.rs)
+- [`crates/nxrt-router/src/main.rs`](../../crates/nxrt-router/src/main.rs)
+- [`crates/nxrt-cli/src/lib.rs`](../../crates/nxrt-cli/src/lib.rs)
 
 Use a stable human-readable event message plus structured fields. Existing
 calls use fields such as `error = %err`, `node = %id`, `chunk_hits = ...`, and
 `model = ...`; see the server's registry failure in
-[`crates/onnx-genai-server/src/routes/mod.rs`](../../crates/onnx-genai-server/src/routes/mod.rs)
+[`crates/nxrt-server/src/routes/mod.rs`](../../crates/nxrt-server/src/routes/mod.rs)
 and connector diagnostics in
-[`crates/onnx-genai-engine/src/connector_bridge.rs`](../../crates/onnx-genai-engine/src/connector_bridge.rs).
+[`crates/nxrt-engine/src/connector_bridge.rs`](../../crates/nxrt-engine/src/connector_bridge.rs).
 The inspected calls rely on the default module target; no project-wide custom
 `target:` naming convention is established.
 
 Use a span for a request or operation that has correlated fields over time. The
 server wraps each request in `tracing::info_span!("http.request", ...)`, then
 records `status` and `latency_ms` on completion in
-[`crates/onnx-genai-server/src/lib.rs`](../../crates/onnx-genai-server/src/lib.rs).
+[`crates/nxrt-server/src/lib.rs`](../../crates/nxrt-server/src/lib.rs).
 
 ### Levels seen in the code
 

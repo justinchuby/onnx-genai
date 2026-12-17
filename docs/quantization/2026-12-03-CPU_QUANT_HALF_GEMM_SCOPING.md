@@ -67,7 +67,7 @@ representation project.
 The evidence shows that CPU-relevant LLM exports do emit this op.  The
 quantized GLM-5.2 engine E2E fixture says block-32 asymmetric int4 projections
 and expert MLPs emit `com.microsoft::MatMulNBits`
-(`crates/onnx-genai-engine/tests/glm_tiny_quant_e2e.rs:1-18`), and progress
+(`crates/nxrt-engine/tests/glm_tiny_quant_e2e.rs:1-18`), and progress
 records 34 such nodes in the GLM graph
 (`docs/status/PROGRESS.md:39-44`).  Fused GLM/DeepSeek expert exports can instead
 emit `QMoE` (`docs/status/PROGRESS.md:32-35`), so SQNBitGemm is primarily the dense
@@ -76,7 +76,7 @@ projection and unfused-expert lever, not a QMoE replacement.
 The checked-in engine/config layer recognizes Qwen architecture metadata and
 f16/bf16 KV dtypes (`crates/onnx-genai-genai-config/src/lib.rs:51-79`,
 `237-244`), and an existing Qwen2.5 int4 CPU-versus-CUDA smoke loads an
-int4 ONNX model (`crates/onnx-genai-engine/src/native_decode.rs:1004-1024`).
+int4 ONNX model (`crates/nxrt-engine/src/native_decode.rs:1004-1024`).
 This tree has no checked-in real Gemma/Qwen/DeepSeek/GLM ONNX artifact from
 which to generalize every export.  The affirmative model-format evidence is
 GLM int4 (and the Qwen int4 smoke); the fp32 DeepSeek synthetic E2E in

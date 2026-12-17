@@ -916,7 +916,7 @@ fn register_ops(ops: &Bound<'_, PyModule>) -> PyResult<()> {
 ## 12. Crate & Directory Structure
 
 ```
-onnx-genai/
+nxrt/
 ├── crates/
 │   ├── onnx-runtime-eager/              # Eager execution engine
 │   │   ├── Cargo.toml

@@ -11,7 +11,7 @@
 //! double-free; and ownership transfer (`Detach`) is atomic and never releases
 //! a lease. Detaching the user-visible handle does not release either lease.
 //!
-//! # Discipline (mirrors `onnx-genai-scheduler::pressure`)
+//! # Discipline (mirrors `nxrt-scheduler::pressure`)
 //!
 //! * A single authoritative [`std::sync::Mutex`] guards all registry state.
 //! * Every linearization point emits exactly one [`ProtocolTraceEvent`] at the

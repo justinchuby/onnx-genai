@@ -928,8 +928,8 @@ Not measurable on this host, and therefore **not claimed anywhere**:
 > with `--native-threads` / `--ort-intra-threads` flags. No such binary exists,
 > and `git log` finds no commit that ever added or removed one, so the numbers
 > above cannot be reproduced as written. The closest surviving native-vs-ORT
-> harness is `onnx-genai-bench --bin compare`; see
-> [`crates/onnx-genai-bench/README.md`](../../crates/onnx-genai-bench/README.md).
+> harness is `nxrt-bench --bin compare`; see
+> [`crates/nxrt-bench/README.md`](../../crates/nxrt-bench/README.md).
 
 `native/ort` in the result line is the ratio quoted here; `parity` must read `PASS`.
 
@@ -972,7 +972,7 @@ which is a native-vs-native comparison rather than a ratio against ORT:
 
 ```sh
 python3 scripts/ort_ab/gen_f16_gemv.py --out <models>
-cargo build --release -p onnx-genai-bench --features bench-native \
+cargo build --release -p nxrt-bench --features bench-native \
   --bin bench_generic --bin roofline_bandwidth
 ./target/release/roofline_bandwidth --threads 1,2,4,8,16,32 --mib 1024 --seconds 3
 python3 scripts/ort_ab/ab.py --native-only --null-control \

@@ -186,7 +186,7 @@ def validate(path: Path, root: Path) -> dict:
             distribution = BytesParser().parsebytes(files[metadata[0]])["Name"]
             modules = {
                 "nxrt": "nxrt",
-                "onnx-genai-server": "onnx_genai_server",
+                "nxrt-server": "nxrt_server",
             }
             if distribution not in modules:
                 raise ValueError(

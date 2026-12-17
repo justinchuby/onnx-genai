@@ -55,8 +55,8 @@ See [`docs/execution/EAGER.md` §1](docs/execution/EAGER.md#1-design-principles)
 
 **Public names are consistent across each ecosystem.**
 
-- Product, CLI, and Python package: `nxrt`; C ABI symbols: `nxrt_*`.
-- Runtime Rust crates: `onnx-runtime-*`; GenAI-stack Rust crates: `onnx-genai-*`.
+- Product, CLI, and Python packages: `nxrt` / `nxrt-server`; C ABI symbols: `nxrt_*`.
+- Runtime Rust crates: `onnx-runtime-*`; GenAI-stack Rust crates: `nxrt` / `nxrt-*` (with maintained upstream forks under `onnx-genai-*`).
 - Do not reintroduce legacy `ort2_*` public symbols.
 
 See [`docs/architecture/CRATE_RESERVATION.md`](docs/architecture/CRATE_RESERVATION.md).
@@ -69,7 +69,7 @@ See [`docs/architecture/CRATE_RESERVATION.md`](docs/architecture/CRATE_RESERVATI
 - **Surfaces stay thin:** HTTP servers, CLIs, C ABIs, and language bindings handle transport, auth, and request/response mapping. Media codecs, model-hub caching, tool/reasoning protocol parsing, and inference policy live in shared core crates so every surface behaves identically.
 - **Runtime stays product-agnostic:** General runtime crates express graph semantics, tensor layouts, state aliasing, and hardware capabilities—never GenAI product policies or upward production dependencies on application crates.
 - **Move shared logic down, never sideways or up:** Production dependencies flow strictly downward (`surfaces → engine → genai policy → session → ep-* → ep-api → graph/IR → foundations`). Never add sideways dependencies between peer EPs or upward dependencies from EPs or importers back into `session`; extract shared contracts and codecs into a common lower crate instead. (Test harnesses under `[dev-dependencies]` are outside this restriction.)
-- **Localize crate boundaries:** Each crate under `crates/<name>/` keeps a local `AGENTS.md` recording its ownership, non-goals, and production dependency boundary so `RULES.md` stays concise and crate changes stay self-contained. Update `crates/<name>/AGENTS.md` whenever a crate's scope changes, and do not expand a crate past its stated scope.
+- **Localize crate boundaries:** Each non-vendored crate under `crates/<name>/` keeps a local `AGENTS.md` recording its ownership, non-goals, and production dependency boundary so `RULES.md` stays concise and crate changes stay self-contained. Update `crates/<name>/AGENTS.md` whenever a crate's scope changes, and do not expand a crate past its stated scope.
 
 ## 8. Tests track behavior and APIs
 

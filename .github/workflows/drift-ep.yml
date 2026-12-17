@@ -8,7 +8,7 @@ on:
       - ".github/scripts/test_drift_cargo_artifacts.py"
       - "Cargo.lock"
       - "Cargo.toml"
-      - "crates/onnx-genai-engine/**"
+      - "crates/nxrt-engine/**"
       - "crates/onnx-runtime-ep-api/**"
       - "crates/onnx-runtime-ep-cpu/**"
       - "crates/onnx-runtime-ep-drift-plugin/**"
@@ -126,7 +126,7 @@ jobs:
       - name: Compile the native GenAI Engine integration
         if: runner.os == 'Linux'
         run: |
-          cargo check --locked --release -p onnx-genai-engine \
+          cargo check --locked --release -p nxrt-engine \
             --no-default-features --features native-backend --lib
       - name: Check macOS Metal and plugin exports
         if: runner.os == 'macOS'
