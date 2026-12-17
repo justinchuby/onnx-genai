@@ -3826,6 +3826,16 @@ fn one_hot_rejects_invalid_axis_and_values_length() {
     let mut bad_values = inputs();
     bad_values[2] = tin(DataType::Float32, vec![c(3)]);
     assert!(try_run(&n, bad_values, 11).is_err());
+
+    // Zero depth is valid in ONNX and produces a zero-sized one-hot axis; negative depth fails.
+    let mut zero_depth = inputs();
+    zero_depth[1] = sd_int_scalar(DataType::Int64, c(0));
+    let outs = run(&n, zero_depth, 11);
+    assert_eq!(out_shape(&outs), vec![c(2), c(0)]);
+
+    let mut neg_depth = inputs();
+    neg_depth[1] = sd_int_scalar(DataType::Int64, c(-1));
+    assert!(try_run(&n, neg_depth, 11).is_err());
 }
 
 #[test]
