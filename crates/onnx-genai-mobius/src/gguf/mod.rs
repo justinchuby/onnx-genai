@@ -930,6 +930,10 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
     vec![
         ("gguf/mod.rs", include_bytes!("mod.rs")),
         ("gguf/mmproj.rs", include_bytes!("mmproj.rs")),
+        (
+            "gguf/package_functions.rs",
+            include_bytes!("package_functions.rs"),
+        ),
         ("gguf/source_values.rs", include_bytes!("source_values.rs")),
         ("gguf/gpt2.rs", include_bytes!("gpt2.rs")),
         ("gguf/gptneox.rs", include_bytes!("gptneox.rs")),
@@ -1003,6 +1007,11 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
         ("models/dense.rs", include_bytes!("../models/dense.rs")),
         ("builder.rs", include_bytes!("../builder.rs")),
         ("nn.rs", include_bytes!("../nn.rs")),
+        (
+            "nn/indexed_sparse_attention.rs",
+            include_bytes!("../nn/indexed_sparse_attention.rs"),
+        ),
+        ("nn/mamba1.rs", include_bytes!("../nn/mamba1.rs")),
         ("nn/mamba2.rs", include_bytes!("../nn/mamba2.rs")),
         ("nn/routed.rs", include_bytes!("../nn/routed.rs")),
         ("component.rs", include_bytes!("../component.rs")),
@@ -1075,3 +1084,110 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
 pub mod clip;
 
 mod qwen4exp;
+
+#[cfg(test)]
+mod compiler_identity_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+
+    fn collect_rs_files(root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
+        for entry in std::fs::read_dir(dir).expect("read mobius src directory") {
+            let path = entry.expect("read dir entry").path();
+            if path.is_dir() {
+                collect_rs_files(root, &path, out);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                let rel = path
+                    .strip_prefix(root)
+                    .expect("path under src root")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(rel);
+            }
+        }
+    }
+
+    #[test]
+    fn compiler_source_inputs_covers_all_gguf_decoder_sources() {
+        let src_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut all_sources = BTreeSet::new();
+        collect_rs_files(&src_root, &src_root, &mut all_sources);
+
+        let mut covered = BTreeSet::new();
+        for (label, bytes) in compiler_source_inputs() {
+            assert!(
+                covered.insert(label.to_owned()),
+                "duplicate compiler_source_inputs label {label:?}; remove duplicate entry"
+            );
+            let expected = std::fs::read(src_root.join(label))
+                .unwrap_or_else(|e| panic!("read src/{label}: {e}"));
+            assert_eq!(
+                bytes,
+                expected.as_slice(),
+                "compiler_source_inputs entry {label:?} embeds bytes that do not match src/{label}"
+            );
+        }
+        for (label, bytes) in crate::compiler_source_inputs() {
+            let rel = label
+                .strip_prefix("mobius/")
+                .expect("crate compiler_source_inputs labels start with mobius/");
+            assert!(
+                covered.insert(rel.to_owned()),
+                "duplicate crate compiler_source_inputs label {label:?}"
+            );
+            let expected =
+                std::fs::read(src_root.join(rel)).unwrap_or_else(|e| panic!("read src/{rel}: {e}"));
+            assert_eq!(
+                bytes,
+                expected.as_slice(),
+                "crate compiler_source_inputs entry {label:?} embeds bytes that do not match src/{rel}"
+            );
+        }
+
+        // Files outside the main text-decoder GGUF pipeline (separate sidecars,
+        // vision/audio frontends, transitional regression oracle, and unit tests).
+        const NON_TEXT_DECODER_SOURCES: &[&str] = &[
+            "gguf/audio_codec.rs",
+            "gguf/causal_audio.rs",
+            "gguf/clip.rs",
+            "gguf/depthformer.rs",
+            "gguf/dflash.rs",
+            "gguf/eagle3.rs",
+            "gguf/omni.rs",
+            "graph_recipe.rs",
+            "graph_recipe/catalog.rs",
+            "graph_recipe/gguf_facts.rs",
+            "graph_recipe/metadata.rs",
+            "graph_recipe/recipe_tests.rs",
+            "models/audio_codec.rs",
+            "models/causal_audio.rs",
+            "models/causal_stack.rs",
+            "models/clip.rs",
+            "models/dense/position_history_tests.rs",
+            "models/depthformer.rs",
+            "models/dflash2.rs",
+            "models/eagle3.rs",
+        ];
+
+        for &exempt in NON_TEXT_DECODER_SOURCES {
+            assert!(
+                all_sources.contains(exempt),
+                "stale NON_TEXT_DECODER_SOURCES entry {exempt:?}; remove deleted file from allowlist"
+            );
+            assert!(
+                !covered.contains(exempt),
+                "file {exempt:?} is in both compiler_source_inputs() and NON_TEXT_DECODER_SOURCES"
+            );
+        }
+
+        let exempt_set: BTreeSet<&str> = NON_TEXT_DECODER_SOURCES.iter().copied().collect();
+        let uncovered: Vec<&String> = all_sources
+            .iter()
+            .filter(|rel| !covered.contains(rel.as_str()) && !exempt_set.contains(rel.as_str()))
+            .collect();
+        assert!(
+            uncovered.is_empty(),
+            "GGUF decoder source file(s) missing from gguf::compiler_source_inputs(): {uncovered:?}; add them so prepared GGUF cache digests invalidate on compiler changes"
+        );
+    }
+}

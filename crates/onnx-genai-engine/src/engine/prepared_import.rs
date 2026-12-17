@@ -1094,13 +1094,39 @@ impl PreparedImport {
         {
             hash_compiler_source(&mut hash, label, bytes);
         }
-        if format == TokenizerArtifactFormat::GgufVocabulary {
-            hash_compiler_source(
-                &mut hash,
-                "model-io/gguf_vocabulary.rs",
-                include_bytes!("../../../onnx-genai-model-io/src/gguf_vocabulary.rs"),
-            );
-        }
+        hash_compiler_source(
+            &mut hash,
+            "ir/gguf_functions.rs",
+            include_bytes!("../../../onnx-runtime-ir/src/gguf_functions.rs"),
+        );
+        // Both raw GGUF vocabularies and embedded Hugging Face JSON paths invoke
+        // `gguf_vocabulary` + token-attribute/SentencePiece helpers (e.g.
+        // `generation_facts_for_json`), so always hash all three sources.
+        hash_compiler_source(
+            &mut hash,
+            "model-io/gguf_vocabulary.rs",
+            include_bytes!("../../../onnx-genai-model-io/src/gguf_vocabulary.rs"),
+        );
+        hash_compiler_source(
+            &mut hash,
+            "model-io/gguf_token_attributes.rs",
+            include_bytes!("../../../onnx-genai-model-io/src/gguf_token_attributes.rs"),
+        );
+        hash_compiler_source(
+            &mut hash,
+            "model-io/gguf_sentencepiece_asset.rs",
+            include_bytes!("../../../onnx-genai-model-io/src/gguf_sentencepiece_asset.rs"),
+        );
+        hash_compiler_source(
+            &mut hash,
+            "model-io/gguf_sentencepiece.rs",
+            include_bytes!("../../../onnx-genai-model-io/src/gguf_sentencepiece.rs"),
+        );
+        hash_compiler_source(
+            &mut hash,
+            "model-io/tokenizer_model.rs",
+            include_bytes!("../../../onnx-genai-model-io/src/tokenizer_model.rs"),
+        );
         if let Some(product) = &adapter_product {
             crate::state_identity::part(&mut hash, product.identity());
             hash_compiler_source(

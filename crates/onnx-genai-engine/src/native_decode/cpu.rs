@@ -3630,6 +3630,16 @@ impl NativeDecodeSession {
                         metadata.name
                     );
                 }
+                if let Some(binding) = self.state_bindings.get(past) {
+                    binding.validate_shape(past, tensor.dtype, &tensor.shape, total_len)?;
+                    if let Some(prior) = bindings
+                        .iter()
+                        .find(|(name, _)| *name == past)
+                        .map(|(_, tensor)| *tensor)
+                    {
+                        binding.validate_transition(past, &prior.shape, &tensor.shape)?;
+                    }
+                }
                 let rank = tensor.shape.len();
                 if let Some(ref mut map) = next_past {
                     map.insert_owned(past, tensor, rank)?;
