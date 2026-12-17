@@ -942,6 +942,116 @@ fn readable_body_edits_are_authoritative_over_extensions() {
     assert_proto_equal(&proto, &unedited);
 }
 
+#[test]
+fn readable_text_round_trip_distinguishes_absent_vs_explicit_default_scalars() {
+    let proto = ModelProto {
+        ir_version: 11,
+        opset_import: vec![
+            OperatorSetIdProto {
+                domain: String::new(),
+                version: 24,
+            },
+            OperatorSetIdProto {
+                domain: "local.test".into(),
+                version: 1,
+            },
+        ],
+        graph: Some(GraphProto {
+            name: "scalar_presence".into(),
+            input: vec![ValueInfoProto {
+                name: "X".into(),
+                r#type: Some(tensor_type(tensor_proto::DataType::Float, &[2])),
+                ..Default::default()
+            }],
+            output: vec![ValueInfoProto {
+                name: "Y".into(),
+                r#type: Some(tensor_type(tensor_proto::DataType::Float, &[2])),
+                ..Default::default()
+            }],
+            node: vec![NodeProto {
+                op_type: "Custom".into(),
+                domain: "local.test".into(),
+                input: vec!["X".into()],
+                output: vec!["Y".into()],
+                attribute: vec![
+                    AttributeProto {
+                        name: "absent_i".into(),
+                        r#type: attribute_proto::AttributeType::Int as i32,
+                        i: None,
+                        ..Default::default()
+                    },
+                    AttributeProto {
+                        name: "present_i".into(),
+                        r#type: attribute_proto::AttributeType::Int as i32,
+                        i: Some(0),
+                        ..Default::default()
+                    },
+                    AttributeProto {
+                        name: "absent_f".into(),
+                        r#type: attribute_proto::AttributeType::Float as i32,
+                        f: None,
+                        ..Default::default()
+                    },
+                    AttributeProto {
+                        name: "present_f".into(),
+                        r#type: attribute_proto::AttributeType::Float as i32,
+                        f: Some(0.0),
+                        ..Default::default()
+                    },
+                    AttributeProto {
+                        name: "absent_s".into(),
+                        r#type: attribute_proto::AttributeType::String as i32,
+                        s: None,
+                        ..Default::default()
+                    },
+                    AttributeProto {
+                        name: "present_s".into(),
+                        r#type: attribute_proto::AttributeType::String as i32,
+                        s: Some(Vec::new()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let model = Model::from_proto(proto.clone()).unwrap();
+    let text = Text::serialize(&model, &Default::default()).unwrap();
+
+    // Unchanged round-trip preserves exact absent vs explicit presence on wire.
+    let round_tripped = Text::deserialize(&text).unwrap();
+    assert_proto_equal(&proto, &round_tripped);
+    let rt_proto = round_tripped.to_proto().unwrap();
+    let rt_node = &rt_proto.graph.as_ref().unwrap().node[0];
+    assert_eq!(node_attribute(rt_node, "absent_i").i, None);
+    assert_eq!(node_attribute(rt_node, "present_i").i, Some(0));
+    assert_eq!(node_attribute(rt_node, "absent_f").f, None);
+    assert_eq!(node_attribute(rt_node, "present_f").f, Some(0.0));
+    assert_eq!(node_attribute(rt_node, "absent_s").s, None);
+    assert_eq!(node_attribute(rt_node, "present_s").s, Some(Vec::new()));
+
+    // Explicit body edits override absent presence with the edited values.
+    let edited = text
+        .replacen("absent_i = 0", "absent_i = 7", 1)
+        .replacen("absent_f = 0.0", "absent_f = 1.5", 1)
+        .replacen("absent_s = \"\"", "absent_s = \"edited\"", 1);
+    assert_ne!(edited, text);
+    let edited_proto = Text::deserialize(&edited).unwrap().to_proto().unwrap();
+    let edited_node = &edited_proto.graph.as_ref().unwrap().node[0];
+    assert_eq!(node_attribute(edited_node, "absent_i").i, Some(7));
+    assert_eq!(node_attribute(edited_node, "absent_f").f, Some(1.5));
+    assert_eq!(
+        node_attribute(edited_node, "absent_s").s,
+        Some(b"edited".to_vec())
+    );
+    assert_eq!(node_attribute(edited_node, "present_i").i, Some(0));
+    assert_eq!(node_attribute(edited_node, "present_f").f, Some(0.0));
+    assert_eq!(node_attribute(edited_node, "present_s").s, Some(Vec::new()));
+}
+
 fn node_attribute<'a>(node: &'a NodeProto, name: &str) -> &'a AttributeProto {
     node.attribute
         .iter()

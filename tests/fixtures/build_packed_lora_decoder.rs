@@ -148,7 +148,7 @@ pub fn square(root: &Path, axes: &str) -> anyhow::Result<()> {
             .attribute
             .iter()
             .find(|a| a.name == name)
-            .map(|a| a.i)
+            .and_then(|a| a.i)
             .context("fixture quantization attribute missing")
     };
     let width = usize::try_from(attribute("N")?)?;
@@ -159,7 +159,7 @@ pub fn square(root: &Path, axes: &str) -> anyhow::Result<()> {
         .iter_mut()
         .find(|a| a.name == "K")
         .unwrap()
-        .i = width as i64;
+        .i = Some(width as i64);
     let activation = graph
         .node
         .iter_mut()

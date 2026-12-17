@@ -121,6 +121,8 @@ fn parse_dims(raw: &str) -> Option<Vec<i64>> {
 }
 
 fn canonical_sorted_equal(mut canonical: FunctionProto, mut actual: FunctionProto) -> bool {
+    crate::onnx::normalize_legacy_function_attributes(&mut canonical);
+    crate::onnx::normalize_legacy_function_attributes(&mut actual);
     canonical
         .node
         .sort_unstable_by(|a, b| a.output.cmp(&b.output));
@@ -1790,5 +1792,64 @@ mod tests {
                 .verified_function_specialization(),
             None
         );
+    }
+
+    #[test]
+    fn legacy_proto3_omitted_zero_scalar_attributes_still_verify() {
+        let routed = PackedRouted {
+            gate: Format::Q4K,
+            up: None,
+            shape: [4, 64, 256],
+            skip_minus_one: true,
+        }
+        .function_typed(DataType::Float32, DataType::Float32)
+        .expect("MulMatId should build");
+
+        let mut legacy = routed.clone();
+        let mut cleared = 0usize;
+        for node in &mut legacy.node {
+            for attr in &mut node.attribute {
+                if attr.f.is_some_and(|v| v.to_bits() == 0.0_f32.to_bits()) {
+                    attr.f = None;
+                    cleared += 1;
+                }
+                if attr.i == Some(0) {
+                    attr.i = None;
+                    cleared += 1;
+                }
+            }
+        }
+        assert!(
+            cleared > 0,
+            "canonical PackedRouted template must exercise zero-valued scalar attributes"
+        );
+        assert_eq!(
+            verify_tag(&legacy),
+            Some(PACKED_ROUTED_TAG),
+            "legacy proto3 declaration with omitted zero scalar payload must still verify"
+        );
+
+        let mlp = PackedExpertMlp {
+            formats: [Format::Q4K, Format::Q4K, Format::Q6K],
+            experts: 4,
+            hidden: 256,
+            depth: 256,
+            width: 64,
+            selections: 2,
+        }
+        .function_typed(DataType::Float32, DataType::Float32)
+        .expect("PackedExpertMlp should build");
+        let mut legacy_mlp = mlp.clone();
+        for node in &mut legacy_mlp.node {
+            for attr in &mut node.attribute {
+                if attr.f.is_some_and(|v| v.to_bits() == 0.0_f32.to_bits()) {
+                    attr.f = None;
+                }
+                if attr.i == Some(0) {
+                    attr.i = None;
+                }
+            }
+        }
+        assert_eq!(verify_tag(&legacy_mlp), Some(PACKED_EXPERT_MLP_TAG));
     }
 }

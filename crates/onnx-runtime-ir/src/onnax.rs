@@ -156,6 +156,7 @@ fn matches_attribute(actual: &[AttributeProto], expected: Attr) -> bool {
     };
     let mut normalized = actual.clone();
     normalized.doc_string.clear();
+    crate::onnx::normalize_legacy_scalar_defaults(&mut normalized);
     if let Attr::Tensor(_, value) = expected
         && let Some(tensor) = &mut normalized.t
     {

@@ -1688,11 +1688,36 @@ fn rename_subgraph_refs(gp: &mut GraphProto, rename: &HashMap<String, String>) {
 
     // Captured outer values may also appear in `value_info`; update non-shadowed
     // entries alongside `node` and `output` while leaving local entries intact.
-    for vi in &mut gp.value_info {
+    // Drop entries mapped to an absent optional (`""`) and coalesce duplicate
+    // final names (e.g. when one call passes the same actual to two formals).
+    let mut coalesced: Vec<ValueInfoProto> = Vec::with_capacity(gp.value_info.len());
+    let mut seen: HashMap<String, usize> = HashMap::with_capacity(gp.value_info.len());
+    for mut vi in std::mem::take(&mut gp.value_info) {
         if let Some(new) = effective.get(vi.name.as_str()) {
             vi.name = new.clone();
         }
+        if vi.name.is_empty() {
+            continue;
+        }
+        if let Some(&idx) = seen.get(&vi.name) {
+            let existing = &mut coalesced[idx];
+            if existing.r#type.is_none() {
+                existing.r#type = vi.r#type;
+            }
+            if existing.doc_string.is_empty() {
+                existing.doc_string = vi.doc_string;
+            }
+            for prop in vi.metadata_props {
+                if !existing.metadata_props.iter().any(|p| p.key == prop.key) {
+                    existing.metadata_props.push(prop);
+                }
+            }
+        } else {
+            seen.insert(vi.name.clone(), coalesced.len());
+            coalesced.push(vi);
+        }
     }
+    gp.value_info = coalesced;
 }
 
 /// Collect every value name in use within `gp` (and its nested subgraphs):
