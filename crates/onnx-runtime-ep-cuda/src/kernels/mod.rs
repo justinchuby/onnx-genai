@@ -379,6 +379,8 @@ pub const CUDA_COVERED_OPS: &[&str] = &[
     "Pad",
     "Range",
     "RNN",
+    "GRU",
+    "LSTM",
     "ScatterND",
     "TensorScatter",
     "HannWindow",
@@ -613,7 +615,14 @@ pub fn cuda_supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [Da
         ) => linalg_ops::LINALG_FLOAT_AND_INT32_DTYPES,
         ("STFT", "") => CUDA_STFT_DTYPES,
         ("ReverseSequence", "" | "ai.onnx") => onnx_runtime_ep_api::reverse_sequence::DTYPES,
-        ("RNN", "") => onnx_runtime_ep_api::rnn::DTYPES,
+        ("RNN" | "GRU" | "LSTM", "") => onnx_runtime_ep_api::rnn::DTYPES,
+        ("Resize", "") => &[
+            DataType::Float32,
+            DataType::Float16,
+            DataType::BFloat16,
+            DataType::Float64,
+            DataType::Int64,
+        ],
         ("Unique", "") => CUDA_UNIQUE_DTYPES,
         ("NonMaxSuppression", "") => CUDA_NMS_DTYPES,
         ("Einsum", "") => CUDA_EINSUM_DTYPES,
@@ -717,8 +726,8 @@ pub fn cuda_supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [Da
         | ("NonZero", _)
         | ("Where", _)
         | ("Cast", _)
-        | ("CastLike", _)
-        | ("TopK", _) => CUDA_ALL_DTYPES,
+        | ("CastLike", _) => CUDA_ALL_DTYPES,
+        ("TopK", _) => crate::kernels::topk::TOPK_VALUE_DTYPES,
         ("EyeLike", "") => onnx_runtime_ir::eye_like::DTYPES,
         ("MeanVarianceNormalization", "") => onnx_runtime_ep_api::mean_variance_normalization::DTYPES,
         ("Range", "") => &[
@@ -1035,14 +1044,16 @@ pub(crate) fn build_cuda_registry_for_contract(
             runtime: runtime.clone(),
         }),
     );
-    for since in [14, 22] {
-        reg.register(
-            OpKey::new("RNN", "", since),
-            onnx_runtime_ep_api::WorkspacePlanning::Metadata,
-            Box::new(rnn::Factory {
-                runtime: runtime.clone(),
-            }),
-        );
+    for op in ["RNN", "GRU", "LSTM"] {
+        for since in [14, 22] {
+            reg.register(
+                OpKey::new(op, "", since),
+                onnx_runtime_ep_api::WorkspacePlanning::Metadata,
+                Box::new(rnn::Factory {
+                    runtime: runtime.clone(),
+                }),
+            );
+        }
     }
     reg.register(
         OpKey::new("CumProd", "", 26),
@@ -2664,7 +2675,9 @@ mod tests {
             .collect();
         let expected_described: BTreeSet<_> = pairs
             .iter()
-            .filter(|(domain, op)| !(domain.is_empty() && op == "RoiAlign"))
+            .filter(|(domain, op)| {
+                !(domain.is_empty() && matches!(op.as_str(), "RoiAlign" | "MaxRoiPool"))
+            })
             .cloned()
             .collect();
         assert_eq!(expected_described, described);

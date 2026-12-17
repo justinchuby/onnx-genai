@@ -1,4 +1,5 @@
-//! Deterministic floating-point `TopK`, optimized for small router K values.
+//! Deterministic `TopK` across all ONNX float and integer value dtypes,
+//! optimized for small router K values.
 
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
@@ -11,6 +12,23 @@ use crate::error::{driver_err, not_implemented};
 use crate::runtime::{CudaRuntime, cuptr};
 
 const BLOCK: u32 = 256;
+const MAX_BLOCK_SMEM_BYTES: u64 = 48 * 1024;
+
+pub(crate) const TOPK_VALUE_DTYPES: &[DataType] = &[
+    DataType::Float16,
+    DataType::BFloat16,
+    DataType::Float32,
+    DataType::Float64,
+    DataType::Int8,
+    DataType::Int16,
+    DataType::Int32,
+    DataType::Int64,
+    DataType::Uint8,
+    DataType::Uint16,
+    DataType::Uint32,
+    DataType::Uint64,
+];
+
 const SOURCE: &str = concat!(
     r#"
 #include <cuda_bf16.h>
@@ -18,8 +36,41 @@ const SOURCE: &str = concat!(
 "#,
     include_str!("topk_order.cuh"),
     r#"
-template <typename T>
-__device__ void topk_float(
+template <typename Key, bool IsFloat>
+struct TopkCmp;
+
+template <typename Key>
+struct TopkCmp<Key, true> {
+  static __device__ __forceinline__ bool cmp(
+      Key a, Key b, long long ia, long long ib, int largest) {
+    return before_float_onnx(a, b, ia, ib, largest);
+  }
+};
+
+template <typename Key>
+struct TopkCmp<Key, false> {
+  static __device__ __forceinline__ bool cmp(
+      Key a, Key b, long long ia, long long ib, int largest) {
+    return before_int(a, b, ia, ib, largest);
+  }
+};
+
+template <typename Key, bool IsFloat>
+__device__ __forceinline__ bool topk_before(
+    Key a, Key b, long long ia, long long ib, int largest) {
+  return TopkCmp<Key, IsFloat>::cmp(a, b, ia, ib, largest);
+}
+
+template <typename Key, bool IsFloat>
+__device__ __forceinline__ bool topk_wins(
+    Key va, long long ia, Key vb, long long ib, int largest) {
+  if (ib < 0) return true;   // the incumbent is empty; anything real wins
+  if (ia < 0) return false;  // the challenger is empty; it never wins
+  return topk_before<Key, IsFloat>(va, vb, ia, ib, largest);
+}
+
+template <typename T, typename Key, bool IsFloat>
+__device__ void topk_typed(
     const T* input, T* values, long long* indices,
     unsigned long long slices, unsigned long long width,
     unsigned long long inner, unsigned long long k, int largest) {
@@ -28,7 +79,7 @@ __device__ void topk_float(
     unsigned long long outer = slice / inner, i = slice % inner;
     for (unsigned long long out = 0; out < k; ++out) {
       long long best_index = -1;
-      float best = 0.0f;
+      Key best{};
       T best_value{};
       for (unsigned long long candidate = 0; candidate < width; ++candidate) {
         bool used = false;
@@ -36,8 +87,9 @@ __device__ void topk_float(
           if (indices[(outer * k + prior) * inner + i] == (long long)candidate) used = true;
         if (used) continue;
         T raw_value = input[(outer * width + candidate) * inner + i];
-        float value = static_cast<float>(raw_value);
-        if (best_index < 0 || before(value, best, (long long)candidate, best_index, largest)) {
+        Key value = static_cast<Key>(raw_value);
+        if (best_index < 0 ||
+            topk_before<Key, IsFloat>(value, best, (long long)candidate, best_index, largest)) {
           best = value;
           best_value = raw_value;
           best_index = (long long)candidate;
@@ -51,45 +103,35 @@ __device__ void topk_float(
 }
 
 // One CUDA block cooperatively reduces a single slice, striding the width
-// across its threads and combining with the same `before` total order the
-// serial kernel uses. This is byte-identical to `topk_float` — top-k selection
-// is exact (integer-keyed comparison with a lower-index tie-break), so the
-// tree reduction picks the same winner regardless of visitation order — but it
-// turns the decode-time `slices == 1` case (which `topk_float` runs on a single
-// thread) into a full-block reduction. Dynamic shared memory holds the
-// already-picked indices (`k` longs) followed by the per-thread reduction
-// scratch (`blockDim.x` (key,index) pairs).
-__device__ __forceinline__ bool topk_wins(
-    float va, long long ia, float vb, long long ib, int largest) {
-  if (ib < 0) return true;   // the incumbent is empty; anything real wins
-  if (ia < 0) return false;  // the challenger is empty; it never wins
-  return before(va, vb, ia, ib, largest);
-}
-
-template <typename T>
-__device__ void topk_block_float(
+// across its threads and combining with the exact total order (`before` /
+// `before_int` + lower-index tie-break). Dynamic shared memory holds:
+//   picked:  long long[k]         (8-byte aligned)
+//   red_idx: long long[blockDim.x] (8-byte aligned)
+//   red_key: Key[blockDim.x]      (naturally aligned for 1/2/4/8-byte keys)
+template <typename T, typename Key, bool IsFloat>
+__device__ void topk_block_typed(
     const T* input, T* values, long long* indices,
     unsigned long long slices, unsigned long long width,
     unsigned long long inner, unsigned long long k, int largest) {
   extern __shared__ unsigned char topk_smem[];
   long long* picked = reinterpret_cast<long long*>(topk_smem);
-  float* red_key = reinterpret_cast<float*>(picked + k);
-  long long* red_idx = reinterpret_cast<long long*>(red_key + blockDim.x);
+  long long* red_idx = picked + k;
+  Key* red_key = reinterpret_cast<Key*>(red_idx + blockDim.x);
   const unsigned int tid = threadIdx.x;
   for (unsigned long long slice = blockIdx.x; slice < slices; slice += gridDim.x) {
     const unsigned long long outer = slice / inner, i = slice % inner;
     for (unsigned long long out = 0; out < k; ++out) {
       long long best_index = -1;
-      float best = 0.0f;
+      Key best{};
       for (unsigned long long candidate = tid; candidate < width;
            candidate += blockDim.x) {
         bool used = false;
         for (unsigned long long prior = 0; prior < out; ++prior)
           if (picked[prior] == (long long)candidate) used = true;
         if (used) continue;
-        const float value =
-            static_cast<float>(input[(outer * width + candidate) * inner + i]);
-        if (topk_wins(value, (long long)candidate, best, best_index, largest)) {
+        const Key value =
+            static_cast<Key>(input[(outer * width + candidate) * inner + i]);
+        if (topk_wins<Key, IsFloat>(value, (long long)candidate, best, best_index, largest)) {
           best = value;
           best_index = (long long)candidate;
         }
@@ -99,8 +141,8 @@ __device__ void topk_block_float(
       __syncthreads();
       for (unsigned int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
         if (tid < stride) {
-          if (topk_wins(red_key[tid + stride], red_idx[tid + stride], red_key[tid],
-                        red_idx[tid], largest)) {
+          if (topk_wins<Key, IsFloat>(red_key[tid + stride], red_idx[tid + stride],
+                                      red_key[tid], red_idx[tid], largest)) {
             red_key[tid] = red_key[tid + stride];
             red_idx[tid] = red_idx[tid + stride];
           }
@@ -119,49 +161,52 @@ __device__ void topk_block_float(
   }
 }
 
-extern "C" __global__ void topk_block_f32(
-    const float* input, float* values, long long* indices,
-    unsigned long long slices, unsigned long long width,
-    unsigned long long inner, unsigned long long k, int largest) {
-  topk_block_float(input, values, indices, slices, width, inner, k, largest);
+#define DEFINE_TOPK_PAIR(suffix, T, Key, IsFloat) \
+extern "C" __global__ void topk_##suffix( \
+    const T* input, T* values, long long* indices, \
+    unsigned long long slices, unsigned long long width, \
+    unsigned long long inner, unsigned long long k, int largest) { \
+  topk_typed<T, Key, IsFloat>(input, values, indices, slices, width, inner, k, largest); \
+} \
+extern "C" __global__ void topk_block_##suffix( \
+    const T* input, T* values, long long* indices, \
+    unsigned long long slices, unsigned long long width, \
+    unsigned long long inner, unsigned long long k, int largest) { \
+  topk_block_typed<T, Key, IsFloat>(input, values, indices, slices, width, inner, k, largest); \
 }
 
-extern "C" __global__ void topk_block_f16(
-    const __half* input, __half* values, long long* indices,
-    unsigned long long slices, unsigned long long width,
-    unsigned long long inner, unsigned long long k, int largest) {
-  topk_block_float(input, values, indices, slices, width, inner, k, largest);
-}
-
-extern "C" __global__ void topk_block_bf16(
-    const __nv_bfloat16* input, __nv_bfloat16* values, long long* indices,
-    unsigned long long slices, unsigned long long width,
-    unsigned long long inner, unsigned long long k, int largest) {
-  topk_block_float(input, values, indices, slices, width, inner, k, largest);
-}
-
-extern "C" __global__ void topk_f32(
-    const float* input, float* values, long long* indices,
-    unsigned long long slices, unsigned long long width,
-    unsigned long long inner, unsigned long long k, int largest) {
-  topk_float(input, values, indices, slices, width, inner, k, largest);
-}
-
-extern "C" __global__ void topk_f16(
-    const __half* input, __half* values, long long* indices,
-    unsigned long long slices, unsigned long long width,
-    unsigned long long inner, unsigned long long k, int largest) {
-  topk_float(input, values, indices, slices, width, inner, k, largest);
-}
-
-extern "C" __global__ void topk_bf16(
-    const __nv_bfloat16* input, __nv_bfloat16* values, long long* indices,
-    unsigned long long slices, unsigned long long width,
-    unsigned long long inner, unsigned long long k, int largest) {
-  topk_float(input, values, indices, slices, width, inner, k, largest);
-}
+DEFINE_TOPK_PAIR(f32, float, float, true)
+DEFINE_TOPK_PAIR(f16, __half, float, true)
+DEFINE_TOPK_PAIR(bf16, __nv_bfloat16, float, true)
+DEFINE_TOPK_PAIR(f64, double, double, true)
+DEFINE_TOPK_PAIR(i8, signed char, signed char, false)
+DEFINE_TOPK_PAIR(i16, short, short, false)
+DEFINE_TOPK_PAIR(i32, int, int, false)
+DEFINE_TOPK_PAIR(i64, long long, long long, false)
+DEFINE_TOPK_PAIR(u8, unsigned char, unsigned char, false)
+DEFINE_TOPK_PAIR(u16, unsigned short, unsigned short, false)
+DEFINE_TOPK_PAIR(u32, unsigned int, unsigned int, false)
+DEFINE_TOPK_PAIR(u64, unsigned long long, unsigned long long, false)
 "#
 );
+
+fn dtype_entries(dtype: DataType) -> Option<(&'static str, &'static str, usize)> {
+    Some(match dtype {
+        DataType::Float32 => ("topk_f32", "topk_block_f32", 4),
+        DataType::Float16 => ("topk_f16", "topk_block_f16", 4),
+        DataType::BFloat16 => ("topk_bf16", "topk_block_bf16", 4),
+        DataType::Float64 => ("topk_f64", "topk_block_f64", 8),
+        DataType::Int8 => ("topk_i8", "topk_block_i8", 1),
+        DataType::Int16 => ("topk_i16", "topk_block_i16", 2),
+        DataType::Int32 => ("topk_i32", "topk_block_i32", 4),
+        DataType::Int64 => ("topk_i64", "topk_block_i64", 8),
+        DataType::Uint8 => ("topk_u8", "topk_block_u8", 1),
+        DataType::Uint16 => ("topk_u16", "topk_block_u16", 2),
+        DataType::Uint32 => ("topk_u32", "topk_block_u32", 4),
+        DataType::Uint64 => ("topk_u64", "topk_block_u64", 8),
+        _ => return None,
+    })
+}
 
 pub struct TopKFactory {
     pub runtime: Arc<CudaRuntime>,
@@ -223,13 +268,15 @@ impl Kernel for TopKKernel {
         {
             return Err(not_implemented("TopK with non-contiguous tensors"));
         }
-        if !matches!(
-            input.dtype,
-            DataType::Float32 | DataType::Float16 | DataType::BFloat16
-        ) || outputs[0].dtype != input.dtype
-        {
+        let Some((function, block_function, key_bytes)) = dtype_entries(input.dtype) else {
+            return Err(not_implemented(format!(
+                "TopK dtype {:?} unsupported",
+                input.dtype
+            )));
+        };
+        if outputs[0].dtype != input.dtype {
             return Err(not_implemented(
-                "TopK currently supports matching Float32, Float16, or BFloat16 values",
+                "TopK requires matching input and output value dtypes",
             ));
         }
         if outputs[1].dtype != DataType::Int64 {
@@ -314,19 +361,6 @@ impl Kernel for TopKKernel {
         let inner = input.shape[axis + 1..].iter().product::<usize>();
         let outer = input.shape[..axis].iter().product::<usize>();
         let slices = outer * inner;
-        let function = match input.dtype {
-            DataType::Float32 => "topk_f32",
-            DataType::Float16 => "topk_f16",
-            DataType::BFloat16 => "topk_bf16",
-            _ => unreachable!("dtype validated above"),
-        };
-        let block_function = match input.dtype {
-            DataType::Float32 => "topk_block_f32",
-            DataType::Float16 => "topk_block_f16",
-            DataType::BFloat16 => "topk_block_bf16",
-            _ => unreachable!("dtype validated above"),
-        };
-        let func = self.runtime.nvrtc_function("topk", SOURCE, function)?;
         let input_ptr = cuptr(input.data_ptr::<u8>() as *const c_void);
         let values_ptr = cuptr(outputs[0].data_ptr_mut::<u8>() as *const c_void);
         let indices_ptr = cuptr(outputs[1].data_ptr_mut::<i64>() as *const c_void);
@@ -338,32 +372,26 @@ impl Kernel for TopKKernel {
         // The default `topk_*` kernel maps one slice to one thread, which is
         // ideal when there are enough slices to fill the device but collapses
         // to a single active thread at decode (`slices == 1`, e.g. a 64-expert
-        // MoE router). When the slice count cannot saturate the device, launch
+        // MoE router). When the slice count cannot saturate the device and the
+        // dynamic shared memory fits in the default 48 KiB block budget, launch
         // the block-per-slice `topk_block_*` kernel instead: it reduces each
-        // slice across a whole block and is byte-identical (top-k selection is
-        // exact, and the tree reduction keeps the same `before` total order and
-        // lower-index tie-break). The one-thread-per-slice path is left intact
-        // for the wide/prefill case so it never regresses.
+        // slice across a whole block and is byte-identical.
         let sm_count = u64::from(self.runtime.capabilities().multiprocessor_count());
-        let use_block = slices > 0 && width > 1 && slices <= sm_count;
+        let block_smem = (k as u64)
+            .checked_add(u64::from(BLOCK))
+            .and_then(|slots| slots.checked_mul(std::mem::size_of::<i64>() as u64))
+            .and_then(|idx_bytes| idx_bytes.checked_add(u64::from(BLOCK) * key_bytes as u64));
+        let use_block = slices > 0
+            && width > 1
+            && slices <= sm_count
+            && block_smem.is_some_and(|bytes| bytes <= MAX_BLOCK_SMEM_BYTES);
         if use_block {
             let block_func = self
                 .runtime
-                .nvrtc_function("topk", SOURCE, block_function)?;
-            // Dynamic shared: `k` picked indices + one (f32,i64) reduction slot
-            // per thread.
-            let shared_mem_bytes = (k as u64)
-                .checked_mul(std::mem::size_of::<i64>() as u64)
-                .and_then(|picked| {
-                    picked.checked_add(
-                        u64::from(BLOCK)
-                            * (std::mem::size_of::<f32>() + std::mem::size_of::<i64>()) as u64,
-                    )
-                })
-                .and_then(|bytes| u32::try_from(bytes).ok())
-                .ok_or_else(|| {
-                    EpError::KernelFailed("cuda_ep TopK: shared memory exceeds CUDA limits".into())
-                })?;
+                .nvrtc_function("topk_v2", SOURCE, block_function)?;
+            let shared_mem_bytes = u32::try_from(block_smem.unwrap()).map_err(|_| {
+                EpError::KernelFailed("cuda_ep TopK: shared memory exceeds CUDA limits".into())
+            })?;
             let mut builder = self.runtime.stream().launch_builder(&block_func);
             builder
                 .arg(&input_ptr)
@@ -383,6 +411,7 @@ impl Kernel for TopKKernel {
             }
             .map_err(|e| driver_err("launch TopK", e))?;
         } else {
+            let func = self.runtime.nvrtc_function("topk_v2", SOURCE, function)?;
             let mut builder = self.runtime.stream().launch_builder(&func);
             builder
                 .arg(&input_ptr)
