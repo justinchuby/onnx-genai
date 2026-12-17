@@ -91,6 +91,71 @@ impl Attention {
         Ok((self.finish(op, x, context)?, cache))
     }
 
+    pub(crate) fn forward_fixed(
+        &self,
+        op: &mut OpBuilder<'_>,
+        x: Value,
+        positions: &Value,
+        write_start: &Value,
+        fixed_mask: &Value,
+        cache: KvValues,
+    ) -> Result<(Value, KvValues)> {
+        let p = self.project(op, &x, positions)?;
+        let to_4d = |op: &mut OpBuilder<'_>, v: Value, heads: usize| -> Result<Value> {
+            let v = op.reshape_to(&v, &[0, 0, heads as i64, self.head_width as i64])?;
+            op.transpose(&v, &[0, 2, 1, 3])
+        };
+        let q = to_4d(op, p.query, self.heads)?;
+        let mut k = to_4d(op, p.key, self.kv_heads)?;
+        let mut v = to_4d(op, p.value, self.kv_heads)?;
+        if self.cache_dtype != DataType::Float32 {
+            k = op.cast(&k, self.cache_dtype)?;
+            v = op.cast(&v, self.cache_dtype)?;
+        }
+        let scatter = |op: &mut OpBuilder<'_>, past: &Value, upd: &Value| -> Result<Value> {
+            op.onnx(
+                "TensorScatter",
+                &[past.into(), upd.into(), write_start.into()],
+                &[
+                    ("axis", onnx_runtime_ir::Attribute::Int(2)),
+                    (
+                        "mode",
+                        onnx_runtime_ir::Attribute::String(b"linear".to_vec()),
+                    ),
+                ],
+            )
+        };
+        let present_key = scatter(op, &cache.key, &k)?;
+        let present_value = scatter(op, &cache.value, &v)?;
+        let (k_attn, v_attn) = if self.cache_dtype != DataType::Float32 {
+            (
+                op.cast(&present_key, DataType::Float32)?,
+                op.cast(&present_value, DataType::Float32)?,
+            )
+        } else {
+            (present_key.clone(), present_value.clone())
+        };
+        let ctx_4d = op.onnx(
+            "Attention",
+            &[
+                (&q).into(),
+                (&k_attn).into(),
+                (&v_attn).into(),
+                fixed_mask.into(),
+            ],
+            &[("is_causal", onnx_runtime_ir::Attribute::Int(0))],
+        )?;
+        let ctx = op.transpose(&ctx_4d, &[0, 2, 1, 3])?;
+        let ctx = op.reshape_to(&ctx, &[0, 0, -1])?;
+        Ok((
+            self.finish(op, x, ctx)?,
+            KvValues {
+                key: present_key,
+                value: present_value,
+            },
+        ))
+    }
+
     pub(crate) fn forward_bidirectional(
         &self,
         op: &mut OpBuilder<'_>,
@@ -195,13 +260,15 @@ enum BoundMixer<'a> {
 }
 
 impl Lfm3 {
-    pub(crate) fn build(
+    pub(crate) fn build_with_fixed_kv(
         &self,
         task: TaskOptions,
         limits: Limits,
         logits_indices_input: Option<&str>,
+        prefer_fixed_kv: bool,
     ) -> Result<BuiltModel> {
         let context = task.effective_context(self.context);
+        let fixed_kv = prefer_fixed_kv && context > 0 && context <= 131_072;
         let mut graph = GraphBuilder::new(limits);
         let tokens = graph.symbol("tokens")?;
         let input = match task.sequence_source {
@@ -225,6 +292,32 @@ impl Lfm3 {
         let mut mixers = Vec::new();
         for (i, layer) in self.layers.iter().enumerate() {
             let (mixer, state_group) = match &layer.mixer {
+                Mixer::Attention(m) if fixed_kv => {
+                    let shape = [1, m.kv_heads as i64, context as i64, m.head_width as i64];
+                    let (key, mut k) = port(
+                        &mut graph,
+                        i,
+                        "key",
+                        &shape,
+                        m.cache_dtype,
+                        PortMode::Fixed(0),
+                    )?;
+                    let (value, mut v) = port(
+                        &mut graph,
+                        i,
+                        "value",
+                        &shape,
+                        m.cache_dtype,
+                        PortMode::Fixed(0),
+                    )?;
+                    k.role = Some(StatePortRole::Key);
+                    v.role = Some(StatePortRole::Value);
+                    let mut cache = group(format!("lfm3.{i}.kv"), vec![k, v], false);
+                    cache.kind = onnx_genai_metadata::StateKind::FullAttention;
+                    cache.layout = "head_major_bnsh".into();
+                    cache.aliasing = onnx_genai_metadata::StateAliasing::Permitted;
+                    (BoundMixer::Attention(m, KvValues { key, value }), cache)
+                }
                 Mixer::Attention(m) => {
                     let shape = [1, m.kv_heads as i64, 0, m.head_width as i64];
                     let mode = |role| match &m.window {
@@ -275,6 +368,49 @@ impl Lfm3 {
             mixers.push(mixer);
         }
         let mut op = graph.ops();
+        let fixed_kv_ctx = if fixed_kv
+            && self
+                .layers
+                .iter()
+                .any(|l| matches!(&l.mixer, Mixer::Attention(_)))
+        {
+            let write_start = op.onnx(
+                "Gather",
+                &[(&positions).into(), Input::I64(0)],
+                &[("axis", onnx_runtime_ir::Attribute::Int(1))],
+            )?;
+            let cache_pos = op.onnx(
+                "Range",
+                &[Input::I64(0), Input::I64(context as i64), Input::I64(1)],
+                &[],
+            )?;
+            let q_pos = op.onnx(
+                "Unsqueeze",
+                &[(&positions).into(), Input::Ints(&[1, 3])],
+                &[],
+            )?;
+            let causal_mask =
+                op.onnx("LessOrEqual", &[(&cache_pos).into(), (&q_pos).into()], &[])?;
+            let mut window_masks = std::collections::BTreeMap::new();
+            for layer in &self.layers {
+                if let Mixer::Attention(m) = &layer.mixer
+                    && let Some(window) = &m.window
+                {
+                    let w = window.width();
+                    if let std::collections::btree_map::Entry::Vacant(e) = window_masks.entry(w) {
+                        let lo = op.onnx("Sub", &[(&q_pos).into(), Input::I64(w as i64)], &[])?;
+                        let in_win =
+                            op.onnx("Greater", &[(&cache_pos).into(), (&lo).into()], &[])?;
+                        let wmask =
+                            op.onnx("And", &[(&causal_mask).into(), (&in_win).into()], &[])?;
+                        e.insert(wmask);
+                    }
+                }
+            }
+            Some((write_start, causal_mask, window_masks))
+        } else {
+            None
+        };
         let mut hidden = match task.sequence_source {
             SequenceInputKind::TokenIds => op.with_scope("model/embed_tokens", |op| {
                 TokenEmbedding::new(self.embedding.clone())?.forward(op, input)
@@ -292,8 +428,19 @@ impl Lfm3 {
                     })?;
                     let (mut y, states) = match mixer {
                         BoundMixer::Attention(m, past) => {
-                            let (y, cache) = op
-                                .with_scope("self_attn", |op| m.forward(op, x, &positions, past))?;
+                            let (y, cache) = op.with_scope("self_attn", |op| {
+                                if let Some((write_start, causal_mask, window_masks)) =
+                                    fixed_kv_ctx.as_ref()
+                                {
+                                    let mask = match &m.window {
+                                        Some(w) => &window_masks[&w.width()],
+                                        None => causal_mask,
+                                    };
+                                    m.forward_fixed(op, x, &positions, write_start, mask, past)
+                                } else {
+                                    m.forward(op, x, &positions, past)
+                                }
+                            })?;
                             (y, vec![cache.key, cache.value])
                         }
                         BoundMixer::ShortConv(m, past) => {
