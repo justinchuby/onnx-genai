@@ -2106,49 +2106,46 @@ fn exaone4_64_layer_defaults_apply_sliding_window_and_global_nope() {
 }
 
 #[test]
-fn gemma3n_and_jamba_reject_with_actionable_errors() {
-    for (arch, expected_substr) in [("gemma3n", "AltUp"), ("jamba", "Mamba-1")] {
-        let mut g = GgufBuilder::new(arch, &format!("{arch}-reject-test"), 0);
-        g.u32(&format!("{arch}.block_count"), 1);
-        g.u32(&format!("{arch}.embedding_length"), 8);
-        g.u32(&format!("{arch}.context_length"), 16);
-        g.u32(&format!("{arch}.vocab_size"), 8);
-        g.add_f32("token_embd.weight", &[8, 8], 1, 0.05);
-        let bytes = g.finish();
+fn gemma3n_rejects_with_actionable_error() {
+    let (arch, expected_substr) = ("gemma3n", "AltUp");
+    let mut g = GgufBuilder::new(arch, &format!("{arch}-reject-test"), 0);
+    g.u32(&format!("{arch}.block_count"), 1);
+    g.u32(&format!("{arch}.embedding_length"), 8);
+    g.u32(&format!("{arch}.context_length"), 16);
+    g.u32(&format!("{arch}.vocab_size"), 8);
+    g.add_f32("token_embd.weight", &[8, 8], 1, 0.05);
+    let bytes = g.finish();
 
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("model.gguf"), &bytes).unwrap();
-        let policy = Arc::new(Mapping);
-        let source = OpenedWeightSource::open_confined(dir.path(), "model.gguf", "model.gguf")
-            .unwrap()
-            .admit_and_map(policy, || Ok(()))
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("model.gguf"), &bytes).unwrap();
+    let policy = Arc::new(Mapping);
+    let source = OpenedWeightSource::open_confined(dir.path(), "model.gguf", "model.gguf")
+        .unwrap()
+        .admit_and_map(policy, || Ok(()))
+        .unwrap();
+    let group =
+        AdmittedGgufGroup::from_sources(std::slice::from_ref(&source), 1, bytes.len(), || Ok(()))
             .unwrap();
-        let group =
-            AdmittedGgufGroup::from_sources(std::slice::from_ref(&source), 1, bytes.len(), || {
-                Ok(())
-            })
-            .unwrap();
-        let err = gguf::resolve(
-            &group,
-            BuildOptions {
-                sequence_source: SequenceInputKind::TokenIds,
-                cache_dtype: DataType::Float32,
-                context_limit: None,
-                max_layers: 16,
-                max_tensors: 512,
-                max_nodes: 8192,
-                max_inline_bytes: 262_144,
-            },
-            None,
-        )
-        .err()
-        .unwrap_or_else(|| panic!("{arch} must be rejected"));
-        let msg = err.to_string();
-        assert!(
-            msg.contains(arch) && msg.contains(expected_substr),
-            "expected actionable {arch} error containing {expected_substr:?}, got: {msg}"
-        );
-    }
+    let err = gguf::resolve(
+        &group,
+        BuildOptions {
+            sequence_source: SequenceInputKind::TokenIds,
+            cache_dtype: DataType::Float32,
+            context_limit: None,
+            max_layers: 16,
+            max_tensors: 512,
+            max_nodes: 8192,
+            max_inline_bytes: 262_144,
+        },
+        None,
+    )
+    .err()
+    .unwrap_or_else(|| panic!("{arch} must be rejected"));
+    let msg = err.to_string();
+    assert!(
+        msg.contains(arch) && msg.contains(expected_substr),
+        "expected actionable {arch} error containing {expected_substr:?}, got: {msg}"
+    );
 }
 
 #[test]
@@ -3417,5 +3414,326 @@ fn wave2a_moe_and_mla_architectures_build_and_execute() {
         g.add_f32("blk.0.ffn_up.weight", &[FF, D], 6, 0.04);
         g.add_f32("blk.0.ffn_down.weight", &[D, FF], 7, 0.04);
         build_and_run_prefill_decode(&g.finish(), "plm-test", "plm", V);
+    }
+}
+
+#[test]
+fn wave2b_mamba1_jamba_mistral4_spark25_domynedge_smallthinker_execute() {
+    const V: usize = 16;
+    const D: usize = 16;
+    const H: usize = 2;
+    const HD: usize = 8;
+    const FF: usize = 16;
+    const E: usize = 4;
+
+    // 1. Mamba-1 (standard + Falcon-Mamba ssm.dt_b_c_rms=true)
+    for dt_b_c_rms in [false, true] {
+        const D_INNER: usize = 32;
+        const D_STATE: usize = 8;
+        const DT_RANK: usize = 4;
+        const D_CONV: usize = 4;
+        let name = if dt_b_c_rms {
+            "falcon-mamba-test"
+        } else {
+            "mamba1-test"
+        };
+        let mut g = GgufBuilder::new("mamba", name, 0);
+        g.u32("mamba.block_count", 1);
+        g.u32("mamba.embedding_length", D as u32);
+        g.u32("mamba.context_length", 32);
+        g.u32("mamba.vocab_size", V as u32);
+        g.u32("mamba.ssm.inner_size", D_INNER as u32);
+        g.u32("mamba.ssm.state_size", D_STATE as u32);
+        g.u32("mamba.ssm.time_step_rank", DT_RANK as u32);
+        g.u32("mamba.ssm.conv_kernel", D_CONV as u32);
+        g.bool("mamba.ssm.dt_b_c_rms", dt_b_c_rms);
+        g.f32("mamba.attention.layer_norm_rms_epsilon", 1e-5);
+        g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
+        g.add_ones("output_norm.weight", &[D]);
+        g.add_ones("blk.0.attn_norm.weight", &[D]);
+        g.add_f32("blk.0.ssm_in.weight", &[2 * D_INNER, D], 2, 0.04);
+        g.add_f32("blk.0.ssm_conv1d.weight", &[D_INNER, D_CONV], 3, 0.04);
+        g.add_f32("blk.0.ssm_conv1d.bias", &[D_INNER], 4, 0.01);
+        g.add_f32(
+            "blk.0.ssm_x.weight",
+            &[DT_RANK + 2 * D_STATE, D_INNER],
+            5,
+            0.04,
+        );
+        g.add_f32("blk.0.ssm_dt.weight", &[D_INNER, DT_RANK], 6, 0.04);
+        g.add_f32("blk.0.ssm_dt.bias", &[D_INNER], 7, 0.01);
+        let a_neg = vec![-0.5f32; D_INNER * D_STATE];
+        g.add_f32_exact("blk.0.ssm_a", &[D_INNER, D_STATE], &a_neg);
+        g.add_ones("blk.0.ssm_d", &[D_INNER]);
+        g.add_f32("blk.0.ssm_out.weight", &[D, D_INNER], 8, 0.04);
+        build_and_run_prefill_decode(&g.finish(), name, "mamba", V);
+    }
+
+    // 2. Jamba (layer 0: Mamba-1 with weighted dt/b/c RMSNorm + dense SwiGLU;
+    //           layer 1: NoPE GQA Attention + Softmax unnormalized MoE)
+    {
+        const D_INNER: usize = 32;
+        const D_STATE: usize = 8;
+        const DT_RANK: usize = 4;
+        const D_CONV: usize = 4;
+        let mut g = GgufBuilder::new("jamba", "jamba-test", 0);
+        g.u32("jamba.block_count", 2);
+        g.u32("jamba.embedding_length", D as u32);
+        g.u32("jamba.context_length", 32);
+        g.u32("jamba.vocab_size", V as u32);
+        g.u32("jamba.feed_forward_length", FF as u32);
+        g.u32("jamba.expert_feed_forward_length", FF as u32);
+        g.u32("jamba.expert_count", E as u32);
+        g.u32("jamba.expert_used_count", 2);
+        g.u32_array("jamba.attention.head_count", &[0, H as u32]);
+        g.u32_array("jamba.attention.head_count_kv", &[0, 1]);
+        g.u32("jamba.ssm.inner_size", D_INNER as u32);
+        g.u32("jamba.ssm.state_size", D_STATE as u32);
+        g.u32("jamba.ssm.time_step_rank", DT_RANK as u32);
+        g.u32("jamba.ssm.conv_kernel", D_CONV as u32);
+        g.f32("jamba.attention.layer_norm_rms_epsilon", 1e-5);
+        g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
+        g.add_ones("output_norm.weight", &[D]);
+        // Layer 0: Mamba-1 + weighted dt/b/c norms + dense SwiGLU
+        g.add_ones("blk.0.attn_norm.weight", &[D]);
+        g.add_ones("blk.0.ffn_norm.weight", &[D]);
+        g.add_f32("blk.0.ssm_in.weight", &[2 * D_INNER, D], 2, 0.04);
+        g.add_f32("blk.0.ssm_conv1d.weight", &[D_INNER, D_CONV], 3, 0.04);
+        g.add_f32("blk.0.ssm_conv1d.bias", &[D_INNER], 4, 0.01);
+        g.add_f32(
+            "blk.0.ssm_x.weight",
+            &[DT_RANK + 2 * D_STATE, D_INNER],
+            5,
+            0.04,
+        );
+        g.add_ones("blk.0.ssm_dt_norm.weight", &[DT_RANK]);
+        g.add_ones("blk.0.ssm_b_norm.weight", &[D_STATE]);
+        g.add_ones("blk.0.ssm_c_norm.weight", &[D_STATE]);
+        g.add_f32("blk.0.ssm_dt.weight", &[D_INNER, DT_RANK], 6, 0.04);
+        g.add_f32("blk.0.ssm_dt.bias", &[D_INNER], 7, 0.01);
+        let a_neg = vec![-0.5f32; D_INNER * D_STATE];
+        g.add_f32_exact("blk.0.ssm_a", &[D_INNER, D_STATE], &a_neg);
+        g.add_ones("blk.0.ssm_d", &[D_INNER]);
+        g.add_f32("blk.0.ssm_out.weight", &[D, D_INNER], 8, 0.04);
+        g.add_f32("blk.0.ffn_gate.weight", &[FF, D], 9, 0.04);
+        g.add_f32("blk.0.ffn_up.weight", &[FF, D], 10, 0.04);
+        g.add_f32("blk.0.ffn_down.weight", &[D, FF], 11, 0.04);
+        // Layer 1: NoPE GQA Attention + MoE
+        g.add_ones("blk.1.attn_norm.weight", &[D]);
+        g.add_ones("blk.1.ffn_norm.weight", &[D]);
+        g.add_f32("blk.1.attn_q.weight", &[H * HD, D], 12, 0.04);
+        g.add_f32("blk.1.attn_k.weight", &[HD, D], 13, 0.04);
+        g.add_f32("blk.1.attn_v.weight", &[HD, D], 14, 0.04);
+        g.add_f32("blk.1.attn_output.weight", &[D, H * HD], 15, 0.04);
+        g.add_f32("blk.1.ffn_gate_inp.weight", &[E, D], 16, 0.04);
+        g.add_f32("blk.1.ffn_gate_exps.weight", &[E, FF, D], 17, 0.03);
+        g.add_f32("blk.1.ffn_up_exps.weight", &[E, FF, D], 18, 0.03);
+        g.add_f32("blk.1.ffn_down_exps.weight", &[E, D, FF], 19, 0.03);
+        build_and_run_prefill_decode(&g.finish(), "jamba-test", "jamba", V);
+    }
+
+    // 3. Mistral 4 (MLA + MoE inheriting DeepSeek2)
+    {
+        const Q_LORA: usize = 8;
+        const KV_LORA: usize = 8;
+        const NOPE: usize = 4;
+        const ROPE: usize = 4;
+        const DK: usize = NOPE + ROPE;
+        const DV: usize = 8;
+        let mut g = GgufBuilder::new("mistral4", "mistral4-test", 0);
+        g.u32("mistral4.block_count", 1);
+        g.u32("mistral4.embedding_length", D as u32);
+        g.u32("mistral4.context_length", 32);
+        g.u32("mistral4.vocab_size", V as u32);
+        g.u32("mistral4.expert_feed_forward_length", FF as u32);
+        g.u32("mistral4.expert_count", E as u32);
+        g.u32("mistral4.expert_used_count", 2);
+        g.u32("mistral4.attention.head_count", H as u32);
+        g.u32("mistral4.attention.q_lora_rank", Q_LORA as u32);
+        g.u32("mistral4.attention.kv_lora_rank", KV_LORA as u32);
+        g.u32("mistral4.attention.key_length_mla", DK as u32);
+        g.u32("mistral4.attention.value_length_mla", DV as u32);
+        g.u32("mistral4.rope.dimension_count", ROPE as u32);
+        g.f32("mistral4.attention.layer_norm_rms_epsilon", 1e-5);
+        g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
+        g.add_ones("output_norm.weight", &[D]);
+        g.add_ones("blk.0.attn_norm.weight", &[D]);
+        g.add_ones("blk.0.ffn_norm.weight", &[D]);
+        g.add_f32("blk.0.attn_q_a.weight", &[Q_LORA, D], 2, 0.04);
+        g.add_ones("blk.0.attn_q_a_norm.weight", &[Q_LORA]);
+        g.add_f32("blk.0.attn_q_b.weight", &[H * DK, Q_LORA], 3, 0.04);
+        g.add_f32("blk.0.attn_kv_a_mqa.weight", &[KV_LORA + ROPE, D], 4, 0.04);
+        g.add_ones("blk.0.attn_kv_a_norm.weight", &[KV_LORA]);
+        g.add_f32(
+            "blk.0.attn_kv_b.weight",
+            &[H * (NOPE + DV), KV_LORA],
+            5,
+            0.04,
+        );
+        g.add_f32("blk.0.attn_output.weight", &[D, H * DV], 6, 0.04);
+        g.add_f32("blk.0.ffn_gate_inp.weight", &[E, D], 7, 0.04);
+        g.add_f32("blk.0.ffn_gate_exps.weight", &[E, FF, D], 8, 0.03);
+        g.add_f32("blk.0.ffn_up_exps.weight", &[E, FF, D], 9, 0.03);
+        g.add_f32("blk.0.ffn_down_exps.weight", &[E, D, FF], 10, 0.03);
+        build_and_run_prefill_decode(&g.finish(), "mistral4-test", "mistral4", V);
+    }
+
+    // 4. Spark 2.5 (SWA + per-head sigmoid attn_gate + GeGLU-erf + NEOX RoPE)
+    {
+        let mut g = GgufBuilder::new("spark2_5", "spark25-test", 0);
+        g.u32("spark2_5.block_count", 2);
+        g.u32("spark2_5.embedding_length", D as u32);
+        g.u32("spark2_5.context_length", 32);
+        g.u32("spark2_5.vocab_size", V as u32);
+        g.u32("spark2_5.feed_forward_length", FF as u32);
+        g.u32("spark2_5.attention.head_count", H as u32);
+        g.u32("spark2_5.attention.head_count_kv", 1);
+        g.u32("spark2_5.attention.sliding_window", 4);
+        g.bool_array("spark2_5.attention.sliding_window_pattern", &[true, false]);
+        g.f32("spark2_5.attention.layer_norm_rms_epsilon", 1e-5);
+        g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
+        g.add_ones("output_norm.weight", &[D]);
+        for i in 0..2 {
+            g.add_ones(&format!("blk.{i}.attn_norm.weight"), &[D]);
+            g.add_ones(&format!("blk.{i}.ffn_norm.weight"), &[D]);
+            g.add_f32(&format!("blk.{i}.attn_q.weight"), &[H * HD, D], 2 + i, 0.04);
+            g.add_f32(&format!("blk.{i}.attn_k.weight"), &[HD, D], 4 + i, 0.04);
+            g.add_f32(&format!("blk.{i}.attn_v.weight"), &[HD, D], 6 + i, 0.04);
+            g.add_f32(&format!("blk.{i}.attn_gate.weight"), &[H, D], 8 + i, 0.04);
+            g.add_f32(
+                &format!("blk.{i}.attn_output.weight"),
+                &[D, H * HD],
+                10 + i,
+                0.04,
+            );
+            g.add_f32(&format!("blk.{i}.ffn_gate.weight"), &[FF, D], 12 + i, 0.04);
+            g.add_f32(&format!("blk.{i}.ffn_up.weight"), &[FF, D], 14 + i, 0.04);
+            g.add_f32(&format!("blk.{i}.ffn_down.weight"), &[D, FF], 16 + i, 0.04);
+        }
+        build_and_run_prefill_decode(&g.finish(), "spark25-test", "spark2_5", V);
+    }
+
+    // 5. DomynEdge (weightless Q RMSNorm + weighted K RMSNorm + rope.dimension_count_swa + post-norms)
+    {
+        let mut g = GgufBuilder::new("domynedge", "domynedge-test", 0);
+        g.u32("domynedge.block_count", 2);
+        g.u32("domynedge.embedding_length", D as u32);
+        g.u32("domynedge.context_length", 32);
+        g.u32("domynedge.vocab_size", V as u32);
+        g.u32("domynedge.feed_forward_length", FF as u32);
+        g.u32("domynedge.attention.head_count", H as u32);
+        g.u32("domynedge.attention.head_count_kv", 1);
+        g.u32("domynedge.attention.sliding_window", 4);
+        g.u32("domynedge.rope.dimension_count", HD as u32);
+        g.u32("domynedge.rope.dimension_count_swa", (HD / 2) as u32);
+        g.bool_array("domynedge.attention.sliding_window_pattern", &[true, false]);
+        // Published Domyn-Edge GGUFs store attention.rope_pattern as a boolean array
+        g.bool_array("domynedge.attention.rope_pattern", &[true, false]);
+        g.f32("domynedge.attention.layer_norm_rms_epsilon", 1e-5);
+        g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
+        g.add_ones("output_norm.weight", &[D]);
+        for i in 0..2 {
+            g.add_ones(&format!("blk.{i}.attn_norm.weight"), &[D]);
+            g.add_ones(&format!("blk.{i}.post_attention_norm.weight"), &[D]);
+            g.add_ones(&format!("blk.{i}.ffn_norm.weight"), &[D]);
+            g.add_ones(&format!("blk.{i}.post_ffw_norm.weight"), &[D]);
+            // Only K-norm has a learnable weight; Q-norm is weightless
+            g.add_ones(&format!("blk.{i}.attn_k_norm.weight"), &[HD]);
+            g.add_f32(&format!("blk.{i}.attn_q.weight"), &[H * HD, D], 2 + i, 0.04);
+            g.add_f32(&format!("blk.{i}.attn_k.weight"), &[HD, D], 4 + i, 0.04);
+            g.add_f32(&format!("blk.{i}.attn_v.weight"), &[HD, D], 6 + i, 0.04);
+            g.add_f32(
+                &format!("blk.{i}.attn_output.weight"),
+                &[D, H * HD],
+                8 + i,
+                0.04,
+            );
+            g.add_f32(&format!("blk.{i}.ffn_gate.weight"), &[FF, D], 10 + i, 0.04);
+            g.add_f32(&format!("blk.{i}.ffn_up.weight"), &[FF, D], 12 + i, 0.04);
+            g.add_f32(&format!("blk.{i}.ffn_down.weight"), &[D, FF], 14 + i, 0.04);
+        }
+        let bytes = g.finish();
+        let (_d, _p, _s, graph) = build_graph_from_gguf(&bytes);
+        let rotary_count = graph
+            .nodes()
+            .values()
+            .filter(|n| n.op_type == "RotaryEmbedding")
+            .count();
+        assert_eq!(
+            rotary_count, 2,
+            "DomynEdge rope_pattern=[true, false] must emit RoPE only on layer 0 (Q+K = 2 nodes), got {rotary_count}"
+        );
+        build_and_run_prefill_decode(&bytes, "domynedge-test", "domynedge", V);
+    }
+
+    // 6. SmallThinker (ReGLU gated MoE + pre-attention router on inpL + optional SWA with default NoPE step 4)
+    {
+        let mut g = GgufBuilder::new("smallthinker", "smallthinker-test", 0);
+        g.u32("smallthinker.block_count", 2);
+        g.u32("smallthinker.embedding_length", D as u32);
+        g.u32("smallthinker.context_length", 32);
+        g.u32("smallthinker.vocab_size", V as u32);
+        g.u32("smallthinker.expert_feed_forward_length", FF as u32);
+        g.u32("smallthinker.expert_count", E as u32);
+        g.u32("smallthinker.expert_used_count", 2);
+        g.u32("smallthinker.attention.head_count", H as u32);
+        g.u32("smallthinker.attention.head_count_kv", 1);
+        g.u32("smallthinker.attention.sliding_window", 4096);
+        g.f32("smallthinker.attention.layer_norm_rms_epsilon", 1e-5);
+        g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
+        g.add_ones("output_norm.weight", &[D]);
+        for i in 0..2 {
+            g.add_ones(&format!("blk.{i}.attn_norm.weight"), &[D]);
+            g.add_ones(&format!("blk.{i}.ffn_norm.weight"), &[D]);
+            g.add_f32(&format!("blk.{i}.attn_q.weight"), &[H * HD, D], 2 + i, 0.04);
+            g.add_f32(&format!("blk.{i}.attn_k.weight"), &[HD, D], 4 + i, 0.04);
+            g.add_f32(&format!("blk.{i}.attn_v.weight"), &[HD, D], 6 + i, 0.04);
+            g.add_f32(
+                &format!("blk.{i}.attn_output.weight"),
+                &[D, H * HD],
+                8 + i,
+                0.04,
+            );
+            g.add_f32(
+                &format!("blk.{i}.ffn_gate_inp.weight"),
+                &[E, D],
+                10 + i,
+                0.04,
+            );
+            g.add_f32(
+                &format!("blk.{i}.ffn_gate_exps.weight"),
+                &[E, FF, D],
+                12 + i,
+                0.03,
+            );
+            g.add_f32(
+                &format!("blk.{i}.ffn_up_exps.weight"),
+                &[E, FF, D],
+                14 + i,
+                0.03,
+            );
+            g.add_f32(
+                &format!("blk.{i}.ffn_down_exps.weight"),
+                &[E, D, FF],
+                16 + i,
+                0.03,
+            );
+        }
+        let bytes = g.finish();
+        let (_d, _p, _s, graph) = build_graph_from_gguf(&bytes);
+        assert!(
+            graph.nodes().values().any(|n| n.op_type == "Relu"),
+            "SmallThinker must use ReLU (ReGLU) activation"
+        );
+        let rotary_count = graph
+            .nodes()
+            .values()
+            .filter(|n| n.op_type == "RotaryEmbedding")
+            .count();
+        assert_eq!(
+            rotary_count, 2,
+            "SmallThinker with SWA enabled must skip RoPE on layer 0 (NoPE step 4) and apply RoPE on layer 1 (Q+K = 2 nodes), got {rotary_count}"
+        );
+        build_and_run_prefill_decode(&bytes, "smallthinker-test", "smallthinker", V);
     }
 }

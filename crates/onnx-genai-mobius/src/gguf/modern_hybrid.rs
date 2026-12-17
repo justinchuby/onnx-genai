@@ -1,13 +1,14 @@
 // Copyright (c) Microsoft Corporation. Licensed under the MIT License.
-//! Property-driven GGUF frontends for modern 2024-2026 ShortConv, Mamba-2, and
+//! Property-driven GGUF frontends for ShortConv, Mamba-1, Mamba-2, and
 //! SSM/Attention hybrid architectures:
-//! LFM2, LFM2-MoE, Mamba-2, Nemotron-H, Nemotron-H-MoE (Nemotron-3-Nano),
-//! Granite Hybrid (Granite 4.0 H), Falcon-H1, and Bamba.
+//! LFM2, LFM2-MoE, Mamba-1 / Falcon-Mamba, Jamba, Mamba-2, Nemotron-H,
+//! Nemotron-H-MoE (Nemotron-3-Nano), Granite Hybrid (Granite 4.0 H),
+//! Falcon-H1, and Bamba.
 use super::BuildOptions;
 use super::dense::{bindings, layer_integer, optional_layer_integer, projection, scalar};
 use super::modern_dense::{
-    infer_head_width, invalid, norm_epsilon, opt_f64, opt_usize, parse_rope, resolve_dense_ffn,
-    resolve_output_head, resolve_qkv, validate_common_header,
+    infer_head_width, invalid, norm_epsilon, opt_bool, opt_f64, opt_usize, parse_rope,
+    resolve_dense_ffn, resolve_output_head, resolve_qkv, validate_common_header,
 };
 use super::modern_moe::resolve_moe_ffn;
 use crate::Result;
@@ -15,10 +16,10 @@ use crate::component::TensorBinding;
 use crate::models::dense::{NormalizationKind, RotaryLayout};
 use crate::models::sequential_hybrid::{
     AttentionDefinition, AttentionExtras, AttentionProjection, DecoderSources, FfnSources,
-    HeadNormalization, LayerSources, Mamba2Sources, MixerSources, SequentialHybrid,
+    HeadNormalization, LayerSources, Mamba1Sources, Mamba2Sources, MixerSources, SequentialHybrid,
     ShortConvSources,
 };
-use crate::nn::{Activation, ExpertActivation, Mamba2MixerConfig, RouterScore};
+use crate::nn::{Activation, ExpertActivation, Mamba1MixerConfig, Mamba2MixerConfig, RouterScore};
 use onnx_runtime_ir::DataType;
 use onnx_runtime_loader::GgufIndex;
 use std::collections::BTreeMap;
@@ -39,6 +40,10 @@ struct HybridProfile {
     parallel_attn_mamba2: bool,
     /// NoPE on attention layers when `rope.freq_base` is absent (`nemotron_h` / `jamba`).
     nope_when_no_rope_metadata: bool,
+    /// Disable RoPE unconditionally on attention layers (`jamba`: `LLAMA_ROPE_TYPE_NONE`).
+    always_nope: bool,
+    /// Default `expert_weights_norm` when omitted from metadata (`jamba` = `false`).
+    default_moe_norm: bool,
 }
 
 fn profile_for(arch: &str) -> Option<HybridProfile> {
@@ -52,6 +57,8 @@ fn profile_for(arch: &str) -> Option<HybridProfile> {
         reciprocal_logit_scale: false,
         parallel_attn_mamba2: false,
         nope_when_no_rope_metadata: false,
+        always_nope: false,
+        default_moe_norm: true,
     };
     Some(match arch {
         "lfm2" => HybridProfile {
@@ -60,6 +67,17 @@ fn profile_for(arch: &str) -> Option<HybridProfile> {
         },
         "lfm2moe" => HybridProfile {
             prefix: "lfm2moe",
+            ..base
+        },
+        "mamba" => HybridProfile {
+            prefix: "mamba",
+            always_nope: true,
+            ..base
+        },
+        "jamba" => HybridProfile {
+            prefix: "jamba",
+            always_nope: true,
+            default_moe_norm: false,
             ..base
         },
         "mamba2" => HybridProfile {
@@ -148,7 +166,9 @@ fn build_attention_def(
         || index
             .metadata
             .contains_key(key("rope.dimension_count").as_str());
-    let rotary_width = if profile.nope_when_no_rope_metadata && !has_rope_meta {
+    let rotary_width = if profile.always_nope
+        || (profile.nope_when_no_rope_metadata && !has_rope_meta)
+    {
         0
     } else {
         optional_layer_integer(index, &key("rope.dimension_count"), i, count)?.unwrap_or(head_width)
@@ -182,6 +202,73 @@ fn build_attention_def(
             sinks,
         },
     ))
+}
+
+fn build_mamba1_sources(
+    index: &GgufIndex<'_>,
+    profile: HybridProfile,
+    tensors: &BTreeMap<String, TensorBinding>,
+    stem: &str,
+    hidden: usize,
+    epsilon: f32,
+) -> Result<Mamba1Sources> {
+    let p = profile.prefix;
+    let key = |s: &str| format!("{p}.{s}");
+    let d_inner = opt_usize(index, &key("ssm.inner_size"))?.unwrap_or(hidden * 2);
+    let d_state = scalar(index, &key("ssm.state_size"))?;
+    let dt_rank = scalar(index, &key("ssm.time_step_rank"))?;
+    let dt_b_c_rms = opt_bool(index, &key("ssm.dt_b_c_rms"))?.unwrap_or(false);
+
+    let conv_key = if tensors.contains_key(&format!("{stem}.ssm_conv1d.weight")) {
+        format!("{stem}.ssm_conv1d.weight")
+    } else {
+        format!("{stem}.ssm_conv1d")
+    };
+    let conv_bias = tensors
+        .contains_key(&format!("{stem}.ssm_conv1d.bias"))
+        .then(|| format!("{stem}.ssm_conv1d.bias"));
+    let dt_norm = tensors
+        .contains_key(&format!("{stem}.ssm_dt_norm.weight"))
+        .then(|| format!("{stem}.ssm_dt_norm.weight"));
+    let b_norm = tensors
+        .contains_key(&format!("{stem}.ssm_b_norm.weight"))
+        .then(|| format!("{stem}.ssm_b_norm.weight"));
+    let c_norm = tensors
+        .contains_key(&format!("{stem}.ssm_c_norm.weight"))
+        .then(|| format!("{stem}.ssm_c_norm.weight"));
+    let ssm_a = if tensors.contains_key(&format!("{stem}.ssm_a")) {
+        format!("{stem}.ssm_a")
+    } else {
+        format!("{stem}.ssm_a.weight")
+    };
+    let ssm_d = if tensors.contains_key(&format!("{stem}.ssm_d")) {
+        format!("{stem}.ssm_d")
+    } else {
+        format!("{stem}.ssm_d.weight")
+    };
+
+    Ok(Mamba1Sources {
+        config: Mamba1MixerConfig {
+            hidden,
+            d_inner,
+            d_state,
+            dt_rank,
+            epsilon,
+            dt_b_c_rms,
+            dtype: DataType::Float32,
+        },
+        in_proj: projection(tensors, &format!("{stem}.ssm_in")),
+        conv: conv_key,
+        conv_bias,
+        x_proj: projection(tensors, &format!("{stem}.ssm_x")),
+        dt_norm,
+        b_norm,
+        c_norm,
+        dt_proj: projection(tensors, &format!("{stem}.ssm_dt")),
+        ssm_a,
+        ssm_d,
+        out_proj: projection(tensors, &format!("{stem}.ssm_out")),
+    })
 }
 
 fn build_mamba2_sources(
@@ -320,7 +407,8 @@ pub(super) fn resolve(
     for i in 0..count {
         let stem = format!("blk.{i}");
         let has_shortconv = tensors.contains_key(&format!("{stem}.shortconv.in_proj.weight"));
-        let has_mamba2 = tensors.contains_key(&format!("{stem}.ssm_in.weight"));
+        let has_mamba1 = tensors.contains_key(&format!("{stem}.ssm_x.weight"));
+        let has_mamba2 = tensors.contains_key(&format!("{stem}.ssm_in.weight")) && !has_mamba1;
         let has_attn = tensors.contains_key(&format!("{stem}.attn_q.weight"))
             || tensors.contains_key(&format!("{stem}.attn_qkv.weight"));
         let has_moe = tensors.contains_key(&format!("{stem}.ffn_gate_inp.weight"));
@@ -355,6 +443,10 @@ pub(super) fn resolve(
                     .then(|| format!("{stem}.shortconv.conv.bias")),
                 out_proj: projection(&tensors, &format!("{stem}.shortconv.out_proj")),
             }))
+        } else if has_mamba1 {
+            Some(MixerSources::Mamba1(Box::new(build_mamba1_sources(
+                index, profile, &tensors, &stem, hidden, epsilon,
+            )?)))
         } else if has_mamba2 {
             Some(MixerSources::Mamba2(Box::new(build_mamba2_sources(
                 index, profile, &tensors, &stem, hidden, epsilon,
@@ -408,7 +500,7 @@ pub(super) fn resolve(
                 layer_experts,
                 layer_selected,
                 RouterScore::Softmax,
-                true,
+                profile.default_moe_norm,
                 crate::nn::ExpertWeightPlacement::Output,
                 exp_act,
                 profile.activation,

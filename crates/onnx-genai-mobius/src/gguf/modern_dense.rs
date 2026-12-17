@@ -382,7 +382,11 @@ pub(super) fn resolve_qkv(
     qkv_projection::qkv(tensors, stem, [q_width, k_proj, v_proj])
 }
 
-fn parse_bool_flag_array(index: &GgufIndex<'_>, key: &str, count: usize) -> Result<Vec<bool>> {
+pub(super) fn parse_bool_flag_array(
+    index: &GgufIndex<'_>,
+    key: &str,
+    count: usize,
+) -> Result<Vec<bool>> {
     let value = index
         .metadata
         .get(key)
@@ -669,6 +673,8 @@ struct ModernDenseProfile {
     inv_head_dim_attention_scale: bool,
     /// Apply weighted Q/K RMSNorm after RoPE instead of before (MainCoder).
     post_rotary_qk_norm: bool,
+    /// Weightless per-head Q RMSNorm + weighted per-head K RMSNorm (`domynedge`).
+    weightless_q_weighted_k_rms: bool,
 }
 
 fn profile_for(arch: &str) -> Option<ModernDenseProfile> {
@@ -690,6 +696,7 @@ fn profile_for(arch: &str) -> Option<ModernDenseProfile> {
         no_rope: false,
         inv_head_dim_attention_scale: false,
         post_rotary_qk_norm: false,
+        weightless_q_weighted_k_rms: false,
     };
     Some(match arch {
         "gemma3" => ModernDenseProfile {
@@ -895,6 +902,19 @@ fn profile_for(arch: &str) -> Option<ModernDenseProfile> {
             rotary_layout: RotaryLayout::SplitHalves,
             ..base
         },
+        "spark2_5" => ModernDenseProfile {
+            prefix: "spark2_5",
+            activation: Activation::GeluErf,
+            rotary_layout: RotaryLayout::SplitHalves,
+            separate_swa_rope: true,
+            ..base
+        },
+        "domynedge" => ModernDenseProfile {
+            prefix: "domynedge",
+            rotary_layout: RotaryLayout::SplitHalves,
+            weightless_q_weighted_k_rms: true,
+            ..base
+        },
         _ => return None,
     })
 }
@@ -977,7 +997,7 @@ pub(super) fn resolve(
         vec![false; count]
     };
     let rope_base_swa = opt_f64(index, &key("rope.freq_base_swa"))?.unwrap_or_else(|| {
-        if arch == "exaone4" || arch == "plamo3" {
+        if arch == "exaone4" || arch == "plamo3" || arch == "spark2_5" {
             rope.base
         } else {
             10_000.0
@@ -988,8 +1008,20 @@ pub(super) fn resolve(
         .filter(|&n| n > 0)
         .or(profile.default_nope_step);
 
-    // Optional explicit per-layer NoPE arrays (e.g. EXAONE4 / SmolLM3 / Gemma3) and xIELU metadata (Apertus).
+    // Optional explicit per-layer NoPE / rope_pattern arrays (e.g. EXAONE4 / SmolLM3 / Gemma3 / DomynEdge) and xIELU metadata (Apertus).
     let nope_layers_key = key("rope.no_rope_layers");
+    let rope_pattern_key = key("attention.rope_pattern");
+    let rope_pattern_flags = if matches!(
+        index.metadata.get(rope_pattern_key.as_str()),
+        Some(M::Array(_))
+    ) {
+        Some(parse_bool_flag_array(index, &rope_pattern_key, count)?)
+    } else {
+        None
+    };
+    let key_length_swa = opt_usize(index, &key("attention.key_length_swa"))?.filter(|&w| w > 0);
+    let value_length_swa = opt_usize(index, &key("attention.value_length_swa"))?.filter(|&w| w > 0);
+    let rope_dim_swa = opt_usize(index, &key("rope.dimension_count_swa"))?.filter(|&w| w > 0);
     let xielu_meta = resolve_xielu_metadata(index, p, count)?;
     let alibi_bias_max = opt_f64(index, &key("attention.max_alibi_bias"))?
         .or(profile.default_max_alibi_bias)
@@ -1074,8 +1106,17 @@ pub(super) fn resolve(
                 ),
             ));
         }
-        let declared_k = optional_layer_integer(index, &key("attention.key_length"), i, count)?;
-        let declared_v = optional_layer_integer(index, &key("attention.value_length"), i, count)?;
+        let is_swa_layer = swa_flags[i];
+        let declared_k = if is_swa_layer && key_length_swa.is_some() {
+            key_length_swa
+        } else {
+            optional_layer_integer(index, &key("attention.key_length"), i, count)?
+        };
+        let declared_v = if is_swa_layer && value_length_swa.is_some() {
+            value_length_swa
+        } else {
+            optional_layer_integer(index, &key("attention.value_length"), i, count)?
+        };
         let k_width = infer_head_width(&tensors, &stem, hidden, qh, declared_k);
         let v_width = declared_v.unwrap_or(k_width);
         if alibi_bias_max.is_some() {
@@ -1120,12 +1161,13 @@ pub(super) fn resolve(
         }
 
         // Determine per-layer sliding window.
-        let is_swa_layer = swa_flags[i];
         let layer_window = if is_swa_layer { swa_window } else { None };
 
         // Determine per-layer rotary policy (Default, NoPE, or SWA-custom RoPE).
         let explicit_nope = if index.metadata.contains_key(nope_layers_key.as_str()) {
             layer_integer(index, &nope_layers_key, i, count, Some(0))? != 0
+        } else if let Some(ref flags) = rope_pattern_flags {
+            !flags[i]
         } else {
             false
         };
@@ -1140,15 +1182,18 @@ pub(super) fn resolve(
         } else if is_swa_layer && profile.separate_swa_rope {
             LayerRotary::Custom {
                 base: rope_base_swa,
-                scale: 1.0,
+                scale: if arch == "spark2_5" { rope.scale } else { 1.0 },
                 use_model_factors: false,
             }
         } else {
             LayerRotary::Default
         };
 
-        let declared_rotary =
-            optional_layer_integer(index, &key("rope.dimension_count"), i, count)?;
+        let declared_rotary = if is_swa_layer && rope_dim_swa.is_some() {
+            rope_dim_swa
+        } else {
+            optional_layer_integer(index, &key("rope.dimension_count"), i, count)?
+        };
         let rotary_width = if is_nope {
             None
         } else {
@@ -1209,6 +1254,10 @@ pub(super) fn resolve(
         };
 
         let qkv = resolve_qkv(&tensors, &stem, qh, kh, k_width, v_width)?;
+        let weightless_q_weighted_k_rms = (profile.weightless_q_weighted_k_rms
+            && tensors.contains_key(&format!("{stem}.attn_k_norm.weight"))
+            && !tensors.contains_key(&format!("{stem}.attn_q_norm.weight")))
+        .then(|| (format!("{stem}.attn_k_norm.weight"), epsilon));
         let detected_qk_norm = detect_qk_norm(
             &tensors,
             &stem,
@@ -1306,9 +1355,11 @@ pub(super) fn resolve(
             temp_tuning: if is_nope { temp_tuning } else { None },
             post_rotary_qk_norm_epsilon: None,
             post_rotary_qk_norm,
+            weightless_q_weighted_k_rms,
             attention_sub_norm: attn_sub_norm,
             attention_value_scale: None,
             loop_post_norm: None,
+            router_from_block_input: false,
             sinks,
             attn_gate,
         });

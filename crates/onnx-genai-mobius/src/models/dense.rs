@@ -36,6 +36,7 @@ pub enum NormalizationKind {
 #[derive(Clone)]
 enum NormalizationModule {
     Rms(RmsNorm),
+    WeightlessRms(f32),
     Layer(LayerNorm),
     HeadLayer(nn::HeadLayerNorm),
 }
@@ -45,6 +46,17 @@ impl Module for NormalizationModule {
     fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
         match self {
             Self::Rms(norm) => norm.forward(op, input),
+            Self::WeightlessRms(eps) => {
+                let sq = op.mul(&input, &input)?;
+                let mean = op.onnx(
+                    "ReduceMean",
+                    &[Input::Value(&sq), Input::Ints(&[-1])],
+                    &[("keepdims", Attribute::Int(1))],
+                )?;
+                let var_eps = op.onnx("Add", &[Input::Value(&mean), Input::F32(*eps)], &[])?;
+                let denom = op.unary("Sqrt", &var_eps)?;
+                op.div(&input, &denom)
+            }
             Self::Layer(norm) => norm.forward(op, input),
             Self::HeadLayer(norm) => norm.forward(op, input),
         }
@@ -200,9 +212,11 @@ pub(crate) struct LayerAttentionExtensions {
     pub temp_tuning: Option<AttentionTempTuning>,
     pub post_rotary_qk_norm_epsilon: Option<f32>,
     pub post_rotary_qk_norm: Option<QueryKeyNorm>,
+    pub weightless_q_weighted_k_rms: Option<(String, f32)>,
     pub attention_sub_norm: Option<NormalizationWeights>,
     pub attention_value_scale: Option<f32>,
     pub loop_post_norm: Option<NormalizationWeights>,
+    pub router_from_block_input: bool,
     pub sinks: Option<String>,
     pub attn_gate: Option<LinearWeights>,
 }
@@ -1374,6 +1388,19 @@ pub(crate) fn resolve_with_model_extensions(
                         def.hidden,
                         &mut used,
                     )?;
+                }
+                if let Some((key, epsilon)) = &ext.weightless_q_weighted_k_rms {
+                    require(
+                        "query/key norm epsilon",
+                        epsilon.is_finite() && *epsilon > 0.,
+                        "per-head RMS epsilon must be finite and positive",
+                    )?;
+                    require(
+                        key,
+                        shape(&def.tensors, key)? == [width],
+                        "per-head key RMS scale must have exactly one value per head feature",
+                    )?;
+                    used.insert(key.clone());
                 }
                 if let Some(post_qk) = &ext.post_rotary_qk_norm {
                     match post_qk {
@@ -2638,6 +2665,7 @@ struct DenseBlock {
     attention: AttentionModule,
     finish: FinishModule,
     loop_post_norm: Option<NormalizationModule>,
+    router_from_block_input: bool,
 }
 impl DenseBlock {
     fn forward(
@@ -2676,13 +2704,48 @@ impl DenseBlock {
             AttentionModule::Absent => (None, None, None),
         };
         let hidden = match self.residual {
-            ResidualKind::Sequential => sequential_finish(
-                op,
-                original,
-                branch,
-                self.finish.borrowed(),
-                self.residual_gain,
-            )?,
+            ResidualKind::Sequential => {
+                if self.router_from_block_input
+                    && let FinishModule::FeedForward {
+                        norm,
+                        post_norm,
+                        mlp: FeedForwardModule::Routed(routed),
+                    } = &self.finish
+                {
+                    let residual = match branch {
+                        Some(branch) => {
+                            let branch = apply_gain(op, branch, self.residual_gain)?;
+                            op.add(&original, &branch)?
+                        }
+                        None => original.clone(),
+                    };
+                    let unit = match norm {
+                        Some(norm) => op.with_scope("post_attention_layernorm", |op| {
+                            norm.forward(op, residual.clone())
+                        })?,
+                        None => residual.clone(),
+                    };
+                    let ffn_branch = op.with_scope("mlp", |op| {
+                        routed.forward_with_router_input(op, unit, original)
+                    })?;
+                    let ffn_branch = match post_norm {
+                        Some(norm) => op.with_scope("post_feedforward_layernorm", |op| {
+                            norm.forward(op, ffn_branch)
+                        })?,
+                        None => ffn_branch,
+                    };
+                    let ffn_branch = apply_gain(op, ffn_branch, self.residual_gain)?;
+                    op.add(&residual, &ffn_branch)?
+                } else {
+                    sequential_finish(
+                        op,
+                        original,
+                        branch,
+                        self.finish.borrowed(),
+                        self.residual_gain,
+                    )?
+                }
+            }
             ResidualKind::ParallelSharedNorm | ResidualKind::ParallelDualNorm => {
                 let FinishModule::FeedForward {
                     norm,
@@ -2955,6 +3018,21 @@ impl DenseDecoder {
                             )?)),
                         }),
                     };
+                    let query_key_normalizer = if let Some((key, epsilon)) =
+                        &causal.extensions.weightless_q_weighted_k_rms
+                    {
+                        Some(QueryKeyNormalizer {
+                            extent: NormalizationExtent::HeadFeatures,
+                            query: Some(NormalizationModule::WeightlessRms(*epsilon)),
+                            key: Some(NormalizationModule::Rms(RmsNorm::new(
+                                parameter(&c, key)?,
+                                *epsilon,
+                                DataType::Float32,
+                            )?)),
+                        })
+                    } else {
+                        query_key_normalizer
+                    };
 
                     cache_layers.push(ordinal);
                     AttentionModule::Causal(Box::new(CausalBlock {
@@ -3061,9 +3139,12 @@ impl DenseDecoder {
                 },
                 ResolvedAttention::Absent => AttentionModule::Absent,
             };
-            let loop_post_norm = match &layer.attention {
-                ResolvedAttention::Causal(causal) => slot(&causal.extensions.loop_post_norm)?,
-                _ => None,
+            let (loop_post_norm, router_from_block_input) = match &layer.attention {
+                ResolvedAttention::Causal(causal) => (
+                    slot(&causal.extensions.loop_post_norm)?,
+                    causal.extensions.router_from_block_input,
+                ),
+                _ => (None, false),
             };
             let finish = match &layer.finish {
                 ResolvedFinish::FeedForward {
@@ -3083,6 +3164,7 @@ impl DenseDecoder {
                 attention,
                 finish,
                 loop_post_norm,
+                router_from_block_input,
             });
         }
         Ok(Self {
