@@ -205,6 +205,7 @@ fn main() -> anyhow::Result<()> {
     let mut prompt_len: Option<NonZeroUsize> = None;
     let mut device = NativeDecodeDevice::Cpu;
     let mut qnn_target = None;
+    let mut host_reference = false;
     let mut qnn_power = None;
     let mut qnn_allow_fp16 = false;
     let mut dimensions = Vec::new();
@@ -212,6 +213,10 @@ fn main() -> anyhow::Result<()> {
     let mut plugin_entries = Vec::new();
     loop {
         match args.first().map(String::as_str) {
+            Some("--host-reference") => {
+                host_reference = true;
+                args.remove(0);
+            }
             Some("--qnn") => {
                 ensure!(
                     args.len() >= 3 && qnn_target.is_none(),
@@ -424,7 +429,7 @@ fn main() -> anyhow::Result<()> {
     }
     ensure!(
         args.len() >= 4 && (prompt_text.is_some() != (args.len() > 4)),
-        "usage: native_checkpoint_probe [--qnn htp|gpu|htp-gpu QAIRT_LIBRARY_DIRECTORY [--qnn-htp-power MODE] [--qnn-allow-fp16] [--dimension PORT AXIS EXTENT ...]] [--kv-storage float32|float16|bfloat16] [--last-logits] [--greedy-feedback] [--prompt-text TEXT] [--plan-only | --rollback-check | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin-option KEY VALUE ...] [--plugin LIBRARY PROVIDER (none | WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES) | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
+        "usage: native_checkpoint_probe [--qnn htp|gpu|htp-gpu QAIRT_LIBRARY_DIRECTORY [--qnn-htp-power MODE] [--qnn-allow-fp16] | --host-reference] [--dimension PORT AXIS EXTENT ...] [--kv-storage float32|float16|bfloat16] [--last-logits] [--greedy-feedback] [--prompt-text TEXT] [--plan-only | --rollback-check | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin-option KEY VALUE ...] [--plugin LIBRARY PROVIDER (none | WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES) | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
     );
     ensure!(
         !plan_only || benchmark.is_none(),
@@ -442,14 +447,21 @@ fn main() -> anyhow::Result<()> {
         };
         *offload_graph = true;
     }
-    if let Some(target) = &qnn_target {
+    let host_staged = host_reference || qnn_target.is_some();
+    ensure!(
+        !(host_reference && qnn_target.is_some()),
+        "select either --host-reference or --qnn, not both"
+    );
+    if host_staged {
         ensure!(
             device == NativeDecodeDevice::Cpu
                 && !has_plugin_options
                 && prompt_text.is_none()
                 && !rollback_check,
-            "--qnn is a separate Host-staged placement; supply explicit token IDs and omit plugin and rollback options"
+            "Host-staged placement requires explicit token IDs and cannot combine with plugin or rollback options"
         );
+    }
+    if let Some(target) = &qnn_target {
         ensure!(
             target.backends.contains(&QnnBackendKind::Htp)
                 || (qnn_power.is_none() && !qnn_allow_fp16),
@@ -457,10 +469,14 @@ fn main() -> anyhow::Result<()> {
         );
     } else {
         ensure!(
-            qnn_power.is_none() && !qnn_allow_fp16 && dimensions.is_empty(),
-            "QNN precision, power, and dimension options require --qnn"
+            qnn_power.is_none() && !qnn_allow_fp16,
+            "QNN precision and power options require --qnn"
         );
     }
+    ensure!(
+        host_staged || dimensions.is_empty(),
+        "--dimension requires --qnn or --host-reference"
+    );
     let prefix = PathBuf::from(&args[1]);
     let host_bytes: u64 = args[2]
         .parse()
@@ -557,9 +573,12 @@ fn main() -> anyhow::Result<()> {
     let model = std::path::Path::new(&args[0]);
     let mut engine;
     let mut host_decoder;
-    let (native, provider, placement, prompt) = if let Some(target) = &qnn_target {
+    let (native, provider, placement, prompt) = if host_staged {
         let power = qnn_power.unwrap_or(HtpPerformanceMode::Balanced);
-        let contexts = target.open_contexts(power, qnn_allow_fp16)?;
+        let contexts = match &qnn_target {
+            Some(target) => target.open_contexts(power, qnn_allow_fp16)?,
+            None => Vec::new(),
+        };
         let htp_power_vote = contexts
             .iter()
             .map(|context| context.runtime())
@@ -582,21 +601,33 @@ fn main() -> anyhow::Result<()> {
                 *claims.entry(backend.to_string()).or_default() += 1;
             }
         }
-        println!(
-            "{}",
-            serde_json::json!({"qnn_backend_partitions":claims, "htp_power":format!("{power:?}"), "htp_power_vote":htp_power_vote, "allow_fp16":qnn_allow_fp16, "dimension_overrides":dimensions})
-        );
-        ensure!(
-            !claims.is_empty(),
-            "the model compiled no QNN partitions; inspect static dimension bindings and supported ops before timing"
-        );
-        let placement = format!("{:?}", target.backends);
-        (
-            &mut host_decoder,
-            format!("QNN Host-staged {claims:?}"),
-            placement,
-            prompt,
-        )
+        if let Some(target) = &qnn_target {
+            println!(
+                "{}",
+                serde_json::json!({"qnn_backend_partitions":claims, "htp_power":format!("{power:?}"), "htp_power_vote":htp_power_vote, "allow_fp16":qnn_allow_fp16, "dimension_overrides":dimensions})
+            );
+            ensure!(
+                !claims.is_empty(),
+                "the model compiled no QNN partitions; inspect static dimension bindings and supported ops before timing"
+            );
+            (
+                &mut host_decoder,
+                format!("QNN Host-staged {claims:?}"),
+                format!("{:?}", target.backends),
+                prompt,
+            )
+        } else {
+            println!(
+                "{}",
+                serde_json::json!({"host_reference":true,"dimension_overrides":dimensions})
+            );
+            (
+                &mut host_decoder,
+                "Native Host reference".to_owned(),
+                "HostReference".to_owned(),
+                prompt,
+            )
+        }
     } else {
         engine = Engine::from_dir(model, config).context(
             "load original checkpoint with explicit Native placement and load context ceiling",
