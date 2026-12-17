@@ -1314,10 +1314,6 @@ impl NativeDecodeSession {
                     && !kv_inputs.iter().any(|input| input == name),
                 "Native logits-indices input '{name}' must be a rank-one INT64 non-state tensor"
             );
-            anyhow::ensure!(
-                session.device_id().is_host_accessible(),
-                "Native logits-indices input '{name}' requires the host-bound execution path"
-            );
         }
 
         let valid_tokens = io.and_then(|io| io.valid_tokens_input.as_deref());
@@ -1546,6 +1542,7 @@ impl NativeDecodeSession {
                     inputs_embeds,
                     attention_mask,
                     position_ids: position_ids.as_deref(),
+                    logits_indices,
                     logits: &logits,
                     routed,
                 },

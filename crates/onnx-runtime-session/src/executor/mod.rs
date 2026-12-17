@@ -1163,6 +1163,38 @@ impl Executor {
                 drop(buffer);
             }
         }
+        for mut buffer in self.streaming_free_pool.drain(..) {
+            if ownership != ExecutorArtifactOwnership::Executor {
+                buffer.require_backing_release();
+            }
+            if safe_to_release {
+                if let Err(error) = cleanup_provider_call(
+                    ep.as_ref(),
+                    "releasing a pooled transient buffer",
+                    || ep.deallocate(buffer),
+                ) {
+                    record_cleanup_error(&mut first, error);
+                }
+            } else {
+                drop(buffer);
+            }
+        }
+        for mut buffer in self.capture_deferred_frees.drain(..) {
+            if ownership != ExecutorArtifactOwnership::Executor {
+                buffer.require_backing_release();
+            }
+            if safe_to_release {
+                if let Err(error) = cleanup_provider_call(
+                    ep.as_ref(),
+                    "releasing a capture-deferred buffer",
+                    || ep.deallocate(buffer),
+                ) {
+                    record_cleanup_error(&mut first, error);
+                }
+            } else {
+                drop(buffer);
+            }
+        }
         self.workspaces.retire(ep.as_ref(), safe_to_release);
         self.shared_buffers.clear();
         self.buffer_logical_lens.clear();

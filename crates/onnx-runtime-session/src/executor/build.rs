@@ -2355,6 +2355,7 @@ impl Executor {
             streaming_transient_run: false,
             streaming_view_refcounts: FastMap::default(),
             streaming_dead_view_roots: FastSet::default(),
+            streaming_free_pool: Vec::new(),
             compute_in_place_alias_count: 0,
             scan_inline_single_trip_enabled: scan_inline_single_trip_env_enabled(),
             scan_inline_single_trip_count: 0,

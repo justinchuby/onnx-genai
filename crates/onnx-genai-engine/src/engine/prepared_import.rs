@@ -974,13 +974,12 @@ impl PreparedImport {
         let module = gguf::resolve(&group, options, decoder_config)
             .context("resolve original GGUF semantic roles once")?;
         let source_context = module.source_context();
-        let logits_indices = (matches!(
-            device,
-            crate::NativeDecodeDevice::Plugin { .. } | crate::NativeDecodeDevice::Cpu
-        ) && sequence_source
-            == onnx_genai_metadata::SequenceInputKind::TokenIds
+        let logits_indices = (sequence_source == onnx_genai_metadata::SequenceInputKind::TokenIds
             && module.supports_logits_indices())
         .then_some("logits_indices");
+        let attention_mask = (sequence_source == onnx_genai_metadata::SequenceInputKind::TokenIds
+            && module.supports_attention_mask())
+        .then_some("attention_mask");
         if let Some(decision_cfg) = module.decision_config().cloned() {
             ensure!(
                 config.mmproj.is_none() && config.startup_lora.is_empty(),
@@ -1137,7 +1136,8 @@ impl PreparedImport {
             .context_limit
             .map_or(source_context, |limit| source_context.min(limit.get()));
         let fixed_sparse_qsa = fixed_qsa && (1..=1_048_576).contains(&profile_context);
-        let valid_tokens = (logits_indices.is_some()
+        let valid_tokens = (device.admits_host_valid_tokens()
+            && logits_indices.is_some()
             && module.supports_valid_tokens_for_qsa(
                 fixed_qsa,
                 fixed_sparse_qsa,
@@ -1232,13 +1232,14 @@ impl PreparedImport {
         }
         let hidden_tap_layers: &[usize] = &union_taps;
         let mut product = module
-            .build_with_hybrid_extras(
+            .build_with_attention_mask_and_hybrid_extras(
                 sequence_source,
                 onnx_genai_mobius::builder::Limits {
                     max_nodes: options.max_nodes,
                     max_inline_bytes: options.max_inline_bytes,
                 },
                 logits_indices,
+                attention_mask,
                 valid_tokens,
                 fixed_qsa,
                 fixed_sparse_qsa,

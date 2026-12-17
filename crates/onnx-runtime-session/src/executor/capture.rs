@@ -411,6 +411,11 @@ pub(super) struct ScheduledSegment {
     /// Capture-order index of this segment's graph in the EP, set only when
     /// `captured`.
     pub(super) graph_index: usize,
+    /// Zero-copy view outputs installed by nodes inside this captured segment.
+    /// Restored into `Executor::views` when the segment replays so downstream
+    /// eager seam nodes read the aliased source buffers instead of stale or
+    /// freshly-allocated uninitialized storage.
+    pub(super) captured_views: Vec<(ValueId, ValueView)>,
 }
 
 /// The plan's partition into captured segments and eager seams, plus the
@@ -435,6 +440,15 @@ impl CaptureSchedule {
     /// Whether the whole plan captured as a single graph (no eager seams).
     pub(super) fn is_single_graph(&self) -> bool {
         self.segments.len() == 1 && self.segments[0].captured
+    }
+
+    /// Values produced as zero-copy views inside captured segments.
+    pub(super) fn captured_view_values(&self) -> HashSet<ValueId> {
+        self.segments
+            .iter()
+            .filter(|seg| seg.captured)
+            .flat_map(|seg| seg.captured_views.iter().map(|&(vid, _)| vid))
+            .collect()
     }
 }
 
@@ -591,6 +605,84 @@ impl Executor {
     /// re-resolves each seeded shape, retiring the graph if any diverged, so a
     /// per-step-varying extent can never be replayed against a stale shape.
     /// Persistent bindings and initializers are excluded (seeded/owned elsewhere).
+    /// Seed physical capacity shapes for unresolved present-KV external outputs
+    /// of capacity-form attention nodes (`Attention`, `GroupQueryAttention`,
+    /// `IndexShare`) whose KV symbols were pinned constant for capture.
+    ///
+    /// ONNX shape inference emits a fresh derived symbol (`past_seq + q_seq`) on
+    /// `Attention`'s `present_key`/`present_value` outputs, which stays unbound
+    /// in `resolve_soft`. `ExternalBindings::seed_capture_shapes` intentionally
+    /// skips `accepts_subshape` outputs so growing-KV caches are never mistaken
+    /// for fixed capacity, and `seed_warm_decode_capture_shapes` skips external
+    /// outputs. For a capacity-form attention node whose past KV inputs already
+    /// use physical capacity (`kernel_input_uses_physical_capacity`) and whose
+    /// symbols were explicitly pinned (`node_capture_seq_independent`), the
+    /// kernel always observes the physical capacity `bound.shape` (matching
+    /// `bound_kernel_output_shape`), so seeding it before `plan_capture_segments`
+    /// prevents spurious `UnresolvedOutputShape` seams.
+    pub(super) fn seed_capacity_kv_output_shapes(
+        &self,
+        resolved: &mut FastMap<ValueId, Vec<usize>>,
+        external: &ExternalBindings<'_>,
+    ) {
+        if external.outputs.is_empty()
+            || external.inputs.is_empty()
+            || self.capacity_pinned_kv_symbols.is_empty()
+        {
+            return;
+        }
+        for entry in &self.plan {
+            let node = self.graph.node(entry.node_id);
+            let Some(slots) = attention_kv_cache_slots(node) else {
+                continue;
+            };
+            let capacity_form = !slots.past_inputs.is_empty()
+                && slots.past_inputs.len() == slots.present_outputs.len()
+                && slots
+                    .past_inputs
+                    .iter()
+                    .all(|&idx| kernel_input_uses_physical_capacity(node, idx));
+            if !capacity_form
+                || !node_capture_seq_independent(&self.graph, node, &self.capture_growing_symbols)
+            {
+                continue;
+            }
+            for (&pi_slot, &oi) in slots.past_inputs.iter().zip(slots.present_outputs.iter()) {
+                let Some(Some(ivid)) = node.inputs().get(pi_slot).copied() else {
+                    continue;
+                };
+                let Some(past_bound) = external.inputs.get(&ivid) else {
+                    continue;
+                };
+                if !past_bound.accepts_subshape {
+                    continue;
+                }
+                let Some(Some(ovid)) = node.outputs().get(oi).copied() else {
+                    continue;
+                };
+                if resolved.contains_key(&ovid) {
+                    continue;
+                }
+                let Some(bound) = external.outputs.get(&ovid) else {
+                    continue;
+                };
+                if !bound.accepts_subshape || bound.shape != past_bound.shape {
+                    continue;
+                }
+                if self.graph.try_value(ovid).is_some_and(|v| {
+                    !v.shape().is_empty()
+                        && (v.shape().len() != bound.shape.len()
+                            || v.shape().iter().zip(&bound.shape).any(|(dim, &actual)| {
+                                matches!(dim, onnx_runtime_ir::Dim::Static(s) if *s != actual)
+                            }))
+                }) {
+                    continue;
+                }
+                resolved.insert(ovid, bound.shape.clone());
+            }
+        }
+    }
+
     pub(super) fn seed_warm_decode_capture_shapes(
         &mut self,
         resolved: &mut FastMap<ValueId, Vec<usize>>,
@@ -811,6 +903,7 @@ impl Executor {
                 end: pi,
                 captured,
                 graph_index,
+                captured_views: Vec::new(),
             });
         }
 

@@ -1928,6 +1928,9 @@ pub(crate) enum CausalAttentionMask<'a> {
     AppendOrder {
         window: Option<&'a SlidingWindowMask>,
     },
+    AppendOrderMasked {
+        mask: &'a Value,
+    },
     PositionOrder {
         window: Option<&'a SlidingWindowMask>,
         mask: &'a nn::PositionCausalMask,
@@ -1997,6 +2000,7 @@ pub(crate) fn causal_attention(
                 .transpose()?,
             1,
         ),
+        CausalAttentionMask::AppendOrderMasked { mask } => (Some(mask.clone()), 1),
         CausalAttentionMask::PositionOrder {
             window,
             mask,
@@ -2311,6 +2315,7 @@ struct BlockInputs {
     positions: Value,
     cache: Option<KvValues>,
     position_history: Option<Value>,
+    attention_mask: Option<Value>,
 }
 struct BlockOutputs {
     hidden: Value,
@@ -2543,8 +2548,14 @@ impl CausalBlock {
                     sinks: self.sinks.as_ref(),
                     mask: match &self.mask {
                         ResolvedCausalMask::AppendOrder { window } => {
-                            CausalAttentionMask::AppendOrder {
-                                window: window.as_ref(),
+                            if window.is_none()
+                                && let Some(mask) = input.attention_mask.as_ref()
+                            {
+                                CausalAttentionMask::AppendOrderMasked { mask }
+                            } else {
+                                CausalAttentionMask::AppendOrder {
+                                    window: window.as_ref(),
+                                }
                             }
                         }
                         ResolvedCausalMask::PositionOrder { window, mask } => {
@@ -3236,12 +3247,41 @@ impl Module for DenseForward<'_> {
     }
 }
 
+impl DenseDecoder {
+    /// True when every causal attention layer uses pure append-order full
+    /// attention without position history, so an optional standard ONNX
+    /// `attention_mask` (`Int64 [batch, total_tokens]`) can be broadcast to
+    /// `Bool [batch, 1, 1, total_tokens]` and passed to `Attention(input 3)`
+    /// alongside `is_causal = 1`.
+    pub fn supports_attention_mask(&self) -> bool {
+        !self.position_history
+            && !self.cache_layers.is_empty()
+            && self.cache_layers.iter().all(|&i| {
+                matches!(
+                    &self.blocks[i].attention,
+                    AttentionModule::Causal(layer)
+                        if matches!(layer.mask, ResolvedCausalMask::AppendOrder { window: None })
+                )
+            })
+    }
+}
+
 impl DenseForward<'_> {
     fn forward_with_logits_indices(
         &self,
         op: &mut OpBuilder<'_>,
         input: DenseInputs,
         logits_indices: Option<&Value>,
+    ) -> Result<DenseOutputs> {
+        self.forward_with_inputs(op, input, logits_indices, None)
+    }
+
+    fn forward_with_inputs(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: DenseInputs,
+        logits_indices: Option<&Value>,
+        attention_mask: Option<&Value>,
     ) -> Result<DenseOutputs> {
         let decoder = self.decoder;
         let embedding_dtype=op.type_info(&input.embeddings)?.ok_or_else(||invalid("embedding dtype","dense computation requires declared Float32 embeddings before graph construction"))?.dtype;
@@ -3338,6 +3378,16 @@ impl DenseForward<'_> {
             let positional = position.forward(op, ids)?;
             hidden = op.add(&hidden, &positional)?;
         }
+        let attn_mask_4d = if let Some(mask) = attention_mask {
+            let bool_mask = op.cast(mask, DataType::Bool)?;
+            Some(op.onnx(
+                "Unsqueeze",
+                &[Input::Value(&bool_mask), Input::Ints(&[1, 2])],
+                &[],
+            )?)
+        } else {
+            None
+        };
         let mut caches = Vec::new();
         let mut supplied = input.caches.into_iter();
         let hidden = op.with_scope("model", |op| {
@@ -3357,6 +3407,7 @@ impl DenseForward<'_> {
                             positions: input.positions.clone(),
                             cache,
                             position_history: position_history.as_ref().map(|h| h.value.clone()),
+                            attention_mask: attn_mask_4d.clone(),
                         },
                         rotary.as_ref(),
                     )
@@ -3408,6 +3459,22 @@ impl CausalLMTask {
         limits: Limits,
         logits_indices_input: Option<&str>,
     ) -> Result<BuiltModel> {
+        self.build_with_inputs(module, limits, logits_indices_input, None)
+    }
+
+    pub fn build_with_inputs(
+        self,
+        module: &DenseDecoder,
+        limits: Limits,
+        logits_indices_input: Option<&str>,
+        attention_mask_input: Option<&str>,
+    ) -> Result<BuiltModel> {
+        if attention_mask_input.is_some() && !module.supports_attention_mask() {
+            return Err(invalid(
+                "attention_mask",
+                "this dense decoder uses position-history or sliding-window attention and does not accept an external attention_mask input",
+            ));
+        }
         let capacity =
             std::num::NonZeroUsize::new(self.options.effective_context(module.max_sequence_length))
                 .ok_or_else(|| invalid("task context", "effective capacity must be positive"))?;
@@ -3443,6 +3510,12 @@ impl CausalLMTask {
         let logits_indices = if let Some(name) = logits_indices_input {
             let rows = graph.symbol("logits_rows")?;
             Some(graph.input(name, DataType::Int64, vec![rows])?)
+        } else {
+            None
+        };
+        let attention_mask = if let Some(name) = attention_mask_input {
+            let total = graph.symbol("total_tokens")?;
+            Some(graph.input(name, DataType::Int64, vec![batch, total])?)
         } else {
             None
         };
@@ -3523,7 +3596,7 @@ impl CausalLMTask {
                 });
             }
         }
-        let result = lowered.forward_with_logits_indices(
+        let result = lowered.forward_with_inputs(
             &mut graph.ops(),
             DenseInputs {
                 embeddings: input,
@@ -3532,6 +3605,7 @@ impl CausalLMTask {
                 position_history,
             },
             logits_indices.as_ref(),
+            attention_mask.as_ref(),
         )?;
         graph.output("logits", &result.logits)?;
         graph.output("last_hidden_state", &result.hidden)?;
@@ -3541,6 +3615,7 @@ impl CausalLMTask {
         }
         let mut decoder = head_major_decoder_abi(self.options.sequence_source, &cache_bindings);
         decoder.logits_indices_input = logits_indices_input.map(str::to_owned);
+        decoder.attention_mask_input = attention_mask_input.map(str::to_owned);
         if let [layer] = module.cache_layers.as_slice()
             && let AttentionModule::Causal(attention) = &module.blocks[*layer].attention
             && matches!(attention.mask, ResolvedCausalMask::PrefixWindow(_))

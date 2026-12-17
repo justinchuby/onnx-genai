@@ -314,23 +314,26 @@ __device__ __forceinline__ void store_float(void* data, unsigned long long index
 // contiguous right-aligned valid run (greedy decode, no interior pads).
 extern "C" __global__ void derive_len(
     const void* mask, int mask_kind, unsigned long long key_len,
-    unsigned long long row_base, int* out_len) {
-  // Block-parallel min-index reduction over the mask row: each thread strides
-  // the row and records the first padded position (v < -1000) it encounters;
-  // the block-min of those indices is the overall frontier. Under the single
-  // contiguous right-aligned valid run this ABI assumes, every index < the
-  // frontier is valid and every index >= it is padded, so the block-min equals
-  // the valid length (or `key_len` if no padding is present). This is
-  // byte-identical to the prior single-thread serial scan but replaces its
-  // O(key_len) latency-bound walk (which dominates decode at wide context) with
-  // a coalesced parallel pass. Launched as grid(1,1,1) with DERIVE_LEN_THREADS
-  // threads so the geometry stays fixed and capture-safe.
+    unsigned long long row_base, unsigned long long batch_stride,
+    int* out_len) {
+  // Block-parallel min-index reduction over each batch row's mask slice:
+  // blockIdx.x selects batch row `b`, every thread strides `key_len` and
+  // records the first padded position (v < -1000) it encounters; the block-min
+  // of those indices is row `b`'s frontier. Under the single contiguous
+  // right-aligned valid run this ABI assumes, every index < the frontier is
+  // valid and every index >= it is padded, so the block-min equals the valid
+  // length (or `key_len` if no padding is present). Launched as
+  // grid(batch,1,1) with DERIVE_LEN_THREADS threads so the geometry stays
+  // fixed and capture-safe while supporting ragged batches with distinct
+  // per-row past lengths.
+  const unsigned long long b = blockIdx.x;
+  const unsigned long long base = b * batch_stride + row_base;
   const int nthreads = blockDim.x;
   const int tid = threadIdx.x;
   int local = (int)key_len;
   for (unsigned long long j = (unsigned long long)tid; j < key_len;
        j += (unsigned long long)nthreads) {
-    const unsigned long long idx = row_base + j;
+    const unsigned long long idx = base + j;
     float v;
     if (mask_kind == 1) {
       v = ((const float*)mask)[idx];
@@ -358,7 +361,7 @@ extern "C" __global__ void derive_len(
     __syncthreads();
   }
   if (tid == 0) {
-    out_len[0] = red[0];
+    out_len[b] = red[0];
   }
 }
 
@@ -372,40 +375,40 @@ extern "C" __global__ void build_kv(
     unsigned long long out_cap, unsigned long long past_cap,
     unsigned long long write_start, unsigned long long elements,
     const int* dev_len) {
-  // Capture-safe path: when `dev_len` is provided the valid length (and hence
-  // the append slot) is read from device memory rather than the host-provided
-  // `total_seq`/`write_start`/`past_seq`. `cur_seq` (=1 at decode) and the
-  // per-head capacities stay host-constant, so grid geometry never changes.
-  if (dev_len != nullptr) {
-    const int total = dev_len[0];
-    past_seq = (unsigned long long)(total - (long long)cur_seq);
-    total_seq = (unsigned long long)total;
-    write_start = past_seq;
-  }
-  // `out_cap`/`past_cap` are the per-head seq strides of the destination and
-  // (4D) source caches. When they exceed the valid length the cache is stored
-  // at a fixed physical capacity, so head h occupies a constant slot and the
-  // new token is appended at row `t` without restriding the prior rows. In the
-  // dense case out_cap==total_seq and past_cap==past_seq (legacy behavior).
-  // `write_start` lets the fixed-slot append rebuild only rows [write_start,
-  // total_seq); a full rebuild passes 0.
-  const unsigned long long span = total_seq - write_start;
+  // Capture-safe path: when `dev_len` is provided each batch row `b`'s valid
+  // length (and hence its append slot) is read from `dev_len[b]` rather than
+  // host scalars. `cur_seq` (=1 at decode) and the per-head capacities stay
+  // host-constant, so grid geometry never changes and ragged batches append
+  // each row at its own slot without overwriting neighbor rows' live KV.
+  const unsigned long long span = (dev_len != nullptr) ? cur_seq : (total_seq - write_start);
   for (unsigned long long idx = blockIdx.x * blockDim.x + threadIdx.x; idx < elements;
        idx += (unsigned long long)gridDim.x * blockDim.x) {
     unsigned long long d = idx % dim;
     unsigned long long rem = idx / dim;
-    unsigned long long t = write_start + (rem % span);
+    unsigned long long local_t = rem % span;
     rem /= span;
     unsigned long long h = rem % heads;
     unsigned long long b = rem / heads;
+    unsigned long long b_past_seq = past_seq;
+    unsigned long long b_write_start = write_start;
+    if (dev_len != nullptr) {
+      const long long b_total = (long long)dev_len[b];
+      const long long b_past = b_total - (long long)cur_seq;
+      b_past_seq = (b_past > 0) ? (unsigned long long)b_past : 0ULL;
+      b_write_start = b_past_seq;
+    }
+    unsigned long long t = b_write_start + local_t;
+    if (t >= out_cap) {
+      continue;
+    }
     float val;
-    if (has_past && t < past_seq) {
+    if (has_past && t < b_past_seq) {
       unsigned long long off = past_is_3d
-          ? (b * past_seq + t) * (heads * dim) + h * dim + d
+          ? (b * b_past_seq + t) * (heads * dim) + h * dim + d
           : ((b * heads + h) * past_cap + t) * dim + d;
       val = load_float(past, off, dtype);
     } else {
-      unsigned long long c = has_past ? (t - past_seq) : t;
+      unsigned long long c = has_past ? (t - b_past_seq) : t;
       unsigned long long off = cur_is_3d
           ? (b * cur_seq + c) * (heads * dim) + h * dim + d
           : ((b * heads + h) * cur_seq + c) * dim + d;
@@ -478,19 +481,20 @@ extern "C" __global__ void attention_row(
   if (row >= total_rows) {
     return;
   }
-  // Capture-safe path: read the growing valid length from device memory (the
-  // frontier `derive_len` scanned from the mask) instead of the host-provided
-  // extent, so the launch geometry stays fixed. The per-head key/value stride
-  // (`cap`) is the fixed physical capacity, and the score scratch is sized for
-  // `total_rows * cap`, so a device length <= cap indexes within bounds.
-  const unsigned long long total_seq =
-      (dev_len != nullptr) ? (unsigned long long)dev_len[0] : total_seq_arg;
   const unsigned long long i = row % q_seq;
   unsigned long long rem = row / q_seq;
   const unsigned long long qh = rem % q_heads;
   const unsigned long long b = rem / q_heads;
   const unsigned long long kvh = qh / group;
-  const unsigned long long srow = row * total_seq;
+  // Capture-safe path: read batch row `b`'s growing valid length from device
+  // memory (the frontier `derive_len` scanned from row `b`'s mask) instead of
+  // the host-provided extent, so the launch geometry stays fixed and ragged
+  // batches attend to their exact per-row extent. The per-head key/value
+  // stride (`cap`) is the fixed physical capacity, and `scores` has stride
+  // `total_seq_arg` per row (`>= dev_len[b]`), keeping every row disjoint.
+  const unsigned long long total_seq =
+      (dev_len != nullptr) ? (unsigned long long)dev_len[b] : total_seq_arg;
+  const unsigned long long srow = row * total_seq_arg;
   const int tid = threadIdx.x;
   const int nthreads = blockDim.x;
 
@@ -672,14 +676,14 @@ extern "C" __global__ void attention_split(
   if (row >= total_rows || split >= num_splits) {
     return;
   }
-  const unsigned long long total_seq =
-      (dev_len != nullptr) ? (unsigned long long)dev_len[0] : total_seq_arg;
   const unsigned long long i = row % q_seq;
   unsigned long long rem = row / q_seq;
   const unsigned long long qh = rem % q_heads;
   const unsigned long long b = rem / q_heads;
   const unsigned long long kvh = qh / group;
-  const unsigned long long srow = row * total_seq;
+  const unsigned long long total_seq =
+      (dev_len != nullptr) ? (unsigned long long)dev_len[b] : total_seq_arg;
+  const unsigned long long srow = row * total_seq_arg;
   const int tid = threadIdx.x;
   const int nthreads = blockDim.x;
   const unsigned long long moff = (row * num_splits + split) * 2;
@@ -1154,9 +1158,18 @@ fn std_attention_workspace_layout(
     let controls = control_batch.max(1).checked_mul(8).ok_or_else(|| {
         EpError::KernelFailed("Attention: control workspace size overflow; reduce the batch".into())
     })?;
+    let dev_len_bytes = if device_length {
+        batch.max(1).checked_mul(4).ok_or_else(|| {
+            EpError::KernelFailed(
+                "Attention: device-length workspace size overflow; reduce the batch".into(),
+            )
+        })?
+    } else {
+        0
+    };
     let sizes = [
         scores,
-        if device_length { 4 } else { 0 },
+        dev_len_bytes,
         controls,
         controls,
         if stage_key { key_bytes } else { 0 },
@@ -1711,14 +1724,20 @@ impl StandardAttentionKernel {
     /// write it to `out_len` (a device `i32`). One launch of a single thread;
     /// used by the capture-safe decode path so the growing length is read from
     /// device memory rather than host shape metadata.
+    #[allow(clippy::too_many_arguments)]
     fn launch_derive_len(
         &self,
         mask_ptr: CUdeviceptr,
         mask_kind: i32,
+        batch: usize,
         key_len: u64,
         row_base: u64,
+        batch_stride: u64,
         out_len: CUdeviceptr,
     ) -> Result<()> {
+        let grid_x = u32::try_from(batch.max(1)).map_err(|_| {
+            EpError::KernelFailed("Attention: batch exceeds CUDA grid limit for derive_len".into())
+        })?;
         let func = self
             .runtime
             .nvrtc_function(ATTENTION_MODULE, ATTENTION_SOURCE, "derive_len")?;
@@ -1728,10 +1747,11 @@ impl StandardAttentionKernel {
             .arg(&mask_kind)
             .arg(&key_len)
             .arg(&row_base)
+            .arg(&batch_stride)
             .arg(&out_len);
         unsafe {
             builder.launch(LaunchConfig {
-                grid_dim: (1, 1, 1),
+                grid_dim: (grid_x, 1, 1),
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             })
@@ -1792,13 +1812,8 @@ impl StandardAttentionKernel {
                 .unwrap_or(OutputMetadata::Absent)
         });
         validate_std_attention_outputs(self.output_slots, &output_metadata, inputs[0].dtype)?;
-        // Inputs may have been uploaded asynchronously on the EP stream. During
-        // CUDA-graph capture the uploads are recorded into the graph, so no host
-        // synchronize is issued (and none is legal); ordering is preserved by
-        // the stream the capture records.
-        if !capturing {
-            self.runtime.synchronize()?;
-        }
+        // Inputs and launches are strictly ordered on the EP stream; host
+        // readbacks (such as `nonpad_kv_seqlen` below) synchronize on demand.
 
         let q_rank = inputs[0].shape.len();
         validate_attention_head_attributes(
@@ -2336,7 +2351,27 @@ impl StandardAttentionKernel {
                     "Attention: mask last-row offset overflow; reduce the mask shape".into(),
                 )
             })?;
-            self.launch_derive_len(mask.ptr, mask.kind, key_len, row_base, dev_len_ptr)?;
+            let batch_stride = if mask.dims[0] <= 1 {
+                0
+            } else {
+                mask.dims[1]
+                    .checked_mul(mask.dims[2])
+                    .and_then(|v| v.checked_mul(key_len))
+                    .ok_or_else(|| {
+                        EpError::KernelFailed(
+                            "Attention: mask batch stride overflow; reduce the mask shape".into(),
+                        )
+                    })?
+            };
+            self.launch_derive_len(
+                mask.ptr,
+                mask.kind,
+                batch,
+                key_len,
+                row_base,
+                batch_stride,
+                dev_len_ptr,
+            )?;
         }
         // Build present_key / present_value on the device. In capacity mode
         // the append writes only the new rows [past_seq, total_seq) into
@@ -2589,9 +2624,6 @@ impl StandardAttentionKernel {
                 }
                 .map_err(|error| driver_err("launch attention_row", error))?;
             }
-        }
-        if !capturing {
-            self.runtime.synchronize()?;
         }
         *warm_state = capture_signature;
         Ok(())
@@ -3174,19 +3206,37 @@ mod alias_tests {
 
         // Launch derive_len over `mask` scanning the row at `row_base` and read
         // the device-written i32 back to the host.
-        let derive = |mask: &[f32], key_len: u64, row_base: u64| -> i32 {
+        let derive_batch = |mask: &[f32],
+                            batch: usize,
+                            key_len: u64,
+                            row_base: u64,
+                            batch_stride: u64|
+         -> Vec<i32> {
             let mask_buf = rt.alloc_raw(mask.len() * 4).unwrap();
             unsafe { rt.htod(&f32_bytes(mask), mask_buf).unwrap() };
-            let out_buf = rt.alloc_raw(std::mem::size_of::<i32>()).unwrap();
+            let out_buf = rt.alloc_raw(batch * std::mem::size_of::<i32>()).unwrap();
             kernel
-                .launch_derive_len(mask_buf, mask_kind, key_len, row_base, out_buf)
+                .launch_derive_len(
+                    mask_buf,
+                    mask_kind,
+                    batch,
+                    key_len,
+                    row_base,
+                    batch_stride,
+                    out_buf,
+                )
                 .unwrap();
             rt.synchronize().unwrap();
-            let mut out = [0u8; 4];
+            let mut out = vec![0u8; batch * 4];
             unsafe { rt.dtoh(&mut out, out_buf).unwrap() };
             unsafe { rt.free_raw(mask_buf).unwrap() };
             unsafe { rt.free_raw(out_buf).unwrap() };
-            i32::from_le_bytes(out)
+            out.chunks_exact(4)
+                .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+                .collect()
+        };
+        let derive = |mask: &[f32], key_len: u64, row_base: u64| -> i32 {
+            derive_batch(mask, 1, key_len, row_base, 0)[0]
         };
 
         // Decode: mask row [1,1,1,cap] with `total` valid then padding.
@@ -3198,6 +3248,18 @@ mod alias_tests {
             derive(&decode, cap, 0),
             total,
             "decode: device valid length must equal total_seq"
+        );
+
+        // Ragged batch=2 decode: mask [2,1,1,cap] with distinct valid lengths [2, 5].
+        let mut ragged = Vec::with_capacity(2 * cap as usize);
+        for valid in [2usize, 5usize] {
+            ragged.extend(std::iter::repeat_n(0.0f32, valid));
+            ragged.extend(std::iter::repeat_n(NEG, cap as usize - valid));
+        }
+        assert_eq!(
+            derive_batch(&ragged, 2, cap, 0, cap),
+            vec![2, 5],
+            "ragged batch: derive_len must return each row's own valid length"
         );
 
         // Prefill: causal mask [1,1,prompt_len,cap], row i valid for keys [0,i].

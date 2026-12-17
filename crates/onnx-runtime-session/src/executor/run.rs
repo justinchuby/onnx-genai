@@ -267,13 +267,28 @@ impl Executor {
             && mode == RunMode::Eager
             && stage2.plan.is_none()
             && activation_memory_planning_enabled();
-        self.streaming_transient_run = streaming_transient;
         if streaming_transient {
+            // Streaming transient runs reclaim and recycle internal executor
+            // buffers during execution. Retire any installed device graphs
+            // across all slots first so a subsequent replay can never launch
+            // against freed or repurposed addresses.
+            self.reset_all_device_graphs()?;
             self.streaming_view_refcounts.clear();
             self.streaming_dead_view_roots.clear();
         }
+        self.streaming_transient_run = streaming_transient;
+        let replay_captured_views = if mode == RunMode::Replay {
+            self.cap()
+                .capture_schedule
+                .as_ref()
+                .map(CaptureSchedule::captured_view_values)
+                .filter(|views| !views.is_empty())
+        } else {
+            None
+        };
+        let buffer_excluded = stage2.excluded.as_ref().or(replay_captured_views.as_ref());
         let prep_result = (|| -> Result<()> {
-            self.prepare_run_storage(external, &resolved, stage2.excluded.as_ref())?;
+            self.prepare_run_storage(external, &resolved, buffer_excluded)?;
             self.restore_omitted_initializer_inputs(external)?;
             let stage2_pinned_sources = stage2
                 .plan
@@ -647,6 +662,10 @@ impl Executor {
                 // their input/output contracts. Seed only unresolved values:
                 // statically/symbolically resolved shapes remain authoritative.
                 external.seed_capture_shapes(&mut resolved);
+                // Seed physical capacity shapes for unresolved present-KV
+                // external outputs of capacity-form attention nodes whose KV
+                // symbols were pinned constant for capture.
+                self.seed_capacity_kv_output_shapes(&mut resolved, external);
                 // Control-flow outputs (e.g. LongRoPE cos/sin caches) are symbolic to
                 // shape inference but stable within a generation: seed their concrete
                 // prior-run shape so downstream capturable consumers fold into
@@ -748,12 +767,12 @@ impl Executor {
         mode: RunMode,
         nested: bool,
     ) -> bool {
-        const TRANSIENT_STREAMING_THRESHOLD_BYTES: usize = 256 * 1024 * 1024;
-        if nested
-            || mode != RunMode::Eager
-            || !self.ep.device_id().is_host_accessible()
-            || self.buffer_candidate_ids.is_empty()
-        {
+        let threshold_bytes: usize = if self.ep.device_id().is_host_accessible() {
+            256 * 1024 * 1024
+        } else {
+            128 * 1024 * 1024
+        };
+        if nested || mode != RunMode::Eager || self.buffer_candidate_ids.is_empty() {
             return false;
         }
         let mut total_bytes = 0usize;
@@ -785,7 +804,7 @@ impl Executor {
             let elem_bytes = dtype.byte_size();
             let bytes = elems.saturating_mul(elem_bytes);
             total_bytes = total_bytes.saturating_add(bytes);
-            if total_bytes > TRANSIENT_STREAMING_THRESHOLD_BYTES {
+            if total_bytes > threshold_bytes {
                 return true;
             }
         }
@@ -799,6 +818,9 @@ impl Executor {
         self.streaming_transient_run = false;
         self.streaming_view_refcounts.clear();
         self.streaming_dead_view_roots.clear();
+        for buffer in self.streaming_free_pool.drain(..) {
+            let _ = self.ep.deallocate(buffer);
+        }
         let to_free: Vec<ValueId> = self
             .buffers
             .iter()
@@ -1187,13 +1209,13 @@ impl Executor {
                 // slots), so retrying is safe. Bounded by the node count.
                 let max_capture_attempts = self.plan.len() + 1;
                 let schedule = 'capture: loop {
-                    let schedule = match self.plan_capture_segments(resolved, external) {
+                    let mut schedule = match self.plan_capture_segments(resolved, external) {
                         Ok(schedule) => schedule,
                         Err(report) => return Ok(Some(ScopedRunResult::NotCapturable(report))),
                     };
                     self.last_capture_failed_node = None;
                     match self.run_plan_segmented(
-                        &schedule,
+                        &mut schedule,
                         RunMode::Capture,
                         resolved,
                         outer_scope,
@@ -1220,6 +1242,8 @@ impl Executor {
                             {
                                 // Re-plan with the offending op-type forced eager.
                                 self.if_last_predicate.clear();
+                                self.views.clear();
+                                self.pinned.clear();
                                 continue 'capture;
                             }
                             let cap = self.cap_mut();
@@ -1285,29 +1309,37 @@ impl Executor {
             RunMode::Replay => {
                 // Move the schedule out so the segmented runner can take `&mut
                 // self`; restore it afterwards for the next step's replay.
-                let Some(schedule) = self.cap_mut().capture_schedule.take() else {
+                let Some(mut schedule) = self.cap_mut().capture_schedule.take() else {
                     return Ok(Some(ScopedRunResult::NotCapturable(
                         CaptureDeclineReport::one(CaptureDecline::graph(
                             "segmented device graph replay requested without a capture schedule",
                         )),
                     )));
                 };
-                let still_valid = self.run_plan_segmented(
-                    &schedule,
+                match self.run_plan_segmented(
+                    &mut schedule,
                     RunMode::Replay,
                     resolved,
                     outer_scope,
                     external,
-                )?;
-                if still_valid {
-                    self.cap_mut().capture_schedule = Some(schedule);
-                } else {
-                    // A control-flow branch flip changed a seeded output shape:
-                    // the remaining plan already ran eagerly this step (correct
-                    // token), but the installed segments are stale. Retire the
-                    // device graph so the caller re-warms and re-captures for the
-                    // new branch. `capture_schedule` stays `None`.
-                    self.reset_device_graph()?;
+                ) {
+                    Ok(true) => {
+                        self.cap_mut().capture_schedule = Some(schedule);
+                    }
+                    Ok(false) => {
+                        // A control-flow branch flip changed a seeded output shape:
+                        // the remaining plan already ran eagerly this step (correct
+                        // token), but the installed segments are stale. Retire the
+                        // device graph so the caller re-warms and re-captures for the
+                        // new branch. `capture_schedule` stays `None`.
+                        self.reset_device_graph()?;
+                    }
+                    Err(error) => {
+                        // Retire the installed graph on replay failure so the
+                        // missing schedule can never leave a stale token active.
+                        let _ = self.reset_device_graph();
+                        return Err(error);
+                    }
                 }
             }
         }

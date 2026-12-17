@@ -388,20 +388,20 @@ fn copy_reshape(
     }
     let bytes = input.dtype.storage_bytes(input.numel());
     if bytes != 0 {
-        // Stream-ordered device copy on the EP's compute stream: the producer
-        // that wrote `input` and every downstream consumer of `output` are
-        // enqueued on the same stream, so the copy is implicitly ordered with
-        // both without a host-blocking `synchronize()`. This keeps Reshape/
-        // Squeeze off the default-stream `cuMemcpyDtoD` sync path (which drains
-        // the stream on every call and is illegal during CUDA-graph capture),
-        // while preserving the same-stream ordering that guarantees correctness.
-        unsafe {
-            runtime.dtod_async(
-                cuptr(input.data_ptr::<u8>() as *const c_void),
-                cuptr(output.data_ptr_mut::<u8>() as *const c_void),
-                bytes,
-            )?
-        };
+        let src = cuptr(input.data_ptr::<u8>() as *const c_void);
+        let dst = cuptr(output.data_ptr_mut::<u8>() as *const c_void);
+        if src != dst {
+            // Stream-ordered device copy on the EP's compute stream: the producer
+            // that wrote `input` and every downstream consumer of `output` are
+            // enqueued on the same stream, so the copy is implicitly ordered with
+            // both without a host-blocking `synchronize()`. This keeps Reshape/
+            // Squeeze off the default-stream `cuMemcpyDtoD` sync path (which drains
+            // the stream on every call and is illegal during CUDA-graph capture),
+            // while preserving the same-stream ordering that guarantees correctness.
+            unsafe {
+                runtime.dtod_async(src, dst, bytes)?;
+            }
+        }
     }
     Ok(())
 }
@@ -543,27 +543,106 @@ macro_rules! copy_factory {
             fn create(&self, _node: &Node, _shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
                 Ok(Box::new($kernel {
                     runtime: self.runtime.clone(),
+                    warmed_signature: Mutex::new(None),
                 }))
             }
         }
         #[derive(Debug)]
         struct $kernel {
             runtime: Arc<CudaRuntime>,
+            warmed_signature: Mutex<Option<ReshapeCaptureSignature>>,
         }
         impl Kernel for $kernel {
+            fn may_produce_views(&self, _input_dtypes: &[DataType]) -> bool {
+                true
+            }
             fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
                 arity($op, inputs, outputs, $min, $max, 1)?;
                 require_dense($op, inputs, outputs)?;
-                copy_reshape(&self.runtime, $op, &inputs[0], &mut outputs[0])
+                let capturing = self.runtime.is_capturing()?;
+                let mut warmed = self.warmed_signature.lock().map_err(|_| {
+                    EpError::KernelFailed(format!(
+                        "cuda_ep {}: capture signature lock was poisoned",
+                        $op
+                    ))
+                })?;
+                if capturing {
+                    let sig = warmed.as_ref().ok_or_else(|| {
+                        EpError::KernelFailed(format!(
+                            "cuda_ep {}: capture started before the fixed shape was warmed",
+                            $op
+                        ))
+                    })?;
+                    if sig.dtype != inputs[0].dtype
+                        || sig.input_shape != inputs[0].shape
+                        || sig.output_shape != outputs[0].shape
+                    {
+                        return Err(EpError::KernelFailed(format!(
+                            "cuda_ep {}: shape or dtype changed during CUDA graph capture",
+                            $op
+                        )));
+                    }
+                }
+                copy_reshape(&self.runtime, $op, &inputs[0], &mut outputs[0])?;
+                if !capturing {
+                    *warmed = Some(ReshapeCaptureSignature {
+                        dtype: inputs[0].dtype,
+                        input_shape: inputs[0].shape.to_vec(),
+                        output_shape: outputs[0].shape.to_vec(),
+                    });
+                }
+                Ok(())
             }
             fn supports_strided_input(&self, _idx: usize) -> bool {
                 false
             }
+            fn view_outputs(
+                &self,
+                inputs: &[TensorView],
+                output_shapes: &[Vec<usize>],
+                num_outputs: usize,
+            ) -> Option<Vec<ViewOutput>> {
+                if num_outputs != 1 || output_shapes.len() != 1 {
+                    return None;
+                }
+                let data = inputs.first()?;
+                if data.dtype.byte_size() == 0 || !data.is_contiguous() {
+                    return None;
+                }
+                let shape = output_shapes[0].clone();
+                let out_numel = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d))?;
+                if out_numel != data.numel() {
+                    return None;
+                }
+                let strides = compute_contiguous_strides(&shape).ok()?;
+                if let Ok(mut warmed) = self.warmed_signature.lock() {
+                    *warmed = Some(ReshapeCaptureSignature {
+                        dtype: data.dtype,
+                        input_shape: data.shape.to_vec(),
+                        output_shape: shape.clone(),
+                    });
+                }
+                Some(vec![ViewOutput {
+                    input_index: 0,
+                    strides,
+                    shape,
+                    byte_offset: data.byte_offset,
+                }])
+            }
             fn capture_support(&self) -> onnx_runtime_ep_api::CaptureSupport {
-                onnx_runtime_ep_api::CaptureSupport::unsupported(format!(
-                    "{} uses the copy path rather than a capture-validated zero-copy view",
-                    $op
-                ))
+                match self.warmed_signature.lock() {
+                    Ok(signature) if signature.is_some() => {
+                        onnx_runtime_ep_api::CaptureSupport::Supported
+                    }
+                    Ok(_) => onnx_runtime_ep_api::CaptureSupport::unsupported(format!(
+                        "{} must warm its exact shape/dtype signature before capture",
+                        $op
+                    )),
+                    Err(_) => onnx_runtime_ep_api::CaptureSupport::unsupported(format!(
+                        "{} capture signature lock was poisoned",
+                        $op
+                    )),
+                }
             }
         }
     };
@@ -630,8 +709,14 @@ impl Kernel for UnsqueezeKernel {
                 ));
             }
             signature.axes_len
-        } else if inputs.get(1).is_some_and(|v| !v.is_absent()) {
-            host_ints(&self.runtime, &inputs[1], "Unsqueeze")?.len()
+        } else if let Some(axes_input) = inputs.get(1).filter(|v| !v.is_absent()) {
+            if axes_input.shape.len() > 1 {
+                return Err(EpError::KernelFailed(format!(
+                    "cuda_ep Unsqueeze: expected 1D axes tensor, got shape {:?}",
+                    axes_input.shape
+                )));
+            }
+            axes_input.numel()
         } else {
             self.axes
                 .as_ref()
@@ -658,8 +743,56 @@ impl Kernel for UnsqueezeKernel {
         }
         Ok(())
     }
+    fn may_produce_views(&self, _input_dtypes: &[DataType]) -> bool {
+        true
+    }
     fn supports_strided_input(&self, _: usize) -> bool {
         false
+    }
+    fn view_outputs(
+        &self,
+        inputs: &[TensorView],
+        output_shapes: &[Vec<usize>],
+        num_outputs: usize,
+    ) -> Option<Vec<ViewOutput>> {
+        if num_outputs != 1 || output_shapes.len() != 1 {
+            return None;
+        }
+        let data = inputs.first()?;
+        if data.dtype.byte_size() == 0 || !data.is_contiguous() {
+            return None;
+        }
+        let axes_len = if let Some(axes_input) = inputs.get(1).filter(|v| !v.is_absent()) {
+            if axes_input.shape.len() > 1 {
+                return None;
+            }
+            axes_input.numel()
+        } else {
+            self.axes.as_ref()?.len()
+        };
+        let shape = output_shapes[0].clone();
+        if shape.len() != data.shape.len() + axes_len {
+            return None;
+        }
+        let out_numel = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d))?;
+        if out_numel != data.numel() {
+            return None;
+        }
+        let strides = compute_contiguous_strides(&shape).ok()?;
+        if let Ok(mut warmed) = self.warmed_signature.lock() {
+            *warmed = Some(UnsqueezeCaptureSignature {
+                dtype: data.dtype,
+                input_shape: data.shape.to_vec(),
+                output_shape: shape.clone(),
+                axes_len,
+            });
+        }
+        Some(vec![ViewOutput {
+            input_index: 0,
+            strides,
+            shape,
+            byte_offset: data.byte_offset,
+        }])
     }
     fn capture_support(&self) -> onnx_runtime_ep_api::CaptureSupport {
         match self.warmed_signature.lock() {

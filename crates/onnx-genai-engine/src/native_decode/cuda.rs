@@ -506,6 +506,7 @@ pub(crate) struct DecodeCudaState {
     pub(crate) mask_binding: Option<usize>,
     pub(crate) input_ids_binding: usize,
     pub(crate) position_ids_binding: Option<usize>,
+    pub(crate) logits_indices_binding: Option<usize>,
     /// Coordinate rank of the `position_ids` device binding (`1` = `[1, 1]`
     /// conventional; `N > 1` = `[N, 1, 1]` multi-axis mrope). The captured step
     /// writes `position_rank` copies of the current position, one per axis.
@@ -707,6 +708,7 @@ pub(crate) struct DecodeCudaIo<'a> {
     pub(crate) inputs_embeds: Option<CudaEmbedsBinding<'a>>,
     pub(crate) attention_mask: Option<&'a str>,
     pub(crate) position_ids: Option<&'a str>,
+    pub(crate) logits_indices: Option<&'a str>,
     pub(crate) logits: &'a str,
     /// Routed non-KV step-input ports (Inc3c). Empty for a pure token-id or
     /// embeds-only decoder. Each becomes a persistent device binding so the
@@ -1025,6 +1027,15 @@ impl NativeDecodeSession {
                 self.build_step_positions(past_len, total_len)?,
             ));
         }
+        if let Some(logits_indices_name) =
+            self.step_input_name(NativeStepInputSource::LogitsIndices)
+        {
+            let row = input_len.saturating_sub(1) as i64;
+            owned.push((
+                logits_indices_name.to_owned(),
+                Tensor::from_i64(&[1], &[row])?,
+            ));
+        }
         let state = self
             .cuda
             .as_mut()
@@ -1062,6 +1073,7 @@ impl NativeDecodeSession {
         total_len: usize,
         token_input: &str,
         position_input: Option<&str>,
+        logits_row: Option<usize>,
         error_context: &str,
     ) -> anyhow::Result<Vec<Vec<f32>>> {
         let ids = token_ids
@@ -1069,13 +1081,24 @@ impl NativeDecodeSession {
             .map(|&id| i64::from(id))
             .collect::<Vec<_>>();
         let input_ids = Tensor::from_i64(&[1, token_ids.len()], &ids)?;
-        let mut owned = Vec::with_capacity(2);
+        let mut owned = Vec::with_capacity(3);
         owned.push((token_input.to_owned(), input_ids));
         if let Some(position_ids_name) = position_input {
             owned.push((
                 position_ids_name.to_owned(),
                 self.build_step_positions(past_len, total_len)?,
             ));
+        }
+        if let Some(logits_indices_name) =
+            self.step_input_name(NativeStepInputSource::LogitsIndices)
+        {
+            let indices = if let Some(row) = logits_row {
+                Tensor::from_i64(&[1], &[row as i64])?
+            } else {
+                let all: Vec<i64> = (0..token_ids.len() as i64).collect();
+                Tensor::from_i64(&[token_ids.len()], &all)?
+            };
+            owned.push((logits_indices_name.to_owned(), indices));
         }
         self.run_cuda_eager_rows_owned(owned, total_len, error_context)
     }
@@ -1235,24 +1258,39 @@ impl NativeDecodeSession {
         token_ids: &[TokenId],
         past_len: usize,
         step_inputs: &[(String, Tensor)],
+        last_logits_only: bool,
     ) -> anyhow::Result<Vec<Vec<f32>>> {
         crate::execution_metrics::uncovered_operation();
         let rows = token_ids.len();
         let Some(padded) = self.padded_prefill_inputs(token_ids, step_inputs) else {
-            return self.decode_cuda_exact(token_ids, past_len, step_inputs);
+            let logits_row = last_logits_only.then(|| rows.saturating_sub(1));
+            return self.decode_cuda_exact(token_ids, past_len, step_inputs, logits_row);
         };
         let padded_rows = padded.tokens.len();
-        let mut logits = self.decode_cuda_exact(&padded.tokens, past_len, &padded.step_inputs)?;
-        if logits.len() < padded_rows {
-            // This decoder does not answer one logits row per query row, so
-            // there is no way to tell a real row's logits from a padded row's.
-            // Give up on padding for good and redo the forward as asked.
-            self.prefill_query_padding = false;
-            self.rewind_inner(past_len)
-                .context("discard a padded native CUDA prefill this decoder cannot map back")?;
-            return self.decode_cuda_exact(token_ids, past_len, step_inputs);
+        let has_logits_indices = self
+            .step_input_name(NativeStepInputSource::LogitsIndices)
+            .is_some();
+        let padded_logits_row =
+            (last_logits_only && has_logits_indices).then(|| rows.saturating_sub(1));
+        let mut logits = self.decode_cuda_exact(
+            &padded.tokens,
+            past_len,
+            &padded.step_inputs,
+            padded_logits_row,
+        )?;
+        if padded_logits_row.is_none() {
+            if logits.len() < padded_rows {
+                // This decoder does not answer one logits row per query row, so
+                // there is no way to tell a real row's logits from a padded row's.
+                // Give up on padding for good and redo the forward as asked.
+                self.prefill_query_padding = false;
+                self.rewind_inner(past_len)
+                    .context("discard a padded native CUDA prefill this decoder cannot map back")?;
+                let logits_row = last_logits_only.then(|| rows.saturating_sub(1));
+                return self.decode_cuda_exact(token_ids, past_len, step_inputs, logits_row);
+            }
+            logits.truncate(rows);
         }
-        logits.truncate(rows);
         let real_len = past_len
             .checked_add(rows)
             .context("native decode context length overflow")?;
@@ -1266,6 +1304,7 @@ impl NativeDecodeSession {
         token_ids: &[TokenId],
         past_len: usize,
         step_inputs: &[(String, Tensor)],
+        logits_row: Option<usize>,
     ) -> anyhow::Result<Vec<Vec<f32>>> {
         crate::execution_metrics::uncovered_operation();
         let total_len = past_len
@@ -1300,7 +1339,13 @@ impl NativeDecodeSession {
                     step_inputs,
                 );
             }
-            return self.decode_cuda_eager_step_inputs(token_ids, past_len, total_len, step_inputs);
+            return self.decode_cuda_eager_step_inputs(
+                token_ids,
+                past_len,
+                total_len,
+                step_inputs,
+                logits_row,
+            );
         }
         if let Some((name, _)) = step_inputs.first() {
             bail!(
@@ -1454,6 +1499,7 @@ impl NativeDecodeSession {
             total_len,
             &token_input,
             position_input.as_deref(),
+            logits_row,
             "decoder",
         )
     }
@@ -1651,10 +1697,11 @@ impl NativeDecodeSession {
         past_len: usize,
         total_len: usize,
         supplied: &[(String, Tensor)],
+        logits_row: Option<usize>,
     ) -> anyhow::Result<Vec<Vec<f32>>> {
         crate::execution_metrics::uncovered_operation();
-        let owned =
-            self.prepare_cuda_owned_step_inputs(token_ids, past_len, total_len, supplied)?;
+        let owned = self
+            .prepare_cuda_owned_step_inputs(token_ids, past_len, total_len, supplied, logits_row)?;
 
         let state = self
             .cuda
@@ -1691,6 +1738,7 @@ impl NativeDecodeSession {
         past_len: usize,
         total_len: usize,
         supplied: &[(String, Tensor)],
+        logits_row: Option<usize>,
     ) -> anyhow::Result<Vec<(String, Tensor)>> {
         let mut supplied_map = HashMap::with_capacity(supplied.len());
         for (name, tensor) in supplied {
@@ -1722,7 +1770,12 @@ impl NativeDecodeSession {
                         )
                     })?,
                 NativeStepInputSource::LogitsIndices => {
-                    bail!("Native CUDA does not admit the host-bound logits-indices role");
+                    if let Some(row) = logits_row {
+                        Tensor::from_i64(&[1], &[row as i64])?
+                    } else {
+                        let all: Vec<i64> = (0..token_ids.len() as i64).collect();
+                        Tensor::from_i64(&[token_ids.len()], &all)?
+                    }
                 }
                 NativeStepInputSource::ValidTokens => {
                     bail!("Native CUDA does not admit the host-bound valid-tokens role");
@@ -1847,6 +1900,7 @@ impl NativeDecodeSession {
             total_len,
             &token_input,
             position_input.as_deref(),
+            None,
             "verify",
         )
     }
@@ -3350,6 +3404,21 @@ impl DecodeCudaState {
         } else {
             None
         };
+        let logits_indices_binding = if let Some(name) = io.logits_indices {
+            let index = bindings.len();
+            let mut binding = session.allocate_device_binding(
+                name,
+                None::<String>,
+                DataType::Int64,
+                vec![1],
+                vec![1],
+            )?;
+            binding.write_bytes(0, &0i64.to_le_bytes())?;
+            bindings.push(binding);
+            Some(index)
+        } else {
+            None
+        };
         // Inc3c capture: record the per-step supplied ports that get a persistent
         // device binding — the `inputs_embeds` sequence binding (already allocated
         // above as `input_ids_binding`) plus each routed port (allocated here).
@@ -3583,6 +3652,7 @@ impl DecodeCudaState {
             mask_binding,
             input_ids_binding,
             position_ids_binding,
+            logits_indices_binding,
             position_rank,
             captured_step_inputs,
             capture_step_inputs,
