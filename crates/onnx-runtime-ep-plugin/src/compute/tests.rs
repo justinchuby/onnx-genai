@@ -417,6 +417,55 @@ fn matmul_family_ops_resolve_to_their_own_strategies() {
     ));
 }
 
+#[test]
+fn window_shape_inference_rejects_empty_dangling_and_non_scalar_inputs() {
+    // Empty tensor backed by a non-null dangling pointer (mirroring kernel_ctx.rs).
+    let dangling = std::ptr::NonNull::<i64>::dangling().as_ptr().cast();
+    let empty_1d = TensorView::new(
+        DevicePtr(dangling),
+        DataType::Int64,
+        &[0],
+        &[1],
+        DeviceId::cpu(),
+    );
+    let err = infer(&ShapeInference::Window, &[empty_1d]).unwrap_err();
+    assert!(err.contains("0-D scalar"), "{err}");
+
+    let err = shape_inference::read_scalar_i64(&empty_1d, "test scalar").unwrap_err();
+    assert!(err.contains("exactly 1 element"), "{err}");
+
+    let vec_2 = [4_i64, 8];
+    let two_1d = TensorView::new(
+        DevicePtr(vec_2.as_ptr().cast()),
+        DataType::Int64,
+        &[2],
+        &[1],
+        DeviceId::cpu(),
+    );
+    assert!(shape_inference::read_scalar_i64(&two_1d, "test scalar").is_err());
+
+    let one_1d = TensorView::new(
+        DevicePtr(vec_2.as_ptr().cast()),
+        DataType::Int64,
+        &[1],
+        &[1],
+        DeviceId::cpu(),
+    );
+    assert!(infer(&ShapeInference::Window, &[one_1d]).is_err());
+
+    let scalar = TensorView::new(
+        DevicePtr(vec_2.as_ptr().cast()),
+        DataType::Int64,
+        &[],
+        &[],
+        DeviceId::cpu(),
+    );
+    assert_eq!(
+        infer(&ShapeInference::Window, &[scalar]).unwrap(),
+        vec![vec![4]]
+    );
+}
+
 use onnx_runtime_ep_api::tensor::{DevicePtr, TensorView};
 use onnx_runtime_ir::{Attribute, DataType, DeviceId, Node, NodeId, ValueId};
 
@@ -1160,7 +1209,7 @@ fn device_shape_operand_reaches_safe_plugin_error() {
 #[test]
 fn window_length_is_the_scalar_input_value() {
     let n = [16i64];
-    let t = i64_scalar(&n, &[1], &[1]);
+    let t = i64_scalar(&n, &[], &[]);
     assert_eq!(
         infer(&ShapeInference::Window, &[t]).unwrap(),
         vec![vec![16]]
