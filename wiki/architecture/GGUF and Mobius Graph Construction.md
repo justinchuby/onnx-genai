@@ -13,7 +13,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-12-16
-updated: 2026-12-16
+updated: 2026-12-17
 ---
 
 # GGUF and Mobius Graph Construction
@@ -68,7 +68,7 @@ flowchart TB
 Mobius 构造模型时严格使用标准 ONNX opset 29 算子（`DequantizePacked`、`Transpose`、`MatMul`、`Gemm`、`Gather`、`GroupedMatMul`、`Cast`），绝不发射任何 EP 私有算子（`pkg.nxrt._private.*`）。在 `build_with_hybrid_extras()` 末尾调用 `package_gguf_functions(&mut built.graph)`，就地完成可移植打包：
 
 - **识别并封装高频权重消费链**：将打包权重及半精度权重上的 `DequantizePacked -> Transpose -> MatMul/Gemm`、`DequantizePacked -> Gather`、`DequantizePacked -> GroupedMatMul` 等组合重写为 `pkg.gguf` 域调用节点，并经 `onnx_runtime_ir::gguf_functions` 把对应的标准 opset 29 `FunctionProto` 函数体写入 `graph.model_functions`。
-- **直接导入 vs 导出图回退**：`PreparedImport::prepare()` 的直接 GGUF 导入路径明确拒绝 ORT，经 `NativeDecodeDevice::supports_bare_gguf_import()` 准入原生 CPU、Native CUDA（`native-cuda` 特性启用时，且在源准入前先验证 CUDA 设备可用性、保留底层驱动初始化错误且不做静默 CPU 回退）、HybridExperts 或 Plugin 放置（暂不包含 `TrustedDevicePlugin`）；对于裸 GGUF 缺省 `attention_mask` 与混合全局/滑动窗口注意力图（如 Gemma 3），Native CUDA 解码器支持 mask-optional 单步解码与符号 KV 维度协调（无 mask 模型允许无 fixed-state 绑定的单行事务，显式拒绝 ragged 多行批处理与多行独立事务）；在 EP 无关的 Mobius 图构建层，`modern_hybrid.rs` 在 `LFM2`/`LFM2-MoE` 缺省 `output_norm.weight` 且存在 `token_embd_norm.weight` 时条件回落到后者。支持对应 `pkg.gguf` 算子的 EP 可直接认领融合执行（即便设置为 `OptimizationLevel::None`），未被 EP 认领的调用可回退展开标准函数体（而独立的 `pkg.gguf::Dequantize` 节点仍按语义物化反量化输出）。导出后的 `.onnx` 图在同时支持 model-local `FunctionProto` 与对应 opset 29 算子（含 `DequantizePacked`）的通用运行时上亦具备完整语义定义。
+- **直接导入 vs 导出图回退**：`PreparedImport::prepare()` 的直接 GGUF 导入路径明确拒绝 ORT，经 `NativeDecodeDevice::supports_bare_gguf_import()` 准入原生 CPU、Native CUDA（`native-cuda` 特性启用时，且在源准入前先验证 CUDA 设备可用性、保留底层驱动初始化错误且不做静默 CPU 回退）、HybridExperts 或 Plugin 放置（暂不包含 `TrustedDevicePlugin`）；在 Native CUDA 上，裸 GGUF 已支持**单图 decode capture**（`captures=1, fallbacks=0`，结合 CUDA `Squeeze`/`Identity`/`Flatten`/`Unsqueeze` 零拷贝 `view_outputs()`、标准 `attention_mask` + `logits_indices` EP 无关绑定、按 batch ragged `derive_len`/`dev_len` 注意力与 `onnx-runtime-session` 的 `streaming_free_pool` 流式瞬态缓冲复用，在 Windows RTX 4060 Laptop GPU 上以 `profile_native --ep cuda --steady` 运行 `Qwen3-1.7B-Q4_K_M` 时整程峰值已提交 VMM VRAM 为 `1194 MiB`，较此前 `4530 MiB` 的 prefill 峰值大幅下降），并对缺省 `attention_mask` 与混合全局/滑动窗口注意力图（如 Gemma 3）支持 mask-optional 单步解码与符号 KV 维度协调（无 mask 模型允许无 fixed-state 绑定的单行事务，显式拒绝 ragged 多行批处理与多行独立事务）；在 EP 无关的 Mobius 图构建层，`modern_hybrid.rs` 在 `LFM2`/`LFM2-MoE` 缺省 `output_norm.weight` 且存在 `token_embd_norm.weight` 时条件回落到后者。支持对应 `pkg.gguf` 算子的 EP 可直接认领融合执行（即便设置为 `OptimizationLevel::None`），未被 EP 认领的调用可回退展开标准函数体（而独立的 `pkg.gguf::Dequantize` 节点仍按语义物化反量化输出）。导出后的 `.onnx` 图在同时支持 model-local `FunctionProto` 与对应 opset 29 算子（含 `DequantizePacked`）的通用运行时上亦具备完整语义定义。
 
 ## 四、准备产物与可移植状态身份指纹
 

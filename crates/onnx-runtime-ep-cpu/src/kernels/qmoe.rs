@@ -4342,14 +4342,52 @@ mod tests {
         target.extend(values.iter().flat_map(|value| value.to_le_bytes()));
     }
 
-    fn test_external_path() -> PathBuf {
-        static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
-        std::env::current_dir()
-            .expect("cwd")
-            .join("target-leon")
-            .join("weight-offload-tests")
-            .join(format!("qmoe-{}-{id}.bin", std::process::id()))
+    struct TempExternalFixture {
+        dir: PathBuf,
+        path: PathBuf,
+    }
+
+    impl TempExternalFixture {
+        fn write(bytes: &[u8]) -> Self {
+            static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+            let pid = std::process::id();
+            let base = std::env::temp_dir();
+            for _ in 0..64 {
+                let id = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                let dir = base.join(format!("onnx-genai-qmoe-{pid}-{id}-{nanos}"));
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&dir) {
+                    Ok(()) => {
+                        let path = dir.join("weights.bin");
+                        let fixture = Self { dir, path };
+                        std::fs::write(&fixture.path, bytes).expect("write external weights");
+                        return fixture;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => panic!("create private QMoE temp dir {}: {err}", dir.display()),
+                }
+            }
+            panic!("failed to allocate unique private QMoE temp directory after 64 attempts");
+        }
+
+        fn path(&self) -> PathBuf {
+            self.path.clone()
+        }
+    }
+
+    impl Drop for TempExternalFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_dir(&self.dir);
+        }
     }
 
     fn mapped_tensor_view<'a>(
@@ -4467,10 +4505,8 @@ mod tests {
         let fc2_scales_offset = external.len();
         append_f32_bytes(&mut external, &fc2_scales);
 
-        let path = test_external_path();
-        std::fs::create_dir_all(path.parent().expect("external parent"))
-            .expect("create external parent");
-        std::fs::write(&path, &external).expect("write external weights");
+        let fixture = TempExternalFixture::write(&external);
+        let path = fixture.path();
         let fc1_packed_ref = WeightRef::External {
             path: path.clone(),
             offset: fc1_packed_offset,
@@ -4633,7 +4669,7 @@ mod tests {
         }
         let output = final_output.expect("at least one QMoE execution");
         drop(store);
-        std::fs::remove_file(path).expect("remove external weights");
+        drop(fixture);
         MmapRun {
             output,
             catalogs_pageable: catalogs
@@ -4681,10 +4717,8 @@ mod tests {
         let fc2_scales_offset = external.len();
         append_f32_bytes(&mut external, &fc2.scales);
 
-        let path = test_external_path();
-        std::fs::create_dir_all(path.parent().expect("external parent"))
-            .expect("create external parent");
-        std::fs::write(&path, &external).expect("write external weights");
+        let fixture = TempExternalFixture::write(&external);
+        let path = fixture.path();
 
         let fc1_packed_ref = WeightRef::External {
             path: path.clone(),
@@ -4830,7 +4864,7 @@ mod tests {
         let elapsed = start.elapsed();
         let stats = crate::weight_offload_stats();
         drop(store);
-        std::fs::remove_file(path).expect("remove external weights");
+        drop(fixture);
         (
             final_output.expect("at least one execution"),
             stats,
