@@ -536,6 +536,7 @@ impl ExecutionProvider for QnnExecutionProvider {
             &ns,
             "qnn_shared_context",
             profile_label,
+            std::iter::empty(),
             || -> onnx_runtime_ep_api::Result<Arc<dyn SharedEpContextArtifact>> {
                 let ctx = self.identity.get_or_init_context()?;
                 Ok(Arc::new(QnnSharedContextArtifact::new(ctx)))
