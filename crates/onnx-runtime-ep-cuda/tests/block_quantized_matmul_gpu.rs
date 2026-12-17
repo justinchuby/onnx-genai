@@ -924,6 +924,14 @@ fn block_quantized_fast_dispatch_branches_and_chunked_cublaslt_prefill() {
         ("gguf:q4_k", 1, 1024, 37, true),
         ("gguf:q4_k", 1, 2048, 37, false),
         ("gguf:q4_k", 1, 256, 1024, false),
+        // Non-multiple-of-16 wide-N decode shapes exercising bqmm_fast_m1_c2 / c4 tail columns
+        // and 2-byte / 1-byte block alignment loaders (Q8_0, Q4_0, MXFP4, Q6_K, Q4_K).
+        ("gguf:q4_k", 1, 512, 2051, true),
+        ("gguf:q4_k", 1, 512, 4099, false),
+        ("gguf:q6_k", 1, 512, 4099, true),
+        ("gguf:q8_0", 1, 512, 2051, true),
+        ("gguf:q4_0", 1, 512, 4099, true),
+        ("mxfp4", 1, 512, 4099, true),
         ("gguf:q4_k", 2, 512, 64, true),
         ("gguf:q4_k", 4, 512, 64, false),
         ("gguf:q4_k", 8, 512, 64, true),

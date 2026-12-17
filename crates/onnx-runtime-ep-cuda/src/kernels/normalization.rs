@@ -273,10 +273,95 @@ __device__ __forceinline__ float load_rmsnorm_scale(
 }
 
 extern "C" __global__ void rmsnorm_f32(
-    const float* x,
-    const float* scale,
-    float*       y,
-    float*       invstd_out,  // null when not requested
+    const float* __restrict__ x,
+    const float* __restrict__ scale,
+    float*       __restrict__ y,
+    float*       __restrict__ invstd_out,  // null when not requested
+    const int    num_groups,
+    const int    norm_size,
+    const float  epsilon)
+{
+    const int g = blockIdx.x;
+    if (g >= num_groups) return;
+    const size_t base = (size_t)g * norm_size;
+    const float* __restrict__ x_row = x + base;
+    float* __restrict__ y_row = y + base;
+
+    extern __shared__ float red[];
+    const int tid = threadIdx.x;
+    const int nt  = blockDim.x;
+
+    const bool vec4_ok = ((norm_size & 3) == 0)
+        && ((((unsigned long long)x_row) & 15ull) == 0ull)
+        && ((((unsigned long long)scale) & 15ull) == 0ull)
+        && ((((unsigned long long)y_row) & 15ull) == 0ull);
+
+    float ss = 0.0f;
+    if (vec4_ok) {
+        const float4* __restrict__ x4 = reinterpret_cast<const float4*>(x_row);
+        const int vec_n = norm_size >> 2;
+        for (int j = tid; j < vec_n; j += nt) {
+            const float4 v = x4[j];
+            ss = __fadd_rn(ss, __fmul_rn(v.x, v.x));
+            ss = __fadd_rn(ss, __fmul_rn(v.y, v.y));
+            ss = __fadd_rn(ss, __fmul_rn(v.z, v.z));
+            ss = __fadd_rn(ss, __fmul_rn(v.w, v.w));
+        }
+    } else {
+        for (int j = tid; j < norm_size; j += nt) {
+            const float xv = x_row[j];
+            ss = __fadd_rn(ss, __fmul_rn(xv, xv));
+        }
+    }
+
+    red[tid] = ss;
+    __syncthreads();
+    for (int offset = nt >> 1; offset >= 32; offset >>= 1) {
+        if (tid < offset) red[tid] = __fadd_rn(red[tid], red[tid + offset]);
+        __syncthreads();
+    }
+    if (tid < 32) {
+        float v = (tid < nt) ? red[tid] : 0.0f;
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            v = __fadd_rn(v, __shfl_down_sync(0xffffffffu, v, o));
+        }
+        if (tid == 0) red[0] = v;
+    }
+    __syncthreads();
+
+    const float ms = red[0] / (float)norm_size;
+    const float inv_std = rsqrtf(ms + epsilon);
+    if (tid == 0 && invstd_out) invstd_out[g] = inv_std;
+
+    if (vec4_ok) {
+        const float4* __restrict__ x4 = reinterpret_cast<const float4*>(x_row);
+        const float4* __restrict__ s4 = reinterpret_cast<const float4*>(scale);
+        float4* __restrict__ y4 = reinterpret_cast<float4*>(y_row);
+        const int vec_n = norm_size >> 2;
+        for (int j = tid; j < vec_n; j += nt) {
+            const float4 xv = x4[j];
+            const float4 sv = s4[j];
+            y4[j] = make_float4(
+                xv.x * inv_std * sv.x,
+                xv.y * inv_std * sv.y,
+                xv.z * inv_std * sv.z,
+                xv.w * inv_std * sv.w);
+        }
+    } else {
+        for (int j = tid; j < norm_size; j += nt) {
+            y_row[j] = x_row[j] * inv_std * scale[j];
+        }
+    }
+}
+
+// Strict left-to-right serial f32 RMSNorm kept for ONNX_GENAI_CUDA_DISABLE_NORM_CAST_FOLD=1
+// parity debugging/rollback (matches the original unfused cast->f32-norm->cast rounding).
+extern "C" __global__ void rmsnorm_f32_strict(
+    const float* __restrict__ x,
+    const float* __restrict__ scale,
+    float*       __restrict__ y,
+    float*       __restrict__ invstd_out,  // null when not requested
     const int    num_groups,
     const int    norm_size,
     const float  epsilon)
@@ -289,26 +374,23 @@ extern "C" __global__ void rmsnorm_f32(
     const int tid = threadIdx.x;
     const int nt  = blockDim.x;
 
-    // Keep the correctness path in the CPU kernel's left-to-right f32 order.
-    // Accuracy-level-4 MatMulNBits quantizes activations, so even a one-ulp
-    // normalization difference can cross an int8 rounding boundary in decode.
     if (tid == 0) {
         float ss = 0.0f;
         for (int j = 0; j < norm_size; ++j) {
             const float xv = x[base + j];
-            // Match the CPU kernel's separate multiply then add. NVRTC otherwise
-            // contracts this expression to FMA and changes recurrent decode state.
             ss = __fadd_rn(ss, __fmul_rn(xv, xv));
         }
         red[0] = ss;
     }
     __syncthreads();
+
     const float ms = red[0] / (float)norm_size;
     const float inv_std = 1.0f / sqrtf(ms + epsilon);
     if (tid == 0 && invstd_out) invstd_out[g] = inv_std;
 
-    for (int j = tid; j < norm_size; j += nt)
+    for (int j = tid; j < norm_size; j += nt) {
         y[base + j] = x[base + j] * inv_std * scale[j];
+    }
 }
 
 extern "C" __global__ void rmsnorm_f16(
@@ -1989,6 +2071,7 @@ impl KernelFactory for RmsNormFactory {
             axis,
             epsilon,
             stash,
+            strict_f32_parity: crate::optimizer::norm_cast_fold_disabled(),
             runtime: self.runtime.clone(),
             warmed_signature: Mutex::new(None),
             last_call_capture_safe: AtomicBool::new(false),
@@ -2002,6 +2085,7 @@ pub struct RmsNormKernel {
     axis: i64,
     epsilon: f32,
     stash: RmsNormStash,
+    strict_f32_parity: bool,
     runtime: Arc<CudaRuntime>,
     warmed_signature: Mutex<Option<NormCaptureSignature>>,
     last_call_capture_safe: AtomicBool,
@@ -2111,7 +2195,11 @@ impl RmsNormKernel {
         }
 
         let entry = if self.stash == RmsNormStash::Float32 {
-            rmsnorm_entry(x.dtype)
+            if x.dtype == DataType::Float32 && self.strict_f32_parity {
+                "rmsnorm_f32_strict"
+            } else {
+                rmsnorm_entry(x.dtype)
+            }
         } else {
             "rmsnorm_staged"
         };
@@ -4366,6 +4454,7 @@ mod tests {
             axis: -1,
             epsilon: 1e-5,
             stash: RmsNormStash::Float32,
+            strict_f32_parity: false,
             runtime: runtime.clone(),
             warmed_signature: Mutex::new(None),
             last_call_capture_safe: AtomicBool::new(false),
@@ -4646,6 +4735,7 @@ mod tests {
                 axis: -1,
                 epsilon: 1e-5,
                 stash: RmsNormStash::Float32,
+                strict_f32_parity: false,
                 runtime: runtime.clone(),
                 warmed_signature: Mutex::new(None),
                 last_call_capture_safe: AtomicBool::new(false),
@@ -5138,6 +5228,7 @@ mod tests {
             axis: -1,
             epsilon,
             stash: RmsNormStash::Float32,
+            strict_f32_parity: false,
             runtime: runtime.clone(),
             warmed_signature: Mutex::new(None),
             last_call_capture_safe: AtomicBool::new(false),

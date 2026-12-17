@@ -116,6 +116,7 @@ pub struct GraphBuilder {
     facts: HashMap<ValueId, NodeIo>,
     parameters: BTreeMap<String, (TensorBinding, ValueId)>,
     constants: HashMap<u64, Vec<ValueId>>,
+    memo_pairs: HashMap<(ValueId, Vec<u8>), (ValueId, ValueId)>,
     names: HashSet<String>,
     scope: Vec<String>,
     scope_counts: HashMap<String, usize>,
@@ -141,6 +142,7 @@ impl GraphBuilder {
             facts: HashMap::new(),
             parameters: BTreeMap::new(),
             constants: HashMap::new(),
+            memo_pairs: HashMap::new(),
             names: HashSet::new(),
             scope: Vec::new(),
             scope_counts: HashMap::new(),
@@ -385,6 +387,30 @@ impl GraphBuilder {
 
 pub struct OpBuilder<'a> {
     builder: &'a mut GraphBuilder,
+}
+impl OpBuilder<'_> {
+    /// Look up or emit a pure, deterministic pair of graph values anchored on
+    /// `input` and keyed by `key` (which must encode every additional parameter
+    /// that affects the computed outputs).
+    pub(crate) fn memo_pair<F>(
+        &mut self,
+        input: &Value,
+        key: Vec<u8>,
+        build: F,
+    ) -> Result<(Value, Value)>
+    where
+        F: FnOnce(&mut OpBuilder<'_>) -> Result<(Value, Value)>,
+    {
+        let input_id = self.builder.check(input)?;
+        if let Some(&(a, b)) = self.builder.memo_pairs.get(&(input_id, key.clone())) {
+            return Ok((self.builder.handle(a), self.builder.handle(b)));
+        }
+        let (va, vb) = build(self)?;
+        let a = self.builder.check(&va)?;
+        let b = self.builder.check(&vb)?;
+        self.builder.memo_pairs.insert((input_id, key), (a, b));
+        Ok((va, vb))
+    }
 }
 struct Constant {
     tensor: TensorData,

@@ -50,6 +50,13 @@ __device__ __forceinline__ unsigned short fast_load_u16_le(const unsigned char* 
     return (unsigned short)p[0] | ((unsigned short)p[1] << 8);
 }
 
+__device__ __forceinline__ unsigned short fast_load_u16_safe(const unsigned char* p) {
+    if ((((unsigned long long)p) & 1ull) == 0ull) {
+        return *reinterpret_cast<const unsigned short*>(p);
+    }
+    return fast_load_u16_le(p);
+}
+
 __device__ __forceinline__ unsigned int fast_load_u32_le(const unsigned char* p) {
     return (unsigned int)p[0]
         | ((unsigned int)p[1] << 8)
@@ -61,7 +68,59 @@ __device__ __forceinline__ unsigned int fast_load_u32_safe(const unsigned char* 
     if ((((unsigned long long)p) & 3ull) == 0ull) {
         return *reinterpret_cast<const unsigned int*>(p);
     }
+    if ((((unsigned long long)p) & 1ull) == 0ull) {
+        const unsigned short lo = *reinterpret_cast<const unsigned short*>(p);
+        const unsigned short hi = *reinterpret_cast<const unsigned short*>(p + 2);
+        return (unsigned int)lo | ((unsigned int)hi << 16);
+    }
     return fast_load_u32_le(p);
+}
+
+// Uniform-branch 32-bit load for formats with 2-byte-aligned blocks
+// (Q4_0=18B, Q5_0=22B, IQ4_NL=18B): adjacent blocks in the same warp alternate
+// between 4-byte and 2-byte alignment, so checking only bit 0 avoids warp divergence.
+__device__ __forceinline__ unsigned int fast_load_u32_even_safe(const unsigned char* p) {
+    if ((((unsigned long long)p) & 1ull) == 0ull) {
+        const unsigned int lo = (unsigned int)(*reinterpret_cast<const unsigned short*>(p));
+        const unsigned int hi = (unsigned int)(*reinterpret_cast<const unsigned short*>(p + 2));
+        return lo | (hi << 16);
+    }
+    return fast_load_u32_le(p);
+}
+
+__device__ __forceinline__ uint2 fast_load_u2_safe(const unsigned char* p) {
+    if ((((unsigned long long)p) & 7ull) == 0ull) {
+        return *reinterpret_cast<const uint2*>(p);
+    }
+    return make_uint2(fast_load_u32_safe(p), fast_load_u32_safe(p + 4));
+}
+
+__device__ __forceinline__ uint4 fast_load_u4_safe(const unsigned char* p) {
+    if ((((unsigned long long)p) & 15ull) == 0ull) {
+        return *reinterpret_cast<const uint4*>(p);
+    }
+    return make_uint4(
+        fast_load_u32_safe(p),
+        fast_load_u32_safe(p + 4),
+        fast_load_u32_safe(p + 8),
+        fast_load_u32_safe(p + 12));
+}
+
+__device__ __forceinline__ void fast_q4_k_scales_from_u4(
+    uint4 hdr, int quarter, int* sc_lo, int* m_lo, int* sc_hi, int* m_hi)
+{
+    const int shift = (quarter & 1) << 4;
+    if (quarter < 2) {
+        *sc_lo = (int)((hdr.y >> shift) & 63u);
+        *m_lo  = (int)((hdr.z >> shift) & 63u);
+        *sc_hi = (int)((hdr.y >> (shift + 8)) & 63u);
+        *m_hi  = (int)((hdr.z >> (shift + 8)) & 63u);
+    } else {
+        *sc_lo = (int)(((hdr.w >> shift) & 15u) | (((hdr.y >> (shift + 6)) & 3u) << 4));
+        *m_lo  = (int)(((hdr.w >> (shift + 4)) & 15u) | (((hdr.z >> (shift + 6)) & 3u) << 4));
+        *sc_hi = (int)(((hdr.w >> (shift + 8)) & 15u) | (((hdr.y >> (shift + 14)) & 3u) << 4));
+        *m_hi  = (int)(((hdr.w >> (shift + 12)) & 15u) | (((hdr.z >> (shift + 14)) & 3u) << 4));
+    }
 }
 
 __device__ __forceinline__ float fast_fp16_to_fp32(unsigned short bits) {
@@ -119,6 +178,33 @@ __device__ __forceinline__ float4 fast_load_f4(const float* p) {
     return make_float4(p[0], p[1], p[2], p[3]);
 }
 
+template<bool GUARD>
+__device__ __forceinline__ float4 fast_load_f4_guarded(
+    const float* __restrict__ act, int k, int elem_base)
+{
+    if (!GUARD) {
+        return fast_load_f4(act + elem_base);
+    }
+    if (elem_base >= k) {
+        return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    if (k - elem_base >= 4) {
+        return fast_load_f4(act + elem_base);
+    }
+    return make_float4(
+        act[elem_base],
+        elem_base + 1 < k ? act[elem_base + 1] : 0.0f,
+        elem_base + 2 < k ? act[elem_base + 2] : 0.0f,
+        0.0f);
+}
+
+template<bool GUARD>
+__device__ __forceinline__ float fast_load_f1_guarded(
+    const float* __restrict__ act, int k, int elem)
+{
+    return (!GUARD || elem < k) ? act[elem] : 0.0f;
+}
+
 __device__ __forceinline__ void fast_store_f4(float* p, float4 v) {
     if ((((unsigned long long)p) & 15ull) == 0ull) {
         *reinterpret_cast<float4*>(p) = v;
@@ -136,6 +222,30 @@ __device__ __forceinline__ float fast_warp_sum(float v) {
         v += __shfl_down_sync(0xffffffffu, v, offset);
     }
     return v;
+}
+
+// Accumulate 4 consecutive dequantized FP32 weights against a preloaded float4
+// M=1 activation. Forming each weight before multiplying by `a` matches the
+// reference dequantization semantics and prevents intermediate overflow on
+// extreme inputs; `GUARD` skips out-of-range tail lanes completely.
+template<bool GUARD>
+__device__ __forceinline__ float accum4_m1(
+    float acc,
+    int k,
+    int elem_base,
+    float4 a,
+    float w0, float w1, float w2, float w3)
+{
+    float s;
+    if (!GUARD || elem_base + 3 < k) {
+        s = (a.x * w0 + a.y * w1) + (a.z * w2 + a.w * w3);
+    } else {
+        s = 0.0f;
+        if (elem_base + 0 < k) s += a.x * w0;
+        if (elem_base + 1 < k) s += a.y * w1;
+        if (elem_base + 2 < k) s += a.z * w2;
+    }
+    return acc + s;
 }
 
 // Accumulate 4 consecutive decoded weights into acc[0..TILE_M-1].
@@ -236,6 +346,65 @@ __device__ __forceinline__ void store1(
 #define FAST_QK 256
 #define FAST_BLOCK_BYTES 144
 
+template<int COLS, bool GUARD>
+__device__ __forceinline__ void step_block_dot_m1(
+    const unsigned char* const __restrict__ row_ptrs[COLS],
+    unsigned long long byte_off,
+    const float* __restrict__ act,
+    int k,
+    int block_base_elem,
+    int lane,
+    float acc[COLS])
+{
+    const int quarter = lane >> 3;
+    const int word = lane & 7;
+    const int elem_lo = block_base_elem + quarter * 64 + word * 4;
+    const int elem_hi = elem_lo + 32;
+    if (GUARD && elem_lo >= k) {
+        return;
+    }
+
+    const float4 a_lo = fast_load_f4_guarded<GUARD>(act, k, elem_lo);
+    const float4 a_hi = fast_load_f4_guarded<GUARD>(act, k, elem_hi);
+
+#pragma unroll
+    for (int c = 0; c < COLS; ++c) {
+        const unsigned char* __restrict__ data = row_ptrs[c] + byte_off;
+        const uint4 hdr = fast_load_u4_safe(data);
+        const unsigned int q4 = fast_load_u32_safe(data + 16 + lane * 4);
+        const float d = fast_fp16_to_fp32((unsigned short)(hdr.x & 0xffffu));
+        const float dmin = fast_fp16_to_fp32((unsigned short)(hdr.x >> 16));
+
+        int sc_lo, m_lo, sc_hi, m_hi;
+        fast_q4_k_scales_from_u4(hdr, quarter, &sc_lo, &m_lo, &sc_hi, &m_hi);
+
+        const float d_sc_lo = d * (float)sc_lo;
+        const float dmin_m_lo = __fmul_rn(dmin, (float)m_lo);
+        const float d_sc_hi = d * (float)sc_hi;
+        const float dmin_m_hi = __fmul_rn(dmin, (float)m_hi);
+
+        const unsigned int b0 = (q4 >> 0) & 0xffu;
+        const unsigned int b1 = (q4 >> 8) & 0xffu;
+        const unsigned int b2 = (q4 >> 16) & 0xffu;
+        const unsigned int b3 = (q4 >> 24) & 0xffu;
+
+        acc[c] = accum4_m1<GUARD>(
+            acc[c], k, elem_lo, a_lo,
+            __fsub_rn(__fmul_rn(d_sc_lo, (float)(b0 & 15u)), dmin_m_lo),
+            __fsub_rn(__fmul_rn(d_sc_lo, (float)(b1 & 15u)), dmin_m_lo),
+            __fsub_rn(__fmul_rn(d_sc_lo, (float)(b2 & 15u)), dmin_m_lo),
+            __fsub_rn(__fmul_rn(d_sc_lo, (float)(b3 & 15u)), dmin_m_lo));
+        if (!GUARD || elem_hi < k) {
+            acc[c] = accum4_m1<GUARD>(
+                acc[c], k, elem_hi, a_hi,
+                __fsub_rn(__fmul_rn(d_sc_hi, (float)(b0 >> 4)), dmin_m_hi),
+                __fsub_rn(__fmul_rn(d_sc_hi, (float)(b1 >> 4)), dmin_m_hi),
+                __fsub_rn(__fmul_rn(d_sc_hi, (float)(b2 >> 4)), dmin_m_hi),
+                __fsub_rn(__fmul_rn(d_sc_hi, (float)(b3 >> 4)), dmin_m_hi));
+        }
+    }
+}
+
 template<int TILE_M, bool GUARD>
 __device__ __forceinline__ void step_block_dot(
     const unsigned char* __restrict__ data,
@@ -249,12 +418,12 @@ __device__ __forceinline__ void step_block_dot(
 {
     const int quarter = lane >> 3;
     const int word = lane & 7;
-    const float d = fast_fp16_to_fp32(fast_load_u16_le(data));
-    const float dmin = fast_fp16_to_fp32(fast_load_u16_le(data + 2));
+    const uint4 hdr = fast_load_u4_safe(data);
+    const float d = fast_fp16_to_fp32((unsigned short)(hdr.x & 0xffffu));
+    const float dmin = fast_fp16_to_fp32((unsigned short)(hdr.x >> 16));
 
     int sc_lo, m_lo, sc_hi, m_hi;
-    fast_q4_k_scale_min(data + 4, 2 * quarter, &sc_lo, &m_lo);
-    fast_q4_k_scale_min(data + 4, 2 * quarter + 1, &sc_hi, &m_hi);
+    fast_q4_k_scales_from_u4(hdr, quarter, &sc_lo, &m_lo, &sc_hi, &m_hi);
 
     const float d_sc_lo = d * (float)sc_lo;
     const float dmin_m_lo = __fmul_rn(dmin, (float)m_lo);
@@ -294,12 +463,12 @@ __device__ __forceinline__ void step_block_dequant(
 {
     const int quarter = lane >> 3;
     const int word = lane & 7;
-    const float d = fast_fp16_to_fp32(fast_load_u16_le(data));
-    const float dmin = fast_fp16_to_fp32(fast_load_u16_le(data + 2));
+    const uint4 hdr = fast_load_u4_safe(data);
+    const float d = fast_fp16_to_fp32((unsigned short)(hdr.x & 0xffffu));
+    const float dmin = fast_fp16_to_fp32((unsigned short)(hdr.x >> 16));
 
     int sc_lo, m_lo, sc_hi, m_hi;
-    fast_q4_k_scale_min(data + 4, 2 * quarter, &sc_lo, &m_lo);
-    fast_q4_k_scale_min(data + 4, 2 * quarter + 1, &sc_hi, &m_hi);
+    fast_q4_k_scales_from_u4(hdr, quarter, &sc_lo, &m_lo, &sc_hi, &m_hi);
 
     const float d_sc_lo = d * (float)sc_lo;
     const float dmin_m_lo = __fmul_rn(dmin, (float)m_lo);
@@ -331,6 +500,67 @@ __device__ __forceinline__ void step_block_dequant(
 #define FAST_QK 256
 #define FAST_BLOCK_BYTES 210
 
+template<int COLS, bool GUARD>
+__device__ __forceinline__ void step_block_dot_m1(
+    const unsigned char* const __restrict__ row_ptrs[COLS],
+    unsigned long long byte_off,
+    const float* __restrict__ act,
+    int k,
+    int block_base_elem,
+    int lane,
+    float acc[COLS])
+{
+    const int s_lane = lane >> 4;
+    const int base0 = block_base_elem + lane;
+    const int base1 = base0 + 128;
+    const float a0 = fast_load_f1_guarded<GUARD>(act, k, base0 + 0);
+    const float a1 = fast_load_f1_guarded<GUARD>(act, k, base0 + 32);
+    const float a2 = fast_load_f1_guarded<GUARD>(act, k, base0 + 64);
+    const float a3 = fast_load_f1_guarded<GUARD>(act, k, base0 + 96);
+    const float a4 = fast_load_f1_guarded<GUARD>(act, k, base1 + 0);
+    const float a5 = fast_load_f1_guarded<GUARD>(act, k, base1 + 32);
+    const float a6 = fast_load_f1_guarded<GUARD>(act, k, base1 + 64);
+    const float a7 = fast_load_f1_guarded<GUARD>(act, k, base1 + 96);
+
+#pragma unroll
+    for (int c = 0; c < COLS; ++c) {
+        const unsigned char* __restrict__ data = row_ptrs[c] + byte_off;
+        const float d = fast_fp16_to_fp32(fast_load_u16_safe(data + 208));
+
+        const unsigned char ql0_0 = data[lane];
+        const unsigned char ql1_0 = data[32 + lane];
+        const unsigned char qh_0 = data[128 + lane];
+        const int s0 = 192 + s_lane;
+
+        const int q0 = (int)((ql0_0 & 15u) | ((qh_0 & 3u) << 4)) - 32;
+        const int q1 = (int)((ql1_0 & 15u) | (((qh_0 >> 2) & 3u) << 4)) - 32;
+        const int q2 = (int)((ql0_0 >> 4) | (((qh_0 >> 4) & 3u) << 4)) - 32;
+        const int q3 = (int)((ql1_0 >> 4) | (((qh_0 >> 6) & 3u) << 4)) - 32;
+
+        float block_sum = 0.0f;
+        if (!GUARD || base0 + 0 < k)  block_sum += a0 * (d * (float)((signed char)data[s0 + 0]) * (float)q0);
+        if (!GUARD || base0 + 32 < k) block_sum += a1 * (d * (float)((signed char)data[s0 + 2]) * (float)q1);
+        if (!GUARD || base0 + 64 < k) block_sum += a2 * (d * (float)((signed char)data[s0 + 4]) * (float)q2);
+        if (!GUARD || base0 + 96 < k) block_sum += a3 * (d * (float)((signed char)data[s0 + 6]) * (float)q3);
+
+        const unsigned char ql0_1 = data[64 + lane];
+        const unsigned char ql1_1 = data[96 + lane];
+        const unsigned char qh_1 = data[160 + lane];
+        const int s1 = 200 + s_lane;
+
+        const int q4 = (int)((ql0_1 & 15u) | ((qh_1 & 3u) << 4)) - 32;
+        const int q5 = (int)((ql1_1 & 15u) | (((qh_1 >> 2) & 3u) << 4)) - 32;
+        const int q6 = (int)((ql0_1 >> 4) | (((qh_1 >> 4) & 3u) << 4)) - 32;
+        const int q7 = (int)((ql1_1 >> 4) | (((qh_1 >> 6) & 3u) << 4)) - 32;
+
+        if (!GUARD || base1 + 0 < k)  block_sum += a4 * (d * (float)((signed char)data[s1 + 0]) * (float)q4);
+        if (!GUARD || base1 + 32 < k) block_sum += a5 * (d * (float)((signed char)data[s1 + 2]) * (float)q5);
+        if (!GUARD || base1 + 64 < k) block_sum += a6 * (d * (float)((signed char)data[s1 + 4]) * (float)q6);
+        if (!GUARD || base1 + 96 < k) block_sum += a7 * (d * (float)((signed char)data[s1 + 6]) * (float)q7);
+        acc[c] += block_sum;
+    }
+}
+
 template<int TILE_M, bool GUARD>
 __device__ __forceinline__ void step_block_dot(
     const unsigned char* __restrict__ data,
@@ -342,7 +572,7 @@ __device__ __forceinline__ void step_block_dot(
     int lane,
     float acc[TILE_M])
 {
-    const float d = fast_fp16_to_fp32(fast_load_u16_le(data + 208));
+    const float d = fast_fp16_to_fp32(fast_load_u16_safe(data + 208));
     const int s_lane = lane >> 4;
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
@@ -372,7 +602,7 @@ __device__ __forceinline__ void step_block_dequant(
     int block_base_elem,
     int lane)
 {
-    const float d = fast_fp16_to_fp32(fast_load_u16_le(data + 208));
+    const float d = fast_fp16_to_fp32(fast_load_u16_safe(data + 208));
     const int s_lane = lane >> 4;
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
@@ -398,6 +628,78 @@ __device__ __forceinline__ void step_block_dequant(
 #define FAST_QK 256
 #define FAST_BLOCK_BYTES 176
 
+template<int COLS, bool GUARD>
+__device__ __forceinline__ void step_block_dot_m1(
+    const unsigned char* const __restrict__ row_ptrs[COLS],
+    unsigned long long byte_off,
+    const float* __restrict__ act,
+    int k,
+    int block_base_elem,
+    int lane,
+    float acc[COLS])
+{
+    const int quarter = lane >> 3;
+    const int word = lane & 7;
+    const int elem_lo = block_base_elem + quarter * 64 + word * 4;
+    const int elem_hi = elem_lo + 32;
+    if (GUARD && elem_lo >= k) {
+        return;
+    }
+
+    const float4 a_lo = fast_load_f4_guarded<GUARD>(act, k, elem_lo);
+    const float4 a_hi = fast_load_f4_guarded<GUARD>(act, k, elem_hi);
+    const int bit_lo = 2 * quarter;
+    const int bit_hi = bit_lo + 1;
+
+#pragma unroll
+    for (int c = 0; c < COLS; ++c) {
+        const unsigned char* __restrict__ data = row_ptrs[c] + byte_off;
+        const uint4 hdr = fast_load_u4_safe(data);
+        const unsigned int qh4 = fast_load_u32_safe(data + 16 + word * 4);
+        const unsigned int qs4 = fast_load_u32_safe(data + 48 + lane * 4);
+        const float d = fast_fp16_to_fp32((unsigned short)(hdr.x & 0xffffu));
+        const float dmin = fast_fp16_to_fp32((unsigned short)(hdr.x >> 16));
+
+        int sc_lo, m_lo, sc_hi, m_hi;
+        fast_q4_k_scales_from_u4(hdr, quarter, &sc_lo, &m_lo, &sc_hi, &m_hi);
+
+        const float d_sc_lo = d * (float)sc_lo;
+        const float dmin_m_lo = __fmul_rn(dmin, (float)m_lo);
+        const float d_sc_hi = d * (float)sc_hi;
+        const float dmin_m_hi = __fmul_rn(dmin, (float)m_hi);
+
+        const unsigned int b0 = (qs4 >> 0) & 0xffu;
+        const unsigned int b1 = (qs4 >> 8) & 0xffu;
+        const unsigned int b2 = (qs4 >> 16) & 0xffu;
+        const unsigned int b3 = (qs4 >> 24) & 0xffu;
+
+        const int q0_lo = (int)(b0 & 15u) + (int)(((qh4 >> (0  + bit_lo)) & 1u) << 4);
+        const int q1_lo = (int)(b1 & 15u) + (int)(((qh4 >> (8  + bit_lo)) & 1u) << 4);
+        const int q2_lo = (int)(b2 & 15u) + (int)(((qh4 >> (16 + bit_lo)) & 1u) << 4);
+        const int q3_lo = (int)(b3 & 15u) + (int)(((qh4 >> (24 + bit_lo)) & 1u) << 4);
+
+        const int q0_hi = (int)(b0 >> 4) + (int)(((qh4 >> (0  + bit_hi)) & 1u) << 4);
+        const int q1_hi = (int)(b1 >> 4) + (int)(((qh4 >> (8  + bit_hi)) & 1u) << 4);
+        const int q2_hi = (int)(b2 >> 4) + (int)(((qh4 >> (16 + bit_hi)) & 1u) << 4);
+        const int q3_hi = (int)(b3 >> 4) + (int)(((qh4 >> (24 + bit_hi)) & 1u) << 4);
+
+        acc[c] = accum4_m1<GUARD>(
+            acc[c], k, elem_lo, a_lo,
+            __fsub_rn(__fmul_rn(d_sc_lo, (float)q0_lo), dmin_m_lo),
+            __fsub_rn(__fmul_rn(d_sc_lo, (float)q1_lo), dmin_m_lo),
+            __fsub_rn(__fmul_rn(d_sc_lo, (float)q2_lo), dmin_m_lo),
+            __fsub_rn(__fmul_rn(d_sc_lo, (float)q3_lo), dmin_m_lo));
+        if (!GUARD || elem_hi < k) {
+            acc[c] = accum4_m1<GUARD>(
+                acc[c], k, elem_hi, a_hi,
+                __fsub_rn(__fmul_rn(d_sc_hi, (float)q0_hi), dmin_m_hi),
+                __fsub_rn(__fmul_rn(d_sc_hi, (float)q1_hi), dmin_m_hi),
+                __fsub_rn(__fmul_rn(d_sc_hi, (float)q2_hi), dmin_m_hi),
+                __fsub_rn(__fmul_rn(d_sc_hi, (float)q3_hi), dmin_m_hi));
+        }
+    }
+}
+
 template<int TILE_M, bool GUARD>
 __device__ __forceinline__ void step_block_dot(
     const unsigned char* __restrict__ data,
@@ -409,26 +711,42 @@ __device__ __forceinline__ void step_block_dot(
     int lane,
     float acc[TILE_M])
 {
-    const float d = fast_fp16_to_fp32(fast_load_u16_le(data));
-    const float dmin = fast_fp16_to_fp32(fast_load_u16_le(data + 2));
-    const unsigned char high = data[16 + lane];
+    const int quarter = lane >> 3;
+    const int word = lane & 7;
+    const uint4 hdr = fast_load_u4_safe(data);
+    const unsigned int qh4 = fast_load_u32_safe(data + 16 + word * 4);
+    const unsigned int qs4 = fast_load_u32_safe(data + 48 + lane * 4);
+    const float d = fast_fp16_to_fp32((unsigned short)(hdr.x & 0xffffu));
+    const float dmin = fast_fp16_to_fp32((unsigned short)(hdr.x >> 16));
 
-#pragma unroll
-    for (int quarter = 0; quarter < 4; ++quarter) {
-        const unsigned char pq = data[48 + 32 * quarter + lane];
-        int sc0, m0, sc1, m1;
-        fast_q4_k_scale_min(data + 4, 2 * quarter, &sc0, &m0);
-        fast_q4_k_scale_min(data + 4, 2 * quarter + 1, &sc1, &m1);
+    int sc_lo, m_lo, sc_hi, m_hi;
+    fast_q4_k_scales_from_u4(hdr, quarter, &sc_lo, &m_lo, &sc_hi, &m_hi);
 
-        const int q0 = (int)(pq & 15u) + ((high & (1u << (2 * quarter))) ? 16 : 0);
-        const int q1 = (int)(pq >> 4) + ((high & (1u << (2 * quarter + 1))) ? 16 : 0);
-        const float w0 = __fsub_rn(__fmul_rn(d * (float)sc0, (float)q0), __fmul_rn(dmin, (float)m0));
-        const float w1 = __fsub_rn(__fmul_rn(d * (float)sc1, (float)q1), __fmul_rn(dmin, (float)m1));
+    const float d_sc_lo = d * (float)sc_lo;
+    const float dmin_m_lo = __fmul_rn(dmin, (float)m_lo);
+    const float d_sc_hi = d * (float)sc_hi;
+    const float dmin_m_hi = __fmul_rn(dmin, (float)m_hi);
 
-        const int base = block_base_elem + 64 * quarter + lane;
-        accum1<TILE_M, GUARD>(acc, act_base, k_u64, k, row_count, base, w0);
-        accum1<TILE_M, GUARD>(acc, act_base, k_u64, k, row_count, base + 32, w1);
-    }
+    const int bit_lo = 2 * quarter;
+    const int bit_hi = bit_lo + 1;
+    const unsigned int b0 = (qs4 >> 0) & 0xffu;
+    const unsigned int b1 = (qs4 >> 8) & 0xffu;
+    const unsigned int b2 = (qs4 >> 16) & 0xffu;
+    const unsigned int b3 = (qs4 >> 24) & 0xffu;
+
+    const int elem_lo = block_base_elem + quarter * 64 + word * 4;
+    accum4<TILE_M, GUARD>(
+        acc, act_base, k_u64, k, row_count, elem_lo,
+        __fsub_rn(__fmul_rn(d_sc_lo, (float)((int)(b0 & 15u) + (int)(((qh4 >> (0  + bit_lo)) & 1u) << 4))), dmin_m_lo),
+        __fsub_rn(__fmul_rn(d_sc_lo, (float)((int)(b1 & 15u) + (int)(((qh4 >> (8  + bit_lo)) & 1u) << 4))), dmin_m_lo),
+        __fsub_rn(__fmul_rn(d_sc_lo, (float)((int)(b2 & 15u) + (int)(((qh4 >> (16 + bit_lo)) & 1u) << 4))), dmin_m_lo),
+        __fsub_rn(__fmul_rn(d_sc_lo, (float)((int)(b3 & 15u) + (int)(((qh4 >> (24 + bit_lo)) & 1u) << 4))), dmin_m_lo));
+    accum4<TILE_M, GUARD>(
+        acc, act_base, k_u64, k, row_count, elem_lo + 32,
+        __fsub_rn(__fmul_rn(d_sc_hi, (float)((int)(b0 >> 4) + (int)(((qh4 >> (0  + bit_hi)) & 1u) << 4))), dmin_m_hi),
+        __fsub_rn(__fmul_rn(d_sc_hi, (float)((int)(b1 >> 4) + (int)(((qh4 >> (8  + bit_hi)) & 1u) << 4))), dmin_m_hi),
+        __fsub_rn(__fmul_rn(d_sc_hi, (float)((int)(b2 >> 4) + (int)(((qh4 >> (16 + bit_hi)) & 1u) << 4))), dmin_m_hi),
+        __fsub_rn(__fmul_rn(d_sc_hi, (float)((int)(b3 >> 4) + (int)(((qh4 >> (24 + bit_hi)) & 1u) << 4))), dmin_m_hi));
 }
 
 template<bool GUARD>
@@ -439,31 +757,90 @@ __device__ __forceinline__ void step_block_dequant(
     int block_base_elem,
     int lane)
 {
-    const float d = fast_fp16_to_fp32(fast_load_u16_le(data));
-    const float dmin = fast_fp16_to_fp32(fast_load_u16_le(data + 2));
-    const unsigned char high = data[16 + lane];
+    const int quarter = lane >> 3;
+    const int word = lane & 7;
+    const uint4 hdr = fast_load_u4_safe(data);
+    const unsigned int qh4 = fast_load_u32_safe(data + 16 + word * 4);
+    const unsigned int qs4 = fast_load_u32_safe(data + 48 + lane * 4);
+    const float d = fast_fp16_to_fp32((unsigned short)(hdr.x & 0xffffu));
+    const float dmin = fast_fp16_to_fp32((unsigned short)(hdr.x >> 16));
 
-#pragma unroll
-    for (int quarter = 0; quarter < 4; ++quarter) {
-        const unsigned char pq = data[48 + 32 * quarter + lane];
-        int sc0, m0, sc1, m1;
-        fast_q4_k_scale_min(data + 4, 2 * quarter, &sc0, &m0);
-        fast_q4_k_scale_min(data + 4, 2 * quarter + 1, &sc1, &m1);
+    int sc_lo, m_lo, sc_hi, m_hi;
+    fast_q4_k_scales_from_u4(hdr, quarter, &sc_lo, &m_lo, &sc_hi, &m_hi);
 
-        const int q0 = (int)(pq & 15u) + ((high & (1u << (2 * quarter))) ? 16 : 0);
-        const int q1 = (int)(pq >> 4) + ((high & (1u << (2 * quarter + 1))) ? 16 : 0);
-        const float w0 = __fsub_rn(__fmul_rn(d * (float)sc0, (float)q0), __fmul_rn(dmin, (float)m0));
-        const float w1 = __fsub_rn(__fmul_rn(d * (float)sc1, (float)q1), __fmul_rn(dmin, (float)m1));
+    const float d_sc_lo = d * (float)sc_lo;
+    const float dmin_m_lo = __fmul_rn(dmin, (float)m_lo);
+    const float d_sc_hi = d * (float)sc_hi;
+    const float dmin_m_hi = __fmul_rn(dmin, (float)m_hi);
 
-        const int base = block_base_elem + 64 * quarter + lane;
-        store1<GUARD>(out_row, k, base, w0);
-        store1<GUARD>(out_row, k, base + 32, w1);
-    }
+    const int bit_lo = 2 * quarter;
+    const int bit_hi = bit_lo + 1;
+    const unsigned int b0 = (qs4 >> 0) & 0xffu;
+    const unsigned int b1 = (qs4 >> 8) & 0xffu;
+    const unsigned int b2 = (qs4 >> 16) & 0xffu;
+    const unsigned int b3 = (qs4 >> 24) & 0xffu;
+
+    const int elem_lo = block_base_elem + quarter * 64 + word * 4;
+    store4<GUARD>(
+        out_row, k, elem_lo,
+        __fsub_rn(__fmul_rn(d_sc_lo, (float)((int)(b0 & 15u) + (int)(((qh4 >> (0  + bit_lo)) & 1u) << 4))), dmin_m_lo),
+        __fsub_rn(__fmul_rn(d_sc_lo, (float)((int)(b1 & 15u) + (int)(((qh4 >> (8  + bit_lo)) & 1u) << 4))), dmin_m_lo),
+        __fsub_rn(__fmul_rn(d_sc_lo, (float)((int)(b2 & 15u) + (int)(((qh4 >> (16 + bit_lo)) & 1u) << 4))), dmin_m_lo),
+        __fsub_rn(__fmul_rn(d_sc_lo, (float)((int)(b3 & 15u) + (int)(((qh4 >> (24 + bit_lo)) & 1u) << 4))), dmin_m_lo));
+    store4<GUARD>(
+        out_row, k, elem_lo + 32,
+        __fsub_rn(__fmul_rn(d_sc_hi, (float)((int)(b0 >> 4) + (int)(((qh4 >> (0  + bit_hi)) & 1u) << 4))), dmin_m_hi),
+        __fsub_rn(__fmul_rn(d_sc_hi, (float)((int)(b1 >> 4) + (int)(((qh4 >> (8  + bit_hi)) & 1u) << 4))), dmin_m_hi),
+        __fsub_rn(__fmul_rn(d_sc_hi, (float)((int)(b2 >> 4) + (int)(((qh4 >> (16 + bit_hi)) & 1u) << 4))), dmin_m_hi),
+        __fsub_rn(__fmul_rn(d_sc_hi, (float)((int)(b3 >> 4) + (int)(((qh4 >> (24 + bit_hi)) & 1u) << 4))), dmin_m_hi));
 }
 
 #elif FAST_FMT == FMT_Q3_K
 #define FAST_QK 256
 #define FAST_BLOCK_BYTES 110
+
+template<int COLS, bool GUARD>
+__device__ __forceinline__ void step_block_dot_m1(
+    const unsigned char* const __restrict__ row_ptrs[COLS],
+    unsigned long long byte_off,
+    const float* __restrict__ act,
+    int k,
+    int block_base_elem,
+    int lane,
+    float acc[COLS])
+{
+    const int s_lane = lane >> 4;
+    float a[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        a[i] = fast_load_f1_guarded<GUARD>(act, k, block_base_elem + i * 32 + lane);
+    }
+
+#pragma unroll
+    for (int c = 0; c < COLS; ++c) {
+        const unsigned char* __restrict__ data = row_ptrs[c] + byte_off;
+        const float d = fast_fp16_to_fp32(fast_load_u16_safe(data + 108));
+        const unsigned char hm = data[lane];
+        float block_sum = 0.0f;
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const unsigned char qbyte = data[32 + 32 * half + lane];
+#pragma unroll
+            for (int quarter = 0; quarter < 4; ++quarter) {
+                const int elem = block_base_elem + 128 * half + 32 * quarter + lane;
+                if (!GUARD || elem < k) {
+                    const unsigned char low = (qbyte >> (2 * quarter)) & 3u;
+                    const int high = hm & (1u << (4 * half + quarter));
+                    const int quant = high ? (int)low : (int)low - 4;
+                    const int sc = fast_q3_k_scale(data + 96, 8 * half + 2 * quarter + s_lane);
+                    const float w = d * (float)sc * (float)quant;
+                    block_sum += a[4 * half + quarter] * w;
+                }
+            }
+        }
+        acc[c] += block_sum;
+    }
+}
 
 template<int TILE_M, bool GUARD>
 __device__ __forceinline__ void step_block_dot(
@@ -476,7 +853,7 @@ __device__ __forceinline__ void step_block_dot(
     int lane,
     float acc[TILE_M])
 {
-    const float d = fast_fp16_to_fp32(fast_load_u16_le(data + 108));
+    const float d = fast_fp16_to_fp32(fast_load_u16_safe(data + 108));
     const unsigned char hm = data[lane];
     const int s_lane = lane >> 4;
 
@@ -505,7 +882,7 @@ __device__ __forceinline__ void step_block_dequant(
     int block_base_elem,
     int lane)
 {
-    const float d = fast_fp16_to_fp32(fast_load_u16_le(data + 108));
+    const float d = fast_fp16_to_fp32(fast_load_u16_safe(data + 108));
     const unsigned char hm = data[lane];
     const int s_lane = lane >> 4;
 
@@ -530,6 +907,48 @@ __device__ __forceinline__ void step_block_dequant(
 #define FAST_QK 256
 #define FAST_BLOCK_BYTES 84
 
+template<int COLS, bool GUARD>
+__device__ __forceinline__ void step_block_dot_m1(
+    const unsigned char* const __restrict__ row_ptrs[COLS],
+    unsigned long long byte_off,
+    const float* __restrict__ act,
+    int k,
+    int block_base_elem,
+    int lane,
+    float acc[COLS])
+{
+    const int s_lane = lane >> 4;
+    float a[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        a[i] = fast_load_f1_guarded<GUARD>(act, k, block_base_elem + i * 32 + lane);
+    }
+
+#pragma unroll
+    for (int c = 0; c < COLS; ++c) {
+        const unsigned char* __restrict__ data = row_ptrs[c] + byte_off;
+        const unsigned int dm = fast_load_u32_safe(data + 80);
+        const float d = fast_fp16_to_fp32((unsigned short)(dm & 0xffffu));
+        const float dmin = fast_fp16_to_fp32((unsigned short)(dm >> 16));
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const unsigned char qbyte = data[16 + 32 * half + lane];
+#pragma unroll
+            for (int quarter = 0; quarter < 4; ++quarter) {
+                const int elem = block_base_elem + 128 * half + 32 * quarter + lane;
+                if (!GUARD || elem < k) {
+                    const unsigned char ps = data[8 * half + s_lane + 2 * quarter];
+                    const unsigned char q = (qbyte >> (2 * quarter)) & 3u;
+                    const float w = __fsub_rn(
+                        __fmul_rn(d * (float)(ps & 15u), (float)q),
+                        __fmul_rn(dmin, (float)(ps >> 4)));
+                    acc[c] += a[4 * half + quarter] * w;
+                }
+            }
+        }
+    }
+}
+
 template<int TILE_M, bool GUARD>
 __device__ __forceinline__ void step_block_dot(
     const unsigned char* __restrict__ data,
@@ -541,8 +960,9 @@ __device__ __forceinline__ void step_block_dot(
     int lane,
     float acc[TILE_M])
 {
-    const float d = fast_fp16_to_fp32(fast_load_u16_le(data + 80));
-    const float dmin = fast_fp16_to_fp32(fast_load_u16_le(data + 82));
+    const unsigned int dm = fast_load_u32_safe(data + 80);
+    const float d = fast_fp16_to_fp32((unsigned short)(dm & 0xffffu));
+    const float dmin = fast_fp16_to_fp32((unsigned short)(dm >> 16));
     const int s_lane = lane >> 4;
 
 #pragma unroll
@@ -570,8 +990,9 @@ __device__ __forceinline__ void step_block_dequant(
     int block_base_elem,
     int lane)
 {
-    const float d = fast_fp16_to_fp32(fast_load_u16_le(data + 80));
-    const float dmin = fast_fp16_to_fp32(fast_load_u16_le(data + 82));
+    const unsigned int dm = fast_load_u32_safe(data + 80);
+    const float d = fast_fp16_to_fp32((unsigned short)(dm & 0xffffu));
+    const float dmin = fast_fp16_to_fp32((unsigned short)(dm >> 16));
     const int s_lane = lane >> 4;
 
 #pragma unroll
@@ -595,6 +1016,59 @@ __device__ __forceinline__ void step_block_dequant(
 #define FAST_QK 256
 #define FAST_BLOCK_BYTES 136
 
+template<int COLS, bool GUARD>
+__device__ __forceinline__ void step_block_dot_m1(
+    const unsigned char* const __restrict__ row_ptrs[COLS],
+    unsigned long long byte_off,
+    const float* __restrict__ act,
+    int k,
+    int block_base_elem,
+    int lane,
+    float acc[COLS])
+{
+    const int subblock = lane >> 2;
+    const int word = lane & 3;
+    const int elem_lo = block_base_elem + subblock * 32 + word * 4;
+    if (GUARD && elem_lo >= k) {
+        return;
+    }
+
+    const float4 a_lo = fast_load_f4_guarded<GUARD>(act, k, elem_lo);
+    const float4 a_hi = fast_load_f4_guarded<GUARD>(act, k, elem_lo + 16);
+
+#pragma unroll
+    for (int c = 0; c < COLS; ++c) {
+        const unsigned char* __restrict__ data = row_ptrs[c] + byte_off;
+        const uint2 hdr = fast_load_u2_safe(data);
+        const unsigned int q4 = fast_load_u32_safe(data + 8 + lane * 4);
+        const float scale = fast_fp16_to_fp32((unsigned short)(hdr.x & 0xffffu));
+        const unsigned int scales_h = hdr.x >> 16;
+        const unsigned int low = (hdr.y >> (subblock * 4)) & 0x0fu;
+        const unsigned int high = (scales_h >> (subblock * 2)) & 0x03u;
+        const float subscale = scale * (float)((int)(low | (high << 4)) - 32);
+
+        const unsigned int b0 = (q4 >> 0) & 0xffu;
+        const unsigned int b1 = (q4 >> 8) & 0xffu;
+        const unsigned int b2 = (q4 >> 16) & 0xffu;
+        const unsigned int b3 = (q4 >> 24) & 0xffu;
+
+        acc[c] = accum4_m1<GUARD>(
+            acc[c], k, elem_lo, a_lo,
+            subscale * (float)fast_iq4_nl_lookup(b0 & 15u),
+            subscale * (float)fast_iq4_nl_lookup(b1 & 15u),
+            subscale * (float)fast_iq4_nl_lookup(b2 & 15u),
+            subscale * (float)fast_iq4_nl_lookup(b3 & 15u));
+        if (!GUARD || elem_lo + 16 < k) {
+            acc[c] = accum4_m1<GUARD>(
+                acc[c], k, elem_lo + 16, a_hi,
+                subscale * (float)fast_iq4_nl_lookup(b0 >> 4),
+                subscale * (float)fast_iq4_nl_lookup(b1 >> 4),
+                subscale * (float)fast_iq4_nl_lookup(b2 >> 4),
+                subscale * (float)fast_iq4_nl_lookup(b3 >> 4));
+        }
+    }
+}
+
 template<int TILE_M, bool GUARD>
 __device__ __forceinline__ void step_block_dot(
     const unsigned char* __restrict__ data,
@@ -608,10 +1082,11 @@ __device__ __forceinline__ void step_block_dot(
 {
     const int subblock = lane >> 2;
     const int word = lane & 3;
-    const float scale = fast_fp16_to_fp32(fast_load_u16_le(data));
-    const unsigned short scales_h = fast_load_u16_le(data + 2);
-    const unsigned char low = (data[4 + (subblock >> 1)] >> (4 * (subblock & 1))) & 0x0fu;
-    const unsigned char high = (scales_h >> (2 * subblock)) & 0x03u;
+    const uint2 hdr = fast_load_u2_safe(data);
+    const float scale = fast_fp16_to_fp32((unsigned short)(hdr.x & 0xffffu));
+    const unsigned int scales_h = hdr.x >> 16;
+    const unsigned int low = (hdr.y >> (subblock * 4)) & 0x0fu;
+    const unsigned int high = (scales_h >> (subblock * 2)) & 0x03u;
     const float subscale = scale * (float)((int)(low | (high << 4)) - 32);
 
     const unsigned int q4 = fast_load_u32_safe(data + 8 + lane * 4);
@@ -645,10 +1120,11 @@ __device__ __forceinline__ void step_block_dequant(
 {
     const int subblock = lane >> 2;
     const int word = lane & 3;
-    const float scale = fast_fp16_to_fp32(fast_load_u16_le(data));
-    const unsigned short scales_h = fast_load_u16_le(data + 2);
-    const unsigned char low = (data[4 + (subblock >> 1)] >> (4 * (subblock & 1))) & 0x0fu;
-    const unsigned char high = (scales_h >> (2 * subblock)) & 0x03u;
+    const uint2 hdr = fast_load_u2_safe(data);
+    const float scale = fast_fp16_to_fp32((unsigned short)(hdr.x & 0xffffu));
+    const unsigned int scales_h = hdr.x >> 16;
+    const unsigned int low = (hdr.y >> (subblock * 4)) & 0x0fu;
+    const unsigned int high = (scales_h >> (subblock * 2)) & 0x03u;
     const float subscale = scale * (float)((int)(low | (high << 4)) - 32);
 
     const unsigned int q4 = fast_load_u32_safe(data + 8 + lane * 4);
@@ -675,6 +1151,52 @@ __device__ __forceinline__ void step_block_dequant(
 #elif FAST_FMT == FMT_Q8_0
 #define FAST_QK 32
 #define FAST_BLOCK_BYTES 34
+#define FAST_M1_BLOCKS_PER_WARP 2
+
+// 16 lanes/block -> 2 blocks/warp, 2 int8 weights (single aligned u16 load) + 2 FP32 activations per lane.
+template<int COLS, bool GUARD>
+__device__ __forceinline__ void step_block_dot_m1_vec(
+    const unsigned char* const __restrict__ row_ptrs[COLS],
+    unsigned long long byte_off,
+    const float* __restrict__ act,
+    int k,
+    int block_base_elem,
+    int sub,
+    float acc[COLS])
+{
+    const int elem_base = block_base_elem + sub * 2;
+    if (GUARD && elem_base >= k) {
+        return;
+    }
+    float a0, a1;
+    const bool has_second = !GUARD || elem_base + 1 < k;
+    if (has_second) {
+        const float* ap = act + elem_base;
+        if ((((unsigned long long)ap) & 7ull) == 0ull) {
+            const float2 a2 = *reinterpret_cast<const float2*>(ap);
+            a0 = a2.x;
+            a1 = a2.y;
+        } else {
+            a0 = ap[0];
+            a1 = ap[1];
+        }
+    } else {
+        a0 = act[elem_base];
+        a1 = 0.0f;
+    }
+
+#pragma unroll
+    for (int c = 0; c < COLS; ++c) {
+        const unsigned char* __restrict__ data = row_ptrs[c] + byte_off;
+        const float d = fast_fp16_to_fp32(fast_load_u16_safe(data));
+        const unsigned short q2 = fast_load_u16_safe(data + 2 + sub * 2);
+        float block_sum = a0 * (d * (float)(signed char)(q2 & 0xffu));
+        if (has_second) {
+            block_sum += a1 * (d * (float)(signed char)(q2 >> 8));
+        }
+        acc[c] += block_sum;
+    }
+}
 
 template<int TILE_M, bool GUARD>
 __device__ __forceinline__ void step_block_dot(
@@ -687,7 +1209,7 @@ __device__ __forceinline__ void step_block_dot(
     int lane,
     float acc[TILE_M])
 {
-    const float d = fast_fp16_to_fp32(fast_load_u16_le(data));
+    const float d = fast_fp16_to_fp32(fast_load_u16_safe(data));
     const float w = d * (float)((signed char)data[2 + lane]);
     accum1<TILE_M, GUARD>(acc, act_base, k_u64, k, row_count, block_base_elem + lane, w);
 }
@@ -700,14 +1222,16 @@ __device__ __forceinline__ void step_block_dequant(
     int block_base_elem,
     int lane)
 {
-    const float d = fast_fp16_to_fp32(fast_load_u16_le(data));
+    const float d = fast_fp16_to_fp32(fast_load_u16_safe(data));
     store1<GUARD>(out_row, k, block_base_elem + lane, d * (float)((signed char)data[2 + lane]));
 }
 
 #else
-// 32-element half-warp formats (2 blocks per 32-lane warp step; 16 lanes/block).
+// 32-element 4/5-bit formats: 2 blocks/warp for generic M>1 & dequant,
+// and 8 blocks/warp (4 lanes/block, float4 activations) for M==1 decode.
 #define FAST_QK 32
 #define FAST_TWO_BLOCKS_PER_WARP 1
+#define FAST_M1_BLOCKS_PER_WARP 8
 #if FAST_FMT == FMT_Q4_0
 #define FAST_BLOCK_BYTES 18
 #elif FAST_FMT == FMT_Q4_1
@@ -721,6 +1245,173 @@ __device__ __forceinline__ void step_block_dequant(
 #elif FAST_FMT == FMT_MXFP4 || FAST_FMT == FMT_ONNX_MXFP4
 #define FAST_BLOCK_BYTES 17
 #endif
+
+// 4 lanes/block -> 8 blocks/warp, 4 quant bytes (8 weights) + 2 float4 activations per lane.
+template<int COLS, bool GUARD>
+__device__ __forceinline__ void step_block_dot_m1_vec(
+    const unsigned char* const __restrict__ row_ptrs[COLS],
+    unsigned long long byte_off,
+    const float* __restrict__ act,
+    int k,
+    int block_base_elem,
+    int sub,
+    float acc[COLS])
+{
+    const int s0 = sub * 4;
+    const int elem_lo = block_base_elem + s0;
+    const int elem_hi = elem_lo + 16;
+    if (GUARD && elem_lo >= k) {
+        return;
+    }
+    const float4 a_lo = fast_load_f4_guarded<GUARD>(act, k, elem_lo);
+    const float4 a_hi = fast_load_f4_guarded<GUARD>(act, k, elem_hi);
+
+#pragma unroll
+    for (int c = 0; c < COLS; ++c) {
+        const unsigned char* __restrict__ data = row_ptrs[c] + byte_off;
+#if FAST_FMT == FMT_Q4_0
+        const float d = fast_fp16_to_fp32(fast_load_u16_safe(data));
+        const unsigned int q4 = fast_load_u32_even_safe(data + 2 + s0);
+        const unsigned int b0 = (q4 >> 0) & 0xffu;
+        const unsigned int b1 = (q4 >> 8) & 0xffu;
+        const unsigned int b2 = (q4 >> 16) & 0xffu;
+        const unsigned int b3 = (q4 >> 24) & 0xffu;
+        acc[c] = accum4_m1<GUARD>(
+            acc[c], k, elem_lo, a_lo,
+            d * (float)((int)(b0 & 15u) - 8),
+            d * (float)((int)(b1 & 15u) - 8),
+            d * (float)((int)(b2 & 15u) - 8),
+            d * (float)((int)(b3 & 15u) - 8));
+        if (!GUARD || elem_hi < k) {
+            acc[c] = accum4_m1<GUARD>(
+                acc[c], k, elem_hi, a_hi,
+                d * (float)((int)(b0 >> 4) - 8),
+                d * (float)((int)(b1 >> 4) - 8),
+                d * (float)((int)(b2 >> 4) - 8),
+                d * (float)((int)(b3 >> 4) - 8));
+        }
+#elif FAST_FMT == FMT_Q4_1
+        const unsigned int dm = fast_load_u32_safe(data);
+        const float d = fast_fp16_to_fp32((unsigned short)(dm & 0xffffu));
+        const float m = fast_fp16_to_fp32((unsigned short)(dm >> 16));
+        const unsigned int q4 = fast_load_u32_safe(data + 4 + s0);
+        const unsigned int b0 = (q4 >> 0) & 0xffu;
+        const unsigned int b1 = (q4 >> 8) & 0xffu;
+        const unsigned int b2 = (q4 >> 16) & 0xffu;
+        const unsigned int b3 = (q4 >> 24) & 0xffu;
+        acc[c] = accum4_m1<GUARD>(
+            acc[c], k, elem_lo, a_lo,
+            __fadd_rn(__fmul_rn(d, (float)(b0 & 15u)), m),
+            __fadd_rn(__fmul_rn(d, (float)(b1 & 15u)), m),
+            __fadd_rn(__fmul_rn(d, (float)(b2 & 15u)), m),
+            __fadd_rn(__fmul_rn(d, (float)(b3 & 15u)), m));
+        if (!GUARD || elem_hi < k) {
+            acc[c] = accum4_m1<GUARD>(
+                acc[c], k, elem_hi, a_hi,
+                __fadd_rn(__fmul_rn(d, (float)(b0 >> 4)), m),
+                __fadd_rn(__fmul_rn(d, (float)(b1 >> 4)), m),
+                __fadd_rn(__fmul_rn(d, (float)(b2 >> 4)), m),
+                __fadd_rn(__fmul_rn(d, (float)(b3 >> 4)), m));
+        }
+#elif FAST_FMT == FMT_Q5_0
+        const float d = fast_fp16_to_fp32(fast_load_u16_safe(data));
+        const unsigned int qh = fast_load_u32_even_safe(data + 2);
+        const unsigned int q4 = fast_load_u32_even_safe(data + 6 + s0);
+        const unsigned int qh_lo = qh >> s0;
+        const unsigned int qh_hi = qh >> (s0 + 16);
+        const unsigned int b0 = (q4 >> 0) & 0xffu;
+        const unsigned int b1 = (q4 >> 8) & 0xffu;
+        const unsigned int b2 = (q4 >> 16) & 0xffu;
+        const unsigned int b3 = (q4 >> 24) & 0xffu;
+        acc[c] = accum4_m1<GUARD>(
+            acc[c], k, elem_lo, a_lo,
+            d * (float)((int)((b0 & 15u) | (((qh_lo >> 0) & 1u) << 4)) - 16),
+            d * (float)((int)((b1 & 15u) | (((qh_lo >> 1) & 1u) << 4)) - 16),
+            d * (float)((int)((b2 & 15u) | (((qh_lo >> 2) & 1u) << 4)) - 16),
+            d * (float)((int)((b3 & 15u) | (((qh_lo >> 3) & 1u) << 4)) - 16));
+        if (!GUARD || elem_hi < k) {
+            acc[c] = accum4_m1<GUARD>(
+                acc[c], k, elem_hi, a_hi,
+                d * (float)((int)((b0 >> 4) | (((qh_hi >> 0) & 1u) << 4)) - 16),
+                d * (float)((int)((b1 >> 4) | (((qh_hi >> 1) & 1u) << 4)) - 16),
+                d * (float)((int)((b2 >> 4) | (((qh_hi >> 2) & 1u) << 4)) - 16),
+                d * (float)((int)((b3 >> 4) | (((qh_hi >> 3) & 1u) << 4)) - 16));
+        }
+#elif FAST_FMT == FMT_Q5_1
+        const uint2 hdr = fast_load_u2_safe(data);
+        const float d = fast_fp16_to_fp32((unsigned short)(hdr.x & 0xffffu));
+        const float m = fast_fp16_to_fp32((unsigned short)(hdr.x >> 16));
+        const unsigned int qh = hdr.y;
+        const unsigned int q4 = fast_load_u32_safe(data + 8 + s0);
+        const unsigned int qh_lo = qh >> s0;
+        const unsigned int qh_hi = qh >> (s0 + 16);
+        const unsigned int b0 = (q4 >> 0) & 0xffu;
+        const unsigned int b1 = (q4 >> 8) & 0xffu;
+        const unsigned int b2 = (q4 >> 16) & 0xffu;
+        const unsigned int b3 = (q4 >> 24) & 0xffu;
+        acc[c] = accum4_m1<GUARD>(
+            acc[c], k, elem_lo, a_lo,
+            __fadd_rn(__fmul_rn(d, (float)((b0 & 15u) | (((qh_lo >> 0) & 1u) << 4))), m),
+            __fadd_rn(__fmul_rn(d, (float)((b1 & 15u) | (((qh_lo >> 1) & 1u) << 4))), m),
+            __fadd_rn(__fmul_rn(d, (float)((b2 & 15u) | (((qh_lo >> 2) & 1u) << 4))), m),
+            __fadd_rn(__fmul_rn(d, (float)((b3 & 15u) | (((qh_lo >> 3) & 1u) << 4))), m));
+        if (!GUARD || elem_hi < k) {
+            acc[c] = accum4_m1<GUARD>(
+                acc[c], k, elem_hi, a_hi,
+                __fadd_rn(__fmul_rn(d, (float)((b0 >> 4) | (((qh_hi >> 0) & 1u) << 4))), m),
+                __fadd_rn(__fmul_rn(d, (float)((b1 >> 4) | (((qh_hi >> 1) & 1u) << 4))), m),
+                __fadd_rn(__fmul_rn(d, (float)((b2 >> 4) | (((qh_hi >> 2) & 1u) << 4))), m),
+                __fadd_rn(__fmul_rn(d, (float)((b3 >> 4) | (((qh_hi >> 3) & 1u) << 4))), m));
+        }
+#elif FAST_FMT == FMT_IQ4_NL
+        const float d = fast_fp16_to_fp32(fast_load_u16_safe(data));
+        const unsigned int q4 = fast_load_u32_even_safe(data + 2 + s0);
+        const unsigned int b0 = (q4 >> 0) & 0xffu;
+        const unsigned int b1 = (q4 >> 8) & 0xffu;
+        const unsigned int b2 = (q4 >> 16) & 0xffu;
+        const unsigned int b3 = (q4 >> 24) & 0xffu;
+        acc[c] = accum4_m1<GUARD>(
+            acc[c], k, elem_lo, a_lo,
+            d * (float)fast_iq4_nl_lookup(b0 & 15u),
+            d * (float)fast_iq4_nl_lookup(b1 & 15u),
+            d * (float)fast_iq4_nl_lookup(b2 & 15u),
+            d * (float)fast_iq4_nl_lookup(b3 & 15u));
+        if (!GUARD || elem_hi < k) {
+            acc[c] = accum4_m1<GUARD>(
+                acc[c], k, elem_hi, a_hi,
+                d * (float)fast_iq4_nl_lookup(b0 >> 4),
+                d * (float)fast_iq4_nl_lookup(b1 >> 4),
+                d * (float)fast_iq4_nl_lookup(b2 >> 4),
+                d * (float)fast_iq4_nl_lookup(b3 >> 4));
+        }
+#elif FAST_FMT == FMT_MXFP4 || FAST_FMT == FMT_ONNX_MXFP4
+#if FAST_FMT == FMT_MXFP4
+        const float d = fast_e8m0_half_scale(data[0]);
+#else
+        const float d = fast_onnx_e8m0_half_scale(data[0]);
+#endif
+        const unsigned int q4 = fast_load_u32_le(data + 1 + s0);
+        const unsigned int b0 = (q4 >> 0) & 0xffu;
+        const unsigned int b1 = (q4 >> 8) & 0xffu;
+        const unsigned int b2 = (q4 >> 16) & 0xffu;
+        const unsigned int b3 = (q4 >> 24) & 0xffu;
+        acc[c] = accum4_m1<GUARD>(
+            acc[c], k, elem_lo, a_lo,
+            d * (float)fast_e2m1_doubled_lookup(b0 & 15u),
+            d * (float)fast_e2m1_doubled_lookup(b1 & 15u),
+            d * (float)fast_e2m1_doubled_lookup(b2 & 15u),
+            d * (float)fast_e2m1_doubled_lookup(b3 & 15u));
+        if (!GUARD || elem_hi < k) {
+            acc[c] = accum4_m1<GUARD>(
+                acc[c], k, elem_hi, a_hi,
+                d * (float)fast_e2m1_doubled_lookup(b0 >> 4),
+                d * (float)fast_e2m1_doubled_lookup(b1 >> 4),
+                d * (float)fast_e2m1_doubled_lookup(b2 >> 4),
+                d * (float)fast_e2m1_doubled_lookup(b3 >> 4));
+        }
+#endif
+    }
+}
 
 __device__ __forceinline__ void decode_halfwarp_pair(
     const unsigned char* __restrict__ data, int sub, float* w_lo, float* w_hi)
@@ -920,6 +1611,124 @@ __device__ __forceinline__ void block_quantized_matmul_fast_impl(
     }
 }
 
+// ============================================================================
+// Entry point 1a: Multi-column-per-warp M == 1 decode kernel.
+// Reuses register-loaded FP32 activations (and affine sums) across COLS_PER_WARP
+// adjacent output columns with zero __syncthreads() and overlapped LDG requests.
+// ============================================================================
+
+template<int COLS_PER_WARP, int WARPS_PER_CTA>
+__device__ __forceinline__ void block_quantized_matmul_fast_m1_multicol(
+    const float* __restrict__ activation,
+    const unsigned char* __restrict__ packed,
+    const float* __restrict__ bias,
+    float* __restrict__ output,
+    const int k,
+    const int n,
+    const int blocks)
+{
+    const int lane = (int)(threadIdx.x & 31u);
+    const int warp_in_cta = (int)(threadIdx.x >> 5);
+    const int col0 = ((int)blockIdx.x * WARPS_PER_CTA + warp_in_cta) * COLS_PER_WARP;
+    if (col0 >= n) {
+        return;
+    }
+
+    const int valid_cols = (n - col0) < COLS_PER_WARP ? (n - col0) : COLS_PER_WARP;
+    const unsigned long long row_bytes =
+        (unsigned long long)blocks * (unsigned long long)FAST_BLOCK_BYTES;
+    const unsigned char* row_ptrs[COLS_PER_WARP];
+#pragma unroll
+    for (int c = 0; c < COLS_PER_WARP; ++c) {
+        const int col = col0 + (c < valid_cols ? c : 0);
+        row_ptrs[c] = packed + (unsigned long long)col * row_bytes;
+    }
+
+    float acc[COLS_PER_WARP];
+#pragma unroll
+    for (int c = 0; c < COLS_PER_WARP; ++c) {
+        acc[c] = 0.0f;
+    }
+
+    const int full_blocks = k / FAST_QK;
+    const bool has_tail = (full_blocks * FAST_QK) < k;
+
+#ifdef FAST_M1_BLOCKS_PER_WARP
+    constexpr int LANES_PER_BLK = 32 / FAST_M1_BLOCKS_PER_WARP;
+    const int blk_in_warp = lane / LANES_PER_BLK;
+    const int sub = lane & (LANES_PER_BLK - 1);
+    for (int b_base = 0; b_base < full_blocks; b_base += FAST_M1_BLOCKS_PER_WARP) {
+        const int b = b_base + blk_in_warp;
+        if (b < full_blocks) {
+            step_block_dot_m1_vec<COLS_PER_WARP, false>(
+                row_ptrs,
+                (unsigned long long)b * (unsigned long long)FAST_BLOCK_BYTES,
+                activation,
+                k,
+                b * FAST_QK,
+                sub,
+                acc);
+        }
+    }
+    if (has_tail && blk_in_warp == 0) {
+        step_block_dot_m1_vec<COLS_PER_WARP, true>(
+            row_ptrs,
+            (unsigned long long)full_blocks * (unsigned long long)FAST_BLOCK_BYTES,
+            activation,
+            k,
+            full_blocks * FAST_QK,
+            sub,
+            acc);
+    }
+#else
+    for (int b = 0; b < full_blocks; ++b) {
+        step_block_dot_m1<COLS_PER_WARP, false>(
+            row_ptrs,
+            (unsigned long long)b * (unsigned long long)FAST_BLOCK_BYTES,
+            activation,
+            k,
+            b * FAST_QK,
+            lane,
+            acc);
+    }
+    if (has_tail) {
+        step_block_dot_m1<COLS_PER_WARP, true>(
+            row_ptrs,
+            (unsigned long long)full_blocks * (unsigned long long)FAST_BLOCK_BYTES,
+            activation,
+            k,
+            full_blocks * FAST_QK,
+            lane,
+            acc);
+    }
+#endif
+
+#pragma unroll
+    for (int c = 0; c < COLS_PER_WARP; ++c) {
+        const float sum = fast_warp_sum(acc[c]);
+        if (lane == 0 && c < valid_cols) {
+            const int col = col0 + c;
+            const float bval = bias ? bias[col] : 0.0f;
+            output[col] = sum + bval;
+        }
+    }
+}
+
+#define DEFINE_FAST_BQMM_M1_MULTICOL_ENTRY(NAME, COLS_PER_WARP, WARPS_PER_CTA) \
+extern "C" __global__ void NAME( \
+    const float* __restrict__ activation, \
+    const unsigned char* __restrict__ packed, \
+    const float* __restrict__ bias, \
+    float* __restrict__ output, \
+    const unsigned long long /*m*/, \
+    const int k, \
+    const int n, \
+    const int blocks) \
+{ \
+    block_quantized_matmul_fast_m1_multicol<COLS_PER_WARP, WARPS_PER_CTA>( \
+        activation, packed, bias, output, k, n, blocks); \
+}
+
 #define DEFINE_FAST_BQMM_ENTRY(NAME, TILE_M, WPC, COLS) \
 extern "C" __global__ void NAME( \
     const float* __restrict__ activation, \
@@ -935,7 +1744,9 @@ extern "C" __global__ void NAME( \
         activation, packed, bias, output, m, k, n, blocks); \
 }
 
-DEFINE_FAST_BQMM_ENTRY(bqmm_fast_m1_w1, 1, 1, 4)
+DEFINE_FAST_BQMM_M1_MULTICOL_ENTRY(bqmm_fast_m1_w1, 1, 4)
+DEFINE_FAST_BQMM_M1_MULTICOL_ENTRY(bqmm_fast_m1_c2, 2, 4)
+DEFINE_FAST_BQMM_M1_MULTICOL_ENTRY(bqmm_fast_m1_c4, 4, 4)
 DEFINE_FAST_BQMM_ENTRY(bqmm_fast_m1_w2, 1, 2, 1)
 DEFINE_FAST_BQMM_ENTRY(bqmm_fast_m1_w4, 1, 4, 1)
 DEFINE_FAST_BQMM_ENTRY(bqmm_fast_m4_w1, 4, 1, 4)

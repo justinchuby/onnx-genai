@@ -994,7 +994,7 @@ pub(crate) struct CudaDropNormalizationCasts;
 /// rollback).
 const NORM_CAST_FOLD_DISABLE_ENV: &str = "ONNX_GENAI_CUDA_DISABLE_NORM_CAST_FOLD";
 
-fn norm_cast_fold_disabled() -> bool {
+pub(crate) fn norm_cast_fold_disabled() -> bool {
     std::env::var_os(NORM_CAST_FOLD_DISABLE_ENV)
         .is_some_and(|value| value != "0" && !value.is_empty())
 }
