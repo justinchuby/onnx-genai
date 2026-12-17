@@ -9,8 +9,25 @@ use super::{
     check_arity, elem_size, to_dense_bytes, to_dense_f32, to_dense_i64, view_may_overlap_output,
     write_dense_bytes, write_dense_f32,
 };
-use crate::dtype::{ComputeDomain, NumericElem, to_dense, write_dense};
-use crate::strided::numel;
+use crate::dtype::{ComputeDomain, NumericElem, byte_ranges_overlap, to_dense, write_dense};
+
+const MIN_PARALLEL_SCAN_ELEMENTS: usize = if cfg!(miri) { 64 } else { 16 * 1024 };
+const SCAN_TILE_BYTES: usize = if cfg!(miri) { 128 } else { 32 * 1024 };
+const SCAN_COL_TILE: usize = 128;
+
+#[cfg(test)]
+static PARALLEL_SCAN_NATIVE_DISPATCHES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+fn record_parallel_scan_dispatch(backend: crate::task_runtime::Backend) {
+    #[cfg(test)]
+    if matches!(backend, crate::task_runtime::Backend::Native) {
+        PARALLEL_SCAN_NATIVE_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    #[cfg(not(test))]
+    let _ = backend;
+}
 
 pub struct TileKernel;
 pub struct TileFactory;
@@ -526,6 +543,9 @@ impl Kernel for CumSumKernel {
     fn supports_strided_input(&self, _: usize) -> bool {
         true
     }
+    fn can_run_in_place(&self, input_index: usize) -> bool {
+        input_index == 0
+    }
 }
 
 pub struct CumProdKernel {
@@ -575,6 +595,33 @@ fn execute_cumulative(
     cumulative_op: CumulativeOp,
 ) -> Result<()> {
     check_arity(op, inputs, outputs, 2, 2, 1)?;
+    inputs[0].validate()?;
+    inputs[1].validate()?;
+    outputs[0].validate()?;
+    if !inputs[0].device.is_host_accessible() {
+        return Err(EpError::InvalidTensorView {
+            reason: format!(
+                "{op}: input 0 is on non-host device {:?}; transfer it to CPU first",
+                inputs[0].device
+            ),
+        });
+    }
+    if !inputs[1].device.is_host_accessible() {
+        return Err(EpError::InvalidTensorView {
+            reason: format!(
+                "{op}: axis input is on non-host device {:?}; transfer it to CPU first",
+                inputs[1].device
+            ),
+        });
+    }
+    if !outputs[0].device.is_host_accessible() {
+        return Err(EpError::InvalidTensorView {
+            reason: format!(
+                "{op}: output is on non-host device {:?}; allocate the output on CPU",
+                outputs[0].device
+            ),
+        });
+    }
     if matches!(cumulative_op, CumulativeOp::Product)
         && (!inputs[1].shape.is_empty()
             || !matches!(inputs[1].dtype, DataType::Int32 | DataType::Int64))
@@ -587,8 +634,7 @@ fn execute_cumulative(
     let rank = inputs[0].shape.len();
     let axis = if matches!(cumulative_op, CumulativeOp::Product) {
         let axis = &inputs[1];
-        axis.validate()?;
-        // The validated scalar is host-resident; alignment is not guaranteed.
+        // SAFETY: validated host-accessible scalar of Int32 or Int64.
         let raw = unsafe {
             if axis.dtype == DataType::Int32 {
                 i64::from(axis.data_ptr::<i32>().read_unaligned())
@@ -604,23 +650,9 @@ fn execute_cumulative(
                 "{op}: axis must contain exactly one element"
             )));
         };
-        let normalized = if raw < 0 {
-            raw.checked_add(rank as i64)
-        } else {
-            Some(raw)
-        };
-        match normalized.and_then(|v| usize::try_from(v).ok()) {
-            Some(a) if a < rank => a,
-            _ => {
-                return Err(EpError::KernelFailed(format!(
-                    "{op}: axis {raw} out of range for rank {rank}"
-                )));
-            }
-        }
+        super::resolve_axis(op, raw, rank)?
     };
-    if outputs[0].dtype != inputs[0].dtype
-        || (matches!(cumulative_op, CumulativeOp::Product) && outputs[0].shape != inputs[0].shape)
-    {
+    if outputs[0].dtype != inputs[0].dtype || outputs[0].shape != inputs[0].shape {
         return Err(EpError::KernelFailed(format!(
             "{op}: expected output {:?} {:?} matching the input, got {:?} {:?}",
             inputs[0].dtype, inputs[0].shape, outputs[0].dtype, outputs[0].shape
@@ -630,6 +662,7 @@ fn execute_cumulative(
     macro_rules! run {
         ($ty:ty) => {
             execute_cumulative_typed::<$ty>(
+                op,
                 &inputs[0],
                 &mut outputs[0],
                 axis,
@@ -654,7 +687,38 @@ fn execute_cumulative(
     }
 }
 
+fn direct_scan_eligible<T: NumericElem>(
+    input: &TensorView,
+    output: &TensorMut,
+    total_elems: usize,
+) -> bool {
+    if !input.is_contiguous() || !output.is_contiguous() {
+        return false;
+    }
+    let Ok(layout) = std::alloc::Layout::array::<T>(total_elems) else {
+        return false;
+    };
+    let bytes = layout.size();
+    let Some(in_start) = (input.data.0 as usize).checked_add(input.byte_offset) else {
+        return false;
+    };
+    let Some(in_end) = in_start.checked_add(bytes) else {
+        return false;
+    };
+    let Some(out_start) = (output.data.0 as usize).checked_add(output.byte_offset) else {
+        return false;
+    };
+    let Some(out_end) = out_start.checked_add(bytes) else {
+        return false;
+    };
+    // Safe for either fully disjoint buffers or exact same-origin in-place
+    // (each lane reads element k before overwriting element k). Partial shifted
+    // overlap falls back to a dense snapshot so unread inputs are never clobbered.
+    in_start == out_start || !byte_ranges_overlap(&(in_start..in_end), &(out_start..out_end))
+}
+
 fn execute_cumulative_typed<T>(
+    op: &str,
     input: &TensorView,
     output: &mut TensorMut,
     axis: usize,
@@ -663,84 +727,419 @@ fn execute_cumulative_typed<T>(
     cumulative_op: CumulativeOp,
 ) -> Result<()>
 where
-    T: NumericElem,
+    T: NumericElem + Send + Sync,
 {
-    if matches!(cumulative_op, CumulativeOp::Product) {
-        input.validate()?;
-        output.validate()?;
-        if input.shape.contains(&0) {
-            return Ok(());
-        }
-        if input.is_contiguous() && output.is_contiguous() {
-            let src = input.data_ptr::<T>();
-            let dst = output.data_ptr_mut::<T>();
-            // Both views have the same shape and dtype. The scan reads each
-            // logical element before writing that slot, including in-place.
-            scan_product::<T>(
-                input.shape,
-                axis,
-                exclusive,
-                reverse,
-                |i| unsafe { src.add(i).read_unaligned() },
-                |i, value| unsafe { dst.add(i).write_unaligned(value) },
-            );
-            return Ok(());
-        }
-        let mut values = to_dense::<T>(input)?;
-        let ptr = values.as_mut_ptr();
-        // The temporary is dense and uniquely owned; each slot is read before
-        // it is overwritten by the same lane.
-        scan_product::<T>(
-            input.shape,
-            axis,
-            exclusive,
-            reverse,
-            |i| unsafe { ptr.add(i).read() },
-            |i, value| unsafe { ptr.add(i).write(value) },
-        );
-        return write_dense::<T>(output, &values);
+    if input.shape.contains(&0) {
+        return Ok(());
     }
+    let outer = onnx_runtime_ir::checked_numel(&input.shape[..axis]).ok_or_else(|| {
+        EpError::KernelFailed(format!(
+            "{op}: outer shape {:?} overflows element count; reduce tensor dimensions",
+            &input.shape[..axis]
+        ))
+    })?;
+    let width = input.shape[axis];
+    let inner = onnx_runtime_ir::checked_numel(&input.shape[axis + 1..]).ok_or_else(|| {
+        EpError::KernelFailed(format!(
+            "{op}: inner shape {:?} overflows element count; reduce tensor dimensions",
+            &input.shape[axis + 1..]
+        ))
+    })?;
+    let total_elems = outer
+        .checked_mul(width)
+        .and_then(|n| n.checked_mul(inner))
+        .ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "{op}: input shape {:?} overflows element count; reduce tensor dimensions",
+                input.shape
+            ))
+        })?;
+
+    if direct_scan_eligible::<T>(input, output, total_elems) {
+        let src = input.data_ptr::<T>();
+        let dst = output.data_ptr_mut::<T>();
+        // SAFETY: validated contiguous host-accessible views of identical shape
+        // and dtype that are either disjoint or exact same-origin in-place.
+        unsafe {
+            match cumulative_op {
+                CumulativeOp::Sum => {
+                    scan_sum_raw::<T>(src, dst, outer, width, inner, exclusive, reverse);
+                }
+                CumulativeOp::Product => {
+                    scan_product_raw::<T>(src, dst, outer, width, inner, exclusive, reverse);
+                }
+            }
+        }
+        return Ok(());
+    }
+
     let mut values = to_dense::<T>(input)?;
-    if values.is_empty() {
-        return write_dense::<T>(output, &values);
+    let ptr = values.as_mut_ptr();
+    // SAFETY: `values` is a uniquely owned dense buffer of `total_elems` elements.
+    unsafe {
+        match cumulative_op {
+            CumulativeOp::Sum => {
+                scan_sum_raw::<T>(
+                    ptr.cast_const(),
+                    ptr,
+                    outer,
+                    width,
+                    inner,
+                    exclusive,
+                    reverse,
+                );
+            }
+            CumulativeOp::Product => {
+                scan_product_raw::<T>(
+                    ptr.cast_const(),
+                    ptr,
+                    outer,
+                    width,
+                    inner,
+                    exclusive,
+                    reverse,
+                );
+            }
+        }
     }
-    scan(
-        &mut values,
-        input.shape,
-        axis,
-        exclusive,
-        reverse,
-        T::from_f32_scalar(0.0).to_acc(),
-        |left, right| left.c_add(right),
-    );
     write_dense::<T>(output, &values)
 }
 
 #[inline]
-fn scan_product<T: NumericElem>(
-    shape: &[usize],
-    axis: usize,
+fn is_float_dtype(dtype: DataType) -> bool {
+    matches!(
+        dtype,
+        DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64
+    )
+}
+
+/// # Safety
+/// `src` and `dst` must cover `outer * width * inner` elements of `T` and be
+/// either fully disjoint or exact same-origin in-place (`src == dst`).
+unsafe fn scan_sum_row<T: NumericElem>(
+    src: *const T,
+    dst: *mut T,
+    base: usize,
+    width: usize,
     exclusive: bool,
     reverse: bool,
-    read: impl Fn(usize) -> T,
-    mut write: impl FnMut(usize, T),
 ) {
-    let inner = numel(&shape[axis + 1..]);
-    let width = shape[axis];
+    let mut total = T::from_f32_scalar(0.0).to_acc();
+    for n in 0..width {
+        let d = if reverse { width - 1 - n } else { n };
+        let off = base + d;
+        // SAFETY: `off < outer * width` within caller's validated dense bounds.
+        let value = unsafe { src.add(off).read_unaligned() }.to_acc();
+        if exclusive {
+            unsafe { dst.add(off).write_unaligned(T::from_acc(total)) };
+            total = total.c_add(value);
+        } else {
+            total = total.c_add(value);
+            unsafe { dst.add(off).write_unaligned(T::from_acc(total)) };
+        }
+    }
+}
+
+/// # Safety
+/// `src` and `dst` must cover `outer * width * inner` elements of `T` and be
+/// either fully disjoint or exact same-origin in-place (`src == dst`).
+#[allow(clippy::too_many_arguments)]
+unsafe fn scan_sum_tile<T: NumericElem>(
+    src: *const T,
+    dst: *mut T,
+    slab_base: usize,
+    col: usize,
+    w: usize,
+    width: usize,
+    inner: usize,
+    exclusive: bool,
+    reverse: bool,
+) {
+    debug_assert!(w <= SCAN_COL_TILE);
+    let mut totals = [T::from_f32_scalar(0.0).to_acc(); SCAN_COL_TILE];
+    let totals_s = &mut totals[..w];
+    for n in 0..width {
+        let d = if reverse { width - 1 - n } else { n };
+        let row_base = slab_base + d * inner + col;
+        for (j, total) in totals_s.iter_mut().enumerate() {
+            // SAFETY: `row_base + j` is within caller's validated dense bounds.
+            let value = unsafe { src.add(row_base + j).read_unaligned() }.to_acc();
+            if exclusive {
+                unsafe { dst.add(row_base + j).write_unaligned(T::from_acc(*total)) };
+                *total = total.c_add(value);
+            } else {
+                *total = total.c_add(value);
+                unsafe { dst.add(row_base + j).write_unaligned(T::from_acc(*total)) };
+            }
+        }
+    }
+}
+
+/// # Safety
+/// `src` and `dst` must cover `outer * width * inner` elements of `T` and be
+/// either fully disjoint or exact same-origin in-place (`src == dst`).
+unsafe fn scan_sum_raw<T: NumericElem + Send + Sync>(
+    src: *const T,
+    dst: *mut T,
+    outer: usize,
+    width: usize,
+    inner: usize,
+    exclusive: bool,
+    reverse: bool,
+) {
+    let slab_len = width * inner;
+    let can_parallel =
+        !is_float_dtype(T::DTYPE) || crate::task_runtime::caller_has_standard_fp_mode();
+    let total_elems = outer.saturating_mul(slab_len);
+
+    if inner == 1 {
+        if outer >= 2 && total_elems >= MIN_PARALLEL_SCAN_ELEMENTS && can_parallel {
+            let row_bytes = width.saturating_mul(size_of::<T>()).max(1);
+            let min_rows = (SCAN_TILE_BYTES / row_bytes).clamp(1, outer);
+            if outer / min_rows >= 2 {
+                let src_sync = crate::strided::SyncConstPtr(src);
+                let dst_sync = crate::strided::SyncMutPtr(dst);
+                let backend = crate::task_runtime::for_each_range(outer, min_rows, |start, end| {
+                    let _fp_guard = crate::task_runtime::StandardFpModeGuard::enter();
+                    let sp = src_sync.as_ptr();
+                    let dp = dst_sync.as_ptr();
+                    for o in start..end {
+                        // SAFETY: each worker owns disjoint `[o * width..(o + 1) * width]`.
+                        unsafe { scan_sum_row(sp, dp, o * width, width, exclusive, reverse) };
+                    }
+                });
+                record_parallel_scan_dispatch(backend);
+                return;
+            }
+        }
+        for o in 0..outer {
+            unsafe { scan_sum_row(src, dst, o * width, width, exclusive, reverse) };
+        }
+        return;
+    }
+
+    let tiles_per_outer = inner.div_ceil(SCAN_COL_TILE);
+    let total_tiles = outer.saturating_mul(tiles_per_outer);
+    if total_tiles >= 2 && total_elems >= MIN_PARALLEL_SCAN_ELEMENTS && can_parallel {
+        let tile_bytes = width
+            .saturating_mul(inner.min(SCAN_COL_TILE))
+            .saturating_mul(size_of::<T>())
+            .max(1);
+        let min_tiles = (SCAN_TILE_BYTES / tile_bytes).clamp(1, total_tiles);
+        if total_tiles / min_tiles >= 2 {
+            let src_sync = crate::strided::SyncConstPtr(src);
+            let dst_sync = crate::strided::SyncMutPtr(dst);
+            let backend =
+                crate::task_runtime::for_each_range(total_tiles, min_tiles, |start, end| {
+                    let _fp_guard = crate::task_runtime::StandardFpModeGuard::enter();
+                    let sp = src_sync.as_ptr();
+                    let dp = dst_sync.as_ptr();
+                    for tile_idx in start..end {
+                        let o = tile_idx / tiles_per_outer;
+                        let col = (tile_idx % tiles_per_outer) * SCAN_COL_TILE;
+                        let w = (inner - col).min(SCAN_COL_TILE);
+                        // SAFETY: `(o, col..col+w)` tiles partition the tensor disjointly.
+                        unsafe {
+                            scan_sum_tile(
+                                sp,
+                                dp,
+                                o * slab_len,
+                                col,
+                                w,
+                                width,
+                                inner,
+                                exclusive,
+                                reverse,
+                            );
+                        }
+                    }
+                });
+            record_parallel_scan_dispatch(backend);
+            return;
+        }
+    }
+    for o in 0..outer {
+        let slab_base = o * slab_len;
+        for tile in 0..tiles_per_outer {
+            let col = tile * SCAN_COL_TILE;
+            let w = (inner - col).min(SCAN_COL_TILE);
+            unsafe {
+                scan_sum_tile(
+                    src, dst, slab_base, col, w, width, inner, exclusive, reverse,
+                );
+            }
+        }
+    }
+}
+
+/// # Safety
+/// `src` and `dst` must cover `outer * width * inner` elements of `T` and be
+/// either fully disjoint or exact same-origin in-place (`src == dst`).
+unsafe fn scan_product_row<T: NumericElem>(
+    src: *const T,
+    dst: *mut T,
+    base: usize,
+    width: usize,
+    exclusive: bool,
+    reverse: bool,
+) {
     let one = T::from_f32_scalar(1.0);
-    for outer in 0..numel(&shape[..axis]) {
-        for i in 0..inner {
-            let base = outer * width * inner + i;
-            let offset = |n| base + (if reverse { width - 1 - n } else { n }) * inner;
-            let mut total = read(offset(0));
-            write(offset(0), if exclusive { one } else { total });
-            for n in 1..width {
-                let i = offset(n);
-                let next = read(i);
-                // Feed back the product rounded in the input dtype.
-                let current = T::from_acc(total.to_acc().c_mul(next.to_acc()));
-                write(i, if exclusive { total } else { current });
-                total = current;
+    let d0 = if reverse { width - 1 } else { 0 };
+    // SAFETY: `base + d0` is within caller's validated dense bounds.
+    let mut total = unsafe { src.add(base + d0).read_unaligned() };
+    unsafe {
+        dst.add(base + d0)
+            .write_unaligned(if exclusive { one } else { total });
+    }
+    for n in 1..width {
+        let d = if reverse { width - 1 - n } else { n };
+        let off = base + d;
+        let next = unsafe { src.add(off).read_unaligned() };
+        // Feed back the product rounded in the input dtype.
+        let current = T::from_acc(total.to_acc().c_mul(next.to_acc()));
+        unsafe {
+            dst.add(off)
+                .write_unaligned(if exclusive { total } else { current });
+        }
+        total = current;
+    }
+}
+
+/// # Safety
+/// `src` and `dst` must cover `outer * width * inner` elements of `T` and be
+/// either fully disjoint or exact same-origin in-place (`src == dst`).
+#[allow(clippy::too_many_arguments)]
+unsafe fn scan_product_tile<T: NumericElem>(
+    src: *const T,
+    dst: *mut T,
+    slab_base: usize,
+    col: usize,
+    w: usize,
+    width: usize,
+    inner: usize,
+    exclusive: bool,
+    reverse: bool,
+) {
+    debug_assert!(w <= SCAN_COL_TILE);
+    let one = T::from_f32_scalar(1.0);
+    let mut totals = [one; SCAN_COL_TILE];
+    let totals_s = &mut totals[..w];
+    let d0 = if reverse { width - 1 } else { 0 };
+    let row0 = slab_base + d0 * inner + col;
+    for (j, total) in totals_s.iter_mut().enumerate() {
+        // SAFETY: `row0 + j` is within caller's validated dense bounds.
+        let v = unsafe { src.add(row0 + j).read_unaligned() };
+        *total = v;
+        unsafe {
+            dst.add(row0 + j)
+                .write_unaligned(if exclusive { one } else { v });
+        }
+    }
+    for n in 1..width {
+        let d = if reverse { width - 1 - n } else { n };
+        let row_base = slab_base + d * inner + col;
+        for (j, total) in totals_s.iter_mut().enumerate() {
+            let next = unsafe { src.add(row_base + j).read_unaligned() };
+            let current = T::from_acc(total.to_acc().c_mul(next.to_acc()));
+            unsafe {
+                dst.add(row_base + j)
+                    .write_unaligned(if exclusive { *total } else { current });
+            }
+            *total = current;
+        }
+    }
+}
+
+/// # Safety
+/// `src` and `dst` must cover `outer * width * inner` elements of `T` and be
+/// either fully disjoint or exact same-origin in-place (`src == dst`).
+unsafe fn scan_product_raw<T: NumericElem + Send + Sync>(
+    src: *const T,
+    dst: *mut T,
+    outer: usize,
+    width: usize,
+    inner: usize,
+    exclusive: bool,
+    reverse: bool,
+) {
+    let slab_len = width * inner;
+    let can_parallel =
+        !is_float_dtype(T::DTYPE) || crate::task_runtime::caller_has_standard_fp_mode();
+    let total_elems = outer.saturating_mul(slab_len);
+
+    if inner == 1 {
+        if outer >= 2 && total_elems >= MIN_PARALLEL_SCAN_ELEMENTS && can_parallel {
+            let row_bytes = width.saturating_mul(size_of::<T>()).max(1);
+            let min_rows = (SCAN_TILE_BYTES / row_bytes).clamp(1, outer);
+            if outer / min_rows >= 2 {
+                let src_sync = crate::strided::SyncConstPtr(src);
+                let dst_sync = crate::strided::SyncMutPtr(dst);
+                let backend = crate::task_runtime::for_each_range(outer, min_rows, |start, end| {
+                    let _fp_guard = crate::task_runtime::StandardFpModeGuard::enter();
+                    let sp = src_sync.as_ptr();
+                    let dp = dst_sync.as_ptr();
+                    for o in start..end {
+                        unsafe { scan_product_row(sp, dp, o * width, width, exclusive, reverse) };
+                    }
+                });
+                record_parallel_scan_dispatch(backend);
+                return;
+            }
+        }
+        for o in 0..outer {
+            unsafe { scan_product_row(src, dst, o * width, width, exclusive, reverse) };
+        }
+        return;
+    }
+
+    let tiles_per_outer = inner.div_ceil(SCAN_COL_TILE);
+    let total_tiles = outer.saturating_mul(tiles_per_outer);
+    if total_tiles >= 2 && total_elems >= MIN_PARALLEL_SCAN_ELEMENTS && can_parallel {
+        let tile_bytes = width
+            .saturating_mul(inner.min(SCAN_COL_TILE))
+            .saturating_mul(size_of::<T>())
+            .max(1);
+        let min_tiles = (SCAN_TILE_BYTES / tile_bytes).clamp(1, total_tiles);
+        if total_tiles / min_tiles >= 2 {
+            let src_sync = crate::strided::SyncConstPtr(src);
+            let dst_sync = crate::strided::SyncMutPtr(dst);
+            let backend =
+                crate::task_runtime::for_each_range(total_tiles, min_tiles, |start, end| {
+                    let _fp_guard = crate::task_runtime::StandardFpModeGuard::enter();
+                    let sp = src_sync.as_ptr();
+                    let dp = dst_sync.as_ptr();
+                    for tile_idx in start..end {
+                        let o = tile_idx / tiles_per_outer;
+                        let col = (tile_idx % tiles_per_outer) * SCAN_COL_TILE;
+                        let w = (inner - col).min(SCAN_COL_TILE);
+                        unsafe {
+                            scan_product_tile(
+                                sp,
+                                dp,
+                                o * slab_len,
+                                col,
+                                w,
+                                width,
+                                inner,
+                                exclusive,
+                                reverse,
+                            );
+                        }
+                    }
+                });
+            record_parallel_scan_dispatch(backend);
+            return;
+        }
+    }
+    for o in 0..outer {
+        let slab_base = o * slab_len;
+        for tile in 0..tiles_per_outer {
+            let col = tile * SCAN_COL_TILE;
+            let w = (inner - col).min(SCAN_COL_TILE);
+            unsafe {
+                scan_product_tile(
+                    src, dst, slab_base, col, w, width, inner, exclusive, reverse,
+                );
             }
         }
     }
@@ -796,6 +1195,7 @@ fn alloc_range_output<T>(count: usize) -> Result<Vec<T>> {
     Ok(out)
 }
 
+#[cfg(test)]
 fn scan<T, F>(
     values: &mut [T],
     shape: &[usize],
@@ -808,9 +1208,9 @@ fn scan<T, F>(
     T: NumericElem,
     F: Fn(T::Acc, T::Acc) -> T::Acc,
 {
-    let inner = numel(&shape[axis + 1..]);
+    let inner = crate::strided::numel(&shape[axis + 1..]);
     let width = shape[axis];
-    for outer in 0..numel(&shape[..axis]) {
+    for outer in 0..crate::strided::numel(&shape[..axis]) {
         for i in 0..inner {
             let mut total = identity;
             for n in 0..width {
@@ -1419,32 +1819,127 @@ macro_rules! log_cum_sum_exp {
                 length,
                 inner,
             } = scan;
-            for lane in 0..lanes {
-                let start = (lane / inner) * length * inner + lane % inner;
-                let mut max = <$float>::NEG_INFINITY;
-                // Keep the leading 1 separate so log1p retains small prefixes.
-                let mut rest = 0.;
-                for k in 0..length {
-                    let x = &mut data[start + k * inner];
-                    if x.is_nan() {
-                        max = *x;
-                    } else if !max.is_nan() {
-                        if *x == <$float>::INFINITY {
-                            max = *x;
-                        } else if x.is_finite() && max != <$float>::INFINITY {
-                            if *x > max {
-                                rest = (1. + rest) * (max - *x).exp();
-                                max = *x;
-                            } else {
-                                rest += (*x - max).exp();
-                            }
+            if lanes == 0 || length == 0 || inner == 0 {
+                return;
+            }
+            let outer = lanes / inner;
+            let slab_len = length * inner;
+            let step = |max: &mut $float, rest: &mut $float, x: &mut $float| {
+                if x.is_nan() {
+                    *max = *x;
+                } else if !max.is_nan() {
+                    if *x == <$float>::INFINITY {
+                        *max = *x;
+                    } else if x.is_finite() && *max != <$float>::INFINITY {
+                        if *x > *max {
+                            *rest = (1. + *rest) * (*max - *x).exp();
+                            *max = *x;
+                        } else {
+                            *rest += (*x - *max).exp();
                         }
                     }
-                    *x = if max.is_finite() {
-                        max + rest.ln_1p()
-                    } else {
-                        max
-                    };
+                }
+                *x = if max.is_finite() {
+                    *max + rest.ln_1p()
+                } else {
+                    *max
+                };
+            };
+
+            if inner == 1 {
+                if outer >= 2
+                    && data.len() >= MIN_PARALLEL_SCAN_ELEMENTS
+                    && crate::task_runtime::caller_has_standard_fp_mode()
+                {
+                    let row_bytes = length.saturating_mul(size_of::<$float>()).max(1);
+                    let min_rows = (SCAN_TILE_BYTES / row_bytes).clamp(1, outer);
+                    if outer / min_rows >= 2 {
+                        let backend = crate::task_runtime::chunk_runs_mut(
+                            data,
+                            length,
+                            min_rows,
+                            |_, run| {
+                                let _fp_guard = crate::task_runtime::StandardFpModeGuard::enter();
+                                for row in run.chunks_exact_mut(length) {
+                                    let mut max = <$float>::NEG_INFINITY;
+                                    let mut rest = 0.;
+                                    for x in row {
+                                        step(&mut max, &mut rest, x);
+                                    }
+                                }
+                            },
+                        );
+                        record_parallel_scan_dispatch(backend);
+                        return;
+                    }
+                }
+                for row in data.chunks_exact_mut(length) {
+                    let mut max = <$float>::NEG_INFINITY;
+                    let mut rest = 0.;
+                    for x in row {
+                        step(&mut max, &mut rest, x);
+                    }
+                }
+                return;
+            }
+
+            let tiles_per_outer = inner.div_ceil(SCAN_COL_TILE);
+            let total_tiles = outer.saturating_mul(tiles_per_outer);
+            if total_tiles >= 2
+                && data.len() >= MIN_PARALLEL_SCAN_ELEMENTS
+                && crate::task_runtime::caller_has_standard_fp_mode()
+            {
+                let tile_bytes = length
+                    .saturating_mul(inner.min(SCAN_COL_TILE))
+                    .saturating_mul(size_of::<$float>())
+                    .max(1);
+                let min_tiles = (SCAN_TILE_BYTES / tile_bytes).clamp(1, total_tiles);
+                if total_tiles / min_tiles >= 2 {
+                    let ptr_sync = crate::strided::SyncMutPtr(data.as_mut_ptr());
+                    let backend = crate::task_runtime::for_each_range(
+                        total_tiles,
+                        min_tiles,
+                        |start, end| {
+                            let _fp_guard = crate::task_runtime::StandardFpModeGuard::enter();
+                            let dp = ptr_sync.as_ptr();
+                            for tile_idx in start..end {
+                                let o = tile_idx / tiles_per_outer;
+                                let col = (tile_idx % tiles_per_outer) * SCAN_COL_TILE;
+                                let w = (inner - col).min(SCAN_COL_TILE);
+                                let slab_base = o * slab_len;
+                                let mut maxs = [<$float>::NEG_INFINITY; SCAN_COL_TILE];
+                                let mut rests = [0. as $float; SCAN_COL_TILE];
+                                for k in 0..length {
+                                    let row_base = slab_base + k * inner + col;
+                                    // SAFETY: `(o, col..col+w)` tiles partition `data` disjointly.
+                                    let row = unsafe {
+                                        std::slice::from_raw_parts_mut(dp.add(row_base), w)
+                                    };
+                                    for j in 0..w {
+                                        step(&mut maxs[j], &mut rests[j], &mut row[j]);
+                                    }
+                                }
+                            }
+                        },
+                    );
+                    record_parallel_scan_dispatch(backend);
+                    return;
+                }
+            }
+            for o in 0..outer {
+                let slab_base = o * slab_len;
+                for tile in 0..tiles_per_outer {
+                    let col = tile * SCAN_COL_TILE;
+                    let w = (inner - col).min(SCAN_COL_TILE);
+                    let mut maxs = [<$float>::NEG_INFINITY; SCAN_COL_TILE];
+                    let mut rests = [0. as $float; SCAN_COL_TILE];
+                    for k in 0..length {
+                        let row_base = slab_base + k * inner + col;
+                        let row = &mut data[row_base..row_base + w];
+                        for j in 0..w {
+                            step(&mut maxs[j], &mut rests[j], &mut row[j]);
+                        }
+                    }
                 }
             }
         }
@@ -1483,5 +1978,503 @@ mod log_cum_sum_exp_tests {
         .execute(&[x.view(), axis.view()], &mut [y.view_mut()])
         .unwrap_err();
         assert!(err.to_string().contains("out of range"), "{err}");
+    }
+
+    #[test]
+    fn cumsum_and_cumprod_reject_non_host_devices_and_preserve_shifted_overlap_and_tiled_parallel_parity()
+     {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
+
+        // 1. Non-host device rejection on input, axis, and output before dereference.
+        let ok = Owned::f32(&[2, 2], &[1., 2., 3., 4.]);
+        let ax = Owned::i64(&[], &[0]);
+        let mut out = Owned::zeros_f32(&[2, 2]);
+        let gpu_in = TensorView::new(
+            DevicePtr(std::ptr::NonNull::<f32>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &[2, 2],
+            &[2, 1],
+            DeviceId::cuda(0),
+        );
+        let gpu_ax = TensorView::new(
+            DevicePtr(std::ptr::NonNull::<i64>::dangling().as_ptr().cast()),
+            DataType::Int64,
+            &[],
+            &[],
+            DeviceId::cuda(0),
+        );
+        let mut gpu_out = TensorMut::new(
+            DevicePtrMut(std::ptr::NonNull::<f32>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &[2, 2],
+            &[2, 1],
+            DeviceId::cuda(0),
+        );
+        for k in [
+            Box::new(CumSumKernel {
+                exclusive: false,
+                reverse: false,
+            }) as Box<dyn Kernel>,
+            Box::new(CumProdKernel {
+                exclusive: false,
+                reverse: false,
+            }) as Box<dyn Kernel>,
+        ] {
+            assert!(
+                k.execute(&[gpu_in, ax.view()], &mut [out.view_mut()])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("non-host")
+            );
+            assert!(
+                k.execute(&[ok.view(), gpu_ax], &mut [out.view_mut()])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("non-host")
+            );
+            assert!(
+                k.execute(&[ok.view(), ax.view()], std::slice::from_mut(&mut gpu_out))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("non-host")
+            );
+        }
+
+        // 2. Shifted partial overlap (`dst = src + 1`) must NOT corrupt unread inputs.
+        //    Derive both views from one mutable root pointer for Miri Stacked Borrows.
+        for (is_prod, exclusive, reverse) in [
+            (false, false, false),
+            (false, true, true),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            let mut buf = [2.0f32, 3.0, 4.0, 5.0, 6.0, 7.0, -99.0];
+            let base = buf.as_mut_ptr();
+            let x_view = TensorView::new(
+                DevicePtr(base.cast_const().cast()),
+                DataType::Float32,
+                &[2, 3],
+                &[3, 1],
+                DeviceId::cpu(),
+            );
+            let mut y_view = TensorMut::new(
+                DevicePtrMut(unsafe { base.add(1).cast() }),
+                DataType::Float32,
+                &[2, 3],
+                &[3, 1],
+                DeviceId::cpu(),
+            );
+            let ax1 = Owned::i64(&[], &[1]);
+            let mut expected = vec![2.0f32, 3.0, 4.0, 5.0, 6.0, 7.0];
+            if is_prod {
+                CumProdKernel { exclusive, reverse }
+                    .execute(&[x_view, ax1.view()], std::slice::from_mut(&mut y_view))
+                    .unwrap();
+                scan(
+                    &mut expected,
+                    &[2, 3],
+                    1,
+                    exclusive,
+                    reverse,
+                    1.0,
+                    |a, b| a * b,
+                );
+            } else {
+                CumSumKernel { exclusive, reverse }
+                    .execute(&[x_view, ax1.view()], std::slice::from_mut(&mut y_view))
+                    .unwrap();
+                scan(
+                    &mut expected,
+                    &[2, 3],
+                    1,
+                    exclusive,
+                    reverse,
+                    0.0,
+                    |a, b| a + b,
+                );
+            }
+            assert_eq!(
+                &buf[1..7],
+                expected.as_slice(),
+                "shifted overlap failed for is_prod={is_prod} exclusive={exclusive} reverse={reverse}"
+            );
+        }
+
+        // 3. Exact in-place & parallel tiled (`inner > SCAN_COL_TILE`, `> 16K` elements)
+        //    bit-exact parity for CumSum, CumProd, and LogCumSumExp.
+        let (outer, width, inner) = if cfg!(miri) {
+            (2usize, 4usize, 132usize)
+        } else {
+            (4usize, 16usize, 300usize)
+        };
+        let total = outer * width * inner;
+        let data: Vec<f32> = (0..total)
+            .map(|i| ((i % 79) as f32 - 39.5) * 0.02 + 1.0)
+            .collect();
+        let x = Owned::f32(&[outer, width, inner], &data);
+        let ax = Owned::i64(&[], &[1]);
+
+        for exclusive in [false, true] {
+            for reverse in [false, true] {
+                let mut y_sum = Owned::zeros_f32(&[outer, width, inner]);
+                CumSumKernel { exclusive, reverse }
+                    .execute(&[x.view(), ax.view()], &mut [y_sum.view_mut()])
+                    .unwrap();
+                let mut exp_sum = data.clone();
+                scan(
+                    &mut exp_sum,
+                    &[outer, width, inner],
+                    1,
+                    exclusive,
+                    reverse,
+                    0.0,
+                    |a, b| a + b,
+                );
+                for (i, (&g, &w)) in y_sum.to_f32().iter().zip(&exp_sum).enumerate() {
+                    assert_eq!(
+                        g.to_bits(),
+                        w.to_bits(),
+                        "CumSum tiled/parallel mismatch at {i}"
+                    );
+                }
+
+                let mut y_prod = Owned::zeros_f32(&[outer, width, inner]);
+                CumProdKernel { exclusive, reverse }
+                    .execute(&[x.view(), ax.view()], &mut [y_prod.view_mut()])
+                    .unwrap();
+                let mut exp_prod = data.clone();
+                scan(
+                    &mut exp_prod,
+                    &[outer, width, inner],
+                    1,
+                    exclusive,
+                    reverse,
+                    1.0,
+                    |a, b| a * b,
+                );
+                for (i, (&g, &w)) in y_prod.to_f32().iter().zip(&exp_prod).enumerate() {
+                    assert_eq!(
+                        g.to_bits(),
+                        w.to_bits(),
+                        "CumProd tiled/parallel mismatch at {i}"
+                    );
+                }
+            }
+        }
+
+        // Exact in-place CumSum on the large parallel shape.
+        let mut inplace_sum = data.clone();
+        let ptr = inplace_sum.as_mut_ptr();
+        let shape = [outer, width, inner];
+        let strides = [(width * inner) as i64, inner as i64, 1];
+        let in_v = TensorView::new(
+            DevicePtr(ptr.cast_const().cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        );
+        let mut out_v = TensorMut::new(
+            DevicePtrMut(ptr.cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        );
+        CumSumKernel {
+            exclusive: false,
+            reverse: false,
+        }
+        .execute(&[in_v, ax.view()], std::slice::from_mut(&mut out_v))
+        .unwrap();
+        let mut exp_inplace = data.clone();
+        scan(&mut exp_inplace, &shape, 1, false, false, 0.0, |a, b| a + b);
+        for (i, (&g, &w)) in inplace_sum.iter().zip(&exp_inplace).enumerate() {
+            assert_eq!(
+                g.to_bits(),
+                w.to_bits(),
+                "CumSum exact-inplace mismatch at {i}"
+            );
+        }
+
+        // Tiled/parallel LogCumSumExp parity against lane-wise reference.
+        let mut y_lce = Owned::zeros_f32(&shape);
+        LogCumSumExpKernel(Math::LogCumSumExp { axis: 1 })
+            .execute(&[x.view()], &mut [y_lce.view_mut()])
+            .unwrap();
+        let got_lce = y_lce.to_f32();
+        for o in 0..outer {
+            for col in 0..inner {
+                let mut max = f32::NEG_INFINITY;
+                let mut rest = 0.0f32;
+                for k in 0..width {
+                    let idx = (o * width + k) * inner + col;
+                    let v = data[idx];
+                    if v > max {
+                        rest = (1.0 + rest) * (max - v).exp();
+                        max = v;
+                    } else {
+                        rest += (v - max).exp();
+                    }
+                    let want = max + rest.ln_1p();
+                    if cfg!(miri) {
+                        assert!((got_lce[idx] - want).abs() <= 1e-5);
+                    } else {
+                        assert_eq!(
+                            got_lce[idx].to_bits(),
+                            want.to_bits(),
+                            "LogCumSumExp tiled/parallel mismatch at {idx}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cumsum_cumprod_logcumsumexp_parallel_row_and_tiled_inplace_aliasing() {
+        use onnx_runtime_ep_api::{DeviceId, DevicePtr, DevicePtrMut};
+        use std::sync::atomic::Ordering;
+
+        let pool_width = crate::task_runtime::testing::pool_width();
+        if cfg!(miri) {
+            assert!(
+                pool_width >= 2,
+                "parallel scan Miri test requires at least 2 task workers (got {pool_width}); run with -Zmiri-num-cpus=4 and ONNX_GENAI_CPU_TASK_THREADS>=2"
+            );
+        }
+        let expect_native = pool_width >= 2;
+        let run_and_assert_native = |label: &str, f: &mut dyn FnMut()| {
+            let before = PARALLEL_SCAN_NATIVE_DISPATCHES.load(Ordering::Relaxed);
+            f();
+            let after = PARALLEL_SCAN_NATIVE_DISPATCHES.load(Ordering::Relaxed);
+            if expect_native {
+                assert!(
+                    after > before,
+                    "{label}: expected multi-worker Backend::Native dispatch (before={before}, after={after})"
+                );
+            }
+        };
+
+        // 1. Row-parallel (`inner == 1`) disjoint & exact in-place for CumSum, CumProd, LogCumSumExp.
+        let (row_outer, row_width) = if cfg!(miri) {
+            (16usize, 8usize)
+        } else {
+            (1024usize, 32usize)
+        };
+        let row_shape = [row_outer, row_width];
+        let row_strides = [row_width as i64, 1i64];
+        let row_data: Vec<f32> = (0..row_outer * row_width)
+            .map(|i| ((i % 29) as f32 - 14.5) * 0.03 + 1.0)
+            .collect();
+        let row_x = Owned::f32(&row_shape, &row_data);
+        let ax1 = Owned::i64(&[], &[1]);
+
+        let mut exp_row_sum = row_data.clone();
+        scan(
+            &mut exp_row_sum,
+            &row_shape,
+            1,
+            false,
+            false,
+            0.0,
+            |a, b| a + b,
+        );
+        let mut exp_row_prod = row_data.clone();
+        scan(&mut exp_row_prod, &row_shape, 1, true, true, 1.0, |a, b| {
+            a * b
+        });
+
+        let mut row_out_sum = Owned::zeros_f32(&row_shape);
+        run_and_assert_native("CumSum row-parallel out-of-place", &mut || {
+            CumSumKernel {
+                exclusive: false,
+                reverse: false,
+            }
+            .execute(&[row_x.view(), ax1.view()], &mut [row_out_sum.view_mut()])
+            .unwrap();
+        });
+        assert_eq!(row_out_sum.to_f32(), exp_row_sum);
+
+        let mut row_in_sum = row_data.clone();
+        run_and_assert_native("CumSum row-parallel in-place", &mut || {
+            let base = row_in_sum.as_mut_ptr();
+            let iv = TensorView::new(
+                DevicePtr(base.cast_const().cast()),
+                DataType::Float32,
+                &row_shape,
+                &row_strides,
+                DeviceId::cpu(),
+            );
+            let mut ov = TensorMut::new(
+                DevicePtrMut(base.cast()),
+                DataType::Float32,
+                &row_shape,
+                &row_strides,
+                DeviceId::cpu(),
+            );
+            CumSumKernel {
+                exclusive: false,
+                reverse: false,
+            }
+            .execute(&[iv, ax1.view()], std::slice::from_mut(&mut ov))
+            .unwrap();
+        });
+        assert_eq!(row_in_sum, exp_row_sum);
+
+        let mut row_in_prod = row_data.clone();
+        run_and_assert_native("CumProd row-parallel in-place", &mut || {
+            let base = row_in_prod.as_mut_ptr();
+            let iv = TensorView::new(
+                DevicePtr(base.cast_const().cast()),
+                DataType::Float32,
+                &row_shape,
+                &row_strides,
+                DeviceId::cpu(),
+            );
+            let mut ov = TensorMut::new(
+                DevicePtrMut(base.cast()),
+                DataType::Float32,
+                &row_shape,
+                &row_strides,
+                DeviceId::cpu(),
+            );
+            CumProdKernel {
+                exclusive: true,
+                reverse: true,
+            }
+            .execute(&[iv, ax1.view()], std::slice::from_mut(&mut ov))
+            .unwrap();
+        });
+        assert_eq!(row_in_prod, exp_row_prod);
+
+        let mut row_lce = Owned::zeros_f32(&row_shape);
+        run_and_assert_native("LogCumSumExp row-parallel", &mut || {
+            LogCumSumExpKernel(Math::LogCumSumExp { axis: 1 })
+                .execute(&[row_x.view()], &mut [row_lce.view_mut()])
+                .unwrap();
+        });
+        let got_row_lce = row_lce.to_f32();
+        for o in 0..row_outer {
+            let mut max = f32::NEG_INFINITY;
+            let mut rest = 0.0f32;
+            for k in 0..row_width {
+                let idx = o * row_width + k;
+                let v = row_data[idx];
+                if v > max {
+                    rest = (1.0 + rest) * (max - v).exp();
+                    max = v;
+                } else {
+                    rest += (v - max).exp();
+                }
+                let want = max + rest.ln_1p();
+                if cfg!(miri) {
+                    assert!((got_row_lce[idx] - want).abs() <= 1e-5);
+                } else {
+                    assert_eq!(got_row_lce[idx].to_bits(), want.to_bits());
+                }
+            }
+        }
+
+        // 2. Tile-parallel (`inner > SCAN_COL_TILE`) exact in-place & out-of-place.
+        let (outer, width, inner) = if cfg!(miri) {
+            (2usize, 4usize, 132usize)
+        } else {
+            (4usize, 16usize, 300usize)
+        };
+        let shape = [outer, width, inner];
+        let strides = [(width * inner) as i64, inner as i64, 1i64];
+        let data: Vec<f32> = (0..outer * width * inner)
+            .map(|i| ((i % 41) as f32 - 20.5) * 0.02 + 1.0)
+            .collect();
+        let x = Owned::f32(&shape, &data);
+
+        let mut exp_sum = data.clone();
+        scan(&mut exp_sum, &shape, 1, true, false, 0.0, |a, b| a + b);
+        let mut exp_prod = data.clone();
+        scan(&mut exp_prod, &shape, 1, false, true, 1.0, |a, b| a * b);
+
+        let mut tile_in_sum = data.clone();
+        run_and_assert_native("CumSum tile-parallel in-place", &mut || {
+            let base = tile_in_sum.as_mut_ptr();
+            let iv = TensorView::new(
+                DevicePtr(base.cast_const().cast()),
+                DataType::Float32,
+                &shape,
+                &strides,
+                DeviceId::cpu(),
+            );
+            let mut ov = TensorMut::new(
+                DevicePtrMut(base.cast()),
+                DataType::Float32,
+                &shape,
+                &strides,
+                DeviceId::cpu(),
+            );
+            CumSumKernel {
+                exclusive: true,
+                reverse: false,
+            }
+            .execute(&[iv, ax1.view()], std::slice::from_mut(&mut ov))
+            .unwrap();
+        });
+        assert_eq!(tile_in_sum, exp_sum);
+
+        let mut tile_in_prod = data.clone();
+        run_and_assert_native("CumProd tile-parallel in-place", &mut || {
+            let base = tile_in_prod.as_mut_ptr();
+            let iv = TensorView::new(
+                DevicePtr(base.cast_const().cast()),
+                DataType::Float32,
+                &shape,
+                &strides,
+                DeviceId::cpu(),
+            );
+            let mut ov = TensorMut::new(
+                DevicePtrMut(base.cast()),
+                DataType::Float32,
+                &shape,
+                &strides,
+                DeviceId::cpu(),
+            );
+            CumProdKernel {
+                exclusive: false,
+                reverse: true,
+            }
+            .execute(&[iv, ax1.view()], std::slice::from_mut(&mut ov))
+            .unwrap();
+        });
+        assert_eq!(tile_in_prod, exp_prod);
+
+        let mut tile_lce = Owned::zeros_f32(&shape);
+        run_and_assert_native("LogCumSumExp tile-parallel", &mut || {
+            LogCumSumExpKernel(Math::LogCumSumExp { axis: 1 })
+                .execute(&[x.view()], &mut [tile_lce.view_mut()])
+                .unwrap();
+        });
+        let got_tile_lce = tile_lce.to_f32();
+        for o in 0..outer {
+            for col in 0..inner {
+                let mut max = f32::NEG_INFINITY;
+                let mut rest = 0.0f32;
+                for k in 0..width {
+                    let idx = (o * width + k) * inner + col;
+                    let v = data[idx];
+                    if v > max {
+                        rest = (1.0 + rest) * (max - v).exp();
+                        max = v;
+                    } else {
+                        rest += (v - max).exp();
+                    }
+                    let want = max + rest.ln_1p();
+                    if cfg!(miri) {
+                        assert!((got_tile_lce[idx] - want).abs() <= 1e-5);
+                    } else {
+                        assert_eq!(got_tile_lce[idx].to_bits(), want.to_bits());
+                    }
+                }
+            }
+        }
     }
 }

@@ -279,15 +279,14 @@ impl Kernel for PadKernel {
         let mut end = vec![0i64; rank];
         for j in 0..num_axes {
             let raw = axes.as_ref().map_or(j as i64, |a| a[j]);
-            let ax = if raw < 0 { raw + rank as i64 } else { raw };
-            if ax < 0 || ax as usize >= rank {
+            let Some(ax) = super::try_resolve_axis(raw, rank) else {
                 return Err(EpError::KernelFailed(format!(
                     "Pad: WHAT: axis {raw} is out of range for rank {rank}. \
                      WHY: each padded axis must exist. HOW: use axes in [-{rank}, {rank})."
                 )));
-            }
-            begin[ax as usize] = pads[j];
-            end[ax as usize] = pads[num_axes + j];
+            };
+            begin[ax] = pads[j];
+            end[ax] = pads[num_axes + j];
         }
 
         if dtype.is_sub_byte() {

@@ -193,15 +193,13 @@ fn normalize_axes(raw: Option<&[i64]>, rank: usize) -> Result<Vec<usize>> {
     };
     let mut axes = Vec::with_capacity(raw.len());
     for &axis in raw {
-        let normalized = if axis < 0 { axis + rank as i64 } else { axis };
-        if normalized < 0 || normalized as usize >= rank {
+        let Some(normalized) = super::try_resolve_axis(axis, rank) else {
             return Err(EpError::KernelFailed(format!(
                 "{OP}: WHAT: axis {axis} is out of range for rank {rank}. \
                  WHY: every resize axis must identify an input dimension. \
                  HOW: use axes in [-{rank}, {rank})."
             )));
-        }
-        let normalized = normalized as usize;
+        };
         if axes.contains(&normalized) {
             return Err(EpError::KernelFailed(format!(
                 "{OP}: WHAT: axis {axis} appears more than once. \

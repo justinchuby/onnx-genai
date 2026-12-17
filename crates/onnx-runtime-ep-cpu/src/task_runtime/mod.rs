@@ -412,6 +412,17 @@ pub(crate) fn caller_has_standard_fp_mode() -> bool {
     }
 }
 
+#[cfg(miri)]
+pub(crate) struct StandardFpModeGuard;
+
+#[cfg(miri)]
+impl StandardFpModeGuard {
+    #[inline]
+    pub(crate) fn enter() -> Self {
+        Self
+    }
+}
+
 /// Panic-safe RAII guard ensuring a worker task runs with standard IEEE-754
 /// non-trapping floating-point controls (even when dispatched onto an external
 /// ORT host thread configured with `SetGlobalDenormalAsZero` or unmasked FP

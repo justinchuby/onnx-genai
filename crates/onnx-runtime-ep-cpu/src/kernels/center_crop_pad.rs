@@ -42,18 +42,18 @@ impl Kernel for CenterCropPadKernel {
         let mut target = inputs[0].shape.to_vec();
         let mut axes = Vec::with_capacity(raw_axes.len());
         for (&raw_axis, &dimension) in raw_axes.iter().zip(&shape) {
-            let axis = if raw_axis < 0 {
-                raw_axis + rank as i64
-            } else {
-                raw_axis
+            let Some(axis) = super::try_resolve_axis(raw_axis, rank) else {
+                return Err(EpError::KernelFailed(
+                    "CenterCropPad: axes must be in range and shape dimensions non-negative".into(),
+                ));
             };
-            if axis < 0 || axis as usize >= rank || dimension < 0 {
+            if dimension < 0 {
                 return Err(EpError::KernelFailed(
                     "CenterCropPad: axes must be in range and shape dimensions non-negative".into(),
                 ));
             }
-            target[axis as usize] = dimension as usize;
-            axes.push(axis as usize);
+            target[axis] = dimension as usize;
+            axes.push(axis);
         }
         if outputs[0].shape != target {
             return Err(EpError::KernelFailed(format!(
