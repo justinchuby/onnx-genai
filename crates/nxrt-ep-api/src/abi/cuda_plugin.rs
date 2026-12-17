@@ -19,7 +19,8 @@ use nxrt_ort_sys as ort;
 use super::device::DeviceTransaction;
 use super::extensions::{
     DeviceArgmaxV1, NxrtByteRangeV1, NxrtDeviceBackingApiV1, NxrtDeviceCommitRangeV1,
-    NxrtDeviceGraphApiV1, NxrtDeviceRuntimeApiV1, NxrtOffloadTelemetryV1, ResolvedPluginExtensions,
+    NxrtDeviceComputeCaptureApiV1, NxrtDeviceGraphApiV1, NxrtDeviceReplayUploadV1,
+    NxrtDeviceRuntimeApiV1, NxrtOffloadTelemetryV1, ResolvedPluginExtensions,
 };
 use super::governed::GovernedDeviceMemory;
 use super::host::check_status;
@@ -649,6 +650,87 @@ impl CudaPluginFactoryHandle {
 
     pub(super) fn device_transaction(&self) -> Arc<Mutex<DeviceTransaction>> {
         Arc::clone(&self.inner.transaction)
+    }
+
+    pub(super) fn compute_capture_api(&self) -> Result<NxrtDeviceComputeCaptureApiV1> {
+        if self.inner.graph_api.is_none() {
+            return Err(EpError::KernelFailed(
+                "CUDA factory has no complete device graph lifecycle; use a plugin supporting CAP_DEVICE_GRAPH_V1".into(),
+            ));
+        }
+        let query = self.inner.library.image.extensions().query_device_compute_capture_api
+            .ok_or_else(|| EpError::KernelFailed(
+                "CUDA plugin has no compiled Device capture contract; install a plugin supporting CAP_DEVICE_COMPUTE_CAPTURE_V1".into()
+            ))?;
+        let mut api = NxrtDeviceComputeCaptureApiV1::default();
+        // Only the current image is queried into live, versioned stack storage.
+        if unsafe { query(&mut api) } != 0
+            || api.version != super::extensions::EP_EXTENSIONS_VERSION
+            || api.struct_size < size_of::<NxrtDeviceComputeCaptureApiV1>() as u32
+            || api.begin_warmed_plan.is_none()
+            || api.replay_complete.is_none()
+        {
+            return Err(EpError::KernelFailed(
+                "CUDA plugin returned an incomplete Device compute capture table; rebuild the plugin against this host ABI".into(),
+            ));
+        }
+        Ok(api)
+    }
+
+    // Safety: info must be the live, warmed Compile result of this factory.
+    pub(super) unsafe fn begin_warmed_plan_capture(
+        &self,
+        api: &NxrtDeviceComputeCaptureApiV1,
+        info: *const ort::OrtNodeComputeInfo,
+        owner: DeviceGraphOwner,
+    ) -> Result<DeviceGraphToken> {
+        let begin = api
+            .begin_warmed_plan
+            .expect("validated compute capture API");
+        let slot = DeviceGraphSlot::Primary;
+        let mut generation = 0;
+        let status = unsafe {
+            begin(
+                self.inner.factory(),
+                info,
+                owner.get(),
+                slot.index() as u32,
+                &mut generation,
+            )
+        };
+        check_status(
+            self.inner.path(),
+            "cuda_plugin.graph_begin_warmed_plan",
+            status,
+        )?;
+        Ok(DeviceGraphToken::new(owner, slot, generation))
+    }
+
+    // Safety: upload ranges are owned by the fixed capture and retained until
+    // completion, including on failure. No destination may alias another.
+    pub(super) unsafe fn replay_complete(
+        &self,
+        api: &NxrtDeviceComputeCaptureApiV1,
+        token: DeviceGraphToken,
+        uploads: &[NxrtDeviceReplayUploadV1],
+    ) -> Result<()> {
+        let replay = api.replay_complete.expect("validated compute capture API");
+        // The table and graph token belong to this live factory.
+        let status = unsafe {
+            replay(
+                self.inner.factory(),
+                token.owner().get(),
+                token.slot().index() as u32,
+                token.generation(),
+                uploads.as_ptr(),
+                uploads.len(),
+            )
+        };
+        check_status(
+            self.inner.path(),
+            "cuda_plugin.graph_replay_complete",
+            status,
+        )
     }
 
     /// Compile a complete, stateless Device graph on the same configured

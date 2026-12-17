@@ -56,6 +56,8 @@ pub const CAP_DEVICE_RUNTIME_V1: u64 = 1 << 12;
 pub const CAP_DEVICE_ALIAS_V1: u64 = 1 << 13;
 /// Plugin provides explicit, factory-scoped virtual device backing operations.
 pub const CAP_DEVICE_BACKING_V1: u64 = 1 << 14;
+/// Plugin validates capture of a warmed compute plan and checks replay results.
+pub const CAP_DEVICE_COMPUTE_CAPTURE_V1: u64 = 1 << 15;
 
 /// Mask of the initial 7 V1 capabilities present in the base prefix of
 /// [`NxrtEpExtensionsV1`] (up to `query_unload_readiness`).
@@ -83,7 +85,8 @@ pub const CAP_KNOWN_MASK: u64 = CAP_V1_BASE_MASK
     | CAP_CREATE_CONFIGURED_FACTORY_V1
     | CAP_DEVICE_RUNTIME_V1
     | CAP_DEVICE_ALIAS_V1
-    | CAP_DEVICE_BACKING_V1;
+    | CAP_DEVICE_BACKING_V1
+    | CAP_DEVICE_COMPUTE_CAPTURE_V1;
 
 /// Return the largest complete V1 prefix byte size (`<= struct_size`) that ends
 /// cleanly on a whole callback-slot boundary (never splitting a function pointer).
@@ -103,6 +106,8 @@ pub const fn negotiated_v1_size(struct_size: u32) -> u32 {
         std::mem::offset_of!(NxrtEpExtensionsV1, query_device_runtime_api) as u32 + ptr_size,
         std::mem::offset_of!(NxrtEpExtensionsV1, query_device_alias) as u32 + ptr_size,
         std::mem::offset_of!(NxrtEpExtensionsV1, query_device_backing_api) as u32 + ptr_size,
+        std::mem::offset_of!(NxrtEpExtensionsV1, query_device_compute_capture_api) as u32
+            + ptr_size,
     ];
     let mut best = EP_EXTENSIONS_V1_BASE_SIZE;
     let mut i = 0;
@@ -158,6 +163,12 @@ pub const fn allowed_v1_capabilities_for_size(struct_size: u32) -> u64 {
         >= std::mem::offset_of!(NxrtEpExtensionsV1, query_device_backing_api) as u32 + ptr_size
     {
         mask |= CAP_DEVICE_BACKING_V1;
+    }
+    if struct_size
+        >= std::mem::offset_of!(NxrtEpExtensionsV1, query_device_compute_capture_api) as u32
+            + ptr_size
+    {
+        mask |= CAP_DEVICE_COMPUTE_CAPTURE_V1;
     }
     mask
 }
@@ -529,6 +540,54 @@ impl Default for NxrtDeviceBackingApiV1 {
 
 pub type QueryDeviceBackingApiV1 = unsafe extern "C" fn(out: *mut NxrtDeviceBackingApiV1) -> i32;
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NxrtDeviceReplayUploadV1 {
+    pub source: *const u8,
+    pub destination: *mut c_void,
+    pub bytes: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NxrtDeviceComputeCaptureApiV1 {
+    pub struct_size: u32,
+    pub version: u32,
+    pub begin_warmed_plan: Option<
+        unsafe extern "C" fn(
+            *mut ort::OrtEpFactory,
+            *const ort::OrtNodeComputeInfo,
+            u64,
+            u32,
+            *mut u64,
+        ) -> ort::OrtStatusPtr,
+    >,
+    pub replay_complete: Option<
+        unsafe extern "C" fn(
+            *mut ort::OrtEpFactory,
+            u64,
+            u32,
+            u64,
+            *const NxrtDeviceReplayUploadV1,
+            usize,
+        ) -> ort::OrtStatusPtr,
+    >,
+}
+
+impl Default for NxrtDeviceComputeCaptureApiV1 {
+    fn default() -> Self {
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            version: EP_EXTENSIONS_VERSION,
+            begin_warmed_plan: None,
+            replay_complete: None,
+        }
+    }
+}
+
+pub type QueryDeviceComputeCaptureApiV1 =
+    unsafe extern "C" fn(out: *mut NxrtDeviceComputeCaptureApiV1) -> i32;
+
 /// Signature of the single optional [`EP_EXTENSIONS_SYMBOL`] entry point.
 ///
 /// The caller initializes `out->struct_size = sizeof(NxrtEpExtensionsV1)` and
@@ -563,6 +622,7 @@ pub struct NxrtEpExtensionsV1 {
     pub query_device_runtime_api: Option<QueryDeviceRuntimeApiV1>,
     pub query_device_alias: Option<QueryDeviceAliasV1>,
     pub query_device_backing_api: Option<QueryDeviceBackingApiV1>,
+    pub query_device_compute_capture_api: Option<QueryDeviceComputeCaptureApiV1>,
 }
 
 impl Default for NxrtEpExtensionsV1 {
@@ -586,6 +646,7 @@ impl Default for NxrtEpExtensionsV1 {
             query_device_runtime_api: None,
             query_device_alias: None,
             query_device_backing_api: None,
+            query_device_compute_capture_api: None,
         }
     }
 }
@@ -609,6 +670,7 @@ pub struct ResolvedPluginExtensions {
     pub query_device_runtime_api: Option<QueryDeviceRuntimeApiV1>,
     pub query_device_alias: Option<QueryDeviceAliasV1>,
     pub query_device_backing_api: Option<QueryDeviceBackingApiV1>,
+    pub query_device_compute_capture_api: Option<QueryDeviceComputeCaptureApiV1>,
 }
 
 /// Write a NUL-terminated UTF-8 diagnostic into a caller-supplied C buffer.
@@ -857,6 +919,13 @@ pub fn validate_extensions_table(
             "query_device_backing_api",
             table.query_device_backing_api,
         )?,
+        query_device_compute_capture_api: require_slot(
+            path,
+            caps,
+            CAP_DEVICE_COMPUTE_CAPTURE_V1,
+            "query_device_compute_capture_api",
+            table.query_device_compute_capture_api,
+        )?,
     })
 }
 
@@ -1058,6 +1127,9 @@ mod tests {
     unsafe extern "C" fn dummy_device_backing(_: *mut NxrtDeviceBackingApiV1) -> i32 {
         0
     }
+    unsafe extern "C" fn dummy_compute_capture(_: *mut NxrtDeviceComputeCaptureApiV1) -> i32 {
+        0
+    }
 
     #[test]
     fn empty_table_is_valid_for_pure_ort_plugin() {
@@ -1087,6 +1159,7 @@ mod tests {
             query_device_runtime_api: Some(dummy_device_runtime),
             query_device_alias: Some(dummy_device_alias),
             query_device_backing_api: Some(dummy_device_backing),
+            query_device_compute_capture_api: Some(dummy_compute_capture),
             ..NxrtEpExtensionsV1::default()
         };
         let resolved = validate_extensions_table(Path::new("full.so"), &table).unwrap();
@@ -1105,6 +1178,7 @@ mod tests {
         assert!(resolved.query_device_runtime_api.is_some());
         assert!(resolved.query_device_alias.is_some());
         assert!(resolved.query_device_backing_api.is_some());
+        assert!(resolved.query_device_compute_capture_api.is_some());
         let live = unsafe { resolved.query_unload_readiness(Path::new("full.so")) }.unwrap();
         assert_eq!(live, Some(3));
     }

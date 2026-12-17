@@ -338,7 +338,7 @@ fn trusted_cuda_plugin_reuses_resident_input() -> Result<(), Box<dyn std::error:
 fn configured_cuda_factory_updates_fixed_kv_in_its_growable_backing()
 -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ep_api::abi::{
-        PluginDeviceAlias, PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition,
+        PluginDeviceAlias, PluginDeviceInput, PluginOutputDisposition,
         cuda_plugin::{CUDA_EP_LIB_ENV, CudaPluginFactoryHandle},
     };
 
@@ -381,22 +381,6 @@ fn configured_cuda_factory_updates_fixed_kv_in_its_growable_backing()
             output: 0,
         }],
     )?;
-    let run = |input, data: [f32; 2], position: i64| {
-        let data = data.map(f32::to_ne_bytes).concat();
-        let position = position.to_ne_bytes();
-        let mut outputs = plan.run(
-            vec![
-                input,
-                PluginDeviceInput::Host(&data),
-                PluginDeviceInput::Host(&position),
-            ],
-            None,
-        )?;
-        let Some(PluginDeviceOutput::Resident(output)) = outputs.pop() else {
-            panic!("expected a resident cache output");
-        };
-        Ok::<_, nxrt_ep_api::EpError>(output)
-    };
     let row_bytes = 2 * size_of::<f32>();
     let seed = [0u8; 16];
     let mut allocation = factory.allocate_committed(
@@ -409,21 +393,24 @@ fn configured_cuda_factory_updates_fixed_kv_in_its_growable_backing()
     // SAFETY: the seed upload is complete. KvCacheCapacityAppend only writes
     // the selected row, which is mapped before each call; no graph borrows it.
     let past = unsafe { plan.bind_cuda_input(0, allocation, None)? };
-    let past = run(PluginDeviceInput::InPlace(past), [1., 2.], 1)?;
-    let allocation = past
-        .cuda_allocation()
-        .expect("in-place update retains the allocation owner");
-    let offset = (capacity - 1) * row_bytes;
-    assert_eq!(allocation.as_ptr(), address);
-    factory.commit_allocation_ranges(&[(allocation, offset..offset + row_bytes)])?;
-    let past = run(
-        PluginDeviceInput::InPlace(past),
-        [3., 4.],
-        (capacity - 1) as i64,
+    let first_data = [1_f32, 2.].map(f32::to_ne_bytes).concat();
+    let mut captured = plan.capture_fixed_cuda(
+        vec![
+            PluginDeviceInput::InPlace(past),
+            PluginDeviceInput::Host(&first_data),
+            PluginDeviceInput::Host(&1_i64.to_ne_bytes()),
+        ],
+        None,
     )?;
-    let allocation = past
+    let offset = (capacity - 1) * row_bytes;
+    captured.commit_aliased_backing(&[(0, offset..offset + row_bytes)])?;
+    let current = [3_f32, 4.].map(f32::to_ne_bytes).concat();
+    let pos = ((capacity - 1) as i64).to_ne_bytes();
+    captured.replay_with_inputs(&[(1, &current), (2, &pos)])?;
+    let outputs = captured.finish()?;
+    let allocation = outputs[0]
         .cuda_allocation()
-        .expect("growth keeps the allocation owner");
+        .expect("replay and growth keep the original allocation owner");
     assert_eq!(allocation.as_ptr(), address);
     let mut first = [0; 16];
     factory.copy_to_host(allocation, &mut first)?;
@@ -550,5 +537,60 @@ fn configured_cuda_factory_grows_governed_backing_without_moving_data()
     factory.deallocate(tail)?;
     factory.deallocate(state)?;
     factory.wait_for_deferred_releases()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and the CUDA-enabled cdylib; set ONNX_GENAI_CUDA_EP_LIB"]
+fn configured_cuda_factory_replays_fixed_io_without_device_allocations()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::abi::{
+        PluginDeviceInput, PluginOutputDisposition,
+        cuda_plugin::{CUDA_EP_LIB_ENV, CudaPluginFactoryHandle},
+    };
+    if std::env::var_os(CUDA_EP_LIB_ENV).is_none() {
+        return Err("set ONNX_GENAI_CUDA_EP_LIB to the CUDA-enabled plugin cdylib".into());
+    }
+    let factory = CudaPluginFactoryHandle::open(0, None, None)?;
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        Default::default(),
+    )?);
+    let (_, kernel) = factory.compile_device_graph(&relu_graph(4), None, cpu)?;
+    let plan = kernel.prepare_device_invocation(&[PluginOutputDisposition::Resident])?;
+    let input = [-2_f32, 1., 2., -1.].map(f32::to_ne_bytes).concat();
+    let mut capture = plan.capture_fixed_cuda(vec![PluginDeviceInput::Host(&input)], None)?;
+    let Err(conflict) = plan.run(vec![PluginDeviceInput::Host(&input)], None) else {
+        panic!("eager execution must not replace a captured plan's live state");
+    };
+    assert!(conflict.to_string().contains("pins this compiled plan"));
+    let allocations = || {
+        factory
+            .device_allocation_counts()
+            .expect("CUDA allocation counters")
+            .0
+    };
+    let before = allocations();
+    let next = [3_f32, -4., -5., 6.].map(f32::to_ne_bytes).concat();
+    assert!(
+        capture
+            .replay_with_inputs(&[(0, &next), (0, &next)])
+            .is_err()
+    );
+    capture.replay_with_inputs(&[(0, &next)])?;
+    assert_eq!(
+        capture.read_output(0)?,
+        [3_f32, 0., 0., 6.].map(f32::to_ne_bytes).concat()
+    );
+    capture.replay()?;
+    assert_eq!(
+        allocations(),
+        before,
+        "replay must retain fixed device I/O and scratch"
+    );
+    capture.close()?;
+    assert_eq!(
+        plan.run(vec![PluginDeviceInput::Host(&input)], None)?.len(),
+        1
+    );
     Ok(())
 }

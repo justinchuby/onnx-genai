@@ -959,6 +959,7 @@ fn cold_initializer_owners_survive_model_projection_and_all_runtime_release_call
                     )])),
                     index,
                     calls: std::sync::atomic::AtomicU64::new(0),
+                    capture_live: Default::default(),
                     device_label: Arc::from("fixture"),
                     dynamic_output_dtypes: None,
                     host_provider: provider.clone(),

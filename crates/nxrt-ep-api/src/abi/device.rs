@@ -11,7 +11,8 @@ use nxrt_ir::{DataType, DeviceId, Dim, Graph, SymbolId, ValueId, checked_expecte
 use nxrt_ort_sys as ort;
 
 use super::{
-    cuda_plugin::CudaPluginBuffer,
+    cuda_plugin::{CudaPluginBuffer, CudaPluginFactoryHandle},
+    extensions::{NxrtDeviceComputeCaptureApiV1, NxrtDeviceReplayUploadV1},
     host::{
         HostKernelContext, HostOrtValue, HostOrtValueStorage, HostTensorTypeAndShapeInfo,
         check_compute_status, status_error,
@@ -20,7 +21,7 @@ use super::{
     runtime::{PluginKernelShared, PluginRuntime},
 };
 use crate::tensor::{TensorMut, TensorView};
-use crate::{EpError, Result};
+use crate::{DeviceGraphOwner, DeviceGraphToken, EpError, Result};
 
 struct Hardware {
     kind: ort::OrtHardwareDeviceType,
@@ -374,6 +375,25 @@ pub(super) enum DeviceTransaction {
     Quarantined,
 }
 
+fn lock_idle(
+    scope: &Mutex<DeviceTransaction>,
+) -> Result<std::sync::MutexGuard<'_, DeviceTransaction>> {
+    let transaction = scope.lock().map_err(|_| {
+        kernel_error(
+            "transaction lock is poisoned; restart the process before using this device profile",
+        )
+    })?;
+    match *transaction {
+        DeviceTransaction::Idle => Ok(transaction),
+        DeviceTransaction::Acquiring => Err(kernel_error(
+            "Device invocation is reserved by an external producer; retry after its acquisition completes",
+        )),
+        DeviceTransaction::Quarantined => Err(kernel_error(
+            "a previous submission has no completion receipt; this Device execution boundary is quarantined, restart the process before retrying",
+        )),
+    }
+}
+
 type ValidateExternalRangeV1 =
     unsafe extern "C" fn(*mut ort::OrtSyncStreamImpl, usize, usize) -> *mut ort::OrtStatus;
 
@@ -578,6 +598,7 @@ pub(super) struct DeviceScratch {
     info: *const ort::OrtMemoryInfo,
     live: HashSet<*mut c_void>,
     buffers: Vec<DeviceBuffer>,
+    recording_slot: Option<usize>,
 }
 
 impl DeviceScratch {
@@ -592,6 +613,14 @@ impl DeviceScratch {
             return Err(kernel_error(
                 "scratch memory descriptor differs from the registered device; request scratch on this invocation's device",
             ));
+        }
+        if let Some(slot) = &mut self.recording_slot {
+            let buffer = self.buffers.get(*slot).filter(|buffer| buffer.len == bytes.max(1))
+                .ok_or_else(|| kernel_error(format!(
+                    "capture scratch request {slot} changed to {bytes} bytes after warmup; capture only the warmed execution path"
+                )))?;
+            *slot += 1;
+            return Ok(buffer.token);
         }
         let buffer = self.allocator.allocate(
             &TensorSpec {
@@ -1327,6 +1356,21 @@ enum SubmissionCompletion {
     Readback(Vec<HostOrtValue>),
     Resident,
     Selective(Vec<(usize, HostOrtValue)>),
+    Capture(NxrtDeviceComputeCaptureApiV1),
+}
+
+enum Submission {
+    Values(Vec<HostOrtValue>),
+    Capture(Box<CapturedDeviceInvocation>),
+}
+
+impl Submission {
+    fn into_values(self) -> Vec<HostOrtValue> {
+        match self {
+            Self::Values(values) => values,
+            Self::Capture(_) => unreachable!("ordinary submission requested Device values"),
+        }
+    }
 }
 
 fn stage_bytes(spec: &TensorSpec, bytes: &[u8]) -> Result<HostOrtValue> {
@@ -1347,32 +1391,25 @@ fn submit(
     mut completion: SubmissionCompletion,
     aliases: Option<&DeviceAliases>,
     before_readback: impl FnOnce(&mut [HostOrtValue]) -> Result<()>,
-) -> Result<Vec<HostOrtValue>> {
+) -> Result<Submission> {
     let legacy_readback = matches!(completion, SubmissionCompletion::Readback(_));
+    let capturing = matches!(completion, SubmissionCompletion::Capture(_));
     let readback = legacy_readback
+        || capturing
         || matches!(&completion, SubmissionCompletion::Selective(staging) if !staging.is_empty());
     let runtime = &shared.runtime;
     let boundary = runtime.device.as_ref().expect("device runtime");
     // Producers and unprocessed inputs must drop after the transaction guard.
     let mut producers = Vec::new();
     let mut inputs = inputs;
-    let mut transaction = boundary.transaction.lock().map_err(|_| {
-        kernel_error(
-            "transaction lock is poisoned; restart the process before using this device profile",
-        )
-    })?;
-    match *transaction {
-        DeviceTransaction::Idle => {}
-        DeviceTransaction::Acquiring => {
-            return Err(kernel_error(
-                "Device invocation is reserved by an external producer; retry after its acquisition completes",
-            ));
-        }
-        DeviceTransaction::Quarantined => {
-            return Err(kernel_error(
-                "a previous submission has no completion receipt; this Device execution boundary is quarantined, restart the process before retrying",
-            ));
-        }
+    let mut transaction = lock_idle(&boundary.transaction)?;
+    if shared
+        .capture_live
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return Err(kernel_error(
+            "a live CUDA graph pins this compiled plan's kernel state; replay or retire it before running the plan again",
+        ));
     }
     let mut live = HashSet::new();
     for (index, (spec, input)) in contract.inputs.iter().zip(&inputs).enumerate() {
@@ -1494,7 +1531,7 @@ fn submit(
     let transfer = if readback || !uploads.is_empty() {
         let transfer = Transfer::create(runtime)?;
         let host = memory_info::host_cpu_memory_info().cast();
-        if !uploads.is_empty() {
+        if capturing || !uploads.is_empty() {
             transfer.check_pair(upload_action, host, boundary.info.cast())?;
         }
         if readback {
@@ -1524,6 +1561,7 @@ fn submit(
             info: boundary.info,
             live,
             buffers: Vec::new(),
+            recording_slot: None,
         }));
     }
     let state = State::create(shared)?;
@@ -1659,7 +1697,7 @@ fn submit(
                     copy(&written[*index], dst)?;
                 }
             }
-            SubmissionCompletion::Resident => {}
+            SubmissionCompletion::Resident | SubmissionCompletion::Capture(_) => {}
         }
         Ok(())
     })();
@@ -1674,9 +1712,23 @@ fn submit(
     shared
         .calls
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let SubmissionCompletion::Capture(api) = completion {
+        return record_device_invocation(
+            &mut transaction,
+            CapturedDeviceResources {
+                state,
+                context,
+                transfer: transfer.expect("capture retains both transfer directions"),
+            },
+            contract,
+            aliases,
+            api,
+        )
+        .map(|capture| Submission::Capture(Box::new(capture)));
+    }
     drop(state);
     drop(transfer);
-    Ok(match completion {
+    Ok(Submission::Values(match completion {
         SubmissionCompletion::Readback(staging) => staging,
         SubmissionCompletion::Resident => context.take_device_outputs(),
         SubmissionCompletion::Selective(staging) => {
@@ -1686,7 +1738,8 @@ fn submit(
             }
             outputs
         }
-    })
+        SubmissionCompletion::Capture(_) => unreachable!("handled capture above"),
+    }))
 }
 
 fn read_only_device_value(spec: &TensorSpec, buffer: &DeviceBuffer) -> Result<HostOrtValue> {
@@ -1707,6 +1760,351 @@ fn resident_output(value: HostOrtValue) -> PluginDeviceTensor {
         tensor: value.tensor,
         storage: HostOrtValueStorage::Resident(Rc::new(buffer)),
     })
+}
+
+struct CapturedDeviceResources {
+    state: State,
+    context: HostKernelContext<'static>,
+    transfer: Transfer,
+}
+
+/// One captured, fixed-geometry Device invocation. Its bindings, kernel state
+/// and warmed scratch are private and stay alive until the graph retires.
+pub struct CapturedDeviceInvocation {
+    resources: Option<CapturedDeviceResources>,
+    contract: Partition,
+    aliases: Option<DeviceAliases>,
+    factory: CudaPluginFactoryHandle,
+    api: NxrtDeviceComputeCaptureApiV1,
+    token: DeviceGraphToken,
+}
+
+fn retire_capture(factory: &CudaPluginFactoryHandle, token: DeviceGraphToken) -> Result<()> {
+    factory.sync()?;
+    factory.reset_owned_device_graph(token)?;
+    factory.retire_owned_device_graphs(token.owner())
+}
+
+fn record_device_invocation(
+    transaction: &mut DeviceTransaction,
+    mut resources: CapturedDeviceResources,
+    contract: &Partition,
+    aliases: Option<&DeviceAliases>,
+    api: NxrtDeviceComputeCaptureApiV1,
+) -> Result<CapturedDeviceInvocation> {
+    let shared = &resources.state.shared;
+    let factory = shared
+        .runtime
+        .cuda_factory_owner
+        .as_ref()
+        .expect("CUDA capture factory")
+        .clone();
+    let owner = DeviceGraphOwner::new();
+    // The submission lock covers warmup and capture on the factory owning
+    // both this compute-info and the stream used to warm it.
+    let token = match unsafe { factory.begin_warmed_plan_capture(&api, shared.info, owner) } {
+        Ok(token) => token,
+        Err(error) => {
+            if let Err(retire) = factory.retire_owned_device_graphs(owner) {
+                return Err(quarantine_submission(
+                    transaction,
+                    resources,
+                    kernel_error(format!(
+                        "{error}; could not retire the failed graph attempt: {retire}"
+                    )),
+                ));
+            }
+            return Err(error);
+        }
+    };
+    resources.context.reset_device_output_acquisition();
+    resources
+        .context
+        .device_scratch
+        .as_mut()
+        .expect("retained Device scratch")
+        .get_mut()
+        .recording_slot = Some(0);
+    // Capture the same Compute/State pair with no uploads, allocation growth,
+    // readback or flush. The graph records only device work.
+    let status = unsafe {
+        (shared.compute)(
+            shared.info,
+            resources.state.raw,
+            ptr::from_mut(&mut resources.context).cast(),
+        )
+    };
+    let recorded = check_compute_status(&shared.runtime.path, shared.index, status).and_then(|()| {
+        resources.context.acquired_device_outputs()?;
+        let scratch = resources.context.device_scratch.as_ref().expect("retained Device scratch").borrow();
+        if scratch.recording_slot != Some(scratch.buffers.len()) {
+            return Err(kernel_error(
+                "CUDA capture used a different scratch sequence than warmup; choose an invariant input and workspace layout",
+            ));
+        }
+        Ok(())
+    });
+    let result = match recorded {
+        Ok(()) => factory.end_owned_device_graph_capture(token),
+        Err(error) => {
+            if let Err(abort) = factory.abort_owned_device_graph_capture(token) {
+                return Err(quarantine_submission(
+                    transaction,
+                    resources,
+                    kernel_error(format!("{error}; could not abort CUDA capture: {abort}")),
+                ));
+            }
+            Err(error)
+        }
+    };
+    if let Err(error) = result {
+        return match retire_capture(&factory, token) {
+            Ok(()) => Err(error),
+            Err(retire) => Err(quarantine_submission(
+                transaction,
+                resources,
+                kernel_error(format!(
+                    "{error}; could not retire the CUDA capture: {retire}"
+                )),
+            )),
+        };
+    }
+    shared
+        .capture_live
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(CapturedDeviceInvocation {
+        resources: Some(resources),
+        contract: contract.clone(),
+        aliases: aliases.cloned(),
+        factory,
+        api,
+        token,
+    })
+}
+
+impl CapturedDeviceInvocation {
+    fn resources(&mut self) -> Result<&mut CapturedDeviceResources> {
+        self.resources.as_mut().ok_or_else(|| {
+            kernel_error("CUDA capture was retired; prepare a new invocation before replay")
+        })
+    }
+
+    /// Replay the fixed graph, waiting once for completion and checking the
+    /// CUDA device error latch before permitting access to any output.
+    pub fn replay(&mut self) -> Result<()> {
+        self.replay_with_inputs(&[])
+    }
+
+    /// Replace any specified non-alias inputs on the captured stream and replay.
+    /// Uploads and replay share one completion boundary; recurrent state stays
+    /// resident. Unlisted ports keep their previous data.
+    pub fn replay_with_inputs(&mut self, inputs: &[(usize, &[u8])]) -> Result<()> {
+        let mut seen = HashSet::new();
+        let uploads = inputs.iter().map(|&(slot, bytes)| {
+            let spec = self.contract.inputs.get(slot).filter(|spec| spec.len == bytes.len() && spec.len > 0)
+                .ok_or_else(|| kernel_error(format!("CUDA capture input {slot} requires exactly its compiled nonzero byte count; cannot upload {} bytes", bytes.len())))?;
+            if self.aliases.as_ref().is_some_and(|aliases| aliases.by_input.contains_key(&slot)) || !seen.insert(slot) {
+                return Err(kernel_error(format!(
+                    "CUDA capture input {slot} is repeated or owns in-place state; supply each mutable step input at most once"
+                )));
+            }
+            Ok((slot, stage_bytes(spec, bytes)?))
+        }).collect::<Result<Vec<_>>>()?;
+        let scope = self.factory.device_transaction();
+        let mut guard = lock_idle(&scope)?;
+        let resources = self.resources()?;
+        let requests = uploads
+            .iter()
+            .map(|(slot, value)| {
+                let HostOrtValueStorage::Staging(source) = &value.storage else {
+                    unreachable!("captured Host upload owns staging");
+                };
+                let dst = resources.context.device_inputs_mut()[*slot]
+                    .as_ref()
+                    .expect("captured owned input");
+                let HostOrtValueStorage::Device(destination) = &dst.storage else {
+                    unreachable!("non-alias input was allocated by the captured invocation");
+                };
+                NxrtDeviceReplayUploadV1 {
+                    source: source.ptr().cast_const(),
+                    destination: destination.token,
+                    bytes: source.len(),
+                }
+            })
+            .collect::<Vec<_>>();
+        // Each destination is a distinct fully backed input owned by this
+        // captured context. Staging survives either the receipt or quarantine.
+        let replay = unsafe {
+            self.factory
+                .replay_complete(&self.api, self.token, &requests)
+        };
+        if let Err(error) = replay {
+            return Err(quarantine_submission(
+                &mut guard,
+                (self.resources.take(), uploads),
+                error,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Commit more physical backing to owned in-place inputs without changing
+    /// their capture addresses or geometry. Newly backed bytes still require
+    /// initialization before any captured kernel reads them.
+    pub fn commit_aliased_backing(
+        &mut self,
+        ranges: &[(usize, std::ops::Range<usize>)],
+    ) -> Result<()> {
+        let scope = self.factory.device_transaction();
+        let _guard = lock_idle(&scope)?;
+        let resources = self.resources.as_ref().ok_or_else(|| {
+            kernel_error(
+                "CUDA capture was retired; prepare a new invocation before updating backing",
+            )
+        })?;
+        let outputs = resources.context.acquired_device_outputs()?;
+        let mut requests = Vec::with_capacity(ranges.len());
+        for (input, range) in ranges {
+            let output = self.aliases.as_ref().and_then(|map| map.by_input.get(input))
+                .ok_or_else(|| kernel_error(format!(
+                    "CUDA capture input {input} has no in-place output alias; bind persistent state before growing it"
+                )))?;
+            let HostOrtValueStorage::Device(buffer) = &outputs[*output].storage else {
+                unreachable!("captured outputs are writable Device allocations");
+            };
+            let DeviceBufferOwner::ConfiguredCuda { allocation, .. } = &buffer.owner else {
+                return Err(kernel_error(format!(
+                    "CUDA capture input {input} has no growable factory owner; reserve virtual backing before capture"
+                )));
+            };
+            requests.push((allocation.as_ref(), range.clone()));
+        }
+        self.factory.commit_allocation_ranges(&requests)
+    }
+
+    /// Explicitly read a non-alias output as contiguous native-endian bytes.
+    /// Aliased state is left on the device and may have only partial backing.
+    pub fn read_output(&mut self, slot: usize) -> Result<Vec<u8>> {
+        let spec = self.contract.outputs.get(slot).ok_or_else(|| {
+            kernel_error(format!(
+                "CUDA capture has no output slot {slot}; use its compiled port order"
+            ))
+        })?;
+        if self
+            .aliases
+            .as_ref()
+            .is_some_and(|aliases| aliases.by_input.values().any(|output| *output == slot))
+        {
+            return Err(kernel_error(format!(
+                "CUDA capture output {slot} aliases private device state; read a separate output instead"
+            )));
+        }
+        let mut dst = spec.value(HostOrtValueStorage::Staging(HostStaging::new(spec)?))?;
+        let scope = self.factory.device_transaction();
+        let mut guard = lock_idle(&scope)?;
+        let resources = self.resources()?;
+        let src = &resources.context.acquired_device_outputs()?[slot];
+        if let Err(error) = resources.transfer.copy(
+            resources.state.shared.index,
+            "captured Device output readback",
+            src,
+            &mut dst,
+        ) {
+            return Err(quarantine_submission(
+                &mut guard,
+                (self.resources.take(), dst),
+                error,
+            ));
+        }
+        let HostOrtValueStorage::Staging(bytes) = dst.storage else {
+            unreachable!("Host readback owns its staging")
+        };
+        Ok(unsafe { std::slice::from_raw_parts(bytes.ptr(), bytes.len()) }.to_vec())
+    }
+
+    /// Retire the graph before releasing any binding or workspace it names.
+    pub fn close(mut self) -> Result<()> {
+        self.retire().map(drop)
+    }
+
+    /// Retire the graph and return its last completed outputs as device owners.
+    /// This transfers state to another plan without copying its contents.
+    pub fn finish(mut self) -> Result<Vec<PluginDeviceTensor>> {
+        let resources = self.retire()?.ok_or_else(|| {
+            kernel_error("CUDA capture has no completed outputs; recreate the plan")
+        })?;
+        Ok(resources
+            .context
+            .take_device_outputs()
+            .into_iter()
+            .map(resident_output)
+            .collect())
+    }
+
+    fn retire(&mut self) -> Result<Option<CapturedDeviceResources>> {
+        let Some(resources) = self.resources.take() else {
+            return Ok(None);
+        };
+        let scope = self.factory.device_transaction();
+        let mut guard = match lock_idle(&scope) {
+            Ok(guard) => guard,
+            Err(error) => {
+                // Retirement cannot run while a producer owns the stream or
+                // completion is unknown. Keep the graph's resources pinned.
+                let _retained = std::mem::ManuallyDrop::new(resources);
+                return Err(error);
+            }
+        };
+        if let Err(error) = retire_capture(&self.factory, self.token) {
+            return Err(quarantine_submission(&mut guard, resources, error));
+        }
+        resources
+            .state
+            .shared
+            .capture_live
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        Ok(Some(resources))
+    }
+}
+
+impl Drop for CapturedDeviceInvocation {
+    fn drop(&mut self) {
+        if let Err(error) = self.retire() {
+            eprintln!("CUDA capture teardown: {error}");
+        }
+    }
+}
+
+pub(super) fn capture_device_invocation(
+    shared: &Arc<PluginKernelShared>,
+    contract: &Partition,
+    inputs: Vec<PluginDeviceInput<'_>>,
+    aliases: Option<&DeviceAliases>,
+) -> Result<CapturedDeviceInvocation> {
+    contract.require_resident()?;
+    if inputs
+        .iter()
+        .any(|input| matches!(input, PluginDeviceInput::Resident(_)))
+    {
+        return Err(kernel_error(
+            "CUDA capture must own all bindings; use Host seeds or transfer an exclusive in-place owner",
+        ));
+    }
+    let factory = shared.runtime.cuda_factory_owner.as_ref().ok_or_else(|| {
+        kernel_error("CUDA graph capture requires a plan compiled on its configured CUDA factory")
+    })?;
+    let api = factory.compute_capture_api()?;
+    let result = submit_device_inputs(
+        shared,
+        contract,
+        inputs,
+        SubmissionCompletion::Capture(api),
+        aliases,
+    )?;
+    let Submission::Capture(capture) = result else {
+        unreachable!("capture returns a pinned invocation")
+    };
+    Ok(*capture)
 }
 
 pub(super) fn execute_prepared_device(
@@ -1731,7 +2129,7 @@ pub(super) fn execute_prepared_device(
             .collect::<Result<Vec<_>>>()?;
         SubmissionCompletion::Selective(staging)
     };
-    let values = submit_device_inputs(shared, contract, inputs, completion, aliases)?;
+    let values = submit_device_inputs(shared, contract, inputs, completion, aliases)?.into_values();
     Ok(values
         .into_iter()
         .map(|value| match &value.storage {
@@ -1751,7 +2149,7 @@ fn submit_device_inputs(
     inputs: Vec<PluginDeviceInput<'_>>,
     completion: SubmissionCompletion,
     aliases: Option<&DeviceAliases>,
-) -> Result<Vec<HostOrtValue>> {
+) -> Result<Submission> {
     if inputs.len() != contract.inputs.len() {
         return Err(kernel_error(format!(
             "expected {} resident invocation inputs, got {}",
@@ -1803,7 +2201,7 @@ pub(super) fn execute_external_to_device(
         None,
         |_| Ok(()),
     )
-    .map(|mut outputs| resident_output(outputs.pop().expect("one compiled output")))
+    .map(|result| resident_output(result.into_values().pop().expect("one compiled output")))
 }
 
 pub(super) fn execute_external_to_host(
@@ -1820,7 +2218,8 @@ pub(super) fn execute_external_to_host(
         SubmissionCompletion::Selective(vec![(0, staging)]),
         None,
         |_| Ok(()),
-    )?;
+    )?
+    .into_values();
     let HostOrtValueStorage::Staging(bytes) = values.pop().expect("one checked output").storage
     else {
         unreachable!("selected Host output");
@@ -1916,7 +2315,8 @@ pub(super) fn execute(
         SubmissionCompletion::Readback(staging),
         None,
         before_readback,
-    )?;
+    )?
+    .into_values();
     // Publish only after all readbacks have succeeded.
     for (staging, output) in staging.iter().zip(outputs) {
         let HostOrtValueStorage::Staging(bytes) = &staging.storage else {
@@ -2295,6 +2695,7 @@ mod tests {
                 states: Mutex::new(HashMap::new()),
                 index: 0,
                 calls: Default::default(),
+                capture_live: Default::default(),
                 device_label: "fake".into(),
                 dynamic_output_dtypes: None,
                 host_provider: Arc::new(super::super::LegacyOrtEp {
@@ -2339,6 +2740,26 @@ mod tests {
             })
         };
         let owner = Arc::new(runtime(factory, ep, boundary()));
+        let mut scratch = DeviceScratch {
+            allocator: DeviceAllocator::create(&owner, memory).unwrap(),
+            info: memory,
+            live: HashSet::new(),
+            buffers: Vec::new(),
+            recording_slot: None,
+        };
+        let warmed = scratch.allocate(memory, 4).unwrap();
+        scratch.recording_slot = Some(0);
+        assert!(
+            scratch
+                .allocate(memory, 8)
+                .unwrap_err()
+                .to_string()
+                .contains("after warmup")
+        );
+        assert_eq!(scratch.allocate(memory, 4).unwrap(), warmed);
+        assert!(scratch.allocate(memory, 4).is_err());
+        assert_eq!(scratch.buffers.len(), 1, "recording must not grow scratch");
+        drop(scratch);
         let kernel = super::super::PluginCompiledKernel {
             shared: shared(owner.clone(), 0),
         };
@@ -2856,7 +3277,7 @@ mod tests {
                         );
                     }
                 } else {
-                    let outputs = result.unwrap();
+                    let outputs = result.unwrap().into_values();
                     let HostOrtValueStorage::Device(buffer) = &outputs[0].storage else {
                         unreachable!()
                     };

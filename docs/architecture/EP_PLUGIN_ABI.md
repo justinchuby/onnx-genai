@@ -31,6 +31,8 @@ Legacy plugins and C test fixtures that do not export `nxrt_ep_query_extensions_
 
 Native Device invocations can consume a typed allocation from their own configured CUDA factory. An in-place step returns that same owner, not an ORT allocator wrapper around a borrowed pointer. Partial backing is permitted only when the caller can prove the actual kernel's read/write footprint is mapped and all previous work is ordered.
 
+`CAP_DEVICE_COMPUTE_CAPTURE_V1` admits the actual warmed plan. The fixed invocation owns its state, I/O, and exact scratch sequence through graph retirement; ordinary calls to the same plan are refused while it is captured. Replay queues small input changes on the graph stream without allocating Device storage, checks the completion latch, and leaves outputs resident until an explicit readback or handoff. Stable in-place allocations may grow backing without rebinding. Failed completion never publishes an output or releases potentially live storage.
+
 ### Runtime Discovery for First-Party CUDA Plugin (`ONNX_GENAI_CUDA_EP_LIB`)
 
 `nxrt-ep-api::abi::cuda_plugin::discover_cuda_plugin_library()` locates `libnxrt_ep_cuda_plugin.so` / `nxrt_ep_cuda_plugin.dll` in deterministic order:

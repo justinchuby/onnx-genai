@@ -3717,10 +3717,25 @@ impl CudaRuntime {
         if src.is_empty() {
             return Ok(());
         }
+
         // SAFETY: bound context; `dst` covers `src.len()` bytes per the contract,
         // and the copy is ordered on the runtime-owned transfer stream.
         unsafe { cudarc::driver::result::memcpy_htod_async(dst, src, self.copy_stream.cu_stream()) }
             .map_err(|e| driver_err("cuMemcpyHtoDAsync", e))
+    }
+
+    /// Queue a fixed input update immediately before work on the compute stream.
+    ///
+    /// # Safety
+    /// Both byte ranges must remain valid until completion, with writable
+    /// device backing for all of `src.len()` bytes.
+    pub unsafe fn htod_on_compute_stream(&self, src: &[u8], dst: CUdeviceptr) -> Result<()> {
+        self.bind()?;
+        if src.is_empty() {
+            return Ok(());
+        }
+        unsafe { cudarc::driver::result::memcpy_htod_async(dst, src, self.stream.cu_stream()) }
+            .map_err(|error| driver_err("enqueue compute-stream input upload", error))
     }
 
     /// Measure one host-to-device copy with CUDA events on the transfer stream.

@@ -95,6 +95,47 @@ impl Kernel for KernelSizedMock {
     }
 }
 
+#[test]
+fn compiled_device_capture_rejects_unwarmed_entries() {
+    struct WarmingKernel(Arc<std::sync::atomic::AtomicBool>);
+    impl Kernel for WarmingKernel {
+        fn execute(&self, _: &[TensorView], _: &mut [TensorMut]) -> nxrt_ep_api::Result<()> {
+            self.0.store(true, Ordering::Relaxed);
+            Ok(())
+        }
+        fn capture_support(&self) -> nxrt_ep_api::CaptureSupport {
+            if self.0.load(Ordering::Relaxed) {
+                nxrt_ep_api::CaptureSupport::Supported
+            } else {
+                nxrt_ep_api::CaptureSupport::unsupported("warm this binding before recording")
+            }
+        }
+    }
+    let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let second = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let entry = |warm| CompiledKernelEntry {
+        kernel: Box::new(WarmingKernel(warm)),
+        num_inputs: 1,
+        num_outputs: 1,
+        output_dtypes: vec![DataType::Float32],
+        absent_output_slots: Default::default(),
+        shape_inference: ShapeInference::StaticOutputs(vec![vec![1]]),
+        input_slots: vec![Some(0)],
+    };
+    let info = ExportedComputeInfo::new(vec![entry(first), entry(second)], None);
+    let error = info.with_device_capture_kernels(|_| Ok(())).unwrap_err();
+    assert!(
+        error.contains("kernel 1") && error.contains("warm this binding"),
+        "{error}"
+    );
+    info.entries[1].kernel.execute(&[], &mut []).unwrap();
+    assert_eq!(
+        info.with_device_capture_kernels(|kernels| Ok(kernels.len()))
+            .unwrap(),
+        2
+    );
+}
+
 fn kernel_sized_info() -> ExportedComputeInfo {
     let mut info = ExportedComputeInfo::new(Vec::new(), None);
     info.set_host_accessible(true);

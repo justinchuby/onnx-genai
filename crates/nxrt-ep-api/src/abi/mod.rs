@@ -72,8 +72,8 @@ pub mod shared_tensor;
 mod weights;
 
 pub use device::{
-    PluginDeviceAlias, PluginDeviceInput, PluginDeviceOutput, PluginDeviceTensor,
-    PluginOutputDisposition,
+    CapturedDeviceInvocation, PluginDeviceAlias, PluginDeviceInput, PluginDeviceOutput,
+    PluginDeviceTensor, PluginOutputDisposition,
 };
 use host::{HostGraph, HostNode, HostSupportInfo, check_status};
 pub use runtime::{PluginCompiledKernel, PreparedDeviceInvocation};
@@ -1397,6 +1397,7 @@ impl PluginExecutionPlan {
                 states: Mutex::new(HashMap::new()),
                 index,
                 calls: AtomicU64::new(0),
+                capture_live: Default::default(),
                 device_label: Arc::clone(&device_label),
                 dynamic_output_dtypes: output_allocations[index].clone(),
                 device_contract: contract.cloned(),

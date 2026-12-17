@@ -40,7 +40,8 @@ extern "C" {
 #define NXRT_EP_EXT_CAP_DEVICE_RUNTIME_V1 (1ULL << 12)
 #define NXRT_EP_EXT_CAP_DEVICE_ALIAS_V1 (1ULL << 13)
 #define NXRT_EP_EXT_CAP_DEVICE_BACKING_V1 (1ULL << 14)
-#define NXRT_EP_EXT_CAP_KNOWN_MASK ((1ULL << 15) - 1ULL)
+#define NXRT_EP_EXT_CAP_DEVICE_COMPUTE_CAPTURE_V1 (1ULL << 15)
+#define NXRT_EP_EXT_CAP_KNOWN_MASK ((1ULL << 16) - 1ULL)
 
 struct OrtApiBase;
 struct OrtEpFactory;
@@ -150,6 +151,30 @@ typedef struct NxrtDeviceBackingApiV1 {
       struct OrtEpFactory *factory, const void *allocation, size_t *out);
 } NxrtDeviceBackingApiV1;
 
+typedef struct NxrtDeviceReplayUploadV1 {
+  const uint8_t *source;
+  void *destination;
+  size_t bytes;
+} NxrtDeviceReplayUploadV1;
+
+/* Uses the lifecycles from NxrtDeviceGraphApiV1. Warm on the exact fixed
+ * bindings before begin_warmed_plan, which validates the compiled kernels
+ * and pins their declared dependencies for the returned generation.
+ * replay_complete queues uploads on the graph stream, launches one installed
+ * generation, and checks device faults at completion. Sources and nonaliasing
+ * destinations must be retained by the host; each destination must be a
+ * live, backed input of this generation. On error completion is unproven. */
+typedef struct NxrtDeviceComputeCaptureApiV1 {
+  uint32_t struct_size;
+  uint32_t version;
+  struct OrtStatus *(*begin_warmed_plan)(struct OrtEpFactory *factory,
+      const struct OrtNodeComputeInfo *info, uint64_t owner, uint32_t slot,
+      uint64_t *generation_out);
+  struct OrtStatus *(*replay_complete)(struct OrtEpFactory *factory,
+      uint64_t owner, uint32_t slot, uint64_t generation,
+      const NxrtDeviceReplayUploadV1 *uploads, size_t upload_count);
+} NxrtDeviceComputeCaptureApiV1;
+
 typedef struct NxrtEpExtensionsV1 {
   uint32_t struct_size;
   uint32_t version;
@@ -226,6 +251,7 @@ typedef struct NxrtEpExtensionsV1 {
 
   /* CAP_DEVICE_BACKING_V1: optional virtual backing; caller initializes the size/version header. */
   int32_t (*query_device_backing_api)(NxrtDeviceBackingApiV1 *out);
+  int32_t (*query_device_compute_capture_api)(NxrtDeviceComputeCaptureApiV1 *out);
 } NxrtEpExtensionsV1;
 
 /* Populate *out and return 0 on success, or non-zero with a NUL-terminated

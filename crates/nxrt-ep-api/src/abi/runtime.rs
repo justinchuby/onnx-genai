@@ -3,7 +3,7 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 use nxrt_ort_sys as ort;
@@ -513,6 +513,7 @@ pub(super) struct PluginKernelShared {
     pub(super) states: Mutex<HashMap<std::thread::ThreadId, *mut c_void>>,
     pub(super) index: usize,
     pub(super) calls: AtomicU64,
+    pub(super) capture_live: AtomicBool,
     pub(super) device_label: Arc<str>,
     pub(super) dynamic_output_dtypes: Option<Vec<nxrt_ir::DataType>>,
     pub(super) host_provider: Arc<dyn crate::ExecutionProvider>,
@@ -575,6 +576,29 @@ pub struct PreparedDeviceInvocation {
 }
 
 impl PreparedDeviceInvocation {
+    /// Warm once and record a fixed CUDA invocation on this exact compiled
+    /// plan. The result owns every binding and never allocates Device scratch
+    /// during recording or replay. In-place inputs are consumed even on error;
+    /// a successful warmup applies one step of the model's state transition.
+    pub fn capture_fixed_cuda(
+        &self,
+        inputs: Vec<super::PluginDeviceInput<'_>>,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<super::CapturedDeviceInvocation> {
+        if !self.host_slots.is_empty() {
+            return Err(super::device::kernel_error(
+                "CUDA capture requires resident outputs; request explicit readback from the captured invocation after replay",
+            ));
+        }
+        let shared = &self.kernel.shared;
+        let partition = shared
+            .device_contract
+            .as_ref()
+            .expect("prepared Device invocation")
+            .invocation_partition(extents)?;
+        super::device::capture_device_invocation(shared, &partition, inputs, self.aliases.as_ref())
+    }
+
     /// Bind an owned allocation from the same CUDA factory to one compiled input
     /// without uploading, copying, or materializing the full tensor.
     ///

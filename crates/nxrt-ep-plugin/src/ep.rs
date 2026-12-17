@@ -315,6 +315,7 @@ pub struct ExportedEp {
     pub(crate) workspace_execution: Option<crate::workspace::OrderedWorkspace>,
     pub(crate) governed_initializer_ownership: bool,
     pub(crate) inventories_node_run_state: bool,
+    pub(crate) admits_fixed_device_capture: bool,
     pub(crate) staged_device_partitions: bool,
 }
 
@@ -461,6 +462,7 @@ impl ExportedEp {
             workspace_execution: None,
             governed_initializer_ownership: false,
             inventories_node_run_state: false,
+            admits_fixed_device_capture: false,
             staged_device_partitions: false,
         }
     }
@@ -1530,6 +1532,23 @@ fn ep_compile_inner(
             });
             match compiled {
                 Ok(mut kernel) => {
+                    if exported.admits_fixed_device_capture
+                        && !exported.host_accessible
+                        && kernel_inputs
+                            .iter()
+                            .chain(node.outputs())
+                            .flatten()
+                            .all(|&id| {
+                                ir_graph.value(id).tensor_shape().is_some_and(|shape| {
+                                    shape.iter().all(|dim| dim.as_static().is_some())
+                                })
+                            })
+                    {
+                        kernel.configure_shape_facts(nxrt_ep_api::KernelShapeFacts {
+                            evolution: nxrt_ep_api::ShapeEvolution::Stable,
+                            capture_eligible: true,
+                        });
+                    }
                     // Tell the kernel which of its inputs are session-lifetime
                     // constants. Without this every kernel sees all inputs as
                     // runtime tensors and re-does its one-time weight work on
