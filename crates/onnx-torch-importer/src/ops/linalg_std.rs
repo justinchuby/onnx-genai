@@ -411,22 +411,33 @@ fn emit_vector_norm(
 
 fn lower_matrix_norm(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let mut x = ctx.tensor_arg("self", 0)?;
+    let is_complex = ctx.builder.is_complex(x);
     let dim = ctx.opt_ints_arg("dim", 2)?.unwrap_or_else(|| vec![-2, -1]);
     let keepdim = ctx.bool_arg("keepdim", 3, Some(false))?;
     if let Some(dt) = ctx.opt_dtype_arg("dtype", 4)? {
         x = ctx.builder.cast(x, dt);
+        if is_complex {
+            ctx.builder.mark_complex(x);
+        }
     }
+    let rank = ctx
+        .builder
+        .logical_rank(x)
+        .ok_or_else(|| ctx.err("linalg_matrix_norm requires known input rank"))?;
+    let d0 = ctx.normalize_axis(dim[0], rank)?;
+    let d1 = ctx.normalize_axis(dim[1], rank)?;
     if let Ok(Some(ord_str)) = ctx.opt_str_arg("ord", 1) {
         if ord_str == "fro" {
-            return emit_vector_norm(ctx, x, 2.0, Some(&dim), keepdim);
+            let norm = crate::ops::linalg::emit_scaled_frobenius_norm(
+                ctx,
+                x,
+                is_complex,
+                &[d0, d1],
+                keepdim,
+            )?;
+            return Ok(vec![norm]);
         }
         if ord_str == "nuc" {
-            let rank = ctx
-                .builder
-                .rank(x)
-                .ok_or_else(|| ctx.err("linalg_matrix_norm requires known input rank"))?;
-            let d0 = ctx.normalize_axis(dim[0], rank)?;
-            let d1 = ctx.normalize_axis(dim[1], rank)?;
             return crate::ops::linalg::lower_svd_matrix_norm(
                 ctx,
                 x,
@@ -441,52 +452,6 @@ fn lower_matrix_norm(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
         )));
     }
     let ord = ctx.float_arg("ord", 1, Some(2.0))?;
-    let rank = ctx
-        .builder
-        .rank(x)
-        .ok_or_else(|| ctx.err("linalg_matrix_norm requires known input rank"))?;
-    let d0 = ctx.normalize_axis(dim[0], rank)?;
-    let d1 = ctx.normalize_axis(dim[1], rank)?;
-    if (ord - 1.0).abs() == 0.0 {
-        // max column L1 sum: sum over d0, max over d1
-        let ax0 = ctx.builder.const_i64_vec(&[d0]);
-        let col_sum = ctx.builder.reduce("ReduceL1", x, Some(ax0), true, false);
-        let ax1 = ctx.builder.const_i64_vec(&[d1]);
-        let mut out = ctx
-            .builder
-            .reduce("ReduceMax", col_sum, Some(ax1), true, false);
-        if !keepdim {
-            let both = ctx.builder.const_i64_vec(&[d0, d1]);
-            out = ctx.builder.squeeze(out, Some(both));
-        }
-        return Ok(vec![out]);
-    }
-    if (ord + 1.0).abs() == 0.0 {
-        let ax0 = ctx.builder.const_i64_vec(&[d0]);
-        let col_sum = ctx.builder.reduce("ReduceL1", x, Some(ax0), true, false);
-        let ax1 = ctx.builder.const_i64_vec(&[d1]);
-        let mut out = ctx
-            .builder
-            .reduce("ReduceMin", col_sum, Some(ax1), true, false);
-        if !keepdim {
-            let both = ctx.builder.const_i64_vec(&[d0, d1]);
-            out = ctx.builder.squeeze(out, Some(both));
-        }
-        return Ok(vec![out]);
-    }
-    if ord.is_infinite() {
-        // max/min row L1 sum: sum over d1, max/min over d0
-        let ax1 = ctx.builder.const_i64_vec(&[d1]);
-        let row_sum = ctx.builder.reduce("ReduceL1", x, Some(ax1), true, false);
-        let ax0 = ctx.builder.const_i64_vec(&[d0]);
-        let op = if ord > 0.0 { "ReduceMax" } else { "ReduceMin" };
-        let mut out = ctx.builder.reduce(op, row_sum, Some(ax0), true, false);
-        if !keepdim {
-            let both = ctx.builder.const_i64_vec(&[d0, d1]);
-            out = ctx.builder.squeeze(out, Some(both));
-        }
-        return Ok(vec![out]);
-    }
     if (ord - 2.0).abs() == 0.0 {
         return crate::ops::linalg::lower_svd_matrix_norm(
             ctx,
@@ -506,6 +471,51 @@ fn lower_matrix_norm(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
             keepdim,
             crate::ops::linalg::SvdMatrixNormKind::SpectralMin,
         );
+    }
+    let mag = if is_complex {
+        crate::ops::complex::emit_complex_abs(ctx.builder, x)?
+    } else {
+        x
+    };
+    if (ord - 1.0).abs() == 0.0 {
+        // max column L1 sum: sum over d0, max over d1
+        let ax0 = ctx.builder.const_i64_vec(&[d0]);
+        let col_sum = ctx.builder.reduce("ReduceL1", mag, Some(ax0), true, false);
+        let ax1 = ctx.builder.const_i64_vec(&[d1]);
+        let mut out = ctx
+            .builder
+            .reduce("ReduceMax", col_sum, Some(ax1), true, false);
+        if !keepdim {
+            let both = ctx.builder.const_i64_vec(&[d0, d1]);
+            out = ctx.builder.squeeze(out, Some(both));
+        }
+        return Ok(vec![out]);
+    }
+    if (ord + 1.0).abs() == 0.0 {
+        let ax0 = ctx.builder.const_i64_vec(&[d0]);
+        let col_sum = ctx.builder.reduce("ReduceL1", mag, Some(ax0), true, false);
+        let ax1 = ctx.builder.const_i64_vec(&[d1]);
+        let mut out = ctx
+            .builder
+            .reduce("ReduceMin", col_sum, Some(ax1), true, false);
+        if !keepdim {
+            let both = ctx.builder.const_i64_vec(&[d0, d1]);
+            out = ctx.builder.squeeze(out, Some(both));
+        }
+        return Ok(vec![out]);
+    }
+    if ord.is_infinite() {
+        // max/min row L1 sum: sum over d1, max/min over d0
+        let ax1 = ctx.builder.const_i64_vec(&[d1]);
+        let row_sum = ctx.builder.reduce("ReduceL1", mag, Some(ax1), true, false);
+        let ax0 = ctx.builder.const_i64_vec(&[d0]);
+        let op = if ord > 0.0 { "ReduceMax" } else { "ReduceMin" };
+        let mut out = ctx.builder.reduce(op, row_sum, Some(ax0), true, false);
+        if !keepdim {
+            let both = ctx.builder.const_i64_vec(&[d0, d1]);
+            out = ctx.builder.squeeze(out, Some(both));
+        }
+        return Ok(vec![out]);
     }
     Err(ctx.err(format!(
         "aten.linalg_matrix_norm unsupported numeric ord={ord}; supported matrix norm orders are \

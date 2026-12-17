@@ -277,6 +277,7 @@ fn import_from_archive<R: Read + Seek>(
             &ep.graph_module.graph.tensor_values,
         )?;
     }
+    ops::linalg::reconcile_linalg_functions(&mut graph);
 
     // Stage 5: Shape inference & device-independent optimization.
     if options.run_shape_inference {
@@ -295,6 +296,9 @@ fn import_from_archive<R: Read + Seek>(
         };
         run_passes(&mut graph, &passes, &PassContext::new())
             .map_err(|err| ImportError::Optimization(format!("{err}")))?;
+        // Reconcile model-local FunctionProtos after DCE/optimization so a dead complex linalg
+        // call removed by DCE never strips the portable fallback from a surviving real call.
+        ops::linalg::reconcile_linalg_functions(&mut graph);
         if options.run_shape_inference {
             let registry = InferenceRegistry::native_runtime_registry();
             let opsets = graph.opset_imports().clone();
