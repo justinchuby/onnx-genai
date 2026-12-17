@@ -2785,7 +2785,76 @@ __device__ inline bool c_is_zero(Complex<S> z) {
     return z.re == S(0) && z.im == S(0);
 }
 
-// Range-scaled Smith's overflow/underflow-safe complex division (a / b).
+// Exact overflow-safe LAPACK L1 pivot norm comparison on (|re|+|im|, 0.5*|re|+0.5*|im|):
+// preserves distinct subnormals when finite and breaks overflowing Inf ties via half_sum.
+template <typename S>
+__device__ inline bool c_abs1_better(
+    S sum_a, S half_a, index_t idx_a, S sum_b, S half_b, index_t idx_b) {
+    if (sum_a > sum_b) return true;
+    if (sum_a == sum_b) {
+        if (!ScalarTraits<S>::is_finite(sum_a)) {
+            if (half_a > half_b) return true;
+            if (half_a == half_b && idx_a < idx_b) return true;
+            return false;
+        }
+        return idx_a < idx_b;
+    }
+    return false;
+}
+
+template <typename S>
+__device__ inline index_t block_argmax_abs1(
+    S sum_val, S half_val, index_t idx, S* s_sum, S* s_half, index_t* s_idx) {
+    const unsigned int lane = threadIdx.x;
+    s_sum[lane] = sum_val;
+    s_half[lane] = half_val;
+    s_idx[lane] = idx;
+    __syncthreads();
+    for (unsigned int s = blockDim.x >> 1; s > 0u; s >>= 1) {
+        if (lane < s) {
+            if (c_abs1_better<S>(
+                    s_sum[lane + s],
+                    s_half[lane + s],
+                    s_idx[lane + s],
+                    s_sum[lane],
+                    s_half[lane],
+                    s_idx[lane])) {
+                s_sum[lane] = s_sum[lane + s];
+                s_half[lane] = s_half[lane + s];
+                s_idx[lane] = s_idx[lane + s];
+            }
+        }
+        __syncthreads();
+    }
+    index_t best = s_idx[0];
+    __syncthreads();
+    return best;
+}
+
+template <typename S>
+__device__ inline S c_ladiv2(S a, S b, S c, S d, S r, S t) {
+    if (r != S(0)) {
+        S br = b * r;
+        if (br != S(0)) {
+            return (a + br) * t;
+        }
+        return a * t + (b * t) * r;
+    }
+    if (d == S(0)) {
+        return a * t;
+    }
+    return (a + d * (b / c)) * t;
+}
+
+template <typename S>
+__device__ inline Complex<S> c_ladiv1(S a, S b, S c, S d) {
+    using ST = ScalarTraits<S>;
+    S r = d / c;
+    S t = S(1) / ST::fma(d, r, c);
+    return c_make<S>(c_ladiv2<S>(a, b, c, d, r, t), c_ladiv2<S>(b, -a, c, d, r, t));
+}
+
+// LAPACK xLADIV (DLADIV/SLADIV, Baudin-Smith) overflow/underflow-safe complex division (a / b).
 template <typename S>
 __device__ inline Complex<S> c_div(Complex<S> a, Complex<S> b) {
     using ST = ScalarTraits<S>;
@@ -2794,7 +2863,7 @@ __device__ inline Complex<S> c_div(Complex<S> a, Complex<S> b) {
     const S half = S(0.5);
     const S two = S(2);
     const S max_half = ST::max_val() * half;
-    const S min_safe = ST::min_positive() / ST::epsilon();
+    const S min_safe = (ST::min_positive() * two) / ST::epsilon();
     const S up_scale = two / (ST::epsilon() * ST::epsilon());
 
     int a_shift = 0;
@@ -2803,28 +2872,24 @@ __device__ inline Complex<S> c_div(Complex<S> a, Complex<S> b) {
         if (ab >= max_half) {
             a = c_scale<S>(a, half);
             a_shift = 1;
-        } else if (ab > S(0) && ab < min_safe) {
+        } else if (ab > S(0) && ab <= min_safe) {
             a = c_scale<S>(a, up_scale);
             a_shift = -1;
         }
         if (cd >= max_half) {
             b = c_scale<S>(b, half);
             b_shift = 1;
-        } else if (cd < min_safe) {
+        } else if (cd <= min_safe) {
             b = c_scale<S>(b, up_scale);
             b_shift = -1;
         }
     }
 
     Complex<S> q;
-    if (ST::abs(b.re) >= ST::abs(b.im)) {
-        S r = b.im / b.re;
-        S den = ST::fma(b.im, r, b.re);
-        q = c_make<S>((a.re + a.im * r) / den, (a.im - a.re * r) / den);
+    if (ST::abs(b.im) <= ST::abs(b.re)) {
+        q = c_ladiv1<S>(a.re, a.im, b.re, b.im);
     } else {
-        S r = b.re / b.im;
-        S den = ST::fma(b.re, r, b.im);
-        q = c_make<S>((a.re * r + a.im) / den, (a.im * r - a.re) / den);
+        q = c_ladiv1<S>(a.im, -a.re, b.im, -b.re);
     }
 
     if (a_shift != b_shift) {
@@ -2840,6 +2905,19 @@ __device__ inline Complex<S> c_div(Complex<S> a, Complex<S> b) {
         }
     }
     return q;
+}
+
+template <typename S>
+__device__ inline Complex<S> c_div_pivot(Complex<S> entry, Complex<S> pivot) {
+    if (c_is_finite<S>(pivot)) {
+        if (entry.re == pivot.re && entry.im == pivot.im) {
+            return c_one<S>();
+        }
+        if (entry.re == -pivot.re && entry.im == -pivot.im) {
+            return c_make<S>(S(-1), S(0));
+        }
+    }
+    return c_div<S>(entry, pivot);
 }
 
 template <typename S>
@@ -3038,6 +3116,7 @@ __device__ void linalg_inv_complex_impl(
     index_t batch_count) {
     const unsigned int lane = threadIdx.x;
     __shared__ S s_val[LINALG_BLOCK_THREADS];
+    __shared__ S s_half[LINALG_BLOCK_THREADS];
     __shared__ index_t s_idx[LINALG_BLOCK_THREADS];
     const index_t mat_len = n * n;
 
@@ -3084,16 +3163,22 @@ __device__ void linalg_inv_complex_impl(
 
         bool failed = false;
         for (index_t k = 0ull; k < n; ++k) {
-            S best_val = S(-1);
+            S best_sum = S(-1);
+            S best_half = S(-1);
             index_t best_row = n;
             for (index_t r = k + lane; r < n; r += blockDim.x) {
-                S cand = c_abs<S>(lu[r * n + k]);
-                if (cand > best_val || (cand == best_val && r < best_row)) {
-                    best_val = cand;
+                Complex<S> v = lu[r * n + k];
+                S ar = ScalarTraits<S>::abs(v.re);
+                S ai = ScalarTraits<S>::abs(v.im);
+                S cand_sum = ar + ai;
+                S cand_half = ar * S(0.5) + ai * S(0.5);
+                if (c_abs1_better<S>(cand_sum, cand_half, r, best_sum, best_half, best_row)) {
+                    best_sum = cand_sum;
+                    best_half = cand_half;
                     best_row = r;
                 }
             }
-            index_t piv = block_argmax_abs<S>(best_val, best_row, s_val, s_idx);
+            index_t piv = block_argmax_abs1<S>(best_sum, best_half, best_row, s_val, s_half, s_idx);
             if (piv >= n) {
                 // Every candidate magnitude was NaN (non-finite intermediate).
                 if (lane == 0u) {
@@ -3134,7 +3219,7 @@ __device__ void linalg_inv_complex_impl(
                 break;
             }
             for (index_t r = k + 1ull + lane; r < n; r += blockDim.x) {
-                lu[r * n + k] = c_div<S>(lu[r * n + k], diag);
+                lu[r * n + k] = c_div_pivot<S>(lu[r * n + k], diag);
             }
             __syncthreads();
 
@@ -3239,11 +3324,11 @@ __device__ void linalg_cholesky_complex_impl(
         if (upper == 0u) {
             for (index_t j = 0ull; j < n; ++j) {
                 if (lane == 0u) {
-                    Complex<S> diag_entry = work[j * n + j];
-                    if (!c_is_finite<S>(diag_entry)) {
+                    S diag_re = work[j * n + j].re;
+                    if (!ST::is_finite(diag_re)) {
                         s_fail = (int)(j + 1ull);
                     } else {
-                        S sum = diag_entry.re;
+                        S sum = diag_re;
                         for (index_t c = 0ull; c < j; ++c) {
                             sum -= c_norm_sq<S>(work[j * n + c]);
                         }
@@ -3276,11 +3361,11 @@ __device__ void linalg_cholesky_complex_impl(
         } else {
             for (index_t j = 0ull; j < n; ++j) {
                 if (lane == 0u) {
-                    Complex<S> diag_entry = work[j * n + j];
-                    if (!c_is_finite<S>(diag_entry)) {
+                    S diag_re = work[j * n + j].re;
+                    if (!ST::is_finite(diag_re)) {
                         s_fail = (int)(j + 1ull);
                     } else {
-                        S sum = diag_entry.re;
+                        S sum = diag_re;
                         for (index_t r = 0ull; r < j; ++r) {
                             sum -= c_norm_sq<S>(work[r * n + j]);
                         }
@@ -3451,6 +3536,7 @@ __device__ void linalg_lu_factor_complex_impl(
     unsigned int do_pivot) {
     const unsigned int lane = threadIdx.x;
     __shared__ S s_val[LINALG_BLOCK_THREADS];
+    __shared__ S s_half[LINALG_BLOCK_THREADS];
     __shared__ index_t s_idx[LINALG_BLOCK_THREADS];
     const index_t mat_len = m * n;
     const index_t k_min = (m < n) ? m : n;
@@ -3470,16 +3556,22 @@ __device__ void linalg_lu_factor_complex_impl(
         for (index_t k = 0ull; k < k_min; ++k) {
             index_t piv = k;
             if (do_pivot != 0u) {
-                S best_val = S(-1);
+                S best_sum = S(-1);
+                S best_half = S(-1);
                 index_t best_row = m;
                 for (index_t r = k + lane; r < m; r += blockDim.x) {
-                    S cand = c_abs<S>(lu[r * n + k]);
-                    if (cand > best_val || (cand == best_val && r < best_row)) {
-                        best_val = cand;
+                    Complex<S> v = lu[r * n + k];
+                    S ar = ScalarTraits<S>::abs(v.re);
+                    S ai = ScalarTraits<S>::abs(v.im);
+                    S cand_sum = ar + ai;
+                    S cand_half = ar * S(0.5) + ai * S(0.5);
+                    if (c_abs1_better<S>(cand_sum, cand_half, r, best_sum, best_half, best_row)) {
+                        best_sum = cand_sum;
+                        best_half = cand_half;
                         best_row = r;
                     }
                 }
-                piv = block_argmax_abs<S>(best_val, best_row, s_val, s_idx);
+                piv = block_argmax_abs1<S>(best_sum, best_half, best_row, s_val, s_half, s_idx);
                 if (piv >= m) {
                     // All candidate magnitudes were NaN; keep diagonal row `k` in-bounds.
                     piv = k;
@@ -3504,7 +3596,7 @@ __device__ void linalg_lu_factor_complex_impl(
             }
 
             for (index_t r = k + 1ull + lane; r < m; r += blockDim.x) {
-                lu[r * n + k] = c_div<S>(lu[r * n + k], diag);
+                lu[r * n + k] = c_div_pivot<S>(lu[r * n + k], diag);
             }
             __syncthreads();
 
@@ -4204,11 +4296,11 @@ __device__ void linalg_eigh_complex_impl(
             S* w_b = w_out + b;
             S* v_b = want_v ? (v_out + b * 2ull) : nullptr;
             if (lane == 0u) {
-                Complex<S> v = c_load<S>(a_b, 0ull);
-                if (!c_is_finite<S>(v)) {
+                S diag_re = c_load<S>(a_b, 0ull).re;
+                if (!ScalarTraits<S>::is_finite(diag_re)) {
                     record_block_error(status, ERR_NON_FINITE, b, 0ull, 0ull);
                 } else {
-                    w_b[0] = v.re;
+                    w_b[0] = diag_re;
                     if (want_v) c_store<S>(v_b, 0ull, c_one<S>());
                 }
             }
@@ -4250,10 +4342,11 @@ __device__ void linalg_eigh_complex_impl(
             bool in_tri = (upper == 0u) ? (r >= c) : (r <= c);
             if (in_tri) {
                 Complex<S> v = c_load<S>(a_b, idx);
-                if (!c_is_finite<S>(v) && idx < local_bad) local_bad = idx;
                 if (r == c) {
+                    if (!ScalarTraits<S>::is_finite(v.re) && idx < local_bad) local_bad = idx;
                     z[idx] = c_real<S>(v.re);
                 } else {
+                    if (!c_is_finite<S>(v) && idx < local_bad) local_bad = idx;
                     z[idx] = v;
                     z[c * n + r] = c_conj<S>(v);
                 }

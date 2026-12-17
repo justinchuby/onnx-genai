@@ -87,15 +87,70 @@ impl<T: LinalgFloat> Complex<T> {
         }
     }
 
-    /// Overflow/underflow-safe range-scaled Smith's complex division (`self / rhs`).
+    /// Exact overflow-safe LAPACK L1 pivot norm key `(sum, half_sum)`:
+    /// compares `|re| + |im|` directly when finite (preserving distinct subnormals),
+    /// and breaks overflowing `Inf` ties via `0.5 * |re| + 0.5 * |im|`.
+    #[inline(always)]
+    pub(crate) fn abs1_pair(self) -> (T, T) {
+        let ar = self.re.abs();
+        let ai = self.im.abs();
+        let half = T::from_f64(0.5);
+        (ar + ai, ar * half + ai * half)
+    }
+
+    #[inline(always)]
+    pub(crate) fn abs1_pair_gt(cand: (T, T), best: (T, T)) -> bool {
+        cand.0 > best.0 || (cand.0 == best.0 && !cand.0.is_finite() && cand.1 > best.1)
+    }
+
+    #[inline(always)]
+    pub(crate) fn div_pivot(self, pivot: Self) -> Self {
+        if pivot.is_finite() {
+            if self.re == pivot.re && self.im == pivot.im {
+                return Self::ONE;
+            }
+            if self.re == -pivot.re && self.im == -pivot.im {
+                return Self::NEG_ONE;
+            }
+        }
+        self.div(pivot)
+    }
+
+    /// LAPACK `xLADIV` (`DLADIV`/`SLADIV`, Baudin-Smith) overflow/underflow-safe
+    /// complex division (`self / rhs`).
     #[inline]
     pub(crate) fn div(self, rhs: Self) -> Self {
+        #[inline(always)]
+        fn ladiv2<T: LinalgFloat>(a: T, b: T, c: T, d: T, r: T, t: T) -> T {
+            if r != T::ZERO {
+                let br = b * r;
+                if br != T::ZERO {
+                    (a + br) * t
+                } else {
+                    a * t + (b * t) * r
+                }
+            } else if d == T::ZERO {
+                a * t
+            } else {
+                (a + d * (b / c)) * t
+            }
+        }
+
+        #[inline(always)]
+        fn ladiv1<T: LinalgFloat>(a: T, b: T, c: T, d: T) -> (T, T) {
+            let r = d / c;
+            let t = T::ONE / d.mul_add(r, c);
+            let p = ladiv2(a, b, c, d, r, t);
+            let q = ladiv2(b, -a, c, d, r, t);
+            (p, q)
+        }
+
         let ab = self.re.abs().max(self.im.abs());
         let cd = rhs.re.abs().max(rhs.im.abs());
         let half = T::from_f64(0.5);
         let two = T::from_f64(2.0);
         let max_half = T::MAX * half;
-        let min_safe = T::MIN_POSITIVE / T::EPSILON;
+        let min_safe = (T::MIN_POSITIVE * two) / T::EPSILON;
         let up_scale = two / (T::EPSILON * T::EPSILON);
 
         let mut a = self;
@@ -107,34 +162,25 @@ impl<T: LinalgFloat> Complex<T> {
             if ab >= max_half {
                 a = a.scale_real(half);
                 a_shift = 1;
-            } else if ab > T::ZERO && ab < min_safe {
+            } else if ab > T::ZERO && ab <= min_safe {
                 a = a.scale_real(up_scale);
                 a_shift = -1;
             }
             if cd >= max_half {
                 b = b.scale_real(half);
                 b_shift = 1;
-            } else if cd < min_safe {
+            } else if cd <= min_safe {
                 b = b.scale_real(up_scale);
                 b_shift = -1;
             }
         }
 
-        let mut q = if b.re.abs() >= b.im.abs() {
-            let r = b.im / b.re;
-            let den = b.im.mul_add(r, b.re);
-            Self {
-                re: (a.re + a.im * r) / den,
-                im: (a.im - a.re * r) / den,
-            }
+        let (p, q_im) = if b.im.abs() <= b.re.abs() {
+            ladiv1(a.re, a.im, b.re, b.im)
         } else {
-            let r = b.re / b.im;
-            let den = b.re.mul_add(r, b.im);
-            Self {
-                re: (a.re * r + a.im) / den,
-                im: (a.im * r - a.re) / den,
-            }
+            ladiv1(a.im, -a.re, b.im, -b.re)
         };
+        let mut q = Self { re: p, im: q_im };
 
         if a_shift != b_shift {
             match a_shift {
@@ -931,10 +977,10 @@ pub(crate) fn clu_factor_blocked<T: LinalgFloat>(
             let col = j + p;
             let mut piv = col;
             if do_pivot {
-                let mut best = a[col * n + col].abs();
+                let mut best = a[col * n + col].abs1_pair();
                 for r in col + 1..m {
-                    let cand = a[r * n + col].abs();
-                    if cand > best {
+                    let cand = a[r * n + col].abs1_pair();
+                    if Complex::abs1_pair_gt(cand, best) {
                         best = cand;
                         piv = r;
                     }
@@ -958,7 +1004,7 @@ pub(crate) fn clu_factor_blocked<T: LinalgFloat>(
             }
 
             for r in col + 1..m {
-                a[r * n + col] = a[r * n + col].div(diag);
+                a[r * n + col] = a[r * n + col].div_pivot(diag);
             }
 
             let rem_panel = j + jb - (col + 1);
@@ -1025,23 +1071,45 @@ pub(crate) fn clu_factor_blocked<T: LinalgFloat>(
                     l21_buf[r * jb..(r + 1) * jb].copy_from_slice(&a[src_row..src_row + jb]);
                 }
                 let (top, bot) = a.split_at_mut((j + jb) * n);
-                cgemm_strided(
-                    MatOp::NoTrans,
-                    MatOp::NoTrans,
-                    bot_rows,
-                    right_cols,
-                    jb,
-                    Complex::NEG_ONE,
-                    &l21_buf,
-                    jb,
-                    &top[j * n + j + jb..],
-                    n,
-                    Complex::ONE,
-                    &mut bot[j + jb..],
-                    n,
-                    allow_parallel,
-                    scratch,
-                );
+                let u12_non_finite = (0..jb).any(|r| {
+                    top[(j + r) * n + j + jb..(j + r) * n + n]
+                        .iter()
+                        .any(|v| !v.is_finite())
+                });
+                if u12_non_finite {
+                    // Skip zero L21 factors so 0 * Inf cannot contaminate independent rows.
+                    for r in 0..bot_rows {
+                        let l_row = &l21_buf[r * jb..(r + 1) * jb];
+                        let dst = &mut bot[r * n + j + jb..r * n + n];
+                        for p in 0..jb {
+                            let factor = l_row[p];
+                            if !factor.is_zero() {
+                                let u_row = &top[(j + p) * n + j + jb..(j + p) * n + n];
+                                for (d, &u) in dst.iter_mut().zip(u_row) {
+                                    *d -= factor * u;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    cgemm_strided(
+                        MatOp::NoTrans,
+                        MatOp::NoTrans,
+                        bot_rows,
+                        right_cols,
+                        jb,
+                        Complex::NEG_ONE,
+                        &l21_buf,
+                        jb,
+                        &top[j * n + j + jb..],
+                        n,
+                        Complex::ONE,
+                        &mut bot[j + jb..],
+                        n,
+                        allow_parallel,
+                        scratch,
+                    );
+                }
             }
         }
 
@@ -1334,11 +1402,11 @@ pub(crate) fn ccholesky_blocked<T: LinalgFloat>(
 
             for p in 0..jb {
                 let row = j + p;
-                let diag_entry = a[row * n + row];
-                if !diag_entry.is_finite() {
+                let diag_re = a[row * n + row].re;
+                if !diag_re.is_finite() {
                     return (row + 1) as i32;
                 }
-                let mut sum = diag_entry.re;
+                let mut sum = diag_re;
                 for c in 0..p {
                     sum -= a[row * n + j + c].norm_sq();
                 }
@@ -1412,11 +1480,11 @@ pub(crate) fn ccholesky_blocked<T: LinalgFloat>(
 
             for p in 0..jb {
                 let col = j + p;
-                let diag_entry = a[col * n + col];
-                if !diag_entry.is_finite() {
+                let diag_re = a[col * n + col].re;
+                if !diag_re.is_finite() {
                     return (col + 1) as i32;
                 }
-                let mut sum = diag_entry.re;
+                let mut sum = diag_re;
                 for r in 0..p {
                     sum -= a[(j + r) * n + col].norm_sq();
                 }
@@ -1906,7 +1974,7 @@ fn apply_real_givens_complex_rows<T: LinalgFloat>(
 /// orthonormal complex eigenvectors.
 ///
 /// Reads only the selected triangle (`upper == false` -> lower, `upper == true` -> upper)
-/// and treats diagonal entries as real (ignoring diagonal imaginary part after checking finite).
+/// and treats diagonal entries as real (ignoring diagonal imaginary part per LAPACK `ZHEEV`).
 pub(crate) fn ceigh_single<T: LinalgFloat>(
     a: &[Complex<T>],
     w_out: &mut [T],
@@ -1920,7 +1988,7 @@ pub(crate) fn ceigh_single<T: LinalgFloat>(
         return Ok(());
     }
     if n == 1 {
-        if !a[0].is_finite() {
+        if !a[0].re.is_finite() {
             return Err(DecompError::NonFinite { row: 0, col: 0 });
         }
         w_out[0] = a[0].re;
@@ -1934,11 +2002,11 @@ pub(crate) fn ceigh_single<T: LinalgFloat>(
     let mut z = vec![Complex::ZERO; n * n];
     if !upper {
         for i in 0..n {
-            let diag = a[i * n + i];
-            if !diag.is_finite() {
+            let diag_re = a[i * n + i].re;
+            if !diag_re.is_finite() {
                 return Err(DecompError::NonFinite { row: i, col: i });
             }
-            z[i * n + i] = Complex::from_real(diag.re);
+            z[i * n + i] = Complex::from_real(diag_re);
             for j in 0..i {
                 let v = a[i * n + j];
                 if !v.is_finite() {
@@ -1950,11 +2018,11 @@ pub(crate) fn ceigh_single<T: LinalgFloat>(
         }
     } else {
         for i in 0..n {
-            let diag = a[i * n + i];
-            if !diag.is_finite() {
+            let diag_re = a[i * n + i].re;
+            if !diag_re.is_finite() {
                 return Err(DecompError::NonFinite { row: i, col: i });
             }
-            z[i * n + i] = Complex::from_real(diag.re);
+            z[i * n + i] = Complex::from_real(diag_re);
             for j in i + 1..n {
                 let v = a[i * n + j];
                 if !v.is_finite() {

@@ -2402,8 +2402,9 @@ fn complex_extreme_scaling_nan_and_cholesky_regressions() {
         "graded complex SVD S={s:?}, want S[1]={want_s1}"
     );
 
-    // 3. Blocked 65x65 complex Cholesky with NaN ONLY in imaginary lane of diagonal [64, 64]
-    //    must report info = 65 (not clear the NaN during rank-k update).
+    // 3. LAPACK ZPOTRF/ZHEEV parity: ignore diagonal imaginary lane (even NaN/Inf) in
+    //    Cholesky and Eigh (including 1x1 and blocked 65x65), while rejecting non-finite
+    //    diagonal real or selected off-diagonal entries.
     for upper in [0i64, 1] {
         let chol_node = make_complex_node(
             "linalg_cholesky_ex",
@@ -2411,23 +2412,106 @@ fn complex_extreme_scaling_nan_and_cholesky_regressions() {
             out_slots(2),
             vec![("upper", Attribute::Int(upper))],
         );
+        let a_diag_im = owned_complex(
+            DataType::Float64,
+            &[2, 2, 2],
+            &[
+                (4.0, f64::NAN),
+                (0.0, 0.0),
+                (0.0, 0.0),
+                (4.0, f64::INFINITY),
+            ],
+        );
+        let mut outs = [
+            poisoned_output(DataType::Float64, &[2, 2, 2]),
+            Owned::i32(&[], &[-1]),
+        ];
+        run_op(&ep, &chol_node, &[&a_diag_im], &mut outs).unwrap();
+        assert_eq!(outs[1].to_i32()[0], 0);
+        let l = to_c64_vec(&outs[0]);
+        assert!(
+            (l[0].0 - 2.0).abs() <= 1e-12
+                && l[0].1 == 0.0
+                && (l[3].0 - 2.0).abs() <= 1e-12
+                && l[3].1 == 0.0,
+            "Cholesky upper={upper} diagonal [4, NaN/Inf] got {l:?}"
+        );
+
         let n = 65usize;
         let mut h = vec![(0.0, 0.0); n * n];
         for i in 0..n {
-            h[i * n + i] = (1.0, 0.0);
+            h[i * n + i] = (4.0, 0.0);
         }
         h[(n - 1) * n + (n - 1)].1 = f64::NAN;
-        let a = owned_complex(DataType::Float64, &[n, n, 2], &h);
-        let mut outs = [
+        let a65 = owned_complex(DataType::Float64, &[n, n, 2], &h);
+        let mut outs65 = [
             poisoned_output(DataType::Float64, &[n, n, 2]),
             Owned::i32(&[], &[-1]),
         ];
-        run_op(&ep, &chol_node, &[&a], &mut outs).unwrap();
-        assert_eq!(
-            outs[1].to_i32()[0],
-            65,
-            "65x65 Cholesky upper={upper} erased NaN in diagonal[64].im"
+        run_op(&ep, &chol_node, &[&a65], &mut outs65).unwrap();
+        assert_eq!(outs65[1].to_i32()[0], 0);
+        let l65 = to_c64_vec(&outs65[0]);
+        assert!((l65[n * n - 1].0 - 2.0).abs() <= 1e-12 && l65[n * n - 1].1 == 0.0);
+
+        // Non-finite diagonal real part still fails with info = 1.
+        let a_nan_re = owned_complex(DataType::Float64, &[1, 1, 2], &[(f64::NAN, 0.0)]);
+        let mut outs1 = [
+            poisoned_output(DataType::Float64, &[1, 1, 2]),
+            Owned::i32(&[], &[-1]),
+        ];
+        run_op(&ep, &chol_node, &[&a_nan_re], &mut outs1).unwrap();
+        assert_eq!(outs1[1].to_i32()[0], 1);
+    }
+    for uplo in ["L", "U"] {
+        let eigh_u = make_complex_node(
+            "linalg_eigh",
+            1,
+            out_slots(2),
+            vec![("uplo", Attribute::String(uplo.into()))],
         );
+        // 1x1 diagonal [4, NaN] -> eigenvalue 4.
+        let a1 = owned_complex(DataType::Float64, &[1, 1, 2], &[(4.0, f64::NAN)]);
+        let mut o1 = [
+            poisoned_output(DataType::Float64, &[1]),
+            poisoned_output(DataType::Float64, &[1, 1, 2]),
+        ];
+        run_op(&ep, &eigh_u, &[&a1], &mut o1).unwrap();
+        assert_eq!(o1[0].to_f64(), vec![4.0]);
+
+        // 2x2 diagonal [4, NaN] and [4, Inf] -> eigenvalues [4, 4].
+        let a2 = owned_complex(
+            DataType::Float64,
+            &[2, 2, 2],
+            &[
+                (4.0, f64::NAN),
+                (0.0, 0.0),
+                (0.0, 0.0),
+                (4.0, f64::INFINITY),
+            ],
+        );
+        let mut o2 = [
+            poisoned_output(DataType::Float64, &[2]),
+            poisoned_output(DataType::Float64, &[2, 2, 2]),
+        ];
+        run_op(&ep, &eigh_u, &[&a2], &mut o2).unwrap();
+        let w2 = o2[0].to_f64();
+        assert!(
+            (w2[0] - 4.0).abs() <= 1e-12 && (w2[1] - 4.0).abs() <= 1e-12,
+            "Eigh uplo={uplo} diagonal [4, NaN/Inf] got {w2:?}"
+        );
+
+        // Selected off-diagonal NaN is still rejected.
+        let off_nan = if uplo == "L" {
+            vec![(4.0, 0.0), (0.0, 0.0), (1.0, f64::NAN), (4.0, 0.0)]
+        } else {
+            vec![(4.0, 0.0), (1.0, f64::NAN), (0.0, 0.0), (4.0, 0.0)]
+        };
+        let a_bad = owned_complex(DataType::Float64, &[2, 2, 2], &off_nan);
+        let mut o_bad = [
+            poisoned_output(DataType::Float64, &[2]),
+            poisoned_output(DataType::Float64, &[2, 2, 2]),
+        ];
+        assert!(run_op(&ep, &eigh_u, &[&a_bad], &mut o_bad).is_err());
     }
 
     // 4. Failed complex Cholesky with info bound zeroes the unused triangle (matching PyTorch).
@@ -2557,4 +2641,121 @@ fn complex_extreme_scaling_nan_and_cholesky_regressions() {
         "1x1 complex QR collapsed NaN to {:?}",
         r_nan[0]
     );
+
+    // 8. Equal complex pivot multiplier: [[41+14i, 1], [41+14i, 1]] produces exact zero
+    //    second pivot -> info = 2 in linalg_lu_factor_ex and singular error in linalg_inv.
+    let dup_rows = owned_complex(
+        DataType::Float64,
+        &[2, 2, 2],
+        &[(41.0, 14.0), (1.0, 0.0), (41.0, 14.0), (1.0, 0.0)],
+    );
+    let lu_ex_node = make_complex_node("linalg_lu_factor_ex", 1, out_slots(3), vec![]);
+    let mut lu_dup_outs = [
+        poisoned_output(DataType::Float64, &[2, 2, 2]),
+        Owned::i32(&[2], &[0; 2]),
+        Owned::i32(&[], &[-1]),
+    ];
+    run_op(&ep, &lu_ex_node, &[&dup_rows], &mut lu_dup_outs).unwrap();
+    assert_eq!(
+        lu_dup_outs[2].to_i32()[0],
+        2,
+        "duplicate complex rows must yield info=2"
+    );
+    let mut inv_dup_out = [poisoned_output(DataType::Float64, &[2, 2, 2])];
+    let inv_dup_err = run_op(&ep, &inv_node, &[&dup_rows], &mut inv_dup_out)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        inv_dup_err.contains("singular"),
+        "duplicate complex rows inv must fail singular, got {inv_dup_err}"
+    );
+
+    // 9. Underflow-safe LAPACK xLADIV: 1x1 complex128 triangular solve
+    //    (2^100 + i*2^-1000) * X = i*2^1000 -> X = 2^-200 + i*2^900.
+    let trsm_1x1 = make_complex_node(
+        "linalg_solve_triangular",
+        2,
+        out_slots(1),
+        vec![("upper", Attribute::Int(0)), ("left", Attribute::Int(1))],
+    );
+    let a_ladiv = owned_complex(
+        DataType::Float64,
+        &[1, 1, 2],
+        &[(2.0f64.powi(100), 2.0f64.powi(-1000))],
+    );
+    let b_ladiv = owned_complex(DataType::Float64, &[1, 1, 2], &[(0.0, 2.0f64.powi(1000))]);
+    let mut x_ladiv_out = [poisoned_output(DataType::Float64, &[1, 1, 2])];
+    run_op(&ep, &trsm_1x1, &[&a_ladiv, &b_ladiv], &mut x_ladiv_out).unwrap();
+    let x_ladiv = to_c64_vec(&x_ladiv_out[0]);
+    let want_re = 2.0f64.powi(-200);
+    let want_im = 2.0f64.powi(900);
+    assert!(
+        (x_ladiv[0].0 - want_re).abs() <= want_re * 1e-12
+            && (x_ladiv[0].1 - want_im).abs() <= want_im * 1e-12,
+        "xLADIV underflow test got {:?}, want ({want_re}, {want_im})",
+        x_ladiv[0]
+    );
+
+    // 10. Blocked 65x65 finite complex LU where U12 overflows to -Inf across block 0
+    //     must skip zero L21 factors so row 64's zero pivot stays 0 (info = 65).
+    let n65 = 65usize;
+    let mut a65_lu = vec![(0.0, 0.0); n65 * n65];
+    for i in 0..64 {
+        a65_lu[i * n65 + i] = (1.0, 0.0);
+    }
+    a65_lu[n65] = (1.0, 0.0); // row 1, col 0 -> L11[1, 0] = 1
+    a65_lu[64] = (f32::MAX as f64, 0.0); // row 0, col 64
+    a65_lu[n65 + 64] = (-(f32::MAX as f64), 0.0); // row 1, col 64 -> U12[1, 0] = -Inf
+    // Row 64 is all zeros -> independent zero pivot at index 65.
+    let a65_t = owned_complex(DataType::Float32, &[n65, n65, 2], &a65_lu);
+    let mut lu65_outs = [
+        poisoned_output(DataType::Float32, &[n65, n65, 2]),
+        Owned::i32(&[n65], &[0; 65]),
+        Owned::i32(&[], &[-1]),
+    ];
+    run_op(&ep, &lu_ex_node, &[&a65_t], &mut lu65_outs).unwrap();
+    assert_eq!(
+        lu65_outs[2].to_i32()[0],
+        65,
+        "blocked 65x65 LU must preserve row-64 zero pivot across non-finite U12"
+    );
+
+    // 11. LAPACK |re| + |im| complex LU pivot norm: [[3, 1], [2+2i, 1]] selects pivots [2, 2].
+    let piv_mat = owned_complex(
+        DataType::Float64,
+        &[2, 2, 2],
+        &[(3.0, 0.0), (1.0, 0.0), (2.0, 2.0), (1.0, 0.0)],
+    );
+    let mut lu_piv_outs = [
+        poisoned_output(DataType::Float64, &[2, 2, 2]),
+        Owned::i32(&[2], &[0; 2]),
+        Owned::i32(&[], &[-1]),
+    ];
+    run_op(&ep, &lu_ex_node, &[&piv_mat], &mut lu_piv_outs).unwrap();
+    assert_eq!(
+        lu_piv_outs[1].to_i32(),
+        vec![2, 2],
+        "LAPACK |re|+|im| pivot norm must choose row 2 (|2|+|2|=4 > 3)"
+    );
+    // Distinct subnormals u vs 2u must not tie during pivot selection.
+    let u_sub = f64::from_bits(1);
+    let sub_mat = owned_complex(
+        DataType::Float64,
+        &[2, 2, 2],
+        &[
+            (u_sub, 0.0),
+            (f64::MAX, 0.0),
+            (2.0 * u_sub, 0.0),
+            (f64::MAX, 0.0),
+        ],
+    );
+    let mut sub_outs = [
+        poisoned_output(DataType::Float64, &[2, 2, 2]),
+        Owned::i32(&[2], &[0; 2]),
+        Owned::i32(&[], &[-1]),
+    ];
+    run_op(&ep, &lu_ex_node, &[&sub_mat], &mut sub_outs).unwrap();
+    assert_eq!(sub_outs[1].to_i32(), vec![2, 2]);
+    let sub_lu = to_c64_vec(&sub_outs[0]);
+    assert!(sub_lu[3].0.is_finite() && (sub_lu[3].0 - f64::MAX * 0.5).abs() <= f64::MAX * 1e-12);
 }

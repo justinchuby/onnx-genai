@@ -6583,6 +6583,169 @@ fn torch_aten_complex_linalg_ops_cuda_parity_matches_cpu() {
             }
         }
     }
+
+    // 9. Complex numerical regressions:
+    //    (a) Equal complex pivots [[41+14i, 1], [41+14i, 1]] -> info=2 / singular error.
+    let dup_c = input(
+        DataType::Float64,
+        &[2, 2, 2],
+        &[41.0f64, 14.0, 1.0, 0.0, 41.0, 14.0, 1.0, 0.0],
+    );
+    let lu_dup = run_cuda(
+        &ep,
+        "linalg_lu_factor_ex",
+        TORCH_ATEN_DOMAIN,
+        1,
+        &[dup_c.clone()],
+        &[
+            (DataType::Float64, vec![2, 2, 2]),
+            (DataType::Int32, vec![2]),
+            (DataType::Int32, vec![]),
+        ],
+        &[("complex", Attribute::Int(1))],
+    );
+    assert_eq!(lu_dup[2], common::raw(&[2i32]));
+    assert!(
+        common::try_run_cuda(
+            &ep,
+            "linalg_inv",
+            TORCH_ATEN_DOMAIN,
+            1,
+            &[dup_c],
+            &[(DataType::Float64, vec![2, 2, 2])],
+            &[("complex", Attribute::Int(1))],
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("singular")
+    );
+
+    //    (b) Cholesky & Eigh ignore diagonal imaginary NaN/Inf (matching LAPACK ZPOTRF/ZHEEV).
+    let diag_nan_im = input(
+        DataType::Float64,
+        &[2, 2, 2],
+        &[4.0f64, f64::NAN, 0.0, 0.0, 0.0, 0.0, 4.0, f64::INFINITY],
+    );
+    for upper in [0i64, 1] {
+        let ch = run_cuda(
+            &ep,
+            "linalg_cholesky_ex",
+            TORCH_ATEN_DOMAIN,
+            1,
+            &[diag_nan_im.clone()],
+            &[
+                (DataType::Float64, vec![2, 2, 2]),
+                (DataType::Int32, vec![]),
+            ],
+            &[
+                ("upper", Attribute::Int(upper)),
+                ("complex", Attribute::Int(1)),
+            ],
+        );
+        assert_eq!(ch[1], common::raw(&[0i32]));
+        assert_f64_close(
+            &format!("complex cholesky diag im NaN/Inf upper={upper}"),
+            &decode_f64(&ch[0], DataType::Float64),
+            &[2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0],
+            1e-12,
+        );
+    }
+    let diag_nan_1x1 = input(DataType::Float64, &[1, 1, 2], &[4.0f64, f64::NAN]);
+    for uplo in ["L", "U"] {
+        let e1 = run_cuda(
+            &ep,
+            "linalg_eigh",
+            TORCH_ATEN_DOMAIN,
+            1,
+            &[diag_nan_1x1.clone()],
+            &[
+                (DataType::Float64, vec![1]),
+                (DataType::Float64, vec![1, 1, 2]),
+            ],
+            &[
+                ("uplo", Attribute::String(uplo.into())),
+                ("complex", Attribute::Int(1)),
+            ],
+        );
+        assert_f64_close(
+            "complex eigh 1x1 diag im NaN",
+            &decode_f64(&e1[0], DataType::Float64),
+            &[4.0],
+            1e-12,
+        );
+        let e2 = run_cuda(
+            &ep,
+            "linalg_eigh",
+            TORCH_ATEN_DOMAIN,
+            1,
+            &[diag_nan_im.clone()],
+            &[
+                (DataType::Float64, vec![2]),
+                (DataType::Float64, vec![2, 2, 2]),
+            ],
+            &[
+                ("uplo", Attribute::String(uplo.into())),
+                ("complex", Attribute::Int(1)),
+            ],
+        );
+        assert_f64_close(
+            "complex eigh 2x2 diag im NaN/Inf",
+            &decode_f64(&e2[0], DataType::Float64),
+            &[4.0, 4.0],
+            1e-12,
+        );
+    }
+
+    //    (c) Underflow-safe LAPACK xLADIV: (2^100 + i*2^-1000) * X = i*2^1000.
+    let ladiv_out = run_cuda(
+        &ep,
+        "linalg_solve_triangular",
+        TORCH_ATEN_DOMAIN,
+        1,
+        &[
+            input(
+                DataType::Float64,
+                &[1, 1, 2],
+                &[2.0f64.powi(100), 2.0f64.powi(-1000)],
+            ),
+            input(DataType::Float64, &[1, 1, 2], &[0.0f64, 2.0f64.powi(1000)]),
+        ],
+        &[(DataType::Float64, vec![1, 1, 2])],
+        &[
+            ("upper", Attribute::Int(0)),
+            ("left", Attribute::Int(1)),
+            ("complex", Attribute::Int(1)),
+        ],
+    );
+    let ladiv_vals = decode_f64(&ladiv_out[0], DataType::Float64);
+    let want_re = 2.0f64.powi(-200);
+    let want_im = 2.0f64.powi(900);
+    assert!(
+        (ladiv_vals[0] - want_re).abs() <= want_re * 1e-12
+            && (ladiv_vals[1] - want_im).abs() <= want_im * 1e-12,
+        "CUDA xLADIV got {ladiv_vals:?}, want [{want_re}, {want_im}]"
+    );
+
+    //    (d) LAPACK |re| + |im| pivot norm: [[3, 1], [2+2i, 1]] -> pivots [2, 2].
+    let piv_c = input(
+        DataType::Float64,
+        &[2, 2, 2],
+        &[3.0f64, 0.0, 1.0, 0.0, 2.0, 2.0, 1.0, 0.0],
+    );
+    let lu_piv = run_cuda(
+        &ep,
+        "linalg_lu_factor_ex",
+        TORCH_ATEN_DOMAIN,
+        1,
+        &[piv_c],
+        &[
+            (DataType::Float64, vec![2, 2, 2]),
+            (DataType::Int32, vec![2]),
+            (DataType::Int32, vec![]),
+        ],
+        &[("complex", Attribute::Int(1))],
+    );
+    assert_eq!(lu_piv[1], common::raw(&[2i32, 2i32]));
 }
 
 #[cfg_attr(not(feature = "gpu-tests"), ignore = "requires CUDA device")]
