@@ -660,6 +660,7 @@ mod computed_empty_initializer_tests {
             default: Some(LiteralValue::Scalar(ScalarValue::Integer(16))),
             present_as: None,
             externally_suppliable: false,
+            prompt_template: None,
         };
         limit.contract.dtype = "int64".into();
         limit.contract.shape.clear();

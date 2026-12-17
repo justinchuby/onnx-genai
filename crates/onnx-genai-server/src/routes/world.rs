@@ -1596,6 +1596,34 @@ fn resolve_effective_negative_prompt(
     String::new()
 }
 
+/// Render a model-authored Jinja `prompt_template` declared on a `WorkflowInput`
+/// with generic workflow request variables. Returns `Ok(rendered)` cleanly or an
+/// actionable `ApiError` identifying the input whose template failed.
+pub(crate) fn render_workflow_prompt_template(
+    input_name: &str,
+    template_source: &str,
+    context: &BTreeMap<String, serde_json::Value>,
+) -> Result<String, ApiError> {
+    let template = onnx_genai_model_io::ChatTemplate::from_source(template_source);
+    template
+        .render_with_limited_kwargs(
+            &[],
+            None,
+            false,
+            None,
+            context,
+            onnx_genai_model_io::TemplateLimits {
+                max_output_bytes: std::num::NonZeroUsize::new(256 * 1024).expect("non-zero limit"),
+                max_operations: std::num::NonZeroU64::new(100_000).expect("non-zero limit"),
+            },
+        )
+        .map_err(|error| {
+            ApiError::invalid_request(format!(
+                "failed to render workflow input '{input_name}' prompt_template: {error}"
+            ))
+        })
+}
+
 pub(crate) fn build_world_execution_request(
     handle: &ModelHandle,
     program: &WorldWorkflowProgram,
@@ -1623,18 +1651,101 @@ pub(crate) fn build_world_execution_request(
         ));
     }
 
+    let resolved_width = params
+        .width
+        .map(i64::from)
+        .or_else(|| WorldWorkflowProgram::default_i64(program.width.as_ref()));
+    let resolved_height = params
+        .height
+        .map(i64::from)
+        .or_else(|| WorldWorkflowProgram::default_i64(program.height.as_ref()));
+    let resolved_num_frames = params
+        .num_frames
+        .or_else(|| WorldWorkflowProgram::default_i64(program.num_frames.as_ref()));
+    let resolved_fps = params
+        .fps
+        .or_else(|| WorldWorkflowProgram::default_f32(program.fps.as_ref()));
+    let resolved_steps = params
+        .steps
+        .map(|s| s as i64)
+        .or_else(|| WorldWorkflowProgram::default_i64(program.steps.as_ref()))
+        .unwrap_or(1)
+        .max(1);
+    let resolved_guidance = params
+        .guidance_scale
+        .or_else(|| WorldWorkflowProgram::default_f32(program.guidance_scale.as_ref()));
+
+    let resolved_neg_seed = if !params.negative_prompt.is_empty() {
+        params.negative_prompt
+    } else {
+        WorldWorkflowProgram::default_str(program.negative_prompt_tokens.as_ref()).unwrap_or("")
+    };
+
+    let build_template_context = || -> BTreeMap<String, serde_json::Value> {
+        let mut ctx = BTreeMap::new();
+        ctx.insert("prompt".to_string(), serde_json::json!(params.prompt));
+        ctx.insert(
+            "negative_prompt".to_string(),
+            serde_json::json!(resolved_neg_seed),
+        );
+        if let Some(w) = resolved_width {
+            ctx.insert("width".to_string(), serde_json::json!(w));
+        }
+        if let Some(h) = resolved_height {
+            ctx.insert("height".to_string(), serde_json::json!(h));
+        }
+        if let Some(nf) = resolved_num_frames {
+            ctx.insert("num_frames".to_string(), serde_json::json!(nf));
+        }
+        if let Some(fps) = resolved_fps {
+            ctx.insert("fps".to_string(), serde_json::json!(fps));
+            if let Some(nf) = resolved_num_frames
+                && nf > 0
+                && fps > 0.0
+            {
+                let secs = (nf as f64) / f64::from(fps);
+                ctx.insert("seconds".to_string(), serde_json::json!(secs));
+            }
+        }
+        if let Some(ea) = params.enable_audio {
+            ctx.insert("enable_audio".to_string(), serde_json::json!(ea));
+        }
+        ctx.insert("steps".to_string(), serde_json::json!(resolved_steps));
+        if let Some(gs) = resolved_guidance {
+            ctx.insert("guidance_scale".to_string(), serde_json::json!(gs));
+        }
+        ctx
+    };
+
     let mut prompt_tokens = Vec::new();
     if let Some(binding) = &program.prompt_tokens {
+        let needs_ctx = binding.prompt_template.is_some()
+            || program
+                .negative_prompt_tokens
+                .as_ref()
+                .is_some_and(|neg| neg.prompt_template.is_some());
+        let template_ctx = needs_ctx.then(build_template_context);
+        let formatted_prompt = match (&binding.prompt_template, &template_ctx) {
+            (Some(template), Some(ctx)) => {
+                render_workflow_prompt_template(&binding.name, template, ctx)?
+            }
+            _ => params.prompt.to_owned(),
+        };
         prompt_tokens = handle
             .tokenizer
-            .encode(params.prompt)
+            .encode(&formatted_prompt)
             .map_err(|e| ApiError::invalid_request(format!("failed to tokenize prompt: {e}")))?;
         if let Some(neg_binding) = &program.negative_prompt_tokens {
-            let effective_neg = resolve_effective_negative_prompt(
-                params.prompt,
-                params.negative_prompt,
-                WorldWorkflowProgram::default_str(Some(neg_binding)),
-            );
+            let effective_neg = match (&neg_binding.prompt_template, &template_ctx) {
+                (Some(template), Some(ctx)) => {
+                    render_workflow_prompt_template(&neg_binding.name, template, ctx)?
+                }
+                _ => resolve_effective_negative_prompt(
+                    &formatted_prompt,
+                    params.negative_prompt,
+                    WorldWorkflowProgram::default_str(Some(neg_binding)),
+                ),
+            };
             if !effective_neg.is_empty() || neg_binding.required {
                 let mut neg_tokens = handle.tokenizer.encode(&effective_neg).map_err(|e| {
                     ApiError::invalid_request(format!("failed to tokenize negative_prompt: {e}"))
@@ -1673,12 +1784,7 @@ pub(crate) fn build_world_execution_request(
         ));
     }
 
-    let steps = params
-        .steps
-        .map(|s| s as i64)
-        .or_else(|| WorldWorkflowProgram::default_i64(program.steps.as_ref()))
-        .unwrap_or(1)
-        .max(1);
+    let steps = resolved_steps;
     if let Some(binding) = &program.steps {
         inputs.push((
             binding.name.clone(),
@@ -1687,9 +1793,7 @@ pub(crate) fn build_world_execution_request(
     }
 
     if let Some(binding) = &program.guidance_scale
-        && let Some(val) = params
-            .guidance_scale
-            .or_else(|| WorldWorkflowProgram::default_f32(Some(binding)))
+        && let Some(val) = resolved_guidance
     {
         inputs.push((
             binding.name.clone(),
@@ -1707,10 +1811,7 @@ pub(crate) fn build_world_execution_request(
         ));
     }
     if let Some(binding) = &program.width
-        && let Some(w) = params
-            .width
-            .map(i64::from)
-            .or_else(|| WorldWorkflowProgram::default_i64(Some(binding)))
+        && let Some(w) = resolved_width
     {
         inputs.push((
             binding.name.clone(),
@@ -1718,10 +1819,7 @@ pub(crate) fn build_world_execution_request(
         ));
     }
     if let Some(binding) = &program.height
-        && let Some(h) = params
-            .height
-            .map(i64::from)
-            .or_else(|| WorldWorkflowProgram::default_i64(Some(binding)))
+        && let Some(h) = resolved_height
     {
         inputs.push((
             binding.name.clone(),
@@ -1951,5 +2049,35 @@ mod tests {
         );
         // Plain prompt with no metadata default remains empty.
         assert_eq!(resolve_effective_negative_prompt("plain", "", None), "");
+    }
+
+    #[test]
+    fn render_workflow_prompt_template_renders_conditioning_and_passthrough() {
+        use std::collections::BTreeMap;
+
+        let tmpl = "{% if '<|im_start|>' in prompt %}{{ prompt }}{% else %}<|im_start|>user\n{{ prompt }} {{ height }}x{{ width }} @ {{ fps }}fps ({{ seconds }}s)<|im_end|>{% endif %}";
+        let ctx = BTreeMap::from([
+            (
+                "prompt".to_string(),
+                serde_json::json!("Crashing ocean waves"),
+            ),
+            ("width".to_string(), serde_json::json!(384)),
+            ("height".to_string(), serde_json::json!(224)),
+            ("fps".to_string(), serde_json::json!(12)),
+            ("seconds".to_string(), serde_json::json!(1.5)),
+        ]);
+        let rendered = super::render_workflow_prompt_template("request.prompt_ids", tmpl, &ctx)
+            .expect("render plain prompt");
+        assert_eq!(
+            rendered,
+            "<|im_start|>user\nCrashing ocean waves 224x384 @ 12fps (1.5s)<|im_end|>"
+        );
+
+        let raw_chatml = "<|im_start|>user\nAlready framed<|im_end|>";
+        let ctx_chatml = BTreeMap::from([("prompt".to_string(), serde_json::json!(raw_chatml))]);
+        let rendered_chatml =
+            super::render_workflow_prompt_template("request.prompt_ids", tmpl, &ctx_chatml)
+                .expect("passthrough pre-framed prompt");
+        assert_eq!(rendered_chatml, raw_chatml);
     }
 }

@@ -139,6 +139,28 @@ pub(super) fn validate_workflow(workflow: &WorkflowSpec, errors: &mut Vec<String
                 ));
             }
         }
+        if let Some(template) = &input.prompt_template {
+            if template.trim().is_empty() {
+                errors.push(format!(
+                    "workflow input '{name}' declares an empty prompt_template; omit it or supply a nonempty Jinja template"
+                ));
+            }
+            let is_prompt_role = matches!(
+                &input.role,
+                crate::schema::SemanticInputRole::Runtime { role, .. }
+                    if matches!(
+                        role,
+                        crate::schema::RuntimeInputRole::PromptTokens
+                            | crate::schema::RuntimeInputRole::NegativePromptTokens
+                    )
+            );
+            if !is_prompt_role {
+                errors.push(format!(
+                    "workflow input '{name}' declares prompt_template on non-prompt role {:?}; only prompt_tokens and negative_prompt_tokens runtime inputs may declare prompt_template",
+                    input.role
+                ));
+            }
+        }
     }
     for (name, input) in &workflow.inputs {
         if let Some(present_as) = &input.present_as {
@@ -3018,4 +3040,75 @@ pub(super) fn apply_effect_transition(
         ));
     }
     effects.insert(effect.to_string(), transition.produces.clone());
+}
+
+#[cfg(test)]
+mod prompt_template_validation_tests {
+    #[test]
+    fn workflow_input_prompt_template_validates_role_and_nonempty() {
+        let mut metadata: crate::InferenceMetadata = serde_yaml::from_str(
+            r#"
+schema_version: v1.0
+pipeline:
+  workflow:
+    manifest: {}
+    inputs:
+      prompt_ids:
+        contract: { dtype: int64, shape: [batch, sequence], batch_layout: { kind: request_aligned, axis: 0 } }
+        role: { kind: runtime, version: "1.0", role: prompt_tokens }
+        source: { kind: request }
+        prompt_template: "Prompt: {{ prompt }}"
+      seed:
+        contract: { dtype: int64, shape: [1] }
+        role: { kind: runtime, version: "1.0", role: seed }
+        source: { kind: request }
+    outputs:
+      out:
+        contract: { dtype: int64, shape: [batch, sequence], batch_layout: { kind: request_aligned, axis: 0 } }
+        role: tokens
+        stage: pre_adapter
+    components: {}
+    steps:
+      - kind: emit
+        value: prompt_ids
+        output: out
+        mode: replace
+"#,
+        )
+        .expect("parse workflow with prompt_template");
+        assert_eq!(crate::validate_metadata(&metadata), Ok(()));
+
+        metadata
+            .pipeline
+            .as_mut()
+            .unwrap()
+            .workflow
+            .inputs
+            .get_mut("prompt_ids")
+            .unwrap()
+            .prompt_template = Some("   ".to_string());
+        let err = crate::validate_metadata(&metadata).unwrap_err().join("; ");
+        assert!(err.contains("empty prompt_template"), "{err}");
+
+        metadata
+            .pipeline
+            .as_mut()
+            .unwrap()
+            .workflow
+            .inputs
+            .get_mut("prompt_ids")
+            .unwrap()
+            .prompt_template = None;
+        metadata
+            .pipeline
+            .as_mut()
+            .unwrap()
+            .workflow
+            .inputs
+            .get_mut("seed")
+            .unwrap()
+            .prompt_template = Some("{{ prompt }}".to_string());
+        let err = crate::validate_metadata(&metadata).unwrap_err().join("; ");
+        assert!(err.contains("non-prompt role"), "{err}");
+    }
 }
