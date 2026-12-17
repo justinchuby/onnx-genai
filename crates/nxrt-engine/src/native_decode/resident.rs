@@ -20,6 +20,7 @@ pub(super) struct ResidentPlan {
     resident_count: usize,
     logits_shape: Vec<usize>,
     growth: Option<Growth>,
+    serves_stateless: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -181,12 +182,19 @@ impl NativeDecodeSession {
             resident_count: self.kv_inputs.len(),
             logits_shape,
             growth: explicit_extents.then_some(growth),
+            serves_stateless: provider.spec().cuda_factory().is_some(),
         });
         Ok(())
     }
 
     pub(crate) fn has_resident_plan(&self) -> bool {
         self.resident_plan.is_some()
+    }
+
+    pub(crate) fn supports_resident_stateless(&self) -> bool {
+        self.resident_plan
+            .as_ref()
+            .is_some_and(|plan| plan.serves_stateless)
     }
 
     pub(super) fn resident_next_logits(
@@ -627,6 +635,7 @@ mod tests {
             resident_count: 1,
             logits_shape: vec![1],
             growth: None,
+            serves_stateless: false,
         };
         drop(session);
         let seed = 7_f32.to_ne_bytes();

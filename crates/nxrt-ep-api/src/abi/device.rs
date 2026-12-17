@@ -782,7 +782,66 @@ pub(super) enum DeviceContract {
     Explicit(PartitionTemplate),
 }
 
+pub(super) fn has_symbolic_boundary(graph: &Graph) -> bool {
+    graph.inputs().iter().chain(graph.outputs()).any(|&id| {
+        graph.values().contains(id)
+            && graph
+                .value(id)
+                .tensor_shape()
+                .is_some_and(|shape| shape.iter().any(|dim| matches!(dim, Dim::Symbolic(_))))
+    })
+}
+
 impl DeviceContract {
+    pub(super) fn partition_for_host_bindings(
+        &self,
+        inputs: &[TensorView<'_>],
+        outputs: &[TensorMut<'_>],
+    ) -> Result<std::borrow::Cow<'_, Partition>> {
+        use std::borrow::Cow;
+        let Self::Explicit(template) = self else {
+            return self.static_partition().map(Cow::Borrowed);
+        };
+        if template.inputs.len() != inputs.len() || template.outputs.len() != outputs.len() {
+            return Err(kernel_error(format!(
+                "compiled Device boundary expects {} inputs and {} outputs, got {} and {}; bind every port",
+                template.inputs.len(),
+                template.outputs.len(),
+                inputs.len(),
+                outputs.len(),
+            )));
+        }
+        let mut extents = HashMap::new();
+        for (port, shape) in template.inputs.iter().chain(&template.outputs).zip(
+            inputs
+                .iter()
+                .map(|input| input.shape)
+                .chain(outputs.iter().map(|output| output.shape)),
+        ) {
+            if port.dims.len() != shape.len() {
+                return Err(kernel_error(format!(
+                    "rank mismatch at Device port {:?}: expected {}, got {}; bind the compiled geometry",
+                    port.name,
+                    port.dims.len(),
+                    shape.len()
+                )));
+            }
+            for (axis, (&dim, &actual)) in port.dims.iter().zip(shape).enumerate() {
+                if let Dim::Symbolic(symbol) = dim
+                    && extents
+                        .insert(symbol, actual)
+                        .is_some_and(|prior| prior != actual)
+                {
+                    return Err(kernel_error(format!(
+                        "conflicting Device extent for {symbol:?} at port {:?} axis {axis}; bind one consistent extent per symbol",
+                        port.name,
+                    )));
+                }
+            }
+        }
+        template.resolve(&extents, true).map(Cow::Owned)
+    }
+
     pub(super) fn static_partition(&self) -> Result<&Partition> {
         match self {
             Self::Static(partition) => Ok(partition),
@@ -2283,6 +2342,10 @@ pub(super) fn execute(
                 && !input.is_absent()
                 && input.is_contiguous(),
         )?;
+        if spec.len == 0 {
+            host_inputs.push(SubmissionInput::Empty);
+            continue;
+        }
         let start = input.data_ptr::<u8>() as usize;
         let end = start.checked_add(spec.len).ok_or_else(|| {
             kernel_error("input address range overflows; supply a valid Host allocation")

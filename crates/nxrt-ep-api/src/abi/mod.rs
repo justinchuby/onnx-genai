@@ -1025,14 +1025,7 @@ impl PluginExecutionPlan {
         factory: &cuda_plugin::CudaPluginFactoryHandle,
         cpu: Arc<dyn ExecutionProvider>,
     ) -> Result<(SubgraphClaim, PluginCompiledKernel)> {
-        let symbolic_boundary = graph.inputs().iter().chain(graph.outputs()).any(|&id| {
-            graph.values().contains(id)
-                && graph.value(id).tensor_shape().is_some_and(|shape| {
-                    shape
-                        .iter()
-                        .any(|dim| matches!(dim, nxrt_ir::Dim::Symbolic(_)))
-                })
-        });
+        let symbolic_boundary = device::has_symbolic_boundary(graph);
         let library = factory.attached_library();
         let (mut claims, plan) = Self::compile_checked(
             graph,

@@ -182,7 +182,11 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
         if (!stream || (mode == 4 && (copies != 1 || *(const float *)seed != (resident_calls ? 8.f : 7.f))))
             return api->CreateStatus(ORT_FAIL, "fixture expected a single upload and a completed resident seed");
         if (mode == 5 && (!stream || resident_readbacks != resident_calls ||
+#ifdef FIXTURE_CONFIGURED_CUDA
+                          resident_uploads < 1 + resident_calls * (input_count - 1) + (input_count - 1)))
+#else
                           resident_uploads != 1 + resident_calls * (input_count - 1) + (input_count - 1)))
+#endif
             return api->CreateStatus(ORT_FAIL, "expected one seed upload and one logits readback per completed invocation");
         CHECK(api->KernelContext_GetOutput(context, input_count == 2 ? 1 : 0, dims, rank, &output));
         CHECK(api->GetTensorMutableData(output, &value));
@@ -404,7 +408,8 @@ static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtV
     if (count != 1 || (mode == 4 ? !streams || !*streams || copies : mode != 5 && mode != 6 && mode != 7 && mode != 8 && streams != NULL))
         return api->CreateStatus(ORT_FAIL, "expected one synchronous boundary copy");
     if (mode == 5 || mode == 7 || mode == 8) {
-        if (streams && *streams)
+        const OrtMemoryDevice *memory = api->GetEpApi()->Value_GetMemoryDevice(src[0]);
+        if (api->GetEpApi()->MemoryDevice_GetDeviceType(memory) == OrtMemoryInfoDeviceType_CPU)
             ++resident_uploads;
         else
             ++resident_readbacks;

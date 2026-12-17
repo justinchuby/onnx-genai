@@ -1377,6 +1377,17 @@ jobs:
           --features nxrt-cli/native-cuda,nxrt-server/native-cuda
           --all-targets -- -D warnings
 
+      - name: Require plugin-only production CUDA
+        shell: bash
+        run: |
+          deps="$(cargo tree --locked --edges normal,build --prefix none \
+            -p nxrt-session -p nxrt-engine -p nxrt-cli -p nxrt-server \
+            --features nxrt-session/cuda,nxrt-engine/native-cuda,nxrt-cli/native-cuda,nxrt-server/native-cuda)"
+          if grep '^nxrt-ep-cuda v' <<<"$deps"; then
+            echo "Native hosts must load nxrt-ep-cuda-plugin dynamically; keep the concrete CUDA EP in the plugin and test fixtures only." >&2
+            exit 1
+          fi
+
   cuda-compile-linux:
     name: CUDA compile (Linux x86_64)
     # 30min hard bound: ~3x the slowest of the last 12 green runs

@@ -598,11 +598,16 @@ impl Engine {
             .native_session
             .as_ref()
             .is_some_and(|native| native.has_resident_plan());
+        let transient_resident = matches!(target, NativeSessionTarget::CachedRequest(_))
+            && self
+                .native_session
+                .as_ref()
+                .is_some_and(|native| native.supports_resident_stateless());
         anyhow::ensure!(
             !resident_dispatch
                 || (speculation.is_none()
                     && options.semantic_prefix_len.is_none()
-                    && !options.cold_start),
+                    && (!options.cold_start || transient_resident)),
             "trusted Device decoder does not support speculation, cold starts or semantic prefix snapshots; remove those request options"
         );
         let block_runtime = speculation
@@ -748,6 +753,12 @@ impl Engine {
 
         let mut pending_semantic_snapshot = None;
         let result = (|| -> anyhow::Result<NativeBufferedExecution> {
+            if turn.baseline.resident_restore_cursor().is_some() {
+                self.native_session
+                    .as_mut()
+                    .context("admitted Device decoder was removed before execution")?
+                    .current_len = 0;
+            }
             let mut prepared = if force_fresh_prefill {
                 self.prepare_native_semantic_owner(target, identity)?;
                 let native = self
@@ -948,8 +959,15 @@ impl Engine {
             control,
             result,
             |engine, turn, prepared| {
+                let restore_cursor = turn.baseline.resident_restore_cursor();
                 let committed = turn.commit()?;
-                if resident_dispatch {
+                if let Some(cursor) = restore_cursor {
+                    engine
+                        .native_session
+                        .as_mut()
+                        .expect("admitted resident decoder")
+                        .current_len = cursor;
+                } else if resident_dispatch {
                     engine.native_active_session = Some(session_id);
                 }
                 engine
@@ -980,11 +998,15 @@ impl Engine {
             },
             |engine, result| {
                 engine.evict_native_sessions(session_id);
-                result.retained_cache_tokens = engine
-                    .native_session
-                    .as_ref()
-                    .context("committed Native cache is absent")?
-                    .current_len();
+                result.retained_cache_tokens = if transient_resident {
+                    0
+                } else {
+                    engine
+                        .native_session
+                        .as_ref()
+                        .context("committed Native cache is absent")?
+                        .current_len()
+                };
                 Ok(())
             },
             |engine, turn, reason| turn.abort(engine, reason).map(|_| ()),

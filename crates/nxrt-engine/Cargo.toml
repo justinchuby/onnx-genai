@@ -81,24 +81,12 @@ native-backend = [
     "dep:nxrt-session",
     "dep:nxrt-tracer",
 ]
-# Our hand-written CUDA EP (`nxrt-ep-cuda`), on top of everything
-# `ort-cuda` gives you. This is a strict superset: `native-cuda` = `ort-cuda` +
-# our kernels + the native backend that can actually reach them.
-#
-# `native-backend` is enabled deliberately rather than left to the caller.
-# Without it `nxrt-session` is absent, our EP is compiled but
-# unreachable, and the build silently behaves exactly like `ort-cuda` while
-# looking like it should not -- a trap that has cost real measurement time.
-#
-# Runtime EP selection still goes through `ONNX_GENAI_EP`; without
-# `nxrt-ort/cuda`, a `cuda` request is rejected at session creation rather
-# than silently falling back to CPU. The CUDA API version is selected by exactly
-# one `cuda-*` feature; this crate defaults to CUDA 13.0.
+# Native CUDA selects the dynamic EP. `ort-cuda` remains available for
+# callers that explicitly select the ONNX Runtime backend.
 native-cuda = [
     "native-backend",
     "ort-cuda",
     "nxrt-session/cuda",
-    "dep:nxrt-ep-cuda",
     "nxrt-cuda-memory/cuda",
 ]
 # ONNX Runtime CUDA only: enable ONNX Runtime's built-in CUDAExecutionProvider
@@ -112,25 +100,21 @@ ort-cuda = ["nxrt-ort/cuda"]
 cuda-12060 = [
     "nxrt-ort/cuda-12060",
     "nxrt-session?/cuda-12060",
-    "nxrt-ep-cuda?/cuda-12060",
     "nxrt-cuda-memory?/cuda-12060",
 ]
 cuda-12080 = [
     "nxrt-ort/cuda-12080",
     "nxrt-session?/cuda-12080",
-    "nxrt-ep-cuda?/cuda-12080",
     "nxrt-cuda-memory?/cuda-12080",
 ]
 cuda-12090 = [
     "nxrt-ort/cuda-12090",
     "nxrt-session?/cuda-12090",
-    "nxrt-ep-cuda?/cuda-12090",
     "nxrt-cuda-memory?/cuda-12090",
 ]
 cuda-13000 = [
     "nxrt-ort/cuda-13000",
     "nxrt-session?/cuda-13000",
-    "nxrt-ep-cuda?/cuda-13000",
     "nxrt-cuda-memory?/cuda-13000",
 ]
 
@@ -146,7 +130,6 @@ nxrt-scheduler = { workspace = true }
 nxrt-ort = { path = "../nxrt-ort", version = "=0.1.0-dev.6", default-features = false }
 nxrt-runtime-config = { workspace = true }
 nxrt-ep-cpu = { workspace = true, optional = true }
-nxrt-ep-cuda = { path = "../nxrt-ep-cuda", version = "=0.1.0-dev.6", optional = true, default-features = false }
 nxrt-cuda-memory = { workspace = true, optional = true, default-features = false }
 nxrt-ep-api = { workspace = true }
 nxrt-ir = { workspace = true }
@@ -186,6 +169,8 @@ tempfile = "3"
 libc = "0.2"
 
 [dev-dependencies]
+# Direct CUDA kernels are test/reference fixtures, not host dependencies.
+nxrt-ep-cuda = { workspace = true, features = ["cuda"] }
 upstream-tokenizers = { package = "tokenizers", version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
 upstream-fancy-regex = { package = "fancy-regex", version = "=0.17.0" }
 async-trait = { workspace = true }

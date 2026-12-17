@@ -578,6 +578,10 @@ unsafe fn create_factories(
         {
             let is_governed = governed.is_some();
             let configured_factory = per_factory_config.is_some();
+            let owns_initializers = is_governed
+                || per_factory_config
+                    .as_ref()
+                    .is_some_and(|config| config.device_owned_initializers);
             // Attempt to construct the CUDA EP. If no GPU is available, fail
             // closed with an actionable error.
             let (ep, stream_handle, entries, preflight, owned_capture_active, capture_runtime) =
@@ -656,7 +660,7 @@ unsafe fn create_factories(
                 unsafe {
                     let exported = &mut *factory.cast::<nxrt_ep_plugin::factory::ExportedFactory>();
                     exported.bound_hardware_vendor = Some(c"NVIDIA");
-                    exported.governed_initializer_ownership = is_governed;
+                    exported.governed_initializer_ownership = owns_initializers;
                     exported.inventories_node_run_state = true;
                     exported.admits_fixed_device_capture = configured_factory;
                 }
@@ -787,6 +791,7 @@ static WHEEL_SEARCH: std::sync::Mutex<WheelSearch> =
 pub(crate) struct PluginPreFactoryConfig {
     ordinal: Option<u32>,
     offload_policy: Option<nxrt_ep_api::offload::DeviceOffloadPolicy>,
+    device_owned_initializers: bool,
 }
 
 #[cfg(feature = "cuda")]
@@ -794,6 +799,7 @@ static PLUGIN_CONFIG: std::sync::Mutex<PluginPreFactoryConfig> =
     std::sync::Mutex::new(PluginPreFactoryConfig {
         ordinal: None,
         offload_policy: None,
+        device_owned_initializers: false,
     });
 
 #[cfg(feature = "cuda")]
@@ -914,6 +920,7 @@ struct ParsedPreFactoryOptions {
     wheel_roots: Option<Vec<std::path::PathBuf>>,
     ordinal: Option<u32>,
     offload_pairs: Vec<(String, String)>,
+    device_owned_initializers: bool,
 }
 
 /// Parse and eagerly validate `cuda.wheel_search_paths`, `cuda.device_ordinal`,
@@ -957,6 +964,15 @@ unsafe fn parse_cuda_plugin_kv_pairs(
                 .parse::<u32>()
                 .map_err(|_| format!("{caller}: invalid cuda.device_ordinal '{value_str}'"))?;
             parsed.ordinal = Some(ordinal);
+        } else if key_str == "cuda.device_owned_initializers"
+            && caller == "nxrt_ep_create_configured_factory_v1"
+        {
+            if value_str != "1" || parsed.device_owned_initializers {
+                return Err(format!(
+                    "{caller}: cuda.device_owned_initializers requires a single value of '1'"
+                ));
+            }
+            parsed.device_owned_initializers = true;
         } else if key_str.starts_with("cuda.offload.") {
             let applied = probe
                 .apply_configure_pair(key_str, value_str)
@@ -1466,6 +1482,7 @@ pub unsafe extern "C" fn nxrt_ep_create_configured_factory_v1(
     let mut per_factory_cfg = PluginPreFactoryConfig {
         ordinal: parsed.ordinal,
         offload_policy: None,
+        device_owned_initializers: parsed.device_owned_initializers,
     };
     if !parsed.offload_pairs.is_empty() {
         let policy = per_factory_cfg

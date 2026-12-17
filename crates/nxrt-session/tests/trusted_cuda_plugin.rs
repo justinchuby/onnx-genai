@@ -623,3 +623,91 @@ fn configured_cuda_factory_replays_fixed_io_without_device_allocations()
     );
     Ok(())
 }
+
+#[cfg(all(feature = "cuda", any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn default_cuda_selection_loads_a_configured_plugin_and_never_falls_back()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::abi::cuda_plugin::CUDA_EP_LIB_ENV;
+    use nxrt_session::DevicePreference;
+    use std::{path::Path, process::Command};
+
+    let path = std::env::var_os(CUDA_EP_LIB_ENV).map(PathBuf::from);
+    let case = path
+        .as_deref()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str());
+    if matches!(
+        case,
+        Some("configured-test-cuda.so" | "missing-test-cuda.so")
+    ) {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 13);
+        let shape = vec![nxrt_ir::Dim::Symbolic(nxrt_ir::SymbolId(0))];
+        let x = graph.create_named_value("x", DataType::Float32, shape.clone());
+        let y = graph.create_named_value("y", DataType::Float32, shape.clone());
+        let z = graph.create_named_value("z", DataType::Float32, shape);
+        graph.add_input(x);
+        graph.add_output(y);
+        graph.add_output(z);
+        graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]));
+        graph.insert_node(Node::new(NodeId(1), "Relu", vec![Some(y)], vec![z]));
+        let session = InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .device(DevicePreference::Gpu { index: Some(7) })
+            .option("optimization", "none")
+            .build();
+        if case == Some("missing-test-cuda.so") {
+            let Err(error) = session else {
+                panic!("a missing explicitly requested CUDA plugin must not produce a CPU session");
+            };
+            assert!(error.to_string().contains(CUDA_EP_LIB_ENV), "{error}");
+            return Ok(());
+        }
+        let mut session = session?;
+        assert_eq!(
+            session
+                .graph()
+                .nodes()
+                .values()
+                .map(|node| node.op_type.as_str())
+                .collect::<Vec<_>>(),
+            ["NativePluginFused"]
+        );
+        let input = Tensor::from_f32(&[1], &[7.])?;
+        let outputs = session.run(&[("x", &input)])?;
+        assert_eq!(outputs[0].to_vec_f32(), [8.]);
+        assert_eq!(outputs[1].to_vec_f32(), [7.]);
+        return Ok(());
+    }
+
+    let directory = tempfile::tempdir()?;
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let library = directory.path().join("configured-test-cuda.so");
+    assert!(
+        Command::new("cc")
+            .args(["-shared", "-fPIC", "-DFIXTURE_CONFIGURED_CUDA", "-I"])
+            .arg(manifest.join("../nxrt-ort-sys/third_party/onnxruntime/include"))
+            .arg(manifest.join("tests/fixtures/plugin_device_profile.c"))
+            .arg("-o")
+            .arg(&library)
+            .status()?
+            .success()
+    );
+    for path in [library, directory.path().join("missing-test-cuda.so")] {
+        let result = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "default_cuda_selection_loads_a_configured_plugin_and_never_falls_back",
+            ])
+            .env(CUDA_EP_LIB_ENV, path)
+            .output()?;
+        assert!(
+            result.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    Ok(())
+}

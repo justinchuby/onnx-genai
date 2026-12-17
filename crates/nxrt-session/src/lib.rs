@@ -1785,9 +1785,25 @@ pub fn load_cuda_plugin_provider(
 fn cuda_execution_provider(
     index: u32,
 ) -> Result<std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>> {
-    let mut ep = nxrt_ep_cuda::CudaExecutionProvider::new(index)?;
-    nxrt_ep_api::ExecutionProvider::initialize(&mut ep, &Default::default())?;
-    Ok(std::sync::Arc::new(ep))
+    let cpu = executor::auto_detect_cpu_ep()?;
+    Ok(load_cuda_device_provider(index, None, None, cpu)?)
+}
+
+/// Open the default Native CUDA path as one strict Device plugin. An explicit
+/// CUDA request is never retried on the CPU and does not select staged
+/// partitions. The caller may use the resulting provider's resident API.
+pub fn load_cuda_device_provider(
+    ordinal: u32,
+    policy: Option<nxrt_ep_api::offload::DeviceOffloadPolicy>,
+    memory: Option<nxrt_ep_api::abi::GovernedDeviceMemory>,
+    cpu: std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>,
+) -> Result<std::sync::Arc<PluginExecutionProvider>> {
+    use plugin_interop::{CudaPluginFactoryHandle, PluginDeviceGeometry, StrictDevicePluginSpec};
+    let factory = CudaPluginFactoryHandle::open(ordinal, policy, memory)?;
+    let spec = StrictDevicePluginSpec::from_cuda_factory(factory, PluginDeviceGeometry::Automatic)?;
+    Ok(std::sync::Arc::new(PluginExecutionProvider::new(
+        spec, cpu,
+    )?))
 }
 
 #[cfg(not(feature = "cuda"))]

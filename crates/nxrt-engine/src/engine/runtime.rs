@@ -2241,7 +2241,14 @@ impl Engine {
         token_callback: Option<&mut GenerateTokenCallback<'_>>,
     ) -> anyhow::Result<GenerateResult> {
         #[cfg(feature = "native-backend")]
-        self.require_nonresident_decoder("stateless generation")?;
+        let resident_stateless = self
+            .native_session
+            .as_ref()
+            .is_some_and(|decoder| decoder.supports_resident_stateless());
+        #[cfg(feature = "native-backend")]
+        if !resident_stateless {
+            self.require_nonresident_decoder("stateless generation")?;
+        }
         let _decoded_text_control = crate::decoded_text_control::bind(control.as_ref());
         self.require_workflow_execution_admitted()?;
         #[cfg(feature = "native-backend")]
@@ -2284,7 +2291,7 @@ impl Engine {
             // session transaction. Merely specifying a mode (including None)
             // must not discard its owned target prefix; only an explicit cold
             // request chooses the full-prompt cold execution path.
-            if request.options.cold_start {
+            if request.options.cold_start && !resident_stateless {
                 return self.generate_native_cold_with_callback(
                     request,
                     tool_call_policy,

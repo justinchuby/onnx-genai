@@ -36,6 +36,8 @@ pub enum PluginDeviceGeometry {
     Static,
     /// The caller resolves each invocation's boundary symbols before submission.
     Symbolic,
+    /// Select static geometry for a concrete graph and explicit extents otherwise.
+    Automatic,
 }
 
 /// Effective Native execution profile. Staged Device always allows CPU fallback;
@@ -66,6 +68,18 @@ impl NativePluginProfile {
                 ..
             }
         )
+    }
+
+    /// Resolve automatic geometry from the graph actually passed to Compile.
+    pub fn requires_explicit_extents(&self, graph: &nxrt_ir::Graph) -> bool {
+        self.uses_symbolic_geometry()
+            || matches!(
+                self,
+                Self::StrictDevice {
+                    geometry: PluginDeviceGeometry::Automatic,
+                    ..
+                }
+            ) && super::device::has_symbolic_boundary(graph)
     }
 }
 

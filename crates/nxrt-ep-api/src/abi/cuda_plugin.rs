@@ -603,7 +603,11 @@ impl CudaPluginFactoryHandle {
         let options = PluginSessionOptions::new(
             cuda_plugin_pre_factory_pairs(ordinal, offload_policy)?
                 .into_iter()
-                .map(|(key, value)| (format!("nxrt.pre_factory.{key}"), value)),
+                .map(|(key, value)| (format!("nxrt.pre_factory.{key}"), value))
+                .chain([(
+                    "nxrt.pre_factory.cuda.device_owned_initializers".into(),
+                    "1".into(),
+                )]),
         )?
         .with_entry("session.disable_cpu_ep_fallback", "1")?;
         // SAFETY: the caller trusts the image for strict Device execution.

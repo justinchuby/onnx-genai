@@ -1099,7 +1099,7 @@ impl Kernel for PluginCompiledKernel {
         kernel_execution_context: crate::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
         if let Some(contract) = &self.shared.device_contract {
-            let contract = contract.static_partition()?;
+            let contract = contract.partition_for_host_bindings(inputs, outputs)?;
             if kernel_execution_context.resources().is_some()
                 || kernel_execution_context.workspace().is_some()
             {
@@ -1107,7 +1107,7 @@ impl Kernel for PluginCompiledKernel {
                     "this profile does not accept governed execution resources or borrowed scratch; use the Host profile for a governed session",
                 ));
             }
-            return super::device::execute(&self.shared, contract, inputs, outputs, |_| Ok(()));
+            return super::device::execute(&self.shared, &contract, inputs, outputs, |_| Ok(()));
         }
         let scratch = self
             .shared

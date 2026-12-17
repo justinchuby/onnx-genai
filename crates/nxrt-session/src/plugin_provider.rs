@@ -1193,7 +1193,7 @@ impl OptimizationPass for PluginFusionPass {
             } else {
                 &*graph
             };
-            let (claims, plan) = if spec.profile().uses_symbolic_geometry() {
+            let (claims, plan) = if spec.profile().requires_explicit_extents(plugin_graph) {
                 // SAFETY: the unsafe strict spec constructor requires this contract.
                 unsafe {
                     PluginExecutionPlan::compile_plan_with_explicit_device_extents_with_requirement(

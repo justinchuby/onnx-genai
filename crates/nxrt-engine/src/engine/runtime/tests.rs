@@ -365,11 +365,24 @@ fn exercise_resident_named_turn(engine: &mut Engine, growing: bool) -> anyhow::R
     let first = engine.generate_in_session(owner, request(7))?;
     assert_eq!(first.token_ids, [0]);
     assert_eq!(first.retained_cache_tokens, 1);
+    let supports_stateless = engine
+        .native_session
+        .as_ref()
+        .unwrap()
+        .supports_resident_stateless();
     for cold_start in [false, true] {
-        let mut stateless = request(1);
+        let mut stateless = request(7);
         stateless.options.cold_start = cold_start;
-        let error = engine.generate(stateless).unwrap_err();
-        assert!(format!("{error:#}").contains("does not support stateless generation"));
+        if supports_stateless {
+            let result = engine.generate(stateless)?;
+            assert_eq!(result.token_ids, [0]);
+            assert_eq!(result.retained_cache_tokens, 0);
+            assert_eq!(engine.native_active_session, Some(owner));
+            assert_eq!(engine.native_session.as_ref().unwrap().current_len(), 1);
+        } else {
+            let error = engine.generate(stateless).unwrap_err();
+            assert!(format!("{error:#}").contains("does not support stateless generation"));
+        }
         let error = engine
             .prefill(PrefillRequest {
                 prompt: vec![1].into(),

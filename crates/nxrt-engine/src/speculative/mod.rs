@@ -866,10 +866,10 @@ fn build_quantized_draft_lm_head(
     let provider: Arc<dyn nxrt_ep_api::ExecutionProvider> = match projection.device {
         DraftProjectionDevice::Cpu => Arc::clone(&cpu),
         #[cfg(feature = "native-cuda")]
-        DraftProjectionDevice::Cuda { index } => Arc::new(
-            nxrt_ep_cuda::CudaExecutionProvider::initialized(index)
-                .context("initialize CUDA EP for int4 draft LM-head projection")?,
-        ),
+        DraftProjectionDevice::Cuda { index } => {
+            nxrt_session::load_cuda_device_provider(index, None, None, cpu.clone())
+                .context("initialize the CUDA plugin for int4 draft LM-head projection")?
+        }
         #[cfg(not(feature = "native-cuda"))]
         DraftProjectionDevice::Cuda { .. } => anyhow::bail!(
             "int4 draft LM-head projection on CUDA requires the `native-cuda` feature"

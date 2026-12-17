@@ -2713,7 +2713,7 @@ impl Executor {
                     reason: report.to_string(),
                 });
             }
-            if require_cuda {
+            if require_cuda || exclusive {
                 return Err(SessionError::HeterogeneousPlacementRequired {
                     unsupported_nodes: report.to_string(),
                 });
