@@ -55,6 +55,7 @@ mod projection;
 mod stablelm;
 mod starcoder;
 mod starcoder2;
+mod wavtokenizer;
 use crate::models::dense as model;
 pub use crate::models::hybrid_causal::{HybridExportExtras, MAX_VERIFY_TRAJECTORY_STEPS};
 use crate::{MobiusError, Result};
@@ -259,6 +260,7 @@ enum ResolvedKind {
     Encoder(Box<crate::models::encoder::NonCausalEncoder>),
     Rwkv(Box<crate::models::rwkv::RwkvDecoder>),
     DsaMhc(Box<crate::models::dsa_mhc::DsaMhcDecoder>),
+    WavTokenizer(Box<crate::models::wavtokenizer::WavTokenizerDecoder>),
     Hybrid {
         facts: Box<qwen4exp_facts::Qwen4ExpDefinition>,
         module: Box<crate::models::hybrid::HybridBackbone>,
@@ -275,6 +277,7 @@ impl ResolvedDecoder {
             | ResolvedKind::Encoder(_)
             | ResolvedKind::Rwkv(_)
             | ResolvedKind::DsaMhc(_)
+            | ResolvedKind::WavTokenizer(_)
             | ResolvedKind::Hybrid { .. } => Vec::new(),
         };
         let mut requirements = std::collections::BTreeMap::new();
@@ -381,13 +384,22 @@ impl ResolvedDecoder {
         &self,
         limits: crate::builder::Limits,
     ) -> Result<crate::models::encoder::BuiltEncoderModel> {
+        self.build_encoder_with_source(onnx_genai_metadata::SequenceInputKind::TokenIds, limits)
+    }
+
+    /// Build a non-causal encoder accepting either `TokenIds` or conditioned `InputsEmbeds`.
+    pub fn build_encoder_with_source(
+        &self,
+        sequence_source: onnx_genai_metadata::SequenceInputKind,
+        limits: crate::builder::Limits,
+    ) -> Result<crate::models::encoder::BuiltEncoderModel> {
         let ResolvedKind::Encoder(enc) = &self.model else {
             return Err(MobiusError::InvalidArgument(
                 "build_encoder requires a resolved non-causal encoder or masked diffusion GGUF"
                     .into(),
             ));
         };
-        let mut built = enc.build(self.context_limit, limits)?;
+        let mut built = enc.build_with_source(sequence_source, self.context_limit, limits)?;
         self.stamp_graph_metadata(&mut built.graph);
         package_functions::package_gguf_functions(&mut built.graph)?;
         Ok(built)
@@ -430,6 +442,26 @@ impl ResolvedDecoder {
         }
     }
 
+    /// Build a `wavtokenizer-dec` audio-codec decoder graph with packaged `pkg.gguf` functions.
+    pub fn build_wavtokenizer(
+        &self,
+        limits: crate::builder::Limits,
+    ) -> Result<crate::models::wavtokenizer::BuiltWavTokenizerModel> {
+        let ResolvedKind::WavTokenizer(wt) = &self.model else {
+            return Err(MobiusError::InvalidArgument(
+                "build_wavtokenizer requires a resolved wavtokenizer-dec GGUF".into(),
+            ));
+        };
+        let mut built = wt.build(self.context_limit, limits)?;
+        self.stamp_graph_metadata(&mut built.graph);
+        package_functions::package_gguf_functions(&mut built.graph)?;
+        Ok(built)
+    }
+
+    pub fn is_wavtokenizer(&self) -> bool {
+        matches!(&self.model, ResolvedKind::WavTokenizer(_))
+    }
+
     pub fn source_context(&self) -> usize {
         match &self.model {
             ResolvedKind::Dense(module) => module.source_context(),
@@ -439,6 +471,7 @@ impl ResolvedDecoder {
             ResolvedKind::Encoder(module) => module.source_context(),
             ResolvedKind::Rwkv(module) => module.source_context(),
             ResolvedKind::DsaMhc(module) => module.source_context(),
+            ResolvedKind::WavTokenizer(module) => module.source_context(),
             ResolvedKind::Hybrid { facts, .. } => facts.geometry().context,
         }
     }
@@ -603,9 +636,9 @@ impl ResolvedDecoder {
             ResolvedKind::Lfm3(module) => module.build(task, limits, logits_indices_input),
             ResolvedKind::Rwkv(module) => module.build(task, limits, logits_indices_input),
             ResolvedKind::DsaMhc(module) => module.build(task, limits, logits_indices_input),
-            ResolvedKind::Encoder(_) => {
+            ResolvedKind::Encoder(_) | ResolvedKind::WavTokenizer(_) => {
                 return Err(MobiusError::InvalidArgument(
-                    "non-causal encoder / masked diffusion GGUF requires build_encoder() rather than the causal KV-cached decoder task".into(),
+                    "non-causal encoder / masked diffusion / wavtokenizer GGUF requires build_encoder() or build_wavtokenizer() rather than the causal KV-cached decoder task".into(),
                 ));
             }
             ResolvedKind::Hybrid {
@@ -889,6 +922,13 @@ fn resolve_header_topology(
         })
     };
     if let Some(GgufMetadataValue::String(arch)) = index.metadata.get("general.architecture")
+        && wavtokenizer::supports(arch)
+    {
+        return wrap(ResolvedKind::WavTokenizer(Box::new(wavtokenizer::resolve(
+            index, options,
+        )?)));
+    }
+    if let Some(GgufMetadataValue::String(arch)) = index.metadata.get("general.architecture")
         && dsa_mhc::supports(arch)
     {
         return wrap(ResolvedKind::DsaMhc(Box::new(dsa_mhc::resolve(
@@ -1115,6 +1155,11 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
         ("models/rwkv.rs", include_bytes!("../models/rwkv.rs")),
         ("gguf/dsa_mhc.rs", include_bytes!("dsa_mhc.rs")),
         ("models/dsa_mhc.rs", include_bytes!("../models/dsa_mhc.rs")),
+        ("gguf/wavtokenizer.rs", include_bytes!("wavtokenizer.rs")),
+        (
+            "models/wavtokenizer.rs",
+            include_bytes!("../models/wavtokenizer.rs"),
+        ),
         ("gguf/modern_dense.rs", include_bytes!("modern_dense.rs")),
         ("gguf/modern_hybrid.rs", include_bytes!("modern_hybrid.rs")),
         ("gguf/modern_moe.rs", include_bytes!("modern_moe.rs")),

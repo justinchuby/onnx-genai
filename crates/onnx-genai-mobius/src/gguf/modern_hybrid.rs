@@ -111,6 +111,27 @@ fn profile_for(arch: &str) -> Option<HybridProfile> {
             prefix: "bamba",
             ..base
         },
+        "plamo2" => HybridProfile {
+            prefix: "plamo2",
+            ..base
+        },
+        "zaya1" => HybridProfile {
+            prefix: "zaya1",
+            ..base
+        },
+        "clover_moe" => HybridProfile {
+            prefix: "clover_moe",
+            ..base
+        },
+        "clef" => HybridProfile {
+            prefix: "clef",
+            ..base
+        },
+        "zonos3" => HybridProfile {
+            prefix: "zonos3",
+            rotary_layout: RotaryLayout::AdjacentPairs,
+            ..base
+        },
         _ => return None,
     })
 }

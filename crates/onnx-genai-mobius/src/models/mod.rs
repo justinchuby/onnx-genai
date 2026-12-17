@@ -22,3 +22,4 @@ pub(crate) mod lfm3;
 pub mod rwkv;
 pub mod sequential_hybrid;
 mod state_ports;
+pub mod wavtokenizer;
