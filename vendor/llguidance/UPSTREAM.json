@@ -110,7 +110,7 @@
   },
   "maintained_package": {
     "name": "nxrt-llguidance",
-    "version": "0.1.0-dev.6",
+    "version": "0.1.0-dev.7",
     "edition": "2021"
   },
   "maintained_file_sha256": {

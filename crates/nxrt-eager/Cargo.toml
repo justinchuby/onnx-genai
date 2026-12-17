@@ -11,7 +11,7 @@ categories = ["science", "algorithms"]
 [dependencies]
 nxrt-memory-api = { workspace = true }
 nxrt-ir = { workspace = true }
-nxrt-ep-api = { path = "../nxrt-ep-api", version = "=0.1.0-dev.6", default-features = false }
+nxrt-ep-api = { path = "../nxrt-ep-api", version = "=0.1.0-dev.7", default-features = false }
 nxrt-ep-cpu = { workspace = true }
 nxrt-shape-inference = { workspace = true }
 thiserror = { workspace = true }

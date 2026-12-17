@@ -2466,7 +2466,7 @@ checksum = "830b246a0e5f20af87141b25c173cd1b609bd7779a4617d6ec582abaf90870f3"
 
 [[package]]
 name = "nxrt"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "anyhow",
  "nxrt-comfyui-config",
@@ -2482,7 +2482,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-bench"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "anyhow",
  "clap",
@@ -2510,7 +2510,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-capi"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "nxrt-ep-api",
  "nxrt-ir",
@@ -2521,7 +2521,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-cli"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "anyhow",
  "clap",
@@ -2547,7 +2547,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-comfyui-config"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "nxrt-metadata",
  "serde",
@@ -2558,7 +2558,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-comm"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "async-trait",
  "half",
@@ -2568,7 +2568,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-cost-model"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "nxrt-ir",
  "serde",
@@ -2578,7 +2578,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-cpuinfo"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "bindgen",
  "cc",
@@ -2588,7 +2588,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-cuda-memory"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "cudarc",
  "nxrt-memory-api",
@@ -2600,15 +2600,15 @@ dependencies = [
 
 [[package]]
 name = "nxrt-cuda-version-guard"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 
 [[package]]
 name = "nxrt-dlpack"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 
 [[package]]
 name = "nxrt-eager"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "nxrt-ep-api",
  "nxrt-ep-cpu",
@@ -2622,7 +2622,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-einsum-conformance"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "half",
  "serde",
@@ -2633,7 +2633,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-engine"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2685,7 +2685,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-ep-api"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "getrandom 0.3.4",
  "libloading 0.8.9",
@@ -2702,7 +2702,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-ep-cpu"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "atomic-wait",
  "cc",
@@ -2732,7 +2732,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-ep-cpu-plugin"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "libloading 0.8.9",
  "nxrt-ep-api",
@@ -2751,7 +2751,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-ep-cuda"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "arc-swap",
  "cudarc",
@@ -2777,7 +2777,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-ep-cuda-plugin"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "libloading 0.8.9",
  "nxrt-cuda-memory",
@@ -2792,7 +2792,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-ep-drift-plugin"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "anyhow",
  "half",
@@ -2820,7 +2820,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-ep-ops"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "nxrt-ep-api",
  "nxrt-ir",
@@ -2828,7 +2828,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-ep-plugin"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "libc",
  "libloading 0.8.9",
@@ -2849,7 +2849,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-ep-qnn"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "half",
  "libloading 0.8.9",
@@ -2870,7 +2870,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-ep-shared-mock-plugin"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "libloading 0.8.9",
  "nxrt-ep-api",
@@ -2886,7 +2886,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-fancy-regex"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "bit-set",
  "fancy-regex 0.17.0",
@@ -2899,7 +2899,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-genai-capi"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "anyhow",
  "nxrt-engine",
@@ -2907,14 +2907,14 @@ dependencies = [
 
 [[package]]
 name = "nxrt-hostmon"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "nxrt-ir"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "nxrt-einsum-conformance",
  "prost",
@@ -2925,7 +2925,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-kv"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "async-trait",
  "cap-std",
@@ -2940,7 +2940,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-llguidance"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "anyhow",
  "cbindgen",
@@ -2960,7 +2960,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-loader"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "memmap2",
  "nxrt-einsum-conformance",
@@ -2979,7 +2979,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-memory"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "nxrt-ir",
  "thiserror 2.0.21",
@@ -2987,18 +2987,18 @@ dependencies = [
 
 [[package]]
 name = "nxrt-memory-abi"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 
 [[package]]
 name = "nxrt-memory-api"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "nxrt-memory-governor"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "criterion 0.5.1",
  "nxrt-memory-api",
@@ -3007,7 +3007,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-memory-host"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "libloading 0.8.9",
  "nxrt-memory-abi",
@@ -3019,14 +3019,14 @@ dependencies = [
 
 [[package]]
 name = "nxrt-memory-testplugin"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "nxrt-memory-abi",
 ]
 
 [[package]]
 name = "nxrt-metadata"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "jsonschema 0.48.5",
  "schemars",
@@ -3041,7 +3041,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-minijinja"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "indexmap",
  "insta",
@@ -3059,7 +3059,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-minijinja-contrib"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "chrono",
  "insta",
@@ -3072,11 +3072,11 @@ dependencies = [
 
 [[package]]
 name = "nxrt-mldrift-sys"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 
 [[package]]
 name = "nxrt-mobius"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "half",
  "nxrt-ep-cpu",
@@ -3099,7 +3099,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-model-io"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "half",
  "libloading 0.8.9",
@@ -3124,11 +3124,11 @@ dependencies = [
 
 [[package]]
 name = "nxrt-operator-selection"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 
 [[package]]
 name = "nxrt-optimizer"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "nxrt-ir",
  "nxrt-loader",
@@ -3138,7 +3138,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-ort"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "cudarc",
  "half",
@@ -3166,7 +3166,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-ort-sys"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "bindgen",
  "libloading 0.8.9",
@@ -3176,7 +3176,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-ort-testkit"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "libloading 0.8.9",
  "nxrt-ir",
@@ -3185,14 +3185,14 @@ dependencies = [
 
 [[package]]
 name = "nxrt-paged-attention-conformance"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "nxrt-preprocess"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "anyhow",
  "hound",
@@ -3211,7 +3211,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-protocol-trace"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -3219,7 +3219,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-python"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "nxrt-dlpack",
  "nxrt-eager",
@@ -3234,11 +3234,11 @@ dependencies = [
 
 [[package]]
 name = "nxrt-qnn-sys"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 
 [[package]]
 name = "nxrt-quantization"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "half",
  "nxrt-ir",
@@ -3247,7 +3247,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-regex-automata"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -3263,7 +3263,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-router"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "anyhow",
  "axum",
@@ -3287,11 +3287,11 @@ dependencies = [
 
 [[package]]
 name = "nxrt-runtime-config"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 
 [[package]]
 name = "nxrt-scheduler"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "nxrt-kv",
  "nxrt-memory-api",
@@ -3304,7 +3304,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-server"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "anyhow",
  "axum",
@@ -3356,7 +3356,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-session"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "cudarc",
  "half",
@@ -3388,7 +3388,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-shape-inference"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "half",
  "nxrt-einsum-conformance",
@@ -3398,7 +3398,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-symphonia-isomp4"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "log",
  "nxrt-symphonia-mkv",
@@ -3409,7 +3409,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-symphonia-mkv"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "lazy_static",
  "log",
@@ -3419,7 +3419,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-symphonia-ogg"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "log",
  "symphonia-common",
@@ -3429,7 +3429,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-tokenizers"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "ahash",
  "assert_approx_eq",
@@ -3468,7 +3468,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-toktrie-hf-tokenizers"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "anyhow",
  "log",
@@ -3481,7 +3481,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-tracer"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "ittapi",
  "libc",
@@ -3495,7 +3495,7 @@ dependencies = [
 
 [[package]]
 name = "nxrt-virtual-memory"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "libc",
  "nxrt-memory-api",
@@ -3564,7 +3564,7 @@ dependencies = [
 
 [[package]]
 name = "onnx-model-package"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "indexmap",
  "serde",
@@ -3574,7 +3574,7 @@ dependencies = [
 
 [[package]]
 name = "onnx-std"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "nxrt-ir",
  "nxrt-loader",
@@ -3589,7 +3589,7 @@ dependencies = [
 
 [[package]]
 name = "onnx-std-python"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "nxrt-loader",
  "onnx-std",
@@ -3598,7 +3598,7 @@ dependencies = [
 
 [[package]]
 name = "onnx-torch-importer"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "clap",
  "flate2",
@@ -6333,7 +6333,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 dependencies = [
  "anyhow",
  "clap",

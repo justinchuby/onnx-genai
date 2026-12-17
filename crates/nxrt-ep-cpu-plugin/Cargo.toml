@@ -32,7 +32,7 @@ einsum_concurrency_probe = ["nxrt-ep-cpu/einsum_concurrency_probe"]
 nxrt-ep-api = { workspace = true }
 nxrt-session = { workspace = true }
 nxrt-ep-cpu = { workspace = true }
-nxrt-ep-plugin = { path = "../nxrt-ep-plugin", version = "=0.1.0-dev.6" }
+nxrt-ep-plugin = { path = "../nxrt-ep-plugin", version = "=0.1.0-dev.7" }
 
 [dev-dependencies]
 nxrt-loader = { workspace = true }
@@ -40,7 +40,7 @@ nxrt-shape-inference = { workspace = true }
 nxrt-ort-testkit = { workspace = true }
 libloading = { workspace = true }
 nxrt-ort-sys = { workspace = true }
-nxrt-ep-plugin = { path = "../nxrt-ep-plugin", version = "=0.1.0-dev.6", features = ["testutil"] }
+nxrt-ep-plugin = { path = "../nxrt-ep-plugin", version = "=0.1.0-dev.7", features = ["testutil"] }
 nxrt-ep-cpu = { workspace = true }
 nxrt-ir = { workspace = true }
 onnx-std = { workspace = true }

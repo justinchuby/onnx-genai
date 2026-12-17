@@ -149,7 +149,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.1.0-dev.6"
+version = "0.1.0-dev.7"
 edition = "2024"
 license = "MIT"
 authors = ["Justin Chu"]
@@ -204,69 +204,69 @@ uninlined_format_args = "warn"
 chunks_exact_to_as_chunks = "allow"
 
 [workspace.dependencies]
-nxrt-model-io = { path = "crates/nxrt-model-io", version = "=0.1.0-dev.6" }
-minijinja = { package = "nxrt-minijinja", path = "crates/nxrt-minijinja", version = "=0.1.0-dev.6" }
-minijinja-contrib = { package = "nxrt-minijinja-contrib", path = "crates/nxrt-minijinja-contrib", version = "=0.1.0-dev.6" }
-nxrt-llguidance = { path = "vendor/llguidance", version = "=0.1.0-dev.6" }
+nxrt-model-io = { path = "crates/nxrt-model-io", version = "=0.1.0-dev.7" }
+minijinja = { package = "nxrt-minijinja", path = "crates/nxrt-minijinja", version = "=0.1.0-dev.7" }
+minijinja-contrib = { package = "nxrt-minijinja-contrib", path = "crates/nxrt-minijinja-contrib", version = "=0.1.0-dev.7" }
+nxrt-llguidance = { path = "vendor/llguidance", version = "=0.1.0-dev.7" }
 # Internal crates
-nxrt = { path = "crates/nxrt", version = "=0.1.0-dev.6" }
-nxrt-preprocess = { path = "crates/nxrt-preprocess", version = "=0.1.0-dev.6" }
-nxrt-symphonia-isomp4 = { path = "crates/nxrt-symphonia-isomp4", version = "=0.1.0-dev.6" }
-nxrt-symphonia-ogg = { path = "crates/nxrt-symphonia-ogg", version = "=0.1.0-dev.6" }
-nxrt-symphonia-mkv = { path = "crates/nxrt-symphonia-mkv", version = "=0.1.0-dev.6" }
-nxrt-metadata = { path = "crates/nxrt-metadata", version = "=0.1.0-dev.6" }
-nxrt-mobius = { path = "crates/nxrt-mobius", version = "=0.1.0-dev.6" }
-nxrt-comfyui-config = { path = "crates/nxrt-comfyui-config", version = "=0.1.0-dev.6" }
-nxrt-runtime-config = { path = "crates/nxrt-runtime-config", version = "=0.1.0-dev.6" }
-nxrt-kv = { path = "crates/nxrt-kv", version = "=0.1.0-dev.6" }
-nxrt-scheduler = { path = "crates/nxrt-scheduler", version = "=0.1.0-dev.6" }
-nxrt-engine = { path = "crates/nxrt-engine", version = "=0.1.0-dev.6" }
-nxrt-ort = { path = "crates/nxrt-ort", version = "=0.1.0-dev.6" }
-nxrt-ort-sys = { path = "crates/nxrt-ort-sys", version = "=0.1.0-dev.6" }
-nxrt-genai-capi = { path = "crates/nxrt-genai-capi", version = "=0.1.0-dev.6" }
-nxrt-server = { path = "crates/nxrt-server", version = "=0.1.0-dev.6" }
+nxrt = { path = "crates/nxrt", version = "=0.1.0-dev.7" }
+nxrt-preprocess = { path = "crates/nxrt-preprocess", version = "=0.1.0-dev.7" }
+nxrt-symphonia-isomp4 = { path = "crates/nxrt-symphonia-isomp4", version = "=0.1.0-dev.7" }
+nxrt-symphonia-ogg = { path = "crates/nxrt-symphonia-ogg", version = "=0.1.0-dev.7" }
+nxrt-symphonia-mkv = { path = "crates/nxrt-symphonia-mkv", version = "=0.1.0-dev.7" }
+nxrt-metadata = { path = "crates/nxrt-metadata", version = "=0.1.0-dev.7" }
+nxrt-mobius = { path = "crates/nxrt-mobius", version = "=0.1.0-dev.7" }
+nxrt-comfyui-config = { path = "crates/nxrt-comfyui-config", version = "=0.1.0-dev.7" }
+nxrt-runtime-config = { path = "crates/nxrt-runtime-config", version = "=0.1.0-dev.7" }
+nxrt-kv = { path = "crates/nxrt-kv", version = "=0.1.0-dev.7" }
+nxrt-scheduler = { path = "crates/nxrt-scheduler", version = "=0.1.0-dev.7" }
+nxrt-engine = { path = "crates/nxrt-engine", version = "=0.1.0-dev.7" }
+nxrt-ort = { path = "crates/nxrt-ort", version = "=0.1.0-dev.7" }
+nxrt-ort-sys = { path = "crates/nxrt-ort-sys", version = "=0.1.0-dev.7" }
+nxrt-genai-capi = { path = "crates/nxrt-genai-capi", version = "=0.1.0-dev.7" }
+nxrt-server = { path = "crates/nxrt-server", version = "=0.1.0-dev.7" }
 # ORT 2.0 runtime layer (new)
-nxrt-ir = { path = "crates/nxrt-ir", version = "=0.1.0-dev.6" }
-nxrt-einsum-conformance = { path = "crates/nxrt-einsum-conformance", version = "=0.1.0-dev.6" }
-nxrt-memory = { path = "crates/nxrt-memory", version = "=0.1.0-dev.6" }
-nxrt-virtual-memory = { path = "crates/nxrt-virtual-memory", version = "=0.1.0-dev.6" }
-nxrt-cuda-memory = { path = "crates/nxrt-cuda-memory", version = "=0.1.0-dev.6" }
-nxrt-memory-api = { path = "crates/nxrt-memory-api", version = "=0.1.0-dev.6" }
-nxrt-memory-governor = { path = "crates/nxrt-memory-governor", version = "=0.1.0-dev.6" }
-nxrt-cpuinfo = { path = "crates/nxrt-cpuinfo", version = "=0.1.0-dev.6" }
-nxrt-hostmon = { path = "crates/nxrt-hostmon", version = "=0.1.0-dev.6" }
-nxrt-loader = { path = "crates/nxrt-loader", version = "=0.1.0-dev.6" }
-onnx-model-package = { path = "crates/onnx-model-package", version = "=0.1.0-dev.6" }
-onnx-torch-importer = { path = "crates/onnx-torch-importer", version = "=0.1.0-dev.6" }
-nxrt-shape-inference = { path = "crates/nxrt-shape-inference", version = "=0.1.0-dev.6" }
-nxrt-optimizer = { path = "crates/nxrt-optimizer", version = "=0.1.0-dev.6" }
-nxrt-quantization = { path = "crates/nxrt-quantization", version = "=0.1.0-dev.6" }
-nxrt-ep-api = { path = "crates/nxrt-ep-api", version = "=0.1.0-dev.6" }
-nxrt-ep-ops = { path = "crates/nxrt-ep-ops", version = "=0.1.0-dev.6" }
-nxrt-ep-cpu = { path = "crates/nxrt-ep-cpu", version = "=0.1.0-dev.6" }
-nxrt-operator-selection = { path = "crates/nxrt-operator-selection", version = "=0.1.0-dev.6" }
-nxrt-ep-cuda = { path = "crates/nxrt-ep-cuda", version = "=0.1.0-dev.6" }
-nxrt-qnn-sys = { path = "crates/nxrt-qnn-sys", version = "=0.1.0-dev.6" }
-nxrt-ep-qnn = { path = "crates/nxrt-ep-qnn", version = "=0.1.0-dev.6" }
-nxrt-cost-model = { path = "crates/nxrt-cost-model", version = "=0.1.0-dev.6" }
-nxrt-eager = { path = "crates/nxrt-eager", version = "=0.1.0-dev.6" }
-nxrt-session = { path = "crates/nxrt-session", version = "=0.1.0-dev.6" }
-nxrt-capi = { path = "crates/nxrt-capi", version = "=0.1.0-dev.6" }
-nxrt-tracer = { path = "crates/nxrt-tracer", version = "=0.1.0-dev.6" }
-nxrt-dlpack = { path = "crates/nxrt-dlpack", version = "=0.1.0-dev.6" }
-nxrt-protocol-trace = { path = "crates/nxrt-protocol-trace", version = "=0.1.0-dev.6" }
-nxrt-comm = { path = "crates/nxrt-comm", version = "=0.1.0-dev.6" }
+nxrt-ir = { path = "crates/nxrt-ir", version = "=0.1.0-dev.7" }
+nxrt-einsum-conformance = { path = "crates/nxrt-einsum-conformance", version = "=0.1.0-dev.7" }
+nxrt-memory = { path = "crates/nxrt-memory", version = "=0.1.0-dev.7" }
+nxrt-virtual-memory = { path = "crates/nxrt-virtual-memory", version = "=0.1.0-dev.7" }
+nxrt-cuda-memory = { path = "crates/nxrt-cuda-memory", version = "=0.1.0-dev.7" }
+nxrt-memory-api = { path = "crates/nxrt-memory-api", version = "=0.1.0-dev.7" }
+nxrt-memory-governor = { path = "crates/nxrt-memory-governor", version = "=0.1.0-dev.7" }
+nxrt-cpuinfo = { path = "crates/nxrt-cpuinfo", version = "=0.1.0-dev.7" }
+nxrt-hostmon = { path = "crates/nxrt-hostmon", version = "=0.1.0-dev.7" }
+nxrt-loader = { path = "crates/nxrt-loader", version = "=0.1.0-dev.7" }
+onnx-model-package = { path = "crates/onnx-model-package", version = "=0.1.0-dev.7" }
+onnx-torch-importer = { path = "crates/onnx-torch-importer", version = "=0.1.0-dev.7" }
+nxrt-shape-inference = { path = "crates/nxrt-shape-inference", version = "=0.1.0-dev.7" }
+nxrt-optimizer = { path = "crates/nxrt-optimizer", version = "=0.1.0-dev.7" }
+nxrt-quantization = { path = "crates/nxrt-quantization", version = "=0.1.0-dev.7" }
+nxrt-ep-api = { path = "crates/nxrt-ep-api", version = "=0.1.0-dev.7" }
+nxrt-ep-ops = { path = "crates/nxrt-ep-ops", version = "=0.1.0-dev.7" }
+nxrt-ep-cpu = { path = "crates/nxrt-ep-cpu", version = "=0.1.0-dev.7" }
+nxrt-operator-selection = { path = "crates/nxrt-operator-selection", version = "=0.1.0-dev.7" }
+nxrt-ep-cuda = { path = "crates/nxrt-ep-cuda", version = "=0.1.0-dev.7" }
+nxrt-qnn-sys = { path = "crates/nxrt-qnn-sys", version = "=0.1.0-dev.7" }
+nxrt-ep-qnn = { path = "crates/nxrt-ep-qnn", version = "=0.1.0-dev.7" }
+nxrt-cost-model = { path = "crates/nxrt-cost-model", version = "=0.1.0-dev.7" }
+nxrt-eager = { path = "crates/nxrt-eager", version = "=0.1.0-dev.7" }
+nxrt-session = { path = "crates/nxrt-session", version = "=0.1.0-dev.7" }
+nxrt-capi = { path = "crates/nxrt-capi", version = "=0.1.0-dev.7" }
+nxrt-tracer = { path = "crates/nxrt-tracer", version = "=0.1.0-dev.7" }
+nxrt-dlpack = { path = "crates/nxrt-dlpack", version = "=0.1.0-dev.7" }
+nxrt-protocol-trace = { path = "crates/nxrt-protocol-trace", version = "=0.1.0-dev.7" }
+nxrt-comm = { path = "crates/nxrt-comm", version = "=0.1.0-dev.7" }
 
 # onnx-std standard library (new — see docs/architecture/ONNX_RS.md)
-onnx-std = { path = "crates/onnx-std", version = "=0.1.0-dev.6" }
+onnx-std = { path = "crates/onnx-std", version = "=0.1.0-dev.7" }
 
-nxrt-ep-plugin = { path = "crates/nxrt-ep-plugin", version = "=0.1.0-dev.6" }
-nxrt-ep-cpu-plugin = { path = "crates/nxrt-ep-cpu-plugin", version = "=0.1.0-dev.6" }
-nxrt-ep-cuda-plugin = { path = "crates/nxrt-ep-cuda-plugin", version = "=0.1.0-dev.6" }
+nxrt-ep-plugin = { path = "crates/nxrt-ep-plugin", version = "=0.1.0-dev.7" }
+nxrt-ep-cpu-plugin = { path = "crates/nxrt-ep-cpu-plugin", version = "=0.1.0-dev.7" }
+nxrt-ep-cuda-plugin = { path = "crates/nxrt-ep-cuda-plugin", version = "=0.1.0-dev.7" }
 
 # Dynamic memory-plugin ABI (nxmem)
-nxrt-memory-abi = { path = "crates/nxrt-memory-abi", version = "=0.1.0-dev.6" }
-nxrt-memory-host = { path = "crates/nxrt-memory-host", version = "=0.1.0-dev.6" }
+nxrt-memory-abi = { path = "crates/nxrt-memory-abi", version = "=0.1.0-dev.7" }
+nxrt-memory-host = { path = "crates/nxrt-memory-host", version = "=0.1.0-dev.7" }
 nxrt-memory-testplugin = { path = "crates/nxrt-memory-testplugin" }
 
 # Test-only helper crate (publish = false, no version pin needed).
@@ -275,9 +275,9 @@ nxrt-ort-testkit = { path = "crates/nxrt-ort-testkit" }
 # External
 # Production tokenizer, grammar adapter and matcher use one private source/type
 # authority. Registry aliases used by tests remain independent canonical oracles.
-tokenizers = { package = "nxrt-tokenizers", path = "crates/nxrt-tokenizers", version = "=0.1.0-dev.6", default-features = false, features = ["fancy-regex"] }
-toktrie_hf_tokenizers = { package = "nxrt-toktrie-hf-tokenizers", path = "crates/nxrt-toktrie-hf-tokenizers", version = "=0.1.0-dev.6" }
-regex-automata = { package = "nxrt-regex-automata", path = "crates/nxrt-regex-automata", version = "=0.1.0-dev.6" }
+tokenizers = { package = "nxrt-tokenizers", path = "crates/nxrt-tokenizers", version = "=0.1.0-dev.7", default-features = false, features = ["fancy-regex"] }
+toktrie_hf_tokenizers = { package = "nxrt-toktrie-hf-tokenizers", path = "crates/nxrt-toktrie-hf-tokenizers", version = "=0.1.0-dev.7" }
+regex-automata = { package = "nxrt-regex-automata", path = "crates/nxrt-regex-automata", version = "=0.1.0-dev.7" }
 
 tokio = { version = "1.53.3", features = ["full"] }
 tokio-stream = "0.1"

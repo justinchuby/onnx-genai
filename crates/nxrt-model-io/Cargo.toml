@@ -14,7 +14,7 @@ onnx-model-package = { workspace = true }
 onnx-std = { workspace = true }
 nxrt-ir = { workspace = true }
 libloading = { workspace = true, optional = true }
-nxrt-cuda-version-guard = { path = "../nxrt-cuda-version-guard", version = "=0.1.0-dev.6", optional = true }
+nxrt-cuda-version-guard = { path = "../nxrt-cuda-version-guard", version = "=0.1.0-dev.7", optional = true }
 half = { workspace = true, features = ["use-intrinsics"] }
 minijinja = { workspace = true, features = ["json", "preserve_order", "fuel", "serde", "unstable_machinery"] }
 minijinja-contrib = { workspace = true, features = ["pycompat"] }

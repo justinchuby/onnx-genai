@@ -95,7 +95,7 @@ default-features = false
 [dependencies.minijinja]
 package = "nxrt-minijinja"
 path = "../nxrt-minijinja"
-version = "=0.1.0-dev.6"
+version = "=0.1.0-dev.7"
 default-features = false
 
 [dependencies.textwrap]
@@ -131,7 +131,7 @@ default-features = false
 [dev-dependencies.minijinja]
 package = "nxrt-minijinja"
 path = "../nxrt-minijinja"
-version = "=0.1.0-dev.6"
+version = "=0.1.0-dev.7"
 features = [
     "serde",
     "fuel",

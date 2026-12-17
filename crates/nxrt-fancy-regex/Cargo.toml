@@ -27,7 +27,7 @@ variable-lookbehinds = []
 [dependencies.regex-automata]
 package = "nxrt-regex-automata"
 path = "../nxrt-regex-automata"
-version = "=0.1.0-dev.6"
+version = "=0.1.0-dev.7"
 default-features = false
 features = ["alloc", "syntax", "meta", "nfa", "dfa", "hybrid"]
 

@@ -12,7 +12,7 @@ crate-type = ["cdylib", "lib"]
 
 [dependencies]
 nxrt-ep-api = { workspace = true }
-nxrt-ep-plugin = { path = "../nxrt-ep-plugin", version = "=0.1.0-dev.6" }
+nxrt-ep-plugin = { path = "../nxrt-ep-plugin", version = "=0.1.0-dev.7" }
 nxrt-ir = { workspace = true }
 nxrt-memory-governor = { workspace = true }
 

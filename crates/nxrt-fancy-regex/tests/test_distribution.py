@@ -44,7 +44,8 @@ class DistributionTests(unittest.TestCase):
     def test_registry_path_removal_cannot_redirect_version_features_or_source(self):
         original=(ROOT/"Cargo.toml").read_bytes()
         normalized=original.replace(b"version.workspace = true",b'version = "0.1.0-dev.6"').replace(b'path = "../nxrt-regex-automata"\n',b"")
-        for old,new in [(b'package = "nxrt-regex-automata"',b'package = "regex-automata"'),(b'version = "=0.1.0-dev.6"',b'version = "=0.1.0-dev.5"'),(b'"hybrid"',b'"changed-hybrid"'),(b'default-features = false',b'default-features = true')]:
+        matcher_version_pin = next(line for line in normalized.splitlines() if line.startswith(b'version = "=0.1.0-dev.'))
+        for old,new in [(b'package = "nxrt-regex-automata"',b'package = "regex-automata"'),(matcher_version_pin,b'version = "=0.0.0"'),(b'"hybrid"',b'"changed-hybrid"'),(b'default-features = false',b'default-features = true')]:
             with self.subTest(old=old):
                 changed=normalized.replace(old,new,1)
                 self.assertNotEqual(changed,normalized)

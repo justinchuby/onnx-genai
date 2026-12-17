@@ -52,7 +52,7 @@ nxrt-model-io = { workspace = true }
 nxrt-memory-api = { workspace = true }
 half = { workspace = true, features = ["use-intrinsics"] }
 nxrt-memory-governor = { workspace = true }
-nxrt-cuda-memory = { path = "../nxrt-cuda-memory", version = "=0.1.0-dev.6", optional = true, default-features = false }
+nxrt-cuda-memory = { path = "../nxrt-cuda-memory", version = "=0.1.0-dev.7", optional = true, default-features = false }
 libloading = { workspace = true, optional = true }
 # Only compiled under the `cuda` feature. `dynamic-loading` dlopen's the driver
 # (nvcuda) and NVRTC at runtime, so `cargo build` needs no CUDA toolkit. We use

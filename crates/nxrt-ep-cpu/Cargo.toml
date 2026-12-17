@@ -42,7 +42,7 @@ tracing = ["dep:nxrt-tracer", "dep:tracing-crate"]
 [dependencies]
 nxrt-memory-api = { workspace = true }
 nxrt-ir = { workspace = true }
-nxrt-ep-api = { path = "../nxrt-ep-api", version = "=0.1.0-dev.6", default-features = false }
+nxrt-ep-api = { path = "../nxrt-ep-api", version = "=0.1.0-dev.7", default-features = false }
 nxrt-ep-ops = { workspace = true }
 nxrt-memory-governor = { workspace = true }
 nxrt-optimizer = { workspace = true }
@@ -83,7 +83,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-nxrt-ep-api = { path = "../nxrt-ep-api", version = "=0.1.0-dev.6", features = ["ort-bridge"] }
+nxrt-ep-api = { path = "../nxrt-ep-api", version = "=0.1.0-dev.7", features = ["ort-bridge"] }
 nxrt-loader = { workspace = true }
 nxrt-quantization = { workspace = true, features = ["test-conformance"] }
 criterion = "0.5"
