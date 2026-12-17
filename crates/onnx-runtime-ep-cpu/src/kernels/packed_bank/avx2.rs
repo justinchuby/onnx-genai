@@ -1,130 +1,133 @@
-//! Eight-row AVX2 (plus four-row 128-bit remainder) encoded-bank projection.
+//! Encoded-bank x86/x86_64 SIMD projections.
 //!
-//! SIMD lanes correspond strictly to independent output rows sharing one
-//! sequential `K` traversal — never partial-`K` horizontal reductions:
-//! 1. The accumulator is initialized once outside the block loop so block
-//!    boundaries never regroup floating-point additions.
-//! 2. Products and additions use separate `_mm256_mul_ps` + `_mm256_add_ps`
-//!    (`_mm_mul_ps` + `_mm_add_ps` on the 4-row tail) rather than FMA, matching
-//!    `Bank::dot` (`sum += a * weight`) to 0 ULP across every input and block width.
-use super::Bank;
+//! - The generic 8-row AVX2 / 4-row SSE path maps SIMD lanes strictly to
+//!   independent output rows sharing one sequential `K` traversal without FMA,
+//!   matching `Bank::dot` (`sum += a * weight`) to 0 ULP across every input and
+//!   block width.
+//! - The `Format::Mxfp4` fast path decodes E2M1 nibbles via `vpshufb` and uses
+//!   factored intra-block FMA (`scale * dot(x, E2M1_DOUBLED)`) for normal
+//!   exponents (`2..=252`) and safe activations, recomputing any row that hits
+//!   an extreme exponent (`exp ∉ 2..=252`) or non-finite intermediate via
+//!   exact canonical `Bank::dot`.
+use super::{Bank, E2M1_DOUBLED, e8m0_normal_half_scale, mxfp4_safe_max_exp};
 use onnx_runtime_ir::dequantize_packed::Format;
 #[cfg(target_arch = "x86")]
 use std::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
-/// Exact E2M1 codebook multiplied by 2 so every value fits in signed `i8` for
-/// 1-cycle `vpshufb` decoding (`decode_e2m1(code) * 2.0`).
-const E2M1_DOUBLED: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
-
-#[inline(always)]
-fn e8m0_half_scale(exponent: u8) -> f32 {
-    match exponent {
-        0 => f32::from_bits(0x0020_0000),
-        1 => f32::from_bits(0x0040_0000),
-        0xff => f32::NAN,
-        _ => f32::from_bits(u32::from(exponent - 1) << 23),
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn project_mxfp4_avx512_tile<const ROWS: usize>(
+    bank: &Bank<'_>,
+    first: usize,
+    row: usize,
+    blocks: usize,
+    row_stride: usize,
+    max_safe_exp: u8,
+    lut: __m128i,
+    mask_lo: __m128i,
+    input: &[f32],
+    output: &mut [f32],
+) {
+    const QK: usize = 32;
+    const BB: usize = 17;
+    let data_ptr = bank.data.as_ptr();
+    let x_ptr = input.as_ptr();
+    let mut acc = [_mm512_setzero_ps(); ROWS];
+    let mut fallback_mask = 0u32;
+    let row_ptrs: [*const u8; ROWS] =
+        std::array::from_fn(|r| unsafe { data_ptr.add((first + row + r) * row_stride) });
+    for b in 0..blocks {
+        let x_lo = unsafe { _mm512_loadu_ps(x_ptr.add(b * QK)) };
+        let x_hi = unsafe { _mm512_loadu_ps(x_ptr.add(b * QK + 16)) };
+        let boff = b * BB;
+        for r in 0..ROWS {
+            if (fallback_mask & (1 << r)) != 0 {
+                continue;
+            }
+            let bp = unsafe { row_ptrs[r].add(boff) };
+            let exp = unsafe { *bp };
+            if exp < 2 || exp > max_safe_exp {
+                fallback_mask |= 1 << r;
+                continue;
+            }
+            let raw = unsafe { _mm_loadu_si128(bp.add(1).cast()) };
+            let lo_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(raw, mask_lo));
+            let hi_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16::<4>(raw), mask_lo));
+            let w_lo = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo_i8));
+            let w_hi = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi_i8));
+            let dot = _mm512_fmadd_ps(x_hi, w_hi, _mm512_mul_ps(x_lo, w_lo));
+            let scale = _mm512_set1_ps(e8m0_normal_half_scale(exp));
+            acc[r] = _mm512_fmadd_ps(scale, dot, acc[r]);
+        }
     }
-}
-
-/// Cold-path exact scalar dot for a single 32-element MXFP4 block with extreme
-/// exponent (`exp <= 1` subnormal or `exp >= 254` overflow/NaN) using the bank's
-/// canonical decoder so SIMD and scalar agree identically on every edge class.
-#[cold]
-fn mxfp4_special_block_dot(bank: &Bank<'_>, row: usize, block: usize, x: &[f32]) -> f32 {
-    let mut vals = [0.0f32; 256];
-    let weights = bank.decode_block(row, block, &mut vals);
-    let mut sum = 0.0f32;
-    for (&a, &w) in x.iter().zip(weights) {
-        sum += a * w;
+    let mut scratch = [0.0f32; 256];
+    for r in 0..ROWS {
+        if (fallback_mask & (1 << r)) != 0 {
+            output[row + r] = bank.dot(first + row + r, input, &mut scratch);
+        } else {
+            let sum = _mm512_reduce_add_ps(acc[r]);
+            output[row + r] = if sum.is_finite() {
+                sum
+            } else {
+                bank.dot(first + row + r, input, &mut scratch)
+            };
+        }
     }
-    sum
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx2,fma")]
-unsafe fn project_mxfp4_avx512(bank: &Bank<'_>, first: usize, input: &[f32], output: &mut [f32]) {
+unsafe fn project_mxfp4_avx512(
+    bank: &Bank<'_>,
+    first: usize,
+    max_safe_exp: u8,
+    input: &[f32],
+    output: &mut [f32],
+) {
     const QK: usize = 32;
     const BB: usize = 17;
     let blocks = bank.depth / QK;
     let row_stride = blocks * BB;
     let lut = unsafe { _mm_loadu_si128(E2M1_DOUBLED.as_ptr().cast()) };
     let mask_lo = _mm_set1_epi8(0x0f);
-    let data_ptr = bank.data.as_ptr();
-    let x_ptr = input.as_ptr();
 
     let mut row = 0usize;
     while row + 8 <= output.len() {
-        let mut acc = [_mm512_setzero_ps(); 8];
-        let mut special_fix = [0.0f32; 8];
-        let row_ptrs: [*const u8; 8] =
-            std::array::from_fn(|r| unsafe { data_ptr.add((first + row + r) * row_stride) });
-        for b in 0..blocks {
-            let x_lo = unsafe { _mm512_loadu_ps(x_ptr.add(b * QK)) };
-            let x_hi = unsafe { _mm512_loadu_ps(x_ptr.add(b * QK + 16)) };
-            let boff = b * BB;
-            for r in 0..8 {
-                let bp = unsafe { row_ptrs[r].add(boff) };
-                let exp = unsafe { *bp };
-                if !(2..=253).contains(&exp) {
-                    special_fix[r] += mxfp4_special_block_dot(
-                        bank,
-                        first + row + r,
-                        b,
-                        &input[b * QK..b * QK + QK],
-                    );
-                    continue;
-                }
-                let raw = unsafe { _mm_loadu_si128(bp.add(1).cast()) };
-                let lo_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(raw, mask_lo));
-                let hi_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16::<4>(raw), mask_lo));
-                let w_lo = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo_i8));
-                let w_hi = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi_i8));
-                let dot = _mm512_fmadd_ps(x_hi, w_hi, _mm512_mul_ps(x_lo, w_lo));
-                let scale = _mm512_set1_ps(e8m0_half_scale(exp));
-                acc[r] = _mm512_fmadd_ps(scale, dot, acc[r]);
-            }
-        }
-        for r in 0..8 {
-            output[row + r] = _mm512_reduce_add_ps(acc[r]) + special_fix[r];
+        unsafe {
+            project_mxfp4_avx512_tile::<8>(
+                bank,
+                first,
+                row,
+                blocks,
+                row_stride,
+                max_safe_exp,
+                lut,
+                mask_lo,
+                input,
+                output,
+            );
         }
         row += 8;
     }
 
     while row + 4 <= output.len() {
-        let mut acc = [_mm512_setzero_ps(); 4];
-        let mut special_fix = [0.0f32; 4];
-        let row_ptrs: [*const u8; 4] =
-            std::array::from_fn(|r| unsafe { data_ptr.add((first + row + r) * row_stride) });
-        for b in 0..blocks {
-            let x_lo = unsafe { _mm512_loadu_ps(x_ptr.add(b * QK)) };
-            let x_hi = unsafe { _mm512_loadu_ps(x_ptr.add(b * QK + 16)) };
-            let boff = b * BB;
-            for r in 0..4 {
-                let bp = unsafe { row_ptrs[r].add(boff) };
-                let exp = unsafe { *bp };
-                if !(2..=253).contains(&exp) {
-                    special_fix[r] += mxfp4_special_block_dot(
-                        bank,
-                        first + row + r,
-                        b,
-                        &input[b * QK..b * QK + QK],
-                    );
-                    continue;
-                }
-                let raw = unsafe { _mm_loadu_si128(bp.add(1).cast()) };
-                let lo_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(raw, mask_lo));
-                let hi_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16::<4>(raw), mask_lo));
-                let w_lo = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo_i8));
-                let w_hi = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi_i8));
-                let dot = _mm512_fmadd_ps(x_hi, w_hi, _mm512_mul_ps(x_lo, w_lo));
-                let scale = _mm512_set1_ps(e8m0_half_scale(exp));
-                acc[r] = _mm512_fmadd_ps(scale, dot, acc[r]);
-            }
-        }
-        for r in 0..4 {
-            output[row + r] = _mm512_reduce_add_ps(acc[r]) + special_fix[r];
+        unsafe {
+            project_mxfp4_avx512_tile::<4>(
+                bank,
+                first,
+                row,
+                blocks,
+                row_stride,
+                max_safe_exp,
+                lut,
+                mask_lo,
+                input,
+                output,
+            );
         }
         row += 4;
     }
@@ -136,7 +139,13 @@ unsafe fn project_mxfp4_avx512(bank: &Bank<'_>, first: usize, input: &[f32], out
 }
 
 #[target_feature(enable = "avx2,fma")]
-unsafe fn project_mxfp4_avx2(bank: &Bank<'_>, first: usize, input: &[f32], output: &mut [f32]) {
+unsafe fn project_mxfp4_avx2(
+    bank: &Bank<'_>,
+    first: usize,
+    max_safe_exp: u8,
+    input: &[f32],
+    output: &mut [f32],
+) {
     const QK: usize = 32;
     const BB: usize = 17;
     let blocks = bank.depth / QK;
@@ -158,10 +167,11 @@ unsafe fn project_mxfp4_avx2(bank: &Bank<'_>, first: usize, input: &[f32], outpu
         _mm_cvtss_f32(s3)
     }
 
+    let mut scratch = [0.0f32; 256];
     let mut row = 0usize;
     while row + 4 <= output.len() {
         let mut acc = [_mm256_setzero_ps(); 4];
-        let mut special_fix = [0.0f32; 4];
+        let mut fallback_mask = 0u32;
         let row_ptrs: [*const u8; 4] =
             std::array::from_fn(|r| unsafe { data_ptr.add((first + row + r) * row_stride) });
         for b in 0..blocks {
@@ -171,15 +181,13 @@ unsafe fn project_mxfp4_avx2(bank: &Bank<'_>, first: usize, input: &[f32], outpu
             let x3 = unsafe { _mm256_loadu_ps(x_ptr.add(b * QK + 24)) };
             let boff = b * BB;
             for r in 0..4 {
+                if (fallback_mask & (1 << r)) != 0 {
+                    continue;
+                }
                 let bp = unsafe { row_ptrs[r].add(boff) };
                 let exp = unsafe { *bp };
-                if !(2..=253).contains(&exp) {
-                    special_fix[r] += mxfp4_special_block_dot(
-                        bank,
-                        first + row + r,
-                        b,
-                        &input[b * QK..b * QK + QK],
-                    );
+                if exp < 2 || exp > max_safe_exp {
+                    fallback_mask |= 1 << r;
                     continue;
                 }
                 let raw = unsafe { _mm_loadu_si128(bp.add(1).cast()) };
@@ -191,17 +199,25 @@ unsafe fn project_mxfp4_avx2(bank: &Bank<'_>, first: usize, input: &[f32], outpu
                 let w3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(hi_i8)));
                 let d0 = _mm256_fmadd_ps(x1, w1, _mm256_mul_ps(x0, w0));
                 let d1 = _mm256_fmadd_ps(x3, w3, _mm256_mul_ps(x2, w2));
-                let scale = _mm256_set1_ps(e8m0_half_scale(exp));
+                let scale = _mm256_set1_ps(e8m0_normal_half_scale(exp));
                 acc[r] = _mm256_fmadd_ps(scale, _mm256_add_ps(d0, d1), acc[r]);
             }
         }
         for r in 0..4 {
-            output[row + r] = unsafe { hsum256_ps(acc[r]) } + special_fix[r];
+            if (fallback_mask & (1 << r)) != 0 {
+                output[row + r] = bank.dot(first + row + r, input, &mut scratch);
+            } else {
+                let sum = unsafe { hsum256_ps(acc[r]) };
+                output[row + r] = if sum.is_finite() {
+                    sum
+                } else {
+                    bank.dot(first + row + r, input, &mut scratch)
+                };
+            }
         }
         row += 4;
     }
 
-    let mut scratch = [0.0f32; 256];
     for (offset, dst) in output[row..].iter_mut().enumerate() {
         *dst = bank.dot(first + row + offset, input, &mut scratch);
     }
@@ -213,19 +229,23 @@ unsafe fn project_mxfp4_avx2(bank: &Bank<'_>, first: usize, input: &[f32], outpu
 /// and `output` must be exclusively writable for `output.len()` rows starting at `first`.
 #[target_feature(enable = "avx2")]
 pub(super) unsafe fn project(bank: &Bank<'_>, first: usize, input: &[f32], output: &mut [f32]) {
-    if bank.format == Some(Format::Mxfp4) && bank.width == 32 && bank.block_bytes == 17 {
+    if bank.format == Some(Format::Mxfp4)
+        && bank.width == 32
+        && bank.block_bytes == 17
+        && let Some(max_safe_exp) = mxfp4_safe_max_exp(input)
+    {
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx512f")
             && std::arch::is_x86_feature_detected!("avx512bw")
             && std::arch::is_x86_feature_detected!("fma")
         {
             // SAFETY: runtime detected avx512f + avx512bw + avx2 + fma and validated MXFP4 geometry.
-            unsafe { project_mxfp4_avx512(bank, first, input, output) };
+            unsafe { project_mxfp4_avx512(bank, first, max_safe_exp, input, output) };
             return;
         }
         if std::arch::is_x86_feature_detected!("fma") {
             // SAFETY: runtime detected avx2 + fma and validated MXFP4 geometry.
-            unsafe { project_mxfp4_avx2(bank, first, input, output) };
+            unsafe { project_mxfp4_avx2(bank, first, max_safe_exp, input, output) };
             return;
         }
     }
