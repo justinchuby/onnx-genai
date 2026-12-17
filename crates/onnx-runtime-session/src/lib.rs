@@ -608,12 +608,15 @@ pub enum DecodePrecision {
 /// option (see [`SessionBuilder::option`]).
 ///
 /// The default is [`OptimizationLevel::All`], running the device-independent
-/// optimization stage (constant folding, dead-node elimination, and portable
+/// optimization stage (constant folding, dead-node elimination, pre-EP
+/// `com.microsoft` lowering via
+/// [`onnx_runtime_optimizer::MicrosoftDomainLowering`], and portable
 /// standard-ONNX `ai.onnx` opset 17–29 fusion via
 /// [`onnx_runtime_optimizer::StandardOpFusion`]). Set `"optimization"` to
 /// `"none"` to make the device-independent `optimize` stage a no-op, or
-/// `"basic"` to skip device-independent fusion. Provider-scoped preparation and
-/// custom passes still run separately during executor compilation.
+/// `"basic"` to skip device-independent lowering and fusion. Provider-scoped
+/// preparation and custom passes still run separately during executor
+/// compilation.
 ///
 /// This is a generic, model-agnostic knob — no level ever special-cases a model
 /// name or op. Provider-private fused operators remain EP-scoped.
@@ -623,13 +626,15 @@ pub enum OptimizationLevel {
     /// No passes — the `optimize` stage is a strict no-op escape hatch.
     None,
     /// Structure-preserving passes only: constant folding then dead-node
-    /// elimination. No operator fusion, so the op set the executor sees is a
-    /// subset of the loaded graph's.
+    /// elimination. No operator lowering or fusion, so the op set the executor
+    /// sees is a subset of the loaded graph's.
     Basic,
     /// The full device-independent pipeline (default): constant folding,
-    /// dead-node elimination, and portable standard-ONNX (`ai.onnx` opset
-    /// 17–29) operator fusion via [`onnx_runtime_optimizer::StandardOpFusion`].
-    /// Provider-scoped fusion still runs later through
+    /// dead-node elimination, pre-EP `com.microsoft` lowering via
+    /// [`onnx_runtime_optimizer::MicrosoftDomainLowering`], and portable
+    /// standard-ONNX (`ai.onnx` opset 17–29) operator fusion via
+    /// [`onnx_runtime_optimizer::StandardOpFusion`]. Provider-scoped fusion
+    /// still runs later through
     /// [`onnx_runtime_ep_api::ExecutionProvider::custom_passes`].
     #[default]
     All,
@@ -3849,9 +3854,23 @@ mod option_tests {
     fn optimization_level_selects_expected_passes() {
         assert!(OptimizationLevel::None.passes_for(true).is_empty());
         assert_eq!(OptimizationLevel::Basic.passes_for(true).len(), 2);
+        let all_passes = OptimizationLevel::All.passes_for(true);
         assert_eq!(
-            OptimizationLevel::All.passes_for(true).len(),
+            all_passes.len(),
             onnx_runtime_optimizer::standard_fusion_passes().len()
+        );
+        let names: Vec<&str> = all_passes.iter().map(|p| p.name()).collect();
+        let lower_idx = names
+            .iter()
+            .position(|&name| name == "MicrosoftDomainLowering")
+            .expect("OptimizationLevel::All must include MicrosoftDomainLowering");
+        let fuse_idx = names
+            .iter()
+            .position(|&name| name == "StandardOpFusion")
+            .expect("OptimizationLevel::All must include StandardOpFusion");
+        assert!(
+            lower_idx < fuse_idx,
+            "MicrosoftDomainLowering must run before StandardOpFusion: {names:?}"
         );
     }
 

@@ -126,6 +126,9 @@ fn layernorm_and_skip_share_one_governed_peak_and_readmit_after_reclamation() {
             .unwrap();
         let mut session = InferenceSession::builder()
             .model_bytes(bytes.to_vec())
+            // Keep the legacy com.microsoft::SkipLayerNormalization node unlowered
+            // so this test exercises its 80-byte governed workspace peak directly.
+            .option("optimization", "none")
             .execution_provider(Arc::new(cpu))
             .build()
             .unwrap();

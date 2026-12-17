@@ -26,6 +26,15 @@ These durable rules bind every human contributor and every AI coding agent worki
 - A fusion must generalize across every model that exhibits the pattern. Optimize per pattern category, not for one model; hardcoded shape constants that only match one model are review-blocking.
 - Fusion lives inside the EP claim/compile path. Reusable pattern matching and rewriting belongs in the IR crate, not ad-hoc per-EP string or shape checks.
 
+### `com.microsoft` Domain Contract: Ingress-Only & Pre-EP Lowering
+
+- **No new or extended `com.microsoft` operators.** `com.microsoft` is an ingress-only legacy compatibility domain (with `com.microsoft::EPContext` retained solely as the ONNX Runtime precompiled-context interchange container). Never add new operators to `com.microsoft`, extend `com.microsoft` schemas, or emit `com.microsoft` nodes from importers (`onnx-torch-importer`, `onnx-genai-mobius`) or device-independent optimizers.
+- **Pre-EP lowering to standard ONNX.** Before handing a graph to Execution Providers, the device-independent optimization stage lowers eligible `com.microsoft` operators into equivalent standard `ai.onnx` (opset 17–29) operators—or `pkg.torch.aten` with a portable model-local `FunctionProto` fallback when no standard ONNX op exists (for example, linear algebra decompositions).
+- **EP-side fusion of standard ONNX for zero performance regressions.** Execution Providers must not depend on `com.microsoft` ops being present in the input graph for performance. Instead, each EP matches and fuses standard ONNX subgraphs inside its own claim/compile passes (using `onnx-runtime-ir::pattern` / `RecognitionRule` into standard fused ops or private `pkg.nxrt._private` kernels) to preserve or exceed prior throughput and latency.
+- **Phased retirement of legacy EP kernels.** Existing EP-side `com.microsoft` kernels (`MatMulNBits`, `GroupQueryAttention`, `PagedAttention`, `QMoE`, `SkipLayerNormalization`, etc.) are phased out only once equivalent standard-ONNX lowering plus EP-side fusion achieves verified numerical parity with no performance regression; operators that already have exact standard equivalents are lowered immediately before EP handoff.
+
+See [`docs/architecture/MICROSOFT_DOMAIN_LOWERING.md`](docs/architecture/MICROSOFT_DOMAIN_LOWERING.md).
+
 ## 3. Make pre-release changes cleanly
 
 **Do not add backward-compatibility aliases, deprecation layers, or migration shims for our own pre-release APIs.**
