@@ -1,5 +1,5 @@
 //! Actual MP4 Opus packets with independent libopus PCM; no runtime tool dependency.
-#[path = "../../onnx-genai-symphonia-isomp4/tests/support.rs"]
+#[path = "../../nxrt-symphonia-isomp4/tests/support.rs"]
 mod support;
 use nxrt_preprocess::audio::{AudioDecodeLimits, AudioProgram, AudioTensorData, decode_audio};
 use std::{num::NonZeroUsize, path::PathBuf};

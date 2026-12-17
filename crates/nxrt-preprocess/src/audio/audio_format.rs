@@ -1,5 +1,5 @@
 //! One content probe; explicitly reconstruct MP4 with a typed packet-copy budget.
-use onnx_genai_symphonia_isomp4::{IsoMp4Reader, OwnedPacket, PacketBudget, PacketStagingLimit};
+use nxrt_symphonia_isomp4::{IsoMp4Reader, OwnedPacket, PacketBudget, PacketStagingLimit};
 use std::{
     io::{Seek, SeekFrom},
     ops::Deref,
@@ -53,7 +53,7 @@ impl<'a> AudioFormat<'a> {
     }
     pub(super) fn opus_timeline(
         &self,
-    ) -> Option<std::sync::Arc<onnx_genai_symphonia_isomp4::OpusTimeline>> {
+    ) -> Option<std::sync::Arc<nxrt_symphonia_isomp4::OpusTimeline>> {
         match self {
             Self::Mp4 { reader, .. } => reader.opus_timeline(),
             Self::Standard(_) => None,

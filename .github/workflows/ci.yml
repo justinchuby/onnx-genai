@@ -651,9 +651,9 @@ jobs:
         run: >-
           python .github/scripts/check_maintained_upstream_lints.py -- cargo clippy -j 1
           --locked --all-targets
-          -p onnx-genai-regex-automata -p onnx-genai-fancy-regex
-          -p onnx-genai-tokenizers -p onnx-genai-toktrie-hf-tokenizers
-          -p onnx-genai-minijinja -p onnx-genai-minijinja-contrib
+          -p nxrt-regex-automata -p nxrt-fancy-regex
+          -p nxrt-tokenizers -p nxrt-toktrie-hf-tokenizers
+          -p nxrt-minijinja -p nxrt-minijinja-contrib
           -- -D warnings
       - name: Run clippy on all offline crates
         shell: bash

@@ -1,7 +1,7 @@
 # Maintained grammar compiler
 
-The GenAI engine uses `onnx-genai-llguidance`, a workspace-owned publishable
-package whose canonical Rust name is `onnx_genai_llguidance`. Its only compiler
+The GenAI engine uses `nxrt-llguidance`, a workspace-owned publishable
+package whose canonical Rust name is `nxrt_llguidance`. Its only compiler
 source tree remains in `vendor/llguidance`; there is no parallel implementation,
 registry/path feature switch or import alias. Package versions track the
 workspace and engine dependencies are exact-pinned like other owned crates.
@@ -39,8 +39,8 @@ python3 scripts/check_llguidance_vendor.py
 python3 scripts/test_check_llguidance_vendor.py
 python3 scripts/test_check_publish_order.py
 python3 scripts/check_publish_order.py
-cargo test -p onnx-genai-llguidance --lib
-cargo test -p onnx-genai-llguidance --test registry_surface
+cargo test -p nxrt-llguidance --lib
+cargo test -p nxrt-llguidance --test registry_surface
 cargo test -p nxrt-engine --lib json_schema_satisfiability
 ```
 
@@ -49,9 +49,9 @@ without uploading it:
 
 ```sh
 CARGO_TARGET_DIR=/tmp/nxrt-grammar-package cargo package \
-  -p onnx-genai-llguidance --locked --no-verify
+  -p nxrt-llguidance --locked --no-verify
 python3 scripts/verify_llguidance_registry.py \
-  --archive /tmp/nxrt-grammar-package/package/onnx-genai-llguidance-0.1.0-dev.6.crate \
+  --archive /tmp/nxrt-grammar-package/package/nxrt-llguidance-0.1.0-dev.6.crate \
   --output-dir /tmp/nxrt-grammar-registry-proof \
   --cargo-config /path/to/local-cargo-config.toml
 ```

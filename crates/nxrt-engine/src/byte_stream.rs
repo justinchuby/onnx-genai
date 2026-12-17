@@ -1001,14 +1001,13 @@ fn byte_level_alphabet() -> anyhow::Result<HashMap<char, u8>> {
         "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
         "model":{"type":"BPE","vocab":vocab,"merges":[],"unk_token":null,"byte_fallback":false}});
     let bytes = serde_json::to_vec(&config)?;
-    let pieces =
-        onnx_genai_llguidance::panic_utils::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            toktrie_hf_tokenizers::ByteTokenizer::from_json_bytes(&bytes)
-        }))
-        .context("resolve the ByteLevel protocol alphabet from the tokenizer adapter")?
-        .decoded_rows()
-        .map(|(_, bytes)| bytes.to_vec())
-        .collect::<Vec<_>>();
+    let pieces = nxrt_llguidance::panic_utils::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        toktrie_hf_tokenizers::ByteTokenizer::from_json_bytes(&bytes)
+    }))
+    .context("resolve the ByteLevel protocol alphabet from the tokenizer adapter")?
+    .decoded_rows()
+    .map(|(_, bytes)| bytes.to_vec())
+    .collect::<Vec<_>>();
     ensure!(
         pieces.len() == alphabet.len(),
         "ByteLevel adapter returned a different alphabet size; use matching tokenizer and byte-adapter dependencies"
@@ -1722,7 +1721,7 @@ impl ByteStreamContract {
                         "{path} token {id} needs more than 16 MiB canonical match scratch; shorten the token or replace token-local regex preprocessing"
                     );
                 }
-                let mut transformed = onnx_genai_llguidance::panic_utils::catch_unwind(
+                let mut transformed = nxrt_llguidance::panic_utils::catch_unwind(
                     std::panic::AssertUnwindSafe(|| {
                         stage
                             .decode_chain(vec![token])

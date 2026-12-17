@@ -4,8 +4,8 @@
 mod byte_bpe_token_events_tests;
 
 use anyhow::{Context, bail, ensure};
+use nxrt_llguidance::toktrie::TokTrie;
 use nxrt_model_io::Tokenizer;
-use onnx_genai_llguidance::toktrie::TokTrie;
 use std::{collections::BTreeSet, sync::Arc};
 use tokenizers::Decoder as _;
 use tokenizers::decoders::DecoderWrapper;
@@ -490,7 +490,7 @@ pub fn decode_output(
     ids: &[u32],
     preserved: &BTreeSet<u32>,
 ) -> anyhow::Result<String> {
-    onnx_genai_llguidance::panic_utils::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    nxrt_llguidance::panic_utils::catch_unwind(std::panic::AssertUnwindSafe(|| {
     if preserved.is_empty() {
         return tokenizer.decode(ids).map_err(Into::into);
     }
@@ -699,7 +699,7 @@ pub(crate) fn grammar_byte_tokenizer(
         let roles = toktrie_hf_tokenizers::DecodedTokenRoles {
             tok_eos: codec
                 .eos_token_id()
-                .unwrap_or(onnx_genai_llguidance::toktrie::INVALID_TOKEN),
+                .unwrap_or(nxrt_llguidance::toktrie::INVALID_TOKEN),
             tok_bos: codec.bos_token_id(),
             ..toktrie_hf_tokenizers::DecodedTokenRoles::default()
         };
@@ -1653,7 +1653,7 @@ pub(crate) mod sparse_inventory_tests {
         assert_eq!(bytes.projected_vocabulary(41)?.info.tok_eos, 40);
         assert_eq!(
             bytes.projected_vocabulary(7)?.info.tok_eos,
-            onnx_genai_llguidance::toktrie::INVALID_TOKEN
+            nxrt_llguidance::toktrie::INVALID_TOKEN
         );
         Ok(())
     }

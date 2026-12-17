@@ -2501,8 +2501,8 @@ dependencies = [
  "nxrt-ort",
  "nxrt-runtime-config",
  "nxrt-session",
+ "nxrt-tokenizers",
  "nxrt-tracer",
- "onnx-genai-tokenizers",
  "prost",
  "serde_json",
  "tokio",
@@ -2645,8 +2645,10 @@ dependencies = [
  "nxrt-ep-api",
  "nxrt-ep-cpu",
  "nxrt-ep-cuda",
+ "nxrt-fancy-regex",
  "nxrt-ir",
  "nxrt-kv",
+ "nxrt-llguidance",
  "nxrt-loader",
  "nxrt-memory-api",
  "nxrt-memory-governor",
@@ -2656,15 +2658,13 @@ dependencies = [
  "nxrt-ort",
  "nxrt-preprocess",
  "nxrt-quantization",
+ "nxrt-regex-automata",
  "nxrt-runtime-config",
  "nxrt-scheduler",
  "nxrt-session",
+ "nxrt-tokenizers",
+ "nxrt-toktrie-hf-tokenizers",
  "nxrt-tracer",
- "onnx-genai-fancy-regex",
- "onnx-genai-llguidance",
- "onnx-genai-regex-automata",
- "onnx-genai-tokenizers",
- "onnx-genai-toktrie-hf-tokenizers",
  "onnx-std",
  "proptest",
  "prost",
@@ -2885,6 +2885,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nxrt-fancy-regex"
+version = "0.1.0-dev.6"
+dependencies = [
+ "bit-set",
+ "fancy-regex 0.17.0",
+ "matches",
+ "nxrt-regex-automata",
+ "quickcheck",
+ "regex",
+ "regex-syntax",
+]
+
+[[package]]
 name = "nxrt-genai-capi"
 version = "0.1.0-dev.6"
 dependencies = [
@@ -2923,6 +2936,26 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "nxrt-llguidance"
+version = "0.1.0-dev.6"
+dependencies = [
+ "anyhow",
+ "cbindgen",
+ "derivre",
+ "indexmap",
+ "instant",
+ "jsonschema 0.29.1",
+ "lazy_static",
+ "rayon",
+ "referencing 0.29.1",
+ "regex",
+ "regex-syntax",
+ "serde",
+ "serde_json",
+ "toktrie",
 ]
 
 [[package]]
@@ -3007,6 +3040,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "nxrt-minijinja"
+version = "0.1.0-dev.6"
+dependencies = [
+ "indexmap",
+ "insta",
+ "itoa",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "similar-asserts",
+ "stacker",
+ "unicase",
+ "unicode-ident",
+ "v_htmlescape",
+ "zmij",
+]
+
+[[package]]
+name = "nxrt-minijinja-contrib"
+version = "0.1.0-dev.6"
+dependencies = [
+ "chrono",
+ "insta",
+ "jiff",
+ "nxrt-minijinja",
+ "similar-asserts",
+ "textwrap",
+ "unicode_categories",
+]
+
+[[package]]
 name = "nxrt-mldrift-sys"
 version = "0.1.0-dev.6"
 
@@ -3021,12 +3085,12 @@ dependencies = [
  "nxrt-memory-api",
  "nxrt-memory-governor",
  "nxrt-metadata",
+ "nxrt-minijinja",
+ "nxrt-minijinja-contrib",
  "nxrt-optimizer",
  "nxrt-preprocess",
  "nxrt-session",
  "nxrt-shape-inference",
- "onnx-genai-minijinja",
- "onnx-genai-minijinja-contrib",
  "serde",
  "serde_json",
  "tempfile",
@@ -3044,9 +3108,9 @@ dependencies = [
  "nxrt-loader",
  "nxrt-memory-api",
  "nxrt-metadata",
- "onnx-genai-minijinja",
- "onnx-genai-minijinja-contrib",
- "onnx-genai-tokenizers",
+ "nxrt-minijinja",
+ "nxrt-minijinja-contrib",
+ "nxrt-tokenizers",
  "onnx-model-package",
  "onnx-std",
  "prost",
@@ -3134,9 +3198,9 @@ dependencies = [
  "hound",
  "image",
  "nxrt-metadata",
- "onnx-genai-symphonia-isomp4",
- "onnx-genai-symphonia-mkv",
- "onnx-genai-symphonia-ogg",
+ "nxrt-symphonia-isomp4",
+ "nxrt-symphonia-mkv",
+ "nxrt-symphonia-ogg",
  "rustfft",
  "serde",
  "serde_json",
@@ -3179,6 +3243,22 @@ dependencies = [
  "half",
  "nxrt-ir",
  "sha2",
+]
+
+[[package]]
+name = "nxrt-regex-automata"
+version = "0.1.0-dev.6"
+dependencies = [
+ "aho-corasick",
+ "anyhow",
+ "bstr",
+ "doc-comment",
+ "env_logger 0.9.3",
+ "log",
+ "memchr",
+ "quickcheck",
+ "regex-syntax",
+ "regex-test",
 ]
 
 [[package]]
@@ -3241,6 +3321,7 @@ dependencies = [
  "libc",
  "nxrt-cuda-memory",
  "nxrt-engine",
+ "nxrt-fancy-regex",
  "nxrt-loader",
  "nxrt-memory-api",
  "nxrt-memory-governor",
@@ -3250,7 +3331,6 @@ dependencies = [
  "nxrt-preprocess",
  "nxrt-scheduler",
  "nxrt-virtual-memory",
- "onnx-genai-fancy-regex",
  "onnx-model-package",
  "prost",
  "regex",
@@ -3314,6 +3394,89 @@ dependencies = [
  "nxrt-einsum-conformance",
  "nxrt-ir",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nxrt-symphonia-isomp4"
+version = "0.1.0-dev.6"
+dependencies = [
+ "log",
+ "nxrt-symphonia-mkv",
+ "symphonia-common",
+ "symphonia-core",
+ "symphonia-metadata",
+]
+
+[[package]]
+name = "nxrt-symphonia-mkv"
+version = "0.1.0-dev.6"
+dependencies = [
+ "lazy_static",
+ "log",
+ "symphonia-common",
+ "symphonia-core",
+]
+
+[[package]]
+name = "nxrt-symphonia-ogg"
+version = "0.1.0-dev.6"
+dependencies = [
+ "log",
+ "symphonia-common",
+ "symphonia-core",
+ "symphonia-metadata",
+]
+
+[[package]]
+name = "nxrt-tokenizers"
+version = "0.1.0-dev.6"
+dependencies = [
+ "ahash",
+ "assert_approx_eq",
+ "compact_str",
+ "criterion 0.6.0",
+ "daachorse",
+ "dary_heap",
+ "derive_builder",
+ "esaxx-rs",
+ "getrandom 0.3.4",
+ "hf-hub",
+ "indicatif 0.18.6",
+ "itertools 0.14.0",
+ "log",
+ "macro_rules_attribute",
+ "monostate",
+ "nxrt-fancy-regex",
+ "onig",
+ "paste",
+ "rand 0.9.5",
+ "rayon",
+ "rayon-cond",
+ "regex",
+ "regex-syntax",
+ "serde",
+ "serde_json",
+ "spm_precompiled",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "tracing-subscriber",
+ "unicode-normalization-alignments",
+ "unicode-segmentation",
+ "unicode_categories",
+]
+
+[[package]]
+name = "nxrt-toktrie-hf-tokenizers"
+version = "0.1.0-dev.6"
+dependencies = [
+ "anyhow",
+ "log",
+ "nxrt-tokenizers",
+ "rstest",
+ "serde",
+ "serde_json",
+ "toktrie",
 ]
 
 [[package]]
@@ -3397,169 +3560,6 @@ checksum = "1e68317604e77e53b85896388e1a803c1d21b74c899ec9e5e1112db90735edd7"
 dependencies = [
  "cc",
  "pkg-config",
-]
-
-[[package]]
-name = "onnx-genai-fancy-regex"
-version = "0.1.0-dev.6"
-dependencies = [
- "bit-set",
- "fancy-regex 0.17.0",
- "matches",
- "onnx-genai-regex-automata",
- "quickcheck",
- "regex",
- "regex-syntax",
-]
-
-[[package]]
-name = "onnx-genai-llguidance"
-version = "0.1.0-dev.6"
-dependencies = [
- "anyhow",
- "cbindgen",
- "derivre",
- "indexmap",
- "instant",
- "jsonschema 0.29.1",
- "lazy_static",
- "rayon",
- "referencing 0.29.1",
- "regex",
- "regex-syntax",
- "serde",
- "serde_json",
- "toktrie",
-]
-
-[[package]]
-name = "onnx-genai-minijinja"
-version = "0.1.0-dev.6"
-dependencies = [
- "indexmap",
- "insta",
- "itoa",
- "percent-encoding",
- "serde",
- "serde_json",
- "similar-asserts",
- "stacker",
- "unicase",
- "unicode-ident",
- "v_htmlescape",
- "zmij",
-]
-
-[[package]]
-name = "onnx-genai-minijinja-contrib"
-version = "0.1.0-dev.6"
-dependencies = [
- "chrono",
- "insta",
- "jiff",
- "onnx-genai-minijinja",
- "similar-asserts",
- "textwrap",
- "unicode_categories",
-]
-
-[[package]]
-name = "onnx-genai-regex-automata"
-version = "0.1.0-dev.6"
-dependencies = [
- "aho-corasick",
- "anyhow",
- "bstr",
- "doc-comment",
- "env_logger 0.9.3",
- "log",
- "memchr",
- "quickcheck",
- "regex-syntax",
- "regex-test",
-]
-
-[[package]]
-name = "onnx-genai-symphonia-isomp4"
-version = "0.1.0-dev.6"
-dependencies = [
- "log",
- "onnx-genai-symphonia-mkv",
- "symphonia-common",
- "symphonia-core",
- "symphonia-metadata",
-]
-
-[[package]]
-name = "onnx-genai-symphonia-mkv"
-version = "0.1.0-dev.6"
-dependencies = [
- "lazy_static",
- "log",
- "symphonia-common",
- "symphonia-core",
-]
-
-[[package]]
-name = "onnx-genai-symphonia-ogg"
-version = "0.1.0-dev.6"
-dependencies = [
- "log",
- "symphonia-common",
- "symphonia-core",
- "symphonia-metadata",
-]
-
-[[package]]
-name = "onnx-genai-tokenizers"
-version = "0.1.0-dev.6"
-dependencies = [
- "ahash",
- "assert_approx_eq",
- "compact_str",
- "criterion 0.6.0",
- "daachorse",
- "dary_heap",
- "derive_builder",
- "esaxx-rs",
- "getrandom 0.3.4",
- "hf-hub",
- "indicatif 0.18.6",
- "itertools 0.14.0",
- "log",
- "macro_rules_attribute",
- "monostate",
- "onig",
- "onnx-genai-fancy-regex",
- "paste",
- "rand 0.9.5",
- "rayon",
- "rayon-cond",
- "regex",
- "regex-syntax",
- "serde",
- "serde_json",
- "spm_precompiled",
- "tempfile",
- "thiserror 2.0.21",
- "tracing",
- "tracing-subscriber",
- "unicode-normalization-alignments",
- "unicode-segmentation",
- "unicode_categories",
-]
-
-[[package]]
-name = "onnx-genai-toktrie-hf-tokenizers"
-version = "0.1.0-dev.6"
-dependencies = [
- "anyhow",
- "log",
- "onnx-genai-tokenizers",
- "rstest",
- "serde",
- "serde_json",
- "toktrie",
 ]
 
 [[package]]

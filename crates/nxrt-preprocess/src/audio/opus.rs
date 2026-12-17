@@ -22,7 +22,7 @@ impl OggOpus {
     pub(super) fn packet_frames(
         packet: &symphonia::core::packet::Packet,
     ) -> Result<usize, AudioPreprocessError> {
-        let info = onnx_genai_symphonia_mkv::opus::packet_info(&packet.data).map_err(|source| {
+        let info = nxrt_symphonia_mkv::opus::packet_info(&packet.data).map_err(|source| {
             AudioPreprocessError::Codec {
                 context: "read Opus RFC packet geometry".into(),
                 source,
@@ -136,8 +136,8 @@ impl OggOpus {
 fn header(
     params: &AudioCodecParameters,
     container: &str,
-) -> Result<onnx_genai_symphonia_mkv::opus::HeaderInfo, AudioPreprocessError> {
-    let info = onnx_genai_symphonia_mkv::opus::HeaderInfo::parse(
+) -> Result<nxrt_symphonia_mkv::opus::HeaderInfo, AudioPreprocessError> {
+    let info = nxrt_symphonia_mkv::opus::HeaderInfo::parse(
         params
             .extra_data
             .as_deref()
@@ -287,7 +287,7 @@ impl Presentation {
                     .ok_or_else(|| {
                         invalid("Matroska Opus normalized raw duration/trim count overflows")
                     })?;
-                if raw == 0 || raw > onnx_genai_symphonia_mkv::opus::MAX_PACKET_FRAMES {
+                if raw == 0 || raw > nxrt_symphonia_mkv::opus::MAX_PACKET_FRAMES {
                     return Err(invalid(
                         "Matroska Opus packet lacks a bounded nonzero normalized duration; use the maintained packet-trim reader",
                     ));
@@ -369,7 +369,7 @@ fn canonicalize(samples: &mut [f32], order: &[usize]) {
 }
 
 #[cfg(test)]
-#[path = "../../../onnx-genai-symphonia-isomp4/tests/support.rs"]
+#[path = "../../../nxrt-symphonia-isomp4/tests/support.rs"]
 mod mp4_test_support;
 #[cfg(test)]
 mod tests {

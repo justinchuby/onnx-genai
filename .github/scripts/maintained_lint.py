@@ -14,9 +14,9 @@ import tomllib
 from types import MappingProxyType
 
 PACKAGES = (
-    "onnx-genai-regex-automata", "onnx-genai-fancy-regex",
-    "onnx-genai-tokenizers", "onnx-genai-toktrie-hf-tokenizers",
-    "onnx-genai-minijinja", "onnx-genai-minijinja-contrib",
+    "nxrt-regex-automata", "nxrt-fancy-regex",
+    "nxrt-tokenizers", "nxrt-toktrie-hf-tokenizers",
+    "nxrt-minijinja", "nxrt-minijinja-contrib",
 )
 
 
@@ -26,7 +26,7 @@ def validate_minijinja_pair(metadata, root):
     Used on both current and original metadata, before either collection builds.
     No registered-name, feature-union or dependency-source fallback is accepted.
     """
-    names = ("onnx-genai-minijinja", "onnx-genai-minijinja-contrib")
+    names = ("nxrt-minijinja", "nxrt-minijinja-contrib")
     groups = {name: [p for p in metadata["packages"] if p["name"] == name] for name in names}
     if not any(groups.values()):
         return

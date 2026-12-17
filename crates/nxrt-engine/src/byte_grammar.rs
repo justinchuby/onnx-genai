@@ -1,12 +1,12 @@
 //! Reversible byte-oriented grammar recognition for projected response text.
 use anyhow::{Context, ensure};
-pub use onnx_genai_llguidance::api::GrammarRootStatus;
-use onnx_genai_llguidance::api::{GrammarInit, ParserLimits, TopLevelGrammar};
-use onnx_genai_llguidance::earley::{BiasComputer, ParserRecognizer};
-use onnx_genai_llguidance::toktrie::{
+pub use nxrt_llguidance::api::GrammarRootStatus;
+use nxrt_llguidance::api::{GrammarInit, ParserLimits, TopLevelGrammar};
+use nxrt_llguidance::earley::{BiasComputer, ParserRecognizer};
+use nxrt_llguidance::toktrie::{
     ApproximateTokEnv, InferenceCapabilities, SimpleVob, TokEnv, TokRxInfo, TokTrie,
 };
-use onnx_genai_llguidance::{ParserFactory, TokenParser};
+use nxrt_llguidance::{ParserFactory, TokenParser};
 use std::{fmt, num::NonZeroUsize, sync::Arc};
 
 /// Captures cancellation only; native parser limits bound grammar work.
@@ -28,7 +28,7 @@ impl CancellationProbe {
 }
 
 fn catalog_compile_error(error: anyhow::Error) -> anyhow::Error {
-    if error.is::<onnx_genai_llguidance::RootObjectKeyPolicyError>() {
+    if error.is::<nxrt_llguidance::RootObjectKeyPolicyError>() {
         error.context("root generation key-encoding capability cannot represent these tool parameters; revise declared names or choose a different generation policy")
     } else {
         error
@@ -55,17 +55,16 @@ pub enum GrammarCandidate {
 /// This is not a general
 /// JSON Schema satisfiability solver.
 pub fn json_schema_is_satisfiable(schema: &serde_json::Value) -> anyhow::Result<bool> {
-    use onnx_genai_llguidance::{
+    use nxrt_llguidance::{
         GrammarBuilder, JsonCompileOptions, RootObjectKeyPolicyError, UnsatisfiableSchemaError,
     };
 
-    let compiled =
-        onnx_genai_llguidance::panic_utils::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            JsonCompileOptions::default().json_to_llg_with_overrides(
-                GrammarBuilder::new(None, onnx_genai_llguidance::api::ParserLimits::default()),
-                schema.clone(),
-            )
-        }));
+    let compiled = nxrt_llguidance::panic_utils::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        JsonCompileOptions::default().json_to_llg_with_overrides(
+            GrammarBuilder::new(None, nxrt_llguidance::api::ParserLimits::default()),
+            schema.clone(),
+        )
+    }));
     match compiled {
         Ok(_) => Ok(true),
         Err(error) if error.is::<RootObjectKeyPolicyError>() => Err(error).context(
@@ -96,7 +95,7 @@ pub(crate) struct GrammarByteBudgetExceeded {
 pub(crate) struct ModelTokenDirectives;
 
 fn require_byte_lexemes(
-    lexemes: &onnx_genai_llguidance::earley::lexerspec::LexerSpec,
+    lexemes: &nxrt_llguidance::earley::lexerspec::LexerSpec,
 ) -> anyhow::Result<()> {
     if !lexemes
         .token_range_lexemes(&lexemes.lexeme_set(|_| true))
@@ -258,9 +257,11 @@ impl ByteMatcher {
     ) -> anyhow::Result<T> {
         let result = match self {
             Self::Failed(failure) => return Err(failure.clone().into()),
-            Self::Ready(parser) => onnx_genai_llguidance::panic_utils::catch_unwind(
-                std::panic::AssertUnwindSafe(|| operation(parser)),
-            ),
+            Self::Ready(parser) => {
+                nxrt_llguidance::panic_utils::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    operation(parser)
+                }))
+            }
         };
         match result {
             Ok(value) => Ok(value),
@@ -373,11 +374,8 @@ impl GrammarByteCursor {
     pub(crate) fn json_schema_catalog(
         schemas: &[serde_json::Value],
         max_argument_bytes: usize,
-    ) -> anyhow::Result<(
-        Option<Self>,
-        Vec<onnx_genai_llguidance::api::GrammarRootStatus>,
-    )> {
-        use onnx_genai_llguidance::api::GrammarWithLexer;
+    ) -> anyhow::Result<(Option<Self>, Vec<nxrt_llguidance::api::GrammarRootStatus>)> {
+        use nxrt_llguidance::api::GrammarWithLexer;
         ensure!(
             !schemas.is_empty(),
             "tool parameter catalog requires at least one offered schema"
@@ -399,7 +397,7 @@ impl GrammarByteCursor {
         let max_bytes = max_argument_bytes.checked_add(selector_bytes)
             .context("tool argument limit plus internal selector exceeds addressable bytes; reduce max_constraint_bytes")?;
         let (grammar, mut statuses) =
-            onnx_genai_llguidance::panic_utils::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            nxrt_llguidance::panic_utils::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 TopLevelGrammar { grammars, max_tokens: None }
                     .compile_with_empty_json_roots(None, ParserLimits::default())
             })).map_err(catalog_compile_error).context("compile offered tool parameter catalog before generation; repair invalid/unsupported schemas or reduce aggregate schema complexity")?;
@@ -408,12 +406,10 @@ impl GrammarByteCursor {
             "tool parameter compiler returned inconsistent root status count"
         );
         statuses.remove(0);
-        if statuses.iter().all(|status| {
-            matches!(
-                status,
-                onnx_genai_llguidance::api::GrammarRootStatus::NoInstances
-            )
-        }) {
+        if statuses
+            .iter()
+            .all(|status| matches!(status, nxrt_llguidance::api::GrammarRootStatus::NoInstances))
+        {
             return Ok((None, statuses));
         }
         Ok((
@@ -451,7 +447,7 @@ impl GrammarByteCursor {
     ) -> anyhow::Result<LinkedGrammarCatalog> {
         let cancelled = CancellationProbe::capture();
         cancelled.check()?;
-        use onnx_genai_llguidance::api::GrammarWithLexer;
+        use nxrt_llguidance::api::GrammarWithLexer;
         ensure!(
             !schemas.is_empty(),
             "wire parameter catalog requires offered parameter documents"
@@ -485,7 +481,7 @@ impl GrammarByteCursor {
             root.name = Some(format!("parameter_{index}"));
             root
         }));
-        let (grammar, statuses) = onnx_genai_llguidance::panic_utils::catch_unwind(
+        let (grammar, statuses) = nxrt_llguidance::panic_utils::catch_unwind(
             std::panic::AssertUnwindSafe(|| TopLevelGrammar { grammars, max_tokens: None }
                 .compile_with_empty_json_roots(None, ParserLimits::default()))
         ).map_err(catalog_compile_error).context("compile wire and argument roots with one cumulative builder; repair malformed/unsupported schemas instead of dropping tools")?;
@@ -536,7 +532,7 @@ impl GrammarByteCursor {
         // Classify the parsed language before binding a vocabulary. A byte
         // environment cannot validate real model IDs or named special tokens.
         let (grammar, lexemes) =
-            onnx_genai_llguidance::panic_utils::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            nxrt_llguidance::panic_utils::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 GrammarInit::Serialized(TopLevelGrammar::from_lark(grammar.to_owned()))
                     .to_internal(None, ParserLimits::default())
             }))
@@ -589,7 +585,7 @@ impl GrammarByteCursor {
         let factory = ParserFactory::new(&env, InferenceCapabilities::default(), &[])
             .context("initialize byte grammar factory")?;
         let parser =
-            onnx_genai_llguidance::panic_utils::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            nxrt_llguidance::panic_utils::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 factory.create_parser_from_init_default(grammar)
             }))
             .with_context(|| {
@@ -905,7 +901,7 @@ mod tests {
             );
             assert!(
                 error
-                    .downcast_ref::<onnx_genai_llguidance::UnsatisfiableSchemaError>()
+                    .downcast_ref::<nxrt_llguidance::UnsatisfiableSchemaError>()
                     .is_none(),
                 "invalid/unsupported schema was classified as empty: {schema}: {error:#}"
             );
@@ -916,8 +912,8 @@ mod tests {
     fn json_schema_satisfiability_propagates_generation_policy_capability_errors() {
         let schema = serde_json::json!({"type":"object","properties":{"":{"type":"integer"}},"required":[""],"additionalProperties":false,"x-guidance":{"root_object_key_policy":{"min":1,"max":256}}});
         let error = json_schema_is_satisfiable(&schema).unwrap_err();
-        assert!(error.is::<onnx_genai_llguidance::RootObjectKeyPolicyError>());
-        assert!(!error.is::<onnx_genai_llguidance::UnsatisfiableSchemaError>());
+        assert!(error.is::<nxrt_llguidance::RootObjectKeyPolicyError>());
+        assert!(!error.is::<nxrt_llguidance::UnsatisfiableSchemaError>());
     }
 
     #[test]
@@ -939,8 +935,8 @@ mod tests {
     fn json_schema_satisfiability_rejects_invalid_policy_before_false_schema() {
         let schema = serde_json::json!({"allOf":[false],"x-guidance":{"root_object_key_policy":{"min":2,"max":1}}});
         let error = json_schema_is_satisfiable(&schema).unwrap_err();
-        assert!(!error.is::<onnx_genai_llguidance::UnsatisfiableSchemaError>());
-        assert!(!error.is::<onnx_genai_llguidance::RootObjectKeyPolicyError>());
+        assert!(!error.is::<nxrt_llguidance::UnsatisfiableSchemaError>());
+        assert!(!error.is::<nxrt_llguidance::RootObjectKeyPolicyError>());
         assert!(error.to_string().contains("compile standalone JSON Schema"));
     }
 
@@ -955,7 +951,7 @@ mod tests {
 
     #[test]
     fn parameter_catalog_keeps_documents_local_and_empty_roots_unmatchable() {
-        use onnx_genai_llguidance::api::GrammarRootStatus::{Compiled, NoInstances};
+        use nxrt_llguidance::api::GrammarRootStatus::{Compiled, NoInstances};
         let (cursor, statuses) = GrammarByteCursor::json_schema_catalog(&[
             json!(false),
             json!({"$id":"urn:shared","$defs":{"Args":{"const":{"x":1}}},"$ref":"#/$defs/Args"}),
@@ -984,7 +980,7 @@ mod tests {
 
     #[test]
     fn wire_and_argument_views_share_catalog_with_empty_branch_pruning() {
-        use onnx_genai_llguidance::api::GrammarRootStatus::{Compiled, NoInstances};
+        use nxrt_llguidance::api::GrammarRootStatus::{Compiled, NoInstances};
         let (cursor, statuses) = GrammarByteCursor::wire_schema_catalog(
             r#"start: "call:" ( @parameter_0 | @parameter_1 )"#,
             &[json!(false), json!({"const":{"city":"Paris"}})],
@@ -1095,7 +1091,7 @@ mod tests {
 
     #[test]
     fn empty_argument_roots_do_not_erase_an_independent_wire_language() {
-        use onnx_genai_llguidance::api::GrammarRootStatus::NoInstances;
+        use nxrt_llguidance::api::GrammarRootStatus::NoInstances;
         let (cursor, statuses) =
             GrammarByteCursor::wire_schema_catalog("start: \"ready\"", &[json!(false)], 5, 128)
                 .unwrap();
@@ -1110,7 +1106,7 @@ mod tests {
 
     #[test]
     fn all_empty_parameter_catalog_has_no_parser_or_dummy_language() {
-        use onnx_genai_llguidance::api::GrammarRootStatus::NoInstances;
+        use nxrt_llguidance::api::GrammarRootStatus::NoInstances;
         let (cursor, statuses) = GrammarByteCursor::json_schema_catalog(
             &[
                 json!(false),
