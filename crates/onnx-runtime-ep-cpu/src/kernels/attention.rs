@@ -1302,7 +1302,7 @@ impl AttentionKernel {
                         &bias
                     };
                     let mut local_ws_buf: Vec<u64>;
-                    let effective_ws = if workspace.is_some() {
+                    let effective_ws = if workspace.is_some() || self.storage.is_some() {
                         workspace
                     } else {
                         let plan = StoragePlan::new(
@@ -1318,10 +1318,13 @@ impl AttentionKernel {
                         } else {
                             let align = req.alignment.max(8);
                             local_ws_buf = vec![0u64; (need + align).div_ceil(8)];
-                            let base = local_ws_buf.as_mut_ptr() as usize;
-                            let aligned = (base + align - 1) & !(align - 1);
+                            let raw = local_ws_buf.as_mut_ptr().cast::<u8>();
+                            let offset = raw.align_offset(align);
+                            // SAFETY: `local_ws_buf` allocates at least `need + align` bytes and
+                            // `offset < align`, preserving pointer provenance over `need` bytes.
+                            let aligned = unsafe { raw.add(offset) };
                             Some(WorkspaceView::new(
-                                onnx_runtime_ep_api::DevicePtrMut(aligned as *mut std::ffi::c_void),
+                                onnx_runtime_ep_api::DevicePtrMut(aligned.cast()),
                                 need,
                             ))
                         }

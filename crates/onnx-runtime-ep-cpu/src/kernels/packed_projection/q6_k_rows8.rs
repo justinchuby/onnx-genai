@@ -9,6 +9,9 @@
 //! producing bit-identical (0 ULP) outputs to [`super::q8_k::q6_k_row_scalar`].
 use super::error;
 use super::q8_k::{ACTIVATION_BYTES, QK_K, ROWS8};
+#[cfg(target_arch = "x86_64")]
+use super::rows8_common::{self, GEMM_ROWS4, GEMM_ROWS8};
+use super::rows8_common::{Rows8Kernels, f16_le, f32_le, parallel_repack_groups, strip_q8_k_rows8};
 use onnx_runtime_ep_api::Result;
 
 const Q6_K_BYTES: usize = 210;
@@ -19,11 +22,6 @@ const QH_OFFSET: usize = 1184;
 /// 4-byte-interleaved `ql` (1024 B) + 4-byte-interleaved `qh` (512 B).
 pub(super) const Q6_K_ROWS8_BYTES: usize = 32 + 128 + 1024 + 512;
 
-#[cfg(target_arch = "x86_64")]
-pub(super) const GEMM_ROWS4: usize = 4;
-#[cfg(target_arch = "x86_64")]
-pub(super) const GEMM_ROWS8: usize = 8;
-
 /// Repacked byte count for `floor(N / 8) * 8` leading `Q6_K` rows; `None` when
 /// `N < 8` or `K == 0` or dimensions overflow.
 pub(super) fn q6_k_rows8_bytes(k: usize, n: usize) -> Option<usize> {
@@ -33,11 +31,6 @@ pub(super) fn q6_k_rows8_bytes(k: usize, n: usize) -> Option<usize> {
     (n / ROWS8)
         .checked_mul(k.div_ceil(QK_K))?
         .checked_mul(Q6_K_ROWS8_BYTES)
-}
-
-#[inline]
-fn f16_le(bytes: &[u8], off: usize) -> f32 {
-    half::f16::from_le_bytes([bytes[off], bytes[off + 1]]).to_f32()
 }
 
 #[inline]
@@ -95,32 +88,20 @@ pub(super) fn repack_q6_k_rows8(
     let row_stride = blocks * Q6_K_BYTES;
     let num_groups = n / ROWS8;
     let group_stride = blocks * Q6_K_ROWS8_BYTES;
-    if num_groups >= 16
-        && crate::kernels::decoded_projection::active_projection_pool_width() > 1
-        && !crate::kernels::decoded_projection::in_explicit_rayon_pool()
-    {
-        let grain = (num_groups / 32).max(1);
-        crate::task_runtime::chunk_runs_mut(target, group_stride, grain, |g_start, out_run| {
-            for (offset, group_out) in out_run.chunks_exact_mut(group_stride).enumerate() {
-                repack_one_group(packed, row_stride, g_start + offset, group_out);
-            }
-        });
-    } else {
-        for (g, group_out) in target.chunks_exact_mut(group_stride).enumerate() {
-            repack_one_group(packed, row_stride, g, group_out);
-        }
-    }
+    parallel_repack_groups(
+        target,
+        group_stride,
+        num_groups,
+        |group_index, group_out| {
+            repack_one_group(packed, row_stride, group_index, group_out);
+        },
+    );
     Ok(())
 }
 
 #[inline(always)]
-fn read_f32_le(block: &[u8], off: usize) -> f32 {
-    f32::from_le_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]])
-}
-
-#[inline(always)]
 fn act_scale(activation: &[u8]) -> f32 {
-    read_f32_le(activation, 0)
+    f32_le(activation, 0)
 }
 
 #[inline(always)]
@@ -192,7 +173,7 @@ pub(super) fn q6_k_rows8_scalar(group: &[u8], activations: &[u8]) -> [f32; ROWS8
             }
         }
         for lane in 0..ROWS8 {
-            sums[lane] += (a_d * read_f32_le(block, 4 * lane)) * scaled[lane] as f32;
+            sums[lane] += (a_d * f32_le(block, 4 * lane)) * scaled[lane] as f32;
         }
     }
     sums
@@ -202,19 +183,6 @@ pub(super) fn q6_k_rows8_scalar(group: &[u8], activations: &[u8]) -> [f32; ROWS8
 mod simd {
     use super::*;
     use std::arch::x86_64::*;
-
-    #[inline]
-    pub(super) fn has_avx512_vnni() -> bool {
-        std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-            && std::arch::is_x86_feature_detected!("avx512vl")
-            && std::arch::is_x86_feature_detected!("avx512vnni")
-    }
-
-    #[inline]
-    pub(super) fn has_avx2() -> bool {
-        std::arch::is_x86_feature_detected!("avx2")
-    }
 
     #[inline]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2")]
@@ -769,6 +737,74 @@ mod simd {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+fn q6_k_rows8_avx512_dispatch(group: &[u8], activations: &[u8]) -> [f32; ROWS8] {
+    // SAFETY: caller verified AVX-512F/BW/VL/VNNI.
+    unsafe { simd::q6_k_rows8_dot_vnni(group, activations) }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn q6_k_rows16_avx512_dispatch(
+    g0: &[u8],
+    g1: &[u8],
+    activations: &[u8],
+) -> ([f32; ROWS8], [f32; ROWS8]) {
+    // SAFETY: caller verified AVX-512F/BW/VL/VNNI.
+    unsafe { simd::q6_k_rows16_dot_vnni(g0, g1, activations) }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn q6_k_rows8_gemm4_avx512_dispatch(
+    group: &[u8],
+    activations: [&[u8]; GEMM_ROWS4],
+) -> [[f32; ROWS8]; GEMM_ROWS4] {
+    // SAFETY: caller verified AVX-512F/BW/VL/VNNI.
+    unsafe { simd::q6_k_rows8_gemm_vnni::<GEMM_ROWS4>(group, activations) }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn q6_k_rows8_gemm8_avx512_dispatch(
+    group: &[u8],
+    activations: [&[u8]; GEMM_ROWS8],
+) -> [[f32; ROWS8]; GEMM_ROWS8] {
+    // SAFETY: caller verified AVX-512F/BW/VL/VNNI.
+    unsafe { simd::q6_k_rows8_gemm_vnni::<GEMM_ROWS8>(group, activations) }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn q6_k_rows8_avx2_dispatch(group: &[u8], activations: &[u8]) -> [f32; ROWS8] {
+    // SAFETY: caller verified AVX2.
+    unsafe { simd::q6_k_rows8_dot_avx2(group, activations) }
+}
+
+fn select_kernels() -> Rows8Kernels {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if rows8_common::has_avx512_vnni() {
+            return Rows8Kernels {
+                rows8: q6_k_rows8_avx512_dispatch,
+                rows16: Some(q6_k_rows16_avx512_dispatch),
+                gemm4: Some(q6_k_rows8_gemm4_avx512_dispatch),
+                gemm8: Some(q6_k_rows8_gemm8_avx512_dispatch),
+            };
+        }
+        if rows8_common::has_avx2() {
+            return Rows8Kernels {
+                rows8: q6_k_rows8_avx2_dispatch,
+                rows16: None,
+                gemm4: None,
+                gemm8: None,
+            };
+        }
+    }
+    Rows8Kernels {
+        rows8: q6_k_rows8_scalar,
+        rows16: None,
+        gemm4: None,
+        gemm8: None,
+    }
+}
+
 /// Evaluate `features` over `rows` quantized `q8_k` activations using a
 /// governed `Q6_K rows8` repack for aligned 8-row groups and
 /// `IntegerRowDot::strip` for any tail features.
@@ -783,147 +819,23 @@ pub(super) fn strip_rows8(
     activation_stride: usize,
     rows: usize,
     features: std::ops::Range<usize>,
-    mut emit: impl FnMut(usize, usize, f32),
+    emit: impl FnMut(usize, usize, f32),
 ) -> Result<()> {
-    let blocks = activation_stride / ACTIVATION_BYTES;
-    let group_stride = blocks * Q6_K_ROWS8_BYTES;
-    if blocks == 0
-        || activation_stride != blocks * ACTIVATION_BYTES
-        || (n / ROWS8).checked_mul(group_stride) != Some(rows8.len())
-        || features.end > n
-    {
-        return Err(error(format!(
-            "q8_k Q6_K rows8 strip requires {}-byte repack for N={n}, features {features:?}; got {} repacked bytes with activation stride {activation_stride}",
-            (n / ROWS8).saturating_mul(group_stride),
-            rows8.len()
-        )));
-    }
-    let grouped = n / ROWS8 * ROWS8;
-    let activation =
-        |row: usize| &activations[row * activation_stride..(row + 1) * activation_stride];
-    #[cfg(target_arch = "x86_64")]
-    let use_avx512 = simd::has_avx512_vnni();
-    #[cfg(target_arch = "x86_64")]
-    let use_avx2 = !use_avx512 && simd::has_avx2();
-
-    #[cfg(target_arch = "x86_64")]
-    if rows == 1 && use_avx512 {
-        let act = activation(0);
-        let mut feature = features.start;
-        while feature < features.end {
-            if feature.is_multiple_of(ROWS8) && feature + 2 * ROWS8 <= features.end.min(grouped) {
-                let g0 = &rows8[feature / ROWS8 * group_stride..][..group_stride];
-                let g1 = &rows8[(feature / ROWS8 + 1) * group_stride..][..group_stride];
-                // SAFETY: `use_avx512` verified avx512f/bw/vl/vnni.
-                let (d0, d1) = unsafe { simd::q6_k_rows16_dot_vnni(g0, g1, act) };
-                for (lane, val) in d0.into_iter().enumerate() {
-                    emit(0, feature + lane, val);
-                }
-                for (lane, val) in d1.into_iter().enumerate() {
-                    emit(0, feature + ROWS8 + lane, val);
-                }
-                feature += 2 * ROWS8;
-                continue;
-            }
-            if feature.is_multiple_of(ROWS8) && feature + ROWS8 <= features.end.min(grouped) {
-                let group = &rows8[feature / ROWS8 * group_stride..][..group_stride];
-                // SAFETY: `use_avx512` verified avx512f/bw/vl/vnni.
-                let d0 = unsafe { simd::q6_k_rows8_dot_vnni(group, act) };
-                for (lane, val) in d0.into_iter().enumerate() {
-                    emit(0, feature + lane, val);
-                }
-                feature += ROWS8;
-                continue;
-            }
-            let stop = features.end.min((feature / ROWS8 + 1) * ROWS8);
-            dot.strip(
-                packed,
-                row_bytes,
-                act,
-                activation_stride,
-                1,
-                feature..stop,
-                &mut emit,
-            )?;
-            feature = stop;
-        }
-        return Ok(());
-    }
-
-    const ROW_TILE: usize = 64;
-    for row_start in (0..rows).step_by(ROW_TILE) {
-        let row_end = (row_start + ROW_TILE).min(rows);
-        let mut feature = features.start;
-        while feature < features.end {
-            if feature.is_multiple_of(ROWS8) && feature + ROWS8 <= features.end.min(grouped) {
-                let group = &rows8[feature / ROWS8 * group_stride..][..group_stride];
-                #[cfg(target_arch = "x86_64")]
-                let mut row = row_start;
-                #[cfg(not(target_arch = "x86_64"))]
-                let row = row_start;
-                #[cfg(target_arch = "x86_64")]
-                if use_avx512 {
-                    while row + GEMM_ROWS8 <= row_end {
-                        let a8 = std::array::from_fn(|offset| activation(row + offset));
-                        let tile = unsafe { simd::q6_k_rows8_gemm_vnni::<GEMM_ROWS8>(group, a8) };
-                        for (offset, row_dots) in tile.into_iter().enumerate() {
-                            for (lane, val) in row_dots.into_iter().enumerate() {
-                                emit(row + offset, feature + lane, val);
-                            }
-                        }
-                        row += GEMM_ROWS8;
-                    }
-                    while row + GEMM_ROWS4 <= row_end {
-                        let a4 = std::array::from_fn(|offset| activation(row + offset));
-                        let tile = unsafe { simd::q6_k_rows8_gemm_vnni::<GEMM_ROWS4>(group, a4) };
-                        for (offset, row_dots) in tile.into_iter().enumerate() {
-                            for (lane, val) in row_dots.into_iter().enumerate() {
-                                emit(row + offset, feature + lane, val);
-                            }
-                        }
-                        row += GEMM_ROWS4;
-                    }
-                }
-                for r in row..row_end {
-                    let act = activation(r);
-                    let dots = {
-                        #[cfg(target_arch = "x86_64")]
-                        {
-                            if use_avx512 {
-                                unsafe { simd::q6_k_rows8_dot_vnni(group, act) }
-                            } else if use_avx2 {
-                                unsafe { simd::q6_k_rows8_dot_avx2(group, act) }
-                            } else {
-                                q6_k_rows8_scalar(group, act)
-                            }
-                        }
-                        #[cfg(not(target_arch = "x86_64"))]
-                        {
-                            q6_k_rows8_scalar(group, act)
-                        }
-                    };
-                    for (lane, val) in dots.into_iter().enumerate() {
-                        emit(r, feature + lane, val);
-                    }
-                }
-                feature += ROWS8;
-                continue;
-            }
-            let stop = features.end.min((feature / ROWS8 + 1) * ROWS8);
-            let sub_acts = &activations[row_start * activation_stride..row_end * activation_stride];
-            dot.strip(
-                packed,
-                row_bytes,
-                sub_acts,
-                activation_stride,
-                row_end - row_start,
-                feature..stop,
-                |r, f, v| emit(row_start + r, f, v),
-            )?;
-            feature = stop;
-        }
-    }
-    Ok(())
+    strip_q8_k_rows8(
+        "q8_k Q6_K",
+        Q6_K_ROWS8_BYTES,
+        select_kernels(),
+        dot,
+        packed,
+        rows8,
+        row_bytes,
+        n,
+        activations,
+        activation_stride,
+        rows,
+        features,
+        emit,
+    )
 }
 
 #[cfg(test)]
