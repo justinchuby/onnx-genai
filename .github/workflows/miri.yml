@@ -243,7 +243,8 @@ jobs:
               kernels::identity::tests::identity_inplace_uninit_and_dtype_shape_guard_miri \
               kernels::shape::tests::shape_direct_uninit_host_and_shape_validation_miri \
               kernels::constant::tests::constant_host_validation_uninit_and_dtype_shape_guard_miri \
-              kernels::unsqueeze::tests::unsqueeze_validates_axes_duplicates_oob_host_and_uninit_miri
+              kernels::unsqueeze::tests::unsqueeze_validates_axes_duplicates_oob_host_and_uninit_miri \
+              kernels::movement_ops::tests::trilu_and_size_parallel_inplace_uninit_extreme_k_and_host_miri
           # The lib step above covers the pool's own unsafe. It does not cover
           # `tests/`, and that is the gap #1377 actually escaped through: every
           # other step in this lane is `--lib`, so an integration test could
