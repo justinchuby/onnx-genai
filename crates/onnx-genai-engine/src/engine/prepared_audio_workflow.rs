@@ -66,6 +66,7 @@ impl Program<'_> {
                 default: Some(value),
                 present_as: None,
                 externally_suppliable: false,
+                prompt_template: None,
             },
         );
         self.values.insert(name.into(), contract);

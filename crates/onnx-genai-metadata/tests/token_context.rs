@@ -62,6 +62,7 @@ fn fixture() -> InferenceMetadata {
             default: None,
             present_as: None,
             externally_suppliable: false,
+            prompt_template: None,
         },
     );
 
@@ -140,6 +141,7 @@ fn fixture() -> InferenceMetadata {
             default: None,
             present_as: None,
             externally_suppliable: false,
+            prompt_template: None,
         },
     );
     for state_name in ["causal_conv_history", "token_history"] {
@@ -263,6 +265,7 @@ fn add_request_aligned_padding(metadata: &mut InferenceMetadata) {
             default: None,
             present_as: None,
             externally_suppliable: false,
+            prompt_template: None,
         },
     );
 
@@ -414,6 +417,7 @@ fn token_context_invoke_rejects_ambiguous_branch_provenance() {
             default: None,
             present_as: None,
             externally_suppliable: false,
+            prompt_template: None,
         },
     );
     for (name, output_role) in [

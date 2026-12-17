@@ -26,6 +26,7 @@ pub(crate) struct WorldInputBinding {
     pub(crate) contract: TensorContract,
     pub(crate) default: Option<LiteralValue>,
     pub(crate) required: bool,
+    pub(crate) prompt_template: Option<String>,
 }
 
 /// Visual (image or video) output contract discovered from a `WorkflowSpec`.
@@ -122,6 +123,7 @@ impl WorldWorkflowProgram {
                     contract: input.contract.clone(),
                     default: input.default.clone(),
                     required: input.required,
+                    prompt_template: input.prompt_template.clone(),
                 })
             })
         };
@@ -137,6 +139,7 @@ impl WorldWorkflowProgram {
                         contract: input.contract.clone(),
                         default: input.default.clone(),
                         required: input.required,
+                        prompt_template: input.prompt_template.clone(),
                     },
                 )),
                 _ => None,

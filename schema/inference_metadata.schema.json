@@ -7215,6 +7215,13 @@
             "null"
           ]
         },
+        "prompt_template": {
+          "description": "Optional Jinja template applied by the serving boundary to format caller\nprompt text before tokenization (only valid on prompt/negative-prompt\nruntime inputs). Context variables: `prompt`, `negative_prompt`,\n`width`, `height`, `num_frames`, `fps`, `seconds`, `enable_audio`,\n`steps`, `guidance_scale`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "required": {
           "default": true,
           "type": "boolean"
