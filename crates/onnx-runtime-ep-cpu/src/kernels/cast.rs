@@ -117,6 +117,21 @@ pub struct CastFactory {
     pub opset: u64,
 }
 
+/// Parse the ONNX `Cast` `to` attribute without silent `i64 -> i32` truncation.
+/// Returns `Ok(None)` when absent, `Ok(Some(dt))` when valid, or `Err(reason)`
+/// when present with a non-integer or out-of-range/unknown ONNX dtype value.
+fn parse_cast_to(node: &Node) -> std::result::Result<Option<DataType>, String> {
+    match node.attr("to") {
+        None => Ok(None),
+        Some(onnx_runtime_ir::Attribute::Int(raw)) => i32::try_from(*raw)
+            .ok()
+            .and_then(DataType::from_onnx)
+            .map(Some)
+            .ok_or_else(|| format!("Cast: unsupported or out-of-range `to` attribute value {raw}")),
+        Some(_) => Err("Cast: `to` attribute must be an integer".into()),
+    }
+}
+
 impl KernelFactory for CastFactory {
     fn unsupported_reason(
         &self,
@@ -125,20 +140,17 @@ impl KernelFactory for CastFactory {
         _input_shapes: &[Shape],
         input_dtypes: &[DataType],
     ) -> Option<String> {
-        let target = node
-            .attr("to")
-            .and_then(|a| a.as_int())
-            .and_then(|raw| DataType::from_onnx(raw as i32));
+        let target = match parse_cast_to(node) {
+            Ok(target) => target,
+            Err(reason) => return Some(reason),
+        };
         let source = input_dtypes.first().copied();
         cast_unsupported_reason("Cast", opset, self.opset >= 28, source, target)
             .or_else(|| float8_cast::unsupported_reason("Cast", self.opset, source, target))
     }
 
     fn create(&self, node: &Node, _shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        let to = node
-            .attr("to")
-            .and_then(|a| a.as_int())
-            .and_then(|raw| DataType::from_onnx(raw as i32));
+        let to = parse_cast_to(node).map_err(EpError::KernelFailed)?;
         Ok(Box::new(CastKernel {
             to,
             float6: self.opset >= 28,
@@ -208,6 +220,10 @@ impl Kernel for CastKernel {
 }
 
 impl Kernel for CastLikeKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("CastLike", inputs, outputs, 2, 2, 1)?;
         inputs[1].validate()?;
@@ -2627,5 +2643,20 @@ mod contiguous_fast_path_tests {
             .map(|b| unsafe { b.assume_init() })
             .collect();
         assert_eq!(got_bool, vec![0, 1, 1, 1]);
+
+        // `to` attribute with high bits set must not silently truncate to Float32 (1)
+        // at either claim discovery (`unsupported_reason`) or kernel creation (`create`).
+        let mut bad_to = Node::new(onnx_runtime_ir::NodeId(0), "Cast", vec![], vec![]);
+        bad_to.attributes.insert(
+            "to".into(),
+            onnx_runtime_ir::Attribute::Int((1i64 << 32) | 1),
+        );
+        let factory = CastFactory { opset: 25 };
+        assert!(
+            factory
+                .unsupported_reason(&bad_to, 25, &[], &[DataType::Int32])
+                .is_some()
+        );
+        assert!(factory.create(&bad_to, &[]).is_err());
     }
 }

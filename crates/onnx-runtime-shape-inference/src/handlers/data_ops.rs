@@ -273,7 +273,7 @@ pub fn cast(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
             attr: "to".into(),
         });
     };
-    let Some(dtype) = DataType::from_onnx(to as i32) else {
+    let Some(dtype) = i32::try_from(to).ok().and_then(DataType::from_onnx) else {
         return Err(ShapeInferError::Invalid {
             op: "Cast".into(),
             detail: format!("unknown target dtype {to}"),

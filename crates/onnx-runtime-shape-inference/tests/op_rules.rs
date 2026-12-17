@@ -5583,6 +5583,23 @@ fn cast_changes_dtype_keeps_shape_and_shape_data() {
     let sd = outs[0].shape_data.as_ref().unwrap();
     assert_eq!(sd.dtype, DataType::Int32);
     assert_eq!(sd.elems, vec![sym(0), c(8)]);
+
+    // `to` attribute with high bits set must not silently truncate to Float32 (1).
+    let bad_n = with_attr(node("Cast", 1, 1), "to", Attribute::Int((1i64 << 32) | 1));
+    let reg = InferenceRegistry::default_registry();
+    let mut imports = HashMap::new();
+    imports.insert(String::new(), 13u64);
+    let mut interner = SymbolInterner::new(0x8000_0000);
+    assert!(
+        reg.infer_node(
+            &bad_n,
+            &imports,
+            vec![f32in(vec![c(2)])],
+            MergePolicy::Strict,
+            &mut interner,
+        )
+        .is_err()
+    );
 }
 
 #[test]
