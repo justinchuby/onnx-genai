@@ -309,11 +309,12 @@ fn aliased_and_strided_output_preserves_complete_source_reads() {
     let mut data = [
         3f32, 4., 0., 0., 5., 12., -99., -99., -99., -99., -99., -99.,
     ];
+    let base_ptr = data.as_mut_ptr();
     let mut input = x.view();
-    input.data = onnx_runtime_ep_api::DevicePtr(data.as_ptr().cast());
+    input.data = onnx_runtime_ep_api::DevicePtr(base_ptr.cast_const().cast());
     let mut output = Owned::zeros_f32(&[2, 3]);
     let mut view = output.view_mut();
-    view.data = onnx_runtime_ep_api::DevicePtrMut(data.as_mut_ptr().cast());
+    view.data = onnx_runtime_ep_api::DevicePtrMut(base_ptr.cast());
     view.strides = &[6, 2];
     k.execute_prepared(&[input], &mut [view]).unwrap();
     for (i, want) in [0.6, 0.8, 0., 0., 5. / 13., 12. / 13.]
@@ -410,13 +411,14 @@ fn reversed_input_shifted_output_overlap_and_special_values_keep_snapshot_semant
     let k = LpNormalizationKernel { axis: 1, p: 2 };
     let owner = Owned::f32(&[2, 3], &[0.; 6]);
     let mut backing = [3f32, 4., 0., 0., 5., 12., -99.];
+    let base_ptr = backing.as_mut_ptr();
     let mut x = owner.view();
-    x.data = onnx_runtime_ep_api::DevicePtr(backing.as_ptr().cast());
+    x.data = onnx_runtime_ep_api::DevicePtr(base_ptr.cast_const().cast());
     x.byte_offset = 12;
     x.strides = &[-3, 1];
     let mut y = Owned::zeros_f32(&[2, 3]);
     let mut output = y.view_mut();
-    output.data = onnx_runtime_ep_api::DevicePtrMut(unsafe { backing.as_mut_ptr().add(1).cast() });
+    output.data = onnx_runtime_ep_api::DevicePtrMut(unsafe { base_ptr.add(1).cast() });
     k.execute_prepared(&[x], &mut [output]).unwrap();
     for (got, want) in backing[1..]
         .iter()
