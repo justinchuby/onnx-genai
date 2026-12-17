@@ -399,10 +399,17 @@ impl ResizeKernel {
             CoordinateMode::TfCropAndResize => {
                 let input_span = input_size.saturating_sub(1) as f64;
                 if output_size > 1 {
-                    roi_start * input_span
-                        + x * (roi_end - roi_start) * input_span / (output_size - 1) as f64
+                    let last = (output_size - 1) as f64;
+                    if x == 0.0 {
+                        roi_start * input_span
+                    } else if x == last {
+                        roi_end * input_span
+                    } else {
+                        let t = x / last;
+                        ((1.0 - t) * roi_start + t * roi_end) * input_span
+                    }
                 } else {
-                    0.5 * (roi_start + roi_end) * input_span
+                    (0.5 * roi_start + 0.5 * roi_end) * input_span
                 }
             }
             CoordinateMode::HalfPixelSymmetric => {
@@ -455,9 +462,9 @@ impl ResizeKernel {
         }
     }
 
-    fn axis_samples(&self, coordinate: f64, size: usize, scale: f64) -> Vec<(usize, f64)> {
+    fn axis_samples(&self, coordinate: f64, size: usize, scale: f64) -> Result<Vec<(usize, f64)>> {
         match self.mode {
-            Mode::Nearest => vec![(self.nearest_index(coordinate, size), 1.0)],
+            Mode::Nearest => Ok(vec![(self.nearest_index(coordinate, size), 1.0)]),
             Mode::Linear => {
                 if self.antialias && scale < 1.0 {
                     return self.antialias_samples(coordinate, size, scale, 1.0, |x| {
@@ -466,13 +473,16 @@ impl ResizeKernel {
                 }
                 let low = coordinate.floor() as i64;
                 let fraction = coordinate - low as f64;
-                if fraction == 0.0 {
-                    vec![(low.clamp(0, size as i64 - 1) as usize, 1.0)]
+                if fraction == 0.0 || !fraction.is_finite() {
+                    Ok(vec![(low.clamp(0, size as i64 - 1) as usize, 1.0)])
                 } else {
-                    vec![
+                    Ok(vec![
                         (low.clamp(0, size as i64 - 1) as usize, 1.0 - fraction),
-                        ((low + 1).clamp(0, size as i64 - 1) as usize, fraction),
-                    ]
+                        (
+                            low.saturating_add(1).clamp(0, size as i64 - 1) as usize,
+                            fraction,
+                        ),
+                    ])
                 }
             }
             Mode::Cubic => {
@@ -485,7 +495,7 @@ impl ResizeKernel {
                 let mut samples = Vec::with_capacity(4);
                 let mut sum = 0.0;
                 for offset in -1..=2 {
-                    let index = base + offset;
+                    let index = base.saturating_add(offset);
                     let mut weight = self.cubic_weight(coordinate - index as f64);
                     if self.exclude_outside && (index < 0 || index >= size as i64) {
                         weight = 0.0;
@@ -498,7 +508,7 @@ impl ResizeKernel {
                         *weight /= sum;
                     }
                 }
-                samples
+                Ok(samples)
             }
         }
     }
@@ -512,21 +522,35 @@ impl ResizeKernel {
         scale: f64,
         base_radius: f64,
         kernel: impl Fn(f64) -> f64,
-    ) -> Vec<(usize, f64)> {
+    ) -> Result<Vec<(usize, f64)>> {
         let floor = coordinate.floor() as i64;
         let frac = coordinate - floor as f64;
         let (ratio, base) = if frac == 0.0 {
-            (1.0, floor - 1)
+            (1.0, floor.saturating_sub(1))
         } else {
             (frac, floor)
         };
         let start = (-base_radius / scale).floor() as i64 + 1;
-        let end = 2 - start;
+        let end = 2_i64.saturating_sub(start);
         let max_index = size as i64 - 1;
-        let mut samples: Vec<(usize, f64)> = Vec::with_capacity((end - start).max(0) as usize);
+        let tap_count = usize::try_from(end.saturating_sub(start).max(0)).map_err(|_| {
+            EpError::KernelFailed(format!(
+                "{OP}: antialias filter window ({start}..{end}) for scale={scale} exceeds addressable capacity"
+            ))
+        })?;
+        // Only allocate up to the distinct clamped input indices (`size`) rather
+        // than the raw filter width when downsampling extreme extents, and fail
+        // cleanly via `try_reserve` if the requested table cannot fit in memory.
+        let reserve = tap_count.min(size).min(1024);
+        let mut samples: Vec<(usize, f64)> = Vec::new();
+        samples.try_reserve(reserve).map_err(|err| {
+            EpError::KernelFailed(format!(
+                "{OP}: cannot allocate antialias filter taps ({tap_count} taps for scale={scale}): {err}"
+            ))
+        })?;
         let mut sum = 0.0;
         for i in start..end {
-            let index = base + i;
+            let index = base.saturating_add(i);
             if self.exclude_outside && (index < 0 || index > max_index) {
                 continue;
             }
@@ -542,6 +566,12 @@ impl ResizeKernel {
             {
                 last.1 += weight;
             } else {
+                samples.try_reserve(1).map_err(|err| {
+                    EpError::KernelFailed(format!(
+                        "{OP}: cannot grow antialias filter taps ({} taps): {err}",
+                        samples.len() + 1
+                    ))
+                })?;
                 samples.push((clamped, weight));
             }
         }
@@ -552,7 +582,7 @@ impl ResizeKernel {
         } else if samples.is_empty() {
             samples.push((0, 0.0));
         }
-        samples
+        Ok(samples)
     }
 
     fn separable_interpolate(
@@ -765,14 +795,6 @@ impl ResizeKernel {
                 "{OP}: expected up to four input slots"
             )));
         }
-        if inputs[0].shape.contains(&0) {
-            return Err(EpError::KernelFailed(format!(
-                "{OP}: WHAT: input shape {:?} contains a zero extent. \
-                 WHY: interpolation cannot sample an empty axis. \
-                 HOW: avoid resizing empty tensors or route this case to another EP.",
-                inputs[0].shape
-            )));
-        }
 
         let axes = normalize_axes(self.axes.as_deref(), inputs[0].shape.len())?;
         let (roi_input, scales_input, sizes_input) = if self.since_version == 10 {
@@ -850,6 +872,23 @@ impl ResizeKernel {
             vec![0.0; 2 * axes.len()]
         };
 
+        if output_shape.contains(&0) {
+            return Ok(ResizeSamplingTables {
+                sample_maps: Vec::new(),
+                outside_maps: Vec::new(),
+                nearest: self.mode == Mode::Nearest,
+                extrapolation: self.extrapolation_value,
+            });
+        }
+        if inputs[0].shape.contains(&0) {
+            return Err(EpError::KernelFailed(format!(
+                "{OP}: WHAT: input shape {:?} contains a zero extent for non-empty output {output_shape:?}. \
+                 WHY: interpolation cannot sample an empty axis. \
+                 HOW: provide non-empty resized axes or an empty output shape.",
+                inputs[0].shape
+            )));
+        }
+
         let mut axis_positions = vec![None; output_shape.len()];
         for (position, &axis) in axes.iter().enumerate() {
             axis_positions[axis] = Some(position);
@@ -869,16 +908,20 @@ impl ResizeKernel {
                         roi[position],
                         roi[axes.len() + position],
                     );
-                    axis_outside.push(
-                        self.coordinate_mode == CoordinateMode::TfCropAndResize
-                            && (coordinate < 0.0
-                                || coordinate > inputs[0].shape[axis].saturating_sub(1) as f64),
-                    );
-                    axis_samples.push(self.axis_samples(
-                        coordinate,
-                        inputs[0].shape[axis],
-                        effective_scales[axis],
-                    ));
+                    let outside = self.coordinate_mode == CoordinateMode::TfCropAndResize
+                        && (!coordinate.is_finite()
+                            || coordinate < 0.0
+                            || coordinate > inputs[0].shape[axis].saturating_sub(1) as f64);
+                    axis_outside.push(outside);
+                    if outside {
+                        axis_samples.push(Vec::new());
+                    } else {
+                        axis_samples.push(self.axis_samples(
+                            coordinate,
+                            inputs[0].shape[axis],
+                            effective_scales[axis],
+                        )?);
+                    }
                 } else {
                     axis_outside.push(false);
                     axis_samples.push(vec![(output_axis_index, 1.0)]);
@@ -907,9 +950,12 @@ impl Kernel for ResizeKernel {
                 inputs[0].dtype, outputs[0].dtype
             )));
         }
+        let plan = self.sampling_tables(inputs, outputs[0].shape)?;
+        if outputs[0].shape.contains(&0) {
+            return Ok(());
+        }
         let input_strides = contiguous_strides(inputs[0].shape)?;
         let output_numel = checked_numel(outputs[0].shape, "output")?;
-        let plan = self.sampling_tables(inputs, outputs[0].shape)?;
         let ResizeSamplingTables {
             sample_maps,
             outside_maps,
@@ -1652,6 +1698,81 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn resize_antialias_handles_empty_batch_and_extreme_tf_crop_and_resize_roi() {
+        // 1. Valid empty batch on untouched axis with antialiased downsampling.
+        let empty_x = Owned::f32(&[0, 3, 8, 8], &[]);
+        let scales = Owned::f32(&[2], &[0.5, 0.5]);
+        let mut empty_y = Owned::f32(&[0, 3, 4, 4], &[]);
+        kernel(
+            18,
+            &[
+                ("mode", Attribute::String("linear".into())),
+                ("antialias", Attribute::Int(1)),
+                ("axes", Attribute::Ints(vec![-2, -1])),
+            ],
+        )
+        .execute(
+            &[empty_x.view(), absent(DataType::Float32), scales.view()],
+            &mut [empty_y.view_mut()],
+        )
+        .unwrap();
+        assert!(empty_y.to_f32().is_empty());
+
+        // 2. tf_crop_and_resize with extreme negative finite ROI wholly outside [0, size-1]
+        // must return extrapolation_value without overflowing i64 tap indices.
+        let x = Owned::f32(&[4], &[1.0, 2.0, 3.0, 4.0]);
+        let roi = Owned::f32(&[2], &[-1e20, -5e19]);
+        let scale = Owned::f32(&[1], &[0.5]);
+        let mut y = Owned::f32(&[2], &[f32::NAN; 2]);
+        kernel(
+            18,
+            &[
+                ("mode", Attribute::String("linear".into())),
+                ("antialias", Attribute::Int(1)),
+                (
+                    "coordinate_transformation_mode",
+                    Attribute::String("tf_crop_and_resize".into()),
+                ),
+                ("extrapolation_value", Attribute::Float(-7.5)),
+            ],
+        )
+        .execute(&[x.view(), roi.view(), scale.view()], &mut [y.view_mut()])
+        .unwrap();
+        assert_close(&y.to_f32(), &[-7.5, -7.5]);
+
+        // 3. Extreme finite start with in-bounds end (`[-f64::MAX, 1.0]`) must still
+        // sample the in-bounds endpoint (`input[3] = 4.0`) instead of yielding NaN.
+        let make_f64 = |shape: &[usize], vals: &[f64]| Owned {
+            bytes: vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            shape: shape.to_vec(),
+            strides: onnx_runtime_ir::compute_contiguous_strides(shape).unwrap(),
+            dtype: DataType::Float64,
+        };
+        let x_f64 = make_f64(&[4], &[1.0, 2.0, 3.0, 4.0]);
+        let roi_f64 = make_f64(&[2], &[-f64::MAX, 1.0]);
+        let mut y_f64 = Owned::zeros(DataType::Float64, &[2]);
+        kernel(
+            18,
+            &[
+                ("mode", Attribute::String("linear".into())),
+                ("antialias", Attribute::Int(0)),
+                (
+                    "coordinate_transformation_mode",
+                    Attribute::String("tf_crop_and_resize".into()),
+                ),
+                ("extrapolation_value", Attribute::Float(-7.5)),
+            ],
+        )
+        .execute(
+            &[x_f64.view(), roi_f64.view(), scale.view()],
+            &mut [y_f64.view_mut()],
+        )
+        .unwrap();
+        let got_f64 = to_dense::<f64>(&y_f64.view()).unwrap();
+        assert_eq!(got_f64, vec![-7.5, 4.0]);
     }
 
     #[test]

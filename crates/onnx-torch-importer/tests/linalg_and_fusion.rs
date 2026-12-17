@@ -1,4 +1,5 @@
-//! Phase 3b pure-Rust integration tests for `onnx-torch-importer`:
+//! Pure-Rust integration tests for `onnx-torch-importer` covering `pkg.torch.aten` linear algebra,
+//! portable model-local `FunctionProto` fallbacks, and import-time `StandardOpFusion`:
 //! 1. All `pkg.torch.aten` opset-1 linalg ops (`linalg_inv`, `linalg_inv_ex`, `linalg_cholesky_ex`,
 //!    `cholesky_inverse`, `cholesky_solve`, `linalg_solve_triangular`, `linalg_lu_factor_ex`,
 //!    `linalg_lu`, `linalg_lu_solve`, `linalg_solve`, `linalg_solve_ex`, `linalg_qr`, `linalg_svd`,
@@ -1313,7 +1314,7 @@ fn standard_op_fusion_fuses_rope_rmsnorm_swiglu_and_linear_attention_at_import()
     }
 }
 
-// ── Review-fix regression tests (items 1–14) ────────────────────────────────
+// ── Linear algebra, FunctionProto, and complex edge-case regressions ────────
 
 /// Item 1: real-only linalg ops must reject packed complex matrices instead of silently treating
 /// the `[..., 2]` real/imag lane as a matrix dimension.
@@ -2247,13 +2248,10 @@ fn complex_literal_fx_precision_and_complex_alpha() {
     }
 }
 
-/// Final 3 polish regressions:
-/// 1. `info`-only `cholesky_ex(check_errors=True)` keeps the checked op alive under DCE (`optimize=true`)
-///    and still errors on non-SPD `diag(1, 0)`.
-/// 2. `torch.full((2,), 1+0j, dtype=torch.float32).relu()` emits a real tensor (not packed complex).
-/// 3. `linalg_cond(zeros(2, 2), p="nuc")` returns `NaN`, while `linalg_cond(diag(1, 0), p="nuc")` returns `+inf`.
+/// Regressions for `info`-only `check_errors=True` DCE liveness, explicit real `dtype` on
+/// complex `aten.full` literals, and `linalg_cond(zeros, p="nuc") == NaN`.
 #[test]
-fn review_final_three_fixes_info_only_dce_real_full_and_cond_nuc_zero() {
+fn linalg_info_only_dce_real_full_and_cond_nuc_zero() {
     // 1. info-only cholesky_ex(check_errors=True) with optimize=true
     let chol_info_only = build_stateless_pt2(
         &[("a", 7, &[2, 2])],

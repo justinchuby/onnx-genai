@@ -118,11 +118,15 @@ pub(super) fn resolve(
         ));
     }
     let field_prefix = format!("{prefix}.");
+    let has_decision = index
+        .metadata
+        .contains_key(format!("{prefix}.decision.type").as_str());
     for field in index.metadata.keys() {
         if let Some(suffix) = field.strip_prefix(field_prefix.as_str())
             && !COMMON_FACTS.contains(&suffix)
             && !(profile.attention_scale && suffix == "attention.scale")
             && !(profile.rope_switch && suffix == "rope.scaling.finetuned")
+            && !(has_decision && suffix.starts_with("decision."))
         {
             return Err(bad(
                 prefix,

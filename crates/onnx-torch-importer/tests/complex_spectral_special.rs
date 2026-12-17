@@ -1,4 +1,6 @@
-//! Phase 3a pure-Rust unit & integration tests for `onnx-torch-importer`:
+//! Pure-Rust unit & integration tests for `onnx-torch-importer` covering complex tensors,
+//! spectral ops (`DFT`, `STFT`, window generators), special functions, symbolic passthrough,
+//! standard linear algebra, and zero-copy mmap weight loading:
 //! - Streamlined complex ops (packed `[..., 2]` representation: constructors, views, arithmetic,
 //!   math, matmul, mixed real+complex promotion, movement & reductions preserving the trailing lane)
 //! - Native opset 29 `DFT`, `STFT`, `HannWindow`, `HammingWindow`, `BlackmanWindow`
@@ -507,6 +509,14 @@ fn fft_rfft_irfft_and_windows_emit_native_opset29_ops() {
     let prog = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
     assert!(has_op(&prog.graph, "DFT"));
     assert!(has_op(&prog.graph, "HannWindow"));
+    assert!(
+        prog.graph.nodes().iter().any(|(_, n)| {
+            n.op_type == "HammingWindow"
+                && n.attr("alpha").and_then(|a| a.as_float()) == Some(0.54)
+                && n.attr("beta").and_then(|a| a.as_float()) == Some(0.46)
+        }),
+        "aten.hamming_window must emit native opset-29 HammingWindow(alpha=0.54, beta=0.46)"
+    );
     assert!(has_op(&prog.graph, "BlackmanWindow"));
 
     #[cfg(feature = "session")]
@@ -1147,11 +1157,11 @@ fn zero_copy_mmap_weights_for_stored_on_disk_pt2_and_inline_fallbacks() {
 }
 
 // ============================================================================
-// 7. Self-Review Regression Tests (Items 3–21)
+// 7. Edge-Case Regression Tests
 // ============================================================================
 
 #[test]
-fn review_symbolic_domain_normalization_opset29_preservation_and_conflicts() {
+fn symbolic_domain_normalization_opset29_preservation_and_conflicts() {
     // 1. `"ai.onnx"` normalizes to `""` and preserves opset 29 even when `version = 18` is passed.
     let ok_nodes = json!([
         {
@@ -1247,7 +1257,7 @@ fn review_symbolic_domain_normalization_opset29_preservation_and_conflicts() {
 
 #[cfg(feature = "session")]
 #[test]
-fn review_complex_div_sqrt_log_atan2_movement_and_promotion() {
+fn complex_div_sqrt_log_atan2_movement_and_promotion() {
     // ScalarType: Float=7, Double=8, ComplexFloat=10, ComplexDouble=11
     let nodes = json!([
         // Overflow/underflow-safe Smith complex/complex and real/complex division
@@ -1427,7 +1437,7 @@ fn review_complex_div_sqrt_log_atan2_movement_and_promotion() {
 
 #[cfg(feature = "session")]
 #[test]
-fn review_complex_symbolic_split_and_fft_stft_window_edge_cases() {
+fn complex_symbolic_split_and_fft_stft_window_edge_cases() {
     // 1. Complex symbolic `split(split_size=6)` on runtime length 10 -> [6, 4] (NOT [5, 5]).
     let sym_ep = wrap_ep(
         json!({
@@ -1624,7 +1634,7 @@ fn review_complex_symbolic_split_and_fft_stft_window_edge_cases() {
 
 #[cfg(feature = "session")]
 #[test]
-fn review_special_xlogy_nan_large_gammainc_small_ndtri_k_and_negative_zeta() {
+fn special_xlogy_nan_large_gammainc_small_ndtri_k_and_negative_zeta() {
     let nodes = json!([
         {
             "target": "torch.ops.aten.xlogy.Tensor",
@@ -1761,7 +1771,7 @@ fn review_special_xlogy_nan_large_gammainc_small_ndtri_k_and_negative_zeta() {
 }
 
 #[test]
-fn review_linalg_and_core_fixes() {
+fn linalg_std_and_core_edge_cases() {
     // 1. Reject unsupported matrix_norm orders with actionable diagnostics.
     let bad_norm_bytes = build_stateless_pt2(
         &[("m", 7, &[2, 2])],
@@ -1965,7 +1975,7 @@ fn review_linalg_and_core_fixes() {
 }
 
 #[test]
-fn review_pass2_five_final_fixes() {
+fn ldexp_fp16_hamming_int64_gradient_bessel_k_and_negative_zeta() {
     // ScalarType: Long=5, Half=6, Float=7, Double=8
     let nodes = json!([
         // 1. ldexp with floating-point exponents: ldexp([1.0, 0.5], [0.5, 128.0]) == [sqrt(2), 2^127]
@@ -2153,5 +2163,61 @@ fn review_pass2_five_final_fixes() {
             (actual_zeta - expected_zeta).abs() < 1e-5,
             "zeta(2, -1000.5): actual={actual_zeta} expected={expected_zeta}"
         );
+    }
+}
+
+/// Float64 `hamming_window` with custom non-f32-representable `alpha = 1e40` stays finite in
+/// `Float64` instead of narrowing `alpha` to `f32::INFINITY`, while default `Float64` uses native
+/// opset-29 `HammingWindow` with exact `f64` defaults.
+#[test]
+fn float64_hamming_window_custom_non_f32_alpha_and_default_native() {
+    let nodes = json!([
+        {
+            "target": "torch.ops.aten.hamming_window.periodic_alpha_beta",
+            "inputs": [
+                {"name": "window_length", "arg": {"as_int": 4}, "kind": 1},
+                {"name": "periodic", "arg": {"as_bool": true}, "kind": 1},
+                {"name": "alpha", "arg": {"as_float": 1e40}, "kind": 1},
+                {"name": "beta", "arg": {"as_float": 0.46}, "kind": 1},
+                {"name": "dtype", "arg": {"as_scalar_type": 8}, "kind": 2}
+            ],
+            "outputs": [{"as_tensor": {"name": "ham_huge"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.hamming_window.default",
+            "inputs": [
+                {"name": "window_length", "arg": {"as_int": 4}, "kind": 1},
+                {"name": "dtype", "arg": {"as_scalar_type": 8}, "kind": 2}
+            ],
+            "outputs": [{"as_tensor": {"name": "ham_f64_def"}}],
+            "metadata": {}
+        }
+    ]);
+    let bytes = build_stateless_pt2(
+        &[],
+        &["ham_huge", "ham_f64_def"],
+        nodes,
+        vec![("ham_huge", 8, &[4]), ("ham_f64_def", 8, &[4])],
+    );
+    let prog = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
+    assert!(prog.graph.nodes().iter().any(|(_, n)| {
+        n.op_type == "HammingWindow" && n.attr("alpha").is_none() && n.attr("beta").is_none()
+    }));
+
+    #[cfg(feature = "session")]
+    {
+        let outs = run_cpu(&bytes, &[]);
+        let huge = read_f64_vec(&outs[0]);
+        assert_eq!(huge.len(), 4);
+        assert!(
+            huge.iter()
+                .all(|v| v.is_finite() && (*v - 1e40).abs() <= 1e26),
+            "Float64 hamming_window(alpha=1e40) must remain finite ~1e40, got {huge:?}"
+        );
+        let def_v = read_f64_vec(&outs[1]);
+        for (a, e) in def_v.iter().zip([0.08_f64, 0.54, 1.0, 0.54]) {
+            assert!((a - e).abs() < 1e-12, "f64 default mismatch: {a} vs {e}");
+        }
     }
 }

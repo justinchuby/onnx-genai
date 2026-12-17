@@ -66,23 +66,25 @@ PyTorch `ExportedProgram` 通过 `OutputSpec::BufferMutation` 与 `OutputSpec::P
 > [!important] 精确类型提升与数值语义保持
 > `promotion.rs` 复现 PyTorch 的三层提升优先级（高维张量 > 0-D 标量张量 > Python 标量，以及 `float16 + bfloat16 -> float32`）。对于 `int64` 标量与有符号/无符号地板除（floor division），降级代码避免经由浮点往返，防止大整数精度丢失。
 
-## 四、支持的算子降级范围（Phase 1 – Phase 3b）与自动标准算子融合
+## 四、支持的算子降级范围与自动标准算子融合
 
-| 阶段 / 模块 | 支持范围 | 典型目标算子 |
+`crates/onnx-torch-importer/src/ops/` 按算子域组织，所有内置降级路径均落在 `ai.onnx` opset 29（与 8 个 `pkg.torch.aten` opset 1 线性代数算子），**绝不主动发射 `com.microsoft` 算子**（由源码字面量守卫测试 `importer_source_emits_zero_com_microsoft_ops` 持续检查；调用方通过 `onnx_symbolic._symbolic*` 显式透传的外部自定义域节点除外）：
+
+| 模块 | 支持范围 | 典型目标算子 |
 |---|---|---|
-| Phase 1 · `symops` / `prims` / `factories` | 符号算术、`prims.*` 广播与归约、张量构造 | `Shape`、`Range`、`ConstantOfShape`、`EyeLike` |
-| Phase 1 · `core` / `embedding` / `nn` / `normalization` | 算术/位运算/比较、索引/scatter、线性/卷积/归一化/池化、4-D MHA/GQA SDPA | `Attention`（4-D）、`RMSNormalization`、`Swish`、`Celu`、`Mish`、`Trilu`、`Einsum`、`ScatterElements(mean)` |
-| Phase 2 · `hop` | `cond`、`while_loop`、`scan`（正/反向）、`invoke_subgraph`、`auto_functionalized(_v2)` | `If`、`Loop`、`Scan`（使用 `Graph::set_subgraph` 与词法捕获） |
-| Phase 2 · `sequences` | 列表/序列拆分与拼接、静态已知元数快路径 | `SequenceConstruct`/`At`/`Insert`/`Erase`/`Length`、`SplitToSequence`、`ConcatFromSequence`、`Split` |
-| Phase 2 · `quantized` | `quantized_decomposed`、伪量化、`torchao` affine/FP8/int4 weight-only | opset 29 分块 `QuantizeLinear`/`DequantizeLinear`（`axis` + `block_size` + `output_dtype`）、`com.microsoft::MatMulNBits` |
-| Phase 2 · `vision` | 采样网格、`im2col`/`col2im` 折叠展开、可变形卷积、上采样、ROI、NMS、pixel shuffle/unshuffle | `GridSample`、`AffineGrid`、`Col2Im`、`Resize`（`axes`/`antialias`/`cubic_coeff_a`）、`DeformConv`、`RoiAlign`、`MaxRoiPool`、`NonMaxSuppression`、`DepthToSpace`/`SpaceToDepth(CRD)` |
-| Phase 2 · `recurrent` | 多层/双向 `lstm`/`gru`/`rnn_tanh`/`rnn_relu`（含门控顺序重排） | `LSTM`、`GRU`（`linear_before_reset=1`）、`RNN` |
-| Phase 2 · `residual` | 按位类型重解释、对数累积和、距离矩阵、去重、分桶、统计与行列式 | `BitCast`、`LogCumSumExp`、`Unique`、`Compress`、`CenterCropPad`、`Det`、`com.microsoft::CDist` |
-| Phase 3a · `complex` / `fft` | 打包 `[..., 2]` 复数算术/视图/矩阵乘/归约（含复数标量字面量）、1-D/2-D/N-D FFT、STFT（已从 Phase 2 `residual` 迁入并扩展）与窗函数 | `DFT`、`STFT`、`HannWindow`、`BlackmanWindow`（以及 `0.54/0.46` Hamming 窗） |
-| Phase 3a · `special` / `symbolic` / `linalg_std` | 特殊函数（Bessel、`lgamma`/`digamma`/`polygamma`/`zeta`/`igamma`、`ndtr`/`ndtri` 等）、`onnx_symbolic._symbolic*` 直通、标准范数/`multi_dot`/`tensordot`/`kron`/`gradient`/`trapezoid` | 标准 `ai.onnx` opset 29 组合与 `Einsum`、`BitCast` |
-| Phase 3b · `linalg` & `linalg_functions` | 矩阵求逆、Cholesky、三角/LU 求解、QR、SVD、Eigh 及派生算子（`slogdet`、谱/核范数、`pinv`、`matrix_rank`、`cond`、`lstsq` 的默认/`gelsy`/`gelsd`/`gelss` driver，拒绝 `gels`） | 8 个快速分块 BLAS-3 **`pkg.torch.aten` opset 1** 算子（绝不扩展 `com.microsoft`），并为其中 5 个（`linalg_inv`、`linalg_solve_triangular`、`linalg_cholesky_ex`、`linalg_lu_factor_ex`、`linalg_lu_solve`）自动附加无捕获、多态的标准 opset 29 `graph.model_functions` 回退体 |
+| `symops` / `prims` / `factories` | 符号算术、`prims.*` 广播与归约、张量构造 | `Shape`、`Range`、`ConstantOfShape`、`EyeLike` |
+| `core` / `embedding` / `nn` / `normalization` | 算术/位运算/比较、索引/scatter、线性/卷积/归一化/池化、4-D MHA/GQA SDPA | `Attention`（4-D）、`RMSNormalization`、`Swish`、`Celu`、`Mish`、`Trilu`、`Einsum`、`ScatterElements(mean)` |
+| `hop` | `cond`、`while_loop`、`scan`（正/反向）、`invoke_subgraph`、`auto_functionalized(_v2)` | `If`、`Loop`、`Scan`（使用 `Graph::set_subgraph` 与词法捕获） |
+| `sequences` | 列表/序列拆分与拼接、静态已知元数快路径 | `SequenceConstruct`/`At`/`Insert`/`Erase`/`Length`、`SplitToSequence`、`ConcatFromSequence`、`Split` |
+| `quantized` | `quantized_decomposed`、伪量化、`torchao` affine/FP8/int4 weight-only（含单组 packed zero points 与非整除 `K` 切片） | 纯 opset 29 nibble 解包 + 分块 `QuantizeLinear`/`DequantizeLinear`（`axis` + `block_size` + `output_dtype`）+ `MatMul`（零 `com.microsoft::MatMulNBits`） |
+| `vision` | 采样网格、`im2col`/`col2im` 折叠展开、可变形卷积、上采样（抗锯齿 `exclude_outside=1`/`cubic_coeff_a=-0.5`，拒绝抗锯齿 `align_corners=true`）、ROI、NMS、pixel shuffle/unshuffle | `GridSample`、`AffineGrid`、`Col2Im`、`Resize`（`axes`/`antialias`/`exclude_outside`/`cubic_coeff_a`）、`DeformConv`、`RoiAlign`、`MaxRoiPool`、`NonMaxSuppression`、`DepthToSpace`/`SpaceToDepth(CRD)` |
+| `recurrent` | 多层/双向 `lstm`/`gru`/`rnn_tanh`/`rnn_relu`（含门控顺序重排，原生 CPU EP 全量执行） | `LSTM`、`GRU`（`linear_before_reset=1`）、`RNN` |
+| `residual` | 按位类型重解释、对数累积和、距离矩阵（全 `p` 与 Gram `MatMul` 路径，零 `com.microsoft::CDist`）、精确整数/浮点 `TopK`、去重、分桶、统计与行列式 | `BitCast`、`LogCumSumExp`、`TopK`、`Unique`、`Compress`、`CenterCropPad`、`Det` |
+| `complex` / `fft` | 打包 `[..., 2]` 复数算术/视图/矩阵乘/归约（含复数标量字面量）、1-D/2-D/N-D FFT、STFT 与窗函数 | `DFT`、`STFT`、`HannWindow`、`BlackmanWindow`、opset 29 原生 `HammingWindow`（默认 `0.54/0.46` 与自定义 `alpha`/`beta`） |
+| `special` / `symbolic` / `linalg_std` | 特殊函数（Bessel、`lgamma`/`digamma`/`polygamma`/`zeta`/`igamma`、`ndtr`/`ndtri` 等）、`onnx_symbolic._symbolic*` 直通、标准范数/`multi_dot`/`tensordot`/`kron`/`gradient`/`trapezoid` | 标准 `ai.onnx` opset 29 组合与 `Einsum`、`BitCast` |
+| `linalg` & `linalg_functions` | 矩阵求逆、Cholesky、三角/LU 求解、QR、SVD、Eigh 及派生算子（`slogdet`、谱/核范数、`pinv`、`matrix_rank`、`cond`、`lstsq` 的默认/`gelsy`/`gelsd`/`gelss` driver，拒绝 `gels`） | 8 个 **`pkg.torch.aten` opset 1** 算子（原生 CPU EP 分块 BLAS-3 与 CUDA EP NVRTC 双端直认），并为其中 5 个（`linalg_inv`、`linalg_solve_triangular`、`linalg_cholesky_ex`、`linalg_lu_factor_ex`、`linalg_lu_solve`）自动附加无捕获、多态的标准 opset 29 `graph.model_functions` 回退体 |
 
-- **原生直认 + 5 算子可移植回退**：原生 CPU EP 直接认领全部 8 个 `pkg.torch.aten` 线性代数节点（走分块 BLAS-3 SIMD/FMA 内核，不内联）；对于附带 `FunctionProto` 的 5 个算子（`linalg_inv`、`linalg_solve_triangular`、`linalg_cholesky_ex`、`linalg_lu_factor_ex`、`linalg_lu_solve`），支持 model-local `FunctionProto` 及对应 opset 29 算子的通用 ONNX 运行时可内联执行（`linalg_qr`、`linalg_svd`、`linalg_eigh` 不附带回退函数体，需由支持该自定义算子的 EP 执行）。
+- **原生双端直认 + 5 算子可移植回退**：原生 CPU EP（分块 BLAS-3 SIMD/FMA）与 CUDA EP（运行时 NVRTC 内核）均直接认领全部 8 个 `pkg.torch.aten` 线性代数节点而不内联；对于附带 `FunctionProto` 的 5 个算子（`linalg_inv`、`linalg_solve_triangular`、`linalg_cholesky_ex`、`linalg_lu_factor_ex`、`linalg_lu_solve`），支持 model-local `FunctionProto` 及对应 opset 29 算子的通用 ONNX 运行时可内联执行（`linalg_qr`、`linalg_svd`、`linalg_eigh` 不附带回退函数体，需由支持该自定义算子的 EP 执行）。
 - **导入期自动标准融合（`ImportOptions::optimize` + `fuse_standard_ops` + `run_shape_inference`，三者默认均为 `true`）**：当 `optimize` 与 `fuse_standard_ops` 同时开启时，Stage 5 运行 `onnx_runtime_optimizer::standard_fusion_passes()`（`GroupedMatMulTransposeFusion -> ConstantFolding -> DeadNodeElimination -> StandardOpFusion -> ConstantFolding -> DeadNodeElimination`），并在 `run_shape_inference` 为 `true` 时重跑形状推断。满足准入条件的分解模式会被融合为标准 `ai.onnx` 算子（`RotaryEmbedding`、`LinearAttention`、`RMSNormalization`、`LayerNormalization`、`Attention`、`Gelu`、`Swish`），整张导入图及 `convert` 导出的 `.onnx` 仍统一声明 `ai.onnx` opset 29（详见 [[architecture/Graph IR and Pattern Rewriter]]）。
 - **未覆盖算子报错**：顶层图若仍遇到未实现的 ATen 算子，`ImportError::UnsupportedOps` 会按唯一 `(target, input summary)` 汇总并一次性明确报告（高阶子图在遇到首个不支持算子时立即返回）。
 

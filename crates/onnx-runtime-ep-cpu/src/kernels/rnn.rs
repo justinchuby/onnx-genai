@@ -221,9 +221,9 @@ fn seq_offset(g: &Geometry, batch: usize, time: usize, dir: usize) -> usize {
 }
 
 #[inline]
-fn x_row_index(g: &Geometry, batch: usize, time: usize) -> usize {
+fn x_proj_row_index(g: &Geometry, active_time: usize, batch: usize, time: usize) -> usize {
     if g.batch_first {
-        batch * g.time + time
+        batch * active_time + time
     } else {
         time * g.batch + batch
     }
@@ -316,7 +316,7 @@ macro_rules! recurrence {
             let mut yc = want_yc
                 .then(|| zeros::<$float>(cell, &g.state_shape()))
                 .transpose()?;
-            if g.time == 0 {
+            if g.time == 0 || g.batch == 0 {
                 return Ok((y, yh, yc));
             }
             let max_len = lengths.map_or(g.time, |ls| ls.iter().copied().max().unwrap_or(0));
@@ -326,8 +326,12 @@ macro_rules! recurrence {
 
             let h = g.hidden;
             let gates = cell.gates();
-            let gate_size = gates * h;
-            let tb = g.time * g.batch;
+            let gate_size = gates
+                .checked_mul(h)
+                .ok_or_else(|| rnn::cell_error(cell, "gate_size overflows usize"))?;
+            let active_rows = max_len
+                .checked_mul(g.batch)
+                .ok_or_else(|| rnn::cell_error(cell, "active time * batch overflows usize"))?;
             let clip = c.clip.map(|v| v as $float);
             let clamp_clip = |v: $float| match clip {
                 Some(limit) => v.clamp(-limit, limit),
@@ -335,8 +339,9 @@ macro_rules! recurrence {
             };
 
             // Pre-allocate all working scratch buffers once across directions
-            // and timesteps so the inner recurrence never allocates.
-            let mut x_proj = zeros::<$float>(cell, &[tb, gate_size])?;
+            // and active timesteps (`0..max_len`) so unused padding steps never
+            // inflate memory or projection work and inner loops never allocate.
+            let mut x_proj = zeros::<$float>(cell, &[active_rows, gate_size])?;
             let mut prev_h = zeros::<$float>(cell, &[g.batch, h])?;
             let mut hr = zeros::<$float>(cell, &[g.batch, gate_size])?;
             let mut prev_c = if cell == CellKind::Lstm {
@@ -362,8 +367,37 @@ macro_rules! recurrence {
                 let b_dir = bias.map(|b| &b[dir * 2 * gate_size..(dir + 1) * 2 * gate_size]);
                 let p_dir = peepholes.map(|p| &p[dir * 3 * h..(dir + 1) * 3 * h]);
 
-                // Project all (time, batch) input rows for this direction at once.
-                $project(x, w_dir, &mut x_proj, tb, g.input, gate_size)?;
+                // Project only active timesteps (`0..max_len`) for this direction.
+                if g.input == 0 {
+                    x_proj.fill(0.0);
+                } else if !g.batch_first || max_len == g.time {
+                    $project(
+                        &x[..active_rows * g.input],
+                        w_dir,
+                        &mut x_proj,
+                        active_rows,
+                        g.input,
+                        gate_size,
+                    )?;
+                } else {
+                    let batch_src_stride = g.time * g.input;
+                    for batch in 0..g.batch {
+                        let len = lengths.map_or(g.time, |ls| ls[batch]);
+                        if len == 0 {
+                            continue;
+                        }
+                        let src_start = batch * batch_src_stride;
+                        let dst_start = batch * max_len * gate_size;
+                        $project(
+                            &x[src_start..src_start + len * g.input],
+                            w_dir,
+                            &mut x_proj[dst_start..dst_start + len * gate_size],
+                            len,
+                            g.input,
+                            gate_size,
+                        )?;
+                    }
+                }
 
                 // Initialize per-batch hidden (and cell) state for this direction.
                 if let Some(init_h) = initial_h {
@@ -397,7 +431,7 @@ macro_rules! recurrence {
                                     continue;
                                 }
                                 let time = if reverse { len - 1 - step } else { step };
-                                let xp_off = x_row_index(g, batch, time) * h;
+                                let xp_off = x_proj_row_index(g, max_len, batch, time) * h;
                                 let h_off = batch * h;
                                 for j in 0..h {
                                     let b = b_dir.map_or(0.0, |b| b[j] + b[h + j]);
@@ -426,7 +460,8 @@ macro_rules! recurrence {
                                         continue;
                                     }
                                     let time = if reverse { len - 1 - step } else { step };
-                                    let xp_off = x_row_index(g, batch, time) * gate_size;
+                                    let xp_off =
+                                        x_proj_row_index(g, max_len, batch, time) * gate_size;
                                     let hr_off = batch * gate_size;
                                     let h_off = batch * h;
                                     for j in 0..h {
@@ -481,7 +516,8 @@ macro_rules! recurrence {
                                         continue;
                                     }
                                     let time = if reverse { len - 1 - step } else { step };
-                                    let xp_off = x_row_index(g, batch, time) * gate_size;
+                                    let xp_off =
+                                        x_proj_row_index(g, max_len, batch, time) * gate_size;
                                     let hr_off = batch * two_h;
                                     let h_off = batch * h;
                                     for j in 0..h {
@@ -515,7 +551,8 @@ macro_rules! recurrence {
                                         continue;
                                     }
                                     let time = if reverse { len - 1 - step } else { step };
-                                    let xp_off = x_row_index(g, batch, time) * gate_size;
+                                    let xp_off =
+                                        x_proj_row_index(g, max_len, batch, time) * gate_size;
                                     let h_off = batch * h;
                                     for j in 0..h {
                                         let (wbh, rbh) = match b_dir {
@@ -558,7 +595,7 @@ macro_rules! recurrence {
                                     continue;
                                 }
                                 let time = if reverse { len - 1 - step } else { step };
-                                let xp_off = x_row_index(g, batch, time) * gate_size;
+                                let xp_off = x_proj_row_index(g, max_len, batch, time) * gate_size;
                                 let hr_off = batch * gate_size;
                                 let h_off = batch * h;
                                 for j in 0..h {
@@ -571,29 +608,23 @@ macro_rules! recurrence {
                                         ),
                                         None => (0.0, 0.0, 0.0, 0.0),
                                     };
-                                    let (pi, po, pf) = match p_dir {
-                                        Some(p) => (p[j], p[h + j], p[two_h + j]),
-                                        None => (0.0, 0.0, 0.0),
-                                    };
                                     let c_prev = prev_c[h_off + j];
-                                    let it = $act(
-                                        clamp_clip(
-                                            x_proj[xp_off + j] + hr[hr_off + j] + bi + pi * c_prev,
-                                        ),
-                                        act_f,
-                                    );
+                                    let mut it_arg = x_proj[xp_off + j] + hr[hr_off + j] + bi;
+                                    let mut ft_arg =
+                                        x_proj[xp_off + two_h + j] + hr[hr_off + two_h + j] + bf;
+                                    let mut ot_arg =
+                                        x_proj[xp_off + h + j] + hr[hr_off + h + j] + bo;
+                                    if let Some(p) = p_dir {
+                                        it_arg += p[j] * c_prev;
+                                        if !c.input_forget {
+                                            ft_arg += p[two_h + j] * c_prev;
+                                        }
+                                    }
+                                    let it = $act(clamp_clip(it_arg), act_f);
                                     let ft = if c.input_forget {
                                         1.0 - it
                                     } else {
-                                        $act(
-                                            clamp_clip(
-                                                x_proj[xp_off + two_h + j]
-                                                    + hr[hr_off + two_h + j]
-                                                    + bf
-                                                    + pf * c_prev,
-                                            ),
-                                            act_f,
-                                        )
+                                        $act(clamp_clip(ft_arg), act_f)
                                     };
                                     let ct_cand = $act(
                                         clamp_clip(
@@ -604,15 +635,10 @@ macro_rules! recurrence {
                                         act_g,
                                     );
                                     let c_new = ft * c_prev + it * ct_cand;
-                                    let ot = $act(
-                                        clamp_clip(
-                                            x_proj[xp_off + h + j]
-                                                + hr[hr_off + h + j]
-                                                + bo
-                                                + po * c_new,
-                                        ),
-                                        act_f,
-                                    );
+                                    if let Some(p) = p_dir {
+                                        ot_arg += p[h + j] * c_new;
+                                    }
+                                    let ot = $act(clamp_clip(ot_arg), act_f);
                                     let h_new = ot * $act(clamp_clip(c_new), act_h);
                                     prev_c[h_off + j] = c_new;
                                     prev_h[h_off + j] = h_new;
@@ -1365,5 +1391,103 @@ mod tests {
             (yh.to_f32()[0] - sig1 * expected_c.tanh()).abs() > 0.1,
             "test must distinguish clipped vs unclipped cell input to h()"
         );
+    }
+
+    #[test]
+    fn lstm_omitted_peepholes_preserve_infinite_cell_state_without_nan() {
+        let ep = CpuExecutionProvider::new().unwrap();
+        let node = recurrent_node("LSTM", 1, 1);
+        let k = ep.get_kernel(&node, &[], 22).unwrap();
+        let x = Owned::f32(&[1, 1, 1], &[0.0]);
+        let w = Owned::zeros_f32(&[1, 4, 1]);
+        let r = Owned::zeros_f32(&[1, 4, 1]);
+        let h0 = Owned::zeros_f32(&[1, 1, 1]);
+        let c0 = Owned::f32(&[1, 1, 1], &[f32::INFINITY]);
+        let mut y = Owned::f32(&[1, 1, 1, 1], &[f32::NAN]);
+        let mut yh = Owned::f32(&[1, 1, 1], &[f32::NAN]);
+        let mut yc = Owned::f32(&[1, 1, 1], &[f32::NAN]);
+        k.execute(
+            &[
+                x.view(),
+                w.view(),
+                r.view(),
+                TensorView::absent(DataType::Float32),
+                TensorView::absent(DataType::Int32),
+                h0.view(),
+                c0.view(),
+            ],
+            &mut [y.view_mut(), yh.view_mut(), yc.view_mut()],
+        )
+        .unwrap();
+        // With zero weights/biases and absent peepholes:
+        // it = ft = ot = sigmoid(0) = 0.5, ct_cand = tanh(0) = 0.0,
+        // c_new = 0.5 * +Inf + 0.0 = +Inf, h_new = 0.5 * tanh(+Inf) = 0.5.
+        assert_close_slice(&yh.to_f32(), &[0.5], 1e-6);
+        assert_close_slice(&y.to_f32(), &[0.5], 1e-6);
+        assert_eq!(yc.to_f32()[0], f32::INFINITY);
+    }
+
+    #[test]
+    fn rnn_projects_only_active_sequence_lens_for_both_layouts() {
+        let ep = CpuExecutionProvider::new().unwrap();
+        for layout in [0_i64, 1_i64] {
+            let mut node = recurrent_node("RNN", 2, 2);
+            node.attributes
+                .insert("layout".into(), Attribute::Int(layout));
+            let k = ep.get_kernel(&node, &[], 22).unwrap();
+            // 2048 timesteps padded with NaN past sequence_lens=[1, 2]; if padding
+            // were projected and consumed, results would be NaN or huge-scratch.
+            let time = 2048;
+            let batch = 2;
+            let mut x_vals = vec![f32::NAN; time * batch * 2];
+            if layout == 0 {
+                // [T, B, I]: (t=0,b=0), (t=0,b=1), (t=1,b=1)
+                x_vals[0..2].copy_from_slice(&[1.0, 2.0]);
+                x_vals[2..4].copy_from_slice(&[0.5, -0.5]);
+                // (t=1, b=0) is padding (NaN) -> must not corrupt b=0
+                x_vals[4..6].copy_from_slice(&[0.0, 0.0]);
+                x_vals[6..8].copy_from_slice(&[-1.0, 0.25]);
+            } else {
+                // [B, T, I]
+                x_vals[0..2].copy_from_slice(&[1.0, 2.0]);
+                let b1 = time * 2;
+                x_vals[b1..b1 + 2].copy_from_slice(&[0.5, -0.5]);
+                x_vals[b1 + 2..b1 + 4].copy_from_slice(&[-1.0, 0.25]);
+            }
+            let x_shape = if layout == 0 {
+                [time, batch, 2]
+            } else {
+                [batch, time, 2]
+            };
+            let yh_shape = if layout == 0 {
+                [1, batch, 2]
+            } else {
+                [batch, 1, 2]
+            };
+            let x = Owned::f32(&x_shape, &x_vals);
+            let w = Owned::f32(&[1, 2, 2], &[0.5, -0.25, 0.25, 0.5]);
+            let r = Owned::f32(&[1, 2, 2], &[0.1, 0.0, 0.0, 0.1]);
+            let seq_lens = Owned::i32(&[batch], &[1, 2]);
+            let mut unused_y = Owned::zeros_f32(&[1]);
+            let mut yh = Owned::f32(&yh_shape, &[f32::NAN; 4]);
+            k.execute(
+                &[
+                    x.view(),
+                    w.view(),
+                    r.view(),
+                    TensorView::absent(DataType::Float32),
+                    seq_lens.view(),
+                ],
+                &mut [unused_y.view_mut().mark_absent(), yh.view_mut()],
+            )
+            .unwrap();
+            let got = yh.to_f32();
+            assert!(
+                got.iter().all(|v| v.is_finite()),
+                "layout={layout}: got {got:?}"
+            );
+            // b=0 step 0: tanh([0.5*1 - 0.25*2, 0.25*1 + 0.5*2]) = tanh([0.0, 1.25])
+            assert_close_slice(&got[0..2], &[0.0, 1.25_f32.tanh()], 1e-6);
+        }
     }
 }

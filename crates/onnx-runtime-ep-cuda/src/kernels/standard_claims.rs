@@ -792,6 +792,14 @@ fn window(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
     required_arity(node, input_dtypes, 1, 1, 1)?;
     require_dtype(input_dtypes, 0, DataType::Int64, "size")?;
     bool_attribute(node, "periodic")?;
+    if node.op_type == "HammingWindow"
+        && (node.attr("alpha").is_some() || node.attr("beta").is_some())
+    {
+        return Err(
+            "HammingWindow attributes 'alpha'/'beta' (opset 29) are not yet implemented by the CUDA EP; run on CPU EP or export opset 17–28 defaults"
+                .to_string(),
+        );
+    }
     if let Some(attribute) = node.attr("output_datatype") {
         let value = attribute
             .as_int()
@@ -1093,5 +1101,22 @@ mod linear_quantization_tests {
                 Some("DequantizeLinear CUDA supports Float32 scale and output")
             );
         }
+    }
+
+    #[test]
+    fn hamming_window_rejects_opset29_alpha_beta_attributes() {
+        let mut h = Node::new(
+            NodeId(0),
+            "HammingWindow",
+            vec![Some(ValueId(0))],
+            vec![ValueId(1)],
+        );
+        let dtypes = [DataType::Int64];
+        let shapes = [vec![]];
+        assert!(unsupported_reason_at_opset(&h, 17, &shapes, &dtypes, Standalone).is_none());
+        h.attributes.insert("alpha".into(), Attribute::Float(0.54));
+        let reason = unsupported_reason_at_opset(&h, 29, &shapes, &dtypes, Standalone)
+            .expect("CUDA must reject HammingWindow alpha/beta until opset-29 kernel lands");
+        assert!(reason.contains("alpha"), "{reason}");
     }
 }
