@@ -85,7 +85,7 @@ fn gru_pre_14(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 }
 
 fn gru_14(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
-    recurrent(ctx, 1, true, false)
+    recurrent(ctx, 1, true, true)
 }
 
 fn lstm_pre_14(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
@@ -93,7 +93,7 @@ fn lstm_pre_14(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
 }
 
 fn lstm_14(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
-    recurrent(ctx, 2, true, false)
+    recurrent(ctx, 2, true, true)
 }
 
 /// Register recurrent neural-network rules at their layout schema boundary.

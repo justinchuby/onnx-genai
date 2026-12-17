@@ -1168,6 +1168,32 @@ fn window_length_is_the_scalar_input_value() {
 }
 
 #[test]
+fn topk_shape_inference_accepts_zero_k_and_rejects_out_of_range() {
+    let data_buf = [1.0_f32; 6];
+    let data = TensorView::new(
+        DevicePtr(data_buf.as_ptr().cast()),
+        DataType::Float32,
+        &[2, 3],
+        &[3, 1],
+        onnx_runtime_ir::DeviceId::cpu(),
+    );
+    let k_zero = [0i64];
+    let k_view = i64_scalar(&k_zero, &[1], &[1]);
+    let strategy = ShapeInference::TopK {
+        axis: -1,
+        legacy_k: None,
+    };
+    assert_eq!(
+        infer(&strategy, &[data, k_view]).unwrap(),
+        vec![vec![2, 0], vec![2, 0]]
+    );
+    let k_neg = [-1i64];
+    assert!(infer(&strategy, &[data, i64_scalar(&k_neg, &[1], &[1])]).is_err());
+    let k_too_big = [4i64];
+    assert!(infer(&strategy, &[data, i64_scalar(&k_too_big, &[1], &[1])]).is_err());
+}
+
+#[test]
 fn value_carried_shapes_refuse_device_memory() {
     // Same contract as Compress: the host cannot dereference device memory,
     // so it errors with the reason instead of guessing an extent.

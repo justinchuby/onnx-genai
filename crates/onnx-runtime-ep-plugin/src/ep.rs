@@ -3419,6 +3419,66 @@ mod tests {
         }
     }
 
+    #[test]
+    fn dtype_filter_admits_window_ops_with_int_size_and_numeric_outputs() {
+        let (_, descriptors) = onnx_runtime_ep_cpu::build_cpu_registry_with_descriptors().unwrap();
+        for op in ["HannWindow", "HammingWindow", "BlackmanWindow"] {
+            let entries: Vec<KernelRegistryEntry> = descriptors
+                .iter()
+                .filter(|d| d.op_type == op && d.domain.is_empty())
+                .map(|d| KernelRegistryEntry {
+                    op_type: op,
+                    domain: "",
+                    since_version: i32::try_from(d.since_version).unwrap(),
+                    end_version: i32::try_from(d.end_version).unwrap_or(i32::MAX),
+                    supported_dtypes: d.supported_dtypes,
+                    input_dtype_constraints:
+                        onnx_runtime_ep_cpu::kernels::input_dtype_constraints_for_op(op, ""),
+                    output_dtype_constraints:
+                        onnx_runtime_ep_cpu::kernels::output_dtype_constraints_for_op(op, ""),
+                })
+                .collect();
+            assert!(!entries.is_empty(), "missing descriptor for {op}");
+            for opset in [17_i64, 29_i64] {
+                for size_dt in [DataType::Int32, DataType::Int64] {
+                    for out_dt in [
+                        DataType::Float32,
+                        DataType::Float64,
+                        DataType::Float16,
+                        DataType::BFloat16,
+                        DataType::Int32,
+                        DataType::Int64,
+                        DataType::Uint8,
+                    ] {
+                        let (mut g, id) = graph_with_node(op, "", &[size_dt], &[out_dt]);
+                        g.node_mut(id).set_version(Some(opset));
+                        assert!(
+                            super::node_passes_dtype_filter(g.node(id), &g, &entries),
+                            "{op}@{opset} size={size_dt:?} out={out_dt:?} must pass plugin dtype filter"
+                        );
+                    }
+                }
+                // Non-integer size input and non-numeric output must be rejected.
+                let (mut g_bad_in, id_bad_in) =
+                    graph_with_node(op, "", &[DataType::Float32], &[DataType::Float32]);
+                g_bad_in.node_mut(id_bad_in).set_version(Some(opset));
+                assert!(!super::node_passes_dtype_filter(
+                    g_bad_in.node(id_bad_in),
+                    &g_bad_in,
+                    &entries
+                ));
+                let (mut g_bad_out, id_bad_out) =
+                    graph_with_node(op, "", &[DataType::Int64], &[DataType::Bool]);
+                g_bad_out.node_mut(id_bad_out).set_version(Some(opset));
+                assert!(!super::node_passes_dtype_filter(
+                    g_bad_out.node(id_bad_out),
+                    &g_bad_out,
+                    &entries
+                ));
+            }
+        }
+    }
+
     /// Node with unsupported dtype (Int64 for Add that only supports f32/f16)
     /// is NOT claimed.
     #[test]

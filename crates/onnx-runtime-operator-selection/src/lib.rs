@@ -42,13 +42,20 @@ pub const OPS_QUANTIZED: OperatorGroup = OperatorGroup {
 /// registry factories are compile-time excluded when the feature is absent.
 pub const CPU_OPERATOR_CATALOG: &[OperatorCatalogEntry] = &[
     entry("", "Add", 1, OPS_CORE),
+    entry("", "BlackmanWindow", 17, OPS_CORE),
     entry("", "Cast", 1, OPS_CORE),
     entry("", "Constant", 1, OPS_CORE),
     entry("", "Gather", 1, OPS_CORE),
+    entry("", "HammingWindow", 17, OPS_CORE),
+    entry("", "HannWindow", 17, OPS_CORE),
     entry("", "Identity", 1, OPS_CORE),
     entry("", "MatMul", 1, OPS_CORE),
+    entry("", "RNN", 14, OPS_CORE),
+    entry("", "GRU", 14, OPS_CORE),
+    entry("", "LSTM", 14, OPS_CORE),
     entry("", "Reshape", 1, OPS_CORE),
     entry("", "Shape", 1, OPS_CORE),
+    entry("", "TopK", 10, OPS_CORE),
     entry("", "Transpose", 1, OPS_CORE),
     entry_exact("pkg.torch.aten", "linalg_inv", 1, OPS_CORE),
     entry_exact("pkg.torch.aten", "linalg_cholesky_ex", 1, OPS_CORE),
@@ -171,6 +178,27 @@ mod tests {
     fn standalone_spatial_transforms_select_cnn_from_opset_one() {
         for op in ["DepthToSpace", "SpaceToDepth"] {
             assert_eq!(find_cpu_operator("", op, 1).unwrap().group, OPS_CNN);
+        }
+    }
+
+    #[test]
+    fn recurrent_ops_select_core_from_opset_14() {
+        for op in ["RNN", "GRU", "LSTM"] {
+            assert!(find_cpu_operator("", op, 13).is_none(), "{op}@13");
+            assert_eq!(find_cpu_operator("", op, 14).unwrap().group, OPS_CORE);
+            assert_eq!(find_cpu_operator("", op, 22).unwrap().group, OPS_CORE);
+        }
+    }
+
+    #[test]
+    fn topk_and_window_ops_select_core_for_opset_29_manifests() {
+        assert!(find_cpu_operator("", "TopK", 9).is_none());
+        assert_eq!(find_cpu_operator("", "TopK", 10).unwrap().group, OPS_CORE);
+        assert_eq!(find_cpu_operator("", "TopK", 29).unwrap().group, OPS_CORE);
+        for op in ["HannWindow", "HammingWindow", "BlackmanWindow"] {
+            assert!(find_cpu_operator("", op, 16).is_none(), "{op}@16");
+            assert_eq!(find_cpu_operator("", op, 17).unwrap().group, OPS_CORE);
+            assert_eq!(find_cpu_operator("", op, 29).unwrap().group, OPS_CORE);
         }
     }
 
