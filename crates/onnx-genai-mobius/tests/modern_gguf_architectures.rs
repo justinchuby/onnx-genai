@@ -3737,3 +3737,271 @@ fn wave2b_mamba1_jamba_mistral4_spark25_domynedge_smallthinker_execute() {
         build_and_run_prefill_decode(&bytes, "smallthinker-test", "smallthinker", V);
     }
 }
+
+#[test]
+fn wave2c_gemma4_dense_moe_and_edge_ple_kv_sharing_execute() {
+    const V: usize = 16;
+    const D: usize = 16;
+    const H: usize = 2;
+    const HD_SWA: usize = 8;
+    const HD_FULL: usize = 8;
+    const FF: usize = 16;
+    const E: usize = 4;
+
+    // 1. Gemma 4 Dense (31B/12B style: SWA + Global with proportional rope_freqs + weightless V norm + out_scale + softcap)
+    {
+        let mut g = GgufBuilder::new("gemma4", "gemma4-dense-test", 0);
+        g.u32("gemma4.block_count", 2);
+        g.u32("gemma4.embedding_length", D as u32);
+        g.u32("gemma4.context_length", 32);
+        g.u32("gemma4.vocab_size", V as u32);
+        g.u32("gemma4.feed_forward_length", FF as u32);
+        g.u32("gemma4.embedding_length_per_layer", 0);
+        g.u32("gemma4.attention.head_count", H as u32);
+        g.u32("gemma4.attention.head_count_kv", 1);
+        g.u32("gemma4.attention.key_length", HD_FULL as u32);
+        g.u32("gemma4.attention.value_length", HD_FULL as u32);
+        g.u32("gemma4.attention.key_length_swa", HD_SWA as u32);
+        g.u32("gemma4.attention.value_length_swa", HD_SWA as u32);
+        g.u32("gemma4.attention.sliding_window", 4);
+        g.bool_array("gemma4.attention.sliding_window_pattern", &[true, false]);
+        g.f32("gemma4.attention.layer_norm_rms_epsilon", 1e-6);
+        g.f32("gemma4.final_logit_softcapping", 30.0);
+        g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
+        g.add_ones("output_norm.weight", &[D]);
+        g.add_ones("rope_freqs.weight", &[HD_FULL / 2]);
+        for i in 0..2 {
+            g.add_ones(&format!("blk.{i}.attn_norm.weight"), &[D]);
+            g.add_ones(&format!("blk.{i}.post_attention_norm.weight"), &[D]);
+            g.add_ones(&format!("blk.{i}.attn_q_norm.weight"), &[HD_FULL]);
+            g.add_ones(&format!("blk.{i}.attn_k_norm.weight"), &[HD_FULL]);
+            g.add_f32(
+                &format!("blk.{i}.attn_q.weight"),
+                &[H * HD_FULL, D],
+                2 + i,
+                0.04,
+            );
+            g.add_f32(
+                &format!("blk.{i}.attn_k.weight"),
+                &[HD_FULL, D],
+                4 + i,
+                0.04,
+            );
+            g.add_f32(
+                &format!("blk.{i}.attn_v.weight"),
+                &[HD_FULL, D],
+                6 + i,
+                0.04,
+            );
+            g.add_f32(
+                &format!("blk.{i}.attn_output.weight"),
+                &[D, H * HD_FULL],
+                8 + i,
+                0.04,
+            );
+            g.add_ones(&format!("blk.{i}.ffn_norm.weight"), &[D]);
+            g.add_ones(&format!("blk.{i}.post_ffw_norm.weight"), &[D]);
+            g.add_f32(&format!("blk.{i}.ffn_gate.weight"), &[FF, D], 10 + i, 0.04);
+            g.add_f32(&format!("blk.{i}.ffn_up.weight"), &[FF, D], 12 + i, 0.04);
+            g.add_f32(&format!("blk.{i}.ffn_down.weight"), &[D, FF], 14 + i, 0.04);
+            g.add_ones(&format!("blk.{i}.layer_output_scale.weight"), &[1]);
+        }
+        build_and_run_prefill_decode(&g.finish(), "gemma4-dense-test", "gemma4", V);
+    }
+
+    // 2. Gemma 4 MoE (26B-A4B style: parallel dense + MoE with scaled RMS router, fused gate_up_exps, and ffn_down_exps.scale)
+    {
+        let mut g = GgufBuilder::new("gemma4", "gemma4-moe-test", 0);
+        g.u32("gemma4.block_count", 2);
+        g.u32("gemma4.embedding_length", D as u32);
+        g.u32("gemma4.context_length", 32);
+        g.u32("gemma4.vocab_size", V as u32);
+        g.u32("gemma4.feed_forward_length", FF as u32);
+        g.u32("gemma4.expert_feed_forward_length", FF as u32);
+        g.u32("gemma4.expert_count", E as u32);
+        g.u32("gemma4.expert_used_count", 2);
+        g.u32("gemma4.embedding_length_per_layer", 0);
+        g.u32("gemma4.attention.head_count", H as u32);
+        g.u32("gemma4.attention.head_count_kv", 1);
+        g.u32("gemma4.attention.key_length", HD_FULL as u32);
+        g.u32("gemma4.attention.value_length", HD_FULL as u32);
+        g.u32("gemma4.attention.key_length_swa", HD_SWA as u32);
+        g.u32("gemma4.attention.value_length_swa", HD_SWA as u32);
+        g.u32("gemma4.attention.sliding_window", 4);
+        g.bool_array("gemma4.attention.sliding_window_pattern", &[true, false]);
+        g.f32("gemma4.attention.layer_norm_rms_epsilon", 1e-6);
+        g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
+        g.add_ones("output_norm.weight", &[D]);
+        g.add_ones("rope_freqs.weight", &[HD_FULL / 2]);
+        for i in 0..2 {
+            g.add_ones(&format!("blk.{i}.attn_norm.weight"), &[D]);
+            g.add_ones(&format!("blk.{i}.post_attention_norm.weight"), &[D]);
+            g.add_ones(&format!("blk.{i}.attn_q_norm.weight"), &[HD_FULL]);
+            g.add_ones(&format!("blk.{i}.attn_k_norm.weight"), &[HD_FULL]);
+            g.add_f32(
+                &format!("blk.{i}.attn_q.weight"),
+                &[H * HD_FULL, D],
+                2 + i,
+                0.04,
+            );
+            g.add_f32(
+                &format!("blk.{i}.attn_k.weight"),
+                &[HD_FULL, D],
+                4 + i,
+                0.04,
+            );
+            // Omit attn_v on layer 1 to also verify `use_alternative_attention` (V = raw K)!
+            if i == 0 {
+                g.add_f32(
+                    &format!("blk.{i}.attn_v.weight"),
+                    &[HD_FULL, D],
+                    6 + i,
+                    0.04,
+                );
+            }
+            g.add_f32(
+                &format!("blk.{i}.attn_output.weight"),
+                &[D, H * HD_FULL],
+                8 + i,
+                0.04,
+            );
+            g.add_ones(&format!("blk.{i}.ffn_norm.weight"), &[D]);
+            g.add_ones(&format!("blk.{i}.post_ffw_norm.weight"), &[D]);
+            g.add_ones(&format!("blk.{i}.post_ffw_norm_1.weight"), &[D]);
+            g.add_ones(&format!("blk.{i}.pre_ffw_norm_2.weight"), &[D]);
+            g.add_ones(&format!("blk.{i}.post_ffw_norm_2.weight"), &[D]);
+            g.add_f32(&format!("blk.{i}.ffn_gate.weight"), &[FF, D], 10 + i, 0.04);
+            g.add_f32(&format!("blk.{i}.ffn_up.weight"), &[FF, D], 12 + i, 0.04);
+            g.add_f32(&format!("blk.{i}.ffn_down.weight"), &[D, FF], 14 + i, 0.04);
+            g.add_f32(
+                &format!("blk.{i}.ffn_gate_inp.weight"),
+                &[E, D],
+                16 + i,
+                0.04,
+            );
+            g.add_ones(&format!("blk.{i}.ffn_gate_inp.scale"), &[D]);
+            g.add_f32(
+                &format!("blk.{i}.ffn_gate_up_exps.weight"),
+                &[E, 2 * FF, D],
+                18 + i,
+                0.03,
+            );
+            g.add_f32(
+                &format!("blk.{i}.ffn_down_exps.weight"),
+                &[E, D, FF],
+                20 + i,
+                0.03,
+            );
+            g.add_ones(&format!("blk.{i}.ffn_down_exps.scale"), &[E]);
+        }
+        build_and_run_prefill_decode(&g.finish(), "gemma4-moe-test", "gemma4", V);
+    }
+
+    // 3. Gemma 4 Edge (E2B/E4B style: Per-Layer Embeddings + KV-cache sharing across layers 2..3!)
+    {
+        const PLE_DIM: usize = 8;
+        const LAYERS: usize = 4;
+        let mut g = GgufBuilder::new("gemma4", "gemma4-edge-ple-kvshare-test", 0);
+        g.u32("gemma4.block_count", LAYERS as u32);
+        g.u32("gemma4.embedding_length", D as u32);
+        g.u32("gemma4.context_length", 32);
+        g.u32("gemma4.vocab_size", V as u32);
+        g.u32("gemma4.feed_forward_length", FF as u32);
+        g.u32("gemma4.embedding_length_per_layer_input", PLE_DIM as u32);
+        g.u32("gemma4.attention.shared_kv_layers", 2);
+        g.u32("gemma4.attention.head_count", H as u32);
+        g.u32("gemma4.attention.head_count_kv", 1);
+        g.u32("gemma4.attention.key_length", HD_FULL as u32);
+        g.u32("gemma4.attention.value_length", HD_FULL as u32);
+        g.u32("gemma4.attention.key_length_swa", HD_SWA as u32);
+        g.u32("gemma4.attention.value_length_swa", HD_SWA as u32);
+        g.u32("gemma4.attention.sliding_window", 4);
+        // Layers 0 (SWA, own KV), 1 (Global, own KV), 2 (SWA -> shares layer 0), 3 (Global -> shares layer 1)
+        g.bool_array(
+            "gemma4.attention.sliding_window_pattern",
+            &[true, false, true, false],
+        );
+        g.f32("gemma4.attention.layer_norm_rms_epsilon", 1e-6);
+        g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
+        g.add_ones("output_norm.weight", &[D]);
+        g.add_ones("rope_freqs.weight", &[HD_FULL / 2]);
+        g.add_f32(
+            "per_layer_token_embd.weight",
+            &[V, LAYERS * PLE_DIM],
+            2,
+            0.04,
+        );
+        g.add_f32(
+            "per_layer_model_proj.weight",
+            &[LAYERS * PLE_DIM, D],
+            3,
+            0.04,
+        );
+        g.add_ones("per_layer_proj_norm.weight", &[PLE_DIM]);
+        for i in 0..LAYERS {
+            g.add_ones(&format!("blk.{i}.attn_norm.weight"), &[D]);
+            g.add_ones(&format!("blk.{i}.post_attention_norm.weight"), &[D]);
+            g.add_ones(&format!("blk.{i}.attn_q_norm.weight"), &[HD_FULL]);
+            g.add_f32(
+                &format!("blk.{i}.attn_q.weight"),
+                &[H * HD_FULL, D],
+                10 + i,
+                0.04,
+            );
+            if i < 2 {
+                g.add_ones(&format!("blk.{i}.attn_k_norm.weight"), &[HD_FULL]);
+                g.add_f32(
+                    &format!("blk.{i}.attn_k.weight"),
+                    &[HD_FULL, D],
+                    20 + i,
+                    0.04,
+                );
+                g.add_f32(
+                    &format!("blk.{i}.attn_v.weight"),
+                    &[HD_FULL, D],
+                    30 + i,
+                    0.04,
+                );
+            } else if i == 2 {
+                // Published Unsloth E2B/E4B GGUFs retain unused K/V tensors on shared layer 2
+                g.add_ones("blk.2.attn_k_norm.weight", &[HD_FULL]);
+                g.add_f32("blk.2.attn_k.weight", &[HD_FULL, D], 22, 0.04);
+                g.add_f32("blk.2.attn_v.weight", &[HD_FULL, D], 32, 0.04);
+            }
+            g.add_f32(
+                &format!("blk.{i}.attn_output.weight"),
+                &[D, H * HD_FULL],
+                40 + i,
+                0.04,
+            );
+            g.add_ones(&format!("blk.{i}.ffn_norm.weight"), &[D]);
+            g.add_ones(&format!("blk.{i}.post_ffw_norm.weight"), &[D]);
+            g.add_f32(&format!("blk.{i}.ffn_gate.weight"), &[FF, D], 50 + i, 0.04);
+            g.add_f32(&format!("blk.{i}.ffn_up.weight"), &[FF, D], 60 + i, 0.04);
+            g.add_f32(&format!("blk.{i}.ffn_down.weight"), &[D, FF], 70 + i, 0.04);
+            g.add_f32(
+                &format!("blk.{i}.inp_gate.weight"),
+                &[PLE_DIM, D],
+                80 + i,
+                0.04,
+            );
+            g.add_f32(&format!("blk.{i}.proj.weight"), &[D, PLE_DIM], 90 + i, 0.04);
+            g.add_ones(&format!("blk.{i}.post_norm.weight"), &[D]);
+        }
+        let bytes = g.finish();
+        let (_d, _p, _s, graph) = build_graph_from_gguf(&bytes);
+        let mut kv_inputs = 0usize;
+        for v in graph.inputs() {
+            if let Some(name) = graph.value(*v).name.as_deref()
+                && (name.contains("past_key_values.") || name.contains("past_state."))
+            {
+                kv_inputs += 1;
+            }
+        }
+        assert_eq!(
+            kv_inputs, 4,
+            "Gemma 4 E2B/E4B with 4 layers and 2 shared KV layers must declare only 2 KV layers (4 state ports: 2 bounded SWA + 2 append global), got {kv_inputs}"
+        );
+        build_and_run_prefill_decode(&bytes, "gemma4-edge-ple-kvshare-test", "gemma4", V);
+    }
+}

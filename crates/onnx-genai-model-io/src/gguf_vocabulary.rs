@@ -26,6 +26,10 @@ struct Profile {
     add_bos: bool,
     clean_spaces: bool,
     clear_default_bos: bool,
+    byte_encode: bool,
+    spm_metaspace: bool,
+    default_prepend_always: bool,
+    soprano_normalize: bool,
     ascii_lstrip: &'static [&'static str],
 }
 fn profile(name: &str) -> Result<Profile> {
@@ -264,6 +268,15 @@ fn profile(name: &str) -> Result<Profile> {
             false,
             false,
         ),
+        "gemma4" | "sarvam-moe" | "domyn-small" | "mmbert" => {
+            (&[r"[^\n]+|[\n]+"], false, false, false)
+        }
+        "soprano" => (
+            &[r"\p{N}", r"\s+|[\p{L}\p{N}_]+|[^\p{L}\p{N}_\s]+"],
+            false,
+            false,
+            false,
+        ),
         _ => {
             return Err(error(format!(
                 "tokenizer.ggml.pre={name:?} has no implemented byte-BPE profile; supply an explicitly supported profile or embedded Hugging Face JSON"
@@ -271,6 +284,10 @@ fn profile(name: &str) -> Result<Profile> {
         }
     };
     let clear_default_bos = matches!(name, "chatglm-bpe" | "glm4" | "glm5" | "inkling2");
+    let spm_metaspace = matches!(name, "gemma4" | "sarvam-moe" | "domyn-small" | "mmbert");
+    let default_prepend_always = name == "mmbert";
+    let soprano_normalize = name == "soprano";
+    let byte_encode = !(spm_metaspace || soprano_normalize);
     let ascii_lstrip: &'static [&'static str] = match name {
         "jina-v2-de" | "jina-v2-es" => &["<mask>"],
         _ => &[],
@@ -281,6 +298,10 @@ fn profile(name: &str) -> Result<Profile> {
         add_bos,
         clean_spaces,
         clear_default_bos,
+        byte_encode,
+        spm_metaspace,
+        default_prepend_always,
+        soprano_normalize,
         ascii_lstrip,
     })
 }
@@ -376,10 +397,15 @@ fn boundary_id(facts: &Facts<'_>, key: &str, count: usize) -> Result<usize> {
     }
 }
 
-fn selected_profile(facts: &Facts<'_>) -> Result<Profile> {
+fn selected_profile(facts: &Facts<'_>, model: &str) -> Result<Profile> {
+    let default_name = if model == "gemma4" {
+        "gemma4"
+    } else {
+        "default"
+    };
     let name = match facts.get("tokenizer.ggml.pre") {
-        None => "default",
-        Some(Fact::String("")) => "default",
+        None => default_name,
+        Some(Fact::String("")) => default_name,
         Some(Fact::String(name)) => name,
         value => {
             return Err(error(format!(
@@ -461,7 +487,9 @@ pub(super) fn generation_facts_for_json(
             );
         }
     };
-    if facts.contains_key("tokenizer.ggml.tokens") && matches!(model, Some("gpt2" | "llama")) {
+    if facts.contains_key("tokenizer.ggml.tokens")
+        && matches!(model, Some("gpt2" | "llama" | "gemma4"))
+    {
         let resolved = (|| {
             let tokens = vocabulary(facts)?;
             for (id, token) in tokens.iter().enumerate() {
@@ -473,13 +501,17 @@ pub(super) fn generation_facts_for_json(
                     )));
                 }
             }
-            if model == Some("gpt2") {
-                selected_profile(facts)?;
+            if let Some(m @ ("gpt2" | "gemma4")) = model {
+                selected_profile(facts, m)?;
             }
-            let (kinds, default_eos) = if model == Some("gpt2") {
+            let (kinds, default_eos) = if let Some(m @ ("gpt2" | "gemma4")) = model {
                 (
                     bpe_declared_types(facts, tokens.len(), true)?,
-                    BYTE_BPE_DEFAULT_BOUNDARY_ID,
+                    if m == "gemma4" {
+                        1
+                    } else {
+                        BYTE_BPE_DEFAULT_BOUNDARY_ID
+                    },
                 )
             } else {
                 (sentencepiece::declared_types(facts, tokens.len())?, 2)
@@ -519,12 +551,12 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufT
     if model == "llama" {
         return sentencepiece::load(facts, origin);
     }
-    if model != "gpt2" {
+    if model != "gpt2" && model != "gemma4" {
         return Err(error(format!(
             "GGUF tokenizer.ggml.model={model:?} is not an implemented byte-BPE algorithm; use a supported vocabulary algorithm or embedded Hugging Face JSON"
         )));
     }
-    let profile = selected_profile(facts)?;
+    let profile = selected_profile(facts, model)?;
     // The HF byte-level decoder consumes spellings directly, including literal
     // empties. Canonical placeholders require the typed token-event projection.
     let tokens = vocabulary(facts)?;
@@ -544,12 +576,14 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufT
     }
     // A byte-BPE model must represent every input byte; otherwise a tokenizer
     // without an unknown token could silently omit unsupported input bytes.
-    for byte in 0..=u8::MAX {
-        let symbol = crate::gguf_byte_bpe::alphabet_symbol(byte).to_string();
-        if !vocab.contains_key(symbol.as_str()) {
-            return Err(error(format!(
-                "GGUF byte-BPE vocabulary lacks the symbol for byte {byte}; restore the complete byte alphabet or use a different declared algorithm"
-            )));
+    if profile.byte_encode {
+        for byte in 0..=u8::MAX {
+            let symbol = crate::gguf_byte_bpe::alphabet_symbol(byte).to_string();
+            if !vocab.contains_key(symbol.as_str()) {
+                return Err(error(format!(
+                    "GGUF byte-BPE vocabulary lacks the symbol for byte {byte}; restore the complete byte alphabet or use a different declared algorithm"
+                )));
+            }
         }
     }
     let merges = strings(facts, "tokenizer.ggml.merges")?;
@@ -561,18 +595,25 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufT
             )));
         }
     }
-    let declared = bpe_declared_types(facts, tokens.len(), false)?;
-    let resolved = attributes::resolve(
-        facts,
-        &tokens,
-        &declared,
-        Some(BYTE_BPE_DEFAULT_BOUNDARY_ID),
-    )?;
+    let declared = bpe_declared_types(facts, tokens.len(), !profile.byte_encode)?;
+    let default_eos = if model == "gemma4" {
+        1
+    } else {
+        BYTE_BPE_DEFAULT_BOUNDARY_ID
+    };
+    let resolved = attributes::resolve(facts, &tokens, &declared, Some(default_eos))?;
     let primary_eos_token_id = resolved.primary_eos_token_id;
     let types = resolved.kinds;
     let mut token_facts = resolved.facts;
     let scheme = match facts.get("tokenizer.ggml.metaspace.prepend_scheme") {
-        None | Some(Fact::String("never")) => crate::TokenEventPrependScheme::Never,
+        None => {
+            if profile.default_prepend_always {
+                crate::TokenEventPrependScheme::Always
+            } else {
+                crate::TokenEventPrependScheme::Never
+            }
+        }
+        Some(Fact::String("never")) => crate::TokenEventPrependScheme::Never,
         Some(Fact::String("always")) => crate::TokenEventPrependScheme::Always,
         Some(Fact::String("first")) => crate::TokenEventPrependScheme::First,
         value => {
@@ -629,23 +670,83 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufT
         Value::Null
     };
     let mut pre: Vec<Value> = profile.patterns.iter().map(|pattern| json!({"type":"Split","pattern":{"Regex":pattern},"behavior":"Isolated","invert":false})).collect();
-    // Pinned BPE encoding consumes First before regex/byte encoding, only
-    // on the absolute first raw fragment. Added-token splits retain offsets.
-    if scheme == crate::TokenEventPrependScheme::First {
-        pre.insert(0, json!({"type":"Metaspace","replacement":"▁","prepend_scheme":"first","split":false,"replace_space":false}));
-    }
-    // add_space_prefix is a detokenization policy, independent of this encoder.
-    pre.push(
-        json!({"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}),
-    );
-    // Always acts on the already byte-encoded regex words. Its raw U+2581
-    // may be an actual vocabulary/merge symbol; do not UTF-8 encode it again.
-    if scheme == crate::TokenEventPrependScheme::Always {
-        pre.push(json!({"type":"Metaspace","replacement":"▁","prepend_scheme":"always","split":true,"replace_space":false}));
-    }
-    let mut decoders = vec![
-        json!({"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}),
-    ];
+    let add_space_prefix = flag(facts, "tokenizer.ggml.add_space_prefix", false)?;
+    let has_byte_fallback = !profile.byte_encode && vocab.contains_key("<0x00>");
+    let unk_token: Option<&str> = if !profile.byte_encode
+        && let Some(uid) =
+            attributes::numeric_id_value(facts.get("tokenizer.ggml.unknown_token_id"))
+                .and_then(|id| usize::try_from(id).ok())
+                .filter(|&id| id < tokens.len())
+    {
+        Some(tokens[uid].as_ref())
+    } else {
+        None
+    };
+    let normalizer = if profile.soprano_normalize {
+        json!({
+            "type": "Sequence",
+            "normalizers": [
+                {"type": "Lowercase"},
+                {"type": "Replace", "pattern": {"Regex": r"\s+"}, "content": " "}
+            ]
+        })
+    } else {
+        Value::Null
+    };
+    let mut decoders = if profile.byte_encode {
+        // Pinned BPE encoding consumes First before regex/byte encoding, only
+        // on the absolute first raw fragment. Added-token splits retain offsets.
+        if scheme == crate::TokenEventPrependScheme::First {
+            pre.insert(0, json!({"type":"Metaspace","replacement":"▁","prepend_scheme":"first","split":false,"replace_space":false}));
+        }
+        // add_space_prefix is a detokenization policy, independent of this encoder.
+        pre.push(
+            json!({"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}),
+        );
+        // Always acts on the already byte-encoded regex words. Its raw U+2581
+        // may be an actual vocabulary/merge symbol; do not UTF-8 encode it again.
+        if scheme == crate::TokenEventPrependScheme::Always {
+            pre.push(json!({"type":"Metaspace","replacement":"▁","prepend_scheme":"always","split":true,"replace_space":false}));
+        }
+        vec![
+            json!({"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}),
+        ]
+    } else if profile.spm_metaspace {
+        let prepend = match scheme {
+            crate::TokenEventPrependScheme::Always => "always",
+            crate::TokenEventPrependScheme::First => "first",
+            crate::TokenEventPrependScheme::Never => {
+                if add_space_prefix {
+                    "first"
+                } else {
+                    "never"
+                }
+            }
+        };
+        if scheme == crate::TokenEventPrependScheme::Always {
+            // Upstream mmBERT applies `always` after newline splitting with `split: true`.
+            pre.push(
+                json!({"type":"Metaspace","replacement":"▁","prepend_scheme":"always","split":true}),
+            );
+        } else {
+            pre.insert(
+                0,
+                json!({"type":"Metaspace","replacement":"▁","prepend_scheme":prepend,"split":false}),
+            );
+        }
+        let mut d = Vec::new();
+        if has_byte_fallback {
+            d.push(json!({"type":"ByteFallback"}));
+        }
+        d.push(
+            json!({"type":"Metaspace","replacement":"▁","prepend_scheme":prepend,"split":false}),
+        );
+        d
+    } else if has_byte_fallback {
+        vec![json!({"type":"ByteFallback"})]
+    } else {
+        Vec::new()
+    };
     if flag(facts, "tokenizer.ggml.clean_spaces", profile.clean_spaces)? {
         for (from, to) in [
             (" ?", "?"),
@@ -663,7 +764,7 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufT
     }
     let policy = crate::TokenEventDecodePolicy {
         token_types: types,
-        add_space_prefix: flag(facts, "tokenizer.ggml.add_space_prefix", false)?,
+        add_space_prefix,
         prepend_scheme: scheme,
         add_bos,
         add_eos,
@@ -699,54 +800,85 @@ pub(super) fn load(facts: &Facts<'_>, origin: &str) -> Result<super::LoadedGgufT
     }
 
     #[derive(serde::Serialize)]
-    struct Document<'a> {
+    struct ByteBpeDocument<'a> {
         version: &'static str,
         truncation: (),
         padding: (),
         added_tokens: Vec<Value>,
-        normalizer: (),
+        normalizer: Value,
         pre_tokenizer: Value,
         post_processor: Value,
         decoder: Value,
         model: Model<'a>,
     }
 
+    #[derive(serde::Serialize)]
+    struct RawBpeDocument<'a> {
+        version: &'static str,
+        truncation: (),
+        padding: (),
+        added_tokens: Vec<Value>,
+        normalizer: Value,
+        pre_tokenizer: Value,
+        post_processor: Value,
+        decoder: Value,
+        model: Encoder<'a>,
+    }
+
     // Serialize the large vocabulary and merge tables directly from borrowed
     // metadata. Passing either through json! builds an owned tree of Values.
     drop(unique);
-    let document = Document {
-        version: "1.0",
-        truncation: (),
-        padding: (),
-        added_tokens: added,
-        normalizer: (),
-        pre_tokenizer: json!({"type":"Sequence","pretokenizers":pre}),
-        post_processor: processor,
-        decoder: json!({"type":"Sequence","decoders":decoders}),
-        model: Model {
-            kind: "GgufByteBPE",
-            encoder: Encoder {
-                kind: "BPE",
-                dropout: None,
-                unk_token: None,
-                continuing_subword_prefix: None,
-                end_of_word_suffix: None,
-                fuse_unk: false,
-                byte_fallback: false,
-                ignore_merges: profile.ignore_merges,
-                vocab,
-                merges,
-            },
-            tokens: &tokens,
-            decode_policy: policy,
-        },
+    let encoder = Encoder {
+        kind: "BPE",
+        dropout: None,
+        unk_token,
+        continuing_subword_prefix: None,
+        end_of_word_suffix: None,
+        fuse_unk: false,
+        byte_fallback: has_byte_fallback,
+        ignore_merges: profile.ignore_merges,
+        vocab,
+        merges,
     };
-    let bytes = serde_json::to_vec(&document).map_err(|e| {
+    let bytes = if profile.byte_encode {
+        let document = ByteBpeDocument {
+            version: "1.0",
+            truncation: (),
+            padding: (),
+            added_tokens: added,
+            normalizer,
+            pre_tokenizer: json!({"type":"Sequence","pretokenizers":pre}),
+            post_processor: processor,
+            decoder: json!({"type":"Sequence","decoders":decoders}),
+            model: Model {
+                kind: "GgufByteBPE",
+                encoder,
+                tokens: &tokens,
+                decode_policy: policy,
+            },
+        };
+        serde_json::to_vec(&document)
+    } else {
+        // Raw UTF-8 BPE profiles (`gemma4`, `sarvam-moe`, `domyn-small`, `mmbert`, `soprano`)
+        // use standard HF `BPE` directly (supporting `byte_fallback` and non-GPT2 alphabets).
+        let document = RawBpeDocument {
+            version: "1.0",
+            truncation: (),
+            padding: (),
+            added_tokens: added,
+            normalizer,
+            pre_tokenizer: json!({"type":"Sequence","pretokenizers":pre}),
+            post_processor: processor,
+            decoder: json!({"type":"Sequence","decoders":decoders}),
+            model: encoder,
+        };
+        serde_json::to_vec(&document)
+    }
+    .map_err(|e| {
         error(format!(
-            "construct GGUF byte-BPE tokenizer {origin}: {e}; restore valid vocabulary facts"
+            "construct GGUF BPE tokenizer {origin}: {e}; restore valid vocabulary facts"
         ))
     })?;
-    drop(document);
     let tokenizer = Tokenizer::from_json_bytes(&bytes, origin)?;
     if let Ok(facts) = &mut token_facts {
         facts.bos_token_id = resolved_bos;
@@ -764,10 +896,18 @@ mod byte_bpe_profile_tests {
     fn tokenizer(name: &str) -> Result<Tokenizer> {
         let p = profile(name)?;
         let mut pre = p.patterns.iter().map(|pattern| json!({"type":"Split","pattern":{"Regex":pattern},"behavior":"Isolated","invert":false})).collect::<Vec<_>>();
-        pre.push(json!({"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}));
+        let decoder = if p.byte_encode {
+            pre.push(json!({"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}));
+            json!({"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false})
+        } else if p.spm_metaspace {
+            pre.insert(0, json!({"type":"Metaspace","replacement":"▁","prepend_scheme":"never","split":false}));
+            json!({"type":"Metaspace","replacement":"▁","prepend_scheme":"never","split":false})
+        } else {
+            json!({"type":"Sequence","decoders":[]})
+        };
         let document = json!({"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,
             "pre_tokenizer":{"type":"Sequence","pretokenizers":pre},
-            "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
+            "decoder":decoder,
             "post_processor":null,"model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":"","end_of_word_suffix":"","fuse_unk":false,"byte_fallback":false,
             "ignore_merges":p.ignore_merges,"vocab":{"a":0,"b":1,"ab":2,"1":3,"2":4,"3":5,"123":6},"merges":[]}});
         Tokenizer::from_json_bytes(
@@ -891,6 +1031,11 @@ mod byte_bpe_profile_tests {
             "jina-v1-en",
             "jina-v2-code",
             "roberta-bpe",
+            "gemma4",
+            "sarvam-moe",
+            "domyn-small",
+            "mmbert",
+            "soprano",
         ] {
             let tok = tokenizer(name)?;
             assert!(
