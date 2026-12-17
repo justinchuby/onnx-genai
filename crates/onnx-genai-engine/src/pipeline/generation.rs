@@ -1763,20 +1763,23 @@ pub(super) fn assert_streams_agree(
     Ok(())
 }
 
-/// Package inputs that exist only to seed state a service owns.
+/// Package inputs that exist only to seed state a hosted service owns.
 ///
-/// A cell declaring `management: runtime` says its buffer belongs to the
-/// service that runs it — the paged KV cache, the fused session's captured
-/// workspace. Its declared initializer names where a *generic* execution would
-/// get an empty starting tensor, and for a growing cache that tensor has no
-/// shape the interpreter could build: rank is declared, extent is not.
+/// When every `ComponentPort` reader of a `state_service` cell is executed by a
+/// hosted contract in `hosted`, that host owns the cell's backing buffer (the
+/// paged KV cache, the fused session's captured workspace). Leaving its
+/// unconsumed initializer unbound avoids inventing a buffer the host replaces
+/// and avoids failing on a growing cache whose seed declares rank without an
+/// initial extent.
 ///
-/// Materializing one would mean inventing a buffer the executor is about to
-/// replace, and failing to materialize one would refuse a package that is
-/// perfectly well formed. So an input that seeds only runtime-managed cells,
-/// and that no executed step reads, is left unbound: the service supplies the
-/// buffer, exactly as the package says it does.
-pub(crate) fn runtime_managed_seeds(workflow: &WorkflowSpec) -> HashSet<String> {
+/// Conversely, when any `ComponentPort` reader executes generically (including
+/// when `hosted` is empty), the generic interpreter invokes that component
+/// directly and MUST materialize declared literal/default initializers so the
+/// loop seeds the cell before the first iteration.
+pub(crate) fn runtime_managed_seeds(workflow: &WorkflowSpec, hosted: &[&str]) -> HashSet<String> {
+    if hosted.is_empty() {
+        return HashSet::new();
+    }
     let mut consumed = HashSet::new();
     for step in walk_steps(&workflow.steps) {
         if let WorkflowStep::Invoke { inputs, .. } = step {
@@ -1784,18 +1787,30 @@ pub(crate) fn runtime_managed_seeds(workflow: &WorkflowSpec) -> HashSet<String> 
         }
     }
     let mut seeds: HashSet<String> = HashSet::new();
-    let mut non_runtime_seeds: HashSet<String> = HashSet::new();
+    let mut non_hosted_seeds: HashSet<String> = HashSet::new();
     for (_, cell) in onnx_genai_metadata::state_plan::resolve_state_plan(workflow).cells() {
-        let group_backed = cell.readers.iter().any(|reader| {
-            matches!(
-                reader,
-                onnx_genai_metadata::state_plan::StateReader::ComponentPort { .. }
-            )
-        });
-        if group_backed {
+        let mut has_component_port = false;
+        let mut all_ports_hosted = true;
+        for reader in &cell.readers {
+            if let onnx_genai_metadata::state_plan::StateReader::ComponentPort {
+                component, ..
+            } = reader
+            {
+                has_component_port = true;
+                let component_hosted = workflow
+                    .components
+                    .get(component)
+                    .and_then(|declaration| declaration.contract.as_ref())
+                    .is_some_and(|contract| hosted.contains(&contract.id.as_str()));
+                if !component_hosted {
+                    all_ports_hosted = false;
+                }
+            }
+        }
+        if has_component_port && all_ports_hosted {
             seeds.insert(cell.source.binding.clone());
         } else {
-            non_runtime_seeds.insert(cell.source.binding.clone());
+            non_hosted_seeds.insert(cell.source.binding.clone());
         }
     }
     seeds
@@ -1803,7 +1818,7 @@ pub(crate) fn runtime_managed_seeds(workflow: &WorkflowSpec) -> HashSet<String> 
         .filter(|seed| {
             workflow.inputs.contains_key(seed)
                 && !consumed.contains(seed)
-                && !non_runtime_seeds.contains(seed)
+                && !non_hosted_seeds.contains(seed)
         })
         .collect()
 }
@@ -2173,6 +2188,9 @@ fn walk_steps(steps: &[WorkflowStep]) -> Vec<&WorkflowStep> {
         for step in steps {
             into.push(step);
             match step {
+                WorkflowStep::Sequence { steps } => {
+                    collect(steps, into);
+                }
                 WorkflowStep::Loop { setup, steps, .. } => {
                     collect(setup, into);
                     collect(steps, into);

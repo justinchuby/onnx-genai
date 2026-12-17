@@ -1,6 +1,6 @@
 use std::{fs, path::PathBuf};
 
-use onnx_genai_metadata::{ComponentImplementation, InferenceMetadata, validate_metadata};
+use onnx_genai_metadata::{ComponentImplementation, parse_metadata, validate_metadata};
 
 #[test]
 fn every_catalogue_example_parses_and_validates() {
@@ -19,13 +19,13 @@ fn every_catalogue_example_parses_and_validates() {
 
     assert_eq!(
         examples.len(),
-        25,
+        26,
         "catalogue must cover all requested cases"
     );
     for path in examples {
         let document = fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
-        let metadata = serde_yaml::from_str::<InferenceMetadata>(&document)
+        let metadata = parse_metadata(&document, Some("yaml"))
             .unwrap_or_else(|error| panic!("{} did not parse: {error}", path.display()));
         validate_metadata(&metadata).unwrap_or_else(|errors| {
             panic!(
@@ -125,6 +125,44 @@ fn every_catalogue_example_parses_and_validates() {
             assert_ne!(
                 full_key[3], sliding_key[3],
                 "global vs local head width differs"
+            );
+        }
+        if path
+            .file_name()
+            .is_some_and(|name| name == std::ffi::OsStr::new("26-ace-music-v1-flash.yaml"))
+        {
+            // ACE-Music-V1-Flash: looped transformer (prelude + shared recurrent
+            // block x 2 passes + coda) expands 12 hybrid state_service groups
+            // (full_attention + float32 GatedDeltaNet SSM + bfloat16 causal conv)
+            // into 64 service-managed cells, plus depth_1 additional_workflow.
+            let serving = workflow.serving.as_ref().expect("serving contract");
+            assert_eq!(serving.state_service.groups.len(), 12);
+            assert!(
+                workflow.state.contains_key("recur_pass0_kv.key.0003")
+                    && workflow.state.contains_key("recur_pass1_kv.key.0003"),
+                "shared recurrent block must hold independent per-pass KV cells"
+            );
+            assert!(
+                workflow.state.contains_key("recur_pass0_ssm.slot0.0000")
+                    && workflow.state.contains_key("recur_pass1_ssm.slot0.0000"),
+                "shared recurrent block must hold independent per-pass SSM cells"
+            );
+            let audio_out = workflow
+                .outputs
+                .get("audio")
+                .expect("streaming audio output");
+            let media = audio_out.media.as_ref().expect("audio media contract");
+            assert_eq!(media.sample_rate_hz, Some(48_000));
+            assert_eq!(media.channels, Some(2));
+            assert_eq!(
+                media.delivery,
+                onnx_genai_metadata::MediaDelivery::Streaming
+            );
+            assert!(
+                metadata
+                    .extensions
+                    .contains_key("org.onnx.genai.dspark-block"),
+                "optional DSpark speculative extension must be declared"
             );
         }
         for (name, component) in &workflow.components {

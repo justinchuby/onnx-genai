@@ -409,8 +409,13 @@ pub fn resolve_state_plan(workflow: &WorkflowSpec) -> ResolvedStatePlan {
                 let Some(alias) = aliases.get(name) else {
                     continue;
                 };
-                let read_bindings =
-                    component_port_bindings(&workflow.steps, component, &alias.port.input);
+                let (read_bindings, write_bindings) = component_port_bindings_for_cell(
+                    workflow,
+                    component,
+                    &alias.port.input,
+                    alias.successor(),
+                    name,
+                );
                 for binding in read_bindings {
                     readers.push(StateReader::ComponentPort {
                         component: component.clone(),
@@ -419,7 +424,7 @@ pub fn resolve_state_plan(workflow: &WorkflowSpec) -> ResolvedStatePlan {
                     });
                 }
                 if let Some(port) = alias.successor() {
-                    for binding in component_port_bindings(&workflow.steps, component, port) {
+                    for binding in write_bindings {
                         writers.push(StateWriter {
                             id: format!("{component}:{port}:{binding}"),
                             component: Some(component.clone()),
@@ -758,7 +763,9 @@ fn analyze_state_flow(workflow: &WorkflowSpec) -> StateFlowAnalysis {
     fn invoke_writers(
         workflow: &WorkflowSpec,
         component: &str,
+        inputs: &BTreeMap<String, String>,
         outputs: &BTreeMap<String, String>,
+        flow: &Flow,
     ) -> Vec<(String, StateWriter)> {
         let groups = workflow
             .serving
@@ -781,6 +788,22 @@ fn analyze_state_flow(workflow: &WorkflowSpec) -> StateFlowAnalysis {
             let Some(binding) = outputs.get(port) else {
                 continue;
             };
+            let live_in_flow = |candidate: &str, binding: &str| {
+                flow.get(candidate)
+                    .is_some_and(|cands| cands.iter().any(|cand| cand.binding == binding))
+            };
+            if !invocation_matches_cell(
+                workflow,
+                component,
+                cell,
+                &aliases.input,
+                Some(port),
+                inputs,
+                outputs,
+                Some(&live_in_flow),
+            ) {
+                continue;
+            }
             writers.push((
                 cell.clone(),
                 StateWriter {
@@ -835,6 +858,22 @@ fn analyze_state_flow(workflow: &WorkflowSpec) -> StateFlowAnalysis {
             let Some(alias) = state_port_alias(workflow, cell, component) else {
                 continue;
             };
+            let live_in_flow = |candidate: &str, binding: &str| {
+                flow.get(candidate)
+                    .is_some_and(|cands| cands.iter().any(|cand| cand.binding == binding))
+            };
+            if !invocation_matches_cell(
+                workflow,
+                component,
+                cell,
+                &alias.input,
+                alias.output.as_deref(),
+                inputs,
+                outputs,
+                Some(&live_in_flow),
+            ) {
+                continue;
+            }
             let Some(input_binding) = inputs.get(&alias.input) else {
                 continue;
             };
@@ -919,7 +958,7 @@ fn analyze_state_flow(workflow: &WorkflowSpec) -> StateFlowAnalysis {
                 validate_state_representation_transition(
                     workflow, component, inputs, outputs, &flow, analysis,
                 );
-                for (cell, writer) in invoke_writers(workflow, component, outputs) {
+                for (cell, writer) in invoke_writers(workflow, component, inputs, outputs, &flow) {
                     flow.insert(
                         cell,
                         singleton(writer.binding.clone(), Some(writer), provenance.clone()),
@@ -1188,13 +1227,169 @@ fn describe_terminal_candidate(candidate: &TerminalCandidate) -> String {
     )
 }
 
-fn component_port_bindings(steps: &[WorkflowStep], component: &str, port: &str) -> Vec<String> {
-    let mut bindings = Vec::new();
-    fn walk(steps: &[WorkflowStep], component: &str, port: &str, bindings: &mut Vec<String>) {
+type LiveFlowPredicate<'a> = &'a dyn Fn(&str, &str) -> bool;
+
+#[allow(clippy::too_many_arguments)]
+fn invocation_matches_cell(
+    workflow: &WorkflowSpec,
+    component: &str,
+    cell_name: &str,
+    input_port: &str,
+    output_port: Option<&str>,
+    inputs: &BTreeMap<String, String>,
+    outputs: &BTreeMap<String, String>,
+    live_in_flow: Option<LiveFlowPredicate<'_>>,
+) -> bool {
+    let Some(serving) = workflow.serving.as_ref() else {
+        return true;
+    };
+    // Collect only competing cells that claim the same component input or
+    // output port. When a port has a single claimant (the common case), every
+    // invocation of that component unconditionally belongs to `cell_name`.
+    let mut competitors: Vec<&str> = Vec::new();
+    for group in serving.state_service.groups.values() {
+        let Some(aliases) = group.ports.get(component) else {
+            continue;
+        };
+        for (other_cell, other_alias) in aliases {
+            if other_cell == cell_name {
+                continue;
+            }
+            let same_input = other_alias.input == input_port;
+            let same_output = output_port.is_some() && other_alias.output.as_deref() == output_port;
+            if same_input || same_output {
+                competitors.push(other_cell.as_str());
+            }
+        }
+    }
+    if competitors.is_empty() {
+        return true;
+    }
+
+    let in_binding = inputs.get(input_port).map(String::as_str);
+    let out_binding = output_port.and_then(|port| outputs.get(port).map(String::as_str));
+
+    let cell_carry_nexts = |candidate: &str| -> Vec<String> {
+        let mut nexts = Vec::new();
+        fn collect_carry_nexts(steps: &[WorkflowStep], candidate: &str, out: &mut Vec<String>) {
+            for step in steps {
+                match step {
+                    WorkflowStep::Sequence { steps } => collect_carry_nexts(steps, candidate, out),
+                    WorkflowStep::Loop {
+                        setup,
+                        steps,
+                        carried,
+                        ..
+                    } => {
+                        for carry in carried {
+                            if carry.cell == candidate {
+                                out.push(carry.next.clone());
+                            }
+                        }
+                        collect_carry_nexts(setup, candidate, out);
+                        collect_carry_nexts(steps, candidate, out);
+                    }
+                    WorkflowStep::Branch { cases, default, .. } => {
+                        for case in cases.values() {
+                            collect_carry_nexts(std::slice::from_ref(case), candidate, out);
+                        }
+                        if let Some(default) = default {
+                            collect_carry_nexts(
+                                std::slice::from_ref(default.as_ref()),
+                                candidate,
+                                out,
+                            );
+                        }
+                    }
+                    WorkflowStep::Invoke { .. } | WorkflowStep::Emit { .. } => {}
+                }
+            }
+        }
+        collect_carry_nexts(&workflow.steps, candidate, &mut nexts);
+        nexts
+    };
+
+    let binding_matches = |binding: &str, candidate: &str, is_output: bool| -> bool {
+        if !is_output && binding == candidate {
+            return true;
+        }
+        if is_output
+            && cell_carry_nexts(candidate)
+                .iter()
+                .any(|next| next == binding)
+        {
+            return true;
+        }
+        if !is_output
+            && let Some(is_live) = live_in_flow
+            && is_live(candidate, binding)
+        {
+            return true;
+        }
+        false
+    };
+
+    let self_in_match = in_binding.is_some_and(|b| binding_matches(b, cell_name, false));
+    let self_out_match = out_binding.is_some_and(|b| binding_matches(b, cell_name, true));
+    let comp_in_match = in_binding.is_some_and(|b| {
+        competitors
+            .iter()
+            .any(|comp| binding_matches(b, comp, false))
+    });
+    let comp_out_match = out_binding.is_some_and(|b| {
+        competitors
+            .iter()
+            .any(|comp| binding_matches(b, comp, true))
+    });
+
+    if self_out_match && !comp_out_match {
+        return true;
+    }
+    if comp_out_match && !self_out_match {
+        return false;
+    }
+    if self_in_match && !comp_in_match {
+        return true;
+    }
+    if comp_in_match && !self_in_match {
+        return false;
+    }
+    true
+}
+
+fn component_port_bindings_for_cell(
+    workflow: &WorkflowSpec,
+    component: &str,
+    input_port: &str,
+    output_port: Option<&str>,
+    cell_name: &str,
+) -> (Vec<String>, Vec<String>) {
+    let mut read_bindings = Vec::new();
+    let mut write_bindings = Vec::new();
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        workflow: &WorkflowSpec,
+        steps: &[WorkflowStep],
+        component: &str,
+        input_port: &str,
+        output_port: Option<&str>,
+        cell_name: &str,
+        read_bindings: &mut Vec<String>,
+        write_bindings: &mut Vec<String>,
+    ) {
         for step in steps {
             match step {
                 WorkflowStep::Sequence { steps } => {
-                    walk(steps, component, port, bindings);
+                    walk(
+                        workflow,
+                        steps,
+                        component,
+                        input_port,
+                        output_port,
+                        cell_name,
+                        read_bindings,
+                        write_bindings,
+                    );
                 }
                 WorkflowStep::Invoke {
                     component: invoked,
@@ -1202,24 +1397,72 @@ fn component_port_bindings(steps: &[WorkflowStep], component: &str, port: &str) 
                     outputs,
                     ..
                 } if invoked == component => {
-                    if let Some(binding) = inputs.get(port).or_else(|| outputs.get(port)) {
-                        bindings.push(binding.clone());
+                    if !invocation_matches_cell(
+                        workflow,
+                        component,
+                        cell_name,
+                        input_port,
+                        output_port,
+                        inputs,
+                        outputs,
+                        None,
+                    ) {
+                        continue;
+                    }
+                    if let Some(in_binding) = inputs.get(input_port) {
+                        read_bindings.push(in_binding.clone());
+                    }
+                    if let Some(out_port) = output_port
+                        && let Some(out_binding) = outputs.get(out_port)
+                    {
+                        write_bindings.push(out_binding.clone());
                     }
                 }
                 WorkflowStep::Loop { setup, steps, .. } => {
-                    walk(setup, component, port, bindings);
-                    walk(steps, component, port, bindings);
+                    walk(
+                        workflow,
+                        setup,
+                        component,
+                        input_port,
+                        output_port,
+                        cell_name,
+                        read_bindings,
+                        write_bindings,
+                    );
+                    walk(
+                        workflow,
+                        steps,
+                        component,
+                        input_port,
+                        output_port,
+                        cell_name,
+                        read_bindings,
+                        write_bindings,
+                    );
                 }
                 WorkflowStep::Branch { cases, default, .. } => {
                     for case in cases.values() {
-                        walk(std::slice::from_ref(case), component, port, bindings);
+                        walk(
+                            workflow,
+                            std::slice::from_ref(case),
+                            component,
+                            input_port,
+                            output_port,
+                            cell_name,
+                            read_bindings,
+                            write_bindings,
+                        );
                     }
                     if let Some(default) = default {
                         walk(
+                            workflow,
                             std::slice::from_ref(default.as_ref()),
                             component,
-                            port,
-                            bindings,
+                            input_port,
+                            output_port,
+                            cell_name,
+                            read_bindings,
+                            write_bindings,
                         );
                     }
                 }
@@ -1227,8 +1470,17 @@ fn component_port_bindings(steps: &[WorkflowStep], component: &str, port: &str) 
             }
         }
     }
-    walk(steps, component, port, &mut bindings);
-    bindings
+    walk(
+        workflow,
+        &workflow.steps,
+        component,
+        input_port,
+        output_port,
+        cell_name,
+        &mut read_bindings,
+        &mut write_bindings,
+    );
+    (read_bindings, write_bindings)
 }
 
 #[cfg(test)]

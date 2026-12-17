@@ -691,7 +691,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
         } else {
             super::generation::host_supplied_inputs(workflow, hosted)
         };
-        let runtime_managed_seeds = super::generation::runtime_managed_seeds(workflow);
+        let runtime_managed_seeds = super::generation::runtime_managed_seeds(workflow, hosted);
         let serving_controls = super::generation::serving_control_seeds(workflow);
         let (mut values, from_literal) = engine.bind_workflow_inputs(
             workflow,

@@ -1,0 +1,756 @@
+# ACE-Music/ACE-Music-V1-Flash: Looped Transformer (Qwen3.5-2B, 8 prelude + 8 shared
+# recurrent-block x {1, 2, 3} passes with orthoinj + 8 coda) with hybrid GatedDeltaNet
+# (3:1 linear_attention + causal_conv : full_attention), 3-stage constrained generation
+# (plan -> optional ABC score -> 25 Hz music tokens), optional DSpark 5-layer parallel
+# block drafter, and overlapping 30.72 s streaming windows (2B Flow-Matching DiT x 16
+# steps -> 48 kHz stereo EAR-VAE2 convolutional + iSTFT audio decoder).
+schema_version: v1
+hardware_requirements:
+  min_memory_gb: 8.0
+  weight_memory_mb: 8600.0
+  max_activation_memory_mb: 1024.0
+  static_shapes_only: false
+  required_dtypes: [bfloat16, float32]
+  beneficial_dtypes: [float8_e4m3fn, int8, int4]
+package:
+  tokenizer:
+    algorithm: bpe
+    vocab_size: 280845
+    byte_level: true
+    artifacts:
+      - location: lm/tokenizer.json
+        format: hugging_face_json
+    special_tokens:
+      eos_token_id: [248044]
+      image_token_id: 248056
+      video_token_id: 248057
+      vision_start_token_id: 248053
+  constraint_languages:
+    - dialect: regex
+      version: "1.0"
+      component: token_policy
+extensions:
+  org.onnx.genai.dspark-block:
+    version: "1"
+    requirement: ignorable
+    config:
+      drafter_component: drafter
+      block_size: 8
+      mask_token_id: 248077
+      num_hidden_layers: 5
+      target_layer_ids_by_depth:
+        "1": [1, 6, 15, 18, 21]
+        "2": [1, 6, 23, 26, 29]
+        "3": [1, 6, 31, 34, 37]
+      enable_confidence_head: true
+      confidence_head_with_markov: true
+      markov_rank: 256
+      num_anchors: 512
+pipeline:
+  workflow:
+    inputs:
+      request.input_ids:
+        contract: { dtype: int64, shape: [batch, sequence], batch_layout: { kind: request_aligned, axis: 0 } }
+        role: { kind: runtime, version: "1.0", role: prompt_tokens }
+        source: { kind: request }
+      request.text_cond_ids:
+        contract: { dtype: int64, shape: [batch, text_seq], batch_layout: { kind: request_aligned, axis: 0 } }
+        role: { kind: opaque }
+        source: { kind: application, name: text_cond_ids }
+      request.max_iterations:
+        contract: { dtype: int64, shape: [1] }
+        role: { kind: runtime, version: "1.0", role: max_iterations }
+        source: { kind: request }
+        required: false
+        default: 15000
+      package.sequence_capacity:
+        contract: { dtype: int64, shape: [1] }
+        role: { kind: opaque }
+        source: { kind: literal }
+        required: false
+        default: 262144
+      package.dit_steps:
+        contract: { dtype: int64, shape: [1] }
+        role: { kind: opaque }
+        source: { kind: literal }
+        required: false
+        default: 16
+      package.dit_continue:
+        contract: { dtype: bool, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }
+        role: { kind: opaque }
+        source: { kind: literal }
+        required: false
+        default: true
+      package.dit_noise_seed:
+        contract: { dtype: bfloat16, shape: [batch, 128, 768], batch_layout: { kind: request_aligned, axis: 0 } }
+        role: { kind: opaque }
+        source: { kind: literal }
+        required: false
+        default: 0.0
+      package.active:
+        contract: { dtype: bool, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }
+        role: { kind: opaque }
+        source: { kind: literal }
+        required: false
+        default: true
+      package.done:
+        contract: { dtype: bool, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }
+        role: { kind: opaque }
+        source: { kind: literal }
+        required: false
+        default: false
+      package.accepted_len:
+        contract: { dtype: int64, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }
+        role: { kind: opaque }
+        source: { kind: literal }
+        required: false
+        default: 0
+      package.window_buffer_init:
+        contract: { dtype: int64, shape: [batch, 768], batch_layout: { kind: request_aligned, axis: 0 } }
+        role: { kind: opaque }
+        source: { kind: literal }
+        required: false
+        default: 0
+      package.window_cursor_init:
+        contract: { dtype: int64, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }
+        role: { kind: opaque }
+        source: { kind: literal }
+        required: false
+        default: 0
+    outputs:
+      tokens:
+        contract: { dtype: int64, shape: [batch, sequence], batch_layout: { kind: request_aligned, axis: 0 } }
+        role: tokens
+        stage: pre_adapter
+      audio:
+        contract: { dtype: float32, shape: [batch, 2, audio_samples], batch_layout: { kind: request_aligned, axis: 0 } }
+        role: audio
+        stage: pre_adapter
+        media:
+          container: raw
+          encoding: pcm_f32_le
+          sample_rate_hz: 48000
+          channels: 2
+          delivery: streaming
+    components:
+      text_tower:
+        implementation: { kind: onnx, artifact: ace_music_v1_flash/text_tower.onnx.textproto }
+        ports:
+          inputs:
+            text_ids: { dtype: int64, shape: [batch, text_seq], batch_layout: { kind: request_aligned, axis: 0 } }
+          outputs:
+            text_cond: { dtype: bfloat16, shape: [batch, text_seq, 1024], batch_layout: { kind: request_aligned, axis: 0 } }
+      lm_prelude:
+        implementation: { kind: onnx, artifact: ace_music_v1_flash/lm_prelude.onnx.textproto }
+        ports:
+          inputs:
+            input_ids: { dtype: int64, shape: [batch, sequence], batch_layout: { kind: request_aligned, axis: 0 } }
+          outputs:
+            hidden: { dtype: bfloat16, shape: [batch, sequence, 2048], batch_layout: { kind: request_aligned, axis: 0 } }
+            init_state: { dtype: bfloat16, shape: [batch, sequence, 2048], batch_layout: { kind: request_aligned, axis: 0 } }
+          roles: { input_ids: token_ids }
+      # Shared 8-layer recurrent block weights invoked 2x per token (depth=2 default),
+      # or 1x / 3x via additional_workflows.depth_1 / depth_3, with independent per-pass state.
+      lm_recurrent_block:
+        implementation: { kind: onnx, artifact: ace_music_v1_flash/lm_recurrent_block.onnx.textproto }
+        ports:
+          inputs:
+            state_in: { dtype: bfloat16, shape: [batch, sequence, 2048], batch_layout: { kind: request_aligned, axis: 0 } }
+            prelude_write: { dtype: bfloat16, shape: [batch, sequence, 2048], batch_layout: { kind: request_aligned, axis: 0 } }
+          outputs:
+            hidden: { dtype: bfloat16, shape: [batch, sequence, 2048], batch_layout: { kind: request_aligned, axis: 0 } }
+      lm_coda:
+        implementation: { kind: onnx, artifact: ace_music_v1_flash/lm_coda.onnx.textproto }
+        ports:
+          inputs:
+            hidden: { dtype: bfloat16, shape: [batch, sequence, 2048], batch_layout: { kind: request_aligned, axis: 0 } }
+          outputs:
+            logits: { dtype: bfloat16, shape: [batch, sequence, 280845], batch_layout: { kind: request_aligned, axis: 0 } }
+          roles: { logits: logits }
+      token_policy:
+        implementation: { kind: binding }
+        contract: { id: onnx-genai.token-policy, version: "1.0" }
+        ports:
+          inputs:
+            logits: { dtype: bfloat16, shape: [batch, sequence, 280845], batch_layout: { kind: request_aligned, axis: 0 } }
+          outputs:
+            token: { dtype: int64, shape: [batch, sequence], batch_layout: { kind: request_aligned, axis: 0 } }
+            active: { dtype: bool, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }
+            done: { dtype: bool, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }
+            accepted_len: { dtype: int64, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }
+      # Accumulates 25 Hz music tokens and triggers streaming synthesis at frame 768
+      # (30.72 s), then every +512 frames with 256-frame overlap.
+      window_gate:
+        implementation: { kind: onnx, artifact: ace_music_v1_flash/window_gate.onnx.textproto }
+        ports:
+          inputs:
+            token: { dtype: int64, shape: [batch, sequence], batch_layout: { kind: request_aligned, axis: 0 } }
+            buffer_in: { dtype: int64, shape: [batch, 768], batch_layout: { kind: request_aligned, axis: 0 } }
+            cursor_in: { dtype: int64, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }
+          outputs:
+            buffer_out: { dtype: int64, shape: [batch, 768], batch_layout: { kind: request_aligned, axis: 0 } }
+            cursor_out: { dtype: int64, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }
+            window_ready: { dtype: bool, shape: [] }
+      dit_step:
+        implementation: { kind: onnx, artifact: ace_music_v1_flash/dit_step.onnx.textproto }
+        ports:
+          inputs:
+            latent_in: { dtype: bfloat16, shape: [batch, 128, 768], batch_layout: { kind: request_aligned, axis: 0 } }
+            music_tokens: { dtype: int64, shape: [batch, 768], batch_layout: { kind: request_aligned, axis: 0 } }
+            text_cond: { dtype: bfloat16, shape: [batch, text_seq, 1024], batch_layout: { kind: request_aligned, axis: 0 } }
+            step_index: { dtype: int64, shape: [1] }
+          outputs:
+            latent_out: { dtype: bfloat16, shape: [batch, 128, 768], batch_layout: { kind: request_aligned, axis: 0 } }
+      audio_decoder:
+        implementation: { kind: onnx, artifact: ace_music_v1_flash/audio_decoder.onnx.textproto }
+        ports:
+          inputs:
+            latent: { dtype: bfloat16, shape: [batch, 128, 768], batch_layout: { kind: request_aligned, axis: 0 } }
+          outputs:
+            pcm: { dtype: float32, shape: [batch, 2, audio_samples], batch_layout: { kind: request_aligned, axis: 0 } }
+    state:
+      sequence:
+        contract: { dtype: int64, shape: [batch, sequence], batch_layout: { kind: request_aligned, axis: 0 } }
+        scope: invocation
+        initializer: request.input_ids
+        recurrence: { kind: bounded, axis: 1, max: package.sequence_capacity }
+      active:
+        contract: { dtype: bool, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }
+        scope: invocation
+        initializer: package.active
+        recurrence: { kind: invariant }
+      done:
+        contract: { dtype: bool, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }
+        scope: invocation
+        initializer: package.done
+        recurrence: { kind: invariant }
+      accepted_len:
+        contract: { dtype: int64, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }
+        scope: invocation
+        initializer: package.accepted_len
+        recurrence: { kind: invariant }
+      window_buffer:
+        contract: { dtype: int64, shape: [batch, 768], batch_layout: { kind: request_aligned, axis: 0 } }
+        scope: invocation
+        initializer: package.window_buffer_init
+        recurrence: { kind: invariant }
+      window_cursor:
+        contract: { dtype: int64, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }
+        scope: invocation
+        initializer: package.window_cursor_init
+        recurrence: { kind: invariant }
+      dit_latent:
+        contract: { dtype: bfloat16, shape: [batch, 128, 768], batch_layout: { kind: request_aligned, axis: 0 } }
+        scope: invocation
+        initializer: package.dit_noise_seed
+        recurrence: { kind: invariant }
+    serving:
+      active: active
+      done: done
+      accepted_len: accepted_len
+      state_service:
+        groups:
+          prelude_kv:
+            kind: full_attention
+            sequence_axis: 2
+            layout: bnsh
+            aliasing: permitted
+            capabilities: { rollback_positions: 8, snapshot: true, fork: true, cascade: [prelude_ssm, prelude_conv, recur_pass0_kv, recur_pass0_ssm, recur_pass0_conv, recur_pass1_kv, recur_pass1_ssm, recur_pass1_conv, coda_kv, coda_ssm, coda_conv] }
+            port_templates:
+              lm_prelude:
+                - input: "past_key.{layer}"
+                  output: "present_key.{layer}"
+                  role: key
+                  contract: { dtype: bfloat16, shape: [batch, 2, sequence, 256], batch_layout: { kind: request_aligned, axis: 0 } }
+                  recurrence: { kind: invariant }
+                  layers: { kind: explicit, indices: [3, 7] }
+                - input: "past_value.{layer}"
+                  output: "present_value.{layer}"
+                  role: value
+                  contract: { dtype: bfloat16, shape: [batch, 2, sequence, 256], batch_layout: { kind: request_aligned, axis: 0 } }
+                  recurrence: { kind: invariant }
+                  layers: { kind: explicit, indices: [3, 7] }
+          prelude_ssm:
+            kind: recurrent
+            layout: bnhw
+            aliasing: permitted
+            update: { kind: replace }
+            capabilities: { rollback_positions: 8, snapshot: true, fork: true, cascade: [prelude_kv] }
+            port_templates:
+              lm_prelude:
+                - input: "ssm_in.{layer}"
+                  output: "ssm_out.{layer}"
+                  contract: { dtype: float32, shape: [batch, 16, 128, 128], batch_layout: { kind: request_aligned, axis: 0 } }
+                  recurrence: { kind: invariant }
+                  layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] }
+          prelude_conv:
+            kind: recurrent
+            layout: bck
+            aliasing: permitted
+            update: { kind: replace }
+            capabilities: { rollback_positions: 8, snapshot: true, fork: true, cascade: [prelude_kv] }
+            port_templates:
+              lm_prelude:
+                - input: "conv_in.{layer}"
+                  output: "conv_out.{layer}"
+                  contract: { dtype: bfloat16, shape: [batch, 2048, 4], batch_layout: { kind: request_aligned, axis: 0 } }
+                  recurrence: { kind: invariant }
+                  layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] }
+          recur_pass0_kv:
+            kind: full_attention
+            sequence_axis: 2
+            layout: bnsh
+            aliasing: permitted
+            capabilities: { rollback_positions: 8, snapshot: true, fork: true, cascade: [prelude_kv] }
+            port_templates:
+              lm_recurrent_block:
+                - input: "past_key.{layer}"
+                  output: "present_key.{layer}"
+                  role: key
+                  contract: { dtype: bfloat16, shape: [batch, 2, sequence, 256], batch_layout: { kind: request_aligned, axis: 0 } }
+                  recurrence: { kind: invariant }
+                  layers: { kind: explicit, indices: [3, 7] }
+                - input: "past_value.{layer}"
+                  output: "present_value.{layer}"
+                  role: value
+                  contract: { dtype: bfloat16, shape: [batch, 2, sequence, 256], batch_layout: { kind: request_aligned, axis: 0 } }
+                  recurrence: { kind: invariant }
+                  layers: { kind: explicit, indices: [3, 7] }
+          recur_pass0_ssm:
+            kind: recurrent
+            layout: bnhw
+            aliasing: permitted
+            update: { kind: replace }
+            capabilities: { rollback_positions: 8, snapshot: true, fork: true, cascade: [prelude_kv] }
+            port_templates:
+              lm_recurrent_block:
+                - input: "ssm_in.{layer}"
+                  output: "ssm_out.{layer}"
+                  contract: { dtype: float32, shape: [batch, 16, 128, 128], batch_layout: { kind: request_aligned, axis: 0 } }
+                  recurrence: { kind: invariant }
+                  layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] }
+          recur_pass0_conv:
+            kind: recurrent
+            layout: bck
+            aliasing: permitted
+            update: { kind: replace }
+            capabilities: { rollback_positions: 8, snapshot: true, fork: true, cascade: [prelude_kv] }
+            port_templates:
+              lm_recurrent_block:
+                - input: "conv_in.{layer}"
+                  output: "conv_out.{layer}"
+                  contract: { dtype: bfloat16, shape: [batch, 2048, 4], batch_layout: { kind: request_aligned, axis: 0 } }
+                  recurrence: { kind: invariant }
+                  layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] }
+          recur_pass1_kv:
+            kind: full_attention
+            sequence_axis: 2
+            layout: bnsh
+            aliasing: permitted
+            capabilities: { rollback_positions: 8, snapshot: true, fork: true, cascade: [prelude_kv] }
+            port_templates:
+              lm_recurrent_block:
+                - input: "past_key.{layer}"
+                  output: "present_key.{layer}"
+                  role: key
+                  contract: { dtype: bfloat16, shape: [batch, 2, sequence, 256], batch_layout: { kind: request_aligned, axis: 0 } }
+                  recurrence: { kind: invariant }
+                  layers: { kind: explicit, indices: [3, 7] }
+                - input: "past_value.{layer}"
+                  output: "present_value.{layer}"
+                  role: value
+                  contract: { dtype: bfloat16, shape: [batch, 2, sequence, 256], batch_layout: { kind: request_aligned, axis: 0 } }
+                  recurrence: { kind: invariant }
+                  layers: { kind: explicit, indices: [3, 7] }
+          recur_pass1_ssm:
+            kind: recurrent
+            layout: bnhw
+            aliasing: permitted
+            update: { kind: replace }
+            capabilities: { rollback_positions: 8, snapshot: true, fork: true, cascade: [prelude_kv] }
+            port_templates:
+              lm_recurrent_block:
+                - input: "ssm_in.{layer}"
+                  output: "ssm_out.{layer}"
+                  contract: { dtype: float32, shape: [batch, 16, 128, 128], batch_layout: { kind: request_aligned, axis: 0 } }
+                  recurrence: { kind: invariant }
+                  layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] }
+          recur_pass1_conv:
+            kind: recurrent
+            layout: bck
+            aliasing: permitted
+            update: { kind: replace }
+            capabilities: { rollback_positions: 8, snapshot: true, fork: true, cascade: [prelude_kv] }
+            port_templates:
+              lm_recurrent_block:
+                - input: "conv_in.{layer}"
+                  output: "conv_out.{layer}"
+                  contract: { dtype: bfloat16, shape: [batch, 2048, 4], batch_layout: { kind: request_aligned, axis: 0 } }
+                  recurrence: { kind: invariant }
+                  layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] }
+          coda_kv:
+            kind: full_attention
+            sequence_axis: 2
+            layout: bnsh
+            aliasing: permitted
+            capabilities: { rollback_positions: 8, snapshot: true, fork: true, cascade: [prelude_kv] }
+            port_templates:
+              lm_coda:
+                - input: "past_key.{layer}"
+                  output: "present_key.{layer}"
+                  role: key
+                  contract: { dtype: bfloat16, shape: [batch, 2, sequence, 256], batch_layout: { kind: request_aligned, axis: 0 } }
+                  recurrence: { kind: invariant }
+                  layers: { kind: explicit, indices: [3, 7] }
+                - input: "past_value.{layer}"
+                  output: "present_value.{layer}"
+                  role: value
+                  contract: { dtype: bfloat16, shape: [batch, 2, sequence, 256], batch_layout: { kind: request_aligned, axis: 0 } }
+                  recurrence: { kind: invariant }
+                  layers: { kind: explicit, indices: [3, 7] }
+          coda_ssm:
+            kind: recurrent
+            layout: bnhw
+            aliasing: permitted
+            update: { kind: replace }
+            capabilities: { rollback_positions: 8, snapshot: true, fork: true, cascade: [prelude_kv] }
+            port_templates:
+              lm_coda:
+                - input: "ssm_in.{layer}"
+                  output: "ssm_out.{layer}"
+                  contract: { dtype: float32, shape: [batch, 16, 128, 128], batch_layout: { kind: request_aligned, axis: 0 } }
+                  recurrence: { kind: invariant }
+                  layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] }
+          coda_conv:
+            kind: recurrent
+            layout: bck
+            aliasing: permitted
+            update: { kind: replace }
+            capabilities: { rollback_positions: 8, snapshot: true, fork: true, cascade: [prelude_kv] }
+            port_templates:
+              lm_coda:
+                - input: "conv_in.{layer}"
+                  output: "conv_out.{layer}"
+                  contract: { dtype: bfloat16, shape: [batch, 2048, 4], batch_layout: { kind: request_aligned, axis: 0 } }
+                  recurrence: { kind: invariant }
+                  layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] }
+    steps:
+      - kind: invoke
+        component: text_tower
+        inputs: { text_ids: request.text_cond_ids }
+        outputs: { text_cond: song.text_cond }
+      - kind: loop
+        continue_when: active
+        max_iterations: request.max_iterations
+        termination: generation_eos
+        carried:
+          - { cell: sequence, next: step.token }
+          - { cell: active, next: body.active }
+          - { cell: done, next: body.done }
+          - { cell: accepted_len, next: body.accepted_len }
+          - { cell: window_buffer, next: step.window_buffer }
+          - { cell: window_cursor, next: step.window_cursor }
+        carried_groups:
+          - prelude_kv
+          - prelude_ssm
+          - prelude_conv
+          - recur_pass0_kv
+          - recur_pass0_ssm
+          - recur_pass0_conv
+          - recur_pass1_kv
+          - recur_pass1_ssm
+          - recur_pass1_conv
+          - coda_kv
+          - coda_ssm
+          - coda_conv
+        steps:
+          - kind: invoke
+            component: lm_prelude
+            inputs: { input_ids: sequence }
+            outputs: { hidden: step.prelude_h, init_state: step.init_state }
+            state_groups: [prelude_kv, prelude_ssm, prelude_conv]
+          # Pass 0 through the shared 8-layer recurrent block with non-collinear init_state
+          - kind: invoke
+            component: lm_recurrent_block
+            inputs: { state_in: step.init_state, prelude_write: step.prelude_h }
+            outputs: { hidden: step.recur0_h }
+            state_groups: [recur_pass0_kv, recur_pass0_ssm, recur_pass0_conv]
+          # Pass 1 through the SAME 8-layer weights with orthogonal boundary injection + independent state
+          - kind: invoke
+            component: lm_recurrent_block
+            inputs: { state_in: step.recur0_h, prelude_write: step.prelude_h }
+            outputs: { hidden: step.recur1_h }
+            state_groups: [recur_pass1_kv, recur_pass1_ssm, recur_pass1_conv]
+          - kind: invoke
+            component: lm_coda
+            inputs: { hidden: step.recur1_h }
+            outputs: { logits: step.logits }
+            state_groups: [coda_kv, coda_ssm, coda_conv]
+          - kind: invoke
+            component: token_policy
+            inputs: { logits: step.logits }
+            outputs: { token: step.token, active: body.active, done: body.done, accepted_len: body.accepted_len }
+          - kind: emit
+            value: step.token
+            when: active
+            output: tokens
+            mode: append
+          - kind: invoke
+            component: window_gate
+            inputs: { token: step.token, buffer_in: window_buffer, cursor_in: window_cursor }
+            outputs: { buffer_out: step.window_buffer, cursor_out: step.window_cursor, window_ready: step.window_ready }
+          - kind: branch
+            predicate: step.window_ready
+            cases:
+              "true":
+                kind: sequence
+                steps:
+                  - kind: loop
+                    continue_when: package.dit_continue
+                    max_iterations: package.dit_steps
+                    iteration:
+                      value: dit.step_idx
+                      contract: { dtype: int64, shape: [1] }
+                    carried:
+                      - { cell: dit_latent, next: dit.next_latent }
+                    steps:
+                      - kind: invoke
+                        component: dit_step
+                        inputs:
+                          latent_in: dit_latent
+                          music_tokens: step.window_buffer
+                          text_cond: song.text_cond
+                          step_index: dit.step_idx
+                        outputs:
+                          latent_out: dit.next_latent
+                  - kind: invoke
+                    component: audio_decoder
+                    inputs: { latent: dit_latent }
+                    outputs: { pcm: step.pcm }
+                  - kind: emit
+                    value: step.pcm
+                    output: audio
+                    mode: append
+                    axis: 2
+            default:
+              kind: sequence
+              steps: []
+  # 1-pass (24 logical layers) variant reusing the exact same root component weights.
+  additional_workflows:
+    depth_1:
+      inputs:
+        request.input_ids:
+          contract: { dtype: int64, shape: [batch, sequence], batch_layout: { kind: request_aligned, axis: 0 } }
+          role: { kind: runtime, version: "1.0", role: prompt_tokens }
+          source: { kind: request }
+        request.max_iterations:
+          contract: { dtype: int64, shape: [1] }
+          role: { kind: runtime, version: "1.0", role: max_iterations }
+          source: { kind: request }
+          required: false
+          default: 15000
+        package.sequence_capacity:
+          contract: { dtype: int64, shape: [1] }
+          role: { kind: opaque }
+          source: { kind: literal }
+          required: false
+          default: 262144
+        package.active:
+          contract: { dtype: bool, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }
+          role: { kind: opaque }
+          source: { kind: literal }
+          required: false
+          default: true
+        package.done:
+          contract: { dtype: bool, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }
+          role: { kind: opaque }
+          source: { kind: literal }
+          required: false
+          default: false
+        package.accepted_len:
+          contract: { dtype: int64, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }
+          role: { kind: opaque }
+          source: { kind: literal }
+          required: false
+          default: 0
+      outputs:
+        tokens:
+          contract: { dtype: int64, shape: [batch, sequence], batch_layout: { kind: request_aligned, axis: 0 } }
+          role: tokens
+          stage: pre_adapter
+      state:
+        sequence:     { contract: { dtype: int64, shape: [batch, sequence], batch_layout: { kind: request_aligned, axis: 0 } }, scope: invocation, initializer: request.input_ids, recurrence: { kind: bounded, axis: 1, max: package.sequence_capacity } }
+        active:       { contract: { dtype: bool,  shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }, scope: invocation, initializer: package.active,       recurrence: { kind: invariant } }
+        done:         { contract: { dtype: bool,  shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }, scope: invocation, initializer: package.done,         recurrence: { kind: invariant } }
+        accepted_len: { contract: { dtype: int64, shape: [batch], batch_layout: { kind: request_aligned, axis: 0 } }, scope: invocation, initializer: package.accepted_len, recurrence: { kind: invariant } }
+      serving:
+        active: active
+        done: done
+        accepted_len: accepted_len
+        state_service:
+          groups:
+            prelude_kv:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              aliasing: permitted
+              port_templates:
+                lm_prelude:
+                  - input: "past_key.{layer}"
+                    output: "present_key.{layer}"
+                    role: key
+                    contract: { dtype: bfloat16, shape: [batch, 2, sequence, 256], batch_layout: { kind: request_aligned, axis: 0 } }
+                    recurrence: { kind: invariant }
+                    layers: { kind: explicit, indices: [3, 7] }
+                  - input: "past_value.{layer}"
+                    output: "present_value.{layer}"
+                    role: value
+                    contract: { dtype: bfloat16, shape: [batch, 2, sequence, 256], batch_layout: { kind: request_aligned, axis: 0 } }
+                    recurrence: { kind: invariant }
+                    layers: { kind: explicit, indices: [3, 7] }
+            prelude_ssm:
+              kind: recurrent
+              layout: bnhw
+              aliasing: permitted
+              update: { kind: replace }
+              port_templates:
+                lm_prelude:
+                  - input: "ssm_in.{layer}"
+                    output: "ssm_out.{layer}"
+                    contract: { dtype: float32, shape: [batch, 16, 128, 128], batch_layout: { kind: request_aligned, axis: 0 } }
+                    recurrence: { kind: invariant }
+                    layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] }
+            prelude_conv:
+              kind: recurrent
+              layout: bck
+              aliasing: permitted
+              update: { kind: replace }
+              port_templates:
+                lm_prelude:
+                  - input: "conv_in.{layer}"
+                    output: "conv_out.{layer}"
+                    contract: { dtype: bfloat16, shape: [batch, 2048, 4], batch_layout: { kind: request_aligned, axis: 0 } }
+                    recurrence: { kind: invariant }
+                    layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] }
+            recur_pass0_kv:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              aliasing: permitted
+              port_templates:
+                lm_recurrent_block:
+                  - input: "past_key.{layer}"
+                    output: "present_key.{layer}"
+                    role: key
+                    contract: { dtype: bfloat16, shape: [batch, 2, sequence, 256], batch_layout: { kind: request_aligned, axis: 0 } }
+                    recurrence: { kind: invariant }
+                    layers: { kind: explicit, indices: [3, 7] }
+                  - input: "past_value.{layer}"
+                    output: "present_value.{layer}"
+                    role: value
+                    contract: { dtype: bfloat16, shape: [batch, 2, sequence, 256], batch_layout: { kind: request_aligned, axis: 0 } }
+                    recurrence: { kind: invariant }
+                    layers: { kind: explicit, indices: [3, 7] }
+            recur_pass0_ssm:
+              kind: recurrent
+              layout: bnhw
+              aliasing: permitted
+              update: { kind: replace }
+              port_templates:
+                lm_recurrent_block:
+                  - input: "ssm_in.{layer}"
+                    output: "ssm_out.{layer}"
+                    contract: { dtype: float32, shape: [batch, 16, 128, 128], batch_layout: { kind: request_aligned, axis: 0 } }
+                    recurrence: { kind: invariant }
+                    layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] }
+            recur_pass0_conv:
+              kind: recurrent
+              layout: bck
+              aliasing: permitted
+              update: { kind: replace }
+              port_templates:
+                lm_recurrent_block:
+                  - input: "conv_in.{layer}"
+                    output: "conv_out.{layer}"
+                    contract: { dtype: bfloat16, shape: [batch, 2048, 4], batch_layout: { kind: request_aligned, axis: 0 } }
+                    recurrence: { kind: invariant }
+                    layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] }
+            coda_kv:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              aliasing: permitted
+              port_templates:
+                lm_coda:
+                  - input: "past_key.{layer}"
+                    output: "present_key.{layer}"
+                    role: key
+                    contract: { dtype: bfloat16, shape: [batch, 2, sequence, 256], batch_layout: { kind: request_aligned, axis: 0 } }
+                    recurrence: { kind: invariant }
+                    layers: { kind: explicit, indices: [3, 7] }
+                  - input: "past_value.{layer}"
+                    output: "present_value.{layer}"
+                    role: value
+                    contract: { dtype: bfloat16, shape: [batch, 2, sequence, 256], batch_layout: { kind: request_aligned, axis: 0 } }
+                    recurrence: { kind: invariant }
+                    layers: { kind: explicit, indices: [3, 7] }
+            coda_ssm:
+              kind: recurrent
+              layout: bnhw
+              aliasing: permitted
+              update: { kind: replace }
+              port_templates:
+                lm_coda:
+                  - input: "ssm_in.{layer}"
+                    output: "ssm_out.{layer}"
+                    contract: { dtype: float32, shape: [batch, 16, 128, 128], batch_layout: { kind: request_aligned, axis: 0 } }
+                    recurrence: { kind: invariant }
+                    layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] }
+            coda_conv:
+              kind: recurrent
+              layout: bck
+              aliasing: permitted
+              update: { kind: replace }
+              port_templates:
+                lm_coda:
+                  - input: "conv_in.{layer}"
+                    output: "conv_out.{layer}"
+                    contract: { dtype: bfloat16, shape: [batch, 2048, 4], batch_layout: { kind: request_aligned, axis: 0 } }
+                    recurrence: { kind: invariant }
+                    layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] }
+      steps:
+        - kind: loop
+          continue_when: active
+          max_iterations: request.max_iterations
+          termination: generation_eos
+          carried:
+            - { cell: sequence, next: step.token }
+            - { cell: active, next: body.active }
+            - { cell: done, next: body.done }
+            - { cell: accepted_len, next: body.accepted_len }
+          carried_groups: [prelude_kv, prelude_ssm, prelude_conv, recur_pass0_kv, recur_pass0_ssm, recur_pass0_conv, coda_kv, coda_ssm, coda_conv]
+          steps:
+            - kind: invoke
+              component: lm_prelude
+              inputs: { input_ids: sequence }
+              outputs: { hidden: step.prelude_h, init_state: step.init_state }
+              state_groups: [prelude_kv, prelude_ssm, prelude_conv]
+            - kind: invoke
+              component: lm_recurrent_block
+              inputs: { state_in: step.init_state, prelude_write: step.prelude_h }
+              outputs: { hidden: step.recur0_h }
+              state_groups: [recur_pass0_kv, recur_pass0_ssm, recur_pass0_conv]
+            - kind: invoke
+              component: lm_coda
+              inputs: { hidden: step.recur0_h }
+              outputs: { logits: step.logits }
+              state_groups: [coda_kv, coda_ssm, coda_conv]
+            - kind: invoke
+              component: token_policy
+              inputs: { logits: step.logits }
+              outputs: { token: step.token, active: body.active, done: body.done, accepted_len: body.accepted_len }
+            - kind: emit
+              value: step.token
+              when: active
+              output: tokens
+              mode: append

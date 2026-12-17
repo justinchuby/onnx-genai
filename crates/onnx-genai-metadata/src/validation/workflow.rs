@@ -1352,7 +1352,9 @@ pub(super) fn validate_workflow_node(
 ) {
     match node {
         WorkflowNode::Sequence { nodes } => {
-            if nodes.is_empty() && !path.ends_with(".setup") {
+            let allows_empty =
+                path.ends_with(".setup") || path.ends_with(".default") || path.contains(".cases.");
+            if nodes.is_empty() && !allows_empty {
                 errors.push(format!("{path}.nodes must not be empty"));
             }
             for (index, node) in nodes.iter().enumerate() {

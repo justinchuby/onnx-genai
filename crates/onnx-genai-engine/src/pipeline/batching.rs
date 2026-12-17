@@ -1078,8 +1078,45 @@ fn validate_component_batch_before_enqueue_impl(
     allow_runtime_owned_inputs: bool,
     expected_requests: Option<usize>,
 ) -> Result<usize, BatchContractError> {
+    let needs_complex_input_check = declaration.batch_capacity.is_some()
+        || declaration.ports.inputs.values().any(|contract| {
+            matches!(
+                contract.batch_layout,
+                BatchLayout::TokenPacked { .. } | BatchLayout::RequestExpanded { .. }
+            )
+        });
+
+    let mut request_count: Option<(&str, usize)> = None;
+    if !needs_complex_input_check {
+        // Zero-allocation fast path for standard RequestAligned / Shared components
+        // with no custom batch_capacity budgets.
+        for &(port, value) in inputs {
+            if let Some(contract) = declaration.ports.inputs.get(port)
+                && let BatchLayout::RequestAligned { axis } = &contract.batch_layout
+            {
+                let count = request_axis_count(component, port, value, *axis, 1)?;
+                merge_request_count(component, &mut request_count, port, count)?;
+            }
+        }
+        if let Some(expected_requests) = expected_requests {
+            merge_request_count(
+                component,
+                &mut request_count,
+                "<workflow>",
+                expected_requests,
+            )?;
+        }
+        let count = request_count.map_or(1, |(_, count)| count);
+        if count > 1 {
+            return Err(BatchContractError::UndeclaredCapacity {
+                component: component.into(),
+                request_count: count,
+            });
+        }
+        return Ok(count);
+    }
+
     let by_port = inputs.iter().copied().collect::<HashMap<_, _>>();
-    let mut request_count: Option<(String, usize)> = None;
     for (port, contract) in &declaration.ports.inputs {
         let Some(value) = by_port.get(port.as_str()).copied() else {
             let requires_runtime_admission = declaration.batch_capacity.is_some()
@@ -1113,7 +1150,7 @@ fn validate_component_batch_before_enqueue_impl(
             )?,
             BatchLayout::Shared | BatchLayout::RuntimeSequenceState => continue,
         };
-        merge_request_count(component, &mut request_count, port, count)?;
+        merge_request_count(component, &mut request_count, port.as_str(), count)?;
     }
     if let Some(expected_requests) = expected_requests {
         merge_request_count(
@@ -1123,22 +1160,31 @@ fn validate_component_batch_before_enqueue_impl(
             expected_requests,
         )?;
     }
-    let count = request_count.as_ref().map_or(1, |(_, count)| *count);
+    let count = request_count.map_or(1, |(_, count)| count);
     if declaration.batch_capacity.is_none() && count > 1 {
         return Err(BatchContractError::UndeclaredCapacity {
             component: component.into(),
             request_count: count,
         });
     }
-    let policy = component_batch_policy(component, declaration)?;
-    let dimensions =
-        component_materialized_dimensions(component, declaration, inputs, symbols, &policy)?;
-    validate_materialized_footprint(&policy, &dimensions).map_err(|source| {
-        BatchContractError::Admission {
-            component: component.into(),
-            source,
+    if declaration.batch_capacity.is_some() {
+        let policy = component_batch_policy(component, declaration)?;
+        if !policy.budgets.is_empty() || !policy.aggregations.is_empty() {
+            let dimensions = component_materialized_dimensions(
+                component,
+                declaration,
+                inputs,
+                symbols,
+                &policy,
+            )?;
+            validate_materialized_footprint(&policy, &dimensions).map_err(|source| {
+                BatchContractError::Admission {
+                    component: component.into(),
+                    source,
+                }
+            })?;
         }
-    })?;
+    }
     Ok(count)
 }
 
@@ -1149,9 +1195,35 @@ pub(crate) fn validate_component_outputs_before_publish(
     outputs: &[(&str, &Value)],
     expected_requests: usize,
 ) -> Result<(), BatchContractError> {
+    let has_token_packed_outputs = declaration
+        .ports
+        .outputs
+        .values()
+        .any(|contract| matches!(contract.batch_layout, BatchLayout::TokenPacked { .. }));
+    let mut request_count = Some(("<inputs>", expected_requests));
+    if !has_token_packed_outputs {
+        // Zero-allocation fast path: no HashMaps or companion lookups needed.
+        for &(port, value) in outputs {
+            let Some(contract) = declaration.ports.outputs.get(port) else {
+                continue;
+            };
+            let count = match &contract.batch_layout {
+                BatchLayout::RequestAligned { axis } => {
+                    request_axis_count(component, port, value, *axis, 1)?
+                }
+                BatchLayout::RequestExpanded { axis, factor } => {
+                    request_axis_count(component, port, value, *axis, *factor)?
+                }
+                BatchLayout::Shared | BatchLayout::RuntimeSequenceState => continue,
+                BatchLayout::TokenPacked { .. } => unreachable!(),
+            };
+            merge_request_count(component, &mut request_count, port, count)?;
+        }
+        return Ok(());
+    }
+
     let input_by_port = inputs.iter().copied().collect::<HashMap<_, _>>();
     let output_by_port = outputs.iter().copied().collect::<HashMap<_, _>>();
-    let mut request_count = Some(("<inputs>".to_string(), expected_requests));
     for (port, contract) in &declaration.ports.outputs {
         let Some(value) = output_by_port.get(port.as_str()).copied() else {
             continue;
@@ -1179,7 +1251,7 @@ pub(crate) fn validate_component_outputs_before_publish(
             )?,
             BatchLayout::Shared | BatchLayout::RuntimeSequenceState => continue,
         };
-        merge_request_count(component, &mut request_count, port, count)?;
+        merge_request_count(component, &mut request_count, port.as_str(), count)?;
     }
     Ok(())
 }
@@ -1260,17 +1332,17 @@ fn request_axis_count(
     Ok(extent / factor)
 }
 
-fn merge_request_count(
+fn merge_request_count<'a>(
     component: &str,
-    current: &mut Option<(String, usize)>,
-    value: &str,
+    current: &mut Option<(&'a str, usize)>,
+    value: &'a str,
     count: usize,
 ) -> Result<(), BatchContractError> {
     match current {
         Some((first_value, first_count)) if *first_count != count => {
             Err(BatchContractError::RequestCountMismatch {
                 component: component.into(),
-                first_value: first_value.clone(),
+                first_value: (*first_value).into(),
                 first_count: *first_count,
                 value: value.into(),
                 count,
@@ -1278,7 +1350,7 @@ fn merge_request_count(
         }
         Some(_) => Ok(()),
         None => {
-            *current = Some((value.into(), count));
+            *current = Some((value, count));
             Ok(())
         }
     }
