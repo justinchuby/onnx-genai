@@ -3645,27 +3645,100 @@ fn tensor_scatter_cases() -> Vec<Case> {
 }
 
 fn window_cases(op: &'static str) -> Vec<Case> {
-    [
-        (DataType::Float32, true, 1e-6),
-        (DataType::Float16, false, 3e-3),
-        (DataType::BFloat16, true, 3e-2),
-        (DataType::Float64, false, 1e-6),
+    let mut cases: Vec<Case> = [
+        (DataType::Float32, true, 7_i64, 1e-6),
+        (DataType::Float16, false, 7_i64, 3e-3),
+        (DataType::BFloat16, true, 7_i64, 3e-2),
+        (DataType::Float64, false, 7_i64, 1e-6),
+        (DataType::Float32, false, 1_i64, 1e-6),
+        (DataType::Float64, false, 1_i64, 1e-6),
     ]
     .into_iter()
-    .map(|(dtype, periodic, tol)| Case {
-        label: format!("{op}[{dtype:?},periodic={periodic}]"),
+    .map(|(dtype, periodic, size, tol)| Case {
+        label: format!("{op}[{dtype:?},periodic={periodic},size={size}]"),
         op,
         domain: "",
         opset: 17,
-        inputs: vec![input(DataType::Int64, &[], &[7_i64])],
-        outputs: vec![(dtype, vec![7])],
+        inputs: vec![input(DataType::Int64, &[], &[size])],
+        outputs: vec![(dtype, vec![size as usize])],
         attrs: vec![
             ("periodic", Attribute::Int(i64::from(periodic))),
             ("output_datatype", Attribute::Int(dtype as i64)),
         ],
         compare: Compare::Float { tol },
     })
-    .collect()
+    .collect();
+    if op == "HammingWindow" {
+        for (label, dtype, periodic, size, tol, alpha, beta) in [
+            (
+                "v29_default_f32_periodic",
+                DataType::Float32,
+                true,
+                7_i64,
+                1e-6,
+                None,
+                None,
+            ),
+            (
+                "v29_default_f64_symmetric",
+                DataType::Float64,
+                false,
+                7_i64,
+                1e-6,
+                None,
+                None,
+            ),
+            (
+                "v29_custom_f32_periodic",
+                DataType::Float32,
+                true,
+                7_i64,
+                1e-6,
+                Some(0.5_f32),
+                Some(0.5_f32),
+            ),
+            (
+                "v29_custom_f16_symmetric",
+                DataType::Float16,
+                false,
+                7_i64,
+                3e-3,
+                Some(0.6_f32),
+                Some(0.25_f32),
+            ),
+            (
+                "v29_size1_symmetric",
+                DataType::Float32,
+                false,
+                1_i64,
+                1e-6,
+                Some(0.6_f32),
+                Some(0.25_f32),
+            ),
+        ] {
+            let mut attrs = vec![
+                ("periodic", Attribute::Int(i64::from(periodic))),
+                ("output_datatype", Attribute::Int(dtype as i64)),
+            ];
+            if let Some(a) = alpha {
+                attrs.push(("alpha", Attribute::Float(a)));
+            }
+            if let Some(b) = beta {
+                attrs.push(("beta", Attribute::Float(b)));
+            }
+            cases.push(Case {
+                label: format!("{op}[{label}]"),
+                op,
+                domain: "",
+                opset: 29,
+                inputs: vec![input(DataType::Int64, &[], &[size])],
+                outputs: vec![(dtype, vec![size as usize])],
+                attrs,
+                compare: Compare::Float { tol },
+            });
+        }
+    }
+    cases
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

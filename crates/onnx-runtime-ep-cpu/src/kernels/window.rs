@@ -1,16 +1,12 @@
 //! ONNX window generators: `HannWindow`, `HammingWindow`, and `BlackmanWindow`.
 
+use onnx_runtime_ep_api::window::parse_hamming_coeffs as parse_hamming_coeffs_raw;
 use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node, Shape};
 
 use crate::dtype::{NumericElem, write_dense};
 
 use super::{check_arity, to_dense_i64};
-
-const HAMMING_OPSET17_ALPHA: f64 = 25.0 / 46.0;
-const HAMMING_OPSET17_BETA: f64 = 21.0 / 46.0;
-const HAMMING_OPSET29_ALPHA: f64 = 0.54;
-const HAMMING_OPSET29_BETA: f64 = 0.46;
 
 #[derive(Clone, Copy)]
 enum WindowKind {
@@ -46,36 +42,7 @@ fn parse_window_common(node: &Node) -> (bool, Option<DataType>) {
 }
 
 fn parse_hamming_coeffs(node: &Node, since_version: u64) -> Result<(f64, f64)> {
-    let raw_alpha = node.attr("alpha");
-    let raw_beta = node.attr("beta");
-    if since_version < 29 {
-        if raw_alpha.is_some() || raw_beta.is_some() {
-            return Err(EpError::KernelFailed(
-                "HammingWindow: alpha and beta attributes require opset 29 or later; \
-                 export at opset 29+ or omit alpha/beta for opset-17 defaults (25/46, 21/46)"
-                    .into(),
-            ));
-        }
-        return Ok((HAMMING_OPSET17_ALPHA, HAMMING_OPSET17_BETA));
-    }
-    let alpha = match raw_alpha {
-        None => HAMMING_OPSET29_ALPHA,
-        Some(attr) => f64::from(attr.as_float().ok_or_else(|| {
-            EpError::KernelFailed(
-                "HammingWindow: alpha attribute must be a float; supply a scalar float value"
-                    .into(),
-            )
-        })?),
-    };
-    let beta = match raw_beta {
-        None => HAMMING_OPSET29_BETA,
-        Some(attr) => f64::from(attr.as_float().ok_or_else(|| {
-            EpError::KernelFailed(
-                "HammingWindow: beta attribute must be a float; supply a scalar float value".into(),
-            )
-        })?),
-    };
-    Ok((alpha, beta))
+    parse_hamming_coeffs_raw(node, since_version).map_err(EpError::KernelFailed)
 }
 
 impl KernelFactory for HannWindowFactory {
@@ -257,6 +224,9 @@ mod tests {
     use crate::CpuExecutionProvider;
     use crate::kernels::testutil::Owned;
     use onnx_runtime_ep_api::ExecutionProvider;
+    use onnx_runtime_ep_api::window::{
+        HAMMING_OPSET17_ALPHA, HAMMING_OPSET17_BETA, HAMMING_OPSET29_ALPHA, HAMMING_OPSET29_BETA,
+    };
     use onnx_runtime_ir::{Attribute, NodeId, ValueId, static_shape};
 
     fn assert_close(actual: &[f32], expected: &[f32]) {

@@ -30,7 +30,18 @@ __device__ __nv_bfloat16 window_store<__nv_bfloat16>(float value) {
 
 template <typename Output>
 __device__ void window_f32_impl(
-    Output* output, unsigned long long elements, int periodic, int kind) {
+    Output* output,
+    unsigned long long elements,
+    int periodic,
+    int kind,
+    float alpha,
+    float beta) {
+  if (elements == 1 && !periodic) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+      output[0] = window_store<Output>(1.0f);
+    }
+    return;
+  }
   const float denominator = periodic ? (float)elements : (float)elements - 1.0f;
   for (unsigned long long index = blockIdx.x * blockDim.x + threadIdx.x;
        index < elements;
@@ -41,9 +52,8 @@ __device__ void window_f32_impl(
       const float sine = sinf(n * 3.14159265358979323846f / denominator);
       value = sine * sine;
     } else if (kind == 1) {
-      const float alpha = 25.0f / 46.0f;
       value = alpha -
-          cosf(n * 6.28318530717958647692f / denominator) * (1.0f - alpha);
+          cosf(n * 6.28318530717958647692f / denominator) * beta;
     } else {
       value = cosf(n * 6.28318530717958647692f / denominator) * -0.5f;
       value += cosf(n * 12.56637061435917295384f / denominator) * 0.08f;
@@ -54,19 +64,45 @@ __device__ void window_f32_impl(
 }
 
 extern "C" __global__ void window_f32(
-    float* output, unsigned long long elements, int periodic, int kind) {
-  window_f32_impl(output, elements, periodic, kind);
+    float* output,
+    unsigned long long elements,
+    int periodic,
+    int kind,
+    float alpha,
+    float beta) {
+  window_f32_impl(output, elements, periodic, kind, alpha, beta);
 }
 extern "C" __global__ void window_f16(
-    __half* output, unsigned long long elements, int periodic, int kind) {
-  window_f32_impl(output, elements, periodic, kind);
+    __half* output,
+    unsigned long long elements,
+    int periodic,
+    int kind,
+    float alpha,
+    float beta) {
+  window_f32_impl(output, elements, periodic, kind, alpha, beta);
 }
 extern "C" __global__ void window_bf16(
-    __nv_bfloat16* output, unsigned long long elements, int periodic, int kind) {
-  window_f32_impl(output, elements, periodic, kind);
+    __nv_bfloat16* output,
+    unsigned long long elements,
+    int periodic,
+    int kind,
+    float alpha,
+    float beta) {
+  window_f32_impl(output, elements, periodic, kind, alpha, beta);
 }
 extern "C" __global__ void window_f64(
-    double* output, unsigned long long elements, int periodic, int kind) {
+    double* output,
+    unsigned long long elements,
+    int periodic,
+    int kind,
+    double alpha,
+    double beta) {
+  if (elements == 1 && !periodic) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+      output[0] = 1.0;
+    }
+    return;
+  }
   const double denominator = periodic ? (double)elements : (double)elements - 1.0;
   for (unsigned long long index = blockIdx.x * blockDim.x + threadIdx.x;
        index < elements;
@@ -77,9 +113,8 @@ extern "C" __global__ void window_f64(
       const double sine = sin(n * 3.14159265358979323846 / denominator);
       value = sine * sine;
     } else if (kind == 1) {
-      const double alpha = 25.0 / 46.0;
       value = alpha -
-          cos(n * 6.28318530717958647692 / denominator) * (1.0 - alpha);
+          cos(n * 6.28318530717958647692 / denominator) * beta;
     } else {
       value = cos(n * 6.28318530717958647692 / denominator) * -0.5;
       value += cos(n * 12.56637061435917295384 / denominator) * 0.08;
@@ -117,6 +152,7 @@ impl WindowKind {
 
 pub struct WindowFactory {
     pub kind: WindowKind,
+    pub since_version: u64,
     pub runtime: Arc<CudaRuntime>,
 }
 
@@ -158,10 +194,19 @@ impl KernelFactory for WindowFactory {
                 })?
             }
         };
+        let (alpha, beta) = match self.kind {
+            WindowKind::Hamming => {
+                onnx_runtime_ep_api::window::parse_hamming_coeffs(node, self.since_version)
+                    .map_err(|reason| EpError::KernelFailed(format!("cuda_ep {reason}")))?
+            }
+            WindowKind::Hann | WindowKind::Blackman => (0.0, 0.0),
+        };
         Ok(Box::new(WindowKernel {
             kind: self.kind,
             periodic,
             output_dtype,
+            alpha,
+            beta,
             runtime: self.runtime.clone(),
         }))
     }
@@ -171,6 +216,8 @@ struct WindowKernel {
     kind: WindowKind,
     periodic: bool,
     output_dtype: DataType,
+    alpha: f64,
+    beta: f64,
     runtime: Arc<CudaRuntime>,
 }
 
@@ -244,12 +291,19 @@ impl Kernel for WindowKernel {
         let elements = size as u64;
         let periodic = i32::from(self.periodic);
         let kind = self.kind.tag();
+        let alpha_f32 = self.alpha as f32;
+        let beta_f32 = self.beta as f32;
         let mut builder = self.runtime.stream().launch_builder(&function);
         builder
             .arg(&output_ptr)
             .arg(&elements)
             .arg(&periodic)
             .arg(&kind);
+        if self.output_dtype == DataType::Float64 {
+            builder.arg(&self.alpha).arg(&self.beta);
+        } else {
+            builder.arg(&alpha_f32).arg(&beta_f32);
+        }
         unsafe {
             builder.launch(LaunchConfig {
                 grid_dim: (
@@ -263,5 +317,30 @@ impl Kernel for WindowKernel {
         }
         .map_err(|error| driver_err(&format!("launch {op}"), error))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SOURCE;
+
+    #[test]
+    fn nvrtc_window_kernels_accept_alpha_beta_and_handle_symmetric_size_one() {
+        for signature in [
+            "window_f32(",
+            "window_f16(",
+            "window_bf16(",
+            "window_f64(",
+            "float alpha,",
+            "float beta)",
+            "double alpha,",
+            "double beta)",
+            "if (elements == 1 && !periodic)",
+        ] {
+            assert!(
+                SOURCE.contains(signature),
+                "expected NVRTC window source to contain {signature:?}"
+            );
+        }
     }
 }

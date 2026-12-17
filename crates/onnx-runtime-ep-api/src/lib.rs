@@ -67,6 +67,7 @@ pub mod standard_activation;
 pub mod standard_math;
 pub mod tensor;
 pub mod weight;
+pub mod window;
 pub mod workspace;
 pub use workspace::{WorkspaceContextKey, WorkspaceContextReader, WorkspaceLayout};
 
