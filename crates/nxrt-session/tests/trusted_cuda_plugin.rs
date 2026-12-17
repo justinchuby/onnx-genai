@@ -332,3 +332,144 @@ fn trusted_cuda_plugin_reuses_resident_input() -> Result<(), Box<dyn std::error:
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a CUDA-enabled cdylib; set ONNX_GENAI_CUDA_EP_LIB"]
+fn configured_cuda_factory_updates_fixed_kv_without_reuploading_the_cache()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::abi::{
+        PluginDeviceAlias, PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition,
+        cuda_plugin::{CUDA_EP_LIB_ENV, CudaPluginFactoryHandle},
+    };
+
+    if std::env::var_os(CUDA_EP_LIB_ENV).is_none() {
+        return Err("set ONNX_GENAI_CUDA_EP_LIB to the CUDA-enabled plugin cdylib".into());
+    }
+
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        Default::default(),
+    )?);
+    let factory = CudaPluginFactoryHandle::open(0, None, None)?;
+    let mut graph = Graph::new();
+    graph.set_opset_import(String::new(), 13);
+    graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
+    let past = graph.create_named_value("past", DataType::Float32, static_shape([1, 1, 4, 2]));
+    let current =
+        graph.create_named_value("current", DataType::Float32, static_shape([1, 1, 1, 2]));
+    let pos = graph.create_named_value("pos", DataType::Int64, static_shape([1, 1]));
+    let present =
+        graph.create_named_value("present", DataType::Float32, static_shape([1, 1, 4, 2]));
+    for input in [past, current, pos] {
+        graph.add_input(input);
+    }
+    graph.add_output(present);
+    graph.insert_node(
+        Node::new(
+            NodeId(0),
+            "KvCacheCapacityAppend",
+            vec![Some(past), Some(current), Some(pos)],
+            vec![present],
+        )
+        .with_domain(nxrt_ir::RUNTIME_DOMAIN),
+    );
+    let (_, kernel) = factory.compile_device_graph(&graph, None, cpu.clone())?;
+    let plan = kernel.prepare_device_invocation_with_aliases(
+        &[PluginOutputDisposition::Resident],
+        &[PluginDeviceAlias {
+            input: 0,
+            output: 0,
+        }],
+    )?;
+    let run = |input, data: [f32; 2], position: i64| {
+        let data = data.map(f32::to_ne_bytes).concat();
+        let position = position.to_ne_bytes();
+        let mut outputs = plan.run(
+            vec![
+                input,
+                PluginDeviceInput::Host(&data),
+                PluginDeviceInput::Host(&position),
+            ],
+            None,
+        )?;
+        let Some(PluginDeviceOutput::Resident(output)) = outputs.pop() else {
+            panic!("expected a resident cache output");
+        };
+        Ok::<_, nxrt_ep_api::EpError>(output)
+    };
+    let seed = [0u8; 32];
+    let past = run(PluginDeviceInput::InPlaceHost(&seed), [1., 2.], 1)?;
+    let past = run(PluginDeviceInput::InPlace(past), [3., 4.], 3)?;
+
+    let mut readback = Graph::new();
+    readback.set_opset_import(String::new(), 13);
+    let x = readback.create_named_value("x", DataType::Float32, static_shape([1, 1, 4, 2]));
+    let y = readback.create_named_value("y", DataType::Float32, static_shape([1, 1, 4, 2]));
+    readback.add_input(x);
+    readback.add_output(y);
+    readback.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]));
+    let (_, kernel) = factory.compile_device_graph(&readback, None, cpu)?;
+    let outputs = kernel
+        .prepare_device_invocation(&[PluginOutputDisposition::Host])?
+        .run(vec![PluginDeviceInput::Resident(&past)], None)?;
+    let [PluginDeviceOutput::Host(result)] = outputs.as_slice() else {
+        panic!("expected one Host readback from the resident cache");
+    };
+    assert_eq!(
+        result,
+        &[0_f32, 0., 1., 2., 0., 0., 3., 4.]
+            .map(f32::to_ne_bytes)
+            .concat()
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a CUDA-enabled cdylib; set ONNX_GENAI_CUDA_EP_LIB"]
+fn configured_cuda_factory_shares_resident_tensors_between_plans()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::abi::{
+        PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition,
+        cuda_plugin::{CUDA_EP_LIB_ENV, CudaPluginFactoryHandle},
+    };
+
+    if std::env::var_os(CUDA_EP_LIB_ENV).is_none() {
+        return Err("set ONNX_GENAI_CUDA_EP_LIB to the CUDA-enabled plugin cdylib".into());
+    }
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        Default::default(),
+    )?);
+    let factory = CudaPluginFactoryHandle::open(0, None, None)?;
+    let graph = relu_graph(4);
+    let compile = |factory: &CudaPluginFactoryHandle, output| {
+        let (_, kernel) = factory.compile_device_graph(&graph, None, cpu.clone())?;
+        kernel.prepare_device_invocation(&[output])
+    };
+    let producer = compile(&factory, PluginOutputDisposition::Resident)?;
+    let consumer = compile(&factory, PluginOutputDisposition::Host)?;
+    let unrelated_factory = CudaPluginFactoryHandle::open(0, None, None)?;
+    let unrelated_consumer = compile(&unrelated_factory, PluginOutputDisposition::Host)?;
+    drop((factory, unrelated_factory));
+
+    let input = [-3_f32, 2., -1., 5.].map(f32::to_ne_bytes).concat();
+    let outputs = producer.run(vec![PluginDeviceInput::Host(&input)], None)?;
+    let [PluginDeviceOutput::Resident(resident)] = outputs.as_slice() else {
+        panic!("expected a single resident CUDA tensor");
+    };
+    let Err(error) = unrelated_consumer.run(vec![PluginDeviceInput::Resident(resident)], None)
+    else {
+        panic!("a separate factory on the same ordinal must not accept this allocation");
+    };
+    assert!(
+        error.to_string().contains("same configured CUDA factory"),
+        "{error}"
+    );
+
+    // The result owns the original allocator and factory independently of its plan handle.
+    drop(producer);
+    let outputs = consumer.run(vec![PluginDeviceInput::Resident(resident)], None)?;
+    let [PluginDeviceOutput::Host(result)] = outputs.as_slice() else {
+        panic!("expected one explicit Host readback from the second CUDA plan");
+    };
+    assert_eq!(result, &[0_f32, 2., 0., 5.].map(f32::to_ne_bytes).concat());
+    Ok(())
+}

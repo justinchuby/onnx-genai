@@ -72,7 +72,8 @@ pub mod shared_tensor;
 mod weights;
 
 pub use device::{
-    PluginDeviceInput, PluginDeviceOutput, PluginDeviceTensor, PluginOutputDisposition,
+    PluginDeviceAlias, PluginDeviceInput, PluginDeviceOutput, PluginDeviceTensor,
+    PluginOutputDisposition,
 };
 use host::{HostGraph, HostNode, HostSupportInfo, check_status};
 pub use runtime::{PluginCompiledKernel, PreparedDeviceInvocation};
@@ -425,6 +426,11 @@ pub struct PluginExecutionPlan {
     kernels: Vec<Arc<PluginKernelShared>>,
     ep_context_nodes: Vec<Option<PluginEpContextNode>>,
     compatibility_info: Option<String>,
+}
+
+enum PluginPlanFactory<'a> {
+    Library(&'a PluginLibrary, Option<&'a CStr>),
+    Cuda(&'a cuda_plugin::CudaPluginFactoryHandle),
 }
 
 /// A pinned native plugin image shared by one provider's compile and allocation paths.
@@ -890,8 +896,7 @@ impl PluginExecutionPlan {
         Self::compile_checked(
             graph,
             initializer_resolver,
-            library,
-            registration_name,
+            PluginPlanFactory::Library(library, registration_name),
             device_label.into(),
             host_provider,
             requirement,
@@ -977,8 +982,7 @@ impl PluginExecutionPlan {
         Self::compile_checked(
             graph,
             initializer_resolver,
-            library,
-            registration_name,
+            PluginPlanFactory::Library(library, registration_name),
             device_label.into(),
             host_provider,
             requirement,
@@ -1001,8 +1005,7 @@ impl PluginExecutionPlan {
         let (mut claims, plan) = Self::compile_checked(
             graph,
             initializer_resolver,
-            library,
-            registration_name,
+            PluginPlanFactory::Library(library, registration_name),
             device_label.into(),
             host_provider,
             PluginClaimRequirement::CompleteTensorBody,
@@ -1015,12 +1018,43 @@ impl PluginExecutionPlan {
         Ok((claims.remove(0), kernel))
     }
 
+    fn compile_cuda_device_graph(
+        graph: &Graph,
+        initializer_resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
+        factory: &cuda_plugin::CudaPluginFactoryHandle,
+        cpu: Arc<dyn ExecutionProvider>,
+    ) -> Result<(SubgraphClaim, PluginCompiledKernel)> {
+        let symbolic_boundary = graph.inputs().iter().chain(graph.outputs()).any(|&id| {
+            graph.values().contains(id)
+                && graph.value(id).tensor_shape().is_some_and(|shape| {
+                    shape
+                        .iter()
+                        .any(|dim| matches!(dim, nxrt_ir::Dim::Symbolic(_)))
+                })
+        });
+        let (mut claims, plan) = Self::compile_checked(
+            graph,
+            initializer_resolver,
+            PluginPlanFactory::Cuda(factory),
+            format!("cuda:{}", factory.device_id().index),
+            cpu,
+            PluginClaimRequirement::CompleteTensorBody,
+            symbolic_boundary,
+            None,
+        )?;
+        let kernel = plan.kernel(0).ok_or_else(|| {
+            device::kernel_error(
+                "complete CUDA graph produced no kernel; check the plugin's Compile callback",
+            )
+        })?;
+        Ok((claims.remove(0), kernel))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn compile_checked(
         graph: &Graph,
         initializer_resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
-        library: &PluginLibrary,
-        registration_name: Option<&CStr>,
+        factory: PluginPlanFactory<'_>,
         device_label: String,
         host_provider: Arc<dyn ExecutionProvider>,
         requirement: PluginClaimRequirement,
@@ -1035,13 +1069,22 @@ impl PluginExecutionPlan {
         }
         let device_label: Arc<str> = Arc::from(device_label);
         let mut support = HostSupportInfo::default();
+        let library = match &factory {
+            PluginPlanFactory::Library(library, _) => *library,
+            PluginPlanFactory::Cuda(handle) => handle.factory_parts().1,
+        };
         let library_path = &library.path;
         if explicit_extents && library.execution != PluginExecution::StrictDevice {
             return Err(device::kernel_error(
                 "explicit extents require strict Device execution; opt in with with_device_execution, not staged Device execution",
             ));
         }
-        let mut runtime = PluginRuntime::load_from_library(library, registration_name)?;
+        let mut runtime = match factory {
+            PluginPlanFactory::Library(_, registration) => {
+                PluginRuntime::load_from_library(library, registration)?
+            }
+            PluginPlanFactory::Cuda(handle) => PluginRuntime::load_from_cuda_factory(handle)?,
+        };
         let device_contract = match (library.execution, explicit_extents) {
             (PluginExecution::StrictDevice, true) => Some(device::DeviceContract::Explicit(
                 device::PartitionTemplate::new(graph)?,

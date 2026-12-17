@@ -652,6 +652,7 @@ unsafe fn create_factories(
                     let exported = &mut *factory.cast::<nxrt_ep_plugin::factory::ExportedFactory>();
                     exported.bound_hardware_vendor = Some(c"NVIDIA");
                     exported.governed_initializer_ownership = is_governed;
+                    exported.inventories_node_run_state = true;
                 }
                 // SAFETY: the live factory has its registry and has not yet been exposed to ORT.
                 unsafe {
@@ -1110,7 +1111,10 @@ mod wheel_search_tests {
             assert!(resolved.query_offload_telemetry.is_some());
             assert!(resolved.device_argmax.is_some());
             assert!(resolved.query_device_graph_api.is_some());
+            assert!(resolved.query_device_alias.is_some());
         }
+        #[cfg(not(feature = "cuda"))]
+        assert!(resolved.query_device_alias.is_none());
         #[cfg(not(feature = "cuda"))]
         assert_eq!(unsafe { nxrt_ep_probe_device_available_v1(0) }, 0);
 
@@ -1237,6 +1241,39 @@ pub unsafe extern "C" fn ReleaseEpFactory(
 
 // Re-export panic_to_fail_status for tests (mirrors the macro pattern).
 pub use nxrt_ep_plugin::panic_to_fail_status;
+
+/// Return the ABI for declaring the semantic state of actual compiled plans.
+///
+/// # Safety
+/// Output pointers must satisfy `nxrt_semantic_state.h`.
+#[cfg(feature = "cuda")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_get_semantic_state_api(
+    version: u32,
+    out_api: *mut *const nxrt_ep_plugin::semantic_state::SemanticStateApi,
+    error: *mut std::ffi::c_char,
+    capacity: usize,
+) -> i32 {
+    use nxrt_ep_plugin::semantic_state::{SemanticStateApi, query_inventory};
+    static API: SemanticStateApi = SemanticStateApi::new(query_inventory);
+    unsafe { API.publish(version, out_api, error, capacity) }
+}
+
+/// # Safety
+/// `info` must be null or a live compute-info compiled by this image.
+#[cfg(feature = "cuda")]
+unsafe extern "C" fn query_device_alias(
+    info: *const nxrt_ep_plugin::nxrt_ort_sys::OrtNodeComputeInfo,
+    input: usize,
+    output: usize,
+) -> i32 {
+    if info.is_null() {
+        return 0;
+    }
+    // SAFETY: the plugin publishes ExportedComputeInfo through its first field.
+    let info = unsafe { &*info.cast::<nxrt_ep_plugin::compute::ExportedComputeInfo>() };
+    i32::from(info.supports_device_alias(input, output))
+}
 
 /// Standalone Native CUDA legacy-stream transport, without a factory or graph.
 ///
@@ -2557,8 +2594,9 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
     };
     #[cfg(feature = "cuda")]
     use nxrt_ep_api::abi::extensions::{
-        CAP_CUDA_LEGACY_STREAM_FENCE_V1, CAP_DEVICE_ARGMAX_V1, CAP_DEVICE_GRAPH_V1,
-        CAP_DEVICE_RUNTIME_V1, CAP_OFFLOAD_TELEMETRY_V1, CAP_VALIDATE_EXTERNAL_DEVICE_RANGE_V1,
+        CAP_CUDA_LEGACY_STREAM_FENCE_V1, CAP_DEVICE_ALIAS_V1, CAP_DEVICE_ARGMAX_V1,
+        CAP_DEVICE_GRAPH_V1, CAP_DEVICE_RUNTIME_V1, CAP_OFFLOAD_TELEMETRY_V1,
+        CAP_VALIDATE_EXTERNAL_DEVICE_RANGE_V1,
     };
 
     #[cfg(feature = "cuda")]
@@ -2572,7 +2610,8 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
             | CAP_DEVICE_ARGMAX_V1
             | CAP_DEVICE_GRAPH_V1
             | CAP_CREATE_CONFIGURED_FACTORY_V1
-            | CAP_DEVICE_RUNTIME_V1,
+            | CAP_DEVICE_RUNTIME_V1
+            | CAP_DEVICE_ALIAS_V1,
         configure: Some(nxrt_ep_configure_v1),
         create_governed_factory: Some(nxrt_ep_create_governed_factory_v1),
         cuda_legacy_stream_fence: Some(nxrt_ep_cuda_legacy_stream_fence_v1),
@@ -2583,6 +2622,7 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
         query_device_graph_api: Some(cuda_ext_hooks::query_device_graph_api),
         create_configured_factory: Some(nxrt_ep_create_configured_factory_v1),
         query_device_runtime_api: Some(cuda_ext_hooks::query_device_runtime_api),
+        query_device_alias: Some(query_device_alias),
         ..NxrtEpExtensionsV1::default()
     };
     #[cfg(not(feature = "cuda"))]

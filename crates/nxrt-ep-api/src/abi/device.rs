@@ -349,11 +349,26 @@ impl RegisteredDevice {
 
 pub(super) struct DeviceBoundary {
     pub(super) info: *const ort::OrtMemoryInfo,
-    pub(super) transaction: Mutex<DeviceTransaction>,
+    // This is also the allocation scope: unique to a configured factory, or
+    // to this runtime when the factory is not shared.
+    pub(super) transaction: Arc<Mutex<DeviceTransaction>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+impl DeviceBoundary {
+    fn accepts_resident(&self, buffer: &DeviceBuffer) -> bool {
+        buffer.info == self.info
+            && buffer
+                .allocator
+                .runtime
+                .device
+                .as_ref()
+                .is_some_and(|origin| Arc::ptr_eq(&origin.transaction, &self.transaction))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum DeviceTransaction {
+    #[default]
     Idle,
     Acquiring,
     Quarantined,
@@ -473,7 +488,8 @@ pub(super) struct DeviceBuffer {
 }
 
 /// An opaque, completed allocation from a Native plugin invocation.
-/// It is thread-local and can only be rebound to its originating runtime.
+/// It is thread-local and can be rebound to its originating runtime or another
+/// plan using the same configured CUDA factory and registered allocator.
 pub struct PluginDeviceTensor(HostOrtValue);
 
 /// A Host seed or completed device allocation for a resident invocation.
@@ -481,6 +497,36 @@ pub enum PluginDeviceInput<'a> {
     /// Contiguous native-endian bytes of the compiled input's shape and dtype.
     Host(&'a [u8]),
     Resident(&'a PluginDeviceTensor),
+    /// Transfer the unique device allocation to this invocation as an input.
+    /// The plan must have certified the paired resident output via
+    /// [`super::PluginCompiledKernel::prepare_device_invocation_with_aliases`].
+    InPlace(PluginDeviceTensor),
+    /// Seed a configured in-place pair from native-endian Host bytes. The
+    /// upload and its paired output use one new device allocation.
+    InPlaceHost(&'a [u8]),
+}
+
+/// Pair of indices in the compiled plan's input and output order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PluginDeviceAlias {
+    pub input: usize,
+    pub output: usize,
+}
+
+#[derive(Clone)]
+pub(super) struct DeviceAliases {
+    by_input: HashMap<usize, usize>,
+}
+
+impl DeviceAliases {
+    pub(super) fn new(aliases: &[PluginDeviceAlias]) -> Self {
+        Self {
+            by_input: aliases
+                .iter()
+                .map(|pair| (pair.input, pair.output))
+                .collect(),
+        }
+    }
 }
 
 /// Completion disposition for one compiled output.
@@ -692,6 +738,13 @@ impl DeviceContract {
                 Ok(partition.output_count())
             }
             Self::Explicit(template) => Ok(template.outputs.len()),
+        }
+    }
+
+    pub(super) fn resident_input_count(&self) -> usize {
+        match self {
+            Self::Static(partition) => partition.input_count(),
+            Self::Explicit(template) => template.inputs.len(),
         }
     }
 
@@ -1180,6 +1233,8 @@ enum SubmissionInput<'a> {
     Staged(Option<HostOrtValue>),
     Empty,
     Resident(&'a HostOrtValue),
+    InPlace(Option<HostOrtValue>),
+    InPlaceStaged(Option<HostOrtValue>),
     // The closure owns the producer and its code image before acquisition.
     // It must order producer work on the given stream and return the address
     // of a stable, nonaliasing view matching the compiled input spec.
@@ -1192,12 +1247,15 @@ enum SubmissionCompletion {
     Selective(Vec<(usize, HostOrtValue)>),
 }
 
-fn stage_input(spec: &TensorSpec, bytes: &[u8]) -> Result<SubmissionInput<'static>> {
+fn stage_bytes(spec: &TensorSpec, bytes: &[u8]) -> Result<HostOrtValue> {
     let staging = HostStaging::new(spec)?;
     debug_assert_eq!(staging.len(), bytes.len());
     unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), staging.ptr(), bytes.len()) };
     spec.value(HostOrtValueStorage::Staging(staging))
-        .map(|value| SubmissionInput::Staged(Some(value)))
+}
+
+fn stage_input(spec: &TensorSpec, bytes: &[u8]) -> Result<SubmissionInput<'static>> {
+    stage_bytes(spec, bytes).map(|value| SubmissionInput::Staged(Some(value)))
 }
 
 fn submit(
@@ -1205,6 +1263,7 @@ fn submit(
     contract: &Partition,
     inputs: Vec<SubmissionInput<'_>>,
     mut completion: SubmissionCompletion,
+    aliases: Option<&DeviceAliases>,
     before_readback: impl FnOnce(&mut [HostOrtValue]) -> Result<()>,
 ) -> Result<Vec<HostOrtValue>> {
     let legacy_readback = matches!(completion, SubmissionCompletion::Readback(_));
@@ -1229,27 +1288,53 @@ fn submit(
         }
         DeviceTransaction::Quarantined => {
             return Err(kernel_error(
-                "a previous submission has no completion receipt; this plan is quarantined, restart the process before retrying",
+                "a previous submission has no completion receipt; this Device execution boundary is quarantined, restart the process before retrying",
             ));
         }
     }
     let mut live = HashSet::new();
-    for (spec, input) in contract.inputs.iter().zip(&inputs) {
-        if let SubmissionInput::Resident(value) = input {
+    for (index, (spec, input)) in contract.inputs.iter().zip(&inputs).enumerate() {
+        let in_place = matches!(
+            input,
+            SubmissionInput::InPlace(_) | SubmissionInput::InPlaceStaged(_)
+        );
+        if in_place != aliases.is_some_and(|aliases| aliases.by_input.contains_key(&index)) {
+            return Err(kernel_error(format!(
+                "input {index} must be passed as InPlace exactly when its output alias is configured"
+            )));
+        }
+        if let Some(&output) = aliases.and_then(|map| map.by_input.get(&index)) {
+            let target = &contract.outputs[output];
+            if spec.dtype != target.dtype || spec.shape != target.shape || spec.len != target.len {
+                return Err(kernel_error(format!(
+                    "in-place input {index} and output {output} must have identical nonempty tensor shapes and dtypes"
+                )));
+            }
+        }
+        let resident = match input {
+            SubmissionInput::Resident(value) => Some(*value),
+            SubmissionInput::InPlace(value) => value.as_ref(),
+            _ => None,
+        };
+        if let Some(value) = resident {
             let HostOrtValueStorage::Resident(buffer) = &value.storage else {
                 unreachable!("resident tensor owns a Device allocation");
             };
             let expected = HostTensorTypeAndShapeInfo::concrete(spec.dtype, &spec.shape)
                 .map_err(kernel_error)?;
-            if !Arc::ptr_eq(&buffer.allocator.runtime, runtime)
-                || buffer.info != boundary.info
+            if in_place && (Rc::strong_count(buffer) != 1 || Rc::weak_count(buffer) != 0) {
+                return Err(kernel_error(format!(
+                    "in-place input {index} is not exclusively owned; release all other references before transferring it"
+                )));
+            }
+            if !boundary.accepts_resident(buffer)
                 || buffer.len != spec.len
                 || value.tensor.dtype != expected.dtype
                 || value.tensor.dims != expected.dims
                 || !live.insert(buffer.token)
             {
                 return Err(kernel_error(format!(
-                    "resident input must be a distinct completed {:?} {:?} tensor from this exact runtime",
+                    "resident input must be a distinct completed {:?} {:?} tensor from this exact runtime or the same configured CUDA factory and registered allocator",
                     spec.dtype, spec.shape
                 )));
             }
@@ -1264,7 +1349,9 @@ fn submit(
     let allocator = DeviceAllocator::create(runtime, boundary.info)?;
     let mut uploads = Vec::new();
     let mut device_inputs = Vec::with_capacity(inputs.len());
+    let mut bound_outputs: HashMap<usize, HostOrtValue> = HashMap::new();
     for (index, (spec, input)) in contract.inputs.iter().zip(&mut inputs).enumerate() {
+        let output = aliases.and_then(|map| map.by_input.get(&index)).copied();
         let value = match input {
             SubmissionInput::External(_) => {
                 producers.push(index);
@@ -1277,8 +1364,36 @@ fn submit(
                 };
                 spec.value(HostOrtValueStorage::Resident(Rc::clone(buffer)))?
             }
+            SubmissionInput::InPlace(value) => {
+                let mut value = value.take().expect("validated InPlace input");
+                let HostOrtValueStorage::Resident(buffer) = value.storage else {
+                    unreachable!("validated in-place owner");
+                };
+                let buffer = Rc::try_unwrap(buffer)
+                    .unwrap_or_else(|_| unreachable!("in-place allocation was proven exclusive"));
+                let read = read_only_device_value(spec, &buffer)?;
+                value.storage = HostOrtValueStorage::Device(buffer);
+                bound_outputs.insert(output.expect("validated input alias"), value);
+                read
+            }
+            SubmissionInput::InPlaceStaged(staging) => {
+                let output = output.expect("validated input alias");
+                let buffer = allocator.allocate(spec, boundary.info, &mut live)?;
+                let read = read_only_device_value(spec, &buffer)?;
+                bound_outputs.insert(output, buffer.bind(runtime, spec)?);
+                uploads.push((
+                    index,
+                    Some(output),
+                    staging.take().expect("unprocessed alias seed"),
+                ));
+                read
+            }
             SubmissionInput::Staged(staging) => {
-                uploads.push((index, staging.take().expect("unprocessed staged input")));
+                uploads.push((
+                    index,
+                    None,
+                    staging.take().expect("unprocessed staged input"),
+                ));
                 allocator
                     .allocate(spec, boundary.info, &mut live)?
                     .bind(runtime, spec)?
@@ -1310,7 +1425,11 @@ fn submit(
     let outputs = contract
         .outputs
         .iter()
-        .map(|spec| {
+        .enumerate()
+        .map(|(index, spec)| {
+            if let Some(value) = bound_outputs.remove(&index) {
+                return Ok(value);
+            }
             allocator
                 .allocate(spec, boundary.info, &mut live)?
                 .bind(runtime, spec)
@@ -1408,7 +1527,13 @@ fn submit(
     let submitted = (|| {
         let stream = context.stream.take();
         let uploaded: Result<()> = (|| {
-            for (index, src) in &uploads {
+            for (index, output, src) in &uploads {
+                let dst = match output {
+                    Some(output) => &mut context.device_outputs_mut()[*output],
+                    None => context.device_inputs_mut()[*index]
+                        .as_mut()
+                        .expect("required input"),
+                };
                 transfer
                     .as_ref()
                     .expect("upload transfer")
@@ -1416,9 +1541,7 @@ fn submit(
                         shared.index,
                         upload_action,
                         src,
-                        context.device_inputs_mut()[*index]
-                            .as_mut()
-                            .expect("required input"),
+                        dst,
                         if legacy_readback {
                             None
                         } else {
@@ -1484,6 +1607,16 @@ fn submit(
     })
 }
 
+fn read_only_device_value(spec: &TensorSpec, buffer: &DeviceBuffer) -> Result<HostOrtValue> {
+    // The paired output owns the allocation throughout Compute, including
+    // failed and quarantined submissions. The input exposes no writable pointer.
+    spec.value(HostOrtValueStorage::ExternalDevice {
+        ptr: buffer.token.cast_const(),
+        len: buffer.len,
+        info: buffer.info,
+    })
+}
+
 fn resident_output(value: HostOrtValue) -> PluginDeviceTensor {
     let HostOrtValueStorage::Device(buffer) = value.storage else {
         unreachable!("completed resident output owns a Device allocation");
@@ -1499,6 +1632,7 @@ pub(super) fn execute_prepared_device(
     contract: &Partition,
     inputs: Vec<PluginDeviceInput<'_>>,
     host_slots: &[usize],
+    aliases: Option<&DeviceAliases>,
 ) -> Result<Vec<PluginDeviceOutput>> {
     let completion = if host_slots.is_empty() {
         SubmissionCompletion::Resident
@@ -1515,7 +1649,7 @@ pub(super) fn execute_prepared_device(
             .collect::<Result<Vec<_>>>()?;
         SubmissionCompletion::Selective(staging)
     };
-    let values = submit_device_inputs(shared, contract, inputs, completion)?;
+    let values = submit_device_inputs(shared, contract, inputs, completion, aliases)?;
     Ok(values
         .into_iter()
         .map(|value| match &value.storage {
@@ -1534,6 +1668,7 @@ fn submit_device_inputs(
     contract: &Partition,
     inputs: Vec<PluginDeviceInput<'_>>,
     completion: SubmissionCompletion,
+    aliases: Option<&DeviceAliases>,
 ) -> Result<Vec<HostOrtValue>> {
     if inputs.len() != contract.inputs.len() {
         return Err(kernel_error(format!(
@@ -1551,18 +1686,26 @@ fn submit_device_inputs(
             PluginDeviceInput::Resident(PluginDeviceTensor(value)) => {
                 Ok(SubmissionInput::Resident(value))
             }
+            PluginDeviceInput::InPlace(PluginDeviceTensor(value)) => {
+                Ok(SubmissionInput::InPlace(Some(value)))
+            }
+            PluginDeviceInput::InPlaceHost(bytes) if bytes.len() == spec.len && spec.len > 0 => Ok(
+                SubmissionInput::InPlaceStaged(Some(stage_bytes(spec, bytes)?)),
+            ),
             PluginDeviceInput::Host([]) if spec.len == 0 => Ok(SubmissionInput::Empty),
             PluginDeviceInput::Host(bytes) if bytes.len() == spec.len => stage_input(spec, bytes),
-            PluginDeviceInput::Host(bytes) => Err(kernel_error(format!(
-                "Host input {index} needs {} bytes for {:?} {:?}, got {}",
-                spec.len,
-                spec.dtype,
-                spec.shape,
-                bytes.len()
-            ))),
+            PluginDeviceInput::Host(bytes) | PluginDeviceInput::InPlaceHost(bytes) => {
+                Err(kernel_error(format!(
+                    "Host input {index} needs {} bytes for {:?} {:?}, got {}",
+                    spec.len,
+                    spec.dtype,
+                    spec.shape,
+                    bytes.len()
+                )))
+            }
         })
         .collect::<Result<_>>()?;
-    submit(shared, contract, inputs, completion, |_| Ok(()))
+    submit(shared, contract, inputs, completion, aliases, |_| Ok(()))
 }
 
 pub(super) fn execute_external_to_device(
@@ -1575,6 +1718,7 @@ pub(super) fn execute_external_to_device(
         contract,
         vec![SubmissionInput::External(producer)],
         SubmissionCompletion::Resident,
+        None,
         |_| Ok(()),
     )
     .map(|mut outputs| resident_output(outputs.pop().expect("one compiled output")))
@@ -1592,6 +1736,7 @@ pub(super) fn execute_external_to_host(
         contract,
         vec![SubmissionInput::External(producer)],
         SubmissionCompletion::Selective(vec![(0, staging)]),
+        None,
         |_| Ok(()),
     )?;
     let HostOrtValueStorage::Staging(bytes) = values.pop().expect("one checked output").storage
@@ -1687,6 +1832,7 @@ pub(super) fn execute(
         contract,
         host_inputs,
         SubmissionCompletion::Readback(staging),
+        None,
         before_readback,
     )?;
     // Publish only after all readbacks have succeeded.
@@ -1902,6 +2048,13 @@ mod tests {
             ptr::null_mut()
         }
         unsafe extern "C" fn release_state(_: *mut ort::OrtNodeComputeInfo, _: *mut c_void) {}
+        unsafe extern "C" fn query_alias(
+            info: *const ort::OrtNodeComputeInfo,
+            input: usize,
+            output: usize,
+        ) -> i32 {
+            i32::from(info.addr() == 4 && input == 0 && output == 0)
+        }
         unsafe extern "C" fn compute(
             info: *mut ort::OrtNodeComputeInfo,
             _: *mut c_void,
@@ -1937,6 +2090,9 @@ mod tests {
                         return status_error("fake resident input was writable");
                     }
                     api.ReleaseStatus.unwrap()(status);
+                }
+                if (info.addr() == 4) != ptr::eq(src, dst.cast_const()) {
+                    return status_error("fake compute received incorrect input/output aliasing");
                 }
                 *dst.cast::<u32>() = *src.cast::<u32>();
                 (*stream.cast::<Stream>()).pending[0] = dst.cast();
@@ -2017,8 +2173,17 @@ mod tests {
             ..Default::default()
         };
         let mut ep = ort::OrtEp::default();
+        let factory = ptr::from_mut(&mut factory);
+        let ep = ptr::from_mut(&mut ep);
         let image: libloading::Library = libloading::os::unix::Library::this().into();
-        let image = super::super::code::NativeCodeImage::new(image);
+        let image = super::super::code::NativeCodeImage::with_extensions(
+            image,
+            super::super::extensions::ResolvedPluginExtensions {
+                capabilities: super::super::extensions::CAP_DEVICE_ALIAS_V1,
+                query_device_alias: Some(query_alias),
+                ..Default::default()
+            },
+        );
         let runtime = |factory, ep, device| PluginRuntime {
             initializer_owners: vec![],
             path: "fake-resident".into(),
@@ -2028,6 +2193,7 @@ mod tests {
             release_factory: None,
             compute_infos: vec![],
             registered_device: None,
+            cuda_factory_owner: None,
             device,
         };
         let shared = |runtime, mode| {
@@ -2064,7 +2230,7 @@ mod tests {
                         shape: vec![1],
                         len: 4,
                     }],
-                    outputs: vec![spec; if mode == 0 { 1 } else { 2 }],
+                    outputs: vec![spec; if mode == 0 || mode == 4 { 1 } else { 2 }],
                 })),
             })
         };
@@ -2080,16 +2246,17 @@ mod tests {
                 release_factory: None,
                 compute_infos: vec![],
                 registered_device: None,
+                cuda_factory_owner: None,
                 device: None,
             }
         }
         let boundary = || {
             Some(DeviceBoundary {
                 info: memory,
-                transaction: Mutex::new(DeviceTransaction::Idle),
+                transaction: Default::default(),
             })
         };
-        let owner = Arc::new(runtime(&mut factory, &mut ep, boundary()));
+        let owner = Arc::new(runtime(factory, ep, boundary()));
         let kernel = super::super::PluginCompiledKernel {
             shared: shared(owner.clone(), 0),
         };
@@ -2157,7 +2324,7 @@ mod tests {
             2
         );
         let other = super::super::PluginCompiledKernel {
-            shared: shared(Arc::new(runtime(&mut factory, &mut ep, boundary())), 0),
+            shared: shared(Arc::new(runtime(factory, ep, boundary())), 0),
         };
         assert!(
             other
@@ -2169,6 +2336,119 @@ mod tests {
                 .to_string()
                 .contains("this exact runtime")
         );
+        let sibling = super::super::PluginCompiledKernel {
+            shared: shared(
+                Arc::new(runtime(
+                    factory,
+                    ep,
+                    Some(DeviceBoundary {
+                        info: memory,
+                        transaction: owner.device.as_ref().unwrap().transaction.clone(),
+                    }),
+                )),
+                0,
+            ),
+        };
+        let transferred = sibling
+            .prepare_device_invocation(&resident_only[..1])
+            .unwrap()
+            .run(vec![PluginDeviceInput::Resident(&first)], None)
+            .unwrap();
+        let [PluginDeviceOutput::Resident(result)] = transferred.as_slice() else {
+            panic!("the sibling plan must return one completed device tensor");
+        };
+        let HostOrtValueStorage::Resident(buffer) = &result.0.storage else {
+            unreachable!()
+        };
+        assert_eq!(unsafe { *buffer.token.cast::<u32>() }, 44);
+        assert_eq!(UPLOADS.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(
+            SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "a sibling plan must not stage completed allocations through Host"
+        );
+        drop(transferred);
+        let in_place = super::super::PluginCompiledKernel {
+            shared: shared(owner.clone(), 4),
+        };
+        let shape = in_place
+            .shared
+            .device_contract
+            .as_ref()
+            .unwrap()
+            .static_partition()
+            .unwrap();
+        let aliases = [PluginDeviceAlias {
+            input: 0,
+            output: 0,
+        }];
+        assert!(
+            kernel
+                .prepare_device_invocation_with_aliases(&resident_only[..1], &aliases)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("does not authorize")
+        );
+        assert!(
+            in_place
+                .prepare_device_invocation_with_aliases(&[PluginOutputDisposition::Host], &aliases)
+                .is_err()
+        );
+        let invocation_alias = in_place
+            .prepare_device_invocation_with_aliases(&resident_only[..1], &aliases)
+            .unwrap();
+        let step = |input| {
+            let mut outputs = invocation_alias.run(vec![input], None)?;
+            let Some(PluginDeviceOutput::Resident(value)) = outputs.pop() else {
+                panic!("in-place execution must return the device owner");
+            };
+            Ok::<_, EpError>(value)
+        };
+        let seed = 9_u32.to_ne_bytes();
+        assert!(
+            step(PluginDeviceInput::Host(&seed))
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("InPlace")
+        );
+        let seed_uploads = UPLOADS.load(std::sync::atomic::Ordering::Relaxed);
+        let initial = step(PluginDeviceInput::InPlaceHost(&seed)).unwrap();
+        let HostOrtValueStorage::Resident(buffer) = &initial.0.storage else {
+            unreachable!()
+        };
+        let address = buffer.token;
+        let shared_value = PluginDeviceTensor(
+            shape.inputs[0]
+                .value(HostOrtValueStorage::Resident(buffer.clone()))
+                .unwrap(),
+        );
+        assert!(
+            step(PluginDeviceInput::InPlace(shared_value))
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("not exclusively owned")
+        );
+        let next = step(PluginDeviceInput::InPlace(initial)).unwrap();
+        let HostOrtValueStorage::Resident(buffer) = &next.0.storage else {
+            unreachable!()
+        };
+        assert_eq!(
+            buffer.token, address,
+            "in-place step retains the allocation"
+        );
+        assert_eq!(unsafe { *buffer.token.cast::<u32>() }, 11);
+        assert_eq!(
+            UPLOADS.load(std::sync::atomic::Ordering::Relaxed),
+            seed_uploads + 1
+        );
+        assert_eq!(
+            SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
+        drop(next);
         let multi = super::super::PluginCompiledKernel {
             shared: shared(owner.clone(), 1),
         };
@@ -2250,7 +2530,7 @@ mod tests {
             SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed),
             copies + 2
         );
-        let failed_runtime = Arc::new(runtime(&mut factory, &mut ep, boundary()));
+        let failed_runtime = Arc::new(runtime(factory, ep, boundary()));
         let failed = super::super::PluginCompiledKernel {
             shared: shared(failed_runtime.clone(), 1),
         };
@@ -2285,7 +2565,7 @@ mod tests {
             (2, "did not acquire output 1"),
             (3, "requested shape differs"),
         ] {
-            let runtime = Arc::new(runtime(&mut factory, &mut ep, boundary()));
+            let runtime = Arc::new(runtime(factory, ep, boundary()));
             let kernel = super::super::PluginCompiledKernel {
                 shared: shared(runtime.clone(), mode),
             };
@@ -2335,9 +2615,16 @@ mod tests {
             *owner.device.as_ref().unwrap().transaction.lock().unwrap(),
             DeviceTransaction::Quarantined
         );
+        let error = sibling
+            .prepare_device_invocation(&resident_only[..1])
+            .unwrap()
+            .run(vec![PluginDeviceInput::Host(&seed)], None)
+            .err()
+            .expect("unproven completion must prevent a sibling submission");
+        assert!(error.to_string().contains("quarantined"), "{error}");
         drop(first);
         assert_eq!(weak.strong_count(), 1, "quarantine retains the allocation");
-        drop((multi, kernel, other, owner));
+        drop((multi, kernel, sibling, other, owner));
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2400,7 +2687,7 @@ mod tests {
             );
             for (error, fail_fence) in [(false, false), (true, false), (false, true), (true, true)]
             {
-                let mut exact = runtime(&mut factory, &mut ep, boundary());
+                let mut exact = runtime(factory, ep, boundary());
                 exact.lib = image.clone();
                 let exact = Arc::new(exact);
                 let shared = shared(exact.clone(), 0);
@@ -2431,6 +2718,7 @@ mod tests {
                             .unwrap(),
                         vec![],
                         SubmissionCompletion::Resident,
+                        None,
                         |_| Ok(()),
                     )
                     .err()
@@ -2458,6 +2746,7 @@ mod tests {
                         .unwrap(),
                     vec![producer],
                     SubmissionCompletion::Resident,
+                    None,
                     |_| Ok(()),
                 );
                 FAIL_FLUSH.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -2568,6 +2857,7 @@ mod tests {
             release_factory: None,
             compute_infos: vec![],
             registered_device: None,
+            cuda_factory_owner: None,
             device: None,
         };
         let registered = RegisteredDevice::open(&runtime, true).unwrap();
@@ -2575,11 +2865,14 @@ mod tests {
         assert_eq!(registered.ordinal(), 7);
         assert_eq!(unsafe { hardware_vendor(registered.hardware()) }, 4321);
         let info = registered.resolve(None).unwrap();
-        let mut wrong = memory_info::identity(info).unwrap().0;
+        let identity = memory_info::identity(info).unwrap();
+        let mut wrong = identity.0;
         wrong.id += 1;
         assert!(registered.resolve(Some(wrong)).is_none());
         drop(registered);
-        assert!(memory_info::identity(info).is_none());
+        // Parallel fixtures may already have registered an unrelated
+        // descriptor at the freed address.
+        assert_ne!(memory_info::identity(info), Some(identity));
     }
 
     #[cfg(unix)]
@@ -2622,6 +2915,7 @@ mod tests {
                 release_factory: None,
                 compute_infos: vec![],
                 registered_device: None,
+                cuda_factory_owner: None,
                 device: None,
             })
         };
@@ -2761,9 +3055,10 @@ mod tests {
                 release_factory: None,
                 compute_infos: vec![],
                 registered_device: None,
+                cuda_factory_owner: None,
                 device: Some(DeviceBoundary {
                     info,
-                    transaction: Mutex::new(DeviceTransaction::Idle),
+                    transaction: Default::default(),
                 }),
             })
         };

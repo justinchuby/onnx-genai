@@ -314,6 +314,7 @@ pub struct ExportedEp {
     pub host_accessible: bool,
     pub(crate) workspace_execution: Option<crate::workspace::OrderedWorkspace>,
     pub(crate) governed_initializer_ownership: bool,
+    pub(crate) inventories_node_run_state: bool,
     pub(crate) staged_device_partitions: bool,
 }
 
@@ -355,8 +356,7 @@ impl Drop for OrtKernelRegistryHolder {
 
 impl ExportedEp {
     /// Wrap compiled kernel entries with this provider's lifetime, registered
-    /// execution ordering and tensor placement. The compiler attaches optional
-    /// routing and boundary-input staging before publishing the compute info.
+    /// execution ordering, tensor placement, and declared semantic state.
     pub fn wrap_compiled_kernels(
         &self,
         entries: Vec<crate::compute::CompiledKernelEntry>,
@@ -364,6 +364,9 @@ impl ExportedEp {
         let mut info = ExportedComputeInfo::new(entries, Some(self.ep.clone()));
         info.workspace_execution = self.workspace_execution.clone();
         info.set_host_accessible(self.host_accessible);
+        if self.inventories_node_run_state {
+            info.inventory_node_run_state();
+        }
         info
     }
 
@@ -457,6 +460,7 @@ impl ExportedEp {
             host_accessible: false,
             workspace_execution: None,
             governed_initializer_ownership: false,
+            inventories_node_run_state: false,
             staged_device_partitions: false,
         }
     }
@@ -1744,6 +1748,9 @@ fn ep_compile_inner(
                  the compiled boundary, or use standalone nxrt"
             ));
         };
+        if !exported.host_accessible {
+            info.inventory_device_aliases(&routing);
+        }
         if let Some(slots) = routing.single_kernel_input_slots() {
             info.entries[0].input_slots = slots;
         } else {

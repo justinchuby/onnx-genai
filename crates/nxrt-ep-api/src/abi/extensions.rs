@@ -52,6 +52,8 @@ pub const CAP_CREATE_CONFIGURED_FACTORY_V1: u64 = 1 << 11;
 /// Plugin provides factory-scoped device memory allocation, H2D/D2H/D2D
 /// transfers, stream sync, and residency-budget control callbacks.
 pub const CAP_DEVICE_RUNTIME_V1: u64 = 1 << 12;
+/// Plugin can certify exact input/output device aliases for compiled plans.
+pub const CAP_DEVICE_ALIAS_V1: u64 = 1 << 13;
 
 /// Mask of the initial 7 V1 capabilities present in the base prefix of
 /// [`NxrtEpExtensionsV1`] (up to `query_unload_readiness`).
@@ -77,7 +79,8 @@ pub const CAP_KNOWN_MASK: u64 = CAP_V1_BASE_MASK
     | CAP_DEVICE_ARGMAX_V1
     | CAP_DEVICE_GRAPH_V1
     | CAP_CREATE_CONFIGURED_FACTORY_V1
-    | CAP_DEVICE_RUNTIME_V1;
+    | CAP_DEVICE_RUNTIME_V1
+    | CAP_DEVICE_ALIAS_V1;
 
 /// Return the largest complete V1 prefix byte size (`<= struct_size`) that ends
 /// cleanly on a whole callback-slot boundary (never splitting a function pointer).
@@ -95,6 +98,7 @@ pub const fn negotiated_v1_size(struct_size: u32) -> u32 {
         std::mem::offset_of!(NxrtEpExtensionsV1, query_device_graph_api) as u32 + ptr_size,
         std::mem::offset_of!(NxrtEpExtensionsV1, create_configured_factory) as u32 + ptr_size,
         std::mem::offset_of!(NxrtEpExtensionsV1, query_device_runtime_api) as u32 + ptr_size,
+        std::mem::offset_of!(NxrtEpExtensionsV1, query_device_alias) as u32 + ptr_size,
     ];
     let mut best = EP_EXTENSIONS_V1_BASE_SIZE;
     let mut i = 0;
@@ -141,6 +145,10 @@ pub const fn allowed_v1_capabilities_for_size(struct_size: u32) -> u64 {
         >= std::mem::offset_of!(NxrtEpExtensionsV1, query_device_runtime_api) as u32 + ptr_size
     {
         mask |= CAP_DEVICE_RUNTIME_V1;
+    }
+    if struct_size >= std::mem::offset_of!(NxrtEpExtensionsV1, query_device_alias) as u32 + ptr_size
+    {
+        mask |= CAP_DEVICE_ALIAS_V1;
     }
     mask
 }
@@ -446,6 +454,11 @@ impl Default for NxrtDeviceRuntimeApiV1 {
 /// Discovery callback populating [`NxrtDeviceRuntimeApiV1`] (`0` = ok).
 pub type QueryDeviceRuntimeApiV1 = unsafe extern "C" fn(out: *mut NxrtDeviceRuntimeApiV1) -> i32;
 
+/// Cold query on this image's live compute-info. Indices are in compiled
+/// boundary order. 1 authorizes sharing the exact entire dense allocation.
+pub type QueryDeviceAliasV1 =
+    unsafe extern "C" fn(info: *const ort::OrtNodeComputeInfo, input: usize, output: usize) -> i32;
+
 /// Signature of the single optional [`EP_EXTENSIONS_SYMBOL`] entry point.
 ///
 /// The caller initializes `out->struct_size = sizeof(NxrtEpExtensionsV1)` and
@@ -478,6 +491,7 @@ pub struct NxrtEpExtensionsV1 {
     pub query_device_graph_api: Option<QueryDeviceGraphApiV1>,
     pub create_configured_factory: Option<CreateConfiguredFactoryV1>,
     pub query_device_runtime_api: Option<QueryDeviceRuntimeApiV1>,
+    pub query_device_alias: Option<QueryDeviceAliasV1>,
 }
 
 impl Default for NxrtEpExtensionsV1 {
@@ -499,6 +513,7 @@ impl Default for NxrtEpExtensionsV1 {
             query_device_graph_api: None,
             create_configured_factory: None,
             query_device_runtime_api: None,
+            query_device_alias: None,
         }
     }
 }
@@ -520,6 +535,7 @@ pub struct ResolvedPluginExtensions {
     pub query_device_graph_api: Option<QueryDeviceGraphApiV1>,
     pub create_configured_factory: Option<CreateConfiguredFactoryV1>,
     pub query_device_runtime_api: Option<QueryDeviceRuntimeApiV1>,
+    pub query_device_alias: Option<QueryDeviceAliasV1>,
 }
 
 /// Write a NUL-terminated UTF-8 diagnostic into a caller-supplied C buffer.
@@ -754,6 +770,13 @@ pub fn validate_extensions_table(
             "query_device_runtime_api",
             table.query_device_runtime_api,
         )?,
+        query_device_alias: require_slot(
+            path,
+            caps,
+            CAP_DEVICE_ALIAS_V1,
+            "query_device_alias",
+            table.query_device_alias,
+        )?,
     })
 }
 
@@ -945,6 +968,13 @@ mod tests {
     unsafe extern "C" fn dummy_device_runtime(_: *mut NxrtDeviceRuntimeApiV1) -> i32 {
         0
     }
+    unsafe extern "C" fn dummy_device_alias(
+        _: *const ort::OrtNodeComputeInfo,
+        _: usize,
+        _: usize,
+    ) -> i32 {
+        0
+    }
 
     #[test]
     fn empty_table_is_valid_for_pure_ort_plugin() {
@@ -972,6 +1002,7 @@ mod tests {
             query_device_graph_api: Some(dummy_device_graph),
             create_configured_factory: Some(dummy_configured_factory),
             query_device_runtime_api: Some(dummy_device_runtime),
+            query_device_alias: Some(dummy_device_alias),
             ..NxrtEpExtensionsV1::default()
         };
         let resolved = validate_extensions_table(Path::new("full.so"), &table).unwrap();
@@ -988,6 +1019,7 @@ mod tests {
         assert!(resolved.query_device_graph_api.is_some());
         assert!(resolved.create_configured_factory.is_some());
         assert!(resolved.query_device_runtime_api.is_some());
+        assert!(resolved.query_device_alias.is_some());
         let live = unsafe { resolved.query_unload_readiness(Path::new("full.so")) }.unwrap();
         assert_eq!(live, Some(3));
     }
@@ -1088,8 +1120,7 @@ mod tests {
 
     #[test]
     fn base_v1_prefix_size_negotiates_cleanly_in_both_directions() {
-        // Older 72-byte V1 host querying a newer 104-byte V1 plugin receives
-        // only the base prefix with trailing capability bits stripped.
+        // Older V1 hosts receive only their prefix with trailing bits stripped.
         #[repr(C, align(8))]
         struct BaseV1 {
             struct_size: u32,
@@ -1108,9 +1139,10 @@ mod tests {
             slots: [0; 7],
         };
         let full = NxrtEpExtensionsV1 {
-            capabilities: CAP_CONFIGURE_V1 | CAP_DEVICE_PROBE_V1,
+            capabilities: CAP_CONFIGURE_V1 | CAP_DEVICE_PROBE_V1 | CAP_DEVICE_ALIAS_V1,
             configure: Some(dummy_configure),
             probe_device_available: Some(dummy_probe),
+            query_device_alias: Some(dummy_device_alias),
             ..NxrtEpExtensionsV1::default()
         };
         let rc = unsafe {
@@ -1137,6 +1169,7 @@ mod tests {
         assert_eq!(resolved.capabilities, CAP_CONFIGURE_V1);
         assert!(resolved.configure.is_some());
         assert!(resolved.probe_device_available.is_none());
+        assert!(resolved.query_device_alias.is_none());
 
         let invalid_old = NxrtEpExtensionsV1 {
             struct_size: EP_EXTENSIONS_V1_BASE_SIZE,
@@ -1144,5 +1177,29 @@ mod tests {
             ..NxrtEpExtensionsV1::default()
         };
         assert!(validate_extensions_table(Path::new("bad_old.so"), &invalid_old).is_err());
+    }
+
+    #[test]
+    fn device_alias_capability_is_absent_from_the_previous_runtime_prefix() {
+        let runtime_prefix = std::mem::offset_of!(NxrtEpExtensionsV1, query_device_alias) as u32;
+        let mut out = NxrtEpExtensionsV1 {
+            struct_size: runtime_prefix,
+            ..Default::default()
+        };
+        let response = NxrtEpExtensionsV1 {
+            capabilities: CAP_DEVICE_RUNTIME_V1 | CAP_DEVICE_ALIAS_V1,
+            query_device_runtime_api: Some(dummy_device_runtime),
+            query_device_alias: Some(dummy_device_alias),
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { respond_extensions_v1(&mut out, std::ptr::null_mut(), 0, response) },
+            0
+        );
+        let resolved = validate_extensions_table(Path::new("runtime_prefix.so"), &out).unwrap();
+        assert!(resolved.query_device_runtime_api.is_some());
+        assert!(resolved.query_device_alias.is_none());
+        out.capabilities |= CAP_DEVICE_ALIAS_V1;
+        assert!(validate_extensions_table(Path::new("invalid_alias_prefix.so"), &out).is_err());
     }
 }

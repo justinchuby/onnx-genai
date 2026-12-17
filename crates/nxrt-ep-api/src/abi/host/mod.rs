@@ -826,6 +826,10 @@ impl<'a> HostKernelContext<'a> {
         &mut self.inputs
     }
 
+    pub(super) fn device_outputs_mut(&mut self) -> &mut [HostOrtValue] {
+        &mut self.outputs
+    }
+
     pub(super) fn acquired_device_outputs(&self) -> Result<&[HostOrtValue]> {
         if let Some(index) = self
             .acquired_bound_outputs

@@ -38,10 +38,12 @@ extern "C" {
 #define NXRT_EP_EXT_CAP_DEVICE_GRAPH_V1 (1ULL << 10)
 #define NXRT_EP_EXT_CAP_CREATE_CONFIGURED_FACTORY_V1 (1ULL << 11)
 #define NXRT_EP_EXT_CAP_DEVICE_RUNTIME_V1 (1ULL << 12)
-#define NXRT_EP_EXT_CAP_KNOWN_MASK ((1ULL << 13) - 1ULL)
+#define NXRT_EP_EXT_CAP_DEVICE_ALIAS_V1 (1ULL << 13)
+#define NXRT_EP_EXT_CAP_KNOWN_MASK ((1ULL << 14) - 1ULL)
 
 struct OrtApiBase;
 struct OrtEpFactory;
+struct OrtNodeComputeInfo;
 struct OrtStatus;
 struct OrtSyncStreamImpl;
 
@@ -182,6 +184,14 @@ typedef struct NxrtEpExtensionsV1 {
 
   /* CAP_DEVICE_RUNTIME_V1: factory-scoped device allocation/transfer/sync table. */
   int32_t (*query_device_runtime_api)(NxrtDeviceRuntimeApiV1 *out);
+
+  /* CAP_DEVICE_ALIAS_V1: cold query on this image's live compiled plan.
+   * Indices use compiled boundary order. Return 1 only if binding the exact
+   * same dense device allocation to this input and output is valid, including
+   * all reads of the old input in the partition. The host separately proves
+   * exclusive ownership, matching geometry and device. */
+  int32_t (*query_device_alias)(const struct OrtNodeComputeInfo *info,
+                                size_t input, size_t output);
 } NxrtEpExtensionsV1;
 
 /* Populate *out and return 0 on success, or non-zero with a NUL-terminated

@@ -6,19 +6,21 @@
 //! use this module to locate and load `nxrt-ep-cuda-plugin` at runtime
 //! instead of statically linking `nxrt-ep-cuda`.
 
-use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use nxrt_ir::{DataType, DeviceId};
 use nxrt_ort_sys as ort;
 
+use super::device::DeviceTransaction;
 use super::extensions::{
     DeviceArgmaxV1, NxrtDeviceGraphApiV1, NxrtDeviceRuntimeApiV1, NxrtOffloadTelemetryV1,
     ResolvedPluginExtensions,
 };
 use super::governed::GovernedDeviceMemory;
-use super::host::{check_status, ort_api_base, release_status};
+use super::host::check_status;
+use super::runtime::PluginRuntime;
+use super::{PluginLibrary, PluginSessionOptions};
 use crate::offload::{
     DeviceOffloadPolicy, GlobalOffloadStats, WeightKeyTrace, WeightPagingTraceEntry,
 };
@@ -357,40 +359,27 @@ pub fn query_cuda_weight_paging_key_trace() -> Vec<(u64, WeightKeyTrace)> {
         .collect()
 }
 
-type ReleaseEpFactoryFn = unsafe extern "C" fn(*mut ort::OrtEpFactory) -> *mut ort::OrtStatus;
-
 struct CudaPluginFactoryInner {
-    path: PathBuf,
-    // Kept alive as lifetime anchor; dropped AFTER `factory` in `Drop`.
-    _library: Arc<LoadedCudaPlugin>,
-    factory: *mut ort::OrtEpFactory,
-    release_factory: ReleaseEpFactoryFn,
+    factory_runtime: PluginRuntime,
+    // Retains the original image and governed context through factory teardown.
+    library: PluginLibrary,
     device: DeviceId,
     runtime_api: NxrtDeviceRuntimeApiV1,
     graph_api: Option<NxrtDeviceGraphApiV1>,
     device_argmax: Option<DeviceArgmaxV1>,
-    // Retained for the lifetime of governed plugin allocations.
-    _governed: Option<GovernedDeviceMemory>,
-}
-
-// SAFETY: Every C callback in `ep-cuda-plugin` synchronizes internal factory
-// state through its own `Mutex` and CUDA context binding.
-unsafe impl Send for CudaPluginFactoryInner {}
-unsafe impl Sync for CudaPluginFactoryInner {}
-
-impl Drop for CudaPluginFactoryInner {
-    fn drop(&mut self) {
-        if !self.factory.is_null() {
-            // SAFETY: `self.factory` was returned by this library and `_library`
-            // is still live during `Drop::drop`.
-            let status = unsafe { (self.release_factory)(self.factory) };
-            release_status(status);
-            self.factory = std::ptr::null_mut();
-        }
-    }
+    // All attached Device plans submit to the factory's shared device runtime.
+    transaction: Arc<Mutex<DeviceTransaction>>,
 }
 
 impl CudaPluginFactoryInner {
+    fn factory(&self) -> *mut ort::OrtEpFactory {
+        self.factory_runtime.factory
+    }
+
+    fn path(&self) -> &Path {
+        &self.factory_runtime.path
+    }
+
     fn deallocate_raw(
         &self,
         ptr: *mut std::ffi::c_void,
@@ -400,8 +389,8 @@ impl CudaPluginFactoryInner {
         let dealloc = self.runtime_api.deallocate.ok_or_else(|| {
             EpError::KernelFailed("CUDA plugin missing deallocate callback".into())
         })?;
-        let status = unsafe { dealloc(self.factory, ptr, size, alignment) };
-        check_status(&self.path, "cuda_plugin.deallocate", status)
+        let status = unsafe { dealloc(self.factory(), ptr, size, alignment) };
+        check_status(self.path(), "cuda_plugin.deallocate", status)
     }
 }
 
@@ -528,52 +517,50 @@ fn validate_graph_api_table(api: &NxrtDeviceGraphApiV1) -> bool {
 }
 
 impl CudaPluginFactoryHandle {
-    /// Open (or reuse) the discovered CUDA plugin library and construct an
-    /// isolated, per-factory configured CUDA factory with device-runtime hooks.
+    /// Open the currently discovered CUDA plugin image and configure an
+    /// isolated factory with device-runtime hooks.
     pub fn open(
         ordinal: u32,
         offload_policy: Option<DeviceOffloadPolicy>,
         governed: Option<GovernedDeviceMemory>,
     ) -> Result<Self> {
         let path = discover_cuda_plugin_library()?;
-        let plugin = load_cuda_plugin_extensions().ok_or_else(|| EpError::EpLoadFailed {
+        let fail = |reason| EpError::EpLoadFailed {
             path: path.clone(),
-            reason: format!(
-                "failed to open CUDA plugin '{}' or negotiate nxrt_ep_query_extensions_v1",
-                path.display()
-            ),
-        })?;
-        let release_factory: ReleaseEpFactoryFn = unsafe {
-            *plugin
-                ._library
-                .get::<ReleaseEpFactoryFn>(b"ReleaseEpFactory\0")
-                .map_err(|error| EpError::EpLoadFailed {
-                    path: path.clone(),
-                    reason: format!(
-                        "CUDA plugin is missing required ReleaseEpFactory symbol: {error}"
-                    ),
-                })?
+            reason,
         };
-        let create =
-            plugin
-                .extensions
-                .create_configured_factory
-                .ok_or_else(|| EpError::EpLoadFailed {
-                    path: path.clone(),
-                    reason: "CUDA plugin does not advertise CAP_CREATE_CONFIGURED_FACTORY_V1; \
-                         rebuild nxrt-ep-cuda-plugin against current nxrt-ep-api"
-                        .into(),
-                })?;
-        let query_runtime =
-            plugin
-                .extensions
-                .query_device_runtime_api
-                .ok_or_else(|| EpError::EpLoadFailed {
-                    path: path.clone(),
-                    reason: "CUDA plugin does not advertise CAP_DEVICE_RUNTIME_V1; \
-                             rebuild nxrt-ep-cuda-plugin with --features cuda"
-                        .into(),
-                })?;
+        if let Some(memory) = &governed
+            && memory.ordinal() != ordinal
+        {
+            return Err(fail(format!(
+                "CUDA factory requested device {ordinal}, but the governor is bound to {}; bind it to the requested device",
+                memory.ordinal()
+            )));
+        }
+        let options = PluginSessionOptions::new(
+            cuda_plugin_pre_factory_pairs(ordinal, offload_policy)?
+                .into_iter()
+                .map(|(key, value)| (format!("nxrt.pre_factory.{key}"), value)),
+        )?
+        .with_entry("session.disable_cpu_ep_fallback", "1")?;
+        // SAFETY: this is the first-party CUDA discovery path or the caller's
+        // explicit trusted library override. The device path uses owned ORT
+        // allocator, transfer and stream callbacks from this very factory.
+        let mut library = unsafe { PluginLibrary::open(&path)?.with_device_execution() }
+            .with_empty_device_enumeration()
+            .with_session_config(options);
+        if let Some(memory) = governed {
+            library = library.require_governed_factory(memory);
+        }
+        // Explicit opens never use the process probe/telemetry cache: it may
+        // refer to a different image discovered before configuration changed.
+        let extensions = library.image.extensions();
+        if extensions.create_configured_factory.is_none() {
+            return Err(fail("CUDA plugin does not advertise CAP_CREATE_CONFIGURED_FACTORY_V1; rebuild nxrt-ep-cuda-plugin against current nxrt-ep-api".into()));
+        }
+        let query_runtime = extensions.query_device_runtime_api.ok_or_else(|| fail(
+            "CUDA plugin does not advertise CAP_DEVICE_RUNTIME_V1; rebuild nxrt-ep-cuda-plugin with --features cuda".into(),
+        ))?;
 
         let mut runtime_api = NxrtDeviceRuntimeApiV1::default();
         if unsafe { query_runtime(&mut runtime_api) } != 0 {
@@ -584,69 +571,59 @@ impl CudaPluginFactoryHandle {
         }
         validate_runtime_api_table(&path, &runtime_api)?;
 
-        let graph_api = plugin.extensions.query_device_graph_api.and_then(|query| {
+        let graph_api = extensions.query_device_graph_api.and_then(|query| {
             let mut api = NxrtDeviceGraphApiV1::default();
             (unsafe { query(&mut api) } == 0 && validate_graph_api_table(&api)).then_some(api)
         });
 
-        let pairs = cuda_plugin_pre_factory_pairs(ordinal, offload_policy)?;
-        let mut kv_cstrings: Vec<(CString, CString)> = Vec::with_capacity(pairs.len());
-        for (k, v) in pairs {
-            kv_cstrings.push((
-                CString::new(k).map_err(|_| EpError::KernelFailed("NUL in option key".into()))?,
-                CString::new(v).map_err(|_| EpError::KernelFailed("NUL in option value".into()))?,
-            ));
-        }
-        let keys: Vec<*const std::ffi::c_char> =
-            kv_cstrings.iter().map(|(k, _)| k.as_ptr()).collect();
-        let vals: Vec<*const std::ffi::c_char> =
-            kv_cstrings.iter().map(|(_, v)| v.as_ptr()).collect();
-
-        let governed_abi = governed.as_ref().map(GovernedDeviceMemory::abi);
-        let governed_ptr = governed_abi
-            .as_ref()
-            .map_or(std::ptr::null(), std::ptr::from_ref);
-        let mut factory = std::ptr::null_mut();
-        let status = unsafe {
-            create(
-                governed_ptr,
-                std::ptr::null(),
-                ort_api_base(),
-                keys.as_ptr(),
-                vals.as_ptr(),
-                keys.len(),
-                &mut factory,
-            )
-        };
-        if let Err(err) = check_status(&path, "nxrt_ep_create_configured_factory_v1", status) {
-            if !factory.is_null() {
-                release_status(unsafe { release_factory(factory) });
+        let mut factory_runtime = PluginRuntime::create_factory_only(&library, None)?;
+        if let Some(device_ordinal) = runtime_api.device_ordinal {
+            let reported = unsafe { device_ordinal(factory_runtime.factory) };
+            if reported != ordinal {
+                return Err(fail(format!(
+                    "CUDA plugin reported device {reported} for requested device {ordinal}; install a plugin that honors per-factory device configuration"
+                )));
             }
-            return Err(err);
+            factory_runtime.register_device(true, Some(ordinal))?;
         }
-        if factory.is_null() {
-            return Err(EpError::EpLoadFailed {
-                path,
-                reason: "nxrt_ep_create_configured_factory_v1 returned a null factory".into(),
-            });
-        }
-        let reported_ordinal = runtime_api
-            .device_ordinal
-            .map_or(ordinal, |f| unsafe { f(factory) });
 
         Ok(Self {
             inner: Arc::new(CudaPluginFactoryInner {
-                path,
-                device_argmax: plugin.extensions.device_argmax,
-                _library: plugin,
-                factory,
-                release_factory,
-                device: DeviceId::cuda(reported_ordinal),
+                factory_runtime,
+                device_argmax: extensions.device_argmax,
+                library,
+                device: DeviceId::cuda(ordinal),
                 runtime_api,
                 graph_api,
-                _governed: governed,
+                transaction: Default::default(),
             }),
         })
+    }
+
+    pub(super) fn factory_parts(&self) -> (&PluginRuntime, &PluginLibrary) {
+        (&self.inner.factory_runtime, &self.inner.library)
+    }
+
+    pub(super) fn device_transaction(&self) -> Arc<Mutex<DeviceTransaction>> {
+        Arc::clone(&self.inner.transaction)
+    }
+
+    /// Compile a complete, stateless Device graph on the same configured
+    /// factory as this handle's allocator, transfers, and graph hooks.
+    /// The plugin must advertise a complete semantic-state inventory for the
+    /// compiled graph. Plans share the factory's allocator registration and
+    /// submission transaction. Supply invocation extents only for symbolic
+    /// boundaries and bind output disposition through
+    /// [`super::PluginCompiledKernel::prepare_device_invocation`].
+    /// For graphs with initializers, open a governed factory so the plugin can
+    /// own their device storage before the first invocation.
+    pub fn compile_device_graph(
+        &self,
+        graph: &nxrt_ir::Graph,
+        initializers: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
+        cpu: Arc<dyn crate::ExecutionProvider>,
+    ) -> Result<(super::SubgraphClaim, super::PluginCompiledKernel)> {
+        super::PluginExecutionPlan::compile_cuda_device_graph(graph, initializers, self, cpu)
     }
 
     fn verify_owned(&self, buf: &CudaPluginBuffer, op: &str, role: &str) -> Result<()> {
@@ -671,7 +648,7 @@ impl CudaPluginFactoryHandle {
 
     #[must_use]
     pub fn plugin_path(&self) -> &Path {
-        &self.inner.path
+        self.inner.path()
     }
 
     pub fn allocate(&self, size: usize, alignment: usize) -> Result<CudaPluginBuffer> {
@@ -680,8 +657,8 @@ impl CudaPluginFactoryHandle {
                 EpError::KernelFailed("CUDA plugin missing allocate callback".into())
             })?;
         let mut raw = std::ptr::null_mut();
-        let status = unsafe { alloc(self.inner.factory, size, alignment, &mut raw) };
-        check_status(&self.inner.path, "cuda_plugin.allocate", status)?;
+        let status = unsafe { alloc(self.inner.factory(), size, alignment, &mut raw) };
+        check_status(self.inner.path(), "cuda_plugin.allocate", status)?;
         if raw.is_null() {
             return Err(EpError::KernelFailed(
                 "CUDA plugin allocate returned null pointer".into(),
@@ -716,13 +693,13 @@ impl CudaPluginFactoryHandle {
         })?;
         let status = unsafe {
             copy(
-                self.inner.factory,
+                self.inner.factory(),
                 src.as_ptr(),
                 dst.as_mut_ptr(),
                 src.len(),
             )
         };
-        check_status(&self.inner.path, "cuda_plugin.copy_from_host", status)
+        check_status(self.inner.path(), "cuda_plugin.copy_from_host", status)
     }
 
     pub fn copy_from_host_at(
@@ -746,14 +723,14 @@ impl CudaPluginFactoryHandle {
         })?;
         let status = unsafe {
             copy(
-                self.inner.factory,
+                self.inner.factory(),
                 src.as_ptr(),
                 dst.as_mut_ptr(),
                 dst_offset,
                 src.len(),
             )
         };
-        check_status(&self.inner.path, "cuda_plugin.copy_from_host_at", status)
+        check_status(self.inner.path(), "cuda_plugin.copy_from_host_at", status)
     }
 
     pub fn copy_to_host(&self, src: &CudaPluginBuffer, dst: &mut [u8]) -> Result<()> {
@@ -770,13 +747,13 @@ impl CudaPluginFactoryHandle {
         })?;
         let status = unsafe {
             copy(
-                self.inner.factory,
+                self.inner.factory(),
                 src.as_ptr(),
                 dst.as_mut_ptr(),
                 dst.len(),
             )
         };
-        check_status(&self.inner.path, "cuda_plugin.copy_to_host", status)
+        check_status(self.inner.path(), "cuda_plugin.copy_to_host", status)
     }
 
     pub fn copy_device_to_device(
@@ -820,7 +797,7 @@ impl CudaPluginFactoryHandle {
             })?;
         let status = unsafe {
             copy(
-                self.inner.factory,
+                self.inner.factory(),
                 src.as_ptr(),
                 src_offset,
                 dst.as_mut_ptr(),
@@ -829,7 +806,7 @@ impl CudaPluginFactoryHandle {
             )
         };
         check_status(
-            &self.inner.path,
+            self.inner.path(),
             "cuda_plugin.copy_device_to_device",
             status,
         )
@@ -841,8 +818,8 @@ impl CudaPluginFactoryHandle {
             .runtime_api
             .sync
             .ok_or_else(|| EpError::KernelFailed("CUDA plugin missing sync callback".into()))?;
-        let status = unsafe { sync(self.inner.factory) };
-        check_status(&self.inner.path, "cuda_plugin.sync", status)
+        let status = unsafe { sync(self.inner.factory()) };
+        check_status(self.inner.path(), "cuda_plugin.sync", status)
     }
 
     #[must_use]
@@ -850,7 +827,7 @@ impl CudaPluginFactoryHandle {
         self.inner
             .runtime_api
             .commits_on_demand
-            .is_some_and(|f| unsafe { f(self.inner.factory) != 0 })
+            .is_some_and(|f| unsafe { f(self.inner.factory()) != 0 })
     }
 
     #[must_use]
@@ -859,7 +836,7 @@ impl CudaPluginFactoryHandle {
             .inner
             .runtime_api
             .runtime_identity
-            .map(|f| unsafe { f(self.inner.factory) })
+            .map(|f| unsafe { f(self.inner.factory()) })
             .unwrap_or(0);
         (id != 0).then_some(id)
     }
@@ -868,16 +845,17 @@ impl CudaPluginFactoryHandle {
     pub fn device_allocation_counts(&self) -> Option<(u64, u64)> {
         let f = self.inner.runtime_api.device_allocation_counts?;
         let (mut allocs, mut frees) = (0u64, 0u64);
-        (unsafe { f(self.inner.factory, &mut allocs, &mut frees) } == 0).then_some((allocs, frees))
+        (unsafe { f(self.inner.factory(), &mut allocs, &mut frees) } == 0)
+            .then_some((allocs, frees))
     }
 
     pub fn wait_for_deferred_releases(&self) -> Result<()> {
         let Some(f) = self.inner.runtime_api.wait_for_deferred_releases else {
             return Ok(());
         };
-        let status = unsafe { f(self.inner.factory) };
+        let status = unsafe { f(self.inner.factory()) };
         check_status(
-            &self.inner.path,
+            self.inner.path(),
             "cuda_plugin.wait_for_deferred_releases",
             status,
         )
@@ -888,9 +866,9 @@ impl CudaPluginFactoryHandle {
             return Ok(None);
         };
         let (mut prev, mut has_prev) = (0u64, 0u8);
-        let status = unsafe { f(self.inner.factory, budget_bytes, &mut prev, &mut has_prev) };
+        let status = unsafe { f(self.inner.factory(), budget_bytes, &mut prev, &mut has_prev) };
         check_status(
-            &self.inner.path,
+            self.inner.path(),
             "cuda_plugin.set_weight_residency_budget",
             status,
         )?;
@@ -922,7 +900,7 @@ impl CudaPluginFactoryHandle {
         };
         let status = unsafe {
             f(
-                self.inner.factory,
+                self.inner.factory(),
                 logits.as_ptr(),
                 logits.len(),
                 elements,
@@ -933,7 +911,7 @@ impl CudaPluginFactoryHandle {
                 tb,
             )
         };
-        check_status(&self.inner.path, "cuda_plugin.device_argmax", status)
+        check_status(self.inner.path(), "cuda_plugin.device_argmax", status)
     }
 
     pub fn begin_owned_device_graph_capture(
@@ -952,7 +930,7 @@ impl CudaPluginFactoryHandle {
         let mut generation = 0u64;
         let status = unsafe {
             f(
-                self.inner.factory,
+                self.inner.factory(),
                 owner.get(),
                 slot.index() as u32,
                 u8::from(previous.is_some()),
@@ -960,7 +938,7 @@ impl CudaPluginFactoryHandle {
                 &mut generation,
             )
         };
-        check_status(&self.inner.path, "cuda_plugin.graph_begin_capture", status)?;
+        check_status(self.inner.path(), "cuda_plugin.graph_begin_capture", status)?;
         Ok(DeviceGraphToken::new(owner, slot, generation))
     }
 
@@ -974,13 +952,13 @@ impl CudaPluginFactoryHandle {
             })?;
         let status = unsafe {
             f(
-                self.inner.factory,
+                self.inner.factory(),
                 token.owner().get(),
                 token.slot().index() as u32,
                 token.generation(),
             )
         };
-        check_status(&self.inner.path, "cuda_plugin.graph_end_capture", status)
+        check_status(self.inner.path(), "cuda_plugin.graph_end_capture", status)
     }
 
     pub fn abort_owned_device_graph_capture(&self, token: DeviceGraphToken) -> Result<()> {
@@ -993,13 +971,13 @@ impl CudaPluginFactoryHandle {
             })?;
         let status = unsafe {
             f(
-                self.inner.factory,
+                self.inner.factory(),
                 token.owner().get(),
                 token.slot().index() as u32,
                 token.generation(),
             )
         };
-        check_status(&self.inner.path, "cuda_plugin.graph_abort_capture", status)
+        check_status(self.inner.path(), "cuda_plugin.graph_abort_capture", status)
     }
 
     pub fn replay_owned_device_graph(&self, token: DeviceGraphToken) -> Result<()> {
@@ -1012,13 +990,13 @@ impl CudaPluginFactoryHandle {
             })?;
         let status = unsafe {
             f(
-                self.inner.factory,
+                self.inner.factory(),
                 token.owner().get(),
                 token.slot().index() as u32,
                 token.generation(),
             )
         };
-        check_status(&self.inner.path, "cuda_plugin.graph_replay", status)
+        check_status(self.inner.path(), "cuda_plugin.graph_replay", status)
     }
 
     pub fn replay_owned_device_graph_segment(
@@ -1035,14 +1013,18 @@ impl CudaPluginFactoryHandle {
             })?;
         let status = unsafe {
             f(
-                self.inner.factory,
+                self.inner.factory(),
                 token.owner().get(),
                 token.slot().index() as u32,
                 token.generation(),
                 segment_index,
             )
         };
-        check_status(&self.inner.path, "cuda_plugin.graph_replay_segment", status)
+        check_status(
+            self.inner.path(),
+            "cuda_plugin.graph_replay_segment",
+            status,
+        )
     }
 
     pub fn reset_owned_device_graph(&self, token: DeviceGraphToken) -> Result<bool> {
@@ -1056,14 +1038,14 @@ impl CudaPluginFactoryHandle {
         let mut had = 0u8;
         let status = unsafe {
             f(
-                self.inner.factory,
+                self.inner.factory(),
                 token.owner().get(),
                 token.slot().index() as u32,
                 token.generation(),
                 &mut had,
             )
         };
-        check_status(&self.inner.path, "cuda_plugin.graph_reset", status)?;
+        check_status(self.inner.path(), "cuda_plugin.graph_reset", status)?;
         Ok(had != 0)
     }
 
@@ -1075,8 +1057,8 @@ impl CudaPluginFactoryHandle {
             .ok_or_else(|| {
                 EpError::KernelFailed("CUDA plugin does not advertise CAP_DEVICE_GRAPH_V1".into())
             })?;
-        let status = unsafe { f(self.inner.factory, owner.get()) };
-        check_status(&self.inner.path, "cuda_plugin.graph_retire_owner", status)
+        let status = unsafe { f(self.inner.factory(), owner.get()) };
+        check_status(self.inner.path(), "cuda_plugin.graph_retire_owner", status)
     }
 
     pub fn has_owned_device_graph(&self, token: DeviceGraphToken) -> Result<bool> {
@@ -1090,14 +1072,14 @@ impl CudaPluginFactoryHandle {
         let mut has = 0u8;
         let status = unsafe {
             f(
-                self.inner.factory,
+                self.inner.factory(),
                 token.owner().get(),
                 token.slot().index() as u32,
                 token.generation(),
                 &mut has,
             )
         };
-        check_status(&self.inner.path, "cuda_plugin.graph_has_graph", status)?;
+        check_status(self.inner.path(), "cuda_plugin.graph_has_graph", status)?;
         Ok(has != 0)
     }
 }
@@ -1105,6 +1087,209 @@ impl CudaPluginFactoryHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg_attr(miri, ignore = "requires the OS dynamic loader")]
+    fn attached_ep_reuses_configured_factory_and_releases_it_last() {
+        use std::ptr;
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+        use crate::abi::{device, host, memory_info};
+
+        #[repr(C)]
+        struct Factory {
+            api: ort::OrtEpFactory,
+            discoveries: AtomicU32,
+            order: AtomicU32,
+        }
+
+        unsafe extern "C" fn discover(
+            factory: *mut ort::OrtEpFactory,
+            _: *const *const ort::OrtHardwareDevice,
+            candidates: usize,
+            device_out: *mut *mut ort::OrtEpDevice,
+            capacity: usize,
+            count: *mut usize,
+        ) -> ort::OrtStatusPtr {
+            if candidates != 0 || capacity != 1 {
+                return host::status_error("expected plugin-side enumeration");
+            }
+            // SAFETY: the Native discovery scope supplies live out-pointers
+            // and owns the registered device until adoption or cleanup.
+            unsafe {
+                (*factory.cast::<Factory>())
+                    .discoveries
+                    .fetch_add(1, Relaxed);
+                let mut hardware = ptr::null_mut();
+                let status = device::create_hardware_device(
+                    ort::OrtHardwareDeviceType_GPU,
+                    0x10de,
+                    7,
+                    c"Mock CUDA".as_ptr(),
+                    ptr::null(),
+                    &mut hardware,
+                );
+                if !status.is_null() {
+                    return status;
+                }
+                let status = device::create_ep_device(
+                    factory,
+                    hardware,
+                    ptr::null(),
+                    ptr::null(),
+                    device_out,
+                );
+                device::release_hardware_device(hardware);
+                if !status.is_null() {
+                    return status;
+                }
+                let mut info = ptr::null_mut();
+                let status = memory_info::create(
+                    c"Cuda".as_ptr(),
+                    ort::OrtMemoryInfoDeviceType_GPU,
+                    0x10de,
+                    7,
+                    ort::OrtDeviceMemoryType_DEFAULT,
+                    64,
+                    ort::OrtDeviceAllocator,
+                    &mut info,
+                );
+                if !status.is_null() {
+                    return status;
+                }
+                let status = device::add_allocator_info(*device_out, info);
+                memory_info::release(info);
+                if status.is_null() {
+                    count.write(1);
+                }
+                status
+            }
+        }
+
+        unsafe extern "C" fn create_ep(
+            factory: *mut ort::OrtEpFactory,
+            hardware: *const *const ort::OrtHardwareDevice,
+            _: *const *const ort::OrtKeyValuePairs,
+            count: usize,
+            _: *const ort::OrtSessionOptions,
+            _: *const ort::OrtLogger,
+            out: *mut *mut ort::OrtEp,
+        ) -> ort::OrtStatusPtr {
+            // SAFETY: the fixture owns the repr(C) factory, and the caller
+            // supplies one hardware handle and one writable EP out-pointer.
+            unsafe {
+                if count != 1 || device::hardware_id(*hardware) != 7 {
+                    return host::status_error("expected configured CUDA device 7");
+                }
+                let order = &(*factory.cast::<Factory>()).order;
+                order.store(order.load(Relaxed) * 10 + 1, Relaxed);
+                out.write(Box::into_raw(Box::new(ort::OrtEp::default())));
+            }
+            ptr::null_mut()
+        }
+
+        unsafe extern "C" fn release_ep(factory: *mut ort::OrtEpFactory, ep: *mut ort::OrtEp) {
+            // SAFETY: releases the single owned EP returned by create_ep.
+            unsafe {
+                drop(Box::from_raw(ep));
+                let order = &(*factory.cast::<Factory>()).order;
+                order.store(order.load(Relaxed) * 10 + 2, Relaxed);
+            }
+        }
+
+        unsafe extern "C" fn release_factory(factory: *mut ort::OrtEpFactory) -> ort::OrtStatusPtr {
+            // SAFETY: the test keeps the backing Factory live until after this callback.
+            let order = unsafe { &(*factory.cast::<Factory>()).order };
+            order.store(order.load(Relaxed) * 10 + 3, Relaxed);
+            ptr::null_mut()
+        }
+
+        let fixture = || Factory {
+            api: ort::OrtEpFactory {
+                ort_version_supported: ort::ORT_API_VERSION,
+                GetSupportedDevices: Some(discover),
+                CreateEp: Some(create_ep),
+                ReleaseEp: Some(release_ep),
+                ..Default::default()
+            },
+            discoveries: AtomicU32::new(0),
+            order: AtomicU32::new(0),
+        };
+        let mut fixture = fixture();
+        let factory = ptr::from_mut(&mut fixture).cast::<ort::OrtEpFactory>();
+        let make_handle = |factory, ordinal| {
+            let library = PluginLibrary {
+                path: PathBuf::from("mock-cuda"),
+                image: super::super::code::NativeCodeImage::current_process(),
+                execution: super::super::PluginExecution::StrictDevice,
+                session_options: PluginSessionOptions::default(),
+                empty_device_enumeration: true,
+                governed_device: None,
+            };
+            let mut factory_runtime = PluginRuntime {
+                initializer_owners: Vec::new(),
+                path: library.path.clone(),
+                lib: Arc::clone(&library.image),
+                factory,
+                ep: ptr::null_mut(),
+                release_factory: Some(release_factory),
+                compute_infos: Vec::new(),
+                registered_device: None,
+                device: None,
+                cuda_factory_owner: None,
+            };
+            factory_runtime.register_device(true, Some(ordinal))?;
+            Ok::<_, EpError>(CudaPluginFactoryHandle {
+                inner: Arc::new(CudaPluginFactoryInner {
+                    factory_runtime,
+                    library,
+                    device: DeviceId::cuda(ordinal),
+                    runtime_api: NxrtDeviceRuntimeApiV1::default(),
+                    graph_api: None,
+                    device_argmax: None,
+                    transaction: Default::default(),
+                }),
+            })
+        };
+
+        let error = make_handle(factory, 8)
+            .err()
+            .expect("reject an unexpected ordinal before creating an EP");
+        assert!(
+            error
+                .to_string()
+                .contains("configured device 8 registered device 7")
+        );
+        assert_eq!(fixture.order.swap(0, Relaxed), 3);
+        assert_eq!(fixture.discoveries.swap(0, Relaxed), 1);
+
+        let handle = make_handle(factory, 7).unwrap();
+        let runtime = PluginRuntime::load_from_cuda_factory(&handle).unwrap();
+        let sibling = PluginRuntime::load_from_cuda_factory(&handle).unwrap();
+        assert_eq!(runtime.factory, factory);
+        assert_eq!(
+            runtime
+                .device_registration()
+                .map(device::RegisteredDevice::ordinal),
+            Some(7)
+        );
+        assert_eq!(fixture.discoveries.load(Relaxed), 1);
+        let first = runtime.device.as_ref().unwrap();
+        let second = sibling.device.as_ref().unwrap();
+        assert_eq!(first.info, second.info);
+        *first.transaction.lock().unwrap() = DeviceTransaction::Quarantined;
+        assert_eq!(
+            *second.transaction.lock().unwrap(),
+            DeviceTransaction::Quarantined
+        );
+
+        drop(handle);
+        assert_eq!(fixture.order.load(Relaxed), 11);
+        drop(runtime);
+        assert_eq!(fixture.order.load(Relaxed), 112);
+        drop(sibling);
+        assert_eq!(fixture.order.load(Relaxed), 11223);
+    }
 
     #[test]
     fn explicit_env_override_wins_and_fails_closed_when_missing() {

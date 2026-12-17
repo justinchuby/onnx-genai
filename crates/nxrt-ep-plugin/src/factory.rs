@@ -63,6 +63,9 @@ pub struct ExportedFactory {
     /// Enable the Native governed initializer profile. Only set this on a
     /// factory whose sealed constant uploads use the host's Device governor.
     pub governed_initializer_ownership: bool,
+    /// Whether all kernels emitted by this factory participate in
+    /// `Kernel::bind_node_run_state` for any state not carried in graph tensors.
+    pub inventories_node_run_state: bool,
     /// Custom operator domains contributed by this factory. ORT borrows these
     /// pointers until the factory is released.
     pub custom_op_domains: Vec<*mut ort::OrtCustomOpDomain>,
@@ -209,6 +212,7 @@ fn build_factory(
         stream_handle: ptr::null_mut(),
         workspace_execution: None,
         governed_initializer_ownership: false,
+        inventories_node_run_state: false,
         custom_op_domains: Vec::new(),
         custom_op_domain_releasers: Vec::new(),
     })
@@ -1107,6 +1111,7 @@ unsafe extern "C" fn factory_create_ep(
         exported_ep.host_accessible = exported.device_support.host_accessible;
         exported_ep.workspace_execution = exported.workspace_execution.clone();
         exported_ep.governed_initializer_ownership = exported.governed_initializer_ownership;
+        exported_ep.inventories_node_run_state = exported.inventories_node_run_state;
         if exported.governed_initializer_ownership && !session_options.is_null() {
             let api = crate::status::host_api();
             let Some(has_entry) = (unsafe { (*api).HasSessionConfigEntry }) else {

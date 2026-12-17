@@ -102,6 +102,52 @@ fn kernel_sized_info() -> ExportedComputeInfo {
 }
 
 #[test]
+fn compiled_device_alias_requires_the_final_unique_read_of_the_old_input() {
+    struct KernelWithAlias;
+    impl Kernel for KernelWithAlias {
+        fn execute(&self, _: &[TensorView], _: &mut [TensorMut]) -> nxrt_ep_api::Result<()> {
+            unreachable!("inventory must not execute kernels")
+        }
+
+        fn exact_device_output_alias(&self, output: usize) -> Option<usize> {
+            (output == 0).then_some(1)
+        }
+    }
+
+    let entry = || CompiledKernelEntry {
+        kernel: Box::new(KernelWithAlias),
+        num_inputs: 2,
+        num_outputs: 1,
+        output_dtypes: vec![DataType::Float32],
+        absent_output_slots: Default::default(),
+        shape_inference: ShapeInference::StaticOutputs(vec![vec![1]]),
+        input_slots: vec![],
+    };
+    let mut info = ExportedComputeInfo::new(vec![entry(), entry()], None);
+    let mut routing = SubgraphRouting {
+        input_sources: vec![
+            vec![NodeInputSource::Ort(1), NodeInputSource::Ort(0)],
+            vec![NodeInputSource::OrtOutput(0), NodeInputSource::Ort(2)],
+        ],
+        output_sinks: vec![vec![NodeOutputSink::Ort(0)], vec![NodeOutputSink::Ort(1)]],
+        num_intermediate_buffers: 0,
+    };
+    info.inventory_device_aliases(&routing);
+    assert!(info.supports_device_alias(0, 0));
+    assert!(!info.supports_device_alias(1, 0));
+
+    routing.input_sources[1][0] = NodeInputSource::Ort(0);
+    info.inventory_device_aliases(&routing);
+    assert!(!info.supports_device_alias(0, 0));
+    assert!(info.supports_device_alias(2, 1));
+
+    routing.input_sources[1][0] = NodeInputSource::OrtOutput(0);
+    routing.input_sources[0][0] = NodeInputSource::Ort(0);
+    info.inventory_device_aliases(&routing);
+    assert!(!info.supports_device_alias(0, 0));
+}
+
+#[test]
 fn kernel_sized_dispatch_invokes_algorithm_once() {
     let calls = Arc::new(AtomicUsize::new(0));
     let kernel = KernelSizedMock {

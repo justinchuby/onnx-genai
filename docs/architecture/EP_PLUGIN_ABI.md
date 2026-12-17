@@ -19,11 +19,13 @@ Plugins that opt into nxrt-native capabilities export **one** additional C symbo
 
 Design invariants (fail-closed):
 1. **Size & version negotiation**: The host initializes `struct_size = sizeof(NxrtEpExtensionsV1)` and `version = 1`. Mismatched `version` or truncated `struct_size` fails load immediately.
-2. **Explicit capability bitmask**: Every optional callback has a dedicated `CAP_*` bit (`configure`, `create_governed_factory`, `cuda_legacy_stream_fence`, `validate_external_device_range`, `retain_model_function`, `get_shared_tensor_allocator`, `query_unload_readiness`, `probe_device_available`, `query_offload_telemetry`, `device_argmax`, `query_device_graph_api`). Unknown bits outside `CAP_KNOWN_MASK` fail closed; advertised bits with NULL pointers fail closed; unadvertised slots are ignored.
+2. **Explicit capability bitmask**: Every optional callback in the extension table has a dedicated `CAP_*` bit. Unknown bits outside `CAP_KNOWN_MASK` fail closed; advertised bits with NULL pointers fail closed; unadvertised slots are ignored.
 3. **Panic containment & explicit ownership**: Every `extern "C"` entry catches panics before returning across FFI, and every owned handle has a paired release callback (plus optional `query_unload_readiness` for teardown gating).
 4. **In-kernel resource envelopes**: Per-invocation host resource/arena bindings flow through the versioned `resources.rs` envelope inside `OrtKernelContext` (preserving raw pointer provenance under Miri Stacked Borrows).
 
 Legacy plugins and C test fixtures that do not export `nxrt_ep_query_extensions_v1` fall back to individual legacy symbol probing; new plugins MUST export `nxrt_ep_query_extensions_v1`.
+
+`CAP_DEVICE_ALIAS_V1` certifies exact device aliases for the actual compiled partition, not for an operator name. The writer must accept aliasing and no later operation may read the old input. The host checks exclusive ownership, registered allocator identity, and equal dense geometry before exposing the same allocation as a read-only input and writable output. An in-place step consumes its input owner and publishes the output only after completion; a failed step cannot restore the previous state.
 
 ### Runtime Discovery for First-Party CUDA Plugin (`ONNX_GENAI_CUDA_EP_LIB`)
 
