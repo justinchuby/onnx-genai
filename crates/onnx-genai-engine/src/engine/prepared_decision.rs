@@ -1,7 +1,7 @@
 //! Bare GGUF decision-model preparation (`ggml-org/Kev-4B-GGUF`, `OpenJev`,
 //! `vllm-d3`, `granite-switch`, `pplx-decider`, `lev`) into a sealed single-component
 //! non-generative `PreparedWorkflow` compatible with `Engine::decide` and `/v1/systemone`.
-use super::prepared_import::hash_compiler_source;
+use super::prepared_import::{hash_compiler_source, hash_gguf_shared_compiler_sources};
 use crate::pipeline::{NativeComponentGraph, PreparedWorkflow};
 use anyhow::{Context, ensure};
 use onnx_genai_metadata::schema::{DecisionBoolean, DecisionLevels, DecisionPayload};
@@ -11,7 +11,7 @@ use onnx_genai_metadata::{
     DecisionVariants, InferenceMetadata,
 };
 use onnx_genai_mobius::gguf::{
-    self, ResolvedDecoder,
+    ResolvedDecoder,
     decision::{DecisionGgufConfig, DecisionGgufType},
 };
 use onnx_genai_mobius::models::decision::DecisionHeadSpec;
@@ -451,44 +451,12 @@ pub(super) fn build_decision_workflow(
     );
 
     let mut hash = Sha256::new();
-    for (label, bytes) in gguf::compiler_source_inputs()
-        .into_iter()
-        .chain(onnx_genai_mobius::compiler_source_inputs())
-    {
-        hash_compiler_source(&mut hash, label, bytes);
-    }
-    for (label, bytes) in [
-        (
-            "ir/gguf_functions.rs",
-            include_bytes!("../../../onnx-runtime-ir/src/gguf_functions.rs").as_slice(),
-        ),
-        (
-            "model-io/gguf_vocabulary.rs",
-            include_bytes!("../../../onnx-genai-model-io/src/gguf_vocabulary.rs"),
-        ),
-        (
-            "model-io/gguf_token_attributes.rs",
-            include_bytes!("../../../onnx-genai-model-io/src/gguf_token_attributes.rs"),
-        ),
-        (
-            "model-io/gguf_sentencepiece_asset.rs",
-            include_bytes!("../../../onnx-genai-model-io/src/gguf_sentencepiece_asset.rs"),
-        ),
-        (
-            "model-io/gguf_sentencepiece.rs",
-            include_bytes!("../../../onnx-genai-model-io/src/gguf_sentencepiece.rs"),
-        ),
-        (
-            "model-io/tokenizer_model.rs",
-            include_bytes!("../../../onnx-genai-model-io/src/tokenizer_model.rs"),
-        ),
-        (
-            "engine/prepared_decision.rs",
-            include_bytes!("prepared_decision.rs"),
-        ),
-    ] {
-        hash_compiler_source(&mut hash, label, bytes);
-    }
+    hash_gguf_shared_compiler_sources(&mut hash);
+    hash_compiler_source(
+        &mut hash,
+        "engine/prepared_decision.rs",
+        include_bytes!("prepared_decision.rs"),
+    );
     crate::state_identity::part(&mut hash, b"nxrt.direct-gguf-decision.v2");
     crate::state_identity::part(&mut hash, options_fingerprint.as_bytes());
     for digest in base_hash_inputs {

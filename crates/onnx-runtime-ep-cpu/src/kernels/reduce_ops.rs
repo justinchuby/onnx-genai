@@ -17,8 +17,9 @@
 //! either a retained size-1 dim (keepdims) or nothing (squeezed).
 
 use crate::dtype::{
-    output_direct_write_eligible, slice_byte_range, to_dense, to_dense_f32_widen,
-    validate_f32_widen_input, validate_host_output, write_dense, write_dense_f32_narrow,
+    output_direct_write_eligible, output_direct_write_eligible_typed, slice_byte_range,
+    to_dense_borrowed, to_dense_f32_widen, validate_f32_widen_input, validate_host_output,
+    write_dense, write_dense_f32_narrow,
 };
 use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{DataType, Node, compute_contiguous_strides};
@@ -115,6 +116,32 @@ fn min_f32_nan_prop(a: f32, b: f32) -> f32 {
     } else if a == 0.0 && b == 0.0 {
         // IEEE-754-2019 `minimum`: `-0.0 < +0.0` regardless of operand order.
         f32::from_bits(a.to_bits() | b.to_bits())
+    } else if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+#[inline]
+fn max_f64_nan_prop(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a == 0.0 && b == 0.0 {
+        f64::from_bits(a.to_bits() & b.to_bits())
+    } else if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+#[inline]
+fn min_f64_nan_prop(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a == 0.0 && b == 0.0 {
+        f64::from_bits(a.to_bits() | b.to_bits())
     } else if a < b {
         a
     } else {
@@ -1180,6 +1207,309 @@ pub(super) fn execute_contiguous_f32(
     write_dense_f32_narrow(op_name, output, &out)
 }
 
+/// Overflow-safe `f64` mean fallback for groups whose raw `sum / denom` was non-finite.
+///
+/// Scales finite groups by `max_abs` into `[-1.0, 1.0]` before averaging so inputs
+/// such as `[f64::MAX; 3]` return `f64::MAX` rather than overflowing to `+Inf`,
+/// while preserving IEEE `NaN` / `±Inf` / `+Inf + (-Inf) -> NaN` semantics.
+#[inline]
+fn mean_f64_overflow_recovery<I>(values: I) -> f64
+where
+    I: Iterator<Item = f64> + Clone,
+{
+    let mut count = 0usize;
+    let mut max_abs = 0.0f64;
+    let mut has_pos_inf = false;
+    let mut has_neg_inf = false;
+    for v in values.clone() {
+        count += 1;
+        if v.is_nan() {
+            return f64::NAN;
+        }
+        if v.is_infinite() {
+            if v.is_sign_positive() {
+                has_pos_inf = true;
+            } else {
+                has_neg_inf = true;
+            }
+        } else {
+            max_abs = max_abs.max(v.abs());
+        }
+    }
+    if has_pos_inf || has_neg_inf {
+        return if has_pos_inf && has_neg_inf {
+            f64::NAN
+        } else if has_pos_inf {
+            f64::INFINITY
+        } else {
+            f64::NEG_INFINITY
+        };
+    }
+    if count == 0 || max_abs == 0.0 {
+        return 0.0;
+    }
+    let avg_norm =
+        (values.fold(0.0f64, |acc, v| acc + v / max_abs) / count as f64).clamp(-1.0, 1.0);
+    avg_norm * max_abs
+}
+
+#[inline]
+fn reduce_last_axis_slice_f64(op: ContiguousReduceOp, src: &[f64]) -> f64 {
+    debug_assert!(!src.is_empty());
+    match op {
+        ContiguousReduceOp::Sum => src.iter().fold(0.0f64, |acc, &v| acc + v),
+        ContiguousReduceOp::Mean => {
+            let denom = src.len() as f64;
+            let total = src.iter().fold(0.0f64, |acc, &v| acc + v);
+            let mean = total / denom;
+            if mean.is_finite() {
+                mean
+            } else {
+                mean_f64_overflow_recovery(src.iter().copied())
+            }
+        }
+        ContiguousReduceOp::Max => src
+            .iter()
+            .fold(f64::NEG_INFINITY, |acc, &v| max_f64_nan_prop(acc, v)),
+        ContiguousReduceOp::Min => src
+            .iter()
+            .fold(f64::INFINITY, |acc, &v| min_f64_nan_prop(acc, v)),
+        ContiguousReduceOp::Prod => src.iter().fold(1.0f64, |acc, &v| acc * v),
+        ContiguousReduceOp::SumSquare => src.iter().fold(0.0f64, |acc, &v| acc + v * v),
+        ContiguousReduceOp::L1 => src.iter().fold(0.0f64, |acc, &v| acc + v.abs()),
+        ContiguousReduceOp::L2 => src.iter().fold(0.0f64, |acc, &v| acc + v * v).sqrt(),
+        ContiguousReduceOp::LogSum => src.iter().fold(0.0f64, |acc, &v| acc + v).ln(),
+        ContiguousReduceOp::LogSumExp => {
+            let max = src
+                .iter()
+                .fold(f64::NEG_INFINITY, |acc, &v| max_f64_nan_prop(acc, v));
+            if !max.is_finite() {
+                return max;
+            }
+            let sum = src.iter().fold(0.0f64, |acc, &v| acc + (v - max).exp());
+            max + sum.ln()
+        }
+    }
+}
+
+fn reduce_slab_inner_f64(
+    op: ContiguousReduceOp,
+    slab: &[f64],
+    out_row: &mut [MaybeUninit<f64>],
+    red: usize,
+    inner: usize,
+) {
+    debug_assert_eq!(slab.len(), red * inner);
+    debug_assert_eq!(out_row.len(), inner);
+    let len = out_row.len();
+
+    if matches!(op, ContiguousReduceOp::LogSumExp) {
+        const COL_TILE: usize = 128;
+        let mut max_tile = [f64::NEG_INFINITY; COL_TILE];
+        let mut sum_tile = [0.0f64; COL_TILE];
+        let mut col = 0usize;
+        while col < inner {
+            let w = (inner - col).min(COL_TILE);
+            let max_s = &mut max_tile[..w];
+            let sum_s = &mut sum_tile[..w];
+            max_s.copy_from_slice(&slab[col..col + w]);
+            for r in 1..red {
+                let row = &slab[r * inner + col..r * inner + col + w];
+                for (m, &v) in max_s.iter_mut().zip(row) {
+                    *m = max_f64_nan_prop(*m, v);
+                }
+            }
+            sum_s.fill(0.0);
+            for r in 0..red {
+                let row = &slab[r * inner + col..r * inner + col + w];
+                for ((s, &v), &m) in sum_s.iter_mut().zip(row).zip(max_s.iter()) {
+                    if m.is_finite() {
+                        *s += (v - m).exp();
+                    }
+                }
+            }
+            for ((slot, &m), &s) in out_row[col..col + w]
+                .iter_mut()
+                .zip(max_s.iter())
+                .zip(sum_s.iter())
+            {
+                slot.write(if m.is_finite() { m + s.ln() } else { m });
+            }
+            col += w;
+        }
+        return;
+    }
+
+    let row0 = &slab[..inner];
+    match op {
+        ContiguousReduceOp::Sum | ContiguousReduceOp::Mean | ContiguousReduceOp::LogSum => {
+            for (slot, &v) in out_row.iter_mut().zip(row0) {
+                slot.write(v + 0.0);
+            }
+        }
+        ContiguousReduceOp::Max | ContiguousReduceOp::Min | ContiguousReduceOp::Prod => {
+            for (slot, &v) in out_row.iter_mut().zip(row0) {
+                slot.write(v);
+            }
+        }
+        ContiguousReduceOp::SumSquare | ContiguousReduceOp::L2 => {
+            for (slot, &v) in out_row.iter_mut().zip(row0) {
+                slot.write(v * v);
+            }
+        }
+        ContiguousReduceOp::L1 => {
+            for (slot, &v) in out_row.iter_mut().zip(row0) {
+                slot.write(v.abs());
+            }
+        }
+        ContiguousReduceOp::LogSumExp => unreachable!(),
+    }
+
+    // SAFETY: every slot in `out_row` was initialized above.
+    let acc = unsafe { std::slice::from_raw_parts_mut(out_row.as_mut_ptr().cast::<f64>(), len) };
+    for r in 1..red {
+        let row = &slab[r * inner..(r + 1) * inner];
+        match op {
+            ContiguousReduceOp::Sum | ContiguousReduceOp::Mean | ContiguousReduceOp::LogSum => {
+                for (a, &v) in acc.iter_mut().zip(row) {
+                    *a += v;
+                }
+            }
+            ContiguousReduceOp::Max => {
+                for (a, &v) in acc.iter_mut().zip(row) {
+                    *a = max_f64_nan_prop(*a, v);
+                }
+            }
+            ContiguousReduceOp::Min => {
+                for (a, &v) in acc.iter_mut().zip(row) {
+                    *a = min_f64_nan_prop(*a, v);
+                }
+            }
+            ContiguousReduceOp::Prod => {
+                for (a, &v) in acc.iter_mut().zip(row) {
+                    *a *= v;
+                }
+            }
+            ContiguousReduceOp::SumSquare | ContiguousReduceOp::L2 => {
+                for (a, &v) in acc.iter_mut().zip(row) {
+                    *a += v * v;
+                }
+            }
+            ContiguousReduceOp::L1 => {
+                for (a, &v) in acc.iter_mut().zip(row) {
+                    *a += v.abs();
+                }
+            }
+            ContiguousReduceOp::LogSumExp => unreachable!(),
+        }
+    }
+
+    match op {
+        ContiguousReduceOp::Mean => {
+            let denom = red as f64;
+            for (j, a) in acc.iter_mut().enumerate() {
+                let mean = *a / denom;
+                *a = if mean.is_finite() {
+                    mean
+                } else {
+                    mean_f64_overflow_recovery((0..red).map(|r| slab[r * inner + j]))
+                };
+            }
+        }
+        ContiguousReduceOp::L2 => {
+            for a in acc.iter_mut() {
+                *a = a.sqrt();
+            }
+        }
+        ContiguousReduceOp::LogSum => {
+            for a in acc.iter_mut() {
+                *a = a.ln();
+            }
+        }
+        _ => {}
+    }
+}
+
+fn reduce_contiguous_f64_uninit(
+    op: ContiguousReduceOp,
+    src: &[f64],
+    dst: &mut [MaybeUninit<f64>],
+    outer: usize,
+    red: usize,
+    inner: usize,
+) {
+    debug_assert_eq!(src.len(), outer * red * inner);
+    debug_assert_eq!(dst.len(), outer * inner);
+
+    let slab_elems = red * inner;
+    #[cfg(not(miri))]
+    if outer >= 2 && src.len() >= MIN_PARALLEL_REDUCE_ELEMENTS {
+        let slab_bytes = slab_elems.saturating_mul(size_of::<f64>()).max(1);
+        let min_slabs = (REDUCE_TILE_BYTES / slab_bytes).clamp(1, outer);
+        if outer / min_slabs >= 2 {
+            if inner == 1 {
+                crate::task_runtime::chunks_mut(dst, 1, min_slabs, |o, out_slot| {
+                    let base = o * red;
+                    out_slot[0].write(reduce_last_axis_slice_f64(op, &src[base..base + red]));
+                });
+            } else {
+                crate::task_runtime::chunks_mut(dst, inner, min_slabs, |o, out_row| {
+                    let base = o * slab_elems;
+                    reduce_slab_inner_f64(op, &src[base..base + slab_elems], out_row, red, inner);
+                });
+            }
+            return;
+        }
+    }
+
+    if inner == 1 {
+        for (slot, chunk) in dst.iter_mut().zip(src.chunks_exact(red)) {
+            slot.write(reduce_last_axis_slice_f64(op, chunk));
+        }
+    } else {
+        for (o, out_row) in dst.chunks_exact_mut(inner).enumerate() {
+            let base = o * slab_elems;
+            reduce_slab_inner_f64(op, &src[base..base + slab_elems], out_row, red, inner);
+        }
+    }
+}
+
+/// Executes a contiguous `[outer, red, inner]` native `Float64` reduction,
+/// borrowing contiguous inputs zero-copy and writing directly into disjoint
+/// uninitialized `Float64` outputs without allocating intermediate buffers.
+pub(super) fn execute_contiguous_f64(
+    op_name: &str,
+    op: ContiguousReduceOp,
+    input: &TensorView,
+    output: &mut TensorMut,
+    outer: usize,
+    red: usize,
+    inner: usize,
+    kept_count: usize,
+) -> Result<()> {
+    validate_host_output(op_name, output)?;
+    let x = to_dense_borrowed::<f64>(op_name, input)?;
+    if output_direct_write_eligible_typed::<f64>(output, kept_count, &[slice_byte_range(&x)]) {
+        // SAFETY: `output_direct_write_eligible_typed::<f64>` verified a contiguous,
+        // aligned, host-accessible Float64 buffer of `kept_count` elements disjoint
+        // from `x`. Writing through `&mut [MaybeUninit<f64>]` stays sound on uninit outputs.
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(output.data_ptr_mut::<MaybeUninit<f64>>(), kept_count)
+        };
+        reduce_contiguous_f64_uninit(op, &x, dst, outer, red, inner);
+        return Ok(());
+    }
+    let mut out = vec![0.0f64; kept_count];
+    let len = out.len();
+    // SAFETY: `MaybeUninit<f64>` is `repr(transparent)` over `f64`, and
+    // `reduce_contiguous_f64_uninit` writes every slot.
+    let dst =
+        unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<MaybeUninit<f64>>(), len) };
+    reduce_contiguous_f64_uninit(op, &x, dst, outer, red, inner);
+    drop(x);
+    write_dense::<f64>(output, &out)
+}
+
 /// The reduction to apply over the selected axes.
 #[derive(Clone, Copy)]
 enum ReduceOp {
@@ -1328,12 +1658,7 @@ impl Kernel for ReduceKernel {
         {
             return self.execute_integer(inputs, &mut outputs[0]);
         }
-        if inputs[0].dtype == DataType::Float64
-            && matches!(
-                self.op,
-                ReduceOp::Sum | ReduceOp::LogSum | ReduceOp::LogSumExp
-            )
-        {
+        if inputs[0].dtype == DataType::Float64 {
             return self.execute_f64(inputs, &mut outputs[0]);
         }
         let in_shape = inputs[0].shape;
@@ -1475,11 +1800,41 @@ impl ReduceKernel {
             crate::strided::validate_host_storage::<f64>(self.op.name(), "X", &inputs[0])?;
             return write_dense::<f64>(output, &[]);
         }
-        let x = to_dense::<f64>(&inputs[0])?;
+        if in_len > 0
+            && let Some((outer, red, inner)) = contiguous_reduce_geometry(in_shape, &reduce, in_len)
+        {
+            let _ = self.keepdims;
+            return execute_contiguous_f64(
+                self.op.name(),
+                self.op.as_contiguous(),
+                &inputs[0],
+                output,
+                outer,
+                red,
+                inner,
+                kept_count,
+            );
+        }
+        let x = to_dense_borrowed::<f64>(self.op.name(), &inputs[0])?;
         let in_strides = compute_contiguous_strides(in_shape)?;
         let kept_strides = compute_contiguous_strides(&kept_shape)?;
-        let mut acc = vec![0.0f64; kept_count];
-        let mut logsumexp_max = vec![f64::NEG_INFINITY; kept_count];
+        let init_val = match self.op {
+            ReduceOp::Sum
+            | ReduceOp::SumSquare
+            | ReduceOp::L1
+            | ReduceOp::L2
+            | ReduceOp::LogSum
+            | ReduceOp::LogSumExp => 0.0f64,
+            ReduceOp::Prod => 1.0f64,
+            ReduceOp::Max => f64::NEG_INFINITY,
+            ReduceOp::Min => f64::INFINITY,
+        };
+        let mut acc = vec![init_val; kept_count];
+        let mut logsumexp_max = if matches!(self.op, ReduceOp::LogSumExp) {
+            vec![f64::NEG_INFINITY; kept_count]
+        } else {
+            Vec::new()
+        };
 
         if in_len > 0 {
             let mut index = vec![0; rank];
@@ -1495,25 +1850,35 @@ impl ReduceKernel {
                     }
                 }
                 let value = x[input_offset];
-                if matches!(self.op, ReduceOp::LogSumExp) {
-                    let max = logsumexp_max[output_offset];
-                    if value.is_nan() || max.is_nan() {
-                        logsumexp_max[output_offset] = f64::NAN;
-                        acc[output_offset] = f64::NAN;
-                    } else if max == f64::NEG_INFINITY {
-                        acc[output_offset] = 1.0;
-                        logsumexp_max[output_offset] = value;
-                    } else if max == f64::INFINITY {
-                        // Any group containing +inf reduces to +inf without
-                        // evaluating the indeterminate expression inf - inf.
-                    } else if value > max {
-                        acc[output_offset] = acc[output_offset] * (max - value).exp() + 1.0;
-                        logsumexp_max[output_offset] = value;
-                    } else {
-                        acc[output_offset] += (value - max).exp();
+                match self.op {
+                    ReduceOp::LogSumExp => {
+                        let max = logsumexp_max[output_offset];
+                        if value.is_nan() || max.is_nan() {
+                            logsumexp_max[output_offset] = f64::NAN;
+                            acc[output_offset] = f64::NAN;
+                        } else if max == f64::NEG_INFINITY {
+                            acc[output_offset] = 1.0;
+                            logsumexp_max[output_offset] = value;
+                        } else if max == f64::INFINITY {
+                            // Any group containing +inf reduces to +inf without
+                            // evaluating the indeterminate expression inf - inf.
+                        } else if value > max {
+                            acc[output_offset] = acc[output_offset] * (max - value).exp() + 1.0;
+                            logsumexp_max[output_offset] = value;
+                        } else {
+                            acc[output_offset] += (value - max).exp();
+                        }
                     }
-                } else {
-                    acc[output_offset] += value;
+                    ReduceOp::Sum | ReduceOp::LogSum => acc[output_offset] += value,
+                    ReduceOp::Prod => acc[output_offset] *= value,
+                    ReduceOp::SumSquare | ReduceOp::L2 => acc[output_offset] += value * value,
+                    ReduceOp::L1 => acc[output_offset] += value.abs(),
+                    ReduceOp::Max => {
+                        acc[output_offset] = max_f64_nan_prop(acc[output_offset], value)
+                    }
+                    ReduceOp::Min => {
+                        acc[output_offset] = min_f64_nan_prop(acc[output_offset], value)
+                    }
                 }
                 if !next_index(in_shape, &mut index) {
                     break;
@@ -1529,6 +1894,7 @@ impl ReduceKernel {
                 .map(|(&sum, &max)| max + sum.ln())
                 .collect(),
             ReduceOp::LogSum => acc.iter().take(kept_count).map(|&sum| sum.ln()).collect(),
+            ReduceOp::L2 => acc.iter().take(kept_count).map(|&sum| sum.sqrt()).collect(),
             _ => {
                 acc.truncate(kept_count);
                 acc
@@ -2603,5 +2969,89 @@ mod tests {
             err.to_string().contains("Int64 or Int32"),
             "empty integer reduction must reject Float32 output: {err}"
         );
+    }
+
+    #[test]
+    fn float64_reduce_max_min_l1_l2_prod_preserve_sub_f32_range() {
+        // Values below f32::MIN_POSITIVE (~1.17e-38) must not underflow to 0.0 in Float64!
+        let x = Owned::f64(&[2], &[2e-60, -1e-61]);
+        let mut out = Owned::zeros(DataType::Float64, &[1]);
+
+        run_attr(ReduceOp::Max, Some(vec![0]), &x, &mut out);
+        assert_eq!(out.to_f64(), vec![2e-60]);
+
+        run_attr(ReduceOp::Min, Some(vec![0]), &x, &mut out);
+        assert_eq!(out.to_f64(), vec![-1e-61]);
+
+        run_attr(ReduceOp::L1, Some(vec![0]), &x, &mut out);
+        assert!((out.to_f64()[0] - 2.1e-60).abs() < 1e-74);
+
+        run_attr(ReduceOp::L2, Some(vec![0]), &x, &mut out);
+        let exp_l2 = (4e-120_f64 + 1e-122_f64).sqrt();
+        assert!((out.to_f64()[0] - exp_l2).abs() < 1e-74);
+
+        run_attr(ReduceOp::Prod, Some(vec![0]), &x, &mut out);
+        assert!((out.to_f64()[0] - (-2e-121)).abs() < 1e-135);
+
+        // NaN propagation in Float64 Max / Min
+        let x_nan = Owned::f64(&[2], &[2e-60, f64::NAN]);
+        run_attr(ReduceOp::Max, Some(vec![0]), &x_nan, &mut out);
+        assert!(out.to_f64()[0].is_nan());
+        run_attr(ReduceOp::Min, Some(vec![0]), &x_nan, &mut out);
+        assert!(out.to_f64()[0].is_nan());
+
+        // Multi-slab inner > 1 Float64 fast path + uninit output + LogSumExp overflow guard.
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
+        use std::mem::MaybeUninit;
+
+        let data: Vec<f64> = vec![
+            1e-60, 2e-60, -0.0, 500.0, // slab 0, r=0
+            3e-60, -4e-60, -0.0, 500.0, // slab 0, r=1
+            -1e-60, 5e-60, 0.0, -500.0, // slab 1, r=0
+            2e-60, -1e-60, -0.0, -500.0, // slab 1, r=1
+        ];
+        let mut uninit = [MaybeUninit::<f64>::uninit(); 8];
+        let iv = TensorView::new(
+            DevicePtr(data.as_ptr().cast()),
+            DataType::Float64,
+            &[2, 2, 4],
+            &[8, 4, 1],
+            DeviceId::cpu(),
+        );
+        let ov = TensorMut::new(
+            DevicePtrMut(uninit.as_mut_ptr().cast()),
+            DataType::Float64,
+            &[2, 1, 4],
+            &[4, 4, 1],
+            DeviceId::cpu(),
+        );
+        ReduceKernel {
+            op: ReduceOp::Sum,
+            axes_attr: Some(vec![1]),
+            keepdims: true,
+            noop_with_empty_axes: false,
+        }
+        .execute(&[iv], &mut [ov])
+        .unwrap();
+        let got: Vec<f64> = uninit
+            .into_iter()
+            .map(|s| unsafe { s.assume_init() })
+            .collect();
+        assert_eq!(got[0], 4e-60);
+        assert_eq!(got[1], -2e-60);
+        assert_eq!(got[2].to_bits(), 0.0f64.to_bits());
+        assert_eq!(got[3], 1000.0);
+        assert_eq!(got[4], 1e-60);
+        assert_eq!(got[5], 4e-60);
+        assert_eq!(got[6].to_bits(), 0.0f64.to_bits());
+        assert_eq!(got[7], -1000.0);
+
+        let mut lse_out = Owned::zeros(DataType::Float64, &[2, 1, 4]);
+        let lse_in = Owned::f64(&[2, 2, 4], &data);
+        run_attr(ReduceOp::LogSumExp, Some(vec![1]), &lse_in, &mut lse_out);
+        let lse = lse_out.to_f64();
+        assert!((lse[3] - (500.0 + 2.0f64.ln())).abs() < 1e-12);
+        assert!((lse[7] - (-500.0 + 2.0f64.ln())).abs() < 1e-12);
     }
 }

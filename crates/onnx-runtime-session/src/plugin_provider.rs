@@ -899,12 +899,16 @@ impl PluginFusionCostModel {
             .filter(|&&value_id| is_runtime_input(graph, value_id))
             .count();
         let constant_foldable = runtime_input_count == 0;
-        let all_boundary_inputs_on_plugin = claim.input_values.iter().all(|&value_id| {
-            graph
-                .value(value_id)
-                .device
-                .is_some_and(|device| device.device_type == self.plugin_device)
-        });
+        let all_boundary_inputs_on_plugin = claim
+            .input_values
+            .iter()
+            .filter(|&&value_id| is_runtime_input(graph, value_id))
+            .all(|&value_id| {
+                graph
+                    .value(value_id)
+                    .device
+                    .is_some_and(|device| device.device_type == self.plugin_device)
+            });
         let boundary_bytes = boundary_bytes(graph, claim);
         let boundary_kib = boundary_bytes.map(|bytes| bytes.div_ceil(1024) as i64);
         let byte_score = boundary_kib
@@ -1269,6 +1273,7 @@ fn boundary_bytes(graph: &Graph, claim: &onnx_runtime_ep_api::abi::SubgraphClaim
     claim
         .input_values
         .iter()
+        .filter(|&&value_id| is_runtime_input(graph, value_id))
         .chain(claim.output_values.iter())
         .try_fold(0u64, |total, &value_id| {
             let value = graph.value(value_id);
@@ -2201,6 +2206,48 @@ mod domain_tests {
         assert!(
             estimate.net_score >= 0,
             "runtime-dependent work carries enough metadata-estimated benefit to fuse by default"
+        );
+    }
+
+    #[test]
+    fn cost_model_excludes_constant_initializers_from_boundary_transfer_penalty() {
+        let mut graph = Graph::new();
+        let input = graph.create_value(DataType::Float32, static_shape([1, 8]));
+        graph.add_input(input);
+        // Large constant weight initializer (4 MiB) that stays resident on the
+        // plugin device once compiled, not transferred per invocation.
+        let weight = graph.create_value(DataType::Float32, static_shape([1024, 1024]));
+        graph.set_initializer(
+            weight,
+            onnx_runtime_ir::WeightRef::Inline(Arc::new(onnx_runtime_ir::TensorData::from_raw(
+                DataType::Float32,
+                vec![1024, 1024],
+                vec![0u8; 4 * 1024 * 1024],
+            ))),
+        );
+        let output = graph.create_value(DataType::Float32, static_shape([1, 8]));
+        let node = graph.insert_node(Node::new(
+            NodeId(0),
+            "MatMul",
+            vec![Some(input), Some(weight)],
+            vec![output],
+        ));
+        let claim = claim(vec![node], vec![input, weight], vec![output]);
+
+        let estimate = PluginFusionCostModel {
+            plugin_device: DeviceType::Mlx,
+        }
+        .estimate(&graph, &claim);
+
+        assert_eq!(
+            estimate.boundary_bytes,
+            Some(64),
+            "constant initializers must not inflate per-run boundary_bytes"
+        );
+        assert!(
+            estimate.net_score >= 0,
+            "weight-bearing static-shape partition must not be rejected by initializer size, got net_score={}",
+            estimate.net_score
         );
     }
 

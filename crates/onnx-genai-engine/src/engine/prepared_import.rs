@@ -22,6 +22,59 @@ pub(super) fn hash_compiler_source(hash: &mut sha2::Sha256, label: &str, bytes: 
     hash.update(&bytes[start..]);
 }
 
+/// Hash every Mobius compiler, `pkg.gguf` IR function, and GGUF vocabulary /
+/// tokenizer source shared across all direct GGUF preparation paths (decoder,
+/// decision, and embedding) so no prepared workflow identity can drift.
+#[cfg(feature = "native-backend")]
+pub(super) fn hash_gguf_shared_compiler_sources(hash: &mut sha2::Sha256) {
+    for (label, bytes) in onnx_genai_mobius::gguf::compiler_source_inputs()
+        .into_iter()
+        .chain(onnx_genai_mobius::compiler_source_inputs())
+    {
+        hash_compiler_source(hash, label, bytes);
+    }
+    for (label, bytes) in [
+        (
+            "ir/gguf_functions.rs",
+            include_bytes!("../../../onnx-runtime-ir/src/gguf_functions.rs").as_slice(),
+        ),
+        (
+            "model-io/gguf_vocabulary.rs",
+            include_bytes!("../../../onnx-genai-model-io/src/gguf_vocabulary.rs"),
+        ),
+        (
+            "model-io/gguf_byte_bpe.rs",
+            include_bytes!("../../../onnx-genai-model-io/src/gguf_byte_bpe.rs"),
+        ),
+        (
+            "model-io/gguf_token_attributes.rs",
+            include_bytes!("../../../onnx-genai-model-io/src/gguf_token_attributes.rs"),
+        ),
+        (
+            "model-io/gguf_sentencepiece_asset.rs",
+            include_bytes!("../../../onnx-genai-model-io/src/gguf_sentencepiece_asset.rs"),
+        ),
+        (
+            "model-io/gguf_sentencepiece.rs",
+            include_bytes!("../../../onnx-genai-model-io/src/gguf_sentencepiece.rs"),
+        ),
+        (
+            "model-io/tokenizer_model.rs",
+            include_bytes!("../../../onnx-genai-model-io/src/tokenizer_model.rs"),
+        ),
+    ] {
+        hash_compiler_source(hash, label, bytes);
+    }
+}
+
+#[cfg(feature = "native-backend")]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PreparedAudioGeometry {
+    pub(super) max_context: usize,
+    pub(super) sample_rate: u32,
+    pub(super) hop_length: usize,
+    pub(super) total_frame_stride: usize,
+}
 /// Concrete public media edges declared by a prepared paired graph product.
 #[derive(Debug, Clone, Copy)]
 pub struct ImageInputContract {
@@ -116,7 +169,8 @@ impl PreparedModel {
                 && imported.paired_workflow.is_none()
                 && imported.companion_sources.is_empty()
                 && imported.config_sources.is_empty()
-                && imported.image_geometry.is_none(),
+                && imported.image_geometry.is_none()
+                && imported.audio_geometry.is_none(),
             "fixed-capacity Host growth requires a Native CPU token-only GGUF without adapters, companion inputs, or custom model configuration; retain the ordinary decoder for this source"
         );
         ensure!(
@@ -256,6 +310,19 @@ impl PreparedModel {
         }
         None
     }
+    pub(crate) fn has_prepared_audio_span(&self) -> bool {
+        #[cfg(feature = "native-backend")]
+        {
+            self.import()
+                .and_then(|imported| imported.audio_geometry)
+                .is_some()
+        }
+        #[cfg(not(feature = "native-backend"))]
+        {
+            false
+        }
+    }
+
     pub fn image_input_contract(&self) -> Option<ImageInputContract> {
         #[cfg(feature = "native-backend")]
         if let Some((feature_positions, context_limit)) = self
@@ -595,6 +662,7 @@ pub(crate) struct PreparedImport {
     // Later workers compare known paths without reopening a replaced/unlinked file.
     pub(super) companion_selection: Option<crate::GgufSourceSelection>,
     pub(super) image_geometry: Option<(usize, usize)>,
+    pub(super) audio_geometry: Option<PreparedAudioGeometry>,
     kv_storage: super::ImportedKvStorage,
     pub(super) source_context: usize,
     pub(super) effective_context: usize,
@@ -968,6 +1036,82 @@ impl PreparedImport {
                 config_sources,
                 companion_selection: None,
                 image_geometry: None,
+                audio_geometry: None,
+                adapter_product: None,
+                directory,
+                metadata,
+                tokenizer,
+                chat_template,
+                sources: ordered_sources,
+                build_options: options,
+                onnx_load_limits: config.onnx_load_limits,
+                keyed_files,
+                planning,
+                mapping,
+                identity,
+                kv_storage: policy.kv_storage,
+                source_context,
+                effective_context,
+                exported_tap_layers: Vec::new(),
+                device,
+                graph,
+            });
+        }
+        if module.is_non_causal_encoder() && !module.is_masked_diffusion() {
+            ensure!(
+                config.mmproj.is_none() && config.startup_lora.is_empty(),
+                "bare GGUF encoder/embedding import does not combine with mmproj or startup LoRAs; load the encoder GGUF directly"
+            );
+            let ordered_sources: Vec<_> = group
+                .index()
+                .source_order
+                .iter()
+                .map(|&ordinal| sources[ordinal].clone())
+                .collect();
+            let digests: Vec<[u8; 32]> = ordered_sources.iter().map(|s| s.digest()).collect();
+            let source_bytes = ordered_sources.iter().try_fold(0u64, |total, source| {
+                total
+                    .checked_add(source.source().length())
+                    .context("encoder GGUF source group length overflows")
+            })?;
+            let keyed_files = group.keyed_files();
+            let (graph, metadata, workflow, identity, effective_context) =
+                super::prepared_embedding::build_embedding_workflow(
+                    &module,
+                    &tokenizer,
+                    &tokenizer_product.facts,
+                    byte_level,
+                    onnx_genai_mobius::builder::Limits {
+                        max_nodes: options.max_nodes,
+                        max_inline_bytes: options.max_inline_bytes,
+                    },
+                    policy.metadata_bytes,
+                    root,
+                    keyed_files.clone(),
+                    Arc::clone(&mapping),
+                    source_bytes,
+                    &format!(
+                        "cache_dtype={:?}|kv_storage={:?}|ctx={:?}|device={:?}",
+                        options.cache_dtype, policy.kv_storage, options.context_limit, device
+                    ),
+                    &digests,
+                )?;
+            drop(module);
+            drop(group);
+            checkpoint(ModelLoadPhase::ParseMetadata)?;
+            let directory = ModelDirectory {
+                root: root.to_path_buf(),
+                model_path: source.source().path().to_path_buf(),
+                tokenizer_asset: asset,
+                metadata_path: None,
+            };
+            return Ok(Self {
+                paired_workflow: Some(Arc::new(workflow)),
+                companion_sources: Vec::new(),
+                config_sources,
+                companion_selection: None,
+                image_geometry: None,
+                audio_geometry: None,
                 adapter_product: None,
                 directory,
                 metadata,
@@ -1194,45 +1338,7 @@ impl PreparedImport {
             Some(product)
         };
         let mut hash = Sha256::new();
-        for (label, bytes) in gguf::compiler_source_inputs()
-            .into_iter()
-            .chain(onnx_genai_mobius::compiler_source_inputs())
-        {
-            hash_compiler_source(&mut hash, label, bytes);
-        }
-        hash_compiler_source(
-            &mut hash,
-            "ir/gguf_functions.rs",
-            include_bytes!("../../../onnx-runtime-ir/src/gguf_functions.rs"),
-        );
-        // Both raw GGUF vocabularies and embedded Hugging Face JSON paths invoke
-        // `gguf_vocabulary` + token-attribute/SentencePiece helpers (e.g.
-        // `generation_facts_for_json`), so always hash all three sources.
-        hash_compiler_source(
-            &mut hash,
-            "model-io/gguf_vocabulary.rs",
-            include_bytes!("../../../onnx-genai-model-io/src/gguf_vocabulary.rs"),
-        );
-        hash_compiler_source(
-            &mut hash,
-            "model-io/gguf_token_attributes.rs",
-            include_bytes!("../../../onnx-genai-model-io/src/gguf_token_attributes.rs"),
-        );
-        hash_compiler_source(
-            &mut hash,
-            "model-io/gguf_sentencepiece_asset.rs",
-            include_bytes!("../../../onnx-genai-model-io/src/gguf_sentencepiece_asset.rs"),
-        );
-        hash_compiler_source(
-            &mut hash,
-            "model-io/gguf_sentencepiece.rs",
-            include_bytes!("../../../onnx-genai-model-io/src/gguf_sentencepiece.rs"),
-        );
-        hash_compiler_source(
-            &mut hash,
-            "model-io/tokenizer_model.rs",
-            include_bytes!("../../../onnx-genai-model-io/src/tokenizer_model.rs"),
-        );
+        hash_gguf_shared_compiler_sources(&mut hash);
         if let Some(product) = &adapter_product {
             crate::state_identity::part(&mut hash, product.identity());
             hash_compiler_source(
@@ -1293,6 +1399,7 @@ impl PreparedImport {
                 .map(crate::GgufSourceSelection::absolute)
                 .transpose()?,
             image_geometry: None,
+            audio_geometry: None,
             adapter_product,
             directory,
             metadata,
@@ -1323,6 +1430,24 @@ impl PreparedImport {
                     config,
                     control,
                 )?,
+                gguf::MmprojFrontend::Audio => super::prepared_image::attach_audio(
+                    &mut imported,
+                    product,
+                    metadata_document,
+                    &group,
+                    config,
+                    control,
+                )?,
+                gguf::MmprojFrontend::VisionAndAudio => {
+                    super::prepared_image::attach_vision_and_audio(
+                        &mut imported,
+                        product,
+                        metadata_document,
+                        &group,
+                        config,
+                        control,
+                    )?
+                }
                 gguf::MmprojFrontend::RealtimeAudio => super::prepared_audio::attach(
                     &mut imported,
                     product,

@@ -301,6 +301,108 @@ impl<'a> Rotary<'a> {
         })
     }
 
+    pub(crate) fn accepts_graph_node(node: &Node, opset: u64) -> bool {
+        node.is_default_domain()
+            && node.op_type == "RotaryEmbedding"
+            && opset >= 23
+            && node.overload.is_empty()
+            && !node.has_runtime_artifact()
+            && matches!(node.outputs(), [Some(_)])
+            // Decline 4-input indexed RotaryEmbedding until whole-graph
+            // lowering validates full 64-bit position_ids bounds before dispatch.
+            && matches!(
+                node.inputs(),
+                [Some(_), Some(_), Some(_)] | [Some(_), Some(_), Some(_), None]
+            )
+    }
+
+    pub(crate) fn emit_graph(
+        builder: &mut crate::drift::builder::Builder,
+        node: &Node,
+        opset: u64,
+        inputs: &[crate::drift::builder::Value],
+        shapes: &'a [Vec<usize>],
+        dtypes: &[DataType],
+    ) -> Result<crate::drift::builder::Value> {
+        use crate::drift::builder::{Scalar, Tensor};
+        let spec = Self::parse(node, opset, shapes).ok_or_else(|| {
+            EpError::KernelFailed(
+                "whole-graph RotaryEmbedding signature or shapes unsupported".into(),
+            )
+        })?;
+        if !spec.supports(dtypes) {
+            return Err(EpError::KernelFailed(
+                "whole-graph RotaryEmbedding requires FP32 activation/caches and INT64 positions"
+                    .into(),
+            ));
+        }
+        let [batch, sequence, heads, width, rotary, cache_rows, flags, ..] = spec.geometry;
+        let indexed = flags & 4 != 0;
+        let tokens = batch * sequence;
+        let flat_shape = [1, 1, tokens * heads, width];
+        let cache_shape = [1, 1, cache_rows, rotary / 2];
+
+        let activation = builder.reshape(&inputs[0], flat_shape)?;
+        let cosine = builder.reshape(&inputs[spec.cos], cache_shape)?;
+        let sine = builder.reshape(&inputs[spec.sin], cache_shape)?;
+        let pos_buf = if let Some(pos_slot) = spec.position {
+            let pos_val = inputs.get(pos_slot).ok_or_else(|| {
+                EpError::KernelFailed("whole-graph RotaryEmbedding missing position input".into())
+            })?;
+            Some(builder.reshape(pos_val, [1, 1, 1, tokens * 2])?)
+        } else {
+            None
+        };
+
+        let token = if flags & 1 != 0 {
+            "int token = (row / (args.sequence * args.heads)) * args.sequence + row % args.sequence;\n"
+        } else {
+            "int token = row / args.heads;\n"
+        };
+        let pos_lookup = format!(
+            "  int pos_word = token * 2;\n  int4 pos_vec = args.position.Read(0, 0, pos_word / 4, 0);\n  token = clamp(pos_vec[pos_word % 4], 0, {});\n",
+            (cache_rows - 1).max(0)
+        );
+        let mut parts: Vec<&str> = vec![START, token];
+        if indexed {
+            parts.push(&pos_lookup);
+        }
+        parts.extend([ROTATE, READ_PARTNER, FP32_START, FP32_ARITHMETIC, FINISH]);
+        let mut code = parts.concat();
+        for (name, value) in [
+            ("sequence", sequence),
+            ("heads", heads),
+            ("rotary", rotary),
+            ("interleaved", i32::from(flags & 2 != 0)),
+        ] {
+            code = code.replace(&format!("args.{name}"), &value.to_string());
+        }
+        let mut sh_ins: Vec<(&std::ffi::CStr, &crate::drift::builder::Value)> = vec![
+            (c"src", &activation),
+            (c"cosine", &cosine),
+            (c"sine", &sine),
+        ];
+        if let Some(pos) = pos_buf.as_ref() {
+            sh_ins.push((c"position", pos));
+        }
+        // SAFETY: all tensor coordinates and clamped position indices stay strictly within declared shapes.
+        let out = unsafe {
+            builder.shader(
+                &code,
+                &sh_ins,
+                &[(c"output", Tensor::new(flat_shape, Scalar::F32)?)],
+                None,
+                None,
+            )
+        }?;
+        let orig_shape = inputs[0].shape();
+        if out[0].shape() == orig_shape {
+            Ok(out[0].clone())
+        } else {
+            builder.reshape(&out[0], orig_shape)
+        }
+    }
+
     pub(super) fn supports(&self, types: &[DataType]) -> bool {
         [0, self.cos, self.sin]
             .into_iter()

@@ -728,22 +728,50 @@ impl WorkflowRuntime {
                 } else {
                     anyhow::bail!("workflow branch has no case '{key}' and no default");
                 };
-                let mut device_values = Vec::new();
-                for (name, value) in values.iter() {
-                    if !value.is_host_resident()? {
-                        device_values.push(name.clone());
+                // Run the selected branch directly on `values` with selective
+                // scoping instead of deep-cloning the entire tensor map (which
+                // would copy untouched KV caches on every nested branch).
+                let mut written_keys: HashSet<String> = HashSet::new();
+                collect_branch_written_keys(
+                    selected,
+                    &self.backend.execution_islands,
+                    &mut written_keys,
+                );
+                for output in workflow_emitted_outputs(selected) {
+                    if let Some(rows) = telemetry.row_outputs.get(&output) {
+                        for row_output in rows {
+                            written_keys.insert(row_output.clone());
+                        }
                     }
                 }
-                for name in device_values {
-                    self.materialize_workflow_value(values, &name)?;
+                let pre_keys: HashSet<String> = values.keys().cloned().collect();
+                let mut saved: Vec<(String, Value)> = Vec::new();
+                let mut saved_keys: HashSet<String> = HashSet::new();
+                // Pin outer external values via O(1) alias clones so an
+                // in-place KV consumer inside the branch cannot destructively
+                // mutate a buffer still visible outside this branch.
+                let mut pinned_external: Vec<Value> = Vec::new();
+                for name in &written_keys {
+                    if values.contains_key(name) {
+                        self.materialize_workflow_value(values, name)?;
+                        let value = values
+                            .get(name)
+                            .expect("outer key verified present immediately above");
+                        saved.push((name.clone(), clone_value(value)?));
+                        saved_keys.insert(name.clone());
+                    }
                 }
-                let mut branch_values = clone_pipeline_tensors(values)?;
+                for value in values.values() {
+                    if let Some(alias) = value.try_alias_clone() {
+                        pinned_external.push(alias?);
+                    }
+                }
                 let mut branch_state_refs = final_state_refs.clone();
                 let emit_counts_before = emit_counts.clone();
-                self.run_workflow_node(
+                let branch_result = self.run_workflow_node(
                     selected,
                     workflow,
-                    &mut branch_values,
+                    values,
                     symbols,
                     dynamic_symbols,
                     workflow_request_count,
@@ -753,18 +781,27 @@ impl WorkflowRuntime {
                     publication_journal,
                     telemetry,
                     host,
-                )?;
+                );
+                if let Err(err) = branch_result {
+                    drop(pinned_external);
+                    values.retain(|k, _| pre_keys.contains(k));
+                    for (k, v) in saved {
+                        values.insert(k, v);
+                    }
+                    return Err(err);
+                }
 
                 // Emits are explicit side effects at the package boundary, so selected-branch
                 // output values and event records survive even though ordinary case SSA does not.
+                let mut emitted_keys: HashSet<String> = HashSet::new();
                 for output in workflow_emitted_outputs(selected) {
-                    if let Some(value) = branch_values.get(&output) {
-                        values.insert(output.clone(), clone_value(value)?);
+                    if values.contains_key(&output) {
+                        emitted_keys.insert(output.clone());
                     }
                     if let Some(rows) = telemetry.row_outputs.get(&output) {
                         for row_output in rows {
-                            if let Some(value) = branch_values.get(row_output) {
-                                values.insert(row_output.clone(), clone_value(value)?);
+                            if values.contains_key(row_output) {
+                                emitted_keys.insert(row_output.clone());
                             }
                             let start = emit_counts_before
                                 .get(row_output)
@@ -773,8 +810,8 @@ impl WorkflowRuntime {
                             let end = emit_counts.get(row_output).copied().unwrap_or_default();
                             for index in start..end {
                                 let event = format!("{row_output}.{index}");
-                                if let Some(value) = branch_values.get(&event) {
-                                    values.insert(event, clone_value(value)?);
+                                if values.contains_key(&event) {
+                                    emitted_keys.insert(event);
                                 }
                             }
                         }
@@ -783,8 +820,8 @@ impl WorkflowRuntime {
                     let end = emit_counts.get(&output).copied().unwrap_or_default();
                     for index in start..end {
                         let event = format!("{output}.{index}");
-                        if let Some(value) = branch_values.get(&event) {
-                            values.insert(event, clone_value(value)?);
+                        if values.contains_key(&event) {
+                            emitted_keys.insert(event);
                         }
                     }
                 }
@@ -806,26 +843,50 @@ impl WorkflowRuntime {
                     *source_uses.entry(source).or_default() += 1;
                     phi_sources.push((output, source));
                 }
+                let mut resolved_phis: Vec<(&String, &str, Option<Value>)> =
+                    Vec::with_capacity(phi_sources.len());
                 for (output, source) in phi_sources {
                     let remaining = source_uses.get_mut(source).expect("counted above");
                     *remaining -= 1;
-                    let moved = if *remaining == 0 {
-                        branch_values.remove(source).with_context(|| {
+                    let keep_in_place = *remaining == 0
+                        && source == output.as_str()
+                        && pre_keys.contains(source)
+                        && !saved_keys.contains(source)
+                        && values.contains_key(source);
+                    let moved = if keep_in_place {
+                        None
+                    } else if *remaining == 0
+                        && !pre_keys.contains(source)
+                        && !emitted_keys.contains(source)
+                    {
+                        Some(values.remove(source).with_context(|| {
                             format!(
                                 "workflow branch output '{output}' selected unavailable value \
                                  '{source}'"
                             )
-                        })?
+                        })?)
                     } else {
-                        let value = branch_values.get(source).with_context(|| {
+                        let value = values.get(source).with_context(|| {
                             format!(
                                 "workflow branch output '{output}' selected unavailable value \
                                  '{source}'"
                             )
                         })?;
-                        clone_value(value)?
+                        Some(clone_value(value)?)
                     };
-                    values.insert(output.clone(), moved);
+                    resolved_phis.push((output, source, moved));
+                }
+                drop(pinned_external);
+                values.retain(|k, _| pre_keys.contains(k) || emitted_keys.contains(k));
+                for (k, v) in saved {
+                    if !emitted_keys.contains(&k) {
+                        values.insert(k, v);
+                    }
+                }
+                for (output, source, moved) in resolved_phis {
+                    if let Some(moved) = moved {
+                        values.insert(output.clone(), moved);
+                    }
                     telemetry.execution.alias(source, output);
                     for (cell, state_ref) in &branch_state_refs {
                         if state_ref == source {
@@ -1076,6 +1137,7 @@ impl WorkflowRuntime {
                         "workflow transfer to {device:?} requires a device allocator contract"
                     );
                 }
+                self.materialize_workflow_value(values, input)?;
                 let tensor = values
                     .get(input)
                     .with_context(|| format!("workflow transfer value '{input}' is unavailable"))?;
@@ -2647,7 +2709,13 @@ impl WorkflowRuntime {
                         input
                             .default
                             .as_ref()
-                            .map(|value| workflow_literal_value(value, &input.contract))
+                            .map(|value| {
+                                workflow_cached_literal_value(
+                                    &self.worker.cached_scalar_literals,
+                                    value,
+                                    &input.contract,
+                                )
+                            })
                             .transpose()?
                     }
                     WorkflowInputSource::Application { .. } => {
@@ -2657,7 +2725,13 @@ impl WorkflowRuntime {
                         input
                             .default
                             .as_ref()
-                            .map(|value| workflow_literal_value(value, &input.contract))
+                            .map(|value| {
+                                workflow_cached_literal_value(
+                                    &self.worker.cached_scalar_literals,
+                                    value,
+                                    &input.contract,
+                                )
+                            })
                             .transpose()?
                     }
                     WorkflowInputSource::Artifact { path } => {
@@ -2675,13 +2749,17 @@ impl WorkflowRuntime {
             let value = match (value, serving_controls.get(name)) {
                 (None, Some(role)) => {
                     let seed = role.admission_seed();
-                    let value =
-                        workflow_literal_value(&seed, &input.contract).with_context(|| {
-                            format!(
-                                "failed to seed serving control '{name}' from its declared \
-                                 contract"
-                            )
-                        })?;
+                    let value = workflow_cached_literal_value(
+                        &self.worker.cached_scalar_literals,
+                        &seed,
+                        &input.contract,
+                    )
+                    .with_context(|| {
+                        format!(
+                            "failed to seed serving control '{name}' from its declared \
+                             contract"
+                        )
+                    })?;
                     from_literal.insert(name.clone(), seed);
                     Some(value)
                 }
@@ -2711,5 +2789,70 @@ impl WorkflowRuntime {
             );
         }
         Ok((values, from_literal))
+    }
+}
+
+fn collect_branch_written_keys(
+    node: &WorkflowNode,
+    islands: &[crate::pipeline::islands::ExecutionIsland],
+    written: &mut HashSet<String>,
+) {
+    match node {
+        WorkflowNode::Sequence { nodes } => {
+            for child in nodes {
+                collect_branch_written_keys(child, islands, written);
+            }
+        }
+        WorkflowNode::Invoke { outputs, .. } => {
+            for output in outputs.values() {
+                written.insert(output.clone());
+            }
+        }
+        WorkflowNode::Loop {
+            setup,
+            body,
+            iteration,
+            carried,
+            ..
+        } => {
+            collect_branch_written_keys(setup, islands, written);
+            collect_branch_written_keys(body, islands, written);
+            if let Some(iteration) = iteration {
+                written.insert(iteration.value.clone());
+            }
+            for carry in carried {
+                written.insert(carry.current.clone());
+                written.insert(carry.body_input.clone());
+                written.insert(carry.body_output.clone());
+                written.insert(carry.next.clone());
+            }
+        }
+        WorkflowNode::Branch {
+            cases,
+            default,
+            outputs,
+            ..
+        } => {
+            for case in cases.values() {
+                collect_branch_written_keys(case, islands, written);
+            }
+            if let Some(default) = default {
+                collect_branch_written_keys(default, islands, written);
+            }
+            for output in outputs.keys() {
+                written.insert(output.clone());
+            }
+        }
+        WorkflowNode::Emit { output, .. } => {
+            written.insert(output.clone());
+        }
+        WorkflowNode::Transfer { output, .. } => {
+            written.insert(output.clone());
+        }
+        WorkflowNode::ExecutionIsland { id } => {
+            if let Some(island) = islands.get(*id) {
+                collect_branch_written_keys(island.fallback(), islands, written);
+            }
+        }
     }
 }

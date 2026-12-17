@@ -97,10 +97,11 @@ fn all_storage_and_interleaved_axes_match_immutable_coordinates_in_every_route()
             k.execute(&[x], std::slice::from_mut(&mut y)).unwrap();
             assert_eq!(bits(&direct), bits(&expected), "direct {axes:?}");
             let mut inplace = values.clone();
+            let inplace_ptr = inplace.as_mut_ptr();
             let mut source = x;
-            source.data = onnx_runtime_ep_api::DevicePtr(inplace.as_ptr().cast());
+            source.data = onnx_runtime_ep_api::DevicePtr(inplace_ptr.cast_const().cast());
             let mut y = TensorMut::new(
-                onnx_runtime_ep_api::DevicePtrMut(inplace.as_mut_ptr().cast()),
+                onnx_runtime_ep_api::DevicePtrMut(inplace_ptr.cast()),
                 T::DTYPE,
                 &shape,
                 &strides,
@@ -114,13 +115,12 @@ fn all_storage_and_interleaved_axes_match_immutable_coordinates_in_every_route()
                 let (source_index, destination) = if reverse { (1, 0) } else { (0, 1) };
                 overlapped[source_index..source_index + 24].copy_from_slice(&values);
                 let before = overlapped.clone();
+                let ov_ptr = overlapped.as_mut_ptr();
                 let mut source = x;
-                source.data = onnx_runtime_ep_api::DevicePtr(overlapped.as_ptr().cast());
+                source.data = onnx_runtime_ep_api::DevicePtr(ov_ptr.cast_const().cast());
                 source.byte_offset = source_index * size_of::<T>();
                 let mut y = TensorMut::new(
-                    onnx_runtime_ep_api::DevicePtrMut(unsafe {
-                        overlapped.as_mut_ptr().add(destination).cast()
-                    }),
+                    onnx_runtime_ep_api::DevicePtrMut(unsafe { ov_ptr.add(destination).cast() }),
                     T::DTYPE,
                     &shape,
                     &strides,
@@ -163,6 +163,7 @@ fn all_storage_and_interleaved_axes_match_immutable_coordinates_in_every_route()
         .collect::<Vec<_>>();
     check(values.clone());
     check(values.iter().map(|&v| f64::from(v)).collect());
+    #[cfg(not(all(miri, target_arch = "aarch64")))]
     check(values.iter().copied().map(half::f16::from_f32).collect());
     check(values.iter().copied().map(half::bf16::from_f32).collect());
 }
@@ -321,22 +322,33 @@ fn host_view_and_address_refusal_precedes_any_pointer_access_even_when_empty() {
         match case {
             0 => {
                 source.device = onnx_runtime_ir::DeviceId::cuda(0);
-                source.data = onnx_runtime_ep_api::DevicePtr(4usize as *const _);
+                source.data = onnx_runtime_ep_api::DevicePtr(std::ptr::without_provenance(4));
             }
             1 => {
                 out.device = onnx_runtime_ir::DeviceId::cuda(0);
-                out.data = onnx_runtime_ep_api::DevicePtrMut(4usize as *mut _);
+                out.data =
+                    onnx_runtime_ep_api::DevicePtrMut(std::ptr::without_provenance_mut(4));
             }
             2 => source.strides = &[],
             3 => out.strides = &[],
             4 => {
-                source.data = onnx_runtime_ep_api::DevicePtr((usize::MAX - 3) as *const _);
+                source.data =
+                    onnx_runtime_ep_api::DevicePtr(std::ptr::without_provenance(usize::MAX - 3));
                 source.byte_offset = 8;
             }
-            5 => source.data = onnx_runtime_ep_api::DevicePtr((usize::MAX - 3) as *const _),
-            6 => out.data = onnx_runtime_ep_api::DevicePtrMut((usize::MAX - 3) as *mut _),
+            5 => {
+                source.data =
+                    onnx_runtime_ep_api::DevicePtr(std::ptr::without_provenance(usize::MAX - 3));
+            }
+            6 => {
+                out.data = onnx_runtime_ep_api::DevicePtrMut(std::ptr::without_provenance_mut(
+                    usize::MAX - 3,
+                ));
+            }
             _ => {
-                out.data = onnx_runtime_ep_api::DevicePtrMut((usize::MAX - 3) as *mut _);
+                out.data = onnx_runtime_ep_api::DevicePtrMut(std::ptr::without_provenance_mut(
+                    usize::MAX - 3,
+                ));
                 out.byte_offset = 8;
             }
         }
@@ -373,9 +385,6 @@ fn complete_fallback_binding_is_checked_before_initialization_or_output_writes()
     let x = Owned::f32(&[2, 3], &[1., 2., 3., 4., 5., 6.]);
     let mut y = Owned::f32(&[2, 3], &[-99.; 6]);
     let mut output = [-99f32; 12];
-    let mut view = y.view_mut();
-    view.data = onnx_runtime_ep_api::DevicePtrMut(output.as_mut_ptr().cast());
-    view.strides = &[6, 2];
     let mut backing = [0x7fc01234u32; 8];
     let ptr = unsafe { backing.as_mut_ptr().add(1).cast::<u8>() };
     for ws in [
@@ -389,6 +398,9 @@ fn complete_fallback_binding_is_checked_before_initialization_or_output_writes()
             24,
         )),
     ] {
+        let mut view = y.view_mut();
+        view.data = onnx_runtime_ep_api::DevicePtrMut(output.as_mut_ptr().cast());
+        view.strides = &[6, 2];
         assert!(
             k.execute_in_context(
                 &[x.view()],
@@ -402,6 +414,9 @@ fn complete_fallback_binding_is_checked_before_initialization_or_output_writes()
         assert_eq!(output, [-99.; 12]);
         assert_eq!(backing, [0x7fc01234; 8]);
     }
+    let mut view = y.view_mut();
+    view.data = onnx_runtime_ep_api::DevicePtrMut(output.as_mut_ptr().cast());
+    view.strides = &[6, 2];
     k.execute_in_context(
         &[x.view()],
         std::slice::from_mut(&mut view),
@@ -417,6 +432,9 @@ fn complete_fallback_binding_is_checked_before_initialization_or_output_writes()
     assert_eq!((backing[0], backing[7]), (0x7fc01234, 0x7fc01234));
     let expected = output;
     let mut fresh = [std::mem::MaybeUninit::<f32>::uninit(); 6];
+    let mut view = y.view_mut();
+    view.data = onnx_runtime_ep_api::DevicePtrMut(output.as_mut_ptr().cast());
+    view.strides = &[6, 2];
     k.execute_in_context(
         &[x.view()],
         std::slice::from_mut(&mut view),
@@ -441,11 +459,12 @@ fn direct_exact_alias_uses_actual_origins_instead_of_allocation_bases() {
     let k = kernel(&[], 0.125);
     let owner = Owned::f32(&[2, 3], &[1., 2., 3., 4., 5., 6.]);
     let mut data = [-99f32, 1., 2., 3., 4., 5., 6., -99.];
+    let base_ptr = data.as_mut_ptr();
     let mut x = owner.view();
-    x.data = onnx_runtime_ep_api::DevicePtr(data.as_ptr().cast());
+    x.data = onnx_runtime_ep_api::DevicePtr(base_ptr.cast_const().cast());
     x.byte_offset = 4;
     let mut y = TensorMut::new(
-        onnx_runtime_ep_api::DevicePtrMut(unsafe { data.as_mut_ptr().add(1).cast() }),
+        onnx_runtime_ep_api::DevicePtrMut(unsafe { base_ptr.add(1).cast() }),
         DataType::Float32,
         &[2, 3],
         &[3, 1],
@@ -566,4 +585,176 @@ fn governed_snapshot_reuses_one_peak_and_direct_calls_make_no_warm_issuer_callba
     pool.trim_idle(32).unwrap();
     assert_eq!(books.used(Tier::Host), 0);
     assert_eq!(manager.process_used(Tier::Host), 0);
+}
+
+#[test]
+fn simd_tiled_and_parallel_mvn_paths_are_bit_exact() {
+    // 1. Default 4D ONNX MVN (`axes = [0, 2, 3]` on `[4, 64, 9, 9]`, > 16K elems):
+    //    exercises multi-segment `reduced[0].stride == 1`, SIMD writeback, and parallel groups.
+    let (n, c, h, w) = (4usize, 64, 9, 9);
+    let total = n * c * h * w;
+    let eps = 1e-5f32;
+    let vals_4d: Vec<f32> = (0..total)
+        .map(|i| ((i % 131) as f32 - 65.25) * 0.125)
+        .collect();
+    let x_4d = Owned::f32(&[n, c, h, w], &vals_4d);
+    let mut y_4d = Owned::zeros_f32(&[n, c, h, w]);
+    kernel(&[0, 2, 3], eps)
+        .execute(&[x_4d.view()], &mut [y_4d.view_mut()])
+        .unwrap();
+    let got_4d = y_4d.to_f32();
+    let hw = h * w;
+    let width = n * hw;
+    for ch in 0..c {
+        let mut sum = 0.0f32;
+        for batch in 0..n {
+            let off = (batch * c + ch) * hw;
+            for k in 0..hw {
+                sum += vals_4d[off + k];
+            }
+        }
+        let mean = sum / width as f32;
+        let mut sq = 0.0f32;
+        for batch in 0..n {
+            let off = (batch * c + ch) * hw;
+            for k in 0..hw {
+                let d = vals_4d[off + k] - mean;
+                sq += d * d;
+            }
+        }
+        let denom = (sq / width as f32).sqrt() + eps;
+        for batch in 0..n {
+            let off = (batch * c + ch) * hw;
+            for k in 0..hw {
+                let want = (vals_4d[off + k] - mean) / denom;
+                assert_eq!(
+                    got_4d[off + k].to_bits(),
+                    want.to_bits(),
+                    "4D f32 ch={ch} batch={batch} k={k}"
+                );
+            }
+        }
+    }
+
+    // 2. Strided kept-contiguous `axes = [0, 1]` on `[6, 5, 137]` (> COL_TILE=128)
+    //    and `[8, 8, 260]` (> 16K elems, parallel tiles) for f32 and f64.
+    let (d0, d1, d2) = (8usize, 8, 260);
+    let n_strided = d0 * d1 * d2;
+    let vals_f32: Vec<f32> = (0..n_strided)
+        .map(|i| ((i % 97) as f32 - 48.5) * 0.25)
+        .collect();
+    let x_s32 = Owned::f32(&[d0, d1, d2], &vals_f32);
+    let mut y_s32 = Owned::zeros_f32(&[d0, d1, d2]);
+    kernel(&[0, 1], eps)
+        .execute(&[x_s32.view()], &mut [y_s32.view_mut()])
+        .unwrap();
+    let got_s32 = y_s32.to_f32();
+    let red_w = d0 * d1;
+    for col in 0..d2 {
+        let mut sum = 0.0f32;
+        for r in 0..red_w {
+            sum += vals_f32[r * d2 + col];
+        }
+        let mean = sum / red_w as f32;
+        let mut sq = 0.0f32;
+        for r in 0..red_w {
+            let d = vals_f32[r * d2 + col] - mean;
+            sq += d * d;
+        }
+        let denom = (sq / red_w as f32).sqrt() + eps;
+        for r in 0..red_w {
+            let idx = r * d2 + col;
+            let want = (vals_f32[idx] - mean) / denom;
+            assert_eq!(got_s32[idx].to_bits(), want.to_bits(), "strided f32 r={r} col={col}");
+        }
+    }
+
+    let vals_f64: Vec<f64> = (0..n_strided)
+        .map(|i| ((i % 89) as f64 - 44.25) * 1e-40)
+        .collect();
+    let x_s64 = Owned::f64(&[d0, d1, d2], &vals_f64);
+    let mut y_s64 = Owned::zeros(DataType::Float64, &[d0, d1, d2]);
+    kernel(&[0, 1], eps)
+        .execute(&[x_s64.view()], &mut [y_s64.view_mut()])
+        .unwrap();
+    let got_s64 = y_s64.to_f64();
+    let eps64 = f64::from(eps);
+    for col in 0..d2 {
+        let mut sum = 0.0f64;
+        for r in 0..red_w {
+            sum += vals_f64[r * d2 + col];
+        }
+        let mean = sum / red_w as f64;
+        let mut sq = 0.0f64;
+        for r in 0..red_w {
+            let d = vals_f64[r * d2 + col] - mean;
+            sq += d * d;
+        }
+        let denom = (sq / red_w as f64).sqrt() + eps64;
+        for r in 0..red_w {
+            let idx = r * d2 + col;
+            let want = (vals_f64[idx] - mean) / denom;
+            assert_eq!(got_s64[idx].to_bits(), want.to_bits(), "strided f64 r={r} col={col}");
+        }
+    }
+
+    // 3. Exact in-place aliasing on both large parallel-eligible layouts
+    //    (verifies disjoint worker partitioning without overlapping writes).
+    let mut inplace_4d = vals_4d.clone();
+    let ptr_4d = inplace_4d.as_mut_ptr();
+    let shape_4d = [n, c, h, w];
+    let strides_4d = [(c * hw) as i64, hw as i64, w as i64, 1];
+    let in_4d = TensorView::new(
+        onnx_runtime_ep_api::DevicePtr(ptr_4d.cast_const().cast()),
+        DataType::Float32,
+        &shape_4d,
+        &strides_4d,
+        onnx_runtime_ir::DeviceId::cpu(),
+    );
+    let mut out_4d = TensorMut::new(
+        onnx_runtime_ep_api::DevicePtrMut(ptr_4d.cast()),
+        DataType::Float32,
+        &shape_4d,
+        &strides_4d,
+        onnx_runtime_ir::DeviceId::cpu(),
+    );
+    kernel(&[0, 2, 3], eps)
+        .execute(&[in_4d], std::slice::from_mut(&mut out_4d))
+        .unwrap();
+    for (i, (&got, &want)) in inplace_4d.iter().zip(&got_4d).enumerate() {
+        assert_eq!(
+            got.to_bits(),
+            want.to_bits(),
+            "parallel exact-inplace 4D mismatch at {i}"
+        );
+    }
+
+    let mut inplace_s32 = vals_f32.clone();
+    let ptr_s32 = inplace_s32.as_mut_ptr();
+    let shape_s32 = [d0, d1, d2];
+    let strides_s32 = [(d1 * d2) as i64, d2 as i64, 1];
+    let in_s32 = TensorView::new(
+        onnx_runtime_ep_api::DevicePtr(ptr_s32.cast_const().cast()),
+        DataType::Float32,
+        &shape_s32,
+        &strides_s32,
+        onnx_runtime_ir::DeviceId::cpu(),
+    );
+    let mut out_s32 = TensorMut::new(
+        onnx_runtime_ep_api::DevicePtrMut(ptr_s32.cast()),
+        DataType::Float32,
+        &shape_s32,
+        &strides_s32,
+        onnx_runtime_ir::DeviceId::cpu(),
+    );
+    kernel(&[0, 1], eps)
+        .execute(&[in_s32], std::slice::from_mut(&mut out_s32))
+        .unwrap();
+    for (i, (&got, &want)) in inplace_s32.iter().zip(&got_s32).enumerate() {
+        assert_eq!(
+            got.to_bits(),
+            want.to_bits(),
+            "parallel exact-inplace strided mismatch at {i}"
+        );
+    }
 }

@@ -325,6 +325,7 @@ not yet wired) · **🔬 custom** (needs a fused NVRTC/CUTLASS kernel).
 | `ScatterND` | `` | ✅ | **NVRTC-custom** | f32/f16/bf16/Int64 slice updates with negative index wrapping and ordered assignment/legacy reductions. Opset 29 adds Int32 indices and parallel `mean` including the original data, with exact integer sums and truncation toward zero (`indexing.rs`). |
 | `HannWindow`, `HammingWindow` (v17/v29), `BlackmanWindow` (v17) | `` | ✅ | **NVRTC-custom** | Periodic or symmetric signal windows (including symmetric `size=1 -> 1.0`) generated directly on device in f16/bf16/f32/f64, with `HammingWindow` opset-17 (`25/46`, `21/46`) and opset-29 (`alpha`/`beta`, default `0.54`/`0.46`) semantics matched to the CPU EP (`window.rs`). |
 | `DFT` (v17/v20) | `` | ✅ | **cuFFT + NVRTC pack/unpack** | Native v17 supports f32 full transforms and RFFT; select CPU for v17 IRFFT. Native v20 adds IRFFT, f64/f16/bf16, Int32 or Int64 `dft_length`, and an optional Int64 axis. f16/bf16 compute in f32. Arbitrary signal axes and truncation/zero padding use governed workspace with cached C2C/Z2Z plans. CUDA-graph capture is unsupported (`dft.rs`, `cufft.rs`). |
+| `Det` (v11/v22) | `` | ✅ | **NVRTC-custom + governed workspace** | Batched square matrix determinant for Float16, Float32, Float64, and (opset 22+) BFloat16 using double-precision partial-pivoting LU over step-scoped governed scratch (`det.rs`, `det.cu`). |
 | `NonMaxSuppression` (v10) | `` | ✅ | **NVRTC bounded sort/suppress + DeviceWorkspace** | Static contiguous f32 boxes `[B,N,4]` and scores `[B,C,N]`, with `N <= 256` and `B*C <= 256`. One block per batch/class filters and bitonic-sorts scores deterministically, then performs bounded sequential suppression; a second metadata launch reduces per-group counts. Only the 8-byte selected count crosses D2H before one device materialization launch writes exact Int64 rows. Optional scalar inputs remain device-resident. |
 | `STFT` (v17) | `` | ✅ | **cuFFT + fused NVRTC frame/window pack + unpack** | Contiguous f32 `[batch, signal, 1|2]`, dynamic Int32/Int64 `frame_step` and optional `frame_length`, optional matching f32 window, complete unpadded frames, full spectrum or real-input onesided output. All frames across the signal batch execute in one PlanMany call through DFT's shared 16-entry plan cache and governed workspace. Runtime scalar reads/plan selection deliberately decline CUDA-graph capture (`stft.rs`, `cufft.rs`). |
 | `CenterCropPad` | `` | ✅ | **NVRTC-custom** | Dtype-agnostic fixed-width centered crop/zero-pad over all or selected axes, including negative axes and CPU-matched odd-difference placement (`index_transform.rs`). |
@@ -345,7 +346,7 @@ not yet wired) · **🔬 custom** (needs a fused NVRTC/CUTLASS kernel).
 | `ConvTranspose` | `` | ✅ | **NVRTC-custom** | Standalone: 1-D/2-D/3-D f16/f32/f64 and opset-22+ bf16; explicit pads, SAME_UPPER/SAME_LOWER, VALID, and explicit output shape. ORT plugin: existing v1 registration and 1-D/2-D f16/f32/bf16 subset. |
 | `DeformConv` | `` | ✅ | **NVRTC-custom** | Opsets 19 and 22; fused N-D interpolation and grouped accumulation, with a specialized 2-D kernel. Supports up to 32 spatial axes on contiguous tensors. |
 | `RoiAlign` | `` | ✅ | **NVRTC-custom** | Standalone nxrt only, opsets 10/16/22. Supports f16/f32/f64 (bf16 from opset 22), Int64 batch indices, average/max pooling, and fixed/adaptive sampling. Device-side index validation requires eager execution; the ORT CUDA plugin does not advertise this op. |
-| `linalg_inv`, `linalg_cholesky_ex`, `linalg_solve_triangular`, `linalg_lu_factor_ex`, `linalg_lu_solve`, `linalg_qr`, `linalg_svd`, `linalg_eigh` | `pkg.torch.aten` | ✅ | **NVRTC-custom** | Opset-1 batched linear-algebra kernels for Float16, BFloat16, Float32, and Float64 (f32 opmath for half storage, f64 for f64), matching the IR and CPU EP contracts (`linalg_ops.rs`). |
+| `linalg_inv`, `linalg_cholesky_ex`, `linalg_solve_triangular`, `linalg_lu_factor_ex`, `linalg_lu_solve`, `linalg_qr`, `linalg_svd`, `linalg_eigh` | `pkg.torch.aten` | ✅ | **NVRTC-custom** | Opset-1 batched linear-algebra kernels for real Float16/BFloat16/Float32/Float64 (f32 opmath for half storage, f64 for f64) and `complex=1` packed `[..., 2]` complex64/complex128 (`linalg_ops.rs`, `linalg_ops.cu`). |
 
 <!-- CUDA_COVERAGE_MATRIX_END -->
 
@@ -420,17 +421,65 @@ record what each wave landed and are not a statement about today.
 
 <!-- CUDA_CPU_ONLY_GAPS_START -->
 
-- Deliberately CPU-only: `ai.onnx::RegexFullMatch`, `ai.onnx::StringConcat`,
-  and `ai.onnx::StringSplit`.
-- Open implementation gap: `com.microsoft::FusedAttention`.
-- Deliberate non-gaps: `com.microsoft::MoE` and
-  `com.microsoft::PackedMultiHeadAttention`.
+- Deliberately CPU-only (managed host strings): `ai.onnx::RegexFullMatch`,
+  `ai.onnx::StringConcat`, and `ai.onnx::StringSplit`.
+- Open standard/contrib implementation gaps: `ai.onnx::GRU`, `ai.onnx::LSTM`,
+  `com.microsoft::CDist`, and `com.microsoft::FusedAttention`.
+- Deliberate `com.microsoft` non-gaps: `com.microsoft::Inverse`,
+  `com.microsoft::MoE`, and `com.microsoft::PackedMultiHeadAttention`.
+- Standalone-only CUDA rewrite target (registered in
+  `register_standalone_kernels` on the standalone provider rather than the base
+  `build_cuda_registry` / ORT plugin projection, so it appears in the
+  base-registry difference): `pkg.nxrt._private::SoftmaxFirstRoutedMoE`.
+- CPU-EP private fusion ops (deliberately EP-local; CUDA uses its own fusion
+  and kernel suite such as cuBLASLt, `BlockQuantizedMatMul`,
+  `CausalConvWithState`, `SwiGLU`, `QMoE`, `BlockQuantizedMoE`,
+  `PackedGroupedMatMul`, `GroupQueryAttention`, `PagedAttention`, and
+  `PackedVarlenAttention`):
+  `pkg.nxrt._private::BlockQuantizedMultiMatMul`,
+  `pkg.nxrt._private::BlockQuantizedShortConv`,
+  `pkg.nxrt._private::BlockQuantizedSwiGLU`,
+  `pkg.nxrt._private::PackedMatMul`,
+  `pkg.nxrt._private::TransposedHalfMatMul`,
+  `pkg.nxrt._private::PackedGroupedSwiGLU`,
+  `pkg.nxrt._private::PackedExpertMlp`,
+  `pkg.nxrt._private::QuantizedRoutedMoE`,
+  `pkg.nxrt._private::StorageAttention`, and
+  `nxrt.internal::CompactGroupQueryAttention`.
+- CPU-only GGML-derived compatibility and backward-pass ops registered under
+  `pkg.nxrt._private` (not targeted by the CUDA inference path):
+  `pkg.nxrt._private::ArgMax`, `pkg.nxrt._private::ArgSort`,
+  `pkg.nxrt._private::CountEqual`, `pkg.nxrt._private::CumSum`,
+  `pkg.nxrt._private::Elu`, `pkg.nxrt._private::Expm1`,
+  `pkg.nxrt._private::Gelu`, `pkg.nxrt._private::GeluErf`,
+  `pkg.nxrt._private::GeluQuick`, `pkg.nxrt._private::GetRowsBack`,
+  `pkg.nxrt._private::GgmlPackedAdd`, `pkg.nxrt._private::GgmlPackedCpy`,
+  `pkg.nxrt._private::GroupNorm`, `pkg.nxrt._private::HardSigmoid`,
+  `pkg.nxrt._private::HardSwish`, `pkg.nxrt._private::Im2ColBack`,
+  `pkg.nxrt._private::L2Norm`, `pkg.nxrt._private::Mean`,
+  `pkg.nxrt._private::Norm`, `pkg.nxrt._private::Pool2dBack`,
+  `pkg.nxrt._private::Relu`, `pkg.nxrt._private::RepeatBack`,
+  `pkg.nxrt._private::RmsNorm`, `pkg.nxrt._private::RmsNormBack`,
+  `pkg.nxrt._private::RmsNormMul`, `pkg.nxrt._private::Round`,
+  `pkg.nxrt._private::Sgn`, `pkg.nxrt._private::Sigmoid`,
+  `pkg.nxrt._private::Silu`, `pkg.nxrt._private::Softplus`,
+  `pkg.nxrt._private::Step`, `pkg.nxrt._private::Sum`,
+  `pkg.nxrt._private::SumRows`, `pkg.nxrt._private::TopK`,
+  `pkg.nxrt._private::Trunc`, `pkg.nxrt._private::Upscale`, and
+  `pkg.nxrt._private::Xielu`.
 
 <!-- CUDA_CPU_ONLY_GAPS_END -->
 
-Each is either explained as a deliberate non-gap in this file or is open work
-with a tracking entry. `DFT` was found by the re-measurement described above and
-has since been closed with the cuFFT implementation in `kernels/dft.rs`.
+Each entry above is enforced against `cpu_registry - coverage_matrix` on every
+host (`documented_cpu_only_gap_pairs_match_cpu_registry_minus_coverage_matrix`)
+and against `cpu_registry - build_cuda_registry` on CUDA hosts
+(`cuda_registry_census_is_bidirectional`). Note that `com.microsoft::Inverse`
+is conditionally lowered before EP handoff by `MicrosoftDomainLowering` to
+CUDA-covered `pkg.torch.aten::linalg_inv` under `OptimizationLevel::All` when
+`allow_opset_bump = true`, and remains in `com.microsoft` when optimization is
+`none`/`basic` or opset bumping is disabled (such as single-opset `EPContext`
+export). `DFT` was found by the re-measurement described above and has since
+been closed with the cuFFT implementation in `kernels/dft.rs`.
 
 Issue #67 batch (2026-07-30): a data-driven placement audit over the real target
 decode models (Qwen2.5 0.5b/1.5b/7b, Phi-4-mini, Qwen3.6-27B, Qwen3.5-35B-A3B)
@@ -450,10 +499,12 @@ The decode/transformer-oriented priority set from issue #67 is already covered:
 also already registered and GPU-tested; they require no kernel change in this
 batch.
 
-For `com.microsoft`, `FusedAttention` is the only open CPU-only implementation
-gap. `MoE` and `PackedMultiHeadAttention` are deliberate non-gaps explained
-below. `BiasGelu`, `FastGelu`, and `QuickGelu` are covered by `fused_gelu.rs`.
-CUDA additionally exposes `com.microsoft::Attention`.
+For `com.microsoft`, `FusedAttention` and `CDist` are the open CPU-only
+implementation gaps. `Inverse` (conditionally lowered to
+`pkg.torch.aten::linalg_inv` under default optimization), `MoE`, and
+`PackedMultiHeadAttention` are deliberate non-gaps explained above and below.
+`BiasGelu`, `FastGelu`, and `QuickGelu` are covered by `fused_gelu.rs`. CUDA
+additionally exposes `com.microsoft::Attention`.
 
 The three standard-domain text operators listed above consume managed string
 tensors, which stay on the host. There are no CUDA kernels for these operators.

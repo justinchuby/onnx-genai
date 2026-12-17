@@ -1336,8 +1336,13 @@ impl WorkflowRuntime {
         host_planning: crate::engine::HostPlanningDomain,
     ) -> anyhow::Result<(Self, EngineResourceGovernor)> {
         anyhow::ensure!(
-            device == crate::NativeDecodeDevice::Cpu,
-            "all-component prepared GGUF workflow requires Native CPU placement; got {device:?}; select --device cpu"
+            matches!(
+                device,
+                crate::NativeDecodeDevice::Cpu
+                    | crate::NativeDecodeDevice::Plugin { .. }
+                    | crate::NativeDecodeDevice::TrustedDevicePlugin(_)
+            ),
+            "all-component prepared GGUF workflow requires Native CPU or Plugin placement; got {device:?}"
         );
         anyhow::ensure!(
             config.native_state_files != crate::NativeStateFilePolicy::Required,
@@ -1362,11 +1367,15 @@ impl WorkflowRuntime {
         product.admit_graphs()?;
         let source = HostedWorkflowSource::Keyed(product);
         let (source_bytes, graph) = source.memory_profile(&config.onnx_load_limits)?;
-        let resident_f32_cache_bytes = product.graphs.values().fold(0u64, |total, graph| {
-            total.saturating_add(crate::engine::cpu_weight_cache_predicted_bytes(
-                &graph.graph,
-            ))
-        });
+        let resident_f32_cache_bytes = if device == crate::NativeDecodeDevice::Cpu {
+            product.graphs.values().fold(0u64, |total, graph| {
+                total.saturating_add(crate::engine::cpu_weight_cache_predicted_bytes(
+                    &graph.graph,
+                ))
+            })
+        } else {
+            0
+        };
         let memory_plan = build_memory_strategy_plan(MemoryStrategyPlanInput {
             config,
             resolved_vram_bytes: resolve_vram_limit_bytes(&config.limits, None)?,

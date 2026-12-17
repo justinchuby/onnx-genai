@@ -11,9 +11,9 @@
 //! axis, `1` is an identity (the input is copied through). Negative axes index
 //! from the end.
 
-use crate::dtype::{to_dense_f32_widen, write_dense_f32_narrow};
+use crate::dtype::{to_dense_borrowed, to_dense_f32_widen, write_dense, write_dense_f32_narrow};
 use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
-use onnx_runtime_ir::{Node, compute_contiguous_strides};
+use onnx_runtime_ir::{DataType, Node, compute_contiguous_strides};
 
 use super::{check_arity, to_dense_i64};
 use crate::strided::next_index;
@@ -124,6 +124,154 @@ impl Kernel for ReduceMeanKernel {
                 "ReduceMean: reduced dimensions {reduced_dims:?} overflow element count; reduce tensor dimensions"
             ))
         })?;
+
+        if inputs[0].dtype == DataType::Float64 {
+            if kept_count == 0 {
+                let _ = self.keepdims;
+                crate::strided::validate_host_storage::<f64>("ReduceMean", "X", &inputs[0])?;
+                return write_dense::<f64>(&mut outputs[0], &[]);
+            }
+            if in_len > 0
+                && let Some((outer, red, inner)) =
+                    super::reduce_ops::contiguous_reduce_geometry(in_shape, &reduce, in_len)
+            {
+                let _ = self.keepdims;
+                return super::reduce_ops::execute_contiguous_f64(
+                    "ReduceMean",
+                    super::reduce_ops::ContiguousReduceOp::Mean,
+                    &inputs[0],
+                    &mut outputs[0],
+                    outer,
+                    red,
+                    inner,
+                    kept_count,
+                );
+            }
+            let x = to_dense_borrowed::<f64>("ReduceMean", &inputs[0])?;
+            let in_strides = compute_contiguous_strides(in_shape)?;
+            let kept_out_strides = compute_contiguous_strides(&kept_shape)?;
+            let mut sums = vec![0.0f64; kept_count];
+            if in_len > 0 {
+                let mut idx = vec![0usize; rank];
+                loop {
+                    let mut in_off = 0usize;
+                    let mut out_off = 0usize;
+                    let mut kept_axis = 0usize;
+                    for d in 0..rank {
+                        in_off += in_strides[d] as usize * idx[d];
+                        if !reduce[d] {
+                            out_off += kept_out_strides[kept_axis] as usize * idx[d];
+                            kept_axis += 1;
+                        }
+                    }
+                    sums[out_off] += x[in_off];
+                    if !next_index(in_shape, &mut idx) {
+                        break;
+                    }
+                }
+            }
+            let denom = reduced_count.max(1) as f64;
+            let mut has_non_finite = false;
+            for sum in &mut sums {
+                *sum /= denom;
+                if !sum.is_finite() {
+                    has_non_finite = true;
+                }
+            }
+            if has_non_finite && in_len > 0 {
+                let recompute: Vec<bool> = sums.iter().map(|s| !s.is_finite()).collect();
+                let mut max_abs = vec![0.0f64; kept_count];
+                let mut has_nan = vec![false; kept_count];
+                let mut has_pos_inf = vec![false; kept_count];
+                let mut has_neg_inf = vec![false; kept_count];
+                let mut idx = vec![0usize; rank];
+                loop {
+                    let mut in_off = 0usize;
+                    let mut out_off = 0usize;
+                    let mut kept_axis = 0usize;
+                    for d in 0..rank {
+                        in_off += in_strides[d] as usize * idx[d];
+                        if !reduce[d] {
+                            out_off += kept_out_strides[kept_axis] as usize * idx[d];
+                            kept_axis += 1;
+                        }
+                    }
+                    if recompute[out_off] {
+                        let v = x[in_off];
+                        if v.is_nan() {
+                            has_nan[out_off] = true;
+                        } else if v.is_infinite() {
+                            if v.is_sign_positive() {
+                                has_pos_inf[out_off] = true;
+                            } else {
+                                has_neg_inf[out_off] = true;
+                            }
+                        } else {
+                            max_abs[out_off] = max_abs[out_off].max(v.abs());
+                        }
+                    }
+                    if !next_index(in_shape, &mut idx) {
+                        break;
+                    }
+                }
+                let mut scaled_sums = vec![0.0f64; kept_count];
+                let mut needs_scaled_pass = false;
+                for i in 0..kept_count {
+                    if !recompute[i] {
+                        continue;
+                    }
+                    if has_nan[i] || (has_pos_inf[i] && has_neg_inf[i]) {
+                        sums[i] = f64::NAN;
+                    } else if has_pos_inf[i] {
+                        sums[i] = f64::INFINITY;
+                    } else if has_neg_inf[i] {
+                        sums[i] = f64::NEG_INFINITY;
+                    } else if max_abs[i] == 0.0 {
+                        sums[i] = 0.0;
+                    } else {
+                        needs_scaled_pass = true;
+                    }
+                }
+                if needs_scaled_pass {
+                    idx.fill(0);
+                    loop {
+                        let mut in_off = 0usize;
+                        let mut out_off = 0usize;
+                        let mut kept_axis = 0usize;
+                        for d in 0..rank {
+                            in_off += in_strides[d] as usize * idx[d];
+                            if !reduce[d] {
+                                out_off += kept_out_strides[kept_axis] as usize * idx[d];
+                                kept_axis += 1;
+                            }
+                        }
+                        if recompute[out_off]
+                            && !has_nan[out_off]
+                            && !has_pos_inf[out_off]
+                            && !has_neg_inf[out_off]
+                            && max_abs[out_off] > 0.0
+                        {
+                            scaled_sums[out_off] += x[in_off] / max_abs[out_off];
+                        }
+                        if !next_index(in_shape, &mut idx) {
+                            break;
+                        }
+                    }
+                    for i in 0..kept_count {
+                        if recompute[i]
+                            && !has_nan[i]
+                            && !has_pos_inf[i]
+                            && !has_neg_inf[i]
+                            && max_abs[i] > 0.0
+                        {
+                            sums[i] = (scaled_sums[i] / denom).clamp(-1.0, 1.0) * max_abs[i];
+                        }
+                    }
+                }
+            }
+            let _ = self.keepdims;
+            return write_dense::<f64>(&mut outputs[0], &sums);
+        }
 
         if kept_count == 0 {
             let _ = self.keepdims;
@@ -486,5 +634,132 @@ mod tests {
         .execute(&[x_small.view()], &mut [out_small.view_mut()])
         .unwrap_err();
         assert!(err.to_string().contains("out of range"), "{err}");
+    }
+
+    #[test]
+    fn reduce_mean_float64_preserves_precision_sub_f32_range_and_uninit_outputs() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
+        use std::mem::MaybeUninit;
+
+        // 1. Sub-f32 values (~2e-60) must not underflow to 0.0 on the contiguous fast path.
+        let x = Owned::f64(&[2, 2], &[2e-60, 4e-60, -1e-60, 5e-60]);
+        let mut out = Owned::zeros(DataType::Float64, &[2, 1]);
+        run(Some(vec![1]), true, &x, &mut out);
+        assert_eq!(
+            out.to_f64(),
+            vec![
+                (2e-60_f64 + 4e-60_f64) / 2.0,
+                (-1e-60_f64 + 5e-60_f64) / 2.0
+            ]
+        );
+
+        // 2. Non-contiguous reduced axes ({0, 2} on [2, 2, 2]) preserve full f64 significand.
+        let hi = [
+            1.0e16_f64,
+            1.0e16 + 2.0,
+            1.0e16 + 4.0,
+            1.0e16 + 6.0,
+            1.0e16 + 8.0,
+            1.0e16 + 10.0,
+            1.0e16 + 12.0,
+            1.0e16 + 14.0,
+        ];
+        let x_hi = Owned::f64(&[2, 2, 2], &hi);
+        let mut out_hi = Owned::zeros(DataType::Float64, &[1, 2, 1]);
+        run(Some(vec![0, 2]), true, &x_hi, &mut out_hi);
+        assert_eq!(out_hi.to_f64(), vec![1.0e16 + 5.0, 1.0e16 + 9.0]);
+
+        // 3. Direct write into uninitialized Float64 output on inner > 1.
+        let data = [1e-60_f64, -0.0, 3e-60, -0.0];
+        let mut uninit = [MaybeUninit::<f64>::uninit(); 2];
+        let iv = TensorView::new(
+            DevicePtr(data.as_ptr().cast()),
+            DataType::Float64,
+            &[2, 2],
+            &[2, 1],
+            DeviceId::cpu(),
+        );
+        let ov = TensorMut::new(
+            DevicePtrMut(uninit.as_mut_ptr().cast()),
+            DataType::Float64,
+            &[1, 2],
+            &[2, 1],
+            DeviceId::cpu(),
+        );
+        ReduceMeanKernel {
+            axes: Some(vec![0]),
+            keepdims: true,
+            noop_with_empty_axes: false,
+        }
+        .execute(&[iv], &mut [ov])
+        .unwrap();
+        let got: Vec<f64> = uninit
+            .into_iter()
+            .map(|s| unsafe { s.assume_init() })
+            .collect();
+        assert_eq!(got[0], 2e-60);
+        assert_eq!(got[1].to_bits(), 0.0f64.to_bits());
+
+        // 4. Overflow-safe f64 mean across inner==1, inner>1, and non-contiguous axes,
+        //    including 3-element `[f64::MAX; 3]` where naive `v / 3.0` summation overflows.
+        let max_last = Owned::f64(
+            &[2, 3],
+            &[
+                f64::MAX,
+                f64::MAX,
+                f64::MAX,
+                f64::INFINITY,
+                0.0,
+                f64::NEG_INFINITY,
+            ],
+        );
+        let mut out_max_last = Owned::zeros(DataType::Float64, &[2, 1]);
+        run(Some(vec![1]), true, &max_last, &mut out_max_last);
+        let res_last = out_max_last.to_f64();
+        assert_eq!(res_last[0], f64::MAX);
+        assert!(res_last[1].is_nan());
+
+        let max_inner = Owned::f64(
+            &[3, 2],
+            &[
+                f64::MAX,
+                -f64::MAX,
+                f64::MAX,
+                -f64::MAX,
+                f64::MAX,
+                -f64::MAX,
+            ],
+        );
+        let mut out_max_inner = Owned::zeros(DataType::Float64, &[1, 2]);
+        run(Some(vec![0]), true, &max_inner, &mut out_max_inner);
+        assert_eq!(out_max_inner.to_f64(), vec![f64::MAX, -f64::MAX]);
+
+        let max_nc = Owned::f64(
+            &[3, 2, 3],
+            &[
+                f64::MAX,
+                f64::MAX,
+                f64::MAX,
+                -f64::MAX,
+                -f64::MAX,
+                -f64::MAX,
+                f64::MAX,
+                f64::MAX,
+                f64::MAX,
+                -f64::MAX,
+                -f64::MAX,
+                -f64::MAX,
+                f64::MAX,
+                f64::MAX,
+                f64::MAX,
+                -f64::MAX,
+                -f64::MAX,
+                -f64::MAX,
+            ],
+        );
+        let mut out_max_nc = Owned::zeros(DataType::Float64, &[1, 2, 1]);
+        run(Some(vec![0, 2]), true, &max_nc, &mut out_max_nc);
+        assert_eq!(out_max_nc.to_f64(), vec![f64::MAX, -f64::MAX]);
     }
 }

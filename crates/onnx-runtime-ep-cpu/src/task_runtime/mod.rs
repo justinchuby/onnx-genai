@@ -343,12 +343,32 @@ pub(crate) fn can_parallelize() -> bool {
     resolve_width_live() > 1
 }
 
-/// Whether the calling thread uses the default IEEE-754 floating-point control
-/// mode (round-to-nearest-even, no FTZ/DAZ/DN/AHP/AH overrides).
+// RMode[23:22], FZ[24], DN[25], AHP[26], FZ16[19], AH[1], FIZ[0], plus
+// FP exception trap-enable bits IOE[8], DZE[9], OFE[10], UFE[11], IXE[12], IDE[15]
+// must all be 0 in default IEEE-754 non-trapping mode.
+#[cfg(all(not(miri), target_arch = "aarch64"))]
+const AARCH64_FPCR_NONSTANDARD_MASK: u64 = (3 << 22)
+    | (1 << 24)
+    | (1 << 25)
+    | (1 << 26)
+    | (1 << 19)
+    | (0x1f << 8)
+    | (1 << 15)
+    | (1 << 1)
+    | 1;
+// DAZ[6], RC[14:13] (RNE == 0), and FTZ[15] must all be 0.
+#[cfg(all(not(miri), target_arch = "x86_64"))]
+const X86_64_MXCSR_MODE_MASK: u32 = (1 << 6) | (3 << 13) | (1 << 15);
+// IM[7], DM[8], ZM[9], OM[10], UM[11], PM[12] must all be 1 (all FP traps masked).
+#[cfg(all(not(miri), target_arch = "x86_64"))]
+const X86_64_MXCSR_EXCEPTION_MASK: u32 = 0x3f << 7;
+
+/// Whether the calling thread uses the default IEEE-754 non-trapping
+/// floating-point control mode (round-to-nearest-even, no FTZ/DAZ/DN/AHP/AH
+/// overrides, and all FP exception traps masked).
 ///
-/// Pool workers inherit default FP control settings; kernels that depend on
-/// rounding or subnormal behavior stay serial on the caller thread whenever
-/// this returns `false`.
+/// Kernels that depend on rounding or subnormal behavior stay serial on the
+/// caller thread whenever this returns `false`.
 #[inline]
 pub(crate) fn caller_has_standard_fp_mode() -> bool {
     #[cfg(all(not(miri), target_arch = "aarch64"))]
@@ -362,8 +382,7 @@ pub(crate) fn caller_has_standard_fp_mode() -> bool {
                 options(nomem, nostack, preserves_flags),
             );
         }
-        // RMode[23:22], FZ[24], DN[25], AHP[26], FZ16[19], AH[1], FIZ[0] must all be 0.
-        (fpcr & ((3 << 22) | (1 << 24) | (1 << 25) | (1 << 26) | (1 << 19) | (1 << 1) | 1)) == 0
+        (fpcr & AARCH64_FPCR_NONSTANDARD_MASK) == 0
     }
     #[cfg(all(not(miri), target_arch = "x86_64"))]
     {
@@ -377,8 +396,8 @@ pub(crate) fn caller_has_standard_fp_mode() -> bool {
                 options(nostack, preserves_flags),
             );
         }
-        // DAZ[6], RC[14:13] (RNE == 0), and FTZ[15] must all be 0.
-        (mxcsr & ((1 << 6) | (3 << 13) | (1 << 15))) == 0
+        (mxcsr & X86_64_MXCSR_MODE_MASK) == 0
+            && (mxcsr & X86_64_MXCSR_EXCEPTION_MASK) == X86_64_MXCSR_EXCEPTION_MASK
     }
     #[cfg(all(not(miri), target_arch = "x86"))]
     {
@@ -390,6 +409,113 @@ pub(crate) fn caller_has_standard_fp_mode() -> bool {
     ))]
     {
         true
+    }
+}
+
+/// Panic-safe RAII guard ensuring a worker task runs with standard IEEE-754
+/// non-trapping floating-point controls (even when dispatched onto an external
+/// ORT host thread configured with `SetGlobalDenormalAsZero` or unmasked FP
+/// traps), restoring the worker's original register on drop. Zero writes on
+/// already-standard threads.
+#[cfg(not(miri))]
+pub(crate) struct StandardFpModeGuard {
+    #[cfg(target_arch = "aarch64")]
+    saved: Option<u64>,
+    #[cfg(target_arch = "x86_64")]
+    saved: Option<u32>,
+}
+
+#[cfg(not(miri))]
+impl StandardFpModeGuard {
+    #[inline]
+    pub(crate) fn enter() -> Self {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let fpcr: u64;
+            // SAFETY: `mrs fpcr` / `msr fpcr` are unprivileged EL0 FP control accesses.
+            unsafe {
+                std::arch::asm!(
+                    "mrs {}, fpcr",
+                    out(reg) fpcr,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+            if (fpcr & AARCH64_FPCR_NONSTANDARD_MASK) == 0 {
+                return Self { saved: None };
+            }
+            let standard = fpcr & !AARCH64_FPCR_NONSTANDARD_MASK;
+            // SAFETY: clearing mode/trap override bits restores default IEEE-754 controls
+            // for this thread; `Drop` restores `fpcr` before returning to the host pool.
+            unsafe {
+                std::arch::asm!(
+                    "msr fpcr, {}",
+                    in(reg) standard,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+            Self { saved: Some(fpcr) }
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut mxcsr = 0u32;
+            // SAFETY: `stmxcsr`/`ldmxcsr` operate on a valid aligned stack slot (SSE2 baseline).
+            unsafe {
+                std::arch::asm!(
+                    "stmxcsr [{}]",
+                    in(reg) &mut mxcsr,
+                    options(nostack, preserves_flags),
+                );
+            }
+            if (mxcsr & X86_64_MXCSR_MODE_MASK) == 0
+                && (mxcsr & X86_64_MXCSR_EXCEPTION_MASK) == X86_64_MXCSR_EXCEPTION_MASK
+            {
+                return Self { saved: None };
+            }
+            let standard = (mxcsr & !X86_64_MXCSR_MODE_MASK) | X86_64_MXCSR_EXCEPTION_MASK;
+            // SAFETY: restoring default RNE + masked-traps + no-FTZ/DAZ controls for this task;
+            // `Drop` restores `mxcsr`.
+            unsafe {
+                std::arch::asm!(
+                    "ldmxcsr [{}]",
+                    in(reg) &standard,
+                    options(nostack, preserves_flags),
+                );
+            }
+            Self { saved: Some(mxcsr) }
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            Self {}
+        }
+    }
+}
+
+#[cfg(not(miri))]
+impl Drop for StandardFpModeGuard {
+    #[inline]
+    fn drop(&mut self) {
+        #[cfg(target_arch = "aarch64")]
+        if let Some(saved) = self.saved {
+            // SAFETY: restores the worker thread's saved EL0 `fpcr`.
+            unsafe {
+                std::arch::asm!(
+                    "msr fpcr, {}",
+                    in(reg) saved,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(saved) = self.saved {
+            // SAFETY: restores the worker thread's saved `mxcsr` from a valid stack slot.
+            unsafe {
+                std::arch::asm!(
+                    "ldmxcsr [{}]",
+                    in(reg) &saved,
+                    options(nostack, preserves_flags),
+                );
+            }
+        }
     }
 }
 
@@ -1461,5 +1587,64 @@ mod scratch_tests {
         assert!(built_pool().is_none());
         assert!(range_scratch_slots(4096, 1) >= 1);
         assert!(built_pool().is_none());
+    }
+
+    #[cfg(all(not(miri), any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[test]
+    fn standard_fp_mode_guard_normalizes_and_restores_nonstandard_worker_mode() {
+        assert!(caller_has_standard_fp_mode());
+
+        #[cfg(target_arch = "aarch64")]
+        let saved = {
+            let fpcr: u64;
+            unsafe {
+                std::arch::asm!("mrs {}, fpcr", out(reg) fpcr, options(nomem, nostack, preserves_flags));
+                let ftz = fpcr | (1u64 << 24);
+                std::arch::asm!("msr fpcr, {}", in(reg) ftz, options(nomem, nostack, preserves_flags));
+            }
+            fpcr
+        };
+        #[cfg(target_arch = "x86_64")]
+        let saved = {
+            let mut mxcsr = 0u32;
+            unsafe {
+                std::arch::asm!("stmxcsr [{}]", in(reg) &mut mxcsr, options(nostack, preserves_flags));
+                let ftz = mxcsr | (1u32 << 15);
+                std::arch::asm!("ldmxcsr [{}]", in(reg) &ftz, options(nostack, preserves_flags));
+            }
+            mxcsr
+        };
+
+        // Ensure the outer test thread always restores `saved` even on panic.
+        struct Restore(
+            #[cfg(target_arch = "aarch64")] u64,
+            #[cfg(target_arch = "x86_64")] u32,
+        );
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    std::arch::asm!("msr fpcr, {}", in(reg) self.0, options(nomem, nostack, preserves_flags));
+                }
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    std::arch::asm!("ldmxcsr [{}]", in(reg) &self.0, options(nostack, preserves_flags));
+                }
+            }
+        }
+        let _restore = Restore(saved);
+
+        assert!(!caller_has_standard_fp_mode());
+        {
+            let _guard = StandardFpModeGuard::enter();
+            assert!(caller_has_standard_fp_mode());
+            // Subnormal arithmetic stays exact inside the normalized worker scope.
+            let tiny = std::hint::black_box(f64::from_bits(1));
+            assert_eq!(tiny + 0.0, tiny);
+        }
+        assert!(
+            !caller_has_standard_fp_mode(),
+            "StandardFpModeGuard must restore the worker's prior non-standard FP mode on drop"
+        );
     }
 }
