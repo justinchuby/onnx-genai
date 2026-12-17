@@ -1207,6 +1207,7 @@ impl Builder {
                 default,
                 present_as: None,
                 externally_suppliable: false,
+                prompt_template: None,
             },
         );
     }
@@ -1256,6 +1257,7 @@ impl Builder {
                 default: None,
                 present_as: None,
                 externally_suppliable: true,
+                prompt_template: None,
             },
         );
         self.decoder_port_in(port, contract, role);
@@ -1290,6 +1292,7 @@ impl Builder {
                 default: Some(default),
                 present_as: None,
                 externally_suppliable: false,
+                prompt_template: None,
             },
         );
         input
@@ -1313,6 +1316,7 @@ impl Builder {
                 default: Some(default),
                 present_as: None,
                 externally_suppliable: false,
+                prompt_template: None,
             },
         );
         self.state.insert(
@@ -1555,6 +1559,7 @@ impl Builder {
                 default: Some(crate::schema::LiteralValue::Scalar(default)),
                 present_as: None,
                 externally_suppliable: false,
+                prompt_template: None,
             },
         );
         name
@@ -2889,6 +2894,7 @@ mod resolved_initializer_tests {
                 default: Some(int_literal(16)),
                 present_as: None,
                 externally_suppliable: false,
+                prompt_template: None,
             },
         );
         workflow

@@ -15,6 +15,7 @@ pub(crate) struct ImageInputBinding {
     pub(crate) contract: TensorContract,
     pub(crate) default: Option<LiteralValue>,
     pub(crate) required: bool,
+    pub(crate) prompt_template: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -66,6 +67,7 @@ impl ImagePipelineSpec {
                                 contract: input.contract.clone(),
                                 default: input.default.clone(),
                                 required: input.required,
+                                prompt_template: input.prompt_template.clone(),
                             },
                         ))
                     }
@@ -183,6 +185,7 @@ fn binding(spec: &PipelineSpec, wanted: RuntimeInputRole) -> Option<ImageInputBi
             contract: input.contract.clone(),
             default: input.default.clone(),
             required: input.required,
+            prompt_template: input.prompt_template.clone(),
         })
     })
 }

@@ -139,6 +139,7 @@ pub(super) fn application(name: &str, contract: TensorContract, media: bool) -> 
         default: None,
         present_as: None,
         externally_suppliable: false,
+        prompt_template: None,
     }
 }
 pub(super) fn attach(
@@ -529,6 +530,7 @@ fn attach_multimodal(
             default: Some(LiteralValue::Scalar(ScalarValue::Integer(0))),
             present_as: None,
             externally_suppliable: false,
+            prompt_template: None,
         },
     );
     workflow.state.insert(

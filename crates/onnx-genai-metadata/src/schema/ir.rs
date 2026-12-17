@@ -854,6 +854,13 @@ pub struct WorkflowInput {
     /// runtime-owned; metadata only declares that the substitution is legal.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub externally_suppliable: bool,
+    /// Optional Jinja template applied by the serving boundary to format caller
+    /// prompt text before tokenization (only valid on prompt/negative-prompt
+    /// runtime inputs). Context variables: `prompt`, `negative_prompt`,
+    /// `width`, `height`, `num_frames`, `fps`, `seconds`, `enable_audio`,
+    /// `steps`, `guidance_scale`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_template: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]

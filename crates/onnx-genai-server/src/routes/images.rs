@@ -645,10 +645,52 @@ fn lower(
         ));
     }
     let prompt_binding = spec.prompt_tokens.as_ref();
+    let needs_template_ctx = prompt_binding.is_some_and(|b| b.prompt_template.is_some())
+        || spec
+            .negative_prompt_tokens
+            .as_ref()
+            .is_some_and(|b| b.prompt_template.is_some());
+    let resolved_width = request
+        .width
+        .map(i64::from)
+        .or_else(|| ImagePipelineSpec::default_i64(spec.width.as_ref()));
+    let resolved_height = request
+        .height
+        .map(i64::from)
+        .or_else(|| ImagePipelineSpec::default_i64(spec.height.as_ref()));
+    let template_ctx = needs_template_ctx.then(|| {
+        let mut ctx = BTreeMap::new();
+        ctx.insert("prompt".to_string(), serde_json::json!(request.prompt));
+        ctx.insert(
+            "negative_prompt".to_string(),
+            serde_json::json!(request.negative_prompt),
+        );
+        if let Some(w) = resolved_width {
+            ctx.insert("width".to_string(), serde_json::json!(w));
+        }
+        if let Some(h) = resolved_height {
+            ctx.insert("height".to_string(), serde_json::json!(h));
+        }
+        ctx.insert("steps".to_string(), serde_json::json!(request.steps));
+        ctx.insert(
+            "guidance_scale".to_string(),
+            serde_json::json!(request.guidance_scale),
+        );
+        ctx
+    });
     if let Some(binding) = prompt_binding {
-        prompt = handle.tokenizer.encode(&request.prompt).map_err(|error| {
-            ApiError::invalid_request(format!("failed to tokenize prompt: {error}"))
-        })?;
+        let formatted_prompt = match (&binding.prompt_template, &template_ctx) {
+            (Some(template), Some(ctx)) => {
+                super::world::render_workflow_prompt_template(&binding.name, template, ctx)?
+            }
+            _ => request.prompt.clone(),
+        };
+        prompt = handle
+            .tokenizer
+            .encode(&formatted_prompt)
+            .map_err(|error| {
+                ApiError::invalid_request(format!("failed to tokenize prompt: {error}"))
+            })?;
         inputs.push((
             binding.name.clone(),
             token_input(binding, &prompt)
@@ -665,15 +707,16 @@ fn lower(
         ));
     }
     let mut negative_tokens = if let Some(binding) = spec.negative_prompt_tokens.as_ref() {
-        if !request.negative_prompt.is_empty() || binding.required {
-            let tokens = handle
-                .tokenizer
-                .encode(&request.negative_prompt)
-                .map_err(|error| {
-                    ApiError::invalid_request(format!(
-                        "failed to tokenize negative prompt: {error}"
-                    ))
-                })?;
+        let formatted_neg = match (&binding.prompt_template, &template_ctx) {
+            (Some(template), Some(ctx)) => {
+                super::world::render_workflow_prompt_template(&binding.name, template, ctx)?
+            }
+            _ => request.negative_prompt.clone(),
+        };
+        if !formatted_neg.is_empty() || binding.required {
+            let tokens = handle.tokenizer.encode(&formatted_neg).map_err(|error| {
+                ApiError::invalid_request(format!("failed to tokenize negative prompt: {error}"))
+            })?;
             Some((binding, tokens))
         } else {
             None
@@ -683,7 +726,7 @@ fn lower(
     };
     if let Some((_, negative)) = negative_tokens.as_mut() {
         let target = prompt.len().max(negative.len());
-        let pad = ["<pad>", "[PAD]", "<|pad|>"]
+        let pad = ["<pad>", "[PAD]", "<|pad|>", "<|endoftext|>"]
             .into_iter()
             .find_map(|token| handle.tokenizer.token_id(token))
             .unwrap_or(0);

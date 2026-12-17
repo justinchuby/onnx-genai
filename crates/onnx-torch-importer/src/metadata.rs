@@ -84,6 +84,7 @@ pub(crate) fn synthesize_inference_metadata(
                 default: None,
                 present_as: None,
                 externally_suppliable: false,
+                prompt_template: None,
             },
         );
         invoke_inputs.insert(inp.name.clone(), ssa_name);
@@ -197,6 +198,7 @@ pub(crate) fn synthesize_inference_metadata(
                     default: Some(init_lit),
                     present_as: None,
                     externally_suppliable: false,
+                    prompt_template: None,
                 },
             );
             invoke_inputs.insert(pair.input_name.clone(), init_name.clone());
@@ -581,6 +583,7 @@ fn ensure_scalar_bool_literal(
         default: Some(LiteralValue::Scalar(ScalarValue::Bool(default_val))),
         present_as: None,
         externally_suppliable: false,
+        prompt_template: None,
     });
 }
 
@@ -603,6 +606,7 @@ fn ensure_scalar_i64_literal(
         default: Some(LiteralValue::Scalar(ScalarValue::Integer(default_val))),
         present_as: None,
         externally_suppliable: false,
+        prompt_template: None,
     });
 }
 
