@@ -6,7 +6,11 @@ use nxrt_engine::{
     Engine, EngineConfig, EngineDecodeBackend, ImportedKvStorage, NativeDecodeDevice,
     NativePluginHostArenaCapacities, NativePluginHostResources,
 };
-use std::{collections::BTreeMap, io::Write, num::NonZeroUsize, path::PathBuf};
+use nxrt_ep_qnn::{
+    HtpPerformanceMode, HtpPrecision, QnnBackendKind, QnnConfig, QnnExecutionProvider, QnnRuntime,
+    QnnSharedContext, compiled_qnn_backend,
+};
+use std::{collections::BTreeMap, io::Write, num::NonZeroUsize, path::PathBuf, sync::Arc};
 
 #[cfg(feature = "staged-kv-tail-test-probe")]
 fn report_staged_kv_tail(graph: &nxrt_ir::Graph) {
@@ -137,6 +141,54 @@ fn parse_kv_storage(value: &str) -> anyhow::Result<ImportedKvStorage> {
     }
 }
 
+#[derive(Debug)]
+struct QnnTarget {
+    backends: Vec<QnnBackendKind>,
+    library_dir: PathBuf,
+}
+
+impl QnnTarget {
+    fn new(selection: &str, library_dir: PathBuf) -> anyhow::Result<Self> {
+        let backends = match selection {
+            "htp" => vec![QnnBackendKind::Htp],
+            "gpu" => vec![QnnBackendKind::Gpu],
+            "htp-gpu" => vec![QnnBackendKind::Htp, QnnBackendKind::Gpu],
+            _ => anyhow::bail!("unknown QNN target {selection:?}; select htp, gpu, or htp-gpu"),
+        };
+        Ok(Self {
+            backends,
+            library_dir,
+        })
+    }
+
+    fn open_contexts(&self, allow_fp16: bool) -> anyhow::Result<Vec<Arc<QnnSharedContext>>> {
+        self.backends
+            .iter()
+            .map(|&kind| {
+                let config = match kind {
+                    QnnBackendKind::Htp => QnnConfig::htp().with_htp(|htp| {
+                        htp.performance_mode = HtpPerformanceMode::Disabled;
+                        htp.precision = if allow_fp16 {
+                            HtpPrecision::Float16
+                        } else {
+                            HtpPrecision::PreserveFloat32
+                        };
+                        htp.enable_high_precision_sigmoid = allow_fp16;
+                    }),
+                    QnnBackendKind::Gpu => QnnConfig::gpu(),
+                }
+                .with_library_dir(self.library_dir.clone())
+                .with_graph_name_prefix(kind.provider_name());
+                QnnRuntime::new(config)
+                    .and_then(QnnSharedContext::new)
+                    .with_context(|| {
+                        format!("initialize requested {kind} backend; no CPU substitution")
+                    })
+            })
+            .collect()
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1).collect::<Vec<_>>();
     let mut plan_only = false;
@@ -148,10 +200,59 @@ fn main() -> anyhow::Result<()> {
     let mut prompt_text = None;
     let mut prompt_len: Option<NonZeroUsize> = None;
     let mut device = NativeDecodeDevice::Cpu;
+    let mut qnn_target = None;
+    let mut host_reference = false;
+    let mut qnn_power = None;
+    let mut qnn_allow_fp16 = false;
+    let mut dimensions = Vec::new();
     let mut offload_graph = false;
     let mut plugin_entries = Vec::new();
     loop {
         match args.first().map(String::as_str) {
+            Some("--host-reference") => {
+                host_reference = true;
+                args.remove(0);
+            }
+            Some("--qnn") => {
+                ensure!(
+                    args.len() >= 3 && qnn_target.is_none(),
+                    "--qnn requires TARGET QAIRT_LIBRARY_DIRECTORY once"
+                );
+                qnn_target = Some(QnnTarget::new(&args[1], PathBuf::from(&args[2]))?);
+                args.drain(..3);
+            }
+            Some("--qnn-htp-power") => {
+                ensure!(
+                    args.len() >= 2 && qnn_power.is_none(),
+                    "--qnn-htp-power requires one HTP power mode"
+                );
+                qnn_power = Some(match args[1].as_str() {
+                    "burst" => HtpPerformanceMode::Burst,
+                    "balanced" => HtpPerformanceMode::Balanced,
+                    "sustained" => HtpPerformanceMode::SustainedHighPerformance,
+                    "power-saver" => HtpPerformanceMode::PowerSaver,
+                    value => anyhow::bail!(
+                        "unknown HTP power mode {value:?}; use burst, balanced, sustained, or power-saver"
+                    ),
+                });
+                args.drain(..2);
+            }
+            Some("--qnn-allow-fp16") => {
+                qnn_allow_fp16 = true;
+                args.remove(0);
+            }
+            Some("--dimension") => {
+                ensure!(
+                    args.len() >= 4,
+                    "--dimension requires a model PORT, AXIS, and EXTENT"
+                );
+                dimensions.push((
+                    args[1].clone(),
+                    args[2].parse::<usize>().context("parse dimension axis")?,
+                    args[3].parse::<usize>().context("parse dimension extent")?,
+                ));
+                args.drain(..4);
+            }
             Some("--plugin-option") => {
                 ensure!(
                     args.len() >= 3,
@@ -214,8 +315,8 @@ fn main() -> anyhow::Result<()> {
                     .map(|s| s.parse::<usize>())
                     .collect::<Result<Vec<_>, _>>()?;
                 ensure!(
-                    values[1] > 0 && values[2] > 0,
-                    "benchmark runs and steps must be positive"
+                    values[1] > 0,
+                    "benchmark runs must be positive; zero decode steps measures prefill only"
                 );
                 benchmark = Some((values[0], values[1], values[2]));
                 args.drain(..4);
@@ -324,7 +425,7 @@ fn main() -> anyhow::Result<()> {
     }
     ensure!(
         args.len() >= 4 && (prompt_text.is_some() != (args.len() > 4)),
-        "usage: native_checkpoint_probe [--kv-storage float32|float16|bfloat16] [--last-logits] [--greedy-feedback] [--prompt-text TEXT] [--plan-only | --rollback-check | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin-option KEY VALUE ...] [--plugin LIBRARY PROVIDER (none | WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES) | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
+        "usage: native_checkpoint_probe [--qnn htp|gpu|htp-gpu QAIRT_LIBRARY_DIRECTORY [--qnn-htp-power MODE] [--qnn-allow-fp16] | --host-reference] [--dimension PORT AXIS EXTENT ...] [--kv-storage float32|float16|bfloat16] [--last-logits] [--greedy-feedback] [--prompt-text TEXT] [--plan-only | --rollback-check | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin-option KEY VALUE ...] [--plugin LIBRARY PROVIDER (none | WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES) | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
     );
     ensure!(
         !plan_only || benchmark.is_none(),
@@ -342,6 +443,36 @@ fn main() -> anyhow::Result<()> {
         };
         *offload_graph = true;
     }
+    let host_staged = host_reference || qnn_target.is_some();
+    ensure!(
+        !(host_reference && qnn_target.is_some()),
+        "select either --host-reference or --qnn, not both"
+    );
+    if host_staged {
+        ensure!(
+            device == NativeDecodeDevice::Cpu
+                && !has_plugin_options
+                && prompt_text.is_none()
+                && !rollback_check,
+            "Host-staged placement requires explicit token IDs and cannot combine with plugin or rollback options"
+        );
+    }
+    if let Some(target) = &qnn_target {
+        ensure!(
+            target.backends.contains(&QnnBackendKind::Htp)
+                || (qnn_power.is_none() && !qnn_allow_fp16),
+            "--qnn-htp-power and --qnn-allow-fp16 require a QNN HTP target"
+        );
+    } else {
+        ensure!(
+            qnn_power.is_none() && !qnn_allow_fp16,
+            "QNN precision and power options require --qnn"
+        );
+    }
+    ensure!(
+        host_staged || dimensions.is_empty(),
+        "--dimension requires --qnn or --host-reference"
+    );
     let prefix = PathBuf::from(&args[1]);
     let host_bytes: u64 = args[2]
         .parse()
@@ -435,26 +566,94 @@ fn main() -> anyhow::Result<()> {
         ImportedKvStorage::Float8E4M3Fn => "float8e4m3fn",
     };
     let load_begin = std::time::Instant::now();
-    let mut engine = Engine::from_dir(std::path::Path::new(&args[0]), config).context(
-        "load original checkpoint with explicit Native placement and load context ceiling",
-    )?;
-    let load_wall_s = load_begin.elapsed().as_secs_f64();
-    let prompt = if let Some(text) = prompt_text {
-        let ids = engine
-            .tokenize(&text)
-            .context("tokenize benchmark prompt")?;
-        validate_prompt(&ids)?;
-        ids
+    let model = std::path::Path::new(&args[0]);
+    let mut engine;
+    let mut host_decoder;
+    let (native, provider, placement, prompt) = if host_staged {
+        let power = qnn_power.unwrap_or(HtpPerformanceMode::Balanced);
+        let contexts = match &qnn_target {
+            Some(target) => target.open_contexts(qnn_allow_fp16)?,
+            None => Vec::new(),
+        };
+        let prepared = Engine::prepare_model_source(model, &config, None, Default::default())
+            .context("admit the complete original checkpoint before QNN session construction")?;
+        // Validate the requested device early, but do not vote HTP clocks
+        // during Host-only file verification and model admission.
+        let htp_power_vote = contexts
+            .iter()
+            .map(|context| context.runtime())
+            .find(|runtime| runtime.backend() == QnnBackendKind::Htp)
+            .map(|runtime| {
+                runtime
+                    .set_htp_performance_mode(power)
+                    .with_context(|| format!("apply the requested HTP {power:?} power profile"))
+            })
+            .transpose()?;
+        host_decoder = prepared.open_host_staged_decoder(&dimensions, |mut fallback| {
+            for context in contexts.into_iter().rev() {
+                fallback = Arc::new(
+                    QnnExecutionProvider::with_shared_context(context, None)
+                        .with_host_fallback(fallback)?,
+                );
+            }
+            Ok(fallback)
+        })?;
+        let mut claims = BTreeMap::<String, usize>::new();
+        for node in host_decoder.compiled_graph().nodes().values() {
+            if let Some(backend) = compiled_qnn_backend(node) {
+                *claims.entry(backend.to_string()).or_default() += 1;
+            }
+        }
+        if let Some(target) = &qnn_target {
+            println!(
+                "{}",
+                serde_json::json!({"qnn_backend_partitions":claims, "htp_power":format!("{power:?}"), "htp_power_vote":htp_power_vote, "allow_fp16":qnn_allow_fp16, "dimension_overrides":dimensions})
+            );
+            ensure!(
+                !claims.is_empty(),
+                "the model compiled no QNN partitions; inspect static dimension bindings and supported ops before timing"
+            );
+            (
+                &mut host_decoder,
+                format!("QNN Host-staged {claims:?}"),
+                format!("{:?}", target.backends),
+                prompt,
+            )
+        } else {
+            println!(
+                "{}",
+                serde_json::json!({"host_reference":true,"dimension_overrides":dimensions})
+            );
+            (
+                &mut host_decoder,
+                "Native Host reference".to_owned(),
+                "HostReference".to_owned(),
+                prompt,
+            )
+        }
     } else {
-        prompt
+        engine = Engine::from_dir(model, config).context(
+            "load original checkpoint with explicit Native placement and load context ceiling",
+        )?;
+        let prompt = if let Some(text) = prompt_text {
+            let ids = engine
+                .tokenize(&text)
+                .context("tokenize benchmark prompt")?;
+            validate_prompt(&ids)?;
+            ids
+        } else {
+            prompt
+        };
+        let provider = engine.execution_provider_status();
+        let native = engine
+            .native_decode_session_mut()
+            .context("requested Native checkpoint has no decoder session")?;
+        (native, provider, format!("{device:?}"), prompt)
     };
+    let load_wall_s = load_begin.elapsed().as_secs_f64();
     let teacher = *prompt
         .last()
         .context("prompt must contain at least one token")?;
-    let provider = engine.execution_provider_status();
-    let native = engine
-        .native_decode_session_mut()
-        .context("requested Native checkpoint has no decoder session")?;
     let graph = native.compiled_graph();
     #[cfg(feature = "staged-kv-tail-test-probe")]
     report_staged_kv_tail(graph);
@@ -550,7 +749,7 @@ fn main() -> anyhow::Result<()> {
     } else {
         &prompt[..]
     };
-    plan_file.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"scope":"actual_compiled_native_graph_before_forward","placement":format!("{device:?}"),"load_wall_s":load_wall_s,"benchmark":benchmark,"provider":provider,"context_ceiling":context.get(),"gguf_kv_storage":gguf_kv_storage,"state_inputs":state_inputs,"state_outputs":state_outputs,"planned_prompt_len":prompt.len(),"planned_prompt_ids":reported_prompt_ids,"planned_teacher_forced_id":(!greedy_feedback).then_some(teacher),"operators":operators,"packed_operators":packed,"plugin_partitions":partitions}))?)?;
+    plan_file.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"scope":"actual_compiled_native_graph_before_forward","placement":placement,"load_wall_s":load_wall_s,"benchmark":benchmark,"provider":provider,"context_ceiling":context.get(),"gguf_kv_storage":gguf_kv_storage,"state_inputs":state_inputs,"state_outputs":state_outputs,"planned_prompt_len":prompt.len(),"planned_prompt_ids":reported_prompt_ids,"planned_teacher_forced_id":(!greedy_feedback).then_some(teacher),"operators":operators,"packed_operators":packed,"plugin_partitions":partitions}))?)?;
     plan_file.flush()?;
     if plan_only {
         println!(
@@ -565,7 +764,7 @@ fn main() -> anyhow::Result<()> {
     if let Some((warmups, runs, steps)) = benchmark {
         println!(
             "{}",
-            serde_json::json!({"phase":"load", "wall_s":load_wall_s, "placement":format!("{device:?}"), "provider":provider, "context_ceiling":context.get(), "gguf_kv_storage":gguf_kv_storage, "prompt_len":prompt.len(), "warmups":warmups,"runs":runs,"decode_steps":steps,"greedy_feedback":greedy_feedback,"prompt_ids":reported_prompt_ids})
+            serde_json::json!({"phase":"load", "wall_s":load_wall_s, "placement":placement, "provider":provider, "context_ceiling":context.get(), "gguf_kv_storage":gguf_kv_storage, "prompt_len":prompt.len(), "warmups":warmups,"runs":runs,"decode_steps":steps,"greedy_feedback":greedy_feedback,"prompt_ids":reported_prompt_ids})
         );
         return benchmark_forward(
             native,
@@ -639,7 +838,7 @@ fn main() -> anyhow::Result<()> {
     }
     println!(
         "{}",
-        serde_json::json!({"scope":if device == NativeDecodeDevice::Cpu {"native_cpu_actual_checkpoint_forward"} else {"native_hybrid_expert_actual_checkpoint_forward"},"placement":format!("{device:?}"),"prompt_ids":prompt,"consumed_ids":consumed,"context_lengths":context_lengths,"queried_logit_positions":queried_positions,"teacher_forced_id":teacher,"greedy_ids":predicted,"logits_widths":widths,"dtype":"little_endian_f32","context_ceiling":context.get(),"provider":provider})
+        serde_json::json!({"scope":if qnn_target.is_some() {"native_qnn_actual_checkpoint_forward"} else if device == NativeDecodeDevice::Cpu {"native_cpu_actual_checkpoint_forward"} else {"native_hybrid_expert_actual_checkpoint_forward"},"placement":placement,"prompt_ids":prompt,"consumed_ids":consumed,"context_lengths":context_lengths,"queried_logit_positions":queried_positions,"teacher_forced_id":teacher,"greedy_ids":predicted,"logits_widths":widths,"dtype":"little_endian_f32","context_ceiling":context.get(),"provider":provider})
     );
     Ok(())
 }

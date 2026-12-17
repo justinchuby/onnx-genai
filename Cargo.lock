@@ -2645,6 +2645,7 @@ dependencies = [
  "nxrt-ep-api",
  "nxrt-ep-cpu",
  "nxrt-ep-cuda",
+ "nxrt-ep-qnn",
  "nxrt-fancy-regex",
  "nxrt-ir",
  "nxrt-kv",
@@ -3080,6 +3081,7 @@ version = "0.1.0-dev.6"
 dependencies = [
  "half",
  "nxrt-ep-cpu",
+ "nxrt-ep-qnn",
  "nxrt-ir",
  "nxrt-loader",
  "nxrt-memory-api",

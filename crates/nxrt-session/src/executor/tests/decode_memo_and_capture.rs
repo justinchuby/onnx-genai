@@ -453,10 +453,10 @@ fn decode_plan_memo_fires_on_persistent_kv_bindings() {
 }
 
 /// F5 Stage 2 test graph. The persistent-KV spine (`kv[L] -> Relu -> kvout[L]`)
-/// keeps the memo eligible, and an invariant tail (`y[4] * w[4] -> ymul[4]`)
-/// feeds a `Reshape(ymul, [2,2]) -> yview` — a pure invariant zero-copy view.
+/// keeps the memo eligible, and an invariant tail (`y[4] * w[4] -> Sqrt`)
+/// feeds a `Reshape(root, [2,2]) -> yview` — a pure invariant zero-copy view.
 /// Stage 2 must reinstate `yview` and elide the Reshape's dispatch on replay.
-/// Returns the graph and the `ymul` value id (the view's source buffer).
+/// Returns the graph and the `root` value id (the view's source buffer).
 #[cfg(test)]
 fn stage2_view_graph() -> (Graph, ValueId) {
     use nxrt_ir::{TensorData, static_shape};
@@ -493,9 +493,10 @@ fn stage2_view_graph() -> (Graph, ValueId) {
         vec![Some(y), Some(w)],
         vec![ymul],
     ));
+    let root = graph.create_named_value("root", DataType::Float32, static_shape([4]));
+    graph.insert_node(Node::new(NodeId(0), "Sqrt", vec![Some(ymul)], vec![root]));
 
-    // Reshape ymul[4] -> yview[2,2] through a constant shape initializer, which
-    // the CPU Reshape kernel serves as a zero-copy view over `ymul`'s buffer.
+    // Reshape root[4] -> yview[2,2] is a zero-copy view over the Sqrt output.
     let yshape = graph.create_named_value("yshape", DataType::Int64, static_shape([2]));
     graph.set_initializer(
         yshape,
@@ -512,15 +513,15 @@ fn stage2_view_graph() -> (Graph, ValueId) {
     graph.insert_node(Node::new(
         NodeId(0),
         "Reshape",
-        vec![Some(ymul), Some(yshape)],
+        vec![Some(root), Some(yshape)],
         vec![yview],
     ));
     graph.add_output(yview);
-    (graph, ymul)
+    (graph, root)
 }
 
 /// Run one persistent-KV decode step against [`stage2_view_graph`]: grow the KV
-/// length to `len`, feed a fresh `y` (so `ymul` — and thus the elided `yview` —
+/// length to `len`, feed a fresh `y` (so `root` — and thus the elided `yview` —
 /// varies each step, proving the reinstated view reads the freshly computed
 /// source bytes), and return the materialized `yview` output.
 #[cfg(test)]
@@ -565,8 +566,8 @@ fn stage2_kv_binding(exec: &Executor) -> DeviceIoBinding {
 /// persistent-KV decode steps the invariant `Reshape` view is reinstated and
 /// its dispatch elided (`views_reused`/`dispatch_elided` both grow), and the
 /// memo-ON `yview` output is bit-identical to the memo-OFF reference every
-/// step (with `y` — and therefore the view's source `ymul` — changing each
-/// step, so a stale alias would immediately diverge). `decode_memo_verify`
+/// step (with `y` and therefore the contents of the view's source `root`
+/// changing each step, so a stale alias would diverge). `decode_memo_verify`
 /// (forced on by `set_decode_memo_enabled`) additionally asserts every
 /// reinstated view equals a freshly built one in-flight.
 #[test]
@@ -611,6 +612,14 @@ fn decode_view_plan_fires_and_is_token_exact_over_128_steps() {
             "Stage 2 view reuse diverged from the reference at step {step} (L={len})"
         );
     }
+    assert_eq!(
+        off.compute_in_place_alias_count, STEPS as u64,
+        "the Sqrt output must be eligible to take the dead intermediate's buffer without a view plan"
+    );
+    assert!(
+        on.compute_in_place_alias_count < off.compute_in_place_alias_count,
+        "Sqrt must keep the reinstated view's allocation on replay"
+    );
 
     let (views_reused, dispatch_elided) = on.decode_view_plan_counts();
     assert!(
@@ -652,7 +661,7 @@ fn decode_view_plan_rebuilds_on_source_buffer_move() {
     .unwrap();
     let mut off_kv = stage2_kv_binding(&off);
 
-    let (on_graph, ymul) = stage2_view_graph();
+    let (on_graph, root) = stage2_view_graph();
     let mut on = Executor::build(
         on_graph,
         Arc::new(WeightStore::new()),
@@ -679,9 +688,9 @@ fn decode_view_plan_rebuilds_on_source_buffer_move() {
     );
     let (reused_before, _) = on.decode_view_plan_counts();
 
-    // Forcibly MOVE the view's source buffer (`ymul`) to a fresh allocation of
+    // Forcibly MOVE the view's source buffer (`root`) to a fresh allocation of
     // the same capacity — a base-pointer change the plan's signature must catch.
-    let old = on.buffers.remove(&ymul).expect("ymul buffer");
+    let old = on.buffers.remove(&root).expect("view source buffer");
     let cap = old.len();
     // Allocate the replacement *before* releasing the original, so the two
     // cannot share an address. Freeing first and allocating the same size
@@ -700,7 +709,7 @@ fn decode_view_plan_rebuilds_on_source_buffer_move() {
              signature check below is not being exercised"
     );
     on.ep.deallocate(old).unwrap();
-    on.buffers.insert(ymul, fresh);
+    on.buffers.insert(root, fresh);
     // Sanity: the plan's recorded source pointer no longer matches.
     assert!(
         !on.stage2_buffer_sig_matches(on.decode_view_plan.as_ref().unwrap()),
@@ -721,9 +730,9 @@ fn decode_view_plan_rebuilds_on_source_buffer_move() {
         reused_after, reused_before,
         "the mismatched step must NOT reuse cached views (would be stale)"
     );
-    // The freshly computed ymul must live in a real buffer again (the moved one
+    // The freshly computed root must live in a real buffer again (the moved one
     // or a self-healed reallocation), never left dangling.
-    let healed = on.buffers.get(&ymul).expect("ymul rebound").as_ptr() as usize;
+    let healed = on.buffers.get(&root).expect("view source rebound").as_ptr() as usize;
     assert!(healed == moved_ptr || healed != 0, "ymul must be backed");
 }
 

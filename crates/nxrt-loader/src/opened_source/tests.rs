@@ -868,3 +868,20 @@ fn opened_source_digest_matches_independent_padding_and_chunk_boundary_vectors()
         assert_eq!(digest, expected, "source length {length}");
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn positioned_digest_read_requires_the_complete_requested_block() {
+    let dir = Directory::new();
+    let path = dir.0.join("digest-source.bin");
+    std::fs::write(&path, b"01234567").unwrap();
+    let file = std::fs::File::open(path).unwrap();
+    let mut block = [0; 4];
+
+    super::read_digest_block(&file, &mut block, 4).unwrap();
+    assert_eq!(&block, b"4567");
+    super::read_digest_block(&file, &mut block, 0).unwrap();
+    assert_eq!(&block, b"0123");
+    let truncated = super::read_digest_block(&file, &mut block, 6).unwrap_err();
+    assert_eq!(truncated.kind(), std::io::ErrorKind::UnexpectedEof);
+}

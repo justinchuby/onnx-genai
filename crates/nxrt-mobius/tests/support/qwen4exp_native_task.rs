@@ -8,7 +8,7 @@ use nxrt_mobius::{
     gguf::{self, BuildOptions},
     metadata,
 };
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, SessionBuilder, Tensor};
 use std::collections::{BTreeMap, BTreeSet};
 pub fn options() -> BuildOptions {
     BuildOptions {
@@ -70,6 +70,18 @@ pub fn run_with_graph(
     chunks: &[usize],
     tokens: &[i64],
     rewrite: impl FnOnce(&mut nxrt_ir::Graph),
+) -> (Vec<f32>, Vec<f32>, Vec<serde_json::Value>) {
+    run_with_session(path, chunks, tokens, rewrite, |builder| {
+        builder.device(DevicePreference::Cpu).build().unwrap()
+    })
+}
+
+pub fn run_with_session(
+    path: &std::path::Path,
+    chunks: &[usize],
+    tokens: &[i64],
+    rewrite: impl FnOnce(&mut nxrt_ir::Graph),
+    build_session: impl FnOnce(SessionBuilder) -> InferenceSession,
 ) -> (Vec<f32>, Vec<f32>, Vec<serde_json::Value>) {
     let source = admitted_source::open(path);
     let bytes = source.bytes();
@@ -189,15 +201,14 @@ pub fn run_with_graph(
         expected_names
     );
     rewrite(&mut built.graph);
-    let mut session = InferenceSession::builder()
-        .model_graph_with_keyed_weights(
-            built.graph,
-            vec![KeyedWeightFile::gguf_source(source.clone())],
-        )
-        .device(DevicePreference::Cpu)
-        .option("optimization", "none")
-        .build()
-        .unwrap();
+    let mut session = build_session(
+        InferenceSession::builder()
+            .model_graph_with_keyed_weights(
+                built.graph,
+                vec![KeyedWeightFile::gguf_source(source.clone())],
+            )
+            .option("optimization", "none"),
+    );
     let mut start = 0;
     let mut hidden = Vec::new();
     let mut logits = Vec::new();
