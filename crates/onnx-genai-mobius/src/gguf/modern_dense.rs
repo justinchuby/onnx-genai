@@ -915,6 +915,94 @@ fn profile_for(arch: &str) -> Option<ModernDenseProfile> {
             weightless_q_weighted_k_rms: true,
             ..base
         },
+        "gptj" => ModernDenseProfile {
+            prefix: "gptj",
+            normalization: NormalizationKind::Layer,
+            residual: ResidualKind::ParallelSharedNorm,
+            activation: Activation::GeluTanh,
+            rotary_layout: RotaryLayout::AdjacentPairs,
+            ..base
+        },
+        "sensenova_u1" => ModernDenseProfile {
+            prefix: "sensenova_u1",
+            rotary_layout: RotaryLayout::SplitHalves,
+            default_rope_base: 1_000_000.0,
+            ..base
+        },
+        "vllm-decision2" => ModernDenseProfile {
+            prefix: "vllm-decision2",
+            rotary_layout: RotaryLayout::SplitHalves,
+            default_rope_base: 1_000_000.0,
+            ..base
+        },
+        "graniteswitch" => ModernDenseProfile {
+            prefix: "graniteswitch",
+            rotary_layout: RotaryLayout::AdjacentPairs,
+            default_rope_base: 10_000.0,
+            ..base
+        },
+        "gemma4-assistant" => ModernDenseProfile {
+            prefix: "gemma4-assistant",
+            activation: Activation::GeluTanh,
+            rotary_layout: RotaryLayout::SplitHalves,
+            default_rope_base: 1_000_000.0,
+            scale_embeddings_by_sqrt_hidden: true,
+            default_swa_pattern: Some(6),
+            separate_swa_rope: true,
+            ..base
+        },
+        "muse-glimmer" => ModernDenseProfile {
+            prefix: "muse-glimmer",
+            rotary_layout: RotaryLayout::AdjacentPairs,
+            default_rope_base: 1_000_000.0,
+            default_swa_pattern: Some(4),
+            nope_on_global_layers: true,
+            separate_swa_rope: true,
+            ..base
+        },
+        "hrm_text" => ModernDenseProfile {
+            prefix: "hrm_text",
+            rotary_layout: RotaryLayout::SplitHalves,
+            ..base
+        },
+        "limite" => ModernDenseProfile {
+            prefix: "limite",
+            rotary_layout: RotaryLayout::AdjacentPairs,
+            separate_swa_rope: true,
+            ..base
+        },
+        "ricursive" => ModernDenseProfile {
+            prefix: "ricursive",
+            rotary_layout: RotaryLayout::SplitHalves,
+            default_swa_pattern: Some(4),
+            nope_on_global_layers: true,
+            separate_swa_rope: true,
+            ..base
+        },
+        "inkling2_loop" => ModernDenseProfile {
+            prefix: "inkling2_loop",
+            no_rope: true,
+            ..base
+        },
+        "talkie" => ModernDenseProfile {
+            prefix: "talkie",
+            rotary_layout: RotaryLayout::SplitHalves,
+            default_rope_base: 1_000_000.0,
+            ..base
+        },
+        "qwen3tts" => ModernDenseProfile {
+            prefix: "qwen3tts",
+            rotary_layout: RotaryLayout::SplitHalves,
+            default_rope_base: 1_000_000.0,
+            ..base
+        },
+        "pockettts" => ModernDenseProfile {
+            prefix: "pockettts",
+            normalization: NormalizationKind::Layer,
+            activation: Activation::GeluTanh,
+            rotary_layout: RotaryLayout::AdjacentPairs,
+            ..base
+        },
         _ => return None,
     })
 }

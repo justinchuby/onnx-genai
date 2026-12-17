@@ -144,6 +144,8 @@ pub struct EncoderLayerDefinition {
     pub attn_norm_2: Option<NormSpec>,
     pub ffn_norm: Option<NormSpec>,
     pub ffn_post_norm: Option<NormSpec>,
+    /// Optional depthwise 1D conv applied to normalized FFN input (`tiny-voca`).
+    pub ffn_pre_dwconv: Option<(String, Option<String>)>,
     pub ffn: EncoderFfn,
     pub per_layer_embed: Option<PerLayerEmbedLayer>,
 }
@@ -174,16 +176,18 @@ pub enum EncoderHead {
 #[derive(Clone, Debug)]
 pub struct T5CrossDecoderLayer {
     pub self_norm: NormSpec,
-    pub self_q: LinearWeights,
-    pub self_k: LinearWeights,
-    pub self_v: LinearWeights,
+    pub self_qkv: QkvWeights,
     pub self_o: LinearWeights,
-    pub self_rel_bias: String,
+    pub self_q_norm: Option<String>,
+    pub self_k_norm: Option<String>,
+    pub self_rel_bias: Option<String>,
     pub cross_norm: NormSpec,
     pub cross_q: LinearWeights,
     pub cross_k: LinearWeights,
     pub cross_v: LinearWeights,
     pub cross_o: LinearWeights,
+    pub cross_q_norm: Option<String>,
+    pub cross_k_norm: Option<String>,
     pub ffn_norm: NormSpec,
     pub ffn: EncoderFfn,
 }
@@ -192,9 +196,13 @@ pub struct T5CrossDecoderLayer {
 pub struct T5DecoderDefinition {
     pub heads: usize,
     pub kv_heads: usize,
+    pub cross_kv_heads: usize,
     pub head_width: usize,
+    pub attention_scale: f32,
+    pub self_rope: Option<(usize, f64, f32, RotaryLayout)>,
     pub num_buckets: usize,
     pub max_distance: usize,
+    pub epsilon: f32,
     pub layers: Vec<T5CrossDecoderLayer>,
     pub output_norm: NormSpec,
     pub output: LinearWeights,
@@ -210,6 +218,8 @@ pub struct EncoderDefinition {
     pub input_vocab: usize,
     pub embedding: String,
     pub embedding_scale: f32,
+    /// Optional small-width embedding slice + linear projection (`kokoro` ALBERT).
+    pub token_embd_proj: Option<(usize, LinearWeights)>,
     pub token_types: Option<String>,
     pub position_embedding: Option<String>,
     pub embedding_norm: Option<NormSpec>,
@@ -251,9 +261,13 @@ pub struct NonCausalEncoder {
 
 impl NonCausalEncoder {
     pub fn new(def: EncoderDefinition, max_inline_bytes: usize) -> Result<Self> {
-        if def.hidden == 0 || def.context == 0 || def.input_vocab == 0 || def.layers.is_empty() {
+        if def.hidden == 0
+            || def.context == 0
+            || def.input_vocab == 0
+            || (def.layers.is_empty() && def.t5_decoder.is_none())
+        {
             return Err(bad(
-                "encoder requires positive hidden width, context, vocab size, and at least one layer",
+                "encoder requires positive hidden width, context, vocab size, and at least one encoder or decoder layer",
             ));
         }
         if !def.tensors.contains_key(&def.embedding) {
@@ -424,16 +438,43 @@ impl NonCausalEncoder {
         context_limit: Option<std::num::NonZeroUsize>,
         limits: Limits,
     ) -> Result<BuiltEncoderModel> {
+        self.build_with_source(
+            onnx_genai_metadata::SequenceInputKind::TokenIds,
+            context_limit,
+            limits,
+        )
+    }
+
+    pub fn build_with_source(
+        &self,
+        sequence_source: onnx_genai_metadata::SequenceInputKind,
+        context_limit: Option<std::num::NonZeroUsize>,
+        limits: Limits,
+    ) -> Result<BuiltEncoderModel> {
         let _ = self.max_inline_bytes;
         let max_seq = context_limit.map_or(self.def.context, |l| self.def.context.min(l.get()));
         let mut graph = GraphBuilder::new(limits);
         let seq_sym = graph.symbol("sequence")?;
-        let input_ids = graph.input("input_ids", DataType::Int64, vec![1usize.into(), seq_sym])?;
+        let (seq_port, raw_embeds) = match sequence_source {
+            onnx_genai_metadata::SequenceInputKind::TokenIds => {
+                let ids =
+                    graph.input("input_ids", DataType::Int64, vec![1usize.into(), seq_sym])?;
+                (ids, None)
+            }
+            onnx_genai_metadata::SequenceInputKind::InputsEmbeds => {
+                let emb = graph.input(
+                    "inputs_embeds",
+                    DataType::Float32,
+                    vec![1usize.into(), seq_sym, self.def.hidden.into()],
+                )?;
+                (emb.clone(), Some(emb))
+            }
+        };
 
-        // Build position vector [0, 1, ..., seq - 1] dynamically from input_ids shape.
+        // Build position vector [0, 1, ..., seq - 1] dynamically from sequence port shape.
         let (positions_1d, positions_2d) = {
             let mut op = graph.ops();
-            let id_shape = op.shape(&input_ids)?;
+            let id_shape = op.shape(&seq_port)?;
             let seq_len_1d = op.onnx(
                 "Slice",
                 &[
@@ -458,52 +499,71 @@ impl NonCausalEncoder {
             (positions_1d, positions_2d)
         };
 
-        // Input embeddings
-        let mut x = graph.ops().with_scope("encoder/embed", |scope| {
-            let emb = read_parameter_rows(
-                scope,
-                &self.param(&self.def.embedding)?,
-                &input_ids,
-                DataType::Float32,
-            )?;
-            let mut emb = if (self.def.embedding_scale - 1.0).abs() > 1e-7 {
-                scope.onnx(
-                    "Mul",
-                    &[(&emb).into(), Input::F32(self.def.embedding_scale)],
-                    &[],
-                )?
-            } else {
-                emb
-            };
-            if let Some(tt_key) = &self.def.token_types {
-                let tt_param = self.param(tt_key)?;
-                let zero = scope.onnx(
-                    "Constant",
-                    &[],
-                    &[(
-                        "value",
-                        Attribute::Tensor(TensorData::from_raw(
-                            DataType::Int64,
-                            vec![1],
-                            0i64.to_le_bytes().to_vec(),
-                        )),
-                    )],
+        // Input embeddings (or pre-conditioned `inputs_embeds` for voice/stress TTS encoders)
+        let mut x = if let Some(emb) = raw_embeds {
+            emb
+        } else {
+            graph.ops().with_scope("encoder/embed", |scope| {
+                let emb = read_parameter_rows(
+                    scope,
+                    &self.param(&self.def.embedding)?,
+                    &seq_port,
+                    DataType::Float32,
                 )?;
-                let row0 = read_parameter_rows(scope, &tt_param, &zero, DataType::Float32)?;
-                let row0 = scope.reshape_to(&row0, &[1, 1, self.def.hidden as i64])?;
-                emb = scope.add(&emb, &row0)?;
-            }
-            if let Some(pos_key) = &self.def.position_embedding {
-                let pos_param = self.param(pos_key)?;
-                let pos_emb =
-                    read_parameter_rows(scope, &pos_param, &positions_2d, DataType::Float32)?;
-                emb = scope.add(&emb, &pos_emb)?;
-            }
-            if let Some(norm) = &self.def.embedding_norm {
-                emb = self.apply_norm(scope, norm, emb)?;
-            }
-            Ok(emb)
-        })?;
+                let mut emb = if (self.def.embedding_scale - 1.0).abs() > 1e-7 {
+                    scope.onnx(
+                        "Mul",
+                        &[(&emb).into(), Input::F32(self.def.embedding_scale)],
+                        &[],
+                    )?
+                } else {
+                    emb
+                };
+                if let Some((tok_w, _)) = &self.def.token_embd_proj {
+                    emb = scope.onnx(
+                        "Slice",
+                        &[
+                            (&emb).into(),
+                            Input::Ints(&[0]),
+                            Input::Ints(&[*tok_w as i64]),
+                            Input::Ints(&[2]),
+                        ],
+                        &[],
+                    )?;
+                }
+                if let Some(tt_key) = &self.def.token_types {
+                    let tt_param = self.param(tt_key)?;
+                    let zero = scope.onnx(
+                        "Constant",
+                        &[],
+                        &[(
+                            "value",
+                            Attribute::Tensor(TensorData::from_raw(
+                                DataType::Int64,
+                                vec![1],
+                                0i64.to_le_bytes().to_vec(),
+                            )),
+                        )],
+                    )?;
+                    let row0 = read_parameter_rows(scope, &tt_param, &zero, DataType::Float32)?;
+                    let row0 = scope.reshape_to(&row0, &[1, 1, self.def.hidden as i64])?;
+                    emb = scope.add(&emb, &row0)?;
+                }
+                if let Some(pos_key) = &self.def.position_embedding {
+                    let pos_param = self.param(pos_key)?;
+                    let pos_emb =
+                        read_parameter_rows(scope, &pos_param, &positions_2d, DataType::Float32)?;
+                    emb = scope.add(&emb, &pos_emb)?;
+                }
+                if let Some(norm) = &self.def.embedding_norm {
+                    emb = self.apply_norm(scope, norm, emb)?;
+                }
+                if let Some((_, proj_w)) = &self.def.token_embd_proj {
+                    emb = self.make_linear(proj_w)?.forward(scope, emb)?;
+                }
+                Ok(emb)
+            })?
+        };
 
         // Optional EmbeddingGemma2 per-layer input projection: [1, seq, n_layer, n_embd_per_layer]
         let per_layer_all = if let Some(ple) = &self.def.per_layer_input {
@@ -803,6 +863,45 @@ impl NonCausalEncoder {
                     }
                 };
                 let ffn_out = lscope.with_scope("ffn", |fscope| {
+                    let ffn_in = if let Some((dw_w, dw_b)) = &layer.ffn_pre_dwconv {
+                        let p = self.param(dw_w)?;
+                        let k = *p.binding().logical_shape.last().unwrap_or(&7) as i64;
+                        let pad = k / 2;
+                        let w_raw = read_parameter(fscope, &p, DataType::Float32)?;
+                        let w_3d = fscope.reshape_to(&w_raw, &[self.def.hidden as i64, 1, k])?;
+                        let x_bct = fscope.onnx(
+                            "Transpose",
+                            &[(&ffn_in).into()],
+                            &[("perm", Attribute::Ints(vec![0, 2, 1]))],
+                        )?;
+                        let conv_in = if let Some(bk) = dw_b {
+                            let b = read_parameter(fscope, &self.param(bk)?, DataType::Float32)?;
+                            fscope.onnx(
+                                "Conv",
+                                &[(&x_bct).into(), (&w_3d).into(), (&b).into()],
+                                &[
+                                    ("group", Attribute::Int(self.def.hidden as i64)),
+                                    ("pads", Attribute::Ints(vec![pad, pad])),
+                                ],
+                            )?
+                        } else {
+                            fscope.onnx(
+                                "Conv",
+                                &[(&x_bct).into(), (&w_3d).into()],
+                                &[
+                                    ("group", Attribute::Int(self.def.hidden as i64)),
+                                    ("pads", Attribute::Ints(vec![pad, pad])),
+                                ],
+                            )?
+                        };
+                        fscope.onnx(
+                            "Transpose",
+                            &[(&conv_in).into()],
+                            &[("perm", Attribute::Ints(vec![0, 2, 1]))],
+                        )?
+                    } else {
+                        ffn_in
+                    };
                     self.apply_ffn(fscope, &layer.ffn, ffn_in)
                 })?;
                 let mut layer_out = match self.def.norm_placement {
@@ -1043,12 +1142,77 @@ impl NonCausalEncoder {
                         // 1. Causal self-attention with T5 relative bias + KV cache
                         let sa_in = self.apply_norm(lscope, &layer.self_norm, x.clone())?;
                         let (sa_out, pres_k, pres_v) = lscope.with_scope("self_attn", |s| {
-                            let q = self.make_linear(&layer.self_q)?.forward(s, sa_in.clone())?;
-                            let k = self.make_linear(&layer.self_k)?.forward(s, sa_in.clone())?;
-                            let v = self.make_linear(&layer.self_v)?.forward(s, sa_in)?;
-                            let q = split_heads(s, q, dec.heads, dec.head_width)?;
-                            let k = split_heads(s, k, dec.kv_heads, dec.head_width)?;
+                            let (q, k, v) = match &layer.self_qkv {
+                                QkvWeights::Separate { query, key, value } => (
+                                    self.make_linear(query)?.forward(s, sa_in.clone())?,
+                                    self.make_linear(key)?.forward(s, sa_in.clone())?,
+                                    self.make_linear(value)?.forward(s, sa_in)?,
+                                ),
+                                QkvWeights::Fused {
+                                    projection,
+                                    widths,
+                                    output_biases,
+                                } => {
+                                    let qkv = self.make_linear(projection)?.forward(s, sa_in)?;
+                                    let mut parts = s.onnx_multi(
+                                        "Split",
+                                        3,
+                                        &[
+                                            (&qkv).into(),
+                                            Input::Ints(&[
+                                                widths[0] as i64,
+                                                widths[1] as i64,
+                                                widths[2] as i64,
+                                            ]),
+                                        ],
+                                        &[("axis", Attribute::Int(-1))],
+                                    )?;
+                                    let mut v = parts.pop().unwrap();
+                                    let mut k = parts.pop().unwrap();
+                                    let mut q = parts.pop().unwrap();
+                                    if let Some([qb, kb, vb]) = output_biases {
+                                        let qbv =
+                                            read_parameter(s, &self.param(qb)?, DataType::Float32)?;
+                                        let kbv =
+                                            read_parameter(s, &self.param(kb)?, DataType::Float32)?;
+                                        let vbv =
+                                            read_parameter(s, &self.param(vb)?, DataType::Float32)?;
+                                        q = s.add(&q, &qbv)?;
+                                        k = s.add(&k, &kbv)?;
+                                        v = s.add(&v, &vbv)?;
+                                    }
+                                    (q, k, v)
+                                }
+                            };
+                            let mut q = split_heads(s, q, dec.heads, dec.head_width)?;
+                            let mut k = split_heads(s, k, dec.kv_heads, dec.head_width)?;
                             let v = split_heads(s, v, dec.kv_heads, dec.head_width)?;
+                            if let Some(qn) = &layer.self_q_norm {
+                                q = RmsNorm::new(self.param(qn)?, dec.epsilon, DataType::Float32)?
+                                    .forward(s, q)?;
+                            }
+                            if let Some(kn) = &layer.self_k_norm {
+                                k = RmsNorm::new(self.param(kn)?, dec.epsilon, DataType::Float32)?
+                                    .forward(s, k)?;
+                            }
+                            if let Some((rot_w, base, scale, layout)) = dec.self_rope {
+                                let rotary = Rotary::new(
+                                    rot_w.min(dec.head_width),
+                                    base,
+                                    scale,
+                                    layout,
+                                    None,
+                                    1.0,
+                                )?;
+                                let q_pos_2d = s.onnx(
+                                    "Unsqueeze",
+                                    &[(&q_pos).into(), Input::Ints(&[0])],
+                                    &[],
+                                )?;
+                                let (cos, sin) = rotary.phases(s, &q_pos_2d)?;
+                                q = rotary.rotate(s, &q, &cos, &sin, dec.heads)?;
+                                k = rotary.rotate(s, &k, &cos, &sin, dec.kv_heads)?;
+                            }
                             let pres_k = s.onnx(
                                 "Concat",
                                 &[(&past_kv[i].0).into(), (&k).into()],
@@ -1059,15 +1223,6 @@ impl NonCausalEncoder {
                                 &[(&past_kv[i].1).into(), (&v).into()],
                                 &[("axis", Attribute::Int(2))],
                             )?;
-                            let rel_bias = build_t5_relative_bias(
-                                s,
-                                &q_pos,
-                                &k_pos,
-                                &self.param(&layer.self_rel_bias)?,
-                                dec.num_buckets,
-                                dec.max_distance,
-                                false,
-                            )?;
                             let qp =
                                 s.onnx("Unsqueeze", &[(&q_pos).into(), Input::Ints(&[1])], &[])?;
                             let kp =
@@ -1075,15 +1230,28 @@ impl NonCausalEncoder {
                             let keep = s.onnx("LessOrEqual", &[(&kp).into(), (&qp).into()], &[])?;
                             let keep_4d =
                                 s.onnx("Unsqueeze", &[(&keep).into(), Input::Ints(&[0, 1])], &[])?;
-                            let mask = s.onnx(
-                                "Where",
-                                &[
-                                    (&keep_4d).into(),
-                                    (&rel_bias).into(),
-                                    Input::F32(f32::NEG_INFINITY),
-                                ],
-                                &[],
-                            )?;
+                            let mask = if let Some(rel_key) = &layer.self_rel_bias {
+                                let rel_bias = build_t5_relative_bias(
+                                    s,
+                                    &q_pos,
+                                    &k_pos,
+                                    &self.param(rel_key)?,
+                                    dec.num_buckets,
+                                    dec.max_distance,
+                                    false,
+                                )?;
+                                s.onnx(
+                                    "Where",
+                                    &[
+                                        (&keep_4d).into(),
+                                        (&rel_bias).into(),
+                                        Input::F32(f32::NEG_INFINITY),
+                                    ],
+                                    &[],
+                                )?
+                            } else {
+                                keep_4d
+                            };
                             let ctx = s.onnx(
                                 "Attention",
                                 &[
@@ -1094,7 +1262,7 @@ impl NonCausalEncoder {
                                 ],
                                 &[
                                     ("is_causal", Attribute::Int(0)),
-                                    ("scale", Attribute::Float(1.0)),
+                                    ("scale", Attribute::Float(dec.attention_scale)),
                                 ],
                             )?;
                             let ctx = s.onnx(
@@ -1119,15 +1287,23 @@ impl NonCausalEncoder {
                             let v = self
                                 .make_linear(&layer.cross_v)?
                                 .forward(s, enc_hidden.clone())?;
-                            let q = split_heads(s, q, dec.heads, dec.head_width)?;
-                            let k = split_heads(s, k, dec.kv_heads, dec.head_width)?;
-                            let v = split_heads(s, v, dec.kv_heads, dec.head_width)?;
+                            let mut q = split_heads(s, q, dec.heads, dec.head_width)?;
+                            let mut k = split_heads(s, k, dec.cross_kv_heads, dec.head_width)?;
+                            let v = split_heads(s, v, dec.cross_kv_heads, dec.head_width)?;
+                            if let Some(qn) = &layer.cross_q_norm {
+                                q = RmsNorm::new(self.param(qn)?, dec.epsilon, DataType::Float32)?
+                                    .forward(s, q)?;
+                            }
+                            if let Some(kn) = &layer.cross_k_norm {
+                                k = RmsNorm::new(self.param(kn)?, dec.epsilon, DataType::Float32)?
+                                    .forward(s, k)?;
+                            }
                             let ctx = s.onnx(
                                 "Attention",
                                 &[(&q).into(), (&k).into(), (&v).into()],
                                 &[
                                     ("is_causal", Attribute::Int(0)),
-                                    ("scale", Attribute::Float(1.0)),
+                                    ("scale", Attribute::Float(dec.attention_scale)),
                                 ],
                             )?;
                             let ctx = s.onnx(
