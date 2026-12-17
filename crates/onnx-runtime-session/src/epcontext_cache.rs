@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{Result, SessionError};
 
-const CACHE_SCHEMA_TAG: &[u8] = b"nxrt-epcontext-cache-v2";
+const CACHE_SCHEMA_TAG: &[u8] = b"nxrt-epcontext-cache-v3";
 
 /// Stable 64-hex-character SHA-256 fingerprint identifying one compiled
 /// `(model, static shape profile, plugin EP)` artifact.
@@ -76,7 +76,11 @@ impl EpContextDiskCache {
     }
 
     pub fn entry(&self, key: &EpContextCacheKey) -> EpContextCacheEntry {
-        let ctx_onnx_path = self.root.join(format!("{}_ctx.onnx", key.as_str()));
+        // Isolate every cache key in its own subdirectory so plugin-written
+        // sidecars (e.g. `<fused_node_name>.ctx` or `*_qnn.bin`) cannot collide
+        // across distinct specializations such as AR-N prefill vs AR-1 decode.
+        let entry_dir = self.root.join(key.as_str());
+        let ctx_onnx_path = entry_dir.join("model_ctx.onnx");
         let compat_path = compat_sidecar_path(&ctx_onnx_path);
         EpContextCacheEntry {
             ctx_onnx_path,
@@ -186,12 +190,7 @@ fn hash_attr(h: &mut Sha256, attr: &Attribute, weights: &WeightStore) -> Result<
         }
         Attribute::Tensor(t) => {
             h.update([7u8]);
-            h.update((t.dtype.to_onnx() as u32).to_le_bytes());
-            h.update((t.dims.len() as u64).to_le_bytes());
-            for &d in &t.dims {
-                h.update((d as u64).to_le_bytes());
-            }
-            hash_bytes(h, t.data.as_slice());
+            hash_tensor_data(h, t);
         }
         Attribute::Graph(sub) => {
             h.update([8u8]);
@@ -210,6 +209,19 @@ fn hash_attr(h: &mut Sha256, attr: &Attribute, weights: &WeightStore) -> Result<
         }
     }
     Ok(())
+}
+
+fn hash_tensor_data(h: &mut Sha256, t: &onnx_runtime_ir::TensorData) {
+    h.update((t.dtype.to_onnx() as u32).to_le_bytes());
+    h.update((t.dims.len() as u64).to_le_bytes());
+    for &d in &t.dims {
+        h.update((d as u64).to_le_bytes());
+    }
+    hash_bytes(h, t.data.as_slice());
+    h.update((t.strings.len() as u64).to_le_bytes());
+    for s in t.strings.iter() {
+        hash_bytes(h, s);
+    }
 }
 
 fn hash_file_identity(h: &mut Sha256, path: &Path) {
@@ -236,8 +248,13 @@ fn hash_value_ref(h: &mut Sha256, graph: &Graph, vid: onnx_runtime_ir::ValueId) 
 }
 
 fn hash_graph_body(h: &mut Sha256, graph: &Graph, weights: &WeightStore) -> Result<()> {
-    // 1. IR version & opset imports (sorted).
+    // 1. IR version, model metadata properties, & opset imports (sorted).
     h.update(graph.ir_version.unwrap_or(0).to_le_bytes());
+    h.update((graph.model_metadata_props.len() as u64).to_le_bytes());
+    for prop in graph.model_metadata_props.iter() {
+        hash_str(h, &prop.key);
+        hash_str(h, &prop.value);
+    }
     let mut opsets: Vec<(&String, &u64)> = graph.opset_imports().iter().collect();
     opsets.sort_by_key(|(domain, _)| domain.as_str());
     h.update((opsets.len() as u64).to_le_bytes());
@@ -338,12 +355,7 @@ fn hash_graph_body(h: &mut Sha256, graph: &Graph, weights: &WeightStore) -> Resu
         match weight {
             WeightRef::Inline(t) => {
                 h.update([1u8]);
-                h.update((t.dtype.to_onnx() as u32).to_le_bytes());
-                h.update((t.dims.len() as u64).to_le_bytes());
-                for &d in &t.dims {
-                    h.update((d as u64).to_le_bytes());
-                }
-                hash_bytes(h, t.data.as_slice());
+                hash_tensor_data(h, t);
             }
             WeightRef::External { dtype, dims, .. } => {
                 h.update([2u8]);
@@ -518,6 +530,7 @@ mod tests {
         else {
             panic!("expected initial cache miss");
         };
+        std::fs::create_dir_all(entry.ctx_onnx_path.parent().unwrap()).unwrap();
         std::fs::write(&entry.ctx_onnx_path, b"placeholder").unwrap();
         let EpContextCacheLookup::Hit(hit_path) =
             cache.lookup(&key, None, None, spec.device_type(), spec.profile())

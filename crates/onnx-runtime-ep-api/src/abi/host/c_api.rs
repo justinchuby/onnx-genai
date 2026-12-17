@@ -2160,10 +2160,14 @@ pub(super) unsafe extern "C" fn host_ep_graph_support_info_add_single_node(
             "EpGraphSupportInfo_AddSingleNode: null support or node pointer; pass live handles",
         );
     }
-    support_from_ptr(support)
-        .fused_groups
-        .push((vec![node_from_ptr(node).id], false));
-    ptr::null_mut()
+    // Single-node registered-kernel claims require kernel-registry dispatch
+    // rather than `OrtEp::Compile`; fail explicitly so registry-only plugins
+    // without a `Compile` callback are never misrouted into graph compilation.
+    let msg = CString::new(
+        "EpGraphSupportInfo_AddSingleNode: registered single-node kernel claims are not yet supported by nxrt's compiled-partition plugin host; use EpGraphSupportInfo_AddNodesToFuse for compiled partitions",
+    )
+    .expect("static diagnostic is NUL-free");
+    unsafe { ((*ort_api()).CreateStatus.unwrap())(ort::ORT_NOT_IMPLEMENTED, msg.as_ptr()) }
 }
 
 pub(super) unsafe extern "C" fn host_node_get_ep_name(
