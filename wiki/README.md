@@ -56,6 +56,7 @@ updated: 2026-12-16
 - **两层 KV 前缀缓存:** [[memory/Tiered KV Prefix Cache]]
 - **MoE 路由倾斜:** [[memory/MoE Router Skew and Always-On Experts]]
 - **对话模板:** [[prompting/Chat Templates]]
+- **工具调用协议与方言:** [[prompting/Tool-Call Protocols and Dialects]]
 - **追踪:** [[observability/Tracing and Profiling]]
 - **性能工程:** [[performance/Performance Engineering Playbook]]
 - **分块 prefill:** [[performance/Chunked Prefill]]
