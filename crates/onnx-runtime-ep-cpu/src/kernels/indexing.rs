@@ -1150,12 +1150,16 @@ where
 
 pub struct OneHotKernel {
     axis: i64,
+    wrap_negative_indices: bool,
 }
-pub struct OneHotFactory;
+pub struct OneHotFactory {
+    pub wrap_negative_indices: bool,
+}
 impl KernelFactory for OneHotFactory {
     fn create(&self, node: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         Ok(Box::new(OneHotKernel {
             axis: node.attr("axis").and_then(Attribute::as_int).unwrap_or(-1),
+            wrap_negative_indices: self.wrap_negative_indices,
         }))
     }
 }
@@ -1231,6 +1235,7 @@ impl Kernel for OneHotKernel {
             staged.as_mut_ptr()
         };
 
+        let depth_i128 = depth as i128;
         // SAFETY: `dst_ptr` covers `out_elems * element_size` writable bytes and
         // `off_value`/`on_value` live in the distinct `values_bytes` Vec.
         unsafe {
@@ -1239,11 +1244,15 @@ impl Kernel for OneHotKernel {
                 let idx_base = o * inner;
                 let out_slab = o * depth * inner;
                 for i in 0..inner {
-                    let index = indices_vec[idx_base + i];
-                    if index < 0 || index as usize >= depth {
+                    let raw = i128::from(indices_vec[idx_base + i]);
+                    let resolved = if raw >= 0 && raw < depth_i128 {
+                        raw as usize
+                    } else if self.wrap_negative_indices && raw < 0 && raw >= -depth_i128 {
+                        (raw + depth_i128) as usize
+                    } else {
                         continue;
-                    }
-                    let out_linear = out_slab + (index as usize) * inner + i;
+                    };
+                    let out_linear = out_slab + resolved * inner + i;
                     std::ptr::copy_nonoverlapping(
                         on_value.as_ptr(),
                         dst_ptr.add(out_linear * element_size),
@@ -1404,28 +1413,69 @@ mod tests {
         let depth = Owned::i64(&[], &[3]);
         let values = Owned::i32(&[2], &[2, 5]);
         let mut out = Owned::zeros(DataType::Int32, &[2, 3]);
-        OneHotKernel { axis: -1 }
-            .execute(
-                &[indices.view(), depth.view(), values.view()],
-                &mut [out.view_mut()],
-            )
-            .unwrap();
+        OneHotKernel {
+            axis: -1,
+            wrap_negative_indices: false,
+        }
+        .execute(
+            &[indices.view(), depth.view(), values.view()],
+            &mut [out.view_mut()],
+        )
+        .unwrap();
         assert_eq!(out.to_i32(), vec![5, 2, 2, 2, 2, 2]);
     }
 
     #[test]
-    fn one_hot_inserts_axis_before_indices_dimensions() {
-        let indices = Owned::i64(&[2, 2], &[0, 1, 1, 0]);
-        let depth = Owned::i64(&[], &[2]);
+    fn one_hot_opset11_wraps_negative_indices_and_preserves_bf16_bits() {
+        let indices = Owned::i64(&[3], &[-1, 3, -4]);
+        let depth = Owned::i64(&[], &[3]);
         let values = Owned::f32(&[2], &[0., 1.]);
-        let mut out = Owned::zeros_f32(&[2, 2, 2]);
-        OneHotKernel { axis: 1 }
-            .execute(
-                &[indices.view(), depth.view(), values.view()],
-                &mut [out.view_mut()],
-            )
-            .unwrap();
-        assert_eq!(out.to_f32(), vec![1., 0., 0., 1., 0., 1., 1., 0.]);
+        let mut out = Owned::zeros_f32(&[3, 3]);
+        OneHotKernel {
+            axis: -1,
+            wrap_negative_indices: true,
+        }
+        .execute(
+            &[indices.view(), depth.view(), values.view()],
+            &mut [out.view_mut()],
+        )
+        .unwrap();
+        assert_eq!(out.to_f32(), vec![0., 0., 1., 0., 0., 0., 0., 0., 0.]);
+
+        let bf_idx = Owned::i64(&[3], &[0, 2, 1]);
+        let bf_vals = Owned::bf16(&[2], &[-1.5, 2.25]);
+        let mut bf_out = Owned::zeros(DataType::BFloat16, &[3, 3]);
+        OneHotKernel {
+            axis: -1,
+            wrap_negative_indices: true,
+        }
+        .execute(
+            &[bf_idx.view(), depth.view(), bf_vals.view()],
+            &mut [bf_out.view_mut()],
+        )
+        .unwrap();
+        assert_eq!(
+            bf_out.to_bf16_as_f32(),
+            vec![2.25, -1.5, -1.5, -1.5, -1.5, 2.25, -1.5, 2.25, -1.5]
+        );
+    }
+
+    #[test]
+    fn one_hot_inserts_axis_before_indices_dimensions() {
+        let indices = Owned::i64(&[2, 2], &[0, 2, 1, 0]);
+        let depth = Owned::i64(&[], &[3]);
+        let values = Owned::i32(&[2], &[4, 9]);
+        let mut out = Owned::zeros(DataType::Int32, &[2, 3, 2]);
+        OneHotKernel {
+            axis: 1,
+            wrap_negative_indices: true,
+        }
+        .execute(
+            &[indices.view(), depth.view(), values.view()],
+            &mut [out.view_mut()],
+        )
+        .unwrap();
+        assert_eq!(out.to_i32(), vec![9, 4, 4, 4, 4, 9, 4, 9, 9, 4, 4, 4]);
     }
     #[test]
     fn indexed_bf16_movement_preserves_bits() {
@@ -1536,12 +1586,15 @@ mod tests {
         let oh_vals = Owned::f32(&[2], &[0., 1.]);
         let mut oh_out = Owned::zeros_f32(&[2, 2]);
         assert!(
-            OneHotKernel { axis: i64::MIN }
-                .execute(
-                    &[oh_idx.view(), oh_depth.view(), oh_vals.view()],
-                    &mut [oh_out.view_mut()]
-                )
-                .is_err()
+            OneHotKernel {
+                axis: i64::MIN,
+                wrap_negative_indices: true,
+            }
+            .execute(
+                &[oh_idx.view(), oh_depth.view(), oh_vals.view()],
+                &mut [oh_out.view_mut()]
+            )
+            .is_err()
         );
 
         // 1b. Empty outputs must still validate nonempty indices, and zero-axis

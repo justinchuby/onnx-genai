@@ -856,7 +856,7 @@ pub mod movement_ops;
 pub mod msft_attention;
 pub mod multi_head_attention;
 mod negative_log_likelihood_loss;
-pub mod onehot;
+
 mod packed_matmul;
 pub mod packed_multi_head_attention;
 pub mod packed_varlen_attention;
@@ -2571,7 +2571,9 @@ pub(crate) fn build_cpu_registry_with_resources(
     rec.register(
         OpKey::new("OneHot", "", 9),
         onnx_runtime_ep_api::WorkspacePlanning::None,
-        Box::new(indexing::OneHotFactory),
+        Box::new(indexing::OneHotFactory {
+            wrap_negative_indices: false,
+        }),
     ); // TensorScatter (opset 24) standardizes the KV-cache update that GenAI
     // decoders previously expressed as ScatterND or a contrib op.
     rec.register(
@@ -2583,7 +2585,9 @@ pub(crate) fn build_cpu_registry_with_resources(
     rec.register(
         OpKey::new("OneHot", "", 11),
         onnx_runtime_ep_api::WorkspacePlanning::None,
-        Box::new(onehot::OneHotFactory),
+        Box::new(indexing::OneHotFactory {
+            wrap_negative_indices: true,
+        }),
     );
     rec.register(
         OpKey::new("BitShift", "", onnx_runtime_ep_api::bitshift::SINCE_VERSION),
