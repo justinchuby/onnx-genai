@@ -110,6 +110,7 @@ pub mod weight_paging;
 pub use capture::{require_subgraph_graph_capturable, subgraph_graph_capturable};
 pub use cufft::{CufftPlanCacheStats, cufft_plan_cache_stats};
 pub use dynamic_library::set_wheel_search_paths;
+pub use kernels::PACKED_GROUPED_CAPTURE_ERROR_ROUTE;
 pub use kernels::attention::AttentionKernel;
 pub use kernels::block_quantized_moe::{
     AdmittedBlockQuantizedMoeBanks, BlockQuantizedMoeBank, BlockQuantizedMoeBankIdentity,
