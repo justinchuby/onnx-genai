@@ -604,11 +604,19 @@ fn execute_cumulative(
                 "{op}: axis must contain exactly one element"
             )));
         };
-        let axis = if raw < 0 { raw + rank as i64 } else { raw };
-        if axis < 0 || axis as usize >= rank {
-            return Err(EpError::KernelFailed(format!("{op}: axis out of range")));
+        let normalized = if raw < 0 {
+            raw.checked_add(rank as i64)
+        } else {
+            Some(raw)
+        };
+        match normalized.and_then(|v| usize::try_from(v).ok()) {
+            Some(a) if a < rank => a,
+            _ => {
+                return Err(EpError::KernelFailed(format!(
+                    "{op}: axis {raw} out of range for rank {rank}"
+                )));
+            }
         }
-        axis as usize
     };
     if outputs[0].dtype != inputs[0].dtype
         || (matches!(cumulative_op, CumulativeOp::Product) && outputs[0].shape != inputs[0].shape)
@@ -1461,5 +1469,19 @@ mod log_cum_sum_exp_tests {
         assert_eq!(&y[..2], &[0., 1000.]);
         assert!((y[2] - 9.357_623e-14).abs() < 1e-19);
         assert!((y[3] - 1_000.693_2).abs() < 1e-4);
+    }
+
+    #[test]
+    fn cumsum_rejects_i64_min_axis_without_overflow() {
+        let x = Owned::f32(&[2, 2], &[1., 2., 3., 4.]);
+        let axis = Owned::i64(&[], &[i64::MIN]);
+        let mut y = Owned::zeros_f32(&[2, 2]);
+        let err = CumSumKernel {
+            exclusive: false,
+            reverse: false,
+        }
+        .execute(&[x.view(), axis.view()], &mut [y.view_mut()])
+        .unwrap_err();
+        assert!(err.to_string().contains("out of range"), "{err}");
     }
 }
