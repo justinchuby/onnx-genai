@@ -474,7 +474,9 @@ fn packed_matmul(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
             ));
         }
         let out_dtype = match ctx.node.attr("output_dtype").and_then(Attribute::as_int) {
-            Some(code) => DataType::from_onnx(code as i32)
+            Some(code) => i32::try_from(code)
+                .ok()
+                .and_then(DataType::from_onnx)
                 .filter(|&dt| onnx_runtime_ir::gguf_functions::is_float_compute_dtype(dt))
                 .ok_or_else(|| invalid("output_dtype must be FLOAT, FLOAT16 or BFLOAT16".into()))?,
             None => DataType::Float32,

@@ -411,7 +411,9 @@ fn quantized_output_dtype(ctx: &InferenceContext) -> Result<Option<DataType>, Sh
     else {
         return Ok(None);
     };
-    DataType::from_onnx(raw as i32)
+    i32::try_from(raw)
+        .ok()
+        .and_then(DataType::from_onnx)
         .map(Some)
         .ok_or_else(|| ShapeInferError::Invalid {
             op: ctx.op().into(),
