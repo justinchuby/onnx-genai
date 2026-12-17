@@ -3512,3 +3512,594 @@ fn sequence_promotion_never_retains_a_borrowed_input_alias() {
     assert!(executor.parked_input_buffers.is_empty());
 }
 
+#[test]
+fn capacity_kv_output_shapes_seed_only_for_pinned_capacity_attention() {
+    use onnx_runtime_ir::DeviceId;
+
+    let build_attention_graph = |with_mask: bool| {
+        let mut graph = Graph::new();
+        graph.set_opset_import(String::new(), 23);
+
+        let sym = Dim::Symbolic;
+        let st = Dim::Static;
+        let batch = graph.create_symbol(Some("batch".into()));
+        let past_seq = graph.create_symbol(Some("past_seq".into()));
+        let total_seq = graph.create_symbol(Some("total_seq".into()));
+        let present_seq = graph.create_symbol(None);
+
+        let q = graph.create_named_value("q", DataType::Float32, vec![sym(batch), st(2), st(1), st(4)]);
+        let k = graph.create_named_value("k", DataType::Float32, vec![sym(batch), st(2), st(1), st(4)]);
+        let v = graph.create_named_value("v", DataType::Float32, vec![sym(batch), st(2), st(1), st(4)]);
+        let mask = with_mask.then(|| {
+            let m = graph.create_named_value(
+                "attn_mask",
+                DataType::Bool,
+                vec![sym(batch), st(1), st(1), sym(total_seq)],
+            );
+            graph.add_input(m);
+            m
+        });
+        let past_k = graph.create_named_value(
+            "past_k",
+            DataType::Float32,
+            vec![sym(batch), st(2), sym(past_seq), st(4)],
+        );
+        let past_v = graph.create_named_value(
+            "past_v",
+            DataType::Float32,
+            vec![sym(batch), st(2), sym(past_seq), st(4)],
+        );
+        for &inp in &[q, k, v, past_k, past_v] {
+            graph.add_input(inp);
+        }
+
+        let out_y = graph.create_named_value("y", DataType::Float32, vec![sym(batch), st(2), st(1), st(4)]);
+        let present_k = graph.create_named_value(
+            "present_k",
+            DataType::Float32,
+            vec![sym(batch), st(2), sym(present_seq), st(4)],
+        );
+        let present_v = graph.create_named_value(
+            "present_v",
+            DataType::Float32,
+            vec![sym(batch), st(2), sym(present_seq), st(4)],
+        );
+        for &out in &[out_y, present_k, present_v] {
+            graph.add_output(out);
+        }
+
+        let mut attn = Node::new(
+            NodeId(0),
+            "Attention",
+            vec![Some(q), Some(k), Some(v), mask, Some(past_k), Some(past_v)],
+            vec![out_y, present_k, present_v],
+        );
+        attn.attributes.insert("is_causal".into(), Attribute::Int(1));
+        graph.insert_node(attn);
+        (graph, past_k, past_v, present_k, present_v)
+    };
+
+    let make_ext_val = |shape: Vec<usize>, ptr: usize| ExternalValue {
+        backing_source: None,
+        dtype: DataType::Float32,
+        shape,
+        accepts_subshape: true,
+        strides: None,
+        fixed_stride_shape: None,
+        ptr,
+        len: 2 * 16 * 4 * 4,
+        alignment: 64,
+        device: DeviceId::new(DeviceType::Cpu, 0),
+    };
+
+    // Masked (capacity-form) Attention: unseeded before pinning and unseeded
+    // without matched past-KV external bindings; seeded to physical capacity
+    // once KV symbols are pinned and both past/present KV buffers match.
+    let (graph, past_k, past_v, present_k, present_v) = build_attention_graph(true);
+    let mut exec = Executor::build(
+        graph,
+        Arc::new(WeightStore::new()),
+        auto_detect_cpu_ep().unwrap(),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
+
+    let mut external = ExternalBindings::default();
+    let cap_shape = vec![1, 2, 16, 4];
+    external
+        .outputs
+        .insert(present_k, make_ext_val(cap_shape.clone(), 0x1000));
+    external
+        .outputs
+        .insert(present_v, make_ext_val(cap_shape.clone(), 0x1400));
+
+    let mut resolved = FastMap::default();
+    exec.seed_capacity_kv_output_shapes(&mut resolved, &external);
+    assert!(
+        !resolved.contains_key(&present_k) && !resolved.contains_key(&present_v),
+        "growing-KV Attention must not seed present_k/present_v before pinning"
+    );
+
+    assert!(exec.pin_fixed_capacity_kv_capture_symbols() > 0);
+    exec.seed_capacity_kv_output_shapes(&mut resolved, &external);
+    assert!(
+        !resolved.contains_key(&present_k) && !resolved.contains_key(&present_v),
+        "Attention must not seed present_k/present_v without matching external past_k/past_v bindings"
+    );
+
+    external
+        .inputs
+        .insert(past_k, make_ext_val(cap_shape.clone(), 0x1000));
+    external
+        .inputs
+        .insert(past_v, make_ext_val(cap_shape.clone(), 0x1400));
+    exec.seed_capacity_kv_output_shapes(&mut resolved, &external);
+    assert_eq!(resolved.get(&present_k), Some(&cap_shape));
+    assert_eq!(resolved.get(&present_v), Some(&cap_shape));
+
+    // Mask-less Attention is growing-KV, never capacity-form: must stay unseeded.
+    let (maskless_graph, mpk, mpv, mk, mv) = build_attention_graph(false);
+    let mut maskless_exec = Executor::build(
+        maskless_graph,
+        Arc::new(WeightStore::new()),
+        auto_detect_cpu_ep().unwrap(),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(maskless_exec.pin_fixed_capacity_kv_capture_symbols(), 0);
+    let mut maskless_resolved = FastMap::default();
+    let mut maskless_ext = ExternalBindings::default();
+    maskless_ext
+        .inputs
+        .insert(mpk, make_ext_val(cap_shape.clone(), 0x2000));
+    maskless_ext
+        .inputs
+        .insert(mpv, make_ext_val(cap_shape.clone(), 0x2400));
+    maskless_ext
+        .outputs
+        .insert(mk, make_ext_val(cap_shape.clone(), 0x2000));
+    maskless_ext
+        .outputs
+        .insert(mv, make_ext_val(cap_shape.clone(), 0x2400));
+    maskless_exec.seed_capacity_kv_output_shapes(&mut maskless_resolved, &maskless_ext);
+    assert!(
+        !maskless_resolved.contains_key(&mk) && !maskless_resolved.contains_key(&mv),
+        "mask-less growing Attention must never seed physical capacity shapes"
+    );
+}
+
+#[test]
+fn segmented_replay_restores_captured_segment_views_for_eager_seam() {
+    use crate::tensor::DeviceBindingSpec;
+    use onnx_runtime_ep_api::{
+        CaptureSupport, Cost, DeviceBuffer, EpConfig, ExecutionProvider,
+        ExecutionProviderCapabilities, Fence, Kernel, KernelMatch, Result as EpResult, TensorMut,
+        TensorView, ViewOutput,
+    };
+    use onnx_runtime_ir::{DeviceId, Shape, TensorLayout};
+    use std::sync::Mutex;
+
+    type RecordedOp = Box<dyn Fn() + Send + Sync>;
+
+    struct SegmentedViewMockEp {
+        cpu: Arc<dyn ExecutionProvider>,
+        capturing: Mutex<bool>,
+        segments: Mutex<Vec<Vec<RecordedOp>>>,
+        replay_calls: Mutex<usize>,
+    }
+
+    impl SegmentedViewMockEp {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                cpu: auto_detect_cpu_ep().unwrap(),
+                capturing: Mutex::new(false),
+                segments: Mutex::new(Vec::new()),
+                replay_calls: Mutex::new(0),
+            })
+        }
+    }
+
+    struct AddOneKernel {
+        ep: Arc<SegmentedViewMockEp>,
+    }
+
+    impl Kernel for AddOneKernel {
+        fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> EpResult<()> {
+            let len: usize = inputs[0].shape.iter().product();
+            let in_ptr = inputs[0].data.as_ptr::<f32>() as usize;
+            let out_ptr = outputs[0].data.as_ptr::<f32>() as usize;
+            let run = move || unsafe {
+                let src = std::slice::from_raw_parts(in_ptr as *const f32, len);
+                let dst = std::slice::from_raw_parts_mut(out_ptr as *mut f32, len);
+                for i in 0..len {
+                    dst[i] = src[i] + 1.0;
+                }
+            };
+            if *self.ep.capturing.lock().unwrap() {
+                self.ep
+                    .segments
+                    .lock()
+                    .unwrap()
+                    .last_mut()
+                    .unwrap()
+                    .push(Box::new(run));
+            } else {
+                run();
+            }
+            Ok(())
+        }
+
+        fn capture_support(&self) -> CaptureSupport {
+            CaptureSupport::Supported
+        }
+    }
+
+    struct ZeroCopyUnsqueezeKernel;
+
+    impl Kernel for ZeroCopyUnsqueezeKernel {
+        fn view_outputs(
+            &self,
+            inputs: &[TensorView<'_>],
+            _output_shapes: &[Vec<usize>],
+            _num_outputs: usize,
+        ) -> Option<Vec<ViewOutput>> {
+            let mut shape = Vec::with_capacity(inputs[0].shape.len() + 1);
+            shape.push(1);
+            shape.extend_from_slice(inputs[0].shape);
+            let strides = vec![inputs[0].shape[0] as i64, 1];
+            Some(vec![ViewOutput {
+                input_index: 0,
+                shape,
+                strides,
+                byte_offset: 0,
+            }])
+        }
+
+        fn execute(&self, _inputs: &[TensorView], _outputs: &mut [TensorMut]) -> EpResult<()> {
+            panic!("ZeroCopyUnsqueezeKernel must execute via view_outputs, not copy")
+        }
+
+        fn capture_support(&self) -> CaptureSupport {
+            CaptureSupport::Supported
+        }
+    }
+
+    struct EagerSeamDoubleKernel;
+
+    impl Kernel for EagerSeamDoubleKernel {
+        fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> EpResult<()> {
+            let len: usize = inputs[0].shape.iter().product();
+            unsafe {
+                let src = std::slice::from_raw_parts(inputs[0].data.as_ptr::<f32>(), len);
+                let dst = std::slice::from_raw_parts_mut(outputs[0].data.as_ptr::<f32>(), len);
+                for i in 0..len {
+                    dst[i] = src[i] * 2.0;
+                }
+            }
+            Ok(())
+        }
+
+        fn capture_support(&self) -> CaptureSupport {
+            CaptureSupport::unsupported("forced eager seam for segmented replay test")
+        }
+    }
+
+    struct SharedMockEp(Arc<SegmentedViewMockEp>);
+
+    impl ExecutionProvider for SharedMockEp {
+        fn name(&self) -> &str {
+            "segmented-view-mock"
+        }
+        fn device_type(&self) -> DeviceType {
+            DeviceType::Cpu
+        }
+        fn device_id(&self) -> DeviceId {
+            DeviceId::new(DeviceType::Cpu, 0)
+        }
+        fn initialize(&mut self, _config: &EpConfig) -> EpResult<()> {
+            Ok(())
+        }
+        fn shutdown(&mut self) -> EpResult<()> {
+            Ok(())
+        }
+        fn capabilities(&self) -> ExecutionProviderCapabilities {
+            ExecutionProviderCapabilities::stock()
+        }
+        fn supports_op(
+            &self,
+            op: &Node,
+            _opset: u64,
+            _shapes: &[Shape],
+            _input_dtypes: &[DataType],
+            _layouts: &[TensorLayout],
+        ) -> KernelMatch {
+            if matches!(
+                op.op_type.as_str(),
+                "AddOne" | "UnsqueezeView" | "EagerDouble"
+            ) {
+                KernelMatch::Supported {
+                    cost: Cost::default(),
+                    required_input_layouts: None,
+                    output_layouts: Vec::new(),
+                    workspace_planning: onnx_runtime_ep_api::WorkspacePlanning::None,
+                }
+            } else {
+                KernelMatch::Unsupported {
+                    reason: "unsupported mock op".into(),
+                }
+            }
+        }
+        fn get_kernel(
+            &self,
+            op: &Node,
+            _shapes: &[Vec<usize>],
+            _opset: u64,
+        ) -> EpResult<Box<dyn Kernel>> {
+            match op.op_type.as_str() {
+                "AddOne" => Ok(Box::new(AddOneKernel {
+                    ep: Arc::clone(&self.0),
+                })),
+                "UnsqueezeView" => Ok(Box::new(ZeroCopyUnsqueezeKernel)),
+                "EagerDouble" => Ok(Box::new(EagerSeamDoubleKernel)),
+                other => unreachable!("unexpected op {other}"),
+            }
+        }
+        fn allocate(&self, bytes: usize, alignment: usize) -> EpResult<DeviceBuffer> {
+            self.0.cpu.allocate(bytes, alignment)
+        }
+        fn deallocate(&self, buffer: DeviceBuffer) -> EpResult<()> {
+            self.0.cpu.deallocate(buffer)
+        }
+        fn copy(&self, src: &DeviceBuffer, dst: &mut DeviceBuffer, size: usize) -> EpResult<()> {
+            self.0.cpu.copy(src, dst, size)
+        }
+        fn copy_async(
+            &self,
+            src: &DeviceBuffer,
+            dst: &mut DeviceBuffer,
+            size: usize,
+        ) -> EpResult<Fence> {
+            self.0.cpu.copy_async(src, dst, size)
+        }
+        fn copy_from_host(&self, src: &[u8], dst: &mut DeviceBuffer) -> EpResult<()> {
+            self.0.cpu.copy_from_host(src, dst)
+        }
+        fn copy_to_host(&self, src: &DeviceBuffer, dst: &mut [u8]) -> EpResult<()> {
+            self.0.cpu.copy_to_host(src, dst)
+        }
+        fn sync(&self) -> EpResult<()> {
+            self.0.cpu.sync()
+        }
+        fn begin_device_graph_capture(&self, _kernels: &[&dyn Kernel]) -> EpResult<()> {
+            *self.0.capturing.lock().unwrap() = true;
+            self.0.segments.lock().unwrap().push(Vec::new());
+            Ok(())
+        }
+        fn end_device_graph_capture(&self) -> EpResult<()> {
+            *self.0.capturing.lock().unwrap() = false;
+            Ok(())
+        }
+        fn abort_device_graph_capture(&self) -> EpResult<()> {
+            *self.0.capturing.lock().unwrap() = false;
+            Ok(())
+        }
+        fn replay_device_graph(&self) -> EpResult<()> {
+            let count = self.0.segments.lock().unwrap().len();
+            for i in 0..count {
+                self.replay_device_graph_segment(i)?;
+            }
+            Ok(())
+        }
+        fn replay_device_graph_segment(&self, index: usize) -> EpResult<()> {
+            *self.0.replay_calls.lock().unwrap() += 1;
+            let segments = self.0.segments.lock().unwrap();
+            for op in &segments[index] {
+                op();
+            }
+            Ok(())
+        }
+        fn has_device_graph_in(&self, _slot: onnx_runtime_ep_api::DeviceGraphSlot) -> EpResult<bool> {
+            Ok(!self.0.segments.lock().unwrap().is_empty())
+        }
+        fn reset_device_graph(&self) -> EpResult<bool> {
+            let mut segs = self.0.segments.lock().unwrap();
+            let had = !segs.is_empty();
+            segs.clear();
+            Ok(had)
+        }
+    }
+
+    let mut graph = Graph::new();
+    graph.set_opset_import(String::new(), 17);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+    graph.add_input(x);
+    let a = graph.create_named_value("a", DataType::Float32, static_shape([2]));
+    let v = graph.create_named_value("v", DataType::Float32, static_shape([1, 2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 2]));
+    graph.add_output(y);
+
+    graph.insert_node(Node::new(NodeId(0), "AddOne", vec![Some(x)], vec![a]));
+    graph.insert_node(Node::new(NodeId(1), "UnsqueezeView", vec![Some(a)], vec![v]));
+    graph.insert_node(Node::new(NodeId(2), "EagerDouble", vec![Some(v)], vec![y]));
+
+    let state = SegmentedViewMockEp::new();
+    let ep: Arc<dyn ExecutionProvider> = Arc::new(SharedMockEp(Arc::clone(&state)));
+    let mut exec = Executor::build(
+        graph,
+        Arc::new(WeightStore::new()),
+        Arc::clone(&ep),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
+
+    let mut x_binding = DeviceIoBinding::allocate(
+        Arc::clone(&ep),
+        DeviceBindingSpec {
+            input_name: "x".into(),
+            bind_input: true,
+            output_name: None,
+            dtype: DataType::Float32,
+            physical_shape: vec![2],
+            logical_shape: vec![2],
+            expose_logical_input_shape: false,
+            decode_freeze_safe_mask: false,
+            fixed_physical_strides: false,
+            allocation_bytes: None,
+            committed_ranges: None,
+        },
+    )
+    .unwrap();
+    let mut y_binding = DeviceIoBinding::allocate(
+        Arc::clone(&ep),
+        DeviceBindingSpec {
+            input_name: "y".into(),
+            bind_input: false,
+            output_name: Some("y".into()),
+            dtype: DataType::Float32,
+            physical_shape: vec![1, 2],
+            logical_shape: vec![1, 2],
+            expose_logical_input_shape: false,
+            decode_freeze_safe_mask: false,
+            fixed_physical_strides: false,
+            allocation_bytes: None,
+            committed_ranges: None,
+        },
+    )
+    .unwrap();
+
+    let write_f32 = |binding: &mut DeviceIoBinding, vals: &[f32]| {
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        binding.write_bytes(0, &bytes).unwrap();
+    };
+    let read_f32 = |binding: &mut DeviceIoBinding| -> Vec<f32> {
+        let bytes = binding.read_bytes().unwrap();
+        bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    };
+
+    write_f32(&mut x_binding, &[1.0, 2.0]);
+    write_f32(&mut y_binding, &[f32::NAN, f32::NAN]);
+    let mut bindings = vec![x_binding, y_binding];
+
+    // Step 1: eager warmup.
+    exec.run_with_device_bindings(&[], &mut bindings).unwrap();
+    assert_eq!(read_f32(&mut bindings[1]), vec![4.0, 6.0]);
+
+    // Step 2: segmented capture (segment 0: AddOne + UnsqueezeView; seam: EagerDouble).
+    write_f32(&mut bindings[1], &[f32::NAN, f32::NAN]);
+    let cap = exec
+        .try_capture_with_device_bindings(&[], &mut bindings)
+        .unwrap();
+    assert!(matches!(cap, DeviceGraphCaptureResult::Captured(_)));
+    assert_eq!(exec.captured_segment_count(), 1);
+    assert_eq!(exec.capture_segmentation().len(), 1);
+    assert_eq!(read_f32(&mut bindings[1]), vec![4.0, 6.0]);
+    assert!(!exec.buffers.contains_key(&v));
+
+    // Step 3: segmented replay with NEW input bytes. Without view restoration,
+    // `size_buffers` would allocate an uninitialized buffer for `v` and
+    // `EagerDouble` would read garbage instead of `a` (`[11.0, 21.0]`).
+    write_f32(&mut bindings[0], &[10.0, 20.0]);
+    write_f32(&mut bindings[1], &[f32::NAN, f32::NAN]);
+    assert!(exec.replay_device_graph(&mut bindings).unwrap());
+    assert_eq!(read_f32(&mut bindings[1]), vec![22.0, 42.0]);
+    assert!(
+        !exec.buffers.contains_key(&v),
+        "segmented replay must not allocate a dead buffer for a captured zero-copy view"
+    );
+    assert_eq!(*state.replay_calls.lock().unwrap(), 2);
+
+    // Step 4: if the capture schedule is missing, replay must retire the graph
+    // and return Ok(false) rather than falling through to whole-graph replay.
+    exec.cap_mut().capture_schedule = None;
+    assert!(
+        !exec.replay_device_graph(&mut bindings).unwrap(),
+        "replay with missing capture_schedule must retire and request recapture"
+    );
+    assert!(exec.cap().device_graph_token.is_none());
+}
+
+#[test]
+fn view_capable_identity_materializes_into_external_output_binding() {
+    use crate::tensor::DeviceBindingSpec;
+
+    let mut graph = Graph::new();
+    graph.set_opset_import(String::new(), 17);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
+    graph.add_input(x);
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
+    graph.add_output(y);
+    graph.insert_node(Node::new(NodeId(0), "Identity", vec![Some(x)], vec![y]));
+
+    let ep = auto_detect_cpu_ep().unwrap();
+    let mut exec = Executor::build(
+        graph,
+        Arc::new(WeightStore::new()),
+        Arc::clone(&ep),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
+
+    let mut x_binding = DeviceIoBinding::allocate(
+        Arc::clone(&ep),
+        DeviceBindingSpec {
+            input_name: "x".into(),
+            bind_input: true,
+            output_name: None,
+            dtype: DataType::Float32,
+            physical_shape: vec![4],
+            logical_shape: vec![4],
+            expose_logical_input_shape: false,
+            decode_freeze_safe_mask: false,
+            fixed_physical_strides: false,
+            allocation_bytes: None,
+            committed_ranges: None,
+        },
+    )
+    .unwrap();
+    let mut y_binding = DeviceIoBinding::allocate(
+        Arc::clone(&ep),
+        DeviceBindingSpec {
+            input_name: "y".into(),
+            bind_input: false,
+            output_name: Some("y".into()),
+            dtype: DataType::Float32,
+            physical_shape: vec![4],
+            logical_shape: vec![4],
+            expose_logical_input_shape: false,
+            decode_freeze_safe_mask: false,
+            fixed_physical_strides: false,
+            allocation_bytes: None,
+            committed_ranges: None,
+        },
+    )
+    .unwrap();
+
+    let input_vals = [1.5f32, -2.25, 3.0, 4.75];
+    let in_bytes: Vec<u8> = input_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let nan_bytes: Vec<u8> = [f32::NAN; 4].iter().flat_map(|v| v.to_le_bytes()).collect();
+    x_binding.write_bytes(0, &in_bytes).unwrap();
+    y_binding.write_bytes(0, &nan_bytes).unwrap();
+
+    let mut bindings = vec![x_binding, y_binding];
+    exec.run_with_device_bindings(&[], &mut bindings).unwrap();
+
+    let out_bytes = bindings[1].read_bytes().unwrap();
+    let out_vals: Vec<f32> = out_bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    assert_eq!(out_vals, input_vals);
+}
+
+

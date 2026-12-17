@@ -123,6 +123,19 @@ impl NativeDecodeDevice {
             NativeDecodeDevice::TrustedDevicePlugin(_) => false,
         }
     }
+
+    /// Whether this decode session route supplies the host-bound `valid_tokens`
+    /// step input used by padded recurrent/QSA prefill buckets.
+    #[cfg(feature = "native-backend")]
+    #[must_use]
+    pub(crate) fn admits_host_valid_tokens(&self) -> bool {
+        match self {
+            NativeDecodeDevice::Cpu
+            | NativeDecodeDevice::HybridExperts { .. }
+            | NativeDecodeDevice::Plugin { .. } => true,
+            NativeDecodeDevice::Cuda { .. } | NativeDecodeDevice::TrustedDevicePlugin(_) => false,
+        }
+    }
 }
 
 /// Compile expert bodies against the same CPU Host owner used by the enclosing

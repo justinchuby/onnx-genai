@@ -689,6 +689,7 @@ fn request(args: &Args, tokens: usize) -> GenerateRequest {
         let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(ids.clone()));
         request.options.max_new_tokens = tokens;
         request.options.stop_on_eos = false;
+        request.options.cold_start = args.no_prefix_cache;
         apply_sampling_options(&mut request.options, args);
         apply_speculative_options(&mut request.options, args);
         return request;
@@ -700,6 +701,7 @@ fn request_with_prompt(args: &Args, tokens: usize, prompt: &str) -> GenerateRequ
     let mut request = GenerateRequest::new(prompt.to_string());
     request.options.max_new_tokens = tokens;
     request.options.stop_on_eos = false;
+    request.options.cold_start = args.no_prefix_cache;
     apply_sampling_options(&mut request.options, args);
     apply_speculative_options(&mut request.options, args);
     request

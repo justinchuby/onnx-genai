@@ -2032,12 +2032,17 @@ impl Executor {
         // zero-host-work fast path: just relaunch the one installed graph.
         // Segmented capture must re-establish the run context and interleave
         // segment replays with eager seam-node execution, so it routes through
-        // the scoped runner in replay mode.
-        let single_graph = self
+        // the scoped runner in replay mode. A missing schedule means prior
+        // segmented state was lost — never assume whole-graph replay.
+        let Some(single_graph) = self
             .cap()
             .capture_schedule
             .as_ref()
-            .is_none_or(CaptureSchedule::is_single_graph);
+            .map(CaptureSchedule::is_single_graph)
+        else {
+            self.reset_device_graph()?;
+            return Ok(false);
+        };
         if single_graph {
             let exact_requirement = &self.cap().provider_artifact_requirement;
             let artifact_use = self.provider_artifact_readiness.acquire_use(
@@ -2130,7 +2135,50 @@ impl Executor {
             cap.capture_cf_shapes.clear();
             cap.capture_warm_seeded.clear();
         }
+        self.drain_capture_deferred_frees()?;
         Ok(reset)
+    }
+
+    /// Release every buffer parked in [`Self::capture_deferred_frees`] once
+    /// stream capture is no longer active. Frees entries independently so one
+    /// provider deallocation failure cannot leak the remaining allocations.
+    pub(super) fn drain_capture_deferred_frees(&mut self) -> Result<()> {
+        let mut first_error = None;
+        for old in self.capture_deferred_frees.drain(..) {
+            if let Err(error) = self.ep.deallocate(old)
+                && first_error.is_none()
+            {
+                first_error = Some(SessionError::from(error));
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Retire every graph slot that currently holds an installed device graph.
+    /// Called before a streaming-transient eager run can reclaim or recycle
+    /// internal executor buffers whose device addresses may be baked into an
+    /// installed graph.
+    pub(super) fn reset_all_device_graphs(&mut self) -> Result<()> {
+        let original_slot = self.graph_slot;
+        let mut first_error = None;
+        for slot in [DeviceGraphSlot::Primary, DeviceGraphSlot::Verify] {
+            if self.slot_capture[slot.index()].device_graph_token.is_some() {
+                self.graph_slot = slot;
+                if let Err(error) = self.reset_device_graph()
+                    && first_error.is_none()
+                {
+                    first_error = Some(error);
+                }
+            }
+        }
+        self.graph_slot = original_slot;
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Which of the EP's captured-graph slots this executor drives.

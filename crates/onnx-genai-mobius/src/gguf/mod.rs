@@ -495,6 +495,12 @@ impl ResolvedDecoder {
         true
     }
 
+    /// Whether this decoder accepts an optional standard ONNX `attention_mask`
+    /// (`Int64 [batch, total_tokens]`) input alongside `is_causal = 1`.
+    pub fn supports_attention_mask(&self) -> bool {
+        matches!(&self.model, ResolvedKind::Dense(module) if module.supports_attention_mask())
+    }
+
     /// A declared index port selects query rows before the vocabulary
     /// projection. Supply an INT64 vector of query-relative indices, in
     /// output order. The default build returns every query row.
@@ -607,9 +613,41 @@ impl ResolvedDecoder {
         prefer_fixed_sparse_qsa: bool,
         extras: HybridExportExtras<'_>,
     ) -> Result<BuiltModel> {
+        self.build_with_attention_mask_and_hybrid_extras(
+            sequence_source,
+            limits,
+            logits_indices_input,
+            None,
+            valid_tokens_input,
+            prefer_fixed_qsa,
+            prefer_fixed_sparse_qsa,
+            extras,
+        )
+    }
+
+    /// Like [`Self::build_with_hybrid_extras`], also accepting an optional
+    /// standard ONNX `attention_mask` (`Int64 [batch, total_tokens]`) input on
+    /// models where [`Self::supports_attention_mask`] is true.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_attention_mask_and_hybrid_extras(
+        &self,
+        sequence_source: onnx_genai_metadata::SequenceInputKind,
+        limits: crate::builder::Limits,
+        logits_indices_input: Option<&str>,
+        attention_mask_input: Option<&str>,
+        valid_tokens_input: Option<&str>,
+        prefer_fixed_qsa: bool,
+        prefer_fixed_sparse_qsa: bool,
+        extras: HybridExportExtras<'_>,
+    ) -> Result<BuiltModel> {
         if logits_indices_input.is_some() && !self.supports_logits_indices() {
             return Err(MobiusError::InvalidArgument(
                 "this decoder task does not declare a logits-indices input; build its full-sequence logits graph".into(),
+            ));
+        }
+        if attention_mask_input.is_some() && !self.supports_attention_mask() {
+            return Err(MobiusError::InvalidArgument(
+                "this decoder task does not support an external attention_mask input".into(),
             ));
         }
         if valid_tokens_input.is_some()
@@ -628,8 +666,12 @@ impl ResolvedDecoder {
             context_limit: self.context_limit,
         };
         let mut built = match &self.model {
-            ResolvedKind::Dense(module) => model::CausalLMTask { options: task }
-                .build_with_logits_indices(module, limits, logits_indices_input),
+            ResolvedKind::Dense(module) => model::CausalLMTask { options: task }.build_with_inputs(
+                module,
+                limits,
+                logits_indices_input,
+                attention_mask_input,
+            ),
             ResolvedKind::Gemma4(module) => module.build(task, limits, logits_indices_input),
             ResolvedKind::Sequential(module) => {
                 module.build_with_logits_indices(task, limits, logits_indices_input)

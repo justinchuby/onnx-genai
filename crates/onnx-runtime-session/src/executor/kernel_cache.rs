@@ -160,16 +160,16 @@ impl KernelKey {
 /// rank-4 boundary tensor), so a missing entry degrades gracefully rather than
 /// silently admitting a growing op.
 #[derive(Default)]
-struct KvCacheSlots {
+pub(super) struct KvCacheSlots {
     /// Inputs whose penultimate (sequence) axis grows each decode step.
-    past_inputs: &'static [usize],
+    pub(super) past_inputs: &'static [usize],
     /// Outputs whose penultimate (sequence/record) axis grows each decode step.
-    present_outputs: &'static [usize],
+    pub(super) present_outputs: &'static [usize],
     /// Outputs whose **last** axis is a growing symbol (CSA `selections`).
-    last_axis_outputs: &'static [usize],
+    pub(super) last_axis_outputs: &'static [usize],
 }
 
-fn attention_kv_cache_slots(node: &Node) -> Option<KvCacheSlots> {
+pub(super) fn attention_kv_cache_slots(node: &Node) -> Option<KvCacheSlots> {
     if node.domain() == "com.microsoft" && node.op_type == "GroupQueryAttention" {
         return Some(KvCacheSlots {
             past_inputs: &[3, 4],

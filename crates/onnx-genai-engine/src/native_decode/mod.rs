@@ -3502,8 +3502,9 @@ impl NativeDecodeSession {
         );
         self.maybe_enable_decode_inline(token_ids);
         if self.cuda.is_some() {
+            let last_logits_only = !matches!(purpose, cpu::NativeCpuForwardPurpose::Generation);
             return self
-                .decode_cuda(token_ids, past_len, step_inputs)
+                .decode_cuda(token_ids, past_len, step_inputs, last_logits_only)
                 .map(LogitsBatch::from_host_rows);
         }
         if self.cpu_kv.is_some() {

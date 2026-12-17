@@ -457,7 +457,20 @@ impl Executor {
         if let Some(buffer) = self.buffers.remove(&vid) {
             self.buffer_shapes.remove(&vid);
             self.buffer_logical_lens.remove(&vid);
-            let _ = self.ep.deallocate(buffer);
+            // During a streaming transient run, dead intermediate buffers are
+            // strictly stream-ordered on the EP stream; recycling them into a
+            // bounded in-run free pool avoids repeated device allocation and
+            // deferred-release churn across identical transformer layers.
+            const MAX_STREAMING_POOL_ENTRIES: usize = 64;
+            if self.streaming_transient_run
+                && !self.in_private_host_arena()
+                && !buffer.is_borrowed()
+                && self.streaming_free_pool.len() < MAX_STREAMING_POOL_ENTRIES
+            {
+                self.streaming_free_pool.push(buffer);
+            } else {
+                let _ = self.ep.deallocate(buffer);
+            }
         }
     }
 
@@ -590,7 +603,7 @@ impl Executor {
     /// seam always read and write the same stable buffers.
     pub(super) fn run_plan_segmented(
         &mut self,
-        schedule: &CaptureSchedule,
+        schedule: &mut CaptureSchedule,
         mode: RunMode,
         resolved: &mut FastMap<ValueId, Vec<usize>>,
         outer_scope: &HashMap<String, Tensor>,
@@ -602,7 +615,7 @@ impl Executor {
         // baked device pointers are stale) so the step still produces a correct
         // token. Only ever set in `RunMode::Replay`.
         let mut invalidated = false;
-        for seg in &schedule.segments {
+        for seg in &mut schedule.segments {
             if invalidated {
                 // Graph retired earlier this step: run this segment's nodes
                 // eagerly instead of replaying a stale installed graph.
@@ -651,9 +664,12 @@ impl Executor {
                             ) {
                                 // Record which node aborted recording so the
                                 // capture retry loop can quarantine its op-type.
-                                // `capture_guard` drops here, ending the wedged
-                                // stream capture before the error propagates.
+                                // Drop `capture_guard` explicitly to close the
+                                // wedged stream capture before draining parked
+                                // view-owner buffers and propagating the error.
                                 self.last_capture_failed_node = Some(node_id);
+                                drop(capture_guard);
+                                let _ = self.drain_capture_deferred_frees();
                                 return Err(error);
                             }
                         }
@@ -662,8 +678,18 @@ impl Executor {
                         // Capture is closed: syncs are legal again. Free any
                         // view-owner buffers that `install_view_outputs` parked
                         // while recording (freeing mid-capture is rejected).
-                        for old in self.capture_deferred_frees.drain(..) {
-                            ep.deallocate(old)?;
+                        self.drain_capture_deferred_frees()?;
+                        // Snapshot every zero-copy view installed inside this
+                        // captured segment so `RunMode::Replay` can restore them
+                        // for downstream eager seam nodes without re-running
+                        // captured view ops.
+                        seg.captured_views.clear();
+                        for pi in seg.start..seg.end {
+                            for &ovid in &self.plan[pi].outputs {
+                                if let Some(view) = self.views.get(&ovid) {
+                                    seg.captured_views.push((ovid, view.clone()));
+                                }
+                            }
                         }
                         ep.replay_owned_device_graph_segment(token, seg.graph_index)?;
                     }
@@ -674,6 +700,11 @@ impl Executor {
                             )
                         })?;
                         ep.replay_owned_device_graph_segment(token, seg.graph_index)?;
+                        for (vid, view) in &seg.captured_views {
+                            self.pinned.insert(view.source);
+                            resolved.insert(*vid, view.shape.clone());
+                            self.views.insert(*vid, view.clone());
+                        }
                     }
                     RunMode::Eager => {
                         unreachable!("eager runs never build a segment schedule")
@@ -869,6 +900,7 @@ impl Executor {
             pinned: &mut self.pinned,
             streaming_transient_run: self.streaming_transient_run,
             streaming_view_refcounts: &mut self.streaming_view_refcounts,
+            streaming_free_pool: &mut self.streaming_free_pool,
             capture_deferred_frees: &mut self.capture_deferred_frees,
             capturing: matches!(capture, OpCaptureTrace::Captured),
             persistent_workspace: &mut workspace_owners.persistent,
@@ -1206,21 +1238,18 @@ impl Executor {
 
         // --- Zero-copy view fast path ---------------------------------------
         // Ask the kernel whether its outputs are strided views over its inputs
-        // (a layout/movement op such as Slice). If so, record view metadata
-        // aliasing the source buffer and skip compute + allocation entirely.
+        // (a layout/movement op such as Slice/Reshape/Identity). If any output
+        // is bound to caller-owned external storage, skip aliasing and fall
+        // through to the compute path so the kernel materializes into the
+        // bound destination buffer.
+        let writes_external_output = !external.outputs.is_empty()
+            && outputs
+                .iter()
+                .any(|output| external.outputs.contains_key(output));
         if !has_lazy_inputs
+            && !writes_external_output
             && let Some(specs) = kernel.view_outputs(&views, &output_shapes, outputs.len())
         {
-            if !external.outputs.is_empty()
-                && outputs
-                    .iter()
-                    .any(|output| external.outputs.contains_key(output))
-            {
-                return Err(SessionError::Internal(format!(
-                    "op '{}' cannot bind a zero-copy view output to external storage",
-                    node.op_type
-                )));
-            }
             self.scratch_input_views.park(views);
             ctx.install_view_outputs(node, inputs, outputs, output_dtypes, resolved, specs)?;
             self.scratch_input_infos = in_infos_all;
@@ -2370,6 +2399,7 @@ struct KernelDispatchContext<'a> {
     pinned: &'a mut FastSet<ValueId>,
     streaming_transient_run: bool,
     streaming_view_refcounts: &'a mut FastMap<ValueId, usize>,
+    streaming_free_pool: &'a mut Vec<DeviceBuffer>,
     /// Stale view-owner buffers parked here instead of freed while a captured
     /// segment is being recorded (freeing synchronizes, which stream capture
     /// forbids). Flushed by the caller once capture closes. See
@@ -2602,7 +2632,13 @@ impl KernelDispatchContext<'_> {
             let fits = self
                 .buffers
                 .get(&ovid)
-                .map(|b| b.len() == alloc_bytes)
+                .map(|b| {
+                    if self.streaming_transient_run {
+                        b.len() >= alloc_bytes
+                    } else {
+                        b.len() == alloc_bytes
+                    }
+                })
                 .unwrap_or(false);
             if !fits {
                 // Never free a buffer that has a live view alias (would dangle
@@ -2616,15 +2652,39 @@ impl KernelDispatchContext<'_> {
                     self.ep.deallocate(old)?;
                 }
                 self.shared_buffers.remove(&ovid);
-                let mut buf = self
-                    .ep
-                    .allocate(alloc_bytes, TensorLayout::contiguous().alignment)?;
+                let alignment = TensorLayout::contiguous().alignment;
+                let pooled = if self.streaming_transient_run && !self.private_host_arena {
+                    let max_fit = alloc_bytes
+                        .saturating_mul(2)
+                        .max(alloc_bytes.saturating_add(1024 * 1024));
+                    self.streaming_free_pool
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, b)| {
+                            b.alignment() >= alignment
+                                && b.len() >= alloc_bytes
+                                && b.len() <= max_fit
+                        })
+                        .min_by_key(|(_, b)| b.len())
+                        .map(|(idx, _)| idx)
+                        .map(|idx| self.streaming_free_pool.swap_remove(idx))
+                } else {
+                    None
+                };
+                let mut buf = match pooled {
+                    Some(buf) => buf,
+                    None => self.ep.allocate(alloc_bytes, alignment)?,
+                };
                 if self.private_host_arena {
                     buf.require_backing_release();
                 }
                 self.buffers.insert(ovid, buf);
             }
-            if alloc_bytes > need {
+            let buf_len = self
+                .buffers
+                .get(&ovid)
+                .map_or(alloc_bytes, DeviceBuffer::len);
+            if buf_len > need {
                 self.buffer_logical_lens.insert(ovid, need);
             } else {
                 self.buffer_logical_lens.remove(&ovid);
