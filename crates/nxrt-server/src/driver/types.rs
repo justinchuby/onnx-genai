@@ -412,7 +412,7 @@ pub(crate) enum DriverCommand {
     ResourceSnapshot(tokio::sync::oneshot::Sender<anyhow::Result<GovernorSnapshot>>),
     #[cfg(test)]
     MemoryPlanHoldings(
-        tokio::sync::oneshot::Sender<Vec<(&'static str, onnx_runtime_memory_api::Tier, u64)>>,
+        tokio::sync::oneshot::Sender<Vec<(&'static str, nxrt_memory_api::Tier, u64)>>,
     ),
     SetVramLimit {
         limit: ResourceLimit,
@@ -868,10 +868,10 @@ impl DriverFailure {
                     source.downcast_ref::<SchedulerAdmissionError>(),
                     Some(SchedulerAdmissionError::ByteBudget { .. })
                 ) || matches!(
-                    source.downcast_ref::<onnx_runtime_memory_api::MemoryError>(),
+                    source.downcast_ref::<nxrt_memory_api::MemoryError>(),
                     Some(
-                        onnx_runtime_memory_api::MemoryError::TierExhausted { .. }
-                            | onnx_runtime_memory_api::MemoryError::CapacityUnavailable { .. },
+                        nxrt_memory_api::MemoryError::TierExhausted { .. }
+                            | nxrt_memory_api::MemoryError::CapacityUnavailable { .. },
                     )
                 )
             });

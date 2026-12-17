@@ -19,11 +19,11 @@ use crate::{
     },
     nn::{GroupedRmsNorm, Linear, StreamMixer, read_parameter_rows},
 };
+use nxrt_ir::{Attribute, DataType, TensorData};
 use nxrt_metadata::{
     DecoderAbi, KvCacheLayout, KvNamedLayout, SequenceInputKind, StateAliasing, StatePortRole,
     StateUpdate,
 };
-use onnx_runtime_ir::{Attribute, DataType, TensorData};
 use std::collections::BTreeSet;
 
 fn invalid(s: impl std::fmt::Display) -> MobiusError {

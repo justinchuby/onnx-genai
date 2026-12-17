@@ -42,7 +42,7 @@ The required weight operator is `com.microsoft::MatMulNBits` v1:
 - fp16 activations/outputs are the preferred CUDA path. `accuracy_level` may be
   omitted/0; level 4 has a specialized symmetric block-32 path.
 
-Evidence: `crates/onnx-runtime-ep-cuda/src/kernels/matmul_nbits.rs:2253-2433`
+Evidence: `crates/nxrt-ep-cuda/src/kernels/matmul_nbits.rs:2253-2433`
 and Mobius's layout definition in
 `../mobius/src/mobius/components/_quantized_linear.py:20-26,134-156`.
 
@@ -59,7 +59,7 @@ The transformer-critical set is:
   `SkipSimplifiedLayerNormalization`;
 - ordinary shape, movement, elementwise, reduction, `TopK`, `GatherElements`,
   and `OneHot` operators listed in
-  `crates/onnx-runtime-ep-cuda/src/kernels/mod.rs:108-197`.
+  `crates/nxrt-ep-cuda/src/kernels/mod.rs:108-197`.
 
 GQA requires positive `num_heads`/`kv_num_heads`, divisible head groups,
 unquantized KV (`k_quant_type=v_quant_type=NONE`), and no `qk_output`,

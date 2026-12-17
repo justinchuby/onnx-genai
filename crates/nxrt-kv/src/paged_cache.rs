@@ -130,9 +130,9 @@ impl PagedKvCache {
         dtype: crate::KvDType,
         layer_configs: Vec<LayerTensorConfig>,
         num_gpu_pages: usize,
-        governor: &dyn onnx_runtime_memory_governor::MemoryGovernor,
-        tier: onnx_runtime_memory_api::Tier,
-        holder: onnx_runtime_memory_governor::HolderId,
+        governor: &dyn nxrt_memory_governor::MemoryGovernor,
+        tier: nxrt_memory_api::Tier,
+        holder: nxrt_memory_governor::HolderId,
     ) -> Result<Self, KvError> {
         Ok(Self {
             page_table: PageTable::new_leased(
@@ -1242,7 +1242,7 @@ mod tests {
 
     #[derive(Debug)]
     struct LeaseTrackedFactory {
-        ledger: Arc<onnx_runtime_memory_governor::LeaseLedger>,
+        ledger: Arc<nxrt_memory_governor::LeaseLedger>,
         observed_copy_used: Arc<AtomicU64>,
         observed_snapshot_drop_used: Arc<AtomicU64>,
         fail_copy: Arc<AtomicBool>,
@@ -1280,7 +1280,7 @@ mod tests {
         quantized_data: Vec<i8>,
         fp8_data: Vec<u8>,
         quant_scales: Vec<f32>,
-        ledger: Arc<onnx_runtime_memory_governor::LeaseLedger>,
+        ledger: Arc<nxrt_memory_governor::LeaseLedger>,
         observed_copy_used: Arc<AtomicU64>,
         observed_snapshot_drop_used: Arc<AtomicU64>,
         fail_copy: Arc<AtomicBool>,
@@ -1291,7 +1291,7 @@ mod tests {
         fn drop(&mut self) {
             if self.snapshot {
                 self.observed_snapshot_drop_used.store(
-                    self.ledger.used(onnx_runtime_memory_api::Tier::Host),
+                    self.ledger.used(nxrt_memory_api::Tier::Host),
                     Ordering::Relaxed,
                 );
             }
@@ -1341,7 +1341,7 @@ mod tests {
 
         fn copy_to(&self, target: &mut dyn KvPageStore) -> Result<u64, KvError> {
             self.observed_copy_used.store(
-                self.ledger.used(onnx_runtime_memory_api::Tier::Host),
+                self.ledger.used(nxrt_memory_api::Tier::Host),
                 Ordering::Relaxed,
             );
             if self.fail_copy.load(Ordering::Relaxed) {
@@ -2063,8 +2063,8 @@ mod tests {
 
     #[test]
     fn full_budget_refuses_cow_snapshot_before_allocation() {
-        use onnx_runtime_memory_api::Tier;
-        use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_api::Tier;
+        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
 
         let config = PageTensorConfig {
             page_size: 2,
@@ -2115,8 +2115,8 @@ mod tests {
 
     #[test]
     fn full_budget_with_free_page_refuses_cow_before_snapshot_clone() {
-        use onnx_runtime_memory_api::Tier;
-        use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+        use nxrt_memory_api::Tier;
+        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
 
         let config = PageTensorConfig {
             page_size: 2,
@@ -2170,13 +2170,13 @@ mod tests {
     ) -> (
         PagedKvCache,
         SequenceId,
-        Arc<onnx_runtime_memory_governor::LeaseLedger>,
+        Arc<nxrt_memory_governor::LeaseLedger>,
         u64,
         Arc<AtomicU64>,
         Arc<AtomicU64>,
     ) {
-        use onnx_runtime_memory_api::Tier;
-        use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+        use nxrt_memory_api::Tier;
+        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
 
         let config = PageTensorConfig {
             page_size: 2,
@@ -2237,7 +2237,7 @@ mod tests {
 
     #[test]
     fn cow_lease_covers_both_snapshots_and_outlives_them_on_success() {
-        use onnx_runtime_memory_api::Tier;
+        use nxrt_memory_api::Tier;
 
         let (mut cache, forked, ledger, baseline, observed_copy, observed_drop) =
             governed_tracked_cow(false);
@@ -2255,7 +2255,7 @@ mod tests {
 
     #[test]
     fn cow_failure_keeps_lease_until_snapshots_drop_then_returns_to_baseline() {
-        use onnx_runtime_memory_api::Tier;
+        use nxrt_memory_api::Tier;
 
         let (mut cache, forked, ledger, baseline, observed_copy, observed_drop) =
             governed_tracked_cow(true);
@@ -2275,7 +2275,7 @@ mod tests {
 
     #[test]
     fn cow_pressure_refusal_happens_before_tracked_snapshot_clone() {
-        use onnx_runtime_memory_api::Tier;
+        use nxrt_memory_api::Tier;
 
         let (mut cache, forked, ledger, baseline, observed_copy, observed_drop) =
             governed_tracked_cow(false);
@@ -2296,8 +2296,8 @@ mod tests {
 
     #[test]
     fn cow_persistent_growth_is_absorbed_into_pool_lease() {
-        use onnx_runtime_memory_api::Tier;
-        use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+        use nxrt_memory_api::Tier;
+        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
 
         let config = PageTensorConfig {
             page_size: 2,
@@ -2341,8 +2341,8 @@ mod tests {
 
     #[test]
     fn repeated_cow_growth_accumulates_exact_persistent_pool_bytes() {
-        use onnx_runtime_memory_api::Tier;
-        use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+        use nxrt_memory_api::Tier;
+        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
 
         const GROWTHS: usize = 3;
         let config = PageTensorConfig {
@@ -2390,8 +2390,8 @@ mod tests {
 
     #[test]
     fn failed_cow_growth_releases_persistent_preflight_after_page_drop() {
-        use onnx_runtime_memory_api::Tier;
-        use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+        use nxrt_memory_api::Tier;
+        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
 
         let config = PageTensorConfig {
             page_size: 2,

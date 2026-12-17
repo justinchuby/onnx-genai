@@ -204,7 +204,7 @@ impl OwnedCanonicalDecoder {
         let state = build()?;
         let pointer = allocate(layout).cast::<TokenTextDecoder>();
         if pointer.is_null() {
-            return Err(onnx_runtime_memory_api::MemoryError::AllocationFailed {
+            return Err(nxrt_memory_api::MemoryError::AllocationFailed {
                 tier: "host", requested: bytes,
                 reason: "global allocator refused the canonical response decoder descriptor; release retained snapshots or increase Host/process headroom".into(),
             }.into());
@@ -2528,7 +2528,7 @@ mod tests {
     #[test]
     fn canonical_descriptor_is_lazy_fallible_admitted_and_refunded_with_payload_owners()
     -> anyhow::Result<()> {
-        use onnx_runtime_memory_api::{MemoryError, Tier};
+        use nxrt_memory_api::{MemoryError, Tier};
         let layout = OwnedCanonicalDecoder::layout();
         let bytes = u64::try_from(layout.size())?;
         let small = crate::ProcessorAllocationScope::standalone(bytes - 1);
@@ -2691,7 +2691,7 @@ mod tests {
     #[test]
     fn content_history_quota_refusal_precedes_decoder_mutation_and_retry_preserves_truncated_backing()
      {
-        use onnx_runtime_memory_api::Tier;
+        use nxrt_memory_api::Tier;
         let scope = crate::ProcessorAllocationScope::standalone(12);
         let constraint = history_constraint();
         let source = [TokenCandidate {
@@ -2762,8 +2762,8 @@ mod tests {
     #[test]
     fn managed_content_capacity_candidates_retire_on_drop_error_poison_and_overshadow_without_retiring_committed_history()
     -> anyhow::Result<()> {
-        use onnx_runtime_memory_api::{DeviceKey, Tier};
-        use onnx_runtime_memory_governor::{
+        use nxrt_memory_api::{DeviceKey, Tier};
+        use nxrt_memory_governor::{
             LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
         };
         let manager = ProcessMemoryManager::new()?;
@@ -2773,7 +2773,7 @@ mod tests {
             4096,
             0,
         )));
-        let memory = onnx_runtime_ep_cpu::CpuBufferMemory::governed(&manager, books.clone())?;
+        let memory = nxrt_ep_cpu::CpuBufferMemory::governed(&manager, books.clone())?;
         let scope = crate::ProcessorAllocationScope::host(
             books.clone(),
             &manager,
@@ -2920,7 +2920,7 @@ mod tests {
     #[test]
     fn content_history_capacity_stages_old_plus_new_peak_and_copies_current_prefix_only_at_commit()
     {
-        use onnx_runtime_memory_api::Tier;
+        use nxrt_memory_api::Tier;
         let scope = crate::ProcessorAllocationScope::standalone(24);
         let constraint = history_constraint();
         let context = ProcessorContext {
@@ -4680,7 +4680,7 @@ mod tests {
     }
     #[test]
     fn retained_contextual_witness_uses_new_caller_authority_and_keeps_previous_hint_on_refusal() {
-        use onnx_runtime_memory_api::Tier;
+        use nxrt_memory_api::Tier;
         let first = crate::ProcessorAllocationScope::standalone(64);
         let second = crate::ProcessorAllocationScope::standalone(64);
         let mut witness = ContextualWitness::default();

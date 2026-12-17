@@ -3,7 +3,7 @@
 //! [`HostGovernor`] is the authoritative accounting for machine-wide host
 //! memory: a ledger refined against `specs/tla/PressureProtocol.tla`, with
 //! priority arbitration and a reclaim protocol. The lease contract in
-//! `onnx-runtime-memory-governor` is what components hold their memory
+//! `nxrt-memory-governor` is what components hold their memory
 //! through. Until now they were unconnected, so lease holders charged a
 //! *separate* private ledger and the two disagreed about what the machine was
 //! using.
@@ -35,14 +35,14 @@
 //! adapter can never release more than it was given, which is the property that
 //! matters.
 //!
-//! [`grow`]: onnx_runtime_memory_governor::MemoryLease::grow
-//! [`shrink`]: onnx_runtime_memory_governor::MemoryLease::shrink
+//! [`grow`]: nxrt_memory_governor::MemoryLease::grow
+//! [`shrink`]: nxrt_memory_governor::MemoryLease::shrink
 
 use std::sync::{Arc, Mutex};
 
-use onnx_runtime_memory_api::{MemoryError, MemoryRole, Tier};
-use onnx_runtime_memory_governor::{HolderId, LeaseAccounting, MemoryGovernor, MemoryLease};
-use onnx_runtime_protocol_trace::LocalDeviceId;
+use nxrt_memory_api::{MemoryError, MemoryRole, Tier};
+use nxrt_memory_governor::{HolderId, LeaseAccounting, MemoryGovernor, MemoryLease};
+use nxrt_protocol_trace::LocalDeviceId;
 
 use crate::pressure::{HostAllocation, HostGovernor, HostPageRequest, HostPriority, TicketPoll};
 
@@ -207,7 +207,7 @@ impl LeaseAccounting for HostGovernorAccounting {
 #[derive(Debug)]
 pub struct HostLeaseGovernor {
     accounting: Arc<HostGovernorAccounting>,
-    authority_id: onnx_runtime_memory_governor::MemoryAuthorityId,
+    authority_id: nxrt_memory_governor::MemoryAuthorityId,
 }
 
 impl HostLeaseGovernor {
@@ -227,7 +227,7 @@ impl HostLeaseGovernor {
 }
 
 impl MemoryGovernor for HostLeaseGovernor {
-    fn authority_id(&self, _tier: Tier) -> onnx_runtime_memory_governor::MemoryAuthorityId {
+    fn authority_id(&self, _tier: Tier) -> nxrt_memory_governor::MemoryAuthorityId {
         self.authority_id
     }
 

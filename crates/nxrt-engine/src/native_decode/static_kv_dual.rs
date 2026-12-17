@@ -20,10 +20,10 @@ use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use half::f16;
-use onnx_runtime_ep_api::ExecutionProvider;
-use onnx_runtime_ir::{DataType, Dim, Graph};
-use onnx_runtime_loader::WeightStore;
-use onnx_runtime_session::{InferenceSession, SessionBuilder, Tensor};
+use nxrt_ep_api::ExecutionProvider;
+use nxrt_ir::{DataType, Dim, Graph};
+use nxrt_loader::WeightStore;
+use nxrt_session::{InferenceSession, SessionBuilder, Tensor};
 
 /// Port names and fixed-capacity geometry for a static-KV dual-graph decoder.
 #[derive(Clone, Debug)]
@@ -473,7 +473,7 @@ impl StaticKvDualGraphDecoder {
 }
 
 fn build_specialized_session(
-    prepared: &onnx_runtime_session::PreparedSessionModel,
+    prepared: &nxrt_session::PreparedSessionModel,
     provider: Arc<dyn ExecutionProvider>,
     config: &StaticKvDualGraphConfig,
     seq_len: usize,
@@ -659,7 +659,7 @@ fn extract_last_token_logits_f32(tensor: &Tensor, seq_len: usize) -> anyhow::Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_runtime_ir::{Attribute, Node, NodeId, SymbolId, TensorData, WeightRef, static_shape};
+    use nxrt_ir::{Attribute, Node, NodeId, SymbolId, TensorData, WeightRef, static_shape};
 
     fn with_attr(mut node: Node, key: &str, value: Attribute) -> Node {
         node.attributes.insert(key.to_owned(), value);
@@ -967,7 +967,7 @@ mod tests {
         let graph = build_static_kv_attention_graph(max_kv, dim, vocab);
         let weights = Arc::new(WeightStore::new());
         let cpu: Arc<dyn ExecutionProvider> =
-            Arc::new(onnx_runtime_ep_cpu::CpuExecutionProvider::new().unwrap());
+            Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap());
 
         let mut dual = StaticKvDualGraphDecoder::build(
             StaticKvModelSource::BoundGraph {

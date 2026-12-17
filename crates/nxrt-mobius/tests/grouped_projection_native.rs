@@ -1,12 +1,12 @@
 //! Generic original [group, fields...] affine rows; no model-specific geometry.
+use nxrt_ir::DataType;
+use nxrt_loader::KeyedWeightFile;
 use nxrt_mobius::{
     builder::{GraphBuilder, Limits, Module, Parameter},
     component::TensorBinding,
     nn::{GroupedProjection, Linear},
 };
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::KeyedWeightFile;
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 fn parameter(name: &str, shape: Vec<usize>) -> Parameter {
     Parameter::new(TensorBinding {
         name: name.into(),

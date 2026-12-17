@@ -8,11 +8,11 @@ use std::{
 };
 
 use anyhow::{Context, bail, ensure};
+use nxrt_ep_api::{ExecutionProvider, ExternalDeviceAllocation};
+use nxrt_ep_cpu::{CpuExecutionProvider, CpuMemoryResources};
+use nxrt_ir::{DataType, as_static_shape};
 use nxrt_metadata::DecoderAbi;
-use onnx_runtime_ep_api::{ExecutionProvider, ExternalDeviceAllocation};
-use onnx_runtime_ep_cpu::{CpuExecutionProvider, CpuMemoryResources};
-use onnx_runtime_ir::{DataType, as_static_shape};
-use onnx_runtime_session::{
+use nxrt_session::{
     DeviceBindingTransferStats, ExternalTensorBinding, InferenceSession, PluginExecutionProvider,
     PreparedSessionModel,
 };
@@ -198,7 +198,7 @@ impl<B: ExternalDeviceAllocation> NativeExternalKvDecoder<B> {
             .execution_provider(provider.clone());
         if let Some(funding) = source_funding {
             builder = builder.external_weight_mapping_admission(Arc::new(
-                onnx_runtime_ep_api::sources::ResourceMappingAdmission::new(funding)?,
+                nxrt_ep_api::sources::ResourceMappingAdmission::new(funding)?,
             ));
         }
         for file in super::load::native_decoder_weight_files(&model)? {
@@ -232,8 +232,7 @@ impl<B: ExternalDeviceAllocation> NativeExternalKvDecoder<B> {
 
     pub(crate) fn shared_tensor_allocator(
         &self,
-    ) -> anyhow::Result<Arc<onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>>
-    {
+    ) -> anyhow::Result<Arc<nxrt_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>> {
         self.source
             .provider
             .shared_tensor_allocator()
@@ -283,7 +282,7 @@ impl<B: ExternalDeviceAllocation> NativeExternalKvDecoder<B> {
     }
 
     /// The currently compiled shape profile, available after the first load.
-    pub fn compiled_graph(&self) -> Option<&onnx_runtime_ir::Graph> {
+    pub fn compiled_graph(&self) -> Option<&nxrt_ir::Graph> {
         self.executor
             .as_ref()
             .map(|(_, executor)| executor.compiled_graph())
@@ -496,9 +495,9 @@ mod tests {
             dimension_overrides: vec![],
             plugin_host_resources: Some(crate::NativePluginHostResources::Arenas(
                 crate::NativePluginHostArenaCapacities {
-                    weights: onnx_runtime_ep_api::CapacityRange::exact(4096),
-                    session_workspace: onnx_runtime_ep_api::CapacityRange::exact(4096),
-                    step_workspace: onnx_runtime_ep_api::CapacityRange::exact(4096),
+                    weights: nxrt_ep_api::CapacityRange::exact(4096),
+                    session_workspace: nxrt_ep_api::CapacityRange::exact(4096),
+                    step_workspace: nxrt_ep_api::CapacityRange::exact(4096),
                 },
             )),
         };

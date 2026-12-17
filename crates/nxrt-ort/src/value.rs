@@ -9,11 +9,11 @@ use std::ptr::NonNull;
 #[cfg(test)]
 use std::sync::Arc;
 struct OrtValueHandle {
-    ptr: NonNull<onnx_runtime_ort_sys::OrtValue>,
-    api: &'static onnx_runtime_ort_sys::OrtApi,
+    ptr: NonNull<nxrt_ort_sys::OrtValue>,
+    api: &'static nxrt_ort_sys::OrtApi,
 }
 impl OrtValueHandle {
-    fn new(ptr: NonNull<onnx_runtime_ort_sys::OrtValue>) -> Result<Self> {
+    fn new(ptr: NonNull<nxrt_ort_sys::OrtValue>) -> Result<Self> {
         let api = crate::error::api()?;
         api.ReleaseValue
             .ok_or(OrtError::ApiUnavailable("ReleaseValue"))?;
@@ -49,7 +49,7 @@ impl ForeignTensorStorage for OrtValueHandle {
     }
 }
 pub trait OrtValueExt: Sized {
-    fn as_ptr(&self) -> Result<*const onnx_runtime_ort_sys::OrtValue>;
+    fn as_ptr(&self) -> Result<*const nxrt_ort_sys::OrtValue>;
     fn raw_ptr_addr(&self) -> Result<usize> {
         Ok(self.as_ptr()? as usize)
     }
@@ -63,11 +63,11 @@ pub trait OrtValueExt: Sized {
     /// external storage borrowed by the ORT tensor must remain valid for the
     /// returned value and all of its aliases; transferring the handle does not
     /// transfer ownership of memory that ORT itself does not own.
-    unsafe fn from_raw(ptr: *mut onnx_runtime_ort_sys::OrtValue) -> Result<Self>;
+    unsafe fn from_raw(ptr: *mut nxrt_ort_sys::OrtValue) -> Result<Self>;
     fn empty_in(shape: &[i64], dtype: DataType, allocator: &crate::Allocator<'_>) -> Result<Self>;
 }
 impl OrtValueExt for Value {
-    fn as_ptr(&self) -> Result<*const onnx_runtime_ort_sys::OrtValue> {
+    fn as_ptr(&self) -> Result<*const nxrt_ort_sys::OrtValue> {
         if let Some(storage) = self.foreign_storage() {
             let handle=storage.as_any().downcast_ref::<OrtValueHandle>().ok_or_else(||OrtError::InvalidArgument("tensor is owned by another backend; use that backend's explicit conversion before ORT reference execution".into()))?;
             return Ok(handle.ptr.as_ptr());
@@ -108,7 +108,7 @@ impl OrtValueExt for Value {
         )
         .map_err(Into::into)
     }
-    unsafe fn from_raw(ptr: *mut onnx_runtime_ort_sys::OrtValue) -> Result<Self> {
+    unsafe fn from_raw(ptr: *mut nxrt_ort_sys::OrtValue) -> Result<Self> {
         let handle = OrtValueHandle::new(NonNull::new(ptr).ok_or(OrtError::NullPointer)?)?;
         let (shape, dtype) = tensor_shape_and_type(handle.ptr.as_ptr())?;
         unsafe { Value::from_foreign_storage(shape, dtype, Box::new(handle)) }.map_err(Into::into)
@@ -140,14 +140,14 @@ impl OrtValueExt for Value {
         unsafe { Self::from_raw(ptr) }
     }
 }
-fn reference_memory_info(value: &Value) -> Result<*const onnx_runtime_ort_sys::OrtMemoryInfo> {
+fn reference_memory_info(value: &Value) -> Result<*const nxrt_ort_sys::OrtMemoryInfo> {
     let mut root = value;
     while let Some(owner) = root.alias_owner() {
         root = owner;
     }
     tensor_memory_info(root.as_ptr()?)
 }
-fn ort_host_resident(value: *const onnx_runtime_ort_sys::OrtValue) -> Result<bool> {
+fn ort_host_resident(value: *const nxrt_ort_sys::OrtValue) -> Result<bool> {
     let api = crate::error::api()?;
     let get_memory_info = api
         .GetTensorMemoryInfo
@@ -165,11 +165,11 @@ fn ort_host_resident(value: *const onnx_runtime_ort_sys::OrtValue) -> Result<boo
     if memory_info.is_null() {
         return Err(OrtError::NullPointer);
     }
-    let mut device_type = onnx_runtime_ort_sys::OrtMemoryInfoDeviceType_CPU;
+    let mut device_type = nxrt_ort_sys::OrtMemoryInfoDeviceType_CPU;
     // SAFETY: `memory_info` is the non-null table ORT just returned, and
     // `device_type` is a valid out-parameter for the duration of the call.
     unsafe { get_device_type(memory_info, &mut device_type) };
-    if device_type != onnx_runtime_ort_sys::OrtMemoryInfoDeviceType_CPU {
+    if device_type != nxrt_ort_sys::OrtMemoryInfoDeviceType_CPU {
         return Ok(false);
     }
     let mut name = std::ptr::null();
@@ -184,7 +184,7 @@ fn ort_host_resident(value: *const onnx_runtime_ort_sys::OrtValue) -> Result<boo
     let name = unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy();
     Ok(!matches!(name.as_ref(), "Cuda" | "DML" | "WebGPU_Buffer"))
 }
-fn ort_device_id(value: *const onnx_runtime_ort_sys::OrtValue) -> Result<i32> {
+fn ort_device_id(value: *const nxrt_ort_sys::OrtValue) -> Result<i32> {
     let api = crate::error::api()?;
     let get_memory_info = api
         .GetTensorMemoryInfo
@@ -209,7 +209,7 @@ fn create_tensor_with_data(
     bytes: usize,
     shape: &[i64],
     dtype: DataType,
-) -> Result<NonNull<onnx_runtime_ort_sys::OrtValue>> {
+) -> Result<NonNull<nxrt_ort_sys::OrtValue>> {
     let memory_info = MemoryInfo::cpu()?;
     create_tensor_with_data_in(data, bytes, shape, dtype, &memory_info)
 }
@@ -220,17 +220,17 @@ fn create_tensor_with_data_in(
     shape: &[i64],
     dtype: DataType,
     memory_info: &MemoryInfo,
-) -> Result<NonNull<onnx_runtime_ort_sys::OrtValue>> {
+) -> Result<NonNull<nxrt_ort_sys::OrtValue>> {
     create_tensor_with_data_at(memory_info.resolve()?.as_ptr(), data, bytes, shape, dtype)
 }
 
 fn create_tensor_with_data_at(
-    memory_info: *const onnx_runtime_ort_sys::OrtMemoryInfo,
+    memory_info: *const nxrt_ort_sys::OrtMemoryInfo,
     data: *mut std::ffi::c_void,
     bytes: usize,
     shape: &[i64],
     dtype: DataType,
-) -> Result<NonNull<onnx_runtime_ort_sys::OrtValue>> {
+) -> Result<NonNull<nxrt_ort_sys::OrtValue>> {
     let mut ptr = std::ptr::null_mut();
     let api = crate::error::api()?;
     let create = api
@@ -254,8 +254,8 @@ fn create_tensor_with_data_at(
 }
 
 fn tensor_memory_info(
-    value: *const onnx_runtime_ort_sys::OrtValue,
-) -> Result<*const onnx_runtime_ort_sys::OrtMemoryInfo> {
+    value: *const nxrt_ort_sys::OrtValue,
+) -> Result<*const nxrt_ort_sys::OrtMemoryInfo> {
     let api = crate::error::api()?;
     let get_memory_info = api
         .GetTensorMemoryInfo
@@ -270,9 +270,7 @@ fn tensor_memory_info(
     Ok(memory_info)
 }
 
-fn tensor_shape_and_type(
-    value: *const onnx_runtime_ort_sys::OrtValue,
-) -> Result<(Vec<i64>, DataType)> {
+fn tensor_shape_and_type(value: *const nxrt_ort_sys::OrtValue) -> Result<(Vec<i64>, DataType)> {
     let api = crate::error::api()?;
     let get_info = api
         .GetTensorTypeAndShape
@@ -299,7 +297,7 @@ fn tensor_shape_and_type(
     }
 
     let result = (|| {
-        let mut dtype = onnx_runtime_ort_sys::ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
+        let mut dtype = nxrt_ort_sys::ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
         // SAFETY: `info` is a valid tensor type info pointer.
         crate::error::check_status(unsafe { get_type(info, &mut dtype) })?;
         let dtype = DataType::from_onnx(dtype as i32).ok_or_else(|| {
@@ -320,7 +318,7 @@ fn tensor_shape_and_type(
     result
 }
 
-fn tensor_data_ptr(value: *mut onnx_runtime_ort_sys::OrtValue) -> Result<*mut std::ffi::c_void> {
+fn tensor_data_ptr(value: *mut nxrt_ort_sys::OrtValue) -> Result<*mut std::ffi::c_void> {
     let api = crate::error::api()?;
     let get_data = api
         .GetTensorMutableData

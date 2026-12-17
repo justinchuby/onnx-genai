@@ -1,9 +1,9 @@
 //! Original StarCoder learned-position MQA, complete original affine sources and Native arrays.
+use nxrt_ir::DataType;
+use nxrt_loader::{KeyedWeightFile, OpenedWeightSource};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_mobius::gguf::{self, BuildOptions};
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{KeyedWeightFile, OpenedWeightSource};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 #[allow(dead_code)] // Shared scalar fixture exposes features used by other profiles.
 mod oracle {
@@ -69,7 +69,7 @@ fn check(authored: StarcoderSource) {
         .admit_and_map(admission.clone(), || Ok(()))
         .unwrap();
     let index = source.gguf_index().unwrap();
-    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+    let admitted_group = nxrt_loader::AdmittedGgufGroup::from_sources(
         std::slice::from_ref(&source),
         1,
         source.bytes().len(),
@@ -100,7 +100,7 @@ fn check(authored: StarcoderSource) {
             .graph
             .initializers()
             .iter()
-            .filter(|(_, weight)| matches!(weight, onnx_runtime_ir::WeightRef::Unresolved { .. }))
+            .filter(|(_, weight)| matches!(weight, nxrt_ir::WeightRef::Unresolved { .. }))
             .map(|(id, _)| built.graph.value(*id).name.clone().unwrap())
             .collect::<std::collections::BTreeSet<_>>();
         let mut expected_sources = index
@@ -316,10 +316,10 @@ fn starcoder_original_mqa_learned_positions_full_arrays_cache_embeddings_and_own
 }
 #[test]
 fn starcoder_original_required_bias_geometry_position_and_unknown_facts_refuse_then_mapped_retry() {
-    use onnx_runtime_loader::GgufMetadataValue as M;
+    use nxrt_loader::GgufMetadataValue as M;
     let authored = StarcoderSource::new(24, 4, 37, false, true, "");
     let bytes = authored.bytes();
-    let mut index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+    let mut index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
     for (key, value, diagnostic) in [
         (
             "starcoder.attention.head_count",
@@ -398,7 +398,7 @@ fn starcoder_original_required_bias_geometry_position_and_unknown_facts_refuse_t
         tensor.2 = shape.clone();
         tensor.3 = vec![0; shape.iter().product::<u64>() as usize * 4];
         let bytes = wrong.bytes();
-        let index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+        let index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
         let error = gguf::inspect_headers(&index, options(false), None)
             .err()
             .unwrap();
@@ -420,7 +420,7 @@ fn starcoder_original_required_bias_geometry_position_and_unknown_facts_refuse_t
             vec![0; shape.iter().product::<u64>() as usize * 4],
         ));
         let bytes = wrong.bytes();
-        let index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+        let index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
         let error = gguf::inspect_headers(&index, options(false), None)
             .err()
             .unwrap();
@@ -444,7 +444,7 @@ fn starcoder_original_required_bias_geometry_position_and_unknown_facts_refuse_t
         }
     }
     let bytes = wrong.bytes();
-    let index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+    let index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
     let error = gguf::inspect_headers(&index, options(false), None)
         .err()
         .unwrap();

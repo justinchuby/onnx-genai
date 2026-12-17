@@ -46,4 +46,4 @@ dual-socket host, so the op-local reduction is the more stable measurement.
 
 Greedy output stayed identical. The first four decode tokens remained
 `[11576, 42740, 11, 358]`; all 24 checked tokens matched before and after.
-`cargo test -p onnx-runtime-ep-cpu` passed 413 tests.
+`cargo test -p nxrt-ep-cpu` passed 413 tests.

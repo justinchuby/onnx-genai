@@ -11,7 +11,7 @@ use crate::{
     },
     nn::Activation,
 };
-use onnx_runtime_loader::{GgufIndex, GgufMetadataValue as M};
+use nxrt_loader::{GgufIndex, GgufMetadataValue as M};
 fn bad(field: &str, detail: &str) -> MobiusError {
     MobiusError::InvalidArgument(format!("StarCoder2 GGUF {field:?}: {detail}"))
 }

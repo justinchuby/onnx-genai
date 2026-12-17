@@ -1,10 +1,10 @@
 //! Real Native grouping across padding, unequal batches and packed boundaries.
+use nxrt_ir::DataType;
 use nxrt_mobius::{
     builder::{GraphBuilder, Limits, Module},
     nn::{CompressionCountLayout, CompressionGroups, CompressionGroupsInputs},
 };
-use onnx_runtime_ir::DataType;
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 const G: usize = 3;
 const D: usize = 3;
 fn session(batch: usize, packed: bool) -> InferenceSession {

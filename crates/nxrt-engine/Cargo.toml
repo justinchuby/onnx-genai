@@ -69,24 +69,24 @@ default = ["cuda-13000", "native-backend"]
 # Test-only fault injection for transaction publication regression tests in
 # dependent crates. It is deliberately off every production feature path.
 test-output-staging = ["native-backend"]
-staged-kv-tail-test-probe = ["native-backend", "onnx-runtime-session/staged-kv-tail-test-probe"]
+staged-kv-tail-test-probe = ["native-backend", "nxrt-session/staged-kv-tail-test-probe"]
 gpu-tests = [
     "native-cuda",
-    "onnx-runtime-ep-cuda/gpu-tests",
-    "onnx-runtime-session/gpu-tests",
+    "nxrt-ep-cuda/gpu-tests",
+    "nxrt-session/gpu-tests",
 ]
 native-backend = [
-    "dep:onnx-runtime-ep-cpu",
-    "onnx-runtime-ep-cpu/tracing",
-    "dep:onnx-runtime-session",
-    "dep:onnx-runtime-tracer",
+    "dep:nxrt-ep-cpu",
+    "nxrt-ep-cpu/tracing",
+    "dep:nxrt-session",
+    "dep:nxrt-tracer",
 ]
-# Our hand-written CUDA EP (`onnx-runtime-ep-cuda`), on top of everything
+# Our hand-written CUDA EP (`nxrt-ep-cuda`), on top of everything
 # `ort-cuda` gives you. This is a strict superset: `native-cuda` = `ort-cuda` +
 # our kernels + the native backend that can actually reach them.
 #
 # `native-backend` is enabled deliberately rather than left to the caller.
-# Without it `onnx-runtime-session` is absent, our EP is compiled but
+# Without it `nxrt-session` is absent, our EP is compiled but
 # unreachable, and the build silently behaves exactly like `ort-cuda` while
 # looking like it should not -- a trap that has cost real measurement time.
 #
@@ -97,13 +97,13 @@ native-backend = [
 native-cuda = [
     "native-backend",
     "ort-cuda",
-    "onnx-runtime-session/cuda",
-    "dep:onnx-runtime-ep-cuda",
-    "onnx-runtime-cuda-memory/cuda",
+    "nxrt-session/cuda",
+    "dep:nxrt-ep-cuda",
+    "nxrt-cuda-memory/cuda",
 ]
 # ONNX Runtime CUDA only: enable ONNX Runtime's built-in CUDAExecutionProvider
 # selection and the cudarc GPU sampler in `nxrt-ort`, WITHOUT pulling the
-# nxrt-native CUDA kernel crate (`onnx-runtime-ep-cuda`) or the native backend.
+# nxrt-native CUDA kernel crate (`nxrt-ep-cuda`) or the native backend.
 # This is what the ONNX Runtime-backed `nxrt` wheel builds with; GPU comes
 # from the `onnxruntime-gpu` runtime wheel (installed via the `[cuda]` extra).
 ort-cuda = ["nxrt-ort/cuda"]
@@ -111,49 +111,49 @@ ort-cuda = ["nxrt-ort/cuda"]
 # one of these when overriding the default CUDA 13.0 binding set.
 cuda-12060 = [
     "nxrt-ort/cuda-12060",
-    "onnx-runtime-session?/cuda-12060",
-    "onnx-runtime-ep-cuda?/cuda-12060",
-    "onnx-runtime-cuda-memory?/cuda-12060",
+    "nxrt-session?/cuda-12060",
+    "nxrt-ep-cuda?/cuda-12060",
+    "nxrt-cuda-memory?/cuda-12060",
 ]
 cuda-12080 = [
     "nxrt-ort/cuda-12080",
-    "onnx-runtime-session?/cuda-12080",
-    "onnx-runtime-ep-cuda?/cuda-12080",
-    "onnx-runtime-cuda-memory?/cuda-12080",
+    "nxrt-session?/cuda-12080",
+    "nxrt-ep-cuda?/cuda-12080",
+    "nxrt-cuda-memory?/cuda-12080",
 ]
 cuda-12090 = [
     "nxrt-ort/cuda-12090",
-    "onnx-runtime-session?/cuda-12090",
-    "onnx-runtime-ep-cuda?/cuda-12090",
-    "onnx-runtime-cuda-memory?/cuda-12090",
+    "nxrt-session?/cuda-12090",
+    "nxrt-ep-cuda?/cuda-12090",
+    "nxrt-cuda-memory?/cuda-12090",
 ]
 cuda-13000 = [
     "nxrt-ort/cuda-13000",
-    "onnx-runtime-session?/cuda-13000",
-    "onnx-runtime-ep-cuda?/cuda-13000",
-    "onnx-runtime-cuda-memory?/cuda-13000",
+    "nxrt-session?/cuda-13000",
+    "nxrt-ep-cuda?/cuda-13000",
+    "nxrt-cuda-memory?/cuda-13000",
 ]
 
 [dependencies]
 nxrt-model-io = { workspace = true }
-onnx-runtime-memory-api = { workspace = true }
+nxrt-memory-api = { workspace = true }
 nxrt-metadata = { workspace = true }
 nxrt-preprocess = { workspace = true }
 nxrt-mobius = { workspace = true }
 nxrt-kv = { workspace = true }
-onnx-runtime-memory-governor = { workspace = true }
+nxrt-memory-governor = { workspace = true }
 nxrt-scheduler = { workspace = true }
 nxrt-ort = { path = "../nxrt-ort", version = "=0.1.0-dev.6", default-features = false }
 nxrt-runtime-config = { workspace = true }
-onnx-runtime-ep-cpu = { workspace = true, optional = true }
-onnx-runtime-ep-cuda = { path = "../onnx-runtime-ep-cuda", version = "=0.1.0-dev.6", optional = true, default-features = false }
-onnx-runtime-cuda-memory = { workspace = true, optional = true, default-features = false }
-onnx-runtime-ep-api = { workspace = true }
-onnx-runtime-ir = { workspace = true }
-onnx-runtime-loader = { workspace = true }
+nxrt-ep-cpu = { workspace = true, optional = true }
+nxrt-ep-cuda = { path = "../nxrt-ep-cuda", version = "=0.1.0-dev.6", optional = true, default-features = false }
+nxrt-cuda-memory = { workspace = true, optional = true, default-features = false }
+nxrt-ep-api = { workspace = true }
+nxrt-ir = { workspace = true }
+nxrt-loader = { workspace = true }
 onnx-std = { workspace = true }
-onnx-runtime-session = { path = "../onnx-runtime-session", version = "=0.1.0-dev.6", optional = true, default-features = false }
-onnx-runtime-tracer = { workspace = true, optional = true }
+nxrt-session = { path = "../nxrt-session", version = "=0.1.0-dev.6", optional = true, default-features = false }
+nxrt-tracer = { workspace = true, optional = true }
 prost = { workspace = true }
 memmap2 = { workspace = true }
 # Stable physical file identity for linked external weights on Unix/Windows.
@@ -169,7 +169,7 @@ serde_yaml = { workspace = true }
 tokenizers = { workspace = true }
 rand = "0.9.5"
 half = { workspace = true, features = ["use-intrinsics"] }
-onnx-runtime-quantization = { workspace = true }
+nxrt-quantization = { workspace = true }
 fancy-regex = { package = "onnx-genai-fancy-regex", path = "../onnx-genai-fancy-regex", version = "=0.1.0-dev.6" }
 regex = "1.12"
 regex-automata = { workspace = true }

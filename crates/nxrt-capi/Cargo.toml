@@ -1,27 +1,24 @@
 [package]
 name = "nxrt-capi"
-description = "C ABI for nxrt: load a model, generate, and plug in a foreign (C) sampler"
+description = "C ABI for the ORT 2.0 runtime: a libonnxruntime.so drop-in surface (skeleton)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-keywords = ["onnx", "capi", "ffi", "inference", "sampler"]
+keywords = ["onnx", "capi", "ffi", "inference", "runtime"]
 categories = ["science", "api-bindings"]
 
 [lib]
-# `cdylib`/`staticlib` produce the loadable C library; `lib` lets Rust tests and
-# downstream crates link the same surface (e.g. to exercise `ForeignSampler`).
-crate-type = ["lib", "cdylib", "staticlib"]
-
-[features]
-default = []
-# ONNX Runtime CUDA support for explicit reference execution. The engine's
-# default features compile the Native CPU backend, which is selected by default.
-ort-cuda = ["nxrt-engine/ort-cuda"]
+crate-type = ["lib"]
 
 [dependencies]
-nxrt-engine = { workspace = true }
-anyhow = { workspace = true }
+nxrt-session = { workspace = true }
+nxrt-ir = { workspace = true }
+nxrt-loader = { workspace = true }
+
+[dev-dependencies]
+nxrt-ep-api = { workspace = true }
+prost = { workspace = true }
 
 [lints]
 workspace = true

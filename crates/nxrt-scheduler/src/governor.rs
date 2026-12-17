@@ -221,7 +221,7 @@ pub struct VramBreakdown {
     ///
     /// `None` means *not measured*, which is not the same as zero and must not
     /// be reported as it. Nothing sizes activations yet: the liveness planner in
-    /// `onnx-runtime-memory` has no consumer (#514), so the engine cannot answer
+    /// `nxrt-memory` has no consumer (#514), so the engine cannot answer
     /// and says so rather than answering `0`.
     ///
     /// A `u64` here is how `activations_bytes: 0` came to be published as a
@@ -408,7 +408,7 @@ pub struct GovernorSnapshot {
 #[derive(Debug, Clone)]
 pub struct MemoryGrantFailure {
     operation: &'static str,
-    source: std::sync::Arc<onnx_runtime_memory_api::MemoryError>,
+    source: std::sync::Arc<nxrt_memory_api::MemoryError>,
 }
 
 impl std::fmt::Display for MemoryGrantFailure {
@@ -565,10 +565,7 @@ impl ResourceError {
         }
     }
 
-    pub fn memory_grant(
-        operation: &'static str,
-        source: onnx_runtime_memory_api::MemoryError,
-    ) -> Self {
+    pub fn memory_grant(operation: &'static str, source: nxrt_memory_api::MemoryError) -> Self {
         Self::MemoryGrant(MemoryGrantFailure {
             operation,
             source: std::sync::Arc::new(source),
@@ -1043,7 +1040,7 @@ mod tests {
         use std::error::Error;
         let failure = ResourceError::memory_grant(
             "construct CPU weight authority",
-            onnx_runtime_memory_api::MemoryError::InvalidRequest {
+            nxrt_memory_api::MemoryError::InvalidRequest {
                 tier: "host",
                 requested: 17,
                 reason: "test grant source rejected holder; use the owning holder",
@@ -1051,7 +1048,7 @@ mod tests {
         );
         let cloned = failure.clone();
         let source = failure.source().expect("typed memory cause");
-        assert!(source.is::<onnx_runtime_memory_api::MemoryError>());
+        assert!(source.is::<nxrt_memory_api::MemoryError>());
         assert!(std::ptr::eq(source, cloned.source().unwrap()));
         let message = failure.to_string();
         assert!(

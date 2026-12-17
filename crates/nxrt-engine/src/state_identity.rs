@@ -15,10 +15,10 @@ pub(crate) fn decoder_identity(
     directory: &nxrt_model_io::ModelDirectory,
     metadata: &InferenceMetadata,
     tokenizer: &Tokenizer,
-    precision: onnx_runtime_session::DecodePrecision,
-    graph: &onnx_runtime_ir::Graph,
+    precision: nxrt_session::DecodePrecision,
+    graph: &nxrt_ir::Graph,
     keyed: &crate::keyed_weights::GraphWeightFiles,
-    limits: &onnx_runtime_loader::OnnxLoadLimits,
+    limits: &nxrt_loader::OnnxLoadLimits,
 ) -> anyhow::Result<[u8; 32]> {
     let mut hash = Sha256::new();
     hash_model_artifacts(
@@ -70,9 +70,9 @@ pub(crate) fn hash_model_artifacts(
     hash: &mut Sha256,
     model_path: &Path,
     package_root: &Path,
-    graph: &onnx_runtime_ir::Graph,
+    graph: &nxrt_ir::Graph,
     keyed: &crate::keyed_weights::GraphWeightFiles,
-    limits: &onnx_runtime_loader::OnnxLoadLimits,
+    limits: &nxrt_loader::OnnxLoadLimits,
 ) -> anyhow::Result<()> {
     // A sealed prepared product already binds its admitted source digest and
     // compiler/graph/metadata identity. Resolve it before any ONNX admission,
@@ -93,13 +93,13 @@ pub(crate) fn hash_model_artifacts(
     })?;
     let converted;
     let mapped;
-    let bytes = if onnx_runtime_loader::is_textproto_path(model_path) {
-        converted = onnx_runtime_loader::read_model_binary(model_path, limits)?;
+    let bytes = if nxrt_loader::is_textproto_path(model_path) {
+        converted = nxrt_loader::read_model_binary(model_path, limits)?;
         converted.as_slice()
     } else {
         let requested = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
         if requested > limits.binary_bytes.get() {
-            return Err(onnx_runtime_loader::LoaderError::LoadLimit {
+            return Err(nxrt_loader::LoaderError::LoadLimit {
                 limit: "binary_bytes",
                 requested,
                 maximum: limits.binary_bytes.get(),
@@ -114,7 +114,7 @@ pub(crate) fn hash_model_artifacts(
         })?;
         &mapped[..]
     };
-    onnx_runtime_loader::proto::admit_model(bytes, limits)
+    nxrt_loader::proto::admit_model(bytes, limits)
         .context("admit ONNX before Native state identity projection")?;
     let model = ScanModel::decode(bytes)
         .context("scan Native state identity external-weight declarations")?;
@@ -246,17 +246,13 @@ fn external_weight_path(
     Ok(path)
 }
 
-fn hash_contexts(
-    hash: &mut Sha256,
-    graph: &onnx_runtime_ir::Graph,
-    base: &Path,
-) -> anyhow::Result<()> {
+fn hash_contexts(hash: &mut Sha256, graph: &nxrt_ir::Graph, base: &Path) -> anyhow::Result<()> {
     // The loader owns external compiled-artifact semantics too. Hash typed
     // primary external payloads, not just the path bytes in their ONNX node.
-    for context in onnx_runtime_loader::ep_context_nodes(graph)
-        .filter(|c| c.main_context && c.embed_mode == onnx_runtime_loader::EmbedMode::ExternalFile)
+    for context in nxrt_loader::ep_context_nodes(graph)
+        .filter(|c| c.main_context && c.embed_mode == nxrt_loader::EmbedMode::ExternalFile)
     {
-        let blob = onnx_runtime_loader::resolve_ep_context(base, &context)
+        let blob = nxrt_loader::resolve_ep_context(base, &context)
             .context("resolve compiled artifact for Native state identity")?;
         part(hash, blob.bytes());
     }
@@ -454,7 +450,7 @@ impl ScanTensor {
                 .transpose()
         };
         let inferred = || -> anyhow::Result<u64> {
-            let kind = onnx_runtime_ir::DataType::from_onnx(self.dtype)
+            let kind = nxrt_ir::DataType::from_onnx(self.dtype)
                 .context("external weight has an invalid dtype; restore its original model")?;
             let shape = self
                 .dims
@@ -464,7 +460,7 @@ impl ScanTensor {
                         .context("external weight has a negative or overflowing dimension")
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            u64::try_from(onnx_runtime_ir::checked_expected_bytes(kind, &shape)
+            u64::try_from(nxrt_ir::checked_expected_bytes(kind, &shape)
                 .context("external weight has unsupported or overflowing storage geometry; declare an explicit byte length")?).map_err(Into::into)
         };
         let length = match parse("length")? {
@@ -479,7 +475,7 @@ impl ScanTensor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_runtime_loader::proto::onnx::{self, StringStringEntryProto};
+    use nxrt_loader::proto::onnx::{self, StringStringEntryProto};
 
     fn external(location: &str, offset: u64, length: Option<u64>) -> onnx::TensorProto {
         let mut external_data = vec![
@@ -663,16 +659,16 @@ mod tests {
         };
         let metadata = nxrt_metadata::load_metadata(directory.metadata_path.as_ref().unwrap())?;
         let tokenizer = directory.tokenizer_asset.load()?;
-        let graph = onnx_runtime_ir::Graph::new();
+        let graph = nxrt_ir::Graph::new();
         let hash = || {
             decoder_identity(
                 &directory,
                 &metadata,
                 &tokenizer,
-                onnx_runtime_session::DecodePrecision::Model,
+                nxrt_session::DecodePrecision::Model,
                 &graph,
                 &crate::keyed_weights::GraphWeightFiles::default(),
-                &onnx_runtime_loader::OnnxLoadLimits::default(),
+                &nxrt_loader::OnnxLoadLimits::default(),
             )
         };
         let original = hash()?;
@@ -708,15 +704,14 @@ mod tests {
         let root = tempfile::tempdir()?;
         let file = root.path().join("compiled.bin");
         std::fs::write(&file, b"compiled-weights-a")?;
-        let mut graph = onnx_runtime_ir::Graph::new();
-        let mut node =
-            onnx_runtime_ir::Node::new(onnx_runtime_ir::NodeId(0), "EPContext", vec![], vec![]);
+        let mut graph = nxrt_ir::Graph::new();
+        let mut node = nxrt_ir::Node::new(nxrt_ir::NodeId(0), "EPContext", vec![], vec![]);
         node.set_domain("com.microsoft");
         node.attributes
-            .insert("embed_mode".into(), onnx_runtime_ir::Attribute::Int(0));
+            .insert("embed_mode".into(), nxrt_ir::Attribute::Int(0));
         node.attributes.insert(
             "ep_cache_context".into(),
-            onnx_runtime_ir::Attribute::String(b"compiled.bin".to_vec()),
+            nxrt_ir::Attribute::String(b"compiled.bin".to_vec()),
         );
         graph.insert_node(node);
         let hash = || -> anyhow::Result<_> {
@@ -737,7 +732,7 @@ mod prepared_identity_tests {
     use crate::keyed_weights::GraphWeightFiles;
     use nxrt_model_io::ModelDirectory;
     use nxrt_model_io::TokenizerAsset;
-    use onnx_runtime_session::DecodePrecision;
+    use nxrt_session::DecodePrecision;
 
     fn prepared(product: u8, source: u8, length: u64) -> GraphWeightFiles {
         // Unit hash witness only, not an admitted source or executable product.
@@ -758,8 +753,8 @@ mod prepared_identity_tests {
     fn prepared_artifact_identity_needs_no_onnx_file_and_frames_source_product_and_length()
     -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
-        let graph = onnx_runtime_ir::Graph::new();
-        let limits = onnx_runtime_loader::OnnxLoadLimits {
+        let graph = nxrt_ir::Graph::new();
+        let limits = nxrt_loader::OnnxLoadLimits {
             binary_bytes: std::num::NonZeroUsize::new(1).unwrap(),
             ..Default::default()
         };
@@ -820,7 +815,7 @@ mod prepared_identity_tests {
         let root = tempfile::tempdir()?;
         let directory = missing_directory(root.path());
         let tokenizer = Tokenizer::from_file(fixtures().join("tokenizer.json"))?;
-        let graph = onnx_runtime_ir::Graph::new();
+        let graph = nxrt_ir::Graph::new();
         let document: serde_json::Value = serde_yaml::from_str(&std::fs::read_to_string(
             fixtures().join("inference_metadata.yaml"),
         )?)?;
@@ -876,7 +871,7 @@ mod prepared_identity_tests {
         let root = tempfile::tempdir()?;
         let directory = missing_directory(root.path());
         let tokenizer = Tokenizer::from_file(fixtures().join("tokenizer.json"))?;
-        let graph = onnx_runtime_ir::Graph::new();
+        let graph = nxrt_ir::Graph::new();
         let a_doc: serde_json::Value =
             serde_json::from_str(r#"{"model":{"max_sequence_length":16,"vocab_size":32}}"#)?;
         let b_doc: serde_json::Value =

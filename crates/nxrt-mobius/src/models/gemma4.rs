@@ -18,8 +18,8 @@ use crate::{
         read_parameter,
     },
 };
+use nxrt_ir::{Attribute, DataType};
 use nxrt_metadata::{SequenceInputKind, StatePortRole};
-use onnx_runtime_ir::{Attribute, DataType};
 use std::collections::BTreeSet;
 
 fn weightless_rms_norm(op: &mut OpBuilder<'_>, input: Value, epsilon: f32) -> Result<Value> {

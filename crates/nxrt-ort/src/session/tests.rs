@@ -780,8 +780,8 @@ fn snapshot_non_utf8_paths_fail_without_lossy_resource_redirection() {
 fn admitted_snapshot_loads_relative_external_weights_after_source_replacement() {
     let directory = tempfile::tempdir().unwrap();
     let model_path = directory.path().join("模型.onnx");
-    let limits = onnx_runtime_loader::OnnxLoadLimits::default();
-    let bytes = onnx_runtime_loader::proto::textproto_to_binary(r#"
+    let limits = nxrt_loader::OnnxLoadLimits::default();
+    let bytes = nxrt_loader::proto::textproto_to_binary(r#"
         ir_version: 9
         opset_import { domain: "" version: 13 }
         graph {

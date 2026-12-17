@@ -24,7 +24,7 @@ source .venv/bin/activate
 python -m pip install "maturin>=1.7,<2" numpy
 # Linux only: maturin needs patchelf to repair the development wheel.
 python -m pip install patchelf
-cd crates/onnx-runtime-python
+cd crates/nxrt-python
 maturin develop --release
 ```
 

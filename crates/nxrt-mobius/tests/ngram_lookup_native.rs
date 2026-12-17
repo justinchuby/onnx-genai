@@ -1,12 +1,12 @@
 //! Independent integer scalar vs real Native original-source table lookup.
+use nxrt_ir::{DataType, Graph};
+use nxrt_loader::KeyedWeightFile;
 use nxrt_mobius::{
     builder::{GraphBuilder, Limits, Module, Parameter},
     component::TensorBinding,
     nn::{NGramConfig, NGramInputs, NGramLookup},
 };
-use onnx_runtime_ir::{DataType, Graph};
-use onnx_runtime_loader::KeyedWeightFile;
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 const EOS: i64 = 2;
 const MULT: [i64; 3] = [i64::MAX - 2, (1i64 << 45) + 17, (1i64 << 47) + 39];
 const VOCAB: [i64; 4] = [5, 7, 11, 13];
@@ -107,8 +107,8 @@ fn graph(module: &NGramLookup, refuse_foreign: bool) -> Graph {
     {
         let op = graph.ops();
         let prefix = vec![
-            onnx_runtime_shape_inference::DimExpr::constant(2),
-            onnx_runtime_shape_inference::DimExpr::from(time),
+            nxrt_shape_inference::DimExpr::constant(2),
+            nxrt_shape_inference::DimExpr::from(time),
         ];
         for value in [&out.embeddings, &out.indices] {
             assert_eq!(
@@ -119,7 +119,7 @@ fn graph(module: &NGramLookup, refuse_foreign: bool) -> Graph {
         }
         assert_eq!(
             op.type_info(&out.present_tokens).unwrap().unwrap().shape,
-            vec![onnx_runtime_shape_inference::DimExpr::constant(2); 2],
+            vec![nxrt_shape_inference::DimExpr::constant(2); 2],
             "raw trailing history retains its original fixed geometry"
         );
     }

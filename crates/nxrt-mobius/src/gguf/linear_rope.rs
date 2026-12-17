@@ -1,7 +1,7 @@
 //! Explicit conventional linear RoPE metadata; no architecture-name policy.
 use super::dense::number;
 use crate::{MobiusError, Result};
-use onnx_runtime_loader::{GgufIndex, GgufMetadataValue as M};
+use nxrt_loader::{GgufIndex, GgufMetadataValue as M};
 pub(super) fn scale(index: &GgufIndex<'_>, prefix: &str) -> Result<f64> {
     let kind = format!("{prefix}.rope.scaling.type");
     let factor = format!("{prefix}.rope.scaling.factor");

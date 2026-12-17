@@ -1,9 +1,9 @@
 //! Once-resolved native state facts lowered from the canonical workflow.
 use super::*;
+use nxrt_ir::{Graph, NodeId, ValueId};
 use nxrt_metadata::{
     LiteralValue, ShapeRecurrence, StateAliasing, StateKind, StateUpdate, TensorDimension,
 };
-use onnx_runtime_ir::{Graph, NodeId, ValueId};
 
 pub(super) struct NativeStateBindings(HashMap<String, NativeStateBinding>);
 pub(super) struct NativeStateBinding {
@@ -60,7 +60,7 @@ fn private_incoming_use(graph: &Graph, input: ValueId) -> Option<(NodeId, u32)> 
 // of its own input. The only source of indices is the decoder's position port.
 fn fixed_slot_partition(graph: &Graph, past: &str, present: &str, positions: &str) -> Option<()> {
     let producer = fixed_kv_partition(graph, past, present, positions, true, false)?;
-    onnx_runtime_session::plugin_interop::plugin_supports_host_alias(
+    nxrt_session::plugin_interop::plugin_supports_host_alias(
         producer, past, present, positions, 2, 1,
     )
     .then_some(())
@@ -76,10 +76,10 @@ fn fixed_multi_slot_partition(
     present: &str,
     positions: &str,
 ) -> Option<NodeId> {
-    use onnx_runtime_ir::Attribute;
+    use nxrt_ir::Attribute;
 
     let producer = fixed_kv_partition(graph, past, present, positions, true, false)?;
-    let body = onnx_runtime_session::plugin_interop::plugin_shape_graph(producer)?;
+    let body = nxrt_session::plugin_interop::plugin_shape_graph(producer)?;
     let output = body
         .outputs()
         .iter()
@@ -98,7 +98,7 @@ fn fixed_multi_slot_partition(
     let mut axes: Vec<i64> = if let Some(Attribute::Ints(values)) = unsqueeze.attr("axes") {
         values.clone()
     } else if let Some(Some(axes_id)) = unsqueeze.inputs().get(1) {
-        let decode_i64 = |td: &onnx_runtime_ir::TensorData| -> Option<Vec<i64>> {
+        let decode_i64 = |td: &nxrt_ir::TensorData| -> Option<Vec<i64>> {
             (td.dtype == DataType::Int64 && td.data.len().is_multiple_of(8)).then(|| {
                 td.data
                     .chunks_exact(8)
@@ -106,7 +106,7 @@ fn fixed_multi_slot_partition(
                     .collect()
             })
         };
-        if let Some(onnx_runtime_ir::WeightRef::Inline(td)) = body.initializers().get(axes_id) {
+        if let Some(nxrt_ir::WeightRef::Inline(td)) = body.initializers().get(axes_id) {
             decode_i64(td)?
         } else if let Some(pid) = body.value(*axes_id).producer()
             && body.node(pid).op_type == "Constant"
@@ -119,8 +119,7 @@ fn fixed_multi_slot_partition(
                 .keys()
                 .copied()
                 .find(|&id| graph.value(id).name.as_deref() == Some(name))
-            && let Some(onnx_runtime_ir::WeightRef::Inline(td)) =
-                graph.initializers().get(&outer_id)
+            && let Some(nxrt_ir::WeightRef::Inline(td)) = graph.initializers().get(&outer_id)
         {
             decode_i64(td)?
         } else {
@@ -151,7 +150,7 @@ fn fixed_kv_partition<'a>(
     positions: &str,
     single_slot: bool,
     shared_tail_shape: bool,
-) -> Option<&'a onnx_runtime_ir::Node> {
+) -> Option<&'a nxrt_ir::Node> {
     let past_id = graph
         .inputs()
         .iter()
@@ -169,7 +168,7 @@ fn fixed_kv_partition<'a>(
     {
         return None;
     }
-    let body = onnx_runtime_session::plugin_interop::plugin_shape_graph(graph.node(producer))?;
+    let body = nxrt_session::plugin_interop::plugin_shape_graph(graph.node(producer))?;
     let input = body
         .inputs()
         .iter()
@@ -217,7 +216,7 @@ fn fixed_kv_body(
     single_slot: bool,
     shared_tail_shape: bool,
 ) -> Option<()> {
-    use onnx_runtime_ir::Attribute;
+    use nxrt_ir::Attribute;
 
     let producer_of = |id| body.value(id).producer().map(|id| body.node(id));
     let scatter = producer_of(output)?;
@@ -268,7 +267,7 @@ fn fixed_kv_body(
             let [Some(slot), Some(index)] = gather.inputs() else {
                 return None;
             };
-            let Some(onnx_runtime_ir::WeightRef::Inline(index_value)) =
+            let Some(nxrt_ir::WeightRef::Inline(index_value)) =
                 constant_graph.initializers().get(index)
             else {
                 return None;
@@ -310,7 +309,7 @@ fn fixed_kv_body(
                 let [Some(_), Some(axes)] = unsqueeze.inputs() else {
                     return None;
                 };
-                let onnx_runtime_ir::WeightRef::Inline(axes_values) =
+                let nxrt_ir::WeightRef::Inline(axes_values) =
                     constant_graph.initializers().get(axes)?
                 else {
                     return None;
@@ -710,7 +709,7 @@ impl NativeStateBindings {
                     if let Some(rows) =
                         fixed_kv_partition(session.graph(), input, output, positions, false, false)
                             .and_then(|node| {
-                                onnx_runtime_session::plugin_interop::plugin_host_kv_tail_rows(
+                                nxrt_session::plugin_interop::plugin_host_kv_tail_rows(
                                     node, input, output, positions,
                                 )
                             })
@@ -719,14 +718,14 @@ impl NativeStateBindings {
                     }
                     let node =
                         fixed_kv_partition(session.graph(), input, output, positions, false, true)?;
-                    if let Some(rows) = onnx_runtime_session::plugin_interop::plugin_host_retained_kv_tail_rows(
+                    if let Some(rows) = nxrt_session::plugin_interop::plugin_host_retained_kv_tail_rows(
                         node, input, output, positions,
                     ) {
                         return Some((rows, VerifyOutputPolicy::CallerSizedRetained));
                     }
                     #[cfg(feature = "staged-kv-tail-test-probe")]
                     {
-                        onnx_runtime_session::plugin_interop::plugin_staged_caller_sized_kv_tail_rows_for_test(
+                        nxrt_session::plugin_interop::plugin_staged_caller_sized_kv_tail_rows_for_test(
                             node, input, output, positions,
                         )
                         .map(|rows| (rows, VerifyOutputPolicy::CallerSizedProbe))
@@ -807,7 +806,7 @@ impl NativeStateBinding {
     pub fn shared_output_shape(
         &self,
         logical_len: usize,
-        allocator: &onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensorAllocator,
+        allocator: &nxrt_ep_api::abi::shared_tensor::PluginSharedTensorAllocator,
     ) -> Option<(DataType, Vec<usize>)> {
         if !allocator.supports_dtype(self.dtype)
             || (self.dtype != DataType::Float32 && !matches!(self.update, StateUpdate::Replace))
@@ -815,9 +814,7 @@ impl NativeStateBinding {
             return None;
         }
         match self.update {
-            StateUpdate::Replace if self.bounded.is_none() => {
-                onnx_runtime_ir::as_static_shape(&self.shape)
-            }
+            StateUpdate::Replace if self.bounded.is_none() => nxrt_ir::as_static_shape(&self.shape),
             StateUpdate::Append => {
                 let sequence_axis = self.sequence_axis?;
                 if self
@@ -1037,7 +1034,7 @@ impl NativeDecodeSession {
     #[cfg(target_os = "macos")]
     pub(crate) fn configure_retained_host_kv_allocator(
         &mut self,
-        resources: impl FnOnce() -> anyhow::Result<onnx_runtime_ep_cpu::CpuMemoryResources>,
+        resources: impl FnOnce() -> anyhow::Result<nxrt_ep_cpu::CpuMemoryResources>,
     ) -> anyhow::Result<()> {
         // Plugin sessions with a shared device tensor allocator already allocate
         // page-aligned zero-copy shared buffers; copying them into a CPU
@@ -1051,10 +1048,8 @@ impl NativeDecodeSession {
             .values()
             .any(|state| state.wants_retained_host_cache(self.target_verification))
         {
-            let cpu = onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(
-                resources()?,
-            )?;
-            let allocator = onnx_runtime_session::HostTensorAllocator::new(Arc::new(cpu))?;
+            let cpu = nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources()?)?;
+            let allocator = nxrt_session::HostTensorAllocator::new(Arc::new(cpu))?;
             anyhow::ensure!(
                 self.current_len == 0,
                 "retained Host KV allocation must be configured before decoding; reset the Native decoder first"
@@ -1116,10 +1111,10 @@ impl NativeDecodeSession {
                     (&self.shared_state_allocator, &self.semantic_payload_scope)
                 && let Some((dtype, shape)) = binding.shared_output_shape(0, allocator)
                 && shape == binding.seed_shape
-                && let Some(bytes) = onnx_runtime_ir::checked_expected_bytes(dtype, &shape)
-                    .filter(|&bytes| bytes > 0)
+                && let Some(bytes) =
+                    nxrt_ir::checked_expected_bytes(dtype, &shape).filter(|&bytes| bytes > 0)
             {
-                use onnx_runtime_ep_api::ExternalDeviceAllocation;
+                use nxrt_ep_api::ExternalDeviceAllocation;
                 let host = self.session.host_tensor_allocator()?;
                 let buffer = shared_state_pool::Buffer::acquire(
                     None,
@@ -1236,7 +1231,7 @@ impl NativeDecodeSession {
 #[cfg(test)]
 pub(super) mod fixed_slot_tests {
     use super::*;
-    use onnx_runtime_ir::{Attribute, GraphAttribute, Node, static_shape};
+    use nxrt_ir::{Attribute, GraphAttribute, Node, static_shape};
 
     fn scatter_graph() -> (Graph, ValueId, ValueId) {
         let mut body = Graph::new();
@@ -1258,13 +1253,11 @@ pub(super) mod fixed_slot_tests {
                 .collect();
             body.set_initializer(
                 id,
-                onnx_runtime_ir::WeightRef::Inline(Arc::new(
-                    onnx_runtime_ir::TensorData::from_raw(
-                        DataType::Int64,
-                        vec![values.len()],
-                        data,
-                    ),
-                )),
+                nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
+                    DataType::Int64,
+                    vec![values.len()],
+                    data,
+                ))),
             );
         }
         body.add_input(updates);
@@ -1368,20 +1361,20 @@ pub(super) mod fixed_slot_tests {
         retained: bool,
     ) -> anyhow::Result<(
         tempfile::TempDir,
-        Arc<onnx_runtime_session::PluginExecutionProvider>,
+        Arc<nxrt_session::PluginExecutionProvider>,
     )> {
         let directory = tempfile::tempdir()?;
         let library = directory
             .path()
             .join(format!("fixture{}", std::env::consts::DLL_SUFFIX));
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let headers = manifest.join("../onnx-runtime-ort-sys/third_party/onnxruntime/include");
+        let headers = manifest.join("../nxrt-ort-sys/third_party/onnxruntime/include");
         let source = manifest.join("src/native_decode/fixtures/host_alias_failure.c");
         let mut cc = std::process::Command::new("cc");
         if compact {
             cc.arg("-DNXRT_VERIFY_TAIL_FIXTURE")
                 .arg("-I")
-                .arg(manifest.join("../onnx-runtime-ep-api/include"));
+                .arg(manifest.join("../nxrt-ep-api/include"));
         }
         if retained {
             cc.arg("-DNXRT_RETAINED_VERIFY_TAIL_FIXTURE");
@@ -1406,15 +1399,15 @@ pub(super) mod fixed_slot_tests {
             String::from_utf8_lossy(&output.stderr)
         );
 
-        let cpu = Arc::new(onnx_runtime_ep_cpu::CpuExecutionProvider::new()?);
-        let plugin = Arc::new(onnx_runtime_session::PluginExecutionProvider::new(
-            onnx_runtime_session::plugin_interop::NativePluginSpec::host(
+        let cpu = Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new()?);
+        let plugin = Arc::new(nxrt_session::PluginExecutionProvider::new(
+            nxrt_session::plugin_interop::NativePluginSpec::host(
                 library,
                 None,
                 "HostAliasFailureFixture",
                 "cpu",
                 Default::default(),
-                onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive,
+                nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
             )?,
             cpu,
         )?);
@@ -1428,7 +1421,7 @@ pub(super) mod fixed_slot_tests {
         let (_directory, plugin) = fixture_plugin(false, false)?;
         let (graph, _, _) = scatter_graph();
         let mut session = InferenceSession::builder()
-            .model_graph(graph, Arc::new(onnx_runtime_loader::WeightStore::default()))
+            .model_graph(graph, Arc::new(nxrt_loader::WeightStore::default()))
             .execution_provider(plugin)
             .option("optimization", "none")
             .build()?;
@@ -1436,7 +1429,7 @@ pub(super) mod fixed_slot_tests {
             .graph()
             .nodes()
             .values()
-            .find_map(onnx_runtime_session::plugin_interop::plugin_shape_graph)
+            .find_map(nxrt_session::plugin_interop::plugin_shape_graph)
             .context("fixture ScatterElements must be compiled into the mock partition")?;
         assert!(
             fixed_slot_body(
@@ -1574,7 +1567,7 @@ pub(super) mod fixed_slot_tests {
 
     #[cfg(unix)]
     fn verify_fixture_decoder(
-        plugin: Arc<onnx_runtime_session::PluginExecutionProvider>,
+        plugin: Arc<nxrt_session::PluginExecutionProvider>,
         hybrid: bool,
     ) -> anyhow::Result<NativeDecodeSession> {
         verify_fixture_decoder_with_carry_kind(plugin, hybrid, StateKind::Recurrent, false)
@@ -1588,10 +1581,10 @@ pub(super) mod fixed_slot_tests {
     }
 
     #[cfg(target_os = "macos")]
-    fn retained_fixture_resources() -> anyhow::Result<onnx_runtime_ep_cpu::CpuMemoryResources> {
-        use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
-        use onnx_runtime_memory_api::DeviceKey;
-        use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    fn retained_fixture_resources() -> anyhow::Result<nxrt_ep_cpu::CpuMemoryResources> {
+        use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
+        use nxrt_memory_api::DeviceKey;
+        use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
 
         let manager = ProcessMemoryManager::new()?;
         let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
@@ -1691,7 +1684,7 @@ pub(super) mod fixed_slot_tests {
 
     #[cfg(unix)]
     fn verify_fixture_decoder_with_carry_kind(
-        plugin: Arc<onnx_runtime_session::PluginExecutionProvider>,
+        plugin: Arc<nxrt_session::PluginExecutionProvider>,
         hybrid: bool,
         carry_kind: StateKind,
         caller_sized: bool,
@@ -1703,7 +1696,7 @@ pub(super) mod fixed_slot_tests {
         let session = InferenceSession::builder()
             .model_graph(
                 verify_fixture_graph(hybrid, 2, caller_sized)?,
-                Arc::new(onnx_runtime_loader::WeightStore::default()),
+                Arc::new(nxrt_loader::WeightStore::default()),
             )
             .execution_provider(plugin)
             .option("optimization", "none")
@@ -1720,10 +1713,10 @@ pub(super) mod fixed_slot_tests {
                 };
                 format!("the fixture must have an isolated, positions-indexed compiled KV update: outer {:?}, body {:?}",
                     describe(session.graph()),
-                    session.graph().nodes().values().filter_map(onnx_runtime_session::plugin_interop::plugin_shape_graph).map(describe).collect::<Vec<_>>())
+                    session.graph().nodes().values().filter_map(nxrt_session::plugin_interop::plugin_shape_graph).map(describe).collect::<Vec<_>>())
             })?;
         assert_eq!(
-            onnx_runtime_session::plugin_interop::plugin_host_kv_tail_rows(
+            nxrt_session::plugin_interop::plugin_host_kv_tail_rows(
                 partition,
                 "past",
                 "present",
@@ -1732,7 +1725,7 @@ pub(super) mod fixed_slot_tests {
             (!caller_sized).then_some(3)
         );
         assert_eq!(
-            onnx_runtime_session::plugin_interop::plugin_host_retained_kv_tail_rows(
+            nxrt_session::plugin_interop::plugin_host_retained_kv_tail_rows(
                 partition,
                 "past",
                 "present",
@@ -1900,18 +1893,15 @@ pub(super) mod fixed_slot_tests {
                     fixed_kv_body(&graph, &graph, past, present, "positions", false, true)
                         .is_some()
                 );
-                let narrow = graph.create_value(
-                    DataType::Float16,
-                    onnx_runtime_ir::static_shape([1, 1, 2, 2]),
-                );
+                let narrow =
+                    graph.create_value(DataType::Float16, nxrt_ir::static_shape([1, 1, 2, 2]));
                 graph.replace_input(shape_id, 0, Some(narrow));
                 assert!(
                     fixed_kv_body(&graph, &graph, past, present, "positions", false, true)
                         .is_none()
                 );
                 graph.replace_input(shape_id, 0, Some(updates));
-                let target =
-                    graph.create_value(DataType::Int64, onnx_runtime_ir::static_shape([4]));
+                let target = graph.create_value(DataType::Int64, nxrt_ir::static_shape([4]));
                 graph.replace_input(expand_id, 1, Some(target));
                 assert!(
                     fixed_kv_body(&graph, &graph, past, present, "positions", false, false)
@@ -1920,13 +1910,11 @@ pub(super) mod fixed_slot_tests {
                 graph.replace_input(expand_id, 1, original_target);
                 graph.set_initializer(
                     axes,
-                    onnx_runtime_ir::WeightRef::Inline(Arc::new(
-                        onnx_runtime_ir::TensorData::from_raw(
-                            DataType::Int64,
-                            vec![2],
-                            [2i64, 3].into_iter().flat_map(i64::to_le_bytes).collect(),
-                        ),
-                    )),
+                    nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
+                        DataType::Int64,
+                        vec![2],
+                        [2i64, 3].into_iter().flat_map(i64::to_le_bytes).collect(),
+                    ))),
                 );
                 assert!(
                     fixed_kv_body(&graph, &graph, past, present, "positions", false, false)
@@ -2086,13 +2074,11 @@ pub(super) mod fixed_slot_tests {
             let first = body.create_value(DataType::Int64, static_shape([]));
             body.set_initializer(
                 first,
-                onnx_runtime_ir::WeightRef::Inline(Arc::new(
-                    onnx_runtime_ir::TensorData::from_raw(
-                        DataType::Int64,
-                        vec![],
-                        index.to_le_bytes().to_vec(),
-                    ),
-                )),
+                nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
+                    DataType::Int64,
+                    vec![],
+                    index.to_le_bytes().to_vec(),
+                ))),
             );
             let offset = body.create_value(DataType::Int64, static_shape([1]));
             let update = body.create_value(DataType::Float16, static_shape([1, 2, rows, 4]));

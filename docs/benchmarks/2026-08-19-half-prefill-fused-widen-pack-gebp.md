@@ -53,7 +53,7 @@ Gate: `k*n >= 1_048_576` elements, and `m >= 2` (`bf16` also at `m == 1`, see be
 
 ## Production A/B
 
-`cargo bench -p onnx-runtime-ep-cpu --bench half_prefill_route_ab`, run twice in the same build —
+`cargo bench -p nxrt-ep-cpu --bench half_prefill_route_ab`, run twice in the same build —
 default (fused) and `ONNX_GENAI_CPU_MM_HALF_GEBP=0` (blocked). Every number is the **production**
 kernel through `ExecutionProvider::get_kernel` + `Kernel::execute`, p50, 2 warmups then 5 reps for
 steady, fresh kernel per rep for cold.

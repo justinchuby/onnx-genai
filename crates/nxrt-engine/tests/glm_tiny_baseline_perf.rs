@@ -161,7 +161,7 @@ fn bench(
 #[test]
 #[ignore = "hardware/timing-sensitive manual baseline probe, not a correctness gate"]
 fn glm_tiny_baseline_perf() {
-    let cuda_available = onnx_runtime_ep_cuda::CudaExecutionProvider::new(0).is_ok();
+    let cuda_available = nxrt_ep_cuda::CudaExecutionProvider::new(0).is_ok();
     if !cuda_available {
         eprintln!("CUDA unavailable: CPU-only baseline");
     }

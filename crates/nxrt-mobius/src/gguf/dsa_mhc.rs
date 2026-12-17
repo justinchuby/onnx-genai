@@ -20,7 +20,7 @@ use crate::models::dsa_mhc::{
     HcHeadSpec, HcSublayerSpec, KdaSpec, MlaKvBSpec, MlaQSpec,
 };
 use crate::nn::{Activation, Mamba2MixerConfig, RouterScore};
-use onnx_runtime_loader::GgufIndex;
+use nxrt_loader::GgufIndex;
 use std::collections::BTreeMap;
 
 pub(crate) fn supports(arch: &str) -> bool {
@@ -368,7 +368,7 @@ pub(crate) fn resolve(
                     d_head: head_dim,
                     epsilon: ssm_eps,
                     norm_before_gate: false,
-                    dtype: onnx_runtime_ir::DataType::Float32,
+                    dtype: nxrt_ir::DataType::Float32,
                 },
                 conv_kernel,
                 in_proj: req_linear(&tensors, &format!("{stem}.ssm_in"))?,

@@ -1,8 +1,8 @@
 //! Cold scalar-domain admission from the actual canonical complete source group.
 use super::UnvalidatedSourceValue;
 use crate::{MobiusError, Result};
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::AdmittedGgufGroup;
+use nxrt_ir::DataType;
+use nxrt_loader::AdmittedGgufGroup;
 
 pub(super) fn admit(
     group: &AdmittedGgufGroup<'_>,
@@ -60,8 +60,8 @@ pub(super) fn admit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_runtime_loader::OpenedWeightSource;
-    use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
+    use nxrt_loader::OpenedWeightSource;
+    use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
     use std::{path::Path, sync::Arc};
     mod wire {
         include!(concat!(

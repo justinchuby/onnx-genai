@@ -108,13 +108,13 @@ CLEAN="$WORK/clean.txt"
 DIRTY="$WORK/dirty.txt"
 cat > "$CLEAN" <<'EOF'
 README.md
-crates/onnx-runtime-ep-cpu/src/lib.rs
+crates/nxrt-ep-cpu/src/lib.rs
 docs/benchmarks/README.md
 EOF
 cat > "$DIRTY" <<'EOF'
 README.md
 .squad/team.md
-crates/onnx-runtime-ep-cpu/src/lib.rs
+crates/nxrt-ep-cpu/src/lib.rs
 EOF
 
 # --- 1. the instrument's own control ---------------------------------------

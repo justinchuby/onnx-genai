@@ -18,12 +18,12 @@ use super::row_state::{RowPlan, RowScopedState, gather_rows, prepare_table_rows}
 use crate::engine::memory_plan::Holder;
 use anyhow::Context;
 use binding_view::AdapterBindings;
+use nxrt_memory_governor::{MemoryGovernor, MemoryLease};
 use nxrt_metadata::{
     AdapterArtifact, AdapterScaleEncoding, AdapterServiceContract, AdapterWeightArtifact,
     AdapterWeightFormat,
 };
 use nxrt_model_io::Value;
-use onnx_runtime_memory_governor::{MemoryGovernor, MemoryLease};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
@@ -480,7 +480,7 @@ impl AdapterCache {
     }
     pub(super) fn reserve(&self, bytes: u64, holder: Holder) -> anyhow::Result<MemoryLease> {
         self.authority.as_deref().context("adapter execution has no host-memory authority; reload the package with its model governor")?
-            .reserve(onnx_runtime_memory_api::Tier::Host,bytes,holder.role(),holder.id()).map_err(Into::into)
+            .reserve(nxrt_memory_api::Tier::Host,bytes,holder.role(),holder.id()).map_err(Into::into)
     }
     pub(super) fn projection_rank(
         &self,
@@ -818,7 +818,7 @@ impl<'a> GeometryIndex<'a> {
             .context("adapter geometry index byte overflow")?;
         let lease = authority
             .reserve(
-                onnx_runtime_memory_api::Tier::Host,
+                nxrt_memory_api::Tier::Host,
                 u64::try_from(bytes)?,
                 Holder::CpuDerivedWeights.role(),
                 Holder::CpuDerivedWeights.id(),
@@ -871,7 +871,7 @@ fn load_declared_adapter(
         .context("authored adapter geometry descriptor size overflow")?;
     let _geometry_lease = authority
         .reserve(
-            onnx_runtime_memory_api::Tier::Host,
+            nxrt_memory_api::Tier::Host,
             u64::try_from(bytes)?,
             Holder::CpuDerivedWeights.role(),
             Holder::CpuDerivedWeights.id(),
@@ -932,7 +932,7 @@ fn load_adapter(
         .context("adapter container staging size overflow; reduce the artifact")?;
     let _staging = authority
         .reserve(
-            onnx_runtime_memory_api::Tier::Host,
+            nxrt_memory_api::Tier::Host,
             transient,
             Holder::CpuDerivedWeights.role(),
             Holder::CpuDerivedWeights.id(),
@@ -980,7 +980,7 @@ fn load_adapter(
     }
     let lease = authority
         .reserve(
-            onnx_runtime_memory_api::Tier::Host,
+            nxrt_memory_api::Tier::Host,
             live_bytes,
             Holder::CpuDerivedWeights.role(),
             Holder::CpuDerivedWeights.id(),
@@ -1170,8 +1170,8 @@ mod tests {
     };
 
     fn test_cache() -> AdapterCache {
-        AdapterCache::new(Rc::new(onnx_runtime_memory_governor::LedgerGovernor::new(
-            onnx_runtime_memory_governor::LeaseLedger::new(0, 1024 * 1024 * 1024, 0),
+        AdapterCache::new(Rc::new(nxrt_memory_governor::LedgerGovernor::new(
+            nxrt_memory_governor::LeaseLedger::new(0, 1024 * 1024 * 1024, 0),
         )))
     }
     fn artifact(name: &str, location: &str, _bytes: &[u8]) -> AdapterArtifact {
@@ -1370,8 +1370,8 @@ mod tests {
 
     #[test]
     fn governed_tensor_aliases_keep_host_credit_until_last_view() -> anyhow::Result<()> {
-        use onnx_runtime_memory_api::Tier;
-        use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor};
+        use nxrt_memory_api::Tier;
+        use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
         let ledger = LeaseLedger::new(0, 64, 0);
         let governor = LedgerGovernor::new(ledger);
         let lease = Arc::new(governor.reserve(
@@ -1393,8 +1393,8 @@ mod tests {
     }
     #[test]
     fn adapter_weight_cache_reserves_and_releases_host_memory() -> anyhow::Result<()> {
-        use onnx_runtime_memory_api::{MemoryError, Tier};
-        use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor};
+        use nxrt_memory_api::{MemoryError, Tier};
+        use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
         let root = tempfile::tempdir()?;
         fs::create_dir_all(root.path().join("adapters/red"))?;
         let data = br#"{"targets":{"projection":{"a":[1.0,0.0],"b":[1.0,2.0]}}}"#;
@@ -1868,8 +1868,8 @@ mod tests {
     #[test]
     fn canonical_adapter_scale_refuses_nonzero_f64_underflow_without_cache_credit_leak()
     -> anyhow::Result<()> {
-        use onnx_runtime_memory_api::Tier;
-        use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor};
+        use nxrt_memory_api::Tier;
+        use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
         let root = tempfile::tempdir()?;
         fs::create_dir_all(root.path().join("adapters/red"))?;
         let data = br#"{"targets":{"projection":{"a":[1.0,0.0],"b":[1.0,2.0]}}}"#;

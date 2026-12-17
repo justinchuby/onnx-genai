@@ -9,7 +9,7 @@
 //! - `NXRT_TEST_PLUGIN_TOKENIZER` (optional): exercise full `Engine` package generation
 
 use crate::native_decode_device::{NativeDecodeDevice, plugin_execution_provider};
-use onnx_runtime_ep_cpu::CpuExecutionProvider;
+use nxrt_ep_cpu::CpuExecutionProvider;
 
 fn configured_plugin_env() -> anyhow::Result<(std::path::PathBuf, Option<String>, String)> {
     let library = std::env::var_os("NXRT_TEST_PLUGIN_PATH").ok_or_else(|| {
@@ -30,11 +30,11 @@ fn engine_external_kv_runs_declared_workflow_and_releases_scheduler() -> anyhow:
         Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest,
         NativeDecodeExtent, NativeExternalKvDecoder,
     };
-    use onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensor;
+    use nxrt_ep_api::abi::shared_tensor::PluginSharedTensor;
     use prost::Message;
 
     let (plugin_path, registration, provider_name) = configured_plugin_env()?;
-    let cpu: std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider> =
+    let cpu: std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider> =
         std::sync::Arc::new(CpuExecutionProvider::new()?);
     let allocator = plugin_execution_provider(
         plugin_path.clone(),
@@ -50,7 +50,7 @@ fn engine_external_kv_runs_declared_workflow_and_releases_scheduler() -> anyhow:
     })?;
     assert!(
         allocator
-            .allocate(onnx_runtime_ir::DataType::Float32, &[0])
+            .allocate(nxrt_ir::DataType::Float32, &[0])
             .is_err(),
         "shared tensor allocator must reject zero-byte allocations"
     );
@@ -154,7 +154,7 @@ fn engine_external_kv_runs_declared_workflow_and_releases_scheduler() -> anyhow:
     let idle_at_allocate = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let idle = idle_at_allocate.clone();
     engine.configure_external_kv(decoder, move |dtype, shape| {
-        assert_eq!(dtype, onnx_runtime_ir::DataType::Float32);
+        assert_eq!(dtype, nxrt_ir::DataType::Float32);
         lengths.lock().unwrap().push(shape[2]);
         idle.lock().unwrap().push(inspect().idle_profiles());
         Ok(allocator.allocate(dtype, shape)?)
@@ -264,7 +264,7 @@ fn check_engine_package(
             max_sequence_length: None,
             port_contracts: crate::graph_port_contracts(
                 &destination,
-                &onnx_runtime_loader::OnnxLoadLimits::default(),
+                &nxrt_loader::OnnxLoadLimits::default(),
             )?,
         },
     )?;
@@ -332,9 +332,9 @@ fn plugin_native_decoder_runs_prefill_and_cached_decode() -> anyhow::Result<()> 
     let mut ports = Vec::new();
     let mut kv_ports = Vec::new();
     {
-        let (graph, _) = onnx_runtime_loader::load_model_with_weights(
+        let (graph, _) = nxrt_loader::load_model_with_weights(
             std::path::Path::new(&model),
-            &onnx_runtime_loader::OnnxLoadLimits::default(),
+            &nxrt_loader::OnnxLoadLimits::default(),
         )?;
         for &id in graph.inputs().iter().chain(graph.outputs()) {
             if graph.initializers().contains_key(&id) {
@@ -365,8 +365,8 @@ fn plugin_native_decoder_runs_prefill_and_cached_decode() -> anyhow::Result<()> 
         kv_outputs: Some(kv_outputs),
         ..Default::default()
     };
-    use onnx_runtime_memory_api::DeviceKey;
-    use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
     use std::sync::Arc;
     let manager = ProcessMemoryManager::new()?;
     let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(

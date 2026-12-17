@@ -5,14 +5,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cudarc::driver::{CudaContext, sys as cu};
-use onnx_runtime_cuda_memory::deferred_release::{
+use nxrt_cuda_memory::deferred_release::{
     CudaDeferredReleaseQueue, ReleaseFence, ReleaseFenceSource, ReleaseObserver,
 };
-use onnx_runtime_cuda_memory::vmm_allocator::CudaVmmAllocator;
-use onnx_runtime_memory_api::{
+use nxrt_cuda_memory::vmm_allocator::CudaVmmAllocator;
+use nxrt_memory_api::{
     AllocationReleaseOutcome, BindingError, DeviceAllocator, DeviceKey, MemoryRole, Tier,
 };
-use onnx_runtime_memory_governor::{
+use nxrt_memory_governor::{
     AllocationChargeMode, AllocationPublication, AllocationRequest, AllocationSettlementToken,
     AllocationStepError, AllocationTransactionError, DeviceLossListener, HolderId,
     ManagedAllocation, MemoryGovernor, ProcessMemoryManager, RegisteredMemoryAuthority,
@@ -69,7 +69,7 @@ impl ManagedCudaAllocatorConfig {
         self.device_id
     }
 
-    pub(crate) fn authority_id(&self) -> onnx_runtime_memory_governor::MemoryAuthorityId {
+    pub(crate) fn authority_id(&self) -> nxrt_memory_governor::MemoryAuthorityId {
         self.governor.authority_id(Tier::Device)
     }
 
@@ -191,7 +191,7 @@ impl fmt::Debug for ManagedCudaOrtAllocatorState {
 
 #[repr(C)]
 struct ManagedCudaOrtAllocator {
-    base: onnx_runtime_ort_sys::OrtAllocator,
+    base: nxrt_ort_sys::OrtAllocator,
     memory_info: crate::allocator::ResolvedMemoryInfo,
     state: Arc<ManagedCudaOrtAllocatorState>,
 }
@@ -207,8 +207,8 @@ impl ManagedCudaOrtAllocator {
         queue: Arc<CudaDeferredReleaseQueue>,
     ) -> Box<Self> {
         Box::new(Self {
-            base: onnx_runtime_ort_sys::OrtAllocator {
-                version: onnx_runtime_ort_sys::ORT_API_VERSION,
+            base: nxrt_ort_sys::OrtAllocator {
+                version: nxrt_ort_sys::ORT_API_VERSION,
                 Alloc: Some(managed_cuda_alloc),
                 Free: Some(managed_cuda_free),
                 Info: Some(managed_cuda_info),
@@ -235,7 +235,7 @@ impl ManagedCudaOrtAllocator {
         })
     }
 
-    fn as_ort_allocator(&mut self) -> *mut onnx_runtime_ort_sys::OrtAllocator {
+    fn as_ort_allocator(&mut self) -> *mut nxrt_ort_sys::OrtAllocator {
         &mut self.base
     }
 
@@ -263,7 +263,7 @@ impl ManagedCudaOrtAllocator {
 /// last-user notification, so successful registrations are intentionally leaked.
 pub(crate) struct ManagedCudaEnvironmentRegistration {
     device_id: i32,
-    authority_id: onnx_runtime_memory_governor::MemoryAuthorityId,
+    authority_id: nxrt_memory_governor::MemoryAuthorityId,
     registered_allocator: Box<ManagedCudaOrtAllocator>,
     _loss_listener: Arc<dyn DeviceLossListener>,
     manager: ProcessMemoryManager,
@@ -337,7 +337,7 @@ impl ManagedCudaEnvironmentRegistration {
             })?);
         let queue = CudaDeferredReleaseQueue::new(
             Box::new(OrtCudaFailClosedFences),
-            onnx_runtime_cuda_memory::deferred_release::DEFAULT_DEFERRED_RELEASE_CAPACITY,
+            nxrt_cuda_memory::deferred_release::DEFAULT_DEFERRED_RELEASE_CAPACITY,
         );
         let manager = config.manager().clone();
         let authority_id = config.authority_id();
@@ -409,10 +409,9 @@ impl ManagedCudaEnvironmentRegistration {
             ));
         }
 
-        let reservation_queue: Arc<
-            dyn onnx_runtime_cuda_memory::virtual_memory::DeferredReservationQueue,
-        > = Arc::clone(&queue)
-            as Arc<dyn onnx_runtime_cuda_memory::virtual_memory::DeferredReservationQueue>;
+        let reservation_queue: Arc<dyn nxrt_cuda_memory::virtual_memory::DeferredReservationQueue> =
+            Arc::clone(&queue)
+                as Arc<dyn nxrt_cuda_memory::virtual_memory::DeferredReservationQueue>;
         let allocator = build_vmm_allocator(
             device_id as u32,
             &context,
@@ -531,13 +530,13 @@ pub(crate) fn register_managed_cuda_allocator(
 }
 
 unsafe fn managed_cuda_allocator_from_base<'a>(
-    this: *const onnx_runtime_ort_sys::OrtAllocator,
+    this: *const nxrt_ort_sys::OrtAllocator,
 ) -> &'a ManagedCudaOrtAllocator {
     unsafe { &*this.cast::<ManagedCudaOrtAllocator>() }
 }
 
 unsafe extern "C" fn managed_cuda_alloc(
-    this: *mut onnx_runtime_ort_sys::OrtAllocator,
+    this: *mut nxrt_ort_sys::OrtAllocator,
     size: usize,
 ) -> *mut c_void {
     let allocator = unsafe { managed_cuda_allocator_from_base(this) };
@@ -545,7 +544,7 @@ unsafe extern "C" fn managed_cuda_alloc(
 }
 
 unsafe extern "C" fn managed_cuda_reserve(
-    this: *mut onnx_runtime_ort_sys::OrtAllocator,
+    this: *mut nxrt_ort_sys::OrtAllocator,
     size: usize,
 ) -> *mut c_void {
     let allocator = unsafe { managed_cuda_allocator_from_base(this) };
@@ -557,9 +556,9 @@ unsafe extern "C" fn managed_cuda_reserve(
 }
 
 unsafe extern "C" fn managed_cuda_alloc_on_stream(
-    this: *mut onnx_runtime_ort_sys::OrtAllocator,
+    this: *mut nxrt_ort_sys::OrtAllocator,
     size: usize,
-    stream: *mut onnx_runtime_ort_sys::OrtSyncStream,
+    stream: *mut nxrt_ort_sys::OrtSyncStream,
 ) -> *mut c_void {
     let allocator = unsafe { managed_cuda_allocator_from_base(this) };
     let Some(get_handle) = error::api().ok().and_then(|api| api.SyncStream_GetHandle) else {
@@ -573,16 +572,13 @@ unsafe extern "C" fn managed_cuda_alloc_on_stream(
 }
 
 unsafe extern "C" fn managed_cuda_info(
-    this: *const onnx_runtime_ort_sys::OrtAllocator,
-) -> *const onnx_runtime_ort_sys::OrtMemoryInfo {
+    this: *const nxrt_ort_sys::OrtAllocator,
+) -> *const nxrt_ort_sys::OrtMemoryInfo {
     let allocator = unsafe { managed_cuda_allocator_from_base(this) };
     allocator.memory_info.as_ptr()
 }
 
-unsafe extern "C" fn managed_cuda_free(
-    this: *mut onnx_runtime_ort_sys::OrtAllocator,
-    p: *mut c_void,
-) {
+unsafe extern "C" fn managed_cuda_free(this: *mut nxrt_ort_sys::OrtAllocator, p: *mut c_void) {
     if p.is_null() {
         return;
     }
@@ -620,7 +616,7 @@ unsafe extern "C" fn managed_cuda_free(
     // that capture. The process-wide capture gate therefore either executes the
     // whole synchronize+release sequence now or owns it until capture ends.
     let state = Arc::clone(&allocator.state);
-    onnx_runtime_cuda_memory::capture_gate::run_or_defer_synchronizing(move || {
+    nxrt_cuda_memory::capture_gate::run_or_defer_synchronizing(move || {
         release_stream_ordered_allocation(&state, live.allocation);
     });
 }
@@ -786,7 +782,7 @@ fn build_vmm_allocator(
     ordinal: u32,
     context: &Arc<CudaContext>,
     governor: &dyn MemoryGovernor,
-    reservation_queue: Arc<dyn onnx_runtime_cuda_memory::virtual_memory::DeferredReservationQueue>,
+    reservation_queue: Arc<dyn nxrt_cuda_memory::virtual_memory::DeferredReservationQueue>,
 ) -> Result<Arc<CudaVmmAllocator>> {
     let mut last_error = None;
     for reservation_bytes in reservation_ladder(ordinal) {
@@ -857,7 +853,7 @@ fn manager_error(operation: &str, error: AllocationTransactionError) -> OrtError
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_runtime_memory_api::HostAllocator;
+    use nxrt_memory_api::HostAllocator;
     use std::sync::Barrier;
 
     #[derive(Debug)]
@@ -929,7 +925,7 @@ mod tests {
         let worker_ready = Arc::clone(&capture_ready);
         let worker_submitted = Arc::clone(&free_submitted);
 
-        let exclusion = onnx_runtime_cuda_memory::capture_gate::CaptureExclusion::acquire();
+        let exclusion = nxrt_cuda_memory::capture_gate::CaptureExclusion::acquire();
         stream
             .begin_capture(cu::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
             .expect("begin capture");
@@ -939,15 +935,15 @@ mod tests {
         }
         let worker = std::thread::spawn(move || {
             worker_ready.wait();
-            assert!(
-                onnx_runtime_cuda_memory::capture_gate::run_or_defer_synchronizing(move || {
+            assert!(nxrt_cuda_memory::capture_gate::run_or_defer_synchronizing(
+                move || {
                     worker_context.bind_to_thread().expect("bind free context");
                     worker_context
                         .synchronize()
                         .expect("managed free synchronize");
                     worker_charge.fetch_sub(256, Ordering::Release);
-                })
-            );
+                }
+            ));
             worker_submitted.wait();
         });
         capture_ready.wait();
@@ -965,7 +961,7 @@ mod tests {
         graph.launch().expect("replay captured graph");
         stream.synchronize().expect("replay completion");
 
-        let _section = onnx_runtime_cuda_memory::capture_gate::synchronizing_section();
+        let _section = nxrt_cuda_memory::capture_gate::synchronizing_section();
         let free_result = unsafe { cu::cuMemFree_v2(ptr) };
         assert_eq!(free_result, cu::CUresult::CUDA_SUCCESS);
     }

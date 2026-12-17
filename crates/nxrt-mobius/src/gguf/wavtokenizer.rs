@@ -7,7 +7,7 @@ use crate::component::LinearWeights;
 use crate::models::wavtokenizer::{
     ConvNeXtLayer, PosNetLayer, WavTokenizerDecoder, WavTokenizerDefinition,
 };
-use onnx_runtime_loader::GgufIndex;
+use nxrt_loader::GgufIndex;
 
 pub(crate) fn supports(arch: &str) -> bool {
     arch == "wavtokenizer-dec"

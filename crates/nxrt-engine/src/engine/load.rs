@@ -12,7 +12,7 @@ use crate::model_f32_weights::F32WeightAllocator;
     clippy::field_reassign_with_default,
     reason = "CUDA SessionOptions has private fields; initialize its defaults across feature sets"
 )]
-fn session_options_with_load_limits(limits: onnx_runtime_loader::OnnxLoadLimits) -> SessionOptions {
+fn session_options_with_load_limits(limits: nxrt_loader::OnnxLoadLimits) -> SessionOptions {
     let mut options = SessionOptions::default();
     options.onnx_load_limits = limits;
     options
@@ -22,7 +22,7 @@ fn session_options_with_load_limits(limits: onnx_runtime_loader::OnnxLoadLimits)
 struct NativeLoadAuthority<'a> {
     provider: Option<&'a SharedMemoryAuthorityProvider>,
     domain: &'a DeviceCompatibilityDomain,
-    shared_cpu_derived_weights: Option<&'a onnx_runtime_ep_cpu::CpuMemoryResources>,
+    shared_cpu_derived_weights: Option<&'a nxrt_ep_cpu::CpuMemoryResources>,
     shared_decoder_source: Option<crate::native_model_source::NativeModelSource>,
 }
 
@@ -78,7 +78,7 @@ pub struct NativeCpuEngineWorkerFactory {
     config: EngineConfig,
     authorities: SharedMemoryAuthorityProvider,
     #[cfg(feature = "native-backend")]
-    shared_cpu_derived_weights: onnx_runtime_ep_cpu::CpuMemoryResources,
+    shared_cpu_derived_weights: nxrt_ep_cpu::CpuMemoryResources,
     #[cfg(feature = "native-backend")]
     shared_decoder_source: Option<crate::native_model_source::NativeModelSource>,
 }
@@ -231,7 +231,7 @@ impl Engine {
             #[cfg(feature = "native-backend")]
             shared_cpu_derived_weights: self
                 .governor
-                .cpu_memory_resources(onnx_runtime_ep_cpu::CpuCacheRetention::default())
+                .cpu_memory_resources(nxrt_ep_cpu::CpuCacheRetention::default())
                 .clone_derived_weight_caches(),
             #[cfg(feature = "native-backend")]
             shared_decoder_source,
@@ -262,7 +262,7 @@ pub struct OrtEngineWorkerFactory {
     workflow: crate::pipeline::HostedWorkflowWorkerFactory,
     tokenizer: Arc<Tokenizer>,
     memory_authority: EngineMemoryGovernor,
-    process_memory_manager: onnx_runtime_memory_governor::ProcessMemoryManager,
+    process_memory_manager: nxrt_memory_governor::ProcessMemoryManager,
     #[cfg(feature = "native-backend")]
     host_sources: super::fixed_weights::NativeHostSources,
     shared_memory_plan: Arc<std::sync::Mutex<crate::engine::memory_plan::ModelMemoryPlan>>,
@@ -572,7 +572,7 @@ impl Engine {
         model_dir: &Path,
         backend: EngineDecodeBackend,
         selection: &nxrt_ort::ModelPackageSelection,
-        limits: &onnx_runtime_loader::OnnxLoadLimits,
+        limits: &nxrt_loader::OnnxLoadLimits,
     ) -> anyhow::Result<bool> {
         // File framing/recipe admission belongs to the shared preparation
         // front door, before ordinary package/workflow discovery.
@@ -638,7 +638,7 @@ impl Engine {
         decode_backend: EngineDecodeBackend,
         memory_strategy_plan: &MemoryStrategyPlan,
         governor: &EngineResourceGovernor,
-        limits: &onnx_runtime_loader::OnnxLoadLimits,
+        limits: &nxrt_loader::OnnxLoadLimits,
     ) -> anyhow::Result<Box<crate::pipeline::WorkflowRuntime>> {
         let workflow = metadata
             .pipeline
@@ -944,7 +944,7 @@ impl Engine {
         session_options_are_programmatic: bool,
         authority_provider: Option<SharedMemoryAuthorityProvider>,
         #[cfg(feature = "native-backend")] shared_cpu_derived_weights: Option<
-            &onnx_runtime_ep_cpu::CpuMemoryResources,
+            &nxrt_ep_cpu::CpuMemoryResources,
         >,
         #[cfg(feature = "native-backend")] shared_decoder_source: Option<
             crate::native_model_source::NativeModelSource,
@@ -1125,7 +1125,7 @@ impl Engine {
         session_options_are_programmatic: bool,
         authority_provider: Option<SharedMemoryAuthorityProvider>,
         #[cfg(feature = "native-backend")] shared_cpu_derived_weights: Option<
-            &onnx_runtime_ep_cpu::CpuMemoryResources,
+            &nxrt_ep_cpu::CpuMemoryResources,
         >,
         #[cfg(feature = "native-backend")] shared_decoder_source: Option<
             crate::native_model_source::NativeModelSource,
@@ -1868,11 +1868,9 @@ impl Engine {
                     decoder_abi,
                 )?
             } else {
-                let graph = onnx_runtime_loader::load_model(
-                    &model_directory.model_path,
-                    &config.onnx_load_limits,
-                )
-                .context("loading native graph for recurrent-state memory planning")?;
+                let graph =
+                    nxrt_loader::load_model(&model_directory.model_path, &config.onnx_load_limits)
+                        .context("loading native graph for recurrent-state memory planning")?;
                 crate::native_decode::recurrent_state_bytes_from_graph(&graph, decoder_abi)?
             };
             kv_bytes.saturating_add(recurrent_bytes)
@@ -1882,7 +1880,7 @@ impl Engine {
         #[cfg(not(feature = "native-cuda"))]
         let required_device_non_weight_bytes = 0;
         #[cfg(feature = "native-cuda")]
-        let cuda_env_policy = onnx_runtime_ep_api::offload::DeviceOffloadPolicy::from_env();
+        let cuda_env_policy = nxrt_ep_api::offload::DeviceOffloadPolicy::from_env();
         #[cfg(feature = "native-cuda")]
         let memory_strategy_overrides = memory_strategy_overrides_from_cuda_env(cuda_env_policy);
         #[cfg(not(feature = "native-cuda"))]
@@ -1912,12 +1910,9 @@ impl Engine {
             planning.graph().map_or(0, retained_bytes)
         } else {
             // Preserve the existing plugin/non-CPU best-effort boundary.
-            match onnx_runtime_loader::load_model(
-                &model_directory.model_path,
-                &config.onnx_load_limits,
-            ) {
+            match nxrt_loader::load_model(&model_directory.model_path, &config.onnx_load_limits) {
                 Ok(graph) => retained_bytes(&graph),
-                Err(error @ onnx_runtime_loader::LoaderError::LoadLimit { .. }) => {
+                Err(error @ nxrt_loader::LoaderError::LoadLimit { .. }) => {
                     return Err(error.into());
                 }
                 Err(_) => 0,
@@ -1989,7 +1984,7 @@ impl Engine {
             minimum_useful_weight_budget_bytes,
             #[cfg(feature = "native-cuda")]
             default_dynamic_device_budget_bytes: Some(
-                onnx_runtime_ep_api::offload::DEFAULT_DEVICE_OFFLOAD_BUDGET_BYTES,
+                nxrt_ep_api::offload::DEFAULT_DEVICE_OFFLOAD_BUDGET_BYTES,
             ),
             #[cfg(not(feature = "native-cuda"))]
             default_dynamic_device_budget_bytes: None,
@@ -2009,9 +2004,8 @@ impl Engine {
         // Capture the plan once for every CPU cache family it predicts, including
         // providers used by plugin/CUDA fallback. Loading a second model cannot
         // mutate this verdict; shared process byte ceilings remain shared.
-        let cache_retention = onnx_runtime_ep_cpu::CpuCacheRetention::new(
-            memory_strategy_plan.f32_weight_cache_admitted,
-        );
+        let cache_retention =
+            nxrt_ep_cpu::CpuCacheRetention::new(memory_strategy_plan.f32_weight_cache_admitted);
         #[cfg(feature = "native-cuda")]
         let cuda_offload_resolution =
             cuda_offload_resolution_from_plan(&native_device, &memory_strategy_plan);
@@ -2021,7 +2015,7 @@ impl Engine {
         let governed_physical_pool = uses_governed_physical_pool(
             cuda_offload_resolution,
             dynamic_lending_enabled(),
-            onnx_runtime_cuda_memory::vmm_allocator::production_physical_pool_enabled(),
+            nxrt_cuda_memory::vmm_allocator::production_physical_pool_enabled(),
         );
         #[cfg(feature = "native-cuda")]
         let weight_reservation_bytes = cuda_weight_startup_reservation(
@@ -2242,7 +2236,7 @@ impl Engine {
         // prompts keep intermediate activations bounded while amortizing
         // weight-streaming and per-chunk overhead.
         let effective_chunk = if native_session.inference_session().device_id().device_type
-            == onnx_runtime_ir::DeviceType::Cpu
+            == nxrt_ir::DeviceType::Cpu
             && !native_session.has_plugin_fused()
         {
             match std::env::var("ONNX_GENAI_CPU_PREFILL_CHUNK_SIZE") {
@@ -2786,7 +2780,7 @@ impl Engine {
 fn build_sidecar_proposer_pool(
     config: &EngineConfig,
     native_device: &crate::native_decode::NativeDecodeDevice,
-    trunk_gguf_sources: &[onnx_runtime_loader::AdmittedWeightSource],
+    trunk_gguf_sources: &[nxrt_loader::AdmittedWeightSource],
     trunk_tap_layers: &[usize],
     trunk_supports_mtp: bool,
     trunk_supports_dflash2: bool,
@@ -2928,7 +2922,7 @@ fn compute_model_artifact_fingerprint(model_path: &Path, vocab_size: u64) -> Vec
 pub(super) fn maybe_fill_hybrid_io_from_graph(
     metadata: &mut InferenceMetadata,
     model_path: &Path,
-    limits: &onnx_runtime_loader::OnnxLoadLimits,
+    limits: &nxrt_loader::OnnxLoadLimits,
 ) -> anyhow::Result<()> {
     // A workflow-recognized or legacy-declared ABI is always authoritative.
     if metadata.decoder_io().is_some() {
@@ -3166,7 +3160,7 @@ fn shared_kv_offer(
     session: &Session,
     metadata: &InferenceMetadata,
     model_path: &Path,
-    limits: &onnx_runtime_loader::OnnxLoadLimits,
+    limits: &nxrt_loader::OnnxLoadLimits,
 ) -> anyhow::Result<crate::decode::SharedKvOffer> {
     let max_len = metadata
         .model
@@ -3186,7 +3180,7 @@ fn shared_kv_offer(
     let ep_supports = session.supports_fixed_capacity_present_binding();
     let present_binding_supported = ep_supports
         && (max_len.is_none()
-            || match onnx_runtime_loader::load_model(model_path, limits) {
+            || match nxrt_loader::load_model(model_path, limits) {
                 Ok(graph) => {
                     let accepts = crate::decode::graph_accepts_padded_past(&graph);
                     let explicit_kv_length =
@@ -3205,7 +3199,7 @@ fn shared_kv_offer(
                     }
                     accepts
                 }
-                Err(error @ onnx_runtime_loader::LoaderError::LoadLimit { .. }) => {
+                Err(error @ nxrt_loader::LoaderError::LoadLimit { .. }) => {
                     return Err(error.into());
                 }
                 Err(_) => true,
@@ -3252,7 +3246,7 @@ fn build_worker_governor(
     kv_model: Option<&KvModelInfo>,
     decode_path: &ModelDecodePath,
     memory_authority: EngineMemoryGovernor,
-    process_memory_manager: onnx_runtime_memory_governor::ProcessMemoryManager,
+    process_memory_manager: nxrt_memory_governor::ProcessMemoryManager,
     #[cfg(feature = "native-backend")] host_sources: super::fixed_weights::NativeHostSources,
 ) -> anyhow::Result<EngineResourceGovernor> {
     let governor_kv_config = match (kv_model, decode_path) {
@@ -3569,7 +3563,7 @@ pub(crate) fn kv_pages_for_budget(
 /// the provider exists; other paths still reserve the whole package.
 fn device_weight_package_bytes(
     model_path: &std::path::Path,
-    limits: &onnx_runtime_loader::OnnxLoadLimits,
+    limits: &nxrt_loader::OnnxLoadLimits,
 ) -> anyhow::Result<u64> {
     Ok(nxrt_model_io::model_weight_bytes(model_path, limits)?)
 }
@@ -3612,7 +3606,7 @@ fn device_weight_reservation_for(
 #[cfg(feature = "native-cuda")]
 #[derive(Clone, Copy, Debug)]
 struct CudaOffloadResolution {
-    policy: onnx_runtime_ep_api::offload::DeviceOffloadPolicy,
+    policy: nxrt_ep_api::offload::DeviceOffloadPolicy,
     device_budget_is_override: bool,
     auto_enabled_from_vram_limit: bool,
 }
@@ -3683,7 +3677,7 @@ fn cuda_weight_startup_reservation(
                 resolution
                     .policy
                     .device_budget_bytes
-                    .unwrap_or(onnx_runtime_ep_api::offload::DEFAULT_DEVICE_OFFLOAD_BUDGET_BYTES)
+                    .unwrap_or(nxrt_ep_api::offload::DEFAULT_DEVICE_OFFLOAD_BUDGET_BYTES)
             })
         }),
         kv_page_size_bytes,
@@ -3815,7 +3809,7 @@ fn elastic_kv_floor_device_bytes(
     let (bytes, tier) = native_session
         .kv_reservation(floor_context)
         .context("sizing the elastic native CUDA KV floor")?;
-    Ok(if tier == onnx_runtime_memory_api::Tier::Device {
+    Ok(if tier == nxrt_memory_api::Tier::Device {
         bytes
     } else {
         0
@@ -3829,7 +3823,7 @@ fn reconcile_cuda_offload_budget_after_native_load(
     resolved_vram_bytes: u64,
     model_weight_bytes: u64,
     resolution: Option<CudaOffloadResolution>,
-) -> anyhow::Result<Option<onnx_runtime_ep_api::offload::DeviceOffloadPolicy>> {
+) -> anyhow::Result<Option<nxrt_ep_api::offload::DeviceOffloadPolicy>> {
     let Some(mut resolution) = resolution else {
         return Ok(None);
     };
@@ -3841,14 +3835,13 @@ fn reconcile_cuda_offload_budget_after_native_load(
         Some(max_context) => native_session
             .kv_reservation(max_context)
             .context("sizing native CUDA KV before deriving the weight-offload budget")?,
-        None => (0, onnx_runtime_memory_api::Tier::Device),
+        None => (0, nxrt_memory_api::Tier::Device),
     };
-    let native_kv_full_context_device_bytes =
-        if native_kv_tier == onnx_runtime_memory_api::Tier::Device {
-            native_kv_bytes
-        } else {
-            0
-        };
+    let native_kv_full_context_device_bytes = if native_kv_tier == nxrt_memory_api::Tier::Device {
+        native_kv_bytes
+    } else {
+        0
+    };
     // Elastic weight budget (#857). The weight residency budget was historically
     // derived by subtracting the *full declared-max-context* KV reservation from
     // the device budget, once, at load, and never revisited. On a not-fit model
@@ -3891,7 +3884,7 @@ fn reconcile_cuda_offload_budget_after_native_load(
     let (recurrent_state_bytes, recurrent_tier) = native_session
         .recurrent_state_reservation()
         .context("sizing native CUDA recurrent state before deriving the weight-offload budget")?;
-    let recurrent_device_bytes = if recurrent_tier == onnx_runtime_memory_api::Tier::Device {
+    let recurrent_device_bytes = if recurrent_tier == nxrt_memory_api::Tier::Device {
         recurrent_state_bytes
     } else {
         0
@@ -3904,7 +3897,7 @@ fn reconcile_cuda_offload_budget_after_native_load(
     let requested_weight_offload_budget_bytes = resolution
         .policy
         .device_budget_bytes
-        .unwrap_or(onnx_runtime_ep_api::offload::DEFAULT_DEVICE_OFFLOAD_BUDGET_BYTES);
+        .unwrap_or(nxrt_ep_api::offload::DEFAULT_DEVICE_OFFLOAD_BUDGET_BYTES);
 
     if available_weight_offload_budget_bytes == 0
         || available_weight_offload_budget_bytes < minimum_useful_weight_budget_bytes
@@ -4145,7 +4138,7 @@ fn load_mtp_model(
             // preserving the existing ORT-backend behaviour exactly.
             None,
             || {
-                onnx_runtime_loader::load_model_with_weights(
+                nxrt_loader::load_model_with_weights(
                     &model_directory.model_path,
                     &session_options.onnx_load_limits,
                 )
@@ -4176,7 +4169,7 @@ fn build_mtp_model_from_resolved(
     mtp_config: ResolvedMtpConfig,
     head_session: MtpHeadModel,
     draft_projection: Option<crate::speculative::DraftProjection>,
-    target_initializers: impl FnOnce() -> anyhow::Result<Arc<onnx_runtime_loader::WeightStore>>,
+    target_initializers: impl FnOnce() -> anyhow::Result<Arc<nxrt_loader::WeightStore>>,
     weight_allocator: F32WeightAllocator,
     #[cfg(feature = "native-backend")] native_target: Option<
         &crate::native_decode::NativeDecodeSession,
@@ -4297,10 +4290,9 @@ fn build_mtp_model_from_resolved(
 /// creating an ORT environment or reference session.
 #[cfg(feature = "native-backend")]
 struct NativeMtpPackage<'a> {
-    onnx_load_limits: &'a onnx_runtime_loader::OnnxLoadLimits,
-    target_initializers: Arc<onnx_runtime_loader::WeightStore>,
-    mapping_admission:
-        Option<Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission>>,
+    onnx_load_limits: &'a nxrt_loader::OnnxLoadLimits,
+    target_initializers: Arc<nxrt_loader::WeightStore>,
+    mapping_admission: Option<Arc<dyn nxrt_memory_api::source_mapping::ExternalMappingAdmission>>,
     directory: &'a ModelDirectory,
     graph_weights: &'a crate::keyed_weights::GraphWeightFiles,
     portable_files: bool,
@@ -4437,7 +4429,7 @@ fn load_native_mtp_proposer(
 fn validate_native_mtp_hidden_output(
     model_path: &Path,
     mtp_config: &ResolvedMtpConfig,
-    limits: &onnx_runtime_loader::OnnxLoadLimits,
+    limits: &nxrt_loader::OnnxLoadLimits,
 ) -> anyhow::Result<()> {
     let hidden_name = mtp_config.public_config.target_hidden_output.clone();
     use nxrt_model_io::GraphIo as _;
@@ -5306,7 +5298,7 @@ mod pool_sizing_tests {
 
         let native_graph_io = nxrt_model_io::graph_io_from_model_path(
             &model_path,
-            &onnx_runtime_loader::OnnxLoadLimits::default(),
+            &nxrt_loader::OnnxLoadLimits::default(),
         )
         .map_err(|e| anyhow::anyhow!("Failed to read native fixture graph I/O metadata: {e}"))?;
         let native_kv_model = infer_kv_model_info(
@@ -5841,10 +5833,10 @@ mod pool_sizing_tests {
     #[test]
     fn resident_non_vmm_weights_keep_package_reservation() {
         let resolution = CudaOffloadResolution {
-            policy: onnx_runtime_ep_api::offload::DeviceOffloadPolicy {
+            policy: nxrt_ep_api::offload::DeviceOffloadPolicy {
                 enabled: false,
                 managed_no_spill: false,
-                ..onnx_runtime_ep_api::offload::DeviceOffloadPolicy::default()
+                ..nxrt_ep_api::offload::DeviceOffloadPolicy::default()
             },
             device_budget_is_override: false,
             auto_enabled_from_vram_limit: false,
@@ -5883,9 +5875,9 @@ fn scoped_plugin_source_domain_is_host_and_unscoped_domain_is_accelerator() {
         dimension_overrides: vec![],
         plugin_host_resources: Some(crate::NativePluginHostResources::Arenas(
             crate::NativePluginHostArenaCapacities {
-                weights: onnx_runtime_ep_api::CapacityRange::exact(1024),
-                session_workspace: onnx_runtime_ep_api::CapacityRange::exact(1024),
-                step_workspace: onnx_runtime_ep_api::CapacityRange::exact(1024),
+                weights: nxrt_ep_api::CapacityRange::exact(1024),
+                session_workspace: nxrt_ep_api::CapacityRange::exact(1024),
+                step_workspace: nxrt_ep_api::CapacityRange::exact(1024),
             },
         )),
     };

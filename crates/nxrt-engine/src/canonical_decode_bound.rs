@@ -907,15 +907,10 @@ mod tests {
         assert!(
             denied
                 .chain()
-                .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>()),
+                .any(|cause| cause.is::<nxrt_memory_api::MemoryError>()),
             "{denied:#}"
         );
-        assert_eq!(
-            small
-                .memory_governor()
-                .used(onnx_runtime_memory_api::Tier::Host),
-            0
-        );
+        assert_eq!(small.memory_governor().used(nxrt_memory_api::Tier::Host), 0);
         let budget = crate::GenerateOptions::default().max_constraint_bytes;
         let scope = ProcessorAllocationScope::standalone(u64::try_from(budget)?);
         let pressure =
@@ -934,13 +929,11 @@ mod tests {
         assert!(
             error
                 .chain()
-                .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>()),
+                .any(|cause| cause.is::<nxrt_memory_api::MemoryError>()),
             "{error:#}"
         );
         assert_eq!(
-            scope
-                .memory_governor()
-                .used(onnx_runtime_memory_api::Tier::Host),
+            scope.memory_governor().used(nxrt_memory_api::Tier::Host),
             u64::try_from(budget - 96)?
         );
         assert_eq!(ids, [0, 1]);
@@ -966,8 +959,8 @@ mod tests {
     #[test]
     fn retained_stream_deltas_release_canonical_decode_peaks_and_keep_exact_backing_funded()
     -> anyhow::Result<()> {
-        use onnx_runtime_memory_api::{DeviceKey, Tier};
-        use onnx_runtime_memory_governor::{
+        use nxrt_memory_api::{DeviceKey, Tier};
+        use nxrt_memory_governor::{
             LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryLimits, ProcessMemoryManager,
         };
         use std::sync::Arc;
@@ -1183,15 +1176,10 @@ mod tests {
         assert!(
             denied
                 .chain()
-                .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>()),
+                .any(|cause| cause.is::<nxrt_memory_api::MemoryError>()),
             "{denied:#}"
         );
-        assert_eq!(
-            small
-                .memory_governor()
-                .used(onnx_runtime_memory_api::Tier::Host),
-            0
-        );
+        assert_eq!(small.memory_governor().used(nxrt_memory_api::Tier::Host), 0);
         let budget = crate::GenerateOptions::default().max_constraint_bytes;
         let scope = ProcessorAllocationScope::standalone(u64::try_from(budget)?);
         let pressure = scope.allocate::<u8>(budget, ProcessorAllocationRole::Scratch)?;
@@ -1202,13 +1190,11 @@ mod tests {
         assert!(
             denied
                 .chain()
-                .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>()),
+                .any(|cause| cause.is::<nxrt_memory_api::MemoryError>()),
             "{denied:#}"
         );
         assert_eq!(
-            scope
-                .memory_governor()
-                .used(onnx_runtime_memory_api::Tier::Host),
+            scope.memory_governor().used(nxrt_memory_api::Tier::Host),
             u64::try_from(budget)?
         );
         drop(pressure);
@@ -1364,7 +1350,7 @@ mod tests {
             // permission to alias the live pending-UTF8 decoder under pressure.
             let available = scope
                 .memory_governor()
-                .available(onnx_runtime_memory_api::Tier::Host);
+                .available(nxrt_memory_api::Tier::Host);
             let pressure = scope.allocate::<u8>(
                 usize::try_from(
                     available
@@ -1373,9 +1359,7 @@ mod tests {
                 )?,
                 ProcessorAllocationRole::Scratch,
             )?;
-            let used = scope
-                .memory_governor()
-                .used(onnx_runtime_memory_api::Tier::Host);
+            let used = scope.memory_governor().used(nxrt_memory_api::Tier::Host);
             assert!(
                 TokenTextFragments::prepare_alternatives(
                     &tokenizer, &record, &decoder, &prefix, &scope
@@ -1383,9 +1367,7 @@ mod tests {
                 .is_err()
             );
             assert_eq!(
-                scope
-                    .memory_governor()
-                    .used(onnx_runtime_memory_api::Tier::Host),
+                scope.memory_governor().used(nxrt_memory_api::Tier::Host),
                 used,
                 "a refused row must refund descriptors, IDs and scratch"
             );
@@ -1406,19 +1388,11 @@ mod tests {
         };
         assert_eq!(retained.text().get(1).unwrap().as_str(), "|�|x|");
         assert!(
-            scope
-                .memory_governor()
-                .used(onnx_runtime_memory_api::Tier::Host)
-                > 0,
+            scope.memory_governor().used(nxrt_memory_api::Tier::Host) > 0,
             "retained probability UTF8/IDs/descriptors must remain funded after decoder drop"
         );
         drop(retained);
-        assert_eq!(
-            scope
-                .memory_governor()
-                .used(onnx_runtime_memory_api::Tier::Host),
-            0
-        );
+        assert_eq!(scope.memory_governor().used(nxrt_memory_api::Tier::Host), 0);
         Ok(())
     }
     #[test]
@@ -1469,9 +1443,7 @@ mod tests {
             .extended(&tokenizer, 0, &scope)?;
         decoder.commit_probability_budget(prefix.clone());
         let record = crate::TokenLogprob::new(&scope, 0, 0.0, &[(0, 0.0), (1, -1.0)])?;
-        let used = scope
-            .memory_governor()
-            .used(onnx_runtime_memory_api::Tier::Host);
+        let used = scope.memory_governor().used(nxrt_memory_api::Tier::Host);
         let alternatives = TokenTextFragments::prepare_alternatives(
             &tokenizer, &record, &decoder, &prefix, &scope,
         )?;
@@ -1491,9 +1463,7 @@ mod tests {
         );
         drop(alternatives);
         assert_eq!(
-            scope
-                .memory_governor()
-                .used(onnx_runtime_memory_api::Tier::Host),
+            scope.memory_governor().used(nxrt_memory_api::Tier::Host),
             used
         );
         assert_eq!(
@@ -1545,9 +1515,7 @@ mod tests {
             .extended(&tokenizer, 0, &scope)?;
         decoder.commit_probability_budget(prefix.clone());
         let record = crate::TokenLogprob::new(&scope, 0, 0.0, &[(0, 0.0), (1, -1.0)])?;
-        let used = scope
-            .memory_governor()
-            .used(onnx_runtime_memory_api::Tier::Host);
+        let used = scope.memory_governor().used(nxrt_memory_api::Tier::Host);
         let error = TokenTextFragments::prepare_alternatives(
             &tokenizer, &record, &decoder, &prefix, &scope,
         )
@@ -1557,9 +1525,7 @@ mod tests {
             "{error:#}"
         );
         assert_eq!(
-            scope
-                .memory_governor()
-                .used(onnx_runtime_memory_api::Tier::Host),
+            scope.memory_governor().used(nxrt_memory_api::Tier::Host),
             used
         );
         assert_eq!(

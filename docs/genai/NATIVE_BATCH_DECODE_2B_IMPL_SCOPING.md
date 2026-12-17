@@ -162,8 +162,8 @@ IO bindings, the device argmax, and capture-symbol pinning.
    `[N,vocab]`.
 5. **Greedy device argmax — crosses crates.** `read_greedy_result`
    (`cuda.rs:3227`) calls `binding.device_argmax(vocab, …)` returning one token;
-   the kernel + `device_argmax_scratch_words` live in **`onnx-runtime-ep-cuda`**
-   (its own CI clippy gate, `-p onnx-runtime-ep-cuda --features cuda`). Batched
+   the kernel + `device_argmax_scratch_words` live in **`nxrt-ep-cuda`**
+   (its own CI clippy gate, `-p nxrt-ep-cuda --features cuda`). Batched
    argmax = N results → separate crate change.
 6. **VMM growth/commit request geometry.** `vmm_growth_requests` (`cuda.rs:1971`)
    commits a flat `0..bytes` per binding — fine for a dense head-major bucket at
@@ -209,7 +209,7 @@ turns batch-N on.
 - **2b-impl-2 — batched KV growth/commit.** Generalize `vmm_growth_requests`,
   `grow_vmm_mask_in_place`, and the seq-major `live_prefix_ranges` path to N,
   with pure unit tests on the range math (CPU-testable arithmetic) plus mobius.
-- **2b-impl-3 — batched device argmax.** `onnx-runtime-ep-cuda` batched argmax +
+- **2b-impl-3 — batched device argmax.** `nxrt-ep-cuda` batched argmax +
   `read_greedy_result` returning N; guarded by its own clippy gate and a device
   test.
 - **2b-impl-4 — batch symbol pinning, entry points, row-identity guard.** Flip

@@ -1,6 +1,6 @@
 # CUDA EP Strategy — Current Library-First Architecture
 
-- **Crate:** `onnx-runtime-ep-cuda`
+- **Crate:** `nxrt-ep-cuda`
 - **Build selector:** cudarc `cuda-13000`, dynamic loading
 - **Supported development runtime:** the CUDA 13.1 package set pinned in
 `requirements-cuda-dev.txt`

@@ -1420,8 +1420,8 @@ fn native_component_close_allocation_failure_keeps_the_session_handle_and_contin
         DeviceCompatibilityDomain, DeviceMemoryAuthority, HostMemoryAuthority,
         MemoryAuthorityProvider, ResourceLimit,
     };
-    use onnx_runtime_memory_api::Tier;
-    use onnx_runtime_memory_governor::ProcessMemoryManager;
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::ProcessMemoryManager;
     use std::sync::{Arc, Mutex};
     // This uses the public serving-policy seam: both workflow components and
     // outer Engine must retain the same actual Host books and process manager.
@@ -1878,7 +1878,7 @@ fn rewrite_workflow_manifest(
 #[test]
 fn workflow_file_corrupt_inventory_checksum_eof_and_quota_refuse_without_mutation()
 -> anyhow::Result<()> {
-    use onnx_runtime_memory_api::Tier;
+    use nxrt_memory_api::Tier;
     let package = native_random_component_package()?;
     let mut engine = portable_component_engine(package.path())?;
     let owner = engine.create_session()?;
@@ -2130,7 +2130,7 @@ fn workflow_file_identity_is_fixed_for_actual_artifacts_and_semantic_metadata() 
 #[test]
 fn workflow_file_explicit_limits_and_io_errors_refund_without_publication() -> anyhow::Result<()> {
     use nxrt_engine::WorkflowStateFileLimits;
-    use onnx_runtime_memory_api::Tier;
+    use nxrt_memory_api::Tier;
     let package = native_random_component_package()?;
     let mut engine = portable_component_engine(package.path())?;
     let owner = engine.create_session()?;
@@ -2382,7 +2382,7 @@ fn workflow_file_schema_refuses_absent_unsupported_carriers_and_ort_when_support
 #[test]
 fn workflow_import_fork_metadata_is_funded_and_survives_source_close_and_worker_drop()
 -> anyhow::Result<()> {
-    use onnx_runtime_memory_api::Tier;
+    use nxrt_memory_api::Tier;
     let package = native_random_component_package()?;
     let expected = native_component_stream_reference(package.path())?;
     let mut source = portable_component_engine(package.path())?;

@@ -3,11 +3,11 @@
 // HeaderInspection graphs below are used only for explicit counterfactual IR
 // controls. Canonical positive Native graphs use the original admitted group.
 
+use nxrt_ir::DataType;
+use nxrt_loader::{KeyedWeightFile, OpenedWeightSource};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_mobius::gguf::{self, BuildOptions};
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{KeyedWeightFile, OpenedWeightSource};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -225,9 +225,8 @@ fn execute_fixture_layout(
             .unwrap()
             .admit_and_map(policy.clone(), || Ok(()))
             .unwrap();
-    let mut index =
-        onnx_runtime_loader::gguf_index(source.bytes(), source.bytes().len() as u64).unwrap();
-    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+    let mut index = nxrt_loader::gguf_index(source.bytes(), source.bytes().len() as u64).unwrap();
+    let admitted_group = nxrt_loader::AdmittedGgufGroup::from_sources(
         std::slice::from_ref(&source),
         1,
         source.bytes().len(),
@@ -237,7 +236,7 @@ fn execute_fixture_layout(
     let graph = gguf::build(&admitted_group, options(dtype)).unwrap().graph;
     index.metadata.insert(
         "gemma2.attention.sliding_window_pattern",
-        onnx_runtime_loader::GgufMetadataValue::Uint32(1),
+        nxrt_loader::GgufMetadataValue::Uint32(1),
     );
     let full_attention_graph = gguf::inspect_headers(&index, options(dtype), None)
         .unwrap()
@@ -423,7 +422,7 @@ fn gemma2_source_geometry_proves_implicit_scale_and_exact_unrounded_embedding_ga
 #[test]
 fn gemma2_missing_scale_norms_bad_caps_schedules_and_unknown_facts_refuse_then_retry() {
     let bytes = Fixture::gemma2(64).gguf_bytes();
-    let mut index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+    let mut index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
     let config = options(DataType::Float32);
     let original = index
         .metadata
@@ -442,7 +441,7 @@ fn gemma2_missing_scale_norms_bad_caps_schedules_and_unknown_facts_refuse_then_r
         .insert("gemma2.attention.query_pre_attn_scalar", original);
     index.metadata.insert(
         "gemma2.attention.scale",
-        onnx_runtime_loader::GgufMetadataValue::Float32(6.0f32.sqrt().recip()),
+        nxrt_loader::GgufMetadataValue::Float32(6.0f32.sqrt().recip()),
     );
     assert!(
         gguf::inspect_headers(&index, config, None)
@@ -457,7 +456,7 @@ fn gemma2_missing_scale_norms_bad_caps_schedules_and_unknown_facts_refuse_then_r
             .metadata
             .insert(
                 "gemma2.attn_logit_softcapping",
-                onnx_runtime_loader::GgufMetadataValue::Float32(cap),
+                nxrt_loader::GgufMetadataValue::Float32(cap),
             )
             .unwrap();
         assert!(gguf::inspect_headers(&index, config, None).is_err());
@@ -473,7 +472,7 @@ fn gemma2_missing_scale_norms_bad_caps_schedules_and_unknown_facts_refuse_then_r
     }
     index.metadata.insert(
         "gemma2.unhandled_fact",
-        onnx_runtime_loader::GgufMetadataValue::Bool(true),
+        nxrt_loader::GgufMetadataValue::Bool(true),
     );
     assert!(
         gguf::inspect_headers(&index, config, None)
@@ -485,7 +484,7 @@ fn gemma2_missing_scale_norms_bad_caps_schedules_and_unknown_facts_refuse_then_r
     index.metadata.remove("gemma2.unhandled_fact");
     index.metadata.insert(
         "gemma2.rope.freq_base_swa",
-        onnx_runtime_loader::GgufMetadataValue::Float32(20000.0),
+        nxrt_loader::GgufMetadataValue::Float32(20000.0),
     );
     assert!(
         gguf::inspect_headers(&index, config, None)
@@ -497,7 +496,7 @@ fn gemma2_missing_scale_norms_bad_caps_schedules_and_unknown_facts_refuse_then_r
     index.metadata.remove("gemma2.rope.freq_base_swa");
     let old_pattern = index.metadata.insert(
         "gemma2.attention.sliding_window_pattern",
-        onnx_runtime_loader::GgufMetadataValue::String("local"),
+        nxrt_loader::GgufMetadataValue::String("local"),
     );
     assert!(
         gguf::inspect_headers(&index, config, None)
@@ -529,8 +528,7 @@ fn gemma2_missing_scale_norms_bad_caps_schedules_and_unknown_facts_refuse_then_r
     let mut malformed = Fixture::gemma2(64);
     malformed.layer_windows = Some(vec![Some(2)]);
     let malformed = malformed.gguf_bytes();
-    let malformed_index =
-        onnx_runtime_loader::gguf_index(&malformed, malformed.len() as u64).unwrap();
+    let malformed_index = nxrt_loader::gguf_index(&malformed, malformed.len() as u64).unwrap();
     assert!(
         gguf::inspect_headers(&malformed_index, config, None)
             .err()
@@ -559,7 +557,7 @@ fn gemma2_architecture_default_and_explicit_scalar_window_patterns_execute_actua
                 .unwrap()
                 .admit_and_map(Arc::new(MappingPolicy::default()), || Ok(()))
                 .unwrap();
-        let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+        let admitted_group = nxrt_loader::AdmittedGgufGroup::from_sources(
             std::slice::from_ref(&source),
             1,
             source.bytes().len(),
@@ -669,7 +667,7 @@ fn gemma2_explicit_companion_closes_missing_scale_with_native_complete_states_an
             .admit_and_map(policy.clone(), || Ok(()))
             .unwrap();
     let index = source.gguf_index().unwrap();
-    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+    let admitted_group = nxrt_loader::AdmittedGgufGroup::from_sources(
         std::slice::from_ref(&source),
         1,
         source.bytes().len(),
@@ -800,14 +798,12 @@ fn gemma2_explicit_companion_closes_missing_scale_with_native_complete_states_an
     }
     // Admitted source metadata stays immutable. Author only this negative
     // conflicting-fact variant in a fresh plain index after Native execution.
-    let mut index = onnx_runtime_loader::gguf_index(
-        source.bytes(),
-        u64::try_from(source.bytes().len()).unwrap(),
-    )
-    .unwrap();
+    let mut index =
+        nxrt_loader::gguf_index(source.bytes(), u64::try_from(source.bytes().len()).unwrap())
+            .unwrap();
     index.metadata.insert(
         "gemma2.attention.query_pre_attn_scalar",
-        onnx_runtime_loader::GgufMetadataValue::Float32(9.),
+        nxrt_loader::GgufMetadataValue::Float32(9.),
     );
     assert!(
         gguf::inspect_headers(&index, opts, Some(&config))

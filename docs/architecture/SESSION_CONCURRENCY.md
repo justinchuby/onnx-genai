@@ -216,8 +216,8 @@ code rather than from folklore.
 |---|---|---|
 | `Session` (ORT) | `crates/nxrt-ort/src/session/mod.rs:1389-1396` (`Send`), `:1397-1406` (`Sync`) | `Send` unconditionally; `Sync` because "ORT documents concurrent `Run` on one session as safe *when the providers underneath it are*, which is precisely what `Session::supports_concurrent_run` reports" |
 | `Environment` (ORT) | `crates/nxrt-ort/src/env.rs:326-335` | `Send + Sync`; process-level handle ORT permits from multiple threads |
-| `CublasLt` | `crates/onnx-runtime-ep-cuda/src/blas.rs:97-101` | "a cuBLASLt handle is not thread-affine" |
-| `PinnedStaging` | `crates/onnx-runtime-ep-cuda/src/runtime.rs:2123-2127` | a page-locked host allocation; the pointer is a plain address |
+| `CublasLt` | `crates/nxrt-ep-cuda/src/blas.rs:97-101` | "a cuBLASLt handle is not thread-affine" |
+| `PinnedStaging` | `crates/nxrt-ep-cuda/src/runtime.rs:2123-2127` | a page-locked host allocation; the pointer is a plain address |
 
 **`Session` is the only ORT handle in that list that a session's execution
 actually reaches, and the exception does not extend to anything derived from
@@ -270,17 +270,17 @@ impl on `Session` does not reach it.
 
 | Handle | Location | Claim |
 |---|---|---|
-| `CudnnBackend` | `crates/onnx-runtime-ep-cuda/src/cudnn/mod.rs:1128-1132` | "cudarc deliberately keeps `Cudnn` !Send/!Sync because a handle must not be used concurrently … `with_handle` binds the owning CUDA context to the calling thread first" |
+| `CudnnBackend` | `crates/nxrt-ep-cuda/src/cudnn/mod.rs:1128-1132` | "cudarc deliberately keeps `Cudnn` !Send/!Sync because a handle must not be used concurrently … `with_handle` binds the owning CUDA context to the calling thread first" |
 | `RawReduceHandle` | `.../cudnn/mod.rs:960-963` | "runs on the thread bound to the owning CUDA context" |
 | `CudnnReduceCache` | `.../cudnn/mod.rs:1098-1101` | same |
-| `CudaGraphLifecycle` | `crates/onnx-runtime-ep-cuda/src/graph.rs:130-135` | every segment launches on its single owning stream |
-| `CudaReservation` | `crates/onnx-runtime-cuda-memory/src/virtual_memory.rs:2749-2752` | "thread-affine, and every driver call through the backing binds the context first" |
+| `CudaGraphLifecycle` | `crates/nxrt-ep-cuda/src/graph.rs:130-135` | every segment launches on its single owning stream |
+| `CudaReservation` | `crates/nxrt-cuda-memory/src/virtual_memory.rs:2749-2752` | "thread-affine, and every driver call through the backing binds the context first" |
 
 **CUDA graph capture is thread-local, and the repo already knows it.** Capture
 begins with `CU_STREAM_CAPTURE_MODE_THREAD_LOCAL` (`graph.rs:177`), must end on
 the thread that began it (`graph.rs:186-195`), must abort on that same thread
 (`graph.rs:274-285`), and the allocator's capture gate is a `thread_local!`
-depth counter (`crates/onnx-runtime-cuda-memory/src/capture_gate.rs:93-100`).
+depth counter (`crates/nxrt-cuda-memory/src/capture_gate.rs:93-100`).
 
 The shape of the constraint is therefore precise, and it is not "CUDA is
 single-threaded". It is: *a handle whose safety comment names a bound context or
@@ -770,7 +770,7 @@ positive control, so a future refactor that makes it `Send` fails the build
 rather than the invariant (`thread_affinity.rs:326-372`). `IoBinding` carries the
 same pairing for its lifetime edge (`binding.rs:46-70`). The pre-existing
 precedent this followed is `CapturedGraph`, *"intentionally neither `Send` nor
-`Sync`"* (`crates/onnx-runtime-ep-cuda/src/graph.rs:103-108`).
+`Sync`"* (`crates/nxrt-ep-cuda/src/graph.rs:103-108`).
 
 Structural `!Send` is not always achievable — ORT's `Session` is `Send + Sync`
 (§1.3), and some handles must be constructed in one place and installed in
@@ -805,7 +805,7 @@ CaptureState::Capturing(_) => {
         "cuda_ep: CUDA graph capture must end on the thread that began the \
          thread-local capture"
 ```
-— `crates/onnx-runtime-ep-cuda/src/graph.rs:188-195`, same shape for `abort` at
+— `crates/nxrt-ep-cuda/src/graph.rs:188-195`, same shape for `abort` at
 `:277-283`.
 
 The routing layer converts a `ThreadAffinityError` into a 500 with the worker
@@ -835,8 +835,8 @@ report through `tracing::error!` plus `debug_assert!`
 took.
 
 The workspace's richer vocabulary for a partially failed release is in
-`onnx-runtime-memory-api`, and the native side reuses it — it defines
-*"what is true after a release partially fails"* (`crates/onnx-runtime-memory-api/src/deferred.rs:5-6`):
+`nxrt-memory-api`, and the native side reuses it — it defines
+*"what is true after a release partially fails"* (`crates/nxrt-memory-api/src/deferred.rs:5-6`):
 
 - `AllocationReleaseState::Quarantined` — *"Ownership is retained deliberately
   because releasing it would be unsafe or dishonest"* (`deferred.rs:70-73`).
@@ -857,9 +857,9 @@ The workspace's richer vocabulary for a partially failed release is in
 The same shape appears elsewhere: `Drop for CapturedGraph` records the error
 through the context and destroys what it can, without panicking
 (`graph.rs:82-99`); `Drop for OwningAllocation` quarantines rather than freeing
-(`crates/onnx-runtime-memory-api/src/binding.rs:2102-2119`); and
+(`crates/nxrt-memory-api/src/binding.rs:2102-2119`); and
 `Drop for PooledStaging` degrades to *"Leak-safe fallback only: free the buffer,
-never return it to the pool"* (`crates/onnx-runtime-ep-cuda/src/pinned_pool.rs:273-279`).
+never return it to the pool"* (`crates/nxrt-ep-cuda/src/pinned_pool.rs:273-279`).
 
 **So the normative teardown rule is:** a per-worker resource dropped on a thread
 that is not its owner must, in this order,
@@ -1155,7 +1155,7 @@ is still a use-after-free.
 
 **May cross threads:** the `Arc`-shared immutable plan (§3.1), request and
 response payloads, host-side token buffers, and `PinnedStaging`, which is a
-plain host allocation by its own comment (`onnx-runtime-ep-cuda/src/runtime.rs:2123-2127`).
+plain host allocation by its own comment (`nxrt-ep-cuda/src/runtime.rs:2123-2127`).
 
 **Load is a worker-thread activity.** A model loaded on the coordinator and
 handed to a worker would violate the construction rule for every handle above.
@@ -1628,7 +1628,7 @@ table and the command channels: it contains no backend handle at all, so its
 be added for a type that transitively owns a backend handle.* If a type needs
 one, the handle is in the wrong category, and the fix is to move construction to
 the worker rather than to write the impl. The existing `unsafe impl`s on
-individual backend handles in `onnx-runtime-ep-cuda` and `onnx-runtime-cuda-memory`
+individual backend handles in `nxrt-ep-cuda` and `nxrt-cuda-memory`
 are out of scope and unchanged: they are narrow claims about specific handles,
 each with its own audited justification, and this document neither relies on nor
 weakens them.
@@ -1786,7 +1786,7 @@ barriers — for example `crates/mlas-sys/tests/concurrent_dispatch.rs:57-105`
 (`std::thread::scope`, asserts no dispatch returns with unwritten slots),
 `crates/nxrt-scheduler/tests/pressure_conformance.rs:1011-1023` (spawns a
 reclaim thread, asserts the waiter wakes), and
-`crates/onnx-runtime-comm/tests/collective_ordering_conformance.rs:418-445`
+`crates/nxrt-comm/tests/collective_ordering_conformance.rs:418-445`
 (per-rank threads, asserts the concurrent trace replays). These tests follow it.
 
 ### 12.1 Real concurrency tests
@@ -2320,7 +2320,7 @@ rows in flight.
   session-concurrency claim.
 - The C ABI exposes no session lifecycle today
   (its entire exported surface runs from `oge_last_error` to `oge_string_free`,
-  `crates/nxrt-capi/src/lib.rs:79-423`, with no `oge_session_*` entry
+  `crates/nxrt-genai-capi/src/lib.rs:79-423`, with no `oge_session_*` entry
   point), so it gains a thread-safety
   guarantee and loses nothing. Its thread-local `oge_last_error`
   (`capi/src/lib.rs:54-68`) is already correct for a multi-threaded caller.

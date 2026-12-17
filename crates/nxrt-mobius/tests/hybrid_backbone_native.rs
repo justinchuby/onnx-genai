@@ -5,15 +5,15 @@ mod fixture {
     include!("support/qwen4exp_fixture.rs");
 }
 use fixture::{SyntheticQwen4Fixture, TOKENS};
+use nxrt_ir::{DataType, Graph};
+use nxrt_loader::{KeyedWeightFile, gguf_index};
 use nxrt_mobius::{
     builder::{GraphBuilder, Input, Limits, Module, Parameter, Value},
     component::TensorBinding,
     models::hybrid::*,
     nn::*,
 };
-use onnx_runtime_ir::{DataType, Graph};
-use onnx_runtime_loader::{KeyedWeightFile, gguf_index};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::collections::BTreeMap;
 const EPS: f32 = 1e-5;
 fn parameter(f: &SyntheticQwen4Fixture, name: &str) -> Parameter {

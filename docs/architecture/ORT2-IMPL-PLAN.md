@@ -2,7 +2,7 @@
 
 > Dependency-ordered execution plan for the **Phase 1 Foundation** of the ORT
 > 2.0 runtime (`docs/architecture/ORT2.md` §54). This maps the design to buildable, fan-out
-> tasks. The scaffold and the `onnx-runtime-ir` public contract already exist on
+> tasks. The scaffold and the `nxrt-ir` public contract already exist on
 > branch `squad/ort2-foundation`; everything below builds against that stable
 > IR surface.
 
@@ -20,21 +20,21 @@
 
 | Crate | State | Notes |
 |-------|-------|-------|
-| `onnx-runtime-ir` | ✅ real API | Data model + graph ops fully implemented & unit-tested (34 tests). The **stable contract** all other crates consume. |
-| `onnx-runtime-loader` | 🔨 skeleton | Module stubs: `proto`, `graph_builder`, `weights`, `shape_inference`. |
-| `onnx-runtime-ep-api` | 🔨 skeleton | Real trait/type signatures; `OpRegistry`/`EpRegistry` logic implemented. |
-| `onnx-runtime-ep-cpu` | 🔨 skeleton | `CpuExecutionProvider` stub implements the EP trait; lifecycle tested. |
-| `onnx-runtime-session` | 🔨 skeleton | `SessionBuilder`/`InferenceSession` surface; executor is `todo!()`. |
-| `onnx-runtime-capi` | 🔨 skeleton | `OrtErrorCode` + version export; Tier-1 entry points TODO. |
+| `nxrt-ir` | ✅ real API | Data model + graph ops fully implemented & unit-tested (34 tests). The **stable contract** all other crates consume. |
+| `nxrt-loader` | 🔨 skeleton | Module stubs: `proto`, `graph_builder`, `weights`, `shape_inference`. |
+| `nxrt-ep-api` | 🔨 skeleton | Real trait/type signatures; `OpRegistry`/`EpRegistry` logic implemented. |
+| `nxrt-ep-cpu` | 🔨 skeleton | `CpuExecutionProvider` stub implements the EP trait; lifecycle tested. |
+| `nxrt-session` | 🔨 skeleton | `SessionBuilder`/`InferenceSession` surface; executor is `todo!()`. |
+| `nxrt-capi` | 🔨 skeleton | `OrtErrorCode` + version export; Tier-1 entry points TODO. |
 
 All six are wired into the root workspace and build **standalone** (no
 `nxrt-ort` / ORT C-lib dependency):
 
 ```bash
-cargo build -p onnx-runtime-ir -p onnx-runtime-loader -p onnx-runtime-ep-api \
-            -p onnx-runtime-ep-cpu -p onnx-runtime-session -p onnx-runtime-capi
-cargo test  -p onnx-runtime-ir
-cargo clippy -p onnx-runtime-ir --lib --tests -- -D warnings
+cargo build -p nxrt-ir -p nxrt-loader -p nxrt-ep-api \
+            -p nxrt-ep-cpu -p nxrt-session -p nxrt-capi
+cargo test  -p nxrt-ir
+cargo clippy -p nxrt-ir --lib --tests -- -D warnings
 ```
 
 ---
@@ -43,7 +43,7 @@ cargo clippy -p onnx-runtime-ir --lib --tests -- -D warnings
 
 ```
                 ┌──────────────────────┐
-                │  onnx-runtime-ir  ✅  │   (contract — DONE)
+                │  nxrt-ir  ✅  │   (contract — DONE)
                 └───────────┬──────────┘
                             │
           ┌─────────────────┼──────────────────┐
@@ -69,14 +69,14 @@ cargo clippy -p onnx-runtime-ir --lib --tests -- -D warnings
 **Once IR is landed (it is), these can be built fully in parallel by
 independent implementers:**
 
-- **Track A — `onnx-runtime-loader`** (depends only on IR)
-- **Track B — `onnx-runtime-ep-api`** (depends only on IR)
+- **Track A — `nxrt-loader`** (depends only on IR)
+- **Track B — `nxrt-ep-api`** (depends only on IR)
 
 Then, serially after their prerequisites:
 
-- **Track C — `onnx-runtime-ep-cpu`** — after B (needs the EP/Kernel traits).
-- **Track D — `onnx-runtime-session`** — after A, B, C.
-- **Track E — `onnx-runtime-capi`** — after D.
+- **Track C — `nxrt-ep-cpu`** — after B (needs the EP/Kernel traits).
+- **Track D — `nxrt-session`** — after A, B, C.
+- **Track E — `nxrt-capi`** — after D.
 
 Recommended fan-out: **dispatch A and B now, in parallel.** C starts as soon as
 B's trait signatures are frozen (already true on this branch, so C can begin
@@ -86,9 +86,9 @@ immediately too, coding against the skeleton). D integrates. E finishes.
 
 ## 2. Per-crate task breakdown
 
-### A. `onnx-runtime-loader`  (design §19, §12) — **~L**
+### A. `nxrt-loader`  (design §19, §12) — **~L**
 
-Turns an ONNX file into an `onnx_runtime_ir::Graph`.
+Turns an ONNX file into an `nxrt_ir::Graph`.
 
 | Module | Deliverable | Design |
 |--------|-------------|--------|
@@ -102,14 +102,14 @@ New deps to add: `prost`, `prost-build` (build-dep), `memmap2`.
 BERT op set first, mark the rest `todo!()`.
 **Estimate:** Large (protobuf schema + builder + shape rules).
 
-### B. `onnx-runtime-ep-api`  (design §4) — **~M**
+### B. `nxrt-ep-api`  (design §4) — **~M**
 
 The EP contract. Signatures already frozen on this branch.
 
 | Module | Remaining work | Design |
 |--------|----------------|--------|
 | `provider` | Finalize `DeviceBuffer` ownership/`Send+Sync` story (currently a documented placeholder `unsafe impl`) | §4.1 |
-| `kernel` | Confirm `Cost` shape vs. `onnx-runtime-cost-model` (Phase 2) | §4.2, §6 |
+| `kernel` | Confirm `Cost` shape vs. `nxrt-cost-model` (Phase 2) | §4.2, §6 |
 | `registry` | `OpRegistry`/`EpRegistry` ✅ done; `load_legacy` resolves and validates ORT plugin-EP factories | §4.3, §4.6 |
 | `tensor` | `TensorView`/`TensorMut` ✅ shape; validate against DLPack import path (§5.3) | §5.4 |
 | `abi` | `OrtGraphView` C projection — **Phase 2**, `unsafe` FFI | §3.4, §4.5 |
@@ -118,7 +118,7 @@ The EP contract. Signatures already frozen on this branch.
 review pass when the first real EP wires memory.
 **Estimate:** Medium (mostly done; hardening + DLPack alignment).
 
-### C. `onnx-runtime-ep-cpu`  (design §4.4) — **~L**
+### C. `nxrt-ep-cpu`  (design §4.4) — **~L**
 
 CPU kernels through the built-in Rust GEMM implementation (`native-eps/cpu`).
 
@@ -132,7 +132,7 @@ CPU kernels through the built-in Rust GEMM implementation (`native-eps/cpu`).
 `MatMul` (GEMM) end-to-end as the vertical slice.
 **Estimate:** Large (C++ interop + per-op ports).
 
-### D. `onnx-runtime-session`  (design §20, §11.3) — **~M**
+### D. `nxrt-session`  (design §20, §11.3) — **~M**
 
 Ties loader + EPs together with a sequential executor.
 
@@ -145,7 +145,7 @@ Ties loader + EPs together with a sequential executor.
 
 **Estimate:** Medium (executor is straightforward once kernels exist).
 
-### E. `onnx-runtime-capi`  (design §21, §22) — **~M**
+### E. `nxrt-capi`  (design §21, §22) — **~M**
 
 Tier-1 C ABI: `OrtGetApiBase` + `CreateSession` + `Run`.
 
@@ -166,7 +166,7 @@ A + B + C + D (+ E for the C-API path). Add a conformance test comparing against
 
 ---
 
-## 3. `onnx-runtime-ir` public API contract (landed)
+## 3. `nxrt-ir` public API contract (landed)
 
 The frozen surface downstream builds against:
 
@@ -230,5 +230,5 @@ to `ep-api::abi` because it needs `unsafe` FFI + EP types — see open questions
    forcing a cdylib link now; switch to `cdylib`+`staticlib` when entry points
    land. OK?
 6. **Optimizer coupling.** `ExecutionProvider::custom_passes` returns a local
-   placeholder `OptimizerPass` trait to avoid a Phase-2 `onnx-runtime-optimizer`
+   placeholder `OptimizerPass` trait to avoid a Phase-2 `nxrt-optimizer`
    dependency. It should move to that crate in Phase 2.

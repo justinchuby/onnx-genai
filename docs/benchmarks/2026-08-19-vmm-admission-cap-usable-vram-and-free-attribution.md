@@ -190,7 +190,7 @@ Two release samples (same box, same 6GiB-limit streaming regime, single-thread) 
 - `crates/nxrt-engine/src/engine/governor.rs` — the cap: `clamp_ceiling_to_usable_vram`,
   `usable_mapped_safe_fraction`, `DEFAULT_VMM_MAPPED_FRACTION`, applied at the device-ceiling
   derivation; 3 new tests.
-- `crates/onnx-runtime-ep-cuda/src/weight_paging.rs` — `GLOBAL_VRAM_FREE_SYNC_NS`, the
+- `crates/nxrt-ep-cuda/src/weight_paging.rs` — `GLOBAL_VRAM_FREE_SYNC_NS`, the
   `release_allocation` re-bracketing, `vram_free_sync_ns` on `GlobalOffloadStats`.
 - `crates/nxrt-engine/src/native_decode/cuda.rs`,
   `crates/nxrt-bench/src/bin/profile_native.rs` — surface `vram_free_sync_ms`.

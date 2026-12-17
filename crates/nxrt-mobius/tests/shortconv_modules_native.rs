@@ -1,12 +1,12 @@
 //! Explicit raw short-convolution history: actual keyed Native computation.
+use nxrt_ir::DataType;
+use nxrt_loader::KeyedWeightFile;
 use nxrt_mobius::{
     builder::{GraphBuilder, Limits, Module, Parameter},
     component::TensorBinding,
     nn::{CausalDepthwiseConv, ShortConvActivation, ShortConvInputs},
 };
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::KeyedWeightFile;
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 fn parameter(name: &str, shape: Vec<usize>, storage: DataType) -> Parameter {
     Parameter::new(TensorBinding {
         name: name.into(),

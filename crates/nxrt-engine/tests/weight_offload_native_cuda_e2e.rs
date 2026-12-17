@@ -93,7 +93,7 @@ fn offloaded_native_cuda_decode_is_token_identical_and_pages() -> anyhow::Result
     let Some(dir) = model_dir() else {
         return Ok(());
     };
-    if let Err(error) = onnx_runtime_ep_cuda::CudaExecutionProvider::new(0) {
+    if let Err(error) = nxrt_ep_cuda::CudaExecutionProvider::new(0) {
         eprintln!("skipping weight-offload native CUDA e2e: CUDA unavailable: {error}");
         return Ok(());
     }
@@ -104,10 +104,10 @@ fn offloaded_native_cuda_decode_is_token_identical_and_pages() -> anyhow::Result
 
     // --- Baseline: offload OFF (resident fast path, the trusted output) --------
     unsafe {
-        std::env::remove_var(onnx_runtime_ep_api::offload::WEIGHT_OFFLOAD_ENV);
-        std::env::remove_var(onnx_runtime_ep_api::offload::WEIGHT_OFFLOAD_DEVICE_BYTES_ENV);
+        std::env::remove_var(nxrt_ep_api::offload::WEIGHT_OFFLOAD_ENV);
+        std::env::remove_var(nxrt_ep_api::offload::WEIGHT_OFFLOAD_DEVICE_BYTES_ENV);
     }
-    onnx_runtime_ep_cuda::reset_global_offload_stats();
+    nxrt_ep_cuda::reset_global_offload_stats();
     let baseline_start = Instant::now();
     let baseline = match generate(&dir) {
         Ok(result) => result,
@@ -127,7 +127,7 @@ fn offloaded_native_cuda_decode_is_token_identical_and_pages() -> anyhow::Result
         Err(error) => return Err(error),
     };
     let baseline_elapsed = baseline_start.elapsed();
-    let baseline_stats = onnx_runtime_ep_cuda::global_offload_stats();
+    let baseline_stats = nxrt_ep_cuda::global_offload_stats();
     assert_eq!(
         baseline_stats.page_ins, 0,
         "offload was disabled yet the residency cache paged weights in: {baseline_stats:?}"
@@ -135,29 +135,29 @@ fn offloaded_native_cuda_decode_is_token_identical_and_pages() -> anyhow::Result
 
     // --- Offloaded: ONNX_GENAI_WEIGHT_OFFLOAD=1 with a tiny VRAM budget --------
     unsafe {
-        std::env::set_var(onnx_runtime_ep_api::offload::WEIGHT_OFFLOAD_ENV, "1");
+        std::env::set_var(nxrt_ep_api::offload::WEIGHT_OFFLOAD_ENV, "1");
         std::env::set_var(
-            onnx_runtime_ep_api::offload::WEIGHT_OFFLOAD_DEVICE_BYTES_ENV,
+            nxrt_ep_api::offload::WEIGHT_OFFLOAD_DEVICE_BYTES_ENV,
             TINY_DEVICE_BUDGET_BYTES.to_string(),
         );
     }
-    onnx_runtime_ep_cuda::reset_global_offload_stats();
+    nxrt_ep_cuda::reset_global_offload_stats();
     // Lock the new default: with only WEIGHT_OFFLOAD=1 set (async var unset), the
     // resolved policy uses async page-in so dense lookahead can overlap the known
     // next layer. The old synchronous path remains available via
     // ONNX_GENAI_WEIGHT_OFFLOAD_ASYNC_PAGEIN=0 for A/B.
     assert!(
-        onnx_runtime_ep_api::offload::DeviceOffloadPolicy::from_env().async_pagein,
+        nxrt_ep_api::offload::DeviceOffloadPolicy::from_env().async_pagein,
         "async page-in must be the default: otherwise dense prefetch cannot engage"
     );
     let offloaded_start = Instant::now();
     let offloaded = generate(&dir)?;
     let offloaded_elapsed = offloaded_start.elapsed();
-    let offloaded_stats = onnx_runtime_ep_cuda::global_offload_stats();
+    let offloaded_stats = nxrt_ep_cuda::global_offload_stats();
 
     unsafe {
-        std::env::remove_var(onnx_runtime_ep_api::offload::WEIGHT_OFFLOAD_ENV);
-        std::env::remove_var(onnx_runtime_ep_api::offload::WEIGHT_OFFLOAD_DEVICE_BYTES_ENV);
+        std::env::remove_var(nxrt_ep_api::offload::WEIGHT_OFFLOAD_ENV);
+        std::env::remove_var(nxrt_ep_api::offload::WEIGHT_OFFLOAD_DEVICE_BYTES_ENV);
     }
 
     // --- Proof 1: paging actually happened (page-ins AND evictions) -----------
@@ -205,17 +205,17 @@ fn vram_limit_auto_enables_offload_or_fails_at_load() -> anyhow::Result<()> {
     let Some(dir) = model_dir() else {
         return Ok(());
     };
-    if let Err(error) = onnx_runtime_ep_cuda::CudaExecutionProvider::new(0) {
+    if let Err(error) = nxrt_ep_cuda::CudaExecutionProvider::new(0) {
         eprintln!("skipping VRAM-limit native CUDA e2e: CUDA unavailable: {error}");
         return Ok(());
     }
 
     unsafe {
         std::env::set_var("ONNX_GENAI_EP", "cuda");
-        std::env::remove_var(onnx_runtime_ep_api::offload::WEIGHT_OFFLOAD_ENV);
-        std::env::remove_var(onnx_runtime_ep_api::offload::WEIGHT_OFFLOAD_DEVICE_BYTES_ENV);
+        std::env::remove_var(nxrt_ep_api::offload::WEIGHT_OFFLOAD_ENV);
+        std::env::remove_var(nxrt_ep_api::offload::WEIGHT_OFFLOAD_DEVICE_BYTES_ENV);
     }
-    onnx_runtime_ep_cuda::reset_global_offload_stats();
+    nxrt_ep_cuda::reset_global_offload_stats();
 
     let load = Engine::from_dir(
         &dir,
@@ -246,7 +246,7 @@ fn vram_limit_auto_enables_offload_or_fails_at_load() -> anyhow::Result<()> {
 
     let used = engine
         .governor()
-        .leased_bytes_on(onnx_runtime_memory_api::Tier::Device);
+        .leased_bytes_on(nxrt_memory_api::Tier::Device);
     let limit = engine
         .resource_snapshot()
         .resolved_limits
@@ -264,7 +264,7 @@ fn vram_limit_auto_enables_offload_or_fails_at_load() -> anyhow::Result<()> {
     request.options.stop_on_eos = false;
     match engine.generate(request) {
         Ok(_) => {
-            let stats = onnx_runtime_ep_cuda::global_offload_stats();
+            let stats = nxrt_ep_cuda::global_offload_stats();
             assert!(
                 stats.page_ins > 0,
                 "generation succeeded under a too-small explicit VRAM limit without automatic \

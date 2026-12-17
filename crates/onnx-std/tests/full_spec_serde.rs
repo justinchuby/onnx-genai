@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use onnx_runtime_loader::proto::{
+use nxrt_loader::proto::{
     FILE_DESCRIPTOR_SET,
     onnx::{
         AttributeProto, FunctionProto, GraphProto, ModelProto, NodeProto, OperatorSetIdProto,

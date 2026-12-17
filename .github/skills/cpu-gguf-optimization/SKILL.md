@@ -9,7 +9,7 @@ source: "earned (0.5B–20B CPU GGUF vs llama.cpp and Foundry Local SDK 2.5.0 ca
 # CPU GGUF profiling and optimization
 
 Load this skill whenever you benchmark, profile, or optimize native CPU GGUF
-inference (`onnx-runtime-ep-cpu`, `onnx-runtime-session`, `nxrt-engine`,
+inference (`nxrt-ep-cpu`, `nxrt-session`, `nxrt-engine`,
 or `nxrt-model-io`) against `llama.cpp` or Foundry Local. Pair it with
 [measurement-discipline](../measurement-discipline/SKILL.md) and
 [test-discipline](../test-discipline/SKILL.md).

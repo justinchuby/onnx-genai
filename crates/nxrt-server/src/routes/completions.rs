@@ -4098,7 +4098,7 @@ mod prompt_rendering_tests {
             .join("../../tests/fixtures/onnx_genai_workflows/audio_reasoning_decoder");
         let directory = nxrt_model_io::PipelineModelDirectory::load_if_declared(
             &root,
-            &onnx_runtime_loader::OnnxLoadLimits::default(),
+            &nxrt_loader::OnnxLoadLimits::default(),
         )
         .unwrap()
         .expect("fixture must declare its typed workflow");
@@ -4108,10 +4108,9 @@ mod prompt_rendering_tests {
             .expect("audio features must not disguise the decoder as an uncontracted composite");
         let abi = nxrt_metadata::decoder_abi(&directory.spec.workflow, decoder).unwrap();
         assert_eq!(abi.audio_features_input.as_deref(), Some("audio_features"));
-        let setup =
-            nxrt_engine::multimodal::load(&root, &onnx_runtime_loader::OnnxLoadLimits::default())
-                .unwrap()
-                .expect("single-decoder topology must retain declared audio input setup");
+        let setup = nxrt_engine::multimodal::load(&root, &nxrt_loader::OnnxLoadLimits::default())
+            .unwrap()
+            .expect("single-decoder topology must retain declared audio input setup");
         let spec = setup.multimodal.audio.unwrap();
         assert_eq!(spec.endpoint, "request.audio_features");
         assert_eq!(spec.feature_shape(), Some([1, 7, 4]));

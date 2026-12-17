@@ -2,7 +2,7 @@
 //! `DeformConv`, `RoiAlign`, `MaxRoiPool`, `NonMaxSuppression`, `DepthToSpace`, and opset 28+
 //! `SpaceToDepth(mode="CRD")`).
 
-use onnx_runtime_ir::{Attribute, DataType, ValueId};
+use nxrt_ir::{Attribute, DataType, ValueId};
 
 use crate::error::Result;
 use crate::ops::{DispatchOutcome, LoweringCtx};
@@ -251,7 +251,7 @@ fn im2col_static_indices(
             bytes.extend_from_slice(&idx.to_le_bytes());
         }
     }
-    let tensor = onnx_runtime_ir::TensorData::from_raw(
+    let tensor = nxrt_ir::TensorData::from_raw(
         DataType::Int64,
         vec![kernel_d as usize, out_d as usize],
         bytes,

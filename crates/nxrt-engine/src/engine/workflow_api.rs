@@ -1132,7 +1132,7 @@ mod native_request_mapping_tests {
             .join("../../tests/fixtures/onnx_genai_workflows/audio_reasoning_decoder");
         nxrt_model_io::PipelineModelDirectory::load_if_declared(
             path,
-            &onnx_runtime_loader::OnnxLoadLimits::default(),
+            &nxrt_loader::OnnxLoadLimits::default(),
         )
         .unwrap()
         .unwrap()
@@ -1205,7 +1205,7 @@ mod audio_kv_detector_tests {
     fn actual_native_audio_fixture_detects_wrong_conditioned_past_and_reset_matches_fresh() {
         use crate::NativeDecodeDevice;
         use crate::native_decode::NativeDecodeSession;
-        use onnx_runtime_session::Tensor;
+        use nxrt_session::Tensor;
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/onnx_genai_workflows/audio_reasoning_decoder");
         let metadata: serde_json::Value =

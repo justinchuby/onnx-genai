@@ -1,7 +1,7 @@
 //! Independently framed Draft payload; the owning Engine supplies the outer frame.
 use super::*;
 use crate::native_decode::{NativePastPortableLayout, NativeStateFileLimits};
-use onnx_runtime_memory_governor::{MemoryGovernor, MemoryLease};
+use nxrt_memory_governor::{MemoryGovernor, MemoryLease};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 

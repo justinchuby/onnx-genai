@@ -18,7 +18,7 @@ updated: 2026-12-17
 
 # GGUF and Mobius Graph Construction
 
-本篇解释单个或多个 `.gguf` 分片如何在不解包权重、不在引擎层硬编码模型族名的前提下，经由 `onnx-runtime-loader`、`nxrt-mobius` 与 `nxrt-model-io` 直接降级为标准 ONNX opset 29 + `pkg.gguf` 可执行图、统一 `v1` 元数据与精确分词器资产。
+本篇解释单个或多个 `.gguf` 分片如何在不解包权重、不在引擎层硬编码模型族名的前提下，经由 `nxrt-loader`、`nxrt-mobius` 与 `nxrt-model-io` 直接降级为标准 ONNX opset 29 + `pkg.gguf` 可执行图、统一 `v1` 元数据与精确分词器资产。
 
 ## 一、设计原则与端到端链路
 
@@ -67,14 +67,14 @@ flowchart TB
 
 Mobius 构造模型时严格使用标准 ONNX opset 29 算子（`DequantizePacked`、`Transpose`、`MatMul`、`Gemm`、`Gather`、`GroupedMatMul`、`Cast`），绝不发射任何 EP 私有算子（`pkg.nxrt._private.*`）。在 `build_with_hybrid_extras()` 末尾调用 `package_gguf_functions(&mut built.graph)`，就地完成可移植打包：
 
-- **识别并封装高频权重消费链**：将打包权重及半精度权重上的 `DequantizePacked -> Transpose -> MatMul/Gemm`、`DequantizePacked -> Gather`、`DequantizePacked -> GroupedMatMul` 等组合重写为 `pkg.gguf` 域调用节点，并经 `onnx_runtime_ir::gguf_functions` 把对应的标准 opset 29 `FunctionProto` 函数体写入 `graph.model_functions`。
-- **直接导入 vs 导出图回退**：`PreparedImport::prepare()` 的直接 GGUF 导入路径明确拒绝 ORT，经 `NativeDecodeDevice::supports_bare_gguf_import()` 准入原生 CPU、Native CUDA（`native-cuda` 特性启用时，且在源准入前先验证 CUDA 设备可用性、保留底层驱动初始化错误且不做静默 CPU 回退）、HybridExperts 或 Plugin 放置（暂不包含 `TrustedDevicePlugin`）；在 Native CUDA 上，裸 GGUF 已支持**单图 decode capture**（`captures=1, fallbacks=0`，结合 CUDA `Squeeze`/`Identity`/`Flatten`/`Unsqueeze` 零拷贝 `view_outputs()`、标准 `attention_mask` + `logits_indices` EP 无关绑定、按 batch ragged `derive_len`/`dev_len` 注意力与 `onnx-runtime-session` 的 `streaming_free_pool` 流式瞬态缓冲复用，在 Windows RTX 4060 Laptop GPU 上以 `profile_native --ep cuda --steady` 运行 `Qwen3-1.7B-Q4_K_M` 时整程峰值已提交 VMM VRAM 为 `1194 MiB`，较此前 `4530 MiB` 的 prefill 峰值大幅下降），并对缺省 `attention_mask` 与混合全局/滑动窗口注意力图（如 Gemma 3）支持 mask-optional 单步解码与符号 KV 维度协调（无 mask 模型允许无 fixed-state 绑定的单行事务，显式拒绝 ragged 多行批处理与多行独立事务）；在 EP 无关的 Mobius 图构建层，`modern_hybrid.rs` 在 `LFM2`/`LFM2-MoE` 缺省 `output_norm.weight` 且存在 `token_embd_norm.weight` 时条件回落到后者。支持对应 `pkg.gguf` 算子的 EP 可直接认领融合执行（即便设置为 `OptimizationLevel::None`），未被 EP 认领的调用可回退展开标准函数体（而独立的 `pkg.gguf::Dequantize` 节点仍按语义物化反量化输出）。导出后的 `.onnx` 图在同时支持 model-local `FunctionProto` 与对应 opset 29 算子（含 `DequantizePacked`）的通用运行时上亦具备完整语义定义。
+- **识别并封装高频权重消费链**：将打包权重及半精度权重上的 `DequantizePacked -> Transpose -> MatMul/Gemm`、`DequantizePacked -> Gather`、`DequantizePacked -> GroupedMatMul` 等组合重写为 `pkg.gguf` 域调用节点，并经 `nxrt_ir::gguf_functions` 把对应的标准 opset 29 `FunctionProto` 函数体写入 `graph.model_functions`。
+- **直接导入 vs 导出图回退**：`PreparedImport::prepare()` 的直接 GGUF 导入路径明确拒绝 ORT，经 `NativeDecodeDevice::supports_bare_gguf_import()` 准入原生 CPU、Native CUDA（`native-cuda` 特性启用时，且在源准入前先验证 CUDA 设备可用性、保留底层驱动初始化错误且不做静默 CPU 回退）、HybridExperts 或 Plugin 放置（暂不包含 `TrustedDevicePlugin`）；在 Native CUDA 上，裸 GGUF 已支持**单图 decode capture**（`captures=1, fallbacks=0`，结合 CUDA `Squeeze`/`Identity`/`Flatten`/`Unsqueeze` 零拷贝 `view_outputs()`、标准 `attention_mask` + `logits_indices` EP 无关绑定、按 batch ragged `derive_len`/`dev_len` 注意力与 `nxrt-session` 的 `streaming_free_pool` 流式瞬态缓冲复用，在 Windows RTX 4060 Laptop GPU 上以 `profile_native --ep cuda --steady` 运行 `Qwen3-1.7B-Q4_K_M` 时整程峰值已提交 VMM VRAM 为 `1194 MiB`，较此前 `4530 MiB` 的 prefill 峰值大幅下降），并对缺省 `attention_mask` 与混合全局/滑动窗口注意力图（如 Gemma 3）支持 mask-optional 单步解码与符号 KV 维度协调（无 mask 模型允许无 fixed-state 绑定的单行事务，显式拒绝 ragged 多行批处理与多行独立事务）；在 EP 无关的 Mobius 图构建层，`modern_hybrid.rs` 在 `LFM2`/`LFM2-MoE` 缺省 `output_norm.weight` 且存在 `token_embd_norm.weight` 时条件回落到后者。支持对应 `pkg.gguf` 算子的 EP 可直接认领融合执行（即便设置为 `OptimizationLevel::None`），未被 EP 认领的调用可回退展开标准函数体（而独立的 `pkg.gguf::Dequantize` 节点仍按语义物化反量化输出）。导出后的 `.onnx` 图在同时支持 model-local `FunctionProto` 与对应 opset 29 算子（含 `DequantizePacked`）的通用运行时上亦具备完整语义定义。
 
 ## 四、准备产物与可移植状态身份指纹
 
 引擎在内存中完成直接 GGUF 导入后，由 `prepared_import.rs`、`prepared_decision.rs` 与 `prepared_embedding.rs` 共用 `hash_gguf_shared_compiler_sources` 计算 32 字节 SHA-256 身份摘要（`imported.identity`，用于准备产物识别与可移植状态一致性校验，而非磁盘图缓存查表键），将以下输入全部纳入 framed digest：
 
-1. **Mobius 编译器与 `pkg.gguf` 函数目录源码**：`gguf::compiler_source_inputs()`、`nxrt_mobius::compiler_source_inputs()` 以及 `onnx-runtime-ir/src/gguf_functions.rs`（`include_bytes!` 覆盖全部 text-decoder 前端、`nn/` 积木与打包逻辑，并由单元测试 `compiler_source_inputs_covers_all_gguf_decoder_sources` 逐字节校验嵌入内容与磁盘源码一致、无新增文件遗漏）。
+1. **Mobius 编译器与 `pkg.gguf` 函数目录源码**：`gguf::compiler_source_inputs()`、`nxrt_mobius::compiler_source_inputs()` 以及 `nxrt-ir/src/gguf_functions.rs`（`include_bytes!` 覆盖全部 text-decoder 前端、`nn/` 积木与打包逻辑，并由单元测试 `compiler_source_inputs_covers_all_gguf_decoder_sources` 逐字节校验嵌入内容与磁盘源码一致、无新增文件遗漏）。
 2. **GGUF 分词器源码**：无论采用原始 GGUF 词表还是嵌入式 Hugging Face JSON，均哈希 `gguf_vocabulary.rs`、`gguf_byte_bpe.rs`、`gguf_token_attributes.rs`、`gguf_sentencepiece_asset.rs`、`gguf_sentencepiece.rs` 与 `tokenizer_model.rs`（因各路径均依赖其中的 Byte-BPE、token 属性与 SentencePiece 解析/切分逻辑）。
 3. **源分片、伴随配置、Adapter 声明与规范化元数据**：按 `source_order` 哈希全部 GGUF 分片摘要、伴随配置（如 `gemma2` companion config）、启动期 LoRA adapter 的服务声明与合格源角色摘要（`product.identity()` + `engine/gguf_adapters.rs`，非 adapter 权重因子字节）以及规范化 `InferenceMetadata` 文档。
 

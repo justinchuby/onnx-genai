@@ -20,7 +20,7 @@ native-cuda = [
     "native-backend",
     "ort-cuda",
     "nxrt-engine/native-cuda",
-    "onnx-runtime-cuda-memory/cuda",
+    "nxrt-cuda-memory/cuda",
     "dep:cudarc",
 ]
 # ONNX Runtime CUDA only: enable ONNX Runtime's built-in CUDAExecutionProvider
@@ -35,31 +35,31 @@ ort-cuda = ["nxrt-engine/ort-cuda"]
 cuda-12060 = [
     "cudarc?/cuda-12060",
     "nxrt-engine/cuda-12060",
-    "onnx-runtime-cuda-memory?/cuda-12060",
+    "nxrt-cuda-memory?/cuda-12060",
 ]
 cuda-12080 = [
     "cudarc?/cuda-12080",
     "nxrt-engine/cuda-12080",
-    "onnx-runtime-cuda-memory?/cuda-12080",
+    "nxrt-cuda-memory?/cuda-12080",
 ]
 cuda-12090 = [
     "cudarc?/cuda-12090",
     "nxrt-engine/cuda-12090",
-    "onnx-runtime-cuda-memory?/cuda-12090",
+    "nxrt-cuda-memory?/cuda-12090",
 ]
 cuda-13000 = [
     "cudarc?/cuda-13000",
     "nxrt-engine/cuda-13000",
-    "onnx-runtime-cuda-memory?/cuda-13000",
+    "nxrt-cuda-memory?/cuda-13000",
 ]
 # Enables native decoder execution for models containing native-only operators.
 native-backend = ["nxrt-engine/native-backend"]
 
 [dependencies]
 nxrt-model-io = { workspace = true }
-onnx-runtime-loader = { workspace = true }
+nxrt-loader = { workspace = true }
 cap-std = "4.0.3"
-onnx-runtime-memory-api = { workspace = true }
+nxrt-memory-api = { workspace = true }
 nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.6", default-features = false }
 nxrt-metadata = { workspace = true }
 nxrt-scheduler = { workspace = true }
@@ -68,7 +68,7 @@ onnx-model-package = { workspace = true }
 # with `--no-default-features` do not accidentally unify in a second cudarc CUDA
 # binding version from this inter-crate dependency.
 nxrt-ort = { path = "../nxrt-ort", version = "=0.1.0-dev.6", default-features = false }
-onnx-runtime-cuda-memory = { workspace = true, optional = true, default-features = false }
+nxrt-cuda-memory = { workspace = true, optional = true, default-features = false }
 nxrt-preprocess = { workspace = true }
 tokio = { workspace = true }
 axum = { workspace = true, features = ["multipart"] }
@@ -111,8 +111,8 @@ half = { workspace = true }
 upstream-tokenizers = { package = "tokenizers", version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
 prost = { workspace = true }
 nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.6", default-features = false, features = ["test-output-staging", "workflow-test-support"] }
-onnx-runtime-memory-governor = { workspace = true }
-onnx-runtime-virtual-memory = { workspace = true }
+nxrt-memory-governor = { workspace = true }
+nxrt-virtual-memory = { workspace = true }
 tower = { workspace = true }
 
 [dependencies.cudarc]

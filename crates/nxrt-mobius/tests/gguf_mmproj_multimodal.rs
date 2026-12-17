@@ -3,6 +3,9 @@
 //! splicing workflows.
 #[path = "support/build_gguf_lora.rs"]
 mod wire;
+use nxrt_ir::DataType;
+use nxrt_loader::{KeyedWeightFile, OpenedWeightSource};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_mobius::{
     builder::{Limits, Parameter},
     component::TensorBinding,
@@ -13,10 +16,7 @@ use nxrt_mobius::{
     },
     models::embedding::{EmbeddingAssembler, EmbeddingTask, SequenceAssembly},
 };
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{KeyedWeightFile, OpenedWeightSource};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{path::Path, sync::Arc};
 
 #[derive(Debug)]

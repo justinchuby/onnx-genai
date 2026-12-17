@@ -39,12 +39,12 @@ impl std::fmt::Debug for F32Weights {
 #[cfg(feature = "native-backend")]
 #[derive(Debug)]
 struct ManagedF32Weights {
-    backing: onnx_runtime_ep_cpu::CpuOwnedBytes,
+    backing: nxrt_ep_cpu::CpuOwnedBytes,
     elements: usize,
 }
 #[cfg(feature = "native-backend")]
 impl ManagedF32Weights {
-    fn new(backing: onnx_runtime_ep_cpu::CpuOwnedBytes, path: &Path) -> anyhow::Result<Self> {
+    fn new(backing: nxrt_ep_cpu::CpuOwnedBytes, path: &Path) -> anyhow::Result<Self> {
         let bytes = backing.as_slice();
         anyhow::ensure!(
             bytes.len().is_multiple_of(size_of::<f32>())
@@ -109,7 +109,7 @@ enum WeightFileError {
 #[derive(Clone)]
 pub(crate) struct F32WeightAllocator {
     #[cfg(feature = "native-backend")]
-    domain: Option<onnx_runtime_ep_cpu::CpuBufferMemory>,
+    domain: Option<nxrt_ep_cpu::CpuBufferMemory>,
 }
 impl F32WeightAllocator {
     pub(crate) fn standalone() -> Self {
@@ -121,7 +121,7 @@ impl F32WeightAllocator {
     /// Inherit the actual optional buffer capability; explicitly ungoverned
     /// resources preserve standalone construction rather than inventing books.
     #[cfg(feature = "native-backend")]
-    pub(crate) fn from_cpu_resources(resources: &onnx_runtime_ep_cpu::CpuMemoryResources) -> Self {
+    pub(crate) fn from_cpu_resources(resources: &nxrt_ep_cpu::CpuMemoryResources) -> Self {
         Self {
             domain: resources.buffer_memory().cloned(),
         }
@@ -147,7 +147,7 @@ impl F32WeightAllocator {
         validate_length(path, metadata.len(), expected)?;
         #[cfg(feature = "native-backend")]
         if let Some(domain) = &self.domain {
-            let backing=domain.owned_bytes(bytes,onnx_runtime_memory_api::MemoryRole::Weights).with_context(||format!("admit {bytes} Host/process weight bytes before opening dense f32 payload '{}'; release retained weights or increase Host/process headroom",path.display()))?;
+            let backing=domain.owned_bytes(bytes,nxrt_memory_api::MemoryRole::Weights).with_context(||format!("admit {bytes} Host/process weight bytes before opening dense f32 payload '{}'; release retained weights or increase Host/process headroom",path.display()))?;
             let mut storage = ManagedF32Weights::new(backing, path)?;
             read_file_into(path, expected, storage.values_mut())?;
             return Ok(F32Weights(Arc::new(storage)));
@@ -337,8 +337,8 @@ mod tests {
     fn managed_dense_file_admits_before_open_and_retains_shared_typed_consumers()
     -> anyhow::Result<()> {
         use crate::speculative::{LinearEmbedder, LinearLmHead, LmHead, TokenEmbedder};
-        use onnx_runtime_memory_api::{DeviceKey, MemoryError, MemoryRole, Tier};
-        use onnx_runtime_memory_governor::{
+        use nxrt_memory_api::{DeviceKey, MemoryError, MemoryRole, Tier};
+        use nxrt_memory_governor::{
             HolderId, LeaseLedger, LedgerGovernor, MemoryAuthorityId, MemoryGovernor, MemoryLease,
             ProcessMemoryManager,
         };
@@ -407,9 +407,9 @@ mod tests {
             action: Mutex::new(Some(Action::Replace(path.clone()))),
         });
         let manager = ProcessMemoryManager::new()?;
-        let domain = onnx_runtime_ep_cpu::CpuBufferMemory::governed(&manager, governor.clone())?;
-        let resources = onnx_runtime_ep_cpu::CpuMemoryResources::default()
-            .with_buffer_memory(domain.clone())?;
+        let domain = nxrt_ep_cpu::CpuBufferMemory::governed(&manager, governor.clone())?;
+        let resources =
+            nxrt_ep_cpu::CpuMemoryResources::default().with_buffer_memory(domain.clone())?;
         let allocator = F32WeightAllocator::from_cpu_resources(&resources);
         let blocker = domain.owned_bytes(1, MemoryRole::Activation)?;
         let error = allocator.read_matrix(&path, 2, 2).unwrap_err();
@@ -459,9 +459,8 @@ mod tests {
         // after a successful grant, then accepts a corrected source on retry.
         std::fs::write(&path, [0; 16])?;
         *governor.action.lock().unwrap() = Some(Action::Remove(path.clone()));
-        let domain = onnx_runtime_ep_cpu::CpuBufferMemory::governed(&manager, governor.clone())?;
-        let resources =
-            onnx_runtime_ep_cpu::CpuMemoryResources::default().with_buffer_memory(domain)?;
+        let domain = nxrt_ep_cpu::CpuBufferMemory::governed(&manager, governor.clone())?;
+        let resources = nxrt_ep_cpu::CpuMemoryResources::default().with_buffer_memory(domain)?;
         let allocator = F32WeightAllocator::from_cpu_resources(&resources);
         let error = allocator.read_matrix(&path, 2, 2).unwrap_err();
         assert!(error.chain().any(|e| {

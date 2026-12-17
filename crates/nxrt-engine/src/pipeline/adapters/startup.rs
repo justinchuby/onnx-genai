@@ -1,11 +1,11 @@
 //! Explicit startup files authorize a source root, never a model target.
 use super::header_source::HeaderSource;
 use super::*;
+use nxrt_loader::GgufMetadataValue;
 use nxrt_metadata::{
     AdapterSelectionContract, AdapterSourceParameterIdentity, AdapterSourceParameterStorage,
     AdapterTargetRequest,
 };
-use onnx_runtime_loader::GgufMetadataValue;
 use std::path::PathBuf;
 
 pub(crate) struct StartupSources {
@@ -127,7 +127,7 @@ pub(crate) fn register(
             .with_context(|| format!("open --lora source {}", path.display()))?;
         let mut header = HeaderSource::new(file, authority)
             .context("admit --lora GGUF header before source inspection")?;
-        onnx_runtime_loader::scan_gguf_header(&mut header).with_context(|| format!("read --lora GGUF header {}; provide a supported GGUF adapter, not a PEFT directory or JSON file", path.display()))?;
+        nxrt_loader::scan_gguf_header(&mut header).with_context(|| format!("read --lora GGUF header {}; provide a supported GGUF adapter, not a PEFT directory or JSON file", path.display()))?;
         let bytes = header
             .bytes()
             .len()
@@ -135,14 +135,14 @@ pub(crate) fn register(
             .context("startup GGUF index admission overflow")?;
         let _index = authority
             .reserve(
-                onnx_runtime_memory_api::Tier::Host,
+                nxrt_memory_api::Tier::Host,
                 u64::try_from(bytes)?,
                 Holder::CpuDerivedWeights.role(),
                 Holder::CpuDerivedWeights.id(),
             )
             .context("admit startup GGUF index before parsing metadata/tensor descriptors")?;
-        let index = onnx_runtime_loader::gguf_index(header.bytes(), header.file_len())
-            .with_context(|| {
+        let index =
+            nxrt_loader::gguf_index(header.bytes(), header.file_len()).with_context(|| {
                 format!(
                     "validate --lora GGUF header and actual file ranges {}",
                     path.display()
@@ -208,8 +208,8 @@ pub(crate) fn register(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_runtime_memory_api::Tier;
-    use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
     mod wire {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -247,7 +247,7 @@ mod tests {
         );
         assert!(
             !error.chain().any(|cause| cause
-                .downcast_ref::<onnx_runtime_memory_api::MemoryError>()
+                .downcast_ref::<nxrt_memory_api::MemoryError>()
                 .is_some()),
             "coarse count refusal must not be masked by descriptor credits or file backing admission"
         );
@@ -294,7 +294,7 @@ mod tests {
             .expect("real GGUF header/index admission must exceed the limited backing budget");
         assert!(
             error.chain().any(|cause| cause
-                .downcast_ref::<onnx_runtime_memory_api::MemoryError>()
+                .downcast_ref::<nxrt_memory_api::MemoryError>()
                 .is_some()),
             "{error:#}"
         );

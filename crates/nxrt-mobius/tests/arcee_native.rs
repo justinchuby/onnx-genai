@@ -1,9 +1,9 @@
 //! Original Arcee GGUF, independent RMS scalar and actual Native arrays.
+use nxrt_ir::DataType;
+use nxrt_loader::{KeyedWeightFile, OpenedWeightSource};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_mobius::gguf::{self, BuildOptions};
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{KeyedWeightFile, OpenedWeightSource};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 #[allow(dead_code)] // Shared scalar fixture exposes features used by other profiles.
 mod oracle {
@@ -68,7 +68,7 @@ fn check(authored: ArceeSource, fused: bool, factor: f32, label: &str) {
         .admit_and_map(admission.clone(), || Ok(()))
         .unwrap();
     let index = source.gguf_index().unwrap();
-    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+    let admitted_group = nxrt_loader::AdmittedGgufGroup::from_sources(
         std::slice::from_ref(&source),
         1,
         source.bytes().len(),
@@ -99,7 +99,7 @@ fn check(authored: ArceeSource, fused: bool, factor: f32, label: &str) {
             .graph
             .initializers()
             .iter()
-            .filter(|(_, weight)| matches!(weight, onnx_runtime_ir::WeightRef::Unresolved { .. }))
+            .filter(|(_, weight)| matches!(weight, nxrt_ir::WeightRef::Unresolved { .. }))
             .map(|(id, _)| built.graph.value(*id).name.clone().unwrap())
             .collect::<std::collections::BTreeSet<_>>();
         let mut expected_sources = index
@@ -327,10 +327,10 @@ fn arcee_original_relu_squared_plain_mlp_gqa_mha_full_arrays_and_owners() {
 }
 #[test]
 fn arcee_original_shapes_roles_and_cold_factors_refuse_then_mapped_retry() {
-    use onnx_runtime_loader::GgufMetadataValue as M;
+    use nxrt_loader::GgufMetadataValue as M;
     let authored = ArceeSource::new(24, 2, 6, 41, false, false, None);
     let bytes = authored.bytes(false, 1.);
-    let mut index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+    let mut index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
     for (key, value, diagnostic) in [
         (
             "arcee.rope.dimension_count",
@@ -387,7 +387,7 @@ fn arcee_original_shapes_roles_and_cold_factors_refuse_then_mapped_retry() {
     head.2 = vec![6, 24];
     head.3.truncate(6 * 24 * 4);
     let bytes = trimmed.bytes(false, 1.);
-    let index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+    let index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
     let error = gguf::inspect_headers(&index, options(false), None)
         .err()
         .unwrap();
@@ -408,7 +408,7 @@ fn arcee_original_shapes_roles_and_cold_factors_refuse_then_mapped_retry() {
             vec![0; shape.iter().product::<u64>() as usize * 4],
         ));
         let bytes = wrong.bytes(false, 1.);
-        let index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+        let index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
         let error = gguf::inspect_headers(&index, options(false), None)
             .err()
             .unwrap();
@@ -422,7 +422,7 @@ fn arcee_original_shapes_roles_and_cold_factors_refuse_then_mapped_retry() {
         .wire
         .retain(|tensor| tensor.0 != "blk.0.attn_k.bias");
     let bytes = wrong.bytes(true, 1.);
-    let index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+    let index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
     let error = gguf::inspect_headers(&index, options(false), None)
         .err()
         .unwrap();
@@ -439,8 +439,7 @@ fn arcee_original_shapes_roles_and_cold_factors_refuse_then_mapped_retry() {
                 .unwrap();
         let sources = [mapped];
         let group =
-            onnx_runtime_loader::AdmittedGgufGroup::from_sources(&sources, 1, 65536, || Ok(()))
-                .unwrap();
+            nxrt_loader::AdmittedGgufGroup::from_sources(&sources, 1, 65536, || Ok(())).unwrap();
         let inspection = gguf::inspect_headers(&group.index().index, options(false), None).unwrap();
         assert_eq!(inspection.unvalidated_source_values().len(), 1);
         let error = gguf::resolve(&group, options(false), None).err().unwrap();

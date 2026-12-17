@@ -3,10 +3,10 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
-- C ABI surface for GenAI generation (`nxrt_*`), panic-fencing Rust errors into machine-parseable status codes and retrievable messages.
+- C ABI surface for the standalone native ONNX runtime (`nxrt_*`) with strict FFI panic fences and retrievable error messages.
 
 ## Does not own
-- Generation algorithms, model loading logic, or business rules beyond C ABI marshaling and foreign sampler callbacks.
+- GenAI product policies (tokenization, chat templates, KV scheduling, HTTP serving), operator kernel implementations, or the ORT `OrtGetApiBase` C vtable.
 
 ## Dependency boundary
-- Top-level surface; depends downward on `nxrt-engine` and GenAI policy crates.
+- Runtime surface; production dependencies flow downward to `nxrt-session`, `nxrt-loader`, and `nxrt-ir`. Must not depend on `onnx-genai-*`.

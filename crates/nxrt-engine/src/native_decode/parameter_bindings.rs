@@ -1,9 +1,9 @@
 //! Owner-bound factor geometry and direct governed low-rank packing.
 use super::*;
+use nxrt_memory_governor::{MemoryGovernor, MemoryLease};
 use nxrt_metadata::{AdapterSourceParameterIdentity, AdapterSourceParameterStorage};
-use onnx_runtime_memory_governor::{MemoryGovernor, MemoryLease};
 
-use onnx_runtime_ir::parameter_overlay::MatrixAxes;
+use nxrt_ir::parameter_overlay::MatrixAxes;
 
 /// Resolved geometry of one factory-created parameter, never a name-only port.
 #[derive(Clone)]
@@ -35,12 +35,12 @@ pub(crate) struct NativeParameterResolver<'a> {
 impl<'a> NativeParameterResolver<'a> {
     pub(crate) fn resolve(
         &self,
-        source: &onnx_runtime_ir::parameter_overlay::ParameterSource,
+        source: &nxrt_ir::parameter_overlay::ParameterSource,
         storage: &AdapterSourceParameterStorage,
         input_features: usize,
         output_features: usize,
     ) -> anyhow::Result<(&'a str, NativeParameterTarget)> {
-        use onnx_runtime_ir::parameter_overlay::ParameterSource;
+        use nxrt_ir::parameter_overlay::ParameterSource;
         let requested = match source {
             ParameterSource::InitializerName(name) if self.property.is_none() => name.as_str(),
             ParameterSource::OriginalName { property, name }
@@ -109,7 +109,7 @@ impl NativeDecodeSession {
             });
         }
         let bytes=self.parameter_inputs.len().checked_mul(std::mem::size_of::<(&str,usize)>()).context("Native parameter index descriptor size overflow; reduce the declared target catalogue")?;
-        let lease=authority.reserve(onnx_runtime_memory_api::Tier::Host,u64::try_from(bytes)?,crate::engine::memory_plan::Holder::CpuDerivedWeights.role(),crate::engine::memory_plan::Holder::CpuDerivedWeights.id()).context("admit borrowed Native parameter index before allocating source descriptors; release Host owners or increase the Host budget")?;
+        let lease=authority.reserve(nxrt_memory_api::Tier::Host,u64::try_from(bytes)?,crate::engine::memory_plan::Holder::CpuDerivedWeights.role(),crate::engine::memory_plan::Holder::CpuDerivedWeights.id()).context("admit borrowed Native parameter index before allocating source descriptors; release Host owners or increase the Host budget")?;
         let mut entries = Vec::new();
         entries
             .try_reserve_exact(self.parameter_inputs.len())
@@ -137,12 +137,12 @@ impl NativeDecodeSession {
     /// display name produced by an optimizer or a dimension-based guess.
     fn resolve_parameter_source_target(
         &self,
-        source: &onnx_runtime_ir::parameter_overlay::ParameterSource,
+        source: &nxrt_ir::parameter_overlay::ParameterSource,
         storage: &AdapterSourceParameterStorage,
         input_features: usize,
         output_features: usize,
     ) -> anyhow::Result<(&str, NativeParameterTarget)> {
-        use onnx_runtime_ir::parameter_overlay::ParameterSource;
+        use nxrt_ir::parameter_overlay::ParameterSource;
         let mut found = None;
         for ports in &self.parameter_inputs {
             let parameter = ports.parameter();
@@ -311,7 +311,7 @@ impl NativeDecodeSession {
             let columns = parameter.columns();
             let dtype = ports.factor_dtype();
             let width = dtype.byte_size();
-            let u = onnx_runtime_session::PendingHostTensor::new(allocator.fill(dtype,vec![rows,rank],|bytes| {
+            let u = nxrt_session::PendingHostTensor::new(allocator.fill(dtype,vec![rows,rank],|bytes| {
                 let mut offset=0;
                 for factor in factors.iter().filter(|f|f.scale != 0.0) {
                     for row in 0..rows { for r in 0..factor.rank {
@@ -322,7 +322,7 @@ impl NativeDecodeSession {
                 }
                 Ok(())
             }).with_context(||format!("admit/pack Native low-rank U for {:?}; release Host owners, reduce selected ranks or increase Host capacity",parameter.name()))?);
-            let v = onnx_runtime_session::PendingHostTensor::new(allocator.fill(dtype,vec![rank,columns],|bytes| {
+            let v = nxrt_session::PendingHostTensor::new(allocator.fill(dtype,vec![rank,columns],|bytes| {
                 let mut offset=0;
                 for factor in factors.iter().filter(|f|f.scale != 0.0) {
                     for r in 0..factor.rank { for column in 0..columns {
@@ -333,7 +333,7 @@ impl NativeDecodeSession {
                 }
                 Ok(())
             }).with_context(||format!("admit/pack Native low-rank V for {:?}; release Host owners, reduce selected ranks or increase Host capacity",parameter.name()))?);
-            let active = onnx_runtime_session::PendingHostTensor::new(
+            let active = nxrt_session::PendingHostTensor::new(
                 allocator
                     .from_raw(DataType::Bool, vec![], &[1])
                     .context("admit Native parameter activation flag")?,

@@ -263,8 +263,8 @@ impl<'a> PublicationContext<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_runtime_memory_api::{DeviceKey, Tier};
-    use onnx_runtime_memory_governor::{
+    use nxrt_memory_api::{DeviceKey, Tier};
+    use nxrt_memory_governor::{
         LeaseLedger, LedgerGovernor, MemoryGovernor as _, ProcessMemoryLimits, ProcessMemoryManager,
     };
     fn tokenizer() -> anyhow::Result<Tokenizer> {
@@ -427,7 +427,7 @@ pub(crate) fn test_budget_regex_tokenizer() -> anyhow::Result<Tokenizer> {
 #[cfg(test)]
 mod selected_clock_tests {
     use super::*;
-    use onnx_runtime_memory_api::Tier;
+    use nxrt_memory_api::Tier;
     #[test]
     fn selected_replay_uses_actual_corpus_over_default_clock_and_rejects_underprepared_requests()
     -> anyhow::Result<()> {

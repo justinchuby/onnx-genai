@@ -2,7 +2,7 @@
 //! `tokenizer.chat_template.systemone`) matching upstream `llama.cpp`
 //! (`server-decision.cpp`, PR #29818 and follow-ups).
 use crate::{MobiusError, Result};
-use onnx_runtime_loader::{GgufIndex, GgufMetadataValue as M};
+use nxrt_loader::{GgufIndex, GgufMetadataValue as M};
 use std::collections::BTreeMap;
 
 /// Causal GGUF decision-model families supported for direct `/v1/systemone`

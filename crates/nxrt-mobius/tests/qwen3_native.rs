@@ -1,10 +1,10 @@
 //! Qwen3 direct split-half Native execution against an independent scalar.
 //! The authored/exported source is also consumed unchanged by the Python oracle driver.
+use nxrt_ir::DataType;
+use nxrt_loader::{KeyedWeightFile, OpenedWeightSource};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_mobius::gguf::{self, BuildOptions};
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{KeyedWeightFile, OpenedWeightSource};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -265,7 +265,7 @@ fn assert_fixture(fixture: Fixture, dtype: DataType, wrong_control: bool) {
         .unwrap()
         .admit_and_map(policy.clone(), || Ok(()))
         .unwrap();
-    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+    let admitted_group = nxrt_loader::AdmittedGgufGroup::from_sources(
         std::slice::from_ref(&source),
         1,
         source.bytes().len(),

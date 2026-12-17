@@ -1,4 +1,4 @@
-use onnx_runtime_session::InferenceSession;
+use nxrt_session::InferenceSession;
 use std::collections::BTreeMap;
 
 pub fn record(component: &str, session: &InferenceSession) {

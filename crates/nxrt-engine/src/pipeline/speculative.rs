@@ -4912,7 +4912,7 @@ impl WorkflowRuntime {
                 )
             })?
             .to_path_buf();
-        let (graph, weights) = onnx_runtime_loader::load_model_with_weights(
+        let (graph, weights) = nxrt_loader::load_model_with_weights(
             &path,
             &self.backend.models.session_options().onnx_load_limits,
         )
@@ -4941,7 +4941,7 @@ impl WorkflowRuntime {
                 source.initializer, source.component
             )
         })?;
-        let shape = onnx_runtime_ir::as_static_shape(info.shape()).with_context(|| {
+        let shape = nxrt_ir::as_static_shape(info.shape()).with_context(|| {
             format!(
                 "DFlash output projection '{}' has no static matrix shape",
                 source.initializer
@@ -5066,7 +5066,7 @@ impl WorkflowRuntime {
                 format!("token_embedding names component '{component}', which has no ONNX artifact")
             })?
             .to_path_buf();
-        let (graph, weights) = onnx_runtime_loader::load_model_with_weights(
+        let (graph, weights) = nxrt_loader::load_model_with_weights(
             &path,
             &self.backend.models.session_options().onnx_load_limits,
         )
@@ -5085,7 +5085,7 @@ impl WorkflowRuntime {
         let weight = graph.initializers().get(&value_id).with_context(|| {
             format!("token_embedding.table '{table}' in '{component}' is not an initializer")
         })?;
-        let shape = onnx_runtime_ir::as_static_shape(info.shape()).with_context(|| {
+        let shape = nxrt_ir::as_static_shape(info.shape()).with_context(|| {
             format!("token_embedding.table '{table}' has no static [vocab, hidden] shape")
         })?;
         anyhow::ensure!(

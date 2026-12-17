@@ -844,8 +844,8 @@ mod tests {
     #[test]
     fn lazy_gbnf_utf8_workspace_is_admitted_once_and_reused_for_mask_feedback_and_completion_at_full_quota()
      {
-        use onnx_runtime_memory_api::{DeviceKey, Tier};
-        use onnx_runtime_memory_governor::{
+        use nxrt_memory_api::{DeviceKey, Tier};
+        use nxrt_memory_governor::{
             LeaseLedger, LedgerGovernor, MemoryGovernor as _, ProcessMemoryLimits,
             ProcessMemoryManager,
         };
@@ -1020,7 +1020,7 @@ mod tests {
 
     #[test]
     fn lazy_json_stages_complete_prefilled_reasoning_closer_before_zero_headroom_replay() {
-        use onnx_runtime_memory_api::Tier;
+        use nxrt_memory_api::Tier;
         let tokenizer = tokenizer_pieces(&[(22, "{\"n\":"), (25, "\n"), (26, " "), (24, "1}")]);
         let scope = crate::ProcessorAllocationScope::standalone(128);
         let budget = crate::reasoning::ReasoningBudget::resolve(
@@ -1114,7 +1114,7 @@ mod tests {
     #[test]
     fn lazy_json_prepares_nested_history_before_outer_mutation_and_finishes_with_zero_host_headroom()
      {
-        use onnx_runtime_memory_api::Tier;
+        use nxrt_memory_api::Tier;
         let tokenizer = tokenizer_pieces(&[(22, "{\"n\":"), (24, "1}")]);
         let scope = crate::ProcessorAllocationScope::standalone(128);
         let options = GenerateOptions {

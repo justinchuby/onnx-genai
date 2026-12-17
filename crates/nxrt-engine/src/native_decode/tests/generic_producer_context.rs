@@ -201,7 +201,7 @@ fn generic_native_producer_physical_context_refuses_before_decoder_and_cached_bo
             io: Some(&io),
             metadata_max_len: Some(32),
             key_sequence_lengths_policy: crate::decode::KeySequenceLengthsPolicy::Canonical,
-            decode_precision: onnx_runtime_session::DecodePrecision::Model,
+            decode_precision: nxrt_session::DecodePrecision::Model,
             decode_batch: None,
         },
     )?;

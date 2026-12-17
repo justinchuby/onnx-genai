@@ -5,12 +5,11 @@ use crate::model_f32_weights::F32WeightAllocator;
 use std::io::Read;
 
 pub(crate) struct NativeEagleLoadResources {
-    pub(crate) onnx_load_limits: onnx_runtime_loader::OnnxLoadLimits,
+    pub(crate) onnx_load_limits: nxrt_loader::OnnxLoadLimits,
     pub(crate) portable_files: bool,
     pub(crate) target_output_vocabulary: usize,
-    pub(crate) cpu: onnx_runtime_ep_cpu::CpuMemoryResources,
-    pub(crate) mapping:
-        Option<Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission>>,
+    pub(crate) cpu: nxrt_ep_cpu::CpuMemoryResources,
+    pub(crate) mapping: Option<Arc<dyn nxrt_memory_api::source_mapping::ExternalMappingAdmission>>,
     pub(crate) scope: ProcessorAllocationScope,
 }
 impl NativeEagleExecutor {
@@ -74,17 +73,16 @@ impl NativeEagleExecutor {
         for name in &config.target_hidden_outputs {
             let output=target.inference_session().outputs().iter().find(|port|port.name==*name).with_context(||format!("Native EAGLE target graph omits declared hidden output '{name}'; export every configured anchor port"))?;
             let dtype = match output.dtype {
-                onnx_runtime_ir::DataType::Float32 => nxrt_model_io::DataType::Float32,
-                onnx_runtime_ir::DataType::Float16 => nxrt_model_io::DataType::Float16,
-                onnx_runtime_ir::DataType::BFloat16 => nxrt_model_io::DataType::BFloat16,
+                nxrt_ir::DataType::Float32 => nxrt_model_io::DataType::Float32,
+                nxrt_ir::DataType::Float16 => nxrt_model_io::DataType::Float16,
+                nxrt_ir::DataType::BFloat16 => nxrt_model_io::DataType::BFloat16,
                 other => anyhow::bail!(
                     "Native EAGLE target hidden output '{name}' dtype {other:?} is unsupported; export a floating activation port matching the head"
                 ),
             };
             anyhow::ensure!(
                 dtype == signature.activation_dtype
-                    && output.shape.last()
-                        == Some(&onnx_runtime_ir::Dim::Static(config.hidden_size)),
+                    && output.shape.last() == Some(&nxrt_ir::Dim::Static(config.hidden_size)),
                 "Native EAGLE target hidden port '{name}' shape/dtype {:?}/{dtype:?} does not match actual head width {}/{:?}; export matching explicit anchor ports",
                 output.shape,
                 signature.hidden_size,

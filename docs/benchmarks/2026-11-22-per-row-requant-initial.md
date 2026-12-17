@@ -88,7 +88,7 @@ duplicate corpora, protocol/cell/arm/iteration/rotation mistakes, duration/check
 native-witness failures, and retention of a synthetic bad-A/A cell.
 
 ```sh
-cargo test --locked -p onnx-runtime-ep-cpu --release --lib \
+cargo test --locked -p nxrt-ep-cpu --release --lib \
   kernels::qlinear_matmul::tests::bench_per_row_requantization_neon_ab \
   -- --exact --ignored --list
 # Hold the platform's shared host lock for recording, then run the same command

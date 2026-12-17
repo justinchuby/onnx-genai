@@ -62,9 +62,9 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut, ExecutionProvider, TensorMut, TensorView};
-use onnx_runtime_ep_cpu::{CpuExecutionProvider, set_decode_thread_budget, with_decode_pool_scope};
-use onnx_runtime_ir::{
+use nxrt_ep_api::{DevicePtr, DevicePtrMut, ExecutionProvider, TensorMut, TensorView};
+use nxrt_ep_cpu::{CpuExecutionProvider, set_decode_thread_budget, with_decode_pool_scope};
+use nxrt_ir::{
     Attribute, DataType, DeviceId, Graph, Node, NodeId, compute_contiguous_strides, static_shape,
 };
 
@@ -133,9 +133,8 @@ impl HostTensor {
     }
 
     fn zeros_f32(shape: &[usize]) -> Result<Self> {
-        onnx_runtime_ir::ContiguousStridePlan::new(shape)?;
-        let n = onnx_runtime_ir::checked_numel(shape)
-            .context("benchmark output element count overflow")?;
+        nxrt_ir::ContiguousStridePlan::new(shape)?;
+        let n = nxrt_ir::checked_numel(shape).context("benchmark output element count overflow")?;
         std::alloc::Layout::array::<f32>(n)
             .context("benchmark output exceeds addressable f32 capacity")?;
         Self::from_f32(shape, vec![0.0; n])

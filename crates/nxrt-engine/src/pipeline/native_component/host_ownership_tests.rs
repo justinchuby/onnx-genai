@@ -1,9 +1,7 @@
 use super::*;
-use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
-use onnx_runtime_memory_api::{DeviceKey, Tier};
-use onnx_runtime_memory_governor::{
-    LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
-};
+use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
+use nxrt_memory_api::{DeviceKey, Tier};
+use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
 
 const LIMIT: u64 = 1024 * 1024;
 fn loaded() -> anyhow::Result<(
@@ -54,7 +52,7 @@ graph {
         &NativeDecodeDevice::Cpu,
         resources,
         None,
-        &onnx_runtime_loader::OnnxLoadLimits::default(),
+        &nxrt_loader::OnnxLoadLimits::default(),
     )?;
     Ok((set, manager, books, root, memory))
 }
@@ -233,7 +231,7 @@ fn host_strided_output_gathers_through_its_original_allocator_and_retains_it() -
     let (set, manager, books, _root, memory) = loaded_with_memory()?;
     let allocator = set.components["opaque"].session.host_tensor_allocator()?;
     let mut tensor = allocator.from_f32(&[2, 3], &[1., 2., 3., 4., 5., 6.])?;
-    tensor.layout = onnx_runtime_ir::TensorLayout::strided(vec![1, 2]);
+    tensor.layout = nxrt_ir::TensorLayout::strided(vec![1, 2]);
     let output = native_tensor_to_value("opaque", "strided", tensor)?;
     assert_eq!(output.to_vec_f32_lossy()?, [1., 3., 5., 2., 4., 6.]);
     drop(allocator);
@@ -277,8 +275,8 @@ fn readonly_import_output_is_copied_before_value_refill_and_keeps_actual_funding
 -> anyhow::Result<()> {
     let (set, manager, books, _root) = loaded()?;
     let memory = CpuBufferMemory::governed(&manager, books.clone())?;
-    let cpu: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = Arc::new(
-        onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(
+    let cpu: Arc<dyn nxrt_ep_api::ExecutionProvider> = Arc::new(
+        nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(
             CpuMemoryResources::default().with_buffer_memory(memory)?,
         )?,
     );
@@ -286,7 +284,7 @@ fn readonly_import_output_is_copied_before_value_refill_and_keeps_actual_funding
     // SAFETY: the Arc guard owns these initialized aligned f32 values for the
     // borrowed tensor's entire lifetime. The borrowed buffer is read-only.
     let buffer = unsafe {
-        onnx_runtime_ep_api::DeviceBuffer::from_borrowed_parts(
+        nxrt_ep_api::DeviceBuffer::from_borrowed_parts(
             source.as_ptr().cast_mut().cast(),
             cpu.device_id(),
             12,
@@ -297,7 +295,7 @@ fn readonly_import_output_is_copied_before_value_refill_and_keeps_actual_funding
         cpu,
         IrDataType::Float32,
         vec![3],
-        onnx_runtime_ir::TensorLayout::default(),
+        nxrt_ir::TensorLayout::default(),
         buffer,
         Box::new(source.clone()),
     );

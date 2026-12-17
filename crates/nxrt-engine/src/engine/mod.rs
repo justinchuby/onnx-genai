@@ -167,9 +167,9 @@ mod tests {
     };
     use crate::sampling::Sampler;
     #[cfg(feature = "native-backend")]
-    use nxrt_metadata::{DecoderAbi, KvOwnership, SequenceInputKind};
+    use nxrt_ir::{Attribute, DataType as IrDataType, Graph, Node, NodeId, Shape};
     #[cfg(feature = "native-backend")]
-    use onnx_runtime_ir::{Attribute, DataType as IrDataType, Graph, Node, NodeId, Shape};
+    use nxrt_metadata::{DecoderAbi, KvOwnership, SequenceInputKind};
     use proptest::prelude::*;
     #[cfg(feature = "native-backend")]
     use std::collections::BTreeMap;
@@ -351,8 +351,8 @@ mod tests {
     fn insert_test_op(
         graph: &mut Graph,
         op_type: &str,
-        inputs: Vec<onnx_runtime_ir::ValueId>,
-        output: onnx_runtime_ir::ValueId,
+        inputs: Vec<nxrt_ir::ValueId>,
+        output: nxrt_ir::ValueId,
         attributes: &[(&str, Attribute)],
     ) {
         let mut node = Node::new(
@@ -368,14 +368,14 @@ mod tests {
     }
 
     #[cfg(feature = "native-backend")]
-    fn tiny_hybrid_native_decoder() -> onnx_runtime_session::InferenceSession {
+    fn tiny_hybrid_native_decoder() -> nxrt_session::InferenceSession {
         let mut graph = Graph::new();
         graph.set_opset_import(String::new(), 11);
         let batch = graph.intern_symbol("batch");
         let sequence = graph.intern_symbol("sequence");
         let total = graph.intern_symbol("total");
         let past = graph.intern_symbol("past");
-        let shape = |dims: &[onnx_runtime_ir::Dim]| -> Shape { dims.to_vec() };
+        let shape = |dims: &[nxrt_ir::Dim]| -> Shape { dims.to_vec() };
 
         let input_ids = graph.create_named_value(
             "input_ids",
@@ -567,18 +567,18 @@ mod tests {
         ] {
             graph.add_output(output);
         }
-        onnx_runtime_session::InferenceSession::from_graph(graph).expect("tiny hybrid")
+        nxrt_session::InferenceSession::from_graph(graph).expect("tiny hybrid")
     }
 
     #[cfg(feature = "native-backend")]
-    pub(super) fn tiny_dense_native_decoder() -> onnx_runtime_session::InferenceSession {
+    pub(super) fn tiny_dense_native_decoder() -> nxrt_session::InferenceSession {
         let mut graph = Graph::new();
         graph.set_opset_import(String::new(), 11);
         let batch = graph.intern_symbol("batch");
         let sequence = graph.intern_symbol("sequence");
         let total = graph.intern_symbol("total");
         let past = graph.intern_symbol("past");
-        let shape = |dims: &[onnx_runtime_ir::Dim]| -> Shape { dims.to_vec() };
+        let shape = |dims: &[nxrt_ir::Dim]| -> Shape { dims.to_vec() };
 
         let input_ids = graph.create_named_value(
             "input_ids",
@@ -684,7 +684,7 @@ mod tests {
         for output in [logits, present_key, present_value] {
             graph.add_output(output);
         }
-        onnx_runtime_session::InferenceSession::from_graph(graph).expect("tiny dense")
+        nxrt_session::InferenceSession::from_graph(graph).expect("tiny dense")
     }
 
     #[cfg(feature = "native-backend")]
@@ -1131,8 +1131,7 @@ mod tests {
     fn control_flow_scan_ignores_regular_ops() {
         let plain = write_scan_model(&[("", "MatMul"), ("", "Add"), ("", "GroupQueryAttention")]);
         assert!(
-            !model_has_control_flow_nodes(&plain, &onnx_runtime_loader::OnnxLoadLimits::default())
-                .unwrap()
+            !model_has_control_flow_nodes(&plain, &nxrt_loader::OnnxLoadLimits::default()).unwrap()
         );
         std::fs::remove_file(&plain).ok();
     }
@@ -1146,7 +1145,7 @@ mod tests {
         configure_ort_cuda_graph(
             &mut options,
             &model,
-            &onnx_runtime_loader::OnnxLoadLimits::default(),
+            &nxrt_loader::OnnxLoadLimits::default(),
         )
         .unwrap();
         assert!(
@@ -1158,7 +1157,7 @@ mod tests {
         configure_ort_cuda_graph(
             &mut options,
             &model,
-            &onnx_runtime_loader::OnnxLoadLimits::default(),
+            &nxrt_loader::OnnxLoadLimits::default(),
         )
         .unwrap();
         assert!(
@@ -1174,11 +1173,8 @@ mod tests {
             for op_type in ["If", "Loop", "Scan"] {
                 let path = write_scan_model(&[(domain, op_type)]);
                 assert!(
-                    model_has_control_flow_nodes(
-                        &path,
-                        &onnx_runtime_loader::OnnxLoadLimits::default()
-                    )
-                    .unwrap(),
+                    model_has_control_flow_nodes(&path, &nxrt_loader::OnnxLoadLimits::default())
+                        .unwrap(),
                     "expected standard-domain control-flow op '{domain}:{op_type}' to be detected"
                 );
                 std::fs::remove_file(&path).ok();
@@ -1191,11 +1187,8 @@ mod tests {
         for op_type in ["If", "Loop", "Scan"] {
             let path = write_scan_model(&[("com.example", op_type)]);
             assert!(
-                !model_has_control_flow_nodes(
-                    &path,
-                    &onnx_runtime_loader::OnnxLoadLimits::default()
-                )
-                .unwrap(),
+                !model_has_control_flow_nodes(&path, &nxrt_loader::OnnxLoadLimits::default())
+                    .unwrap(),
                 "custom-domain op 'com.example:{op_type}' must not disable capture"
             );
             std::fs::remove_file(&path).ok();
@@ -1206,14 +1199,13 @@ mod tests {
     fn control_flow_scan_conservatively_skips_uninspectable_models() {
         let missing = std::path::Path::new("does-not-exist-onnx-genai.onnx");
         assert!(
-            model_has_control_flow_nodes(missing, &onnx_runtime_loader::OnnxLoadLimits::default())
-                .unwrap()
+            model_has_control_flow_nodes(missing, &nxrt_loader::OnnxLoadLimits::default()).unwrap()
         );
 
         let garbage = test_model_path("garbage");
         std::fs::write(&garbage, b"not a protobuf").expect("write garbage model");
         assert!(
-            model_has_control_flow_nodes(&garbage, &onnx_runtime_loader::OnnxLoadLimits::default())
+            model_has_control_flow_nodes(&garbage, &nxrt_loader::OnnxLoadLimits::default())
                 .unwrap()
         );
         std::fs::remove_file(&garbage).ok();
@@ -1234,7 +1226,7 @@ mod tests {
         assert!(
             model_has_control_flow_nodes(
                 &with_control_flow,
-                &onnx_runtime_loader::OnnxLoadLimits::default()
+                &nxrt_loader::OnnxLoadLimits::default()
             )
             .unwrap(),
             "control-flow op must be detected even behind a large inline initializer"
@@ -1246,8 +1238,7 @@ mod tests {
             weight_floats,
         );
         assert!(
-            !model_has_control_flow_nodes(&plain, &onnx_runtime_loader::OnnxLoadLimits::default())
-                .unwrap(),
+            !model_has_control_flow_nodes(&plain, &nxrt_loader::OnnxLoadLimits::default()).unwrap(),
             "a large inline-weight model without control flow must remain capture-eligible"
         );
         std::fs::remove_file(&plain).ok();
@@ -1270,11 +1261,8 @@ mod tests {
             let truncated = test_model_path(&format!("truncated-{truncated_len}"));
             std::fs::write(&truncated, &bytes[..truncated_len]).expect("write truncated model");
             assert!(
-                model_has_control_flow_nodes(
-                    &truncated,
-                    &onnx_runtime_loader::OnnxLoadLimits::default()
-                )
-                .unwrap(),
+                model_has_control_flow_nodes(&truncated, &nxrt_loader::OnnxLoadLimits::default())
+                    .unwrap(),
                 "a truncated control-flow model (len {truncated_len}) must stay conservative"
             );
             std::fs::remove_file(&truncated).ok();
@@ -1289,11 +1277,10 @@ mod tests {
 
         assert!(!model_requires_native_backend(
             &path,
-            &onnx_runtime_loader::OnnxLoadLimits::default()
+            &nxrt_loader::OnnxLoadLimits::default()
         )?);
         assert!(
-            !model_has_control_flow_nodes(&path, &onnx_runtime_loader::OnnxLoadLimits::default())
-                .unwrap()
+            !model_has_control_flow_nodes(&path, &nxrt_loader::OnnxLoadLimits::default()).unwrap()
         );
         Ok(())
     }
@@ -1301,7 +1288,7 @@ mod tests {
     #[cfg(feature = "native-backend")]
     #[test]
     fn auto_backend_detection_reads_onnx_node_types_not_incidental_strings() {
-        use onnx_runtime_loader::proto::{
+        use nxrt_loader::proto::{
             ModelProto,
             onnx::{GraphProto, NodeProto, OperatorSetIdProto},
         };
@@ -1508,7 +1495,7 @@ mod tests {
             Path::new("unused.onnx"),
             EngineDecodeBackend::Native,
             false,
-            &onnx_runtime_loader::OnnxLoadLimits::default(),
+            &nxrt_loader::OnnxLoadLimits::default(),
         )
         .unwrap_err()
         .to_string();
@@ -1565,8 +1552,8 @@ mod tests {
     #[cfg(feature = "native-backend")]
     #[test]
     fn engine_governors_keep_disabled_host_cache_budgets_governed() {
-        use onnx_runtime_memory_api::Tier;
-        use onnx_runtime_memory_governor::MemoryGovernor as _;
+        use nxrt_memory_api::Tier;
+        use nxrt_memory_governor::MemoryGovernor as _;
 
         let first = EngineResourceGovernor::new_with_capacities(
             ResourceLimits {
@@ -1658,8 +1645,8 @@ mod tests {
             0,
         )
         .unwrap();
-        use onnx_runtime_memory_api::{MemoryRole, Tier};
-        use onnx_runtime_memory_governor::{HolderId, MemoryGovernor as _};
+        use nxrt_memory_api::{MemoryRole, Tier};
+        use nxrt_memory_governor::{HolderId, MemoryGovernor as _};
 
         let _device = governor
             .memory()

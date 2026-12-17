@@ -1,7 +1,7 @@
 //! Stage 3: ExportedProgram `GraphSignature` & stateful I/O analysis.
 //!
 //! Translates PyTorch `InputSpec` / `OutputSpec`, `TensorMeta`, `SymInt` symbols, and
-//! `range_constraints` onto an [`onnx_runtime_ir::Graph`].
+//! `range_constraints` onto an [`nxrt_ir::Graph`].
 //!
 //! Mutated buffers and mutated parameters are promoted to paired `(state_input, state_output)`
 //! graph ports where `state_input` is **both** a graph input (`graph.add_input(val)`) AND an
@@ -12,11 +12,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek};
 use std::sync::Arc;
 
-use onnx_runtime_ir::{
+use nxrt_ir::{
     DataType, Dim, Graph, Shape, SymbolConstraints, SymbolId, TensorData, ValueId, WeightRef,
     static_shape,
 };
-use onnx_runtime_loader::WeightStore;
+use nxrt_loader::WeightStore;
 
 use crate::{DEFAULT_IMPORT_IR_VERSION, DEFAULT_IMPORT_OPSET_VERSION};
 

@@ -1,7 +1,7 @@
 """Build backend glue for the ``nxrt-ep-cpu`` wheel.
 
 This package ships the compiled ORT plugin-EP cdylib produced by the
-``onnx-runtime-ep-cpu-plugin`` crate (``libonnx_runtime_ep_cpu_plugin.so`` /
+``nxrt-ep-cpu-plugin`` crate (``libnxrt_ep_cpu_plugin.so`` /
 ``.dll`` / ``.dylib``). The cdylib exports the ORT plugin-EP C ABI
 (``CreateEpFactories`` / ``ReleaseEpFactory``); it is **not** a PyO3 Python
 extension. We therefore build it with plain ``cargo`` and vendor the resulting
@@ -25,8 +25,8 @@ from setuptools.command.build_py import build_py as _build_py
 from setuptools.dist import Distribution
 
 # ── Crate / package wiring ──────────────────────────────────────────────────
-CRATE = "onnx-runtime-ep-cpu-plugin"
-LIB_STEM = "onnx_runtime_ep_cpu_plugin"
+CRATE = "nxrt-ep-cpu-plugin"
+LIB_STEM = "nxrt_ep_cpu_plugin"
 PACKAGE = "nxrt_ep_cpu"
 CARGO_FEATURES: list[str] = []
 def _lib_filenames() -> list[str]:

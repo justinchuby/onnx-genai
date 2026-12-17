@@ -15,7 +15,7 @@ members = [
     "crates/nxrt-comfyui-config",
     "crates/nxrt-runtime-config",
     "crates/nxrt-kv",
-    "crates/onnx-runtime-paged-attention-conformance",
+    "crates/nxrt-paged-attention-conformance",
     "crates/nxrt-scheduler",
     "crates/nxrt-engine",
     "crates/onnx-genai-regex-automata",
@@ -27,70 +27,70 @@ members = [
     "crates/nxrt-server",
     "crates/nxrt-router",
     "crates/nxrt-bench",
-    "crates/nxrt-capi",
-    "crates/onnx-runtime-ort-sys",
+    "crates/nxrt-genai-capi",
+    "crates/nxrt-ort-sys",
 
     # ── ORT 2.0 runtime layer (new — see docs/architecture/ORT2.md) ──
-    "crates/onnx-runtime-ir",
-    "crates/onnx-runtime-einsum-conformance",
-    "crates/onnx-runtime-memory",
-    "crates/onnx-runtime-virtual-memory",
-    "crates/onnx-runtime-cuda-memory",
-    "crates/onnx-runtime-memory-api",
-    "crates/onnx-runtime-memory-governor",
-    "crates/onnx-runtime-cpuinfo",
-    "crates/onnx-runtime-hostmon",
-    "crates/onnx-runtime-loader",
+    "crates/nxrt-ir",
+    "crates/nxrt-einsum-conformance",
+    "crates/nxrt-memory",
+    "crates/nxrt-virtual-memory",
+    "crates/nxrt-cuda-memory",
+    "crates/nxrt-memory-api",
+    "crates/nxrt-memory-governor",
+    "crates/nxrt-cpuinfo",
+    "crates/nxrt-hostmon",
+    "crates/nxrt-loader",
     "crates/onnx-model-package",
     "crates/onnx-torch-importer",
-    "crates/onnx-runtime-shape-inference",
-    "crates/onnx-runtime-optimizer",
-    "crates/onnx-runtime-quantization",
-    "crates/onnx-runtime-ep-api",
-    "crates/onnx-runtime-ep-nxrt-ops",
-    "crates/onnx-runtime-ep-cpu",
-    "crates/onnx-runtime-operator-selection",
-    "crates/onnx-runtime-cuda-version-guard",
-    "crates/onnx-runtime-ep-cuda",
-    "crates/onnx-runtime-qnn-sys",
-    "crates/onnx-runtime-ep-qnn",
-    "crates/onnx-runtime-cost-model",
-    "crates/onnx-runtime-eager",
-    "crates/onnx-runtime-session",
-    "crates/onnx-runtime-capi",
-    "crates/onnx-runtime-tracer",
-    "crates/onnx-runtime-python",
-    "crates/onnx-runtime-dlpack",
+    "crates/nxrt-shape-inference",
+    "crates/nxrt-optimizer",
+    "crates/nxrt-quantization",
+    "crates/nxrt-ep-api",
+    "crates/nxrt-ep-ops",
+    "crates/nxrt-ep-cpu",
+    "crates/nxrt-operator-selection",
+    "crates/nxrt-cuda-version-guard",
+    "crates/nxrt-ep-cuda",
+    "crates/nxrt-qnn-sys",
+    "crates/nxrt-ep-qnn",
+    "crates/nxrt-cost-model",
+    "crates/nxrt-eager",
+    "crates/nxrt-session",
+    "crates/nxrt-capi",
+    "crates/nxrt-tracer",
+    "crates/nxrt-python",
+    "crates/nxrt-dlpack",
 
     # ── Python packaging + unified CLI (nxrt / nxrt-server wheels) ──
     "crates/nxrt-cli",
 
     # ── Protocol conformance framework (new — see docs/memory/PRESSURE_PROTOCOL_IMPL.md) ──
-    "crates/onnx-runtime-protocol-trace",
+    "crates/nxrt-protocol-trace",
 
     # ── Distributed runtime: communicator + buffer ownership (new — see docs/distributed/COMMUNICATOR_BUFFER_IMPL.md) ──
-    "crates/onnx-runtime-comm",
+    "crates/nxrt-comm",
 
     # ── onnx-std standard library (new — see docs/architecture/ONNX_RS.md) ──
     "crates/onnx-std",
     "crates/onnx-std-python",
 
     # ── Outbound ORT plugin-EP export (not in default-members — requires ort-sys) ──
-    "crates/onnx-runtime-ep-plugin",
-    "crates/onnx-runtime-ep-cpu-plugin",
-    "crates/onnx-runtime-ep-cuda-plugin",
+    "crates/nxrt-ep-plugin",
+    "crates/nxrt-ep-cpu-plugin",
+    "crates/nxrt-ep-cuda-plugin",
     # Test-only: CPU-backed shared-EP plugin used for real-ORT conformance of
     # the shared-EP (CUDA-shaped) ownership path on GPU-less hosts.
-    "crates/onnx-runtime-ep-shared-mock-plugin",
-    "crates/onnx-runtime-ep-drift-plugin",
-    "crates/onnx-runtime-mldrift-sys",
+    "crates/nxrt-ep-shared-mock-plugin",
+    "crates/nxrt-ep-drift-plugin",
+    "crates/nxrt-mldrift-sys",
     # Test-only helper crate (publish = false): real-ORT + cdylib discovery.
-    "crates/onnx-runtime-ort-testkit",
+    "crates/nxrt-ort-testkit",
 
     # ── Dynamic memory-plugin ABI (nxmem — issue #1186 phase 6) ──
-    "crates/onnx-runtime-memory-abi",
-    "crates/onnx-runtime-memory-host",
-    "crates/onnx-runtime-memory-testplugin",
+    "crates/nxrt-memory-abi",
+    "crates/nxrt-memory-host",
+    "crates/nxrt-memory-testplugin",
 
 ]
 
@@ -110,40 +110,40 @@ default-members = [
     "crates/nxrt-server",
     "crates/nxrt-router",
     "crates/nxrt-bench",
-    "crates/nxrt-capi",
-    "crates/onnx-runtime-ort-sys",
-    "crates/onnx-runtime-ir",
-    "crates/onnx-runtime-memory",
-    "crates/onnx-runtime-virtual-memory",
-    "crates/onnx-runtime-cuda-memory",
-    "crates/onnx-runtime-memory-api",
-    "crates/onnx-runtime-memory-governor",
-    "crates/onnx-runtime-memory-abi",
-    "crates/onnx-runtime-memory-host",
-    "crates/onnx-runtime-cpuinfo",
-    "crates/onnx-runtime-hostmon",
-    "crates/onnx-runtime-loader",
+    "crates/nxrt-genai-capi",
+    "crates/nxrt-ort-sys",
+    "crates/nxrt-ir",
+    "crates/nxrt-memory",
+    "crates/nxrt-virtual-memory",
+    "crates/nxrt-cuda-memory",
+    "crates/nxrt-memory-api",
+    "crates/nxrt-memory-governor",
+    "crates/nxrt-memory-abi",
+    "crates/nxrt-memory-host",
+    "crates/nxrt-cpuinfo",
+    "crates/nxrt-hostmon",
+    "crates/nxrt-loader",
     "crates/onnx-model-package",
     "crates/onnx-torch-importer",
-    "crates/onnx-runtime-shape-inference",
-    "crates/onnx-runtime-optimizer",
-    "crates/onnx-runtime-quantization",
-    "crates/onnx-runtime-ep-api",
-    "crates/onnx-runtime-ep-nxrt-ops",
-    "crates/onnx-runtime-ep-cpu",
-    "crates/onnx-runtime-ep-cuda",
-    "crates/onnx-runtime-qnn-sys",
-    "crates/onnx-runtime-ep-qnn",
-    "crates/onnx-runtime-cost-model",
-    "crates/onnx-runtime-eager",
-    "crates/onnx-runtime-session",
-    "crates/onnx-runtime-capi",
-    "crates/onnx-runtime-tracer",
-    "crates/onnx-runtime-python",
-    "crates/onnx-runtime-dlpack",
+    "crates/nxrt-shape-inference",
+    "crates/nxrt-optimizer",
+    "crates/nxrt-quantization",
+    "crates/nxrt-ep-api",
+    "crates/nxrt-ep-ops",
+    "crates/nxrt-ep-cpu",
+    "crates/nxrt-ep-cuda",
+    "crates/nxrt-qnn-sys",
+    "crates/nxrt-ep-qnn",
+    "crates/nxrt-cost-model",
+    "crates/nxrt-eager",
+    "crates/nxrt-session",
+    "crates/nxrt-capi",
+    "crates/nxrt-tracer",
+    "crates/nxrt-python",
+    "crates/nxrt-dlpack",
     "crates/nxrt-cli",
-    "crates/onnx-runtime-protocol-trace",
-    "crates/onnx-runtime-comm",
+    "crates/nxrt-protocol-trace",
+    "crates/nxrt-comm",
     "crates/onnx-std",
     "crates/onnx-std-python",
 ]
@@ -167,13 +167,13 @@ repository = "https://github.com/justinchuby/nxrt"
 #
 # Scoped to this package alone: the rest of the workspace keeps parallel codegen
 # and only this crate pays the serial build (~19 s -> ~65 s).
-[profile.release.package.onnx-runtime-ep-cpu]
+[profile.release.package.nxrt-ep-cpu]
 codegen-units = 1
 
 # `bench` does not inherit a per-package override from `release`, so `cargo
 # bench` would rebuild the crate as sixteen units and measure the de-vectorized
 # code -- the one thing a benchmark must not do.
-[profile.bench.package.onnx-runtime-ep-cpu]
+[profile.bench.package.nxrt-ep-cpu]
 codegen-units = 1
 
 # Central workspace lint policy (rico audit #11). Keep this SMALL, WARN-only,
@@ -192,7 +192,7 @@ uninlined_format_args = "warn"
 # toolchain, so that is not opt-in.
 #
 # It is also not uniformly auto-fixable: where the chunk size is an associated const of
-# a type parameter (`onnx-runtime-ir::read_vec_le` uses `T::BYTE_SIZE`), the suggested
+# a type parameter (`nxrt-ir::read_vec_le` uses `T::BYTE_SIZE`), the suggested
 # `as_chunks::<T::BYTE_SIZE>()` fails to compile — "generic parameters may not be used
 # in const operations". Verified directly against rustc 1.98.0.
 #
@@ -222,55 +222,55 @@ nxrt-kv = { path = "crates/nxrt-kv", version = "=0.1.0-dev.6" }
 nxrt-scheduler = { path = "crates/nxrt-scheduler", version = "=0.1.0-dev.6" }
 nxrt-engine = { path = "crates/nxrt-engine", version = "=0.1.0-dev.6" }
 nxrt-ort = { path = "crates/nxrt-ort", version = "=0.1.0-dev.6" }
-onnx-runtime-ort-sys = { path = "crates/onnx-runtime-ort-sys", version = "=0.1.0-dev.6" }
-nxrt-capi = { path = "crates/nxrt-capi", version = "=0.1.0-dev.6" }
+nxrt-ort-sys = { path = "crates/nxrt-ort-sys", version = "=0.1.0-dev.6" }
+nxrt-genai-capi = { path = "crates/nxrt-genai-capi", version = "=0.1.0-dev.6" }
 nxrt-server = { path = "crates/nxrt-server", version = "=0.1.0-dev.6" }
 # ORT 2.0 runtime layer (new)
-onnx-runtime-ir = { path = "crates/onnx-runtime-ir", version = "=0.1.0-dev.6" }
-onnx-runtime-einsum-conformance = { path = "crates/onnx-runtime-einsum-conformance", version = "=0.1.0-dev.6" }
-onnx-runtime-memory = { path = "crates/onnx-runtime-memory", version = "=0.1.0-dev.6" }
-onnx-runtime-virtual-memory = { path = "crates/onnx-runtime-virtual-memory", version = "=0.1.0-dev.6" }
-onnx-runtime-cuda-memory = { path = "crates/onnx-runtime-cuda-memory", version = "=0.1.0-dev.6" }
-onnx-runtime-memory-api = { path = "crates/onnx-runtime-memory-api", version = "=0.1.0-dev.6" }
-onnx-runtime-memory-governor = { path = "crates/onnx-runtime-memory-governor", version = "=0.1.0-dev.6" }
-onnx-runtime-cpuinfo = { path = "crates/onnx-runtime-cpuinfo", version = "=0.1.0-dev.6" }
-onnx-runtime-hostmon = { path = "crates/onnx-runtime-hostmon", version = "=0.1.0-dev.6" }
-onnx-runtime-loader = { path = "crates/onnx-runtime-loader", version = "=0.1.0-dev.6" }
+nxrt-ir = { path = "crates/nxrt-ir", version = "=0.1.0-dev.6" }
+nxrt-einsum-conformance = { path = "crates/nxrt-einsum-conformance", version = "=0.1.0-dev.6" }
+nxrt-memory = { path = "crates/nxrt-memory", version = "=0.1.0-dev.6" }
+nxrt-virtual-memory = { path = "crates/nxrt-virtual-memory", version = "=0.1.0-dev.6" }
+nxrt-cuda-memory = { path = "crates/nxrt-cuda-memory", version = "=0.1.0-dev.6" }
+nxrt-memory-api = { path = "crates/nxrt-memory-api", version = "=0.1.0-dev.6" }
+nxrt-memory-governor = { path = "crates/nxrt-memory-governor", version = "=0.1.0-dev.6" }
+nxrt-cpuinfo = { path = "crates/nxrt-cpuinfo", version = "=0.1.0-dev.6" }
+nxrt-hostmon = { path = "crates/nxrt-hostmon", version = "=0.1.0-dev.6" }
+nxrt-loader = { path = "crates/nxrt-loader", version = "=0.1.0-dev.6" }
 onnx-model-package = { path = "crates/onnx-model-package", version = "=0.1.0-dev.6" }
 onnx-torch-importer = { path = "crates/onnx-torch-importer", version = "=0.1.0-dev.6" }
-onnx-runtime-shape-inference = { path = "crates/onnx-runtime-shape-inference", version = "=0.1.0-dev.6" }
-onnx-runtime-optimizer = { path = "crates/onnx-runtime-optimizer", version = "=0.1.0-dev.6" }
-onnx-runtime-quantization = { path = "crates/onnx-runtime-quantization", version = "=0.1.0-dev.6" }
-onnx-runtime-ep-api = { path = "crates/onnx-runtime-ep-api", version = "=0.1.0-dev.6" }
-onnx-runtime-ep-nxrt-ops = { path = "crates/onnx-runtime-ep-nxrt-ops", version = "=0.1.0-dev.6" }
-onnx-runtime-ep-cpu = { path = "crates/onnx-runtime-ep-cpu", version = "=0.1.0-dev.6" }
-onnx-runtime-operator-selection = { path = "crates/onnx-runtime-operator-selection", version = "=0.1.0-dev.6" }
-onnx-runtime-ep-cuda = { path = "crates/onnx-runtime-ep-cuda", version = "=0.1.0-dev.6" }
-onnx-runtime-qnn-sys = { path = "crates/onnx-runtime-qnn-sys", version = "=0.1.0-dev.6" }
-onnx-runtime-ep-qnn = { path = "crates/onnx-runtime-ep-qnn", version = "=0.1.0-dev.6" }
-onnx-runtime-cost-model = { path = "crates/onnx-runtime-cost-model", version = "=0.1.0-dev.6" }
-onnx-runtime-eager = { path = "crates/onnx-runtime-eager", version = "=0.1.0-dev.6" }
-onnx-runtime-session = { path = "crates/onnx-runtime-session", version = "=0.1.0-dev.6" }
-onnx-runtime-capi = { path = "crates/onnx-runtime-capi", version = "=0.1.0-dev.6" }
-onnx-runtime-tracer = { path = "crates/onnx-runtime-tracer", version = "=0.1.0-dev.6" }
-onnx-runtime-dlpack = { path = "crates/onnx-runtime-dlpack", version = "=0.1.0-dev.6" }
-onnx-runtime-protocol-trace = { path = "crates/onnx-runtime-protocol-trace", version = "=0.1.0-dev.6" }
-onnx-runtime-comm = { path = "crates/onnx-runtime-comm", version = "=0.1.0-dev.6" }
+nxrt-shape-inference = { path = "crates/nxrt-shape-inference", version = "=0.1.0-dev.6" }
+nxrt-optimizer = { path = "crates/nxrt-optimizer", version = "=0.1.0-dev.6" }
+nxrt-quantization = { path = "crates/nxrt-quantization", version = "=0.1.0-dev.6" }
+nxrt-ep-api = { path = "crates/nxrt-ep-api", version = "=0.1.0-dev.6" }
+nxrt-ep-ops = { path = "crates/nxrt-ep-ops", version = "=0.1.0-dev.6" }
+nxrt-ep-cpu = { path = "crates/nxrt-ep-cpu", version = "=0.1.0-dev.6" }
+nxrt-operator-selection = { path = "crates/nxrt-operator-selection", version = "=0.1.0-dev.6" }
+nxrt-ep-cuda = { path = "crates/nxrt-ep-cuda", version = "=0.1.0-dev.6" }
+nxrt-qnn-sys = { path = "crates/nxrt-qnn-sys", version = "=0.1.0-dev.6" }
+nxrt-ep-qnn = { path = "crates/nxrt-ep-qnn", version = "=0.1.0-dev.6" }
+nxrt-cost-model = { path = "crates/nxrt-cost-model", version = "=0.1.0-dev.6" }
+nxrt-eager = { path = "crates/nxrt-eager", version = "=0.1.0-dev.6" }
+nxrt-session = { path = "crates/nxrt-session", version = "=0.1.0-dev.6" }
+nxrt-capi = { path = "crates/nxrt-capi", version = "=0.1.0-dev.6" }
+nxrt-tracer = { path = "crates/nxrt-tracer", version = "=0.1.0-dev.6" }
+nxrt-dlpack = { path = "crates/nxrt-dlpack", version = "=0.1.0-dev.6" }
+nxrt-protocol-trace = { path = "crates/nxrt-protocol-trace", version = "=0.1.0-dev.6" }
+nxrt-comm = { path = "crates/nxrt-comm", version = "=0.1.0-dev.6" }
 
 # onnx-std standard library (new — see docs/architecture/ONNX_RS.md)
 onnx-std = { path = "crates/onnx-std", version = "=0.1.0-dev.6" }
 
-onnx-runtime-ep-plugin = { path = "crates/onnx-runtime-ep-plugin", version = "=0.1.0-dev.6" }
-onnx-runtime-ep-cpu-plugin = { path = "crates/onnx-runtime-ep-cpu-plugin", version = "=0.1.0-dev.6" }
-onnx-runtime-ep-cuda-plugin = { path = "crates/onnx-runtime-ep-cuda-plugin", version = "=0.1.0-dev.6" }
+nxrt-ep-plugin = { path = "crates/nxrt-ep-plugin", version = "=0.1.0-dev.6" }
+nxrt-ep-cpu-plugin = { path = "crates/nxrt-ep-cpu-plugin", version = "=0.1.0-dev.6" }
+nxrt-ep-cuda-plugin = { path = "crates/nxrt-ep-cuda-plugin", version = "=0.1.0-dev.6" }
 
 # Dynamic memory-plugin ABI (nxmem)
-onnx-runtime-memory-abi = { path = "crates/onnx-runtime-memory-abi", version = "=0.1.0-dev.6" }
-onnx-runtime-memory-host = { path = "crates/onnx-runtime-memory-host", version = "=0.1.0-dev.6" }
-onnx-runtime-memory-testplugin = { path = "crates/onnx-runtime-memory-testplugin" }
+nxrt-memory-abi = { path = "crates/nxrt-memory-abi", version = "=0.1.0-dev.6" }
+nxrt-memory-host = { path = "crates/nxrt-memory-host", version = "=0.1.0-dev.6" }
+nxrt-memory-testplugin = { path = "crates/nxrt-memory-testplugin" }
 
 # Test-only helper crate (publish = false, no version pin needed).
-onnx-runtime-ort-testkit = { path = "crates/onnx-runtime-ort-testkit" }
+nxrt-ort-testkit = { path = "crates/nxrt-ort-testkit" }
 
 # External
 # Production tokenizer, grammar adapter and matcher use one private source/type

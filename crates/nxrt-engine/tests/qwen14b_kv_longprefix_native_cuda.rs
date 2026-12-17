@@ -425,7 +425,7 @@ fn qwen14b_kv_longprefix_head_vs_seq_major() -> anyhow::Result<()> {
         let Some(dir) = dir else {
             return Ok(());
         };
-        if let Err(error) = onnx_runtime_ep_cuda::CudaExecutionProvider::new(0) {
+        if let Err(error) = nxrt_ep_cuda::CudaExecutionProvider::new(0) {
             eprintln!("skipping qwen14b kv long-prefix experiment: CUDA unavailable: {error}");
             return Ok(());
         }
@@ -448,7 +448,7 @@ fn qwen14b_kv_longprefix_head_vs_seq_major() -> anyhow::Result<()> {
     {
         return Ok(());
     }
-    if let Err(error) = onnx_runtime_ep_cuda::CudaExecutionProvider::new(0) {
+    if let Err(error) = nxrt_ep_cuda::CudaExecutionProvider::new(0) {
         eprintln!("skipping qwen14b kv long-prefix experiment: CUDA unavailable: {error}");
         return Ok(());
     }

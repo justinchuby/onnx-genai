@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use onnx_runtime_ir::DataType;
+use nxrt_ir::DataType;
 use serde::de::{self, Deserializer, Visitor};
 use serde::{Deserialize, Serialize};
 

@@ -381,7 +381,7 @@ pub fn runtime_config() -> &'static RuntimeConfig {
 /// # Why `debug_assertions` and not `cfg(test)`
 ///
 /// The #804 mutation lives in an *integration* test of a downstream crate
-/// (`nxrt-engine` / `onnx-runtime-session`), not in this crate's own unit
+/// (`nxrt-engine` / `nxrt-session`), not in this crate's own unit
 /// tests. `cfg(test)` is only set while compiling this crate's own tests, so it
 /// would never be active for a dependent's test binary. `debug_assertions` *is*
 /// enabled for dependencies built under the `dev`/`test` profile, so the guard

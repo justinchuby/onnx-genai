@@ -89,7 +89,7 @@ pub(crate) fn resolve_decode_backend(
     model_path: &Path,
     requested: EngineDecodeBackend,
     keyed_weights: bool,
-    limits: &onnx_runtime_loader::OnnxLoadLimits,
+    limits: &nxrt_loader::OnnxLoadLimits,
 ) -> anyhow::Result<EngineDecodeBackend> {
     let requested =
         admit_keyed_weight_backend(requested_decode_backend(requested)?, keyed_weights)?;
@@ -191,18 +191,17 @@ pub(crate) fn augment_backend_error<T>(
 
 pub(crate) fn model_requires_native_backend(
     model_path: &Path,
-    limits: &onnx_runtime_loader::OnnxLoadLimits,
+    limits: &nxrt_loader::OnnxLoadLimits,
 ) -> anyhow::Result<bool> {
     #[cfg(feature = "native-backend")]
     {
-        let bytes =
-            onnx_runtime_loader::read_model_binary(model_path, limits).with_context(|| {
-                format!(
-                    "Failed to inspect model '{}' for native operators",
-                    model_path.display()
-                )
-            })?;
-        let model = onnx_runtime_loader::proto::decode_model(bytes.as_slice(), limits)
+        let bytes = nxrt_loader::read_model_binary(model_path, limits).with_context(|| {
+            format!(
+                "Failed to inspect model '{}' for native operators",
+                model_path.display()
+            )
+        })?;
+        let model = nxrt_loader::proto::decode_model(bytes.as_slice(), limits)
             .context("Failed to parse ONNX model while selecting decoder backend")?;
         Ok(model_proto_requires_native_backend(&model))
     }
@@ -214,9 +213,7 @@ pub(crate) fn model_requires_native_backend(
 }
 
 #[cfg(feature = "native-backend")]
-pub(crate) fn model_proto_requires_native_backend(
-    model: &onnx_runtime_loader::proto::ModelProto,
-) -> bool {
+pub(crate) fn model_proto_requires_native_backend(model: &nxrt_loader::proto::ModelProto) -> bool {
     const DOMAIN: &str = "pkg.nxrt._private";
     const OP_TYPE: &str = "BlockQuantizedMatMul";
     const OPSET_VERSION: i64 = 1;
@@ -695,11 +692,11 @@ mod hybrid_expert_backend_tests {
             device_label: "test_device".into(),
             offload_graph: false,
             host_arenas: crate::NativePluginHostArenaCapacities {
-                weights: onnx_runtime_ep_api::CapacityRange::exact(1 << 20),
-                session_workspace: onnx_runtime_ep_api::CapacityRange::exact(1 << 20),
-                step_workspace: onnx_runtime_ep_api::CapacityRange::exact(1 << 20),
+                weights: nxrt_ep_api::CapacityRange::exact(1 << 20),
+                session_workspace: nxrt_ep_api::CapacityRange::exact(1 << 20),
+                step_workspace: nxrt_ep_api::CapacityRange::exact(1 << 20),
             },
-            cache: onnx_runtime_ep_api::ExpertCachePolicy::new(1 << 20, 0.5, 8).unwrap(),
+            cache: nxrt_ep_api::ExpertCachePolicy::new(1 << 20, 0.5, 8).unwrap(),
         }
     }
 

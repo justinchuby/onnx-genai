@@ -159,14 +159,14 @@ have made the wall-time reading mean something other than balance.
 ```bash
 HOSTLOCK_OWNER=roy scripts/hostlock.sh run --gate 6 --wait \
   --reason "steal-tiles re-test" -- \
-  python3 crates/onnx-runtime-ep-cpu/benches/acc0_w16_blocktime_ab.py \
+  python3 crates/nxrt-ep-cpu/benches/acc0_w16_blocktime_ab.py \
     --binary target/release/deps/int4_decode_loop_ab-<hash> \
     --env-name ONNX_GENAI_CPU_DECODE_STEAL_TILES_PER_WORKER \
     --control 1 --test 2 --hold ONNX_GENAI_CPU_DECODE_BLOCKTIME_US=500 \
     --launches 26 --tokens 384 --reps 3 --deadline-min 105 \
     --out steal_ab.json
 
-python3 crates/onnx-runtime-ep-cpu/benches/acc0_w16_mode_stratified.py \
+python3 crates/nxrt-ep-cpu/benches/acc0_w16_mode_stratified.py \
     --json steal_ab.json          # scores, runs nothing
 ```
 

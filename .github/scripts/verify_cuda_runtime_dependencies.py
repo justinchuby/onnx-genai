@@ -15,7 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 LOCK = ROOT / "requirements-cuda-dev.txt"
 PLUGIN = ROOT / "python" / "nxrt-ep-cuda" / "pyproject.toml"
-NXRT = ROOT / "crates" / "onnx-runtime-python" / "pyproject.toml"
+NXRT = ROOT / "crates" / "nxrt-python" / "pyproject.toml"
 EXACT = re.compile(r"^(?P<name>nvidia-[A-Za-z0-9-]+)==(?P<version>[A-Za-z0-9_.+-]+)$")
 
 

@@ -1,9 +1,9 @@
 //! Original command-r GGUF, independent centered LayerNorm scalar and actual Native arrays.
+use nxrt_ir::DataType;
+use nxrt_loader::{KeyedWeightFile, OpenedWeightSource};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_mobius::gguf::{self, BuildOptions};
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{KeyedWeightFile, OpenedWeightSource};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 #[allow(dead_code)] // Shared scalar fixture exposes features used by other profiles.
 mod oracle {
@@ -73,7 +73,7 @@ fn check(authored: CommandRSource, fused: bool, factor: f32, label: &str) {
         .admit_and_map(admission.clone(), || Ok(()))
         .unwrap();
     let index = source.gguf_index().unwrap();
-    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+    let admitted_group = nxrt_loader::AdmittedGgufGroup::from_sources(
         std::slice::from_ref(&source),
         1,
         source.bytes().len(),
@@ -95,7 +95,7 @@ fn check(authored: CommandRSource, fused: bool, factor: f32, label: &str) {
             .graph
             .initializers()
             .iter()
-            .filter(|(_, weight)| matches!(weight, onnx_runtime_ir::WeightRef::Unresolved { .. }))
+            .filter(|(_, weight)| matches!(weight, nxrt_ir::WeightRef::Unresolved { .. }))
             .map(|(id, _)| built.graph.value(*id).name.clone().unwrap())
             .collect::<std::collections::BTreeSet<_>>();
         let expected_sources = index
@@ -352,7 +352,7 @@ fn command_r_original_shared_layernorm_logit_gain_qknorm64_full_arrays_cache_emb
 #[test]
 fn command_r_original_shared_norm_qk_pairs_geometry_gain_and_unknown_facts_refuse_then_mapped_retry()
  {
-    use onnx_runtime_loader::GgufMetadataValue as M;
+    use nxrt_loader::GgufMetadataValue as M;
     let source = CommandRSource::new(CommandRSpec {
         hidden: 24,
         kv: 4,
@@ -365,7 +365,7 @@ fn command_r_original_shared_norm_qk_pairs_geometry_gain_and_unknown_facts_refus
         logit_scale: Some(0.),
     });
     let raw = source.bytes(false, 1.);
-    let mut index = onnx_runtime_loader::gguf_index(&raw, raw.len() as u64).unwrap();
+    let mut index = nxrt_loader::gguf_index(&raw, raw.len() as u64).unwrap();
     // Absent and signed/underflow zero are the same source sentinel, never generic zero gain.
     fn logit_operator(inspection: &gguf::HeaderInspection) -> &str {
         let g = inspection.graph();
@@ -492,7 +492,7 @@ fn command_r_original_shared_norm_qk_pairs_geometry_gain_and_unknown_facts_refus
         };
         wrong.canonical.wire.push((name.into(), 0, shape, data));
         let bytes = wrong.bytes(false, 1.);
-        let i = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+        let i = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
         let error = gguf::inspect_headers(&i, options(false), None)
             .err()
             .unwrap();
@@ -522,7 +522,7 @@ fn command_r_original_shared_norm_qk_pairs_geometry_gain_and_unknown_facts_refus
                 .collect(),
         ),
     );
-    let malformed = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+    let malformed = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
     let error = gguf::inspect_headers(&malformed, options(false), None)
         .err()
         .unwrap();
@@ -544,7 +544,7 @@ fn command_r_original_shared_norm_qk_pairs_geometry_gain_and_unknown_facts_refus
         logit_scale: Some(1.5),
     });
     let raw = paired.bytes(false, 1.);
-    let mut i = onnx_runtime_loader::gguf_index(&raw, raw.len() as u64).unwrap();
+    let mut i = nxrt_loader::gguf_index(&raw, raw.len() as u64).unwrap();
     let key = i.tensors.remove("blk.1.attn_k_norm.weight").unwrap();
     let error = gguf::inspect_headers(&i, options(false), None)
         .err()
@@ -578,7 +578,7 @@ fn command_r_original_shared_norm_qk_pairs_geometry_gain_and_unknown_facts_refus
         .unwrap()
         .2 = vec![2, 4];
     let malformed = wrong.bytes(false, 1.);
-    let malformed = onnx_runtime_loader::gguf_index(&malformed, malformed.len() as u64).unwrap();
+    let malformed = nxrt_loader::gguf_index(&malformed, malformed.len() as u64).unwrap();
     let error = gguf::inspect_headers(&malformed, options(false), None)
         .err()
         .unwrap();
@@ -682,7 +682,7 @@ fn command_r_original_sources_roundtrip_and_qk_conditioning_proof() {
             );
             inventory.push(serde_json::json!({"name":name,"shape":tensor.shape,"dtype":1,"offset":tensor.offset,"bytes":tensor.bytes}));
         }
-        let group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+        let group = nxrt_loader::AdmittedGgufGroup::from_sources(
             std::slice::from_ref(&source),
             1,
             bytes.len(),
@@ -703,7 +703,7 @@ fn command_r_original_sources_roundtrip_and_qk_conditioning_proof() {
                 .graph
                 .initializers()
                 .iter()
-                .filter(|(_, w)| matches!(w, onnx_runtime_ir::WeightRef::Unresolved { .. }))
+                .filter(|(_, w)| matches!(w, nxrt_ir::WeightRef::Unresolved { .. }))
                 .map(|(id, _)| built.graph.value(*id).name.clone().unwrap())
                 .collect::<std::collections::BTreeSet<_>>();
             assert_eq!(

@@ -2,7 +2,7 @@
 
 The pure-Rust CPU EP has a reusable Criterion harness and fixed numeric golden
 tests in
-[`crates/onnx-runtime-ep-cpu/benches/`](../../crates/onnx-runtime-ep-cpu/benches/README.md).
+[`crates/nxrt-ep-cpu/benches/`](../../crates/nxrt-ep-cpu/benches/README.md).
 It currently covers Add, ReduceMean, Gather, and MatMul at small, medium, and
 large inference-oriented shapes, including f16/bf16 where supported.
 

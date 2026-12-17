@@ -21,8 +21,8 @@ use crate::{
         SelectedNormalization, ValueHeadLayout,
     },
 };
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{GgufIndex, GgufMetadataValue as M};
+use nxrt_ir::DataType;
+use nxrt_loader::{GgufIndex, GgufMetadataValue as M};
 fn bad(field: &str, why: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!("sequential hybrid GGUF {field:?}: {why}"))
 }

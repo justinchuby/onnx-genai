@@ -335,8 +335,8 @@ fn native_mtp_state_file_roundtrip_preserves_complete_head_target_and_warm_none(
 #[test]
 fn native_mtp_reference_model_does_not_create_native_owner_on_state_requests() -> anyhow::Result<()>
 {
-    use onnx_runtime_memory_api::Tier;
-    use onnx_runtime_memory_governor::MemoryGovernor;
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::MemoryGovernor;
     // This tests ReferenceBackend ownership refusal, not Native RNG support.
     // Keep the same authored lifetime while loading the real original head.
     let root = declared_fixture()?;
@@ -394,8 +394,8 @@ fn native_mtp_fresh_engine_file_failures_preserve_prepared_owner_and_actual_load
 }
 
 fn assert_fresh_mtp_engine_import_failures(root: &Path) -> anyhow::Result<()> {
-    use onnx_runtime_memory_api::Tier;
-    use onnx_runtime_memory_governor::MemoryGovernor;
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::MemoryGovernor;
     fn model(engine: &Engine) -> anyhow::Result<&MtpModel> {
         engine
             .native_proposer
@@ -595,8 +595,8 @@ fn native_mtp_complete_file_rejects_proposer_inventory_before_any_target_payload
 
 #[test]
 fn native_mtp_required_head_alone_makes_owner_admission_atomic() -> anyhow::Result<()> {
-    use onnx_runtime_memory_api::Tier;
-    use onnx_runtime_memory_governor::MemoryGovernor;
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::MemoryGovernor;
     let root = session_fixture()?;
     let mut engine = engine(root.path())?;
     let mut reference = self::engine(root.path())?;
@@ -1550,12 +1550,9 @@ fn author_growing_mtp_mask(root: &Path, metadata: &mut serde_yaml::Value) -> any
     use prost::Message;
     use std::collections::BTreeSet;
     let source = root.join("mtp/model.onnx.textproto");
-    let mut model = onnx_runtime_loader::proto::decode_model(
-        &onnx_runtime_loader::read_model_binary(
-            &source,
-            &onnx_runtime_loader::OnnxLoadLimits::default(),
-        )?,
-        &onnx_runtime_loader::OnnxLoadLimits::default(),
+    let mut model = nxrt_loader::proto::decode_model(
+        &nxrt_loader::read_model_binary(&source, &nxrt_loader::OnnxLoadLimits::default())?,
+        &nxrt_loader::OnnxLoadLimits::default(),
     )?;
     let graph = model.graph.as_mut().context("authored MTP graph")?;
     // CumSum must scan the token axis; Slice must select that same axis.

@@ -1,10 +1,10 @@
 //! Actual Native valid-token ranks, independently enumerated per query.
+use nxrt_ir::{DataType, Graph};
 use nxrt_mobius::{
     builder::{GraphBuilder, Limits, Module},
     nn::grouped_selection::{GroupSelectionInputs, GroupedCausalSelection},
 };
-use onnx_runtime_ir::{DataType, Graph};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 
 fn graph(group: usize, budget: usize, candidates: usize) -> Graph {
     let mut graph = GraphBuilder::new(Limits {

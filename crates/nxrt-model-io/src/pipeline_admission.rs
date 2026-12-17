@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use nxrt_loader::proto::onnx::{ValueInfoProto, tensor_shape_proto, type_proto};
 use nxrt_metadata::{PipelineSpec, TensorDimension};
-use onnx_runtime_loader::proto::onnx::{ValueInfoProto, tensor_shape_proto, type_proto};
 use onnx_std::ir::DataType;
 
 use crate::{ModelIoError, Result};
@@ -44,7 +44,7 @@ pub(crate) fn validate_pipeline_admission(
     spec: &PipelineSpec,
     model_paths: &BTreeMap<String, PathBuf>,
     speculative: Option<&nxrt_metadata::SpeculativeContract>,
-    limits: &onnx_runtime_loader::OnnxLoadLimits,
+    limits: &nxrt_loader::OnnxLoadLimits,
 ) -> Result<()> {
     let signatures = inspect_component_signatures(model_paths, limits)?;
     validate_workflow_signatures(&spec.workflow, &signatures)?;
@@ -623,7 +623,7 @@ fn validate_invocation_ports(
 
 fn inspect_component_signatures(
     model_paths: &BTreeMap<String, PathBuf>,
-    limits: &onnx_runtime_loader::OnnxLoadLimits,
+    limits: &nxrt_loader::OnnxLoadLimits,
 ) -> Result<BTreeMap<String, ComponentSignature>> {
     model_paths
         .iter()
@@ -637,23 +637,22 @@ fn inspect_component_signatures(
 fn inspect_component_signature(
     component: &str,
     path: &Path,
-    limits: &onnx_runtime_loader::OnnxLoadLimits,
+    limits: &nxrt_loader::OnnxLoadLimits,
 ) -> Result<ComponentSignature> {
-    let bytes = onnx_runtime_loader::read_model_binary(path, limits).map_err(|error| {
+    let bytes = nxrt_loader::read_model_binary(path, limits).map_err(|error| {
         component_inspection_error(
             component,
             path,
             format!("the ONNX model could not be admitted: {error}"),
         )
     })?;
-    let source_proto =
-        onnx_runtime_loader::proto::decode_model(&bytes, limits).map_err(|error| {
-            component_inspection_error(
-                component,
-                path,
-                format!("the ONNX protobuf could not be decoded: {error}"),
-            )
-        })?;
+    let source_proto = nxrt_loader::proto::decode_model(&bytes, limits).map_err(|error| {
+        component_inspection_error(
+            component,
+            path,
+            format!("the ONNX protobuf could not be decoded: {error}"),
+        )
+    })?;
     let source_graph = source_proto.graph.as_ref().ok_or_else(|| {
         component_inspection_error(
             component,
@@ -733,7 +732,7 @@ fn inspect_component_signature(
 }
 
 fn reachable_graph_outputs(
-    graph: &onnx_runtime_loader::proto::onnx::GraphProto,
+    graph: &nxrt_loader::proto::onnx::GraphProto,
     source: &str,
     graph_outputs: &BTreeSet<&str>,
 ) -> BTreeSet<String> {
@@ -986,11 +985,8 @@ mod tests {
     fn verifier_signatures() -> BTreeMap<String, ComponentSignature> {
         let mut model_paths = BTreeMap::new();
         model_paths.insert("verifier".to_string(), verifier_model_path());
-        inspect_component_signatures(
-            &model_paths,
-            &onnx_runtime_loader::OnnxLoadLimits::default(),
-        )
-        .expect("verifier fixture should inspect")
+        inspect_component_signatures(&model_paths, &nxrt_loader::OnnxLoadLimits::default())
+            .expect("verifier fixture should inspect")
     }
 
     /// Build a chained-proposer speculative contract whose folded-carry

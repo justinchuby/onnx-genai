@@ -8,8 +8,8 @@ use crate::models::dense::{
 };
 use crate::nn::{Routing, SelectedNormalization};
 use crate::{MobiusError, Result};
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{GgufIndex, GgufMetadataValue as M};
+use nxrt_ir::DataType;
+use nxrt_loader::{GgufIndex, GgufMetadataValue as M};
 use std::collections::BTreeMap;
 fn invalid(field: &str, reason: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!("GGUF dense field {field:?}: {reason}"))
@@ -533,8 +533,8 @@ pub(super) fn resolve_dense(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_runtime_ir::{Attribute, Dim, WeightRef};
-    use onnx_runtime_loader::{GgufTensorMetadata, KeyedTensorMetadata};
+    use nxrt_ir::{Attribute, Dim, WeightRef};
+    use nxrt_loader::{GgufTensorMetadata, KeyedTensorMetadata};
     fn fixture(tied: bool, biases: bool) -> GgufIndex<'static> {
         let mut tensors = BTreeMap::new();
         let mut add = |name: &str, shape: &[usize]| {

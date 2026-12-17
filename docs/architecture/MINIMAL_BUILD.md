@@ -24,7 +24,7 @@ sequence.
   coarse Cargo features for KV-cache implementations, constraint engines,
   samplers, and model formats. It does **not** define per-operator selection.
 - The native CPU EP declares its kernel modules and builds one
-  [`OpRegistry`](../../crates/onnx-runtime-ep-cpu/src/kernels/mod.rs) in
+  [`OpRegistry`](../../crates/nxrt-ep-cpu/src/kernels/mod.rs) in
   `build_cpu_registry()`. It currently covers approximately 113 operators (112
   unique names and 114 domain/name keys). The kernel modules and registration
   statements were previously compiled unconditionally.

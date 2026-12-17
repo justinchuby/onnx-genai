@@ -15,8 +15,8 @@ use crate::{
         ShortConvInputs, SlidingWindowMask, split_last,
     },
 };
+use nxrt_ir::DataType;
 use nxrt_metadata::{LoopStatePair, SequenceInputKind, StatePortRole};
-use onnx_runtime_ir::DataType;
 use std::collections::BTreeSet;
 
 pub(crate) struct Attention {
@@ -117,11 +117,8 @@ impl Attention {
                 "TensorScatter",
                 &[past.into(), upd.into(), write_start.into()],
                 &[
-                    ("axis", onnx_runtime_ir::Attribute::Int(2)),
-                    (
-                        "mode",
-                        onnx_runtime_ir::Attribute::String(b"linear".to_vec()),
-                    ),
+                    ("axis", nxrt_ir::Attribute::Int(2)),
+                    ("mode", nxrt_ir::Attribute::String(b"linear".to_vec())),
                 ],
             )
         };
@@ -143,7 +140,7 @@ impl Attention {
                 (&v_attn).into(),
                 fixed_mask.into(),
             ],
-            &[("is_causal", onnx_runtime_ir::Attribute::Int(0))],
+            &[("is_causal", nxrt_ir::Attribute::Int(0))],
         )?;
         let ctx = op.transpose(&ctx_4d, &[0, 2, 1, 3])?;
         let ctx = op.reshape_to(&ctx, &[0, 0, -1])?;
@@ -167,14 +164,11 @@ impl Attention {
             "Attention",
             &[(&p.query).into(), (&p.key).into(), (&p.value).into()],
             &[
-                ("is_causal", onnx_runtime_ir::Attribute::Int(0)),
-                (
-                    "q_num_heads",
-                    onnx_runtime_ir::Attribute::Int(self.heads as i64),
-                ),
+                ("is_causal", nxrt_ir::Attribute::Int(0)),
+                ("q_num_heads", nxrt_ir::Attribute::Int(self.heads as i64)),
                 (
                     "kv_num_heads",
-                    onnx_runtime_ir::Attribute::Int(self.kv_heads as i64),
+                    nxrt_ir::Attribute::Int(self.kv_heads as i64),
                 ),
             ],
         )?;
@@ -377,7 +371,7 @@ impl Lfm3 {
             let write_start = op.onnx(
                 "Gather",
                 &[(&positions).into(), Input::I64(0)],
-                &[("axis", onnx_runtime_ir::Attribute::Int(1))],
+                &[("axis", nxrt_ir::Attribute::Int(1))],
             )?;
             let cache_pos = op.onnx(
                 "Range",
@@ -474,7 +468,7 @@ impl Lfm3 {
                 op.onnx(
                     "Gather",
                     &[(&hidden).into(), indices.into()],
-                    &[("axis", onnx_runtime_ir::Attribute::Int(1))],
+                    &[("axis", nxrt_ir::Attribute::Int(1))],
                 )?
             } else {
                 hidden.clone()

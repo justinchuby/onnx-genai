@@ -350,7 +350,7 @@ const MARLIN_M_GT_1_VARIANTS: &[&str] = &[
 /// the machine-checkable form of "drive M>1 tiled-fallback count to zero", the
 /// prerequisite for the capture `segments -> 1` collapse.
 fn audit_marlin_coverage(dir: &Path, label: &str) -> anyhow::Result<()> {
-    use onnx_runtime_tracer::TraceVerbosity;
+    use nxrt_tracer::TraceVerbosity;
     use std::collections::BTreeMap;
 
     // SAFETY: ignored e2e test runs serially; no concurrent readers of the flag.
@@ -419,7 +419,7 @@ fn marlin_m_gt_1_coverage_audit_on_glm_4_9b_int4() -> anyhow::Result<()> {
     let Some(dir) = model_dir("GLM_4_9B_CUDA_E2E_DIR", GLM_DEFAULT_DIR) else {
         return Ok(());
     };
-    if let Err(error) = onnx_runtime_ep_cuda::CudaExecutionProvider::new(0) {
+    if let Err(error) = nxrt_ep_cuda::CudaExecutionProvider::new(0) {
         eprintln!("skipping Marlin M>1 coverage audit (glm): CUDA unavailable: {error}");
         return Ok(());
     }
@@ -432,7 +432,7 @@ fn marlin_m_gt_1_coverage_audit_on_qwen2_5_14b_int4() -> anyhow::Result<()> {
     let Some(dir) = model_dir("QWEN2_5_14B_CUDA_E2E_DIR", QWEN_DEFAULT_DIR) else {
         return Ok(());
     };
-    if let Err(error) = onnx_runtime_ep_cuda::CudaExecutionProvider::new(0) {
+    if let Err(error) = nxrt_ep_cuda::CudaExecutionProvider::new(0) {
         eprintln!("skipping Marlin M>1 coverage audit (qwen): CUDA unavailable: {error}");
         return Ok(());
     }
@@ -445,7 +445,7 @@ fn marlin_m_gt_1_matches_tiled_on_glm_4_9b_int4() -> anyhow::Result<()> {
     let Some(dir) = model_dir("GLM_4_9B_CUDA_E2E_DIR", GLM_DEFAULT_DIR) else {
         return Ok(());
     };
-    if let Err(error) = onnx_runtime_ep_cuda::CudaExecutionProvider::new(0) {
+    if let Err(error) = nxrt_ep_cuda::CudaExecutionProvider::new(0) {
         eprintln!("skipping Marlin M>1 e2e (glm): CUDA unavailable: {error}");
         return Ok(());
     }
@@ -458,7 +458,7 @@ fn marlin_m_gt_1_matches_tiled_on_qwen2_5_14b_int4() -> anyhow::Result<()> {
     let Some(dir) = model_dir("QWEN2_5_14B_CUDA_E2E_DIR", QWEN_DEFAULT_DIR) else {
         return Ok(());
     };
-    if let Err(error) = onnx_runtime_ep_cuda::CudaExecutionProvider::new(0) {
+    if let Err(error) = nxrt_ep_cuda::CudaExecutionProvider::new(0) {
         eprintln!("skipping Marlin M>1 e2e (qwen): CUDA unavailable: {error}");
         return Ok(());
     }

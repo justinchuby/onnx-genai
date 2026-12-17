@@ -1,7 +1,7 @@
 // Exercise the wire boundary on the original packed GGUF bindings. This
 // fixture changes only equivalent packed operators in the generated graph.
-pub fn encode_packed_ops(graph: &mut onnx_runtime_ir::Graph) -> (usize, usize, usize) {
-    use onnx_runtime_ir::{
+pub fn encode_packed_ops(graph: &mut nxrt_ir::Graph) -> (usize, usize, usize) {
+    use nxrt_ir::{
         Attribute, Dim, Node, ai_ggml,
         dequantize_packed::Format,
         gguf_functions::{VerifiedGgufOp, parse_verified},
@@ -103,7 +103,7 @@ pub fn encode_packed_ops(graph: &mut onnx_runtime_ir::Graph) -> (usize, usize, u
                         ("shape".into(), Attribute::Ints(spec.shape)),
                     ]);
                     let mut gather = Node::new(
-                        onnx_runtime_ir::NodeId(0),
+                        nxrt_ir::NodeId(0),
                         "Gather",
                         vec![Some(deq_val), Some(*ids)],
                         vec![*out],

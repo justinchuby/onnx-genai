@@ -14,7 +14,7 @@ use crate::{
     },
     nn::Activation,
 };
-use onnx_runtime_loader::{GgufIndex, GgufMetadataValue as M};
+use nxrt_loader::{GgufIndex, GgufMetadataValue as M};
 use std::collections::BTreeMap;
 const FACTS: &[&str] = &[
     "block_count",

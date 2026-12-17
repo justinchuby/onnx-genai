@@ -4,7 +4,7 @@ use crate::{
     MobiusError, Result,
     builder::{Input, Module, OpBuilder, Value},
 };
-use onnx_runtime_ir::{DataType, TensorData};
+use nxrt_ir::{DataType, TensorData};
 
 pub struct PositionBiasInputs {
     pub query_positions: Value,

@@ -106,20 +106,20 @@ fn managed_vmm_is_the_default_and_streams_over_budget() -> anyhow::Result<()> {
     let Some(dir) = model_dir() else {
         return Ok(());
     };
-    if let Err(error) = onnx_runtime_ep_cuda::CudaExecutionProvider::new(0) {
+    if let Err(error) = nxrt_ep_cuda::CudaExecutionProvider::new(0) {
         eprintln!("skipping managed VMM default e2e: CUDA unavailable: {error}");
         return Ok(());
     }
     unsafe {
         std::env::set_var("ONNX_GENAI_EP", "cuda");
-        std::env::remove_var(onnx_runtime_ep_api::offload::WEIGHT_OFFLOAD_ENV);
-        std::env::remove_var(onnx_runtime_ep_api::offload::WEIGHT_OFFLOAD_DEVICE_BYTES_ENV);
+        std::env::remove_var(nxrt_ep_api::offload::WEIGHT_OFFLOAD_ENV);
+        std::env::remove_var(nxrt_ep_api::offload::WEIGHT_OFFLOAD_DEVICE_BYTES_ENV);
         std::env::remove_var("ONNX_GENAI_LEGACY_ALLOCATOR");
         std::env::remove_var("ONNX_GENAI_DYNAMIC_KV_WEIGHT_LENDING");
     }
 
     // ---- A. Fitting model, managed default (no flag): FullResident, no paging.
-    onnx_runtime_ep_cuda::reset_global_offload_stats();
+    nxrt_ep_cuda::reset_global_offload_stats();
     let mut engine_a = match Engine::from_dir(&dir, config_for(ResourceLimit::Auto)) {
         Ok(engine) => engine,
         Err(error) if is_load_chain_metadata_gap(&error) => {
@@ -146,8 +146,8 @@ fn managed_vmm_is_the_default_and_streams_over_budget() -> anyhow::Result<()> {
     decode_one(&mut engine_a)?;
     let committed_a = engine_a
         .governor()
-        .leased_bytes_on(onnx_runtime_memory_api::Tier::Device);
-    let stats_a = onnx_runtime_ep_cuda::global_offload_stats();
+        .leased_bytes_on(nxrt_memory_api::Tier::Device);
+    let stats_a = nxrt_ep_cuda::global_offload_stats();
     assert_eq!(
         stats_a.page_ins, 0,
         "a fitting model must not page under the managed default: {stats_a:?}"
@@ -155,7 +155,7 @@ fn managed_vmm_is_the_default_and_streams_over_budget() -> anyhow::Result<()> {
     drop(engine_a);
 
     // ---- B. Synthesized over-budget: automatic weight streaming, managed ON.
-    onnx_runtime_ep_cuda::reset_global_offload_stats();
+    nxrt_ep_cuda::reset_global_offload_stats();
     let over_budget = Engine::from_dir(
         &dir,
         config_for(ResourceLimit::Bytes(TINY_DEVICE_BUDGET_BYTES)),
@@ -184,7 +184,7 @@ fn managed_vmm_is_the_default_and_streams_over_budget() -> anyhow::Result<()> {
             // before decode so the ceiling reflects the admitted residency.
             let committed = engine
                 .governor()
-                .leased_bytes_on(onnx_runtime_memory_api::Tier::Device);
+                .leased_bytes_on(nxrt_memory_api::Tier::Device);
             assert!(
                 committed <= TINY_DEVICE_BUDGET_BYTES + 2 * 1024 * 1024,
                 "committed device bytes {committed} exceed the {TINY_DEVICE_BUDGET_BYTES}-byte \
@@ -200,7 +200,7 @@ fn managed_vmm_is_the_default_and_streams_over_budget() -> anyhow::Result<()> {
                      the bounded committed bytes, and the page-ins are the proof): {error:#}"
                 ),
             };
-            let stats = onnx_runtime_ep_cuda::global_offload_stats();
+            let stats = nxrt_ep_cuda::global_offload_stats();
             assert!(
                 stats.page_ins > 0,
                 "over-budget streaming must page weights in, not sit resident: {stats:?}"
@@ -222,7 +222,7 @@ fn managed_vmm_is_the_default_and_streams_over_budget() -> anyhow::Result<()> {
             (
                 None,
                 0,
-                onnx_runtime_ep_cuda::global_offload_stats(),
+                nxrt_ep_cuda::global_offload_stats(),
                 format!("refused at load (no-spill: refuse, never spill): {message}"),
             )
         }
@@ -277,7 +277,7 @@ fn report(
     committed_a: u64,
     plan_b: &Option<nxrt_engine::MemoryStrategyPlan>,
     committed_b: u64,
-    stats_b: &onnx_runtime_ep_api::offload::GlobalOffloadStats,
+    stats_b: &nxrt_ep_api::offload::GlobalOffloadStats,
     decode_note: &str,
     plan_c: &nxrt_engine::MemoryStrategyPlan,
     plan_d: &nxrt_engine::MemoryStrategyPlan,

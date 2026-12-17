@@ -4,7 +4,7 @@
 //! translation so complex arithmetic, linear algebra, views, movement, selection, and reductions
 //! keep the trailing `[real, imag]` lane intact without ad-hoc per-op special cases.
 
-use onnx_runtime_ir::{Attribute, DataType, ValueId};
+use nxrt_ir::{Attribute, DataType, ValueId};
 
 use crate::builder::{IrBuilder, ShapeElement};
 use crate::error::Result;
@@ -170,7 +170,7 @@ pub(crate) fn lift_real(
 ) -> Result<ValueId> {
     let lifted_shape = builder.known_shape(r).map(|sh| {
         let mut s = sh.to_vec();
-        s.push(onnx_runtime_ir::Dim::Static(2));
+        s.push(nxrt_ir::Dim::Static(2));
         s
     });
     let r_c = builder.cast(r, comp_dt);

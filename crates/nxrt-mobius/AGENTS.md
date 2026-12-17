@@ -10,4 +10,4 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Inference execution, decode loops, KV scheduling, EP kernels, or emitting `com.microsoft` ops (Rule 2).
 
 ## Dependency boundary
-- Model-graph builder/importer; production dependencies flow downward to `onnx-runtime-ir`, `onnx-runtime-loader`, `onnx-runtime-shape-inference`, and `nxrt-metadata`. Must not add production dependencies on `onnx-runtime-session` or EPs (`[dev-dependencies]` may use them for end-to-end tests).
+- Model-graph builder/importer; production dependencies flow downward to `nxrt-ir`, `nxrt-loader`, `nxrt-shape-inference`, and `nxrt-metadata`. Must not add production dependencies on `nxrt-session` or EPs (`[dev-dependencies]` may use them for end-to-end tests).

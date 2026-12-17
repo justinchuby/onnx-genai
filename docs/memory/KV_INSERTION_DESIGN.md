@@ -187,13 +187,13 @@ baked into the exported (Mobius/ORT-genai) model — NOT our EP kernels.** Evide
 
 **Our native EP attention kernels are already functional/pure — but not live for decode:**
 - CUDA `AttentionKernel` takes `(Q,K,V[,mask]) → 1 output`, contiguous 4-D only, f32-only,
-  no `past`/`present`, **no block table** (`crates/onnx-runtime-ep-cuda/src/kernels/attention.rs:219-340`).
+  no `past`/`present`, **no block table** (`crates/nxrt-ep-cuda/src/kernels/attention.rs:219-340`).
   It is "Phase-2a," and the fusion pass that would wire it into a decode graph is
   explicitly **not yet wired** (`attention.rs:232-234`; CUDA EP is MatMul-only Phase-2a
   per `provider.rs:2-3`). CUDA registers `com.microsoft::Attention` but **not**
-  `GroupQueryAttention` (`crates/onnx-runtime-ep-cuda/src/kernels/mod.rs:70, 138`).
+  `GroupQueryAttention` (`crates/nxrt-ep-cuda/src/kernels/mod.rs:70, 138`).
 - CPU `FusedAttention` is likewise pure SDPA `Softmax(QKᵀ·scale[+mask])·V`, `[Q,K,V,mask]`
-  in, one out, no cache (`crates/onnx-runtime-ep-cpu/src/kernels/fused_attention.rs:1-30`).
+  in, one out, no cache (`crates/nxrt-ep-cpu/src/kernels/fused_attention.rs:1-30`).
 
 **So we already have the two halves the proposal wants** — a manager that owns paged
 insertion, and functional attention kernels — but they are **not connected**, and the
@@ -373,10 +373,10 @@ This is the key rev-2 finding and it is **already implemented and live**:
 update (concat-past or external `TensorScatter`). — *Net-new EP work; portable but not
 covered today.***
 - Our EPs do **not** register standard-domain `Attention`. CUDA registers only
-  `OpKey::new("Attention", "com.microsoft", 1)` (`crates/onnx-runtime-ep-cuda/src/kernels/mod.rs:138`;
+  `OpKey::new("Attention", "com.microsoft", 1)` (`crates/nxrt-ep-cuda/src/kernels/mod.rs:138`;
   supported-op list at `mod.rs:69-70`) — the com.microsoft SDPA/GQA baseline, not
   `ai.onnx::Attention` v23/24. CPU registers `com.microsoft::FusedAttention`
-  (`crates/onnx-runtime-ep-cpu/src/kernels/mod.rs:208`), also contrib-domain SDPA.
+  (`crates/nxrt-ep-cpu/src/kernels/mod.rs:208`), also contrib-domain SDPA.
 - `TensorScatter` is **not implemented anywhere** in the KV crate or EPs (no
   `slot_mapping` / `block_table` / `scatter` primitive exists —
   `crates/nxrt-kv/src/*.rs` has none). So the external-update form is entirely
@@ -391,7 +391,7 @@ we own (the vLLM split). — *Net-new kernels, but the tiered-friendly endpoint.
 - This is exactly rev-1 §4.3(i) + §6 Path B. We already own **half**: a page table with
   allocate/free/COW/HOT-COLD tiering (`crates/nxrt-kv/src/page_table.rs`) and pure,
   cache-free attention math on both EPs (CUDA `AttentionKernel`,
-  `crates/onnx-runtime-ep-cuda/src/kernels/attention.rs:219-234`, explicitly "not-yet-wired
+  `crates/nxrt-ep-cuda/src/kernels/attention.rs:219-234`, explicitly "not-yet-wired
   fusion"; CPU `fused_attention.rs`). We own **neither** the device-resident scatter-write
   nor the block-table gather kernel — those are net-new (rev-1 §4.1 limitation: storage is
   host-`f32`, consumed via `materialize_sequence` contiguous copy,

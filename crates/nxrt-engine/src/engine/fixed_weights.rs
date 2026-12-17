@@ -3,32 +3,26 @@
 
 use std::{path::Path, sync::Arc};
 
-use onnx_runtime_ep_api::{resources::ResourceDomain, sources::ResourceMappingAdmission};
-use onnx_runtime_memory_api::DeviceKey;
-use onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission;
-use onnx_runtime_memory_governor::{MemoryGovernor, ProcessMemoryManager};
+use nxrt_ep_api::{resources::ResourceDomain, sources::ResourceMappingAdmission};
+use nxrt_memory_api::DeviceKey;
+use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
+use nxrt_memory_governor::{MemoryGovernor, ProcessMemoryManager};
 
 /// A best-effort planning result keeps the canonical store while predictions
 /// borrow its graph. Unsupported graph analysis remains nonfatal; external
 /// admission refusal is mandatory and can never fall back to an unfunded load.
 pub(super) struct CpuPlanningGraph {
-    loaded: Result<
-        (
-            onnx_runtime_ir::Graph,
-            Arc<onnx_runtime_loader::WeightStore>,
-        ),
-        onnx_runtime_loader::LoaderError,
-    >,
+    loaded: Result<(nxrt_ir::Graph, Arc<nxrt_loader::WeightStore>), nxrt_loader::LoaderError>,
 }
 impl CpuPlanningGraph {
     pub(super) fn load(
         path: &Path,
-        files: &[onnx_runtime_loader::KeyedWeightFile],
+        files: &[nxrt_loader::KeyedWeightFile],
         admission: Arc<dyn ExternalMappingAdmission>,
-        limits: &onnx_runtime_loader::OnnxLoadLimits,
-    ) -> Result<Self, onnx_runtime_loader::LoaderError> {
-        let loaded = onnx_runtime_loader::read_model_binary(path, limits).and_then(|bytes| {
-            onnx_runtime_loader::load_model_bytes_with_keyed_weights_filtered(
+        limits: &nxrt_loader::OnnxLoadLimits,
+    ) -> Result<Self, nxrt_loader::LoaderError> {
+        let loaded = nxrt_loader::read_model_binary(path, limits).and_then(|bytes| {
+            nxrt_loader::load_model_bytes_with_keyed_weights_filtered(
                 &bytes,
                 path.parent().unwrap_or_else(|| Path::new(".")),
                 files,
@@ -43,12 +37,12 @@ impl CpuPlanningGraph {
     /// Resolve a programmatically built graph against its original admitted
     /// containers without publishing or reopening an ONNX artifact.
     pub(super) fn from_keyed_graph(
-        graph: onnx_runtime_ir::Graph,
-        files: &[onnx_runtime_loader::KeyedWeightFile],
+        graph: nxrt_ir::Graph,
+        files: &[nxrt_loader::KeyedWeightFile],
         admission: Arc<dyn ExternalMappingAdmission>,
-        limits: &onnx_runtime_loader::OnnxLoadLimits,
-    ) -> Result<Self, onnx_runtime_loader::LoaderError> {
-        Self::from_loaded(onnx_runtime_loader::bind_graph_keyed_weights(
+        limits: &nxrt_loader::OnnxLoadLimits,
+    ) -> Result<Self, nxrt_loader::LoaderError> {
+        Self::from_loaded(nxrt_loader::bind_graph_keyed_weights(
             graph,
             files,
             Some(admission),
@@ -57,27 +51,19 @@ impl CpuPlanningGraph {
     }
 
     fn from_loaded(
-        loaded: Result<
-            (
-                onnx_runtime_ir::Graph,
-                Arc<onnx_runtime_loader::WeightStore>,
-            ),
-            onnx_runtime_loader::LoaderError,
-        >,
-    ) -> Result<Self, onnx_runtime_loader::LoaderError> {
+        loaded: Result<(nxrt_ir::Graph, Arc<nxrt_loader::WeightStore>), nxrt_loader::LoaderError>,
+    ) -> Result<Self, nxrt_loader::LoaderError> {
         match loaded {
             Err(
-                error @ (onnx_runtime_loader::LoaderError::LoadLimit { .. }
-                | onnx_runtime_loader::LoaderError::ExternalMappingAdmission { .. }
-                | onnx_runtime_loader::LoaderError::OpenedSourceValidation { .. }
-                | onnx_runtime_loader::LoaderError::OpenedSourceControl { .. }),
+                error @ (nxrt_loader::LoaderError::LoadLimit { .. }
+                | nxrt_loader::LoaderError::ExternalMappingAdmission { .. }
+                | nxrt_loader::LoaderError::OpenedSourceValidation { .. }
+                | nxrt_loader::LoaderError::OpenedSourceControl { .. }),
             ) => Err(error),
             loaded => Ok(Self { loaded }),
         }
     }
-    pub(super) fn graph(
-        &self,
-    ) -> Result<&onnx_runtime_ir::Graph, &onnx_runtime_loader::LoaderError> {
+    pub(super) fn graph(&self) -> Result<&nxrt_ir::Graph, &nxrt_loader::LoaderError> {
         self.loaded.as_ref().map(|(graph, _weights)| graph)
     }
 }
@@ -119,13 +105,13 @@ impl NativeHostSources {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_runtime_loader::WeightStore;
-    use onnx_runtime_memory_api::Tier;
-    use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryLimits};
+    use nxrt_loader::WeightStore;
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryLimits};
 
     #[test]
     fn cpu_planning_retains_real_graph_error_for_final_ep_validation() -> anyhow::Result<()> {
-        use onnx_runtime_loader::proto::onnx;
+        use nxrt_loader::proto::onnx;
         use prost::Message;
         let root = tempfile::tempdir()?;
         let input = onnx::ValueInfoProto {
@@ -175,13 +161,12 @@ mod tests {
         };
         let path = root.path().join("model.onnx");
         std::fs::write(&path, model.encode_to_vec())?;
-        let baseline =
-            onnx_runtime_loader::load_model(&path, &onnx_runtime_loader::OnnxLoadLimits::default())
-                .expect_err("canonical loader must reject missing node domain import");
+        let baseline = nxrt_loader::load_model(&path, &nxrt_loader::OnnxLoadLimits::default())
+            .expect_err("canonical loader must reject missing node domain import");
         assert!(
             matches!(
                 &baseline,
-                onnx_runtime_loader::LoaderError::MissingOpsetImport { .. }
+                nxrt_loader::LoaderError::MissingOpsetImport { .. }
             ),
             "{baseline}"
         );
@@ -196,12 +181,12 @@ mod tests {
             &path,
             &[],
             NativeHostSources::new(&manager, books.clone())?.mapping_admission(),
-            &onnx_runtime_loader::OnnxLoadLimits::default(),
+            &nxrt_loader::OnnxLoadLimits::default(),
         )?;
         assert!(
             matches!(
                 planning.graph(),
-                Err(onnx_runtime_loader::LoaderError::MissingOpsetImport { .. })
+                Err(nxrt_loader::LoaderError::MissingOpsetImport { .. })
             ),
             "ordinary planning failure must remain evidence for final EP validation, not become a new early refusal"
         );
@@ -234,7 +219,7 @@ mod tests {
         let error = store.map_external(&path).unwrap_err();
         assert!(matches!(
             error,
-            onnx_runtime_loader::LoaderError::ExternalMappingAdmission { .. }
+            nxrt_loader::LoaderError::ExternalMappingAdmission { .. }
         ));
         assert_eq!(governor.used(Tier::Host), 0);
         assert_eq!(manager.process_used(Tier::Host), 0);
@@ -261,11 +246,11 @@ mod tests {
 #[cfg(test)]
 mod worker_tests {
     use super::*;
-    use onnx_runtime_ep_cpu::{CpuExecutionProvider, CpuMemoryResources, DerivedWeightMemory};
-    use onnx_runtime_loader::proto::onnx;
-    use onnx_runtime_memory_api::Tier;
-    use onnx_runtime_memory_governor::{HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor};
-    use onnx_runtime_session::{InferenceSession, Tensor};
+    use nxrt_ep_cpu::{CpuExecutionProvider, CpuMemoryResources, DerivedWeightMemory};
+    use nxrt_loader::proto::onnx;
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::{HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor};
+    use nxrt_session::{InferenceSession, Tensor};
     use prost::Message;
 
     #[test]

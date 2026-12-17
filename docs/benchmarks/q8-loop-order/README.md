@@ -16,7 +16,7 @@ Use that snapshot and the recorded source hashes for measurement reproduction.
 The production base is
 [`bb8ec2e`](https://github.com/justinchuby/nxrt/commit/bb8ec2e887ba7f7e13296236c698e329cba94f7a).
 The only change to the production module is a `cfg(test)` study declaration.
-The [study module](../../../crates/onnx-runtime-ep-cpu/src/kernels/packed_projection/loop_order_study.rs)
+The [study module](../../../crates/nxrt-ep-cpu/src/kernels/packed_projection/loop_order_study.rs)
 contains the candidate. Its recipe matches the production one except that it
 visits feature/block/row instead of feature/row/block, explicitly clears each
 feature's accumulators, and adds bias once after all blocks. Each row retains

@@ -1,10 +1,10 @@
 //! Real original public headers only; never truncate/synthesize model weights.
 //! Config fixtures are explicitly DERIVED from pinned Google source facts and
 //! matching original header geometry, not claimed downloaded HF config files.
+use nxrt_ir::DataType;
+use nxrt_loader::{AdmittedWeightSource, OpenedWeightSource};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_mobius::gguf::{self, BuildOptions, CompanionModelConfig};
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{AdmittedWeightSource, OpenedWeightSource};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use std::{path::Path, sync::Arc};
 #[derive(Debug)]
 struct HeaderAdmission;
@@ -61,7 +61,7 @@ fn gemma2_real_9b_27b_headers_require_matching_companion_and_construct_bounded_g
         assert_eq!(digest(&source), header_sha);
         // The exact HTTP response and saved file END at the first payload offset.
         // The real full object length is used only for original directory bounds.
-        let mut index = onnx_runtime_loader::gguf_index(source.bytes(), full_bytes).unwrap();
+        let mut index = nxrt_loader::gguf_index(source.bytes(), full_bytes).unwrap();
         assert_eq!(index.tensors.len(), tensors);
         assert!(!index.metadata.contains_key("gemma2.attention.scale"));
         assert!(
@@ -132,7 +132,7 @@ fn gemma2_real_9b_27b_headers_require_matching_companion_and_construct_bounded_g
         );
         index.metadata.insert(
             "gemma2.attention.scale",
-            onnx_runtime_loader::GgufMetadataValue::Float32(0.5),
+            nxrt_loader::GgufMetadataValue::Float32(0.5),
         );
         assert!(
             gguf::inspect_headers(&index, options, Some(&config))

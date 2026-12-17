@@ -1,10 +1,10 @@
 //! Literal gated-delta equations vs real Native standard-op execution.
+use nxrt_ir::DataType;
 use nxrt_mobius::{
     builder::{GraphBuilder, Limits, Module},
     nn::{GatedDeltaConfig, GatedDeltaCore, GatedDeltaInputs},
 };
-use onnx_runtime_ir::DataType;
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 const HK: usize = 2;
 const HV: usize = 4;
 const DK: usize = 3;

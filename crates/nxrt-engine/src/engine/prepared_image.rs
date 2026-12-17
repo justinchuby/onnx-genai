@@ -2,9 +2,9 @@
 use super::prepared_import::PreparedImport;
 use super::*;
 use crate::pipeline::{NativeComponentGraph, PreparedWorkflow};
+use nxrt_ir::graph_io::GraphTensorInfo;
 use nxrt_metadata::*;
 use nxrt_mobius::models::embedding;
-use onnx_runtime_ir::graph_io::GraphTensorInfo;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -39,7 +39,7 @@ pub(super) fn contract(port: &GraphTensorInfo, request: bool) -> anyhow::Result<
 }
 
 pub(super) fn component(
-    graph: &onnx_runtime_ir::Graph,
+    graph: &nxrt_ir::Graph,
     purpose: &str,
     request_aligned_ports: &[&str],
 ) -> anyhow::Result<WorkflowComponent> {
@@ -47,7 +47,7 @@ pub(super) fn component(
 }
 
 pub(super) fn graph_component(
-    graph: &onnx_runtime_ir::Graph,
+    graph: &nxrt_ir::Graph,
     purpose: Option<&str>,
     request_aligned_ports: &[&str],
 ) -> anyhow::Result<WorkflowComponent> {
@@ -146,7 +146,7 @@ pub(super) fn attach(
     imported: &mut PreparedImport,
     decoder: nxrt_mobius::gguf::BuiltModel,
     metadata_document: serde_json::Value,
-    group: &onnx_runtime_loader::AdmittedGgufGroup<'_>,
+    group: &nxrt_loader::AdmittedGgufGroup<'_>,
     config: &EngineConfig,
     control: &crate::ModelLoadControl,
 ) -> anyhow::Result<()> {
@@ -166,7 +166,7 @@ pub(super) fn attach_audio(
     imported: &mut PreparedImport,
     decoder: nxrt_mobius::gguf::BuiltModel,
     metadata_document: serde_json::Value,
-    group: &onnx_runtime_loader::AdmittedGgufGroup<'_>,
+    group: &nxrt_loader::AdmittedGgufGroup<'_>,
     config: &EngineConfig,
     control: &crate::ModelLoadControl,
 ) -> anyhow::Result<()> {
@@ -186,7 +186,7 @@ pub(super) fn attach_vision_and_audio(
     imported: &mut PreparedImport,
     decoder: nxrt_mobius::gguf::BuiltModel,
     metadata_document: serde_json::Value,
-    group: &onnx_runtime_loader::AdmittedGgufGroup<'_>,
+    group: &nxrt_loader::AdmittedGgufGroup<'_>,
     config: &EngineConfig,
     control: &crate::ModelLoadControl,
 ) -> anyhow::Result<()> {
@@ -267,7 +267,7 @@ fn attach_multimodal(
     imported: &mut PreparedImport,
     decoder: nxrt_mobius::gguf::BuiltModel,
     metadata_document: serde_json::Value,
-    group: &onnx_runtime_loader::AdmittedGgufGroup<'_>,
+    group: &nxrt_loader::AdmittedGgufGroup<'_>,
     config: &EngineConfig,
     control: &crate::ModelLoadControl,
     enable_vision: bool,
@@ -1353,7 +1353,7 @@ mod task_contract_tests {
 
     #[test]
     fn batch_layout_follows_task_roles_instead_of_dimension_value() -> anyhow::Result<()> {
-        use onnx_runtime_ir::{DataType, Dim, Graph};
+        use nxrt_ir::{DataType, Dim, Graph};
         let mut graph = Graph::new();
         let batch = graph.intern_symbol("batch");
         let tokens = graph.intern_symbol("tokens");

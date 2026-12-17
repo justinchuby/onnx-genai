@@ -1,11 +1,9 @@
 //! Original plain F16/BF16 weights, independently of F32 KV cache storage.
+use nxrt_ir::{DataType, WeightRef};
+use nxrt_loader::{KeyedWeightFile, OnnxLoadLimits, OpenedWeightSource, bind_graph_keyed_weights};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_mobius::gguf::{self, BuildOptions};
-use onnx_runtime_ir::{DataType, WeightRef};
-use onnx_runtime_loader::{
-    KeyedWeightFile, OnnxLoadLimits, OpenedWeightSource, bind_graph_keyed_weights,
-};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -312,7 +310,7 @@ fn assert_plain(storage: Storage, qwen3: bool, tied: bool) {
         .admit_and_map(policy.clone(), || Ok(()))
         .unwrap();
     let index = source.gguf_index().unwrap();
-    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+    let admitted_group = nxrt_loader::AdmittedGgufGroup::from_sources(
         std::slice::from_ref(&source),
         1,
         source.bytes().len(),
@@ -417,15 +415,12 @@ fn assert_plain(storage: Storage, qwen3: bool, tied: bool) {
             model.graph.nodes().values().any(|n| {
                 n.op_type == "Cast"
                     && n.inputs().first() == Some(&Some(source))
-                    && matches!(
-                        n.attributes.get("to"),
-                        Some(onnx_runtime_ir::Attribute::Int(1))
-                    )
+                    && matches!(n.attributes.get("to"), Some(nxrt_ir::Attribute::Int(1)))
             })
         };
         let packaged_half_mulmat = |source| {
             model.graph.nodes().values().any(|n| {
-                n.domain() == onnx_runtime_ir::gguf_functions::DOMAIN
+                n.domain() == nxrt_ir::gguf_functions::DOMAIN
                     && n.op_type == "MulMat"
                     && n.inputs().get(1) == Some(&Some(source))
             })

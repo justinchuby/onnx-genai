@@ -71,8 +71,7 @@ fn generate(engine: &mut Engine) -> anyhow::Result<nxrt_engine::TokenIds> {
 
 fn assert_current_emission(dir: &Path) -> anyhow::Result<()> {
     let model = dir.join("model.onnx.textproto");
-    let graph =
-        onnx_runtime_loader::load_model(&model, &onnx_runtime_loader::OnnxLoadLimits::default())?;
+    let graph = nxrt_loader::load_model(&model, &nxrt_loader::OnnxLoadLimits::default())?;
     assert_eq!(
         graph
             .nodes()
@@ -132,7 +131,7 @@ fn deepseek_v2_tiny_native_cuda_matches_cpu_under_current_graph_policy() -> anyh
     let Some(dir) = fixture_dir() else {
         return Ok(());
     };
-    if let Err(error) = onnx_runtime_ep_cuda::CudaExecutionProvider::new(0) {
+    if let Err(error) = nxrt_ep_cuda::CudaExecutionProvider::new(0) {
         eprintln!("skipping DeepSeek-V2 tiny native CUDA golden lock: CUDA unavailable: {error}");
         return Ok(());
     }

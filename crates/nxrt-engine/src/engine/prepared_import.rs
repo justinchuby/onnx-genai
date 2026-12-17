@@ -36,7 +36,7 @@ pub(super) fn hash_gguf_shared_compiler_sources(hash: &mut sha2::Sha256) {
     for (label, bytes) in [
         (
             "ir/gguf_functions.rs",
-            include_bytes!("../../../onnx-runtime-ir/src/gguf_functions.rs").as_slice(),
+            include_bytes!("../../../nxrt-ir/src/gguf_functions.rs").as_slice(),
         ),
         (
             "model-io/gguf_vocabulary.rs",
@@ -123,7 +123,7 @@ impl PreparedModel {
                         .extension()
                         .and_then(|e| e.to_str())
                         .is_some_and(|e| e.eq_ignore_ascii_case("onnx"))
-                    && let Ok(props) = onnx_runtime_loader::read_model_metadata_props_with_prefix(
+                    && let Ok(props) = nxrt_loader::read_model_metadata_props_with_prefix(
                         &self.directory.model_path,
                         PREFIX,
                     )
@@ -142,7 +142,7 @@ impl PreparedModel {
     #[cfg(all(test, feature = "native-backend"))]
     pub(crate) fn admitted_gguf_sources_for_test(
         &self,
-    ) -> anyhow::Result<&[onnx_runtime_loader::AdmittedWeightSource]> {
+    ) -> anyhow::Result<&[nxrt_loader::AdmittedWeightSource]> {
         Ok(&self
             .import()
             .context("test requires a prepared bare GGUF source")?
@@ -179,7 +179,7 @@ impl PreparedModel {
             imported.effective_context,
         );
         let mut options = imported.build_options;
-        options.cache_dtype = onnx_runtime_ir::DataType::Float16;
+        options.cache_dtype = nxrt_ir::DataType::Float16;
         let (cpu, scope) = imported.planning.exclusive_cpu_resources()
             .context("admit exclusive fixed-capacity Host execution on the prepared source's memory authority")?;
         let decoder = crate::native_decode::FixedCapacityHostDecoder::open(
@@ -258,7 +258,7 @@ impl PreparedModel {
     }
     pub(super) fn metadata_hints(
         &self,
-        limits: &onnx_runtime_loader::OnnxLoadLimits,
+        limits: &nxrt_loader::OnnxLoadLimits,
     ) -> anyhow::Result<MetadataHints> {
         #[cfg(feature = "native-backend")]
         if let Some(imported) = &self.imported {
@@ -282,7 +282,7 @@ impl PreparedModel {
         &self,
         kv_inputs: &[String],
         kv_outputs: &[String],
-        limits: &onnx_runtime_loader::OnnxLoadLimits,
+        limits: &nxrt_loader::OnnxLoadLimits,
     ) -> anyhow::Result<nxrt_model_io::GraphIoMetadata> {
         match &self.imported {
             Some(imported) => Ok(nxrt_model_io::graph_io_from_ir(&imported.graph)?),
@@ -639,7 +639,7 @@ pub(crate) const QWEN4_DFLASH2_DEFAULT_TAPS: &[usize] = &[20, 24, 28, 32, 36];
 #[cfg(feature = "native-backend")]
 struct AdmittedConfig {
     selection: std::path::PathBuf,
-    source: onnx_runtime_loader::AdmittedWeightSource,
+    source: nxrt_loader::AdmittedWeightSource,
 }
 
 #[cfg(feature = "native-backend")]
@@ -648,14 +648,14 @@ pub(crate) struct PreparedImport {
     pub(super) metadata: InferenceMetadata,
     pub(super) tokenizer: Tokenizer,
     chat_template: Option<nxrt_model_io::ChatTemplate>,
-    pub(crate) sources: Vec<onnx_runtime_loader::AdmittedWeightSource>,
-    pub(crate) keyed_files: Vec<onnx_runtime_loader::KeyedWeightFile>,
+    pub(crate) sources: Vec<nxrt_loader::AdmittedWeightSource>,
+    pub(crate) keyed_files: Vec<nxrt_loader::KeyedWeightFile>,
     pub(super) planning: super::governor::HostPlanningDomain,
-    pub(super) mapping: Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission>,
+    pub(super) mapping: Arc<dyn nxrt_memory_api::source_mapping::ExternalMappingAdmission>,
     pub(crate) identity: [u8; 32],
     pub(super) adapter_product: Option<super::gguf_adapters::ImportedAdapterProduct>,
     pub(super) paired_workflow: Option<Arc<crate::pipeline::PreparedWorkflow>>,
-    pub(super) companion_sources: Vec<onnx_runtime_loader::AdmittedWeightSource>,
+    pub(super) companion_sources: Vec<nxrt_loader::AdmittedWeightSource>,
     // A semantic JSON source is not a weight file and never enters mmproj roles.
     config_sources: std::collections::BTreeMap<String, AdmittedConfig>,
     // Preserve the admitted request spelling alongside the canonical source.
@@ -669,13 +669,13 @@ pub(crate) struct PreparedImport {
     /// Ordered trunk layer indices actually exported in `hidden_tap_features`.
     pub(crate) exported_tap_layers: Vec<usize>,
     build_options: nxrt_mobius::gguf::BuildOptions,
-    onnx_load_limits: onnx_runtime_loader::OnnxLoadLimits,
+    onnx_load_limits: nxrt_loader::OnnxLoadLimits,
     // Placement is resolved once against the actual preparation options. A
     // later worker must not re-probe a changed environment or accelerator.
     pub(super) device: crate::NativeDecodeDevice,
     /// Source-preserving executable IR. Clones share constant payloads; the
     /// admitted GGUF capability supplies external initializers at session load.
-    pub(super) graph: onnx_runtime_ir::Graph,
+    pub(super) graph: nxrt_ir::Graph,
 }
 #[cfg(feature = "native-backend")]
 impl PreparedImport {
@@ -755,14 +755,14 @@ impl PreparedImport {
             .unwrap_or_default();
         let companion_group = selection_mmproj
             .map(|selection| {
-                let group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+                let group = nxrt_loader::AdmittedGgufGroup::from_sources(
                     &companion_sources,
                     policy.max_shards.get(),
                     policy.header_bytes.get(),
                     || {
                         control
                             .check(ModelLoadPhase::ResolveModel)
-                            .map_err(|e| Box::new(e) as onnx_runtime_loader::SourceCheckError)
+                            .map_err(|e| Box::new(e) as nxrt_loader::SourceCheckError)
                     },
                 )
                 .with_context(|| {
@@ -793,7 +793,7 @@ impl PreparedImport {
             let member = path
                 .file_name()
                 .context("explicit model configuration needs a regular file name")?;
-            let opened = onnx_runtime_loader::OpenedWeightSource::open_confined(
+            let opened = nxrt_loader::OpenedWeightSource::open_confined(
                 parent,
                 std::path::Path::new(member),
                 "gguf-source-config.json",
@@ -815,7 +815,7 @@ impl PreparedImport {
                 .admit_and_map(mapping.clone(), || {
                     control
                         .check(ModelLoadPhase::ResolveModel)
-                        .map_err(|error| Box::new(error) as onnx_runtime_loader::SourceCheckError)
+                        .map_err(|error| Box::new(error) as nxrt_loader::SourceCheckError)
                 })
                 .with_context(|| {
                     format!(
@@ -840,14 +840,14 @@ impl PreparedImport {
         }
         let sources =
             super::gguf_sources::admit(selection, &mapping, policy, control, "source.gguf")?;
-        let group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+        let group = nxrt_loader::AdmittedGgufGroup::from_sources(
             &sources,
             policy.max_shards.get(),
             policy.header_bytes.get(),
             || {
                 control
                     .check(ModelLoadPhase::ResolveModel)
-                    .map_err(|e| Box::new(e) as onnx_runtime_loader::SourceCheckError)
+                    .map_err(|e| Box::new(e) as nxrt_loader::SourceCheckError)
             },
         )?;
         super::gguf_sources::validate_source_order(selection, &group)?;
@@ -885,7 +885,7 @@ impl PreparedImport {
             index.metadata.get("tokenizer.chat_template.tool_use"),
         ) {
             (None, None) => None,
-            (Some(onnx_runtime_loader::GgufMetadataValue::String(template)), tool_use) => {
+            (Some(nxrt_loader::GgufMetadataValue::String(template)), tool_use) => {
                 let primary_eos = tokenizer_product.primary_eos_token_id;
                 ensure!(
                     primary_eos.is_some(),
@@ -900,7 +900,7 @@ impl PreparedImport {
                     *template, bos, eos,
                 );
                 if let Some(tool_val) = tool_use {
-                    let onnx_runtime_loader::GgufMetadataValue::String(tool_src) = tool_val else {
+                    let nxrt_loader::GgufMetadataValue::String(tool_src) = tool_val else {
                         anyhow::bail!(
                             "GGUF tokenizer.chat_template.tool_use must be STRING, got {tool_val:?}"
                         );
@@ -909,7 +909,7 @@ impl PreparedImport {
                 }
                 Some(tmpl)
             }
-            (None, Some(onnx_runtime_loader::GgufMetadataValue::String(tool_src))) => {
+            (None, Some(nxrt_loader::GgufMetadataValue::String(tool_src))) => {
                 let primary_eos = tokenizer_product.primary_eos_token_id;
                 ensure!(
                     primary_eos.is_some(),
@@ -946,10 +946,10 @@ impl PreparedImport {
             "bare GGUF import requires the F32 logical paged KV codec; select kv_cache_dtype=F32 and use gguf_import.kv_storage for explicit F32/F16/BF16/FP8 graph storage"
         );
         let dtype = match policy.kv_storage {
-            super::ImportedKvStorage::Float32 => onnx_runtime_ir::DataType::Float32,
-            super::ImportedKvStorage::Float16 => onnx_runtime_ir::DataType::Float16,
-            super::ImportedKvStorage::Bfloat16 => onnx_runtime_ir::DataType::BFloat16,
-            super::ImportedKvStorage::Float8E4M3Fn => onnx_runtime_ir::DataType::Float8E4M3FN,
+            super::ImportedKvStorage::Float32 => nxrt_ir::DataType::Float32,
+            super::ImportedKvStorage::Float16 => nxrt_ir::DataType::Float16,
+            super::ImportedKvStorage::Bfloat16 => nxrt_ir::DataType::BFloat16,
+            super::ImportedKvStorage::Float8E4M3Fn => nxrt_ir::DataType::Float8E4M3FN,
         };
         checkpoint(ModelLoadPhase::BuildGraph)?;
         let sequence_source = if config.mmproj.is_some() {
@@ -1188,32 +1188,31 @@ impl PreparedImport {
                         let cap = policy.header_bytes.get().min(16 * 1024 * 1024);
                         let mut buf = Vec::new();
                         let _ = file.take(cap as u64).read_to_end(&mut buf);
-                        if let Ok(hdr) = onnx_runtime_loader::gguf_index(&buf, file_len) {
+                        if let Ok(hdr) = nxrt_loader::gguf_index(&buf, file_len) {
                             for key in [
                                 "dflash.target_layers",
                                 "eagle3.target_layers",
                                 "eagle3.extract_layers",
                             ] {
-                                if let Some(onnx_runtime_loader::GgufMetadataValue::Array(arr)) =
+                                if let Some(nxrt_loader::GgufMetadataValue::Array(arr)) =
                                     hdr.metadata.get(key)
                                 {
                                     for item in arr.iter().flatten() {
-                                        let idx =
-                                            match item {
-                                                onnx_runtime_loader::GgufMetadataValue::Uint32(
-                                                    v,
-                                                ) => Some(v as usize),
-                                                onnx_runtime_loader::GgufMetadataValue::Uint64(
-                                                    v,
-                                                ) => usize::try_from(v).ok(),
-                                                onnx_runtime_loader::GgufMetadataValue::Int32(
-                                                    v,
-                                                ) if v >= 0 => Some(v as usize),
-                                                onnx_runtime_loader::GgufMetadataValue::Int64(
-                                                    v,
-                                                ) if v >= 0 => usize::try_from(v).ok(),
-                                                _ => None,
-                                            };
+                                        let idx = match item {
+                                            nxrt_loader::GgufMetadataValue::Uint32(v) => {
+                                                Some(v as usize)
+                                            }
+                                            nxrt_loader::GgufMetadataValue::Uint64(v) => {
+                                                usize::try_from(v).ok()
+                                            }
+                                            nxrt_loader::GgufMetadataValue::Int32(v) if v >= 0 => {
+                                                Some(v as usize)
+                                            }
+                                            nxrt_loader::GgufMetadataValue::Int64(v) if v >= 0 => {
+                                                usize::try_from(v).ok()
+                                            }
+                                            _ => None,
+                                        };
                                         if let Some(layer) = idx
                                             && layer < trunk_layers
                                             && !union_taps.contains(&layer)

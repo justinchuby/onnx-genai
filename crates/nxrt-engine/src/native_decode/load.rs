@@ -67,21 +67,19 @@ pub fn native_cuda_provider_construction_attempts() -> u64 {
 use crate::native_model_source::NativeModelSource;
 
 pub(crate) struct NativeDecodeLoadOptions<'a> {
-    pub(crate) onnx_load_limits: &'a onnx_runtime_loader::OnnxLoadLimits,
+    pub(crate) onnx_load_limits: &'a nxrt_loader::OnnxLoadLimits,
     pub(crate) state_scope: crate::ProcessorAllocationScope,
-    pub(crate) parameter_overlay_sources:
-        &'a [onnx_runtime_ir::parameter_overlay::ParameterSource],
+    pub(crate) parameter_overlay_sources: &'a [nxrt_ir::parameter_overlay::ParameterSource],
     pub(crate) external_mapping_admission:
-        Option<Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission>>,
-    pub(crate) keyed_weight_files: &'a [onnx_runtime_session::KeyedWeightFile],
-    pub(crate) cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources,
+        Option<Arc<dyn nxrt_memory_api::source_mapping::ExternalMappingAdmission>>,
+    pub(crate) keyed_weight_files: &'a [nxrt_session::KeyedWeightFile],
+    pub(crate) cpu_resources: nxrt_ep_cpu::CpuMemoryResources,
     #[cfg(feature = "native-cuda")]
-    pub(crate) cuda_offload_policy: Option<onnx_runtime_ep_api::offload::DeviceOffloadPolicy>,
+    pub(crate) cuda_offload_policy: Option<nxrt_ep_api::offload::DeviceOffloadPolicy>,
     #[cfg(feature = "native-cuda")]
-    pub(crate) cuda_memory_governor:
-        Arc<dyn onnx_runtime_memory_governor::MemoryGovernor + Send + Sync>,
+    pub(crate) cuda_memory_governor: Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync>,
     #[cfg(feature = "native-cuda")]
-    pub(crate) process_memory_manager: onnx_runtime_memory_governor::ProcessMemoryManager,
+    pub(crate) process_memory_manager: nxrt_memory_governor::ProcessMemoryManager,
     pub(crate) io: Option<&'a DecoderAbi>,
     pub(crate) metadata_max_len: Option<usize>,
     pub(crate) key_sequence_lengths_policy: crate::decode::KeySequenceLengthsPolicy,
@@ -94,12 +92,12 @@ pub(crate) struct NativeDecodeLoadOptions<'a> {
 #[cfg(feature = "native-cuda")]
 pub(super) struct CudaOwnerLoadRecipe {
     device: NativeDecodeDevice,
-    limits: onnx_runtime_loader::OnnxLoadLimits,
+    limits: nxrt_loader::OnnxLoadLimits,
     state_scope: crate::ProcessorAllocationScope,
-    cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources,
-    policy: onnx_runtime_ep_api::offload::DeviceOffloadPolicy,
-    governor: Arc<dyn onnx_runtime_memory_governor::MemoryGovernor + Send + Sync>,
-    manager: onnx_runtime_memory_governor::ProcessMemoryManager,
+    cpu_resources: nxrt_ep_cpu::CpuMemoryResources,
+    policy: nxrt_ep_api::offload::DeviceOffloadPolicy,
+    governor: Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync>,
+    manager: nxrt_memory_governor::ProcessMemoryManager,
     io: Option<DecoderAbi>,
     metadata_max_len: Option<usize>,
     key_sequence_lengths_policy: crate::decode::KeySequenceLengthsPolicy,
@@ -108,8 +106,8 @@ pub(super) struct CudaOwnerLoadRecipe {
 }
 
 #[cfg(feature = "native-cuda")]
-fn cuda_offload_policy_from_env() -> onnx_runtime_ep_api::offload::DeviceOffloadPolicy {
-    let mut policy = onnx_runtime_ep_api::offload::DeviceOffloadPolicy::from_env();
+fn cuda_offload_policy_from_env() -> nxrt_ep_api::offload::DeviceOffloadPolicy {
+    let mut policy = nxrt_ep_api::offload::DeviceOffloadPolicy::from_env();
     policy.dynamic_kv_weight_lending =
         nxrt_runtime_config::runtime_config().dynamic_kv_weight_lending;
     policy
@@ -261,7 +259,7 @@ fn resolve_io_metadata_from_model_path(
 
 pub(super) fn native_decoder_weight_files(
     path: &Path,
-) -> anyhow::Result<Vec<onnx_runtime_session::KeyedWeightFile>> {
+) -> anyhow::Result<Vec<nxrt_session::KeyedWeightFile>> {
     let metadata = resolve_io_metadata_from_model_path(path)?;
     let graph_weights = metadata
         .as_ref()
@@ -463,36 +461,30 @@ impl NativeDecodeSession {
             // already loaded BoundGraph keeps its graph/store identity and
             // selects no optimization instead. See the tracked follow-up on
             // `MAX_WEIGHT_FOLD_ELEMS` in
-            // `onnx-runtime-optimizer::constant_folding` for the tradeoff.
+            // `nxrt-optimizer::constant_folding` for the tradeoff.
             .option("optimization", optimization);
         let header_funding = options
             .state_scope
             .host_resource_funding()
             .context("prepare governed Host storage for Native sibling executor headers")?;
-        builder = builder.sibling_executor_storage(
-            onnx_runtime_session::SiblingStoragePolicy::HostFunding(
-                onnx_runtime_session::HostExecutorFunding::new(header_funding)
+        builder =
+            builder.sibling_executor_storage(nxrt_session::SiblingStoragePolicy::HostFunding(
+                nxrt_session::HostExecutorFunding::new(header_funding)
                     .context("validate actual Host funding for Native sibling executor headers")?,
-            ),
-        );
+            ));
         if let Some(admission) = options.external_mapping_admission {
             builder = builder.external_weight_mapping_admission(admission);
         }
         let host = Arc::new(
-            onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(
-                options.cpu_resources,
-            )
-            .context("initialize session CPU execution provider and fallback resources")?,
+            nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(options.cpu_resources)
+                .context("initialize session CPU execution provider and fallback resources")?,
         );
-        let cpu: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = host.clone();
+        let cpu: Arc<dyn nxrt_ep_api::ExecutionProvider> = host.clone();
         builder = builder.cpu_fallback_provider(Arc::clone(&cpu));
         if device == NativeDecodeDevice::Cpu {
             if let Some(domain) = cpu.resource_domain() {
                 builder = builder.execution_resources(Arc::new(
-                    onnx_runtime_ep_api::resources::ExecutionResources::new(
-                        domain.clone(),
-                        vec![],
-                    )?,
+                    nxrt_ep_api::resources::ExecutionResources::new(domain.clone(), vec![])?,
                 ));
             }
             builder = builder.execution_provider(Arc::clone(&cpu));
@@ -512,7 +504,7 @@ impl NativeDecodeSession {
             let policy = options
                 .cuda_offload_policy
                 .unwrap_or_else(cuda_offload_policy_from_env);
-            let ep = onnx_runtime_ep_cuda::CudaExecutionProvider::
+            let ep = nxrt_ep_cuda::CudaExecutionProvider::
                 initialized_with_offload_policy_governor_and_manager(
                     index.unwrap_or(0),
                     policy,
@@ -523,20 +515,17 @@ impl NativeDecodeSession {
             builder = builder.execution_provider(Arc::new(ep));
         }
         let mut shared_state_allocator = None;
-        let mut plugin_ep: Option<Arc<dyn onnx_runtime_ep_api::ExecutionProvider>> = None;
+        let mut plugin_ep: Option<Arc<dyn nxrt_ep_api::ExecutionProvider>> = None;
         let resident_provider = if let NativeDecodeDevice::TrustedDevicePlugin(config) = &device {
             anyhow::ensure!(
                 options.io.is_some(),
                 "trusted Device decoder requires authored decoder I/O and recurrent state metadata"
             );
             let provider = Arc::new(
-                onnx_runtime_session::PluginExecutionProvider::new(
-                    config.clone(),
-                    Arc::clone(&cpu),
-                )?
-                .with_fusion_min_net_score(
-                    nxrt_runtime_config::runtime_config().plugin_fusion_min_net_score,
-                ),
+                nxrt_session::PluginExecutionProvider::new(config.clone(), Arc::clone(&cpu))?
+                    .with_fusion_min_net_score(
+                        nxrt_runtime_config::runtime_config().plugin_fusion_min_net_score,
+                    ),
             );
             builder = builder.execution_provider(provider.clone());
             Some((provider, config.spec().profile().uses_symbolic_geometry()))
@@ -575,7 +564,7 @@ impl NativeDecodeSession {
             for (port, axis, extent) in dimension_overrides {
                 builder = builder.dimension_override(port, axis, extent);
             }
-            let ep_arc: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = Arc::new(ep);
+            let ep_arc: Arc<dyn nxrt_ep_api::ExecutionProvider> = Arc::new(ep);
             plugin_ep = Some(Arc::clone(&ep_arc));
             builder = builder.execution_provider(ep_arc);
         }
@@ -785,15 +774,15 @@ impl NativeDecodeSession {
         options: NativeDecodeCudaOptions,
         io: Option<&DecoderAbi>,
         #[cfg(feature = "native-cuda")] cuda_governor: Option<
-            Arc<dyn onnx_runtime_memory_governor::MemoryGovernor + Send + Sync>,
+            Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync>,
         >,
         #[cfg(not(feature = "native-cuda"))] _cuda_governor: Option<()>,
         #[cfg(feature = "native-cuda")] cuda_manager: Option<
-            onnx_runtime_memory_governor::ProcessMemoryManager,
+            nxrt_memory_governor::ProcessMemoryManager,
         >,
         #[cfg(not(feature = "native-cuda"))] _cuda_manager: Option<()>,
         #[cfg(feature = "native-cuda")] cuda_offload_policy: Option<
-            onnx_runtime_ep_api::offload::DeviceOffloadPolicy,
+            nxrt_ep_api::offload::DeviceOffloadPolicy,
         >,
         #[cfg(not(feature = "native-cuda"))] _cuda_offload_policy: Option<()>,
     ) -> anyhow::Result<Self> {
@@ -836,20 +825,15 @@ impl NativeDecodeSession {
             builder = builder.keyed_weight_file(file);
         }
         let host = Arc::new(
-            onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(
-                Default::default(),
-            )
-            .context("initialize standalone CPU execution provider and fallback")?,
+            nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(Default::default())
+                .context("initialize standalone CPU execution provider and fallback")?,
         );
-        let cpu: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = host.clone();
+        let cpu: Arc<dyn nxrt_ep_api::ExecutionProvider> = host.clone();
         builder = builder.cpu_fallback_provider(Arc::clone(&cpu));
         if device == NativeDecodeDevice::Cpu {
             if let Some(domain) = cpu.resource_domain() {
                 builder = builder.execution_resources(Arc::new(
-                    onnx_runtime_ep_api::resources::ExecutionResources::new(
-                        domain.clone(),
-                        vec![],
-                    )?,
+                    nxrt_ep_api::resources::ExecutionResources::new(domain.clone(), vec![])?,
                 ));
             }
             builder = builder.execution_provider(Arc::clone(&cpu));
@@ -868,14 +852,14 @@ impl NativeDecodeSession {
         if let (NativeDecodeDevice::Cuda { index }, Some(governor)) = (&device, cuda_governor) {
             let policy = cuda_offload_policy.unwrap_or_else(cuda_offload_policy_from_env);
             let ep = match cuda_manager {
-                Some(manager) => onnx_runtime_ep_cuda::CudaExecutionProvider::
+                Some(manager) => nxrt_ep_cuda::CudaExecutionProvider::
                     initialized_with_offload_policy_governor_and_manager(
                         index.unwrap_or(0),
                         policy,
                         governor,
                         manager,
                     ),
-                None => onnx_runtime_ep_cuda::CudaExecutionProvider::
+                None => nxrt_ep_cuda::CudaExecutionProvider::
                     initialized_with_offload_policy_and_governor(
                         index.unwrap_or(0),
                         policy,
@@ -885,7 +869,7 @@ impl NativeDecodeSession {
             .context("initialize governed native CUDA execution provider")?;
             builder = builder.execution_provider(Arc::new(ep));
         }
-        let mut plugin_ep: Option<Arc<dyn onnx_runtime_ep_api::ExecutionProvider>> = None;
+        let mut plugin_ep: Option<Arc<dyn nxrt_ep_api::ExecutionProvider>> = None;
         let mut shared_state_allocator = None;
         if let NativeDecodeDevice::Plugin {
             library,
@@ -919,7 +903,7 @@ impl NativeDecodeSession {
             for (port, axis, extent) in dimension_overrides {
                 builder = builder.dimension_override(port, axis, extent);
             }
-            let ep_arc: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = Arc::new(ep);
+            let ep_arc: Arc<dyn nxrt_ep_api::ExecutionProvider> = Arc::new(ep);
             plugin_ep = Some(Arc::clone(&ep_arc));
             builder = builder.execution_provider(ep_arc);
         }
@@ -1001,20 +985,19 @@ impl NativeDecodeSession {
     /// dense-only decoders retain their existing shape-inference path rather
     /// than acquiring guessed token/position bindings.
     fn derive_fallback_io(session: &InferenceSession) -> Option<DecoderAbi> {
-        let to_graph_tensor =
-            |meta: &onnx_runtime_session::IoMeta| onnx_runtime_ir::graph_io::GraphTensorInfo {
-                name: meta.name.clone(),
-                dtype: crate::engine::ir_dtype_name(meta.dtype).to_owned(),
-                dimensions: meta
-                    .shape
-                    .iter()
-                    .map(|dim| match dim {
-                        Dim::Static(value) => Some(*value),
-                        Dim::Symbolic(_) => None,
-                    })
-                    .collect(),
-            };
-        let graph = onnx_runtime_ir::graph_io::ModelGraphInfo {
+        let to_graph_tensor = |meta: &nxrt_session::IoMeta| nxrt_ir::graph_io::GraphTensorInfo {
+            name: meta.name.clone(),
+            dtype: crate::engine::ir_dtype_name(meta.dtype).to_owned(),
+            dimensions: meta
+                .shape
+                .iter()
+                .map(|dim| match dim {
+                    Dim::Static(value) => Some(*value),
+                    Dim::Symbolic(_) => None,
+                })
+                .collect(),
+        };
+        let graph = nxrt_ir::graph_io::ModelGraphInfo {
             inputs: session.inputs().iter().map(to_graph_tensor).collect(),
             outputs: session.outputs().iter().map(to_graph_tensor).collect(),
         };
@@ -1041,9 +1024,9 @@ impl NativeDecodeSession {
         io: Option<&DecoderAbi>,
         state_scope: Option<crate::ProcessorAllocationScope>,
         shared_state_allocator: Option<
-            Arc<onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>,
+            Arc<nxrt_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>,
         >,
-        plugin_ep: Option<Arc<dyn onnx_runtime_ep_api::ExecutionProvider>>,
+        plugin_ep: Option<Arc<dyn nxrt_ep_api::ExecutionProvider>>,
     ) -> anyhow::Result<Self> {
         // Auto-derive a decoder I/O spec from the graph ports when the model
         // package declares none. Declared `io` always wins; this fallback is
@@ -1503,9 +1486,9 @@ impl NativeDecodeSession {
             // with graph capture; when the CUDA EP isn't compiled in there is no
             // pager, so offload is unconditionally off here.
             #[cfg(feature = "native-cuda")]
-            let weight_offload_enabled = cuda_options.weight_offload_enabled.unwrap_or_else(|| {
-                onnx_runtime_ep_api::offload::DeviceOffloadPolicy::from_env().enabled
-            });
+            let weight_offload_enabled = cuda_options
+                .weight_offload_enabled
+                .unwrap_or_else(|| nxrt_ep_api::offload::DeviceOffloadPolicy::from_env().enabled);
             #[cfg(not(feature = "native-cuda"))]
             let weight_offload_enabled = false;
             // Issue #716: offload no longer forces capture OFF when it runs on
@@ -1648,8 +1631,7 @@ impl NativeDecodeSession {
             let mut saw_attention = false;
             let mut all_sparse = true;
             for node in session.graph().nodes().values() {
-                let Some(body) = onnx_runtime_session::plugin_interop::plugin_shape_graph(node)
-                else {
+                let Some(body) = nxrt_session::plugin_interop::plugin_shape_graph(node) else {
                     continue;
                 };
                 for attn in body.nodes().values() {

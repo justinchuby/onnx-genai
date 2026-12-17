@@ -6,7 +6,7 @@ use crate::{
     Result,
     models::depthformer::{BuiltDepthformer, Depthformer},
 };
-use onnx_runtime_loader::{AdmittedGgufGroup, GgufMetadataValue as M};
+use nxrt_loader::{AdmittedGgufGroup, GgufMetadataValue as M};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy)]

@@ -1,7 +1,7 @@
 # An EP must be fast on its own
 
 **Principle:** an execution provider's performance must not depend on the host
-having set up something the EP does not own. If lifting `onnx-runtime-ep-cpu` out
+having set up something the EP does not own. If lifting `nxrt-ep-cpu` out
 of this repo and driving it from a third-party runtime produces the slow path,
 the EP is not substitutable, whatever its API surface says.
 
@@ -12,7 +12,7 @@ inside one embedder has not been lifted out; it has been *copied* out.
 
 ## The failure we found (#1138)
 
-`onnx-runtime-ep-cpu` selects its fast dispatch from `IN_SPMD_SCOPE`, a
+`nxrt-ep-cpu` selects its fast dispatch from `IN_SPMD_SCOPE`, a
 **thread-local the caller sets**. `parallel_output_rows`
 (`kernels/matmul_nbits.rs`) dispatches onto resident SPMD workers when that flag
 is set, and otherwise does a fresh Rayon fork-join on every call.
@@ -44,7 +44,7 @@ host **passes one in**, explicitly, as part of the load contract:
 
 ```rust
 NativeDecodeLoadOptions {
-    cuda_memory_governor: Arc<dyn onnx_runtime_memory_governor::MemoryGovernor + Send + Sync>,
+    cuda_memory_governor: Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync>,
     ...
 }
 ```

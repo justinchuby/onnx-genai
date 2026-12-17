@@ -1,10 +1,10 @@
 //! Same original GGUF bytes as the actually executed Python Mobius/NumPy oracle.
 //! All inputs and golden arrays are packaged locally; no env skip/download/ORT.
+use nxrt_ir::DataType;
+use nxrt_loader::{KeyedWeightFile, OpenedWeightSource};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_mobius::gguf::{self, BuildOptions};
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{KeyedWeightFile, OpenedWeightSource};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 #[derive(Debug)]
@@ -90,7 +90,7 @@ fn assert_same_python_source(
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
     assert_eq!(golden["source_sha256"].as_str().unwrap(), actual_digest);
-    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+    let admitted_group = nxrt_loader::AdmittedGgufGroup::from_sources(
         std::slice::from_ref(&source),
         1,
         source.bytes().len(),

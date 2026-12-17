@@ -11,7 +11,7 @@
 //! `native-backend` was off, which is how a CUDA-only CI job started failing on
 //! a type it never uses.
 
-pub use onnx_runtime_ep_api::abi::StrictDevicePluginSpec;
+pub use nxrt_ep_api::abi::StrictDevicePluginSpec;
 
 /// Explicit retained Host capacities for one native plugin session.
 ///
@@ -22,9 +22,9 @@ pub use onnx_runtime_ep_api::abi::StrictDevicePluginSpec;
 /// it does not share backing or create another memory budget.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NativePluginHostArenaCapacities {
-    pub weights: onnx_runtime_ep_api::CapacityRange,
-    pub session_workspace: onnx_runtime_ep_api::CapacityRange,
-    pub step_workspace: onnx_runtime_ep_api::CapacityRange,
+    pub weights: nxrt_ep_api::CapacityRange,
+    pub session_workspace: nxrt_ep_api::CapacityRange,
+    pub step_workspace: nxrt_ep_api::CapacityRange,
 }
 
 /// Host ownership supplied to a native plugin session.
@@ -52,14 +52,14 @@ pub enum NativeDecodeDevice {
         library: std::path::PathBuf,
         registration_name: Option<String>,
         /// Immutable options copied by the plugin factory before graph compilation.
-        session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
+        session_options: nxrt_ep_api::abi::PluginSessionOptions,
         provider_name: String,
         /// The device label understood by the selected plugin.
         device_label: String,
         /// Actual retained Host arenas are required for certified mapped source
         /// imports and bounded plugin scratch under this Engine's Host domain.
         host_arenas: NativePluginHostArenaCapacities,
-        cache: onnx_runtime_ep_api::ExpertCachePolicy,
+        cache: nxrt_ep_api::ExpertCachePolicy,
         /// Let the plugin claim non-expert graph partitions after sparse/routed
         /// normalization. False keeps graph execution on the CPU primary.
         offload_graph: bool,
@@ -68,7 +68,7 @@ pub enum NativeDecodeDevice {
         library: std::path::PathBuf,
         registration_name: Option<String>,
         /// Immutable options copied by the plugin factory before graph compilation.
-        session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
+        session_options: nxrt_ep_api::abi::PluginSessionOptions,
         provider_name: String,
         /// Require every executable node to be admitted by the selected plugin.
         require_full_graph: bool,
@@ -145,10 +145,10 @@ impl NativeDecodeDevice {
 #[cfg(feature = "native-backend")]
 pub(crate) fn hybrid_expert_execution_provider(
     device: &NativeDecodeDevice,
-    cpu: std::sync::Arc<onnx_runtime_ep_cpu::CpuExecutionProvider>,
+    cpu: std::sync::Arc<nxrt_ep_cpu::CpuExecutionProvider>,
 ) -> anyhow::Result<(
-    std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
-    std::sync::Arc<onnx_runtime_ep_api::resources::ExecutionResources>,
+    std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>,
+    std::sync::Arc<nxrt_ep_api::resources::ExecutionResources>,
 )> {
     use anyhow::Context;
     let NativeDecodeDevice::HybridExperts {
@@ -172,14 +172,14 @@ pub(crate) fn hybrid_expert_execution_provider(
     )?
         .context("hybrid expert placement requires actual plugin Host arenas and original mapped-source funding")?;
     let min_net_score = nxrt_runtime_config::runtime_config().plugin_fusion_min_net_score;
-    let target = onnx_runtime_session::PluginExecutionProvider::new(
-        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
+    let target = nxrt_session::PluginExecutionProvider::new(
+        nxrt_session::plugin_interop::NativePluginSpec::host(
             library.clone(),
             registration_name.clone(),
             provider_name.clone(),
             device_label.clone(),
             session_options.clone(),
-            onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive,
+            nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
         )?,
         cpu.clone(),
     )
@@ -188,19 +188,19 @@ pub(crate) fn hybrid_expert_execution_provider(
     let provider = cpu
         .fork_with_all_expert_body_provider(
             std::sync::Arc::new(target),
-            onnx_runtime_ep_api::ExpertPlacementPolicy::Cached(*cache),
+            nxrt_ep_api::ExpertPlacementPolicy::Cached(*cache),
         )
         .context("install target expert cache on the original CPU execution provider")?;
-    let provider: std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = if *offload_graph {
+    let provider: std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider> = if *offload_graph {
         std::sync::Arc::new(
-            onnx_runtime_session::PluginExecutionProvider::new(
-                onnx_runtime_session::plugin_interop::NativePluginSpec::host(
+            nxrt_session::PluginExecutionProvider::new(
+                nxrt_session::plugin_interop::NativePluginSpec::host(
                     library.clone(),
                     registration_name.clone(),
                     provider_name.clone(),
                     device_label.clone(),
                     session_options.clone(),
-                    onnx_runtime_session::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+                    nxrt_session::plugin_interop::HostPluginPlacement::AllowCpuFallback,
                 )?,
                 provider,
             )
@@ -241,11 +241,11 @@ pub(crate) fn validate_hybrid_expert_configuration(
     Ok(())
 }
 
-/// Build the explicit `onnx-runtime-session` runtime policy from `RuntimeConfig`.
+/// Build the explicit `nxrt-session` runtime policy from `RuntimeConfig`.
 #[cfg(feature = "native-backend")]
-pub(crate) fn session_runtime_policy() -> onnx_runtime_session::SessionRuntimePolicy {
+pub(crate) fn session_runtime_policy() -> nxrt_session::SessionRuntimePolicy {
     let config = nxrt_runtime_config::runtime_config();
-    onnx_runtime_session::SessionRuntimePolicy::default()
+    nxrt_session::SessionRuntimePolicy::default()
         .with_require_cuda(config.require_cuda)
         .with_log_growing_symbols(config.log_growing_symbols)
 }
@@ -258,13 +258,13 @@ pub(crate) fn plugin_execution_provider(
     registration_name: Option<String>,
     provider_name: String,
     require_full_graph: bool,
-    cpu: std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>,
-    session_options: onnx_runtime_ep_api::abi::PluginSessionOptions,
-) -> onnx_runtime_ep_api::Result<onnx_runtime_session::PluginExecutionProvider> {
-    use onnx_runtime_session::plugin_interop::HostPluginPlacement;
+    cpu: std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>,
+    session_options: nxrt_ep_api::abi::PluginSessionOptions,
+) -> nxrt_ep_api::Result<nxrt_session::PluginExecutionProvider> {
+    use nxrt_session::plugin_interop::HostPluginPlacement;
     let min_net_score = nxrt_runtime_config::runtime_config().plugin_fusion_min_net_score;
-    onnx_runtime_session::PluginExecutionProvider::new(
-        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
+    nxrt_session::PluginExecutionProvider::new(
+        nxrt_session::plugin_interop::NativePluginSpec::host(
             library,
             registration_name,
             provider_name.clone(),
@@ -283,13 +283,13 @@ pub(crate) fn plugin_execution_provider(
 
 #[cfg(feature = "native-backend")]
 pub(crate) fn plugin_host_funding(
-    cpu: &dyn onnx_runtime_ep_api::ExecutionProvider,
+    cpu: &dyn nxrt_ep_api::ExecutionProvider,
 ) -> anyhow::Result<(
-    &onnx_runtime_ep_api::resources::ResourceDomain,
-    onnx_runtime_ep_api::resources::ResourceFunding,
+    &nxrt_ep_api::resources::ResourceDomain,
+    nxrt_ep_api::resources::ResourceFunding,
 )> {
     use anyhow::Context;
-    use onnx_runtime_memory_api::DeviceKey;
+    use nxrt_memory_api::DeviceKey;
     let domain = cpu.resource_domain().context("native plugin Host resources require governed CPU Host resources; supply the Engine's actual Host resources or leave plugin_host_resources unset for unscoped execution")?;
     let funding = domain.funding(DeviceKey::HOST).context("native plugin Host resources require the same model domain's actual Host funding; register its original Host authority before loading")?;
     if let Some(proof) = cpu.host_payload_funding() {
@@ -306,12 +306,12 @@ pub(crate) fn plugin_host_funding(
 /// plugins interpret envelope presence as requiring their native scopes.
 #[cfg(feature = "native-backend")]
 pub(crate) fn prepare_plugin_host_resources(
-    cpu: &dyn onnx_runtime_ep_api::ExecutionProvider,
+    cpu: &dyn nxrt_ep_api::ExecutionProvider,
     library: &std::path::Path,
     selection: Option<NativePluginHostResources>,
-) -> anyhow::Result<Option<onnx_runtime_ep_api::resources::ExecutionResources>> {
+) -> anyhow::Result<Option<nxrt_ep_api::resources::ExecutionResources>> {
     use anyhow::Context;
-    use onnx_runtime_ep_api::{
+    use nxrt_ep_api::{
         abi::native_arena::NativeArenaFactory,
         resources::{ExecutionResources, ResourceClass},
     };
@@ -334,11 +334,11 @@ pub(crate) fn prepare_plugin_host_resources(
 #[cfg(all(test, feature = "native-backend"))]
 mod tests {
     use super::*;
-    use onnx_runtime_ep_cpu::{CpuExecutionProvider, CpuMemoryResources, backend::CpuBackend};
+    use nxrt_ep_cpu::{CpuExecutionProvider, CpuMemoryResources, backend::CpuBackend};
 
     #[test]
     fn native_plugin_requires_exclusive_claim_only_in_strict_mode() {
-        use onnx_runtime_ep_api::ExecutionProvider;
+        use nxrt_ep_api::ExecutionProvider;
         use std::sync::Arc;
 
         let cpu: Arc<dyn ExecutionProvider> = Arc::new(CpuExecutionProvider::new().unwrap());
@@ -376,9 +376,9 @@ mod tests {
             missing,
             Some(NativePluginHostResources::Arenas(
                 NativePluginHostArenaCapacities {
-                    weights: onnx_runtime_ep_api::CapacityRange::exact(64),
-                    session_workspace: onnx_runtime_ep_api::CapacityRange::exact(64),
-                    step_workspace: onnx_runtime_ep_api::CapacityRange::exact(64),
+                    weights: nxrt_ep_api::CapacityRange::exact(64),
+                    session_workspace: nxrt_ep_api::CapacityRange::exact(64),
+                    step_workspace: nxrt_ep_api::CapacityRange::exact(64),
                 },
             )),
         );
@@ -392,8 +392,8 @@ mod tests {
     }
     #[test]
     fn governed_plugin_reports_missing_native_factory_at_cold_preparation() {
-        use onnx_runtime_memory_api::DeviceKey;
-        use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+        use nxrt_memory_api::DeviceKey;
+        use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
         use std::sync::Arc;
         let manager = ProcessMemoryManager::new().unwrap();
         let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
@@ -402,7 +402,7 @@ mod tests {
             1024,
             0,
         )));
-        let memory = onnx_runtime_ep_cpu::CpuBufferMemory::governed(&manager, books).unwrap();
+        let memory = nxrt_ep_cpu::CpuBufferMemory::governed(&manager, books).unwrap();
         let cpu = CpuExecutionProvider::with_resources_and_backend(
             CpuMemoryResources::default()
                 .with_buffer_memory(memory)
@@ -424,9 +424,9 @@ mod tests {
             missing,
             Some(NativePluginHostResources::Arenas(
                 NativePluginHostArenaCapacities {
-                    weights: onnx_runtime_ep_api::CapacityRange::exact(64),
-                    session_workspace: onnx_runtime_ep_api::CapacityRange::exact(64),
-                    step_workspace: onnx_runtime_ep_api::CapacityRange::exact(64),
+                    weights: nxrt_ep_api::CapacityRange::exact(64),
+                    session_workspace: nxrt_ep_api::CapacityRange::exact(64),
+                    step_workspace: nxrt_ep_api::CapacityRange::exact(64),
                 },
             )),
         );

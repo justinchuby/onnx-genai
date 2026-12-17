@@ -36,7 +36,7 @@ token from the vocabulary`.
 ## Path confirmation
 
 The profiler was built with the bench crate's `mlas` feature, which forwards
-`nxrt-engine/mlas` and `onnx-runtime-ep-cpu/mlas`. ONNX inspection found
+`nxrt-engine/mlas` and `nxrt-ep-cpu/mlas`. ONNX inspection found
 121 `com.microsoft::MatMulNBits` nodes in Qwen, all `bits=4`,
 `block_size=32`, `accuracy_level=4`, with no `g_idx`. Therefore the baseline
 uses auto-detected SimdX86, while `NXRT_CPU_GEMM_BACKEND=mlas` satisfies the
@@ -176,7 +176,7 @@ NXRT_CPU_GEMM_BACKEND=mlas NXRT_SQNBIT_DECODE_MIN=0 ./target/release/profile_nat
 Historical flag notice: `NXRT_SQNBIT_DECODE_MIN` has been removed and is not implemented in the current tree. The preceding settings describe only the original experiment, not an active runtime API.
 
 # int4 hand-vs-MLAS crossover microbench
-cargo test -p onnx-runtime-ep-cpu --features mlas --release \
+cargo test -p nxrt-ep-cpu --features mlas --release \
   matmulnbits_mlas_perf -- --ignored --nocapture
 ```
 

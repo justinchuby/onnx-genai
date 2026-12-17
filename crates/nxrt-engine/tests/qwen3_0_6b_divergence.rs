@@ -37,7 +37,7 @@
 //! This is the same failure class locked for Phi-3.5-mini in
 //! `phi35_mini_divergence.rs`, whose model-independent kernel guard
 //! `int4_decode_preserves_f32_argmax_where_per_row_int8_activation_flips`
-//! (crate `onnx-runtime-ep-cpu`) catches the regression class in CI without a
+//! (crate `nxrt-ep-cpu`) catches the regression class in CI without a
 //! multi-GB model. This test additionally pins qwen3-0.6b's exact divergence
 //! step against the real model when it is available:
 //!

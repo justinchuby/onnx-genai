@@ -3,7 +3,7 @@ use crate::{
     MobiusError, Result,
     builder::{Input, Module, OpBuilder, Value},
 };
-use onnx_runtime_ir::Attribute;
+use nxrt_ir::Attribute;
 #[derive(Clone)]
 pub struct SlidingWindowMask {
     width: i64,
@@ -271,9 +271,10 @@ impl Module for PrefixWindowMask {
             ("query", &input.query_positions),
             ("key", &input.key_positions),
         ] {
-            if !op.type_info(value)?.is_some_and(|info| {
-                info.rank() == 1 && info.dtype == onnx_runtime_ir::DataType::Int64
-            }) {
+            if !op
+                .type_info(value)?
+                .is_some_and(|info| info.rank() == 1 && info.dtype == nxrt_ir::DataType::Int64)
+            {
                 return Err(MobiusError::InvalidArgument(format!(
                     "prefix-window mask {role} positions must be a rank-one int64 tensor of absolute token indices"
                 )));
@@ -292,7 +293,7 @@ impl Module for PrefixWindowMask {
 mod tests {
     use super::*;
     use crate::builder::{GraphBuilder, Limits};
-    use onnx_runtime_ir::DataType;
+    use nxrt_ir::DataType;
     #[test]
     fn local_mask_rejects_late_foreign_cache_before_any_node_or_literal() -> Result<()> {
         let limits = Limits {
@@ -359,7 +360,7 @@ mod tests {
     #[test]
     fn local_mask_bad_and_unknown_layouts_refuse_before_mutation_then_retry() -> Result<()> {
         use crate::builder::Operator;
-        use onnx_runtime_shape_inference::{InferenceContext, InferenceRegistry, ShapeInferError};
+        use nxrt_shape_inference::{InferenceContext, InferenceRegistry, ShapeInferError};
         fn unknown_contract(_: &mut InferenceContext) -> std::result::Result<(), ShapeInferError> {
             Ok(())
         }

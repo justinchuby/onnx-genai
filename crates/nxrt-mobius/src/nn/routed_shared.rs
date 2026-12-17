@@ -4,7 +4,7 @@ use crate::{
     Result,
     builder::{Module, OpBuilder, Parameter, Value},
 };
-use onnx_runtime_ir::DataType;
+use nxrt_ir::DataType;
 #[derive(Clone)]
 enum SharedBranch {
     Gated(GatedMlp),

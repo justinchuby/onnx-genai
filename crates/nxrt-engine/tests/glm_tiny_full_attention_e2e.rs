@@ -119,8 +119,7 @@ fn generate(engine: &mut Engine) -> anyhow::Result<nxrt_engine::TokenIds> {
 fn assert_current_emission(dir: &Path) -> anyhow::Result<()> {
     let model = resolve_model_path(dir)
         .ok_or_else(|| anyhow::anyhow!("{} has no model.onnx(.textproto)", dir.display()))?;
-    let graph =
-        onnx_runtime_loader::load_model(&model, &onnx_runtime_loader::OnnxLoadLimits::default())?;
+    let graph = nxrt_loader::load_model(&model, &nxrt_loader::OnnxLoadLimits::default())?;
     assert_eq!(
         graph
             .nodes()
@@ -174,7 +173,7 @@ fn glm_tiny_full_attention_native_cuda_matches_cpu() -> anyhow::Result<()> {
     let Some(dir) = fixture_dir() else {
         return Ok(());
     };
-    if let Err(error) = onnx_runtime_ep_cuda::CudaExecutionProvider::new(0) {
+    if let Err(error) = nxrt_ep_cuda::CudaExecutionProvider::new(0) {
         eprintln!(
             "skipping GLM-5.2 full-attention native CUDA regression: CUDA is unavailable: {error}"
         );

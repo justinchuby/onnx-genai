@@ -5,7 +5,7 @@ use crate::{
     Result,
     builder::{Input, Module, OpBuilder, Parameter, Value},
 };
-use onnx_runtime_ir::{Attribute, DataType};
+use nxrt_ir::{Attribute, DataType};
 
 #[derive(Clone, Copy, Debug)]
 pub enum SelectedNormalization {
@@ -974,7 +974,7 @@ mod tests {
                 graph
                     .initializers()
                     .values()
-                    .filter(|v| matches!(v, onnx_runtime_ir::WeightRef::Unresolved { .. }))
+                    .filter(|v| matches!(v, nxrt_ir::WeightRef::Unresolved { .. }))
                     .count(),
                 4
             );
@@ -1017,20 +1017,19 @@ mod tests {
             !graph
                 .nodes()
                 .iter()
-                .any(|(_, node)| node.op_type == onnx_runtime_ir::quantized_grouped::PACKED_OP),
+                .any(|(_, node)| node.op_type == nxrt_ir::quantized_grouped::PACKED_OP),
             "modeling must not select a runtime fused kernel"
         );
         for (_, node) in projections {
-            let (decoded_nodes, fused) =
-                onnx_runtime_ir::quantized_grouped::recognize_packed(&graph, node)
-                    .expect("canonical IR pattern admits the original packed projection");
+            let (decoded_nodes, fused) = nxrt_ir::quantized_grouped::recognize_packed(&graph, node)
+                .expect("canonical IR pattern admits the original packed projection");
             assert_eq!(decoded_nodes.len(), 1);
             assert_eq!(graph.node(decoded_nodes[0]).op_type, "DequantizePacked");
             let source = fused.inputs()[1].unwrap();
             assert_eq!(graph.value(source).tensor_dtype(), Some(DataType::Uint8));
             assert!(matches!(
                 graph.initializers().get(&source),
-                Some(onnx_runtime_ir::WeightRef::Unresolved {
+                Some(nxrt_ir::WeightRef::Unresolved {
                     dtype: DataType::Uint8,
                     ..
                 })
@@ -1062,7 +1061,7 @@ mod tests {
             graph
                 .initializers()
                 .values()
-                .filter(|w| matches!(w, onnx_runtime_ir::WeightRef::Unresolved { .. }))
+                .filter(|w| matches!(w, nxrt_ir::WeightRef::Unresolved { .. }))
                 .count(),
             1
         );

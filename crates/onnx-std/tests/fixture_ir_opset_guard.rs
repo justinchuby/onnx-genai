@@ -19,8 +19,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use onnx_runtime_loader::proto::onnx::{FunctionProto, GraphProto, ModelProto, NodeProto};
-use onnx_runtime_loader::proto::{decode_model, onnx::OperatorSetIdProto};
+use nxrt_loader::proto::onnx::{FunctionProto, GraphProto, ModelProto, NodeProto};
+use nxrt_loader::proto::{decode_model, onnx::OperatorSetIdProto};
 
 /// Minimum ONNX IR version for maintained fixtures (IR 11, ONNX 1.18 / 2025-05).
 const MIN_IR_VERSION: i64 = 11;
@@ -252,7 +252,7 @@ fn decode_fixture(path: &Path) -> ModelProto {
     } else {
         std::fs::read(path).expect("binary .onnx fixture is readable")
     };
-    decode_model(&bytes, &onnx_runtime_loader::OnnxLoadLimits::default())
+    decode_model(&bytes, &nxrt_loader::OnnxLoadLimits::default())
         .unwrap_or_else(|error| panic!("{}: ModelProto decode failed: {error}", path.display()))
 }
 
@@ -287,7 +287,7 @@ fn maintained_fixtures_meet_ir_opset_and_schema_floor() {
 #[cfg(test)]
 mod negative_self_tests {
     use super::*;
-    use onnx_runtime_loader::proto::onnx::{AttributeProto, NodeProto};
+    use nxrt_loader::proto::onnx::{AttributeProto, NodeProto};
 
     fn node(op_type: &str, domain: &str, attrs: &[&str]) -> NodeProto {
         NodeProto {

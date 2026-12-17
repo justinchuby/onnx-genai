@@ -273,7 +273,7 @@ async fn hub_split_metadata_zero_missing_member_retry_loads_native_qwen4_text_bu
         "model-Q8_0-00003-of-00003.gguf",
     ];
     for (i, bytes) in shards.iter().enumerate() {
-        let index = onnx_runtime_loader::gguf_index(bytes, bytes.len() as u64).unwrap();
+        let index = nxrt_loader::gguf_index(bytes, bytes.len() as u64).unwrap();
         if i == 0 {
             assert!(
                 index.tensors.is_empty(),

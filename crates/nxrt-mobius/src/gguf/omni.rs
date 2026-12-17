@@ -7,7 +7,7 @@ use super::{
     depthformer::DepthformerSemantics,
 };
 use crate::{MobiusError, Result};
-use onnx_runtime_loader::{GgufIndex, GgufMetadataValue as M};
+use nxrt_loader::{GgufIndex, GgufMetadataValue as M};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1051,7 +1051,7 @@ mod tests {
         let len = file.metadata().unwrap().len();
         let mut header = Vec::new();
         file.take(1024 * 1024).read_to_end(&mut header).unwrap();
-        let index = onnx_runtime_loader::gguf_index(&header, len).unwrap();
+        let index = nxrt_loader::gguf_index(&header, len).unwrap();
         let model = load("LFM3_OMNI_CONFIG");
         let processor = load("LFM3_OMNI_PROCESSOR");
         let codec = load("LFM3_OMNI_CODEC");

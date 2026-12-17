@@ -4,15 +4,15 @@
 //! `deepseek32`, `glm-dsa`, `mistral-large4`, `dots3note`, `kimi-linear`,
 //! `kimi-k3`, `kimi-k31`, `bailingmoe3`, `deepseek4`, `deepseek41`,
 //! `glm5-next`, `hy_v4`, `hy_v4_flash`, `xing4_0`, `raon1`, `metis16`, `clef2`.
+use nxrt_ir::{DataType, ai_ggml};
+use nxrt_loader::{AdmittedGgufGroup, KeyedWeightFile, OpenedWeightSource};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_metadata::SequenceInputKind;
 use nxrt_mobius::{
     builder::Limits,
     gguf::{self, BuildOptions},
 };
-use onnx_runtime_ir::{DataType, ai_ggml};
-use onnx_runtime_loader::{AdmittedGgufGroup, KeyedWeightFile, OpenedWeightSource};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 #[path = "support/build_gguf_lora.rs"]

@@ -5,7 +5,7 @@
 //! (`SplitToSequence`, `SequenceConstruct`, `SequenceAt`, `ConcatFromSequence`, `SequenceEmpty`,
 //! `SequenceInsert`, `SequenceErase`, `SequenceLength`) when a value flows as a dynamic sequence.
 
-use onnx_runtime_ir::{Attribute, DataType, ValueId};
+use nxrt_ir::{Attribute, DataType, ValueId};
 
 use crate::error::Result;
 use crate::ops::{DispatchOutcome, LoweringCtx};

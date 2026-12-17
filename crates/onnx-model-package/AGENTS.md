@@ -9,4 +9,4 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Model execution, HTTP downloading, EP probing, or inference policies.
 
 ## Dependency boundary
-- Package-format ingress crate; minimal dependencies, free of `onnx-runtime-session`, EPs, and `nxrt-engine`.
+- Package-format ingress crate; minimal dependencies, free of `nxrt-session`, EPs, and `nxrt-engine`.

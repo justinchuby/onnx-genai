@@ -152,7 +152,7 @@ struct CachedGgufHeader<R> {
     bytes: Vec<u8>,
     limit: usize,
 }
-impl<R: Read> onnx_runtime_loader::GgufHeaderSource for CachedGgufHeader<R> {
+impl<R: Read> nxrt_loader::GgufHeaderSource for CachedGgufHeader<R> {
     fn read_exact_bytes(&mut self, length: usize) -> std::io::Result<&[u8]> {
         let start = self.bytes.len();
         let end = start.checked_add(length).filter(|&n| n <= self.limit)
@@ -189,23 +189,23 @@ fn frame_gguf_group(directory: &Dir, names: &[String]) -> anyhow::Result<Vec<Str
             bytes: Vec::new(),
             limit: policy.header_bytes.get(),
         };
-        onnx_runtime_loader::scan_gguf_header(&mut header).with_context(||format!("invalid cached GGUF header {name:?}; restore the complete original little-endian source group"))?;
+        nxrt_loader::scan_gguf_header(&mut header).with_context(||format!("invalid cached GGUF header {name:?}; restore the complete original little-endian source group"))?;
         headers.push(header.bytes);
     }
     let members = headers
         .iter()
         .zip(lengths)
-        .map(|(header, file_len)| onnx_runtime_loader::GgufMemberHeader {
+        .map(|(header, file_len)| nxrt_loader::GgufMemberHeader {
             prefix: header,
             file_len,
         })
         .collect();
-    let group=onnx_runtime_loader::gguf_group_index(members).with_context(||format!("cached GGUF role {names:?} is inconsistent with its actual headers; restore the declared complete original role"))?;
-    let split = onnx_runtime_loader::gguf_split_info(&group.index)?;
+    let group=nxrt_loader::gguf_group_index(members).with_context(||format!("cached GGUF role {names:?} is inconsistent with its actual headers; restore the declared complete original role"))?;
+    let split = nxrt_loader::gguf_split_info(&group.index)?;
     for (ordinal, name) in names.iter().enumerate() {
         let normalized = format!("{name}.gguf");
-        if let Some((_, number, count)) = onnx_runtime_loader::gguf_split_filename(name)
-            .or_else(|| onnx_runtime_loader::gguf_split_filename(&normalized))
+        if let Some((_, number, count)) = nxrt_loader::gguf_split_filename(name)
+            .or_else(|| nxrt_loader::gguf_split_filename(&normalized))
         {
             ensure!(
                 split.is_some_and(|info| info.count == count)
@@ -1849,13 +1849,13 @@ pub(crate) mod gguf_execution_tests {
     }
     #[test]
     fn canonical_header_reader_is_bounded_and_never_needs_tensor_payload() {
-        use onnx_runtime_loader::GgufHeaderSource;
+        use nxrt_loader::GgufHeaderSource;
         let mut reader = CachedGgufHeader {
             reader: std::io::Cursor::new(MODEL),
             bytes: vec![],
             limit: MODEL.len(),
         };
-        let length = onnx_runtime_loader::scan_gguf_header(&mut reader).unwrap();
+        let length = nxrt_loader::scan_gguf_header(&mut reader).unwrap();
         assert!(length < MODEL.len());
         assert_eq!(reader.position(), length);
         let mut header_only = CachedGgufHeader {
@@ -1864,7 +1864,7 @@ pub(crate) mod gguf_execution_tests {
             limit: length,
         };
         assert_eq!(
-            onnx_runtime_loader::scan_gguf_header(&mut header_only).unwrap(),
+            nxrt_loader::scan_gguf_header(&mut header_only).unwrap(),
             length
         );
         let mut short = CachedGgufHeader {
@@ -1872,7 +1872,7 @@ pub(crate) mod gguf_execution_tests {
             bytes: vec![],
             limit: length - 1,
         };
-        let error = onnx_runtime_loader::scan_gguf_header(&mut short).unwrap_err();
+        let error = nxrt_loader::scan_gguf_header(&mut short).unwrap_err();
         assert!(error.to_string().contains("bounded"));
     }
     #[test]
@@ -2010,7 +2010,7 @@ mod split_gguf_role_tests {
         mod encoding_wire {
             include!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../onnx-runtime-loader/tests/support/gguf_split_encoding.rs"
+                "/../nxrt-loader/tests/support/gguf_split_encoding.rs"
             ));
         }
         let root = tempfile::tempdir().unwrap();

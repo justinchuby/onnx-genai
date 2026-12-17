@@ -12,17 +12,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use nxrt_scheduler::pressure::{
-    HostAllocation, HostGovernor, HostGovernorConfig, HostPageRequest, HostPriority,
-    PressureTicket, TicketPoll, TimeoutOutcome,
-};
-use onnx_runtime_protocol_trace::checker::{
+use nxrt_protocol_trace::checker::{
     AbstractProtocol, ActionResolution, BoundedTraceCollector, ConformanceFailure, FailureReason,
     ReplayChecker, TraceEnd, TraceIntegrityError, TraceSnapshot,
 };
-use onnx_runtime_protocol_trace::{
+use nxrt_protocol_trace::{
     LocalDeviceId, PhysicalAllocationId, PressureEvent, PressureGeneration, PressureRequestId,
     ProtocolEvent, ProtocolTraceEvent,
+};
+use nxrt_scheduler::pressure::{
+    HostAllocation, HostGovernor, HostGovernorConfig, HostPageRequest, HostPriority,
+    PressureTicket, TicketPoll, TimeoutOutcome,
 };
 
 // ─────────────────────── independent abstract reducer ──────────────────────

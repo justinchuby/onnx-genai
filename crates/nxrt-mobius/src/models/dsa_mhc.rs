@@ -21,11 +21,11 @@ use crate::{
         read_parameter_rows,
     },
 };
+use nxrt_ir::{Attribute, DataType, TensorData, ai_ggml};
 use nxrt_metadata::{
     DecoderAbi, KvCacheLayout, KvNamedLayout, SequenceInputKind, StateAliasing, StatePortRole,
     StateUpdate,
 };
-use onnx_runtime_ir::{Attribute, DataType, TensorData, ai_ggml};
 use std::collections::BTreeMap;
 
 fn bad(detail: impl std::fmt::Display) -> MobiusError {

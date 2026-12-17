@@ -1,7 +1,7 @@
 // Test-only packed projection preserving the ordinary fixture's exact dense
 // baseline and saved PEFT factors; dimensions come from that authored source.
 use anyhow::Context;
-use onnx_runtime_loader::proto::onnx;
+use nxrt_loader::proto::onnx;
 use prost::Message;
 use std::path::Path;
 mod ordinary {

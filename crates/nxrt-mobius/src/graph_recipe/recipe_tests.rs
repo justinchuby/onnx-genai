@@ -1,6 +1,6 @@
 use super::*;
 use crate::{ModelGraphInfo, io::model_graph_info_from_bytes};
-use onnx_runtime_loader::proto::{decode_model, textproto_to_binary};
+use nxrt_loader::proto::{decode_model, textproto_to_binary};
 use serde_json::{Value, json};
 
 const RECIPE: &str = include_str!("recipes/llama-dense.textproto.jinja");
@@ -46,7 +46,7 @@ fn compile(facts: &Value) -> Result<Vec<u8>> {
     )?;
     textproto_to_binary(
         std::str::from_utf8(&scratch[..length]).unwrap(),
-        &onnx_runtime_loader::OnnxLoadLimits::default(),
+        &nxrt_loader::OnnxLoadLimits::default(),
     )
     .map_err(|error| MobiusError::InvalidArgument(error.to_string()))
 }
@@ -68,7 +68,7 @@ fn companion_product_builds_canonical_workflow_from_actual_mixed_geometry_ports(
         });
         let io = model_graph_info_from_bytes(
             &compile(&facts).unwrap(),
-            &onnx_runtime_loader::OnnxLoadLimits::default(),
+            &nxrt_loader::OnnxLoadLimits::default(),
         )
         .unwrap();
         let mut recipe_scratch = vec![0; 65536];
@@ -131,7 +131,7 @@ fn companion_product_refuses_missing_semantics_extra_graph_ports_and_output_over
     facts["policy"] = json!({"cache_dtype":1,"graph_artifact":"decoder.onnx","source_artifact":"source.gguf","tokenizer_format":"gguf_vocabulary","tokenizer_byte_level":false,"tokenizer_vocab_size":16,"special_tokens":{"eos_token_id":[15,14],"bos_token_id":1,"eot_token_id":14,"sep_token_id":2}});
     let io = model_graph_info_from_bytes(
         &compile(&facts).unwrap(),
-        &onnx_runtime_loader::OnnxLoadLimits::default(),
+        &nxrt_loader::OnnxLoadLimits::default(),
     )
     .unwrap();
     let mut scratch = vec![0; 65536];
@@ -218,8 +218,7 @@ fn dense_recipe_resolves_three_head_sizes_and_explicit_cache_storage_types() {
         facts["policy"]["cache_dtype"] = code.into();
         let binary = compile(&facts).unwrap();
         let io =
-            model_graph_info_from_bytes(&binary, &onnx_runtime_loader::OnnxLoadLimits::default())
-                .unwrap();
+            model_graph_info_from_bytes(&binary, &nxrt_loader::OnnxLoadLimits::default()).unwrap();
         let caches = io
             .inputs
             .iter()
@@ -235,7 +234,7 @@ fn dense_recipe_resolves_three_head_sizes_and_explicit_cache_storage_types() {
         assert!(caches.iter().all(|port| port.dtype == dtype
             && port.dimensions[0].is_none()
             && port.dimensions[2].is_none()));
-        let model = decode_model(&binary, &onnx_runtime_loader::OnnxLoadLimits::default()).unwrap();
+        let model = decode_model(&binary, &nxrt_loader::OnnxLoadLimits::default()).unwrap();
         let graph = model.graph.unwrap();
         assert_eq!(
             graph
@@ -282,7 +281,7 @@ fn dense_recipe_uses_existing_packed_decode_bias_and_tied_embedding_contracts() 
         }),
     );
     let binary = compile(&facts).unwrap();
-    let model = decode_model(&binary, &onnx_runtime_loader::OnnxLoadLimits::default()).unwrap();
+    let model = decode_model(&binary, &nxrt_loader::OnnxLoadLimits::default()).unwrap();
     let graph = model.graph.unwrap();
     assert_eq!(
         graph
@@ -382,7 +381,7 @@ fn dense_recipe_applies_global_rotary_factors_to_every_consuming_layer() {
         });
         let graph = decode_model(
             &compile(&facts).unwrap(),
-            &onnx_runtime_loader::OnnxLoadLimits::default(),
+            &nxrt_loader::OnnxLoadLimits::default(),
         )
         .unwrap()
         .graph

@@ -8,8 +8,8 @@ use crate::{
     Result,
     builder::{GraphBuilder, Module, OpBuilder, Value},
 };
+use nxrt_ir::DataType;
 use nxrt_metadata::DecoderStateGroup;
-use onnx_runtime_ir::DataType;
 
 enum State<'a> {
     Attention(&'a Attention, KvValues),

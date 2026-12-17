@@ -168,31 +168,31 @@ jobs:
           # follows them. The CUDA version guard must precede the tracer and CUDA
           # consumers; the loader, optimizer, session and ep-api depend on the
           # tracer; and ep-api needs the ORT ABI bindings.
-          publish_crate onnx-runtime-cuda-version-guard
-          publish_crate onnx-runtime-tracer
+          publish_crate nxrt-cuda-version-guard
+          publish_crate nxrt-tracer
           publish_crate nxrt-runtime-config
-          publish_crate onnx-runtime-ort-sys
-          publish_crate onnx-runtime-einsum-conformance
-          publish_crate onnx-runtime-ir
-          publish_crate onnx-runtime-cost-model
+          publish_crate nxrt-ort-sys
+          publish_crate nxrt-einsum-conformance
+          publish_crate nxrt-ir
+          publish_crate nxrt-cost-model
           publish_crate onnx-model-package
-          publish_crate onnx-runtime-shape-inference
-          publish_crate onnx-runtime-cpuinfo
-          publish_crate onnx-runtime-memory-api
-          publish_crate onnx-runtime-loader
+          publish_crate nxrt-shape-inference
+          publish_crate nxrt-cpuinfo
+          publish_crate nxrt-memory-api
+          publish_crate nxrt-loader
           publish_crate onnx-std
-          publish_crate onnx-runtime-optimizer
-          publish_crate onnx-runtime-memory-governor
-          publish_crate onnx-runtime-virtual-memory
-          publish_crate onnx-runtime-memory
-          publish_crate onnx-runtime-ep-api
-          publish_crate onnx-runtime-ep-nxrt-ops
-          publish_crate onnx-runtime-quantization
-          publish_crate onnx-runtime-hostmon
-          publish_crate onnx-runtime-operator-selection
-          publish_crate onnx-runtime-ep-cpu
-          publish_crate onnx-runtime-eager
-          publish_crate onnx-runtime-cuda-memory
+          publish_crate nxrt-optimizer
+          publish_crate nxrt-memory-governor
+          publish_crate nxrt-virtual-memory
+          publish_crate nxrt-memory
+          publish_crate nxrt-ep-api
+          publish_crate nxrt-ep-ops
+          publish_crate nxrt-quantization
+          publish_crate nxrt-hostmon
+          publish_crate nxrt-operator-selection
+          publish_crate nxrt-ep-cpu
+          publish_crate nxrt-eager
+          publish_crate nxrt-cuda-memory
           publish_crate nxrt-metadata
           publish_crate onnx-genai-symphonia-mkv
           publish_crate onnx-genai-symphonia-isomp4
@@ -201,7 +201,7 @@ jobs:
           publish_crate nxrt-router
           publish_crate nxrt-comfyui-config
           publish_crate nxrt-kv
-          publish_crate onnx-runtime-protocol-trace
+          publish_crate nxrt-protocol-trace
           publish_crate nxrt-scheduler
           publish_crate onnx-genai-regex-automata
           publish_crate onnx-genai-fancy-regex
@@ -211,13 +211,13 @@ jobs:
           publish_crate onnx-genai-toktrie-hf-tokenizers
           publish_crate onnx-genai-llguidance
           publish_crate nxrt-model-io
-          publish_crate onnx-runtime-paged-attention-conformance
-          publish_crate onnx-runtime-ep-cuda
-          publish_crate onnx-runtime-qnn-sys
-          publish_crate onnx-runtime-session
-          publish_crate onnx-runtime-ep-qnn
+          publish_crate nxrt-paged-attention-conformance
+          publish_crate nxrt-ep-cuda
+          publish_crate nxrt-qnn-sys
+          publish_crate nxrt-session
+          publish_crate nxrt-ep-qnn
           publish_crate onnx-torch-importer
-          publish_crate onnx-runtime-capi
+          publish_crate nxrt-capi
           publish_crate nxrt-mobius
           publish_crate nxrt-ort
           publish_crate nxrt-engine
@@ -251,7 +251,7 @@ jobs:
       - name: Install maturin
         run: pip install maturin
       - name: Build nxrt source distribution
-        run: maturin sdist --manifest-path crates/onnx-runtime-python/Cargo.toml --out dist
+        run: maturin sdist --manifest-path crates/nxrt-python/Cargo.toml --out dist
       - name: Publish nxrt source distribution to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
@@ -312,7 +312,7 @@ jobs:
       - name: Build and smoke-test nxrt CPU wheel
         uses: pypa/cibuildwheel@v4.3.5
         with:
-          package-dir: crates/onnx-runtime-python
+          package-dir: crates/nxrt-python
           output-dir: wheelhouse
       - name: Check wheel notices and corresponding reader source
         run: |

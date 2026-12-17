@@ -6,7 +6,7 @@ use crate::{
     component::{GraphArtifact, TensorBinding},
     nn::{self, ExpertLinear, Linear, RmsNorm},
 };
-use onnx_runtime_ir::{Attribute, DataType};
+use nxrt_ir::{Attribute, DataType};
 
 pub(crate) struct Depthformer {
     pub codebooks: usize,

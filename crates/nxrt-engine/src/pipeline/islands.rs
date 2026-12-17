@@ -16,7 +16,7 @@ use nxrt_model_io::Value;
 use nxrt_ort::{Allocator, IoBinding, Session};
 
 use super::runtime_state::{GraphCaptureId, GraphCaptureIdAllocator, PassId};
-use onnx_runtime_loader::proto::onnx::{
+use nxrt_loader::proto::onnx::{
     GraphProto, ModelProto, TensorProto, TensorShapeProto, TypeProto, ValueInfoProto, tensor_proto,
     tensor_shape_proto, type_proto,
 };
@@ -1888,11 +1888,9 @@ fn link_models(
             .model_paths
             .get(&invocation.component)
             .with_context(|| format!("component '{}' has no model path", invocation.component))?;
-        let bytes = onnx_runtime_loader::read_model_binary(
-            path,
-            &models.session_options().onnx_load_limits,
-        )?;
-        let mut source = onnx_runtime_loader::proto::decode_model(
+        let bytes =
+            nxrt_loader::read_model_binary(path, &models.session_options().onnx_load_limits)?;
+        let mut source = nxrt_loader::proto::decode_model(
             bytes.as_slice(),
             &models.session_options().onnx_load_limits,
         )?;
@@ -2096,12 +2094,7 @@ fn link_models(
     }
     model.opset_import = opsets
         .into_iter()
-        .map(
-            |(domain, version)| onnx_runtime_loader::proto::onnx::OperatorSetIdProto {
-                domain,
-                version,
-            },
-        )
+        .map(|(domain, version)| nxrt_loader::proto::onnx::OperatorSetIdProto { domain, version })
         .collect();
     if fused_outputs.is_empty() {
         bail!("execution island has no externally used outputs");
@@ -2111,7 +2104,7 @@ fn link_models(
     let limits = &models.session_options().onnx_load_limits;
     let requested = model.encoded_len();
     if requested > limits.binary_bytes.get() {
-        return Err(onnx_runtime_loader::LoaderError::LoadLimit {
+        return Err(nxrt_loader::LoaderError::LoadLimit {
             limit: "binary_bytes",
             requested,
             maximum: limits.binary_bytes.get(),
@@ -2119,7 +2112,7 @@ fn link_models(
         .into());
     }
     let bytes = model.encode_to_vec();
-    onnx_runtime_loader::proto::admit_model(&bytes, limits)
+    nxrt_loader::proto::admit_model(&bytes, limits)
         .context("admit linked execution-island ONNX before materialization")?;
     Ok(LinkedModel {
         bytes,
@@ -2133,7 +2126,7 @@ fn link_models(
 }
 
 fn linked_initializer_bytes(model: &ModelProto) -> anyhow::Result<u64> {
-    let initializer_bytes = onnx_runtime_loader::weights::referenced_weight_bytes(model);
+    let initializer_bytes = nxrt_loader::weights::referenced_weight_bytes(model);
     initializer_bytes
         .inline
         .checked_add(initializer_bytes.external)
@@ -2162,7 +2155,7 @@ fn alpha_rename_graph_dim_params(graph: &mut GraphProto, prefix: &str) {
 }
 
 fn merge_local_functions(
-    target: &mut Vec<onnx_runtime_loader::proto::onnx::FunctionProto>,
+    target: &mut Vec<nxrt_loader::proto::onnx::FunctionProto>,
     source: &mut ModelProto,
     island_id: usize,
     component_index: usize,
@@ -2209,7 +2202,7 @@ fn merge_local_functions(
 }
 
 fn rename_function_calls(
-    nodes: &mut [onnx_runtime_loader::proto::onnx::NodeProto],
+    nodes: &mut [nxrt_loader::proto::onnx::NodeProto],
     names: &HashMap<(String, String, String), String>,
 ) {
     for node in nodes {
@@ -2743,19 +2736,19 @@ pipeline:
             name: "weight".to_string(),
             data_location: tensor_proto::DataLocation::External as i32,
             external_data: vec![
-                onnx_runtime_loader::proto::onnx::StringStringEntryProto {
+                nxrt_loader::proto::onnx::StringStringEntryProto {
                     key: "location".to_string(),
                     value: "weights.bin".to_string(),
                 },
-                onnx_runtime_loader::proto::onnx::StringStringEntryProto {
+                nxrt_loader::proto::onnx::StringStringEntryProto {
                     key: "offset".to_string(),
                     value: "4".to_string(),
                 },
-                onnx_runtime_loader::proto::onnx::StringStringEntryProto {
+                nxrt_loader::proto::onnx::StringStringEntryProto {
                     key: "length".to_string(),
                     value: "8".to_string(),
                 },
-                onnx_runtime_loader::proto::onnx::StringStringEntryProto {
+                nxrt_loader::proto::onnx::StringStringEntryProto {
                     key: "checksum".to_string(),
                     value: "unchanged".to_string(),
                 },
@@ -3232,17 +3225,17 @@ pipeline:
         fn source(op_type: &str) -> ModelProto {
             ModelProto {
                 graph: Some(GraphProto {
-                    node: vec![onnx_runtime_loader::proto::onnx::NodeProto {
+                    node: vec![nxrt_loader::proto::onnx::NodeProto {
                         domain: "com.microsoft".into(),
                         op_type: "SkipNorm".into(),
                         ..Default::default()
                     }],
                     ..Default::default()
                 }),
-                functions: vec![onnx_runtime_loader::proto::onnx::FunctionProto {
+                functions: vec![nxrt_loader::proto::onnx::FunctionProto {
                     domain: "com.microsoft".into(),
                     name: "SkipNorm".into(),
-                    node: vec![onnx_runtime_loader::proto::onnx::NodeProto {
+                    node: vec![nxrt_loader::proto::onnx::NodeProto {
                         op_type: op_type.into(),
                         ..Default::default()
                     }],

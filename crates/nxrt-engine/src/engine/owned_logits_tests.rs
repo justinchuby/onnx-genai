@@ -1,9 +1,9 @@
 //! Real Engine turn/row admission, not a fake inference backend.
 use super::*;
-use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuCacheRetention, CpuExecutionProvider};
-use onnx_runtime_memory_api::Tier;
-use onnx_runtime_memory_governor::MemoryGovernor;
-use onnx_runtime_session::{HostTensorAllocator, InferenceSession, OwnedHostArray};
+use nxrt_ep_cpu::{CpuBufferMemory, CpuCacheRetention, CpuExecutionProvider};
+use nxrt_memory_api::Tier;
+use nxrt_memory_governor::MemoryGovernor;
+use nxrt_session::{HostTensorAllocator, InferenceSession, OwnedHostArray};
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -39,7 +39,7 @@ fn managed_engine_with_memory() -> anyhow::Result<(Engine, HostTensorAllocator, 
     drop(original);
     let session = InferenceSession::from_graph_with_provider(
         graph,
-        Arc::new(onnx_runtime_loader::WeightStore::new()),
+        Arc::new(nxrt_loader::WeightStore::new()),
         Path::new("."),
         cpu,
         None,
@@ -276,9 +276,9 @@ fn native_token_history_matching_managed_domain_funds_exactly_one_owner_and_alia
         .host_payload_funding()
         .expect("real managed fixture must report its allocation domain");
     assert!(funding.matches(memory.authority_id(Tier::Host), &manager));
-    let unrelated = onnx_runtime_memory_governor::LedgerGovernor::new(
-        onnx_runtime_memory_governor::LeaseLedger::new_for_device(
-            onnx_runtime_memory_api::DeviceKey::HOST,
+    let unrelated = nxrt_memory_governor::LedgerGovernor::new(
+        nxrt_memory_governor::LeaseLedger::new_for_device(
+            nxrt_memory_api::DeviceKey::HOST,
             0,
             1024 * 1024,
             0,
@@ -315,9 +315,9 @@ fn native_token_history_foreign_allocator_uses_own_shared_process_capacity() -> 
     let (mut engine, _context) = managed_engine()?;
     let memory = engine.governor.memory().clone();
     let manager = engine.governor.process_memory_manager();
-    let foreign = onnx_runtime_memory_governor::ProcessMemoryManager::new()?;
+    let foreign = nxrt_memory_governor::ProcessMemoryManager::new()?;
     assert!(!manager.is_same_instance(&foreign));
-    let resources = onnx_runtime_ep_cpu::CpuMemoryResources::default().with_buffer_memory(
+    let resources = nxrt_ep_cpu::CpuMemoryResources::default().with_buffer_memory(
         CpuBufferMemory::governed(&foreign, Arc::new(memory.clone()))?,
     )?;
     let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(resources)?);
@@ -330,7 +330,7 @@ fn native_token_history_foreign_allocator_uses_own_shared_process_capacity() -> 
         .clone();
     let session = InferenceSession::from_graph_with_provider(
         graph,
-        Arc::new(onnx_runtime_loader::WeightStore::new()),
+        Arc::new(nxrt_loader::WeightStore::new()),
         Path::new("."),
         cpu,
         None,

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
-use onnx_runtime_ep_api::{ExternalDeviceAllocation, abi::shared_tensor::PluginSharedTensor};
+use nxrt_ep_api::{ExternalDeviceAllocation, abi::shared_tensor::PluginSharedTensor};
 
 use crate::ProcessorExternalAdmission;
 

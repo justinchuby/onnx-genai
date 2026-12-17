@@ -1,5 +1,5 @@
 //! Immutable hidden conditioning retained by sessions and their snapshots.
-use onnx_runtime_session::{OwnedHostArray, PendingHostArray};
+use nxrt_session::{OwnedHostArray, PendingHostArray};
 use std::sync::Arc;
 
 /// There is no mutable accessor: a subsequent forward publishes a new owner,
@@ -81,16 +81,16 @@ impl PartialEq for NativeConditioningOutputs {
 impl NativeConditioningOutputs {
     pub(super) fn from_cpu_tensors(
         names: Arc<[String]>,
-        tensors: &[onnx_runtime_session::Tensor],
-        allocator: &onnx_runtime_session::HostTensorAllocator,
+        tensors: &[nxrt_session::Tensor],
+        allocator: &nxrt_session::HostTensorAllocator,
     ) -> anyhow::Result<Self> {
         Self::from_cpu_tensors_at_row(names, tensors, allocator, None)
     }
 
     pub(super) fn from_cpu_tensors_at_row(
         names: Arc<[String]>,
-        tensors: &[onnx_runtime_session::Tensor],
-        allocator: &onnx_runtime_session::HostTensorAllocator,
+        tensors: &[nxrt_session::Tensor],
+        allocator: &nxrt_session::HostTensorAllocator,
         row_index: Option<usize>,
     ) -> anyhow::Result<Self> {
         use anyhow::Context;
@@ -142,8 +142,8 @@ impl NativeConditioningOutputs {
     /// in the ordinary published-activation idle cache.
     pub(super) fn from_historical_cpu_tensors(
         names: Arc<[String]>,
-        tensors: &[onnx_runtime_session::Tensor],
-        allocator: &onnx_runtime_session::HostTensorAllocator,
+        tensors: &[nxrt_session::Tensor],
+        allocator: &nxrt_session::HostTensorAllocator,
     ) -> anyhow::Result<Self> {
         let outputs = Self::from_cpu_tensors(names, tensors, allocator)?;
         match (&outputs.values, &outputs.offsets) {

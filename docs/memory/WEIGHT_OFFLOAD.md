@@ -162,9 +162,9 @@ weight API while reusing KV concepts
 
 Keep the loader's existing `WeightStore` as the immutable backing catalog. Add a
 weight-residency layer beside it, preferably a dedicated runtime crate/module rather
-than expanding `onnx-runtime-memory`: that crate is deliberately a pure,
+than expanding `nxrt-memory`: that crate is deliberately a pure,
 EP-independent activation-liveness planner
-([lib.rs lines 1-23](../../crates/onnx-runtime-memory/src/lib.rs#L1-L23)). The residency
+([lib.rs lines 1-23](../../crates/nxrt-memory/src/lib.rs#L1-L23)). The residency
 layer serves a narrow `ExpertStore` facade to fused MoE kernels and a more general
 `WeightResidencyManager` to layer placement.
 
@@ -244,21 +244,21 @@ latency, never routing, quantization format, or numerical policy.
 The loader records every external initializer as `(path, offset, length, dtype, dims)`,
 maps each backing file read-only, validates each range, and returns borrowed slices
 from the live mapping
-([weights.rs lines 19-83](../../crates/onnx-runtime-loader/src/weights.rs#L19-L83),
-[lines 113-167](../../crates/onnx-runtime-loader/src/weights.rs#L113-L167)). `WeightRef::External`
+([weights.rs lines 19-83](../../crates/nxrt-loader/src/weights.rs#L19-L83),
+[lines 113-167](../../crates/nxrt-loader/src/weights.rs#L113-L167)). `WeightRef::External`
 already carries the range and shape needed to derive expert subranges
-([tensor.rs lines 72-106](../../crates/onnx-runtime-ir/src/tensor.rs#L72-L106)).
+([tensor.rs lines 72-106](../../crates/nxrt-ir/src/tensor.rs#L72-L106)).
 
 For a host-accessible EP, executor construction aliases aligned initializer bytes
 with a borrowed `DeviceBuffer` rather than allocating and copying them. The comments
 explicitly rely on OS demand paging so weights may exceed RAM
-([executor.rs lines 691-733](../../crates/onnx-runtime-session/src/executor.rs#L691-L733)).
+([executor.rs lines 691-733](../../crates/nxrt-session/src/executor.rs#L691-L733)).
 The CPU EP correctly treats borrowed buffers as foreign mmap memory and does not free
 them
-([provider.rs lines 176-200](../../crates/onnx-runtime-ep-cpu/src/provider.rs#L176-L200)).
+([provider.rs lines 176-200](../../crates/nxrt-ep-cpu/src/provider.rs#L176-L200)).
 The EP API defines the same borrowed-buffer ownership and read-only lifetime contract
-([provider.rs lines 68-87](../../crates/onnx-runtime-ep-api/src/provider.rs#L68-L87),
-[lines 121-145](../../crates/onnx-runtime-ep-api/src/provider.rs#L121-L145)).
+([provider.rs lines 68-87](../../crates/nxrt-ep-api/src/provider.rs#L68-L87),
+[lines 121-145](../../crates/nxrt-ep-api/src/provider.rs#L121-L145)).
 
 This is the cold-tier foundation. Mapping a file does not mean all bytes are resident;
 file-backed pages enter RAM on demand and can be reclaimed cleanly.
@@ -268,20 +268,20 @@ file-backed pages enter RAM on demand and can be reclaimed cleanly.
 The executor still creates one initializer binding for every graph initializer during
 build. Host EPs can borrow mmap, but a non-host EP takes the allocate-and-copy branch,
 which uploads every initializer eagerly
-([executor.rs lines 698-743](../../crates/onnx-runtime-session/src/executor.rs#L698-L743)).
+([executor.rs lines 698-743](../../crates/nxrt-session/src/executor.rs#L698-L743)).
 It also owns one EP for the whole plan, not per-node CPU/GPU placement
-([executor.rs lines 220-236](../../crates/onnx-runtime-session/src/executor.rs#L220-L236),
-[lines 677-681](../../crates/onnx-runtime-session/src/executor.rs#L677-L681)). Therefore
+([executor.rs lines 220-236](../../crates/nxrt-session/src/executor.rs#L220-L236),
+[lines 677-681](../../crates/nxrt-session/src/executor.rs#L677-L681)). Therefore
 partial GPU offload needs both lazy initializer binding and multi-EP/layer placement;
 it cannot be implemented as an allocator tweak.
 
 The transfer API has the right shape but is incomplete for overlap. `ExecutionProvider`
 offers `copy_async` and `Fence`
-([provider.rs lines 237-241](../../crates/onnx-runtime-ep-api/src/provider.rs#L237-L241),
-[lines 258-295](../../crates/onnx-runtime-ep-api/src/provider.rs#L258-L295)), while the
+([provider.rs lines 237-241](../../crates/nxrt-ep-api/src/provider.rs#L237-L241),
+[lines 258-295](../../crates/nxrt-ep-api/src/provider.rs#L258-L295)), while the
 CUDA implementation currently performs a synchronous copy and returns an already
 signalled placeholder fence
-([provider.rs lines 220-225](../../crates/onnx-runtime-ep-cuda/src/provider.rs#L220-L225)).
+([provider.rs lines 220-225](../../crates/nxrt-ep-cuda/src/provider.rs#L220-L225)).
 True prefetch requires stream-ordered host-to-device copies and awaitable completion.
 
 > **Update (issue #87, Phase-4 mechanism landed).** The placeholder fence is gone.
@@ -290,29 +290,29 @@ True prefetch requires stream-ordered host-to-device copies and awaitable comple
 > generic trait gained `wait_fence`, which makes the compute stream wait on that event
 > (a non-host-blocking `cuStreamWaitEvent`), plus `record_compute_fence` / `copy_wait_fence`
 > for the write-after-read (WAR) direction. RAW ordering (compute waits for the transfer)
-> is GPU-tested in `onnx-runtime-ep-cuda`. WAR safety for double-buffer reuse is **enforced
+> is GPU-tested in `nxrt-ep-cuda`. WAR safety for double-buffer reuse is **enforced
 > by the shipped `drive_double_buffer` driver itself** — before a reuse copy overwrites a
 > slot it makes the transfer stream wait on the prior consumer's compute event — and is
 > GPU-tested through the public driver path by
 > `drive_double_buffer_war_safe_across_waves` (session `cuda` feature), which corrupts if
 > that fence is removed. The executor-side double-buffering *schedule* ships as a
 > standalone, unit-tested strategy
-> (`onnx_runtime_session::plan_double_buffer` / `drive_double_buffer`); wiring it into
+> (`nxrt_session::plan_double_buffer` / `drive_double_buffer`); wiring it into
 > the live MoE decode loop depends on Phase-3b live device weight binding (follow-up).
 
 ### 3.3 Existing MoE representation is suitable for slicing, not yet paging
 
 The CPU `com.microsoft::MoE` kernel accepts ORT's expert-major canonical tensors and
 validates shapes whose first dimension is `experts`
-([moe.rs lines 1-6](../../crates/onnx-runtime-ep-cpu/src/kernels/moe.rs#L1-L6),
-[lines 155-180](../../crates/onnx-runtime-ep-cpu/src/kernels/moe.rs#L155-L180)). Its
+([moe.rs lines 1-6](../../crates/nxrt-ep-cpu/src/kernels/moe.rs#L1-L6),
+[lines 155-180](../../crates/nxrt-ep-cpu/src/kernels/moe.rs#L155-L180)). Its
 per-row execution already indexes contiguous per-expert FC1/FC2 slices
-([moe.rs lines 231-317](../../crates/onnx-runtime-ep-cpu/src/kernels/moe.rs#L231-L317)).
+([moe.rs lines 231-317](../../crates/nxrt-ep-cpu/src/kernels/moe.rs#L231-L317)).
 That layout is the correct storage boundary.
 
 The current correctness kernel nevertheless materializes the complete FC1 and FC2
 inputs before routing
-([moe.rs lines 225-229](../../crates/onnx-runtime-ep-cpu/src/kernels/moe.rs#L225-L229)).
+([moe.rs lines 225-229](../../crates/nxrt-ep-cpu/src/kernels/moe.rs#L225-L229)).
 `BlockQuantizedMatMul` and `BlockQuantizedMoE` now use a bounded per-kernel
 LRU for dense f32 expansions, with row decoding when the complete projection
 set exceeds that kernel's ceiling. These paths still compute in f32 rather than
@@ -698,7 +698,7 @@ and device execution.
 - [ ] implement bounded live VRAM expert pages and device binding (Phase 3b);
 - [ ] connect CPU execution for planned non-GPU layers or waves (Phase 3b);
 - [x] enforce coordinated weight/KV/scratch VRAM sub-budget arbitration — **now
-  served by the memory governor's ledger** (`onnx-runtime-memory-governor`),
+  served by the memory governor's ledger** (`nxrt-memory-governor`),
   not by this module. Phase 3a landed its own arbitration here; the ledger
   answers the same question for every holder on a tier, and two authorities
   dividing the same memory is what that work exists to end. The arbitration

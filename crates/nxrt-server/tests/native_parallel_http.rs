@@ -266,11 +266,11 @@ async fn run_owner_overlap(quantized: bool) {
 }
 
 fn use_exact_quantized_cycle_head(root: &Path) {
-    use onnx_runtime_loader::proto::onnx;
+    use nxrt_loader::proto::onnx;
     use prost::Message;
-    let source = onnx_runtime_loader::read_model_binary(
+    let source = nxrt_loader::read_model_binary(
         root.join("model.onnx.textproto"),
-        &onnx_runtime_loader::OnnxLoadLimits::default(),
+        &nxrt_loader::OnnxLoadLimits::default(),
     )
     .unwrap();
     let mut model = onnx::ModelProto::decode(source.as_slice()).unwrap();

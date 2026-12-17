@@ -1,7 +1,7 @@
 //! Exact PyTorch dtype promotion rules (ported from `torch-onnx/_torchlib/ops/_promotion.py`
 //! and `torch/_prims_common`).
 
-use onnx_runtime_ir::DataType;
+use nxrt_ir::DataType;
 
 use crate::error::{ImportError, Result};
 

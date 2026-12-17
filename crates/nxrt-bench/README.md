@@ -47,7 +47,7 @@ The opt-in profiling binaries measure different layers:
   `nxrt` engine and `nxrt-ort` (ORT CUDA EP).
 - `bench-native` / `profile_native` measures token generation through the
   native nxrt decoder-with-past adapter and the same engine decode loop as ORT,
-  with forward passes through `onnx-runtime-session::InferenceSession::run`.
+  with forward passes through `nxrt-session::InferenceSession::run`.
   For an identical steady-window native-vs-ORT comparison, build with
   `--features native-cuda,ort-cuda` and run the same command with
   `--backend native` and `--backend ort`.
@@ -69,7 +69,7 @@ cargo run --release -p nxrt-bench \
 
 CUDA kernels expose per-op `cuda_graph_compatible()` predicates, aggregated by
 the CUDA EP's `subgraph_graph_capturable()` eligibility gate. The
-`onnx-runtime-session` is currently CPU-only and has no session-level CUDA graph
+`nxrt-session` is currently CPU-only and has no session-level CUDA graph
 capture/replay API. `--ep cuda --cuda-graph` reports that limitation rather than
 silently using CPU or faking graph replay. Unsupported operators retain the
 native session's actionable missing-kernel error.

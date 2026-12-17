@@ -56,7 +56,7 @@ See [`docs/execution/EAGER.md` §1](docs/execution/EAGER.md#1-design-principles)
 **Public names are consistent across each ecosystem.**
 
 - Product, CLI, and Python packages: `nxrt` / `nxrt-server`; C ABI symbols: `nxrt_*`.
-- Runtime Rust crates: `onnx-runtime-*`; GenAI-stack Rust crates: `nxrt` / `nxrt-*` (with maintained upstream forks under `onnx-genai-*`).
+- Workspace Rust crates: `nxrt` / `nxrt-*` (with standalone ONNX tooling crates under `onnx-*`).
 - Do not reintroduce legacy `ort2_*` public symbols.
 
 See [`docs/architecture/CRATE_RESERVATION.md`](docs/architecture/CRATE_RESERVATION.md).

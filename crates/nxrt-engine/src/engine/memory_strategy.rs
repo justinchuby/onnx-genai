@@ -1,5 +1,5 @@
 use super::*;
-use onnx_runtime_ir::{Graph, WeightRef};
+use nxrt_ir::{Graph, WeightRef};
 
 /// Render an optional byte capacity/budget for a plan decision. `None` means the
 /// value could not be measured and is reported as `Unknown` — never as a
@@ -36,14 +36,10 @@ pub(crate) struct MemoryStrategyOverrides {
 }
 
 #[cfg(feature = "native-backend")]
-pub(crate) fn cpu_weight_cache_predicted_bytes(graph: &onnx_runtime_ir::Graph) -> u64 {
-    onnx_runtime_ep_cpu::planned_nbits_retained_bytes(graph)
-        .saturating_add(onnx_runtime_ep_cpu::weight_transpose_cache_predicted_bytes(
-            graph,
-        ))
-        .saturating_add(onnx_runtime_ep_cpu::matmul_dense_cache_predicted_bytes(
-            graph,
-        ))
+pub(crate) fn cpu_weight_cache_predicted_bytes(graph: &nxrt_ir::Graph) -> u64 {
+    nxrt_ep_cpu::planned_nbits_retained_bytes(graph)
+        .saturating_add(nxrt_ep_cpu::weight_transpose_cache_predicted_bytes(graph))
+        .saturating_add(nxrt_ep_cpu::matmul_dense_cache_predicted_bytes(graph))
 }
 
 pub(crate) struct MemoryStrategyPlanInput<'a> {
@@ -123,7 +119,7 @@ pub(crate) const MANAGED_WEIGHT_STREAMING_ENV: &str = "ONNX_GENAI_MANAGED_WEIGHT
 /// (case/whitespace-insensitive) force the managed path.
 ///
 /// This deliberately follows the "unrecognized falls to the safe default" shape
-/// of [`onnx_runtime_ep_api::offload::scan_resistant_from_env_value`] rather than the
+/// of [`nxrt_ep_api::offload::scan_resistant_from_env_value`] rather than the
 /// `ONNX_GENAI_WEIGHT_OFFLOAD_ASYNC_PAGEIN` trap, where an unrecognized value
 /// silently selects the *slow* path. Here the safe default is the fast
 /// fallback, so an unrecognized value must NOT force the slow managed path.
@@ -139,11 +135,11 @@ pub(crate) fn force_managed_weight_streaming_from_env_value(value: Option<&str>)
 
 pub(crate) fn analyze_model_memory(
     model_path: &Path,
-    limits: &onnx_runtime_loader::OnnxLoadLimits,
+    limits: &nxrt_loader::OnnxLoadLimits,
 ) -> anyhow::Result<GraphMemoryEvidence> {
-    match onnx_runtime_loader::load_model(model_path, limits) {
+    match nxrt_loader::load_model(model_path, limits) {
         Ok(graph) => Ok(analyze_graph_memory(&graph)),
-        Err(error @ onnx_runtime_loader::LoaderError::LoadLimit { .. }) => Err(error.into()),
+        Err(error @ nxrt_loader::LoaderError::LoadLimit { .. }) => Err(error.into()),
         Err(error) => Ok(GraphMemoryEvidence {
             access_pattern: WeightAccessPattern::Unknown,
             per_layer_weight_bytes: Vec::new(),
@@ -155,15 +151,15 @@ pub(crate) fn analyze_model_memory(
 #[cfg(feature = "native-backend")]
 pub(crate) fn analyze_model_memory_with_keyed_weights(
     model_path: &Path,
-    files: &[onnx_runtime_loader::KeyedWeightFile],
-    limits: &onnx_runtime_loader::OnnxLoadLimits,
+    files: &[nxrt_loader::KeyedWeightFile],
+    limits: &nxrt_loader::OnnxLoadLimits,
 ) -> anyhow::Result<GraphMemoryEvidence> {
     if files.is_empty() {
         return analyze_model_memory(model_path, limits);
     }
-    match onnx_runtime_loader::load_model_with_keyed_weights(model_path, files, limits) {
+    match nxrt_loader::load_model_with_keyed_weights(model_path, files, limits) {
         Ok((graph, _weights)) => Ok(analyze_graph_memory(&graph)),
-        Err(error @ onnx_runtime_loader::LoaderError::LoadLimit { .. }) => Err(error.into()),
+        Err(error @ nxrt_loader::LoaderError::LoadLimit { .. }) => Err(error.into()),
         Err(error) => Ok(GraphMemoryEvidence {
             access_pattern: WeightAccessPattern::Unknown,
             per_layer_weight_bytes: Vec::new(),
@@ -875,32 +871,30 @@ fn unenforced_budget_overrun(plan: &MemoryStrategyPlan) -> Option<(u64, f64)> {
 
 #[cfg(feature = "native-cuda")]
 pub(crate) fn memory_strategy_overrides_from_cuda_env(
-    policy: onnx_runtime_ep_api::offload::DeviceOffloadPolicy,
+    policy: nxrt_ep_api::offload::DeviceOffloadPolicy,
 ) -> MemoryStrategyOverrides {
     MemoryStrategyOverrides {
-        weight_offload: std::env::var_os(onnx_runtime_ep_api::offload::WEIGHT_OFFLOAD_ENV)
+        weight_offload: std::env::var_os(nxrt_ep_api::offload::WEIGHT_OFFLOAD_ENV)
             .map(|_| policy.enabled),
         device_budget_bytes: std::env::var_os(
-            onnx_runtime_ep_api::offload::WEIGHT_OFFLOAD_DEVICE_BYTES_ENV,
+            nxrt_ep_api::offload::WEIGHT_OFFLOAD_DEVICE_BYTES_ENV,
         )
         .and(policy.device_budget_bytes),
         scan_resistant_dense: std::env::var_os(
-            onnx_runtime_ep_api::offload::WEIGHT_OFFLOAD_SCAN_RESISTANT_ENV,
+            nxrt_ep_api::offload::WEIGHT_OFFLOAD_SCAN_RESISTANT_ENV,
         )
         .map(|_| policy.scan_resistant_dense),
-        async_pagein: std::env::var_os(
-            onnx_runtime_ep_api::offload::WEIGHT_OFFLOAD_ASYNC_PAGEIN_ENV,
-        )
-        .map(|_| policy.async_pagein),
+        async_pagein: std::env::var_os(nxrt_ep_api::offload::WEIGHT_OFFLOAD_ASYNC_PAGEIN_ENV)
+            .map(|_| policy.async_pagein),
     }
 }
 
 #[cfg(feature = "native-cuda")]
 pub(crate) fn cuda_policy_from_memory_strategy_plan(
     plan: &MemoryStrategyPlan,
-) -> onnx_runtime_ep_api::offload::DeviceOffloadPolicy {
+) -> nxrt_ep_api::offload::DeviceOffloadPolicy {
     let application = plan.runtime_application();
-    onnx_runtime_ep_api::offload::DeviceOffloadPolicy {
+    nxrt_ep_api::offload::DeviceOffloadPolicy {
         enabled: application.weight_offload_enabled,
         managed_no_spill: application.managed_no_spill,
         managed_limit_bytes: application.managed_limit_bytes,
@@ -911,16 +905,16 @@ pub(crate) fn cuda_policy_from_memory_strategy_plan(
         // Byte-aware residency is an opt-in A/B knob (#837 item 3), not a
         // memory-strategy decision, so it is read straight from the environment
         // rather than threaded through the runtime-application config.
-        byte_aware_residency: onnx_runtime_ep_api::offload::byte_aware_residency_from_env(),
+        byte_aware_residency: nxrt_ep_api::offload::byte_aware_residency_from_env(),
         // Eviction-order probe (#888): default LRU (byte-identical to shipped),
         // read straight from the environment like the byte-aware knob above so
         // the eviction-order investigation needs no runtime-application field.
-        evict_order_probe: onnx_runtime_ep_api::offload::evict_order_probe_from_env(),
+        evict_order_probe: nxrt_ep_api::offload::evict_order_probe_from_env(),
         // Zero-copy hybrid (#864): opt-in A/B knob read straight from the
         // environment, like the byte-aware and eviction-order knobs above, so it
         // needs no runtime-application field. Inert unless managed streaming is
         // active (offload on + VMM stable-VA).
-        zero_copy_hybrid: onnx_runtime_ep_api::offload::zero_copy_hybrid_from_env(),
+        zero_copy_hybrid: nxrt_ep_api::offload::zero_copy_hybrid_from_env(),
         dynamic_kv_weight_lending: nxrt_runtime_config::runtime_config().dynamic_kv_weight_lending,
     }
 }
@@ -956,8 +950,8 @@ pub(crate) fn analyze_graph_memory(graph: &Graph) -> GraphMemoryEvidence {
         Dense,
         Routed,
     }
-    let category = |node: &onnx_runtime_ir::Node| match (
-        onnx_runtime_ir::normalize_domain(node.domain()),
+    let category = |node: &nxrt_ir::Node| match (
+        nxrt_ir::normalize_domain(node.domain()),
         node.op_type.as_str(),
     ) {
         ("", "MatMul") | ("com.microsoft", "MatMulNBits") => Some(Access::Dense),
@@ -1070,7 +1064,7 @@ fn format_resource_limit_for_plan(limit: ResourceLimit) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_runtime_ir::{DataType, Node, NodeId, TensorData};
+    use nxrt_ir::{DataType, Node, NodeId, TensorData};
 
     /// A plan shaped like the one a user gets on the ORT path: the budget is
     /// resolved and reported, and `advisory_only` means nothing will apply it.
@@ -1967,8 +1961,7 @@ mod tests {
         let model_path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-llm/model.onnx.textproto");
         let evidence =
-            analyze_model_memory(&model_path, &onnx_runtime_loader::OnnxLoadLimits::default())
-                .unwrap();
+            analyze_model_memory(&model_path, &nxrt_loader::OnnxLoadLimits::default()).unwrap();
 
         assert_eq!(
             evidence.access_pattern,

@@ -98,8 +98,8 @@ pub(crate) fn draft_decode_input_tokens(
 ///
 /// When no graph is available for inspection this returns `true`, preserving the
 /// previous behaviour for callers that cannot supply one.
-pub(crate) fn graph_accepts_padded_past(graph: &onnx_runtime_ir::Graph) -> bool {
-    fn node_rejects_padded_past(node: &onnx_runtime_ir::Node) -> bool {
+pub(crate) fn graph_accepts_padded_past(graph: &nxrt_ir::Graph) -> bool {
+    fn node_rejects_padded_past(node: &nxrt_ir::Node) -> bool {
         // The standard opset `Attention` (domain "" / "ai.onnx") is the case that
         // cross-checks. The `com.microsoft` attention ops take an explicit valid
         // length and are fine with a padded past.
@@ -107,8 +107,8 @@ pub(crate) fn graph_accepts_padded_past(graph: &onnx_runtime_ir::Graph) -> bool 
             return true;
         }
         node.attributes.values().any(|attr| match attr {
-            onnx_runtime_ir::Attribute::Graph(subgraph) => !graph_accepts_padded_past(subgraph),
-            onnx_runtime_ir::Attribute::Graphs(subgraphs) => {
+            nxrt_ir::Attribute::Graph(subgraph) => !graph_accepts_padded_past(subgraph),
+            nxrt_ir::Attribute::Graphs(subgraphs) => {
                 subgraphs.iter().any(|sub| !graph_accepts_padded_past(sub))
             }
             _ => false,
@@ -144,8 +144,8 @@ pub(crate) struct SharedKvOffer {
 /// A CPU-specific buffer policy does not establish the graph's capabilities.
 /// Qualify CUDA shared-buffer execution from actual attention inputs rather than
 /// treating a CPU allocation choice as the graph's immutable semantics.
-pub(crate) fn graph_uses_explicit_kv_length_attention(graph: &onnx_runtime_ir::Graph) -> bool {
-    fn node_takes_explicit_kv_length(node: &onnx_runtime_ir::Node) -> bool {
+pub(crate) fn graph_uses_explicit_kv_length_attention(graph: &nxrt_ir::Graph) -> bool {
+    fn node_takes_explicit_kv_length(node: &nxrt_ir::Node) -> bool {
         if matches!(
             node.op_type.as_str(),
             "GroupQueryAttention" | "SparseAttention" | "PagedAttention"
@@ -153,10 +153,10 @@ pub(crate) fn graph_uses_explicit_kv_length_attention(graph: &onnx_runtime_ir::G
             return true;
         }
         node.attributes.values().any(|attr| match attr {
-            onnx_runtime_ir::Attribute::Graph(subgraph) => {
+            nxrt_ir::Attribute::Graph(subgraph) => {
                 graph_uses_explicit_kv_length_attention(subgraph)
             }
-            onnx_runtime_ir::Attribute::Graphs(subgraphs) => subgraphs
+            nxrt_ir::Attribute::Graphs(subgraphs) => subgraphs
                 .iter()
                 .any(graph_uses_explicit_kv_length_attention),
             _ => false,
@@ -415,7 +415,7 @@ mod aliasing_tests {
         // `Attention`, which cross-checks `total_sequence_length` against the mask
         // and would otherwise fail at the first decode step.
         use super::graph_accepts_padded_past;
-        use onnx_runtime_ir::{Attribute, Graph, Node, NodeId};
+        use nxrt_ir::{Attribute, Graph, Node, NodeId};
 
         let standard_attention = {
             let mut graph = Graph::default();

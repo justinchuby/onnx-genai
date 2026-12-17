@@ -2,7 +2,7 @@
 //! matmul/linear-algebra, and reduction operators (ported from `torch-onnx/_torchlib/ops/core.py`,
 //! `sequences.py`, and `residual.py`, plus common pre-decomposition ATen ops).
 
-use onnx_runtime_ir::{Attribute, DataType, ValueId};
+use nxrt_ir::{Attribute, DataType, ValueId};
 
 use super::{DispatchOutcome, LoweringCtx, ScalarOrTensor};
 use crate::builder::ShapeElement;
@@ -2370,13 +2370,11 @@ fn scatter_identity_scalar(
             DataType::Uint8 => ctx.builder.const_int_scalar(i64::from(u8::MAX), dt),
             DataType::Uint64 => {
                 let bytes = u64::MAX.to_le_bytes().to_vec();
-                Ok(ctx
-                    .builder
-                    .constant_tensor(onnx_runtime_ir::TensorData::from_raw(
-                        DataType::Uint64,
-                        Vec::new(),
-                        bytes,
-                    )))
+                Ok(ctx.builder.constant_tensor(nxrt_ir::TensorData::from_raw(
+                    DataType::Uint64,
+                    Vec::new(),
+                    bytes,
+                )))
             }
             other => Err(ctx.err(format!(
                 "scatter_reduce(amin) does not support dtype {other:?}"

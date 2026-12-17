@@ -1,9 +1,9 @@
 //! OLMo2 Native/original-wire full scalar and source-bound observation tests.
+use nxrt_ir::DataType;
+use nxrt_loader::{KeyedWeightFile, OpenedWeightSource};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_mobius::gguf::{self, BuildOptions};
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{KeyedWeightFile, OpenedWeightSource};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -177,9 +177,8 @@ fn check(fused: bool) {
         .unwrap()
         .admit_and_map(policy.clone(), || Ok(()))
         .unwrap();
-    let index =
-        onnx_runtime_loader::gguf_index(source.bytes(), source.bytes().len() as u64).unwrap();
-    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+    let index = nxrt_loader::gguf_index(source.bytes(), source.bytes().len() as u64).unwrap();
+    let admitted_group = nxrt_loader::AdmittedGgufGroup::from_sources(
         std::slice::from_ref(&source),
         1,
         source.bytes().len(),
@@ -334,22 +333,22 @@ fn olmo2_native_full_projection_qk_post_norm_and_original_qkv_layouts() {
 fn olmo2_partial_rotary_full_norm_shape_swa_and_source_extras_refuse_then_retry() {
     let fixture = Fixture::olmo2();
     let bytes = fixture.olmo2_bytes(false);
-    let mut index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+    let mut index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
     index.metadata.insert(
         "olmo2.rope.dimension_count",
-        onnx_runtime_loader::GgufMetadataValue::Uint32(4),
+        nxrt_loader::GgufMetadataValue::Uint32(4),
     );
     assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_err());
     index.metadata.remove("olmo2.rope.dimension_count");
     index.metadata.insert(
         "olmo2.attention.sliding_window",
-        onnx_runtime_loader::GgufMetadataValue::Uint32(4),
+        nxrt_loader::GgufMetadataValue::Uint32(4),
     );
     assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_err());
     index.metadata.remove("olmo2.attention.sliding_window");
     index.metadata.insert(
         "olmo2.attention.sliding_window_pattern",
-        onnx_runtime_loader::GgufMetadataValue::Bool(false),
+        nxrt_loader::GgufMetadataValue::Bool(false),
     );
     assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_err());
     index
@@ -371,8 +370,7 @@ fn olmo2_partial_rotary_full_norm_shape_swa_and_source_extras_refuse_then_retry(
         .unwrap()
         .2 = vec![4, 6];
     let wrong_bytes = wrong.olmo2_bytes(false);
-    let wrong_index =
-        onnx_runtime_loader::gguf_index(&wrong_bytes, wrong_bytes.len() as u64).unwrap();
+    let wrong_index = nxrt_loader::gguf_index(&wrong_bytes, wrong_bytes.len() as u64).unwrap();
     assert!(
         gguf::inspect_headers(&wrong_index, options(DataType::Float32), None).is_err(),
         "flat Q scale must not be reinterpreted as head-specific rank-two scale"
@@ -385,8 +383,7 @@ fn olmo2_partial_rotary_full_norm_shape_swa_and_source_extras_refuse_then_retry(
         (0..24).flat_map(|_| 0.75f32.to_le_bytes()).collect(),
     ));
     let wrong_bytes = wrong.olmo2_bytes(false);
-    let wrong_index =
-        onnx_runtime_loader::gguf_index(&wrong_bytes, wrong_bytes.len() as u64).unwrap();
+    let wrong_index = nxrt_loader::gguf_index(&wrong_bytes, wrong_bytes.len() as u64).unwrap();
     assert!(
         gguf::inspect_headers(&wrong_index, options(DataType::Float32), None).is_err(),
         "an unexpected original pre-norm tensor cannot be silently discarded"

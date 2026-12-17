@@ -1,8 +1,8 @@
 //! Bounded target-state layout and payload codec; the Native-core frame owns framing.
 use super::node_state::NativeNodeStateLayout;
 use super::*;
-use onnx_runtime_memory_api::Tier;
-use onnx_runtime_memory_governor::{MemoryGovernor, MemoryLease};
+use nxrt_memory_api::Tier;
+use nxrt_memory_governor::{MemoryGovernor, MemoryLease};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 
@@ -94,7 +94,7 @@ fn dtype(raw: u8) -> anyhow::Result<DataType> {
         })
 }
 fn bytes(kind: DataType, shape: &[usize]) -> anyhow::Result<u64> {
-    onnx_runtime_ir::checked_expected_bytes(kind, shape)
+    nxrt_ir::checked_expected_bytes(kind, shape)
         .map(u64::try_from)
         .transpose()?
         .context("Native state tensor dimensions overflow; restore an intact state file")
@@ -288,7 +288,7 @@ impl NativeDecodeSession {
         );
         anyhow::ensure!(
             self.semantic_payload_scope()?.host_authority_id()
-                == memory.authority_id(onnx_runtime_memory_api::Tier::Host),
+                == memory.authority_id(nxrt_memory_api::Tier::Host),
             "Native read-container quota names a different Host authority; use this decoder's owning Engine governor"
         );
         publication.verify_scope(self.semantic_payload_scope()?)?;
@@ -340,7 +340,7 @@ impl NativeDecodeSession {
                             .context("Native read-container header size overflows; reduce the imported state")?,
                         times(
                             past_map_count as u64,
-                            (std::mem::size_of::<(String, onnx_runtime_session::PendingHostTensor)>() as u64)
+                            (std::mem::size_of::<(String, nxrt_session::PendingHostTensor)>() as u64)
                                 .checked_add(std::mem::size_of::<(String, Arc<super::past_state::NativePastTensor>)>() as u64)
                                 .and_then(|bytes| bytes.checked_mul(4))
                                 .and_then(|bytes| bytes.checked_add(std::mem::size_of::<super::past_state::NativePastTensor>() as u64 + 2 * std::mem::size_of::<usize>() as u64))
@@ -403,7 +403,7 @@ impl NativeDecodeSession {
                 continue;
             }
             let mut read = Ok(());
-            let tensor=onnx_runtime_session::PendingHostTensor::new(allocator.fill(dtype(spec.dtype)?,spec.shape,|bytes| {
+            let tensor=nxrt_session::PendingHostTensor::new(allocator.fill(dtype(spec.dtype)?,spec.shape,|bytes| {
                 read=reader.read_exact(bytes);
 
                 Ok(())
@@ -451,7 +451,7 @@ impl NativeDecodeSession {
                 // already contiguous `[1, H, layout.len, D]`.
                 for spec in entries {
                     let mut read = Ok(());
-                    let tensor = onnx_runtime_session::PendingHostTensor::new(
+                    let tensor = nxrt_session::PendingHostTensor::new(
                         allocator
                             .fill(dtype(spec.dtype)?, spec.shape, |bytes| {
                                 read = reader.read_exact(bytes);
@@ -519,7 +519,7 @@ impl NativeDecodeSession {
         };
         let last_conditioning = layout.hidden.as_ref().map(|specs| -> anyhow::Result<_> {
             let len = specs.iter().try_fold(0usize, |n, spec| n.checked_add(spec.width).context("Native conditioning feature count overflows"))?;
-            let mut offsets = onnx_runtime_session::PendingHostArray::new(allocator.array::<u64>(specs.len().checked_add(1).context("Native conditioning offset count overflows")?)
+            let mut offsets = nxrt_session::PendingHostArray::new(allocator.array::<u64>(specs.len().checked_add(1).context("Native conditioning offset count overflows")?)
                 .context("admit Native conditioning offsets before reading; release Host headroom")?);
             let mut expected = 0u64;
             for (index, offset) in offsets.as_mut_slice().iter_mut().enumerate() {
@@ -528,7 +528,7 @@ impl NativeDecodeSession {
                 anyhow::ensure!(*offset == expected, "Native conditioning offset {index} disagrees with declared output widths; restore an intact file");
                 if let Some(spec) = specs.get(index) { expected = expected.checked_add(u64::try_from(spec.width)?).context("Native conditioning offset overflows")?; }
             }
-            let mut values = onnx_runtime_session::PendingHostArray::new(allocator.array::<f32>(len).context("admit Native conditioning file payload before reading; release Host headroom")?);
+            let mut values = nxrt_session::PendingHostArray::new(allocator.array::<f32>(len).context("admit Native conditioning file payload before reading; release Host headroom")?);
             for value in values.as_mut_slice() {
                 let mut bytes = [0; 4]; reader.read_exact(&mut bytes).context("read complete Native conditioning values; restore an intact file")?;
                 *value = f32::from_le_bytes(bytes);
@@ -634,14 +634,14 @@ impl NativeDecodeSession {
         let mut index = 0;
         self.session.visit_initial_node_execution_states(|node, codec| {
             let spec = layout.node_states.get(index).ok_or_else(||
-                onnx_runtime_session::SessionError::Internal(format!(
+                nxrt_session::SessionError::Internal(format!(
                     "Native file omits semantic node {node}; restore a complete file from this graph")))?;
             if !spec.matches(node, codec.portable_schema()) {
-                return Err(onnx_runtime_session::SessionError::Internal(format!(
+                return Err(nxrt_session::SessionError::Internal(format!(
                     "Native file semantic node/schema mismatch at {node}: file node {} graphs {:?} schema '{}'; restore the original graph and codec", spec.node, spec.graphs, spec.schema)).into());
             }
             validated.push(node_state::ValidatedNodeLayout::new(spec, node, codec.portable_schema())
-                .map_err(|error| onnx_runtime_session::SessionError::Internal(format!("validate Native semantic participant {node}: {error:#}")))?);
+                .map_err(|error| nxrt_session::SessionError::Internal(format!("validate Native semantic participant {node}: {error:#}")))?);
             index += 1;
             Ok(())
         }).context("validate Native semantic manifest before reading payloads")?;

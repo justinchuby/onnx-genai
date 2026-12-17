@@ -1,11 +1,9 @@
 use super::*;
 use crate::native_decode::{NativeDecodeDevice, NativeDecodeLoadOptions};
+use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
+use nxrt_memory_api::{DeviceKey, Tier};
+use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
 use nxrt_metadata::{DecoderAbi, KvOwnership, SequenceInputKind};
-use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
-use onnx_runtime_memory_api::{DeviceKey, Tier};
-use onnx_runtime_memory_governor::{
-    LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
-};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -87,7 +85,7 @@ impl Fixture {
         kv_mode: nxrt_ort::Eagle3DraftKvMode,
     ) -> anyhow::Result<NativeEagleExecutor> {
         let head = NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
-            onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
+            onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),
             component_name: "eagle_head",
             path,
             package_root: self.root.path(),
@@ -120,7 +118,7 @@ impl Fixture {
             crate::native_model_source::NativeModelSource::File((path).to_path_buf()),
             NativeDecodeDevice::Cpu,
             NativeDecodeLoadOptions {
-                onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
+                onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),
                 state_scope: self.scope.clone(),
                 parameter_overlay_sources: &[],
                 external_mapping_admission: None,
@@ -135,7 +133,7 @@ impl Fixture {
                 io: Some(&io),
                 metadata_max_len: Some(64),
                 key_sequence_lengths_policy: crate::decode::KeySequenceLengthsPolicy::Canonical,
-                decode_precision: onnx_runtime_session::DecodePrecision::Model,
+                decode_precision: nxrt_session::DecodePrecision::Model,
                 decode_batch: Some(1),
             },
         )?;
@@ -1146,7 +1144,7 @@ fn eagle_declared_feature_inventory_executes_one_two_and_four_actual_target_port
             &mut target,
             &crate::keyed_weights::GraphWeightFiles::default(),
             NativeEagleLoadResources {
-                onnx_load_limits: onnx_runtime_loader::OnnxLoadLimits::default(),
+                onnx_load_limits: nxrt_loader::OnnxLoadLimits::default(),
                 portable_files: false,
                 target_output_vocabulary: 3,
                 cpu: fixture.resources.clone(),
@@ -1664,7 +1662,7 @@ fn eagle_complete_file_binds_all_loaded_embedding_map_feature_and_mode_assets_be
 
 fn per_cache_axis_executor(fixture: &Fixture, path: &Path) -> anyhow::Result<NativeEagleExecutor> {
     let head = NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
-        onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
+        onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),
         component_name: "eagle_head",
         path,
         package_root: fixture.root.path(),
@@ -1876,9 +1874,9 @@ fn eagle_graph_failures_name_actual_component_and_retain_session_cause() -> anyh
         assert!(error.to_string().contains("eagle_head"), "{message}");
         assert!(!message.contains("MTP"), "{message}");
         assert!(
-            error.chain().any(|cause| cause
-                .downcast_ref::<onnx_runtime_session::SessionError>()
-                .is_some()),
+            error
+                .chain()
+                .any(|cause| cause.downcast_ref::<nxrt_session::SessionError>().is_some()),
             "original Session error must survive the shared proposer boundary: {message}"
         );
         assert!(
@@ -1916,9 +1914,9 @@ fn eagle_graph_failures_name_actual_component_and_retain_session_cause() -> anyh
     );
     assert!(!message.contains("MTP"), "{message}");
     assert!(
-        error.chain().any(|cause| cause
-            .downcast_ref::<onnx_runtime_session::SessionError>()
-            .is_some()),
+        error
+            .chain()
+            .any(|cause| cause.downcast_ref::<nxrt_session::SessionError>().is_some()),
         "original execution cause must survive: {message}"
     );
     same(&before, &model.capture_state()?)?;

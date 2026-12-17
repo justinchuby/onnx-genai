@@ -115,8 +115,8 @@ fn check_prepared_native_frontend_source_with_state<F: Fn(&[u32]) -> Vec<f32>>(
         atomic::{AtomicUsize, Ordering},
     };
     let original_before = case.original.clone();
-    let original = onnx_runtime_loader::gguf_index(&case.original, case.original.len() as u64)?;
-    let wrapped = onnx_runtime_loader::gguf_index(&case.wrapped, case.wrapped.len() as u64)?;
+    let original = nxrt_loader::gguf_index(&case.original, case.original.len() as u64)?;
+    let wrapped = nxrt_loader::gguf_index(&case.wrapped, case.wrapped.len() as u64)?;
     assert_eq!(
         original.tensors.len(),
         wrapped.tensors.len(),
@@ -163,7 +163,7 @@ fn check_prepared_native_frontend_source_with_state<F: Fn(&[u32]) -> Vec<f32>>(
     }
     for (name, value) in &original.metadata {
         let other = wrapped.metadata.get(name).unwrap();
-        use onnx_runtime_loader::GgufMetadataValue as M;
+        use nxrt_loader::GgufMetadataValue as M;
         fn same_original_fact(a: M<'_>, b: M<'_>) -> bool {
             match (a, b) {
                 (M::String(a), M::String(b)) => a == b,
@@ -276,7 +276,7 @@ fn check_prepared_native_frontend_source_with_state<F: Fn(&[u32]) -> Vec<f32>>(
         .graph
         .initializers()
         .iter()
-        .filter(|(_, weight)| matches!(weight, onnx_runtime_ir::WeightRef::Unresolved { .. }))
+        .filter(|(_, weight)| matches!(weight, nxrt_ir::WeightRef::Unresolved { .. }))
         .map(|(id, _)| imported.graph.value(*id).name.clone().unwrap())
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(

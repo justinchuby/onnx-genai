@@ -79,7 +79,7 @@ fn plugin_discovery_lock() -> &'static Mutex<()> {
 /// ORT Environment — must be created before any sessions.
 /// Typically one per process.
 pub struct Environment {
-    ptr: NonNull<onnx_runtime_ort_sys::OrtEnv>,
+    ptr: NonNull<nxrt_ort_sys::OrtEnv>,
     _name: String,
     #[cfg(feature = "cuda")]
     managed_cuda_allocators: Mutex<
@@ -109,7 +109,7 @@ impl Environment {
         // valid out-parameter. This wrapper owns the returned environment handle.
         crate::error::check_status(unsafe {
             create(
-                onnx_runtime_ort_sys::ORT_LOGGING_LEVEL_WARNING,
+                nxrt_ort_sys::ORT_LOGGING_LEVEL_WARNING,
                 log_id.as_ptr(),
                 &mut ptr,
             )
@@ -125,7 +125,7 @@ impl Environment {
         })
     }
 
-    pub(crate) fn as_ptr(&self) -> *const onnx_runtime_ort_sys::OrtEnv {
+    pub(crate) fn as_ptr(&self) -> *const nxrt_ort_sys::OrtEnv {
         self.ptr.as_ptr()
     }
 

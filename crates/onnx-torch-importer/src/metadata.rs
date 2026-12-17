@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use half::{bf16, f16};
+use nxrt_ir::{DataType, Dim, Graph, TensorData, WeightRef};
 use nxrt_metadata::{
     BatchLayout, ComponentImplementation, ComponentPorts, InferenceMetadata, LiteralValue,
     OutputStage, ScalarValue, SemanticInputRole, SessionLeaseContract, SessionMutationPolicy,
@@ -13,7 +14,6 @@ use nxrt_metadata::{
     WorkflowOutput, WorkflowOutputFamily, WorkflowOutputRole, WorkflowSpec, WorkflowStateCell,
     WorkflowStateClass, WorkflowStateScope, WorkflowStep, parse_metadata_json,
 };
-use onnx_runtime_ir::{DataType, Dim, Graph, TensorData, WeightRef};
 use serde_json::{Value, json};
 
 /// Maximum element count for embedding a nonuniform state initializer inline as

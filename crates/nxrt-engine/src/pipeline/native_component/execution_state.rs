@@ -239,7 +239,7 @@ impl NativeComponentSet {
 // These types encode only the raw complete MTP graph semantic payload.
 use super::{NativeProposerGraph, portable::ComponentStateLayout};
 use crate::native_decode::NativeStateFileLimits;
-use onnx_runtime_memory_governor::{MemoryGovernor, MemoryLease};
+use nxrt_memory_governor::{MemoryGovernor, MemoryLease};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 
@@ -265,7 +265,7 @@ pub(crate) struct ValidatedNativeGraphPortableLayout<'a> {
 fn graph_reserve(memory: &dyn MemoryGovernor, bytes: u64) -> anyhow::Result<MemoryLease> {
     memory
         .reserve(
-            onnx_runtime_memory_api::Tier::Host,
+            nxrt_memory_api::Tier::Host,
             bytes,
             crate::engine::Holder::NativeSessionSnapshot.role(),
             crate::engine::Holder::NativeSessionSnapshot.id(),
@@ -510,8 +510,8 @@ impl ValidatedNativeGraphPortableLayout<'_> {
 mod tests {
     use super::*;
     use crate::ProcessorAllocationScope;
-    use onnx_runtime_memory_api::{DeviceKey, Tier};
-    use onnx_runtime_memory_governor::{
+    use nxrt_memory_api::{DeviceKey, Tier};
+    use nxrt_memory_governor::{
         LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryLimits, ProcessMemoryManager,
     };
     use std::collections::BTreeMap;
@@ -546,9 +546,9 @@ graph {
                 weights: &crate::keyed_weights::GraphWeightFiles::default(),
             },
             &crate::native_decode::NativeDecodeDevice::Cpu,
-            onnx_runtime_ep_cpu::CpuMemoryResources::default(),
+            nxrt_ep_cpu::CpuMemoryResources::default(),
             None,
-            &onnx_runtime_loader::OnnxLoadLimits::default(),
+            &nxrt_loader::OnnxLoadLimits::default(),
         )?;
         set.bind_semantic_payload_scope(scope)?;
         Ok(set)
@@ -588,8 +588,8 @@ graph {
             0,
         )));
         let manager = ProcessMemoryManager::new()?;
-        let resources = onnx_runtime_ep_cpu::CpuMemoryResources::default().with_buffer_memory(
-            onnx_runtime_ep_cpu::CpuBufferMemory::governed(&manager, books.clone())?,
+        let resources = nxrt_ep_cpu::CpuMemoryResources::default().with_buffer_memory(
+            nxrt_ep_cpu::CpuBufferMemory::governed(&manager, books.clone())?,
         )?;
         let scope = ProcessorAllocationScope::external_host(books.clone(), &manager)?;
         let mut set = NativeComponentSet::load(
@@ -600,7 +600,7 @@ graph {
             &crate::native_decode::NativeDecodeDevice::Cpu,
             resources.clone(),
             None,
-            &onnx_runtime_loader::OnnxLoadLimits::default(),
+            &nxrt_loader::OnnxLoadLimits::default(),
         )?;
         set.bind_semantic_payload_scope(scope)?;
         let saved = set.capture_execution_state()?;
@@ -798,13 +798,13 @@ graph {
         let scope = ProcessorAllocationScope::standalone(16 * 1024 * 1024);
         let head = |scope: ProcessorAllocationScope| -> anyhow::Result<Arc<NativeProposerGraph>> {
             let head = NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
-                onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
+                onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),
                 component_name: "mtp_head",
                 path: &path,
                 package_root: root.path(),
                 graph_weights: &crate::keyed_weights::GraphWeightFiles::default(),
                 device: &crate::native_decode::NativeDecodeDevice::Cpu,
-                resources: onnx_runtime_ep_cpu::CpuMemoryResources::default(),
+                resources: nxrt_ep_cpu::CpuMemoryResources::default(),
                 mapping_admission: None,
                 portable_files: true,
             })?;
@@ -877,13 +877,13 @@ graph {
         let scope = ProcessorAllocationScope::standalone(16 * 1024 * 1024);
         let load_head = || -> anyhow::Result<Arc<NativeProposerGraph>> {
             let head = NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
-                onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
+                onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),
                 component_name: "mtp_head",
                 path: &path,
                 package_root: root.path(),
                 graph_weights: &crate::keyed_weights::GraphWeightFiles::default(),
                 device: &crate::native_decode::NativeDecodeDevice::Cpu,
-                resources: onnx_runtime_ep_cpu::CpuMemoryResources::default(),
+                resources: nxrt_ep_cpu::CpuMemoryResources::default(),
                 mapping_admission: None,
                 portable_files: true,
             })?;
@@ -942,13 +942,13 @@ graph {
         let path = graph(root.path())?;
         let scope = ProcessorAllocationScope::standalone(16 * 1024 * 1024);
         let head = NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
-            onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
+            onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),
             component_name: "mtp_head",
             path: &path,
             package_root: root.path(),
             graph_weights: &crate::keyed_weights::GraphWeightFiles::default(),
             device: &crate::native_decode::NativeDecodeDevice::Cpu,
-            resources: onnx_runtime_ep_cpu::CpuMemoryResources::default(),
+            resources: nxrt_ep_cpu::CpuMemoryResources::default(),
             mapping_admission: None,
             portable_files: false,
         })?;

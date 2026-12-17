@@ -46,7 +46,7 @@ flowchart TB
     end
 
     subgraph GenericPlacement[路径 B: 通用按需异构放置路径]
-        COST[onnx-runtime-cost-model<br/>structure / rate = Option Cost]
+        COST[nxrt-cost-model<br/>structure / rate = Option Cost]
         PLAN[PlacementPlanner<br/>supports_op + 可选预算/控制 + 节点溢出 → hetero 凸分区]
         SWG[SharedWeightGroup<br/>按 EpArtifactNamespace 登记驻留权重]
     end
@@ -68,16 +68,16 @@ flowchart TB
 
 | 层 | 所在 crate / 模块 | 核心职责 |
 |---|---|---|
-| 可选标准 QDQ 降级 | `onnx-runtime-optimizer::qdq_lowering` | 按需将均匀块量化权重（`q4_0`/`q8_0`）无损重排为标准 ONNX opset 21 `DequantizeLinear(block_size=32) -> MatMul`（可选附加激活全 QDQ，会引入量化舍入误差） |
-| 显式成本模型 | `onnx-runtime-cost-model` | 用 `structure / rate` 公式给出成本或带宽下界，缺少关键速率时返回 `Option<Cost>::None` |
-| 按需异构放置规划 | `onnx-runtime-session::placement` | 基于节点级 `supports_op`、硬件画像、可选 `MemoryGovernor` 预算与调用方约束，先做节点级溢出再复用 `hetero` 生成凸分区 |
-| 跨会话权重与插件上下文缓存 | `onnx-runtime-ep-api::shared_weights`、`onnx-runtime-session::epcontext_cache` | 按 SHA-256 `WeightId` 内容寻址管理跨会话共享工件；为符合条件的主 `PluginExecutionProvider` 提供组级 `EPContext` 磁盘缓存 |
-| 原生 QAIRT/QNN EP | `onnx-runtime-ep-qnn`、`onnx-runtime-qnn-sys` | 纯 Rust 零 SDK 编译依赖动态加载 `QnnHtp`/`QnnGpu`/`QnnSystem`，在自身编译 pass 中完成子图发现、QDQ 融合、暂存缓冲注册与二进制上下文序列化 |
+| 可选标准 QDQ 降级 | `nxrt-optimizer::qdq_lowering` | 按需将均匀块量化权重（`q4_0`/`q8_0`）无损重排为标准 ONNX opset 21 `DequantizeLinear(block_size=32) -> MatMul`（可选附加激活全 QDQ，会引入量化舍入误差） |
+| 显式成本模型 | `nxrt-cost-model` | 用 `structure / rate` 公式给出成本或带宽下界，缺少关键速率时返回 `Option<Cost>::None` |
+| 按需异构放置规划 | `nxrt-session::placement` | 基于节点级 `supports_op`、硬件画像、可选 `MemoryGovernor` 预算与调用方约束，先做节点级溢出再复用 `hetero` 生成凸分区 |
+| 跨会话权重与插件上下文缓存 | `nxrt-ep-api::shared_weights`、`nxrt-session::epcontext_cache` | 按 SHA-256 `WeightId` 内容寻址管理跨会话共享工件；为符合条件的主 `PluginExecutionProvider` 提供组级 `EPContext` 磁盘缓存 |
+| 原生 QAIRT/QNN EP | `nxrt-ep-qnn`、`nxrt-qnn-sys` | 纯 Rust 零 SDK 编译依赖动态加载 `QnnHtp`/`QnnGpu`/`QnnSystem`，在自身编译 pass 中完成子图发现、QDQ 融合、暂存缓冲注册与二进制上下文序列化 |
 | 静态 KV 双图解码 | `nxrt-engine::native_decode::static_kv_dual` | 在调用方提供的单个 provider 上特化出共享固定 KV 状态的 `AR-N` prefill 与 `AR-1` decode 会话（不驱动 `PlacementPlanner`） |
 
-## 二、原生纯 Rust QAIRT/QNN EP（`onnx-runtime-ep-qnn`）
+## 二、原生纯 Rust QAIRT/QNN EP（`nxrt-ep-qnn`）
 
-`onnx-runtime-ep-qnn`（底层绑定在 `onnx-runtime-qnn-sys`）同时实现两个原生 `ExecutionProvider`:
+`nxrt-ep-qnn`（底层绑定在 `nxrt-qnn-sys`）同时实现两个原生 `ExecutionProvider`:
 
 - **`QnnBackendKind::Htp`**（注册名 `qnn_htp_ep`，`EPContext` 源键 `QnnHtp`）:面向 Qualcomm Hexagon NPU，运行时通过 `libloading` 动态加载 `libQnnHtp.so` / `QnnHtp.dll`。
 - **`QnnBackendKind::Gpu`**（注册名 `qnn_gpu_ep`，`EPContext` 源键 `QnnGpu`）:面向 Qualcomm Adreno GPU（OpenCL），动态加载 `libQnnGpu.so` / `QnnGpu.dll`。
@@ -86,7 +86,7 @@ flowchart TB
 
 ### 1. 纯标准 ONNX 降级与 EP 内部融合
 
-`crates/onnx-runtime-ep-qnn/src/lowering/` 明确拒绝依赖 `com.microsoft::MatMulNBits` 或 `com.microsoft::GroupQueryAttention`，完全以标准 ONNX opset 21–29 算子作为输入契约，在 EP 内部降级至 `qti.aisw` 算子包:
+`crates/nxrt-ep-qnn/src/lowering/` 明确拒绝依赖 `com.microsoft::MatMulNBits` 或 `com.microsoft::GroupQueryAttention`，完全以标准 ONNX opset 21–29 算子作为输入契约，在 EP 内部降级至 `qti.aisw` 算子包:
 
 - **QDQ 与 LPBQ 融合（`lowering/qdq_fusion.rs`）**:识别标准 `DequantizeLinear(INT4/UINT4/INT8, block_size=32) -> MatMul` 及其全 QDQ `uint16` 残差路径。在符合条件的 HTP 配置下会尝试映射为 QNN 低比特块量化（LPBQ，`QNN_QUANTIZATION_ENCODING_BLOCKWISE_EXPANSION`）并通过 `backendValidateOpConfig` 校验；当后端或配置不支持 LPBQ 时，会回退到其他支持的量化编码或显式反量化路径。
 - **Attention 与多模态降级（`lowering/attention.rs`、`lowering/multimodal.rs`）**:将标准 opset 23–29 `Attention` 与多模态视觉/音频子图分解为 QNN HTP/GPU 原生算子微计划（`LoweredTensor::OnnxValue` / `Internal` / `StaticConstant`）。
@@ -110,9 +110,9 @@ flowchart TB
 
 ## 三、成本模型与 `PlacementPlanner` 异构放置
 
-### 1. 诚实的成本模型（`onnx-runtime-cost-model`）
+### 1. 诚实的成本模型（`nxrt-cost-model`）
 
-`onnx-runtime-cost-model` 的核心不变量是 **`cost = structure / rate`** 且**绝不编造未测量的速率**:
+`nxrt-cost-model` 的核心不变量是 **`cost = structure / rate`** 且**绝不编造未测量的速率**:
 
 - **Structure（结构，可移植）**:由图分析（`analyze_graph` / `analyze_node`）与 EP 核匹配期上报的 `bytes_moved`、`estimated_flops`、launch 次数与工作负载类别（`WorkloadClass`、`RooflineRegime`）构成。
 - **Rates（速率，机器相关且必须实测或显式提供）**:`DeviceProfile` 保存按线程数索引的 `MemoryBandwidth` 曲线（而非单一标量）与算力吞吐；`TransferCostMatrix` 保存宿主机与设备间的固定延迟与带宽。
@@ -121,7 +121,7 @@ flowchart TB
 
 ### 2. 资源、能力与控制感知的 `PlacementPlanner`
 
-`crates/onnx-runtime-session/src/placement.rs` 是一个**按需接入**的通用异构放置规划器，聚合四个输入源为每个节点决定归属 EP（基于节点级 `supports_op` 资格判定），然后复用 `crate::hetero::plan_assigned` 生成凸分区与去重后的跨设备传输计划:
+`crates/nxrt-session/src/placement.rs` 是一个**按需接入**的通用异构放置规划器，聚合四个输入源为每个节点决定归属 EP（基于节点级 `supports_op` 资格判定），然后复用 `crate::hetero::plan_assigned` 生成凸分区与去重后的跨设备传输计划:
 
 1. **硬件能力画像（`EpHardwareProfile`）**:静态/动态形状支持（`DynamicShapeSupport`）、量化格式偏好（`QuantizationFormat`）、内存拓扑（`MemoryTopology::UnifiedHost` vs `DiscreteDevice`）与设备容量上限。
 2. **可选内存预算与节点级溢出（`MemoryGovernor`）**:调用方可通过 `EpCandidate::with_memory_governor` 主动采样 `Tier::Host` 或 `Tier::Device` 可用字节（默认 `SessionBuilder` 不会自动挂接 governor），与 `remaining_device_bytes`、`hardware_profile.memory_capacity_bytes`、`PlacementControl::max_device_bytes` 取最小值；超出预算时在**分区之前**按价值密度将较低收益的节点溢出（spill）到合法回退 EP，并记录可诊断原因。
@@ -129,11 +129,11 @@ flowchart TB
 4. **调用方动态控制（`PlacementControl`）**:通过结构选择器 `RegionSelector`（不按模型名或厂商字符串硬编码）表达硬约束（`pin_region`、`exclude_ep`、`require_exclusive`）、软偏好（`latency_vs_memory_bias`）与阶段差异（Prefill vs Decode 成本不对称）；`kv_placement` 在评分阶段通过调整 `HostDynamic`/`DeviceStatic` 偏置影响 `Attention` 节点的归属分配（同时记录于规划结果元数据中），但其本身不负责搬迁 KV 缓冲。
 
 > [!important] 单一分区机制
-> `PlacementPlanner` 不维护第二套图切分器:节点归属与预算溢出完成后，所有合法化与无环凸分区计算都汇聚到 `onnx_runtime_session::hetero`，避免规划器边界与执行器边界分叉。
+> `PlacementPlanner` 不维护第二套图切分器:节点归属与预算溢出完成后，所有合法化与无环凸分区计算都汇聚到 `nxrt_session::hetero`，避免规划器边界与执行器边界分叉。
 
 ## 四、`SharedWeightGroup`、插件 `EPContext` 缓存与标准 QDQ
 
-### 1. 内容寻址 `SharedWeightGroup`（`onnx-runtime-ep-api::shared_weights`）
+### 1. 内容寻址 `SharedWeightGroup`（`nxrt-ep-api::shared_weights`）
 
 `SharedWeightGroup` 将跨会话权重共享抽象为 EP 无关契约:
 
@@ -141,9 +141,9 @@ flowchart TB
 - 每个 EP 在独立的 `EpArtifactNamespace` 下挂载自己的编译权重或共享二进制上下文。
 - 每个加入分组的会话持有 RAII `SharedWeightSessionGuard`；当最后一个引用会话销毁时，对应共享工件自动释放，避免进程级全局泄漏。
 
-### 2. 插件专用 `EpContextDiskCache`（`onnx-runtime-session::epcontext_cache`）
+### 2. 插件专用 `EpContextDiskCache`（`nxrt-session::epcontext_cache`）
 
-`SessionBuilder` 中的宿主侧 `EpContextDiskCache` **仅针对符合条件的主 `PluginExecutionProvider` 生效**（原生 `onnx-runtime-ep-qnn` 走上文 `QnnSharedContext` 自身的二进制 save/load API，不经由该插件缓存路径）:
+`SessionBuilder` 中的宿主侧 `EpContextDiskCache` **仅针对符合条件的主 `PluginExecutionProvider` 生效**（原生 `nxrt-ep-qnn` 走上文 `QnnSharedContext` 自身的二进制 save/load API，不经由该插件缓存路径）:
 
 - 缓存键 `EpContextCacheKey` 是 `(图拓扑 + 解析后的静态形状 + initializer 摘要 + 插件身份与选项)` 的 64 位十六进制 SHA-256 指纹（带版本标签 `nxrt-epcontext-cache-v4`），构造与反序列化边界强制校验 64 字符十六进制格式，拒绝任何路径穿越字符。
 - `EpContextGroupManifest`（版本 1）支持向同一模型权重组**增量追加**新的形状 profile（如已有 `ar64`、`ar1`，后续新增 `ar128` 时不会令既有缓存失效），记录 `*_ctx.onnx` 与可选的 `.compat` 兼容性侧车路径。
@@ -151,10 +151,10 @@ flowchart TB
 
 ### 3. 可选标准 QDQ 降级与 ORT 1.32 插件宿主 ABI
 
-除原生 `onnx-runtime-ep-qnn` 外，运行时还补齐了两条生态互通能力:
+除原生 `nxrt-ep-qnn` 外，运行时还补齐了两条生态互通能力:
 
-- **`StandardBlockQuantizedQdqLowering`（`onnx-runtime-optimizer::qdq_lowering`）**:这是一个按需启用的优化 pass，将符合条件的均匀块量化投影（`q4_0`/`q8_0`）**无损**改写为标准 ONNX opset 21 `DequantizeLinear(axis=0, block_size=32) -> MatMul`（默认预转置权重至 `[K, N]` 以省去运行期 `Transpose`）。若额外配置了 `ActivationQdqConfig`（如 `symmetric_uint16`）在 `MatMul` 两侧插入 `QuantizeLinear -> DequantizeLinear`，则激活与输出会经历量化舍入与截断（**有损**）。标准 QDQ 表达提升了跨 EP 可移植性，但具体消费或融合能力仍取决于各目标后端对 opset 21 块量化 QDQ 的实际支持与校验。
-- **ORT 1.32 插件宿主 ABI（`onnx-runtime-ep-api::abi::host`、`onnx-runtime-session::plugin_provider`）**:在入站 ORT C ABI 宿主层扩展了版本化 `SessionOptions` 键值配置、设备能力与 `EPContext` 编译模型兼容性查询，使外部 ORT 风格 NPU 插件无需维护平行私有 ABI 即可接入原生会话。
+- **`StandardBlockQuantizedQdqLowering`（`nxrt-optimizer::qdq_lowering`）**:这是一个按需启用的优化 pass，将符合条件的均匀块量化投影（`q4_0`/`q8_0`）**无损**改写为标准 ONNX opset 21 `DequantizeLinear(axis=0, block_size=32) -> MatMul`（默认预转置权重至 `[K, N]` 以省去运行期 `Transpose`）。若额外配置了 `ActivationQdqConfig`（如 `symmetric_uint16`）在 `MatMul` 两侧插入 `QuantizeLinear -> DequantizeLinear`，则激活与输出会经历量化舍入与截断（**有损**）。标准 QDQ 表达提升了跨 EP 可移植性，但具体消费或融合能力仍取决于各目标后端对 opset 21 块量化 QDQ 的实际支持与校验。
+- **ORT 1.32 插件宿主 ABI（`nxrt-ep-api::abi::host`、`nxrt-session::plugin_provider`）**:在入站 ORT C ABI 宿主层扩展了版本化 `SessionOptions` 键值配置、设备能力与 `EPContext` 编译模型兼容性查询，使外部 ORT 风格 NPU 插件无需维护平行私有 ABI 即可接入原生会话。
 
 ## 五、静态 KV 双图解码（`StaticKvDualGraph`）
 

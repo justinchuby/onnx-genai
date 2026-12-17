@@ -9,15 +9,15 @@ use crate::logits::{ProcessorChain, TokenId};
 use crate::pipeline::generation::GenerationRequest;
 use crate::sampling::sample_greedy;
 use anyhow::{Context, bail};
+use nxrt_ir::{DataType, DeviceType, Dim, SymbolId};
 use nxrt_metadata::{DecoderAbi, KvOwnership, SequenceInputKind};
 use nxrt_model_io::Tokenizer;
-use onnx_runtime_ir::{DataType, DeviceType, Dim, SymbolId};
-use onnx_runtime_session::{
+use nxrt_session::{
     CaptureDeclineReport, DecodePrecision, DeviceAllocationCounts, DeviceBindingTransferStats,
     DeviceBuffer, DeviceGraphCaptureResult, DeviceIoBinding, DevicePreference, InferenceSession,
     Tensor,
 };
-use onnx_runtime_tracer::{Args, TraceContext, capture_rejected};
+use nxrt_tracer::{Args, TraceContext, capture_rejected};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -177,7 +177,7 @@ pub struct NativeDecodeSession {
     cpu_owner_isolation: bool,
     semantic_payload_scope: Option<crate::ProcessorAllocationScope>,
     shared_state_allocator:
-        Option<Arc<onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>>,
+        Option<Arc<nxrt_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>>,
     shared_state_pool: Option<shared_state_pool::Pool>,
     device_sampler: Option<device_sampler::DeviceLogitsSampler>,
     prefill_progress: Option<crate::decode_loop::PrefillProgressScope>,
@@ -193,7 +193,7 @@ pub struct NativeDecodeSession {
     request_bindings: Option<NativeRequestBindings>,
     // These ports are factory-created alongside this exact lowered graph.
     // Their names alone never grant public routed-input override permission.
-    parameter_inputs: Vec<onnx_runtime_ir::parameter_overlay::ParameterInputLayout>,
+    parameter_inputs: Vec<nxrt_ir::parameter_overlay::ParameterInputLayout>,
     conditioning_identity: Option<NativeConditioningIdentity>,
     exact_source_ports: Vec<String>,
     logits: String,
@@ -247,7 +247,7 @@ pub struct NativeDecodeSession {
     has_plugin_fused: bool,
     has_sparse_indexed_attention: bool,
     #[cfg(target_os = "macos")]
-    retained_host_kv_allocator: Option<onnx_runtime_session::HostTensorAllocator>,
+    retained_host_kv_allocator: Option<nxrt_session::HostTensorAllocator>,
     /// Coordinate rank of the `position_ids` input, derived from the graph's
     /// declared physical shape (`1` = conventional `[1, S]`; `N > 1` = multi-axis
     /// mrope `[N, 1, S]`). All position tensors this session builds honor it, so
@@ -488,13 +488,13 @@ impl NativeSnapshotDescriptors {
 pub(crate) struct NativeReadFunding {
     publication: crate::native_file_publication::NativeFileReadLease,
     // This mandatory read-container allowance is not a replaceable capture quota.
-    _container: Arc<onnx_runtime_memory_governor::MemoryLease>,
-    _canonical_metadata: Option<Arc<onnx_runtime_memory_governor::MemoryLease>>,
-    _generated_metadata: Option<Arc<onnx_runtime_memory_governor::MemoryLease>>,
-    _parsed_metadata: Arc<onnx_runtime_memory_governor::MemoryLease>,
+    _container: Arc<nxrt_memory_governor::MemoryLease>,
+    _canonical_metadata: Option<Arc<nxrt_memory_governor::MemoryLease>>,
+    _generated_metadata: Option<Arc<nxrt_memory_governor::MemoryLease>>,
+    _parsed_metadata: Arc<nxrt_memory_governor::MemoryLease>,
 }
 pub(crate) struct NativeSnapshotFunding {
-    _legacy_snapshot_quota: Option<Arc<onnx_runtime_memory_governor::MemoryLease>>,
+    _legacy_snapshot_quota: Option<Arc<nxrt_memory_governor::MemoryLease>>,
     // Shared imported backing keeps this single original read owner, never an
     // operation-history chain. Further read-quota reconciliation is explicit.
     _read: Option<Arc<NativeReadFunding>>,
@@ -525,10 +525,7 @@ impl NativeSnapshotFundingOwner {
 
 impl NativePastSnapshot {
     /// Keep the major capture lease with the shared snapshot funding owner.
-    pub(crate) fn retain_snapshot_lease(
-        &mut self,
-        lease: onnx_runtime_memory_governor::MemoryLease,
-    ) {
+    pub(crate) fn retain_snapshot_lease(&mut self, lease: nxrt_memory_governor::MemoryLease) {
         let read = self
             .snapshot_funding
             .as_ref()
@@ -809,7 +806,7 @@ impl NativeDecodeSession {
     /// Immutable graph actually compiled by the selected Native provider.
     /// Inspect fusion and placement before forwarding inputs without exposing
     /// mutable executor or weight ownership.
-    pub fn compiled_graph(&self) -> &onnx_runtime_ir::Graph {
+    pub fn compiled_graph(&self) -> &nxrt_ir::Graph {
         self.session.graph()
     }
 
@@ -2664,7 +2661,7 @@ impl NativeDecodeSession {
         );
         let bytes = source.try_as_host_bytes().with_context(||
             format!("read Native routed position input '{name}' {:?} shape {expected:?}; supply complete Host coordinate backing", source.dtype))?;
-        let required_bytes = onnx_runtime_ir::checked_expected_bytes(source.dtype, &expected)
+        let required_bytes = nxrt_ir::checked_expected_bytes(source.dtype, &expected)
             .with_context(|| format!("Native routed position input '{name}' {:?} shape {expected:?} byte extent overflows", source.dtype))?;
         anyhow::ensure!(
             bytes.len() == required_bytes,
@@ -2693,7 +2690,7 @@ impl NativeDecodeSession {
                 )
             }
         };
-        let count = onnx_runtime_ir::checked_numel(&expected).with_context(|| {
+        let count = nxrt_ir::checked_numel(&expected).with_context(|| {
             format!(
                 "Native routed position input '{name}' shape {expected:?} element count overflows"
             )
@@ -2899,9 +2896,7 @@ impl NativeDecodeSession {
         1
     }
 
-    pub fn recurrent_state_reservation(
-        &self,
-    ) -> anyhow::Result<(u64, onnx_runtime_memory_api::Tier)> {
+    pub fn recurrent_state_reservation(&self) -> anyhow::Result<(u64, nxrt_memory_api::Tier)> {
         let specialized = self
             .present_to_past
             .iter()
@@ -2916,9 +2911,9 @@ impl NativeDecodeSession {
         );
         let bytes = per_row.saturating_mul(self.concurrent_state_rows() as u64);
         let tier = if self.session.device_id().is_host_accessible() {
-            onnx_runtime_memory_api::Tier::Host
+            nxrt_memory_api::Tier::Host
         } else {
-            onnx_runtime_memory_api::Tier::Device
+            nxrt_memory_api::Tier::Device
         };
         Ok((bytes, tier))
     }
@@ -2944,7 +2939,7 @@ impl NativeDecodeSession {
     pub fn kv_reservation(
         &self,
         max_context: usize,
-    ) -> anyhow::Result<(u64, onnx_runtime_memory_api::Tier)> {
+    ) -> anyhow::Result<(u64, nxrt_memory_api::Tier)> {
         let specialized = self
             .present_to_past
             .iter()
@@ -2964,9 +2959,9 @@ impl NativeDecodeSession {
         // fact about the running system, not about the holder. A CPU EP session
         // holds them in host memory.
         let tier = if self.session.device_id().is_host_accessible() {
-            onnx_runtime_memory_api::Tier::Host
+            nxrt_memory_api::Tier::Host
         } else {
-            onnx_runtime_memory_api::Tier::Device
+            nxrt_memory_api::Tier::Device
         };
         Ok((bytes, tier))
     }
@@ -2984,9 +2979,9 @@ impl NativeDecodeSession {
     /// pool, which is the common case and not a failure.
     pub fn adopt_memory_governor(
         &self,
-        governor: &dyn onnx_runtime_memory_governor::MemoryGovernor,
-        tier: onnx_runtime_memory_api::Tier,
-        holder: onnx_runtime_memory_governor::HolderId,
+        governor: &dyn nxrt_memory_governor::MemoryGovernor,
+        tier: nxrt_memory_api::Tier,
+        holder: nxrt_memory_governor::HolderId,
     ) -> anyhow::Result<u64> {
         Ok(self.session.adopt_memory_governor(governor, tier, holder)?)
     }
@@ -3294,7 +3289,7 @@ impl NativeDecodeSession {
     pub(crate) fn begin_historical_host_arena(
         &mut self,
         maximum_runs: usize,
-    ) -> anyhow::Result<onnx_runtime_session::HostArenaTicket> {
+    ) -> anyhow::Result<nxrt_session::HostArenaTicket> {
         anyhow::ensure!(
             !(self.cpu_kv.is_some()
                 && route_decode_inline_decision(
@@ -3310,7 +3305,7 @@ impl NativeDecodeSession {
     }
     pub(crate) fn finish_historical_host_arena(
         &mut self,
-        ticket: onnx_runtime_session::HostArenaTicket,
+        ticket: nxrt_session::HostArenaTicket,
     ) -> anyhow::Result<()> {
         self.session.finish_temporary_host_arena(ticket).context("retire only temporary historical target storage and return the original arena; failure invalidates this generation")
     }
@@ -3322,7 +3317,7 @@ impl NativeDecodeSession {
         &mut self,
         token_ids: &[TokenId],
         past_len: usize,
-        arena: &onnx_runtime_session::HostArenaTicket,
+        arena: &nxrt_session::HostArenaTicket,
     ) -> anyhow::Result<LogitsBatch> {
         anyhow::ensure!(
             self.supports_past_snapshots(),
@@ -3844,13 +3839,13 @@ impl NativeDecodeSession {
         )
     }
 
-    fn unprepared_workspace_report(&self) -> onnx_runtime_session::WorkspacePreparationReport {
+    fn unprepared_workspace_report(&self) -> nxrt_session::WorkspacePreparationReport {
         let pending = self.session.workspace_node_locations();
         if pending.is_empty() {
-            onnx_runtime_session::WorkspacePreparationReport::NONE
+            nxrt_session::WorkspacePreparationReport::NONE
         } else {
-            onnx_runtime_session::WorkspacePreparationReport::Deferred {
-                known: onnx_runtime_session::WorkspaceBounds::NONE,
+            nxrt_session::WorkspacePreparationReport::Deferred {
+                known: nxrt_session::WorkspaceBounds::NONE,
                 pending: pending.to_vec(),
             }
         }
@@ -3860,14 +3855,14 @@ impl NativeDecodeSession {
         &mut self,
         prompt_tokens: &[TokenId],
         query_rows: usize,
-    ) -> anyhow::Result<onnx_runtime_session::WorkspacePreparationReport> {
+    ) -> anyhow::Result<nxrt_session::WorkspacePreparationReport> {
         self.prepare_generation_workspace_inner(prompt_tokens, query_rows, false)
     }
 
     pub(crate) fn prepare_generation_workspace_preserving_state(
         &mut self,
         prompt_tokens: &[TokenId],
-    ) -> anyhow::Result<onnx_runtime_session::WorkspacePreparationReport> {
+    ) -> anyhow::Result<nxrt_session::WorkspacePreparationReport> {
         self.prepare_generation_workspace_inner(prompt_tokens, prompt_tokens.len(), false)
     }
 
@@ -3877,7 +3872,7 @@ impl NativeDecodeSession {
         tokens: &[TokenId],
         past_len: usize,
         step_inputs: &[(String, Tensor)],
-    ) -> anyhow::Result<onnx_runtime_session::WorkspacePreparationReport> {
+    ) -> anyhow::Result<nxrt_session::WorkspacePreparationReport> {
         if tokens.is_empty() {
             bail!("native workspace preparation requires at least one input token");
         }
@@ -3893,7 +3888,7 @@ impl NativeDecodeSession {
         prompt_tokens: &[TokenId],
         query_rows: usize,
         reset: bool,
-    ) -> anyhow::Result<onnx_runtime_session::WorkspacePreparationReport> {
+    ) -> anyhow::Result<nxrt_session::WorkspacePreparationReport> {
         if prompt_tokens.is_empty() {
             bail!("native workspace preparation requires at least one prompt token");
         }
@@ -4060,7 +4055,7 @@ fn slice_step_inputs(
     step_inputs: &[(String, Tensor)],
     offset: usize,
     len: usize,
-    allocator: &onnx_runtime_session::HostTensorAllocator,
+    allocator: &nxrt_session::HostTensorAllocator,
 ) -> anyhow::Result<Vec<(String, Tensor)>> {
     let mut sliced = Vec::with_capacity(step_inputs.len());
     for (port, tensor) in step_inputs {
@@ -4091,10 +4086,8 @@ fn slice_step_inputs(
 /// Scheduler admission is not a proof that all workspace has been reserved.
 /// Exact deferred demands remain governed at eager dispatch, and failures use
 /// the existing turn-abort path rather than becoming preparation success.
-pub(crate) fn accept_eager_workspace_preparation(
-    report: onnx_runtime_session::WorkspacePreparationReport,
-) {
-    use onnx_runtime_session::WorkspacePreparationReport;
+pub(crate) fn accept_eager_workspace_preparation(report: nxrt_session::WorkspacePreparationReport) {
+    use nxrt_session::WorkspacePreparationReport;
     match report {
         WorkspacePreparationReport::Complete(known) => {
             tracing::debug!(
@@ -4343,7 +4336,7 @@ mod prefill_chunk_tests {
             &step_inputs,
             1,
             2,
-            &onnx_runtime_session::HostTensorAllocator::standalone(),
+            &nxrt_session::HostTensorAllocator::standalone(),
         )
         .expect("slice");
         let (port, tensor) = &sliced[0];
@@ -4367,7 +4360,7 @@ mod prefill_chunk_tests {
             &step_inputs,
             3,
             2,
-            &onnx_runtime_session::HostTensorAllocator::standalone(),
+            &nxrt_session::HostTensorAllocator::standalone(),
         )
         .expect_err("out of range");
         assert!(

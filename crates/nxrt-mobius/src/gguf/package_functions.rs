@@ -12,9 +12,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use onnx_runtime_ir::dequantize_packed::Format;
-use onnx_runtime_ir::onnx::FunctionProto;
-use onnx_runtime_ir::{
+use nxrt_ir::dequantize_packed::Format;
+use nxrt_ir::onnx::FunctionProto;
+use nxrt_ir::{
     Attribute, DataType, Dim, Graph, ModelFunctionKey, Node, NodeId, ValueId, gguf_functions,
 };
 
@@ -467,11 +467,8 @@ pub fn package_gguf_functions(graph: &mut Graph) -> Result<usize> {
     let mut built_functions = Vec::new();
     for (key, func) in new_functions {
         if !graph.model_functions.contains_key(&key) {
-            let model_fn = onnx_runtime_loader::build_model_function(
-                &func,
-                ir_version,
-                model_metadata.clone(),
-            )?;
+            let model_fn =
+                nxrt_loader::build_model_function(&func, ir_version, model_metadata.clone())?;
             built_functions.push((key, model_fn));
         }
     }
@@ -490,7 +487,7 @@ pub fn package_gguf_functions(graph: &mut Graph) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_runtime_ir::{TensorData, ValueId, WeightRef};
+    use nxrt_ir::{TensorData, ValueId, WeightRef};
     use std::sync::Arc;
 
     fn add_val(graph: &mut Graph, name: &str, dtype: DataType, shape: Vec<Dim>) -> ValueId {
@@ -957,14 +954,14 @@ mod tests {
         )
         .expect("canonical func");
         let mut conflicting = canonical.clone();
-        conflicting.node = vec![onnx_runtime_ir::onnx::NodeProto {
+        conflicting.node = vec![nxrt_ir::onnx::NodeProto {
             op_type: "Identity".into(),
             input: vec![conflicting.input[0].clone()],
             output: vec![conflicting.output[0].clone()],
             ..Default::default()
         }];
         let key = ModelFunctionKey::from_function(&conflicting);
-        let conflict_model_fn = onnx_runtime_loader::build_model_function(
+        let conflict_model_fn = nxrt_loader::build_model_function(
             &conflicting,
             g.ir_version,
             g.model_metadata_props.clone(),

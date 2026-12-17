@@ -25,7 +25,7 @@ use crate::nn::{
     Activation, ExpertActivation, ExpertGroupRouting, ExpertGroupScoring, ExpertWeightPlacement,
     RouterScore, Routing, SelectedNormalization,
 };
-use onnx_runtime_loader::{GgufIndex, GgufMetadataValue as M};
+use nxrt_loader::{GgufIndex, GgufMetadataValue as M};
 use std::collections::BTreeMap;
 
 /// Parse `expert_gating_func` per `llama.cpp` enum:

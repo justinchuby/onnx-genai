@@ -1,9 +1,9 @@
 //! Original MPT sources and independent scalar arrays, including exact I32 history.
+use nxrt_ir::{Attribute, DataType};
+use nxrt_loader::{AdmittedGgufGroup, AdmittedWeightSource, OpenedWeightSource};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_mobius::gguf::{self, BuildOptions};
-use onnx_runtime_ir::{Attribute, DataType};
-use onnx_runtime_loader::{AdmittedGgufGroup, AdmittedWeightSource, OpenedWeightSource};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -123,7 +123,7 @@ fn cold(source: &AdmittedWeightSource, authored: &MptSource, embeds: bool) -> gg
             .graph
             .initializers()
             .iter()
-            .filter(|(_, w)| matches!(w, onnx_runtime_ir::WeightRef::Unresolved { .. }))
+            .filter(|(_, w)| matches!(w, nxrt_ir::WeightRef::Unresolved { .. }))
             .map(|(id, _)| built.graph.value(*id).name.clone().unwrap())
             .collect::<BTreeSet<_>>(),
         active,
@@ -311,9 +311,7 @@ fn check(authored: MptSource, export: bool) {
         let mut session = InferenceSession::builder()
             .model_graph_with_keyed_weights(
                 built.graph,
-                vec![onnx_runtime_loader::KeyedWeightFile::gguf_source(
-                    source.clone(),
-                )],
+                vec![nxrt_loader::KeyedWeightFile::gguf_source(source.clone())],
             )
             .external_weight_mapping_admission(admission.clone())
             .device(DevicePreference::Cpu)
@@ -544,10 +542,10 @@ fn mpt_original_sources_roundtrip_roles_and_position_history_proof() {
 
 #[test]
 fn mpt_original_roles_geometry_position_history_and_extensions_refuse_then_mapped_retry() {
-    use onnx_runtime_loader::GgufMetadataValue as M;
+    use nxrt_loader::GgufMetadataValue as M;
     let authored = MptSource::cohorts().remove(0);
     let raw = authored.bytes();
-    let mut index = onnx_runtime_loader::gguf_index(&raw, raw.len() as u64).unwrap();
+    let mut index = nxrt_loader::gguf_index(&raw, raw.len() as u64).unwrap();
     let baseline = gguf::inspect_headers(&index, options(false), None)
         .unwrap()
         .graph()
@@ -629,7 +627,7 @@ fn mpt_original_roles_geometry_position_history_and_extensions_refuse_then_mappe
             values.iter().flat_map(|x| x.to_le_bytes()).collect(),
         ));
         let raw = bad.bytes();
-        let index = onnx_runtime_loader::gguf_index(&raw, raw.len() as u64).unwrap();
+        let index = nxrt_loader::gguf_index(&raw, raw.len() as u64).unwrap();
         let error = gguf::inspect_headers(&index, options(false), None)
             .err()
             .unwrap();
@@ -650,7 +648,7 @@ fn mpt_original_roles_geometry_position_history_and_extensions_refuse_then_mappe
         .unwrap();
     tensor.2 = vec![24, 40];
     let raw = malformed.bytes();
-    let index = onnx_runtime_loader::gguf_index(&raw, raw.len() as u64).unwrap();
+    let index = nxrt_loader::gguf_index(&raw, raw.len() as u64).unwrap();
     let error = gguf::inspect_headers(&index, options(false), None)
         .err()
         .unwrap();
@@ -667,7 +665,7 @@ fn mpt_original_roles_geometry_position_history_and_extensions_refuse_then_mappe
     tensor.2 = vec![18, 32];
     tensor.3.truncate(18 * 32 * 4);
     let raw = learned.bytes();
-    let index = onnx_runtime_loader::gguf_index(&raw, raw.len() as u64).unwrap();
+    let index = nxrt_loader::gguf_index(&raw, raw.len() as u64).unwrap();
     let error = gguf::inspect_headers(&index, options(false), None)
         .err()
         .unwrap();
@@ -682,7 +680,7 @@ fn mpt_original_roles_geometry_position_history_and_extensions_refuse_then_mappe
     let mut session = InferenceSession::builder()
         .model_graph_with_keyed_weights(
             built.graph,
-            vec![onnx_runtime_loader::KeyedWeightFile::gguf_source(source)],
+            vec![nxrt_loader::KeyedWeightFile::gguf_source(source)],
         )
         .external_weight_mapping_admission(admission)
         .device(DevicePreference::Cpu)

@@ -13,7 +13,7 @@
 //! 5. each row terminates on its own end-of-transcript token.
 //!
 //! ```sh
-//! export LD_LIBRARY_PATH=$(find target -type d -path '*onnx-runtime-ort-sys*/out/ort-prebuilt/lib' | head -1):$LD_LIBRARY_PATH
+//! export LD_LIBRARY_PATH=$(find target -type d -path '*nxrt-ort-sys*/out/ort-prebuilt/lib' | head -1):$LD_LIBRARY_PATH
 //! MOBIUS_WHISPER_DIR=/abs/path/to/mobius-whisper-tiny \
 //! WHISPER_WAV=/abs/path/to/audio_16k.wav \
 //! WHISPER_WAV_SHORT=/abs/path/to/audio_short_16k.wav \

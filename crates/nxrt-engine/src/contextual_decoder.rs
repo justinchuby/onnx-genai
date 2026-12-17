@@ -1319,7 +1319,7 @@ mod tests {
     #[test]
     fn unlimited_contextual_numeric_history_is_funded_per_entity_and_empty_tokens_do_not_bypass_capacity()
     -> anyhow::Result<()> {
-        use onnx_runtime_memory_api::Tier;
+        use nxrt_memory_api::Tier;
         let tokenizer = tokenizer(json!({"type":"Sequence","decoders":[
             {"type":"Fuse"},{"type":"Replace","pattern":{"Regex":"never"},"content":""},
             {"type":"WordPiece","prefix":"##","cleanup":false}
@@ -1381,7 +1381,7 @@ mod tests {
         assert!(
             error
                 .chain()
-                .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>()),
+                .any(|cause| cause.is::<nxrt_memory_api::MemoryError>()),
             "{error:#}"
         );
         assert_eq!(state.ids.tokens().as_ptr(), pointer);

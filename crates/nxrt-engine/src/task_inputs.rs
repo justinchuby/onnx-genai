@@ -14,8 +14,8 @@ impl Engine {
             format!("encoded media '{endpoint}' exceeds tensor dimensions; reduce the media size")
         })?;
         let holder = crate::engine::memory_plan::Holder::Activations;
-        let lease = onnx_runtime_memory_governor::MemoryGovernor::reserve(
-            self.governor.memory(), onnx_runtime_memory_api::Tier::Host,
+        let lease = nxrt_memory_governor::MemoryGovernor::reserve(
+            self.governor.memory(), nxrt_memory_api::Tier::Host,
             u64::try_from(bytes.len())?, holder.role(), holder.id(),
         ).with_context(|| format!("reserve encoded media '{endpoint}' input staging; reduce media bytes or increase the host memory budget"))?;
         let mut owned = Vec::new();
@@ -35,7 +35,7 @@ mod tests {
             .join("../../tests/fixtures/onnx_genai_workflows/decision_images");
         let engine = Engine::from_dir(&root, crate::fixture_engine_config()).unwrap();
         let bytes = std::fs::read(root.join("white.png")).unwrap();
-        let tier = onnx_runtime_memory_api::Tier::Host;
+        let tier = nxrt_memory_api::Tier::Host;
         let before = engine.governor().leased_bytes_on(tier);
         let value = engine
             .encoded_media_value("request.picture", &bytes)

@@ -78,19 +78,19 @@ flowchart TD
 | 图像/音频预处理 | `crates/nxrt-preprocess` |
 | OpenAI 兼容的 HTTP 服务与集群路由 | `crates/nxrt-server`、`crates/nxrt-router` |
 | CLI 与 REPL | `crates/nxrt-cli` |
-| ONNX 图表示 | `crates/onnx-runtime-ir` |
+| ONNX 图表示 | `crates/nxrt-ir` |
 | PyTorch `.pt2` 归档导入（opset 29） | `crates/onnx-torch-importer`，再看 [[architecture/PyTorch PT2 Pure-Rust Importer]] |
 | GGUF / Mobius 声明式图构建 | `crates/nxrt-mobius`，再看 [[architecture/GGUF and Mobius Graph Construction]] |
-| 模型加载与外部权重 | `crates/onnx-runtime-loader`、`crates/onnx-model-package` |
-| 图优化、形状推断与算子裁剪 | `crates/onnx-runtime-optimizer`、`crates/onnx-runtime-shape-inference`、`crates/onnx-runtime-operator-selection` |
-| 原生 session/executor 与异构代价模型 | `crates/onnx-runtime-session`、`crates/onnx-runtime-cost-model` |
-| execution-provider 契约 | `crates/onnx-runtime-ep-api` |
-| CPU、CUDA、Drift 或 QNN NPU kernel / 插件 | `crates/onnx-runtime-ep-cpu`、`crates/onnx-runtime-ep-cpu-plugin`、`crates/onnx-runtime-ep-cuda`、`crates/onnx-runtime-ep-cuda-plugin`、`crates/onnx-runtime-ep-drift-plugin`、`crates/onnx-runtime-ep-qnn`、`crates/onnx-runtime-qnn-sys`（参见 [[execution/QNN Execution Provider and Heterogeneous NPU Placement]]） |
-| plugin EP 导出与互操作 | `crates/onnx-runtime-ep-plugin`、`onnx-runtime-ep-api::abi::extensions` |
+| 模型加载与外部权重 | `crates/nxrt-loader`、`crates/onnx-model-package` |
+| 图优化、形状推断与算子裁剪 | `crates/nxrt-optimizer`、`crates/nxrt-shape-inference`、`crates/nxrt-operator-selection` |
+| 原生 session/executor 与异构代价模型 | `crates/nxrt-session`、`crates/nxrt-cost-model` |
+| execution-provider 契约 | `crates/nxrt-ep-api` |
+| CPU、CUDA、Drift 或 QNN NPU kernel / 插件 | `crates/nxrt-ep-cpu`、`crates/nxrt-ep-cpu-plugin`、`crates/nxrt-ep-cuda`、`crates/nxrt-ep-cuda-plugin`、`crates/nxrt-ep-drift-plugin`、`crates/nxrt-ep-qnn`、`crates/nxrt-qnn-sys`（参见 [[execution/QNN Execution Provider and Heterogeneous NPU Placement]]） |
+| plugin EP 导出与互操作 | `crates/nxrt-ep-plugin`、`nxrt-ep-api::abi::extensions` |
 | 内存治理或 VMM | `crates/onnx-runtime-memory-*`,再看 [[memory/Memory Management for Beginners]] |
-| 追踪与性能分析 | `crates/onnx-runtime-tracer` 与 engine 的 `runtime_trace` |
-| 分布式 collective | `crates/onnx-runtime-comm` |
-| Python/C/DLPack 绑定 | `onnx-runtime-python`（含 `nxrt.genai`）、`*-capi`、`onnx-runtime-dlpack` |
+| 追踪与性能分析 | `crates/nxrt-tracer` 与 engine 的 `runtime_trace` |
+| 分布式 collective | `crates/nxrt-comm` |
+| Python/C/DLPack 绑定 | `nxrt-python`（含 `nxrt.genai`）、`*-capi`、`nxrt-dlpack` |
 
 ## 按问题查找文档
 

@@ -127,7 +127,7 @@ impl NativeRequestBindings {
     }
     pub(super) fn from_pending_inputs(
         origin: Arc<()>,
-        mut pending: Vec<(String, onnx_runtime_session::PendingHostTensor)>,
+        mut pending: Vec<(String, nxrt_session::PendingHostTensor)>,
     ) -> anyhow::Result<Self> {
         pending.sort_by(|a, b| a.0.cmp(&b.0));
         let identity = Self::identity_for(
@@ -295,10 +295,7 @@ impl NativeDecodeSession {
         for input in inputs {
             let name = &input.name;
             let tensor = allocator.from_raw(input.dtype, input.shape.clone(), input.bytes()?).with_context(|| format!("admit immutable request-static Native input '{name}'; release Host owners or increase the Host budget"))?;
-            frozen.push((
-                name.clone(),
-                onnx_runtime_session::PendingHostTensor::new(tensor),
-            ));
+            frozen.push((name.clone(), nxrt_session::PendingHostTensor::new(tensor)));
         }
         NativeRequestBindings::from_pending_inputs(Arc::clone(&self.physical_output_origin), frozen)
     }

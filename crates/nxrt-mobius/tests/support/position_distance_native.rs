@@ -84,10 +84,10 @@ fn position_distance_native_signed_slopes_exact_i32_history_and_typed_window_mas
                 (&additive).into(),
             ],
             &[
-                ("is_causal", onnx_runtime_ir::Attribute::Int(0)),
-                ("q_num_heads", onnx_runtime_ir::Attribute::Int(3)),
-                ("kv_num_heads", onnx_runtime_ir::Attribute::Int(3)),
-                ("scale", onnx_runtime_ir::Attribute::Float(1.)),
+                ("is_causal", nxrt_ir::Attribute::Int(0)),
+                ("q_num_heads", nxrt_ir::Attribute::Int(3)),
+                ("kv_num_heads", nxrt_ir::Attribute::Int(3)),
+                ("scale", nxrt_ir::Attribute::Float(1.)),
             ],
         )
         .unwrap();

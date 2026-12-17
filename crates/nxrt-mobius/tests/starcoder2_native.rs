@@ -1,10 +1,10 @@
 //! StarCoder2 LayerNorm/plain MLP/windowed Native execution against independent scalar.
 //! The authored/exported source is also consumed unchanged by the Python oracle driver.
+use nxrt_ir::DataType;
+use nxrt_loader::{KeyedWeightFile, OpenedWeightSource};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_mobius::gguf::{self, BuildOptions};
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{KeyedWeightFile, OpenedWeightSource};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -231,7 +231,7 @@ fn assert_fixture(dtype: DataType, export: bool, window: Option<usize>) {
         .unwrap()
         .admit_and_map(policy.clone(), || Ok(()))
         .unwrap();
-    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+    let admitted_group = nxrt_loader::AdmittedGgufGroup::from_sources(
         std::slice::from_ref(&source),
         1,
         source.bytes().len(),
@@ -387,10 +387,7 @@ fn assert_fixture(dtype: DataType, export: bool, window: Option<usize>) {
     drop(source);
     assert_eq!(policy.live.load(Ordering::SeqCst), 0);
 }
-fn session_graph(
-    group: &onnx_runtime_loader::AdmittedGgufGroup<'_>,
-    dtype: DataType,
-) -> onnx_runtime_ir::Graph {
+fn session_graph(group: &nxrt_loader::AdmittedGgufGroup<'_>, dtype: DataType) -> nxrt_ir::Graph {
     gguf::build(
         group,
         BuildOptions {
@@ -431,8 +428,7 @@ fn starcoder2_missing_window_unknown_fact_and_norm_geometry_refuse_then_retry() 
         .unwrap();
     // Negative header mutations are parser-level tests. The admitted source
     // index remains immutable and is never changed underneath a live session.
-    let mut index =
-        onnx_runtime_loader::gguf_index(source.bytes(), source.bytes().len() as u64).unwrap();
+    let mut index = nxrt_loader::gguf_index(source.bytes(), source.bytes().len() as u64).unwrap();
     let options = BuildOptions {
         sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
         context_limit: None,
@@ -458,7 +454,7 @@ fn starcoder2_missing_window_unknown_fact_and_norm_geometry_refuse_then_retry() 
         .insert("starcoder2.attention.sliding_window", window);
     index.metadata.insert(
         "starcoder2.undeclared_attention",
-        onnx_runtime_loader::GgufMetadataValue::Uint32(0),
+        nxrt_loader::GgufMetadataValue::Uint32(0),
     );
     assert!(gguf::inspect_headers(&index, options, None).is_err());
     index.metadata.remove("starcoder2.undeclared_attention");

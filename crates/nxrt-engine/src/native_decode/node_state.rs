@@ -1,7 +1,7 @@
 //! Governed semantic kernel payloads for the complete Native snapshot path.
 use super::*;
-use onnx_runtime_session::NodeExecutionStatePath;
-use onnx_runtime_session::SessionError;
+use nxrt_session::NodeExecutionStatePath;
+use nxrt_session::SessionError;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 
@@ -158,7 +158,7 @@ pub(crate) struct NodeCaptureInventory {
     schema_bytes: usize,
 }
 impl NodeCaptureInventory {
-    fn add(&mut self, schema: &str) -> onnx_runtime_session::NodeStateVisitResult {
+    fn add(&mut self, schema: &str) -> nxrt_session::NodeStateVisitResult {
         self.count = self.count.checked_add(1).ok_or_else(|| {
             SessionError::Internal(
                 "Native semantic participant count overflow; reduce graph state".into(),
@@ -458,11 +458,9 @@ impl NativeDecodeSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_runtime_ir::{Attribute, DataType, Graph, Node, NodeId, static_shape};
-    use onnx_runtime_memory_api::{DeviceKey, Tier};
-    use onnx_runtime_memory_governor::{
-        LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
-    };
+    use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, static_shape};
+    use nxrt_memory_api::{DeviceKey, Tier};
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
 
     #[test]
     fn semantic_capsule_clone_retains_its_real_host_process_scope_after_session_drop()

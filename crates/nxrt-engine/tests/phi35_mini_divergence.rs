@@ -54,7 +54,7 @@
 //!
 //! The model-independent kernel guard for this class,
 //! `int4_decode_preserves_f32_argmax_where_per_row_int8_activation_flips`
-//! (crate `onnx-runtime-ep-cpu`), catches per-row-vs-per-block int8 regressions
+//! (crate `nxrt-ep-cpu`), catches per-row-vs-per-block int8 regressions
 //! in CI without the multi-GB model. This test pins the exact end-to-end token
 //! when the real model is available:
 //!

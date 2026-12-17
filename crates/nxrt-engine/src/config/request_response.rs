@@ -452,7 +452,7 @@ impl ProcessorConfigurationError {
             || source.chain().any(|cause| {
                 cause.is::<crate::GenerationCancelled>()
                     || cause.is::<std::collections::TryReserveError>()
-                    || cause.is::<onnx_runtime_memory_api::MemoryError>()
+                    || cause.is::<nxrt_memory_api::MemoryError>()
                     || cause.is::<crate::byte_stream::ProbeError>()
                     || matches!(
                         cause.downcast_ref::<fancy_regex::Error>(),

@@ -33,7 +33,7 @@ pub(crate) fn resolve_native_decode_device(
             // information, not a preference, so probe for a usable device
             // instead. `--device cpu` remains the way to ask for the CPU.
             #[cfg(feature = "native-cuda")]
-            if onnx_runtime_ep_cuda::CudaExecutionProvider::is_available(0) {
+            if nxrt_ep_cuda::CudaExecutionProvider::is_available(0) {
                 let device = NativeDecodeDevice::Cuda { index: Some(0) };
                 log_resolved_native_decode_device(
                     &device,
@@ -64,7 +64,7 @@ pub(crate) fn resolve_native_decode_device(
                 forwarded: forwarded_options,
             } = split_plugin_bridge_options(&bridge.options)?;
             let plugin_session_options =
-                onnx_runtime_ep_api::abi::PluginSessionOptions::new(forwarded_options)?;
+                nxrt_ep_api::abi::PluginSessionOptions::new(forwarded_options)?;
             let device = validate_native_decode_device(NativeDecodeDevice::Plugin {
                 library: bridge.lib,
                 registration_name: Some(bridge.registration_name),
@@ -233,7 +233,7 @@ pub(super) fn ensure_native_decode_device_available(
             #[cfg(feature = "native-cuda")]
             {
                 let ordinal = index.unwrap_or(0);
-                onnx_runtime_ep_cuda::CudaExecutionProvider::initialized(ordinal)
+                nxrt_ep_cuda::CudaExecutionProvider::initialized(ordinal)
                     .map(|_| ())
                     .with_context(|| {
                         format!(
@@ -282,20 +282,20 @@ pub struct EngineResourceGovernor {
     /// ledger; a per-caller governor would let each holder believe it had the
     /// whole tier to itself.
     memory: EngineMemoryGovernor,
-    process_memory_manager: onnx_runtime_memory_governor::ProcessMemoryManager,
+    process_memory_manager: nxrt_memory_governor::ProcessMemoryManager,
     /// The fixed device reservation -- weights and runtime overhead -- held as a
     /// lease rather than subtracted before the ledger sees it.
     ///
     /// Kept for its Drop: unloading the model returns these bytes to the tier.
     plan: Arc<std::sync::Mutex<ModelMemoryPlan>>,
     #[cfg(feature = "native-backend")]
-    cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources,
+    cpu_resources: nxrt_ep_cpu::CpuMemoryResources,
     #[cfg(feature = "native-backend")]
     host_sources: super::fixed_weights::NativeHostSources,
     // Capability-selected consumers share one actual managed Host domain.
     // Ordinary loads do not opt into it merely by using a Native backend.
     #[cfg(feature = "native-backend")]
-    managed_host_buffers: std::sync::Mutex<Option<onnx_runtime_ep_cpu::CpuBufferMemory>>,
+    managed_host_buffers: std::sync::Mutex<Option<nxrt_ep_cpu::CpuBufferMemory>>,
 }
 
 /// Real Host/Disk books created before weight-planning payloads can be opened.
@@ -304,8 +304,8 @@ pub struct EngineResourceGovernor {
 pub(crate) struct HostPlanningDomain {
     capacities: CapacityProviders,
     resolved: nxrt_scheduler::ResolvedLimits,
-    local: onnx_runtime_memory_governor::LedgerGovernor,
-    manager: onnx_runtime_memory_governor::ProcessMemoryManager,
+    local: nxrt_memory_governor::LedgerGovernor,
+    manager: nxrt_memory_governor::ProcessMemoryManager,
     #[cfg(feature = "native-backend")]
     host_sources: super::fixed_weights::NativeHostSources,
 }
@@ -345,7 +345,7 @@ impl HostPlanningDomain {
         };
         let manager = match provider {
             Some(provider) => provider.process_memory_manager(),
-            None => onnx_runtime_memory_governor::ProcessMemoryManager::new()?,
+            None => nxrt_memory_governor::ProcessMemoryManager::new()?,
         };
         let host_sources =
             super::fixed_weights::NativeHostSources::new(&manager, Arc::new(local.clone()))?;
@@ -360,7 +360,7 @@ impl HostPlanningDomain {
     #[cfg(feature = "native-backend")]
     pub(super) fn mapping_admission(
         &self,
-    ) -> Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission> {
+    ) -> Arc<dyn nxrt_memory_api::source_mapping::ExternalMappingAdmission> {
         self.host_sources.mapping_admission()
     }
 
@@ -368,17 +368,17 @@ impl HostPlanningDomain {
     pub(super) fn exclusive_cpu_resources(
         &self,
     ) -> anyhow::Result<(
-        onnx_runtime_ep_cpu::CpuMemoryResources,
+        nxrt_ep_cpu::CpuMemoryResources,
         crate::ProcessorAllocationScope,
     )> {
-        use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuMemoryResources, DerivedWeightMemory};
-        let memory: Arc<dyn onnx_runtime_memory_governor::MemoryGovernor + Send + Sync> =
+        use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources, DerivedWeightMemory};
+        let memory: Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync> =
             Arc::new(self.local.clone());
         let resources = CpuMemoryResources::new(
             DerivedWeightMemory::governed(&self.local, Holder::CpuDerivedWeights.id())?,
             Default::default(),
         )?
-        .with_workspace_pool(onnx_runtime_memory_governor::HostWorkspacePool::governed(
+        .with_workspace_pool(nxrt_memory_governor::HostWorkspacePool::governed(
             &self.manager,
             memory.clone(),
         )?)?
@@ -397,7 +397,7 @@ enum GovernorMemorySource<'a> {
     },
     Shared {
         memory: EngineMemoryGovernor,
-        manager: onnx_runtime_memory_governor::ProcessMemoryManager,
+        manager: nxrt_memory_governor::ProcessMemoryManager,
         #[cfg(feature = "native-backend")]
         host_sources: super::fixed_weights::NativeHostSources,
     },
@@ -478,7 +478,7 @@ impl EngineResourceGovernor {
         kv_config: ModelKvConfig,
         cuda_device_index: Option<u32>,
         memory: EngineMemoryGovernor,
-        process_memory_manager: onnx_runtime_memory_governor::ProcessMemoryManager,
+        process_memory_manager: nxrt_memory_governor::ProcessMemoryManager,
         #[cfg(feature = "native-backend")] host_sources: super::fixed_weights::NativeHostSources,
     ) -> Result<Self, ResourceError> {
         let capacities = capacity_providers_for_device(&limits, cuda_device_index);
@@ -512,7 +512,7 @@ impl EngineResourceGovernor {
         provider: Option<&SharedMemoryAuthorityProvider>,
         domain: Option<&DeviceCompatibilityDomain>,
         host_planning: Option<HostPlanningDomain>,
-        shared_cpu_derived_weights: Option<&onnx_runtime_ep_cpu::CpuMemoryResources>,
+        shared_cpu_derived_weights: Option<&nxrt_ep_cpu::CpuMemoryResources>,
     ) -> Result<Self, ResourceError> {
         let capacities = host_planning.as_ref().map_or_else(
             || capacity_providers_for_device(&limits, cuda_device_index),
@@ -592,7 +592,7 @@ impl EngineResourceGovernor {
         model_weight_bytes: (u64, u64),
         source: GovernorMemorySource<'_>,
         #[cfg(feature = "native-backend")] shared_cpu_derived_weights: Option<
-            &onnx_runtime_ep_cpu::CpuMemoryResources,
+            &nxrt_ep_cpu::CpuMemoryResources,
         >,
     ) -> Result<Self, ResourceError> {
         let (model_weights_bytes, reservation_bytes) = model_weight_bytes;
@@ -782,14 +782,14 @@ impl EngineResourceGovernor {
                     };
                     let process_memory_manager = match provider {
                         Some(provider) => provider.process_memory_manager(),
-                        None => onnx_runtime_memory_governor::ProcessMemoryManager::new().map_err(
-                            |error| {
+                        None => {
+                            nxrt_memory_governor::ProcessMemoryManager::new().map_err(|error| {
                                 ResourceError::initialization(
                                     "constructing the local process memory manager",
                                     Box::new(error),
                                 )
-                            },
-                        )?,
+                            })?
+                        }
                     };
                     (memory, process_memory_manager)
                 }
@@ -842,14 +842,13 @@ impl EngineResourceGovernor {
         #[cfg(feature = "native-backend")]
         // This is a retention ceiling only. Concrete CPU weight payloads claim
         // Host bytes from the same source as block expansions and host KV.
-        let weight_offload_host_budget =
-            if std::env::var_os(onnx_runtime_ep_cpu::WEIGHT_OFFLOAD_ENV)
-                .is_some_and(|value| value == "1")
-            {
-                snapshot.resolved_limits.host_ram_bytes
-            } else {
-                0
-            };
+        let weight_offload_host_budget = if std::env::var_os(nxrt_ep_cpu::WEIGHT_OFFLOAD_ENV)
+            .is_some_and(|value| value == "1")
+        {
+            snapshot.resolved_limits.host_ram_bytes
+        } else {
+            0
+        };
         #[cfg(feature = "native-backend")]
         let host_sources = match planned_host_sources {
             Some(sources) => sources,
@@ -867,15 +866,15 @@ impl EngineResourceGovernor {
         #[cfg(feature = "native-backend")]
         let base_cpu_resources = match shared_cpu_derived_weights.filter(|shared| {
             shared.host_authority_id()
-                == Some(onnx_runtime_memory_governor::MemoryGovernor::authority_id(
+                == Some(nxrt_memory_governor::MemoryGovernor::authority_id(
                     &memory,
-                    onnx_runtime_memory_api::Tier::Host,
+                    nxrt_memory_api::Tier::Host,
                 ))
                 && shared.weight_cache_limits().expert_bytes == weight_offload_host_budget
         }) {
             Some(shared) => shared.clone_derived_weight_caches(),
             None => {
-                let derived_weight_memory = onnx_runtime_ep_cpu::DerivedWeightMemory::governed(
+                let derived_weight_memory = nxrt_ep_cpu::DerivedWeightMemory::governed(
                     &memory,
                     Holder::CpuDerivedWeights.id(),
                 )
@@ -885,9 +884,9 @@ impl EngineResourceGovernor {
                         source,
                     )
                 })?;
-                onnx_runtime_ep_cpu::CpuMemoryResources::new(
+                nxrt_ep_cpu::CpuMemoryResources::new(
                     derived_weight_memory,
-                    onnx_runtime_ep_cpu::CpuWeightCacheLimits {
+                    nxrt_ep_cpu::CpuWeightCacheLimits {
                         expert_bytes: weight_offload_host_budget,
                         ..Default::default()
                     },
@@ -903,7 +902,7 @@ impl EngineResourceGovernor {
         #[cfg(feature = "native-backend")]
         let cpu_resources = base_cpu_resources
             .with_workspace_pool(
-                onnx_runtime_memory_governor::HostWorkspacePool::governed(
+                nxrt_memory_governor::HostWorkspacePool::governed(
                     &process_memory_manager,
                     Arc::new(memory.clone()),
                 )
@@ -976,7 +975,7 @@ impl EngineResourceGovernor {
     /// Said plainly because a breakdown that quietly omitted the two largest
     /// holders would be read as the whole picture -- which is how
     /// `activations_bytes: 0` came to be published as fact.
-    pub fn leased_breakdown(&self) -> Vec<(&'static str, onnx_runtime_memory_api::Tier, u64)> {
+    pub fn leased_breakdown(&self) -> Vec<(&'static str, nxrt_memory_api::Tier, u64)> {
         self.plan().breakdown()
     }
 
@@ -986,15 +985,15 @@ impl EngineResourceGovernor {
     /// leases the plan does not itself hold: the KV pool's lives inside
     /// `PagedKvCache` and the weight-residency pool's inside the execution
     /// provider, because each is held by the thing that must outlive it.
-    pub fn leased_bytes_on(&self, tier: onnx_runtime_memory_api::Tier) -> u64 {
-        onnx_runtime_memory_governor::MemoryGovernor::used(&self.memory, tier)
+    pub fn leased_bytes_on(&self, tier: nxrt_memory_api::Tier) -> u64 {
+        nxrt_memory_governor::MemoryGovernor::used(&self.memory, tier)
     }
 
     /// Bytes by which the device ledger exceeds its live ceiling.
     pub fn device_oversubscribed_bytes(&self) -> u64 {
-        onnx_runtime_memory_governor::MemoryGovernor::oversubscribed_bytes(
+        nxrt_memory_governor::MemoryGovernor::oversubscribed_bytes(
             &self.memory,
-            onnx_runtime_memory_api::Tier::Device,
+            nxrt_memory_api::Tier::Device,
         )
     }
 
@@ -1012,13 +1011,13 @@ impl EngineResourceGovernor {
         EngineMemoryAccounting::new(self.memory.clone())
     }
 
-    pub fn process_memory_manager(&self) -> onnx_runtime_memory_governor::ProcessMemoryManager {
+    pub fn process_memory_manager(&self) -> nxrt_memory_governor::ProcessMemoryManager {
         self.process_memory_manager.clone()
     }
 
     /// Point-in-time configured, resolved, derived, and live per-tier state.
     pub fn snapshot(&self) -> GovernorSnapshot {
-        use onnx_runtime_memory_api::Tier;
+        use nxrt_memory_api::Tier;
 
         let mut snapshot = self.inner.snapshot();
         snapshot.vram = Self::tier_snapshot_from_ledger(
@@ -1072,10 +1071,10 @@ impl EngineResourceGovernor {
     /// request happened to be active, so admission saw an empty card (#706).
     fn tier_snapshot_from_ledger(
         memory: &EngineMemoryGovernor,
-        tier: onnx_runtime_memory_api::Tier,
+        tier: nxrt_memory_api::Tier,
         limit: u64,
     ) -> nxrt_scheduler::TierSnapshot {
-        let used = onnx_runtime_memory_governor::MemoryGovernor::used(memory, tier);
+        let used = nxrt_memory_governor::MemoryGovernor::used(memory, tier);
         nxrt_scheduler::TierSnapshot {
             used,
             limit,
@@ -1094,12 +1093,12 @@ impl EngineResourceGovernor {
 
     #[cfg(feature = "native-backend")]
     pub(crate) fn byte_budget_after_native_load(&self) -> nxrt_scheduler::ByteBudget {
-        use onnx_runtime_memory_governor::MemoryGovernor as _;
+        use nxrt_memory_governor::MemoryGovernor as _;
 
         let kv_pool_bytes = self.plan().kv_pool_bytes_handle();
         let limit = self
             .memory
-            .available(onnx_runtime_memory_api::Tier::Device)
+            .available(nxrt_memory_api::Tier::Device)
             .saturating_add(kv_pool_bytes.load(std::sync::atomic::Ordering::Relaxed));
         nxrt_scheduler::ByteBudget::new(limit).with_ceiling(std::sync::Arc::new(
             LedgerAdmissionCeiling {
@@ -1117,7 +1116,7 @@ impl EngineResourceGovernor {
     #[cfg(feature = "native-backend")]
     pub(crate) fn mapping_admission(
         &self,
-    ) -> Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission> {
+    ) -> Arc<dyn nxrt_memory_api::source_mapping::ExternalMappingAdmission> {
         self.host_sources.mapping_admission()
     }
 
@@ -1127,8 +1126,8 @@ impl EngineResourceGovernor {
     #[cfg(feature = "native-backend")]
     pub(crate) fn managed_cpu_memory_resources(
         &self,
-        cache_retention: onnx_runtime_ep_cpu::CpuCacheRetention,
-    ) -> anyhow::Result<onnx_runtime_ep_cpu::CpuMemoryResources> {
+        cache_retention: nxrt_ep_cpu::CpuCacheRetention,
+    ) -> anyhow::Result<nxrt_ep_cpu::CpuMemoryResources> {
         let existing=self.managed_host_buffers.lock().map_err(|_|anyhow::anyhow!("managed Host resource owner lock is poisoned; reload the Engine after the prior owner failure"))?.clone();
         let domain = if let Some(domain) = existing {
             domain
@@ -1136,7 +1135,7 @@ impl EngineResourceGovernor {
             // Register outside the publication mutex: registration/cleanup may
             // enter process-manager locks. Concurrent candidates share books;
             // only one survives, and losing cleanup occurs after unlocking.
-            let candidate=onnx_runtime_ep_cpu::CpuBufferMemory::governed(&self.process_memory_manager,Arc::new(self.memory.clone()))
+            let candidate=nxrt_ep_cpu::CpuBufferMemory::governed(&self.process_memory_manager,Arc::new(self.memory.clone()))
                 .context("register managed Host payload backing on the Engine's existing Host authority and process manager")?;
             let domain = {
                 let mut slot=self.managed_host_buffers.lock().map_err(|_|anyhow::anyhow!("managed Host resource publication lock is poisoned; reload the Engine after the prior owner failure"))?;
@@ -1152,8 +1151,8 @@ impl EngineResourceGovernor {
     #[cfg(feature = "native-backend")]
     pub(crate) fn cpu_memory_resources(
         &self,
-        cache_retention: onnx_runtime_ep_cpu::CpuCacheRetention,
-    ) -> onnx_runtime_ep_cpu::CpuMemoryResources {
+        cache_retention: nxrt_ep_cpu::CpuCacheRetention,
+    ) -> nxrt_ep_cpu::CpuMemoryResources {
         self.cpu_resources
             .clone()
             .with_cache_retention(cache_retention)
@@ -1195,9 +1194,9 @@ struct LedgerAdmissionCeiling {
 
 impl nxrt_scheduler::AdmissionCeiling for LedgerAdmissionCeiling {
     fn ceiling_bytes(&self) -> u64 {
-        use onnx_runtime_memory_governor::MemoryGovernor as _;
+        use nxrt_memory_governor::MemoryGovernor as _;
         self.memory
-            .available(onnx_runtime_memory_api::Tier::Device)
+            .available(nxrt_memory_api::Tier::Device)
             .saturating_add(
                 self.kv_pool_bytes
                     .load(std::sync::atomic::Ordering::Relaxed),
@@ -1605,7 +1604,7 @@ mod tests {
         struct HostPolicyFailure(&'static str);
         struct RefusingHost {
             reason: &'static str,
-            manager: onnx_runtime_memory_governor::ProcessMemoryManager,
+            manager: nxrt_memory_governor::ProcessMemoryManager,
         }
         impl crate::MemoryAuthorityProvider for RefusingHost {
             fn validate_limit(
@@ -1616,7 +1615,7 @@ mod tests {
                 Ok(())
             }
 
-            fn process_memory_manager(&self) -> onnx_runtime_memory_governor::ProcessMemoryManager {
+            fn process_memory_manager(&self) -> nxrt_memory_governor::ProcessMemoryManager {
                 self.manager.clone()
             }
             fn host_authority(&self, _: u64, _: u64) -> anyhow::Result<crate::HostMemoryAuthority> {
@@ -1637,7 +1636,7 @@ mod tests {
         ] {
             let provider: SharedMemoryAuthorityProvider = Arc::new(RefusingHost {
                 reason,
-                manager: onnx_runtime_memory_governor::ProcessMemoryManager::new().unwrap(),
+                manager: nxrt_memory_governor::ProcessMemoryManager::new().unwrap(),
             });
             let error = match EngineResourceGovernor::new_with_authority(
                 ResourceLimits {
@@ -1675,7 +1674,7 @@ mod tests {
     #[cfg(feature = "native-backend")]
     #[test]
     fn preplanned_host_limit_changes_are_configuration_conflicts() {
-        use onnx_runtime_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryGovernor;
 
         let mut limits = ResourceLimits {
             vram_limit: ResourceLimit::Bytes(1024),
@@ -1710,16 +1709,16 @@ mod tests {
                 resolved_disk: None
             }
         ));
-        assert_eq!(books.used(onnx_runtime_memory_api::Tier::Host), 0);
-        assert_eq!(manager.process_used(onnx_runtime_memory_api::Tier::Host), 0);
+        assert_eq!(books.used(nxrt_memory_api::Tier::Host), 0);
+        assert_eq!(manager.process_used(nxrt_memory_api::Tier::Host), 0);
     }
 
     #[cfg(feature = "native-backend")]
     #[test]
     fn preplanning_mapping_and_final_governor_use_identical_host_books_and_manager()
     -> anyhow::Result<()> {
-        use onnx_runtime_memory_api::{MemoryRole, Tier};
-        use onnx_runtime_memory_governor::MemoryGovernor;
+        use nxrt_memory_api::{MemoryRole, Tier};
+        use nxrt_memory_governor::MemoryGovernor;
         let limits = ResourceLimits {
             host_ram_limit: ResourceLimit::Bytes(32),
             vram_limit: ResourceLimit::Bytes(1024),
@@ -1732,7 +1731,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let path = root.path().join("payload.bin");
         std::fs::write(&path, [1_u8; 16])?;
-        let mut store = onnx_runtime_loader::WeightStore::with_mapping_admission(policy);
+        let mut store = nxrt_loader::WeightStore::with_mapping_admission(policy);
         store.map_external(&path)?;
         assert_eq!(books.used(Tier::Host), 16);
         assert_eq!(manager.process_used(Tier::Host), 16);
@@ -1757,7 +1756,7 @@ mod tests {
             Tier::Host,
             1,
             MemoryRole::Weights,
-            onnx_runtime_memory_governor::HolderId::new(986),
+            nxrt_memory_governor::HolderId::new(986),
         )?;
         assert_eq!(books.used(Tier::Host), 17);
         drop(extra);
@@ -1778,8 +1777,8 @@ mod tests {
     #[cfg(feature = "native-backend")]
     #[test]
     fn auxiliary_cpu_resources_reuse_actual_domain_and_outlive_governor() -> anyhow::Result<()> {
-        use onnx_runtime_memory_api::{MemoryRole, Tier};
-        use onnx_runtime_memory_governor::MemoryGovernor;
+        use nxrt_memory_api::{MemoryRole, Tier};
+        use nxrt_memory_governor::MemoryGovernor;
         let root = EngineResourceGovernor::new(
             ResourceLimits {
                 vram_limit: ResourceLimit::Bytes(1024),
@@ -1794,16 +1793,15 @@ mod tests {
         let manager = root.process_memory_manager();
         manager.set_process_limit(Tier::Host, 64)?;
         assert!(
-            root.cpu_memory_resources(onnx_runtime_ep_cpu::CpuCacheRetention::new(true))
+            root.cpu_memory_resources(nxrt_ep_cpu::CpuCacheRetention::new(true))
                 .buffer_memory()
                 .is_none(),
             "ordinary activation funding remains outside this auxiliary profile"
         );
-        let first =
-            root.managed_cpu_memory_resources(onnx_runtime_ep_cpu::CpuCacheRetention::new(true))?;
+        let first = root.managed_cpu_memory_resources(nxrt_ep_cpu::CpuCacheRetention::new(true))?;
         let mechanisms = manager.snapshot()?.mechanism_snapshots.len();
         let second =
-            root.managed_cpu_memory_resources(onnx_runtime_ep_cpu::CpuCacheRetention::new(false))?;
+            root.managed_cpu_memory_resources(nxrt_ep_cpu::CpuCacheRetention::new(false))?;
         assert_eq!(
             manager.snapshot()?.mechanism_snapshots.len(),
             mechanisms,
@@ -1857,9 +1855,9 @@ mod tests {
     #[cfg(feature = "native-backend")]
     #[test]
     fn worker_cpu_resources_use_the_final_shared_host_books() {
-        use onnx_runtime_ep_api::ExecutionProvider;
-        use onnx_runtime_memory_api::{MemoryRole, Tier};
-        use onnx_runtime_memory_governor::MemoryGovernor;
+        use nxrt_ep_api::ExecutionProvider;
+        use nxrt_memory_api::{MemoryRole, Tier};
+        use nxrt_memory_governor::MemoryGovernor;
         let limits = ResourceLimits {
             vram_limit: ResourceLimit::Bytes(1024),
             host_ram_limit: ResourceLimit::Bytes(128),
@@ -1870,7 +1868,7 @@ mod tests {
         let root = EngineResourceGovernor::new(limits.clone(), false, kv, 0).unwrap();
         assert_eq!(
             root.memory.authority_id(Tier::Host).device(),
-            onnx_runtime_memory_api::DeviceKey::HOST
+            nxrt_memory_api::DeviceKey::HOST
         );
         let worker = EngineResourceGovernor::new_worker_with_shared_memory(
             limits,
@@ -1886,9 +1884,8 @@ mod tests {
             &root.mapping_admission(),
             &worker.mapping_admission()
         ));
-        let resources =
-            worker.cpu_memory_resources(onnx_runtime_ep_cpu::CpuCacheRetention::new(true));
-        let ep = onnx_runtime_ep_cpu::CpuExecutionProvider::with_resources(resources).unwrap();
+        let resources = worker.cpu_memory_resources(nxrt_ep_cpu::CpuCacheRetention::new(true));
+        let ep = nxrt_ep_cpu::CpuExecutionProvider::with_resources(resources).unwrap();
         assert!(
             root.host_sources
                 .domain()
@@ -1896,7 +1893,7 @@ mod tests {
         );
         let workspace = ep
             .allocate_workspace(
-                onnx_runtime_ep_api::CapacityRange::exact(64),
+                nxrt_ep_api::CapacityRange::exact(64),
                 16,
                 MemoryRole::Workspace { step_scoped: true },
             )
@@ -1915,7 +1912,7 @@ mod tests {
                 Tier::Host,
                 128,
                 MemoryRole::KvCache,
-                onnx_runtime_memory_governor::HolderId::new(99),
+                nxrt_memory_governor::HolderId::new(99),
             )
             .unwrap();
         assert_eq!(root.memory.used(Tier::Host), 128);
@@ -1969,7 +1966,7 @@ mod tests {
 
         let resolved = resolve_native_decode_device(None, &SessionOptions::default()).unwrap();
 
-        if onnx_runtime_ep_cuda::CudaExecutionProvider::is_available(0) {
+        if nxrt_ep_cuda::CudaExecutionProvider::is_available(0) {
             assert_eq!(
                 resolved,
                 NativeDecodeDevice::Cuda { index: Some(0) },
@@ -2075,8 +2072,8 @@ mod tests {
         // the usable-free cap, and a Device-tier reservation one byte past it
         // must be refused (G3) — the admission refusal that converts the #1295
         // oversubscription cliff into a plateau.
-        use onnx_runtime_memory_api::{MemoryRole, Tier};
-        use onnx_runtime_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_api::{MemoryRole, Tier};
+        use nxrt_memory_governor::{HolderId, MemoryGovernor};
         const MIB: u64 = 1 << 20;
         let total = 8188 * MIB;
         let free = 7959 * MIB;

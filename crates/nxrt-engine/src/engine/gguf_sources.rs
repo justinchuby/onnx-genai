@@ -1,7 +1,7 @@
 //! Cold complete-source selection. No tensor decoder or runtime family dispatch.
 use anyhow::{Context, ensure};
-use onnx_runtime_loader::{AdmittedWeightSource, OpenedWeightSource};
-use onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission;
+use nxrt_loader::{AdmittedWeightSource, OpenedWeightSource};
+use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use std::{path::Path, sync::Arc};
 fn open(
     path: &Path,
@@ -20,7 +20,7 @@ fn open(
             || {
                 control
                     .check(crate::ModelLoadPhase::HashSource)
-                    .map_err(|e| Box::new(e) as onnx_runtime_loader::SourceCheckError)
+                    .map_err(|e| Box::new(e) as nxrt_loader::SourceCheckError)
             },
         )?,
     )
@@ -55,10 +55,10 @@ pub(crate) fn admit(
     let info = source.gguf_split_info_with_limits(policy.header_bytes.get(), || {
         control
             .check(crate::ModelLoadPhase::ResolveModel)
-            .map_err(|e| Box::new(e) as onnx_runtime_loader::SourceCheckError)
+            .map_err(|e| Box::new(e) as nxrt_loader::SourceCheckError)
     })?;
     let filename = entry.file_name().and_then(|name| name.to_str());
-    let named = filename.and_then(onnx_runtime_loader::gguf_split_filename);
+    let named = filename.and_then(nxrt_loader::gguf_split_filename);
     let Some(info) = info else {
         ensure!(
             named.is_none(),
@@ -109,7 +109,7 @@ pub(crate) fn admit(
 /// every header again just to derive the same fact.
 pub(super) fn validate_source_order(
     selection: &crate::GgufSourceSelection,
-    group: &onnx_runtime_loader::AdmittedGgufGroup<'_>,
+    group: &nxrt_loader::AdmittedGgufGroup<'_>,
 ) -> anyhow::Result<()> {
     if matches!(selection, crate::GgufSourceSelection::Discover(_)) {
         for (header_number, &filename_number) in group.index().source_order.iter().enumerate() {

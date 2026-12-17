@@ -17,7 +17,7 @@
 
 ## 1. Our ARM-Specific Work (nxrt)
 
-We have **genuine, non-trivial NEON intrinsics** in our Rust CPU EP — this is not merely "portable code that compiles on ARM." Key files (all under `crates/onnx-runtime-ep-cpu/src/kernels/`):
+We have **genuine, non-trivial NEON intrinsics** in our Rust CPU EP — this is not merely "portable code that compiles on ARM." Key files (all under `crates/nxrt-ep-cpu/src/kernels/`):
 
 | File | ARM content | NEON intrinsic use |
 |------|-------------|-------------------|
@@ -32,7 +32,7 @@ We have **genuine, non-trivial NEON intrinsics** in our Rust CPU EP — this is 
 | `selection.rs` | NEON selection/gather | 5 aarch64 references |
 
 Supporting infrastructure:
-- `crates/onnx-runtime-cpuinfo/src/lib.rs`: NEON/SVE/SVE2/dotprod/fp16_arith detection via cpuinfo (lines 115–200)
+- `crates/nxrt-cpuinfo/src/lib.rs`: NEON/SVE/SVE2/dotprod/fp16_arith detection via cpuinfo (lines 115–200)
 - `crates/nxrt-ort/src/session/env_config.rs`: Windows ARM64 concurrency tuning (line 130+)
 - `crates/mlas-sys/build.rs`: ARM64 cross-compilation support
 

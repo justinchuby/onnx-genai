@@ -33,7 +33,7 @@
 // The geometry helpers below (`live_prefix_ranges`, `committed_granules`,
 // `live_prefix_committed_bytes`, and `KvBindingGeometry`) are the layout-aware
 // commit mechanism. They are exercised by this module's unit tests and mirrored
-// by the driver-level GPU residency measurement in `onnx-runtime-cuda-memory`
+// by the driver-level GPU residency measurement in `nxrt-cuda-memory`
 // (`vmm_kv_layout_residency_gpu`). The engine's own seq-major fixed-stride
 // commit path now consumes `live_prefix_ranges` directly
 // (`DecodeCudaState::seq_major_kv_commit_requests`), so the live commit geometry

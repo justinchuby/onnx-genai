@@ -1,9 +1,9 @@
 //! Original DECI sparse schedules, independent branch-table scalar and actual Native arrays.
+use nxrt_ir::DataType;
+use nxrt_loader::{KeyedWeightFile, OpenedWeightSource};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_mobius::gguf::{self, BuildOptions};
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{KeyedWeightFile, OpenedWeightSource};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 #[allow(dead_code)] // Shared scalar fixture exposes features used by other profiles.
 mod oracle {
@@ -163,7 +163,7 @@ fn check(authored: DeciSource) {
         .admit_and_map(admission.clone(), || Ok(()))
         .unwrap();
     let index = source.gguf_index().unwrap();
-    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+    let admitted_group = nxrt_loader::AdmittedGgufGroup::from_sources(
         std::slice::from_ref(&source),
         1,
         source.bytes().len(),
@@ -194,7 +194,7 @@ fn check(authored: DeciSource) {
             .graph
             .initializers()
             .iter()
-            .filter(|(_, weight)| matches!(weight, onnx_runtime_ir::WeightRef::Unresolved { .. }))
+            .filter(|(_, weight)| matches!(weight, nxrt_ir::WeightRef::Unresolved { .. }))
             .map(|(id, _)| built.graph.value(*id).name.clone().unwrap())
             .collect::<std::collections::BTreeSet<_>>();
         let mut expected_sources = index
@@ -456,7 +456,7 @@ fn check_dynamic_batch_cache_dtype(authored: &DeciSource, dtype: DataType) {
         .unwrap()
         .admit_and_map(admission.clone(), || Ok(()))
         .unwrap();
-    let group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+    let group = nxrt_loader::AdmittedGgufGroup::from_sources(
         std::slice::from_ref(&source),
         1,
         source.bytes().len(),
@@ -594,10 +594,10 @@ fn deci_original_heterogeneous_and_sparse_schedules_full_arrays_cache_embeddings
 }
 #[test]
 fn deci_original_stage_geometry_roles_and_unsupported_factors_refuse_then_mapped_retry() {
-    use onnx_runtime_loader::GgufMetadataValue as M;
+    use nxrt_loader::GgufMetadataValue as M;
     let source = DeciSource::cohorts().remove(1);
     let bytes = source.bytes();
-    let mut index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+    let mut index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
     for (key, value, diagnostic) in [
         (
             "deci.attention.key_length",
@@ -629,7 +629,7 @@ fn deci_original_stage_geometry_roles_and_unsupported_factors_refuse_then_mapped
     let mut inactive = DeciSource::cohorts().remove(1);
     inactive.set("blk.2.attn_output.bias".into(), &[24], vec![0.25; 24]);
     let bytes = inactive.bytes();
-    let index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+    let index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
     let error = gguf::inspect_headers(&index, options(false), None)
         .err()
         .unwrap()
@@ -641,7 +641,7 @@ fn deci_original_stage_geometry_roles_and_unsupported_factors_refuse_then_mapped
     let mut trimmed = DeciSource::cohorts().remove(0);
     trimmed.set("output.weight".into(), &[6, 24], vec![0.02; 144]);
     let bytes = trimmed.bytes();
-    let index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+    let index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
     assert!(gguf::inspect_headers(&index, options(false), None).is_err());
     check(DeciSource::cohorts().remove(1));
 }

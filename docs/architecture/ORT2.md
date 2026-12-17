@@ -145,7 +145,7 @@ The GenAI layer (KV cache, batching, speculative decoding, serving) is covered i
 The Python `onnx-ir` package (authored by Justin) defines the canonical IR design we port to Rust.
 Key concepts to preserve:
 
-| onnx-ir (Python) | onnx-runtime-ir (Rust) | Notes |
+| onnx-ir (Python) | nxrt-ir (Rust) | Notes |
 |------------------|------------------------|-------|
 | `ir.Graph` | `Graph` | Node arena + value arena + I/O lists |
 | `ir.Node` | `Node` | Op + inputs (optional) + outputs + attrs |
@@ -155,7 +155,7 @@ Key concepts to preserve:
 | `ir.TypeProto` / `ir.Type` | `DataType` + `Shape` | Split into concrete types |
 | `ir.Shape` with symbolic dims | `Shape` = `Vec<Dim>` | `Dim::Symbolic(SymbolId)` |
 | `ir.Graph.topological_sort()` | `Graph::topological_order()` | Kahn's algorithm |
-| `ir.passes.*` | `onnx-runtime-optimizer` passes | Separate crate |
+| `ir.passes.*` | `nxrt-optimizer` passes | Separate crate |
 | `ir.traversal` | `Graph::predecessors/successors` | Graph query API |
 
 **What we add beyond onnx-ir:**
@@ -251,7 +251,7 @@ pub struct SymbolConstraints {
 
 // Layout is defined by the shared IR implementation, including fallible
 // resolved_strides/transpose and checked contiguous suffix construction.
-pub use onnx_runtime_ir::{MemoryFormat, TensorLayout};
+pub use nxrt_ir::{MemoryFormat, TensorLayout};
 
 ```
 
@@ -664,7 +664,7 @@ extern "C" {
 ```
 
 ```rust
-// crates/onnx-runtime-ep-cpu/src/kernels/matmul.rs
+// crates/nxrt-ep-cpu/src/kernels/matmul.rs
 extern "C" {
     fn cpu_matmul_execute(
         a: *const f32, a_shape: *const i64, a_ndim: c_int, a_strides: *const i64,
@@ -763,11 +763,11 @@ serialization assumes contiguous.
 
 ```rust
 // One checked implementation serves allocated results and existing buffers.
-pub use onnx_runtime_ir::{
+pub use nxrt_ir::{
     ContiguousStridePlan, compute_contiguous_strides, is_contiguous,
 };
 
-fn refill_strides(out: &mut Vec<i64>, shape: &[usize]) -> Result<(), onnx_runtime_ir::IrError> {
+fn refill_strides(out: &mut Vec<i64>, shape: &[usize]) -> Result<(), nxrt_ir::IrError> {
     let plan = ContiguousStridePlan::new(shape)?;
     out.resize(shape.len(), 0);
     plan.write(out)
@@ -1555,7 +1555,7 @@ Supply GGUF or SafeTensors containers directly to the native Rust session
 builder, or to the Python `nxrt.InferenceSession` constructor:
 
 ```rust
-use onnx_runtime_session::{InferenceSession, KeyedWeightFile};
+use nxrt_session::{InferenceSession, KeyedWeightFile};
 
 let session = InferenceSession::builder()
     .model("model.onnx")
@@ -1694,7 +1694,7 @@ impl OptimizationPass for AttentionFusionPass {
 ### 13.3 Flash Attention Kernel Binding (CUDA)
 
 ```rust
-// In onnx-runtime-ep-cuda
+// In nxrt-ep-cuda
 pub struct FlashAttentionKernel {
     causal: bool,
     num_heads: usize,
@@ -1823,7 +1823,7 @@ impl InferenceSession {
 ## 15. CUDA EP Kernel Strategy
 
 > **Status:** DECIDED (2026-07, Roy + coordinator, from a decision-grade research pass with
-> dated citations). This section specifies *how* the CUDA EP (`onnx-runtime-ep-cuda`, §56 Phase 2)
+> dated citations). This section specifies *how* the CUDA EP (`nxrt-ep-cuda`, §56 Phase 2)
 > actually talks to the GPU — the layer the rest of the design previously under-specified. No
 > hand-wavy "call CUDA"; every op has a named implementation and a named Rust binding path.
 
@@ -1859,7 +1859,7 @@ head_dim)` binding already models them (§13.3). CuTe C++ templates enforce this
 ### 15.2 Foundation: `cudarc`
 
 [`cudarc`](https://github.com/chelsea0x3b/cudarc) is the best-in-class Rust CUDA binding and the
-**core dependency of `onnx-runtime-ep-cuda`**. It is the foundation of HuggingFace Candle's GPU
+**core dependency of `nxrt-ep-cuda`**. It is the foundation of HuggingFace Candle's GPU
 backend, is actively maintained, and covers **CUDA 11.4 → 13.3** (feature-flagged).
 
 - **Driver / runtime:** device, context, stream, event, memory (alloc/copy/pinned) — all of §9
@@ -2011,7 +2011,7 @@ fused elementwise variants still go to a `.cu`/CuTe kernel.
 ### 15.7 "If We Start Phase 2 Tomorrow" — Crate Layout & Build Sketch
 
 ```
-onnx-runtime-ep-cuda/
+nxrt-ep-cuda/
 ├── build.rs                  # nvcc: native-eps/cuda/*.cu → libcuda_kernels.a
 ├── Cargo.toml                # cudarc non-version features + one cuda-* selector (default cuda-13000)
 └── src/
@@ -2271,7 +2271,7 @@ optimization stage runs `MicrosoftDomainLowering` followed by
 container): eligible `com.microsoft` nodes are lowered to standard `ai.onnx`
 (opset 17–29) or `pkg.torch.aten` equivalents before EP claim/compile. Each EP
 then matches and fuses standard ONNX subgraphs inside its own claim/compile
-passes (`onnx-runtime-ir::pattern` / `RecognitionRule` into standard fused ops
+passes (`nxrt-ir::pattern` / `RecognitionRule` into standard fused ops
 or private `pkg.nxrt._private` kernels) so lowering never causes performance
 regressions. See
 [`MICROSOFT_DOMAIN_LOWERING.md`](MICROSOFT_DOMAIN_LOWERING.md).
@@ -2616,7 +2616,7 @@ execution_hints:
 
 **Programmatic (Rust):**
 ```rust
-use onnx_runtime_session::{PlacementHint, NodeSelector, DeviceTarget, HintStrength};
+use nxrt_session::{PlacementHint, NodeSelector, DeviceTarget, HintStrength};
 
 let session = InferenceSession::builder()
     .model("model.onnx")
@@ -2877,7 +2877,7 @@ pub extern "C" fn OrtGetApiBase() -> *const OrtApiBase {
 ```
 
 ```toml
-# crates/onnx-runtime-capi/Cargo.toml
+# crates/nxrt-capi/Cargo.toml
 [lib]
 name = "onnxruntime"
 crate-type = ["cdylib"]
@@ -3023,19 +3023,19 @@ nxrt/                               (monorepo)
 ├── crates/
 │   │
 │   │  ── Runtime layer (new — ORT 2.0) ──
-│   ├── onnx-runtime-ir/                         # Graph IR, types, shapes, strides, layout
-│   │                                     # (named onnx-runtime-ir because onnx-ir is taken)
-│   ├── onnx-runtime-loader/                       # ONNX protobuf → IR, weight mmap
-│   ├── onnx-runtime-optimizer/                    # Optimization passes pipeline
-│   ├── onnx-runtime-cost-model/                   # Cost estimation, calibration
-│   ├── onnx-runtime-memory/                       # Arena allocator, memory planner
+│   ├── nxrt-ir/                         # Graph IR, types, shapes, strides, layout
+│   │                                     # (named nxrt-ir because onnx-ir is taken)
+│   ├── nxrt-loader/                       # ONNX protobuf → IR, weight mmap
+│   ├── nxrt-optimizer/                    # Optimization passes pipeline
+│   ├── nxrt-cost-model/                   # Cost estimation, calibration
+│   ├── nxrt-memory/                       # Arena allocator, memory planner
 │   ├── onnx-runtime-scheduler/                    # Async DAG executor, streams, fences
-│   ├── onnx-runtime-ep-api/                       # ExecutionProvider trait + ORT ABI bridge
-│   ├── onnx-runtime-ep-cpu/                       # CPU EP (oneDNN, C++ FFI) — we maintain
-│   ├── onnx-runtime-ep-cuda/                      # CUDA EP (cudarc + cuBLASLt + CuTe; §15) — we maintain
-│   ├── onnx-runtime-session/                      # Session builder, inference API
-│   ├── onnx-runtime-tracer/                       # Unified tracing (shared by runtime + genai)
-│   ├── onnx-runtime-capi/                         # C ABI: libonnxruntime.so drop-in
+│   ├── nxrt-ep-api/                       # ExecutionProvider trait + ORT ABI bridge
+│   ├── nxrt-ep-cpu/                       # CPU EP (oneDNN, C++ FFI) — we maintain
+│   ├── nxrt-ep-cuda/                      # CUDA EP (cudarc + cuBLASLt + CuTe; §15) — we maintain
+│   ├── nxrt-session/                      # Session builder, inference API
+│   ├── nxrt-tracer/                       # Unified tracing (shared by runtime + genai)
+│   ├── nxrt-capi/                         # C ABI: libonnxruntime.so drop-in
 │   ├── onnx-runtime-autotuner/                    # Agent-driven optimization loop
 │   │
 │   │  ── GenAI layer (existing) ──
@@ -3065,7 +3065,7 @@ nxrt/                               (monorepo)
 └── Cargo.toml                            # Workspace
 
 EP compatibility:
-  - onnx-runtime-ep-cpu, onnx-runtime-ep-cuda: we write and maintain (ported from ORT C++)
+  - nxrt-ep-cpu, nxrt-ep-cuda: we write and maintain (ported from ORT C++)
   - MLX EP: Justin's existing implementation (separate or merged later)
   - QNN, OpenVINO, WebGPU, CoreML, ROCm, etc.: loaded as legacy ORT
     plugin EPs via dlopen + C ABI bridge. We don't write these —
@@ -3081,7 +3081,7 @@ GenAI crates are backend-agnostic:
 [features]
 default = ["backend-ort"]
 backend-ort = ["dep:nxrt-ort"]      # upstream ORT via C API
-backend-nxrt = ["dep:onnx-runtime-session"]        # our runtime
+backend-nxrt = ["dep:nxrt-session"]        # our runtime
 ```
 
 ```rust
@@ -3129,7 +3129,7 @@ result = tuner.auto_tune({"input_ids": input_array}, max_iterations=20)
 ### 24.2 Per-EP Packages
 
 Each EP is a separate pip package:
-- `pip install onnx-runtime-ep-cuda`
+- `pip install nxrt-ep-cuda`
 - `pip install onnx-runtime-ep-mlx`
 - `pip install onnx-runtime-ep-webgpu`
 
@@ -3199,7 +3199,7 @@ the same kernel or thread pool.
 
 | Target | EP | Approach | Status |
 |--------|-----|---------|--------|
-| NVIDIA | `onnx-runtime-ep-cuda` | cuBLAS + CuTe + FA3 (§15) | Designed |
+| NVIDIA | `nxrt-ep-cuda` | cuBLAS + CuTe + FA3 (§15) | Designed |
 | Apple GPU | `onnx-runtime-ep-mlx` | MLX kernels, Metal shaders | **183/202 ops** ✅ |
 | AMD GPU (ROCm) | `onnx-runtime-ep-rocm` | **hipify from CUDA EP** | Planned |
 | Intel GPU (Arc/Xe) | **OpenVINO plugin EP** | Don't write ourselves | Plugin |
@@ -3340,10 +3340,10 @@ If an EP fails at runtime:
 ### 27.1 Unit Tests (per crate)
 
 ```rust
-// onnx-runtime-ir: graph construction, topological sort, validation
-// onnx-runtime-optimizer: each pass in isolation with small test graphs
-// onnx-runtime-cost-model: cost formula correctness
-// onnx-runtime-memory: arena allocation, aliasing correctness
+// nxrt-ir: graph construction, topological sort, validation
+// nxrt-optimizer: each pass in isolation with small test graphs
+// nxrt-cost-model: cost formula correctness
+// nxrt-memory: arena allocation, aliasing correctness
 // onnx-runtime-scheduler: DAG execution ordering, fence semantics
 ```
 
@@ -5474,7 +5474,7 @@ is a missed-fast-path signal; the event `name` is the op/node name.
 fallback point:
 
 ```rust
-use onnx_runtime_tracer::report_missed_fastpath;
+use nxrt_tracer::report_missed_fastpath;
 
 // Inside a kernel, when it decides to fall back:
 report_missed_fastpath(
@@ -5563,13 +5563,13 @@ memory, transfers) each have their own events. Without unified tracing, user see
 disconnected views and can't correlate "why was this decode step slow" with "because a
 page was being fetched".
 
-### 48.2 Crate: `onnx-runtime-tracer`
+### 48.2 Crate: `nxrt-tracer`
 
 Tracing is an **independent crate** shared by both layers. Minimal dependencies (only `tracing` + protobuf).
 
 ```
-onnx-runtime-tracer        ← standalone, zero runtime dependency
-├── depended on by: onnx-runtime-session (runtime layer)
+nxrt-tracer        ← standalone, zero runtime dependency
+├── depended on by: nxrt-session (runtime layer)
 ├── depended on by: nxrt-engine (genai layer)
 └── depended on by: user code (custom collectors, analysis tools)
 ```
@@ -5577,12 +5577,12 @@ onnx-runtime-tracer        ← standalone, zero runtime dependency
 ```toml
 # workspace Cargo.toml
 [workspace.dependencies]
-onnx-runtime-tracer = { path = "crates/onnx-runtime-tracer" }
+nxrt-tracer = { path = "crates/nxrt-tracer" }
 ```
 
 **Crate contents:**
 ```rust
-// crates/onnx-runtime-tracer/src/lib.rs
+// crates/nxrt-tracer/src/lib.rs
 pub struct TraceContext { .. }       // shared context (clock + collector + config)
 pub trait TraceCollector { .. }      // output sink trait
 pub struct TraceEvent { .. }         // unified event type
@@ -5960,7 +5960,7 @@ vtune -collect hotspots -- nxrt run model.onnx --input data.npz
 #### 48.8.6 Cargo Features (Optional Dependencies)
 
 ```toml
-# crates/onnx-runtime-tracer/Cargo.toml
+# crates/nxrt-tracer/Cargo.toml
 [features]
 default = ["perfetto"]
 perfetto = ["dep:prost"]       # Perfetto protobuf serialization
@@ -6005,7 +6005,7 @@ Different build targets have different tracing defaults:
 ```toml
 # bindings/python/Cargo.toml
 [dependencies]
-onnx-runtime-tracer = { path = "../../crates/onnx-runtime-tracer", features = ["python-default"] }
+nxrt-tracer = { path = "../../crates/nxrt-tracer", features = ["python-default"] }
 ```
 
 **Rust library users:**
@@ -6044,7 +6044,7 @@ Not all tracing backends belong in the same crate. Key distinction:
   **ep-cuda crate** which activates the tracer's `cupti` feature.
 
 ```
-onnx-runtime-tracer
+nxrt-tracer
 ├── feature "perfetto" (default)    → Perfetto protobuf export
 ├── feature "itt"                   → Intel ITT API (ittapi crate)
 │   └── IttCollector annotates ALL TraceEvents:
@@ -6055,13 +6055,13 @@ onnx-runtime-tracer
 │   └── Only compiled when activated by ep-cuda
 └── feature "chrome"                → Chrome Trace JSON
 
-onnx-runtime-ep-cuda
+nxrt-ep-cuda
 ├── depends on: tracer = { features = ["cupti"] }   ← activates CUPTI code
 │   └── dlopen libcupti.so at runtime (graceful if absent)
 ├── owns: GPU kernel correlation, activity buffer management
 └── reason: CUPTI only exists on NVIDIA hardware
 
-onnx-runtime-ep-cpu
+nxrt-ep-cpu
 ├── depends on: tracer (no extra features needed)
 │   └── ITT already covers CPU EP dispatch via tracer-level annotation
 └── does NOT need to explicitly pull ITT — tracer handles it
@@ -6150,7 +6150,7 @@ Two CUPTI APIs we use:
 ### 49.3 Rust Integration
 
 ```rust
-// crates/onnx-runtime-tracer/src/cupti.rs
+// crates/nxrt-tracer/src/cupti.rs
 
 use std::ffi::c_void;
 
@@ -6292,7 +6292,7 @@ pub enum CuptiMetric {
 The key challenge is linking runtime-level op dispatch to CUPTI's kernel records:
 
 ```rust
-// In EP dispatch (onnx-runtime-ep-cuda)
+// In EP dispatch (nxrt-ep-cuda)
 impl CudaExecutionProvider {
     fn execute_kernel(&self, node: &Node, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         // Get CUPTI correlation ID from current CUDA context
@@ -6525,7 +6525,7 @@ or require users to set flags manually.
 ### 50.2 Detection Layer
 
 ```rust
-// crates/onnx-runtime-cpuinfo/src/lib.rs
+// crates/nxrt-cpuinfo/src/lib.rs
 
 /// CPU hardware capabilities, detected once at initialization.
 /// Thread-safe, immutable after init.
@@ -6707,7 +6707,7 @@ impl CpuInfo {
 ### 50.4 Usage in CPU EP
 
 ```rust
-// crates/onnx-runtime-ep-cpu/src/provider.rs
+// crates/nxrt-ep-cpu/src/provider.rs
 
 impl CpuExecutionProvider {
     pub fn new() -> Self {
@@ -6886,7 +6886,7 @@ impl TopologyAwareThreadPool {
 | **sysctlbyname** | Full info on macOS | macOS-only | macOS backend |
 | **Our own crate** | Exactly what we need, Rust-native | Dev effort | ✅ Decision |
 
-**Decision:** Write our own `onnx-runtime-cpuinfo` crate.
+**Decision:** Write our own `nxrt-cpuinfo` crate.
 - Use `raw-cpuid` for x86 CPUID leaves (don't reinvent leaf parsing)
 - Use `std::arch` macros as cross-check
 - Linux topology from sysfs, macOS from sysctl
@@ -6896,7 +6896,7 @@ impl TopologyAwareThreadPool {
 ### 50.9 Crate Structure
 
 ```
-crates/onnx-runtime-cpuinfo/
+crates/nxrt-cpuinfo/
 ├── Cargo.toml
 └── src/
     ├── lib.rs              # CpuInfo + public types
@@ -7461,7 +7461,7 @@ Edge/mobile/WASM/embedded users need minimal builds. Server users want everythin
 **Cargo features (compile-time):**
 
 ```toml
-# crates/onnx-runtime-session/Cargo.toml
+# crates/nxrt-session/Cargo.toml
 [features]
 default = ["full"]
 
@@ -7491,10 +7491,10 @@ kernel-layernorm = []
 # ... etc
 
 # Components
-tracer = ["dep:onnx-runtime-tracer"]
+tracer = ["dep:nxrt-tracer"]
 diagnostics = ["tracer"]  # auto-diagnosis needs tracer
 metrics = []              # Prometheus/OTEL
-cuda = ["dep:onnx-runtime-ep-cuda"]
+cuda = ["dep:nxrt-ep-cuda"]
 lora = []
 vmap = []                 # Auto-batching pass
 ```
@@ -7521,7 +7521,7 @@ cargo build --release --target wasm32-unknown-unknown --no-default-features --fe
 ### 54.3 Kernel Registry (Conditional Compilation)
 
 ```rust
-// crates/onnx-runtime-ep-cpu/src/kernels/mod.rs
+// crates/nxrt-ep-cpu/src/kernels/mod.rs
 
 pub fn register_all(registry: &mut KernelRegistry) {
     #[cfg(feature = "kernels-math")]
@@ -7600,7 +7600,7 @@ Estimated binary size: ~8 MB (vs ~45 MB full)
 pip install nxrt
 
 # With CUDA
-pip install nxrt[cuda]          # pulls onnx-runtime-ep-cuda wheel
+pip install nxrt[cuda]          # pulls nxrt-ep-cuda wheel
 
 # With specific EP
 pip install nxrt[mlx]           # Apple Silicon
@@ -7686,7 +7686,7 @@ Authoritative source: ORT [*EP Context Design*](https://onnxruntime.ai/docs/exec
 
 ### 55.3 Consuming (Load Path)
 
-**Loader recognition & IR representation (`onnx-runtime-loader`).** The protobuf
+**Loader recognition & IR representation (`nxrt-loader`).** The protobuf
 parser (§19) already builds a `Node` per `NodeProto` with `op_type`, `domain`, and
 attributes. An `EPContext` node is *just a node* with `domain =
 "com.microsoft"`, `op_type = "EPContext"`, variadic i/o, and the attributes
@@ -7734,7 +7734,7 @@ Key loader rules:
 - Shape inference (§19.3) treats `EPContext` as opaque: output shapes come from
   the model's `value_info` / graph outputs, not from op-specific inference.
 
-**Dispatch & execution (`onnx-runtime-session` + `onnx-runtime-ep-api`).** During
+**Dispatch & execution (`nxrt-session` + `nxrt-ep-api`).** During
 placement, an `EPContext` node bypasses the cost model (like `claim_graph`, §4.1):
 it is handed to the EP whose declared `source` key matches the node's `source`
 attribute, via a **`source`-keyed registry** (§57.6). That EP turns the on-disk
@@ -7799,9 +7799,9 @@ compile subgraphs → for each compiled partition:
 → serialize to options.file_path (default "<orig>_ctx.onnx")
 ```
 
-Ownership: the **writer lives in `onnx-runtime-loader`** (it already owns
+Ownership: the **writer lives in `nxrt-loader`** (it already owns
 ONNX↔IR protobuf serialization and external-data file I/O), driven by
-`onnx-runtime-session` (which owns compilation, partition boundaries, and the
+`nxrt-session` (which owns compilation, partition boundaries, and the
 `ep.context_*` options). For `embed_mode=0`, the loader writes the external
 binary next to the ctx model and stores the **relative** path in
 `ep_cache_context`, mirroring the §19.2 external-data convention so the produced
@@ -7847,10 +7847,10 @@ the model requires an EP that is not loaded.
 
 | Crate                    | Responsibility                                                                                             |
 |--------------------------|-----------------------------------------------------------------------------------------------------------|
-| `onnx-runtime-loader`    | Recognize `com.microsoft::EPContext` nodes; `EpContextNode` view; resolve `embed_mode=0` paths (rel. to model) + mmap; **writer** for the `*_ctx.onnx` dump path (§57.4) incl. external-blob files. |
-| `onnx-runtime-ep-api`    | `EpContextRegistry` (`source`-keyed); the on-disk-node ↔ internal `EpContext` mapping contract; EP declares accepted `source` keys + `save_context()`/`load_context()` (already in §4). |
-| `onnx-runtime-session`   | Bypass placement for `EPContext` nodes; drive `main_context=1/0` resolution + dedup; own `ep.context_*` options and drive the dump path during compile. |
-| `onnx-runtime-capi`      | Parse `ep.context_enable`/`ep.context_file_path`/`ep.context_embed_mode` session options (§21.4).         |
+| `nxrt-loader`    | Recognize `com.microsoft::EPContext` nodes; `EpContextNode` view; resolve `embed_mode=0` paths (rel. to model) + mmap; **writer** for the `*_ctx.onnx` dump path (§57.4) incl. external-blob files. |
+| `nxrt-ep-api`    | `EpContextRegistry` (`source`-keyed); the on-disk-node ↔ internal `EpContext` mapping contract; EP declares accepted `source` keys + `save_context()`/`load_context()` (already in §4). |
+| `nxrt-session`   | Bypass placement for `EPContext` nodes; drive `main_context=1/0` resolution + dedup; own `ep.context_*` options and drive the dump path during compile. |
+| `nxrt-capi`      | Parse `ep.context_enable`/`ep.context_file_path`/`ep.context_embed_mode` session options (§21.4).         |
 
 **Roadmap placement: Phase 2 (§56)**, alongside *Legacy EP loading (dlopen +
 vtable)* and the *ORT Graph ABI bridge* — `EPContext` is precisely the mechanism
@@ -7865,22 +7865,22 @@ compiled EP lands into an already-working context-cache pipeline.
 ## 58. Phased Roadmap
 
 ### Phase 1: Foundation (8-12 weeks)
-- [ ] `onnx-runtime-ir`: Graph IR with all types, validation, mutation API
-- [ ] `onnx-runtime-loader`: ONNX protobuf parser, shape inference, weight mmap (safetensors + external data)
-- [ ] `onnx-runtime-ep-api`: ExecutionProvider trait, Kernel trait, OpRegistry
-- [ ] `onnx-runtime-ep-cpu`: Basic ops (MatMul, Add, Relu, Reshape, Transpose, Gather, LayerNorm) via oneDNN
-- [ ] `onnx-runtime-session`: SessionBuilder, sequential executor (no async), basic Run API
-- [ ] `onnx-runtime-capi`: OrtGetApiBase + CreateSession + Run (Tier 1 C API)
+- [ ] `nxrt-ir`: Graph IR with all types, validation, mutation API
+- [ ] `nxrt-loader`: ONNX protobuf parser, shape inference, weight mmap (safetensors + external data)
+- [ ] `nxrt-ep-api`: ExecutionProvider trait, Kernel trait, OpRegistry
+- [ ] `nxrt-ep-cpu`: Basic ops (MatMul, Add, Relu, Reshape, Transpose, Gather, LayerNorm) via oneDNN
+- [ ] `nxrt-session`: SessionBuilder, sequential executor (no async), basic Run API
+- [ ] `nxrt-capi`: OrtGetApiBase + CreateSession + Run (Tier 1 C API)
 - [ ] **Milestone: run BERT on CPU, output matches ORT**
 
 ### Phase 2: Multi-Device + EPs (8-12 weeks)
 _Depends on: Phase 1 complete_
-- [ ] `onnx-runtime-ep-cuda`: CUDA EP on the **§15 kernel stack** — `cudarc` foundation, cuBLASLt GEMM (fused epilogue), CuTe custom kernels (LayerNorm/RMSNorm/RoPE/softmax) via `extern "C"` FFI, cuDNN fused SDPA for attention (Phase 2a). _cuTile deferred to Phase 3 (no Hopper/SM90, Python-only — §15.8)._
-- [ ] `onnx-runtime-ep-api`: ORT Graph ABI bridge for legacy plugin EPs
+- [ ] `nxrt-ep-cuda`: CUDA EP on the **§15 kernel stack** — `cudarc` foundation, cuBLASLt GEMM (fused epilogue), CuTe custom kernels (LayerNorm/RMSNorm/RoPE/softmax) via `extern "C"` FFI, cuDNN fused SDPA for attention (Phase 2a). _cuTile deferred to Phase 3 (no Hopper/SM90, Python-only — §15.8)._
+- [ ] `nxrt-ep-api`: ORT Graph ABI bridge for legacy plugin EPs
 - [ ] Legacy EP loading (dlopen + vtable)
 - [ ] **EPContext node support (§57): loader recognition + IR representation, `source`-keyed EP dispatch (ep-api/session), embed/external blob resolution, and the `*_ctx.onnx` writer for `ep.context_enable` (loader/session), plus `ep.context_*` C-API session options (§21.4).** Foundational for the compiled EPs (CUDA/QNN/OpenVINO/TensorRT); no Phase-1 EP consumes it yet.
-- [ ] `onnx-runtime-cost-model`: Static cost formulas + device profiles
-- [ ] `onnx-runtime-optimizer`: ConstantFolding, DeadNodeElimination, OpFusion, AttentionFusion
+- [ ] `nxrt-cost-model`: Static cost formulas + device profiles
+- [ ] `nxrt-optimizer`: ConstantFolding, DeadNodeElimination, OpFusion, AttentionFusion
 - [ ] Layout propagation pass
 - [ ] Placement optimizer (greedy first, ILP stretch goal)
 - [ ] `onnx-runtime-scheduler`: Async DAG executor with streams + fences
@@ -7889,13 +7889,13 @@ _Depends on: Phase 1 complete_
 
 ### Phase 3: Performance (6-10 weeks)
 _Depends on: Phase 2 complete_
-- [ ] `onnx-runtime-memory`: Arena allocator, lifetime analysis, buffer aliasing, in-place detection
+- [ ] `nxrt-memory`: Arena allocator, lifetime analysis, buffer aliasing, in-place detection
 - [ ] Double-buffered async transfers
 - [ ] CUDA graph capture for decode step
 - [ ] Compute-communication overlap (micro-chunking)
 - [ ] FlashAttention integration (flash-attn library binding)
 - [ ] CuTe kernels: FusedResidualLayerNorm, RoPE, FusedGEMM+Bias+Act
-- [ ] `onnx-runtime-tracer`: Unified tracing crate (TraceContext, collectors, Perfetto/Chrome/JSONL, auto-diagnosis)
+- [ ] `nxrt-tracer`: Unified tracing crate (TraceContext, collectors, Perfetto/Chrome/JSONL, auto-diagnosis)
 - [ ] Cost model calibration + profiling feedback loop
 - [ ] Dynamic shape kernel cache + bucketing
 - [ ] ILP placement optimizer (HiGHS integration)
@@ -7904,7 +7904,7 @@ _Depends on: Phase 2 complete_
 ### Phase 4: GenAI Integration (4-8 weeks)
 _Depends on: Phase 3 compute kernels working_
 - [ ] `backend-nxrt` feature flag in nxrt-engine
-- [ ] KV cache on onnx-runtime-memory arenas
+- [ ] KV cache on nxrt-memory arenas
 - [ ] Continuous batching through onnx-runtime-scheduler
 - [ ] Paged FlashAttention with block table
 - [ ] End-to-end: ONNX model → GenAI server, zero ORT dependency

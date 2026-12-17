@@ -34,7 +34,7 @@ impl MetadataFunding {
 }
 
 enum PastPublication {
-    Pending(Option<onnx_runtime_session::PendingHostTensor>),
+    Pending(Option<nxrt_session::PendingHostTensor>),
     Ready(Tensor),
 }
 pub(super) struct NativePastTensor {
@@ -56,7 +56,7 @@ impl Drop for NativePastTensor {
         {
             let value = std::mem::replace(&mut self.value, PastPublication::Pending(None));
             if let PastPublication::Ready(tensor) = value {
-                drop(onnx_runtime_session::PendingHostTensor::new(tensor));
+                drop(nxrt_session::PendingHostTensor::new(tensor));
             }
         }
     }
@@ -154,7 +154,7 @@ impl NativePastMap {
     pub(super) fn set_layout_for_test(
         &mut self,
         name: &str,
-        layout: onnx_runtime_ir::TensorLayout,
+        layout: nxrt_ir::TensorLayout,
     ) -> anyhow::Result<()> {
         let backing = self
             .backing
@@ -174,7 +174,7 @@ impl NativePastMap {
         Ok(())
     }
     pub(super) fn from_imported(
-        entries: HashMap<String, onnx_runtime_session::PendingHostTensor>,
+        entries: HashMap<String, nxrt_session::PendingHostTensor>,
         funding: Arc<NativeReadFunding>,
     ) -> Self {
         let entries: HashMap<String, Arc<NativePastTensor>> = entries
@@ -336,7 +336,7 @@ impl PendingPastMap {
         value: Tensor,
         rank: usize,
     ) -> anyhow::Result<()> {
-        let value = onnx_runtime_session::PendingHostTensor::new(value);
+        let value = nxrt_session::PendingHostTensor::new(value);
         anyhow::ensure!(
             value.tensor().shape.len() == rank,
             "Native state '{name}' output rank {} differs from its declared input rank {rank}; export matching recurrent/KV geometry",

@@ -22,7 +22,7 @@
 #
 # `uname` is shimmed too, and that is not cosmetic. The gate chooses its crate
 # scope from the HOST os, and on a non-Linux host it drops to the FFI-free
-# subset, which deliberately excludes onnx-runtime-cpuinfo -- so the
+# subset, which deliberately excludes nxrt-cpuinfo -- so the
 # precondition correctly does not run there at all. Fixtures cannot override
 # that, because scope comes from the real `uname -s` and not from the fixture
 # root. Without the shim, eight of the cells below would fail on a macOS
@@ -36,7 +36,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 REAL_ROOT="$(pwd)"
 SCRIPT="$REAL_ROOT/scripts/check_cross_compile.sh"
 WORK="$REAL_ROOT/.crosscompile-selftest"
-VENDOR_REL="crates/onnx-runtime-cpuinfo/vendor/cpuinfo"
+VENDOR_REL="crates/nxrt-cpuinfo/vendor/cpuinfo"
 
 PASS=0
 FAIL=0
@@ -117,7 +117,7 @@ fixture_root() {
 # Sets OUT (merged stdout+stderr), STATUS and CALLS.
 #
 # $SHIM_UNAME pins the host the gate believes it is on (default Linux, where
-# onnx-runtime-cpuinfo is in scope).  GITHUB_ACTIONS is cleared so the result
+# nxrt-cpuinfo is in scope).  GITHUB_ACTIONS is cleared so the result
 # does not depend on whether this suite happens to run before or after the
 # workflow step that installs the aarch64 cross toolchain -- the gate
 # hard-fails on a missing toolchain only under that variable, and this suite is
@@ -144,7 +144,7 @@ check "exit status is 2 (setup fault), not 1 (compile error)" \
     "$([ "$STATUS" = "2" ] && echo 0 || echo 1)" "got $STATUS"
 
 case "$OUT" in
-    *"git submodule update --init crates/onnx-runtime-cpuinfo/vendor/cpuinfo"*) R=0 ;;
+    *"git submodule update --init crates/nxrt-cpuinfo/vendor/cpuinfo"*) R=0 ;;
     *) R=1 ;;
 esac
 check "the exact fix command is printed" "$R" "$OUT"
@@ -214,7 +214,7 @@ echo ""
 echo "== the precondition is scoped to the passes that actually build the crate =="
 
 # On a non-Linux host the gate drops to the FFI-free subset, which excludes
-# onnx-runtime-cpuinfo: nothing in that run touches the vendored tree, so
+# nxrt-cpuinfo: nothing in that run touches the vendored tree, so
 # refusing on it would be a false alarm. This is the behaviour that would
 # otherwise silently decide the cells above, so it is asserted rather than
 # assumed.

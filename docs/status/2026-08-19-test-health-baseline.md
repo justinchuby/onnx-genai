@@ -27,16 +27,16 @@ failures are named and classified, not diagnosed.
 
 **Worktree setup requirement:** a fresh worktree needs
 `git submodule update --init --recursive` before anything builds — the vendored
-`onnx-runtime-cpuinfo/vendor/cpuinfo` submodule is otherwise empty and the CPU-info
+`nxrt-cpuinfo/vendor/cpuinfo` submodule is otherwise empty and the CPU-info
 build script fails. This is environment setup, not a code defect.
 
 ## Summary
 
 | Suite (invocation) | passed | failed | ignored | Verdict |
 |---|---:|---:|---:|---|
-| `onnx-runtime-ep-cpu` (default) | 1474 | 0 | 20 | ✅ clean |
-| `onnx-runtime-ep-cuda` `--features cuda --lib -j1` (Marlin default-on) | 418 | 2 | 21 | ⚠️ 2 fail, both tracked #1305/#1405 |
-| `onnx-runtime-ep-cuda` (default features, lib, parallel) | 410 | 3 | 21 | ⚠️ 3 fail (3rd is parallelism-sensitive), all tracked #1305/#1405 |
+| `nxrt-ep-cpu` (default) | 1474 | 0 | 20 | ✅ clean |
+| `nxrt-ep-cuda` `--features cuda --lib -j1` (Marlin default-on) | 418 | 2 | 21 | ⚠️ 2 fail, both tracked #1305/#1405 |
+| `nxrt-ep-cuda` (default features, lib, parallel) | 410 | 3 | 21 | ⚠️ 3 fail (3rd is parallelism-sensitive), all tracked #1305/#1405 |
 | `nxrt-server` (default) | 278 | 1 | 3 | ✅ effectively clean (1 fail is contention-flaky, passes isolated) |
 | `nxrt-engine` `--features cuda,native-backend --lib` + `RUN_CUDA_SMOKE=1` | 565 | 0 | 4 | ✅ clean |
 | `cargo test --workspace` (default) | — | — | — | ❌ **does not compile** — filed #1466 |
@@ -47,11 +47,11 @@ recorded everywhere.
 
 ## Per-suite detail
 
-### `onnx-runtime-ep-cpu` — ✅ 1474 / 0 / 20
-`cargo test -p onnx-runtime-ep-cpu` (default features, CPU only, ~222 s).
+### `nxrt-ep-cpu` — ✅ 1474 / 0 / 20
+`cargo test -p nxrt-ep-cpu` (default features, CPU only, ~222 s).
 Clean. 20 ignored are the usual GPU-runner / benchmark gates.
 
-### `onnx-runtime-ep-cuda` — ⚠️ 418 / 2 / 21 (authoritative), 410 / 3 / 21 (parallel)
+### `nxrt-ep-cuda` — ⚠️ 418 / 2 / 21 (authoritative), 410 / 3 / 21 (parallel)
 The crate's **lib unit tests auto-run on the real GPU** when a CUDA device is
 present, regardless of the `cuda` cargo feature. Integration `tests/*_gpu.rs`
 targets are all `ignored` unless the `gpu-tests` feature is enabled (not run here —
@@ -103,7 +103,7 @@ separately meaningful — native-decode / CUDA tests are gated behind
 Under default features the workspace test build **fails to compile** and yields
 **zero** test results. `crates/nxrt-bench/tests/fused_batch_prefill.rs`
 unconditionally imports `bench-native`-gated symbols (`synthetic_decoder`,
-`NativeDecodeSession`, `onnx_runtime_session`) with no top-level
+`NativeDecodeSession`, `nxrt_session`) with no top-level
 `#![cfg(feature = "bench-native")]` guard (3× `error[E0432]`). Because cargo
 compiles all selected test targets before running any, this aborts the whole
 workspace run — even `--no-fail-fast` does not help (it skips test failures, not
@@ -120,7 +120,7 @@ filed as **#1466**. Per-package suites (above) are how real coverage was obtaine
 
 ## Boundaries — what was **not** run, and why
 
-- **`onnx-runtime-ep-cuda` integration `tests/*_gpu.rs` under `--features gpu-tests`.**
+- **`nxrt-ep-cuda` integration `tests/*_gpu.rs` under `--features gpu-tests`.**
   These un-ignore ~real-device GPU integration tests (attention, block-quantized
   matmul, allocation counts, etc.). Not run: it needs a long, *quiet* GPU window,
   and the box was shared with another agent's timing-sensitive A/B and a

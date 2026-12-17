@@ -91,7 +91,7 @@ main (float[2] x) => (float[2] y) {
     assert!(
         matches!(node.attr("alpha"), Some(Attribute::Ref { name, kind })
         if name == "formal,\"a\":x"
-        && *kind == onnx_runtime_ir::onnx::attribute_proto::AttributeType::Float)
+        && *kind == nxrt_ir::onnx::attribute_proto::AttributeType::Float)
     );
     assert!(matches!(node.attr("declared"), Some(Attribute::TypeProto(tp)) if tp.value.is_none()));
     assert!(
@@ -160,7 +160,7 @@ main (float[2] x) => (float[2] y) {
         "Neg"
     );
     assert_eq!(
-        model.graph.subgraphs()[&(root, onnx_runtime_ir::GraphAttribute::element("bodies", 0))]
+        model.graph.subgraphs()[&(root, nxrt_ir::GraphAttribute::element("bodies", 0))]
             .nodes()
             .values()
             .next()

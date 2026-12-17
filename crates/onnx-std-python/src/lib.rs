@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use ::onnx_std as onnx;
+use nxrt_loader::{LoaderError, ModelMetadata, load_model_bytes_with_weights};
 use onnx::{Error as OnnxError, Model as OnnxModel};
-use onnx_runtime_loader::{LoaderError, ModelMetadata, load_model_bytes_with_weights};
 use pyo3::exceptions::{
     PyAttributeError, PyFileNotFoundError, PyIsADirectoryError, PyOSError, PyPermissionError,
     PyTypeError, PyValueError,
@@ -206,8 +206,8 @@ fn path_arg(
 }
 
 fn load_model_bytes(bytes: &[u8]) -> Result<OnnxModel, LoaderError> {
-    let limits = onnx_runtime_loader::OnnxLoadLimits::default();
-    let proto = onnx_runtime_loader::proto::decode_model(bytes, &limits)?;
+    let limits = nxrt_loader::OnnxLoadLimits::default();
+    let proto = nxrt_loader::proto::decode_model(bytes, &limits)?;
     let metadata = metadata_from_proto(&proto);
     let (graph, weights) = load_model_bytes_with_weights(bytes, Path::new("."), &limits)?;
     let mut model = OnnxModel::with_metadata(graph, metadata);
@@ -215,7 +215,7 @@ fn load_model_bytes(bytes: &[u8]) -> Result<OnnxModel, LoaderError> {
     Ok(model)
 }
 
-fn metadata_from_proto(proto: &onnx_runtime_loader::proto::ModelProto) -> ModelMetadata {
+fn metadata_from_proto(proto: &nxrt_loader::proto::ModelProto) -> ModelMetadata {
     ModelMetadata {
         ir_version: proto.ir_version,
         producer_name: proto.producer_name.clone(),

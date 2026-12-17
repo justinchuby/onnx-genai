@@ -109,7 +109,7 @@ fn glm_tiny_quant_native_cuda_decodes_indexer_prompts() -> anyhow::Result<()> {
     let Some(dir) = fixture_dir() else {
         return Ok(());
     };
-    if let Err(error) = onnx_runtime_ep_cuda::CudaExecutionProvider::new(0) {
+    if let Err(error) = nxrt_ep_cuda::CudaExecutionProvider::new(0) {
         eprintln!("skipping glm_tiny_quant_native_cuda_e2e: CUDA is unavailable: {error}");
         return Ok(());
     }

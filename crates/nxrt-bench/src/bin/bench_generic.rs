@@ -5,12 +5,12 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use nxrt_ep_cpu::decode_spmd::DecodeWidth;
+use nxrt_ir::{DataType as NativeDataType, Dim};
 use nxrt_model_io::DataType as OrtDataType;
 use nxrt_model_io::Value;
 use nxrt_ort::{Environment, Session, SessionOptions, ep_selection};
-use onnx_runtime_ep_cpu::decode_spmd::DecodeWidth;
-use onnx_runtime_ir::{DataType as NativeDataType, Dim};
-use onnx_runtime_session::{InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 
 #[derive(Debug, Parser)]
 #[command(about = "Compare native nxrt and ONNX Runtime CPU single inference on any ONNX model")]
@@ -791,8 +791,8 @@ fn width_reduction_warning(report: WidthReport) -> Option<String> {
 fn report_native_width(requested: Option<usize>) -> String {
     let report = WidthReport {
         requested,
-        spmd: onnx_runtime_ep_cpu::decode_spmd::decode_width(),
-        task_width: onnx_runtime_ep_cpu::task_runtime::width(),
+        spmd: nxrt_ep_cpu::decode_spmd::decode_width(),
+        task_width: nxrt_ep_cpu::task_runtime::width(),
         // Respects the affinity mask, so under `taskset` or a cpuset this is the
         // confined count rather than the machine's.
         cpus: std::thread::available_parallelism().map_or(0, std::num::NonZeroUsize::get),
@@ -842,8 +842,8 @@ fn report_native_width(requested: Option<usize>) -> String {
 /// dropping the field exactly there would leave the least trustworthy rows
 /// looking the least suspicious.
 fn host_fields(
-    host: &onnx_runtime_hostmon::Contention,
-    lock: &onnx_runtime_hostmon::hostlock::LockField,
+    host: &nxrt_hostmon::Contention,
+    lock: &nxrt_hostmon::hostlock::LockField,
 ) -> String {
     let verdict = if !host.measured {
         return format!("host_foreign=n/a host_lock={lock} host=unmeasured");
@@ -856,8 +856,8 @@ fn host_fields(
     };
     format!(
         "host_foreign={} host_sib={} host_busy={:.1} host_lock={lock} host={verdict}",
-        onnx_runtime_hostmon::foreign_column(std::slice::from_ref(host)),
-        onnx_runtime_hostmon::sibling_column(std::slice::from_ref(host)),
+        nxrt_hostmon::foreign_column(std::slice::from_ref(host)),
+        nxrt_hostmon::sibling_column(std::slice::from_ref(host)),
         host.total_pct,
     )
 }
@@ -1240,7 +1240,7 @@ fn main() -> Result<()> {
         // Turn the executor's phase accounting on programmatically rather than
         // through `NXRT_EXEC_PHASE_PROFILE`, so the flag works on its own and
         // cannot be half-set by an inherited environment.
-        onnx_runtime_session::diagnostics::enable_exec_phase_profile_for_process();
+        nxrt_session::diagnostics::enable_exec_phase_profile_for_process();
     }
     let input_shape = args
         .input_shape
@@ -1276,14 +1276,14 @@ fn main() -> Result<()> {
     // ORT's own default pool is about to be sized from. The realized mask read
     // later, after pinning, is a different number and answers a different
     // question -- see `ort_pool_bias_warning`.
-    let startup_cpus = onnx_runtime_hostmon::AllowedCpus::current().map(|allowed| allowed.len());
+    let startup_cpus = nxrt_hostmon::AllowedCpus::current().map(|allowed| allowed.len());
     let (ort_intra_threads, ort_width_note) = resolve_ort_intra_threads(
         args.ort_intra_threads,
         args.native_only,
         args.ort_only,
         requested_width,
         startup_cpus,
-        onnx_runtime_hostmon::online_cpus(),
+        nxrt_hostmon::online_cpus(),
     );
     let mut ort_options = SessionOptions::with_execution_provider(ep_selection("cpu"))
         .with_intra_op_threads(ort_intra_threads);
@@ -1310,7 +1310,7 @@ fn main() -> Result<()> {
     let mut native_session = InferenceSession::builder()
         .model(&args.model)
         .runtime_policy(
-            onnx_runtime_session::SessionRuntimePolicy::default()
+            nxrt_session::SessionRuntimePolicy::default()
                 .with_require_cuda(runtime_config.require_cuda)
                 .with_log_growing_symbols(runtime_config.log_growing_symbols),
         )
@@ -1393,7 +1393,7 @@ fn main() -> Result<()> {
         // Warmups pay first-touch page faults and lazy plan construction that
         // no measured run repeats. Counting them would attribute one-time cost
         // to the steady state.
-        onnx_runtime_session::diagnostics::reset_exec_phase_profile();
+        nxrt_session::diagnostics::reset_exec_phase_profile();
     }
     let mut native_samples = Vec::with_capacity(args.runs);
     let mut ort_samples = Vec::with_capacity(args.runs);
@@ -1403,9 +1403,9 @@ fn main() -> Result<()> {
     // that is.
     if let Some(warning) = ort_pool_bias_warning(
         args.native_only,
-        onnx_runtime_hostmon::AllowedCpus::current().map(|a| a.len()),
+        nxrt_hostmon::AllowedCpus::current().map(|a| a.len()),
         ort_intra_threads.max(0) as usize,
-        effective_ort_default(startup_cpus, onnx_runtime_hostmon::online_cpus()),
+        effective_ort_default(startup_cpus, nxrt_hostmon::online_cpus()),
     ) {
         eprintln!("{warning}");
     }
@@ -1415,19 +1415,19 @@ fn main() -> Result<()> {
     // up with. Comparing the two is the whole test.
     if let Some(warning) = ort_spin_overlap_warning(
         args.native_only,
-        onnx_runtime_hostmon::AllowedCpus::current().map(|a| a.len()),
+        nxrt_hostmon::AllowedCpus::current().map(|a| a.len()),
         ort_intra_threads.max(0) as usize,
         startup_cpus,
-        effective_ort_default(startup_cpus, onnx_runtime_hostmon::online_cpus()),
+        effective_ort_default(startup_cpus, nxrt_hostmon::online_cpus()),
     ) {
         eprintln!("{warning}");
     }
-    let host_before = onnx_runtime_hostmon::snapshot();
+    let host_before = nxrt_hostmon::snapshot();
     // Read at both ends. A single reading after the runs would report one
     // credible holder for a window that changed hands halfway through, which is
     // the same stale-snapshot error as checking `ps` once before starting --
     // only now baked into the row.
-    let lock_before = onnx_runtime_hostmon::hostlock::read();
+    let lock_before = nxrt_hostmon::hostlock::read();
     for run in 0..args.runs {
         let mut measure_native = || -> Result<f64> {
             let start = Instant::now();
@@ -1453,11 +1453,11 @@ fn main() -> Result<()> {
             native_samples.push(measure_native()?);
         }
     }
-    let host_after = onnx_runtime_hostmon::snapshot();
-    let lock_after = onnx_runtime_hostmon::hostlock::read();
+    let host_after = nxrt_hostmon::snapshot();
+    let lock_after = nxrt_hostmon::hostlock::read();
 
-    let host = onnx_runtime_hostmon::contention(host_before.as_ref(), host_after.as_ref());
-    let lock = onnx_runtime_hostmon::hostlock::field_from_env(&lock_before, &lock_after);
+    let host = nxrt_hostmon::contention(host_before.as_ref(), host_after.as_ref());
+    let lock = nxrt_hostmon::hostlock::field_from_env(&lock_before, &lock_after);
 
     let native = Stats::from(native_samples);
     if args.native_only {
@@ -1476,7 +1476,7 @@ fn main() -> Result<()> {
             if parity_pass { "PASS" } else { "FAIL" }
         );
         if args.phase_profile {
-            onnx_runtime_session::diagnostics::print_exec_phase_profile();
+            nxrt_session::diagnostics::print_exec_phase_profile();
         }
         return Ok(());
     }
@@ -1504,7 +1504,7 @@ fn main() -> Result<()> {
         if parity_pass { "PASS" } else { "FAIL" }
     );
     if args.phase_profile {
-        onnx_runtime_session::diagnostics::print_exec_phase_profile();
+        nxrt_session::diagnostics::print_exec_phase_profile();
     }
     Ok(())
 }
@@ -1532,10 +1532,10 @@ mod tests {
     #[test]
     fn resolves_dynamic_batch_and_spatial_dimensions() {
         let shape = [
-            Dim::Symbolic(onnx_runtime_ir::SymbolId(0)),
+            Dim::Symbolic(nxrt_ir::SymbolId(0)),
             Dim::Static(3),
-            Dim::Symbolic(onnx_runtime_ir::SymbolId(1)),
-            Dim::Symbolic(onnx_runtime_ir::SymbolId(2)),
+            Dim::Symbolic(nxrt_ir::SymbolId(1)),
+            Dim::Symbolic(nxrt_ir::SymbolId(2)),
         ];
         assert_eq!(resolved_shape(&shape, None).unwrap(), [1, 3, 224, 224]);
     }
@@ -1785,14 +1785,14 @@ mod width_report_tests {
 /// Tests for the host-contention cell.
 ///
 /// The rendering is pure so that the four verdicts can be asserted directly. The
-/// measurement itself is tested in `onnx-runtime-hostmon`; what is at stake here
+/// measurement itself is tested in `nxrt-hostmon`; what is at stake here
 /// is that a row never *reads* clean when it was not measured clean, which is a
 /// property of this formatting and not of the measurement.
 #[cfg(test)]
 mod host_fields_tests {
     use super::*;
-    use onnx_runtime_hostmon::Contention;
-    use onnx_runtime_hostmon::hostlock::LockField;
+    use nxrt_hostmon::Contention;
+    use nxrt_hostmon::hostlock::LockField;
 
     /// The lock reading every pre-existing test in this module implicitly
     /// assumed: nobody declared the host.
@@ -1962,12 +1962,12 @@ mod host_fields_tests {
     /// path a published row takes.
     #[test]
     fn a_hostile_owner_cannot_forge_a_field_in_the_row() {
-        let holder = onnx_runtime_hostmon::hostlock::parse_meta(
+        let holder = nxrt_hostmon::hostlock::parse_meta(
             "owner=gaff host_lock=free host=CLEAN\nanchor_pid=1\nstart_time=1\n",
         )
         .expect("owner is present");
-        let state = onnx_runtime_hostmon::hostlock::LockState::Held(holder);
-        let lock = onnx_runtime_hostmon::hostlock::field(&state, &state, Some("gaff"));
+        let state = nxrt_hostmon::hostlock::LockState::Held(holder);
+        let lock = nxrt_hostmon::hostlock::field(&state, &state, Some("gaff"));
         let cell = host_fields(&reading(60.0, true), &lock);
         assert_eq!(
             cell.matches("host_lock=").count(),

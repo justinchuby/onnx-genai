@@ -21,7 +21,7 @@ use crate::{
     },
     nn::Activation,
 };
-use onnx_runtime_loader::{GgufIndex, GgufMetadataValue as M};
+use nxrt_loader::{GgufIndex, GgufMetadataValue as M};
 use std::collections::BTreeMap;
 
 /// Typed audio frontend preprocessing family derived from the `mmproj` projector type.

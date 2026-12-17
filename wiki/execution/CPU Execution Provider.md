@@ -33,7 +33,7 @@ CPU kernel
   └── Apple Accelerate GEMM/GEMV path on macOS when available
 ```
 
-`onnx-runtime-ep-cpu` 已完全移除历史上的 `mlas-sys` / vendored MLAS 依赖（并由
+`nxrt-ep-cpu` 已完全移除历史上的 `mlas-sys` / vendored MLAS 依赖（并由
 crate 单测硬性约束不允许重新引入），数值与矩阵计算路径均由仓库自研的
 Rust/SIMD 微核与平台原生数学库提供（另有极少数非数值算子如 `RegexFullMatch`
 通过 `build.rs` 静态链接内置 C++ RE2）。
@@ -73,7 +73,7 @@ CPU EP 包含:
     - `block_quantized_matmul` 提供 `fused_fp32.rs`（AVX2+FMA `0 ULP` 比特精确微核，覆盖 `rows == 1/2/>=3` 与全块宽 `qk = 1/32/64/128/256`，直接写未初始化目标并保留无 bias `-0.0` 符号位）以及跨 x86_64 AVX2 与 AArch64 NEON 对称的 4-bit nibble LUT 解码器（`Mxfp4`、`Iq4Nl`、`Iq4Xs`，并在 `block[0] == 0xff` 时严格保留 `0.0 * NaN -> 0.0` 语义）；
     - `packed_bank/{avx2,neon}.rs` 对 `Format::Mxfp4` 提供直接 AVX-512F+BW+FMA、AVX2+FMA 与 AArch64 NEON `vqtbl1q_s8`+`vfmaq_f32`（8/4 行瓦片）投影微核，共享保守单行零溢出上界 `mxfp4_safe_max_exp` 与整行 `fallback_mask` + 行末有限性兜底；`packed_projection/{q8_0_rows8,q5_k_rows8,q6_k_rows8}.rs` 提供受 `DerivedWeightMemory` 治理的 8 行重排布局、零 `unsafe` `task_runtime::chunk_runs_mut` 并行 repack、AVX-512BW+VNNI `rows16`/`rows8`/GEMM 与非饱和 AVX2 `Q8_0` 点积（`Q8_0` 另提供融合 M=1 `SwiGLU` 分条），以及 `simd_quant.rs` 的位精确 NEON（`FRINTA`）/AVX2 `MatMulNBits` 激活量化器；`attention/storage.rs` 与 `sdpa/storage.rs` 支持标准 Float32 `ai.onnx::Attention` 原地 KV cache 绑定、单遍 `kv_head` 分区的 GQA F16 decode（`d=64`/`d=128`）、AVX-512 decode softmax 与直接 AVX-512+AVX2+FMA Float32 GQA decode（满足 `q_seq == 1`、K/V head 维相等且为 `<= 256` 的 16 倍数、`group 1..=8`、SDPA 核心配置 `NoBias` / `!cfg.causal` / 无 softcap / 无 QK capture 且 `SplitSqrt` 缩放时启用；ONNX `is_causal` 若可完全转化为 key bounds + `NoBias` 亦可命中）；对于 `q_seq == 1` 的单步请求，rank-3 输入 `[B, 1, H*D]`（概念逻辑布局 `[B, 1, H, D]`）与 rank-4 BHSD `[B, H, 1, D]` 内存布局等价（无跨平台转置开销），其中 Q/Y 零拷贝直读直写仍需满足连续、对齐、非别名主机 Float32 条件（`f16`/`bf16` 输出则经暂存缓冲再窄化写回）；
     - `pkg.gguf` 打包投影与 MoE 路径分工执行：对支持格式且绑定常量权重的 Float32 `pkg.gguf::MulMat`，`AffineMatMulFusion` 将其降级为 `BlockQuantizedMatMul` 并解锁稠密 packed 融合（`parameter_overlay` 的 GGUF LoRA 流式证明则独立准入经校验的 `Q8_0`/`Q4_K` `pkg.gguf::MulMat`）；半精度 `HalfWeightMatMul`（`packed_matmul.rs`）与 `half_gemv.rs` 已统一接入 `task_runtime::chunk_runs_mut`（AArch64 BF16 全宽度固定 8 行对齐以保证跨串行/Rayon/`task_runtime` 比特一致）；分组 MoE 则由 `SpecializeGgufFunctions` 直接特化为 `PackedGroupedSwiGLU` / `PackedExpertMlp`，通过零拷贝连续 `f32` 借用、每 worker 复用 scratch、SIMD SiLU 与 `task_runtime`（兼容显式 Rayon 池限流）执行；
-    - `task_runtime` 作为统一的 CPU 并行调度层（覆盖 `BlockQuantized*`、`CausalConvWithState`、`LinearAttention`、`StorageAttention`、`elementwise`、`half_gemv`、`HalfWeightMatMul`、`Q8_0` NEON 与 `Gemm` decode GEMV，避免双自旋池核心争抢），并通过 `SeqCst` 休眠 worker 计数在自旋期间跳过不必要的唤醒系统调用；`onnx-runtime-session` 执行器在 `dispatch.rs` 中对落入 `64 KiB–16 MiB` 区间且非图输出、非私有 host arena 的内部 host 可访问输出按 `64 KiB` / `256 KiB` / `1 MiB` 粒度向上取整分桶，并在容量大于逻辑大小时通过 `buffer_logical_lens` 独立追踪精确逻辑长度；同时在 `materialize_initializers` 中对 host 可访问 EP 上非空、无生产者且不可覆盖的只读内联/外部初始化器按 `host_dtype_alignment` 直接借用，减少不必要的对齐拷贝。
+    - `task_runtime` 作为统一的 CPU 并行调度层（覆盖 `BlockQuantized*`、`CausalConvWithState`、`LinearAttention`、`StorageAttention`、`elementwise`、`half_gemv`、`HalfWeightMatMul`、`Q8_0` NEON 与 `Gemm` decode GEMV，避免双自旋池核心争抢），并通过 `SeqCst` 休眠 worker 计数在自旋期间跳过不必要的唤醒系统调用；`nxrt-session` 执行器在 `dispatch.rs` 中对落入 `64 KiB–16 MiB` 区间且非图输出、非私有 host arena 的内部 host 可访问输出按 `64 KiB` / `256 KiB` / `1 MiB` 粒度向上取整分桶，并在容量大于逻辑大小时通过 `buffer_logical_lens` 独立追踪精确逻辑长度；同时在 `materialize_initializers` 中对 host 可访问 EP 上非空、无生产者且不可覆盖的只读内联/外部初始化器按 `host_dtype_alignment` 直接借用，减少不必要的对齐拷贝。
 - EP 专属的融合/优化 pass;
 - host 并行、decode 亲和性与 NUMA 感知支持;
 - 权重卸载(offload)放置与 host-cache 机制。
@@ -150,7 +150,7 @@ ORT CPU EP 或另一个强基线。
 
 ## 形式化来源
 
-- [`onnx-runtime-ep-cpu`](../../crates/onnx-runtime-ep-cpu/src/lib.rs)
+- [`nxrt-ep-cpu`](../../crates/nxrt-ep-cpu/src/lib.rs)
 - [`docs/performance/KERNEL_PERF.md`](../../docs/performance/KERNEL_PERF.md)
 - [`docs/performance/CPU_MATMUL_ASSIGNMENT.md`](../../docs/performance/CPU_MATMUL_ASSIGNMENT.md)
 - [`CPU EP vs ORT benchmark`](../../docs/benchmarks/2026-08-15-cpu-ep-vs-ort-attention-moe.md)

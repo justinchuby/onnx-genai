@@ -3,7 +3,7 @@
 //! The interpreter in [`super::workflow`] is backend-agnostic: it threads
 //! `nxrt_model_io::Value` as its tensor currency and asks a backend to run
 //! each declared ONNX component. This module supplies the native answer — a
-//! set of [`onnx_runtime_session::InferenceSession`]s, one per declared
+//! set of [`nxrt_session::InferenceSession`]s, one per declared
 //! component graph — so `EngineDecodeBackend::Native` drives the *same*
 //! interpreter (loops, branches, emits, loop-carried and shared state,
 //! adapters, checkpoints) without any second workflow implementation.
@@ -13,7 +13,7 @@
 //! `Value` is a device-capable *handle*, so it is the neutral currency the
 //! interpreter already carries; this executor abstracts *execution*, not the
 //! value type. On CPU a component boundary bridges `Value` ⇄
-//! [`onnx_runtime_session::Tensor`] through the raw little-endian element
+//! [`nxrt_session::Tensor`] through the raw little-endian element
 //! bytes both already agree on. It never routes a tensor through the
 //! host-resident `ComponentTensor` seam, and it holds every session for the
 //! life of the engine, so a recurring component edge (a decoder re-invoked each
@@ -25,8 +25,8 @@
 //! retains output Tensor owners without copying their Host payload. The CUDA path
 //! keeps tensors device-resident end-to-end: a device-resident input `Value` is
 //! bound zero-copy into the native session through an external-memory
-//! [`onnx_runtime_session::DeviceIoBinding`], and each device output
-//! [`onnx_runtime_session::Tensor`] is wrapped in a `Value` that *owns* it
+//! [`nxrt_session::DeviceIoBinding`], and each device output
+//! [`nxrt_session::Tensor`] is wrapped in a `Value` that *owns* it
 //! (`Value::from_external_memory_with_owner`), so a recurring or loop-carried
 //! edge hands its device buffer to the next component with no host round-trip.
 //! Host staging happens only at genuine host inputs (e.g. token ids) and
@@ -50,10 +50,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
+use nxrt_ir::DataType as IrDataType;
 use nxrt_model_io::DataType;
 use nxrt_model_io::Value;
-use onnx_runtime_ir::DataType as IrDataType;
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 
 use crate::native_decode::NativeDecodeDevice;
 
@@ -114,7 +114,7 @@ pub(crate) fn value_to_native_tensor(
     component: &str,
     port: &str,
     value: &Value,
-    allocator: &onnx_runtime_session::HostTensorAllocator,
+    allocator: &nxrt_session::HostTensorAllocator,
 ) -> anyhow::Result<Tensor> {
     ensure_host_input(component, port, value)?;
     host_value_to_tensor(component, port, value, allocator)
@@ -143,7 +143,7 @@ pub(crate) struct NativeHostAllocationEvent<'a> {
     pub(crate) phase: &'static str,
     pub(crate) component: &'a str,
     pub(crate) port: &'a str,
-    pub(crate) allocation: Option<onnx_runtime_memory_api::AllocationIdentity>,
+    pub(crate) allocation: Option<nxrt_memory_api::AllocationIdentity>,
     pub(crate) buffer_bytes: Option<usize>,
 }
 #[cfg(test)]
@@ -182,7 +182,7 @@ fn observe_host_tensor(phase: &'static str, component: &str, port: &str, tensor:
                 port,
                 allocation: tensor.managed_allocation_identity(),
                 buffer_bytes: (tensor.device().is_host_accessible()
-                    && tensor.dtype != onnx_runtime_ir::DataType::String)
+                    && tensor.dtype != nxrt_ir::DataType::String)
                     .then(|| tensor.as_bytes().len()),
             });
         }
@@ -198,7 +198,7 @@ fn host_value_to_tensor(
     component: &str,
     port: &str,
     value: &Value,
-    allocator: &onnx_runtime_session::HostTensorAllocator,
+    allocator: &nxrt_session::HostTensorAllocator,
 ) -> anyhow::Result<Tensor> {
     let dtype = value.dtype();
     let shape = native_shape(component, port, value.shape())?;
@@ -233,19 +233,19 @@ fn native_tensor_to_value_inner(
     tensor: Tensor,
     publication: Option<crate::native_file_publication::NativeFileReadLease>,
 ) -> anyhow::Result<Value> {
-    let tensor = onnx_runtime_session::PendingHostTensor::new(tensor);
+    let tensor = nxrt_session::PendingHostTensor::new(tensor);
     anyhow::ensure!(
         tensor.tensor().device().is_host_accessible(),
         "native workflow component '{component}' output '{port}' is on {:?}; use its device-owning value boundary rather than implicit Host transfer",
         tensor.tensor().device()
     );
     let dtype = workflow_output_dtype(component, port, tensor.tensor().dtype)?;
-    let tensor = onnx_runtime_session::PendingHostTensor::new(tensor.publish().into_owned_host_contiguous()
+    let tensor = nxrt_session::PendingHostTensor::new(tensor.publish().into_owned_host_contiguous()
         .with_context(|| format!("materialize exclusively writable Native component '{component}' output '{port}' through its original Host allocator"))?);
     let shape = tensor.tensor().shape.iter().map(|&dim| i64::try_from(dim))
         .collect::<Result<Vec<_>, _>>()
         .with_context(|| format!("Native component '{component}' output '{port}' shape exceeds workflow int64 geometry"))?;
-    let elements = onnx_runtime_ir::checked_numel(&tensor.tensor().shape).with_context(|| {
+    let elements = nxrt_ir::checked_numel(&tensor.tensor().shape).with_context(|| {
         format!("Native component '{component}' output '{port}' element count overflows")
     })?;
     if elements == 0 {
@@ -297,7 +297,7 @@ enum InPlaceKvKind {
     /// Compiled plugin partition (`TensorScatter` / `ScatterElements` along
     /// axis 2), backed by a plugin-allocated shared buffer.
     PluginPartition {
-        producer: onnx_runtime_ir::NodeId,
+        producer: nxrt_ir::NodeId,
         positions: String,
     },
     /// Top-level host `TensorScatter` node in a Native CPU session, backed by
@@ -317,15 +317,14 @@ struct InPlaceKvPair {
 /// One native component graph plus the output port names it publishes.
 struct NativeComponent {
     session: InferenceSession,
-    trace: Option<onnx_runtime_tracer::TraceContext>,
-    trace_session_id: onnx_runtime_tracer::TraceSessionId,
-    host_allocator: onnx_runtime_session::HostTensorAllocator,
+    trace: Option<nxrt_tracer::TraceContext>,
+    trace_session_id: nxrt_tracer::TraceSessionId,
+    host_allocator: nxrt_session::HostTensorAllocator,
     // Preserves the exact compiled plugin provider instance when cloning a
     // runtime graph into an additional workflow program (`prepare_program_sources`).
-    compiled_provider: Option<Arc<dyn onnx_runtime_ep_api::ExecutionProvider>>,
+    compiled_provider: Option<Arc<dyn nxrt_ep_api::ExecutionProvider>>,
     // Optional plugin shared-tensor allocator enabling zero-copy in-place KV aliasing.
-    shared_kv_allocator:
-        Option<Arc<onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>>,
+    shared_kv_allocator: Option<Arc<nxrt_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>>,
     // Admitted fixed-capacity in-place KV `(past, present)` pairs on compiled
     // plugin partitions.
     in_place_kv_pairs: Vec<InPlaceKvPair>,
@@ -334,7 +333,7 @@ struct NativeComponent {
     shared_kv_buffers: HashMap<String, Arc<std::sync::Mutex<Tensor>>>,
     // Some only for the actual governed ordinary Host payload authority.
     // Explicit unmanaged low-level graphs retain their existing SystemHost path.
-    private_host_funding: Option<onnx_runtime_ep_api::resources::ResourceFunding>,
+    private_host_funding: Option<nxrt_ep_api::resources::ResourceFunding>,
     output_names: Vec<String>,
     host_input_lifetime: NativeHostInputBinding,
 }
@@ -379,15 +378,14 @@ pub(crate) struct NativeComponentSet {
 /// Immutable graph and the same original loaded initializer backing. Mutable
 /// executors are always freshly constructed for a different program.
 pub(crate) struct NativeBoundComponentGraph {
-    graph: onnx_runtime_ir::Graph,
-    weights: Arc<onnx_runtime_loader::WeightStore>,
-    compiled_provider: Option<Arc<dyn onnx_runtime_ep_api::ExecutionProvider>>,
-    shared_kv_allocator:
-        Option<Arc<onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>>,
+    graph: nxrt_ir::Graph,
+    weights: Arc<nxrt_loader::WeightStore>,
+    compiled_provider: Option<Arc<dyn nxrt_ep_api::ExecutionProvider>>,
+    shared_kv_allocator: Option<Arc<nxrt_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>>,
 }
 pub(crate) struct NativeComponentGraph {
-    pub(crate) graph: onnx_runtime_ir::Graph,
-    pub(crate) weights: Vec<onnx_runtime_session::KeyedWeightFile>,
+    pub(crate) graph: nxrt_ir::Graph,
+    pub(crate) weights: Vec<nxrt_session::KeyedWeightFile>,
 }
 
 /// File packages and prepared graphs use the same configured Native executor.
@@ -455,9 +453,9 @@ impl NativeComponentSet {
     /// caller can apply its existing externally-funded Host staging policy.
     pub(crate) fn host_tensor_allocator(
         &self,
-        authority: onnx_runtime_memory_governor::MemoryAuthorityId,
-        manager: &onnx_runtime_memory_governor::ProcessMemoryManager,
-    ) -> anyhow::Result<Option<onnx_runtime_session::HostTensorAllocator>> {
+        authority: nxrt_memory_governor::MemoryAuthorityId,
+        manager: &nxrt_memory_governor::ProcessMemoryManager,
+    ) -> anyhow::Result<Option<nxrt_session::HostTensorAllocator>> {
         let mut foreign = None;
         for component in self.components.values() {
             let allocator = component.host_allocator.clone();
@@ -479,24 +477,22 @@ impl NativeComponentSet {
     pub(crate) fn load(
         sources: NativeComponentSources<'_>,
         device: &NativeDecodeDevice,
-        cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources,
+        cpu_resources: nxrt_ep_cpu::CpuMemoryResources,
         mapping_admission: Option<
-            Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission>,
+            Arc<dyn nxrt_memory_api::source_mapping::ExternalMappingAdmission>,
         >,
-        limits: &onnx_runtime_loader::OnnxLoadLimits,
+        limits: &nxrt_loader::OnnxLoadLimits,
     ) -> anyhow::Result<Self> {
         let mut components = HashMap::new();
         let mut admit =
             |component: &str,
              source: crate::native_model_source::NativeModelSource,
-             weights: &[onnx_runtime_session::KeyedWeightFile],
-             compiled_provider: Option<Arc<dyn onnx_runtime_ep_api::ExecutionProvider>>,
+             weights: &[nxrt_session::KeyedWeightFile],
+             compiled_provider: Option<Arc<dyn nxrt_ep_api::ExecutionProvider>>,
              shared_kv_allocator: Option<
-                Arc<onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>,
+                Arc<nxrt_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>,
             >,
-             shared_external_mappings: Option<
-                Arc<std::sync::Mutex<onnx_runtime_loader::WeightStore>>,
-            >|
+             shared_external_mappings: Option<Arc<std::sync::Mutex<nxrt_loader::WeightStore>>>|
              -> anyhow::Result<()> {
                 let native = load_native_component(
                     component,
@@ -520,9 +516,7 @@ impl NativeComponentSet {
                     .filter(|_| models.len() > 1)
                     .map(|admission| {
                         Arc::new(std::sync::Mutex::new(
-                            onnx_runtime_loader::WeightStore::with_mapping_admission(Arc::clone(
-                                admission,
-                            )),
+                            nxrt_loader::WeightStore::with_mapping_admission(Arc::clone(admission)),
                         ))
                     });
                 for (component, path) in models {
@@ -736,7 +730,7 @@ impl NativeComponentSet {
                 .filter(|trace| trace.is_enabled())
                 .map(|trace| {
                     trace.span("native.component", "workflow").with_args(
-                        onnx_runtime_tracer::Args::new()
+                        nxrt_tracer::Args::new()
                             .with("component", component)
                             .with("component_session", native.trace_session_id.get()),
                     )
@@ -802,7 +796,7 @@ fn run_native_component_host(
     resolved: &[(&str, &Value)],
     observation: Option<&super::execution_observation::ProviderObservation>,
     input_lifetime: NativeHostInvocationStorage,
-    private_host_funding: Option<&onnx_runtime_ep_api::resources::ResourceFunding>,
+    private_host_funding: Option<&nxrt_ep_api::resources::ResourceFunding>,
     semantic_payload_scope: Option<&crate::ProcessorAllocationScope>,
 ) -> anyhow::Result<Vec<(String, Value)>> {
     let borrow_inputs = matches!(
@@ -848,7 +842,7 @@ fn run_native_component_host(
             })?;
             Ok((
                 *port,
-                onnx_runtime_session::HostTensorRef::new(value.dtype(), shape, bytes).with_context(
+                nxrt_session::HostTensorRef::new(value.dtype(), shape, bytes).with_context(
                     || format!("native workflow component '{component}' could not borrow input '{port}'; supply contiguous fixed-width Host tensor bytes matching its shape"),
                 )?,
             ))
@@ -865,7 +859,7 @@ fn run_native_component_host(
                     let tensor = value_to_native_tensor(component, port, value, allocator)?;
                     #[cfg(test)]
                     observe_host_tensor("copied-input", component, port, &tensor);
-                    onnx_runtime_session::PendingHostTensor::new(tensor)
+                    nxrt_session::PendingHostTensor::new(tensor)
                 }))
             })
             .collect::<anyhow::Result<Vec<_>>>()?
@@ -887,16 +881,16 @@ fn run_native_component_host(
             native.session.run(&input_refs)
         }
         NativeHostInputBinding::Scoped(scope) => {
-            let bytes=inputs.len().checked_mul(std::mem::size_of::<(&str,onnx_runtime_session::HostTensorRef<'_>)>())
+            let bytes=inputs.len().checked_mul(std::mem::size_of::<(&str,nxrt_session::HostTensorRef<'_>)>())
                 .context("Native proposer scoped Host input descriptor count overflows; reduce its declared ports")?;
             let mut admission=scope.reserve_external(u64::try_from(bytes)?,crate::ProcessorAllocationRole::Scratch)
                 .context("admit invocation-scoped Native proposer Host input references before lending any backing")?;
             let mut loans=Vec::new();loans.try_reserve_exact(inputs.len())?;
             for (name,tensor) in &inputs {
                 let tensor = tensor.tensor();
-                loans.push((name.as_str(),onnx_runtime_session::HostTensorRef::new(tensor.dtype,&tensor.shape,tensor.as_bytes())?));
+                loans.push((name.as_str(),nxrt_session::HostTensorRef::new(tensor.dtype,&tensor.shape,tensor.as_bytes())?));
             }
-            let actual=loans.capacity().checked_mul(std::mem::size_of::<(&str,onnx_runtime_session::HostTensorRef<'_>)>()).context("Native proposer Host input capacity overflows")?;
+            let actual=loans.capacity().checked_mul(std::mem::size_of::<(&str,nxrt_session::HostTensorRef<'_>)>()).context("Native proposer Host input capacity overflows")?;
             anyhow::ensure!(u64::try_from(actual)?<=admission.bytes(),"Native proposer scoped Host input capacity exceeds its original admission");
             admission.shrink_to(u64::try_from(actual)?);
             // inputs retains the actual allocator-owned copies until all output
@@ -910,21 +904,21 @@ fn run_native_component_host(
             // Only this invocation's working storage is private. The complete
             // original arena stays parked; semantic graph state is still owned
             // by the proposal's existing capture/restore protocol.
-            let loan_bytes = inputs.len().checked_mul(std::mem::size_of::<(&str, onnx_runtime_session::HostTensorRef<'_>)>())
+            let loan_bytes = inputs.len().checked_mul(std::mem::size_of::<(&str, nxrt_session::HostTensorRef<'_>)>())
                 .context("private Native Host input descriptor count overflows; reduce declared ports")?;
             // This new call-site Vec is not part of Session's own arena. Its
             // actual ordinary Host authority admits it before any allocation.
-            let loan_credit = funding.reserve(onnx_runtime_ep_api::resources::ResourceClass::StepWorkspace, u64::try_from(loan_bytes)?)
+            let loan_credit = funding.reserve(nxrt_ep_api::resources::ResourceClass::StepWorkspace, u64::try_from(loan_bytes)?)
                 .with_context(|| format!("admit private Host input loan descriptors for Native component '{component}'"))?;
             let mut borrowed = Vec::new();
             borrowed.try_reserve_exact(inputs.len()).context("reserve admitted private Native input descriptors")?;
             for (name, tensor) in &inputs {
                 let tensor = tensor.tensor();
-                borrowed.push((name.as_str(), onnx_runtime_session::HostTensorRef::new(
+                borrowed.push((name.as_str(), nxrt_session::HostTensorRef::new(
                     tensor.dtype, &tensor.shape, tensor.as_bytes(),
                 )?));
             }
-            let actual = borrowed.capacity().checked_mul(std::mem::size_of::<(&str, onnx_runtime_session::HostTensorRef<'_>)>())
+            let actual = borrowed.capacity().checked_mul(std::mem::size_of::<(&str, nxrt_session::HostTensorRef<'_>)>())
                 .context("private Native input descriptor capacity overflows")?;
             anyhow::ensure!(u64::try_from(actual)? <= loan_credit.bytes(),
                 "private Native input descriptor capacity exceeds its original Host admission; preserve the original session and correct its inventory");
@@ -1032,7 +1026,7 @@ fn run_native_component_cuda(
     ordinal: u32,
     observation: Option<&super::execution_observation::ProviderObservation>,
 ) -> anyhow::Result<CudaRunOutcome> {
-    use onnx_runtime_session::ExternalMemorySpec;
+    use nxrt_session::ExternalMemorySpec;
 
     let device_id = i32::try_from(ordinal).map_err(|_| {
         anyhow::anyhow!("native workflow CUDA device ordinal {ordinal} does not fit in an i32")
@@ -1169,7 +1163,7 @@ fn run_native_component_cuda(
     // key them by port. The remaining (input) bindings borrow external memory
     // and free nothing when dropped at the end of this function.
     let output_bindings = bindings.split_off(input_binding_count);
-    let mut output_binding_map: HashMap<String, onnx_runtime_session::DeviceIoBinding> =
+    let mut output_binding_map: HashMap<String, nxrt_session::DeviceIoBinding> =
         output_binding_ports
             .into_iter()
             .zip(output_bindings)
@@ -1231,7 +1225,7 @@ fn run_native_component_cuda(
 fn value_from_output_binding(
     component: &str,
     port: &str,
-    binding: onnx_runtime_session::DeviceIoBinding,
+    binding: nxrt_session::DeviceIoBinding,
     device_id: i32,
 ) -> anyhow::Result<Value> {
     use nxrt_model_io::MemoryPlacement;
@@ -1369,12 +1363,12 @@ fn native_device_label(device: &NativeDecodeDevice) -> String {
 /// partitions (`TensorScatter` / `ScatterElements` along axis 2) and direct
 /// host `TensorScatter` nodes on Native CPU sessions.
 fn discover_in_place_kv_pairs(
-    graph: &onnx_runtime_ir::Graph,
+    graph: &nxrt_ir::Graph,
     output_names: &[String],
     has_shared_plugin_allocator: bool,
 ) -> Vec<InPlaceKvPair> {
     let mut pairs = Vec::new();
-    let input_by_name: HashMap<&str, onnx_runtime_ir::ValueId> = graph
+    let input_by_name: HashMap<&str, nxrt_ir::ValueId> = graph
         .inputs()
         .iter()
         .filter_map(|&id| graph.value(id).name.as_deref().map(|n| (n, id)))
@@ -1386,7 +1380,7 @@ fn discover_in_place_kv_pairs(
         .collect();
     let mut past_counts: HashMap<String, usize> = HashMap::new();
     let mut seen_outputs: std::collections::HashSet<usize> = std::collections::HashSet::new();
-    let outer_captured: std::collections::HashSet<onnx_runtime_ir::ValueId> = graph
+    let outer_captured: std::collections::HashSet<nxrt_ir::ValueId> = graph
         .captured_inputs_by_node()
         .into_values()
         .flatten()
@@ -1432,10 +1426,10 @@ fn discover_in_place_kv_pairs(
             continue;
         }
         // 2. Compiled plugin partitions (e.g. ML Drift Metal).
-        let Some(body) = onnx_runtime_session::plugin_interop::plugin_shape_graph(producer) else {
+        let Some(body) = nxrt_session::plugin_interop::plugin_shape_graph(producer) else {
             continue;
         };
-        let body_captured: std::collections::HashSet<onnx_runtime_ir::ValueId> = body
+        let body_captured: std::collections::HashSet<nxrt_ir::ValueId> = body
             .captured_inputs_by_node()
             .into_values()
             .flatten()
@@ -1543,7 +1537,7 @@ fn discover_in_place_kv_pairs(
             if seen_outputs.contains(&output_slot) {
                 continue;
             }
-            if onnx_runtime_session::plugin_interop::plugin_supports_host_alias(
+            if nxrt_session::plugin_interop::plugin_supports_host_alias(
                 producer,
                 past_name,
                 present_name,
@@ -1581,7 +1575,7 @@ fn try_run_native_component_host_in_place_kv(
     observation: Option<&super::execution_observation::ProviderObservation>,
     semantic_payload_scope: Option<&crate::ProcessorAllocationScope>,
 ) -> anyhow::Result<Option<Vec<(String, Value)>>> {
-    use onnx_runtime_ep_api::ExternalDeviceAllocation;
+    use nxrt_ep_api::ExternalDeviceAllocation;
 
     let shared_allocator = native.shared_kv_allocator.as_ref().cloned();
     let trace = native
@@ -1617,7 +1611,7 @@ fn try_run_native_component_host_in_place_kv(
                     return Ok(None);
                 };
                 let producer_node = native.session.graph().node(*producer);
-                if !onnx_runtime_session::plugin_interop::plugin_supports_host_alias(
+                if !nxrt_session::plugin_interop::plugin_supports_host_alias(
                     producer_node,
                     &pair.past,
                     &pair.present,
@@ -1644,7 +1638,7 @@ fn try_run_native_component_host_in_place_kv(
     let mut kv_ranges: Vec<(usize, usize)> = Vec::with_capacity(native.in_place_kv_pairs.len());
     for pair in &native.in_place_kv_pairs {
         let value = resolved_map[pair.past.as_str()];
-        if value.dtype() == onnx_runtime_ir::DataType::String {
+        if value.dtype() == nxrt_ir::DataType::String {
             return Ok(None);
         }
         ensure_host_input(component, &pair.past, value)?;
@@ -1661,8 +1655,7 @@ fn try_run_native_component_host_in_place_kv(
         kv_ranges.push((start, start.saturating_add(bytes.len())));
     }
     for (port, value) in resolved {
-        if aliased_past_ports.contains(*port) || value.dtype() == onnx_runtime_ir::DataType::String
-        {
+        if aliased_past_ports.contains(*port) || value.dtype() == nxrt_ir::DataType::String {
             continue;
         }
         if let Ok(bytes) = value.as_raw_bytes()
@@ -1836,16 +1829,12 @@ fn try_run_native_component_host_in_place_kv(
                 })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let mut external: Vec<onnx_runtime_session::ExternalTensorBinding<'_>> = native
+        let mut external: Vec<nxrt_session::ExternalTensorBinding<'_>> = native
             .in_place_kv_pairs
             .iter()
             .zip(guards.iter_mut())
             .map(|(pair, guard)| {
-                onnx_runtime_session::ExternalTensorBinding::alias_host(
-                    &pair.past,
-                    &pair.present,
-                    guard,
-                )
+                nxrt_session::ExternalTensorBinding::alias_host(&pair.past, &pair.present, guard)
             })
             .collect();
         // SAFETY: every aliased KV buffer is exclusively locked for the full
@@ -1956,18 +1945,16 @@ fn try_run_native_component_host_in_place_kv(
 fn load_native_component(
     component: &str,
     source: crate::native_model_source::NativeModelSource,
-    keyed_weight_files: &[onnx_runtime_session::KeyedWeightFile],
-    compiled_provider: Option<Arc<dyn onnx_runtime_ep_api::ExecutionProvider>>,
+    keyed_weight_files: &[nxrt_session::KeyedWeightFile],
+    compiled_provider: Option<Arc<dyn nxrt_ep_api::ExecutionProvider>>,
     mut shared_kv_allocator: Option<
-        Arc<onnx_runtime_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>,
+        Arc<nxrt_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>,
     >,
-    shared_external_mappings: Option<Arc<std::sync::Mutex<onnx_runtime_loader::WeightStore>>>,
+    shared_external_mappings: Option<Arc<std::sync::Mutex<nxrt_loader::WeightStore>>>,
     device: &NativeDecodeDevice,
-    cpu_resources: onnx_runtime_ep_cpu::CpuMemoryResources,
-    mapping_admission: Option<
-        Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission>,
-    >,
-    limits: &onnx_runtime_loader::OnnxLoadLimits,
+    cpu_resources: nxrt_ep_cpu::CpuMemoryResources,
+    mapping_admission: Option<Arc<dyn nxrt_memory_api::source_mapping::ExternalMappingAdmission>>,
+    limits: &nxrt_loader::OnnxLoadLimits,
 ) -> anyhow::Result<NativeComponent> {
     if let NativeDecodeDevice::TrustedDevicePlugin(plugin) = device {
         anyhow::ensure!(
@@ -1977,21 +1964,20 @@ fn load_native_component(
     }
     let governed_host = cpu_resources.buffer_memory().is_some();
     let host = Arc::new(
-        onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(cpu_resources)
-            .with_context(|| {
-                format!("initialize CPU fallback resources for workflow component '{component}'")
-            })?,
+        nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(cpu_resources).with_context(
+            || format!("initialize CPU fallback resources for workflow component '{component}'"),
+        )?,
     );
-    let cpu: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = host.clone();
-    let sibling_storage =
-        onnx_runtime_session::SiblingStoragePolicy::from_host_provider(cpu.as_ref()).with_context(
-            || format!("prepare actual Host header storage for workflow component '{component}'"),
-        )?;
+    let cpu: Arc<dyn nxrt_ep_api::ExecutionProvider> = host.clone();
+    let sibling_storage = nxrt_session::SiblingStoragePolicy::from_host_provider(cpu.as_ref())
+        .with_context(|| {
+            format!("prepare actual Host header storage for workflow component '{component}'")
+        })?;
     anyhow::ensure!(
         !governed_host
             || matches!(
                 &sibling_storage,
-                onnx_runtime_session::SiblingStoragePolicy::HostFunding(_)
+                nxrt_session::SiblingStoragePolicy::HostFunding(_)
             ),
         "workflow component '{component}' has governed Host buffers but no admitted Host header policy; bind its actual Host capability instead of falling back to system metadata"
     );
@@ -2000,7 +1986,7 @@ fn load_native_component(
             let domain = cpu.resource_domain().with_context(|| format!(
                 "Native component '{component}' ordinary Host payloads have no cold funding domain; bind their actual Host/process resources before loading"
             ))?;
-            let funding = domain.funding(onnx_runtime_memory_api::DeviceKey::HOST)
+            let funding = domain.funding(nxrt_memory_api::DeviceKey::HOST)
                 .with_context(|| format!("resolve actual ordinary Host funding for Native component '{component}' private storage"))?;
             anyhow::ensure!(
                 funding.matches_host_payload(&proof),
@@ -2010,7 +1996,7 @@ fn load_native_component(
         }
         None => None,
     };
-    let host_allocator = onnx_runtime_session::HostTensorAllocator::new(Arc::clone(&cpu))?;
+    let host_allocator = nxrt_session::HostTensorAllocator::new(Arc::clone(&cpu))?;
     let optimization = source.optimization_for("none");
     let mut builder = source
         .configure(
@@ -2026,15 +2012,12 @@ fn load_native_component(
     if let Some(shared) = shared_external_mappings {
         builder = builder.shared_external_mappings(shared);
     }
-    let mut active_plugin_provider: Option<Arc<dyn onnx_runtime_ep_api::ExecutionProvider>> = None;
+    let mut active_plugin_provider: Option<Arc<dyn nxrt_ep_api::ExecutionProvider>> = None;
     match device {
         NativeDecodeDevice::Cpu => {
             if let Some(domain) = cpu.resource_domain() {
                 builder = builder.execution_resources(Arc::new(
-                    onnx_runtime_ep_api::resources::ExecutionResources::new(
-                        domain.clone(),
-                        vec![],
-                    )?,
+                    nxrt_ep_api::resources::ExecutionResources::new(domain.clone(), vec![])?,
                 ));
             }
             builder = builder
@@ -2052,8 +2035,8 @@ fn load_native_component(
         #[cfg(feature = "native-cuda")]
         NativeDecodeDevice::Cuda { index } => {
             let ordinal = index.unwrap_or(0);
-            let ep = onnx_runtime_ep_cuda::CudaExecutionProvider::initialized(ordinal)
-                .with_context(|| {
+            let ep =
+                nxrt_ep_cuda::CudaExecutionProvider::initialized(ordinal).with_context(|| {
                     format!(
                         "initialize native CUDA execution provider (device {ordinal}) for \
                          workflow component '{component}'"
@@ -2074,11 +2057,10 @@ fn load_native_component(
             );
         }
         NativeDecodeDevice::TrustedDevicePlugin(plugin) => {
-            let provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = match compiled_provider
-            {
+            let provider: Arc<dyn nxrt_ep_api::ExecutionProvider> = match compiled_provider {
                 Some(ep) => ep,
                 None => {
-                    let ep = onnx_runtime_session::PluginExecutionProvider::new(
+                    let ep = nxrt_session::PluginExecutionProvider::new(
                         plugin.clone(),
                         Arc::clone(&cpu),
                     )
@@ -2119,8 +2101,7 @@ fn load_native_component(
             )? {
                 builder = builder.execution_resources(Arc::new(resources));
             }
-            let provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = match compiled_provider
-            {
+            let provider: Arc<dyn nxrt_ep_api::ExecutionProvider> = match compiled_provider {
                 Some(ep) => ep,
                 None => {
                     let ep = crate::native_decode_device::plugin_execution_provider(
@@ -2168,7 +2149,7 @@ fn load_native_component(
     );
     Ok(NativeComponent {
         trace,
-        trace_session_id: onnx_runtime_tracer::TraceSessionId::next(),
+        trace_session_id: nxrt_tracer::TraceSessionId::next(),
         host_input_lifetime: NativeHostInputBinding::Ordinary,
         session,
         host_allocator,
@@ -2183,15 +2164,15 @@ fn load_native_component(
 
 /// Explicit source, placement and allocation domains for one admitted graph.
 pub(crate) struct NativeProposerGraphLoad<'a> {
-    pub(crate) onnx_load_limits: &'a onnx_runtime_loader::OnnxLoadLimits,
+    pub(crate) onnx_load_limits: &'a nxrt_loader::OnnxLoadLimits,
     pub(crate) component_name: &'a str,
     pub(crate) path: &'a Path,
     pub(crate) package_root: &'a Path,
     pub(crate) graph_weights: &'a crate::keyed_weights::GraphWeightFiles,
     pub(crate) device: &'a NativeDecodeDevice,
-    pub(crate) resources: onnx_runtime_ep_cpu::CpuMemoryResources,
+    pub(crate) resources: nxrt_ep_cpu::CpuMemoryResources,
     pub(crate) mapping_admission:
-        Option<Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission>>,
+        Option<Arc<dyn nxrt_memory_api::source_mapping::ExternalMappingAdmission>>,
     pub(crate) portable_files: bool,
 }
 
@@ -2281,16 +2262,17 @@ impl NativeProposerGraph {
             .get(component_name)
             .context("Native proposer graph head session was not admitted; reload the head graph")?
             .session;
-        let convert = |ports: &[onnx_runtime_session::IoMeta]| -> anyhow::Result<Vec<nxrt_model_io::TensorInfo>> {
-            ports.iter().map(|port| Ok(nxrt_model_io::TensorInfo {
+        let convert =
+            |ports: &[nxrt_session::IoMeta]| -> anyhow::Result<Vec<nxrt_model_io::TensorInfo>> {
+                ports.iter().map(|port| Ok(nxrt_model_io::TensorInfo {
                 name: port.name.clone(),
                 dtype: workflow_output_dtype(component_name, &port.name, port.dtype)?,
                 shape: port.shape.iter().map(|dim| match dim {
-                    onnx_runtime_ir::Dim::Static(n) => i64::try_from(*n).with_context(|| format!("Native proposer graph port '{}' has a dimension beyond i64; reduce the graph dimension", port.name)),
-                    onnx_runtime_ir::Dim::Symbolic(_) => Ok(-1),
+                    nxrt_ir::Dim::Static(n) => i64::try_from(*n).with_context(|| format!("Native proposer graph port '{}' has a dimension beyond i64; reduce the graph dimension", port.name)),
+                    nxrt_ir::Dim::Symbolic(_) => Ok(-1),
                 }).collect::<anyhow::Result<_>>()?,
             })).collect()
-        };
+            };
         let io = nxrt_model_io::GraphIoMetadata::new(
             convert(compiled.inputs())?,
             convert(compiled.outputs())?,
@@ -2362,14 +2344,14 @@ impl NativeProposerGraph {
     #[cfg(test)]
     pub(crate) fn assert_semantic_host_authority(
         &self,
-        memory: &dyn onnx_runtime_memory_governor::MemoryGovernor,
+        memory: &dyn nxrt_memory_governor::MemoryGovernor,
     ) -> anyhow::Result<()> {
         let components = self.locked_components()?;
         let actual = components
             .semantic_payload_scope()?
             .memory_governor()
-            .authority_id(onnx_runtime_memory_api::Tier::Host);
-        let expected = memory.authority_id(onnx_runtime_memory_api::Tier::Host);
+            .authority_id(nxrt_memory_api::Tier::Host);
+        let expected = memory.authority_id(nxrt_memory_api::Tier::Host);
         anyhow::ensure!(
             actual == expected,
             "MTP semantic participant uses Host authority {actual:?}, but pressure is applied to {expected:?}; use the actual allocation domain"
@@ -2438,7 +2420,7 @@ impl NativeProposerGraph {
     #[cfg(test)]
     pub(crate) fn visit_primary_managed_buffers(
         &self,
-        mut visitor: impl FnMut(&str, onnx_runtime_session::SessionBufferAllocation<'_>),
+        mut visitor: impl FnMut(&str, nxrt_session::SessionBufferAllocation<'_>),
     ) -> anyhow::Result<()> {
         let physical = self.locked_components()?;
         for (component, native) in &physical.components.components {
@@ -2750,8 +2732,8 @@ mod mtp_execution_tests {
     #[test]
     fn native_managed_private_graph_uses_actual_host_funding_without_snapshot_service()
     -> anyhow::Result<()> {
-        use onnx_runtime_memory_api::Tier;
-        use onnx_runtime_memory_governor::MemoryGovernor;
+        use nxrt_memory_api::Tier;
+        use nxrt_memory_governor::MemoryGovernor;
         let root = tempfile::tempdir()?;
         let path = root.path().join("managed.onnx.textproto");
         std::fs::write(
@@ -2779,17 +2761,16 @@ mod mtp_execution_tests {
         )?;
         let books = governor.memory().clone();
         let manager = governor.process_memory_manager();
-        let memory =
-            onnx_runtime_ep_cpu::CpuBufferMemory::governed(&manager, Arc::new(books.clone()))?;
+        let memory = nxrt_ep_cpu::CpuBufferMemory::governed(&manager, Arc::new(books.clone()))?;
         let head = NativeProposerGraph::load(NativeProposerGraphLoad {
-            onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
+            onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),
             component_name: "managed_head",
             path: &path,
             package_root: root.path(),
             graph_weights: &crate::keyed_weights::GraphWeightFiles::default(),
             device: &NativeDecodeDevice::Cpu,
             resources: governor
-                .cpu_memory_resources(onnx_runtime_ep_cpu::CpuCacheRetention::new(false))
+                .cpu_memory_resources(nxrt_ep_cpu::CpuCacheRetention::new(false))
                 .with_buffer_memory(memory.clone())?,
             mapping_admission: None,
             portable_files: false,
@@ -2827,7 +2808,7 @@ mod mtp_execution_tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-qwen35-mtp/model.onnx.textproto");
         let head = NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
-            onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
+            onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),
             component_name: "mtp_head",
             path: &path,
             package_root: path
@@ -2835,7 +2816,7 @@ mod mtp_execution_tests {
                 .context("MTP diagnostic fixture package root")?,
             graph_weights: &crate::keyed_weights::GraphWeightFiles::default(),
             device: &NativeDecodeDevice::Cpu,
-            resources: onnx_runtime_ep_cpu::CpuMemoryResources::default(),
+            resources: nxrt_ep_cpu::CpuMemoryResources::default(),
             mapping_admission: None,
             portable_files: false,
         })?;
@@ -2849,9 +2830,9 @@ mod mtp_execution_tests {
         assert!(error.to_string().contains("mtp_head"), "{message}");
         assert!(!message.contains("eagle_head"), "{message}");
         assert!(
-            error.chain().any(|cause| cause
-                .downcast_ref::<onnx_runtime_session::SessionError>()
-                .is_some()),
+            error
+                .chain()
+                .any(|cause| cause.downcast_ref::<nxrt_session::SessionError>().is_some()),
             "original Session cause must survive: {message}"
         );
         Ok(())
@@ -2860,19 +2841,16 @@ mod mtp_execution_tests {
     #[test]
     fn native_mtp_head_mapping_admits_before_load_and_survives_head_handle_drop()
     -> anyhow::Result<()> {
-        use onnx_runtime_loader::proto::onnx;
-        use onnx_runtime_memory_api::Tier;
-        use onnx_runtime_memory_governor::MemoryGovernor;
+        use nxrt_loader::proto::onnx;
+        use nxrt_memory_api::Tier;
+        use nxrt_memory_governor::MemoryGovernor;
         use prost::Message;
         let source = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-qwen35-mtp/model.onnx.textproto");
         let root = tempfile::tempdir()?;
         let mut model = onnx::ModelProto::decode(
-            onnx_runtime_loader::read_model_binary(
-                &source,
-                &onnx_runtime_loader::OnnxLoadLimits::default(),
-            )?
-            .as_slice(),
+            nxrt_loader::read_model_binary(&source, &nxrt_loader::OnnxLoadLimits::default())?
+                .as_slice(),
         )?;
         let tensor = model
             .graph
@@ -2915,12 +2893,11 @@ mod mtp_execution_tests {
         )?;
         let books = governor.memory().clone();
         let manager = governor.process_memory_manager();
-        let resources =
-            governor.cpu_memory_resources(onnx_runtime_ep_cpu::CpuCacheRetention::new(false));
+        let resources = governor.cpu_memory_resources(nxrt_ep_cpu::CpuCacheRetention::new(false));
         let admission = governor.mapping_admission();
         manager.set_process_limit(Tier::Host, mapped - 1)?;
         let failure = match NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
-            onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
+            onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),
             component_name: "mtp_head",
             path: &path,
             package_root: path.parent().context("fixture graph package root")?,
@@ -2937,9 +2914,9 @@ mod mtp_execution_tests {
         };
         assert!(
             failure.chain().any(|cause| matches!(
-                cause.downcast_ref::<onnx_runtime_session::SessionError>(),
-                Some(onnx_runtime_session::SessionError::Load(
-                    onnx_runtime_loader::LoaderError::ExternalMappingAdmission { .. }
+                cause.downcast_ref::<nxrt_session::SessionError>(),
+                Some(nxrt_session::SessionError::Load(
+                    nxrt_loader::LoaderError::ExternalMappingAdmission { .. }
                 ))
             )),
             "{failure:#}"
@@ -2949,7 +2926,7 @@ mod mtp_execution_tests {
         assert!(manager.snapshot()?.external_capacities.is_empty());
         manager.set_process_limit(Tier::Host, 16 * 1024 * 1024)?;
         let head = NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
-            onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
+            onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),
             component_name: "mtp_head",
             path: &path,
             package_root: path.parent().context("fixture graph package root")?,
@@ -2963,10 +2940,10 @@ mod mtp_execution_tests {
         let mut native =
             MtpDecodeSession::from_executor(head.executor(), MtpDecodeOptions::default())?;
         let reference_head = NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
-onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),component_name:"mtp_head",path:&source,package_root:source.parent().context("fixture graph package root")?,graph_weights:&crate::keyed_weights::GraphWeightFiles::default(),device:&NativeDecodeDevice::Cpu,resources:// Compare storage policies under the same numerical execution
+onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),component_name:"mtp_head",path:&source,package_root:source.parent().context("fixture graph package root")?,graph_weights:&crate::keyed_weights::GraphWeightFiles::default(),device:&NativeDecodeDevice::Cpu,resources:// Compare storage policies under the same numerical execution
             // policy: retained prepacking may select a different GEMM route.
-            onnx_runtime_ep_cpu::CpuMemoryResources::default()
-                .with_cache_retention(onnx_runtime_ep_cpu::CpuCacheRetention::new(false)),mapping_admission:None,portable_files:false})?;
+            nxrt_ep_cpu::CpuMemoryResources::default()
+                .with_cache_retention(nxrt_ep_cpu::CpuCacheRetention::new(false)),mapping_admission:None,portable_files:false})?;
         let mut reference = MtpDecodeSession::from_executor(
             reference_head.executor(),
             MtpDecodeOptions::default(),
@@ -3014,12 +2991,9 @@ onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),component_name
             .join("../../tests/fixtures/tiny-qwen35-mtp/model.onnx.textproto");
         for format in ["gguf", "safetensors"] {
             let root = tempfile::tempdir()?;
-            let mut model = onnx_runtime_loader::proto::onnx::ModelProto::decode(
-                onnx_runtime_loader::read_model_binary(
-                    &source,
-                    &onnx_runtime_loader::OnnxLoadLimits::default(),
-                )?
-                .as_slice(),
+            let mut model = nxrt_loader::proto::onnx::ModelProto::decode(
+                nxrt_loader::read_model_binary(&source, &nxrt_loader::OnnxLoadLimits::default())?
+                    .as_slice(),
             )?;
             let tensor = model
                 .graph
@@ -3036,7 +3010,7 @@ onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),component_name
             let name = tensor.name.clone();
             tensor.raw_data.clear();
             tensor.data_location =
-                onnx_runtime_loader::proto::onnx::tensor_proto::DataLocation::External as i32;
+                nxrt_loader::proto::onnx::tensor_proto::DataLocation::External as i32;
             let path = root.path().join("head.onnx");
             std::fs::write(&path, model.encode_to_vec())?;
             let file = format!("weights.{format}");
@@ -3053,13 +3027,13 @@ onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),component_name
                 (&path, weights),
             ] {
                 let head = NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
-                    onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
+                    onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),
                     component_name: "mtp_head",
                     path,
                     package_root: path.parent().context("fixture graph package root")?,
                     graph_weights: &bindings,
                     device: &NativeDecodeDevice::Cpu,
-                    resources: onnx_runtime_ep_cpu::CpuMemoryResources::default(),
+                    resources: nxrt_ep_cpu::CpuMemoryResources::default(),
                     mapping_admission: None,
                     portable_files: false,
                 })?;
@@ -3130,13 +3104,13 @@ onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),component_name
             ),
         ] {
             let head = NativeProposerGraph::load(crate::pipeline::NativeProposerGraphLoad {
-                onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
+                onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),
                 component_name: "mtp_head",
                 path: &path,
                 package_root: path.parent().context("fixture graph package root")?,
                 graph_weights: &crate::keyed_weights::GraphWeightFiles::default(),
                 device: &NativeDecodeDevice::Cpu,
-                resources: onnx_runtime_ep_cpu::CpuMemoryResources::default(),
+                resources: nxrt_ep_cpu::CpuMemoryResources::default(),
                 mapping_admission: None,
                 portable_files: false,
             })?;
@@ -3461,7 +3435,7 @@ mod kv_policy_tests {
 
     #[test]
     fn direct_cpu_tensor_scatter_discovers_and_reuses_in_place_kv_buffer() -> anyhow::Result<()> {
-        use onnx_runtime_ir::{Attribute, DataType, Dim, Graph, Node, NodeId, static_shape};
+        use nxrt_ir::{Attribute, DataType, Dim, Graph, Node, NodeId, static_shape};
 
         let mut graph = Graph::new();
         graph.set_opset_import(String::new(), 24);
@@ -3506,16 +3480,16 @@ mod kv_policy_tests {
             "cpu_kv",
             crate::native_model_source::NativeModelSource::BoundGraph {
                 graph: Box::new(graph),
-                weights: Arc::new(onnx_runtime_loader::WeightStore::new()),
+                weights: Arc::new(nxrt_loader::WeightStore::new()),
             },
             &[],
             None,
             None,
             None,
             &NativeDecodeDevice::Cpu,
-            onnx_runtime_ep_cpu::CpuMemoryResources::default(),
+            nxrt_ep_cpu::CpuMemoryResources::default(),
             None,
-            &onnx_runtime_loader::OnnxLoadLimits::default(),
+            &nxrt_loader::OnnxLoadLimits::default(),
         )?;
         assert_eq!(native.in_place_kv_pairs.len(), 1);
         assert!(matches!(

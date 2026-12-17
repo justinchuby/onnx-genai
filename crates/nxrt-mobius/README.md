@@ -1,7 +1,7 @@
 # nxrt-mobius
 
 Shared model graph construction in Rust, with GGUF as the first input frontend.
-The crate builds the existing `onnx-runtime-ir::Graph` and canonical inference
+The crate builds the existing `nxrt-ir::Graph` and canonical inference
 contracts in memory. The caller owns source admission, weight mappings and
 execution-provider selection.
 
@@ -21,7 +21,7 @@ explicit inspection-only IR rewriting; it does not grant payload admission.
 
 ```rust,ignore
 use nxrt_mobius::{builder::Limits, gguf::{self, BuildOptions, BuiltModel}};
-use onnx_runtime_loader::{AdmittedGgufGroup, AdmittedWeightSource, KeyedWeightFile};
+use nxrt_loader::{AdmittedGgufGroup, AdmittedWeightSource, KeyedWeightFile};
 
 fn original_graph(
     sources: &[AdmittedWeightSource], options: BuildOptions,

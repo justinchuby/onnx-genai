@@ -73,7 +73,7 @@ impl<T> ScopedProgramObjects<T> {
             // SAFETY: exact checked nonzero layout, funded above. Allocation
             // remains uninitialized until typed push writes each complete T.
             let pointer = unsafe { std::alloc::alloc(layout) }.cast::<std::mem::MaybeUninit<T>>();
-            std::ptr::NonNull::new(pointer).ok_or_else(|| onnx_runtime_memory_api::MemoryError::AllocationFailed {
+            std::ptr::NonNull::new(pointer).ok_or_else(|| nxrt_memory_api::MemoryError::AllocationFailed {
                 tier: "host", requested: bytes,
                 reason: format!("global allocator returned null for GBNF program objects aligned to {} bytes; free Host memory or reduce the grammar", layout.align()),
             })?
@@ -691,10 +691,10 @@ mod tests {
         limit: u64,
     ) -> (
         crate::ProcessorAllocationScope,
-        onnx_runtime_memory_governor::ProcessMemoryManager,
-        Arc<onnx_runtime_memory_governor::LedgerGovernor>,
+        nxrt_memory_governor::ProcessMemoryManager,
+        Arc<nxrt_memory_governor::LedgerGovernor>,
     ) {
-        use onnx_runtime_memory_governor::{
+        use nxrt_memory_governor::{
             LeaseLedger, LedgerGovernor, ProcessMemoryLimits, ProcessMemoryManager,
         };
         let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
@@ -703,7 +703,7 @@ mod tests {
         })
         .unwrap();
         let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
-            onnx_runtime_memory_api::DeviceKey::HOST,
+            nxrt_memory_api::DeviceKey::HOST,
             0,
             1024,
             0,
@@ -724,8 +724,8 @@ mod tests {
     }
     #[test]
     fn actual_node_object_admission_refuses_before_range_fill_and_retries_on_same_process_scope() {
-        use onnx_runtime_memory_api::Tier;
-        use onnx_runtime_memory_governor::MemoryGovernor as _;
+        use nxrt_memory_api::Tier;
+        use nxrt_memory_governor::MemoryGovernor as _;
         let nodes = node_bytes(4);
         let (scope, manager, books) = process_scope(nodes + 16);
         let blocker = scope
@@ -753,8 +753,8 @@ mod tests {
     }
     #[test]
     fn partial_typed_node_prefix_drops_each_initialized_arc_and_refunds_count_mismatch() {
-        use onnx_runtime_memory_api::Tier;
-        use onnx_runtime_memory_governor::MemoryGovernor as _;
+        use nxrt_memory_api::Tier;
+        use nxrt_memory_governor::MemoryGovernor as _;
         let (scope, manager, books) = process_scope(node_bytes(3) + 8);
         let witness = Arc::new(
             scope
@@ -791,10 +791,8 @@ mod tests {
     }
     #[test]
     fn typed_object_unwind_drops_remaining_initialized_values_before_storage_admission_refund() {
-        use onnx_runtime_memory_api::Tier;
-        use onnx_runtime_memory_governor::{
-            LedgerGovernor, MemoryGovernor as _, ProcessMemoryManager,
-        };
+        use nxrt_memory_api::Tier;
+        use nxrt_memory_governor::{LedgerGovernor, MemoryGovernor as _, ProcessMemoryManager};
         use std::sync::atomic::{AtomicUsize, Ordering};
         struct Probe {
             id: usize,
@@ -853,7 +851,7 @@ mod tests {
     }
     #[test]
     fn ast_node_count_is_exact_without_replaying_resolvers_or_expanding_recursive_rules() {
-        use onnx_runtime_memory_api::Tier;
+        use nxrt_memory_api::Tier;
         let scope = crate::ProcessorAllocationScope::standalone(4096);
         let mut resolved = Vec::new();
         let mut cursor = GbnfReplay::compile(
@@ -891,7 +889,7 @@ mod tests {
     }
     #[test]
     fn empty_typed_program_storage_has_no_fabricated_backing_or_process_charge() {
-        use onnx_runtime_memory_api::Tier;
+        use nxrt_memory_api::Tier;
         let (scope, manager, _) = process_scope(0);
         let objects =
             ScopedProgramObjects::<Node>::new(ProgramObjectCount::checked(0).unwrap(), &scope)
@@ -968,8 +966,8 @@ mod tests {
 
     #[test]
     fn compiled_sequence_indices_enforce_real_process_quota_and_retain_exact_shared_backing() {
-        use onnx_runtime_memory_api::Tier;
-        use onnx_runtime_memory_governor::MemoryGovernor as _;
+        use nxrt_memory_api::Tier;
+        use nxrt_memory_governor::MemoryGovernor as _;
         let index_bytes = 5 * std::mem::size_of::<NodeId>() as u64;
         let nodes = node_bytes(9); // placeholder + 5 scalars + literal/outer sequence + choice
         let (scope, manager, books) = process_scope(nodes + index_bytes + 1);
@@ -1022,8 +1020,8 @@ mod tests {
     }
     #[test]
     fn failed_later_sequence_index_admission_refunds_all_earlier_edge_owners_before_retry() {
-        use onnx_runtime_memory_api::Tier;
-        use onnx_runtime_memory_governor::MemoryGovernor as _;
+        use nxrt_memory_api::Tier;
+        use nxrt_memory_governor::MemoryGovernor as _;
         let edge_bytes = 2 * std::mem::size_of::<NodeId>() as u64;
         let (scope, manager, books) = process_scope(node_bytes(9) + 3 * edge_bytes - 1);
         let failure = GbnfReplay::compile("root ::= \"ab\" \"cd\"", 4096, |_| unreachable!(), &scope).err().expect("outer two-item sequence and first two-scalar literal must leave no room for the second literal");
@@ -1045,7 +1043,7 @@ mod tests {
     }
     #[test]
     fn funded_choice_and_sequence_indices_preserve_nullable_unicode_and_token_reference_order() {
-        use onnx_runtime_memory_api::Tier;
+        use nxrt_memory_api::Tier;
         let word = std::mem::size_of::<NodeId>() as u64;
         let nodes = node_bytes(16); // group branches and optional x, counted independently of the planner
         let (scope, manager, _) = process_scope(nodes + 7 * word);
@@ -1126,8 +1124,8 @@ mod tests {
 
     #[test]
     fn compiled_unicode_bounds_enforce_actual_process_quota_and_share_last_owner_lifetime() {
-        use onnx_runtime_memory_api::{MemoryRole, Tier};
-        use onnx_runtime_memory_governor::MemoryGovernor as _;
+        use nxrt_memory_api::{MemoryRole, Tier};
+        use nxrt_memory_governor::MemoryGovernor as _;
         let nodes = node_bytes(4); // placeholder, scalar, sequence, choice
         let (scope, manager, books) = process_scope(nodes + 24);
         let blocker = scope
@@ -1188,8 +1186,8 @@ mod tests {
     }
     #[test]
     fn failed_later_unicode_class_compile_refunds_partial_program_and_preserves_retry() {
-        use onnx_runtime_memory_api::Tier;
-        use onnx_runtime_memory_governor::MemoryGovernor as _;
+        use nxrt_memory_api::Tier;
+        use nxrt_memory_governor::MemoryGovernor as _;
         let edge_bytes = 2 * std::mem::size_of::<NodeId>() as u64;
         let (scope, manager, books) = process_scope(node_bytes(5) + edge_bytes + 24);
         let failure = GbnfReplay::compile(
@@ -1308,7 +1306,7 @@ mod tests {
     }
     #[test]
     fn inline_singleton_literal_and_unicode_any_bounds_need_no_heap_range_payload() {
-        use onnx_runtime_memory_api::Tier;
+        use nxrt_memory_api::Tier;
         let scope = crate::ProcessorAllocationScope::standalone(node_bytes(5));
         for (source, nodes) in [
             ("root ::= [x]", 4),

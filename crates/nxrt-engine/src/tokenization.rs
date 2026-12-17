@@ -840,9 +840,7 @@ mod tests {
             assert_eq!(published, case["text"].as_str().unwrap(), "{name}: {case}");
             drop(live);
             assert_eq!(
-                scope
-                    .memory_governor()
-                    .used(onnx_runtime_memory_api::Tier::Host),
+                scope.memory_governor().used(nxrt_memory_api::Tier::Host),
                 0,
                 "last prepared state released {name}"
             );
@@ -1121,9 +1119,7 @@ mod tests {
             (&other, 22, &accepted),
             (&actual, 22, &foreign),
         ] {
-            let used = scope
-                .memory_governor()
-                .used(onnx_runtime_memory_api::Tier::Host);
+            let used = scope.memory_governor().used(nxrt_memory_api::Tier::Host);
             let error = live
                 .step_with_probability_bound(tokenizer, id, proof)
                 .unwrap_err();
@@ -1135,9 +1131,7 @@ mod tests {
             assert!(live.prefix.is_empty());
             assert_eq!(live.prefix_index, 0);
             assert_eq!(
-                scope
-                    .memory_governor()
-                    .used(onnx_runtime_memory_api::Tier::Host),
+                scope.memory_governor().used(nxrt_memory_api::Tier::Host),
                 used
             );
         }
@@ -1146,12 +1140,7 @@ mod tests {
         assert_eq!(text, actual.decode(&[22])?);
         assert_eq!(live.finish(&actual)?, "");
         drop(live);
-        assert_eq!(
-            scope
-                .memory_governor()
-                .used(onnx_runtime_memory_api::Tier::Host),
-            0
-        );
+        assert_eq!(scope.memory_governor().used(nxrt_memory_api::Tier::Host), 0);
         Ok(())
     }
 
@@ -1188,9 +1177,7 @@ mod tests {
         let ids = live.ids.as_ptr();
         let prefix = live.prefix.as_ptr();
         let index = live.prefix_index;
-        let used = scope
-            .memory_governor()
-            .used(onnx_runtime_memory_api::Tier::Host);
+        let used = scope.memory_governor().used(nxrt_memory_api::Tier::Host);
         let budget = crate::GenerateOptions::default().max_constraint_bytes as u64;
         let pressure = scope.allocate::<u8>(
             usize::try_from(budget - used - 96)?,
@@ -1200,23 +1187,19 @@ mod tests {
         assert!(
             denied
                 .chain()
-                .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>()),
+                .any(|cause| cause.is::<nxrt_memory_api::MemoryError>()),
             "{denied:#}"
         );
         assert_eq!(live.ids.as_ptr(), ids);
         assert_eq!(live.prefix.as_ptr(), prefix);
         assert_eq!(live.prefix_index, index);
         assert_eq!(
-            scope
-                .memory_governor()
-                .used(onnx_runtime_memory_api::Tier::Host),
+            scope.memory_governor().used(nxrt_memory_api::Tier::Host),
             budget - 96
         );
         drop(pressure);
         assert_eq!(
-            scope
-                .memory_governor()
-                .used(onnx_runtime_memory_api::Tier::Host),
+            scope.memory_governor().used(nxrt_memory_api::Tier::Host),
             used
         );
         let error = live.step(&tokenizer, 1).unwrap_err();
@@ -1227,37 +1210,23 @@ mod tests {
         assert_eq!(live.prefix.as_ptr(), prefix);
         assert_eq!(live.prefix_index, index);
         assert_eq!(
-            scope
-                .memory_governor()
-                .used(onnx_runtime_memory_api::Tier::Host),
+            scope.memory_governor().used(nxrt_memory_api::Tier::Host),
             used
         );
         let foreign = decoder_scope();
         assert!(live.bind_allocation_scope(&foreign).is_err());
         assert_eq!(
-            scope
-                .memory_governor()
-                .used(onnx_runtime_memory_api::Tier::Host),
+            scope.memory_governor().used(nxrt_memory_api::Tier::Host),
             used
         );
         assert_eq!(live.finish(&tokenizer)?, "");
         drop(live);
-        assert_eq!(
-            scope
-                .memory_governor()
-                .used(onnx_runtime_memory_api::Tier::Host),
-            0
-        );
+        assert_eq!(scope.memory_governor().used(nxrt_memory_api::Tier::Host), 0);
         let mut retry = TokenTextDecoder::new(SpecialTokenHandling::Skip, &scope);
         assert_eq!(retry.step(&tokenizer, 1)?, "b");
         assert_eq!(retry.finish(&tokenizer)?, "");
         drop(retry);
-        assert_eq!(
-            scope
-                .memory_governor()
-                .used(onnx_runtime_memory_api::Tier::Host),
-            0
-        );
+        assert_eq!(scope.memory_governor().used(nxrt_memory_api::Tier::Host), 0);
         Ok(())
     }
 

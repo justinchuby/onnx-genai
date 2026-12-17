@@ -8,8 +8,8 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, bail};
-use onnx_runtime_ir::DataType;
-use onnx_runtime_session::Tensor;
+use nxrt_ir::DataType;
+use nxrt_session::Tensor;
 
 use crate::TokenId;
 

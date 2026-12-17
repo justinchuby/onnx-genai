@@ -2,7 +2,7 @@
 //! algorithm contracts, never inferred from model names or file extensions.
 //! Regex/profile definitions follow llama.cpp e89795bf (MIT), src/llama-vocab.cpp.
 use crate::{ModelIoError, Result, Tokenizer};
-use onnx_runtime_loader::{GgufMetadataValue as Fact, GgufScalarType, LoaderError};
+use nxrt_loader::{GgufMetadataValue as Fact, GgufScalarType, LoaderError};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 

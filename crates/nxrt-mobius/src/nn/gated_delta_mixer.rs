@@ -9,7 +9,7 @@ use crate::{
     Result,
     builder::{Input, Module, OpBuilder, Parameter, Value},
 };
-use onnx_runtime_ir::{Attribute, DataType};
+use nxrt_ir::{Attribute, DataType};
 
 /// Explicit output-gate semantics, independent of convolution activation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

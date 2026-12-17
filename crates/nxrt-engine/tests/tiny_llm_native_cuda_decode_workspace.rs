@@ -49,7 +49,7 @@ fn tiny_llm_dir() -> PathBuf {
 /// (skip) rather than failing when the box has no GPU or the CUDA runtime DLLs
 /// are not discoverable.
 fn cuda_available() -> bool {
-    match onnx_runtime_ep_cuda::CudaExecutionProvider::new(0) {
+    match nxrt_ep_cuda::CudaExecutionProvider::new(0) {
         Ok(_) => true,
         Err(error) => {
             eprintln!(

@@ -12,18 +12,18 @@ pub mod io;
 pub mod metadata;
 pub mod models;
 pub mod nn;
-use onnx_runtime_ir::graph_io::{GraphTensorInfo, ModelGraphInfo};
+use nxrt_ir::graph_io::{GraphTensorInfo, ModelGraphInfo};
 
 #[derive(Debug, thiserror::Error)]
 pub enum MobiusError {
     #[error("invalid model graph construction: {0}")]
     InvalidArgument(String),
     #[error("inspect model/graph source: {0}")]
-    Loader(#[from] onnx_runtime_loader::LoaderError),
+    Loader(#[from] nxrt_loader::LoaderError),
     #[error("construct model graph IR: {0}")]
-    Ir(#[from] onnx_runtime_ir::IrError),
+    Ir(#[from] nxrt_ir::IrError),
     #[error("validate model graph topology: {0}")]
-    Graph(#[from] onnx_runtime_ir::GraphError),
+    Graph(#[from] nxrt_ir::GraphError),
 }
 pub type Result<T> = std::result::Result<T, MobiusError>;
 

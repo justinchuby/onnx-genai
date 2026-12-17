@@ -6,11 +6,11 @@
 //! different tolerances can disagree about whether the same kernel is correct.
 
 use anyhow::{Context, Result, bail};
+use nxrt_ir::{DataType as NativeDataType, Dim};
 use nxrt_model_io::DataType as OrtDataType;
 use nxrt_model_io::Value;
 use nxrt_ort::Session;
-use onnx_runtime_ir::{DataType as NativeDataType, Dim};
-use onnx_runtime_session::{InferenceSession, Tensor};
+use nxrt_session::{InferenceSession, Tensor};
 
 /// Machine epsilon of IEEE binary16 (`2^-10`). f16 carries a 10-bit mantissa,
 /// so two f16 values that differ by one ULP near 1.0 differ by this much.

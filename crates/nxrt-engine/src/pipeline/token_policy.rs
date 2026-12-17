@@ -2163,7 +2163,7 @@ graph {name: "authored_graph_owned_sampler"
         assert!(
             error
                 .chain()
-                .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>()),
+                .any(|cause| cause.is::<nxrt_memory_api::MemoryError>()),
             "prompt payload refusal must retain the canonical typed memory cause: {error:#}"
         );
         let retry = scope
@@ -3872,7 +3872,7 @@ graph {{name: "explicit_other_vocabulary"
             let text = std::fs::read_to_string(&model).unwrap();
             // Edit the declared ONNX port types, independently of TextFormat
             // layout and inferred IR facts. Preserve all other protobuf fields.
-            use onnx_runtime_ir::onnx::{tensor_shape_proto::dimension, type_proto};
+            use nxrt_ir::onnx::{tensor_shape_proto::dimension, type_proto};
             let mut authored = onnx_std::textproto::from_textproto(&text)
                 .unwrap()
                 .to_proto()
@@ -4229,7 +4229,7 @@ mod structured_tests {
 
     #[test]
     fn structured_policy_full_host_admission_refusal_preserves_ledger_and_retry() {
-        use onnx_runtime_memory_api::Tier;
+        use nxrt_memory_api::Tier;
         let mut engine = engine(&fixture());
         let scope = engine.processor_allocation_scope().unwrap();
         let memory = scope.memory_governor();

@@ -1,7 +1,7 @@
 //! Explicit tokenizer representation and its actual containing artifact.
 use crate::{ModelIoError, Result, Tokenizer};
+use nxrt_loader::{GgufHeaderSource, GgufMetadataValue, gguf_index, scan_gguf_header};
 use nxrt_metadata::TokenizerArtifactFormat;
-use onnx_runtime_loader::{GgufHeaderSource, GgufMetadataValue, gguf_index, scan_gguf_header};
 use std::{
     fs::File,
     io::{self, Read},
@@ -64,7 +64,7 @@ impl TokenizerAsset {
     /// metadata boundary; the source's grant funds its original mapping only.
     pub fn load_from_gguf_source(
         &self,
-        source: &onnx_runtime_loader::AdmittedWeightSource,
+        source: &nxrt_loader::AdmittedWeightSource,
     ) -> Result<PreparedGgufTokenizer> {
         let index = source
             .gguf_index()
@@ -81,7 +81,7 @@ impl TokenizerAsset {
     /// Reuse the canonical index already consumed by recipe-fact preparation.
     pub fn load_from_gguf_header(
         &self,
-        index: &onnx_runtime_loader::AdmittedGgufIndex<'_>,
+        index: &nxrt_loader::AdmittedGgufIndex<'_>,
     ) -> Result<PreparedGgufTokenizer> {
         let source = index.source();
         if self.path != source.source().path() {
@@ -336,7 +336,7 @@ mod tests {
         let mut current: Option<&(dyn std::error::Error + 'static)> = Some(&error);
         let mut original = false;
         while let Some(cause) = current {
-            original |= cause.is::<onnx_runtime_loader::LoaderError>();
+            original |= cause.is::<nxrt_loader::LoaderError>();
             current = cause.source();
         }
         assert!(
@@ -374,13 +374,13 @@ mod tests {
                 .fetch_sub(self.bytes, std::sync::atomic::Ordering::SeqCst);
         }
     }
-    impl onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission for OpenedPolicy {
+    impl nxrt_memory_api::source_mapping::ExternalMappingAdmission for OpenedPolicy {
         fn reserve(
             &self,
             _: &Path,
             bytes: u64,
         ) -> std::result::Result<
-            Box<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingLease>,
+            Box<dyn nxrt_memory_api::source_mapping::ExternalMappingLease>,
             Box<dyn std::error::Error + Send + Sync>,
         > {
             let bytes = usize::try_from(bytes)?;
@@ -411,7 +411,7 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join("original.gguf");
             std::fs::write(&path, &bytes).unwrap();
-            let opened = onnx_runtime_loader::OpenedWeightSource::open_confined(
+            let opened = nxrt_loader::OpenedWeightSource::open_confined(
                 root.path(),
                 "original.gguf",
                 "source.gguf",
@@ -465,7 +465,7 @@ mod tests {
         let valid = fixture();
         for json in ["invalid JSON", std::str::from_utf8(&valid).unwrap()] {
             std::fs::write(&path, container(8, &string(json))).unwrap();
-            let opened = onnx_runtime_loader::OpenedWeightSource::open_confined(
+            let opened = nxrt_loader::OpenedWeightSource::open_confined(
                 root.path(),
                 "source.gguf",
                 "source.gguf",
@@ -508,7 +508,7 @@ mod tests {
     fn prepared_from_bytes(bytes: &[u8], format: TokenizerArtifactFormat) -> PreparedGgufTokenizer {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("source.gguf"), bytes).unwrap();
-        let opened = onnx_runtime_loader::OpenedWeightSource::open_confined(
+        let opened = nxrt_loader::OpenedWeightSource::open_confined(
             root.path(),
             "source.gguf",
             "source.gguf",

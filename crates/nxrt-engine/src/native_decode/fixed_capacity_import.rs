@@ -1,6 +1,6 @@
 use super::*;
 use nxrt_metadata::StateUpdate;
-use onnx_runtime_session::{KeyedWeightFile, PendingHostArray};
+use nxrt_session::{KeyedWeightFile, PendingHostArray};
 
 mod producer;
 use producer::{CapacityPair, Transfer, TransferPlan};
@@ -14,30 +14,31 @@ pub struct FixedCapacityHostDecoder {
 
 impl FixedCapacityHostDecoder {
     pub(crate) fn open(
-        sources: &[onnx_runtime_loader::AdmittedWeightSource],
+        sources: &[nxrt_loader::AdmittedWeightSource],
         options: nxrt_mobius::gguf::BuildOptions,
         (initial, larger): (usize, usize),
-        resources: onnx_runtime_ep_cpu::CpuMemoryResources,
+        resources: nxrt_ep_cpu::CpuMemoryResources,
         scope: crate::ProcessorAllocationScope,
-        mapping: Arc<dyn onnx_runtime_memory_api::source_mapping::ExternalMappingAdmission>,
-        load_limits: onnx_runtime_loader::OnnxLoadLimits,
+        mapping: Arc<dyn nxrt_memory_api::source_mapping::ExternalMappingAdmission>,
+        load_limits: nxrt_loader::OnnxLoadLimits,
     ) -> anyhow::Result<Self> {
         let pair = CapacityPair::build_sources(sources, options, initial, larger)
             .and_then(CapacityPair::with_logical_prefix)
             .map_err(anyhow::Error::msg)?;
         let provider = Arc::new(
-            onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources)
+            nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources)
                 .context("initialize the paired Host execution provider on the prepared source's memory authority")?,
         );
-        let provider: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = provider;
+        let provider: Arc<dyn nxrt_ep_api::ExecutionProvider> = provider;
         let domain = provider.resource_domain().context(
             "fixed-capacity Host execution requires the CPU provider to retain the prepared resource domain",
         )?;
-        let execution_resources = Arc::new(
-            onnx_runtime_ep_api::resources::ExecutionResources::new(domain.clone(), vec![])?,
-        );
-        let sibling_storage = onnx_runtime_session::SiblingStoragePolicy::HostFunding(
-            onnx_runtime_session::HostExecutorFunding::new(scope.host_resource_funding()?)?,
+        let execution_resources = Arc::new(nxrt_ep_api::resources::ExecutionResources::new(
+            domain.clone(),
+            vec![],
+        )?);
+        let sibling_storage = nxrt_session::SiblingStoragePolicy::HostFunding(
+            nxrt_session::HostExecutorFunding::new(scope.host_resource_funding()?)?,
         );
         let (plan, active, target) = PairedImport::prepare(&pair, |model, weights| {
             let builder = InferenceSession::builder()
@@ -406,7 +407,7 @@ fn fixture_bind(
         model,
         InferenceSession::builder()
             .model_graph_with_keyed_weights(model.graph.clone(), weights.to_vec())
-            .device(onnx_runtime_session::DevicePreference::Cpu)
+            .device(nxrt_session::DevicePreference::Cpu)
             .option("optimization", "none")
             .build()?,
         None,
@@ -818,7 +819,7 @@ fn exercise_synthetic_import(logical_prefix: bool) -> anyhow::Result<()> {
     let scope = target.fixture_state_scope(3)?;
     let memory = scope.memory_governor();
     target.bind_semantic_payload_scope(scope.clone())?;
-    let before = memory.available(onnx_runtime_memory_api::Tier::Host);
+    let before = memory.available(nxrt_memory_api::Tier::Host);
     let history = [0, 1, 3, 2, 4, 5, 6, 1];
     let bits = |logits: LogitsBatch| {
         logits
@@ -886,7 +887,7 @@ fn exercise_synthetic_import(logical_prefix: bool) -> anyhow::Result<()> {
             format!("{error:#}").contains("admit the complete Native past map"),
             "{error:#}"
         );
-        assert_eq!(memory.available(onnx_runtime_memory_api::Tier::Host), 0);
+        assert_eq!(memory.available(nxrt_memory_api::Tier::Host), 0);
     }
     assert!(version.matches(&source.past));
     assert_eq!(state_bytes(&source), source_bytes);
@@ -895,10 +896,7 @@ fn exercise_synthetic_import(logical_prefix: bool) -> anyhow::Result<()> {
     assert_eq!(state_bytes(&target), target_seed);
     assert!(target.last_conditioning.is_none());
     assert_eq!(target.current_len(), 0);
-    assert_eq!(
-        memory.available(onnx_runtime_memory_api::Tier::Host),
-        before
-    );
+    assert_eq!(memory.available(nxrt_memory_api::Tier::Host), before);
 
     plan.stage(&source, &cut, &mut target)?;
     assert!(version.matches(&source.past));

@@ -1,5 +1,5 @@
 use super::*;
-use onnx_runtime_memory_api::Tier;
+use nxrt_memory_api::Tier;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},

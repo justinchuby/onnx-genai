@@ -311,7 +311,7 @@ fn workflow_file_preserves_real_effect_and_output_protocol_continuations_across_
         })?;
         let manifest_length = u64::from_le_bytes(invalid[40..48].try_into()?);
         let manager = destination.governor().process_memory_manager();
-        let used = manager.process_used(onnx_runtime_memory_api::Tier::Host);
+        let used = manager.process_used(nxrt_memory_api::Tier::Host);
         let mut reader = std::io::Cursor::new(&invalid);
         let error = destination
             .restore_workflow_session_state(target, &mut reader, Default::default())
@@ -322,10 +322,7 @@ fn workflow_file_preserves_real_effect_and_output_protocol_continuations_across_
             56 + manifest_length,
             "checksummed malformed stream facts refuse before payload reads"
         );
-        assert_eq!(
-            manager.process_used(onnx_runtime_memory_api::Tier::Host),
-            used
-        );
+        assert_eq!(manager.process_used(nxrt_memory_api::Tier::Host), used);
         assert_eq!(file(&destination, target)?, target_before);
     }
     destination.restore_workflow_session_state(target, &mut &saved[..], Default::default())?;
@@ -455,12 +452,7 @@ fn expanded_output_names_are_admitted_before_any_payload_read() -> anyhow::Resul
         56 + manifest_len,
         "no tensor or component payload is consumed before the expanded descriptor admission"
     );
-    assert_eq!(
-        scope
-            .memory_governor()
-            .used(onnx_runtime_memory_api::Tier::Host),
-        0
-    );
+    assert_eq!(scope.memory_governor().used(nxrt_memory_api::Tier::Host), 0);
     assert_eq!(
         file(&source, owner)?,
         before,
@@ -472,26 +464,16 @@ fn expanded_output_names_are_admitted_before_any_payload_read() -> anyhow::Resul
         Default::default(),
         &scope,
     )?;
-    assert!(
-        scope
-            .memory_governor()
-            .used(onnx_runtime_memory_api::Tier::Host)
-            >= expanded
-    );
+    assert!(scope.memory_governor().used(nxrt_memory_api::Tier::Host) >= expanded);
     drop(decoded);
-    assert_eq!(
-        scope
-            .memory_governor()
-            .used(onnx_runtime_memory_api::Tier::Host),
-        0
-    );
+    assert_eq!(scope.memory_governor().used(nxrt_memory_api::Tier::Host), 0);
     Ok(())
 }
 
 #[test]
 fn real_worker_reset_keeps_actual_table_capacity_admitted_until_worker_drop() -> anyhow::Result<()>
 {
-    use onnx_runtime_memory_api::Tier;
+    use nxrt_memory_api::Tier;
     let package = package(false)?;
     let mut engine = engine(package.path())?;
     let owner = engine.create_session()?;

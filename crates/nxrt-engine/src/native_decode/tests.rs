@@ -1,5 +1,6 @@
 use super::kv_commit::KvCommitLayout;
 use super::*;
+use nxrt_ir::{Attribute, Graph, Node, NodeId, Shape, SymbolId, TensorData, static_shape};
 #[cfg(feature = "native-cuda")]
 use nxrt_metadata::LoopStatePair;
 use nxrt_metadata::{
@@ -7,7 +8,6 @@ use nxrt_metadata::{
     DecoderStatePort, KvOwnership, SequenceInputKind, StateAliasing, StateGroupCapabilities,
     StateGroupProperties, StateKind, StatePortRole, StateUpdate,
 };
-use onnx_runtime_ir::{Attribute, Graph, Node, NodeId, Shape, SymbolId, TensorData, static_shape};
 use prost::Message;
 use std::collections::BTreeMap;
 
@@ -438,13 +438,13 @@ fn graph_capture_programmatic_override_wins_over_env_and_structure() {
 #[test]
 fn capture_fallback_emits_each_structured_decline_to_tracer() {
     let report = CaptureDeclineReport {
-        entries: vec![onnx_runtime_session::CaptureDecline {
+        entries: vec![nxrt_session::CaptureDecline {
             node_id: Some(12),
             op_type: "GroupQueryAttention".to_string(),
             domain: "com.microsoft".to_string(),
             reason: "requires warmed f32 q_seq==1 k_seq==1 fixed-capacity device-KV reference path"
                 .to_string(),
-            seam_reason: Some(onnx_runtime_session::SeamReason::KernelCaptureUnsupported),
+            seam_reason: Some(nxrt_session::SeamReason::KernelCaptureUnsupported),
         }],
     };
     let (trace, events) = TraceContext::in_memory();
@@ -454,13 +454,13 @@ fn capture_fallback_emits_each_structured_decline_to_tracer() {
     let events = events.events();
     assert_eq!(events.len(), 1);
     let args = events[0].args.as_ref().unwrap();
-    assert_eq!(args[onnx_runtime_tracer::ARG_CAPTURE_REJECTED_NODE], 12);
+    assert_eq!(args[nxrt_tracer::ARG_CAPTURE_REJECTED_NODE], 12);
     assert_eq!(
-        args[onnx_runtime_tracer::ARG_CAPTURE_REJECTED_OP],
+        args[nxrt_tracer::ARG_CAPTURE_REJECTED_OP],
         "GroupQueryAttention"
     );
     assert_eq!(
-        args[onnx_runtime_tracer::ARG_CAPTURE_REJECTED_REASON],
+        args[nxrt_tracer::ARG_CAPTURE_REJECTED_REASON],
         report.entries[0].reason
     );
 }
@@ -508,8 +508,8 @@ fn graph_uses_decode_pool_detects_quantized_ops_including_subgraphs() {
 fn insert_op(
     graph: &mut Graph,
     op_type: &str,
-    inputs: Vec<onnx_runtime_ir::ValueId>,
-    output: onnx_runtime_ir::ValueId,
+    inputs: Vec<nxrt_ir::ValueId>,
+    output: nxrt_ir::ValueId,
     attributes: &[(&str, Attribute)],
 ) {
     let mut node = Node::new(
@@ -1198,7 +1198,7 @@ fn native_verify_then_recurrent_commit_matches_accepted_prefix_replay() {
 #[test]
 fn cpu_hybrid_exact_checkpoint_resumes_pending_token_without_replay() -> anyhow::Result<()> {
     use super::sequence_state::{MaterializedPosition, SequenceState};
-    use onnx_runtime_memory_api::Tier;
+    use nxrt_memory_api::Tier;
 
     let mut decoder = NativeDecodeSession::from_session(state_coupled_hybrid_decoder())?;
     let mut serial = NativeDecodeSession::from_session(state_coupled_hybrid_decoder())?;
@@ -3210,7 +3210,7 @@ fn native_cuda_refuses_noncanonical_record_axes_before_vmm_allocation() -> anyho
         }
     }
 
-    onnx_runtime_cuda_memory::vmm_allocator::reset_global_vmm_stats();
+    nxrt_cuda_memory::vmm_allocator::reset_global_vmm_stats();
     let error = match NativeDecodeSession::load_with_cuda_options_and_io_spec(
         dir.join("model.onnx.textproto"),
         NativeDecodeDevice::Cuda { index: Some(0) },
@@ -3238,7 +3238,7 @@ fn native_cuda_refuses_noncanonical_record_axes_before_vmm_allocation() -> anyho
         "axis refusal must remain typed and actionable: {error:#}"
     );
     assert_eq!(
-        onnx_runtime_cuda_memory::vmm_allocator::global_vmm_stats(),
+        nxrt_cuda_memory::vmm_allocator::global_vmm_stats(),
         Default::default(),
         "invalid record axes must fail before any VMM state allocation"
     );
@@ -4400,7 +4400,7 @@ fn native_cuda_vmm_kv_grows_in_place_and_commits_more_granules() -> anyhow::Resu
     let _vmm = EnvVarGuard::set("ONNX_GENAI_CUDA_VMM", "1");
     let _graph = EnvVarGuard::set("ONNX_GENAI_CUDA_GRAPH", "0");
     let _kv_max = EnvVarGuard::set("ONNX_GENAI_CUDA_KV_MAX_LEN", "32768");
-    onnx_runtime_cuda_memory::vmm_allocator::reset_global_vmm_stats();
+    nxrt_cuda_memory::vmm_allocator::reset_global_vmm_stats();
 
     let mut session = NativeDecodeSession::load_with_resolved_io(
         model_dir.join("model.onnx"),
@@ -4659,8 +4659,8 @@ fn graph_with_gqa_consuming_past(
         DataType::Float32,
         vec![batch.into(), 1.into(), past.into(), 1.into()],
     );
-    let mut node = onnx_runtime_ir::Node::new(
-        onnx_runtime_ir::NodeId(0),
+    let mut node = nxrt_ir::Node::new(
+        nxrt_ir::NodeId(0),
         "GroupQueryAttention",
         vec![Some(q), None, None, Some(past_key), Some(past_val)],
         vec![attn_out, present_key, present_val],
@@ -4669,8 +4669,8 @@ fn graph_with_gqa_consuming_past(
     graph.insert_node(node);
     if add_shape_consumer {
         let shape_out = graph.create_named_value("past_shape", DataType::Int64, vec![4.into()]);
-        graph.insert_node(onnx_runtime_ir::Node::new(
-            onnx_runtime_ir::NodeId(1),
+        graph.insert_node(nxrt_ir::Node::new(
+            nxrt_ir::NodeId(1),
             "Shape",
             vec![Some(past_key)],
             vec![shape_out],
@@ -4766,7 +4766,7 @@ fn decode_cpu_kv_state_declines_non_gqa_model() {
 #[test]
 fn cpu_kv_binding_geometry_admits_half_precision_and_reports_decline_reasons() {
     use cpu::CpuKvBindingGeometry;
-    use onnx_runtime_session::IoMeta;
+    use nxrt_session::IoMeta;
 
     let make_meta = |name: &str, dtype: DataType, shape: Vec<Dim>| IoMeta {
         name: name.to_string(),
@@ -4776,7 +4776,7 @@ fn cpu_kv_binding_geometry_admits_half_precision_and_reports_decline_reasons() {
     let rank4_static = vec![
         Dim::Static(1),
         Dim::Static(4),
-        Dim::Symbolic(onnx_runtime_ir::SymbolId(0)),
+        Dim::Symbolic(nxrt_ir::SymbolId(0)),
         Dim::Static(64),
     ];
 
@@ -4812,8 +4812,8 @@ fn cpu_kv_binding_geometry_admits_half_precision_and_reports_decline_reasons() {
         vec![
             Dim::Static(1),
             Dim::Static(4),
-            Dim::Symbolic(onnx_runtime_ir::SymbolId(0)),
-            Dim::Symbolic(onnx_runtime_ir::SymbolId(1)),
+            Dim::Symbolic(nxrt_ir::SymbolId(0)),
+            Dim::Symbolic(nxrt_ir::SymbolId(1)),
         ],
     );
     let dyn_err = CpuKvBindingGeometry::resolve(&dyn_head, Some(&dyn_head), 128)
@@ -5254,7 +5254,7 @@ fn low_rank_carry_plan(carry_shape: &[usize], aliasing: StateAliasing) -> csa::C
             )],
         },
     ];
-    let meta = |name: &str, shape: &[usize]| onnx_runtime_session::IoMeta {
+    let meta = |name: &str, shape: &[usize]| nxrt_session::IoMeta {
         name: name.to_string(),
         dtype: DataType::Float32,
         shape: static_shape(shape.iter().copied()),
@@ -5300,7 +5300,7 @@ fn low_rank_carries_never_enter_token_prefix_slicing() -> anyhow::Result<()> {
                     &past,
                     &skip_names,
                     target,
-                    &onnx_runtime_session::HostTensorAllocator::standalone(),
+                    &nxrt_session::HostTensorAllocator::standalone(),
                 )?;
                 assert_eq!(staged.len(), 1, "rank {carry_shape:?}, target {target}");
                 assert_eq!(staged[0].0, "dense_kv");
@@ -5325,7 +5325,7 @@ fn low_rank_carries_never_enter_token_prefix_slicing() -> anyhow::Result<()> {
                 &past,
                 &skip_names,
                 2,
-                &onnx_runtime_session::HostTensorAllocator::standalone(),
+                &nxrt_session::HostTensorAllocator::standalone(),
             )?;
             for (name, tensor) in staged {
                 past.insert(name, tensor);
@@ -6352,9 +6352,9 @@ fn request_static_binding_rejects_shadow_shape_dtype_and_foreign_owner_before_ex
 }
 #[test]
 fn request_static_binding_admits_before_copy_and_releases_real_host_owner_on_refusal_and_drop() {
-    use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
-    use onnx_runtime_memory_api::{DeviceKey, MemoryRole, Tier};
-    use onnx_runtime_memory_governor::{
+    use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
+    use nxrt_memory_api::{DeviceKey, MemoryRole, Tier};
+    use nxrt_memory_governor::{
         HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
     };
     let ledger = LeaseLedger::new_for_device(DeviceKey::HOST, 0, 1024 * 1024, 0);
@@ -6370,7 +6370,7 @@ fn request_static_binding_admits_before_copy_and_releases_real_host_owner_on_ref
     drop(original);
     let session = InferenceSession::from_graph_with_provider(
         graph,
-        Arc::new(onnx_runtime_loader::WeightStore::new()),
+        Arc::new(nxrt_loader::WeightStore::new()),
         Path::new("."),
         provider,
         None,
@@ -6476,7 +6476,7 @@ fn request_static_optional_defaults_are_resolved_once_and_restore_after_override
         .unwrap();
     graph.set_initializer(
         input,
-        onnx_runtime_ir::WeightRef::Inline(Arc::new(TensorData::from_raw(
+        nxrt_ir::WeightRef::Inline(Arc::new(TensorData::from_raw(
             DataType::Float32,
             vec![],
             0_f32.to_le_bytes().to_vec(),
@@ -6521,7 +6521,7 @@ fn request_static_default_decoder() -> NativeDecodeSession {
         .unwrap();
     graph.set_initializer(
         input,
-        onnx_runtime_ir::WeightRef::Inline(Arc::new(TensorData::from_raw(
+        nxrt_ir::WeightRef::Inline(Arc::new(TensorData::from_raw(
             DataType::Float32,
             vec![],
             0_f32.to_le_bytes().to_vec(),
@@ -6664,9 +6664,9 @@ fn automatic_parameter_decoder(
     stored_axes: &str,
     dtype: DataType,
     base: [f32; 4],
-    provider: Option<Arc<dyn onnx_runtime_ep_api::ExecutionProvider>>,
+    provider: Option<Arc<dyn nxrt_ep_api::ExecutionProvider>>,
 ) -> NativeDecodeSession {
-    use onnx_runtime_ir::parameter_overlay::plan_parameter_overlays;
+    use nxrt_ir::parameter_overlay::plan_parameter_overlays;
     let original = request_static_decoder();
     let mut graph = original.session.graph().clone();
     drop(original);
@@ -6688,7 +6688,7 @@ fn automatic_parameter_decoder(
     let two = graph.create_named_value("source.literal.two", DataType::Float32, static_shape([]));
     graph.set_initializer(
         two,
-        onnx_runtime_ir::WeightRef::Inline(Arc::new(TensorData::from_raw(
+        nxrt_ir::WeightRef::Inline(Arc::new(TensorData::from_raw(
             DataType::Float32,
             vec![],
             2f32.to_le_bytes().to_vec(),
@@ -6715,7 +6715,7 @@ fn automatic_parameter_decoder(
     };
     graph.set_initializer(
         weight,
-        onnx_runtime_ir::WeightRef::Inline(Arc::new(TensorData::from_raw(
+        nxrt_ir::WeightRef::Inline(Arc::new(TensorData::from_raw(
             dtype,
             vec![2, 2],
             if dtype == DataType::Float64 {
@@ -6731,14 +6731,14 @@ fn automatic_parameter_decoder(
     graph
         .value_mut(weight)
         .initializer_metadata_props_mut()
-        .push(onnx_runtime_ir::onnx::StringStringEntryProto {
+        .push(nxrt_ir::onnx::StringStringEntryProto {
             key: "explicit.source.axes".into(),
             value: stored_axes.into(),
         });
     graph
         .value_mut(weight)
         .initializer_metadata_props_mut()
-        .push(onnx_runtime_ir::onnx::StringStringEntryProto {
+        .push(nxrt_ir::onnx::StringStringEntryProto {
             key: "export.original.parameter".into(),
             value: "模块.投影.weight".into(),
         });
@@ -6798,7 +6798,7 @@ fn automatic_parameter_decoder(
     let session = if let Some(provider) = provider {
         InferenceSession::from_graph_with_provider(
             graph,
-            Arc::new(onnx_runtime_loader::WeightStore::new()),
+            Arc::new(nxrt_loader::WeightStore::new()),
             Path::new("."),
             provider,
             None,
@@ -6992,12 +6992,12 @@ fn automatic_parameter_factors_refuse_foreign_owner_and_public_shadowing_and_ski
 
 #[test]
 fn automatic_parameter_factor_backing_is_admitted_and_refunded_before_retry() {
-    use nxrt_metadata::AdapterSourceParameterStorage;
-    use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
-    use onnx_runtime_memory_api::{DeviceKey, MemoryRole, Tier};
-    use onnx_runtime_memory_governor::{
+    use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
+    use nxrt_memory_api::{DeviceKey, MemoryRole, Tier};
+    use nxrt_memory_governor::{
         HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
     };
+    use nxrt_metadata::AdapterSourceParameterStorage;
     let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
@@ -7167,7 +7167,7 @@ fn automatic_parameter_catalogue_resolves_saved_peft_provenance_and_refuses_chan
     use crate::pipeline::{
         AdapterActivation, AdapterSelection, NativeAdapterPlan, NativeAdapterRuntime,
     };
-    use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor};
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor};
     use serde_json::json;
     let root = tempfile::tempdir()?;
     let header = serde_json::to_vec(&json!({
@@ -7196,7 +7196,7 @@ fn automatic_parameter_catalogue_resolves_saved_peft_provenance_and_refuses_chan
         "artifacts":{"saved":{"index":0,"identity":"saved","version":"1","rank":1,"alpha":1.0,"dtype":"float32","weights":[{"location":"adapter.safetensors","config_location":"adapter_config.json","loader_capability":"onnx-genai.adapters.hf-peft@1","scale_encoding":"alpha_over_rank","format":"hf_peft"}]}}
     }))?);
     let authority = std::rc::Rc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
-        onnx_runtime_memory_api::DeviceKey::HOST,
+        nxrt_memory_api::DeviceKey::HOST,
         0,
         1024 * 1024,
         0,
@@ -7204,7 +7204,7 @@ fn automatic_parameter_catalogue_resolves_saved_peft_provenance_and_refuses_chan
     let plan = NativeAdapterPlan::inspect(root.path(), service, authority.as_ref(), None)?;
     assert_eq!(plan.sources().len(), 1);
     assert!(
-        matches!(&plan.sources()[0], onnx_runtime_ir::parameter_overlay::ParameterSource::OriginalName { name, .. } if name == "模块.投影.weight")
+        matches!(&plan.sources()[0], nxrt_ir::parameter_overlay::ParameterSource::OriginalName { name, .. } if name == "模块.投影.weight")
     );
     let mut native =
         automatic_parameter_decoder("in_out", DataType::Float32, [2., 7., 13., 17.], None);
@@ -7260,7 +7260,7 @@ fn automatic_parameter_catalogue_resolves_saved_peft_provenance_and_refuses_chan
     media.pop_parameter_bindings(checkpoint);
     drop(media);
     assert_eq!(
-        monitor.used(onnx_runtime_memory_api::Tier::Host),
+        monitor.used(nxrt_memory_api::Tier::Host),
         0,
         "last source/cache/frame reader must release all actual catalogue/factor credit"
     );
@@ -7362,9 +7362,9 @@ fn automatic_two_parameter_decoder(
     stored_axes: &str,
     dtype: DataType,
     base: [f32; 4],
-    provider: Option<Arc<dyn onnx_runtime_ep_api::ExecutionProvider>>,
+    provider: Option<Arc<dyn nxrt_ep_api::ExecutionProvider>>,
 ) -> NativeDecodeSession {
-    use onnx_runtime_ir::parameter_overlay::plan_parameter_overlays;
+    use nxrt_ir::parameter_overlay::plan_parameter_overlays;
     let original = request_static_decoder();
     let mut graph = original.session.graph().clone();
     drop(original);
@@ -7386,7 +7386,7 @@ fn automatic_two_parameter_decoder(
     let two = graph.create_named_value("source.literal.two", DataType::Float32, static_shape([]));
     graph.set_initializer(
         two,
-        onnx_runtime_ir::WeightRef::Inline(Arc::new(TensorData::from_raw(
+        nxrt_ir::WeightRef::Inline(Arc::new(TensorData::from_raw(
             DataType::Float32,
             vec![],
             2f32.to_le_bytes().to_vec(),
@@ -7413,7 +7413,7 @@ fn automatic_two_parameter_decoder(
     };
     graph.set_initializer(
         weight,
-        onnx_runtime_ir::WeightRef::Inline(Arc::new(TensorData::from_raw(
+        nxrt_ir::WeightRef::Inline(Arc::new(TensorData::from_raw(
             dtype,
             vec![2, 2],
             if dtype == DataType::Float64 {
@@ -7429,14 +7429,14 @@ fn automatic_two_parameter_decoder(
     graph
         .value_mut(weight)
         .initializer_metadata_props_mut()
-        .push(onnx_runtime_ir::onnx::StringStringEntryProto {
+        .push(nxrt_ir::onnx::StringStringEntryProto {
             key: "explicit.source.axes".into(),
             value: stored_axes.into(),
         });
     graph
         .value_mut(weight)
         .initializer_metadata_props_mut()
-        .push(onnx_runtime_ir::onnx::StringStringEntryProto {
+        .push(nxrt_ir::onnx::StringStringEntryProto {
             key: "export.original.parameter".into(),
             value: "模块.投影.weight".into(),
         });
@@ -7503,7 +7503,7 @@ fn automatic_two_parameter_decoder(
         graph.create_named_value("second.opaque.matrix", dtype, static_shape([2, 2]));
     graph.set_initializer(
         second_weight,
-        onnx_runtime_ir::WeightRef::Inline(Arc::new(TensorData::from_raw(
+        nxrt_ir::WeightRef::Inline(Arc::new(TensorData::from_raw(
             dtype,
             vec![2, 2],
             tensor::f32_slice_to_dtype_bytes(dtype, &[1., 0., 0., 1.]).unwrap(),
@@ -7512,14 +7512,14 @@ fn automatic_two_parameter_decoder(
     graph
         .value_mut(second_weight)
         .initializer_metadata_props_mut()
-        .push(onnx_runtime_ir::onnx::StringStringEntryProto {
+        .push(nxrt_ir::onnx::StringStringEntryProto {
             key: "export.original.parameter".into(),
             value: second_identity.into(),
         });
     graph
         .value_mut(second_weight)
         .initializer_metadata_props_mut()
-        .push(onnx_runtime_ir::onnx::StringStringEntryProto {
+        .push(nxrt_ir::onnx::StringStringEntryProto {
             key: "explicit.source.axes".into(),
             value: "in_out".into(),
         });
@@ -7541,7 +7541,7 @@ fn automatic_two_parameter_decoder(
     let session = if let Some(provider) = provider {
         InferenceSession::from_graph_with_provider(
             graph,
-            Arc::new(onnx_runtime_loader::WeightStore::new()),
+            Arc::new(nxrt_loader::WeightStore::new()),
             Path::new("."),
             provider,
             None,
@@ -7558,10 +7558,10 @@ fn automatic_two_parameter_decoder(
 
 #[test]
 fn automatic_parameter_index_resolves_two_real_sources_and_executes_both_deltas() {
+    use nxrt_ir::parameter_overlay::ParameterSource;
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
     use nxrt_metadata::{AdapterSourceParameterIdentity, AdapterSourceParameterStorage};
-    use onnx_runtime_ir::parameter_overlay::ParameterSource;
-    use onnx_runtime_memory_api::DeviceKey;
-    use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor};
     let mut native = automatic_two_parameter_decoder(
         "second.source.weight",
         "in_out",
@@ -7668,9 +7668,9 @@ fn automatic_parameter_index_resolves_two_real_sources_and_executes_both_deltas(
 
 #[test]
 fn automatic_parameter_index_admits_exact_descriptors_refuses_before_allocation_and_retries() {
+    use nxrt_memory_api::{DeviceKey, MemoryRole, Tier};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
     use nxrt_metadata::AdapterSourceParameterIdentity;
-    use onnx_runtime_memory_api::{DeviceKey, MemoryRole, Tier};
-    use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
     let native = automatic_two_parameter_decoder(
         "second.source.weight",
         "in_out",
@@ -7707,10 +7707,10 @@ fn automatic_parameter_index_admits_exact_descriptors_refuses_before_allocation_
 
 #[test]
 fn automatic_parameter_index_refuses_queried_ambiguous_provenance() {
+    use nxrt_ir::parameter_overlay::ParameterSource;
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
     use nxrt_metadata::{AdapterSourceParameterIdentity, AdapterSourceParameterStorage};
-    use onnx_runtime_ir::parameter_overlay::ParameterSource;
-    use onnx_runtime_memory_api::DeviceKey;
-    use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor};
     let native = automatic_two_parameter_decoder(
         "模块.投影.weight",
         "in_out",
@@ -7741,8 +7741,8 @@ fn automatic_sparse_adapter_references_use_actual_factor_count_and_retry_exact_h
     use crate::pipeline::{
         AdapterActivation, AdapterSelection, NativeAdapterPlan, NativeAdapterRuntime,
     };
-    use onnx_runtime_memory_api::{DeviceKey, MemoryRole, Tier};
-    use onnx_runtime_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+    use nxrt_memory_api::{DeviceKey, MemoryRole, Tier};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
     use serde_json::json;
     let root = tempfile::tempdir()?;
     for (alias, module, a, b) in [
@@ -7920,7 +7920,7 @@ fn native_core_fork_preserves_conditioning_and_rebuilds_changed_request_kv() -> 
 
 #[test]
 fn governed_external_file_native_loader_preserves_warm_decoder_values() -> anyhow::Result<()> {
-    use onnx_runtime_ir::WeightRef;
+    use nxrt_ir::WeightRef;
     let root = tempfile::tempdir()?;
     let source = tiny_decoder(false);
     let mut graph = source.graph().clone();
@@ -7946,8 +7946,7 @@ fn governed_external_file_native_loader_preserves_warm_decoder_values() -> anyho
     let mut outputs = graph.outputs().to_vec();
     outputs[0] = logits;
     graph.set_outputs(outputs);
-    let mut model =
-        onnx_runtime_loader::encode_model_proto(&onnx_runtime_loader::Model::new(&graph))?;
+    let mut model = nxrt_loader::encode_model_proto(&nxrt_loader::Model::new(&graph))?;
     let initializer = model
         .graph
         .as_mut()
@@ -7965,7 +7964,7 @@ fn governed_external_file_native_loader_preserves_warm_decoder_values() -> anyho
     ]
     .into_iter()
     .map(
-        |(key, value)| onnx_runtime_loader::proto::onnx::StringStringEntryProto {
+        |(key, value)| nxrt_loader::proto::onnx::StringStringEntryProto {
             key: key.into(),
             value: value.into(),
         },
@@ -7991,7 +7990,7 @@ fn governed_external_file_native_loader_preserves_warm_decoder_values() -> anyho
         crate::native_model_source::NativeModelSource::File((path).to_path_buf()),
         NativeDecodeDevice::Cpu,
         NativeDecodeLoadOptions {
-            onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
+            onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),
             state_scope: crate::ProcessorAllocationScope::external_host(
                 Arc::new(governor.memory().clone()),
                 &governor.process_memory_manager(),
@@ -8009,7 +8008,7 @@ fn governed_external_file_native_loader_preserves_warm_decoder_values() -> anyho
             io: Some(&io),
             metadata_max_len: Some(64),
             key_sequence_lengths_policy: crate::decode::KeySequenceLengthsPolicy::Canonical,
-            decode_precision: onnx_runtime_session::DecodePrecision::Model,
+            decode_precision: nxrt_session::DecodePrecision::Model,
             decode_batch: Some(1),
         },
     )?;

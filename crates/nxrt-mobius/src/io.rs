@@ -1,6 +1,6 @@
 //! Graph-interface projection into the existing lower typed contract.
 use crate::{GraphTensorInfo, MobiusError, ModelGraphInfo, Result};
-use onnx_runtime_ir::{DataType, Graph};
+use nxrt_ir::{DataType, Graph};
 pub(crate) fn dtype_name(dtype: DataType) -> &'static str {
     match dtype {
         DataType::Undefined => "undefined",
@@ -37,7 +37,7 @@ pub(crate) fn dtype_name(dtype: DataType) -> &'static str {
 
 /// Inspect an in-memory IR graph without opening/mapping weights.
 pub fn model_graph_info(graph: &Graph) -> Result<ModelGraphInfo> {
-    let ports = |ids: &[onnx_runtime_ir::ValueId]| -> Result<Vec<GraphTensorInfo>> {
+    let ports = |ids: &[nxrt_ir::ValueId]| -> Result<Vec<GraphTensorInfo>> {
         ids.iter().map(|&id| {
             let value=graph.try_value(id).ok_or_else(||MobiusError::InvalidArgument(format!("graph interface references absent value {id:?}; repair its typed builder")))?;
             let name=value.name.as_ref().ok_or_else(||MobiusError::InvalidArgument(format!("graph interface value {id:?} has no name; name its declared port")))?.clone();
@@ -54,11 +54,11 @@ pub fn model_graph_info(graph: &Graph) -> Result<ModelGraphInfo> {
 /// Transitional recipe oracle: declaration-only bytes inspection, never weight I/O.
 pub fn model_graph_info_from_bytes(
     bytes: &[u8],
-    limits: &onnx_runtime_loader::OnnxLoadLimits,
+    limits: &nxrt_loader::OnnxLoadLimits,
 ) -> Result<ModelGraphInfo> {
-    use onnx_runtime_loader::proto::onnx::{tensor_shape_proto, type_proto};
-    let declarations = onnx_runtime_loader::declared_graph_ports(bytes, limits)?;
-    let ports = |ports: Vec<onnx_runtime_loader::DeclaredPort>| -> Result<Vec<GraphTensorInfo>> {
+    use nxrt_loader::proto::onnx::{tensor_shape_proto, type_proto};
+    let declarations = nxrt_loader::declared_graph_ports(bytes, limits)?;
+    let ports = |ports: Vec<nxrt_loader::DeclaredPort>| -> Result<Vec<GraphTensorInfo>> {
         ports.into_iter().map(|port| {
             let tensor=match port.declared_type.as_ref().and_then(|ty|ty.value.as_ref()) {
                 Some(type_proto::Value::TensorType(tensor))=>tensor,
@@ -89,10 +89,7 @@ mod tests {
         let input = graph.create_named_value(
             "input",
             DataType::Float32,
-            vec![
-                onnx_runtime_ir::Dim::Symbolic(batch),
-                onnx_runtime_ir::Dim::Static(7),
-            ],
+            vec![nxrt_ir::Dim::Symbolic(batch), nxrt_ir::Dim::Static(7)],
         );
         graph.add_input(input);
         graph.add_output(input);

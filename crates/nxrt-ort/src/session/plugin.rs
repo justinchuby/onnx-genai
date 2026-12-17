@@ -91,7 +91,7 @@ pub(super) fn plugin_registration_name_from_path(path: &std::path::Path) -> Stri
 /// (OpenVINO, NV TensorRT RTX, QNN, ...).
 pub(super) fn append_plugin_execution_provider(
     env: &Environment,
-    session_options: *mut onnx_runtime_ort_sys::OrtSessionOptions,
+    session_options: *mut nxrt_ort_sys::OrtSessionOptions,
     registration_name: &str,
     plugin_path: &std::path::Path,
     options: &[(String, String)],
@@ -123,8 +123,8 @@ pub(super) fn append_plugin_execution_provider(
     let discovery_guard = env.lock_plugin_discovery()?;
 
     // Query the environment's current EP devices as a list of raw pointers.
-    let query_devices = || -> Result<Vec<*const onnx_runtime_ort_sys::OrtEpDevice>> {
-        let mut devices_ptr: *const *const onnx_runtime_ort_sys::OrtEpDevice = std::ptr::null();
+    let query_devices = || -> Result<Vec<*const nxrt_ort_sys::OrtEpDevice>> {
+        let mut devices_ptr: *const *const nxrt_ort_sys::OrtEpDevice = std::ptr::null();
         let mut count = 0usize;
         // SAFETY: the environment is live; both output pointers are valid.
         crate::error::check_status(unsafe {
@@ -143,7 +143,7 @@ pub(super) fn append_plugin_execution_provider(
         Ok(out)
     };
     // Read an EP device's provider name (discovered, never hardcoded).
-    let name_of = |device: *const onnx_runtime_ort_sys::OrtEpDevice| -> Option<String> {
+    let name_of = |device: *const nxrt_ort_sys::OrtEpDevice| -> Option<String> {
         // SAFETY: `device` is owned by the live environment.
         let name_ptr = unsafe { ep_name(device) };
         if name_ptr.is_null() {
@@ -172,7 +172,7 @@ pub(super) fn append_plugin_execution_provider(
         env.register_execution_provider_library(registration_name, plugin_path)?;
 
     // After registration, group the environment's EP devices by provider name.
-    let after: Vec<(*const onnx_runtime_ort_sys::OrtEpDevice, String)> = query_devices()?
+    let after: Vec<(*const nxrt_ort_sys::OrtEpDevice, String)> = query_devices()?
         .into_iter()
         .filter_map(|device| name_of(device).map(|name| (device, name)))
         .collect();
@@ -233,7 +233,7 @@ pub(super) fn append_plugin_execution_provider(
     };
     drop(discovery_guard);
 
-    let mut selected: Vec<*const onnx_runtime_ort_sys::OrtEpDevice> = after
+    let mut selected: Vec<*const nxrt_ort_sys::OrtEpDevice> = after
         .iter()
         .filter(|(_, name)| *name == target_name)
         .map(|(device, _)| *device)
@@ -258,7 +258,7 @@ pub(super) fn append_plugin_execution_provider(
         if let Some(wanted) = parse_hardware_device_type(requested) {
             match (api.EpDevice_Device, api.HardwareDevice_Type) {
                 (Some(ep_device_device), Some(hw_type)) => {
-                    let matching: Vec<*const onnx_runtime_ort_sys::OrtEpDevice> = selected
+                    let matching: Vec<*const nxrt_ort_sys::OrtEpDevice> = selected
                         .iter()
                         .copied()
                         .filter(|device| {

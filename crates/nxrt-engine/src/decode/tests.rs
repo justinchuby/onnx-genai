@@ -185,8 +185,8 @@ fn kv_axis_slicing_keeps_requested_suffix_in_order() {
 /// Build a single-node decoder graph with one `GroupQueryAttention` op. When
 /// `local_window_size` is `Some(w)`, the op carries that attribute; when `None`,
 /// the op has no window attribute (global attention).
-fn gqa_graph(local_window_size: Option<i64>) -> onnx_runtime_ir::Graph {
-    use onnx_runtime_ir::{Attribute, Graph, Node, NodeId};
+fn gqa_graph(local_window_size: Option<i64>) -> nxrt_ir::Graph {
+    use nxrt_ir::{Attribute, Graph, Node, NodeId};
     let mut graph = Graph::default();
     let mut node = Node::new(NodeId(0), "GroupQueryAttention", vec![], vec![]);
     node.set_domain("com.microsoft");
@@ -207,8 +207,8 @@ fn gqa_graph(local_window_size: Option<i64>) -> onnx_runtime_ir::Graph {
 /// A decoder graph whose attention is the **standard opset** `Attention`
 /// (domain `""`), the operator that derives `total_sequence_length` from the
 /// past KV tensor and cross-checks it against the attention mask.
-fn standard_attention_graph(domain: &str) -> onnx_runtime_ir::Graph {
-    use onnx_runtime_ir::{Attribute, Graph, Node, NodeId};
+fn standard_attention_graph(domain: &str) -> nxrt_ir::Graph {
+    use nxrt_ir::{Attribute, Graph, Node, NodeId};
     let mut graph = Graph::default();
     let mut node = Node::new(NodeId(0), "Attention", vec![], vec![]);
     node.set_domain(domain);
@@ -249,7 +249,7 @@ fn group_query_attention_graph_accepts_a_capacity_padded_past() {
 fn a_single_standard_attention_node_disqualifies_a_mixed_graph() {
     // One cross-checking op is enough to break the whole decode step, so the
     // predicate must be "all ops accept" rather than "any op accepts".
-    use onnx_runtime_ir::{Attribute, Node, NodeId};
+    use nxrt_ir::{Attribute, Node, NodeId};
     let mut graph = gqa_graph(None);
     let mut node = Node::new(NodeId(0), "Attention", vec![], vec![]);
     node.set_domain("");
@@ -290,7 +290,7 @@ fn the_share_buffer_predicates_are_not_inverses_of_each_other() {
     // an unrecognised op cannot silently switch the shared buffer on. A graph of
     // ops we do not classify must therefore be allowed by one and rejected by
     // the other.
-    use onnx_runtime_ir::{Graph, Node, NodeId};
+    use nxrt_ir::{Graph, Node, NodeId};
     let mut graph = Graph::default();
     graph.insert_node(Node::new(NodeId(0), "MatMul", vec![], vec![]));
     assert!(

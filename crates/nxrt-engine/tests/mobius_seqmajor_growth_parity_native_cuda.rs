@@ -346,7 +346,7 @@ fn mobius_seq_major_growth_is_bit_identical_to_head_major() -> anyhow::Result<()
         let Some(dir) = dir else {
             return Ok(());
         };
-        if let Err(error) = onnx_runtime_ep_cuda::CudaExecutionProvider::new(0) {
+        if let Err(error) = nxrt_ep_cuda::CudaExecutionProvider::new(0) {
             eprintln!("skipping mobius seq-major growth parity: CUDA unavailable: {error}");
             return Ok(());
         }
@@ -521,7 +521,7 @@ fn head_major_growth_that_moves_addresses_must_invalidate_not_keep() -> anyhow::
     if std::env::var(CHILD_LAYOUT_ENV).is_ok() {
         return mobius_seq_major_growth_is_bit_identical_to_head_major();
     }
-    if let Err(error) = onnx_runtime_ep_cuda::CudaExecutionProvider::new(0) {
+    if let Err(error) = nxrt_ep_cuda::CudaExecutionProvider::new(0) {
         eprintln!("skipping head-major growth negative oracle: CUDA unavailable: {error}");
         return Ok(());
     }

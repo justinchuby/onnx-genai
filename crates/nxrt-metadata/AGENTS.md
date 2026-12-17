@@ -10,4 +10,4 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Implicit default elision on semantic fields (keep serialized metadata self-contained).
 
 ## Dependency boundary
-- GenAI contract crate; pure schema/validation with minimal dependencies. Must not depend on `nxrt-engine`, `onnx-runtime-session`, or EPs.
+- GenAI contract crate; pure schema/validation with minimal dependencies. Must not depend on `nxrt-engine`, `nxrt-session`, or EPs.

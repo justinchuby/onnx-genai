@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 #[test]
 fn trusted_device_plugin_runs_static_engine_component_without_host_fallback() -> anyhow::Result<()>
 {
-    use onnx_runtime_session::{
+    use nxrt_session::{
         plugin_interop::PluginDeviceEnumeration, plugin_interop::PluginDeviceFactory,
         plugin_interop::PluginDeviceGeometry,
     };
@@ -16,8 +16,8 @@ fn trusted_device_plugin_runs_static_engine_component_without_host_fallback() ->
     anyhow::ensure!(
         std::process::Command::new("cc")
             .args(["-shared", "-fPIC", "-I"])
-            .arg(crates.join("onnx-runtime-ort-sys/third_party/onnxruntime/include"))
-            .arg(crates.join("onnx-runtime-session/tests/fixtures/plugin_device_profile.c"))
+            .arg(crates.join("nxrt-ort-sys/third_party/onnxruntime/include"))
+            .arg(crates.join("nxrt-session/tests/fixtures/plugin_device_profile.c"))
             .arg("-o")
             .arg(&library)
             .status()?
@@ -75,7 +75,7 @@ fn trusted_device_plugin_runs_static_engine_component_without_host_fallback() ->
             library,
             Some("initializer".into()),
             "fixture",
-            onnx_runtime_ir::DeviceType::Custom(42),
+            nxrt_ir::DeviceType::Custom(42),
             Default::default(),
             PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
             geometry,
@@ -249,9 +249,9 @@ fn component_loader_keeps_plugin_arenas_across_real_warm_invocations() -> anyhow
         dimension_overrides: Vec::new(),
         plugin_host_resources: Some(crate::NativePluginHostResources::Arenas(
             NativePluginHostArenaCapacities {
-                weights: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
-                session_workspace: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
-                step_workspace: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+                weights: nxrt_ep_api::CapacityRange::exact(8 << 20),
+                session_workspace: nxrt_ep_api::CapacityRange::exact(8 << 20),
+                step_workspace: nxrt_ep_api::CapacityRange::exact(8 << 20),
             },
         )),
     };
@@ -263,7 +263,7 @@ fn component_loader_keeps_plugin_arenas_across_real_warm_invocations() -> anyhow
         &device,
         governor.managed_cpu_memory_resources(Default::default())?,
         Some(governor.mapping_admission()),
-        &onnx_runtime_loader::OnnxLoadLimits::default(),
+        &nxrt_loader::OnnxLoadLimits::default(),
     )?;
     let arenas = || -> BTreeSet<u64> {
         manager
@@ -271,7 +271,7 @@ fn component_loader_keeps_plugin_arenas_across_real_warm_invocations() -> anyhow
             .unwrap()
             .external_capacities
             .into_iter()
-            .filter(|row| row.tier == onnx_runtime_memory_api::Tier::Host && row.bytes >= 8 << 20)
+            .filter(|row| row.tier == nxrt_memory_api::Tier::Host && row.bytes >= 8 << 20)
             .map(|row| row.id)
             .collect()
     };
@@ -340,17 +340,17 @@ fn shared_plugin_provider_keeps_each_graphs_actual_compiled_artifact() -> anyhow
             ),
         )?;
     }
-    let cpu: Arc<dyn onnx_runtime_ep_api::ExecutionProvider> = Arc::new(
-        onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(Default::default())?,
+    let cpu: Arc<dyn nxrt_ep_api::ExecutionProvider> = Arc::new(
+        nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(Default::default())?,
     );
-    let plugin = Arc::new(onnx_runtime_session::PluginExecutionProvider::new(
-        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
+    let plugin = Arc::new(nxrt_session::PluginExecutionProvider::new(
+        nxrt_session::plugin_interop::NativePluginSpec::host(
             library,
             None,
             "shared_semantic_plugin",
             "mlx",
             Default::default(),
-            onnx_runtime_session::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+            nxrt_session::plugin_interop::HostPluginPlacement::AllowCpuFallback,
         )?,
         cpu.clone(),
     )?);

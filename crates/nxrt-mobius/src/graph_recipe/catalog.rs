@@ -3,7 +3,7 @@
 use super::gguf_facts::{FactLimits, FactSelection, gguf_graph_facts};
 use super::{LLAMA_DENSE_GRAPH_RECIPE, LLAMA_DENSE_METADATA_RECIPE};
 use crate::{MobiusError, Result};
-use onnx_runtime_loader::{GgufIndex, GgufMetadataValue};
+use nxrt_loader::{GgufIndex, GgufMetadataValue};
 use serde::Deserialize;
 use std::collections::BTreeSet;
 
@@ -270,7 +270,7 @@ mod tests {
     #[test]
     fn catalog_uses_declared_selector_and_keeps_the_complete_tensor_inventory() {
         let bytes = source("llama", true, false);
-        let index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+        let index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
         let recipe = select_graph_recipe(&index).unwrap();
         assert_eq!(recipe.id(), "gguf.llama.dense@1");
         assert_eq!(recipe.graph_source(), LLAMA_DENSE_GRAPH_RECIPE);
@@ -283,7 +283,7 @@ mod tests {
     #[test]
     fn catalog_rejects_unknown_architecture_semantics_and_missing_required_facts() {
         let bytes = source("unsupported-conversion", true, false);
-        let index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+        let index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
         assert!(
             select_graph_recipe(&index)
                 .err()
@@ -292,7 +292,7 @@ mod tests {
                 .contains("no declared executable recipe")
         );
         let bytes = source("llama", true, true);
-        let index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+        let index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
         assert!(
             select_graph_recipe(&index)
                 .unwrap()
@@ -302,7 +302,7 @@ mod tests {
                 .contains("llama.attention.future_mode")
         );
         let bytes = source("llama", false, false);
-        let index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+        let index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
         // Raw EOS may be absent when the actual tokenizer algorithm supplies
         // defaults; the companion consumes its complete resolved TokenFacts.
         assert!(
@@ -315,7 +315,7 @@ mod tests {
     #[test]
     fn catalog_refuses_tiny_logical_inventory_before_collecting_selections() {
         let bytes = source("llama", true, false);
-        let index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+        let index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
         let recipe = select_graph_recipe(&index).unwrap();
         let error = recipe
             .facts(
@@ -336,7 +336,7 @@ mod tests {
     #[test]
     fn catalog_reads_the_upstream_seperator_key_and_does_not_invent_a_corrected_alias() {
         let bytes = source("llama", true, false);
-        let index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+        let index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
         let facts = select_graph_recipe(&index)
             .unwrap()
             .facts(&index, limits())
@@ -349,7 +349,7 @@ mod tests {
             .position(|window| window == key)
             .unwrap();
         wrong[offset..offset + key.len()].copy_from_slice(b"tokenizer.ggml.separator_token_id");
-        let index = onnx_runtime_loader::gguf_index(&wrong, wrong.len() as u64).unwrap();
+        let index = nxrt_loader::gguf_index(&wrong, wrong.len() as u64).unwrap();
         let facts = select_graph_recipe(&index)
             .unwrap()
             .facts(&index, limits())

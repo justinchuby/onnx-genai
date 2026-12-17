@@ -4,7 +4,7 @@ use crate::{
     MobiusError, Result,
     builder::{Input, OpBuilder, Value},
 };
-use onnx_runtime_ir::{Attribute, DataType, Graph};
+use nxrt_ir::{Attribute, DataType, Graph};
 
 /// Compiled pure-ONNX decision graph paired with its external source bindings.
 pub struct BuiltDecisionModel {

@@ -1,15 +1,13 @@
 //! MiniCPM5 MoE source-to-Native parity against an independent scalar decoder.
+use nxrt_ir::DataType;
+use nxrt_loader::{AdmittedGgufGroup, GgufMetadataValue, KeyedWeightFile, OpenedWeightSource};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_metadata::SequenceInputKind;
 use nxrt_mobius::{
     builder::Limits,
     gguf::{self, BuildOptions},
 };
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{
-    AdmittedGgufGroup, GgufMetadataValue, KeyedWeightFile, OpenedWeightSource,
-};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 #[path = "support/build_gguf_lora.rs"]
@@ -575,8 +573,7 @@ fn native_softmax_routing_without_shared_experts_and_tied_output() {
 #[test]
 fn rejects_unsupported_routing_and_missing_original_gate_or_bias() {
     let fixture = Fixture::new(Router::Sigmoid, true, true);
-    let mut index =
-        onnx_runtime_loader::gguf_index(&fixture.bytes, fixture.bytes.len() as u64).unwrap();
+    let mut index = nxrt_loader::gguf_index(&fixture.bytes, fixture.bytes.len() as u64).unwrap();
     assert!(gguf::inspect_headers(&index, options(), None).is_ok());
     for key in ["blk.0.attn_gate.weight", "blk.1.exp_probs_b.bias"] {
         let weight = index.tensors.remove(key).unwrap();

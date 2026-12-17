@@ -26,12 +26,12 @@ impl Module for Softcap {
     fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
         let dtype = op.type_info(&input)?.ok_or_else(|| MobiusError::InvalidArgument("softcap input requires a declared floating-point dtype before emitting arithmetic".into()))?.dtype;
         super::compute_dtype(dtype)?;
-        let constant = op.constant(&onnx_runtime_ir::TensorData::from_raw(
-            onnx_runtime_ir::DataType::Float32,
+        let constant = op.constant(&nxrt_ir::TensorData::from_raw(
+            nxrt_ir::DataType::Float32,
             vec![],
             self.cap.to_le_bytes().to_vec(),
         ))?;
-        let constant = if dtype == onnx_runtime_ir::DataType::Float32 {
+        let constant = if dtype == nxrt_ir::DataType::Float32 {
             constant
         } else {
             op.cast(&constant, dtype)?
@@ -45,7 +45,7 @@ impl Module for Softcap {
 mod tests {
     use super::*;
     use crate::builder::{GraphBuilder, Limits};
-    use onnx_runtime_ir::DataType;
+    use nxrt_ir::DataType;
     #[test]
     fn softcap_requires_positive_finite_cap_and_checks_graph_origin_before_mutation() -> Result<()>
     {

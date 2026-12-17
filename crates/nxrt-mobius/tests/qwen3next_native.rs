@@ -1,9 +1,9 @@
 //! Original grouped Next source, both converter layouts, versus scalar original-row arithmetic.
+use nxrt_ir::DataType;
+use nxrt_loader::{KeyedWeightFile, OpenedWeightSource};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_mobius::gguf::{self, BuildOptions};
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{KeyedWeightFile, OpenedWeightSource};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -76,9 +76,8 @@ fn check(merged: bool, fused_experts: bool, kernel: usize) {
     let f = Fixture::qwen3next(merged, fused_experts, kernel);
     let bytes = f.bytes();
     let tokenized = f.bytes_with_tokenizer();
-    let plain_index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
-    let wrapped_index =
-        onnx_runtime_loader::gguf_index(&tokenized, tokenized.len() as u64).unwrap();
+    let plain_index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+    let wrapped_index = nxrt_loader::gguf_index(&tokenized, tokenized.len() as u64).unwrap();
     assert_eq!(plain_index.tensors.len(), wrapped_index.tensors.len());
     for (name, original) in &plain_index.tensors {
         let wrapped = &wrapped_index.tensors[name];
@@ -121,9 +120,8 @@ fn check(merged: bool, fused_experts: bool, kernel: usize) {
         .unwrap()
         .admit_and_map(policy.clone(), || Ok(()))
         .unwrap();
-    let mut index =
-        onnx_runtime_loader::gguf_index(source.bytes(), source.bytes().len() as u64).unwrap();
-    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+    let mut index = nxrt_loader::gguf_index(source.bytes(), source.bytes().len() as u64).unwrap();
+    let admitted_group = nxrt_loader::AdmittedGgufGroup::from_sources(
         std::slice::from_ref(&source),
         1,
         source.bytes().len(),
@@ -131,8 +129,7 @@ fn check(merged: bool, fused_experts: bool, kernel: usize) {
     )
     .unwrap();
     let wrong_bytes = f.bytes_with_heads(Some(&[2, 0, 2, 2, 2]));
-    let wrong_index =
-        onnx_runtime_loader::gguf_index(&wrong_bytes, wrong_bytes.len() as u64).unwrap();
+    let wrong_index = nxrt_loader::gguf_index(&wrong_bytes, wrong_bytes.len() as u64).unwrap();
     assert!(
         gguf::inspect_headers(&wrong_index, options(false), None)
             .err()
@@ -318,10 +315,7 @@ fn check(merged: bool, fused_experts: bool, kernel: usize) {
     let field = "qwen3next.attention.layer_norm_rms_epsilon";
     let old = index
         .metadata
-        .insert(
-            field,
-            onnx_runtime_loader::GgufMetadataValue::Float32(0.003),
-        )
+        .insert(field, nxrt_loader::GgufMetadataValue::Float32(0.003))
         .unwrap();
     assert!(
         gguf::inspect_headers(&index, options(false), None)
@@ -332,7 +326,7 @@ fn check(merged: bool, fused_experts: bool, kernel: usize) {
     );
     index.metadata.insert(field, old);
     {
-        use onnx_runtime_loader::GgufMetadataValue as M;
+        use nxrt_loader::GgufMetadataValue as M;
         let ordinary = index
             .metadata
             .insert("qwen3next.feed_forward_length", M::String("24"))
@@ -421,7 +415,7 @@ fn qwen3next_original_per_key_fields_distinguish_wrong_global_halves() {
 fn qwen3next_rejects_duplicate_and_incomplete_original_layouts() {
     let fixture = Fixture::qwen3next(true, false, 3);
     let bytes = fixture.bytes();
-    let mut index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+    let mut index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
     let ba = index.tensors.remove("blk.0.ssm_ba.weight").unwrap();
     assert!(
         gguf::inspect_headers(&index, options(false), None)
@@ -431,7 +425,7 @@ fn qwen3next_rejects_duplicate_and_incomplete_original_layouts() {
             .contains("ssm_ba")
     );
     index.tensors.insert("blk.0.ssm_ba.weight".into(), ba);
-    let mut donor = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+    let mut donor = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
     index.tensors.insert(
         "blk.0.ssm_beta.weight".into(),
         donor.tensors.remove("blk.0.ssm_ba.weight").unwrap(),

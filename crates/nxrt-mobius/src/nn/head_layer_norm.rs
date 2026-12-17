@@ -136,7 +136,7 @@ mod tests {
             .initializers()
             .values()
             .filter_map(|w| {
-                if let onnx_runtime_ir::WeightRef::Inline(t) = w {
+                if let nxrt_ir::WeightRef::Inline(t) = w {
                     Some(t.data.len())
                 } else {
                     None
@@ -191,7 +191,7 @@ mod tests {
             "one scalar shared across actual norm calls; no failed-call constant"
         );
         assert!(
-            matches!(graph.initializers().values().next().unwrap(),onnx_runtime_ir::WeightRef::Inline(t) if t.data.len()==4)
+            matches!(graph.initializers().values().next().unwrap(),nxrt_ir::WeightRef::Inline(t) if t.data.len()==4)
         );
         Ok(())
     }

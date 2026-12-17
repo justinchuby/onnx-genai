@@ -2,9 +2,9 @@
 
 use super::{NativePastMap, paged_gqa::RetainedRows};
 use anyhow::{Context, Result, ensure};
+use nxrt_ir::{DataType, Dim, Graph, Node, ValueId, WeightRef};
 use nxrt_metadata::{DecoderAbi, KvOwnership, StateAliasing, StateUpdate};
-use onnx_runtime_ir::{DataType, Dim, Graph, Node, ValueId, WeightRef};
-use onnx_runtime_session::{HostTensorAllocator, Tensor};
+use nxrt_session::{HostTensorAllocator, Tensor};
 
 pub(super) struct PrefixWindowProof {
     pub prefix: usize,

@@ -144,7 +144,7 @@ mod tests {
     use crate::{
         Engine, EngineConfig, EngineDecodeBackend, NativeDecodeDevice, NativeStateFilePolicy,
     };
-    use onnx_runtime_memory_api::Tier;
+    use nxrt_memory_api::Tier;
 
     fn engine(fixture: &str) -> anyhow::Result<Engine> {
         Engine::from_dir(

@@ -1,6 +1,6 @@
 //! Actual Native component execution from IR plus original keyed weights.
 use super::*;
-use onnx_runtime_ir::{Graph, Node, NodeId, WeightRef, static_shape};
+use nxrt_ir::{Graph, Node, NodeId, WeightRef, static_shape};
 
 fn graph(shape: [usize; 2]) -> Graph {
     let mut graph = Graph::new();
@@ -25,22 +25,22 @@ fn graph(shape: [usize; 2]) -> Graph {
     graph.add_output(y);
     graph
 }
-fn weights(path: &Path) -> anyhow::Result<onnx_runtime_session::KeyedWeightFile> {
+fn weights(path: &Path) -> anyhow::Result<nxrt_session::KeyedWeightFile> {
     let mut header = br#"{"source":{"dtype":"F32","shape":[3,2],"data_offsets":[0,24]}}"#.to_vec();
     header.resize(header.len().next_multiple_of(8), b' ');
     let mut data = (header.len() as u64).to_le_bytes().to_vec();
     data.extend(header);
     data.extend((1..=6).flat_map(|n| (n as f32).to_le_bytes()));
     std::fs::write(path, data)?;
-    Ok(onnx_runtime_session::KeyedWeightFile::safetensors(path).rename("source", "w"))
+    Ok(nxrt_session::KeyedWeightFile::safetensors(path).rename("source", "w"))
 }
 fn load(models: &BTreeMap<String, NativeComponentGraph>) -> anyhow::Result<NativeComponentSet> {
     NativeComponentSet::load(
         NativeComponentSources::KeyedGraphs(models),
         &NativeDecodeDevice::Cpu,
-        onnx_runtime_ep_cpu::CpuMemoryResources::default(),
+        nxrt_ep_cpu::CpuMemoryResources::default(),
         None,
-        &onnx_runtime_loader::OnnxLoadLimits::default(),
+        &nxrt_loader::OnnxLoadLimits::default(),
     )
 }
 #[test]
@@ -67,7 +67,7 @@ fn keyed_component_runs_without_onnx_and_recovers_after_bad_source_geometry() ->
         },
     )]);
     let mut set = load(&models)?;
-    let (trace, collector) = onnx_runtime_tracer::TraceContext::in_memory();
+    let (trace, collector) = nxrt_tracer::TraceContext::in_memory();
     for component in set.components.values_mut() {
         component.session.set_trace_context(trace.clone());
         component.trace = Some(trace.clone());
@@ -148,7 +148,7 @@ fn keyed_component_runs_without_onnx_and_recovers_after_bad_source_geometry() ->
 impl NativeComponentSet {
     pub(crate) fn inspect_sessions(
         &self,
-        inspect: &mut dyn FnMut(&str, &onnx_runtime_session::InferenceSession),
+        inspect: &mut dyn FnMut(&str, &nxrt_session::InferenceSession),
     ) {
         for (name, component) in &self.components {
             inspect(name, &component.session);

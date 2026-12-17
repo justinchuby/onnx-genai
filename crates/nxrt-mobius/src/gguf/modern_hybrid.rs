@@ -20,8 +20,8 @@ use crate::models::sequential_hybrid::{
     ShortConvSources,
 };
 use crate::nn::{Activation, ExpertActivation, Mamba1MixerConfig, Mamba2MixerConfig, RouterScore};
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::GgufIndex;
+use nxrt_ir::DataType;
+use nxrt_loader::GgufIndex;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy)]

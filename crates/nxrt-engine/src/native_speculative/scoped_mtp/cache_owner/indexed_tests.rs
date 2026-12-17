@@ -73,7 +73,7 @@ fn load(
     CacheOwner,
 )> {
     let head = NativeProposerGraph::load(NativeProposerGraphLoad {
-        onnx_load_limits: &onnx_runtime_loader::OnnxLoadLimits::default(),
+        onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),
         component_name: "indexed_mtp",
         path: &config.public_config.head_model,
         package_root: f.root.path(),

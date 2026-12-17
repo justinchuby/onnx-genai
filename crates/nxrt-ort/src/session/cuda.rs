@@ -7,7 +7,7 @@ use super::providers::provider_is_available;
 
 #[cfg(feature = "cuda")]
 pub(super) fn append_cuda_execution_provider(
-    session_options: *mut onnx_runtime_ort_sys::OrtSessionOptions,
+    session_options: *mut nxrt_ort_sys::OrtSessionOptions,
     device_id: i32,
     graph_capture: bool,
     use_ep_level_unified_stream: bool,

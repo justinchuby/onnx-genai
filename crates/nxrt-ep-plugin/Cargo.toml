@@ -1,0 +1,56 @@
+[package]
+name = "nxrt-ep-plugin"
+description = "Outbound adapter: projects any nxrt ExecutionProvider through the ORT plugin-EP C ABI so upstream ORT can load it as a real EP"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["onnx", "execution-provider", "plugin", "ffi", "runtime"]
+categories = ["science", "hardware-support"]
+
+[features]
+# Per-phase dispatch counters and optional timing for issue #1077. Off by
+# default: with the feature disabled the guards are zero-sized and the counter
+# calls are empty, so production builds carry none of it. Timing is gated a
+# second time at runtime by ONNX_GENAI_PROFILE_DISPATCH=1.
+dispatch_probe = []
+# Cross-crate shape-table agreement hooks. Shipped artifacts do not enable this.
+testutil = []
+
+[dependencies]
+smallvec = { workspace = true }
+nxrt-memory-api = { workspace = true }
+nxrt-ep-api = { workspace = true }
+nxrt-ir = { workspace = true }
+nxrt-optimizer = { workspace = true }
+nxrt-tracer = { workspace = true }
+nxrt-shape-inference = { workspace = true }
+nxrt-ort-sys = { workspace = true }
+
+# `pin.rs` takes one never-released reference to this library's own module so
+# ORT's unregister cannot unmap text that thread-local destructors and
+# instrumentation callbacks still point into.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+] }
+
+[dev-dependencies]
+nxrt-loader = { workspace = true }
+nxrt-ort-testkit = { workspace = true }
+libloading = { workspace = true }
+nxrt-ep-cpu = { workspace = true }
+nxrt-ep-api = { workspace = true }
+nxrt-ir = { workspace = true }
+nxrt-memory-governor = { workspace = true }
+
+[[test]]
+name = "trait_cabi_parity"
+path = "tests/trait_cabi_parity.rs"
+
+[lints]
+workspace = true

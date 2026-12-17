@@ -1,7 +1,7 @@
 use super::*;
 use crate::ImportedKvStorage;
+use nxrt_ir::DataType;
 use nxrt_scheduler::{ResourceLimit, ResourceLimits};
-use onnx_runtime_ir::DataType;
 use serde_json::Value;
 mod oracle {
     include!(concat!(
@@ -28,7 +28,7 @@ mod oracle {
     mod encoding_wire {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../onnx-runtime-loader/tests/support/gguf_split_encoding.rs"
+            "/../nxrt-loader/tests/support/gguf_split_encoding.rs"
         ));
     }
     impl Fixture {
@@ -470,7 +470,7 @@ fn bare_gguf_readonly_source_needs_no_source_directory_writes() {
 struct SharedImportAuthority {
     host: crate::HostMemoryAuthority,
     device: crate::DeviceMemoryAuthority,
-    manager: onnx_runtime_memory_governor::ProcessMemoryManager,
+    manager: nxrt_memory_governor::ProcessMemoryManager,
 }
 impl SharedImportAuthority {
     fn new() -> Arc<Self> {
@@ -480,12 +480,12 @@ impl SharedImportAuthority {
                 crate::DeviceCompatibilityDomain::Host,
                 128 * 1024 * 1024,
             ),
-            manager: onnx_runtime_memory_governor::ProcessMemoryManager::new().unwrap(),
+            manager: nxrt_memory_governor::ProcessMemoryManager::new().unwrap(),
         })
     }
 }
 impl crate::MemoryAuthorityProvider for SharedImportAuthority {
-    fn process_memory_manager(&self) -> onnx_runtime_memory_governor::ProcessMemoryManager {
+    fn process_memory_manager(&self) -> nxrt_memory_governor::ProcessMemoryManager {
         self.manager.clone()
     }
     fn host_authority(&self, host: u64, disk: u64) -> anyhow::Result<crate::HostMemoryAuthority> {
@@ -518,8 +518,8 @@ impl crate::MemoryAuthorityProvider for SharedImportAuthority {
 }
 #[test]
 fn bare_gguf_concurrent_in_memory_preparation_uses_no_disk_and_keeps_real_sources() {
-    use onnx_runtime_memory_api::Tier;
-    use onnx_runtime_memory_governor::MemoryGovernor;
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::MemoryGovernor;
     let source = tempfile::tempdir().unwrap();
     let path = source.path().join("model.gguf");
     let fixture = oracle::Fixture::new(12, vec![2, 4, 6]);
@@ -1045,9 +1045,9 @@ fn bare_gguf_plugin_preparation_preserves_exact_placement_authority() {
         dimension_overrides: vec![],
         plugin_host_resources: Some(crate::NativePluginHostResources::Arenas(
             crate::NativePluginHostArenaCapacities {
-                weights: onnx_runtime_ep_api::CapacityRange::exact(1 << 20),
-                session_workspace: onnx_runtime_ep_api::CapacityRange::exact(1 << 20),
-                step_workspace: onnx_runtime_ep_api::CapacityRange::exact(1 << 20),
+                weights: nxrt_ep_api::CapacityRange::exact(1 << 20),
+                session_workspace: nxrt_ep_api::CapacityRange::exact(1 << 20),
+                step_workspace: nxrt_ep_api::CapacityRange::exact(1 << 20),
             },
         )),
     });
@@ -2275,8 +2275,8 @@ fn quantized_split_nonzero_discovery_native_workers_bind_original_64byte_payload
     fixture.pack_q4_0_weights();
     let bytes = fixture.bare_quantized_split_with_alignment(64);
     for member in &bytes[1..] {
-        assert!(onnx_runtime_loader::gguf_index(member, member.len() as u64).is_err());
-        assert!(onnx_runtime_loader::gguf_views(member).is_err());
+        assert!(nxrt_loader::gguf_index(member, member.len() as u64).is_err());
+        assert!(nxrt_loader::gguf_views(member).is_err());
     }
     let root = tempfile::tempdir().unwrap();
     let paths = (0..3)
@@ -2418,7 +2418,7 @@ fn split_gguf_discovery_missing_mismatch_cancel_and_exact_renamed_healthy_retry(
 // Test-only physical split writer: preserve original wire types, dimensions,
 // payload bytes and metadata. No decode, cast or numeric reference.
 fn split_existing_fixture(original: &[u8]) -> [Vec<u8>; 3] {
-    use onnx_runtime_loader::GgufMetadataValue as V;
+    use nxrt_loader::GgufMetadataValue as V;
     fn value(v: V<'_>) -> Vec<u8> {
         match v {
             V::Uint8(n) => n.to_le_bytes().to_vec(),
@@ -2443,8 +2443,8 @@ fn split_existing_fixture(original: &[u8]) -> [Vec<u8>; 3] {
             }
         }
     }
-    let views = onnx_runtime_loader::gguf_views(original).unwrap();
-    let index = onnx_runtime_loader::gguf_index(original, original.len() as u64).unwrap();
+    let views = nxrt_loader::gguf_views(original).unwrap();
+    let index = nxrt_loader::gguf_index(original, original.len() as u64).unwrap();
     // Canonical metadata parsing supplies validated exact scalar/array lengths.
     // Only tensor descriptor wire codes must be retained separately: dtype or
     // packed-format inference must not replace the actual original GGML code.
@@ -2513,8 +2513,8 @@ fn split_existing_fixture(original: &[u8]) -> [Vec<u8>; 3] {
     ];
     let mut seen = std::collections::BTreeSet::new();
     for bytes in &members {
-        let split_views = onnx_runtime_loader::gguf_views(bytes).unwrap();
-        let split_index = onnx_runtime_loader::gguf_index(bytes, bytes.len() as u64).unwrap();
+        let split_views = nxrt_loader::gguf_views(bytes).unwrap();
+        let split_index = nxrt_loader::gguf_index(bytes, bytes.len() as u64).unwrap();
         for (name, tensor) in split_views.tensors {
             assert!(
                 seen.insert(name.clone()),
@@ -2671,7 +2671,7 @@ fn gguf_load_context_cap_changes_identity_and_real_bounds_with_small_host_retry(
     std::fs::write(&path, &original).unwrap();
     let mut policy = config();
     use nxrt_mobius::gguf::qwen4exp_facts::{FactLimits, MixerRoles, Qwen4ExpDefinition};
-    let index = onnx_runtime_loader::gguf_index(&original, original.len() as u64).unwrap();
+    let index = nxrt_loader::gguf_index(&original, original.len() as u64).unwrap();
     let facts = Qwen4ExpDefinition::from_index(
         &index,
         FactLimits {

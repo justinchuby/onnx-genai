@@ -4,9 +4,9 @@ use nxrt_engine::{
     DeviceCompatibilityDomain, DeviceMemoryAuthority, Engine, EngineConfig, EngineDecodeBackend,
     GeneratePrompt, GenerateRequest, MemoryAuthorityProvider, NativeDecodeDevice, ResourceLimit,
 };
-use onnx_runtime_loader::proto::onnx;
-use onnx_runtime_memory_api::Tier;
-use onnx_runtime_memory_governor::{ProcessMemoryLimits, ProcessMemoryManager};
+use nxrt_loader::proto::onnx;
+use nxrt_memory_api::Tier;
+use nxrt_memory_governor::{ProcessMemoryLimits, ProcessMemoryManager};
 use prost::Message;
 use std::{
     path::Path,
@@ -70,9 +70,9 @@ fn native_external_weights_refuse_in_early_planning_and_retry_on_same_process_po
         "fixture metadata must bind the decoder artifact"
     );
     std::fs::write(root.path().join("inference_metadata.yaml"), binary_metadata)?;
-    let bytes = onnx_runtime_loader::read_model_binary(
+    let bytes = nxrt_loader::read_model_binary(
         fixture.join("model.onnx.textproto"),
-        &onnx_runtime_loader::OnnxLoadLimits::default(),
+        &nxrt_loader::OnnxLoadLimits::default(),
     )?;
     let mut model = onnx::ModelProto::decode(bytes.as_slice())?;
     let tensor = model
@@ -135,8 +135,8 @@ fn native_external_weights_refuse_in_early_planning_and_retry_on_same_process_po
     );
     assert!(
         error.chain().any(|cause| matches!(
-            cause.downcast_ref::<onnx_runtime_loader::LoaderError>(),
-            Some(onnx_runtime_loader::LoaderError::ExternalMappingAdmission { .. })
+            cause.downcast_ref::<nxrt_loader::LoaderError>(),
+            Some(nxrt_loader::LoaderError::ExternalMappingAdmission { .. })
         )),
         "{chain}"
     );

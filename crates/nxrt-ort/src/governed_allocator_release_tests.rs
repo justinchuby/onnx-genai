@@ -1,8 +1,8 @@
 //! Device pointers are opaque to the Host allocator callback. These are
 //! protocol tests, not simulated GPU arithmetic or a GPU allocator benchmark.
 use super::*;
-use onnx_runtime_memory_api::{DeviceKey, MemoryError, ReleaseAccounting};
-use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor};
+use nxrt_memory_api::{DeviceKey, MemoryError, ReleaseAccounting};
+use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
 use std::{collections::HashSet, ptr::NonNull};
 
 static NEXT_DEVICE_ADDRESS: AtomicUsize = AtomicUsize::new(0x100_0000);
@@ -41,9 +41,9 @@ impl DeviceAllocator for OpaqueDevice {
             1 => AllocationReleaseOutcome::failed("injected unchanged device release failure"),
             2 => AllocationReleaseOutcome::quarantined(
                 ReleaseAccounting::new(bytes as u64, bytes as u64 / 2),
-                onnx_runtime_memory_api::ResidualOwnership {
-                    state: onnx_runtime_memory_api::AllocationReleaseState::PartiallyUnmapped,
-                    reason: onnx_runtime_memory_api::QuarantineReason::PartialRelease,
+                nxrt_memory_api::ResidualOwnership {
+                    state: nxrt_memory_api::AllocationReleaseState::PartiallyUnmapped,
+                    reason: nxrt_memory_api::QuarantineReason::PartialRelease,
                     retained_bytes: bytes as u64 / 2,
                     address: ptr.as_ptr() as usize,
                     align,

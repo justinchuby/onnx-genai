@@ -1,4 +1,6 @@
 //! Native indexer vs independent scalar pooling/rotary/cache/score equations.
+use nxrt_ir::DataType;
+use nxrt_loader::KeyedWeightFile;
 use nxrt_mobius::{
     builder::{GraphBuilder, Limits, Module, Parameter},
     component::TensorBinding,
@@ -7,9 +9,7 @@ use nxrt_mobius::{
         PooledKeyIndexerInputs, PooledKeyIndexerWeights,
     },
 };
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::KeyedWeightFile;
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::collections::BTreeMap;
 const H: usize = 3;
 const HEADS: usize = 2;

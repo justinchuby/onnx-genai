@@ -1,9 +1,9 @@
 //! Original OLMo1 GGUF, independent RMS scalar and actual Native arrays.
+use nxrt_ir::DataType;
+use nxrt_loader::{KeyedWeightFile, OpenedWeightSource};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_mobius::gguf::{self, BuildOptions};
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{KeyedWeightFile, OpenedWeightSource};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 #[allow(dead_code)] // Shared scalar fixture exposes features used by other profiles.
 mod oracle {
@@ -68,7 +68,7 @@ fn check(authored: Olmo1Source, fused: bool, factor: f32, label: &str) {
         .admit_and_map(admission.clone(), || Ok(()))
         .unwrap();
     let index = source.gguf_index().unwrap();
-    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+    let admitted_group = nxrt_loader::AdmittedGgufGroup::from_sources(
         std::slice::from_ref(&source),
         1,
         source.bytes().len(),
@@ -89,7 +89,7 @@ fn check(authored: Olmo1Source, fused: bool, factor: f32, label: &str) {
             .graph
             .initializers()
             .iter()
-            .filter(|(_, weight)| matches!(weight, onnx_runtime_ir::WeightRef::Unresolved { .. }))
+            .filter(|(_, weight)| matches!(weight, nxrt_ir::WeightRef::Unresolved { .. }))
             .map(|(id, _)| built.graph.value(*id).name.clone().unwrap())
             .collect::<std::collections::BTreeSet<_>>();
         let mut expected_sources = index
@@ -312,10 +312,10 @@ fn olmo1_original_nonaffine_layernorm_qkv_clip_full_arrays_cache_embeddings_and_
 }
 #[test]
 fn olmo1_original_normless_roles_geometry_clamp_and_unknown_facts_refuse_then_mapped_retry() {
-    use onnx_runtime_loader::GgufMetadataValue as M;
+    use nxrt_loader::GgufMetadataValue as M;
     let source = Olmo1Source::new(24, 2, 41, true, true, Some(0.), false);
     let raw = source.bytes(false, 1.);
-    let mut index = onnx_runtime_loader::gguf_index(&raw, raw.len() as u64).unwrap();
+    let mut index = nxrt_loader::gguf_index(&raw, raw.len() as u64).unwrap();
     for (key, value, diagnostic) in [
         ("olmo.rope.dimension_count", M::Uint32(4), "full even"),
         ("olmo.attention.key_length", M::Uint32(8), "head width"),
@@ -387,7 +387,7 @@ fn olmo1_original_normless_roles_geometry_clamp_and_unknown_facts_refuse_then_ma
             .wire
             .push((name.into(), 0, vec![24], vec![0; 24 * 4]));
         let bytes = wrong.bytes(false, 1.);
-        let i = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+        let i = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
         let error = gguf::inspect_headers(&i, options(false), None)
             .err()
             .unwrap();
@@ -403,7 +403,7 @@ fn olmo1_original_normless_roles_geometry_clamp_and_unknown_facts_refuse_then_ma
     head.2 = vec![6, 24];
     head.3.truncate(6 * 24 * 4);
     let bytes = trimmed.bytes(false, 1.);
-    let i = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+    let i = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
     let error = gguf::inspect_headers(&i, options(false), None)
         .err()
         .unwrap();

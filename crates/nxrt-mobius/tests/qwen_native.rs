@@ -1,9 +1,9 @@
 //! Original Qwen-v1 GGUF, independent RMS scalar and actual Native arrays.
+use nxrt_ir::DataType;
+use nxrt_loader::{KeyedWeightFile, OpenedWeightSource};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_mobius::gguf::{self, BuildOptions};
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{KeyedWeightFile, OpenedWeightSource};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 #[allow(dead_code)] // Shared scalar fixture exposes features used by other profiles.
 mod oracle {
@@ -68,7 +68,7 @@ fn check(authored: QwenSource, factor: f32, label: &str) {
         .admit_and_map(admission.clone(), || Ok(()))
         .unwrap();
     let index = source.gguf_index().unwrap();
-    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+    let admitted_group = nxrt_loader::AdmittedGgufGroup::from_sources(
         std::slice::from_ref(&source),
         1,
         source.bytes().len(),
@@ -291,10 +291,10 @@ fn qwen_original_biased_fused_mha_full_partial_linear_native_arrays_and_owners()
 }
 #[test]
 fn qwen_original_contract_refuses_bad_aggregate_bias_gqa_and_unknown_scaling_then_retries() {
-    use onnx_runtime_loader::GgufMetadataValue as M;
+    use nxrt_loader::GgufMetadataValue as M;
     let source = QwenSource::new(24, 37, 6, false, false);
     let bytes = source.bytes(1.);
-    let mut index = onnx_runtime_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
+    let mut index = nxrt_loader::gguf_index(&bytes, bytes.len() as u64).unwrap();
     for (key, value, diagnostic) in [
         (
             "qwen.feed_forward_length",
@@ -357,7 +357,7 @@ fn qwen_original_contract_refuses_bad_aggregate_bias_gqa_and_unknown_scaling_the
     // A complete physically valid separate Q/K/V source does not satisfy the required fused source contract.
     // Reuse original source facts by replacing only the wire tensor records through a test-only fixture helper.
     let raw = source.bytes_separate_for_refusal(1.);
-    let bad = onnx_runtime_loader::gguf_index(&raw, raw.len() as u64).unwrap();
+    let bad = nxrt_loader::gguf_index(&raw, raw.len() as u64).unwrap();
     let error = gguf::inspect_headers(&bad, options(false), None)
         .err()
         .unwrap();
@@ -376,7 +376,7 @@ fn qwen_original_contract_refuses_bad_aggregate_bias_gqa_and_unknown_scaling_the
     head.2 = vec![6, 24];
     head.3.truncate(6 * 24 * 4);
     let raw = trimmed.bytes(1.);
-    let bad = onnx_runtime_loader::gguf_index(&raw, raw.len() as u64).unwrap();
+    let bad = nxrt_loader::gguf_index(&raw, raw.len() as u64).unwrap();
     let error = gguf::inspect_headers(&bad, options(false), None)
         .err()
         .unwrap();
@@ -387,7 +387,7 @@ fn qwen_original_contract_refuses_bad_aggregate_bias_gqa_and_unknown_scaling_the
         .wire
         .push(("blk.0.attn_norm.bias".into(), 0, vec![24], vec![0; 24 * 4]));
     let raw = wrong.bytes(1.);
-    let bad = onnx_runtime_loader::gguf_index(&raw, raw.len() as u64).unwrap();
+    let bad = nxrt_loader::gguf_index(&raw, raw.len() as u64).unwrap();
     let error = gguf::inspect_headers(&bad, options(false), None)
         .err()
         .unwrap();

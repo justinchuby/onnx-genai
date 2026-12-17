@@ -3,27 +3,25 @@ use nxrt_model_io::io_roles::{
     is_rank_one_or_two_sequence, is_rank_one_to_three_output, is_rank_three_sequence, resolve_port,
 };
 
-pub(crate) fn role_tensor_info(
-    tensors: &[onnx_runtime_session::IoMeta],
-) -> Vec<nxrt_model_io::TensorInfo> {
+pub(crate) fn role_tensor_info(tensors: &[nxrt_session::IoMeta]) -> Vec<nxrt_model_io::TensorInfo> {
     tensors
         .iter()
         .map(|tensor| nxrt_model_io::TensorInfo {
             name: tensor.name.clone(),
             dtype: match tensor.dtype {
-                onnx_runtime_ir::DataType::Float32 => nxrt_model_io::DataType::Float32,
-                onnx_runtime_ir::DataType::Float16 => nxrt_model_io::DataType::Float16,
-                onnx_runtime_ir::DataType::BFloat16 => nxrt_model_io::DataType::BFloat16,
-                onnx_runtime_ir::DataType::Int32 => nxrt_model_io::DataType::Int32,
-                onnx_runtime_ir::DataType::Int64 => nxrt_model_io::DataType::Int64,
+                nxrt_ir::DataType::Float32 => nxrt_model_io::DataType::Float32,
+                nxrt_ir::DataType::Float16 => nxrt_model_io::DataType::Float16,
+                nxrt_ir::DataType::BFloat16 => nxrt_model_io::DataType::BFloat16,
+                nxrt_ir::DataType::Int32 => nxrt_model_io::DataType::Int32,
+                nxrt_ir::DataType::Int64 => nxrt_model_io::DataType::Int64,
                 _ => nxrt_model_io::DataType::Bool,
             },
             shape: tensor
                 .shape
                 .iter()
                 .map(|dimension| match dimension {
-                    onnx_runtime_ir::Dim::Static(value) => *value as i64,
-                    onnx_runtime_ir::Dim::Symbolic(_) => -1,
+                    nxrt_ir::Dim::Static(value) => *value as i64,
+                    nxrt_ir::Dim::Symbolic(_) => -1,
                 })
                 .collect(),
         })

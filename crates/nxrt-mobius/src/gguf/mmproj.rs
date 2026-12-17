@@ -1,5 +1,5 @@
 use crate::{MobiusError, Result};
-use onnx_runtime_loader::{GgufIndex, GgufMetadataValue as M};
+use nxrt_loader::{GgufIndex, GgufMetadataValue as M};
 
 /// Registered task frontends for an admitted multimodal projector (`mmproj`) source.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

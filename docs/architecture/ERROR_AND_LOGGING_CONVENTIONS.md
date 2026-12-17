@@ -14,11 +14,11 @@ Most library crates expose a crate-specific error enum derived with
 - `nxrt-ort` defines `OrtError` and `pub type Result<T> =
   std::result::Result<T, OrtError>` in
   [`crates/nxrt-ort/src/error.rs`](../../crates/nxrt-ort/src/error.rs).
-- `onnx-runtime-session` keeps `SessionError` and its `Result<T>` alias in its
+- `nxrt-session` keeps `SessionError` and its `Result<T>` alias in its
   private `error` module in
-  [`crates/onnx-runtime-session/src/lib.rs`](../../crates/onnx-runtime-session/src/lib.rs).
-- `onnx-runtime-loader` defines a focused `LoaderError` in
-  [`crates/onnx-runtime-loader/src/error.rs`](../../crates/onnx-runtime-loader/src/error.rs).
+  [`crates/nxrt-session/src/lib.rs`](../../crates/nxrt-session/src/lib.rs).
+- `nxrt-loader` defines a focused `LoaderError` in
+  [`crates/nxrt-loader/src/error.rs`](../../crates/nxrt-loader/src/error.rs).
 
 Follow that shape when a crate owns a coherent public/fallible boundary:
 `#[derive(Debug, thiserror::Error)]`, a named `*Error` enum, and a local
@@ -37,7 +37,7 @@ Do not introduce a public enum merely to wrap an internal one-off operation.
 - Use `#[from]` (often with `#[error(transparent)]`) when the enclosing error
   should retain a dependency error unchanged. `SessionError` does this for
   loader, EP, IR, optimizer, and shape-inference errors in
-  [`crates/onnx-runtime-session/src/lib.rs`](../../crates/onnx-runtime-session/src/lib.rs).
+  [`crates/nxrt-session/src/lib.rs`](../../crates/nxrt-session/src/lib.rs).
   `OrtError::Io(#[from] std::io::Error)` is a smaller example in
   [`crates/nxrt-ort/src/error.rs`](../../crates/nxrt-ort/src/error.rs).
 - Add a variant or `map_err` context when crossing an operation boundary. The
@@ -47,7 +47,7 @@ Do not introduce a public enum merely to wrap an internal one-off operation.
 - Make displays actionable. Loader errors commonly state what failed, why, and
   how to fix it; see `NodeVersionNotRepresentable` and model-validation
   variants in
-  [`crates/onnx-runtime-loader/src/error.rs`](../../crates/onnx-runtime-loader/src/error.rs).
+  [`crates/nxrt-loader/src/error.rs`](../../crates/nxrt-loader/src/error.rs).
   Include relevant names, shapes, dtypes, paths, options, and rejected values
   when that information helps diagnose the failure.
 - At `anyhow` boundaries, use `context`/`with_context` for the operation and
@@ -70,7 +70,7 @@ Recent decode and tensor paths illustrate the rule:
   [`crates/nxrt-engine/src/native_decode/cuda.rs`](../../crates/nxrt-engine/src/native_decode/cuda.rs).
 - `Tensor::try_clone` reports shape, allocation, and tensor-creation failures;
   callers in fallible control flow should choose it over `Clone`. See
-  [`crates/onnx-runtime-session/src/tensor.rs`](../../crates/onnx-runtime-session/src/tensor.rs).
+  [`crates/nxrt-session/src/tensor.rs`](../../crates/nxrt-session/src/tensor.rs).
 
 ### Panics are for proven invariants only
 
@@ -81,7 +81,7 @@ contract, and its messages say why. For example,
 `TensorBackingOwner::buffer()` documents that its buffer is taken only during
 ownership transfer or final `Drop`, and `Tensor::clone()` explicitly delegates to the fallible clone before
 asserting re-allocation of identical bytes in
-[`crates/onnx-runtime-session/src/tensor.rs`](../../crates/onnx-runtime-session/src/tensor.rs).
+[`crates/nxrt-session/src/tensor.rs`](../../crates/nxrt-session/src/tensor.rs).
 
 Before adding `expect()`, be able to explain both the invariant and why external
 model data, configuration, allocation, or device state cannot violate it. If

@@ -39,9 +39,9 @@ Run the **entire M=1 CPU decode forward pass inside one
 execute **inline** (no re-install) while already resident on a decode-pool
 worker. Workers stay warm and steal-ready across all 121 projections.
 
-### Mechanism (in `onnx-runtime-ep-cpu`, where `DECODE_POOL` lives)
+### Mechanism (in `nxrt-ep-cpu`, where `DECODE_POOL` lives)
 
-`crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits.rs`:
+`crates/nxrt-ep-cpu/src/kernels/matmul_nbits.rs`:
 
 * **`IN_DECODE_POOL: Cell<bool>`** — a thread-local residency flag.
 * **`DecodeResidencyGuard`** — RAII guard. `enter()` saves the previous flag
@@ -69,7 +69,7 @@ worker. Workers stay warm and steal-ready across all 121 projections.
   wrapped by the outer scope — fully backward compatible.
 
 `with_decode_pool_scope` is re-exported from the crate root
-(`crates/onnx-runtime-ep-cpu/src/lib.rs`).
+(`crates/nxrt-ep-cpu/src/lib.rs`).
 
 ### Chosen seam and gating
 
@@ -78,16 +78,16 @@ Seam: **`nxrt-engine` `native_decode.rs`**, wrapping
 `token_ids.len() == 1`** (the M=1 single-token decode case).
 
 Why this seam:
-* The engine already depends on `onnx-runtime-ep-cpu` through the
+* The engine already depends on `nxrt-ep-cpu` through the
   `native-backend` feature, and `native_decode.rs` is compiled only under that
-  feature — so calling `onnx_runtime_ep_cpu::with_decode_pool_scope` needs no
+  feature — so calling `nxrt_ep_cpu::with_decode_pool_scope` needs no
   new dependency and stays feature-gated consistently. Default builds are
   unaffected.
 * `token_ids.len()` is the exact M (query seq dim) at this layer, so gating on
   `== 1` cleanly separates single-token **decode** (wrapped) from multi-token
   **prefill** (left on the global pool). The CUDA path returns earlier in
   `decode()` (`self.cuda.is_some()`), so it never reaches this seam.
-* The alternative seam (`onnx-runtime-session` `executor.rs`) does not have the
+* The alternative seam (`nxrt-session` `executor.rs`) does not have the
   M/prefill-vs-decode distinction as cleanly available and would install for
   every `run`, so it was rejected in favour of the engine seam.
 
@@ -122,9 +122,9 @@ Why this seam:
 
 ## Verification
 
-* `cargo build --release -p onnx-runtime-ep-cpu` and the engine with
+* `cargo build --release -p nxrt-ep-cpu` and the engine with
   `native-backend` — **0 warnings** on touched code.
-* `cargo test -p onnx-runtime-ep-cpu` — **649 passed / 1 ignored** (baseline
+* `cargo test -p nxrt-ep-cpu` — **649 passed / 1 ignored** (baseline
   635 lib unit tests + 4 new residency tests: guard set/restore, guard
   clear-on-panic, resident inline runs on caller thread, scope marks residency
   and inner call runs inline on the scope worker).

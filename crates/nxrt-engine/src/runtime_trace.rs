@@ -4,7 +4,7 @@
 //! through [`nxrt_ort::profile`], while the native runtime and its
 //! execution providers record theirs — per-operator spans, and the per-kernel
 //! device/bytes/flops annotations the EPs attach — through
-//! [`onnx_runtime_tracer`]. Those are two sinks, and the Perfetto export only
+//! [`nxrt_tracer`]. Those are two sinks, and the Perfetto export only
 //! ever read the first, so a native run showed `native.session_run` as one
 //! opaque block with nothing inside it.
 //!
@@ -15,14 +15,14 @@
 //!
 //! Every execution provider is becoming a plugin, so the set of things that
 //! record spans is open-ended and none of them can be expected to depend on the
-//! engine's profiler. [`onnx_runtime_tracer`] is the foundational crate they all
+//! engine's profiler. [`nxrt_tracer`] is the foundational crate they all
 //! already share: an EP annotates through it, and whatever the host installed
 //! collects the result. Bridging at that seam means a new plugin needs no
 //! bridging code of its own — it is already on the timeline.
 
 use std::sync::{Arc, OnceLock};
 
-use onnx_runtime_tracer::{MemoryCollector, TraceContext, TraceFormat, TraceVerbosity};
+use nxrt_tracer::{MemoryCollector, TraceContext, TraceFormat, TraceVerbosity};
 
 /// Retained so the events can be drained at export time.
 static COLLECTOR: OnceLock<Arc<MemoryCollector>> = OnceLock::new();
@@ -55,7 +55,7 @@ pub fn context() -> Option<TraceContext> {
         .get_or_init(|| {
             let collector = COLLECTOR.get_or_init(|| Arc::new(MemoryCollector::new()));
             let context = TraceContext::with_collector(
-                collector.clone() as Arc<dyn onnx_runtime_tracer::TraceCollector>,
+                collector.clone() as Arc<dyn nxrt_tracer::TraceCollector>,
                 TraceFormat::ChromeJson,
             )
             .with_verbosity(verbosity());
@@ -70,7 +70,7 @@ pub fn context() -> Option<TraceContext> {
             // Publish it as the ambient context so provider worker threads —
             // which have neither an active span nor a handle to pass one
             // through — can open spans on their own lanes.
-            onnx_runtime_tracer::set_global_context(Some(context.clone()));
+            nxrt_tracer::set_global_context(Some(context.clone()));
             Some(context)
         })
         .clone()
@@ -80,7 +80,7 @@ pub fn context() -> Option<TraceContext> {
 ///
 /// Empty when tracing was never enabled — an empty timeline rather than a
 /// fabricated one.
-pub fn collected_events() -> Vec<onnx_runtime_tracer::TraceEvent> {
+pub fn collected_events() -> Vec<nxrt_tracer::TraceEvent> {
     COLLECTOR
         .get()
         .map(|collector| collector.events())

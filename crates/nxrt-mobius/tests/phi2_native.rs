@@ -3,11 +3,11 @@
 // HeaderInspection graphs below are used only for explicit counterfactual IR
 // controls. Canonical positive Native graphs use the original admitted group.
 
+use nxrt_ir::DataType;
+use nxrt_loader::{KeyedWeightFile, OpenedWeightSource};
+use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_mobius::gguf::{self, BuildOptions};
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{KeyedWeightFile, OpenedWeightSource};
-use onnx_runtime_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -354,9 +354,8 @@ fn assert_fixture_with_ffn(layout: Layout, dtype: DataType, export: bool, feed_f
         .admit_and_map(policy.clone(), || Ok(()))
         .unwrap();
     // Counterfactual metadata stays in a raw parsed index; admitted source proof is immutable.
-    let mut index =
-        onnx_runtime_loader::gguf_index(source.bytes(), source.bytes().len() as u64).unwrap();
-    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+    let mut index = nxrt_loader::gguf_index(source.bytes(), source.bytes().len() as u64).unwrap();
+    let admitted_group = nxrt_loader::AdmittedGgufGroup::from_sources(
         std::slice::from_ref(&source),
         1,
         source.bytes().len(),
@@ -368,7 +367,7 @@ fn assert_fixture_with_ffn(layout: Layout, dtype: DataType, export: bool, feed_f
         .metadata
         .insert(
             "phi2.rope.dimension_count",
-            onnx_runtime_loader::GgufMetadataValue::Uint32(8),
+            nxrt_loader::GgufMetadataValue::Uint32(8),
         )
         .unwrap();
     // Counterfactual interpretation of the same original weights: rotate every
@@ -536,13 +535,12 @@ fn phi2_missing_bias_partial_geometry_and_duplicate_layout_refuse_then_retry() {
         .admit_and_map(Arc::new(MappingPolicy::default()), || Ok(()))
         .unwrap();
     // Counterfactual metadata stays in a raw parsed index; admitted source proof is immutable.
-    let mut index =
-        onnx_runtime_loader::gguf_index(source.bytes(), source.bytes().len() as u64).unwrap();
+    let mut index = nxrt_loader::gguf_index(source.bytes(), source.bytes().len() as u64).unwrap();
     let original = index
         .metadata
         .insert(
             "phi2.rope.dimension_count",
-            onnx_runtime_loader::GgufMetadataValue::Uint32(3),
+            nxrt_loader::GgufMetadataValue::Uint32(3),
         )
         .unwrap();
     assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_err());
@@ -565,7 +563,7 @@ fn phi2_missing_bias_partial_geometry_and_duplicate_layout_refuse_then_retry() {
     index.tensors.insert("blk.0.ffn_up.weight".into(), tensor);
     index.metadata.insert(
         "phi2.unimplemented_fact",
-        onnx_runtime_loader::GgufMetadataValue::Bool(true),
+        nxrt_loader::GgufMetadataValue::Bool(true),
     );
     assert!(gguf::inspect_headers(&index, options(DataType::Float32), None).is_err());
     index.metadata.remove("phi2.unimplemented_fact");

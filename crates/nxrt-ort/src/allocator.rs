@@ -50,7 +50,7 @@ impl AllocatorOrigin<'_> {
 /// (see [`crate::thread_affinity`]); ORT's process-wide default CPU allocator is
 /// documented as thread-safe and is guarded as [`ThreadAffinity::Shared`].
 pub struct Allocator<'s> {
-    ptr: *mut onnx_runtime_ort_sys::OrtAllocator,
+    ptr: *mut nxrt_ort_sys::OrtAllocator,
     memory_info: MemoryInfo,
     affinity: OwnerThread,
     origin: AllocatorOrigin<'s>,
@@ -114,7 +114,7 @@ impl<'s> Allocator<'s> {
     }
 
     fn create(
-        session: *mut onnx_runtime_ort_sys::OrtSession,
+        session: *mut nxrt_ort_sys::OrtSession,
         memory_info: MemoryInfo,
         origin: AllocatorOrigin<'s>,
     ) -> Result<Self> {
@@ -155,7 +155,7 @@ impl<'s> Allocator<'s> {
         self.affinity.enter(operation).map_err(Into::into)
     }
 
-    pub(crate) fn as_ptr(&self) -> *mut onnx_runtime_ort_sys::OrtAllocator {
+    pub(crate) fn as_ptr(&self) -> *mut nxrt_ort_sys::OrtAllocator {
         self.ptr
     }
 }

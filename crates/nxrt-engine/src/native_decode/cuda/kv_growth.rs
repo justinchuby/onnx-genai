@@ -174,7 +174,7 @@ impl DecodeCudaState {
     pub(super) fn commit_seq_major_kv(
         &mut self,
         committed_len: usize,
-        grant: Option<&mut onnx_runtime_memory_governor::MappedGrowthGrant>,
+        grant: Option<&mut nxrt_memory_governor::MappedGrowthGrant>,
     ) -> anyhow::Result<u64> {
         let requested = self.seq_major_kv_commit_requests(committed_len)?;
         let ranges = requested
@@ -290,10 +290,7 @@ impl DecodeCudaState {
 
         let mapped_growth_bytes = self.seq_major_commit_mapped_bytes(new_committed)?;
         let mut grant = session
-            .prepare_mapped_growth(
-                mapped_growth_bytes,
-                onnx_runtime_memory_api::MemoryRole::KvCache,
-            )
+            .prepare_mapped_growth(mapped_growth_bytes, nxrt_memory_api::MemoryRole::KvCache)
             .context("prepare transactional seq-major native CUDA KV commit")?;
         tracing::info!(
             mapped_growth_bytes,
@@ -365,10 +362,7 @@ impl DecodeCudaState {
             let valid_len = self.logical_len;
             let mapped_growth_bytes = self.vmm_growth_mapped_bytes(new_capacity)?;
             let mut grant = session
-                .prepare_mapped_growth(
-                    mapped_growth_bytes,
-                    onnx_runtime_memory_api::MemoryRole::KvCache,
-                )
+                .prepare_mapped_growth(mapped_growth_bytes, nxrt_memory_api::MemoryRole::KvCache)
                 .context("prepare transactional native CUDA KV growth")?;
             tracing::info!(
                 mapped_growth_bytes,
@@ -452,7 +446,7 @@ impl DecodeCudaState {
     pub(super) fn commit_vmm_growth(
         &mut self,
         new_capacity: usize,
-        grant: Option<&mut onnx_runtime_memory_governor::MappedGrowthGrant>,
+        grant: Option<&mut nxrt_memory_governor::MappedGrowthGrant>,
     ) -> anyhow::Result<u64> {
         let requested = self.vmm_growth_requests(new_capacity)?;
         let ranges = requested

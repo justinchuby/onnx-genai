@@ -1,6 +1,6 @@
 //! End-to-end native-CUDA text decode for a split embedding+decoder package
 //! (e.g. Muse-Glimmer-30B). Runs BOTH the embedding and the decoder graphs on
-//! the pure-Rust CUDA execution provider (`onnx-runtime-ep-cuda`) — no ONNX
+//! the pure-Rust CUDA execution provider (`nxrt-ep-cuda`) — no ONNX
 //! Runtime — doing greedy autoregressive decode with a growing KV cache.
 //!
 //! This validates real op coverage on hardware and measures steady-state decode
@@ -17,8 +17,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use onnx_runtime_ir::DataType;
-use onnx_runtime_session::{
+use nxrt_ir::DataType;
+use nxrt_session::{
     DevicePreference, InferenceSession, SessionBuilder, SessionRuntimePolicy, Tensor,
 };
 use tokenizers::Tokenizer;

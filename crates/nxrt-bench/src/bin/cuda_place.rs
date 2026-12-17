@@ -13,7 +13,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use onnx_runtime_session::{DevicePreference, SessionBuilder, SessionRuntimePolicy};
+use nxrt_session::{DevicePreference, SessionBuilder, SessionRuntimePolicy};
 
 fn main() -> Result<()> {
     let mut model: Option<PathBuf> = None;

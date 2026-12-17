@@ -128,7 +128,7 @@ impl<'a, T: Copy> Patterns<'a, T> {
 fn reserve(authority: &dyn MemoryGovernor, bytes: usize) -> anyhow::Result<MemoryLease> {
     authority
         .reserve(
-            onnx_runtime_memory_api::Tier::Host,
+            nxrt_memory_api::Tier::Host,
             u64::try_from(bytes)?,
             super::super::Holder::CpuDerivedWeights.role(),
             super::super::Holder::CpuDerivedWeights.id(),

@@ -17,9 +17,9 @@
 
 use std::io::{Cursor, Write};
 
-use onnx_runtime_ir::{DataType, WeightRef};
+use nxrt_ir::{DataType, WeightRef};
 #[cfg(feature = "session")]
-use onnx_runtime_session::{DevicePreference, Tensor};
+use nxrt_session::{DevicePreference, Tensor};
 use onnx_torch_importer::{ImportOptions, import_pt2, import_pt2_bytes};
 use serde_json::{Value, json};
 use zip::ZipWriter;
@@ -171,7 +171,7 @@ fn build_stateless_pt2(
     b.build()
 }
 
-fn has_op(graph: &onnx_runtime_ir::Graph, op_type: &str) -> bool {
+fn has_op(graph: &nxrt_ir::Graph, op_type: &str) -> bool {
     graph.nodes().iter().any(|(_, n)| n.op_type == op_type)
 }
 

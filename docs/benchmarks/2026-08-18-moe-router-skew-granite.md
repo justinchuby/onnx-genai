@@ -114,7 +114,7 @@ any reasonable standard.
   experts are free, zero-prediction pins.
 - **Does not show a policy will win.** Two caveats, measured separately:
   1. The paging layer **currently cannot see this skew**: `bind_block_quantized_moe`
-     (`crates/onnx-runtime-ep-cuda/src/weight_paging.rs`) pages the whole expert bank as a
+     (`crates/nxrt-ep-cuda/src/weight_paging.rs`) pages the whole expert bank as a
      **single key**, so a real QMoE run reports whole-bank `reads_per_step ≈ 1.0`
      (dense-like). Per-expert paging is required just to make the skew *visible* to the
      runtime — see `2026-08-18-moe-per-expert-paging-churn.md`.
@@ -146,7 +146,7 @@ is the committed raw tally (`decode_counts`, `total_decode_steps`, `num_experts`
 
 - Open question answered: [`docs/memory/MEMORY_MANAGEMENT_MODEL_DESIGN.md`](../memory/MEMORY_MANAGEMENT_MODEL_DESIGN.md)
 - Paging cost / granule floor / skew-invisibility: [`2026-08-18-moe-per-expert-paging-churn.md`](2026-08-18-moe-per-expert-paging-churn.md)
-- Whole-bank keying today: [`crates/onnx-runtime-ep-cuda/src/weight_paging.rs`](../../crates/onnx-runtime-ep-cuda/src/weight_paging.rs) (`bind_block_quantized_moe`)
+- Whole-bank keying today: [`crates/nxrt-ep-cuda/src/weight_paging.rs`](../../crates/nxrt-ep-cuda/src/weight_paging.rs) (`bind_block_quantized_moe`)
 - Per-key `reads_per_step` trace for the native path: [`crates/nxrt-bench/src/bin/profile_native.rs`](../../crates/nxrt-bench/src/bin/profile_native.rs)
 - Reproduction: [`scripts/moe_router_skew.py`](../../scripts/moe_router_skew.py), [`scripts/moe_router_skew_counts.json`](../../scripts/moe_router_skew_counts.json)
 - Beginner-facing explanation: [`wiki/memory/MoE Router Skew and Always-On Experts.md`](../../wiki/memory/MoE%20Router%20Skew%20and%20Always-On%20Experts.md)

@@ -262,7 +262,7 @@ fn original_gguf_scope_refuses_existing_generated_linear_initializer_physical_fa
     )
     .unwrap();
     let imported = prepared.import().unwrap();
-    let admitted_group = onnx_runtime_loader::AdmittedGgufGroup::from_sources(
+    let admitted_group = nxrt_loader::AdmittedGgufGroup::from_sources(
         &imported.sources,
         imported.sources.len(),
         bytes.len(),
@@ -295,18 +295,18 @@ fn original_gguf_scope_refuses_existing_generated_linear_initializer_physical_fa
     let activation = built.graph.create_named_value(
         "diagnostic.activation",
         DataType::Float32,
-        onnx_runtime_ir::static_shape([1, 2]),
+        nxrt_ir::static_shape([1, 2]),
     );
     built.graph.add_input(activation);
     let weight = built.graph.create_named_value(
         name,
         DataType::Float32,
-        onnx_runtime_ir::static_shape([2, 2]),
+        nxrt_ir::static_shape([2, 2]),
     );
     built.graph.set_initializer(
         weight,
-        onnx_runtime_ir::WeightRef::Inline(
-            onnx_runtime_ir::TensorData::from_raw(
+        nxrt_ir::WeightRef::Inline(
+            nxrt_ir::TensorData::from_raw(
                 DataType::Float32,
                 vec![2, 2],
                 [1f32, 2., 3., 4.]
@@ -320,10 +320,10 @@ fn original_gguf_scope_refuses_existing_generated_linear_initializer_physical_fa
     let output = built.graph.create_named_value(
         "diagnostic.output",
         DataType::Float32,
-        onnx_runtime_ir::static_shape([1, 2]),
+        nxrt_ir::static_shape([1, 2]),
     );
-    built.graph.insert_node(onnx_runtime_ir::Node::new(
-        onnx_runtime_ir::NodeId(0),
+    built.graph.insert_node(nxrt_ir::Node::new(
+        nxrt_ir::NodeId(0),
         "MatMul",
         vec![Some(activation), Some(weight)],
         vec![output],
@@ -331,7 +331,7 @@ fn original_gguf_scope_refuses_existing_generated_linear_initializer_physical_fa
     built.graph.add_output(output);
     built.graph.validate().unwrap();
     assert!(
-        onnx_runtime_ir::parameter_overlay::plan_parameter_overlays(
+        nxrt_ir::parameter_overlay::plan_parameter_overlays(
             built.graph.clone(),
             &[name.into()]
         )
@@ -354,12 +354,12 @@ fn original_gguf_scope_refuses_existing_generated_linear_initializer_physical_fa
     else {
         panic!("direct original source scope must declare exact original identities")
     };
-    let source = onnx_runtime_ir::parameter_overlay::ParameterSource::OriginalName {
+    let source = nxrt_ir::parameter_overlay::ParameterSource::OriginalName {
         property: std::sync::Arc::from(metadata_property.as_str()),
         name: name.into(),
     };
     assert_eq!(
-        onnx_runtime_ir::parameter_overlay::resolve_parameter_sources(
+        nxrt_ir::parameter_overlay::resolve_parameter_sources(
             &built.graph,
             std::slice::from_ref(&source)
         )
@@ -372,7 +372,7 @@ fn original_gguf_scope_refuses_existing_generated_linear_initializer_physical_fa
         format!("{error:#}").contains("not an admitted original GGUF tensor binding"),
         "{error:#}"
     );
-    let original = onnx_runtime_ir::parameter_overlay::ParameterSource::OriginalName {
+    let original = nxrt_ir::parameter_overlay::ParameterSource::OriginalName {
         property: std::sync::Arc::from(metadata_property.as_str()),
         name: "blk.0.attn_q.weight".into(),
     };

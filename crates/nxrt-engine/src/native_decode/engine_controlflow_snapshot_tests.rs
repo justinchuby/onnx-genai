@@ -1,7 +1,7 @@
 //! Full public Engine snapshot/restore with observable history-dependent control flow.
 use super::*;
 use crate::{Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest};
-use onnx_runtime_ir::WeightRef;
+use nxrt_ir::WeightRef;
 
 fn sequence_shape(graph: &mut Graph) -> Shape {
     let batch = graph.intern_symbol("batch");
@@ -14,7 +14,7 @@ fn constant(
     dtype: DataType,
     shape: Vec<usize>,
     data: Vec<u8>,
-) -> onnx_runtime_ir::ValueId {
+) -> nxrt_ir::ValueId {
     let value = graph.create_named_value(name, dtype, static_shape(shape.iter().copied()));
     graph.set_initializer(
         value,
@@ -117,8 +117,7 @@ fn package() -> anyhow::Result<tempfile::TempDir> {
     let mut outputs = graph.outputs().to_vec();
     outputs[0] = logits;
     graph.set_outputs(outputs);
-    let mut model =
-        onnx_runtime_loader::encode_model_proto(&onnx_runtime_loader::Model::new(&graph))?;
+    let mut model = nxrt_loader::encode_model_proto(&nxrt_loader::Model::new(&graph))?;
     let initializer = model
         .graph
         .as_mut()
@@ -136,7 +135,7 @@ fn package() -> anyhow::Result<tempfile::TempDir> {
     ]
     .into_iter()
     .map(
-        |(key, value)| onnx_runtime_loader::proto::onnx::StringStringEntryProto {
+        |(key, value)| nxrt_loader::proto::onnx::StringStringEntryProto {
             key: key.into(),
             value: value.into(),
         },
@@ -247,9 +246,9 @@ fn mlx_engine_controlflow_kv_snapshot_matches_history_dependent_oracle() -> anyh
         dimension_overrides: Vec::new(),
         plugin_host_resources: Some(crate::NativePluginHostResources::Arenas(
             crate::NativePluginHostArenaCapacities {
-                weights: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
-                session_workspace: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
-                step_workspace: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+                weights: nxrt_ep_api::CapacityRange::exact(8 << 20),
+                session_workspace: nxrt_ep_api::CapacityRange::exact(8 << 20),
+                step_workspace: nxrt_ep_api::CapacityRange::exact(8 << 20),
             },
         )),
     })?;

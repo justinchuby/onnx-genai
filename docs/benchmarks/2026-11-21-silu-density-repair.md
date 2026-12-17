@@ -149,7 +149,7 @@ unsupported there. A single explicit diagnostic invocation is:
 
 ```sh
 ONNX_GENAI_CPU_TASK_THREADS=4 RAYON_NUM_THREADS=1 \
-  cargo test --release --locked -p onnx-runtime-ep-cpu --features mlas --lib \
+  cargo test --release --locked -p nxrt-ep-cpu --features mlas --lib \
   kernels::activations::silu_bench::silu_native_vs_mlas_rotating \
   -- --exact --ignored --nocapture --test-threads=1
 ```

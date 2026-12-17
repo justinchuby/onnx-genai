@@ -1,7 +1,7 @@
 # The width-16 idle half is straggler-bound, not dispatch-bound — a correction, and the instrument defect that produced the wrong answer
 
 **Date:** 2026-08-26
-**Harness:** `crates/onnx-runtime-ep-cpu/benches/acc0_w16_worker_split.py`
+**Harness:** `crates/nxrt-ep-cpu/benches/acc0_w16_worker_split.py`
 (unchanged apparatus; the reporting bug fixed here)
 **Instrument:** `worker …` rows emitted by `benches/int4_decode_loop_ab.rs` under
 `ONNX_GENAI_CPU_DECODE_WORKER_PROFILE=1`

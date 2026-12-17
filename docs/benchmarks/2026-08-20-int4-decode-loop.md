@@ -15,7 +15,7 @@ whole machine once per projection per token. A single-op bench cannot see that c
 
 ## Harness
 
-`crates/onnx-runtime-ep-cpu/benches/int4_decode_loop_ab.rs`. A llama3-8B projection chain executed
+`crates/nxrt-ep-cpu/benches/int4_decode_loop_ab.rs`. A llama3-8B projection chain executed
 per token at `m = 1`:
 
 | projection | N x K |
@@ -174,7 +174,7 @@ residual 2.3x-3.0x to ORT is untouched.
 
 ```bash
 # gates forced to 1 -> roy_d_forced; unmodified -> roy_d_clean
-cargo build --release -p onnx-runtime-ep-cpu --bench int4_decode_loop_ab
+cargo build --release -p nxrt-ep-cpu --bench int4_decode_loop_ab
 
 PROBE_BLOCK=16 PROBE_SESSIONS=4 PROBE_TOKENS=48 ./roy_d_forced --bench          # GEBP
 ONNX_GENAI_CPU_MM_INT4_GEBP=0 PROBE_BLOCK=16 PROBE_SESSIONS=4 ./roy_d_forced --bench  # current

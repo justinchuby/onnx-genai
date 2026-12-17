@@ -74,11 +74,11 @@ fn computed_audio_package(normal_template: bool) -> tempfile::TempDir {
     // every mask/position/state input explicitly and carry the actual selected
     // token into the next graph call. KV geometry comes from the real ONNX
     // declarations and the metadata's sequence axis, never an architecture guess.
-    use onnx_runtime_loader::proto::onnx;
+    use nxrt_loader::proto::onnx;
     use prost::Message as _;
-    let binary = onnx_runtime_loader::read_model_binary(
+    let binary = nxrt_loader::read_model_binary(
         root.path().join("model.onnx.textproto"),
-        &onnx_runtime_loader::OnnxLoadLimits::default(),
+        &nxrt_loader::OnnxLoadLimits::default(),
     )
     .unwrap();
     let model = onnx::ModelProto::decode(binary.as_slice()).unwrap();

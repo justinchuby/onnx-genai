@@ -48,7 +48,7 @@ python = ["dep:pyo3"]
 ort-cuda = ["nxrt-server/ort-cuda"]
 # Native decoder execution for models containing native-only operators.
 native-backend = ["nxrt-server/native-backend"]
-# Native CUDA path: our hand-written CUDA EP (`onnx-runtime-ep-cuda`) and the
+# Native CUDA path: our hand-written CUDA EP (`nxrt-ep-cuda`) and the
 # native backend that reaches it. A strict superset of `ort-cuda`. This is the
 # feature to use when measuring our own kernels.
 native-cuda = ["native-backend", "nxrt-server/native-cuda"]

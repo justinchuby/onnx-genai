@@ -94,7 +94,7 @@ fn stock_export_auto_derives_io_and_matches_cpu_oracle() -> anyhow::Result<()> {
     let Some(dir) = model_dir() else {
         return Ok(());
     };
-    if let Err(error) = onnx_runtime_ep_cuda::CudaExecutionProvider::new(0) {
+    if let Err(error) = nxrt_ep_cuda::CudaExecutionProvider::new(0) {
         eprintln!("skipping native auto-derive io e2e: CUDA unavailable: {error}");
         return Ok(());
     }
@@ -145,12 +145,12 @@ fn stock_export_auto_derives_io_and_matches_cpu_oracle() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires the real Qwen3.6-27B int4 hybrid export and a CUDA device"]
 fn stock_export_keeps_linear_attention_as_fused_op_with_zero_scans() -> anyhow::Result<()> {
-    use onnx_runtime_ep_api::ExecutionProvider;
+    use nxrt_ep_api::ExecutionProvider;
 
     let Some(dir) = model_dir() else {
         return Ok(());
     };
-    let ep = match onnx_runtime_ep_cuda::CudaExecutionProvider::new(0) {
+    let ep = match nxrt_ep_cuda::CudaExecutionProvider::new(0) {
         Ok(ep) => ep,
         Err(error) => {
             eprintln!("skipping 0-Scan structural check: CUDA unavailable: {error}");
@@ -161,18 +161,18 @@ fn stock_export_keeps_linear_attention_as_fused_op_with_zero_scans() -> anyhow::
     let bytes = std::fs::read(dir.join("model.onnx"))?;
     // Same predicate the session builds: keep a function call as an op iff this
     // EP's claim gate reports a fused kernel for it.
-    let keep = |node: &onnx_runtime_ir::Node,
+    let keep = |node: &nxrt_ir::Node,
                 opset: u64,
-                dtypes: &[onnx_runtime_ir::DataType],
-                _function: &onnx_runtime_ir::onnx::FunctionProto,
+                dtypes: &[nxrt_ir::DataType],
+                _function: &nxrt_ir::onnx::FunctionProto,
                 _local_calls: bool| {
         ep.supports_op(node, opset, &[], dtypes, &[]).is_supported()
     };
-    let (graph, _weights) = onnx_runtime_loader::load_model_bytes_with_weights_filtered(
+    let (graph, _weights) = nxrt_loader::load_model_bytes_with_weights_filtered(
         &bytes,
         &dir,
         &keep,
-        &onnx_runtime_loader::OnnxLoadLimits::default(),
+        &nxrt_loader::OnnxLoadLimits::default(),
     )?;
 
     let mut linear_attention = 0usize;

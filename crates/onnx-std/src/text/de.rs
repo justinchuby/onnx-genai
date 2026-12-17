@@ -3,11 +3,11 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use onnx_runtime_ir::{
+use nxrt_ir::{
     Attribute, DataType, Dim, Graph, Node, NodeId, Shape, SparseTensorData, TensorData, TypeProto,
     ValueId, WeightRef,
 };
-use onnx_runtime_loader::ModelMetadata;
+use nxrt_loader::ModelMetadata;
 
 use crate::error::{Error, Result};
 use crate::model::Model;
@@ -398,10 +398,8 @@ fn parse_attribute(text: &str, line: usize, mark_opaque_placeholders: bool) -> R
                 format!("invalid function attribute reference name: {error}"),
             )
         })?;
-        let kind = onnx_runtime_ir::onnx::attribute_proto::AttributeType::from_str_name(kind)
-            .filter(|kind| {
-                *kind != onnx_runtime_ir::onnx::attribute_proto::AttributeType::Undefined
-            })
+        let kind = nxrt_ir::onnx::attribute_proto::AttributeType::from_str_name(kind)
+            .filter(|kind| *kind != nxrt_ir::onnx::attribute_proto::AttributeType::Undefined)
             .ok_or_else(|| {
                 parse_error(line, "function attribute reference has unknown ONNX_KIND")
             })?;
@@ -666,7 +664,7 @@ fn attach_subgraph(
     index: Option<usize>,
     subgraph: Graph,
 ) {
-    let key = onnx_runtime_ir::GraphAttribute {
+    let key = nxrt_ir::GraphAttribute {
         name: name.clone(),
         index,
     };
@@ -957,7 +955,7 @@ fn parse_error(line: usize, message: impl Into<String>) -> Error {
 mod tests {
     use super::*;
     use crate::text::to_text;
-    use onnx_runtime_ir::{Node, static_shape};
+    use nxrt_ir::{Node, static_shape};
 
     fn node_by_op<'a>(graph: &'a Graph, op: &str) -> &'a Node {
         graph

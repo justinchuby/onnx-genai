@@ -1,14 +1,14 @@
 //! Adapter intent for original ordinary GGUF coefficients, never model-name mapping.
 use super::*;
 use anyhow::{Context, ensure};
-use nxrt_metadata::{
-    AdapterSourceParameterIdentity, AdapterSourceParameterStorage, AdapterTargetRequest,
-};
-use onnx_runtime_ir::{
+use nxrt_ir::{
     DataType,
     parameter_overlay::{
         ParameterOverlayError, ParameterSource, inspect_complete_linear_parameter,
     },
+};
+use nxrt_metadata::{
+    AdapterSourceParameterIdentity, AdapterSourceParameterStorage, AdapterTargetRequest,
 };
 use std::collections::BTreeMap;
 
@@ -77,7 +77,7 @@ impl ImportedAdapterProduct {
                         binding.name
                     );
                     value.initializer_metadata_props_mut().push(
-                        onnx_runtime_ir::onnx::StringStringEntryProto {
+                        nxrt_ir::onnx::StringStringEntryProto {
                             key: ORIGINAL_LINEAR.into(),
                             value: binding.name.clone(),
                         },

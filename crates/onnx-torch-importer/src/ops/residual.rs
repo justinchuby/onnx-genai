@@ -2,7 +2,7 @@
 //! `LogCumSumExp`, `Unique`, `CenterCropPad`, `Det`, `STFT`,
 //! `Compress`, `TopK`, `ScatterElements`, `ScatterND`, etc.).
 
-use onnx_runtime_ir::{Attribute, DataType, ValueId};
+use nxrt_ir::{Attribute, DataType, ValueId};
 
 use crate::error::Result;
 use crate::ops::{DispatchOutcome, LoweringCtx, ScalarOrTensor};
@@ -637,13 +637,11 @@ fn lower_diag(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
                     coord_bytes.extend_from_slice(&(k + row_off).to_le_bytes());
                     coord_bytes.extend_from_slice(&(k + col_off).to_le_bytes());
                 }
-                let coords = ctx
-                    .builder
-                    .constant_tensor(onnx_runtime_ir::TensorData::from_raw(
-                        DataType::Int64,
-                        vec![len as usize, 2],
-                        coord_bytes,
-                    ));
+                let coords = ctx.builder.constant_tensor(nxrt_ir::TensorData::from_raw(
+                    DataType::Int64,
+                    vec![len as usize, 2],
+                    coord_bytes,
+                ));
                 return Ok(vec![ctx.builder.scatter_nd(zeros, coords, x, None)]);
             }
             let len_1d = ctx.builder.shape(x, Some(0), Some(1));

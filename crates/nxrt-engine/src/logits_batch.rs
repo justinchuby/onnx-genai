@@ -3,7 +3,7 @@
 use anyhow::Context as _;
 
 #[cfg(feature = "native-backend")]
-use onnx_runtime_session::{OwnedHostArray, PendingHostArray};
+use nxrt_session::{OwnedHostArray, PendingHostArray};
 use std::ops::{Deref, Index};
 #[cfg(feature = "native-backend")]
 use std::{ops::Range, sync::Arc};
@@ -585,13 +585,11 @@ impl IntoIterator for LogitsBatch {
 #[cfg(all(test, feature = "native-backend"))]
 mod tests {
     use super::*;
-    use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
-    use onnx_runtime_ir::{DataType, Graph, static_shape};
-    use onnx_runtime_memory_api::{DeviceKey, Tier};
-    use onnx_runtime_memory_governor::{
-        LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
-    };
-    use onnx_runtime_session::{HostTensorAllocator, InferenceSession};
+    use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
+    use nxrt_ir::{DataType, Graph, static_shape};
+    use nxrt_memory_api::{DeviceKey, Tier};
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
+    use nxrt_session::{HostTensorAllocator, InferenceSession};
     fn context(
         limit: u64,
     ) -> (
@@ -623,7 +621,7 @@ mod tests {
         graph.add_output(value);
         let session = InferenceSession::from_graph_with_provider(
             graph,
-            Arc::new(onnx_runtime_loader::WeightStore::new()),
+            Arc::new(nxrt_loader::WeightStore::new()),
             std::path::Path::new("."),
             cpu,
             None,

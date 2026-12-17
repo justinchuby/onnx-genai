@@ -10,4 +10,4 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - ONNX validation rules, protobuf codecs, or runtime execution logic.
 
 ## Dependency boundary
-- Language binding surface for `onnx-std`; production dependencies stay within `onnx-std` and `onnx-runtime-loader`.
+- Language binding surface for `onnx-std`; production dependencies stay within `onnx-std` and `nxrt-loader`.

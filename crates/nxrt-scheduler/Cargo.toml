@@ -9,17 +9,17 @@ keywords = ["llm", "inference", "scheduler", "batching"]
 categories = ["concurrency", "science"]
 
 [dependencies]
-onnx-runtime-memory-api = { workspace = true }
+nxrt-memory-api = { workspace = true }
 nxrt-kv = { workspace = true }
-onnx-runtime-memory-governor = { workspace = true }
-onnx-runtime-protocol-trace = { workspace = true }
+nxrt-memory-governor = { workspace = true }
+nxrt-protocol-trace = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
 # Enables the test-only independent replay-checker harness for the pressure
 # protocol conformance campaigns.
-onnx-runtime-protocol-trace = { workspace = true, features = ["conformance"] }
+nxrt-protocol-trace = { workspace = true, features = ["conformance"] }
 serde_json = { workspace = true }
 
 [lints]

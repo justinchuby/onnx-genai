@@ -287,7 +287,7 @@ fn original_realtime_source_admits_all_native_graphs_and_commits_pcm() -> anyhow
     eprintln!("native source resources: {:?}", engine.resource_snapshot());
     eprintln!(
         "native block projection dense expansions={}",
-        onnx_runtime_ep_cpu::kernels::block_quantized_matmul::BLOCK_QUANT_MATMUL_DENSE_EXPANSIONS
+        nxrt_ep_cpu::kernels::block_quantized_matmul::BLOCK_QUANT_MATMUL_DENSE_EXPANSIONS
             .load(std::sync::atomic::Ordering::Relaxed)
     );
     Ok(())

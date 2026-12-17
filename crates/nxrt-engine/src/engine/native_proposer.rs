@@ -58,9 +58,9 @@ impl NativeDraftVocabulary {
         anyhow::ensure!(
             matches!(
                 output.dtype,
-                onnx_runtime_ir::DataType::Float32
-                    | onnx_runtime_ir::DataType::Float16
-                    | onnx_runtime_ir::DataType::BFloat16
+                nxrt_ir::DataType::Float32
+                    | nxrt_ir::DataType::Float16
+                    | nxrt_ir::DataType::BFloat16
             ),
             "Native Draft {role} logits '{}' has unsupported dtype {:?}; export a floating next-token distribution",
             output.name,
@@ -73,7 +73,7 @@ impl NativeDraftVocabulary {
             )
         })?;
         let graph = match axis {
-            onnx_runtime_ir::Dim::Static(width) => Some(*width),
+            nxrt_ir::Dim::Static(width) => Some(*width),
             _ => None,
         };
         if let (Some(actual), Some(declared)) = (graph, declared) {
@@ -150,7 +150,7 @@ struct DraftPhysical {
     poisoned: Option<String>,
     completed_decodes: u64,
     context_limit: Option<usize>,
-    portable_funding: Option<Arc<onnx_runtime_memory_governor::MemoryLease>>,
+    portable_funding: Option<Arc<nxrt_memory_governor::MemoryLease>>,
     #[cfg(test)]
     fail_after_forward: bool,
 }
@@ -163,7 +163,7 @@ struct DraftBoundary {
     snapshot: NativePastSnapshot,
     prefix: TokenIds,
     logits: Option<crate::native_file_publication::NativeFileShared<ProcessorArray<f32>>>,
-    portable_funding: Option<Arc<onnx_runtime_memory_governor::MemoryLease>>,
+    portable_funding: Option<Arc<nxrt_memory_governor::MemoryLease>>,
 }
 impl std::fmt::Debug for NativeDraftState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -207,7 +207,7 @@ struct DraftUndo {
     snapshot: NativePastSnapshot,
     prefix: TokenIds,
     logits: Option<crate::native_file_publication::NativeFileShared<ProcessorArray<f32>>>,
-    portable_funding: Option<Arc<onnx_runtime_memory_governor::MemoryLease>>,
+    portable_funding: Option<Arc<nxrt_memory_governor::MemoryLease>>,
 }
 impl DraftPhysical {
     fn healthy(&self) -> anyhow::Result<()> {

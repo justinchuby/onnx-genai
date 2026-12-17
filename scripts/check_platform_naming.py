@@ -51,7 +51,7 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-KERNELS = REPO / "crates" / "onnx-runtime-ep-cpu" / "src" / "kernels"
+KERNELS = REPO / "crates" / "nxrt-ep-cpu" / "src" / "kernels"
 
 # Platform markers that, if present in a filename stem, signal that the file is
 # intentionally platform-specific.  Case-insensitive match.

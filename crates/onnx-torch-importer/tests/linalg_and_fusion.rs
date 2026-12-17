@@ -15,14 +15,14 @@
 
 use std::io::{Cursor, Write};
 
-use onnx_runtime_ir::ModelFunctionKey;
-use onnx_runtime_ir::linalg_ops::TORCH_ATEN_DOMAIN;
-use onnx_runtime_loader::{
+use nxrt_ir::ModelFunctionKey;
+use nxrt_ir::linalg_ops::TORCH_ATEN_DOMAIN;
+use nxrt_loader::{
     encode_model, encode_model_proto, function_inline::inline_functions,
     load_model_bytes_with_weights,
 };
 #[cfg(feature = "session")]
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_torch_importer::{ImportOptions, import_pt2_bytes};
 use serde_json::{Value, json};
 use zip::ZipWriter;
@@ -163,7 +163,7 @@ fn build_stateless_pt2(
     b.build()
 }
 
-fn has_op(graph: &onnx_runtime_ir::Graph, domain: &str, op_type: &str) -> bool {
+fn has_op(graph: &nxrt_ir::Graph, domain: &str, op_type: &str) -> bool {
     graph
         .nodes()
         .iter()
@@ -835,8 +835,7 @@ fn portable_model_local_functions_roundtrip_direct_claim_and_inlined_parity() {
     let onnx_bytes = encode_model(&onnx_model).unwrap();
 
     // Inline ALL model-local functions via `inline_functions` and verify zero pkg.torch.aten nodes remain!
-    let inlined_proto =
-        inline_functions(&proto, &onnx_runtime_loader::OnnxLoadLimits::default()).unwrap();
+    let inlined_proto = inline_functions(&proto, &nxrt_loader::OnnxLoadLimits::default()).unwrap();
     let inlined_graph_proto = inlined_proto.graph.as_ref().unwrap();
     assert!(
         !inlined_graph_proto
@@ -850,7 +849,7 @@ fn portable_model_local_functions_roundtrip_direct_claim_and_inlined_parity() {
     let (inlined_ir, inlined_weights) = load_model_bytes_with_weights(
         &onnx_bytes,
         std::path::Path::new("."),
-        &onnx_runtime_loader::OnnxLoadLimits::default(),
+        &nxrt_loader::OnnxLoadLimits::default(),
     )
     .unwrap();
     assert!(
@@ -1637,7 +1636,7 @@ fn portable_functions_float64_ignored_triangles_and_empty_matrices() {
     let (inlined_ir, inlined_weights) = load_model_bytes_with_weights(
         &onnx_bytes,
         std::path::Path::new("."),
-        &onnx_runtime_loader::OnnxLoadLimits::default(),
+        &nxrt_loader::OnnxLoadLimits::default(),
     )
     .unwrap();
 
@@ -1657,7 +1656,7 @@ fn portable_functions_float64_ignored_triangles_and_empty_matrices() {
         for &v in vals {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
-        Tensor::from_raw(onnx_runtime_ir::DataType::Float64, shape.to_vec(), &bytes).unwrap()
+        Tensor::from_raw(nxrt_ir::DataType::Float64, shape.to_vec(), &bytes).unwrap()
     };
     let a = mk_f64(&[2, 2], &[4.0, 1.0, 2.0, 3.0]);
     // Upper triangle is SPD [[4, 2], [2, 4]], lower triangle has poison 20.0 -> must be ignored!
@@ -1692,8 +1691,8 @@ fn portable_functions_float64_ignored_triangles_and_empty_matrices() {
     assert_eq!(read_i32(&port_outs[2]), vec![0]);
     assert_eq!(read_i32(&fast_outs[2]), vec![0]);
     for idx in [0usize, 1, 3, 4] {
-        assert_eq!(port_outs[idx].dtype, onnx_runtime_ir::DataType::Float64);
-        assert_eq!(fast_outs[idx].dtype, onnx_runtime_ir::DataType::Float64);
+        assert_eq!(port_outs[idx].dtype, nxrt_ir::DataType::Float64);
+        assert_eq!(fast_outs[idx].dtype, nxrt_ir::DataType::Float64);
         let p = read_f64(&port_outs[idx]);
         let f = read_f64(&fast_outs[idx]);
         assert_eq!(p.len(), f.len());
@@ -1790,7 +1789,7 @@ fn portable_functions_float64_ignored_triangles_and_empty_matrices() {
     let (empty_ir, empty_w) = load_model_bytes_with_weights(
         &empty_onnx,
         std::path::Path::new("."),
-        &onnx_runtime_loader::OnnxLoadLimits::default(),
+        &nxrt_loader::OnnxLoadLimits::default(),
     )
     .unwrap();
     let mut empty_sess = InferenceSession::builder()
@@ -2177,7 +2176,7 @@ fn linalg_inside_cond_hoists_model_functions() {
         let (inlined_ir, inlined_w) = load_model_bytes_with_weights(
             &onnx_bytes,
             std::path::Path::new("."),
-            &onnx_runtime_loader::OnnxLoadLimits::default(),
+            &nxrt_loader::OnnxLoadLimits::default(),
         )
         .unwrap();
         let mut sess = InferenceSession::builder()
@@ -2185,7 +2184,7 @@ fn linalg_inside_cond_hoists_model_functions() {
             .device(DevicePreference::Cpu)
             .build()
             .unwrap();
-        let pred_t = Tensor::from_raw(onnx_runtime_ir::DataType::Bool, vec![], &[1u8]).unwrap();
+        let pred_t = Tensor::from_raw(nxrt_ir::DataType::Bool, vec![], &[1u8]).unwrap();
         let a = Tensor::from_f32(&[2, 2], &[2.0, 0.0, 0.0, 4.0]).unwrap();
         let outs = sess.run(&[("pred", &pred_t), ("a", &a)]).unwrap();
         assert_close(&outs[0].to_vec_f32(), &[0.5, 0.0, 0.0, 0.25], 1e-5);
@@ -2230,7 +2229,7 @@ fn complex_literal_fx_precision_and_complex_alpha() {
     let out0 = prog.graph.outputs()[0];
     assert_eq!(
         prog.graph.value(out0).dtype(),
-        onnx_runtime_ir::DataType::Float64,
+        nxrt_ir::DataType::Float64,
         "ComplexDouble aten.full literal must emit Float64 component storage"
     );
 
@@ -2243,7 +2242,7 @@ fn complex_literal_fx_precision_and_complex_alpha() {
             &ImportOptions::default(),
             &[("z1", &z1), ("z2", &z2)],
         );
-        assert_eq!(outs[0].dtype, onnx_runtime_ir::DataType::Float64);
+        assert_eq!(outs[0].dtype, nxrt_ir::DataType::Float64);
         assert_close(&outs[1].to_vec_f32(), &[-3.0, 5.0], 1e-5);
     }
 }
@@ -2312,7 +2311,7 @@ fn linalg_info_only_dce_real_full_and_cond_nuc_zero() {
     let y_out = real_full_prog.graph.outputs()[0];
     assert_eq!(
         real_full_prog.graph.value(y_out).dtype(),
-        onnx_runtime_ir::DataType::Float32
+        nxrt_ir::DataType::Float32
     );
 
     // 3. linalg_cond(..., p="nuc") on zeros(2, 2) -> NaN, diag(1, 0) -> +inf
@@ -3157,7 +3156,7 @@ fn complex128_linalg_ops_execute_with_f64_precision() {
         for &v in vals {
             raw.extend_from_slice(&v.to_le_bytes());
         }
-        Tensor::from_raw(onnx_runtime_ir::DataType::Float64, shape.to_vec(), &raw).unwrap()
+        Tensor::from_raw(nxrt_ir::DataType::Float64, shape.to_vec(), &raw).unwrap()
     };
     let read_f64 = |t: &Tensor| -> Vec<f64> {
         t.as_bytes()
@@ -3172,7 +3171,7 @@ fn complex128_linalg_ops_execute_with_f64_precision() {
     );
     let outs = run_cpu(&bytes, &ImportOptions::default(), &[("a", &a), ("h", &h)]);
 
-    assert_eq!(outs[0].dtype, onnx_runtime_ir::DataType::Float64);
+    assert_eq!(outs[0].dtype, nxrt_ir::DataType::Float64);
     assert_eq!(outs[0].shape.as_slice(), &[2, 2, 2]);
     let inv_got = read_f64(&outs[0]);
     let inv_exp = [
@@ -3189,7 +3188,7 @@ fn complex128_linalg_ops_execute_with_f64_precision() {
         assert!((g - e).abs() < 1e-10, "complex128 inv mismatch: {g} vs {e}");
     }
 
-    assert_eq!(outs[1].dtype, onnx_runtime_ir::DataType::Float64);
+    assert_eq!(outs[1].dtype, nxrt_ir::DataType::Float64);
     assert_eq!(outs[1].shape.as_slice(), &[2]);
     let w_got = read_f64(&outs[1]);
     for (g, e) in w_got.iter().zip([4.091021049125, 14.471478950875]) {
@@ -3588,7 +3587,7 @@ fn complex_linalg_precision_empty_scaled_fro_slogdet_and_dce_reconciliation() {
             for &v in vals {
                 raw.extend_from_slice(&v.to_le_bytes());
             }
-            Tensor::from_raw(onnx_runtime_ir::DataType::Float64, shape.to_vec(), &raw).unwrap()
+            Tensor::from_raw(nxrt_ir::DataType::Float64, shape.to_vec(), &raw).unwrap()
         };
 
         // Run complex64 edge-case suite

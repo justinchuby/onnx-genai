@@ -517,12 +517,7 @@ mod tests {
                     assert_eq!(output.data_ptr_addr().unwrap() % dtype.byte_size(), 0);
                 }
                 drop(output);
-                assert_eq!(
-                    scope
-                        .memory_governor()
-                        .used(onnx_runtime_memory_api::Tier::Host),
-                    0
-                );
+                assert_eq!(scope.memory_governor().used(nxrt_memory_api::Tier::Host), 0);
             }
         }
     }
@@ -535,26 +530,17 @@ mod tests {
             .into_state_value()
             .unwrap();
         let alias = original.try_clone(&scope).unwrap();
-        let before = scope
-            .memory_governor()
-            .used(onnx_runtime_memory_api::Tier::Host);
+        let before = scope.memory_governor().used(nxrt_memory_api::Tier::Host);
         drop(original);
         assert_eq!(alias.to_vec_i64().unwrap(), [13, -9]);
-        let retained = scope
-            .memory_governor()
-            .used(onnx_runtime_memory_api::Tier::Host);
+        let retained = scope.memory_governor().used(nxrt_memory_api::Tier::Host);
         assert!(
             retained > 16,
             "the surviving alias must retain original payload and capsule descriptors"
         );
         assert!(retained <= before);
         drop(alias);
-        assert_eq!(
-            scope
-                .memory_governor()
-                .used(onnx_runtime_memory_api::Tier::Host),
-            0
-        );
+        assert_eq!(scope.memory_governor().used(nxrt_memory_api::Tier::Host), 0);
     }
 
     #[test]
@@ -580,18 +566,11 @@ mod tests {
         );
         assert_eq!(value.to_vec_i64().unwrap(), [13, -9]);
         assert_eq!(
-            scope
-                .memory_governor()
-                .used(onnx_runtime_memory_api::Tier::Host),
+            scope.memory_governor().used(nxrt_memory_api::Tier::Host),
             descriptors + 16 + 8
         );
         drop(value);
-        assert_eq!(
-            scope
-                .memory_governor()
-                .used(onnx_runtime_memory_api::Tier::Host),
-            0
-        );
+        assert_eq!(scope.memory_governor().used(nxrt_memory_api::Tier::Host), 0);
         assert!(
             SessionStateTensor::capture(&input, &scope).is_ok(),
             "final Value drop refunds its payload owner"
@@ -602,7 +581,7 @@ mod tests {
 #[cfg(test)]
 mod descriptor_tests {
     use super::*;
-    use onnx_runtime_memory_api::Tier;
+    use nxrt_memory_api::Tier;
 
     #[test]
     fn zero_payload_high_rank_shape_requires_and_retains_its_own_descriptor_owner() {

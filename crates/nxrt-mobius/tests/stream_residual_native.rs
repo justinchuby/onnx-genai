@@ -1,13 +1,13 @@
 //! Original SafeTensors parameters and independently evaluated scalar equations.
 //! This validates reusable modules, not a Qwen4 decoder/frontend or full model.
+use nxrt_ir::DataType;
+use nxrt_loader::{KeyedWeightFile, safetensors_index};
 use nxrt_mobius::{
     builder::{GraphBuilder, Limits, Module, Parameter},
     component::TensorBinding,
     nn::{GatedResidual, GroupedRmsNorm, Linear, ScaleConvention, StreamGeometry, StreamMixer},
 };
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{KeyedWeightFile, safetensors_index};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::collections::BTreeMap;
 
 struct Weights {
@@ -402,7 +402,7 @@ fn grouped_stream_modules_reject_foreign_context_and_invalid_geometry_then_retry
     let sources = second
         .initializers()
         .iter()
-        .filter(|(_, weight)| matches!(weight, onnx_runtime_ir::WeightRef::Unresolved { .. }))
+        .filter(|(_, weight)| matches!(weight, nxrt_ir::WeightRef::Unresolved { .. }))
         .map(|(id, _)| second.value(*id).name.as_deref().unwrap())
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(

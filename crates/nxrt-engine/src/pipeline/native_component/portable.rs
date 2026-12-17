@@ -108,16 +108,16 @@ impl NativeComponentSet {
                 .context("reserve validated workflow node inventory before payload reads")?;
             let mut index = 0;
             component.session.visit_initial_node_execution_states(|path, codec| {
-                let node = file.nodes.get(index).ok_or_else(|| onnx_runtime_session::SessionError::Internal(format!(
+                let node = file.nodes.get(index).ok_or_else(|| nxrt_session::SessionError::Internal(format!(
                     "workflow file omits component '{expected}' semantic node {path}; restore a complete file"
                 )))?;
                 if !node.matches(path, codec.portable_schema()) {
-                    return Err(onnx_runtime_session::SessionError::Internal(format!(
+                    return Err(nxrt_session::SessionError::Internal(format!(
                         "workflow file component '{expected}' node {path} has a different lexical path or codec schema; restore the original component artifact"
                     )).into());
                 }
                 nodes.push(ValidatedNodeLayout::new(node, path, codec.portable_schema())
-                    .map_err(|error| onnx_runtime_session::SessionError::Internal(format!("validate workflow component '{expected}' node {path}: {error:#}")))?);
+                    .map_err(|error| nxrt_session::SessionError::Internal(format!("validate workflow component '{expected}' node {path}: {error:#}")))?);
                 index += 1;
                 Ok(())
             }).with_context(|| format!("validate semantic manifest of workflow component '{expected}' before payload reads"))?;

@@ -144,5 +144,5 @@ Unicode data license explicitly in the maintained Fancy Regex source bundle.
 
 Some native Rust CPU kernels incorporate algorithms from Microsoft's MLAS
 library in ONNX Runtime. Their source attribution and the original MIT license
-remain in [MLAS_LICENSE](crates/onnx-runtime-ep-cpu/MLAS_LICENSE). The vendored
+remain in [MLAS_LICENSE](crates/nxrt-ep-cpu/MLAS_LICENSE). The vendored
 library and its build bindings are no longer workspace dependencies.

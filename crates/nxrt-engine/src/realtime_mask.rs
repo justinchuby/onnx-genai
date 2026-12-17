@@ -90,7 +90,7 @@ impl std::fmt::Debug for RealtimeMask {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_runtime_memory_api::Tier;
+    use nxrt_memory_api::Tier;
     #[test]
     fn mask_value_transfers_exact_serialized_owner_and_alias_retains_funding_after_source_drop() {
         let scope = ProcessorAllocationScope::standalone(6);

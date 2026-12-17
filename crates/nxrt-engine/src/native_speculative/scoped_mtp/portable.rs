@@ -3,7 +3,7 @@
 use super::*;
 use crate::native_decode::{NativePastPortableLayout, NativeStateFileLimits};
 use crate::pipeline::{NativeGraphPortableLayout, WorkflowStateValue};
-use onnx_runtime_memory_governor::{MemoryGovernor, MemoryLease};
+use nxrt_memory_governor::{MemoryGovernor, MemoryLease};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Write},
@@ -170,7 +170,7 @@ fn scalar_bytes(n: usize) -> anyhow::Result<u64> {
         .context("Native MTP scalar payload overflows")
 }
 fn reserve(memory: &dyn MemoryGovernor, bytes: u64) -> anyhow::Result<MemoryLease> {
-    memory.reserve(onnx_runtime_memory_api::Tier::Host,bytes,crate::engine::Holder::NativeSessionSnapshot.role(),crate::engine::Holder::NativeSessionSnapshot.id())
+    memory.reserve(nxrt_memory_api::Tier::Host,bytes,crate::engine::Holder::NativeSessionSnapshot.role(),crate::engine::Holder::NativeSessionSnapshot.id())
         .context("admit complete Native MTP portable descriptors before allocating; release Host headroom")
 }
 fn phase(value: fixed_cells::ConditioningPhase) -> Phase {
@@ -607,7 +607,7 @@ pub(crate) fn validate<'a>(
         );
         anyhow::ensure!(
             physical.cache.scope().host_authority_id()
-                == memory.authority_id(onnx_runtime_memory_api::Tier::Host),
+                == memory.authority_id(nxrt_memory_api::Tier::Host),
             "Native MTP portable preflight uses another Host authority; validate through the receiving Engine scope before reading any payload"
         );
     }
@@ -757,7 +757,7 @@ pub(crate) fn read(
     let scope = physical.cache.scope().clone();
     publication.verify_scope(&scope)?;
     anyhow::ensure!(
-        scope.host_authority_id() == memory.authority_id(onnx_runtime_memory_api::Tier::Host),
+        scope.host_authority_id() == memory.authority_id(nxrt_memory_api::Tier::Host),
         "Native MTP portable payload uses another Host authority; import through its owning Engine scope"
     );
     let RuntimeLayout {
@@ -914,9 +914,9 @@ mod dtype_admission_tests {
     #[test]
     fn unsupported_canonical_dtype_cannot_enter_portable_scalar_layout() {
         for dtype in [
-            onnx_runtime_ir::DataType::String,
-            onnx_runtime_ir::DataType::Float64,
-            onnx_runtime_ir::DataType::Uint4,
+            nxrt_ir::DataType::String,
+            nxrt_ir::DataType::Float64,
+            nxrt_ir::DataType::Uint4,
         ] {
             let error = ScalarType::from_loaded(dtype)
                 .err()

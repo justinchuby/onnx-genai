@@ -1,11 +1,11 @@
+use nxrt_ir::DataType;
+use nxrt_loader::{AdmittedGgufGroup, KeyedWeightFile};
 use nxrt_metadata::TensorDimension;
 use nxrt_mobius::{
     builder::Limits,
     gguf::causal_audio::{self, BuildOptions, EncoderSemantics},
 };
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{AdmittedGgufGroup, KeyedWeightFile};
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::collections::BTreeMap;
 
 #[path = "support/native_projection_inventory.rs"]

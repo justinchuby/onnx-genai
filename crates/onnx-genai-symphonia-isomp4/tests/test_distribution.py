@@ -126,7 +126,7 @@ class DistributionTests(unittest.TestCase):
         # the resulting root-crate fallback already failed an actual wheel build.
         # https://github.com/PyO3/maturin/blob/v1.14.1/src/pyproject_toml.rs#L52-L81
         for package, module in [
-            ("onnx-runtime-python", "nxrt"),
+            ("nxrt-python", "nxrt"),
             ("nxrt-cli", "nxrt_server"),
         ]:
             project = tomllib.loads(

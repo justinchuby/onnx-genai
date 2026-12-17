@@ -1,4 +1,6 @@
 //! Whole/chunk Native mixer vs independent scalar, original keyed source bytes.
+use nxrt_ir::DataType;
+use nxrt_loader::KeyedWeightFile;
 use nxrt_mobius::{
     builder::{GraphBuilder, Limits, Module, Parameter},
     component::TensorBinding,
@@ -8,9 +10,7 @@ use nxrt_mobius::{
         RmsNormGatedInputs, ValueHeadLayout,
     },
 };
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::KeyedWeightFile;
-use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::collections::BTreeMap;
 const H: usize = 5;
 const HK: usize = 2;

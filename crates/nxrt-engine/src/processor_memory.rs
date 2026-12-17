@@ -1,8 +1,8 @@
 //! Explicit request allocation domains for processor payloads. This accounts
 //! owned numeric payloads, not arbitrary allocator metadata, graph IR, or RSS.
 use anyhow::Context as _;
-use onnx_runtime_memory_api::{DeviceKey, Tier};
-use onnx_runtime_memory_governor::{
+use nxrt_memory_api::{DeviceKey, Tier};
+use nxrt_memory_governor::{
     ExternalCapacityReservation, LeaseLedger, LedgerGovernor, MemoryGovernor, MemoryLease,
     ProcessMemoryManager, RegisteredMemoryAuthority, RegisteredMemoryHolder,
 };
@@ -12,7 +12,7 @@ mod sealed {
     pub trait Sealed {}
 }
 #[cfg(feature = "native-backend")]
-pub trait ProcessorElement: sealed::Sealed + onnx_runtime_session::HostElement {
+pub trait ProcessorElement: sealed::Sealed + nxrt_session::HostElement {
     const ZERO: Self;
 }
 #[cfg(not(feature = "native-backend"))]
@@ -128,7 +128,7 @@ enum ScopeStorage {
     ExternalHost,
     #[cfg(feature = "native-backend")]
     Host {
-        allocator: onnx_runtime_session::HostTensorAllocator,
+        allocator: nxrt_session::HostTensorAllocator,
         already_funded: bool,
     },
 }
@@ -136,7 +136,7 @@ impl ProcessorAllocationScope {
     #[cfg(feature = "native-backend")]
     pub(crate) fn ensure_matching_host_allocator(
         &self,
-        allocator: &onnx_runtime_session::HostTensorAllocator,
+        allocator: &nxrt_session::HostTensorAllocator,
     ) -> anyhow::Result<()> {
         let manager = self.inner.manager.as_ref().context(
             "Native proposer retained state requires the owning Engine process memory manager; use its admitted processor scope",
@@ -154,7 +154,7 @@ impl ProcessorAllocationScope {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
     #[cfg(feature = "native-backend")]
-    pub(crate) fn host_authority_id(&self) -> onnx_runtime_memory_governor::MemoryAuthorityId {
+    pub(crate) fn host_authority_id(&self) -> nxrt_memory_governor::MemoryAuthorityId {
         self.inner.memory.authority_id(Tier::Host)
     }
     #[cfg(test)]
@@ -195,8 +195,8 @@ impl ProcessorAllocationScope {
     #[cfg(feature = "native-backend")]
     pub(crate) fn host(
         memory: Arc<dyn MemoryGovernor + Send + Sync>,
-        manager: &onnx_runtime_memory_governor::ProcessMemoryManager,
-        mut allocator: onnx_runtime_session::HostTensorAllocator,
+        manager: &nxrt_memory_governor::ProcessMemoryManager,
+        mut allocator: nxrt_session::HostTensorAllocator,
     ) -> anyhow::Result<Self> {
         let funding = allocator.host_payload_funding();
         let already_funded = funding
@@ -205,7 +205,7 @@ impl ProcessorAllocationScope {
         if funding.is_some() && !already_funded {
             // Do not debit or allocate through an unrelated domain. This
             // explicit staging owner is funded by this scope's Engine grant.
-            allocator = onnx_runtime_session::HostTensorAllocator::standalone();
+            allocator = nxrt_session::HostTensorAllocator::standalone();
         }
         let fallback = if already_funded {
             None
@@ -244,14 +244,12 @@ impl ProcessorAllocationScope {
     /// Host allocation proof before allocating backing. This is not a complete
     /// allocator/RSS receipt or an issuer carried by a borrowed EP kernel scope.
     #[cfg(feature = "native-backend")]
-    pub fn host_resource_funding(
-        &self,
-    ) -> anyhow::Result<onnx_runtime_ep_api::resources::ResourceFunding> {
+    pub fn host_resource_funding(&self) -> anyhow::Result<nxrt_ep_api::resources::ResourceFunding> {
         let manager = self.inner.manager.as_ref().context(
             "cold Host metadata requires the owning Host/process manager; use the Engine processor scope rather than a standalone or device-only budget",
         )?;
         let source = self.process_fallback_domain(manager)?;
-        let domain = onnx_runtime_ep_api::resources::ResourceDomain::new(manager);
+        let domain = nxrt_ep_api::resources::ResourceDomain::new(manager);
         domain.register_funding(source.authority.clone(), "cold Host metadata backing")
             .context("register metadata backing against the original processor Host authority and process policy")
     }
@@ -358,7 +356,7 @@ impl ProcessorAllocationScope {
                 // typed allocation is immediately installed in its Box owner.
                 let pointer = allocate(layout).cast::<T>();
                 let pointer = std::ptr::NonNull::new(pointer)
-                    .ok_or_else(|| onnx_runtime_memory_api::MemoryError::AllocationFailed {
+                    .ok_or_else(|| nxrt_memory_api::MemoryError::AllocationFailed {
                         tier: "host",
                         requested: bytes64,
                         reason: format!("global allocator returned null for {role:?} processor payload of {length} elements aligned to {} bytes; release Host memory or reduce request limits", layout.align()),
@@ -460,7 +458,7 @@ enum ArrayStorage<T: ProcessorElement> {
     Empty,
     Reference(Box<[T]>),
     #[cfg(feature = "native-backend")]
-    Host(onnx_runtime_session::OwnedHostArray<T>),
+    Host(nxrt_session::OwnedHostArray<T>),
 }
 /// A local numeric candidate that must not enter the published idle cache
 /// until every fallible step in its aggregate has succeeded.
@@ -641,10 +639,7 @@ pub(crate) mod tests {
             format!("{error:#}").contains("owning Host/process manager"),
             "{error:#}"
         );
-        assert_eq!(
-            scope.inner.memory.used(onnx_runtime_memory_api::Tier::Host),
-            0
-        );
+        assert_eq!(scope.inner.memory.used(nxrt_memory_api::Tier::Host), 0);
     }
 
     #[cfg(feature = "native-backend")]
@@ -652,7 +647,7 @@ pub(crate) mod tests {
     fn cold_scope_metadata_keeps_actual_host_quota_and_rejects_standalone_issuance() {
         struct Metadata {
             bytes: Box<[u8; 8]>,
-            _funding: onnx_runtime_ep_api::resources::ResourceGrant,
+            _funding: nxrt_ep_api::resources::ResourceGrant,
         }
         let standalone = super::ProcessorAllocationScope::standalone(4096);
         let error = standalone
@@ -674,10 +669,7 @@ pub(crate) mod tests {
         assert!(funding.matches_host_payload(&context.host_payload_funding().unwrap()));
         let metadata = Metadata {
             _funding: funding
-                .reserve(
-                    onnx_runtime_ep_api::resources::ResourceClass::SessionWorkspace,
-                    8,
-                )
+                .reserve(nxrt_ep_api::resources::ResourceClass::SessionWorkspace, 8)
                 .unwrap(),
             bytes: Box::new([7; 8]),
         };
@@ -712,7 +704,7 @@ pub(crate) mod tests {
         assert!(
             failure
                 .chain()
-                .any(|cause| cause.is::<onnx_runtime_memory_api::MemoryError>()),
+                .any(|cause| cause.is::<nxrt_memory_api::MemoryError>()),
             "{failure:#}"
         );
         assert_eq!(values.as_slice(), [17, 23]);
@@ -842,9 +834,9 @@ pipeline:
     #[test]
     fn external_allocator_null_preserves_typed_cause_and_refunds_only_failed_admission() {
         let manager =
-            ProcessMemoryManager::with_limits(onnx_runtime_memory_governor::ProcessMemoryLimits {
+            ProcessMemoryManager::with_limits(nxrt_memory_governor::ProcessMemoryLimits {
                 host_bytes: 64,
-                ..onnx_runtime_memory_governor::ProcessMemoryLimits::UNLIMITED
+                ..nxrt_memory_governor::ProcessMemoryLimits::UNLIMITED
             })
             .unwrap();
         let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
@@ -874,8 +866,8 @@ pipeline:
         .unwrap_err();
         assert!(
             failure.chain().any(|cause| matches!(
-                cause.downcast_ref::<onnx_runtime_memory_api::MemoryError>(),
-                Some(onnx_runtime_memory_api::MemoryError::AllocationFailed {
+                cause.downcast_ref::<nxrt_memory_api::MemoryError>(),
+                Some(nxrt_memory_api::MemoryError::AllocationFailed {
                     tier: "host",
                     requested: 16,
                     ..
@@ -903,9 +895,9 @@ pipeline:
     #[test]
     fn reference_scope_enforces_real_process_peak_and_keeps_last_owner_funded() {
         let manager =
-            ProcessMemoryManager::with_limits(onnx_runtime_memory_governor::ProcessMemoryLimits {
+            ProcessMemoryManager::with_limits(nxrt_memory_governor::ProcessMemoryLimits {
                 host_bytes: 36,
-                ..onnx_runtime_memory_governor::ProcessMemoryLimits::UNLIMITED
+                ..nxrt_memory_governor::ProcessMemoryLimits::UNLIMITED
             })
             .unwrap();
         let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
@@ -1003,9 +995,9 @@ pipeline:
             _admission: ProcessorExternalAdmission,
         }
         let manager =
-            ProcessMemoryManager::with_limits(onnx_runtime_memory_governor::ProcessMemoryLimits {
+            ProcessMemoryManager::with_limits(nxrt_memory_governor::ProcessMemoryLimits {
                 host_bytes: 8,
-                ..onnx_runtime_memory_governor::ProcessMemoryLimits::UNLIMITED
+                ..nxrt_memory_governor::ProcessMemoryLimits::UNLIMITED
             })
             .unwrap();
         let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
@@ -1014,8 +1006,7 @@ pipeline:
             32,
             0,
         )));
-        let memory =
-            onnx_runtime_ep_cpu::CpuBufferMemory::governed(&manager, books.clone()).unwrap();
+        let memory = nxrt_ep_cpu::CpuBufferMemory::governed(&manager, books.clone()).unwrap();
         let scope = ProcessorAllocationScope::host(
             books.clone(),
             &manager,
@@ -1054,7 +1045,7 @@ pipeline:
         assert_eq!(snapshot.external_capacities.len(), 1);
         assert_eq!(
             snapshot.external_capacities[0].role,
-            onnx_runtime_memory_api::MemoryRole::Workspace { step_scoped: false }
+            nxrt_memory_api::MemoryRole::Workspace { step_scoped: false }
         );
         assert_eq!(books.used(Tier::Host), 8);
         assert_eq!(manager.process_used(Tier::Host), 8);
@@ -1078,9 +1069,9 @@ pipeline:
     #[test]
     fn concurrent_opaque_admission_uses_one_canonical_scope_domain() {
         let manager =
-            ProcessMemoryManager::with_limits(onnx_runtime_memory_governor::ProcessMemoryLimits {
+            ProcessMemoryManager::with_limits(nxrt_memory_governor::ProcessMemoryLimits {
                 host_bytes: 8,
-                ..onnx_runtime_memory_governor::ProcessMemoryLimits::UNLIMITED
+                ..nxrt_memory_governor::ProcessMemoryLimits::UNLIMITED
             })
             .unwrap();
         let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
@@ -1143,16 +1134,16 @@ pipeline:
 
     #[cfg(feature = "native-backend")]
     fn allocator(
-        manager: &onnx_runtime_memory_governor::ProcessMemoryManager,
+        manager: &nxrt_memory_governor::ProcessMemoryManager,
         books: Arc<LedgerGovernor>,
-    ) -> onnx_runtime_session::HostTensorAllocator {
-        allocator_in_memory(onnx_runtime_ep_cpu::CpuBufferMemory::governed(manager, books).unwrap())
+    ) -> nxrt_session::HostTensorAllocator {
+        allocator_in_memory(nxrt_ep_cpu::CpuBufferMemory::governed(manager, books).unwrap())
     }
     #[cfg(feature = "native-backend")]
     pub(crate) fn allocator_in_memory(
-        memory: onnx_runtime_ep_cpu::CpuBufferMemory,
-    ) -> onnx_runtime_session::HostTensorAllocator {
-        use onnx_runtime_ep_cpu::{CpuExecutionProvider, CpuMemoryResources};
+        memory: nxrt_ep_cpu::CpuBufferMemory,
+    ) -> nxrt_session::HostTensorAllocator {
+        use nxrt_ep_cpu::{CpuExecutionProvider, CpuMemoryResources};
         let cpu = Arc::new(
             CpuExecutionProvider::initialized_with_resources(
                 CpuMemoryResources::default()
@@ -1161,18 +1152,18 @@ pipeline:
             )
             .unwrap(),
         );
-        let mut graph = onnx_runtime_ir::Graph::new();
+        let mut graph = nxrt_ir::Graph::new();
         graph.set_opset_import(String::new(), 17);
         let value = graph.create_named_value(
             "input",
-            onnx_runtime_ir::DataType::Uint8,
-            onnx_runtime_ir::static_shape([0]),
+            nxrt_ir::DataType::Uint8,
+            nxrt_ir::static_shape([0]),
         );
         graph.add_input(value);
         graph.add_output(value);
-        let session = onnx_runtime_session::InferenceSession::from_graph_with_provider(
+        let session = nxrt_session::InferenceSession::from_graph_with_provider(
             graph,
-            Arc::new(onnx_runtime_loader::WeightStore::new()),
+            Arc::new(nxrt_loader::WeightStore::new()),
             std::path::Path::new("."),
             cpu,
             None,
@@ -1183,7 +1174,7 @@ pipeline:
     #[cfg(feature = "native-backend")]
     #[test]
     fn matching_domain_charges_once_and_retains_actual_funding_until_last_array_owner() {
-        let manager = onnx_runtime_memory_governor::ProcessMemoryManager::new().unwrap();
+        let manager = nxrt_memory_governor::ProcessMemoryManager::new().unwrap();
         let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
@@ -1212,8 +1203,8 @@ pipeline:
     #[test]
     fn foreign_manager_or_authority_uses_scope_grant_without_foreign_allocations() {
         for foreign_authority in [false, true] {
-            let local = onnx_runtime_memory_governor::ProcessMemoryManager::new().unwrap();
-            let foreign = onnx_runtime_memory_governor::ProcessMemoryManager::new().unwrap();
+            let local = nxrt_memory_governor::ProcessMemoryManager::new().unwrap();
+            let foreign = nxrt_memory_governor::ProcessMemoryManager::new().unwrap();
             let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
                 DeviceKey::HOST,
                 0,

@@ -14,7 +14,7 @@ use crate::{
         WindowInputs, XIeluAlpha, XIeluMlp,
     },
 };
-use onnx_runtime_ir::{Attribute, DataType, TensorData};
+use nxrt_ir::{Attribute, DataType, TensorData};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn invalid(field: &str, detail: impl std::fmt::Display) -> MobiusError {
@@ -4113,7 +4113,7 @@ mod tests {
                 .graph
                 .initializers()
                 .values()
-                .filter(|w| matches!(w, onnx_runtime_ir::WeightRef::Unresolved { .. }))
+                .filter(|w| matches!(w, nxrt_ir::WeightRef::Unresolved { .. }))
                 .count(),
             count,
             "identity normalization must not invent source parameters"
@@ -4250,7 +4250,7 @@ mod tests {
                 .graph
                 .initializers()
                 .iter()
-                .filter(|(_, w)| matches!(w, onnx_runtime_ir::WeightRef::Unresolved { .. }))
+                .filter(|(_, w)| matches!(w, nxrt_ir::WeightRef::Unresolved { .. }))
                 .map(|(id, _)| product.graph.value(*id).name.as_deref().unwrap())
                 .collect::<std::collections::BTreeSet<_>>();
             assert!(emitted.contains(expected.as_str()) && !emitted.contains(unused.as_str()));

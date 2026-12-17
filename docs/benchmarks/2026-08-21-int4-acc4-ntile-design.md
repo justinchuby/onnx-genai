@@ -282,7 +282,7 @@ uop model would be dishonest.
 ## 6. Reproduce
 
 ```bash
-cargo build --release -p onnx-runtime-ep-cpu --bench int4_decode_loop_ab
+cargo build --release -p nxrt-ep-cpu --bench int4_decode_loop_ab
 BIN=target/release/deps/int4_decode_loop_ab-*
 
 # thread width (the real knob; RAYON_NUM_THREADS does nothing here)

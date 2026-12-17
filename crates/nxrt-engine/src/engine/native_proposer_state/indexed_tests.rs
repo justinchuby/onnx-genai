@@ -111,9 +111,9 @@ fn indexed_fixture() -> anyhow::Result<tempfile::TempDir> {
         )),
     )?;
     let head_path = root.path().join("mtp/indexed-head.onnx.textproto");
-    let limits = onnx_runtime_loader::OnnxLoadLimits::default();
-    let model = onnx_runtime_loader::proto::decode_model(
-        &onnx_runtime_loader::read_model_binary(&head_path, &limits)?,
+    let limits = nxrt_loader::OnnxLoadLimits::default();
+    let model = nxrt_loader::proto::decode_model(
+        &nxrt_loader::read_model_binary(&head_path, &limits)?,
         &limits,
     )?;
     let graph = model.graph.context("indexed fixture actual head graph")?;
@@ -271,8 +271,8 @@ fn native_mtp_indexed_invalid_capacity_and_missing_cursor_refuse_cold_then_same_
 // A raw standalone decoder probe lacks indexed inputs; compare complete
 // serialized participant/RNG state instead of calling that legacy test probe.
 fn indexed_import_failures(root: &Path) -> anyhow::Result<()> {
-    use onnx_runtime_memory_api::Tier;
-    use onnx_runtime_memory_governor::MemoryGovernor;
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::MemoryGovernor;
     fn model(engine: &Engine) -> anyhow::Result<&MtpModel> {
         engine
             .native_proposer

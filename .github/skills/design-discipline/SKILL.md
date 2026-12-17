@@ -35,7 +35,7 @@ Result: capture went from declined to `captures=1 replays=125`, decode ~3.0–3.
 
 ## Worked example (#3475)
 
-`CausalConvWithState` (`crates/onnx-runtime-ep-cpu/src/kernels/causal_conv.rs`) kept a scratch buffer in `out` and the real `primary_output[0]` slice in `activation_destination` whenever `activate && direct_out`. The single-step decode branch resolved `activation_destination.unwrap_or(out)`, while the `use_parallel_rows` branch (`elements >= 16384`) wrote directly to `out` and returned early — leaving `primary_output[0]` completely uninitialized on Qwen4 prefill across Linux, macOS, and Windows.
+`CausalConvWithState` (`crates/nxrt-ep-cpu/src/kernels/causal_conv.rs`) kept a scratch buffer in `out` and the real `primary_output[0]` slice in `activation_destination` whenever `activate && direct_out`. The single-step decode branch resolved `activation_destination.unwrap_or(out)`, while the `use_parallel_rows` branch (`elements >= 16384`) wrote directly to `out` and returned early — leaving `primary_output[0]` completely uninitialized on Qwen4 prefill across Linux, macOS, and Windows.
 
 Duplicating destination selection inside each execution branch let one branch drift silently. Bind the effective destination slice once for the fused path (or before branching on serial vs parallel execution), and guard every branch with `f32::NAN`-poisoned outputs and a 2-thread Rayon test (see [`test-discipline`](../test-discipline/SKILL.md)).
 

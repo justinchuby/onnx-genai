@@ -229,7 +229,7 @@ fn packed_base_gate(q4: bool) {
         .nodes()
         .iter()
         .filter(|(_, node)| {
-            node.domain() == onnx_runtime_ir::RUNTIME_DOMAIN && node.op_type == "BlockQuantizedMatMul"
+            node.domain() == nxrt_ir::RUNTIME_DOMAIN && node.op_type == "BlockQuantizedMatMul"
         })
         .map(|(_, node)| node)
         .collect::<Vec<_>>();
@@ -240,17 +240,17 @@ fn packed_base_gate(q4: bool) {
     );
     let packed = packed_nodes[0];
     assert!(
-        matches!(packed.attr("format"),Some(onnx_runtime_ir::Attribute::String(v))if v.as_slice()==format)
+        matches!(packed.attr("format"),Some(nxrt_ir::Attribute::String(v))if v.as_slice()==format)
     );
     assert_eq!(
         packed
             .attr("_nxrt_stream_decoded_rows")
-            .and_then(onnx_runtime_ir::Attribute::as_int),
+            .and_then(nxrt_ir::Attribute::as_int),
         Some(1)
     );
     assert_eq!(
-        onnx_runtime_ir::packed_arithmetic::ActivationArithmetic::from_node(packed).unwrap(),
-        onnx_runtime_ir::packed_arithmetic::ActivationArithmetic::Float32
+        nxrt_ir::packed_arithmetic::ActivationArithmetic::from_node(packed).unwrap(),
+        nxrt_ir::packed_arithmetic::ActivationArithmetic::Float32
     );
     assert!(
         !graph

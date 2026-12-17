@@ -79,12 +79,7 @@ fn declared_byte_bpe_publication_and_forks_match_recorded_prefix_boundary_decode
             output.push_str(&live.finish(&tokenizer).unwrap());
             assert_eq!(output, case["text"].as_str().unwrap(), "{case}");
             drop(live);
-            assert_eq!(
-                scope
-                    .memory_governor()
-                    .used(onnx_runtime_memory_api::Tier::Host),
-                0
-            );
+            assert_eq!(scope.memory_governor().used(nxrt_memory_api::Tier::Host), 0);
             checked += 1;
         }
     }
@@ -220,9 +215,7 @@ fn declared_byte_bpe_expansion_is_exact_and_requires_admitted_workspace() {
         "{error:#}"
     );
     assert_eq!(
-        denied
-            .memory_governor()
-            .used(onnx_runtime_memory_api::Tier::Host),
+        denied.memory_governor().used(nxrt_memory_api::Tier::Host),
         0
     );
     let scope = crate::ProcessorAllocationScope::standalone(required);
@@ -231,10 +224,5 @@ fn declared_byte_bpe_expansion_is_exact_and_requires_admitted_workspace() {
     output.push_str(&decoder.finish(&tokenizer).unwrap());
     assert_eq!(output, expected);
     drop(decoder);
-    assert_eq!(
-        scope
-            .memory_governor()
-            .used(onnx_runtime_memory_api::Tier::Host),
-        0
-    );
+    assert_eq!(scope.memory_governor().used(nxrt_memory_api::Tier::Host), 0);
 }

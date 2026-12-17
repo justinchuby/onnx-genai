@@ -196,7 +196,7 @@ fn greedy_request(prompt: GeneratePrompt, max_new_tokens: usize) -> GenerateRequ
 #[cfg(feature = "native-cuda")]
 #[test]
 fn native_sub4_cuda_fallback_generates_coherent_decode() -> anyhow::Result<()> {
-    if let Err(error) = onnx_runtime_ep_cuda::CudaExecutionProvider::new(0) {
+    if let Err(error) = nxrt_ep_cuda::CudaExecutionProvider::new(0) {
         eprintln!("skipping native sub-4-bit CUDA fallback test; CUDA is unavailable: {error}");
         return Ok(());
     }
@@ -227,7 +227,7 @@ fn native_sub4_cuda_fallback_generates_coherent_decode() -> anyhow::Result<()> {
 #[cfg(feature = "native-cuda")]
 #[test]
 fn engine_native_cuda_matches_cpu_tokens() -> anyhow::Result<()> {
-    if let Err(error) = onnx_runtime_ep_cuda::CudaExecutionProvider::new(0) {
+    if let Err(error) = nxrt_ep_cuda::CudaExecutionProvider::new(0) {
         eprintln!("skipping native engine CUDA parity; CUDA is unavailable: {error}");
         return Ok(());
     }
@@ -286,7 +286,7 @@ fn qwen15b_native_decode_locks_accurate_near_tie_token() -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    if let Err(error) = onnx_runtime_ep_cuda::CudaExecutionProvider::new(0) {
+    if let Err(error) = nxrt_ep_cuda::CudaExecutionProvider::new(0) {
         eprintln!(
             "skipping Qwen2.5-1.5B native CUDA near-tie regression; CUDA is unavailable: {error}"
         );
@@ -310,7 +310,7 @@ fn qwen15b_native_decode_locks_accurate_near_tie_token() -> anyhow::Result<()> {
 #[cfg(feature = "native-cuda")]
 #[test]
 fn engine_native_scalar_gqa_runs_without_metadata_permission() -> anyhow::Result<()> {
-    if let Err(error) = onnx_runtime_ep_cuda::CudaExecutionProvider::new(0) {
+    if let Err(error) = nxrt_ep_cuda::CudaExecutionProvider::new(0) {
         eprintln!("skipping native scalar GQA CUDA parity; CUDA is unavailable: {error}");
         return Ok(());
     }
@@ -761,7 +761,7 @@ fn a_regrown_cpu_kv_cache_is_still_appended_in_place() -> anyhow::Result<()> {
         // SAFETY: both arms set the variable explicitly and it is removed at
         // the end, so no unset-vs-set race exists between them.
         unsafe { std::env::set_var("ONNX_GENAI_CPU_KV_MAX_LEN", max_len) };
-        let before = onnx_runtime_ep_cpu::present_inplace_count();
+        let before = nxrt_ep_cpu::present_inplace_count();
         let mut engine = Engine::from_dir(
             &fixture,
             EngineConfig {
@@ -775,10 +775,7 @@ fn a_regrown_cpu_kv_cache_is_still_appended_in_place() -> anyhow::Result<()> {
         request.options.temperature = 0.0;
         request.options.stop_on_eos = false;
         let tokens = engine.generate(request)?.token_ids;
-        Ok((
-            tokens,
-            onnx_runtime_ep_cpu::present_inplace_count() - before,
-        ))
+        Ok((tokens, nxrt_ep_cpu::present_inplace_count() - before))
     };
 
     // Capacity 2 cannot hold the 1-token prompt plus 4 generated tokens, so the

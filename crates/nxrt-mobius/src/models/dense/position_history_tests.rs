@@ -2,7 +2,7 @@
 // separately discovered in existing Native integration/Engine modules.
 #[test]
 fn prefix_window_dense_export_executes_attention_with_discontinuous_history() -> Result<()> {
-    use onnx_runtime_session::{DevicePreference, InferenceSession, Tensor};
+    use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 
     let mut def = position_definition(None, None);
     causal(&mut def.layers[0]).mask = CausalMaskPolicy::PrefixWindow {

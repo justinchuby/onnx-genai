@@ -12,7 +12,7 @@ use crate::{
     },
     nn::Activation,
 };
-use onnx_runtime_loader::{GgufIndex, GgufMetadataValue as M};
+use nxrt_loader::{GgufIndex, GgufMetadataValue as M};
 fn bad(field: &str, reason: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!(
         "mpt GGUF {field:?}: {reason}; provide the complete matching original MPT source or implement the declared extension"

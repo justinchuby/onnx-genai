@@ -7,7 +7,7 @@ The first architecture-representative native decode measurement is:
 | Backend | Result | Configuration |
 |---|---:|---|
 | **nxrt native CPU** | **2,111.43 tok/s; 0.474 ms/step** | median of 5 release invocations; each used 64 generated tokens/run, 1 warmup + 5 measured runs |
-| nxrt native CUDA | not available | `NativeDecodeSession` rejects CUDA because `onnx-runtime-session` still instantiates only the CPU EP |
+| nxrt native CUDA | not available | `NativeDecodeSession` rejects CUDA because `nxrt-session` still instantiates only the CPU EP |
 
 Host: 2-socket Intel Xeon Platinum 8480C (96 cores visible), NVIDIA H200 present.
 Command:
@@ -62,8 +62,8 @@ separate blocker before this exact generated fixture can use `NativeDecodeSessio
 ## Prioritized real-decoder gaps
 
 Registry presence was checked directly in
-`onnx-runtime-ep-cpu/src/kernels/mod.rs` and
-`onnx-runtime-ep-cuda/src/kernels/mod.rs`.
+`nxrt-ep-cpu/src/kernels/mod.rs` and
+`nxrt-ep-cuda/src/kernels/mod.rs`.
 
 1. **P0 — exported GQA/MHA operator compatibility.**
    `com.microsoft::GroupQueryAttention`, `MultiHeadAttention`, and `QAttention`

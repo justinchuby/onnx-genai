@@ -2,7 +2,7 @@
 //! This token belongs to one read/install operation, never to an old capture.
 use crate::{ProcessorAllocationScope, ProcessorArray, ProcessorElement};
 use anyhow::Context as _;
-use onnx_runtime_session::{HostElement, OwnedHostArray, PendingHostTensor, Tensor};
+use nxrt_session::{HostElement, OwnedHostArray, PendingHostTensor, Tensor};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -208,10 +208,10 @@ impl<T: sealed::Backing + std::fmt::Debug> std::fmt::Debug for NativeFilePayload
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onnx_runtime_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
-    use onnx_runtime_memory_api::DeviceKey;
-    use onnx_runtime_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
-    use onnx_runtime_session::HostTensorAllocator;
+    use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    use nxrt_session::HostTensorAllocator;
 
     fn context() -> anyhow::Result<(
         CpuBufferMemory,

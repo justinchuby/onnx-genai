@@ -60,8 +60,8 @@ mod wavtokenizer;
 use crate::models::dense as model;
 pub use crate::models::hybrid_causal::{HybridExportExtras, MAX_VERIFY_TRAJECTORY_STEPS};
 use crate::{MobiusError, Result};
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{AdmittedGgufGroup, GgufIndex, GgufMetadataValue};
+use nxrt_ir::DataType;
+use nxrt_loader::{AdmittedGgufGroup, GgufIndex, GgufMetadataValue};
 
 /// Coarse construction guards. No per-node credit or mutable budget owner.
 #[derive(Clone, Copy, Debug)]
@@ -172,7 +172,7 @@ pub fn build(group: &AdmittedGgufGroup<'_>, options: BuildOptions) -> Result<Bui
 /// Structural graph inspection only, not executable source-value admission.
 /// The graph remains editable IR; canonical Engine execution uses resolve(group).
 pub struct HeaderInspection {
-    graph: onnx_runtime_ir::Graph,
+    graph: nxrt_ir::Graph,
     decoder: nxrt_metadata::DecoderAbi,
     source_bindings: Vec<crate::component::TensorBinding>,
     input_vocab: usize,
@@ -188,11 +188,11 @@ pub struct UnvalidatedSourceValue {
     pub elements: usize,
 }
 impl HeaderInspection {
-    pub fn graph(&self) -> &onnx_runtime_ir::Graph {
+    pub fn graph(&self) -> &nxrt_ir::Graph {
         &self.graph
     }
     /// Explicit header-only IR rewriting; this does not admit source values.
-    pub fn graph_mut(&mut self) -> &mut onnx_runtime_ir::Graph {
+    pub fn graph_mut(&mut self) -> &mut nxrt_ir::Graph {
         &mut self.graph
     }
     pub fn decoder_abi(&self) -> &nxrt_metadata::DecoderAbi {
@@ -350,13 +350,13 @@ impl ResolvedDecoder {
             built.graph.name = self.graph_name.clone();
         }
         if !self.model_metadata_props.is_empty() {
-            let mut props: Vec<onnx_runtime_ir::onnx::StringStringEntryProto> =
+            let mut props: Vec<nxrt_ir::onnx::StringStringEntryProto> =
                 built.graph.model_metadata_props.iter().cloned().collect();
             for (key, value) in &self.model_metadata_props {
                 if let Some(existing) = props.iter_mut().find(|entry| entry.key == *key) {
                     existing.value = value.clone();
                 } else {
-                    props.push(onnx_runtime_ir::onnx::StringStringEntryProto {
+                    props.push(nxrt_ir::onnx::StringStringEntryProto {
                         key: key.clone(),
                         value: value.clone(),
                     });
@@ -422,18 +422,18 @@ impl ResolvedDecoder {
         Ok(built)
     }
 
-    fn stamp_graph_metadata(&self, graph: &mut onnx_runtime_ir::Graph) {
+    fn stamp_graph_metadata(&self, graph: &mut nxrt_ir::Graph) {
         if !self.graph_name.is_empty() {
             graph.name = self.graph_name.clone();
         }
         if !self.model_metadata_props.is_empty() {
-            let mut props: Vec<onnx_runtime_ir::onnx::StringStringEntryProto> =
+            let mut props: Vec<nxrt_ir::onnx::StringStringEntryProto> =
                 graph.model_metadata_props.iter().cloned().collect();
             for (key, value) in &self.model_metadata_props {
                 if let Some(existing) = props.iter_mut().find(|entry| entry.key == *key) {
                     existing.value = value.clone();
                 } else {
-                    props.push(onnx_runtime_ir::onnx::StringStringEntryProto {
+                    props.push(nxrt_ir::onnx::StringStringEntryProto {
                         key: key.clone(),
                         value: value.clone(),
                     });
@@ -712,13 +712,13 @@ impl ResolvedDecoder {
             built.graph.name = self.graph_name.clone();
         }
         if !self.model_metadata_props.is_empty() {
-            let mut props: Vec<onnx_runtime_ir::onnx::StringStringEntryProto> =
+            let mut props: Vec<nxrt_ir::onnx::StringStringEntryProto> =
                 built.graph.model_metadata_props.iter().cloned().collect();
             for (key, value) in &self.model_metadata_props {
                 if let Some(existing) = props.iter_mut().find(|entry| entry.key == *key) {
                     existing.value = value.clone();
                 } else {
-                    props.push(onnx_runtime_ir::onnx::StringStringEntryProto {
+                    props.push(nxrt_ir::onnx::StringStringEntryProto {
                         key: key.clone(),
                         value: value.clone(),
                     });

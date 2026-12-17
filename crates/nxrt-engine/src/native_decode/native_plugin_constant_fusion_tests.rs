@@ -4,11 +4,11 @@
 use std::{path::PathBuf, sync::Arc};
 
 use anyhow::Context;
-use onnx_runtime_ep_api::ExecutionProvider;
-use onnx_runtime_ir::{
+use nxrt_ep_api::ExecutionProvider;
+use nxrt_ir::{
     Attribute, DataType, Graph, Node, NodeId, TensorData, ValueId, WeightRef, static_shape,
 };
-use onnx_runtime_session::{InferenceSession, PluginExecutionProvider, Tensor};
+use nxrt_session::{InferenceSession, PluginExecutionProvider, Tensor};
 use prost::Message;
 
 const M: usize = 3;
@@ -96,7 +96,7 @@ fn native_session(
         0,
     )?;
     let cpu: Arc<dyn ExecutionProvider> = Arc::new(
-        onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(
+        nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(
             governor.cpu_memory_resources(Default::default()),
         )?,
     );
@@ -105,26 +105,25 @@ fn native_session(
         &library,
         Some(crate::NativePluginHostResources::Arenas(
             crate::NativePluginHostArenaCapacities {
-                weights: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
-                session_workspace: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
-                step_workspace: onnx_runtime_ep_api::CapacityRange::exact(8 << 20),
+                weights: nxrt_ep_api::CapacityRange::exact(8 << 20),
+                session_workspace: nxrt_ep_api::CapacityRange::exact(8 << 20),
+                step_workspace: nxrt_ep_api::CapacityRange::exact(8 << 20),
             },
         )),
     )?
     .context("explicit MLX arenas must publish a resource envelope")?;
     let plugin = Arc::new(PluginExecutionProvider::new(
-        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
+        nxrt_session::plugin_interop::NativePluginSpec::host(
             library,
             None,
             "mlx",
             "mlx",
             Default::default(),
-            onnx_runtime_session::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+            nxrt_session::plugin_interop::HostPluginPlacement::AllowCpuFallback,
         )?,
         Arc::clone(&cpu),
     )?);
-    let bytes = onnx_runtime_loader::encode_model_proto(&onnx_runtime_loader::Model::new(&graph))?
-        .encode_to_vec();
+    let bytes = nxrt_loader::encode_model_proto(&nxrt_loader::Model::new(&graph))?.encode_to_vec();
     let session = InferenceSession::builder()
         .model_bytes(bytes)
         .option("optimization", "none")
@@ -139,7 +138,7 @@ fn native_session(
                 .nodes()
                 .iter()
                 .all(|(_, node)| node.op_type == "NativePluginFused"
-                    && node.domain() == onnx_runtime_ir::RUNTIME_DOMAIN),
+                    && node.domain() == nxrt_ir::RUNTIME_DOMAIN),
         "the complete standard ONNX graph must be compiled by the actual plugin, without CPU fallback"
     );
     Ok((session, governor))

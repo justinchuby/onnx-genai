@@ -10,7 +10,7 @@ it names each concrete linearization point in code.
 
 ## Module layout
 
-### Deliverable A — `crates/onnx-runtime-protocol-trace` (new crate, `publish = false`)
+### Deliverable A — `crates/nxrt-protocol-trace` (new crate, `publish = false`)
 
 Protocol-agnostic. Reused by future distributed-runtime slices (Communicator
 `BufferOwnership` / `CollectiveOrdering`) without a revision bump.

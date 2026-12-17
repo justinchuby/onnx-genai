@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use onnx_runtime_ir::{Attribute, DataType, Graph, Node, NodeId, TensorData};
+use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, TensorData};
 use onnx_std::Model;
 
 fn tensor_f32(shape: Vec<usize>, values: &[f32]) -> TensorData {
@@ -29,8 +29,8 @@ fn insert_node(
     graph: &mut Graph,
     domain: &str,
     op_type: &str,
-    inputs: Vec<onnx_runtime_ir::ValueId>,
-    outputs: Vec<onnx_runtime_ir::ValueId>,
+    inputs: Vec<nxrt_ir::ValueId>,
+    outputs: Vec<nxrt_ir::ValueId>,
     attributes: &[(&str, Attribute)],
 ) {
     let mut node = Node::new(

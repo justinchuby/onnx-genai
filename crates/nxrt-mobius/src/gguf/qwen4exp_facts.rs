@@ -1,8 +1,8 @@
 //! Inspected GGUF facts/roles only. This is not a registered executable model.
 //! Source: llama.cpp230c2d5 qwen4exp.cpp / conversion/qwen4exp.py + qwen.py.
 use crate::{MobiusError, Result, component::TensorBinding};
-use onnx_runtime_ir::DataType;
-use onnx_runtime_loader::{GgufIndex, GgufMetadataValue as M};
+use nxrt_ir::DataType;
+use nxrt_loader::{GgufIndex, GgufMetadataValue as M};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,

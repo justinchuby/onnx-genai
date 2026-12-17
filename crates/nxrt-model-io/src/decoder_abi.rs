@@ -1,6 +1,6 @@
 //! Decoder ABI derived from the actual declared ONNX graph interface.
 use crate::{ModelIoError, Result};
-use onnx_runtime_ir::graph_io::{GraphTensorInfo, ModelGraphInfo};
+use nxrt_ir::graph_io::{GraphTensorInfo, ModelGraphInfo};
 use std::collections::{BTreeMap, BTreeSet};
 
 struct DecoderStateMetadata {

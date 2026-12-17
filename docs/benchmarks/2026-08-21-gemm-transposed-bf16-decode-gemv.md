@@ -38,7 +38,7 @@ backend.
 
 ## Measurement
 
-`crates/onnx-runtime-ep-cpu/benches/half_decode_gemv_ab.rs`, the production A/B
+`crates/nxrt-ep-cpu/benches/half_decode_gemv_ab.rs`, the production A/B
 harness, extended with `PROBE_OP=gemm_transb` — a `Gemm` node carrying
 `transB = 1` against an `[N, K]` weight. **The transposed route had no benchmark
 row before this**, which is exactly how a `bf16` decode sat on the portable path
@@ -141,7 +141,7 @@ attempt was made here to establish what the L3 ceiling actually is.
 ## Reproduce
 
 ```bash
-cargo build --release -p onnx-runtime-ep-cpu --bench half_decode_gemv_ab
+cargo build --release -p nxrt-ep-cpu --bench half_decode_gemv_ab
 BIN=$(ls -t target/release/deps/half_decode_gemv_ab-* | grep -v '\.d$' | head -1)
 RAYON_NUM_THREADS=8 PROBE_OP=gemm_transb PROBE_SHAPE=full $BIN                        # after
 RAYON_NUM_THREADS=8 ONNX_GENAI_CPU_MM_HALF_GEMV=0 PROBE_OP=gemm_transb PROBE_SHAPE=full $BIN  # before

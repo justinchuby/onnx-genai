@@ -28,7 +28,7 @@ Run on an Apple GPU with a resource-enabled production MLX plugin:
 ```sh
 NXRT_MLX_PLUGIN_PATH=/absolute/path/libonnxruntime_mlx_ep.dylib \
 ONNXRUNTIME_EP_MLX_TRACE=/absolute/path/fresh-trace.json \
-cargo test --release -p onnx-runtime-session --no-default-features \
+cargo test --release -p nxrt-session --no-default-features \
   --features cuda-13000 --lib \
   executor::native_graph_tests::mlx_whole_packed_moe_matches_unfused_reference \
   -- --ignored --exact --nocapture

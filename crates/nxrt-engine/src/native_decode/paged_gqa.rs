@@ -25,7 +25,7 @@
 //!   [`sdpa_decode_row_accessor`], with **no** per-step concat into a fresh
 //!   present buffer and **no** output copy. Because that accessor runs the exact
 //!   same `dot`/`scale`/`softcap`/f64-softmax/`axpy` sequence as the contiguous
-//!   [`onnx_runtime_ep_cpu::kernels::sdpa::sdpa_decode_row`], the output is
+//!   [`nxrt_ep_cpu::kernels::sdpa::sdpa_decode_row`], the output is
 //!   **bit-for-bit identical** to the Tier A fresh-present path for identical
 //!   inputs.
 //!
@@ -36,9 +36,9 @@
 //! identify its absolute positions; pinned sinks and CUDA are not admitted.
 
 use anyhow::{Context, Result};
+use nxrt_ep_cpu::kernels::sdpa::{SoftmaxExp, sdpa_decode_row, sdpa_decode_row_accessor};
+use nxrt_ir::{Graph, NodeId, ValueId};
 use nxrt_kv::{KvCacheOps, KvKind, LayerKv, PagedKvCache, SequenceId};
-use onnx_runtime_ep_cpu::kernels::sdpa::{SoftmaxExp, sdpa_decode_row, sdpa_decode_row_accessor};
-use onnx_runtime_ir::{Graph, NodeId, ValueId};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) struct CompactGqaBinding {
@@ -184,13 +184,13 @@ impl CompactGqaBinding {
 
     fn lower_layer(
         graph: &mut Graph,
-        node: &onnx_runtime_ir::Node,
+        node: &nxrt_ir::Node,
         abi: &nxrt_metadata::DecoderAbi,
         pairs: &std::collections::HashMap<String, String>,
         index: usize,
-        forward_rows: onnx_runtime_ir::Dim,
+        forward_rows: nxrt_ir::Dim,
     ) -> Result<bool> {
-        use onnx_runtime_ir::{DataType, Dim};
+        use nxrt_ir::{DataType, Dim};
         if node.has_runtime_artifact()
             || !node.overload.is_empty()
             || node.inputs().iter().skip(7).any(Option::is_some)
@@ -360,24 +360,24 @@ impl RetainedRows {
 }
 
 pub(super) fn stage_compact_host_rows(
-    allocator: &onnx_runtime_session::HostTensorAllocator,
-    previous: &onnx_runtime_session::Tensor,
-    candidate: &onnx_runtime_session::Tensor,
+    allocator: &nxrt_session::HostTensorAllocator,
+    previous: &nxrt_session::Tensor,
+    candidate: &nxrt_session::Tensor,
     max_rows: usize,
-) -> Result<onnx_runtime_session::Tensor> {
+) -> Result<nxrt_session::Tensor> {
     let rows = previous.shape.get(2).copied().unwrap_or(0);
     stage_retained_host_rows(allocator, previous, candidate, rows, 0, max_rows)
 }
 
 fn stage_retained_host_rows(
-    allocator: &onnx_runtime_session::HostTensorAllocator,
-    previous: &onnx_runtime_session::Tensor,
-    candidate: &onnx_runtime_session::Tensor,
+    allocator: &nxrt_session::HostTensorAllocator,
+    previous: &nxrt_session::Tensor,
+    candidate: &nxrt_session::Tensor,
     cursor: usize,
     prefix: usize,
     tail: usize,
-) -> Result<onnx_runtime_session::Tensor> {
-    use onnx_runtime_ir::DataType;
+) -> Result<nxrt_session::Tensor> {
+    use nxrt_ir::DataType;
     let &[1, heads, rows, width] = previous.shape.as_slice() else {
         anyhow::bail!(
             "compact GQA retained K/V must have shape [1, heads, rows, width]; restore a matching Host checkpoint"
@@ -1047,11 +1047,11 @@ mod tests {
 
     #[test]
     fn compact_gqa_ports_must_be_exclusively_owned_by_the_state_binder() -> Result<()> {
-        use onnx_runtime_ir::{DataType, Node};
+        use nxrt_ir::{DataType, Node};
 
         let mut graph = Graph::new();
         let [q, k, v, pk, pv, nk, nv, y, extra] = std::array::from_fn(|_| {
-            graph.create_value(DataType::Float32, vec![onnx_runtime_ir::Dim::Static(1); 4])
+            graph.create_value(DataType::Float32, vec![nxrt_ir::Dim::Static(1); 4])
         });
         let positions = [
             graph.create_value(DataType::Int64, vec![]),
@@ -1106,7 +1106,7 @@ mod tests {
     }
 
     fn compact_gqa_fixture() -> (Graph, nxrt_metadata::DecoderAbi, NodeId, [ValueId; 10]) {
-        use onnx_runtime_ir::{Attribute, DataType, Dim, Node};
+        use nxrt_ir::{Attribute, DataType, Dim, Node};
 
         let mut graph = Graph::new();
         let io = [
@@ -1213,8 +1213,8 @@ mod tests {
 
     #[test]
     fn compact_gqa_executes_absolute_window_and_rejects_missing_rows() -> Result<()> {
-        use onnx_runtime_ir::{DataType, Dim};
-        use onnx_runtime_session::{InferenceSession, Tensor};
+        use nxrt_ir::{DataType, Dim};
+        use nxrt_session::{InferenceSession, Tensor};
         let (graph, abi, attention, values) = compact_gqa_fixture();
         let mut dense_abi = abi.clone();
         dense_abi.state_groups.clear();
@@ -1405,10 +1405,10 @@ mod tests {
     fn two_layer_fixture() -> (
         Graph,
         nxrt_metadata::DecoderAbi,
-        [onnx_runtime_ir::NodeId; 2],
-        [onnx_runtime_ir::ValueId; 4],
+        [nxrt_ir::NodeId; 2],
+        [nxrt_ir::ValueId; 4],
     ) {
-        use onnx_runtime_ir::Attribute;
+        use nxrt_ir::Attribute;
 
         let (mut graph, mut abi, first_node, [_, k, v, pk, pv, lengths, total, y, ck, cv]) =
             compact_gqa_fixture();
@@ -1468,7 +1468,7 @@ mod tests {
             NativeDecodeSession, PendingPastMap,
             sequence_state::{MaterializedPosition, SequenceState},
         };
-        use onnx_runtime_session::{InferenceSession, Tensor};
+        use nxrt_session::{InferenceSession, Tensor};
 
         let (graph, abi, _, [pk, pk2, _, _]) = two_layer_fixture();
         let mut crossed_abi = abi.clone();
@@ -1571,9 +1571,9 @@ mod tests {
             NativeDecodeSession,
             sequence_state::{MaterializedPosition, SequenceState},
         };
+        use nxrt_ir::{DataType, Dim};
         use nxrt_metadata::StateKind;
-        use onnx_runtime_ir::{DataType, Dim};
-        use onnx_runtime_session::{InferenceSession, Tensor};
+        use nxrt_session::{InferenceSession, Tensor};
 
         let (mut graph, mut abi, [local, global], [pk, pk2, lengths, total]) = two_layer_fixture();
         abi.state_groups[1].kind = StateKind::FullAttention;
@@ -1675,8 +1675,8 @@ mod tests {
 
     #[test]
     fn prefix_window_native_restore_matches_dense_and_refuses_exposed_history() -> Result<()> {
+        use nxrt_ir::{Attribute, DataType};
         use nxrt_mobius::builder::{GraphBuilder, Input, Limits};
-        use onnx_runtime_ir::{Attribute, DataType};
         let (_, mut abi, _, _) = compact_gqa_fixture();
         abi.position_ids_input = Some("positions".into());
         abi.state_pairs = Some(vec![nxrt_metadata::LoopStatePair {
@@ -1779,7 +1779,7 @@ mod tests {
             NativeDecodeSession,
             sequence_state::{MaterializedPosition, SequenceState},
         };
-        use onnx_runtime_session::{InferenceSession, Tensor};
+        use nxrt_session::{InferenceSession, Tensor};
         let session = |g| {
             InferenceSession::builder()
                 .model_graph_with_keyed_weights(g, vec![])
@@ -1870,7 +1870,7 @@ mod tests {
 
     #[test]
     fn pinned_host_rollover_replays_exact_cut_across_overlap_and_eviction() -> Result<()> {
-        use onnx_runtime_session::{InferenceSession, Tensor};
+        use nxrt_session::{InferenceSession, Tensor};
         let (graph, abi, _, _) = compact_gqa_fixture();
         let graph = CompactGqaBinding::lower_admitted_compact_gqa(&graph, &abi)?
             .context("allocator fixture was not admitted")?;

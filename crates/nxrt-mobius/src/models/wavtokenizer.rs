@@ -9,7 +9,7 @@ use crate::{
     component::{LinearWeights, TensorBinding},
     nn::{Activation, LayerNorm, Linear, read_parameter, read_parameter_rows},
 };
-use onnx_runtime_ir::{Attribute, DataType, Graph};
+use nxrt_ir::{Attribute, DataType, Graph};
 use std::collections::BTreeMap;
 
 fn bad(detail: impl std::fmt::Display) -> MobiusError {

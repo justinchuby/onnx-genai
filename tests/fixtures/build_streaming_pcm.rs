@@ -93,7 +93,7 @@ graph {{
     use nxrt_model_io::GraphIo as _;
     let io = nxrt_model_io::graph_io_from_model_path(
         &root.join("model.onnx.textproto"),
-        &onnx_runtime_loader::OnnxLoadLimits::default(),
+        &nxrt_loader::OnnxLoadLimits::default(),
     )
     .unwrap();
     let key = io

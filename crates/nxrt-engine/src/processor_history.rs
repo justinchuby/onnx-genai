@@ -174,8 +174,8 @@ mod tests {
     #[test]
     fn managed_history_unpublished_replacements_restore_physical_baseline_and_retry_without_trimming()
     -> anyhow::Result<()> {
-        use onnx_runtime_memory_api::{DeviceKey, Tier};
-        use onnx_runtime_memory_governor::{
+        use nxrt_memory_api::{DeviceKey, Tier};
+        use nxrt_memory_governor::{
             LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
         };
         use std::sync::Arc;
@@ -186,25 +186,24 @@ mod tests {
             4096,
             0,
         )));
-        let memory = onnx_runtime_ep_cpu::CpuBufferMemory::governed(&manager, books.clone())?;
+        let memory = nxrt_ep_cpu::CpuBufferMemory::governed(&manager, books.clone())?;
         let cpu = Arc::new(
-            onnx_runtime_ep_cpu::CpuExecutionProvider::initialized_with_resources(
-                onnx_runtime_ep_cpu::CpuMemoryResources::default()
-                    .with_buffer_memory(memory.clone())?,
+            nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(
+                nxrt_ep_cpu::CpuMemoryResources::default().with_buffer_memory(memory.clone())?,
             )?,
         );
-        let mut graph = onnx_runtime_ir::Graph::new();
+        let mut graph = nxrt_ir::Graph::new();
         graph.set_opset_import(String::new(), 17);
         let input = graph.create_named_value(
             "input",
-            onnx_runtime_ir::DataType::Uint8,
-            onnx_runtime_ir::static_shape([0]),
+            nxrt_ir::DataType::Uint8,
+            nxrt_ir::static_shape([0]),
         );
         graph.add_input(input);
         graph.add_output(input);
-        let session = onnx_runtime_session::InferenceSession::from_graph_with_provider(
+        let session = nxrt_session::InferenceSession::from_graph_with_provider(
             graph,
-            Arc::new(onnx_runtime_loader::WeightStore::new()),
+            Arc::new(nxrt_loader::WeightStore::new()),
             std::path::Path::new("."),
             cpu,
             None,
