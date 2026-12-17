@@ -87,6 +87,24 @@ pub struct SpaceDepth {
 }
 
 impl SpaceDepth {
+    /// Construct a `SpaceToDepth` DCR configuration directly (used by the ORT
+    /// plugin `SpaceToDepth-13` contract that ignores any `mode` attribute while
+    /// sharing the exact `i64` ONNX shape validation of [`SpaceDepth::output_shape`]).
+    pub fn space_to_depth_dcr(block: i64) -> Result<Self, String> {
+        if block <= 0 {
+            return Err("attribute 'blocksize' must be a positive integer".to_string());
+        }
+        let area = block.checked_mul(block).ok_or_else(|| {
+            format!("blocksize squared overflows for {block}; use a smaller blocksize")
+        })?;
+        Ok(Self {
+            direction: Direction::SpaceToDepth,
+            order: Order::Dcr,
+            block,
+            area,
+        })
+    }
+
     pub fn parse(node: &Node, opset: u64) -> Result<Self, String> {
         let direction = Direction::from_node(node)
             .ok_or_else(|| format!("unexpected operator {}", node.op_type))?;
