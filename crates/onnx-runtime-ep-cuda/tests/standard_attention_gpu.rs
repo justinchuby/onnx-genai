@@ -2478,3 +2478,148 @@ fn standard_attention_qk_matmul_output_modes_match_reference() {
         }
     }
 }
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
+fn standard_attention_flash_prefill_d128_and_d256_tail_cta_matches_reference() {
+    // Exercises both `attention_flash_prefill_d128` (head_dim <= 128) and
+    // `attention_flash_prefill_d256` (128 < head_dim <= 256) with non-tile-aligned
+    // `q_seq` (65 and 33 -> partial BR=8 & BC=16 tail tiles), GQA, causal masking,
+    // softcap, and non-zero past KV cache.
+    for (b, hq, hkv, past_seq, q_seq, d, softcap) in [
+        (1usize, 4usize, 2usize, 17usize, 65usize, 128usize, 30.0f32),
+        (1usize, 2usize, 1usize, 9usize, 33usize, 256usize, 0.0f32),
+    ] {
+        let total = past_seq + q_seq;
+        let q = conformance_values(b * hq * q_seq * d, d + 1);
+        let past_k = conformance_values(b * hkv * past_seq * d, d + 2);
+        let past_v = conformance_values(b * hkv * past_seq * d, d + 3);
+        let cur_k = conformance_values(b * hkv * q_seq * d, d + 4);
+        let cur_v = conformance_values(b * hkv * q_seq * d, d + 5);
+
+        let concat = |past: &[f32], cur: &[f32]| -> Vec<f32> {
+            let mut out = vec![0.0f32; b * hkv * total * d];
+            for bi in 0..b {
+                for hi in 0..hkv {
+                    for t in 0..past_seq {
+                        let dst = ((bi * hkv + hi) * total + t) * d;
+                        let src = ((bi * hkv + hi) * past_seq + t) * d;
+                        out[dst..dst + d].copy_from_slice(&past[src..src + d]);
+                    }
+                    for t in 0..q_seq {
+                        let dst = ((bi * hkv + hi) * total + past_seq + t) * d;
+                        let src = ((bi * hkv + hi) * q_seq + t) * d;
+                        out[dst..dst + d].copy_from_slice(&cur[src..src + d]);
+                    }
+                }
+            }
+            out
+        };
+        let present_k_ref = concat(&past_k, &cur_k);
+        let present_v_ref = concat(&past_v, &cur_v);
+        let (y_ref, _) = sdpa_ref(
+            &RefCase {
+                q: &q,
+                key: &present_k_ref,
+                value: &present_v_ref,
+                batch: b,
+                q_heads: hq,
+                q_seq,
+                kv_heads: hkv,
+                total_seq: total,
+                head_size: d,
+                v_head_size: d,
+                mask: RefMask::None,
+                is_causal: true,
+                offset: past_seq as i64,
+                scale: None,
+                softcap,
+            },
+            -1,
+        );
+        let inputs = vec![
+            Some(tensor(DataType::Float32, &[b, hq, q_seq, d], &q)),
+            Some(tensor(DataType::Float32, &[b, hkv, q_seq, d], &cur_k)),
+            Some(tensor(DataType::Float32, &[b, hkv, q_seq, d], &cur_v)),
+            None,
+            Some(tensor(DataType::Float32, &[b, hkv, past_seq, d], &past_k)),
+            Some(tensor(DataType::Float32, &[b, hkv, past_seq, d], &past_v)),
+        ];
+        let mut attrs = vec![("is_causal", Attribute::Int(1))];
+        if softcap > 0.0 {
+            attrs.push(("softcap", Attribute::Float(softcap)));
+        }
+        let out = run_opt(
+            "Attention",
+            23,
+            &inputs,
+            &[
+                (DataType::Float32, vec![b, hq, q_seq, d]),
+                (DataType::Float32, vec![b, hkv, total, d]),
+                (DataType::Float32, vec![b, hkv, total, d]),
+            ],
+            &attrs,
+        );
+        let y = f32s(&out[0]);
+        assert!(
+            y.iter().all(|v| v.is_finite()),
+            "d={d} Flash prefill produced non-finite output"
+        );
+        assert_close(&y, &y_ref);
+        assert_close(&f32s(&out[1]), &present_k_ref);
+        assert_close(&f32s(&out[2]), &present_v_ref);
+    }
+
+    // Regression: multi-tile FLT_MAX accumulation (tile 1 has 10 active FLT_MAX
+    // values + 6 masked keys, tile 2 has 16 zeros -> true answer is 10/26 * FLT_MAX)
+    // must remain finite and match the exact un-tiled reference, and a NaN
+    // additive mask logit must propagate NaN rather than being silently masked.
+    {
+        let (b, h, q_seq, kv_seq, d) = (1usize, 1usize, 16usize, 32usize, 64usize);
+        let q = vec![0.0f32; b * h * q_seq * d];
+        let k = vec![0.0f32; b * h * kv_seq * d];
+        let mut v = vec![0.0f32; b * h * kv_seq * d];
+        for t in 0..10 {
+            for c in 0..d {
+                v[t * d + c] = f32::MAX;
+            }
+        }
+        let mut mask = vec![0.0f32; q_seq * kv_seq];
+        // Row 0: mask out keys 10..16 so tile 1 sums 10 FLT_MAX terms before tile 2 dilutes.
+        for t in 10..16 {
+            mask[t] = f32::NEG_INFINITY;
+        }
+        // Row 1: inject NaN logit at key 0 with finite logit at key 1 -> must output NaN.
+        mask[kv_seq] = f32::NAN;
+        let inputs = [
+            tensor(DataType::Float32, &[b, h, q_seq, d], &q),
+            tensor(DataType::Float32, &[b, h, kv_seq, d], &k),
+            tensor(DataType::Float32, &[b, h, kv_seq, d], &v),
+            tensor(DataType::Float32, &[1, 1, q_seq, kv_seq], &mask),
+        ];
+        let out = run(
+            "Attention",
+            23,
+            &inputs,
+            &[(DataType::Float32, vec![b, h, q_seq, d])],
+            &[],
+        );
+        let y = f32s(&out[0]);
+        let expected_row0 = (10.0f64 / 26.0f64 * f32::MAX as f64) as f32;
+        for c in 0..d {
+            let val = y[c];
+            assert!(
+                val.is_finite() && (val - expected_row0).abs() <= expected_row0 * 1e-5,
+                "multi-tile FLT_MAX Flash prefill failed at col {c}: got {val}, expected {expected_row0}"
+            );
+            assert!(
+                y[d + c].is_nan(),
+                "NaN additive mask logit must propagate NaN at row 1 col {c}, got {}",
+                y[d + c]
+            );
+        }
+    }
+}

@@ -932,8 +932,10 @@ fn block_quantized_fast_dispatch_branches_and_chunked_cublaslt_prefill() {
         ("gguf:q6_k", 64, 512, 96, true),
         ("gguf:q8_0", 33, 256, 65, true),
         ("gguf:iq4_xs", 17, 512, 64, false),
+        ("mxfp4", 17, 512, 64, true),
         ("iq2_xxs", 17, 512, 48, true),
         ("gguf:q4_k", 9, 4096, 1537, true),
+        ("gguf:q4_k", 17, 4096, 2113, true),
     ];
     for (format, m, k, n, with_bias) in cases {
         let (qk, block_bytes) = format_info(format);
@@ -1077,6 +1079,165 @@ fn block_quantized_generic_prefill_warms_capture_route_on_fresh_runtime() {
         .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
         .collect();
     assert_close(&replay_out, &expected);
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
+fn block_quantized_prefill_preserves_fp32_range_and_handles_unaligned_bias() {
+    let ep = require_cuda();
+
+    // 1) Regression: float32 BlockQuantizedMatMul prefill must not silently
+    // narrow weights or activations to FP16 (Q8_0 scale=1024, q=127 -> 130048
+    // exceeds FP16 max 65504 and must match exact FP32 CPU reference).
+    {
+        let (m, k, n) = (16usize, 32usize, 16usize);
+        let (qk, block_bytes) = format_info("q8_0");
+        let packed_shape = [n, k.div_ceil(qk), block_bytes];
+        let mut packed = vec![0u8; n * block_bytes];
+        let scale_bytes = half::f16::from_f32(1024.0).to_le_bytes();
+        for block in packed.chunks_exact_mut(block_bytes) {
+            block[..2].copy_from_slice(&scale_bytes);
+            block[2..].fill(127u8);
+        }
+        let activations: Vec<f32> = (0..m * k)
+            .map(|i| if i % k == 0 { 1.0 } else { 0.0 })
+            .collect();
+        let inputs = [
+            HostTensor::f32(&[m, k], &activations),
+            HostTensor::u8(&packed_shape, &packed),
+        ];
+        let (graph, node) = model_node("q8_0", &[m, k], &packed_shape, &[m, n], k, n, false);
+        let expected = run_cpu(&graph, node, &inputs, &[m, n]);
+        assert_eq!(expected[0], 130_048.0f32);
+        let actual = run_gpu_with_workspace(&ep, &graph, node, &inputs, &[m, n]).unwrap();
+        assert_close(&actual, &expected);
+    }
+
+    // 2) Regression: reusing a kernel whose CachedPrefillPlan was planned on a
+    // 256-byte-aligned bias with a subsequent 4-byte-offset bias pointer must
+    // reject the cached plan via GemmExPlan::supports and succeed via fallback.
+    {
+        let runtime = ep.runtime();
+        let format = "gguf:q4_k";
+        let (m, k, n) = (16usize, 256usize, 64usize);
+        let (qk, block_bytes) = format_info(format);
+        let packed_shape = [n, k.div_ceil(qk), block_bytes];
+        let (activations, packed, bias) = random_gemm_case(format, m, k, n);
+        let host_inputs = [
+            HostTensor::f32(&[m, k], &activations),
+            HostTensor::u8(&packed_shape, &packed),
+            HostTensor::f32(&[n], &bias),
+        ];
+        let (graph, node) = model_node(format, &[m, k], &packed_shape, &[m, n], k, n, true);
+        let expected = run_cpu(&graph, node, &host_inputs, &[m, n]);
+
+        let model = Model::new(&graph);
+        let concrete_shapes: Vec<Vec<usize>> =
+            host_inputs.iter().map(|i| i.shape.clone()).collect();
+        let kernel = ep
+            .get_kernel(model.graph.node(node), &concrete_shapes, 1)
+            .unwrap();
+
+        let dev_a = ep.allocate(host_inputs[0].bytes.len(), 256).unwrap();
+        let dev_b = ep.allocate(host_inputs[1].bytes.len(), 256).unwrap();
+        // Allocate 1 extra f32 so bias can be placed either at offset 0 (256-byte aligned)
+        // or at offset +4 bytes (4-byte aligned, not 16-byte aligned).
+        let dev_bias = ep
+            .allocate((n + 1) * std::mem::size_of::<f32>(), 256)
+            .unwrap();
+        let mut dev_out = ep
+            .allocate(m * n * std::mem::size_of::<f32>(), 256)
+            .unwrap();
+        // SAFETY: each device allocation covers its respective host buffer.
+        unsafe {
+            runtime
+                .htod(&host_inputs[0].bytes, cuptr(dev_a.as_ptr()))
+                .unwrap();
+            runtime
+                .htod(&host_inputs[1].bytes, cuptr(dev_b.as_ptr()))
+                .unwrap();
+        }
+        let a_shape = [m, k];
+        let bias_shape = [n];
+        let s_a = compute_contiguous_strides(&a_shape).unwrap();
+        let s_b = compute_contiguous_strides(&packed_shape).unwrap();
+        let s_bias = compute_contiguous_strides(&bias_shape).unwrap();
+        let s_out = compute_contiguous_strides(&[m, n]).unwrap();
+        let nan_bytes: Vec<u8> = std::iter::repeat_n(f32::NAN.to_ne_bytes(), m * n)
+            .flatten()
+            .collect();
+        let mut workspace = None;
+
+        for byte_offset in [0usize, 4usize] {
+            // SAFETY: dev_bias has (n + 1) * 4 bytes, so offset 0 or 4 fits n f32s.
+            unsafe {
+                runtime
+                    .htod(
+                        &host_inputs[2].bytes,
+                        cuptr(dev_bias.as_ptr().add(byte_offset)),
+                    )
+                    .unwrap();
+                runtime.htod(&nan_bytes, cuptr(dev_out.as_ptr())).unwrap();
+            }
+            let views = [
+                TensorView::new(
+                    DevicePtr(dev_a.as_ptr()),
+                    DataType::Float32,
+                    &a_shape,
+                    &s_a,
+                    ep.device_id(),
+                ),
+                TensorView::new(
+                    DevicePtr(dev_b.as_ptr()),
+                    DataType::Uint8,
+                    &packed_shape,
+                    &s_b,
+                    ep.device_id(),
+                ),
+                TensorView::new(
+                    // SAFETY: byte_offset is 0 or 4 within dev_bias.
+                    DevicePtr(unsafe { dev_bias.as_ptr().add(byte_offset) }),
+                    DataType::Float32,
+                    &bias_shape,
+                    &s_bias,
+                    ep.device_id(),
+                ),
+            ];
+            let out_shape = [m, n];
+            let mut out_mut = [TensorMut::new(
+                DevicePtrMut(dev_out.as_mut_ptr()),
+                DataType::Float32,
+                &out_shape,
+                &s_out,
+                ep.device_id(),
+            )];
+            common::execute_kernel(&ep, kernel.as_ref(), &views, &mut out_mut, &mut workspace)
+                .unwrap();
+            let mut actual_bytes = vec![0u8; m * n * std::mem::size_of::<f32>()];
+            // SAFETY: dev_out covers actual_bytes.
+            unsafe {
+                runtime
+                    .dtoh(&mut actual_bytes, cuptr(dev_out.as_ptr()))
+                    .unwrap();
+            }
+            let actual: Vec<f32> = actual_bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            assert_close(&actual, &expected);
+        }
+
+        if let Some(ws) = workspace {
+            ep.deallocate_workspace(ws).unwrap();
+        }
+        ep.deallocate(dev_a).unwrap();
+        ep.deallocate(dev_b).unwrap();
+        ep.deallocate(dev_bias).unwrap();
+        ep.deallocate(dev_out).unwrap();
+    }
 }
 
 #[test]
