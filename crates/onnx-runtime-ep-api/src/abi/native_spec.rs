@@ -216,6 +216,12 @@ impl NativePluginSpec {
             .without_entries(&["ep.context_enable", "ep.context_file_path"]);
         if enable {
             options = options.with_entry("ep.context_enable", "1")?;
+            if options.get("ep.context_embed_mode").is_none() {
+                // Default disk-cache serialization to external binary sidecar
+                // mode (`0`) so large LLM contexts avoid the 2 GiB protobuf
+                // attribute limit and reload quickly.
+                options = options.with_entry("ep.context_embed_mode", "0")?;
+            }
             if let Some(path) = file_path {
                 options = options.with_entry("ep.context_file_path", &path.to_string_lossy())?;
             }

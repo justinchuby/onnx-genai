@@ -1134,10 +1134,19 @@ impl OptimizationPass for PluginFusionPass {
         };
         let allow_cpu_fallback = spec.profile().allows_cpu_fallback();
         let staged_partitions = matches!(spec.profile(), NativePluginProfile::StagedDevice(_));
-        let library = self
+        let base_library = self
             .identity
             .library()
             .map_err(|error| OptimizerError::Fusion(error.to_string()))?;
+        let overridden_library;
+        let library = if self.ep_context_override.is_some() {
+            overridden_library = base_library
+                .clone()
+                .with_session_config(spec.options().clone());
+            &overridden_library
+        } else {
+            base_library
+        };
         let cost_model = PluginFusionCostModel {
             plugin_device: spec.device_type(),
         };
