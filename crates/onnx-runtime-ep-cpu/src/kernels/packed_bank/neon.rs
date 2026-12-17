@@ -1961,12 +1961,184 @@ pub(super) unsafe fn project_q4_k_factored_fp16(
     }
 }
 
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn hsum_f32x4(v: float32x4_t) -> f32 {
+    #[cfg(not(miri))]
+    {
+        vaddvq_f32(v)
+    }
+    #[cfg(miri)]
+    {
+        (vgetq_lane_f32::<0>(v) + vgetq_lane_f32::<1>(v))
+            + (vgetq_lane_f32::<2>(v) + vgetq_lane_f32::<3>(v))
+    }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn project_mxfp4_neon_tile<const ROWS: usize>(
+    bank: &Bank<'_>,
+    first: usize,
+    row: usize,
+    blocks: usize,
+    row_stride: usize,
+    max_safe_exp: u8,
+    lut: int8x16_t,
+    mask_lo: uint8x16_t,
+    input: &[f32],
+    output: &mut [f32],
+) {
+    const QK: usize = 32;
+    const BB: usize = 17;
+    let data_ptr = bank.data.as_ptr();
+    let x_ptr = input.as_ptr();
+    let mut acc = [vdupq_n_f32(0.0); ROWS];
+    let mut fallback_mask = 0u32;
+    // SAFETY: `first + row + r` lies within the validated bank rows and
+    // `blocks * BB == row_stride` covers every accessed block byte.
+    unsafe {
+        let row_ptrs: [*const u8; ROWS] =
+            std::array::from_fn(|r| data_ptr.add((first + row + r) * row_stride));
+        for b in 0..blocks {
+            let xb = x_ptr.add(b * QK);
+            let x0 = vld1q_f32(xb);
+            let x1 = vld1q_f32(xb.add(4));
+            let x2 = vld1q_f32(xb.add(8));
+            let x3 = vld1q_f32(xb.add(12));
+            let x4 = vld1q_f32(xb.add(16));
+            let x5 = vld1q_f32(xb.add(20));
+            let x6 = vld1q_f32(xb.add(24));
+            let x7 = vld1q_f32(xb.add(28));
+            let boff = b * BB;
+            for r in 0..ROWS {
+                if (fallback_mask & (1 << r)) != 0 {
+                    continue;
+                }
+                let bp = row_ptrs[r].add(boff);
+                let exp = *bp;
+                if exp < 2 || exp > max_safe_exp {
+                    fallback_mask |= 1 << r;
+                    continue;
+                }
+                let raw = vld1q_u8(bp.add(1));
+                let lo_i8 = vqtbl1q_s8(lut, vandq_u8(raw, mask_lo));
+                let hi_i8 = vqtbl1q_s8(lut, vshrq_n_u8::<4>(raw));
+
+                let lo01 = vmovl_s8(vget_low_s8(lo_i8));
+                let lo23 = vmovl_high_s8(lo_i8);
+                let hi01 = vmovl_s8(vget_low_s8(hi_i8));
+                let hi23 = vmovl_high_s8(hi_i8);
+
+                let mut d0 = vmulq_f32(x0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo01))));
+                let mut d1 = vmulq_f32(x1, vcvtq_f32_s32(vmovl_high_s16(lo01)));
+                d0 = vfmaq_f32(d0, x2, vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo23))));
+                d1 = vfmaq_f32(d1, x3, vcvtq_f32_s32(vmovl_high_s16(lo23)));
+                d0 = vfmaq_f32(d0, x4, vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi01))));
+                d1 = vfmaq_f32(d1, x5, vcvtq_f32_s32(vmovl_high_s16(hi01)));
+                d0 = vfmaq_f32(d0, x6, vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi23))));
+                d1 = vfmaq_f32(d1, x7, vcvtq_f32_s32(vmovl_high_s16(hi23)));
+                let dot = vaddq_f32(d0, d1);
+                acc[r] = vfmaq_n_f32(acc[r], dot, super::e8m0_normal_half_scale(exp));
+            }
+        }
+        let mut scratch = [0.0f32; 256];
+        for r in 0..ROWS {
+            if (fallback_mask & (1 << r)) != 0 {
+                output[row + r] = bank.dot(first + row + r, input, &mut scratch);
+            } else {
+                let sum = hsum_f32x4(acc[r]);
+                output[row + r] = if sum.is_finite() {
+                    sum
+                } else {
+                    bank.dot(first + row + r, input, &mut scratch)
+                };
+            }
+        }
+    }
+}
+
+/// Direct AArch64 NEON `vqtbl1q_s8` LUT + `vfmaq_f32` MXFP4 projection
+/// sharing one 32-element activation load across 8 rows (plus 4-row remainder
+/// and canonical scalar tail). Any row hitting an extreme exponent (`exp < 2`
+/// or `exp > max_safe_exp`) or non-finite intermediate falls back cleanly to
+/// canonical `Bank::dot` for the whole row to preserve overflow/cancellation order.
+#[target_feature(enable = "neon")]
+unsafe fn project_mxfp4_neon(
+    bank: &Bank<'_>,
+    first: usize,
+    max_safe_exp: u8,
+    input: &[f32],
+    output: &mut [f32],
+) {
+    const QK: usize = 32;
+    const BB: usize = 17;
+    let blocks = bank.depth / QK;
+    let row_stride = blocks * BB;
+    // SAFETY: `E2M1_DOUBLED` has exactly 16 `i8` lanes.
+    let lut = unsafe { vld1q_s8(super::E2M1_DOUBLED.as_ptr()) };
+    let mask_lo = vdupq_n_u8(0x0f);
+
+    let mut row = 0usize;
+    while row + 8 <= output.len() {
+        unsafe {
+            project_mxfp4_neon_tile::<8>(
+                bank,
+                first,
+                row,
+                blocks,
+                row_stride,
+                max_safe_exp,
+                lut,
+                mask_lo,
+                input,
+                output,
+            );
+        }
+        row += 8;
+    }
+
+    while row + 4 <= output.len() {
+        unsafe {
+            project_mxfp4_neon_tile::<4>(
+                bank,
+                first,
+                row,
+                blocks,
+                row_stride,
+                max_safe_exp,
+                lut,
+                mask_lo,
+                input,
+                output,
+            );
+        }
+        row += 4;
+    }
+
+    let mut scratch = [0.0f32; 256];
+    for (offset, dst) in output[row..].iter_mut().enumerate() {
+        *dst = bank.dot(first + row + offset, input, &mut scratch);
+    }
+}
+
 /// # Safety
 /// NEON must be available. The bank and activation obey the original dot's
 /// validated geometry and live immutable backing contract, including <=256
 /// decoded values per block. Output is exclusive staging for complete rows.
 #[target_feature(enable = "neon")]
 pub(super) unsafe fn project(bank: &Bank<'_>, first: usize, input: &[f32], output: &mut [f32]) {
+    if bank.format == Some(Format::Mxfp4)
+        && bank.width == 32
+        && bank.block_bytes == 17
+        && let Some(max_safe_exp) = super::mxfp4_safe_max_exp(input)
+    {
+        // SAFETY: NEON is enabled, MXFP4 geometry is validated, and `max_safe_exp`
+        // bounds every admitted block strictly below scalar/SIMD overflow.
+        unsafe { project_mxfp4_neon(bank, first, max_safe_exp, input, output) };
+        return;
+    }
     if bank.format == Some(Format::Q4K) {
         // SAFETY: Q4K has validated width=256 and block_bytes=144.
         if std::arch::is_aarch64_feature_detected!("fp16") {
