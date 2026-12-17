@@ -17,9 +17,11 @@
 //!    constants to initializers; promotes mutated buffers and mutated parameters to paired
 //!    `(state_input, state_output)` graph ports where each `state_input` is **both** a graph
 //!    input and an ONNX IR >= 4 overridable initializer (`graph.ir_version = Some(14)`).
-//! 4. **ATen / Prims / SymOps Lowering** ([`ops`], [`builder`], [`promotion`]): Lowers Phase 1
-//!    PyTorch operators directly onto ONNX opset 29 with PyTorch dtype promotion semantics,
-//!    collecting all unsupported ops across the graph in one actionable diagnostic.
+//! 4. **ATen / Prims / SymOps Lowering** ([`ops`], [`builder`], [`promotion`]): Lowers
+//!    PyTorch operators directly onto ONNX opset 29 (and `pkg.torch.aten` opset 1 with portable
+//!    model-local `FunctionProto` fallbacks for matrix decompositions) with PyTorch dtype
+//!    promotion semantics, collecting all unsupported ops across the graph in one actionable
+//!    diagnostic.
 //! 5. **Shape Inference & Optimization**: Runs `onnx-runtime-shape-inference`
 //!    (`native_runtime_registry`, `MergePolicy::Permissive`) and optional `ConstantFolding` +
 //!    `DeadNodeElimination` via `onnx-runtime-optimizer`.

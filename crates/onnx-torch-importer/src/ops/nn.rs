@@ -489,7 +489,7 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
                 Ok(vec![out])
             } else {
                 Err(ctx.err(format!(
-                    "adaptive_avg_pool with non-unit output_size {out_size:?} is only supported for global (1x1) pooling in Phase 1"
+                    "adaptive_avg_pool with non-unit output_size {out_size:?} is only supported for global (1x1) pooling"
                 )))
             }
         }

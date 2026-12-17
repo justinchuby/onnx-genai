@@ -1,10 +1,11 @@
-//! Phase 2 pure-Rust unit & integration tests for `onnx-torch-importer`:
-//! - Higher-order ops (`cond` -> `If`, `while_loop` -> `Loop`, `scan` -> `Loop`, `invoke_subgraph`, `auto_functionalized[_v2]`)
+//! Pure-Rust unit & integration tests for `onnx-torch-importer` covering control flow, sequences,
+//! quantization, vision, recurrent networks, and residual opset-29 operators:
+//! - Higher-order ops (`cond` -> `If`, `while_loop` -> `Loop`, `scan` -> `Scan`, `invoke_subgraph`, `auto_functionalized[_v2]`)
 //! - Sequences (`SequenceType`, `SequenceConstruct`, `SequenceAt`, `SequenceLength`, `SequenceInsert`, `SequenceErase`, `SplitToSequence`, `ConcatFromSequence`, variadic `Split` fast path, `tensor_split`, `repeat_interleave.Tensor`)
-//! - Quantization (`quantized_decomposed.*`, `fake_quantize_*`, `torchao.*` blockwise `QuantizeLinear`/`DequantizeLinear`, `_weight_int8pack_mm`)
-//! - Vision (`GridSample`, `AffineGrid`, `Col2Im`/`im2col`, opset 29 `Resize` with `axes`/`antialias`/`cubic_coeff_a`, `DeformConv`, `RoiAlign`, `NonMaxSuppression`, `DepthToSpace(CRD)` & opset 28+ `SpaceToDepth(CRD)`)
-//! - Recurrent (`LSTM`, `GRU`, `RNN` with multi-layer, bidirectional, `batch_first`, biases)
-//! - Residual opset 29 native ops (`BitCast` for `view.dtype`/`signbit`/`nextafter`/`copysign`, `LogCumSumExp`, `com.microsoft::CDist`, `Unique`, `CenterCropPad`, `diag`/`diagonal`/`diag_embed`/`trace`, `bucketize`/`searchsorted`, `bincount`, `kthvalue`/`median`/`nanmedian`/`mode`, `hypot`, `heaviside`, `fmax`/`fmin`, `allclose(equal_nan=True)`, `bilinear`, `linalg_cross`)
+//! - Quantization (`quantized_decomposed.*`, `fake_quantize_*`, `torchao.*` blockwise `QuantizeLinear`/`DequantizeLinear`, `_weight_int8pack_mm`, packed `int4_weight_only` via standard `DequantizeLinear` + `MatMul`)
+//! - Vision (`GridSample`, `AffineGrid`, `Col2Im`/`im2col`, opset 29 `Resize` with `axes`/`antialias`/`exclude_outside`/`cubic_coeff_a`, `DeformConv`, `RoiAlign`, `NonMaxSuppression`, `DepthToSpace(CRD)` & opset 28+ `SpaceToDepth(CRD)`)
+//! - Recurrent (`LSTM`, `GRU`, `RNN` with multi-layer, bidirectional, `batch_first`, biases on CPU EP)
+//! - Residual opset 29 native ops (`BitCast` for `view.dtype`/`signbit`/`nextafter`/`copysign`, `LogCumSumExp`, standard ONNX `cdist`, `Unique`, `CenterCropPad`, `diag`/`diagonal`/`diag_embed`/`trace`, `bucketize`/`searchsorted`, `bincount`, exact `Int64` `TopK`/`kthvalue`/`median`/`nanmedian`/`mode`, `hypot`, `heaviside`, `fmax`/`fmin`, `allclose(equal_nan=True)`, `bilinear`, `linalg_cross`)
 
 use std::io::{Cursor, Write};
 
@@ -1045,28 +1046,91 @@ fn vision_opset29_ops_ir_and_execution() {
             && n.attr("axes").and_then(|a| a.as_ints()) == Some(&[2, 3])
     }));
 
-    // Also verify antialias=1 emission on `_upsample_bilinear2d_aa` at the IR/shape-inference level.
+    // Also verify antialiased bilinear & bicubic Resize (`antialias=1`, `exclude_outside=1`,
+    // `cubic_coeff_a=-0.5` for bicubic) end-to-end on CPU EP against exact PyTorch 2.15 outputs,
+    // and verify `antialias=true` + `align_corners=true` is rejected cleanly.
     let aa_pt2 = build_stateless_pt2(
-        &[("feat", 7, &[1, 1, 4, 4])],
-        &["resized_aa"],
-        json!([{
-            "target": "torch.ops.aten._upsample_bilinear2d_aa.default",
-            "inputs": [
-                {"name": "self", "arg": {"as_tensor": {"name": "feat"}}},
-                {"name": "output_size", "arg": {"as_ints": [2, 2]}},
-                {"name": "align_corners", "arg": {"as_bool": false}}
-            ],
-            "outputs": [{"as_tensor": {"name": "resized_aa"}}],
-            "name": "resize_aa"
-        }]),
-        vec![("resized_aa", 7, &[1, 1, 2, 2])],
+        &[("ramp6", 7, &[1, 1, 6, 6])],
+        &["aa_bi", "aa_bic"],
+        json!([
+            {
+                "target": "torch.ops.aten._upsample_bilinear2d_aa.default",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "ramp6"}}},
+                    {"name": "output_size", "arg": {"as_ints": [2, 2]}},
+                    {"name": "align_corners", "arg": {"as_bool": false}}
+                ],
+                "outputs": [{"as_tensor": {"name": "aa_bi"}}],
+                "name": "resize_aa_bi"
+            },
+            {
+                "target": "torch.ops.aten._upsample_bicubic2d_aa.default",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "ramp6"}}},
+                    {"name": "output_size", "arg": {"as_ints": [2, 2]}},
+                    {"name": "align_corners", "arg": {"as_bool": false}}
+                ],
+                "outputs": [{"as_tensor": {"name": "aa_bic"}}],
+                "name": "resize_aa_bic"
+            }
+        ]),
+        vec![("aa_bi", 7, &[1, 1, 2, 2]), ("aa_bic", 7, &[1, 1, 2, 2])],
     );
     let aa_imp = import_pt2_bytes(&aa_pt2, &ImportOptions::default()).unwrap();
     assert!(aa_imp.graph.nodes().iter().any(|(_, n)| {
         n.op_type == "Resize"
+            && n.attr("mode").and_then(|a| a.as_str()) == Some("linear")
             && n.attr("antialias").and_then(|a| a.as_int()) == Some(1)
+            && n.attr("exclude_outside").and_then(|a| a.as_int()) == Some(1)
             && n.attr("axes").and_then(|a| a.as_ints()) == Some(&[2, 3])
     }));
+    assert!(aa_imp.graph.nodes().iter().any(|(_, n)| {
+        n.op_type == "Resize"
+            && n.attr("mode").and_then(|a| a.as_str()) == Some("cubic")
+            && n.attr("antialias").and_then(|a| a.as_int()) == Some(1)
+            && n.attr("exclude_outside").and_then(|a| a.as_int()) == Some(1)
+            && n.attr("cubic_coeff_a").and_then(|a| a.as_float()) == Some(-0.5)
+    }));
+
+    // Antialiased upsample with `align_corners=true` must fail closed cleanly.
+    let aa_ac_pt2 = build_stateless_pt2(
+        &[("ramp6", 7, &[1, 1, 6, 6])],
+        &["aa_ac"],
+        json!([{
+            "target": "torch.ops.aten._upsample_bilinear2d_aa.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "ramp6"}}},
+                {"name": "output_size", "arg": {"as_ints": [2, 2]}},
+                {"name": "align_corners", "arg": {"as_bool": true}}
+            ],
+            "outputs": [{"as_tensor": {"name": "aa_ac"}}],
+            "name": "resize_aa_ac"
+        }]),
+        vec![("aa_ac", 7, &[1, 1, 2, 2])],
+    );
+    assert!(
+        import_pt2_bytes(&aa_ac_pt2, &ImportOptions::default()).is_err(),
+        "antialiased upsample with align_corners=true must be rejected cleanly"
+    );
+
+    #[cfg(feature = "session")]
+    {
+        let mut aa_sess = aa_imp
+            .into_session_builder()
+            .device(DevicePreference::Cpu)
+            .build()
+            .unwrap();
+        let ramp6: Vec<f32> = (1..=36).map(|i| i as f32).collect();
+        let ramp6_t = t_f32(&[1, 1, 6, 6], &ramp6);
+        let aa_outs = aa_sess.run(&[("ramp6", &ramp6_t)]).unwrap();
+        // Exact PyTorch 2.15 F.interpolate(ramp6, (2, 2), mode=..., align_corners=False, antialias=True):
+        assert_f32_close(&aa_outs[0].to_vec_f32(), &[9.75, 12.25, 24.75, 27.25], 1e-4);
+        assert_f32_close(
+            &aa_outs[1].to_vec_f32(),
+            &[8.921_053, 11.657_895, 25.342_106, 28.078_947],
+            1e-4,
+        );
+    }
 
     #[cfg(feature = "session")]
     {
@@ -1175,11 +1239,11 @@ fn vision_deform_conv2d_ir_and_execution() {
 }
 
 // ============================================================================
-// 5. Recurrent: RNN (CPU EP execution), LSTM & GRU (IR + shape inference + attributes)
+// 5. Recurrent: RNN, LSTM & GRU end-to-end CPU EP execution against PyTorch 2.15
 // ============================================================================
 
 #[test]
-fn recurrent_rnn_gru_and_lstm_lowering_and_rnn_execution() {
+fn recurrent_rnn_gru_and_lstm_lowering_and_execution() {
     // 5a. Bidirectional batch_first RNN_tanh -> executes end-to-end on CPU EP!
     let rnn_pt2 = build_stateless_pt2(
         &[
@@ -1256,20 +1320,20 @@ fn recurrent_rnn_gru_and_lstm_lowering_and_rnn_execution() {
         assert_f32_close(&outs[1].to_vec_f32(), &[0.0, t1, t1, 0.0], 1e-5);
     }
 
-    // 5b. LSTM (2-layer, batch_first, biases) -> native ONNX LSTM with validated IR & shapes
+    // 5b. LSTM (2-layer, batch_first, biases) -> native ONNX LSTM with CPU EP execution parity
     let lstm_pt2 = build_stateless_pt2(
         &[
-            ("x", 7, &[2, 3, 4]),
-            ("h0", 7, &[2, 2, 5]),
-            ("c0", 7, &[2, 2, 5]),
-            ("w_ih0", 7, &[20, 4]),
-            ("w_hh0", 7, &[20, 5]),
-            ("b_ih0", 7, &[20]),
-            ("b_hh0", 7, &[20]),
-            ("w_ih1", 7, &[20, 5]),
-            ("w_hh1", 7, &[20, 5]),
-            ("b_ih1", 7, &[20]),
-            ("b_hh1", 7, &[20]),
+            ("x", 7, &[1, 2, 2]),
+            ("h0", 7, &[2, 1, 2]),
+            ("c0", 7, &[2, 1, 2]),
+            ("w_ih0", 7, &[8, 2]),
+            ("w_hh0", 7, &[8, 2]),
+            ("b_ih0", 7, &[8]),
+            ("b_hh0", 7, &[8]),
+            ("w_ih1", 7, &[8, 2]),
+            ("w_hh1", 7, &[8, 2]),
+            ("b_ih1", 7, &[8]),
+            ("b_hh1", 7, &[8]),
         ],
         &["y", "hn", "cn"],
         json!([{
@@ -1296,9 +1360,9 @@ fn recurrent_rnn_gru_and_lstm_lowering_and_rnn_execution() {
             "name": "lstm_2layer"
         }]),
         vec![
-            ("y", 7, &[2, 3, 5]),
-            ("hn", 7, &[2, 2, 5]),
-            ("cn", 7, &[2, 2, 5]),
+            ("y", 7, &[1, 2, 2]),
+            ("hn", 7, &[2, 1, 2]),
+            ("cn", 7, &[2, 1, 2]),
         ],
     );
     let lstm_imp = import_pt2_bytes(&lstm_pt2, &ImportOptions::default()).unwrap();
@@ -1311,22 +1375,73 @@ fn recurrent_rnn_gru_and_lstm_lowering_and_rnn_execution() {
     assert_eq!(lstm_nodes.len(), 2);
     assert_eq!(
         lstm_nodes[0].1.attr("hidden_size").and_then(|a| a.as_int()),
-        Some(5)
+        Some(2)
     );
+    #[cfg(feature = "session")]
+    {
+        let linspace = |start: f32, end: f32, n: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| start + (end - start) * (i as f32) / ((n - 1) as f32))
+                .collect()
+        };
+        let mut lstm_sess = lstm_imp
+            .into_session_builder()
+            .device(DevicePreference::Cpu)
+            .build()
+            .unwrap();
+        let x_l = t_f32(&[1, 2, 2], &[0.5, -0.3, 0.2, 0.8]);
+        let h0_l = t_f32(&[2, 1, 2], &[0.1, -0.2, 0.3, 0.0]);
+        let c0_l = t_f32(&[2, 1, 2], &[-0.1, 0.2, 0.0, -0.3]);
+        let w16 = t_f32(&[8, 2], &linspace(-0.4, 0.5, 16));
+        let b8 = t_f32(&[8], &linspace(-0.4, 0.5, 8));
+        let outs = lstm_sess
+            .run(&[
+                ("x", &x_l),
+                ("h0", &h0_l),
+                ("c0", &c0_l),
+                ("w_ih0", &w16),
+                ("w_hh0", &w16),
+                ("b_ih0", &b8),
+                ("b_hh0", &b8),
+                ("w_ih1", &w16),
+                ("w_hh1", &w16),
+                ("b_ih1", &b8),
+                ("b_hh1", &b8),
+            ])
+            .unwrap();
+        assert_eq!(outs[0].shape, vec![1, 2, 2]);
+        assert_eq!(outs[1].shape, vec![2, 1, 2]);
+        assert_eq!(outs[2].shape, vec![2, 1, 2]);
+        assert_f32_close(
+            &outs[0].to_vec_f32(),
+            &[0.052604, 0.025889, 0.075412, 0.150213],
+            1e-4,
+        );
+        assert_f32_close(
+            &outs[1].to_vec_f32(),
+            &[0.069212, 0.261460, 0.075412, 0.150213],
+            1e-4,
+        );
+        assert_f32_close(
+            &outs[2].to_vec_f32(),
+            &[0.090639, 0.326160, 0.106753, 0.198133],
+            1e-4,
+        );
+    }
 
-    // 5c. GRU (bidirectional, biases) -> native ONNX GRU with linear_before_reset=1
+    // 5c. GRU (bidirectional, biases) -> native ONNX GRU with linear_before_reset=1 & CPU EP parity
     let gru_pt2 = build_stateless_pt2(
         &[
-            ("x", 7, &[3, 2, 4]),
-            ("h0", 7, &[2, 2, 5]),
-            ("w_ih_f", 7, &[15, 4]),
-            ("w_hh_f", 7, &[15, 5]),
-            ("b_ih_f", 7, &[15]),
-            ("b_hh_f", 7, &[15]),
-            ("w_ih_r", 7, &[15, 4]),
-            ("w_hh_r", 7, &[15, 5]),
-            ("b_ih_r", 7, &[15]),
-            ("b_hh_r", 7, &[15]),
+            ("x", 7, &[2, 1, 2]),
+            ("h0", 7, &[2, 1, 2]),
+            ("w_ih_f", 7, &[6, 2]),
+            ("w_hh_f", 7, &[6, 2]),
+            ("b_ih_f", 7, &[6]),
+            ("b_hh_f", 7, &[6]),
+            ("w_ih_r", 7, &[6, 2]),
+            ("w_hh_r", 7, &[6, 2]),
+            ("b_ih_r", 7, &[6]),
+            ("b_hh_r", 7, &[6]),
         ],
         &["y", "hn"],
         json!([{
@@ -1348,7 +1463,7 @@ fn recurrent_rnn_gru_and_lstm_lowering_and_rnn_execution() {
             "outputs": [{"as_tensor": {"name": "y"}}, {"as_tensor": {"name": "hn"}}],
             "name": "gru_bi"
         }]),
-        vec![("y", 7, &[3, 2, 10]), ("hn", 7, &[2, 2, 5])],
+        vec![("y", 7, &[2, 1, 4]), ("hn", 7, &[2, 1, 2])],
     );
     let gru_imp = import_pt2_bytes(&gru_pt2, &ImportOptions::default()).unwrap();
     assert!(gru_imp.graph.nodes().iter().any(|(_, n)| {
@@ -1356,6 +1471,51 @@ fn recurrent_rnn_gru_and_lstm_lowering_and_rnn_execution() {
             && n.attr("linear_before_reset").and_then(|a| a.as_int()) == Some(1)
             && n.attr("direction").and_then(|a| a.as_str()) == Some("bidirectional")
     }));
+    #[cfg(feature = "session")]
+    {
+        let linspace = |start: f32, end: f32, n: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| start + (end - start) * (i as f32) / ((n - 1) as f32))
+                .collect()
+        };
+        let mut gru_sess = gru_imp
+            .into_session_builder()
+            .device(DevicePreference::Cpu)
+            .build()
+            .unwrap();
+        let x_g = t_f32(&[2, 1, 2], &[0.4, -0.2, -0.5, 0.7]);
+        let h0_g = t_f32(&[2, 1, 2], &[0.1, 0.2, -0.1, 0.3]);
+        let w12 = t_f32(&[6, 2], &linspace(-0.3, 0.4, 12));
+        let b6 = t_f32(&[6], &linspace(-0.3, 0.4, 6));
+        let outs = gru_sess
+            .run(&[
+                ("x", &x_g),
+                ("h0", &h0_g),
+                ("w_ih_f", &w12),
+                ("w_hh_f", &w12),
+                ("b_ih_f", &b6),
+                ("b_hh_f", &b6),
+                ("w_ih_r", &w12),
+                ("w_hh_r", &w12),
+                ("b_ih_r", &b6),
+                ("b_hh_r", &b6),
+            ])
+            .unwrap();
+        assert_eq!(outs[0].shape, vec![2, 1, 4]);
+        assert_eq!(outs[1].shape, vec![2, 1, 2]);
+        assert_f32_close(
+            &outs[0].to_vec_f32(),
+            &[
+                0.242911, 0.362752, 0.281063, 0.503884, 0.343290, 0.477332, 0.162680, 0.430960,
+            ],
+            1e-4,
+        );
+        assert_f32_close(
+            &outs[1].to_vec_f32(),
+            &[0.343290, 0.477332, 0.281063, 0.503884],
+            1e-4,
+        );
+    }
 }
 
 // ============================================================================
@@ -1446,7 +1606,7 @@ fn residual_opset29_native_ops_ir_and_execution() {
                 "outputs": [{"as_tensor": {"name": "lcse"}}],
                 "name": "lcse_op"
             },
-            // _cdist_forward (p=2, rank 2) -> com.microsoft::CDist
+            // _cdist_forward (p=2, rank 2) -> standard ONNX opset-29 Euclidean distance (zero com.microsoft)
             {
                 "target": "torch.ops.aten._cdist_forward.default",
                 "inputs": [
@@ -1628,8 +1788,11 @@ fn residual_opset29_native_ops_ir_and_execution() {
     let res_imp = import_pt2_bytes(&res_pt2, &ImportOptions::default()).unwrap();
     assert!(has_op(&res_imp.graph, "BitCast"));
     assert!(has_op(&res_imp.graph, "LogCumSumExp"));
-    assert!(has_op(&res_imp.graph, "CDist"));
-    assert_eq!(res_imp.graph.opset_imports().get("com.microsoft"), Some(&1));
+    assert!(!has_op(&res_imp.graph, "CDist"));
+    assert!(
+        !res_imp.graph.opset_imports().contains_key("com.microsoft"),
+        "residual ops must not import com.microsoft"
+    );
     assert!(has_op(&res_imp.graph, "Unique"));
     assert!(has_op(&res_imp.graph, "CenterCropPad"));
     assert_eq!(
@@ -2120,7 +2283,7 @@ fn static_fast_paths_emit_minimal_opset29_graphs() {
 }
 
 #[test]
-fn self_review_hop_capture_names_while_meta_and_af_strictness() {
+fn hop_capture_names_while_meta_and_af_strictness() {
     // 1. while_loop with colliding FX node name `shared_add` (Int64 in body_fn vs Float32 in cond_fn)
     //    AND outer Add_0 captured into subgraph without local SSA name collision!
     let cond_fn = json!({
@@ -2306,7 +2469,7 @@ fn self_review_hop_capture_names_while_meta_and_af_strictness() {
 }
 
 #[test]
-fn self_review_sequences_symbolic_zero_split_and_decreasing_tensor_split() {
+fn sequences_symbolic_zero_split_and_decreasing_tensor_split() {
     // 1. Symbolic dim fixed-arity split(split_size=6) on runtime length 10 -> [6, 4] (NOT [5, 5]!)
     let mut tvals = serde_json::Map::new();
     tvals.insert(
@@ -2421,7 +2584,7 @@ fn self_review_sequences_symbolic_zero_split_and_decreasing_tensor_split() {
 }
 
 #[test]
-fn self_review_quantized_vision_and_residual_edge_cases() {
+fn quantized_vision_and_residual_edge_cases() {
     // 1. TorchAO zero_point=None -> Int8 (not Uint8!), quantize_per_tensor.tensor2 dynamic bounds,
     //    choose_qparams_per_token all-zero -> 1e-5/127 & float zp, SYMMETRIC_NO_CLIPPING_ERR,
     //    Resize nearest-exact ([10,20,30,40]->[20,40]) & linear ([10,20,30,40]->[25]),
@@ -2776,7 +2939,7 @@ fn self_review_quantized_vision_and_residual_edge_cases() {
 }
 
 #[test]
-fn re_review_four_fixes_execution() {
+fn upsample_scale_int64_sort_qparams_and_empty_split_execution() {
     let pt2 = build_stateless_pt2(
         &[
             ("sig", 7, &[1, 1, 4]),
@@ -2944,4 +3107,478 @@ fn re_review_four_fixes_execution() {
     }
     #[cfg(not(feature = "session"))]
     let _ = imp;
+}
+
+/// Exact `Int64` `TopK` (without lossy `Float64` cast): `sort`, `argsort`, `kthvalue`, `median`,
+/// and `mode` must distinguish `2^53 = 9007199254740992` from `2^53 + 1 = 9007199254740993`.
+#[test]
+fn exact_int64_topk_distinguishes_above_2_pow_53() {
+    let pt2 = build_stateless_pt2(
+        &[("x", 5, &[4]), ("x_mode", 5, &[5])],
+        &["s_vals", "s_inds", "as_inds", "kth_v", "med_v", "mode_v"],
+        json!([
+            {
+                "target": "torch.ops.aten.sort.default",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "x"}}},
+                    {"name": "dim", "arg": {"as_int": 0}},
+                    {"name": "descending", "arg": {"as_bool": false}}
+                ],
+                "outputs": [{"as_tensor": {"name": "s_vals"}}, {"as_tensor": {"name": "s_inds"}}],
+                "name": "sort_i64"
+            },
+            {
+                "target": "torch.ops.aten.argsort.default",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "x"}}},
+                    {"name": "dim", "arg": {"as_int": 0}},
+                    {"name": "descending", "arg": {"as_bool": false}}
+                ],
+                "outputs": [{"as_tensor": {"name": "as_inds"}}],
+                "name": "argsort_i64"
+            },
+            {
+                "target": "torch.ops.aten.kthvalue.default",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "x"}}},
+                    {"name": "k", "arg": {"as_int": 3}},
+                    {"name": "dim", "arg": {"as_int": 0}}
+                ],
+                "outputs": [{"as_tensor": {"name": "kth_v"}}, {"as_tensor": {"name": "kth_i"}}],
+                "name": "kth_i64"
+            },
+            {
+                "target": "torch.ops.aten.median.default",
+                "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "x"}}}],
+                "outputs": [{"as_tensor": {"name": "med_v"}}],
+                "name": "med_i64"
+            },
+            {
+                "target": "torch.ops.aten.mode.default",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "x_mode"}}},
+                    {"name": "dim", "arg": {"as_int": 0}}
+                ],
+                "outputs": [{"as_tensor": {"name": "mode_v"}}, {"as_tensor": {"name": "mode_i"}}],
+                "name": "mode_i64"
+            }
+        ]),
+        vec![
+            ("s_vals", 5, &[4]),
+            ("s_inds", 5, &[4]),
+            ("as_inds", 5, &[4]),
+            ("kth_v", 5, &[]),
+            ("kth_i", 5, &[]),
+            ("med_v", 5, &[]),
+            ("mode_v", 5, &[]),
+            ("mode_i", 5, &[]),
+        ],
+    );
+    let imp = import_pt2_bytes(&pt2, &ImportOptions::default()).unwrap();
+    // Verify TopK runs directly on Int64 with zero Cast-to-Float64!
+    assert!(imp.graph.nodes().iter().any(|(_, n)| {
+        n.op_type == "TopK"
+            && n.inputs()[0].is_some_and(|v| imp.graph.value(v).dtype() == DataType::Int64)
+    }));
+    assert!(!imp.graph.nodes().iter().any(|(_, n)| {
+        n.op_type == "Cast"
+            && n.attr("to").and_then(|a| a.as_int()) == Some(i64::from(DataType::Float64.to_onnx()))
+    }));
+
+    #[cfg(feature = "session")]
+    {
+        let mut sess = imp
+            .into_session_builder()
+            .device(DevicePreference::Cpu)
+            .build()
+            .unwrap();
+        let base: i64 = 1i64 << 53; // 9007199254740992 (exact boundary where f64 loses +1)
+        let x = t_i64(&[4], &[base + 1, base - 1, base + 2, base]);
+        let x_mode = t_i64(&[5], &[base, base + 1, base + 1, base, base + 1]);
+        let outs = sess.run(&[("x", &x), ("x_mode", &x_mode)]).unwrap();
+        assert_eq!(
+            outs[0].to_vec_i64(),
+            vec![base - 1, base, base + 1, base + 2]
+        );
+        assert_eq!(outs[1].to_vec_i64(), vec![1, 3, 0, 2]);
+        assert_eq!(outs[2].to_vec_i64(), vec![1, 3, 0, 2]);
+        assert_eq!(outs[3].to_vec_i64(), vec![base + 1]);
+        assert_eq!(outs[4].to_vec_i64(), vec![base]);
+        assert_eq!(outs[5].to_vec_i64(), vec![base + 1]);
+    }
+}
+
+/// Packed `torchao.int4_weight_only` lowers to portable opset-29 `DequantizeLinear` + `MatMul`
+/// with zero `com.microsoft` ops and executes accurately on CPU EP.
+#[test]
+fn torchao_int4_packed_emits_portable_dequantize_linear_without_com_microsoft() {
+    // A: [1, 4], B_packed: [2, 2, 1] Uint8 (N=2, G=2 groups of size 2 -> 1 byte per group: lo=even, hi=odd)
+    // qScaleAndZeros: [2, 2, 2] Float32 ([G, N, 2] = (scale, offset))
+    // Group 0 (cols 0,1), row 0: byte 0xA9 -> q=[9, 10], scale=0.5, offset=1.0 -> w=[(9-8)*0.5+1, (10-8)*0.5+1] = [1.5, 2.0]
+    // Group 1 (cols 2,3), row 0: byte 0x87 -> q=[7, 8], scale=1.0, offset=0.0 -> w=[-1.0, 0.0]
+    // Row 1: all bytes 0x88 -> q=[8, 8], scale=1.0, offset=2.0 -> w=[2.0, 2.0, 2.0, 2.0]
+    let pt2 = build_stateless_pt2(
+        &[
+            ("a", 7, &[1, 4]),
+            ("b_packed", 1, &[2, 2, 1]),
+            ("sz", 7, &[2, 2, 2]),
+        ],
+        &["out"],
+        json!([{
+            "target": "torch.ops.torchao.int4_weight_only.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "a"}}},
+                {"name": "mat2", "arg": {"as_tensor": {"name": "b_packed"}}},
+                {"name": "qGroupSize", "arg": {"as_int": 2}},
+                {"name": "qScaleAndZeros", "arg": {"as_tensor": {"name": "sz"}}}
+            ],
+            "outputs": [{"as_tensor": {"name": "out"}}],
+            "name": "int4_mm"
+        }]),
+        vec![("out", 7, &[1, 2])],
+    );
+    let imp = import_pt2_bytes(&pt2, &ImportOptions::default()).unwrap();
+    assert!(has_op(&imp.graph, "DequantizeLinear"));
+    assert!(has_op(&imp.graph, "MatMul"));
+    assert!(
+        !imp.graph.opset_imports().contains_key("com.microsoft")
+            && !imp
+                .graph
+                .nodes()
+                .iter()
+                .any(|(_, n)| n.domain() == "com.microsoft"),
+        "torchao.int4_weight_only must emit zero com.microsoft ops"
+    );
+
+    #[cfg(feature = "session")]
+    {
+        let mut sess = imp
+            .into_session_builder()
+            .device(DevicePreference::Cpu)
+            .build()
+            .unwrap();
+        let a = t_f32(&[1, 4], &[1.0, 2.0, 3.0, 4.0]);
+        let b_packed =
+            Tensor::from_raw(DataType::Uint8, vec![2, 2, 1], &[0xA9, 0x87, 0x88, 0x88]).unwrap();
+        // sz shape [G=2, N=2, 2]:
+        // g=0, n=0: (0.5, 1.0); g=0, n=1: (1.0, 2.0)
+        // g=1, n=0: (1.0, 0.0); g=1, n=1: (1.0, 2.0)
+        let sz = t_f32(&[2, 2, 2], &[0.5, 1.0, 1.0, 2.0, 1.0, 0.0, 1.0, 2.0]);
+        let outs = sess
+            .run(&[("a", &a), ("b_packed", &b_packed), ("sz", &sz)])
+            .unwrap();
+        // row 0: 1*1.5 + 2*2.0 + 3*(-1.0) + 4*0.0 = 2.5
+        // row 1: (1+2+3+4)*2.0 = 20.0
+        assert_f32_close(&outs[0].to_vec_f32(), &[2.5, 20.0], 1e-5);
+    }
+
+    // Separate `[N, G]` scales with omitted `zero_points` (defaults to midpoint 8 -> 0x88 => 0.0)
+    // and with packed nibble `Uint8` `zero_points` (`[N, G/2]`).
+    let zp_pt2 = build_stateless_pt2(
+        &[
+            ("a", 7, &[1, 4]),
+            ("b_packed", 1, &[2, 2, 1]),
+            ("sc", 7, &[2, 2]),
+            ("zp_packed", 1, &[2, 1]),
+        ],
+        &["out_default_zp", "out_packed_zp"],
+        json!([
+            {
+                "target": "torch.ops.torchao.int4_weight_only.default",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "a"}}},
+                    {"name": "mat2", "arg": {"as_tensor": {"name": "b_packed"}}},
+                    {"name": "qGroupSize", "arg": {"as_int": 2}},
+                    {"name": "qScaleAndZeros", "arg": {"as_tensor": {"name": "sc"}}}
+                ],
+                "outputs": [{"as_tensor": {"name": "out_default_zp"}}],
+                "name": "int4_default_zp"
+            },
+            {
+                "target": "torch.ops.torchao.int4_weight_only.default",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "a"}}},
+                    {"name": "mat2", "arg": {"as_tensor": {"name": "b_packed"}}},
+                    {"name": "qGroupSize", "arg": {"as_int": 2}},
+                    {"name": "qScaleAndZeros", "arg": {"as_tensor": {"name": "sc"}}},
+                    {"name": "zero_points", "arg": {"as_tensor": {"name": "zp_packed"}}}
+                ],
+                "outputs": [{"as_tensor": {"name": "out_packed_zp"}}],
+                "name": "int4_packed_zp"
+            }
+        ]),
+        vec![
+            ("out_default_zp", 7, &[1, 2]),
+            ("out_packed_zp", 7, &[1, 2]),
+        ],
+    );
+    let zp_imp = import_pt2_bytes(&zp_pt2, &ImportOptions::default()).unwrap();
+    #[cfg(feature = "session")]
+    {
+        let mut sess = zp_imp
+            .into_session_builder()
+            .device(DevicePreference::Cpu)
+            .build()
+            .unwrap();
+        let a = t_f32(&[1, 4], &[1.0, 2.0, 3.0, 4.0]);
+        // Row 0: group 0 = 0xA9 (q=[9,10]), group 1 = 0x87 (q=[7,8]); Row 1: 0x88, 0x88 (q=[8,8,8,8])
+        let b_packed =
+            Tensor::from_raw(DataType::Uint8, vec![2, 2, 1], &[0xA9, 0x87, 0x88, 0x88]).unwrap();
+        let sc = t_f32(&[2, 2], &[0.5, 1.0, 2.0, 2.0]);
+        // Packed zero points [N=2, G/2=1]:
+        // Row 0: 0x79 -> zp=[9, 7] => q-zp = [0, 1, 0, 1] -> w = [0, 0.5, 0, 1.0] -> dot([1,2,3,4]) = 1 + 4 = 5.0
+        // Row 1: 0x67 -> zp=[7, 6] => q-zp = [1, 1, 2, 2] -> w = [2, 2, 4, 4] -> dot([1,2,3,4]) = 2+4+12+16 = 34.0
+        let zp_packed = Tensor::from_raw(DataType::Uint8, vec![2, 1], &[0x79, 0x67]).unwrap();
+        let outs = sess
+            .run(&[
+                ("a", &a),
+                ("b_packed", &b_packed),
+                ("sc", &sc),
+                ("zp_packed", &zp_packed),
+            ])
+            .unwrap();
+        // Default midpoint zp=8:
+        // Row 0: w = [(9-8)*0.5, (10-8)*0.5, (7-8)*1.0, (8-8)*1.0] = [0.5, 1.0, -1.0, 0.0] -> dot = 0.5+2-3+0 = -0.5
+        // Row 1: 0x88 with midpoint 8 -> all zeros -> dot = 0.0
+        assert_f32_close(&outs[0].to_vec_f32(), &[-0.5, 0.0], 1e-5);
+        assert_f32_close(&outs[1].to_vec_f32(), &[5.0, 34.0], 1e-5);
+    }
+    #[cfg(not(feature = "session"))]
+    let _ = zp_imp;
+
+    // Hardware-tiled ATen `_weight_int4pack_mm*` must fail closed instead of decoding as row-major.
+    for target in [
+        "torch.ops.aten._weight_int4pack_mm.default",
+        "torch.ops.aten._weight_int4pack_mm_for_cpu.default",
+    ] {
+        let bad = build_stateless_pt2(
+            &[
+                ("a", 7, &[1, 4]),
+                ("b_packed", 1, &[2, 2, 1]),
+                ("sz", 7, &[2, 2, 2]),
+            ],
+            &["out"],
+            json!([{
+                "target": target,
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "a"}}},
+                    {"name": "mat2", "arg": {"as_tensor": {"name": "b_packed"}}},
+                    {"name": "qGroupSize", "arg": {"as_int": 2}},
+                    {"name": "qScaleAndZeros", "arg": {"as_tensor": {"name": "sz"}}}
+                ],
+                "outputs": [{"as_tensor": {"name": "out"}}],
+                "name": "bad_int4"
+            }]),
+            vec![("out", 7, &[1, 2])],
+        );
+        assert!(
+            import_pt2_bytes(&bad, &ImportOptions::default()).is_err(),
+            "{target} must reject opaque hardware-tiled int4 layout"
+        );
+    }
+}
+
+/// `cdist` FP16 overflow prevention, `p=0`/`p=+inf` NaN semantics, Gram `MatMul` path on large/mm
+/// `p=2`, and antialiased `Resize` float64 scale floor (`10 * 0.7 -> 7`, not `6`).
+#[test]
+fn cdist_fp16_nan_gram_and_antialiased_resize_scale_floor() {
+    let pt2 = build_stateless_pt2(
+        &[
+            ("h1", 6, &[1, 1]),
+            ("h2", 6, &[1, 1]),
+            ("n1", 7, &[1, 2]),
+            ("n2", 7, &[1, 2]),
+            ("all_nan", 7, &[1, 2]),
+            ("big1", 7, &[26, 3]),
+            ("big2", 7, &[4, 3]),
+            ("line10", 7, &[1, 1, 1, 10]),
+        ],
+        &[
+            "c_fp16",
+            "c_p0_nan",
+            "c_pinf_nan",
+            "c_pinf_all_nan",
+            "c_gram",
+            "aa_scale7",
+        ],
+        json!([
+            {
+                "target": "torch.ops.aten.cdist.default",
+                "inputs": [
+                    {"name": "x1", "arg": {"as_tensor": {"name": "h1"}}},
+                    {"name": "x2", "arg": {"as_tensor": {"name": "h2"}}},
+                    {"name": "p", "arg": {"as_float": 2.0}}
+                ],
+                "outputs": [{"as_tensor": {"name": "c_fp16"}}],
+                "name": "cdist_fp16"
+            },
+            {
+                "target": "torch.ops.aten.cdist.default",
+                "inputs": [
+                    {"name": "x1", "arg": {"as_tensor": {"name": "n1"}}},
+                    {"name": "x2", "arg": {"as_tensor": {"name": "n2"}}},
+                    {"name": "p", "arg": {"as_float": 0.0}}
+                ],
+                "outputs": [{"as_tensor": {"name": "c_p0_nan"}}],
+                "name": "cdist_p0"
+            },
+            {
+                "target": "torch.ops.aten.cdist.default",
+                "inputs": [
+                    {"name": "x1", "arg": {"as_tensor": {"name": "n1"}}},
+                    {"name": "x2", "arg": {"as_tensor": {"name": "n2"}}},
+                    {"name": "p", "arg": {"as_float": "Infinity"}}
+                ],
+                "outputs": [{"as_tensor": {"name": "c_pinf_nan"}}],
+                "name": "cdist_pinf"
+            },
+            {
+                "target": "torch.ops.aten.cdist.default",
+                "inputs": [
+                    {"name": "x1", "arg": {"as_tensor": {"name": "all_nan"}}},
+                    {"name": "x2", "arg": {"as_tensor": {"name": "all_nan"}}},
+                    {"name": "p", "arg": {"as_float": "Infinity"}}
+                ],
+                "outputs": [{"as_tensor": {"name": "c_pinf_all_nan"}}],
+                "name": "cdist_pinf_all_nan"
+            },
+            {
+                "target": "torch.ops.aten.cdist.default",
+                "inputs": [
+                    {"name": "x1", "arg": {"as_tensor": {"name": "big1"}}},
+                    {"name": "x2", "arg": {"as_tensor": {"name": "big2"}}},
+                    {"name": "p", "arg": {"as_float": 2.0}}
+                ],
+                "outputs": [{"as_tensor": {"name": "c_gram"}}],
+                "name": "cdist_gram"
+            },
+            {
+                "target": "torch.ops.aten._upsample_bilinear2d_aa.vec",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "line10"}}},
+                    {"name": "output_size", "arg": {"as_none": true}},
+                    {"name": "align_corners", "arg": {"as_bool": false}},
+                    {"name": "scale_factors", "arg": {"as_floats": [1.0, 0.7]}}
+                ],
+                "outputs": [{"as_tensor": {"name": "aa_scale7"}}],
+                "name": "aa_scale7_op"
+            }
+        ]),
+        vec![
+            ("c_fp16", 6, &[1, 1]),
+            ("c_p0_nan", 7, &[1, 1]),
+            ("c_pinf_nan", 7, &[1, 1]),
+            ("c_pinf_all_nan", 7, &[1, 1]),
+            ("c_gram", 7, &[26, 4]),
+            ("aa_scale7", 7, &[1, 1, 1, 7]),
+        ],
+    );
+    let imp = import_pt2_bytes(&pt2, &ImportOptions::default()).unwrap();
+    // Large M=26 > 25 Euclidean cdist must use Gram MatMul instead of [M, N, D] broadcast diff.
+    assert!(has_op(&imp.graph, "MatMul"));
+
+    #[cfg(feature = "session")]
+    {
+        let mut sess = imp
+            .into_session_builder()
+            .device(DevicePreference::Cpu)
+            .build()
+            .unwrap();
+        // FP16 256.0 = 0x5C00, 0.0 = 0x0000
+        let h1 = Tensor::from_raw(DataType::Float16, vec![1, 1], &0x5C00u16.to_le_bytes()).unwrap();
+        let h2 = Tensor::from_raw(DataType::Float16, vec![1, 1], &0x0000u16.to_le_bytes()).unwrap();
+        let n1 = t_f32(&[1, 2], &[f32::NAN, 2.0]);
+        let n2 = t_f32(&[1, 2], &[f32::NAN, 0.0]);
+        let all_nan = t_f32(&[1, 2], &[f32::NAN, f32::NAN]);
+        let big1_v: Vec<f32> = (0..78).map(|i| (i as f32) * 0.1).collect();
+        let big2_v: Vec<f32> = (0..12).map(|i| (i as f32) * 0.25 - 1.0).collect();
+        let big1 = t_f32(&[26, 3], &big1_v);
+        let big2 = t_f32(&[4, 3], &big2_v);
+        let line10 = t_f32(
+            &[1, 1, 1, 10],
+            &(0..10).map(|i| i as f32).collect::<Vec<_>>(),
+        );
+        let outs = sess
+            .run(&[
+                ("h1", &h1),
+                ("h2", &h2),
+                ("n1", &n1),
+                ("n2", &n2),
+                ("all_nan", &all_nan),
+                ("big1", &big1),
+                ("big2", &big2),
+                ("line10", &line10),
+            ])
+            .unwrap();
+
+        // 1. FP16 cdist([[256]], [[0]]) == [[256]] (bits 0x5C00, NOT inf 0x7C00)
+        assert_eq!(outs[0].as_bytes(), &0x5C00u16.to_le_bytes());
+        // 2. cdist p=0 propagates NaN
+        assert!(outs[1].to_vec_f32()[0].is_nan());
+        // 3. cdist p=inf ignores NaN -> 2.0 (and all-NaN -> 0.0)
+        assert_f32_close(&outs[2].to_vec_f32(), &[2.0], 1e-6);
+        assert_f32_close(&outs[3].to_vec_f32(), &[0.0], 1e-6);
+        // 4. Gram MatMul cdist matches direct Euclidean distances
+        let got_gram = outs[4].to_vec_f32();
+        let mut exp_gram = Vec::with_capacity(26 * 4);
+        for i in 0..26 {
+            for j in 0..4 {
+                let mut s = 0.0f32;
+                for d in 0..3 {
+                    let diff = big1_v[i * 3 + d] - big2_v[j * 3 + d];
+                    s += diff * diff;
+                }
+                exp_gram.push(s.sqrt());
+            }
+        }
+        assert_f32_close(&got_gram, &exp_gram, 1e-4);
+        // 5. Antialiased bilinear resize [1, 1, 1, 10] with scale=0.7 -> exact width 7 and values!
+        assert_eq!(outs[5].shape, vec![1, 1, 1, 7]);
+        assert_f32_close(
+            &outs[5].to_vec_f32(),
+            &[
+                0.346_153_86,
+                1.629_629_5,
+                3.064_516_3,
+                4.5,
+                5.935_484,
+                7.370_370_4,
+                8.653_847,
+            ],
+            1e-4,
+        );
+    }
+}
+
+/// Source-level policy guard: `crates/onnx-torch-importer/src` must never emit `com.microsoft` ops.
+#[test]
+fn importer_source_emits_zero_com_microsoft_ops() {
+    fn visit(dir: &std::path::Path, hits: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                visit(&path, hits);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                for (lineno, line) in text.lines().enumerate() {
+                    if line.contains("\"com.microsoft\"") {
+                        hits.push(format!(
+                            "{}:{}: {}",
+                            path.display(),
+                            lineno + 1,
+                            line.trim()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut hits = Vec::new();
+    visit(&src_dir, &mut hits);
+    assert!(
+        hits.is_empty(),
+        "onnx-torch-importer/src must not emit com.microsoft domain ops, found:\n{}",
+        hits.join("\n")
+    );
 }
