@@ -1316,10 +1316,10 @@ fn standard_op_fusion_fuses_rope_rmsnorm_swiglu_and_linear_attention_at_import()
 
 // ── Linear algebra, FunctionProto, and complex edge-case regressions ────────
 
-/// Item 1: real-only linalg ops must reject packed complex matrices instead of silently treating
-/// the `[..., 2]` real/imag lane as a matrix dimension.
+/// `ComplexHalf` (`ScalarType::ComplexHalf = 9`) is unsupported by `pkg.torch.aten` complex
+/// linalg kernels (which require `complex64`/`complex128`) and must fail closed cleanly.
 #[test]
-fn linalg_rejects_packed_complex_inputs() {
+fn linalg_rejects_unsupported_complex_half_inputs() {
     for (target, extra_in) in [
         ("torch.ops.aten.linalg_inv.default", None),
         ("torch.ops.aten.linalg_cholesky_ex.default", None),
@@ -1347,21 +1347,21 @@ fn linalg_rejects_packed_complex_inputs() {
                 "metadata": {}
             }
         ]);
-        // dtype 10 = ComplexFloat -> stored as packed [..., 2] with is_complex=true
+        // dtype 9 = ComplexHalf -> Float16 storage [..., 2], unsupported by complex64/128 kernels
         let bytes = build_stateless_pt2(
-            &[("z", 10, &[2, 2])],
+            &[("z", 9, &[2, 2])],
             &["out"],
             nodes,
-            vec![("out", 10, &[2, 2])],
+            vec![("out", 9, &[2, 2])],
         );
         let err = match import_pt2_bytes(&bytes, &ImportOptions::default()) {
             Err(e) => e,
-            Ok(_) => panic!("{target} unexpectedly accepted packed complex tensor"),
+            Ok(_) => panic!("{target} unexpectedly accepted ComplexHalf tensor"),
         };
         let msg = err.to_string().to_lowercase();
         assert!(
-            msg.contains("complex"),
-            "{target} should reject packed complex tensor, got: {err}"
+            msg.contains("complex64") || msg.contains("complex"),
+            "{target} should reject ComplexHalf tensor with actionable error, got: {err}"
         );
     }
 }
@@ -2525,4 +2525,772 @@ fn linalg_zero_int_attributes_serialize_explicit_wire_presence() {
     }
     found.sort();
     assert_eq!(found, vec!["pivot".to_string(), "upper".to_string()]);
+}
+
+/// Complex64 (`ScalarType::ComplexFloat = 10`) direct and derived `pkg.torch.aten` linalg ops
+/// execute end-to-end on CPU EP with exact PyTorch 2.15 parity.
+#[test]
+fn complex64_linalg_direct_and_derived_ops_execute_with_pytorch_parity() {
+    let nodes = json!([
+        // Direct ops: inv, inv_ex, cholesky_ex, cholesky_inverse, cholesky_solve,
+        // solve_triangular (mixed complex L + real B!), lu_factor_ex, lu, lu_solve (adjoint=True),
+        // solve (vector RHS!), qr (reduced + mode="r"), svdvals, eigh
+        {
+            "target": "torch.ops.aten.linalg_inv.default",
+            "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "a"}}, "kind": 1}],
+            "outputs": [{"as_tensor": {"name": "a_inv"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_inv_ex.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "a"}}, "kind": 1},
+                {"name": "check_errors", "arg": {"as_bool": false}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "a_inv_ex"}}, {"as_tensor": {"name": "a_inv_info"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_cholesky_ex.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "h"}}, "kind": 1},
+                {"name": "upper", "arg": {"as_bool": false}, "kind": 1},
+                {"name": "check_errors", "arg": {"as_bool": false}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "chol_l"}}, {"as_tensor": {"name": "chol_info"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.cholesky_inverse.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "chol_l"}}, "kind": 1},
+                {"name": "upper", "arg": {"as_bool": false}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "chol_inv"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.cholesky_solve.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "b_mat"}}, "kind": 1},
+                {"name": "input2", "arg": {"as_tensor": {"name": "chol_l"}}, "kind": 1},
+                {"name": "upper", "arg": {"as_bool": false}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "chol_sol"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_solve_triangular.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "chol_l"}}, "kind": 1},
+                {"name": "B", "arg": {"as_tensor": {"name": "b_real"}}, "kind": 1},
+                {"name": "upper", "arg": {"as_bool": false}, "kind": 1},
+                {"name": "left", "arg": {"as_bool": true}, "kind": 1},
+                {"name": "unitriangular", "arg": {"as_bool": false}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "tri_mixed"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_lu_factor_ex.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "a"}}, "kind": 1},
+                {"name": "pivot", "arg": {"as_bool": true}, "kind": 1},
+                {"name": "check_errors", "arg": {"as_bool": false}, "kind": 1}
+            ],
+            "outputs": [
+                {"as_tensor": {"name": "lu"}},
+                {"as_tensor": {"name": "piv"}},
+                {"as_tensor": {"name": "lu_info"}}
+            ],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_lu_solve.default",
+            "inputs": [
+                {"name": "LU", "arg": {"as_tensor": {"name": "lu"}}, "kind": 1},
+                {"name": "pivots", "arg": {"as_tensor": {"name": "piv"}}, "kind": 1},
+                {"name": "B", "arg": {"as_tensor": {"name": "b_mat"}}, "kind": 1},
+                {"name": "left", "arg": {"as_bool": true}, "kind": 1},
+                {"name": "adjoint", "arg": {"as_bool": true}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "lu_adj_sol"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_solve.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "a"}}, "kind": 1},
+                {"name": "B", "arg": {"as_tensor": {"name": "b_vec"}}, "kind": 1},
+                {"name": "left", "arg": {"as_bool": true}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "solve_vec"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_lu.default",
+            "inputs": [
+                {"name": "A", "arg": {"as_tensor": {"name": "a"}}, "kind": 1},
+                {"name": "pivot", "arg": {"as_bool": true}, "kind": 1}
+            ],
+            "outputs": [
+                {"as_tensor": {"name": "lu_p"}},
+                {"as_tensor": {"name": "lu_l"}},
+                {"as_tensor": {"name": "lu_u"}}
+            ],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.matmul.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "lu_p"}}, "kind": 1},
+                {"name": "other", "arg": {"as_tensor": {"name": "lu_l"}}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "pl"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.matmul.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "pl"}}, "kind": 1},
+                {"name": "other", "arg": {"as_tensor": {"name": "lu_u"}}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "plu"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_qr.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "a"}}, "kind": 1},
+                {"name": "mode", "arg": {"as_string": "reduced"}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "qr_q"}}, {"as_tensor": {"name": "qr_r"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.matmul.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "qr_q"}}, "kind": 1},
+                {"name": "other", "arg": {"as_tensor": {"name": "qr_r"}}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "qr_recon"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_qr.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "a"}}, "kind": 1},
+                {"name": "mode", "arg": {"as_string": "r"}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "qr_q_empty"}}, {"as_tensor": {"name": "qr_r_only"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_svdvals.default",
+            "inputs": [{"name": "A", "arg": {"as_tensor": {"name": "a"}}, "kind": 1}],
+            "outputs": [{"as_tensor": {"name": "sv"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_eigh.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "h"}}, "kind": 1},
+                {"name": "UPLO", "arg": {"as_string": "L"}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "eigh_w"}}, {"as_tensor": {"name": "eigh_v"}}],
+            "metadata": {}
+        },
+        // Derived ops: slogdet (regular + singular), matrix_norm, pinv (general + hermitian),
+        // matrix_rank, cond, lstsq
+        {
+            "target": "torch.ops.aten.linalg_slogdet.default",
+            "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "a"}}, "kind": 1}],
+            "outputs": [{"as_tensor": {"name": "sd_sign"}}, {"as_tensor": {"name": "sd_log"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_slogdet.default",
+            "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "a_sing"}}, "kind": 1}],
+            "outputs": [{"as_tensor": {"name": "sd_s_sign"}}, {"as_tensor": {"name": "sd_s_log"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_matrix_norm.str_ord",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "a"}}, "kind": 1},
+                {"name": "ord", "arg": {"as_string": "fro"}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "mn_fro"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_matrix_norm.str_ord",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "a"}}, "kind": 1},
+                {"name": "ord", "arg": {"as_string": "nuc"}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "mn_nuc"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_matrix_norm.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "a"}}, "kind": 1},
+                {"name": "ord", "arg": {"as_float": 2.0}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "mn_2"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_matrix_norm.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "a"}}, "kind": 1},
+                {"name": "ord", "arg": {"as_float": 1.0}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "mn_1"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_matrix_norm.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "a"}}, "kind": 1},
+                {"name": "ord", "arg": {"as_float": "Infinity"}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "mn_inf"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_pinv.default",
+            "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "a"}}, "kind": 1}],
+            "outputs": [{"as_tensor": {"name": "pinv_a"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_pinv.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "h_dirty"}}, "kind": 1},
+                {"name": "hermitian", "arg": {"as_bool": true}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "pinv_herm"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_matrix_rank.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "a_sing"}}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "rk_sing"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_matrix_rank.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "h_dirty"}}, "kind": 1},
+                {"name": "hermitian", "arg": {"as_bool": true}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "rk_herm"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_cond.default",
+            "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "a"}}, "kind": 1}],
+            "outputs": [{"as_tensor": {"name": "cond_2"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_cond.p_str",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "a"}}, "kind": 1},
+                {"name": "p", "arg": {"as_string": "fro"}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "cond_fro"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_cond.p_str",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "a"}}, "kind": 1},
+                {"name": "p", "arg": {"as_string": "nuc"}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "cond_nuc"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_cond.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "a"}}, "kind": 1},
+                {"name": "p", "arg": {"as_float": 1.0}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "cond_1"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_lstsq.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "a_rect"}}, "kind": 1},
+                {"name": "b", "arg": {"as_tensor": {"name": "b_rect"}}, "kind": 1},
+                {"name": "driver", "arg": {"as_string": "gelsd"}, "kind": 1}
+            ],
+            "outputs": [
+                {"as_tensor": {"name": "ls_sol"}},
+                {"as_tensor": {"name": "ls_res"}},
+                {"as_tensor": {"name": "ls_rk"}},
+                {"as_tensor": {"name": "ls_sv"}}
+            ],
+            "metadata": {}
+        }
+    ]);
+
+    let bytes = build_stateless_pt2(
+        &[
+            ("a", 10, &[2, 2]),
+            ("h", 10, &[2, 2]),
+            ("b_mat", 10, &[2, 2]),
+            ("b_vec", 10, &[2]),
+            ("b_real", 7, &[2, 2]),
+            ("a_sing", 10, &[2, 2]),
+            ("h_dirty", 10, &[2, 2]),
+            ("a_rect", 10, &[3, 2]),
+            ("b_rect", 10, &[3, 1]),
+        ],
+        &[
+            "a_inv",
+            "a_inv_info",
+            "chol_l",
+            "chol_inv",
+            "chol_sol",
+            "tri_mixed",
+            "lu_adj_sol",
+            "solve_vec",
+            "plu",
+            "qr_recon",
+            "qr_q_empty",
+            "sv",
+            "eigh_w",
+            "sd_sign",
+            "sd_log",
+            "sd_s_sign",
+            "sd_s_log",
+            "mn_fro",
+            "mn_nuc",
+            "mn_2",
+            "mn_1",
+            "mn_inf",
+            "pinv_a",
+            "pinv_herm",
+            "rk_sing",
+            "rk_herm",
+            "cond_2",
+            "cond_fro",
+            "cond_nuc",
+            "cond_1",
+            "ls_sol",
+            "ls_res",
+            "ls_rk",
+            "ls_sv",
+        ],
+        nodes,
+        vec![
+            ("a_inv", 10, &[2, 2]),
+            ("a_inv_ex", 10, &[2, 2]),
+            ("a_inv_info", 4, &[]),
+            ("chol_l", 10, &[2, 2]),
+            ("chol_info", 4, &[]),
+            ("chol_inv", 10, &[2, 2]),
+            ("chol_sol", 10, &[2, 2]),
+            ("tri_mixed", 10, &[2, 2]),
+            ("lu", 10, &[2, 2]),
+            ("piv", 4, &[2]),
+            ("lu_info", 4, &[]),
+            ("lu_adj_sol", 10, &[2, 2]),
+            ("solve_vec", 10, &[2]),
+            ("lu_p", 10, &[2, 2]),
+            ("lu_l", 10, &[2, 2]),
+            ("lu_u", 10, &[2, 2]),
+            ("pl", 10, &[2, 2]),
+            ("plu", 10, &[2, 2]),
+            ("qr_q", 10, &[2, 2]),
+            ("qr_r", 10, &[2, 2]),
+            ("qr_recon", 10, &[2, 2]),
+            ("qr_q_empty", 10, &[0]),
+            ("qr_r_only", 10, &[2, 2]),
+            ("sv", 7, &[2]),
+            ("eigh_w", 7, &[2]),
+            ("eigh_v", 10, &[2, 2]),
+            ("sd_sign", 10, &[]),
+            ("sd_log", 7, &[]),
+            ("sd_s_sign", 10, &[]),
+            ("sd_s_log", 7, &[]),
+            ("mn_fro", 7, &[]),
+            ("mn_nuc", 7, &[]),
+            ("mn_2", 7, &[]),
+            ("mn_1", 7, &[]),
+            ("mn_inf", 7, &[]),
+            ("pinv_a", 10, &[2, 2]),
+            ("pinv_herm", 10, &[2, 2]),
+            ("rk_sing", 5, &[]),
+            ("rk_herm", 5, &[]),
+            ("cond_2", 7, &[]),
+            ("cond_fro", 7, &[]),
+            ("cond_nuc", 7, &[]),
+            ("cond_1", 7, &[]),
+            ("ls_sol", 10, &[2, 1]),
+            ("ls_res", 7, &[1]),
+            ("ls_rk", 5, &[]),
+            ("ls_sv", 7, &[2]),
+        ],
+    );
+
+    let prog = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
+    // All pkg.torch.aten nodes must stamp `complex = 1`, zero real-only FunctionProtos attached,
+    // and zero `com.microsoft` ops emitted.
+    assert!(prog.graph.model_functions.is_empty());
+    assert!(
+        !prog
+            .graph
+            .nodes()
+            .iter()
+            .any(|(_, n)| n.domain() == "com.microsoft")
+    );
+    assert!(
+        prog.graph
+            .nodes()
+            .iter()
+            .filter(|(_, n)| n.domain() == TORCH_ATEN_DOMAIN)
+            .all(|(_, n)| n.attr("complex").and_then(|a| a.as_int()) == Some(1))
+    );
+
+    #[cfg(feature = "session")]
+    {
+        let a_data = [2.0f32, 1.0, 1.0, -0.5, 0.5, 0.25, 3.0, -1.0];
+        let a = Tensor::from_f32(&[2, 2, 2], &a_data).unwrap();
+        let h = Tensor::from_f32(
+            &[2, 2, 2],
+            &[6.3125, 0.0, 2.75, -3.25, 2.75, 3.25, 12.25, 0.0],
+        )
+        .unwrap();
+        let b_mat =
+            Tensor::from_f32(&[2, 2, 2], &[1.0, 2.0, -0.5, 0.25, 0.75, -1.0, 2.0, 0.5]).unwrap();
+        let b_vec = Tensor::from_f32(&[2, 2], &[1.0, 2.0, -0.5, 0.25]).unwrap();
+        let b_real = Tensor::from_f32(&[2, 2], &[1.0, 2.0, 3.0, 4.0]).unwrap();
+        let a_sing =
+            Tensor::from_f32(&[2, 2, 2], &[1.0, 1.0, 2.0, 2.0, 2.0, 2.0, 4.0, 4.0]).unwrap();
+        let h_dirty =
+            Tensor::from_f32(&[2, 2, 2], &[4.0, 0.0, 99.0, 99.0, 1.0, 2.0, 5.0, 0.0]).unwrap();
+        let a_rect = Tensor::from_f32(
+            &[3, 2, 2],
+            &[1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 2.0, -1.0, 0.0, 1.0, 1.0, 0.5],
+        )
+        .unwrap();
+        let b_rect = Tensor::from_f32(&[3, 1, 2], &[1.0, 0.0, 2.0, 1.0, 0.5, -0.5]).unwrap();
+
+        let outs = run_cpu(
+            &bytes,
+            &ImportOptions::default(),
+            &[
+                ("a", &a),
+                ("h", &h),
+                ("b_mat", &b_mat),
+                ("b_vec", &b_vec),
+                ("b_real", &b_real),
+                ("a_sing", &a_sing),
+                ("h_dirty", &h_dirty),
+                ("a_rect", &a_rect),
+                ("b_rect", &b_rect),
+            ],
+        );
+
+        let read_i64 = |t: &Tensor| -> Vec<i64> {
+            t.as_bytes()
+                .chunks_exact(8)
+                .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                .collect()
+        };
+
+        // 0: inv(a)
+        assert_close(
+            &outs[0].to_vec_f32(),
+            &[
+                0.435272, -0.225141, -0.141088, 0.100563, -0.082552, -0.026266, 0.330206, 0.105066,
+            ],
+            1e-4,
+        );
+        // 1: inv_ex info == 0
+        assert_eq!(read_i32(&outs[1]), vec![0]);
+        // 2: cholesky L
+        assert_close(
+            &outs[2].to_vec_f32(),
+            &[2.512469, 0.0, 0.0, 0.0, 1.094541, 1.293548, 3.062468, 0.0],
+            1e-4,
+        );
+        // 3: cholesky_inverse(L)
+        assert_close(
+            &outs[3].to_vec_f32(),
+            &[
+                0.206915, 0.0, -0.046450, 0.054896, -0.046450, -0.054896, 0.106624, 0.0,
+            ],
+            1e-4,
+        );
+        // 4: cholesky_solve(b_mat, L)
+        assert_close(
+            &outs[4].to_vec_f32(),
+            &[
+                0.226973, 0.501452, -0.223806, 0.138295, 0.143310, -0.254421, 0.250198, 0.069148,
+            ],
+            1e-4,
+        );
+        // 5: solve_triangular(L, real b_real)
+        assert_close(
+            &outs[5].to_vec_f32(),
+            &[
+                0.398015, 0.0, 0.796030, 0.0, 0.837350, -0.168117, 1.021631, -0.336233,
+            ],
+            1e-4,
+        );
+        // 6: lu_solve(adjoint=True)
+        assert_close(
+            &outs[6].to_vec_f32(),
+            &[
+                -0.050657, 1.197936, -0.452158, 0.007505, 0.202627, -0.791745, 0.808630, -0.030019,
+            ],
+            1e-4,
+        );
+        // 7: solve(a, b_vec) -> packed [2, 2]
+        assert_eq!(outs[7].shape.as_slice(), &[2, 2]);
+        assert_close(
+            &outs[7].to_vec_f32(),
+            &[0.930957, 0.559850, -0.221388, -0.161351],
+            1e-4,
+        );
+        // 8: P @ L @ U == a
+        assert_close(&outs[8].to_vec_f32(), &a_data, 1e-4);
+        // 9: Q @ R == a
+        assert_close(&outs[9].to_vec_f32(), &a_data, 1e-4);
+        // 10: qr(mode="r") empty Q has packed complex shape [0, 2]
+        assert_eq!(outs[10].shape.as_slice(), &[0, 2]);
+        // 11: svdvals(a) -> REAL [2]
+        assert_eq!(outs[11].shape.as_slice(), &[2]);
+        assert_close(&outs[11].to_vec_f32(), &[3.670_352, 1.758_13], 1e-4);
+        // 12: eigh eigenvalues -> REAL [2]
+        assert_eq!(outs[12].shape.as_slice(), &[2]);
+        assert_close(&outs[12].to_vec_f32(), &[4.091021, 14.471479], 1e-4);
+        // 13-14: slogdet(a) -> complex unit sign [2], real logabsdet []
+        assert_eq!(outs[13].shape.as_slice(), &[2]);
+        assert_close(&outs[13].to_vec_f32(), &[0.987920, 0.154968], 1e-4);
+        assert_close(&outs[14].to_vec_f32(), &[1.864538], 1e-4);
+        // 15-16: slogdet(a_sing) -> sign = 0+0j, logabsdet = -inf
+        assert_close(&outs[15].to_vec_f32(), &[0.0, 0.0], 1e-5);
+        assert!(outs[16].to_vec_f32()[0].is_infinite() && outs[16].to_vec_f32()[0] < 0.0);
+        // 17-21: matrix_norm (all REAL scalars)
+        assert_close(&outs[17].to_vec_f32(), &[4.069705], 1e-4);
+        assert_close(&outs[18].to_vec_f32(), &[5.428482], 1e-4);
+        assert_close(&outs[19].to_vec_f32(), &[3.670352], 1e-4);
+        assert_close(&outs[20].to_vec_f32(), &[4.280312], 1e-4);
+        assert_close(&outs[21].to_vec_f32(), &[3.721295], 1e-4);
+        // 22-23: pinv(a) & pinv(h_dirty, hermitian=True)
+        assert_close(
+            &outs[22].to_vec_f32(),
+            &[
+                0.435272, -0.225141, -0.141088, 0.100563, -0.082552, -0.026266, 0.330206, 0.105066,
+            ],
+            1e-4,
+        );
+        assert_close(
+            &outs[23].to_vec_f32(),
+            &[
+                0.333333, 0.0, -0.066667, 0.133333, -0.066667, -0.133333, 0.266667, 0.0,
+            ],
+            1e-4,
+        );
+        // 24-25: matrix_rank (singular=1, hermitian=2)
+        assert_eq!(read_i64(&outs[24]), vec![1]);
+        assert_eq!(read_i64(&outs[25]), vec![2]);
+        // 26-29: cond (2, fro, nuc, 1) -> all REAL
+        assert_close(&outs[26].to_vec_f32(), &[2.087645], 1e-4);
+        assert_close(&outs[27].to_vec_f32(), &[2.566653], 1e-4);
+        assert_close(&outs[28].to_vec_f32(), &[4.566654], 1e-4);
+        assert_close(&outs[29].to_vec_f32(), &[2.468373], 1e-4);
+        // 30-33: lstsq (complex sol, REAL residuals, rank=2, REAL singular_values)
+        assert_eq!(outs[30].shape.as_slice(), &[2, 1, 2]);
+        assert_close(
+            &outs[30].to_vec_f32(),
+            &[-0.1, -0.442857, 0.457143, 0.571429],
+            1e-4,
+        );
+        assert_eq!(outs[31].shape.as_slice(), &[1]);
+        assert_close(&outs[31].to_vec_f32(), &[2.542857], 1e-4);
+        assert_eq!(read_i64(&outs[32]), vec![2]);
+        assert_eq!(outs[33].shape.as_slice(), &[2]);
+        assert_close(&outs[33].to_vec_f32(), &[2.568_553, 1.628_66], 1e-4);
+    }
+}
+
+/// Complex128 (`ScalarType::ComplexDouble = 11`) linalg ops preserve full Float64 precision.
+#[cfg(feature = "session")]
+#[test]
+fn complex128_linalg_ops_execute_with_f64_precision() {
+    let nodes = json!([
+        {
+            "target": "torch.ops.aten.linalg_inv.default",
+            "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "a"}}, "kind": 1}],
+            "outputs": [{"as_tensor": {"name": "a_inv"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_eigvalsh.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "h"}}, "kind": 1},
+                {"name": "UPLO", "arg": {"as_string": "L"}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "eigh_w"}}],
+            "metadata": {}
+        }
+    ]);
+    let bytes = build_stateless_pt2(
+        &[("a", 11, &[2, 2]), ("h", 11, &[2, 2])],
+        &["a_inv", "eigh_w"],
+        nodes,
+        vec![("a_inv", 11, &[2, 2]), ("eigh_w", 8, &[2])],
+    );
+    let mk_f64 = |shape: &[usize], vals: &[f64]| -> Tensor {
+        let mut raw = Vec::with_capacity(vals.len() * 8);
+        for &v in vals {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        Tensor::from_raw(onnx_runtime_ir::DataType::Float64, shape.to_vec(), &raw).unwrap()
+    };
+    let read_f64 = |t: &Tensor| -> Vec<f64> {
+        t.as_bytes()
+            .chunks_exact(8)
+            .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    };
+    let a = mk_f64(&[2, 2, 2], &[2.0, 1.0, 1.0, -0.5, 0.5, 0.25, 3.0, -1.0]);
+    let h = mk_f64(
+        &[2, 2, 2],
+        &[6.3125, 0.0, 2.75, -3.25, 2.75, 3.25, 12.25, 0.0],
+    );
+    let outs = run_cpu(&bytes, &ImportOptions::default(), &[("a", &a), ("h", &h)]);
+
+    assert_eq!(outs[0].dtype, onnx_runtime_ir::DataType::Float64);
+    assert_eq!(outs[0].shape.as_slice(), &[2, 2, 2]);
+    let inv_got = read_f64(&outs[0]);
+    let inv_exp = [
+        0.435272045028,
+        -0.225140712946,
+        -0.141088180113,
+        0.100562851782,
+        -0.082551594747,
+        -0.026266416510,
+        0.330206378987,
+        0.105065666041,
+    ];
+    for (g, e) in inv_got.iter().zip(inv_exp) {
+        assert!((g - e).abs() < 1e-10, "complex128 inv mismatch: {g} vs {e}");
+    }
+
+    assert_eq!(outs[1].dtype, onnx_runtime_ir::DataType::Float64);
+    assert_eq!(outs[1].shape.as_slice(), &[2]);
+    let w_got = read_f64(&outs[1]);
+    for (g, e) in w_got.iter().zip([4.091021049125, 14.471478950875]) {
+        assert!(
+            (g - e).abs() < 1e-10,
+            "complex128 eigvalsh mismatch: {g} vs {e}"
+        );
+    }
+}
+
+/// Mixed real + complex graph: calling `linalg_inv` with both real (`complex=0`) and complex
+/// (`complex=1`) prunes the real-only `linalg_inv` `FunctionProto` so serialization & reload
+/// stay clean, while keeping the real-only `linalg_cholesky_ex` `FunctionProto` intact.
+#[test]
+fn mixed_real_and_complex_linalg_prunes_conflicting_function_proto_and_roundtrips() {
+    let nodes = json!([
+        {
+            "target": "torch.ops.aten.linalg_inv.default",
+            "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "a_real"}}, "kind": 1}],
+            "outputs": [{"as_tensor": {"name": "inv_real"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_inv.default",
+            "inputs": [{"name": "self", "arg": {"as_tensor": {"name": "a_cplx"}}, "kind": 1}],
+            "outputs": [{"as_tensor": {"name": "inv_cplx"}}],
+            "metadata": {}
+        },
+        {
+            "target": "torch.ops.aten.linalg_cholesky_ex.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "spd_real"}}, "kind": 1},
+                {"name": "upper", "arg": {"as_bool": false}, "kind": 1},
+                {"name": "check_errors", "arg": {"as_bool": false}, "kind": 1}
+            ],
+            "outputs": [{"as_tensor": {"name": "chol_l"}}, {"as_tensor": {"name": "chol_info"}}],
+            "metadata": {}
+        }
+    ]);
+    let bytes = build_stateless_pt2(
+        &[
+            ("a_real", 7, &[2, 2]),
+            ("a_cplx", 10, &[2, 2]),
+            ("spd_real", 7, &[2, 2]),
+        ],
+        &["inv_real", "inv_cplx", "chol_l"],
+        nodes,
+        vec![
+            ("inv_real", 7, &[2, 2]),
+            ("inv_cplx", 10, &[2, 2]),
+            ("chol_l", 7, &[2, 2]),
+            ("chol_info", 4, &[]),
+        ],
+    );
+    let prog = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
+    assert!(
+        !prog
+            .graph
+            .model_functions
+            .contains_key(&ModelFunctionKey::new(TORCH_ATEN_DOMAIN, "linalg_inv", "")),
+        "real-only linalg_inv FunctionProto must be pruned when complex=1 call exists"
+    );
+    assert!(
+        prog.graph
+            .model_functions
+            .contains_key(&ModelFunctionKey::new(
+                TORCH_ATEN_DOMAIN,
+                "linalg_cholesky_ex",
+                ""
+            )),
+        "real-only linalg_cholesky_ex FunctionProto must remain attached"
+    );
+
+    let onnx_bytes = encode_model(&prog.to_onnx_model()).unwrap();
+    #[cfg(feature = "session")]
+    {
+        let mut sess = InferenceSession::builder()
+            .model_bytes(onnx_bytes)
+            .device(DevicePreference::Cpu)
+            .build()
+            .unwrap();
+        let a_real = Tensor::from_f32(&[2, 2], &[2.0, 0.0, 0.0, 4.0]).unwrap();
+        let a_cplx =
+            Tensor::from_f32(&[2, 2, 2], &[0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 4.0, 0.0]).unwrap();
+        let spd_real = Tensor::from_f32(&[2, 2], &[4.0, 0.0, 0.0, 9.0]).unwrap();
+        let outs = sess
+            .run(&[
+                ("a_real", &a_real),
+                ("a_cplx", &a_cplx),
+                ("spd_real", &spd_real),
+            ])
+            .unwrap();
+        assert_close(&outs[0].to_vec_f32(), &[0.5, 0.0, 0.0, 0.25], 1e-5);
+        // inv(diag(2i, 4)) == diag(-0.5i, 0.25)
+        assert_close(
+            &outs[1].to_vec_f32(),
+            &[0.0, -0.5, 0.0, 0.0, 0.0, 0.0, 0.25, 0.0],
+            1e-5,
+        );
+        assert_close(&outs[2].to_vec_f32(), &[2.0, 0.0, 0.0, 3.0], 1e-5);
+    }
+    #[cfg(not(feature = "session"))]
+    let _ = onnx_bytes;
 }

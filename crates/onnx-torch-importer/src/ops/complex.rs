@@ -1328,6 +1328,31 @@ fn lower_div(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     }
 }
 
+/// Overflow-safe complex magnitude `sqrt(re^2 + im^2)` of packed `[..., 2]` tensor `z`.
+pub(crate) fn emit_complex_abs(builder: &mut IrBuilder<'_>, z: ValueId) -> Result<ValueId> {
+    let (re, im) = split_parts(builder, z);
+    emit_hypot(builder, re, im)
+}
+
+/// Complex matrix multiplication `A @ B` for packed `[..., M, K, 2]` and `[..., K, N, 2]`
+/// matrices using the 2-MatMul block-concat formulation:
+/// `[ar, ai] @ [br; -bi] = ar@br - ai@bi`, `[ar, ai] @ [bi; br] = ar@bi + ai@br`.
+pub(crate) fn complex_matmul_matrices(
+    builder: &mut IrBuilder<'_>,
+    ac: ValueId,
+    bc: ValueId,
+) -> ValueId {
+    let (ar, ai) = split_parts(builder, ac);
+    let (br, bi) = split_parts(builder, bc);
+    let lhs = builder.concat(&[ar, ai], -1);
+    let neg_bi = builder.neg(bi);
+    let rhs_re = builder.concat(&[br, neg_bi], -2);
+    let rhs_im = builder.concat(&[bi, br], -2);
+    let re = builder.matmul(lhs, rhs_re);
+    let im = builder.matmul(lhs, rhs_im);
+    pack_parts(builder, re, im)
+}
+
 fn lower_matmul(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let a = ctx.scalar_or_tensor_arg("self", 0)?;
     let b = ctx.scalar_or_tensor_arg("other", 1)?;
