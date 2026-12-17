@@ -28,6 +28,10 @@ impl KernelFactory for IdentityFactory {
 }
 
 impl Kernel for IdentityKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("Identity", inputs, outputs, 1, 1, 1)?;
         let input = &inputs[0];
@@ -52,6 +56,12 @@ impl Kernel for IdentityKernel {
                 "Identity: invalid output: {e}; bind a valid raw tensor"
             ))
         })?;
+        if output.dtype != input.dtype || output.shape != input.shape {
+            return Err(EpError::KernelFailed(format!(
+                "Identity: output dtype/shape {:?}{:?} must match input {:?}{:?}",
+                output.dtype, output.shape, input.dtype, input.shape
+            )));
+        }
         // This raw byte-copy implementation requires contiguous logical views.
         // Explicit bindings may carry strides, so refuse unsupported layouts.
         if !input.is_contiguous() || !output.is_contiguous() {
@@ -108,11 +118,13 @@ impl Kernel for IdentityKernel {
         }
         let src = input.data_ptr::<u8>();
         let dst = output.data_ptr_mut::<u8>();
-        // SAFETY: validated contiguous Host spans of equal checked byte count;
-        // the owner supplies live backing bounds. Explicit I/O bindings may
-        // alias, so copying must support identical and shifted overlaps.
-        unsafe {
-            std::ptr::copy(src, dst, in_bytes);
+        if !std::ptr::eq(src, dst) {
+            // SAFETY: validated contiguous Host spans of equal checked byte count;
+            // the owner supplies live backing bounds. Explicit I/O bindings may
+            // alias, so copying must support identical and shifted overlaps.
+            unsafe {
+                std::ptr::copy(src, dst, in_bytes);
+            }
         }
 
         Ok(())
@@ -120,6 +132,10 @@ impl Kernel for IdentityKernel {
 
     fn supports_strided_input(&self, _input_idx: usize) -> bool {
         false
+    }
+
+    fn can_run_in_place(&self, input_index: usize) -> bool {
+        input_index == 0
     }
 }
 
@@ -302,5 +318,69 @@ mod tests {
                 && text.contains(&usize::MAX.to_string()),
             "{text}"
         );
+    }
+
+    #[test]
+    fn identity_inplace_uninit_and_dtype_shape_guard_miri() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
+        use std::mem::MaybeUninit;
+
+        assert!(!IdentityKernel.uses_workspace());
+        assert!(IdentityKernel.can_run_in_place(0));
+
+        let x = Owned::f32(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+
+        // Uninitialized output direct write.
+        let mut uninit = [MaybeUninit::<f32>::uninit(); 6];
+        let mut ov = TensorMut::new(
+            DevicePtrMut(uninit.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[2, 3],
+            &[3, 1],
+            DeviceId::cpu(),
+        );
+        IdentityKernel
+            .execute(&[x.view()], std::slice::from_mut(&mut ov))
+            .unwrap();
+        let got: Vec<f32> = uninit.iter().map(|s| unsafe { s.assume_init() }).collect();
+        assert_eq!(got, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+
+        // Mismatched dtype or shape with same byte count must fail.
+        let mut wrong_dtype = Owned::zeros(DataType::Int32, &[2, 3]);
+        assert!(
+            IdentityKernel
+                .execute(&[x.view()], &mut [wrong_dtype.view_mut()])
+                .is_err()
+        );
+        let mut wrong_shape = Owned::zeros_f32(&[6]);
+        assert!(
+            IdentityKernel
+                .execute(&[x.view()], &mut [wrong_shape.view_mut()])
+                .is_err()
+        );
+
+        // Exact in-place is a sound no-op under Miri.
+        let mut buf = [10.0f32, 20.0, 30.0];
+        let ptr = buf.as_mut_ptr();
+        IdentityKernel
+            .execute(
+                &[TensorView::new(
+                    DevicePtr(ptr.cast()),
+                    DataType::Float32,
+                    &[3],
+                    &[1],
+                    DeviceId::cpu(),
+                )],
+                &mut [TensorMut::new(
+                    DevicePtrMut(ptr.cast()),
+                    DataType::Float32,
+                    &[3],
+                    &[1],
+                    DeviceId::cpu(),
+                )],
+            )
+            .unwrap();
+        assert_eq!(buf, [10.0, 20.0, 30.0]);
     }
 }

@@ -219,6 +219,31 @@ jobs:
               kernels::bitwise::tests::bitwise_parallel_inplace_uninit_and_aliased_miri \
               kernels::eye_like::tests::eye_like_direct_uninit_and_host_validation_miri \
               kernels::max_unpool::tests::max_unpool_host_validation_uninit_direct_write_and_aliased_miri
+          run_miri "onnx-runtime-ep-cpu parallel tensor_scatter/bit_cast/is_inf/is_nan/window/affine_grid aliasing" \
+            env ONNX_GENAI_CPU_TASK_THREADS=4 MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-num-cpus=4 -Zmiri-strict-provenance -Zmiri-ignore-leaks" cargo +nightly miri test --locked -p onnx-runtime-ep-cpu --lib -- \
+              kernels::tensor_scatter::tests::tensor_scatter_inplace_disjoint_uninit_overlapping_update_and_host_miri \
+              kernels::bit_cast::tests::bitcast_rejects_non_host_and_handles_uninit_and_overlap_miri \
+              kernels::is_inf::tests::is_inf_parallel_uninit_aliased_shape_and_host_miri \
+              kernels::is_nan::tests::is_nan_parallel_uninit_aliased_shape_and_host_miri \
+              kernels::window::tests::window_rejects_truncated_output_datatype_non_host_and_writes_uninit_miri \
+              kernels::affine_grid::tests::affine_grid_parallel_uninit_validation_and_host_miri
+          run_miri "onnx-runtime-ep-cpu parallel dropout/random/det/nll_loss/bit_packing aliasing" \
+            env ONNX_GENAI_CPU_TASK_THREADS=4 MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-num-cpus=4 -Zmiri-strict-provenance -Zmiri-ignore-leaks" cargo +nightly miri test --locked -p onnx-runtime-ep-cpu --lib -- \
+              kernels::dropout::tests::dropout_inplace_disjoint_uninit_overlapping_and_host_miri \
+              kernels::random::tests::random_parallel_uninit_deterministic_and_host_miri \
+              kernels::det::tests::det_parallel_uninit_aliased_and_host_miri \
+              kernels::negative_log_likelihood_loss::tests::nll_loss_host_validation_uninit_transactional_and_aliased_miri \
+              kernels::bit_packing::tests::bit_packing_host_validation_uninit_transactional_and_aliased_miri
+          run_miri "onnx-runtime-ep-cpu parallel quantization/matrix_ops aliasing" \
+            env ONNX_GENAI_CPU_TASK_THREADS=4 MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-num-cpus=4 -Zmiri-strict-provenance -Zmiri-ignore-leaks" cargo +nightly miri test --locked -p onnx-runtime-ep-cpu --lib -- \
+              kernels::quantization::tests::quantization_saturating_add_parallel_uninit_and_host_miri \
+              kernels::matrix_ops::tests::matrix_ops_cdist_inverse_parallel_uninit_transactional_and_host_miri
+          run_miri "onnx-runtime-ep-cpu identity/shape/constant/unsqueeze uninit and aliasing" \
+            env ONNX_GENAI_CPU_TASK_THREADS=4 MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-num-cpus=4 -Zmiri-strict-provenance -Zmiri-ignore-leaks" cargo +nightly miri test --locked -p onnx-runtime-ep-cpu --lib -- \
+              kernels::identity::tests::identity_inplace_uninit_and_dtype_shape_guard_miri \
+              kernels::shape::tests::shape_direct_uninit_host_and_shape_validation_miri \
+              kernels::constant::tests::constant_host_validation_uninit_and_dtype_shape_guard_miri \
+              kernels::unsqueeze::tests::unsqueeze_validates_axes_duplicates_oob_host_and_uninit_miri
           # The lib step above covers the pool's own unsafe. It does not cover
           # `tests/`, and that is the gap #1377 actually escaped through: every
           # other step in this lane is `--lib`, so an integration test could

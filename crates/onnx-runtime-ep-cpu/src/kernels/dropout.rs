@@ -9,8 +9,8 @@ use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, Ten
 use onnx_runtime_ir::dropout::{validate_data_type, validate_ratio, validate_training_mode};
 use onnx_runtime_ir::{DataType, Node};
 
-use super::{to_dense_bytes, write_dense_bytes};
-use crate::strided::numel;
+use super::{checked_dense_byte_len, elem_size, to_dense_bytes, write_dense_bytes};
+use crate::dtype::validate_host_output;
 
 pub struct DropoutKernel {
     opset: u64,
@@ -25,7 +25,24 @@ impl KernelFactory for DropoutFactory {
     }
 }
 
+fn validate_host_input(slot: usize, input: &TensorView) -> Result<()> {
+    input.validate()?;
+    if !input.device.is_host_accessible() {
+        return Err(EpError::InvalidTensorView {
+            reason: format!(
+                "Dropout: input {slot} is on non-host device {:?}; transfer it to CPU first",
+                input.device
+            ),
+        });
+    }
+    Ok(())
+}
+
 impl Kernel for DropoutKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         if !(1..=3).contains(&inputs.len()) || inputs[0].is_absent() {
             return Err(EpError::KernelFailed(format!(
@@ -41,27 +58,52 @@ impl Kernel for DropoutKernel {
         }
 
         let data = &inputs[0];
+        validate_host_input(0, data)?;
         validate_data_type(self.opset, data.dtype).map_err(dropout_error)?;
+        validate_host_output("Dropout", &outputs[0])?;
         validate_data_output(data, &outputs[0])?;
         let (data_outputs, mask_outputs) = outputs.split_at_mut(1);
         let mask = mask_outputs.first_mut().filter(|v| !v.is_absent());
-        if let Some(mask) = mask.as_ref()
-            && (mask.dtype != DataType::Bool || mask.shape != data.shape)
-        {
-            return Err(EpError::KernelFailed(format!(
-                "Dropout: mask must be Bool with shape {:?}, got {:?}{:?}",
-                data.shape, mask.dtype, mask.shape
-            )));
+        if let Some(mask) = mask.as_ref() {
+            validate_host_output("Dropout", mask)?;
+            if mask.dtype != DataType::Bool || mask.shape != data.shape {
+                return Err(EpError::KernelFailed(format!(
+                    "Dropout: mask must be Bool with shape {:?}, got {:?}{:?}",
+                    data.shape, mask.dtype, mask.shape
+                )));
+            }
+            if data_outputs[0].is_contiguous() && mask.is_contiguous() && !data.shape.contains(&0) {
+                let d_esize = elem_size(data.dtype)?;
+                let (n, d_bytes) = checked_dense_byte_len(data.shape, d_esize)?;
+                let d_start =
+                    (data_outputs[0].data.0 as usize).checked_add(data_outputs[0].byte_offset);
+                let m_start = (mask.data.0 as usize).checked_add(mask.byte_offset);
+                if let (Some(d_start), Some(m_start)) = (d_start, m_start)
+                    && let (Some(d_end), Some(m_end)) =
+                        (d_start.checked_add(d_bytes), m_start.checked_add(n))
+                    && d_start < m_end
+                    && m_start < d_end
+                {
+                    return Err(EpError::KernelFailed(
+                        "Dropout: data output and mask output must not alias overlapping memory"
+                            .into(),
+                    ));
+                }
+            }
         }
 
         let ratio = inputs.get(1).filter(|input| !input.is_absent());
         if let Some(ratio) = ratio {
+            validate_host_input(1, ratio)?;
             validate_ratio(self.opset, ratio.dtype, ratio.shape.len()).map_err(dropout_error)?;
         }
         let training = inputs
             .get(2)
             .filter(|input| !input.is_absent())
-            .map(read_training_mode)
+            .map(|view| {
+                validate_host_input(2, view)?;
+                read_training_mode(view)
+            })
             .transpose()?
             .unwrap_or(false);
 
@@ -81,16 +123,53 @@ impl Kernel for DropoutKernel {
             }
         }
 
-        let bytes = to_dense_bytes(data)?;
-        write_dense_bytes(&mut data_outputs[0], &bytes)?;
+        let esize = elem_size(data.dtype)?;
+        let (n, total_bytes) = checked_dense_byte_len(data.shape, esize)?;
+        if n == 0 {
+            return Ok(());
+        }
+
+        // Copy `data -> data_outputs[0]` first (zero-copy when exact-aliased,
+        // direct single memcpy when contiguous and disjoint, staged otherwise).
+        let out0 = &mut data_outputs[0];
+        if data.is_contiguous() && out0.is_contiguous() {
+            let src_ptr = data.data_ptr::<u8>();
+            let dst_ptr = out0.data_ptr_mut::<u8>();
+            if !std::ptr::eq(src_ptr, dst_ptr) {
+                // SAFETY: both views were validated as contiguous host storage of
+                // `total_bytes` bytes; `ptr::copy` handles arbitrary overlap safely.
+                unsafe { std::ptr::copy(src_ptr, dst_ptr, total_bytes) };
+            }
+        } else {
+            let bytes = to_dense_bytes(data)?;
+            write_dense_bytes(out0, &bytes)?;
+        }
+
+        // Write optional all-true `mask` after all `data` reads have finished.
         if let Some(mask) = mask {
-            write_dense_bytes(mask, &vec![1; numel(data.shape)])?;
+            if mask.is_contiguous() {
+                // SAFETY: validated contiguous host Bool output covers `n` writable bytes.
+                unsafe { std::ptr::write_bytes(mask.data_ptr_mut::<u8>(), 1, n) };
+            } else {
+                let mut ones = Vec::new();
+                ones.try_reserve_exact(n).map_err(|_| {
+                    EpError::KernelFailed(format!(
+                        "Dropout: failed to allocate {n} mask bytes; reduce tensor shape"
+                    ))
+                })?;
+                ones.resize(n, 1u8);
+                write_dense_bytes(mask, &ones)?;
+            }
         }
         Ok(())
     }
 
     fn supports_strided_input(&self, input_idx: usize) -> bool {
         input_idx == 0
+    }
+
+    fn can_run_in_place(&self, input_index: usize) -> bool {
+        input_index == 0
     }
 }
 
@@ -223,5 +302,142 @@ mod tests {
             .unwrap_err();
 
         assert!(error.to_string().contains("portable RNG stream"));
+    }
+
+    #[test]
+    fn dropout_inplace_disjoint_uninit_overlapping_and_host_miri() {
+        use onnx_runtime_ep_api::{DeviceId, DevicePtr, DevicePtrMut};
+        use std::mem::MaybeUninit;
+
+        let k = DropoutKernel { opset: 13 };
+        assert!(!k.uses_workspace());
+        assert!(k.can_run_in_place(0));
+        assert!(!k.can_run_in_place(1));
+
+        // 1. Disjoint uninitialized output + uninitialized mask.
+        let src = [1.0f32, -2.0, 3.5, 0.0];
+        let mut out_uninit = [MaybeUninit::<f32>::uninit(); 4];
+        let mut mask_uninit = [MaybeUninit::<u8>::uninit(); 4];
+        k.execute(
+            &[TensorView::new(
+                DevicePtr(src.as_ptr().cast()),
+                DataType::Float32,
+                &[4],
+                &[1],
+                DeviceId::cpu(),
+            )],
+            &mut [
+                TensorMut::new(
+                    DevicePtrMut(out_uninit.as_mut_ptr().cast()),
+                    DataType::Float32,
+                    &[4],
+                    &[1],
+                    DeviceId::cpu(),
+                ),
+                TensorMut::new(
+                    DevicePtrMut(mask_uninit.as_mut_ptr().cast()),
+                    DataType::Bool,
+                    &[4],
+                    &[1],
+                    DeviceId::cpu(),
+                ),
+            ],
+        )
+        .unwrap();
+        let got: Vec<f32> = out_uninit
+            .iter()
+            .map(|s| unsafe { s.assume_init() })
+            .collect();
+        let mask_got: Vec<u8> = mask_uninit
+            .iter()
+            .map(|s| unsafe { s.assume_init() })
+            .collect();
+        assert_eq!(got, src);
+        assert_eq!(mask_got, [1, 1, 1, 1]);
+
+        // 2. Exact in-place data (zero copy) + disjoint mask.
+        let mut inplace = [5.0f32, 6.0, 7.0, 8.0];
+        let ptr = inplace.as_mut_ptr();
+        let mut mask2 = [0u8; 4];
+        k.execute(
+            &[TensorView::new(
+                DevicePtr(ptr.cast()),
+                DataType::Float32,
+                &[4],
+                &[1],
+                DeviceId::cpu(),
+            )],
+            &mut [
+                TensorMut::new(
+                    DevicePtrMut(ptr.cast()),
+                    DataType::Float32,
+                    &[4],
+                    &[1],
+                    DeviceId::cpu(),
+                ),
+                TensorMut::new(
+                    DevicePtrMut(mask2.as_mut_ptr().cast()),
+                    DataType::Bool,
+                    &[4],
+                    &[1],
+                    DeviceId::cpu(),
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(inplace, [5.0, 6.0, 7.0, 8.0]);
+        assert_eq!(mask2, [1, 1, 1, 1]);
+
+        // 3. Reject overlapping data/mask outputs and non-host device.
+        let mut shared = [0u8; 16];
+        let sptr = shared.as_mut_ptr();
+        assert!(
+            k.execute(
+                &[TensorView::new(
+                    DevicePtr(src.as_ptr().cast()),
+                    DataType::Float32,
+                    &[4],
+                    &[1],
+                    DeviceId::cpu(),
+                )],
+                &mut [
+                    TensorMut::new(
+                        DevicePtrMut(sptr.cast()),
+                        DataType::Float32,
+                        &[4],
+                        &[1],
+                        DeviceId::cpu(),
+                    ),
+                    TensorMut::new(
+                        DevicePtrMut(sptr.cast()),
+                        DataType::Bool,
+                        &[4],
+                        &[1],
+                        DeviceId::cpu(),
+                    ),
+                ],
+            )
+            .is_err()
+        );
+        let gpu_in = TensorView::new(
+            DevicePtr(std::ptr::NonNull::<f32>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &[4],
+            &[1],
+            DeviceId::cuda(0),
+        );
+        assert!(
+            k.execute(
+                &[gpu_in],
+                &mut [TensorMut::new(
+                    DevicePtrMut(sptr.cast()),
+                    DataType::Float32,
+                    &[4],
+                    &[1],
+                    DeviceId::cpu(),
+                )],
+            )
+            .is_err()
+        );
     }
 }
