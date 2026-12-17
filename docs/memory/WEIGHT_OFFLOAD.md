@@ -123,16 +123,16 @@ What is confirmed working, and worth not re-litigating: **prefix reuse**, and
 **multi-request concurrency** up to the point where admission becomes the limit.
 See `MEMORY_ARCHITECTURE.md` for the per-component status table.
 
-[#704]: https://github.com/justinchuby/onnx-genai/issues/704
-[#705]: https://github.com/justinchuby/onnx-genai/issues/705
-[#712]: https://github.com/justinchuby/onnx-genai/issues/712
-[#783]: https://github.com/justinchuby/onnx-genai/issues/783
-[#863]: https://github.com/justinchuby/onnx-genai/issues/863
-[#864]: https://github.com/justinchuby/onnx-genai/issues/864
-[#874]: https://github.com/justinchuby/onnx-genai/pull/874
-[#877]: https://github.com/justinchuby/onnx-genai/pull/877
-[#880]: https://github.com/justinchuby/onnx-genai/pull/880
-[#912]: https://github.com/justinchuby/onnx-genai/pull/912
+[#704]: https://github.com/justinchuby/nxrt/issues/704
+[#705]: https://github.com/justinchuby/nxrt/issues/705
+[#712]: https://github.com/justinchuby/nxrt/issues/712
+[#783]: https://github.com/justinchuby/nxrt/issues/783
+[#863]: https://github.com/justinchuby/nxrt/issues/863
+[#864]: https://github.com/justinchuby/nxrt/issues/864
+[#874]: https://github.com/justinchuby/nxrt/pull/874
+[#877]: https://github.com/justinchuby/nxrt/pull/877
+[#880]: https://github.com/justinchuby/nxrt/pull/880
+[#912]: https://github.com/justinchuby/nxrt/pull/912
 
 ## 1. Executive recommendation
 
@@ -152,7 +152,7 @@ by observed routing heat. A lease pins its pages until the CPU kernel returns or
 device completion fence signals.
 
 The recommended implementation is a **parallel, weight-specific residency system**,
-not storage of experts in `onnx-genai-kv`. It should reuse or extract the KV
+not storage of experts in `nxrt-kv`. It should reuse or extract the KV
 subsystem's generic ideas—tier identities, byte budgets, LRU/priority admission,
 promotion, prefetch hints, and pin/lease state—but not its token/sequence keys,
 mutable KV payloads, copy-on-write rules, or tensor geometry. Existing design already
@@ -374,32 +374,32 @@ contract.
 ### 3.4 KV tiering provides concepts, not a reusable weight implementation
 
 The KV crate names GPU, CPU, and disk tiers
-([lib.rs lines 53-69](../../crates/onnx-genai-kv/src/lib.rs#L53-L69)) and its page table
+([lib.rs lines 53-69](../../crates/nxrt-kv/src/lib.rs#L53-L69)) and its page table
 tracks page identity, refcount, device, last access, and LRU promotion/demotion
-([page_table.rs lines 309-340](../../crates/onnx-genai-kv/src/page_table.rs#L309-L340),
-[lines 870-925](../../crates/onnx-genai-kv/src/page_table.rs#L870-L925)). The paged cache
+([page_table.rs lines 309-340](../../crates/nxrt-kv/src/page_table.rs#L309-L340),
+[lines 870-925](../../crates/nxrt-kv/src/page_table.rs#L870-L925)). The paged cache
 can promote a requested logical range
-([paged_cache.rs lines 509-553](../../crates/onnx-genai-kv/src/paged_cache.rs#L509-L553)).
+([paged_cache.rs lines 509-553](../../crates/nxrt-kv/src/paged_cache.rs#L509-L553)).
 The connector API also contains useful lookup/fetch/prefetch/pin/evict vocabulary
-([connector.rs lines 409-458](../../crates/onnx-genai-kv/src/connector.rs#L409-L458)).
+([connector.rs lines 409-458](../../crates/nxrt-kv/src/connector.rs#L409-L458)).
 
 Direct reuse is unsafe and misleading:
 
 - `PageTable` is sequence/token-oriented and stores mutable KV-specific f32/int8/fp8
   vectors and per-token scales
-  ([page_table.rs lines 309-351](../../crates/onnx-genai-kv/src/page_table.rs#L309-L351)).
+  ([page_table.rs lines 309-351](../../crates/nxrt-kv/src/page_table.rs#L309-L351)).
 - `KvCacheConnector` keys data by model, token-prefix hash, chunk index, and layer range,
   not immutable file regions
-  ([connector.rs lines 65-98](../../crates/onnx-genai-kv/src/connector.rs#L65-L98)).
+  ([connector.rs lines 65-98](../../crates/nxrt-kv/src/connector.rs#L65-L98)).
 - The shipped hot/cold page movement is currently bookkeeping over host-owned payloads;
   the tier module says both tiers are in host RAM
-  ([tiered.rs lines 1-8](../../crates/onnx-genai-kv/src/tiered.rs#L1-L8)).
+  ([tiered.rs lines 1-8](../../crates/nxrt-kv/src/tiered.rs#L1-L8)).
 - `LocalTieredConnector` explicitly does not implement real disk spill and retains an
   authoritative owned host payload
-  ([local_tiered.rs lines 53-59](../../crates/onnx-genai-kv/src/local_tiered.rs#L53-L59),
-  [lines 107-123](../../crates/onnx-genai-kv/src/local_tiered.rs#L107-L123)).
+  ([local_tiered.rs lines 53-59](../../crates/nxrt-kv/src/local_tiered.rs#L53-L59),
+  [lines 107-123](../../crates/nxrt-kv/src/local_tiered.rs#L107-L123)).
 - `fp8.rs` is a software E4M3FN/E5M2 codec for KV payload compression
-  ([fp8.rs lines 1-10](../../crates/onnx-genai-kv/src/fp8.rs#L1-L10)); it is not the
+  ([fp8.rs lines 1-10](../../crates/nxrt-kv/src/fp8.rs#L1-L10)); it is not the
   weight-format layer for MXFP4 or IQ blocks.
 
 The right reuse boundary is generic policy primitives after they are factored away
@@ -813,7 +813,7 @@ latency.
 
 Proceed, after owner approval, with a **weight-specific parallel residency subsystem**
 backed by the loader's existing mmap `WeightStore`. Reuse generalized policy
-primitives from `onnx-genai-kv` only after removing KV-specific token, sequence, and
+primitives from `nxrt-kv` only after removing KV-specific token, sequence, and
 payload assumptions. Make fused MoE the paging boundary, preserve compressed blocks
 through all tiers, use leases for pointer lifetime, and let the Resource Governor
 coordinate weight, KV, activation, scratch, and EP budgets.

@@ -88,10 +88,10 @@ second confirms it. No other row needed a rerun.
 ## Commands
 
 ```bash
-source /home/justinchu/onnx-genai/.cudaenv.sh
+source /home/justinchu/nxrt/.cudaenv.sh
 export CUDA_VISIBLE_DEVICES=5
 
-cargo build --release -p onnx-genai-bench \
+cargo build --release -p nxrt-bench \
   --features mlas,bench-ort,bench-native,cuda --bin profile_native
 
 target/release/profile_native \

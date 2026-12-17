@@ -9,15 +9,17 @@ version.workspace = true
 edition = "2024"
 license = "MIT"
 authors = ["Justin Chu"]
-repository = "https://github.com/justinchuby/onnx-genai"
+repository = "https://github.com/justinchuby/nxrt"
 description = "Python (PyO3/abi3) binding for nxrt inference, eager ops, and generation"
 publish = false
 
 [lib]
 # The importable Python module is `nxrt` (not the crate name); maturin reads
-# this to name the compiled extension.
+# this to name the compiled extension. Rustdoc is disabled so workspace
+# `cargo doc` documents the Rust facade crate `crates/nxrt` without collision.
 name = "nxrt"
 crate-type = ["cdylib"]
+doc = false
 
 [dependencies]
 onnx-runtime-session = { workspace = true }
@@ -26,7 +28,7 @@ onnx-runtime-ep-api = { workspace = true }
 onnx-runtime-ir = { workspace = true }
 onnx-runtime-dlpack = { workspace = true }
 onnx-runtime-eager = { workspace = true, optional = true }
-onnx-genai-engine = { workspace = true, optional = true }
+nxrt-engine = { workspace = true, optional = true }
 # GPU tracing is part of CUDA wheels only. CUPTI remains runtime-loaded, so this
 # dependency does not add a link-time CUDA toolkit requirement. CUDA execution
 # itself is dynamically loaded from `onnx-runtime-ep-cuda-plugin`.
@@ -42,13 +44,13 @@ version = "0.29"
 [features]
 default = ["eager", "genai"]
 eager = ["dep:onnx-runtime-eager"]
-genai = ["dep:onnx-genai-engine"]
+genai = ["dep:nxrt-engine"]
 # Retain explicit ORT CUDA reference execution without changing Native defaults.
-ort-cuda = ["genai", "onnx-genai-engine/ort-cuda"]
+ort-cuda = ["genai", "nxrt-engine/ort-cuda"]
 cuda = [
     "dep:onnx-runtime-tracer",
     "onnx-runtime-tracer/cupti",
-    "onnx-genai-engine?/ort-cuda",
+    "nxrt-engine?/ort-cuda",
 ]
 
 [lints]

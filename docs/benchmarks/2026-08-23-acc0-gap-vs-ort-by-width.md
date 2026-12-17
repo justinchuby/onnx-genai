@@ -332,8 +332,8 @@ rejected this cell without anyone having to look at its gap.
 whole process:
 
 ```
-onnx-genai: CPU decode budget 4 confined the process to 4 CPUs [0, 2, 4, 6]
-onnx-genai: CPU decode budget 4 bounded the global Rayon pool (prefill/MLAS parallelism capped at 4 workers)
+nxrt: CPU decode budget 4 confined the process to 4 CPUs [0, 2, 4, 6]
+nxrt: CPU decode budget 4 bounded the global Rayon pool (prefill/MLAS parallelism capped at 4 workers)
 ```
 
 `acc0_gap_matrix.py` pinned **both** arms to all 16 even CPUs at every thread

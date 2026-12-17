@@ -1,8 +1,8 @@
 # CLI Improvement Research
 
-Research track for improvements to the `onnx-genai` CLI (`crates/onnx-genai-cli`).
+Research track for improvements to the `nxrt` CLI (`crates/nxrt-cli`).
 
-**Entry point:** start with [`00-backlog.md`](00-backlog.md). The CLI charter is now settled: `onnx-genai` is a **development / maintainer tool**, not a consumer local-inference product and not an Ollama competitor. Prioritize work that shortens maintainer debug/iterate loops or exposes engine behavior that is otherwise hard to observe.
+**Entry point:** start with [`00-backlog.md`](00-backlog.md). The CLI charter is now settled: `nxrt` is a **development / maintainer tool**, not a consumer local-inference product and not an Ollama competitor. Prioritize work that shortens maintainer debug/iterate loops or exposes engine behavior that is otherwise hard to observe.
 
 This is a **research-only** directory — no CLI source changes land on this branch.
 

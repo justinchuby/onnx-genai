@@ -596,7 +596,7 @@ activations and state semantics, and execute without ORT.
 The explicit choice requires Native support and rejects an ORT backend selection.
 
 ```rust
-use onnx_genai_engine::{EngineConfig, EngineDecodeBackend, NativeDecodeDevice,
+use nxrt_engine::{EngineConfig, EngineDecodeBackend, NativeDecodeDevice,
     NativePluginHostArenaCapacities};
 use onnx_runtime_ep_api::{CapacityRange, ExpertCachePolicy};
 

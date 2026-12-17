@@ -486,7 +486,7 @@ onnx-runtime-memory-api
 7. **最后稳定插件 C ABI**：版本化 C vtable，Rust trait 仅用于进程内部。
 
 每个阶段应是可独立验证、可独立回滚的 PR。不要把整套迁移压进
-[issue #513](https://github.com/justinchuby/onnx-genai/issues/513)；该 issue
+[issue #513](https://github.com/justinchuby/nxrt/issues/513)；该 issue
 的核心目标——无需重写整个 EP 即可注入 allocator——已经通过
 构造输入 `CudaProviderConfig::memory` 实现。
 

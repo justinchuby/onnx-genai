@@ -63,7 +63,7 @@ dependencies = [
 onnxruntime = ["onnxruntime>=1.32,<2"]
 
 [project.urls]
-repository = "https://github.com/justinchuby/onnx-genai"
+repository = "https://github.com/justinchuby/nxrt"
 
 [tool.setuptools]
 zip-safe = false

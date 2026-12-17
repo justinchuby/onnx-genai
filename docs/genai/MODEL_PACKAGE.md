@@ -481,7 +481,7 @@ The repository already has important pieces:
   awaits a compiled EP.
 - `onnx-std::load_model`/`save_model` share the runtime IR and retain the live
   `WeightStore`.
-- `onnx-genai-model-io` resolves model/package paths, native inference metadata,
+- `nxrt-model-io` resolves model/package paths, native inference metadata,
   and tokenizer assets. `Engine::from_dir` selects the requested execution
   backend; ORT remains an explicit reference adapter. No foreign configuration
   importer participates in model loading.
@@ -503,8 +503,8 @@ Proposed ownership:
 | `onnx-runtime-loader` | Load the selected model path, external weights, and EPContext blobs through already-resolved package paths; preserve `mmap`. |
 | `onnx-runtime-ep-api` | EP compatibility validation contract and compiled-context save/load. |
 | `onnx-runtime-session` | Device intent, variant ranking, EPContext validation/reuse, generic fallback selection, and session lifetime ownership of the package handle/cache lease. |
-| `onnx-genai-model-io` | Resolve native model metadata, declared ports, workflow assets, and tokenizer sources without a backend dependency. |
-| `onnx-genai-engine` | Resolve package component(s), native metadata, tokenizer, adapters, and draft/pipeline models before constructing sessions. |
+| `nxrt-model-io` | Resolve native model metadata, declared ports, workflow assets, and tokenizer sources without a backend dependency. |
+| `nxrt-engine` | Resolve package component(s), native metadata, tokenizer, adapters, and draft/pipeline models before constructing sessions. |
 | Python/CLI (`nxrt`) | `pack`, `unpack`, `inspect`, `validate`, and package-aware `load`. |
 
 The package crate should mirror ORT's semantics, not bind ORT's C library. That

@@ -90,8 +90,8 @@ graph {{
     // Structured execution must initialize the state the Native physical host
     // otherwise supplies. Author the same real empty-state/sequence-input graphs
     // as the maintained mixed_media_decoder, using this decoder's original IO.
-    use onnx_genai_model_io::GraphIo as _;
-    let io = onnx_genai_model_io::graph_io_from_model_path(
+    use nxrt_model_io::GraphIo as _;
+    let io = nxrt_model_io::graph_io_from_model_path(
         &root.join("model.onnx.textproto"),
         &onnx_runtime_loader::OnnxLoadLimits::default(),
     )
@@ -106,7 +106,7 @@ graph {{
         .iter()
         .find(|port| port.name == "past_key_values.0.value")
         .unwrap();
-    assert_eq!(key.dtype, onnx_genai_model_io::DataType::Float32);
+    assert_eq!(key.dtype, nxrt_model_io::DataType::Float32);
     assert_eq!(value.dtype, key.dtype);
     assert_eq!(key.shape.len(), 4);
     assert_eq!(key.shape, value.shape);

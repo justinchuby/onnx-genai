@@ -114,7 +114,7 @@ Build the benchmark binary first (a `cuda-*` feature is required by the crate's
 feature wiring even for a CPU-only run):
 
 ```bash
-cargo build --release -p onnx-genai-bench \
+cargo build --release -p nxrt-bench \
   --no-default-features --features cuda-13000 --bin bench_generic
 ```
 
@@ -656,8 +656,8 @@ unwritable, `noexec`, or per-service under systemd `PrivateTmp=`), move it with
 a machine-local config, which every invocation by every agent reads:
 
 ```sh
-mkdir -p ~/.config/onnx-genai
-echo 'lock_dir=/var/lib/onnx-genai/hostlock' > ~/.config/onnx-genai/hostlock.conf
+mkdir -p ~/.config/nxrt
+echo 'lock_dir=/var/lib/nxrt/hostlock' > ~/.config/nxrt/hostlock.conf
 ```
 
 You will be told when you need this rather than having to guess: on a host

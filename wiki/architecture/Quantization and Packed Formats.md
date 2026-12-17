@@ -19,11 +19,11 @@ updated: 2026-12-16
 # Quantization and Packed Formats
 
 > [!summary] 本文回答的问题
-> `onnx-genai` 如何在 ONNX IR、共享解码库与各执行提供者（EP）之间表示、校验并高效执行
+> `nxrt` 如何在 ONNX IR、共享解码库与各执行提供者（EP）之间表示、校验并高效执行
 > GGUF 打包块量化、`MatMulNBits` 与 `QLinearMatMul`？
 
 大语言模型与多模态模型在推理期几乎总是受限于权重显存容量与访存带宽。
-`onnx-genai` 将量化拆分为三个正交层次：**打包存储格式契约**（`onnx-runtime-ir`）、
+`nxrt` 将量化拆分为三个正交层次：**打包存储格式契约**（`onnx-runtime-ir`）、
 **跨后端共享的参考解码与码本**（`onnx-runtime-quantization`），以及**由内存治理驱动的
 EP 融合算子与派生缓存**（`onnx-runtime-ep-cpu` / `onnx-runtime-ep-cuda` / Drift）。
 

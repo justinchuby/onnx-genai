@@ -1,0 +1,27 @@
+[package]
+name = "nxrt-kv"
+description = "Paged KV cache manager with tiered storage and prefix sharing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["llm", "inference", "kv-cache", "genai"]
+categories = ["caching", "science"]
+
+[dependencies]
+onnx-runtime-memory-api = { workspace = true }
+onnx-runtime-memory-governor = { workspace = true }
+cap-std = "4.0.3"
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+async-trait = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tokio = { workspace = true }
+
+[lints]
+workspace = true

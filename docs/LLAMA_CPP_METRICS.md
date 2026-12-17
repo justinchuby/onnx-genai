@@ -139,7 +139,7 @@ counting every ONNX component as a model decode. Native CUDA device-loop forward
 telemetry is not claimed by these CPU/reference tests. A registered provider or
 workflow is not assigned false zero counters merely because it lacks a hook.
 
-Test definitions in `crates/onnx-genai-server/tests/metrics_contract.rs` cover actual
+Test definitions in `crates/nxrt-server/tests/metrics_contract.rs` cover actual
 model requests, prefill, first-token windows, live cancel, delivery/sampling failure,
 queue ownership, actual speculation, model retirement,
 cache reuse, isolated authorities and explicit unsupported-profile disclosure.

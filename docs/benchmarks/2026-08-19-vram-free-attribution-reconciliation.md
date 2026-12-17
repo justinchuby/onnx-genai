@@ -146,7 +146,7 @@ shared `weight_paging.rs` / VMM-lending path that #1315/#1325 touched.
   `reset_global_unmap_driver_stats()`; `Instant` timers around the two `cuMemUnmap` sites and the
   handle-disposal loop in `release`/`decommit`. Overhead is negligible (ns timer around ms-scale
   driver calls).
-- `crates/onnx-genai-bench/src/bin/profile_native.rs` — `print_vmm_observability` now emits
+- `crates/nxrt-bench/src/bin/profile_native.rs` — `print_vmm_observability` now emits
   `vmm_free_driver_split: cuMemUnmap_ms/_calls/_ms_per_call handle_dispose_ms/_calls`; `run_steady`
   resets the counters and, on a mid-run generation error, dumps the accumulated offload/VMM stats
   (with explicit stdout flush) so a crashing weight-lending run still yields the free/release

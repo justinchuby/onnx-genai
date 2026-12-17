@@ -37,7 +37,7 @@ production paths, not standard-op registration:
 
 ## 2026-07-19 E2E bring-up update
 
-GLM-5.2 now runs end-to-end through the onnx-genai runtime interface in both
+GLM-5.2 now runs end-to-end through the nxrt runtime interface in both
 fp32 and int4-quantized forms using the tiny synthetic `glm_moe_dsa` harness.
 The fp32 graph completes prefill plus eight decode steps. The quantized graph
 does the same while executing 34 asymmetric block-32
@@ -171,7 +171,7 @@ Phase 1 is functionally complete:
 The only remaining Phase-1 item is explicit `mtp_state` for `hc_mult > 1`.
 Current runtime handling correctly rejects a package that omits it rather than
 inventing recurrence
-([ORT MTP output contract](../../crates/onnx-genai-ort/src/mtp.rs#L430-L440)).
+([ORT MTP output contract](../../crates/nxrt-ort/src/mtp.rs#L430-L440)).
 Mobius must export the official recurrent state; correction-token
 `accepted_prefix` cache semantics also remain unfrozen
 ([team decision](../../.squad/decisions.md#L741-L747)).

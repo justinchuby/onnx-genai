@@ -2,7 +2,7 @@
 //!
 //! ## Why this exists
 //!
-//! [`onnx_genai_engine::Engine`] is `!Send` on purpose. Its worker state group
+//! [`nxrt_engine::Engine`] is `!Send` on purpose. Its worker state group
 //! (`WorkerRuntimeState`) carries `Rc`, `RefCell` and raw ORT handles behind a
 //! `ThreadBound = PhantomData<*const ()>` marker whose stated job is to make the
 //! compiler "refuse to let a future pool hand it to a second thread".

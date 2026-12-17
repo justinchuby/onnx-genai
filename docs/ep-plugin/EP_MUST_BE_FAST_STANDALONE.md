@@ -17,7 +17,7 @@ inside one embedder has not been lifted out; it has been *copied* out.
 (`kernels/matmul_nbits.rs`) dispatches onto resident SPMD workers when that flag
 is set, and otherwise does a fresh Rayon fork-join on every call.
 
-Only `onnx-genai-engine` sets it, and only for single-token forwards
+Only `nxrt-engine` sets it, and only for single-token forwards
 (`native_decode/cpu.rs`, gate `token_ids.len() == 1`). So:
 
 | host | enters the scope? | consequence |

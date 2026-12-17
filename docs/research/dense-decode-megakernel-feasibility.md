@@ -814,7 +814,7 @@ failed to reproduce): fold-scale entries `..._foldscale_splitk` / `..._foldscale
 
 ---
 
-- Env: `source /home/justinchu/onnx-genai/.cudaenv.sh`; `CUDA_VISIBLE_DEVICES=0 ONNX_GENAI_CUDA_DEVICE=0`.
+- Env: `source /home/justinchu/nxrt/.cudaenv.sh`; `CUDA_VISIBLE_DEVICES=0 ONNX_GENAI_CUDA_DEVICE=0`.
 - Baseline/eager/op-mix: `profile_native` as in §1 (`ONNX_GENAI_CUDA_GRAPH=0/1`, `ONNX_GENAI_PROFILE_OPS=1`).
 - Phase B / P1.5 / P2-prototype micro-bench (throwaway, `#[ignore]`, never shipped):
   `cargo test --release -p onnx-runtime-ep-cuda --features cuda --test megakernel_headroom_gpu -- --ignored --nocapture`.

@@ -59,9 +59,9 @@ sequenceDiagram
 
 入口包括:
 
-- `onnx-genai-cli` 命令与 REPL;
-- `onnx-genai-server` 的 OpenAI 兼容路由;
-- `onnx-genai` Rust facade;
+- `nxrt-cli` 命令与 REPL;
+- `nxrt-server` 的 OpenAI 兼容路由;
+- `nxrt` Rust facade;
 - Python 与 C 绑定。
 
 它们把用户输入规范化为面向 engine 的请求。server 路由还负责处理 chat template、
@@ -78,7 +78,7 @@ model package 和推理元数据决定了:
 - 运行时能力与默认值;
 - 结构化输出与生成选项。
 
-图像/音频输入由 `onnx-genai-preprocess` 按声明的契约进行变换,而不是依赖对模型名
+图像/音频输入由 `nxrt-preprocess` 按声明的契约进行变换,而不是依赖对模型名
 的条件判断。
 
 ## 3. 准入与调度
@@ -108,7 +108,7 @@ engine 会创建、恢复、fork 或复用序列状态。视模型/backend 而�
 - 请求进度与 checkpoint 信息;
 - prefix-cache 引用。
 
-`onnx-genai-kv` 提供 page/prefix/分层机制,而 engine 负责把这些语义桥接到具体的
+`nxrt-kv` 提供 page/prefix/分层机制,而 engine 负责把这些语义桥接到具体的
 ORT 或原生 decode 表示。
 
 ## 5. Prefill
@@ -177,8 +177,8 @@ finish reason 可能是 EOS、stop sequence、长度/上下文限制、取消或
 ## 正式来源
 
 - [`README.md`](../../README.md)
-- [`onnx-genai-engine`](../../crates/onnx-genai-engine/src/lib.rs)
-- [`onnx-genai-scheduler`](../../crates/onnx-genai-scheduler/src/lib.rs)
-- [`onnx-genai-kv`](../../crates/onnx-genai-kv/src/lib.rs)
+- [`nxrt-engine`](../../crates/nxrt-engine/src/lib.rs)
+- [`nxrt-scheduler`](../../crates/nxrt-scheduler/src/lib.rs)
+- [`nxrt-kv`](../../crates/nxrt-kv/src/lib.rs)
 - [`docs/genai/SCHEDULING.md`](../../docs/genai/SCHEDULING.md)
 - [`docs/genai/PIPELINE.md`](../../docs/genai/PIPELINE.md)

@@ -1,6 +1,6 @@
 # H200 CUDA benchmark runbook
 
-A complete, copy-pasteable procedure to build, run, and benchmark the onnx-genai
+A complete, copy-pasteable procedure to build, run, and benchmark the nxrt
 CUDA path on an **NVIDIA H200** (Linux, CUDA 12), against the same-weights
 llama.cpp runtimes (LM Studio, Ollama, Foundry Local).
 
@@ -63,7 +63,7 @@ The whole comparison is only fair because every runtime consumes the **same**
 GGUF bytes. Anchor by SHA-256 and do not re-download if present.
 
 ```bash
-cd /path/to/onnx-genai
+cd /path/to/nxrt
 mkdir -p models/gguf
 # Preferred: Q4_K_M (matches the CUDA stacked build target). Fall back to Q4_0
 # if no Q4_K_M is available locally — record which one you used.
@@ -113,11 +113,11 @@ conda run -n onnx python -m pip install \
 ```bash
 cd /path/to/mobius
 PYTHONPATH=src conda run -n onnx python -m mobius build-gguf \
-  /path/to/onnx-genai/models/gguf/qwen2.5-0.5b-instruct-q4_k_m.gguf \
+  /path/to/nxrt/models/gguf/qwen2.5-0.5b-instruct-q4_k_m.gguf \
   --ep cuda \
-  --runtime onnx-genai \
+  --runtime nxrt \
   --keep-quantized \
-  --output /path/to/onnx-genai/models/qwen2.5-0.5b-cuda
+  --output /path/to/nxrt/models/qwen2.5-0.5b-cuda
 ```
 
 Expected structure of `models/qwen2.5-0.5b-cuda/` (Sapper's validated package):
@@ -128,11 +128,11 @@ Expected structure of `models/qwen2.5-0.5b-cuda/` (Sapper's validated package):
 - `inference_metadata.yaml` declares `grouped_query_attention`, fp16 KV,
   `max_sequence_length: 4096`.
 
-> **Caveat (known gap):** `build-gguf` did not yet accept `--runtime onnx-genai`
+> **Caveat (known gap):** `build-gguf` did not yet accept `--runtime nxrt`
 > in the state Sapper validated. If your Mobius rejects that flag, drop it and
 > emit the `inference_metadata.yaml` sidecar separately with the
 > `feat/onnx-genai-metadata-export` emitter (`mobius build ... --runtime
-> onnx-genai`), then copy it into the package. Confirm the flag support on the
+> nxrt`), then copy it into the package. Confirm the flag support on the
 > branch you checked out before relying on it.
 > **Note on `--ep cuda`:** for this Qwen graph `--ep cuda` and `--ep webgpu`
 > produce byte-identical ONNX + external-data (both allow fp16 GQA + packed
@@ -142,7 +142,7 @@ Expected structure of `models/qwen2.5-0.5b-cuda/` (Sapper's validated package):
 Copy the tokenizer/vocab if not already emitted into the package:
 
 ```bash
-cd /path/to/onnx-genai
+cd /path/to/nxrt
 for f in tokenizer.json tokenizer_config.json vocab.json merges.txt; do
   [ -f models/qwen2.5-0.5b-cuda/$f ] || cp models/qwen2.5-0.5b/$f models/qwen2.5-0.5b-cuda/
 done
@@ -151,7 +151,7 @@ done
 ### 2c. Verify node counts
 
 ```bash
-cd /path/to/onnx-genai
+cd /path/to/nxrt
 conda run -n onnx python - <<'PY'
 import onnx, collections
 m = onnx.load('models/qwen2.5-0.5b-cuda/model.onnx', load_external_data=False)
@@ -165,13 +165,13 @@ PY
 
 ---
 
-## 3. Build the onnx-genai server with CUDA
+## 3. Build the nxrt server with CUDA
 
-The `cuda` Cargo feature lives on `onnx-genai-ort` and is **default-off** so Mac
+The `cuda` Cargo feature lives on `nxrt-ort` and is **default-off** so Mac
 CPU/WebGPU builds are unaffected. ORT must be the CUDA-enabled build from §0.
 
 ```bash
-cd /path/to/onnx-genai
+cd /path/to/nxrt
 export ORT_ROOT=/opt/onnxruntime-gpu-1.27.0
 export LD_LIBRARY_PATH="$ORT_ROOT/lib:/usr/local/cuda/lib64:$LD_LIBRARY_PATH"
 ```
@@ -189,18 +189,18 @@ Start the server. Until the coordinator adds a server-level `cuda` forwarding
 alias, use the **package-qualified** feature:
 
 ```bash
-cargo run --release -p onnx-genai-server \
-  --features onnx-genai-ort/cuda -- \
+cargo run --release -p nxrt-server \
+  --features nxrt-ort/cuda -- \
   --model models/qwen2.5-0.5b-cuda \
   --model-id qwen2.5-0.5b-cuda \
   --addr 127.0.0.1:8080
 ```
 
-After the forwarding alias (`cuda = ["onnx-genai-ort/cuda"]`) is added to
-`onnx-genai-server`, the shorthand is:
+After the forwarding alias (`cuda = ["nxrt-ort/cuda"]`) is added to
+`nxrt-server`, the shorthand is:
 
 ```bash
-cargo run --release --features ort-cuda -p onnx-genai-server -- \
+cargo run --release --features ort-cuda -p nxrt-server -- \
   --model models/qwen2.5-0.5b-cuda \
   --model-id qwen2.5-0.5b-cuda \
   --addr 127.0.0.1:8080
@@ -210,7 +210,7 @@ On startup, confirm the log shows **effective execution providers = [Cuda, Cpu]*
 (Cpu is the safety fallback). If it shows Cpu only:
 
 - The ORT build has no CUDA EP, or `LD_LIBRARY_PATH` is missing CUDA/cuDNN, or
-- the binary was built without `--features onnx-genai-ort/cuda` (then
+- the binary was built without `--features nxrt-ort/cuda` (then
   `ONNX_GENAI_EP=cuda` returns *"CUDA support not compiled in; rebuild with
   --features ort-cuda"*).
 
@@ -270,13 +270,13 @@ vars; the `compare` bin also takes repeated `--runtime NAME|URL|MODEL|FORMAT|SET
 Use the tokenizer from the CUDA package so prompt/generated token counts match.
 
 ```bash
-cd /path/to/onnx-genai
+cd /path/to/nxrt
 export LM_STUDIO_MODEL_ID=qwen05-cuda-bench
-cargo run --release -p onnx-genai-bench --bin compare -- \
+cargo run --release -p nxrt-bench --bin compare -- \
   --runs 5 --warmups 1 --max-tokens 128 \
   --tokenizer models/qwen2.5-0.5b-cuda/tokenizer.json \
   --output docs/benchmarks/h200-cuda-vs-lm-studio.md \
-  --runtime "onnx-genai CUDA|http://127.0.0.1:8080/v1|qwen2.5-0.5b-cuda|ONNX Q4_K_M; fp16 GQA KV|H200 CUDA EP; enable_cuda_graph=1; device KV=1" \
+  --runtime "nxrt CUDA|http://127.0.0.1:8080/v1|qwen2.5-0.5b-cuda|ONNX Q4_K_M; fp16 GQA KV|H200 CUDA EP; enable_cuda_graph=1; device KV=1" \
   --runtime "LM Studio|http://127.0.0.1:1234/v1|${LM_STUDIO_MODEL_ID}|GGUF Q4_K_M|H200 CUDA (llama.cpp); GPU=max; context=2048; parallel=1; speculation=off" \
   --runtime "Ollama|http://127.0.0.1:11434/v1|qwen05-cuda:latest|GGUF Q4_K_M|H200 CUDA (llama.cpp); all layers on GPU" \
   --runtime "Foundry Local|http://127.0.0.1:5273/v1|qwen2.5-0.5b-instruct-cuda-gpu|GGUF Q4_K_M|H200 CUDA-GPU variant"
@@ -351,7 +351,7 @@ flag set used for the measured run.
 - [ ] Mobius `int/cuda-stacked` (or #396+#399+#400) checked out; deps installed.
 - [ ] `models/qwen2.5-0.5b-cuda/` built; node counts verified (24 GQA / 168 MatMulNBits / 1 GatherBlockQuantized / 0 Attention).
 - [ ] `inference_metadata.yaml` present (GQA, fp16 KV, max_len 4096).
-- [ ] Server built `--features onnx-genai-ort/cuda`; startup log shows effective EP = `[Cuda, Cpu]`.
+- [ ] Server built `--features nxrt-ort/cuda`; startup log shows effective EP = `[Cuda, Cpu]`.
 - [ ] **Coherence gate (§6) passes** with the exact flag set to be benchmarked.
 - [ ] LM Studio (CUDA), Ollama (CUDA), Foundry Local (cuda-gpu) all up and reachable.
 - [ ] Benchmark run; report written; SHA + versions + settings recorded.
@@ -364,11 +364,11 @@ Foundry `cuda-gpu-4` variant, Ollama Q4_K_M all-layers-on-GPU:
 
 | runtime | TTFT ms | decode tok/s | total ms |
 |---|--:|--:|--:|
-| **onnx-genai CUDA** | **60.5** | 483.3 | **2178.6** |
+| **nxrt CUDA** | **60.5** | 483.3 | **2178.6** |
 | Foundry Local | 134.3 | 452.9 | 2393.9 |
 | Ollama Q4_K_M | 163.5 | 506.0 | 2185.4 |
 
-onnx-genai wins end-to-end latency (best TTFT + lowest total wall time) and beats
+nxrt wins end-to-end latency (best TTFT + lowest total wall time) and beats
 Foundry on every axis; it trails Ollama's hand-tuned llama.cpp Q4_K_M GEMV by ~4.5%
 on steady-state decode tok/s (the remaining gap is inside ORT's int4 MatMulNBits
 kernel, which is weight-bandwidth bound). Progression this cycle: HTTP decode
@@ -380,16 +380,16 @@ kernel, which is weight-bandwidth bound). Progression this cycle: HTTP decode
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| Startup log shows EP = `[Cpu]` only | ORT build lacks CUDA EP, or CUDA/cuDNN not on loader path, or built without `--features` | Fix `ORT_ROOT`/`LD_LIBRARY_PATH`; rebuild with `--features onnx-genai-ort/cuda` |
-| `"CUDA support not compiled in; rebuild with --features cuda"` | binary built without the cuda feature | rebuild with `--features onnx-genai-ort/cuda` |
+| Startup log shows EP = `[Cpu]` only | ORT build lacks CUDA EP, or CUDA/cuDNN not on loader path, or built without `--features` | Fix `ORT_ROOT`/`LD_LIBRARY_PATH`; rebuild with `--features nxrt-ort/cuda` |
+| `"CUDA support not compiled in; rebuild with --features cuda"` | binary built without the cuda feature | rebuild with `--features nxrt-ort/cuda` |
 | **Garbled tokens on H200, coherent on CPU** | Hopper/ORT CUDA kernel or CUDA graph capture path | §6 isolation: disable `ONNX_GENAI_CUDA_GRAPH=0` first to confirm base CUDA EP |
 | CUDA graph gives no speedup or errors | growing `attention_mask` each step breaks stable-address replay | `ONNX_GENAI_CUDA_GRAPH=1` captures a static-shape decode graph (fixed-capacity padded mask + fixed-address `input_ids`/`position_ids`/logits + always-on CUDA device-resident shared-buffer KV) and replays it via `gpu_graph_id`; prefill stays uncaptured (`gpu_graph_id=-1`). |
 | CUDA graph crashes (heap/illegal access) after the first generation on a reused server session | ORT mishandles re-capturing a new graph under a `gpu_graph_id` it still holds | fixed: each generation claims a process-unique annotation id and releases it on reset/rewind/drop while its buffers are still alive — no action needed on current `main` |
 | `onnx.checker` fails on the model | missing GatherBlockQuantized shape/type stamp | use `int/cuda-stacked` @ 380acf2+; it stamps the op |
-| `build-gguf: unrecognized --runtime onnx-genai` | flag not yet on your branch | emit `inference_metadata.yaml` separately via `feat/onnx-genai-metadata-export`, copy into package |
+| `build-gguf: unrecognized --runtime nxrt` | flag not yet on your branch | emit `inference_metadata.yaml` separately via `feat/onnx-genai-metadata-export`, copy into package |
 | Mobius weight-shape validation error on Q4_K_M | older Mobius normalizer | use #399 (Q4_K normalization → MatMulNBits) or fall back to Q4_0 and note it |
 | Foundry Local runs on CPU | picked a non-cuda variant | select the explicit `cuda-gpu` model id |
-| onnx-genai TTFT very high vs llama.cpp | no fused prefill path / fp32 output head | expected; note prefill is the known deficit, profile separately |
+| nxrt TTFT very high vs llama.cpp | no fused prefill path / fp32 output head | expected; note prefill is the known deficit, profile separately |
 
 ---
 
@@ -411,7 +411,7 @@ foundry service stop 2>/dev/null || true
 - **CUDA EP / flags** — Leon, *Feature-gated CUDA EP, CUDA graphs, and
   device-resident GQA KV* (`.squad/decisions.md`): `ONNX_GENAI_EP=cuda`,
   `ONNX_GENAI_CUDA_DEVICE`, `ONNX_GENAI_CUDA_GRAPH=1`, `ONNX_GENAI_DEVICE_KV=1`;
-  V2 CUDA provider API; `cuda` feature on `onnx-genai-ort`.
+  V2 CUDA provider API; `cuda` feature on `nxrt-ort`.
 - **Device-KV SIGSEGV caveat** — Leon, *Device-resident GQA KV + persistent
   IoBinding* — in-place share-buffer device tensors crash on ORT 1.27 WebGPU;
   device KV is opt-in/experimental. Validate the CUDA analog before trusting it.

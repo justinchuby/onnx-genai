@@ -294,7 +294,7 @@ Run the exact ignored test under the shared host lock and the local task
 queue, holding both across model load and execution:
 
 ```sh
-cargo test --offline -p onnx-genai-engine --no-default-features \
+cargo test --offline -p nxrt-engine --no-default-features \
   --features native-backend --lib \
   native_decode::fixed_capacity_import::real_qwen4_fixed_capacity_import_8_to_16_logical_prefix \
   -- --exact --ignored --nocapture

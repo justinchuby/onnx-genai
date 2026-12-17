@@ -2,7 +2,7 @@
 //!
 //! Pure, safe Rust importer for PyTorch 2.15 PT2 archives (`.pt2`) directly into
 //! [`onnx_runtime_ir::Graph`], [`onnx_runtime_session::InferenceSession`], and
-//! [`onnx_genai_metadata::InferenceMetadata`] — with zero Python or `libtorch` runtime
+//! [`nxrt_metadata::InferenceMetadata`] — with zero Python or `libtorch` runtime
 //! dependencies.
 //!
 //! ## Pipeline
@@ -26,8 +26,8 @@
 //!    (`native_runtime_registry`, `MergePolicy::Permissive`) and optional `ConstantFolding` +
 //!    `DeadNodeElimination` via `onnx-runtime-optimizer`.
 //! 6. **Stateful Metadata Synthesis** ([`metadata`]): For stateful models (or whenever requested),
-//!    emits canonical [`onnx_genai_metadata::InferenceMetadata`] validated through
-//!    [`onnx_genai_metadata::parse_metadata_json`].
+//!    emits canonical [`nxrt_metadata::InferenceMetadata`] validated through
+//!    [`nxrt_metadata::parse_metadata_json`].
 
 #![forbid(unsafe_code)]
 
@@ -45,7 +45,7 @@ use std::io::{Read, Seek};
 use std::path::Path;
 use std::sync::Arc;
 
-use onnx_genai_metadata::InferenceMetadata;
+use nxrt_metadata::InferenceMetadata;
 use onnx_runtime_ir::graph_rewrite::PassContext;
 use onnx_runtime_ir::{Graph, TensorData, WeightRef};
 use onnx_runtime_loader::{Model, ModelMetadata, WeightStore, write_model};
@@ -162,7 +162,7 @@ impl ImportedProgram {
         };
         if let Some(json) = &self.metadata_json {
             meta.metadata_props
-                .push(("onnx_genai.inference_metadata".to_string(), json.clone()));
+                .push(("nxrt.inference_metadata".to_string(), json.clone()));
         }
         Model::new(&self.graph)
             .with_metadata(meta)

@@ -32,7 +32,7 @@ updated: 2026-12-17
 
 ## ORT 后端
 
-ORT 路径通过 `onnx-genai-ort` 使用 ONNX Runtime session。
+ORT 路径通过 `nxrt-ort` 使用 ONNX Runtime session。
 
 其优势包括:
 

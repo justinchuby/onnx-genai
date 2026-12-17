@@ -3080,7 +3080,7 @@ fn report_budget_beyond_physical_cores(threads: usize) {
         return;
     };
     eprintln!(
-        "onnx-genai: CPU decode budget {threads} exceeds the {cores} physical cores available \
+        "nxrt: CPU decode budget {threads} exceeds the {cores} physical cores available \
          to this process; the surplus workers are SMT siblings that contend rather than add \
          throughput, and they cost both CPU per inference and a larger one-off pool \
          construction. Consider {DECODE_THREADS_ENV}={cores} unless a measurement on this host \
@@ -3116,18 +3116,18 @@ pub(crate) fn try_bound_process_to_decode_budget() -> std::result::Result<(), St
     #[cfg(target_os = "linux")]
     if crate::decode_affinity::explicit_decode_affinity_requested() {
         eprintln!(
-            "onnx-genai: CPU decode budget {threads} bounds the native prefill Rayon pool; \
+            "nxrt: CPU decode budget {threads} bounds the native prefill Rayon pool; \
              process CPU affinity is left to the explicit ONNX_GENAI_CPU_DECODE_AFFINITY setting"
         );
     } else if let Some(cpus) = crate::decode_affinity::select_budget_cpus(threads) {
         match crate::decode_affinity::set_current_thread_affinity(&cpus) {
             Ok(()) => eprintln!(
-                "onnx-genai: CPU decode budget {threads} confined the process to {count} CPUs \
+                "nxrt: CPU decode budget {threads} confined the process to {count} CPUs \
                  {cpus:?} (prefill + decode stay off the rest of the machine)",
                 count = cpus.len()
             ),
             Err(message) => eprintln!(
-                "onnx-genai: CPU decode budget {threads}: could not apply process CPU affinity \
+                "nxrt: CPU decode budget {threads}: could not apply process CPU affinity \
                  ({message}); the Rayon thread-count bound still applies"
             ),
         }
@@ -3139,11 +3139,11 @@ pub(crate) fn try_bound_process_to_decode_budget() -> std::result::Result<(), St
         .build_global()
     {
         Ok(()) => eprintln!(
-            "onnx-genai: CPU decode budget {threads} bounded the global Rayon pool \
+            "nxrt: CPU decode budget {threads} bounded the global Rayon pool \
              (native prefill parallelism capped at {threads} workers)"
         ),
         Err(err) => eprintln!(
-            "onnx-genai: CPU decode budget {threads}: the global Rayon pool was already built \
+            "nxrt: CPU decode budget {threads}: the global Rayon pool was already built \
              and cannot be resized ({err}); set the budget before the first inference to bound \
              native prefill parallelism"
         ),
@@ -3445,7 +3445,7 @@ pub(crate) fn report_decode_affinity_policy(message: &str) {
     static REPORTED: OnceLock<()> = OnceLock::new();
     if REPORTED.set(()).is_ok() {
         eprintln!(
-            "onnx-genai: native CPU worker affinity policy: {message}. \
+            "nxrt: native CPU worker affinity policy: {message}. \
              This configures CPU kernels only and does not select the decode backend"
         );
     }
@@ -3457,7 +3457,7 @@ fn report_decode_affinity_failure(message: &str) {
     static REPORTED: OnceLock<()> = OnceLock::new();
     if REPORTED.set(()).is_ok() {
         eprintln!(
-            "onnx-genai: decode-pool CPU affinity unavailable; \
+            "nxrt: decode-pool CPU affinity unavailable; \
              continuing without pinning ({message})"
         );
     }
@@ -4280,7 +4280,7 @@ fn with_dense_decode_pool_scope<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 fn report_decode_strategy_precedence(message: &str) {
     static REPORTED: OnceLock<()> = OnceLock::new();
     if REPORTED.set(()).is_ok() {
-        eprintln!("onnx-genai: decode strategy selection: {message}");
+        eprintln!("nxrt: decode strategy selection: {message}");
     }
 }
 

@@ -117,7 +117,7 @@ def build_decoder_cuda(path: Path) -> None:
     )
     save_model(
         ir.Model(
-            graph, ir_version=8, producer_name="onnx-genai tiny-gemma4-vlm-cuda fixture"
+            graph, ir_version=8, producer_name="nxrt tiny-gemma4-vlm-cuda fixture"
         ),
         path,
     )

@@ -2,7 +2,7 @@
 //! CUDA plugin execution provider (`libonnx_runtime_ep_cuda_plugin.so` /
 //! `onnx_runtime_ep_cuda_plugin.dll`).
 //!
-//! Host crates (`onnx-runtime-session`, `onnx-genai-engine`, `onnx-runtime-python`)
+//! Host crates (`onnx-runtime-session`, `nxrt-engine`, `onnx-runtime-python`)
 //! use this module to locate and load `onnx-runtime-ep-cuda-plugin` at runtime
 //! instead of statically linking `onnx-runtime-ep-cuda`.
 

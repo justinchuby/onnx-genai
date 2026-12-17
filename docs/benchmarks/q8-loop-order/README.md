@@ -10,11 +10,11 @@ operator's separate final-output-bank initialization is excluded. This study
 does not measure or claim that an entire projection/operator is allocation-free.
 
 The complete measured source snapshot is
-[`362580b`](https://github.com/justinchuby/onnx-genai/commit/362580bc8f627e1f5b0aa1b12070dd302c72aa59).
+[`362580b`](https://github.com/justinchuby/nxrt/commit/362580bc8f627e1f5b0aa1b12070dd302c72aa59).
 Use that snapshot and the recorded source hashes for measurement reproduction.
 
 The production base is
-[`bb8ec2e`](https://github.com/justinchuby/onnx-genai/commit/bb8ec2e887ba7f7e13296236c698e329cba94f7a).
+[`bb8ec2e`](https://github.com/justinchuby/nxrt/commit/bb8ec2e887ba7f7e13296236c698e329cba94f7a).
 The only change to the production module is a `cfg(test)` study declaration.
 The [study module](../../../crates/onnx-runtime-ep-cpu/src/kernels/packed_projection/loop_order_study.rs)
 contains the candidate. Its recipe matches the production one except that it

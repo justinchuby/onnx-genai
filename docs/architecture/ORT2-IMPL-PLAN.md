@@ -28,7 +28,7 @@
 | `onnx-runtime-capi` | 🔨 skeleton | `OrtErrorCode` + version export; Tier-1 entry points TODO. |
 
 All six are wired into the root workspace and build **standalone** (no
-`onnx-genai-ort` / ORT C-lib dependency):
+`nxrt-ort` / ORT C-lib dependency):
 
 ```bash
 cargo build -p onnx-runtime-ir -p onnx-runtime-loader -p onnx-runtime-ep-api \
@@ -162,7 +162,7 @@ Tier-1 C ABI: `OrtGetApiBase` + `CreateSession` + `Run`.
 
 `ort2-milestone-bert`: **run BERT on CPU, output matches upstream ORT.** Requires
 A + B + C + D (+ E for the C-API path). Add a conformance test comparing against
-`onnx-genai-ort` output on a small BERT.
+`nxrt-ort` output on a small BERT.
 
 ---
 

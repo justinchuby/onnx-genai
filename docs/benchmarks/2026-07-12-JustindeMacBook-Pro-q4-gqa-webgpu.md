@@ -11,7 +11,7 @@ on WebGPU. The model passed the correctness gate:
 The capital of France is Paris.
 ```
 
-Q4 + GQA raises onnx-genai WebGPU decode from the prior correctness-valid fp16
+Q4 + GQA raises nxrt WebGPU decode from the prior correctness-valid fp16
 GQA result of 19.40/19.07 tok/s to **30.52/29.21 tok/s** (short/long), a
 57.3%/53.2% improvement. It remains slower than the correctness-valid Q4 CPU
 result of 40.17/31.53 tok/s and is still **6.61x/7.59x behind** the matched LM
@@ -26,12 +26,12 @@ Studio Metal run.
 | memory | 32 GB unified |
 | OS | macOS 26.5.1 / Darwin 25.5.0 arm64 |
 | rustc | rustc 1.97.0 (2d8144b78 2026-07-07) |
-| onnx-genai commit | `2011f20575f6aff874a4c65d2e47ad2d068c66f8` |
+| nxrt commit | `2011f20575f6aff874a4c65d2e47ad2d068c66f8` |
 | Mobius branch / commit | `int/q4-gqa-bench` / `cc8a59c` |
 | working tree before run | dirty only from pre-existing `.squad/agents/batty/history.md` |
 | power | AC Power; battery 100%; macOS powermode=0 |
-| run timestamps | onnx-genai 20:05:11 PDT; LM Studio 20:05:56 PDT |
-| harness | `onnx-genai-bench compare`; 1 warmup, 5 measured runs, max_tokens=64, greedy |
+| run timestamps | nxrt 20:05:11 PDT; LM Studio 20:05:56 PDT |
+| harness | `nxrt-bench compare`; 1 warmup, 5 measured runs, max_tokens=64, greedy |
 | runtimes | ORT 1.27 WebGPU; LM Studio llama.cpp 2.24.0 |
 
 Each runtime was benchmarked while it was the only benchmark model loaded. LM
@@ -47,8 +47,8 @@ The ONNX model and LM Studio read the same source GGUF bytes:
 | Q4+GQA `model.onnx` | 352,360 bytes | `aee4115746d877c44a4024d658028d9ce8aa7d2a15640b600226951427b62d29` |
 | Q4+GQA `model.onnx.data` | 753,762,304 bytes | `e1e25e6e1e212dbb3eda8663dd7bf40968a28b0f8d7846d8909281d6b4c62190` |
 
-`build-gguf` does not accept `--runtime onnx-genai`, so the model was built with
-`--keep-quantized --dtype f16 --ep webgpu`; the Mobius onnx-genai emitter was
+`build-gguf` does not accept `--runtime nxrt`, so the model was built with
+`--keep-quantized --dtype f16 --ep webgpu`; the Mobius nxrt emitter was
 then used separately to write `inference_metadata.yaml`. The active contract is:
 
 ```yaml
@@ -114,7 +114,7 @@ Both runtimes answered the pre-benchmark prompt coherently:
 
 ```text
 Prompt: What is the capital of France? Answer in one short sentence.
-onnx-genai Q4+GQA WebGPU: The capital of France is Paris.
+nxrt Q4+GQA WebGPU: The capital of France is Paris.
 LM Studio Q4 Metal:       The capital of France is Paris.
 ```
 
@@ -127,12 +127,12 @@ work, and first-token decode. Decode throughput excludes TTFT.
 
 | prompt | runtime | TTFT ms ↓ | decode tok/s ↑ | total ms ↓ | estimated prefill tok/s ↑ | output tokens |
 |---|---|---:|---:|---:|---:|---:|
-| short (59) | onnx-genai Q4+GQA WebGPU | 86.0 / 91.4 | 30.52 / 30.70 | 2148.3 / 2155.6 | 685.7 / 727.8 | 64 / 64 |
+| short (59) | nxrt Q4+GQA WebGPU | 86.0 / 91.4 | 30.52 / 30.70 | 2148.3 / 2155.6 | 685.7 / 727.8 | 64 / 64 |
 | short (59) | LM Studio Q4 Metal | **64.7 / 73.5** | **201.60 / 216.85** | **368.5 / 443.4** | **911.6 / 1264.5** | 64 / 64 |
-| long (858) | onnx-genai Q4+GQA WebGPU | 407.5 / 430.1 | 29.21 / 31.02 | 1815.5 / 1861.7 | 2105.5 / 2135.8 | 42 / 42 |
+| long (858) | nxrt Q4+GQA WebGPU | 407.5 / 430.1 | 29.21 / 31.02 | 1815.5 / 1861.7 | 2105.5 / 2135.8 | 42 / 42 |
 | long (858) | LM Studio Q4 Metal | **60.7 / 73.5** | **221.82 / 243.75** | **337.0 / 387.2** | **14130.3 / 16230.8** | 64 / 64 |
 
-The onnx-genai long response reached EOS at 42 tokens. Decode tok/s remains
+The nxrt long response reached EOS at 42 tokens. Decode tok/s remains
 per-token comparable; long total latency is not directly comparable to LM
 Studio's 64-token completion.
 
@@ -186,27 +186,27 @@ requested Q4 and fused attention operators.
 cd /Users/justinc/Documents/GitHub/mobius
 git switch int/q4-gqa-bench
 PYTHONPATH=src conda run -n onnx python -m mobius build-gguf \
-  /Users/justinc/Documents/GitHub/onnx-genai/models/gguf/qwen2.5-0.5b-instruct-q4_0.gguf \
+  /Users/justinc/Documents/GitHub/nxrt/models/gguf/qwen2.5-0.5b-instruct-q4_0.gguf \
   --keep-quantized --dtype f16 --ep webgpu \
-  --output /Users/justinc/Documents/GitHub/onnx-genai/models/qwen2.5-0.5b-q4-gqa-webgpu
+  --output /Users/justinc/Documents/GitHub/nxrt/models/qwen2.5-0.5b-q4-gqa-webgpu
 
-cd /Users/justinc/Documents/GitHub/onnx-genai
+cd /Users/justinc/Documents/GitHub/nxrt
 cp models/qwen2.5-0.5b-q4-onnx-fixed/{tokenizer.json,tokenizer_config.json,vocab.json,merges.txt} \
   models/qwen2.5-0.5b-q4-gqa-webgpu/
 
 cd /Users/justinc/Documents/GitHub/mobius
 PYTHONPATH=src conda run -n onnx python -c \
-  "import dataclasses; from pathlib import Path; from mobius._builder import resolve_dtype; from mobius.integrations.gguf._reader import GGUFModel; from mobius.integrations.gguf._config_mapping import gguf_to_config; from mobius.integrations.onnx_genai.inference_metadata import generate_inference_metadata,_to_yaml; g=GGUFModel('/Users/justinc/Documents/GitHub/onnx-genai/models/gguf/qwen2.5-0.5b-instruct-q4_0.gguf'); c=dataclasses.replace(gguf_to_config(g),dtype=resolve_dtype('f16')); Path('/Users/justinc/Documents/GitHub/onnx-genai/models/qwen2.5-0.5b-q4-gqa-webgpu/inference_metadata.yaml').write_text(_to_yaml(generate_inference_metadata(c,max_sequence_length=4096)),encoding='utf-8')"
+  "import dataclasses; from pathlib import Path; from mobius._builder import resolve_dtype; from mobius.integrations.gguf._reader import GGUFModel; from mobius.integrations.gguf._config_mapping import gguf_to_config; from mobius.integrations.nxrt.inference_metadata import generate_inference_metadata,_to_yaml; g=GGUFModel('/Users/justinc/Documents/GitHub/nxrt/models/gguf/qwen2.5-0.5b-instruct-q4_0.gguf'); c=dataclasses.replace(gguf_to_config(g),dtype=resolve_dtype('f16')); Path('/Users/justinc/Documents/GitHub/nxrt/models/qwen2.5-0.5b-q4-gqa-webgpu/inference_metadata.yaml').write_text(_to_yaml(generate_inference_metadata(c,max_sequence_length=4096)),encoding='utf-8')"
 ```
 
 ### Verify graph and correctness
 
 ```bash
-cd /Users/justinc/Documents/GitHub/onnx-genai
+cd /Users/justinc/Documents/GitHub/nxrt
 conda run -n onnx python -c \
   "from collections import Counter; import onnx; m=onnx.load('models/qwen2.5-0.5b-q4-gqa-webgpu/model.onnx',load_external_data=False); c=Counter((n.domain,n.op_type) for n in m.graph.node); print(c[('com.microsoft','MatMulNBits')],c[('com.microsoft','GroupQueryAttention')],sum(v for (d,o),v in c.items() if o=='Attention'))"
 
-ONNX_GENAI_EP=webgpu cargo run --release -p onnx-genai-server -- \
+ONNX_GENAI_EP=webgpu cargo run --release -p nxrt-server -- \
   --model models/qwen2.5-0.5b-q4-gqa-webgpu \
   --model-id qwen2.5-0.5b-q4-gqa-webgpu \
   --addr 127.0.0.1:8080
@@ -217,32 +217,32 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 For the placement audit, temporarily change `Environment::new` in
-`crates/onnx-genai-ort/src/env.rs` from
+`crates/nxrt-ort/src/env.rs` from
 `ORT_LOGGING_LEVEL_WARNING` to `ORT_LOGGING_LEVEL_VERBOSE`, capture one server
 startup, stop the server, then restore the file:
 
 ```bash
-ONNX_GENAI_EP=webgpu cargo run --release -p onnx-genai-server -- \
+ONNX_GENAI_EP=webgpu cargo run --release -p nxrt-server -- \
   --model models/qwen2.5-0.5b-q4-gqa-webgpu \
   --model-id qwen2.5-0.5b-q4-gqa-webgpu \
   --addr 127.0.0.1:8080 \
   > models/.scratch/q4-gqa-bench/placement.log 2>&1
-git checkout -- crates/onnx-genai-ort/src/env.rs
+git checkout -- crates/nxrt-ort/src/env.rs
 ```
 
-### Benchmark onnx-genai
+### Benchmark nxrt
 
 ```bash
-cargo run --release -p onnx-genai-bench --bin compare -- \
+cargo run --release -p nxrt-bench --bin compare -- \
   --runs 5 --warmups 1 --max-tokens 64 \
   --output models/.scratch/q4-gqa-bench/ours.md \
-  --runtime 'onnx-genai WebGPU Q4+GQA|http://127.0.0.1:8080/v1|qwen2.5-0.5b-q4-gqa-webgpu|same-source Q4_0 ONNX; 168 MatMulNBits; 24 GroupQueryAttention; fp16 KV|WebGPU EP; ORT 1.27.0; coherence verified (Paris)'
+  --runtime 'nxrt WebGPU Q4+GQA|http://127.0.0.1:8080/v1|qwen2.5-0.5b-q4-gqa-webgpu|same-source Q4_0 ONNX; 168 MatMulNBits; 24 GroupQueryAttention; fp16 KV|WebGPU EP; ORT 1.27.0; coherence verified (Paris)'
 ```
 
 ### Benchmark LM Studio and restore state
 
 ```bash
-cd /Users/justinc/Documents/GitHub/onnx-genai
+cd /Users/justinc/Documents/GitHub/nxrt
 mkdir -p models/.scratch/q4-gqa-bench/lmstudio-backup
 cp -pR "$HOME/.cache/lm-studio/.internal" \
   models/.scratch/q4-gqa-bench/lmstudio-backup/internal
@@ -258,7 +258,7 @@ lms load 'qwen2.5-0.5b-instruct@q4_0' \
   --gpu max --context-length 2048 --parallel 1 \
   --no-speculative-draft-mtp --identifier qwen05-q4-gpu-bench -y
 
-cargo run --release -p onnx-genai-bench --bin compare -- \
+cargo run --release -p nxrt-bench --bin compare -- \
   --runs 5 --warmups 1 --max-tokens 64 \
   --output models/.scratch/q4-gqa-bench/lm-gpu.md \
   --runtime 'LM Studio GPU Q4_0|http://127.0.0.1:1234/v1|qwen05-q4-gpu-bench|exact source GGUF Q4_0|llama.cpp Metal 2.24.0; GPU=max; context=2048; parallel=1; speculation=off'

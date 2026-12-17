@@ -18,11 +18,11 @@ updated: 2026-12-15
 # Continuous Batching
 
 > [!summary] 回答的问题
-> 多条生成请求并发到达时，运行时如何判断解码后端是否支持连续批处理、在固定物理行上动态准入与回收序列、在 CPU/Metal/混合架构上以 `O(1)` 指针交换实现多槽位交错分块 prefill，并通过 decode-repay 节拍器保护在线 decode 延迟，以及独立的 `onnx-genai-scheduler` 如何提供公平共享与符号级批次准入？
+> 多条生成请求并发到达时，运行时如何判断解码后端是否支持连续批处理、在固定物理行上动态准入与回收序列、在 CPU/Metal/混合架构上以 `O(1)` 指针交换实现多槽位交错分块 prefill，并通过 decode-repay 节拍器保护在线 decode 延迟，以及独立的 `nxrt-scheduler` 如何提供公平共享与符号级批次准入？
 
 ## 一、能力声明与真实占用观测（`BatchingCapability` 与 `BatchOccupancy`）
 
-在 `crates/onnx-genai-engine/src/batched.rs` 中，引擎不靠启发式猜测是否能批处理，而是用两类显式结构区分“能不能批”与“每轮推进了几行”：
+在 `crates/nxrt-engine/src/batched.rs` 中，引擎不靠启发式猜测是否能批处理，而是用两类显式结构区分“能不能批”与“每轮推进了几行”：
 
 - **`BatchingCapability`**：用 `max_concurrent_sequences: Option<usize>` 描述解码路径的结构性上限——`None` 表示无结构上限（仅受内存与 `--max-batch` 约束），`Some(1)` 表示该解码路径只能单序列推进；附带面向运维的 `reason` 字符串（可用于日志与 `/v1/resources`）。`effective_max_batch(requested)` 会把请求宽度钳制到合法区间（注意：具体适配器构造仍可能有更严格契约，例如 Native CUDA 的 `NativeBatchedDecodeSession` 要求 `max_batch` 精确等于已钉死的 CUDA 批宽，而非仅小于等于）。
 - **`BatchOccupancy`**：记录每次调用批执行器推进的行数。在真正共享一次模型前向的 ORT 与 Native CUDA 路径上，它直接反映同一前向共解码的序列数；而在非 CUDA 的多槽位交错路径（`NativeSlotBatchedDecodeSession`）上，它统计的是本轮 `step_select` 调度的槽位数，而非单次模型调用合并的行数。
@@ -53,7 +53,7 @@ flowchart LR
 - **共享单次前向**：ORT 静态/共享缓冲路径（`BatchedStaticCacheDecodeSession`、`BatchedSharedBufferDecodeSession`）与 Native CUDA 路径（`NativeBatchedDecodeSession`）在一次模型调用中共同推进多条序列。
 - **多槽位顺序交错前向**：非 CUDA Native 路径（CPU、Drift Metal、混合 GDN/Conv/PLE/QSA）通过 `NativeSlotBatchedDecodeSession` 驱动多条并发序列；在 `step_select` 中逐槽切换状态并分别执行 `decode_next_logits(&[token], ...)`，通过分块 prefill 与槽位交错把短请求与在线 decode 穿插推进。
 
-`crates/onnx-genai-engine/src/native_decode/slot_batch.rs` 定义了多槽位切换的零拷贝核心：
+`crates/nxrt-engine/src/native_decode/slot_batch.rs` 定义了多槽位切换的零拷贝核心：
 
 - **每槽位独立物理状态（`NativeSlotState`）**：为每个并发槽位持有独立的 `NativePastMap`（涵盖 KV cache 及 GDN/Conv/PLE/QSA 循环/压缩状态）、`current_len` 与 `kv_dirty_rows`。
 - **`O(1)` 指针交换与异常安全守卫（`with_slot_state`）**：切换活跃槽位时直接用 `std::mem::swap` 互换 `past`/`current_len`/`kv_dirty_rows`，零张量拷贝、不重新导入 Metal UMA 共享缓冲。内嵌 `SlotSwapGuard` 在 `Drop` 中无条件换回状态；若前向过程中发生 panic unwind，会立即失活受损槽位并重置共享解码器，避免留下撕裂边界。
@@ -77,9 +77,9 @@ flowchart LR
 
 单序列层面的分块 prefill 与查询轴补齐原理见 [[performance/Chunked Prefill]]。
 
-## 五、独立的调度器策略与组件管线符号准入（`onnx-genai-scheduler`）
+## 五、独立的调度器策略与组件管线符号准入（`nxrt-scheduler`）
 
-`ContinuousBatchManager` 本身按 FIFO 准入物理行；而 `crates/onnx-genai-scheduler` 为独立调度器与多组件管线提供两套与具体张量轴号解耦的通用原语：
+`ContinuousBatchManager` 本身按 FIFO 准入物理行；而 `crates/nxrt-scheduler` 为独立调度器与多组件管线提供两套与具体张量轴号解耦的通用原语：
 
 - **优先级公平共享（`policy.rs::FairSharePolicy`）**：由独立的 `Scheduler` 在配置为 fair-share 模式时选用，面向 `(Low, Normal, High)` 三个优先级类实现赤字加权轮询（deficit-weighted round-robin）。所有权重必须非零以维持防饿死保证；空闲类不累积也不保留赤字信用，防止沉寂类苏醒后囤积突发流量。
 - **符号级物化批次准入（`batch_admission.rs`）**：由组件管线批处理路径（`pipeline/batching.rs`）调用，不硬编码轴编号，而是由 `BatchPolicy` 声明每个形状符号的聚合规则（`BatchDimensionAggregation::Sum` 用于 packed/request 计数轴，`Maximum` 用于 padded/invariant 轴）、必须一致的维度集合（`uniform_dimensions`）以及物化后尺寸乘积上限（`MaterializedBudget`，天然把 padding 计入预算）。`group_batch_contributions` 在**不重排请求**的前提下贪心切分最大连续合法分组；若单条请求本身就超出预算，直接返回 `BatchAdmissionError::BudgetExceeded`。
@@ -94,11 +94,11 @@ flowchart LR
 
 ## 正式来源
 
-- [`batched.rs`](../../crates/onnx-genai-engine/src/batched.rs)
-- [`native_decode/slot_batch.rs`](../../crates/onnx-genai-engine/src/native_decode/slot_batch.rs)
-- [`onnx-genai-scheduler/src/lib.rs`](../../crates/onnx-genai-scheduler/src/lib.rs)
-- [`onnx-genai-scheduler/src/policy.rs`](../../crates/onnx-genai-scheduler/src/policy.rs)
-- [`onnx-genai-scheduler/src/batch_admission.rs`](../../crates/onnx-genai-scheduler/src/batch_admission.rs)
+- [`batched.rs`](../../crates/nxrt-engine/src/batched.rs)
+- [`native_decode/slot_batch.rs`](../../crates/nxrt-engine/src/native_decode/slot_batch.rs)
+- [`nxrt-scheduler/src/lib.rs`](../../crates/nxrt-scheduler/src/lib.rs)
+- [`nxrt-scheduler/src/policy.rs`](../../crates/nxrt-scheduler/src/policy.rs)
+- [`nxrt-scheduler/src/batch_admission.rs`](../../crates/nxrt-scheduler/src/batch_admission.rs)
 
 ## 相关笔记
 

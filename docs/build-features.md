@@ -29,12 +29,12 @@ Feature names are a claim; the binary is the evidence. The two differ by ~13 MB
 and by every kernel symbol:
 
 ```console
-$ strings -a target/release/onnx-genai | grep -c matmul_nbits_gemv
+$ strings -a target/release/nxrt | grep -c matmul_nbits_gemv
 129     # native-cuda
 0       # ort-cuda
 ```
 
-`cargo tree -p onnx-genai-cli -i onnx-runtime-ep-cuda` printing "nothing to
+`cargo tree -p nxrt-cli -i onnx-runtime-ep-cuda` printing "nothing to
 print" is the other tell.
 
 ## Which crates offer a choice
@@ -45,14 +45,14 @@ with.
 
 | Crate | CUDA features |
 | --- | --- |
-| `onnx-genai-cli` | `ort-cuda`, `native-cuda` |
-| `onnx-genai-server` | `ort-cuda`, `native-cuda` |
-| `onnx-genai-engine` | `ort-cuda`, `native-cuda` |
-| `onnx-genai-bench` | `ort-cuda`, `native-cuda` |
-| `onnx-genai-capi` | `ort-cuda` only — the C ABI has no native path |
-| `onnx-genai` (Rust) | `cuda` — ONNX Runtime reference support |
+| `nxrt-cli` | `ort-cuda`, `native-cuda` |
+| `nxrt-server` | `ort-cuda`, `native-cuda` |
+| `nxrt-engine` | `ort-cuda`, `native-cuda` |
+| `nxrt-bench` | `ort-cuda`, `native-cuda` |
+| `nxrt-capi` | `ort-cuda` only — the C ABI has no native path |
+| `nxrt` (Rust) | `cuda` — ONNX Runtime reference support |
 | `onnx-runtime-python` (`nxrt.genai`) | Default `genai` uses Native CPU; `cuda` enables Native CUDA, `ort-cuda` enables explicit ORT CUDA reference support |
-| `onnx-genai-ort` | `cuda` — it *is* the ONNX Runtime binding |
+| `nxrt-ort` | `cuda` — it *is* the ONNX Runtime binding |
 | `onnx-runtime-session`, `onnx-runtime-ep-cuda`, `onnx-runtime-python` | `cuda` — native only, no alternative |
 
 ## `native-cuda` implies `native-backend`
@@ -77,13 +77,13 @@ never build-depend on a toolkit — the driver is `dlopen`ed at runtime.
 
 ```bash
 # Measure our kernels.
-cargo build --release -p onnx-genai-cli --features native-cuda --bin onnx-genai
+cargo build --release -p nxrt-cli --features native-cuda --bin nxrt
 
 # The wheel-compatible path.
-cargo build --release -p onnx-genai-cli --no-default-features \
-  --features cuda-13000,ort-cuda,onnx-genai-server/metrics --bin onnx-genai
+cargo build --release -p nxrt-cli --no-default-features \
+  --features cuda-13000,ort-cuda,nxrt-server/metrics --bin nxrt
 
 # A/B the two providers in one bench binary.
-cargo build --release -p onnx-genai-bench --features native-cuda,ort-cuda \
+cargo build --release -p nxrt-bench --features native-cuda,ort-cuda \
   --bin profile_native
 ```

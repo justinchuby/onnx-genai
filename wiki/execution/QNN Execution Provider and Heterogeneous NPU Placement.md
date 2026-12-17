@@ -29,7 +29,7 @@ updated: 2026-12-17
 2. **多图/多会话共享同一份大模型权重**:为了兼顾 prefill 吞吐与 decode 延迟，同一模型往往会编译出多个形状特化图（例如 `AR-64` prefill 与 `AR-1` decode，或 `AR-32`/`AR-64`/`AR-128` 桶），若各自独立拷贝常驻权重，DDR 与片上内存占用会成倍膨胀。
 3. **跨设备异构放置与量化表达**:单个模型常需要按硬件能力、实测速率与实时内存预算在 NPU、GPU 与 CPU 之间切分，同时避免引入厂商私有算子（如 `com.microsoft::MatMulNBits` 或 `com.microsoft::GroupQueryAttention`）。
 
-`onnx-genai` 用四层可组合、厂商无关的机制解决上述问题，而不是把 NPU 逻辑硬编码在生成引擎里。
+`nxrt` 用四层可组合、厂商无关的机制解决上述问题，而不是把 NPU 逻辑硬编码在生成引擎里。
 
 ## 一、各组件边界与执行路径
 
@@ -73,7 +73,7 @@ flowchart TB
 | 按需异构放置规划 | `onnx-runtime-session::placement` | 基于节点级 `supports_op`、硬件画像、可选 `MemoryGovernor` 预算与调用方约束，先做节点级溢出再复用 `hetero` 生成凸分区 |
 | 跨会话权重与插件上下文缓存 | `onnx-runtime-ep-api::shared_weights`、`onnx-runtime-session::epcontext_cache` | 按 SHA-256 `WeightId` 内容寻址管理跨会话共享工件；为符合条件的主 `PluginExecutionProvider` 提供组级 `EPContext` 磁盘缓存 |
 | 原生 QAIRT/QNN EP | `onnx-runtime-ep-qnn`、`onnx-runtime-qnn-sys` | 纯 Rust 零 SDK 编译依赖动态加载 `QnnHtp`/`QnnGpu`/`QnnSystem`，在自身编译 pass 中完成子图发现、QDQ 融合、暂存缓冲注册与二进制上下文序列化 |
-| 静态 KV 双图解码 | `onnx-genai-engine::native_decode::static_kv_dual` | 在调用方提供的单个 provider 上特化出共享固定 KV 状态的 `AR-N` prefill 与 `AR-1` decode 会话（不驱动 `PlacementPlanner`） |
+| 静态 KV 双图解码 | `nxrt-engine::native_decode::static_kv_dual` | 在调用方提供的单个 provider 上特化出共享固定 KV 状态的 `AR-N` prefill 与 `AR-1` decode 会话（不驱动 `PlacementPlanner`） |
 
 ## 二、原生纯 Rust QAIRT/QNN EP（`onnx-runtime-ep-qnn`）
 
@@ -158,7 +158,7 @@ flowchart TB
 
 ## 五、静态 KV 双图解码（`StaticKvDualGraph`）
 
-针对要求编译期固定输入形状的加速器，`crates/onnx-genai-engine/src/native_decode/static_kv_dual.rs` 在**调用方提供的单个 provider** 上把同一个静态 KV 模型图分别特化为配对的两个会话（不自动调用 `PlacementPlanner` 或创建 `SharedWeightGroup`）:
+针对要求编译期固定输入形状的加速器，`crates/nxrt-engine/src/native_decode/static_kv_dual.rs` 在**调用方提供的单个 provider** 上把同一个静态 KV 模型图分别特化为配对的两个会话（不自动调用 `PlacementPlanner` 或创建 `SharedWeightGroup`）:
 
 1. **`prefill_session`（`AR-N`）**:以固定块大小 `prefill_chunk = N` 批量处理 prompt 完整分块，释放 NPU/矩阵单元吞吐（当 `prefill_chunk = 1` 时退化为单会话）。
 2. **`decode_session`（`AR-1`）**:处理不足 `N` 的 prompt 尾块（避免用 padding 污染固定容量 KV cache），随后驱动逐 token 自回归生成。

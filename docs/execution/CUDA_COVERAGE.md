@@ -67,10 +67,10 @@ one passing test, not zero selected or one ignored.
 ```bash
 export CUDA_VISIBLE_DEVICES=0 ONNX_GENAI_CUDA_DEVICE=0 NXRT_REQUIRE_CUDA=1
 scripts/hostlock.sh run --reason "M5 CUDA lifecycle assertions" --wait -- bash -eu -c '
-  cargo test --release -p onnx-genai-engine --features gpu-tests,cuda-13000 \
+  cargo test --release -p nxrt-engine --features gpu-tests,cuda-13000 \
     --test native_cuda_default_off_state_capture_gpu \
     parked_named_cuda_checkpoint_restores_original_capture_bindings -- --exact --nocapture
-  cargo test --release -p onnx-genai-engine --features gpu-tests,cuda-13000 \
+  cargo test --release -p nxrt-engine --features gpu-tests,cuda-13000 \
     --lib engine::native_session_snapshot::tests::parked_cuda_restore_fence_failure_quarantines_only_parked_owner \
     -- --exact --nocapture
 '
@@ -82,7 +82,7 @@ after an injected post-write fence failure. Compilation and source scans do
 not satisfy either assertion.
 
 For the **normal Engine throughput** comparison, build
-`cargo build --release -p onnx-genai-bench --features native-cuda --bin profile_native`
+`cargo build --release -p nxrt-bench --features native-cuda --bin profile_native`
 at both the candidate and its comparison base (`e96c619dcc` for the initial
 acceptance). Retain separate binaries and export their absolute paths as `HEAD_BIN`
 and `BASE_BIN`. Export `MODEL` as the absolute path to the same fully resident,
@@ -92,7 +92,7 @@ context for 8,192 prompt tokens plus generation). Run from the candidate checkou
 ```bash
 scripts/hostlock.sh run --reason "M5 CUDA paired Engine throughput" --wait -- bash -eu -c '
   common=(--pipeline --model "$MODEL" --backend native --ep cuda
-          --prompt-file crates/onnx-genai-bench/testdata/long-prompt.txt)
+          --prompt-file crates/nxrt-bench/testdata/long-prompt.txt)
   for pair in 1 2 3 4; do
     bins=("$BASE_BIN" "$HEAD_BIN")
     if (( pair % 2 == 0 )); then bins=("$HEAD_BIN" "$BASE_BIN"); fi

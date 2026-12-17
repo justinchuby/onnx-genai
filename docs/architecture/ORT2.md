@@ -1738,7 +1738,7 @@ core, so no score or value accumulation crosses a cumulative-length boundary.
 
 ### 13.4 KV Cache Integration
 
-Flash Attention with paged KV cache (from onnx-genai's KV system):
+Flash Attention with paged KV cache (from nxrt's KV system):
 
 ```rust
 /// FlashAttention reads KV directly from paged cache — no copy needed.
@@ -3019,7 +3019,7 @@ impl From<&Error> for OrtErrorCode {
 ## 23. Crate Structure
 
 ```
-onnx-genai/                               (monorepo)
+nxrt/                               (monorepo)
 ├── crates/
 │   │
 │   │  ── Runtime layer (new — ORT 2.0) ──
@@ -3039,16 +3039,16 @@ onnx-genai/                               (monorepo)
 │   ├── onnx-runtime-autotuner/                    # Agent-driven optimization loop
 │   │
 │   │  ── GenAI layer (existing) ──
-│   ├── onnx-genai/                      # Main crate / facade
-│   ├── onnx-genai-engine/               # Batching, speculative, pipeline
-│   ├── onnx-genai-kv/                   # KV cache (paged, tiered, heterogeneous)
-│   ├── onnx-genai-server/               # OpenAI HTTP API
-│   ├── onnx-genai-router/               # Multi-node routing
-│   ├── onnx-genai-scheduler/            # GenAI scheduling
-│   ├── onnx-genai-ort/                  # ORT C API bindings (current backend)
-│   ├── onnx-genai-metadata/             # inference_metadata.yaml schema
-│   ├── onnx-genai-preprocess/           # Image/tokenizer preprocessing
-│   └── onnx-genai-bench/               # Benchmark tools
+│   ├── nxrt/                      # Main crate / facade
+│   ├── nxrt-engine/               # Batching, speculative, pipeline
+│   ├── nxrt-kv/                   # KV cache (paged, tiered, heterogeneous)
+│   ├── nxrt-server/               # OpenAI HTTP API
+│   ├── nxrt-router/               # Multi-node routing
+│   ├── nxrt-scheduler/            # GenAI scheduling
+│   ├── nxrt-ort/                  # ORT C API bindings (current backend)
+│   ├── nxrt-metadata/             # inference_metadata.yaml schema
+│   ├── nxrt-preprocess/           # Image/tokenizer preprocessing
+│   └── nxrt-bench/               # Benchmark tools
 │
 ├── native-eps/
 │   ├── cpu/                              # C++ CPU kernels (oneDNN FFI)
@@ -3077,10 +3077,10 @@ EP compatibility:
 GenAI crates are backend-agnostic:
 
 ```toml
-# In onnx-genai-engine/Cargo.toml
+# In nxrt-engine/Cargo.toml
 [features]
 default = ["backend-ort"]
-backend-ort = ["dep:onnx-genai-ort"]      # upstream ORT via C API
+backend-ort = ["dep:nxrt-ort"]      # upstream ORT via C API
 backend-nxrt = ["dep:onnx-runtime-session"]        # our runtime
 ```
 
@@ -4134,7 +4134,7 @@ Example: Decode → Prefill transition (new long-context request arrives)
 ### 32.5 GenAI Integration Point
 
 ```rust
-// In onnx-genai-engine:
+// In nxrt-engine:
 impl GenAiEngine {
     pub fn new(session: &InferenceSession) -> Self {
         let budget = session.device_memory_budget();
@@ -4596,7 +4596,7 @@ pub enum ErrorKind {
   Options:
   1. Use backend="ort" to run this model on upstream ORT
   2. Register a custom op: session.register_custom_ops("path/to/plugin.so")
-  3. Open an issue: https://github.com/justinchuby/onnx-genai/issues/new
+  3. Open an issue: https://github.com/justinchuby/nxrt/issues/new
 
   Node: "model.layers.5.mlp.NewFancyOp"
   Required by: 3 nodes in the graph
@@ -5570,7 +5570,7 @@ Tracing is an **independent crate** shared by both layers. Minimal dependencies 
 ```
 onnx-runtime-tracer        ← standalone, zero runtime dependency
 ├── depended on by: onnx-runtime-session (runtime layer)
-├── depended on by: onnx-genai-engine (genai layer)
+├── depended on by: nxrt-engine (genai layer)
 └── depended on by: user code (custom collectors, analysis tools)
 ```
 
@@ -7903,12 +7903,12 @@ _Depends on: Phase 2 complete_
 
 ### Phase 4: GenAI Integration (4-8 weeks)
 _Depends on: Phase 3 compute kernels working_
-- [ ] `backend-nxrt` feature flag in onnx-genai-engine
+- [ ] `backend-nxrt` feature flag in nxrt-engine
 - [ ] KV cache on onnx-runtime-memory arenas
 - [ ] Continuous batching through onnx-runtime-scheduler
 - [ ] Paged FlashAttention with block table
 - [ ] End-to-end: ONNX model → GenAI server, zero ORT dependency
-- [ ] **Milestone: onnx-genai-server runs Llama with backend-nxrt**
+- [ ] **Milestone: nxrt-server runs Llama with backend-nxrt**
 
 ### Phase 5: Ecosystem (ongoing)
 _Depends on: Phase 2 C API working_

@@ -123,7 +123,7 @@ multiple inputs/outputs is expressible. The conflict rule:
 - an in-place op lists its allocation in both `reads` and `writes` → held
   exclusively.
 
-### 3.2 Discipline (mirrors `onnx-genai-scheduler::pressure`)
+### 3.2 Discipline (mirrors `nxrt-scheduler::pressure`)
 
 - A single authoritative `Mutex<RegistryState>` guards all registry state.
 - Every linearization point emits exactly one `ProtocolTraceEvent` at the true
@@ -230,7 +230,7 @@ role to the slice-1a pressure conformance.
 
 - `cargo test -p onnx-runtime-comm`: **18 unit + 15 conformance** passing.
 - `cargo test -p onnx-runtime-protocol-trace`: passing.
-- `cargo test -p onnx-genai-scheduler`: **33 unit + 15 conformance** passing
+- `cargo test -p nxrt-scheduler`: **33 unit + 15 conformance** passing
   (unchanged after the slice-1a `pressure.rs` follow-ups below).
 - 0 warnings and clippy-clean on all touched files.
 
@@ -239,7 +239,7 @@ role to the slice-1a pressure conformance.
 ## 7. Slice-1a `pressure.rs` follow-ups folded in
 
 Two non-blocking review follow-ups on the slice-1a `HostGovernor` pressure
-protocol (`crates/onnx-genai-scheduler/src/pressure.rs`), file-disjoint from the
+protocol (`crates/nxrt-scheduler/src/pressure.rs`), file-disjoint from the
 1b work:
 
 1. **Reap terminal ledger entries on cancel-drop.** `apply_cancel_locked` now

@@ -167,7 +167,7 @@ fn private_block_descriptors_keep_packed_bytes_out_of_float_slots() {
 
 /// Opt this process out of the persistent SPMD decode pool.
 ///
-/// That pool exists for `onnx-genai-engine`'s native decode loop, which runs a
+/// That pool exists for `nxrt-engine`'s native decode loop, which runs a
 /// whole decode step inside an SPMD scope so resident workers can take one
 /// output-column shard each under a single barrier. Nothing in the plugin path
 /// ever enters that scope: ONNX Runtime owns the graph, the schedule and the

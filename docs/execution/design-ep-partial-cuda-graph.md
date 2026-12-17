@@ -268,7 +268,7 @@ The boundary rules:
 
 ### 4.2 CPU inputs must be re-bound every step
 
-Prior lesson (`crates/onnx-genai-ort/src/cuda_rt.rs`, `docs/execution/CUDA_GRAPH_CAPTURE.md`):
+Prior lesson (`crates/nxrt-ort/src/cuda_rt.rs`, `docs/execution/CUDA_GRAPH_CAPTURE.md`):
 host-produced scalar inputs (token id, position, past-sequence-length, mask delta)
 change every step and must be **re-written into their device buffers before each
 replay** — the capture froze the *address*, so the value must be refreshed in place.
@@ -322,7 +322,7 @@ topology. The classification is structural and metadata-driven in every case.
 
 ### 4.5 Process-unique annotation ids
 
-Prior lesson from the ORT-backed path (`crates/onnx-genai-ort/src/session.rs`:
+Prior lesson from the ORT-backed path (`crates/nxrt-ort/src/session.rs`:
 `gpu_graph_id` / `graph_annotation_id`): each captured graph must carry a
 **process-unique annotation id** so replays never collide across sessions or across
 distinct captured regions. For the pure-Rust EP, each `CaptureRegion` executable is
@@ -457,7 +457,7 @@ gate — worst case it degrades to the exact eager path already shipping.
   SM/arch; a kernel that needs an SM floor expresses that in its own
   `KernelMatch`/`CaptureSupport` reason, keeping the partitioner arch-agnostic
   (consistent with `docs/architecture/CROSS_PLATFORM.md` PTX/arch handling).
-- The ORT-backed path (`onnx-genai-ort`, `gpu_graph_id`) is **out of scope** here but
+- The ORT-backed path (`nxrt-ort`, `gpu_graph_id`) is **out of scope** here but
   shares the annotation-id lesson (§4.5); its `graph_capture` capability gating is
   unchanged.
 

@@ -356,7 +356,7 @@ fn the_reader_and_the_script_agree_that_a_zombie_anchor_is_dead() {
 #[test]
 fn the_default_lock_dir_matches_the_script() {
     let (ok, out) = hostlock_conf(
-        Path::new("/nonexistent/onnx-genai/hostlock.conf"),
+        Path::new("/nonexistent/nxrt/hostlock.conf"),
         &["status", "--porcelain"],
     );
     assert!(ok, "status failed: {out}");

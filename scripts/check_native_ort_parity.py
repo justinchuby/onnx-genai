@@ -3,7 +3,7 @@
 
 Build first:
   source .cudaenv.sh
-  cargo build --release -p onnx-genai-bench \
+  cargo build --release -p nxrt-bench \
     --features native-cuda --bin profile_native
 
 Then run:

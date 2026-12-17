@@ -148,7 +148,7 @@ def build_embedding(path: Path) -> None:
         name="tiny_vlm_multibinding_embedding",
     )
     save_model(
-        ir.Model(graph, ir_version=8, producer_name="onnx-genai tiny-vlm-multibinding fixture"),
+        ir.Model(graph, ir_version=8, producer_name="nxrt tiny-vlm-multibinding fixture"),
         path,
     )
 
@@ -221,7 +221,7 @@ def build_decoder(path: Path) -> None:
         name="tiny_vlm_multibinding_decoder",
     )
     save_model(
-        ir.Model(graph, ir_version=8, producer_name="onnx-genai tiny-vlm-multibinding fixture"),
+        ir.Model(graph, ir_version=8, producer_name="nxrt tiny-vlm-multibinding fixture"),
         path,
     )
 

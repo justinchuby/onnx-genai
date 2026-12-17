@@ -27,10 +27,10 @@ updated: 2026-12-17
 ```mermaid
 flowchart TB
     SURFACE[Product surfaces<br/>CLI · server · Python · C]
-    FACADE[onnx-genai facade]
+    FACADE[nxrt facade]
     ENGINE[Generation engine]
     POLICY[Metadata · scheduler · KV · preprocess]
-    ADAPTER[onnx-genai-ort adapter]
+    ADAPTER[nxrt-ort adapter]
     SESSION[nxrt session / executor]
     GRAPH[IR · loader · shape · optimizer · cost]
     EPAPI[EP API]
@@ -55,25 +55,25 @@ flowchart TB
 
 | Crate | 角色 |
 |---|---|
-| `onnx-genai` | 纯对外叶子 facade;re-export 引擎、KV、metadata、ORT 与预处理 API（供外部 Rust 消费方使用;仓库内 CLI/server 绕过该 facade，直接依赖 `onnx-genai-engine` 与相关策略 crate） |
-| `onnx-genai-cli` | 统一的 CLI 与交互式 REPL |
-| `onnx-genai-server` | 兼容 OpenAI 的 HTTP/SSE 服务器,含会话、指标、文件系统缓存与 admin/debug 路由 |
+| `nxrt` | 纯对外叶子 facade;re-export 引擎、KV、metadata、ORT 与预处理 API（供外部 Rust 消费方使用;仓库内 CLI/server 绕过该 facade，直接依赖 `nxrt-engine` 与相关策略 crate） |
+| `nxrt-cli` | 统一的 CLI 与交互式 REPL |
+| `nxrt-server` | 兼容 OpenAI 的 HTTP/SSE 服务器,含会话、指标、文件系统缓存与 admin/debug 路由 |
 | `onnx-runtime-python` | 统一 `nxrt` Python API，生成入口为 `nxrt.genai`（默认与 `cuda` feature 均不静态链接 `onnx-runtime-ep-cuda`） |
-| `onnx-genai-capi` | 面向 C 的 GenAI API |
-| `onnx-genai-router` | 路由/模型选择支持 |
+| `nxrt-capi` | 面向 C 的 GenAI API |
+| `nxrt-router` | 路由/模型选择支持 |
 
 ### 生成策略与状态
 
 | Crate | 角色 |
 |---|---|
-| `onnx-genai-engine` | 主协调器:加载、生成、统一 turn 事务、decode 循环、采样、speculative decoding、pipeline、后端选择 |
-| `onnx-genai-scheduler` | 准入、优先级、batching、字节预算、压力与抢占决策 |
-| `onnx-genai-kv` | KV page、page table、prefix cache、fork/rewind、分层后备存储（RAM+SSD）与遥测 |
-| `onnx-genai-metadata` | 推理 metadata 标准结构与校验 |
-| `onnx-genai-model-io` | 模型目录发现、配置/tokenizer 解析、权重字节估算与共享多模态输入准备（实际权重张量加载归 `onnx-runtime-loader`） |
-| `onnx-genai-runtime-config` | 运行时配置模型（首次读取时惰性初始化的进程级强类型配置快照） |
-| `onnx-genai-preprocess` | 图像/音频及模型声明的预处理 |
-| `onnx-genai-ort` | 生成引擎使用的 ONNX Runtime 集成 |
+| `nxrt-engine` | 主协调器:加载、生成、统一 turn 事务、decode 循环、采样、speculative decoding、pipeline、后端选择 |
+| `nxrt-scheduler` | 准入、优先级、batching、字节预算、压力与抢占决策 |
+| `nxrt-kv` | KV page、page table、prefix cache、fork/rewind、分层后备存储（RAM+SSD）与遥测 |
+| `nxrt-metadata` | 推理 metadata 标准结构与校验 |
+| `nxrt-model-io` | 模型目录发现、配置/tokenizer 解析、权重字节估算与共享多模态输入准备（实际权重张量加载归 `onnx-runtime-loader`） |
+| `nxrt-runtime-config` | 运行时配置模型（首次读取时惰性初始化的进程级强类型配置快照） |
+| `nxrt-preprocess` | 图像/音频及模型声明的预处理 |
+| `nxrt-ort` | 生成引擎使用的 ONNX Runtime 集成 |
 
 生成引擎有意成为连接层(joining layer):它理解生成语义,既能消费 ORT session,
 也能消费原生的 nxrt session。
@@ -88,7 +88,7 @@ flowchart TB
 | `onnx-runtime-loader` | ONNX/模型加载与 external-data 处理 |
 | `onnx-model-package` | 模型包格式与包操作 |
 | `onnx-torch-importer` | 纯 Rust（`#![forbid(unsafe_code)]`）PyTorch 2.15 `.pt2` 归档导入器，直接降级至 ONNX IR 14 / opset 29 并为有状态模型合成 `InferenceMetadata`（见 [[architecture/PyTorch PT2 Pure-Rust Importer]]） |
-| `onnx-genai-mobius` | 原生 ONNX opset 29 模型图构建器与架构配方 |
+| `nxrt-mobius` | 原生 ONNX opset 29 模型图构建器与架构配方 |
 | `onnx-runtime-shape-inference` | 形状推理 |
 | `onnx-runtime-optimizer` | 图优化 pass |
 | `onnx-runtime-quantization` | 运行时量化契约与支持 |
@@ -130,7 +130,7 @@ flowchart TB
 > allocator 原语不应依赖生成引擎,graph IR 也不应知道 HTTP 请求。
 > `.github/scripts/workspace_test_packages.py verify` 在 CI 中硬性检查这一方向约束:
 > 整个工作区从 `onnx-runtime-*` 指向 `onnx-genai-*` 的历史例外边已收口为唯一一条
-> （`onnx-runtime-python -> onnx-genai-engine`）。
+> （`onnx-runtime-python -> nxrt-engine`）。
 
 1. 公共表面可以依赖引擎 API,但不能依赖引擎内部实现。
 2. 引擎可以连接 GenAI 策略与后端机制。

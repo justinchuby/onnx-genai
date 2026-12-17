@@ -2711,7 +2711,7 @@ impl SpmdDecodePools {
             );
             #[cfg(not(feature = "tracing"))]
             eprintln!(
-                "onnx-genai: persistent SPMD decode pool: shutdown proceeded with a \
+                "nxrt: persistent SPMD decode pool: shutdown proceeded with a \
                  dispatch still in flight after {SHUTDOWN_DISPATCH_QUIESCE:?}; a dispatcher \
                  may be left waiting on a shard that will not be retired"
             );
@@ -2787,7 +2787,7 @@ impl SpmdDecodePools {
         );
         #[cfg(not(feature = "tracing"))]
         eprintln!(
-            "onnx-genai: persistent SPMD decode pool: shutdown gave up on {abandoned} of \
+            "nxrt: persistent SPMD decode pool: shutdown gave up on {abandoned} of \
              {expected} workers that did not exit within {timeout:?}; they are left running \
              and unjoined rather than hanging teardown on them. This is a bug in the pool, \
              not a tuning problem -- a healthy worker leaves within microseconds of the stop \
@@ -4163,7 +4163,7 @@ static PERSISTENT_POOL_DEFAULT: AtomicBool = AtomicBool::new(true);
 /// [`PERSISTENT_POOL_ENV`] is unset.
 ///
 /// The pool only pays off for a host that drives decode *inside* an SPMD scope
-/// (`onnx-genai-engine`'s native decode loop): resident workers, one barrier
+/// (`nxrt-engine`'s native decode loop): resident workers, one barrier
 /// per projection, no fork/join. A host that never enters such a scope -- the
 /// plugin EP, where ONNX Runtime owns the graph and the threads -- gets only
 /// the costs of resident workers competing with ORT's own intra-op pool.
@@ -5042,7 +5042,7 @@ fn report_spmd_placement(message: &str) {
         tracing_crate::debug!(placement = %message, "cpu decode pool placement");
         #[cfg(not(feature = "tracing"))]
         if std::env::var("NXRT_CALIB_DEBUG").is_ok() {
-            eprintln!("onnx-genai: {message}");
+            eprintln!("nxrt: {message}");
         }
     }
 }
@@ -5057,7 +5057,7 @@ fn report_dispatcher_pin(message: &str) {
         tracing_crate::debug!(dispatcher_pin = %message, "cpu decode dispatcher pin");
         #[cfg(not(feature = "tracing"))]
         if std::env::var("NXRT_CALIB_DEBUG").is_ok() {
-            eprintln!("onnx-genai: {message}");
+            eprintln!("nxrt: {message}");
         }
     }
 }
@@ -5076,7 +5076,7 @@ fn report_dispatcher_unpin(message: &str) {
         tracing_crate::debug!(dispatcher_pin = %message, "cpu decode dispatcher pin released");
         #[cfg(not(feature = "tracing"))]
         if std::env::var("NXRT_CALIB_DEBUG").is_ok() {
-            eprintln!("onnx-genai: {message}");
+            eprintln!("nxrt: {message}");
         }
     }
 }
@@ -5106,7 +5106,7 @@ fn report_dispatch_after_shutdown() {
         );
         #[cfg(not(feature = "tracing"))]
         eprintln!(
-            "onnx-genai: persistent SPMD decode pool: received a dispatch after shutdown \
+            "nxrt: persistent SPMD decode pool: received a dispatch after shutdown \
              joined its workers; every decode op from here runs serially on the calling \
              thread. This is a lifecycle bug in the embedder: shutdown_pools() is \
              teardown-only and the pool cannot be rebuilt in the same process"
@@ -5126,7 +5126,7 @@ fn report_spmd_fallback(message: &str) {
         tracing_crate::debug!(path = "flat", reason = %message, "cpu decode pool fallback");
         #[cfg(not(feature = "tracing"))]
         if std::env::var("NXRT_CALIB_DEBUG").is_ok() {
-            eprintln!("onnx-genai: persistent SPMD decode pool: {message}");
+            eprintln!("nxrt: persistent SPMD decode pool: {message}");
         }
     }
 }

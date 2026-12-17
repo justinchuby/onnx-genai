@@ -2,7 +2,7 @@
 //! scratch-sizing contracts shared between the runtime/engine and GPU EP plugins.
 //!
 //! All types in this module are pure data and math with zero GPU driver or
-//! C-ABI dependencies, so callers (including `onnx-genai-engine` and
+//! C-ABI dependencies, so callers (including `nxrt-engine` and
 //! `onnx-runtime-session`) can configure and inspect device weight offload
 //! without statically linking `onnx-runtime-ep-cuda`.
 

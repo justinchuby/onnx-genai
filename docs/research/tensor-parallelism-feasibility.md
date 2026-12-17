@@ -182,7 +182,7 @@ makes it fiddly. Effort: **M–L.**
 **4.3 Inserting all-reduce into the executor/graph.** Collective nodes must be
 inserted after O-proj and down-proj. The executor already has a capture/seam model
 (`onnx-runtime-session/src/executor/capture.rs`) and whole-step capture gating
-(`onnx-genai-engine/src/native_decode/cuda.rs:30-116`). A collective becomes a new
+(`nxrt-engine/src/native_decode/cuda.rs:30-116`). A collective becomes a new
 node kind dispatched through the `Communicator`. Effort: **M.**
 
 **4.4 CRITICAL — CUDA-graph capture × NCCL collectives.** ✅ **Viable, but with a

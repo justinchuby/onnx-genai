@@ -37,8 +37,8 @@ build script fails. This is environment setup, not a code defect.
 | `onnx-runtime-ep-cpu` (default) | 1474 | 0 | 20 | ✅ clean |
 | `onnx-runtime-ep-cuda` `--features cuda --lib -j1` (Marlin default-on) | 418 | 2 | 21 | ⚠️ 2 fail, both tracked #1305/#1405 |
 | `onnx-runtime-ep-cuda` (default features, lib, parallel) | 410 | 3 | 21 | ⚠️ 3 fail (3rd is parallelism-sensitive), all tracked #1305/#1405 |
-| `onnx-genai-server` (default) | 278 | 1 | 3 | ✅ effectively clean (1 fail is contention-flaky, passes isolated) |
-| `onnx-genai-engine` `--features cuda,native-backend --lib` + `RUN_CUDA_SMOKE=1` | 565 | 0 | 4 | ✅ clean |
+| `nxrt-server` (default) | 278 | 1 | 3 | ✅ effectively clean (1 fail is contention-flaky, passes isolated) |
+| `nxrt-engine` `--features cuda,native-backend --lib` + `RUN_CUDA_SMOKE=1` | 565 | 0 | 4 | ✅ clean |
 | `cargo test --workspace` (default) | — | — | — | ❌ **does not compile** — filed #1466 |
 
 Counts are summed across lib + integration + doc-test targets per package. A suite
@@ -79,16 +79,16 @@ tests (`fused_gate_up_swiglu_rmsnorm_is_bit_exact...` #2/#3), so the count is no
 > Marlin-independent** and remains red under `MARLIN=0`. It is a stale-assertion /
 > routing-change mismatch, not a numeric-precision issue. Worth splitting out.
 
-### `onnx-genai-server` — ✅ 278 / 1 / 3 (effectively clean)
-`cargo test -p onnx-genai-server` (default). The single failure,
+### `nxrt-server` — ✅ 278 / 1 / 3 (effectively clean)
+`cargo test -p nxrt-server` (default). The single failure,
 `tests::fim_stream_returns_headers_before_generation_finishes` (a tokio
 `Elapsed(())` timeout at `src/tests.rs:2138`, an SSE-headers-before-generation
 timing assertion), is **contention-induced flakiness**: re-run in isolation on an
 unloaded box it **passes** (1 passed, 1.46 s). The box was under heavy parallel
 cargo + GPU load when it tripped. Not a regression.
 
-### `onnx-genai-engine` — ✅ 565 / 0 / 4
-`cargo test -p onnx-genai-engine --features "cuda,native-backend" --lib --
+### `nxrt-engine` — ✅ 565 / 0 / 4
+`cargo test -p nxrt-engine --features "cuda,native-backend" --lib --
 --test-threads=1`, with `ONNX_GENAI_RUN_CUDA_SMOKE=1` and
 `ONNX_GENAI_DEFER_EAGER_SYNC=0` (53 s, real GPU). Clean, and matches the #1284
 landing state. The 4 ignored include the two capture tests gated by **#1284**
@@ -101,14 +101,14 @@ separately meaningful — native-decode / CUDA tests are gated behind
 
 ### `cargo test --workspace` — ❌ does not compile (filed #1466)
 Under default features the workspace test build **fails to compile** and yields
-**zero** test results. `crates/onnx-genai-bench/tests/fused_batch_prefill.rs`
+**zero** test results. `crates/nxrt-bench/tests/fused_batch_prefill.rs`
 unconditionally imports `bench-native`-gated symbols (`synthetic_decoder`,
 `NativeDecodeSession`, `onnx_runtime_session`) with no top-level
 `#![cfg(feature = "bench-native")]` guard (3× `error[E0432]`). Because cargo
 compiles all selected test targets before running any, this aborts the whole
 workspace run — even `--no-fail-fast` does not help (it skips test failures, not
 compile failures). Correct invocation for that crate is
-`cargo test -p onnx-genai-bench --features bench-native`. This was **untracked**;
+`cargo test -p nxrt-bench --features bench-native`. This was **untracked**;
 filed as **#1466**. Per-package suites (above) are how real coverage was obtained.
 
 ## Configuration-dependent reds (read before blaming your change)
@@ -133,7 +133,7 @@ filed as **#1466**. Per-package suites (above) are how real coverage was obtaine
   These stream on an 8 GB card and their timing is weight-transfer bound; not part
   of the unit/integration suites and not exercised here.
 - **`cargo test --workspace` full green count.** Blocked by the #1466 compile
-  break; a `--exclude onnx-genai-bench` full-workspace run (30+ min cold build)
+  break; a `--exclude nxrt-bench` full-workspace run (30+ min cold build)
   was not performed — per-package suites cover the same targets.
 
 ## Anything alarming?

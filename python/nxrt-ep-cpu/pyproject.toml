@@ -37,7 +37,7 @@ classifiers = [
 onnxruntime = ["onnxruntime>=1.32,<2"]
 
 [project.urls]
-repository = "https://github.com/justinchuby/onnx-genai"
+repository = "https://github.com/justinchuby/nxrt"
 
 [tool.setuptools]
 # Binary-only distribution: the .so/.dll/.dylib is copied in by setup.py's

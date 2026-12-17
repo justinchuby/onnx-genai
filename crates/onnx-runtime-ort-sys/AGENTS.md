@@ -6,7 +6,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Raw C FFI bindings and dynamic library discovery (`OrtSearchEnv`) for the ONNX Runtime C API.
 
 ## Does not own
-- Safe Rust session/GenAI wrappers (those live in `onnx-genai-ort` and `onnx-runtime-ep-api`).
+- Safe Rust session/GenAI wrappers (those live in `nxrt-ort` and `onnx-runtime-ep-api`).
 
 ## Dependency boundary
 - Leaf FFI foundation; zero workspace dependencies.

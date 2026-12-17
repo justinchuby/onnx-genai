@@ -41,7 +41,7 @@ python3 scripts/test_check_publish_order.py
 python3 scripts/check_publish_order.py
 cargo test -p onnx-genai-llguidance --lib
 cargo test -p onnx-genai-llguidance --test registry_surface
-cargo test -p onnx-genai-engine --lib json_schema_satisfiability
+cargo test -p nxrt-engine --lib json_schema_satisfiability
 ```
 
 After reviewing and committing a clean source state, create the exact crate

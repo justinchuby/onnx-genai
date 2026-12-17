@@ -171,7 +171,7 @@ cd /path/outside/onnx-tests-upstream
 python -m pip install -e . \
   "hypothesis>=6.130.4" "spox>=0.16" "ndonnx>=0.10.1" \
   "pytest-xdist>=3.8,<4"
-PYTHONPATH=/path/to/onnx-genai/crates/onnx-runtime-python/tests \
+PYTHONPATH=/path/to/nxrt/crates/onnx-runtime-python/tests \
 RUN_CANDIDATE=nxrt_runtime.run_nxrt \
 python -m pytest tests -q -n 8 --dist loadfile \
   --junitxml=nxrt-junit.xml
@@ -364,7 +364,7 @@ The exact pass/fail/skip test-name set is recorded in
 with:
 
 ```bash
-cd /path/to/onnx-genai/crates/onnx-runtime-python
+cd /path/to/nxrt/crates/onnx-runtime-python
 source .venv/bin/activate
 maturin develop --release --no-default-features
 python -m pytest tests/test_onnx_backend.py -q \

@@ -7,7 +7,7 @@ it does not assert that the existing importer already provides it.
 
 `Engine` accepts a GGUF file and executes it with the Native backend without a
 Python installation, an ahead-of-time export, or generated ONNX files. The Rust
-port lives in a separate `onnx-genai-mobius` crate. Input frontends are separate
+port lives in a separate `nxrt-mobius` crate. Input frontends are separate
 from shared structural graph builders, so
 GGUF is one supported input format rather than the definition of the crate.
 The current port prioritizes architectures and companion components represented

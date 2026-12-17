@@ -48,13 +48,13 @@ def validate_minijinja_pair(metadata, root):
                 and Path(edge.get("path", "")).resolve() == Path(core["manifest_path"]).parent.resolve()
                 and edge["req"] == "=" + core["version"],
                 "contrib normal/dev minijinja edge differs from the canonical versioned Value/State source")
-    owners = [p for p in metadata["packages"] if p["name"] == "onnx-genai-model-io"]
-    adapters = [p for p in metadata["packages"] if p["name"] == "onnx-genai-ort"]
+    owners = [p for p in metadata["packages"] if p["name"] == "nxrt-model-io"]
+    adapters = [p for p in metadata["packages"] if p["name"] == "nxrt-ort"]
     if owners or adapters:
         require(len(owners) == 1, "maintained templates require exactly one canonical ModelIO owner")
         owner = owners[0]
         require(not owner.get("source") and Path(owner["manifest_path"]).resolve()
-                == (root / "crates" / "onnx-genai-model-io" / "Cargo.toml").resolve(),
+                == (root / "crates" / "nxrt-model-io" / "Cargo.toml").resolve(),
                 "ModelIO template owner must use its exact workspace manifest/source")
         for alias, target in zip(("minijinja", "minijinja-contrib"), (core, contrib)):
             deps = [d for d in owner["dependencies"] if (d.get("rename") or d["name"]) == alias and d.get("kind") is None]

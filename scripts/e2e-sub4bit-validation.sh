@@ -26,7 +26,7 @@ done
 
 SHAPE_FILE="$ROOT/crates/onnx-runtime-shape-inference/src/handlers/linalg.rs"
 KERNEL_FILE="$ROOT/crates/onnx-runtime-ep-cpu/src/kernels/block_quantized_matmul.rs"
-TEST_FILE="$ROOT/crates/onnx-genai-engine/tests/e2e_sub4bit_generated.rs"
+TEST_FILE="$ROOT/crates/nxrt-engine/tests/e2e_sub4bit_generated.rs"
 BACKUP_DIR="$ARTIFACT_ROOT/source-backups-$$"
 
 if ! git -C "$ROOT" diff --quiet -- "$SHAPE_FILE" "$KERNEL_FILE"; then
@@ -136,10 +136,10 @@ PY
 cat > "$TEST_FILE" <<'RS'
 use std::{path::PathBuf, time::Instant};
 
-use onnx_genai_engine::{
+use nxrt_engine::{
     GenerateOptions, NativeDecodeDevice, NativeDecodeSession, ProcessorChain,
 };
-use onnx_genai_ort::Tokenizer;
+use nxrt_ort::Tokenizer;
 
 #[test]
 fn real_gguf_sub4bit_generates_coherently() -> anyhow::Result<()> {
@@ -189,7 +189,7 @@ ONNX_GENAI_E2E_SUB4BIT_MAX="$MAX_NEW_TOKENS" \
 ONNX_GENAI_BLOCK_QUANT_PROBE=1 \
   cargo test --release \
     --manifest-path "$ROOT/Cargo.toml" \
-    -p onnx-genai-engine \
+    -p nxrt-engine \
     --features native-backend \
     --test e2e_sub4bit_generated \
     -- --nocapture \

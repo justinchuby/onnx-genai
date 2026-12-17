@@ -2,7 +2,7 @@
 
 Date: 2026-07-27  
 Author: Fact Checker  
-Scope: `crates\onnx-genai-cli` only; no CLI source changes.
+Scope: `crates\nxrt-cli` only; no CLI source changes.
 
 ## Verification legend
 
@@ -10,9 +10,9 @@ Scope: `crates\onnx-genai-cli` only; no CLI source changes.
 - ⚠️ Unverified — plausible but not confirmed in authoritative docs/source during this pass.
 - ❌ Contradicted — evidence says the opposite.
 
-## 1. Current `onnx-genai` CLI surface
+## 1. Current `nxrt` CLI surface
 
-Source inspected: `crates\onnx-genai-cli\src\lib.rs`, `crates\onnx-genai-cli\src\commands.rs`, and `crates\onnx-genai-server\src\cli.rs`.
+Source inspected: `crates\nxrt-cli\src\lib.rs`, `crates\nxrt-cli\src\commands.rs`, and `crates\nxrt-server\src\cli.rs`.
 
 ✅ Verified top-level subcommands:
 
@@ -64,7 +64,7 @@ Standout UX: model-builder/export tooling rather than a broad end-user run/serve
 
 ## 3. Feature matrix
 
-| Capability | `onnx-genai` CLI | Ollama | llama.cpp | vLLM | `mlx_lm` |
+| Capability | `nxrt` CLI | Ollama | llama.cpp | vLLM | `mlx_lm` |
 |---|---|---|---|---|---|
 | One-shot generation | ✅ `generate --prompt` (source) | ✅ `ollama run MODEL [PROMPT]` ([docs](https://docs.ollama.com/cli)) | ✅ `llama-cli -m ... -p ...` ([cli](https://raw.githubusercontent.com/ggml-org/llama.cpp/master/tools/cli/README.md)) | ⚠️ Via `vllm complete --quick` against server; not offline one-binary generation ([docs](https://docs.vllm.ai/en/stable/cli/)) | ✅ `mlx_lm.generate` ([README](https://github.com/ml-explore/mlx-lm)) |
 | Interactive chat / REPL | ✅ `run` + slash commands (source) | ✅ `ollama run` chat ([docs](https://docs.ollama.com/cli)) | ✅ interactive flags in `llama-cli` ([cli](https://raw.githubusercontent.com/ggml-org/llama.cpp/master/tools/cli/README.md)) | ✅ `vllm chat` against server ([docs](https://docs.vllm.ai/en/stable/cli/)) | ✅ `mlx_lm.chat` ([README](https://github.com/ml-explore/mlx-lm)) |
@@ -76,11 +76,11 @@ Standout UX: model-builder/export tooling rather than a broad end-user run/serve
 | Text-to-image / text-to-audio / transcription | ✅ `generate --output-image`, `--output-audio`; `transcribe` | ❌ Not verified as core Ollama CLI surface | ❌ Not verified as core `llama-cli`/`llama-server` surface | ⚠️ Speech-to-text entrypoint appears in API nav, but not top-level CLI guide | ❌ Not verified in reviewed README/setup |
 | Embeddings | ❌ No verified CLI command | ✅ `ollama run embedding...`; API embeddings ([docs](https://docs.ollama.com/cli)) | ✅ embeddings route in server ([server](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)) | ⚠️ Not highlighted in reviewed CLI guide | ❌ Not verified as CLI command |
 | Benchmarks | ❌ No CLI bench subcommand | ⚠️ API usage stats, but no verified bench command | ⚠️ Server monitoring verified; separate benchmark binaries not checked in depth in this pass | ✅ `vllm bench latency|serve|throughput` ([docs](https://docs.vllm.ai/en/stable/cli/)) | ✅ `mlx_lm.benchmark` entry point ([setup.py](https://raw.githubusercontent.com/ml-explore/mlx-lm/main/setup.py)) |
-| Profiling / tracing | ✅ `--profile`, JSON, Perfetto trace, REPL `/profile` (source) — onnx-genai leads here for built-in local run profiling | ⚠️ No equivalent verified CLI profiler | ✅ `--perf` internal timings ([cli](https://raw.githubusercontent.com/ggml-org/llama.cpp/master/tools/cli/README.md)) | ✅ `--stats`, benchmarks, collect-env; grouped help ([docs](https://docs.vllm.ai/en/stable/cli/)) | ⚠️ benchmark/perplexity exist, but no verified trace profile surface |
+| Profiling / tracing | ✅ `--profile`, JSON, Perfetto trace, REPL `/profile` (source) — nxrt leads here for built-in local run profiling | ⚠️ No equivalent verified CLI profiler | ✅ `--perf` internal timings ([cli](https://raw.githubusercontent.com/ggml-org/llama.cpp/master/tools/cli/README.md)) | ✅ `--stats`, benchmarks, collect-env; grouped help ([docs](https://docs.vllm.ai/en/stable/cli/)) | ⚠️ benchmark/perplexity exist, but no verified trace profile surface |
 | Prompt/KV caching | ✅ REPL `/pages`, memory/KV tuning visible; no reusable prompt-cache file command | ⚠️ Runtime model retention; no verified prompt-cache command | ✅ cache/offload flags verified in CLI help; reusable prompt-cache UX not fully checked | ⚠️ Prefix/KV cache is core vLLM technology, but this pass verified no dedicated CLI cache command | ✅ `mlx_lm.cache_prompt` ([README/setup.py](https://github.com/ml-explore/mlx-lm)) |
 | Production operations | ✅ Multi-model serve, queue/session limits, admin/debug endpoints | ✅ daemon/server plus model lifecycle | ✅ web UI, monitoring, batching, continuous decode | ✅ strongest: serve, bench, run-batch, collect-env | ⚠️ local server, less production-oriented than vLLM |
 
-Where `onnx-genai` already leads: unified ONNX-backed text/image/audio/transcription surface; built-in Perfetto/JSON profiling; explicit CPU/resource knobs; REPL commands for EP/backend switching and KV page inspection; metadata-centric `show` for packaged ONNX models.
+Where `nxrt` already leads: unified ONNX-backed text/image/audio/transcription surface; built-in Perfetto/JSON profiling; explicit CPU/resource knobs; REPL commands for EP/backend switching and KV page inspection; metadata-centric `show` for packaged ONNX models.
 
 ## 4. Devil's advocate: the case against CLI investment now
 
@@ -105,7 +105,7 @@ A month from now, the team has shipped cleaner CLI commands but CUDA decode and 
 Prioritize one of these before broad CLI polish:
 
 - Python/server client path: make the OpenAI-compatible server and Python bindings the primary integration surface, with examples, smoke tests, and packaging reliability.
-- Model acquisition path: invest in documented model packages and/or builder/preprocess tooling so `onnx-genai` has something as simple as `ollama run` to point at later.
+- Model acquisition path: invest in documented model packages and/or builder/preprocess tooling so `nxrt` has something as simple as `ollama run` to point at later.
 - Perf-first CLI: keep CLI improvements narrow to benchmark/profile ergonomics (`bench`, reproducible run manifests, environment capture), because that directly supports the primary CUDA/perf front.
 
 ## 8. Fact-check verdict

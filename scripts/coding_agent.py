@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Minimal Hermes-style coding-agent loop for the onnx-genai OpenAI server.
+"""Minimal Hermes-style coding-agent loop for the nxrt OpenAI server.
 
 WARNING: LOCAL TESTING ONLY. This example harness executes model-chosen tools
 only inside a throwaway workspace. File tools resolve paths through a workspace
 confinement check, and run_command rejects shell syntax, dangerous commands, and
 paths that escape the workspace before executing an allow-listed argv without a
 shell. This is still a test harness rather than a production isolation boundary.
-The onnx-genai server itself never executes tools — it only parses tool calls;
+The nxrt server itself never executes tools — it only parses tool calls;
 tool execution/sandboxing is the calling agent's responsibility.
 """
 

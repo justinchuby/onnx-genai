@@ -60,7 +60,7 @@ needs an explicit yes/no.
 
 - **D3 — Device-resident cache: fixed-capacity vs. growing; memory budget.**
   Graph capture requires **stable buffer addresses** (see
-  `onnx-genai-ort/src/session.rs:51`). That mandates **fixed-capacity**
+  `nxrt-ort/src/session.rs:51`). That mandates **fixed-capacity**
   device buffers sized at `max_seq_len`. Per-batch budget at ratio-4:
   `(max_seq_len/4)·583 B` compressed KV + `(max_seq_len/4)·68 B` index key +
   carries (`8·2·1024·4 B` + `8·2·256·4 B`) + dense ring `W·583 B`. **Question:**

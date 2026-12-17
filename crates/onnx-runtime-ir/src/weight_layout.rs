@@ -492,7 +492,7 @@ impl WeightRegionCatalog {
 ///
 /// This is the single source of truth for "which axis is which" on a QMoE
 /// expert-bank tensor, shared by advisory host/device placement
-/// (`onnx-genai-engine::engine::placement`) and the lazy-weight paging seam
+/// (`nxrt-engine::engine::placement`) and the lazy-weight paging seam
 /// (`onnx-runtime-session::executor::build`) so the two call sites cannot
 /// silently drift onto different byte-range formulas. Returns `None` when
 /// `dims` is not rank-3 (i.e. not an expert-major tensor at all); callers

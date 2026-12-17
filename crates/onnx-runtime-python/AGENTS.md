@@ -11,4 +11,4 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Static linking of `onnx-runtime-ep-cuda` (CUDA EP loads dynamically).
 
 ## Dependency boundary
-- Top-level language binding surface; delegates to `onnx-runtime-session`, `onnx-runtime-eager`, and `onnx-genai-engine`.
+- Top-level language binding surface; delegates to `onnx-runtime-session`, `onnx-runtime-eager`, and `nxrt-engine`.

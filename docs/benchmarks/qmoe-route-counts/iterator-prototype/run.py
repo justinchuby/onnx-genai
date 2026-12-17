@@ -5,7 +5,7 @@ base='bf0e6683be387d1b632b9cb522f058e5f81499db';metric='crates/onnx-runtime-ep-c
 paths=['crates/onnx-runtime-ep-cpu/src/lib.rs',metric,'crates/onnx-runtime-ep-cpu/src/kernels/qmoe.rs'];source={p:(root/p).read_bytes() for p in paths};sha=lambda b:hashlib.sha256(b).hexdigest()
 old=subprocess.check_output(['git','show',base+':'+metric],cwd=root,text=True);start=old.index('    pub fn record_routes(');old=old[start:old.index('\n    fn snapshot(',start)].replace('pub fn record_routes(', 'fn reference_record_routes(')
 reference='\n#[cfg(test)]\nimpl WeightOffloadMetrics {\n'+old+'\n}\n';(out/'reference.rs').write_text(reference)
-ort='/Users/justinc/Documents/GitHub/onnx-genai/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt'
+ort='/Users/justinc/Documents/GitHub/nxrt/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt'
 env=os.environ|{'ORT_ROOT':ort,'ONNX_GENAI_ORT_LIB':ort+'/lib/libonnxruntime.1.32.0.dylib','NXRT_ORT_LIB_DIR':ort+'/lib','NXRT_REQUIRE_ORT_TESTS':'1','CARGO_INCREMENTAL':'0','CARGO_BUILD_JOBS':'1','CARGO_PROFILE_DEV_DEBUG':'0','CARGO_PROFILE_TEST_DEBUG':'0','CARGO_TARGET_DIR':'/tmp/nxrt-qmoe-main-target'}
 env['PATH']='/opt/homebrew/Caskroom/miniconda/base/bin:'+env['PATH']
 command=['cargo','test','--offline','-p','onnx-runtime-ep-cpu','--lib','weight_offload::route_count_allocation_probe::route_statistics_borrow_existing_groups_without_temporary_counts','--','--exact','--nocapture']

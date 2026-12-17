@@ -3,7 +3,7 @@
 
 The "LM" takes ``input_ids`` [1, 4] int64 and emits fixed ``logits`` [1, 4, 6]
 whose per-position argmax is the target sequence ``[2, 3, 4, 5]`` with *strictly
-decreasing* confidence (position 0 highest). Driven by onnx-genai's
+decreasing* confidence (position 0 highest). Driven by nxrt's
 ``masked_diffusion`` scheduler (mask_token_id=1, num_steps=4), the loop unmasks
 one highest-confidence position per step, so the all-mask seed [1,1,1,1] refines
 to [2,3,4,5] — a deterministic proof of the discrete language-diffusion loop.
@@ -67,7 +67,7 @@ def build(output_dir: Path) -> None:
         opset_imports={"": 13},
         name="tiny_masked_diffusion_lm",
     )
-    model = ir.Model(graph, ir_version=8, producer_name="onnx-genai tiny-masked-diffusion")
+    model = ir.Model(graph, ir_version=8, producer_name="nxrt tiny-masked-diffusion")
 
     output_dir.mkdir(parents=True, exist_ok=True)
     ir.save(model, output_dir / "lm.onnx.textproto", format="textproto")

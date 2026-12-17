@@ -1428,7 +1428,7 @@ onnx-std/                          # Workspace root
 
 ## 16. Open Questions
 
-1. **Repo location:** Separate repo (`onnx-std/onnx-std`) or inside `onnx-genai`? Separate
+1. **Repo location:** Separate repo (`onnx-std/onnx-std`) or inside `nxrt`? Separate
    is cleaner (it's a standard library, not a runtime), but mono-repo is easier during
    early development.
 

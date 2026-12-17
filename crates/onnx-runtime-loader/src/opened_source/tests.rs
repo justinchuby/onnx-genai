@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 mod wire {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../onnx-genai-mobius/tests/support/build_gguf_lora.rs"
+        "/../nxrt-mobius/tests/support/build_gguf_lora.rs"
     ));
 }
 #[derive(Debug)]

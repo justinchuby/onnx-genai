@@ -15,7 +15,7 @@ import { serveOfficialUi, assetRoot } from './llama_chat/standalone-host.mjs';
 import { longContextFixture, unusedPort, waitForServer, executionSnapshot } from './test_llama_chat.mjs';
 
 const root = process.cwd();
-const binary = await realpath(resolve(process.argv[3] ?? 'target/debug/onnx-genai'));
+const binary = await realpath(resolve(process.argv[3] ?? 'target/debug/nxrt'));
 assert(process.argv[4], 'Pass an external receipt path: node scripts/test_llama_separate_ui.mjs PLAYWRIGHT SERVER /tmp/separate-ui.json');
 const receiptPath = resolve(process.argv[4]);
 const receiptRelative = relative(root, receiptPath);

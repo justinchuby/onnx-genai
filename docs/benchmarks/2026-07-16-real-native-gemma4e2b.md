@@ -19,7 +19,7 @@ through the in-tree CPU execution provider.
 The coherence sample used:
 
 ```text
-cargo build --release -p onnx-genai-bench --features bench-native
+cargo build --release -p nxrt-bench --features bench-native
 ./target/release/profile_native \
   --model /home/justinchu/gemma4-e2b-onnx \
   --tokens 4 --warmups 0 --runs 1 \

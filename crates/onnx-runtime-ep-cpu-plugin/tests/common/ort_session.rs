@@ -7,7 +7,7 @@
 //! loaded through `CreateSessionFromArray`. Binary fixtures continue to load
 //! directly through `CreateSession` (preserving model-directory context for
 //! any external-data models). This mirrors the production seam in
-//! `onnx-genai-ort`'s `Session::new`.
+//! `nxrt-ort`'s `Session::new`.
 
 use std::path::Path;
 

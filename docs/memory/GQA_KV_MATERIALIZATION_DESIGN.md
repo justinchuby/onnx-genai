@@ -129,7 +129,7 @@ Two composable forms of this land in the pure-Rust CPU path:
 
 2. **Runtime-managed paged KV** (`#62`). Rather than one monolithic
    `[1, H, max_len, D]` buffer, the sequence's KV lives in the existing paged
-   store (`onnx_genai_kv::PagedKvCache`): each step appends one token's `D` f32
+   store (`nxrt_kv::PagedKvCache`): each step appends one token's `D` f32
    per KV head into persistent pages (`append_token_kv`, O(1); a new page is
    allocated only when the previous fills), and attention reads each attended
    token's row **in place** from its owning page (`head_token_row`) via the
@@ -143,7 +143,7 @@ Two composable forms of this land in the pure-Rust CPU path:
    process-global `GQA_PRESENT_ALLOCATIONS` counter stays flat for the paged
    path while the fresh-present reference increments it once per step, so the
    optimization is falsifiable. The primitive lives in
-   `onnx_genai_engine::native_decode::paged_gqa`.
+   `nxrt_engine::native_decode::paged_gqa`.
 
 **Still deferred.** Wiring the paged primitive into the *live* engine session so
 the whole model decodes through it (binding the decoder's `present.*`/`past.*`

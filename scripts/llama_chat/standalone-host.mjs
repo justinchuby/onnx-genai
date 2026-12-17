@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // Deploy the pinned official assets separately; API requests go browser→backend, never through this host.
-import { createChatServer } from '../../crates/onnx-genai-server/vendor/llama-chat/cli/server.mjs';
+import { createChatServer } from '../../crates/nxrt-server/vendor/llama-chat/cli/server.mjs';
 import { readFile } from 'node:fs/promises';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { once } from 'node:events';
-export const assetRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../crates/onnx-genai-server/vendor/llama-chat/assets');
+export const assetRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../crates/nxrt-server/vendor/llama-chat/assets');
 export function apiOrigin(value) {
   const help = 'API origin must be one trusted http(s) origin without userinfo, path prefix, query or fragment; configure keys in the official application login';
   try {

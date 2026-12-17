@@ -6,7 +6,7 @@ establish that it is unused: binaries, Python extensions, C/plugin exports,
 standalone libraries and protocol-conformance campaigns are entry points too.
 
 This document records the decisions from the December 2026 crate audit tracked
-in [#3102](https://github.com/justinchuby/onnx-genai/issues/3102).
+in [#3102](https://github.com/justinchuby/nxrt/issues/3102).
 
 ## Ownership rules
 
@@ -20,7 +20,7 @@ in [#3102](https://github.com/justinchuby/onnx-genai/issues/3102).
   Compile requests retain the complete original graph for control-flow matching.
 - `com.microsoft` is an ingress-only legacy compatibility domain (aside from
   `com.microsoft::EPContext` as the ONNX Runtime precompiled-context
-  interchange container). Importers (`onnx-torch-importer`, `onnx-genai-mobius`)
+  interchange container). Importers (`onnx-torch-importer`, `nxrt-mobius`)
   and device-independent optimizers must not emit `com.microsoft` nodes or add/extend
   `com.microsoft` schemas. Before EP handoff, `onnx-runtime-optimizer` lowers
   eligible `com.microsoft` operators to standard `ai.onnx` (opset 17–29) or
@@ -116,29 +116,29 @@ operator, ABI or platform support. Integration limits above still apply.
 
 | Crate | Responsibility |
 | --- | --- |
-| [`onnx-genai`](../../crates/onnx-genai/Cargo.toml) | Rust inference runtime for generative AI models on ONNX Runtime |
-| [`onnx-genai-bench`](../../crates/onnx-genai-bench/Cargo.toml) | Criterion benchmark suite for onnx-genai |
-| [`onnx-genai-capi`](../../crates/onnx-genai-capi/Cargo.toml) | C ABI for onnx-genai: load a model, generate, and plug in a foreign (C) sampler |
-| [`onnx-genai-cli`](../../crates/onnx-genai-cli/Cargo.toml) | Unified onnx-genai command-line interface (serve, generate, show, list) |
-| [`onnx-genai-comfyui-config`](../../crates/onnx-genai-comfyui-config/Cargo.toml) | One-way importer that lowers a ComfyUI API-format workflow JSON into canonical onnx-genai workflow inference metadata |
-| [`onnx-runtime-cuda-version-guard`](../../crates/onnx-runtime-cuda-version-guard/Cargo.toml) | Build-time CUDA binding version guard and shared library discovery tables for onnx-runtime/onnx-genai crates |
-| [`onnx-genai-engine`](../../crates/onnx-genai-engine/Cargo.toml) | Text generation engine combining ONNX Runtime, scheduling, and KV caching |
+| [`nxrt`](../../crates/nxrt/Cargo.toml) | Rust inference runtime for generative AI models on ONNX Runtime |
+| [`nxrt-bench`](../../crates/nxrt-bench/Cargo.toml) | Criterion benchmark suite for nxrt |
+| [`nxrt-capi`](../../crates/nxrt-capi/Cargo.toml) | C ABI for nxrt: load a model, generate, and plug in a foreign (C) sampler |
+| [`nxrt-cli`](../../crates/nxrt-cli/Cargo.toml) | Unified nxrt command-line interface (serve, generate, show, list) |
+| [`nxrt-comfyui-config`](../../crates/nxrt-comfyui-config/Cargo.toml) | One-way importer that lowers a ComfyUI API-format workflow JSON into canonical nxrt workflow inference metadata |
+| [`onnx-runtime-cuda-version-guard`](../../crates/onnx-runtime-cuda-version-guard/Cargo.toml) | Build-time CUDA binding version guard and shared library discovery tables for onnx-runtime/nxrt crates |
+| [`nxrt-engine`](../../crates/nxrt-engine/Cargo.toml) | Text generation engine combining ONNX Runtime, scheduling, and KV caching |
 | [`onnx-genai-fancy-regex`](../../crates/onnx-genai-fancy-regex/Cargo.toml) | Maintained Fancy Regex matcher with local fuel, scratch limits and cancellation for contextual tokenizer decoding |
-| [`onnx-genai-kv`](../../crates/onnx-genai-kv/Cargo.toml) | Paged KV cache manager with tiered storage and prefix sharing |
+| [`nxrt-kv`](../../crates/nxrt-kv/Cargo.toml) | Paged KV cache manager with tiered storage and prefix sharing |
 | [`onnx-genai-llguidance`](../../vendor/llguidance/Cargo.toml) | Audited llguidance compiler with nxrt schema correctness fixes |
-| [`onnx-genai-metadata`](../../crates/onnx-genai-metadata/Cargo.toml) | Metadata parsing and validation for generative ONNX models |
+| [`nxrt-metadata`](../../crates/nxrt-metadata/Cargo.toml) | Metadata parsing and validation for generative ONNX models |
 | [`onnx-genai-minijinja`](../../crates/onnx-genai-minijinja/Cargo.toml) | a powerful template engine for Rust with minimal dependencies |
 | [`onnx-genai-minijinja-contrib`](../../crates/onnx-genai-minijinja-contrib/Cargo.toml) | Extra utilities for MiniJinja |
-| [`onnx-genai-mobius`](../../crates/onnx-genai-mobius/Cargo.toml) | Typed model graph construction and input frontends for Native GenAI inference |
-| [`onnx-genai-model-io`](../../crates/onnx-genai-model-io/Cargo.toml) | Backend-neutral model text and workflow I/O contracts |
-| [`onnx-genai-ort`](../../crates/onnx-genai-ort/Cargo.toml) | Safe Rust APIs for generative model inference with ONNX Runtime |
+| [`nxrt-mobius`](../../crates/nxrt-mobius/Cargo.toml) | Typed model graph construction and input frontends for Native GenAI inference |
+| [`nxrt-model-io`](../../crates/nxrt-model-io/Cargo.toml) | Backend-neutral model text and workflow I/O contracts |
+| [`nxrt-ort`](../../crates/nxrt-ort/Cargo.toml) | Safe Rust APIs for generative model inference with ONNX Runtime |
 | [`onnx-runtime-ort-sys`](../../crates/onnx-runtime-ort-sys/Cargo.toml) | Raw FFI bindings to the ONNX Runtime C API |
-| [`onnx-genai-preprocess`](../../crates/onnx-genai-preprocess/Cargo.toml) | Native image and audio preprocessing for ONNX generative AI models |
+| [`nxrt-preprocess`](../../crates/nxrt-preprocess/Cargo.toml) | Native image and audio preprocessing for ONNX generative AI models |
 | [`onnx-genai-regex-automata`](../../crates/onnx-genai-regex-automata/Cargo.toml) | Automata construction and matching using regular expressions. |
-| [`onnx-genai-router`](../../crates/onnx-genai-router/Cargo.toml) | Lightweight, session-aware router for onnx-genai inference clusters |
-| [`onnx-genai-runtime-config`](../../crates/onnx-genai-runtime-config/Cargo.toml) | Typed, process-wide runtime environment configuration for onnx-genai |
-| [`onnx-genai-scheduler`](../../crates/onnx-genai-scheduler/Cargo.toml) | Continuous batching and preemption scheduler for LLM inference |
-| [`onnx-genai-server`](../../crates/onnx-genai-server/Cargo.toml) | OpenAI-compatible HTTP server for onnx-genai |
+| [`nxrt-router`](../../crates/nxrt-router/Cargo.toml) | Lightweight, session-aware router for nxrt inference clusters |
+| [`nxrt-runtime-config`](../../crates/nxrt-runtime-config/Cargo.toml) | Typed, process-wide runtime environment configuration for nxrt |
+| [`nxrt-scheduler`](../../crates/nxrt-scheduler/Cargo.toml) | Continuous batching and preemption scheduler for LLM inference |
+| [`nxrt-server`](../../crates/nxrt-server/Cargo.toml) | OpenAI-compatible HTTP server for nxrt |
 | [`onnx-genai-symphonia-isomp4`](../../crates/onnx-genai-symphonia-isomp4/Cargo.toml) | Maintained Symphonia ISO MP4 reader with bounded sample-exact Opus presentation |
 | [`onnx-genai-symphonia-mkv`](../../crates/onnx-genai-symphonia-mkv/Cargo.toml) | Maintained Symphonia Matroska reader with explicit bounded Opus presentation |
 | [`onnx-genai-symphonia-ogg`](../../crates/onnx-genai-symphonia-ogg/Cargo.toml) | Maintained Symphonia Ogg reader with exact Opus packet and initial granule clocks |

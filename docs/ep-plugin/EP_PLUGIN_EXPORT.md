@@ -136,7 +136,7 @@ To exercise the Engine's named append-growing decoder on CUDA device 0, use
 the same trusted shared image and run:
 
 ```sh
-cargo test --locked -p onnx-genai-engine --lib resident_named_growing_governed_cuda_shared_image -- --ignored
+cargo test --locked -p nxrt-engine --lib resident_named_growing_governed_cuda_shared_image -- --ignored
 ```
 
 The test uses the real governed factory through the plugin ABI, not a linked

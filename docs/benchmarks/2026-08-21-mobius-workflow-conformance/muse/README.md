@@ -28,7 +28,7 @@ revision is checked out in a different worktree:
 python docs/benchmarks/2026-08-21-mobius-workflow-conformance/muse/benchmark_workflow.py \
   --model artifacts/muse-int4-package \
   --runner path/to/profile_native \
-  --runtime-repo path/to/onnx-genai \
+  --runtime-repo path/to/nxrt \
   --output artifacts/muse-int4-package/workflow-benchmark.json
 ```
 

@@ -5,29 +5,29 @@ members = [
     "crates/onnx-genai-minijinja-contrib",
     "vendor/llguidance",
     "xtask",
-    "crates/onnx-genai",
-    "crates/onnx-genai-preprocess",
+    "crates/nxrt",
+    "crates/nxrt-preprocess",
     "crates/onnx-genai-symphonia-mkv",
     "crates/onnx-genai-symphonia-ogg",
     "crates/onnx-genai-symphonia-isomp4",
-    "crates/onnx-genai-metadata",
-    "crates/onnx-genai-mobius",
-    "crates/onnx-genai-comfyui-config",
-    "crates/onnx-genai-runtime-config",
-    "crates/onnx-genai-kv",
+    "crates/nxrt-metadata",
+    "crates/nxrt-mobius",
+    "crates/nxrt-comfyui-config",
+    "crates/nxrt-runtime-config",
+    "crates/nxrt-kv",
     "crates/onnx-runtime-paged-attention-conformance",
-    "crates/onnx-genai-scheduler",
-    "crates/onnx-genai-engine",
+    "crates/nxrt-scheduler",
+    "crates/nxrt-engine",
     "crates/onnx-genai-regex-automata",
     "crates/onnx-genai-fancy-regex",
     "crates/onnx-genai-tokenizers",
     "crates/onnx-genai-toktrie-hf-tokenizers",
-    "crates/onnx-genai-ort",
-    "crates/onnx-genai-model-io",
-    "crates/onnx-genai-server",
-    "crates/onnx-genai-router",
-    "crates/onnx-genai-bench",
-    "crates/onnx-genai-capi",
+    "crates/nxrt-ort",
+    "crates/nxrt-model-io",
+    "crates/nxrt-server",
+    "crates/nxrt-router",
+    "crates/nxrt-bench",
+    "crates/nxrt-capi",
     "crates/onnx-runtime-ort-sys",
 
     # ── ORT 2.0 runtime layer (new — see docs/architecture/ORT2.md) ──
@@ -62,8 +62,8 @@ members = [
     "crates/onnx-runtime-python",
     "crates/onnx-runtime-dlpack",
 
-    # ── Python packaging + unified CLI (onnx-genai / onnx-genai-server wheels) ──
-    "crates/onnx-genai-cli",
+    # ── Python packaging + unified CLI (nxrt / nxrt-server wheels) ──
+    "crates/nxrt-cli",
 
     # ── Protocol conformance framework (new — see docs/memory/PRESSURE_PROTOCOL_IMPL.md) ──
     "crates/onnx-runtime-protocol-trace",
@@ -96,21 +96,21 @@ members = [
 
 # Bare `cargo build`/`cargo test` operate on this set only.
 default-members = [
-    "crates/onnx-genai",
-    "crates/onnx-genai-preprocess",
-    "crates/onnx-genai-metadata",
-    "crates/onnx-genai-mobius",
-    "crates/onnx-genai-comfyui-config",
-    "crates/onnx-genai-runtime-config",
-    "crates/onnx-genai-kv",
-    "crates/onnx-genai-scheduler",
-    "crates/onnx-genai-engine",
-    "crates/onnx-genai-ort",
-    "crates/onnx-genai-model-io",
-    "crates/onnx-genai-server",
-    "crates/onnx-genai-router",
-    "crates/onnx-genai-bench",
-    "crates/onnx-genai-capi",
+    "crates/nxrt",
+    "crates/nxrt-preprocess",
+    "crates/nxrt-metadata",
+    "crates/nxrt-mobius",
+    "crates/nxrt-comfyui-config",
+    "crates/nxrt-runtime-config",
+    "crates/nxrt-kv",
+    "crates/nxrt-scheduler",
+    "crates/nxrt-engine",
+    "crates/nxrt-ort",
+    "crates/nxrt-model-io",
+    "crates/nxrt-server",
+    "crates/nxrt-router",
+    "crates/nxrt-bench",
+    "crates/nxrt-capi",
     "crates/onnx-runtime-ort-sys",
     "crates/onnx-runtime-ir",
     "crates/onnx-runtime-memory",
@@ -141,7 +141,7 @@ default-members = [
     "crates/onnx-runtime-tracer",
     "crates/onnx-runtime-python",
     "crates/onnx-runtime-dlpack",
-    "crates/onnx-genai-cli",
+    "crates/nxrt-cli",
     "crates/onnx-runtime-protocol-trace",
     "crates/onnx-runtime-comm",
     "crates/onnx-std",
@@ -153,7 +153,7 @@ version = "0.1.0-dev.6"
 edition = "2024"
 license = "MIT"
 authors = ["Justin Chu"]
-repository = "https://github.com/justinchuby/onnx-genai"
+repository = "https://github.com/justinchuby/nxrt"
 
 # The CPU EP's elementwise kernels are AVX2 `#[target_feature]` functions whose
 # hot loops only vectorise when the compiler can see the dispatcher, the chunk
@@ -204,27 +204,27 @@ uninlined_format_args = "warn"
 chunks_exact_to_as_chunks = "allow"
 
 [workspace.dependencies]
-onnx-genai-model-io = { path = "crates/onnx-genai-model-io", version = "=0.1.0-dev.6" }
+nxrt-model-io = { path = "crates/nxrt-model-io", version = "=0.1.0-dev.6" }
 minijinja = { package = "onnx-genai-minijinja", path = "crates/onnx-genai-minijinja", version = "=0.1.0-dev.6" }
 minijinja-contrib = { package = "onnx-genai-minijinja-contrib", path = "crates/onnx-genai-minijinja-contrib", version = "=0.1.0-dev.6" }
 onnx-genai-llguidance = { path = "vendor/llguidance", version = "=0.1.0-dev.6" }
 # Internal crates
-onnx-genai = { path = "crates/onnx-genai", version = "=0.1.0-dev.6" }
-onnx-genai-preprocess = { path = "crates/onnx-genai-preprocess", version = "=0.1.0-dev.6" }
+nxrt = { path = "crates/nxrt", version = "=0.1.0-dev.6" }
+nxrt-preprocess = { path = "crates/nxrt-preprocess", version = "=0.1.0-dev.6" }
 onnx-genai-symphonia-isomp4 = { path = "crates/onnx-genai-symphonia-isomp4", version = "=0.1.0-dev.6" }
 onnx-genai-symphonia-ogg = { path = "crates/onnx-genai-symphonia-ogg", version = "=0.1.0-dev.6" }
 onnx-genai-symphonia-mkv = { path = "crates/onnx-genai-symphonia-mkv", version = "=0.1.0-dev.6" }
-onnx-genai-metadata = { path = "crates/onnx-genai-metadata", version = "=0.1.0-dev.6" }
-onnx-genai-mobius = { path = "crates/onnx-genai-mobius", version = "=0.1.0-dev.6" }
-onnx-genai-comfyui-config = { path = "crates/onnx-genai-comfyui-config", version = "=0.1.0-dev.6" }
-onnx-genai-runtime-config = { path = "crates/onnx-genai-runtime-config", version = "=0.1.0-dev.6" }
-onnx-genai-kv = { path = "crates/onnx-genai-kv", version = "=0.1.0-dev.6" }
-onnx-genai-scheduler = { path = "crates/onnx-genai-scheduler", version = "=0.1.0-dev.6" }
-onnx-genai-engine = { path = "crates/onnx-genai-engine", version = "=0.1.0-dev.6" }
-onnx-genai-ort = { path = "crates/onnx-genai-ort", version = "=0.1.0-dev.6" }
+nxrt-metadata = { path = "crates/nxrt-metadata", version = "=0.1.0-dev.6" }
+nxrt-mobius = { path = "crates/nxrt-mobius", version = "=0.1.0-dev.6" }
+nxrt-comfyui-config = { path = "crates/nxrt-comfyui-config", version = "=0.1.0-dev.6" }
+nxrt-runtime-config = { path = "crates/nxrt-runtime-config", version = "=0.1.0-dev.6" }
+nxrt-kv = { path = "crates/nxrt-kv", version = "=0.1.0-dev.6" }
+nxrt-scheduler = { path = "crates/nxrt-scheduler", version = "=0.1.0-dev.6" }
+nxrt-engine = { path = "crates/nxrt-engine", version = "=0.1.0-dev.6" }
+nxrt-ort = { path = "crates/nxrt-ort", version = "=0.1.0-dev.6" }
 onnx-runtime-ort-sys = { path = "crates/onnx-runtime-ort-sys", version = "=0.1.0-dev.6" }
-onnx-genai-capi = { path = "crates/onnx-genai-capi", version = "=0.1.0-dev.6" }
-onnx-genai-server = { path = "crates/onnx-genai-server", version = "=0.1.0-dev.6" }
+nxrt-capi = { path = "crates/nxrt-capi", version = "=0.1.0-dev.6" }
+nxrt-server = { path = "crates/nxrt-server", version = "=0.1.0-dev.6" }
 # ORT 2.0 runtime layer (new)
 onnx-runtime-ir = { path = "crates/onnx-runtime-ir", version = "=0.1.0-dev.6" }
 onnx-runtime-einsum-conformance = { path = "crates/onnx-runtime-einsum-conformance", version = "=0.1.0-dev.6" }

@@ -11,12 +11,12 @@ created: 2026-08-17
 updated: 2026-12-17
 ---
 
-# onnx-genai Wiki
+# nxrt Wiki
 
 本目录是一个兼容 Obsidian 的知识库,收录解释性笔记、学习路径,以及实现概念之间的
 关联。它**不替代** `docs/` 下的规范、实测证据与已接受的设计文档。
 
-发布后的读者请从 [[index|onnx-genai Knowledge Base]] 开始。
+发布后的读者请从 [[index|nxrt Knowledge Base]] 开始。
 
 笔记只在这里编辑。站点由
 [justinchuby/onnx-genai-wiki](https://github.com/justinchuby/onnx-genai-wiki)

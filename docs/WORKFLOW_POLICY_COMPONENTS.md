@@ -937,11 +937,11 @@ publication primitive, with `replace`, `append`, or `event` mode and optional in
 
 ## Producer validation
 
-The Rust library entry point `onnx_genai_metadata::load_pipeline_spec` parses and runs semantic
+The Rust library entry point `nxrt_metadata::load_pipeline_spec` parses and runs semantic
 validation. CI and external producers can use the fail-closed CLI:
 
 ```bash
-cargo run -p onnx-genai-metadata --bin validate_metadata -- \
+cargo run -p nxrt-metadata --bin validate_metadata -- \
   path/to/package-or-inference_metadata.yaml
 ```
 

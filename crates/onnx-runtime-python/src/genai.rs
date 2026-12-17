@@ -1,4 +1,4 @@
-use onnx_genai_engine::{
+use nxrt_engine::{
     Engine as RustEngine, EngineConfig, FinishReason, GenerateOptions, GenerateRequest,
     GenerateResult as RustGenerateResult, GenerateToken, SamplingOverrides, StopSequence,
 };
@@ -23,8 +23,8 @@ fn finish_reason_name(reason: &FinishReason) -> String {
 
 #[pyclass(module = "nxrt.genai", name = "GenerateResult", frozen)]
 struct GenerateResult {
-    text: onnx_genai_engine::Utf8Text,
-    token_ids: onnx_genai_engine::TokenIds,
+    text: nxrt_engine::Utf8Text,
+    token_ids: nxrt_engine::TokenIds,
     #[pyo3(get)]
     finish_reason: String,
     #[pyo3(get)]
@@ -350,8 +350,7 @@ impl Engine {
                             }
                         }
                     };
-                    let callback_fn: &mut onnx_genai_engine::GenerateTokenCallback<'_> =
-                        &mut callback_fn;
+                    let callback_fn: &mut nxrt_engine::GenerateTokenCallback<'_> = &mut callback_fn;
                     request.options.resolve_sampling_defaults(None, &overrides);
                     let result = engine.generate_with_callback(request, Some(callback_fn));
                     if let Some(err) = callback_error {
@@ -415,14 +414,14 @@ mod tests {
             channels: None,
             channel_fragments: Default::default(),
             timings: None,
-            text: onnx_genai_engine::Utf8Text::empty(),
+            text: nxrt_engine::Utf8Text::empty(),
             preserved_tokens: Default::default(),
-            token_ids: onnx_genai_engine::TokenIds::empty(),
+            token_ids: nxrt_engine::TokenIds::empty(),
             finish_reason: FinishReason::IndentationLimit,
             tool_calls: vec![],
             prefix_cache_hit_len: 0,
             retained_cache_tokens: 0,
-            text_fragments: onnx_genai_engine::TokenTextFragments::empty(),
+            text_fragments: nxrt_engine::TokenTextFragments::empty(),
             logprobs: None,
             budget_cap: None,
         });
@@ -516,7 +515,7 @@ mod tests {
     }
 
     /// The engine itself must stay `!Send`. This is a tripwire, not a
-    /// requirement: if it fails, `onnx_genai_engine::Engine` became `Send`
+    /// requirement: if it fails, `nxrt_engine::Engine` became `Send`
     /// again, and the first question is whether that happened structurally or
     /// by a reinstated `unsafe impl Send`. Only in the first case is deleting
     /// [`crate::thread_owned`] the right response.
@@ -547,7 +546,7 @@ mod tests {
         );
         assert!(
             !Probe::<super::RustEngine>(PhantomData).is_send(),
-            "onnx_genai_engine::Engine is Send again — see this test's doc comment"
+            "nxrt_engine::Engine is Send again — see this test's doc comment"
         );
     }
 

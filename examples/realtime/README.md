@@ -10,7 +10,7 @@ credentials. It connects directly to the native `/v1/realtime` WebSocket.
    For example, in PowerShell after building the server:
 
    ```powershell
-   cargo build --release -p onnx-genai-server --no-default-features --features native-backend
+   cargo build --release -p nxrt-server --no-default-features --features native-backend
    .\target\release\onnx-genai-server.exe C:\models\model.gguf `
      --backend native --device cpu --addr 127.0.0.1:8080 --model-id native-omni `
      --mmproj C:\models\mmproj.gguf --hf-config C:\models\config.json `

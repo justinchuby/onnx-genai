@@ -6,7 +6,7 @@
 //! crate — the same view a third party has.
 //!
 //! The ORT half is `a_caller_supplied_allocator_backs_ort_allocations` in
-//! `onnx-genai-ort`. Neither crate can host both, because neither depends on
+//! `nxrt-ort`. Neither crate can host both, because neither depends on
 //! the other; that is exactly why the contract lives in a third crate.
 
 use std::ptr::NonNull;

@@ -29,4 +29,4 @@ The Rust core test compares all recorded fields. These traces establish the
 single-sequence algorithm contract; they do not establish Native transaction,
 HTTP, cancellation, device, multi-sequence sharing or performance acceptance.
 The upstream MIT permission notice is retained under
-`crates/onnx-genai-engine/src/speculative/ngram_map/LICENSE.llama.cpp`.
+`crates/nxrt-engine/src/speculative/ngram_map/LICENSE.llama.cpp`.

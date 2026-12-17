@@ -44,4 +44,4 @@ pure-Python.
 
 ## License
 
-MIT. See the [onnx-genai](https://github.com/justinchuby/onnx-genai) repository.
+MIT. See the [nxrt](https://github.com/justinchuby/nxrt) repository.

@@ -345,8 +345,8 @@ fn the_deleted_vmm_flag_has_no_parser_or_native_decode_guidance() {
     for crate_name in [
         "onnx-runtime-cuda-memory",
         "onnx-runtime-ep-cuda",
-        "onnx-genai-engine",
-        "onnx-genai-cli",
+        "nxrt-engine",
+        "nxrt-cli",
     ] {
         let source = crates.join(crate_name).join("src");
         for parser in parser_tokens {
@@ -360,7 +360,7 @@ fn the_deleted_vmm_flag_has_no_parser_or_native_decode_guidance() {
     }
 
     let native_decode = crates
-        .join("onnx-genai-engine")
+        .join("nxrt-engine")
         .join("src")
         .join("native_decode")
         .join("cuda.rs");
@@ -380,8 +380,8 @@ fn user_facing_repository_text_has_no_actionable_deleted_vmm_guidance() {
         .expect("repository root");
     let files = tracked_user_facing_files(root);
     assert!(
-        is_user_facing_path("crates/onnx-genai-cli/src/profile.rs")
-            && root.join("crates/onnx-genai-cli/src/profile.rs").is_file(),
+        is_user_facing_path("crates/nxrt-cli/src/profile.rs")
+            && root.join("crates/nxrt-cli/src/profile.rs").is_file(),
         "the repository-wide guidance scan omitted the CLI profile output"
     );
     assert!(
@@ -402,7 +402,7 @@ fn user_facing_repository_text_has_no_actionable_deleted_vmm_guidance() {
 #[test]
 fn deleted_vmm_guidance_scan_rejects_raw_cli_advice() {
     let files = vec![(
-        "crates/onnx-genai-cli/src/profile.rs".to_owned(),
+        "crates/nxrt-cli/src/profile.rs".to_owned(),
         "\"not installed (set ONNX_GENAI_CUDA_VMM=1)\"".to_owned(),
     )];
     let errors = deleted_vmm_guidance_errors(&files);
@@ -411,7 +411,7 @@ fn deleted_vmm_guidance_scan_rejects_raw_cli_advice() {
         1,
         "reinserting raw CLI advice must fail the production guidance guard"
     );
-    assert!(errors[0].contains("crates/onnx-genai-cli/src/profile.rs:1"));
+    assert!(errors[0].contains("crates/nxrt-cli/src/profile.rs:1"));
 }
 
 #[test]

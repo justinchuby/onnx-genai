@@ -573,7 +573,7 @@ The question is **not** "can ORT share prefixes" — the `commit_shared_prefix`
 primitive (#803) and the `DeviceAllocator` seam (#809) are layout-agnostic and
 apply to any VMM-backed buffer. The question is **"does ORT's KV allocation route
 through an allocator we can back with the VMM arena?"** Answer, with citations
-into `crates/onnx-genai-ort/`:
+into `crates/nxrt-ort/`:
 
 ### Where ORT KV comes from today — two paths, both bypass a VMM arena
 

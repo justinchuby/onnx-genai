@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Real-browser chat, network recovery and active-reload tests against ONNX fixtures.
 // Usage: node scripts/test_llama_chat.mjs [playwright/index.mjs] [screenshot.png] [server-binary]
-// Requires a built server binary (default target/debug/onnx-genai) and Chrome. Run under the
+// Requires a built server binary (default target/debug/nxrt) and Chrome. Run under the
 // host's shared workload lock when other sessions are measuring performance.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -320,7 +320,7 @@ async function activeReload(browser, serverBinary) {
 export { longContextFixture, unusedPort, waitForServer, executionSnapshot };
 
 async function main() {
-  const serverBinary = process.argv[4] || 'target/debug/onnx-genai';
+  const serverBinary = process.argv[4] || 'target/debug/nxrt';
   const { chromium } = await import(process.argv[2] ? pathToFileURL(process.argv[2]).href : 'playwright');
   const port = await unusedPort();
   const origin = `http://127.0.0.1:${port}`;

@@ -24,7 +24,7 @@ updated: 2026-12-16
 
 ## 一、为什么 IR 必须把“图结构不变量”收口到类型系统
 
-在 `onnx-genai` 的原生运行时中，`crates/onnx-runtime-ir` 是 loader、shape inference、optimizer、session 与所有 EP（CPU、CUDA、Drift 及插件 EP）共同依赖的纯安全 Rust（`#![forbid(unsafe_code)]`）稳定契约，参见 [[architecture/Crate Architecture]]。
+在 `nxrt` 的原生运行时中，`crates/onnx-runtime-ir` 是 loader、shape inference、optimizer、session 与所有 EP（CPU、CUDA、Drift 及插件 EP）共同依赖的纯安全 Rust（`#![forbid(unsafe_code)]`）稳定契约，参见 [[architecture/Crate Architecture]]。
 
 图 IR 同时服务两个阶段：
 

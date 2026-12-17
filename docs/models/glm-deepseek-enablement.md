@@ -101,7 +101,7 @@ GQA, 48 skip-RMSNorm, and no uncovered graph op. A native CUDA smoke passed:
 
 ```bash
 ONNX_GENAI_CUDA_KV_MAX_LEN=64 ONNX_GENAI_CUDA_GRAPH=0 \
-cargo run -q -p onnx-genai-bench --features native-cuda \
+cargo run -q -p nxrt-bench --features native-cuda \
   --bin profile_native -- \
   --model /home/justinchu/glm-e2e-artifacts/deepseek-coder-1.3b-int4-cuda \
   --ep cuda --tokens 4 --warmups 0 --runs 1 --prompt 'def fibonacci(n):'
@@ -133,7 +133,7 @@ metadata and packed tensors. Exact build form:
 ```bash
 /home/justinchu/mobius/.venv/bin/mobius build \
   --model <quantized-HF-model-or-local-config> \
-  --dtype f16 --ep cuda --runtime onnx-genai \
+  --dtype f16 --ep cuda --runtime nxrt \
   --optimize=group_query_attention,skip_norm \
   <output-dir>
 ```
@@ -145,7 +145,7 @@ block-32 `MatMulNBits` nodes and passes:
 
 ```bash
 GLM_TINY_Q4_E2E_DIR=/home/justinchu/glm-e2e-artifacts/glm-5.2-tiny-q4 \
-cargo test -p onnx-genai-engine --test glm_tiny_quant_e2e \
+cargo test -p nxrt-engine --test glm_tiny_quant_e2e \
   -- --ignored --nocapture
 ```
 
@@ -216,7 +216,7 @@ b9ab37b59318bc067b9516dceccff1d9d15148ac9e4aa4e7ff4fa74990a42750  genai_config.j
 Native CUDA on GPU 4, with graph capture enabled:
 
 ```bash
-CUDA_VISIBLE_DEVICES=4 cargo run -q -p onnx-genai-bench \
+CUDA_VISIBLE_DEVICES=4 cargo run -q -p nxrt-bench \
   --features native-cuda --bin profile_native -- \
   --model /home/justinchu/glm-e2e-artifacts/deepseek-r1-distill-qwen-1.5b-int4-cuda \
   --ep cuda --steady --warmups 1 --runs 1 --tokens 32 \
@@ -291,7 +291,7 @@ The previously downloaded GPTQ safetensors checkpoint now emits successfully:
 ```bash
 /home/justinchu/mobius/.venv/bin/mobius build \
   --model ModelCloud/glm-4-9b-gptq-4bit --trust-remote-code \
-  --dtype f16 --ep cuda --runtime onnx-genai \
+  --dtype f16 --ep cuda --runtime nxrt \
   --optimize=group_query_attention,skip_norm \
   /home/justinchu/glm-e2e-artifacts/glm-4-9b-int4-cuda
 ```

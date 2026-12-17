@@ -26,13 +26,13 @@ pub fn build(root: &Path, source: &Path) -> anyhow::Result<FixtureTokens> {
     let metadata_path = root.join("inference_metadata.yaml");
     let mut doc: serde_yaml::Value =
         serde_yaml::from_str(&std::fs::read_to_string(&metadata_path)?)?;
-    let metadata: onnx_genai_metadata::InferenceMetadata = serde_yaml::from_value(doc.clone())?;
+    let metadata: nxrt_metadata::InferenceMetadata = serde_yaml::from_value(doc.clone())?;
     let workflow = &metadata
         .pipeline
         .as_ref()
         .context("fixture requires an authored workflow")?
         .workflow;
-    let component = onnx_genai_metadata::classify_workflow(workflow)
+    let component = nxrt_metadata::classify_workflow(workflow)
         .contracted_single_decoder()
         .context("fixture must declare one contracted decoder")?
         .to_owned();

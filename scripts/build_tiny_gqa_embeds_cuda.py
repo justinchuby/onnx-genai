@@ -192,7 +192,7 @@ def build_decoder_gqa(path: Path) -> None:
         ir.Model(
             graph,
             ir_version=8,
-            producer_name="onnx-genai tiny-gqa-embeds-cuda fixture",
+            producer_name="nxrt tiny-gqa-embeds-cuda fixture",
         ),
         path,
         format="textproto",

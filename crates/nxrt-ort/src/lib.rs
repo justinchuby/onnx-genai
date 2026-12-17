@@ -1,0 +1,127 @@
+//! Safe Rust wrapper over the ONNX Runtime C API.
+//!
+//! This provides a thin, safe layer over ORT's C API, giving us:
+//! - Full control over IoBinding (for zero-copy KV cache passing)
+//! - Latest ORT features (opset 24, tensor scatter)
+//! - Support for all Execution Providers (CUDA, DirectML, QNN, CoreML, etc.)
+//!
+//! Design: reference the `ort` crate (pyke) for patterns, but use latest ORT directly.
+
+#[cfg(all(
+    feature = "cuda",
+    not(any(
+        feature = "cuda-12060",
+        feature = "cuda-12080",
+        feature = "cuda-12090",
+        feature = "cuda-13000"
+    ))
+))]
+compile_error!(
+    "nxrt CUDA build: no CUDA version selected. Enable exactly one of cuda-12060 | cuda-12080 | cuda-12090 | cuda-13000."
+);
+
+#[cfg(any(
+    all(feature = "cuda-12060", feature = "cuda-12080"),
+    all(feature = "cuda-12060", feature = "cuda-12090"),
+    all(feature = "cuda-12060", feature = "cuda-13000"),
+    all(feature = "cuda-12080", feature = "cuda-12090"),
+    all(feature = "cuda-12080", feature = "cuda-13000"),
+    all(feature = "cuda-12090", feature = "cuda-13000")
+))]
+compile_error!(
+    "nxrt CUDA build: multiple CUDA versions selected; cudarc bindings cannot compile with more than one. Enable exactly one of cuda-12060 | cuda-12080 | cuda-12090 | cuda-13000 (and set default-features = false on inter-crate deps if you override the default)."
+);
+
+pub mod allocator;
+pub mod binding;
+pub mod decode;
+
+#[cfg(feature = "cuda")]
+pub mod device_sampler;
+pub mod eagle3;
+pub mod env;
+pub mod error;
+pub mod governed_allocator;
+
+pub mod loader;
+#[cfg(feature = "cuda")]
+mod managed_cuda_allocator;
+pub mod mtp;
+
+pub mod profile;
+pub mod runtime_capability;
+pub mod session;
+mod session_owner;
+pub mod thread_affinity;
+pub mod value;
+
+pub use allocator::{Allocator, MemoryInfo};
+pub use binding::IoBinding;
+pub use decode::{
+    BatchStepLogits, BatchedDecodeSession, BatchedSharedBufferDecodeSession,
+    BatchedStaticCacheDecodeSession, DecodeKvMode, DecodeSession, DecodeSessionOptions,
+    DeviceSampleParams, LogitsD2hStats, SharedBufferBatchOptions, StaticCacheBindingMode,
+    StaticCacheBufferInfo, StaticCacheDecodeOptions, StaticCacheDecodeSession,
+    StaticCacheSignature,
+};
+pub use eagle3::{
+    Eagle3DecodeOptions, Eagle3DecodeSession, Eagle3DraftKvMode, Eagle3HeadSignature,
+    Eagle3PastSnapshot, Eagle3PastTensor, Eagle3StepOutput,
+};
+pub use env::Environment;
+pub use error::{OrtError, Result};
+pub use loader::PipelineModels;
+#[cfg(feature = "cuda")]
+pub use managed_cuda_allocator::{ManagedCudaAllocatorConfig, ManagedCudaAllocatorStats};
+pub use mtp::{
+    MtpDecodeOptions, MtpDecodeSession, MtpDraftKvMode, MtpHeadSignature, MtpPastSnapshot,
+    MtpStepOutput, MtpTensorView,
+};
+use nxrt_model_io::Value;
+pub use nxrt_runtime_config::EpSelection;
+pub use onnx_model_package::{
+    SelectionRequest as ModelPackageSelection, is_model_package_directory,
+};
+pub use session::{
+    ConcurrentRunSupport, CudaAttentionMode, EpCapabilities, ExecutionProviderStatus, HardwareKind,
+    ResolvedEp, RunPhaseError, Session, SessionOptions, SkippedExecutionProvider,
+    USE_ENV_ALLOCATORS, available_execution_providers, capability, ep_selection,
+    resolve_execution_provider, selectable_execution_providers,
+};
+pub use thread_affinity::{OwnerThread, ThreadAccess, ThreadAffinity, ThreadAffinityError};
+pub use value::OrtValueExt;
+
+/// Human-readable report of the ONNX Runtime shared library selected for this process.
+///
+/// Calling this resolves ORT if it has not already been loaded, so it is suitable
+/// for CLI diagnostics such as `nxrt version`.
+#[must_use]
+pub fn onnxruntime_library_report() -> String {
+    let previous_report_setting = onnx_runtime_ort_sys::set_ort_selection_report_enabled(false);
+    let load_error = onnx_runtime_ort_sys::ort_load_error();
+    onnx_runtime_ort_sys::set_ort_selection_report_enabled(previous_report_setting);
+    match load_error {
+        Some(error) => format!("failed to load ({error})"),
+        None => {
+            let path = onnx_runtime_ort_sys::loaded_ort_path()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "<unknown path>".to_owned());
+            let version = onnx_runtime_ort_sys::loaded_ort_version()
+                .unwrap_or_else(|| "unknown version".to_owned());
+            let api = onnx_runtime_ort_sys::loaded_ort_api_version()
+                .map_or_else(|| "unknown".to_owned(), |api| api.to_string());
+            let reason = onnx_runtime_ort_sys::loaded_ort_reason()
+                .unwrap_or_else(|| "dynamic loader default search path".to_owned());
+            format!("{version} (API {api}) from {path} ({reason})")
+        }
+    }
+}
+
+mod proposer_graph;
+
+// Private shared contracts used by the ORT adapters.
+use nxrt_model_io::{Tokenizer, TokenizerAsset};
+
+use nxrt_model_io::{DataType, GraphIo, GraphIoMetadata, TensorInfo};
+
+use nxrt_model_io::interop::ProposerGraphExecution;

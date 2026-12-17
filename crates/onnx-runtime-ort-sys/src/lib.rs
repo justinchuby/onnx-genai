@@ -235,7 +235,7 @@ fn explicit_selection_error(attempts: String) -> String {
 fn report_loaded_library(loaded: &OrtLibrary) {
     if loaded.report_selection && REPORT_SELECTION.load(Ordering::Relaxed) {
         eprintln!(
-            "onnx-genai: loaded ONNX Runtime support library {} (API {}) from {} ({}); \
+            "nxrt: loaded ONNX Runtime support library {} (API {}) from {} ({}); \
              this does not select the decode backend",
             loaded.version,
             loaded
@@ -297,7 +297,7 @@ fn api_version_mismatch_message(
 ) -> String {
     format!(
         "ONNX Runtime API version mismatch: loaded {} ({reason}), ORT version {}, API {}; \
-         onnx-genai was built against API {} (ORT {ORT_VERSION}). \
+         nxrt was built against API {} (ORT {ORT_VERSION}). \
          Fix: set ONNX_GENAI_ORT_LIB to the full path of an ORT {ORT_VERSION} library, \
          set ONNX_GENAI_ORT_LIB_DIR to its containing directory, activate the conda \
          environment that contains ORT {ORT_VERSION} and put its library directory first on \

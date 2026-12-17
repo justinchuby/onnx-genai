@@ -233,7 +233,7 @@ for bs in 16 32 64 128; do for al in 0 4; do
     --block-size $bs --accuracy-level $al --tokens 1 2 4 8 16
 done; done
 
-cargo build --release -p onnx-genai-bench \
+cargo build --release -p nxrt-bench \
   --no-default-features --features bench-native,cuda-13000 --bin bench_generic
 
 # acc0 / acc4 arms, one cell

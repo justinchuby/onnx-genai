@@ -171,7 +171,7 @@ where the change acts.
 
 ```bash
 python3 scripts/ort_ab/gen_qlinear.py --out /path/to/models
-cargo build --release -p onnx-genai-bench --features bench-native,cuda-13000 --bin bench_generic
+cargo build --release -p nxrt-bench --features bench-native,cuda-13000 --bin bench_generic
 ./target/release/bench_generic --model /path/to/models/qlinear_qwen3_8b_square_u8_k3584_n3584_t1.onnx \
   --runs 10 --warmups 3 --native-threads 1 --ort-intra-threads 1
 

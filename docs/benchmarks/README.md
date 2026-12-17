@@ -1,6 +1,6 @@
 # Cross-runtime benchmarks
 
-These reports compare onnx-genai with LM Studio through their OpenAI-compatible
+These reports compare nxrt with LM Studio through their OpenAI-compatible
 streaming APIs. The primary periodic comparison is GPU-to-GPU: ONNX Runtime
 WebGPU EP versus LM Studio's llama.cpp Metal backend. Ollama is not part of the
 primary comparison.
@@ -21,7 +21,7 @@ cross-runtime comparison in
 [`2026-07-13-H200-cuda-onnxgenai-vs-ollama-foundry.md`](2026-07-13-H200-cuda-onnxgenai-vs-ollama-foundry.md).
 The Wave 8 direct-engine check reaches 492.49 tok/s at 128 tokens and
 484.44 tok/s at 1024 tokens with coherent CPU/CUDA output.
-With CUDA-graph decode capture and a vectorized greedy argmax, onnx-genai CUDA
+With CUDA-graph decode capture and a vectorized greedy argmax, nxrt CUDA
 reaches 481 tok/s decode with 68 ms TTFT on Qwen2.5-0.5B (1024 greedy tokens):
 it beats Foundry Local on every axis and ties Ollama Q4_K_M on end-to-end total
 latency (2199 vs 2185 ms), winning TTFT (−59%) while trailing steady-state
@@ -34,7 +34,7 @@ The current Mac GPU checkpoint is
 [`2026-07-12-JustindeMacBook-Pro-q4-gqa-webgpu.md`](2026-07-12-JustindeMacBook-Pro-q4-gqa-webgpu.md).
 It is the first correctness-verified, same-source GPU comparison with both Q4
 `MatMulNBits` weights and on-device `GroupQueryAttention`: 30.52/29.21 tok/s
-for onnx-genai WebGPU versus 201.60/221.82 tok/s for LM Studio Metal. The prior
+for nxrt WebGPU versus 201.60/221.82 tok/s for LM Studio Metal. The prior
 [`gqa-fixed`](2026-07-12-JustindeMacBook-Pro-gqa-fixed.md) report contains the
 fp16-GQA and Q4-CPU trajectory.
 
@@ -166,8 +166,8 @@ Do not re-download or reconvert when these files are already present.
 Before benchmarking, start the Q4 ONNX model with WebGPU:
 
 ```bash
-cd /Users/justinc/Documents/GitHub/onnx-genai
-ONNX_GENAI_EP=webgpu cargo run --release -p onnx-genai-server -- \
+cd /Users/justinc/Documents/GitHub/nxrt
+ONNX_GENAI_EP=webgpu cargo run --release -p nxrt-server -- \
   --model models/qwen2.5-0.5b-q4-onnx \
   --model-id qwen2.5-0.5b-q4-webgpu \
   --addr 127.0.0.1:8080
@@ -185,7 +185,7 @@ the correctness gate and was not performance-benchmarked. See
 Build a non-quantized fp16 model:
 
 ```bash
-cd /Users/justinc/Documents/GitHub/onnx-genai
+cd /Users/justinc/Documents/GitHub/nxrt
 DTYPE=f16 OUT_DIR="$PWD/models/qwen2.5-0.5b-f16" scripts/build_qwen.sh
 ```
 
@@ -194,7 +194,7 @@ fp16 graph with boundary casts while leaving all weights and internal matmuls
 fp16; the exact Python command is recorded in the dated report. Start it with:
 
 ```bash
-ONNX_GENAI_EP=webgpu cargo run --release -p onnx-genai-server -- \
+ONNX_GENAI_EP=webgpu cargo run --release -p nxrt-server -- \
   --model models/qwen2.5-0.5b-f16-webgpu \
   --model-id qwen2.5-0.5b-f16-webgpu \
   --addr 127.0.0.1:8080
@@ -209,7 +209,7 @@ Back up LM Studio state before changing it. Hard-link the already downloaded
 GGUF so LM Studio reads the same inode, then load it with full Metal offload:
 
 ```bash
-cd /Users/justinc/Documents/GitHub/onnx-genai
+cd /Users/justinc/Documents/GitHub/nxrt
 rm -rf models/.scratch/lmstudio-backup
 mkdir -p models/.scratch/lmstudio-backup
 cp -pR "$HOME/.cache/lm-studio/.internal" \
@@ -229,13 +229,13 @@ lms load 'qwen2.5-0.5b-instruct@q4_0' \
 
 ## Run and save a report
 
-`scripts/compare_runtimes.sh` now targets only onnx-genai and LM Studio:
+`scripts/compare_runtimes.sh` now targets only nxrt and LM Studio:
 
 ```bash
-cd /Users/justinc/Documents/GitHub/onnx-genai
+cd /Users/justinc/Documents/GitHub/nxrt
 RUNS=5 WARMUPS=1 MAX_TOKENS=64 \
 OUTPUT=docs/benchmarks/2026-07-12-JustindeMacBook-Pro-webgpu.md \
-ONNX_RUNTIME='onnx-genai|http://127.0.0.1:8080/v1|qwen2.5-0.5b-f16-webgpu|ONNX fp16 weights; fp32 logits/KV API casts|WebGPU EP; ORT 1.27.0; default threads' \
+ONNX_RUNTIME='nxrt|http://127.0.0.1:8080/v1|qwen2.5-0.5b-f16-webgpu|ONNX fp16 weights; fp32 logits/KV API casts|WebGPU EP; ORT 1.27.0; default threads' \
 LM_STUDIO_RUNTIME='LM Studio|http://127.0.0.1:1234/v1|qwen05-q4-webgpu-bench|exact source GGUF Q4_0|llama.cpp Metal 2.24.0; GPU=max; context=2048; parallel=1; speculation=off' \
 scripts/compare_runtimes.sh
 ```

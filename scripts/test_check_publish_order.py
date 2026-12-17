@@ -97,24 +97,24 @@ class PublishOrderTests(unittest.TestCase):
     def test_managed_compiler_is_an_owned_dependency_published_before_engine(self):
         packages = [
             package("onnx-genai-llguidance", "/repo/vendor/llguidance/Cargo.toml"),
-            package("onnx-genai-engine", "/repo/crates/onnx-genai-engine/Cargo.toml"),
+            package("nxrt-engine", "/repo/crates/nxrt-engine/Cargo.toml"),
         ]
         packages[1]["dependencies"] = [{"name":"onnx-genai-llguidance","path":"/repo/vendor/llguidance","req":"=0.1.0-dev.6"}]
         graph = metadata(packages)
         problems, edges = check_publish_order.validate_publish_order(
-            ["onnx-genai-llguidance", "onnx-genai-engine"], graph, exclusions=frozenset()
+            ["onnx-genai-llguidance", "nxrt-engine"], graph, exclusions=frozenset()
         )
         self.assertEqual(problems, [])
         self.assertEqual(edges, 1)
         problems, _ = check_publish_order.validate_publish_order(
-            ["onnx-genai-engine", "onnx-genai-llguidance"], graph, exclusions=frozenset()
+            ["nxrt-engine", "onnx-genai-llguidance"], graph, exclusions=frozenset()
         )
         self.assertTrue(any("published later" in problem for problem in problems), problems)
 
     def test_template_core_then_contrib_then_ort_are_versioned_owned_edges(self):
         core=package("onnx-genai-minijinja","/repo/crates/onnx-genai-minijinja/Cargo.toml")
         contrib=package("onnx-genai-minijinja-contrib","/repo/crates/onnx-genai-minijinja-contrib/Cargo.toml")
-        ort=package("onnx-genai-ort","/repo/crates/onnx-genai-ort/Cargo.toml")
+        ort=package("nxrt-ort","/repo/crates/nxrt-ort/Cargo.toml")
         def edge(target,kind=None):return {"name":target["name"],"path":str(Path(target["manifest_path"]).parent),"req":"=0.1.0-dev.6","kind":kind,"publish_omitted":False}
         contrib["dependencies"]=[edge(core),edge(core,"dev")]
         ort["dependencies"]=[edge(core),edge(contrib)]
@@ -138,24 +138,24 @@ class PublishOrderTests(unittest.TestCase):
             package(
                 "nested-sys",
                 "/repo/crates/parent/sys/Cargo.toml",
-                dependencies=[("onnx-genai-runtime-config", None)],
+                dependencies=[("nxrt-runtime-config", None)],
             ),
             package(
-                "onnx-genai-runtime-config",
-                "/repo/onnx-genai-runtime-config/Cargo.toml",
+                "nxrt-runtime-config",
+                "/repo/nxrt-runtime-config/Cargo.toml",
             ),
         ]
         graph = metadata(packages)
 
         problems, edges = check_publish_order.validate_publish_order(
-            ["nested-sys", "onnx-genai-runtime-config"],
+            ["nested-sys", "nxrt-runtime-config"],
             graph,
             frozenset(),
         )
 
         self.assertEqual(edges, 1)
         self.assertTrue(
-            any("onnx-genai-runtime-config (#2)" in problem for problem in problems),
+            any("nxrt-runtime-config (#2)" in problem for problem in problems),
             problems,
         )
 

@@ -100,7 +100,7 @@ prerelease versions are immutable and remain on crates.io.
 
 `onnx-genai-llguidance` is a workspace-owned maintained compiler package derived
 from the audited MIT-licensed llguidance archive. It uses the workspace version
-and is published before `onnx-genai-engine`; the engine exact-pins that package.
+and is published before `nxrt-engine`; the engine exact-pins that package.
 Its canonical Rust import is `onnx_genai_llguidance`, with no legacy import alias
 or registry/path fallback. The source remains one tree in `vendor/llguidance`.
 See [compiler provenance and registry artifact verification](../GRAMMAR_COMPILER.md).
@@ -109,7 +109,7 @@ See [compiler provenance and registry artifact verification](../GRAMMAR_COMPILER
 
 `onnx-genai-symphonia-mkv` is the workspace-owned MPL-2.0 format-only reader
 maintained from the exact Symphonia 0.6.1 archive. Publish it before
-`onnx-genai-preprocess`, which exact-pins the normal package identity; there is no
+`nxrt-preprocess`, which exact-pins the normal package identity; there is no
 legacy import alias or registry/path fallback. It retains unchanged published
 `symphonia-core` and `symphonia-common` types. The package includes the upstream
 archive, copied-file hashes, notices and modified source. Registry-only package
@@ -118,7 +118,7 @@ part of adding this source to the repository.
 
 `onnx-genai-symphonia-ogg` is the separate workspace-owned MPL-2.0 Ogg reader
 maintained from Symphonia 0.6.1, with declared Opus initial-granule semantics
-and six-bit packet timing. Publish it before `onnx-genai-preprocess`. Like the
+and six-bit packet timing. Publish it before `nxrt-preprocess`. Like the
 Matroska reader it keeps exact published core/common types and distributes
 corresponding source, original archive, notices and provenance in crates and
 GenAI wheels. There is no registry/path fallback or legacy alias.
@@ -133,7 +133,7 @@ the workspace version, in this publication order:
 3. `onnx-genai-tokenizers` (maintained tokenizers 0.23.2).
 4. `onnx-genai-toktrie-hf-tokenizers` (maintained adapter 1.9.1).
 
-Publish these before `onnx-genai-llguidance` and `onnx-genai-engine`. Production
+Publish these before `onnx-genai-llguidance` and `nxrt-engine`. Production
 Cargo aliases resolve one private tokenizer/matcher type source, including the
 llguidance adapter; there is no global registry patch or fallback. Unchanged
 registry tokenizers/fancy-regex remain independent development oracles.
@@ -150,5 +150,5 @@ verification and outstanding compiler/runtime boundaries are recorded in
 eager operations and generation under `nxrt.genai`. The high-level binding uses
 the same Rust engine and retains its dedicated owner-thread boundary. There is
 no second Python Engine distribution or legacy import alias.
-`onnx-genai-cli` separately owns the `onnx-genai-server` wheel and command-line
+`nxrt-cli` separately owns the `nxrt-server` wheel and command-line
 entry point; it is not a second binding for the Python generation API.

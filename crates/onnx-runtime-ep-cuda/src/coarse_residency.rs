@@ -12,7 +12,7 @@
 //! lifecycle call site (e.g. at model-load completion) is explicitly *out of
 //! scope* for this revision — see PR discussion for the dependency chain.
 //! Issue #1723 introduced an unrelated workflow interpreter in
-//! `onnx-genai-server`/`onnx-genai-scheduler`/`onnx-genai-ort`; it is
+//! `nxrt-server`/`nxrt-scheduler`/`nxrt-ort`; it is
 //! mentioned here only as current-main context (this crate rebases cleanly
 //! on top of it) and carries no team-scope implication for this file.
 //!

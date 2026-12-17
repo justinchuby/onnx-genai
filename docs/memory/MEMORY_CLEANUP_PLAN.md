@@ -108,7 +108,7 @@ The user authorized upgrading ORT to PyPI's latest stable release. Both
 uses SHA-256-pinned official PyPI wheels and the matching Microsoft C API 32
 headers from NuGet, bundled with license and provenance. GitHub availability no
 longer blocks default bootstrap. Python package floors and the producer CI pin
-are updated to 1.32 as well. See the [bootstrap documentation](../../crates/onnx-genai-ort/ort-sys/README.md).
+are updated to 1.32 as well. See the [bootstrap documentation](../../crates/nxrt-ort/ort-sys/README.md).
 
 Full compilation exposed missing imports/visibility for the extracted
 `PIN_PROBE_GRANULE_BYTES`, eviction-order parser and test refill environment name.
@@ -121,7 +121,7 @@ contract: the generic EP cannot report device-global capacity.
 | `cargo check --offline --workspace --all-targets` | Passed; existing unrelated unused-import/dead-code warnings remain |
 | `cargo check --offline -p onnx-runtime-ep-cuda --all-targets --features gpu-tests` | Passed; compilation only, no CUDA device |
 | `cargo test --offline -p onnx-runtime-ort-sys` | Passed: seven bootstrap tests and one real-library C API roundtrip |
-| `cargo test --offline -p onnx-genai-ort --test runtime_upgrade` | Passed: actual CPU Identity inference, without optional external fixtures |
+| `cargo test --offline -p nxrt-ort --test runtime_upgrade` | Passed: actual CPU Identity inference, without optional external fixtures |
 | `cargo test --offline -p onnx-runtime-ep-plugin --lib` | Passed: 384 tests, none ignored |
 | `cargo test --offline -p onnx-runtime-ep-cuda --lib weight_paging::config::tests::` | Passed: all four named tests, first confirmed with `--list` in the real EP crate |
 | `cargo clippy --offline -p onnx-runtime-ort-sys --all-targets -- -D warnings` | Passed |
@@ -148,8 +148,8 @@ factory callback.
 - Scoped non-macOS EP test imports/helpers to their test platform and removed a
   test-only forwarding import. This resolves the strict macOS lint findings
   without changing runtime selection or skipping any runnable test.
-- `cargo clippy --offline -p onnx-genai-ort --all-targets -- -D warnings` passed.
-- `cargo test --offline -p onnx-genai-ort --test runtime_upgrade --test execution_provider`
+- `cargo clippy --offline -p nxrt-ort --all-targets -- -D warnings` passed.
+- `cargo test --offline -p nxrt-ort --test runtime_upgrade --test execution_provider`
   passed: CPU inference and CPU-provider enumeration both executed successfully.
 - Publish-order, documented-environment-variable, documented-command and
   feature-gate checks passed. Existing GPU-dependent validation remains deferred.

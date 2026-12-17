@@ -186,7 +186,7 @@ are returned unchanged, and recursive/concurrent calls on the same Engine fail
 fast with an actionable error. The `!Send` engine is constructed, used and
 dropped on its owner thread; loading and generation release the caller's GIL.
 
-The independent `onnx-genai-server` distribution provides the CLI/server, not a
+The independent `nxrt-server` distribution provides the CLI/server, not a
 second Python Engine API. Optional reference libraries are selected/configured
 explicitly through the shared backend configuration; importing `nxrt` does not
 import ORT or an MLX Python package.
