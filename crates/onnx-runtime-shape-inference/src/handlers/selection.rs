@@ -221,19 +221,14 @@ fn compress(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
         return Ok(());
     };
     let rank = data.rank();
-    let axis = if axis_attr < 0 {
-        axis_attr + rank as i64
-    } else {
-        axis_attr
-    };
-    if !(0..rank as i64).contains(&axis) {
+    let Some(axis) = checked_axis(axis_attr, rank) else {
         return Err(ShapeInferError::Invalid {
             op: "Compress".into(),
             detail: format!("axis {axis_attr} is outside [-{rank}, {rank})"),
         });
-    }
+    };
     let mut output = data.shape;
-    output[axis as usize] = ctx.fresh_dim();
+    output[axis] = ctx.fresh_dim();
     ctx.set_output(0, data.dtype, output);
     Ok(())
 }

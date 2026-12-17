@@ -5798,6 +5798,39 @@ fn flatten_axis() {
     let n = with_attr(node("Flatten", 1, 1), "axis", Attribute::Int(2));
     let outs = run(&n, vec![f32in(vec![c(2), c(3), c(4), c(5)])], 13);
     assert_eq!(out_shape(&outs), vec![c(6), c(20)]);
+
+    // Boundary axis == rank and axis == -rank are valid; out-of-range and i64::MIN reject cleanly.
+    let at_rank = with_attr(node("Flatten", 1, 1), "axis", Attribute::Int(4));
+    assert_eq!(
+        out_shape(&run(
+            &at_rank,
+            vec![f32in(vec![c(2), c(3), c(4), c(5)])],
+            13
+        )),
+        vec![c(120), c(1)]
+    );
+    let neg_rank = with_attr(node("Flatten", 1, 1), "axis", Attribute::Int(-4));
+    assert_eq!(
+        out_shape(&run(
+            &neg_rank,
+            vec![f32in(vec![c(2), c(3), c(4), c(5)])],
+            13
+        )),
+        vec![c(1), c(120)]
+    );
+    for bad in [5i64, -5, i64::MIN] {
+        let bad_node = with_attr(node("Flatten", 1, 1), "axis", Attribute::Int(bad));
+        assert!(try_run(&bad_node, vec![f32in(vec![c(2), c(3), c(4), c(5)])], 13).is_err());
+    }
+    let bad_compress = with_attr(node("Compress", 2, 1), "axis", Attribute::Int(i64::MIN));
+    assert!(
+        try_run(
+            &bad_compress,
+            vec![f32in(vec![c(2), c(3)]), tin(DataType::Bool, vec![c(2)])],
+            11
+        )
+        .is_err()
+    );
 }
 
 #[test]

@@ -211,16 +211,23 @@ pub fn flatten(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
         return Ok(());
     };
     let rank = t.rank();
-    let axis = ctx
+    let axis_attr = ctx
         .node
         .attr("axis")
         .and_then(Attribute::as_int)
         .unwrap_or(1);
-    let axis = if axis < 0 {
-        (axis + rank as i64).max(0) as usize
+    let axis = if axis_attr < 0 {
+        axis_attr.checked_add(rank as i64)
     } else {
-        (axis as usize).min(rank)
+        Some(axis_attr)
     };
+    let Some(axis) = axis.filter(|a| (0..=rank as i64).contains(a)) else {
+        return Err(ShapeInferError::Invalid {
+            op: "Flatten".into(),
+            detail: format!("axis {axis_attr} is outside [-{rank}, {rank}]"),
+        });
+    };
+    let axis = axis as usize;
     let outer = DimExpr::product(&t.shape[..axis]);
     let inner = DimExpr::product(&t.shape[axis..]);
     ctx.set_output(0, t.dtype, vec![outer, inner]);

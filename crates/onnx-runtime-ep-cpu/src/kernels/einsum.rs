@@ -22,7 +22,6 @@ use onnx_runtime_ir::{
     EinsumSupportedContractionTreeCandidate, EinsumUnaryReductionPlan, EinsumValueId, Node, Shape,
     compute_contiguous_strides,
 };
-use rayon::prelude::*;
 
 use super::{
     check_arity,
@@ -1361,8 +1360,23 @@ impl EinsumKernel {
                     };
 
                 const PARALLEL_GENERIC_WORK_ITEMS: u128 = 128 * 1024;
-                if output_len > 1 && work >= PARALLEL_GENERIC_WORK_ITEMS {
-                    crate::task_runtime::chunk_runs_mut(accumulators, tile, 1, evaluate);
+                let is_float = matches!(
+                    T::DTYPE,
+                    DataType::Float16 | DataType::BFloat16 | DataType::Float32 | DataType::Float64
+                );
+                if output_len > 1
+                    && work >= PARALLEL_GENERIC_WORK_ITEMS
+                    && (!is_float || crate::task_runtime::caller_has_standard_fp_mode())
+                {
+                    crate::task_runtime::chunk_runs_mut(
+                        accumulators,
+                        tile,
+                        1,
+                        |start_tile, run| {
+                            let _fp_guard = crate::task_runtime::StandardFpModeGuard::enter();
+                            evaluate(start_tile, run);
+                        },
+                    );
                 } else {
                     evaluate(0, accumulators);
                 }
@@ -1739,57 +1753,6 @@ impl EinsumKernel {
         // before forming readable f32, as the original oracle also did.
         unsafe {
             with_zeroed_accumulator::<f32, _>(workspace, output_len, |f32_output| {
-                let identity_mappings = mappings
-                    .iter()
-                    .all(|mapping| mapping.iter().copied().eq(0..iteration_axes.len()));
-                let aligned_dense = layouts.iter().zip(&dense).all(|(layout, data)| {
-                    layout.shape == iteration_shape && data.len() == output_len
-                });
-                if !high_precision && reduction_len == 1 && identity_mappings && aligned_dense {
-                    const PARALLEL_ELEMENTWISE_MIN_ELEMS: usize = 64 * 1024;
-                    let evaluate = |index: usize| {
-                        dense
-                            .iter()
-                            .fold(1.0f32, |product, operand| product * operand[index])
-                    };
-                    if output_len >= PARALLEL_ELEMENTWISE_MIN_ELEMS {
-                        f32_output
-                            .par_iter_mut()
-                            .enumerate()
-                            .for_each(|(index, output)| *output = evaluate(index));
-                    } else {
-                        f32_output
-                            .iter_mut()
-                            .enumerate()
-                            .for_each(|(index, output)| *output = evaluate(index));
-                    }
-                    return write_dense_f32_narrow("Einsum", &mut outputs[0], f32_output);
-                }
-                if !high_precision
-                    && dense.len() == 1
-                    && reduction_len != 0
-                    && identity_mappings
-                    && layouts[0].shape == iteration_shape
-                    && dense[0].len() == output_len.saturating_mul(reduction_len)
-                {
-                    const PARALLEL_REDUCTION_MIN_ELEMS: usize = 64 * 1024;
-                    let data = dense[0].as_ref();
-                    let reduce_one = |(output, values): (&mut f32, &[f32])| {
-                        *output = values.iter().copied().sum();
-                    };
-                    if data.len() >= PARALLEL_REDUCTION_MIN_ELEMS && output_len > 1 {
-                        f32_output
-                            .par_iter_mut()
-                            .zip(data.par_chunks(reduction_len))
-                            .for_each(reduce_one);
-                    } else {
-                        f32_output
-                            .iter_mut()
-                            .zip(data.chunks(reduction_len))
-                            .for_each(reduce_one);
-                    }
-                    return write_dense_f32_narrow("Einsum", &mut outputs[0], f32_output);
-                }
                 if output_len != 0 && reduction_len != 0 {
                     let mut output_index = vec![0usize; output_rank];
                     for (output_offset, output) in
