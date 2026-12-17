@@ -1,6 +1,6 @@
 # nxrt
 
-The NeXt ONNX RunTime
+NXRT is the neXt RunTime
 
 **A Rust inference runtime for ONNX graphs and generative AI.**
 
