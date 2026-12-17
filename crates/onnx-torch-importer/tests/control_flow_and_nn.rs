@@ -3550,6 +3550,116 @@ fn cdist_fp16_nan_gram_and_antialiased_resize_scale_floor() {
     }
 }
 
+#[test]
+fn int4_single_group_packed_zp_and_partial_k_slice_execute() {
+    // 1. Single-group packed Uint8 zero_points with non-zero high padding nibble (0x79 -> low nibble 9)
+    // 2. Non-divisible K=3 with group_size=2 (n_groups = ceil(3/2) = 2, padded_k = 4, sliced to 3).
+    let pt2 = build_stateless_pt2(
+        &[
+            ("a1", 7, &[1, 2]),
+            ("b1", 1, &[2, 1, 1]),
+            ("sc1", 7, &[2, 1]),
+            ("zp1", 1, &[2, 1]),
+            ("a_part", 7, &[1, 3]),
+            ("b_part", 1, &[1, 2, 1]),
+            ("sc_part", 7, &[1, 2]),
+        ],
+        &["out_single_zp", "out_partial_k"],
+        json!([
+            {
+                "target": "torch.ops.torchao.int4_weight_only.default",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "a1"}}},
+                    {"name": "mat2", "arg": {"as_tensor": {"name": "b1"}}},
+                    {"name": "qGroupSize", "arg": {"as_int": 2}},
+                    {"name": "qScaleAndZeros", "arg": {"as_tensor": {"name": "sc1"}}},
+                    {"name": "zero_points", "arg": {"as_tensor": {"name": "zp1"}}}
+                ],
+                "outputs": [{"as_tensor": {"name": "out_single_zp"}}],
+                "name": "int4_single_zp"
+            },
+            {
+                "target": "torch.ops.torchao.int4_weight_only.default",
+                "inputs": [
+                    {"name": "self", "arg": {"as_tensor": {"name": "a_part"}}},
+                    {"name": "mat2", "arg": {"as_tensor": {"name": "b_part"}}},
+                    {"name": "qGroupSize", "arg": {"as_int": 2}},
+                    {"name": "qScaleAndZeros", "arg": {"as_tensor": {"name": "sc_part"}}}
+                ],
+                "outputs": [{"as_tensor": {"name": "out_partial_k"}}],
+                "name": "int4_partial_k"
+            }
+        ]),
+        vec![("out_single_zp", 7, &[1, 2]), ("out_partial_k", 7, &[1, 1])],
+    );
+    let imp = import_pt2_bytes(&pt2, &ImportOptions::default()).unwrap();
+    assert!(has_op(&imp.graph, "DequantizeLinear"));
+    assert!(has_op(&imp.graph, "Slice"));
+    assert!(has_op(&imp.graph, "MatMul"));
+
+    // Overflowing qGroupSize must return a clean import error, never panic.
+    let bad_group_pt2 = build_stateless_pt2(
+        &[
+            ("a1", 7, &[1, 2]),
+            ("b1", 1, &[2, 1, 1]),
+            ("sc1", 7, &[2, 1]),
+        ],
+        &["out_bad"],
+        json!([{
+            "target": "torch.ops.torchao.int4_weight_only.default",
+            "inputs": [
+                {"name": "self", "arg": {"as_tensor": {"name": "a1"}}},
+                {"name": "mat2", "arg": {"as_tensor": {"name": "b1"}}},
+                {"name": "qGroupSize", "arg": {"as_int": i64::MAX - 1}},
+                {"name": "qScaleAndZeros", "arg": {"as_tensor": {"name": "sc1"}}}
+            ],
+            "outputs": [{"as_tensor": {"name": "out_bad"}}],
+            "name": "int4_bad_group"
+        }]),
+        vec![("out_bad", 7, &[1, 2])],
+    );
+    assert!(import_pt2_bytes(&bad_group_pt2, &ImportOptions::default()).is_err());
+
+    #[cfg(feature = "session")]
+    {
+        let mut sess = imp
+            .into_session_builder()
+            .device(DevicePreference::Cpu)
+            .build()
+            .unwrap();
+        // Single group:
+        // Row 0: b1=0xBA -> q=[10, 11], zp=0x79 -> low nibble 9 (ignore high 7), scale=0.5 -> w=[0.5, 1.0]
+        // Row 1: b1=0x88 -> q=[8, 8],   zp=0xF8 -> low nibble 8, scale=2.0 -> w=[0.0, 0.0]
+        // a1=[2.0, 3.0] -> out=[2*0.5 + 3*1.0, 0.0] = [4.0, 0.0]
+        let a1 = Tensor::from_f32(&[1, 2], &[2.0, 3.0]).unwrap();
+        let b1 = Tensor::from_raw(DataType::Uint8, vec![2, 1, 1], &[0xBAu8, 0x88]).unwrap();
+        let sc1 = Tensor::from_f32(&[2, 1], &[0.5, 2.0]).unwrap();
+        let zp1 = Tensor::from_raw(DataType::Uint8, vec![2, 1], &[0x79u8, 0xF8]).unwrap();
+
+        // Partial K=3, group_size=2 (padded_k=4):
+        // Group 0: 0xA9 -> q=[9, 10], zp=8, scale=1.0 -> w=[1.0, 2.0]
+        // Group 1: 0xF9 -> q=[9, 15(pad)], zp=8, scale=0.5 -> w=[0.5, 3.5(sliced off)]
+        // a_part=[1.0, 2.0, 4.0] -> 1*1 + 2*2 + 4*0.5 = 7.0
+        let a_part = Tensor::from_f32(&[1, 3], &[1.0, 2.0, 4.0]).unwrap();
+        let b_part = Tensor::from_raw(DataType::Uint8, vec![1, 2, 1], &[0xA9u8, 0xF9]).unwrap();
+        let sc_part = Tensor::from_f32(&[1, 2], &[1.0, 0.5]).unwrap();
+
+        let outs = sess
+            .run(&[
+                ("a1", &a1),
+                ("b1", &b1),
+                ("sc1", &sc1),
+                ("zp1", &zp1),
+                ("a_part", &a_part),
+                ("b_part", &b_part),
+                ("sc_part", &sc_part),
+            ])
+            .unwrap();
+        assert_f32_close(&outs[0].to_vec_f32(), &[4.0, 0.0], 1e-6);
+        assert_f32_close(&outs[1].to_vec_f32(), &[7.0], 1e-6);
+    }
+}
+
 /// Source-level policy guard: `crates/onnx-torch-importer/src` must never emit `com.microsoft` ops.
 #[test]
 fn importer_source_emits_zero_com_microsoft_ops() {
