@@ -21106,5 +21106,113 @@ fn half_conv3d_reduction_and_swish_metal() -> anyhow::Result<()> {
         );
     }
 
+    // 4. Whole-graph 1D Conv (dilated k=7 + bias, pointwise k=1 + optional None bias)
+    //    and 1D ConvTranspose (Oobleck stride=4, k=8 + bias) in ONE single Metal partition.
+    {
+        let (ic, mid, oc, l0) = (4usize, 6usize, 3usize, 8usize);
+        let l1 = (l0 - 1) * 4 - 2 * 2 + 8; // stride=4, pad=2, k=8 -> 32
+        let x_vals: Vec<f32> = (0..(ic * l0))
+            .map(|i| (((i * 17 + 3) % 41) as f32 - 20.0) * 0.05)
+            .collect();
+        let w_ct: Vec<f32> = (0..(ic * mid * 8))
+            .map(|i| (((i * 13 + 7) % 37) as f32 - 18.0) * 0.04)
+            .collect();
+        let b_ct: Vec<f32> = (0..mid).map(|i| (i as f32 - 2.0) * 0.03).collect();
+        let w_c1: Vec<f32> = (0..(mid * mid * 7))
+            .map(|i| (((i * 23 + 5) % 43) as f32 - 21.0) * 0.03)
+            .collect();
+        let b_c1: Vec<f32> = (0..mid).map(|i| (i as f32 - 1.0) * 0.02).collect();
+        let w_c2: Vec<f32> = (0..(oc * mid))
+            .map(|i| (((i * 11 + 2) % 29) as f32 - 14.0) * 0.05)
+            .collect();
+
+        let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() };
+        let mut g = Graph::new();
+        g.set_opset_import(String::new(), 24);
+        let x = g.create_named_value("x", DataType::Float32, static_shape([1, ic, l0]));
+        let wct = g.create_named_value("w_ct", DataType::Float32, static_shape([ic, mid, 8]));
+        let bct = g.create_named_value("b_ct", DataType::Float32, static_shape([mid]));
+        let h1 = g.create_value(DataType::Float32, static_shape([1, mid, l1]));
+        let wc1 = g.create_named_value("w_c1", DataType::Float32, static_shape([mid, mid, 7]));
+        let bc1 = g.create_named_value("b_c1", DataType::Float32, static_shape([mid]));
+        let h2 = g.create_value(DataType::Float32, static_shape([1, mid, l1]));
+        let wc2 = g.create_named_value("w_c2", DataType::Float32, static_shape([oc, mid, 1]));
+        let y = g.create_named_value("y", DataType::Float32, static_shape([1, oc, l1]));
+        g.add_input(x);
+        g.add_output(y);
+        for (id, shape, vals) in [
+            (wct, vec![ic, mid, 8], &w_ct),
+            (bct, vec![mid], &b_ct),
+            (wc1, vec![mid, mid, 7], &w_c1),
+            (bc1, vec![mid], &b_c1),
+            (wc2, vec![oc, mid, 1], &w_c2),
+        ] {
+            g.set_initializer(
+                id,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Float32,
+                    shape,
+                    f32_bytes(vals),
+                ))),
+            );
+        }
+        let mut ct = Node::new(
+            NodeId(0),
+            "ConvTranspose",
+            vec![Some(x), Some(wct), Some(bct)],
+            vec![h1],
+        );
+        ct.attributes
+            .insert("strides".into(), Attribute::Ints(vec![4]));
+        ct.attributes
+            .insert("pads".into(), Attribute::Ints(vec![2, 2]));
+        g.insert_node(ct);
+        let mut c1 = Node::new(
+            NodeId(1),
+            "Conv",
+            vec![Some(h1), Some(wc1), Some(bc1)],
+            vec![h2],
+        );
+        c1.attributes
+            .insert("dilations".into(), Attribute::Ints(vec![3]));
+        c1.attributes
+            .insert("pads".into(), Attribute::Ints(vec![9, 9]));
+        g.insert_node(c1);
+        // Pointwise Conv with explicit `None` optional bias slot.
+        g.insert_node(Node::new(
+            NodeId(2),
+            "Conv",
+            vec![Some(h2), Some(wc2), None],
+            vec![y],
+        ));
+
+        let mut cpu_sess = InferenceSession::builder()
+            .model_graph(g.clone(), Arc::new(Default::default()))
+            .execution_provider(Arc::new(CpuExecutionProvider::new()?))
+            .build()?;
+        let mut gpu_sess = InferenceSession::builder()
+            .model_graph(g, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()?;
+        assert_eq!(
+            gpu_sess.graph().nodes().len(),
+            1,
+            "1D ConvTranspose + dilated Conv1d + pointwise Conv1d must compile into one whole-graph Drift partition"
+        );
+        let x_t = Tensor::from_f32(&[1, ic, l0], &x_vals)?;
+        let cpu_t = &cpu_sess.run(&[("x", &x_t)])?[0];
+        let gpu_t = &gpu_sess.run(&[("x", &x_t)])?[0];
+        assert_eq!(cpu_t.shape, gpu_t.shape);
+        let cpu_out = cpu_t.to_vec_f32();
+        let gpu_out = gpu_t.to_vec_f32();
+        assert_eq!(cpu_out.len(), gpu_out.len());
+        for (i, (&c, &g)) in cpu_out.iter().zip(&gpu_out).enumerate() {
+            assert!(
+                g.is_finite() && (c - g).abs() < 1e-4,
+                "whole-graph ConvTranspose1d + Conv1d mismatch at {i}: cpu={c}, gpu={g}"
+            );
+        }
+    }
+
     Ok(())
 }
