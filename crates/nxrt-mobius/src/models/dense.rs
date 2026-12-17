@@ -1968,6 +1968,7 @@ pub(crate) enum CausalAttentionMask<'a> {
     },
     AppendOrderMasked {
         mask: &'a Value,
+        window: Option<&'a SlidingWindowMask>,
     },
     PositionOrder {
         window: Option<&'a SlidingWindowMask>,
@@ -2023,7 +2024,7 @@ pub(crate) fn causal_attention(
         Some(scale) if scale < 0. => (op.unary("Neg", &query)?, Some(-scale)),
         scale => (query, scale),
     };
-    let (window, is_causal) = match mask {
+    let (window, left_window_size, is_causal) = match mask {
         CausalAttentionMask::AppendOrder { window } => (
             window
                 .map(|mask| {
@@ -2036,9 +2037,14 @@ pub(crate) fn causal_attention(
                     )
                 })
                 .transpose()?,
+            None,
             1,
         ),
-        CausalAttentionMask::AppendOrderMasked { mask } => (Some(mask.clone()), 1),
+        CausalAttentionMask::AppendOrderMasked { mask, window } => (
+            Some(mask.clone()),
+            window.map(|w| (w.width() - 1) as i64),
+            1,
+        ),
         CausalAttentionMask::PositionOrder {
             window,
             mask,
@@ -2065,7 +2071,7 @@ pub(crate) fn causal_attention(
                 }
                 None => position,
             };
-            (Some(position.into_value()), 0)
+            (Some(position.into_value()), None, 0)
         }
         CausalAttentionMask::PrefixWindow {
             mask,
@@ -2079,6 +2085,7 @@ pub(crate) fn causal_attention(
                     key_positions: history.clone(),
                 },
             )?),
+            None,
             0,
         ),
         CausalAttentionMask::Chunked { mask } => (
@@ -2089,6 +2096,7 @@ pub(crate) fn causal_attention(
                     past_key: past_key.clone(),
                 },
             )?),
+            None,
             1,
         ),
     };
@@ -2097,6 +2105,9 @@ pub(crate) fn causal_attention(
         ("q_num_heads", Attribute::Int(query_heads as i64)),
         ("kv_num_heads", Attribute::Int(kv_heads as i64)),
     ];
+    if let Some(left) = left_window_size {
+        attributes.push(("left_window_size", Attribute::Int(left)));
+    }
     if let Some(scale) = scale {
         attributes.push(("scale", Attribute::Float(scale)));
     }
@@ -2586,10 +2597,11 @@ impl CausalBlock {
                     sinks: self.sinks.as_ref(),
                     mask: match &self.mask {
                         ResolvedCausalMask::AppendOrder { window } => {
-                            if window.is_none()
-                                && let Some(mask) = input.attention_mask.as_ref()
-                            {
-                                CausalAttentionMask::AppendOrderMasked { mask }
+                            if let Some(mask) = input.attention_mask.as_ref() {
+                                CausalAttentionMask::AppendOrderMasked {
+                                    mask,
+                                    window: window.as_ref(),
+                                }
                             } else {
                                 CausalAttentionMask::AppendOrder {
                                     window: window.as_ref(),
@@ -3286,11 +3298,12 @@ impl Module for DenseForward<'_> {
 }
 
 impl DenseDecoder {
-    /// True when every causal attention layer uses pure append-order full
-    /// attention without position history, so an optional standard ONNX
-    /// `attention_mask` (`Int64 [batch, total_tokens]`) can be broadcast to
-    /// `Bool [batch, 1, 1, total_tokens]` and passed to `Attention(input 3)`
-    /// alongside `is_causal = 1`.
+    /// True when every causal attention layer uses append-order attention
+    /// (full or sliding-window) without position history, so an optional
+    /// standard ONNX `attention_mask` (`Int64 [batch, total_tokens]`) can be
+    /// broadcast to `Bool [batch, 1, 1, total_tokens]` and passed to
+    /// `Attention(input 3)` alongside `is_causal = 1` (and opset-25
+    /// `left_window_size` for sliding-window layers).
     pub fn supports_attention_mask(&self) -> bool {
         !self.position_history
             && !self.cache_layers.is_empty()
@@ -3298,7 +3311,8 @@ impl DenseDecoder {
                 matches!(
                     &self.blocks[i].attention,
                     AttentionModule::Causal(layer)
-                        if matches!(layer.mask, ResolvedCausalMask::AppendOrder { window: None })
+                        if matches!(layer.mask, ResolvedCausalMask::AppendOrder { .. })
+                            && layer.sinks.is_none()
                 )
             })
     }
@@ -3510,7 +3524,7 @@ impl CausalLMTask {
         if attention_mask_input.is_some() && !module.supports_attention_mask() {
             return Err(invalid(
                 "attention_mask",
-                "this dense decoder uses position-history or sliding-window attention and does not accept an external attention_mask input",
+                "this dense decoder uses position-history or attention-sink attention and does not accept an external attention_mask input",
             ));
         }
         let capacity =

@@ -498,7 +498,12 @@ impl ResolvedDecoder {
     /// Whether this decoder accepts an optional standard ONNX `attention_mask`
     /// (`Int64 [batch, total_tokens]`) input alongside `is_causal = 1`.
     pub fn supports_attention_mask(&self) -> bool {
-        matches!(&self.model, ResolvedKind::Dense(module) if module.supports_attention_mask())
+        match &self.model {
+            ResolvedKind::Dense(module) => module.supports_attention_mask(),
+            ResolvedKind::Gemma4(module) => module.supports_attention_mask(),
+            ResolvedKind::Sequential(module) => module.supports_attention_mask(),
+            _ => false,
+        }
     }
 
     /// A declared index port selects query rows before the vocabulary
@@ -672,9 +677,11 @@ impl ResolvedDecoder {
                 logits_indices_input,
                 attention_mask_input,
             ),
-            ResolvedKind::Gemma4(module) => module.build(task, limits, logits_indices_input),
+            ResolvedKind::Gemma4(module) => {
+                module.build_with_inputs(task, limits, logits_indices_input, attention_mask_input)
+            }
             ResolvedKind::Sequential(module) => {
-                module.build_with_logits_indices(task, limits, logits_indices_input)
+                module.build_with_inputs(task, limits, logits_indices_input, attention_mask_input)
             }
             ResolvedKind::Lfm3(module) => {
                 module.build_with_fixed_kv(task, limits, logits_indices_input, prefer_fixed_qsa)

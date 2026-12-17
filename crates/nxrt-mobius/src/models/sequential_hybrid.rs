@@ -412,6 +412,7 @@ impl Attention {
         hidden: Value,
         positions: &Value,
         cache: KvValues,
+        attention_mask: Option<&Value>,
     ) -> Result<(Value, KvValues)> {
         let (mut query, mut key, value, gate) = match &self.projection {
             Projection::Qkv {
@@ -462,8 +463,14 @@ impl Attention {
                 scale: self.scale,
                 softcap: self.softcap,
                 sinks: self.sinks.as_ref(),
-                mask: dense::CausalAttentionMask::AppendOrder {
-                    window: self.window.as_ref(),
+                mask: match attention_mask {
+                    Some(mask) => dense::CausalAttentionMask::AppendOrderMasked {
+                        mask,
+                        window: self.window.as_ref(),
+                    },
+                    None => dense::CausalAttentionMask::AppendOrder {
+                        window: self.window.as_ref(),
+                    },
                 },
             },
         )?;
@@ -515,6 +522,7 @@ impl Mla {
         hidden: Value,
         positions: &Value,
         cache: KvValues,
+        attention_mask: Option<&Value>,
     ) -> Result<(Value, KvValues)> {
         let q_raw = match &self.query {
             MlaQuery::Direct(proj) => proj.forward(op, hidden.clone())?,
@@ -628,7 +636,12 @@ impl Mla {
                         scale: Some(scale),
                         softcap: None,
                         sinks: None,
-                        mask: dense::CausalAttentionMask::AppendOrder { window: None },
+                        mask: match attention_mask {
+                            Some(mask) => {
+                                dense::CausalAttentionMask::AppendOrderMasked { mask, window: None }
+                            }
+                            None => dense::CausalAttentionMask::AppendOrder { window: None },
+                        },
                     },
                 )?;
                 let v_w = self.value_width as i64;
@@ -699,7 +712,12 @@ impl Mla {
                         scale: self.attention_scale,
                         softcap: None,
                         sinks: None,
-                        mask: dense::CausalAttentionMask::AppendOrder { window: None },
+                        mask: match attention_mask {
+                            Some(mask) => {
+                                dense::CausalAttentionMask::AppendOrderMasked { mask, window: None }
+                            }
+                            None => dense::CausalAttentionMask::AppendOrder { window: None },
+                        },
                     },
                 )?;
                 Ok((self.output.forward(op, context)?, cache))
@@ -1630,11 +1648,34 @@ impl Module for SequentialHybrid {
 }
 
 impl SequentialHybrid {
+    /// True when at least one layer carries a KV cache that consumes an
+    /// optional standard ONNX `attention_mask` (`Int64 [1, total_tokens]`)
+    /// broadcast to `Bool [1, 1, 1, total_tokens]` alongside `is_causal = 1`
+    /// (and opset-25 `left_window_size` for windowed layers).
+    pub fn supports_attention_mask(&self) -> bool {
+        self.layers.iter().any(|layer| {
+            matches!(
+                layer.carry,
+                CarryKind::Kv { .. } | CarryKind::ParallelKvDelta { .. }
+            )
+        })
+    }
+
     fn forward_with_logits_indices(
         &self,
         op: &mut OpBuilder<'_>,
         input: Inputs,
         logits_indices: Option<&Value>,
+    ) -> Result<Outputs> {
+        self.forward_with_inputs(op, input, logits_indices, None)
+    }
+
+    fn forward_with_inputs(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: Inputs,
+        logits_indices: Option<&Value>,
+        attention_mask: Option<&Value>,
     ) -> Result<Outputs> {
         if input.carries.len() != self.layers.len() {
             return Err(bad(
@@ -1774,6 +1815,16 @@ impl SequentialHybrid {
                 }
             }
         }
+        let attn_mask_4d = if let Some(mask) = attention_mask {
+            let bool_mask = op.cast(mask, DataType::Bool)?;
+            Some(op.onnx(
+                "Unsqueeze",
+                &[Input::Value(&bool_mask), Input::Ints(&[1, 2])],
+                &[],
+            )?)
+        } else {
+            None
+        };
         let mut hidden = if self.embedding_gain == 1. {
             input.embeddings
         } else {
@@ -1803,13 +1854,25 @@ impl SequentialHybrid {
                                 let (branch, next_carry) = match (mixer, carry) {
                                     (Mixer::Mha(m), Carry::Kv(kv)) => {
                                         let (b, kv) = op.with_scope("self_attn", |op| {
-                                            m.forward(op, normalized, &input.positions, kv)
+                                            m.forward(
+                                                op,
+                                                normalized,
+                                                &input.positions,
+                                                kv,
+                                                attn_mask_4d.as_ref(),
+                                            )
                                         })?;
                                         (b, Carry::Kv(kv))
                                     }
                                     (Mixer::Mla(m), Carry::Kv(kv)) => {
                                         let (b, kv) = op.with_scope("self_attn", |op| {
-                                            m.forward(op, normalized, &input.positions, kv)
+                                            m.forward(
+                                                op,
+                                                normalized,
+                                                &input.positions,
+                                                kv,
+                                                attn_mask_4d.as_ref(),
+                                            )
                                         })?;
                                         (b, Carry::Kv(kv))
                                     }
@@ -1914,6 +1977,7 @@ impl SequentialHybrid {
                                                     normalized.clone(),
                                                     &input.positions,
                                                     kv,
+                                                    attn_mask_4d.as_ref(),
                                                 )
                                             })?;
                                         if *attention_scale_out != 1. {
@@ -2050,6 +2114,21 @@ impl SequentialHybrid {
         limits: Limits,
         logits_indices_input: Option<&str>,
     ) -> Result<BuiltModel> {
+        self.build_with_inputs(task, limits, logits_indices_input, None)
+    }
+
+    pub fn build_with_inputs(
+        &self,
+        task: TaskOptions,
+        limits: Limits,
+        logits_indices_input: Option<&str>,
+        attention_mask_input: Option<&str>,
+    ) -> Result<BuiltModel> {
+        if attention_mask_input.is_some() && !self.supports_attention_mask() {
+            return Err(bad(
+                "attention_mask requires at least one KV-cached attention layer",
+            ));
+        }
         let context = task.effective_context(self.context);
         let mut graph = GraphBuilder::new(limits);
         let s = graph.symbol("tokens")?;
@@ -2064,6 +2143,12 @@ impl SequentialHybrid {
             )?,
         };
         let positions = graph.input("position_ids", DataType::Int64, vec![1.into(), s])?;
+        let attention_mask = if let Some(name) = attention_mask_input {
+            let total = graph.symbol("total_tokens")?;
+            Some(graph.input(name, DataType::Int64, vec![1.into(), total])?)
+        } else {
+            None
+        };
         let logits_indices = if let Some(name) = logits_indices_input {
             let rows = graph.symbol("logits_rows")?;
             Some(graph.input(name, DataType::Int64, vec![rows])?)
@@ -2211,7 +2296,7 @@ impl SequentialHybrid {
             })?,
             SequenceInputKind::InputsEmbeds => input,
         };
-        let result = self.forward_with_logits_indices(
+        let result = self.forward_with_inputs(
             &mut graph.ops(),
             Inputs {
                 embeddings,
@@ -2219,6 +2304,7 @@ impl SequentialHybrid {
                 carries,
             },
             logits_indices.as_ref(),
+            attention_mask.as_ref(),
         )?;
         graph.output("logits", &result.logits)?;
         graph.output("last_hidden_state", &result.hidden)?;
@@ -2285,6 +2371,7 @@ impl SequentialHybrid {
             inputs_embeds_input: (task.sequence_source == SequenceInputKind::InputsEmbeds)
                 .then(|| "inputs_embeds".into()),
             position_ids_input: Some("position_ids".into()),
+            attention_mask_input: attention_mask_input.map(str::to_owned),
             logits_indices_input: logits_indices_input.map(str::to_owned),
             logits_output: Some("logits".into()),
             hidden_output: Some("last_hidden_state".into()),
