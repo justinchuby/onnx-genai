@@ -356,12 +356,13 @@ fn build_conv3d_half_program(
         _ => "0.0f".to_string(),
     };
 
-    // Only use the unmasked simdgroup tile directly when every horizontal tap
-    // for every valid output pixel lies strictly inside [0, iw) and fits in
-    // InRow[32][44] (`kw <= 12`). When horizontal padding is present (`pl > 0`
-    // or right-border taps >= iw), the tiled simdgroup MMA shader still runs
-    // with zero-clamped `InRow` loads and repairs any non-finite border pixel
-    // (e.g. `0.0 * Inf` weight on a padded tap) via a masked scalar fallback.
+    // Keep horizontally padded Conv2d/3d (e.g. VAE upsample layers with
+    // `pads=[1,1,1,1]`) on the tiled `simdgroup` MMA fast path whenever `sw==1`,
+    // `dw==1`, and `kw <= 12` (fits `InRow[32][44]`). Falling back to the
+    // 6-nested-loop scalar shader for padded layers caused >1.3 s single-dispatch
+    // Metal GPU lockups that froze macOS WindowServer for ~84 frames at a time.
+    // The `i32::MAX - 32` / `i32::MAX - 31` bounds prevent signed 32-bit overflow
+    // in `(ow + 31) / 32` and the shader's `s_first` floor-division on extreme pads.
     let last_h_tap = (ow as i64 - 1)
         .checked_mul(sw as i64)
         .and_then(|a| a.checked_add((kw as i64 - 1).checked_mul(dw as i64)?))
@@ -474,6 +475,12 @@ fn build_conv3d_half_program(
             w_load_fx.as_str(),
         )
     };
+    // Padded-border IEEE-754 repair: zero-clamped `InRow` staging lets the fast
+    // MMA loop run unbranched, but a padded border tap can multiply `0.0 * Inf`
+    // (-> NaN) or overflow intermediate BF16/pre-bias terms (-> ±Inf) where the
+    // exact masked FP32 scalar accumulation stays finite. Guard with `!isfinite`
+    // (not just `isnan`) so finite normal borders incur only one cheap register
+    // test while non-finite border lanes recompute the exact masked FP32 sum.
     let border_repair = |vec_name: &str, base_col: &str| -> String {
         if no_horizontal_pad {
             String::new()

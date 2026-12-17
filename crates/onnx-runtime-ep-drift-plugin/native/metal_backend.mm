@@ -2010,10 +2010,14 @@ public:
           }
         }
       }
-      // Closed-loop adaptive command-buffer time-slicing: skip the very first
-      // run unless a single CB already exceeded 32 ms (e.g., heavy Diffusion/VAE
-      // graphs that may only run once per shape), and clamp shrinkage against
-      // `[kMinAdaptiveRange, kMaxAdaptiveRange]`.
+      // Closed-loop adaptive command-buffer time-slicing:
+      // - Normally skip `completed_runs_ == 1` (cold page wiring can skew short
+      //   LLM passes), EXCEPT when a single CB already exceeded 32 ms — heavy
+      //   Diffusion/VAE/Vocoder graphs often run only once per shape and would
+      //   otherwise repeat multi-hundred-ms WindowServer freezes on Run 2.
+      // - `kMinAdaptiveRange = 2` (down from 8) lets heavy 3D-Conv / Vocoder
+      //   graphs slice down to 2 dispatches per CB so macOS WindowServer can
+      //   interleave 60/120 Hz frames between heavy kernels.
       ++completed_runs_;
       if ((completed_runs_ > 1 || max_range_gpu_ms > 32.0) && target_cb_ms > 0.0 &&
           configured_range == 0 && max_range_gpu_ms > 0.01) {
@@ -2050,9 +2054,13 @@ public:
       }
       // Schedule a compositor cooldown for the *next* GPU submission after a
       // heavy forward pass (>= 20 ms GPU time) without holding binding locks or
-      // delaying output readback. Scale smoothly up to 8 ms for very heavy
-      // bursts (>= 80 ms, e.g. Diffusion/VAE) so macOS WindowServer gets an
-      // uncontended display frame between back-to-back multi-hundred-ms passes.
+      // delaying output readback.
+      // - Fast S=1 LLM decode (< 20 ms) pays 0 ms cooldown.
+      // - Very heavy bursts (>= 80 ms, e.g. Diffusion DiT steps or 5D VAE)
+      //   automatically scale up to 8 ms so macOS WindowServer gets an
+      //   uncontended display frame between back-to-back multi-hundred-ms passes.
+      // - Cap only the automatic contribution at 8 ms before `std::max` so an
+      //   explicit `NXRT_DRIFT_METAL_INTER_RUN_YIELD_MS > 8` is never shortened.
       if (inter_run_yield_ms > 0.0 && gpu_ms >= 20.0) {
         const double effective_yield_ms =
             gpu_ms >= 80.0
@@ -2600,6 +2608,10 @@ private:
   ml_drift::metal::InferenceContext inference_;
   bool bindings_valid_ = true;
   std::shared_ptr<std::mutex> binding_mutex_ = std::make_shared<std::mutex>();
+  // Start split-graph CBs conservatively at 8 dispatches (not 32) so Run 1 of a
+  // once-per-shape heavy Diffusion/VAE/Vocoder graph never locks Metal GPU for
+  // >1 s before closed-loop adaptation runs; fast LLM graphs quickly grow up
+  // toward `kMaxAdaptiveRange` on subsequent runs.
   size_t adaptive_range_size_ = 8;
   bool promoted_to_split_ = false;
   uint64_t completed_runs_ = 0;
