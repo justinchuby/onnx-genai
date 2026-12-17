@@ -10,7 +10,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-17
-updated: 2026-12-16
+updated: 2026-12-17
 ---
 
 # Metadata Driven Runtime
@@ -29,7 +29,7 @@ updated: 2026-12-16
 - token/embedding 输入与 logits/hidden 输出;
 - KV 与递归状态(recurrent state)的所有权;
 - attention/KV 的几何结构与轴;
-- tokenizer/chat-template 行为;
+- tokenizer/chat-template 行为，以及多模态工作流输入级的模型自定义 Jinja `prompt_template`（`WorkflowInput::prompt_template`，限定挂载于 `prompt_tokens` / `negative_prompt_tokens` 且必须非空，使图像/视频/音频/动作工作流无需在服务器硬编码模型族提示包装）;
 - 图像/音频预处理程序;
 - 生成默认值与约束;
 - 投机式(speculative)proposer 契约;

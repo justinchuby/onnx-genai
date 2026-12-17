@@ -719,6 +719,8 @@ struct PlannedMatmul {
     workspace_bytes: usize,
     dtype: GemmDtype,
     contract: MatmulAlgorithmContract,
+    epilogue_kind: Option<GemmEpilogueKind>,
+    bias_alignment: Option<u32>,
 }
 
 impl PlannedMatmul {
@@ -803,6 +805,8 @@ fn plan_gemm(
         workspace_bytes: heuristic.workspaceSize,
         dtype: p.dtype,
         contract,
+        epilogue_kind: None,
+        bias_alignment: None,
     })
 }
 
@@ -1132,6 +1136,8 @@ fn plan_strided_batched_gemm(
         workspace_bytes: heuristic.workspaceSize,
         dtype: p.dtype,
         contract,
+        epilogue_kind: None,
+        bias_alignment: None,
     })
 }
 
@@ -1323,6 +1329,7 @@ fn plan_gemm_ex(
     handle: &CublasLt,
     p: &GemmEx,
     alignment_authority: PointerAlignmentAuthority,
+    max_workspace_bytes: usize,
 ) -> Result<PlannedMatmul> {
     if p.m == 0 || p.n == 0 || p.k == 0 {
         return Err(EpError::KernelFailed(format!(
@@ -1359,7 +1366,7 @@ fn plan_gemm_ex(
     }
     let pointers = MatmulPointers::column_major(p.a, p.b, p.c);
     let available_alignments = pointers.alignments(p.dtype, alignment_authority);
-    let pref = MatmulPref::new(WORKSPACE_BYTES, available_alignments, p.dtype)?;
+    let pref = MatmulPref::new(max_workspace_bytes, available_alignments, p.dtype)?;
     // SAFETY: all descriptor/layout handles are live for the call.
     let heuristic = unsafe {
         result::get_matmul_algo_heuristic(
@@ -1382,6 +1389,10 @@ fn plan_gemm_ex(
         )
     })?;
     let contract = MatmulAlgorithmContract::query(&heuristic.algo, p.dtype, available_alignments)?;
+    let epilogue_kind = p.epilogue.map(|epilogue| epilogue.kind);
+    let bias_alignment = p
+        .epilogue
+        .map(|epilogue| pointer_alignment(epilogue.bias, p.dtype, alignment_authority));
     Ok(PlannedMatmul {
         a_layout,
         b_layout,
@@ -1391,12 +1402,179 @@ fn plan_gemm_ex(
         workspace_bytes: heuristic.workspaceSize,
         dtype: p.dtype,
         contract,
+        epilogue_kind,
+        bias_alignment,
     })
 }
 
 /// Exact scratch selected for a column-major GEMM under [`WORKSPACE_BYTES`].
 pub fn gemm_ex_workspace_bytes(handle: &CublasLt, p: &GemmEx) -> Result<usize> {
-    Ok(plan_gemm_ex(handle, p, PointerAlignmentAuthority::TypedMinimum)?.workspace_bytes)
+    Ok(plan_gemm_ex(
+        handle,
+        p,
+        PointerAlignmentAuthority::TypedMinimum,
+        WORKSPACE_BYTES,
+    )?
+    .workspace_bytes)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GemmExGeometry {
+    transa: bool,
+    transb: bool,
+    m: usize,
+    n: usize,
+    k: usize,
+    lda: usize,
+    ldb: usize,
+    ldc: usize,
+}
+
+impl GemmExGeometry {
+    const fn from_desc(p: &GemmEx) -> Self {
+        Self {
+            transa: p.transa,
+            transb: p.transb,
+            m: p.m,
+            n: p.n,
+            k: p.k,
+            lda: p.lda,
+            ldb: p.ldb,
+            ldc: p.ldc,
+        }
+    }
+}
+
+fn epilogue_alignment_supported(
+    planned_kind: Option<GemmEpilogueKind>,
+    planned_bias_alignment: Option<u32>,
+    dtype: GemmDtype,
+    epilogue: Option<GemmEpilogue>,
+) -> bool {
+    match (planned_kind, planned_bias_alignment, epilogue) {
+        (None, None, None) => true,
+        (Some(kind), Some(required_bias_align), Some(ep)) if kind == ep.kind => {
+            pointer_alignment(ep.bias, dtype, PointerAlignmentAuthority::ActualAddress)
+                >= required_bias_align
+        }
+        _ => false,
+    }
+}
+
+/// Reusable cuBLASLt plan for column-major [`GemmEx`] launches sharing a fixed
+/// shape, transpose mode, dtype, and epilogue kind. Updating `BIAS_POINTER` for
+/// chunked epilogues takes `&mut self`, serializing descriptor access while
+/// avoiding repeated `cublasLtMatmulAlgoGetHeuristic` queries.
+pub struct GemmExPlan {
+    plan: PlannedMatmul,
+    geometry: GemmExGeometry,
+}
+
+// SAFETY: cuBLASLt layout/descriptor handles are context-independent host
+// objects; the algorithm is a plain value. Mutable launches are serialized by
+// `&mut self` (held under the owning kernel's mutex).
+unsafe impl Send for GemmExPlan {}
+
+impl std::fmt::Debug for GemmExPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GemmExPlan")
+            .field("dtype", &self.plan.dtype)
+            .field("geometry", &self.geometry)
+            .field("workspace_bytes", &self.plan.workspace_bytes)
+            .field("contract", &self.plan.contract)
+            .field("epilogue_kind", &self.plan.epilogue_kind)
+            .field("bias_alignment", &self.plan.bias_alignment)
+            .finish()
+    }
+}
+
+impl GemmExPlan {
+    /// Select a reusable [`GemmExPlan`] bounded by `max_workspace_bytes` using
+    /// the alignment proven by `p`'s actual device pointers when all required
+    /// pointers are non-zero, or typed minimum alignment otherwise.
+    pub fn plan_aligned_with_workspace(
+        handle: &CublasLt,
+        p: &GemmEx,
+        max_workspace_bytes: usize,
+    ) -> Result<Self> {
+        let bias_ok = p.epilogue.is_none_or(|ep| ep.bias != 0);
+        let authority = if p.a != 0 && p.b != 0 && p.c != 0 && bias_ok {
+            PointerAlignmentAuthority::ActualAddress
+        } else {
+            PointerAlignmentAuthority::TypedMinimum
+        };
+        let plan = plan_gemm_ex(
+            handle,
+            p,
+            authority,
+            max_workspace_bytes.min(WORKSPACE_BYTES),
+        )?;
+        Ok(Self {
+            plan,
+            geometry: GemmExGeometry::from_desc(p),
+        })
+    }
+
+    #[must_use]
+    pub fn workspace_bytes(&self) -> usize {
+        self.plan.workspace_bytes
+    }
+
+    /// Returns `true` iff `self` can safely execute `p` without re-planning.
+    /// Validates dtype, geometry/transposes, A/B/C/D pointer alignments, and
+    /// epilogue kind + bias pointer alignment.
+    #[must_use]
+    pub fn supports(&self, p: &GemmEx) -> bool {
+        self.plan.dtype == p.dtype
+            && self.geometry == GemmExGeometry::from_desc(p)
+            && self
+                .plan
+                .contract
+                .supports(p.dtype, MatmulPointers::column_major(p.a, p.b, p.c))
+            && epilogue_alignment_supported(
+                self.plan.epilogue_kind,
+                self.plan.bias_alignment,
+                p.dtype,
+                p.epilogue,
+            )
+    }
+
+    /// Launch the planned GEMM for `p`. Callers must ensure [`Self::supports`]
+    /// returns `true` for `p` (verified here before touching the descriptor).
+    ///
+    /// # Safety
+    ///
+    /// Identical to [`gemm_ex`].
+    pub unsafe fn launch(
+        &mut self,
+        handle: &CublasLt,
+        stream: cudarc::driver::sys::CUstream,
+        p: &GemmEx,
+        workspace: CUdeviceptr,
+        workspace_bytes: usize,
+    ) -> Result<()> {
+        if !self.supports(p) {
+            return Err(EpError::KernelFailed(
+                "cuda_ep attention GEMM: cached GemmExPlan does not support launch descriptor"
+                    .to_string(),
+            ));
+        }
+        if workspace_bytes < self.plan.workspace_bytes
+            || (self.plan.workspace_bytes != 0 && workspace == 0)
+        {
+            return Err(EpError::KernelFailed(format!(
+                "cuda_ep attention GEMM: cuBLASLt selected {} workspace bytes, supplied {workspace_bytes}",
+                self.plan.workspace_bytes
+            )));
+        }
+        if let Some(epilogue) = p.epilogue {
+            self.plan._desc.set_epilogue(epilogue)?;
+        }
+        // SAFETY: forwarded from the caller after validating descriptor
+        // compatibility, workspace size, and updating any per-chunk bias
+        // pointer under exclusive `&mut self`.
+        unsafe { launch_planned_gemm_ex(handle, stream, p, &self.plan, workspace) }
+    }
 }
 
 unsafe fn launch_planned_gemm_ex(
@@ -1460,7 +1638,18 @@ pub unsafe fn gemm_ex(
     workspace: CUdeviceptr,
     workspace_bytes: usize,
 ) -> Result<()> {
-    let plan = plan_gemm_ex(handle, p, PointerAlignmentAuthority::TypedMinimum)?;
+    let bias_ok = p.epilogue.is_none_or(|ep| ep.bias != 0);
+    let authority = if p.a != 0 && p.b != 0 && p.c != 0 && bias_ok {
+        PointerAlignmentAuthority::ActualAddress
+    } else {
+        PointerAlignmentAuthority::TypedMinimum
+    };
+    let max_ws = if workspace == 0 {
+        0
+    } else {
+        workspace_bytes.min(WORKSPACE_BYTES)
+    };
+    let plan = plan_gemm_ex(handle, p, authority, max_ws)?;
     if workspace_bytes < plan.workspace_bytes || (plan.workspace_bytes != 0 && workspace == 0) {
         return Err(EpError::KernelFailed(format!(
             "cuda_ep attention GEMM: cuBLASLt selected {} workspace bytes, supplied {workspace_bytes}",
@@ -1484,7 +1673,12 @@ pub unsafe fn governed_gemm_ex(
     workspace: Option<WorkspaceView>,
     op: &str,
 ) -> Result<()> {
-    let plan = plan_gemm_ex(handle, p, PointerAlignmentAuthority::TypedMinimum)?;
+    let plan = plan_gemm_ex(
+        handle,
+        p,
+        PointerAlignmentAuthority::TypedMinimum,
+        WORKSPACE_BYTES,
+    )?;
     let ptr = governed_workspace_ptr(workspace, plan.workspace_bytes, op)?;
     // SAFETY: forwarded from the caller; `ptr` covers the exact selected bytes.
     unsafe { launch_planned_gemm_ex(handle, stream, p, &plan, ptr) }
@@ -1548,6 +1742,64 @@ mod raw_workspace_allocation_guard {
             ),
             256
         );
+    }
+
+    #[test]
+    fn epilogue_alignment_rejects_underaligned_bias_and_kind_mismatch() {
+        let aligned_bias = Some(GemmEpilogue {
+            kind: GemmEpilogueKind::Bias,
+            bias: 0x200,
+        });
+        let unaligned_bias = Some(GemmEpilogue {
+            kind: GemmEpilogueKind::Bias,
+            bias: 0x204,
+        });
+        let relu_bias = Some(GemmEpilogue {
+            kind: GemmEpilogueKind::ReluBias,
+            bias: 0x200,
+        });
+        assert!(epilogue_alignment_supported(
+            None,
+            None,
+            GemmDtype::F32,
+            None
+        ));
+        assert!(!epilogue_alignment_supported(
+            None,
+            None,
+            GemmDtype::F32,
+            aligned_bias
+        ));
+        assert!(!epilogue_alignment_supported(
+            Some(GemmEpilogueKind::Bias),
+            Some(256),
+            GemmDtype::F32,
+            None
+        ));
+        assert!(epilogue_alignment_supported(
+            Some(GemmEpilogueKind::Bias),
+            Some(256),
+            GemmDtype::F32,
+            aligned_bias
+        ));
+        assert!(!epilogue_alignment_supported(
+            Some(GemmEpilogueKind::Bias),
+            Some(256),
+            GemmDtype::F32,
+            unaligned_bias
+        ));
+        assert!(epilogue_alignment_supported(
+            Some(GemmEpilogueKind::Bias),
+            Some(4),
+            GemmDtype::F32,
+            unaligned_bias
+        ));
+        assert!(!epilogue_alignment_supported(
+            Some(GemmEpilogueKind::Bias),
+            Some(256),
+            GemmDtype::F32,
+            relu_bias
+        ));
     }
 
     #[test]

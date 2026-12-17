@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::ffi::c_void;
 use std::fmt::Write;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use cudarc::driver::{LaunchConfig, PushKernelArg};
 use onnx_runtime_ep_api::resources::KernelExecutionContext;
@@ -900,6 +900,7 @@ impl KernelFactory for BlockQuantizedMatMulFactory {
             n,
             format,
             arch,
+            prefill_plan: Mutex::new(None),
         }))
     }
 }
@@ -910,6 +911,15 @@ struct PrefillWorkspaceLayout {
     dequant_bytes: usize,
     blas_ws_bytes: usize,
     total_bytes: usize,
+}
+
+#[derive(Debug)]
+struct CachedPrefillPlan {
+    m: usize,
+    has_bias: bool,
+    n_chunk: usize,
+    main_plan: blas::GemmExPlan,
+    tail_plan: Option<blas::GemmExPlan>,
 }
 
 fn align_up(value: usize, align: usize) -> Result<usize> {
@@ -930,6 +940,7 @@ struct BlockQuantizedMatMulKernel {
     n: usize,
     format: BlockFormat,
     arch: BlockMatmulArchConfig,
+    prefill_plan: Mutex<Option<CachedPrefillPlan>>,
 }
 
 impl BlockQuantizedMatMulKernel {
@@ -1199,6 +1210,62 @@ impl BlockQuantizedMatMulKernel {
         }
         let cublas = self.runtime.blas();
         let stream = self.runtime.stream().cu_stream();
+        let has_bias = bias_ptr.is_some();
+        let mut plan_guard = self
+            .prefill_plan
+            .lock()
+            .map_err(|_| error("BlockQuantizedMatMul prefill plan cache mutex poisoned"))?;
+        let needs_plan = !matches!(
+            plan_guard.as_ref(),
+            Some(cached)
+                if cached.m == m
+                    && cached.has_bias == has_bias
+                    && cached.n_chunk == layout.n_chunk
+        );
+        if needs_plan {
+            let main_desc = self.prefill_gemm_descriptor(
+                m,
+                layout.n_chunk,
+                dequant_ptr,
+                activation_ptr,
+                output_ptr,
+                bias_ptr,
+            );
+            let main_plan = blas::GemmExPlan::plan_aligned_with_workspace(
+                cublas,
+                &main_desc,
+                layout.blas_ws_bytes,
+            )?;
+            let tail = self.n % layout.n_chunk;
+            let tail_plan = if tail != 0 {
+                let tail_offset = ((self.n - tail) * std::mem::size_of::<f32>()) as u64;
+                let tail_desc = self.prefill_gemm_descriptor(
+                    m,
+                    tail,
+                    dequant_ptr,
+                    activation_ptr,
+                    output_ptr + tail_offset,
+                    bias_ptr.map(|ptr| ptr + tail_offset),
+                );
+                Some(blas::GemmExPlan::plan_aligned_with_workspace(
+                    cublas,
+                    &tail_desc,
+                    layout.blas_ws_bytes,
+                )?)
+            } else {
+                None
+            };
+            *plan_guard = Some(CachedPrefillPlan {
+                m,
+                has_bias,
+                n_chunk: layout.n_chunk,
+                main_plan,
+                tail_plan,
+            });
+        }
+        let cached = plan_guard
+            .as_mut()
+            .expect("prefill plan populated immediately above");
         let mut n0 = 0usize;
         while n0 < self.n {
             let chunk = layout.n_chunk.min(self.n - n0);
@@ -1212,12 +1279,24 @@ impl BlockQuantizedMatMulKernel {
                 output_ptr + byte_offset,
                 bias_ptr.map(|ptr| ptr + byte_offset),
             );
+            let plan = if chunk == layout.n_chunk {
+                Some(&mut cached.main_plan)
+            } else {
+                cached.tail_plan.as_mut()
+            };
             // SAFETY: dequant_ptr holds [chunk, K] f32, activation_ptr holds
             // [M, K] f32, output_ptr + byte_offset addresses the [M, chunk]
             // slice with row stride N, blas_ws_ptr has layout.blas_ws_bytes,
             // and the output buffer aliases neither operand.
             unsafe {
-                blas::gemm_ex(cublas, stream, &gemm, blas_ws_ptr, layout.blas_ws_bytes)?;
+                if let Some(plan) = plan
+                    && plan.supports(&gemm)
+                    && plan.workspace_bytes() <= layout.blas_ws_bytes
+                {
+                    plan.launch(cublas, stream, &gemm, blas_ws_ptr, layout.blas_ws_bytes)?;
+                } else {
+                    blas::gemm_ex(cublas, stream, &gemm, blas_ws_ptr, layout.blas_ws_bytes)?;
+                }
             }
             n0 += chunk;
         }

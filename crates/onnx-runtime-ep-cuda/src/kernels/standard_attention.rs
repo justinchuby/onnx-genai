@@ -268,7 +268,7 @@ fn attention_split_scratch_bytes(
         .ok_or_else(|| EpError::KernelFailed("Attention: split-KV workspace exceeds addressable capacity; reduce the decode geometry".into()))?;
     Ok(bytes)
 }
-const ATTENTION_MODULE: &str = "standard_attention_f32_f16_bf16_v4";
+const ATTENTION_MODULE: &str = "standard_attention_f32_f16_bf16_v5";
 const ATTENTION_SOURCE: &str = r#"
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
@@ -905,6 +905,325 @@ extern "C" __global__ void attention_combine(
     store_float(y, ybase + c, acc * inv, dtype);
   }
 }
+
+// FlashAttention-2 tiled online-softmax prefill kernel (zero global score
+// staging). 8 warps (256 threads) per CTA, 1 warp per query row (BR=8),
+// BC=16 keys per shared-memory tile. Q and O live in registers (PER_LANE
+// elements per lane), K/V tiles are loaded cooperatively with coalesced
+// 32-lane row accesses into bank-conflict-free shared memory (stride MAX_D+4).
+// Supports f32/f16/bf16, 3D/4D Q/K/V/Y, GQA, causal/window tile skipping,
+// softcap, pad_limits, offsets, dev_len, and all ONNX mask kinds/ranks.
+template <int MAX_D>
+__device__ __forceinline__ void attention_flash_prefill_impl(
+    const void* q, const void* key, const void* value,
+    const void* mask, void* y,
+    const long long* offsets, const long long* pad_limits, long long default_offset,
+    unsigned long long batch, unsigned long long q_heads, unsigned long long q_seq,
+    unsigned long long kv_heads, unsigned long long total_seq_arg,
+    unsigned long long cap,
+    unsigned long long head_size, unsigned long long v_head_size,
+    unsigned long long group,
+    int dtype, int q_is_3d, int out_is_3d, int is_causal,
+    float sqrt_scale, float softcap,
+    int mask_kind, int mask_rank,
+    unsigned long long md0, unsigned long long md1,
+    unsigned long long md2, unsigned long long md3,
+    const int* dev_len,
+    long long window_left, long long window_right) {
+  constexpr int PER_LANE = MAX_D / 32;
+  constexpr int SMEM_STRIDE = MAX_D + 4;
+  constexpr int BC = 16;
+
+  const unsigned long long bh = (unsigned long long)blockIdx.y;
+  const unsigned long long qh = bh % q_heads;
+  const unsigned long long b = bh / q_heads;
+  if (b >= batch) {
+    return;
+  }
+  const unsigned long long kvh = qh / group;
+
+  const int tid = (int)threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  const unsigned long long qi = (unsigned long long)blockIdx.x * 8ULL + (unsigned long long)warp;
+  const bool valid_q = (qi < q_seq);
+
+  const unsigned long long total_seq =
+      (dev_len != nullptr) ? (unsigned long long)dev_len[b] : total_seq_arg;
+  const long long offset =
+      (dev_len != nullptr)
+          ? (long long)total_seq - (long long)q_seq
+          : (offsets != nullptr ? offsets[b] : default_offset);
+  const long long pad_limit = (pad_limits != nullptr) ? pad_limits[b] : -1LL;
+
+  // Compute exact attended key range [row_begin, row_end) for this warp's query.
+  unsigned long long row_begin = 0ULL;
+  unsigned long long row_end = total_seq;
+  if (valid_q) {
+    const long long position = (long long)qi + offset;
+    if (pad_limit >= 0) {
+      row_end = min(row_end, (unsigned long long)pad_limit);
+    }
+    if (window_left >= 0 || window_right >= 0) {
+      if (window_left >= 0 && position > window_left) {
+        row_begin = min(row_end, (unsigned long long)(position - window_left));
+      }
+      const long long right = is_causal ? 0LL : window_right;
+      if (right >= 0 && row_end > 0 && position < (long long)(row_end - 1ULL) - right) {
+        row_end = (unsigned long long)max(0LL, position + right + 1LL);
+        row_begin = min(row_begin, row_end);
+      }
+    } else if (is_causal) {
+      if (position < 0) {
+        row_end = 0ULL;
+      } else if ((unsigned long long)position + 1ULL < row_end) {
+        row_end = (unsigned long long)position + 1ULL;
+      }
+    }
+    if (row_begin > row_end) {
+      row_begin = row_end;
+    }
+  } else {
+    row_end = 0ULL;
+  }
+
+  // Union [cta_begin, cta_end) across the 8 warps so causal upper triangles and
+  // out-of-window tiles are skipped completely with zero barrier divergence.
+  __shared__ unsigned long long sh_beg[8];
+  __shared__ unsigned long long sh_end[8];
+  __shared__ unsigned long long cta_bounds[2];
+  if (lane == 0) {
+    sh_beg[warp] = (valid_q && row_begin < row_end) ? row_begin : total_seq;
+    sh_end[warp] = (valid_q && row_begin < row_end) ? row_end : 0ULL;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    unsigned long long cb = total_seq;
+    unsigned long long ce = 0ULL;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      if (sh_beg[w] < cb) cb = sh_beg[w];
+      if (sh_end[w] > ce) ce = sh_end[w];
+    }
+    if (cb < ce) {
+      cta_bounds[0] = cb;
+      cta_bounds[1] = ce;
+    } else {
+      cta_bounds[0] = 0ULL;
+      cta_bounds[1] = 0ULL;
+    }
+  }
+  __syncthreads();
+  const unsigned long long cta_begin = cta_bounds[0];
+  const unsigned long long cta_end = cta_bounds[1];
+
+  // Load this warp's query vector once into registers, folding sqrt_scale.
+  const unsigned long long qoff = q_is_3d
+      ? (b * q_seq + qi) * (q_heads * head_size) + qh * head_size
+      : ((b * q_heads + qh) * q_seq + qi) * head_size;
+  float q_reg[PER_LANE];
+  float o_reg[PER_LANE];
+  #pragma unroll
+  for (int r = 0; r < PER_LANE; ++r) {
+    const unsigned long long p = (unsigned long long)lane + (unsigned long long)r * 32ULL;
+    q_reg[r] = (valid_q && p < head_size)
+        ? (load_float(q, qoff + p, dtype) * sqrt_scale)
+        : 0.0f;
+    o_reg[r] = 0.0f;
+  }
+  float m_i = NEG_INF;
+  float l_i = 0.0f;
+  bool row_has_nan = false;
+
+  __shared__ float k_sh[BC][SMEM_STRIDE];
+  __shared__ float v_sh[BC][SMEM_STRIDE];
+
+  const unsigned long long kv_base = (b * kv_heads + kvh) * cap * head_size;
+  const unsigned long long v_base = (b * kv_heads + kvh) * cap * v_head_size;
+
+  for (unsigned long long tile_j = cta_begin; tile_j < cta_end; tile_j += (unsigned long long)BC) {
+    const int tile_len = (int)min((unsigned long long)BC, cta_end - tile_j);
+
+    // Coalesced cooperative load of BC rows of K (scaled by sqrt_scale) and V.
+    #pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+      const int kj = warp + pass * 8;
+      if (kj < tile_len) {
+        const unsigned long long j = tile_j + (unsigned long long)kj;
+        const unsigned long long koff = kv_base + j * head_size;
+        const unsigned long long voff = v_base + j * v_head_size;
+        #pragma unroll
+        for (int r = 0; r < PER_LANE; ++r) {
+          const unsigned long long p = (unsigned long long)lane + (unsigned long long)r * 32ULL;
+          k_sh[kj][p] = (p < head_size)
+              ? (load_float(key, koff + p, dtype) * sqrt_scale)
+              : 0.0f;
+          v_sh[kj][p] = (p < v_head_size)
+              ? load_float(value, voff + p, dtype)
+              : 0.0f;
+        }
+      }
+    }
+    __syncthreads();
+
+    if (valid_q && row_begin < row_end &&
+        tile_j < row_end && tile_j + (unsigned long long)tile_len > row_begin) {
+      float my_s = NEG_INF;
+      for (int kj = 0; kj < tile_len; ++kj) {
+        float partial = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < PER_LANE; ++r) {
+          partial = fmaf(q_reg[r], k_sh[kj][lane + r * 32], partial);
+        }
+        partial += __shfl_xor_sync(0xffffffffu, partial, 16);
+        partial += __shfl_xor_sync(0xffffffffu, partial, 8);
+        partial += __shfl_xor_sync(0xffffffffu, partial, 4);
+        partial += __shfl_xor_sync(0xffffffffu, partial, 2);
+        partial += __shfl_xor_sync(0xffffffffu, partial, 1);
+        if (lane == kj) {
+          my_s = partial;
+        }
+      }
+
+      // 16-lane parallel softcap + causal/window/pad + attention mask.
+      if (lane < tile_len) {
+        const unsigned long long j = tile_j + (unsigned long long)lane;
+        if (j < row_begin || j >= row_end) {
+          my_s = NEG_INF;
+        } else {
+          if (softcap != 0.0f) {
+            my_s = softcap * tanhf(my_s / softcap);
+          }
+          my_s += mask_bias(mask, mask_kind, mask_rank, md0, md1, md2, md3,
+                            b, qh, qi, j, total_seq);
+        }
+      }
+
+      // Preserve NaN logit propagation identically to the un-tiled softmax path
+      // (`fmaxf` and `my_s > NEG_INF` would otherwise treat NaN as masked).
+      if (__any_sync(0xffffffffu, lane < tile_len && isnan(my_s))) {
+        row_has_nan = true;
+      }
+
+      // Warp-parallel online softmax max reduction across all 16 tile keys.
+      float tile_m = my_s;
+      tile_m = fmaxf(tile_m, __shfl_xor_sync(0xffffffffu, tile_m, 16));
+      tile_m = fmaxf(tile_m, __shfl_xor_sync(0xffffffffu, tile_m, 8));
+      tile_m = fmaxf(tile_m, __shfl_xor_sync(0xffffffffu, tile_m, 4));
+      tile_m = fmaxf(tile_m, __shfl_xor_sync(0xffffffffu, tile_m, 2));
+      tile_m = fmaxf(tile_m, __shfl_xor_sync(0xffffffffu, tile_m, 1));
+
+      if (!row_has_nan && tile_m > NEG_INF) {
+        const float new_m = fmaxf(m_i, tile_m);
+        const float rescale = (m_i > NEG_INF) ? expf(m_i - new_m) : 0.0f;
+        const float my_p = (lane < tile_len && my_s > NEG_INF) ? expf(my_s - new_m) : 0.0f;
+        float tile_l = my_p;
+        tile_l += __shfl_xor_sync(0xffffffffu, tile_l, 16);
+        tile_l += __shfl_xor_sync(0xffffffffu, tile_l, 8);
+        tile_l += __shfl_xor_sync(0xffffffffu, tile_l, 4);
+        tile_l += __shfl_xor_sync(0xffffffffu, tile_l, 2);
+        tile_l += __shfl_xor_sync(0xffffffffu, tile_l, 1);
+
+        const float new_l = l_i * rescale + tile_l;
+        const float inv_new_l = (new_l > 0.0f) ? (1.0f / new_l) : 0.0f;
+        // Maintain a half-scaled normalized running output (0.5 * E[V]) so
+        // convex-combination weights sum to ~0.5 and 1-ULP rounding on FLT_MAX
+        // tiles cannot overflow intermediate sums before later tiles dilute them.
+        const float o_scale = (l_i * rescale) * inv_new_l;
+        #pragma unroll
+        for (int r = 0; r < PER_LANE; ++r) {
+          o_reg[r] *= o_scale;
+        }
+        l_i = new_l;
+        m_i = new_m;
+
+        const float half_inv_new_l = 0.5f * inv_new_l;
+        for (int kj = 0; kj < tile_len; ++kj) {
+          const float p_kj = __shfl_sync(0xffffffffu, my_p, kj) * half_inv_new_l;
+          if (p_kj != 0.0f) {
+            #pragma unroll
+            for (int r = 0; r < PER_LANE; ++r) {
+              o_reg[r] = fmaf(p_kj, v_sh[kj][lane + r * 32], o_reg[r]);
+            }
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (valid_q) {
+    const unsigned long long ybase = out_is_3d
+        ? (b * q_seq + qi) * (q_heads * v_head_size) + qh * v_head_size
+        : ((b * q_heads + qh) * q_seq + qi) * v_head_size;
+    const float nan_val = __int_as_float(0x7fc00000);
+    const float half_flt_max = 0.5f * 3.4028234663852886e38f;
+    #pragma unroll
+    for (int r = 0; r < PER_LANE; ++r) {
+      const unsigned long long c = (unsigned long long)lane + (unsigned long long)r * 32ULL;
+      if (c < v_head_size) {
+        float out_v;
+        if (row_has_nan) {
+          out_v = nan_val;
+        } else if (isfinite(o_reg[r]) && fabsf(o_reg[r]) > half_flt_max) {
+          out_v = copysignf(3.4028234663852886e38f, o_reg[r]);
+        } else {
+          out_v = o_reg[r] * 2.0f;
+        }
+        store_float(y, ybase + c, out_v, dtype);
+      }
+    }
+  }
+}
+
+extern "C" __global__ void attention_flash_prefill_d128(
+    const void* q, const void* key, const void* value,
+    const void* mask, void* y,
+    const long long* offsets, const long long* pad_limits, long long default_offset,
+    unsigned long long batch, unsigned long long q_heads, unsigned long long q_seq,
+    unsigned long long kv_heads, unsigned long long total_seq_arg,
+    unsigned long long cap,
+    unsigned long long head_size, unsigned long long v_head_size,
+    unsigned long long group,
+    int dtype, int q_is_3d, int out_is_3d, int is_causal,
+    float sqrt_scale, float softcap,
+    int mask_kind, int mask_rank,
+    unsigned long long md0, unsigned long long md1,
+    unsigned long long md2, unsigned long long md3,
+    const int* dev_len,
+    long long window_left, long long window_right) {
+  attention_flash_prefill_impl<128>(
+      q, key, value, mask, y, offsets, pad_limits, default_offset,
+      batch, q_heads, q_seq, kv_heads, total_seq_arg, cap,
+      head_size, v_head_size, group, dtype, q_is_3d, out_is_3d, is_causal,
+      sqrt_scale, softcap, mask_kind, mask_rank, md0, md1, md2, md3,
+      dev_len, window_left, window_right);
+}
+
+extern "C" __global__ void attention_flash_prefill_d256(
+    const void* q, const void* key, const void* value,
+    const void* mask, void* y,
+    const long long* offsets, const long long* pad_limits, long long default_offset,
+    unsigned long long batch, unsigned long long q_heads, unsigned long long q_seq,
+    unsigned long long kv_heads, unsigned long long total_seq_arg,
+    unsigned long long cap,
+    unsigned long long head_size, unsigned long long v_head_size,
+    unsigned long long group,
+    int dtype, int q_is_3d, int out_is_3d, int is_causal,
+    float sqrt_scale, float softcap,
+    int mask_kind, int mask_rank,
+    unsigned long long md0, unsigned long long md1,
+    unsigned long long md2, unsigned long long md3,
+    const int* dev_len,
+    long long window_left, long long window_right) {
+  attention_flash_prefill_impl<256>(
+      q, key, value, mask, y, offsets, pad_limits, default_offset,
+      batch, q_heads, q_seq, kv_heads, total_seq_arg, cap,
+      head_size, v_head_size, group, dtype, q_is_3d, out_is_3d, is_causal,
+      sqrt_scale, softcap, mask_kind, mask_rank, md0, md1, md2, md3,
+      dev_len, window_left, window_right);
+}
 "#;
 
 /// Return the claim-time denial for Attention's positional input contract.
@@ -1127,6 +1446,29 @@ fn std_attention_stage_bytes(elements: usize, element_bytes: usize) -> Result<us
 /// always-materialized fp32 scores followed by only the dense aliased K/V
 /// staging regions this route can use. Planning and execution both call this
 /// helper, so their byte formulas and offsets cannot drift.
+/// Single predicate governing FlashAttention-2 tiled online-softmax prefill
+/// (`attention_flash_prefill_d128` / `attention_flash_prefill_d256`).
+///
+/// Both `std_attention_workspace_requirement` (which sets `SCORES` to 0 bytes)
+/// and `StandardAttentionKernel::run` (which dispatches the tiled kernel) read
+/// this exact function so planning and execution can never disagree.
+fn use_flash_prefill(
+    batch: usize,
+    q_heads: usize,
+    q_seq: usize,
+    head_size: usize,
+    v_head_size: usize,
+    want_qk: bool,
+) -> bool {
+    q_seq >= 2
+        && !want_qk
+        && head_size <= 256
+        && v_head_size <= 256
+        && batch
+            .checked_mul(q_heads)
+            .is_some_and(|bh| bh <= u16::MAX as usize)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn std_attention_workspace_layout(
     batch: usize,
@@ -1139,6 +1481,7 @@ fn std_attention_workspace_layout(
     value_seq: usize,
     value_head_size: usize,
     element_bytes: usize,
+    stage_scores: bool,
     stage_key: bool,
     stage_value: bool,
     present_key_scratch: bool,
@@ -1147,7 +1490,11 @@ fn std_attention_workspace_layout(
     device_length: bool,
     split_bytes: usize,
 ) -> Result<StdAttentionWorkspaceLayout> {
-    let scores = std_attention_scores_bytes(batch, q_heads, q_seq, total_seq)?;
+    let scores = if stage_scores {
+        std_attention_scores_bytes(batch, q_heads, q_seq, total_seq)?
+    } else {
+        0
+    };
     let key = std_attention_elements(&[batch, kv_heads, key_seq, head_size], "key workspace")?;
     let value = std_attention_elements(
         &[batch, kv_heads, value_seq, value_head_size],
@@ -1190,14 +1537,14 @@ fn std_attention_workspace_layout(
 }
 
 /// Report the exact governed composite scratch a default-domain `Attention`
-/// dispatch can materialize (#736), for prepare-only planning. The kernel has
-/// **no** shared-memory/flash route: `attention_row` always stages the
-/// `batch·q_heads·q_seq·total_seq` scores in device memory (fp32 accumulate,
-/// regardless of the f32/f16/bf16 operand dtype). Dense aliased K/V growth adds
-/// disjoint `present_*_expected·element_bytes` regions; fixed-capacity append,
-/// no-past, and absent-present-output routes add zero staging bytes. Only
-/// unresolvable or non-float input metadata returns NONE, letting `run` raise the
-/// precise error.
+/// dispatch can materialize (#736), for prepare-only planning. When
+/// `use_flash_prefill` is true, tiled online-softmax prefill stages zero
+/// global score bytes; otherwise `attention_row` stages the
+/// `batch·q_heads·q_seq·total_seq` fp32 scores in device memory. Dense aliased
+/// K/V growth adds disjoint `present_*_expected·element_bytes` regions;
+/// fixed-capacity append, no-past, and absent-present-output routes add zero
+/// staging bytes. Only unresolvable or non-float input metadata returns NONE,
+/// letting `run` raise the precise error.
 ///
 /// One SessionPersistent lane retains the peak across fitting calls, including
 /// deferred execution. Regions are disjoint byte ranges, not separate grants.
@@ -1235,12 +1582,7 @@ fn std_attention_workspace_requirement(
     else {
         return Ok(WorkspaceRequirement::NONE);
     };
-    if k_batch != batch
-        || v_batch != batch
-        || v_heads != kv_heads
-        || k_head_size != head_size
-        || k_seq != v_seq
-    {
+    if k_batch != batch || v_batch != batch || v_heads != kv_heads || k_head_size != head_size {
         return Ok(WorkspaceRequirement::NONE);
     }
     // Total attended length = past-cache length + current key length. The past
@@ -1344,6 +1686,14 @@ fn std_attention_workspace_requirement(
         .unwrap_or(0);
     let present_key_scratch = !output_slots[1];
     let present_value_scratch = !output_slots[2];
+    let stage_scores = !use_flash_prefill(
+        batch,
+        q_heads,
+        q_seq,
+        head_size,
+        value_head_size,
+        output_slots[3],
+    );
     let layout = std_attention_workspace_layout(
         batch,
         q_heads,
@@ -1355,6 +1705,7 @@ fn std_attention_workspace_requirement(
         value_cap,
         value_head_size,
         q.dtype.byte_size(),
+        stage_scores,
         stage_key,
         stage_value,
         present_key_scratch,
@@ -2243,6 +2594,8 @@ impl StandardAttentionKernel {
             })
             .transpose()?
             .unwrap_or(0);
+        let flash_prefill =
+            use_flash_prefill(batch, q_heads, q_seq, head_size, v_head_size, want_qk);
         let workspace_layout = std_attention_workspace_layout(
             batch,
             q_heads,
@@ -2254,6 +2607,7 @@ impl StandardAttentionKernel {
             value_cap,
             v_head_size,
             element_bytes,
+            !flash_prefill,
             stage_key,
             stage_value,
             present_key_out.is_none(),
@@ -2571,6 +2925,59 @@ impl StandardAttentionKernel {
                     })
                 }
                 .map_err(|error| driver_err("launch attention_combine", error))?;
+            } else if flash_prefill {
+                let entry = if head_size <= 128 && v_head_size <= 128 {
+                    "attention_flash_prefill_d128"
+                } else {
+                    "attention_flash_prefill_d256"
+                };
+                let func =
+                    self.runtime
+                        .nvrtc_function(ATTENTION_MODULE, ATTENTION_SOURCE, entry)?;
+                let mut builder = self.runtime.stream().launch_builder(&func);
+                builder
+                    .arg(&q_ptr)
+                    .arg(&key_kv_ptr)
+                    .arg(&value_kv_ptr)
+                    .arg(&mask.ptr)
+                    .arg(&y_ptr)
+                    .arg(&offsets_ptr)
+                    .arg(&pad_limits_ptr)
+                    .arg(&default_offset)
+                    .arg(&batch_u)
+                    .arg(&q_heads_u)
+                    .arg(&q_seq_u)
+                    .arg(&kv_heads_u)
+                    .arg(&total_seq_u)
+                    .arg(&kv_cap_u)
+                    .arg(&head_size_u)
+                    .arg(&v_head_size_u)
+                    .arg(&group_u)
+                    .arg(&dtype_code)
+                    .arg(&q_is_3d)
+                    .arg(&out_is_3d)
+                    .arg(&is_causal)
+                    .arg(&sqrt_scale)
+                    .arg(&softcap)
+                    .arg(&mask_kind)
+                    .arg(&mask_rank)
+                    .arg(&md0)
+                    .arg(&md1)
+                    .arg(&md2)
+                    .arg(&md3)
+                    .arg(&dev_len_ptr)
+                    .arg(&window_left)
+                    .arg(&window_right);
+                let q_tiles = q_seq.div_ceil(8).min(u32::MAX as usize).max(1) as u32;
+                let bh_grid = (batch * q_heads).max(1) as u32;
+                unsafe {
+                    builder.launch(LaunchConfig {
+                        grid_dim: (q_tiles, bh_grid, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(|error| driver_err(entry, error))?;
             } else {
                 let func = self.runtime.nvrtc_function(
                     ATTENTION_MODULE,
@@ -3609,7 +4016,7 @@ mod workspace_governance_tests {
     #[test]
     fn complete_layout_is_disjoint_and_requires_valid_caller_backing() {
         let layout = std_attention_workspace_layout(
-            2, 4, 1, 8, 2, 8, 3, 8, 5, 2, true, true, true, true, 2, true, 320,
+            2, 4, 1, 8, 2, 8, 3, 8, 5, 2, true, true, true, true, true, 2, true, 320,
         )
         .unwrap();
         #[repr(align(256))]
@@ -3621,7 +4028,7 @@ mod workspace_governance_tests {
         );
         let parts = layout.bind(Some(view)).unwrap();
         assert_eq!(parts[SCORES].bytes(), 2 * 4 * 8 * 4);
-        assert_eq!(parts[DEVICE_LENGTH].bytes(), 4);
+        assert_eq!(parts[DEVICE_LENGTH].bytes(), 2 * 4);
         assert_eq!(parts[OFFSETS].bytes(), 16);
         assert_eq!(parts[PAD_LIMITS].bytes(), 16);
         assert_eq!(parts[STAGED_KEY].bytes(), 2 * 2 * 8 * 3 * 2);
@@ -3667,6 +4074,7 @@ mod workspace_governance_tests {
                 2,
                 4,
                 true,
+                true,
                 false,
                 false,
                 false,
@@ -3703,7 +4111,7 @@ mod workspace_governance_tests {
             std_attention_workspace_requirement(&inputs, None, None, true, false, slots, &outputs)
                 .unwrap();
         let expected = std_attention_workspace_layout(
-            1, 2, 1, 2, 1, 2, 3, 2, 5, 4, false, false, true, false, 1, false, 0,
+            1, 2, 1, 2, 1, 2, 3, 2, 5, 4, true, false, false, true, false, 1, false, 0,
         )
         .unwrap();
         assert_eq!(req.capacity.minimum(), expected.bytes() as u64);
@@ -3747,7 +4155,7 @@ mod workspace_governance_tests {
             .map(|(splits, _)| attention_split_scratch_bytes(splits, 4, 5).unwrap())
             .unwrap_or(0);
         let expected = std_attention_workspace_layout(
-            1, 4, 1, 1024, 2, 1024, 3, 1024, 5, 2, false, false, false, false, 1, true, bytes,
+            1, 4, 1, 1024, 2, 1024, 3, 1024, 5, 2, true, false, false, false, false, 1, true, bytes,
         )
         .unwrap();
         let req = std_attention_workspace_requirement(
@@ -3850,31 +4258,41 @@ mod workspace_governance_tests {
             meta(DataType::Float32, &kv),
         ];
         let req = requirement(&inputs, Some(32), Some(32), true, 3).unwrap();
-        // Bound present outputs (3-output node) need no served K/V scratch, so the
-        // composite is the always-live scores plus the per-batch control arrays.
-        let layout = std_attention_workspace_layout(
-            1, 32, 2048, 2048, 32, 2048, 128, 2048, 128, 4, false, false, false, false, 1, false, 0,
+        // Bound present outputs (3-output node, !want_qk) with head_size <= 256
+        // use FlashAttention tiled online-softmax prefill: zero global score
+        // staging (saving 512 MiB at seq=2048).
+        let flash_layout = std_attention_workspace_layout(
+            1, 32, 2048, 2048, 32, 2048, 128, 2048, 128, 4, false, false, false, false, false, 1,
+            false, 0,
         )
         .unwrap();
-        assert_eq!(req.capacity.minimum(), layout.bytes() as u64);
-        // batch(1) x heads x q_seq x kv_seq x f32, in the order
-        // std_attention_workspace_layout multiplies them; the unit batch is
-        // elided so the expression is not an identity op.
-        assert_eq!(region(layout, SCORES).bytes(), 32 * 2048 * 2048 * 4);
-        assert!(region(layout, PRESENT_KEY).bytes() == 0);
+        assert_eq!(req.capacity.minimum(), flash_layout.bytes() as u64);
+        assert_eq!(region(flash_layout, SCORES).bytes(), 0);
+        assert_eq!(region(flash_layout, PRESENT_KEY).bytes(), 0);
         assert_eq!(req.lifetime, WorkspaceLifetime::SessionPersistent);
         assert!(matches!(
             req.role(),
             MemoryRole::Workspace { step_scoped: false }
         ));
         assert_eq!(req.alignment, STD_SCORES_ALIGN);
+
+        // Requesting the 4th qk_matmul_output tensor disables FlashAttention
+        // prefill and falls back to exact score staging.
+        let req_qk = requirement(&inputs, Some(32), Some(32), true, 4).unwrap();
+        let scores_layout = std_attention_workspace_layout(
+            1, 32, 2048, 2048, 32, 2048, 128, 2048, 128, 4, true, false, false, false, false, 1,
+            false, 0,
+        )
+        .unwrap();
+        assert_eq!(req_qk.capacity.minimum(), scores_layout.bytes() as u64);
+        assert_eq!(region(scores_layout, SCORES).bytes(), 32 * 2048 * 2048 * 4);
     }
 
     #[test]
     fn dense_single_token_growth_stages_both_as_session_persistent() {
         let inputs = dense_inputs(DataType::Float16, 1, 1, 2048);
         let layout = std_attention_workspace_layout(
-            1, 32, 1, 2049, 8, 2049, 128, 2049, 128, 2, true, true, false, false, 1, false, 0,
+            1, 32, 1, 2049, 8, 2049, 128, 2049, 128, 2, true, true, true, false, false, 1, false, 0,
         )
         .unwrap();
         let req = requirement(&inputs, Some(32), Some(8), true, 3).unwrap();
@@ -3892,7 +4310,7 @@ mod workspace_governance_tests {
     fn dense_prefill_growth_retains_both_staging_regions() {
         let inputs = dense_inputs(DataType::Float32, 2, 8, 128);
         let layout = std_attention_workspace_layout(
-            2, 32, 8, 136, 8, 136, 128, 136, 128, 4, true, true, false, false, 2, false, 0,
+            2, 32, 8, 136, 8, 136, 128, 136, 128, 4, false, true, true, false, false, 2, false, 0,
         )
         .unwrap();
         let req = requirement(&inputs, Some(32), Some(8), true, 3).unwrap();
