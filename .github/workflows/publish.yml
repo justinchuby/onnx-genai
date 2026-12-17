@@ -214,6 +214,7 @@ jobs:
           publish_crate onnx-runtime-paged-attention-conformance
           publish_crate onnx-runtime-ep-cuda
           publish_crate onnx-runtime-session
+          publish_crate onnx-runtime-ep-qnn
           publish_crate onnx-torch-importer
           publish_crate onnx-runtime-capi
           publish_crate onnx-genai-mobius
