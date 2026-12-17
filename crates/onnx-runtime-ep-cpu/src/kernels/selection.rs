@@ -13,15 +13,31 @@ use crate::dispatch_arith;
 use crate::dtype::{
     NumericElem, output_direct_write_eligible_typed, slice_byte_range, to_dense, to_dense_bool,
     to_dense_borrowed, to_dense_f32_widen, validate_host_output, write_dense,
-    write_dense_f32_narrow,
 };
-use crate::strided::numel;
 
 #[cfg(not(miri))]
 const MIN_PARALLEL_ARG_ELEMENTS: usize = 16 * 1024;
 #[cfg(not(miri))]
 const ARG_TILE_BYTES: usize = 32 * 1024;
 const ARG_COL_TILE: usize = 128;
+
+const TOPK_SMALL_K_STACK: usize = 16;
+const MIN_PARALLEL_TOPK_ELEMENTS: usize = if cfg!(miri) { 64 } else { 16 * 1024 };
+const TOPK_TASK_WORK_ELEMS: usize = if cfg!(miri) { 16 } else { 8 * 1024 };
+
+#[cfg(test)]
+static PARALLEL_TOPK_NATIVE_DISPATCHES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+fn record_parallel_topk_dispatch(backend: crate::task_runtime::Backend) {
+    #[cfg(test)]
+    if matches!(backend, crate::task_runtime::Backend::Native) {
+        PARALLEL_TOPK_NATIVE_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    #[cfg(not(test))]
+    let _ = backend;
+}
 
 pub struct ClipKernel {
     min: Option<f32>,
@@ -1102,6 +1118,26 @@ impl Kernel for TopKKernel {
 
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("TopK", inputs, outputs, 2, 2, 2)?;
+        inputs[0].validate()?;
+        inputs[1].validate()?;
+        if !inputs[0].device.is_host_accessible() {
+            return Err(EpError::InvalidTensorView {
+                reason: format!(
+                    "TopK: input 0 is on non-host device {:?}; transfer it to CPU first",
+                    inputs[0].device
+                ),
+            });
+        }
+        if !inputs[1].device.is_host_accessible() {
+            return Err(EpError::InvalidTensorView {
+                reason: format!(
+                    "TopK: K input is on non-host device {:?}; transfer it to CPU first",
+                    inputs[1].device
+                ),
+            });
+        }
+        validate_host_output("TopK", &outputs[0])?;
+        validate_host_output("TopK", &outputs[1])?;
         if outputs[1].dtype != DataType::Int64 {
             return Err(EpError::KernelFailed(
                 "TopK: indices output must be Int64".into(),
@@ -1121,173 +1157,473 @@ impl Kernel for TopKKernel {
         }
         let axis = axis("TopK", self.axis, inputs[0].shape.len())?;
         let width = inputs[0].shape[axis];
-        let k = k_values[0] as usize;
+        let k = usize::try_from(k_values[0]).map_err(|_| {
+            EpError::KernelFailed(format!(
+                "TopK: K={} does not fit in platform usize",
+                k_values[0]
+            ))
+        })?;
         if k > width {
             return Err(EpError::KernelFailed(
                 "TopK: K exceeds selected axis".into(),
             ));
         }
-        let inner = numel(&inputs[0].shape[axis + 1..]);
-        let outer = numel(&inputs[0].shape[..axis]);
-        let indices = match inputs[0].dtype {
-            DataType::Int8 => topk_ord::<i8>(
+
+        let mut expected_shape = inputs[0].shape.to_vec();
+        expected_shape[axis] = k;
+        if outputs[0].shape != expected_shape.as_slice() {
+            return Err(EpError::KernelFailed(format!(
+                "TopK: values output shape {:?} does not match expected {expected_shape:?}",
+                outputs[0].shape
+            )));
+        }
+        if outputs[1].shape != expected_shape.as_slice() {
+            return Err(EpError::KernelFailed(format!(
+                "TopK: indices output shape {:?} does not match expected {expected_shape:?}",
+                outputs[1].shape
+            )));
+        }
+
+        if !matches!(
+            inputs[0].dtype,
+            DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::Uint8
+                | DataType::Uint16
+                | DataType::Uint32
+                | DataType::Uint64
+                | DataType::Float16
+                | DataType::BFloat16
+                | DataType::Float32
+                | DataType::Float64
+        ) {
+            return Err(EpError::KernelFailed(format!(
+                "TopK: unsupported input dtype {:?}; expected a floating-point or integer tensor",
+                inputs[0].dtype
+            )));
+        }
+
+        if expected_shape.contains(&0) {
+            return Ok(());
+        }
+
+        let outputs_span_intersect = super::outputs_may_overlap(&outputs[0], &outputs[1]);
+        if outputs_span_intersect && super::outputs_actually_overlap(&outputs[0], &outputs[1]) {
+            return Err(EpError::InvalidTensorView {
+                reason: "TopK: values output 0 and indices output 1 alias overlapping memory; bind disjoint output buffers".into(),
+            });
+        }
+
+        let outer = onnx_runtime_ir::checked_numel(&inputs[0].shape[..axis]).ok_or_else(|| {
+            EpError::KernelFailed(format!(
+                "TopK: outer shape {:?} overflows element count",
+                &inputs[0].shape[..axis]
+            ))
+        })?;
+        let inner =
+            onnx_runtime_ir::checked_numel(&inputs[0].shape[axis + 1..]).ok_or_else(|| {
+                EpError::KernelFailed(format!(
+                    "TopK: inner shape {:?} overflows element count",
+                    &inputs[0].shape[axis + 1..]
+                ))
+            })?;
+        let largest = self.largest;
+
+        macro_rules! run_ord {
+            ($ty:ty) => {
+                execute_topk_typed::<$ty, _>(
+                    &inputs[0],
+                    outputs,
+                    outer,
+                    width,
+                    inner,
+                    k,
+                    false,
+                    outputs_span_intersect,
+                    move |a, b, ia, ib| {
+                        let order = if largest { b.cmp(&a) } else { a.cmp(&b) };
+                        order.then_with(|| ia.cmp(&ib))
+                    },
+                )
+            };
+        }
+
+        match inputs[0].dtype {
+            DataType::Int8 => run_ord!(i8),
+            DataType::Int16 => run_ord!(i16),
+            DataType::Int32 => run_ord!(i32),
+            DataType::Int64 => run_ord!(i64),
+            DataType::Uint8 => run_ord!(u8),
+            DataType::Uint16 => run_ord!(u16),
+            DataType::Uint32 => run_ord!(u32),
+            DataType::Uint64 => run_ord!(u64),
+            DataType::Float32 => execute_topk_typed::<f32, _>(
                 &inputs[0],
-                &mut outputs[0],
+                outputs,
                 outer,
                 width,
                 inner,
                 k,
-                self.largest,
-            )?,
-            DataType::Int16 => topk_ord::<i16>(
+                true,
+                outputs_span_intersect,
+                move |a, b, ia, ib| topk_order(a, b, ia, ib, largest),
+            ),
+            DataType::Float64 => execute_topk_typed::<f64, _>(
                 &inputs[0],
-                &mut outputs[0],
+                outputs,
                 outer,
                 width,
                 inner,
                 k,
-                self.largest,
-            )?,
-            DataType::Int32 => topk_ord::<i32>(
+                true,
+                outputs_span_intersect,
+                move |a, b, ia, ib| topk_order_f64(a, b, ia, ib, largest),
+            ),
+            DataType::Float16 => execute_topk_typed::<half::f16, _>(
                 &inputs[0],
-                &mut outputs[0],
+                outputs,
                 outer,
                 width,
                 inner,
                 k,
-                self.largest,
-            )?,
-            DataType::Int64 => topk_ord::<i64>(
+                true,
+                outputs_span_intersect,
+                move |a, b, ia, ib| topk_order(a.to_f32(), b.to_f32(), ia, ib, largest),
+            ),
+            DataType::BFloat16 => execute_topk_typed::<half::bf16, _>(
                 &inputs[0],
-                &mut outputs[0],
+                outputs,
                 outer,
                 width,
                 inner,
                 k,
-                self.largest,
-            )?,
-            DataType::Uint8 => topk_ord::<u8>(
-                &inputs[0],
-                &mut outputs[0],
-                outer,
-                width,
-                inner,
-                k,
-                self.largest,
-            )?,
-            DataType::Uint16 => topk_ord::<u16>(
-                &inputs[0],
-                &mut outputs[0],
-                outer,
-                width,
-                inner,
-                k,
-                self.largest,
-            )?,
-            DataType::Uint32 => topk_ord::<u32>(
-                &inputs[0],
-                &mut outputs[0],
-                outer,
-                width,
-                inner,
-                k,
-                self.largest,
-            )?,
-            DataType::Uint64 => topk_ord::<u64>(
-                &inputs[0],
-                &mut outputs[0],
-                outer,
-                width,
-                inner,
-                k,
-                self.largest,
-            )?,
-            DataType::Float64 => {
-                let x = to_dense::<f64>(&inputs[0])?;
-                let (values, indices) = select_top_k(&x, outer, width, inner, k, |a, b, ia, ib| {
-                    topk_order_f64(a, b, ia, ib, self.largest)
-                });
-                write_dense(&mut outputs[0], &values)?;
-                indices
-            }
-            DataType::Float32 | DataType::Float16 | DataType::BFloat16 => {
-                let x = to_dense_f32_widen("TopK", &inputs[0])?;
-                let (values, indices) = select_top_k(&x, outer, width, inner, k, |a, b, ia, ib| {
-                    topk_order(a, b, ia, ib, self.largest)
-                });
-                write_dense_f32_narrow("TopK", &mut outputs[0], &values)?;
-                indices
-            }
-            other => {
-                return Err(EpError::KernelFailed(format!(
-                    "TopK: unsupported input dtype {other:?}; expected a floating-point or integer tensor"
-                )));
-            }
-        };
-        write_dense_bytes(
-            &mut outputs[1],
-            &indices
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<_>>(),
-        )
+                true,
+                outputs_span_intersect,
+                move |a, b, ia, ib| topk_order(a.to_f32(), b.to_f32(), ia, ib, largest),
+            ),
+            other => Err(EpError::KernelFailed(format!(
+                "TopK: unsupported input dtype {other:?}; expected a floating-point or integer tensor"
+            ))),
+        }
     }
     fn supports_strided_input(&self, _: usize) -> bool {
         true
     }
 }
 
-fn topk_ord<T: NumericElem + Ord + Default>(
-    input: &TensorView,
-    output: &mut TensorMut,
-    outer: usize,
+#[inline]
+fn sift_down_worst<T: Copy, F>(heap: &mut [(T, usize)], mut pos: usize, cmp: &F)
+where
+    F: Fn(T, T, usize, usize) -> Ordering,
+{
+    let len = heap.len();
+    loop {
+        let left = 2 * pos + 1;
+        if left >= len {
+            break;
+        }
+        let right = left + 1;
+        let mut worst = left;
+        if right < len
+            && cmp(heap[right].0, heap[left].0, heap[right].1, heap[left].1) == Ordering::Greater
+        {
+            worst = right;
+        }
+        if cmp(heap[worst].0, heap[pos].0, heap[worst].1, heap[pos].1) == Ordering::Greater {
+            heap.swap(pos, worst);
+            pos = worst;
+        } else {
+            break;
+        }
+    }
+}
+
+/// Select the top-`k` elements of one lane of length `width` (`k >= 1`, `k <= width`)
+/// and write them to `val_dst` and `idx_dst` at stride `inner` starting at `out_base`.
+///
+/// # Safety
+/// Every position `out_base + rank * inner` for `rank in 0..k` must be valid for
+/// exclusive unaliased writes to `val_dst` and `idx_dst`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn select_topk_lane_raw<T, F>(
+    input: &[T],
+    in_base: usize,
     width: usize,
     inner: usize,
     k: usize,
-    largest: bool,
-) -> Result<Vec<i64>> {
-    let x = to_dense::<T>(input)?;
-    let (values, indices) = select_top_k(&x, outer, width, inner, k, |a, b, ia, ib| {
-        let order = if largest { b.cmp(&a) } else { a.cmp(&b) };
-        order.then_with(|| ia.cmp(&ib))
-    });
-    write_dense(output, &values)?;
-    Ok(indices)
+    val_dst: *mut MaybeUninit<T>,
+    idx_dst: *mut MaybeUninit<i64>,
+    out_base: usize,
+    scratch: &mut Vec<(T, usize)>,
+    cmp: &F,
+) where
+    T: Copy + Default,
+    F: Fn(T, T, usize, usize) -> Ordering,
+{
+    let at = |j: usize| input[in_base + j * inner];
+
+    if k == 1 {
+        let mut best_val = at(0);
+        let mut best_idx = 0usize;
+        for j in 1..width {
+            let v = at(j);
+            if cmp(v, best_val, j, best_idx) == Ordering::Less {
+                best_val = v;
+                best_idx = j;
+            }
+        }
+        // SAFETY: caller guarantees `out_base` is valid and exclusively owned.
+        unsafe {
+            val_dst.add(out_base).write(MaybeUninit::new(best_val));
+            idx_dst
+                .add(out_base)
+                .write(MaybeUninit::new(best_idx as i64));
+        }
+        return;
+    }
+
+    if k <= TOPK_SMALL_K_STACK {
+        let mut top = [(T::default(), 0usize); TOPK_SMALL_K_STACK];
+        for j in 0..k {
+            let v = at(j);
+            let mut pos = j;
+            while pos > 0 && cmp(v, top[pos - 1].0, j, top[pos - 1].1) == Ordering::Less {
+                top[pos] = top[pos - 1];
+                pos -= 1;
+            }
+            top[pos] = (v, j);
+        }
+        for j in k..width {
+            let v = at(j);
+            if cmp(v, top[k - 1].0, j, top[k - 1].1) != Ordering::Less {
+                continue;
+            }
+            let mut pos = k - 1;
+            while pos > 0 && cmp(v, top[pos - 1].0, j, top[pos - 1].1) == Ordering::Less {
+                top[pos] = top[pos - 1];
+                pos -= 1;
+            }
+            top[pos] = (v, j);
+        }
+        for (rank, &(val, idx)) in top[..k].iter().enumerate() {
+            let dst = out_base + rank * inner;
+            // SAFETY: caller guarantees `out_base + rank * inner` is valid and exclusive.
+            unsafe {
+                val_dst.add(dst).write(MaybeUninit::new(val));
+                idx_dst.add(dst).write(MaybeUninit::new(idx as i64));
+            }
+        }
+        return;
+    }
+
+    if k <= width / 8 {
+        scratch.clear();
+        scratch.reserve(k.saturating_sub(scratch.capacity()));
+        for j in 0..k {
+            scratch.push((at(j), j));
+        }
+        for start in (0..k / 2).rev() {
+            sift_down_worst(scratch, start, cmp);
+        }
+        for j in k..width {
+            let v = at(j);
+            if cmp(v, scratch[0].0, j, scratch[0].1) == Ordering::Less {
+                scratch[0] = (v, j);
+                sift_down_worst(scratch, 0, cmp);
+            }
+        }
+        scratch.sort_unstable_by(|&(va, ia), &(vb, ib)| cmp(va, vb, ia, ib));
+    } else {
+        scratch.clear();
+        scratch.reserve(width.saturating_sub(scratch.capacity()));
+        for j in 0..width {
+            scratch.push((at(j), j));
+        }
+        if k < width {
+            scratch.select_nth_unstable_by(k - 1, |&(va, ia), &(vb, ib)| cmp(va, vb, ia, ib));
+            scratch.truncate(k);
+        }
+        scratch.sort_unstable_by(|&(va, ia), &(vb, ib)| cmp(va, vb, ia, ib));
+    }
+
+    for (rank, &(val, idx)) in scratch.iter().enumerate() {
+        let dst = out_base + rank * inner;
+        // SAFETY: caller guarantees `out_base + rank * inner` is valid and exclusive.
+        unsafe {
+            val_dst.add(dst).write(MaybeUninit::new(val));
+            idx_dst.add(dst).write(MaybeUninit::new(idx as i64));
+        }
+    }
 }
-// A non-final selected axis retains its position in the output layout.
-fn select_top_k<T: Copy + Default>(
+
+/// # Safety
+/// `val_dst` and `idx_dst` must point to distinct writable regions of
+/// `outer * k * inner` elements each.
+#[allow(clippy::too_many_arguments)]
+unsafe fn execute_topk_into_raw<T, F>(
     input: &[T],
     outer: usize,
     width: usize,
     inner: usize,
     k: usize,
-    cmp: impl Fn(T, T, usize, usize) -> Ordering,
-) -> (Vec<T>, Vec<i64>) {
-    let len = outer * k * inner;
-    let mut values = vec![T::default(); len];
-    let mut indices = vec![0; len];
-    if k == 0 {
-        return (values, indices);
+    is_float: bool,
+    val_dst: *mut MaybeUninit<T>,
+    idx_dst: *mut MaybeUninit<i64>,
+    cmp: &F,
+) where
+    T: Copy + Default + Send + Sync,
+    F: Fn(T, T, usize, usize) -> Ordering + Sync,
+{
+    let lanes = outer * inner;
+    let total_in_elems = lanes.saturating_mul(width);
+    let can_parallel = !is_float || crate::task_runtime::caller_has_standard_fp_mode();
+    if lanes >= 2 && total_in_elems >= MIN_PARALLEL_TOPK_ELEMENTS && can_parallel {
+        let min_lanes = (TOPK_TASK_WORK_ELEMS / width.max(1)).clamp(1, lanes);
+        if lanes / min_lanes >= 2 {
+            let val_sync = crate::strided::SyncMutPtr(val_dst);
+            let idx_sync = crate::strided::SyncMutPtr(idx_dst);
+            let backend = crate::task_runtime::for_each_range(lanes, min_lanes, |start, end| {
+                let _fp_guard = crate::task_runtime::StandardFpModeGuard::enter();
+                let vp = val_sync.as_ptr();
+                let ip = idx_sync.as_ptr();
+                let mut scratch = Vec::new();
+                for lane in start..end {
+                    let o = lane / inner;
+                    let i = lane % inner;
+                    let in_base = o * width * inner + i;
+                    let out_base = o * k * inner + i;
+                    // SAFETY: each `lane = (o, i)` owns strictly disjoint
+                    // positions `out_base + rank * inner` for `rank in 0..k`.
+                    unsafe {
+                        select_topk_lane_raw(
+                            input,
+                            in_base,
+                            width,
+                            inner,
+                            k,
+                            vp,
+                            ip,
+                            out_base,
+                            &mut scratch,
+                            cmp,
+                        );
+                    }
+                }
+            });
+            record_parallel_topk_dispatch(backend);
+            return;
+        }
     }
-    for group in 0..outer {
+
+    let mut scratch = Vec::new();
+    for o in 0..outer {
         for i in 0..inner {
-            let mut candidates: Vec<_> = (0..width).collect();
-            let at = |axis_index| input[(group * width + axis_index) * inner + i];
-            let compare = |&a: &usize, &b: &usize| cmp(at(a), at(b), a, b);
-            if k < width {
-                candidates.select_nth_unstable_by(k - 1, &compare);
-                candidates.truncate(k);
-            }
-            candidates.sort_by(compare);
-            for (rank, selected) in candidates.into_iter().enumerate() {
-                let dst = (group * k + rank) * inner + i;
-                values[dst] = at(selected);
-                indices[dst] = selected as i64;
+            let in_base = o * width * inner + i;
+            let out_base = o * k * inner + i;
+            // SAFETY: caller guarantees `val_dst` and `idx_dst` cover all lanes.
+            unsafe {
+                select_topk_lane_raw(
+                    input,
+                    in_base,
+                    width,
+                    inner,
+                    k,
+                    val_dst,
+                    idx_dst,
+                    out_base,
+                    &mut scratch,
+                    cmp,
+                );
             }
         }
     }
-    (values, indices)
 }
+
+#[allow(clippy::too_many_arguments)]
+fn execute_topk_typed<T, F>(
+    input: &TensorView,
+    outputs: &mut [TensorMut],
+    outer: usize,
+    width: usize,
+    inner: usize,
+    k: usize,
+    is_float: bool,
+    force_stage_outputs: bool,
+    cmp: F,
+) -> Result<()>
+where
+    T: NumericElem + Copy + Default + Send + Sync,
+    F: Fn(T, T, usize, usize) -> Ordering + Sync,
+{
+    let out_len = outer
+        .checked_mul(k)
+        .and_then(|n| n.checked_mul(inner))
+        .ok_or_else(|| EpError::KernelFailed("TopK: output element count overflowed".into()))?;
+    let x = to_dense_borrowed::<T>("TopK", input)?;
+    let src_range = match &x {
+        std::borrow::Cow::Borrowed(slice) => Some(slice_byte_range(slice)),
+        std::borrow::Cow::Owned(_) => None,
+    };
+
+    let val_direct = !force_stage_outputs
+        && output_direct_write_eligible_typed::<T>(&outputs[0], out_len, src_range.as_slice());
+    let idx_direct = !force_stage_outputs
+        && output_direct_write_eligible_typed::<i64>(&outputs[1], out_len, src_range.as_slice());
+
+    let mut owned_vals: Vec<MaybeUninit<T>> = if val_direct {
+        Vec::new()
+    } else {
+        vec![MaybeUninit::uninit(); out_len]
+    };
+    let mut owned_idx: Vec<MaybeUninit<i64>> = if idx_direct {
+        Vec::new()
+    } else {
+        vec![MaybeUninit::uninit(); out_len]
+    };
+
+    let val_dst = if val_direct {
+        outputs[0].data_ptr_mut::<MaybeUninit<T>>()
+    } else {
+        owned_vals.as_mut_ptr()
+    };
+    let idx_dst = if idx_direct {
+        outputs[1].data_ptr_mut::<MaybeUninit<i64>>()
+    } else {
+        owned_idx.as_mut_ptr()
+    };
+
+    // SAFETY: `val_dst` and `idx_dst` point to disjoint, aligned, writable
+    // regions of `out_len` elements each, disjoint from `x`.
+    unsafe {
+        execute_topk_into_raw(&x, outer, width, inner, k, is_float, val_dst, idx_dst, &cmp);
+    }
+
+    if !val_direct {
+        // SAFETY: `execute_topk_into_raw` initialized every element in `0..out_len`.
+        let vals = unsafe { std::slice::from_raw_parts(owned_vals.as_ptr().cast::<T>(), out_len) };
+        write_dense(&mut outputs[0], vals)?;
+    }
+    if !idx_direct {
+        // SAFETY: `execute_topk_into_raw` initialized every element in `0..out_len`.
+        let idx = unsafe { std::slice::from_raw_parts(owned_idx.as_ptr().cast::<i64>(), out_len) };
+        write_dense(&mut outputs[1], idx)?;
+    }
+    Ok(())
+}
+
+#[inline]
+fn cmp_float_asc_f32(a: f32, b: f32) -> Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        // Neither operand is NaN, so `partial_cmp` is total and treats -0.0 == +0.0.
+        (false, false) => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
+    }
+}
+
 #[inline]
 fn cmp_float_asc_f64(a: f64, b: f64) -> Ordering {
     match (a.is_nan(), b.is_nan()) {
@@ -1299,8 +1635,14 @@ fn cmp_float_asc_f64(a: f64, b: f64) -> Ordering {
     }
 }
 
+#[inline]
 pub(super) fn topk_order(a: f32, b: f32, ia: usize, ib: usize, largest: bool) -> Ordering {
-    topk_order_f64(f64::from(a), f64::from(b), ia, ib, largest)
+    let order = if largest {
+        cmp_float_asc_f32(b, a)
+    } else {
+        cmp_float_asc_f32(a, b)
+    };
+    order.then_with(|| ia.cmp(&ib))
 }
 
 #[inline]
@@ -2505,6 +2847,305 @@ mod tests {
         .unwrap();
         assert_eq!(v.to_f32(), vec![1., 3.]);
         assert_eq!(i.to_i64(), vec![3, 1]);
+    }
+
+    #[test]
+    fn topk_all_selection_strategies_validation_and_parallel_aliasing() {
+        use onnx_runtime_ep_api::{DeviceId, DevicePtr, DevicePtrMut};
+        use std::sync::atomic::Ordering as AtomicOrdering;
+
+        let pool_width = crate::task_runtime::testing::pool_width();
+        if cfg!(miri) {
+            assert!(
+                pool_width >= 2,
+                "parallel TopK Miri test requires at least 2 task workers (got {pool_width})"
+            );
+        }
+        let expect_native = pool_width >= 2;
+
+        // 1. Reject non-host devices and mismatched output shapes before writing.
+        let ok_in = Owned::f32(&[2, 4], &[1., 2., 3., 4., 5., 6., 7., 8.]);
+        let ok_k = Owned::i64(&[1], &[2]);
+        let mut ok_v = Owned::zeros_f32(&[2, 2]);
+        let mut ok_i = Owned::zeros(DataType::Int64, &[2, 2]);
+        let gpu_in = TensorView::new(
+            DevicePtr(std::ptr::NonNull::<f32>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &[2, 4],
+            &[4, 1],
+            DeviceId::cuda(0),
+        );
+        let mut bad_shape_v = Owned::zeros_f32(&[4]);
+        let kernel = TopKKernel {
+            axis: -1,
+            largest: true,
+        };
+        assert!(
+            kernel
+                .execute(
+                    &[gpu_in, ok_k.view()],
+                    &mut [ok_v.view_mut(), ok_i.view_mut()]
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("non-host")
+        );
+        assert!(
+            kernel
+                .execute(
+                    &[ok_in.view(), ok_k.view()],
+                    &mut [bad_shape_v.view_mut(), ok_i.view_mut()]
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("shape")
+        );
+
+        // 1b. Empty TopK (k == 0) must still reject unsupported input dtypes.
+        {
+            let bool_in = Owned::zeros(DataType::Bool, &[4]);
+            let k0 = Owned::i64(&[1], &[0]);
+            let mut empty_v = Owned::zeros(DataType::Bool, &[0]);
+            let mut empty_i = Owned::zeros(DataType::Int64, &[0]);
+            assert!(
+                kernel
+                    .execute(
+                        &[bool_in.view(), k0.view()],
+                        &mut [empty_v.view_mut(), empty_i.view_mut()]
+                    )
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unsupported input dtype")
+            );
+        }
+
+        // 2. Reference parity across all 4 selection paths (k=1, stack k<=16,
+        //    bounded heap k<=width/8, general select_nth k>width/8) with ties,
+        //    signed zeros, +/-Inf, and NaNs.
+        let width = 200usize;
+        let lane: Vec<f32> = (0..width)
+            .map(|j| match j {
+                3 => f32::NAN,
+                19 => -0.0,
+                42 => 0.0,
+                77 => f32::INFINITY,
+                111 => f32::NEG_INFINITY,
+                150 => f32::NAN,
+                _ => ((j * 37) % 19) as f32 - 9.0,
+            })
+            .collect();
+        let x_lane = Owned::f32(&[1, width], &lane);
+        for largest in [true, false] {
+            let mut ref_pairs: Vec<(f32, usize)> = lane
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(i, v)| (v, i))
+                .collect();
+            ref_pairs.sort_by(|&(va, ia), &(vb, ib)| topk_order(va, vb, ia, ib, largest));
+            for k in [0usize, 1, 8, 16, 20, 64, width] {
+                let k_t = Owned::i64(&[1], &[k as i64]);
+                let mut v = Owned::zeros_f32(&[1, k]);
+                let mut idx = Owned::zeros(DataType::Int64, &[1, k]);
+                TopKKernel { axis: -1, largest }
+                    .execute(
+                        &[x_lane.view(), k_t.view()],
+                        &mut [v.view_mut(), idx.view_mut()],
+                    )
+                    .unwrap();
+                let exp_v: Vec<u32> = ref_pairs[..k]
+                    .iter()
+                    .map(|&(val, _)| val.to_bits())
+                    .collect();
+                let got_v: Vec<u32> = v.to_f32().iter().map(|val| val.to_bits()).collect();
+                let exp_i: Vec<i64> = ref_pairs[..k].iter().map(|&(_, i)| i as i64).collect();
+                assert_eq!(
+                    got_v, exp_v,
+                    "TopK values mismatch for k={k} largest={largest}"
+                );
+                assert_eq!(
+                    idx.to_i64(),
+                    exp_i,
+                    "TopK indices mismatch for k={k} largest={largest}"
+                );
+            }
+        }
+
+        // 3. Conflicting output bindings (both contiguous overlap and mixed
+        //    strided+contiguous overlap) must be rejected before writing, while
+        //    input/output aliasing stages safely and preserves exact results.
+        {
+            let mut raw = [0i64; 4];
+            let base = raw.as_mut_ptr();
+            let src = Owned::i64(&[4], &[30, 10, 40, 20]);
+            let k2 = Owned::i64(&[1], &[2]);
+            let v_contig = TensorMut::new(
+                DevicePtrMut(base.cast()),
+                DataType::Int64,
+                &[2],
+                &[1],
+                DeviceId::cpu(),
+            );
+            let i_contig = TensorMut::new(
+                DevicePtrMut(unsafe { base.add(1).cast() }),
+                DataType::Int64,
+                &[2],
+                &[1],
+                DeviceId::cpu(),
+            );
+            assert!(
+                TopKKernel {
+                    axis: 0,
+                    largest: true,
+                }
+                .execute(&[src.view(), k2.view()], &mut [v_contig, i_contig])
+                .unwrap_err()
+                .to_string()
+                .contains("overlapping")
+            );
+
+            // Mixed strided values [1, 3] overlapping contiguous indices [0, 1].
+            let v_strided = TensorMut::new(
+                DevicePtrMut(unsafe { base.add(1).cast() }),
+                DataType::Int64,
+                &[2],
+                &[2],
+                DeviceId::cpu(),
+            );
+            let i_direct = TensorMut::new(
+                DevicePtrMut(base.cast()),
+                DataType::Int64,
+                &[2],
+                &[1],
+                DeviceId::cpu(),
+            );
+            assert!(
+                TopKKernel {
+                    axis: 0,
+                    largest: true,
+                }
+                .execute(&[src.view(), k2.view()], &mut [v_strided, i_direct])
+                .unwrap_err()
+                .to_string()
+                .contains("overlapping")
+            );
+            assert_eq!(
+                raw,
+                [0, 0, 0, 0],
+                "rejected overlap must not mutate outputs"
+            );
+
+            // Disjoint interleaved strided outputs inside one shared allocation
+            // (values at {0, 3}, indices at {1, 2}) must succeed cleanly.
+            let v_interleaved = TensorMut::new(
+                DevicePtrMut(base.cast()),
+                DataType::Int64,
+                &[2],
+                &[3],
+                DeviceId::cpu(),
+            );
+            let i_interleaved = TensorMut::new(
+                DevicePtrMut(unsafe { base.add(1).cast() }),
+                DataType::Int64,
+                &[2],
+                &[1],
+                DeviceId::cpu(),
+            );
+            TopKKernel {
+                axis: 0,
+                largest: true,
+            }
+            .execute(
+                &[src.view(), k2.view()],
+                &mut [v_interleaved, i_interleaved],
+            )
+            .unwrap();
+            assert_eq!(raw, [40, 2, 0, 30]);
+
+            // Input/output aliasing (values output overlaps input 0) stages safely.
+            let mut aliased = [30i64, 10, 40, 20];
+            let a_base = aliased.as_mut_ptr();
+            let in_view = TensorView::new(
+                DevicePtr(a_base.cast_const().cast()),
+                DataType::Int64,
+                &[4],
+                &[1],
+                DeviceId::cpu(),
+            );
+            let v_alias = TensorMut::new(
+                DevicePtrMut(a_base.cast()),
+                DataType::Int64,
+                &[2],
+                &[1],
+                DeviceId::cpu(),
+            );
+            let mut idx_out = Owned::zeros(DataType::Int64, &[2]);
+            TopKKernel {
+                axis: 0,
+                largest: true,
+            }
+            .execute(&[in_view, k2.view()], &mut [v_alias, idx_out.view_mut()])
+            .unwrap();
+            assert_eq!(&aliased[..2], &[40, 30]);
+            assert_eq!(idx_out.to_i64(), vec![2, 0]);
+        }
+
+        // 4. Parallel dispatch (inner == 1 and inner > 1) under real native pool
+        //    and Miri strict provenance.
+        let (p_outer, p_width, p_inner, p_k) = if cfg!(miri) {
+            (4usize, 12usize, 3usize, 4usize)
+        } else {
+            (32usize, 128usize, 8usize, 6usize)
+        };
+        for (shape, axis_val) in [
+            (vec![p_outer * p_inner, p_width], 1i64),
+            (vec![p_outer, p_width, p_inner], 1i64),
+        ] {
+            let total: usize = shape.iter().product();
+            let data: Vec<f32> = (0..total)
+                .map(|j| ((j * 53 + 11) % 97) as f32 - 48.0)
+                .collect();
+            let x = Owned::f32(&shape, &data);
+            let k_t = Owned::i64(&[1], &[p_k as i64]);
+            let mut out_shape = shape.clone();
+            out_shape[axis_val as usize] = p_k;
+            let mut v = Owned::zeros_f32(&out_shape);
+            let mut idx = Owned::zeros(DataType::Int64, &out_shape);
+
+            let before = PARALLEL_TOPK_NATIVE_DISPATCHES.load(AtomicOrdering::Relaxed);
+            TopKKernel {
+                axis: axis_val,
+                largest: true,
+            }
+            .execute(&[x.view(), k_t.view()], &mut [v.view_mut(), idx.view_mut()])
+            .unwrap();
+            let after = PARALLEL_TOPK_NATIVE_DISPATCHES.load(AtomicOrdering::Relaxed);
+            if expect_native {
+                assert!(
+                    after > before,
+                    "TopK shape={shape:?} expected Backend::Native parallel dispatch"
+                );
+            }
+
+            let ax = axis_val as usize;
+            let o_dim: usize = shape[..ax].iter().product();
+            let i_dim: usize = shape[ax + 1..].iter().product();
+            let got_v = v.to_f32();
+            let got_i = idx.to_i64();
+            for o in 0..o_dim {
+                for i in 0..i_dim {
+                    let mut lane_ref: Vec<(f32, usize)> = (0..p_width)
+                        .map(|j| (data[(o * p_width + j) * i_dim + i], j))
+                        .collect();
+                    lane_ref.sort_by(|&(va, ia), &(vb, ib)| topk_order(va, vb, ia, ib, true));
+                    for (rank, &(ev, ei)) in lane_ref[..p_k].iter().enumerate() {
+                        let dst = (o * p_k + rank) * i_dim + i;
+                        assert_eq!(got_v[dst].to_bits(), ev.to_bits());
+                        assert_eq!(got_i[dst], ei as i64);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
