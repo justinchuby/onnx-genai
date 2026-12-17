@@ -2206,6 +2206,78 @@ fn compute_in_place_preserves_owned_initializers_across_runs() {
     }
 }
 
+#[test]
+fn compute_in_place_validates_external_output_shape() {
+    // A dead internal producer feeding an in-place op (`ScatterElements`) must
+    // still run external output binding shape validation instead of bypassing
+    // `ensure_output_backings` when the caller supplies a same-byte-count,
+    // wrong-shape external binding (`[4]` for a `[2, 2]` graph output).
+    let mut graph = Graph::new();
+    graph.set_opset_import(String::new(), 17);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 2]));
+    let idx = graph.create_named_value("idx", DataType::Int64, static_shape([2, 1]));
+    let upd = graph.create_named_value("upd", DataType::Float32, static_shape([2, 1]));
+    graph.add_input(x);
+    graph.add_input(idx);
+    graph.add_input(upd);
+
+    let mid = graph.create_named_value("mid", DataType::Float32, static_shape([2, 2]));
+    graph.insert_node(Node::new(NodeId(0), "Tanh", vec![Some(x)], vec![mid]));
+    let out = graph.create_named_value("out", DataType::Float32, static_shape([2, 2]));
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "ScatterElements",
+        vec![Some(mid), Some(idx), Some(upd)],
+        vec![out],
+    ));
+    graph.add_output(out);
+
+    let mut exec = Executor::build(
+        graph,
+        Arc::new(WeightStore::new()),
+        auto_detect_cpu_ep().unwrap(),
+        None,
+        None,
+        &Default::default(),
+    )
+    .unwrap();
+
+    let x_val = Tensor::from_f32(&[2, 2], &[0.1, 0.2, 0.3, 0.4]).unwrap();
+    let idx_val = Tensor::from_i64(&[2, 1], &[0, 1]).unwrap();
+    let upd_val = Tensor::from_f32(&[2, 1], &[9.0, 8.0]).unwrap();
+    let mut ext_buf = vec![-1.0f32; 4];
+    let ptr = ext_buf.as_mut_ptr().cast::<core::ffi::c_void>();
+    let len_bytes = std::mem::size_of_val(ext_buf.as_slice());
+    let mut binding = unsafe {
+        exec.device_binding_from_external_memory(crate::tensor::ExternalMemorySpec::output(
+            "out",
+            DataType::Float32,
+            vec![4],
+            vec![4],
+            ptr,
+            len_bytes,
+        ))
+    }
+    .unwrap();
+
+    let err = exec
+        .run_with_device_bindings(
+            &[("x", &x_val), ("idx", &idx_val), ("upd", &upd_val)],
+            std::slice::from_mut(&mut binding),
+        )
+        .unwrap_err();
+    drop(binding);
+    assert!(
+        err.to_string().contains("shape") || err.to_string().contains("[2, 2]"),
+        "expected external output shape mismatch error, got: {err}"
+    );
+    assert_eq!(
+        ext_buf,
+        vec![-1.0f32; 4],
+        "rejected wrong-shape external output binding must not be written"
+    );
+}
+
 /// An `If` branch body of `branch_out = Identity(h)`, capturing the outer value
 /// `h` by name (a producer-less named value bound from the enclosing scope).
 fn identity_capture_body() -> Graph {
