@@ -470,10 +470,20 @@ pub(super) fn kernel_input_uses_physical_capacity(node: &Node, input_index: usiz
         && node.op_type == "Attention"
         && matches!(input_index, 4 | 5)
         && node.inputs().get(3).is_some_and(Option::is_some)
-        // An arbitrary mask intersected with a window does not encode the
-        // logical position of the query. Keep logical past extents available.
-        && nxrt_ep_api::attention_window::AttentionWindow::from_node(node, 25)
-            .is_ok_and(|window| !window.is_active())
+        // Live `qk_matmul_output` (output slot 3, e.g. attention sinks) expects
+        // logical `past + q_seq` score width and full-axis reduction, so keep
+        // nodes with a 4th output on logical past extents.
+        && node.outputs().len() <= 3
+        // Only unwindowed attention and causal left-window attention
+        // (`is_causal = 1`, no `right_window_size`) encode the query position
+        // solely from the mask frontier and `q_seq`; non-causal or
+        // right-windowed attention keeps logical past extents.
+        && nxrt_ep_api::attention_window::AttentionWindow::from_node(node, 25).is_ok_and(
+            |window| {
+                let is_causal = node.attr("is_causal").and_then(|a| a.as_int()) == Some(1);
+                window.allows_capacity_mask_frontier(is_causal)
+            },
+        )
         || (
             // `pkg.nxrt._private::IndexShare` mirrors the mask-driven Attention treatment.
             // Its capacity form emits the 3-output present that ALIASES the
