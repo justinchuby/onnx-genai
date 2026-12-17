@@ -735,11 +735,198 @@ mod simd {
         unsafe { _mm256_storeu_ps(out.as_mut_ptr(), sums) };
         out
     }
+
+    macro_rules! define_q6_k_vnni256 {
+        ($fn_gemm:ident, $fn_m1:ident, $features:literal, $dpbusd:ident) => {
+            #[target_feature(enable = $features)]
+            pub(super) unsafe fn $fn_gemm<const M: usize>(
+                group: &[u8],
+                activations: [&[u8]; M],
+            ) -> [[f32; ROWS8]; M] {
+                let blocks = activations[0].len() / ACTIVATION_BYTES;
+                let mut sums = [_mm256_setzero_ps(); M];
+                let zero = _mm256_setzero_si256();
+                let m0f = _mm256_set1_epi8(0x0f);
+                let m03 = _mm256_set1_epi8(0x03);
+                let g_ptr = group.as_ptr();
+                for b in 0..blocks {
+                    let bp = unsafe { g_ptr.add(b * Q6_K_ROWS8_BYTES) };
+                    let scales_ptr = unsafe { bp.add(32) };
+                    let w_d = unsafe { _mm256_loadu_ps(bp.cast()) };
+                    let a_off_block = b * ACTIVATION_BYTES;
+                    let mut scaled = [zero; M];
+                    for half in 0..2 {
+                        for g in 0..2 {
+                            let mut d0 = [zero; M];
+                            let mut d1 = [zero; M];
+                            let mut d2 = [zero; M];
+                            let mut d3 = [zero; M];
+                            for t_in_g in 0..4 {
+                                let t = 4 * g + t_in_g;
+                                let ql0 = unsafe {
+                                    _mm256_loadu_si256(
+                                        bp.add(QL_OFFSET + (half * 2 * 8 + t) * 32).cast(),
+                                    )
+                                };
+                                let ql1 = unsafe {
+                                    _mm256_loadu_si256(
+                                        bp.add(QL_OFFSET + ((half * 2 + 1) * 8 + t) * 32).cast(),
+                                    )
+                                };
+                                let qh = unsafe {
+                                    _mm256_loadu_si256(
+                                        bp.add(QH_OFFSET + (half * 8 + t) * 32).cast(),
+                                    )
+                                };
+                                let q0 = _mm256_or_si256(
+                                    _mm256_and_si256(ql0, m0f),
+                                    _mm256_slli_epi16::<4>(_mm256_and_si256(qh, m03)),
+                                );
+                                let q1 = _mm256_or_si256(
+                                    _mm256_and_si256(ql1, m0f),
+                                    _mm256_slli_epi16::<4>(_mm256_and_si256(
+                                        _mm256_srli_epi16::<2>(qh),
+                                        m03,
+                                    )),
+                                );
+                                let q2 = _mm256_or_si256(
+                                    _mm256_and_si256(_mm256_srli_epi16::<4>(ql0), m0f),
+                                    _mm256_slli_epi16::<4>(_mm256_and_si256(
+                                        _mm256_srli_epi16::<4>(qh),
+                                        m03,
+                                    )),
+                                );
+                                let q3 = _mm256_or_si256(
+                                    _mm256_and_si256(_mm256_srli_epi16::<4>(ql1), m0f),
+                                    _mm256_slli_epi16::<4>(_mm256_and_si256(
+                                        _mm256_srli_epi16::<6>(qh),
+                                        m03,
+                                    )),
+                                );
+                                let a_off = 128 * half + 4 * t;
+                                for r in 0..M {
+                                    let codes_ptr =
+                                        unsafe { activations[r].as_ptr().add(a_off_block + 4) };
+                                    let a0 = _mm256_set1_epi32(unsafe {
+                                        std::ptr::read_unaligned(codes_ptr.add(a_off).cast::<i32>())
+                                    });
+                                    let a1 = _mm256_set1_epi32(unsafe {
+                                        std::ptr::read_unaligned(
+                                            codes_ptr.add(a_off + 32).cast::<i32>(),
+                                        )
+                                    });
+                                    let a2 = _mm256_set1_epi32(unsafe {
+                                        std::ptr::read_unaligned(
+                                            codes_ptr.add(a_off + 64).cast::<i32>(),
+                                        )
+                                    });
+                                    let a3 = _mm256_set1_epi32(unsafe {
+                                        std::ptr::read_unaligned(
+                                            codes_ptr.add(a_off + 96).cast::<i32>(),
+                                        )
+                                    });
+                                    d0[r] = $dpbusd(d0[r], q0, a0);
+                                    d1[r] = $dpbusd(d1[r], q1, a1);
+                                    d2[r] = $dpbusd(d2[r], q2, a2);
+                                    d3[r] = $dpbusd(d3[r], q3, a3);
+                                }
+                            }
+                            let sb0 = 8 * half + g;
+                            let sb1 = 8 * half + 2 + g;
+                            let sb2 = 8 * half + 4 + g;
+                            let sb3 = 8 * half + 6 + g;
+                            let sc0 = _mm256_cvtepi8_epi32(unsafe {
+                                _mm_loadl_epi64(scales_ptr.add(8 * sb0).cast())
+                            });
+                            let sc1 = _mm256_cvtepi8_epi32(unsafe {
+                                _mm_loadl_epi64(scales_ptr.add(8 * sb1).cast())
+                            });
+                            let sc2 = _mm256_cvtepi8_epi32(unsafe {
+                                _mm_loadl_epi64(scales_ptr.add(8 * sb2).cast())
+                            });
+                            let sc3 = _mm256_cvtepi8_epi32(unsafe {
+                                _mm_loadl_epi64(scales_ptr.add(8 * sb3).cast())
+                            });
+                            for r in 0..M {
+                                let act =
+                                    &activations[r][a_off_block..a_off_block + ACTIVATION_BYTES];
+                                let s0 = _mm256_mullo_epi32(
+                                    _mm256_sub_epi32(
+                                        d0[r],
+                                        _mm256_set1_epi32(act_bsum(act, sb0) << 5),
+                                    ),
+                                    sc0,
+                                );
+                                let s1 = _mm256_mullo_epi32(
+                                    _mm256_sub_epi32(
+                                        d1[r],
+                                        _mm256_set1_epi32(act_bsum(act, sb1) << 5),
+                                    ),
+                                    sc1,
+                                );
+                                let s2 = _mm256_mullo_epi32(
+                                    _mm256_sub_epi32(
+                                        d2[r],
+                                        _mm256_set1_epi32(act_bsum(act, sb2) << 5),
+                                    ),
+                                    sc2,
+                                );
+                                let s3 = _mm256_mullo_epi32(
+                                    _mm256_sub_epi32(
+                                        d3[r],
+                                        _mm256_set1_epi32(act_bsum(act, sb3) << 5),
+                                    ),
+                                    sc3,
+                                );
+                                scaled[r] = _mm256_add_epi32(
+                                    scaled[r],
+                                    _mm256_add_epi32(
+                                        _mm256_add_epi32(s0, s1),
+                                        _mm256_add_epi32(s2, s3),
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    for r in 0..M {
+                        let act = &activations[r][a_off_block..a_off_block + ACTIVATION_BYTES];
+                        let d = _mm256_mul_ps(_mm256_set1_ps(act_scale(act)), w_d);
+                        sums[r] =
+                            _mm256_add_ps(sums[r], _mm256_mul_ps(d, _mm256_cvtepi32_ps(scaled[r])));
+                    }
+                }
+                let mut out = [[0.0f32; ROWS8]; M];
+                for r in 0..M {
+                    unsafe { _mm256_storeu_ps(out[r].as_mut_ptr(), sums[r]) };
+                }
+                out
+            }
+
+            #[target_feature(enable = $features)]
+            pub(super) unsafe fn $fn_m1(group: &[u8], activations: &[u8]) -> [f32; ROWS8] {
+                unsafe { $fn_gemm::<1>(group, [activations])[0] }
+            }
+        };
+    }
+
+    define_q6_k_vnni256!(
+        q6_k_rows8_gemm_avx_vnni,
+        q6_k_rows8_dot_avx_vnni,
+        "avx2,avxvnni",
+        _mm256_dpbusd_avx_epi32
+    );
+    #[cfg(test)]
+    define_q6_k_vnni256!(
+        q6_k_rows8_gemm_evex256_test,
+        q6_k_rows8_dot_evex256_test,
+        "avx512vl,avx512vnni,avx2",
+        _mm256_dpbusd_epi32
+    );
 }
 
 #[cfg(target_arch = "x86_64")]
 fn q6_k_rows8_avx512_dispatch(group: &[u8], activations: &[u8]) -> [f32; ROWS8] {
-    // SAFETY: caller verified AVX-512F/BW/VL/VNNI.
+    // SAFETY: caller verified AVX-512F/BW/VL/VNNI + AVX2.
     unsafe { simd::q6_k_rows8_dot_vnni(group, activations) }
 }
 
@@ -749,7 +936,7 @@ fn q6_k_rows16_avx512_dispatch(
     g1: &[u8],
     activations: &[u8],
 ) -> ([f32; ROWS8], [f32; ROWS8]) {
-    // SAFETY: caller verified AVX-512F/BW/VL/VNNI.
+    // SAFETY: caller verified AVX-512F/BW/VL/VNNI + AVX2.
     unsafe { simd::q6_k_rows16_dot_vnni(g0, g1, activations) }
 }
 
@@ -758,7 +945,7 @@ fn q6_k_rows8_gemm4_avx512_dispatch(
     group: &[u8],
     activations: [&[u8]; GEMM_ROWS4],
 ) -> [[f32; ROWS8]; GEMM_ROWS4] {
-    // SAFETY: caller verified AVX-512F/BW/VL/VNNI.
+    // SAFETY: caller verified AVX-512F/BW/VL/VNNI + AVX2.
     unsafe { simd::q6_k_rows8_gemm_vnni::<GEMM_ROWS4>(group, activations) }
 }
 
@@ -767,8 +954,23 @@ fn q6_k_rows8_gemm8_avx512_dispatch(
     group: &[u8],
     activations: [&[u8]; GEMM_ROWS8],
 ) -> [[f32; ROWS8]; GEMM_ROWS8] {
-    // SAFETY: caller verified AVX-512F/BW/VL/VNNI.
+    // SAFETY: caller verified AVX-512F/BW/VL/VNNI + AVX2.
     unsafe { simd::q6_k_rows8_gemm_vnni::<GEMM_ROWS8>(group, activations) }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn q6_k_rows8_avx_vnni_dispatch(group: &[u8], activations: &[u8]) -> [f32; ROWS8] {
+    // SAFETY: caller verified AVX2 + AVX-VNNI.
+    unsafe { simd::q6_k_rows8_dot_avx_vnni(group, activations) }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn q6_k_rows8_gemm4_avx_vnni_dispatch(
+    group: &[u8],
+    activations: [&[u8]; GEMM_ROWS4],
+) -> [[f32; ROWS8]; GEMM_ROWS4] {
+    // SAFETY: caller verified AVX2 + AVX-VNNI.
+    unsafe { simd::q6_k_rows8_gemm_avx_vnni::<GEMM_ROWS4>(group, activations) }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -786,6 +988,14 @@ fn select_kernels() -> Rows8Kernels {
                 rows16: Some(q6_k_rows16_avx512_dispatch),
                 gemm4: Some(q6_k_rows8_gemm4_avx512_dispatch),
                 gemm8: Some(q6_k_rows8_gemm8_avx512_dispatch),
+            };
+        }
+        if rows8_common::has_avx_vnni() {
+            return Rows8Kernels {
+                rows8: q6_k_rows8_avx_vnni_dispatch,
+                rows16: None,
+                gemm4: Some(q6_k_rows8_gemm4_avx_vnni_dispatch),
+                gemm8: None,
             };
         }
         if rows8_common::has_avx2() {
@@ -913,6 +1123,54 @@ mod tests {
                         "Q6_K rows8 rows={rows} r={r} f={f}"
                     );
                 }
+            }
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let group_stride = blocks * Q6_K_ROWS8_BYTES;
+            let mut acts = vec![0u8; GEMM_ROWS4 * act_stride];
+            for r in 0..GEMM_ROWS4 {
+                let row_in: Vec<f32> = (0..k)
+                    .map(|i| (((i * 31 + r * 17) % 113) as f32 - 56.0) * 0.03)
+                    .collect();
+                quantize_row(r, &row_in, &mut acts[r * act_stride..][..act_stride]).unwrap();
+            }
+            let a_refs: [&[u8]; GEMM_ROWS4] =
+                std::array::from_fn(|r| &acts[r * act_stride..(r + 1) * act_stride]);
+            let g0 = &r8[..group_stride];
+            let check = |m1: [f32; ROWS8], m4: [[f32; ROWS8]; GEMM_ROWS4], label: &str| {
+                for r in 0..GEMM_ROWS4 {
+                    let want = q6_k_rows8_scalar(g0, a_refs[r]);
+                    for lane in 0..ROWS8 {
+                        assert_eq!(
+                            m4[r][lane].to_bits(),
+                            want[lane].to_bits(),
+                            "q6_k {label} gemm4 r={r} lane={lane}"
+                        );
+                        if r == 0 {
+                            assert_eq!(
+                                m1[lane].to_bits(),
+                                want[lane].to_bits(),
+                                "q6_k {label} m1 lane={lane}"
+                            );
+                        }
+                    }
+                }
+            };
+            if rows8_common::has_avx_vnni() {
+                check(
+                    unsafe { simd::q6_k_rows8_dot_avx_vnni(g0, a_refs[0]) },
+                    unsafe { simd::q6_k_rows8_gemm_avx_vnni::<GEMM_ROWS4>(g0, a_refs) },
+                    "avx_vnni",
+                );
+            }
+            if rows8_common::has_avx512_vnni() {
+                check(
+                    unsafe { simd::q6_k_rows8_dot_evex256_test(g0, a_refs[0]) },
+                    unsafe { simd::q6_k_rows8_gemm_evex256_test::<GEMM_ROWS4>(g0, a_refs) },
+                    "evex256",
+                );
             }
         }
     }

@@ -280,6 +280,9 @@ fn eval_group_m1(
             if simd::has_avx512_vnni_f16c() {
                 // SAFETY: runtime detected avx512f/bw/vl/vnni + avx2 + f16c.
                 unsafe { simd::rows8_dot_vnni(format, group, activation) }
+            } else if simd::has_avx_vnni_f16c() {
+                // SAFETY: runtime detected avx2 + avxvnni + f16c.
+                unsafe { simd::rows8_dot_avx_vnni(format, group, activation) }
             } else if simd::has_avx2_f16c() {
                 // SAFETY: runtime detected avx2 + f16c.
                 unsafe { simd::rows8_dot_avx2(format, group, activation) }
@@ -308,9 +311,14 @@ fn eval_group_gemm<const M: usize>(
     row_stride: usize,
     group: &[u8],
     activations: [&[u8]; M],
+    use_avx512: bool,
 ) -> Result<[[f32; ROWS8]; M]> {
-    // SAFETY: caller verified `simd::has_avx512_vnni_f16c()`.
-    let mut tile = unsafe { simd::rows8_gemm_vnni::<M>(format, group, activations) };
+    // SAFETY: caller verified `has_avx512_vnni_f16c()` when `use_avx512`, else `has_avx_vnni_f16c()`.
+    let mut tile = if use_avx512 {
+        unsafe { simd::rows8_gemm_vnni::<M>(format, group, activations) }
+    } else {
+        unsafe { simd::rows8_gemm_avx_vnni::<M>(format, group, activations) }
+    };
     for r in 0..M {
         if !tile[r].iter().all(|v| v.is_finite()) {
             tile[r] =
@@ -472,6 +480,8 @@ pub(super) fn strip_rows8(
         |row: usize| &activations[row * activation_stride..(row + 1) * activation_stride];
     #[cfg(target_arch = "x86_64")]
     let use_gemm = simd::has_avx512_vnni_f16c();
+    #[cfg(target_arch = "x86_64")]
+    let use_avx_vnni = !use_gemm && simd::has_avx_vnni_f16c();
 
     #[cfg(target_arch = "x86_64")]
     if rows == 1 && use_gemm {
@@ -558,7 +568,7 @@ pub(super) fn strip_rows8(
                     while row + GEMM_ROWS8 <= row_end {
                         let a8 = std::array::from_fn(|offset| activation(row + offset));
                         let tile = eval_group_gemm::<GEMM_ROWS8>(
-                            format, feature, packed, row_bytes, group, a8,
+                            format, feature, packed, row_bytes, group, a8, true,
                         )?;
                         for (offset, row_dots) in tile.into_iter().enumerate() {
                             for (lane, val) in row_dots.into_iter().enumerate() {
@@ -570,7 +580,20 @@ pub(super) fn strip_rows8(
                     while row + GEMM_ROWS4 <= row_end {
                         let a4 = std::array::from_fn(|offset| activation(row + offset));
                         let tile = eval_group_gemm::<GEMM_ROWS4>(
-                            format, feature, packed, row_bytes, group, a4,
+                            format, feature, packed, row_bytes, group, a4, true,
+                        )?;
+                        for (offset, row_dots) in tile.into_iter().enumerate() {
+                            for (lane, val) in row_dots.into_iter().enumerate() {
+                                emit(row + offset, feature + lane, val);
+                            }
+                        }
+                        row += GEMM_ROWS4;
+                    }
+                } else if use_avx_vnni {
+                    while row + GEMM_ROWS4 <= row_end {
+                        let a4 = std::array::from_fn(|offset| activation(row + offset));
+                        let tile = eval_group_gemm::<GEMM_ROWS4>(
+                            format, feature, packed, row_bytes, group, a4, false,
                         )?;
                         for (offset, row_dots) in tile.into_iter().enumerate() {
                             for (lane, val) in row_dots.into_iter().enumerate() {

@@ -687,3 +687,71 @@ fn q6_k_tile_gemm_m_is_bit_identical_to_scalar() {
         }
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn avx_vnni_q4_k_rows8_rows16_and_gemm4_match_scalar_bit_for_bit() {
+    let run_vex = super::super::rows8_common::has_avx_vnni();
+    let run_evex = super::super::rows8_common::has_avx512_vnni();
+    if !run_vex && !run_evex {
+        return;
+    }
+    let blocks = 3;
+    let k = blocks * QK_K;
+    let n = 16;
+    let packed = weight_blocks(KFormat::Q4K, n * blocks, 0x8001);
+    let mut r8 = vec![0u8; q4_k_rows8_bytes(k, n).unwrap()];
+    repack_q4_k_rows8(&packed, k, n, &mut r8).unwrap();
+    let group_stride = blocks * Q4_K_ROWS8_BYTES;
+    let g0 = &r8[..group_stride];
+    let g1 = &r8[group_stride..2 * group_stride];
+
+    let mut rng = Lcg(0x8002);
+    let act_rows: Vec<Vec<u8>> = (0..GEMM_ROWS)
+        .map(|row| {
+            let xs: Vec<f32> = (0..k).map(|_| rng.unit() * 4.0).collect();
+            let mut out = vec![0u8; blocks * ACTIVATION_BYTES];
+            quantize_row(row, &xs, &mut out).unwrap();
+            out
+        })
+        .collect();
+    let a_refs: [&[u8]; GEMM_ROWS] = std::array::from_fn(|r| act_rows[r].as_slice());
+
+    let want_g1 = q4_k_rows8_scalar(g1, a_refs[0]);
+    let check = |m1: [f32; ROWS8],
+                 r16: ([f32; ROWS8], [f32; ROWS8]),
+                 m4: [[f32; ROWS8]; GEMM_ROWS],
+                 label: &str| {
+        for r in 0..GEMM_ROWS {
+            let want_g0 = q4_k_rows8_scalar(g0, a_refs[r]);
+            for lane in 0..ROWS8 {
+                assert_eq!(
+                    m4[r][lane].to_bits(),
+                    want_g0[lane].to_bits(),
+                    "q4_k {label} gemm4 r={r} lane={lane}"
+                );
+                if r == 0 {
+                    assert_eq!(m1[lane].to_bits(), want_g0[lane].to_bits());
+                    assert_eq!(r16.0[lane].to_bits(), want_g0[lane].to_bits());
+                    assert_eq!(r16.1[lane].to_bits(), want_g1[lane].to_bits());
+                }
+            }
+        }
+    };
+    if run_vex {
+        check(
+            unsafe { avx_vnni::q4_k_rows8(g0, a_refs[0]) },
+            unsafe { avx_vnni::q4_k_rows16(g0, g1, a_refs[0]) },
+            unsafe { avx_vnni::q4_k_rows8_gemm(g0, a_refs) },
+            "avx_vnni",
+        );
+    }
+    if run_evex {
+        check(
+            unsafe { avx_vnni::evex_test::q4_k_rows8(g0, a_refs[0]) },
+            unsafe { avx_vnni::evex_test::q4_k_rows16(g0, g1, a_refs[0]) },
+            unsafe { avx_vnni::evex_test::q4_k_rows8_gemm(g0, a_refs) },
+            "evex256",
+        );
+    }
+}

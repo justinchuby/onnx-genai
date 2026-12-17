@@ -269,3 +269,97 @@ fn avx2_q8_0_rows8_does_not_saturate_at_signed_byte_extremes() {
         assert_eq!(got[row].to_bits(), want.to_bits(), "row={row}");
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn avx_vnni_q8_0_q5_0_q4_0_rows8_and_gemm4_match_scalar_bit_for_bit() {
+    let run_vex = simd::has_avx_vnni_f16c();
+    let run_evex = simd::has_avx512_vnni_f16c();
+    if !run_vex && !run_evex {
+        return;
+    }
+    let k = 128;
+    let n = 16;
+    let blocks = k / QK;
+    for format in [DotFormat::Q8_0, DotFormat::Q5_0, DotFormat::Q4_0] {
+        let row_bytes = blocks * format.bytes();
+        let mut packed = vec![0u8; n * row_bytes];
+        let mut s = 0x3c6e_f372_fe94_f82bu64 ^ (format.bytes() as u64);
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for row in 0..n {
+            for b in 0..blocks {
+                let off = row * row_bytes + b * format.bytes();
+                let d = half::f16::from_f32((((next() % 19) as f32) - 9.0) * 0.015625 + 0.005);
+                packed[off..off + 2].copy_from_slice(&d.to_le_bytes());
+                for byte in &mut packed[off + 2..off + format.bytes()] {
+                    *byte = (next() & 0xff) as u8;
+                }
+            }
+        }
+        // Include `-128` weights + `-128` activations on row 0 block 0 for Q8_0.
+        if matches!(format, DotFormat::Q8_0) {
+            packed[2..34].fill(i8::MIN as u8);
+        }
+        let mut r8 = vec![0u8; rows8_bytes(format, k, n).unwrap()];
+        repack(format, &packed, k, n, &mut r8).unwrap();
+
+        let act_stride = blocks * ACTIVATION_BYTES;
+        let mut acts = vec![0u8; GEMM_ROWS4 * act_stride];
+        for r in 0..GEMM_ROWS4 {
+            for b in 0..blocks {
+                let off = r * act_stride + b * ACTIVATION_BYTES;
+                let d = half::f16::from_f32(0.02 * (r as f32 + 1.0));
+                acts[off..off + 2].copy_from_slice(&d.to_le_bytes());
+                for byte in &mut acts[off + 2..off + ACTIVATION_BYTES] {
+                    *byte = if r == 0 && b == 0 {
+                        i8::MIN as u8
+                    } else {
+                        ((next() % 255) as i32 - 127) as i8 as u8
+                    };
+                }
+            }
+        }
+        let a_refs: [&[u8]; GEMM_ROWS4] =
+            std::array::from_fn(|r| &acts[r * act_stride..(r + 1) * act_stride]);
+        let group_stride = blocks * group_block_bytes(format);
+        let g0 = &r8[..group_stride];
+        let check = |m1: [f32; ROWS8], m4: [[f32; ROWS8]; GEMM_ROWS4], label: &str| {
+            for r in 0..GEMM_ROWS4 {
+                let want = rows8_dot_scalar(format, g0, a_refs[r]);
+                for lane in 0..ROWS8 {
+                    assert_eq!(
+                        m4[r][lane].to_bits(),
+                        want[lane].to_bits(),
+                        "{format:?} {label} gemm4 r={r} lane={lane}"
+                    );
+                    if r == 0 {
+                        assert_eq!(
+                            m1[lane].to_bits(),
+                            want[lane].to_bits(),
+                            "{format:?} {label} m1 lane={lane}"
+                        );
+                    }
+                }
+            }
+        };
+        if run_vex {
+            check(
+                unsafe { simd::rows8_dot_avx_vnni(format, g0, a_refs[0]) },
+                unsafe { simd::rows8_gemm_avx_vnni::<GEMM_ROWS4>(format, g0, a_refs) },
+                "avx_vnni",
+            );
+        }
+        if run_evex {
+            check(
+                unsafe { simd::rows8_dot_evex256_test(format, g0, a_refs[0]) },
+                unsafe { simd::rows8_gemm_evex256_test::<GEMM_ROWS4>(format, g0, a_refs) },
+                "evex256",
+            );
+        }
+    }
+}
