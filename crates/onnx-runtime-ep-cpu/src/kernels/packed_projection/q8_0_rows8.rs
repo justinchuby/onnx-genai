@@ -145,6 +145,9 @@ pub(super) fn repack(
             target.len()
         )));
     }
+    if blocks == 0 {
+        return Ok(());
+    }
     let row_stride = blocks * format.bytes();
     let num_groups = n / ROWS8;
     let group_stride = blocks * group_block_bytes(format);
@@ -152,22 +155,10 @@ pub(super) fn repack(
         && crate::kernels::decoded_projection::active_projection_pool_width() > 1
         && !crate::kernels::decoded_projection::in_explicit_rayon_pool()
     {
-        #[derive(Clone, Copy)]
-        struct SendMutU8(*mut u8);
-        // SAFETY: each group writes strictly disjoint `[g * group_stride..(g + 1) * group_stride]`.
-        unsafe impl Send for SendMutU8 {}
-        unsafe impl Sync for SendMutU8 {}
-
-        let dst_base = SendMutU8(target.as_mut_ptr());
         let grain = (num_groups / 32).max(1);
-        crate::task_runtime::for_each_range(num_groups, grain, |start, end| {
-            let p = dst_base;
-            for g in start..end {
-                // SAFETY: `g < num_groups` and ranges are disjoint across tasks.
-                let group_out = unsafe {
-                    std::slice::from_raw_parts_mut(p.0.add(g * group_stride), group_stride)
-                };
-                repack_one_group(format, packed, row_stride, g, group_out);
+        crate::task_runtime::chunk_runs_mut(target, group_stride, grain, |g_start, out_run| {
+            for (offset, group_out) in out_run.chunks_exact_mut(group_stride).enumerate() {
+                repack_one_group(format, packed, row_stride, g_start + offset, group_out);
             }
         });
     } else {

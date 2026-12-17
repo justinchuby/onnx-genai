@@ -126,19 +126,13 @@ pub(super) fn repack_q5_k_rows8(
     let row_stride = blocks * Q5_K_BYTES;
     let group_bytes = blocks * Q5_K_ROWS8_BYTES;
     let groups = n / ROWS8;
-    #[cfg(not(miri))]
-    if groups >= 16 && !crate::kernels::decoded_projection::in_explicit_rayon_pool() {
-        let target_addr = target.as_mut_ptr() as usize;
-        crate::task_runtime::for_each_range(groups, 4, |g_start, g_end| {
-            for group_index in g_start..g_end {
-                // SAFETY: disjoint `[group_index * group_bytes .. +group_bytes]` ranges.
-                let group_out = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        (target_addr as *mut u8).add(group_index * group_bytes),
-                        group_bytes,
-                    )
-                };
-                repack_one_group(packed, row_stride, group_index, group_out);
+    if groups >= 16
+        && !crate::kernels::decoded_projection::in_explicit_rayon_pool()
+        && crate::task_runtime::can_parallelize()
+    {
+        crate::task_runtime::chunk_runs_mut(target, group_bytes, 4, |g_start, out_run| {
+            for (offset, group_out) in out_run.chunks_exact_mut(group_bytes).enumerate() {
+                repack_one_group(packed, row_stride, g_start + offset, group_out);
             }
         });
         return Ok(());

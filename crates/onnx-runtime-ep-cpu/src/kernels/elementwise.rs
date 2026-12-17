@@ -588,7 +588,6 @@ fn binary_contiguous_typed<T: NumericElem>(
     // DRAM-bound binary ops saturate multi-channel memory bandwidth instead of
     // stalling on one core. Each `[start..end)` sub-range reads `lhs[i], rhs[i]`
     // and writes `out[i]` strictly disjointly (safe even under exact-start alias).
-    #[cfg(not(miri))]
     {
         const PARALLEL_THRESHOLD: usize = 65_536;
         const MIN_GRAIN: usize = 16_384;
@@ -596,18 +595,20 @@ fn binary_contiguous_typed<T: NumericElem>(
             && std::mem::size_of::<T>() == std::mem::size_of::<f32>()
             && output.dtype == DataType::Float32
             && !crate::kernels::decoded_projection::in_explicit_rayon_pool()
+            && crate::task_runtime::can_parallelize()
+            && crate::task_runtime::caller_has_standard_fp_mode()
         {
-            let lhs_addr = inputs[0].data_ptr::<f32>() as usize;
-            let rhs_addr = inputs[1].data_ptr::<f32>() as usize;
-            let out_addr = output.data_ptr_mut::<f32>() as usize;
+            let lhs_base = crate::strided::SyncConstPtr(inputs[0].data_ptr::<f32>());
+            let rhs_base = crate::strided::SyncConstPtr(inputs[1].data_ptr::<f32>());
+            let out_base = crate::strided::SyncMutPtr(output.data_ptr_mut::<f32>());
             crate::task_runtime::for_each_range(n, MIN_GRAIN, |start, end| {
                 let len = end - start;
                 // SAFETY: caller verified forward dense aligned Host Float32
                 // buffers of `n` elements and any aliasing is exact-start
                 // (`ptr == out_ptr`), so disjoint `[start..end)` ranges never race.
-                let lhs_p = unsafe { (lhs_addr as *const f32).add(start) };
-                let rhs_p = unsafe { (rhs_addr as *const f32).add(start) };
-                let out_p = unsafe { (out_addr as *mut f32).add(start) };
+                let lhs_p = unsafe { lhs_base.as_ptr().add(start) };
+                let rhs_p = unsafe { rhs_base.as_ptr().add(start) };
+                let out_p = unsafe { out_base.as_ptr().add(start) };
                 if exact_alias {
                     match op {
                         BinOp::Sum => {

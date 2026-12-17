@@ -177,26 +177,28 @@ pub(crate) fn gemv_half_kn(
     };
 
     let work = weights;
-    if work < PARALLEL_MIN_WORK || rayon::current_num_threads() <= 1 {
-        for (tile, acc) in out.chunks_mut(STRIPE).enumerate() {
-            stripe(tile * STRIPE, acc);
+    if work >= PARALLEL_MIN_WORK && crate::task_runtime::caller_has_standard_fp_mode() {
+        if crate::kernels::decoded_projection::in_explicit_rayon_pool() {
+            if rayon::current_num_threads() > 1 {
+                use rayon::prelude::*;
+                out.par_chunks_mut(STRIPE)
+                    .enumerate()
+                    .for_each(|(tile, acc)| {
+                        stripe(tile * STRIPE, acc);
+                    });
+                return;
+            }
+        } else if crate::task_runtime::can_parallelize() {
+            crate::task_runtime::chunk_runs_mut(out, TILE, 1, |tile_start, acc| {
+                stripe(tile_start * TILE, acc);
+            });
+            return;
         }
-        return;
     }
 
-    if let Some(spmd) = crate::decode_spmd::pools() {
-        spmd.dispatch_output_rows_indexed(out, TILE, &|_worker, j0, acc| {
-            stripe(j0, acc);
-        });
-        return;
+    for (tile, acc) in out.chunks_mut(STRIPE).enumerate() {
+        stripe(tile * STRIPE, acc);
     }
-
-    use rayon::prelude::*;
-    out.par_chunks_mut(STRIPE)
-        .enumerate()
-        .for_each(|(tile, acc)| {
-            stripe(tile * STRIPE, acc);
-        });
 }
 
 /// Reference stripe: `acc[j] = sum_p a[p] * b[p * n + j0 + j]`.
@@ -371,39 +373,30 @@ pub(crate) fn gemv_half_nk_uninit(
         }
     };
 
-    #[cfg(miri)]
-    {
-        for (tile, acc) in out.chunks_mut(ROW_STRIPE).enumerate() {
-            rows(tile * ROW_STRIPE, acc);
+    if weights >= PARALLEL_MIN_WORK && crate::task_runtime::caller_has_standard_fp_mode() {
+        if crate::kernels::decoded_projection::in_explicit_rayon_pool() {
+            if rayon::current_num_threads() > 1 {
+                use rayon::prelude::*;
+                let stripe = n
+                    .div_ceil(rayon::current_num_threads().max(1) * 4)
+                    .clamp(ROW_STRIPE, 128);
+                out.par_chunks_mut(stripe)
+                    .enumerate()
+                    .for_each(|(tile, acc)| {
+                        rows(tile * stripe, acc);
+                    });
+                return;
+            }
+        } else if crate::task_runtime::can_parallelize() {
+            crate::task_runtime::chunk_runs_mut(out, 4, 1, |chunk_start, acc| {
+                rows(chunk_start * 4, acc);
+            });
+            return;
         }
-        return;
     }
 
-    #[cfg(not(miri))]
-    {
-        if weights < PARALLEL_MIN_WORK || rayon::current_num_threads() <= 1 {
-            for (tile, acc) in out.chunks_mut(ROW_STRIPE).enumerate() {
-                rows(tile * ROW_STRIPE, acc);
-            }
-            return;
-        }
-
-        if let Some(spmd) = crate::decode_spmd::pools() {
-            spmd.dispatch_output_rows_indexed(out, 4, &|_worker, j0, acc| {
-                rows(j0, acc);
-            });
-            return;
-        }
-
-        use rayon::prelude::*;
-        let stripe = n
-            .div_ceil(rayon::current_num_threads().max(1) * 4)
-            .clamp(ROW_STRIPE, 128);
-        out.par_chunks_mut(stripe)
-            .enumerate()
-            .for_each(|(tile, acc)| {
-                rows(tile * stripe, acc);
-            });
+    for (tile, acc) in out.chunks_mut(ROW_STRIPE).enumerate() {
+        rows(tile * ROW_STRIPE, acc);
     }
 }
 

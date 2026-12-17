@@ -119,10 +119,35 @@ pub(crate) fn row_strided_layout(
 #[derive(Clone, Copy)]
 pub(crate) struct SyncConstPtr<T>(pub(crate) *const T);
 
+impl<T> SyncConstPtr<T> {
+    #[inline(always)]
+    pub(crate) fn as_ptr(&self) -> *const T {
+        self.0
+    }
+}
+
 // SAFETY: Callers guarantee the pointed-to rows remain live and immutable for
 // the duration of the synchronous parallel scope.
 unsafe impl<T> Send for SyncConstPtr<T> {}
 unsafe impl<T> Sync for SyncConstPtr<T> {}
+
+/// Provenance-preserving `Send + Sync` wrapper around a mutable raw pointer
+/// for scoped parallel kernels whose workers write strictly disjoint index
+/// ranges across two synchronized outputs or exact-alias buffers.
+#[derive(Clone, Copy)]
+pub(crate) struct SyncMutPtr<T>(pub(crate) *mut T);
+
+impl<T> SyncMutPtr<T> {
+    #[inline(always)]
+    pub(crate) fn as_ptr(&self) -> *mut T {
+        self.0
+    }
+}
+
+// SAFETY: Callers guarantee the pointed-to buffer remains live for the
+// synchronous parallel scope and workers access strictly disjoint elements.
+unsafe impl<T> Send for SyncMutPtr<T> {}
+unsafe impl<T> Sync for SyncMutPtr<T> {}
 
 /// Verify that every byte a view of `shape`/`strides`/`byte_offset` can address
 /// falls within `[0, buffer_len)` for an element size of `esize` bytes.
