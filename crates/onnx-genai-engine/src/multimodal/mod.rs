@@ -442,14 +442,25 @@ pub fn tokenizer_asset(
 }
 
 /// Inspect only the sealed in-memory component and preprocessing contracts.
-/// Never discover sibling metadata/tokenizers beside an imported GGUF source.
+/// Never discover sibling metadata/tokenizers/transcription configs beside an imported GGUF source.
 pub fn build_from_prepared(
     prepared: &crate::PreparedModel,
 ) -> anyhow::Result<Option<MultimodalSpecs>> {
     let Some(directory) = prepared.pipeline_directory() else {
         return Ok(None);
     };
-    let mut specs = build(directory)?;
+    if let Some(metadata) = directory.metadata.as_ref()
+        && onnx_genai_metadata::transcription::transcription_contract(metadata)
+            .map_err(anyhow::Error::msg)?
+            .is_some()
+    {
+        return Ok(None);
+    }
+    let mut specs = derive_specs(
+        &directory.spec.workflow,
+        directory.preprocessing.as_ref(),
+        image_placeholder_token_id(directory.metadata.as_ref()),
+    )?;
     if let Some(contract) = prepared.image_input_contract() {
         let vision = specs
             .vision
@@ -462,6 +473,12 @@ pub fn build_from_prepared(
             vision.binding.input()
         );
         vision.structured_span = Some(contract);
+    }
+    // Sealed prepared audio companions require an explicit `audio.insert_at` boundary
+    // (bound via `Engine::audio_request` / `Engine::multimodal_request`); omit the
+    // single-tensor encoded-audio server route until structured audio spans are wired there.
+    if prepared.has_prepared_audio_span() {
+        specs.audio = None;
     }
     Ok((!specs.is_empty()).then_some(specs))
 }

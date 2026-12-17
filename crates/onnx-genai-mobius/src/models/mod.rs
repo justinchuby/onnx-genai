@@ -1,5 +1,6 @@
 //! Shared model topologies selected by explicit input frontends.
 pub mod audio_codec;
+pub mod audio_mmproj;
 pub mod causal_audio;
 mod causal_stack;
 pub mod clip;

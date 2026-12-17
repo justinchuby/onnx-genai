@@ -10,7 +10,17 @@ use onnx_runtime_ir::{Attribute, DataType, TensorData};
 #[derive(Clone, Copy)]
 pub enum SequenceAssembly {
     Tokens,
-    InsertFeatures { rows: usize },
+    InsertFeatures {
+        rows: usize,
+    },
+    /// Splice all runtime rows of `features` (`[N, hidden]`) on `iteration == 0`
+    /// and zero rows on subsequent decode steps. Supports variable-resolution
+    /// vision projectors, merged patches, multi-image batches, and variable-length audio.
+    InsertDynamicFeatures,
+    /// Splice two independent runtime feature spans (`features` at `insert_at`
+    /// and `secondary_features` at `secondary_insert_at`, both indexed against
+    /// the original `token_ids`) on `iteration == 0` for combined vision+audio sidecars.
+    InsertTwoDynamicFeatures,
 }
 #[derive(Clone)]
 pub struct TokenEmbedding {
@@ -48,7 +58,7 @@ pub struct SpliceInputs {
 }
 #[derive(Clone)]
 pub struct FeatureSplice {
-    rows: i64,
+    rows: Option<i64>,
 }
 impl FeatureSplice {
     pub fn new(rows: usize) -> Result<Self> {
@@ -60,7 +70,11 @@ impl FeatureSplice {
                 "feature span row count must be positive".into(),
             ));
         }
-        Ok(Self { rows })
+        Ok(Self { rows: Some(rows) })
+    }
+
+    pub fn dynamic() -> Self {
+        Self { rows: None }
     }
 }
 impl Module for FeatureSplice {
@@ -86,11 +100,12 @@ impl Module for FeatureSplice {
             ],
             &[],
         )?;
+        let max_rows = self.rows.unwrap_or(i64::MAX);
         let count = op.onnx(
             "Where",
             &[
                 Input::Value(&first),
-                Input::Ints(&[self.rows]),
+                Input::Ints(&[max_rows]),
                 Input::Ints(&[0]),
             ],
             &[],
@@ -189,6 +204,7 @@ pub struct EmbeddingInputs {
     pub token_ids: Value,
     pub position_offset: Value,
     pub span: Option<FeatureSpan>,
+    pub secondary_span: Option<FeatureSpan>,
 }
 pub struct EmbeddingValues {
     pub embeddings: Value,
@@ -199,15 +215,23 @@ pub struct EmbeddingValues {
 pub struct EmbeddingAssembler {
     pub lookup: TokenEmbedding,
     pub splice: Option<FeatureSplice>,
+    pub secondary_splice: Option<FeatureSplice>,
 }
 impl EmbeddingAssembler {
     pub fn new(table: Parameter, assembly: SequenceAssembly) -> Result<Self> {
+        let (splice, secondary_splice) = match assembly {
+            SequenceAssembly::Tokens => (None, None),
+            SequenceAssembly::InsertFeatures { rows } => (Some(FeatureSplice::new(rows)?), None),
+            SequenceAssembly::InsertDynamicFeatures => (Some(FeatureSplice::dynamic()), None),
+            SequenceAssembly::InsertTwoDynamicFeatures => (
+                Some(FeatureSplice::dynamic()),
+                Some(FeatureSplice::dynamic()),
+            ),
+        };
         Ok(Self {
             lookup: TokenEmbedding::new(table)?,
-            splice: match assembly {
-                SequenceAssembly::Tokens => None,
-                SequenceAssembly::InsertFeatures { rows } => Some(FeatureSplice::new(rows)?),
-            },
+            splice,
+            secondary_splice,
         })
     }
 }
@@ -222,13 +246,78 @@ impl Module for EmbeddingAssembler {
             op.type_info(&span.insert_at)?;
             op.type_info(&span.iteration)?;
         }
+        if let Some(span) = &input.secondary_span {
+            op.type_info(&span.features)?;
+            op.type_info(&span.insert_at)?;
+            op.type_info(&span.iteration)?;
+        }
 
-        if self.splice.is_some() != input.span.is_some() {
-            return Err(MobiusError::InvalidArgument("embedding module's feature span inputs disagree with its resolved assembly contract".into()));
+        if self.splice.is_some() != input.span.is_some()
+            || self.secondary_splice.is_some() != input.secondary_span.is_some()
+        {
+            return Err(MobiusError::InvalidArgument(
+                "embedding module's feature span inputs disagree with its resolved assembly contract"
+                    .into(),
+            ));
         }
         let embeddings = self.lookup.forward(op, input.token_ids)?;
-        let embeddings = match (&self.splice, input.span) {
-            (Some(splice), Some(span)) => splice.forward(op, SpliceInputs { embeddings, span })?,
+        let (embeddings, first_insert_and_rows) = match (&self.splice, input.span) {
+            (Some(splice), Some(span)) => {
+                let f_shape = op.shape(&span.features)?;
+                let f_rows = op.onnx(
+                    "Slice",
+                    &[
+                        Input::Value(&f_shape),
+                        Input::Ints(&[0]),
+                        Input::Ints(&[1]),
+                        Input::Ints(&[0]),
+                    ],
+                    &[],
+                )?;
+                let first_iter = op.onnx(
+                    "Equal",
+                    &[Input::Value(&span.iteration), Input::I64(0)],
+                    &[],
+                )?;
+                let inserted_rows = op.onnx(
+                    "Where",
+                    &[
+                        Input::Value(&first_iter),
+                        Input::Value(&f_rows),
+                        Input::Ints(&[0]),
+                    ],
+                    &[],
+                )?;
+                let insert_at_copy = span.insert_at.clone();
+                let out = splice.forward(op, SpliceInputs { embeddings, span })?;
+                (out, Some((insert_at_copy, inserted_rows)))
+            }
+            (None, None) => (embeddings, None),
+            _ => unreachable!("assembly contract checked"),
+        };
+        let embeddings = match (&self.secondary_splice, input.secondary_span) {
+            (Some(splice), Some(mut span)) => {
+                if let Some((first_at, first_rows)) = first_insert_and_rows {
+                    // Both `insert_at` and `secondary_insert_at` are indexed against the original
+                    // token sequence; shift secondary right by `first_rows` when at or after `first_at`.
+                    let shift = op.onnx(
+                        "GreaterOrEqual",
+                        &[Input::Value(&span.insert_at), Input::Value(&first_at)],
+                        &[],
+                    )?;
+                    let shifted = op.add(&span.insert_at, &first_rows)?;
+                    span.insert_at = op.onnx(
+                        "Where",
+                        &[
+                            Input::Value(&shift),
+                            Input::Value(&shifted),
+                            Input::Value(&span.insert_at),
+                        ],
+                        &[],
+                    )?;
+                }
+                splice.forward(op, SpliceInputs { embeddings, span })?
+            }
             (None, None) => embeddings,
             _ => unreachable!("assembly contract checked"),
         };
@@ -257,16 +346,32 @@ impl EmbeddingTask {
         // public ABI to a rank-zero value for the reusable Range computation.
         let offset = graph.input("position_offset", DataType::Int64, vec![1.into()])?;
         let offset = graph.ops().reshape_to(&offset, &[])?;
+        let iteration = if module.splice.is_some() || module.secondary_splice.is_some() {
+            Some(graph.input("iteration", DataType::Int64, vec![1.into()])?)
+        } else {
+            None
+        };
+        let hidden = module.lookup.table.binding().logical_shape[1];
         let span = if module.splice.is_some() {
             let rows = graph.symbol("source_features")?;
             Some(FeatureSpan {
-                features: graph.input(
-                    "features",
-                    DataType::Float32,
-                    vec![rows, module.lookup.table.binding().logical_shape[1].into()],
-                )?,
+                features: graph.input("features", DataType::Float32, vec![rows, hidden.into()])?,
                 insert_at: graph.input("insert_at", DataType::Int64, vec![1.into()])?,
-                iteration: graph.input("iteration", DataType::Int64, vec![1.into()])?,
+                iteration: iteration.clone().expect("iteration declared"),
+            })
+        } else {
+            None
+        };
+        let secondary_span = if module.secondary_splice.is_some() {
+            let rows = graph.symbol("secondary_source_features")?;
+            Some(FeatureSpan {
+                features: graph.input(
+                    "secondary_features",
+                    DataType::Float32,
+                    vec![rows, hidden.into()],
+                )?,
+                insert_at: graph.input("secondary_insert_at", DataType::Int64, vec![1.into()])?,
+                iteration: iteration.expect("iteration declared"),
             })
         } else {
             None
@@ -277,6 +382,7 @@ impl EmbeddingTask {
                 token_ids: ids,
                 position_offset: offset,
                 span,
+                secondary_span,
             },
         )?;
         graph.output("inputs_embeds", &outputs.embeddings)?;
