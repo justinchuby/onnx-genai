@@ -47,6 +47,9 @@ pub const CPU_OPERATOR_CATALOG: &[OperatorCatalogEntry] = &[
     entry("", "Gather", 1, OPS_CORE),
     entry("", "Identity", 1, OPS_CORE),
     entry("", "MatMul", 1, OPS_CORE),
+    entry("", "RNN", 14, OPS_CORE),
+    entry("", "GRU", 14, OPS_CORE),
+    entry("", "LSTM", 14, OPS_CORE),
     entry("", "Reshape", 1, OPS_CORE),
     entry("", "Shape", 1, OPS_CORE),
     entry("", "Transpose", 1, OPS_CORE),
@@ -171,6 +174,15 @@ mod tests {
     fn standalone_spatial_transforms_select_cnn_from_opset_one() {
         for op in ["DepthToSpace", "SpaceToDepth"] {
             assert_eq!(find_cpu_operator("", op, 1).unwrap().group, OPS_CNN);
+        }
+    }
+
+    #[test]
+    fn recurrent_ops_select_core_from_opset_14() {
+        for op in ["RNN", "GRU", "LSTM"] {
+            assert!(find_cpu_operator("", op, 13).is_none(), "{op}@13");
+            assert_eq!(find_cpu_operator("", op, 14).unwrap().group, OPS_CORE);
+            assert_eq!(find_cpu_operator("", op, 22).unwrap().group, OPS_CORE);
         }
     }
 

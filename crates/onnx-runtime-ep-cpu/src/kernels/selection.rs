@@ -704,21 +704,105 @@ impl Kernel for TopKKernel {
         }
         let inner = numel(&inputs[0].shape[axis + 1..]);
         let outer = numel(&inputs[0].shape[..axis]);
-        let indices = if inputs[0].dtype == DataType::Int32 {
-            let x = to_dense::<i32>(&inputs[0])?;
-            let (values, indices) = select_top_k(&x, outer, width, inner, k, |a, b, ia, ib| {
-                let order = if self.largest { b.cmp(&a) } else { a.cmp(&b) };
-                order.then_with(|| ia.cmp(&ib))
-            });
-            write_dense(&mut outputs[0], &values)?;
-            indices
-        } else {
-            let x = to_dense_f32_widen("TopK", &inputs[0])?;
-            let (values, indices) = select_top_k(&x, outer, width, inner, k, |a, b, ia, ib| {
-                topk_order(a, b, ia, ib, self.largest)
-            });
-            write_dense_f32_narrow("TopK", &mut outputs[0], &values)?;
-            indices
+        let indices = match inputs[0].dtype {
+            DataType::Int8 => topk_ord::<i8>(
+                &inputs[0],
+                &mut outputs[0],
+                outer,
+                width,
+                inner,
+                k,
+                self.largest,
+            )?,
+            DataType::Int16 => topk_ord::<i16>(
+                &inputs[0],
+                &mut outputs[0],
+                outer,
+                width,
+                inner,
+                k,
+                self.largest,
+            )?,
+            DataType::Int32 => topk_ord::<i32>(
+                &inputs[0],
+                &mut outputs[0],
+                outer,
+                width,
+                inner,
+                k,
+                self.largest,
+            )?,
+            DataType::Int64 => topk_ord::<i64>(
+                &inputs[0],
+                &mut outputs[0],
+                outer,
+                width,
+                inner,
+                k,
+                self.largest,
+            )?,
+            DataType::Uint8 => topk_ord::<u8>(
+                &inputs[0],
+                &mut outputs[0],
+                outer,
+                width,
+                inner,
+                k,
+                self.largest,
+            )?,
+            DataType::Uint16 => topk_ord::<u16>(
+                &inputs[0],
+                &mut outputs[0],
+                outer,
+                width,
+                inner,
+                k,
+                self.largest,
+            )?,
+            DataType::Uint32 => topk_ord::<u32>(
+                &inputs[0],
+                &mut outputs[0],
+                outer,
+                width,
+                inner,
+                k,
+                self.largest,
+            )?,
+            DataType::Uint64 => topk_ord::<u64>(
+                &inputs[0],
+                &mut outputs[0],
+                outer,
+                width,
+                inner,
+                k,
+                self.largest,
+            )?,
+            DataType::Float64 => {
+                let x = to_dense::<f64>(&inputs[0])?;
+                let (values, indices) = select_top_k(&x, outer, width, inner, k, |a, b, ia, ib| {
+                    let order = if self.largest {
+                        b.total_cmp(&a)
+                    } else {
+                        a.total_cmp(&b)
+                    };
+                    order.then_with(|| ia.cmp(&ib))
+                });
+                write_dense(&mut outputs[0], &values)?;
+                indices
+            }
+            DataType::Float32 | DataType::Float16 | DataType::BFloat16 => {
+                let x = to_dense_f32_widen("TopK", &inputs[0])?;
+                let (values, indices) = select_top_k(&x, outer, width, inner, k, |a, b, ia, ib| {
+                    topk_order(a, b, ia, ib, self.largest)
+                });
+                write_dense_f32_narrow("TopK", &mut outputs[0], &values)?;
+                indices
+            }
+            other => {
+                return Err(EpError::KernelFailed(format!(
+                    "TopK: unsupported input dtype {other:?}; expected a floating-point or integer tensor"
+                )));
+            }
         };
         write_dense_bytes(
             &mut outputs[1],
@@ -731,6 +815,24 @@ impl Kernel for TopKKernel {
     fn supports_strided_input(&self, _: usize) -> bool {
         true
     }
+}
+
+fn topk_ord<T: NumericElem + Ord + Default>(
+    input: &TensorView,
+    output: &mut TensorMut,
+    outer: usize,
+    width: usize,
+    inner: usize,
+    k: usize,
+    largest: bool,
+) -> Result<Vec<i64>> {
+    let x = to_dense::<T>(input)?;
+    let (values, indices) = select_top_k(&x, outer, width, inner, k, |a, b, ia, ib| {
+        let order = if largest { b.cmp(&a) } else { a.cmp(&b) };
+        order.then_with(|| ia.cmp(&ib))
+    });
+    write_dense(output, &values)?;
+    Ok(indices)
 }
 // A non-final selected axis retains its position in the output layout.
 fn select_top_k<T: Copy + Default>(
@@ -1515,6 +1617,151 @@ mod tests {
         )
         .unwrap();
         assert_eq!(indices.to_i64(), [3, 2, 1, 0]);
+    }
+
+    #[test]
+    fn topk_int64_orders_values_beyond_f64_mantissa_with_stable_ties() {
+        let base = 1_i64 << 53;
+        // Both base+1 and base round to the exact same f64/f32; exact i64
+        // ordering must distinguish them and preserve smaller-index ties.
+        let data = [
+            base,
+            base + 1,
+            base + 1,
+            i64::MAX,
+            i64::MIN,
+            i64::MIN + 1,
+            base,
+        ];
+        let input = Owned::i64(&[7], &data);
+        let k = Owned::i64(&[1], &[4]);
+
+        let mut values = Owned::zeros(DataType::Int64, &[4]);
+        let mut indices = Owned::zeros(DataType::Int64, &[4]);
+        TopKKernel {
+            axis: -1,
+            largest: true,
+        }
+        .execute(
+            &[input.view(), k.view()],
+            &mut [values.view_mut(), indices.view_mut()],
+        )
+        .unwrap();
+        assert_eq!(values.to_i64(), [i64::MAX, base + 1, base + 1, base]);
+        assert_eq!(indices.to_i64(), [3, 1, 2, 0]);
+
+        let mut min_values = Owned::zeros(DataType::Int64, &[4]);
+        let mut min_indices = Owned::zeros(DataType::Int64, &[4]);
+        TopKKernel {
+            axis: -1,
+            largest: false,
+        }
+        .execute(
+            &[input.view(), k.view()],
+            &mut [min_values.view_mut(), min_indices.view_mut()],
+        )
+        .unwrap();
+        assert_eq!(min_values.to_i64(), [i64::MIN, i64::MIN + 1, base, base]);
+        assert_eq!(min_indices.to_i64(), [4, 5, 0, 6]);
+    }
+
+    #[test]
+    fn topk_uint64_narrow_ints_and_float64_are_exact() {
+        let k = Owned::i64(&[1], &[2]);
+
+        // Uint64 above 2^53.
+        let u64_vals = [u64::MAX - 2, u64::MAX, u64::MAX - 1, u64::MAX];
+        let u64_in = Owned {
+            bytes: u64_vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            shape: vec![4],
+            strides: vec![1],
+            dtype: DataType::Uint64,
+        };
+        let mut u64_out = Owned::zeros(DataType::Uint64, &[2]);
+        let mut u64_idx = Owned::zeros(DataType::Int64, &[2]);
+        TopKKernel {
+            axis: -1,
+            largest: true,
+        }
+        .execute(
+            &[u64_in.view(), k.view()],
+            &mut [u64_out.view_mut(), u64_idx.view_mut()],
+        )
+        .unwrap();
+        assert_eq!(
+            to_dense::<u64>(&u64_out.view()).unwrap(),
+            [u64::MAX, u64::MAX]
+        );
+        assert_eq!(u64_idx.to_i64(), [1, 3]);
+
+        // Int8 & Uint8 & Int16 & Uint16.
+        let i8_in = Owned {
+            bytes: [-128_i8, 127, 127, -1].map(|v| v as u8).to_vec(),
+            shape: vec![4],
+            strides: vec![1],
+            dtype: DataType::Int8,
+        };
+        let mut i8_out = Owned::zeros(DataType::Int8, &[2]);
+        let mut i8_idx = Owned::zeros(DataType::Int64, &[2]);
+        TopKKernel {
+            axis: -1,
+            largest: false,
+        }
+        .execute(
+            &[i8_in.view(), k.view()],
+            &mut [i8_out.view_mut(), i8_idx.view_mut()],
+        )
+        .unwrap();
+        assert_eq!(to_dense::<i8>(&i8_out.view()).unwrap(), [-128, -1]);
+        assert_eq!(i8_idx.to_i64(), [0, 3]);
+
+        let u16_in = Owned {
+            bytes: [65535_u16, 10, 65534, 65535]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            shape: vec![4],
+            strides: vec![1],
+            dtype: DataType::Uint16,
+        };
+        let mut u16_out = Owned::zeros(DataType::Uint16, &[2]);
+        let mut u16_idx = Owned::zeros(DataType::Int64, &[2]);
+        TopKKernel {
+            axis: -1,
+            largest: true,
+        }
+        .execute(
+            &[u16_in.view(), k.view()],
+            &mut [u16_out.view_mut(), u16_idx.view_mut()],
+        )
+        .unwrap();
+        assert_eq!(to_dense::<u16>(&u16_out.view()).unwrap(), [65535, 65535]);
+        assert_eq!(u16_idx.to_i64(), [0, 3]);
+
+        // Float64 values that collapse in f32 (1e10 + 1.0 == 1e10 in f32).
+        let f64_vals = [1e10_f64, 1e10_f64 + 1.0, 1e10_f64 + 2.0, 1e10_f64 + 1.0];
+        let f64_in = Owned {
+            bytes: f64_vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            shape: vec![4],
+            strides: vec![1],
+            dtype: DataType::Float64,
+        };
+        let mut f64_out = Owned::zeros(DataType::Float64, &[2]);
+        let mut f64_idx = Owned::zeros(DataType::Int64, &[2]);
+        TopKKernel {
+            axis: -1,
+            largest: true,
+        }
+        .execute(
+            &[f64_in.view(), k.view()],
+            &mut [f64_out.view_mut(), f64_idx.view_mut()],
+        )
+        .unwrap();
+        assert_eq!(
+            to_dense::<f64>(&f64_out.view()).unwrap(),
+            [1e10_f64 + 2.0, 1e10_f64 + 1.0]
+        );
+        assert_eq!(f64_idx.to_i64(), [2, 1]);
     }
 
     #[test]

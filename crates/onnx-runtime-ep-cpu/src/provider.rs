@@ -3000,6 +3000,10 @@ mod tests {
                     node.attributes
                         .insert("direction".into(), Attribute::String(b"RIGHT".to_vec()));
                 }
+                "GRU" | "LSTM" => {
+                    node.attributes
+                        .insert("hidden_size".into(), Attribute::Int(2));
+                }
                 "Pack" | "Unpack" => {
                     node.attributes.insert("bits".into(), Attribute::Int(3));
                 }

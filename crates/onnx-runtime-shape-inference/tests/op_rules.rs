@@ -7900,6 +7900,16 @@ fn window_generators_length_dtype_and_since_version() {
             "{op}"
         );
     }
+
+    // HammingWindow opset 29 accepts alpha and beta float attributes.
+    let hamming29 = with_attr(
+        with_attr(node("HammingWindow", 1, 1), "alpha", Attribute::Float(0.54)),
+        "beta",
+        Attribute::Float(0.46),
+    );
+    let out29 = run(&hamming29, vec![i64_scalar(16)], 29);
+    assert_eq!(out_dtype(&out29), DataType::Float32);
+    assert_eq!(out_shape(&out29), vec![c(16)]);
 }
 
 #[test]

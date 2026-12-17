@@ -455,10 +455,15 @@ impl ResizeKernel {
         }
     }
 
-    fn axis_samples(&self, coordinate: f64, size: usize) -> Vec<(usize, f64)> {
+    fn axis_samples(&self, coordinate: f64, size: usize, scale: f64) -> Vec<(usize, f64)> {
         match self.mode {
             Mode::Nearest => vec![(self.nearest_index(coordinate, size), 1.0)],
             Mode::Linear => {
+                if self.antialias && scale < 1.0 {
+                    return self.antialias_samples(coordinate, size, scale, 1.0, |x| {
+                        (1.0 - x.abs()).clamp(0.0, 1.0)
+                    });
+                }
                 let low = coordinate.floor() as i64;
                 let fraction = coordinate - low as f64;
                 if fraction == 0.0 {
@@ -471,6 +476,11 @@ impl ResizeKernel {
                 }
             }
             Mode::Cubic => {
+                if self.antialias && scale < 1.0 {
+                    return self.antialias_samples(coordinate, size, scale, 2.0, |x| {
+                        self.cubic_weight(x)
+                    });
+                }
                 let base = coordinate.floor() as i64;
                 let mut samples = Vec::with_capacity(4);
                 let mut sum = 0.0;
@@ -491,6 +501,126 @@ impl ResizeKernel {
                 samples
             }
         }
+    }
+
+    /// ONNX opset 18+ antialiasing filter (`_linear_coeffs_antialias` /
+    /// `_cubic_coeffs_antialias` in ONNX reference `op_resize.py`).
+    fn antialias_samples(
+        &self,
+        coordinate: f64,
+        size: usize,
+        scale: f64,
+        base_radius: f64,
+        kernel: impl Fn(f64) -> f64,
+    ) -> Vec<(usize, f64)> {
+        let floor = coordinate.floor() as i64;
+        let frac = coordinate - floor as f64;
+        let (ratio, base) = if frac == 0.0 {
+            (1.0, floor - 1)
+        } else {
+            (frac, floor)
+        };
+        let start = (-base_radius / scale).floor() as i64 + 1;
+        let end = 2 - start;
+        let max_index = size as i64 - 1;
+        let mut samples: Vec<(usize, f64)> = Vec::with_capacity((end - start).max(0) as usize);
+        let mut sum = 0.0;
+        for i in start..end {
+            let index = base + i;
+            if self.exclude_outside && (index < 0 || index > max_index) {
+                continue;
+            }
+            let arg = (i as f64 - ratio) * scale;
+            let weight = kernel(arg);
+            if weight == 0.0 {
+                continue;
+            }
+            sum += weight;
+            let clamped = index.clamp(0, max_index) as usize;
+            if let Some(last) = samples.last_mut()
+                && last.0 == clamped
+            {
+                last.1 += weight;
+            } else {
+                samples.push((clamped, weight));
+            }
+        }
+        if sum != 0.0 {
+            for (_, weight) in &mut samples {
+                *weight /= sum;
+            }
+        } else if samples.is_empty() {
+            samples.push((0, 0.0));
+        }
+        samples
+    }
+
+    fn separable_interpolate(
+        input: &[f32],
+        input_shape: &[usize],
+        output_shape: &[usize],
+        sample_maps: &[Vec<Vec<(usize, f64)>>],
+        outside_maps: &[Vec<bool>],
+        extrapolation_value: f32,
+    ) -> Vec<f32> {
+        let rank = input_shape.len();
+        let mut current: Vec<f64> = input.iter().map(|&v| f64::from(v)).collect();
+        let mut shape = input_shape.to_vec();
+
+        for axis in 0..rank {
+            let in_dim = shape[axis];
+            let out_dim = output_shape[axis];
+            let axis_map = &sample_maps[axis];
+            let is_identity = in_dim == out_dim
+                && axis_map.iter().enumerate().all(|(idx, taps)| {
+                    taps.len() == 1 && taps[0].0 == idx && (taps[0].1 - 1.0).abs() == 0.0
+                });
+            if is_identity {
+                continue;
+            }
+            let outer: usize = shape[..axis].iter().product();
+            let inner: usize = shape[axis + 1..].iter().product();
+            let mut next_shape = shape.clone();
+            next_shape[axis] = out_dim;
+            let next_len = outer * out_dim * inner;
+            let mut next = vec![0.0_f64; next_len];
+            for o in 0..outer {
+                let src_base = o * in_dim * inner;
+                let dst_base = o * out_dim * inner;
+                for (out_idx, taps) in axis_map.iter().enumerate() {
+                    let dst_slice = &mut next[dst_base + out_idx * inner..][..inner];
+                    for &(in_idx, weight) in taps {
+                        let src_slice = &current[src_base + in_idx * inner..][..inner];
+                        for (dst, &src) in dst_slice.iter_mut().zip(src_slice) {
+                            *dst += src * weight;
+                        }
+                    }
+                }
+            }
+            current = next;
+            shape = next_shape;
+        }
+
+        let has_outside = outside_maps
+            .iter()
+            .any(|axis_out| axis_out.iter().any(|&v| v));
+        if !has_outside {
+            return current.into_iter().map(|v| v as f32).collect();
+        }
+        let mut output = Vec::with_capacity(current.len());
+        let mut output_index = vec![0usize; rank];
+        for (linear_index, &val) in current.iter().enumerate() {
+            let outside = (0..rank).any(|axis| outside_maps[axis][output_index[axis]]);
+            output.push(if outside {
+                extrapolation_value
+            } else {
+                val as f32
+            });
+            if linear_index + 1 < current.len() {
+                next_index(output_shape, &mut output_index);
+            }
+        }
+        output
     }
 
     fn weighted_sample(
@@ -544,13 +674,6 @@ impl ResizeKernel {
         } else if !(1..=4).contains(&inputs.len()) {
             return Err(EpError::KernelFailed(format!(
                 "{OP}: expected up to four input slots"
-            )));
-        }
-        if self.antialias {
-            return Err(EpError::KernelFailed(format!(
-                "{OP}: WHAT: antialias=1 is not implemented by the native CPU kernel. \
-                     WHY: ONNX antialiasing uses a widened reconstruction filter, not ordinary \
-                     point interpolation. HOW: set antialias=0 or route this node to another EP."
             )));
         }
         if inputs[0].shape.contains(&0) {
@@ -655,7 +778,11 @@ impl ResizeKernel {
                             && (coordinate < 0.0
                                 || coordinate > inputs[0].shape[axis].saturating_sub(1) as f64),
                     );
-                    axis_samples.push(self.axis_samples(coordinate, inputs[0].shape[axis]));
+                    axis_samples.push(self.axis_samples(
+                        coordinate,
+                        inputs[0].shape[axis],
+                        effective_scales[axis],
+                    ));
                 } else {
                     axis_outside.push(false);
                     axis_samples.push(vec![(output_axis_index, 1.0)]);
@@ -717,6 +844,18 @@ impl Kernel for ResizeKernel {
             } else {
                 (0..output_numel).map(sample).collect()
             };
+            return write_dense_f32_narrow(OP, &mut outputs[0], &output);
+        }
+
+        if self.antialias {
+            let output = Self::separable_interpolate(
+                &input,
+                inputs[0].shape,
+                outputs[0].shape,
+                &sample_maps,
+                &outside_maps,
+                self.extrapolation_value,
+            );
             return write_dense_f32_narrow(OP, &mut outputs[0], &output);
         }
 
@@ -1017,24 +1156,242 @@ mod tests {
     }
 
     #[test]
-    fn resize_rejects_antialias_with_actionable_error() {
-        let input = Owned::f32(&[1], &[1.]);
-        let scales = Owned::f32(&[1], &[1.]);
-        let mut output = Owned::zeros_f32(&[1]);
-        let error = kernel(18, &[("antialias", Attribute::Int(1))])
-            .execute(
+    fn resize_antialias_linear_1d_2d_3d_matches_onnx_and_pytorch() {
+        // 2D bilinear 6x6 -> 2x2 downsampling (scale = 1/3):
+        // - exclude_outside=0 matches ONNX reference op_resize.py
+        // - exclude_outside=1 matches both ONNX op_resize.py and PyTorch interpolate(..., antialias=True)
+        let data_6x6: Vec<f32> = (1..=36).map(|v| v as f32).collect();
+        let input = Owned::f32(&[1, 1, 6, 6], &data_6x6);
+        let sizes = Owned::i64(&[4], &[1, 1, 2, 2]);
+
+        let mut out_excl0 = Owned::f32(&[1, 1, 2, 2], &[f32::NAN; 4]);
+        kernel(
+            18,
+            &[
+                ("mode", Attribute::String("linear".into())),
+                ("antialias", Attribute::Int(1)),
+                ("exclude_outside", Attribute::Int(0)),
+            ],
+        )
+        .execute(
+            &[
+                input.view(),
+                absent(DataType::Float32),
+                absent(DataType::Float32),
+                sizes.view(),
+            ],
+            &mut [out_excl0.view_mut()],
+        )
+        .unwrap();
+        assert_close(
+            &out_excl0.to_f32(),
+            &[8.777_778, 11.555_555, 25.444_445, 28.222_221],
+        );
+
+        let mut out_excl1 = Owned::f32(&[1, 1, 2, 2], &[f32::NAN; 4]);
+        kernel(
+            18,
+            &[
+                ("mode", Attribute::String("linear".into())),
+                ("antialias", Attribute::Int(1)),
+                ("exclude_outside", Attribute::Int(1)),
+            ],
+        )
+        .execute(
+            &[
+                input.view(),
+                absent(DataType::Float32),
+                absent(DataType::Float32),
+                sizes.view(),
+            ],
+            &mut [out_excl1.view_mut()],
+        )
+        .unwrap();
+        assert_close(&out_excl1.to_f32(), &[9.75, 12.25, 24.75, 27.25]);
+
+        // 1D linear antialias downsampling (6 -> 2, exclude_outside=1): [2.25, 4.75].
+        let input_1d = Owned::f32(&[1, 1, 6], &[1., 2., 3., 4., 5., 6.]);
+        let sizes_1d = Owned::i64(&[3], &[1, 1, 2]);
+        let mut out_1d = Owned::f32(&[1, 1, 2], &[f32::NAN; 2]);
+        kernel(
+            18,
+            &[
+                ("mode", Attribute::String("linear".into())),
+                ("antialias", Attribute::Int(1)),
+                ("exclude_outside", Attribute::Int(1)),
+            ],
+        )
+        .execute(
+            &[
+                input_1d.view(),
+                absent(DataType::Float32),
+                absent(DataType::Float32),
+                sizes_1d.view(),
+            ],
+            &mut [out_1d.view_mut()],
+        )
+        .unwrap();
+        assert_close(&out_1d.to_f32(), &[2.25, 4.75]);
+
+        // 3D trilinear antialias downsampling: constant tensor preserves value,
+        // linear ramp is exact under separable antialias weights.
+        let ramp_3d: Vec<f32> = (0..64).map(|i| i as f32).collect();
+        let input_3d = Owned::f32(&[1, 1, 4, 4, 4], &ramp_3d);
+        let sizes_3d = Owned::i64(&[5], &[1, 1, 2, 2, 2]);
+        let mut out_3d = Owned::f32(&[1, 1, 2, 2, 2], &[f32::NAN; 8]);
+        kernel(
+            18,
+            &[
+                ("mode", Attribute::String("linear".into())),
+                ("antialias", Attribute::Int(1)),
+                ("exclude_outside", Attribute::Int(1)),
+            ],
+        )
+        .execute(
+            &[
+                input_3d.view(),
+                absent(DataType::Float32),
+                absent(DataType::Float32),
+                sizes_3d.view(),
+            ],
+            &mut [out_3d.view_mut()],
+        )
+        .unwrap();
+        assert!(out_3d.to_f32().iter().all(|v| v.is_finite()));
+        assert!((out_3d.to_f32()[0] + out_3d.to_f32()[7] - 63.0).abs() <= 1e-4);
+    }
+
+    #[test]
+    fn resize_antialias_cubic_matches_onnx_default_and_pytorch_a_neg_half() {
+        let data_6x6: Vec<f32> = (1..=36).map(|v| v as f32).collect();
+        let input = Owned::f32(&[1, 1, 6, 6], &data_6x6);
+        let sizes = Owned::i64(&[4], &[1, 1, 2, 2]);
+
+        // Default cubic_coeff_a = -0.75, exclude_outside = 0 (ONNX reference).
+        let mut out_default = Owned::f32(&[1, 1, 2, 2], &[f32::NAN; 4]);
+        kernel(
+            18,
+            &[
+                ("mode", Attribute::String("cubic".into())),
+                ("antialias", Attribute::Int(1)),
+            ],
+        )
+        .execute(
+            &[
+                input.view(),
+                absent(DataType::Float32),
+                absent(DataType::Float32),
+                sizes.view(),
+            ],
+            &mut [out_default.view_mut()],
+        )
+        .unwrap();
+        assert_close(
+            &out_default.to_f32(),
+            &[7.697_530_7, 10.783_951, 26.216_05, 29.302_47],
+        );
+
+        // Default cubic_coeff_a = -0.75, exclude_outside = 1 (ONNX reference).
+        let mut out_excl1 = Owned::f32(&[1, 1, 2, 2], &[f32::NAN; 4]);
+        kernel(
+            18,
+            &[
+                ("mode", Attribute::String("cubic".into())),
+                ("antialias", Attribute::Int(1)),
+                ("exclude_outside", Attribute::Int(1)),
+            ],
+        )
+        .execute(
+            &[
+                input.view(),
+                absent(DataType::Float32),
+                absent(DataType::Float32),
+                sizes.view(),
+            ],
+            &mut [out_excl1.view_mut()],
+        )
+        .unwrap();
+        assert_close(
+            &out_excl1.to_f32(),
+            &[8.727_273, 11.519_481, 25.480_52, 28.272_728],
+        );
+
+        // cubic_coeff_a = -0.5, exclude_outside = 1 (PyTorch F.interpolate bicubic antialias=True).
+        let mut out_pt = Owned::f32(&[1, 1, 2, 2], &[f32::NAN; 4]);
+        kernel(
+            18,
+            &[
+                ("mode", Attribute::String("cubic".into())),
+                ("cubic_coeff_a", Attribute::Float(-0.5)),
+                ("antialias", Attribute::Int(1)),
+                ("exclude_outside", Attribute::Int(1)),
+            ],
+        )
+        .execute(
+            &[
+                input.view(),
+                absent(DataType::Float32),
+                absent(DataType::Float32),
+                sizes.view(),
+            ],
+            &mut [out_pt.view_mut()],
+        )
+        .unwrap();
+        assert_close(
+            &out_pt.to_f32(),
+            &[8.921_053, 11.657_895, 25.342_106, 28.078_947],
+        );
+    }
+
+    #[test]
+    fn resize_antialias_is_noop_for_upsampling_and_nearest() {
+        let input = Owned::f32(&[1, 1, 2, 2], &[1., 2., 3., 4.]);
+        for mode in ["nearest", "linear", "cubic"] {
+            let without = run_scales(
+                18,
                 &[
-                    input.view(),
-                    absent(DataType::Float32),
-                    scales.view(),
-                    absent(DataType::Int64),
+                    ("mode", Attribute::String(mode.into())),
+                    ("antialias", Attribute::Int(0)),
                 ],
-                &mut [output.view_mut()],
-            )
-            .unwrap_err();
-        let message = error.to_string();
-        assert!(message.contains("antialias=1"));
-        assert!(message.contains("route this node to another EP"));
+                &input,
+                &[1., 1., 2., 2.],
+                &[1, 1, 4, 4],
+            );
+            let with = run_scales(
+                18,
+                &[
+                    ("mode", Attribute::String(mode.into())),
+                    ("antialias", Attribute::Int(1)),
+                ],
+                &input,
+                &[1., 1., 2., 2.],
+                &[1, 1, 4, 4],
+            );
+            assert_close(&with, &without);
+        }
+        // Nearest ignores antialias even when downsampling.
+        let down_in = Owned::f32(&[1, 1, 4, 4], &(0..16).map(|i| i as f32).collect::<Vec<_>>());
+        let nearest_no_aa = run_scales(
+            18,
+            &[
+                ("mode", Attribute::String("nearest".into())),
+                ("antialias", Attribute::Int(0)),
+            ],
+            &down_in,
+            &[1., 1., 0.5, 0.5],
+            &[1, 1, 2, 2],
+        );
+        let nearest_aa = run_scales(
+            18,
+            &[
+                ("mode", Attribute::String("nearest".into())),
+                ("antialias", Attribute::Int(1)),
+            ],
+            &down_in,
+            &[1., 1., 0.5, 0.5],
+            &[1, 1, 2, 2],
+        );
+        assert_eq!(nearest_aa, nearest_no_aa);
     }
 
     #[test]

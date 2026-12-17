@@ -1,11 +1,16 @@
 //! ONNX window generators: `HannWindow`, `HammingWindow`, and `BlackmanWindow`.
 
 use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
-use onnx_runtime_ir::{DataType, Node};
+use onnx_runtime_ir::{DataType, Node, Shape};
 
 use crate::dtype::{NumericElem, write_dense};
 
 use super::{check_arity, to_dense_i64};
+
+const HAMMING_OPSET17_ALPHA: f64 = 25.0 / 46.0;
+const HAMMING_OPSET17_BETA: f64 = 21.0 / 46.0;
+const HAMMING_OPSET29_ALPHA: f64 = 0.54;
+const HAMMING_OPSET29_BETA: f64 = 0.46;
 
 #[derive(Clone, Copy)]
 enum WindowKind {
@@ -25,35 +30,112 @@ impl WindowKind {
 }
 
 pub struct HannWindowFactory;
-pub struct HammingWindowFactory;
+pub struct HammingWindowFactory {
+    pub since_version: u64,
+}
 pub struct BlackmanWindowFactory;
 
-macro_rules! impl_factory {
-    ($factory:ty, $kind:expr) => {
-        impl KernelFactory for $factory {
-            fn create(&self, node: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-                Ok(Box::new(WindowKernel {
-                    kind: $kind,
-                    periodic: node.attr("periodic").and_then(|a| a.as_int()).unwrap_or(1) != 0,
-                    output_dtype: node
-                        .attr("output_datatype")
-                        .and_then(|a| a.as_int())
-                        .map(|value| DataType::from_onnx(value as i32))
-                        .unwrap_or(Some(DataType::Float32)),
-                }))
-            }
-        }
-    };
+fn parse_window_common(node: &Node) -> (bool, Option<DataType>) {
+    let periodic = node.attr("periodic").and_then(|a| a.as_int()).unwrap_or(1) != 0;
+    let output_dtype = node
+        .attr("output_datatype")
+        .and_then(|a| a.as_int())
+        .map(|value| DataType::from_onnx(value as i32))
+        .unwrap_or(Some(DataType::Float32));
+    (periodic, output_dtype)
 }
 
-impl_factory!(HannWindowFactory, WindowKind::Hann);
-impl_factory!(HammingWindowFactory, WindowKind::Hamming);
-impl_factory!(BlackmanWindowFactory, WindowKind::Blackman);
+fn parse_hamming_coeffs(node: &Node, since_version: u64) -> Result<(f64, f64)> {
+    let raw_alpha = node.attr("alpha");
+    let raw_beta = node.attr("beta");
+    if since_version < 29 {
+        if raw_alpha.is_some() || raw_beta.is_some() {
+            return Err(EpError::KernelFailed(
+                "HammingWindow: alpha and beta attributes require opset 29 or later; \
+                 export at opset 29+ or omit alpha/beta for opset-17 defaults (25/46, 21/46)"
+                    .into(),
+            ));
+        }
+        return Ok((HAMMING_OPSET17_ALPHA, HAMMING_OPSET17_BETA));
+    }
+    let alpha = match raw_alpha {
+        None => HAMMING_OPSET29_ALPHA,
+        Some(attr) => f64::from(attr.as_float().ok_or_else(|| {
+            EpError::KernelFailed(
+                "HammingWindow: alpha attribute must be a float; supply a scalar float value"
+                    .into(),
+            )
+        })?),
+    };
+    let beta = match raw_beta {
+        None => HAMMING_OPSET29_BETA,
+        Some(attr) => f64::from(attr.as_float().ok_or_else(|| {
+            EpError::KernelFailed(
+                "HammingWindow: beta attribute must be a float; supply a scalar float value".into(),
+            )
+        })?),
+    };
+    Ok((alpha, beta))
+}
+
+impl KernelFactory for HannWindowFactory {
+    fn create(&self, node: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        let (periodic, output_dtype) = parse_window_common(node);
+        Ok(Box::new(WindowKernel {
+            kind: WindowKind::Hann,
+            periodic,
+            output_dtype,
+            alpha: 0.0,
+            beta: 0.0,
+        }))
+    }
+}
+
+impl KernelFactory for HammingWindowFactory {
+    fn unsupported_reason(
+        &self,
+        node: &Node,
+        _opset: u64,
+        _shapes: &[Shape],
+        _input_dtypes: &[DataType],
+    ) -> Option<String> {
+        parse_hamming_coeffs(node, self.since_version)
+            .err()
+            .map(|err| err.to_string())
+    }
+
+    fn create(&self, node: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        let (periodic, output_dtype) = parse_window_common(node);
+        let (alpha, beta) = parse_hamming_coeffs(node, self.since_version)?;
+        Ok(Box::new(WindowKernel {
+            kind: WindowKind::Hamming,
+            periodic,
+            output_dtype,
+            alpha,
+            beta,
+        }))
+    }
+}
+
+impl KernelFactory for BlackmanWindowFactory {
+    fn create(&self, node: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        let (periodic, output_dtype) = parse_window_common(node);
+        Ok(Box::new(WindowKernel {
+            kind: WindowKind::Blackman,
+            periodic,
+            output_dtype,
+            alpha: 0.0,
+            beta: 0.0,
+        }))
+    }
+}
 
 struct WindowKernel {
     kind: WindowKind,
     periodic: bool,
     output_dtype: Option<DataType>,
+    alpha: f64,
+    beta: f64,
 }
 
 impl Kernel for WindowKernel {
@@ -84,14 +166,20 @@ impl Kernel for WindowKernel {
         }
 
         if output_dtype == DataType::Float64 {
-            let values = generate_f64(self.kind, size, self.periodic);
+            let values = generate_f64(self.kind, size, self.periodic, self.alpha, self.beta);
             return write_dense::<f64>(&mut outputs[0], &values);
         }
         crate::dispatch_arith!(output_dtype, op, T => {
-            let values = generate_f32(self.kind, size, self.periodic)
-                .into_iter()
-                .map(T::from_f32_scalar)
-                .collect::<Vec<_>>();
+            let values = generate_f32(
+                self.kind,
+                size,
+                self.periodic,
+                self.alpha as f32,
+                self.beta as f32,
+            )
+            .into_iter()
+            .map(T::from_f32_scalar)
+            .collect::<Vec<_>>();
             write_dense::<T>(&mut outputs[0], &values)
         })
     }
@@ -101,7 +189,13 @@ impl Kernel for WindowKernel {
     }
 }
 
-fn generate_f32(kind: WindowKind, size: usize, periodic: bool) -> Vec<f32> {
+fn generate_f32(kind: WindowKind, size: usize, periodic: bool, alpha: f32, beta: f32) -> Vec<f32> {
+    if size == 0 {
+        return Vec::new();
+    }
+    if size == 1 {
+        return vec![1.0_f32];
+    }
     let denominator = if periodic {
         size as f32
     } else {
@@ -113,8 +207,7 @@ fn generate_f32(kind: WindowKind, size: usize, periodic: bool) -> Vec<f32> {
             match kind {
                 WindowKind::Hann => (n * std::f32::consts::PI / denominator).sin().powi(2),
                 WindowKind::Hamming => {
-                    let alpha = 25.0_f32 / 46.0;
-                    alpha - (n * std::f32::consts::PI * 2.0 / denominator).cos() * (1.0 - alpha)
+                    alpha - (n * std::f32::consts::PI * 2.0 / denominator).cos() * beta
                 }
                 WindowKind::Blackman => {
                     let mut value = (n * (std::f32::consts::PI * 2.0) / denominator).cos() * -0.5;
@@ -127,7 +220,13 @@ fn generate_f32(kind: WindowKind, size: usize, periodic: bool) -> Vec<f32> {
         .collect()
 }
 
-fn generate_f64(kind: WindowKind, size: usize, periodic: bool) -> Vec<f64> {
+fn generate_f64(kind: WindowKind, size: usize, periodic: bool, alpha: f64, beta: f64) -> Vec<f64> {
+    if size == 0 {
+        return Vec::new();
+    }
+    if size == 1 {
+        return vec![1.0_f64];
+    }
     let denominator = if periodic {
         size as f64
     } else {
@@ -139,8 +238,7 @@ fn generate_f64(kind: WindowKind, size: usize, periodic: bool) -> Vec<f64> {
             match kind {
                 WindowKind::Hann => (n * std::f64::consts::PI / denominator).sin().powi(2),
                 WindowKind::Hamming => {
-                    let alpha = 25.0_f64 / 46.0;
-                    alpha - (n * std::f64::consts::PI * 2.0 / denominator).cos() * (1.0 - alpha)
+                    alpha - (n * std::f64::consts::PI * 2.0 / denominator).cos() * beta
                 }
                 WindowKind::Blackman => {
                     let mut value = (n * (std::f64::consts::PI * 2.0) / denominator).cos() * -0.5;
@@ -156,7 +254,10 @@ fn generate_f64(kind: WindowKind, size: usize, periodic: bool) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CpuExecutionProvider;
     use crate::kernels::testutil::Owned;
+    use onnx_runtime_ep_api::ExecutionProvider;
+    use onnx_runtime_ir::{Attribute, NodeId, ValueId, static_shape};
 
     fn assert_close(actual: &[f32], expected: &[f32]) {
         assert_eq!(actual.len(), expected.len());
@@ -173,6 +274,8 @@ mod tests {
             kind: WindowKind::Hann,
             periodic: true,
             output_dtype: Some(DataType::Float32),
+            alpha: 0.0,
+            beta: 0.0,
         }
         .execute(&[size.view()], &mut [ref_out.view_mut()])
         .unwrap();
@@ -182,6 +285,8 @@ mod tests {
             kind: WindowKind::Hann,
             periodic: true,
             output_dtype: Some(DataType::BFloat16),
+            alpha: 0.0,
+            beta: 0.0,
         }
         .execute(&[size.view()], &mut [bf16_out.view_mut()])
         .unwrap();
@@ -204,6 +309,8 @@ mod tests {
             kind,
             periodic,
             output_dtype: Some(DataType::Float32),
+            alpha: HAMMING_OPSET17_ALPHA,
+            beta: HAMMING_OPSET17_BETA,
         }
         .execute(&[size.view()], &mut [output.view_mut()])
         .unwrap();
@@ -244,5 +351,128 @@ mod tests {
             &run(WindowKind::Blackman, false),
             &[0.0, 0.34, 1.0, 0.34, 0.0],
         );
+    }
+
+    #[test]
+    fn hamming_opset17_vs_opset29_defaults_and_custom_alpha_beta() {
+        let ep = CpuExecutionProvider::new().unwrap();
+        let make_node = |periodic: i64, alpha: Option<f32>, beta: Option<f32>| {
+            let mut node = Node::new(
+                NodeId(0),
+                "HammingWindow",
+                vec![Some(ValueId(0))],
+                vec![ValueId(1)],
+            );
+            node.attributes
+                .insert("periodic".into(), Attribute::Int(periodic));
+            if let Some(a) = alpha {
+                node.attributes.insert("alpha".into(), Attribute::Float(a));
+            }
+            if let Some(b) = beta {
+                node.attributes.insert("beta".into(), Attribute::Float(b));
+            }
+            node
+        };
+        let size = Owned::i64(&[], &[5]);
+
+        // Opset 17 preserves 25/46 and 21/46 defaults.
+        let mut out17 = Owned::f32(&[5], &[f32::NAN; 5]);
+        ep.get_kernel(&make_node(1, None, None), &[], 17)
+            .unwrap()
+            .execute(&[size.view()], &mut [out17.view_mut()])
+            .unwrap();
+        assert_close(
+            &out17.to_f32(),
+            &[0.08695652, 0.4024053, 0.9128121, 0.9128121, 0.40240523],
+        );
+
+        // Opset 29 defaults to alpha=0.54, beta=0.46 (matching PyTorch torch.hamming_window).
+        let mut out29_periodic = Owned::f32(&[5], &[f32::NAN; 5]);
+        ep.get_kernel(&make_node(1, None, None), &[], 29)
+            .unwrap()
+            .execute(&[size.view()], &mut [out29_periodic.view_mut()])
+            .unwrap();
+        assert_close(
+            &out29_periodic.to_f32(),
+            &[0.08, 0.3978522, 0.9121478, 0.9121478, 0.39785212],
+        );
+
+        let mut out29_sym = Owned::f32(&[5], &[f32::NAN; 5]);
+        ep.get_kernel(&make_node(0, None, None), &[], 29)
+            .unwrap()
+            .execute(&[size.view()], &mut [out29_sym.view_mut()])
+            .unwrap();
+        assert_close(&out29_sym.to_f32(), &[0.08, 0.54, 1.0, 0.54, 0.08]);
+
+        // Opset 29 custom alpha=0.5, beta=0.5 matches HannWindow.
+        let mut out29_custom = Owned::f32(&[5], &[f32::NAN; 5]);
+        ep.get_kernel(&make_node(1, Some(0.5), Some(0.5)), &[], 29)
+            .unwrap()
+            .execute(&[size.view()], &mut [out29_custom.view_mut()])
+            .unwrap();
+        assert_close(
+            &out29_custom.to_f32(),
+            &[0.0, 0.34549153, 0.9045085, 0.9045085, 0.34549144],
+        );
+
+        // Opset < 29 rejects explicit alpha/beta attributes clearly.
+        let bad_node = make_node(1, Some(0.54), Some(0.46));
+        let claim = ep.supports_op(
+            &bad_node,
+            17,
+            &[static_shape([] as [usize; 0])],
+            &[DataType::Int64],
+            &[],
+        );
+        assert!(!claim.is_supported());
+        assert!(claim.reason().unwrap().contains("opset 29"));
+    }
+
+    #[test]
+    fn windows_size_one_return_one_for_both_periodic_and_symmetric() {
+        let size_one = Owned::i64(&[], &[1]);
+        let size_zero = Owned::i64(&[], &[0]);
+        for kind in [WindowKind::Hann, WindowKind::Hamming, WindowKind::Blackman] {
+            for periodic in [true, false] {
+                let mut out_f32 = Owned::f32(&[1], &[f32::NAN]);
+                WindowKernel {
+                    kind,
+                    periodic,
+                    output_dtype: Some(DataType::Float32),
+                    alpha: HAMMING_OPSET29_ALPHA,
+                    beta: HAMMING_OPSET29_BETA,
+                }
+                .execute(&[size_one.view()], &mut [out_f32.view_mut()])
+                .unwrap();
+                assert_eq!(out_f32.to_f32(), [1.0]);
+
+                let mut out_f64 = Owned::zeros(DataType::Float64, &[1]);
+                WindowKernel {
+                    kind,
+                    periodic,
+                    output_dtype: Some(DataType::Float64),
+                    alpha: HAMMING_OPSET29_ALPHA,
+                    beta: HAMMING_OPSET29_BETA,
+                }
+                .execute(&[size_one.view()], &mut [out_f64.view_mut()])
+                .unwrap();
+                assert_eq!(
+                    crate::dtype::to_dense::<f64>(&out_f64.view()).unwrap(),
+                    [1.0_f64]
+                );
+
+                let mut empty = Owned::zeros_f32(&[0]);
+                WindowKernel {
+                    kind,
+                    periodic,
+                    output_dtype: Some(DataType::Float32),
+                    alpha: HAMMING_OPSET29_ALPHA,
+                    beta: HAMMING_OPSET29_BETA,
+                }
+                .execute(&[size_zero.view()], &mut [empty.view_mut()])
+                .unwrap();
+                assert!(empty.to_f32().is_empty());
+            }
+        }
     }
 }
