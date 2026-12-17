@@ -10,7 +10,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-17
-updated: 2026-08-19
+updated: 2026-12-16
 ---
 
 # CUDA Execution Provider
@@ -50,7 +50,7 @@ kernel:
 
 - GEMM 系列通过 cuBLASLt 实现,包括受支持的 epilogue;
 - 选定的 cuDNN 操作;
-- NVRTC 的 elementwise 与 attention kernel;
+- NVRTC 的 elementwise、attention、O(update) 原地 `TensorScatter`（`past_ptr == output_ptr && update_ptr != output_ptr`）与全部 8 个 `pkg.torch.aten` opset 1 线性代数内核（`linalg_ops.cu` / `linalg_ops.rs`，覆盖 `f16`/`bf16`/`f32`/`f64`，无 host 状态回读的变体支持 CUDA graph capture）;
 - 自定义的量化、索引、reduction 以及融合的 decode 路径。
 
 核心 EP 路径在构建期没有 `nvcc` 依赖:CUDA 库是动态加载的,NVRTC 在运行时

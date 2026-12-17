@@ -54,6 +54,7 @@ flowchart TB
 | `Lfm3` | `gguf/lfm3.rs` + `models/lfm3.rs` | LFM3 专用混合架构拓扑与状态端口契约 |
 | `Hybrid` (`HybridBackbone`) | `gguf/{qwen4exp,qwen4exp_facts}.rs` + `models/{hybrid,hybrid_causal,hybrid_mtp}.rs` | `qwen4exp` 混合稀疏/递归解码器，支持固定容量 QSA / 稀疏 QSA、`valid_tokens` 右填充掩码以及 MTP 推测解码导出 |
 | 侧车与多模态入口 | `gguf/{eagle3,dflash,clip,mmproj,audio_codec,causal_audio,depthformer,omni}.rs` | `build_eagle3_sidecar` 与 `build_dflash2_sidecar`（可接收 `trunk_group` 零拷贝复用缺省的 `token_embd.weight`/`output.weight`）；`build_qwen4_mtp_sidecar`（仅接收所选分片组，缺省 `output.weight` 时绑定该组词表嵌入）；以及视觉/音频前端 |
+| 决策模型入口（`/v1/systemone`） | `gguf/decision.rs` + `models/decision.rs` + `engine/prepared_decision.rs` | 裸 GGUF 仅 prefill 非生成式决策模型（`Kev-4B`、`vllm-d3-*`、`pplx-decider`、统一温度 `openjev`）：通过 `ResolvedDecoder::build_decision` 生成无 KV 输出的仅 prefill 图（`input_ids` 与 `option_count` 仍为动态维度；`DecisionHeadSpec::KevPointer` 通过 `CumSum + Where + ScatterElements(add) + Slice` 规避数据相关 `NonZero` 标记压缩，`LogitLabels` 仅投影末 token），合成 `profiles.decision` 统一 `v1` 元数据并直连 `Engine::decide` 与 `POST /v1/systemone` |
 
 > [!note] 模型级元属性回写与可选输出端口
 > `ResolvedDecoder::build_with_hybrid_extras()` 会把可格式化的 GGUF `general.*` 键值（跳过滤除超长数组或非有限浮点，并对已识别的 `general.file_type` ID 写入规范 `llama_ftype` 名称 `ai.ggml.gguf.general.file_type_name`）连同可用时的 `n_ctx_train`、`n_embd`、`n_vocab`、`n_params`、`size` 写入 `graph.model_metadata_props`，并支持按 `logits_indices_input` 仅计算选中查询行的词表投影，避免全序列 logits 展开开销。

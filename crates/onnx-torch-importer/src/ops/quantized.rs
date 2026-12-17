@@ -1418,24 +1418,41 @@ fn lower_int4_weight_only(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>>
         .first()
         .and_then(|d| d.as_static())
         .ok_or_else(|| ctx.err("int4_weight_only requires static N dimension"))? as i64;
-    if group_size <= 0 || k % group_size != 0 {
+    if group_size <= 0 || group_size % 2 != 0 {
         return Err(ctx.err(format!(
-            "int4_weight_only requires positive group_size dividing K={k}, got group_size={group_size}"
+            "int4_weight_only requires positive even group_size, got group_size={group_size}"
         )));
     }
-    let n_groups = k / group_size;
+    let n_groups = ((k as u64).div_ceil(group_size as u64)) as i64;
+    let padded_k = n_groups.checked_mul(group_size).ok_or_else(|| {
+        ctx.err(format!(
+            "int4_weight_only padded K overflows i64 for K={k}, group_size={group_size}"
+        ))
+    })?;
+    let expected_packed_bytes = (n as u128).checked_mul(padded_k as u128).map(|v| v / 2);
+    if let (Some(expected), Some(actual)) = (
+        expected_packed_bytes,
+        b_sh.iter()
+            .try_fold(1u128, |acc, d| acc.checked_mul(d.as_static()? as u128)),
+    ) && actual != expected
+    {
+        return Err(ctx.err(format!(
+            "int4_weight_only packed weight element count {actual} does not match N={n}, K={k}, group_size={group_size} (expected {expected} bytes)"
+        )));
+    }
 
     let pairs = unpack_u8_nibbles(ctx, b)?;
-    let nk_sh = ctx.builder.const_i64_vec(&[n, k]);
-    let unpacked_u8 = ctx.builder.reshape(pairs, nk_sh, false);
+    let nk_padded_sh = ctx.builder.const_i64_vec(&[n, padded_k]);
+    let unpacked_u8 = ctx.builder.reshape(pairs, nk_padded_sh, false);
     let ng_sh = ctx.builder.const_i64_vec(&[n, n_groups]);
 
     // Extract scales `[N, G]` and zero points `[N, G]` from `qScaleAndZeros`:
     // - `[G, N, 2]` (scale + float offset): `w = (q - 8) * scale + offset`
     // - `[N, G]` (separate scales, optional `zero_points` arg 4):
     //   defaults omitted `zero_points` to unsigned 4-bit midpoint `8`, and unpacks nibble-packed
-    //   `Uint8` `zero_points` (`[N, ceil(G/2)]` or flat `[N * ceil(G/2)]`) into `[N, G]`.
-    let b_deq = if let Some(sz_sh) = ctx.builder.known_shape(scales_and_zeros)
+    //   `Uint8` `zero_points` (`[N, ceil(G/2)]` or flat `[N * ceil(G/2)]`, including single-group
+    //   weights where the high nibble is padding) into `[N, G]`.
+    let b_deq_padded = if let Some(sz_sh) = ctx.builder.known_shape(scales_and_zeros)
         && sz_sh.len() == 3
         && sz_sh[2].as_static() == Some(2)
     {
@@ -1463,7 +1480,7 @@ fn lower_int4_weight_only(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>>
         let centered_3d = ctx.builder.reshape(centered, ngg_sh, false);
         let off_3d = ctx.builder.unsqueeze(off_ng, &[-1]);
         let shifted = ctx.builder.add(centered_3d, off_3d);
-        ctx.builder.reshape(shifted, nk_sh, false)
+        ctx.builder.reshape(shifted, nk_padded_sh, false)
     } else {
         let sc_cast = ctx.builder.cast(scales_and_zeros, sc_dt);
         let sc_ng = ctx.builder.reshape(sc_cast, ng_sh, false);
@@ -1475,7 +1492,6 @@ fn lower_int4_weight_only(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>>
                 let z_dt = ctx.builder.dtype(z);
                 let packed_g = (n_groups + 1) / 2;
                 let is_packed_nibbles = z_dt == DataType::Uint8
-                    && n_groups >= 2
                     && ctx.builder.known_shape(z).is_some_and(|sh| {
                         let static_dims: Option<Vec<i64>> =
                             sh.iter().map(|d| d.as_static().map(|v| v as i64)).collect();
@@ -1516,6 +1532,14 @@ fn lower_int4_weight_only(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>>
         )
     };
 
+    let b_deq = if padded_k == k {
+        b_deq_padded
+    } else {
+        let s = ctx.builder.const_i64_vec(&[0]);
+        let e = ctx.builder.const_i64_vec(&[k]);
+        let ax = ctx.builder.const_i64_vec(&[1]);
+        ctx.builder.slice(b_deq_padded, s, e, Some(ax), None)
+    };
     let b_t = ctx.builder.transpose(b_deq, vec![1, 0]);
     let b_ready = ctx.builder.cast(b_t, a_dt);
     Ok(vec![ctx.builder.matmul(a, b_ready)])

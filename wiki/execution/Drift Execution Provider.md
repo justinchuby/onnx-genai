@@ -14,7 +14,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-12-15
-updated: 2026-12-15
+updated: 2026-12-16
 ---
 
 # Drift Execution Provider
@@ -114,13 +114,10 @@ flowchart TB
      `operators/select.rs`）与 `INT64` 算术（`operators/bitwise.rs` / `operators/elementwise.rs`）
      在 `self.host` 提供对应 CPU 内核且输出元素数 `<= 64` 时直接于 host 求值，避免 workflow
      控制流循环条件与位置自增触发逐算子同步 GPU 往返。
-   - **Metal 4 Direct-Device 半精度 GEMM**：在支持 tensor ops 的 Metal 4 设备上，
-     `operators/packed_matmul.rs` 通过 `Builder::pack_half_rowmajor`（在 `Builder` 内按输入
-     张量与 dtype 缓存，跨 Q/K/V 与 Gate/Up 共享）将激活转为扁平行主序半精度缓冲，再经
-     `mpp::tensor_ops::matmul2d` 直接从设备内存计算 `32×32` / `64×32` / `64×64` 分块矩阵乘；
-     当且仅当 `depth >= 8192`（且 `depth` 可被 `3072`、`4096` 或 `2048` 整除以获得 `split_k > 1`）、
-     `rows <= 64`、`columns >= 32` 且 `columns % 32 == 0`，以及
-     `(ceil(rows / 64) * ceil(columns / 32)) <= 256` 时，启用 Split-K 归约路径。
+   - **Metal 4 Direct-Device 半精度 GEMM、3D/1D 空间加速与 Apple Silicon 4B 零拷贝权重**：
+     - 在支持 tensor ops 的 Metal 4 设备上，`operators/packed_matmul.rs` 通过 `Builder::pack_half_rowmajor`（在 `Builder` 内按输入张量与 dtype 缓存，跨 Q/K/V 与 Gate/Up 共享）将激活转为扁平行主序半精度缓冲，再经 `mpp::tensor_ops::matmul2d` 直接从设备内存计算 `32×32` / `64×32` / `64×64` 分块矩阵乘；当且仅当同时满足外层分块准入（`rows >= 4` 且设备支持 128 线程工作组）、`depth >= 8192`（且可被 `3072`/`4096`/`2048` 整除以获得 `split_k > 1`）、`rows <= 64`、`columns >= 32` 且 `columns % 32 == 0` 以及 `(ceil(rows / 64) * ceil(columns / 32)) <= 256` 时，启用 Split-K 归约路径。
+     - Apple Silicon（`MTLGPUFamilyApple1`）上 `metal_backend.mm` 将打包 `kInt32` 权重端口的 `ImportFlatInput` 对齐从 16 字节放宽至 4 字节，并配合 `operators/cast.rs` 的 1/2 字节标量解包消除 8 字节对齐 safetensors 权重分片的 `ImportAlignedCopy` 副本；同时 `onnx-runtime-session/src/executor/build.rs` 的 `fold_constant_weight_subgraphs` 在分区前于 CPU 上一次性折叠多算子纯常量权重派生子图（如 `weight_norm`），保留单算子半精度 `Cast` 融合。
+     - 3D/1D 音视频解码路径覆盖：`convolution_3d_half` 在支持 tensor ops 且水平有效 tap 全部位于边界内的条件下，对 BF16 权重（`kw <= 3`, `!pair_rows`）走原生 Metal 4 `simdgroup_bfloat8x8` MMA（越界 tap 走掩码回退，FP16 权重保持 FP32 激活防 `>65504` 溢出）；`Program::Swish` 走单遍 X 合并 shader；单轴非负归约（`ReduceL2`/`ReduceSumSquare`/`ReduceL1`，非通道轴且 `slices >= 32`）走单遍合并归约；整图编译器（`drift/graph.rs`）支持非分组 rank-3 FP32 1D `Conv`（pointwise GEMM / 分块 `im2col + GEMM` / direct）与 1D `ConvTranspose`（GEMM + `col2im` / direct）。
 
 ## 三、设备对象生命周期与共享张量边界
 
