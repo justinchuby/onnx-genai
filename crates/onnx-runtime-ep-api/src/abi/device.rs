@@ -25,12 +25,14 @@ struct Hardware {
     kind: ort::OrtHardwareDeviceType,
     vendor: u32,
     id: u32,
+    metadata: Option<super::host::HostKeyValuePairs>,
 }
 
 static CPU: Hardware = Hardware {
     kind: ort::OrtHardwareDeviceType_CPU,
     vendor: 0,
     id: 0,
+    metadata: None,
 };
 
 pub(super) fn cpu_hardware_device() -> *const ort::OrtHardwareDevice {
@@ -59,6 +61,7 @@ fn discover() -> Option<Hardware> {
         kind: ort::OrtHardwareDeviceType_GPU,
         vendor: 0x106b,
         id: 0,
+        metadata: None,
     })
 }
 
@@ -79,6 +82,20 @@ pub(super) unsafe extern "C" fn hardware_vendor(device: *const ort::OrtHardwareD
 
 pub(super) unsafe extern "C" fn hardware_id(device: *const ort::OrtHardwareDevice) -> u32 {
     unsafe { (*device.cast::<Hardware>()).id }
+}
+
+pub(super) unsafe extern "C" fn hardware_metadata(
+    device: *const ort::OrtHardwareDevice,
+) -> *const ort::OrtKeyValuePairs {
+    if device.is_null() {
+        return ptr::null();
+    }
+    unsafe {
+        (*device.cast::<Hardware>())
+            .metadata
+            .as_ref()
+            .map_or(ptr::null(), super::host::HostKeyValuePairs::as_ort)
+    }
 }
 
 struct EpDevice {
@@ -118,7 +135,12 @@ pub(super) unsafe extern "C" fn create_hardware_device(
         let Some(devices) = slot.as_mut().and_then(|d| d.virtual_hardware.as_mut()) else {
             return status_error("CreateHardwareDevice: enable empty Device enumeration and create hardware during GetSupportedDevices");
         };
-        let hardware = Arc::new(Hardware { kind, vendor, id });
+        let hardware = Arc::new(Hardware {
+            kind,
+            vendor,
+            id,
+            metadata: super::host::HostKeyValuePairs::clone_from_ort(metadata),
+        });
         let handle = Arc::as_ptr(&hardware).cast();
         devices.insert(handle, (hardware, true));
         unsafe { *out = handle.cast_mut() };
@@ -2784,6 +2806,7 @@ mod tests {
             kind: ort::OrtHardwareDeviceType_GPU,
             vendor: 123,
             id: 7,
+            metadata: None,
         });
         let hardware_ptr = ptr::from_ref(hardware.as_ref()).cast();
         let mut factory = ort::OrtEpFactory::default();

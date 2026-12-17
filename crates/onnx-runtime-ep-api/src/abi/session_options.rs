@@ -83,6 +83,64 @@ impl PluginSessionOptions {
         (self as *const Self).cast()
     }
 
+    /// Look up a validated UTF-8 session config entry by key.
+    pub fn get(&self, key: &str) -> Option<&str> {
+        let key = CString::new(key).ok()?;
+        self.entries.get(&key)?.to_str().ok()
+    }
+
+    /// Iterate over all validated UTF-8 session config entries in sorted key order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.entries
+            .iter()
+            .filter_map(|(k, v)| Some((k.to_str().ok()?, v.to_str().ok()?)))
+    }
+
+    /// Iterate over all validated UTF-8 `nxrt.pre_factory.*` entries (with
+    /// prefix stripped) in sorted key order.
+    pub fn pre_factory_iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.pre_factory
+            .iter()
+            .filter_map(|(k, v)| Some((k.to_str().ok()?, v.to_str().ok()?)))
+    }
+
+    /// Return a cloned options map with `key` inserted or overwritten.
+    pub fn with_entry(&self, key: &str, value: &str) -> Result<Self> {
+        if key.is_empty() {
+            return Err(EpError::KernelFailed(
+                "plugin session configuration has an empty key; provide a nonempty UTF-8 key"
+                    .into(),
+            ));
+        }
+        let key = CString::new(key).map_err(|_| {
+            EpError::KernelFailed(
+                "plugin session configuration key contains NUL; use a NUL-free UTF-8 key".into(),
+            )
+        })?;
+        let value = CString::new(value).map_err(|_| {
+            EpError::KernelFailed(
+                "plugin session configuration value contains NUL; use a NUL-free UTF-8 value"
+                    .into(),
+            )
+        })?;
+        let mut next = self.clone();
+        Arc::make_mut(&mut next.entries).insert(key, value);
+        Ok(next)
+    }
+
+    /// Return a cloned options map with any listed keys removed.
+    #[must_use]
+    pub fn without_entries(&self, keys: &[&str]) -> Self {
+        let mut next = self.clone();
+        let map = Arc::make_mut(&mut next.entries);
+        for &key in keys {
+            if let Ok(c) = CString::new(key) {
+                map.remove(&c);
+            }
+        }
+        next
+    }
+
     pub(super) fn with_staged_marker(mut self, enabled: bool) -> Self {
         if !enabled && !self.entries.contains_key(STAGED_DEVICE_PARTITIONS) {
             return self;
@@ -91,6 +149,38 @@ impl PluginSessionOptions {
         entries.remove(STAGED_DEVICE_PARTITIONS);
         if enabled {
             entries.insert(STAGED_DEVICE_PARTITIONS.to_owned(), c"1".to_owned());
+        }
+        self
+    }
+
+    /// Standard ORT plugin EP provider options live under `ep.<lowercase(ep_name)>.<key>`.
+    /// Mirror bare provider keys (those without a `.` namespace) under that prefix when
+    /// not already present, preserving explicit namespaced keys (e.g. `ep.*`, `session.*`).
+    pub(super) fn with_ep_prefix(mut self, ep_name: Option<&str>) -> Self {
+        let Some(ep_name) = ep_name.filter(|name| !name.is_empty()) else {
+            return self;
+        };
+        let prefix = format!("ep.{}.", ep_name.to_ascii_lowercase());
+        let bare: Vec<(CString, CString)> = self
+            .entries
+            .iter()
+            .filter_map(|(k, v)| {
+                let key_str = k.to_str().ok()?;
+                if key_str.contains('.') {
+                    return None;
+                }
+                let prefixed = CString::new(format!("{prefix}{key_str}")).ok()?;
+                if self.entries.contains_key(&prefixed) {
+                    return None;
+                }
+                Some((prefixed, v.clone()))
+            })
+            .collect();
+        if !bare.is_empty() {
+            let entries = Arc::make_mut(&mut self.entries);
+            for (k, v) in bare {
+                entries.insert(k, v);
+            }
         }
         self
     }
@@ -179,6 +269,77 @@ pub(super) unsafe extern "C" fn get_entry(
     ptr::null_mut()
 }
 
+pub(super) unsafe extern "C" fn create_options(
+    out: *mut *mut ort::OrtSessionOptions,
+) -> *mut ort::OrtStatus {
+    if out.is_null() {
+        return invalid("CreateSessionOptions output is null; pass writable storage");
+    }
+    unsafe {
+        *out = Box::into_raw(Box::new(PluginSessionOptions::default())).cast();
+    }
+    ptr::null_mut()
+}
+
+pub(super) unsafe extern "C" fn clone_options(
+    in_options: *const ort::OrtSessionOptions,
+    out: *mut *mut ort::OrtSessionOptions,
+) -> *mut ort::OrtStatus {
+    if in_options.is_null() || out.is_null() {
+        return invalid("CloneSessionOptions: null input or output; pass live session options");
+    }
+    let cloned = unsafe { (*in_options.cast::<PluginSessionOptions>()).clone() };
+    unsafe {
+        *out = Box::into_raw(Box::new(cloned)).cast();
+    }
+    ptr::null_mut()
+}
+
+pub(super) unsafe extern "C" fn add_entry(
+    options: *mut ort::OrtSessionOptions,
+    key: *const c_char,
+    value: *const c_char,
+) -> *mut ort::OrtStatus {
+    if options.is_null() || key.is_null() || value.is_null() {
+        return invalid("AddSessionConfigEntry: null options, key, or value");
+    }
+    let key = unsafe { CStr::from_ptr(key) };
+    let value = unsafe { CStr::from_ptr(value) };
+    if key.to_bytes().is_empty() || key.to_str().is_err() || value.to_str().is_err() {
+        return invalid(
+            "AddSessionConfigEntry: key must be nonempty UTF-8 and value must be UTF-8",
+        );
+    }
+    let options = unsafe { &mut *options.cast::<PluginSessionOptions>() };
+    Arc::make_mut(&mut options.entries).insert(key.to_owned(), value.to_owned());
+    ptr::null_mut()
+}
+
+pub(super) unsafe extern "C" fn release_options(options: *mut ort::OrtSessionOptions) {
+    if !options.is_null() {
+        unsafe {
+            drop(Box::from_raw(options.cast::<PluginSessionOptions>()));
+        }
+    }
+}
+
+pub(super) unsafe extern "C" fn get_config_entries(
+    options: *const ort::OrtSessionOptions,
+    out: *mut *mut ort::OrtKeyValuePairs,
+) -> *mut ort::OrtStatus {
+    if options.is_null() || out.is_null() {
+        return invalid("GetSessionOptionsConfigEntries: null options or output");
+    }
+    let options = unsafe { &*options.cast::<PluginSessionOptions>() };
+    let kvp = super::host::HostKeyValuePairs::from_pairs(
+        options.entries.iter().map(|(k, v)| (k.clone(), v.clone())),
+    );
+    unsafe {
+        *out = Box::into_raw(Box::new(kvp)).cast();
+    }
+    ptr::null_mut()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,6 +361,23 @@ mod tests {
                 .map(CString::as_c_str),
             Some(c"1")
         );
+    }
+
+    #[test]
+    fn ep_prefix_mirrors_bare_provider_keys_without_overwriting_explicit_entries() {
+        let options = PluginSessionOptions::new([
+            ("backend_path".into(), "QnnHtp.dll".into()),
+            ("ep.context_enable".into(), "1".into()),
+            ("ep.myep.mode".into(), "explicit".into()),
+            ("mode".into(), "bare".into()),
+        ])
+        .unwrap()
+        .with_ep_prefix(Some("MyEp"));
+        assert_eq!(options.get("ep.myep.backend_path"), Some("QnnHtp.dll"));
+        assert_eq!(options.get("backend_path"), Some("QnnHtp.dll"));
+        assert_eq!(options.get("ep.context_enable"), Some("1"));
+        assert_eq!(options.get("ep.myep.ep.context_enable"), None);
+        assert_eq!(options.get("ep.myep.mode"), Some("explicit"));
     }
 
     fn options() -> PluginSessionOptions {

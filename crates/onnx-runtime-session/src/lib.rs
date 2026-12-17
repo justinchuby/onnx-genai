@@ -27,6 +27,10 @@ use onnx_runtime_tracer::{Args, SpanGuard};
 pub use epcontext::{
     CompiledPartition, EpContextPlacement, dump_session_ep_context, load_ep_context_nodes,
 };
+pub use epcontext_cache::{
+    EpContextCacheEntry, EpContextCacheKey, EpContextCacheLookup, EpContextDiskCache,
+    compat_sidecar_path, compute_model_fingerprint,
+};
 pub use error::SessionError;
 pub use executor::{
     ActivationMemoryPlanStats, CacheStats, CaptureDecline, CaptureDeclineReport, CapturePathKind,
@@ -107,6 +111,7 @@ pub struct SessionBufferAllocation<'a> {
 }
 
 mod epcontext;
+pub mod epcontext_cache;
 mod executor;
 mod external_tensor_binding;
 mod fp16_decode;
@@ -683,6 +688,7 @@ type Provider = std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>;
 ///
 /// The first provider is mandatory. The session never discovers additional
 /// providers; the standalone CPU fallback follows the explicitly configured list.
+#[derive(Clone)]
 pub struct ExecutionProviderOrder {
     primary: Provider,
     additional: Vec<Provider>,
@@ -751,7 +757,15 @@ pub struct PreparedSessionModel {
     graph: onnx_runtime_ir::Graph,
     weights: std::sync::Arc<onnx_runtime_loader::WeightStore>,
     model_dir: PathBuf,
+    model_path: Option<PathBuf>,
     metadata: ModelMetadata,
+}
+
+impl PreparedSessionModel {
+    /// Inspect the prepared IR graph before shape specialization or EP compilation.
+    pub fn graph(&self) -> &onnx_runtime_ir::Graph {
+        &self.graph
+    }
 }
 
 enum ModelSource {
@@ -799,6 +813,7 @@ pub struct SessionBuilder {
     cpu_fallback_provider: Option<std::sync::Arc<dyn onnx_runtime_ep_api::ExecutionProvider>>,
     warmup_shapes: Vec<WarmupShape>,
     decode_precision: DecodePrecision,
+    ep_context_cache_dir: Option<PathBuf>,
     options: HashMap<String, String>,
 }
 
@@ -889,6 +904,7 @@ impl SessionBuilder {
             graph,
             weights,
             model_dir: PathBuf::from("."),
+            model_path: None,
             metadata: ModelMetadata::default(),
         })
     }
@@ -999,6 +1015,20 @@ impl SessionBuilder {
 
     pub fn warmup(mut self, shapes: Vec<WarmupShape>) -> Self {
         self.warmup_shapes = shapes;
+        self
+    }
+
+    /// Enable optional host-side `EPContext` disk caching in `dir`.
+    ///
+    /// When the primary provider is a [`PluginExecutionProvider`], `nxrt`
+    /// hashes the specialized graph topology, resolved static shapes,
+    /// initializers, and plugin options into a SHA-256 fingerprint, delegates
+    /// compatibility validation (`ValidateCompiledModelCompatibilityInfo`) and
+    /// binary serialization (`ep.context_enable=1` + `ep.context_file_path`)
+    /// to the plugin EP, and reloads cached `*_ctx.onnx` files on subsequent
+    /// runs.
+    pub fn ep_context_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.ep_context_cache_dir = Some(dir.into());
         self
     }
 
@@ -1165,7 +1195,7 @@ impl SessionBuilder {
                           has_local_calls: bool| {
             provider.retains_model_function(node, opset, dtypes, function, has_local_calls)
         };
-        let (graph, weights, model_dir, metadata) = match self.model_source.take() {
+        let (graph, weights, model_dir, model_path, metadata) = match self.model_source.take() {
             Some(ModelSource::Bound(mut model)) => {
                 if !self.keyed_weight_files.is_empty() {
                     return Err(onnx_runtime_loader::LoaderError::GraphBuild(
@@ -1184,7 +1214,13 @@ impl SessionBuilder {
                     &self.load_limits,
                 )?;
                 onnx_runtime_ir::gguf_functions::stamp_verified_in_graph(&mut graph);
-                (graph, weights, PathBuf::from("."), ModelMetadata::default())
+                (
+                    graph,
+                    weights,
+                    PathBuf::from("."),
+                    None,
+                    ModelMetadata::default(),
+                )
             }
             Some(ModelSource::Path(path)) => {
                 // The EPContext load path resolves `embed_mode=0` external blob
@@ -1227,7 +1263,7 @@ impl SessionBuilder {
                         &self.load_limits,
                     )?
                 };
-                (g, w, model_dir, metadata)
+                (g, w, model_dir, Some(path), metadata)
             }
             Some(ModelSource::Bytes(bytes)) => {
                 let metadata = {
@@ -1250,7 +1286,7 @@ impl SessionBuilder {
                     self.external_mapping_admission.clone(),
                     &self.load_limits,
                 )?;
-                (g, w, PathBuf::from("."), metadata)
+                (g, w, PathBuf::from("."), None, metadata)
             }
             None => return Err(SessionError::NoModelSource),
         };
@@ -1258,6 +1294,7 @@ impl SessionBuilder {
             graph,
             weights,
             model_dir,
+            model_path,
             metadata,
         })
     }
@@ -1280,6 +1317,7 @@ impl SessionBuilder {
             mut graph,
             weights,
             model_dir,
+            model_path,
             metadata: model_metadata,
         } = self.load_model_source(&providers.primary)?;
         executor::prepare_execution(&mut graph)?;
@@ -1330,11 +1368,77 @@ impl SessionBuilder {
         // opset per domain so export_ep_context never sees mixed Node.version values.
         optimize_graph(&mut graph, &weights, level, !ep_context_config.enable)?;
 
+        let mut providers = providers;
+        if let Some(cache_dir) = self.ep_context_cache_dir.as_deref()
+            && parameter_inputs.is_empty()
+            && !graph
+                .nodes()
+                .values()
+                .any(|n| n.op_type == "EPContext" && n.domain() == "com.microsoft")
+            && let Some(plugin) = providers
+                .primary
+                .as_any()
+                .and_then(|any| any.downcast_ref::<PluginExecutionProvider>())
+            && plugin.spec().options().get("ep.context_enable") != Some("1")
+        {
+            let key = epcontext_cache::compute_model_fingerprint(&graph, &weights, plugin.spec())?;
+            let cache = epcontext_cache::EpContextDiskCache::new(cache_dir);
+            let lookup = cache.lookup(
+                &key,
+                plugin.library().ok(),
+                plugin.spec().registration(),
+                plugin.spec().device_type(),
+                plugin.spec().profile(),
+            );
+            let write_target = match lookup {
+                epcontext_cache::EpContextCacheLookup::Hit(ctx_path) => {
+                    if let Ok(reload_ep) = plugin.without_ep_context_dump() {
+                        let mut reload_providers = providers.clone();
+                        reload_providers.primary = std::sync::Arc::new(reload_ep);
+                        let mut reload_builder = SessionBuilder::new()
+                            .model(&ctx_path)
+                            .execution_providers(reload_providers)
+                            .load_limits(self.load_limits)
+                            .runtime_policy(self.runtime_policy)
+                            .warmup(self.warmup_shapes.clone());
+                        for (port, axis, extent) in &self.dimension_overrides {
+                            reload_builder =
+                                reload_builder.dimension_override(port.clone(), *axis, *extent);
+                        }
+                        if let Some(storage) = self.sibling_storage.clone() {
+                            reload_builder = reload_builder.sibling_executor_storage(storage);
+                        }
+                        if let Some(cpu) = self.cpu_fallback_provider.clone() {
+                            reload_builder = reload_builder.cpu_fallback_provider(cpu);
+                        }
+                        reload_builder.execution_resources = self.execution_resources.clone();
+                        if let Ok(cached_session) = reload_builder.build() {
+                            return Ok((cached_session, parameter_inputs));
+                        }
+                    }
+                    // Cached entry failed to load (e.g. corrupt file or driver
+                    // upgrade rejected it); fall back to fresh compile.
+                    let _ = std::fs::remove_file(&ctx_path);
+                    let _ = std::fs::remove_file(epcontext_cache::compat_sidecar_path(&ctx_path));
+                    ctx_path
+                }
+                epcontext_cache::EpContextCacheLookup::Miss(entry) => entry.ctx_onnx_path,
+            };
+            if let Some(parent) = write_target.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let dump_ep = plugin
+                .with_ep_context_cache_target(&write_target)
+                .map_err(SessionError::Ep)?;
+            providers.primary = std::sync::Arc::new(dump_ep);
+        }
+
         let original_weights = std::sync::Arc::clone(&weights);
-        let mut session = InferenceSession::from_parts(
+        let mut session = InferenceSession::from_parts_with_model_path(
             graph,
             weights,
             &model_dir,
+            model_path,
             ep_context_config,
             model_metadata,
             SessionExecutionConfig {
@@ -2005,6 +2109,26 @@ impl InferenceSession {
         model_metadata: ModelMetadata,
         execution: SessionExecutionConfig,
     ) -> Result<Self> {
+        Self::from_parts_with_model_path(
+            graph,
+            weights,
+            model_dir,
+            None,
+            ep_context_config,
+            model_metadata,
+            execution,
+        )
+    }
+
+    fn from_parts_with_model_path(
+        graph: onnx_runtime_ir::Graph,
+        weights: std::sync::Arc<onnx_runtime_loader::WeightStore>,
+        model_dir: &Path,
+        model_path: Option<PathBuf>,
+        ep_context_config: EpContextDumpConfig,
+        model_metadata: ModelMetadata,
+        execution: SessionExecutionConfig,
+    ) -> Result<Self> {
         let SessionExecutionConfig {
             load_limits,
             runtime_policy,
@@ -2053,11 +2177,13 @@ impl InferenceSession {
         // executor then bypasses these nodes (they are pre-compiled, never run
         // as ordinary kernels).
         let ep = &providers.primary;
-        let eps: [(
-            onnx_runtime_ep_api::EpId,
-            &dyn onnx_runtime_ep_api::ExecutionProvider,
-        ); 1] = [(onnx_runtime_ep_api::EpId(0), ep.as_ref())];
-        {
+        if ep.handles_ep_context_in_custom_passes() {
+            epcontext::validate_ep_context_nodes_before_plugin(&graph, model_dir)?;
+        } else {
+            let eps: [(
+                onnx_runtime_ep_api::EpId,
+                &dyn onnx_runtime_ep_api::ExecutionProvider,
+            ); 1] = [(onnx_runtime_ep_api::EpId(0), ep.as_ref())];
             let mut span = trace_span("session.epcontext_restore", "session");
             epcontext::load_ep_context_nodes(&graph, model_dir, &eps)?;
             if let Some(span) = span.as_mut() {
@@ -2080,6 +2206,7 @@ impl InferenceSession {
                 runtime_policy,
                 ep_context_config.enable,
                 &load_limits,
+                model_path,
             )?;
             if let Some(span) = span.as_mut() {
                 span.set_args(Args::new().with("cache_entries", exec.cache_stats().entries as u64));
