@@ -273,7 +273,7 @@ pub fn cast(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
             attr: "to".into(),
         });
     };
-    let Some(dtype) = DataType::from_onnx(to as i32) else {
+    let Some(dtype) = i32::try_from(to).ok().and_then(DataType::from_onnx) else {
         return Err(ShapeInferError::Invalid {
             op: "Cast".into(),
             detail: format!("unknown target dtype {to}"),
@@ -411,7 +411,9 @@ fn quantized_output_dtype(ctx: &InferenceContext) -> Result<Option<DataType>, Sh
     else {
         return Ok(None);
     };
-    DataType::from_onnx(raw as i32)
+    i32::try_from(raw)
+        .ok()
+        .and_then(DataType::from_onnx)
         .map(Some)
         .ok_or_else(|| ShapeInferError::Invalid {
             op: ctx.op().into(),

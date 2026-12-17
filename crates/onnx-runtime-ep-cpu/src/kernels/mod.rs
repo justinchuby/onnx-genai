@@ -74,6 +74,18 @@ static ALL_DTYPES: &[DataType] = &[
     DataType::Bool,
 ];
 
+/// Signed arithmetic types supported by `Neg`.
+static SIGNED_ARITH_DTYPES: &[DataType] = &[
+    DataType::Float32,
+    DataType::Float16,
+    DataType::BFloat16,
+    DataType::Float64,
+    DataType::Int8,
+    DataType::Int16,
+    DataType::Int32,
+    DataType::Int64,
+];
+
 /// Dtypes supported by `dispatch_arith!` (arithmetic ops).
 static ARITH_DTYPES: &[DataType] = &[
     DataType::Float32,
@@ -522,6 +534,9 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
             onnx_runtime_ir::standard_math::DTYPES
         }
 
+        ("Abs", "") | ("Sign", "") => ARITH_DTYPES,
+        ("Neg", "") => SIGNED_ARITH_DTYPES,
+
         // Float-only ops (dispatch_float! or explicit float handling).
         ("Sqrt", "")
         | ("Erf", "")
@@ -543,9 +558,6 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
         | ("Atanh", "")
         | ("Cosh", "")
         | ("Sinh", "")
-        | ("Abs", "")
-        | ("Neg", "")
-        | ("Sign", "")
         | ("Floor", "")
         | ("Ceil", "")
         | ("Round", "")
@@ -5115,6 +5127,29 @@ mod tests {
         let dtypes = supported_dtypes_for_op("Einsum", "");
         assert_eq!(dtypes, ARITH_DTYPES);
         assert!(dtypes.contains(&DataType::BFloat16));
+    }
+
+    #[test]
+    fn abs_neg_sign_descriptors_advertise_supported_integers() {
+        assert_eq!(supported_dtypes_for_op("Abs", ""), ARITH_DTYPES);
+        assert_eq!(supported_dtypes_for_op("Sign", ""), ARITH_DTYPES);
+        assert_eq!(supported_dtypes_for_op("Neg", ""), SIGNED_ARITH_DTYPES);
+
+        let (_reg, descriptors) = build_cpu_registry_with_descriptors().unwrap();
+        let neg = descriptors
+            .iter()
+            .find(|d| d.domain.is_empty() && d.op_type == "Neg")
+            .unwrap();
+        assert!(neg.supported_dtypes.contains(&DataType::Int8));
+        assert!(neg.supported_dtypes.contains(&DataType::Int16));
+        assert!(!neg.supported_dtypes.contains(&DataType::Uint8));
+
+        let sign = descriptors
+            .iter()
+            .find(|d| d.domain.is_empty() && d.op_type == "Sign")
+            .unwrap();
+        assert!(sign.supported_dtypes.contains(&DataType::Int16));
+        assert!(sign.supported_dtypes.contains(&DataType::Uint8));
     }
 
     /// The descriptor order is leaked into a `'static` slice handed to ORT, so

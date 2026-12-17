@@ -8,11 +8,42 @@
 //! MLAS polynomial on AVX2+FMA and to `libm::erf` otherwise), so the fused op
 //! stays numerically identical to the decomposition it replaces.
 
-use onnx_runtime_ep_api::{Kernel, KernelFactory, Result, TensorMut, TensorView};
-use onnx_runtime_ir::{DataType, Node};
+use std::borrow::Cow;
+use std::mem::MaybeUninit;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
+use onnx_runtime_ir::{Attribute, DataType, Node};
 
 use super::check_arity;
-use crate::dtype::{to_dense, to_dense_f32_widen, write_dense};
+use crate::dtype::{
+    output_direct_write_eligible_typed, slice_byte_range, to_dense_borrowed, to_dense_f32_widen,
+    validate_host_output, write_dense,
+};
+
+#[cfg(not(miri))]
+const MIN_PARALLEL_GELU_F64_ELEMS: usize = 8 * 1024;
+#[cfg(miri)]
+const MIN_PARALLEL_GELU_F64_ELEMS: usize = 32;
+
+#[cfg(not(miri))]
+const GELU_F64_TASK_WORK_ELEMS: usize = 4 * 1024;
+#[cfg(miri)]
+const GELU_F64_TASK_WORK_ELEMS: usize = 16;
+
+#[cfg(test)]
+static PARALLEL_GELU_F64_NATIVE_DISPATCHES: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn record_parallel_gelu_f64_dispatch(backend: crate::task_runtime::Backend) {
+    #[cfg(test)]
+    if backend == crate::task_runtime::Backend::Native {
+        PARALLEL_GELU_F64_NATIVE_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+    }
+    #[cfg(not(test))]
+    let _ = backend;
+}
 
 /// `√(2/π)`, the outer scale of the tanh GELU approximation, in `f64`.
 const SQRT_2_OVER_PI: f64 = 0.797_884_560_802_865_4;
@@ -49,15 +80,34 @@ impl KernelFactory for GeluFactory {
 }
 
 impl Kernel for GeluKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("Gelu", inputs, outputs, 1, 1, 1)?;
-        let x = to_dense_f32_widen("Gelu", &inputs[0])?;
-        super::simd_activations::write_mapped!(
-            "Gelu",
-            &mut outputs[0],
-            &x,
-            super::simd_activations::erf_gelu_f32_slice,
-        )
+        if outputs[0].shape != inputs[0].shape || outputs[0].dtype != inputs[0].dtype {
+            return Err(EpError::KernelFailed(format!(
+                "Gelu: output {:?}{:?} must match input {:?}{:?}",
+                outputs[0].dtype, outputs[0].shape, inputs[0].dtype, inputs[0].shape
+            )));
+        }
+        if inputs[0].dtype == DataType::Float64 {
+            return execute_gelu_f64(false, &inputs[0], &mut outputs[0]);
+        }
+        // Keep the borrowed `x` view strictly scoped so `finish_mapped` runs after
+        // all input borrows drop (sound for aliased / in-place buffers under Miri).
+        let prepared = {
+            let x = to_dense_f32_widen("Gelu", &inputs[0])?;
+            super::simd_activations::prepare_mapped_reading(
+                "Gelu",
+                &mut outputs[0],
+                &x,
+                &[],
+                super::simd_activations::erf_gelu_f32_slice,
+            )?
+        };
+        super::simd_activations::finish_mapped("Gelu", &mut outputs[0], prepared)
     }
 
     fn supports_strided_input(&self, _input_idx: usize) -> bool {
@@ -86,50 +136,186 @@ pub struct StdGeluFactory;
 
 impl KernelFactory for StdGeluFactory {
     fn create(&self, node: &Node, input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        let tanh = node
-            .attr("approximate")
-            .and_then(|a| a.as_str())
-            .map(|s| s == "tanh")
-            .unwrap_or(false);
+        let tanh = match node.attr("approximate") {
+            None => false,
+            Some(Attribute::String(bytes)) => match bytes.as_slice() {
+                b"none" => false,
+                b"tanh" => true,
+                other => {
+                    return Err(EpError::KernelFailed(format!(
+                        "Gelu: unsupported `approximate` attribute {:?}; expected \"none\" or \"tanh\"",
+                        String::from_utf8_lossy(other)
+                    )));
+                }
+            },
+            Some(_) => {
+                return Err(EpError::KernelFailed(
+                    "Gelu: `approximate` attribute must be a string (\"none\" or \"tanh\")".into(),
+                ));
+            }
+        };
         let flops = input_shapes.first().map(|s| super::flops::numel(s));
         Ok(Box::new(StdGeluKernel { tanh, flops }))
     }
 }
 
+#[inline]
+fn gelu_f64_scalar(v: f64, tanh: bool) -> f64 {
+    if v == f64::NEG_INFINITY {
+        0.0
+    } else {
+        let activation = if tanh {
+            (SQRT_2_OVER_PI * (v + 0.044_715 * v * v * v)).tanh()
+        } else {
+            libm::erf(v * std::f64::consts::FRAC_1_SQRT_2)
+        };
+        (0.5 * v) * (1.0 + activation)
+    }
+}
+
+fn execute_gelu_f64(tanh: bool, input: &TensorView, output: &mut TensorMut) -> Result<()> {
+    input.validate()?;
+    if !input.device.is_host_accessible() {
+        return Err(EpError::InvalidTensorView {
+            reason: format!(
+                "Gelu: input 0 is on non-host device {:?}; transfer it to CPU first",
+                input.device
+            ),
+        });
+    }
+    validate_host_output("Gelu", output)?;
+    if input.shape.contains(&0) {
+        return Ok(());
+    }
+    let len = onnx_runtime_ir::checked_numel(input.shape).ok_or_else(|| {
+        EpError::KernelFailed(format!(
+            "Gelu: shape {:?} overflows element count",
+            input.shape
+        ))
+    })?;
+
+    // Exact same-origin in-place path: transform f64 elements directly without copying.
+    let in_start = (input.data.0 as usize).checked_add(input.byte_offset);
+    let out_start = (output.data.0 as usize).checked_add(output.byte_offset);
+    if input.is_contiguous()
+        && output.is_contiguous()
+        && in_start.is_some()
+        && in_start == out_start
+        && let Ok(layout) = std::alloc::Layout::array::<f64>(len)
+        && in_start.unwrap().is_multiple_of(align_of::<f64>())
+        && in_start.unwrap().checked_add(layout.size()).is_some()
+    {
+        // SAFETY: exact same-origin aligned contiguous host buffer of `len` initialized `f64`s.
+        let slice = unsafe { std::slice::from_raw_parts_mut(output.data_ptr_mut::<f64>(), len) };
+        if len >= MIN_PARALLEL_GELU_F64_ELEMS && crate::task_runtime::caller_has_standard_fp_mode()
+        {
+            let min_elems = GELU_F64_TASK_WORK_ELEMS.clamp(1, len);
+            if len / min_elems >= 2 {
+                let backend = crate::task_runtime::chunk_runs_mut(slice, 1, min_elems, |_, run| {
+                    let _fp = crate::task_runtime::StandardFpModeGuard::enter();
+                    for slot in run.iter_mut() {
+                        *slot = gelu_f64_scalar(*slot, tanh);
+                    }
+                });
+                record_parallel_gelu_f64_dispatch(backend);
+                return Ok(());
+            }
+        }
+        for slot in slice.iter_mut() {
+            *slot = gelu_f64_scalar(*slot, tanh);
+        }
+        return Ok(());
+    }
+
+    let mut staged: Vec<f64> = Vec::new();
+    let direct;
+    {
+        let x_cow = to_dense_borrowed::<f64>("Gelu", input)?;
+        let x: &[f64] = &x_cow;
+        let mut read_ranges = Vec::with_capacity(1);
+        if let Cow::Borrowed(s) = &x_cow {
+            read_ranges.push(slice_byte_range(s));
+        }
+        direct = output_direct_write_eligible_typed::<f64>(output, len, &read_ranges);
+        let fill = |dst: &mut [MaybeUninit<f64>]| {
+            if len >= MIN_PARALLEL_GELU_F64_ELEMS
+                && crate::task_runtime::caller_has_standard_fp_mode()
+            {
+                let min_elems = GELU_F64_TASK_WORK_ELEMS.clamp(1, len);
+                if len / min_elems >= 2 {
+                    let backend =
+                        crate::task_runtime::chunk_runs_mut(dst, 1, min_elems, |start, run| {
+                            let _fp = crate::task_runtime::StandardFpModeGuard::enter();
+                            for (i, slot) in run.iter_mut().enumerate() {
+                                slot.write(gelu_f64_scalar(x[start + i], tanh));
+                            }
+                        });
+                    record_parallel_gelu_f64_dispatch(backend);
+                    return;
+                }
+            }
+            for (&v, slot) in x.iter().zip(dst.iter_mut()) {
+                slot.write(gelu_f64_scalar(v, tanh));
+            }
+        };
+        if direct {
+            // SAFETY: disjoint aligned contiguous host f64 storage of `len` slots.
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(output.data_ptr_mut::<MaybeUninit<f64>>(), len)
+            };
+            fill(dst);
+        } else {
+            staged.try_reserve_exact(len).map_err(|_| {
+                EpError::KernelFailed(format!(
+                    "Gelu: failed to allocate {len} f64 output elements; reduce tensor shape"
+                ))
+            })?;
+            fill(&mut staged.spare_capacity_mut()[..len]);
+            // SAFETY: `fill` initialized all `len` slots.
+            unsafe { staged.set_len(len) };
+        }
+    }
+    if direct {
+        Ok(())
+    } else {
+        write_dense::<f64>(output, &staged)
+    }
+}
+
 impl Kernel for StdGeluKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("Gelu", inputs, outputs, 1, 1, 1)?;
-        if inputs[0].dtype == DataType::Float64 {
-            let mut values = to_dense::<f64>(&inputs[0])?;
-            for x in &mut values {
-                let v = *x;
-                *x = if v == f64::NEG_INFINITY {
-                    0.0
-                } else {
-                    let activation = if self.tanh {
-                        (SQRT_2_OVER_PI * (v + 0.044_715 * v * v * v)).tanh()
-                    } else {
-                        libm::erf(v * std::f64::consts::FRAC_1_SQRT_2)
-                    };
-                    (0.5 * v) * (1.0 + activation)
-                };
-            }
-            return write_dense(&mut outputs[0], &values);
+        if outputs[0].shape != inputs[0].shape || outputs[0].dtype != inputs[0].dtype {
+            return Err(EpError::KernelFailed(format!(
+                "Gelu: output {:?}{:?} must match input {:?}{:?}",
+                outputs[0].dtype, outputs[0].shape, inputs[0].dtype, inputs[0].shape
+            )));
         }
-        let x = to_dense_f32_widen("Gelu", &inputs[0])?;
+        if inputs[0].dtype == DataType::Float64 {
+            return execute_gelu_f64(self.tanh, &inputs[0], &mut outputs[0]);
+        }
         let tanh = self.tanh;
-        super::simd_activations::write_mapped!("Gelu", &mut outputs[0], &x, |x, y| {
-            if tanh {
-                // Vectorised on AVX2+FMA; see `kernels::simd_activations`.
-                super::simd_activations::tanh_gelu_f32_slice(x, y);
-            } else {
-                // Also vectorised: the AVX2 path ports MLAS's `erf`, which is
-                // exactly what ORT's own `Gelu(approximate="none")` CPU kernel
-                // evaluates. Off AVX2 this falls back to the `libm::erf` form
-                // below, unchanged.
-                super::simd_activations::erf_gelu_f32_slice(x, y);
-            }
-        })
+        let prepared = {
+            let x = to_dense_f32_widen("Gelu", &inputs[0])?;
+            super::simd_activations::prepare_mapped_reading(
+                "Gelu",
+                &mut outputs[0],
+                &x,
+                &[],
+                |x, y| {
+                    if tanh {
+                        super::simd_activations::tanh_gelu_f32_slice(x, y);
+                    } else {
+                        super::simd_activations::erf_gelu_f32_slice(x, y);
+                    }
+                },
+            )?
+        };
+        super::simd_activations::finish_mapped("Gelu", &mut outputs[0], prepared)
     }
 
     fn supports_strided_input(&self, _input_idx: usize) -> bool {
@@ -323,5 +509,156 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn gelu_parallel_f64_inplace_aliased_attr_and_host_miri() {
+        use onnx_runtime_ep_api::{DeviceId, DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::{Attribute, NodeId};
+
+        let pool_width = crate::task_runtime::testing::pool_width();
+        if cfg!(miri) {
+            assert!(
+                pool_width >= 2,
+                "parallel Gelu Miri test requires at least 2 task workers (got {pool_width})"
+            );
+        }
+        let expect_native = cfg!(miri) && pool_width >= 2;
+
+        // 1. Reject invalid `approximate` attribute values.
+        let mut bad_attr = Node::new(NodeId(0), "Gelu", vec![], vec![]);
+        bad_attr
+            .attributes
+            .insert("approximate".into(), Attribute::String(b"bogus".to_vec()));
+        assert!(StdGeluFactory.create(&bad_attr, &[]).is_err());
+
+        // 2. Parallel Float64 disjoint MaybeUninit<f64> direct write (native-endian typed view).
+        let n = if cfg!(miri) { 64usize } else { 16_384usize };
+        let vals: Vec<f64> = (0..n).map(|i| (i % 17) as f64 * 0.25 - 2.0).collect();
+        let shape = [n];
+        let x_view = TensorView::new(
+            DevicePtr(vals.as_ptr().cast()),
+            DataType::Float64,
+            &shape,
+            &[1],
+            DeviceId::cpu(),
+        );
+        let mut uninit = vec![MaybeUninit::<f64>::uninit(); n];
+        let mut ov = TensorMut::new(
+            DevicePtrMut(uninit.as_mut_ptr().cast()),
+            DataType::Float64,
+            &shape,
+            &[1],
+            DeviceId::cpu(),
+        );
+        let k = StdGeluKernel {
+            tanh: false,
+            flops: None,
+        };
+        assert!(!k.uses_workspace());
+        let before = PARALLEL_GELU_F64_NATIVE_DISPATCHES.load(Ordering::Relaxed);
+        k.execute(&[x_view], std::slice::from_mut(&mut ov)).unwrap();
+        let after = PARALLEL_GELU_F64_NATIVE_DISPATCHES.load(Ordering::Relaxed);
+        if expect_native {
+            assert!(after > before, "Gelu f64 disjoint expected Backend::Native");
+        }
+        for (i, slot) in uninit.iter().enumerate() {
+            let got = unsafe { slot.assume_init() };
+            assert_eq!(got, gelu_f64_scalar(vals[i], false));
+        }
+
+        // Contrib Gelu must preserve Float64 range without f32 overflow (1e40 stays finite).
+        let big_f64 = [1e40_f64, -1e40_f64];
+        let mut big_out = [MaybeUninit::<f64>::uninit(); 2];
+        GeluKernel::default()
+            .execute(
+                &[TensorView::new(
+                    DevicePtr(big_f64.as_ptr().cast()),
+                    DataType::Float64,
+                    &[2],
+                    &[1],
+                    DeviceId::cpu(),
+                )],
+                &mut [TensorMut::new(
+                    DevicePtrMut(big_out.as_mut_ptr().cast()),
+                    DataType::Float64,
+                    &[2],
+                    &[1],
+                    DeviceId::cpu(),
+                )],
+            )
+            .unwrap();
+        assert!((unsafe { big_out[0].assume_init() } - 1e40_f64).abs() <= 1e26_f64);
+        assert_eq!(unsafe { big_out[1].assume_init() }, 0.0);
+
+        // 3. Parallel Float64 exact in-place.
+        let mut inplace = vals.clone();
+        let ptr = inplace.as_mut_ptr();
+        let before = PARALLEL_GELU_F64_NATIVE_DISPATCHES.load(Ordering::Relaxed);
+        StdGeluKernel {
+            tanh: true,
+            flops: None,
+        }
+        .execute(
+            &[TensorView::new(
+                DevicePtr(ptr.cast()),
+                DataType::Float64,
+                &shape,
+                &[1],
+                DeviceId::cpu(),
+            )],
+            &mut [TensorMut::new(
+                DevicePtrMut(ptr.cast()),
+                DataType::Float64,
+                &shape,
+                &[1],
+                DeviceId::cpu(),
+            )],
+        )
+        .unwrap();
+        let after = PARALLEL_GELU_F64_NATIVE_DISPATCHES.load(Ordering::Relaxed);
+        if expect_native {
+            assert!(after > before, "Gelu f64 in-place expected Backend::Native");
+        }
+        for (i, &got) in inplace.iter().enumerate() {
+            let want = gelu_f64_scalar(vals[i], true);
+            assert!((got - want).abs() <= 1e-14, "idx {i}: {got} != {want}");
+        }
+
+        // 4. Float32 exact in-place on GeluKernel (verifies scoped Cow borrow drop before finish_mapped).
+        let mut f32_buf = [-1.0f32, 0.0, 1.0, 2.0];
+        let fptr = f32_buf.as_mut_ptr();
+        GeluKernel::default()
+            .execute(
+                &[TensorView::new(
+                    DevicePtr(fptr.cast()),
+                    DataType::Float32,
+                    &[4],
+                    &[1],
+                    DeviceId::cpu(),
+                )],
+                &mut [TensorMut::new(
+                    DevicePtrMut(fptr.cast()),
+                    DataType::Float32,
+                    &[4],
+                    &[1],
+                    DeviceId::cpu(),
+                )],
+            )
+            .unwrap();
+        assert_eq!(f32_buf[1], 0.0);
+        assert!((f32_buf[2] - reference(1.0)).abs() <= 1e-6);
+
+        // 5. Reject mismatched output shape and non-host device.
+        let mut bad_shape = Owned::zeros(DataType::Float64, &[2, n / 2]);
+        assert!(k.execute(&[x_view], &mut [bad_shape.view_mut()]).is_err());
+        let gpu_in = TensorView::new(
+            DevicePtr(std::ptr::NonNull::<f64>::dangling().as_ptr().cast()),
+            DataType::Float64,
+            &shape,
+            &[1],
+            DeviceId::cuda(0),
+        );
+        assert!(k.execute(&[gpu_in], std::slice::from_mut(&mut ov)).is_err());
     }
 }

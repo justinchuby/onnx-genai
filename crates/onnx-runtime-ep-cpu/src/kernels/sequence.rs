@@ -7,7 +7,7 @@ use onnx_runtime_ir::{DataType, Node};
 
 use super::{
     check_arity, elem_size, to_dense_bytes, to_dense_f32, to_dense_i64, view_may_overlap_output,
-    write_dense_bytes, write_dense_f32,
+    write_dense_bytes,
 };
 use crate::dtype::{ComputeDomain, NumericElem, byte_ranges_overlap, to_dense, write_dense};
 
@@ -341,6 +341,10 @@ impl KernelFactory for Range27Factory {
 }
 
 impl Kernel for Range27Kernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         execute_range(inputs, outputs, Some(self.stash_type))
     }
@@ -368,12 +372,137 @@ impl Kernel for RangeKernel {
     }
 }
 
+#[cfg(not(target_endian = "little"))]
+trait RangeLeBytes: NumericElem + Copy {
+    fn push_le_bytes(self, out: &mut Vec<u8>);
+}
+
+#[cfg(not(target_endian = "little"))]
+impl RangeLeBytes for f32 {
+    fn push_le_bytes(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
+}
+#[cfg(not(target_endian = "little"))]
+impl RangeLeBytes for f64 {
+    fn push_le_bytes(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
+}
+#[cfg(not(target_endian = "little"))]
+impl RangeLeBytes for half::f16 {
+    fn push_le_bytes(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
+}
+#[cfg(not(target_endian = "little"))]
+impl RangeLeBytes for half::bf16 {
+    fn push_le_bytes(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
+}
+#[cfg(not(target_endian = "little"))]
+impl RangeLeBytes for i16 {
+    fn push_le_bytes(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
+}
+#[cfg(not(target_endian = "little"))]
+impl RangeLeBytes for i32 {
+    fn push_le_bytes(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
+}
+#[cfg(not(target_endian = "little"))]
+impl RangeLeBytes for i64 {
+    fn push_le_bytes(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
+}
+
+#[cfg(target_endian = "little")]
+fn write_range_values<T: NumericElem + Copy>(
+    output: &mut TensorMut,
+    count: usize,
+    mut elem: impl FnMut(usize) -> T,
+) -> Result<()> {
+    if output.shape != [count] {
+        return Err(EpError::KernelFailed(format!(
+            "Range: output shape {:?} does not match expected [{count}]",
+            output.shape
+        )));
+    }
+    if count == 0 {
+        return Ok(());
+    }
+    if crate::dtype::output_direct_write_eligible_typed::<T>(output, count, &[]) {
+        // SAFETY: `output_direct_write_eligible_typed::<T>` verified a contiguous,
+        // aligned, host-accessible `T` output of `count` elements, and every slot
+        // is initialized below.
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(output.data_ptr_mut::<std::mem::MaybeUninit<T>>(), count)
+        };
+        for (i, slot) in dst.iter_mut().enumerate() {
+            slot.write(elem(i));
+        }
+        return Ok(());
+    }
+    let mut out = alloc_range_output::<T>(count)?;
+    for i in 0..count {
+        out.push(elem(i));
+    }
+    write_dense::<T>(output, &out)
+}
+
+#[cfg(not(target_endian = "little"))]
+fn write_range_values<T: RangeLeBytes>(
+    output: &mut TensorMut,
+    count: usize,
+    mut elem: impl FnMut(usize) -> T,
+) -> Result<()> {
+    if output.shape != [count] {
+        return Err(EpError::KernelFailed(format!(
+            "Range: output shape {:?} does not match expected [{count}]",
+            output.shape
+        )));
+    }
+    if count == 0 {
+        return Ok(());
+    }
+    let byte_len = count
+        .checked_mul(std::mem::size_of::<T>())
+        .filter(|&b| b <= isize::MAX as usize)
+        .ok_or_else(|| EpError::KernelFailed("Range output byte length overflow".into()))?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(byte_len).map_err(|_| {
+        EpError::KernelFailed(format!(
+            "Range output too large: failed to allocate {byte_len} bytes"
+        ))
+    })?;
+    for i in 0..count {
+        elem(i).push_le_bytes(&mut bytes);
+    }
+    write_dense_bytes(output, &bytes)
+}
+
 fn execute_range(
     inputs: &[TensorView],
     outputs: &mut [TensorMut],
     stash_type: Option<i64>,
 ) -> Result<()> {
     check_arity("Range", inputs, outputs, 3, 3, 1)?;
+    for (slot, input) in inputs.iter().enumerate() {
+        input.validate()?;
+        if !input.device.is_host_accessible() {
+            return Err(EpError::InvalidTensorView {
+                reason: format!(
+                    "Range: input {slot} is on non-host device {:?}; transfer it to CPU first",
+                    input.device
+                ),
+            });
+        }
+    }
+    crate::dtype::validate_host_output("Range", &outputs[0])?;
     if inputs.iter().any(|v| !v.shape.is_empty()) {
         return Err(EpError::KernelFailed(
             "Range: inputs must be scalars".into(),
@@ -402,9 +531,7 @@ fn execute_range(
                 ));
             }
             let count = float_range_count(start, limit, delta)?;
-            let mut out = alloc_range_output::<f32>(count)?;
-            out.extend((0..count).map(|i| start + i as f32 * delta));
-            write_dense_f32(&mut outputs[0], &out)
+            write_range_values::<f32>(&mut outputs[0], count, |i| start + i as f32 * delta)
         }
         DataType::Float16 | DataType::BFloat16 => {
             let start = crate::dtype::to_dense_f32_widen("Range", &inputs[0])?[0];
@@ -418,26 +545,28 @@ fn execute_range(
             match stash_type.unwrap_or(1) {
                 1 => {
                     let count = float_range_count(start, limit, delta)?;
-                    let mut out = alloc_range_output::<f32>(count)?;
-                    out.extend((0..count).map(|i| start + i as f32 * delta));
-                    crate::dtype::write_dense_f32_narrow("Range", &mut outputs[0], &out)
+                    if inputs[0].dtype == DataType::Float16 {
+                        write_range_values::<half::f16>(&mut outputs[0], count, |i| {
+                            half::f16::from_f32(start + i as f32 * delta)
+                        })
+                    } else {
+                        write_range_values::<half::bf16>(&mut outputs[0], count, |i| {
+                            half::bf16::from_f32(start + i as f32 * delta)
+                        })
+                    }
                 }
                 11 => {
                     let (start, limit, delta) =
                         (f64::from(start), f64::from(limit), f64::from(delta));
                     let count = double_range_count(start, limit, delta)?;
                     if inputs[0].dtype == DataType::Float16 {
-                        let mut out = alloc_range_output::<half::f16>(count)?;
-                        out.extend(
-                            (0..count).map(|i| half::f16::from_f64(start + i as f64 * delta)),
-                        );
-                        write_dense(&mut outputs[0], &out)
+                        write_range_values::<half::f16>(&mut outputs[0], count, |i| {
+                            half::f16::from_f64(start + i as f64 * delta)
+                        })
                     } else {
-                        let mut out = alloc_range_output::<half::bf16>(count)?;
-                        out.extend(
-                            (0..count).map(|i| half::bf16::from_f64(start + i as f64 * delta)),
-                        );
-                        write_dense(&mut outputs[0], &out)
+                        write_range_values::<half::bf16>(&mut outputs[0], count, |i| {
+                            half::bf16::from_f64(start + i as f64 * delta)
+                        })
                     }
                 }
                 invalid => Err(EpError::KernelFailed(format!(
@@ -450,9 +579,7 @@ fn execute_range(
             let limit = to_dense::<f64>(&inputs[1])?[0];
             let delta = to_dense::<f64>(&inputs[2])?[0];
             let count = double_range_count(start, limit, delta)?;
-            let mut out = alloc_range_output::<f64>(count)?;
-            out.extend((0..count).map(|i| start + i as f64 * delta));
-            write_dense(&mut outputs[0], &out)
+            write_range_values::<f64>(&mut outputs[0], count, |i| start + i as f64 * delta)
         }
         DataType::Int16 => {
             let start = i64::from(to_dense::<i16>(&inputs[0])?[0]);
@@ -464,9 +591,14 @@ fn execute_range(
                 ));
             }
             let count = int_range_count(start, limit, delta)?;
-            let mut out = alloc_range_output::<i16>(count)?;
-            out.extend((0..count).map(|i| (start + i as i64 * delta) as i16));
-            write_dense(&mut outputs[0], &out)
+            if count > 0 {
+                let last = start as i128 + (count - 1) as i128 * delta as i128;
+                i16::try_from(last)
+                    .map_err(|_| EpError::KernelFailed("Range: value overflow".into()))?;
+            }
+            write_range_values::<i16>(&mut outputs[0], count, |i| {
+                (start as i128 + i as i128 * delta as i128) as i16
+            })
         }
         DataType::Int64 => {
             let (start, limit, delta) = (
@@ -480,14 +612,14 @@ fn execute_range(
                 ));
             }
             let count = int_range_count(start, limit, delta)?;
-            let mut out = alloc_range_output::<i64>(count)?;
-            for i in 0..count {
-                let v = i64::try_from(start as i128 + i as i128 * delta as i128)
+            if count > 0 {
+                let last = start as i128 + (count - 1) as i128 * delta as i128;
+                i64::try_from(last)
                     .map_err(|_| EpError::KernelFailed("Range: value overflow".into()))?;
-                out.push(v);
             }
-            let bytes: Vec<u8> = out.iter().flat_map(|v| v.to_le_bytes()).collect();
-            write_dense_bytes(&mut outputs[0], &bytes)
+            write_range_values::<i64>(&mut outputs[0], count, |i| {
+                (start as i128 + i as i128 * delta as i128) as i64
+            })
         }
         DataType::Int32 => {
             let (start, limit, delta) = (
@@ -501,14 +633,14 @@ fn execute_range(
                 ));
             }
             let count = int_range_count(start, limit, delta)?;
-            let mut out = alloc_range_output::<i32>(count)?;
-            for i in 0..count {
-                let value = i32::try_from(start as i128 + i as i128 * delta as i128)
+            if count > 0 {
+                let last = start as i128 + (count - 1) as i128 * delta as i128;
+                i32::try_from(last)
                     .map_err(|_| EpError::KernelFailed("Range: value overflow".into()))?;
-                out.push(value);
             }
-            let bytes: Vec<u8> = out.iter().flat_map(|v| v.to_le_bytes()).collect();
-            write_dense_bytes(&mut outputs[0], &bytes)
+            write_range_values::<i32>(&mut outputs[0], count, |i| {
+                (start as i128 + i as i128 * delta as i128) as i32
+            })
         }
         dtype => Err(EpError::KernelFailed(format!(
             "Range: unsupported dtype {dtype:?}"
@@ -530,6 +662,10 @@ impl KernelFactory for CumSumFactory {
     }
 }
 impl Kernel for CumSumKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         execute_cumulative(
             "CumSum",
@@ -561,6 +697,10 @@ impl KernelFactory for CumProdFactory {
     }
 }
 impl Kernel for CumProdKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         execute_cumulative(
             "CumProd",
@@ -1778,6 +1918,130 @@ mod tests {
                 x.to_u16_bits()[0],
                 x.to_u16_bits()[1]
             ]
+        );
+    }
+
+    #[test]
+    fn range_direct_uninit_all_dtypes_and_host_guards_miri() {
+        use onnx_runtime_ep_api::{DevicePtr, DevicePtrMut};
+        use onnx_runtime_ir::DeviceId;
+        use std::mem::MaybeUninit;
+
+        assert!(!RangeKernel.uses_workspace());
+        assert!(!Range27Kernel { stash_type: 1 }.uses_workspace());
+        assert!(
+            !CumSumKernel {
+                exclusive: false,
+                reverse: false,
+            }
+            .uses_workspace()
+        );
+        assert!(
+            !CumProdKernel {
+                exclusive: false,
+                reverse: false,
+            }
+            .uses_workspace()
+        );
+
+        // Direct MaybeUninit<i64> write with zero intermediate Vec.
+        let (s64, l64, d64) = (10i64, 2i64, -3i64);
+        let mk_i64 = |p: &i64| {
+            TensorView::new(
+                DevicePtr((p as *const i64).cast()),
+                DataType::Int64,
+                &[],
+                &[],
+                DeviceId::cpu(),
+            )
+        };
+        let mut out_i64 = [MaybeUninit::<i64>::uninit(); 3];
+        let ov_i64 = TensorMut::new(
+            DevicePtrMut(out_i64.as_mut_ptr().cast()),
+            DataType::Int64,
+            &[3],
+            &[1],
+            DeviceId::cpu(),
+        );
+        RangeKernel
+            .execute(&[mk_i64(&s64), mk_i64(&l64), mk_i64(&d64)], &mut [ov_i64])
+            .unwrap();
+        let got_i64: Vec<i64> = out_i64
+            .into_iter()
+            .map(|s| unsafe { s.assume_init() })
+            .collect();
+        assert_eq!(got_i64, [10, 7, 4]);
+
+        // Direct MaybeUninit<f64> write.
+        let (sf, lf, df) = (0.5f64, 2.0f64, 0.5f64);
+        let mk_f64 = |p: &f64| {
+            TensorView::new(
+                DevicePtr((p as *const f64).cast()),
+                DataType::Float64,
+                &[],
+                &[],
+                DeviceId::cpu(),
+            )
+        };
+        let mut out_f64 = [MaybeUninit::<f64>::uninit(); 3];
+        let ov_f64 = TensorMut::new(
+            DevicePtrMut(out_f64.as_mut_ptr().cast()),
+            DataType::Float64,
+            &[3],
+            &[1],
+            DeviceId::cpu(),
+        );
+        RangeKernel
+            .execute(&[mk_f64(&sf), mk_f64(&lf), mk_f64(&df)], &mut [ov_f64])
+            .unwrap();
+        let got_f64: Vec<f64> = out_f64
+            .into_iter()
+            .map(|s| unsafe { s.assume_init() })
+            .collect();
+        assert_eq!(got_f64, [0.5, 1.0, 1.5]);
+
+        // Mismatched output shape rejected before writing.
+        let mut wrong_shape = Owned::zeros(DataType::Int64, &[2]);
+        assert!(
+            RangeKernel
+                .execute(
+                    &[mk_i64(&s64), mk_i64(&l64), mk_i64(&d64)],
+                    &mut [wrong_shape.view_mut()],
+                )
+                .is_err()
+        );
+
+        // Non-host input / output rejected cleanly.
+        let gpu_in = TensorView::new(
+            DevicePtr(std::ptr::NonNull::<i64>::dangling().as_ptr().cast()),
+            DataType::Int64,
+            &[],
+            &[],
+            DeviceId::cuda(0),
+        );
+        let mut host_out = Owned::zeros(DataType::Int64, &[3]);
+        assert!(
+            RangeKernel
+                .execute(
+                    &[gpu_in, mk_i64(&l64), mk_i64(&d64)],
+                    &mut [host_out.view_mut()]
+                )
+                .is_err()
+        );
+        let mut gpu_out = TensorMut::new(
+            DevicePtrMut(std::ptr::NonNull::<i64>::dangling().as_ptr().cast()),
+            DataType::Int64,
+            &[3],
+            &[1],
+            DeviceId::cuda(0),
+        );
+        assert!(
+            RangeKernel
+                .execute(
+                    &[mk_i64(&s64), mk_i64(&l64), mk_i64(&d64)],
+                    std::slice::from_mut(&mut gpu_out),
+                )
+                .is_err()
         );
     }
 }
