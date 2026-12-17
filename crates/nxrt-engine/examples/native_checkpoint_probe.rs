@@ -161,17 +161,13 @@ impl QnnTarget {
         })
     }
 
-    fn open_contexts(
-        &self,
-        performance_mode: HtpPerformanceMode,
-        allow_fp16: bool,
-    ) -> anyhow::Result<Vec<Arc<QnnSharedContext>>> {
+    fn open_contexts(&self, allow_fp16: bool) -> anyhow::Result<Vec<Arc<QnnSharedContext>>> {
         self.backends
             .iter()
             .map(|&kind| {
                 let config = match kind {
                     QnnBackendKind::Htp => QnnConfig::htp().with_htp(|htp| {
-                        htp.performance_mode = performance_mode;
+                        htp.performance_mode = HtpPerformanceMode::Disabled;
                         htp.precision = if allow_fp16 {
                             HtpPrecision::Float16
                         } else {
@@ -576,20 +572,27 @@ fn main() -> anyhow::Result<()> {
     let (native, provider, placement, prompt) = if host_staged {
         let power = qnn_power.unwrap_or(HtpPerformanceMode::Balanced);
         let contexts = match &qnn_target {
-            Some(target) => target.open_contexts(power, qnn_allow_fp16)?,
+            Some(target) => target.open_contexts(qnn_allow_fp16)?,
             None => Vec::new(),
         };
+        let prepared = Engine::prepare_model_source(model, &config, None, Default::default())
+            .context("admit the complete original checkpoint before QNN session construction")?;
+        // Validate the requested device early, but do not vote HTP clocks
+        // during Host-only file verification and model admission.
         let htp_power_vote = contexts
             .iter()
             .map(|context| context.runtime())
             .find(|runtime| runtime.backend() == QnnBackendKind::Htp)
-            .map(|runtime| runtime.has_htp_perf_vote());
-        let prepared = Engine::prepare_model_source(model, &config, None, Default::default())
-            .context("admit the complete original checkpoint before QNN session construction")?;
+            .map(|runtime| {
+                runtime
+                    .set_htp_performance_mode(power)
+                    .with_context(|| format!("apply the requested HTP {power:?} power profile"))
+            })
+            .transpose()?;
         host_decoder = prepared.open_host_staged_decoder(&dimensions, |mut fallback| {
             for context in contexts.into_iter().rev() {
                 fallback = Arc::new(
-                    QnnExecutionProvider::from_shared_context(context)
+                    QnnExecutionProvider::with_shared_context(context, None)
                         .with_host_fallback(fallback)?,
                 );
             }

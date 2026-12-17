@@ -17,7 +17,7 @@ use nxrt_ir::{
     Attribute, DataType, DeviceId, DeviceType, Graph, Node, NodeId, Shape, TensorLayout,
 };
 
-use crate::config::{QnnBackendKind, QnnConfig};
+use crate::config::{HtpPrecision, QnnBackendKind, QnnConfig};
 use crate::error::Result;
 use crate::kernel::QnnCompiledGraphKernel;
 use crate::partition::{compile_partition, partition_graph};
@@ -125,25 +125,25 @@ impl QnnExecutionProvider {
     ///
     /// Use this to share ONE `QnnContext` and ONE deduplicated weight bank across arbitrary
     /// sessions (e.g., `AR-64` prefill + `AR-1` decode, multi-context buckets, speculative
-    /// draft + verify, or sibling sessions).
-    pub fn with_shared_context(config: QnnConfig, shared_context: Arc<QnnSharedContext>) -> Self {
-        let cell = OnceLock::new();
-        let _ = cell.set(shared_context);
+    /// draft + verify, or sibling sessions). Backend and tuning always come
+    /// from that context; callers may override only the graph name prefix.
+    pub fn with_shared_context(
+        shared_context: Arc<QnnSharedContext>,
+        graph_name_prefix: Option<&str>,
+    ) -> Self {
+        let mut config = shared_context.runtime().config().clone();
+        if let Some(prefix) = graph_name_prefix {
+            config.graph_name_prefix = Some(prefix.to_owned());
+        }
         Self {
             identity: Arc::new(QnnProviderIdentity {
                 config,
-                shared_context: cell,
+                shared_context: OnceLock::from(shared_context),
                 restored_context: Mutex::new(None),
                 group_guards: Mutex::new(Vec::new()),
             }),
             host_fallback: None,
         }
-    }
-
-    /// Convenience constructor reusing `shared_context`'s configuration and backend.
-    pub fn from_shared_context(shared_context: Arc<QnnSharedContext>) -> Self {
-        let config = shared_context.runtime().config().clone();
-        Self::with_shared_context(config, shared_context)
     }
 
     /// Hand unclaimed ops to a provider using the same Host tensor boundary.
@@ -319,6 +319,16 @@ impl ExecutionProvider for QnnExecutionProvider {
         // Host-accessible staging buffers feed QNN's `Qnn_ClientBuffer_t` / `rpcmem` I/O;
         // compiled `QnnCompiledGraph` nodes carry `DeviceType::Qnn` for tracing.
         DeviceId::cpu()
+    }
+
+    fn allows_weight_subgraph_precomputation(&self) -> bool {
+        // Extra constant evaluation can replace a compact CPU weight program
+        // with ordinary float tensors and select a different arithmetic path.
+        self.host_fallback.as_ref().is_none_or(|fallback| {
+            !(self.backend_kind() == QnnBackendKind::Htp
+                && self.config().htp.precision == HtpPrecision::PreserveFloat32)
+                && fallback.allows_weight_subgraph_precomputation()
+        })
     }
 
     fn initialize(&mut self, _config: &EpConfig) -> nxrt_ep_api::Result<()> {
@@ -651,8 +661,12 @@ impl ExecutionProvider for QnnExecutionProvider {
                     QuantizationFormat::Int16,
                     QuantizationFormat::UInt16,
                     QuantizationFormat::Float16,
-                    QuantizationFormat::Float32,
                 ];
+                if self.config().htp.precision != HtpPrecision::PreserveFloat32 {
+                    profile
+                        .supported_quantization
+                        .push(QuantizationFormat::Float32);
+                }
                 profile.supports_weight_sharing = self.identity.config.htp.weight_sharing_enabled;
             }
             QnnBackendKind::Gpu => {

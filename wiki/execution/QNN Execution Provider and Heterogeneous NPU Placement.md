@@ -98,9 +98,9 @@ flowchart TB
 
 `HtpConfig`（`config.rs`）把 Hexagon NPU 的关键性能与内存开关作为显式字段暴露:
 
-- **DCVS v3 功耗投票（`HtpPerformanceMode`）**:支持 `Burst`（默认，配置激进 RPC 轮询 `rpc_polling_time_us = 9999` 与低控制延迟 `rpc_control_latency_us = 100`）、`SustainedHighPerformance`、`Balanced`、`PowerSaver` 与 `Disabled`（离线 prepare）。
+- **DCVS v3 功耗投票（`HtpPerformanceMode`）**:支持 `Burst`（默认，配置激进 RPC 轮询 `rpc_polling_time_us = 9999` 与低控制延迟 `rpc_control_latency_us = 100`）、`SustainedHighPerformance`、`Balanced`、`PowerSaver` 与 `Disabled`（离线 prepare）。`native_checkpoint_probe` 先检查所选后端能否初始化，等 Host 侧完成模型准入后再应用所请求的功耗投票。
 - **图优化与片上资源**:支持 `optimization_level`（默认 `opt_mode=3`）、`vtcm_size_mb`、`num_hvx_threads`、`enable_dlbc` / `enable_dlbc_weights`（DDR 带宽压缩）、`weights_packing`、`advanced_activation_fusion`、`enable_slc_allocator`、`enable_vtcm_retention`、`enable_cached_weights` 与 `hmx_timeout_interval_us`。
-- **精度控制**:`HtpPrecision::Default` 不保证实际执行 FP32 运算；部分 QAIRT 版本会在 HTP 上使用 FP16。使用 `HtpPrecision::PreserveFloat32` 和 CPU 回退可将含 FP32 张量的算子留在 CPU；显式 FP16、量化与非浮点算子仍可参与放置。可选的 `enable_high_precision_sigmoid` 请求驱动使用更高精度的 sigmoid；它不等于全图 FP32。
+- **精度控制**:`HtpPrecision::Default` 不保证实际执行 FP32 运算；部分 QAIRT 版本会在 HTP 上使用 FP16。`HtpPrecision::PreserveFloat32` 不让 HTP 认领含 FP32 张量的算子；显式 FP16、量化与非浮点算子仍可参与放置。配置 Host 回退时，该策略也跳过额外的全图权重预计算，避免改变回退路径的权重表示和内核选择。可选的 `enable_high_precision_sigmoid` 请求驱动使用更高精度的 sigmoid；它不等于全图 FP32。
 - **注册 HTP 共享暂存缓冲（`rpcmem.rs`、`kernel.rs`）**:开启 `enable_rpcmem_zero_copy` 时通过 `RpcMemLoader` 分配 ION/DMA-BUF 共享暂存缓冲并调用 `QnnMem_register` 注册给 HTP，减少 HTP 驱动侧的二次搬运；但每次图执行仍会把调用方输入拷贝进该暂存缓冲并在执行后把输出拷回调用方缓冲。遇到量化张量、空张量、缺少 `rpcmem` 支持或注册失败时，自动回退到 `QNN_TENSORMEMTYPE_RAW`。
 
 ### 3. `QnnSharedContext` 跨会话权重去重与二进制保存/恢复
@@ -108,6 +108,7 @@ flowchart TB
 在 `shared_context.rs` 中，每个常量权重张量按 `(Qnn_DataType_t, dims, QuantEncoding, raw_bytes)` 计算带域标签 `nxrt-qnn-weight-v1` 的 256 位 SHA-256 `WeightId`。需要区分三层不同语义:
 
 1. **宿主侧去重与后端上下文张量复用**:同一 `QnnSharedContext` 在宿主侧按 `WeightId` 对相同权重去重，并尝试通过 `QnnTensor_createContextTensor` 注册为共享上下文张量（配合 `weight_sharing_enabled`）；若后端或张量编码不支持上下文张量注册，则回退为逐图静态张量。
+   `QnnExecutionProvider::with_shared_context(context, Some("ar1"))` 继承上下文的后端和调优配置，只为调用方覆盖图名前缀。
 2. **单 `.bin` 序列化与恢复**:一个 `QnnSharedContext` 可通过原生二进制 save/load API 把其中所有已编译图和共享权重序列化为单个 `.bin` 文件。恢复时由单个 `QnnSharedContext` 加载该 `.bin`（此时应用 `share_resources` 配置），再按图名取出各会话的子图句柄；若由两个独立的上下文实例各自加载同一 `.bin` 文件，则不会在内存中共享活动上下文。
 3. **测试隔离**:单元测试通过 `mock.rs` 中的纯 Rust QNN C API 模拟实现在无高通硬件的 CI 主机与 Miri 下验证 FFI 布局、指针生命周期与共享上下文契约。
 
