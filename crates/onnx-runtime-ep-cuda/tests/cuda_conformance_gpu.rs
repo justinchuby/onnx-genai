@@ -1031,6 +1031,248 @@ fn resize_cases() -> Vec<Case> {
         },
     ];
     cases.extend(resize_symmetric_cases());
+    cases.extend([
+        Case {
+            label: "Resize[cubic,half-pixel,exclude-outside,f32]".into(),
+            op: "Resize",
+            domain: "",
+            opset: 18,
+            inputs: vec![
+                float_input(
+                    DataType::Float32,
+                    &[1, 1, 4, 4],
+                    &(0..16).map(|v| (v as f32) * 0.5 + 1.0).collect::<Vec<_>>(),
+                ),
+                input(DataType::Float32, &[0], &[] as &[f32]),
+                input(DataType::Float32, &[0], &[] as &[f32]),
+                input(DataType::Int64, &[4], &[1_i64, 1, 6, 7]),
+            ],
+            outputs: vec![(DataType::Float32, vec![1, 1, 6, 7])],
+            attrs: vec![
+                ("mode", Attribute::String(b"cubic".to_vec())),
+                ("cubic_coeff_a", Attribute::Float(-0.5)),
+                ("exclude_outside", Attribute::Int(1)),
+            ],
+            compare: Compare::Float { tol: 1e-5 },
+        },
+        Case {
+            label: "Resize[linear,antialias,downsample,f32]".into(),
+            op: "Resize",
+            domain: "",
+            opset: 18,
+            inputs: vec![
+                float_input(
+                    DataType::Float32,
+                    &[1, 1, 6, 8],
+                    &(0..48)
+                        .map(|v| ((v * 7) % 13) as f32 * 0.25)
+                        .collect::<Vec<_>>(),
+                ),
+                input(DataType::Float32, &[0], &[] as &[f32]),
+                input(DataType::Float32, &[0], &[] as &[f32]),
+                input(DataType::Int64, &[4], &[1_i64, 1, 3, 4]),
+            ],
+            outputs: vec![(DataType::Float32, vec![1, 1, 3, 4])],
+            attrs: vec![
+                ("mode", Attribute::String(b"linear".to_vec())),
+                ("antialias", Attribute::Int(1)),
+            ],
+            compare: Compare::Float { tol: 1e-5 },
+        },
+        Case {
+            label: "Resize[cubic,antialias,downsample,f64]".into(),
+            op: "Resize",
+            domain: "",
+            opset: 19,
+            inputs: vec![
+                input(
+                    DataType::Float64,
+                    &[1, 6, 6],
+                    &(0..36).map(|v| (v as f64) * 0.3 - 4.0).collect::<Vec<_>>(),
+                ),
+                input(DataType::Float64, &[0], &[] as &[f64]),
+                input(DataType::Float32, &[0], &[] as &[f32]),
+                input(DataType::Int64, &[3], &[1_i64, 3, 4]),
+            ],
+            outputs: vec![(DataType::Float64, vec![1, 3, 4])],
+            attrs: vec![
+                ("mode", Attribute::String(b"cubic".to_vec())),
+                ("antialias", Attribute::Int(1)),
+                ("exclude_outside", Attribute::Int(1)),
+            ],
+            compare: Compare::Float { tol: 1e-6 },
+        },
+        Case {
+            label: "Resize[linear,pytorch-half-pixel,f32]".into(),
+            op: "Resize",
+            domain: "",
+            opset: 18,
+            inputs: vec![
+                float_input(DataType::Float32, &[1, 1, 2, 3], &image),
+                input(DataType::Float32, &[0], &[] as &[f32]),
+                input(DataType::Float32, &[0], &[] as &[f32]),
+                input(DataType::Int64, &[4], &[1_i64, 1, 1, 5]),
+            ],
+            outputs: vec![(DataType::Float32, vec![1, 1, 1, 5])],
+            attrs: vec![
+                ("mode", Attribute::String(b"linear".to_vec())),
+                (
+                    "coordinate_transformation_mode",
+                    Attribute::String(b"pytorch_half_pixel".to_vec()),
+                ),
+            ],
+            compare: Compare::Float { tol: 1e-5 },
+        },
+        Case {
+            label: "Resize[linear,tf-crop-and-resize,roi,extrapolation]".into(),
+            op: "Resize",
+            domain: "",
+            opset: 18,
+            inputs: vec![
+                float_input(DataType::Float32, &[1, 1, 2, 3], &image),
+                input(
+                    DataType::Float32,
+                    &[8],
+                    &[0.0_f32, 0.0, -0.5, 0.25, 1.0, 1.0, 1.5, 1.25],
+                ),
+                input(DataType::Float32, &[0], &[] as &[f32]),
+                input(DataType::Int64, &[4], &[1_i64, 1, 4, 4]),
+            ],
+            outputs: vec![(DataType::Float32, vec![1, 1, 4, 4])],
+            attrs: vec![
+                ("mode", Attribute::String(b"linear".to_vec())),
+                (
+                    "coordinate_transformation_mode",
+                    Attribute::String(b"tf_crop_and_resize".to_vec()),
+                ),
+                ("extrapolation_value", Attribute::Float(-9.5)),
+            ],
+            compare: Compare::Float { tol: 1e-5 },
+        },
+        Case {
+            label: "Resize[linear,not-larger,aspect-ratio,f32]".into(),
+            op: "Resize",
+            domain: "",
+            opset: 18,
+            inputs: vec![
+                float_input(DataType::Float32, &[1, 1, 2, 3], &image),
+                input(DataType::Float32, &[0], &[] as &[f32]),
+                input(DataType::Float32, &[0], &[] as &[f32]),
+                input(DataType::Int64, &[2], &[6_i64, 5]),
+            ],
+            outputs: vec![(DataType::Float32, vec![1, 1, 3, 5])],
+            attrs: vec![
+                ("mode", Attribute::String(b"linear".to_vec())),
+                (
+                    "keep_aspect_ratio_policy",
+                    Attribute::String(b"not_larger".to_vec()),
+                ),
+                ("axes", Attribute::Ints(vec![2, 3])),
+            ],
+            compare: Compare::Float { tol: 1e-5 },
+        },
+        Case {
+            label: "Resize[linear,not-smaller,aspect-ratio,f32]".into(),
+            op: "Resize",
+            domain: "",
+            opset: 18,
+            inputs: vec![
+                float_input(DataType::Float32, &[1, 1, 2, 3], &image),
+                input(DataType::Float32, &[0], &[] as &[f32]),
+                input(DataType::Float32, &[0], &[] as &[f32]),
+                input(DataType::Int64, &[2], &[6_i64, 5]),
+            ],
+            outputs: vec![(DataType::Float32, vec![1, 1, 6, 9])],
+            attrs: vec![
+                ("mode", Attribute::String(b"linear".to_vec())),
+                (
+                    "keep_aspect_ratio_policy",
+                    Attribute::String(b"not_smaller".to_vec()),
+                ),
+                ("axes", Attribute::Ints(vec![2, 3])),
+            ],
+            compare: Compare::Float { tol: 1e-5 },
+        },
+        Case {
+            label: "Resize[linear,antialias,f64,no-overflow-1e308]".into(),
+            op: "Resize",
+            domain: "",
+            opset: 18,
+            inputs: vec![
+                input(DataType::Float64, &[4], &[1e308_f64, 1e308, 1e308, 1e308]),
+                input(DataType::Float32, &[0], &[] as &[f32]),
+                input(DataType::Float32, &[1], &[0.5_f32]),
+            ],
+            outputs: vec![(DataType::Float64, vec![2])],
+            attrs: vec![
+                ("mode", Attribute::String(b"linear".to_vec())),
+                ("antialias", Attribute::Int(1)),
+            ],
+            compare: Compare::ExactBytes,
+        },
+        Case {
+            label: "Resize[cubic,tf-crop-and-resize,axes-subset]".into(),
+            op: "Resize",
+            domain: "",
+            opset: 18,
+            inputs: vec![
+                input(
+                    DataType::Float32,
+                    &[2, 3],
+                    &[1.0_f32, 2.0, 4.0, 8.0, 3.0, 5.0],
+                ),
+                input(DataType::Float32, &[2], &[0.25_f32, 0.75]),
+                input(DataType::Float32, &[0], &[] as &[f32]),
+                input(DataType::Int64, &[1], &[4_i64]),
+            ],
+            outputs: vec![(DataType::Float32, vec![2, 4])],
+            attrs: vec![
+                ("mode", Attribute::String(b"cubic".to_vec())),
+                (
+                    "coordinate_transformation_mode",
+                    Attribute::String(b"tf_crop_and_resize".to_vec()),
+                ),
+                ("axes", Attribute::Ints(vec![1])),
+            ],
+            compare: Compare::Float { tol: 1e-5 },
+        },
+        Case {
+            label: "Resize[linear,antialias,empty-batch]".into(),
+            op: "Resize",
+            domain: "",
+            opset: 18,
+            inputs: vec![
+                input(DataType::Float32, &[0, 3, 8, 8], &[] as &[f32]),
+                input(DataType::Float32, &[0], &[] as &[f32]),
+                input(DataType::Float32, &[2], &[0.5_f32, 0.5]),
+            ],
+            outputs: vec![(DataType::Float32, vec![0, 3, 4, 4])],
+            attrs: vec![
+                ("mode", Attribute::String(b"linear".to_vec())),
+                ("antialias", Attribute::Int(1)),
+                ("axes", Attribute::Ints(vec![2, 3])),
+            ],
+            compare: Compare::ExactBytes,
+        },
+        Case {
+            label: "Resize[linear,f64,identity-copy-only]".into(),
+            op: "Resize",
+            domain: "",
+            opset: 18,
+            inputs: vec![
+                input(
+                    DataType::Float64,
+                    &[1, 1, 2, 3],
+                    &[1.0_f64, 2.0, 4.0, 8.0, 3.0, 5.0],
+                ),
+                input(DataType::Float32, &[0], &[] as &[f32]),
+                input(DataType::Float32, &[4], &[1.0_f32, 1.0, 1.0, 1.0]),
+            ],
+            outputs: vec![(DataType::Float64, vec![1, 1, 2, 3])],
+            attrs: vec![("mode", Attribute::String(b"linear".to_vec()))],
+            compare: Compare::ExactBytes,
+        },
+    ]);
     cases
 }
 
@@ -4431,6 +4673,16 @@ fn conformance_profile() -> Vec<ProfileEntry> {
         "native recurrence, layouts, lengths and dtypes",
     ));
     p.push(dedicated(
+        "GRU",
+        "rnn_gpu.rs",
+        "native GRU recurrence, directions, linear_before_reset and dtypes",
+    ));
+    p.push(dedicated(
+        "LSTM",
+        "rnn_gpu.rs",
+        "native LSTM recurrence, directions, peepholes, input_forget and dtypes",
+    ));
+    p.push(dedicated(
         "GatherElements",
         "indexing_gpu.rs",
         "gather along axis",
@@ -4739,6 +4991,98 @@ fn resize_19_symmetric_matches_onnx_and_cpu() {
             1e-5,
         );
     }
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
+fn resize_opset29_modes_match_cpu() {
+    let ep = require_cuda();
+    let cases = resize_cases();
+    assert!(!cases.is_empty());
+    for case in &cases {
+        run_case(&ep, case);
+    }
+    // Verify TF crop-and-resize on axes=[1] does not touch unselected axis 0,
+    // so an Inf in row 0 does not spread NaNs into row 1.
+    let tf_inf = run_cuda(
+        &ep,
+        "Resize",
+        "",
+        18,
+        &[
+            input(DataType::Float32, &[2, 2], &[f32::INFINITY, 1.0, 2.0, 3.0]),
+            input(DataType::Float32, &[2], &[0.25_f32, 0.75]),
+            input(DataType::Float32, &[0], &[] as &[f32]),
+            input(DataType::Int64, &[1], &[2_i64]),
+        ],
+        &[(DataType::Float32, vec![2, 2])],
+        &[
+            ("mode", Attribute::String(b"cubic".to_vec())),
+            (
+                "coordinate_transformation_mode",
+                Attribute::String(b"tf_crop_and_resize".to_vec()),
+            ),
+            ("axes", Attribute::Ints(vec![1])),
+        ],
+    );
+    let tf_inf_vals = decode_floats(&tf_inf[0], DataType::Float32);
+    assert!(
+        tf_inf_vals[2].is_finite() && tf_inf_vals[3].is_finite(),
+        "unselected axis 0 must not bleed Inf into row 1: {tf_inf_vals:?}"
+    );
+    // Verify cubic antialiasing merges weights clamped to the same boundary index
+    // before multiplying by +Inf (avoiding +Inf + -Inf = NaN).
+    let aa_inf = run_cuda(
+        &ep,
+        "Resize",
+        "",
+        19,
+        &[
+            input(DataType::Float32, &[4], &[f32::INFINITY, 1.0, 1.0, 1.0]),
+            input(DataType::Float32, &[0], &[] as &[f32]),
+            input(DataType::Float32, &[1], &[0.5_f32]),
+        ],
+        &[(DataType::Float32, vec![2])],
+        &[
+            ("mode", Attribute::String(b"cubic".to_vec())),
+            ("antialias", Attribute::Int(1)),
+        ],
+    );
+    let aa_inf_vals = decode_floats(&aa_inf[0], DataType::Float32);
+    assert!(
+        aa_inf_vals[0].is_infinite() && aa_inf_vals[0].is_sign_positive(),
+        "cubic antialias boundary +Inf should stay +Inf, got {aa_inf_vals:?}"
+    );
+    // Verify TF crop-and-resize skips out-of-range coordinates before integer casts.
+    let tf_huge_roi = run_cuda(
+        &ep,
+        "Resize",
+        "",
+        18,
+        &[
+            input(DataType::Float32, &[2], &[1.0_f32, 2.0]),
+            input(DataType::Float32, &[2], &[-1e30_f32, 0.5]),
+            input(DataType::Float32, &[0], &[] as &[f32]),
+            input(DataType::Int64, &[1], &[2_i64]),
+        ],
+        &[(DataType::Float32, vec![2])],
+        &[
+            ("mode", Attribute::String(b"cubic".to_vec())),
+            (
+                "coordinate_transformation_mode",
+                Attribute::String(b"tf_crop_and_resize".to_vec()),
+            ),
+            ("extrapolation_value", Attribute::Float(9.5)),
+        ],
+    );
+    let tf_huge_vals = decode_floats(&tf_huge_roi[0], DataType::Float32);
+    assert!(
+        (tf_huge_vals[0] - 9.5).abs() < 1e-5,
+        "out-of-range TF crop coordinate should use extrapolation_value, got {tf_huge_vals:?}"
+    );
 }
 #[cfg_attr(
     not(feature = "gpu-tests"),

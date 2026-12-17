@@ -294,9 +294,9 @@ not yet wired) · **🔬 custom** (needs a fused NVRTC/CUTLASS kernel).
 | `DequantizePackedGather` | `pkg.nxrt._private` | ✅ | **NVRTC-custom** | Fusion of GGUF `DequantizePacked` into axis-0 Gather with block-aligned slices; only selected slices are decoded. |
 | `GatherElements` | `` | ✅ | **NVRTC-custom** | Dtype-agnostic contiguous element gather with Int64 indices, negative axes/indices, and CPU-matched rank/dimension validation. |
 | `ScatterElements` | `` | ✅ | **NVRTC-custom** | f32/f16/bf16/Int64 values with Int32/Int64 indices. Assignment and opset 16 `add`/`mul` and opset 18 `min`/`max` preserve row-major ordering; opset 29 `mean` uses parallel accumulation and includes the original data. |
-| `TopK` (v10) | `` | ✅ | **NVRTC-custom** | Deterministic f32 per-slice selection with input `K`, arbitrary/negative axis, largest/smallest modes, and CPU tie-breaking by lower source index. |
+| `TopK` (v10) | `` | ✅ | **NVRTC-custom** | Deterministic per-slice selection for Float16/BFloat16/Float32/Float64 and signed/unsigned 8/16/32/64-bit integer inputs with Int64 `K`, arbitrary/negative axis, largest/smallest modes, and CPU tie-breaking by lower source index. |
 | `CumSum` (v11) | `` | ✅ | **NVRTC-custom** | Deterministic per-lane f32/Int64 scan with scalar axis input, negative axes, and all exclusive/reverse combinations. |
-| `RNN` (v14, v22) | `` | ✅ | **NVRTC-custom** | Standalone nxrt only; the ORT CUDA plugin leaves RNN placement unchanged. Native FP16/FP32/FP64/BF16 recurrence for both revisions. BF16 on RNN-14 is an nxrt extension; ONNX first permits it in RNN-22. Explicit sequence lengths are validated on the host before the GPU reads them; CUDA graph capture is not supported. |
+| `RNN`, `GRU`, `LSTM` (v14, v22) | `` | ✅ | **NVRTC-custom** | `RNN` is standalone nxrt only (the ORT CUDA plugin excludes `RNN`); `GRU` and `LSTM` are registered in both standalone nxrt and the ORT plugin. Native FP16/FP32/FP64/BF16 recurrence for both revisions, including GRU `linear_before_reset`, LSTM `input_forget`/peepholes/`initial_c`/`Y_c`, bidirectional/reverse, `layout`, and `clip`. BF16 on opset 14 is an nxrt extension; ONNX first permits it in opset 22. Explicit sequence lengths are validated on the host before the GPU reads them; CUDA graph capture is not supported. |
 | `Shape` | `` | ✅ | **host + H2D** | Computes the metadata-only Int64 shape vector on host, including opset-15 `start`/`end`, then uploads it. |
 | `Size` | `` | ✅ | **host + H2D** | Computes the metadata-only Int64 element count on host and uploads the scalar (`size.rs`). |
 | `Trilu` (v14) | `` | ✅ | **NVRTC-custom** | Dtype-agnostic byte copy that zeroes the elements outside the retained triangle over the trailing two dimensions (`trilu.rs`); `upper` attribute plus optional Int64 `k` diagonal input, matching the CPU EP. |
@@ -342,7 +342,7 @@ not yet wired) · **🔬 custom** (needs a fused NVRTC/CUTLASS kernel).
 | `QLinearMatMul` | `` | ✅ | **NVRTC quantization** | Int8/Uint8 operands and output. Standalone nxrt accepts a common scale dtype of Float32, Float16, or BFloat16 at opset 10+. Half scales before opset 21 are an nxrt extension, not ONNX conformance. The ORT plugin still requires Float32 scales. FP8 storage is not supported. |
 | `DequantizePacked` | `` | ✅ | **NVRTC block decode** | All 27 opset-29 GGUF profiles decode directly from device-resident UINT8 payloads into FLOAT, FLOAT16, BFLOAT16, or DOUBLE. |
 | `Dropout`, `NonZero` | `` | ✅ | **NVRTC-custom** | Inference Dropout and bounded dynamic-output coordinate extraction; dynamic metadata paths decline capture where host materialization is required. |
-| `Resize`, `GridSample` | `` | ✅ | **NVRTC-custom** | Implemented interpolation/sampling subsets; unsupported coordinate modes and sampling policies fail closed. |
+| `Resize`, `GridSample` | `` | ✅ | **NVRTC-custom** | `Resize` supports opset 10–29 nearest/linear/cubic interpolation for Float16/BFloat16/Float32/Float64, all ONNX coordinate transformation modes (`half_pixel`, `pytorch_half_pixel`, `align_corners`, `asymmetric`, `tf_crop_and_resize` with `roi`/`extrapolation_value`, `half_pixel_symmetric`), `antialias`, `exclude_outside`, `cubic_coeff_a`, `axes`, and `keep_aspect_ratio_policy` (`stretch`/`not_larger`/`not_smaller`); `GridSample` supports its implemented sampling subset and fails closed on unsupported policies. |
 | `ConvTranspose` | `` | ✅ | **NVRTC-custom** | Standalone: 1-D/2-D/3-D f16/f32/f64 and opset-22+ bf16; explicit pads, SAME_UPPER/SAME_LOWER, VALID, and explicit output shape. ORT plugin: existing v1 registration and 1-D/2-D f16/f32/bf16 subset. |
 | `DeformConv` | `` | ✅ | **NVRTC-custom** | Opsets 19 and 22; fused N-D interpolation and grouped accumulation, with a specialized 2-D kernel. Supports up to 32 spatial axes on contiguous tensors. |
 | `RoiAlign` | `` | ✅ | **NVRTC-custom** | Standalone nxrt only, opsets 10/16/22. Supports f16/f32/f64 (bf16 from opset 22), Int64 batch indices, average/max pooling, and fixed/adaptive sampling. Device-side index validation requires eager execution; the ORT CUDA plugin does not advertise this op. |
@@ -423,8 +423,8 @@ record what each wave landed and are not a statement about today.
 
 - Deliberately CPU-only (managed host strings): `ai.onnx::RegexFullMatch`,
   `ai.onnx::StringConcat`, and `ai.onnx::StringSplit`.
-- Open standard/contrib implementation gaps: `ai.onnx::GRU`, `ai.onnx::LSTM`,
-  `com.microsoft::CDist`, and `com.microsoft::FusedAttention`.
+- Open standard/contrib implementation gaps: `com.microsoft::CDist` and
+  `com.microsoft::FusedAttention`.
 - Deliberate `com.microsoft` non-gaps: `com.microsoft::Inverse`,
   `com.microsoft::MoE`, and `com.microsoft::PackedMultiHeadAttention`.
 - Standalone-only CUDA rewrite target (registered in

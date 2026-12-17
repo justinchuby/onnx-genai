@@ -1062,6 +1062,158 @@ fn topk_smallest_and_sorted_false_match_cpu_order() {
     ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
 )]
 #[test]
+fn topk_float64_and_integer_dtypes_match_cpu_serial_and_block_paths() {
+    fn check<T: Copy>(dtype: DataType, serial: &[T], block: &[T]) {
+        let k_s = 3_i64;
+        let k_b = 8_i64;
+        for largest in [1_i64, 0_i64] {
+            let attrs = [
+                ("axis", Attribute::Int(-1)),
+                ("largest", Attribute::Int(largest)),
+            ];
+            let cols = serial.len() / 2;
+            let serial_rows = 256usize;
+            let tiled: Vec<T> = (0..serial_rows)
+                .flat_map(|r| {
+                    let row = if r % 2 == 0 {
+                        &serial[..cols]
+                    } else {
+                        &serial[cols..]
+                    };
+                    row.iter().copied()
+                })
+                .collect();
+            let s_in = [
+                tensor(dtype, &[serial_rows, cols], &tiled),
+                tensor(DataType::Int64, &[1], &[k_s]),
+            ];
+            let s_out = [
+                (dtype, vec![serial_rows, k_s as usize]),
+                (DataType::Int64, vec![serial_rows, k_s as usize]),
+            ];
+            assert_eq!(
+                run("TopK", 24, &s_in, &s_out, &attrs),
+                run_cpu("TopK", 24, &s_in, &s_out, &attrs),
+                "serial TopK {dtype:?} largest={largest}"
+            );
+            let b_in = [
+                tensor(dtype, &[1, block.len()], block),
+                tensor(DataType::Int64, &[1], &[k_b]),
+            ];
+            let b_out = [
+                (dtype, vec![1, k_b as usize]),
+                (DataType::Int64, vec![1, k_b as usize]),
+            ];
+            assert_eq!(
+                run("TopK", 24, &b_in, &b_out, &attrs),
+                run_cpu("TopK", 24, &b_in, &b_out, &attrs),
+                "block TopK {dtype:?} largest={largest}"
+            );
+        }
+    }
+    // Signed zero tie-break: -0.0 == +0.0, so lower index (0) must win for both largest=1 and 0
+    // on both Float64 and Float32, and negative NaN must order identically to CPU.
+    for largest in [0i64, 1] {
+        let attrs = [
+            ("axis", Attribute::Int(-1)),
+            ("largest", Attribute::Int(largest)),
+        ];
+        let z_in = [
+            tensor(DataType::Float64, &[1, 2], &[-0.0_f64, 0.0_f64]),
+            tensor(DataType::Int64, &[1], &[1i64]),
+        ];
+        let z_out = [
+            (DataType::Float64, vec![1, 1]),
+            (DataType::Int64, vec![1, 1]),
+        ];
+        let out = run("TopK", 24, &z_in, &z_out, &attrs);
+        let idx = i64::from_ne_bytes(out[1][..8].try_into().unwrap());
+        assert_eq!(
+            idx, 0,
+            "signed zero tie-break must pick lower index 0 for f64 (largest={largest})"
+        );
+        assert_eq!(out, run_cpu("TopK", 24, &z_in, &z_out, &attrs));
+
+        let z_f32_in = [
+            tensor(DataType::Float32, &[1, 3], &[-0.0_f32, 0.0_f32, -f32::NAN]),
+            tensor(DataType::Int64, &[1], &[2i64]),
+        ];
+        let z_f32_out = [
+            (DataType::Float32, vec![1, 2]),
+            (DataType::Int64, vec![1, 2]),
+        ];
+        let out_f32 = run("TopK", 24, &z_f32_in, &z_f32_out, &attrs);
+        let expected_f32 = run_cpu("TopK", 24, &z_f32_in, &z_f32_out, &attrs);
+        assert_eq!(
+            out_f32[1], expected_f32[1],
+            "f32 signed zero / -NaN indices must match CPU (largest={largest})"
+        );
+    }
+    let f64_s = [
+        1.5_f64,
+        -0.0,
+        0.0,
+        f64::NAN,
+        1.5,
+        -2.5,
+        4.0,
+        -4.0,
+        0.5,
+        4.0,
+        -0.0,
+        2.0,
+    ];
+    let f64_b: Vec<f64> = (0..300)
+        .map(|i| {
+            if i == 77 {
+                f64::NAN
+            } else {
+                ((i % 19) as f64) - 9.0
+            }
+        })
+        .collect();
+    check(DataType::Float64, &f64_s, &f64_b);
+
+    let i8_s: Vec<i8> = vec![-128, 127, 5, 5, -1, 0, 127, -128, 3, 3, 1, -2];
+    let i8_b: Vec<i8> = (0..300).map(|i| ((i % 23) as i8) - 11).collect();
+    check(DataType::Int8, &i8_s, &i8_b);
+
+    let i16_s: Vec<i16> = vec![-32000, 32000, 7, 7, -1, 0, 500, -500, 500, 2, -2, 1];
+    let i16_b: Vec<i16> = (0..300).map(|i| ((i % 29) as i16) * 100 - 1400).collect();
+    check(DataType::Int16, &i16_s, &i16_b);
+
+    let i32_s: Vec<i32> = vec![i32::MIN, i32::MAX, 9, 9, -5, 0, 100, -100, 100, 3, 3, 1];
+    let i32_b: Vec<i32> = (0..300).map(|i| (i % 17) * 1000 - 8000).collect();
+    check(DataType::Int32, &i32_s, &i32_b);
+
+    let i64_s: Vec<i64> = vec![i64::MIN, i64::MAX, 11, 11, -7, 0, 42, -42, 42, 8, 8, 1];
+    let i64_b: Vec<i64> = (0..300)
+        .map(|i| ((i % 13) as i64) * 100_000 - 600_000)
+        .collect();
+    check(DataType::Int64, &i64_s, &i64_b);
+
+    let u8_s: Vec<u8> = vec![0, 255, 5, 5, 1, 200, 255, 0, 3, 3, 10, 2];
+    let u8_b: Vec<u8> = (0..300).map(|i| (i % 31) as u8 * 7).collect();
+    check(DataType::Uint8, &u8_s, &u8_b);
+
+    let u16_s: Vec<u16> = vec![0, u16::MAX, 7, 7, 1, 500, 500, 0, 9, 9, 3, 2];
+    let u16_b: Vec<u16> = (0..300).map(|i| (i % 23) as u16 * 1000).collect();
+    check(DataType::Uint16, &u16_s, &u16_b);
+
+    let u32_s: Vec<u32> = vec![0, u32::MAX, 9, 9, 1, 500, 500, 0, 9, 9, 3, 2];
+    let u32_b: Vec<u32> = (0..300).map(|i| (i % 19) as u32 * 10_000).collect();
+    check(DataType::Uint32, &u32_s, &u32_b);
+
+    let u64_s: Vec<u64> = vec![0, u64::MAX, 11, 11, 1, 500, 500, 0, 11, 11, 3, 2];
+    let u64_b: Vec<u64> = (0..300).map(|i| (i % 17) as u64 * 1_000_000).collect();
+    check(DataType::Uint64, &u64_s, &u64_b);
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
 fn gather_elements_negative_axis_and_indices() {
     let out = run(
         "GatherElements",
