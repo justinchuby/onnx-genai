@@ -10,7 +10,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-17
-updated: 2026-12-16
+updated: 2026-12-17
 ---
 
 # CUDA Execution Provider
@@ -50,7 +50,7 @@ kernel:
 
 - GEMM 系列通过 cuBLASLt 实现,包括受支持的 epilogue;
 - 选定的 cuDNN 操作;
-- NVRTC 的 elementwise、attention、O(update) 原地 `TensorScatter`（`past_ptr == output_ptr && update_ptr != output_ptr`）、窗口生成器（`HannWindow` / `BlackmanWindow` 与 `HammingWindow`，后者在 opset 17–28 使用固定系数 `25/46`、`21/46` 并拒绝 `alpha`/`beta`，在 opset 29+ 支持默认 `0.54`/`0.46` 与自定义 `alpha`/`beta`；对称 `size=1` 统一返回 `1.0`）、以及全部 8 个 `pkg.torch.aten` opset 1 线性代数内核（`linalg_ops.cu` / `linalg_ops.rs`，覆盖实数 `f16`/`bf16`/`f32`/`f64` 与 `complex=1` 打包 `[..., 2]` `complex64`/`complex128`，无 host 状态回读的变体支持 CUDA graph capture）;
+- NVRTC 的 elementwise、attention、O(update) 原地 `TensorScatter`（`past_ptr == output_ptr && update_ptr != output_ptr`）、窗口生成器（`HannWindow` / `BlackmanWindow` 与 `HammingWindow`，后者在 opset 17–28 使用固定系数 `25/46`、`21/46` 并拒绝 `alpha`/`beta`，在 opset 29+ 支持默认 `0.54`/`0.46` 与自定义 `alpha`/`beta`；对称 `size=1` 统一返回 `1.0`）、完整 `RNN`/`GRU`/`LSTM`（opset 14/22，支持 `f16`/`bf16`/`f32`/`f64`、双向、`sequence_lens`/`clip`/`linear_before_reset`/`peepholes`）、全 12 种 ONNX 数值类型的 `TopK`（含与 CPU 对齐的 NaN 及 `-0.0 == +0.0` 低索引平局规则）、opset 10–29 浮点 `Resize`（`f16`/`bf16`/`f32`/`f64`，不含整型与已弃用的 `tf_half_pixel_for_nn`；常见模式保留快速 N-D kernel，其余 `nearest`/`linear`/`cubic`/`tf_crop_and_resize`/`axes`/`exclude_outside`/`antialias` 组合走可分离 `f64` 逐轴规划器与最小化 `0`/`1`/`2` 块 scratch 工作区），以及全部 8 个 `pkg.torch.aten` opset 1 线性代数内核（`linalg_ops.cu` / `linalg_ops.rs`，覆盖实数 `f16`/`bf16`/`f32`/`f64` 与 `complex=1` 打包 `[..., 2]` `complex64`/`complex128`，无 host 状态回读的变体支持 CUDA graph capture）;
 - 自定义的量化、索引、reduction 以及融合的 decode 路径；直接 GGUF 导入（`PreparedImport` + `onnx-genai-mobius`）已打通 Native CUDA 解码路径（支持缺省 `attention_mask` 的 mask-optional 单步解码、混合全局/滑动窗口注意力的符号 KV 维度协调、设备端 argmax 派生读取的延迟校验回执与错误边界恢复，且设备不可用时 fail closed 绝不静默回退 CPU；详见 [[architecture/GGUF and Mobius Graph Construction]]）。
 
 核心 EP 路径在构建期没有 `nvcc` 依赖:CUDA 库是动态加载的,NVRTC 在运行时

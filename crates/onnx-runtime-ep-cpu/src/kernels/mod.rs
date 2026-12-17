@@ -856,7 +856,7 @@ pub mod movement_ops;
 pub mod msft_attention;
 pub mod multi_head_attention;
 mod negative_log_likelihood_loss;
-pub mod onehot;
+
 mod packed_matmul;
 pub mod packed_multi_head_attention;
 pub mod packed_varlen_attention;
@@ -2571,7 +2571,9 @@ pub(crate) fn build_cpu_registry_with_resources(
     rec.register(
         OpKey::new("OneHot", "", 9),
         onnx_runtime_ep_api::WorkspacePlanning::None,
-        Box::new(indexing::OneHotFactory),
+        Box::new(indexing::OneHotFactory {
+            wrap_negative_indices: false,
+        }),
     ); // TensorScatter (opset 24) standardizes the KV-cache update that GenAI
     // decoders previously expressed as ScatterND or a contrib op.
     rec.register(
@@ -2583,7 +2585,9 @@ pub(crate) fn build_cpu_registry_with_resources(
     rec.register(
         OpKey::new("OneHot", "", 11),
         onnx_runtime_ep_api::WorkspacePlanning::None,
-        Box::new(onehot::OneHotFactory),
+        Box::new(indexing::OneHotFactory {
+            wrap_negative_indices: true,
+        }),
     );
     rec.register(
         OpKey::new("BitShift", "", onnx_runtime_ep_api::bitshift::SINCE_VERSION),
@@ -3131,15 +3135,42 @@ pub(super) fn outputs_actually_overlap(a: &TensorMut, b: &TensorMut) -> bool {
     if a.is_contiguous() && b.is_contiguous() {
         return true;
     }
+    let (a_esize, b_esize) = (a.dtype.byte_size(), b.dtype.byte_size());
+    if a_esize == 0 || b_esize == 0 {
+        return true;
+    }
+    // Fast O(1) check on element 0 of each output before allocating intervals.
+    if let (Some(a0), Some(b0)) = (
+        (a.data.0 as usize).checked_add(a.byte_offset),
+        (b.data.0 as usize).checked_add(b.byte_offset),
+    ) && let (Ok(a0), Ok(b0), Ok(ae), Ok(be)) = (
+        i128::try_from(a0),
+        i128::try_from(b0),
+        i128::try_from(a_esize),
+        i128::try_from(b_esize),
+    ) && let (Some(a0_end), Some(b0_end)) = (a0.checked_add(ae), b0.checked_add(be))
+        && a0 < b0_end
+        && b0 < a0_end
+    {
+        return true;
+    }
     fn collect_intervals(out: &TensorMut) -> Option<Vec<(i128, i128)>> {
+        // Bound exact element-level interval enumeration so huge strided views
+        // (e.g. forward vs reversed 100M-element aliases) cannot exhaust memory;
+        // views above this cap conservatively report overlap (`None` -> `true`).
+        const MAX_EXACT_OVERLAP_ELEMENTS: usize = 65_536;
         let esize = out.dtype.byte_size();
         if esize == 0 {
             return None;
         }
         let n = onnx_runtime_ir::checked_numel(out.shape)?;
+        if n > MAX_EXACT_OVERLAP_ELEMENTS {
+            return None;
+        }
         let origin = i128::try_from((out.data.0 as usize).checked_add(out.byte_offset)?).ok()?;
         let esize_i = i128::try_from(esize).ok()?;
-        let mut intervals = Vec::with_capacity(n);
+        let mut intervals = Vec::new();
+        intervals.try_reserve_exact(n).ok()?;
         let rank = out.shape.len();
         let mut coords = vec![0usize; rank];
         for _ in 0..n {

@@ -1260,18 +1260,21 @@ impl Executor {
         // --- Compute path ----------------------------------------------------
         // Size (allocate or reuse) each output's contiguous buffer, JIT-sizing
         // data-dependent ones.
-        let inplace_input =
-            if self.compute_in_place_enabled && outputs.len() == 1 && !has_lazy_inputs {
-                inplace_dead_inputs
-                    .iter()
-                    .enumerate()
-                    .find_map(|(index, &dead)| {
-                        if !dead || !kernel.can_run_in_place(index) {
-                            return None;
-                        }
-                        let vid = inputs[index]?;
-                        let info = &in_infos[index];
-                        (info.byte_offset == 0
+        let inplace_input = if self.compute_in_place_enabled
+            && outputs.len() == 1
+            && !has_lazy_inputs
+            && (external.outputs.is_empty() || !external.outputs.contains_key(&outputs[0]))
+        {
+            inplace_dead_inputs
+                .iter()
+                .enumerate()
+                .find_map(|(index, &dead)| {
+                    if !dead || !kernel.can_run_in_place(index) {
+                        return None;
+                    }
+                    let vid = inputs[index]?;
+                    let info = &in_infos[index];
+                    (info.byte_offset == 0
                             && info.dtype == output_dtypes[0]
                             && info.shape.as_slice() == output_shapes[0].as_slice()
                             && onnx_runtime_ir::is_contiguous(&info.shape, &info.strides)
@@ -1289,11 +1292,11 @@ impl Executor {
                             // in place would write through it, mutating memory
                             // this session does not own.
                             && ctx.buffers.get(&vid).is_some_and(|b| !b.is_borrowed()))
-                        .then_some(vid)
-                    })
-            } else {
-                None
-            };
+                    .then_some(vid)
+                })
+        } else {
+            None
+        };
         if let Some(input) = inplace_input {
             ctx.alias_input_as_output(input, outputs[0], &output_shapes[0])?;
             self.compute_in_place_alias_count += 1;
