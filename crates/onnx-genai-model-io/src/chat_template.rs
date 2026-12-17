@@ -259,6 +259,17 @@ impl ChatTemplate {
         self.tool_template.as_deref()
     }
 
+    /// Attach an alternate tool-use Jinja template (e.g. GGUF
+    /// `tokenizer.chat_template.tool_use`) while preserving base template and
+    /// special tokens.
+    pub fn with_tool_source(mut self, tool_template: impl Into<String>) -> Self {
+        let source = tool_template.into();
+        if !source.is_empty() {
+            self.tool_template = Some(source);
+        }
+        self
+    }
+
     /// A `ChatTemplate` backed by the built-in default (`DEFAULT_CHAT_TEMPLATE`).
     ///
     /// Model-independent — needs no model directory. Rendering this template is
