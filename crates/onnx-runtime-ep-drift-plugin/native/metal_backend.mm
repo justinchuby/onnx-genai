@@ -2011,13 +2011,13 @@ public:
         }
       }
       // Closed-loop adaptive command-buffer time-slicing: skip the very first
-      // run (which may include one-time cold page wiring) and clamp shrinkage
-      // against the controller's own `[kMinAdaptiveRange, kMaxAdaptiveRange]`
-      // window so queue-capacity floors on huge graphs never invert clamp bounds.
+      // run unless a single CB already exceeded 32 ms (e.g., heavy Diffusion/VAE
+      // graphs that may only run once per shape), and clamp shrinkage against
+      // `[kMinAdaptiveRange, kMaxAdaptiveRange]`.
       ++completed_runs_;
-      if (completed_runs_ > 1 && target_cb_ms > 0.0 && configured_range == 0 &&
-          max_range_gpu_ms > 0.01) {
-        constexpr size_t kMinAdaptiveRange = 8;
+      if ((completed_runs_ > 1 || max_range_gpu_ms > 32.0) && target_cb_ms > 0.0 &&
+          configured_range == 0 && max_range_gpu_ms > 0.01) {
+        constexpr size_t kMinAdaptiveRange = 2;
         constexpr size_t kMaxAdaptiveRange = 128;
         const size_t current_target =
             std::clamp(adaptive_range_size_, kMinAdaptiveRange, kMaxAdaptiveRange);
@@ -2048,15 +2048,21 @@ public:
                        max_range_gpu_ms, range_size, adaptive_range_size_);
         }
       }
-      // Schedule a brief compositor cooldown for the *next* GPU submission after
-      // a heavy forward pass (>= 20 ms GPU time) without holding binding locks
-      // or delaying output readback for the completed pass.
+      // Schedule a compositor cooldown for the *next* GPU submission after a
+      // heavy forward pass (>= 20 ms GPU time) without holding binding locks or
+      // delaying output readback. Scale smoothly up to 8 ms for very heavy
+      // bursts (>= 80 ms, e.g. Diffusion/VAE) so macOS WindowServer gets an
+      // uncontended display frame between back-to-back multi-hundred-ms passes.
       if (inter_run_yield_ms > 0.0 && gpu_ms >= 20.0) {
+        const double effective_yield_ms =
+            gpu_ms >= 80.0
+                ? std::max(inter_run_yield_ms, std::min(8.0, gpu_ms * 0.03))
+                : inter_run_yield_ms;
         const int64_t deadline_ns =
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now().time_since_epoch())
                 .count() +
-            static_cast<int64_t>(inter_run_yield_ms * 1e6);
+            static_cast<int64_t>(effective_yield_ms * 1e6);
         device_->next_submit_after_ns.store(deadline_ns, std::memory_order_relaxed);
       }
       for (auto &binding : borrowed_ports) {
@@ -2594,7 +2600,7 @@ private:
   ml_drift::metal::InferenceContext inference_;
   bool bindings_valid_ = true;
   std::shared_ptr<std::mutex> binding_mutex_ = std::make_shared<std::mutex>();
-  size_t adaptive_range_size_ = 32;
+  size_t adaptive_range_size_ = 8;
   bool promoted_to_split_ = false;
   uint64_t completed_runs_ = 0;
   size_t timing_graph_nodes_ = 0;
