@@ -19,7 +19,7 @@ on:
         type: boolean
         default: false
       publish_nxrt_server:
-        description: Publish the independent nxrt-server CLI/server sdist and wheels to PyPI
+        description: Recover the missing nxrt-server dev7 wheels on PyPI
         required: false
         type: boolean
         default: false
@@ -28,7 +28,8 @@ on:
       - "v*"
 
 concurrency:
-  group: ${{ github.workflow }}
+  # The tagged run cannot publish server wheels after its matrix failures.
+  group: ${{ github.workflow }}-dev7-server-wheel-recovery
   cancel-in-progress: false
 
 permissions:
@@ -358,7 +359,7 @@ jobs:
 
   publish-genai-server-sdist:
     name: Publish nxrt-server sdist to PyPI
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_nxrt_server)
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
