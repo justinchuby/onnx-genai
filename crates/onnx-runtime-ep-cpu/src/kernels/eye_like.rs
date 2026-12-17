@@ -4,7 +4,9 @@ use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, Ten
 use onnx_runtime_ir::{DataType, Node, eye_like::Attributes};
 
 use super::{check_arity, write_dense_bytes};
-use crate::dtype::{NumericElem, write_dense};
+use crate::dtype::{
+    NumericElem, output_direct_write_eligible_typed, validate_host_output, write_dense,
+};
 
 pub struct EyeLikeKernel {
     k: i64,
@@ -21,8 +23,14 @@ impl KernelFactory for EyeLikeFactory {
 }
 
 impl Kernel for EyeLikeKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("EyeLike", inputs, outputs, 1, 1, 1)?;
+        inputs[0].validate()?;
+        validate_host_output("EyeLike", &outputs[0])?;
         if inputs[0].shape.len() != 2 {
             return Err(EpError::KernelFailed(
                 "EyeLike: input must be rank 2".into(),
@@ -45,14 +53,47 @@ impl Kernel for EyeLikeKernel {
         }
         crate::dispatch_arith!(dtype, "EyeLike", T => eye_typed::<T>(self.k, outputs))
     }
+
+    fn supports_strided_input(&self, _input_idx: usize) -> bool {
+        true
+    }
 }
 
-fn eye_typed<T: NumericElem>(k: i64, outputs: &mut [TensorMut]) -> Result<()> {
+fn eye_typed<T: NumericElem + Copy>(k: i64, outputs: &mut [TensorMut]) -> Result<()> {
     let [rows, cols] = [outputs[0].shape[0], outputs[0].shape[1]];
-    let mut values = vec![T::from_f32_scalar(0.0); rows * cols];
+    if rows == 0 || cols == 0 {
+        return Ok(());
+    }
+    let len = rows.checked_mul(cols).ok_or_else(|| {
+        EpError::KernelFailed(format!("EyeLike: shape [{rows}, {cols}] overflows usize"))
+    })?;
+    let zero = T::from_f32_scalar(0.0);
+    let one = T::from_f32_scalar(1.0);
+    if output_direct_write_eligible_typed::<T>(&outputs[0], len, &[]) {
+        let dst = outputs[0].data_ptr_mut::<T>();
+        // SAFETY: `output_direct_write_eligible_typed` proved aligned, contiguous
+        // host storage of `len` writable `T`s; zero-bytes represent `0` for every
+        // ONNX numeric/float type supported by `dispatch_arith!`.
+        unsafe {
+            std::ptr::write_bytes(dst.cast::<u8>(), 0, len * size_of::<T>());
+            for row in 0..rows {
+                if let Some(col) = diagonal_col(row, cols, k) {
+                    dst.add(row * cols + col).write(one);
+                }
+            }
+        }
+        return Ok(());
+    }
+    let mut values = Vec::new();
+    values.try_reserve_exact(len).map_err(|_| {
+        EpError::KernelFailed(format!(
+            "EyeLike: failed to allocate {len} output elements; reduce matrix dimensions"
+        ))
+    })?;
+    values.resize(len, zero);
     for row in 0..rows {
         if let Some(col) = diagonal_col(row, cols, k) {
-            values[row * cols + col] = T::from_f32_scalar(1.0);
+            values[row * cols + col] = one;
         }
     }
     write_dense::<T>(&mut outputs[0], &values)
@@ -60,7 +101,38 @@ fn eye_typed<T: NumericElem>(k: i64, outputs: &mut [TensorMut]) -> Result<()> {
 
 fn eye_bool(k: i64, outputs: &mut [TensorMut]) -> Result<()> {
     let [rows, cols] = [outputs[0].shape[0], outputs[0].shape[1]];
-    let mut values = vec![0u8; rows * cols];
+    if rows == 0 || cols == 0 {
+        return Ok(());
+    }
+    let len = rows.checked_mul(cols).ok_or_else(|| {
+        EpError::KernelFailed(format!("EyeLike: shape [{rows}, {cols}] overflows usize"))
+    })?;
+    if outputs[0].is_contiguous()
+        && len <= isize::MAX as usize
+        && (outputs[0].data.0 as usize)
+            .checked_add(outputs[0].byte_offset)
+            .and_then(|s| s.checked_add(len))
+            .is_some()
+    {
+        let dst = outputs[0].data_ptr_mut::<u8>();
+        // SAFETY: validated contiguous host Bool buffer of `len` writable bytes.
+        unsafe {
+            std::ptr::write_bytes(dst, 0, len);
+            for row in 0..rows {
+                if let Some(col) = diagonal_col(row, cols, k) {
+                    dst.add(row * cols + col).write(1);
+                }
+            }
+        }
+        return Ok(());
+    }
+    let mut values = Vec::new();
+    values.try_reserve_exact(len).map_err(|_| {
+        EpError::KernelFailed(format!(
+            "EyeLike: failed to allocate {len} output bytes; reduce matrix dimensions"
+        ))
+    })?;
+    values.resize(len, 0u8);
     for row in 0..rows {
         if let Some(col) = diagonal_col(row, cols, k) {
             values[row * cols + col] = 1;
@@ -219,5 +291,41 @@ mod tests {
         node.attributes
             .insert("dtype".into(), Attribute::Int(i64::MAX));
         assert!(EyeLikeFactory.create(&node, &[]).is_err());
+    }
+
+    #[test]
+    fn eye_like_direct_uninit_and_host_validation_miri() {
+        use onnx_runtime_ep_api::{DeviceId, DevicePtrMut};
+        use std::mem::MaybeUninit;
+
+        let input = Owned::f32(&[3, 4], &[0.; 12]);
+        let mut uninit: [MaybeUninit<f32>; 12] = [MaybeUninit::uninit(); 12];
+        let mut out_mut = TensorMut::new(
+            DevicePtrMut(uninit.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[3, 4],
+            &[4, 1],
+            DeviceId::cpu(),
+        );
+        EyeLikeKernel { k: 1, dtype: None }
+            .execute(&[input.view()], std::slice::from_mut(&mut out_mut))
+            .unwrap();
+        let got: Vec<f32> = uninit.iter().map(|s| unsafe { s.assume_init() }).collect();
+        assert_eq!(got, vec![0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.]);
+
+        let mut gpu_out = TensorMut::new(
+            DevicePtrMut(std::ptr::NonNull::<f32>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &[3, 4],
+            &[4, 1],
+            DeviceId::cuda(0),
+        );
+        assert!(
+            EyeLikeKernel { k: 0, dtype: None }
+                .execute(&[input.view()], std::slice::from_mut(&mut gpu_out))
+                .unwrap_err()
+                .to_string()
+                .contains("Host-accessible")
+        );
     }
 }

@@ -207,6 +207,18 @@ jobs:
             env ONNX_GENAI_CPU_TASK_THREADS=4 MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-num-cpus=4 -Zmiri-strict-provenance -Zmiri-ignore-leaks" cargo +nightly miri test --locked -p onnx-runtime-ep-cpu --lib _f64_precision_aliased_staging_and_parallel_miri
           run_miri "onnx-runtime-ep-cpu parallel roi_align aliasing" \
             env ONNX_GENAI_CPU_TASK_THREADS=4 MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-num-cpus=4 -Zmiri-strict-provenance -Zmiri-ignore-leaks" cargo +nightly miri test --locked -p onnx-runtime-ep-cpu --lib kernels::roi_align::tests::roi_align_parallel_direct_write_aliased_and_miri
+          run_miri "onnx-runtime-ep-cpu parallel space_depth/center_crop_pad/reverse_sequence/compress aliasing" \
+            env ONNX_GENAI_CPU_TASK_THREADS=4 MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-num-cpus=4 -Zmiri-strict-provenance -Zmiri-ignore-leaks" cargo +nightly miri test --locked -p onnx-runtime-ep-cpu --lib -- \
+              kernels::space_depth::tests::space_depth_parallel_uninit_and_aliased_miri \
+              kernels::center_crop_pad::tests::center_crop_pad_validation_duplicate_axes_empty_and_aliased_miri \
+              kernels::reverse_sequence::tests::reverse_sequence_parallel_inplace_and_disjoint_miri \
+              kernels::compress::tests::compress_host_validation_uninit_and_aliased_miri
+          run_miri "onnx-runtime-ep-cpu parallel bitshift/bitwise/eye_like/max_unpool aliasing" \
+            env ONNX_GENAI_CPU_TASK_THREADS=4 MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-num-cpus=4 -Zmiri-strict-provenance -Zmiri-ignore-leaks" cargo +nightly miri test --locked -p onnx-runtime-ep-cpu --lib -- \
+              kernels::bitshift::tests::u64_bitshift_counts_above_u32_max_do_not_truncate_and_parallel_miri \
+              kernels::bitwise::tests::bitwise_parallel_inplace_uninit_and_aliased_miri \
+              kernels::eye_like::tests::eye_like_direct_uninit_and_host_validation_miri \
+              kernels::max_unpool::tests::max_unpool_host_validation_uninit_direct_write_and_aliased_miri
           # The lib step above covers the pool's own unsafe. It does not cover
           # `tests/`, and that is the gap #1377 actually escaped through: every
           # other step in this lane is `--lib`, so an integration test could
