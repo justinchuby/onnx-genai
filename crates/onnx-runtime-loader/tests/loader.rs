@@ -82,7 +82,7 @@ fn int_attr(name: &str, v: i64) -> onnx::AttributeProto {
     onnx::AttributeProto {
         name: name.to_string(),
         r#type: onnx::attribute_proto::AttributeType::Int as i32,
-        i: v,
+        i: Some(v),
         ..Default::default()
     }
 }
@@ -1312,7 +1312,7 @@ fn ai_ggml_mul_mat_id_preserves_source_and_lowers_for_execution() {
         onnx::AttributeProto {
             name: "format".into(),
             r#type: AttributeType::String as i32,
-            s: b"gguf:q8_0".to_vec(),
+            s: Some(b"gguf:q8_0".to_vec()),
             ..Default::default()
         },
     ];

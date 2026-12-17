@@ -66,6 +66,9 @@ ONNX_GENAI_PROFILE_OPS=1 profile_native --model <dir> --ep <cpu|cuda> --steady -
 
 `executor.rs` prints per-op-type total_ms/percent/calls per forward pass to
 stderr — a fast way to find which op-type dominates before reaching for Nsight.
+For CPU GGUF bottleneck triage, `rows8` repacking, KV-cache aliasing, and
+Foundry Local / `llama.cpp` benchmarking patterns, see
+[`cpu-gguf-optimization`](../../../.github/skills/cpu-gguf-optimization/SKILL.md).
 
 ## Notes
 

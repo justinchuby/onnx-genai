@@ -120,6 +120,7 @@ pub(crate) fn unsupported_reason_at_opset(
             )
         }
         "InstanceNormalization" => instance_normalization(node, opset, input_dtypes),
+        "HannWindow" | "HammingWindow" | "BlackmanWindow" => window(node, opset, input_dtypes),
         "ReduceMax" | "ReduceMin" if input_dtypes.first() == Some(&DataType::Bool) => {
             super::reduce::require_bool_extrema_opset(opset)
         }
@@ -143,7 +144,6 @@ pub(crate) fn unsupported_reason(
         "Trilu" => trilu(node, input_dtypes),
         "Gather" => gather(node, input_dtypes),
         "GatherElements" => gather_elements(node, input_dtypes),
-        "HannWindow" | "HammingWindow" | "BlackmanWindow" => window(node, input_dtypes),
         "Where" => where_op(node, input_dtypes),
         "Expand" => expand(node, input_dtypes),
         "ConstantOfShape" => constant_of_shape(node, input_dtypes),
@@ -788,10 +788,18 @@ fn scatter(node: &Node, opset: u64, input_dtypes: &[DataType]) -> Result<(), Str
     ScatterReduction::parse(node, opset).map(|_| ())
 }
 
-fn window(node: &Node, input_dtypes: &[DataType]) -> Result<(), String> {
+fn window(node: &Node, opset: u64, input_dtypes: &[DataType]) -> Result<(), String> {
     required_arity(node, input_dtypes, 1, 1, 1)?;
     require_dtype(input_dtypes, 0, DataType::Int64, "size")?;
     bool_attribute(node, "periodic")?;
+    if node.op_type == "HammingWindow" {
+        onnx_runtime_ep_api::window::parse_hamming_coeffs(node, opset).map_err(|reason| {
+            reason
+                .strip_prefix("HammingWindow: ")
+                .unwrap_or(&reason)
+                .to_string()
+        })?;
+    }
     if let Some(attribute) = node.attr("output_datatype") {
         let value = attribute
             .as_int()
@@ -1093,5 +1101,39 @@ mod linear_quantization_tests {
                 Some("DequantizeLinear CUDA supports Float32 scale and output")
             );
         }
+    }
+
+    #[test]
+    fn hamming_window_enforces_opset17_vs_opset29_alpha_beta_contract() {
+        let mut h = Node::new(
+            NodeId(0),
+            "HammingWindow",
+            vec![Some(ValueId(0))],
+            vec![ValueId(1)],
+        );
+        let dtypes = [DataType::Int64];
+        let shapes = [vec![]];
+        assert!(unsupported_reason_at_opset(&h, 17, &shapes, &dtypes, Standalone).is_none());
+        assert!(unsupported_reason_at_opset(&h, 28, &shapes, &dtypes, Standalone).is_none());
+        assert!(unsupported_reason_at_opset(&h, 29, &shapes, &dtypes, Standalone).is_none());
+
+        h.attributes.insert("alpha".into(), Attribute::Float(0.54));
+        h.attributes.insert("beta".into(), Attribute::Float(0.46));
+        let reason_old = unsupported_reason_at_opset(&h, 28, &shapes, &dtypes, Standalone)
+            .expect("opset < 29 must reject HammingWindow alpha/beta");
+        assert!(reason_old.contains("opset 29"), "{reason_old}");
+        assert!(
+            !reason_old.starts_with("HammingWindow: HammingWindow:"),
+            "{reason_old}"
+        );
+        assert!(
+            unsupported_reason_at_opset(&h, 29, &shapes, &dtypes, Standalone).is_none(),
+            "opset 29 must admit float alpha/beta"
+        );
+
+        h.attributes.insert("alpha".into(), Attribute::Int(1));
+        let reason_bad_type = unsupported_reason_at_opset(&h, 29, &shapes, &dtypes, Standalone)
+            .expect("opset 29 must reject non-float alpha");
+        assert!(reason_bad_type.contains("float"), "{reason_bad_type}");
     }
 }

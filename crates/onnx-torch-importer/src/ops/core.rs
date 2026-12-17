@@ -2276,7 +2276,7 @@ fn emit_slice_scatter(
 ) -> Result<ValueId> {
     if step != 1 {
         return Err(ctx.err(format!(
-            "slice_scatter with step={step} != 1 is not yet supported in Phase 1"
+            "slice_scatter with step={step} != 1 is not supported; use step=1 or scatter along an explicit index tensor"
         )));
     }
     let (norm_dim, dim_size) = axis_dim_size(ctx, x, dim)?;
@@ -2472,7 +2472,7 @@ fn emit_scatter_reduce(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
         "amin" => "min",
         other => {
             return Err(ctx.err(format!(
-                "unsupported scatter_reduce mode '{other}' in Phase 1"
+                "unsupported scatter_reduce mode '{other}'; expected sum, prod, mean, amax, or amin"
             )));
         }
     };
@@ -2580,7 +2580,7 @@ fn emit_index_tensor(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     }
 
     Err(ctx.err(
-        "complex non-contiguous multi-tensor indexing is not supported in Phase 1; \
+        "complex non-contiguous multi-tensor indexing is not supported; \
          simplify indexing to contiguous leading integer indices or single-axis gather",
     ))
 }
@@ -2704,7 +2704,7 @@ fn emit_index_put(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     }
 
     Err(ctx.err(
-        "index_put with non-contiguous multi-axis indices is not supported in Phase 1; \
+        "index_put with non-contiguous multi-axis indices is not supported; \
          use slice_scatter, scatter, or leading contiguous index tensors",
     ))
 }

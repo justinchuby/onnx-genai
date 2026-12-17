@@ -665,12 +665,12 @@ pub(crate) fn convert_attribute(
     }
 
     let attr = match ty {
-        AT::Float => Attribute::Float(ap.f),
-        AT::Int => Attribute::Int(ap.i),
+        AT::Float => Attribute::Float(ap.f.unwrap_or(0.0)),
+        AT::Int => Attribute::Int(ap.i.unwrap_or(0)),
         // STRING attributes are arbitrary byte strings on the wire (an opaque
         // blob, a path, or text). Preserve the exact bytes rather than lossily
         // decoding as UTF-8, so encode is a byte-exact inverse of decode.
-        AT::String => Attribute::String(ap.s.clone()),
+        AT::String => Attribute::String(ap.s.clone().unwrap_or_default()),
         AT::Floats => Attribute::Floats(ap.floats.clone()),
         AT::Ints => Attribute::Ints(ap.ints.clone()),
         AT::Strings => Attribute::Strings(ap.strings.clone()),
@@ -754,12 +754,12 @@ pub(crate) fn convert_attribute(
                 Attribute::Ints(ap.ints.clone())
             } else if !ap.strings.is_empty() {
                 Attribute::Strings(ap.strings.clone())
-            } else if !ap.s.is_empty() {
-                Attribute::String(ap.s.clone())
-            } else if ap.i != 0 {
-                Attribute::Int(ap.i)
-            } else if ap.f != 0.0 {
-                Attribute::Float(ap.f)
+            } else if let Some(s) = ap.s.as_ref() {
+                Attribute::String(s.clone())
+            } else if let Some(i) = ap.i {
+                Attribute::Int(i)
+            } else if let Some(f) = ap.f {
+                Attribute::Float(f)
             } else {
                 return Ok(None);
             }

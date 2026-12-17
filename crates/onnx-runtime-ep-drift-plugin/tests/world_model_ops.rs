@@ -389,6 +389,432 @@ fn drift_metal_matches_cpu_for_conv3d_conv_transpose1d_and_bidirectional_flash_a
                 ),
             ],
         ),
+        // 5D whole-graph Pad + BF16 Cast->Conv3d (pair_rows 16x16) + ReduceL2 + Div + Clip
+        (
+            "WholeGraph5dPadHalfConv3dReduceL2Clip",
+            {
+                use onnx_runtime_ir::{TensorData, WeightRef};
+                let inline = |dt, dims, bytes| {
+                    WeightRef::Inline(Arc::new(TensorData::from_raw(dt, dims, bytes)))
+                };
+                let mut g = Graph::new();
+                g.set_opset_import(String::new(), 24);
+                let x =
+                    g.create_named_value("x", DataType::Float32, static_shape([1, 8, 3, 10, 16]));
+                g.add_input(x);
+                let pads_id = g.create_named_value("pads", DataType::Int64, static_shape([10]));
+                let pads_bytes: Vec<u8> = [0i64, 0, 2, 1, 1, 0, 0, 0, 1, 1]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect();
+                g.set_initializer(pads_id, inline(DataType::Int64, vec![10], pads_bytes));
+                let padded = g.create_named_value(
+                    "padded",
+                    DataType::Float32,
+                    static_shape([1, 8, 5, 12, 18]),
+                );
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "Pad",
+                    vec![Some(x), Some(pads_id)],
+                    vec![padded],
+                ));
+
+                let w_bf16 = g.create_named_value(
+                    "w_bf16",
+                    DataType::BFloat16,
+                    static_shape([16, 8, 3, 3, 3]),
+                );
+                let w_bytes: Vec<u8> = (0..16 * 8 * 27)
+                    .map(|i| {
+                        let f = ((i * 7) % 19) as f32 * 0.02 - 0.18;
+                        (f.to_bits() >> 16) as u16
+                    })
+                    .flat_map(|u| u.to_le_bytes())
+                    .collect();
+                g.set_initializer(
+                    w_bf16,
+                    inline(DataType::BFloat16, vec![16, 8, 3, 3, 3], w_bytes),
+                );
+                let w_f32 = g.create_named_value(
+                    "w_f32",
+                    DataType::Float32,
+                    static_shape([16, 8, 3, 3, 3]),
+                );
+                let mut cw = Node::new(NodeId(1), "Cast", vec![Some(w_bf16)], vec![w_f32]);
+                cw.attributes.insert("to".into(), Attribute::Int(1));
+                g.insert_node(cw);
+
+                let b_bf16 = g.create_named_value("b_bf16", DataType::BFloat16, static_shape([16]));
+                let b_bytes: Vec<u8> = (0..16)
+                    .map(|i| {
+                        let f = i as f32 * 0.03 - 0.2;
+                        (f.to_bits() >> 16) as u16
+                    })
+                    .flat_map(|u| u.to_le_bytes())
+                    .collect();
+                g.set_initializer(b_bf16, inline(DataType::BFloat16, vec![16], b_bytes));
+                let b_f32 = g.create_named_value("b_f32", DataType::Float32, static_shape([16]));
+                let mut cb = Node::new(NodeId(2), "Cast", vec![Some(b_bf16)], vec![b_f32]);
+                cb.attributes.insert("to".into(), Attribute::Int(1));
+                g.insert_node(cb);
+
+                let conv_y = g.create_named_value(
+                    "conv_y",
+                    DataType::Float32,
+                    static_shape([1, 16, 3, 10, 16]),
+                );
+                g.insert_node(Node::new(
+                    NodeId(3),
+                    "Conv",
+                    vec![Some(padded), Some(w_f32), Some(b_f32)],
+                    vec![conv_y],
+                ));
+
+                let axes_id = g.create_named_value("axes", DataType::Int64, static_shape([1]));
+                g.set_initializer(
+                    axes_id,
+                    inline(DataType::Int64, vec![1], 1i64.to_le_bytes().to_vec()),
+                );
+                let norm = g.create_named_value(
+                    "norm",
+                    DataType::Float32,
+                    static_shape([1, 1, 3, 10, 16]),
+                );
+                let mut rl2 = Node::new(
+                    NodeId(4),
+                    "ReduceL2",
+                    vec![Some(conv_y), Some(axes_id)],
+                    vec![norm],
+                );
+                rl2.attributes.insert("keepdims".into(), Attribute::Int(1));
+                g.insert_node(rl2);
+
+                let eps_id = g.create_named_value("eps", DataType::Float32, static_shape([]));
+                g.set_initializer(
+                    eps_id,
+                    inline(DataType::Float32, vec![], 1e-6f32.to_le_bytes().to_vec()),
+                );
+                let norm_safe = g.create_named_value(
+                    "norm_safe",
+                    DataType::Float32,
+                    static_shape([1, 1, 3, 10, 16]),
+                );
+                g.insert_node(Node::new(
+                    NodeId(5),
+                    "Max",
+                    vec![Some(norm), Some(eps_id)],
+                    vec![norm_safe],
+                ));
+
+                let normed = g.create_named_value(
+                    "normed",
+                    DataType::Float32,
+                    static_shape([1, 16, 3, 10, 16]),
+                );
+                g.insert_node(Node::new(
+                    NodeId(6),
+                    "Div",
+                    vec![Some(conv_y), Some(norm_safe)],
+                    vec![normed],
+                ));
+
+                let lo_id = g.create_named_value("lo", DataType::Float32, static_shape([]));
+                g.set_initializer(
+                    lo_id,
+                    inline(DataType::Float32, vec![], (-0.5f32).to_le_bytes().to_vec()),
+                );
+                let hi_id = g.create_named_value("hi", DataType::Float32, static_shape([]));
+                g.set_initializer(
+                    hi_id,
+                    inline(DataType::Float32, vec![], (0.5f32).to_le_bytes().to_vec()),
+                );
+                let y =
+                    g.create_named_value("y", DataType::Float32, static_shape([1, 16, 3, 10, 16]));
+                g.insert_node(Node::new(
+                    NodeId(7),
+                    "Clip",
+                    vec![Some(normed), Some(lo_id), Some(hi_id)],
+                    vec![y],
+                ));
+                g.add_output(y);
+                g
+            },
+            vec![(
+                "x",
+                Tensor::from_f32(
+                    &[1, 8, 3, 10, 16],
+                    &(0..8 * 3 * 10 * 16)
+                        .map(|i| ((i * 13) % 23) as f32 * 0.05 - 0.5)
+                        .collect::<Vec<_>>(),
+                )?,
+            )],
+        ),
+        // 4D Resize(nearest, asymmetric, floor) + Conv2d(3x3, pad=1) + Split
+        (
+            "WholeGraphResizeConv2dSplit",
+            {
+                use onnx_runtime_ir::{TensorData, WeightRef};
+                let inline = |dt, dims, bytes| {
+                    WeightRef::Inline(Arc::new(TensorData::from_raw(dt, dims, bytes)))
+                };
+                let mut g = Graph::new();
+                g.set_opset_import(String::new(), 24);
+                let x = g.create_named_value("x", DataType::Float32, static_shape([2, 6, 4, 6]));
+                g.add_input(x);
+                let scales = g.create_named_value("scales", DataType::Float32, static_shape([4]));
+                let s_bytes: Vec<u8> = [1.0f32, 1.0, 2.0, 2.0]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect();
+                g.set_initializer(scales, inline(DataType::Float32, vec![4], s_bytes));
+                let up = g.create_named_value("up", DataType::Float32, static_shape([2, 6, 8, 12]));
+                let mut rsz = Node::new(
+                    NodeId(0),
+                    "Resize",
+                    vec![Some(x), None, Some(scales)],
+                    vec![up],
+                );
+                rsz.attributes
+                    .insert("mode".into(), Attribute::String(b"nearest".to_vec()));
+                rsz.attributes.insert(
+                    "coordinate_transformation_mode".into(),
+                    Attribute::String(b"asymmetric".to_vec()),
+                );
+                rsz.attributes
+                    .insert("nearest_mode".into(), Attribute::String(b"floor".to_vec()));
+                g.insert_node(rsz);
+
+                let w = g.create_named_value("w", DataType::Float32, static_shape([6, 6, 3, 3]));
+                let w_bytes: Vec<u8> = (0..6 * 6 * 9)
+                    .map(|i| ((i * 5) % 13) as f32 * 0.04 - 0.2)
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect();
+                g.set_initializer(w, inline(DataType::Float32, vec![6, 6, 3, 3], w_bytes));
+                let conv =
+                    g.create_named_value("conv", DataType::Float32, static_shape([2, 6, 8, 12]));
+                let mut cn = Node::new(NodeId(1), "Conv", vec![Some(up), Some(w)], vec![conv]);
+                cn.attributes
+                    .insert("pads".into(), Attribute::Ints(vec![1, 1, 1, 1]));
+                g.insert_node(cn);
+
+                let s0 = g.create_named_value("s0", DataType::Float32, static_shape([2, 6, 8, 4]));
+                let s1 = g.create_named_value("s1", DataType::Float32, static_shape([2, 6, 8, 4]));
+                let s2 = g.create_named_value("s2", DataType::Float32, static_shape([2, 6, 8, 4]));
+                let mut sp = Node::new(NodeId(2), "Split", vec![Some(conv)], vec![s0, s1, s2]);
+                sp.attributes.insert("axis".into(), Attribute::Int(-1));
+                sp.attributes
+                    .insert("num_outputs".into(), Attribute::Int(3));
+                g.insert_node(sp);
+
+                let y = g.create_named_value("y", DataType::Float32, static_shape([2, 6, 8, 4]));
+                g.insert_node(Node::new(
+                    NodeId(3),
+                    "Add",
+                    vec![Some(s0), Some(s2)],
+                    vec![y],
+                ));
+                g.add_output(y);
+                g
+            },
+            vec![(
+                "x",
+                Tensor::from_f32(
+                    &[2, 6, 4, 6],
+                    &(0..2 * 6 * 4 * 6)
+                        .map(|i| ((i * 11) % 17) as f32 * 0.05 - 0.4)
+                        .collect::<Vec<_>>(),
+                )?,
+            )],
+        ),
+        // High-rank 6D Tile + 8D Transpose DepthToSpace (VAE avg_shortcut) + Conv3d
+        (
+            "WholeGraphHighRankTileTranspose3d",
+            {
+                use onnx_runtime_ir::{TensorData, WeightRef};
+                let inline = |dt, dims, bytes| {
+                    WeightRef::Inline(Arc::new(TensorData::from_raw(dt, dims, bytes)))
+                };
+                let mut g = Graph::new();
+                g.set_opset_import(String::new(), 24);
+                let x = g.create_named_value("x", DataType::Float32, static_shape([1, 4, 2, 3, 4]));
+                g.add_input(x);
+                let unsq_axes =
+                    g.create_named_value("unsq_axes", DataType::Int64, static_shape([1]));
+                g.set_initializer(
+                    unsq_axes,
+                    inline(DataType::Int64, vec![1], 2i64.to_le_bytes().to_vec()),
+                );
+                let u =
+                    g.create_named_value("u", DataType::Float32, static_shape([1, 4, 1, 2, 3, 4]));
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "Unsqueeze",
+                    vec![Some(x), Some(unsq_axes)],
+                    vec![u],
+                ));
+
+                let reps = g.create_named_value("reps", DataType::Int64, static_shape([6]));
+                let r_bytes: Vec<u8> = [1i64, 1, 8, 1, 1, 1]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect();
+                g.set_initializer(reps, inline(DataType::Int64, vec![6], r_bytes));
+                let t =
+                    g.create_named_value("t", DataType::Float32, static_shape([1, 4, 8, 2, 3, 4]));
+                g.insert_node(Node::new(
+                    NodeId(1),
+                    "Tile",
+                    vec![Some(u), Some(reps)],
+                    vec![t],
+                ));
+
+                let sh8 = g.create_named_value("sh8", DataType::Int64, static_shape([8]));
+                let sh8_bytes: Vec<u8> = [1i64, 4, 2, 2, 2, 2, 3, 4]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect();
+                g.set_initializer(sh8, inline(DataType::Int64, vec![8], sh8_bytes));
+                let r8 = g.create_named_value(
+                    "r8",
+                    DataType::Float32,
+                    static_shape([1, 4, 2, 2, 2, 2, 3, 4]),
+                );
+                g.insert_node(Node::new(
+                    NodeId(2),
+                    "Reshape",
+                    vec![Some(t), Some(sh8)],
+                    vec![r8],
+                ));
+
+                let tr = g.create_named_value(
+                    "tr",
+                    DataType::Float32,
+                    static_shape([1, 4, 2, 2, 3, 2, 4, 2]),
+                );
+                let mut tn = Node::new(NodeId(3), "Transpose", vec![Some(r8)], vec![tr]);
+                tn.attributes
+                    .insert("perm".into(), Attribute::Ints(vec![0, 1, 5, 2, 6, 3, 7, 4]));
+                g.insert_node(tn);
+
+                let sh5 = g.create_named_value("sh5", DataType::Int64, static_shape([5]));
+                let sh5_bytes: Vec<u8> = [1i64, 4, 4, 6, 8]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect();
+                g.set_initializer(sh5, inline(DataType::Int64, vec![5], sh5_bytes));
+                let up =
+                    g.create_named_value("up", DataType::Float32, static_shape([1, 4, 4, 6, 8]));
+                g.insert_node(Node::new(
+                    NodeId(4),
+                    "Reshape",
+                    vec![Some(tr), Some(sh5)],
+                    vec![up],
+                ));
+
+                let w = g.create_named_value("w", DataType::Float32, static_shape([4, 4, 1, 1, 1]));
+                let w_bytes: Vec<u8> = (0..16)
+                    .map(|i| ((i * 3) % 7) as f32 * 0.1 - 0.3)
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect();
+                g.set_initializer(w, inline(DataType::Float32, vec![4, 4, 1, 1, 1], w_bytes));
+                let y = g.create_named_value("y", DataType::Float32, static_shape([1, 4, 4, 6, 8]));
+                g.insert_node(Node::new(
+                    NodeId(5),
+                    "Conv",
+                    vec![Some(up), Some(w)],
+                    vec![y],
+                ));
+                g.add_output(y);
+                g
+            },
+            vec![(
+                "x",
+                Tensor::from_f32(
+                    &[1, 4, 2, 3, 4],
+                    &(0..4 * 2 * 3 * 4)
+                        .map(|i| (i as f32) * 0.03 - 1.0)
+                        .collect::<Vec<_>>(),
+                )?,
+            )],
+        ),
+        // Large ow=64 (!pair_rows, use_native_half_mma) BF16 HalfConv3d + residual Add
+        (
+            "WholeGraphHalfConv3dOw64WithResidualAdd",
+            {
+                use onnx_runtime_ir::{TensorData, WeightRef};
+                let inline = |dt, dims, bytes| {
+                    WeightRef::Inline(Arc::new(TensorData::from_raw(dt, dims, bytes)))
+                };
+                let mut g = Graph::new();
+                g.set_opset_import(String::new(), 24);
+                let x =
+                    g.create_named_value("x", DataType::Float32, static_shape([1, 8, 2, 4, 66]));
+                let r =
+                    g.create_named_value("r", DataType::Float32, static_shape([1, 8, 2, 4, 64]));
+                g.add_input(x);
+                g.add_input(r);
+                let w_bf16 = g.create_named_value(
+                    "w_bf16",
+                    DataType::BFloat16,
+                    static_shape([8, 8, 1, 1, 3]),
+                );
+                let w_bytes: Vec<u8> = (0..8 * 8 * 3)
+                    .map(|i| ((((i * 7) % 19) as f32 * 0.02 - 0.18).to_bits() >> 16) as u16)
+                    .flat_map(|u| u.to_le_bytes())
+                    .collect();
+                g.set_initializer(
+                    w_bf16,
+                    inline(DataType::BFloat16, vec![8, 8, 1, 1, 3], w_bytes),
+                );
+                let w_f32 =
+                    g.create_named_value("w_f32", DataType::Float32, static_shape([8, 8, 1, 1, 3]));
+                let mut cw = Node::new(NodeId(0), "Cast", vec![Some(w_bf16)], vec![w_f32]);
+                cw.attributes.insert("to".into(), Attribute::Int(1));
+                g.insert_node(cw);
+                let conv_y = g.create_named_value(
+                    "conv_y",
+                    DataType::Float32,
+                    static_shape([1, 8, 2, 4, 64]),
+                );
+                g.insert_node(Node::new(
+                    NodeId(1),
+                    "Conv",
+                    vec![Some(x), Some(w_f32)],
+                    vec![conv_y],
+                ));
+                let y =
+                    g.create_named_value("y", DataType::Float32, static_shape([1, 8, 2, 4, 64]));
+                g.insert_node(Node::new(
+                    NodeId(2),
+                    "Add",
+                    vec![Some(conv_y), Some(r)],
+                    vec![y],
+                ));
+                g.add_output(y);
+                g
+            },
+            vec![
+                (
+                    "x",
+                    Tensor::from_f32(
+                        &[1, 8, 2, 4, 66],
+                        &(0..8 * 2 * 4 * 66)
+                            .map(|i| ((i * 11) % 23) as f32 * 0.04 - 0.4)
+                            .collect::<Vec<_>>(),
+                    )?,
+                ),
+                (
+                    "r",
+                    Tensor::from_f32(
+                        &[1, 8, 2, 4, 64],
+                        &(0..8 * 2 * 4 * 64)
+                            .map(|i| ((i * 17) % 29) as f32 * 0.03 - 0.3)
+                            .collect::<Vec<_>>(),
+                    )?,
+                ),
+            ],
+        ),
     ] {
         let refs: Vec<(&str, &Tensor)> = inputs.iter().map(|(n, t)| (*n, t)).collect();
         let mut cpu_sess = InferenceSession::builder()

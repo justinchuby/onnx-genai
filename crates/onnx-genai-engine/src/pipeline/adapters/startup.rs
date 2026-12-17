@@ -75,11 +75,11 @@ pub(crate) fn register(
     adapters: &[crate::StartupLoraAdapter],
     authority: &dyn MemoryGovernor,
     without_apply: bool,
+    cache_max_entries: usize,
 ) -> anyhow::Result<StartupSources> {
-    let max_adapters = service.selection.max_adapters();
     anyhow::ensure!(
-        adapters.len() <= max_adapters,
-        "--lora registers {} files but adapters.selection.max_adapters={max_adapters}; reduce startup adapters or raise the declared selection bound",
+        adapters.len() <= cache_max_entries,
+        "--lora registers {} files but runtime adapter_cache_max_entries={cache_max_entries}; increase EngineConfig::adapter_cache_max_entries so all startup adapters can remain loaded",
         adapters.len(),
     );
     let mut aliases = Vec::new();
@@ -231,19 +231,18 @@ mod tests {
     }
     #[test]
     fn startup_count_refusal_precedes_catalogue_allocation_and_file_admission() {
-        let mut declaration = service();
-        declaration.selection = AdapterSelectionContract::Request { max_adapters: 0 };
+        let declaration = service();
         let ledger = LeaseLedger::new(0, 0, 0);
         let books = LedgerGovernor::new(ledger.clone());
         let adapters = [crate::StartupLoraAdapter {
             path: std::path::PathBuf::from("missing-oversized-startup.gguf"),
             scale: 1.,
         }];
-        let error = register(declaration, &adapters, &books, false)
+        let error = register(declaration, &adapters, &books, false, 0)
             .err()
             .expect("count guard must reject before opening or funding a file");
         assert!(
-            format!("{error:#}").contains("adapters.selection.max_adapters=0"),
+            format!("{error:#}").contains("adapter_cache_max_entries=0"),
             "{error:#}"
         );
         assert!(
@@ -290,7 +289,7 @@ mod tests {
         let adapters = [crate::StartupLoraAdapter { path, scale: -0.5 }];
         let ledger = LeaseLedger::new(0, 1024, 0);
         let books = LedgerGovernor::new(ledger.clone());
-        let error = register(service(), &adapters, &books, false)
+        let error = register(service(), &adapters, &books, false, 2)
             .err()
             .expect("real GGUF header/index admission must exceed the limited backing budget");
         assert!(
@@ -306,12 +305,12 @@ mod tests {
             path: root.path().join("missing.gguf"),
             scale: 1.0,
         });
-        let error = register(service(), &invalid, &books, false)
+        let error = register(service(), &invalid, &books, false, 2)
             .err()
             .expect("second registration must reject the unpublished first artifact too");
         assert!(format!("{error:#}").contains("missing.gguf"));
         assert_eq!(ledger.used(Tier::Host), 0);
-        let owned = register(service(), &adapters, &books, false).unwrap();
+        let owned = register(service(), &adapters, &books, false, 2).unwrap();
         assert_eq!(owned.default_selection.rows[0][0].scale, -0.5);
         assert_eq!(owned.artifacts["startup-lora-0"].alpha, -2.0);
         assert_eq!(owned.aliases, vec!["startup-lora-0"]);

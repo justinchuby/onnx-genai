@@ -59,6 +59,7 @@ impl NativeAdapterCatalogue {
 pub(crate) struct NativeAdapterRuntime {
     cache: AdapterCache,
     catalogue: Rc<NativeAdapterCatalogue>,
+    startup_fingerprint: Option<[u8; 32]>,
 }
 impl NativeAdapterRuntime {
     pub(crate) fn new(
@@ -68,7 +69,20 @@ impl NativeAdapterRuntime {
         let catalogue = Rc::new(catalogue);
         let mut cache = AdapterCache::new(authority);
         cache.catalogue = Some(Rc::clone(&catalogue));
-        Self { cache, catalogue }
+        Self {
+            cache,
+            catalogue,
+            startup_fingerprint: None,
+        }
+    }
+
+    pub(crate) fn with_max_entries(mut self, max_entries: usize) -> Self {
+        self.cache = self.cache.with_max_entries(max_entries);
+        self
+    }
+
+    pub(crate) fn max_entries(&self) -> usize {
+        self.cache.max_entries()
     }
 
     pub(crate) fn diagnostic(&self) -> AdapterLifecycleDiagnostic {
@@ -87,11 +101,35 @@ impl NativeAdapterRuntime {
                 "startup LoRA selects {active} active adapters, exceeding adapters.selection.max_adapters={}; select --lora-init-without-apply or explicitly increase the authored composition capacity",
                 startup.selection.max_adapters()
             );
+            anyhow::ensure!(
+                active <= self.cache.max_entries(),
+                "startup LoRA selects {active} active adapters, exceeding runtime adapter_cache_max_entries={}; select --lora-init-without-apply or raise EngineConfig::adapter_cache_max_entries",
+                self.cache.max_entries()
+            );
+            let mut digest = Sha256::new();
+            digest.update(b"nxrt.startup-lora.v1");
             for alias in &startup.aliases {
                 let artifact = &self.catalogue.plan.service.artifacts[alias];
                 self.cache.ensure_loaded(&self.catalogue.plan.root, &self.catalogue.plan.service, alias, artifact)
                     .with_context(|| format!("load startup LoRA {alias:?} before publishing the Engine; no default activation has been committed"))?;
+                // Hash each verified startup container immediately while resident so
+                // an LRU eviction under a smaller cache still preserves the verified
+                // startup fingerprint for parallel worker construction.
+                let loaded = self.cache.entries.get(alias).with_context(|| {
+                    format!("startup LoRA {alias:?} was not retained after loading")
+                })?;
+                let AdapterSourceIdentity::GgufContainer(identity) = loaded.source_identity else {
+                    anyhow::bail!(
+                        "startup LoRA {alias:?} has no complete loaded GGUF container identity; reload using the admitted GGUF startup loader"
+                    );
+                };
+                digest.update(u64::try_from(alias.len())?.to_le_bytes());
+                digest.update(alias.as_bytes());
+                digest.update(u64::try_from(artifact.index)?.to_le_bytes());
+                digest.update(identity.digest);
+                digest.update(identity.bytes.to_le_bytes());
             }
+            self.startup_fingerprint = Some(digest.finalize().into());
         }
         Ok(())
     }
@@ -99,6 +137,9 @@ impl NativeAdapterRuntime {
     pub(crate) fn startup_fingerprint(&self) -> anyhow::Result<Option<[u8; 32]>> {
         if !self.catalogue.plan.service.has_startup_files() {
             return Ok(None);
+        }
+        if let Some(fingerprint) = self.startup_fingerprint {
+            return Ok(Some(fingerprint));
         }
         let mut digest = Sha256::new();
         digest.update(b"nxrt.startup-lora.v1");

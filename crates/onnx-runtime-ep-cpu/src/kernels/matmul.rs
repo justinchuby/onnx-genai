@@ -11183,7 +11183,7 @@ mod weight_cache_accounting {
             "MaxRoiPool" => {
                 NoWeightCache("pools execution-local feature maps without retaining inputs")
             }
-            "RNN" => {
+            "RNN" | "GRU" | "LSTM" => {
                 NoWeightCache("W/R weights and any transformed staging remain execution-local")
             }
             "CDist" | "Inverse" => {

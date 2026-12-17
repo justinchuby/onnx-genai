@@ -234,6 +234,7 @@ fn prepare_engine_worker<DropProbe>(
                     embeddings: embedding_service.is_some(),
                 },
                 engine.startup_adapter_selection(),
+                Some(engine.adapter_cache_max_entries()),
             )
         })
         .transpose()?;

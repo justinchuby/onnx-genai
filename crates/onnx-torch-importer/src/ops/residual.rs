@@ -1,5 +1,5 @@
 //! Lowering for residual ATen operators using ONNX opset 29 native ops (`BitCast`,
-//! `LogCumSumExp`, `Unique`, `CenterCropPad`, `com.microsoft::CDist`, `Det`, `STFT`,
+//! `LogCumSumExp`, `Unique`, `CenterCropPad`, `Det`, `STFT`,
 //! `Compress`, `TopK`, `ScatterElements`, `ScatterND`, etc.).
 
 use onnx_runtime_ir::{Attribute, DataType, ValueId};
@@ -19,7 +19,7 @@ pub fn supports(target: &str) -> bool {
             | "aten.copysign.Scalar"
             // Cumulative / scan ops (opset 29+)
             | "aten.logcumsumexp.default"
-            // Pairwise distance (com.microsoft::CDist + general Lp)
+            // Pairwise distance (standard ONNX Lp reduction)
             | "aten._cdist_forward.default"
             | "aten.cdist.default"
             // Unique & consecutive unique
@@ -62,8 +62,6 @@ pub fn supports(target: &str) -> bool {
             | "aten.isclose.default"
             | "aten.equal.default"
             | "aten.bilinear.default"
-            | "aten.complex.default"
-            | "aten.polar.default"
             | "aten.linalg_cross.default"
             | "aten.cross.default"
             | "aten.rrelu_with_noise_functional.default"
@@ -72,7 +70,6 @@ pub fn supports(target: &str) -> bool {
             | "aten.det.default"
             | "aten.linalg_det.default"
             | "aten.logdet.default"
-            | "aten.stft.default"
     )
 }
 
@@ -121,8 +118,6 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
         "aten.isclose.default" => lower_isclose(ctx, false),
         "aten.equal.default" => lower_equal(ctx),
         "aten.bilinear.default" => lower_bilinear(ctx),
-        "aten.complex.default" => lower_complex(ctx),
-        "aten.polar.default" => lower_polar(ctx),
         "aten.linalg_cross.default" | "aten.cross.default" => lower_cross(ctx),
         "aten.rrelu_with_noise_functional.default" => lower_rrelu_with_noise(ctx),
         "aten._grouped_mm.default" => lower_grouped_mm(ctx),
@@ -143,7 +138,6 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<Vec<ValueId>> {
             let det = ctx.builder.emit1("Det", vec![Some(x)], dt, Vec::new());
             Ok(vec![ctx.builder.log(det)])
         }
-        "aten.stft.default" => lower_stft(ctx),
         _ => unreachable!(),
     }
 }
@@ -309,74 +303,128 @@ fn lower_logcumsumexp(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     Ok(vec![ctx.builder.log_cum_sum_exp(x, dim)])
 }
 
-/// Lower `aten._cdist_forward` / `aten.cdist`:
-/// uses `com.microsoft::CDist(metric="euclidean")` for rank-2 Euclidean distance (`p == 2.0`)
-/// and general Lp reduction for all other `p` or batched rank >= 3 inputs.
+/// Lower `aten._cdist_forward` / `aten.cdist` using standard ONNX opset-29 operators
+/// (for both 2-D and batched rank >= 3 inputs across `p == 0`, `1`, `2`, `+inf`, and general `p`).
+///
+/// - Widens `Float16`/`BFloat16` to `Float32` for intermediate math to prevent squaring overflow.
+/// - Matches PyTorch 2.15 NaN semantics for `p == 0` (propagates NaN) and `p == +inf` (ignores NaN).
+/// - For `p == 2.0`, uses the Gram `MatMul` identity (`sqrt(max(0, ||x1||^2 + ||x2||^2 - 2 x1 @ x2^T))`)
+///   when `compute_mode == 1` (`use_mm_for_euclid_dist`) or when `compute_mode` is default (`None`/`0`)
+///   and `M > 25 || N > 25`, matching PyTorch's exact threshold to avoid giant `[..., M, N, D]` buffers.
 fn lower_cdist(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
-    let x1 = ctx.tensor_arg("x1", 0)?;
-    let x2 = ctx.tensor_arg("x2", 1)?;
+    let x1_in = ctx.tensor_arg("x1", 0)?;
+    let x2_in = ctx.tensor_arg("x2", 1)?;
     let p = ctx.float_arg("p", 2, Some(2.0))?;
-    let dt = ctx.builder.dtype(x1);
-    let x2 = ctx.builder.cast(x2, dt);
+    let compute_mode = ctx.opt_int_arg("compute_mode", 3)?;
+    let dt = ctx.builder.dtype(x1_in);
+    let work_dt = match dt {
+        DataType::Float16 | DataType::BFloat16 => DataType::Float32,
+        other => other,
+    };
+    let x1 = ctx.builder.cast(x1_in, work_dt);
+    let x2 = ctx.builder.cast(x2_in, work_dt);
+    let last_ax = ctx.builder.const_i64_vec(&[-1]);
 
-    // Emit native `com.microsoft::CDist` for 2-D Euclidean distance (p == 2.0).
-    if (p - 2.0).abs() == 0.0 && ctx.builder.rank(x1) == Some(2) && ctx.builder.rank(x2) == Some(2)
-    {
-        let x1_f64 = ctx.builder.cast(x1, DataType::Float64);
-        let x2_f64 = ctx.builder.cast(x2, DataType::Float64);
-        let out_f64 = ctx.builder.emit_domain(
-            "com.microsoft",
-            1,
-            "CDist",
-            vec![Some(x1_f64), Some(x2_f64)],
-            &[DataType::Float64],
-            vec![("metric", Attribute::String(b"euclidean".to_vec()))],
-        )[0];
-        return Ok(vec![ctx.builder.cast(out_f64, dt)]);
+    if (p - 2.0).abs() == 0.0 {
+        let rank_x2 = ctx.builder.rank(x2);
+        let large_mn = match (ctx.builder.known_shape(x1), ctx.builder.known_shape(x2)) {
+            (Some(s1), Some(s2)) if s1.len() >= 2 && s2.len() >= 2 => {
+                let m = s1[s1.len() - 2].as_static().unwrap_or(0);
+                let n = s2[s2.len() - 2].as_static().unwrap_or(0);
+                m > 25 || n > 25
+            }
+            _ => false,
+        };
+        let use_gram = rank_x2.is_some_and(|r| r >= 2)
+            && match compute_mode {
+                Some(1) => true,
+                Some(2) => false,
+                _ => large_mn,
+            };
+        if use_gram {
+            let r = rank_x2.unwrap();
+            let mut perm: Vec<i64> = (0..r as i64).collect();
+            perm.swap(r - 2, r - 1);
+            let x1_sq_elem = ctx.builder.mul(x1, x1);
+            let x1_norm2 = ctx
+                .builder
+                .reduce("ReduceSum", x1_sq_elem, Some(last_ax), true, false);
+            let x2_sq_elem = ctx.builder.mul(x2, x2);
+            let x2_norm2 = ctx
+                .builder
+                .reduce("ReduceSum", x2_sq_elem, Some(last_ax), true, false);
+            let x2_norm2_t = ctx.builder.transpose(x2_norm2, perm.clone());
+            let x2_t = ctx.builder.transpose(x2, perm);
+            let gram = ctx.builder.matmul(x1, x2_t);
+            let two = ctx.builder.const_scalar(2.0, work_dt)?;
+            let two_gram = ctx.builder.mul(two, gram);
+            let sum_norms = ctx.builder.add(x1_norm2, x2_norm2_t);
+            let dist_sq = ctx.builder.sub(sum_norms, two_gram);
+            // Clamp negative cancellation artifacts to 0 without overwriting NaN.
+            let zero = ctx.builder.const_scalar(0.0, work_dt)?;
+            let is_neg = ctx.builder.less(dist_sq, zero);
+            let clamped = ctx.builder.where_op(is_neg, zero, dist_sq);
+            let out = ctx.builder.sqrt(clamped);
+            return Ok(vec![ctx.builder.cast(out, dt)]);
+        }
+
+        let x1_u = ctx.builder.unsqueeze(x1, &[-2]);
+        let x2_u = ctx.builder.unsqueeze(x2, &[-3]);
+        let raw_diff = ctx.builder.sub(x1_u, x2_u);
+        let sq = ctx.builder.mul(raw_diff, raw_diff);
+        let sum_sq = ctx
+            .builder
+            .reduce("ReduceSum", sq, Some(last_ax), false, false);
+        let out = ctx.builder.sqrt(sum_sq);
+        return Ok(vec![ctx.builder.cast(out, dt)]);
     }
 
     let x1_u = ctx.builder.unsqueeze(x1, &[-2]);
     let x2_u = ctx.builder.unsqueeze(x2, &[-3]);
     let raw_diff = ctx.builder.sub(x1_u, x2_u);
     let diff = ctx.builder.abs(raw_diff);
-    let last_ax = ctx.builder.const_i64_vec(&[-1]);
 
     if p == 0.0 {
-        let zero = ctx.builder.const_scalar(0.0, dt)?;
+        let zero = ctx.builder.const_scalar(0.0, work_dt)?;
+        let nan_v = ctx.builder.const_scalar(f64::NAN, work_dt)?;
+        let is_nan = ctx
+            .builder
+            .emit1("IsNaN", vec![Some(diff)], DataType::Bool, Vec::new());
         let eq_z = ctx.builder.equal(diff, zero);
         let neq = ctx.builder.not(eq_z);
-        let neq_f = ctx.builder.cast(neq, dt);
-        return Ok(vec![ctx.builder.reduce(
-            "ReduceSum",
-            neq_f,
-            Some(last_ax),
-            false,
-            false,
-        )]);
+        let neq_f = ctx.builder.cast(neq, work_dt);
+        let elem = ctx.builder.where_op(is_nan, nan_v, neq_f);
+        let out = ctx
+            .builder
+            .reduce("ReduceSum", elem, Some(last_ax), false, false);
+        return Ok(vec![ctx.builder.cast(out, dt)]);
     }
     if p.is_infinite() && p.is_sign_positive() {
+        let zero = ctx.builder.const_scalar(0.0, work_dt)?;
+        let is_nan = ctx
+            .builder
+            .emit1("IsNaN", vec![Some(diff)], DataType::Bool, Vec::new());
+        let clean = ctx.builder.where_op(is_nan, zero, diff);
         let max_v = ctx
             .builder
-            .reduce("ReduceMax", diff, Some(last_ax), false, false);
-        let zero = ctx.builder.const_scalar(0.0, dt)?;
-        return Ok(vec![ctx.builder.max2(max_v, zero)]);
+            .reduce("ReduceMax", clean, Some(last_ax), false, false);
+        let out = ctx.builder.max2(max_v, zero);
+        return Ok(vec![ctx.builder.cast(out, dt)]);
     }
     if (p - 1.0).abs() == 0.0 {
-        return Ok(vec![ctx.builder.reduce(
-            "ReduceSum",
-            diff,
-            Some(last_ax),
-            false,
-            false,
-        )]);
+        let out = ctx
+            .builder
+            .reduce("ReduceSum", diff, Some(last_ax), false, false);
+        return Ok(vec![ctx.builder.cast(out, dt)]);
     }
-    let p_v = ctx.builder.const_scalar(p, dt)?;
-    let inv_p = ctx.builder.const_scalar(1.0 / p, dt)?;
+    let p_v = ctx.builder.const_scalar(p, work_dt)?;
+    let inv_p = ctx.builder.const_scalar(1.0 / p, work_dt)?;
     let powered = ctx.builder.pow(diff, p_v);
     let summed = ctx
         .builder
         .reduce("ReduceSum", powered, Some(last_ax), false, false);
-    Ok(vec![ctx.builder.pow(summed, inv_p)])
+    let out = ctx.builder.pow(summed, inv_p);
+    Ok(vec![ctx.builder.cast(out, dt)])
 }
 
 /// Lower `aten._unique`, `aten._unique2`, and `aten.unique_dim` via native ONNX `Unique`.
@@ -630,7 +678,7 @@ fn lower_diag(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
 }
 
 /// Extract diagonal `offset` along the last two axes of `x` (shape `[..., M, N]` -> `[..., diag_len]`).
-fn extract_diagonal_last2(
+pub(crate) fn extract_diagonal_last2(
     ctx: &mut LoweringCtx<'_, '_>,
     x: ValueId,
     offset: i64,
@@ -1085,12 +1133,10 @@ fn lower_histc(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     )])
 }
 
-/// Run ONNX `TopK(largest, sorted=1)` across all PyTorch dtypes cleanly on CPU EP:
-/// - `Int32` and float dtypes (`Float16`/`BFloat16`/`Float32`/`Float64`) pass directly to `TopK`.
-/// - `Bool` and narrow integers (`Int8`/`Int16`/`Uint8`/`Uint16`) widen losslessly to `Int32`
-///   for `TopK` and convert/gather back to exact original dtype.
-/// - `Int64`/`Uint32`/`Uint64` sort via `Float64` key (CPU EP `TopK` does not yet implement
-///   native `Int64`) and gather exact original-dtype values via `GatherElements`.
+/// Run ONNX `TopK(largest, sorted=1)` across all PyTorch dtypes cleanly:
+/// - All numeric dtypes (floats and signed/unsigned integers including `Int64` and `Int32`) pass
+///   directly to native `TopK` without lossy float widening.
+/// - `Bool` (which ONNX `TopK` does not accept) casts to `Int32` for `TopK` and casts values back.
 pub(crate) fn topk_sorted(
     ctx: &mut LoweringCtx<'_, '_>,
     x: ValueId,
@@ -1104,7 +1150,7 @@ pub(crate) fn topk_sorted(
         ("largest", Attribute::Int(i64::from(largest))),
         ("sorted", Attribute::Int(1)),
     ];
-    if dt.is_float() || dt == DataType::Int32 {
+    if dt != DataType::Bool {
         let outs = ctx.builder.emit(
             "TopK",
             vec![Some(x), Some(k_1d)],
@@ -1113,24 +1159,14 @@ pub(crate) fn topk_sorted(
         );
         return (outs[0], outs[1]);
     }
-    let key_dt = match dt {
-        DataType::Bool | DataType::Int8 | DataType::Int16 | DataType::Uint8 | DataType::Uint16 => {
-            DataType::Int32
-        }
-        _ => DataType::Float64,
-    };
-    let x_key = ctx.builder.cast(x, key_dt);
+    let x_key = ctx.builder.cast(x, DataType::Int32);
     let outs = ctx.builder.emit(
         "TopK",
         vec![Some(x_key), Some(k_1d)],
-        &[key_dt, DataType::Int64],
+        &[DataType::Int32, DataType::Int64],
         attrs,
     );
-    let exact_vals = if dt == DataType::Bool {
-        ctx.builder.cast(outs[0], DataType::Bool)
-    } else {
-        ctx.builder.gather_elements(x, outs[1], axis)
-    };
+    let exact_vals = ctx.builder.cast(outs[0], DataType::Bool);
     (exact_vals, outs[1])
 }
 
@@ -1679,55 +1715,6 @@ fn lower_bilinear(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     Ok(vec![out])
 }
 
-/// Lower `aten.complex(real, imag)` -> packed `[..., 2]` complex tensor.
-fn lower_complex(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
-    let real = ctx.tensor_arg("real", 0)?;
-    let imag = ctx.tensor_arg("imag", 1)?;
-    let dt = ctx.builder.dtype(real);
-    let imag_c = ctx.builder.cast(imag, dt);
-    let same_shape = match (
-        ctx.builder.known_shape(real),
-        ctx.builder.known_shape(imag_c),
-    ) {
-        (Some(sr), Some(si)) => sr == si,
-        _ => false,
-    };
-    let (r_ready, i_ready) = if same_shape {
-        (real, imag_c)
-    } else {
-        let zero = ctx.builder.const_scalar(0.0, dt)?;
-        let imag_zero = ctx.builder.mul(imag_c, zero);
-        let b_ref = ctx.builder.add(real, imag_zero);
-        let b_sh = ctx.builder.shape(b_ref, None, None);
-        (
-            ctx.builder.expand(real, b_sh),
-            ctx.builder.expand(imag_c, b_sh),
-        )
-    };
-    let r_u = ctx.builder.unsqueeze(r_ready, &[-1]);
-    let i_u = ctx.builder.unsqueeze(i_ready, &[-1]);
-    let out = ctx.builder.concat(&[r_u, i_u], -1);
-    ctx.builder.mark_complex(out);
-    Ok(vec![out])
-}
-
-/// Lower `aten.polar(abs, angle)` -> packed `[..., 2]` complex tensor `[abs*cos(angle), abs*sin(angle)]`.
-fn lower_polar(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
-    let abs_v = ctx.tensor_arg("abs", 0)?;
-    let angle = ctx.tensor_arg("angle", 1)?;
-    let dt = ctx.builder.dtype(abs_v);
-    let ang_c = ctx.builder.cast(angle, dt);
-    let cos_a = ctx.builder.emit1("Cos", vec![Some(ang_c)], dt, Vec::new());
-    let sin_a = ctx.builder.emit1("Sin", vec![Some(ang_c)], dt, Vec::new());
-    let re_v = ctx.builder.mul(abs_v, cos_a);
-    let im_v = ctx.builder.mul(abs_v, sin_a);
-    let re = ctx.builder.unsqueeze(re_v, &[-1]);
-    let im = ctx.builder.unsqueeze(im_v, &[-1]);
-    let out = ctx.builder.concat(&[re, im], -1);
-    ctx.builder.mark_complex(out);
-    Ok(vec![out])
-}
-
 /// Lower `aten.linalg_cross` and `aten.cross`.
 fn lower_cross(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let a = ctx.tensor_arg("self", 0)?;
@@ -1891,64 +1878,4 @@ fn lower_is_nonzero(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let any_true = ctx.builder.reduce("ReduceMax", as_i64, None, false, false);
     let any_bool = ctx.builder.cast(any_true, DataType::Bool);
     Ok(vec![ctx.builder.and(is_one, any_bool)])
-}
-
-/// Lower `aten.stft.default` -> native ONNX `STFT`.
-fn lower_stft(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
-    let mut x = ctx.tensor_arg("self", 0)?;
-    let n_fft = ctx.int_arg("n_fft", 1, None)?;
-    let hop_length = ctx.opt_int_arg("hop_length", 2)?.unwrap_or(n_fft / 4);
-    let win_length = ctx.opt_int_arg("win_length", 3)?;
-    let window = ctx.opt_tensor_arg("window", 4)?;
-    let normalized = ctx.bool_arg("normalized", 5, Some(false))?;
-    let onesided = ctx.bool_arg("onesided", 6, Some(true))?;
-    let dt = ctx.builder.dtype(x);
-
-    let is_rank1 = ctx.builder.rank(x) == Some(1);
-    if is_rank1 {
-        x = ctx.builder.unsqueeze(x, &[0, -1]);
-    } else {
-        x = ctx.builder.unsqueeze(x, &[-1]);
-    }
-
-    let win_ready = if let Some(w) = window {
-        ctx.builder.cast(w, dt)
-    } else if let Some(wl) = win_length {
-        if wl < n_fft {
-            let left = (n_fft - wl) / 2;
-            let right = n_fft - left - wl;
-            let sh_l = ctx.builder.const_i64_vec(&[left]);
-            let z_l = ctx.builder.constant_of_shape(sh_l, 0.0, dt)?;
-            let sh_w = ctx.builder.const_i64_vec(&[wl]);
-            let ones = ctx.builder.constant_of_shape(sh_w, 1.0, dt)?;
-            let sh_r = ctx.builder.const_i64_vec(&[right]);
-            let z_r = ctx.builder.constant_of_shape(sh_r, 0.0, dt)?;
-            ctx.builder.concat(&[z_l, ones, z_r], 0)
-        } else {
-            let sh_n = ctx.builder.const_i64_vec(&[n_fft]);
-            ctx.builder.constant_of_shape(sh_n, 1.0, dt)?
-        }
-    } else {
-        let sh_n = ctx.builder.const_i64_vec(&[n_fft]);
-        ctx.builder.constant_of_shape(sh_n, 1.0, dt)?
-    };
-
-    let hop_t = ctx.builder.const_i64(hop_length);
-    let dft_t = ctx.builder.const_i64(n_fft);
-    let stft = ctx.builder.emit1(
-        "STFT",
-        vec![Some(x), Some(hop_t), Some(win_ready), Some(dft_t)],
-        dt,
-        vec![("onesided", Attribute::Int(i64::from(onesided)))],
-    );
-    let mut out = ctx.builder.transpose(stft, vec![0, 2, 1, 3]);
-    if is_rank1 {
-        let ax0 = ctx.builder.const_i64_vec(&[0]);
-        out = ctx.builder.squeeze(out, Some(ax0));
-    }
-    if normalized {
-        let scale = ctx.builder.const_scalar((n_fft as f64).sqrt(), dt)?;
-        out = ctx.builder.div(out, scale);
-    }
-    Ok(vec![out])
 }

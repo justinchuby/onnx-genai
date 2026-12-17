@@ -289,6 +289,13 @@ pub(crate) struct F16HeadSlices<'a> {
     pub(crate) cur: Option<&'a [u16]>,
 }
 
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+pub(crate) struct F32HeadSlices<'a> {
+    pub(crate) past: Option<&'a [f32]>,
+    pub(crate) cur: Option<&'a [f32]>,
+}
+
 /// Read-only, segmented KV storage. Only the requested rows become Float32;
 /// constructing this view never expands or concatenates the retained cache.
 pub(crate) struct Cache<'a> {
@@ -343,6 +350,50 @@ impl<'a> Cache<'a> {
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn is_f16(&self) -> bool {
         self.dtype == DataType::Float16
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn is_f32(&self) -> bool {
+        self.dtype == DataType::Float32
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn f32_head_slices(&self, batch: usize, head: usize) -> Option<F32HeadSlices<'_>> {
+        if self.dtype != DataType::Float32 || batch >= self.shape[0] || head >= self.shape[1] {
+            return None;
+        }
+        fn head_slice<'b>(t: &'b StoredTensor<'_>, batch: usize, head: usize) -> Option<&'b [f32]> {
+            if batch >= t.shape[0] || head >= t.shape[1] || (t.sequence_major && t.shape[2] > 1) {
+                return None;
+            }
+            let elems = t.shape[2] * t.shape[3];
+            let off = if t.sequence_major {
+                (batch * t.shape[1] + head) * t.shape[3]
+            } else {
+                batch * t.batch_stride + head * t.head_stride
+            };
+            match &t.data {
+                Storage::F32(data) => data.get(off..off + elems),
+                Storage::StridedF32(ptr, _) => {
+                    // SAFETY: `batch < t.shape[0]` and `head < t.shape[1]` verified above
+                    // on a validated aligned BHSD backing of at least `off + elems` elements.
+                    Some(unsafe { std::slice::from_raw_parts(ptr.add(off), elems) })
+                }
+                _ => None,
+            }
+        }
+        let past = match &self.past {
+            Some(p) if p.shape[2] > 0 => Some(head_slice(p, batch, head)?),
+            _ => None,
+        };
+        let cur = if self.current.shape[2] > 0 {
+            Some(head_slice(&self.current, batch, head)?)
+        } else {
+            None
+        };
+        Some(F32HeadSlices { past, cur })
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -408,8 +459,14 @@ impl<'a> Cache<'a> {
     pub(crate) fn write_present(&self, out: &mut TensorMut<'_>) -> Result<()> {
         out.validate()?;
         let [batch, heads, seq, dim] = self.shape;
-        let strided_bhsd = if out.dtype == self.dtype && out.shape == self.shape {
-            if out.is_contiguous() {
+        let shape_matches = out.shape == self.shape
+            || (out.shape.len() == 4
+                && out.shape[0] == batch
+                && out.shape[1] == heads
+                && out.shape[2] >= seq
+                && out.shape[3] == dim);
+        let strided_bhsd = if out.dtype == self.dtype && shape_matches {
+            if out.shape == self.shape && out.is_contiguous() {
                 let s1 = seq.checked_mul(dim);
                 let s0 = s1.and_then(|s1| heads.checked_mul(s1));
                 s0.zip(s1)
@@ -457,7 +514,7 @@ impl<'a> Cache<'a> {
                 "StorageAttention: present cache is not Host-accessible; bind CPU storage before executing this kernel".into(),
             ));
         }
-        if out.numel() == 0 {
+        if batch == 0 || heads == 0 || seq == 0 || dim == 0 {
             return Ok(());
         }
         let past_seq = self.past_seq();
@@ -994,6 +1051,65 @@ mod tests {
                 assert_eq!(
                     backing[h * head_stride + past_seq * dim + d],
                     half::f16::from_f32(100.0 + (h * dim + d) as f32).to_bits()
+                );
+            }
+            for s in past_seq + cur_seq..cap {
+                for d in 0..dim {
+                    assert_eq!(backing[h * head_stride + s * dim + d], sentinel);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn write_present_f32_accepts_capacity_sized_present_shape_in_place() {
+        let (heads, cap, past_seq, cur_seq, dim) = (2, 6, 2, 1, 4);
+        let head_stride = cap * dim;
+        let batch_stride = heads * head_stride;
+        let sentinel = -999.25f32;
+        let mut backing = vec![sentinel; batch_stride];
+        for h in 0..heads {
+            for s in 0..past_seq {
+                for d in 0..dim {
+                    backing[h * head_stride + s * dim + d] = (h * 10 + s * 4 + d) as f32;
+                }
+            }
+        }
+        let cur_vals: Vec<f32> = (0..heads * dim).map(|i| 100.0 + i as f32).collect();
+        let cur = Owned::f32(&[1, heads, cur_seq, dim], &cur_vals);
+        let past_shape = [1usize, heads, past_seq, dim];
+        let cap_shape = [1usize, heads, cap, dim];
+        let strides = [batch_stride as i64, head_stride as i64, dim as i64, 1];
+        let past_view = TensorView::new(
+            onnx_runtime_ep_api::DevicePtr(backing.as_ptr().cast()),
+            DataType::Float32,
+            &past_shape,
+            &strides,
+            onnx_runtime_ir::DeviceId::cpu(),
+        );
+        let cur_view = cur.view();
+        let cache = Cache::new(&cur_view, Some(&past_view), "K", None).unwrap();
+        let mut pres_out = TensorMut::new(
+            onnx_runtime_ep_api::DevicePtrMut(backing.as_mut_ptr().cast()),
+            DataType::Float32,
+            &cap_shape,
+            &strides,
+            onnx_runtime_ir::DeviceId::cpu(),
+        );
+        cache.write_present(&mut pres_out).unwrap();
+        for h in 0..heads {
+            for s in 0..past_seq {
+                for d in 0..dim {
+                    assert_eq!(
+                        backing[h * head_stride + s * dim + d],
+                        (h * 10 + s * 4 + d) as f32
+                    );
+                }
+            }
+            for d in 0..dim {
+                assert_eq!(
+                    backing[h * head_stride + past_seq * dim + d],
+                    100.0 + (h * dim + d) as f32
                 );
             }
             for s in past_seq + cur_seq..cap {

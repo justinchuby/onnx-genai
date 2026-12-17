@@ -1143,12 +1143,19 @@ pub(super) fn read_scalar_i64(t: &TensorView<'_>, what: &str) -> Result<i64, Str
             t.device
         ));
     }
+    let numel = t.numel();
+    if numel != 1 {
+        return Err(format!(
+            "{what} must contain exactly 1 element, got shape {:?} ({numel} elements)",
+            t.shape
+        ));
+    }
     let base = t.data.as_ptr::<u8>();
     if base.is_null() {
         return Err(format!("{what} has a null data pointer"));
     }
-    // SAFETY: host-accessible view of at least one element of the stated dtype;
-    // `byte_offset` is inside it by the view's contract.
+    // SAFETY: host-accessible view verified above to hold exactly one element
+    // of the stated dtype; `byte_offset` is inside it by the view's contract.
     let p = unsafe { base.add(t.byte_offset) };
     match t.dtype {
         DataType::Int64 => Ok(unsafe { p.cast::<i64>().read_unaligned() }),
@@ -2057,8 +2064,8 @@ pub(super) fn infer_shapes(
             let extent = data.shape[axis];
             let k = usize::try_from(requested)
                 .ok()
-                .filter(|&k| (1..=extent).contains(&k))
-                .ok_or_else(|| format!("TopK: K must be in 1..={extent}, got {requested}"))?;
+                .filter(|&k| (0..=extent).contains(&k))
+                .ok_or_else(|| format!("TopK: K must be in 0..={extent}, got {requested}"))?;
             let mut shape = data.shape.to_vec();
             shape[axis] = k;
             Ok(vec![shape.clone(), shape])
@@ -2411,6 +2418,12 @@ pub(super) fn infer_shapes(
         ShapeInference::Window => {
             if inputs.is_empty() {
                 return Err("Window: expected 1 input (size)".into());
+            }
+            if !inputs[0].shape.is_empty() {
+                return Err(format!(
+                    "Window: size input must be a 0-D scalar, got shape {:?}",
+                    inputs[0].shape
+                ));
             }
             let n = read_scalar_i64(&inputs[0], "Window size")?;
             let n = usize::try_from(n)

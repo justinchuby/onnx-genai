@@ -8779,7 +8779,7 @@ fn check_verified_onnax_attention_model_bytes(
         .expect("pinned exported centered pullback has ScatterND");
     scatter.attribute.push(onnx::AttributeProto {
         name: "reduction".to_owned(),
-        s: b"add".to_vec(),
+        s: Some(b"add".to_vec()),
         r#type: onnx::attribute_proto::AttributeType::String as i32,
         ..Default::default()
     });
@@ -9045,7 +9045,7 @@ fn check_verified_onnax_causal_dv(path: &std::path::Path, device: &str) -> anyho
         .push(onnx::AttributeProto {
             name: "nxrt.model_function".to_owned(),
             r#type: onnx::attribute_proto::AttributeType::Int as i32,
-            i: 2,
+            i: Some(2),
             ..Default::default()
         });
     assert!(build(changed.encode_to_vec()).is_err());
@@ -17504,7 +17504,7 @@ fn check_signal_windows(
                     .zip(expected[0].to_vec_f32())
                 {
                     assert!(
-                        (actual.is_nan() && expected.is_nan()) || (actual - expected).abs() <= 2e-6,
+                        actual.is_finite() && (actual - expected).abs() <= 2e-6,
                         "{op} periodic={periodic} size={count}: got {actual}, expected {expected}"
                     );
                 }
@@ -17512,7 +17512,100 @@ fn check_signal_windows(
             println!("PASS: strict FP32 {op} periodic={periodic}, runtime sizes and CPU parity");
         }
     }
+    for (label, periodic, alpha, beta) in [
+        ("opset29_default_periodic", true, None, None),
+        ("opset29_default_symmetric", false, None, None),
+        (
+            "opset29_custom_hann_like",
+            true,
+            Some(0.5_f32),
+            Some(0.5_f32),
+        ),
+        (
+            "opset29_custom_symmetric",
+            false,
+            Some(0.6_f32),
+            Some(0.25_f32),
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import(String::new(), 29);
+        let size = graph.create_named_value("size", DataType::Int64, vec![]);
+        let length = graph.intern_symbol("window_length");
+        let output = graph.create_named_value(
+            "output",
+            DataType::Float32,
+            vec![onnx_runtime_ir::Dim::Symbolic(length)],
+        );
+        graph.add_input(size);
+        graph.add_output(output);
+        let mut node = Node::new(NodeId(0), "HammingWindow", vec![Some(size)], vec![output]);
+        node.attributes
+            .insert("periodic".into(), Attribute::Int(i64::from(periodic)));
+        if let Some(a) = alpha {
+            node.attributes.insert("alpha".into(), Attribute::Float(a));
+        }
+        if let Some(b) = beta {
+            node.attributes.insert("beta".into(), Attribute::Float(b));
+        }
+        graph.insert_node(node);
+        let mut reference = InferenceSession::from_graph(graph.clone())?;
+        let mut session = build(graph)?;
+        for count in [0_i64, 1, 5, 17, 257] {
+            let size = Tensor::from_i64(&[], &[count])?;
+            let inputs = [("size", &size)];
+            let expected = reference.run(&inputs)?;
+            let actual = session.run(&inputs)?;
+            assert_eq!(actual[0].shape, [count as usize]);
+            assert_eq!(actual[0].shape, expected[0].shape);
+            for (actual, expected) in actual[0]
+                .to_vec_f32()
+                .into_iter()
+                .zip(expected[0].to_vec_f32())
+            {
+                assert!(
+                    actual.is_finite() && (actual - expected).abs() <= 2e-6,
+                    "HammingWindow {label} size={count}: got {actual}, expected {expected}"
+                );
+            }
+        }
+        println!("PASS: strict FP32 HammingWindow {label} runtime sizes and CPU parity");
+    }
     Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_signal_windows() -> anyhow::Result<()> {
+    anyhow::ensure!(
+        std::env::var_os("NXRT_ML_DRIFT_BACKEND_LIBRARY").is_some(),
+        "Set NXRT_ML_DRIFT_BACKEND_LIBRARY to the native Drift backend library"
+    );
+    let path = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").ok_or_else(|| {
+            anyhow::anyhow!("Set NXRT_ML_DRIFT_TEST_PLUGIN to the nxrt Drift EP plugin library")
+        })?,
+    );
+    let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
+    let cpu = Arc::new(CpuExecutionProvider::new()?);
+    let provider = Arc::new(PluginExecutionProvider::new(
+        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
+            path,
+            Some(format!("ml_drift:{device}")),
+            "ml_drift",
+            &device,
+            Default::default(),
+            onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive,
+        )?,
+        cpu,
+    )?);
+    check_signal_windows(|graph| {
+        InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()
+            .map_err(anyhow::Error::from)
+    })
 }
 
 fn check_one_hot(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
@@ -20857,5 +20950,362 @@ fn strict_whole_partition() -> anyhow::Result<()> {
     ])?;
     assert_eq!(outputs[0].to_vec_f32(), [55., 35., 15., -15.]);
     assert_eq!(outputs[1].to_vec_f32(), [0.5]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Drift Metal plugin and backend"]
+fn half_conv3d_reduction_and_swish_metal() -> anyhow::Result<()> {
+    let path = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the Drift Metal plugin")?,
+    );
+    let provider = Arc::new(PluginExecutionProvider::new(
+        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
+            path,
+            Some("ml_drift:metal".into()),
+            "ml_drift",
+            "metal",
+            Default::default(),
+            onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive,
+        )?,
+        Arc::new(CpuExecutionProvider::new()?),
+    )?);
+
+    let to_half_bytes = |dtype: DataType, vals: &[f32]| -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(vals.len() * 2);
+        for &v in vals {
+            let bits = match dtype {
+                DataType::BFloat16 => half::bf16::from_f32(v).to_bits(),
+                DataType::Float16 => half::f16::from_f32(v).to_bits(),
+                _ => unreachable!(),
+            };
+            bytes.extend_from_slice(&bits.to_le_bytes());
+        }
+        bytes
+    };
+    let roundtrip = |dtype: DataType, v: f32| -> f32 {
+        match dtype {
+            DataType::BFloat16 => half::bf16::from_f32(v).to_f32(),
+            DataType::Float16 => half::f16::from_f32(v).to_f32(),
+            _ => unreachable!(),
+        }
+    };
+
+    // 1. 5D ReduceL2 (axes=[1], S=48 >= 32 -> coalesced 1-pass shader) + Swish.
+    {
+        let (c, t, h, w) = (32usize, 3usize, 8usize, 8usize);
+        let spatial = t * h * w;
+        let x_vals: Vec<f32> = (0..(c * spatial))
+            .map(|i| (((i * 37 + 11) % 97) as f32 - 48.0) * 0.03)
+            .collect();
+        let mut g = Graph::new();
+        g.set_opset_import(String::new(), 24);
+        let x = g.create_named_value("x", DataType::Float32, static_shape([1, c, t, h, w]));
+        let axes = g.create_named_value("axes", DataType::Int64, static_shape([1]));
+        let r = g.create_named_value("r", DataType::Float32, static_shape([1, 1, t, h, w]));
+        let s = g.create_named_value("s", DataType::Float32, static_shape([1, c, t, h, w]));
+        g.add_input(x);
+        g.add_output(r);
+        g.add_output(s);
+        g.set_initializer(
+            axes,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Int64,
+                vec![1],
+                1i64.to_le_bytes().to_vec(),
+            ))),
+        );
+        g.insert_node(Node::new(
+            NodeId(0),
+            "ReduceL2",
+            vec![Some(x), Some(axes)],
+            vec![r],
+        ));
+        g.insert_node(Node::new(NodeId(1), "Swish", vec![Some(x)], vec![s]));
+        let mut session = InferenceSession::builder()
+            .model_graph(g, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()?;
+        let out = session.run(&[("x", &Tensor::from_f32(&[1, c, t, h, w], &x_vals)?)])?;
+        let r_got = out[0].to_vec_f32();
+        let s_got = out[1].to_vec_f32();
+        assert_eq!(r_got.len(), spatial);
+        assert_eq!(s_got.len(), c * spatial);
+        for p in 0..spatial {
+            let mut sum_sq = 0.0f32;
+            for ch in 0..c {
+                let v = x_vals[ch * spatial + p];
+                sum_sq += v * v;
+            }
+            let expected = sum_sq.sqrt();
+            assert!(
+                (r_got[p] - expected).abs() < 1e-4,
+                "ReduceL2 mismatch at {p}: got {} expected {expected}",
+                r_got[p]
+            );
+        }
+        for (i, &v) in x_vals.iter().enumerate() {
+            let expected = v / (1.0 + (-v).exp());
+            assert!(
+                (s_got[i] - expected).abs() < 1e-4,
+                "Swish mismatch at {i}: got {} expected {expected}",
+                s_got[i]
+            );
+        }
+    }
+
+    // 2. BF16 & FP16 HalfConv3d (pl=0, sw=1, dw=1, ow=64 -> x_tiles=2, kw=3 -> native half/bf16 simdgroup MMA).
+    for dtype in [DataType::BFloat16, DataType::Float16] {
+        let (oc, ic, kd, kh, kw) = (64usize, 64usize, 3usize, 3usize, 3usize);
+        let (id, ih, iw) = (3usize, 4usize, 66usize);
+        let (od, oh, ow) = (1usize, 2usize, 64usize);
+        let x_vals: Vec<f32> = (0..(ic * id * ih * iw))
+            .map(|i| (((i * 29 + 7) % 61) as f32 - 30.0) * 0.05)
+            .collect();
+        let w_raw: Vec<f32> = (0..(oc * ic * kd * kh * kw))
+            .map(|i| (((i * 19 + 5) % 53) as f32 - 26.0) * 0.04)
+            .collect();
+        let w_bytes = to_half_bytes(dtype, &w_raw);
+        let b_vals: Vec<f32> = (0..oc).map(|i| (i as f32 - 32.0) * 0.02).collect();
+
+        let mut g = Graph::new();
+        g.set_opset_import(String::new(), 24);
+        let x = g.create_named_value("x", DataType::Float32, static_shape([1, ic, id, ih, iw]));
+        let w_half = g.create_named_value("w_h", dtype, static_shape([oc, ic, kd, kh, kw]));
+        let w_f32 = g.create_value(DataType::Float32, static_shape([oc, ic, kd, kh, kw]));
+        let bias = g.create_named_value("b", DataType::Float32, static_shape([oc]));
+        let y = g.create_named_value("y", DataType::Float32, static_shape([1, oc, od, oh, ow]));
+        g.add_input(x);
+        g.add_output(y);
+        g.set_initializer(
+            w_half,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                dtype,
+                vec![oc, ic, kd, kh, kw],
+                w_bytes,
+            ))),
+        );
+        g.set_initializer(
+            bias,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Float32,
+                vec![oc],
+                b_vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            ))),
+        );
+        let mut cast = Node::new(NodeId(0), "Cast", vec![Some(w_half)], vec![w_f32]);
+        cast.attributes.insert(
+            "to".into(),
+            Attribute::Int(DataType::Float32.to_onnx() as i64),
+        );
+        g.insert_node(cast);
+        let mut conv = Node::new(
+            NodeId(1),
+            "Conv",
+            vec![Some(x), Some(w_f32), Some(bias)],
+            vec![y],
+        );
+        conv.attributes
+            .insert("pads".into(), Attribute::Ints(vec![0, 0, 0, 0, 0, 0]));
+        g.insert_node(conv);
+        let mut session = InferenceSession::builder()
+            .model_graph(g, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()?;
+        let out = session.run(&[("x", &Tensor::from_f32(&[1, ic, id, ih, iw], &x_vals)?)])?;
+        let got = out[0].to_vec_f32();
+        let mut max_err = 0.0f32;
+        for o in 0..oc {
+            for d in 0..od {
+                for h in 0..oh {
+                    for w_i in 0..ow {
+                        let mut acc = b_vals[o];
+                        for c in 0..ic {
+                            for fd in 0..kd {
+                                for fh in 0..kh {
+                                    for fw in 0..kw {
+                                        let xv = x_vals
+                                            [((c * id + d + fd) * ih + h + fh) * iw + w_i + fw];
+                                        let wv = roundtrip(
+                                            dtype,
+                                            w_raw[(((o * ic + c) * kd + fd) * kh + fh) * kw + fw],
+                                        );
+                                        acc += xv * wv;
+                                    }
+                                }
+                            }
+                        }
+                        let got_v = got[((o * od + d) * oh + h) * ow + w_i];
+                        max_err = max_err.max((got_v - acc).abs());
+                    }
+                }
+            }
+        }
+        let tol = if dtype == DataType::BFloat16 {
+            0.2
+        } else {
+            0.05
+        };
+        assert!(
+            max_err < tol,
+            "HalfConv3d ({dtype:?}) max_err={max_err} >= {tol}"
+        );
+    }
+
+    // 3. Large finite FP32 activation (>65504) with FP16 weights must stay finite (not overflow to inf).
+    {
+        let (oc, ic, kd, kh, kw) = (4usize, 4usize, 1usize, 1usize, 3usize);
+        let (id, ih, iw) = (1usize, 1usize, 34usize);
+        let (od, oh, ow) = (1usize, 1usize, 32usize);
+        let x_vals = vec![70_000.0f32; ic * id * ih * iw];
+        let mut w_raw = vec![0.0f32; oc * ic * kd * kh * kw];
+        w_raw[0] = 1.0;
+        let mut g = Graph::new();
+        g.set_opset_import(String::new(), 24);
+        let x = g.create_named_value("x", DataType::Float32, static_shape([1, ic, id, ih, iw]));
+        let wh = g.create_named_value("w_h", DataType::Float16, static_shape([oc, ic, kd, kh, kw]));
+        let wf = g.create_value(DataType::Float32, static_shape([oc, ic, kd, kh, kw]));
+        let y = g.create_named_value("y", DataType::Float32, static_shape([1, oc, od, oh, ow]));
+        g.add_input(x);
+        g.add_output(y);
+        g.set_initializer(
+            wh,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Float16,
+                vec![oc, ic, kd, kh, kw],
+                to_half_bytes(DataType::Float16, &w_raw),
+            ))),
+        );
+        let mut cast = Node::new(NodeId(0), "Cast", vec![Some(wh)], vec![wf]);
+        cast.attributes.insert(
+            "to".into(),
+            Attribute::Int(DataType::Float32.to_onnx() as i64),
+        );
+        g.insert_node(cast);
+        let mut conv = Node::new(NodeId(1), "Conv", vec![Some(x), Some(wf)], vec![y]);
+        conv.attributes
+            .insert("pads".into(), Attribute::Ints(vec![0, 0, 0, 0, 0, 0]));
+        g.insert_node(conv);
+        let mut session = InferenceSession::builder()
+            .model_graph(g, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()?;
+        let out = session.run(&[("x", &Tensor::from_f32(&[1, ic, id, ih, iw], &x_vals)?)])?;
+        let got = out[0].to_vec_f32();
+        assert!(
+            got[0].is_finite() && (got[0] - 70_000.0).abs() < 1.0,
+            "FP16-weight HalfConv3d must keep finite FP32 activation 70000.0, got {}",
+            got[0]
+        );
+    }
+
+    // 4. Whole-graph 1D Conv (dilated k=7 + bias, pointwise k=1 + optional None bias)
+    //    and 1D ConvTranspose (Oobleck stride=4, k=8 + bias) in ONE single Metal partition.
+    {
+        let (ic, mid, oc, l0) = (4usize, 6usize, 3usize, 8usize);
+        let l1 = (l0 - 1) * 4 - 2 * 2 + 8; // stride=4, pad=2, k=8 -> 32
+        let x_vals: Vec<f32> = (0..(ic * l0))
+            .map(|i| (((i * 17 + 3) % 41) as f32 - 20.0) * 0.05)
+            .collect();
+        let w_ct: Vec<f32> = (0..(ic * mid * 8))
+            .map(|i| (((i * 13 + 7) % 37) as f32 - 18.0) * 0.04)
+            .collect();
+        let b_ct: Vec<f32> = (0..mid).map(|i| (i as f32 - 2.0) * 0.03).collect();
+        let w_c1: Vec<f32> = (0..(mid * mid * 7))
+            .map(|i| (((i * 23 + 5) % 43) as f32 - 21.0) * 0.03)
+            .collect();
+        let b_c1: Vec<f32> = (0..mid).map(|i| (i as f32 - 1.0) * 0.02).collect();
+        let w_c2: Vec<f32> = (0..(oc * mid))
+            .map(|i| (((i * 11 + 2) % 29) as f32 - 14.0) * 0.05)
+            .collect();
+
+        let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() };
+        let mut g = Graph::new();
+        g.set_opset_import(String::new(), 24);
+        let x = g.create_named_value("x", DataType::Float32, static_shape([1, ic, l0]));
+        let wct = g.create_named_value("w_ct", DataType::Float32, static_shape([ic, mid, 8]));
+        let bct = g.create_named_value("b_ct", DataType::Float32, static_shape([mid]));
+        let h1 = g.create_value(DataType::Float32, static_shape([1, mid, l1]));
+        let wc1 = g.create_named_value("w_c1", DataType::Float32, static_shape([mid, mid, 7]));
+        let bc1 = g.create_named_value("b_c1", DataType::Float32, static_shape([mid]));
+        let h2 = g.create_value(DataType::Float32, static_shape([1, mid, l1]));
+        let wc2 = g.create_named_value("w_c2", DataType::Float32, static_shape([oc, mid, 1]));
+        let y = g.create_named_value("y", DataType::Float32, static_shape([1, oc, l1]));
+        g.add_input(x);
+        g.add_output(y);
+        for (id, shape, vals) in [
+            (wct, vec![ic, mid, 8], &w_ct),
+            (bct, vec![mid], &b_ct),
+            (wc1, vec![mid, mid, 7], &w_c1),
+            (bc1, vec![mid], &b_c1),
+            (wc2, vec![oc, mid, 1], &w_c2),
+        ] {
+            g.set_initializer(
+                id,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Float32,
+                    shape,
+                    f32_bytes(vals),
+                ))),
+            );
+        }
+        let mut ct = Node::new(
+            NodeId(0),
+            "ConvTranspose",
+            vec![Some(x), Some(wct), Some(bct)],
+            vec![h1],
+        );
+        ct.attributes
+            .insert("strides".into(), Attribute::Ints(vec![4]));
+        ct.attributes
+            .insert("pads".into(), Attribute::Ints(vec![2, 2]));
+        g.insert_node(ct);
+        let mut c1 = Node::new(
+            NodeId(1),
+            "Conv",
+            vec![Some(h1), Some(wc1), Some(bc1)],
+            vec![h2],
+        );
+        c1.attributes
+            .insert("dilations".into(), Attribute::Ints(vec![3]));
+        c1.attributes
+            .insert("pads".into(), Attribute::Ints(vec![9, 9]));
+        g.insert_node(c1);
+        // Pointwise Conv with explicit `None` optional bias slot.
+        g.insert_node(Node::new(
+            NodeId(2),
+            "Conv",
+            vec![Some(h2), Some(wc2), None],
+            vec![y],
+        ));
+
+        let mut cpu_sess = InferenceSession::builder()
+            .model_graph(g.clone(), Arc::new(Default::default()))
+            .execution_provider(Arc::new(CpuExecutionProvider::new()?))
+            .build()?;
+        let mut gpu_sess = InferenceSession::builder()
+            .model_graph(g, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()?;
+        assert_eq!(
+            gpu_sess.graph().nodes().len(),
+            1,
+            "1D ConvTranspose + dilated Conv1d + pointwise Conv1d must compile into one whole-graph Drift partition"
+        );
+        let x_t = Tensor::from_f32(&[1, ic, l0], &x_vals)?;
+        let cpu_t = &cpu_sess.run(&[("x", &x_t)])?[0];
+        let gpu_t = &gpu_sess.run(&[("x", &x_t)])?[0];
+        assert_eq!(cpu_t.shape, gpu_t.shape);
+        let cpu_out = cpu_t.to_vec_f32();
+        let gpu_out = gpu_t.to_vec_f32();
+        assert_eq!(cpu_out.len(), gpu_out.len());
+        for (i, (&c, &g)) in cpu_out.iter().zip(&gpu_out).enumerate() {
+            assert!(
+                g.is_finite() && (c - g).abs() < 1e-4,
+                "whole-graph ConvTranspose1d + Conv1d mismatch at {i}: cpu={c}, gpu={g}"
+            );
+        }
+    }
+
     Ok(())
 }

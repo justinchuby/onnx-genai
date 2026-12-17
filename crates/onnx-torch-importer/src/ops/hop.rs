@@ -404,13 +404,37 @@ fn new_subgraph(name: String) -> Graph {
     g
 }
 
-/// Propagate any extra domain opset imports (e.g. `com.microsoft`) emitted inside `sub` to `parent`.
-fn propagate_domain_opsets(parent: &mut Graph, sub: &Graph) {
+/// Propagate extra domain opset imports (rejecting version conflicts) and hoist any model-local
+/// `FunctionProto`s emitted inside `sub` up into `parent.model_functions` so serialized ONNX
+/// models retain portable fallbacks for ops invoked inside control-flow subgraphs.
+fn propagate_domain_opsets(
+    ctx_node: &str,
+    ctx_target: &str,
+    parent: &mut Graph,
+    sub: &mut Graph,
+) -> Result<()> {
     for (domain, &ver) in sub.opset_imports() {
-        if !domain.is_empty() {
-            parent.set_opset_import(domain.clone(), ver);
+        if domain.is_empty() {
+            continue;
         }
+        if let Some(&existing) = parent.opset_imports().get(domain)
+            && existing != ver
+        {
+            return Err(crate::error::ImportError::Lowering {
+                node: ctx_node.to_string(),
+                target: ctx_target.to_string(),
+                detail: format!(
+                    "subgraph imports domain '{domain}' at version {ver}, conflicting with \
+                     enclosing graph version {existing}"
+                ),
+            });
+        }
+        parent.set_opset_import(domain.clone(), ver);
     }
+    for (key, func) in std::mem::take(&mut sub.model_functions) {
+        parent.model_functions.entry(key).or_insert(func);
+    }
+    Ok(())
 }
 
 /// Ensure any free FX SSA references in `fx_graph` that exist in `outer_env` are captured into `sub`.
@@ -470,8 +494,8 @@ fn lower_cond(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     let false_fn = graph_arg(ctx, "false_fn", 2)?;
     let operands = resolve_tuple_values(ctx, "operands", 3, false)?;
 
-    let (then_graph, then_dtypes) = build_if_branch(ctx, true_fn, &operands, "then_branch")?;
-    let (else_graph, else_dtypes) = build_if_branch(ctx, false_fn, &operands, "else_branch")?;
+    let (mut then_graph, then_dtypes) = build_if_branch(ctx, true_fn, &operands, "then_branch")?;
+    let (mut else_graph, else_dtypes) = build_if_branch(ctx, false_fn, &operands, "else_branch")?;
 
     if then_dtypes.len() != else_dtypes.len() {
         return Err(ctx.err(format!(
@@ -481,8 +505,18 @@ fn lower_cond(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
             else_dtypes.len()
         )));
     }
-    propagate_domain_opsets(ctx.builder.graph, &then_graph);
-    propagate_domain_opsets(ctx.builder.graph, &else_graph);
+    propagate_domain_opsets(
+        &ctx.node_label,
+        &ctx.node.target,
+        ctx.builder.graph,
+        &mut then_graph,
+    )?;
+    propagate_domain_opsets(
+        &ctx.node_label,
+        &ctx.node.target,
+        ctx.builder.graph,
+        &mut else_graph,
+    )?;
 
     let out_dtypes = then_dtypes;
     let outs = ctx.builder.emit_with_subgraphs(
@@ -757,7 +791,12 @@ fn lower_while_loop(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     }
     ctx.builder.advance_next_id(end_id);
 
-    propagate_domain_opsets(ctx.builder.graph, &body_graph);
+    propagate_domain_opsets(
+        &ctx.node_label,
+        &ctx.node.target,
+        ctx.builder.graph,
+        &mut body_graph,
+    )?;
     let mut loop_inputs = Vec::with_capacity(2 + carried.len());
     loop_inputs.push(None); // M = None (unbounded trip count)
     loop_inputs.push(Some(init_cond));
@@ -918,7 +957,12 @@ fn lower_scan(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
     }
     ctx.builder.advance_next_id(end_id);
 
-    propagate_domain_opsets(ctx.builder.graph, &body_graph);
+    propagate_domain_opsets(
+        &ctx.node_label,
+        &ctx.node.target,
+        ctx.builder.graph,
+        &mut body_graph,
+    )?;
     let mut scan_inputs = Vec::with_capacity(num_carries + num_scan_inputs);
     for c in init {
         scan_inputs.push(Some(c));

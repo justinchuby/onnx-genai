@@ -14,7 +14,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-12-15
-updated: 2026-12-15
+updated: 2026-12-16
 ---
 
 # Drift Execution Provider
@@ -114,13 +114,10 @@ flowchart TB
      `operators/select.rs`）与 `INT64` 算术（`operators/bitwise.rs` / `operators/elementwise.rs`）
      在 `self.host` 提供对应 CPU 内核且输出元素数 `<= 64` 时直接于 host 求值，避免 workflow
      控制流循环条件与位置自增触发逐算子同步 GPU 往返。
-   - **Metal 4 Direct-Device 半精度 GEMM**：在支持 tensor ops 的 Metal 4 设备上，
-     `operators/packed_matmul.rs` 通过 `Builder::pack_half_rowmajor`（在 `Builder` 内按输入
-     张量与 dtype 缓存，跨 Q/K/V 与 Gate/Up 共享）将激活转为扁平行主序半精度缓冲，再经
-     `mpp::tensor_ops::matmul2d` 直接从设备内存计算 `32×32` / `64×32` / `64×64` 分块矩阵乘；
-     当且仅当 `depth >= 8192`（且 `depth` 可被 `3072`、`4096` 或 `2048` 整除以获得 `split_k > 1`）、
-     `rows <= 64`、`columns >= 32` 且 `columns % 32 == 0`，以及
-     `(ceil(rows / 64) * ceil(columns / 32)) <= 256` 时，启用 Split-K 归约路径。
+   - **Metal 4 Direct-Device 半精度 GEMM、3D/1D 空间加速与 Apple Silicon 4B 零拷贝权重**：
+     - 在支持 tensor ops 的 Metal 4 设备上，`operators/packed_matmul.rs` 通过 `Builder::pack_half_rowmajor`（在 `Builder` 内按输入张量与 dtype 缓存，跨 Q/K/V 与 Gate/Up 共享）将激活转为扁平行主序半精度缓冲，再经 `mpp::tensor_ops::matmul2d` 直接从设备内存计算 `32×32` / `64×32` / `64×64` 分块矩阵乘；当且仅当同时满足外层分块准入（`rows >= 4` 且设备支持 128 线程工作组）、`depth >= 8192`（且可被 `3072`/`4096`/`2048` 整除以获得 `split_k > 1`）、`rows <= 64`、`columns >= 32` 且 `columns % 32 == 0` 以及 `(ceil(rows / 64) * ceil(columns / 32)) <= 256` 时，启用 Split-K 归约路径。
+     - Apple Silicon（`MTLGPUFamilyApple1`）上 `metal_backend.mm` 将打包 `kInt32` 权重端口的 `ImportFlatInput` 对齐从 16 字节放宽至 4 字节，并配合 `operators/cast.rs` 的 1/2 字节标量解包消除 8 字节对齐 safetensors 权重分片的 `ImportAlignedCopy` 副本；同时 `onnx-runtime-session/src/executor/build.rs` 的 `fold_constant_weight_subgraphs` 在分区前于 CPU 上一次性折叠多算子纯常量权重派生子图（如 `weight_norm`），保留单算子半精度 `Cast` 融合。
+     - 3D/1D 音视频解码与整图编译覆盖：`region/spatial.rs` 与 `drift/graph.rs` 共用 `build_conv3d_half_program` / `build_conv3d_fp32_program`，使 5D `[1, C, T, H, W]` `Conv2d`/`Conv3d`（含 `Cast(BF16|FP16->F32) -> Conv` 权重/偏置融合与水平/垂直 tap 边界守卫，Metal 4 设备上 BF16 权重在满足 `kw <= 3` 且 `!pair_rows` 且全边界内时走原生 `simdgroup_bfloat8x8` MMA，FP16 权重保持 FP32 激活防 `>65504` 溢出）、非分组 1D `Conv`/`ConvTranspose`、单遍合并 `Program::Swish` 与 `ReduceL2`（单条非通道轴走单遍合并 shader，通道轴或多轴走 `Mul -> Sum -> Sqrt`；标量输入在默认 `noop_with_empty_axes=0` 时计算 `Abs`，`noop_with_empty_axes=1` 时原样透传；rank-5+ 轴满足可折叠条件时一并准入）、rank-5+ `Pad`/`Clip`、多输出 `Split`、nearest `Resize` 以及超过 4 条非单位轴的折叠 N-D `Tile`/`Transpose` 均可在整图单分区内下沉到 Metal（例如 621 节点 3D 视频 VAE 可整图单分区编译）；同时 `operators/window.rs` 通过共享 `onnx_runtime_ep_api::window::parse_hamming_coeffs` 支持 `HammingWindow` opset 17–28 与 opset 29+（`alpha`/`beta` 属性及对称 `size = 1 -> 1.0`）。
 
 ## 三、设备对象生命周期与共享张量边界
 

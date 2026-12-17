@@ -60,7 +60,15 @@ impl ToolProtocol {
     ) -> Result<RenderedToolRequest, ToolProtocolError> {
         match self.0 {
             ParsedToolProtocol::TaggedJsonV1 => render_tagged_json_request(request),
-            ParsedToolProtocol::TaggedFunctionXmlV1 => {
+            ParsedToolProtocol::TaggedFunctionXmlV1
+            | ParsedToolProtocol::SeedFunctionXmlV1
+            | ParsedToolProtocol::GlmArgXmlV1
+            | ParsedToolProtocol::Gemma4CallV1
+            | ParsedToolProtocol::HarmonyCallV1
+            | ParsedToolProtocol::MistralToolCallsV1
+            | ParsedToolProtocol::DeepSeekToolCallsV1
+            | ParsedToolProtocol::GraniteToolCallV1
+            | ParsedToolProtocol::PythonicCallV1 => {
                 render_request(request, "<tools>", "<|tool_choice|>")
             }
             ParsedToolProtocol::ChannelXmlV1 => {
@@ -82,8 +90,25 @@ impl ToolProtocol {
             // Channel framing and XML <function=...> calls are parsed and
             // schema-validated by the Engine staged observer rather than a
             // tagged-JSON Lark grammar.
-            ParsedToolProtocol::ChannelXmlV1 | ParsedToolProtocol::TaggedFunctionXmlV1 => {
-                Ok(ToolOutputConstraint::Unchanged)
+            ParsedToolProtocol::ChannelXmlV1
+            | ParsedToolProtocol::TaggedFunctionXmlV1
+            | ParsedToolProtocol::SeedFunctionXmlV1
+            | ParsedToolProtocol::GlmArgXmlV1
+            | ParsedToolProtocol::Gemma4CallV1
+            | ParsedToolProtocol::HarmonyCallV1
+            | ParsedToolProtocol::MistralToolCallsV1
+            | ParsedToolProtocol::DeepSeekToolCallsV1
+            | ParsedToolProtocol::GraniteToolCallV1
+            | ParsedToolProtocol::PythonicCallV1 => {
+                // Non-JSON-root tool envelopes cannot be generated under a
+                // conflicting JSON-only response_format grammar when tool_choice
+                // forces a tool call; clear the response constraint on forced
+                // turns while keeping the Engine staged parser & schema checks.
+                if forced_tool_choice_schemas(request)?.is_some() {
+                    Ok(ToolOutputConstraint::Set(None))
+                } else {
+                    Ok(ToolOutputConstraint::Unchanged)
+                }
             }
             ParsedToolProtocol::FunctionKeyJsonV1 => function_key::constraint(
                 request,

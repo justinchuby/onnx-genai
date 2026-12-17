@@ -67,7 +67,11 @@ fn adapter_request(
 
 #[test]
 fn mobius_parameter_adapters_preserve_order_rows_and_compaction() -> anyhow::Result<()> {
-    let mut engine = Engine::from_dir(&root("adapter")?, EngineConfig::default())?;
+    let config = EngineConfig {
+        adapter_cache_max_entries: std::num::NonZeroUsize::new(2),
+        ..EngineConfig::default()
+    };
+    let mut engine = Engine::from_dir(&root("adapter")?, config)?;
     let red = [AdapterActivation::new("red", 1.0)];
     let blue = [AdapterActivation::new("blue", 1.0)];
     let green = [AdapterActivation::new("green", 1.0)];
