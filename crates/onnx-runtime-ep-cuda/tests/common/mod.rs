@@ -501,30 +501,78 @@ pub fn execute_cpu_kernel(
         .iter()
         .map(onnx_runtime_ep_api::OutputMetadata::from_view)
         .collect::<Vec<_>>();
-    let requirement = runtime_workspace_requirement(kernel, inputs, &output_metadata, outputs)?;
-    let mut owner = if requirement.capacity.minimum() == 0 {
-        None
-    } else {
-        let bytes = usize::try_from(requirement.capacity.minimum()).map_err(|_| {
-            onnx_runtime_ep_api::EpError::KernelFailed(format!(
-                "CPU oracle workspace requires {} bytes beyond usize; reduce the test dimensions",
-                requirement.capacity.minimum()
-            ))
-        })?;
-        Some(ep.allocate_workspace(
-            onnx_runtime_ep_api::CapacityRange::exact((bytes) as u64),
-            requirement.alignment,
-            requirement.role(),
-        )?)
-    };
-    let workspace = owner
-        .as_mut()
-        .map(|buffer| WorkspaceView::new(DevicePtrMut(buffer.as_mut_ptr()), buffer.len()));
+    let metadata = inputs
+        .iter()
+        .map(|input| TensorMetadata::new(input.dtype, input.shape, !input.is_absent()))
+        .collect::<Vec<_>>();
+    let preparation = kernel.workspace_requirement_for_execution(
+        inputs,
+        outputs,
+        &metadata,
+        &output_metadata,
+        None,
+    )?;
+    let host = matches!(
+        preparation,
+        onnx_runtime_ep_api::WorkspaceExecutionPreparation::HostAdmission(_)
+    )
+    .then(|| {
+        ep.synchronous_host_workspace()
+            .map(|service| service.execution_proof())
+    })
+    .flatten();
+    let mut owner: Option<WorkspaceAllocation> = None;
+    let resolved = preparation.resolve_execution(
+        kernel,
+        inputs,
+        host,
+        onnx_runtime_ep_api::WorkspaceTightFloor::Unresolved,
+        |request| -> onnx_runtime_ep_api::Result<Option<WorkspaceView>> {
+            let requirement = match request {
+                onnx_runtime_ep_api::WorkspaceAdmissionRequest::Fit(req) => req,
+                onnx_runtime_ep_api::WorkspaceAdmissionRequest::Upgrade { .. } => {
+                    return Ok(owner
+                        .as_mut()
+                        .map(|buf| WorkspaceView::new(DevicePtrMut(buf.as_mut_ptr()), buf.len())));
+                }
+                onnx_runtime_ep_api::WorkspaceAdmissionRequest::Tight(target) => {
+                    target.requirement()
+                }
+            };
+            if requirement.capacity.minimum() == 0 {
+                return Ok(owner
+                    .as_mut()
+                    .map(|buf| WorkspaceView::new(DevicePtrMut(buf.as_mut_ptr()), buf.len())));
+            }
+            let bytes = usize::try_from(requirement.capacity.preferred()).map_err(|_| {
+                onnx_runtime_ep_api::EpError::KernelFailed(format!(
+                    "CPU oracle workspace requires {} bytes beyond usize; reduce the test dimensions",
+                    requirement.capacity.preferred()
+                ))
+            })?;
+            let needs_replace = owner
+                .as_ref()
+                .is_none_or(|buf| buf.len() < bytes || buf.alignment() < requirement.alignment);
+            if needs_replace {
+                let fresh = ep.replace_workspace(
+                    &mut owner,
+                    onnx_runtime_ep_api::CapacityRange::exact(bytes as u64),
+                    requirement.alignment,
+                    requirement.role(),
+                )?;
+                owner = Some(fresh);
+            }
+            Ok(owner
+                .as_mut()
+                .map(|buf| WorkspaceView::new(DevicePtrMut(buf.as_mut_ptr()), buf.len())))
+        },
+    )?;
     let result = kernel.execute_in_context(
         inputs,
         outputs,
-        onnx_runtime_ep_api::resources::KernelExecutionContext::new(workspace, None),
+        onnx_runtime_ep_api::resources::KernelExecutionContext::new(resolved.view(), None),
     );
+    drop(resolved);
     if let Some(owner) = owner {
         ep.deallocate_workspace(owner)?;
     }

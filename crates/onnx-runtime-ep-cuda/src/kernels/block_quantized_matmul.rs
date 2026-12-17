@@ -6,12 +6,19 @@ use std::fmt::Write;
 use std::sync::{Arc, OnceLock};
 
 use cudarc::driver::{LaunchConfig, PushKernelArg};
-use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
+use onnx_runtime_ep_api::resources::KernelExecutionContext;
+use onnx_runtime_ep_api::{
+    CapacityRange, EpError, Kernel, KernelFactory, OutputMetadata, Result, TensorMetadata,
+    TensorMut, TensorView, WorkspaceLifetime, WorkspacePreparation, WorkspaceRequirement,
+    WorkspaceView,
+};
 use onnx_runtime_ir::{DataType, Node};
 use onnx_runtime_quantization::{
     IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XS_SIGNS, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID,
 };
 
+use crate::arch::BlockMatmulArchConfig;
+use crate::blas;
 use crate::error::driver_err;
 use crate::runtime::{CudaRuntime, cuptr};
 
@@ -48,6 +55,11 @@ const GEMV_MODULE: &str = "block_quantized_matmul_gemv_v2";
 const GEMV_ENTRY: &str = "block_quantized_matmul_gemv_f32";
 const GEMM_MODULE: &str = "block_quantized_matmul_gemm_v2";
 const GEMM_ENTRY: &str = "block_quantized_matmul_gemm_f32";
+const DEQUANT_GENERIC_MODULE: &str = "block_quantized_matmul_dequant_generic_v1";
+const DEQUANT_GENERIC_ONNX_MODULE: &str = "block_quantized_matmul_onnx_dequant_generic_v1";
+const DEQUANT_GENERIC_ENTRY: &str = "block_quantized_dequant_generic_f32";
+const FAST_KERNEL_SOURCE: &str = include_str!("block_quantized_matmul_fast.cu");
+const PREFILL_WORKSPACE_ALIGN: usize = 256;
 
 const PREFIX: &str = r#"
 __device__ __constant__ signed char e2m1_doubled[16] = {
@@ -496,6 +508,145 @@ extern "C" __global__ void block_quantized_matmul_gemm_f32(
 }
 "#;
 
+const DEQUANT_GENERIC_KERNEL: &str = r#"
+extern "C" __global__ void block_quantized_dequant_generic_f32(
+    const unsigned char* __restrict__ packed,
+    float* __restrict__ out_f32,
+    const int row0,
+    const int n_chunk,
+    const int k,
+    const int blocks,
+    const int block_bytes,
+    const int qk,
+    const int format)
+{
+    const unsigned long long k_u64 = (unsigned long long)k;
+    const unsigned long long depth_start =
+        (unsigned long long)blockIdx.x * (unsigned long long)blockDim.x + (unsigned long long)threadIdx.x;
+    const unsigned long long depth_stride =
+        (unsigned long long)gridDim.x * (unsigned long long)blockDim.x;
+    for (int local_row = (int)blockIdx.y; local_row < n_chunk; local_row += (int)gridDim.y) {
+        const int col = row0 + local_row;
+        float* __restrict__ out_row = out_f32 + (unsigned long long)local_row * k_u64;
+        for (unsigned long long depth = depth_start; depth < k_u64; depth += depth_stride) {
+            out_row[depth] = decode_weight(packed, format, qk, blocks, block_bytes, col, (int)depth);
+        }
+    }
+}
+"#;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastBlockFormat {
+    Q4K,
+    Q6K,
+    Q5K,
+    Q3K,
+    Q2K,
+    Iq4Xs,
+    Q8_0,
+    Q4_0,
+    Q4_1,
+    Q5_0,
+    Q5_1,
+    Iq4Nl,
+    Mxfp4,
+    OnnxMxfp4,
+}
+
+impl FastBlockFormat {
+    fn from_block_format(format: BlockFormat) -> Option<Self> {
+        use onnx_runtime_ir::dequantize_packed::Format;
+        match format {
+            BlockFormat::Onnx(Format::Q4K) => Some(Self::Q4K),
+            BlockFormat::Onnx(Format::Q6K) | BlockFormat::Q6K => Some(Self::Q6K),
+            BlockFormat::Onnx(Format::Q5K) | BlockFormat::Q5K => Some(Self::Q5K),
+            BlockFormat::Onnx(Format::Q3K) | BlockFormat::Q3K => Some(Self::Q3K),
+            BlockFormat::Onnx(Format::Q2K) | BlockFormat::Q2K => Some(Self::Q2K),
+            BlockFormat::Onnx(Format::Iq4Xs) | BlockFormat::Iq4Xs => Some(Self::Iq4Xs),
+            BlockFormat::Onnx(Format::Q8_0) | BlockFormat::Q8_0 => Some(Self::Q8_0),
+            BlockFormat::Onnx(Format::Q4_0) => Some(Self::Q4_0),
+            BlockFormat::Onnx(Format::Q4_1) => Some(Self::Q4_1),
+            BlockFormat::Onnx(Format::Q5_0) => Some(Self::Q5_0),
+            BlockFormat::Onnx(Format::Q5_1) => Some(Self::Q5_1),
+            BlockFormat::Onnx(Format::Iq4Nl) | BlockFormat::Iq4Nl => Some(Self::Iq4Nl),
+            BlockFormat::Mxfp4 => Some(Self::Mxfp4),
+            BlockFormat::Onnx(Format::Mxfp4) => Some(Self::OnnxMxfp4),
+            _ => None,
+        }
+    }
+
+    const fn id(self) -> u32 {
+        match self {
+            Self::Q4K => 0,
+            Self::Q6K => 1,
+            Self::Q5K => 2,
+            Self::Q3K => 3,
+            Self::Q2K => 4,
+            Self::Iq4Xs => 5,
+            Self::Q8_0 => 6,
+            Self::Q4_0 => 7,
+            Self::Q4_1 => 8,
+            Self::Q5_0 => 9,
+            Self::Q5_1 => 10,
+            Self::Iq4Nl => 11,
+            Self::Mxfp4 => 12,
+            Self::OnnxMxfp4 => 13,
+        }
+    }
+
+    const fn module_key(self) -> &'static str {
+        match self {
+            Self::Q4K => "bqmm_fast_q4_k_v1",
+            Self::Q6K => "bqmm_fast_q6_k_v1",
+            Self::Q5K => "bqmm_fast_q5_k_v1",
+            Self::Q3K => "bqmm_fast_q3_k_v1",
+            Self::Q2K => "bqmm_fast_q2_k_v1",
+            Self::Iq4Xs => "bqmm_fast_iq4_xs_v1",
+            Self::Q8_0 => "bqmm_fast_q8_0_v1",
+            Self::Q4_0 => "bqmm_fast_q4_0_v1",
+            Self::Q4_1 => "bqmm_fast_q4_1_v1",
+            Self::Q5_0 => "bqmm_fast_q5_0_v1",
+            Self::Q5_1 => "bqmm_fast_q5_1_v1",
+            Self::Iq4Nl => "bqmm_fast_iq4_nl_v1",
+            Self::Mxfp4 => "bqmm_fast_mxfp4_v1",
+            Self::OnnxMxfp4 => "bqmm_fast_onnx_mxfp4_v1",
+        }
+    }
+
+    const fn two_blocks_per_warp(self) -> bool {
+        matches!(
+            self,
+            Self::Q4_0
+                | Self::Q4_1
+                | Self::Q5_0
+                | Self::Q5_1
+                | Self::Iq4Nl
+                | Self::Mxfp4
+                | Self::OnnxMxfp4
+        )
+    }
+
+    fn source(self) -> String {
+        format!("#define FAST_FMT {}\n{FAST_KERNEL_SOURCE}", self.id())
+    }
+}
+
+fn dequant_generic_module(onnx: bool) -> (&'static str, &'static str) {
+    static LEGACY: OnceLock<String> = OnceLock::new();
+    static ONNX: OnceLock<String> = OnceLock::new();
+    if onnx {
+        (
+            DEQUANT_GENERIC_ONNX_MODULE,
+            ONNX.get_or_init(|| module_src(DEQUANT_GENERIC_KERNEL, None, true)),
+        )
+    } else {
+        (
+            DEQUANT_GENERIC_MODULE,
+            LEGACY.get_or_init(|| module_src(DEQUANT_GENERIC_KERNEL, None, false)),
+        )
+    }
+}
+
 fn gemv_module(onnx: bool) -> (&'static str, &'static str) {
     static LEGACY: OnceLock<String> = OnceLock::new();
     static ONNX: OnceLock<String> = OnceLock::new();
@@ -742,12 +893,33 @@ impl KernelFactory for BlockQuantizedMatMulFactory {
                 .and_then(BlockFormat::parse_projection)?,
             None => return Err(error("missing required string attribute 'format'")),
         };
+        let arch = BlockMatmulArchConfig::for_capabilities(self.runtime.capabilities());
         Ok(Box::new(BlockQuantizedMatMulKernel {
             runtime: self.runtime.clone(),
             k,
             n,
             format,
+            arch,
         }))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PrefillWorkspaceLayout {
+    n_chunk: usize,
+    dequant_bytes: usize,
+    blas_ws_bytes: usize,
+    total_bytes: usize,
+}
+
+fn align_up(value: usize, align: usize) -> Result<usize> {
+    let rem = value % align;
+    if rem == 0 {
+        Ok(value)
+    } else {
+        value
+            .checked_add(align - rem)
+            .ok_or_else(|| error("workspace size exceeds usize limits"))
     }
 }
 
@@ -757,10 +929,307 @@ struct BlockQuantizedMatMulKernel {
     k: usize,
     n: usize,
     format: BlockFormat,
+    arch: BlockMatmulArchConfig,
 }
 
-impl Kernel for BlockQuantizedMatMulKernel {
-    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+impl BlockQuantizedMatMulKernel {
+    fn prefill_gemm_descriptor(
+        &self,
+        m: usize,
+        n_chunk: usize,
+        dequant_ptr: cudarc::driver::sys::CUdeviceptr,
+        activation_ptr: cudarc::driver::sys::CUdeviceptr,
+        output_slice_ptr: cudarc::driver::sys::CUdeviceptr,
+        bias_slice_ptr: Option<cudarc::driver::sys::CUdeviceptr>,
+    ) -> blas::GemmEx {
+        // Row-major Y[:, n0..n0+n_chunk] = A[M, K] * W_chunk[n_chunk, K]^T (+ bias)
+        // maps to column-major D[n_chunk, M] (ldc = N) = op(W_chunk^T) * A^T + bias.
+        blas::GemmEx {
+            dtype: blas::GemmDtype::F32,
+            transa: true,
+            transb: false,
+            m: n_chunk,
+            n: m,
+            k: self.k,
+            alpha: 1.0,
+            beta: 0.0,
+            a: dequant_ptr,
+            lda: self.k,
+            b: activation_ptr,
+            ldb: self.k,
+            c: output_slice_ptr,
+            ldc: self.n,
+            epilogue: bias_slice_ptr.map(|bias| blas::GemmEpilogue {
+                kind: blas::GemmEpilogueKind::Bias,
+                bias,
+            }),
+        }
+    }
+
+    fn prefill_workspace_layout(
+        &self,
+        m: usize,
+        has_bias: bool,
+    ) -> Result<Option<PrefillWorkspaceLayout>> {
+        if m < self.arch.prefill_cublas_min_m || self.n == 0 || self.k == 0 {
+            return Ok(None);
+        }
+        let n_chunk = self
+            .arch
+            .prefill_n_chunk(self.k, self.n, std::mem::size_of::<f32>());
+        let raw_dequant_bytes = n_chunk
+            .checked_mul(self.k)
+            .and_then(|elems| elems.checked_mul(std::mem::size_of::<f32>()))
+            .ok_or_else(|| error("prefill dequant scratch size exceeds usize limits"))?;
+        let dequant_bytes = align_up(raw_dequant_bytes, PREFILL_WORKSPACE_ALIGN)?;
+
+        let sent = PREFILL_WORKSPACE_ALIGN as cudarc::driver::sys::CUdeviceptr;
+        let bias_sent = has_bias.then_some(0);
+        let main_desc = self.prefill_gemm_descriptor(m, n_chunk, sent, sent, sent, bias_sent);
+        let main_ws = blas::gemm_ex_workspace_bytes(self.runtime.blas(), &main_desc)?;
+        let tail = self.n % n_chunk;
+        let tail_ws = if tail != 0 {
+            let tail_desc = self.prefill_gemm_descriptor(m, tail, sent, sent, sent, bias_sent);
+            blas::gemm_ex_workspace_bytes(self.runtime.blas(), &tail_desc)?
+        } else {
+            0
+        };
+        let blas_ws_bytes = main_ws.max(tail_ws);
+        let total_bytes = dequant_bytes
+            .checked_add(blas_ws_bytes)
+            .ok_or_else(|| error("prefill total workspace size exceeds usize limits"))?;
+        Ok(Some(PrefillWorkspaceLayout {
+            n_chunk,
+            dequant_bytes,
+            blas_ws_bytes,
+            total_bytes,
+        }))
+    }
+
+    fn legacy_decoder_params(&self) -> (i32, bool) {
+        let kind = self.format.kernel_id();
+        use onnx_runtime_ir::dequantize_packed::Format;
+        // The shared decoder's strict mode prevents contraction for affine K
+        // blocks. Other shared formats can use the original tuned module.
+        match self.format {
+            BlockFormat::Onnx(Format::Q2K | Format::Q5K) => (kind, true),
+            BlockFormat::Onnx(_) if kind >= 32 => (kind - 32, false),
+            BlockFormat::Onnx(_) => (kind, true),
+            _ => (kind, false),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_fast_matmul(
+        &self,
+        fast_fmt: FastBlockFormat,
+        activation_ptr: cudarc::driver::sys::CUdeviceptr,
+        packed_ptr: cudarc::driver::sys::CUdeviceptr,
+        bias_ptr: cudarc::driver::sys::CUdeviceptr,
+        output_ptr: cudarc::driver::sys::CUdeviceptr,
+        m: usize,
+        k: i32,
+        n: i32,
+        blocks: i32,
+    ) -> Result<()> {
+        let blocks_usize = blocks as usize;
+        let (entry, tile_m, warps_per_col) = if m == 1 {
+            match self.arch.decode_warps_per_col(self.n, blocks_usize) {
+                4 => ("bqmm_fast_m1_w4", 1u32, 4u32),
+                2 => ("bqmm_fast_m1_w2", 1u32, 2u32),
+                _ => ("bqmm_fast_m1_w1", 1u32, 1u32),
+            }
+        } else if m <= 4 {
+            ("bqmm_fast_m4_w1", 4u32, 1u32)
+        } else {
+            ("bqmm_fast_m8_w1", 8u32, 1u32)
+        };
+
+        let source = fast_fmt.source();
+        let function = self
+            .runtime
+            .nvrtc_function(fast_fmt.module_key(), &source, entry)?;
+        let m_u64 = as_u64("M", m)?;
+        let (grid_x, block_x) = if warps_per_col == 1 {
+            let cols_per_cta = self.arch.decode_cols_per_cta;
+            let gx = u32::try_from(self.n.div_ceil(cols_per_cta as usize))
+                .map_err(|_| error(format!("N={} exceeds CUDA gridDim.x limits", self.n)))?;
+            (gx, cols_per_cta * 32)
+        } else {
+            (as_grid_x("N", n)?, warps_per_col * 32)
+        };
+        let row_tiles = m_u64.div_ceil(u64::from(tile_m));
+        let grid_y = u32::try_from(row_tiles.min(u64::from(GEMM_GRID_DIM_Y_CAP)))
+            .expect("clamped grid_y fits u32");
+
+        let mut builder = self.runtime.stream().launch_builder(&function);
+        builder
+            .arg(&activation_ptr)
+            .arg(&packed_ptr)
+            .arg(&bias_ptr)
+            .arg(&output_ptr)
+            .arg(&m_u64)
+            .arg(&k)
+            .arg(&n)
+            .arg(&blocks);
+        // SAFETY: all tensors are dense and shape-checked, and the scalar ABI
+        // matches `bqmm_fast_*`.
+        unsafe {
+            builder.launch(LaunchConfig {
+                grid_dim: (grid_x, grid_y, 1),
+                block_dim: (block_x, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(|err| driver_err("launch BlockQuantizedMatMul fast", err))?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_dequant_rows(
+        &self,
+        packed_ptr: cudarc::driver::sys::CUdeviceptr,
+        dequant_ptr: cudarc::driver::sys::CUdeviceptr,
+        row0: usize,
+        n_chunk: usize,
+        k: i32,
+        blocks: i32,
+    ) -> Result<()> {
+        let row0_i32 = as_i32("row0", row0)?;
+        let n_chunk_i32 = as_i32("n_chunk", n_chunk)?;
+        let grid_y = u32::try_from(n_chunk.min(CUDA_MAX_GRID_DIM_Y as usize))
+            .expect("clamped grid_y fits u32");
+
+        if let Some(fast_fmt) = FastBlockFormat::from_block_format(self.format) {
+            let source = fast_fmt.source();
+            let function = self.runtime.nvrtc_function(
+                fast_fmt.module_key(),
+                &source,
+                "bqmm_fast_dequant_f32",
+            )?;
+            let blocks_per_cta = if fast_fmt.two_blocks_per_warp() {
+                8usize
+            } else {
+                4usize
+            };
+            let grid_x = u32::try_from((blocks as usize).div_ceil(blocks_per_cta))
+                .map_err(|_| error("block count exceeds CUDA gridDim.x limits"))?;
+            let mut builder = self.runtime.stream().launch_builder(&function);
+            builder
+                .arg(&packed_ptr)
+                .arg(&dequant_ptr)
+                .arg(&row0_i32)
+                .arg(&n_chunk_i32)
+                .arg(&k)
+                .arg(&blocks);
+            // SAFETY: packed_ptr covers [row0..row0+n_chunk, blocks] and
+            // dequant_ptr holds at least n_chunk * k * 4 bytes.
+            unsafe {
+                builder.launch(LaunchConfig {
+                    grid_dim: (grid_x, grid_y, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(|err| driver_err("launch BlockQuantizedMatMul fast dequant", err))?;
+            return Ok(());
+        }
+
+        let (format, onnx) = self.legacy_decoder_params();
+        let (module, source) = dequant_generic_module(onnx);
+        let function = self
+            .runtime
+            .nvrtc_function(module, source, DEQUANT_GENERIC_ENTRY)?;
+        let block_bytes = as_i32("block byte count", self.format.block_bytes())?;
+        let qk = as_i32("block element count", self.format.qk())?;
+        let grid_x = u32::try_from(self.k.div_ceil(BLOCK_THREADS as usize))
+            .map_err(|_| error(format!("K={} exceeds CUDA gridDim.x limits", self.k)))?;
+        let mut builder = self.runtime.stream().launch_builder(&function);
+        builder
+            .arg(&packed_ptr)
+            .arg(&dequant_ptr)
+            .arg(&row0_i32)
+            .arg(&n_chunk_i32)
+            .arg(&k)
+            .arg(&blocks)
+            .arg(&block_bytes)
+            .arg(&qk)
+            .arg(&format);
+        // SAFETY: packed_ptr and dequant_ptr cover the chunk geometry.
+        unsafe {
+            builder.launch(LaunchConfig {
+                grid_dim: (grid_x, grid_y, 1),
+                block_dim: (BLOCK_THREADS, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(|err| driver_err("launch BlockQuantizedMatMul generic dequant", err))?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_prefill_cublas(
+        &self,
+        layout: PrefillWorkspaceLayout,
+        ws_ptr: cudarc::driver::sys::CUdeviceptr,
+        activation_ptr: cudarc::driver::sys::CUdeviceptr,
+        packed_ptr: cudarc::driver::sys::CUdeviceptr,
+        bias_ptr: Option<cudarc::driver::sys::CUdeviceptr>,
+        output_ptr: cudarc::driver::sys::CUdeviceptr,
+        m: usize,
+        k: i32,
+        blocks: i32,
+    ) -> Result<()> {
+        let dequant_ptr = ws_ptr;
+        let blas_ws_ptr = if layout.blas_ws_bytes > 0 {
+            ws_ptr + layout.dequant_bytes as u64
+        } else {
+            0
+        };
+        // Eager prefill on generic formats runs DEQUANT_GENERIC_MODULE + cuBLASLt,
+        // whereas graph capture skips cuBLASLt and dispatches the separate
+        // GEMM_MODULE. Pre-warm GEMM_MODULE outside capture so recording the
+        // same M >= 9 shape on a fresh runtime never hits cold NVRTC compilation.
+        if FastBlockFormat::from_block_format(self.format).is_none()
+            && !self.runtime.is_capturing()?
+        {
+            let (_, onnx) = self.legacy_decoder_params();
+            let (module, source) = gemm_module(onnx);
+            let _ = self.runtime.nvrtc_function(module, source, GEMM_ENTRY)?;
+        }
+        let cublas = self.runtime.blas();
+        let stream = self.runtime.stream().cu_stream();
+        let mut n0 = 0usize;
+        while n0 < self.n {
+            let chunk = layout.n_chunk.min(self.n - n0);
+            self.launch_dequant_rows(packed_ptr, dequant_ptr, n0, chunk, k, blocks)?;
+            let byte_offset = (n0 * std::mem::size_of::<f32>()) as u64;
+            let gemm = self.prefill_gemm_descriptor(
+                m,
+                chunk,
+                dequant_ptr,
+                activation_ptr,
+                output_ptr + byte_offset,
+                bias_ptr.map(|ptr| ptr + byte_offset),
+            );
+            // SAFETY: dequant_ptr holds [chunk, K] f32, activation_ptr holds
+            // [M, K] f32, output_ptr + byte_offset addresses the [M, chunk]
+            // slice with row stride N, blas_ws_ptr has layout.blas_ws_bytes,
+            // and the output buffer aliases neither operand.
+            unsafe {
+                blas::gemm_ex(cublas, stream, &gemm, blas_ws_ptr, layout.blas_ws_bytes)?;
+            }
+            n0 += chunk;
+        }
+        Ok(())
+    }
+
+    fn run(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        workspace: Option<WorkspaceView>,
+    ) -> Result<()> {
         if !(2..=3).contains(&inputs.len()) || outputs.len() != 1 {
             return Err(error(format!(
                 "expected 2 to 3 inputs and 1 output, got {} inputs and {} outputs",
@@ -801,10 +1270,7 @@ impl Kernel for BlockQuantizedMatMulKernel {
 
         let k = as_i32("K", self.k)?;
         let n = as_i32("N", self.n)?;
-        let grid_x = as_grid_x("N", n)?;
         let blocks = as_i32("block count", blocks)?;
-        let block_bytes = as_i32("block byte count", self.format.block_bytes())?;
-        let qk = as_i32("block element count", self.format.qk())?;
         crate::trace::record_kernel_metrics(inputs, outputs, || {
             let mut flops = (m as u64)
                 .saturating_mul(self.n as u64)
@@ -821,20 +1287,51 @@ impl Kernel for BlockQuantizedMatMulKernel {
 
         let activation_ptr = cuptr(inputs[0].data_ptr::<u8>() as *const c_void);
         let packed_ptr = cuptr(inputs[1].data_ptr::<u8>() as *const c_void);
-        let bias_ptr = bias
-            .map(|tensor| cuptr(tensor.data_ptr::<u8>() as *const c_void))
-            .unwrap_or(0);
+        let bias_opt_ptr = bias.map(|tensor| cuptr(tensor.data_ptr::<u8>() as *const c_void));
+        let bias_ptr = bias_opt_ptr.unwrap_or(0);
         let output_ptr = cuptr(outputs[0].data_ptr_mut::<u8>() as *const c_void);
-        let kind = self.format.kernel_id();
-        use onnx_runtime_ir::dequantize_packed::Format;
-        // The shared decoder's strict mode prevents contraction for affine K
-        // blocks. Other shared formats can use the original tuned module.
-        let (format, onnx) = match self.format {
-            BlockFormat::Onnx(Format::Q2K | Format::Q5K) => (kind, true),
-            BlockFormat::Onnx(_) if kind >= 32 => (kind - 32, false),
-            BlockFormat::Onnx(_) => (kind, true),
-            _ => (kind, false),
-        };
+
+        // Prefill path: L2-chunked dequantization + cuBLASLt GemmEx when M is
+        // large enough to benefit, we are outside CUDA graph capture, and the
+        // executor supplied a StepScoped workspace.
+        if m >= self.arch.prefill_cublas_min_m
+            && !self.runtime.is_capturing()?
+            && let Some(ws) = workspace
+            && let Some(layout) = self.prefill_workspace_layout(m, bias.is_some())?
+            && ws.bytes() >= layout.total_bytes
+        {
+            let ws_ptr = cuptr(ws.ptr().as_ptr() as *const c_void);
+            return self.launch_prefill_cublas(
+                layout,
+                ws_ptr,
+                activation_ptr,
+                packed_ptr,
+                bias_opt_ptr,
+                output_ptr,
+                m,
+                k,
+                blocks,
+            );
+        }
+
+        if let Some(fast_fmt) = FastBlockFormat::from_block_format(self.format) {
+            return self.launch_fast_matmul(
+                fast_fmt,
+                activation_ptr,
+                packed_ptr,
+                bias_ptr,
+                output_ptr,
+                m,
+                k,
+                n,
+                blocks,
+            );
+        }
+
+        let grid_x = as_grid_x("N", n)?;
+        let block_bytes = as_i32("block byte count", self.format.block_bytes())?;
+        let qk = as_i32("block element count", self.format.qk())?;
+        let (format, onnx) = self.legacy_decoder_params();
 
         if m == 1 {
             let (module, source) = gemv_module(onnx);
@@ -885,6 +1382,49 @@ impl Kernel for BlockQuantizedMatMulKernel {
                 .map_err(|err| driver_err("launch BlockQuantizedMatMul GEMM", err))?;
         }
         Ok(())
+    }
+}
+
+impl Kernel for BlockQuantizedMatMulKernel {
+    fn workspace_requirement(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+        _outputs: &[OutputMetadata<'_>],
+    ) -> Result<WorkspacePreparation> {
+        let Some(a) = inputs.first() else {
+            return Ok(WorkspacePreparation::Ready(WorkspaceRequirement::NONE));
+        };
+        if !a.present || a.dtype != DataType::Float32 || a.shape.is_empty() {
+            return Ok(WorkspacePreparation::Ready(WorkspaceRequirement::NONE));
+        }
+        if a.shape[a.shape.len() - 1] != self.k {
+            return Ok(WorkspacePreparation::Ready(WorkspaceRequirement::NONE));
+        }
+        let m = checked_product(&a.shape[..a.shape.len() - 1], "A leading dimension product")?;
+        let has_bias = inputs.get(2).is_some_and(|meta| meta.present);
+        let Some(layout) = self.prefill_workspace_layout(m, has_bias)? else {
+            return Ok(WorkspacePreparation::Ready(WorkspaceRequirement::NONE));
+        };
+        let bytes = u64::try_from(layout.total_bytes)
+            .map_err(|_| error("prefill workspace size exceeds u64 limits"))?;
+        Ok(WorkspacePreparation::Ready(WorkspaceRequirement {
+            capacity: CapacityRange::exact(bytes),
+            alignment: PREFILL_WORKSPACE_ALIGN,
+            lifetime: WorkspaceLifetime::StepScoped,
+        }))
+    }
+
+    fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
+        self.run(inputs, outputs, None)
+    }
+
+    fn execute_in_context(
+        &self,
+        inputs: &[TensorView],
+        outputs: &mut [TensorMut],
+        kernel_execution_context: KernelExecutionContext<'_>,
+    ) -> Result<()> {
+        self.run(inputs, outputs, kernel_execution_context.workspace())
     }
 
     fn supports_strided_input(&self, _input_idx: usize) -> bool {
