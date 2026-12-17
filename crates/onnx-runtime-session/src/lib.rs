@@ -1363,6 +1363,7 @@ impl SessionBuilder {
                 &key,
                 plugin.library().ok(),
                 plugin.spec().registration(),
+                plugin.spec().device_type(),
                 plugin.spec().profile(),
             );
             let write_target = match lookup {

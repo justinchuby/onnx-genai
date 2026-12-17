@@ -92,6 +92,7 @@ impl EpContextDiskCache {
         key: &EpContextCacheKey,
         plugin: Option<&PluginLibrary>,
         registration: Option<&CStr>,
+        device_type: onnx_runtime_ir::DeviceType,
         profile: &NativePluginProfile,
     ) -> EpContextCacheLookup {
         let entry = self.entry(key);
@@ -106,6 +107,7 @@ impl EpContextDiskCache {
             if !compat_info.is_empty() {
                 match plugin.validate_compiled_model_compatibility(
                     registration,
+                    device_type,
                     profile,
                     compat_info,
                 ) {
@@ -511,12 +513,14 @@ mod tests {
         let key =
             compute_model_fingerprint(&make_graph(1, 1.0), &WeightStore::new(), &spec).unwrap();
 
-        let EpContextCacheLookup::Miss(entry) = cache.lookup(&key, None, None, spec.profile())
+        let EpContextCacheLookup::Miss(entry) =
+            cache.lookup(&key, None, None, spec.device_type(), spec.profile())
         else {
             panic!("expected initial cache miss");
         };
         std::fs::write(&entry.ctx_onnx_path, b"placeholder").unwrap();
-        let EpContextCacheLookup::Hit(hit_path) = cache.lookup(&key, None, None, spec.profile())
+        let EpContextCacheLookup::Hit(hit_path) =
+            cache.lookup(&key, None, None, spec.device_type(), spec.profile())
         else {
             panic!("expected cache hit after writing ctx file");
         };

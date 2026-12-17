@@ -609,11 +609,19 @@ impl PluginLibrary {
     pub fn validate_compiled_model_compatibility(
         &self,
         registration: Option<&CStr>,
+        device_type: onnx_runtime_ir::DeviceType,
         profile: &NativePluginProfile,
         compatibility_info: &str,
     ) -> Result<PluginModelCompatibility> {
-        let hw_device = match profile {
-            NativePluginProfile::Host(_) => device::cpu_hardware_device(),
+        let hw_device = match (profile, device_type) {
+            (NativePluginProfile::Host(_), onnx_runtime_ir::DeviceType::Cpu) => {
+                device::cpu_hardware_device()
+            }
+            // Non-CPU Host-profile plugins (e.g. QNN HTP selected via
+            // `backend_path`) do not have a platform-enumerated accelerator
+            // OrtHardwareDevice here; passing a synthetic CPU descriptor would
+            // misreport hardware incompatibility. Let the EP's own Compile()
+            // on the real backend validate the cached EPContext binary.
             _ => return Ok(PluginModelCompatibility::Unavailable),
         };
         let compat_c = CString::new(compatibility_info).map_err(|_| EpError::EpLoadFailed {
