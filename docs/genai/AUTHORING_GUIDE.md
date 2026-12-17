@@ -237,15 +237,22 @@ pipeline:
 
 ---
 
-## 3. Edge Serving, Static-Shape NPUs, & Keyed Weight Containers
+## 3. Edge Serving, NPU Static Specialization, & Keyed Weight Containers
 
-For NPU / CoreML / WebGPU / mobile deployments:
+**Prefer one symbolic ONNX graph for all EPs.** Portable packages should keep
+symbolic dimensions (`batch`, `sequence`, `past_seq`) and `state_service` KV
+contracts so dynamic EPs (CPU, CUDA, Metal) get continuous batching and paged
+KV while static-only EPs (Qualcomm QNN, Intel NPU, Apple ANE) specialize the
+same symbolic graph into fixed shape buckets and static KV buffers at EP compile
+time (see [`EP_PLUGIN_ABI.md`](../architecture/EP_PLUGIN_ABI.md#2-shape-specialization--one-model-for-all-eps-rule)).
 
-- Declare fixed-capacity KV buffers via `update: { kind: indexed_scatter, write_indices: ..., capacity: ..., write_indices_ports: ... }` (see `examples/inference_metadata/catalogue/18-static-cache-indexed-scatter.yaml`).
-- Declare static footprint and shape bounds in `hardware_requirements`:
+When shipping an explicitly pre-specialized static-shape or edge package:
+
+- Declare fixed-capacity KV buffers via `update: { kind: indexed_scatter, write_indices: ..., capacity: ..., write_indices_ports: ... }` (see `examples/inference_metadata/catalogue/18-static-cache-indexed-scatter.yaml`) and `PortRole::ValidTokens` / `padding.valid_lengths` for bucketed sequence inputs.
+- Declare static footprint bounds in `hardware_requirements`:
   - `weight_memory_mb`: static parameter footprint in MiB.
   - `max_activation_memory_mb`: static peak scratch/activation bound in MiB.
-  - `static_shapes_only: true`: certifies every graph uses fixed extents or fixed-capacity buffers.
+  - `static_shapes_only: true`: optional distribution hint when every graph is already exported with fixed extents or fixed-capacity buffers.
 - Bind external GGUF or SafeTensors weight containers directly via top-level `graph_weights`:
   ```yaml
   graph_weights:

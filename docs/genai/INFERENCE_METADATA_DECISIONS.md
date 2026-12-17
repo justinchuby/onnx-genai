@@ -103,7 +103,7 @@ The runtime decides **how to execute it here**:
 
 - memory budget, placement, execution provider, transfers;
 - state allocator, paging, storage layout, compaction algorithm;
-- execution islands, graph capture, memory plans;
+- execution islands, graph capture, static shape specialization/bucketing for static-only EPs (NPUs/ANE), memory plans;
 - request and sequence tables, row identity, slot reuse, epochs;
 - cache key construction, hashing, salting, tenant namespacing;
 - adapter lifecycle, caching, budgeting, eviction;

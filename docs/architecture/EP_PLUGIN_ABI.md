@@ -32,10 +32,22 @@ Legacy plugins and C test fixtures that do not export `nxrt_ep_query_extensions_
 2. Registered search roots (`set_cuda_plugin_search_paths`, e.g. installed Python wheel roots).
 3. Sibling of `current_exe()` (covers `target/{debug,release}` and colocated binary distributions).
 
-## 2. External Memory Mechanisms (`nxmem`)
+## 2. Shape Specialization & One-Model-For-All-EPs Rule
+
+**Portable ONNX graphs and inference metadata remain symbolic and EP-agnostic; static-shape specialization is an EP compile-time responsibility, never a universal model constraint.**
+
+- **Do not enforce static shapes across all EPs.** Dynamic EPs (CPU, CUDA, Metal, ROCm) rely on symbolic dimensions (`batch`, `sequence`, `past_seq`) for continuous batching, ragged `token_packed` multimodal inputs, and paged KV caches whose memory scales with active tokens rather than `max_context`.
+- **Static-only EPs own specialization at compile time.** An EP targeting hardware that requires fixed shapes (for example NPUs, CoreML/ANE, or mobile DSPs) **MUST** handle symbolic portable graphs inside its own claim/compile path by:
+  1. binding symbolic dimensions (`batch`, `sequence`, `past_seq`) to fixed compile-time shape buckets (e.g., `batch=1`, prefill chunk buckets such as `seq ∈ {64, 128}`, decode `seq=1`, fixed `max_context`);
+  2. lowering symbolic attention and growing KV state contracts (`state_service` groups) into fixed-capacity static buffers / masked ring or indexed-scatter kernels without requiring a separate NPU-only source graph; and
+  3. padding incoming dynamic inputs to the selected compiled bucket and respecting `ValidTokens` / `padding.valid_lengths` (or declining cleanly with an actionable diagnostic when a shape exceeds compiled bounds).
+- **Dynamic EPs may still specialize internally.** Dynamic EPs (such as CUDA Graph capture) may freeze shapes or bucket internally at capture time, while continuing to accept the same symbolic graph and metadata without forcing static shapes onto the package.
+- **Explicit static packages remain supported, not mandatory.** When a producer explicitly ships a fixed-capacity graph (`TensorDimension::Fixed` + `StateUpdate::IndexedScatter` + `PortRole::ValidTokens`), every EP honors its declared contract directly; no EP may reject symbolic packages merely because another EP prefers static shapes.
+
+## 3. External Memory Mechanisms (`nxmem`)
 
 External memory allocators (ordinary allocation, optional lazy virtual backing, optional shared physical prefix mapping) are orthogonal to EP graph execution and use the standalone dependency-free `nxmem` C ABI (`crates/onnx-runtime-memory-abi`, `crates/onnx-runtime-memory-host`).
 
-## 3. Retired Parallel EP ABI
+## 4. Retired Parallel EP ABI
 
 The earlier experimental parallel non-ORT EP ABI (`onnx-runtime-ep-nxrt-{abi,export,host,testplugin}`) is superseded by the ORT-extended contract above, which retains its version/size/capability-bit/fail-closed/unload-readiness invariants without maintaining a second incompatible EP wire protocol.

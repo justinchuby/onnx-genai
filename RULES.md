@@ -25,6 +25,7 @@ These durable rules bind every human contributor and every AI coding agent worki
 - EP selection and fusion use declared capabilities and structural op/topology patterns, never model identity; unsupported matches fail rather than guess or silently fall back.
 - A fusion must generalize across every model that exhibits the pattern. Optimize per pattern category, not for one model; hardcoded shape constants that only match one model are review-blocking.
 - Fusion lives inside the EP claim/compile path. Reusable pattern matching and rewriting belongs in the IR crate, not ad-hoc per-EP string or shape checks.
+- **One portable symbolic model across all EPs; static-shape specialization is EP-owned.** Do not enforce static shapes globally across EPs. Dynamic EPs (CPU, CUDA, Metal) execute symbolic graphs directly for continuous batching and paged KV; static-only EPs (NPUs, ANE, DSPs) own compile-time shape bucketing, static dimension specialization, and static-KV lowering inside their own compile path (see [`docs/architecture/EP_PLUGIN_ABI.md`](docs/architecture/EP_PLUGIN_ABI.md#2-shape-specialization--one-model-for-all-eps-rule)).
 
 ## 3. Make pre-release changes cleanly
 
