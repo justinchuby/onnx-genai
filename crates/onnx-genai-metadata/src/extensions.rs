@@ -214,6 +214,14 @@ const V1: SchemaVersion = SUPPORTED_SCHEMA_VERSION;
 
 pub const TAGGED_JSON_V1: ExtensionId = ExtensionId::new("tagged-json", "v1");
 pub const TAGGED_FUNCTION_XML_V1: ExtensionId = ExtensionId::new("tagged-function-xml", "v1");
+pub const SEED_FUNCTION_XML_V1: ExtensionId = ExtensionId::new("seed-function-xml", "v1");
+pub const GLM_ARG_XML_V1: ExtensionId = ExtensionId::new("glm-arg-xml", "v1");
+pub const GEMMA4_CALL_V1: ExtensionId = ExtensionId::new("gemma4-call", "v1");
+pub const HARMONY_CALL_V1: ExtensionId = ExtensionId::new("harmony-call", "v1");
+pub const MISTRAL_TOOL_CALLS_V1: ExtensionId = ExtensionId::new("mistral-tool-calls", "v1");
+pub const DEEPSEEK_TOOL_CALLS_V1: ExtensionId = ExtensionId::new("deepseek-tool-calls", "v1");
+pub const GRANITE_TOOL_CALL_V1: ExtensionId = ExtensionId::new("granite-tool-call", "v1");
+pub const PYTHONIC_CALL_V1: ExtensionId = ExtensionId::new("pythonic-call", "v1");
 pub const CHANNEL_XML_V1: ExtensionId = ExtensionId::new("channel-xml", "v1");
 pub const FUNCTION_KEY_JSON_V1: ExtensionId = ExtensionId::new("function-key-json", "v1");
 pub const ATEM_XML_V1: ExtensionId = ExtensionId::new("atem-xml", "v1");
@@ -302,6 +310,86 @@ pub const BUILTIN_EXTENSIONS: &[ExtensionDescriptor] = &[
     },
     ExtensionDescriptor {
         id: TAGGED_FUNCTION_XML_V1,
+        surface: ExtensionSurface::ToolProtocol,
+        schema_floor: V1,
+        declaration: "package.tool_protocol",
+        normative_reference: "§4.3a, §15",
+        admission_consumer: "onnx_genai_metadata::tool_protocol::resolve",
+        fallback: FallbackClass::SemanticRequired,
+        status: SupportStatus::Implemented,
+    },
+    ExtensionDescriptor {
+        id: SEED_FUNCTION_XML_V1,
+        surface: ExtensionSurface::ToolProtocol,
+        schema_floor: V1,
+        declaration: "package.tool_protocol",
+        normative_reference: "§4.3a, §15",
+        admission_consumer: "onnx_genai_metadata::tool_protocol::resolve",
+        fallback: FallbackClass::SemanticRequired,
+        status: SupportStatus::Implemented,
+    },
+    ExtensionDescriptor {
+        id: GLM_ARG_XML_V1,
+        surface: ExtensionSurface::ToolProtocol,
+        schema_floor: V1,
+        declaration: "package.tool_protocol",
+        normative_reference: "§4.3a, §15",
+        admission_consumer: "onnx_genai_metadata::tool_protocol::resolve",
+        fallback: FallbackClass::SemanticRequired,
+        status: SupportStatus::Implemented,
+    },
+    ExtensionDescriptor {
+        id: GEMMA4_CALL_V1,
+        surface: ExtensionSurface::ToolProtocol,
+        schema_floor: V1,
+        declaration: "package.tool_protocol",
+        normative_reference: "§4.3a, §15",
+        admission_consumer: "onnx_genai_metadata::tool_protocol::resolve",
+        fallback: FallbackClass::SemanticRequired,
+        status: SupportStatus::Implemented,
+    },
+    ExtensionDescriptor {
+        id: HARMONY_CALL_V1,
+        surface: ExtensionSurface::ToolProtocol,
+        schema_floor: V1,
+        declaration: "package.tool_protocol",
+        normative_reference: "§4.3a, §15",
+        admission_consumer: "onnx_genai_metadata::tool_protocol::resolve",
+        fallback: FallbackClass::SemanticRequired,
+        status: SupportStatus::Implemented,
+    },
+    ExtensionDescriptor {
+        id: MISTRAL_TOOL_CALLS_V1,
+        surface: ExtensionSurface::ToolProtocol,
+        schema_floor: V1,
+        declaration: "package.tool_protocol",
+        normative_reference: "§4.3a, §15",
+        admission_consumer: "onnx_genai_metadata::tool_protocol::resolve",
+        fallback: FallbackClass::SemanticRequired,
+        status: SupportStatus::Implemented,
+    },
+    ExtensionDescriptor {
+        id: DEEPSEEK_TOOL_CALLS_V1,
+        surface: ExtensionSurface::ToolProtocol,
+        schema_floor: V1,
+        declaration: "package.tool_protocol",
+        normative_reference: "§4.3a, §15",
+        admission_consumer: "onnx_genai_metadata::tool_protocol::resolve",
+        fallback: FallbackClass::SemanticRequired,
+        status: SupportStatus::Implemented,
+    },
+    ExtensionDescriptor {
+        id: GRANITE_TOOL_CALL_V1,
+        surface: ExtensionSurface::ToolProtocol,
+        schema_floor: V1,
+        declaration: "package.tool_protocol",
+        normative_reference: "§4.3a, §15",
+        admission_consumer: "onnx_genai_metadata::tool_protocol::resolve",
+        fallback: FallbackClass::SemanticRequired,
+        status: SupportStatus::Implemented,
+    },
+    ExtensionDescriptor {
+        id: PYTHONIC_CALL_V1,
         surface: ExtensionSurface::ToolProtocol,
         schema_floor: V1,
         declaration: "package.tool_protocol",

@@ -812,9 +812,12 @@ impl PreparedImport {
         };
         let tokenizer_product = asset.load_from_gguf_source(source)?;
         let tokenizer = tokenizer_product.tokenizer;
-        let chat_template = match index.metadata.get("tokenizer.chat_template") {
-            None => None,
-            Some(onnx_runtime_loader::GgufMetadataValue::String(template)) => {
+        let chat_template = match (
+            index.metadata.get("tokenizer.chat_template"),
+            index.metadata.get("tokenizer.chat_template.tool_use"),
+        ) {
+            (None, None) => None,
+            (Some(onnx_runtime_loader::GgufMetadataValue::String(template)), tool_use) => {
                 let primary_eos = tokenizer_product.primary_eos_token_id;
                 ensure!(
                     primary_eos.is_some(),
@@ -825,15 +828,43 @@ impl PreparedImport {
                     .bos_token_id
                     .and_then(|id| tokenizer.inner().id_to_token(id));
                 let eos = primary_eos.and_then(|id| tokenizer.inner().id_to_token(id));
+                let mut tmpl = onnx_genai_model_io::ChatTemplate::from_source_with_special_tokens(
+                    *template, bos, eos,
+                );
+                if let Some(tool_val) = tool_use {
+                    let onnx_runtime_loader::GgufMetadataValue::String(tool_src) = tool_val else {
+                        anyhow::bail!(
+                            "GGUF tokenizer.chat_template.tool_use must be STRING, got {tool_val:?}"
+                        );
+                    };
+                    tmpl = tmpl.with_tool_source(*tool_src);
+                }
+                Some(tmpl)
+            }
+            (None, Some(onnx_runtime_loader::GgufMetadataValue::String(tool_src))) => {
+                let primary_eos = tokenizer_product.primary_eos_token_id;
+                ensure!(
+                    primary_eos.is_some(),
+                    "GGUF tokenizer.chat_template.tool_use requires an actual resolved primary EOS id; declare tokenizer.ggml.eos_token_id"
+                );
+                let bos = tokenizer_product
+                    .facts
+                    .bos_token_id
+                    .and_then(|id| tokenizer.inner().id_to_token(id));
+                let eos = primary_eos.and_then(|id| tokenizer.inner().id_to_token(id));
                 Some(
                     onnx_genai_model_io::ChatTemplate::from_source_with_special_tokens(
-                        *template, bos, eos,
-                    ),
+                        *tool_src, bos, eos,
+                    )
+                    .with_tool_source(*tool_src),
                 )
             }
-            value => anyhow::bail!(
+            (Some(value), _) => anyhow::bail!(
                 "GGUF tokenizer.chat_template must be STRING, got {value:?}; provide an authored executable Jinja template rather than an unsupported representation"
             ),
+            (None, Some(value)) => {
+                anyhow::bail!("GGUF tokenizer.chat_template.tool_use must be STRING, got {value:?}")
+            }
         };
         let byte_level = matches!(
             tokenizer.inner().get_model(),
