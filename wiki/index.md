@@ -9,7 +9,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-08-18
-updated: 2026-12-16
+updated: 2026-12-17
 ---
 
 # onnx-genai Knowledge Base
@@ -44,6 +44,7 @@ updated: 2026-12-16
 - [[execution/CPU Execution Provider]]
 - [[execution/CUDA Execution Provider]]
 - [[execution/Drift Execution Provider]]
+- [[execution/QNN Execution Provider and Heterogeneous NPU Placement]]
 - [[execution/Plugin Execution Providers]]
 - [[execution/Dynamic CUDA Plugin Architecture]]
 
