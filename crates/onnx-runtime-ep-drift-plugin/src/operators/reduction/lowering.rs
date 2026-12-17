@@ -18,6 +18,12 @@ pub(super) fn compile(
     use Operation::*;
     use ReductionPrimitive as Reduce;
 
+    if axes_mask != 0
+        && let Some(fused) =
+            try_fused_single_axis_reduction(&mut builder, operation, input, input_shape, axes_mask)?
+    {
+        return builder.finish(&[fused]);
+    }
     let mut result = match operation {
         L1 => builder.unary(input, UnaryPrimitive::Abs)?,
         L2 | SumSquare => builder.unary(input, UnaryPrimitive::Square)?,
@@ -53,6 +59,94 @@ pub(super) fn compile(
         _ => result,
     };
     builder.finish(&[result])
+}
+
+/// Fuse a single non-channel axis non-negative reduction (`B`, `H`, or `W` for
+/// `L2`, `SumSquare`, or `L1`) into one slice-coalesced pass when the output
+/// has enough channel slices to saturate a 32-lane SIMD group. Eliminates
+/// multi-pass intermediate buffers (e.g. `Square` before `ReduceL2` on 5D
+/// 3D-VAE feature maps) and avoids the 1/32 SIMD stall of Z-dispatched
+/// reductions over `[1, 1, R, C]`, without altering signed `Sum`/`Mean`
+/// cancellation behavior.
+fn try_fused_single_axis_reduction(
+    builder: &mut Builder<'_>,
+    operation: Operation,
+    input: Value,
+    input_shape: [i32; 4],
+    axes_mask: u32,
+) -> Result<Option<Value>> {
+    use Operation::*;
+    if !matches!(operation, L1 | L2 | SumSquare) {
+        return Ok(None);
+    }
+    let [b, h, w, c] = input_shape;
+    let slices = (c + 3) / 4;
+    if slices < 32 {
+        return Ok(None);
+    }
+    let (out_shape, reduce_len, outer_a, outer_b, read_expr, write_expr) = match axes_mask {
+        4 if w > 1 => (
+            [b, h, 1, c],
+            w,
+            h,
+            b,
+            "args.src.Read(r, a, s, b)",
+            "args.output.Write(acc, 0, a, s, b)",
+        ),
+        2 if h > 1 => (
+            [b, 1, w, c],
+            h,
+            w,
+            b,
+            "args.src.Read(a, r, s, b)",
+            "args.output.Write(acc, a, 0, s, b)",
+        ),
+        1 if b > 1 => (
+            [1, h, w, c],
+            b,
+            w,
+            h,
+            "args.src.Read(a, b, s, r)",
+            "args.output.Write(acc, a, b, s, 0)",
+        ),
+        _ => return Ok(None),
+    };
+    let accum_stmt = match operation {
+        L1 => "acc += fabs(v);",
+        L2 | SumSquare => "acc += v * v;",
+        _ => unreachable!(),
+    };
+    let epilogue_stmt = match operation {
+        L2 => "acc = sqrt(acc);",
+        _ => "",
+    };
+    let source = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int s = ucl::GetGlobalId<0>();
+  int a = ucl::GetGlobalId<1>();
+  int b = ucl::GetGlobalId<2>();
+  if (s >= args.output.Slices() || a >= {outer_a} || b >= {outer_b}) return;
+  float4 acc = ucl::Init<float4>(0.0f);
+  for (int r = 0; r < {reduce_len}; ++r) {{
+    float4 v = {read_expr};
+    {accum_stmt}
+  }}
+  {epilogue_stmt}
+  {write_expr};
+}}
+"#
+    );
+    let wg_x = if slices >= 64 { 64 } else { 32 };
+    builder
+        .named_shader_workgroup(
+            [(c"src", input)],
+            out_shape,
+            [slices, outer_a, outer_b],
+            [wg_x, 1, 1],
+            &source,
+        )
+        .map(Some)
 }
 
 fn propagate_nan(

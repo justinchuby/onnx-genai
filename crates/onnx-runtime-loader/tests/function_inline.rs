@@ -31,7 +31,7 @@ fn float_attr(name: &str, v: f32) -> onnx::AttributeProto {
     onnx::AttributeProto {
         name: name.to_string(),
         r#type: onnx::attribute_proto::AttributeType::Float as i32,
-        f: v,
+        f: Some(v),
         ..Default::default()
     }
 }
@@ -233,7 +233,7 @@ fn attribute_binding_uses_call_site_value() {
     let a = &mul.attribute[0];
     assert_eq!(a.name, "literal_name"); // body attribute name preserved
     assert!(a.ref_attr_name.is_empty()); // ref cleared
-    assert_eq!(a.f, 2.5); // call-site value substituted
+    assert_eq!(a.f, Some(2.5)); // call-site value substituted
 }
 
 #[test]
@@ -254,7 +254,7 @@ fn attribute_binding_falls_back_to_default() {
     };
     let out = inline(model(graph, vec![f]));
     let g = out.graph.as_ref().unwrap();
-    assert_eq!(g.node[0].attribute[0].f, 9.0);
+    assert_eq!(g.node[0].attribute[0].f, Some(9.0));
 }
 
 #[test]
@@ -602,7 +602,8 @@ fn nested_subgraph_ref_attr_is_bound() {
             "nested ref_attr_name was not resolved"
         );
         assert_eq!(
-            lr.attribute[0].f, 0.2,
+            lr.attribute[0].f,
+            Some(0.2),
             "nested attr not bound to call value"
         );
     }
@@ -1047,6 +1048,187 @@ fn generated_names_avoid_sparse_initializer_collision() {
         "generated name collided with a sparse-initializer name"
     );
     assert!(wire.starts_with("__fn0_t"));
+}
+
+#[test]
+fn subgraph_value_info_renames_captures_and_preserves_shadowed_locals() {
+    // A function body produces an intermediate `mid` and contains an `If`
+    // whose `then_branch` captures both outer formal `X` and outer intermediate
+    // `mid` (listing both in `gp.value_info`), while `else_branch` shadows `mid`
+    // with a local node output named `mid` (also listed in `gp.value_info`).
+    let then_branch = onnx::GraphProto {
+        node: vec![node("Add", &["X", "mid"], &["tb"])],
+        output: vec![value_info("tb")],
+        value_info: vec![value_info("X"), value_info("mid"), value_info("tb")],
+        ..Default::default()
+    };
+    let else_branch = onnx::GraphProto {
+        node: vec![
+            node("Neg", &["X"], &["mid"]),
+            node("Identity", &["mid"], &["eb"]),
+        ],
+        output: vec![value_info("eb")],
+        value_info: vec![value_info("X"), value_info("mid"), value_info("eb")],
+        ..Default::default()
+    };
+    let f = function(
+        "F",
+        "d",
+        &["cond", "X"],
+        &["Y"],
+        vec![
+            node("Relu", &["X"], &["mid"]),
+            node_with_attrs(
+                "If",
+                &["cond"],
+                &["Y"],
+                vec![
+                    graph_attr("then_branch", then_branch),
+                    graph_attr("else_branch", else_branch),
+                ],
+            ),
+        ],
+    );
+    let graph = onnx::GraphProto {
+        node: vec![call("F", "d", &["c", "actual_x"], &["y"])],
+        ..Default::default()
+    };
+
+    let out = inline(model(graph, vec![f]));
+    let g = out.graph.as_ref().unwrap();
+    let relu = g.node.iter().find(|n| n.op_type == "Relu").unwrap();
+    let renamed_mid = relu.output[0].as_str();
+    assert_ne!(
+        renamed_mid, "mid",
+        "function intermediate must be freshened"
+    );
+
+    let if_n = g.node.iter().find(|n| n.op_type == "If").unwrap();
+    let then_sub = if_n.attribute[0].g.as_ref().unwrap();
+    let then_vi: Vec<&str> = then_sub
+        .value_info
+        .iter()
+        .map(|vi| vi.name.as_str())
+        .collect();
+    assert_eq!(
+        then_vi,
+        vec!["actual_x", renamed_mid, "tb"],
+        "captured outer formal and intermediate in then_branch.value_info must be renamed"
+    );
+
+    let else_sub = if_n.attribute[1].g.as_ref().unwrap();
+    let else_vi: Vec<&str> = else_sub
+        .value_info
+        .iter()
+        .map(|vi| vi.name.as_str())
+        .collect();
+    assert_eq!(
+        else_vi,
+        vec!["actual_x", "mid", "eb"],
+        "captured X must be renamed while locally shadowed mid in else_branch.value_info stays local"
+    );
+}
+
+#[test]
+fn subgraph_value_info_coalesces_duplicate_aliases_and_drops_omitted_actuals() {
+    // Call `F(c, x, x, "")` maps two captured formals (`A`, `B`) to the same
+    // actual `x` and maps an omitted optional formal (`Opt`) to `""`.
+    // `value_info` must drop the empty-renamed entry and coalesce the duplicate
+    // `x` entries while merging missing type/doc/metadata fields.
+    let typed_b = onnx::ValueInfoProto {
+        name: "B".to_string(),
+        r#type: Some(onnx::TypeProto {
+            value: Some(onnx::type_proto::Value::TensorType(
+                onnx::type_proto::Tensor {
+                    elem_type: 1,
+                    shape: None,
+                },
+            )),
+            ..Default::default()
+        }),
+        doc_string: "from_b".to_string(),
+        metadata_props: vec![
+            onnx::StringStringEntryProto {
+                key: "shared".to_string(),
+                value: "b_val".to_string(),
+            },
+            onnx::StringStringEntryProto {
+                key: "only_b".to_string(),
+                value: "yes".to_string(),
+            },
+        ],
+    };
+    let mut vi_a = value_info("A");
+    vi_a.metadata_props.push(onnx::StringStringEntryProto {
+        key: "shared".to_string(),
+        value: "a_val".to_string(),
+    });
+
+    let then_branch = onnx::GraphProto {
+        node: vec![node("Add", &["A", "B"], &["tb"])],
+        output: vec![value_info("tb")],
+        value_info: vec![vi_a, typed_b, value_info("Opt"), value_info("tb")],
+        ..Default::default()
+    };
+    let else_branch = onnx::GraphProto {
+        node: vec![node("Identity", &["A"], &["eb"])],
+        output: vec![value_info("eb")],
+        value_info: vec![value_info("Opt")],
+        ..Default::default()
+    };
+    let f = function(
+        "F",
+        "d",
+        &["cond", "A", "B", "Opt"],
+        &["Y"],
+        vec![node_with_attrs(
+            "If",
+            &["cond"],
+            &["Y"],
+            vec![
+                graph_attr("then_branch", then_branch),
+                graph_attr("else_branch", else_branch),
+            ],
+        )],
+    );
+    let graph = onnx::GraphProto {
+        node: vec![call("F", "d", &["c", "x", "x", ""], &["y"])],
+        ..Default::default()
+    };
+
+    let out = inline(model(graph, vec![f]));
+    let g = out.graph.as_ref().unwrap();
+    let if_n = &g.node[0];
+
+    let then_sub = if_n.attribute[0].g.as_ref().unwrap();
+    let then_names: Vec<&str> = then_sub
+        .value_info
+        .iter()
+        .map(|vi| vi.name.as_str())
+        .collect();
+    assert_eq!(
+        then_names,
+        vec!["x", "tb"],
+        "duplicate `x` entries must be coalesced and omitted `Opt` dropped"
+    );
+    let coalesced_x = &then_sub.value_info[0];
+    assert!(
+        coalesced_x.r#type.is_some(),
+        "coalescing must preserve type from the second entry when the first lacks one"
+    );
+    assert_eq!(coalesced_x.doc_string, "from_b");
+    let prop_pairs: Vec<(&str, &str)> = coalesced_x
+        .metadata_props
+        .iter()
+        .map(|p| (p.key.as_str(), p.value.as_str()))
+        .collect();
+    assert_eq!(prop_pairs, vec![("shared", "a_val"), ("only_b", "yes")]);
+
+    let else_sub = if_n.attribute[1].g.as_ref().unwrap();
+    assert!(
+        else_sub.value_info.is_empty(),
+        "omitted optional actual renamed to empty string must be dropped from value_info"
+    );
 }
 
 #[test]

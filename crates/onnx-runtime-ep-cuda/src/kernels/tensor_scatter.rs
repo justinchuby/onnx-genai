@@ -92,6 +92,51 @@ extern "C" __global__ void tensor_scatter(
     }
   }
 }
+
+extern "C" __global__ void tensor_scatter_in_place(
+    const unsigned char* update,
+    const long long* write_indices, unsigned char* cache,
+    const unsigned long long* meta, int rank, int axis, int elem_bytes,
+    unsigned long long update_elements, unsigned long long max_sequence_length,
+    unsigned long long sequence_length, int circular,
+    unsigned int* capture_error) {
+  const unsigned long long* cache_strides = meta;
+  const unsigned long long* update_strides = meta + rank;
+  for (unsigned long long linear = blockIdx.x * blockDim.x + threadIdx.x;
+       linear < update_elements;
+       linear += (unsigned long long)gridDim.x * blockDim.x) {
+    unsigned long long rem = linear;
+    unsigned long long batch = 0, seq_offset = 0, dst_base = 0;
+    for (int d = 0; d < rank; ++d) {
+      unsigned long long coordinate = rem / update_strides[d];
+      rem %= update_strides[d];
+      if (d == 0) batch = coordinate;
+      if (d == axis) seq_offset = coordinate;
+      else dst_base += coordinate * cache_strides[d];
+    }
+
+    long long write_index = write_indices ? write_indices[batch] : 0;
+    if (write_index < 0) {
+      if (capture_error) atomicOr(capture_error, 16384u);
+      continue;
+    }
+    unsigned long long start = (unsigned long long)write_index;
+    unsigned long long dst_seq = 0;
+    if (circular) {
+      dst_seq = ((start % max_sequence_length) + seq_offset) % max_sequence_length;
+    } else {
+      if (start >= max_sequence_length || seq_offset >= max_sequence_length - start) {
+        if (capture_error) atomicOr(capture_error, 16384u);
+        continue;
+      }
+      dst_seq = start + seq_offset;
+    }
+    const unsigned long long dst = dst_base + dst_seq * cache_strides[axis];
+    for (int byte = 0; byte < elem_bytes; ++byte) {
+      cache[dst * elem_bytes + byte] = update[linear * elem_bytes + byte];
+    }
+  }
+}
 "#;
 
 #[derive(PartialEq, Eq)]
@@ -250,14 +295,17 @@ impl Kernel for TensorScatterKernel {
             }
         };
 
+        let past_ptr = cuptr(past.data_ptr::<u8>() as *const c_void);
+        let output_ptr = cuptr(output.data_ptr_mut::<u8>() as *const c_void);
+        let in_place = past_ptr == output_ptr;
         let elements = past.numel();
         if elements == 0 || sequence_length == 0 {
-            // Nothing to write; the present cache is the past cache verbatim.
-            if elements != 0 {
+            // Nothing to write; when not aliased, present is past verbatim.
+            if elements != 0 && !in_place {
                 unsafe {
                     self.runtime.dtod_async(
-                        cuptr(past.data_ptr::<u8>() as *const c_void),
-                        cuptr(output.data_ptr_mut::<u8>() as *const c_void),
+                        past_ptr,
+                        output_ptr,
                         past.dtype.storage_bytes(elements),
                     )?
                 };
@@ -282,15 +330,10 @@ impl Kernel for TensorScatterKernel {
             .stage(&metadata_values, "TensorScatter metadata")?;
         let metadata_ptr = candidate.metadata.ptr("TensorScatter")?;
 
-        let function =
-            self.runtime
-                .nvrtc_function("tensor_scatter_v1", SOURCE, "tensor_scatter")?;
-        let past_ptr = cuptr(past.data_ptr::<u8>() as *const c_void);
         let update_ptr = cuptr(update.data_ptr::<u8>() as *const c_void);
         let indices_ptr = write_indices
             .map(|view| cuptr(view.data_ptr::<u8>() as *const c_void))
             .unwrap_or(0);
-        let output_ptr = cuptr(output.data_ptr_mut::<u8>() as *const c_void);
         let rank_i32 = i32::try_from(rank)
             .map_err(|_| EpError::KernelFailed("cuda_ep TensorScatter: rank exceeds i32".into()))?;
         let axis_i32 = i32::try_from(axis)
@@ -298,7 +341,6 @@ impl Kernel for TensorScatterKernel {
         let elem_bytes = i32::try_from(past.dtype.storage_bytes(1)).map_err(|_| {
             EpError::KernelFailed("cuda_ep TensorScatter: element size exceeds i32".into())
         })?;
-        let elements_u64 = elements as u64;
         let max_sequence_length_u64 = max_sequence_length as u64;
         let sequence_length_u64 = sequence_length as u64;
         let circular_i32 = i32::from(self.circular);
@@ -308,31 +350,69 @@ impl Kernel for TensorScatterKernel {
             0
         };
 
-        let mut builder = self.runtime.stream().launch_builder(&function);
-        builder
-            .arg(&past_ptr)
-            .arg(&update_ptr)
-            .arg(&indices_ptr)
-            .arg(&output_ptr)
-            .arg(&metadata_ptr)
-            .arg(&rank_i32)
-            .arg(&axis_i32)
-            .arg(&elem_bytes)
-            .arg(&elements_u64)
-            .arg(&max_sequence_length_u64)
-            .arg(&sequence_length_u64)
-            .arg(&circular_i32)
-            .arg(&capture_error);
-        let blocks = elements.div_ceil(BLOCK as usize).max(1);
-        let blocks = u32::try_from(blocks.min(65_535)).unwrap_or(65_535);
-        unsafe {
-            builder.launch(LaunchConfig {
-                grid_dim: (blocks, 1, 1),
-                block_dim: (BLOCK, 1, 1),
-                shared_mem_bytes: 0,
-            })
+        if in_place && update_ptr != output_ptr {
+            let update_elements = update.numel();
+            let update_elements_u64 = update_elements as u64;
+            let function = self.runtime.nvrtc_function(
+                "tensor_scatter_v2",
+                SOURCE,
+                "tensor_scatter_in_place",
+            )?;
+            let mut builder = self.runtime.stream().launch_builder(&function);
+            builder
+                .arg(&update_ptr)
+                .arg(&indices_ptr)
+                .arg(&output_ptr)
+                .arg(&metadata_ptr)
+                .arg(&rank_i32)
+                .arg(&axis_i32)
+                .arg(&elem_bytes)
+                .arg(&update_elements_u64)
+                .arg(&max_sequence_length_u64)
+                .arg(&sequence_length_u64)
+                .arg(&circular_i32)
+                .arg(&capture_error);
+            let blocks = update_elements.div_ceil(BLOCK as usize).max(1);
+            let blocks = u32::try_from(blocks.min(65_535)).unwrap_or(65_535);
+            unsafe {
+                builder.launch(LaunchConfig {
+                    grid_dim: (blocks, 1, 1),
+                    block_dim: (BLOCK, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(|error| driver_err("launch tensor_scatter_in_place", error))?;
+        } else {
+            let elements_u64 = elements as u64;
+            let function =
+                self.runtime
+                    .nvrtc_function("tensor_scatter_v2", SOURCE, "tensor_scatter")?;
+            let mut builder = self.runtime.stream().launch_builder(&function);
+            builder
+                .arg(&past_ptr)
+                .arg(&update_ptr)
+                .arg(&indices_ptr)
+                .arg(&output_ptr)
+                .arg(&metadata_ptr)
+                .arg(&rank_i32)
+                .arg(&axis_i32)
+                .arg(&elem_bytes)
+                .arg(&elements_u64)
+                .arg(&max_sequence_length_u64)
+                .arg(&sequence_length_u64)
+                .arg(&circular_i32)
+                .arg(&capture_error);
+            let blocks = elements.div_ceil(BLOCK as usize).max(1);
+            let blocks = u32::try_from(blocks.min(65_535)).unwrap_or(65_535);
+            unsafe {
+                builder.launch(LaunchConfig {
+                    grid_dim: (blocks, 1, 1),
+                    block_dim: (BLOCK, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(|error| driver_err("launch tensor_scatter", error))?;
         }
-        .map_err(|error| driver_err("launch tensor_scatter", error))?;
         if !capturing {
             publish_metadata_candidate(&self.warm, candidate, "TensorScatter")?;
         }

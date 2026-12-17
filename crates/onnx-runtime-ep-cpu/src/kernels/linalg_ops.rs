@@ -10,6 +10,8 @@
 //! - `linalg_eigh`
 
 pub(crate) mod blas;
+pub(crate) mod complex;
+mod complex_exec;
 pub(crate) mod decompositions;
 #[cfg(test)]
 mod tests;
@@ -17,7 +19,10 @@ mod tests;
 use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{
     DataType, Node, Shape, broadcast_shapes,
-    linalg_ops::{LinalgOp, OPSET, QrMode, TORCH_ATEN_DOMAIN, Triangle, is_supported_float},
+    linalg_ops::{
+        LinalgOp, OPSET, QrMode, TORCH_ATEN_DOMAIN, Triangle, is_supported_dtype,
+        is_supported_float,
+    },
 };
 use rayon::prelude::*;
 
@@ -287,26 +292,52 @@ impl KernelFactory for Factory {
             Err(reason) => return Some(failure(&node.op_type, reason).to_string()),
         };
 
-        let float_ok = |dt: DataType| dt == DataType::Undefined || is_supported_float(dt);
-        let matches_extent = |a: &onnx_runtime_ir::Dim, b: &onnx_runtime_ir::Dim| !matches!((a.as_static(), b.as_static()), (Some(x), Some(y)) if x != y);
+        let complex = op.is_complex();
+        let float_ok = |dt: DataType| dt == DataType::Undefined || is_supported_dtype(dt, complex);
+        let float_desc = if complex {
+            "FLOAT32 or FLOAT64 (packed complex64/complex128)"
+        } else {
+            "FLOAT16, BFLOAT16, FLOAT32, or FLOAT64"
+        };
+        let matches_extent = |a: onnx_runtime_ir::Dim, b: onnx_runtime_ir::Dim| !matches!((a.as_static(), b.as_static()), (Some(x), Some(y)) if x != y);
+        let split_mat = |s: &Shape| -> Option<(onnx_runtime_ir::Dim, onnx_runtime_ir::Dim)> {
+            if complex {
+                match s.as_slice() {
+                    [.., m, n, lane] if !matches!(lane.as_static(), Some(d) if d != 2) => {
+                        Some((*m, *n))
+                    }
+                    _ => None,
+                }
+            } else {
+                match s.as_slice() {
+                    [.., m, n] => Some((*m, *n)),
+                    _ => None,
+                }
+            }
+        };
 
         match op {
-            LinalgOp::Inv | LinalgOp::Cholesky { .. } | LinalgOp::Eigh { .. } => {
+            LinalgOp::Inv { .. } | LinalgOp::Cholesky { .. } | LinalgOp::Eigh { .. } => {
                 if let Some(&dt) = dtypes.first()
                     && !float_ok(dt)
                 {
                     return Some(format!(
-                        "CPU {} requires FLOAT16, BFLOAT16, FLOAT32, or FLOAT64 input, got {dt:?}",
+                        "CPU {} requires {float_desc} input, got {dt:?}",
                         op.name()
                     ));
                 }
                 if let [x] = shapes
                     && !x.is_empty()
-                    && !matches!(x.as_slice(), [.., m, n] if matches_extent(m, n))
+                    && !matches!(split_mat(x), Some((m, n)) if matches_extent(m, n))
                 {
                     return Some(format!(
-                        "CPU {} requires square input [..., N, N]",
-                        op.name()
+                        "CPU {} requires square input {}",
+                        op.name(),
+                        if complex {
+                            "[..., N, N, 2]"
+                        } else {
+                            "[..., N, N]"
+                        }
                     ));
                 }
             }
@@ -315,23 +346,30 @@ impl KernelFactory for Factory {
                     && !float_ok(dt)
                 {
                     return Some(format!(
-                        "CPU {} requires FLOAT16, BFLOAT16, FLOAT32, or FLOAT64 input, got {dt:?}",
+                        "CPU {} requires {float_desc} input, got {dt:?}",
                         op.name()
                     ));
                 }
                 if let [x] = shapes
                     && !x.is_empty()
-                    && x.len() < 2
+                    && split_mat(x).is_none()
                 {
-                    return Some(format!("CPU {} requires input with rank >= 2", op.name()));
+                    return Some(format!(
+                        "CPU {} requires input {}",
+                        op.name(),
+                        if complex {
+                            "[..., M, N, 2] with rank >= 3"
+                        } else {
+                            "with rank >= 2"
+                        }
+                    ));
                 }
             }
             LinalgOp::TriangularSolve { left, .. } => {
                 if dtypes.iter().any(|&dt| !float_ok(dt)) {
-                    return Some(
-                        "CPU linalg_solve_triangular requires FLOAT16, BFLOAT16, FLOAT32, or FLOAT64 inputs"
-                            .into(),
-                    );
+                    return Some(format!(
+                        "CPU linalg_solve_triangular requires {float_desc} inputs"
+                    ));
                 }
                 if let [a, b] = dtypes
                     && *a != DataType::Undefined
@@ -343,18 +381,29 @@ impl KernelFactory for Factory {
                     ));
                 }
                 if let [a, b] = shapes {
-                    if !a.is_empty() && !matches!(a.as_slice(), [.., m, n] if matches_extent(m, n))
+                    if !a.is_empty()
+                        && !matches!(split_mat(a), Some((m, n)) if matches_extent(m, n))
                     {
-                        return Some(
-                            "CPU linalg_solve_triangular requires square A[..., N, N]".into(),
-                        );
+                        return Some(format!(
+                            "CPU linalg_solve_triangular requires square A{}",
+                            if complex {
+                                "[..., N, N, 2]"
+                            } else {
+                                "[..., N, N]"
+                            }
+                        ));
                     }
-                    if !b.is_empty() && b.len() < 2 {
-                        return Some(
-                            "CPU linalg_solve_triangular requires B with rank >= 2".into(),
-                        );
+                    if !b.is_empty() && split_mat(b).is_none() {
+                        return Some(format!(
+                            "CPU linalg_solve_triangular requires B {}",
+                            if complex {
+                                "[..., M, K, 2] with rank >= 3"
+                            } else {
+                                "with rank >= 2"
+                            }
+                        ));
                     }
-                    if let ([.., am, an], [.., bm, bn]) = (a.as_slice(), b.as_slice()) {
+                    if let (Some((am, an)), Some((bm, bn))) = (split_mat(a), split_mat(b)) {
                         let b_dim = if left { bm } else { bn };
                         if !matches_extent(am, b_dim) || !matches_extent(an, b_dim) {
                             return Some(
@@ -368,10 +417,9 @@ impl KernelFactory for Factory {
             LinalgOp::LuSolve { left, .. } => {
                 if let [lu_dt, piv_dt, b_dt] = dtypes {
                     if !float_ok(*lu_dt) || !float_ok(*b_dt) {
-                        return Some(
-                            "CPU linalg_lu_solve requires FLOAT16, BFLOAT16, FLOAT32, or FLOAT64 for LU and B"
-                                .into(),
-                        );
+                        return Some(format!(
+                            "CPU linalg_lu_solve requires {float_desc} for LU and B"
+                        ));
                     }
                     if *piv_dt != DataType::Undefined && *piv_dt != DataType::Int32 {
                         return Some(format!(
@@ -389,19 +437,33 @@ impl KernelFactory for Factory {
                 }
                 if let [lu, piv, b] = shapes {
                     if !lu.is_empty()
-                        && !matches!(lu.as_slice(), [.., m, n] if matches_extent(m, n))
+                        && !matches!(split_mat(lu), Some((m, n)) if matches_extent(m, n))
                     {
-                        return Some("CPU linalg_lu_solve requires square LU[..., N, N]".into());
+                        return Some(format!(
+                            "CPU linalg_lu_solve requires square LU{}",
+                            if complex {
+                                "[..., N, N, 2]"
+                            } else {
+                                "[..., N, N]"
+                            }
+                        ));
                     }
-                    if !b.is_empty() && b.len() < 2 {
-                        return Some("CPU linalg_lu_solve requires B with rank >= 2".into());
+                    if !b.is_empty() && split_mat(b).is_none() {
+                        return Some(format!(
+                            "CPU linalg_lu_solve requires B {}",
+                            if complex {
+                                "[..., M, K, 2] with rank >= 3"
+                            } else {
+                                "with rank >= 2"
+                            }
+                        ));
                     }
-                    if let ([.., lm, ln], [.., pn], [.., bm, bn]) =
-                        (lu.as_slice(), piv.as_slice(), b.as_slice())
+                    if let (Some((lm, ln)), [.., pn], Some((bm, bn))) =
+                        (split_mat(lu), piv.as_slice(), split_mat(b))
                     {
                         let b_dim = if left { bm } else { bn };
-                        if !matches_extent(lm, pn)
-                            || !matches_extent(ln, pn)
+                        if !matches_extent(lm, *pn)
+                            || !matches_extent(ln, *pn)
                             || !matches_extent(lm, b_dim)
                             || !matches_extent(ln, b_dim)
                         {
@@ -425,21 +487,78 @@ impl Kernel for LinalgKernel {
         let op_name = self.0.name();
         check_host_accessible(op_name, inputs, outputs)?;
         match self.0 {
-            LinalgOp::Inv => exec_inv(inputs, outputs),
-            LinalgOp::Cholesky { upper } => exec_cholesky(inputs, outputs, upper),
+            LinalgOp::Inv { complex: false } => exec_inv(inputs, outputs),
+            LinalgOp::Inv { complex: true } => complex_exec::exec_inv_complex(inputs, outputs),
+            LinalgOp::Cholesky {
+                upper,
+                complex: false,
+            } => exec_cholesky(inputs, outputs, upper),
+            LinalgOp::Cholesky {
+                upper,
+                complex: true,
+            } => complex_exec::exec_cholesky_complex(inputs, outputs, upper),
             LinalgOp::TriangularSolve {
                 upper,
                 left,
                 unitriangular,
+                complex: false,
             } => exec_triangular_solve(inputs, outputs, upper, left, unitriangular),
-            LinalgOp::LuFactor { pivot } => exec_lu_factor(inputs, outputs, pivot),
-            LinalgOp::LuSolve { left, adjoint } => exec_lu_solve(inputs, outputs, left, adjoint),
-            LinalgOp::Qr { mode } => exec_qr(inputs, outputs, mode),
+            LinalgOp::TriangularSolve {
+                upper,
+                left,
+                unitriangular,
+                complex: true,
+            } => complex_exec::exec_triangular_solve_complex(
+                inputs,
+                outputs,
+                upper,
+                left,
+                unitriangular,
+            ),
+            LinalgOp::LuFactor {
+                pivot,
+                complex: false,
+            } => exec_lu_factor(inputs, outputs, pivot),
+            LinalgOp::LuFactor {
+                pivot,
+                complex: true,
+            } => complex_exec::exec_lu_factor_complex(inputs, outputs, pivot),
+            LinalgOp::LuSolve {
+                left,
+                adjoint,
+                complex: false,
+            } => exec_lu_solve(inputs, outputs, left, adjoint),
+            LinalgOp::LuSolve {
+                left,
+                adjoint,
+                complex: true,
+            } => complex_exec::exec_lu_solve_complex(inputs, outputs, left, adjoint),
+            LinalgOp::Qr {
+                mode,
+                complex: false,
+            } => exec_qr(inputs, outputs, mode),
+            LinalgOp::Qr {
+                mode,
+                complex: true,
+            } => complex_exec::exec_qr_complex(inputs, outputs, mode),
             LinalgOp::Svd {
                 full_matrices,
                 compute_uv,
+                complex: false,
             } => exec_svd(inputs, outputs, full_matrices, compute_uv),
-            LinalgOp::Eigh { uplo } => exec_eigh(inputs, outputs, uplo),
+            LinalgOp::Svd {
+                full_matrices,
+                compute_uv,
+                complex: true,
+            } => complex_exec::exec_svd_complex(inputs, outputs, full_matrices, compute_uv),
+            LinalgOp::Eigh {
+                uplo,
+                complex: false,
+            } => exec_eigh(inputs, outputs, uplo),
+            LinalgOp::Eigh {
+                uplo,
+                complex: true,
+            } => complex_exec::exec_eigh_complex(inputs, outputs, uplo),
         }
     }
 

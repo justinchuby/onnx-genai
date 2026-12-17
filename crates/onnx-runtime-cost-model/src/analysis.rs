@@ -590,14 +590,7 @@ fn analyze_node_with_context(
             )
         } else if is_attention_op(node, matched_standard_attention) {
             let traffic = effective_weight_traffic.saturating_add(activation_bytes);
-            // Approximate SDPA FLOPs from Q/K/V shapes when static/phase-resolved.
-            let attn_flops = node
-                .outputs()
-                .first()
-                .copied()
-                .flatten()
-                .and_then(|v| phase_estimated_elements(graph.value(v).shape(), phase))
-                .map(|out_elems| out_elems.saturating_mul(4));
+            let attn_flops = estimate_attention_flops(graph, node, phase);
             (
                 traffic,
                 attn_flops,
@@ -684,6 +677,91 @@ fn analyze_node_with_context(
         initializer_values: initializer_set.into_iter().collect(),
         coplacement_anchor,
     }
+}
+
+/// Estimate exact scaled dot-product attention FLOPs (`QK^T` + `P*V`):
+/// `2 * B * Hq * Sq * Sk * D + 2 * B * Hq * Sq * Sk * Dv`.
+///
+/// Supports 4D `[B, H, S, D]` and 3D `[B, S, H*D]` layouts (with `q_num_heads`
+/// / `kv_num_heads` attributes). Returns `None` whenever key/value sequence
+/// length `Sk` or head widths cannot be resolved — never fabricating a
+/// constant-multiple estimate that omits `Sk`.
+fn estimate_attention_flops(graph: &Graph, node: &Node, phase: ExecutionPhase) -> Option<u64> {
+    let q_vid = node.inputs().first().copied().flatten()?;
+    let k_vid = node.inputs().get(1).copied().flatten()?;
+    let v_vid = node.inputs().get(2).copied().flatten()?;
+
+    let q_shape = graph.value(q_vid).shape();
+    let k_shape = graph.value(k_vid).shape();
+    let v_shape = graph.value(v_vid).shape();
+
+    let resolve_dim = |dim: &Dim, allow_phase_m: bool| -> Option<u64> {
+        match dim {
+            Dim::Static(n) => Some(*n as u64),
+            Dim::Symbolic(_) if allow_phase_m => phase.effective_m().map(|m| m.max(1)),
+            Dim::Symbolic(_) => None,
+        }
+    };
+
+    let (b, hq, sq, sk, d, dv) = match (q_shape.len(), k_shape.len(), v_shape.len()) {
+        // 4D layout: Q [B, Hq, Sq, D], K [B, Hk, Sk, D], V [B, Hk, Sk, Dv]
+        (4, 4, 4) => {
+            let b = resolve_dim(&q_shape[0], false)?;
+            let hq = resolve_dim(&q_shape[1], false)?;
+            let sq = resolve_dim(&q_shape[2], true)?;
+            let d = resolve_dim(&q_shape[3], false)?;
+            let sk = resolve_dim(&k_shape[2], false)?;
+            let dv = resolve_dim(&v_shape[3], false)?;
+            (b, hq, sq, sk, d, dv)
+        }
+        // 3D layout: Q [B, Sq, Hq*D], K [B, Sk, Hk*D], V [B, Sk, Hk*Dv]
+        (3, 3, 3) => {
+            let b = resolve_dim(&q_shape[0], false)?;
+            let sq = resolve_dim(&q_shape[1], true)?;
+            let q_hidden = resolve_dim(&q_shape[2], false)?;
+            let sk = resolve_dim(&k_shape[1], false)?;
+            let k_hidden = resolve_dim(&k_shape[2], false)?;
+            let v_hidden = resolve_dim(&v_shape[2], false)?;
+
+            let hq = node
+                .attributes
+                .get("q_num_heads")
+                .or_else(|| node.attributes.get("num_heads"))
+                .and_then(|a| match a {
+                    onnx_runtime_ir::Attribute::Int(v) if *v > 0 => Some(*v as u64),
+                    _ => None,
+                })?;
+            let hk = node
+                .attributes
+                .get("kv_num_heads")
+                .and_then(|a| match a {
+                    onnx_runtime_ir::Attribute::Int(v) if *v > 0 => Some(*v as u64),
+                    _ => None,
+                })
+                .unwrap_or(hq);
+            if q_hidden % hq != 0 || k_hidden % hk != 0 || v_hidden % hk != 0 {
+                return None;
+            }
+            let d = q_hidden / hq;
+            let dv = v_hidden / hk;
+            (b, hq, sq, sk, d, dv)
+        }
+        _ => return None,
+    };
+
+    let qk_flops = 2u64
+        .saturating_mul(b)
+        .saturating_mul(hq)
+        .saturating_mul(sq)
+        .saturating_mul(sk)
+        .saturating_mul(d);
+    let pv_flops = 2u64
+        .saturating_mul(b)
+        .saturating_mul(hq)
+        .saturating_mul(sq)
+        .saturating_mul(sk)
+        .saturating_mul(dv);
+    Some(qk_flops.saturating_add(pv_flops))
 }
 
 /// Extract `(M, K, N)` for a matrix-multiply-like node when shapes permit.
@@ -915,5 +993,50 @@ mod tests {
         );
         assert_eq!(whole.node(dq_id).unwrap().coplacement_anchor, Some(mm_id));
         assert_eq!(whole.node(tr_id).unwrap().coplacement_anchor, Some(mm_id));
+    }
+
+    #[test]
+    fn attention_flops_scale_with_kv_seq_len_and_return_none_when_unresolved() {
+        let mut g = Graph::new();
+        g.set_opset_import("", 23);
+        let q = g.create_named_value("q", DataType::Float16, static_shape([1, 4, 16, 64]));
+        let k = g.create_named_value("k", DataType::Float16, static_shape([1, 4, 2048, 64]));
+        let v = g.create_named_value("v", DataType::Float16, static_shape([1, 4, 2048, 64]));
+        g.add_input(q);
+        g.add_input(k);
+        g.add_input(v);
+        let out = g.create_named_value("o", DataType::Float16, static_shape([1, 4, 16, 64]));
+        let nid = g.insert_node(Node::new(
+            NodeId(0),
+            "Attention",
+            vec![Some(q), Some(k), Some(v)],
+            vec![out],
+        ));
+        g.add_output(out);
+
+        let info = analyze_node(&g, nid, ExecutionPhase::Prefill { token_count: 16 });
+        // 2 * B * Hq * Sq * Sk * D + 2 * B * Hq * Sq * Sk * Dv = 4 * 1 * 4 * 16 * 2048 * 64
+        let expected = 4u64 * 4 * 16 * 2048 * 64;
+        assert_eq!(info.structure.flops, Some(expected));
+
+        // 3D Attention without q_num_heads attribute leaves FLOPs honest None.
+        let mut g_unk = Graph::new();
+        g_unk.set_opset_import("", 23);
+        let q3 = g_unk.create_named_value("q", DataType::Float16, static_shape([1, 16, 256]));
+        let k3 = g_unk.create_named_value("k", DataType::Float16, static_shape([1, 2048, 256]));
+        let v3 = g_unk.create_named_value("v", DataType::Float16, static_shape([1, 2048, 256]));
+        g_unk.add_input(q3);
+        g_unk.add_input(k3);
+        g_unk.add_input(v3);
+        let o3 = g_unk.create_named_value("o", DataType::Float16, static_shape([1, 16, 256]));
+        let nid3 = g_unk.insert_node(Node::new(
+            NodeId(0),
+            "Attention",
+            vec![Some(q3), Some(k3), Some(v3)],
+            vec![o3],
+        ));
+        g_unk.add_output(o3);
+        let info3 = analyze_node(&g_unk, nid3, ExecutionPhase::Prefill { token_count: 16 });
+        assert_eq!(info3.structure.flops, None);
     }
 }

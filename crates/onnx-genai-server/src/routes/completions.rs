@@ -3234,9 +3234,15 @@ fn template_message(
     }
     template_message.reasoning_content = message.reasoning_content.clone();
     if let Some(tool_calls) = &message.tool_calls {
-        let calls = if protocol == Some(onnx_genai_metadata::ToolProtocol::FunctionKeyJsonV1) {
-            // This authored dialect accepts JSON text and preserves its lexical
-            // spelling; generic HF templates retain their existing object view.
+        let calls = if matches!(
+            protocol,
+            Some(
+                onnx_genai_metadata::ToolProtocol::FunctionKeyJsonV1
+                    | onnx_genai_metadata::ToolProtocol::DeepSeekToolCallsV1
+            )
+        ) {
+            // These authored dialects accept JSON text directly for
+            // `function.arguments`; generic HF templates retain object views.
             serde_json::to_value(tool_calls)?
         } else {
             template_tool_calls(tool_calls)?

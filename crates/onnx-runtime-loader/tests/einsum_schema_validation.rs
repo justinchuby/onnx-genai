@@ -47,7 +47,7 @@ fn einsum_node(input: &str, output: &str, equation: &str) -> onnx::NodeProto {
         attribute: vec![onnx::AttributeProto {
             name: "equation".to_string(),
             r#type: onnx::attribute_proto::AttributeType::String as i32,
-            s: equation.as_bytes().to_vec(),
+            s: Some(equation.as_bytes().to_vec()),
             ..Default::default()
         }],
         ..Default::default()

@@ -14,7 +14,7 @@ tags:
 status: maintained
 lang: zh-CN
 created: 2026-12-15
-updated: 2026-12-15
+updated: 2026-12-16
 ---
 
 # Graph IR and Pattern Rewriter
@@ -113,7 +113,24 @@ flowchart TB
 |---|---|---|
 | 声明式识别 | `onnx-runtime-ir::pattern` | 编译不可变 `Pattern`，通过 `MatchSession` 校验拓扑、模式中声明的 dtype/shape/literal 约束与所选 `BoundaryPolicy`，并返回命名值/属性/子图捕获 |
 | 规则绑定与遍历锚点 | `onnx-runtime-optimizer::recognition` | `RecognitionRule::parse` / `from_pattern` 绑定目标模式与遍历锚点，供共享和私有优化 pass 复用 |
+| 可移植入口降级与标准融合（设备无关） | `onnx-runtime-optimizer::{microsoft_lowering,standard_fusion}` | `MicrosoftDomainLowering` 将 16 个等价的入口 `com.microsoft` opset-1 算子降级为标准 `ai.onnx`（opset 13–29）或 `pkg.torch.aten`（opset 1，`Inverse -> linalg_inv`）；随后 `StandardOpFusion` 将分解后的标准子图重写为标准 `ai.onnx` opset 17–29 融合算子，均由 `OptimizationLevel::All`（session 默认）与 `onnx-torch-importer` 默认启用 |
 | 重写资格校验与私有融合 | 各 EP（如 `onnx-runtime-ep-cpu`、`onnx-runtime-ep-cuda`、`onnx-runtime-ep-drift-plugin`） | 检查模式未表达的数值语义、广播/对齐、设备放置与内核能力准入，再调用 `Graph` 受控变更原语替换为私有融合算子（如 `pkg.nxrt._private` / `pkg.nxrt._private.drift`） |
+
+### 4. 标准 ONNX Opset 17–29 融合（`StandardOpFusion`）
+
+与发射私有 `com.microsoft::*` contrib 算子的旧式 `OpFusion` 不同，`StandardOpFusion`（`crates/onnx-runtime-optimizer/src/standard_fusion.rs`）只发射跨 CPU / CUDA EP 原生支持的标准 `ai.onnx` 算子：
+
+| 目标标准算子（`ai.onnx`） | 所需 opset | 识别模式与边界保证 |
+|---|---:|---|
+| `LinearAttention` | 29 | 单步及轴 1 正向 `Scan` 递归的 `linear`/`gated`/`delta`/`gated_delta` 状态更新（不含反向扫描） |
+| `Attention` | 24 | 4-D MHA/MQA SDPA（`Softmax(MatMul(Q, Transpose(K)) * scale [+ const_mask]) @ V`），要求有限正 `scale` 且 mask 为可证安全的常量（拒绝运行时动态 mask 与一般 GQA 广播） |
+| `RotaryEmbedding` | 23 | GPT-NeoX（`interleaved=0`）与 GPT-J（`interleaved=1`）全量及部分旋转，支持共享 `cos`/`sin` 与 `position_ids` |
+| `RMSNormalization` | 23 | `x / sqrt(mean(x^2) + eps) * weight` 与 `rsqrt` 形式，精确保留混合精度 `Cast` 舍入边界 |
+| `LayerNormalization` | 17 | 共享/拆分 `Sub` 的有偏与无偏 LayerNorm（FP32 stash 提升变体需带偏置） |
+| `Gelu` | 20 | 精确 `Erf`（`approximate="none"`）与 `Tanh`（`approximate="tanh"`）近似 |
+| `Swish` | 24 | `x * Sigmoid(x)` 与 `x * Sigmoid(alpha * x)` |
+
+`standard_fusion_passes()` 按固定顺序执行 `GroupedMatMulTransposeFusion -> ConstantFolding -> DeadNodeElimination -> MicrosoftDomainLowering -> StandardOpFusion -> ConstantFolding -> DeadNodeElimination`。其中 `MicrosoftDomainLowering`（`crates/onnx-runtime-optimizer/src/microsoft_lowering.rs`，详见 `docs/architecture/MICROSOFT_DOMAIN_LOWERING.md`）贯彻“`com.microsoft` 仅作入口兼容域（除 `EPContext` 外不新增/不自发射）”契约，在 EP 认领之前把等价的 `Gelu`/`FastGelu`/`BiasGelu`/`Silu`/`ScaledSiLU`/`BiasAdd`/`LayerNormalization`/`SimplifiedLayerNormalization`/`SkipLayerNormalization`/`SkipSimplifiedLayerNormalization`/`RotaryEmbedding`/`LinearAttention`/`FusedMatMul`/`FusedMatMulBias`/`FusedGemm`/`Inverse` 降级为标准 `ai.onnx`（opset 13–29）或 `pkg.torch.aten`（opset 1），并严格按精度/布局/逃逸输出守卫跳过不等价情形（例如保留 `-inf -> 0` 语义不同的 `QuickGelu` 与窄精度 FP16/BF16 融合跳连/偏置 GELU）。两者共用 `apply_default_opset_bump`：当 `StandardOpFusionConfig::allow_opset_bump` 为 `true`（默认，且受 `max_opset = Some(29)` 上限约束）时，如果原图默认域 opset 低于新发射算子的要求，pass 会升级 `graph.opset_imports[""]` 并把既有默认域节点（含继承外层 opset 的子图节点）通过 `Node.version` 钉住到升级前的原始 opset，避免改变旧算子的修订语义；当导出单一 opset 产物（如 EPContext）需要禁止升版时，可设 `allow_opset_bump: false`。
 
 > [!tip] 区分匹配器已保证的约束与重写器独有的资格校验
 > `MatchSession::match_at` 会验证模式内声明的拓扑、dtype/shape/literal 谓词以及（在 `OrtBoundary` 下）非返回中间值不逃逸；但它**不**替代调用方的重写正确性校验——数值近似误差（如 epsilon、NaN 语义）、硬件布局/对齐与 EP 能力准入仍必须由重写 pass 的资格谓词独立把关，参见 [[execution/Execution Provider Contract]]。
@@ -121,7 +138,10 @@ flowchart TB
 ## 五、相关笔记与源码证据
 
 - [[architecture/Crate Architecture]] —— `onnx-runtime-ir` 在 workspace 依赖分层中的位置
+- [[architecture/PyTorch PT2 Pure-Rust Importer]] —— 导入阶段默认调用 `standard_fusion_passes()` 融合标准 opset 17–29 算子
 - [[execution/Execution Provider Contract]] —— EP 如何基于图 IR 声明能力并消费优化后的子图
 - [[development/Testing and Verification]] —— 图验证与重写回归测试的组织方式
 - `crates/onnx-runtime-ir/src/{graph.rs,node.rs,value.rs,graph_extraction.rs}` —— `Graph`、`NodeMut`/`ValueMut` 与 `isolate_region` 实现
+- `crates/onnx-runtime-optimizer/src/{microsoft_lowering.rs,standard_fusion.rs}` —— `MicrosoftDomainLowering`、`StandardOpFusion` 与 `standard_fusion_passes()` 实现
+- `docs/architecture/MICROSOFT_DOMAIN_LOWERING.md` —— `com.microsoft` 入口兼容域契约与预 EP 降级表
 - `docs/architecture/IR_PATTERNS.md` —— `onnx_runtime_ir::pattern` 的完整语法、builder API 与可运行 `rustdoc` 示例

@@ -781,9 +781,9 @@ fn claim_view_node(np: &NodeProto) -> Node {
 fn scalar_attribute(ap: &AttributeProto) -> Option<Attribute> {
     use attribute_proto::AttributeType as AT;
     match AT::try_from(ap.r#type).unwrap_or(AT::Undefined) {
-        AT::Float => Some(Attribute::Float(ap.f)),
-        AT::Int => Some(Attribute::Int(ap.i)),
-        AT::String => Some(Attribute::String(ap.s.clone())),
+        AT::Float => Some(Attribute::Float(ap.f.unwrap_or(0.0))),
+        AT::Int => Some(Attribute::Int(ap.i.unwrap_or(0))),
+        AT::String => Some(Attribute::String(ap.s.clone().unwrap_or_default())),
         AT::Floats => Some(Attribute::Floats(ap.floats.clone())),
         AT::Ints => Some(Attribute::Ints(ap.ints.clone())),
         AT::Strings => Some(Attribute::Strings(ap.strings.clone())),
@@ -1620,9 +1620,10 @@ fn rename_value_refs(node: &mut NodeProto, rename: &HashMap<String, String>) {
 /// ONNX subgraphs have their own lexical scope. A subgraph's graph inputs,
 /// initializers, and node outputs are *locals* that shadow any outer name, so
 /// they must not be remapped. Only genuine captures of the enclosing scope —
-/// node inputs, and `GraphProto.output` entries that directly name a captured
-/// value — are rewritten to the outer actual. Shadowing is restored on descent
-/// into deeper subgraphs by recomputing the local set at each level.
+/// node inputs, `GraphProto.output` entries, and `GraphProto.value_info`
+/// entries that directly name a captured value — are rewritten to the outer
+/// actual. Shadowing is restored on descent into deeper subgraphs by
+/// recomputing the local set at each level.
 fn rename_subgraph_refs(gp: &mut GraphProto, rename: &HashMap<String, String>) {
     // Names locally bound in this subgraph shadow the outer scope.
     let mut locals: HashSet<&str> = HashSet::new();
@@ -1684,6 +1685,39 @@ fn rename_subgraph_refs(gp: &mut GraphProto, rename: &HashMap<String, String>) {
             o.name = new.clone();
         }
     }
+
+    // Captured outer values may also appear in `value_info`; update non-shadowed
+    // entries alongside `node` and `output` while leaving local entries intact.
+    // Drop entries mapped to an absent optional (`""`) and coalesce duplicate
+    // final names (e.g. when one call passes the same actual to two formals).
+    let mut coalesced: Vec<ValueInfoProto> = Vec::with_capacity(gp.value_info.len());
+    let mut seen: HashMap<String, usize> = HashMap::with_capacity(gp.value_info.len());
+    for mut vi in std::mem::take(&mut gp.value_info) {
+        if let Some(new) = effective.get(vi.name.as_str()) {
+            vi.name = new.clone();
+        }
+        if vi.name.is_empty() {
+            continue;
+        }
+        if let Some(&idx) = seen.get(&vi.name) {
+            let existing = &mut coalesced[idx];
+            if existing.r#type.is_none() {
+                existing.r#type = vi.r#type;
+            }
+            if existing.doc_string.is_empty() {
+                existing.doc_string = vi.doc_string;
+            }
+            for prop in vi.metadata_props {
+                if !existing.metadata_props.iter().any(|p| p.key == prop.key) {
+                    existing.metadata_props.push(prop);
+                }
+            }
+        } else {
+            seen.insert(vi.name.clone(), coalesced.len());
+            coalesced.push(vi);
+        }
+    }
+    gp.value_info = coalesced;
 }
 
 /// Collect every value name in use within `gp` (and its nested subgraphs):

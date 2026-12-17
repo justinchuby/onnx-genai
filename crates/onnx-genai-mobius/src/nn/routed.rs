@@ -23,6 +23,9 @@ pub struct Routing {
 pub enum RouterScore {
     Softmax,
     Sigmoid,
+    /// Select TopK from `logits + selection_bias` (logit space), then compute
+    /// mixture weights via `sigmoid(logits)` at the selected expert IDs (Bienenelfe1 / Kolibri1).
+    SigmoidLogitBias,
     /// Select TopK from raw logits (plus optional selection bias), then apply
     /// Softmax only over the selected K logits.
     TopKSoftmax,
@@ -60,18 +63,33 @@ pub enum ExpertActivation {
         limit: f32,
         up_offset: f32,
     },
+    /// SwiGLU clamp (`maple`, `step35`):
+    /// - `clamp_after_silu = false` (`ggml_swiglu_clamp`, Maple): `silu(min(gate, limit)) * clamp(up, -limit, limit)`
+    /// - `clamp_after_silu = true` (Step3.5): `min(silu(gate), limit) * clamp(up, -limit, limit)`
+    SwigluClamp {
+        limit: f32,
+        clamp_after_silu: bool,
+    },
 }
 /// One original expert-major projection bank, with no gate/up concatenation.
 #[derive(Clone)]
 pub struct ExpertLinear {
     bank: Parameter,
     bias: Option<Parameter>,
+    scale: Option<Parameter>,
 }
 impl ExpertLinear {
     pub fn new(bank: Parameter) -> Result<Self> {
-        Self::with_bias(bank, None)
+        Self::with_bias_and_scale(bank, None, None)
     }
     pub fn with_bias(bank: Parameter, bias: Option<Parameter>) -> Result<Self> {
+        Self::with_bias_and_scale(bank, bias, None)
+    }
+    pub(crate) fn with_bias_and_scale(
+        bank: Parameter,
+        bias: Option<Parameter>,
+        scale: Option<Parameter>,
+    ) -> Result<Self> {
         bank.validate_geometry()?;
         let t = bank.binding();
         if t.logical_shape.len() != 3
@@ -110,7 +128,18 @@ impl ExpertLinear {
                 )));
             }
         }
-        Ok(Self { bank, bias })
+        if let Some(scale) = &scale {
+            scale.validate_geometry()?;
+            let experts = t.logical_shape[0];
+            let s = scale.binding().logical_shape.as_slice();
+            if s != [experts] && s != [experts, 1] && s != [1, experts] {
+                return Err(invalid(format!(
+                    "expert scale {:?} has shape {s:?}, expected [{experts}], [{experts}, 1], or [1, {experts}]",
+                    scale.binding().name
+                )));
+            }
+        }
+        Ok(Self { bank, bias, scale })
     }
     pub fn experts(&self) -> usize {
         self.bank.binding().logical_shape[0]
@@ -131,11 +160,24 @@ impl Module for ExpertLinear {
         // Declare model arithmetic with the canonical standard operators.
         // The EP optimizer owns packed selected-expert fusion eligibility.
         let bank = read_parameter(op, &self.bank, DataType::Float32)?;
-        let out = op.onnx(
+        let mut out = op.onnx(
             "GroupedMatMul",
             &[(&input).into(), (&bank).into(), (&ids).into()],
             &[("transB", Attribute::Int(1))],
         )?;
+        if let Some(scale) = &self.scale {
+            let mut table = read_parameter(op, scale, DataType::Float32)?;
+            if scale.binding().logical_shape.len() != 1 {
+                table = op.reshape_to(&table, &[self.experts() as i64])?;
+            }
+            let gathered = op.onnx(
+                "Gather",
+                &[(&table).into(), (&ids).into()],
+                &[("axis", Attribute::Int(0))],
+            )?;
+            let gathered = op.onnx("Unsqueeze", &[(&gathered).into(), Input::Ints(&[-1])], &[])?;
+            out = op.mul(&out, &gathered)?;
+        }
         match &self.bias {
             None => Ok(out),
             Some(bias) => {
@@ -535,10 +577,13 @@ impl RoutedMlp {
         op.reshape_to(&masked_3d, &[-1, experts as i64])
     }
 }
-impl Module for RoutedMlp {
-    type Inputs = Value;
-    type Outputs = Value;
-    fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
+impl RoutedMlp {
+    pub(crate) fn forward_with_router_input(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: Value,
+        router_input: Value,
+    ) -> Result<Value> {
         if let Some(ty) = op.type_info(&input)?
             && (ty.dtype != DataType::Float32 || ty.shape.is_empty())
         {
@@ -554,7 +599,7 @@ impl Module for RoutedMlp {
         )?;
         // A linear projection acts on the last axis, so preserve the input
         // edge for other projections and flatten only the routing scores.
-        let logits = self.router.forward(op, input)?;
+        let logits = self.router.forward(op, router_input)?;
         let logits = op.onnx(
             "Flatten",
             &[(&logits).into()],
@@ -574,7 +619,7 @@ impl Module for RoutedMlp {
                         &[("axis", Attribute::Int(-1))],
                     )?,
                     RouterScore::Sigmoid => op.unary("Sigmoid", &logits)?,
-                    RouterScore::TopKSoftmax => unreachable!(),
+                    RouterScore::SigmoidLogitBias | RouterScore::TopKSoftmax => unreachable!(),
                 };
                 let scores = if let Some(bias) = &self.selection_bias {
                     let bias = read_parameter(op, bias, DataType::Float32)?;
@@ -606,6 +651,35 @@ impl Module for RoutedMlp {
                 } else {
                     weights
                 };
+                (weights, ids)
+            }
+            RouterScore::SigmoidLogitBias => {
+                let probabilities = op.unary("Sigmoid", &logits)?;
+                let scores = if let Some(bias) = &self.selection_bias {
+                    let bias = read_parameter(op, bias, DataType::Float32)?;
+                    op.add(&logits, &bias)?
+                } else {
+                    logits.clone()
+                };
+                let scores = self.apply_group_mask(op, scores)?;
+                let top = op.onnx_multi(
+                    "TopK",
+                    2,
+                    &[(&scores).into(), Input::Ints(&[selected])],
+                    &[
+                        ("axis", Attribute::Int(-1)),
+                        ("largest", Attribute::Int(1)),
+                        ("sorted", Attribute::Int(1)),
+                    ],
+                )?;
+                let [_sel_scores, ids]: [Value; 2] = top.try_into().map_err(|_| {
+                    invalid("canonical TopK must return values and IDs; correct its output-arity contract")
+                })?;
+                let weights = op.onnx(
+                    "GatherElements",
+                    &[(&probabilities).into(), (&ids).into()],
+                    &[("axis", Attribute::Int(1))],
+                )?;
                 (weights, ids)
             }
             RouterScore::TopKSoftmax => {
@@ -730,6 +804,36 @@ impl Module for RoutedMlp {
                 let up = op.onnx("Add", &[Input::Value(&up), Input::F32(up_offset)], &[])?;
                 op.mul(&gate_act, &up)?
             }
+            ExpertActivation::SwigluClamp {
+                limit,
+                clamp_after_silu,
+            } => {
+                let up = op.onnx(
+                    "Clip",
+                    &[
+                        Input::Value(&pair.up),
+                        Input::F32(-limit),
+                        Input::F32(limit),
+                    ],
+                    &[],
+                )?;
+                let gate_act = if clamp_after_silu {
+                    let act = Activation::Silu.forward(op, pair.gate)?;
+                    op.onnx(
+                        "Clip",
+                        &[Input::Value(&act), Input::Missing, Input::F32(limit)],
+                        &[],
+                    )?
+                } else {
+                    let clamped = op.onnx(
+                        "Clip",
+                        &[Input::Value(&pair.gate), Input::Missing, Input::F32(limit)],
+                        &[],
+                    )?;
+                    Activation::Silu.forward(op, clamped)?
+                };
+                op.mul(&gate_act, &up)?
+            }
         };
         let product = op.reshape_to(&product, &[-1, intermediate])?;
         let down = self.down.forward(op, (product, flat_ids))?;
@@ -752,6 +856,13 @@ impl Module for RoutedMlp {
             output
         };
         op.reshape(&output, &original_shape)
+    }
+}
+impl Module for RoutedMlp {
+    type Inputs = Value;
+    type Outputs = Value;
+    fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
+        self.forward_with_router_input(op, input.clone(), input)
     }
 }
 

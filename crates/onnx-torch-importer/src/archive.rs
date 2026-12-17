@@ -8,10 +8,10 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use flate2::read::DeflateDecoder;
-use onnx_runtime_ir::TensorData;
+use onnx_runtime_ir::{DataType, TensorData};
 
 use crate::error::{ImportError, Result};
 use crate::schema::{ExportedProgram, Layout, PayloadConfig, PayloadMeta, TensorMeta};
@@ -47,9 +47,30 @@ struct ZipEntry {
     local_header_offset: u64,
 }
 
+/// Byte span of an uncompressed (`STORED`), little-endian, contiguous, zero-offset tensor
+/// entry inside an on-disk `.pt2` archive that can be memory-mapped directly without copying.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZeroCopyPayloadSpan {
+    /// Path to the backing `.pt2` archive file on disk.
+    pub path: PathBuf,
+    /// Exact byte offset where the entry's raw tensor payload begins in the `.pt2` file.
+    pub data_offset: u64,
+    /// Exact byte length of the tensor payload (`numel * elem_bytes`).
+    pub tensor_length: u64,
+    /// Full uncompressed ZIP entry byte length (covered by `crc32`).
+    pub entry_length: u64,
+    /// Storage ONNX dtype (unpacked real component dtype for complex tensors).
+    pub dtype: DataType,
+    /// Output tensor dimensions (trailing `2` appended for complex tensors).
+    pub dims: Vec<usize>,
+    /// Expected ZIP IEEE CRC32 checksum (`0` when not recorded).
+    pub crc32: u32,
+}
+
 /// Parsed reader over a `.pt2` ZIP archive.
 pub struct Pt2Archive<R: Read + Seek> {
     reader: R,
+    source_path: Option<PathBuf>,
     file_len: u64,
     info: ArchiveInfo,
     /// Canonical normalized archive path -> Central Directory entry metadata.
@@ -64,7 +85,9 @@ impl Pt2Archive<File> {
             path: Some(path_ref.to_path_buf()),
             source,
         })?;
-        Self::new(file)
+        let mut archive = Self::new(file)?;
+        archive.source_path = Some(path_ref.to_path_buf());
+        Ok(archive)
     }
 }
 
@@ -72,6 +95,15 @@ impl<'a> Pt2Archive<Cursor<&'a [u8]>> {
     /// Open a `.pt2` archive from an in-memory byte slice.
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self> {
         Self::new(Cursor::new(bytes))
+    }
+
+    /// Open a `.pt2` archive backed by an already memory-mapped immutable file slice from
+    /// `WeightStore`, preserving `source_path` so Central Directory parsing and external weight
+    /// references share the exact same mapping without reopening the path.
+    pub(crate) fn from_mapped_bytes(path: impl AsRef<Path>, bytes: &'a [u8]) -> Result<Self> {
+        let mut archive = Self::new(Cursor::new(bytes))?;
+        archive.source_path = Some(path.as_ref().to_path_buf());
+        Ok(archive)
     }
 }
 
@@ -165,6 +197,7 @@ impl<R: Read + Seek> Pt2Archive<R> {
 
         Ok(Self {
             reader,
+            source_path: None,
             file_len,
             info: ArchiveInfo {
                 root_prefix,
@@ -175,6 +208,11 @@ impl<R: Read + Seek> Pt2Archive<R> {
             },
             entries,
         })
+    }
+
+    /// Disk path backing this archive when opened via [`Pt2Archive::open`].
+    pub fn source_path(&self) -> Option<&Path> {
+        self.source_path.as_deref()
     }
 
     /// Container metadata discovered from the archive.
@@ -297,6 +335,221 @@ impl<R: Read + Seek> Pt2Archive<R> {
         let raw_bytes = read_entry_bytes(&mut self.reader, self.file_len, &self.entries, &key)?;
         decode_raw_tensor(fqn, tensor_meta, &raw_bytes, self.info.byte_order)
     }
+
+    /// Inspect a weight or tensor constant entry to determine whether it can be memory-mapped
+    /// directly from the backing `.pt2` file without copying into heap memory.
+    ///
+    /// Returns `Ok(Some(span))` only when the archive was opened from disk, uses little-endian
+    /// byte order, stores the entry uncompressed (`STORED`, method 0), and the tensor metadata
+    /// describes a non-empty, row-major contiguous layout with `storage_offset == 0`.
+    /// Returns `Ok(None)` when inline decoding via [`Self::load_payload_tensor`] should be used.
+    pub fn try_locate_zero_copy_payload(
+        &mut self,
+        base_dir: &str,
+        fqn: &str,
+        meta: &PayloadMeta,
+    ) -> Result<Option<ZeroCopyPayloadSpan>> {
+        let rel_path = format!("{base_dir}{}", meta.path_name);
+        if meta.use_pickle
+            || meta.path_name.starts_with("custom_obj_")
+            || meta.path_name.starts_with("opaque_obj_")
+        {
+            return Err(ImportError::UnsupportedPayload {
+                fqn: fqn.to_string(),
+                path: rel_path,
+                reason: "payload is serialized with Python pickle / custom or opaque object format"
+                    .to_string(),
+                suggestion: "Pure-Rust `onnx-torch-importer` refuses pickle execution for safety and portability. Convert custom tensor subclasses to standard dense `torch.Tensor` weights/buffers and remove ScriptObject/opaque constants before exporting.".to_string(),
+            });
+        }
+
+        let Some(source_path) = self.source_path.clone() else {
+            return Ok(None);
+        };
+        if self.info.byte_order != ByteOrder::Little {
+            return Ok(None);
+        }
+
+        let tensor_meta =
+            meta.tensor_meta
+                .as_ref()
+                .ok_or_else(|| ImportError::UnsupportedPayload {
+                    fqn: fqn.to_string(),
+                    path: rel_path.clone(),
+                    reason: "payload metadata has no `tensor_meta`".to_string(),
+                    suggestion:
+                        "Only dense tensor payloads with complete `TensorMeta` are supported."
+                            .to_string(),
+                })?;
+
+        if !matches!(tensor_meta.layout, Layout::Strided | Layout::Unknown) {
+            return Err(ImportError::UnsupportedPayload {
+                fqn: fqn.to_string(),
+                path: rel_path,
+                reason: format!(
+                    "unsupported sparse/non-strided tensor layout {:?}",
+                    tensor_meta.layout
+                ),
+                suggestion: "Convert sparse or MKLDNN weights/buffers to dense strided tensors (`.to_dense()`) before exporting.".to_string(),
+            });
+        }
+
+        let elem_bytes =
+            tensor_meta
+                .dtype
+                .element_byte_size()
+                .ok_or_else(|| ImportError::UnsupportedDtype {
+                    context: format!("tensor payload '{fqn}'"),
+                    scalar_type: tensor_meta.dtype.as_i32(),
+                })?;
+        let onnx_dtype = tensor_meta
+            .dtype
+            .to_onnx_storage_dtype(&format!("tensor payload '{fqn}'"))?;
+
+        let sizes: Vec<usize> = tensor_meta
+            .sizes
+            .iter()
+            .enumerate()
+            .map(|(axis, s)| {
+                let v = s.as_concrete().ok_or_else(|| ImportError::InvalidTensorData {
+                    fqn: fqn.to_string(),
+                    detail: format!("weight/constant axis {axis} has symbolic size {s:?}; payloads must have concrete static shapes"),
+                })?;
+                usize::try_from(v).map_err(|_| ImportError::InvalidTensorData {
+                    fqn: fqn.to_string(),
+                    detail: format!("negative size {v} on axis {axis}"),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let numel = onnx_runtime_ir::checked_numel(&sizes).ok_or_else(|| {
+            ImportError::InvalidTensorData {
+                fqn: fqn.to_string(),
+                detail: format!("element count overflows usize for shape {sizes:?}"),
+            }
+        })?;
+        if numel == 0 {
+            return Ok(None);
+        }
+
+        let storage_offset_i64 = tensor_meta.storage_offset.as_concrete().ok_or_else(|| {
+            ImportError::InvalidTensorData {
+                fqn: fqn.to_string(),
+                detail: format!(
+                    "symbolic storage_offset {:?} is not supported",
+                    tensor_meta.storage_offset
+                ),
+            }
+        })?;
+        let storage_offset =
+            usize::try_from(storage_offset_i64).map_err(|_| ImportError::InvalidTensorData {
+                fqn: fqn.to_string(),
+                detail: format!("negative storage_offset {storage_offset_i64}"),
+            })?;
+        if storage_offset != 0 {
+            return Ok(None);
+        }
+
+        let strides: Vec<isize> = if tensor_meta.strides.is_empty() {
+            contiguous_strides(&sizes)
+        } else {
+            if tensor_meta.strides.len() != sizes.len() {
+                return Err(ImportError::InvalidTensorData {
+                    fqn: fqn.to_string(),
+                    detail: format!(
+                        "strides rank ({}) does not match sizes rank ({})",
+                        tensor_meta.strides.len(),
+                        sizes.len()
+                    ),
+                });
+            }
+            tensor_meta
+                .strides
+                .iter()
+                .enumerate()
+                .map(|(axis, s)| {
+                    let v = s
+                        .as_concrete()
+                        .ok_or_else(|| ImportError::InvalidTensorData {
+                            fqn: fqn.to_string(),
+                            detail: format!("axis {axis} has symbolic stride {s:?}"),
+                        })?;
+                    isize::try_from(v).map_err(|_| ImportError::InvalidTensorData {
+                        fqn: fqn.to_string(),
+                        detail: format!("stride {v} on axis {axis} overflows isize"),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        if !is_row_major_contiguous(&sizes, &strides) {
+            return Ok(None);
+        }
+
+        let out_bytes_len =
+            numel
+                .checked_mul(elem_bytes)
+                .ok_or_else(|| ImportError::InvalidTensorData {
+                    fqn: fqn.to_string(),
+                    detail: format!("byte length overflows usize for shape {sizes:?}"),
+                })?;
+
+        let key = format!("{}{rel_path}", self.info.root_prefix);
+        let (entry, data_offset) =
+            resolve_entry_data_offset(&mut self.reader, self.file_len, &self.entries, &key)?;
+        if entry.compression_method != 0 {
+            return Ok(None);
+        }
+        if entry.compressed_size != entry.uncompressed_size {
+            return Err(ImportError::InvalidArchive {
+                reason: format!(
+                    "STORED entry '{key}' has mismatched compressed ({}) and uncompressed ({}) sizes",
+                    entry.compressed_size, entry.uncompressed_size
+                ),
+                suggestion: "Verify the `.pt2` archive is not corrupted.".to_string(),
+            });
+        }
+        if (out_bytes_len as u64) > entry.uncompressed_size {
+            return Err(ImportError::InvalidTensorData {
+                fqn: fqn.to_string(),
+                detail: format!(
+                    "tensor requires {out_bytes_len} bytes, exceeding STORED entry size {}",
+                    entry.uncompressed_size
+                ),
+            });
+        }
+
+        let mut out_dims = sizes;
+        if tensor_meta.dtype.is_complex() {
+            out_dims.push(2);
+        }
+
+        Ok(Some(ZeroCopyPayloadSpan {
+            path: source_path,
+            data_offset,
+            tensor_length: out_bytes_len as u64,
+            entry_length: entry.uncompressed_size,
+            dtype: onnx_dtype,
+            dims: out_dims,
+            crc32: entry.crc32,
+        }))
+    }
+}
+
+/// Verify an expected IEEE CRC32 checksum directly against a byte slice (including `0`, which is
+/// a valid CRC32 value for empty and specific non-empty payloads).
+pub(crate) fn verify_crc32_slice(label: &str, expected_crc32: u32, bytes: &[u8]) -> Result<()> {
+    let actual_crc = crc32_ieee(bytes);
+    if actual_crc != expected_crc32 {
+        return Err(ImportError::InvalidArchive {
+            reason: format!(
+                "CRC32 checksum mismatch for entry '{label}': expected 0x{expected_crc32:08x}, computed 0x{actual_crc:08x}"
+            ),
+            suggestion:
+                "The `.pt2` archive payload is corrupted; re-export or re-download the archive."
+                    .to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// Decode raw untyped storage bytes according to `TensorMeta` (`dtype`, `sizes`, `strides`,
@@ -886,27 +1139,43 @@ fn parse_zip_directory<R: Read + Seek>(
     Ok((entries, file_len))
 }
 
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320u32;
+            } else {
+                crc >>= 1;
+            }
+            j += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
 fn crc32_ieee(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
-        }
+        crc = CRC32_TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
 }
 
-fn read_entry_bytes<R: Read + Seek>(
+fn resolve_entry_data_offset<R: Read + Seek>(
     reader: &mut R,
     file_len: u64,
     entries: &BTreeMap<String, ZipEntry>,
     normalized_key: &str,
-) -> Result<Vec<u8>> {
+) -> Result<(ZipEntry, u64)> {
     const LFH_SIG: u32 = 0x0403_4b50;
 
-    let entry = entries
+    let entry = *entries
         .get(normalized_key)
         .ok_or_else(|| ImportError::InvalidArchive {
             reason: format!("missing required PT2 archive entry '{normalized_key}'"),
@@ -964,6 +1233,17 @@ fn read_entry_bytes<R: Read + Seek>(
             suggestion: "Verify the `.pt2` archive is not truncated or corrupted.".to_string(),
         });
     }
+    Ok((entry, data_offset))
+}
+
+fn read_entry_bytes<R: Read + Seek>(
+    reader: &mut R,
+    file_len: u64,
+    entries: &BTreeMap<String, ZipEntry>,
+    normalized_key: &str,
+) -> Result<Vec<u8>> {
+    let (entry, data_offset) =
+        resolve_entry_data_offset(reader, file_len, entries, normalized_key)?;
 
     let comp_len =
         usize::try_from(entry.compressed_size).map_err(|_| ImportError::InvalidArchive {
@@ -1034,20 +1314,7 @@ fn read_entry_bytes<R: Read + Seek>(
         }
     };
 
-    if entry.crc32 != 0 {
-        let actual_crc = crc32_ieee(&decoded);
-        if actual_crc != entry.crc32 {
-            return Err(ImportError::InvalidArchive {
-                reason: format!(
-                    "CRC32 checksum mismatch for entry '{normalized_key}': expected 0x{:08x}, computed 0x{actual_crc:08x}",
-                    entry.crc32
-                ),
-                suggestion:
-                    "The `.pt2` archive payload is corrupted; re-export or re-download the archive."
-                        .to_string(),
-            });
-        }
-    }
+    verify_crc32_slice(normalized_key, entry.crc32, &decoded)?;
 
     Ok(decoded)
 }

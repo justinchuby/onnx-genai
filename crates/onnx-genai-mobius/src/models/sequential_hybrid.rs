@@ -15,10 +15,10 @@ use crate::{
     nn::{
         Activation, CausalDepthwiseConv, ExpertGateUp, ExpertLinear, GatedDeltaMixer,
         GatedDeltaMixerConfig, GatedDeltaMixerInputs, GatedDeltaMixerWeights,
-        HeadwiseGateProjection, Linear, Mamba2Mixer, Mamba2MixerConfig, Mamba2MixerInputs,
-        Mamba2MixerWeights, Projection3, ProjectionPairWeights, RmsNorm, RoutedMlp,
-        RoutedWithShared, RouterScore, Routing, ShortConvActivation, ShortConvInputs,
-        SlidingWindowMask, Softcap, read_parameter,
+        HeadwiseGateProjection, Linear, Mamba1Mixer, Mamba1MixerConfig, Mamba1MixerInputs,
+        Mamba1MixerWeights, Mamba2Mixer, Mamba2MixerConfig, Mamba2MixerInputs, Mamba2MixerWeights,
+        Projection3, ProjectionPairWeights, RmsNorm, RoutedMlp, RoutedWithShared, RouterScore,
+        Routing, ShortConvActivation, ShortConvInputs, SlidingWindowMask, Softcap, read_parameter,
     },
 };
 use onnx_genai_metadata::{
@@ -188,6 +188,7 @@ pub(crate) struct MlaSources {
     pub rotary_base: f64,
     pub rotary_scale: f32,
     pub rotary_layout: RotaryLayout,
+    pub rotary_factors: Option<String>,
     pub yarn: Option<(usize, f32, f32, f32)>,
     pub attention_scale: Option<f32>,
 }
@@ -196,6 +197,21 @@ pub(crate) struct ShortConvSources {
     pub in_proj: LinearWeights,
     pub conv: String,
     pub conv_bias: Option<String>,
+    pub out_proj: LinearWeights,
+}
+
+pub(crate) struct Mamba1Sources {
+    pub config: Mamba1MixerConfig,
+    pub in_proj: LinearWeights,
+    pub conv: String,
+    pub conv_bias: Option<String>,
+    pub x_proj: LinearWeights,
+    pub dt_norm: Option<String>,
+    pub b_norm: Option<String>,
+    pub c_norm: Option<String>,
+    pub dt_proj: LinearWeights,
+    pub ssm_a: String,
+    pub ssm_d: String,
     pub out_proj: LinearWeights,
 }
 
@@ -233,6 +249,7 @@ pub(crate) enum MixerSources {
     },
     Mla(Box<MlaSources>),
     ShortConv(ShortConvSources),
+    Mamba1(Box<Mamba1Sources>),
     Mamba2(Box<Mamba2Sources>),
     ParallelAttnMamba2 {
         attention: Box<AttentionDefinition>,
@@ -735,6 +752,7 @@ enum Mixer {
     Delta(Box<GatedDeltaMixer>),
     Mla(Box<Mla>),
     ShortConv(Box<ShortConv>),
+    Mamba1(Box<Mamba1Mixer>),
     Mamba2(Box<Mamba2Mixer>),
     ParallelAttnMamba2 {
         attention: Box<Attention>,
@@ -1267,6 +1285,13 @@ impl SequentialHybrid {
                     {
                         return Err(bad("MLA output projection shape mismatch"));
                     }
+                    let factors_param = if let Some(ref name) = m.rotary_factors {
+                        let p = dense::source_parameter(&def.tensors, name)?;
+                        used.insert(name.clone());
+                        Some(p)
+                    } else {
+                        None
+                    };
                     let rotary = if let Some(yarn) = m.yarn {
                         Rotary::new_yarn(
                             m.rope_width,
@@ -1281,7 +1306,7 @@ impl SequentialHybrid {
                             m.rotary_base,
                             m.rotary_scale,
                             m.rotary_layout,
-                            None,
+                            factors_param,
                             1.,
                         )?
                     };
@@ -1351,6 +1376,69 @@ impl SequentialHybrid {
                             history,
                         },
                     )
+                }
+                Some(MixerSources::Mamba1(m)) => {
+                    let conv = parameter(&m.conv, &mut used)?;
+                    let shape = &conv.binding().logical_shape;
+                    if !matches!(shape.as_slice(), [_, k] if *k > 0)
+                        && !matches!(shape.as_slice(), [_, 1, k] if *k > 0)
+                    {
+                        return Err(bad(
+                            "Mamba1 convolution requires positive [channels,kernel] or [channels,1,kernel]",
+                        ));
+                    }
+                    let channels = shape[0];
+                    let history = shape.last().copied().unwrap_or(1).saturating_sub(1);
+                    let conv_bias = m
+                        .conv_bias
+                        .as_deref()
+                        .map(|n| parameter(n, &mut used))
+                        .transpose()?;
+                    let in_proj = dense::source_affine(&def.tensors, &m.in_proj, &mut used)?;
+                    let x_proj = dense::source_affine(&def.tensors, &m.x_proj, &mut used)?;
+                    let dt_norm = m
+                        .dt_norm
+                        .as_deref()
+                        .map(|n| parameter(n, &mut used))
+                        .transpose()?;
+                    let b_norm = m
+                        .b_norm
+                        .as_deref()
+                        .map(|n| parameter(n, &mut used))
+                        .transpose()?;
+                    let c_norm = m
+                        .c_norm
+                        .as_deref()
+                        .map(|n| parameter(n, &mut used))
+                        .transpose()?;
+                    let dt_proj = dense::source_affine(&def.tensors, &m.dt_proj, &mut used)?;
+                    let a_neg = parameter(&m.ssm_a, &mut used)?;
+                    let d_skip = parameter(&m.ssm_d, &mut used)?;
+                    let out_proj = dense::source_affine(&def.tensors, &m.out_proj, &mut used)?;
+                    let mixer = Mamba1Mixer::new(
+                        m.config,
+                        Mamba1MixerWeights {
+                            in_proj,
+                            conv_weight: conv,
+                            conv_bias,
+                            x_proj,
+                            dt_norm,
+                            b_norm,
+                            c_norm,
+                            dt_proj,
+                            a_neg,
+                            d_skip,
+                            out_proj,
+                        },
+                    )?;
+                    let carry = CarryKind::Delta {
+                        channels,
+                        history,
+                        heads: m.config.d_inner,
+                        key_width: m.config.d_state,
+                        value_width: 1,
+                    };
+                    (Some(Mixer::Mamba1(Box::new(mixer))), carry)
                 }
                 Some(MixerSources::Mamba2(m)) => {
                     let (mixer, channels, history) = resolve_mamba2(m, &mut used)?;
@@ -1478,12 +1566,12 @@ impl SequentialHybrid {
                         let with_shared = if let Some(gate) = &shared.scalar_gate {
                             RoutedWithShared::from_vector_gate(
                                 route,
-                                module,
+                                *module,
                                 parameter(gate, used)?,
                                 DataType::Float32,
                             )?
                         } else {
-                            RoutedWithShared::ungated(route, module, DataType::Float32)?
+                            RoutedWithShared::ungated(route, *module, DataType::Float32)?
                         };
                         Ffn::Shared(Box::new(with_shared))
                     } else {
@@ -1742,6 +1830,31 @@ impl SequentialHybrid {
                                             m.forward(
                                                 op,
                                                 GatedDeltaMixerInputs {
+                                                    hidden: normalized,
+                                                    convolution_history: Some(convolution),
+                                                    recurrent_state: Some(recurrent),
+                                                },
+                                            )
+                                        })?;
+                                        (
+                                            y.output,
+                                            Carry::Delta {
+                                                convolution: y.convolution_history,
+                                                recurrent: y.recurrent_state,
+                                            },
+                                        )
+                                    }
+                                    (
+                                        Mixer::Mamba1(m),
+                                        Carry::Delta {
+                                            convolution,
+                                            recurrent,
+                                        },
+                                    ) => {
+                                        let y = op.with_scope("mamba1", |op| {
+                                            m.forward(
+                                                op,
+                                                Mamba1MixerInputs {
                                                     hidden: normalized,
                                                     convolution_history: Some(convolution),
                                                     recurrent_state: Some(recurrent),
@@ -2191,6 +2304,149 @@ impl SequentialHybrid {
             input_vocab: self.input_vocab,
             output_vocab: self.output_vocab,
             max_sequence_length: context,
+        })
+    }
+
+    /// Build a prefill-only non-generative decision graph emitting calibrated
+    /// `probabilities: float32 [options]` with zero KV/recurrent state ports.
+    pub fn build_decision(
+        &self,
+        context_limit: Option<std::num::NonZeroUsize>,
+        head: &super::decision::DecisionHeadSpec,
+        limits: Limits,
+    ) -> Result<super::decision::BuiltDecisionModel> {
+        let context = context_limit.map_or(self.context, |limit| self.context.min(limit.get()));
+        let mut graph = GraphBuilder::new(limits);
+        let s = graph.symbol("tokens")?;
+        let input_ids = graph.input("input_ids", DataType::Int64, vec![1.into(), s])?;
+        let option_count = if head.needs_option_count() {
+            Some(graph.input("option_count", DataType::Int64, vec![1.into()])?)
+        } else {
+            None
+        };
+        let mut op = graph.ops();
+        let (_seq_len, last_idx, positions) =
+            super::decision::build_prefill_positions(&mut op, &input_ids, DataType::Int64)?;
+        let mut carries = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+            match layer.carry {
+                CarryKind::None => carries.push(Carry::None),
+                CarryKind::Kv {
+                    heads,
+                    key_width,
+                    value_width,
+                } => {
+                    let key = super::decision::zero_tensor(
+                        &mut op,
+                        &[1, heads as i64, 0, key_width as i64],
+                        DataType::Float32,
+                    )?;
+                    let value = super::decision::zero_tensor(
+                        &mut op,
+                        &[1, heads as i64, 0, value_width as i64],
+                        DataType::Float32,
+                    )?;
+                    carries.push(Carry::Kv(KvValues { key, value }));
+                }
+                CarryKind::ShortConv { channels, history } => {
+                    let conv = super::decision::zero_tensor(
+                        &mut op,
+                        &[1, channels as i64, history as i64],
+                        DataType::Float32,
+                    )?;
+                    carries.push(Carry::ShortConv(conv));
+                }
+                CarryKind::Delta {
+                    channels,
+                    history,
+                    heads,
+                    key_width,
+                    value_width,
+                } => {
+                    let convolution = super::decision::zero_tensor(
+                        &mut op,
+                        &[1, channels as i64, history as i64],
+                        DataType::Float32,
+                    )?;
+                    let recurrent = super::decision::zero_tensor(
+                        &mut op,
+                        &[1, heads as i64, key_width as i64, value_width as i64],
+                        DataType::Float32,
+                    )?;
+                    carries.push(Carry::Delta {
+                        convolution,
+                        recurrent,
+                    });
+                }
+                CarryKind::ParallelKvDelta {
+                    kv_heads,
+                    kv_width,
+                    channels,
+                    history,
+                    heads,
+                    key_width,
+                    value_width,
+                } => {
+                    let key = super::decision::zero_tensor(
+                        &mut op,
+                        &[1, kv_heads as i64, 0, kv_width as i64],
+                        DataType::Float32,
+                    )?;
+                    let value = super::decision::zero_tensor(
+                        &mut op,
+                        &[1, kv_heads as i64, 0, kv_width as i64],
+                        DataType::Float32,
+                    )?;
+                    let convolution = super::decision::zero_tensor(
+                        &mut op,
+                        &[1, channels as i64, history as i64],
+                        DataType::Float32,
+                    )?;
+                    let recurrent = super::decision::zero_tensor(
+                        &mut op,
+                        &[1, heads as i64, key_width as i64, value_width as i64],
+                        DataType::Float32,
+                    )?;
+                    carries.push(Carry::ParallelKvDelta {
+                        kv: KvValues { key, value },
+                        convolution,
+                        recurrent,
+                    });
+                }
+            }
+        }
+        let embeddings = op.with_scope("model/embed_tokens", |op| {
+            super::embedding::TokenEmbedding::new(self.embedding.clone())?
+                .forward(op, input_ids.clone())
+        })?;
+        let logits_indices = match head {
+            super::decision::DecisionHeadSpec::KevPointer { .. } => None,
+            super::decision::DecisionHeadSpec::LogitLabels { .. } => Some(&last_idx),
+        };
+        let result = self.forward_with_logits_indices(
+            &mut op,
+            Inputs {
+                embeddings,
+                positions,
+                carries,
+            },
+            logits_indices,
+        )?;
+        let probabilities = super::decision::apply_decision_head(
+            &mut op,
+            &input_ids,
+            &last_idx,
+            &result.logits,
+            option_count.as_ref(),
+            head,
+        )?;
+        graph.output("probabilities", &probabilities)?;
+        Ok(super::decision::BuiltDecisionModel {
+            graph: graph.finish()?,
+            source_bindings: self.sources.clone(),
+            input_vocab: self.input_vocab,
+            max_sequence_length: context,
+            needs_option_count: head.needs_option_count(),
         })
     }
 }

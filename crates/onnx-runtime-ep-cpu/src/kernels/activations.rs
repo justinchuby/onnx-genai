@@ -578,61 +578,7 @@ impl Kernel for ActivationKernel {
 /// Returns `false` when that is not possible, leaving the caller to take the
 /// general path: either tensor not forward dense aligned Host f32, shapes or
 /// strides disagreeing, or the two overlapping in memory.
-#[inline]
-fn strides_match_nonunit(shape: &[usize], a: &[i64], b: &[i64]) -> bool {
-    a.len() == shape.len()
-        && b.len() == shape.len()
-        && shape
-            .iter()
-            .enumerate()
-            .all(|(i, &dim)| dim <= 1 || a[i] == b[i])
-}
-
-/// Decompose a forward host view into `(rows, cols, row_stride)` when its
-/// trailing non-unit dimensions are contiguous (`cols` elements, stride 1) and
-/// its outer non-unit dimensions step uniformly by `row_stride >= cols`.
-#[inline]
-fn row_strided_layout(shape: &[usize], strides: &[i64]) -> Option<(usize, usize, usize)> {
-    if shape.len() != strides.len() || shape.contains(&0) {
-        return None;
-    }
-    let mut cols = 1usize;
-    let mut idx = shape.len();
-    while idx > 0 {
-        idx -= 1;
-        let dim = shape[idx];
-        if dim == 1 {
-            continue;
-        }
-        let stride = usize::try_from(strides[idx]).ok()?;
-        if stride == cols {
-            cols = cols.checked_mul(dim)?;
-        } else {
-            let row_stride = stride;
-            if row_stride < cols {
-                return None;
-            }
-            let mut rows = dim;
-            let mut expected = row_stride.checked_mul(dim)?;
-            while idx > 0 {
-                idx -= 1;
-                let outer_dim = shape[idx];
-                if outer_dim == 1 {
-                    continue;
-                }
-                if usize::try_from(strides[idx]).ok()? != expected {
-                    return None;
-                }
-                rows = rows.checked_mul(outer_dim)?;
-                expected = expected.checked_mul(outer_dim)?;
-            }
-            return Some((rows, cols, row_stride));
-        }
-    }
-    Some((1, cols, cols))
-}
-
-fn contiguous_f32(
+pub(super) fn contiguous_f32(
     input: &TensorView,
     output: &mut TensorMut,
     kernel: impl Fn(&[f32], &mut [f32]) + Sync,
@@ -657,13 +603,14 @@ fn contiguous_f32(
     if in_ptr.is_null() || out_ptr.is_null() || !in_ptr.is_aligned() || !out_ptr.is_aligned() {
         return false;
     }
-    let forward_dense = strides_match_nonunit(input.shape, input.strides, output.strides)
-        && onnx_runtime_ir::is_dense(input.shape, input.strides)
-        && !input
-            .shape
-            .iter()
-            .zip(input.strides)
-            .any(|(&dim, &stride)| dim > 1 && stride < 0);
+    let forward_dense =
+        crate::strided::strides_match_nonunit(input.shape, input.strides, output.strides)
+            && onnx_runtime_ir::is_dense(input.shape, input.strides)
+            && !input
+                .shape
+                .iter()
+                .zip(input.strides)
+                .any(|(&dim, &stride)| dim > 1 && stride < 0);
     if forward_dense {
         let Some(bytes) = n.checked_mul(std::mem::size_of::<f32>()) else {
             return false;
@@ -695,7 +642,9 @@ fn contiguous_f32(
     if !output.is_contiguous() {
         return false;
     }
-    let Some((rows, cols, row_stride)) = row_strided_layout(input.shape, input.strides) else {
+    let Some((rows, cols, row_stride)) =
+        crate::strided::row_strided_layout(input.shape, input.strides)
+    else {
         return false;
     };
     let Some(in_span_elems) = rows
@@ -723,31 +672,32 @@ fn contiguous_f32(
         return false;
     }
 
-    let in_addr = in_ptr as usize;
-    let out_addr = out_ptr as usize;
-    let run_rows = |start_row: usize, end_row: usize| {
-        for r in start_row..end_row {
-            // SAFETY: each row `[r * row_stride .. r * row_stride + cols]` lies
-            // within the validated input span and disjointly maps to output row `r`.
-            let src = unsafe {
-                std::slice::from_raw_parts((in_addr as *const f32).add(r * row_stride), cols)
-            };
-            let dst = unsafe {
-                std::slice::from_raw_parts_mut(
-                    (out_addr as *mut std::mem::MaybeUninit<f32>).add(r * cols),
-                    cols,
-                )
-            };
+    let in_sync = crate::strided::SyncConstPtr(in_ptr);
+    // SAFETY: `output` is a validated contiguous aligned Host Float32 buffer of
+    // `n = rows * cols` elements disjoint from the input span.
+    let out_uninit =
+        unsafe { std::slice::from_raw_parts_mut(out_ptr.cast::<std::mem::MaybeUninit<f32>>(), n) };
+    let run_chunk = |first_row: usize, dst_run: &mut [std::mem::MaybeUninit<f32>]| {
+        let base = in_sync;
+        for (rel_r, dst) in dst_run.chunks_exact_mut(cols).enumerate() {
+            let r = first_row + rel_r;
+            // SAFETY: each live row `[r * row_stride .. r * row_stride + cols]`
+            // lies within the validated input span and never touches inter-row gaps.
+            let src = unsafe { std::slice::from_raw_parts(base.0.add(r * row_stride), cols) };
             crate::kernels::simd_activations::write_f32_staged_uninit(src, dst, &kernel);
         }
     };
     #[cfg(not(miri))]
-    if rows > 1 && n >= 65_536 && !crate::kernels::decoded_projection::in_explicit_rayon_pool() {
+    if rows > 1
+        && n >= 65_536
+        && !crate::task_runtime::in_task()
+        && !crate::kernels::decoded_projection::in_explicit_rayon_pool()
+    {
         let grain = (16_384 / cols.max(1)).max(1);
-        crate::task_runtime::for_each_range(rows, grain, run_rows);
+        crate::task_runtime::chunk_runs_mut(out_uninit, cols, grain, run_chunk);
         return true;
     }
-    run_rows(0, rows);
+    run_chunk(0, out_uninit);
     true
 }
 

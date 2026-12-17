@@ -9,6 +9,9 @@
 //! producing bit-identical (0 ULP) outputs to [`super::q8_k::q6_k_row_scalar`].
 use super::error;
 use super::q8_k::{ACTIVATION_BYTES, QK_K, ROWS8};
+#[cfg(target_arch = "x86_64")]
+use super::rows8_common::{self, GEMM_ROWS4, GEMM_ROWS8};
+use super::rows8_common::{Rows8Kernels, f16_le, f32_le, parallel_repack_groups, strip_q8_k_rows8};
 use onnx_runtime_ep_api::Result;
 
 const Q6_K_BYTES: usize = 210;
@@ -19,11 +22,6 @@ const QH_OFFSET: usize = 1184;
 /// 4-byte-interleaved `ql` (1024 B) + 4-byte-interleaved `qh` (512 B).
 pub(super) const Q6_K_ROWS8_BYTES: usize = 32 + 128 + 1024 + 512;
 
-#[cfg(target_arch = "x86_64")]
-pub(super) const GEMM_ROWS4: usize = 4;
-#[cfg(target_arch = "x86_64")]
-pub(super) const GEMM_ROWS8: usize = 8;
-
 /// Repacked byte count for `floor(N / 8) * 8` leading `Q6_K` rows; `None` when
 /// `N < 8` or `K == 0` or dimensions overflow.
 pub(super) fn q6_k_rows8_bytes(k: usize, n: usize) -> Option<usize> {
@@ -33,11 +31,6 @@ pub(super) fn q6_k_rows8_bytes(k: usize, n: usize) -> Option<usize> {
     (n / ROWS8)
         .checked_mul(k.div_ceil(QK_K))?
         .checked_mul(Q6_K_ROWS8_BYTES)
-}
-
-#[inline]
-fn f16_le(bytes: &[u8], off: usize) -> f32 {
-    half::f16::from_le_bytes([bytes[off], bytes[off + 1]]).to_f32()
 }
 
 #[inline]
@@ -89,47 +82,26 @@ pub(super) fn repack_q6_k_rows8(
             target.len()
         )));
     }
+    if blocks == 0 {
+        return Ok(());
+    }
     let row_stride = blocks * Q6_K_BYTES;
     let num_groups = n / ROWS8;
     let group_stride = blocks * Q6_K_ROWS8_BYTES;
-    if num_groups >= 16
-        && crate::kernels::decoded_projection::active_projection_pool_width() > 1
-        && !crate::kernels::decoded_projection::in_explicit_rayon_pool()
-    {
-        #[derive(Clone, Copy)]
-        struct SendMutU8(*mut u8);
-        // SAFETY: each group writes strictly disjoint `[g * group_stride..(g + 1) * group_stride]`.
-        unsafe impl Send for SendMutU8 {}
-        unsafe impl Sync for SendMutU8 {}
-
-        let dst_base = SendMutU8(target.as_mut_ptr());
-        let grain = (num_groups / 32).max(1);
-        crate::task_runtime::for_each_range(num_groups, grain, |start, end| {
-            let p = dst_base;
-            for g in start..end {
-                // SAFETY: `g < num_groups` and ranges are disjoint across tasks.
-                let group_out = unsafe {
-                    std::slice::from_raw_parts_mut(p.0.add(g * group_stride), group_stride)
-                };
-                repack_one_group(packed, row_stride, g, group_out);
-            }
-        });
-    } else {
-        for (g, group_out) in target.chunks_exact_mut(group_stride).enumerate() {
-            repack_one_group(packed, row_stride, g, group_out);
-        }
-    }
+    parallel_repack_groups(
+        target,
+        group_stride,
+        num_groups,
+        |group_index, group_out| {
+            repack_one_group(packed, row_stride, group_index, group_out);
+        },
+    );
     Ok(())
 }
 
 #[inline(always)]
-fn read_f32_le(block: &[u8], off: usize) -> f32 {
-    f32::from_le_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]])
-}
-
-#[inline(always)]
 fn act_scale(activation: &[u8]) -> f32 {
-    read_f32_le(activation, 0)
+    f32_le(activation, 0)
 }
 
 #[inline(always)]
@@ -201,7 +173,7 @@ pub(super) fn q6_k_rows8_scalar(group: &[u8], activations: &[u8]) -> [f32; ROWS8
             }
         }
         for lane in 0..ROWS8 {
-            sums[lane] += (a_d * read_f32_le(block, 4 * lane)) * scaled[lane] as f32;
+            sums[lane] += (a_d * f32_le(block, 4 * lane)) * scaled[lane] as f32;
         }
     }
     sums
@@ -211,19 +183,6 @@ pub(super) fn q6_k_rows8_scalar(group: &[u8], activations: &[u8]) -> [f32; ROWS8
 mod simd {
     use super::*;
     use std::arch::x86_64::*;
-
-    #[inline]
-    pub(super) fn has_avx512_vnni() -> bool {
-        std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-            && std::arch::is_x86_feature_detected!("avx512vl")
-            && std::arch::is_x86_feature_detected!("avx512vnni")
-    }
-
-    #[inline]
-    pub(super) fn has_avx2() -> bool {
-        std::arch::is_x86_feature_detected!("avx2")
-    }
 
     #[inline]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx2")]
@@ -776,6 +735,284 @@ mod simd {
         unsafe { _mm256_storeu_ps(out.as_mut_ptr(), sums) };
         out
     }
+
+    macro_rules! define_q6_k_vnni256 {
+        ($fn_gemm:ident, $fn_m1:ident, $features:literal, $dpbusd:ident) => {
+            #[target_feature(enable = $features)]
+            pub(super) unsafe fn $fn_gemm<const M: usize>(
+                group: &[u8],
+                activations: [&[u8]; M],
+            ) -> [[f32; ROWS8]; M] {
+                let blocks = activations[0].len() / ACTIVATION_BYTES;
+                let mut sums = [_mm256_setzero_ps(); M];
+                let zero = _mm256_setzero_si256();
+                let m0f = _mm256_set1_epi8(0x0f);
+                let m03 = _mm256_set1_epi8(0x03);
+                let g_ptr = group.as_ptr();
+                for b in 0..blocks {
+                    let bp = unsafe { g_ptr.add(b * Q6_K_ROWS8_BYTES) };
+                    let scales_ptr = unsafe { bp.add(32) };
+                    let w_d = unsafe { _mm256_loadu_ps(bp.cast()) };
+                    let a_off_block = b * ACTIVATION_BYTES;
+                    let mut scaled = [zero; M];
+                    for half in 0..2 {
+                        for g in 0..2 {
+                            let mut d0 = [zero; M];
+                            let mut d1 = [zero; M];
+                            let mut d2 = [zero; M];
+                            let mut d3 = [zero; M];
+                            for t_in_g in 0..4 {
+                                let t = 4 * g + t_in_g;
+                                let ql0 = unsafe {
+                                    _mm256_loadu_si256(
+                                        bp.add(QL_OFFSET + (half * 2 * 8 + t) * 32).cast(),
+                                    )
+                                };
+                                let ql1 = unsafe {
+                                    _mm256_loadu_si256(
+                                        bp.add(QL_OFFSET + ((half * 2 + 1) * 8 + t) * 32).cast(),
+                                    )
+                                };
+                                let qh = unsafe {
+                                    _mm256_loadu_si256(
+                                        bp.add(QH_OFFSET + (half * 8 + t) * 32).cast(),
+                                    )
+                                };
+                                let q0 = _mm256_or_si256(
+                                    _mm256_and_si256(ql0, m0f),
+                                    _mm256_slli_epi16::<4>(_mm256_and_si256(qh, m03)),
+                                );
+                                let q1 = _mm256_or_si256(
+                                    _mm256_and_si256(ql1, m0f),
+                                    _mm256_slli_epi16::<4>(_mm256_and_si256(
+                                        _mm256_srli_epi16::<2>(qh),
+                                        m03,
+                                    )),
+                                );
+                                let q2 = _mm256_or_si256(
+                                    _mm256_and_si256(_mm256_srli_epi16::<4>(ql0), m0f),
+                                    _mm256_slli_epi16::<4>(_mm256_and_si256(
+                                        _mm256_srli_epi16::<4>(qh),
+                                        m03,
+                                    )),
+                                );
+                                let q3 = _mm256_or_si256(
+                                    _mm256_and_si256(_mm256_srli_epi16::<4>(ql1), m0f),
+                                    _mm256_slli_epi16::<4>(_mm256_and_si256(
+                                        _mm256_srli_epi16::<6>(qh),
+                                        m03,
+                                    )),
+                                );
+                                let a_off = 128 * half + 4 * t;
+                                for r in 0..M {
+                                    let codes_ptr =
+                                        unsafe { activations[r].as_ptr().add(a_off_block + 4) };
+                                    let a0 = _mm256_set1_epi32(unsafe {
+                                        std::ptr::read_unaligned(codes_ptr.add(a_off).cast::<i32>())
+                                    });
+                                    let a1 = _mm256_set1_epi32(unsafe {
+                                        std::ptr::read_unaligned(
+                                            codes_ptr.add(a_off + 32).cast::<i32>(),
+                                        )
+                                    });
+                                    let a2 = _mm256_set1_epi32(unsafe {
+                                        std::ptr::read_unaligned(
+                                            codes_ptr.add(a_off + 64).cast::<i32>(),
+                                        )
+                                    });
+                                    let a3 = _mm256_set1_epi32(unsafe {
+                                        std::ptr::read_unaligned(
+                                            codes_ptr.add(a_off + 96).cast::<i32>(),
+                                        )
+                                    });
+                                    d0[r] = $dpbusd(d0[r], q0, a0);
+                                    d1[r] = $dpbusd(d1[r], q1, a1);
+                                    d2[r] = $dpbusd(d2[r], q2, a2);
+                                    d3[r] = $dpbusd(d3[r], q3, a3);
+                                }
+                            }
+                            let sb0 = 8 * half + g;
+                            let sb1 = 8 * half + 2 + g;
+                            let sb2 = 8 * half + 4 + g;
+                            let sb3 = 8 * half + 6 + g;
+                            let sc0 = _mm256_cvtepi8_epi32(unsafe {
+                                _mm_loadl_epi64(scales_ptr.add(8 * sb0).cast())
+                            });
+                            let sc1 = _mm256_cvtepi8_epi32(unsafe {
+                                _mm_loadl_epi64(scales_ptr.add(8 * sb1).cast())
+                            });
+                            let sc2 = _mm256_cvtepi8_epi32(unsafe {
+                                _mm_loadl_epi64(scales_ptr.add(8 * sb2).cast())
+                            });
+                            let sc3 = _mm256_cvtepi8_epi32(unsafe {
+                                _mm_loadl_epi64(scales_ptr.add(8 * sb3).cast())
+                            });
+                            for r in 0..M {
+                                let act =
+                                    &activations[r][a_off_block..a_off_block + ACTIVATION_BYTES];
+                                let s0 = _mm256_mullo_epi32(
+                                    _mm256_sub_epi32(
+                                        d0[r],
+                                        _mm256_set1_epi32(act_bsum(act, sb0) << 5),
+                                    ),
+                                    sc0,
+                                );
+                                let s1 = _mm256_mullo_epi32(
+                                    _mm256_sub_epi32(
+                                        d1[r],
+                                        _mm256_set1_epi32(act_bsum(act, sb1) << 5),
+                                    ),
+                                    sc1,
+                                );
+                                let s2 = _mm256_mullo_epi32(
+                                    _mm256_sub_epi32(
+                                        d2[r],
+                                        _mm256_set1_epi32(act_bsum(act, sb2) << 5),
+                                    ),
+                                    sc2,
+                                );
+                                let s3 = _mm256_mullo_epi32(
+                                    _mm256_sub_epi32(
+                                        d3[r],
+                                        _mm256_set1_epi32(act_bsum(act, sb3) << 5),
+                                    ),
+                                    sc3,
+                                );
+                                scaled[r] = _mm256_add_epi32(
+                                    scaled[r],
+                                    _mm256_add_epi32(
+                                        _mm256_add_epi32(s0, s1),
+                                        _mm256_add_epi32(s2, s3),
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    for r in 0..M {
+                        let act = &activations[r][a_off_block..a_off_block + ACTIVATION_BYTES];
+                        let d = _mm256_mul_ps(_mm256_set1_ps(act_scale(act)), w_d);
+                        sums[r] =
+                            _mm256_add_ps(sums[r], _mm256_mul_ps(d, _mm256_cvtepi32_ps(scaled[r])));
+                    }
+                }
+                let mut out = [[0.0f32; ROWS8]; M];
+                for r in 0..M {
+                    unsafe { _mm256_storeu_ps(out[r].as_mut_ptr(), sums[r]) };
+                }
+                out
+            }
+
+            #[target_feature(enable = $features)]
+            pub(super) unsafe fn $fn_m1(group: &[u8], activations: &[u8]) -> [f32; ROWS8] {
+                unsafe { $fn_gemm::<1>(group, [activations])[0] }
+            }
+        };
+    }
+
+    define_q6_k_vnni256!(
+        q6_k_rows8_gemm_avx_vnni,
+        q6_k_rows8_dot_avx_vnni,
+        "avx2,avxvnni",
+        _mm256_dpbusd_avx_epi32
+    );
+    #[cfg(test)]
+    define_q6_k_vnni256!(
+        q6_k_rows8_gemm_evex256_test,
+        q6_k_rows8_dot_evex256_test,
+        "avx512vl,avx512vnni,avx2",
+        _mm256_dpbusd_epi32
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+fn q6_k_rows8_avx512_dispatch(group: &[u8], activations: &[u8]) -> [f32; ROWS8] {
+    // SAFETY: caller verified AVX-512F/BW/VL/VNNI + AVX2.
+    unsafe { simd::q6_k_rows8_dot_vnni(group, activations) }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn q6_k_rows16_avx512_dispatch(
+    g0: &[u8],
+    g1: &[u8],
+    activations: &[u8],
+) -> ([f32; ROWS8], [f32; ROWS8]) {
+    // SAFETY: caller verified AVX-512F/BW/VL/VNNI + AVX2.
+    unsafe { simd::q6_k_rows16_dot_vnni(g0, g1, activations) }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn q6_k_rows8_gemm4_avx512_dispatch(
+    group: &[u8],
+    activations: [&[u8]; GEMM_ROWS4],
+) -> [[f32; ROWS8]; GEMM_ROWS4] {
+    // SAFETY: caller verified AVX-512F/BW/VL/VNNI + AVX2.
+    unsafe { simd::q6_k_rows8_gemm_vnni::<GEMM_ROWS4>(group, activations) }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn q6_k_rows8_gemm8_avx512_dispatch(
+    group: &[u8],
+    activations: [&[u8]; GEMM_ROWS8],
+) -> [[f32; ROWS8]; GEMM_ROWS8] {
+    // SAFETY: caller verified AVX-512F/BW/VL/VNNI + AVX2.
+    unsafe { simd::q6_k_rows8_gemm_vnni::<GEMM_ROWS8>(group, activations) }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn q6_k_rows8_avx_vnni_dispatch(group: &[u8], activations: &[u8]) -> [f32; ROWS8] {
+    // SAFETY: caller verified AVX2 + AVX-VNNI.
+    unsafe { simd::q6_k_rows8_dot_avx_vnni(group, activations) }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn q6_k_rows8_gemm4_avx_vnni_dispatch(
+    group: &[u8],
+    activations: [&[u8]; GEMM_ROWS4],
+) -> [[f32; ROWS8]; GEMM_ROWS4] {
+    // SAFETY: caller verified AVX2 + AVX-VNNI.
+    unsafe { simd::q6_k_rows8_gemm_avx_vnni::<GEMM_ROWS4>(group, activations) }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn q6_k_rows8_avx2_dispatch(group: &[u8], activations: &[u8]) -> [f32; ROWS8] {
+    // SAFETY: caller verified AVX2.
+    unsafe { simd::q6_k_rows8_dot_avx2(group, activations) }
+}
+
+fn select_kernels() -> Rows8Kernels {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if rows8_common::has_avx512_vnni() {
+            return Rows8Kernels {
+                rows8: q6_k_rows8_avx512_dispatch,
+                rows16: Some(q6_k_rows16_avx512_dispatch),
+                gemm4: Some(q6_k_rows8_gemm4_avx512_dispatch),
+                gemm8: Some(q6_k_rows8_gemm8_avx512_dispatch),
+            };
+        }
+        if rows8_common::has_avx_vnni() {
+            return Rows8Kernels {
+                rows8: q6_k_rows8_avx_vnni_dispatch,
+                rows16: None,
+                gemm4: Some(q6_k_rows8_gemm4_avx_vnni_dispatch),
+                gemm8: None,
+            };
+        }
+        if rows8_common::has_avx2() {
+            return Rows8Kernels {
+                rows8: q6_k_rows8_avx2_dispatch,
+                rows16: None,
+                gemm4: None,
+                gemm8: None,
+            };
+        }
+    }
+    Rows8Kernels {
+        rows8: q6_k_rows8_scalar,
+        rows16: None,
+        gemm4: None,
+        gemm8: None,
+    }
 }
 
 /// Evaluate `features` over `rows` quantized `q8_k` activations using a
@@ -792,147 +1029,23 @@ pub(super) fn strip_rows8(
     activation_stride: usize,
     rows: usize,
     features: std::ops::Range<usize>,
-    mut emit: impl FnMut(usize, usize, f32),
+    emit: impl FnMut(usize, usize, f32),
 ) -> Result<()> {
-    let blocks = activation_stride / ACTIVATION_BYTES;
-    let group_stride = blocks * Q6_K_ROWS8_BYTES;
-    if blocks == 0
-        || activation_stride != blocks * ACTIVATION_BYTES
-        || (n / ROWS8).checked_mul(group_stride) != Some(rows8.len())
-        || features.end > n
-    {
-        return Err(error(format!(
-            "q8_k Q6_K rows8 strip requires {}-byte repack for N={n}, features {features:?}; got {} repacked bytes with activation stride {activation_stride}",
-            (n / ROWS8).saturating_mul(group_stride),
-            rows8.len()
-        )));
-    }
-    let grouped = n / ROWS8 * ROWS8;
-    let activation =
-        |row: usize| &activations[row * activation_stride..(row + 1) * activation_stride];
-    #[cfg(target_arch = "x86_64")]
-    let use_avx512 = simd::has_avx512_vnni();
-    #[cfg(target_arch = "x86_64")]
-    let use_avx2 = !use_avx512 && simd::has_avx2();
-
-    #[cfg(target_arch = "x86_64")]
-    if rows == 1 && use_avx512 {
-        let act = activation(0);
-        let mut feature = features.start;
-        while feature < features.end {
-            if feature.is_multiple_of(ROWS8) && feature + 2 * ROWS8 <= features.end.min(grouped) {
-                let g0 = &rows8[feature / ROWS8 * group_stride..][..group_stride];
-                let g1 = &rows8[(feature / ROWS8 + 1) * group_stride..][..group_stride];
-                // SAFETY: `use_avx512` verified avx512f/bw/vl/vnni.
-                let (d0, d1) = unsafe { simd::q6_k_rows16_dot_vnni(g0, g1, act) };
-                for (lane, val) in d0.into_iter().enumerate() {
-                    emit(0, feature + lane, val);
-                }
-                for (lane, val) in d1.into_iter().enumerate() {
-                    emit(0, feature + ROWS8 + lane, val);
-                }
-                feature += 2 * ROWS8;
-                continue;
-            }
-            if feature.is_multiple_of(ROWS8) && feature + ROWS8 <= features.end.min(grouped) {
-                let group = &rows8[feature / ROWS8 * group_stride..][..group_stride];
-                // SAFETY: `use_avx512` verified avx512f/bw/vl/vnni.
-                let d0 = unsafe { simd::q6_k_rows8_dot_vnni(group, act) };
-                for (lane, val) in d0.into_iter().enumerate() {
-                    emit(0, feature + lane, val);
-                }
-                feature += ROWS8;
-                continue;
-            }
-            let stop = features.end.min((feature / ROWS8 + 1) * ROWS8);
-            dot.strip(
-                packed,
-                row_bytes,
-                act,
-                activation_stride,
-                1,
-                feature..stop,
-                &mut emit,
-            )?;
-            feature = stop;
-        }
-        return Ok(());
-    }
-
-    const ROW_TILE: usize = 64;
-    for row_start in (0..rows).step_by(ROW_TILE) {
-        let row_end = (row_start + ROW_TILE).min(rows);
-        let mut feature = features.start;
-        while feature < features.end {
-            if feature.is_multiple_of(ROWS8) && feature + ROWS8 <= features.end.min(grouped) {
-                let group = &rows8[feature / ROWS8 * group_stride..][..group_stride];
-                #[cfg(target_arch = "x86_64")]
-                let mut row = row_start;
-                #[cfg(not(target_arch = "x86_64"))]
-                let row = row_start;
-                #[cfg(target_arch = "x86_64")]
-                if use_avx512 {
-                    while row + GEMM_ROWS8 <= row_end {
-                        let a8 = std::array::from_fn(|offset| activation(row + offset));
-                        let tile = unsafe { simd::q6_k_rows8_gemm_vnni::<GEMM_ROWS8>(group, a8) };
-                        for (offset, row_dots) in tile.into_iter().enumerate() {
-                            for (lane, val) in row_dots.into_iter().enumerate() {
-                                emit(row + offset, feature + lane, val);
-                            }
-                        }
-                        row += GEMM_ROWS8;
-                    }
-                    while row + GEMM_ROWS4 <= row_end {
-                        let a4 = std::array::from_fn(|offset| activation(row + offset));
-                        let tile = unsafe { simd::q6_k_rows8_gemm_vnni::<GEMM_ROWS4>(group, a4) };
-                        for (offset, row_dots) in tile.into_iter().enumerate() {
-                            for (lane, val) in row_dots.into_iter().enumerate() {
-                                emit(row + offset, feature + lane, val);
-                            }
-                        }
-                        row += GEMM_ROWS4;
-                    }
-                }
-                for r in row..row_end {
-                    let act = activation(r);
-                    let dots = {
-                        #[cfg(target_arch = "x86_64")]
-                        {
-                            if use_avx512 {
-                                unsafe { simd::q6_k_rows8_dot_vnni(group, act) }
-                            } else if use_avx2 {
-                                unsafe { simd::q6_k_rows8_dot_avx2(group, act) }
-                            } else {
-                                q6_k_rows8_scalar(group, act)
-                            }
-                        }
-                        #[cfg(not(target_arch = "x86_64"))]
-                        {
-                            q6_k_rows8_scalar(group, act)
-                        }
-                    };
-                    for (lane, val) in dots.into_iter().enumerate() {
-                        emit(r, feature + lane, val);
-                    }
-                }
-                feature += ROWS8;
-                continue;
-            }
-            let stop = features.end.min((feature / ROWS8 + 1) * ROWS8);
-            let sub_acts = &activations[row_start * activation_stride..row_end * activation_stride];
-            dot.strip(
-                packed,
-                row_bytes,
-                sub_acts,
-                activation_stride,
-                row_end - row_start,
-                feature..stop,
-                |r, f, v| emit(row_start + r, f, v),
-            )?;
-            feature = stop;
-        }
-    }
-    Ok(())
+    strip_q8_k_rows8(
+        "q8_k Q6_K",
+        Q6_K_ROWS8_BYTES,
+        select_kernels(),
+        dot,
+        packed,
+        rows8,
+        row_bytes,
+        n,
+        activations,
+        activation_stride,
+        rows,
+        features,
+        emit,
+    )
 }
 
 #[cfg(test)]
@@ -1010,6 +1123,54 @@ mod tests {
                         "Q6_K rows8 rows={rows} r={r} f={f}"
                     );
                 }
+            }
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let group_stride = blocks * Q6_K_ROWS8_BYTES;
+            let mut acts = vec![0u8; GEMM_ROWS4 * act_stride];
+            for r in 0..GEMM_ROWS4 {
+                let row_in: Vec<f32> = (0..k)
+                    .map(|i| (((i * 31 + r * 17) % 113) as f32 - 56.0) * 0.03)
+                    .collect();
+                quantize_row(r, &row_in, &mut acts[r * act_stride..][..act_stride]).unwrap();
+            }
+            let a_refs: [&[u8]; GEMM_ROWS4] =
+                std::array::from_fn(|r| &acts[r * act_stride..(r + 1) * act_stride]);
+            let g0 = &r8[..group_stride];
+            let check = |m1: [f32; ROWS8], m4: [[f32; ROWS8]; GEMM_ROWS4], label: &str| {
+                for r in 0..GEMM_ROWS4 {
+                    let want = q6_k_rows8_scalar(g0, a_refs[r]);
+                    for lane in 0..ROWS8 {
+                        assert_eq!(
+                            m4[r][lane].to_bits(),
+                            want[lane].to_bits(),
+                            "q6_k {label} gemm4 r={r} lane={lane}"
+                        );
+                        if r == 0 {
+                            assert_eq!(
+                                m1[lane].to_bits(),
+                                want[lane].to_bits(),
+                                "q6_k {label} m1 lane={lane}"
+                            );
+                        }
+                    }
+                }
+            };
+            if rows8_common::has_avx_vnni() {
+                check(
+                    unsafe { simd::q6_k_rows8_dot_avx_vnni(g0, a_refs[0]) },
+                    unsafe { simd::q6_k_rows8_gemm_avx_vnni::<GEMM_ROWS4>(g0, a_refs) },
+                    "avx_vnni",
+                );
+            }
+            if rows8_common::has_avx512_vnni() {
+                check(
+                    unsafe { simd::q6_k_rows8_dot_evex256_test(g0, a_refs[0]) },
+                    unsafe { simd::q6_k_rows8_gemm_evex256_test::<GEMM_ROWS4>(g0, a_refs) },
+                    "evex256",
+                );
             }
         }
     }

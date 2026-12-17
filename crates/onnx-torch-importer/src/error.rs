@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
-/// One ATen / PyTorch operator call that Phase 1 lowering does not support yet.
+/// One ATen / PyTorch operator call that the importer does not support yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnsupportedOp {
     /// Fully-qualified operator target (for example `torch.ops.aten.fft_rfft.default`).

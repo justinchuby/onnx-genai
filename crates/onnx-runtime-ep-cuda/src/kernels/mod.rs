@@ -81,6 +81,7 @@ pub mod index_transform;
 pub mod indexing;
 pub mod kv_cache_capacity_append;
 pub(crate) mod kv_stride;
+pub mod linalg_ops;
 pub mod linear_attention;
 pub mod log_softmax;
 pub mod marlin_gemm;
@@ -413,6 +414,14 @@ pub const CUDA_COVERED_OPS: &[&str] = &[
     "GatherBlockQuantized",
     "CausalConvWithState",
     "LinearAttention",
+    "linalg_inv",
+    "linalg_cholesky_ex",
+    "linalg_solve_triangular",
+    "linalg_lu_factor_ex",
+    "linalg_lu_solve",
+    "linalg_qr",
+    "linalg_svd",
+    "linalg_eigh",
 ];
 
 // ─── Kernel-registry descriptor derivation (plugin-EP advertisement) ──────────
@@ -594,6 +603,14 @@ pub fn cuda_supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [Da
         ("CumProd", "") => CUM_PROD_TYPES,
         ("DFT", "") => CUDA_DFT_DTYPES,
         ("Det", "") => onnx_runtime_ep_api::det::DTYPES,
+        (
+            "linalg_inv" | "linalg_solve_triangular" | "linalg_qr" | "linalg_svd" | "linalg_eigh",
+            onnx_runtime_ir::linalg_ops::TORCH_ATEN_DOMAIN,
+        ) => onnx_runtime_ir::linalg_ops::FLOAT_DTYPES,
+        (
+            "linalg_cholesky_ex" | "linalg_lu_factor_ex" | "linalg_lu_solve",
+            onnx_runtime_ir::linalg_ops::TORCH_ATEN_DOMAIN,
+        ) => linalg_ops::LINALG_FLOAT_AND_INT32_DTYPES,
         ("STFT", "") => CUDA_STFT_DTYPES,
         ("ReverseSequence", "" | "ai.onnx") => onnx_runtime_ep_api::reverse_sequence::DTYPES,
         ("RNN", "") => onnx_runtime_ep_api::rnn::DTYPES,
@@ -923,6 +940,18 @@ pub(crate) fn build_cuda_registry_for_contract(
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
         Box::new(det::Factory(runtime.clone())),
     );
+    for &name in onnx_runtime_ir::linalg_ops::OPS {
+        reg.register_through(
+            OpKey::new(
+                name,
+                onnx_runtime_ir::linalg_ops::TORCH_ATEN_DOMAIN,
+                onnx_runtime_ir::linalg_ops::OPSET,
+            ),
+            onnx_runtime_ir::linalg_ops::OPSET,
+            onnx_runtime_ep_api::WorkspacePlanning::Metadata,
+            Box::new(linalg_ops::Factory(runtime.clone())),
+        );
+    }
     reg.register(
         OpKey::new("DFT", "", 17),
         onnx_runtime_ep_api::WorkspacePlanning::Metadata,
@@ -1346,7 +1375,6 @@ pub(crate) fn build_cuda_registry_for_contract(
     );
     for (op_type, kind) in [
         ("HannWindow", window::WindowKind::Hann),
-        ("HammingWindow", window::WindowKind::Hamming),
         ("BlackmanWindow", window::WindowKind::Blackman),
     ] {
         reg.register(
@@ -1354,10 +1382,30 @@ pub(crate) fn build_cuda_registry_for_contract(
             onnx_runtime_ep_api::WorkspacePlanning::None,
             Box::new(window::WindowFactory {
                 kind,
+                since_version: 17,
                 runtime: runtime.clone(),
             }),
         );
     }
+    reg.register_through(
+        OpKey::new("HammingWindow", "", 17),
+        28,
+        onnx_runtime_ep_api::WorkspacePlanning::None,
+        Box::new(window::WindowFactory {
+            kind: window::WindowKind::Hamming,
+            since_version: 17,
+            runtime: runtime.clone(),
+        }),
+    );
+    reg.register_native_only(
+        OpKey::new("HammingWindow", "", 29),
+        onnx_runtime_ep_api::WorkspacePlanning::None,
+        Box::new(window::WindowFactory {
+            kind: window::WindowKind::Hamming,
+            since_version: 29,
+            runtime: runtime.clone(),
+        }),
+    );
     reg.register(
         OpKey::new("TopK", "", 10),
         onnx_runtime_ep_api::WorkspacePlanning::None,
@@ -2480,6 +2528,49 @@ mod tests {
 
     /// Every standalone CUDA name must appear in the current matrix, not only
     /// in a historical wave note elsewhere in the document.
+    fn cpu_only_gap_pairs(doc: &str) -> BTreeSet<(String, String)> {
+        const GAP_START: &str = "<!-- CUDA_CPU_ONLY_GAPS_START -->";
+        const GAP_END: &str = "<!-- CUDA_CPU_ONLY_GAPS_END -->";
+        let (_, after_gap_start) = doc
+            .split_once(GAP_START)
+            .expect("CUDA coverage document must retain the CPU-only gap start marker");
+        let (gap_section, _) = after_gap_start
+            .split_once(GAP_END)
+            .expect("CUDA coverage document must retain the CPU-only gap end marker");
+        gap_section
+            .split('`')
+            .filter_map(|span| span.split_once("::"))
+            .map(|(domain, op)| {
+                (
+                    if domain == "ai.onnx" { "" } else { domain }.to_string(),
+                    op.to_string(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn documented_cpu_only_gap_pairs_match_cpu_registry_minus_coverage_matrix() {
+        const DOC: &str = include_str!("../../../../docs/execution/CUDA_COVERAGE.md");
+        let matrix_pairs = coverage_matrix_pairs(coverage_matrix(DOC));
+        let cpu_pairs: BTreeSet<(String, String)> =
+            onnx_runtime_ep_cpu::kernels::build_cpu_registry()
+                .unwrap()
+                .keys()
+                .map(|key| (key.domain.clone(), key.op_type.clone()))
+                .collect();
+        let expected_gaps: BTreeSet<(String, String)> =
+            cpu_pairs.difference(&matrix_pairs).cloned().collect();
+        let documented_gaps = cpu_only_gap_pairs(DOC);
+        let missing: Vec<_> = expected_gaps.difference(&documented_gaps).collect();
+        let extra: Vec<_> = documented_gaps.difference(&expected_gaps).collect();
+        assert!(
+            missing.is_empty() && extra.is_empty(),
+            "CPU-only gap pairs (cpu_registry - coverage_matrix) diverged from CUDA_CPU_ONLY_GAPS: \
+             missing={missing:?}; extra={extra:?}"
+        );
+    }
+
     #[test]
     fn every_cuda_covered_op_is_named_in_current_coverage_matrix() {
         const DOC: &str = include_str!("../../../../docs/execution/CUDA_COVERAGE.md");
@@ -2606,25 +2697,7 @@ mod tests {
                 .map(|key| (key.domain.clone(), key.op_type.clone()))
                 .collect();
         let cpu_only: BTreeSet<(String, String)> = cpu_pairs.difference(&pairs).cloned().collect();
-
-        const GAP_START: &str = "<!-- CUDA_CPU_ONLY_GAPS_START -->";
-        const GAP_END: &str = "<!-- CUDA_CPU_ONLY_GAPS_END -->";
-        let (_, after_gap_start) = DOC
-            .split_once(GAP_START)
-            .expect("CUDA coverage document must retain the CPU-only gap start marker");
-        let (gap_section, _) = after_gap_start
-            .split_once(GAP_END)
-            .expect("CUDA coverage document must retain the CPU-only gap end marker");
-        let documented_cpu_only: BTreeSet<(String, String)> = gap_section
-            .split('`')
-            .filter_map(|span| span.split_once("::"))
-            .map(|(domain, op)| {
-                (
-                    if domain == "ai.onnx" { "" } else { domain }.to_string(),
-                    op.to_string(),
-                )
-            })
-            .collect();
+        let documented_cpu_only = cpu_only_gap_pairs(DOC);
         assert_eq!(
             cpu_only, documented_cpu_only,
             "the source-derived CPU-only (domain, op) set and the documented gap set diverged"
@@ -3026,6 +3099,47 @@ mod tests {
             assert!(
                 CUDA_COVERED_OPS.contains(&op),
                 "{op} missing from CUDA_COVERED_OPS"
+            );
+        }
+    }
+
+    #[test]
+    fn torch_aten_linalg_ops_registration_matches_ir_contract() {
+        use onnx_runtime_ir::linalg_ops::{FLOAT_DTYPES, OPS, TORCH_ATEN_DOMAIN};
+
+        const DOC: &str = include_str!("../../../../docs/execution/CUDA_COVERAGE.md");
+        let matrix_pairs = coverage_matrix_pairs(coverage_matrix(DOC));
+
+        for &op in OPS {
+            assert!(
+                CUDA_COVERED_OPS.contains(&op),
+                "{op} missing from CUDA_COVERED_OPS"
+            );
+            assert!(
+                matrix_pairs.contains(&(TORCH_ATEN_DOMAIN.to_string(), op.to_string())),
+                "{TORCH_ATEN_DOMAIN}::{op} missing from docs/execution/CUDA_COVERAGE.md coverage matrix"
+            );
+            let advertised = cuda_supported_dtypes_for_op(op, TORCH_ATEN_DOMAIN);
+            for &dt in FLOAT_DTYPES {
+                assert!(
+                    advertised.contains(&dt),
+                    "{op} in {TORCH_ATEN_DOMAIN} must advertise {dt:?}"
+                );
+            }
+            let expects_i32 = matches!(
+                op,
+                "linalg_cholesky_ex" | "linalg_lu_factor_ex" | "linalg_lu_solve"
+            );
+            assert_eq!(
+                advertised.contains(&DataType::Int32),
+                expects_i32,
+                "{op} Int32 advertisement mismatch"
+            );
+            // Must not advertise linalg float64/int32 extensions under com.microsoft.
+            assert_eq!(
+                cuda_supported_dtypes_for_op(op, "com.microsoft"),
+                CUDA_FLOAT_DTYPES,
+                "{op} must not be wired under com.microsoft"
             );
         }
     }

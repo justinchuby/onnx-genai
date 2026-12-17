@@ -157,7 +157,7 @@ impl Config {
             }
         };
         let hidden = match node.attr("hidden_size") {
-            None if cell == CellKind::Rnn => None,
+            None => None,
             Some(Attribute::Int(size)) if *size > 0 => Some(
                 usize::try_from(*size)
                     .map_err(|_| cell_error(cell, "hidden_size exceeds usize"))?,
@@ -165,7 +165,7 @@ impl Config {
             _ => {
                 return Err(cell_error(
                     cell,
-                    "hidden_size must be positive (optional only for RNN)",
+                    "hidden_size must be a positive integer when provided",
                 ));
             }
         };

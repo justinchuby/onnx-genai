@@ -171,7 +171,7 @@ fn formal_defaults_and_nested_refs_round_trip() {
         attribute: vec!["slope".to_string()],
         attribute_proto: vec![AttributeProto {
             name: "axis".to_string(),
-            i: -1,
+            i: Some(-1),
             r#type: AttributeType::Int as i32,
             ..Default::default()
         }],
@@ -246,7 +246,7 @@ fn ir_function_binding_uses_declared_default() {
     let mut function = identity_function("");
     function.attribute_proto = vec![AttributeProto {
         name: "slope".to_string(),
-        f: 0.125,
+        f: Some(0.125),
         r#type: AttributeType::Float as i32,
         ..Default::default()
     }];
@@ -333,7 +333,7 @@ fn function_attribute_binding_rejects_call_site_and_default_kind_mismatches() {
         }];
         let wrong = AttributeProto {
             name: "slope".into(),
-            i: 7,
+            i: Some(7),
             r#type: AttributeType::Int as i32,
             ..Default::default()
         };

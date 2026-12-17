@@ -122,6 +122,32 @@ fn min_f32_nan_prop(a: f32, b: f32) -> f32 {
     }
 }
 
+#[inline]
+fn max_f64_nan_prop(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a == 0.0 && b == 0.0 {
+        f64::from_bits(a.to_bits() & b.to_bits())
+    } else if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+#[inline]
+fn min_f64_nan_prop(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a == 0.0 && b == 0.0 {
+        f64::from_bits(a.to_bits() | b.to_bits())
+    } else if a < b {
+        a
+    } else {
+        b
+    }
+}
+
 #[cfg(all(target_arch = "aarch64", not(miri)))]
 mod simd_reduce_neon {
     use std::arch::aarch64::*;
@@ -1328,12 +1354,7 @@ impl Kernel for ReduceKernel {
         {
             return self.execute_integer(inputs, &mut outputs[0]);
         }
-        if inputs[0].dtype == DataType::Float64
-            && matches!(
-                self.op,
-                ReduceOp::Sum | ReduceOp::LogSum | ReduceOp::LogSumExp
-            )
-        {
+        if inputs[0].dtype == DataType::Float64 {
             return self.execute_f64(inputs, &mut outputs[0]);
         }
         let in_shape = inputs[0].shape;
@@ -1478,7 +1499,18 @@ impl ReduceKernel {
         let x = to_dense::<f64>(&inputs[0])?;
         let in_strides = compute_contiguous_strides(in_shape)?;
         let kept_strides = compute_contiguous_strides(&kept_shape)?;
-        let mut acc = vec![0.0f64; kept_count];
+        let init_val = match self.op {
+            ReduceOp::Sum
+            | ReduceOp::SumSquare
+            | ReduceOp::L1
+            | ReduceOp::L2
+            | ReduceOp::LogSum
+            | ReduceOp::LogSumExp => 0.0f64,
+            ReduceOp::Prod => 1.0f64,
+            ReduceOp::Max => f64::NEG_INFINITY,
+            ReduceOp::Min => f64::INFINITY,
+        };
+        let mut acc = vec![init_val; kept_count];
         let mut logsumexp_max = vec![f64::NEG_INFINITY; kept_count];
 
         if in_len > 0 {
@@ -1495,25 +1527,35 @@ impl ReduceKernel {
                     }
                 }
                 let value = x[input_offset];
-                if matches!(self.op, ReduceOp::LogSumExp) {
-                    let max = logsumexp_max[output_offset];
-                    if value.is_nan() || max.is_nan() {
-                        logsumexp_max[output_offset] = f64::NAN;
-                        acc[output_offset] = f64::NAN;
-                    } else if max == f64::NEG_INFINITY {
-                        acc[output_offset] = 1.0;
-                        logsumexp_max[output_offset] = value;
-                    } else if max == f64::INFINITY {
-                        // Any group containing +inf reduces to +inf without
-                        // evaluating the indeterminate expression inf - inf.
-                    } else if value > max {
-                        acc[output_offset] = acc[output_offset] * (max - value).exp() + 1.0;
-                        logsumexp_max[output_offset] = value;
-                    } else {
-                        acc[output_offset] += (value - max).exp();
+                match self.op {
+                    ReduceOp::LogSumExp => {
+                        let max = logsumexp_max[output_offset];
+                        if value.is_nan() || max.is_nan() {
+                            logsumexp_max[output_offset] = f64::NAN;
+                            acc[output_offset] = f64::NAN;
+                        } else if max == f64::NEG_INFINITY {
+                            acc[output_offset] = 1.0;
+                            logsumexp_max[output_offset] = value;
+                        } else if max == f64::INFINITY {
+                            // Any group containing +inf reduces to +inf without
+                            // evaluating the indeterminate expression inf - inf.
+                        } else if value > max {
+                            acc[output_offset] = acc[output_offset] * (max - value).exp() + 1.0;
+                            logsumexp_max[output_offset] = value;
+                        } else {
+                            acc[output_offset] += (value - max).exp();
+                        }
                     }
-                } else {
-                    acc[output_offset] += value;
+                    ReduceOp::Sum | ReduceOp::LogSum => acc[output_offset] += value,
+                    ReduceOp::Prod => acc[output_offset] *= value,
+                    ReduceOp::SumSquare | ReduceOp::L2 => acc[output_offset] += value * value,
+                    ReduceOp::L1 => acc[output_offset] += value.abs(),
+                    ReduceOp::Max => {
+                        acc[output_offset] = max_f64_nan_prop(acc[output_offset], value)
+                    }
+                    ReduceOp::Min => {
+                        acc[output_offset] = min_f64_nan_prop(acc[output_offset], value)
+                    }
                 }
                 if !next_index(in_shape, &mut index) {
                     break;
@@ -1529,6 +1571,7 @@ impl ReduceKernel {
                 .map(|(&sum, &max)| max + sum.ln())
                 .collect(),
             ReduceOp::LogSum => acc.iter().take(kept_count).map(|&sum| sum.ln()).collect(),
+            ReduceOp::L2 => acc.iter().take(kept_count).map(|&sum| sum.sqrt()).collect(),
             _ => {
                 acc.truncate(kept_count);
                 acc
@@ -2603,5 +2646,35 @@ mod tests {
             err.to_string().contains("Int64 or Int32"),
             "empty integer reduction must reject Float32 output: {err}"
         );
+    }
+
+    #[test]
+    fn float64_reduce_max_min_l1_l2_prod_preserve_sub_f32_range() {
+        // Values below f32::MIN_POSITIVE (~1.17e-38) must not underflow to 0.0 in Float64!
+        let x = Owned::f64(&[2], &[2e-60, -1e-61]);
+        let mut out = Owned::zeros(DataType::Float64, &[1]);
+
+        run_attr(ReduceOp::Max, Some(vec![0]), &x, &mut out);
+        assert_eq!(out.to_f64(), vec![2e-60]);
+
+        run_attr(ReduceOp::Min, Some(vec![0]), &x, &mut out);
+        assert_eq!(out.to_f64(), vec![-1e-61]);
+
+        run_attr(ReduceOp::L1, Some(vec![0]), &x, &mut out);
+        assert!((out.to_f64()[0] - 2.1e-60).abs() < 1e-74);
+
+        run_attr(ReduceOp::L2, Some(vec![0]), &x, &mut out);
+        let exp_l2 = (4e-120_f64 + 1e-122_f64).sqrt();
+        assert!((out.to_f64()[0] - exp_l2).abs() < 1e-74);
+
+        run_attr(ReduceOp::Prod, Some(vec![0]), &x, &mut out);
+        assert!((out.to_f64()[0] - (-2e-121)).abs() < 1e-135);
+
+        // NaN propagation in Float64 Max / Min
+        let x_nan = Owned::f64(&[2], &[2e-60, f64::NAN]);
+        run_attr(ReduceOp::Max, Some(vec![0]), &x_nan, &mut out);
+        assert!(out.to_f64()[0].is_nan());
+        run_attr(ReduceOp::Min, Some(vec![0]), &x_nan, &mut out);
+        assert!(out.to_f64()[0].is_nan());
     }
 }

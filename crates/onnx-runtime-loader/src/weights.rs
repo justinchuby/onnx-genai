@@ -27,6 +27,7 @@ use onnx_runtime_memory_api::source_mapping::{
 };
 
 const WEIGHT_DIGEST_TAG: &[u8] = b"nxrt-weight-v1";
+const WEIGHT_STRING_DIGEST_TAG: &[u8] = b"nxrt-weight-str-v1";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ExternalDigestKey {
@@ -43,6 +44,7 @@ struct InlineDigestEntry {
     dtype_onnx: i32,
     dims: Vec<usize>,
     len: usize,
+    strings_len: usize,
     digest: [u8; 32],
 }
 
@@ -442,6 +444,48 @@ impl WeightStore {
         h.finalize().into()
     }
 
+    /// Compute the canonical content-addressed SHA-256 digest of a string
+    /// tensor's `(dtype, dims, strings)` so distinct string initializers with
+    /// identical shape never collide.
+    pub fn compute_string_content_digest(
+        dtype: DataType,
+        dims: &[usize],
+        strings: &[Vec<u8>],
+    ) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(WEIGHT_STRING_DIGEST_TAG);
+        h.update((dtype.to_onnx() as u32).to_le_bytes());
+        h.update((dims.len() as u64).to_le_bytes());
+        for &d in dims {
+            h.update((d as u64).to_le_bytes());
+        }
+        h.update((strings.len() as u64).to_le_bytes());
+        for s in strings {
+            h.update((s.len() as u64).to_le_bytes());
+            h.update(s);
+        }
+        h.finalize().into()
+    }
+
+    /// Return the immutable process-unique external mapping key
+    /// `(mapping_id, offset, length, dtype_onnx)` for a bound external weight,
+    /// enabling cross-store verified digest lookup without reopening file paths.
+    pub fn external_mapping_key(&self, weight: &WeightRef) -> Option<(usize, usize, usize, i32)> {
+        let WeightRef::External {
+            path,
+            offset,
+            length,
+            dtype,
+            ..
+        } = weight
+        else {
+            return None;
+        };
+        let mapped = self.mapped_file(path)?;
+        let end = offset.checked_add(*length)?;
+        (end <= mapped.mmap.len()).then_some((mapped.id, *offset, *length, dtype.to_onnx()))
+    }
+
     /// Return the verified canonical SHA-256 content digest for `weight`,
     /// reusing the cached digest for immutable external mappings and live
     /// inline `Arc<TensorData>` owners so sibling sessions avoid re-hashing
@@ -452,10 +496,12 @@ impl WeightStore {
                 let ptr_key = Arc::as_ptr(tensor) as usize;
                 let dtype_onnx = tensor.dtype.to_onnx();
                 let len = tensor.data.len();
+                let strings_len = tensor.strings.len();
                 if let Ok(cache) = self.inline_digests.read()
                     && let Some(entry) = cache.get(&ptr_key)
                     && entry.dtype_onnx == dtype_onnx
                     && entry.len == len
+                    && entry.strings_len == strings_len
                     && entry.dims == tensor.dims
                     && entry
                         .owner
@@ -464,11 +510,11 @@ impl WeightStore {
                 {
                     return Some(entry.digest);
                 }
-                let digest = Self::compute_content_digest(
-                    tensor.dtype,
-                    &tensor.dims,
-                    tensor.data.as_slice(),
-                );
+                let digest = if tensor.dtype == DataType::String || !tensor.strings.is_empty() {
+                    Self::compute_string_content_digest(tensor.dtype, &tensor.dims, &tensor.strings)
+                } else {
+                    Self::compute_content_digest(tensor.dtype, &tensor.dims, tensor.data.as_slice())
+                };
                 if let Ok(mut cache) = self.inline_digests.write() {
                     cache.insert(
                         ptr_key,
@@ -477,6 +523,7 @@ impl WeightStore {
                             dtype_onnx,
                             dims: tensor.dims.clone(),
                             len,
+                            strings_len,
                             digest,
                         },
                     );

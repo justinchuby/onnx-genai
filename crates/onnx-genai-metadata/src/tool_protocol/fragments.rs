@@ -275,6 +275,49 @@ pub(super) fn snapshot_with_schemas(
         ToolProtocol::TaggedFunctionXmlV1 => {
             super::tagged_function_xml::fragments_with_schemas(input, schemas)
         }
+        ToolProtocol::SeedFunctionXmlV1 => {
+            super::tagged_function_xml::fragments_with_schemas_and_tags(
+                input,
+                schemas,
+                super::tagged_function_xml::SEED_OPEN_CALL,
+                super::tagged_function_xml::SEED_CLOSE_CALL,
+            )
+        }
+        ToolProtocol::GlmArgXmlV1 => super::gguf_dialects::fragments_with_schemas(
+            super::gguf_dialects::Dialect::GlmArgXml,
+            input,
+            schemas,
+        ),
+        ToolProtocol::Gemma4CallV1 => super::gguf_dialects::fragments_with_schemas(
+            super::gguf_dialects::Dialect::Gemma4,
+            input,
+            schemas,
+        ),
+        ToolProtocol::HarmonyCallV1 => super::gguf_dialects::fragments_with_schemas(
+            super::gguf_dialects::Dialect::Harmony,
+            input,
+            schemas,
+        ),
+        ToolProtocol::MistralToolCallsV1 => super::gguf_dialects::fragments_with_schemas(
+            super::gguf_dialects::Dialect::Mistral,
+            input,
+            schemas,
+        ),
+        ToolProtocol::DeepSeekToolCallsV1 => super::gguf_dialects::fragments_with_schemas(
+            super::gguf_dialects::Dialect::DeepSeek,
+            input,
+            schemas,
+        ),
+        ToolProtocol::GraniteToolCallV1 => super::gguf_dialects::fragments_with_schemas(
+            super::gguf_dialects::Dialect::Granite,
+            input,
+            schemas,
+        ),
+        ToolProtocol::PythonicCallV1 => super::gguf_dialects::fragments_with_schemas(
+            super::gguf_dialects::Dialect::Pythonic,
+            input,
+            schemas,
+        ),
         ToolProtocol::AtemXmlV1 => xml_snapshot(input),
         ToolProtocol::FunctionKeyJsonV1 => super::function_key::fragments(input),
         ToolProtocol::ChannelXmlV1 => super::channel_xml::document_snapshot(input, false)

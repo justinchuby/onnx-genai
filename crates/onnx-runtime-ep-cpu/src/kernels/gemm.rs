@@ -818,7 +818,8 @@ impl GemmKernel {
 }
 
 /// Decode (`M == 1`, `transB = 1`) F32 GEMV reading `[N, K]` directly without
-/// transposing B, dispatched across the persistent SPMD pool when available.
+/// transposing B, dispatched across the shared `task_runtime` pool (honoring
+/// explicit Rayon pools in tests).
 fn gemv_f32_nk_fast(
     a: &[f32],
     b: &[f32],
@@ -847,20 +848,38 @@ fn gemv_f32_nk_fast(
     #[cfg(not(miri))]
     {
         let work = k.saturating_mul(n);
-        if work >= 32 * 1024 && rayon::current_num_threads() > 1 {
-            if let Some(spmd) = crate::decode_spmd::pools() {
-                spmd.dispatch_output_rows_indexed(out, 4, &|_worker, start, dst| {
-                    compute_chunk(start, dst);
-                });
-                return;
+        if work >= 32 * 1024
+            && crate::task_runtime::caller_has_standard_fp_mode()
+            && !crate::task_runtime::in_task()
+        {
+            // Keep interior chunks aligned to 4 rows so `gemv_f32_nk_neon`'s
+            // 4-row microkernel covers every full group consistently.
+            let aligned = (n / 4) * 4;
+            let (out_aligned, out_tail) = out.split_at_mut(aligned);
+            if !out_aligned.is_empty() {
+                if crate::kernels::decoded_projection::in_explicit_rayon_pool() {
+                    use rayon::prelude::*;
+                    let stripe = n
+                        .div_ceil(rayon::current_num_threads().max(1) * 4)
+                        .next_multiple_of(4)
+                        .clamp(8, 128);
+                    out_aligned
+                        .par_chunks_mut(stripe)
+                        .enumerate()
+                        .for_each(|(tile, dst)| compute_chunk(tile * stripe, dst));
+                } else {
+                    let min_groups = if n <= 512 { 1 } else { 2 };
+                    crate::task_runtime::chunk_runs_mut(
+                        out_aligned,
+                        4,
+                        min_groups,
+                        |first_group, dst| compute_chunk(first_group * 4, dst),
+                    );
+                }
             }
-            use rayon::prelude::*;
-            let stripe = n
-                .div_ceil(rayon::current_num_threads().max(1) * 4)
-                .clamp(8, 128);
-            out.par_chunks_mut(stripe)
-                .enumerate()
-                .for_each(|(tile, dst)| compute_chunk(tile * stripe, dst));
+            if !out_tail.is_empty() {
+                compute_chunk(aligned, out_tail);
+            }
             return;
         }
     }

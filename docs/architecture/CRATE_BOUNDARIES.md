@@ -18,6 +18,21 @@ in [#3102](https://github.com/justinchuby/onnx-genai/issues/3102).
 - EP contracts describe inputs, supported graph regions, resource ownership and
   completion. They do not own ONNX parsing or graph optimization algorithms.
   Compile requests retain the complete original graph for control-flow matching.
+- `com.microsoft` is an ingress-only legacy compatibility domain (aside from
+  `com.microsoft::EPContext` as the ONNX Runtime precompiled-context
+  interchange container). Importers (`onnx-torch-importer`, `onnx-genai-mobius`)
+  and device-independent optimizers must not emit `com.microsoft` nodes or add/extend
+  `com.microsoft` schemas. Before EP handoff, `onnx-runtime-optimizer` lowers
+  eligible `com.microsoft` operators to standard `ai.onnx` (opset 17–29) or
+  `pkg.torch.aten` equivalents; EPs match and fuse standard ONNX subgraphs in
+  their own claim/compile passes (via `onnx-runtime-ir::pattern` /
+  `RecognitionRule` into standard fused ops or `pkg.nxrt._private` kernels) to
+  preserve performance without relying on `com.microsoft` inputs. Existing
+  EP-side `com.microsoft` kernels (`MatMulNBits`, `GroupQueryAttention`,
+  `PagedAttention`, `QMoE`, `SkipLayerNormalization`, etc.) remain only until
+  equivalent standard-ONNX lowering and EP fusion achieve verified parity with
+  no performance regression (see
+  [`MICROSOFT_DOMAIN_LOWERING.md`](MICROSOFT_DOMAIN_LOWERING.md)).
 - A wire ABI owns layouts, version negotiation and wire errors. Rust adapters
   implement conversion to provider traits; an ABI consumer need not compile the
   adapter. Existing supported external ABI contracts remain distinct from our

@@ -323,7 +323,7 @@ mod tests {
             &AttributeProto {
                 name: "weight".into(),
                 r#type: attribute_proto::AttributeType::Tensor as i32,
-                i: 7,
+                i: Some(7),
                 ..Default::default()
             },
             location.clone(),
@@ -341,19 +341,40 @@ mod tests {
                 r#type: attribute_proto::AttributeType::Float as i32,
                 ..Default::default()
             },
-            location,
+            location.clone(),
             13,
             "test",
             &mut violations,
         );
         assert!(violations.is_empty(), "{violations:?}");
+
+        violations.clear();
+        check_attribute_proto(
+            &AttributeProto {
+                name: "upper".into(),
+                ref_attr_name: "upper".into(),
+                r#type: attribute_proto::AttributeType::Int as i32,
+                i: Some(0),
+                ..Default::default()
+            },
+            location,
+            13,
+            "test",
+            &mut violations,
+        );
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert!(
+            violations[0]
+                .message
+                .contains("must not contain a value payload")
+        );
     }
 
     #[test]
     fn attribute_type_is_required_starting_with_ir_v2() {
         let attribute = AttributeProto {
             name: "axis".into(),
-            i: 1,
+            i: Some(1),
             ..Default::default()
         };
         let mut violations = Vec::new();
@@ -1240,7 +1261,7 @@ mod tests {
         callee.attribute_proto = vec![AttributeProto {
             name: "beta".into(),
             r#type: attribute_proto::AttributeType::Float as i32,
-            f: 1.0,
+            f: Some(1.0),
             ..Default::default()
         }];
         let model = local_function_call_model(
@@ -1297,7 +1318,7 @@ mod tests {
         callee.attribute_proto = vec![AttributeProto {
             name: "beta".into(),
             r#type: attribute_proto::AttributeType::Float as i32,
-            f: 1.0,
+            f: Some(1.0),
             ..Default::default()
         }];
         let model = retained_model(ModelProto {
