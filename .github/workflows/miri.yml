@@ -251,7 +251,11 @@ jobs:
               kernels::unique::tests::unique_zero_copy_slices_axis_overflow_and_host_output_miri \
               kernels::activations::tests::activations_f64_celu28_swish_parallel_inplace_and_host_miri \
               kernels::selection::tests::clip_f64_int_parallel_inplace_and_nonzero_f64_direct_miri \
-              kernels::sequence::tests::range_direct_uninit_all_dtypes_and_host_guards_miri
+              kernels::sequence::tests::range_direct_uninit_all_dtypes_and_host_guards_miri \
+              kernels::ggml_unary::tests::ggml_unary_direct_uninit_inplace_parallel_and_host_miri \
+              kernels::ggml_reduction::tests::ggml_reduction_direct_uninit_parallel_and_host_miri \
+              kernels::ggml_selection::tests::ggml_selection_direct_uninit_parallel_and_host_miri \
+              kernels::ggml_normalization::tests::ggml_normalization_direct_uninit_parallel_and_host_miri
           # The lib step above covers the pool's own unsafe. It does not cover
           # `tests/`, and that is the gap #1377 actually escaped through: every
           # other step in this lane is `--lib`, so an integration test could
