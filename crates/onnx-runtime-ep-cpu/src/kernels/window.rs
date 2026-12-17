@@ -1,10 +1,14 @@
 //! ONNX window generators: `HannWindow`, `HammingWindow`, and `BlackmanWindow`.
 
+use std::mem::MaybeUninit;
+
 use onnx_runtime_ep_api::window::parse_hamming_coeffs as parse_hamming_coeffs_raw;
 use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
-use onnx_runtime_ir::{DataType, Node, Shape};
+use onnx_runtime_ir::{Attribute, DataType, Node, Shape};
 
-use crate::dtype::{NumericElem, write_dense};
+use crate::dtype::{
+    NumericElem, output_direct_write_eligible_typed, validate_host_output, write_dense,
+};
 
 use super::{check_arity, to_dense_i64};
 
@@ -31,14 +35,46 @@ pub struct HammingWindowFactory {
 }
 pub struct BlackmanWindowFactory;
 
-fn parse_window_common(node: &Node) -> (bool, Option<DataType>) {
-    let periodic = node.attr("periodic").and_then(|a| a.as_int()).unwrap_or(1) != 0;
-    let output_dtype = node
-        .attr("output_datatype")
-        .and_then(|a| a.as_int())
-        .map(|value| DataType::from_onnx(value as i32))
-        .unwrap_or(Some(DataType::Float32));
-    (periodic, output_dtype)
+fn parse_window_common(op: &str, node: &Node) -> Result<(bool, DataType)> {
+    let periodic = match node.attr("periodic") {
+        None | Some(Attribute::Int(1)) => true,
+        Some(Attribute::Int(0)) => false,
+        Some(Attribute::Int(value)) => {
+            return Err(EpError::KernelFailed(format!(
+                "{op}: `periodic` attribute must be 0 or 1, got {value}"
+            )));
+        }
+        Some(_) => {
+            return Err(EpError::KernelFailed(format!(
+                "{op}: `periodic` attribute must be an integer"
+            )));
+        }
+    };
+    let output_dtype = match node.attr("output_datatype") {
+        None => DataType::Float32,
+        Some(Attribute::Int(value)) => {
+            let dtype = i32::try_from(*value)
+                .ok()
+                .and_then(DataType::from_onnx)
+                .ok_or_else(|| {
+                    EpError::KernelFailed(format!(
+                        "{op}: unsupported output_datatype attribute value {value}"
+                    ))
+                })?;
+            if !super::ARITH_DTYPES.contains(&dtype) {
+                return Err(EpError::KernelFailed(format!(
+                    "{op}: output_datatype {dtype:?} is not supported by CPU window kernels"
+                )));
+            }
+            dtype
+        }
+        Some(_) => {
+            return Err(EpError::KernelFailed(format!(
+                "{op}: `output_datatype` attribute must be an integer"
+            )));
+        }
+    };
+    Ok((periodic, output_dtype))
 }
 
 fn parse_hamming_coeffs(node: &Node, since_version: u64) -> Result<(f64, f64)> {
@@ -46,12 +82,24 @@ fn parse_hamming_coeffs(node: &Node, since_version: u64) -> Result<(f64, f64)> {
 }
 
 impl KernelFactory for HannWindowFactory {
+    fn unsupported_reason(
+        &self,
+        node: &Node,
+        _opset: u64,
+        _shapes: &[Shape],
+        _input_dtypes: &[DataType],
+    ) -> Option<String> {
+        parse_window_common("HannWindow", node)
+            .err()
+            .map(|err| err.to_string())
+    }
+
     fn create(&self, node: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        let (periodic, output_dtype) = parse_window_common(node);
+        let (periodic, output_dtype) = parse_window_common("HannWindow", node)?;
         Ok(Box::new(WindowKernel {
             kind: WindowKind::Hann,
             periodic,
-            output_dtype,
+            output_dtype: Some(output_dtype),
             alpha: 0.0,
             beta: 0.0,
         }))
@@ -66,18 +114,21 @@ impl KernelFactory for HammingWindowFactory {
         _shapes: &[Shape],
         _input_dtypes: &[DataType],
     ) -> Option<String> {
+        if let Err(err) = parse_window_common("HammingWindow", node) {
+            return Some(err.to_string());
+        }
         parse_hamming_coeffs(node, self.since_version)
             .err()
             .map(|err| err.to_string())
     }
 
     fn create(&self, node: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        let (periodic, output_dtype) = parse_window_common(node);
+        let (periodic, output_dtype) = parse_window_common("HammingWindow", node)?;
         let (alpha, beta) = parse_hamming_coeffs(node, self.since_version)?;
         Ok(Box::new(WindowKernel {
             kind: WindowKind::Hamming,
             periodic,
-            output_dtype,
+            output_dtype: Some(output_dtype),
             alpha,
             beta,
         }))
@@ -85,12 +136,24 @@ impl KernelFactory for HammingWindowFactory {
 }
 
 impl KernelFactory for BlackmanWindowFactory {
+    fn unsupported_reason(
+        &self,
+        node: &Node,
+        _opset: u64,
+        _shapes: &[Shape],
+        _input_dtypes: &[DataType],
+    ) -> Option<String> {
+        parse_window_common("BlackmanWindow", node)
+            .err()
+            .map(|err| err.to_string())
+    }
+
     fn create(&self, node: &Node, _: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        let (periodic, output_dtype) = parse_window_common(node);
+        let (periodic, output_dtype) = parse_window_common("BlackmanWindow", node)?;
         Ok(Box::new(WindowKernel {
             kind: WindowKind::Blackman,
             periodic,
-            output_dtype,
+            output_dtype: Some(output_dtype),
             alpha: 0.0,
             beta: 0.0,
         }))
@@ -106,9 +169,23 @@ struct WindowKernel {
 }
 
 impl Kernel for WindowKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let op = self.kind.name();
         check_arity(op, inputs, outputs, 1, 1, 1)?;
+        inputs[0].validate()?;
+        if !inputs[0].device.is_host_accessible() {
+            return Err(EpError::InvalidTensorView {
+                reason: format!(
+                    "{op}: size input is on non-host device {:?}; transfer it to CPU first",
+                    inputs[0].device
+                ),
+            });
+        }
+        validate_host_output(op, &outputs[0])?;
         if !inputs[0].shape.is_empty() {
             return Err(EpError::KernelFailed(format!(
                 "{op}: size input must be a scalar"
@@ -131,23 +208,31 @@ impl Kernel for WindowKernel {
                 outputs[0].dtype
             )));
         }
+        if size == 0 {
+            return Ok(());
+        }
 
         if output_dtype == DataType::Float64 {
-            let values = generate_f64(self.kind, size, self.periodic, self.alpha, self.beta);
-            return write_dense::<f64>(&mut outputs[0], &values);
+            return write_window_f64(
+                op,
+                self.kind,
+                size,
+                self.periodic,
+                self.alpha,
+                self.beta,
+                &mut outputs[0],
+            );
         }
         crate::dispatch_arith!(output_dtype, op, T => {
-            let values = generate_f32(
+            write_window_typed::<T>(
+                op,
                 self.kind,
                 size,
                 self.periodic,
                 self.alpha as f32,
                 self.beta as f32,
+                &mut outputs[0],
             )
-            .into_iter()
-            .map(T::from_f32_scalar)
-            .collect::<Vec<_>>();
-            write_dense::<T>(&mut outputs[0], &values)
         })
     }
 
@@ -156,66 +241,152 @@ impl Kernel for WindowKernel {
     }
 }
 
-fn generate_f32(kind: WindowKind, size: usize, periodic: bool, alpha: f32, beta: f32) -> Vec<f32> {
-    if size == 0 {
-        return Vec::new();
-    }
+#[inline]
+fn window_sample_f32(
+    kind: WindowKind,
+    n: usize,
+    size: usize,
+    periodic: bool,
+    alpha: f32,
+    beta: f32,
+    denominator: f32,
+) -> f32 {
     if size == 1 && !periodic {
-        return vec![1.0_f32];
+        return 1.0_f32;
     }
+    let n = n as f32;
+    match kind {
+        WindowKind::Hann => (n * std::f32::consts::PI / denominator).sin().powi(2),
+        WindowKind::Hamming => alpha - (n * std::f32::consts::PI * 2.0 / denominator).cos() * beta,
+        WindowKind::Blackman => {
+            let mut value = (n * (std::f32::consts::PI * 2.0) / denominator).cos() * -0.5;
+            value += (n * (std::f32::consts::PI * 4.0) / denominator).cos() * 0.08;
+            value += 0.42;
+            value
+        }
+    }
+}
+
+#[inline]
+fn window_sample_f64(
+    kind: WindowKind,
+    n: usize,
+    size: usize,
+    periodic: bool,
+    alpha: f64,
+    beta: f64,
+    denominator: f64,
+) -> f64 {
+    if size == 1 && !periodic {
+        return 1.0_f64;
+    }
+    let n = n as f64;
+    match kind {
+        WindowKind::Hann => (n * std::f64::consts::PI / denominator).sin().powi(2),
+        WindowKind::Hamming => alpha - (n * std::f64::consts::PI * 2.0 / denominator).cos() * beta,
+        WindowKind::Blackman => {
+            let mut value = (n * (std::f64::consts::PI * 2.0) / denominator).cos() * -0.5;
+            value += (n * (std::f64::consts::PI * 4.0) / denominator).cos() * 0.08;
+            value += 0.42;
+            value
+        }
+    }
+}
+
+fn write_window_typed<T: NumericElem + Copy>(
+    op: &str,
+    kind: WindowKind,
+    size: usize,
+    periodic: bool,
+    alpha: f32,
+    beta: f32,
+    output: &mut TensorMut,
+) -> Result<()> {
     let denominator = if periodic {
         size as f32
     } else {
         size as f32 - 1.0
     };
-    (0..size)
-        .map(|n| {
-            let n = n as f32;
-            match kind {
-                WindowKind::Hann => (n * std::f32::consts::PI / denominator).sin().powi(2),
-                WindowKind::Hamming => {
-                    alpha - (n * std::f32::consts::PI * 2.0 / denominator).cos() * beta
-                }
-                WindowKind::Blackman => {
-                    let mut value = (n * (std::f32::consts::PI * 2.0) / denominator).cos() * -0.5;
-                    value += (n * (std::f32::consts::PI * 4.0) / denominator).cos() * 0.08;
-                    value += 0.42;
-                    value
-                }
-            }
-        })
-        .collect()
+    let fill = |dst: &mut [MaybeUninit<T>]| {
+        for (n, slot) in dst.iter_mut().enumerate() {
+            slot.write(T::from_f32_scalar(window_sample_f32(
+                kind,
+                n,
+                size,
+                periodic,
+                alpha,
+                beta,
+                denominator,
+            )));
+        }
+    };
+    if output_direct_write_eligible_typed::<T>(output, size, &[]) {
+        // SAFETY: `output_direct_write_eligible_typed` proved aligned, contiguous
+        // host output storage of `size` `T`s; `inputs[0]` was already copied out.
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(output.data_ptr_mut::<MaybeUninit<T>>(), size)
+        };
+        fill(dst);
+        return Ok(());
+    }
+    let mut staged = Vec::new();
+    staged.try_reserve_exact(size).map_err(|_| {
+        EpError::KernelFailed(format!(
+            "{op}: failed to allocate {size} output elements; reduce window size"
+        ))
+    })?;
+    fill(&mut staged.spare_capacity_mut()[..size]);
+    // SAFETY: `fill` initialized all `size` elements.
+    unsafe { staged.set_len(size) };
+    write_dense::<T>(output, &staged)
 }
 
-fn generate_f64(kind: WindowKind, size: usize, periodic: bool, alpha: f64, beta: f64) -> Vec<f64> {
-    if size == 0 {
-        return Vec::new();
-    }
-    if size == 1 && !periodic {
-        return vec![1.0_f64];
-    }
+fn write_window_f64(
+    op: &str,
+    kind: WindowKind,
+    size: usize,
+    periodic: bool,
+    alpha: f64,
+    beta: f64,
+    output: &mut TensorMut,
+) -> Result<()> {
     let denominator = if periodic {
         size as f64
     } else {
         size as f64 - 1.0
     };
-    (0..size)
-        .map(|n| {
-            let n = n as f64;
-            match kind {
-                WindowKind::Hann => (n * std::f64::consts::PI / denominator).sin().powi(2),
-                WindowKind::Hamming => {
-                    alpha - (n * std::f64::consts::PI * 2.0 / denominator).cos() * beta
-                }
-                WindowKind::Blackman => {
-                    let mut value = (n * (std::f64::consts::PI * 2.0) / denominator).cos() * -0.5;
-                    value += (n * (std::f64::consts::PI * 4.0) / denominator).cos() * 0.08;
-                    value += 0.42;
-                    value
-                }
-            }
-        })
-        .collect()
+    let fill = |dst: &mut [MaybeUninit<f64>]| {
+        for (n, slot) in dst.iter_mut().enumerate() {
+            slot.write(window_sample_f64(
+                kind,
+                n,
+                size,
+                periodic,
+                alpha,
+                beta,
+                denominator,
+            ));
+        }
+    };
+    if output_direct_write_eligible_typed::<f64>(output, size, &[]) {
+        // SAFETY: `output_direct_write_eligible_typed` proved aligned, contiguous
+        // host output storage of `size` `f64`s; `inputs[0]` was already copied out.
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(output.data_ptr_mut::<MaybeUninit<f64>>(), size)
+        };
+        fill(dst);
+        return Ok(());
+    }
+    let mut staged = Vec::new();
+    staged.try_reserve_exact(size).map_err(|_| {
+        EpError::KernelFailed(format!(
+            "{op}: failed to allocate {size} output elements; reduce window size"
+        ))
+    })?;
+    fill(&mut staged.spare_capacity_mut()[..size]);
+    // SAFETY: `fill` initialized all `size` elements.
+    unsafe { staged.set_len(size) };
+    write_dense::<f64>(output, &staged)
 }
 
 #[cfg(test)]
@@ -467,5 +638,86 @@ mod tests {
                 assert!(empty.to_f32().is_empty());
             }
         }
+    }
+
+    #[test]
+    fn window_rejects_truncated_output_datatype_non_host_and_writes_uninit_miri() {
+        use onnx_runtime_ep_api::{DeviceId, DevicePtrMut};
+
+        // output_datatype with high bits set must not silently truncate to Float32 (1),
+        // non-arithmetic dtypes like Bool (9) or String (8) must be declined at claim time,
+        // and periodic outside {0, 1} must be rejected.
+        let mut bad_node = Node::new(NodeId(0), "HannWindow", vec![], vec![]);
+        bad_node
+            .attributes
+            .insert("output_datatype".into(), Attribute::Int((1i64 << 32) | 1));
+        assert!(HannWindowFactory.create(&bad_node, &[]).is_err());
+        assert!(
+            HannWindowFactory
+                .unsupported_reason(&bad_node, 17, &[], &[DataType::Int64])
+                .is_some()
+        );
+
+        let mut bool_node = Node::new(NodeId(0), "BlackmanWindow", vec![], vec![]);
+        bool_node
+            .attributes
+            .insert("output_datatype".into(), Attribute::Int(9));
+        assert!(
+            BlackmanWindowFactory
+                .unsupported_reason(&bool_node, 17, &[], &[DataType::Int64])
+                .is_some()
+        );
+        assert!(BlackmanWindowFactory.create(&bool_node, &[]).is_err());
+
+        let mut bad_periodic = Node::new(NodeId(0), "HammingWindow", vec![], vec![]);
+        bad_periodic
+            .attributes
+            .insert("periodic".into(), Attribute::Int(2));
+        assert!(
+            HammingWindowFactory { since_version: 29 }
+                .unsupported_reason(&bad_periodic, 29, &[], &[DataType::Int64])
+                .is_some()
+        );
+
+        // Direct write into MaybeUninit<f32> output and reject non-host output.
+        let size = Owned::i64(&[], &[4]);
+        let mut uninit = [MaybeUninit::<f32>::uninit(); 4];
+        let mut out_mut = TensorMut::new(
+            DevicePtrMut(uninit.as_mut_ptr().cast()),
+            DataType::Float32,
+            &[4],
+            &[1],
+            DeviceId::cpu(),
+        );
+        WindowKernel {
+            kind: WindowKind::Hann,
+            periodic: true,
+            output_dtype: Some(DataType::Float32),
+            alpha: 0.0,
+            beta: 0.0,
+        }
+        .execute(&[size.view()], std::slice::from_mut(&mut out_mut))
+        .unwrap();
+        let got: Vec<f32> = uninit.iter().map(|s| unsafe { s.assume_init() }).collect();
+        assert_close(&got, &[0.0, 0.5, 1.0, 0.5]);
+
+        let mut gpu_out = TensorMut::new(
+            DevicePtrMut(std::ptr::NonNull::<f32>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &[4],
+            &[1],
+            DeviceId::cuda(0),
+        );
+        assert!(
+            WindowKernel {
+                kind: WindowKind::Hann,
+                periodic: true,
+                output_dtype: Some(DataType::Float32),
+                alpha: 0.0,
+                beta: 0.0,
+            }
+            .execute(&[size.view()], std::slice::from_mut(&mut gpu_out))
+            .is_err()
+        );
     }
 }

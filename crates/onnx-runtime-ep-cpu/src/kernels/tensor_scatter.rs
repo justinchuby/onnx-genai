@@ -21,12 +21,17 @@
 //! behavior any caller can want, and both prose statements agree with us.
 //! Reported upstream as onnx/onnx#8353; once that lands the two agree again.
 
+use std::borrow::Cow;
+
 use onnx_runtime_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
 use onnx_runtime_ir::{Attribute, DataType, Node};
 
-use super::{check_arity, to_dense_i64};
+use super::{check_arity, to_dense_i64, try_resolve_axis};
 use crate::dispatch_arith;
-use crate::dtype::{NumericElem, to_dense, write_dense};
+use crate::dtype::{
+    NumericElem, output_direct_write_eligible_typed, slice_byte_range, to_dense, to_dense_borrowed,
+    validate_host_output, write_dense,
+};
 
 /// How an out-of-capacity write index is resolved.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -100,7 +105,10 @@ fn tensor_scatter_unsupported_reason(input_dtypes: &[DataType]) -> Option<String
             input_dtypes[1], input_dtypes[0]
         ));
     }
-    if input_dtypes.len() == 3 && input_dtypes[2] != DataType::Int64 {
+    if input_dtypes.len() == 3
+        && input_dtypes[2] != DataType::Int64
+        && input_dtypes[2] != DataType::Undefined
+    {
         return Some(format!(
             "TensorScatter: write_indices must have Int64 dtype, got {:?}",
             input_dtypes[2]
@@ -127,8 +135,27 @@ const ARITH_DISPATCHABLE: &[DataType] = &[
 ];
 
 impl Kernel for TensorScatterKernel {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         check_arity("TensorScatter", inputs, outputs, 2, 3, 1)?;
+        for (slot, input) in inputs.iter().enumerate() {
+            if slot == 2 && input.is_absent() {
+                continue;
+            }
+            input.validate()?;
+            if !input.device.is_host_accessible() {
+                return Err(EpError::InvalidTensorView {
+                    reason: format!(
+                        "TensorScatter: input {slot} is on non-host device {:?}; transfer it to CPU first",
+                        input.device
+                    ),
+                });
+            }
+        }
+        validate_host_output("TensorScatter", &outputs[0])?;
         dispatch_arith!(inputs[0].dtype, "TensorScatter", T => {
             tensor_scatter_typed::<T>(self, inputs, outputs)
         })
@@ -136,6 +163,10 @@ impl Kernel for TensorScatterKernel {
 
     fn supports_strided_input(&self, _: usize) -> bool {
         true
+    }
+
+    fn can_run_in_place(&self, input_index: usize) -> bool {
+        input_index == 0
     }
 }
 
@@ -192,79 +223,232 @@ fn tensor_scatter_typed<T: NumericElem>(
              {max_sequence_length}"
         )));
     }
-    if max_sequence_length == 0 {
-        return Err(EpError::KernelFailed(
-            "TensorScatter: cache capacity must be non-zero".into(),
-        ));
-    }
 
     let batch = past.shape[0];
-    let write_indices = match inputs.get(2).filter(|view| !view.is_absent()) {
-        None => vec![0i64; batch],
+    let rows = sequence_length;
+    let capacity = max_sequence_length;
+    let explicit_write_indices = match inputs.get(2).filter(|view| !view.is_absent()) {
+        None => None,
         Some(view) => {
             if view.dtype != DataType::Int64 {
                 return Err(EpError::KernelFailed(
                     "TensorScatter: write_indices must be Int64".into(),
                 ));
             }
-            let values = to_dense_i64(view)?;
-            if values.len() != batch {
+            if view.shape != [batch] {
                 return Err(EpError::KernelFailed(format!(
-                    "TensorScatter: write_indices has {} entries but the batch is {batch}",
-                    values.len()
+                    "TensorScatter: write_indices must have shape [{batch}], got {:?}",
+                    view.shape
                 )));
             }
-            values
+            Some(to_dense_i64(view)?)
         }
     };
 
-    let present = &mut outputs[0];
-    if !present.is_absent()
-        && past.device == present.device
-        && present.device.is_host_accessible()
-        && past.is_contiguous()
-        && present.is_contiguous()
-        && past.data_ptr::<u8>() == present.data_ptr_mut::<u8>().cast_const()
-    {
-        return write_aliased_rows::<T>(past, update, present, axis, &write_indices, kernel.mode);
+    // Validate every batch write index up front before mutating any cache bytes,
+    // without allocating `O(batch)` storage when `write_indices` is omitted or the
+    // cache/update is empty.
+    validate_write_indices(
+        explicit_write_indices.as_deref(),
+        rows,
+        capacity,
+        kernel.mode,
+    )?;
+
+    let cache_elements = onnx_runtime_ir::checked_numel(past.shape).ok_or_else(|| {
+        EpError::KernelFailed(format!(
+            "TensorScatter: cache shape {:?} overflows element count",
+            past.shape
+        ))
+    })?;
+    if cache_elements == 0 {
+        return Ok(());
     }
 
-    // The output starts as the untouched cache; only the written slice differs.
-    let mut present = to_dense::<T>(past)?;
-    let update_values = to_dense::<T>(update)?;
-    if update_values.is_empty() {
-        return write_dense::<T>(&mut outputs[0], &present);
+    let starts: Option<Vec<usize>> = if rows > 0 {
+        match explicit_write_indices.as_deref() {
+            Some(indices) => Some(resolve_batch_starts(indices, rows, capacity, kernel.mode)?),
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    let present = &mut outputs[0];
+    let exact_alias = past.device == present.device
+        && past.is_contiguous()
+        && present.is_contiguous()
+        && past.data_ptr::<u8>() == present.data_ptr_mut::<u8>().cast_const();
+    if exact_alias {
+        return write_aliased_rows::<T>(past, update, present, axis, starts.as_deref());
     }
-    let rows = sequence_length;
-    let capacity = max_sequence_length;
-    let starts = resolve_batch_starts(&write_indices, rows, capacity, kernel.mode)?;
+
+    let bytes_per_element = std::mem::size_of::<T>();
     let inner: usize = past.shape[axis + 1..].iter().product();
     let cache_slab = capacity * inner;
     let update_slab = rows * inner;
-    let slabs_per_batch = present.len() / (batch * cache_slab);
-    for (batch_idx, start) in starts.into_iter().enumerate() {
+    let slabs_per_batch = cache_elements / (batch * cache_slab);
+
+    // Zero-allocation direct-write fast path when `present` is contiguous, aligned,
+    // and disjoint from both `past` and `update`: copy `past` once straight into
+    // `present` and scatter `update` rows directly in place without allocating a
+    // full cache-sized staging buffer.
+    let mut staged: Vec<T> = Vec::new();
+    let wrote_direct;
+    {
+        let past_cow = to_dense_borrowed::<T>("TensorScatter", past)?;
+        let update_cow = to_dense_borrowed::<T>("TensorScatter", update)?;
+        let mut read_ranges = Vec::with_capacity(2);
+        if let Cow::Borrowed(s) = &past_cow {
+            read_ranges.push(slice_byte_range(s));
+        }
+        if let Cow::Borrowed(s) = &update_cow {
+            read_ranges.push(slice_byte_range(s));
+        }
+        wrote_direct =
+            output_direct_write_eligible_typed::<T>(present, cache_elements, &read_ranges);
+        if wrote_direct {
+            let dst = present.data_ptr_mut::<u8>();
+            // SAFETY: `output_direct_write_eligible_typed` proved aligned, contiguous
+            // host output of `cache_elements` `T`s disjoint from borrowed reads.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    past_cow.as_ptr().cast::<u8>(),
+                    dst,
+                    cache_elements * bytes_per_element,
+                );
+                if rows > 0 {
+                    scatter_into_raw_bytes(
+                        &update_cow,
+                        dst,
+                        batch,
+                        starts.as_deref(),
+                        slabs_per_batch,
+                        cache_slab,
+                        update_slab,
+                        inner,
+                        rows,
+                        capacity,
+                        bytes_per_element,
+                    );
+                }
+            }
+        } else {
+            staged = past_cow.into_owned();
+            if rows > 0 {
+                let update_slice: &[T] = &update_cow;
+                for batch_idx in 0..batch {
+                    let start = starts.as_deref().map_or(0, |s| s[batch_idx]);
+                    let first_rows = (capacity - start).min(rows);
+                    let wrap_rows = rows - first_rows;
+                    for slab in 0..slabs_per_batch {
+                        let prefix = batch_idx * slabs_per_batch + slab;
+                        let src_base = prefix * update_slab;
+                        let dst_base = prefix * cache_slab;
+                        let first_elems = first_rows * inner;
+                        staged[dst_base + start * inner..dst_base + start * inner + first_elems]
+                            .copy_from_slice(&update_slice[src_base..src_base + first_elems]);
+                        if wrap_rows > 0 {
+                            let wrap_elems = wrap_rows * inner;
+                            staged[dst_base..dst_base + wrap_elems].copy_from_slice(
+                                &update_slice
+                                    [src_base + first_elems..src_base + first_elems + wrap_elems],
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if wrote_direct {
+        return Ok(());
+    }
+    write_dense::<T>(present, &staged)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn scatter_into_raw_bytes<T>(
+    update_values: &[T],
+    destination: *mut u8,
+    batch: usize,
+    starts: Option<&[usize]>,
+    slabs_per_batch: usize,
+    cache_slab: usize,
+    update_slab: usize,
+    inner: usize,
+    rows: usize,
+    capacity: usize,
+    bytes_per_element: usize,
+) {
+    for batch_idx in 0..batch {
+        let start = starts.map_or(0, |s| s[batch_idx]);
         let first_rows = (capacity - start).min(rows);
         let wrap_rows = rows - first_rows;
+        let first_elems = first_rows * inner;
+        let wrap_elems = wrap_rows * inner;
         for slab in 0..slabs_per_batch {
             let prefix = batch_idx * slabs_per_batch + slab;
             let src_base = prefix * update_slab;
             let dst_base = prefix * cache_slab;
-            let first_elems = first_rows * inner;
-            present[dst_base + start * inner..dst_base + start * inner + first_elems]
-                .copy_from_slice(&update_values[src_base..src_base + first_elems]);
-            if wrap_rows > 0 {
-                let wrap_elems = wrap_rows * inner;
-                present[dst_base..dst_base + wrap_elems].copy_from_slice(
-                    &update_values[src_base + first_elems..src_base + first_elems + wrap_elems],
+            // SAFETY: caller proved `destination` covers the full cache byte range and
+            // does not overlap `update_values`; byte copies support unaligned origins.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    update_values[src_base..].as_ptr().cast::<u8>(),
+                    destination.add((dst_base + start * inner) * bytes_per_element),
+                    first_elems * bytes_per_element,
                 );
+                if wrap_elems > 0 {
+                    std::ptr::copy_nonoverlapping(
+                        update_values[src_base + first_elems..]
+                            .as_ptr()
+                            .cast::<u8>(),
+                        destination.add(dst_base * bytes_per_element),
+                        wrap_elems * bytes_per_element,
+                    );
+                }
             }
         }
     }
-
-    write_dense::<T>(&mut outputs[0], &present)
 }
 
-/// Validate all batch write indices up front before mutating any cache bytes.
+/// Validate all batch write indices up front without allocating.
+fn validate_write_indices(
+    write_indices: Option<&[i64]>,
+    rows: usize,
+    capacity: usize,
+    mode: WriteMode,
+) -> Result<()> {
+    let Some(indices) = write_indices else {
+        return Ok(());
+    };
+    for &index in indices {
+        if index < 0 {
+            return Err(EpError::KernelFailed(format!(
+                "TensorScatter: write index {index} must not be negative"
+            )));
+        }
+        match mode {
+            WriteMode::Linear => {
+                let end = (index as u128) + (rows as u128);
+                if end > capacity as u128 {
+                    return Err(EpError::KernelFailed(format!(
+                        "TensorScatter: linear write range [{index}, {end}) exceeds cache capacity \
+                         {capacity}; use mode=\"circular\" for a ring buffer"
+                    )));
+                }
+            }
+            WriteMode::Circular => {
+                if rows > 0 {
+                    let _ = resolve_write_position(index, 0, capacity, WriteMode::Circular)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolve all validated batch write indices into starting slots (requires `rows > 0`).
 fn resolve_batch_starts(
     write_indices: &[i64],
     rows: usize,
@@ -283,61 +467,66 @@ fn resolve_batch_starts(
         .collect()
 }
 
-/// The caller has established exact, contiguous past/present aliasing. Stage
-/// only the update in case it is itself a view into the cache, and check all
-/// batch offsets before touching any of the live backing.
+/// The caller has established exact, contiguous past/present aliasing. Borrow
+/// `update` directly when it is disjoint from `present`, or stage `update` into
+/// an owned buffer when it overlaps the live cache.
 fn write_aliased_rows<T: NumericElem>(
     past: &TensorView,
     update: &TensorView,
     present: &mut TensorMut,
     axis: usize,
-    write_indices: &[i64],
-    mode: WriteMode,
+    starts: Option<&[usize]>,
 ) -> Result<()> {
-    past.validate()?;
     let elements = present.validate()?;
-    let update_values = to_dense::<T>(update)?;
-    if update_values.is_empty() {
+    let rows = update.shape[axis];
+    if rows == 0 {
         return Ok(());
     }
-    let rows = update.shape[axis];
+    let bytes_per_element = std::mem::size_of::<T>();
+    let present_bytes = elements.checked_mul(bytes_per_element).ok_or_else(|| {
+        EpError::KernelFailed("TensorScatter: cache byte size overflows usize".into())
+    })?;
+    let dst_start = present.data_ptr_mut::<u8>() as usize;
+    let dst_end = dst_start.checked_add(present_bytes).ok_or_else(|| {
+        EpError::KernelFailed("TensorScatter: output pointer range wraps usize".into())
+    })?;
+
+    // Check whether `update` can be borrowed directly without overlapping `present`.
+    let update_borrowed = to_dense_borrowed::<T>("TensorScatter", update)?;
+    let update_values: Cow<'_, [T]> = match update_borrowed {
+        Cow::Borrowed(slice) => {
+            let r = slice_byte_range(slice);
+            if r.end <= dst_start || dst_end <= r.start {
+                Cow::Borrowed(slice)
+            } else {
+                Cow::Owned(to_dense::<T>(update)?)
+            }
+        }
+        Cow::Owned(owned) => Cow::Owned(owned),
+    };
+
     let capacity = past.shape[axis];
-    let starts = resolve_batch_starts(write_indices, rows, capacity, mode)?;
     let inner: usize = past.shape[axis + 1..].iter().product();
     let cache_slab = capacity * inner;
     let update_slab = rows * inner;
     let slabs_per_batch = elements / (past.shape[0] * cache_slab);
-    let bytes_per_element = std::mem::size_of::<T>();
     let destination = present.data_ptr_mut::<u8>();
-    for (batch, start) in starts.into_iter().enumerate() {
-        let first_rows = (capacity - start).min(rows);
-        let wrap_rows = rows - first_rows;
-        let first_elems = first_rows * inner;
-        let wrap_elems = wrap_rows * inner;
-        for slab in 0..slabs_per_batch {
-            let prefix = batch * slabs_per_batch + slab;
-            let src_base = prefix * update_slab;
-            let dst_base = prefix * cache_slab;
-            // SAFETY: validated dense backing and every batch row range lie
-            // inside the exclusive output. Source is an independent owned
-            // buffer and byte copies work at unaligned tensor origins.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    update_values[src_base..].as_ptr().cast::<u8>(),
-                    destination.add((dst_base + start * inner) * bytes_per_element),
-                    first_elems * bytes_per_element,
-                );
-                if wrap_elems > 0 {
-                    std::ptr::copy_nonoverlapping(
-                        update_values[src_base + first_elems..]
-                            .as_ptr()
-                            .cast::<u8>(),
-                        destination.add(dst_base * bytes_per_element),
-                        wrap_elems * bytes_per_element,
-                    );
-                }
-            }
-        }
+    // SAFETY: `destination` covers `elements` contiguous `T`s; `update_values` is
+    // strictly disjoint from `destination` (either non-overlapping borrow or owned Vec).
+    unsafe {
+        scatter_into_raw_bytes(
+            &update_values,
+            destination,
+            past.shape[0],
+            starts,
+            slabs_per_batch,
+            cache_slab,
+            update_slab,
+            inner,
+            rows,
+            capacity,
+            bytes_per_element,
+        );
     }
     Ok(())
 }
@@ -372,14 +561,11 @@ fn resolve_write_position(
 /// Normalize a possibly-negative `axis` against `rank`. The attribute defaults
 /// to -2, so negative values are the common case rather than an edge case.
 fn normalize_sequence_axis(axis: i64, rank: usize) -> Result<usize> {
-    let rank_i64 = rank as i64;
-    let normalized = if axis < 0 { axis + rank_i64 } else { axis };
-    if normalized < 0 || normalized >= rank_i64 {
-        return Err(EpError::KernelFailed(format!(
+    try_resolve_axis(axis, rank).ok_or_else(|| {
+        EpError::KernelFailed(format!(
             "TensorScatter: axis {axis} is out of range for rank {rank}"
-        )));
-    }
-    Ok(normalized as usize)
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -567,5 +753,336 @@ mod tests {
                 .is_err()
         );
         assert_eq!(cache, snapshot);
+    }
+
+    #[test]
+    fn tensor_scatter_inplace_disjoint_uninit_overlapping_update_and_host_miri() {
+        use onnx_runtime_ep_api::{DeviceId, DevicePtr, DevicePtrMut};
+        use std::mem::MaybeUninit;
+
+        let cpu = DeviceId::cpu();
+        let k = TensorScatterKernel {
+            axis: -2,
+            mode: WriteMode::Circular,
+        };
+        assert!(k.can_run_in_place(0));
+        assert!(!k.can_run_in_place(1));
+        assert!(!k.uses_workspace());
+
+        // 1. Disjoint direct write into uninitialized MaybeUninit<f32> output.
+        let past: Vec<f32> = (0..16).map(|i| i as f32).collect();
+        let upd: Vec<f32> = vec![100.0, 101.0, 102.0, 103.0];
+        let idx = [3i64];
+        let mut uninit = [MaybeUninit::<f32>::uninit(); 16];
+        let shape = [1usize, 2, 4, 2];
+        let strides = [16i64, 8, 2, 1];
+        let upd_shape = [1usize, 2, 1, 2];
+        let upd_strides = [4i64, 2, 2, 1];
+        k.execute(
+            &[
+                TensorView::new(
+                    DevicePtr(past.as_ptr().cast()),
+                    DataType::Float32,
+                    &shape,
+                    &strides,
+                    cpu,
+                ),
+                TensorView::new(
+                    DevicePtr(upd.as_ptr().cast()),
+                    DataType::Float32,
+                    &upd_shape,
+                    &upd_strides,
+                    cpu,
+                ),
+                TensorView::new(
+                    DevicePtr(idx.as_ptr().cast()),
+                    DataType::Int64,
+                    &[1],
+                    &[1],
+                    cpu,
+                ),
+            ],
+            &mut [TensorMut::new(
+                DevicePtrMut(uninit.as_mut_ptr().cast()),
+                DataType::Float32,
+                &shape,
+                &strides,
+                cpu,
+            )],
+        )
+        .unwrap();
+        let got: Vec<f32> = uninit.iter().map(|s| unsafe { s.assume_init() }).collect();
+        assert_eq!(&got[6..8], &[100.0, 101.0]);
+        assert_eq!(&got[14..16], &[102.0, 103.0]);
+        assert_eq!(&got[0..6], &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
+
+        // 2. Exact-aliased past==present AND update aliasing inside present (must stage update).
+        let mut cache: Vec<f32> = (0..16).map(|i| i as f32).collect();
+        let ptr = cache.as_mut_ptr();
+        let idx2 = [0i64];
+        k.execute(
+            &[
+                TensorView::new(
+                    DevicePtr(ptr.cast()),
+                    DataType::Float32,
+                    &shape,
+                    &strides,
+                    cpu,
+                ),
+                // update reads from the middle of `cache`
+                TensorView::new(
+                    DevicePtr(unsafe { ptr.add(2) }.cast()),
+                    DataType::Float32,
+                    &upd_shape,
+                    &upd_strides,
+                    cpu,
+                ),
+                TensorView::new(
+                    DevicePtr(idx2.as_ptr().cast()),
+                    DataType::Int64,
+                    &[1],
+                    &[1],
+                    cpu,
+                ),
+            ],
+            &mut [TensorMut::new(
+                DevicePtrMut(ptr.cast()),
+                DataType::Float32,
+                &shape,
+                &strides,
+                cpu,
+            )],
+        )
+        .unwrap();
+        assert_eq!(&cache[0..2], &[2.0, 3.0]);
+        assert_eq!(&cache[8..10], &[4.0, 5.0]);
+
+        // 3. Reject non-host input and negative write_indices even with zero-sized update.
+        let gpu_past = TensorView::new(
+            DevicePtr(std::ptr::NonNull::<f32>::dangling().as_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            DeviceId::cuda(0),
+        );
+        let mut out_ok = vec![0.0f32; 16];
+        assert!(
+            k.execute(
+                &[
+                    gpu_past,
+                    TensorView::new(
+                        DevicePtr(upd.as_ptr().cast()),
+                        DataType::Float32,
+                        &upd_shape,
+                        &upd_strides,
+                        cpu,
+                    ),
+                ],
+                &mut [TensorMut::new(
+                    DevicePtrMut(out_ok.as_mut_ptr().cast()),
+                    DataType::Float32,
+                    &shape,
+                    &strides,
+                    cpu,
+                )],
+            )
+            .is_err()
+        );
+
+        let zero_upd_shape = [1usize, 2, 0, 2];
+        let neg_idx = [-1i64];
+        assert!(
+            k.execute(
+                &[
+                    TensorView::new(
+                        DevicePtr(past.as_ptr().cast()),
+                        DataType::Float32,
+                        &shape,
+                        &strides,
+                        cpu,
+                    ),
+                    TensorView::new(
+                        DevicePtr(std::ptr::NonNull::<f32>::dangling().as_ptr().cast()),
+                        DataType::Float32,
+                        &zero_upd_shape,
+                        &[0, 0, 2, 1],
+                        cpu,
+                    ),
+                    TensorView::new(
+                        DevicePtr(neg_idx.as_ptr().cast()),
+                        DataType::Int64,
+                        &[1],
+                        &[1],
+                        cpu,
+                    ),
+                ],
+                &mut [TensorMut::new(
+                    DevicePtrMut(out_ok.as_mut_ptr().cast()),
+                    DataType::Float32,
+                    &shape,
+                    &strides,
+                    cpu,
+                )],
+            )
+            .is_err()
+        );
+
+        // 4. Empty cache with huge batch & omitted write_indices must not allocate `batch` entries.
+        let huge_empty_shape = [1usize << 50, 1, 0];
+        let k_lin = TensorScatterKernel {
+            axis: 1,
+            mode: WriteMode::Linear,
+        };
+        k_lin
+            .execute(
+                &[
+                    TensorView::new(
+                        DevicePtr(std::ptr::NonNull::<f32>::dangling().as_ptr().cast()),
+                        DataType::Float32,
+                        &huge_empty_shape,
+                        &[0, 0, 1],
+                        cpu,
+                    ),
+                    TensorView::new(
+                        DevicePtr(std::ptr::NonNull::<f32>::dangling().as_ptr().cast()),
+                        DataType::Float32,
+                        &huge_empty_shape,
+                        &[0, 0, 1],
+                        cpu,
+                    ),
+                ],
+                &mut [TensorMut::new(
+                    DevicePtrMut(std::ptr::NonNull::<f32>::dangling().as_ptr().cast()),
+                    DataType::Float32,
+                    &huge_empty_shape,
+                    &[0, 0, 1],
+                    cpu,
+                )],
+            )
+            .unwrap();
+
+        // 5. Linear mode with rows == 0 enforces `0 <= index <= capacity`; non-1D write_indices rejected;
+        //    claim gate accepts absent optional 3rd slot (DataType::Undefined).
+        assert!(
+            tensor_scatter_unsupported_reason(&[
+                DataType::Float32,
+                DataType::Float32,
+                DataType::Undefined,
+            ])
+            .is_none()
+        );
+        let k_lin_seq = TensorScatterKernel {
+            axis: -2,
+            mode: WriteMode::Linear,
+        };
+        let end_ok = [4i64];
+        k_lin_seq
+            .execute(
+                &[
+                    TensorView::new(
+                        DevicePtr(past.as_ptr().cast()),
+                        DataType::Float32,
+                        &shape,
+                        &strides,
+                        cpu,
+                    ),
+                    TensorView::new(
+                        DevicePtr(std::ptr::NonNull::<f32>::dangling().as_ptr().cast()),
+                        DataType::Float32,
+                        &zero_upd_shape,
+                        &[0, 0, 2, 1],
+                        cpu,
+                    ),
+                    TensorView::new(
+                        DevicePtr(end_ok.as_ptr().cast()),
+                        DataType::Int64,
+                        &[1],
+                        &[1],
+                        cpu,
+                    ),
+                ],
+                &mut [TensorMut::new(
+                    DevicePtrMut(out_ok.as_mut_ptr().cast()),
+                    DataType::Float32,
+                    &shape,
+                    &strides,
+                    cpu,
+                )],
+            )
+            .unwrap();
+        let end_oob = [5i64];
+        assert!(
+            k_lin_seq
+                .execute(
+                    &[
+                        TensorView::new(
+                            DevicePtr(past.as_ptr().cast()),
+                            DataType::Float32,
+                            &shape,
+                            &strides,
+                            cpu,
+                        ),
+                        TensorView::new(
+                            DevicePtr(std::ptr::NonNull::<f32>::dangling().as_ptr().cast()),
+                            DataType::Float32,
+                            &zero_upd_shape,
+                            &[0, 0, 2, 1],
+                            cpu,
+                        ),
+                        TensorView::new(
+                            DevicePtr(end_oob.as_ptr().cast()),
+                            DataType::Int64,
+                            &[1],
+                            &[1],
+                            cpu,
+                        ),
+                    ],
+                    &mut [TensorMut::new(
+                        DevicePtrMut(out_ok.as_mut_ptr().cast()),
+                        DataType::Float32,
+                        &shape,
+                        &strides,
+                        cpu,
+                    )],
+                )
+                .is_err()
+        );
+        // Scalar write_indices (rank 0) rejected even for batch == 1.
+        assert!(
+            k_lin_seq
+                .execute(
+                    &[
+                        TensorView::new(
+                            DevicePtr(past.as_ptr().cast()),
+                            DataType::Float32,
+                            &shape,
+                            &strides,
+                            cpu,
+                        ),
+                        TensorView::new(
+                            DevicePtr(upd.as_ptr().cast()),
+                            DataType::Float32,
+                            &upd_shape,
+                            &upd_strides,
+                            cpu,
+                        ),
+                        TensorView::new(
+                            DevicePtr(idx2.as_ptr().cast()),
+                            DataType::Int64,
+                            &[],
+                            &[],
+                            cpu,
+                        ),
+                    ],
+                    &mut [TensorMut::new(
+                        DevicePtrMut(out_ok.as_mut_ptr().cast()),
+                        DataType::Float32,
+                        &shape,
+                        &strides,
+                        cpu,
+                    )],
+                )
+                .is_err()
+        );
     }
 }
