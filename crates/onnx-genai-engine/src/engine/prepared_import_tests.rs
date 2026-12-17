@@ -1137,13 +1137,22 @@ fn bare_gguf_explicit_accelerator_refuses_before_source_admission_without_cpu_fa
     )
     .unwrap();
     let mut policy = config();
-    policy.native_device = Some(crate::NativeDecodeDevice::Cuda { index: Some(0) });
+    // Without `native-cuda`, CUDA:0 is unsupported; with `native-cuda`, an
+    // out-of-range ordinal is unavailable and must still refuse before source
+    // admission without silently falling back to CPU.
+    policy.native_device = Some(crate::NativeDecodeDevice::Cuda {
+        index: Some(if cfg!(feature = "native-cuda") {
+            u32::MAX
+        } else {
+            0
+        }),
+    });
     let error = match Engine::from_dir_with_session_options(
         &path,
         policy,
         SessionOptions::with_execution_provider(onnx_genai_ort::ep_selection("cpu")),
     ) {
-        Ok(_) => panic!("an explicit accelerator cannot run through the CPU import recipe"),
+        Ok(_) => panic!("an unavailable accelerator must not fall back to CPU"),
         Err(error) => error,
     };
     let message = format!("{error:#}");
@@ -1156,6 +1165,54 @@ fn bare_gguf_explicit_accelerator_refuses_before_source_admission_without_cpu_fa
         1,
         "unsupported placement leaves only the immutable original source"
     );
+}
+
+#[cfg(feature = "native-cuda")]
+#[cfg_attr(not(feature = "gpu-tests"), ignore)]
+#[test]
+fn bare_gguf_loads_and_generates_repeatedly_on_native_cuda() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("cuda-bare.gguf");
+    std::fs::write(
+        &path,
+        oracle::Fixture::new(12, vec![2, 4, 6]).bare_container(),
+    )
+    .unwrap();
+
+    let cpu_policy = config();
+    let mut cpu_engine = Engine::from_dir(&path, cpu_policy).unwrap();
+    let mut cuda_policy = config();
+    cuda_policy.native_device = Some(crate::NativeDecodeDevice::Cuda { index: Some(0) });
+    let mut cuda_engine = Engine::from_dir(&path, cuda_policy).unwrap();
+
+    let make_req = || crate::GenerateRequest {
+        prompt: crate::GeneratePrompt::TokenIds(vec![0, 1, 3]),
+        options: GenerateOptions {
+            max_new_tokens: 4,
+            ..Default::default()
+        },
+    };
+    let cpu_tokens = cpu_engine.generate(make_req()).unwrap().token_ids;
+    assert!(!cpu_tokens.is_empty());
+
+    // Two consecutive callback-driven generations exercise maskless CUDA decode
+    // and `generate_bound_with_callback_and_staged_observer` preserving the
+    // bound logical owner across requests without losing the device binding.
+    for run in 0..2 {
+        let mut streamed = Vec::new();
+        let mut callback = |tok: crate::GenerateToken| {
+            streamed.push(tok.token_id);
+            Ok(())
+        };
+        let res = cuda_engine
+            .generate_with_callback(make_req(), Some(&mut callback))
+            .unwrap();
+        assert_eq!(
+            res.token_ids, cpu_tokens,
+            "run {run}: CUDA bare-GGUF tokens diverged from CPU reference"
+        );
+        assert_eq!(streamed, cpu_tokens);
+    }
 }
 
 #[test]

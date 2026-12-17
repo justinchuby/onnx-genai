@@ -222,6 +222,39 @@ pub(crate) fn validate_native_decode_device(
     }
 }
 
+/// Verify that a validated native decode device is backed by a usable hardware
+/// target on this host before admitting an external source for it.
+#[cfg(feature = "native-backend")]
+pub(super) fn ensure_native_decode_device_available(
+    device: &crate::native_decode::NativeDecodeDevice,
+) -> anyhow::Result<()> {
+    match device {
+        crate::native_decode::NativeDecodeDevice::Cuda { index } => {
+            #[cfg(feature = "native-cuda")]
+            {
+                let ordinal = index.unwrap_or(0);
+                onnx_runtime_ep_cuda::CudaExecutionProvider::initialized(ordinal)
+                    .map(|_| ())
+                    .with_context(|| {
+                        format!(
+                            "requested CUDA device {ordinal} could not be initialized on this host; \
+                             verify CUDA drivers/libraries and device ordinal or select Native CPU; \
+                             no CPU fallback was performed"
+                        )
+                    })
+            }
+            #[cfg(not(feature = "native-cuda"))]
+            {
+                let _ = index;
+                anyhow::bail!(
+                    "CUDA device requires the 'native-cuda' feature, which this build of onnx-genai-engine does not have; rebuild with `--features native-cuda` or select Native CPU; no CPU fallback was performed"
+                )
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
 // Real, platform-measured capacities replace the fabricated constants that
 // #947 removed. VRAM has no vendor-neutral capacity query yet, so when no
 // execution provider can report it the device tier is *unknown* (see

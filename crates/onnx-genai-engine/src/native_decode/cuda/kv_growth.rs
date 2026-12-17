@@ -164,7 +164,9 @@ impl DecodeCudaState {
             .iter()
             .map(|&(index, offset, bytes)| (&self.bindings[index], offset, bytes))
             .collect::<Vec<_>>();
-        self.bindings[0]
+        self.bindings
+            .first()
+            .context("CUDA decode state has no bindings for seq-major KV commit sizing")?
             .mapped_bytes_for_binding_ranges(&ranges)
             .context("size seq-major native CUDA KV commit transaction")
     }
@@ -179,12 +181,14 @@ impl DecodeCudaState {
             .iter()
             .map(|&(index, offset, bytes)| (&self.bindings[index], offset, bytes))
             .collect::<Vec<_>>();
+        let anchor = self
+            .bindings
+            .first()
+            .context("CUDA decode state has no bindings for seq-major KV commit")?;
         match grant {
-            Some(grant) => {
-                self.bindings[0].commit_binding_ranges_with_mapped_growth(&ranges, grant)
-            }
+            Some(grant) => anchor.commit_binding_ranges_with_mapped_growth(&ranges, grant),
             None => {
-                self.bindings[0].commit_binding_ranges(&ranges)?;
+                anchor.commit_binding_ranges(&ranges)?;
                 Ok(0)
             }
         }
@@ -455,12 +459,14 @@ impl DecodeCudaState {
             .iter()
             .map(|&(index, offset, bytes)| (&self.bindings[index], offset, bytes))
             .collect::<Vec<_>>();
+        let anchor = self
+            .bindings
+            .first()
+            .context("CUDA decode state has no bindings for VMM growth commit")?;
         match grant {
-            Some(grant) => {
-                self.bindings[0].commit_binding_ranges_with_mapped_growth(&ranges, grant)
-            }
+            Some(grant) => anchor.commit_binding_ranges_with_mapped_growth(&ranges, grant),
             None => {
-                self.bindings[0].commit_binding_ranges(&ranges)?;
+                anchor.commit_binding_ranges(&ranges)?;
                 Ok(0)
             }
         }
@@ -473,7 +479,9 @@ impl DecodeCudaState {
             .iter()
             .map(|&(index, offset, bytes)| (&self.bindings[index], offset, bytes))
             .collect::<Vec<_>>();
-        self.bindings[0]
+        self.bindings
+            .first()
+            .context("CUDA decode state has no bindings for VMM growth sizing")?
             .mapped_bytes_for_binding_ranges(&ranges)
             .context("size native CUDA KV mapped-growth transaction")
     }
@@ -531,13 +539,15 @@ impl DecodeCudaState {
             })?;
             requested.push((index, 0, bytes));
         }
-        let mask_bytes = new_capacity
-            .checked_mul(std::mem::size_of::<i64>())
-            .and_then(|row_bytes| row_bytes.checked_mul(self.batch))
-            .with_context(|| {
-                format!("VMM-backed CUDA mask growth overflows for capacity {new_capacity}")
-            })?;
-        requested.push((0, 0, mask_bytes));
+        if let Some(mask_index) = self.mask_binding {
+            let mask_bytes = new_capacity
+                .checked_mul(std::mem::size_of::<i64>())
+                .and_then(|row_bytes| row_bytes.checked_mul(self.batch))
+                .with_context(|| {
+                    format!("VMM-backed CUDA mask growth overflows for capacity {new_capacity}")
+                })?;
+            requested.push((mask_index, 0, mask_bytes));
+        }
         Ok(requested)
     }
 
@@ -684,7 +694,10 @@ impl DecodeCudaState {
         new_capacity: usize,
         valid_len: usize,
     ) -> anyhow::Result<()> {
-        let old_shape = self.bindings[0].physical_shape().to_vec();
+        let Some(mask_index) = self.mask_binding else {
+            return Ok(());
+        };
+        let old_shape = self.bindings[mask_index].physical_shape().to_vec();
         if old_shape != [self.batch, self.max_len] {
             bail!(
                 "VMM-backed CUDA mask binding must be [{}, {}] before growth, got {:?}",
@@ -694,7 +707,7 @@ impl DecodeCudaState {
             );
         }
         let new_shape = vec![self.batch, new_capacity];
-        let ptr = self.bindings[0].device_ptr() as usize;
+        let ptr = self.bindings[mask_index].device_ptr() as usize;
         let elem = std::mem::size_of::<i64>();
         // The mask carries one row per sequence. Growing its capacity changes
         // every batch>0 row stride just like head-major KV, so preserve the
@@ -703,7 +716,8 @@ impl DecodeCudaState {
         // then derived a zero past length at the first bucket boundary.
         copy_kv_prefix_device_to_device_in_place(ptr, &old_shape, &new_shape, 1, valid_len, elem)?;
         zero_kv_suffix_device(ptr, &new_shape, 1, valid_len, elem)?;
-        self.bindings[0].set_physical_and_logical_shapes(new_shape, vec![self.batch, valid_len])?;
+        self.bindings[mask_index]
+            .set_physical_and_logical_shapes(new_shape, vec![self.batch, valid_len])?;
         Ok(())
     }
 }
@@ -803,11 +817,16 @@ impl onnx_genai_kv::KvCapacityGrowthBackend for NativeCudaCapacityBackend<'_> {
         new_capacity: usize,
         valid_len: usize,
     ) -> anyhow::Result<Option<Self::GrownMask>> {
+        let Some(mask_index) = self.state.mask_binding else {
+            return Ok(None);
+        };
         let old_capacity = self.state.max_len;
         (|| {
             let mut new_mask = self.session.allocate_device_binding(
-                self.state.bindings[0].input_name().to_owned(),
-                self.state.bindings[0].output_name().map(str::to_owned),
+                self.state.bindings[mask_index].input_name().to_owned(),
+                self.state.bindings[mask_index]
+                    .output_name()
+                    .map(str::to_owned),
                 DataType::Int64,
                 vec![self.state.batch, new_capacity],
                 vec![self.state.batch, valid_len],
@@ -846,8 +865,8 @@ impl onnx_genai_kv::KvCapacityGrowthBackend for NativeCudaCapacityBackend<'_> {
         grown_buffers: Self::GrownBuffers,
         grown_mask: Option<Self::GrownMask>,
     ) -> anyhow::Result<()> {
-        if let Some(mask) = grown_mask {
-            self.state.bindings[0] = mask;
+        if let (Some(mask_index), Some(mask)) = (self.state.mask_binding, grown_mask) {
+            self.state.bindings[mask_index] = mask;
         }
         for (index, binding) in grown_buffers.replacements {
             self.state.bindings[index] = binding;

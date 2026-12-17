@@ -826,6 +826,61 @@ fn lfm2_mamba2_nemotron_h_moe_and_falcon_h1_hybrids_execute() {
         build_and_run_prefill_decode(&g.finish(), "lfm2-8b-a1b-test", "lfm2moe", V);
     }
 
+    // 1b. LFM2 & LFM2-MoE with real llama.cpp `token_embd_norm.weight` final norm (no `output_norm.weight`).
+    for arch in ["lfm2", "lfm2moe"] {
+        let mut g = GgufBuilder::new(arch, &format!("{arch}-token-embd-norm-test"), 2);
+        g.u32(&format!("{arch}.block_count"), 2);
+        g.u32(&format!("{arch}.embedding_length"), D as u32);
+        g.u32(&format!("{arch}.context_length"), 32);
+        g.u32(&format!("{arch}.vocab_size"), V as u32);
+        g.u32(&format!("{arch}.feed_forward_length"), FF as u32);
+        g.u32(&format!("{arch}.attention.head_count"), H as u32);
+        g.u32(&format!("{arch}.attention.head_count_kv"), 1);
+        g.f32(&format!("{arch}.attention.layer_norm_rms_epsilon"), 1e-5);
+        if arch == "lfm2moe" {
+            g.u32("lfm2moe.expert_count", E as u32);
+            g.u32("lfm2moe.expert_used_count", 2);
+            g.u32("lfm2moe.expert_feed_forward_length", FF as u32);
+        }
+        g.add_f32("token_embd.weight", &[V, D], 1, 0.05);
+        g.add_ones("token_embd_norm.weight", &[D]);
+        // Layer 0: ShortConv + dense SwiGLU
+        g.add_ones("blk.0.attn_norm.weight", &[D]);
+        g.add_ones("blk.0.ffn_norm.weight", &[D]);
+        g.add_q4_0("blk.0.shortconv.in_proj.weight", &[3 * D, D], 2);
+        g.add_f32("blk.0.shortconv.conv.weight", &[D, 3], 3, 0.05);
+        g.add_q4_0("blk.0.shortconv.out_proj.weight", &[D, D], 4);
+        g.add_q4_0("blk.0.ffn_gate.weight", &[FF, D], 5);
+        g.add_q4_0("blk.0.ffn_up.weight", &[FF, D], 6);
+        g.add_q4_0("blk.0.ffn_down.weight", &[D, FF], 7);
+        // Layer 1: GQA + QK-norm + FFN (or MoE)
+        g.add_ones("blk.1.attn_norm.weight", &[D]);
+        g.add_ones("blk.1.ffn_norm.weight", &[D]);
+        g.add_ones("blk.1.attn_q_norm.weight", &[HD]);
+        g.add_ones("blk.1.attn_k_norm.weight", &[HD]);
+        g.add_q4_0("blk.1.attn_q.weight", &[H * HD, D], 8);
+        g.add_q4_0("blk.1.attn_k.weight", &[HD, D], 9);
+        g.add_q4_0("blk.1.attn_v.weight", &[HD, D], 10);
+        g.add_q4_0("blk.1.attn_output.weight", &[D, H * HD], 11);
+        if arch == "lfm2moe" {
+            g.add_f32("blk.1.ffn_gate_inp.weight", &[E, D], 12, 0.04);
+            g.add_f32("blk.1.exp_probs_b.bias", &[E], 13, 0.02);
+            g.add_q4_0("blk.1.ffn_gate_exps.weight", &[E, FF, D], 14);
+            g.add_q4_0("blk.1.ffn_up_exps.weight", &[E, FF, D], 15);
+            g.add_q4_0("blk.1.ffn_down_exps.weight", &[E, D, FF], 16);
+        } else {
+            g.add_q4_0("blk.1.ffn_gate.weight", &[FF, D], 12);
+            g.add_q4_0("blk.1.ffn_up.weight", &[FF, D], 13);
+            g.add_q4_0("blk.1.ffn_down.weight", &[D, FF], 14);
+        }
+        build_and_run_prefill_decode(
+            &g.finish(),
+            &format!("{arch}-token-embd-norm-test"),
+            arch,
+            V,
+        );
+    }
+
     // 2. Nemotron-H-MoE: 4 single-stage layers (Mamba-2, Attention NoPE, Relu2 MLP, Relu2 MoE + shared)
     {
         const D_INNER: usize = 32;
