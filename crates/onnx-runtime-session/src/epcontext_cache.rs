@@ -1265,4 +1265,45 @@ mod tests {
         assert_eq!(manifest.profiles.len(), 8);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn fingerprint_distinguishes_model_metadata_and_inline_string_tensors() {
+        let store = WeightStore::new();
+        let spec = make_spec(&[]);
+
+        let g1 = make_graph(1, 1.0);
+        let mut g2 = g1.clone();
+        g2.model_metadata_props = Arc::from([onnx_runtime_ir::onnx::StringStringEntryProto {
+            key: "calibration_version".into(),
+            value: "v2".into(),
+        }]);
+        assert_ne!(
+            compute_model_fingerprint(&g1, &store, &spec).unwrap(),
+            compute_model_fingerprint(&g2, &store, &spec).unwrap(),
+            "model_metadata_props changes must invalidate cache fingerprint"
+        );
+
+        let add_string_init = |g: &mut Graph, text: &[u8]| {
+            let v = g.create_named_value("label", DataType::String, static_shape([1]));
+            g.set_initializer(
+                v,
+                WeightRef::Inline(Arc::new(TensorData {
+                    name: None,
+                    dtype: DataType::String,
+                    dims: vec![1],
+                    data: onnx_runtime_ir::TensorBytes::from(Vec::new()),
+                    strings: Arc::new(vec![text.to_vec()]),
+                })),
+            );
+        };
+        let mut gs1 = g1.clone();
+        add_string_init(&mut gs1, b"alpha");
+        let mut gs2 = g1;
+        add_string_init(&mut gs2, b"beta");
+        assert_ne!(
+            compute_model_fingerprint(&gs1, &store, &spec).unwrap(),
+            compute_model_fingerprint(&gs2, &store, &spec).unwrap(),
+            "distinct inline string tensor payloads must produce distinct cache keys"
+        );
+    }
 }
