@@ -2,6 +2,7 @@
 //! owned here; Engine callers never dispatch on model-family names.
 mod arcee;
 pub mod audio_codec;
+pub mod audio_mmproj;
 pub mod causal_audio;
 mod command_r;
 mod companion;
@@ -1161,6 +1162,11 @@ pub fn compiler_source_inputs() -> Vec<(&'static str, &'static [u8])> {
         (
             "models/wavtokenizer.rs",
             include_bytes!("../models/wavtokenizer.rs"),
+        ),
+        ("gguf/audio_mmproj.rs", include_bytes!("audio_mmproj.rs")),
+        (
+            "models/audio_mmproj.rs",
+            include_bytes!("../models/audio_mmproj.rs"),
         ),
         ("gguf/modern_dense.rs", include_bytes!("modern_dense.rs")),
         ("gguf/modern_hybrid.rs", include_bytes!("modern_hybrid.rs")),

@@ -67,6 +67,14 @@ pub(super) fn hash_gguf_shared_compiler_sources(hash: &mut sha2::Sha256) {
     }
 }
 
+#[cfg(feature = "native-backend")]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PreparedAudioGeometry {
+    pub(super) max_context: usize,
+    pub(super) sample_rate: u32,
+    pub(super) hop_length: usize,
+    pub(super) total_frame_stride: usize,
+}
 /// Concrete public media edges declared by a prepared paired graph product.
 #[derive(Debug, Clone, Copy)]
 pub struct ImageInputContract {
@@ -161,7 +169,8 @@ impl PreparedModel {
                 && imported.paired_workflow.is_none()
                 && imported.companion_sources.is_empty()
                 && imported.config_sources.is_empty()
-                && imported.image_geometry.is_none(),
+                && imported.image_geometry.is_none()
+                && imported.audio_geometry.is_none(),
             "fixed-capacity Host growth requires a Native CPU token-only GGUF without adapters, companion inputs, or custom model configuration; retain the ordinary decoder for this source"
         );
         ensure!(
@@ -301,6 +310,19 @@ impl PreparedModel {
         }
         None
     }
+    pub(crate) fn has_prepared_audio_span(&self) -> bool {
+        #[cfg(feature = "native-backend")]
+        {
+            self.import()
+                .and_then(|imported| imported.audio_geometry)
+                .is_some()
+        }
+        #[cfg(not(feature = "native-backend"))]
+        {
+            false
+        }
+    }
+
     pub fn image_input_contract(&self) -> Option<ImageInputContract> {
         #[cfg(feature = "native-backend")]
         if let Some((feature_positions, context_limit)) = self
@@ -640,6 +662,7 @@ pub(crate) struct PreparedImport {
     // Later workers compare known paths without reopening a replaced/unlinked file.
     pub(super) companion_selection: Option<crate::GgufSourceSelection>,
     pub(super) image_geometry: Option<(usize, usize)>,
+    pub(super) audio_geometry: Option<PreparedAudioGeometry>,
     kv_storage: super::ImportedKvStorage,
     pub(super) source_context: usize,
     pub(super) effective_context: usize,
@@ -1013,6 +1036,7 @@ impl PreparedImport {
                 config_sources,
                 companion_selection: None,
                 image_geometry: None,
+                audio_geometry: None,
                 adapter_product: None,
                 directory,
                 metadata,
@@ -1087,6 +1111,7 @@ impl PreparedImport {
                 config_sources,
                 companion_selection: None,
                 image_geometry: None,
+                audio_geometry: None,
                 adapter_product: None,
                 directory,
                 metadata,
@@ -1374,6 +1399,7 @@ impl PreparedImport {
                 .map(crate::GgufSourceSelection::absolute)
                 .transpose()?,
             image_geometry: None,
+            audio_geometry: None,
             adapter_product,
             directory,
             metadata,
@@ -1404,6 +1430,24 @@ impl PreparedImport {
                     config,
                     control,
                 )?,
+                gguf::MmprojFrontend::Audio => super::prepared_image::attach_audio(
+                    &mut imported,
+                    product,
+                    metadata_document,
+                    &group,
+                    config,
+                    control,
+                )?,
+                gguf::MmprojFrontend::VisionAndAudio => {
+                    super::prepared_image::attach_vision_and_audio(
+                        &mut imported,
+                        product,
+                        metadata_document,
+                        &group,
+                        config,
+                        control,
+                    )?
+                }
                 gguf::MmprojFrontend::RealtimeAudio => super::prepared_audio::attach(
                     &mut imported,
                     product,
