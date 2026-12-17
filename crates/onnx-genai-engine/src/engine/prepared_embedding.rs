@@ -3,11 +3,11 @@
 //! `jina-bert-v3`, `eurobert`, `gemma-embedding`, `gemma-embedding2`,
 //! `llama-embed`, `t5encoder`, `t5`) into a sealed single-component
 //! `PreparedWorkflow` compatible with `Engine::embed` and `/v1/embeddings`.
-use super::prepared_import::hash_compiler_source;
+use super::prepared_import::{hash_compiler_source, hash_gguf_shared_compiler_sources};
 use crate::pipeline::{NativeComponentGraph, PreparedWorkflow};
 use anyhow::{Context, ensure};
 use onnx_genai_metadata::InferenceMetadata;
-use onnx_genai_mobius::gguf::{self, ResolvedDecoder};
+use onnx_genai_mobius::gguf::ResolvedDecoder;
 use onnx_genai_mobius::models::encoder::EncoderPooling;
 use onnx_genai_model_io::Tokenizer;
 use sha2::{Digest, Sha256};
@@ -187,24 +187,12 @@ pub(super) fn build_embedding_workflow(
     );
 
     let mut hash = Sha256::new();
-    for (label, bytes) in gguf::compiler_source_inputs()
-        .into_iter()
-        .chain(onnx_genai_mobius::compiler_source_inputs())
-    {
-        hash_compiler_source(&mut hash, label, bytes);
-    }
-    for (label, bytes) in [
-        (
-            "ir/gguf_functions.rs",
-            include_bytes!("../../../onnx-runtime-ir/src/gguf_functions.rs").as_slice(),
-        ),
-        (
-            "engine/prepared_embedding.rs",
-            include_bytes!("prepared_embedding.rs"),
-        ),
-    ] {
-        hash_compiler_source(&mut hash, label, bytes);
-    }
+    hash_gguf_shared_compiler_sources(&mut hash);
+    hash_compiler_source(
+        &mut hash,
+        "engine/prepared_embedding.rs",
+        include_bytes!("prepared_embedding.rs"),
+    );
     crate::state_identity::part(&mut hash, b"nxrt.direct-gguf-embedding.v1");
     crate::state_identity::part(&mut hash, options_fingerprint.as_bytes());
     for digest in base_hash_inputs {

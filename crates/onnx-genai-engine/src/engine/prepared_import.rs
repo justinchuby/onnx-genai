@@ -22,6 +22,51 @@ pub(super) fn hash_compiler_source(hash: &mut sha2::Sha256, label: &str, bytes: 
     hash.update(&bytes[start..]);
 }
 
+/// Hash every Mobius compiler, `pkg.gguf` IR function, and GGUF vocabulary /
+/// tokenizer source shared across all direct GGUF preparation paths (decoder,
+/// decision, and embedding) so no prepared workflow identity can drift.
+#[cfg(feature = "native-backend")]
+pub(super) fn hash_gguf_shared_compiler_sources(hash: &mut sha2::Sha256) {
+    for (label, bytes) in onnx_genai_mobius::gguf::compiler_source_inputs()
+        .into_iter()
+        .chain(onnx_genai_mobius::compiler_source_inputs())
+    {
+        hash_compiler_source(hash, label, bytes);
+    }
+    for (label, bytes) in [
+        (
+            "ir/gguf_functions.rs",
+            include_bytes!("../../../onnx-runtime-ir/src/gguf_functions.rs").as_slice(),
+        ),
+        (
+            "model-io/gguf_vocabulary.rs",
+            include_bytes!("../../../onnx-genai-model-io/src/gguf_vocabulary.rs"),
+        ),
+        (
+            "model-io/gguf_byte_bpe.rs",
+            include_bytes!("../../../onnx-genai-model-io/src/gguf_byte_bpe.rs"),
+        ),
+        (
+            "model-io/gguf_token_attributes.rs",
+            include_bytes!("../../../onnx-genai-model-io/src/gguf_token_attributes.rs"),
+        ),
+        (
+            "model-io/gguf_sentencepiece_asset.rs",
+            include_bytes!("../../../onnx-genai-model-io/src/gguf_sentencepiece_asset.rs"),
+        ),
+        (
+            "model-io/gguf_sentencepiece.rs",
+            include_bytes!("../../../onnx-genai-model-io/src/gguf_sentencepiece.rs"),
+        ),
+        (
+            "model-io/tokenizer_model.rs",
+            include_bytes!("../../../onnx-genai-model-io/src/tokenizer_model.rs"),
+        ),
+    ] {
+        hash_compiler_source(hash, label, bytes);
+    }
+}
+
 /// Concrete public media edges declared by a prepared paired graph product.
 #[derive(Debug, Clone, Copy)]
 pub struct ImageInputContract {
@@ -1268,45 +1313,7 @@ impl PreparedImport {
             Some(product)
         };
         let mut hash = Sha256::new();
-        for (label, bytes) in gguf::compiler_source_inputs()
-            .into_iter()
-            .chain(onnx_genai_mobius::compiler_source_inputs())
-        {
-            hash_compiler_source(&mut hash, label, bytes);
-        }
-        hash_compiler_source(
-            &mut hash,
-            "ir/gguf_functions.rs",
-            include_bytes!("../../../onnx-runtime-ir/src/gguf_functions.rs"),
-        );
-        // Both raw GGUF vocabularies and embedded Hugging Face JSON paths invoke
-        // `gguf_vocabulary` + token-attribute/SentencePiece helpers (e.g.
-        // `generation_facts_for_json`), so always hash all three sources.
-        hash_compiler_source(
-            &mut hash,
-            "model-io/gguf_vocabulary.rs",
-            include_bytes!("../../../onnx-genai-model-io/src/gguf_vocabulary.rs"),
-        );
-        hash_compiler_source(
-            &mut hash,
-            "model-io/gguf_token_attributes.rs",
-            include_bytes!("../../../onnx-genai-model-io/src/gguf_token_attributes.rs"),
-        );
-        hash_compiler_source(
-            &mut hash,
-            "model-io/gguf_sentencepiece_asset.rs",
-            include_bytes!("../../../onnx-genai-model-io/src/gguf_sentencepiece_asset.rs"),
-        );
-        hash_compiler_source(
-            &mut hash,
-            "model-io/gguf_sentencepiece.rs",
-            include_bytes!("../../../onnx-genai-model-io/src/gguf_sentencepiece.rs"),
-        );
-        hash_compiler_source(
-            &mut hash,
-            "model-io/tokenizer_model.rs",
-            include_bytes!("../../../onnx-genai-model-io/src/tokenizer_model.rs"),
-        );
+        hash_gguf_shared_compiler_sources(&mut hash);
         if let Some(product) = &adapter_product {
             crate::state_identity::part(&mut hash, product.identity());
             hash_compiler_source(
