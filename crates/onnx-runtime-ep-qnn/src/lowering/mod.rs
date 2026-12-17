@@ -6,6 +6,7 @@
 //! quantized projections are fused internally inside [`qdq_fusion`].
 
 pub mod attention;
+pub mod multimodal;
 pub mod qdq_fusion;
 
 use std::collections::{HashMap, HashSet};
@@ -26,8 +27,9 @@ use crate::ffi::{
     QNN_DATATYPE_UINT_4, QNN_DATATYPE_UINT_8, QNN_DATATYPE_UINT_16, QNN_DATATYPE_UINT_32,
     QNN_DATATYPE_UINT_64, QNN_OP_PACKAGE_NAME_QTI_AISW, QNN_OPCONFIG_VERSION_1,
     QNN_PARAMTYPE_SCALAR, QNN_PARAMTYPE_TENSOR, QNN_TENSOR_TYPE_NATIVE, QNN_TENSOR_TYPE_STATIC,
-    Qnn_DataType_t, Qnn_OpConfig_t, Qnn_OpConfigUnion_t, Qnn_OpConfigV1_t, Qnn_Param_t,
-    Qnn_ParamUnion_t, Qnn_Scalar_t, Qnn_Tensor_t,
+    Qnn_DataType_t, Qnn_OpConfig_t, Qnn_OpConfig_t__bindgen_ty_1, Qnn_OpConfigV1_t, Qnn_Param_t,
+    Qnn_Param_t__bindgen_ty_1, Qnn_Scalar_t, Qnn_Tensor_t, qnn_scalar_bool, qnn_scalar_f32,
+    qnn_scalar_i32, qnn_scalar_u32, qnn_tensor_id,
 };
 use crate::runtime::QnnRuntime;
 use crate::shared_context::{OwnedQnnTensor, QuantEncoding};
@@ -257,11 +259,39 @@ pub fn read_const_f32_vec(
         DataType::Float16 => Some(
             bytes
                 .chunks_exact(2)
-                .map(|c| half::f16::from_le_bytes(c.try_into().unwrap()).to_f32())
+                .map(|c| f16_le_to_f32([c[0], c[1]]))
                 .collect(),
         ),
         _ => None,
     }
+}
+
+/// Pure-Rust IEEE-754 binary16 -> binary32 conversion (no inline asm, Miri-compatible).
+pub(crate) fn f16_le_to_f32(bytes: [u8; 2]) -> f32 {
+    let bits = u16::from_le_bytes(bytes);
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exp = ((bits >> 10) & 0x1F) as u32;
+    let mant = (bits & 0x03FF) as u32;
+    let f32_bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            // Subnormal f16 -> normal f32.
+            let mut m = mant;
+            let mut e: i32 = -14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03FF;
+            sign | (((e + 127) as u32) << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7F80_0000 | (mant << 13)
+    } else {
+        sign | ((exp + 112) << 23) | (mant << 13)
+    };
+    f32::from_bits(f32_bits)
 }
 
 /// Read a constant integer/quantized zero-point initializer as `Vec<i32>`.
@@ -385,22 +415,22 @@ impl OwnedQnnOpConfig {
             match param {
                 QnnParamSpec::ScalarBool { name, value } => {
                     param_names.push(CString::new(*name).expect("static ASCII"));
-                    param_scalars.push(Some(Qnn_Scalar_t::from_bool(*value)));
+                    param_scalars.push(Some(qnn_scalar_bool(*value)));
                     param_tensors.push(None);
                 }
                 QnnParamSpec::ScalarU32 { name, value } => {
                     param_names.push(CString::new(*name).expect("static ASCII"));
-                    param_scalars.push(Some(Qnn_Scalar_t::from_u32(*value)));
+                    param_scalars.push(Some(qnn_scalar_u32(*value)));
                     param_tensors.push(None);
                 }
                 QnnParamSpec::ScalarI32 { name, value } => {
                     param_names.push(CString::new(*name).expect("static ASCII"));
-                    param_scalars.push(Some(Qnn_Scalar_t::from_i32(*value)));
+                    param_scalars.push(Some(qnn_scalar_i32(*value)));
                     param_tensors.push(None);
                 }
                 QnnParamSpec::ScalarF32 { name, value } => {
                     param_names.push(CString::new(*name).expect("static ASCII"));
-                    param_scalars.push(Some(Qnn_Scalar_t::from_f32(*value)));
+                    param_scalars.push(Some(qnn_scalar_f32(*value)));
                     param_tensors.push(None);
                 }
                 QnnParamSpec::TensorU32 { name, dims, values } => {
@@ -478,7 +508,7 @@ impl OwnedQnnOpConfig {
                     ));
                 }
                 // SAFETY: `raw` is V1 and updated with the backend-assigned tensor ID.
-                let id = unsafe { raw.id() };
+                let id = unsafe { qnn_tensor_id(&raw) };
                 tensor.set_id(id);
             }
         }
@@ -494,7 +524,7 @@ impl OwnedQnnOpConfig {
                 raw_params.push(Qnn_Param_t {
                     paramType: QNN_PARAMTYPE_SCALAR,
                     name: self.param_names[i].as_ptr(),
-                    value: Qnn_ParamUnion_t {
+                    __bindgen_anon_1: Qnn_Param_t__bindgen_ty_1 {
                         scalarParam: scalar,
                     },
                 });
@@ -502,7 +532,7 @@ impl OwnedQnnOpConfig {
                 raw_params.push(Qnn_Param_t {
                     paramType: QNN_PARAMTYPE_TENSOR,
                     name: self.param_names[i].as_ptr(),
-                    value: Qnn_ParamUnion_t {
+                    __bindgen_anon_1: Qnn_Param_t__bindgen_ty_1 {
                         tensorParam: tensor.to_raw_tensor(),
                     },
                 });
@@ -522,7 +552,7 @@ impl OwnedQnnOpConfig {
 
         let op_cfg = Qnn_OpConfig_t {
             version: QNN_OPCONFIG_VERSION_1,
-            body: Qnn_OpConfigUnion_t {
+            __bindgen_anon_1: Qnn_OpConfig_t__bindgen_ty_1 {
                 v1: Qnn_OpConfigV1_t {
                     name: self.name.as_ptr(),
                     packageName: self.package_name.as_ptr(),
@@ -710,24 +740,67 @@ pub fn lower_graph_candidates(
         }
 
         // Pass 1B: Collapse closed `DQ -> Op -> Q` residual chains anchored at trailing
-        // `QuantizeLinear` via declarative `QDQ_BINARY_RESIDUAL_PATTERN` / `QDQ_UNARY_RESIDUAL_PATTERN`.
+        // `QuantizeLinear` (and multi-output `DQ -> Split -> [Q, ...]`) so fixed-point
+        // residuals, norms, biases, RoPE, and GQA stay quantized without FP16/FP32 round-trips.
         for &node_id in &topo {
             if claimed_by_fusion.contains(&node_id) || results.contains_key(&node_id) {
                 continue;
             }
             let node = graph.node(node_id);
-            if let Some(Ok(unit)) = qdq_fusion::try_lower_qdq_residual_at_quantize(
-                runtime,
-                graph,
-                &session,
-                node,
-                resolver,
-                &claimed_by_fusion,
-            ) {
+            let fused_unit = if node.op_type == "Split" {
+                qdq_fusion::try_lower_qdq_split(runtime, graph, node, resolver, &claimed_by_fusion)
+            } else {
+                qdq_fusion::try_lower_qdq_residual_at_quantize(
+                    runtime,
+                    graph,
+                    &session,
+                    node,
+                    resolver,
+                    &claimed_by_fusion,
+                )
+            };
+            if let Some(Ok(unit)) = fused_unit {
                 for &cid in &unit.consumed_nodes {
                     claimed_by_fusion.insert(cid);
                 }
                 results.insert(node_id, Ok(unit));
+            }
+        }
+
+        // Pass 1C: Prune multi-consumer `DequantizeLinear` nodes (e.g. `RmsNorm -> Q -> DQ`
+        // fanning out to `Q/K/V` or `gate/up`) ONLY when:
+        //   - not a graph output,
+        //   - not lexically captured by any subgraph (`If`/`Loop`/`Scan`),
+        //   - all direct consumers were fused in Pass 1A/1B, AND
+        //   - no lowered unit still reads `dq_out_vid` as an `OnnxValue` operand.
+        let referenced_by_fused_ops: HashSet<ValueId> = results
+            .values()
+            .filter_map(|r| r.as_ref().ok())
+            .flat_map(|u| u.ops.iter())
+            .flat_map(|op| op.inputs.iter())
+            .filter_map(|t| match t {
+                LoweredTensor::OnnxValue { value_id, .. } => Some(*value_id),
+                _ => None,
+            })
+            .collect();
+        for (&dq_out_vid, pair) in &qdq_map {
+            if claimed_by_fusion.contains(&pair.dq_node)
+                || graph.value(dq_out_vid).is_graph_output()
+                || captured.contains(&dq_out_vid)
+                || referenced_by_fused_ops.contains(&dq_out_vid)
+            {
+                continue;
+            }
+            let consumers = graph.consumers(dq_out_vid);
+            if !consumers.is_empty() && consumers.iter().all(|c| claimed_by_fusion.contains(c)) {
+                claimed_by_fusion.insert(pair.dq_node);
+                results.insert(
+                    pair.dq_node,
+                    Ok(LoweredUnit {
+                        consumed_nodes: vec![pair.dq_node],
+                        ops: Vec::new(),
+                    }),
+                );
             }
         }
     }
@@ -1552,14 +1625,21 @@ pub fn lower_standard_node(
         // ── Standard Opset 23 Attention (zero com.microsoft::GroupQueryAttention) ──
         "Attention" => attention::lower_standard_attention(backend, graph, node, resolver),
 
-        _ => Err(QnnError::UnsupportedOp {
-            backend,
-            node: node_name,
-            domain: domain.to_string(),
-            op_type: op.to_string(),
-            reason: format!(
-                "operator '{op}' is not mapped in QNN EP standard lowering; it will run on CPU fallback if enabled"
-            ),
-        }),
+        _ => {
+            if let Some(res) =
+                multimodal::try_lower_multimodal_or_general_op(backend, graph, node, resolver)
+            {
+                return res;
+            }
+            Err(QnnError::UnsupportedOp {
+                backend,
+                node: node_name,
+                domain: domain.to_string(),
+                op_type: op.to_string(),
+                reason: format!(
+                    "operator '{op}' is not mapped in QNN EP standard lowering; it will run on CPU fallback if enabled"
+                ),
+            })
+        }
     }
 }

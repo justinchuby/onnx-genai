@@ -28,14 +28,19 @@ use crate::ffi::{
     QNN_QUANTIZATION_ENCODING_BW_SCALE_OFFSET, QNN_QUANTIZATION_ENCODING_SCALE_OFFSET, QNN_SUCCESS,
     QNN_TENSOR_DATA_FORMAT_DENSE, QNN_TENSOR_TYPE_STATIC, QNN_TENSOR_VERSION_1,
     QNN_TENSORMEMTYPE_RAW, Qnn_AxisScaleOffset_t, Qnn_BlockEncoding_t, Qnn_BlockwiseExpansion_t,
-    Qnn_BlockwiseExpansionScales_t, Qnn_BwAxisScaleOffset_t, Qnn_BwScaleOffset_t,
+    Qnn_BlockwiseExpansion_t__bindgen_ty_1, Qnn_BwAxisScaleOffset_t, Qnn_BwScaleOffset_t,
     Qnn_ClientBuffer_t, Qnn_ContextBinarySize_t, Qnn_ContextHandle_t, Qnn_DataType_t,
-    Qnn_GraphHandle_t, Qnn_QuantizeParams_t, Qnn_QuantizeParamsUnion_t, Qnn_ScaleOffset_t,
-    Qnn_Tensor_t, Qnn_TensorType_t, Qnn_TensorUnion_t, Qnn_TensorV1_t, Qnn_TensorV1Data_t,
-    QnnContext_Config_t, QnnContext_ConfigUnion_t, QnnGpuContext_CustomConfig_t,
-    QnnGpuContext_CustomConfigUnion_t, QnnGpuGraph_CustomConfig_t, QnnGraph_Config_t,
-    QnnGraph_ConfigUnion_t, QnnHtpContext_CustomConfig_t, QnnHtpGraph_CustomConfig_t,
-    qnn_dtype_storage_bytes,
+    Qnn_GraphHandle_t, Qnn_QuantizeParams_t, Qnn_QuantizeParams_t__bindgen_ty_1, Qnn_ScaleOffset_t,
+    Qnn_Tensor_t, Qnn_Tensor_t__bindgen_ty_1, Qnn_TensorType_t, Qnn_TensorV1_t,
+    Qnn_TensorV1_t__bindgen_ty_1, QnnContext_Config_t, QnnContext_Config_t__bindgen_ty_1,
+    QnnGpuContext_CustomConfig_t, QnnGpuContext_CustomConfig_t__bindgen_ty_1,
+    QnnGpuGraph_CustomConfig_t, QnnGraph_Config_t, QnnGraph_Config_t__bindgen_ty_1,
+    QnnHtpContext_CustomConfig_t, QnnHtpGraph_CustomConfig_t, htp_context_io_mem_estimation,
+    htp_context_share_resources, htp_context_weight_sharing, htp_graph_advanced_activation_fusion,
+    htp_graph_enable_dlbc, htp_graph_enable_dlbc_weights, htp_graph_num_hvx_threads,
+    htp_graph_optimization_level, htp_graph_precision, htp_graph_vtcm_size_mb,
+    htp_graph_weights_packing, qnn_client_buffer_null, qnn_dtype_storage_bytes,
+    qnn_quantize_params_undefined, qnn_tensor_id,
 };
 use crate::runtime::{ContextBinaryMetadata, QnnRuntime};
 
@@ -350,7 +355,7 @@ impl OwnedQnnTensor {
                     numBlocksPerAxis: *num_blocks_per_axis,
                     blockScaleBitwidth: *block_scale_bitwidth,
                     blockScaleStorageType: QNN_BLOCKWISE_EXPANSION_BITWIDTH_SCALE_STORAGE_8,
-                    blockScales: Qnn_BlockwiseExpansionScales_t {
+                    __bindgen_anon_1: Qnn_BlockwiseExpansion_t__bindgen_ty_1 {
                         blocksScale8: std::ptr::null_mut(),
                     },
                 });
@@ -384,18 +389,18 @@ impl OwnedQnnTensor {
     /// Callers must keep `self` alive and unmoved/unmutated for the duration of the FFI call.
     pub fn to_raw_tensor(&mut self) -> Qnn_Tensor_t {
         let quantize_params = match &mut self.quant_storage {
-            OwnedQuantStorage::None => Qnn_QuantizeParams_t::default(),
+            OwnedQuantStorage::None => qnn_quantize_params_undefined(),
             OwnedQuantStorage::ScaleOffset(so) => Qnn_QuantizeParams_t {
                 encodingDefinition: QNN_DEFINITION_DEFINED,
                 quantizationEncoding: QNN_QUANTIZATION_ENCODING_SCALE_OFFSET,
-                encoding: Qnn_QuantizeParamsUnion_t {
+                __bindgen_anon_1: Qnn_QuantizeParams_t__bindgen_ty_1 {
                     scaleOffsetEncoding: *so,
                 },
             },
             OwnedQuantStorage::AxisScaleOffset { axis, entries } => Qnn_QuantizeParams_t {
                 encodingDefinition: QNN_DEFINITION_DEFINED,
                 quantizationEncoding: QNN_QUANTIZATION_ENCODING_AXIS_SCALE_OFFSET,
-                encoding: Qnn_QuantizeParamsUnion_t {
+                __bindgen_anon_1: Qnn_QuantizeParams_t__bindgen_ty_1 {
                     axisScaleOffsetEncoding: Qnn_AxisScaleOffset_t {
                         axis: *axis,
                         numScaleOffsets: entries.len() as u32,
@@ -410,7 +415,7 @@ impl OwnedQnnTensor {
             OwnedQuantStorage::BwScaleOffset(bw) => Qnn_QuantizeParams_t {
                 encodingDefinition: QNN_DEFINITION_DEFINED,
                 quantizationEncoding: QNN_QUANTIZATION_ENCODING_BW_SCALE_OFFSET,
-                encoding: Qnn_QuantizeParamsUnion_t {
+                __bindgen_anon_1: Qnn_QuantizeParams_t__bindgen_ty_1 {
                     bwScaleOffsetEncoding: *bw,
                 },
             },
@@ -422,7 +427,7 @@ impl OwnedQnnTensor {
             } => Qnn_QuantizeParams_t {
                 encodingDefinition: QNN_DEFINITION_DEFINED,
                 quantizationEncoding: QNN_QUANTIZATION_ENCODING_BW_AXIS_SCALE_OFFSET,
-                encoding: Qnn_QuantizeParamsUnion_t {
+                __bindgen_anon_1: Qnn_QuantizeParams_t__bindgen_ty_1 {
                     bwAxisScaleOffsetEncoding: Qnn_BwAxisScaleOffset_t {
                         bitwidth: *bitwidth,
                         axis: *axis,
@@ -445,7 +450,7 @@ impl OwnedQnnTensor {
             } => Qnn_QuantizeParams_t {
                 encodingDefinition: QNN_DEFINITION_DEFINED,
                 quantizationEncoding: QNN_QUANTIZATION_ENCODING_BLOCK,
-                encoding: Qnn_QuantizeParamsUnion_t {
+                __bindgen_anon_1: Qnn_QuantizeParams_t__bindgen_ty_1 {
                     blockEncoding: Qnn_BlockEncoding_t {
                         blockSize: if block_size.is_empty() {
                             std::ptr::null_mut()
@@ -470,7 +475,7 @@ impl OwnedQnnTensor {
                 } else {
                     entries.as_mut_ptr()
                 };
-                struct_box.blockScales = Qnn_BlockwiseExpansionScales_t {
+                struct_box.__bindgen_anon_1 = Qnn_BlockwiseExpansion_t__bindgen_ty_1 {
                     blocksScale8: if block_scales.is_empty() {
                         std::ptr::null_mut()
                     } else {
@@ -480,7 +485,7 @@ impl OwnedQnnTensor {
                 Qnn_QuantizeParams_t {
                     encodingDefinition: QNN_DEFINITION_DEFINED,
                     quantizationEncoding: QNN_QUANTIZATION_ENCODING_BLOCKWISE_EXPANSION,
-                    encoding: Qnn_QuantizeParamsUnion_t {
+                    __bindgen_anon_1: Qnn_QuantizeParams_t__bindgen_ty_1 {
                         blockwiseExpansion: &mut **struct_box as *mut Qnn_BlockwiseExpansion_t,
                     },
                 }
@@ -496,16 +501,16 @@ impl OwnedQnnTensor {
                 },
                 dataSize: bytes.len() as u32,
             },
-            None => Qnn_ClientBuffer_t::default(),
+            None => qnn_client_buffer_null(),
         };
 
         Qnn_Tensor_t {
             version: QNN_TENSOR_VERSION_1,
-            body: Qnn_TensorUnion_t {
+            __bindgen_anon_1: Qnn_Tensor_t__bindgen_ty_1 {
                 v1: Qnn_TensorV1_t {
                     id: self.id,
                     name: self.name.as_ptr(),
-                    r#type: self.tensor_type,
+                    type_: self.tensor_type,
                     dataFormat: QNN_TENSOR_DATA_FORMAT_DENSE,
                     dataType: self.data_type,
                     quantizeParams: quantize_params,
@@ -516,7 +521,7 @@ impl OwnedQnnTensor {
                         self.dims.as_mut_ptr()
                     },
                     memType: QNN_TENSORMEMTYPE_RAW,
-                    data: Qnn_TensorV1Data_t {
+                    __bindgen_anon_1: Qnn_TensorV1_t__bindgen_ty_1 {
                         clientBuf: client_buf,
                     },
                 },
@@ -601,6 +606,8 @@ pub struct RegisteredContextWeight {
 pub struct SharedContextStats {
     /// Number of unique constant weights registered in this context.
     pub unique_weights: usize,
+    /// Cumulative raw bytes of unique weights registered in this context.
+    pub unique_weight_bytes: u64,
     /// Number of times a graph reused an already-registered weight via `WeightId` match.
     pub deduplicated_weight_hits: usize,
     /// Cumulative raw weight bytes saved by cross-session/cross-graph deduplication.
@@ -609,6 +616,8 @@ pub struct SharedContextStats {
     pub graphs_compiled: usize,
     /// Number of graphs retrieved from a deserialized context binary.
     pub graphs_retrieved: usize,
+    /// Byte length of the most recently serialized context binary (if `serialize_binary` ran).
+    pub last_serialized_binary_bytes: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -707,17 +716,40 @@ impl QnnSharedContext {
 
         let mut ctx_handle: Qnn_ContextHandle_t = std::ptr::null_mut();
         // SAFETY: `binary` stays alive for the synchronous `contextCreateFromBinary` call.
-        let status = unsafe {
-            create_from_bin(
-                runtime.backend_handle(),
-                runtime.device_handle(),
-                std::ptr::null(),
-                binary.as_ptr().cast(),
-                binary.len() as Qnn_ContextBinarySize_t,
-                &mut ctx_handle,
-                std::ptr::null_mut(),
-            )
-        };
+        let status =
+            if runtime.backend() == QnnBackendKind::Htp && runtime.config().htp.share_resources {
+                let mut share_cfg = htp_context_share_resources(true);
+                let ctx_cfg = QnnContext_Config_t {
+                    option: QNN_CONTEXT_CONFIG_OPTION_CUSTOM,
+                    __bindgen_anon_1: QnnContext_Config_t__bindgen_ty_1 {
+                        customConfig: (&mut share_cfg as *mut QnnHtpContext_CustomConfig_t).cast(),
+                    },
+                };
+                let mut ptrs: [*const QnnContext_Config_t; 2] = [&ctx_cfg, std::ptr::null()];
+                unsafe {
+                    create_from_bin(
+                        runtime.backend_handle(),
+                        runtime.device_handle(),
+                        ptrs.as_mut_ptr(),
+                        binary.as_ptr().cast(),
+                        binary.len() as Qnn_ContextBinarySize_t,
+                        &mut ctx_handle,
+                        std::ptr::null_mut(),
+                    )
+                }
+            } else {
+                unsafe {
+                    create_from_bin(
+                        runtime.backend_handle(),
+                        runtime.device_handle(),
+                        std::ptr::null_mut(),
+                        binary.as_ptr().cast(),
+                        binary.len() as Qnn_ContextBinarySize_t,
+                        &mut ctx_handle,
+                        std::ptr::null_mut(),
+                    )
+                }
+            };
         if status != QNN_SUCCESS || ctx_handle.is_null() {
             return Err(QnnError::from_status(
                 runtime.backend(),
@@ -843,7 +875,7 @@ impl QnnSharedContext {
             let status = unsafe { create_ctx_tensor(inner.context_handle, &mut raw_tensor) };
             if status == QNN_SUCCESS {
                 // SAFETY: `raw_tensor` is V1 and written by QNN with its assigned ID.
-                let assigned_id = unsafe { raw_tensor.id() };
+                let assigned_id = unsafe { qnn_tensor_id(&raw_tensor) };
                 (true, assigned_id)
             } else if (status & 0xFFFF) == 1000 {
                 // Backend returned QNN_COMMON_ERROR_NOT_SUPPORTED for context tensors:
@@ -877,6 +909,10 @@ impl QnnSharedContext {
         };
         inner.weights.insert(weight_id, entry.clone());
         inner.stats.unique_weights = inner.weights.len();
+        inner.stats.unique_weight_bytes = inner
+            .stats
+            .unique_weight_bytes
+            .saturating_add(raw_bytes.len() as u64);
         Ok(entry)
     }
 
@@ -928,7 +964,10 @@ impl QnnSharedContext {
     }
 
     /// Record metadata for a freshly finalized graph in this shared context.
-    pub fn record_finalized_graph(
+    ///
+    /// # Safety
+    /// `handle` must be a valid, finalized `Qnn_GraphHandle_t` owned by `self`.
+    pub(crate) unsafe fn record_finalized_graph(
         &self,
         name: String,
         handle: Qnn_GraphHandle_t,
@@ -997,7 +1036,7 @@ impl QnnSharedContext {
     /// Serialize the entire shared context (all finalized graphs + ONE deduplicated copy of
     /// shared weights) into a single QNN context binary blob via `QnnContext_getBinary`.
     pub fn serialize_binary(&self) -> Result<Vec<u8>> {
-        let inner = self.inner.lock().expect("QnnSharedContext mutex poisoned");
+        let mut inner = self.inner.lock().expect("QnnSharedContext mutex poisoned");
         let get_size_fn = self.runtime.vtable().contextGetBinarySize.ok_or_else(|| {
             QnnError::MissingVtableEntry {
                 backend: self.runtime.backend(),
@@ -1049,6 +1088,7 @@ impl QnnSharedContext {
         }
         let written_usize = usize::try_from(written).unwrap_or(buf_len).min(buf_len);
         buf.truncate(written_usize);
+        inner.stats.last_serialized_binary_bytes = Some(written_usize);
         Ok(buf)
     }
 
@@ -1162,21 +1202,33 @@ fn create_qnn_context(runtime: &QnnRuntime) -> Result<Qnn_ContextHandle_t> {
 
     let status = match runtime.backend() {
         QnnBackendKind::Htp => {
-            if runtime.config().htp.weight_sharing_enabled {
-                let mut htp_custom = QnnHtpContext_CustomConfig_t::weight_sharing(true);
-                let ctx_cfg = QnnContext_Config_t {
-                    option: QNN_CONTEXT_CONFIG_OPTION_CUSTOM,
-                    value: QnnContext_ConfigUnion_t {
-                        customConfig: (&mut htp_custom as *mut QnnHtpContext_CustomConfig_t).cast(),
-                    },
-                };
-                let ptrs: [*const QnnContext_Config_t; 2] = [&ctx_cfg, std::ptr::null()];
-                // SAFETY: `htp_custom`, `ctx_cfg`, and `ptrs` stay alive for the synchronous call.
+            let htp = &runtime.config().htp;
+            let mut htp_customs: Vec<QnnHtpContext_CustomConfig_t> = Vec::with_capacity(3);
+            if htp.weight_sharing_enabled {
+                htp_customs.push(htp_context_weight_sharing(true));
+            }
+            if htp.io_mem_estimation {
+                htp_customs.push(htp_context_io_mem_estimation(true));
+            }
+            if !htp_customs.is_empty() {
+                let ctx_cfgs: Vec<QnnContext_Config_t> = htp_customs
+                    .iter_mut()
+                    .map(|c| QnnContext_Config_t {
+                        option: QNN_CONTEXT_CONFIG_OPTION_CUSTOM,
+                        __bindgen_anon_1: QnnContext_Config_t__bindgen_ty_1 {
+                            customConfig: (c as *mut QnnHtpContext_CustomConfig_t).cast(),
+                        },
+                    })
+                    .collect();
+                let mut ptrs: Vec<*const QnnContext_Config_t> =
+                    ctx_cfgs.iter().map(|c| c as *const _).collect();
+                ptrs.push(std::ptr::null());
+                // SAFETY: `htp_customs`, `ctx_cfgs`, and `ptrs` stay alive for the synchronous call.
                 unsafe {
                     create_fn(
                         runtime.backend_handle(),
                         runtime.device_handle(),
-                        ptrs.as_ptr(),
+                        ptrs.as_mut_ptr(),
                         &mut ctx_handle,
                     )
                 }
@@ -1186,7 +1238,7 @@ fn create_qnn_context(runtime: &QnnRuntime) -> Result<Qnn_ContextHandle_t> {
                     create_fn(
                         runtime.backend_handle(),
                         runtime.device_handle(),
-                        std::ptr::null(),
+                        std::ptr::null_mut(),
                         &mut ctx_handle,
                     )
                 }
@@ -1212,14 +1264,14 @@ fn create_qnn_context(runtime: &QnnRuntime) -> Result<Qnn_ContextHandle_t> {
             let mut gpu_customs: Vec<QnnGpuContext_CustomConfig_t> = Vec::with_capacity(2);
             gpu_customs.push(QnnGpuContext_CustomConfig_t {
                 option: QNN_GPU_CONTEXT_CONFIG_OPTION_PERF_HINT,
-                value: QnnGpuContext_CustomConfigUnion_t {
+                __bindgen_anon_1: QnnGpuContext_CustomConfig_t__bindgen_ty_1 {
                     perfHint: perf_hint,
                 },
             });
             if let Some(ref cs) = repo_cstr {
                 gpu_customs.push(QnnGpuContext_CustomConfig_t {
                     option: QNN_GPU_CONTEXT_CONFIG_OPTION_KERNEL_REPO_DIR,
-                    value: QnnGpuContext_CustomConfigUnion_t {
+                    __bindgen_anon_1: QnnGpuContext_CustomConfig_t__bindgen_ty_1 {
                         kernelRepoDir: cs.as_ptr(),
                     },
                 });
@@ -1228,7 +1280,7 @@ fn create_qnn_context(runtime: &QnnRuntime) -> Result<Qnn_ContextHandle_t> {
                 .iter_mut()
                 .map(|c| QnnContext_Config_t {
                     option: QNN_CONTEXT_CONFIG_OPTION_CUSTOM,
-                    value: QnnContext_ConfigUnion_t {
+                    __bindgen_anon_1: QnnContext_Config_t__bindgen_ty_1 {
                         customConfig: (c as *mut QnnGpuContext_CustomConfig_t).cast(),
                     },
                 })
@@ -1241,7 +1293,7 @@ fn create_qnn_context(runtime: &QnnRuntime) -> Result<Qnn_ContextHandle_t> {
                 create_fn(
                     runtime.backend_handle(),
                     runtime.device_handle(),
-                    ptrs.as_ptr(),
+                    ptrs.as_mut_ptr(),
                     &mut ctx_handle,
                 )
             }
@@ -1264,7 +1316,7 @@ fn create_graph_with_backend_config(
     create_fn: unsafe extern "C" fn(
         Qnn_ContextHandle_t,
         *const std::ffi::c_char,
-        *const *const QnnGraph_Config_t,
+        *mut *const QnnGraph_Config_t,
         *mut Qnn_GraphHandle_t,
     ) -> crate::ffi::Qnn_ErrorHandle_t,
     context_handle: Qnn_ContextHandle_t,
@@ -1274,32 +1326,49 @@ fn create_graph_with_backend_config(
     match runtime.backend() {
         QnnBackendKind::Htp => {
             let htp = &runtime.config().htp;
-            let mut customs: Vec<QnnHtpGraph_CustomConfig_t> = Vec::with_capacity(4);
+            let mut customs: Vec<QnnHtpGraph_CustomConfig_t> = Vec::with_capacity(6);
             if htp.optimization_level > 0 {
-                customs.push(QnnHtpGraph_CustomConfig_t::optimization_level(f32::from(
+                customs.push(htp_graph_optimization_level(f32::from(
                     htp.optimization_level.clamp(1, 3),
                 )));
             }
             if htp.precision == HtpPrecision::Float16 {
-                customs.push(QnnHtpGraph_CustomConfig_t::precision(QNN_PRECISION_FLOAT16));
+                customs.push(htp_graph_precision(QNN_PRECISION_FLOAT16));
             }
             if let Some(vtcm) = htp.vtcm_size_mb {
-                customs.push(QnnHtpGraph_CustomConfig_t::vtcm_size_mb(vtcm));
+                customs.push(htp_graph_vtcm_size_mb(vtcm));
             }
             if let Some(hvx) = htp.num_hvx_threads {
-                customs.push(QnnHtpGraph_CustomConfig_t::num_hvx_threads(u64::from(hvx)));
+                customs.push(htp_graph_num_hvx_threads(u64::from(hvx)));
+            }
+            if htp.enable_dlbc {
+                customs.push(htp_graph_enable_dlbc(true));
+            }
+            if htp.enable_dlbc_weights {
+                customs.push(htp_graph_enable_dlbc_weights(true));
+            }
+            if htp.weights_packing {
+                customs.push(htp_graph_weights_packing(true));
+            }
+            if htp.advanced_activation_fusion {
+                customs.push(htp_graph_advanced_activation_fusion(true));
             }
             if customs.is_empty() {
                 // SAFETY: NULL config requests default HTP graph settings.
                 return unsafe {
-                    create_fn(context_handle, cname.as_ptr(), std::ptr::null(), out_graph)
+                    create_fn(
+                        context_handle,
+                        cname.as_ptr(),
+                        std::ptr::null_mut(),
+                        out_graph,
+                    )
                 };
             }
             let graph_cfgs: Vec<QnnGraph_Config_t> = customs
                 .iter_mut()
                 .map(|c| QnnGraph_Config_t {
                     option: QNN_GRAPH_CONFIG_OPTION_CUSTOM,
-                    value: QnnGraph_ConfigUnion_t {
+                    __bindgen_anon_1: QnnGraph_Config_t__bindgen_ty_1 {
                         customConfig: (c as *mut QnnHtpGraph_CustomConfig_t).cast(),
                     },
                 })
@@ -1308,7 +1377,7 @@ fn create_graph_with_backend_config(
                 graph_cfgs.iter().map(|c| c as *const _).collect();
             ptrs.push(std::ptr::null());
             // SAFETY: `customs`, `graph_cfgs`, and `ptrs` remain live for the synchronous call.
-            unsafe { create_fn(context_handle, cname.as_ptr(), ptrs.as_ptr(), out_graph) }
+            unsafe { create_fn(context_handle, cname.as_ptr(), ptrs.as_mut_ptr(), out_graph) }
         }
         QnnBackendKind::Gpu => {
             let gpu = &runtime.config().gpu;
@@ -1326,13 +1395,13 @@ fn create_graph_with_backend_config(
             };
             let graph_cfg = QnnGraph_Config_t {
                 option: QNN_GRAPH_CONFIG_OPTION_CUSTOM,
-                value: QnnGraph_ConfigUnion_t {
+                __bindgen_anon_1: QnnGraph_Config_t__bindgen_ty_1 {
                     customConfig: (&mut gpu_custom as *mut QnnGpuGraph_CustomConfig_t).cast(),
                 },
             };
-            let ptrs: [*const QnnGraph_Config_t; 2] = [&graph_cfg, std::ptr::null()];
+            let mut ptrs: [*const QnnGraph_Config_t; 2] = [&graph_cfg, std::ptr::null()];
             // SAFETY: `gpu_custom`, `graph_cfg`, and `ptrs` stay alive for the synchronous call.
-            unsafe { create_fn(context_handle, cname.as_ptr(), ptrs.as_ptr(), out_graph) }
+            unsafe { create_fn(context_handle, cname.as_ptr(), ptrs.as_mut_ptr(), out_graph) }
         }
     }
 }

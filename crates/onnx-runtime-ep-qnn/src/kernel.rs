@@ -10,7 +10,8 @@ use crate::error::{QnnError, Result};
 use crate::ffi::{
     QNN_SUCCESS, QNN_TENSOR_DATA_FORMAT_DENSE, QNN_TENSOR_TYPE_APP_READ, QNN_TENSOR_TYPE_APP_WRITE,
     QNN_TENSOR_VERSION_1, QNN_TENSORMEMTYPE_MEMHANDLE, Qnn_ClientBuffer_t, Qnn_GraphHandle_t,
-    Qnn_Tensor_t, Qnn_TensorUnion_t, Qnn_TensorV1_t, Qnn_TensorV1Data_t,
+    Qnn_Tensor_t, Qnn_Tensor_t__bindgen_ty_1, Qnn_TensorV1_t, Qnn_TensorV1_t__bindgen_ty_1,
+    qnn_quantize_params_undefined,
 };
 use crate::rpcmem::{RegisteredQnnMem, RpcMemBuffer};
 use crate::shared_context::{IoTensorSpec, OwnedQnnTensor, QnnSharedContext};
@@ -27,6 +28,99 @@ struct ZeroCopySlot {
 unsafe impl Send for ZeroCopySlot {}
 unsafe impl Sync for ZeroCopySlot {}
 
+/// Pre-allocated raw `Qnn_Tensor_t` descriptors backed by pinned [`OwnedQnnTensor`]
+/// metadata so `QnnCompiledGraphKernel::execute_raw` performs **zero heap allocations**
+/// on the decode/prefill hot path.
+///
+/// Field drop order is significant: `raw_inputs` / `raw_outputs` drop before
+/// `_owned_inputs` / `_owned_outputs`.
+struct PreparedRawIo {
+    raw_inputs: Vec<Qnn_Tensor_t>,
+    raw_outputs: Vec<Qnn_Tensor_t>,
+    initialized: bool,
+    _owned_inputs: Box<[OwnedQnnTensor]>,
+    _owned_outputs: Box<[OwnedQnnTensor]>,
+}
+
+// SAFETY: `PreparedRawIo` is exclusively accessed under `Mutex`, and all raw pointers
+// inside `raw_inputs` / `raw_outputs` point either to `_owned_inputs` / `_owned_outputs`
+// (which never move or reallocate after `initialized = true`) or to caller slices updated
+// for the duration of one synchronous `QnnGraph_execute` call.
+unsafe impl Send for PreparedRawIo {}
+
+impl PreparedRawIo {
+    fn new(inputs: &[IoTensorSpec], outputs: &[IoTensorSpec]) -> Result<Self> {
+        let owned_inputs = inputs
+            .iter()
+            .map(|spec| {
+                OwnedQnnTensor::new(
+                    spec.qnn_id,
+                    &spec.qnn_name,
+                    QNN_TENSOR_TYPE_APP_WRITE,
+                    spec.data_type,
+                    &spec.dims,
+                    &spec.quant,
+                    None,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_boxed_slice();
+        let owned_outputs = outputs
+            .iter()
+            .map(|spec| {
+                OwnedQnnTensor::new(
+                    spec.qnn_id,
+                    &spec.qnn_name,
+                    QNN_TENSOR_TYPE_APP_READ,
+                    spec.data_type,
+                    &spec.dims,
+                    &spec.quant,
+                    None,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_boxed_slice();
+        Ok(Self {
+            raw_inputs: Vec::with_capacity(inputs.len()),
+            raw_outputs: Vec::with_capacity(outputs.len()),
+            initialized: false,
+            _owned_inputs: owned_inputs,
+            _owned_outputs: owned_outputs,
+        })
+    }
+
+    /// Materialize the `Qnn_Tensor_t` template arrays once (after `self` is pinned inside
+    /// `Arc<CompiledGraphInner>` so internal pointers stay valid under Stacked Borrows).
+    fn ensure_initialized(&mut self) {
+        if !self.initialized {
+            self.raw_inputs.clear();
+            for owned in self._owned_inputs.iter_mut() {
+                self.raw_inputs.push(owned.to_raw_tensor());
+            }
+            self.raw_outputs.clear();
+            for owned in self._owned_outputs.iter_mut() {
+                self.raw_outputs.push(owned.to_raw_tensor());
+            }
+            self.initialized = true;
+        }
+    }
+}
+
+/// Pre-allocated `rpcmem` zero-copy staging state (initialized once, zero allocations per call).
+struct ZeroCopyState {
+    raw_inputs: Vec<Qnn_Tensor_t>,
+    raw_outputs: Vec<Qnn_Tensor_t>,
+    initialized: bool,
+    in_slots: Box<[ZeroCopySlot]>,
+    out_slots: Box<[ZeroCopySlot]>,
+    _in_dims: Box<[Box<[u32]>]>,
+    _out_dims: Box<[Box<[u32]>]>,
+}
+
+// SAFETY: accessed exclusively under `Mutex`; raw descriptors reference pinned `_in_dims` /
+// `_out_dims`, `CompiledGraphInner::{input_names, output_names}`, and `in_slots` / `out_slots`.
+unsafe impl Send for ZeroCopyState {}
+
 /// A finalized QNN graph bound to its owning [`QnnSharedContext`], ready for execution via
 /// `QnnGraph_execute`.
 #[derive(Clone)]
@@ -35,22 +129,33 @@ pub struct QnnCompiledGraphKernel {
 }
 
 struct CompiledGraphInner {
-    shared_context: Arc<QnnSharedContext>,
-    graph_name: String,
-    graph_handle: Qnn_GraphHandle_t,
+    /// Optional `rpcmem` zero-copy bindings on HTP (zero allocations per `execute_raw` call).
+    /// Declared BEFORE `shared_context` (and explicitly cleared in `Drop`) so every
+    /// `RegisteredQnnMem` calls `QnnMem_deRegister` while `QnnContext_Handle_t` is still live.
+    zero_copy: Option<std::sync::Mutex<ZeroCopyState>>,
+    /// Pre-allocated raw client-buffer descriptors (zero allocations per `execute_raw` call).
+    prepared_raw: std::sync::Mutex<PreparedRawIo>,
+    /// Pre-built C strings for zero-copy descriptor initialization.
+    input_names: Box<[CString]>,
+    output_names: Box<[CString]>,
     inputs: Vec<IoTensorSpec>,
     outputs: Vec<IoTensorSpec>,
-    /// Pre-built C strings + dimension arrays for zero-allocation execution.
-    input_names: Vec<CString>,
-    output_names: Vec<CString>,
-    /// Optional `rpcmem` zero-copy bindings on HTP (synchronized via Mutex if used).
-    zero_copy_inputs: Option<std::sync::Mutex<Vec<ZeroCopySlot>>>,
-    zero_copy_outputs: Option<std::sync::Mutex<Vec<ZeroCopySlot>>>,
+    graph_name: String,
+    graph_handle: Qnn_GraphHandle_t,
+    shared_context: Arc<QnnSharedContext>,
+}
+
+impl Drop for CompiledGraphInner {
+    fn drop(&mut self) {
+        // Explicitly deregister any `QnnMem` handles before `shared_context` can drop and call
+        // `QnnContext_free`.
+        self.zero_copy = None;
+    }
 }
 
 // SAFETY: `Qnn_GraphHandle_t` is owned by `shared_context` (`Arc<QnnSharedContext>`), which
-// outlives `CompiledGraphInner`. Execution constructs fresh stack/local `Qnn_Tensor_t` arrays
-// per call (or locks `zero_copy_*` when `rpcmem` staging is active).
+// outlives `CompiledGraphInner`. Execution synchronizes access to pre-allocated descriptor
+// tables via `Mutex` (`prepared_raw` / `zero_copy`).
 unsafe impl Send for CompiledGraphInner {}
 unsafe impl Sync for CompiledGraphInner {}
 
@@ -61,13 +166,33 @@ impl std::fmt::Debug for QnnCompiledGraphKernel {
             .field("graph_name", &self.inner.graph_name)
             .field("num_inputs", &self.inner.inputs.len())
             .field("num_outputs", &self.inner.outputs.len())
+            .field("zero_copy", &self.inner.zero_copy.is_some())
             .finish()
     }
 }
 
 impl QnnCompiledGraphKernel {
-    /// Wrap a finalized or retrieved QNN graph handle and its boundary tensor specs.
+    /// Retrieve and wrap a finalized graph owned by `shared_context` by name.
+    ///
+    /// Because the `Qnn_GraphHandle_t` is resolved directly from `shared_context`,
+    /// safe callers cannot bind a stale or foreign graph handle.
     pub fn new(
+        shared_context: Arc<QnnSharedContext>,
+        graph_name: String,
+        inputs: Vec<IoTensorSpec>,
+        outputs: Vec<IoTensorSpec>,
+    ) -> Result<Self> {
+        let graph_handle = shared_context.retrieve_graph(&graph_name)?;
+        // SAFETY: `graph_handle` was just resolved from `shared_context`.
+        unsafe { Self::from_raw_handle(shared_context, graph_name, graph_handle, inputs, outputs) }
+    }
+
+    /// Wrap a raw `Qnn_GraphHandle_t` and its boundary tensor specs.
+    ///
+    /// # Safety
+    /// `graph_handle` must be a valid, finalized `Qnn_GraphHandle_t` owned by `shared_context`,
+    /// and `inputs`/`outputs` must accurately describe its QNN tensor boundary metadata.
+    pub unsafe fn from_raw_handle(
         shared_context: Arc<QnnSharedContext>,
         graph_name: String,
         graph_handle: Qnn_GraphHandle_t,
@@ -82,7 +207,8 @@ impl QnnCompiledGraphKernel {
                     reason: format!("input tensor name '{}' contains NUL", spec.qnn_name),
                 })
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>()?
+            .into_boxed_slice();
         let output_names = outputs
             .iter()
             .map(|spec| {
@@ -91,10 +217,34 @@ impl QnnCompiledGraphKernel {
                     reason: format!("output tensor name '{}' contains NUL", spec.qnn_name),
                 })
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>()?
+            .into_boxed_slice();
 
-        let (zero_copy_inputs, zero_copy_outputs) =
-            try_setup_rpcmem_slots(&shared_context, &inputs, &outputs);
+        let prepared_raw = PreparedRawIo::new(&inputs, &outputs)?;
+        let zero_copy = match try_setup_rpcmem_slots(&shared_context, &inputs, &outputs) {
+            (Some(in_slots), Some(out_slots)) => {
+                let in_dims = inputs
+                    .iter()
+                    .map(|s| s.dims.clone().into_boxed_slice())
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice();
+                let out_dims = outputs
+                    .iter()
+                    .map(|s| s.dims.clone().into_boxed_slice())
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice();
+                Some(std::sync::Mutex::new(ZeroCopyState {
+                    raw_inputs: Vec::with_capacity(inputs.len()),
+                    raw_outputs: Vec::with_capacity(outputs.len()),
+                    initialized: false,
+                    in_slots: in_slots.into_boxed_slice(),
+                    out_slots: out_slots.into_boxed_slice(),
+                    _in_dims: in_dims,
+                    _out_dims: out_dims,
+                }))
+            }
+            _ => None,
+        };
 
         Ok(Self {
             inner: Arc::new(CompiledGraphInner {
@@ -105,8 +255,8 @@ impl QnnCompiledGraphKernel {
                 outputs,
                 input_names,
                 output_names,
-                zero_copy_inputs: zero_copy_inputs.map(std::sync::Mutex::new),
-                zero_copy_outputs: zero_copy_outputs.map(std::sync::Mutex::new),
+                prepared_raw: std::sync::Mutex::new(prepared_raw),
+                zero_copy,
             }),
         })
     }
@@ -127,7 +277,8 @@ impl QnnCompiledGraphKernel {
         &self.inner.outputs
     }
 
-    /// Execute the compiled QNN graph directly on caller-provided host byte slices.
+    /// Execute the compiled QNN graph directly on caller-provided host byte slices with
+    /// zero per-call heap allocations on steady-state calls.
     pub fn execute_raw(&self, inputs: &[&[u8]], outputs: &mut [&mut [u8]]) -> Result<()> {
         let backend = self.inner.shared_context.backend();
         if inputs.len() != self.inner.inputs.len() {
@@ -185,36 +336,46 @@ impl QnnCompiledGraphKernel {
                 entry: "graphExecute",
             })?;
 
-        // Fast path: if `rpcmem` zero-copy slots were successfully registered on HTP, bind
-        // their `Qnn_MemHandle_t` handles.
-        if let (Some(zc_in_mtx), Some(zc_out_mtx)) =
-            (&self.inner.zero_copy_inputs, &self.inner.zero_copy_outputs)
-        {
-            let zc_in = zc_in_mtx.lock().expect("zero_copy_inputs mutex poisoned");
-            let zc_out = zc_out_mtx.lock().expect("zero_copy_outputs mutex poisoned");
+        // Fast path: if `rpcmem` zero-copy slots were registered on HTP, reuse their
+        // pre-built `QNN_TENSORMEMTYPE_MEMHANDLE` descriptors with zero heap allocations.
+        if let Some(zc_mtx) = &self.inner.zero_copy {
+            let mut zc_guard = zc_mtx.lock().expect("zero_copy mutex poisoned");
+            let ZeroCopyState {
+                raw_inputs,
+                raw_outputs,
+                initialized,
+                in_slots,
+                out_slots,
+                _in_dims,
+                _out_dims,
+            } = &mut *zc_guard;
+            if !*initialized {
+                raw_inputs.clear();
+                for i in 0..self.inner.inputs.len() {
+                    let mem_h = in_slots[i].mem.raw_handle();
+                    raw_inputs.push(build_memhandle_tensor(
+                        &self.inner.inputs[i],
+                        &self.inner.input_names[i],
+                        QNN_TENSOR_TYPE_APP_WRITE,
+                        &mut _in_dims[i],
+                        mem_h,
+                    ));
+                }
+                raw_outputs.clear();
+                for i in 0..self.inner.outputs.len() {
+                    let mem_h = out_slots[i].mem.raw_handle();
+                    raw_outputs.push(build_memhandle_tensor(
+                        &self.inner.outputs[i],
+                        &self.inner.output_names[i],
+                        QNN_TENSOR_TYPE_APP_READ,
+                        &mut _out_dims[i],
+                        mem_h,
+                    ));
+                }
+                *initialized = true;
+            }
 
-            let mut in_dims_storage: Vec<Box<[u32]>> = self
-                .inner
-                .inputs
-                .iter()
-                .map(|s| s.dims.clone().into_boxed_slice())
-                .collect();
-            let mut out_dims_storage: Vec<Box<[u32]>> = self
-                .inner
-                .outputs
-                .iter()
-                .map(|s| s.dims.clone().into_boxed_slice())
-                .collect();
-
-            let mut qnn_inputs = Vec::with_capacity(self.inner.inputs.len());
-            for (i, ((spec, slot), src)) in self
-                .inner
-                .inputs
-                .iter()
-                .zip(zc_in.iter())
-                .zip(inputs.iter())
-                .enumerate()
-            {
+            for (slot, src) in in_slots.iter().zip(inputs.iter()) {
                 if !src.is_empty() {
                     debug_assert_eq!(slot.byte_len, src.len());
                     // SAFETY: `slot.host_ptr` points to `slot.byte_len == src.len()` writable bytes.
@@ -222,34 +383,16 @@ impl QnnCompiledGraphKernel {
                         std::ptr::copy_nonoverlapping(src.as_ptr(), slot.host_ptr, src.len());
                     }
                 }
-                qnn_inputs.push(build_memhandle_tensor(
-                    spec,
-                    &self.inner.input_names[i],
-                    QNN_TENSOR_TYPE_APP_WRITE,
-                    &mut in_dims_storage[i],
-                    slot.mem.raw_handle(),
-                ));
             }
 
-            let mut qnn_outputs = Vec::with_capacity(self.inner.outputs.len());
-            for (i, (spec, slot)) in self.inner.outputs.iter().zip(zc_out.iter()).enumerate() {
-                qnn_outputs.push(build_memhandle_tensor(
-                    spec,
-                    &self.inner.output_names[i],
-                    QNN_TENSOR_TYPE_APP_READ,
-                    &mut out_dims_storage[i],
-                    slot.mem.raw_handle(),
-                ));
-            }
-
-            // SAFETY: all tensor metadata, dim arrays, and mem handles stay live for `graphExecute`.
+            // SAFETY: all pre-built descriptors, dim arrays, and mem handles stay live for `graphExecute`.
             let status = unsafe {
                 execute_fn(
                     self.inner.graph_handle,
-                    qnn_inputs.as_ptr(),
-                    qnn_inputs.len() as u32,
-                    qnn_outputs.as_mut_ptr(),
-                    qnn_outputs.len() as u32,
+                    raw_inputs.as_ptr(),
+                    raw_inputs.len() as u32,
+                    raw_outputs.as_mut_ptr(),
+                    raw_outputs.len() as u32,
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
                 )
@@ -265,7 +408,7 @@ impl QnnCompiledGraphKernel {
                         .format_error_detail(status),
                 ));
             }
-            for (slot, dst) in zc_out.iter().zip(outputs.iter_mut()) {
+            for (slot, dst) in out_slots.iter().zip(outputs.iter_mut()) {
                 if !dst.is_empty() {
                     // SAFETY: `slot.host_ptr` has `slot.byte_len == dst.len()` readable bytes.
                     unsafe {
@@ -276,87 +419,64 @@ impl QnnCompiledGraphKernel {
             return Ok(());
         }
 
-        // Standard path: `QNN_TENSORMEMTYPE_RAW` client buffers pointing directly at host memory.
-        // Build owned tensor descriptors so quant arrays and dims stay pinned during `graphExecute`.
-        let mut owned_inputs: Vec<OwnedQnnTensor> = self
+        // Standard zero-allocation path: reuse pre-built `QNN_TENSORMEMTYPE_RAW` descriptors
+        // and patch only `clientBuf.{data, dataSize}` in place.
+        let mut prepared = self
             .inner
-            .inputs
-            .iter()
-            .map(|spec| {
-                OwnedQnnTensor::new(
-                    spec.qnn_id,
-                    &spec.qnn_name,
-                    QNN_TENSOR_TYPE_APP_WRITE,
-                    spec.data_type,
-                    &spec.dims,
-                    &spec.quant,
-                    None,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let mut owned_outputs: Vec<OwnedQnnTensor> = self
-            .inner
-            .outputs
-            .iter()
-            .map(|spec| {
-                OwnedQnnTensor::new(
-                    spec.qnn_id,
-                    &spec.qnn_name,
-                    QNN_TENSOR_TYPE_APP_READ,
-                    spec.data_type,
-                    &spec.dims,
-                    &spec.quant,
-                    None,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
+            .prepared_raw
+            .lock()
+            .expect("prepared_raw mutex poisoned");
+        prepared.ensure_initialized();
 
-        let qnn_inputs: Vec<Qnn_Tensor_t> = owned_inputs
-            .iter_mut()
-            .zip(inputs.iter())
-            .map(|(owned, buf)| {
-                let mut t = owned.to_raw_tensor();
-                t.body.v1.data.clientBuf = Qnn_ClientBuffer_t {
-                    data: if buf.is_empty() {
-                        std::ptr::null_mut()
-                    } else {
-                        buf.as_ptr().cast_mut().cast::<c_void>()
-                    },
-                    dataSize: buf.len() as u32,
-                };
-                t
-            })
-            .collect();
+        for (raw, buf) in prepared.raw_inputs.iter_mut().zip(inputs.iter()) {
+            raw.__bindgen_anon_1.v1.__bindgen_anon_1.clientBuf = Qnn_ClientBuffer_t {
+                data: if buf.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    buf.as_ptr().cast_mut().cast::<c_void>()
+                },
+                dataSize: buf.len() as u32,
+            };
+        }
+        for (raw, buf) in prepared.raw_outputs.iter_mut().zip(outputs.iter_mut()) {
+            raw.__bindgen_anon_1.v1.__bindgen_anon_1.clientBuf = Qnn_ClientBuffer_t {
+                data: if buf.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    buf.as_mut_ptr().cast::<c_void>()
+                },
+                dataSize: buf.len() as u32,
+            };
+        }
 
-        let mut qnn_outputs: Vec<Qnn_Tensor_t> = owned_outputs
-            .iter_mut()
-            .zip(outputs.iter_mut())
-            .map(|(owned, buf)| {
-                let mut t = owned.to_raw_tensor();
-                t.body.v1.data.clientBuf = Qnn_ClientBuffer_t {
-                    data: if buf.is_empty() {
-                        std::ptr::null_mut()
-                    } else {
-                        buf.as_mut_ptr().cast::<c_void>()
-                    },
-                    dataSize: buf.len() as u32,
-                };
-                t
-            })
-            .collect();
-
-        // SAFETY: `owned_inputs`, `owned_outputs`, `inputs`, and `outputs` all outlive `execute_fn`.
+        // SAFETY: `prepared` owns pinned metadata/dims/quant arrays and `inputs`/`outputs`
+        // stay live for the entire synchronous `graphExecute` call.
         let status = unsafe {
             execute_fn(
                 self.inner.graph_handle,
-                qnn_inputs.as_ptr(),
-                qnn_inputs.len() as u32,
-                qnn_outputs.as_mut_ptr(),
-                qnn_outputs.len() as u32,
+                prepared.raw_inputs.as_ptr(),
+                prepared.raw_inputs.len() as u32,
+                prepared.raw_outputs.as_mut_ptr(),
+                prepared.raw_outputs.len() as u32,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
             )
         };
+
+        // Clear transient caller buffer pointers before releasing the lock.
+        for raw in prepared.raw_inputs.iter_mut() {
+            raw.__bindgen_anon_1.v1.__bindgen_anon_1.clientBuf = Qnn_ClientBuffer_t {
+                data: std::ptr::null_mut(),
+                dataSize: 0,
+            };
+        }
+        for raw in prepared.raw_outputs.iter_mut() {
+            raw.__bindgen_anon_1.v1.__bindgen_anon_1.clientBuf = Qnn_ClientBuffer_t {
+                data: std::ptr::null_mut(),
+                dataSize: 0,
+            };
+        }
+
         if status != QNN_SUCCESS {
             return Err(QnnError::from_status(
                 backend,
@@ -382,8 +502,11 @@ impl Kernel for QnnCompiledGraphKernel {
         inputs: &[TensorView<'_>],
         outputs: &mut [TensorMut<'_>],
     ) -> onnx_runtime_ep_api::Result<()> {
-        let mut in_slices: Vec<&[u8]> = Vec::with_capacity(inputs.len());
-        for (idx, view) in inputs.iter().enumerate() {
+        const STACK_IO_CAP: usize = 64;
+
+        let validate_input = |idx: usize,
+                              view: &TensorView<'_>|
+         -> onnx_runtime_ep_api::Result<&[u8]> {
             if view.is_absent() {
                 return Err(EpError::KernelFailed(format!(
                     "QNN graph '{}' received absent optional input at slot {idx}; QNN static graphs require concrete input tensors",
@@ -418,7 +541,7 @@ impl Kernel for QnnCompiledGraphKernel {
                 .into());
             }
             // SAFETY: `view` is host-accessible and valid for `actual` bytes at `byte_offset`.
-            let slice = if actual == 0 {
+            Ok(if actual == 0 {
                 &[][..]
             } else {
                 unsafe {
@@ -427,12 +550,12 @@ impl Kernel for QnnCompiledGraphKernel {
                         actual,
                     )
                 }
-            };
-            in_slices.push(slice);
-        }
+            })
+        };
 
-        let mut out_slices: Vec<&mut [u8]> = Vec::with_capacity(outputs.len());
-        for (idx, view) in outputs.iter_mut().enumerate() {
+        let validate_output = |idx: usize,
+                               view: &mut TensorMut<'_>|
+         -> onnx_runtime_ep_api::Result<&mut [u8]> {
             if !view.device.is_host_accessible() {
                 return Err(EpError::KernelFailed(format!(
                     "QNN graph '{}' output slot {idx} is on non-host-accessible device {:?}; stage host-accessible buffers",
@@ -461,7 +584,7 @@ impl Kernel for QnnCompiledGraphKernel {
                 .into());
             }
             // SAFETY: `view` is uniquely borrowed, host-accessible, and valid for `actual` bytes.
-            let slice = if actual == 0 {
+            Ok(if actual == 0 {
                 &mut [][..]
             } else {
                 unsafe {
@@ -470,8 +593,30 @@ impl Kernel for QnnCompiledGraphKernel {
                         actual,
                     )
                 }
-            };
-            out_slices.push(slice);
+            })
+        };
+
+        if inputs.len() <= STACK_IO_CAP && outputs.len() <= STACK_IO_CAP {
+            let mut in_arr: [&[u8]; STACK_IO_CAP] = [&[]; STACK_IO_CAP];
+            for (idx, view) in inputs.iter().enumerate() {
+                in_arr[idx] = validate_input(idx, view)?;
+            }
+            let mut out_arr: [&mut [u8]; STACK_IO_CAP] = std::array::from_fn(|_| &mut [][..]);
+            for (idx, view) in outputs.iter_mut().enumerate() {
+                out_arr[idx] = validate_output(idx, view)?;
+            }
+            return self
+                .execute_raw(&in_arr[..inputs.len()], &mut out_arr[..outputs.len()])
+                .map_err(EpError::from);
+        }
+
+        let mut in_slices: Vec<&[u8]> = Vec::with_capacity(inputs.len());
+        for (idx, view) in inputs.iter().enumerate() {
+            in_slices.push(validate_input(idx, view)?);
+        }
+        let mut out_slices: Vec<&mut [u8]> = Vec::with_capacity(outputs.len());
+        for (idx, view) in outputs.iter_mut().enumerate() {
+            out_slices.push(validate_output(idx, view)?);
         }
 
         self.execute_raw(&in_slices, &mut out_slices)
@@ -488,14 +633,14 @@ fn build_memhandle_tensor(
 ) -> Qnn_Tensor_t {
     Qnn_Tensor_t {
         version: QNN_TENSOR_VERSION_1,
-        body: Qnn_TensorUnion_t {
+        __bindgen_anon_1: Qnn_Tensor_t__bindgen_ty_1 {
             v1: Qnn_TensorV1_t {
                 id: spec.qnn_id,
                 name: cname.as_ptr(),
-                r#type: tensor_type,
+                type_: tensor_type,
                 dataFormat: QNN_TENSOR_DATA_FORMAT_DENSE,
                 dataType: spec.data_type,
-                quantizeParams: Default::default(),
+                quantizeParams: qnn_quantize_params_undefined(),
                 rank: dims.len() as u32,
                 dimensions: if dims.is_empty() {
                     std::ptr::null_mut()
@@ -503,7 +648,7 @@ fn build_memhandle_tensor(
                     dims.as_mut_ptr()
                 },
                 memType: QNN_TENSORMEMTYPE_MEMHANDLE,
-                data: Qnn_TensorV1Data_t {
+                __bindgen_anon_1: Qnn_TensorV1_t__bindgen_ty_1 {
                     memHandle: mem_handle,
                 },
             },

@@ -213,6 +213,7 @@ jobs:
           publish_crate onnx-genai-model-io
           publish_crate onnx-runtime-paged-attention-conformance
           publish_crate onnx-runtime-ep-cuda
+          publish_crate onnx-runtime-qnn-sys
           publish_crate onnx-runtime-session
           publish_crate onnx-runtime-ep-qnn
           publish_crate onnx-torch-importer

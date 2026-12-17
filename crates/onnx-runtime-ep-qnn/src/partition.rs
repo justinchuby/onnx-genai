@@ -9,7 +9,7 @@ use onnx_runtime_ir::{Graph, NodeId, ValueId};
 use crate::error::{QnnError, Result};
 use crate::ffi::{
     QNN_SUCCESS, QNN_TENSOR_TYPE_APP_READ, QNN_TENSOR_TYPE_APP_WRITE, QNN_TENSOR_TYPE_NATIVE,
-    QNN_TENSOR_TYPE_STATIC, Qnn_DataType_t, Qnn_GraphHandle_t, Qnn_TensorType_t,
+    QNN_TENSOR_TYPE_STATIC, Qnn_DataType_t, Qnn_GraphHandle_t, Qnn_TensorType_t, qnn_tensor_id,
 };
 use crate::kernel::QnnCompiledGraphKernel;
 use crate::lowering::{
@@ -261,12 +261,21 @@ fn build_partition(graph: &Graph, node_ids: Vec<NodeId>, units: Vec<LoweredUnit>
         }
     }
 
+    // Collect lexical captures by nodes outside this partition so captured values are
+    // exported across the partition boundary instead of being dropped.
+    let externally_captured: HashSet<ValueId> = graph
+        .captured_inputs_by_node()
+        .into_iter()
+        .filter(|(nid, _)| !member_set.contains(nid))
+        .flat_map(|(_, vids)| vids)
+        .collect();
+
     // Collect boundary outputs (preserving graph output order first when possible).
     let is_boundary_output = |vid: ValueId| -> bool {
         if !produced_inside.contains(&vid) {
             return false;
         }
-        if graph_outputs.contains(&vid) {
+        if graph_outputs.contains(&vid) || externally_captured.contains(&vid) {
             return true;
         }
         graph
@@ -343,7 +352,9 @@ pub fn compile_partition(
     let boundary_outputs: HashSet<ValueId> = partition.output_values.iter().copied().collect();
 
     // Pre-scan quantization encodings for ONNX values (so boundary or intermediate quantized
-    // values keep their fixed-point QNN dtype + encoding).
+    // values keep their fixed-point QNN dtype + encoding). Reject partitions where two
+    // consumers require incompatible `(data_type, QuantEncoding)` descriptors for the same
+    // ONNX value instead of silently substituting the first encoding.
     let mut onnx_value_specs: HashMap<ValueId, (Qnn_DataType_t, Vec<u32>, QuantEncoding)> =
         HashMap::new();
     for unit in &partition.units {
@@ -356,14 +367,23 @@ pub fn compile_partition(
                     quant,
                 } = t
                 {
-                    onnx_value_specs
-                        .entry(*value_id)
-                        .and_modify(|e| {
-                            if quant.is_quantized() && !e.2.is_quantized() {
-                                *e = (*data_type, dims.clone(), quant.clone());
-                            }
-                        })
-                        .or_insert_with(|| (*data_type, dims.clone(), quant.clone()));
+                    if let Some((prev_dt, prev_dims, prev_quant)) = onnx_value_specs.get(value_id) {
+                        if *prev_dt != *data_type || prev_dims != dims || *prev_quant != *quant {
+                            return Err(QnnError::UnsupportedOp {
+                                backend,
+                                node: op.name.clone(),
+                                domain: String::new(),
+                                op_type: op.qnn_op_type.to_string(),
+                                reason: format!(
+                                    "conflicting QNN tensor encodings for ONNX value v{}: existing (dtype=0x{:x}, dims={prev_dims:?}, quant={prev_quant:?}) vs new (dtype=0x{:x}, dims={dims:?}, quant={quant:?}); insert an explicit requantize or split the partition",
+                                    value_id.0, prev_dt, data_type
+                                ),
+                            });
+                        }
+                    } else {
+                        onnx_value_specs
+                            .insert(*value_id, (*data_type, dims.clone(), quant.clone()));
+                    }
                 }
             }
         }
@@ -373,6 +393,12 @@ pub fn compile_partition(
     let mut internal_tensors: HashMap<String, CreatedTensorRef> = HashMap::new();
     let mut graph_local_weights: HashMap<crate::shared_context::WeightId, CreatedTensorRef> =
         HashMap::new();
+    // Keep all tensor & op descriptors registered into `graph_handle` pinned on the heap
+    // until after `QnnGraph_finalize` finishes, since Qualcomm HTP retains pointers inside
+    // nested quantization structs (such as `Qnn_BlockwiseExpansion_t::blocksScale8`) across
+    // `QnnTensor_createGraphTensor` -> `QnnGraph_addNode` -> `QnnGraph_finalize`.
+    let mut pinned_tensors: Vec<Box<OwnedQnnTensor>> = Vec::new();
+    let mut pinned_ops: Vec<OwnedQnnOpConfig> = Vec::new();
 
     // 1. Register boundary inputs (`QNN_TENSOR_TYPE_APP_WRITE`) in exact partition input order.
     let mut io_inputs: Vec<IoTensorSpec> = Vec::with_capacity(partition.input_values.len());
@@ -418,7 +444,8 @@ pub fn compile_partition(
             ));
         }
         // SAFETY: V1 tensor updated by QNN with assigned ID.
-        let id = unsafe { raw.id() };
+        let id = unsafe { qnn_tensor_id(&raw) };
+        pinned_tensors.push(Box::new(owned));
         onnx_tensors.insert(
             vid,
             CreatedTensorRef {
@@ -479,7 +506,8 @@ pub fn compile_partition(
             ));
         }
         // SAFETY: V1 tensor updated by QNN with assigned ID.
-        let id = unsafe { raw.id() };
+        let id = unsafe { qnn_tensor_id(&raw) };
+        pinned_tensors.push(Box::new(owned));
         onnx_tensors.insert(
             vid,
             CreatedTensorRef {
@@ -534,7 +562,7 @@ pub fn compile_partition(
                     } else if let Some(existing_local) = graph_local_weights.get(&reg.weight_id) {
                         existing_local.clone()
                     } else {
-                        let mut owned_w = OwnedQnnTensor::new(
+                        let mut owned_w = Box::new(OwnedQnnTensor::new(
                             0,
                             &reg.qnn_name,
                             QNN_TENSOR_TYPE_STATIC,
@@ -542,9 +570,9 @@ pub fn compile_partition(
                             &reg.dims,
                             &reg.quant,
                             Some(&reg.raw_bytes),
-                        )?;
+                        )?);
                         let mut raw = owned_w.to_raw_tensor();
-                        // SAFETY: `owned_w` stays pinned for the synchronous call.
+                        // SAFETY: `owned_w` stays heap-pinned in `pinned_tensors` until `QnnGraph_finalize`.
                         let st = unsafe { create_graph_tensor(graph_handle, &mut raw) };
                         if st != QNN_SUCCESS {
                             return Err(QnnError::from_status(
@@ -554,7 +582,8 @@ pub fn compile_partition(
                                 runtime.format_error_detail(st),
                             ));
                         }
-                        let id = unsafe { raw.id() };
+                        let id = unsafe { qnn_tensor_id(&raw) };
+                        pinned_tensors.push(owned_w);
                         let created = CreatedTensorRef {
                             id,
                             name: reg.qnn_name.clone(),
@@ -606,7 +635,7 @@ pub fn compile_partition(
                         ),
                     ));
                 }
-                let id = unsafe { raw.id() };
+                let id = unsafe { qnn_tensor_id(&raw) };
                 owned_n.set_id(id);
                 onnx_tensors.insert(
                     *value_id,
@@ -662,7 +691,7 @@ pub fn compile_partition(
                         ),
                     ));
                 }
-                let id = unsafe { raw.id() };
+                let id = unsafe { qnn_tensor_id(&raw) };
                 owned_i.set_id(id);
                 internal_tensors.insert(
                     full_name.clone(),
@@ -697,7 +726,7 @@ pub fn compile_partition(
                 } else if let Some(existing_local) = graph_local_weights.get(&reg.weight_id) {
                     existing_local.clone()
                 } else {
-                    let mut owned_w = OwnedQnnTensor::new(
+                    let mut owned_w = Box::new(OwnedQnnTensor::new(
                         0,
                         &reg.qnn_name,
                         QNN_TENSOR_TYPE_STATIC,
@@ -705,9 +734,9 @@ pub fn compile_partition(
                         &reg.dims,
                         &reg.quant,
                         Some(&reg.raw_bytes),
-                    )?;
+                    )?);
                     let mut raw = owned_w.to_raw_tensor();
-                    // SAFETY: `owned_w` stays pinned for the synchronous call.
+                    // SAFETY: `owned_w` stays heap-pinned in `pinned_tensors` until `QnnGraph_finalize`.
                     let st = unsafe { create_graph_tensor(graph_handle, &mut raw) };
                     if st != QNN_SUCCESS {
                         return Err(QnnError::from_status(
@@ -717,7 +746,8 @@ pub fn compile_partition(
                             runtime.format_error_detail(st),
                         ));
                     }
-                    let id = unsafe { raw.id() };
+                    let id = unsafe { qnn_tensor_id(&raw) };
+                    pinned_tensors.push(owned_w);
                     let created = CreatedTensorRef {
                         id,
                         name: reg.qnn_name.clone(),
@@ -785,12 +815,15 @@ pub fn compile_partition(
                     ),
                 ));
             }
+            pinned_ops.push(owned_cfg);
         }
     }
 
     // 4. Finalize the QNN graph (`QnnGraph_finalize`).
-    // SAFETY: all nodes and tensors have been added to `graph_handle`.
+    // SAFETY: all nodes, tensors, and nested quant descriptors stay pinned until `finalize_fn` returns.
     let status = unsafe { finalize_fn(graph_handle, std::ptr::null_mut(), std::ptr::null_mut()) };
+    drop(pinned_ops);
+    drop(pinned_tensors);
     if status != QNN_SUCCESS {
         return Err(QnnError::from_status(
             backend,
@@ -803,18 +836,20 @@ pub fn compile_partition(
         ));
     }
 
-    shared_context.record_finalized_graph(
-        graph_name.clone(),
-        graph_handle,
-        io_inputs.clone(),
-        io_outputs.clone(),
-    );
-
-    QnnCompiledGraphKernel::new(
-        Arc::clone(shared_context),
-        graph_name,
-        graph_handle,
-        io_inputs,
-        io_outputs,
-    )
+    // SAFETY: `graph_handle` was created in `shared_context` and just finalized cleanly.
+    unsafe {
+        shared_context.record_finalized_graph(
+            graph_name.clone(),
+            graph_handle,
+            io_inputs.clone(),
+            io_outputs.clone(),
+        );
+        QnnCompiledGraphKernel::from_raw_handle(
+            Arc::clone(shared_context),
+            graph_name,
+            graph_handle,
+            io_inputs,
+            io_outputs,
+        )
+    }
 }

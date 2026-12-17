@@ -52,6 +52,7 @@ members = [
     "crates/onnx-runtime-operator-selection",
     "crates/onnx-runtime-cuda-version-guard",
     "crates/onnx-runtime-ep-cuda",
+    "crates/onnx-runtime-qnn-sys",
     "crates/onnx-runtime-ep-qnn",
     "crates/onnx-runtime-cost-model",
     "crates/onnx-runtime-eager",
@@ -131,6 +132,7 @@ default-members = [
     "crates/onnx-runtime-ep-nxrt-ops",
     "crates/onnx-runtime-ep-cpu",
     "crates/onnx-runtime-ep-cuda",
+    "crates/onnx-runtime-qnn-sys",
     "crates/onnx-runtime-ep-qnn",
     "crates/onnx-runtime-cost-model",
     "crates/onnx-runtime-eager",
@@ -244,6 +246,7 @@ onnx-runtime-ep-nxrt-ops = { path = "crates/onnx-runtime-ep-nxrt-ops", version =
 onnx-runtime-ep-cpu = { path = "crates/onnx-runtime-ep-cpu", version = "=0.1.0-dev.6" }
 onnx-runtime-operator-selection = { path = "crates/onnx-runtime-operator-selection", version = "=0.1.0-dev.6" }
 onnx-runtime-ep-cuda = { path = "crates/onnx-runtime-ep-cuda", version = "=0.1.0-dev.6" }
+onnx-runtime-qnn-sys = { path = "crates/onnx-runtime-qnn-sys", version = "=0.1.0-dev.6" }
 onnx-runtime-ep-qnn = { path = "crates/onnx-runtime-ep-qnn", version = "=0.1.0-dev.6" }
 onnx-runtime-cost-model = { path = "crates/onnx-runtime-cost-model", version = "=0.1.0-dev.6" }
 onnx-runtime-eager = { path = "crates/onnx-runtime-eager", version = "=0.1.0-dev.6" }

@@ -9,8 +9,8 @@ use std::sync::Arc;
 use crate::config::{QnnBackendKind, QnnConfig, default_system_library_name};
 use crate::error::{QnnError, Result};
 use crate::ffi::{
-    QNN_SUCCESS, Qnn_ApiVersion_t, Qnn_Version_t, QnnInterface_GetProvidersFn_t, QnnInterface_t,
-    QnnInterfaceV2_t, QnnSystemInterface_GetProvidersFn_t, QnnSystemInterface_t,
+    QNN_SUCCESS, Qnn_ApiVersion_t, Qnn_Version_t, QnnInterface_getProvidersFn_t, QnnInterface_t,
+    QnnInterfaceV2_t, QnnSystemInterface_getProvidersFn_t, QnnSystemInterface_t,
     QnnSystemInterfaceV1_t,
 };
 
@@ -59,8 +59,8 @@ impl QnnLibrary {
 
         // SAFETY: `QnnInterface_getProviders` is the documented C entrypoint of every QNN
         // backend library (`QnnInterface.h`).
-        let get_providers: QnnInterface_GetProvidersFn_t = unsafe {
-            *lib.get::<QnnInterface_GetProvidersFn_t>(b"QnnInterface_getProviders\0")
+        let get_providers: QnnInterface_getProvidersFn_t = unsafe {
+            *lib.get::<QnnInterface_getProvidersFn_t>(b"QnnInterface_getProviders\0")
                 .map_err(|err| QnnError::MissingSymbol {
                     backend: config.backend,
                     path: loaded_path.clone(),
@@ -69,7 +69,7 @@ impl QnnLibrary {
                 })?
         };
 
-        let mut provider_list: *const *const QnnInterface_t = std::ptr::null();
+        let mut provider_list: *mut *const QnnInterface_t = std::ptr::null_mut();
         let mut num_providers: u32 = 0;
         // SAFETY: both out-pointers are valid stack addresses; returned table lives in `lib`.
         let status = unsafe { get_providers(&mut provider_list, &mut num_providers) };
@@ -140,7 +140,8 @@ impl QnnLibrary {
             provider_name,
             backend_id: iface.backendId,
             api_version: iface.apiVersion,
-            vtable: iface.v2,
+            // SAFETY: QAIRT core API v2.x uses the `v2_40` vtable layout.
+            vtable: unsafe { iface.__bindgen_anon_1.v2_40 },
             _lib: None,
         }))
     }
@@ -206,8 +207,8 @@ impl QnnSystemLibrary {
             load_first_library(config.backend, default_system_library_name(), &candidates)?;
 
         // SAFETY: `QnnSystemInterface_getProviders` is exported by `QnnSystem`.
-        let get_providers: QnnSystemInterface_GetProvidersFn_t = unsafe {
-            *lib.get::<QnnSystemInterface_GetProvidersFn_t>(b"QnnSystemInterface_getProviders\0")
+        let get_providers: QnnSystemInterface_getProvidersFn_t = unsafe {
+            *lib.get::<QnnSystemInterface_getProvidersFn_t>(b"QnnSystemInterface_getProviders\0")
                 .map_err(|err| QnnError::MissingSymbol {
                     backend: config.backend,
                     path: loaded_path.clone(),
@@ -216,7 +217,7 @@ impl QnnSystemLibrary {
                 })?
         };
 
-        let mut provider_list: *const *const QnnSystemInterface_t = std::ptr::null();
+        let mut provider_list: *mut *const QnnSystemInterface_t = std::ptr::null_mut();
         let mut num_providers: u32 = 0;
         // SAFETY: valid stack out-pointers.
         let status = unsafe { get_providers(&mut provider_list, &mut num_providers) };
@@ -230,32 +231,60 @@ impl QnnSystemLibrary {
         }
 
         // SAFETY: `provider_list[0]` points to a live `QnnSystemInterface_t` owned by `lib`.
-        let first_ptr = unsafe { *provider_list };
-        if first_ptr.is_null() {
-            return Err(QnnError::ApiFailed {
-                backend: config.backend,
-                operation: "QnnSystemInterface_getProviders",
-                raw_handle: status,
-                code: (status & 0xFFFF) as u16,
-                category: "QNN_SYSTEM_ERROR",
-                detail: "first QnnSystemInterface_t entry was null".into(),
-            });
+        // Read only the stable header fields first before dereferencing the `v1_15` vtable
+        // so an older QAIRT library with a shorter vtable is never read out of bounds.
+        let mut selected: Option<(String, Qnn_Version_t, QnnSystemInterfaceV1_t)> = None;
+        let mut last_seen: Option<Qnn_Version_t> = None;
+        for idx in 0..num_providers as usize {
+            // SAFETY: `provider_list` contains `num_providers` pointers.
+            let entry_ptr = unsafe { *provider_list.add(idx) };
+            if entry_ptr.is_null() {
+                continue;
+            }
+            // SAFETY: header fields (`providerName`, `systemApiVersion`) precede the union in all v1.x ABIs.
+            let sys_ver = unsafe { std::ptr::addr_of!((*entry_ptr).systemApiVersion).read() };
+            last_seen = Some(sys_ver);
+            if sys_ver.major != 1 || sys_ver.minor < 15 {
+                continue;
+            }
+            let name_ptr = unsafe { std::ptr::addr_of!((*entry_ptr).providerName).read() };
+            let provider_name = if name_ptr.is_null() {
+                "QnnSystem".to_string()
+            } else {
+                // SAFETY: valid C string owned by `lib`.
+                unsafe { CStr::from_ptr(name_ptr) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            // SAFETY: verified `systemApiVersion >= 1.15`, so `v1_15` is fully in-bounds.
+            let vtable = unsafe { std::ptr::addr_of!((*entry_ptr).__bindgen_anon_1.v1_15).read() };
+            let replace = match &selected {
+                None => true,
+                Some((_, prev, _)) => (sys_ver.minor, sys_ver.patch) > (prev.minor, prev.patch),
+            };
+            if replace {
+                selected = Some((provider_name, sys_ver, vtable));
+            }
         }
-        // SAFETY: `first_ptr` is non-null and initialized by `QnnSystem`.
-        let iface = unsafe { std::ptr::read(first_ptr) };
-        let provider_name = if iface.providerName.is_null() {
-            "QnnSystem".to_string()
-        } else {
-            // SAFETY: valid C string owned by `lib`.
-            unsafe { CStr::from_ptr(iface.providerName) }
-                .to_string_lossy()
-                .into_owned()
-        };
+
+        let (provider_name, api_version, vtable) = selected.ok_or_else(|| {
+            let observed = last_seen.unwrap_or(Qnn_Version_t {
+                major: 0,
+                minor: 0,
+                patch: 0,
+            });
+            QnnError::IncompatibleApiVersion {
+                backend: config.backend,
+                major: observed.major,
+                minor: observed.minor,
+                patch: observed.patch,
+            }
+        })?;
 
         Ok(Arc::new(Self {
             provider_name,
-            api_version: iface.systemApiVersion,
-            vtable: iface.v1,
+            api_version,
+            vtable,
             _lib: Some(lib),
         }))
     }
@@ -263,7 +292,7 @@ impl QnnSystemLibrary {
     /// Construct from an in-process `QnnSystemInterface_t` (for unit/Miri tests).
     ///
     /// # Safety
-    /// Function pointers inside `iface.v1` must remain valid for the lifetime of the `Arc`.
+    /// Function pointers inside `iface` must remain valid for the lifetime of the `Arc`.
     pub unsafe fn from_raw_interface(iface: QnnSystemInterface_t) -> Arc<Self> {
         let provider_name = if iface.providerName.is_null() {
             "QnnSystemMock".to_string()
@@ -276,7 +305,8 @@ impl QnnSystemLibrary {
         Arc::new(Self {
             provider_name,
             api_version: iface.systemApiVersion,
-            vtable: iface.v1,
+            // SAFETY: QnnSystem API v1.x uses the `v1_15` vtable layout.
+            vtable: unsafe { iface.__bindgen_anon_1.v1_15 },
             _lib: None,
         })
     }
@@ -309,33 +339,46 @@ unsafe fn select_v2_interface(
     let mut best: Option<SelectedInterface> = None;
     let mut last_seen: Option<Qnn_Version_t> = None;
 
+    let expected_backend_id = match backend {
+        QnnBackendKind::Htp => crate::ffi::QNN_BACKEND_ID_HTP,
+        QnnBackendKind::Gpu => crate::ffi::QNN_BACKEND_ID_GPU,
+    };
+
     for idx in 0..num_providers as usize {
         // SAFETY: caller verified `provider_list` contains `num_providers` pointers.
         let entry_ptr = unsafe { *provider_list.add(idx) };
         if entry_ptr.is_null() {
             continue;
         }
-        // SAFETY: read only our fixed prefix `QnnInterface_t` (core API v2.x appends fields
-        // strictly after our prefix).
-        let entry = unsafe { std::ptr::read(entry_ptr) };
-        let core = entry.apiVersion.coreApiVersion;
+        // SAFETY: read ONLY the fixed header fields (`backendId`, `providerName`, `apiVersion`)
+        // before inspecting or copying `__bindgen_anon_1.v2_40`, so an older QAIRT library
+        // exporting a shorter vtable is never read out of bounds.
+        let backend_id = unsafe { std::ptr::addr_of!((*entry_ptr).backendId).read() };
+        let api_version = unsafe { std::ptr::addr_of!((*entry_ptr).apiVersion).read() };
+        let core = api_version.coreApiVersion;
         last_seen = Some(core);
-        if core.major != 2 {
+        if core.major != 2 || core.minor < 40 {
             continue;
         }
-        let provider_name = if entry.providerName.is_null() {
+        if backend_id != expected_backend_id {
+            continue;
+        }
+        let name_ptr = unsafe { std::ptr::addr_of!((*entry_ptr).providerName).read() };
+        let provider_name = if name_ptr.is_null() {
             backend.to_string()
         } else {
             // SAFETY: valid C string owned by provider library.
-            unsafe { CStr::from_ptr(entry.providerName) }
+            unsafe { CStr::from_ptr(name_ptr) }
                 .to_string_lossy()
                 .into_owned()
         };
+        // SAFETY: verified `coreApiVersion >= 2.40` and matching `backendId`, so `v2_40` is in-bounds.
+        let vtable = unsafe { std::ptr::addr_of!((*entry_ptr).__bindgen_anon_1.v2_40).read() };
         let candidate = SelectedInterface {
             provider_name,
-            backend_id: entry.backendId,
-            api_version: entry.apiVersion,
-            vtable: entry.v2,
+            backend_id,
+            api_version,
+            vtable,
         };
         let replace = match &best {
             None => true,

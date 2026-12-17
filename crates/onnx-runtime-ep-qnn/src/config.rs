@@ -119,6 +119,20 @@ pub struct HtpConfig {
     pub num_hvx_threads: Option<u32>,
     /// Enable HTP context weight sharing (`QNN_HTP_CONTEXT_CONFIG_OPTION_WEIGHT_SHARING_ENABLED`).
     pub weight_sharing_enabled: bool,
+    /// Enable sharing scratch/VTCM resources across graphs inside the same HTP context
+    /// (`QNN_HTP_CONTEXT_CONFIG_OPTION_SHARE_RESOURCES`).
+    pub share_resources: bool,
+    /// Enable I/O memory estimation in the HTP context
+    /// (`QNN_HTP_CONTEXT_CONFIG_OPTION_IO_MEM_ESTIMATION`).
+    pub io_mem_estimation: bool,
+    /// Enable Deep Learning Bandwidth Compression (DLBC) on HTP graphs to reduce DDR traffic.
+    pub enable_dlbc: bool,
+    /// Enable DLBC weight compression on HTP graphs.
+    pub enable_dlbc_weights: bool,
+    /// Enable HTP graph weights packing (`QNN_HTP_GRAPH_CONFIG_OPTION_WEIGHTS_PACKING`).
+    pub weights_packing: bool,
+    /// Enable HTP advanced activation fusion (`QNN_HTP_GRAPH_CONFIG_OPTION_ADVANCED_ACTIVATION_FUSION`).
+    pub advanced_activation_fusion: bool,
     /// Attempt `rpcmem` zero-copy shared memory registration (`QnnMem_register`) for graph I/O.
     /// Gracefully falls back to `QNN_TENSORMEMTYPE_RAW` when `rpcmem` is absent.
     pub enable_rpcmem_zero_copy: bool,
@@ -137,6 +151,12 @@ impl Default for HtpConfig {
             vtcm_size_mb: None,
             num_hvx_threads: None,
             weight_sharing_enabled: true,
+            share_resources: false,
+            io_mem_estimation: false,
+            enable_dlbc: false,
+            enable_dlbc_weights: false,
+            weights_packing: false,
+            advanced_activation_fusion: false,
             enable_rpcmem_zero_copy: true,
             rpc_control_latency_us: 100,
             rpc_polling_time_us:

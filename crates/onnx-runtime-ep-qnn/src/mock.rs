@@ -124,10 +124,15 @@ struct MockSystemContext {
     owned_info: Option<Box<QnnSystemContext_BinaryInfo_t>>,
 }
 
+const MOCK_ERR_INVALID_ARG: Qnn_ErrorHandle_t =
+    QNN_COMMON_ERROR_INVALID_ARGUMENT as Qnn_ErrorHandle_t;
+const MOCK_ERR_NOT_SUPPORTED: Qnn_ErrorHandle_t =
+    QNN_COMMON_ERROR_NOT_SUPPORTED as Qnn_ErrorHandle_t;
+
 // Static HTP perf infrastructure vtable wired to a thread-local/global-free mock.
 static MOCK_PERF_INFRA: QnnHtpDevice_Infrastructure_t = QnnHtpDevice_Infrastructure_t {
     infraType: QNN_HTP_DEVICE_INFRASTRUCTURE_TYPE_PERF,
-    infra: QnnHtpDevice_InfrastructureUnion_t {
+    __bindgen_anon_1: _QnnDevice_Infrastructure_t__bindgen_ty_1 {
         perfInfra: QnnHtpDevice_PerfInfrastructure_t {
             createPowerConfigId: Some(mock_create_power_config_id),
             destroyPowerConfigId: Some(mock_destroy_power_config_id),
@@ -147,7 +152,7 @@ unsafe extern "C" fn mock_create_power_config_id(
     out_id: *mut u32,
 ) -> Qnn_ErrorHandle_t {
     if out_id.is_null() {
-        return QNN_COMMON_ERROR_INVALID_ARGUMENT;
+        return MOCK_ERR_INVALID_ARG;
     }
     unsafe { *out_id = 42 };
     ACTIVE_PERF_TELEMETRY.with(|cell| {
@@ -169,7 +174,7 @@ unsafe extern "C" fn mock_destroy_power_config_id(_id: u32) -> Qnn_ErrorHandle_t
 
 unsafe extern "C" fn mock_set_power_config(
     _id: u32,
-    configs: *const *const QnnHtpPerfInfrastructure_PowerConfig_t,
+    configs: *mut *const QnnHtpPerfInfrastructure_PowerConfig_t,
 ) -> Qnn_ErrorHandle_t {
     if configs.is_null() {
         return QNN_SUCCESS;
@@ -187,15 +192,15 @@ unsafe extern "C" fn mock_set_power_config(
                 let cfg = unsafe { *ptr };
                 match cfg.option {
                     QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3 => {
-                        guard.last_dcvs_v3 = Some(unsafe { cfg.value.dcvsV3Config });
+                        guard.last_dcvs_v3 = Some(unsafe { cfg.__bindgen_anon_1.dcvsV3Config });
                     }
                     QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_CONTROL_LATENCY => {
                         guard.last_rpc_control_latency =
-                            Some(unsafe { cfg.value.rpcControlLatencyConfig });
+                            Some(unsafe { cfg.__bindgen_anon_1.rpcControlLatencyConfig });
                     }
                     QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_POLLING_TIME => {
                         guard.last_rpc_polling_time =
-                            Some(unsafe { cfg.value.rpcPollingTimeConfig });
+                            Some(unsafe { cfg.__bindgen_anon_1.rpcPollingTimeConfig });
                     }
                     _ => {}
                 }
@@ -208,11 +213,11 @@ unsafe extern "C" fn mock_set_power_config(
 
 unsafe extern "C" fn mock_backend_create(
     _logger: Qnn_LogHandle_t,
-    _config: *const *const QnnBackend_Config_t,
+    _config: *mut *const QnnBackend_Config_t,
     out_backend: *mut Qnn_BackendHandle_t,
 ) -> Qnn_ErrorHandle_t {
     if out_backend.is_null() {
-        return QNN_COMMON_ERROR_INVALID_ARGUMENT;
+        return MOCK_ERR_INVALID_ARG;
     }
     let (telemetry, policy) = NEXT_MOCK_HOOK.with(|h| {
         h.borrow_mut().take().unwrap_or_else(|| {
@@ -236,7 +241,7 @@ unsafe extern "C" fn mock_backend_create(
 
 unsafe extern "C" fn mock_backend_free(backend: Qnn_BackendHandle_t) -> Qnn_ErrorHandle_t {
     if backend.is_null() {
-        return QNN_COMMON_ERROR_INVALID_ARGUMENT;
+        return MOCK_ERR_INVALID_ARG;
     }
     let boxed = unsafe { Box::from_raw(backend.cast::<MockBackend>()) };
     boxed.telemetry.lock().unwrap().backend_freed += 1;
@@ -247,7 +252,7 @@ unsafe extern "C" fn mock_backend_free(backend: Qnn_BackendHandle_t) -> Qnn_Erro
 
 unsafe extern "C" fn mock_backend_get_build_id(out_id: *mut *const c_char) -> Qnn_ErrorHandle_t {
     if out_id.is_null() {
-        return QNN_COMMON_ERROR_INVALID_ARGUMENT;
+        return MOCK_ERR_INVALID_ARG;
     }
     unsafe { *out_id = c"qairt-mock-2.53.0".as_ptr() };
     QNN_SUCCESS
@@ -255,11 +260,11 @@ unsafe extern "C" fn mock_backend_get_build_id(out_id: *mut *const c_char) -> Qn
 
 unsafe extern "C" fn mock_device_create(
     _logger: Qnn_LogHandle_t,
-    _config: *const *const QnnDevice_Config_t,
+    _config: *mut *const QnnDevice_Config_t,
     out_device: *mut Qnn_DeviceHandle_t,
 ) -> Qnn_ErrorHandle_t {
     if out_device.is_null() {
-        return QNN_COMMON_ERROR_INVALID_ARGUMENT;
+        return MOCK_ERR_INVALID_ARG;
     }
     let telemetry = ACTIVE_PERF_TELEMETRY.with(|c| {
         c.borrow()
@@ -274,7 +279,7 @@ unsafe extern "C" fn mock_device_create(
 
 unsafe extern "C" fn mock_device_free(device: Qnn_DeviceHandle_t) -> Qnn_ErrorHandle_t {
     if device.is_null() {
-        return QNN_COMMON_ERROR_INVALID_ARGUMENT;
+        return MOCK_ERR_INVALID_ARG;
     }
     let boxed = unsafe { Box::from_raw(device.cast::<MockDevice>()) };
     boxed.telemetry.lock().unwrap().device_freed += 1;
@@ -283,13 +288,13 @@ unsafe extern "C" fn mock_device_free(device: Qnn_DeviceHandle_t) -> Qnn_ErrorHa
 }
 
 unsafe extern "C" fn mock_device_get_infrastructure(
-    out_infra: *mut QnnDevice_Infrastructure_t,
+    out_infra: *const QnnDevice_Infrastructure_t,
 ) -> Qnn_ErrorHandle_t {
     if out_infra.is_null() {
-        return QNN_COMMON_ERROR_INVALID_ARGUMENT;
+        return MOCK_ERR_INVALID_ARG;
     }
     unsafe {
-        *out_infra = (&MOCK_PERF_INFRA as *const QnnHtpDevice_Infrastructure_t)
+        *out_infra.cast_mut() = (&MOCK_PERF_INFRA as *const QnnHtpDevice_Infrastructure_t)
             .cast_mut()
             .cast();
     }
@@ -301,14 +306,14 @@ unsafe extern "C" fn mock_backend_validate_op_config(
     op_config: Qnn_OpConfig_t,
 ) -> Qnn_ErrorHandle_t {
     if backend.is_null() || op_config.version != QNN_OPCONFIG_VERSION_1 {
-        return QNN_COMMON_ERROR_INVALID_ARGUMENT;
+        return MOCK_ERR_INVALID_ARG;
     }
     let b = unsafe { &*backend.cast::<MockBackend>() };
     b.telemetry.lock().unwrap().ops_validated += 1;
 
-    let v1 = unsafe { op_config.body.v1 };
+    let v1 = unsafe { op_config.__bindgen_anon_1.v1 };
     if v1.typeName.is_null() || v1.packageName.is_null() {
-        return QNN_COMMON_ERROR_INVALID_ARGUMENT;
+        return MOCK_ERR_INVALID_ARG;
     }
     let op_type = unsafe { CStr::from_ptr(v1.typeName) }.to_string_lossy();
     let pkg = unsafe { CStr::from_ptr(v1.packageName) }.to_string_lossy();
@@ -324,7 +329,7 @@ unsafe extern "C" fn mock_backend_validate_op_config(
         && !v1.inputTensors.is_null()
     {
         let rhs = unsafe { *v1.inputTensors.add(1) };
-        let rhs_dt = unsafe { rhs.body.v1.dataType };
+        let rhs_dt = unsafe { rhs.__bindgen_anon_1.v1.dataType };
         if matches!(
             rhs_dt,
             QNN_DATATYPE_SFIXED_POINT_4
@@ -341,11 +346,11 @@ unsafe extern "C" fn mock_backend_validate_op_config(
 unsafe extern "C" fn mock_context_create(
     backend: Qnn_BackendHandle_t,
     _device: Qnn_DeviceHandle_t,
-    config: *const *const QnnContext_Config_t,
+    config: *mut *const QnnContext_Config_t,
     out_ctx: *mut Qnn_ContextHandle_t,
 ) -> Qnn_ErrorHandle_t {
     if backend.is_null() || out_ctx.is_null() {
-        return QNN_COMMON_ERROR_INVALID_ARGUMENT;
+        return MOCK_ERR_INVALID_ARG;
     }
     let b = unsafe { &*backend.cast::<MockBackend>() };
     {
@@ -360,7 +365,7 @@ unsafe extern "C" fn mock_context_create(
                 }
                 let cfg = unsafe { *ptr };
                 if cfg.option == QNN_CONTEXT_CONFIG_OPTION_CUSTOM {
-                    let custom_ptr = unsafe { cfg.value.customConfig };
+                    let custom_ptr = unsafe { cfg.__bindgen_anon_1.customConfig };
                     if !custom_ptr.is_null() {
                         if b.policy.backend_id == QNN_BACKEND_ID_HTP {
                             let htp_cfg =
@@ -369,13 +374,14 @@ unsafe extern "C" fn mock_context_create(
                                 == QNN_HTP_CONTEXT_CONFIG_OPTION_WEIGHT_SHARING_ENABLED
                             {
                                 t.htp_weight_sharing_flag_seen =
-                                    Some(unsafe { htp_cfg.value.weightSharingEnabled });
+                                    Some(unsafe { htp_cfg.__bindgen_anon_1.weightSharingEnabled });
                             }
                         } else if b.policy.backend_id == QNN_BACKEND_ID_GPU {
                             let gpu_cfg =
                                 unsafe { *custom_ptr.cast::<QnnGpuContext_CustomConfig_t>() };
                             if gpu_cfg.option == QNN_GPU_CONTEXT_CONFIG_OPTION_PERF_HINT {
-                                t.gpu_perf_hint_seen = Some(unsafe { gpu_cfg.value.perfHint });
+                                t.gpu_perf_hint_seen =
+                                    Some(unsafe { gpu_cfg.__bindgen_anon_1.perfHint });
                             }
                         }
                     }
@@ -400,7 +406,7 @@ unsafe extern "C" fn mock_context_free(
     _profile: Qnn_ProfileHandle_t,
 ) -> Qnn_ErrorHandle_t {
     if context.is_null() {
-        return QNN_COMMON_ERROR_INVALID_ARGUMENT;
+        return MOCK_ERR_INVALID_ARG;
     }
     let ctx = unsafe { Box::from_raw(context.cast::<MockContext>()) };
     ctx.telemetry.lock().unwrap().context_freed += 1;
@@ -409,7 +415,7 @@ unsafe extern "C" fn mock_context_free(
 }
 
 unsafe fn parse_raw_tensor(t: &Qnn_Tensor_t, assigned_id: u32) -> MockTensorRecord {
-    let v1 = unsafe { t.body.v1 };
+    let v1 = unsafe { t.__bindgen_anon_1.v1 };
     let name = if v1.name.is_null() {
         format!("unnamed_{assigned_id}")
     } else {
@@ -422,12 +428,12 @@ unsafe fn parse_raw_tensor(t: &Qnn_Tensor_t, assigned_id: u32) -> MockTensorReco
     } else {
         unsafe { std::slice::from_raw_parts(v1.dimensions, v1.rank as usize) }.to_vec()
     };
-    let static_bytes = if v1.r#type == QNN_TENSOR_TYPE_STATIC
+    let static_bytes = if v1.type_ == QNN_TENSOR_TYPE_STATIC
         && v1.memType == QNN_TENSORMEMTYPE_RAW
-        && !unsafe { v1.data.clientBuf.data }.is_null()
-        && unsafe { v1.data.clientBuf.dataSize } > 0
+        && !unsafe { v1.__bindgen_anon_1.clientBuf.data }.is_null()
+        && unsafe { v1.__bindgen_anon_1.clientBuf.dataSize } > 0
     {
-        let cb = unsafe { v1.data.clientBuf };
+        let cb = unsafe { v1.__bindgen_anon_1.clientBuf };
         unsafe { std::slice::from_raw_parts(cb.data.cast::<u8>(), cb.dataSize as usize) }.to_vec()
     } else {
         Vec::new()
@@ -438,11 +444,11 @@ unsafe fn parse_raw_tensor(t: &Qnn_Tensor_t, assigned_id: u32) -> MockTensorReco
     if v1.quantizeParams.encodingDefinition == QNN_DEFINITION_DEFINED {
         match v1.quantizeParams.quantizationEncoding {
             QNN_QUANTIZATION_ENCODING_SCALE_OFFSET => {
-                let so = unsafe { v1.quantizeParams.encoding.scaleOffsetEncoding };
+                let so = unsafe { v1.quantizeParams.__bindgen_anon_1.scaleOffsetEncoding };
                 scale_offset = Some((so.scale, so.offset));
             }
             QNN_QUANTIZATION_ENCODING_BLOCK => {
-                let be = unsafe { v1.quantizeParams.encoding.blockEncoding };
+                let be = unsafe { v1.quantizeParams.__bindgen_anon_1.blockEncoding };
                 if !be.blockSize.is_null() && !dims.is_empty() {
                     block_size =
                         unsafe { std::slice::from_raw_parts(be.blockSize, dims.len()) }.to_vec();
@@ -458,19 +464,22 @@ unsafe fn parse_raw_tensor(t: &Qnn_Tensor_t, assigned_id: u32) -> MockTensorReco
                 }
             }
             QNN_QUANTIZATION_ENCODING_BLOCKWISE_EXPANSION => {
-                let bwe_ptr = unsafe { v1.quantizeParams.encoding.blockwiseExpansion };
+                let bwe_ptr = unsafe { v1.quantizeParams.__bindgen_anon_1.blockwiseExpansion };
                 if !bwe_ptr.is_null() && dims.len() == 2 {
                     let bwe = unsafe { *bwe_ptr };
                     let ch_count = if bwe.axis == 1 { dims[1] } else { dims[0] } as usize;
                     let nb = bwe.numBlocksPerAxis as usize;
                     if nb > 0
                         && !bwe.scaleOffsets.is_null()
-                        && !unsafe { bwe.blockScales.blocksScale8 }.is_null()
+                        && !unsafe { bwe.__bindgen_anon_1.blocksScale8 }.is_null()
                     {
                         let ch_so =
                             unsafe { std::slice::from_raw_parts(bwe.scaleOffsets, ch_count) };
                         let bs8 = unsafe {
-                            std::slice::from_raw_parts(bwe.blockScales.blocksScale8, ch_count * nb)
+                            std::slice::from_raw_parts(
+                                bwe.__bindgen_anon_1.blocksScale8,
+                                ch_count * nb,
+                            )
                         };
                         if bwe.axis == 1 {
                             let d0 = dims[0] as usize;
@@ -504,7 +513,7 @@ unsafe fn parse_raw_tensor(t: &Qnn_Tensor_t, assigned_id: u32) -> MockTensorReco
     MockTensorRecord {
         id: assigned_id,
         name,
-        tensor_type: v1.r#type,
+        tensor_type: v1.type_,
         data_type: v1.dataType,
         dims,
         quant_encoding: v1.quantizeParams.quantizationEncoding,
@@ -520,16 +529,16 @@ unsafe extern "C" fn mock_tensor_create_context_tensor(
     tensor: *mut Qnn_Tensor_t,
 ) -> Qnn_ErrorHandle_t {
     if context.is_null() || tensor.is_null() {
-        return QNN_COMMON_ERROR_INVALID_ARGUMENT;
+        return MOCK_ERR_INVALID_ARG;
     }
     let ctx = unsafe { &mut *context.cast::<MockContext>() };
     let b = unsafe { &*ctx.backend_ptr };
     if b.policy.reject_context_tensors {
-        return QNN_COMMON_ERROR_NOT_SUPPORTED;
+        return MOCK_ERR_NOT_SUPPORTED;
     }
     let id = ctx.next_tensor_id;
     ctx.next_tensor_id += 1;
-    unsafe { (*tensor).set_id(id) };
+    unsafe { (*tensor).__bindgen_anon_1.v1.id = id };
     let rec = unsafe { parse_raw_tensor(&*tensor, id) };
     ctx.context_tensors.insert(rec.name.clone(), rec);
     ctx.telemetry.lock().unwrap().context_tensors_created += 1;
@@ -541,13 +550,13 @@ unsafe extern "C" fn mock_tensor_create_graph_tensor(
     tensor: *mut Qnn_Tensor_t,
 ) -> Qnn_ErrorHandle_t {
     if graph.is_null() || tensor.is_null() {
-        return QNN_COMMON_ERROR_INVALID_ARGUMENT;
+        return MOCK_ERR_INVALID_ARG;
     }
     let g = unsafe { &mut *graph.cast::<MockGraph>() };
     let ctx = unsafe { &*g.context_ptr };
     let id = g.next_tensor_id;
     g.next_tensor_id += 1;
-    unsafe { (*tensor).set_id(id) };
+    unsafe { (*tensor).__bindgen_anon_1.v1.id = id };
     let rec = unsafe { parse_raw_tensor(&*tensor, id) };
     g.tensors.insert(rec.name.clone(), rec);
     ctx.telemetry.lock().unwrap().graph_tensors_created += 1;
@@ -557,11 +566,11 @@ unsafe extern "C" fn mock_tensor_create_graph_tensor(
 unsafe extern "C" fn mock_graph_create(
     context: Qnn_ContextHandle_t,
     graph_name: *const c_char,
-    config: *const *const QnnGraph_Config_t,
+    config: *mut *const QnnGraph_Config_t,
     out_graph: *mut Qnn_GraphHandle_t,
 ) -> Qnn_ErrorHandle_t {
     if context.is_null() || graph_name.is_null() || out_graph.is_null() {
-        return QNN_COMMON_ERROR_INVALID_ARGUMENT;
+        return MOCK_ERR_INVALID_ARG;
     }
     let ctx = unsafe { &mut *context.cast::<MockContext>() };
     let b = unsafe { &*ctx.backend_ptr };
@@ -578,13 +587,13 @@ unsafe extern "C" fn mock_graph_create(
             }
             let cfg = unsafe { *ptr };
             if cfg.option == QNN_GRAPH_CONFIG_OPTION_CUSTOM {
-                let cptr = unsafe { cfg.value.customConfig };
+                let cptr = unsafe { cfg.__bindgen_anon_1.customConfig };
                 if !cptr.is_null() {
                     if b.policy.backend_id == QNN_BACKEND_ID_HTP {
                         let h = unsafe { *cptr.cast::<QnnHtpGraph_CustomConfig_t>() };
                         if h.option == QNN_HTP_GRAPH_CONFIG_OPTION_OPTIMIZATION {
                             t.htp_opt_level_seen =
-                                Some(unsafe { h.value.optimizationOption.floatValue });
+                                Some(unsafe { h.__bindgen_anon_1.optimizationOption.floatValue });
                         }
                     } else if b.policy.backend_id == QNN_BACKEND_ID_GPU {
                         let g = unsafe { *cptr.cast::<QnnGpuGraph_CustomConfig_t>() };
@@ -614,11 +623,11 @@ unsafe extern "C" fn mock_graph_add_node(
     op_config: Qnn_OpConfig_t,
 ) -> Qnn_ErrorHandle_t {
     if graph.is_null() || op_config.version != QNN_OPCONFIG_VERSION_1 {
-        return QNN_COMMON_ERROR_INVALID_ARGUMENT;
+        return MOCK_ERR_INVALID_ARG;
     }
     let g = unsafe { &mut *graph.cast::<MockGraph>() };
     let ctx = unsafe { &*g.context_ptr };
-    let v1 = unsafe { op_config.body.v1 };
+    let v1 = unsafe { op_config.__bindgen_anon_1.v1 };
     let op_type = unsafe { CStr::from_ptr(v1.typeName) }
         .to_string_lossy()
         .into_owned();
@@ -629,11 +638,11 @@ unsafe extern "C" fn mock_graph_add_node(
             let p = unsafe { *v1.params.add(i) };
             if p.paramType == QNN_PARAMTYPE_SCALAR && !p.name.is_null() {
                 let pname = unsafe { CStr::from_ptr(p.name) }.to_string_lossy();
-                let sc = unsafe { p.value.scalarParam };
+                let sc = unsafe { p.__bindgen_anon_1.scalarParam };
                 if pname == "transpose_in0" {
-                    transpose_in0 = unsafe { sc.value.bool8Value } != 0;
+                    transpose_in0 = unsafe { sc.__bindgen_anon_1.bool8Value } != 0;
                 } else if pname == "transpose_in1" {
-                    transpose_in1 = unsafe { sc.value.bool8Value } != 0;
+                    transpose_in1 = unsafe { sc.__bindgen_anon_1.bool8Value } != 0;
                 }
             }
         }
@@ -642,7 +651,7 @@ unsafe extern "C" fn mock_graph_add_node(
     if !v1.inputTensors.is_null() {
         for i in 0..v1.numOfInputs as usize {
             let t = unsafe { *v1.inputTensors.add(i) };
-            let tname = unsafe { CStr::from_ptr(t.body.v1.name) }
+            let tname = unsafe { CStr::from_ptr(t.__bindgen_anon_1.v1.name) }
                 .to_string_lossy()
                 .into_owned();
             input_names.push(tname);
@@ -652,7 +661,7 @@ unsafe extern "C" fn mock_graph_add_node(
     if !v1.outputTensors.is_null() {
         for i in 0..v1.numOfOutputs as usize {
             let t = unsafe { *v1.outputTensors.add(i) };
-            let tname = unsafe { CStr::from_ptr(t.body.v1.name) }
+            let tname = unsafe { CStr::from_ptr(t.__bindgen_anon_1.v1.name) }
                 .to_string_lossy()
                 .into_owned();
             output_names.push(tname);
@@ -679,7 +688,7 @@ unsafe extern "C" fn mock_graph_finalize(
     _signal: Qnn_SignalHandle_t,
 ) -> Qnn_ErrorHandle_t {
     if graph.is_null() {
-        return QNN_COMMON_ERROR_INVALID_ARGUMENT;
+        return MOCK_ERR_INVALID_ARG;
     }
     let g = unsafe { &mut *graph.cast::<MockGraph>() };
     g.finalized = true;
@@ -694,7 +703,7 @@ unsafe extern "C" fn mock_graph_retrieve(
     out_graph: *mut Qnn_GraphHandle_t,
 ) -> Qnn_ErrorHandle_t {
     if context.is_null() || graph_name.is_null() || out_graph.is_null() {
-        return QNN_COMMON_ERROR_INVALID_ARGUMENT;
+        return MOCK_ERR_INVALID_ARG;
     }
     let ctx = unsafe { &mut *context.cast::<MockContext>() };
     let name = unsafe { CStr::from_ptr(graph_name) }
@@ -818,7 +827,7 @@ unsafe extern "C" fn mock_graph_execute(
     _signal: Qnn_SignalHandle_t,
 ) -> Qnn_ErrorHandle_t {
     if graph.is_null() {
-        return QNN_COMMON_ERROR_INVALID_ARGUMENT;
+        return MOCK_ERR_INVALID_ARG;
     }
     let g = unsafe { &*graph.cast::<MockGraph>() };
     if !g.finalized {
@@ -854,11 +863,11 @@ unsafe extern "C" fn mock_graph_execute(
     if !inputs.is_null() {
         for i in 0..num_inputs as usize {
             let t = unsafe { *inputs.add(i) };
-            let v1 = unsafe { t.body.v1 };
+            let v1 = unsafe { t.__bindgen_anon_1.v1 };
             let name = unsafe { CStr::from_ptr(v1.name) }
                 .to_string_lossy()
                 .into_owned();
-            let cb = unsafe { v1.data.clientBuf };
+            let cb = unsafe { v1.__bindgen_anon_1.clientBuf };
             let slice = if cb.data.is_null() || cb.dataSize == 0 {
                 &[][..]
             } else {
@@ -1006,14 +1015,14 @@ unsafe extern "C" fn mock_graph_execute(
     if !outputs.is_null() {
         for i in 0..num_outputs as usize {
             let t = unsafe { &mut *outputs.add(i) };
-            let v1 = unsafe { t.body.v1 };
+            let v1 = unsafe { t.__bindgen_anon_1.v1 };
             let name = unsafe { CStr::from_ptr(v1.name) }
                 .to_string_lossy()
                 .into_owned();
             if let Some(vals) = values.get(&name) {
                 let rec = g.tensors.get(&name);
                 let bytes = write_f32_buf(vals, v1.dataType, rec);
-                let cb = unsafe { v1.data.clientBuf };
+                let cb = unsafe { v1.__bindgen_anon_1.clientBuf };
                 if !cb.data.is_null() && bytes.len() <= cb.dataSize as usize {
                     unsafe {
                         std::ptr::copy_nonoverlapping(
@@ -1250,7 +1259,7 @@ unsafe extern "C" fn mock_context_get_binary_size(
     out_size: *mut Qnn_ContextBinarySize_t,
 ) -> Qnn_ErrorHandle_t {
     if context.is_null() || out_size.is_null() {
-        return QNN_COMMON_ERROR_INVALID_ARGUMENT;
+        return MOCK_ERR_INVALID_ARG;
     }
     let ctx = unsafe { &*context.cast::<MockContext>() };
     let encoded = encode_mock_context(ctx);
@@ -1265,7 +1274,7 @@ unsafe extern "C" fn mock_context_get_binary(
     out_written: *mut Qnn_ContextBinarySize_t,
 ) -> Qnn_ErrorHandle_t {
     if context.is_null() || buf.is_null() || out_written.is_null() {
-        return QNN_COMMON_ERROR_INVALID_ARGUMENT;
+        return MOCK_ERR_INVALID_ARG;
     }
     let ctx = unsafe { &*context.cast::<MockContext>() };
     let encoded = encode_mock_context(ctx);
@@ -1283,14 +1292,14 @@ unsafe extern "C" fn mock_context_get_binary(
 unsafe extern "C" fn mock_context_create_from_binary(
     backend: Qnn_BackendHandle_t,
     _device: Qnn_DeviceHandle_t,
-    _config: *const *const QnnContext_Config_t,
+    _config: *mut *const QnnContext_Config_t,
     buf: *const c_void,
     buf_size: Qnn_ContextBinarySize_t,
     out_ctx: *mut Qnn_ContextHandle_t,
     _profile: Qnn_ProfileHandle_t,
 ) -> Qnn_ErrorHandle_t {
     if backend.is_null() || buf.is_null() || out_ctx.is_null() {
-        return QNN_COMMON_ERROR_INVALID_ARGUMENT;
+        return MOCK_ERR_INVALID_ARG;
     }
     let b = unsafe { &*backend.cast::<MockBackend>() };
     let bytes = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), buf_size as usize) };
@@ -1328,7 +1337,7 @@ unsafe extern "C" fn mock_mem_register(
     out_handles: *mut Qnn_MemHandle_t,
 ) -> Qnn_ErrorHandle_t {
     if context.is_null() || descriptors.is_null() || out_handles.is_null() {
-        return QNN_COMMON_ERROR_INVALID_ARGUMENT;
+        return MOCK_ERR_INVALID_ARG;
     }
     let ctx = unsafe { &*context.cast::<MockContext>() };
     for i in 0..num as usize {
@@ -1346,7 +1355,7 @@ unsafe extern "C" fn mock_mem_deregister(
     num: u32,
 ) -> Qnn_ErrorHandle_t {
     if handles.is_null() {
-        return QNN_COMMON_ERROR_INVALID_ARGUMENT;
+        return MOCK_ERR_INVALID_ARG;
     }
     for i in 0..num as usize {
         let h = unsafe { *handles.add(i) };
@@ -1362,7 +1371,7 @@ unsafe extern "C" fn mock_sys_ctx_create(
     out_handle: *mut QnnSystemContext_Handle_t,
 ) -> Qnn_ErrorHandle_t {
     if out_handle.is_null() {
-        return QNN_COMMON_ERROR_INVALID_ARGUMENT;
+        return MOCK_ERR_INVALID_ARG;
     }
     let sc = Box::new(MockSystemContext {
         owned_strings: Vec::new(),
@@ -1380,7 +1389,7 @@ unsafe extern "C" fn mock_sys_ctx_get_metadata(
     out_info: *mut *const QnnSystemContext_BinaryInfo_t,
 ) -> Qnn_ErrorHandle_t {
     if handle.is_null() || buf.is_null() || out_info.is_null() {
-        return QNN_COMMON_ERROR_INVALID_ARGUMENT;
+        return MOCK_ERR_INVALID_ARG;
     }
     let sc = unsafe { &mut *handle.cast::<MockSystemContext>() };
     let bytes = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), buf_size as usize) };
@@ -1401,7 +1410,7 @@ unsafe extern "C" fn mock_sys_ctx_get_metadata(
     for idx in 0..graphs.len() {
         sc.owned_graphs.push(QnnSystemContext_GraphInfo_t {
             version: QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_1,
-            body: QnnSystemContext_GraphInfoUnion_t {
+            __bindgen_anon_1: QnnSystemContext_GraphInfo_t__bindgen_ty_1 {
                 graphInfoV1: QnnSystemContext_GraphInfoV1_t {
                     graphName: sc.owned_strings[2 + idx].as_ptr(),
                     numGraphInputs: 0,
@@ -1412,9 +1421,14 @@ unsafe extern "C" fn mock_sys_ctx_get_metadata(
             },
         });
     }
+    let zero_ver = Qnn_Version_t {
+        major: 0,
+        minor: 0,
+        patch: 0,
+    };
     let info = Box::new(QnnSystemContext_BinaryInfo_t {
         version: QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_1,
-        body: QnnSystemContext_BinaryInfoUnion_t {
+        __bindgen_anon_1: QnnSystemContext_BinaryInfo_t__bindgen_ty_1 {
             contextBinaryInfoV1: QnnSystemContext_BinaryInfoV1_t {
                 backendId: backend_id,
                 buildId: build_ptr,
@@ -1429,8 +1443,8 @@ unsafe extern "C" fn mock_sys_ctx_get_metadata(
                     patch: 0,
                 },
                 socVersion: soc_ptr,
-                hwInfoBlobVersion: Qnn_Version_t::default(),
-                contextBlobVersion: Qnn_Version_t::default(),
+                hwInfoBlobVersion: zero_ver,
+                contextBlobVersion: zero_ver,
                 hwInfoBlobSize: 0,
                 hwInfoBlob: std::ptr::null_mut(),
                 contextBlobSize: buf_size,
@@ -1450,7 +1464,7 @@ unsafe extern "C" fn mock_sys_ctx_get_metadata(
 
 unsafe extern "C" fn mock_sys_ctx_free(handle: QnnSystemContext_Handle_t) -> Qnn_ErrorHandle_t {
     if handle.is_null() {
-        return QNN_COMMON_ERROR_INVALID_ARGUMENT;
+        return MOCK_ERR_INVALID_ARG;
     }
     let _ = unsafe { Box::from_raw(handle.cast::<MockSystemContext>()) };
     QNN_SUCCESS
@@ -1472,29 +1486,31 @@ fn build_mock_interface(backend_id: u32, name: *const c_char) -> QnnInterface_t 
                 patch: 0,
             },
         },
-        v2: QnnInterfaceV2_t {
-            backendCreate: Some(mock_backend_create),
-            backendGetBuildId: Some(mock_backend_get_build_id),
-            backendValidateOpConfig: Some(mock_backend_validate_op_config),
-            backendFree: Some(mock_backend_free),
-            contextCreate: Some(mock_context_create),
-            contextGetBinarySize: Some(mock_context_get_binary_size),
-            contextGetBinary: Some(mock_context_get_binary),
-            contextCreateFromBinary: Some(mock_context_create_from_binary),
-            contextFree: Some(mock_context_free),
-            graphCreate: Some(mock_graph_create),
-            graphAddNode: Some(mock_graph_add_node),
-            graphFinalize: Some(mock_graph_finalize),
-            graphRetrieve: Some(mock_graph_retrieve),
-            graphExecute: Some(mock_graph_execute),
-            tensorCreateContextTensor: Some(mock_tensor_create_context_tensor),
-            tensorCreateGraphTensor: Some(mock_tensor_create_graph_tensor),
-            memRegister: Some(mock_mem_register),
-            memDeRegister: Some(mock_mem_deregister),
-            deviceGetInfrastructure: Some(mock_device_get_infrastructure),
-            deviceCreate: Some(mock_device_create),
-            deviceFree: Some(mock_device_free),
-            ..QnnInterfaceV2_t::default()
+        __bindgen_anon_1: QnnInterface_t__bindgen_ty_1 {
+            v2_40: QnnInterfaceV2_t {
+                backendCreate: Some(mock_backend_create),
+                backendGetBuildId: Some(mock_backend_get_build_id),
+                backendValidateOpConfig: Some(mock_backend_validate_op_config),
+                backendFree: Some(mock_backend_free),
+                contextCreate: Some(mock_context_create),
+                contextGetBinarySize: Some(mock_context_get_binary_size),
+                contextGetBinary: Some(mock_context_get_binary),
+                contextCreateFromBinary: Some(mock_context_create_from_binary),
+                contextFree: Some(mock_context_free),
+                graphCreate: Some(mock_graph_create),
+                graphAddNode: Some(mock_graph_add_node),
+                graphFinalize: Some(mock_graph_finalize),
+                graphRetrieve: Some(mock_graph_retrieve),
+                graphExecute: Some(mock_graph_execute),
+                tensorCreateContextTensor: Some(mock_tensor_create_context_tensor),
+                tensorCreateGraphTensor: Some(mock_tensor_create_graph_tensor),
+                memRegister: Some(mock_mem_register),
+                memDeRegister: Some(mock_mem_deregister),
+                deviceGetInfrastructure: Some(mock_device_get_infrastructure),
+                deviceCreate: Some(mock_device_create),
+                deviceFree: Some(mock_device_free),
+                ..zeroed_interface_v2()
+            },
         },
     }
 }
@@ -1508,11 +1524,13 @@ fn build_mock_system_interface() -> QnnSystemInterface_t {
             minor: 16,
             patch: 0,
         },
-        v1: QnnSystemInterfaceV1_t {
-            systemContextCreate: Some(mock_sys_ctx_create),
-            systemContextGetMetaData: Some(mock_sys_ctx_get_metadata),
-            systemContextFree: Some(mock_sys_ctx_free),
-            ..QnnSystemInterfaceV1_t::default()
+        __bindgen_anon_1: QnnSystemInterface_t__bindgen_ty_1 {
+            v1_15: QnnSystemInterfaceV1_t {
+                systemContextCreate: Some(mock_sys_ctx_create),
+                systemContextGetMetaData: Some(mock_sys_ctx_get_metadata),
+                systemContextFree: Some(mock_sys_ctx_free),
+                ..zeroed_system_interface_v1()
+            },
         },
     }
 }
@@ -1623,8 +1641,14 @@ mod tests {
             assert_eq!(t.perf_power_config_created, 1);
             assert_eq!(t.perf_power_config_set, 1);
             let dcvs = t.last_dcvs_v3.expect("burst DCVS v3 voted");
-            assert_eq!(dcvs.busVoltageCornerTarget, DCVS_VOLTAGE_VCORNER_TURBO);
-            assert_eq!(dcvs.coreVoltageCornerTarget, DCVS_VOLTAGE_VCORNER_TURBO);
+            assert_eq!(
+                dcvs.busVoltageCornerTarget,
+                crate::ffi::DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER
+            );
+            assert_eq!(
+                dcvs.coreVoltageCornerTarget,
+                crate::ffi::DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER
+            );
             assert_eq!(dcvs.sleepDisable, 1);
             assert_eq!(t.last_rpc_polling_time, Some(9999));
         }
@@ -1676,6 +1700,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "exercises OS dynamic library loader (dlopen)")]
     fn missing_library_degrades_gracefully_with_actionable_error() {
         let cfg = QnnConfig::htp().with_backend_library("/nonexistent/path/QnnHtp_missing.so");
         let err = QnnRuntime::new(cfg).unwrap_err();
@@ -1790,13 +1815,10 @@ mod tests {
 
         // Reload `.bin` into a brand-new `QnnSharedContext` and run BOTH graphs!
         let reloaded = QnnSharedContext::from_binary(Arc::clone(&rt), &bin).unwrap();
-        let h_prefill = reloaded.retrieve_graph("ar4_prefill").unwrap();
-        let h_decode = reloaded.retrieve_graph("ar1_decode").unwrap();
 
         let k_decode_reloaded = QnnCompiledGraphKernel::new(
             Arc::clone(&reloaded),
             "ar1_decode".into(),
-            h_decode,
             k_decode.input_specs().to_vec(),
             k_decode.output_specs().to_vec(),
         )
@@ -1814,7 +1836,6 @@ mod tests {
         let k_prefill_reloaded = QnnCompiledGraphKernel::new(
             Arc::clone(&reloaded),
             "ar4_prefill".into(),
-            h_prefill,
             k_prefill.input_specs().to_vec(),
             k_prefill.output_specs().to_vec(),
         )
@@ -2022,7 +2043,11 @@ mod tests {
 
         let ops = tel.lock().unwrap().ops_added.clone();
         assert!(ops.contains(&"Concat".to_string()));
-        assert!(ops.contains(&"Tile".to_string()));
+        assert!(
+            !ops.contains(&"Tile".to_string()),
+            "zero-copy 4-D broadcast GQA must not emit Tile copies: {ops:?}"
+        );
+        assert!(ops.contains(&"Reshape".to_string()));
         assert!(ops.contains(&"Softmax".to_string()));
         assert_eq!(ops.iter().filter(|o| o.as_str() == "MatMul").count(), 2);
     }
@@ -2083,6 +2108,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession with CPU thread pool")]
     fn session_builder_runs_qnn_execution_provider_end_to_end() {
         // Verify full `onnx_runtime_session::SessionBuilder` integration using two
         // sessions sharing ONE `QnnSharedContext`!
@@ -2282,6 +2308,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "drives full InferenceSession with CPU thread pool")]
     fn hybrid_qnn_and_cpu_fallback_session_runs_across_split_partitions() {
         // Add (QNN) -> Relu (rejected by mock -> CPU fallback) -> Mul (QNN)
         let mut g = Graph::new();
@@ -2353,7 +2380,7 @@ mod tests {
         let gamma = add_val(&mut g29, "gamma", DataType::Float16, &[32]);
         let gamma_bytes: Vec<u8> = [1.0f32; 32]
             .iter()
-            .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+            .flat_map(|&v| crate::lowering::attention::f32_to_f16_le(v))
             .collect();
         set_inline_init(&mut g29, gamma, DataType::Float16, vec![32], gamma_bytes);
         let normed = add_val(&mut g29, "normed", DataType::Float16, &[1, 2, 32]);
@@ -2377,7 +2404,7 @@ mod tests {
         let s = add_val(&mut g29, "w_s", DataType::Float16, &[1, 16]);
         let s_bytes: Vec<u8> = [0.25f32; 16]
             .iter()
-            .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+            .flat_map(|&v| crate::lowering::attention::f32_to_f16_le(v))
             .collect();
         set_inline_init(&mut g29, s, DataType::Float16, vec![1, 16], s_bytes);
         let w_fp = add_val(&mut g29, "w_fp", DataType::Float16, &[32, 16]);
@@ -2423,5 +2450,392 @@ mod tests {
             &ep2.shared_context().unwrap()
         ));
         assert_eq!(group.stats().ep_shared_contexts, 1);
+    }
+
+    #[test]
+    fn dynamic_htp_power_switching_dlbc_and_zero_alloc_repeated_execute() {
+        let cfg = QnnConfig::htp().with_htp(|h| {
+            h.performance_mode = HtpPerformanceMode::Burst;
+            h.share_resources = true;
+            h.io_mem_estimation = true;
+            h.enable_dlbc = true;
+            h.enable_dlbc_weights = true;
+            h.vtcm_size_mb = Some(8);
+            h.num_hvx_threads = Some(4);
+        });
+        let (rt, tel) = mock_runtime(cfg, false, false, false);
+        assert_eq!(rt.htp_performance_mode(), HtpPerformanceMode::Burst);
+        assert!(rt.has_htp_perf_vote());
+        assert_eq!(tel.lock().unwrap().last_rpc_polling_time, Some(9999));
+
+        // Drop to PowerSaver between requests: RPC polling drops to 0 and SVS clocks apply.
+        assert!(
+            rt.set_htp_performance_mode(HtpPerformanceMode::PowerSaver)
+                .unwrap()
+        );
+        assert_eq!(rt.htp_performance_mode(), HtpPerformanceMode::PowerSaver);
+        assert_eq!(tel.lock().unwrap().last_rpc_polling_time, Some(0));
+        assert_eq!(
+            tel.lock().unwrap().last_dcvs_v3.unwrap().powerMode,
+            QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_POWER_SAVER_MODE
+        );
+
+        // Live RPC timing tweak without recreating context.
+        assert!(rt.set_htp_rpc_timing(50, 2000).unwrap());
+        assert_eq!(tel.lock().unwrap().last_rpc_control_latency, Some(50));
+        assert_eq!(tel.lock().unwrap().last_rpc_polling_time, Some(2000));
+
+        // Release power vote completely while idle, then re-acquire Burst on next request.
+        rt.release_htp_power_vote().unwrap();
+        assert!(!rt.has_htp_perf_vote());
+        assert_eq!(tel.lock().unwrap().perf_power_config_destroyed, 1);
+        assert!(
+            rt.set_htp_performance_mode(HtpPerformanceMode::Burst)
+                .unwrap()
+        );
+        assert!(rt.has_htp_perf_vote());
+        assert_eq!(tel.lock().unwrap().perf_power_config_created, 2);
+
+        // Verify steady-state repeated execute_raw reuses PreparedRawIo cleanly & updates stats.
+        let shared = QnnSharedContext::new(Arc::clone(&rt)).unwrap();
+        let w: Vec<f32> = vec![1.0, 0.0, 0.0, 1.0];
+        let b: Vec<f32> = vec![2.0, 3.0];
+        let g = build_linear_graph(1, 2, 2, &w, &b);
+        let parts = partition_graph(&shared, &g, None, false).unwrap();
+        let k = compile_partition(&shared, &g, None, &parts[0], "zero_alloc_g".into()).unwrap();
+        let bin = shared.serialize_binary().unwrap();
+        let stats = shared.stats();
+        assert!(stats.unique_weight_bytes >= 24);
+        assert_eq!(stats.last_serialized_binary_bytes, Some(bin.len()));
+
+        for step in 0..8u32 {
+            let x = [step as f32, (step + 1) as f32];
+            let x_bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut y_bytes = [0u8; 8];
+            k.execute_raw(&[&x_bytes], &mut [&mut y_bytes]).unwrap();
+            let y0 = f32::from_le_bytes(y_bytes[0..4].try_into().unwrap());
+            let y1 = f32::from_le_bytes(y_bytes[4..8].try_into().unwrap());
+            assert!((y0 - (x[0] + 2.0)).abs() < 1e-5);
+            assert!((y1 - (x[1] + 3.0)).abs() < 1e-5);
+        }
+    }
+
+    fn f32_bytes(vals: &[f32]) -> Vec<u8> {
+        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn vision_multimodal_conv2d_pool_norm_resize_attention_lowers() {
+        let (rt, tel) = mock_runtime(QnnConfig::htp(), false, false, false);
+        let shared = QnnSharedContext::new(Arc::clone(&rt)).unwrap();
+        let mut g = Graph::new();
+        g.ensure_opset_import("", 23);
+
+        // Input image [1, 3, 8, 8] -> Conv2d(3->4, 3x3, pad=1) -> BatchNorm -> HardSwish
+        // -> MaxPool(2x2) -> DepthWiseConv2d(4->4, 3x3, g=4, pad=1) -> Resize(8x8 linear)
+        // -> Clip(0, 6) -> GlobalAveragePool -> Flatten -> LayerNorm
+        let x = add_val(&mut g, "img", DataType::Float32, &[1, 3, 8, 8]);
+        let w1 = add_val(&mut g, "w1", DataType::Float32, &[4, 3, 3, 3]);
+        set_inline_init(
+            &mut g,
+            w1,
+            DataType::Float32,
+            vec![4, 3, 3, 3],
+            f32_bytes(&vec![0.1; 4 * 3 * 3 * 3]),
+        );
+        let b1 = add_val(&mut g, "b1", DataType::Float32, &[4]);
+        set_inline_init(&mut g, b1, DataType::Float32, vec![4], f32_bytes(&[0.0; 4]));
+        let c1 = add_val(&mut g, "c1", DataType::Float32, &[1, 4, 8, 8]);
+        let mut conv1 = Node::new(
+            NodeId(0),
+            "Conv",
+            vec![Some(x), Some(w1), Some(b1)],
+            vec![c1],
+        );
+        conv1
+            .attributes
+            .insert("pads".into(), Attribute::Ints(vec![1, 1, 1, 1]));
+        g.insert_node(conv1);
+
+        let bn_s = add_val(&mut g, "bn_s", DataType::Float32, &[4]);
+        let bn_b = add_val(&mut g, "bn_b", DataType::Float32, &[4]);
+        let bn_m = add_val(&mut g, "bn_m", DataType::Float32, &[4]);
+        let bn_v = add_val(&mut g, "bn_v", DataType::Float32, &[4]);
+        set_inline_init(
+            &mut g,
+            bn_s,
+            DataType::Float32,
+            vec![4],
+            f32_bytes(&[1.0; 4]),
+        );
+        set_inline_init(
+            &mut g,
+            bn_b,
+            DataType::Float32,
+            vec![4],
+            f32_bytes(&[0.0; 4]),
+        );
+        set_inline_init(
+            &mut g,
+            bn_m,
+            DataType::Float32,
+            vec![4],
+            f32_bytes(&[0.0; 4]),
+        );
+        set_inline_init(
+            &mut g,
+            bn_v,
+            DataType::Float32,
+            vec![4],
+            f32_bytes(&[1.0; 4]),
+        );
+        let bn_out = add_val(&mut g, "bn_out", DataType::Float32, &[1, 4, 8, 8]);
+        add_op(
+            &mut g,
+            "BatchNormalization",
+            vec![Some(c1), Some(bn_s), Some(bn_b), Some(bn_m), Some(bn_v)],
+            vec![Some(bn_out)],
+        );
+
+        let hswish = add_val(&mut g, "hswish", DataType::Float32, &[1, 4, 8, 8]);
+        add_op(&mut g, "HardSwish", vec![Some(bn_out)], vec![Some(hswish)]);
+
+        let pooled = add_val(&mut g, "pooled", DataType::Float32, &[1, 4, 4, 4]);
+        let mut mp = Node::new(NodeId(0), "MaxPool", vec![Some(hswish)], vec![pooled]);
+        mp.attributes
+            .insert("kernel_shape".into(), Attribute::Ints(vec![2, 2]));
+        mp.attributes
+            .insert("strides".into(), Attribute::Ints(vec![2, 2]));
+        g.insert_node(mp);
+
+        let wdw = add_val(&mut g, "wdw", DataType::Float32, &[4, 1, 3, 3]);
+        set_inline_init(
+            &mut g,
+            wdw,
+            DataType::Float32,
+            vec![4, 1, 3, 3],
+            f32_bytes(&[0.1; 4 * 3 * 3]),
+        );
+        let dw_out = add_val(&mut g, "dw_out", DataType::Float32, &[1, 4, 4, 4]);
+        let mut dw = Node::new(
+            NodeId(0),
+            "Conv",
+            vec![Some(pooled), Some(wdw)],
+            vec![dw_out],
+        );
+        dw.attributes.insert("group".into(), Attribute::Int(4));
+        dw.attributes
+            .insert("pads".into(), Attribute::Ints(vec![1, 1, 1, 1]));
+        g.insert_node(dw);
+
+        let resized = add_val(&mut g, "resized", DataType::Float32, &[1, 4, 8, 8]);
+        let mut rsz = Node::new(NodeId(0), "Resize", vec![Some(dw_out)], vec![resized]);
+        rsz.attributes
+            .insert("mode".into(), Attribute::String("linear".into()));
+        g.insert_node(rsz);
+
+        let cmin = add_val(&mut g, "cmin", DataType::Float32, &[1]);
+        let cmax = add_val(&mut g, "cmax", DataType::Float32, &[1]);
+        set_inline_init(&mut g, cmin, DataType::Float32, vec![1], f32_bytes(&[0.0]));
+        set_inline_init(&mut g, cmax, DataType::Float32, vec![1], f32_bytes(&[6.0]));
+        let clipped = add_val(&mut g, "clipped", DataType::Float32, &[1, 4, 8, 8]);
+        add_op(
+            &mut g,
+            "Clip",
+            vec![Some(resized), Some(cmin), Some(cmax)],
+            vec![Some(clipped)],
+        );
+
+        let gap = add_val(&mut g, "gap", DataType::Float32, &[1, 4, 1, 1]);
+        add_op(
+            &mut g,
+            "GlobalAveragePool",
+            vec![Some(clipped)],
+            vec![Some(gap)],
+        );
+
+        let flat = add_val(&mut g, "flat", DataType::Float32, &[1, 4]);
+        add_op(&mut g, "Flatten", vec![Some(gap)], vec![Some(flat)]);
+
+        let ln_s = add_val(&mut g, "ln_s", DataType::Float32, &[4]);
+        set_inline_init(
+            &mut g,
+            ln_s,
+            DataType::Float32,
+            vec![4],
+            f32_bytes(&[1.0; 4]),
+        );
+        let out = add_val(&mut g, "out", DataType::Float32, &[1, 4]);
+        add_op(
+            &mut g,
+            "LayerNormalization",
+            vec![Some(flat), Some(ln_s)],
+            vec![Some(out)],
+        );
+
+        g.set_inputs(vec![x]);
+        g.set_outputs(vec![out]);
+
+        let parts = partition_graph(&shared, &g, None, false).unwrap();
+        assert_eq!(
+            parts.len(),
+            1,
+            "entire vision pipeline must form one QNN partition"
+        );
+        let _k = compile_partition(&shared, &g, None, &parts[0], "vision_pipe".into()).unwrap();
+        let ops = tel.lock().unwrap().ops_added.clone();
+        for expected in [
+            "Conv2d",
+            "Batchnorm",
+            "HardSwish",
+            "PoolMax2d",
+            "DepthWiseConv2d",
+            "Resize",
+            "ReluMinMax",
+            "ReduceMean",
+            "Reshape",
+            "LayerNorm",
+        ] {
+            assert!(
+                ops.iter().any(|o| o == expected),
+                "missing {expected} in {ops:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn audio_and_general_ops_conv1d_inorm_pad_reduce_compare_lower() {
+        let (rt, tel) = mock_runtime(QnnConfig::htp(), false, false, false);
+        let shared = QnnSharedContext::new(Arc::clone(&rt)).unwrap();
+        let mut g = Graph::new();
+        g.ensure_opset_import("", 23);
+
+        // Audio front-end: [1, 4, 16] -> Pad -> Conv1d -> InstanceNorm -> LeakyRelu -> Elu
+        // -> HardSigmoid -> ConvTranspose(1d) -> ReduceMax -> ArgMax
+        let x = add_val(&mut g, "mel", DataType::Float32, &[1, 4, 16]);
+        let pads = add_val(&mut g, "pads", DataType::Int64, &[6]);
+        set_inline_init(
+            &mut g,
+            pads,
+            DataType::Int64,
+            vec![6],
+            [0i64, 0, 1, 0, 0, 1]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+        );
+        let padded = add_val(&mut g, "padded", DataType::Float32, &[1, 4, 18]);
+        add_op(&mut g, "Pad", vec![Some(x), Some(pads)], vec![Some(padded)]);
+
+        let w1d = add_val(&mut g, "w1d", DataType::Float32, &[8, 4, 3]);
+        set_inline_init(
+            &mut g,
+            w1d,
+            DataType::Float32,
+            vec![8, 4, 3],
+            f32_bytes(&vec![0.05; 8 * 4 * 3]),
+        );
+        let c1d = add_val(&mut g, "c1d", DataType::Float32, &[1, 8, 16]);
+        add_op(
+            &mut g,
+            "Conv",
+            vec![Some(padded), Some(w1d)],
+            vec![Some(c1d)],
+        );
+
+        let ins = add_val(&mut g, "ins", DataType::Float32, &[8]);
+        let inb = add_val(&mut g, "inb", DataType::Float32, &[8]);
+        set_inline_init(
+            &mut g,
+            ins,
+            DataType::Float32,
+            vec![8],
+            f32_bytes(&[1.0; 8]),
+        );
+        set_inline_init(
+            &mut g,
+            inb,
+            DataType::Float32,
+            vec![8],
+            f32_bytes(&[0.0; 8]),
+        );
+        let inorm = add_val(&mut g, "inorm", DataType::Float32, &[1, 8, 16]);
+        add_op(
+            &mut g,
+            "InstanceNormalization",
+            vec![Some(c1d), Some(ins), Some(inb)],
+            vec![Some(inorm)],
+        );
+
+        let lr = add_val(&mut g, "lr", DataType::Float32, &[1, 8, 16]);
+        add_op(&mut g, "LeakyRelu", vec![Some(inorm)], vec![Some(lr)]);
+
+        let elu = add_val(&mut g, "elu", DataType::Float32, &[1, 8, 16]);
+        add_op(&mut g, "Elu", vec![Some(lr)], vec![Some(elu)]);
+
+        let hs = add_val(&mut g, "hs", DataType::Float32, &[1, 8, 16]);
+        add_op(&mut g, "HardSigmoid", vec![Some(elu)], vec![Some(hs)]);
+
+        let wt = add_val(&mut g, "wt", DataType::Float32, &[8, 4, 3]);
+        set_inline_init(
+            &mut g,
+            wt,
+            DataType::Float32,
+            vec![8, 4, 3],
+            f32_bytes(&vec![0.05; 8 * 4 * 3]),
+        );
+        let tc = add_val(&mut g, "tc", DataType::Float32, &[1, 4, 18]);
+        add_op(
+            &mut g,
+            "ConvTranspose",
+            vec![Some(hs), Some(wt)],
+            vec![Some(tc)],
+        );
+
+        let fl = add_val(&mut g, "fl", DataType::Float32, &[1, 4, 18]);
+        add_op(&mut g, "Floor", vec![Some(tc)], vec![Some(fl)]);
+
+        let mx = add_val(&mut g, "mx", DataType::Float32, &[1, 4, 18]);
+        add_op(&mut g, "Max", vec![Some(tc), Some(fl)], vec![Some(mx)]);
+
+        let rmax = add_val(&mut g, "rmax", DataType::Float32, &[1, 4, 1]);
+        let mut rm = Node::new(NodeId(0), "ReduceMax", vec![Some(mx)], vec![rmax]);
+        rm.attributes
+            .insert("axes".into(), Attribute::Ints(vec![-1]));
+        g.insert_node(rm);
+
+        let argm = add_val(&mut g, "argm", DataType::Int64, &[1, 1, 1]);
+        let mut am = Node::new(NodeId(0), "ArgMax", vec![Some(rmax)], vec![argm]);
+        am.attributes.insert("axis".into(), Attribute::Int(1));
+        g.insert_node(am);
+
+        g.set_inputs(vec![x]);
+        g.set_outputs(vec![argm]);
+
+        let parts = partition_graph(&shared, &g, None, false).unwrap();
+        assert_eq!(
+            parts.len(),
+            1,
+            "entire audio/general pipeline must form one QNN partition"
+        );
+        let _k = compile_partition(&shared, &g, None, &parts[0], "audio_pipe".into()).unwrap();
+        let ops = tel.lock().unwrap().ops_added.clone();
+        for expected in [
+            "Pad",
+            "Conv2d",
+            "InstanceNorm",
+            "Prelu",
+            "Elu",
+            "TransposeConv1d",
+            "ElementWiseFloor",
+            "ElementWiseMaximum",
+            "ReduceMax",
+            "Argmax",
+        ] {
+            assert!(
+                ops.iter().any(|o| o == expected),
+                "missing {expected} in {ops:?}"
+            );
+        }
     }
 }

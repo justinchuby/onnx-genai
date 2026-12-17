@@ -7,8 +7,8 @@ use std::sync::Arc;
 use crate::config::{HtpPerformanceMode, QnnBackendKind, QnnConfig, QnnLogLevel};
 use crate::error::{QnnError, Result};
 use crate::ffi::{
-    DCVS_VOLTAGE_VCORNER_NOM, DCVS_VOLTAGE_VCORNER_SVS, DCVS_VOLTAGE_VCORNER_TURBO,
-    DCVS_VOLTAGE_VCORNER_TURBO_PLUS, QNN_BACKEND_CONFIG_OPTION_CUSTOM,
+    DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER, DCVS_VOLTAGE_VCORNER_NOM, DCVS_VOLTAGE_VCORNER_SVS,
+    DCVS_VOLTAGE_VCORNER_TURBO, DCVS_VOLTAGE_VCORNER_TURBO_PLUS, QNN_BACKEND_CONFIG_OPTION_CUSTOM,
     QNN_GPU_BACKEND_CONFIG_OPTION_ENABLE_TUNING_MODE,
     QNN_GPU_BACKEND_CONFIG_OPTION_PERFORMANCE_CACHE_DIR, QNN_HTP_DEVICE_INFRASTRUCTURE_TYPE_PERF,
     QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3,
@@ -23,12 +23,13 @@ use crate::ffi::{
     QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_1, QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_2,
     QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_3, Qnn_ApiVersion_t, Qnn_BackendHandle_t,
     Qnn_DeviceHandle_t, Qnn_ErrorHandle_t, Qnn_LogHandle_t, Qnn_OpConfig_t, Qnn_Version_t,
-    QnnBackend_Config_t, QnnBackend_ConfigUnion_t, QnnDevice_Infrastructure_t,
-    QnnGpuBackend_CustomConfig_t, QnnGpuBackend_CustomConfigUnion_t, QnnHtpDevice_Infrastructure_t,
-    QnnHtpDevice_PerfInfrastructure_t, QnnHtpPerfInfrastructure_DcvsV3_t,
-    QnnHtpPerfInfrastructure_PowerConfig_t, QnnHtpPerfInfrastructure_PowerConfigUnion_t,
-    QnnInterfaceV2_t, QnnSystemContext_BinaryInfo_t, QnnSystemContext_GraphInfo_t,
-    QnnSystemContext_Handle_t,
+    QnnBackend_Config_t, QnnBackend_Config_t__bindgen_ty_1, QnnDevice_Infrastructure_t,
+    QnnGpuBackend_CustomConfig_t, QnnGpuBackend_CustomConfig_t__bindgen_ty_1,
+    QnnHtpDevice_Infrastructure_t, QnnHtpDevice_PerfInfrastructure_t,
+    QnnHtpPerfInfrastructure_DcvsV3_t, QnnHtpPerfInfrastructure_PowerConfig_t,
+    QnnHtpPerfInfrastructure_PowerConfig_t__bindgen_ty_1, QnnInterfaceV2_t,
+    QnnSystemContext_BinaryInfo_t, QnnSystemContext_GraphInfo_t, QnnSystemContext_Handle_t,
+    qnn_version_eq,
 };
 use crate::loader::{QnnLibrary, QnnSystemLibrary};
 use crate::rpcmem::RpcMemLoader;
@@ -37,18 +38,38 @@ use crate::rpcmem::RpcMemLoader;
 struct HtpPerfVote {
     perf_infra: QnnHtpDevice_PerfInfrastructure_t,
     power_config_id: u32,
+    destroyed: bool,
 }
 
 // SAFETY: `QnnHtpDevice_PerfInfrastructure_t` holds C function pointers from `QnnHtp`.
 unsafe impl Send for HtpPerfVote {}
 unsafe impl Sync for HtpPerfVote {}
 
+impl HtpPerfVote {
+    fn try_destroy(&mut self) -> Result<()> {
+        if self.destroyed {
+            return Ok(());
+        }
+        if let Some(destroy_fn) = self.perf_infra.destroyPowerConfigId {
+            // SAFETY: `power_config_id` was created by `createPowerConfigId`.
+            let status = unsafe { destroy_fn(self.power_config_id) };
+            if status != QNN_SUCCESS {
+                return Err(QnnError::from_status(
+                    QnnBackendKind::Htp,
+                    "QnnHtpDevice_PerfInfrastructure_t::destroyPowerConfigId",
+                    status,
+                    format!("power_config_id={}", self.power_config_id),
+                ));
+            }
+        }
+        self.destroyed = true;
+        Ok(())
+    }
+}
+
 impl Drop for HtpPerfVote {
     fn drop(&mut self) {
-        if let Some(destroy_fn) = self.perf_infra.destroyPowerConfigId {
-            // SAFETY: `power_config_id` was created by `createPowerConfigId` and is destroyed once.
-            let _ = unsafe { destroy_fn(self.power_config_id) };
-        }
+        let _ = self.try_destroy();
     }
 }
 
@@ -65,7 +86,8 @@ pub struct QnnRuntime {
     log_handle: Option<Qnn_LogHandle_t>,
     backend_handle: Qnn_BackendHandle_t,
     device_handle: Option<Qnn_DeviceHandle_t>,
-    htp_perf: Option<HtpPerfVote>,
+    htp_perf: std::sync::Mutex<Option<HtpPerfVote>>,
+    htp_mode: std::sync::Mutex<HtpPerformanceMode>,
     build_id: Option<String>,
 }
 
@@ -83,7 +105,8 @@ impl std::fmt::Debug for QnnRuntime {
             .field("api_version", &self.library.api_version())
             .field("build_id", &self.build_id)
             .field("has_device", &self.device_handle.is_some())
-            .field("has_htp_perf_vote", &self.htp_perf.is_some())
+            .field("has_htp_perf_vote", &self.has_htp_perf_vote())
+            .field("htp_performance_mode", &self.htp_performance_mode())
             .field("has_system_lib", &self.system_library.is_some())
             .field("has_rpcmem", &self.rpcmem.is_some())
             .finish()
@@ -185,7 +208,7 @@ impl QnnRuntime {
         let device_handle = if let Some(device_create) = vtable.deviceCreate {
             let mut dh: Qnn_DeviceHandle_t = std::ptr::null_mut();
             // SAFETY: NULL config creates the default device handle.
-            let st = unsafe { device_create(raw_log, std::ptr::null(), &mut dh) };
+            let st = unsafe { device_create(raw_log, std::ptr::null_mut(), &mut dh) };
             if st == QNN_SUCCESS && !dh.is_null() {
                 Some(dh)
             } else if (st & 0xFFFF) == 1000 {
@@ -216,10 +239,21 @@ impl QnnRuntime {
 
         // 5. HTP burst DCVS v3 performance infrastructure voting (best-effort if hardware
         //    device exists and performance mode is not Disabled).
+        let initial_mode = if backend_kind == QnnBackendKind::Htp {
+            config.htp.performance_mode
+        } else {
+            HtpPerformanceMode::Disabled
+        };
         let htp_perf = if backend_kind == QnnBackendKind::Htp
-            && config.htp.performance_mode != HtpPerformanceMode::Disabled
+            && initial_mode != HtpPerformanceMode::Disabled
         {
-            configure_htp_perf_infrastructure(vtable, &config)
+            configure_htp_perf_infrastructure(
+                vtable,
+                config.device_ordinal,
+                initial_mode,
+                config.htp.rpc_control_latency_us,
+                config.htp.rpc_polling_time_us,
+            )
         } else {
             None
         };
@@ -232,7 +266,8 @@ impl QnnRuntime {
             log_handle,
             backend_handle,
             device_handle,
-            htp_perf,
+            htp_perf: std::sync::Mutex::new(htp_perf),
+            htp_mode: std::sync::Mutex::new(initial_mode),
             build_id,
         }))
     }
@@ -278,7 +313,120 @@ impl QnnRuntime {
     }
 
     pub fn has_htp_perf_vote(&self) -> bool {
-        self.htp_perf.is_some()
+        self.htp_perf
+            .lock()
+            .expect("htp_perf mutex poisoned")
+            .is_some()
+    }
+
+    /// Return the currently configured HTP performance/power mode.
+    pub fn htp_performance_mode(&self) -> HtpPerformanceMode {
+        *self.htp_mode.lock().expect("htp_mode mutex poisoned")
+    }
+
+    /// Dynamically switch the live HTP DCVS v3 performance/power profile without
+    /// rebuilding the runtime or any compiled `QnnSharedContext`.
+    ///
+    /// - Passing [`HtpPerformanceMode::Burst`] votes turbo bus/core corners and enables
+    ///   low-latency RPC polling.
+    /// - Passing [`HtpPerformanceMode::PowerSaver`] or [`HtpPerformanceMode::Balanced`]
+    ///   scales down clocks, re-enables sleep, and sets RPC polling to 0 us.
+    /// - Passing [`HtpPerformanceMode::Disabled`] destroys the active power config ID,
+    ///   releasing all HTP clock/bus votes while idle.
+    ///
+    /// Returns `Ok(true)` if an HTP power config vote was applied or released, or
+    /// `Ok(false)` on non-HTP backends / backends without `deviceGetInfrastructure`.
+    pub fn set_htp_performance_mode(&self, mode: HtpPerformanceMode) -> Result<bool> {
+        if self.config.backend != QnnBackendKind::Htp {
+            return Ok(false);
+        }
+        let mut vote_guard = self.htp_perf.lock().expect("htp_perf mutex poisoned");
+        let mut mode_guard = self.htp_mode.lock().expect("htp_mode mutex poisoned");
+
+        if mode == HtpPerformanceMode::Disabled {
+            if let Some(vote) = vote_guard.as_mut() {
+                // Keep `vote` in `vote_guard` if `destroyPowerConfigId` fails so caller can retry.
+                vote.try_destroy()?;
+                *vote_guard = None;
+                *mode_guard = HtpPerformanceMode::Disabled;
+                return Ok(true);
+            }
+            *mode_guard = HtpPerformanceMode::Disabled;
+            return Ok(false);
+        }
+
+        if let Some(vote) = vote_guard.as_ref() {
+            let applied = apply_htp_power_profile(
+                &vote.perf_infra,
+                vote.power_config_id,
+                mode,
+                self.config.htp.rpc_control_latency_us,
+                self.config.htp.rpc_polling_time_us,
+            );
+            if applied {
+                *mode_guard = mode;
+            }
+            return Ok(applied);
+        }
+
+        let new_vote = configure_htp_perf_infrastructure(
+            self.vtable(),
+            self.config.device_ordinal,
+            mode,
+            self.config.htp.rpc_control_latency_us,
+            self.config.htp.rpc_polling_time_us,
+        );
+        let ok = new_vote.is_some();
+        if ok {
+            *vote_guard = new_vote;
+            *mode_guard = mode;
+        }
+        Ok(ok)
+    }
+
+    /// Release the active HTP power vote (equivalent to
+    /// `set_htp_performance_mode(HtpPerformanceMode::Disabled)`), allowing the Hexagon
+    /// NPU to enter low-power sleep while idle between requests.
+    pub fn release_htp_power_vote(&self) -> Result<()> {
+        let _ = self.set_htp_performance_mode(HtpPerformanceMode::Disabled)?;
+        Ok(())
+    }
+
+    /// Live-update HTP RPC control latency and polling time (microseconds) on the active
+    /// HTP power vote without rebuilding contexts.
+    pub fn set_htp_rpc_timing(
+        &self,
+        control_latency_us: u32,
+        polling_time_us: u32,
+    ) -> Result<bool> {
+        if self.config.backend != QnnBackendKind::Htp {
+            return Ok(false);
+        }
+        let vote_guard = self.htp_perf.lock().expect("htp_perf mutex poisoned");
+        let Some(vote) = vote_guard.as_ref() else {
+            return Ok(false);
+        };
+        let Some(set_power) = vote.perf_infra.setPowerConfig else {
+            return Ok(false);
+        };
+        let rpc_latency_cfg = QnnHtpPerfInfrastructure_PowerConfig_t {
+            option: QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_CONTROL_LATENCY,
+            __bindgen_anon_1: QnnHtpPerfInfrastructure_PowerConfig_t__bindgen_ty_1 {
+                rpcControlLatencyConfig: control_latency_us,
+            },
+        };
+        let rpc_polling_cfg = QnnHtpPerfInfrastructure_PowerConfig_t {
+            option: QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_POLLING_TIME,
+            __bindgen_anon_1: QnnHtpPerfInfrastructure_PowerConfig_t__bindgen_ty_1 {
+                rpcPollingTimeConfig: polling_time_us
+                    .min(crate::ffi::QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIG_MAX_RPC_POLLING_TIME),
+            },
+        };
+        let mut configs: [*const QnnHtpPerfInfrastructure_PowerConfig_t; 3] =
+            [&rpc_latency_cfg, &rpc_polling_cfg, std::ptr::null()];
+        // SAFETY: config structs live on the stack for the synchronous call.
+        let status = unsafe { set_power(vote.power_config_id, configs.as_mut_ptr()) };
+        Ok(status == QNN_SUCCESS)
     }
 
     /// Query the human-readable error message from QNN (`QnnError_getMessage`).
@@ -377,7 +525,9 @@ impl QnnRuntime {
 impl Drop for QnnRuntime {
     fn drop(&mut self) {
         // 1. Release HTP performance power vote before tearing down device/backend.
-        self.htp_perf.take();
+        if let Ok(mut guard) = self.htp_perf.lock() {
+            guard.take();
+        }
 
         let vtable = self.library.vtable();
         // 2. Free device handle before backend handle.
@@ -406,7 +556,7 @@ impl Drop for QnnRuntime {
 }
 
 /// Metadata extracted from a serialized QNN context binary via `QnnSystemContext`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ContextBinaryMetadata {
     pub backend_id: u32,
     pub build_id: Option<String>,
@@ -416,6 +566,20 @@ pub struct ContextBinaryMetadata {
     pub num_context_tensors: u32,
     pub graph_names: Vec<String>,
 }
+
+impl PartialEq for ContextBinaryMetadata {
+    fn eq(&self, other: &Self) -> bool {
+        self.backend_id == other.backend_id
+            && self.build_id == other.build_id
+            && qnn_version_eq(self.core_api_version, other.core_api_version)
+            && qnn_version_eq(self.backend_api_version, other.backend_api_version)
+            && self.soc_version == other.soc_version
+            && self.num_context_tensors == other.num_context_tensors
+            && self.graph_names == other.graph_names
+    }
+}
+
+impl Eq for ContextBinaryMetadata {}
 
 fn inspect_binary_with_system(
     backend: QnnBackendKind,
@@ -501,7 +665,7 @@ fn inspect_binary_with_system(
         match info.version {
             QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_1 => {
                 // SAFETY: version tag checked as V1.
-                let v = unsafe { info.body.contextBinaryInfoV1 };
+                let v = unsafe { info.__bindgen_anon_1.contextBinaryInfoV1 };
                 (
                     v.backendId,
                     v.buildId,
@@ -515,7 +679,7 @@ fn inspect_binary_with_system(
             }
             QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_2 => {
                 // SAFETY: version tag checked as V2.
-                let v = unsafe { info.body.contextBinaryInfoV2 };
+                let v = unsafe { info.__bindgen_anon_1.contextBinaryInfoV2 };
                 (
                     v.backendId,
                     v.buildId,
@@ -529,7 +693,7 @@ fn inspect_binary_with_system(
             }
             QNN_SYSTEM_CONTEXT_BINARY_INFO_VERSION_3 => {
                 // SAFETY: version tag checked as V3.
-                let v = unsafe { info.body.contextBinaryInfoV3 };
+                let v = unsafe { info.__bindgen_anon_1.contextBinaryInfoV3 };
                 (
                     v.backendId,
                     v.buildId,
@@ -568,9 +732,15 @@ fn inspect_binary_with_system(
             // SAFETY: `graphs_ptr` has `num_graphs` elements owned by `handle`.
             let g: QnnSystemContext_GraphInfo_t = unsafe { *graphs_ptr.add(i) };
             let name_ptr = match g.version {
-                QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_1 => unsafe { g.body.graphInfoV1.graphName },
-                QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_2 => unsafe { g.body.graphInfoV2.graphName },
-                QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_3 => unsafe { g.body.graphInfoV3.graphName },
+                QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_1 => unsafe {
+                    g.__bindgen_anon_1.graphInfoV1.graphName
+                },
+                QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_2 => unsafe {
+                    g.__bindgen_anon_1.graphInfoV2.graphName
+                },
+                QNN_SYSTEM_CONTEXT_GRAPH_INFO_VERSION_3 => unsafe {
+                    g.__bindgen_anon_1.graphInfoV3.graphName
+                },
                 _ => std::ptr::null(),
             };
             if let Some(name) = cstr_opt(name_ptr) {
@@ -594,7 +764,7 @@ fn create_backend_with_config(
     config: &QnnConfig,
     backend_create: unsafe extern "C" fn(
         Qnn_LogHandle_t,
-        *const *const QnnBackend_Config_t,
+        *mut *const QnnBackend_Config_t,
         *mut Qnn_BackendHandle_t,
     ) -> Qnn_ErrorHandle_t,
     raw_log: Qnn_LogHandle_t,
@@ -602,7 +772,7 @@ fn create_backend_with_config(
 ) -> Result<Qnn_ErrorHandle_t> {
     if config.backend != QnnBackendKind::Gpu {
         // SAFETY: NULL config array requests default backend configuration.
-        return Ok(unsafe { backend_create(raw_log, std::ptr::null(), out_backend) });
+        return Ok(unsafe { backend_create(raw_log, std::ptr::null_mut(), out_backend) });
     }
 
     let mut owned_cstrings: Vec<CString> = Vec::new();
@@ -610,7 +780,7 @@ fn create_backend_with_config(
     if config.gpu.enable_tuning_mode {
         gpu_customs.push(QnnGpuBackend_CustomConfig_t {
             option: QNN_GPU_BACKEND_CONFIG_OPTION_ENABLE_TUNING_MODE,
-            value: QnnGpuBackend_CustomConfigUnion_t {
+            __bindgen_anon_1: QnnGpuBackend_CustomConfig_t__bindgen_ty_1 {
                 enableTuningMode: 1,
             },
         });
@@ -628,21 +798,21 @@ fn create_backend_with_config(
     if let Some(cs) = owned_cstrings.first() {
         gpu_customs.push(QnnGpuBackend_CustomConfig_t {
             option: QNN_GPU_BACKEND_CONFIG_OPTION_PERFORMANCE_CACHE_DIR,
-            value: QnnGpuBackend_CustomConfigUnion_t {
+            __bindgen_anon_1: QnnGpuBackend_CustomConfig_t__bindgen_ty_1 {
                 performanceCacheDir: cs.as_ptr(),
             },
         });
     }
     if gpu_customs.is_empty() {
         // SAFETY: NULL config uses default GPU backend configuration.
-        return Ok(unsafe { backend_create(raw_log, std::ptr::null(), out_backend) });
+        return Ok(unsafe { backend_create(raw_log, std::ptr::null_mut(), out_backend) });
     }
 
     let backend_configs: Vec<QnnBackend_Config_t> = gpu_customs
         .iter_mut()
         .map(|custom| QnnBackend_Config_t {
             option: QNN_BACKEND_CONFIG_OPTION_CUSTOM,
-            value: QnnBackend_ConfigUnion_t {
+            __bindgen_anon_1: QnnBackend_Config_t__bindgen_ty_1 {
                 customConfig: (custom as *mut QnnGpuBackend_CustomConfig_t).cast(),
             },
         })
@@ -655,17 +825,25 @@ fn create_backend_with_config(
 
     // SAFETY: `owned_cstrings`, `gpu_customs`, `backend_configs`, and `ptrs` are all pinned
     // on the stack/heap without reallocation for the entire synchronous `backend_create` call.
-    Ok(unsafe { backend_create(raw_log, ptrs.as_ptr(), out_backend) })
+    Ok(unsafe { backend_create(raw_log, ptrs.as_mut_ptr(), out_backend) })
 }
 
 fn configure_htp_perf_infrastructure(
     vtable: &QnnInterfaceV2_t,
-    config: &QnnConfig,
+    device_ordinal: u32,
+    mode: HtpPerformanceMode,
+    rpc_control_latency_us: u32,
+    rpc_polling_time_us: u32,
 ) -> Option<HtpPerfVote> {
+    if mode == HtpPerformanceMode::Disabled {
+        return None;
+    }
     let get_infra = vtable.deviceGetInfrastructure?;
     let mut infra_ptr: QnnDevice_Infrastructure_t = std::ptr::null_mut();
-    // SAFETY: valid out-pointer; returned struct is backend-owned.
-    let status = unsafe { get_infra(&mut infra_ptr) };
+    // SAFETY: Qualcomm's `QnnDevice.h` types the out-parameter as
+    // `const QnnDevice_Infrastructure_t*` even though the backend writes to it;
+    // deriving from `addr_of_mut!` preserves write provenance under Stacked Borrows.
+    let status = unsafe { get_infra(std::ptr::addr_of_mut!(infra_ptr).cast_const()) };
     if status != QNN_SUCCESS || infra_ptr.is_null() {
         return None;
     }
@@ -675,18 +853,49 @@ fn configure_htp_perf_infrastructure(
         return None;
     }
     // SAFETY: `infraType == PERF` selects the `perfInfra` union field.
-    let perf_infra = unsafe { htp_infra.infra.perfInfra };
+    let perf_infra = unsafe { htp_infra.__bindgen_anon_1.perfInfra };
     let create_id = perf_infra.createPowerConfigId?;
-    let set_power = perf_infra.setPowerConfig?;
 
     let mut power_config_id: u32 = 0;
-    // SAFETY: device 0, core 0 (default HTP NSP).
-    let status = unsafe { create_id(config.device_ordinal, 0, &mut power_config_id) };
+    // SAFETY: device `device_ordinal`, core 0 (default HTP NSP).
+    let status = unsafe { create_id(device_ordinal, 0, &mut power_config_id) };
     if status != QNN_SUCCESS {
         return None;
     }
 
-    let dcvs = match config.htp.performance_mode {
+    let applied = apply_htp_power_profile(
+        &perf_infra,
+        power_config_id,
+        mode,
+        rpc_control_latency_us,
+        rpc_polling_time_us,
+    );
+    let vote = HtpPerfVote {
+        perf_infra,
+        power_config_id,
+        destroyed: false,
+    };
+    if !applied {
+        // Drop releases the unused `power_config_id` cleanly.
+        drop(vote);
+        return None;
+    }
+
+    Some(vote)
+}
+
+fn apply_htp_power_profile(
+    perf_infra: &QnnHtpDevice_PerfInfrastructure_t,
+    power_config_id: u32,
+    mode: HtpPerformanceMode,
+    rpc_control_latency_us: u32,
+    rpc_polling_time_us: u32,
+) -> bool {
+    let Some(set_power) = perf_infra.setPowerConfig else {
+        return false;
+    };
+
+    let dcvs = match mode {
         HtpPerformanceMode::Burst => QnnHtpPerfInfrastructure_DcvsV3_t {
             contextId: power_config_id,
             setDcvsEnable: 1,
@@ -697,13 +906,13 @@ fn configure_htp_perf_infrastructure(
             setSleepDisable: 1,
             sleepDisable: 1,
             setBusParams: 1,
-            busVoltageCornerMin: DCVS_VOLTAGE_VCORNER_TURBO,
-            busVoltageCornerTarget: DCVS_VOLTAGE_VCORNER_TURBO,
-            busVoltageCornerMax: DCVS_VOLTAGE_VCORNER_TURBO_PLUS,
+            busVoltageCornerMin: DCVS_VOLTAGE_VCORNER_TURBO_PLUS,
+            busVoltageCornerTarget: DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER,
+            busVoltageCornerMax: DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER,
             setCoreParams: 1,
-            coreVoltageCornerMin: DCVS_VOLTAGE_VCORNER_TURBO,
-            coreVoltageCornerTarget: DCVS_VOLTAGE_VCORNER_TURBO,
-            coreVoltageCornerMax: DCVS_VOLTAGE_VCORNER_TURBO_PLUS,
+            coreVoltageCornerMin: DCVS_VOLTAGE_VCORNER_TURBO_PLUS,
+            coreVoltageCornerTarget: DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER,
+            coreVoltageCornerMax: DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER,
         },
         HtpPerformanceMode::SustainedHighPerformance => QnnHtpPerfInfrastructure_DcvsV3_t {
             contextId: power_config_id,
@@ -730,7 +939,7 @@ fn configure_htp_perf_infrastructure(
             powerMode: QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_ADJUST_UP_DOWN,
             setSleepLatency: 1,
             sleepLatency: 1000,
-            setSleepDisable: 0,
+            setSleepDisable: 1,
             sleepDisable: 0,
             setBusParams: 1,
             busVoltageCornerMin: DCVS_VOLTAGE_VCORNER_SVS,
@@ -748,7 +957,7 @@ fn configure_htp_perf_infrastructure(
             powerMode: QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_POWER_SAVER_MODE,
             setSleepLatency: 1,
             sleepLatency: 1000,
-            setSleepDisable: 0,
+            setSleepDisable: 1,
             sleepDisable: 0,
             setBusParams: 1,
             busVoltageCornerMin: DCVS_VOLTAGE_VCORNER_SVS,
@@ -759,59 +968,82 @@ fn configure_htp_perf_infrastructure(
             coreVoltageCornerTarget: DCVS_VOLTAGE_VCORNER_SVS,
             coreVoltageCornerMax: DCVS_VOLTAGE_VCORNER_NOM,
         },
-        HtpPerformanceMode::Disabled => return None,
+        HtpPerformanceMode::Disabled => return false,
     };
 
     let dcvs_cfg = QnnHtpPerfInfrastructure_PowerConfig_t {
         option: QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3,
-        value: QnnHtpPerfInfrastructure_PowerConfigUnion_t { dcvsV3Config: dcvs },
+        __bindgen_anon_1: QnnHtpPerfInfrastructure_PowerConfig_t__bindgen_ty_1 {
+            dcvsV3Config: dcvs,
+        },
+    };
+    let effective_polling = match mode {
+        HtpPerformanceMode::Burst => rpc_polling_time_us
+            .min(crate::ffi::QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIG_MAX_RPC_POLLING_TIME),
+        HtpPerformanceMode::SustainedHighPerformance => rpc_polling_time_us.min(1000),
+        HtpPerformanceMode::Balanced | HtpPerformanceMode::PowerSaver => 0,
+        HtpPerformanceMode::Disabled => 0,
     };
     let rpc_latency_cfg = QnnHtpPerfInfrastructure_PowerConfig_t {
         option: QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_CONTROL_LATENCY,
-        value: QnnHtpPerfInfrastructure_PowerConfigUnion_t {
-            rpcControlLatencyConfig: config.htp.rpc_control_latency_us,
+        __bindgen_anon_1: QnnHtpPerfInfrastructure_PowerConfig_t__bindgen_ty_1 {
+            rpcControlLatencyConfig: rpc_control_latency_us,
         },
     };
     let rpc_polling_cfg = QnnHtpPerfInfrastructure_PowerConfig_t {
         option: QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_POLLING_TIME,
-        value: QnnHtpPerfInfrastructure_PowerConfigUnion_t {
-            rpcPollingTimeConfig: config
-                .htp
-                .rpc_polling_time_us
-                .min(crate::ffi::QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIG_MAX_RPC_POLLING_TIME),
+        __bindgen_anon_1: QnnHtpPerfInfrastructure_PowerConfig_t__bindgen_ty_1 {
+            rpcPollingTimeConfig: effective_polling,
         },
     };
 
-    let configs: [*const QnnHtpPerfInfrastructure_PowerConfig_t; 4] =
-        if config.htp.performance_mode == HtpPerformanceMode::Burst {
-            [
-                &dcvs_cfg,
-                &rpc_latency_cfg,
-                &rpc_polling_cfg,
-                std::ptr::null(),
-            ]
-        } else {
-            [
-                &dcvs_cfg,
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null(),
-            ]
-        };
+    let mut configs: [*const QnnHtpPerfInfrastructure_PowerConfig_t; 4] = match mode {
+        HtpPerformanceMode::Burst | HtpPerformanceMode::SustainedHighPerformance => [
+            &dcvs_cfg,
+            &rpc_latency_cfg,
+            &rpc_polling_cfg,
+            std::ptr::null(),
+        ],
+        HtpPerformanceMode::Balanced | HtpPerformanceMode::PowerSaver => [
+            &dcvs_cfg,
+            &rpc_polling_cfg,
+            std::ptr::null(),
+            std::ptr::null(),
+        ],
+        HtpPerformanceMode::Disabled => [std::ptr::null(); 4],
+    };
 
     // SAFETY: all power config structs live on the stack for the synchronous `setPowerConfig` call.
-    let status = unsafe { set_power(power_config_id, configs.as_ptr()) };
+    let mut status = unsafe { set_power(power_config_id, configs.as_mut_ptr()) };
+    if status != QNN_SUCCESS && matches!(mode, HtpPerformanceMode::Burst) {
+        // Older HTP architectures cap at `TURBO_PLUS` rather than `MAX_VOLTAGE_CORNER`.
+        let mut fallback_dcvs = dcvs;
+        fallback_dcvs.busVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_TURBO_PLUS;
+        fallback_dcvs.busVoltageCornerMax = DCVS_VOLTAGE_VCORNER_TURBO_PLUS;
+        fallback_dcvs.coreVoltageCornerTarget = DCVS_VOLTAGE_VCORNER_TURBO_PLUS;
+        fallback_dcvs.coreVoltageCornerMax = DCVS_VOLTAGE_VCORNER_TURBO_PLUS;
+        let fallback_cfg = QnnHtpPerfInfrastructure_PowerConfig_t {
+            option: QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3,
+            __bindgen_anon_1: QnnHtpPerfInfrastructure_PowerConfig_t__bindgen_ty_1 {
+                dcvsV3Config: fallback_dcvs,
+            },
+        };
+        let mut fallback_configs: [*const QnnHtpPerfInfrastructure_PowerConfig_t; 4] = [
+            &fallback_cfg,
+            &rpc_latency_cfg,
+            &rpc_polling_cfg,
+            std::ptr::null(),
+        ];
+        status = unsafe { set_power(power_config_id, fallback_configs.as_mut_ptr()) };
+    }
     if status != QNN_SUCCESS {
         tracing::debug!(
             status = status & 0xFFFF,
             "QnnHtpPerfInfrastructure setPowerConfig returned non-success; continuing with default clocks"
         );
+        return false;
     }
-
-    Some(HtpPerfVote {
-        perf_infra,
-        power_config_id,
-    })
+    true
 }
 
 fn to_qnn_log_level(level: QnnLogLevel) -> Option<u32> {

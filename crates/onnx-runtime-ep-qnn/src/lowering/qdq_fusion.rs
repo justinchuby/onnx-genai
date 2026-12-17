@@ -91,6 +91,18 @@ static WEIGHT_QDQ_TRANSPOSE_MATMUL_PATTERN: LazyLock<Pattern> = LazyLock::new(||
     )
 });
 
+static QDQ_ACTIVATION_MATMUL_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
+    compile_native_pattern(
+        "(a_q, a_s, a_zp:slots[0:1], b_q, b_s, b_zp:slots[0:1], o_s, o_zp:slots[0:1]) => {
+            a_fp = DequantizeLinear(a_q, a_s, ...a_zp)
+            b_fp = DequantizeLinear(b_q, b_s, ...b_zp)
+            res = MatMul(a_fp, b_fp)
+            out = QuantizeLinear(res, o_s, ...o_zp)
+            return out
+        }",
+    )
+});
+
 static QDQ_BINARY_RESIDUAL_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
     compile_native_pattern(
         "(a_q, a_s, a_zp:slots[0:1], b_q, b_s, b_zp:slots[0:1], o_s, o_zp:slots[0:1]) => {
@@ -107,7 +119,7 @@ static QDQ_UNARY_RESIDUAL_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
     compile_native_pattern(
         "(x_q, x_s, x_zp:slots[0:1], o_s, o_zp:slots[0:1]) => {
             x_fp = DequantizeLinear(x_q, x_s, ...x_zp)
-            res = Relu(x_fp) | Sigmoid(x_fp) | Gelu(x_fp)
+            res = Relu(x_fp) | Sigmoid(x_fp) | Gelu(x_fp) | Softmax(x_fp) | Transpose(x_fp) | Reshape(x_fp)
             out = QuantizeLinear(res, o_s, ...o_zp)
             return out
         }",
@@ -124,6 +136,44 @@ static QDQ_RESHAPE_RESIDUAL_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
         }",
     )
 });
+
+static QDQ_BIAS_ADD_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
+    compile_native_pattern(
+        "(a_q, a_s, a_zp:slots[0:1], b_const, o_s, o_zp:slots[0:1]) => {
+            a_fp = DequantizeLinear(a_q, a_s, ...a_zp)
+            res = Add(a_fp, b_const)
+            out = QuantizeLinear(res, o_s, ...o_zp)
+            return out
+        }",
+    )
+});
+
+static QDQ_CONCAT2_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
+    compile_native_pattern(
+        "(a_q, a_s, a_zp:slots[0:1], b_q, b_s, b_zp:slots[0:1], o_s, o_zp:slots[0:1]) => {
+            a_fp = DequantizeLinear(a_q, a_s, ...a_zp)
+            b_fp = DequantizeLinear(b_q, b_s, ...b_zp)
+            res = Concat(a_fp, b_fp)
+            out = QuantizeLinear(res, o_s, ...o_zp)
+            return out
+        }",
+    )
+});
+
+/// Structural match options (`BoundaryPolicy::Structural`, `MatchBudgetScope::Root`)
+/// used when an upstream `DequantizeLinear` fans out to multiple fused quantized ops
+/// (e.g. `gate_dq -> {Sigmoid, Mul}` or `h_dq -> {RmsNorm, Add}`), with the inner op's
+/// own privacy verified explicitly and shared `DQ`s pruned by Pass 1C.
+pub(crate) fn structural_match_options() -> MatchOptions {
+    MatchOptions {
+        boundary: BoundaryPolicy::Structural,
+        budget_scope: MatchBudgetScope::Root,
+        budget: MatchBudget {
+            steps: 10_000,
+            ..Default::default()
+        },
+    }
+}
 
 /// Provenance of a dequantized value produced by a closed `QuantizeLinear -> DequantizeLinear` pair.
 #[derive(Clone, Debug)]
@@ -596,8 +646,11 @@ fn block_2d_to_lpbq(
     if scale_offsets.len() != num_channels * num_blocks {
         return None;
     }
-    // LPBQ requires symmetric zero-point (offset == 0).
-    if scale_offsets.iter().any(|&(_, off)| off != 0) {
+    // LPBQ requires symmetric zero-point (offset == 0) and strictly positive finite scales.
+    if scale_offsets
+        .iter()
+        .any(|&(s, off)| off != 0 || !s.is_finite() || s <= 0.0)
+    {
         return None;
     }
 
@@ -618,7 +671,7 @@ fn block_2d_to_lpbq(
         for blk in 0..num_blocks {
             max_s = max_s.max(get_scale(ch, blk));
         }
-        let max_s = max_s.max(f32::MIN_POSITIVE);
+        let max_s = max_s.max(1e-7);
         // 4-bit unsigned block scale in QNN LPBQ encodes `1..=15` directly (`eff = C * blocksScale8`).
         let ch_scale = max_s / 15.0;
         per_channel.push((ch_scale, 0i32));
@@ -746,14 +799,16 @@ pub fn try_lower_qdq_matmul(
     };
 
     // Check optional full-QDQ activation input: `QuantizeLinear -> DequantizeLinear -> MatMul`.
+    // Note: in transformers, a single `RmsNorm -> Q -> DQ` frequently fans out to multiple
+    // projections (`Q/K/V` or `gate/up`), so allow `num_uses >= 1` and consume `pair.dq_node`
+    // immediately only when this MatMul is its sole consumer (multi-consumer `DQ` nodes are
+    // pruned after Pass 1 once all their consumers are fused).
     let (act_tensor, act_is_qdq) = if let Some(pair) = qdq_map.get(act_vid)
         && !already_claimed.contains(&pair.dq_node)
-        && graph.num_uses(*act_vid) == 1
-        && !graph.value(*act_vid).is_graph_output()
     {
-        // Consume the trailing `DequantizeLinear` so the quantized tensor flows directly
-        // into QNN `MatMul` without an FP32 round-trip!
-        consumed.push(pair.dq_node);
+        if graph.num_uses(*act_vid) == 1 && !graph.value(*act_vid).is_graph_output() {
+            consumed.push(pair.dq_node);
+        }
         (
             LoweredTensor::OnnxValue {
                 value_id: pair.quant_value,
@@ -852,25 +907,109 @@ pub fn try_lower_qdq_matmul(
         (weight_qnn_dtype, weight_bytes.to_vec())
     };
     // Candidate 1 (preferred on HTP for arbitrary-rank activations with block-quantized
-    // weights): `qti.aisw::MatMul(act, w[LPBQ])` using HTP V73+ `BlockwiseExpansion`.
+    // weights): `qti.aisw::MatMul(act, w[LPBQ])` using HTP V73+ `BlockwiseExpansion`
+    // (HTP stores 4-bit LPBQ weights in `SFIXED_POINT_8` / `UFIXED_POINT_8` containers
+    // and expects `[K, N]` with `axis = 1, transpose_in1 = false`).
     if backend == QnnBackendKind::Htp
-        && let QuantEncoding::Block {
+        && let QuantEncoding::Block { .. } = &weight_quant
+    {
+        let (lpbq_dims, lpbq_bytes, lpbq_src_quant, lpbq_trans_b) =
+            if transpose_rhs && weight_dims.len() == 2 {
+                let n = weight_dims[0] as usize;
+                let k = weight_dims[1] as usize;
+                if final_weight_bytes.len() == n * k {
+                    (
+                        vec![weight_dims[1], weight_dims[0]],
+                        transpose_2d_u8(&final_weight_bytes, n, k),
+                        transpose_2d_quant_encoding(&weight_quant, n, k),
+                        false,
+                    )
+                } else {
+                    (
+                        weight_dims.clone(),
+                        final_weight_bytes.clone(),
+                        weight_quant.clone(),
+                        transpose_rhs,
+                    )
+                }
+            } else {
+                (
+                    weight_dims.clone(),
+                    final_weight_bytes.clone(),
+                    weight_quant.clone(),
+                    transpose_rhs,
+                )
+            };
+        if let QuantEncoding::Block {
             block_size,
             scale_offsets,
+        } = &lpbq_src_quant
+            && let Some(lpbq_quant) = block_2d_to_lpbq(&lpbq_dims, block_size, scale_offsets)
+        {
+            let lpbq_weight = LoweredTensor::StaticConstant {
+                name: format!("{weight_name}_lpbq"),
+                data_type: final_weight_dt,
+                dims: lpbq_dims,
+                quant: lpbq_quant,
+                bytes: lpbq_bytes,
+            };
+            let lpbq_unit = LoweredUnit {
+                consumed_nodes: consumed.clone(),
+                ops: vec![LoweredQnnOp {
+                    name: format!("qnn_{}_QdqMatMulLpbq", matmul.id().0),
+                    qnn_op_type: "MatMul",
+                    params: vec![
+                        QnnParamSpec::ScalarBool {
+                            name: "transpose_in0",
+                            value: false,
+                        },
+                        QnnParamSpec::ScalarBool {
+                            name: "transpose_in1",
+                            value: lpbq_trans_b,
+                        },
+                    ],
+                    inputs: vec![act_tensor.clone(), lpbq_weight],
+                    outputs: vec![out_tensor.clone()],
+                }],
+            };
+            if validate_lowered_unit(runtime, graph, resolver, &lpbq_unit).is_ok() {
+                return Some(Ok(lpbq_unit));
+            }
+        }
+    }
+
+    // Candidate 1B (preferred on HTP for per-channel 4-bit weights): use
+    // `BwAxisScaleOffset { bitwidth: 4 }` inside `SFIXED_POINT_8` container so HTP
+    // packs and executes true W4 weights on HMX.
+    if backend == QnnBackendKind::Htp
+        && matches!(weight_onnx_dt, DataType::Int4 | DataType::Uint4)
+        && let QuantEncoding::AxisScaleOffset {
+            axis,
+            scale_offsets,
         } = &weight_quant
-        && let Some(lpbq_quant) = block_2d_to_lpbq(&weight_dims, block_size, scale_offsets)
     {
-        let lpbq_weight = LoweredTensor::StaticConstant {
-            name: format!("{weight_name}_lpbq"),
+        let symmetric = scale_offsets.iter().all(|&(_, off)| off == 0);
+        let bw4_quant = QuantEncoding::BwAxisScaleOffset {
+            bitwidth: 4,
+            axis: *axis,
+            scales: scale_offsets.iter().map(|&(s, _)| s).collect(),
+            offsets: if symmetric {
+                None
+            } else {
+                Some(scale_offsets.iter().map(|&(_, o)| o).collect())
+            },
+        };
+        let w_tensor = LoweredTensor::StaticConstant {
+            name: format!("{weight_name}_i8_bw4"),
             data_type: final_weight_dt,
             dims: weight_dims.clone(),
-            quant: lpbq_quant,
+            quant: bw4_quant,
             bytes: final_weight_bytes.clone(),
         };
-        let lpbq_unit = LoweredUnit {
+        let w4_unit = LoweredUnit {
             consumed_nodes: consumed.clone(),
             ops: vec![LoweredQnnOp {
-                name: format!("qnn_{}_QdqMatMulLpbq", matmul.id().0),
+                name: format!("qnn_{}_QdqMatMulW4", matmul.id().0),
                 qnn_op_type: "MatMul",
                 params: vec![
                     QnnParamSpec::ScalarBool {
@@ -882,12 +1021,12 @@ pub fn try_lower_qdq_matmul(
                         value: transpose_rhs,
                     },
                 ],
-                inputs: vec![act_tensor.clone(), lpbq_weight],
+                inputs: vec![act_tensor.clone(), w_tensor],
                 outputs: vec![out_tensor.clone()],
             }],
         };
-        if validate_lowered_unit(runtime, graph, resolver, &lpbq_unit).is_ok() {
-            return Some(Ok(lpbq_unit));
+        if validate_lowered_unit(runtime, graph, resolver, &w4_unit).is_ok() {
+            return Some(Ok(w4_unit));
         }
     }
 
@@ -1008,24 +1147,36 @@ pub fn try_lower_qdq_residual_at_quantize(
         return None;
     }
     let backend = runtime.backend();
-    let opts = closed_match_options();
+    let opts = structural_match_options();
 
-    if let Ok(Some(matched)) = session.match_at(&QDQ_BINARY_RESIDUAL_PATTERN, q_node.id(), opts)
+    // Helper: check that `res` (inner op) has no escaping uses outside `q_node`.
+    let inner_op_is_private = |res_id: NodeId| -> bool {
+        let Some(res_out) = graph.node(res_id).outputs().first().copied().flatten() else {
+            return false;
+        };
+        !graph.value(res_out).is_graph_output() && graph.num_uses(res_out) == 1
+    };
+    let dq_is_private = |dq_id: NodeId| -> bool {
+        let Some(dq_out) = graph.node(dq_id).outputs().first().copied().flatten() else {
+            return false;
+        };
+        !graph.value(dq_out).is_graph_output() && graph.num_uses(dq_out) == 1
+    };
+
+    if let Ok(Some(matched)) = session.match_at(&QDQ_ACTIVATION_MATMUL_PATTERN, q_node.id(), opts)
         && no_artifacts_or_overload(graph, &matched)
-        && matched
-            .nodes()
-            .iter()
-            .all(|id| !already_claimed.contains(id))
     {
         let res_id = capture_node(&matched, "res").ok()?;
-        let qnn_op_type = match graph.node(res_id).op_type.as_str() {
-            "Add" => "ElementWiseAdd",
-            "Sub" => "ElementWiseSubtract",
-            "Mul" => "ElementWiseMultiply",
-            _ => return None,
-        };
-        let a_dq = graph.node(capture_node(&matched, "a_fp").ok()?);
-        let b_dq = graph.node(capture_node(&matched, "b_fp").ok()?);
+        let a_dq_id = capture_node(&matched, "a_fp").ok()?;
+        let b_dq_id = capture_node(&matched, "b_fp").ok()?;
+        if !inner_op_is_private(res_id)
+            || already_claimed.contains(&res_id)
+            || already_claimed.contains(&q_node.id())
+        {
+            return None;
+        }
+        let a_dq = graph.node(a_dq_id);
+        let b_dq = graph.node(b_dq_id);
         let a_q = capture_value(&matched, "a_q").ok()?;
         let b_q = capture_value(&matched, "b_q").ok()?;
         let out_q = capture_value(&matched, "out").ok()?;
@@ -1037,8 +1188,97 @@ pub fn try_lower_qdq_residual_at_quantize(
         let b_dims = require_static_dims(backend, graph, b_q).ok()?;
         let o_dims = require_static_dims(backend, graph, out_q).ok()?;
 
+        let mut consumed = vec![res_id, q_node.id()];
+        if dq_is_private(a_dq_id) && !already_claimed.contains(&a_dq_id) {
+            consumed.push(a_dq_id);
+        }
+        if b_dq_id != a_dq_id && dq_is_private(b_dq_id) && !already_claimed.contains(&b_dq_id) {
+            consumed.push(b_dq_id);
+        }
+
         let unit = LoweredUnit {
-            consumed_nodes: matched.nodes().to_vec(),
+            consumed_nodes: consumed,
+            ops: vec![LoweredQnnOp {
+                name: format!("qnn_{}_Qdq_ActMatMul", res_id.0),
+                qnn_op_type: "MatMul",
+                params: vec![
+                    QnnParamSpec::ScalarBool {
+                        name: "transpose_in0",
+                        value: false,
+                    },
+                    QnnParamSpec::ScalarBool {
+                        name: "transpose_in1",
+                        value: false,
+                    },
+                ],
+                inputs: vec![
+                    LoweredTensor::OnnxValue {
+                        value_id: a_q,
+                        data_type: a_dt,
+                        dims: a_dims,
+                        quant: a_enc,
+                    },
+                    LoweredTensor::OnnxValue {
+                        value_id: b_q,
+                        data_type: b_dt,
+                        dims: b_dims,
+                        quant: b_enc,
+                    },
+                ],
+                outputs: vec![LoweredTensor::OnnxValue {
+                    value_id: out_q,
+                    data_type: o_dt,
+                    dims: o_dims,
+                    quant: o_enc,
+                }],
+            }],
+        };
+        if validate_lowered_unit(runtime, graph, resolver, &unit).is_ok() {
+            return Some(Ok(unit));
+        }
+    }
+
+    if let Ok(Some(matched)) = session.match_at(&QDQ_BINARY_RESIDUAL_PATTERN, q_node.id(), opts)
+        && no_artifacts_or_overload(graph, &matched)
+    {
+        let res_id = capture_node(&matched, "res").ok()?;
+        let a_dq_id = capture_node(&matched, "a_fp").ok()?;
+        let b_dq_id = capture_node(&matched, "b_fp").ok()?;
+        if !inner_op_is_private(res_id)
+            || already_claimed.contains(&res_id)
+            || already_claimed.contains(&q_node.id())
+        {
+            return None;
+        }
+        let qnn_op_type = match graph.node(res_id).op_type.as_str() {
+            "Add" => "ElementWiseAdd",
+            "Sub" => "ElementWiseSubtract",
+            "Mul" => "ElementWiseMultiply",
+            _ => return None,
+        };
+        let a_dq = graph.node(a_dq_id);
+        let b_dq = graph.node(b_dq_id);
+        let a_q = capture_value(&matched, "a_q").ok()?;
+        let b_q = capture_value(&matched, "b_q").ok()?;
+        let out_q = capture_value(&matched, "out").ok()?;
+
+        let (a_dt, a_enc) = extract_qdq_encoding(backend, graph, a_dq, a_q, resolver).ok()?;
+        let (b_dt, b_enc) = extract_qdq_encoding(backend, graph, b_dq, b_q, resolver).ok()?;
+        let (o_dt, o_enc) = extract_qdq_encoding(backend, graph, q_node, out_q, resolver).ok()?;
+        let a_dims = require_static_dims(backend, graph, a_q).ok()?;
+        let b_dims = require_static_dims(backend, graph, b_q).ok()?;
+        let o_dims = require_static_dims(backend, graph, out_q).ok()?;
+
+        let mut consumed = vec![res_id, q_node.id()];
+        if dq_is_private(a_dq_id) && !already_claimed.contains(&a_dq_id) {
+            consumed.push(a_dq_id);
+        }
+        if b_dq_id != a_dq_id && dq_is_private(b_dq_id) && !already_claimed.contains(&b_dq_id) {
+            consumed.push(b_dq_id);
+        }
+
+        let unit = LoweredUnit {
+            consumed_nodes: consumed,
             ops: vec![LoweredQnnOp {
                 name: format!("qnn_{}_Qdq_{qnn_op_type}", res_id.0),
                 qnn_op_type,
@@ -1068,6 +1308,149 @@ pub fn try_lower_qdq_residual_at_quantize(
         return Some(validate_lowered_unit(runtime, graph, resolver, &unit).map(|()| unit));
     }
 
+    // Note: `RmsNorm` stays in native FP16/FP32 rather than `UFIXED_POINT_16` to preserve
+    // `epsilon = 1e-6` variance precision across deep transformer stacks (measured 0.00 ms
+    // overhead on Snapdragon X Elite HTP v73 vs quantized `RmsNorm`).
+
+    // Fuse `DQ(a) -> Add(a, static_bias) -> Q(out)` into native `UFIXED_POINT_16`
+    // `ElementWiseAdd` with exact `[min, max]` quantized static bias.
+    if let Ok(Some(matched)) = session.match_at(&QDQ_BIAS_ADD_PATTERN, q_node.id(), opts)
+        && no_artifacts_or_overload(graph, &matched)
+    {
+        let res_id = capture_node(&matched, "res").ok()?;
+        let a_dq_id = capture_node(&matched, "a_fp").ok()?;
+        let b_vid = capture_value(&matched, "b_const").ok()?;
+        if !inner_op_is_private(res_id)
+            || already_claimed.contains(&res_id)
+            || already_claimed.contains(&q_node.id())
+        {
+            return None;
+        }
+        let a_dq = graph.node(a_dq_id);
+        let a_q = capture_value(&matched, "a_q").ok()?;
+        let out_q = capture_value(&matched, "out").ok()?;
+        if let Ok((a_dt, a_enc)) = extract_qdq_encoding(backend, graph, a_dq, a_q, resolver)
+            && let Ok((o_dt, o_enc)) = extract_qdq_encoding(backend, graph, q_node, out_q, resolver)
+            && let Ok(a_dims) = require_static_dims(backend, graph, a_q)
+            && let Ok(o_dims) = require_static_dims(backend, graph, out_q)
+            && let Ok(b_dims) = require_static_dims(backend, graph, b_vid)
+            && let Some(bias_f32) = read_const_f32_vec(graph, b_vid, resolver)
+        {
+            let (b_bytes, b_enc) = quantize_static_f32_to_u16(&bias_f32);
+            let mut consumed = vec![res_id, q_node.id()];
+            if dq_is_private(a_dq_id) && !already_claimed.contains(&a_dq_id) {
+                consumed.push(a_dq_id);
+            }
+            let unit = LoweredUnit {
+                consumed_nodes: consumed,
+                ops: vec![LoweredQnnOp {
+                    name: format!("qnn_{}_Qdq_BiasAdd", res_id.0),
+                    qnn_op_type: "ElementWiseAdd",
+                    params: Vec::new(),
+                    inputs: vec![
+                        LoweredTensor::OnnxValue {
+                            value_id: a_q,
+                            data_type: a_dt,
+                            dims: a_dims,
+                            quant: a_enc,
+                        },
+                        LoweredTensor::StaticConstant {
+                            name: format!("qnn_{}_bias_u16", res_id.0),
+                            data_type: crate::ffi::QNN_DATATYPE_UFIXED_POINT_16,
+                            dims: b_dims,
+                            quant: b_enc,
+                            bytes: b_bytes,
+                        },
+                    ],
+                    outputs: vec![LoweredTensor::OnnxValue {
+                        value_id: out_q,
+                        data_type: o_dt,
+                        dims: o_dims,
+                        quant: o_enc,
+                    }],
+                }],
+            };
+            if validate_lowered_unit(runtime, graph, resolver, &unit).is_ok() {
+                return Some(Ok(unit));
+            }
+        }
+    }
+
+    // Fuse `Concat(DQ(a), DQ(b)) -> Q(out)` into quantized QNN `Concat`.
+    if let Ok(Some(matched)) = session.match_at(&QDQ_CONCAT2_PATTERN, q_node.id(), opts)
+        && no_artifacts_or_overload(graph, &matched)
+    {
+        let res_id = capture_node(&matched, "res").ok()?;
+        let a_dq_id = capture_node(&matched, "a_fp").ok()?;
+        let b_dq_id = capture_node(&matched, "b_fp").ok()?;
+        if !inner_op_is_private(res_id)
+            || already_claimed.contains(&res_id)
+            || already_claimed.contains(&q_node.id())
+        {
+            return None;
+        }
+        let a_dq = graph.node(a_dq_id);
+        let b_dq = graph.node(b_dq_id);
+        let a_q = capture_value(&matched, "a_q").ok()?;
+        let b_q = capture_value(&matched, "b_q").ok()?;
+        let out_q = capture_value(&matched, "out").ok()?;
+        if let Ok((a_dt, a_enc)) = extract_qdq_encoding(backend, graph, a_dq, a_q, resolver)
+            && let Ok((b_dt, b_enc)) = extract_qdq_encoding(backend, graph, b_dq, b_q, resolver)
+            && let Ok((o_dt, o_enc)) = extract_qdq_encoding(backend, graph, q_node, out_q, resolver)
+            && let Ok(a_dims) = require_static_dims(backend, graph, a_q)
+            && let Ok(b_dims) = require_static_dims(backend, graph, b_q)
+            && let Ok(o_dims) = require_static_dims(backend, graph, out_q)
+        {
+            let res_node = graph.node(res_id);
+            let axis_attr = res_node
+                .attr("axis")
+                .and_then(Attribute::as_int)
+                .unwrap_or(0);
+            let norm_axis = normalize_axis(axis_attr, a_dims.len(), &res_node.name).ok()? as u32;
+            let mut consumed = vec![res_id, q_node.id()];
+            if dq_is_private(a_dq_id) && !already_claimed.contains(&a_dq_id) {
+                consumed.push(a_dq_id);
+            }
+            if b_dq_id != a_dq_id && dq_is_private(b_dq_id) && !already_claimed.contains(&b_dq_id) {
+                consumed.push(b_dq_id);
+            }
+            let unit = LoweredUnit {
+                consumed_nodes: consumed,
+                ops: vec![LoweredQnnOp {
+                    name: format!("qnn_{}_Qdq_Concat", res_id.0),
+                    qnn_op_type: "Concat",
+                    params: vec![QnnParamSpec::ScalarU32 {
+                        name: "axis",
+                        value: norm_axis,
+                    }],
+                    inputs: vec![
+                        LoweredTensor::OnnxValue {
+                            value_id: a_q,
+                            data_type: a_dt,
+                            dims: a_dims,
+                            quant: a_enc,
+                        },
+                        LoweredTensor::OnnxValue {
+                            value_id: b_q,
+                            data_type: b_dt,
+                            dims: b_dims,
+                            quant: b_enc,
+                        },
+                    ],
+                    outputs: vec![LoweredTensor::OnnxValue {
+                        value_id: out_q,
+                        data_type: o_dt,
+                        dims: o_dims,
+                        quant: o_enc,
+                    }],
+                }],
+            };
+            if validate_lowered_unit(runtime, graph, resolver, &unit).is_ok() {
+                return Some(Ok(unit));
+            }
+        }
+    }
+
     let unary_match = session
         .match_at(&QDQ_UNARY_RESIDUAL_PATTERN, q_node.id(), opts)
         .ok()
@@ -1080,20 +1463,26 @@ pub fn try_lower_qdq_residual_at_quantize(
         });
     if let Some(matched) = unary_match
         && no_artifacts_or_overload(graph, &matched)
-        && matched
-            .nodes()
-            .iter()
-            .all(|id| !already_claimed.contains(id))
     {
         let res_id = capture_node(&matched, "res").ok()?;
-        let qnn_op_type = match graph.node(res_id).op_type.as_str() {
+        let x_dq_id = capture_node(&matched, "x_fp").ok()?;
+        if !inner_op_is_private(res_id)
+            || already_claimed.contains(&res_id)
+            || already_claimed.contains(&q_node.id())
+        {
+            return None;
+        }
+        let res_node = graph.node(res_id);
+        let qnn_op_type = match res_node.op_type.as_str() {
             "Relu" => "Relu",
             "Sigmoid" => "Sigmoid",
             "Gelu" => "Gelu",
+            "Softmax" => "Softmax",
+            "Transpose" => "Transpose",
             "Reshape" => "Reshape",
             _ => return None,
         };
-        let x_dq = graph.node(capture_node(&matched, "x_fp").ok()?);
+        let x_dq = graph.node(x_dq_id);
         let x_q = capture_value(&matched, "x_q").ok()?;
         let out_q = capture_value(&matched, "out").ok()?;
 
@@ -1102,12 +1491,46 @@ pub fn try_lower_qdq_residual_at_quantize(
         let x_dims = require_static_dims(backend, graph, x_q).ok()?;
         let o_dims = require_static_dims(backend, graph, out_q).ok()?;
 
+        let mut params = Vec::new();
+        if qnn_op_type == "Softmax" {
+            let axis_attr = res_node
+                .attr("axis")
+                .and_then(Attribute::as_int)
+                .unwrap_or(-1);
+            let norm_axis = normalize_axis(axis_attr, x_dims.len(), &res_node.name).ok()? as u32;
+            params.push(QnnParamSpec::ScalarU32 {
+                name: "axis",
+                value: norm_axis,
+            });
+            params.push(QnnParamSpec::ScalarF32 {
+                name: "beta",
+                value: 1.0,
+            });
+        } else if qnn_op_type == "Transpose" {
+            let perm: Vec<u32> = if let Some(p) = res_node.attr("perm").and_then(Attribute::as_ints)
+            {
+                p.iter().map(|&v| v as u32).collect()
+            } else {
+                (0..x_dims.len()).rev().map(|i| i as u32).collect()
+            };
+            params.push(QnnParamSpec::TensorU32 {
+                name: "perm",
+                dims: vec![perm.len() as u32],
+                values: perm,
+            });
+        }
+
+        let mut consumed = vec![res_id, q_node.id()];
+        if dq_is_private(x_dq_id) && !already_claimed.contains(&x_dq_id) {
+            consumed.push(x_dq_id);
+        }
+
         let unit = LoweredUnit {
-            consumed_nodes: matched.nodes().to_vec(),
+            consumed_nodes: consumed,
             ops: vec![LoweredQnnOp {
                 name: format!("qnn_{}_Qdq_{qnn_op_type}", res_id.0),
                 qnn_op_type,
-                params: Vec::new(),
+                params,
                 inputs: vec![LoweredTensor::OnnxValue {
                     value_id: x_q,
                     data_type: x_dt,
@@ -1126,6 +1549,156 @@ pub fn try_lower_qdq_residual_at_quantize(
     }
 
     None
+}
+
+/// Quantize a static FP32 parameter vector (e.g., `RmsNorm` gamma or linear bias) into an
+/// asymmetric `UFIXED_POINT_16` buffer preserving exact `[min, max]` dynamic range.
+pub(crate) fn quantize_static_f32_to_u16(vals: &[f32]) -> (Vec<u8>, QuantEncoding) {
+    let mut vmin = f32::INFINITY;
+    let mut vmax = f32::NEG_INFINITY;
+    for &v in vals {
+        if v.is_finite() {
+            vmin = vmin.min(v);
+            vmax = vmax.max(v);
+        }
+    }
+    if !vmin.is_finite() || !vmax.is_finite() {
+        vmin = 0.0;
+        vmax = 1.0;
+    }
+    // Always include 0.0 in the representable range so zero values stay exact.
+    vmin = vmin.min(0.0);
+    vmax = vmax.max(0.0);
+    let span = (vmax - vmin).max(1e-6);
+    let scale = span / 65535.0;
+    let zp = ((-vmin) / scale).round().clamp(0.0, 65535.0) as i32;
+    let mut bytes = Vec::with_capacity(vals.len() * 2);
+    for &v in vals {
+        let q = (v / scale + zp as f32).round().clamp(0.0, 65535.0) as u16;
+        bytes.extend_from_slice(&q.to_le_bytes());
+    }
+    (bytes, QuantEncoding::ScaleOffset { scale, offset: -zp })
+}
+
+/// Fuse `DQ(x) -> Split(x) -> [Q(y_0), Q(y_1), ...]` when every `Split` output feeds a
+/// private `QuantizeLinear`, keeping `Split` natively quantized (`UFIXED_POINT_16`/`8`).
+pub fn try_lower_qdq_split(
+    runtime: &QnnRuntime,
+    graph: &Graph,
+    split_node: &Node,
+    resolver: Option<&dyn InitializerResolver>,
+    already_claimed: &HashSet<NodeId>,
+) -> Option<Result<LoweredUnit>> {
+    if !split_node.is_default_domain()
+        || split_node.op_type != "Split"
+        || !split_node.overload.is_empty()
+        || split_node.has_runtime_artifact()
+        || already_claimed.contains(&split_node.id())
+    {
+        return None;
+    }
+    let backend = runtime.backend();
+    let x_fp = split_node.inputs().first().copied().flatten()?;
+    let x_dq_id = graph.value(x_fp).producer()?;
+    let x_dq = graph.node(x_dq_id);
+    if !x_dq.is_default_domain() || x_dq.op_type != "DequantizeLinear" {
+        return None;
+    }
+    let x_q = x_dq.inputs().first().copied().flatten()?;
+    let (x_dt, x_enc) = extract_qdq_encoding(backend, graph, x_dq, x_q, resolver).ok()?;
+    let x_dims = require_static_dims(backend, graph, x_q).ok()?;
+
+    let mut consumed = vec![split_node.id()];
+    if !graph.value(x_fp).is_graph_output()
+        && graph.num_uses(x_fp) == 1
+        && !already_claimed.contains(&x_dq_id)
+    {
+        consumed.push(x_dq_id);
+    }
+
+    let axis_attr = split_node
+        .attr("axis")
+        .and_then(Attribute::as_int)
+        .unwrap_or(0);
+    let norm_axis = normalize_axis(axis_attr, x_dims.len(), &split_node.name).ok()?;
+
+    // If optional ONNX `split` input (slot 1) is supplied, require it to be a static
+    // constant whose entries match the static output shapes along `norm_axis`.
+    let explicit_splits: Option<Vec<i64>> =
+        if let Some(split_vid) = split_node.inputs().get(1).copied().flatten() {
+            let vals = crate::lowering::read_const_i64_vec(graph, split_vid, resolver)?;
+            if vals.len() != split_node.outputs().len() || vals.iter().any(|&v| v < 0) {
+                return None;
+            }
+            Some(vals)
+        } else {
+            None
+        };
+
+    let mut q_outputs = Vec::with_capacity(split_node.outputs().len());
+    let mut split_indices = Vec::new();
+    let mut running = 0u32;
+    let num_outs = split_node.outputs().len();
+    for (i, out_slot) in split_node.outputs().iter().enumerate() {
+        let out_fp = (*out_slot)?;
+        if graph.value(out_fp).is_graph_output() || graph.num_uses(out_fp) != 1 {
+            return None;
+        }
+        let &q_id = graph.consumers(out_fp).first()?;
+        if already_claimed.contains(&q_id) {
+            return None;
+        }
+        let q_node = graph.node(q_id);
+        if !q_node.is_default_domain() || q_node.op_type != "QuantizeLinear" {
+            return None;
+        }
+        let out_q = q_node.outputs().first().copied().flatten()?;
+        let (o_dt, o_enc) = extract_qdq_encoding(backend, graph, q_node, out_q, resolver).ok()?;
+        let o_dims = require_static_dims(backend, graph, out_q).ok()?;
+        if let Some(ref splits) = explicit_splits
+            && splits[i] != o_dims[norm_axis as usize] as i64
+        {
+            return None;
+        }
+        if i + 1 < num_outs {
+            running += o_dims[norm_axis as usize];
+            split_indices.push(running);
+        }
+        consumed.push(q_id);
+        q_outputs.push(LoweredTensor::OnnxValue {
+            value_id: out_q,
+            data_type: o_dt,
+            dims: o_dims,
+            quant: o_enc,
+        });
+    }
+
+    let unit = LoweredUnit {
+        consumed_nodes: consumed,
+        ops: vec![LoweredQnnOp {
+            name: format!("qnn_{}_Qdq_Split", split_node.id().0),
+            qnn_op_type: "Split",
+            params: vec![
+                QnnParamSpec::ScalarU32 {
+                    name: "axis",
+                    value: norm_axis as u32,
+                },
+                QnnParamSpec::TensorU32 {
+                    name: "split_index",
+                    dims: vec![split_indices.len() as u32],
+                    values: split_indices,
+                },
+            ],
+            inputs: vec![LoweredTensor::OnnxValue {
+                value_id: x_q,
+                data_type: x_dt,
+                dims: x_dims,
+                quant: x_enc,
+            }],
+            outputs: q_outputs,
+        }],
+    };
+    Some(validate_lowered_unit(runtime, graph, resolver, &unit).map(|()| unit))
 }
 
 /// Helper to build `Qnn_ScaleOffset_t` from ONNX `(scale, zero_point)`.

@@ -3317,6 +3317,7 @@ dependencies = [
  "onnx-runtime-loader",
  "onnx-runtime-memory-api",
  "onnx-runtime-optimizer",
+ "onnx-runtime-qnn-sys",
  "onnx-runtime-session",
  "onnx-runtime-shape-inference",
  "sha2",
@@ -3490,6 +3491,10 @@ dependencies = [
  "onnx-runtime-tracer",
  "pyo3",
 ]
+
+[[package]]
+name = "onnx-runtime-qnn-sys"
+version = "0.1.0-dev.6"
 
 [[package]]
 name = "onnx-runtime-quantization"

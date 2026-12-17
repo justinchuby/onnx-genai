@@ -56,6 +56,15 @@ pub fn lower_standard_attention(
     let mask_vid = node.inputs().get(3).copied().flatten();
     let past_k_vid = node.inputs().get(4).copied().flatten();
     let past_v_vid = node.inputs().get(5).copied().flatten();
+    if node.inputs().get(6).copied().flatten().is_some() {
+        return Err(QnnError::UnsupportedOp {
+            backend,
+            node: node_name,
+            domain: node.domain().to_string(),
+            op_type: "Attention".into(),
+            reason: "standard Attention input slot 6 (`nonpad_kv_seqlen`, opset 24+) is not yet lowered by QNN EP".into(),
+        });
+    }
 
     let out_vid =
         node.outputs()
@@ -71,6 +80,28 @@ pub fn lower_standard_attention(
             })?;
     let present_k_vid = node.outputs().get(1).copied().flatten();
     let present_v_vid = node.outputs().get(2).copied().flatten();
+    if node.outputs().get(3).copied().flatten().is_some() {
+        return Err(QnnError::UnsupportedOp {
+            backend,
+            node: node_name,
+            domain: node.domain().to_string(),
+            op_type: "Attention".into(),
+            reason: "standard Attention optional output slot 3 (`qk_matmul_output`) is not yet lowered by QNN EP".into(),
+        });
+    }
+    if node
+        .attr("softcap")
+        .and_then(Attribute::as_float)
+        .is_some_and(|s| s != 0.0)
+    {
+        return Err(QnnError::UnsupportedOp {
+            backend,
+            node: node_name,
+            domain: node.domain().to_string(),
+            op_type: "Attention".into(),
+            reason: "standard Attention `softcap != 0` is not yet lowered by QNN EP".into(),
+        });
+    }
 
     let onnx_dt = graph.value(q_vid).dtype();
     if !matches!(onnx_dt, DataType::Float32 | DataType::Float16) {
@@ -160,6 +191,7 @@ pub fn lower_standard_attention(
     };
 
     // 1. Optional KV cache concatenation along sequence axis 2.
+    let mut past_len = 0u32;
     let mut total_seq = k_seq;
     if let (Some(pk_vid), Some(pv_vid)) = (past_k_vid, past_v_vid) {
         let pk_dims = require_static_dims(backend, graph, pk_vid)?;
@@ -170,7 +202,8 @@ pub fn lower_standard_attention(
                 reason: format!("expected 4-D past K/V, got {pk_dims:?} / {pv_dims:?}"),
             });
         }
-        total_seq = pk_dims[2] + k_seq;
+        past_len = pk_dims[2];
+        total_seq = past_len + k_seq;
         let pk_tensor = LoweredTensor::OnnxValue {
             value_id: pk_vid,
             data_type: qnn_dt,
@@ -238,66 +271,38 @@ pub fn lower_standard_attention(
         v_tensor = full_v;
     }
 
-    // 2. GQA KV-head repeat (`q_heads / kv_heads > 1`) in pure 4-D (`Reshape -> Tile -> Reshape`)
-    //    because Qualcomm HTP `qti.aisw::Tile` supports tensors up to rank 4.
+    // 2. Zero-copy 4-D broadcast GQA (`group_size = q_heads / kv_heads > 1`):
+    //    Instead of expanding K/V via `Tile` (which multiplies KV memory bandwidth by
+    //    `group_size`, e.g. 7x for Qwen2.5-0.5B), reshape `Q` from `[B, q_heads, q_seq, D]`
+    //    to `[B, kv_heads, group_size * q_seq, D]` and multiply directly against the un-tiled
+    //    `K: [B, kv_heads, total_seq, D]` and `V: [B, kv_heads, total_seq, V_D]`.
     let group_size = q_heads / kv_heads;
-    if group_size > 1 {
-        let mut expand_kv = |src: LoweredTensor, tag: &str, d_dim: u32| -> LoweredTensor {
-            let unsq = LoweredTensor::Internal {
-                name: format!("{prefix}_{tag}_unsq"),
-                data_type: qnn_dt,
-                dims: vec![batch * kv_heads, 1, total_seq, d_dim],
-                quant: QuantEncoding::None,
-            };
-            let tiled = LoweredTensor::Internal {
-                name: format!("{prefix}_{tag}_tile"),
-                data_type: qnn_dt,
-                dims: vec![batch * kv_heads, group_size, total_seq, d_dim],
-                quant: QuantEncoding::None,
-            };
-            let flat = LoweredTensor::Internal {
-                name: format!("{prefix}_{tag}_gqa"),
-                data_type: qnn_dt,
-                dims: vec![batch, q_heads, total_seq, d_dim],
-                quant: QuantEncoding::None,
-            };
-            ops.push(LoweredQnnOp {
-                name: format!("{prefix}_{tag}_reshape_in"),
-                qnn_op_type: "Reshape",
-                params: Vec::new(),
-                inputs: vec![src],
-                outputs: vec![unsq.clone()],
-            });
-            ops.push(LoweredQnnOp {
-                name: format!("{prefix}_{tag}_tile_heads"),
-                qnn_op_type: "Tile",
-                params: vec![QnnParamSpec::TensorU32 {
-                    name: "multiples",
-                    dims: vec![4],
-                    values: vec![1, group_size, 1, 1],
-                }],
-                inputs: vec![unsq],
-                outputs: vec![tiled.clone()],
-            });
-            ops.push(LoweredQnnOp {
-                name: format!("{prefix}_{tag}_reshape_out"),
-                qnn_op_type: "Reshape",
-                params: Vec::new(),
-                inputs: vec![tiled],
-                outputs: vec![flat.clone()],
-            });
-            flat
+    let q_mat_dims = vec![batch, kv_heads, group_size * q_seq, head_dim];
+    let q_mat = if group_size > 1 {
+        let q_gqa = LoweredTensor::Internal {
+            name: format!("{prefix}_q_gqa"),
+            data_type: qnn_dt,
+            dims: q_mat_dims,
+            quant: QuantEncoding::None,
         };
-        k_tensor = expand_kv(k_tensor, "k", head_dim);
-        v_tensor = expand_kv(v_tensor, "v", v_head_dim);
-    }
+        ops.push(LoweredQnnOp {
+            name: format!("{prefix}_q_reshape_gqa"),
+            qnn_op_type: "Reshape",
+            params: Vec::new(),
+            inputs: vec![q_tensor],
+            outputs: vec![q_gqa.clone()],
+        });
+        q_gqa
+    } else {
+        q_tensor
+    };
 
-    // 3. QK^T = MatMul(Q, K, transpose_in1=true) -> [B, q_heads, q_seq, total_seq].
-    let scores_dims = vec![batch, q_heads, q_seq, total_seq];
+    // 3. QK^T = MatMul(Q_mat, K, transpose_in1=true) -> [B, kv_heads, group_size * q_seq, total_seq].
+    let scores_gqa_dims = vec![batch, kv_heads, group_size * q_seq, total_seq];
     let scores_raw = LoweredTensor::Internal {
         name: format!("{prefix}_qk"),
         data_type: qnn_dt,
-        dims: scores_dims.clone(),
+        dims: scores_gqa_dims.clone(),
         quant: QuantEncoding::None,
     };
     ops.push(LoweredQnnOp {
@@ -313,7 +318,7 @@ pub fn lower_standard_attention(
                 value: true,
             },
         ],
-        inputs: vec![q_tensor, k_tensor],
+        inputs: vec![q_mat, k_tensor],
         outputs: vec![scores_raw.clone()],
     });
 
@@ -329,7 +334,7 @@ pub fn lower_standard_attention(
     let mut scores = LoweredTensor::Internal {
         name: format!("{prefix}_qk_scaled"),
         data_type: qnn_dt,
-        dims: scores_dims.clone(),
+        dims: scores_gqa_dims.clone(),
         quant: QuantEncoding::None,
     };
     ops.push(LoweredQnnOp {
@@ -340,8 +345,49 @@ pub fn lower_standard_attention(
         outputs: vec![scores.clone()],
     });
 
-    // 5. Optional causal mask (when `is_causal=1` and `q_seq > 1`) + optional explicit `attn_mask`.
-    if is_causal && q_seq > 1 {
+    // Determine whether masking requires reshaping `[B, kv_heads, group*q_seq, total_seq]`
+    // temporarily to `[B, q_heads, q_seq, total_seq]`. For decode (`q_seq == 1`) with a
+    // head-broadcast mask (`[B|1, 1, 1, total_seq]`), no reshape is needed at all.
+    let mask_dims_opt = match mask_vid {
+        Some(m_vid) => Some(require_static_dims(backend, graph, m_vid)?),
+        None => None,
+    };
+    let mask_broadcasts_on_gqa = match &mask_dims_opt {
+        None => true,
+        Some(md) => {
+            q_seq == 1
+                && (md.len() <= 2
+                    || (md.len() == 4
+                        && (md[1] == 1 || md[1] == kv_heads)
+                        && (md[2] == 1 || md[2] == group_size)))
+        }
+    };
+    let needs_4d_head_view =
+        group_size > 1 && ((is_causal && q_seq > 1) || !mask_broadcasts_on_gqa);
+    let active_scores_dims = if needs_4d_head_view {
+        let head_view_dims = vec![batch, q_heads, q_seq, total_seq];
+        let reshaped = LoweredTensor::Internal {
+            name: format!("{prefix}_scores_4d"),
+            data_type: qnn_dt,
+            dims: head_view_dims.clone(),
+            quant: QuantEncoding::None,
+        };
+        ops.push(LoweredQnnOp {
+            name: format!("{prefix}_scores_reshape_4d"),
+            qnn_op_type: "Reshape",
+            params: Vec::new(),
+            inputs: vec![scores],
+            outputs: vec![reshaped.clone()],
+        });
+        scores = reshaped;
+        head_view_dims
+    } else {
+        scores_gqa_dims.clone()
+    };
+
+    // 5. Optional causal mask (when `is_causal=1` and any key lies strictly after `past_len + r`)
+    //    + optional explicit additive float `attn_mask`.
+    if is_causal && (q_seq > 1 || total_seq > past_len + 1) {
         let mut mask_bytes = Vec::with_capacity(
             (q_seq * total_seq) as usize
                 * if qnn_dt == QNN_DATATYPE_FLOAT_16 {
@@ -350,7 +396,6 @@ pub fn lower_standard_attention(
                     4
                 },
         );
-        let past_len = total_seq.saturating_sub(q_seq);
         let neg_inf = if qnn_dt == QNN_DATATYPE_FLOAT_16 {
             -65504.0f32
         } else {
@@ -372,7 +417,7 @@ pub fn lower_standard_attention(
         let masked = LoweredTensor::Internal {
             name: format!("{prefix}_qk_causal"),
             data_type: qnn_dt,
-            dims: scores_dims.clone(),
+            dims: active_scores_dims.clone(),
             quant: QuantEncoding::None,
         };
         ops.push(LoweredQnnOp {
@@ -385,20 +430,20 @@ pub fn lower_standard_attention(
         scores = masked;
     }
 
-    if let Some(m_vid) = mask_vid {
-        let m_dims = require_static_dims(backend, graph, m_vid)?;
-        let m_dt = onnx_to_qnn_dtype(graph.value(m_vid).dtype()).ok_or_else(|| {
-            QnnError::UnsupportedOp {
+    if let (Some(m_vid), Some(m_dims)) = (mask_vid, mask_dims_opt) {
+        let m_onnx_dt = graph.value(m_vid).dtype();
+        if !matches!(m_onnx_dt, DataType::Float32 | DataType::Float16) {
+            return Err(QnnError::UnsupportedOp {
                 backend,
-                node: node_name.clone(),
+                node: node_name,
                 domain: node.domain().to_string(),
                 op_type: "Attention".into(),
                 reason: format!(
-                    "unsupported attn_mask dtype {:?}",
-                    graph.value(m_vid).dtype()
+                    "QNN Attention lowering only supports additive Float16/Float32 attn_mask, got {m_onnx_dt:?}"
                 ),
-            }
-        })?;
+            });
+        }
+        let m_dt = onnx_to_qnn_dtype(m_onnx_dt).expect("checked float16/float32");
         let mask_tensor = LoweredTensor::OnnxValue {
             value_id: m_vid,
             data_type: m_dt,
@@ -408,7 +453,7 @@ pub fn lower_standard_attention(
         let masked = LoweredTensor::Internal {
             name: format!("{prefix}_qk_masked"),
             data_type: qnn_dt,
-            dims: scores_dims.clone(),
+            dims: active_scores_dims.clone(),
             quant: QuantEncoding::None,
         };
         ops.push(LoweredQnnOp {
@@ -422,10 +467,10 @@ pub fn lower_standard_attention(
     }
 
     // 6. Softmax(axis = 3).
-    let probs = LoweredTensor::Internal {
+    let mut probs = LoweredTensor::Internal {
         name: format!("{prefix}_probs"),
         data_type: qnn_dt,
-        dims: scores_dims,
+        dims: active_scores_dims,
         quant: QuantEncoding::None,
     };
     ops.push(LoweredQnnOp {
@@ -445,29 +490,78 @@ pub fn lower_standard_attention(
         outputs: vec![probs.clone()],
     });
 
-    // 7. Output = MatMul(probs, V).
+    if needs_4d_head_view {
+        let probs_gqa = LoweredTensor::Internal {
+            name: format!("{prefix}_probs_gqa"),
+            data_type: qnn_dt,
+            dims: scores_gqa_dims,
+            quant: QuantEncoding::None,
+        };
+        ops.push(LoweredQnnOp {
+            name: format!("{prefix}_probs_reshape_gqa"),
+            qnn_op_type: "Reshape",
+            params: Vec::new(),
+            inputs: vec![probs],
+            outputs: vec![probs_gqa.clone()],
+        });
+        probs = probs_gqa;
+    }
+
+    // 7. Output = MatMul(probs, V) -> [B, kv_heads, group_size * q_seq, V_D] (+ Reshape -> [B, q_heads, q_seq, V_D]).
     let out_tensor = LoweredTensor::OnnxValue {
         value_id: out_vid,
         data_type: qnn_dt,
         dims: out_dims,
         quant: QuantEncoding::None,
     };
-    ops.push(LoweredQnnOp {
-        name: format!("{prefix}_matmul_pv"),
-        qnn_op_type: "MatMul",
-        params: vec![
-            QnnParamSpec::ScalarBool {
-                name: "transpose_in0",
-                value: false,
-            },
-            QnnParamSpec::ScalarBool {
-                name: "transpose_in1",
-                value: false,
-            },
-        ],
-        inputs: vec![probs, v_tensor],
-        outputs: vec![out_tensor],
-    });
+    if group_size > 1 {
+        let ctx_gqa = LoweredTensor::Internal {
+            name: format!("{prefix}_ctx_gqa"),
+            data_type: qnn_dt,
+            dims: vec![batch, kv_heads, group_size * q_seq, v_head_dim],
+            quant: QuantEncoding::None,
+        };
+        ops.push(LoweredQnnOp {
+            name: format!("{prefix}_matmul_pv"),
+            qnn_op_type: "MatMul",
+            params: vec![
+                QnnParamSpec::ScalarBool {
+                    name: "transpose_in0",
+                    value: false,
+                },
+                QnnParamSpec::ScalarBool {
+                    name: "transpose_in1",
+                    value: false,
+                },
+            ],
+            inputs: vec![probs, v_tensor],
+            outputs: vec![ctx_gqa.clone()],
+        });
+        ops.push(LoweredQnnOp {
+            name: format!("{prefix}_out_reshape"),
+            qnn_op_type: "Reshape",
+            params: Vec::new(),
+            inputs: vec![ctx_gqa],
+            outputs: vec![out_tensor],
+        });
+    } else {
+        ops.push(LoweredQnnOp {
+            name: format!("{prefix}_matmul_pv"),
+            qnn_op_type: "MatMul",
+            params: vec![
+                QnnParamSpec::ScalarBool {
+                    name: "transpose_in0",
+                    value: false,
+                },
+                QnnParamSpec::ScalarBool {
+                    name: "transpose_in1",
+                    value: false,
+                },
+            ],
+            inputs: vec![probs, v_tensor],
+            outputs: vec![out_tensor],
+        });
+    }
 
     Ok(LoweredUnit {
         consumed_nodes: vec![node.id()],
@@ -475,7 +569,7 @@ pub fn lower_standard_attention(
     })
 }
 
-fn f32_to_f16_le(value: f32) -> [u8; 2] {
+pub(crate) fn f32_to_f16_le(value: f32) -> [u8; 2] {
     let bits = value.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xFF) as i32;

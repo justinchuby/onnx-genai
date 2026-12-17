@@ -29,6 +29,13 @@ fn add_val(g: &mut Graph, name: &str, dt: DataType, dims: &[usize]) -> ValueId {
     g.create_named_value(name, dt, static_shape(dims.iter().copied()))
 }
 
+fn set_inline_init(g: &mut Graph, vid: ValueId, dt: DataType, dims: Vec<usize>, bytes: Vec<u8>) {
+    g.set_initializer(
+        vid,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(dt, dims, bytes))),
+    );
+}
+
 fn add_f32_init(g: &mut Graph, name: &str, dims: &[usize], vals: &[f32]) -> ValueId {
     let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
     let vid = add_val(g, name, DataType::Float32, dims);
@@ -252,16 +259,9 @@ fn htp_real_hardware_fp16_and_cross_session_shared_context() {
 
     let reloaded = QnnSharedContext::from_binary(Arc::clone(&runtime), &bin)
         .expect("QnnContext_createFromBinary on HTP");
-    let h1 = reloaded
-        .retrieve_graph("ar1_decode")
-        .expect("retrieve ar1_decode");
-    let h64 = reloaded
-        .retrieve_graph("ar64_prefill")
-        .expect("retrieve ar64_prefill");
     let k1_rel = QnnCompiledGraphKernel::new(
         Arc::clone(&reloaded),
         "ar1_decode".into(),
-        h1,
         k1.input_specs().to_vec(),
         k1.output_specs().to_vec(),
     )
@@ -269,7 +269,6 @@ fn htp_real_hardware_fp16_and_cross_session_shared_context() {
     let k64_rel = QnnCompiledGraphKernel::new(
         Arc::clone(&reloaded),
         "ar64_prefill".into(),
-        h64,
         k64.input_specs().to_vec(),
         k64.output_specs().to_vec(),
     )
@@ -792,4 +791,339 @@ fn gpu_real_hardware_fp16_gqa_attention_and_shared_context() {
         Ok(bin) => println!("[GPU] QnnContext_getBinary succeeded: {} bytes", bin.len()),
         Err(err) => println!("[GPU] QnnContext_getBinary returned: {err}"),
     }
+}
+
+/// Real Hexagon HTP hardware test verifying:
+/// 1. Multimodal Vision pipeline (`Conv2d` + `BatchNormalization` + `HardSwish` + `MaxPool` +
+///    `DepthWiseConv2d` + `Resize` + `Clip` + `GlobalAveragePool` + `Flatten` + `LayerNormalization`)
+/// 2. Multimodal Audio/General pipeline (`Pad` + `Conv1d` + `InstanceNormalization` + `LeakyRelu` +
+///    `Elu` + `ReduceMax` + `ArgMax`)
+/// 3. Dynamic runtime HTP power-mode switching (`Burst` -> `PowerSaver` -> `Disabled` -> `Burst`)
+///    without rebuilding contexts.
+#[test]
+#[ignore = "requires Qualcomm QAIRT QnnHtp.dll + Hexagon NPU hardware"]
+fn htp_real_hardware_multimodal_vision_audio_and_power() {
+    let qnn_dir = qnn_lib_dir();
+    let cfg = QnnConfig::htp().with_library_dir(&qnn_dir).with_htp(|h| {
+        h.performance_mode = HtpPerformanceMode::Burst;
+        h.optimization_level = 3;
+        h.precision = HtpPrecision::Float16;
+        h.weight_sharing_enabled = true;
+        h.vtcm_size_mb = Some(8);
+    });
+    let runtime = QnnRuntime::new(cfg).expect("load real QnnHtp.dll");
+    let shared = QnnSharedContext::new(Arc::clone(&runtime)).expect("create shared HTP context");
+
+    let f32_bytes =
+        |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+
+    // 1. Vision pipeline on real QnnHtp.dll.
+    let mut gv = Graph::new();
+    gv.ensure_opset_import("", 23);
+    let img = add_val(&mut gv, "img", DataType::Float32, &[1, 3, 8, 8]);
+    let w1 = add_val(&mut gv, "w1", DataType::Float32, &[4, 3, 3, 3]);
+    set_inline_init(
+        &mut gv,
+        w1,
+        DataType::Float32,
+        vec![4, 3, 3, 3],
+        f32_bytes(&[0.05; 4 * 3 * 3 * 3]),
+    );
+    let b1 = add_val(&mut gv, "b1", DataType::Float32, &[4]);
+    set_inline_init(
+        &mut gv,
+        b1,
+        DataType::Float32,
+        vec![4],
+        f32_bytes(&[0.1; 4]),
+    );
+    let c1 = add_val(&mut gv, "c1", DataType::Float32, &[1, 4, 8, 8]);
+    let mut conv1 = Node::new(
+        NodeId(0),
+        "Conv",
+        vec![Some(img), Some(w1), Some(b1)],
+        vec![c1],
+    );
+    conv1
+        .attributes
+        .insert("pads".into(), Attribute::Ints(vec![1, 1, 1, 1]));
+    gv.insert_node(conv1);
+
+    let bn_s = add_val(&mut gv, "bn_s", DataType::Float32, &[4]);
+    let bn_b = add_val(&mut gv, "bn_b", DataType::Float32, &[4]);
+    let bn_m = add_val(&mut gv, "bn_m", DataType::Float32, &[4]);
+    let bn_v = add_val(&mut gv, "bn_v", DataType::Float32, &[4]);
+    set_inline_init(
+        &mut gv,
+        bn_s,
+        DataType::Float32,
+        vec![4],
+        f32_bytes(&[1.0; 4]),
+    );
+    set_inline_init(
+        &mut gv,
+        bn_b,
+        DataType::Float32,
+        vec![4],
+        f32_bytes(&[0.0; 4]),
+    );
+    set_inline_init(
+        &mut gv,
+        bn_m,
+        DataType::Float32,
+        vec![4],
+        f32_bytes(&[0.0; 4]),
+    );
+    set_inline_init(
+        &mut gv,
+        bn_v,
+        DataType::Float32,
+        vec![4],
+        f32_bytes(&[1.0; 4]),
+    );
+    let bn_out = add_val(&mut gv, "bn_out", DataType::Float32, &[1, 4, 8, 8]);
+    gv.insert_node(Node::new(
+        NodeId(0),
+        "BatchNormalization",
+        vec![Some(c1), Some(bn_s), Some(bn_b), Some(bn_m), Some(bn_v)],
+        vec![bn_out],
+    ));
+
+    let hswish = add_val(&mut gv, "hswish", DataType::Float32, &[1, 4, 8, 8]);
+    gv.insert_node(Node::new(
+        NodeId(0),
+        "HardSwish",
+        vec![Some(bn_out)],
+        vec![hswish],
+    ));
+
+    let pooled = add_val(&mut gv, "pooled", DataType::Float32, &[1, 4, 4, 4]);
+    let mut mp = Node::new(NodeId(0), "MaxPool", vec![Some(hswish)], vec![pooled]);
+    mp.attributes
+        .insert("kernel_shape".into(), Attribute::Ints(vec![2, 2]));
+    mp.attributes
+        .insert("strides".into(), Attribute::Ints(vec![2, 2]));
+    gv.insert_node(mp);
+
+    let wdw = add_val(&mut gv, "wdw", DataType::Float32, &[4, 1, 3, 3]);
+    set_inline_init(
+        &mut gv,
+        wdw,
+        DataType::Float32,
+        vec![4, 1, 3, 3],
+        f32_bytes(&[0.1; 4 * 3 * 3]),
+    );
+    let dw_out = add_val(&mut gv, "dw_out", DataType::Float32, &[1, 4, 4, 4]);
+    let mut dw = Node::new(
+        NodeId(0),
+        "Conv",
+        vec![Some(pooled), Some(wdw)],
+        vec![dw_out],
+    );
+    dw.attributes.insert("group".into(), Attribute::Int(4));
+    dw.attributes
+        .insert("pads".into(), Attribute::Ints(vec![1, 1, 1, 1]));
+    gv.insert_node(dw);
+
+    let resized = add_val(&mut gv, "resized", DataType::Float32, &[1, 4, 8, 8]);
+    let mut rsz = Node::new(NodeId(0), "Resize", vec![Some(dw_out)], vec![resized]);
+    rsz.attributes
+        .insert("mode".into(), Attribute::String("linear".into()));
+    gv.insert_node(rsz);
+
+    let cmin = add_val(&mut gv, "cmin", DataType::Float32, &[1]);
+    let cmax = add_val(&mut gv, "cmax", DataType::Float32, &[1]);
+    set_inline_init(&mut gv, cmin, DataType::Float32, vec![1], f32_bytes(&[0.0]));
+    set_inline_init(&mut gv, cmax, DataType::Float32, vec![1], f32_bytes(&[6.0]));
+    let clipped = add_val(&mut gv, "clipped", DataType::Float32, &[1, 4, 8, 8]);
+    gv.insert_node(Node::new(
+        NodeId(0),
+        "Clip",
+        vec![Some(resized), Some(cmin), Some(cmax)],
+        vec![clipped],
+    ));
+
+    let gap = add_val(&mut gv, "gap", DataType::Float32, &[1, 4, 1, 1]);
+    gv.insert_node(Node::new(
+        NodeId(0),
+        "GlobalAveragePool",
+        vec![Some(clipped)],
+        vec![gap],
+    ));
+
+    let flat = add_val(&mut gv, "flat", DataType::Float32, &[1, 4]);
+    gv.insert_node(Node::new(NodeId(0), "Flatten", vec![Some(gap)], vec![flat]));
+
+    let ln_s = add_val(&mut gv, "ln_s", DataType::Float32, &[4]);
+    set_inline_init(
+        &mut gv,
+        ln_s,
+        DataType::Float32,
+        vec![4],
+        f32_bytes(&[1.0; 4]),
+    );
+    let v_out = add_val(&mut gv, "v_out", DataType::Float32, &[1, 4]);
+    gv.insert_node(Node::new(
+        NodeId(0),
+        "LayerNormalization",
+        vec![Some(flat), Some(ln_s)],
+        vec![v_out],
+    ));
+    gv.set_inputs(vec![img]);
+    gv.set_outputs(vec![v_out]);
+
+    let pv = partition_graph(&shared, &gv, None, false).expect("partition vision pipeline on HTP");
+    assert_eq!(
+        pv.len(),
+        1,
+        "vision pipeline should fuse into 1 HTP partition"
+    );
+    let kv = compile_partition(&shared, &gv, None, &pv[0], "htp_vision_pipe".into())
+        .expect("compile vision pipeline on HTP");
+
+    let img_in = f32_bytes(&[0.5f32; 3 * 8 * 8]);
+    let mut v_out_bytes = vec![0u8; 4 * 4];
+    kv.execute_raw(&[&img_in], &mut [&mut v_out_bytes])
+        .expect("execute vision pipeline on HTP");
+    let v_vals: Vec<f32> = v_out_bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert!(
+        v_vals.iter().all(|v| v.is_finite()),
+        "vision output non-finite: {v_vals:?}"
+    );
+    println!("[HTP-Multimodal] Vision pipeline executed on real HTP: out={v_vals:?}");
+
+    // 2. Audio pipeline on real QnnHtp.dll (Pad -> Conv1d -> InstanceNorm -> LeakyRelu -> Elu -> ReduceMax).
+    let mut ga = Graph::new();
+    ga.ensure_opset_import("", 23);
+    let mel = add_val(&mut ga, "mel", DataType::Float32, &[1, 4, 16]);
+    let pads = add_val(&mut ga, "pads", DataType::Int64, &[6]);
+    set_inline_init(
+        &mut ga,
+        pads,
+        DataType::Int64,
+        vec![6],
+        [0i64, 0, 1, 0, 0, 1]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect(),
+    );
+    let padded = add_val(&mut ga, "padded", DataType::Float32, &[1, 4, 18]);
+    ga.insert_node(Node::new(
+        NodeId(0),
+        "Pad",
+        vec![Some(mel), Some(pads)],
+        vec![padded],
+    ));
+
+    let w1d = add_val(&mut ga, "w1d", DataType::Float32, &[8, 4, 3]);
+    set_inline_init(
+        &mut ga,
+        w1d,
+        DataType::Float32,
+        vec![8, 4, 3],
+        f32_bytes(&[0.05; 8 * 4 * 3]),
+    );
+    let c1d = add_val(&mut ga, "c1d", DataType::Float32, &[1, 8, 16]);
+    ga.insert_node(Node::new(
+        NodeId(0),
+        "Conv",
+        vec![Some(padded), Some(w1d)],
+        vec![c1d],
+    ));
+
+    let ins = add_val(&mut ga, "ins", DataType::Float32, &[8]);
+    let inb = add_val(&mut ga, "inb", DataType::Float32, &[8]);
+    set_inline_init(
+        &mut ga,
+        ins,
+        DataType::Float32,
+        vec![8],
+        f32_bytes(&[1.0; 8]),
+    );
+    set_inline_init(
+        &mut ga,
+        inb,
+        DataType::Float32,
+        vec![8],
+        f32_bytes(&[0.0; 8]),
+    );
+    let inorm = add_val(&mut ga, "inorm", DataType::Float32, &[1, 8, 16]);
+    ga.insert_node(Node::new(
+        NodeId(0),
+        "InstanceNormalization",
+        vec![Some(c1d), Some(ins), Some(inb)],
+        vec![inorm],
+    ));
+
+    let lr = add_val(&mut ga, "lr", DataType::Float32, &[1, 8, 16]);
+    ga.insert_node(Node::new(
+        NodeId(0),
+        "LeakyRelu",
+        vec![Some(inorm)],
+        vec![lr],
+    ));
+
+    let elu = add_val(&mut ga, "elu", DataType::Float32, &[1, 8, 16]);
+    ga.insert_node(Node::new(NodeId(0), "Elu", vec![Some(lr)], vec![elu]));
+
+    let rmax = add_val(&mut ga, "rmax", DataType::Float32, &[1, 8, 1]);
+    let mut rm = Node::new(NodeId(0), "ReduceMax", vec![Some(elu)], vec![rmax]);
+    rm.attributes
+        .insert("axes".into(), Attribute::Ints(vec![-1]));
+    ga.insert_node(rm);
+
+    ga.set_inputs(vec![mel]);
+    ga.set_outputs(vec![rmax]);
+
+    let pa = partition_graph(&shared, &ga, None, false).expect("partition audio pipeline on HTP");
+    assert_eq!(
+        pa.len(),
+        1,
+        "audio pipeline should fuse into 1 HTP partition"
+    );
+    let ka = compile_partition(&shared, &ga, None, &pa[0], "htp_audio_pipe".into())
+        .expect("compile audio pipeline on HTP");
+
+    let mel_in = f32_bytes(
+        &(0..4 * 16)
+            .map(|i| (i as f32) * 0.02 - 0.5)
+            .collect::<Vec<_>>(),
+    );
+    let mut a_out_bytes = vec![0u8; 8 * 4];
+    ka.execute_raw(&[&mel_in], &mut [&mut a_out_bytes])
+        .expect("execute audio pipeline on HTP");
+    let a_vals: Vec<f32> = a_out_bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert!(
+        a_vals.iter().all(|v| v.is_finite()),
+        "audio output non-finite: {a_vals:?}"
+    );
+    println!("[HTP-Multimodal] Audio pipeline executed on real HTP: out={a_vals:?}");
+
+    // 3. Dynamic HTP power-mode switching on live hardware without rebuilding context.
+    assert!(
+        runtime
+            .set_htp_performance_mode(HtpPerformanceMode::PowerSaver)
+            .expect("switch to PowerSaver")
+    );
+    ka.execute_raw(&[&mel_in], &mut [&mut a_out_bytes])
+        .expect("execute under PowerSaver");
+    runtime
+        .release_htp_power_vote()
+        .expect("release HTP power vote");
+    assert!(!runtime.has_htp_perf_vote());
+    assert!(
+        runtime
+            .set_htp_performance_mode(HtpPerformanceMode::Burst)
+            .expect("re-acquire Burst vote")
+    );
+    assert!(runtime.has_htp_perf_vote());
+    kv.execute_raw(&[&img_in], &mut [&mut v_out_bytes])
+        .expect("execute vision pipeline after Burst re-acquire");
+    println!("[HTP-Power] Dynamic Burst -> PowerSaver -> Disabled -> Burst verified on real HTP!");
 }

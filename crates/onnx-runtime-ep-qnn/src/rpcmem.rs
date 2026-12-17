@@ -13,8 +13,8 @@ use crate::error::{QnnError, Result};
 use crate::ffi::{
     QNN_HTP_MEM_SHARED_BUFFER, QNN_MEM_INVALID_FD, QNN_MEM_TYPE_CUSTOM, QNN_MEM_TYPE_ION,
     QNN_SUCCESS, Qnn_ContextHandle_t, Qnn_DataType_t, Qnn_MemDescriptor_t,
-    Qnn_MemDescriptorUnion_t, Qnn_MemHandle_t, Qnn_MemIonInfo_t, Qnn_MemShape_t,
-    QnnHtpMem_SharedBufferConfig_t, QnnMemHtp_Descriptor_t, QnnMemHtp_DescriptorUnion_t,
+    Qnn_MemDescriptor_t__bindgen_ty_1, Qnn_MemHandle_t, Qnn_MemIonInfo_t, Qnn_MemShape_t,
+    QnnHtpMem_SharedBufferConfig_t, QnnMemHtp_Descriptor_t, QnnMemHtp_Descriptor_t__bindgen_ty_1,
 };
 use crate::runtime::QnnRuntime;
 
@@ -205,7 +205,7 @@ impl RegisteredQnnMem {
             },
             dataType: data_type,
             memType: QNN_MEM_TYPE_ION,
-            info: Qnn_MemDescriptorUnion_t {
+            __bindgen_anon_1: Qnn_MemDescriptor_t__bindgen_ty_1 {
                 ionInfo: Qnn_MemIonInfo_t { fd },
             },
         };
@@ -251,9 +251,9 @@ impl RegisteredQnnMem {
                 })?;
 
         let mut htp_desc = QnnMemHtp_Descriptor_t {
-            r#type: QNN_HTP_MEM_SHARED_BUFFER,
+            type_: QNN_HTP_MEM_SHARED_BUFFER,
             size: slice.total_size,
-            info: QnnMemHtp_DescriptorUnion_t {
+            __bindgen_anon_1: QnnMemHtp_Descriptor_t__bindgen_ty_1 {
                 sharedBufferConfig: QnnHtpMem_SharedBufferConfig_t {
                     fd: slice.fd,
                     offset: slice.offset,
@@ -272,7 +272,7 @@ impl RegisteredQnnMem {
             },
             dataType: data_type,
             memType: QNN_MEM_TYPE_CUSTOM,
-            info: Qnn_MemDescriptorUnion_t {
+            __bindgen_anon_1: Qnn_MemDescriptor_t__bindgen_ty_1 {
                 customInfo: (&mut htp_desc as *mut QnnMemHtp_Descriptor_t).cast(),
             },
         };

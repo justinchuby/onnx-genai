@@ -14,6 +14,8 @@ on:
       - crates/onnx-runtime-memory/**
       - crates/onnx-runtime-memory-api/**
       - crates/onnx-runtime-dlpack/**
+      - crates/onnx-runtime-qnn-sys/**
+      - crates/onnx-runtime-ep-qnn/**
   push:
     branches:
       - main
@@ -30,6 +32,8 @@ on:
       - crates/onnx-runtime-memory/**
       - crates/onnx-runtime-memory-api/**
       - crates/onnx-runtime-dlpack/**
+      - crates/onnx-runtime-qnn-sys/**
+      - crates/onnx-runtime-ep-qnn/**
   schedule:
     - cron: "17 10 * * 1"
   workflow_dispatch:
@@ -299,3 +303,9 @@ jobs:
             run_miri "onnx-runtime-capi ${filter}" \
               env MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test --locked -p onnx-runtime-capi --test capi "$filter"
           done
+
+          # onnx-runtime-ep-qnn exercises raw Qualcomm QAIRT C vtable FFI, pinned
+          # Qnn_Tensor_t/Qnn_OpConfig_t descriptors, zero-allocation PreparedRawIo,
+          # and cross-session QnnSharedContext binary round-trips via a mock C vtable.
+          run_miri "onnx-runtime-ep-qnn" \
+            cargo +nightly miri test --locked -p onnx-runtime-ep-qnn --lib
