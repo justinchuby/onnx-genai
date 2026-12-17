@@ -23,7 +23,7 @@ The one bandwidth number used is a *floor*, established by measurement: native a
 
 ## 1. The artifact
 
-`crates/onnx-runtime-ep-cpu/benches/ort_matmulnbits_baseline.py::make_session` sets `so.intra_op_num_threads = args.threads` for **every** session, and `run_concurrent` constructs N of them. `--threads 16 --sessions 4` therefore runs **64 spinning ORT threads on 16 physical cores**, while the native EP shares one bounded pool of 16.
+`crates/nxrt-ep-cpu/benches/ort_matmulnbits_baseline.py::make_session` sets `so.intra_op_num_threads = args.threads` for **every** session, and `run_concurrent` constructs N of them. `--threads 16 --sessions 4` therefore runs **64 spinning ORT threads on 16 physical cores**, while the native EP shares one bounded pool of 16.
 
 Single interleaved, load-gated cycle; A/A null control passed at 2.3% and 2.9%. tok/s:
 

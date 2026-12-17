@@ -1,5 +1,5 @@
 ---
-title: onnx-genai Knowledge Base
+title: nxrt Knowledge Base
 aliases:
   - Home
   - Wiki Home
@@ -12,7 +12,7 @@ created: 2026-08-18
 updated: 2026-12-17
 ---
 
-# onnx-genai Knowledge Base
+# nxrt Knowledge Base
 
 理解运行时是如何组织的、一个推理请求如何在其中流转,以及哪些契约让执行、
 内存与插件保持正确。

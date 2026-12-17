@@ -1,7 +1,7 @@
 # Inference-metadata model catalogue
 
 These are **C/design-level, config-only examples** of the canonical serialized ABI:
-`pipeline.workflow`. They parse and pass `onnx_genai_metadata::validate_metadata`, but
+`pipeline.workflow`. They parse and pass `nxrt_metadata::validate_metadata`, but
 their referenced `*.onnx.textproto` graphs are illustrative and are not checked in.
 Accordingly, the catalogue is not numerical, performance, or end-to-end proof.
 
@@ -176,7 +176,7 @@ speculative contract wires the rest generically:
 - `rollback_state` lists every rewound target KV cell; the folded carry has no
   state cell and is recomputed from committed tokens, so it is not rewound.
 
-`crates/onnx-genai-metadata/tests/gemma4_e2b_workflow.rs` resolves both examples
+`crates/nxrt-metadata/tests/gemma4_e2b_workflow.rs` resolves both examples
 and asserts this ownership, the read-only-versus-read-write split on the shared
 groups, the layer-less merged borrow, the folded chained carry (and that it fails
 closed and stays backward-compatible with the `recurrent` form), the identical
@@ -211,8 +211,8 @@ indices); the real per-layer owner set is stated in the YAML comment.
 ## Existing evidence
 
 The separate [Qwen Image Edit evidence record](../evidence/qwen-image-edit-2509/README.md)
-and [`qwen_image_edit_workflow_e2e.rs`](../../../crates/onnx-genai-engine/tests/qwen_image_edit_workflow_e2e.rs)
+and [`qwen_image_edit_workflow_e2e.rs`](../../../crates/nxrt-engine/tests/qwen_image_edit_workflow_e2e.rs)
 are real repository evidence; they do not turn this illustrative catalogue YAML into
 an artifact-backed package. ComfyUI import behavior is documented and tested through
 [`COMFYUI_IMPORT.md`](../../../docs/genai/COMFYUI_IMPORT.md) and the
-`onnx-genai-comfyui-config` crate. No outputs or metrics are claimed here.
+`nxrt-comfyui-config` crate. No outputs or metrics are claimed here.

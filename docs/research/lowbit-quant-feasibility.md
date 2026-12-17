@@ -92,7 +92,7 @@ Note int2 lands at **0.554×**, not 0.5×, because of the bf16-scale floor — s
 
 ## 3. Kernel feasibility (our NVRTC `MatMulNBits` GEMV)
 
-Current kernel (`crates/onnx-runtime-ep-cuda/src/kernels/matmul_nbits.rs`): dispatches **only `bits==4` and `bits==8`** (e.g. `mask = bits==8 ? 255 : (1<<bits)-1` but the surrounding load/unpack is hard-coded to nibble/byte layout). Packed weights load as **128-bit `uint4` vectors**; int4 is a clean nibble unpack; block_size 32; fp32 accumulate; an `accuracy_level=4` **dp4a int8-activation** path already exists (`matmul_nbits_gemv_accuracy4_*`, `__dp4a`).
+Current kernel (`crates/nxrt-ep-cuda/src/kernels/matmul_nbits.rs`): dispatches **only `bits==4` and `bits==8`** (e.g. `mask = bits==8 ? 255 : (1<<bits)-1` but the surrounding load/unpack is hard-coded to nibble/byte layout). Packed weights load as **128-bit `uint4` vectors**; int4 is a clean nibble unpack; block_size 32; fp32 accumulate; an `accuracy_level=4` **dp4a int8-activation** path already exists (`matmul_nbits_gemv_accuracy4_*`, `__dp4a`).
 
 | format | packing at bs=32 | unpack cost | kernel effort |
 |---|---|---|---|
@@ -213,6 +213,6 @@ The largest safe byte cut still matters *only* where the device is bandwidth-bou
 - Baseline 47.25 tok/s: prior merged measurement (#867), `CUDA_VISIBLE_DEVICES=0 ONNX_GENAI_CUDA_GRAPH=1 profile_native --pipeline --ep cuda --backend native --steady --warmups 1 --runs 3 --tokens 128`, capture 1 seg/0 seams.
 - Node count 2568/token, ~8.2 µs/node: prior finding #870 (dispatch-bound).
 - **Bandwidth probe (this task):** throwaway `ONNX_GENAI_WEIGHT_FOLD=D` flag folds the weight-read column of `matmul_nbits_gemv_f16_scales_f16_zp_splitk` (the sole int4 decode GEMV entry that fires for Muse-Glimmer, incl. lm_head; verified via one-shot NVRTC entry logging) so the packed-weight/scale/zp DRAM footprint shrinks to 1/D with loop-trip/instruction/launch/node-count held byte-identical. Measured median (3×128-tok, `ONNX_GENAI_CUDA_GRAPH=1`, `--pipeline`): D=1 → 47.29, D=2 → 47.98, D=4 → 48.62 tok/s. **Probe code was reverted and is NOT shipped.**
-- Kernel bits support: `crates/onnx-runtime-ep-cuda/src/kernels/matmul_nbits.rs` dispatches only `bits∈{4,8}`; `uint4` (128-bit) weight loads; `accuracy_level=4` dp4a int8-activation path present.
+- Kernel bits support: `crates/nxrt-ep-cuda/src/kernels/matmul_nbits.rs` dispatches only `bits∈{4,8}`; `uint4` (128-bit) weight loads; `accuracy_level=4` dp4a int8-activation path present.
 - Tooling: `meta-models-Muse-Glimmer-30B/cuda/int4/config.json` (`OnnxKQuantQuantization bits=4 block_size=32`); only `cuda/int4` exists under the model root; source `meta-models/Muse-Glimmer-30B` (bf16, HF).
 - **All tok/s beyond 47.25 are projections; no accuracy/perplexity numbers were measured — risk flags cite method class only.**

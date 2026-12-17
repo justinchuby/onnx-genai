@@ -1,0 +1,19 @@
+[package]
+name = "nxrt-comfyui-config"
+description = "One-way importer that lowers a ComfyUI API-format workflow JSON into canonical nxrt workflow inference metadata"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["onnx", "comfyui", "diffusion", "metadata", "compat"]
+categories = ["science", "parser-implementations"]
+
+[dependencies]
+nxrt-metadata = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

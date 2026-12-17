@@ -30,4 +30,4 @@ inference, accepted-token accounting, session publication, cancellation,
 allocation admission, HTTP compatibility or a passing Rust implementation.
 Those behaviors need their own actual tests and execution receipts. The
 upstream MIT notice is retained alongside the Rust port in
-`crates/onnx-genai-engine/src/speculative/ngram_map/LICENSE.llama.cpp`.
+`crates/nxrt-engine/src/speculative/ngram_map/LICENSE.llama.cpp`.

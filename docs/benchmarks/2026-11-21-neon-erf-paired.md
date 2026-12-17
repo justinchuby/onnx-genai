@@ -127,7 +127,7 @@ producer; the [patch proof](2026-11-21-neon-erf-paired/patch-proof.json) verifie
 the resulting complete tree against the measured commit.
 
 ```sh
-cargo test -p onnx-runtime-ep-cpu --release --features mlas --lib \
+cargo test -p nxrt-ep-cpu --release --features mlas --lib \
   --no-run --message-format=json-render-diagnostics > /tmp/neon-erf-paired-cargo.jsonl
 python scripts/bench_neon_erf.py run /tmp/fresh-neon-erf-paired \
   --binary /absolute/path/to/release/lib-test-executable \

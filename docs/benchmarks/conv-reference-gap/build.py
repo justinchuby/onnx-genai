@@ -4,7 +4,7 @@ root=Path('/tmp/nxrt-qmoe-workspace');out=Path('/tmp/nxrt-conv-gap-study');out.m
 sha=lambda b:hashlib.sha256(b).hexdigest()
 paths=['crates/onnx-runtime-ep-cpu/'+p for p in ['src/kernels/conv_ref.rs','src/kernels/conv.rs','src/kernels/matmul.rs','src/backend_ab.rs','src/kernels/mod.rs','Cargo.toml']]+['Cargo.toml','Cargo.lock']
 source={p:sha((root/p).read_bytes()) for p in paths};probe=Path('/tmp/nxrt-conv-gap-probe.rs').read_bytes();example=root/'crates/onnx-runtime-ep-cpu/examples/nxrt_conv_gap.rs';assert not example.exists()
-ort='/Users/justinc/Documents/GitHub/onnx-genai/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt'
+ort='/Users/justinc/Documents/GitHub/nxrt/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt'
 env=os.environ|{'ORT_ROOT':ort,'ONNX_GENAI_ORT_LIB':ort+'/lib/libonnxruntime.1.32.0.dylib','NXRT_ORT_LIB_DIR':ort+'/lib','CARGO_INCREMENTAL':'0','CARGO_BUILD_JOBS':'1','CARGO_TARGET_DIR':'/tmp/nxrt-erf-nan-target','RAYON_NUM_THREADS':'1','ONNX_GENAI_MLAS_THREADPOOL_THREADS':'1','VECLIB_MAXIMUM_THREADS':'1'}
 env['PATH']='/opt/homebrew/Caskroom/miniconda/base/bin:'+env['PATH']
 for k in ['NXRT_CPU_GEMM_BACKEND','NXRT_CPU_DISPATCH_LEDGER','ONNX_GENAI_PROFILE_OPS']:env.pop(k,None)

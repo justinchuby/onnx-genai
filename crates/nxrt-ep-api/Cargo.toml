@@ -1,0 +1,44 @@
+[package]
+name = "nxrt-ep-api"
+description = "Execution Provider API for the ORT 2.0 runtime: ExecutionProvider and Kernel traits, OpRegistry, and the ORT graph ABI bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["onnx", "execution-provider", "kernel", "inference", "runtime"]
+categories = ["science", "hardware-support"]
+
+[features]
+default = ["ort-bridge"]
+# Enables the inbound ORT plugin EP C ABI bridge (`abi::*`), dynamic loading
+# (`libloading`), and `nxrt_ort_sys` wire types. Pure-Rust EP crates
+# (`nxrt-ep-cpu`, `nxrt-ep-cuda`, `nxrt-eager`) can
+# disable default features to avoid pulling ORT C ABI bindings.
+ort-bridge = ["dep:libloading", "dep:nxrt-ort-sys"]
+staged-kv-tail-test-probe = []
+
+[dependencies]
+getrandom = "0.3"
+nxrt-cost-model = { workspace = true }
+nxrt-memory-api = { workspace = true }
+nxrt-memory-governor = { workspace = true }
+libloading = { workspace = true, optional = true }
+nxrt-ort-sys = { workspace = true, optional = true }
+nxrt-ir = { workspace = true }
+nxrt-tracer = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+
+[[example]]
+name = "query_plugin_claims"
+required-features = ["ort-bridge"]
+
+[[test]]
+name = "plugin_wheel_roots"
+required-features = ["ort-bridge"]
+
+[dev-dependencies]
+nxrt-loader = { workspace = true }
+
+[lints]
+workspace = true

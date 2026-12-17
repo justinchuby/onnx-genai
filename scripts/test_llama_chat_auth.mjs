@@ -13,7 +13,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
 const { chromium } = await import(process.argv[2] ? pathToFileURL(process.argv[2]).href : 'playwright');
-const binary = resolve(process.argv[3] ?? 'target/debug/onnx-genai');
+const binary = resolve(process.argv[3] ?? 'target/debug/nxrt');
 await access(binary, constants.X_OK);
 const reservation = createServer();
 await new Promise(resolve => reservation.listen(0, '127.0.0.1', resolve));

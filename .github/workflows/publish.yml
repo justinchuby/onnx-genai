@@ -18,8 +18,8 @@ on:
         required: false
         type: boolean
         default: false
-      publish_genai_server:
-        description: Publish the independent onnx-genai-server CLI/server sdist and wheels to PyPI
+      publish_nxrt_server:
+        description: Publish the independent nxrt-server CLI/server sdist and wheels to PyPI
         required: false
         type: boolean
         default: false
@@ -76,7 +76,7 @@ jobs:
 
             # crates.io returns 403 without a User-Agent, so the guard MUST send one.
             curl --fail --silent --show-error \
-              -H "User-Agent: onnx-genai-publish (github-actions; justinchuby/onnx-genai)" \
+              -H "User-Agent: nxrt-publish (github-actions; justinchuby/nxrt)" \
               "https://crates.io/api/v1/crates/$crate/$version" >/dev/null 2>&1
           }
 
@@ -168,61 +168,61 @@ jobs:
           # follows them. The CUDA version guard must precede the tracer and CUDA
           # consumers; the loader, optimizer, session and ep-api depend on the
           # tracer; and ep-api needs the ORT ABI bindings.
-          publish_crate onnx-runtime-cuda-version-guard
-          publish_crate onnx-runtime-tracer
-          publish_crate onnx-genai-runtime-config
-          publish_crate onnx-runtime-ort-sys
-          publish_crate onnx-runtime-einsum-conformance
-          publish_crate onnx-runtime-ir
-          publish_crate onnx-runtime-cost-model
+          publish_crate nxrt-cuda-version-guard
+          publish_crate nxrt-tracer
+          publish_crate nxrt-runtime-config
+          publish_crate nxrt-ort-sys
+          publish_crate nxrt-einsum-conformance
+          publish_crate nxrt-ir
+          publish_crate nxrt-cost-model
           publish_crate onnx-model-package
-          publish_crate onnx-runtime-shape-inference
-          publish_crate onnx-runtime-cpuinfo
-          publish_crate onnx-runtime-memory-api
-          publish_crate onnx-runtime-loader
+          publish_crate nxrt-shape-inference
+          publish_crate nxrt-cpuinfo
+          publish_crate nxrt-memory-api
+          publish_crate nxrt-loader
           publish_crate onnx-std
-          publish_crate onnx-runtime-optimizer
-          publish_crate onnx-runtime-memory-governor
-          publish_crate onnx-runtime-virtual-memory
-          publish_crate onnx-runtime-memory
-          publish_crate onnx-runtime-ep-api
-          publish_crate onnx-runtime-ep-nxrt-ops
-          publish_crate onnx-runtime-quantization
-          publish_crate onnx-runtime-hostmon
-          publish_crate onnx-runtime-operator-selection
-          publish_crate onnx-runtime-ep-cpu
-          publish_crate onnx-runtime-eager
-          publish_crate onnx-runtime-cuda-memory
-          publish_crate onnx-genai-metadata
-          publish_crate onnx-genai-symphonia-mkv
-          publish_crate onnx-genai-symphonia-isomp4
-          publish_crate onnx-genai-symphonia-ogg
-          publish_crate onnx-genai-preprocess
-          publish_crate onnx-genai-router
-          publish_crate onnx-genai-comfyui-config
-          publish_crate onnx-genai-kv
-          publish_crate onnx-runtime-protocol-trace
-          publish_crate onnx-genai-scheduler
-          publish_crate onnx-genai-regex-automata
-          publish_crate onnx-genai-fancy-regex
-          publish_crate onnx-genai-tokenizers
-          publish_crate onnx-genai-minijinja
-          publish_crate onnx-genai-minijinja-contrib
-          publish_crate onnx-genai-toktrie-hf-tokenizers
-          publish_crate onnx-genai-llguidance
-          publish_crate onnx-genai-model-io
-          publish_crate onnx-runtime-paged-attention-conformance
-          publish_crate onnx-runtime-ep-cuda
-          publish_crate onnx-runtime-qnn-sys
-          publish_crate onnx-runtime-session
-          publish_crate onnx-runtime-ep-qnn
+          publish_crate nxrt-optimizer
+          publish_crate nxrt-memory-governor
+          publish_crate nxrt-virtual-memory
+          publish_crate nxrt-memory
+          publish_crate nxrt-ep-api
+          publish_crate nxrt-ep-ops
+          publish_crate nxrt-quantization
+          publish_crate nxrt-hostmon
+          publish_crate nxrt-operator-selection
+          publish_crate nxrt-ep-cpu
+          publish_crate nxrt-eager
+          publish_crate nxrt-cuda-memory
+          publish_crate nxrt-metadata
+          publish_crate nxrt-symphonia-mkv
+          publish_crate nxrt-symphonia-isomp4
+          publish_crate nxrt-symphonia-ogg
+          publish_crate nxrt-preprocess
+          publish_crate nxrt-router
+          publish_crate nxrt-comfyui-config
+          publish_crate nxrt-kv
+          publish_crate nxrt-protocol-trace
+          publish_crate nxrt-scheduler
+          publish_crate nxrt-regex-automata
+          publish_crate nxrt-fancy-regex
+          publish_crate nxrt-tokenizers
+          publish_crate nxrt-minijinja
+          publish_crate nxrt-minijinja-contrib
+          publish_crate nxrt-toktrie-hf-tokenizers
+          publish_crate nxrt-llguidance
+          publish_crate nxrt-model-io
+          publish_crate nxrt-paged-attention-conformance
+          publish_crate nxrt-ep-cuda
+          publish_crate nxrt-qnn-sys
+          publish_crate nxrt-session
+          publish_crate nxrt-ep-qnn
           publish_crate onnx-torch-importer
-          publish_crate onnx-runtime-capi
-          publish_crate onnx-genai-mobius
-          publish_crate onnx-genai-ort
-          publish_crate onnx-genai-engine
-          publish_crate onnx-genai
-          publish_crate onnx-genai-server
+          publish_crate nxrt-capi
+          publish_crate nxrt-mobius
+          publish_crate nxrt-ort
+          publish_crate nxrt-engine
+          publish_crate nxrt
+          publish_crate nxrt-server
 
 
   publish-pypi-sdist:
@@ -251,7 +251,7 @@ jobs:
       - name: Install maturin
         run: pip install maturin
       - name: Build nxrt source distribution
-        run: maturin sdist --manifest-path crates/onnx-runtime-python/Cargo.toml --out dist
+        run: maturin sdist --manifest-path crates/nxrt-python/Cargo.toml --out dist
       - name: Publish nxrt source distribution to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
@@ -312,19 +312,19 @@ jobs:
       - name: Build and smoke-test nxrt CPU wheel
         uses: pypa/cibuildwheel@v4.3.5
         with:
-          package-dir: crates/onnx-runtime-python
+          package-dir: crates/nxrt-python
           output-dir: wheelhouse
       - name: Check wheel notices and corresponding reader source
         run: |
-          python crates/onnx-genai-symphonia-mkv/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-symphonia-isomp4/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-symphonia-ogg/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-fancy-regex/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-regex-automata/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-toktrie-hf-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-minijinja/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-minijinja-contrib/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-symphonia-mkv/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-symphonia-isomp4/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-symphonia-ogg/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-fancy-regex/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-regex-automata/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-toktrie-hf-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-minijinja/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-minijinja-contrib/verify_distribution.py --source-root . --directory wheelhouse
 
       - name: Upload nxrt CPU wheel
         uses: actions/upload-artifact@v7
@@ -357,8 +357,8 @@ jobs:
           skip-existing: true
 
   publish-genai-server-sdist:
-    name: Publish onnx-genai-server sdist to PyPI
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_genai_server)
+    name: Publish nxrt-server sdist to PyPI
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_nxrt_server)
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -381,20 +381,20 @@ jobs:
           rustup default stable
       - name: Install maturin
         run: pip install maturin
-      - name: Build onnx-genai-server source distribution
-        run: maturin sdist --manifest-path crates/onnx-genai-cli/Cargo.toml --out dist
+      - name: Build nxrt-server source distribution
+        run: maturin sdist --manifest-path crates/nxrt-cli/Cargo.toml --out dist
       - name: Check server source distribution notices and corresponding reader source
         run: |
-          python crates/onnx-genai-symphonia-mkv/verify_distribution.py --source-root . --directory dist
-          python crates/onnx-genai-symphonia-isomp4/verify_distribution.py --source-root . --directory dist
-          python crates/onnx-genai-symphonia-ogg/verify_distribution.py --source-root . --directory dist
-          python crates/onnx-genai-fancy-regex/verify_distribution.py --source-root . --directory dist
-          python crates/onnx-genai-regex-automata/verify_distribution.py --source-root . --directory dist
-          python crates/onnx-genai-tokenizers/verify_distribution.py --source-root . --directory dist
-          python crates/onnx-genai-toktrie-hf-tokenizers/verify_distribution.py --source-root . --directory dist
-          python crates/onnx-genai-minijinja/verify_distribution.py --source-root . --directory dist
-          python crates/onnx-genai-minijinja-contrib/verify_distribution.py --source-root . --directory dist
-      - name: Publish onnx-genai-server source distribution to PyPI
+          python crates/nxrt-symphonia-mkv/verify_distribution.py --source-root . --directory dist
+          python crates/nxrt-symphonia-isomp4/verify_distribution.py --source-root . --directory dist
+          python crates/nxrt-symphonia-ogg/verify_distribution.py --source-root . --directory dist
+          python crates/nxrt-fancy-regex/verify_distribution.py --source-root . --directory dist
+          python crates/nxrt-regex-automata/verify_distribution.py --source-root . --directory dist
+          python crates/nxrt-tokenizers/verify_distribution.py --source-root . --directory dist
+          python crates/nxrt-toktrie-hf-tokenizers/verify_distribution.py --source-root . --directory dist
+          python crates/nxrt-minijinja/verify_distribution.py --source-root . --directory dist
+          python crates/nxrt-minijinja-contrib/verify_distribution.py --source-root . --directory dist
+      - name: Publish nxrt-server source distribution to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist
@@ -406,8 +406,8 @@ jobs:
   # explicit reference execution; its runtime is an optional `[ort-cuda]` extra.
   # Native acceptance runs without ORT on every platform.
   build-genai-server-wheels:
-    name: Build onnx-genai-server (${{ matrix.platform.name }})
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_genai_server)
+    name: Build nxrt-server (${{ matrix.platform.name }})
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_nxrt_server)
     strategy:
       fail-fast: false
       matrix:
@@ -459,7 +459,7 @@ jobs:
 
       # maturin's CLI --features REPLACES pyproject [tool.maturin] features, so
       # when we add `ort-cuda` we must re-add every feature needed to build
-      # the pyo3 module. onnx-genai-server (CLI) has optional pyo3 behind the
+      # the pyo3 module. nxrt-server (CLI) has optional pyo3 behind the
       # `python` feature; preserve the complete abi3 extension feature list when
       # adding `ort-cuda`. macOS uses the pyproject feature list directly.
       - name: Select build features
@@ -474,25 +474,25 @@ jobs:
           fi
 
       - name: Check Native CLI optional-library discovery
-        run: python -m unittest discover -s crates/onnx-genai-cli/tests -p 'test_python_*.py' -v
+        run: python -m unittest discover -s crates/nxrt-cli/tests -p 'test_python_*.py' -v
 
       - name: Build and smoke-test wheel
         uses: pypa/cibuildwheel@v4.3.5
         with:
-          package-dir: crates/onnx-genai-cli
+          package-dir: crates/nxrt-cli
           output-dir: wheelhouse
 
       - name: Check wheel notices and corresponding reader source
         run: |
-          python crates/onnx-genai-symphonia-mkv/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-symphonia-isomp4/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-symphonia-ogg/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-fancy-regex/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-regex-automata/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-toktrie-hf-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-minijinja/verify_distribution.py --source-root . --directory wheelhouse
-          python crates/onnx-genai-minijinja-contrib/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-symphonia-mkv/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-symphonia-isomp4/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-symphonia-ogg/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-fancy-regex/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-regex-automata/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-toktrie-hf-tokenizers/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-minijinja/verify_distribution.py --source-root . --directory wheelhouse
+          python crates/nxrt-minijinja-contrib/verify_distribution.py --source-root . --directory wheelhouse
 
       - name: Upload wheel
         uses: actions/upload-artifact@v7
@@ -502,8 +502,8 @@ jobs:
           if-no-files-found: error
 
   publish-genai-server-wheels:
-    name: Publish onnx-genai-server wheels to PyPI
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_genai_server)
+    name: Publish nxrt-server wheels to PyPI
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_nxrt_server)
     needs: [build-genai-server-wheels]
     runs-on: ubuntu-latest
     environment: pypi
@@ -512,14 +512,14 @@ jobs:
       id-token: write
 
     steps:
-      - name: Download onnx-genai-server wheels
+      - name: Download nxrt-server wheels
         uses: actions/download-artifact@v8
         with:
           pattern: onnx-genai-server-wheels-*
           path: dist
           merge-multiple: true
 
-      - name: Publish onnx-genai-server wheels to PyPI
+      - name: Publish nxrt-server wheels to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist

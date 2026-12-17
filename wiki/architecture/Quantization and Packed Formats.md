@@ -19,19 +19,19 @@ updated: 2026-12-16
 # Quantization and Packed Formats
 
 > [!summary] 本文回答的问题
-> `onnx-genai` 如何在 ONNX IR、共享解码库与各执行提供者（EP）之间表示、校验并高效执行
+> `nxrt` 如何在 ONNX IR、共享解码库与各执行提供者（EP）之间表示、校验并高效执行
 > GGUF 打包块量化、`MatMulNBits` 与 `QLinearMatMul`？
 
 大语言模型与多模态模型在推理期几乎总是受限于权重显存容量与访存带宽。
-`onnx-genai` 将量化拆分为三个正交层次：**打包存储格式契约**（`onnx-runtime-ir`）、
-**跨后端共享的参考解码与码本**（`onnx-runtime-quantization`），以及**由内存治理驱动的
-EP 融合算子与派生缓存**（`onnx-runtime-ep-cpu` / `onnx-runtime-ep-cuda` / Drift）。
+`nxrt` 将量化拆分为三个正交层次：**打包存储格式契约**（`nxrt-ir`）、
+**跨后端共享的参考解码与码本**（`nxrt-quantization`），以及**由内存治理驱动的
+EP 融合算子与派生缓存**（`nxrt-ep-cpu` / `nxrt-ep-cuda` / Drift）。
 
 ```mermaid
 flowchart LR
-    IR["onnx-runtime-ir<br/>dequantize_packed::Format (28 profiles)<br/>packed_arithmetic::ActivationArithmetic"]
-    Q["onnx-runtime-quantization<br/>IQ 码本 + GGUF 块解码器<br/>(gguf_blocks / q8_0)"]
-    OPT["onnx-runtime-optimizer / EP Passes<br/>AffineMatMulFusion → BlockQuantizedMatMul<br/>PackedMatMulFusion → TransposedHalfMatMul<br/>Grouped projection → PackedGroupedMatMul"]
+    IR["nxrt-ir<br/>dequantize_packed::Format (28 profiles)<br/>packed_arithmetic::ActivationArithmetic"]
+    Q["nxrt-quantization<br/>IQ 码本 + GGUF 块解码器<br/>(gguf_blocks / q8_0)"]
+    OPT["nxrt-optimizer / EP Passes<br/>AffineMatMulFusion → BlockQuantizedMatMul<br/>PackedMatMulFusion → TransposedHalfMatMul<br/>Grouped projection → PackedGroupedMatMul"]
     CPU["CPU EP<br/>MatMulNBits / QLinearMatMul / BlockQuantizedMatMul<br/>HalfWeightMatMul / PackedGroupedMatMul"]
     GPU["CUDA & Drift EP<br/>打包权重直读融合核"]
 
@@ -45,7 +45,7 @@ flowchart LR
 
 ## 1. `DequantizePacked-29`：28 种打包格式契约
 
-在 `crates/onnx-runtime-ir/src/dequantize_packed.rs` 中，`Format` 枚举以 GGML
+在 `crates/nxrt-ir/src/dequantize_packed.rs` 中，`Format` 枚举以 GGML
 张量 ID 为底层判别值（`#[repr(u8)]`），统一描述 28 种固定块打包布局（每块包含固定
 解码元素数 `width` 与压缩字节数 `bytes`），每个 profile 字符串均以 `gguf:` 为前缀：
 
@@ -64,13 +64,13 @@ flowchart LR
   打包字节数与逻辑元素数；
 - **放置期静态校验（`validate_claim`）**：在已知静态形状/类型时提前校验输入为 1-D
   `Uint8` 且字节数精确匹配，并拒绝未被融合的非 `float32` 激活算术声明；
-- **执行期张量校验（如 `crates/onnx-runtime-ep-cpu/src/kernels/dequantize_packed.rs`）**：
+- **执行期张量校验（如 `crates/nxrt-ep-cpu/src/kernels/dequantize_packed.rs`）**：
   对实际绑定的输入/输出张量执行最终存储、对齐与主机可访问性检查。
 
 ## 2. 激活算术与存储格式解耦（`ActivationArithmetic`）
 
 打包权重**存储格式**（例如 `gguf:q4_k`）与**激活计算算术**是两个独立维度，
-由 `crates/onnx-runtime-ir/src/packed_arithmetic.rs` 中的 `ActivationArithmetic`
+由 `crates/nxrt-ir/src/packed_arithmetic.rs` 中的 `ActivationArithmetic`
 显式声明：
 
 - `float32`（`block_layout_version = 1`，默认）：反量化为浮点后执行浮点乘加；
@@ -84,9 +84,9 @@ flowchart LR
 > 2. 独立的 `DequantizePacked` 节点没有激活操作数，若其声明了非 `float32` 算术却未被
 >    融合进支持该模式的打包投影算子，`validate_claim` 会直接报错拒绝。
 
-## 3. 共享解码与码本层（`onnx-runtime-quantization`）
+## 3. 共享解码与码本层（`nxrt-quantization`）
 
-`crates/onnx-runtime-quantization` 集中维护所有跨 EP 共用的量化数学原语：
+`crates/nxrt-quantization` 集中维护所有跨 EP 共用的量化数学原语：
 
 - **经审计的 IQ 码本**：`IQ1S_GRID`、`IQ4_NL_CODEBOOK` 等常量表逐字节对齐
   `llama.cpp` 上游定义（并保留 `GGML_LICENSE`），供 CPU 与 GPU 解码器共享；
@@ -100,7 +100,7 @@ flowchart LR
 
 CPU EP 按算子语义与输入形态分别提供四条零拷贝 / 内存受控的执行路径：
 
-1. **`MatMulNBits`**（`crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits.rs`）：
+1. **`MatMulNBits`**（`crates/nxrt-ep-cpu/src/kernels/matmul_nbits.rs`）：
    - `accuracy_level = 0`（精确 f32 激活）：当无 `g_idx` 且操作数满足可借用连续约束
      （`BorrowedInt4::new`）时，4-bit 对称与非对称权重均走零拷贝 `borrowed_affine_int4_matmul`
      在线解码路径，**不建立**常驻 f32 膨胀缓存；`x86_64` 在足够多行时切换到融合反量化
@@ -113,18 +113,18 @@ CPU EP 按算子语义与输入形态分别提供四条零拷贝 / 内存受控�
      `EpError::Memory`；而稠密 f32 回退路径（`load_dense_weight`）被拒绝时，可无缝退回
      按块解码的 `decoder_workspace`，并借助 `OutputSlot` 保证任何 `g_idx` 校验或内存
      准入失败都不会污染调用方输出缓冲区。
-2. **`QLinearMatMul`**（`crates/onnx-runtime-ep-cpu/src/kernels/qlinear_matmul.rs`）：
+2. **`QLinearMatMul`**（`crates/nxrt-ep-cpu/src/kernels/qlinear_matmul.rs`）：
    - 以 `qgemm_native` 整数微核累加到 `i32`，再通过 `requantize_typed_rows` 保持
      `a_scale * b_scale / y_scale` 的精确结合顺序与 ties-to-even 舍入；
    - 输出直接写入 `&mut [MaybeUninit<u8>]`，既支持连续输出的零拷贝直写，也消除
      非连续 staging 工作区的冗余零填充。
 3. **融合打包与半精度投影**（`BlockQuantizedMatMul` / `TransposedHalfMatMul` / `PackedMatMul`）：
-   - `AffineMatMulFusion`（`crates/onnx-runtime-optimizer/src/quantized_matmul.rs`）将
+   - `AffineMatMulFusion`（`crates/nxrt-optimizer/src/quantized_matmul.rs`）将
      符合条件的 GGUF 反量化投影融合为 `BlockQuantizedMatMul`；
    - CPU EP 的 `PackedMatMulFusion` 识别转置 RHS 或 `Gemm(transB=1)` 上把 F16/BF16
      权重加宽为 F32 的模式，发射图算子 `TransposedHalfMatMul`（由 `packed_matmul.rs`
      中的 `HalfWeightMatMul` kernel 执行，跳过整张 f32 权重的物化）。
-4. **`PackedGroupedMatMul`**（`crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/packed.rs`）：
+4. **`PackedGroupedMatMul`**（`crates/nxrt-ep-cpu/src/kernels/grouped_matmul/packed.rs`）：
    - 替换路由 MoE 中的分组专家投影子图，支持跨步/反转的激活与路由索引输入，通过
      保守包围区间检查 `view_may_overlap_output` 判定是否需要 staging，并在多 token
      命中重复专家时按专家聚类执行以提升权重 L1/L2 复用。
@@ -139,12 +139,12 @@ CPU EP 按算子语义与输入形态分别提供四条零拷贝 / 内存受控�
 
 ## 形式化来源
 
-- [`crates/onnx-runtime-ir/src/dequantize_packed.rs`](../../crates/onnx-runtime-ir/src/dequantize_packed.rs)
-- [`crates/onnx-runtime-ir/src/packed_arithmetic.rs`](../../crates/onnx-runtime-ir/src/packed_arithmetic.rs)
-- [`crates/onnx-runtime-quantization/src/gguf_blocks.rs`](../../crates/onnx-runtime-quantization/src/gguf_blocks.rs)
-- [`crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits.rs`](../../crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits.rs)
-- [`crates/onnx-runtime-ep-cpu/src/kernels/qlinear_matmul.rs`](../../crates/onnx-runtime-ep-cpu/src/kernels/qlinear_matmul.rs)
-- [`crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/packed.rs`](../../crates/onnx-runtime-ep-cpu/src/kernels/grouped_matmul/packed.rs)
+- [`crates/nxrt-ir/src/dequantize_packed.rs`](../../crates/nxrt-ir/src/dequantize_packed.rs)
+- [`crates/nxrt-ir/src/packed_arithmetic.rs`](../../crates/nxrt-ir/src/packed_arithmetic.rs)
+- [`crates/nxrt-quantization/src/gguf_blocks.rs`](../../crates/nxrt-quantization/src/gguf_blocks.rs)
+- [`crates/nxrt-ep-cpu/src/kernels/matmul_nbits.rs`](../../crates/nxrt-ep-cpu/src/kernels/matmul_nbits.rs)
+- [`crates/nxrt-ep-cpu/src/kernels/qlinear_matmul.rs`](../../crates/nxrt-ep-cpu/src/kernels/qlinear_matmul.rs)
+- [`crates/nxrt-ep-cpu/src/kernels/grouped_matmul/packed.rs`](../../crates/nxrt-ep-cpu/src/kernels/grouped_matmul/packed.rs)
 
 ## 相关笔记
 

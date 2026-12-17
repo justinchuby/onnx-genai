@@ -232,7 +232,7 @@ Subsequent nodes read returned payloads directly. Mutable output construction
 rejects an immutable prior result. At the last reader, vectors return to the
 existing pool, returned owners release through their original allocator, and
 ORT retains responsibility for scratch. Fixed-shape outputs write directly into
-ORT-allocated output tensors (`crates/onnx-runtime-ep-plugin/src/compute.rs`);
+ORT-allocated output tensors (`crates/nxrt-ep-plugin/src/compute.rs`);
 only kernel-sized outputs whose shape the kernel computes at run time require a
 materialization copy into caller-owned output storage. This removes the
 intermediate Tensor-to-Vec copy, not all dynamic-shape output transport.

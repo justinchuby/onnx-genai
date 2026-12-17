@@ -75,8 +75,8 @@ Decoder-only 模型会掩掉位置 `i` 对任何 `> i` 位置的 attention。把
 
 `GroupQueryAttention` 用**把容量和长度分开**绕过了这件事:`past_key` / `past_value`
 在整个生成期间都按**物理容量**绑定,真实有效位置数由另一个输入 `seqlens_k` 携带。
-这个事实在 `onnx-runtime-session` 里是写死的 ——
-`crates/onnx-runtime-session/src/executor/geometry.rs` 里的
+这个事实在 `nxrt-session` 里是写死的 ——
+`crates/nxrt-session/src/executor/geometry.rs` 里的
 `kernel_input_uses_physical_capacity` 对 GQA 的 input 3 和 4 返回 `true`。
 
 这条的实际后果值得说白:
@@ -105,7 +105,7 @@ runtime_configurable:
 ```
 
 在本仓库里,`NativeDecodeSession::set_prefill_chunk_size` 读取它,
-`decode_argmax`(`crates/onnx-genai-engine/src/native_decode/backend.rs`)在 prompt
+`decode_argmax`(`crates/nxrt-engine/src/native_decode/backend.rs`)在 prompt
 长于一块时用 `token_ids.chunks(chunk)` 切开。
 
 ## 三、分块留下的窟窿
@@ -118,7 +118,7 @@ runtime_configurable:
 余数是"prompt 长度对块宽取模",也就是说,**基本上每个请求一个新数字**。
 
 这件事之所以要命,是因为 kernel cache 是按**节点 + 输入形状**做 key 的
-(`crates/onnx-runtime-session/src/executor/kernel_cache.rs` 里的 `KernelKey`)。
+(`crates/nxrt-session/src/executor/kernel_cache.rs` 里的 `KernelKey`)。
 一个没人跑过的查询宽度,会在图里**每一个节点**上 miss;对 30B decoder 来说,
 就是每个请求重新编译约 890 个 kernel,永远如此。更糟的是,每个编译出来的 kernel
 自己持有 device scratch,所以这个 cache 同时也是**资源治理器完全看不见的显存** ——
@@ -146,7 +146,7 @@ Cache 本身有自我约束:每个节点只保留最近的若干个 variant,其�
 序列长度,而是按固定容量跑,把真实长度放在旁边带着。Prefill 完全可以照做:
 **按取整后的宽度跑,把真实行数放在旁边带着。**
 
-`prefill_query_width`(在 `crates/onnx-genai-engine/src/native_decode/cuda_policy.rs`)
+`prefill_query_width`(在 `crates/nxrt-engine/src/native_decode/cuda_policy.rs`)
 把一次前向的行数向上取整到块宽以下的三个等距档位 —— 块宽 512 时是
 `{171, 342, 512}`。多出来的行用重复最后一个真实 token 填满,任何随请求送进来的
 per-token 端口(`inputs_embeds`,以及其他形如 `[1, rows, …]` 的张量)按同样方式加宽。

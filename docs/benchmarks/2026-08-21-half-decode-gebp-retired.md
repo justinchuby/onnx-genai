@@ -3,7 +3,7 @@
 **Date:** 2026-08-21
 **Host:** AMD EPYC 9V74, 32 vCPU (16 AVX2 cores x 2 SMT), AVX2 + FMA + F16C, no
 AVX-512/VNNI. L1d 512 KiB, L2 16 MiB, L3 64 MiB, 75.8 GB/s DRAM. Shared.
-**Harness:** `crates/onnx-runtime-ep-cpu/benches/half_decode_gemv_ab.rs` -- the
+**Harness:** `crates/nxrt-ep-cpu/benches/half_decode_gemv_ab.rs` -- the
 production A/B, which drives `ExecutionProvider::get_kernel` +
 `Kernel::execute`, so the dispatch decision and the output narrowing are inside
 the measurement. Arms are selected by environment out of one build
@@ -194,7 +194,7 @@ GEBP that skips packing `B` **is** the GEMV.
 ```bash
 for arm in ONNX_GENAI_CPU_MM_HALF_GEBP=0 ONNX_GENAI_CPU_MM_HALF_GEMV=0; do
   env $arm RAYON_NUM_THREADS=8 PROBE_SHAPE=full \
-    cargo bench -p onnx-runtime-ep-cpu --bench half_decode_gemv_ab
+    cargo bench -p nxrt-ep-cpu --bench half_decode_gemv_ab
 done
 ```
 

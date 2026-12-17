@@ -1,7 +1,7 @@
 //! Lowering for convolution and normalization ATen ops
 //! (ported from `torch-onnx/_torchlib/ops/normalization.py` and `nn.py`).
 
-use onnx_runtime_ir::{Attribute, DataType, ValueId};
+use nxrt_ir::{Attribute, DataType, ValueId};
 
 use super::{DispatchOutcome, LoweringCtx};
 use crate::builder::default_eps_for_dtype;

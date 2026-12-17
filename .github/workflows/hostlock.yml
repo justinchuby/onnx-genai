@@ -97,7 +97,7 @@ on:
       # Second root read by the conformance check: the acc0 harnesses. Same
       # argument, and the file that will most likely need it is one that does
       # not exist yet.
-      - "crates/onnx-runtime-ep-cpu/benches/**"
+      - "crates/nxrt-ep-cpu/benches/**"
       - ".github/workflows/hostlock.yml"
   push:
     branches:
@@ -117,7 +117,7 @@ on:
       # Second root read by the conformance check: the acc0 harnesses. Same
       # argument, and the file that will most likely need it is one that does
       # not exist yet.
-      - "crates/onnx-runtime-ep-cpu/benches/**"
+      - "crates/nxrt-ep-cpu/benches/**"
       - ".github/workflows/hostlock.yml"
 
 permissions:
@@ -162,7 +162,7 @@ jobs:
       # #2043 audit found one driver of fourteen taking the lock. This step
       # makes every file in `scripts/ort_ab/` declare what it is, and fails
       # when a driver neither gates nor records why not. It also reads
-      # `crates/onnx-runtime-ep-cpu/benches/` by behaviour -- a file there
+      # `crates/nxrt-ep-cpu/benches/` by behaviour -- a file there
       # that starts a benchmark, directly or through a helper it imports,
       # must hold the lock or carry a recorded gap.
       - name: Driver gate conformance
@@ -195,7 +195,7 @@ jobs:
         run: |
           set -euo pipefail
           found=0
-          for f in crates/onnx-runtime-ep-cpu/benches/*.py scripts/ort_ab/*.py; do
+          for f in crates/nxrt-ep-cpu/benches/*.py scripts/ort_ab/*.py; do
             [ -f "$f" ] || continue
             grep -qE 'add_argument\(["'"'"']--self-test' "$f" || continue
             echo "== $f --self-test"
@@ -204,7 +204,7 @@ jobs:
           done
           if [ "$found" -eq 0 ]; then
             echo "::error::ran 0 harness self-tests: no file under \
-          'crates/onnx-runtime-ep-cpu/benches' or 'scripts/ort_ab' both existed \
+          'crates/nxrt-ep-cpu/benches' or 'scripts/ort_ab' both existed \
           and matched the --self-test grep, so this step exercised nothing and \
           its success would prove nothing."
             exit 1

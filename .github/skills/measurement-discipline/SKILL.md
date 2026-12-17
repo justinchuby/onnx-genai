@@ -209,7 +209,7 @@ one sees:
 |---|---|---|---|
 | **lock** | does anybody *claim* this box? | `scripts/hostlock.sh` | anyone outside the protocol |
 | **gate** | is anything *runnable* right now? | `hostlock.sh --gate N` | anything that starts after you do |
-| **foreign CPU** | is anyone on **your cores specifically**? | `onnx-runtime-hostmon` | nothing on this list, which is why it is last |
+| **foreign CPU** | is anyone on **your cores specifically**? | `nxrt-hostmon` | nothing on this list, which is why it is last |
 
 The third is the one that survives a bounded, well-behaved co-tenant — the
 case that defeats runnable-count-as-admission-test outright. A deliberately
@@ -219,7 +219,7 @@ number is not whether the host is busy but whether the busy part overlaps the
 cores you were confined to, and that is a different question from both of the
 others.
 
-`onnx-runtime-hostmon` (`crates/onnx-runtime-hostmon`) answers it by reading
+`nxrt-hostmon` (`crates/nxrt-hostmon`) answers it by reading
 `/proc/stat` for the CPUs in the process's own `Cpus_allowed_list` and
 subtracting the process's own time. Two things about it are worth knowing
 before you cite a column it produced:

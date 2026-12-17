@@ -57,15 +57,15 @@ fi
 printf 'BUILD_COMMIT,%s\n' "$(git rev-parse HEAD)"
 printf 'BUILD_TREE,%s\n' "$(git rev-parse 'HEAD^{tree}')"
 printf 'BUILD_BRANCH,%s\n' "$(git symbolic-ref --short -q HEAD || printf detached)"
-printf 'BUILD_PATH,package=onnx-runtime-ep-cuda,manifest=%s,test=crates/onnx-runtime-ep-cuda/tests/einsum_gpu.rs,features=cuda|gpu-tests\n' \
-    "$ROOT/crates/onnx-runtime-ep-cuda/Cargo.toml"
-cargo tree -q -p onnx-runtime-ep-cuda --features cuda,gpu-tests --depth 0
+printf 'BUILD_PATH,package=nxrt-ep-cuda,manifest=%s,test=crates/nxrt-ep-cuda/tests/einsum_gpu.rs,features=cuda|gpu-tests\n' \
+    "$ROOT/crates/nxrt-ep-cuda/Cargo.toml"
+cargo tree -q -p nxrt-ep-cuda --features cuda,gpu-tests --depth 0
 nvidia-smi -i "$ONNX_GENAI_CUDA_PHYSICAL_DEVICE" \
     --query-gpu=index,uuid,name,driver_version,pci.bus_id \
     --format=csv,noheader,nounits |
     sed 's/^/GPU_SCRIPT,logical_ordinal=0,physical=/'
 
-LIST=$(cargo test -q --release -p onnx-runtime-ep-cuda --features cuda,gpu-tests \
+LIST=$(cargo test -q --release -p nxrt-ep-cuda --features cuda,gpu-tests \
     --test einsum_gpu einsum_captured_descriptor_benchmark \
     -- --ignored --exact --list 2>&1) || {
     echo "BUILD-FAILED: could not enumerate the benchmark test" >&2
@@ -79,6 +79,6 @@ if [[ "$COUNT" != 1 ]]; then
     exit 2
 fi
 
-cargo test -q --release -p onnx-runtime-ep-cuda --features cuda,gpu-tests \
+cargo test -q --release -p nxrt-ep-cuda --features cuda,gpu-tests \
     --test einsum_gpu einsum_captured_descriptor_benchmark \
     -- --ignored --exact --nocapture

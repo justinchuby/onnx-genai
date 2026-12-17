@@ -9,8 +9,8 @@ stack. Its native runtime executes models through CPU, CUDA, and plugin
 execution providers; inference metadata describes how model components,
 tokenizers, state, and preprocessing fit together.
 
-This repository is named **onnx-genai**. The current CLI is `onnx-genai`, the
-Python distribution is `onnx-genai-server`, and Rust crates use the
+This repository is named **nxrt**. The current CLI is `nxrt`, the
+Python distribution is `nxrt-server`, and Rust crates use the
 `onnx-runtime-*` and `onnx-genai-*` prefixes.
 
 > **Pre-release:** APIs and model contracts are evolving. Support depends on
@@ -42,18 +42,18 @@ backend, rather than a requirement for native inference.
 The CLI/server package targets standard CPython 3.10+:
 
 ```bash
-python -m pip install onnx-genai-server
-onnx-genai version
+python -m pip install nxrt-server
+nxrt version
 ```
 
 For source builds, use the repository's pinned Rust toolchain. A C/C++ build
 toolchain and libclang are needed by native dependencies and binding generation.
 
 ```bash
-git clone --recurse-submodules https://github.com/justinchuby/onnx-genai.git
-cd onnx-genai
-cargo build --release --locked -p onnx-genai-cli --bin onnx-genai
-./target/release/onnx-genai version
+git clone --recurse-submodules https://github.com/justinchuby/nxrt.git
+cd nxrt
+cargo build --release --locked -p nxrt-cli --bin nxrt
+./target/release/nxrt version
 ```
 
 The default CLI build enables native CPU execution. Native CUDA requires the
@@ -78,8 +78,8 @@ local package. It is not a Hugging Face repository ID.
 ### Generate text
 
 ```bash
-onnx-genai show ./models/my-model
-onnx-genai generate ./models/my-model \
+nxrt show ./models/my-model
+nxrt generate ./models/my-model \
   --max-new-tokens 128 --temperature 0 --stream \
   "Explain how a hash table works."
 ```
@@ -94,7 +94,7 @@ This controls decode workers, not the entire process's CPU usage.
 ### Start browser chat and the API
 
 ```bash
-onnx-genai serve ./models/my-model \
+nxrt serve ./models/my-model \
   --model-id local-model --addr 127.0.0.1:8080
 ```
 
@@ -136,7 +136,7 @@ quantization format, dynamic shape, or control-flow pattern.
 
 For ORT reference execution, the package declares `ort` and `ort-cuda` extras.
 These reference extras require Python 3.11+. They are separate from native
-backend selection. See the [CLI guide](crates/onnx-genai-cli/README.md).
+backend selection. See the [CLI guide](crates/nxrt-cli/README.md).
 
 For Apple Silicon, the [MLX execution provider](https://github.com/onnxruntime/onnxruntime-ep-mlx)
 is maintained in a separate repository. Its supported graph regions, capture
@@ -173,13 +173,13 @@ hard process RSS ceiling.
 
 | Area | Source |
 | --- | --- |
-| Graph representation, loading, optimization | `crates/onnx-runtime-ir`, `onnx-runtime-loader`, `onnx-runtime-optimizer` |
-| Sessions and execution providers | `crates/onnx-runtime-session`, `onnx-runtime-ep-*` |
+| Graph representation, loading, optimization | `crates/nxrt-ir`, `nxrt-loader`, `nxrt-optimizer` |
+| Sessions and execution providers | `crates/nxrt-session`, `onnx-runtime-ep-*` |
 | Memory and resource control | `crates/onnx-runtime-memory-*` |
-| Model construction | `crates/onnx-genai-mobius` |
-| Generation and workflows | `crates/onnx-genai-engine`, `onnx-genai-metadata` |
-| KV storage and scheduling | `crates/onnx-genai-kv`, `onnx-genai-scheduler` |
-| CLI and HTTP serving | `crates/onnx-genai-cli`, `onnx-genai-server` |
+| Model construction | `crates/nxrt-mobius` |
+| Generation and workflows | `crates/nxrt-engine`, `nxrt-metadata` |
+| KV storage and scheduling | `crates/nxrt-kv`, `nxrt-scheduler` |
+| CLI and HTTP serving | `crates/nxrt-cli`, `nxrt-server` |
 
 ## Documentation and development
 
@@ -201,7 +201,7 @@ hardware, backend, and measurement conditions.
 For a focused runtime development check:
 
 ```bash
-cargo test --locked -p onnx-runtime-ir
+cargo test --locked -p nxrt-ir
 cargo fmt --all -- --check
 ```
 
@@ -221,5 +221,5 @@ engine = Engine.from_dir("path/to/model_dir")
 print(engine.generate("Hello", max_tokens=64).text)
 ```
 
-Install `nxrt` for this API. The independent `onnx-genai-server` distribution
+Install `nxrt` for this API. The independent `nxrt-server` distribution
 provides the command-line tool and HTTP server.

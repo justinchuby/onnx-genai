@@ -101,7 +101,7 @@ def build_encoder(path: Path) -> None:
         name="tiny_whisper_encoder",
     )
     save_model(
-        ir.Model(graph, ir_version=8, producer_name="onnx-genai tiny-whisper fixture"),
+        ir.Model(graph, ir_version=8, producer_name="nxrt tiny-whisper fixture"),
         path,
     )
 
@@ -286,7 +286,7 @@ def build_decoder(path: Path) -> None:
         name="tiny_whisper_decoder",
     )
     save_model(
-        ir.Model(graph, ir_version=8, producer_name="onnx-genai tiny-whisper fixture"),
+        ir.Model(graph, ir_version=8, producer_name="nxrt tiny-whisper fixture"),
         path,
     )
 

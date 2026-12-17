@@ -7,12 +7,12 @@ of exhaustive ONNX conformance.
 
 ## Architecture
 
-`crates/onnx-runtime-session/examples/conformance_runner.rs` is a dependency-free
+`crates/nxrt-session/examples/conformance_runner.rs` is a dependency-free
 Rust process bridge:
 
 1. load an ONNX model with `InferenceSession::load`;
 2. read any graph inputs from `input_N.nxrt`;
-3. run the session (default: `onnx-runtime-ep-cpu`);
+3. run the session (default: `nxrt-ep-cpu`);
 4. write ordered outputs to `output_N.nxrt`; and
 5. print one machine-readable status: `OK`, `UNSUPPORTED_OP`, or `ERROR`
    (strict CUDA also emits `UNSUPPORTED_FIXTURE` for unencodable I/O).
@@ -56,7 +56,7 @@ git clone https://github.com/cbourjau/onnx-tests /home/justinchu/onnx-tests
 python3 -m pip install --user "hypothesis>=6.130.4" "spox>=0.16" "onnx>=1.21"
 
 source "$HOME/.cargo/env"
-cargo build -p onnx-runtime-session --example conformance_runner --offline
+cargo build -p nxrt-session --example conformance_runner --offline
 python3 conformance/run_onnx_tests.py \
   --onnx-tests /home/justinchu/onnx-tests
 ```
@@ -76,7 +76,7 @@ Pass the executable as `--runner` if it is in a custom Cargo target directory
 or has a platform-specific name such as `conformance_runner.exe`.
 
 ```bash
-cargo build --locked -p onnx-runtime-session --example conformance_runner --features cuda
+cargo build --locked -p nxrt-session --example conformance_runner --features cuda
 python3 conformance/run_onnx_tests.py --smoke
 python3 conformance/run_onnx_tests.py --cuda
 ```
@@ -155,7 +155,7 @@ and routing; the typed Celu-28 path is standalone-only.
 This is a separate, broader result from the 28-case bespoke process runner
 above. The upstream repository's normal `tests/` tree was run directly with
 pytest through
-`crates/onnx-runtime-python/tests/nxrt_runtime.py::run_nxrt`. The adapter uses
+`crates/nxrt-python/tests/nxrt_runtime.py::run_nxrt`. The adapter uses
 the Python binding, explicitly selects `CPUExecutionProvider`, and returns
 ordered NumPy outputs using the suite's runtime contract.
 
@@ -171,7 +171,7 @@ cd /path/outside/onnx-tests-upstream
 python -m pip install -e . \
   "hypothesis>=6.130.4" "spox>=0.16" "ndonnx>=0.10.1" \
   "pytest-xdist>=3.8,<4"
-PYTHONPATH=/path/to/onnx-genai/crates/onnx-runtime-python/tests \
+PYTHONPATH=/path/to/nxrt/crates/nxrt-python/tests \
 RUN_CANDIDATE=nxrt_runtime.run_nxrt \
 python -m pytest tests -q -n 8 --dist loadfile \
   --junitxml=nxrt-junit.xml
@@ -281,7 +281,7 @@ Per-operator additions (all previously "no CPU kernel registered"):
 
 Kernels are f32 (plus bool for Not/Where condition; byte-agnostic for
 Concat/Squeeze/Size/Where). f16/f64/int dtype coverage is a separate wave.
-Output shapes are supplied by `onnx-runtime-shape-inference`; these kernels
+Output shapes are supplied by `nxrt-shape-inference`; these kernels
 write into pre-shaped output views.
 
 ### Wave 6 CPU kernels (2026-07-15)
@@ -360,11 +360,11 @@ were skipped. The run used the pure-Rust wheel (`maturin develop --release
 | **Collected node cases** | **875** | **890** | **1,765** | **3,530** |
 
 The exact pass/fail/skip test-name set is recorded in
-`crates/onnx-runtime-python/conformance/onnx_backend_node_results.txt`. Re-run
+`crates/nxrt-python/conformance/onnx_backend_node_results.txt`. Re-run
 with:
 
 ```bash
-cd /path/to/onnx-genai/crates/onnx-runtime-python
+cd /path/to/nxrt/crates/nxrt-python
 source .venv/bin/activate
 maturin develop --release --no-default-features
 python -m pytest tests/test_onnx_backend.py -q \

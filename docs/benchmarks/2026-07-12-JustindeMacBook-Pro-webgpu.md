@@ -79,7 +79,7 @@ This is **fp16 ONNX/WebGPU versus Q4_0 GGUF/Metal**, not quantization parity.
 
 | runtime | endpoint | model / quantization | execution settings |
 |---|---|---|---|
-| onnx-genai | `http://127.0.0.1:8080/v1` | Qwen2.5-0.5B fp16 ONNX; fp32 logits/KV boundary casts | ORT 1.27.0 WebGPU EP; 169 matmuls on WebGPU; attention on CPU |
+| nxrt | `http://127.0.0.1:8080/v1` | Qwen2.5-0.5B fp16 ONNX; fp32 logits/KV boundary casts | ORT 1.27.0 WebGPU EP; 169 matmuls on WebGPU; attention on CPU |
 | LM Studio | `http://127.0.0.1:1234/v1` | exact 428,730,208-byte source GGUF Q4_0 | llama.cpp Metal 2.24.0; GPU=max; context=2048; parallel=1; speculation=off |
 
 ## Methodology
@@ -92,23 +92,23 @@ This is **fp16 ONNX/WebGPU versus Q4_0 GGUF/Metal**, not quantization parity.
   and includes HTTP, scheduling, template work, and first-token decode.
 - The long WebGPU response reached EOS at 50 tokens; LM Studio generated 64.
   Decode tok/s remains per-token comparable. Total latency therefore favors
-  onnx-genai and is still much worse.
+  nxrt and is still much worse.
 
 ## WebGPU vs LM Studio results
 
 | prompt | prompt tokens | runtime | TTFT ms ↓ | decode tok/s ↑ | total ms ↓ | estimated prefill tok/s ↑ | output tokens |
 |---|---:|---|---:|---:|---:|---:|---:|
-| short | 59 | onnx-genai WebGPU | 159.1 / 192.8 | 9.04 / 9.12 | 7128.0 / 7206.5 | 370.9 / 396.0 | 64 / 64 |
+| short | 59 | nxrt WebGPU | 159.1 / 192.8 | 9.04 / 9.12 | 7128.0 / 7206.5 | 370.9 / 396.0 | 64 / 64 |
 | short | 59 | LM Studio | **66.0 / 72.3** | **184.21 / 203.87** | **407.9 / 427.8** | **894.1 / 922.7** | 64 / 64 |
-| long | 858 | onnx-genai WebGPU | 980.6 / 1129.6 | 7.24 / 7.31 | 7778.4 / 7974.8 | 875.0 / 884.5 | 50 / 50 |
+| long | 858 | nxrt WebGPU | 980.6 / 1129.6 | 7.24 / 7.31 | 7778.4 / 7974.8 | 875.0 / 884.5 | 50 / 50 |
 | long | 858 | LM Studio | **69.8 / 71.1** | **186.21 / 190.85** | **408.1 / 449.6** | **12294.0 / 16238.7** | 64 / 64 |
 
-| prompt | onnx-genai WebGPU relative to LM Studio median |
+| prompt | nxrt WebGPU relative to LM Studio median |
 |---|---|
 | short | TTFT 141.1% higher; decode 95.1% slower; total 1647.5% higher; prefill 58.5% slower |
 | long | TTFT 1304.9% higher; decode 96.1% slower; total 1806.0% higher; prefill 92.9% slower |
 
-## WebGPU vs onnx-genai CPU-EP baseline
+## WebGPU vs nxrt CPU-EP baseline
 
 The prior CPU report used the Q4 graph, so this comparison also changes fp16
 versus Q4. The newly discovered invalid Q4 output means its rates are historical
@@ -131,7 +131,7 @@ does not beat the CPU EP on the dominant autoregressive decode path.
 
 ## Verdict and top runtime levers
 
-onnx-genai WebGPU is slower than LM Studio on every reported median metric.
+nxrt WebGPU is slower than LM Studio on every reported median metric.
 The largest gap is decode: 9.04 versus 184.21 tok/s short and 7.24 versus
 186.21 tok/s long. WebGPU also loses to the historical CPU EP decode baseline.
 
@@ -150,12 +150,12 @@ Top three concrete levers:
 Use the existing Q4 artifacts; do not download or reconvert them:
 
 ```bash
-cd /Users/justinc/Documents/GitHub/onnx-genai
+cd /Users/justinc/Documents/GitHub/nxrt
 shasum -a 256 models/gguf/qwen2.5-0.5b-instruct-q4_0.gguf \
   models/qwen2.5-0.5b-q4-onnx/model.onnx \
   models/qwen2.5-0.5b-q4-onnx/model.onnx.data
 
-ONNX_GENAI_EP=webgpu cargo run --release -p onnx-genai-server -- \
+ONNX_GENAI_EP=webgpu cargo run --release -p nxrt-server -- \
   --model models/qwen2.5-0.5b-q4-onnx \
   --model-id qwen2.5-0.5b-q4-webgpu \
   --addr 127.0.0.1:8080
@@ -164,7 +164,7 @@ ONNX_GENAI_EP=webgpu cargo run --release -p onnx-genai-server -- \
 After the Q4 correctness failure, build and wrap fp16:
 
 ```bash
-cd /Users/justinc/Documents/GitHub/onnx-genai
+cd /Users/justinc/Documents/GitHub/nxrt
 DTYPE=f16 OUT_DIR="$PWD/models/qwen2.5-0.5b-f16" scripts/build_qwen.sh
 
 rm -rf models/qwen2.5-0.5b-f16-webgpu
@@ -216,7 +216,7 @@ for name in ["tokenizer_config.json", "tokenizer.json", "merges.txt",
     shutil.copy2(src / name, dst / name)
 PY
 
-ONNX_GENAI_EP=webgpu cargo run --release -p onnx-genai-server -- \
+ONNX_GENAI_EP=webgpu cargo run --release -p nxrt-server -- \
   --model models/qwen2.5-0.5b-f16-webgpu \
   --model-id qwen2.5-0.5b-f16-webgpu \
   --addr 127.0.0.1:8080
@@ -225,7 +225,7 @@ ONNX_GENAI_EP=webgpu cargo run --release -p onnx-genai-server -- \
 In another shell, back up LM Studio state and load the exact GGUF:
 
 ```bash
-cd /Users/justinc/Documents/GitHub/onnx-genai
+cd /Users/justinc/Documents/GitHub/nxrt
 rm -rf models/.scratch/lmstudio-backup
 mkdir -p models/.scratch/lmstudio-backup
 cp -pR "$HOME/.cache/lm-studio/.internal" \
@@ -243,12 +243,12 @@ lms load 'qwen2.5-0.5b-instruct@q4_0' \
   --identifier qwen05-q4-webgpu-bench -y
 ```
 
-Run only onnx-genai and LM Studio:
+Run only nxrt and LM Studio:
 
 ```bash
 RUNS=5 WARMUPS=1 MAX_TOKENS=64 \
 OUTPUT=docs/benchmarks/2026-07-12-JustindeMacBook-Pro-webgpu.md \
-ONNX_RUNTIME='onnx-genai|http://127.0.0.1:8080/v1|qwen2.5-0.5b-f16-webgpu|ONNX fp16 weights; fp32 logits/KV API casts|WebGPU EP; ORT 1.27.0; default threads' \
+ONNX_RUNTIME='nxrt|http://127.0.0.1:8080/v1|qwen2.5-0.5b-f16-webgpu|ONNX fp16 weights; fp32 logits/KV API casts|WebGPU EP; ORT 1.27.0; default threads' \
 LM_STUDIO_RUNTIME='LM Studio|http://127.0.0.1:1234/v1|qwen05-q4-webgpu-bench|exact source GGUF Q4_0|llama.cpp Metal 2.24.0; GPU=max; context=2048; parallel=1; speculation=off' \
 scripts/compare_runtimes.sh
 ```
@@ -256,7 +256,7 @@ scripts/compare_runtimes.sh
 Restore LM Studio to its pre-benchmark state:
 
 ```bash
-cd /Users/justinc/Documents/GitHub/onnx-genai
+cd /Users/justinc/Documents/GitHub/nxrt
 lms unload --all
 lms server stop
 rm -f "$HOME/.cache/lm-studio/models/Qwen/Qwen2.5-0.5B-Instruct-GGUF/qwen2.5-0.5b-instruct-q4_0.gguf"

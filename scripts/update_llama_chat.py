@@ -17,7 +17,7 @@ import tempfile
 UPSTREAM = "https://github.com/ggml-org/llama.cpp.git"
 COMMIT = "c8abb2d842ab729f9a5fb819f6348fd0d62518ef"
 REPOSITORY = Path(__file__).resolve().parents[1]
-DESTINATION = REPOSITORY / "crates/onnx-genai-server/vendor/llama-chat"
+DESTINATION = REPOSITORY / "crates/nxrt-server/vendor/llama-chat"
 PATCH = REPOSITORY / "scripts/llama_chat/server-config.patch"
 
 

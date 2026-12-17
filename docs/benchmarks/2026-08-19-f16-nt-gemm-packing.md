@@ -326,7 +326,7 @@ the honest ceiling for a packing change, and it is still 2.6-3.3x behind ORT on 
 
 ```sh
 python3 scripts/ort_ab/gen_f16_nt.py --out bench-models/f16nt
-cargo build --release -p onnx-genai-bench --features bench-native --bin bench_generic
+cargo build --release -p nxrt-bench --features bench-native --bin bench_generic
 
 # native arm and ORT arm are measured SEPARATELY, on purpose (see below)
 ./target/release/bench_generic --model bench-models/f16nt/f16gemm_nt_qwen3_8b_m128.onnx \

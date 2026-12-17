@@ -4,7 +4,7 @@
 **Issue:** #1117
 **Host:** 32-core x86_64 (AVX2 + FMA), Linux, contended (other jobs resident)
 **Build:** `--release`, default features (`mlas` **off**), pure-native CPU EP
-**Method:** `cargo bench -p onnx-runtime-ep-cpu --bench int4_prefill_route_ab` —
+**Method:** `cargo bench -p nxrt-ep-cpu --bench int4_prefill_route_ab` —
 the real kernel via `ExecutionProvider::get_kernel` + `Kernel::execute`, arms
 selected by environment inside **one** build. Medians of 7 timed calls per arm
 per shape, and the reported figure is the median of 3 interleaved arm-pairs.

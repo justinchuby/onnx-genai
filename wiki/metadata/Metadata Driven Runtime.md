@@ -87,7 +87,7 @@ Tensor 端口名称是数据,而非语义。解析应优先:
 
 ## Schema、统一 v1 契约与扩展演化
 
-`onnx-genai-metadata` 提供带类型的 Rust 结构、校验以及确定性的 JSON Schema
+`nxrt-metadata` 提供带类型的 Rust 结构、校验以及确定性的 JSON Schema
 生成。推理元数据采用**统一的 `v1` 核心契约**：发射端统一写入
 `SCHEMA_VERSION = "v1"`，读取端在交给 `serde` 反序列化之前先由
 `version::gate()` 与 `version::normalize()` 校验并规范化（缺省或字符串形式的
@@ -114,7 +114,7 @@ proposer 等）携带各自独立的标识符与版本，而不再通过递增�
 
 ## 形式化来源
 
-- [`onnx-genai-metadata`](../../crates/onnx-genai-metadata/src/lib.rs)
+- [`nxrt-metadata`](../../crates/nxrt-metadata/src/lib.rs)
 - [`MODEL_METADATA.md`](../../docs/genai/MODEL_METADATA.md)
 - [`MODEL_PACKAGE.md`](../../docs/genai/MODEL_PACKAGE.md)
 - [`RULES.md`](../../RULES.md)

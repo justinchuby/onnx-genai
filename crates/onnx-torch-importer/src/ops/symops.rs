@@ -1,6 +1,6 @@
 //! Lowering for `torch.sym_*`, `aten.sym_size`, Python `operator.*`, and `math.*` symbolic ops.
 
-use onnx_runtime_ir::DataType;
+use nxrt_ir::DataType;
 
 use super::{DispatchOutcome, LoweringCtx};
 use crate::error::Result;
@@ -79,7 +79,7 @@ pub fn try_lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Option<Dispatch
     Some(lower(ctx, target).into())
 }
 
-fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<onnx_runtime_ir::ValueId> {
+fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<nxrt_ir::ValueId> {
     match target {
         "torch.sym_float" | "sym_float" => {
             let x = ctx.tensor_arg("self", 0)?;
@@ -174,7 +174,7 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<onnx_runtime_ir:
                 "Mod",
                 vec![Some(a), Some(b)],
                 out_dt,
-                vec![("fmod", onnx_runtime_ir::Attribute::Int(fmod))],
+                vec![("fmod", nxrt_ir::Attribute::Int(fmod))],
             ))
         }
         "operator.pow" | "_operator.pow" => {
@@ -272,10 +272,7 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<onnx_runtime_ir:
                 "BitShift",
                 vec![Some(a), Some(b)],
                 dt,
-                vec![(
-                    "direction",
-                    onnx_runtime_ir::Attribute::String(b"LEFT".to_vec()),
-                )],
+                vec![("direction", nxrt_ir::Attribute::String(b"LEFT".to_vec()))],
             ))
         }
         "operator.rshift" | "_operator.rshift" => {
@@ -286,10 +283,7 @@ fn lower(ctx: &mut LoweringCtx<'_, '_>, target: &str) -> Result<onnx_runtime_ir:
                 "BitShift",
                 vec![Some(a), Some(b)],
                 dt,
-                vec![(
-                    "direction",
-                    onnx_runtime_ir::Attribute::String(b"RIGHT".to_vec()),
-                )],
+                vec![("direction", nxrt_ir::Attribute::String(b"RIGHT".to_vec()))],
             ))
         }
         "math.ceil" => {

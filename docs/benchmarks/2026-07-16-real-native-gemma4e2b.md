@@ -19,7 +19,7 @@ through the in-tree CPU execution provider.
 The coherence sample used:
 
 ```text
-cargo build --release -p onnx-genai-bench --features bench-native
+cargo build --release -p nxrt-bench --features bench-native
 ./target/release/profile_native \
   --model /home/justinchu/gemma4-e2b-onnx \
   --tokens 4 --warmups 0 --runs 1 \
@@ -48,8 +48,8 @@ Gemma export rather than special-casing the model:
 - `kernels/reduce_ops.rs` — execute `ReduceSum` on `int64` without lossy float conversion, which is required by integer shape/mask subgraphs and preserves ONNX integer reduction semantics.
 - `kernels/reshape.rs` — copy logical tensor bytes without assuming fp32 while enforcing equal input/output dtypes, which lets Gemma reshape non-fp32 values and correctly implements dtype-preserving Reshape.
 - `kernels/rmsnorm.rs` — widen supported floating inputs for fp32 accumulation and narrow to the input/output dtype, which enables decoder normalization while retaining the numerically appropriate general RMSNormalization behavior.
-- `onnx-runtime-session/src/executor.rs` — resolve dynamic `GroupQueryAttention` present-cache shapes from runtime query/key/past dimensions and attach node context to kernel errors, enabling safe KV allocation for serialized cached decoders generally.
-- `onnx-runtime-shape-inference/src/handlers/norm.rs` — infer contrib `GroupQueryAttention` output and growing present-K/V shapes, preserving the query type and cache geometry defined by the operator for any compatible graph.
+- `nxrt-session/src/executor.rs` — resolve dynamic `GroupQueryAttention` present-cache shapes from runtime query/key/past dimensions and attach node context to kernel errors, enabling safe KV allocation for serialized cached decoders generally.
+- `nxrt-shape-inference/src/handlers/norm.rs` — infer contrib `GroupQueryAttention` output and growing present-K/V shapes, preserving the query type and cache geometry defined by the operator for any compatible graph.
 
 The native decode wrapper also treats `position_ids` as optional because fused GQA
 exports can derive positions from cache length, validates finite logits, reports

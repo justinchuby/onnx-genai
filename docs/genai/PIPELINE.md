@@ -70,7 +70,7 @@ tensors before compaction. A row-wise output must be `request_aligned`.
 Metadata serializes no row identity. Compaction permutes every request-aligned value and
 every row-scoped component together; each row-scoped native or stateful component must
 implement the mandatory `compact(permutation)` / `release(row)` ABI
-(`onnx_genai_engine::RowScopedState`). Beam and speculative row expansion uses a
+(`nxrt_engine::RowScopedState`). Beam and speculative row expansion uses a
 runtime-minted `row_selection` gather that carries no scheduler identity. Consumers
 enumerate structured rows through the output API; compatibility keys such as
 `tokens.row.3` are positional serialization details and are not parsed for behavior.

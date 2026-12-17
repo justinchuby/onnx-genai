@@ -32,7 +32,7 @@ updated: 2026-12-17
 
 ## ORT 后端
 
-ORT 路径通过 `onnx-genai-ort` 使用 ONNX Runtime session。
+ORT 路径通过 `nxrt-ort` 使用 ONNX Runtime session。
 
 其优势包括:
 
@@ -46,7 +46,7 @@ ORT 负责图执行。
 
 ## 原生 nxrt 后端
 
-原生路径使用 `onnx-runtime-session` 与 `onnx-runtime-*` 技术栈:
+原生路径使用 `nxrt-session` 与 `onnx-runtime-*` 技术栈:
 
 ```text
 ONNX/model package
@@ -75,10 +75,10 @@ CPU, CUDA or plugin EP kernels
 
 ## Execution provider
 
-`onnx-runtime-ep-api` 定义了原生 EP/kernel 与 `SharedWeightGroup` 契约。具体的原生
+`nxrt-ep-api` 定义了原生 EP/kernel 与 `SharedWeightGroup` 契约。具体的原生
 provider 包括 CPU、CUDA 与 QAIRT/QNN（HTP NPU + Adreno GPU）；动态插件 crate 桥接
-Drift 与外部 ORT 风格 provider。`onnx-runtime-session` 提供按需接入的
-`PlacementPlanner`，可结合 `onnx-runtime-cost-model` 与可选内存预算完成异构凸分区放置。
+Drift 与外部 ORT 风格 provider。`nxrt-session` 提供按需接入的
+`PlacementPlanner`，可结合 `nxrt-cost-model` 与可选内存预算完成异构凸分区放置。
 
 一个 EP 通常拥有或提供:
 

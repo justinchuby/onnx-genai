@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install git hooks for the onnx-genai repository.
+# Install git hooks for the nxrt repository.
 #
 # Usage:
 #   scripts/install-hooks.sh        # install all hooks

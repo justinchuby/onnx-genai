@@ -1,6 +1,6 @@
 // Test-only ordinary decoder: explicit provenance, real low-rank source, no map.
 use anyhow::Context;
-use onnx_runtime_loader::proto::onnx;
+use nxrt_loader::proto::onnx;
 use prost::Message;
 use serde_json::json;
 use std::path::Path;
@@ -26,13 +26,13 @@ pub fn build(root: &Path, source: &Path) -> anyhow::Result<FixtureTokens> {
     let metadata_path = root.join("inference_metadata.yaml");
     let mut doc: serde_yaml::Value =
         serde_yaml::from_str(&std::fs::read_to_string(&metadata_path)?)?;
-    let metadata: onnx_genai_metadata::InferenceMetadata = serde_yaml::from_value(doc.clone())?;
+    let metadata: nxrt_metadata::InferenceMetadata = serde_yaml::from_value(doc.clone())?;
     let workflow = &metadata
         .pipeline
         .as_ref()
         .context("fixture requires an authored workflow")?
         .workflow;
-    let component = onnx_genai_metadata::classify_workflow(workflow)
+    let component = nxrt_metadata::classify_workflow(workflow)
         .contracted_single_decoder()
         .context("fixture must declare one contracted decoder")?
         .to_owned();
@@ -46,9 +46,9 @@ pub fn build(root: &Path, source: &Path) -> anyhow::Result<FixtureTokens> {
             .as_str()
             .context("fixture requires its declared ONNX artifact")?
             .to_owned();
-    let bytes = onnx_runtime_loader::read_model_binary(
+    let bytes = nxrt_loader::read_model_binary(
         root.join(&artifact),
-        &onnx_runtime_loader::OnnxLoadLimits::default(),
+        &nxrt_loader::OnnxLoadLimits::default(),
     )?;
     let mut model = onnx::ModelProto::decode(bytes.as_slice())?;
     let graph = model.graph.as_mut().context("fixture has no graph")?;

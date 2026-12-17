@@ -65,15 +65,15 @@ dispatch-probe lock. That lock is now taken; the existing verifier is unchanged,
 and the initial failure log is retained separately from final results.
 
 ```sh
-cargo test --locked -p onnx-runtime-session --lib \
+cargo test --locked -p nxrt-session --lib \
   executor::tests::nbits_shape_variants_share_one_native_pack_within_the_session_node \
   -- --exact --list
-cargo test --locked -p onnx-runtime-session --lib \
+cargo test --locked -p nxrt-session --lib \
   executor::tests::nbits_shape_variants_share_one_native_pack_within_the_session_node \
   -- --exact --nocapture
-cargo test --locked -p onnx-runtime-ep-cpu --lib \
+cargo test --locked -p nxrt-ep-cpu --lib \
   kernels::matmul_nbits::tests::native_pack_shared -- --list
-cargo test --locked -p onnx-runtime-ep-cpu --lib \
+cargo test --locked -p nxrt-ep-cpu --lib \
   kernels::matmul_nbits::tests::native_pack_shared
 # Repeat both crates' complete --lib suites and strict --all-targets Clippy
 # with and without --features mlas.

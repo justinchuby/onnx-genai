@@ -1,7 +1,7 @@
 //! Lowering for PyTorch FFT, STFT, and window operators onto native ONNX opset 29
 //! `DFT`, `STFT`, `HannWindow`, `HammingWindow`, and `BlackmanWindow`.
 
-use onnx_runtime_ir::{Attribute, DataType, ValueId};
+use nxrt_ir::{Attribute, DataType, ValueId};
 
 use crate::error::Result;
 use crate::ops::complex::emit_conj;

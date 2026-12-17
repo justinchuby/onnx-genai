@@ -3,7 +3,7 @@
 
 Generates a Markdown table for posting as a PR comment. This is an
 INFORMATIONAL comparison — it does not block CI. The real regression gates
-live in crates/onnx-genai-bench/tests/profile_native.rs (throughput floors
+live in crates/nxrt-bench/tests/profile_native.rs (throughput floors
 and dispatch-reachability tests on real hardware).
 
 This workflow's value is visibility: surface the comparison on the PR that

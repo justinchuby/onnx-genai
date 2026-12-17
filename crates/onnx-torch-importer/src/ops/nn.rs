@@ -1,7 +1,7 @@
 //! Lowering for neural network, activation, pooling, padding, upsampling, and attention ATen ops
 //! (ported from `torch-onnx/_torchlib/ops/nn.py`, `neural.py`, and `residual.py`).
 
-use onnx_runtime_ir::{Attribute, DataType, ValueId};
+use nxrt_ir::{Attribute, DataType, ValueId};
 
 use super::{DispatchOutcome, LoweringCtx};
 use crate::error::Result;

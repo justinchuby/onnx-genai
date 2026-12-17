@@ -462,10 +462,10 @@ Holders / Policies
 └── workspace arenas
 ```
 
-底层契约适合放入低依赖的 `onnx-runtime-memory-api`：
+底层契约适合放入低依赖的 `nxrt-memory-api`：
 
 ```text
-onnx-runtime-memory-api
+nxrt-memory-api
         ▲
         ├── memory-governor
         ├── ep-api
@@ -477,7 +477,7 @@ onnx-runtime-memory-api
 
 ## 推荐迁移顺序
 
-1. **提取 `onnx-runtime-memory-api`**：纯接口和类型移动，不改变行为。
+1. **提取 `nxrt-memory-api`**：纯接口和类型移动，不改变行为。
 2. **拆分 capabilities**：最小 allocator、可选 backing、可选 shared mapping。
 3. **建立 provider/context pinning**：allocation 存活时 context 不会先销毁。
 4. **实现 deferred-free queue**：设备工作完成后才真正释放。
@@ -486,7 +486,7 @@ onnx-runtime-memory-api
 7. **最后稳定插件 C ABI**：版本化 C vtable，Rust trait 仅用于进程内部。
 
 每个阶段应是可独立验证、可独立回滚的 PR。不要把整套迁移压进
-[issue #513](https://github.com/justinchuby/onnx-genai/issues/513)；该 issue
+[issue #513](https://github.com/justinchuby/nxrt/issues/513)；该 issue
 的核心目标——无需重写整个 EP 即可注入 allocator——已经通过
 构造输入 `CudaProviderConfig::memory` 实现。
 
@@ -523,5 +523,5 @@ onnx-runtime-memory-api
 - [Memory Architecture](../../docs/memory/MEMORY_ARCHITECTURE.md)
 - [Memory Management Model Design](../../docs/memory/MEMORY_MANAGEMENT_MODEL_DESIGN.md)
 - [Weight Offload](../../docs/memory/WEIGHT_OFFLOAD.md)
-- [`DeviceAllocator` implementation](../../crates/onnx-runtime-memory-api/src/allocator.rs)
-- [`ExecutionProvider` and `DeviceBuffer`](../../crates/onnx-runtime-ep-api/src/provider.rs)
+- [`DeviceAllocator` implementation](../../crates/nxrt-memory-api/src/allocator.rs)
+- [`ExecutionProvider` and `DeviceBuffer`](../../crates/nxrt-ep-api/src/provider.rs)

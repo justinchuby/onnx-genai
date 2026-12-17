@@ -360,8 +360,8 @@ def main() -> int:
 
     # Scan kernel directories for all counters
     scan_dirs = [
-        REPO / "crates" / "onnx-runtime-ep-cpu" / "src" / "kernels",
-        REPO / "crates" / "onnx-runtime-session" / "src" / "executor",
+        REPO / "crates" / "nxrt-ep-cpu" / "src" / "kernels",
+        REPO / "crates" / "nxrt-session" / "src" / "executor",
     ]
 
     unclaimed: list[str] = []

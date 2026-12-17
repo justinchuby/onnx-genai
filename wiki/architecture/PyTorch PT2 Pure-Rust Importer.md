@@ -25,8 +25,8 @@ updated: 2026-12-16
 
 传统把 PyTorch 模型送入 ONNX 运行时的路径，必须在导出侧挂载 Python 进程与庞大的 PyTorch 运行时依赖，并在导出器内部维护跨多个历史 opset 的分支逻辑。`crates/onnx-torch-importer` 采取了更紧凑的工程边界：
 
-- **纯 Rust、零 `unsafe`、无 Python/`libtorch`**：整个 crate 声明 `#![forbid(unsafe_code)]`，禁用默认 `session` feature（`default-features = false`）时可去掉 `onnx-runtime-session` 与 `clap`，仅保留 5 个工作区依赖（`onnx-runtime-ir`、`onnx-runtime-loader`、`onnx-runtime-shape-inference`、`onnx-runtime-optimizer` 与 `onnx-genai-metadata`）及 `half`/`serde`/`serde_json`/`thiserror`/`flate2` 等基础纯 Rust 依赖；启用默认 `session` feature 则额外提供 `ImportedProgram::into_session_builder()` 与独立 CLI（`inspect` / `convert` / `run`）。
-- **单一目标 ONNX IR 14 / Opset 29**：每张导入图固定打标 `ir_version = 14` 与 `ai.onnx` opset 29（与 `onnx-genai-mobius` 共享 opset 29 目标；后者当前打标 IR 11）。导入器内部不维护多 opset 兼容分支，仓库也不提供向旧版 opset 降级的转换路径（`onnx-std::version::VersionConverter` 遇到更低目标 opset 会返回 `DowngradeUnsupported`）。
+- **纯 Rust、零 `unsafe`、无 Python/`libtorch`**：整个 crate 声明 `#![forbid(unsafe_code)]`，禁用默认 `session` feature（`default-features = false`）时可去掉 `nxrt-session` 与 `clap`，仅保留 5 个工作区依赖（`nxrt-ir`、`nxrt-loader`、`nxrt-shape-inference`、`nxrt-optimizer` 与 `nxrt-metadata`）及 `half`/`serde`/`serde_json`/`thiserror`/`flate2` 等基础纯 Rust 依赖；启用默认 `session` feature 则额外提供 `ImportedProgram::into_session_builder()` 与独立 CLI（`inspect` / `convert` / `run`）。
+- **单一目标 ONNX IR 14 / Opset 29**：每张导入图固定打标 `ir_version = 14` 与 `ai.onnx` opset 29（与 `nxrt-mobius` 共享 opset 29 目标；后者当前打标 IR 11）。导入器内部不维护多 opset 兼容分支，仓库也不提供向旧版 opset 降级的转换路径（`onnx-std::version::VersionConverter` 遇到更低目标 opset 会返回 `DowngradeUnsupported`）。
 - **确定性与 fail-closed**：拒绝包含 pickle（`use_pickle: true`）、`custom_obj_*` 或 `opaque_obj_*` 的不安全载荷，拒绝未函数化的原地修改算子（`aten.*_`）；顶层图在单次导入中按 `(target, input summary)` 汇总所有不支持算子一次性报错（高阶子图在遇到首个不支持算子时立即返回单条 `UnsupportedOps`）。
 
 ## 二、六阶段导入管线
@@ -57,11 +57,11 @@ PyTorch `ExportedProgram` 通过 `OutputSpec::BufferMutation` 与 `OutputSpec::P
 1. **图层面（ONNX IR >= 4 可覆盖初始化器）**：
    - 为每个被修改的 buffer/parameter 经清洗与去重后生成一对唯一状态端口（记录在 `StatePortPair` 的 `input_name` / `output_name` 中，默认形态为 `state_in_*` / `state_out_*`），调用方应以 `StatePortPair` 暴露的实际名称为准；导入器同时将该输入注册为图输入（`graph.add_input`）并挂载初始权重（`graph.set_initializer`）。
    - 由于 `ir_version = 14 >= 4`，`Graph::is_constant_initializer` 对该值返回 `false`，保证 `ConstantFolding` 绝不内联或抹除状态输入。
-   - 在 `onnx-runtime-session` 执行时（`executor/initializer_defaults.rs`），第 0 步省略状态输入会自动回填初始张量，第 1..N 步则由调用方把上一步的状态输出传回覆盖。
+   - 在 `nxrt-session` 执行时（`executor/initializer_defaults.rs`），第 0 步省略状态输入会自动回填初始张量，第 1..N 步则由调用方把上一步的状态输出传回覆盖。
 2. **元数据层面（`metadata.rs` → 统一 `v1` `InferenceMetadata`）**：
    - 当图包含有状态 I/O（或启用 `MetadataPolicy::Always`）时，自动合成单组件 `WorkflowSpec`、`WorkflowStateCell`（`Semantic` / `Session` / `Runtime` / `Exclusive` 租约）以及针对 rank `>= 1` 状态单元的 `serving.state_service.groups`。
    - 初始状态编码方面，均匀初值压缩为 `LiteralValue::Scalar`，非均匀初值仅在不超过 65,536 元素且数据类型/值可无损表示为元数据字面量时内联为 `LiteralValue::Elements`（超出上限或不可无损表达时会拒绝合成；若仅需在图中保留 IR >= 4 初始化器而跳过元数据合成，可设置 `ImportOptions::metadata_policy = MetadataPolicy::Never`）。
-   - 合成文档统一写入 `onnx_genai_metadata::SCHEMA_VERSION`（`"v1"`，读取方规范化为 `v1.0`），并立即经过 `parse_metadata_json` 校验，确保产物与运行时消费方完全同源。
+   - 合成文档统一写入 `nxrt_metadata::SCHEMA_VERSION`（`"v1"`，读取方规范化为 `v1.0`），并立即经过 `parse_metadata_json` 校验，确保产物与运行时消费方完全同源。
 
 > [!important] 精确类型提升与数值语义保持
 > `promotion.rs` 复现 PyTorch 的三层提升优先级（高维张量 > 0-D 标量张量 > Python 标量，以及 `float16 + bfloat16 -> float32`）。对于 `int64` 标量与有符号/无符号地板除（floor division），降级代码避免经由浮点往返，防止大整数精度丢失。
@@ -85,7 +85,7 @@ PyTorch `ExportedProgram` 通过 `OutputSpec::BufferMutation` 与 `OutputSpec::P
 | `linalg` & `linalg_functions` | 矩阵求逆、Cholesky、三角/LU 求解、QR、SVD、Eigh 及派生算子（`slogdet`、谱/核范数、`pinv`、`matrix_rank`、`cond`、`lstsq` 的默认/`gelsy`/`gelsd`/`gelss` driver，拒绝 `gels`） | 8 个 **`pkg.torch.aten` opset 1** 算子（原生 CPU EP 分块 BLAS-3 与 CUDA EP NVRTC 双端直认），并为其中 5 个（`linalg_inv`、`linalg_solve_triangular`、`linalg_cholesky_ex`、`linalg_lu_factor_ex`、`linalg_lu_solve`）自动附加无捕获、多态的标准 opset 29 `graph.model_functions` 回退体 |
 
 - **原生双端直认 + 5 算子可移植回退**：原生 CPU EP（分块 BLAS-3 SIMD/FMA）与 CUDA EP（运行时 NVRTC 内核）均直接认领全部 8 个 `pkg.torch.aten` 线性代数节点而不内联；对于附带 `FunctionProto` 的 5 个算子（`linalg_inv`、`linalg_solve_triangular`、`linalg_cholesky_ex`、`linalg_lu_factor_ex`、`linalg_lu_solve`），支持 model-local `FunctionProto` 及对应 opset 29 算子的通用 ONNX 运行时可内联执行（`linalg_qr`、`linalg_svd`、`linalg_eigh` 不附带回退函数体，需由支持该自定义算子的 EP 执行）。
-- **导入期自动标准融合（`ImportOptions::optimize` + `fuse_standard_ops` + `run_shape_inference`，三者默认均为 `true`）**：当 `optimize` 与 `fuse_standard_ops` 同时开启时，Stage 5 运行 `onnx_runtime_optimizer::standard_fusion_passes()`（`GroupedMatMulTransposeFusion -> ConstantFolding -> DeadNodeElimination -> StandardOpFusion -> ConstantFolding -> DeadNodeElimination`），并在 `run_shape_inference` 为 `true` 时重跑形状推断。满足准入条件的分解模式会被融合为标准 `ai.onnx` 算子（`RotaryEmbedding`、`LinearAttention`、`RMSNormalization`、`LayerNormalization`、`Attention`、`Gelu`、`Swish`），整张导入图及 `convert` 导出的 `.onnx` 仍统一声明 `ai.onnx` opset 29（详见 [[architecture/Graph IR and Pattern Rewriter]]）。
+- **导入期自动标准融合（`ImportOptions::optimize` + `fuse_standard_ops` + `run_shape_inference`，三者默认均为 `true`）**：当 `optimize` 与 `fuse_standard_ops` 同时开启时，Stage 5 运行 `nxrt_optimizer::standard_fusion_passes()`（`GroupedMatMulTransposeFusion -> ConstantFolding -> DeadNodeElimination -> StandardOpFusion -> ConstantFolding -> DeadNodeElimination`），并在 `run_shape_inference` 为 `true` 时重跑形状推断。满足准入条件的分解模式会被融合为标准 `ai.onnx` 算子（`RotaryEmbedding`、`LinearAttention`、`RMSNormalization`、`LayerNormalization`、`Attention`、`Gelu`、`Swish`），整张导入图及 `convert` 导出的 `.onnx` 仍统一声明 `ai.onnx` opset 29（详见 [[architecture/Graph IR and Pattern Rewriter]]）。
 - **未覆盖算子报错**：顶层图若仍遇到未实现的 ATen 算子，`ImportError::UnsupportedOps` 会按唯一 `(target, input summary)` 汇总并一次性明确报告（高阶子图在遇到首个不支持算子时立即返回）。
 
 ## 形式化来源

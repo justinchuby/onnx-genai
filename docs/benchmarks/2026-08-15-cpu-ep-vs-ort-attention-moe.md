@@ -611,7 +611,7 @@ every kernel.
 
 **Why `Softmax` is not deferred despite losing every cell.** It is the anchor of
 this repo's own attention fusion: `MatMul → (Mul|Div) → [Add(mask)] → Softmax →
-MatMul` collapses into a fused SDPA kernel in `onnx-runtime-optimizer`'s fusion
+MatMul` collapses into a fused SDPA kernel in `nxrt-optimizer`'s fusion
 pass (`fusion/mod.rs:207,528`), which runs on plugin-claimed subgraphs via
 `ep.custom_passes()`. Deferring the standalone node removes the anchor and
 fragments the SDPA core across the EP boundary — claim QKᵀ, hand the scores to
@@ -651,7 +651,7 @@ does not support deferral. A future deferral needs a fused-graph measurement.
 for some time. When the caller binds the graph's `present_key`/`present_value`
 outputs onto the **same memory** as the `past_key`/`past_value` inputs at full
 physical capacity, `detect_inplace_kv`
-(`crates/onnx-runtime-ep-cpu/src/kernels/group_query_attention.rs`) recognises
+(`crates/nxrt-ep-cpu/src/kernels/group_query_attention.rs`) recognises
 the aliasing structurally — identical origins, exact capacity, contiguous, K and
 V disjoint — and the step appends only the new token's rows. History is already
 resident; nothing is recopied.
@@ -740,12 +740,12 @@ capacity `[B, H_kv, C, D]` while the kernel operates on `[0, total)`.
 Models that build their cache with a plain `Concat(past, new)` instead cannot do
 this, and the reason is not a missing optimisation — it is the binding ABI:
 
-* `ExternalValue` (`crates/onnx-runtime-session/src/executor/state.rs:638-646`)
+* `ExternalValue` (`crates/nxrt-session/src/executor/state.rs:638-646`)
   carries `dtype, shape, accepts_subshape, ptr, len, alignment, device`. The one
   knob that looks like it might help — `accepts_subshape` — is a bounded per-dim
   `valid ≤ capacity` check (`accepts_output`), not strides. **There is no strides
   field.** A device-bound value is always dense.
-* `DeviceIoBinding` (`crates/onnx-runtime-session/src/tensor.rs:316`) does carry
+* `DeviceIoBinding` (`crates/nxrt-session/src/tensor.rs:316`) does carry
   `physical_shape` (capacity) and `logical_shape` (valid prefix), and
   `kernel_input_shape()` exposes the logical prefix to kernels. But because the
   value is dense, a logical prefix is only *correct* when the growing axis is the
@@ -1602,7 +1602,7 @@ that never run a parallel kernel at all.
 Nothing in §22 would have found this. Every benchmark here runs a model, and any
 model already has the pool up; the cost is invisible once it is paid. What found
 it was the Miri job, which reported UB inside `crossbeam-epoch`'s epoch reclaim
-during pool teardown in `onnx-runtime-session`'s `tensor::tests` and
+during pool teardown in `nxrt-session`'s `tensor::tests` and
 `sequence::tests` - test binaries that had previously never started Rayon.
 
 The UB is in crossbeam's provenance handling under Stacked Borrows, not in this
@@ -1620,7 +1620,7 @@ nothing touches Rayon, which is what the "decode-shaped graphs are untouched"
 claim was always supposed to mean.
 
 One caveat on calling the report a false positive. During review of this fix a
-full `-p onnx-runtime-ep-cpu --lib` run died with SIGSEGV once at process exit
+full `-p nxrt-ep-cpu --lib` run died with SIGSEGV once at process exit
 and then passed three times, on a host under heavy contention. That is not
 caused by this change - the parallel-copy tests start Rayon whatever the gate
 order - but it is the same teardown path Miri objects to, so "known false
@@ -2452,12 +2452,12 @@ shapes is unattributed and is the next thing to chase on this axis.
 > measured. The main table in §29.3, and every ratio in §18 and §27, is an **MLAS-arm**
 > number. See §31.6 for exactly which tables are affected.
 
-`onnx-genai-bench` declares `required-features = ["mlas"]`, so `bench_generic` can only
+`nxrt-bench` declares `required-features = ["mlas"]`, so `bench_generic` can only
 be built with MLAS linked in. Every ratio published in this document - including §27's
 66-cell grid - was therefore produced by the **MLAS-linked build**, and where a kernel
 has an MLAS arm (`softmax_rows_serial` does) that arm is what was measured.
 
-`mlas` is **not** a default feature of `onnx-runtime-ep-cpu`. The build that ships runs
+`mlas` is **not** a default feature of `nxrt-ep-cpu`. The build that ships runs
 the pure-Rust arm. For this change that distinction does not affect the conclusion,
 because the removed copy sat at the shared, arm-agnostic `softmax_rows` call site and
 both arms lose it identically. But it does mean the *magnitude* of the win on the
@@ -2578,7 +2578,7 @@ evidence the test is sound until you know *why* it did not fire.
 
 ### 31.1 The defect
 
-`crates/onnx-genai-bench/Cargo.toml` declared:
+`crates/nxrt-bench/Cargo.toml` declared:
 
 ```toml
 [[bin]]
@@ -2587,7 +2587,7 @@ required-features = ["mlas"]
 ```
 
 `bench_generic` contains **no MLAS references at all**. The requirement was gratuitous.
-But `mlas` is not a default feature of `onnx-runtime-ep-cpu`, so the effect was that the
+But `mlas` is not a default feature of `nxrt-ep-cpu`, so the effect was that the
 only binary anyone benchmarked with was the one configuration production never builds.
 
 Every ratio in this document up to §30 was therefore an MLAS-arm measurement, read and
@@ -3946,7 +3946,7 @@ Nesting is no longer open. §36.8 left it as an argument rather than a number:
 a `par_chunks_mut` for `m > 1` with `parallel_columns` set, and the eight job
 slots were said to bound the surplus by declining it back to the caller. That is
 now measured by `nested_dispatch_slot_pressure` in
-`crates/onnx-runtime-ep-cpu/tests/task_runtime_latency.rs`, which reproduces the
+`crates/nxrt-ep-cpu/tests/task_runtime_latency.rs`, which reproduces the
 shape directly — an outer `par_chunks_mut` over rows, an inner
 `task_runtime::for_each_range` in each — and reads the pool counters across it.
 
@@ -4104,7 +4104,7 @@ per step for 2x the work. The dispatch was not wrong; it was calibrated for a
 regime that batch decode does not occupy.
 
 **#1421 — the RMSNorm fold's hidden-size floor.** `CudaSkipRmsNormMatMulFusion`
-folds gamma into gate/up only for `hidden >= 1280` (`crates/onnx-runtime-ep-cuda/src/optimizer.rs:1295`). That
+folds gamma into gate/up only for `hidden >= 1280` (`crates/nxrt-ep-cuda/src/optimizer.rs:1295`). That
 floor was calibrated on **M=1** throughput, where the prologue costs ~0.7 ms on
 tiny decoders. At M>=2 the segmentation penalty it causes is ~20 ms — more than
 an order of magnitude larger than the cost it was protecting against. The floor
@@ -4875,10 +4875,10 @@ the routing code, with no timing at all, and the answer is no:
   `with_decode_pool_scope`. Neither is a process-global, so no other thread's
   decode loop can turn this on for the benchmark's engine thread.
 * The only production callers of that scope are under
-  `onnx-genai-engine/src/native_decode/` -- the generation loop in `cpu.rs`
+  `nxrt-engine/src/native_decode/` -- the generation loop in `cpu.rs`
   (445, 578, 584) and the speculative proposer (`proposer.rs:325`).
   `bench_generic` never mentions `native_decode`; it drives graphs through
-  `onnx-runtime-session`.
+  `nxrt-session`.
 
 So on a single-node SDPA/MHA graph the flag is false and **the SPMD pool is
 never entered**, which means the per-worker cpus 0-15 assignment `#1729` fixed
@@ -4974,7 +4974,7 @@ while the native arm has nowhere else to go. And like reason 1 it grows with
 stands its auto-mask down:
 
 ```
-onnx-genai: CPU decode budget 16 bounds the prefill/MLAS Rayon pool; process
+nxrt: CPU decode budget 16 bounds the prefill/MLAS Rayon pool; process
 CPU affinity is left to the explicit ONNX_GENAI_CPU_DECODE_AFFINITY setting
 ```
 

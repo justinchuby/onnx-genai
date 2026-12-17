@@ -1,7 +1,7 @@
 import ast, os, pathlib, subprocess, hashlib, json, statistics
 root=pathlib.Path('/tmp/nxrt-compact-wire-grants');os.chdir(root)
 def sha(b): return hashlib.sha256(b).hexdigest()
-env=os.environ.copy();env.update(CARGO_TARGET_DIR='/tmp/nxrt-erf-nan-target',CARGO_INCREMENTAL='0',ORT_ROOT='/Users/justinc/Documents/GitHub/onnx-genai/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt',RAYON_NUM_THREADS='1',MLAS_NUM_THREADS='1',OMP_NUM_THREADS='1',VECLIB_MAXIMUM_THREADS='1',ONNX_GENAI_MLAS_THREADPOOL_THREADS='1')
+env=os.environ.copy();env.update(CARGO_TARGET_DIR='/tmp/nxrt-erf-nan-target',CARGO_INCREMENTAL='0',ORT_ROOT='/Users/justinc/Documents/GitHub/nxrt/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt',RAYON_NUM_THREADS='1',MLAS_NUM_THREADS='1',OMP_NUM_THREADS='1',VECLIB_MAXIMUM_THREADS='1',ONNX_GENAI_MLAS_THREADPOOL_THREADS='1')
 env['ONNX_GENAI_ORT_LIB']=env['ORT_ROOT']+'/lib/libonnxruntime.1.32.0.dylib'
 for kind,driver,shapes in [('serial','/tmp/nxrt-neon-eight-perf-driver.py',[(8,512,64),(32,512,64),(4,4096,4)]),('session','/tmp/nxrt-neon-eight-session-driver.py',[(16,512,512,1,1)])]:
  raw=pathlib.Path('/tmp/nxrt-neon-eight-'+('perf' if kind=='serial' else 'session-perf'))

@@ -9,8 +9,8 @@ source: "earned (0.5B–20B CPU GGUF vs llama.cpp and Foundry Local SDK 2.5.0 ca
 # CPU GGUF profiling and optimization
 
 Load this skill whenever you benchmark, profile, or optimize native CPU GGUF
-inference (`onnx-runtime-ep-cpu`, `onnx-runtime-session`, `onnx-genai-engine`,
-or `onnx-genai-model-io`) against `llama.cpp` or Foundry Local. Pair it with
+inference (`nxrt-ep-cpu`, `nxrt-session`, `nxrt-engine`,
+or `nxrt-model-io`) against `llama.cpp` or Foundry Local. Pair it with
 [measurement-discipline](../measurement-discipline/SKILL.md) and
 [test-discipline](../test-discipline/SKILL.md).
 
@@ -177,7 +177,7 @@ invariants before editing kernels:
    off cross-platform dispatch entrypoints (`rows16_dot() -> Option<...>`) and gate
    x86-only constants/locals so `aarch64` builds cleanly under `-D warnings`.
 3. Run `cargo clippy --no-deps --all-targets -- -D warnings` on every touched crate
-   (plus `--features native-backend` for `onnx-genai-engine`) and all 3 repo policy
+   (plus `--features native-backend` for `nxrt-engine`) and all 3 repo policy
    scripts (`verify_cuda_test_honesty.py --source-scan`, `verify_documented_env_vars.py`,
    `workspace_test_packages.py verify-workflow-integrity`).
 4. Run a `gpt-6.2-sol` code review before pushing, and verify zero leftover local

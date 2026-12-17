@@ -21,7 +21,7 @@ classifiers = [
 dynamic = ["version"]
 
 [project.urls]
-repository = "https://github.com/justinchuby/onnx-genai"
+repository = "https://github.com/justinchuby/nxrt"
 
 [tool.maturin]
 manifest-path = "Cargo.toml"

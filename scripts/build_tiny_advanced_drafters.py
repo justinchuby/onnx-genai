@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build tiny Qwen3.6 MTP and EAGLE-3 ONNX drafter fixtures with Mobius.
 
-Run from the onnx-genai repository root:
+Run from the nxrt repository root:
 
     PYTHONPATH=/Users/justinc/Documents/GitHub/mobius/src \
       python scripts/build_tiny_advanced_drafters.py

@@ -1,6 +1,6 @@
 //! Lowering for ATen tensor factory ops (ported from `torch-onnx/_torchlib/ops/factories.py`).
 
-use onnx_runtime_ir::{Attribute, DataType, ValueId};
+use nxrt_ir::{Attribute, DataType, ValueId};
 
 use super::{DispatchOutcome, LoweringCtx, ScalarOrTensor};
 use crate::error::Result;

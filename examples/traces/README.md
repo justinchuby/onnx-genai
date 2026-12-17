@@ -1,6 +1,6 @@
 # Decode timeline traces
 
-Real per-span timelines captured from the onnx-genai decode loop with the
+Real per-span timelines captured from the nxrt decode loop with the
 env-gated profiler. Each file is a [Chrome Trace Event Format][ctf] document
 that [Perfetto][perfetto] and `chrome://tracing` read directly.
 
@@ -62,23 +62,23 @@ each other with no offset to negotiate.
 ### Regenerate
 
 ```bash
-cargo build --release -p onnx-genai-cli --features native-backend
+cargo build --release -p nxrt-cli --features native-backend
 P='Write a short Rust function that reverses a string.'
 MLX=<path to libonnxruntime_mlx_ep.dylib>
 
-ONNX_GENAI_EP=cpu ./target/release/onnx-genai \
+ONNX_GENAI_EP=cpu ./target/release/nxrt \
   --profile-trace examples/traces/qwen2.5-0.5b-ort-cpu.perfetto.json \
   generate models/qwen2.5-0.5b --prompt "$P" --max-new-tokens 24 --temperature 0
 
-ONNX_GENAI_METAL_EP_LIB=$MLX ./target/release/onnx-genai \
+ONNX_GENAI_METAL_EP_LIB=$MLX ./target/release/nxrt \
   --profile-trace examples/traces/qwen2.5-0.5b-ort-mlx.perfetto.json \
   generate models/qwen2.5-0.5b --prompt "$P" --max-new-tokens 24 --temperature 0
 
-ONNX_GENAI_BACKEND=native ./target/release/onnx-genai \
+ONNX_GENAI_BACKEND=native ./target/release/nxrt \
   --profile-trace examples/traces/qwen2.5-0.5b-native-cpu.perfetto.json \
   generate models/qwen2.5-0.5b --prompt "$P" --max-new-tokens 4 --temperature 0
 
-ONNX_GENAI_BACKEND=native ONNX_GENAI_METAL_EP_LIB=$MLX ./target/release/onnx-genai \
+ONNX_GENAI_BACKEND=native ONNX_GENAI_METAL_EP_LIB=$MLX ./target/release/nxrt \
   --profile-trace examples/traces/qwen2.5-0.5b-native-mlx.perfetto.json \
   generate models/qwen2.5-0.5b --prompt "$P" --max-new-tokens 12 --temperature 0
 ```
@@ -127,8 +127,8 @@ the host-argmax path, where `engine.logits_to_vec` is a per-token span.
 ```powershell
 # Windows / PowerShell; NVRTC must be on PATH (nvidia-cuda-nvrtc-cu12 wheel)
 $env:ORT_ROOT = "...\onnxruntime-win-x64-gpu_cuda12-1.27.0"
-cargo build --release -p onnx-genai-bench `
-  --features bench-ort,onnx-genai-ort/cuda --bin profile_decode
+cargo build --release -p nxrt-bench `
+  --features bench-ort,nxrt-ort/cuda --bin profile_decode
 
 $env:ONNX_GENAI_TRACE = "examples\traces\onnx-genai-cuda-device-argmax.perfetto.json"
 $env:ONNX_GENAI_PROFILE = "1"

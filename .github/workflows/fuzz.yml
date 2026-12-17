@@ -4,18 +4,18 @@ on:
   pull_request:
     paths:
       - .github/workflows/fuzz.yml
-      - crates/onnx-runtime-ir/Cargo.toml
-      - crates/onnx-runtime-ir/src/**
-      - crates/onnx-runtime-ir/fuzz/**
+      - crates/nxrt-ir/Cargo.toml
+      - crates/nxrt-ir/src/**
+      - crates/nxrt-ir/fuzz/**
   push:
     branches:
       - main
       - ci/**
     paths:
       - .github/workflows/fuzz.yml
-      - crates/onnx-runtime-ir/Cargo.toml
-      - crates/onnx-runtime-ir/src/**
-      - crates/onnx-runtime-ir/fuzz/**
+      - crates/nxrt-ir/Cargo.toml
+      - crates/nxrt-ir/src/**
+      - crates/nxrt-ir/fuzz/**
   workflow_dispatch:
     inputs:
       seconds:
@@ -52,8 +52,8 @@ jobs:
             ~/.cargo/bin/cargo-fuzz
             ~/.cargo/registry
             ~/.cargo/git
-            crates/onnx-runtime-ir/fuzz/target
-          key: ${{ runner.os }}-fuzz-${{ env.CARGO_FUZZ_VERSION }}-${{ hashFiles('crates/onnx-runtime-ir/fuzz/Cargo.lock') }}
+            crates/nxrt-ir/fuzz/target
+          key: ${{ runner.os }}-fuzz-${{ env.CARGO_FUZZ_VERSION }}-${{ hashFiles('crates/nxrt-ir/fuzz/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-fuzz-${{ env.CARGO_FUZZ_VERSION }}-
 
@@ -69,12 +69,12 @@ jobs:
       - name: Replay seeds and run bounded coverage-guided fuzzing
         env:
           SECONDS_PER_TARGET: ${{ inputs.seconds || '60' }}
-        run: crates/onnx-runtime-ir/fuzz/ci.sh "$SECONDS_PER_TARGET"
+        run: crates/nxrt-ir/fuzz/ci.sh "$SECONDS_PER_TARGET"
 
       - name: Upload crash reproducers
         if: failure()
         uses: actions/upload-artifact@v7
         with:
           name: pattern-fuzz-artifacts
-          path: crates/onnx-runtime-ir/fuzz/artifacts/
+          path: crates/nxrt-ir/fuzz/artifacts/
           if-no-files-found: ignore

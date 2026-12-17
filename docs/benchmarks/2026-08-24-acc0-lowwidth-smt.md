@@ -1,7 +1,7 @@
 # The t=2 sub-one-core CPU reading is not SMT co-location — and does not reproduce
 
 Date: 2026-08-24 · Owner: Roy · Base: `7bf32c5f4`
-Probe: `crates/onnx-runtime-ep-cpu/benches/acc0_lowwidth_smt.py`
+Probe: `crates/nxrt-ep-cpu/benches/acc0_lowwidth_smt.py`
 
 ## The claim under test
 

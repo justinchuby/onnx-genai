@@ -35,7 +35,7 @@ the per-family inventory, priority order and graduation rule below.
 | **NativeOverMlas** | our chunking / parallelism / repair around an MLAS inner primitive, again research-only. |
 | **Graduated** | a family where native is correct and at least as fast as the reference. Nothing is outstanding; the reference is no longer interesting. |
 
-`crates/onnx-runtime-ep-cpu/src/dispatch_ledger.rs` is the machine-readable form
+`crates/nxrt-ep-cpu/src/dispatch_ledger.rs` is the machine-readable form
 of the same table, and `effective_backend()` reports what *this* build can
 actually reach — which, in every default build, is `Native` for every family.
 
@@ -58,7 +58,7 @@ second.
 #1091 — *the configuration we measured was not the configuration we shipped* —
 is fixed by the other half of this policy: benchmarks that link the reference
 must say so, the ledger records which route actually ran, and
-`crates/onnx-runtime-ep-cpu-plugin/tests/default_artifacts_are_mlas_free.rs`
+`crates/nxrt-ep-cpu-plugin/tests/default_artifacts_are_mlas_free.rs`
 proves the shipped artifact contains none of it.
 
 The absorption programme is unaffected by MLAS being non-default. A research
@@ -79,13 +79,13 @@ This is the part that is easy to state and easy to lose.
 
 Enforced by:
 
-- `crates/onnx-runtime-ep-cpu-plugin/tests/plugin_ort_e2e.rs` —
+- `crates/nxrt-ep-cpu-plugin/tests/plugin_ort_e2e.rs` —
   `every_fixture_loads_with_cpu_fallback_disabled` and
   `no_supported_node_is_ever_left_to_the_ort_cpu_ep` run every fixture with
   `session.disable_cpu_ep_fallback=1`, so an unclaimed node fails session
   creation instead of quietly running on ORT's CPU EP. CI runs this suite in
   **both** feature configurations.
-- `crates/onnx-runtime-ep-cpu-plugin/tests/default_artifacts_are_mlas_free.rs`
+- `crates/nxrt-ep-cpu-plugin/tests/default_artifacts_are_mlas_free.rs`
   — the stronger statement, at four levels: no `default` feature list activates
   MLAS, a default build resolves no `mlas-sys`, the default cdylib's **whole**
   symbol table contains **zero** MLAS symbols, and the wheel never asks cargo
@@ -98,12 +98,12 @@ Enforced by:
 
 ## The dispatch ledger
 
-`crates/onnx-runtime-ep-cpu/src/dispatch_ledger.rs` records, per kernel family,
+`crates/nxrt-ep-cpu/src/dispatch_ledger.rs` records, per kernel family,
 the route we plan to take and the evidence for it: dtypes, ISA dispatch, thread
 model, and the shape gate that chooses between routes.
 
 ```console
-$ NXRT_CPU_DISPATCH_LEDGER=1 cargo test -p onnx-runtime-ep-cpu \
+$ NXRT_CPU_DISPATCH_LEDGER=1 cargo test -p nxrt-ep-cpu \
       --test native_vs_mlas_differential -- --nocapture
 ```
 
@@ -472,13 +472,13 @@ not establish a speedup or absorption verdict without remeasurement.
 
 Unpacked:
 
-- **Correctness first.** `crates/onnx-runtime-ep-cpu/tests/native_vs_mlas_differential.rs`
+- **Correctness first.** `crates/nxrt-ep-cpu/tests/native_vs_mlas_differential.rs`
   holds the two routes against each other in one binary, including special
   values (±inf, NaN, extreme rows) where MLAS clamps and we do not. Byte
   identity is the default requirement; an f32 GEMM change may not preserve it,
   in which case quantify the deviation against a reference and say so.
 - **5%, not "faster".** Measured with
-  `cargo bench -p onnx-runtime-ep-cpu --bench native_vs_mlas`, which runs both
+  `cargo bench -p nxrt-ep-cpu --bench native_vs_mlas`, which runs both
   routes interleaved in one process and reports the median of 21 repetitions,
   then prints the verdict per case: `native-graduates` /
   `native-faster-but-under-5%` / `keep-mlas`. **One invocation's verdict is not
@@ -516,7 +516,7 @@ Unpacked:
      substitute for the interleaving.
   3. **Better still, measure foreign CPU on your own core set.** #1814 landed
      the measurement on `main` after this table was taken (now the
-     `onnx-runtime-hostmon` crate, and reported as `host_foreign` by
+     `nxrt-hostmon` crate, and reported as `host_foreign` by
      `bench_generic`).
      It reads busy jiffies on the process's `Cpus_allowed_list` and subtracts
      the process's own CPU, so the remainder is *foreign load on the cores you
@@ -553,7 +553,7 @@ did not.
 
 ### Current gap, measured
 
-`cargo bench -p onnx-runtime-ep-cpu --bench native_vs_mlas`, Linux x86-64,
+`cargo bench -p nxrt-ep-cpu --bench native_vs_mlas`, Linux x86-64,
 AVX2+FMA, one binary, interleaved, median of 21 reps per invocation. Native
 route is `SimdX86` (the AVX2 `x86_sgemm` we ship, not the portable fallback) for
 GEMM. Times are per unit of work — per multiply-accumulate for GEMM, per element
@@ -809,7 +809,7 @@ so it is the post-absorption gap, not the pre-absorption one.
 ## What linking the reference costs (research builds only)
 
 Linux x86-64, gcc 13.3.0, rustc/cargo 1.97.1, release cdylib
-(`libonnx_runtime_ep_cpu_plugin.so`), 32 cores. Re-measured against merge base
+(`libnxrt_ep_cpu_plugin.so`), 32 cores. Re-measured against merge base
 `c55a3fab3`.
 
 | | base `main` | this branch, default (shipped) | this branch, `--features mlas` (research) |
@@ -976,13 +976,13 @@ MLAS is off everywhere by default. To reach the reference deliberately:
 
 ```console
 # Differential correctness, native vs the reference, one binary:
-cargo test -p onnx-runtime-ep-cpu --features mlas --test native_vs_mlas_differential
+cargo test -p nxrt-ep-cpu --features mlas --test native_vs_mlas_differential
 
 # The A/B graduation benchmark:
-cargo bench -p onnx-runtime-ep-cpu --features mlas --bench native_vs_mlas
+cargo bench -p nxrt-ep-cpu --features mlas --bench native_vs_mlas
 
 # The plugin cdylib, for symbol-level comparison:
-cargo build -p onnx-runtime-ep-cpu-plugin --features mlas --release
+cargo build -p nxrt-ep-cpu-plugin --features mlas --release
 
 # A research wheel. Not publishable; release automation never sets this.
 NXRT_EP_CPU_RESEARCH_MLAS=1 pip wheel python/nxrt-ep-cpu

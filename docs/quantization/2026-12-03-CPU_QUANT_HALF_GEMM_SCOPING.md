@@ -13,7 +13,7 @@ The CPU EP already has a registered `com.microsoft::MatMulNBits` factory; it
 is not a missing-op problem.  Its implementation accepts f32 A/scales/output,
 uint8 packed B, optional packed uint8 zero points, and the standard
 `[N, ceil(K/block_size), block_size*bits/8]` B layout
-(`crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits.rs:102-134`).  It
+(`crates/nxrt-ep-cpu/src/kernels/matmul_nbits.rs:102-134`).  It
 supports 2- and 4-bit weights (`matmul_nbits.rs:53-91`).
 
 This is a mixed implementation, not merely dequantize-then-f32-GEMM:
@@ -29,7 +29,7 @@ This is a mixed implementation, not merely dequantize-then-f32-GEMM:
 
 The registry also contains private `pkg.nxrt._private::BlockQuantizedMatMul` and
 `BlockQuantizedMoE` alongside `MatMulNBits`
-(`crates/onnx-runtime-ep-cpu/src/kernels/mod.rs:235-247`), and
+(`crates/nxrt-ep-cpu/src/kernels/mod.rs:235-247`), and
 `com.microsoft::QMoE` (`kernels/mod.rs:372-373`).  Standard registered
 quantization ops are `QuantizeLinear`, `DequantizeLinear`, and
 `DynamicQuantizeLinear` (`kernels/mod.rs:209-211`, `547-557`).  There is no
@@ -48,7 +48,7 @@ that invariant; a genuinely new registered op would require updating `+85`.
 ### f16/bf16 today
 
 The dtype contract deliberately stores f16/bf16 as 2-byte values but computes
-them in f32 (`crates/onnx-runtime-ep-cpu/src/dtype.rs:12-22`).  `MatMul` uses
+them in f32 (`crates/nxrt-ep-cpu/src/dtype.rs:12-22`).  `MatMul` uses
 `to_dense_f32_widen` for both operands/cache materialization
 (`kernels/matmul.rs:63-81`) and then invokes only an f32 GEMM backend
 (`kernels/matmul.rs:108-167`).  The same f32-widen/narrow pattern is used by
@@ -67,7 +67,7 @@ representation project.
 The evidence shows that CPU-relevant LLM exports do emit this op.  The
 quantized GLM-5.2 engine E2E fixture says block-32 asymmetric int4 projections
 and expert MLPs emit `com.microsoft::MatMulNBits`
-(`crates/onnx-genai-engine/tests/glm_tiny_quant_e2e.rs:1-18`), and progress
+(`crates/nxrt-engine/tests/glm_tiny_quant_e2e.rs:1-18`), and progress
 records 34 such nodes in the GLM graph
 (`docs/status/PROGRESS.md:39-44`).  Fused GLM/DeepSeek expert exports can instead
 emit `QMoE` (`docs/status/PROGRESS.md:32-35`), so SQNBitGemm is primarily the dense
@@ -76,7 +76,7 @@ projection and unfused-expert lever, not a QMoE replacement.
 The checked-in engine/config layer recognizes Qwen architecture metadata and
 f16/bf16 KV dtypes (`crates/onnx-genai-genai-config/src/lib.rs:51-79`,
 `237-244`), and an existing Qwen2.5 int4 CPU-versus-CUDA smoke loads an
-int4 ONNX model (`crates/onnx-genai-engine/src/native_decode.rs:1004-1024`).
+int4 ONNX model (`crates/nxrt-engine/src/native_decode.rs:1004-1024`).
 This tree has no checked-in real Gemma/Qwen/DeepSeek/GLM ONNX artifact from
 which to generalize every export.  The affirmative model-format evidence is
 GLM int4 (and the Qwen int4 smoke); the fp32 DeepSeek synthetic E2E in
@@ -207,7 +207,7 @@ Option B is a vendor/kernel acquisition project before it is a wiring task.
    alignment, availability, pack, and execute explicit.
 2. Add a focused `mlas-sys` test/probe for W4 block-32 f32 and verify the
    Sapphire Rapids VNNI availability result.
-3. In `crates/onnx-runtime-ep-cpu/src/kernels/matmul_nbits.rs`, introduce an
+3. In `crates/nxrt-ep-cpu/src/kernels/matmul_nbits.rs`, introduce an
    `OnceLock` MLAS packed-weight cache keyed by the existing constant-input
    contract.  Dispatch MLAS first only for exact supported standard layouts;
    retain every current fallback.

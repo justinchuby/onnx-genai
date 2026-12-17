@@ -9,7 +9,7 @@ flat JSON map:
 
 where a value of the form `[src_id, slot]` links to another node's output.
 
-`onnx-genai-comfyui-config` reads that document and lowers it into the canonical
+`nxrt-comfyui-config` reads that document and lowers it into the canonical
 `pipeline.workflow` inference metadata this runtime executes. This page is the
 whole design: what the importer produces, what it refuses, and why the direction
 only goes one way.
@@ -216,11 +216,11 @@ under review is readable in a diff; the runtime accepts either encoding.
 
 ```bash
 # Convert only.
-cargo run -p onnx-genai-comfyui-config --bin comfyui_to_metadata -- \
+cargo run -p nxrt-comfyui-config --bin comfyui_to_metadata -- \
     --out package/inference_metadata.yaml workflow.json
 
 # Convert, then execute on the generic workflow engine.
-cargo run -p onnx-genai --bin run_comfyui -- \
+cargo run -p nxrt --bin run_comfyui -- \
     --package package --output image.ppm workflow.json
 ```
 
@@ -232,9 +232,9 @@ executed by the generic workflow runtime from the emitted metadata.
 
 | What | Where |
 | --- | --- |
-| Graph walking, lowering, every fail-closed refusal | `crates/onnx-genai-comfyui-config/src/tests.rs` |
-| Golden document, determinism, artifact resolution | `crates/onnx-genai-comfyui-config/tests/golden_workflow.rs` |
-| End-to-end execution against an independent reference | `crates/onnx-genai-engine/tests/comfyui_workflow_e2e.rs` |
+| Graph walking, lowering, every fail-closed refusal | `crates/nxrt-comfyui-config/src/tests.rs` |
+| Golden document, determinism, artifact resolution | `crates/nxrt-comfyui-config/tests/golden_workflow.rs` |
+| End-to-end execution against an independent reference | `crates/nxrt-engine/tests/comfyui_workflow_e2e.rs` |
 | Executable fixture package | `tests/fixtures/comfyui_workflows/txt2img_sd15/` |
 
 Two properties are worth calling out:
@@ -251,7 +251,7 @@ Regenerate the fixture package with:
 
 ```bash
 python scripts/build_comfyui_workflow_fixture.py
-cargo run -p onnx-genai-comfyui-config --bin comfyui_to_metadata -- --textproto \
+cargo run -p nxrt-comfyui-config --bin comfyui_to_metadata -- --textproto \
     --out tests/fixtures/comfyui_workflows/txt2img_sd15/inference_metadata.yaml \
     tests/fixtures/comfyui_workflows/txt2img_sd15/workflow.json
 ```

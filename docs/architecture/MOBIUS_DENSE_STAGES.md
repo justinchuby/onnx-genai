@@ -28,7 +28,7 @@ The shared optional-stage wrapper covers F32/F16/BF16 cache, dynamic batch, Toke
 A normalization stage and its affine parameters are separate facts. Optional pre/post slots use `Option<NormalizationWeights>`: `None` skips that normalization stage; `Some(NonAffine)` executes centered LayerNorm without original gamma or beta; `Some(Affine { scale, bias })` consumes the actual original scale and optional bias. The final `DenseWeights.output_norm` uses the same enum and validator, without a separate final-bias field. In this API, NonAffine is admitted for `NormalizationKind::Layer`; RMS still requires its original scale and rejects an additive normalization bias.
 
 ```rust
-use onnx_genai_mobius::models::dense::NormalizationWeights;
+use nxrt_mobius::models::dense::NormalizationWeights;
 
 let skipped_stage: Option<NormalizationWeights> = None;
 let centered_stage = Some(NormalizationWeights::NonAffine);

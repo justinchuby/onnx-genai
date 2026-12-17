@@ -6,7 +6,7 @@ will (rightly) be skeptical of "rewrite it in Rust."
 right tool, and how adoption can be incremental and low-risk instead of a religious big-bang rewrite.
 
 This is deliberately not a hype piece. If you are an expert, hype is what makes you distrust the
-argument. Everything below is grounded in a **working existence proof**: `onnx-genai`, an independent
+argument. Everything below is grounded in a **working existence proof**: `nxrt`, an independent
 Rust reimplementation of the ONNX Runtime GenAI stack (and a partial `onnx-runtime-*` runtime layer),
 plus `onnxruntime-ep-mlx`, a **pure-Rust ONNX Runtime plugin execution provider that loads into stock,
 unmodified ORT**. Those two codebases are used here only as *evidence that the approach is executable* —
@@ -41,19 +41,19 @@ path that doesn't bet the runtime).
 
 ## 1. The existence proof (the receipts)
 
-These numbers come from `onnx-genai` + `onnxruntime-ep-mlx` — an independent, working reimplementation
+These numbers come from `nxrt` + `onnxruntime-ep-mlx` — an independent, working reimplementation
 built to test exactly this question. They are offered as *proof the approach compiles, runs, tests,
 and ships*, not as code for ORT to consume.
 
 | Layer | Crate(s) | Rust LOC | `unsafe` | Tests | Nature |
 |---|---|---:|---:|---:|---|
-| ONNX IR | `onnx-runtime-ir` | 2,113 | 1 | 40 | pure logic |
-| Graph optimizer | `onnx-runtime-optimizer` | 3,273 | 1 | 47 | pure logic |
-| Memory planner | `onnx-runtime-memory` | 1,190 | 2 | 13 | pure logic |
-| CPU EP + kernels | `onnx-runtime-ep-cpu` | 16,122 | 29 | 328 | **real compute** (elementwise, pooling, softmax, …) |
-| Paged KV cache | `onnx-genai-kv` | 5,718 | **0** | 56 | pure logic (paged + quantized KV) |
-| Scheduler | `onnx-genai-scheduler` | 965 | **0** | 13 | pure logic |
-| C-ABI / CUDA bridges | `onnx-runtime-capi`, `onnx-genai-ort`, `onnx-runtime-ep-cuda` | — | 139 / 98 / 70 | — | **FFI boundary** |
+| ONNX IR | `nxrt-ir` | 2,113 | 1 | 40 | pure logic |
+| Graph optimizer | `nxrt-optimizer` | 3,273 | 1 | 47 | pure logic |
+| Memory planner | `nxrt-memory` | 1,190 | 2 | 13 | pure logic |
+| CPU EP + kernels | `nxrt-ep-cpu` | 16,122 | 29 | 328 | **real compute** (elementwise, pooling, softmax, …) |
+| Paged KV cache | `nxrt-kv` | 5,718 | **0** | 56 | pure logic (paged + quantized KV) |
+| Scheduler | `nxrt-scheduler` | 965 | **0** | 13 | pure logic |
+| C-ABI / CUDA bridges | `nxrt-capi`, `nxrt-ort`, `nxrt-ep-cuda` | — | 139 / 98 / 70 | — | **FFI boundary** |
 | MLX plugin EP (sibling repo) | `onnxruntime-ep-mlx` | 22,180 | 521 | 1000+ | **FFI-heavy** (every MLX op is a C call) |
 
 The shape of the numbers is the whole argument: **the pieces that are pure logic are almost entirely
@@ -79,7 +79,7 @@ through the whole codebase the way `reinterpret_cast` and raw pointers do in C++
 ### Extensibility: the rewrite adds what OGA doesn't have
 
 The strongest test of "too model-specific / not extensible" is whether the successor onboards
-*new capabilities* fast. `onnx-genai` — the standard-driven Rust reimplementation of OGA — is being
+*new capabilities* fast. `nxrt` — the standard-driven Rust reimplementation of OGA — is being
 built by an **agent team** and is already reaching past OGA's surface into modalities OGA does not
 support: **diffusion, multimodal (vision + audio), and audio-to-audio** pipelines, added as
 declared-metadata + trait-plugin extensions rather than new bespoke model dispatch. This is the
@@ -109,7 +109,7 @@ overhead that this document should not launder into a pure engine-vs-engine resu
   and total in the measured run. (`docs/benchmarks/2026-07-13-H200-cuda-onnxgenai-vs-ollama-foundry.md`.)
 
 > **[PLACEHOLDER — clean OGA head-to-head, to be filled in]**
-> Definitive numbers will compare **onnx-genai against onnxruntime-genai's C API directly** (no Foundry
+> Definitive numbers will compare **nxrt against onnxruntime-genai's C API directly** (no Foundry
 > Local server in the loop), on the **same ORT build, model, EP, tokenizer, sampling, and hardware**,
 > reporting TTFT and inter-token latency (median + p95/p99), tokens/sec under concurrent load, and peak
 > memory — on **CPU and CUDA**. Author's summary of current results: *CPU decode already exceeds OGA;
@@ -229,11 +229,11 @@ verdict as "promising fit, with early-but-favorable perf signal, pending the ful
 
 | Component type | Rust advantage | Verdict (qualitative) |
 |---|---|---|
-| Graph IR / optimizer / partitioner | Sum types + exhaustive `match` model op-graphs perfectly; refactors are compiler-checked | **Strong Rust fit** (see `onnx-runtime-ir`, `-optimizer`) |
-| KV cache / scheduler / batching | Ownership models buffer lifetimes and aliasing; 0 `unsafe`, no data races | **Strong Rust fit** (`onnx-genai-kv`: 0 unsafe) |
+| Graph IR / optimizer / partitioner | Sum types + exhaustive `match` model op-graphs perfectly; refactors are compiler-checked | **Strong Rust fit** (see `nxrt-ir`, `-optimizer`) |
+| KV cache / scheduler / batching | Ownership models buffer lifetimes and aliasing; 0 `unsafe`, no data races | **Strong Rust fit** (`nxrt-kv`: 0 unsafe) |
 | Session / EP glue / C-ABI | Must speak C ABI → `unsafe`, but contained; safe wrappers above it | **Rust fit, with a caveat** |
 | Sampling / detokenize / serving | Async + `Result` error handling + no GC pauses | **Rust fit** |
-| Elementwise / shape / movement kernels | Safe Rust is maintainable; perf parity for these simple kernels is plausible but unbenchmarked here | **Likely Rust fit** (`onnx-runtime-ep-cpu`) |
+| Elementwise / shape / movement kernels | Safe Rust is maintainable; perf parity for these simple kernels is plausible but unbenchmarked here | **Likely Rust fit** (`nxrt-ep-cpu`) |
 | GEMM / conv / attention hot kernels | No mature Rust ecosystem; vendor libs win | **C++ / reuse via FFI** |
 | CUDA / Metal device kernels | Written in CUDA/Metal regardless of host language | **Neutral** (host glue can be Rust) |
 
@@ -248,10 +248,10 @@ precisely where the experiment draws it.
 The reflexive objection is: "you still write `unsafe`, so what did safety buy you?" Two answers:
 
 1. **Containment is the point.** The ~650 `unsafe` occurrences are *concentrated at FFI boundaries*, not
-   spread through the logic. Five C-ABI / kernel crates (`onnx-runtime-ep-cuda`, `onnx-genai-ort`,
-   `onnx-runtime-capi`, `onnx-runtime-ep-cpu`, `onnx-runtime-dlpack`) hold roughly 80% of them, while the
-   pure-logic crates are near-zero: `onnx-genai-engine` has 2 `unsafe` in ~18k lines, `onnx-runtime-ir` /
-   `-optimizer` / `-shape-inference` have 1 each, `onnx-genai-kv` has 0. `unsafe` is greppable and lives
+   spread through the logic. Five C-ABI / kernel crates (`nxrt-ep-cuda`, `nxrt-ort`,
+   `nxrt-capi`, `nxrt-ep-cpu`, `nxrt-dlpack`) hold roughly 80% of them, while the
+   pure-logic crates are near-zero: `nxrt-engine` has 2 `unsafe` in ~18k lines, `nxrt-ir` /
+   `-optimizer` / `-shape-inference` have 1 each, `nxrt-kv` has 0. `unsafe` is greppable and lives
    at named boundaries, so reviewers spend their memory-safety attention where it actually applies. This
    is *not* a claim that the rest is bug-free — safe Rust still has logic, panic, arithmetic, and
    concurrency bugs that need ordinary review — but it does remove the *use-after-free / data-race*
@@ -443,14 +443,14 @@ substantially easier for Rust consumers, and no worse for everyone else.
 **Why Rust helps:**
 
 - **Cargo + crates.io is frictionless library reuse.** Every component is an independently versioned
-  crate. A collaborator who only wants graph fusion writes `onnx-runtime-ir = "…"` (+ `-optimizer`) in
+  crate. A collaborator who only wants graph fusion writes `nxrt-ir = "…"` (+ `-optimizer`) in
   `Cargo.toml` and has it — no vendoring, no CMake, no ABI matching, no system deps, no "which ORT
   build did you link against" (this holds for the pure-Rust crates like `-ir`/`-optimizer`; crates that
   bind ORT/CUDA/MLX still carry those native toolchain requirements). The experiment already proved the
   publish path end-to-end: the MLX EP is on crates.io, installable with `cargo add`. The C++ story is
   heavier — consume ORT and you link (or vendor) the monolith and match its ABI and compiler.
 - **Fine-grained crates = take only what you need.** The workspace is 31 crates with real boundaries
-  (`onnx-runtime-ir`, `-memory`, `-optimizer`, `-ep-cpu`, `-ep-cuda`, `onnx-genai-kv`, `-scheduler`,
+  (`nxrt-ir`, `-memory`, `-optimizer`, `-ep-cpu`, `-ep-cuda`, `nxrt-kv`, `-scheduler`,
   `-engine`, `-preprocess`, `-router`…). Depend on the three you use; the rest never enters your build.
   Feature flags (`default-features = false` + opt-in) trim further — a CUDA-free build, a tracer-free
   build. This cuts the *other* way too, and it's a lived contrast from building the experiment:
@@ -479,7 +479,7 @@ substantially easier for Rust consumers, and no worse for everyone else.
 **Honest caveats:**
 
 - **Rust source-level reuse is for Rust consumers.** A collaborator writing in C++/Python cannot `impl`
-  a Rust trait; they consume the same **C ABI** the runtime already exposes (`onnx-runtime-capi`, the
+  a Rust trait; they consume the same **C ABI** the runtime already exposes (`nxrt-capi`, the
   plugin-EP ABI). So Rust makes reuse *much* easier for Rust users and *no harder* for cross-language
   users — but the cross-language plugin story is the C ABI, exactly as today (and it works: the MLX EP
   is a C-ABI plugin loaded by unmodified C++ ORT). Python bindings (PyO3) can re-export the ergonomic
@@ -574,7 +574,7 @@ approach this document argues for. The sequence:
 
 - **Incubate risky work out-of-tree first.** Rust and the **Servo** research engine (a from-scratch,
   all-Rust browser engine) were the proving ground. Components were hardened in Servo, then transplanted
-  into Gecko — Firefox never bet the shipping product on unproven code. *(Our analog: `onnx-genai` /
+  into Gecko — Firefox never bet the shipping product on unproven code. *(Our analog: `nxrt` /
   `onnxruntime-mlx` are the out-of-tree experiment; proven pieces graduate into the mainline.)*
 - **Start with a small, self-contained, security-sensitive component.** The first Rust to ship in
   Firefox was the **MP4 metadata parser, in Firefox 48 (Aug 2016)** — a leaf that parses *untrusted*
@@ -657,7 +657,7 @@ This is the part to actually argue about. The path is **strangler-fig, not big-b
 1. **New components start in Rust.** KV cache, scheduler, engine, server, router, sampling — the
    experiment shows these are comfortable in Rust today, and they're greenfield anyway.
 2. **Wrap, don't rewrite, ORT first.** Bind the existing ORT via its C ABI (the experiment's
-   `onnx-genai-ort` does this). You get ORT's kernels and EPs immediately, with a safe Rust surface on
+   `nxrt-ort` does this). You get ORT's kernels and EPs immediately, with a safe Rust surface on
    top — exactly how the MLX EP ships: stock ORT + a Rust plugin.
 3. **(Hardest tier, explicitly experimental) reimplement *internal* runtime seams behind the ORT C
    API** — IR → optimizer → partitioner → memory planner → session — one at a time. Two honest caveats
@@ -695,7 +695,7 @@ the interface: the runtime C API surface and the plugin-EP ABI, versioned, with 
 This is cheap, uncontroversial, and unblocks everything else.
 
 **A. The clean performance bake-off (replaces the server-mediated Foundry Local numbers in §1).**
-- **Contestants:** `onnx-genai` (Rust) vs **onnxruntime-genai's C API directly** — *no* Foundry Local
+- **Contestants:** `nxrt` (Rust) vs **onnxruntime-genai's C API directly** — *no* Foundry Local
   server in the loop, so no daemon/HTTP overhead on either side.
 - **Held identical:** ORT build, model weights, EP, tokenizer, sampling, batching policy, hardware.
 - **Report:** TTFT and inter-token latency (median **+ p95/p99**); tokens/sec at batch-1 **and under
@@ -721,7 +721,7 @@ static-analysis feedback.
 
 **D. The extensibility study.** Time-to-add a capability OGA lacks — e.g. an **audio-to-audio** or
 **diffusion** pipeline — in each stack, from spec to passing fixture. This tests the "standard-driven,
-declaration-not-dispatch" thesis directly (the `onnx-genai` agent-team work is the Rust data point).
+declaration-not-dispatch" thesis directly (the `nxrt` agent-team work is the Rust data point).
 
 **E. The OGA parity matrix (prerequisite deliverable for proposition (b)).** A requirements matrix with
 explicit pass/fail gates: OGA public APIs, model families, multimodal preprocessing, structured
@@ -768,7 +768,7 @@ person (plus an agent) can execute that split, because the experiment already di
 
 ### Appendix: reproduce the numbers
 
-Numbers below are from the `onnx-genai` workspace (excluding the sibling `onnxruntime-mlx` repo, whose
+Numbers below are from the `nxrt` workspace (excluding the sibling `onnxruntime-mlx` repo, whose
 22,180 LOC / 521 `unsafe` are counted separately); "unsafe" counts *lines containing the keyword*
 (occurrences, not syntactic blocks). Re-run against `HEAD` — they grow as the experiment does.
 
@@ -780,6 +780,6 @@ grep -rn 'unsafe' crates --include='*.rs' | grep -v test | wc -l
 # tests
 grep -rn '#\[test\]\|#\[tokio::test\]' crates --include='*.rs' | wc -l
 # per-crate unsafe (shows the boundary concentration)
-for c in onnx-runtime-ir onnx-runtime-optimizer onnx-genai-kv onnx-runtime-capi onnx-runtime-ep-cuda; do
+for c in nxrt-ir nxrt-optimizer nxrt-kv nxrt-capi nxrt-ep-cuda; do
   echo "$c: $(grep -rn unsafe crates/$c --include='*.rs' | wc -l) unsafe"; done
 ```

@@ -7,8 +7,8 @@
 
 use std::collections::HashSet;
 
-use onnx_runtime_ir::linalg_ops::{OPSET as ATEN_LINALG_OPSET, TORCH_ATEN_DOMAIN};
-use onnx_runtime_ir::{Attribute, DataType, Graph, ModelFunctionKey, ValueId};
+use nxrt_ir::linalg_ops::{OPSET as ATEN_LINALG_OPSET, TORCH_ATEN_DOMAIN};
+use nxrt_ir::{Attribute, DataType, Graph, ModelFunctionKey, ValueId};
 
 use crate::builder::IrBuilder;
 use crate::error::Result;
@@ -219,12 +219,8 @@ pub(crate) fn emit_aten_linalg(
             out_ids.push(None);
         }
     }
-    let mut node = onnx_runtime_ir::Node::new_with_output_slots(
-        onnx_runtime_ir::NodeId(0),
-        op_type,
-        inputs,
-        out_ids.clone(),
-    );
+    let mut node =
+        nxrt_ir::Node::new_with_output_slots(nxrt_ir::NodeId(0), op_type, inputs, out_ids.clone());
     node.set_domain(TORCH_ATEN_DOMAIN);
     node.name = ctx.builder.fresh_name(op_type);
     for (k, v) in attrs {
@@ -374,7 +370,7 @@ fn ensure_linalg_operand(
 ) -> Result<(ValueId, DataType, bool)> {
     let dt = ctx.builder.dtype(x);
     if ctx.builder.is_complex(x) {
-        if !onnx_runtime_ir::linalg_ops::is_supported_complex_float(dt) {
+        if !nxrt_ir::linalg_ops::is_supported_complex_float(dt) {
             return Err(ctx.err(format!(
                 "complex {TORCH_ATEN_DOMAIN} linalg operator '{}' requires complex64 (Float32) \
                  or complex128 (Float64) storage, got {dt:?}",
@@ -383,7 +379,7 @@ fn ensure_linalg_operand(
         }
         return Ok((x, dt, true));
     }
-    if onnx_runtime_ir::linalg_ops::is_supported_float(dt) {
+    if nxrt_ir::linalg_ops::is_supported_float(dt) {
         Ok((x, dt, false))
     } else {
         let casted = ctx.builder.cast(x, DataType::Float32);

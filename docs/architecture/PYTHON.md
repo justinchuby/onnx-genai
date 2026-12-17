@@ -24,7 +24,7 @@ source .venv/bin/activate
 python -m pip install "maturin>=1.7,<2" numpy
 # Linux only: maturin needs patchelf to repair the development wheel.
 python -m pip install patchelf
-cd crates/onnx-runtime-python
+cd crates/nxrt-python
 maturin develop --release
 ```
 
@@ -186,7 +186,7 @@ are returned unchanged, and recursive/concurrent calls on the same Engine fail
 fast with an actionable error. The `!Send` engine is constructed, used and
 dropped on its owner thread; loading and generation release the caller's GIL.
 
-The independent `onnx-genai-server` distribution provides the CLI/server, not a
+The independent `nxrt-server` distribution provides the CLI/server, not a
 second Python Engine API. Optional reference libraries are selected/configured
 explicitly through the shared backend configuration; importing `nxrt` does not
 import ORT or an MLX Python package.

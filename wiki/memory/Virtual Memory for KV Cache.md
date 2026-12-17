@@ -54,7 +54,7 @@ updated: 2026-12-15
 不需要换指针。
 
 CUDA 驱动 API 里对应的就是这几个调用,本仓库在
-`crates/onnx-runtime-cuda-memory/src/virtual_memory.rs` 里直接用了它们:
+`crates/nxrt-cuda-memory/src/virtual_memory.rs` 里直接用了它们:
 
 | 阶段 | 驱动调用 | 做什么 |
 |---|---|---|
@@ -143,7 +143,7 @@ reservation**(而不是当作已释放),因为它确实还映射着。
 ### 容量真的不够时
 
 服务端不会 OOM 崩掉,也不返回 500。队列/容量准入拒绝时返回
-**HTTP 429 + `Retry-After`**(见 `crates/onnx-genai-server/`)。这是一个明确的
+**HTTP 429 + `Retry-After`**(见 `crates/nxrt-server/`)。这是一个明确的
 设计选择:显存压力是一种**背压**,应该让调用方重试,而不是让进程死。
 
 Windows 上还有一个平台差异:WDDM 在超预算时**默认回退到操作系统共享内存**
@@ -201,7 +201,7 @@ flowchart TD
 ### 能不能共享,是一道算术题
 
 这是本仓库一个很有特点的设计:**共享性不靠猜,靠算**。
-`crates/onnx-runtime-memory-governor/src/shareability.rs`:
+`crates/nxrt-memory-governor/src/shareability.rs`:
 
 ```text
 fragment_bytes                  = prefix_len × (该布局下每个片段的连续字节数)
@@ -287,7 +287,7 @@ sequenceDiagram
 >
 > | | **A:设备 VMM** | **B:主机分页 KV** |
 > |---|---|---|
-> | 位置 | `onnx-runtime-cuda-memory/{virtual_memory,vmm_allocator}.rs` | `onnx-genai-kv/{page_table,paged_cache}.rs` |
+> | 位置 | `nxrt-cuda-memory/{virtual_memory,vmm_allocator}.rs` | `nxrt-kv/{page_table,paged_cache}.rs` |
 > | 内存 | GPU 显存 | 主机 RAM(`HostPageStore`) |
 > | 机制 | 真实的 CUDA 驱动 VMM 调用 | **逻辑**分页 + 引用计数抽象 |
 > | 服务对象 | 原生 CUDA EP | CPU EP 的 Tier B paged GQA 解码 |
@@ -402,11 +402,11 @@ stream-ordered 延迟释放等)目前仍在**未合并的分支**上,不属于 `
 
 ## 证据来源
 
-- `crates/onnx-runtime-cuda-memory/src/virtual_memory.rs`
+- `crates/nxrt-cuda-memory/src/virtual_memory.rs`
   (`reserve` / `commit` / `release` / `CudaReservation::Drop` /
   `reserve_and_map_shared_prefix` / `map_shared_prefix_readonly` / `rollback_pooled_maps`)
-- `crates/onnx-runtime-memory-governor/src/shareability.rs`(共享性算术与拒绝理由)
-- `crates/onnx-genai-kv/src/{page_table,paged_cache}.rs`(主机分页 KV 与真正的 CoW)
+- `crates/nxrt-memory-governor/src/shareability.rs`(共享性算术与拒绝理由)
+- `crates/nxrt-kv/src/{page_table,paged_cache}.rs`(主机分页 KV 与真正的 CoW)
 - `docs/memory/MEMORY_ARCHITECTURE.md`(granularity 作为设备属性、布局与常驻性、
   共享性推导)
 - 相关 issue:#755(VMM 成为默认)、#782(seq-major BSNH)、#864/#874(WDDM 回退)、

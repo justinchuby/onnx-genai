@@ -164,7 +164,7 @@ def validate(root: Path, inventory: dict) -> dict:
             "conformance inventory version/revision differs from pinned routes; review both deliberately"
         )
     rows = contracts(
-        fixture, (root / "crates/onnx-genai-server/src/lib.rs").read_text()
+        fixture, (root / "crates/nxrt-server/src/lib.rs").read_text()
     )
     evidence = inventory["evidence"]
     if not evidence:

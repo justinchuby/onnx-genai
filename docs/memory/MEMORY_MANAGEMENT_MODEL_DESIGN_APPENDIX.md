@@ -327,7 +327,7 @@ CUDA managed memory is a separate capability with limited Windows support.
 
 Current evidence is uneven. VMM prefix sharing and native recurrent-prefix
 restore have parity/accounting tests. ORT hybrid restore correctly recomputes.
-Paged KV transaction logic exists, but device-backed `onnx-genai-kv` integration
+Paged KV transaction logic exists, but device-backed `nxrt-kv` integration
 with native CUDA is not implemented.
 
 ## H. Related work
@@ -366,7 +366,7 @@ with native CUDA is not implemented.
 Today the design is only partially realized:
 
 - native CPU/CUDA EP instances own allocator handles;
-- `onnx-runtime-memory-api::BindingRegistry` now provides narrow manager-issued
+- `nxrt-memory-api::BindingRegistry` now provides narrow manager-issued
   device/mechanism/context/authority bindings, lifetime pins, switch
   stability, allocation generations, and device-loss invalidation; existing
   EP paths adopt it incrementally rather than changing policy;
@@ -375,7 +375,7 @@ Today the design is only partially realized:
   authorities, holders, policy, and transactions yet;
 - ORT governed allocator lifetime uses a bounded leak because the last session
   user is not observable;
-- `onnx-genai-kv` device storage is not wired into native CUDA decode;
+- `nxrt-kv` device storage is not wired into native CUDA decode;
 - `ProcessMemoryManager`, `ServingMemoryCoordinator`, and the cross-authority
   transaction coordinator are proposed.
 

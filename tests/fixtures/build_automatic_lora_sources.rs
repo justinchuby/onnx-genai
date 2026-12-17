@@ -1,7 +1,7 @@
 // Test-only source representations for the explicit ordinary LoRA fixture.
 use super::fixture::{FixtureTokens, build};
 use anyhow::Context;
-use onnx_runtime_loader::proto::onnx;
+use nxrt_loader::proto::onnx;
 use prost::Message;
 use serde_json::json;
 use std::path::Path;
@@ -43,7 +43,7 @@ pub fn build_with_block_aligned_factor_input(
     for alias in ["red", "blue"] {
         let path = root.join(format!("adapters/{alias}/adapter_model.safetensors"));
         let bytes = std::fs::read(&path)?;
-        let views = onnx_runtime_loader::safetensors_views(&bytes)?;
+        let views = nxrt_loader::safetensors_views(&bytes)?;
         let prefix = "base_model.model.literal.projection";
         let a = views
             .get(&format!("{prefix}.lora_A.weight"))
@@ -80,7 +80,7 @@ pub fn convert_to_gguf(root: &Path, packed_a: bool) -> anyhow::Result<()> {
     for alias in ["red", "blue"] {
         let source = root.join(format!("adapters/{alias}/adapter_model.safetensors"));
         let bytes = std::fs::read(&source)?;
-        let views = onnx_runtime_loader::safetensors_views(&bytes)?;
+        let views = nxrt_loader::safetensors_views(&bytes)?;
         let a = views
             .get("base_model.model.literal.projection.lora_A.weight")
             .context("actual saved fixture A")?;

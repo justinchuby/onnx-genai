@@ -32,7 +32,7 @@ class InventoryTests(unittest.TestCase):
 
     def test_required_package_features_are_explicit_and_fail_closed(self):
         case = next(value for value in self.inventory["evidence"].values()
-                    if value["kind"] == "rust" and value["package"] == "onnx-genai-engine")
+                    if value["kind"] == "rust" and value["package"] == "nxrt-engine")
         case = copy.deepcopy(case)
         case["required_features"] = ["native-backend", "workflow-test-support"]
         audit.package_target(audit.ROOT, case, "feature_gate")
@@ -94,17 +94,17 @@ class InventoryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "explicit package"):
                 audit.validate(audit.ROOT, inventory)
         inventory = copy.deepcopy(self.inventory)
-        inventory["evidence"]["discovery"]["package"] = "onnx-genai-cli"
+        inventory["evidence"]["discovery"]["package"] = "nxrt-cli"
         with self.assertRaisesRegex(ValueError, "does not match"):
             audit.validate(audit.ROOT, inventory)
         inventory["evidence"]["discovery"]["package_manifest"] = (
-            "crates/onnx-genai-cli/Cargo.toml"
+            "crates/nxrt-cli/Cargo.toml"
         )
         with self.assertRaisesRegex(ValueError, "outside its declared package"):
             audit.validate(audit.ROOT, inventory)
 
     def test_target_must_match_its_package_source_layout(self):
-        for target in ["test:http", "test:missing_target", "bin:onnx_genai_server"]:
+        for target in ["test:http", "test:missing_target", "bin:nxrt_server"]:
             inventory = copy.deepcopy(self.inventory)
             inventory["evidence"]["discovery"]["target"] = target
             with self.assertRaisesRegex(ValueError, "entrypoint|invalid Rust target"):
@@ -456,16 +456,16 @@ class ExecutionTests(unittest.TestCase):
             self.assertEqual(receipt["status"], "passed")
             self.assertEqual(
                 [entry["package"] for entry in receipt["cases"]],
-                ["onnx-genai-server", "onnx-genai-cli"],
+                ["nxrt-server", "nxrt-cli"],
             )
             for entry in receipt["cases"]:
                 self.assertIn(entry["package_manifest"], receipt["content_sha256"])
                 for phase in ["list", "run"]:
                     command = entry[phase]["command"]
                     self.assertEqual(command[command.index("-p") + 1], entry["package"])
-            self.assertIn("crates/onnx-genai-cli/Cargo.toml", receipt["content_sha256"])
+            self.assertIn("crates/nxrt-cli/Cargo.toml", receipt["content_sha256"])
             self.assertIn(
-                "crates/onnx-genai-server/Cargo.toml", receipt["content_sha256"]
+                "crates/nxrt-server/Cargo.toml", receipt["content_sha256"]
             )
 
     def test_selected_cli_manifest_change_invalidates_receipt(self):
@@ -475,7 +475,7 @@ class ExecutionTests(unittest.TestCase):
 
         def changed_digest(path):
             nonlocal seen
-            if path == audit.ROOT / "crates/onnx-genai-cli/Cargo.toml":
+            if path == audit.ROOT / "crates/nxrt-cli/Cargo.toml":
                 seen += 1
                 return "initial" if seen == 1 else "changed"
             return original_digest(path)
@@ -497,7 +497,7 @@ class ExecutionTests(unittest.TestCase):
             receipt = json.loads(args.receipt.read_text())
             self.assertEqual(receipt["status"], "failed")
             self.assertEqual(
-                receipt["content_sha256"]["crates/onnx-genai-cli/Cargo.toml"], "initial"
+                receipt["content_sha256"]["crates/nxrt-cli/Cargo.toml"], "initial"
             )
 
     def test_failed_or_changed_source_cannot_leave_a_success_receipt(self):

@@ -73,8 +73,8 @@ fi
 
 # Check 5: Rust toolchain can build with cuda feature
 if [ -z "$SKIP_REASON" ]; then
-    if ! cargo check -p onnx-runtime-ep-cuda --features cuda --message-format=short 2>/dev/null; then
-        SKIP_REASON="cargo check -p onnx-runtime-ep-cuda --features cuda failed — cuda feature not buildable on this host"
+    if ! cargo check -p nxrt-ep-cuda --features cuda --message-format=short 2>/dev/null; then
+        SKIP_REASON="cargo check -p nxrt-ep-cuda --features cuda failed — cuda feature not buildable on this host"
     fi
 fi
 
@@ -114,7 +114,7 @@ echo "── Phase 1: CreateEpFactories → factory count ≥ 1 ──"
 echo "── Phase 1b: GetSupportedDevices → GPU type ──"
 echo "── Phase 1c: CreateEp → device_type() == Cuda ──"
 echo "── Phase 1d: Allocator alloc/free round-trip ──"
-if ! cargo test -p onnx-runtime-ep-cuda --features cuda \
+if ! cargo test -p nxrt-ep-cuda --features cuda \
     --test device_allocator_gpu -- --nocapture 2>&1; then
     echo -e "${RED}FAILED: Device allocator tests${NC}"
     exit 1
@@ -123,7 +123,7 @@ echo ""
 
 # Phase 2: Sync-stream creation + H2D/D2H/D2D
 echo "── Phase 2: Sync-stream creation + copies ──"
-if ! cargo test -p onnx-runtime-ep-cuda --features cuda \
+if ! cargo test -p nxrt-ep-cuda --features cuda \
     --test construction_gpu -- --nocapture 2>&1; then
     echo -e "${RED}FAILED: Construction/movement tests${NC}"
     exit 1
@@ -132,7 +132,7 @@ echo ""
 
 # Phase 3: Full session Run on MatMul with numeric assertions
 echo "── Phase 3: MatMul session Run with numeric assertions ──"
-if ! cargo test -p onnx-runtime-ep-cuda --features cuda \
+if ! cargo test -p nxrt-ep-cuda --features cuda \
     --test matmul_gpu -- --nocapture 2>&1; then
     echo -e "${RED}FAILED: MatMul parity tests${NC}"
     exit 1
@@ -141,7 +141,7 @@ echo ""
 
 # Phase 4: Full conformance sweep (all claimed ops vs CPU oracle)
 echo "── Phase 4: Full conformance sweep vs CPU oracle ──"
-if ! cargo test -p onnx-runtime-ep-cuda --features cuda \
+if ! cargo test -p nxrt-ep-cuda --features cuda \
     --test cuda_conformance_gpu -- --nocapture 2>&1; then
     echo -e "${RED}FAILED: Conformance sweep${NC}"
     exit 1
@@ -150,7 +150,7 @@ echo ""
 
 # LpPool needs an independent reference, with native CUDA required.
 echo "── LpPool-22 reference conformance ──"
-if ! ONNX_GENAI_REQUIRE_CUDA=1 cargo test --locked -p onnx-runtime-session --features gpu-tests \
+if ! ONNX_GENAI_REQUIRE_CUDA=1 cargo test --locked -p nxrt-session --features gpu-tests \
     --test lp_pool_v22 lp_pool_v22_cuda_matches_onnx_reference_without_fallback -- --exact --nocapture 2>&1; then
     echo -e "${RED}FAILED: LpPool-22 CUDA conformance${NC}"
     exit 1
@@ -159,7 +159,7 @@ echo ""
 
 # Packed producer graphs must select and execute the native CUDA fusions.
 echo "── Packed producer graph selection and parity ──"
-if ! cargo test --locked -p onnx-runtime-session --features gpu-tests \
+if ! cargo test --locked -p nxrt-session --features gpu-tests \
     --test quantized_matmul --test dequantize_packed_gather --test packed_grouped \
     --test affine_gather --test quantized_grouped \
     -- --include-ignored --nocapture 2>&1; then
@@ -168,7 +168,7 @@ if ! cargo test --locked -p onnx-runtime-session --features gpu-tests \
 fi
 
 echo "── Packed shape-only transport without CPU fallback ──"
-if ! ONNX_GENAI_REQUIRE_CUDA=1 cargo test --locked -p onnx-runtime-session --features gpu-tests \
+if ! ONNX_GENAI_REQUIRE_CUDA=1 cargo test --locked -p nxrt-session --features gpu-tests \
     --test hetero_cuda_gpu -- packed_shape_only_cuda_no_fallback --exact --nocapture 2>&1; then
     echo -e "${RED}FAILED: Packed shape-only CUDA transport${NC}"
     exit 1
@@ -177,7 +177,7 @@ echo ""
 
 # Run only the physical CUDA selectors, with gpu-tests enabling both.
 echo "── Dynamic Shape and Size on CUDA ──"
-if ! cargo test --locked -p onnx-runtime-session --features gpu-tests \
+if ! cargo test --locked -p nxrt-session --features gpu-tests \
     --test modern_shape_size -- _dynamic_cuda --nocapture 2>&1; then
     echo -e "${RED}FAILED: Dynamic Shape and Size on CUDA${NC}"
     exit 1
@@ -186,7 +186,7 @@ echo ""
 
 # Opset 22 adds BF16 to the three global pooling operators.
 echo "── Native global pooling v22 BF16 reference cases ──"
-if ! cargo test --locked -p onnx-runtime-session --features gpu-tests \
+if ! cargo test --locked -p nxrt-session --features gpu-tests \
     --test global_pool_v22 -- --nocapture 2>&1; then
     echo -e "${RED}FAILED: Global pooling v22 BF16 reference cases${NC}"
     exit 1
@@ -195,7 +195,7 @@ echo ""
 
 # Phase 5: Attention (critical path)
 echo "── Phase 5: Attention kernels ──"
-if ! cargo test -p onnx-runtime-ep-cuda --features cuda \
+if ! cargo test -p nxrt-ep-cuda --features cuda \
     --test attention_gpu -- --nocapture 2>&1; then
     echo -e "${RED}FAILED: Attention tests${NC}"
     exit 1
@@ -204,7 +204,7 @@ echo ""
 
 # Phase 6: Weight offload
 echo "── Phase 6: Weight offload (ONNX_GENAI_WEIGHT_OFFLOAD=1) ──"
-if ! ONNX_GENAI_WEIGHT_OFFLOAD=1 cargo test -p onnx-runtime-ep-cuda --features cuda \
+if ! ONNX_GENAI_WEIGHT_OFFLOAD=1 cargo test -p nxrt-ep-cuda --features cuda \
     --test weight_offload_gpu -- --nocapture 2>&1; then
     echo -e "${RED}FAILED: Weight offload tests${NC}"
     exit 1

@@ -125,9 +125,9 @@ doing work and the latency-bound GEMV hides more of its dependent-load latency.
 ## Exact commands
 
 ```bash
-source /home/justinchu/onnx-genai/.cudaenv.sh
+source /home/justinchu/nxrt/.cudaenv.sh
 cd /home/justinchu/wt-drake-perf
-cargo build --release -p onnx-genai-bench --features bench-native,bench-ort,cuda --bin profile_native
+cargo build --release -p nxrt-bench --features bench-native,bench-ort,cuda --bin profile_native
 
 QWEN7=~/.foundry/cache/models/Microsoft/qwen2.5-7b-instruct-cuda-gpu-4/v4
 BIN=./target/release/profile_native

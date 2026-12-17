@@ -1,7 +1,7 @@
 """Lock the Karras sigma schedule against diffusers before porting to Rust.
 
 Karras spacing (arXiv:2206.00364) is the most popular ComfyUI scheduler for
-euler/dpmpp. onnx-genai's Euler/DPM++ math is already validated; Karras only
+euler/dpmpp. nxrt's Euler/DPM++ math is already validated; Karras only
 replaces the *sigma array*, so this checks that a from-scratch Karras sigma
 computation matches diffusers' `EulerDiscreteScheduler` and
 `DPMSolverMultistepScheduler` (both with use_karras_sigmas=True).

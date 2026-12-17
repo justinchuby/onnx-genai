@@ -22,30 +22,30 @@ depend on host load — see the **Load sensitivity** section below.
 ## Regenerating
 
 ```bash
-cargo build --release -p onnx-genai-cli
+cargo build --release -p nxrt-cli
 
 # ORT CPU FP32
-ONNX_GENAI_EP=cpu ./target/release/onnx-genai --profile \
+ONNX_GENAI_EP=cpu ./target/release/nxrt --profile \
   generate models/qwen2.5-0.5b \
   --prompt "Write a short Rust function that reverses a string." \
   --max-new-tokens 200 --temperature 0
 
 # ORT CPU FP16
-ONNX_GENAI_EP=cpu ./target/release/onnx-genai --profile \
+ONNX_GENAI_EP=cpu ./target/release/nxrt --profile \
   generate models/qwen2.5-0.5b-f16 \
   --prompt "Write a short Rust function that reverses a string." \
   --max-new-tokens 200 --temperature 0
 
 # native CPU FP32 (the SPMD pool is the default; no env var needed)
 ONNX_GENAI_BACKEND=native ONNX_GENAI_EP=cpu \
-  ./target/release/onnx-genai --profile \
+  ./target/release/nxrt --profile \
   generate models/qwen2.5-0.5b \
   --prompt "Write a short Rust function that reverses a string." \
   --max-new-tokens 200 --temperature 0
 
 # native CPU FP16
 ONNX_GENAI_BACKEND=native ONNX_GENAI_EP=cpu \
-  ./target/release/onnx-genai --profile \
+  ./target/release/nxrt --profile \
   generate models/qwen2.5-0.5b-f16 \
   --prompt "Write a short Rust function that reverses a string." \
   --max-new-tokens 200 --temperature 0
@@ -57,7 +57,7 @@ auto-selected on macOS:
 ```bash
 ONNX_GENAI_METAL_EP_LIB=$(python -c 'import onnxruntime_mlx, os;
 print(os.path.join(os.path.dirname(onnxruntime_mlx.__file__), "libonnxruntime_mlx_ep.dylib"))') \
-./target/release/onnx-genai --profile generate models/qwen2.5-0.5b ...
+./target/release/nxrt --profile generate models/qwen2.5-0.5b ...
 ```
 
 For the native backend, set `ONNX_GENAI_BACKEND=native`. The persistent SPMD
@@ -76,7 +76,7 @@ measures the host's sequential CPU memory-bandwidth roofline, discards warmups,
 then reports medians with p10-p95 spread plus JSON for plotting:
 
 ```bash
-cargo run --release -p onnx-genai-bench --features bench-native --bin compare -- \
+cargo run --release -p nxrt-bench --features bench-native --bin compare -- \
   --model models/qwen2.5-0.5b \
   --prompt "Write a short Rust function that reverses a string." \
   --tokens 50 --decode-skip 2 --warmups 1 --runs 5 \

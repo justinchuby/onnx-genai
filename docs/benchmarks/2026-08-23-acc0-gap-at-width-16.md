@@ -2,8 +2,8 @@
 
 **Date:** 2026-08-23
 **Commit:** `0f84888b8`
-**Harnesses:** `crates/onnx-runtime-ep-cpu/benches/acc0_w16_study.py`,
-`crates/onnx-runtime-ep-cpu/benches/acc0_w8_w16_scaling.py`
+**Harnesses:** `crates/nxrt-ep-cpu/benches/acc0_w16_study.py`,
+`crates/nxrt-ep-cpu/benches/acc0_w8_w16_scaling.py`
 **Supersedes the width-16 row of:** [2026-08-23-acc0-gap-vs-ort-by-width.md](2026-08-23-acc0-gap-vs-ort-by-width.md)
 
 ## Result
@@ -98,7 +98,7 @@ is in its good mode. It only shrinks from 1.83x to 1.65x, and 1.65x is not
 
 Measured directly, both widths **inside the same launch** with the same token
 budget, width order rotated per launch, by
-`crates/onnx-runtime-ep-cpu/benches/acc0_w8_w16_scaling.py`. Its acceptance rule
+`crates/nxrt-ep-cpu/benches/acc0_w8_w16_scaling.py`. Its acceptance rule
 was also pre-registered, and deliberately a **sign test on paired launches**
 rather than a comparison of medians: at width 16 both arms carry a ±35% A/A
 null, which can move a median-of-ratios but cannot flip a per-launch sign
@@ -142,7 +142,7 @@ was not previously written down, and it belongs beside the result.
 
 Realized placement, read out of `/proc/<tid>/status` (`Cpus_allowed_list`) for
 every `onnx-genai-spmd` thread on `0a668d54b` —
-`crates/onnx-runtime-ep-cpu/benches/decode_placement_census.sh`. This is a
+`crates/nxrt-ep-cpu/benches/decode_placement_census.sh`. This is a
 categorical read, not a timing: it does not need a quiet host.
 
 | configuration | spawned workers | pinned CPUs | L3 spread |
@@ -263,15 +263,15 @@ vacuous sweep.
 ## Reproduce
 
 ```bash
-cargo build --release -p onnx-runtime-ep-cpu --bench int4_decode_loop_ab
+cargo build --release -p nxrt-ep-cpu --bench int4_decode_loop_ab
 BIN="$PWD/target/release/deps/int4_decode_loop_ab-<hash>"
 
 # the width-16 gap
-python3 crates/onnx-runtime-ep-cpu/benches/acc0_w16_study.py \
+python3 crates/nxrt-ep-cpu/benches/acc0_w16_study.py \
     --binary "$BIN" --launches 16 --tokens 768 --reps 2 --out w16.json
 
 # the t=8 -> t=16 scaling of both arms, paired within each launch
-python3 crates/onnx-runtime-ep-cpu/benches/acc0_w8_w16_scaling.py \
+python3 crates/nxrt-ep-cpu/benches/acc0_w8_w16_scaling.py \
     --binary "$BIN" --launches 10 --tokens 512 --reps 2 --out scaling.json
 ```
 

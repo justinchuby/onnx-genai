@@ -7,7 +7,7 @@ ONNX arithmetic continues to use the standard ONNX domain.
 
 ## Portable GGUF model functions
 
-`onnx_runtime_loader::encode_gguf_model` emits supported top-level GGUF
+`nxrt_loader::encode_gguf_model` emits supported top-level GGUF
 calls in `pkg.gguf` opset 1, with their standard ONNX
 `FunctionProto` bodies bundled in the same model. Canonical
 FLOAT projection bodies cover packed `MulMat`, rank-two shared-activation
@@ -1001,7 +1001,7 @@ MXFP4, NVFP4, and F8_E4M3 families. The ai.ggml profile
 `gguf:f8_e4m3` stores one OCP E4M3FN code per byte. It preserves signed
 zero and subnormals, and codes 0x7f and 0xff decode to NaN. GGUF keyed
 weights also support type 43 as ordinary typed FLOAT8E4M3FN storage. See
-[`Format`](../../crates/onnx-runtime-ir/src/dequantize_packed.rs) for exact
+[`Format`](../../crates/nxrt-ir/src/dequantize_packed.rs) for exact
 block sizes and registered names. Plain scalar types use ordinary typed
 ONNX tensors. Backend support for a packed consumer is checked separately
 from whether a byte layout can be decoded.
@@ -1029,7 +1029,7 @@ selected activation row for both gate and up. The down projection
 consumes the SwiGLU result for that route. A weighted mixture combines
 completed down projections for each token.
 
-See [`parallel_metadata`](../../crates/onnx-runtime-ir/src/packed_matmul.rs)
+See [`parallel_metadata`](../../crates/nxrt-ir/src/packed_matmul.rs)
 for the positional stage attributes and ordering of outputs. The routed
 fusions share `MulMatId` routing semantics, including zero expert outputs
 for ID `-1`. A weighted mixture multiplies these zeros by the supplied

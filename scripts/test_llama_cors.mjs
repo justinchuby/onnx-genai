@@ -10,7 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
 const { chromium } = await import(process.argv[2] ? pathToFileURL(process.argv[2]).href : 'playwright');
-const binary = resolve(process.argv[3] ?? 'target/debug/onnx-genai');
+const binary = resolve(process.argv[3] ?? 'target/debug/nxrt');
 const key = 'cors-native-fixture-key';
 async function pageServer() {
   const server = createServer((req, res) => {

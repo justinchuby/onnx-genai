@@ -1,6 +1,6 @@
 # Host large-allocation cache
 
-**Status:** implemented, default-on, `crates/onnx-runtime-memory-governor/src/large_alloc_cache.rs`
+**Status:** implemented, default-on, `crates/nxrt-memory-governor/src/large_alloc_cache.rs`
 
 ## The failure this removes
 
@@ -19,7 +19,7 @@ again on every run.
 
 The native CPU EP hits this on every inference. Graph outputs are handed to the
 caller by *moving* the produced buffer out of the executor
-(`try_move_host_output` in `crates/onnx-runtime-session/src/executor/control_flow.rs`),
+(`try_move_host_output` in `crates/nxrt-session/src/executor/control_flow.rs`),
 which is zero-copy but deliberately drops that value from `buffer_shapes`, so
 the next run cannot take the reuse fast path in `ensure_output_backings` and
 allocates the output afresh.

@@ -85,12 +85,12 @@ variant of the same model, not an additional model.
 
 ```bash
 cd /home/justinchu/wt-deckard-bench
-source /home/justinchu/onnx-genai/.cudaenv.sh
+source /home/justinchu/nxrt/.cudaenv.sh
 
 nvidia-smi --query-gpu=index,name,memory.total,memory.used,memory.free,utilization.gpu \
   --format=csv,noheader,nounits
 
-cargo build --release -p onnx-genai-bench \
+cargo build --release -p nxrt-bench \
   --features bench-native,bench-ort,cuda --bin profile_native
 
 for backend in native ort; do

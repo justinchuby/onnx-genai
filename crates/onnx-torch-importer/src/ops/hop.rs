@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use onnx_runtime_ir::{Attribute, DataType, Graph, ValueId};
+use nxrt_ir::{Attribute, DataType, Graph, ValueId};
 
 use crate::builder::IrBuilder;
 use crate::error::Result;
@@ -203,22 +203,18 @@ fn capture_outer_value(
     local_val
 }
 
-fn remap_shape_symbols(
-    src: &Graph,
-    dst: &mut Graph,
-    shape: &[onnx_runtime_ir::Dim],
-) -> onnx_runtime_ir::Shape {
+fn remap_shape_symbols(src: &Graph, dst: &mut Graph, shape: &[nxrt_ir::Dim]) -> nxrt_ir::Shape {
     shape
         .iter()
         .map(|d| match d {
-            onnx_runtime_ir::Dim::Static(n) => onnx_runtime_ir::Dim::Static(*n),
-            onnx_runtime_ir::Dim::Symbolic(sym) => {
+            nxrt_ir::Dim::Static(n) => nxrt_ir::Dim::Static(*n),
+            nxrt_ir::Dim::Symbolic(sym) => {
                 let sym_name = src
                     .symbol_constraints
                     .get(sym)
                     .and_then(|c| c.name.as_deref())
                     .unwrap_or("s");
-                onnx_runtime_ir::Dim::Symbolic(dst.intern_symbol(sym_name))
+                nxrt_ir::Dim::Symbolic(dst.intern_symbol(sym_name))
             }
         })
         .collect()

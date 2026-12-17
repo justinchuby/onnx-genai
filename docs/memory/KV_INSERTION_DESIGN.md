@@ -152,9 +152,9 @@ it an explicit, manager-owned step. The colleague's proposal is the vLLM decompo
 Our paged cache **already owns insertion** — this is not hypothetical:
 - `PagedKvCache::write_token_kv` / `append_token_kv` allocate pages, perform page-level
   Copy-on-Write, and scatter a token's per-layer K/V into page storage
-  (`crates/onnx-genai-kv/src/paged_cache.rs:157-246`).
+  (`crates/nxrt-kv/src/paged_cache.rs:157-246`).
 - `PageTable` maps sequences → physical pages with allocate/free/retain and HOT/COLD
-  tiering (`crates/onnx-genai-kv/src/page_table.rs:530-800`) — this is our **block table**
+  tiering (`crates/nxrt-kv/src/page_table.rs:530-800`) — this is our **block table**
   analog.
 - It supports sliding-window + attention-sink retention page-granularly
   (`paged_cache.rs:349-491`), rewind/fork/checkpoint (`lib.rs:72-102`), and tiered spill
@@ -170,30 +170,30 @@ GQA cache. So today the manager owns insertion *logically* but only as a **host 
 **The live decode path runs attention via ORT `com.microsoft::GroupQueryAttention`
 baked into the exported (Mobius/ORT-genai) model — NOT our EP kernels.** Evidence:
 - The engine holds a `Box<Session>` and drives decode through ORT sessions
-  (`crates/onnx-genai-engine/src/engine.rs:12-27, 64, 142`).
-- `crates/onnx-genai-ort/src/decode.rs` selects between two KV strategies
+  (`crates/nxrt-engine/src/engine.rs:12-27, 64, 142`).
+- `crates/nxrt-ort/src/decode.rs` selects between two KV strategies
   (`decode.rs:39-50`):
   - **`SharedBuffer`** = the sanctioned `past_present_share_buffer` mode: one max-length
     `OrtValue` bound as *both* past input and present output (in-place GQA).
   - **`ZeroCopyRebind`** = ORT allocates `present.*`, rebound as next-step `past.*`
     (this is the **in-flight zero-copy-view work**). Engine selects per metadata
-    (`crates/onnx-genai-engine/src/decode.rs:850-880`).
+    (`crates/nxrt-engine/src/decode.rs:850-880`).
 - Our paged cache is populated **after the fact** by copying ORT's `present.*` outputs to
   host f32 and appending them into pages:
-  `mirror_present_kv_to_pages` (`crates/onnx-genai-engine/src/kv_bridge.rs:190-255`).
+  `mirror_present_kv_to_pages` (`crates/nxrt-engine/src/kv_bridge.rs:190-255`).
   **This is a mirror of operator-managed production, not device-page insertion**, and it
   is precisely the "extra copy" the proposal wants to avoid — except today we *add* a
   copy on top of GQA rather than replacing it.
 
 **Our native EP attention kernels are already functional/pure — but not live for decode:**
 - CUDA `AttentionKernel` takes `(Q,K,V[,mask]) → 1 output`, contiguous 4-D only, f32-only,
-  no `past`/`present`, **no block table** (`crates/onnx-runtime-ep-cuda/src/kernels/attention.rs:219-340`).
+  no `past`/`present`, **no block table** (`crates/nxrt-ep-cuda/src/kernels/attention.rs:219-340`).
   It is "Phase-2a," and the fusion pass that would wire it into a decode graph is
   explicitly **not yet wired** (`attention.rs:232-234`; CUDA EP is MatMul-only Phase-2a
   per `provider.rs:2-3`). CUDA registers `com.microsoft::Attention` but **not**
-  `GroupQueryAttention` (`crates/onnx-runtime-ep-cuda/src/kernels/mod.rs:70, 138`).
+  `GroupQueryAttention` (`crates/nxrt-ep-cuda/src/kernels/mod.rs:70, 138`).
 - CPU `FusedAttention` is likewise pure SDPA `Softmax(QKᵀ·scale[+mask])·V`, `[Q,K,V,mask]`
-  in, one out, no cache (`crates/onnx-runtime-ep-cpu/src/kernels/fused_attention.rs:1-30`).
+  in, one out, no cache (`crates/nxrt-ep-cpu/src/kernels/fused_attention.rs:1-30`).
 
 **So we already have the two halves the proposal wants** — a manager that owns paged
 insertion, and functional attention kernels — but they are **not connected**, and the
@@ -209,7 +209,7 @@ live path is ORT GQA.
   exported ORT-genai GQA model.
 - **(ii) IoBinding pre-placement**: runtime writes new K/V into the `present` buffer
   *before* the op runs, then binds. We already have `IoBinding` for zero-copy KV
-  (`crates/onnx-genai-ort/src/lib.rs:4, binding.rs`; used in eagle3/gemma4 runners). But
+  (`crates/nxrt-ort/src/lib.rs:4, binding.rs`; used in eagle3/gemma4 runners). But
   for stock GQA this **is** `past_present_share_buffer` — i.e. the op *still* logically
   owns the write into the shared buffer; binding alone cannot make GQA functional, and it
   cannot make the cache *paged* (GQA still needs contiguous max-length storage).
@@ -331,7 +331,7 @@ This section supersedes §6 for anything Mobius produces.
 - **Path A is now the *compatibility* path, scoped to third-party / pre-existing GQA
   exports only.** For a model we did not produce, the baked-in `com.microsoft::GQA` +
   declared `past_present_share_buffer` metadata is a fixed contract; §1–§7's analysis
-  applies unchanged, and `SharedBuffer` mode (`crates/onnx-genai-ort/src/decode.rs:45-47,
+  applies unchanged, and `SharedBuffer` mode (`crates/nxrt-ort/src/decode.rs:45-47,
   242-243`) stays the correct, launch-efficient way to serve it.
 - **For the Mobius-controlled pipeline, Path B (runtime-managed / functional attention)
   becomes the strategic default.** We choose what Mobius emits, so we can emit the
@@ -358,7 +358,7 @@ This is the key rev-2 finding and it is **already implemented and live**:
   aliasing**, and the runtime owns the buffer lifetime (`decode.rs:546-560` rewind logic
   operates purely on runtime-held `current_kv`).
 - The gate is a single metadata key: `past_present_share_buffer` /
-  `past.present.share_buffer` (`crates/onnx-genai-ort/src/session.rs:474-484`). **If
+  `past.present.share_buffer` (`crates/nxrt-ort/src/session.rs:474-484`). **If
   Mobius simply does not stamp that flag, the identical GQA graph runs functionally** —
   no re-export of the op itself, no new kernel, no schema fight. The contrib schema
   permits this cleanly (past and present are distinct optional tensors; shared storage is
@@ -373,13 +373,13 @@ This is the key rev-2 finding and it is **already implemented and live**:
 update (concat-past or external `TensorScatter`). — *Net-new EP work; portable but not
 covered today.***
 - Our EPs do **not** register standard-domain `Attention`. CUDA registers only
-  `OpKey::new("Attention", "com.microsoft", 1)` (`crates/onnx-runtime-ep-cuda/src/kernels/mod.rs:138`;
+  `OpKey::new("Attention", "com.microsoft", 1)` (`crates/nxrt-ep-cuda/src/kernels/mod.rs:138`;
   supported-op list at `mod.rs:69-70`) — the com.microsoft SDPA/GQA baseline, not
   `ai.onnx::Attention` v23/24. CPU registers `com.microsoft::FusedAttention`
-  (`crates/onnx-runtime-ep-cpu/src/kernels/mod.rs:208`), also contrib-domain SDPA.
+  (`crates/nxrt-ep-cpu/src/kernels/mod.rs:208`), also contrib-domain SDPA.
 - `TensorScatter` is **not implemented anywhere** in the KV crate or EPs (no
   `slot_mapping` / `block_table` / `scatter` primitive exists —
-  `crates/onnx-genai-kv/src/*.rs` has none). So the external-update form is entirely
+  `crates/nxrt-kv/src/*.rs` has none). So the external-update form is entirely
   net-new.
 - Upside: it is the only genuinely *portable* direction (standard domain). Downside: it is
   the largest lift (new op registration on every EP + a scatter op) and standard
@@ -389,13 +389,13 @@ covered today.***
 (scatter / `reshape_and_cache`-like) + a functional block-table-aware paged-attention op
 we own (the vLLM split). — *Net-new kernels, but the tiered-friendly endpoint.***
 - This is exactly rev-1 §4.3(i) + §6 Path B. We already own **half**: a page table with
-  allocate/free/COW/HOT-COLD tiering (`crates/onnx-genai-kv/src/page_table.rs`) and pure,
+  allocate/free/COW/HOT-COLD tiering (`crates/nxrt-kv/src/page_table.rs`) and pure,
   cache-free attention math on both EPs (CUDA `AttentionKernel`,
-  `crates/onnx-runtime-ep-cuda/src/kernels/attention.rs:219-234`, explicitly "not-yet-wired
+  `crates/nxrt-ep-cuda/src/kernels/attention.rs:219-234`, explicitly "not-yet-wired
   fusion"; CPU `fused_attention.rs`). We own **neither** the device-resident scatter-write
   nor the block-table gather kernel — those are net-new (rev-1 §4.1 limitation: storage is
   host-`f32`, consumed via `materialize_sequence` contiguous copy,
-  `crates/onnx-genai-kv/src/paged_cache.rs:249`).
+  `crates/nxrt-kv/src/paged_cache.rs:249`).
 - This is the only option that is **block-table-addressed end to end**, i.e. the only one
   that composes with spill/tiering (§8.5).
 
@@ -460,7 +460,7 @@ epic is **run any-size model even without enough VRAM**, which requires a KV cac
 **page and spill**:
 - The spillable machinery already exists and is **block/page addressed**: `PageTable`
   hot(`Device::Gpu(0)`)/cold(`Device::Cpu`) tiering with transparent LRU offload/promote
-  (`crates/onnx-genai-kv/src/tiered.rs:1-12`, `local_tiered.rs`), quantized int8/fp8 page
+  (`crates/nxrt-kv/src/tiered.rs:1-12`, `local_tiered.rs`), quantized int8/fp8 page
   storage (`tiered.rs`), paged COW/rewind/window/sink (`paged_cache.rs`).
 - **Operator-managed `share_buffer` cannot compose with this.** It requires a *single
   contiguous max-length buffer* pre-allocated up front (`decode.rs:260-266`,
@@ -483,8 +483,8 @@ functional GQA unblocks the transition; block-table paged attention is the desti
 Whatever Mobius emits must **not regress single-token decode**. This gate governs both the
 Option 1 flip and the Option 3 promotion:
 - **Where it lives:** the existing `profile_decode` harness —
-  `crates/onnx-genai-bench/src/bin/profile_decode.rs` (built with
-  `--features bench-ort[,onnx-genai-ort/cuda] --bin profile_decode`, env-gated by
+  `crates/nxrt-bench/src/bin/profile_decode.rs` (built with
+  `--features bench-ort[,nxrt-ort/cuda] --bin profile_decode`, env-gated by
   `ONNX_GENAI_PROFILE`; see `docs/benchmarks/2026-07-13-foundry-local-analysis.md:36-59`
   for the interleaved-run methodology already in use).
 - **Bar:** M=1 p50 **and** p99 decode latency for the functional/paged path must be within

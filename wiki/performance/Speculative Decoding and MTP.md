@@ -45,7 +45,7 @@ updated: 2026-12-15
 
 ## 二、内建推测策略全景（`SpeculativeMode`）
 
-`crates/onnx-genai-engine/src/config/speculative.rs` 中的 `SpeculativeMode` 统一表示
+`crates/nxrt-engine/src/config/speculative.rs` 中的 `SpeculativeMode` 统一表示
 模型无关、外部/声明式，以及零重载 GGUF 侧车三类策略：
 
 | 策略族 | `SpeculativeMode` 变体 | 提案来源 |
@@ -56,14 +56,14 @@ updated: 2026-12-15
 | 外部/声明式隐藏态头 | `Mtp(MtpConfig)`、`Eagle3(Eagle3Config)` | 从目标模型声明的隐藏态输出运行外部 MTP / EAGLE-3 提议 |
 | 零重载热切换侧车池 | `GgufMtp { draft_max }`、`DFlash2 { draft_max }`、`Dmtp { draft_max }`、`GgufEagle3 { draft_max }` | 挂载在 `ProposerPool` 上的 GGUF 侧车（Qwen4 Native MTP、DFlash2 并行块扩散、协同 DMTP、GGUF EAGLE-3） |
 
-对于一般分支候选，引擎也在 `crates/onnx-genai-engine/src/speculative/tree.rs` 中提供了
+对于一般分支候选，引擎也在 `crates/nxrt-engine/src/speculative/tree.rs` 中提供了
 树形推测数据结构与验证原语（`SpecTree`、`ancestor_attention_mask`、`relative_position_ids`、
 `verify_tree`、`verify_tree_sampling`）。
 
 ## 三、零重载热切换提议池（`ProposerPool`）与 HTTP 控制面
 
 大参数主干模型（例如 22 GB 量级权重）每次切换推测策略都重新加载会带来数秒到数十秒的中断。
-`crates/onnx-genai-engine/src/speculative/pool.rs` 的 `ProposerPool` 与单一常驻主干引擎
+`crates/nxrt-engine/src/speculative/pool.rs` 的 `ProposerPool` 与单一常驻主干引擎
 并存，集中持有三种可选侧车（`SpeculativeSidecarKind::{Mtp, Dflash2, Eagle3}`）及按策略
 统计的实时接受率遥测（`SpeculativeStrategyStats`：请求数、验证步数、提案/接受 token 数、
 `mean_accept_length`）。
@@ -87,7 +87,7 @@ flowchart LR
 - **零重载指权重不重载，而非复用 prompt KV**：在 Native 流式路径中，这些侧车模式会强制
   执行 fresh prefill，以保证侧车与主干的隐藏态历史严格对齐。
 
-在 `onnx-genai-server`（`crates/onnx-genai-server/src/routes/speculative.rs`）中，HTTP
+在 `nxrt-server`（`crates/nxrt-server/src/routes/speculative.rs`）中，HTTP
 控制面与请求级选择如下：
 
 - **`GET /v1/speculative[?model=<id>]`**（默认注册）：查询当前活跃策略、已加载侧车、
@@ -141,7 +141,7 @@ flowchart LR
 固定大 `k` 在高熵自由对话下接受率低，会在 MoE 模型上放大 `S = 1 + k` 验证批的专家分散
 开销；固定小 `k` 又浪费了代码补全、数学推导等高可预测段落的加速上限。
 
-`crates/onnx-genai-engine/src/native_speculative/dynamic_k.rs` 的 `DynamicDraftWidth` 用
+`crates/nxrt-engine/src/native_speculative/dynamic_k.rs` 的 `DynamicDraftWidth` 用
 **离散阶梯（rungs）**将验证宽度收束到有限候选集，减少 Metal/插件后端的冷形状重编译：
 
 - **离散阶梯与吸附**：对任意 `max_k` 生成排序去重的 `[1, min(3, max_k), max_k]`（例如
@@ -174,14 +174,14 @@ flowchart LR
 
 ## 正式来源
 
-- [`config/speculative.rs`](../../crates/onnx-genai-engine/src/config/speculative.rs)
-- [`speculative/mod.rs`](../../crates/onnx-genai-engine/src/speculative/mod.rs)
-- [`speculative/pool.rs`](../../crates/onnx-genai-engine/src/speculative/pool.rs)
-- [`native_speculative.rs`](../../crates/onnx-genai-engine/src/native_speculative.rs)
-- [`native_speculative/dynamic_k.rs`](../../crates/onnx-genai-engine/src/native_speculative/dynamic_k.rs)
-- [`native_speculative/qwen4_mtp.rs`](../../crates/onnx-genai-engine/src/native_speculative/qwen4_mtp.rs)
-- [`native_speculative/dflash2.rs`](../../crates/onnx-genai-engine/src/native_speculative/dflash2.rs)
-- [`routes/speculative.rs`](../../crates/onnx-genai-server/src/routes/speculative.rs)
+- [`config/speculative.rs`](../../crates/nxrt-engine/src/config/speculative.rs)
+- [`speculative/mod.rs`](../../crates/nxrt-engine/src/speculative/mod.rs)
+- [`speculative/pool.rs`](../../crates/nxrt-engine/src/speculative/pool.rs)
+- [`native_speculative.rs`](../../crates/nxrt-engine/src/native_speculative.rs)
+- [`native_speculative/dynamic_k.rs`](../../crates/nxrt-engine/src/native_speculative/dynamic_k.rs)
+- [`native_speculative/qwen4_mtp.rs`](../../crates/nxrt-engine/src/native_speculative/qwen4_mtp.rs)
+- [`native_speculative/dflash2.rs`](../../crates/nxrt-engine/src/native_speculative/dflash2.rs)
+- [`routes/speculative.rs`](../../crates/nxrt-server/src/routes/speculative.rs)
 
 ## 相关笔记
 

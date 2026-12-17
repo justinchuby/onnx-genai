@@ -3,7 +3,7 @@
 ## Problem
 
 At baseline commit `c89e61f`, graph nodes and values lived in
-`Arena<K, T>` (`crates/onnx-runtime-ir/src/arena.rs`): a
+`Arena<K, T>` (`crates/nxrt-ir/src/arena.rs`): a
 `Vec<Option<T>>` plus a recycled-slot free list. Arena lookup, insertion, and
 removal were constant-time, but IDs were non-generational and iteration crossed
 tombstones.
@@ -11,10 +11,10 @@ tombstones.
 The edge representation was the larger removal bottleneck:
 
 - `Value.consumers` was `Vec<NodeId>`
-  (`crates/onnx-runtime-ir/src/value.rs:42-43`).
+  (`crates/nxrt-ir/src/value.rs:42-43`).
 - `disconnect_edges` removed one node with
   `retain(|&consumer| consumer != id)`
-  (`crates/onnx-runtime-ir/src/graph.rs:757-763`).
+  (`crates/nxrt-ir/src/graph.rs:757-763`).
 - `gc_value_if_orphan` scanned both graph-I/O vectors with `contains`
   (`graph.rs:776-783`).
 
@@ -106,7 +106,7 @@ Command:
 
 ```text
 CARGO_TARGET_DIR=/home/justinchu/target-ir-refactor \
-  cargo run --locked --release -q -p onnx-runtime-ir \
+  cargo run --locked --release -q -p nxrt-ir \
   --example remove_node_bench
 ```
 

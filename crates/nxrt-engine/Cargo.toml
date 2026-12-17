@@ -1,0 +1,199 @@
+[package]
+name = "nxrt-engine"
+description = "Text generation engine combining ONNX Runtime, scheduling, and KV caching"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["onnx", "llm", "inference", "genai"]
+categories = ["science", "text-processing"]
+
+[[test]]
+name = "glm_tiny_qmoe_native_cuda_e2e"
+required-features = ["native-cuda"]
+
+[[test]]
+name = "qwen3_0_6b_native_cuda_e2e"
+required-features = ["native-cuda"]
+
+[[test]]
+name = "tiny_llm_native_cuda_decode_workspace"
+required-features = ["native-cuda"]
+
+[[test]]
+name = "marlin_m_gt_1_e2e"
+required-features = ["native-cuda"]
+
+[[test]]
+name = "weight_offload_native_cuda_e2e"
+required-features = ["native-cuda"]
+
+[[test]]
+name = "deepseek_v2_tiny_qmoe_native_e2e"
+required-features = ["native-backend"]
+
+[[test]]
+name = "native_workflow_smoke"
+required-features = ["native-backend"]
+
+[[test]]
+name = "native_workflow_parity"
+required-features = ["native-backend"]
+
+# Asserts a process-global CUDA live-allocation count, so it needs a process
+# with no sibling test building or dropping CUDA engines underneath it.
+[[test]]
+name = "chained_proposal_device_memory"
+required-features = ["native-cuda"]
+
+[[test]]
+name = "native_cuda_captured_step_inputs_parity"
+required-features = ["native-cuda"]
+
+[[test]]
+name = "gemma3n_native_cuda_capture_realmodel"
+required-features = ["native-cuda"]
+
+[[test]]
+name = "qwen3_0_6b_capture_step_inputs_decline"
+required-features = ["native-cuda"]
+
+[[test]]
+name = "native_cuda_default_off_state_capture_gpu"
+required-features = ["native-cuda"]
+
+[features]
+# Deterministic observation of actual interpreted/speculative selection; no output substitution.
+workflow-test-support = []
+default = ["cuda-13000", "native-backend"]
+# Test-only fault injection for transaction publication regression tests in
+# dependent crates. It is deliberately off every production feature path.
+test-output-staging = ["native-backend"]
+staged-kv-tail-test-probe = ["native-backend", "nxrt-session/staged-kv-tail-test-probe"]
+gpu-tests = [
+    "native-cuda",
+    "nxrt-ep-cuda/gpu-tests",
+    "nxrt-session/gpu-tests",
+]
+native-backend = [
+    "dep:nxrt-ep-cpu",
+    "nxrt-ep-cpu/tracing",
+    "dep:nxrt-session",
+    "dep:nxrt-tracer",
+]
+# Our hand-written CUDA EP (`nxrt-ep-cuda`), on top of everything
+# `ort-cuda` gives you. This is a strict superset: `native-cuda` = `ort-cuda` +
+# our kernels + the native backend that can actually reach them.
+#
+# `native-backend` is enabled deliberately rather than left to the caller.
+# Without it `nxrt-session` is absent, our EP is compiled but
+# unreachable, and the build silently behaves exactly like `ort-cuda` while
+# looking like it should not -- a trap that has cost real measurement time.
+#
+# Runtime EP selection still goes through `ONNX_GENAI_EP`; without
+# `nxrt-ort/cuda`, a `cuda` request is rejected at session creation rather
+# than silently falling back to CPU. The CUDA API version is selected by exactly
+# one `cuda-*` feature; this crate defaults to CUDA 13.0.
+native-cuda = [
+    "native-backend",
+    "ort-cuda",
+    "nxrt-session/cuda",
+    "dep:nxrt-ep-cuda",
+    "nxrt-cuda-memory/cuda",
+]
+# ONNX Runtime CUDA only: enable ONNX Runtime's built-in CUDAExecutionProvider
+# selection and the cudarc GPU sampler in `nxrt-ort`, WITHOUT pulling the
+# nxrt-native CUDA kernel crate (`nxrt-ep-cuda`) or the native backend.
+# This is what the ONNX Runtime-backed `nxrt` wheel builds with; GPU comes
+# from the `onnxruntime-gpu` runtime wheel (installed via the `[cuda]` extra).
+ort-cuda = ["nxrt-ort/cuda"]
+# CUDA API version passthroughs. Use `--no-default-features` and enable exactly
+# one of these when overriding the default CUDA 13.0 binding set.
+cuda-12060 = [
+    "nxrt-ort/cuda-12060",
+    "nxrt-session?/cuda-12060",
+    "nxrt-ep-cuda?/cuda-12060",
+    "nxrt-cuda-memory?/cuda-12060",
+]
+cuda-12080 = [
+    "nxrt-ort/cuda-12080",
+    "nxrt-session?/cuda-12080",
+    "nxrt-ep-cuda?/cuda-12080",
+    "nxrt-cuda-memory?/cuda-12080",
+]
+cuda-12090 = [
+    "nxrt-ort/cuda-12090",
+    "nxrt-session?/cuda-12090",
+    "nxrt-ep-cuda?/cuda-12090",
+    "nxrt-cuda-memory?/cuda-12090",
+]
+cuda-13000 = [
+    "nxrt-ort/cuda-13000",
+    "nxrt-session?/cuda-13000",
+    "nxrt-ep-cuda?/cuda-13000",
+    "nxrt-cuda-memory?/cuda-13000",
+]
+
+[dependencies]
+nxrt-model-io = { workspace = true }
+nxrt-memory-api = { workspace = true }
+nxrt-metadata = { workspace = true }
+nxrt-preprocess = { workspace = true }
+nxrt-mobius = { workspace = true }
+nxrt-kv = { workspace = true }
+nxrt-memory-governor = { workspace = true }
+nxrt-scheduler = { workspace = true }
+nxrt-ort = { path = "../nxrt-ort", version = "=0.1.0-dev.6", default-features = false }
+nxrt-runtime-config = { workspace = true }
+nxrt-ep-cpu = { workspace = true, optional = true }
+nxrt-ep-cuda = { path = "../nxrt-ep-cuda", version = "=0.1.0-dev.6", optional = true, default-features = false }
+nxrt-cuda-memory = { workspace = true, optional = true, default-features = false }
+nxrt-ep-api = { workspace = true }
+nxrt-ir = { workspace = true }
+nxrt-loader = { workspace = true }
+onnx-std = { workspace = true }
+nxrt-session = { path = "../nxrt-session", version = "=0.1.0-dev.6", optional = true, default-features = false }
+nxrt-tracer = { workspace = true, optional = true }
+prost = { workspace = true }
+memmap2 = { workspace = true }
+# Stable physical file identity for linked external weights on Unix/Windows.
+same-file = "1"
+tokio = { workspace = true }
+tracing = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+serde = { workspace = true }
+serde_yaml = { workspace = true }
+tokenizers = { workspace = true }
+rand = "0.9.5"
+half = { workspace = true, features = ["use-intrinsics"] }
+nxrt-quantization = { workspace = true }
+fancy-regex = { package = "nxrt-fancy-regex", path = "../nxrt-fancy-regex", version = "=0.1.0-dev.6" }
+regex = "1.12"
+regex-automata = { workspace = true }
+regex-syntax = "0.8.11"
+# One maintained, publishable compiler source, also bundled in Python sdists.
+nxrt-llguidance = { workspace = true }
+toktrie_hf_tokenizers = { workspace = true }
+tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+# statvfs(3) for the disk-capacity probe. `libc` is already in this crate's
+# dependency graph via memmap2/tokio, and its `struct statvfs` is defined
+# per-platform upstream -- hand-declaring it got the macOS field widths wrong.
+libc = "0.2"
+
+[dev-dependencies]
+upstream-tokenizers = { package = "tokenizers", version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
+upstream-fancy-regex = { package = "fancy-regex", version = "=0.17.0" }
+async-trait = { workspace = true }
+proptest = "1.9"
+
+[lints]
+workspace = true
+
+[[example]]
+name = "native_checkpoint_probe"
+required-features = ["native-backend"]

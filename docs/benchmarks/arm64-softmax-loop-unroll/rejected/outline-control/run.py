@@ -4,7 +4,7 @@ out=pathlib.Path('/tmp/nxrt-neon-unroll-outline-control')
 paths=['crates/onnx-runtime-ep-cpu/src/kernels/softmax_neon.rs','crates/onnx-runtime-ep-cpu/src/kernels/softmax_neon_unroll_tests.rs']
 def sha(p): return hashlib.sha256(p.read_bytes()).hexdigest()
 sources={p:sha(root/p) for p in paths}
-env=os.environ|{'CARGO_TARGET_DIR':'/tmp/nxrt-erf-nan-target','CARGO_INCREMENTAL':'0','CARGO_BUILD_JOBS':'1','ORT_ROOT':'/Users/justinc/Documents/GitHub/onnx-genai/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt'}
+env=os.environ|{'CARGO_TARGET_DIR':'/tmp/nxrt-erf-nan-target','CARGO_INCREMENTAL':'0','CARGO_BUILD_JOBS':'1','ORT_ROOT':'/Users/justinc/Documents/GitHub/nxrt/target/debug/build/onnx-genai-ort-sys-14a8134a15d047e2/out/ort-prebuilt'}
 lock_path=pathlib.Path('/tmp/onnx-genai-hostlock-darwin.flock')
 with lock_path.open('a+') as probe:
  try: fcntl.flock(probe,fcntl.LOCK_EX|fcntl.LOCK_NB)

@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use onnx_runtime_ir::{Graph, ValueId};
+use nxrt_ir::{Graph, ValueId};
 
 use super::super::{Severity, ValidationContext, ValidationRule, Violation, ViolationLocation};
 use super::{node_label, node_violation, normalize_domain, value_label};

@@ -6,7 +6,7 @@ This plan covers source and host-verifiable cleanup only.
 ## Scope and order
 
 1. Remove the governor's compatibility allocator module and mechanism re-exports.
-   Import mechanism contracts from `onnx-runtime-memory-api` everywhere, including
+   Import mechanism contracts from `nxrt-memory-api` everywhere, including
    tests, examples, manifests and documentation. Keep budget contracts in the governor.
 2. Rename the reservation-level `VirtualBacking` trait to `ReservationBacking`.
    Keep the allocator capability named `VirtualBacking`; update implementations,
@@ -59,21 +59,21 @@ Initial validation on macOS arm64, without CUDA hardware:
 
 | Command | Result |
 |---|---|
-| `cargo test --offline -p onnx-runtime-memory-api -p onnx-runtime-memory-governor -p onnx-runtime-virtual-memory --no-fail-fast` | Passed: 188 unit/integration tests, plus four doctests (one import example and three removed-path checks); no ignored tests |
-| `cargo clippy --offline -p onnx-runtime-memory-api -p onnx-runtime-memory-governor -p onnx-runtime-virtual-memory --all-targets -- -D warnings` | Passed |
-| `cargo check --offline -p onnx-runtime-cuda-memory --lib` | Passed; driver is dynamically loaded, not exercised |
-| `cargo check --offline -p onnx-runtime-cuda-memory --lib --features gpu-tests` | Passed; compiles the feature's library code, does not execute GPU tests |
-| `RUSTDOCFLAGS='-D warnings' cargo doc --offline --no-deps -p onnx-runtime-memory-api -p onnx-runtime-memory-governor -p onnx-runtime-virtual-memory -p onnx-runtime-cuda-memory` | Passed |
+| `cargo test --offline -p nxrt-memory-api -p nxrt-memory-governor -p nxrt-virtual-memory --no-fail-fast` | Passed: 188 unit/integration tests, plus four doctests (one import example and three removed-path checks); no ignored tests |
+| `cargo clippy --offline -p nxrt-memory-api -p nxrt-memory-governor -p nxrt-virtual-memory --all-targets -- -D warnings` | Passed |
+| `cargo check --offline -p nxrt-cuda-memory --lib` | Passed; driver is dynamically loaded, not exercised |
+| `cargo check --offline -p nxrt-cuda-memory --lib --features gpu-tests` | Passed; compiles the feature's library code, does not execute GPU tests |
+| `RUSTDOCFLAGS='-D warnings' cargo doc --offline --no-deps -p nxrt-memory-api -p nxrt-memory-governor -p nxrt-virtual-memory -p nxrt-cuda-memory` | Passed |
 | `cargo fmt --all -- --check` and `git diff --check` | Passed |
 | Four extracted configuration tests, compiled from the production source as below | Passed; test listing confirmed all four names, execution reported four passed |
 | `cargo check --offline --workspace --all-targets` | Blocked before completion by the existing ORT 1.29.0 dependency download; network-enabled retry returned HTTP 404 for the macOS arm64 archive |
-| Full CUDA EP test enumeration and all-target/gpu-tests compilation | Also blocked by the transitive ORT bindings crate (now `onnx-runtime-ort-sys`); not claimed as passed |
+| Full CUDA EP test enumeration and all-target/gpu-tests compilation | Also blocked by the transitive ORT bindings crate (now `nxrt-ort-sys`); not claimed as passed |
 
 The configuration module uses only `std`, so its actual source and existing tests
 can be checked independently of the EP's ORT dependency. From the repository root:
 
 ```sh
-printf '#[path = "%s/crates/onnx-runtime-ep-cuda/src/weight_paging/config.rs"]\nmod config;\n' "$PWD" > /tmp/memory-config-host-tests.rs
+printf '#[path = "%s/crates/nxrt-ep-cuda/src/weight_paging/config.rs"]\nmod config;\n' "$PWD" > /tmp/memory-config-host-tests.rs
 rustc --edition=2024 --test -D warnings -A dead_code /tmp/memory-config-host-tests.rs -o /tmp/memory-config-host-tests
 /tmp/memory-config-host-tests --list
 /tmp/memory-config-host-tests
@@ -108,7 +108,7 @@ The user authorized upgrading ORT to PyPI's latest stable release. Both
 uses SHA-256-pinned official PyPI wheels and the matching Microsoft C API 32
 headers from NuGet, bundled with license and provenance. GitHub availability no
 longer blocks default bootstrap. Python package floors and the producer CI pin
-are updated to 1.32 as well. See the [bootstrap documentation](../../crates/onnx-genai-ort/ort-sys/README.md).
+are updated to 1.32 as well. See the [bootstrap documentation](../../crates/nxrt-ort/ort-sys/README.md).
 
 Full compilation exposed missing imports/visibility for the extracted
 `PIN_PROBE_GRANULE_BYTES`, eviction-order parser and test refill environment name.
@@ -119,12 +119,12 @@ contract: the generic EP cannot report device-global capacity.
 | Follow-up command | Result |
 |---|---|
 | `cargo check --offline --workspace --all-targets` | Passed; existing unrelated unused-import/dead-code warnings remain |
-| `cargo check --offline -p onnx-runtime-ep-cuda --all-targets --features gpu-tests` | Passed; compilation only, no CUDA device |
-| `cargo test --offline -p onnx-runtime-ort-sys` | Passed: seven bootstrap tests and one real-library C API roundtrip |
-| `cargo test --offline -p onnx-genai-ort --test runtime_upgrade` | Passed: actual CPU Identity inference, without optional external fixtures |
-| `cargo test --offline -p onnx-runtime-ep-plugin --lib` | Passed: 384 tests, none ignored |
-| `cargo test --offline -p onnx-runtime-ep-cuda --lib weight_paging::config::tests::` | Passed: all four named tests, first confirmed with `--list` in the real EP crate |
-| `cargo clippy --offline -p onnx-runtime-ort-sys --all-targets -- -D warnings` | Passed |
+| `cargo check --offline -p nxrt-ep-cuda --all-targets --features gpu-tests` | Passed; compilation only, no CUDA device |
+| `cargo test --offline -p nxrt-ort-sys` | Passed: seven bootstrap tests and one real-library C API roundtrip |
+| `cargo test --offline -p nxrt-ort --test runtime_upgrade` | Passed: actual CPU Identity inference, without optional external fixtures |
+| `cargo test --offline -p nxrt-ep-plugin --lib` | Passed: 384 tests, none ignored |
+| `cargo test --offline -p nxrt-ep-cuda --lib weight_paging::config::tests::` | Passed: all four named tests, first confirmed with `--list` in the real EP crate |
+| `cargo clippy --offline -p nxrt-ort-sys --all-targets -- -D warnings` | Passed |
 
 Network access was enabled for commands whose build scripts needed to populate
 new artifact caches; Cargo dependency resolution remained offline. Source checks
@@ -148,8 +148,8 @@ factory callback.
 - Scoped non-macOS EP test imports/helpers to their test platform and removed a
   test-only forwarding import. This resolves the strict macOS lint findings
   without changing runtime selection or skipping any runnable test.
-- `cargo clippy --offline -p onnx-genai-ort --all-targets -- -D warnings` passed.
-- `cargo test --offline -p onnx-genai-ort --test runtime_upgrade --test execution_provider`
+- `cargo clippy --offline -p nxrt-ort --all-targets -- -D warnings` passed.
+- `cargo test --offline -p nxrt-ort --test runtime_upgrade --test execution_provider`
   passed: CPU inference and CPU-provider enumeration both executed successfully.
 - Publish-order, documented-environment-variable, documented-command and
   feature-gate checks passed. Existing GPU-dependent validation remains deferred.
@@ -196,9 +196,9 @@ Clippy also passes. No runtime algorithm changed in this follow-up.
 ## Follow-up: shared weight contracts and external design comparison
 
 The CPU EP's `weight_offload::weight_handle` module was only a compatibility
-re-export of `onnx-runtime-ep-api`, with a second re-export at the CPU crate root.
+re-export of `nxrt-ep-api`, with a second re-export at the CPU crate root.
 Both surfaces are removed. Shared weight negotiation, leases, binding and provider
-capabilities are owned by `onnx-runtime-ep-api`; consumers import them there.
+capabilities are owned by `nxrt-ep-api`; consumers import them there.
 The existing executor and CUDA consumers already use that authority. No allocator,
 budget, placement, kernel or release behavior changes in this removal.
 
@@ -229,12 +229,12 @@ Upstream comparison, inspected at fixed revisions:
 The remaining PolyStrata integration boundary is residency-aware tier placement
 and asynchronous expert loading/compute, beyond synchronous CPU/MLX selection
 using explicit caller-supplied costs. The current
-[provider residency contract](../../crates/onnx-runtime-ep-api/src/provider.rs)
+[provider residency contract](../../crates/nxrt-ep-api/src/provider.rs)
 uses `HostKnownExperts` for native scoped CPU QMoE tensor-view execution,
 borrowing the same immutable snapshot consumed by expert bodies. Shipped fused
 GPU kernels still select and consume experts within their launch and retain
 `FusedRoutingUnknown`. The
-[shared weight contract](../../crates/onnx-runtime-ep-api/src/weight.rs)
+[shared weight contract](../../crates/nxrt-ep-api/src/weight.rs)
 normalizes an owning proof only when requested by a provider. The
 [placed expert-body driver](../architecture/ROUTED_EXPERT_BODIES.md) consumes
 one routing snapshot, keeps contributions in their original slots and publishes
@@ -1244,12 +1244,12 @@ suballocator.
 
 ### Reuse the existing workspace seam
 
-`onnx-runtime-ep-api/src/kernel.rs` already supplies `workspace_requirement`,
+`nxrt-ep-api/src/kernel.rs` already supplies `workspace_requirement`,
 `workspace_requirement_for_execution` and `execute_in_context`. Execution
 returns Ready or Bind; only Bind uses the optional host-only
 `workspace_requirement_for_bound_execution` hook. The shared resolver uses the
 same caller owner for prefix and final admission, and permits no planning loop.
-`onnx-runtime-session/src/executor/bindings.rs` collects workspace peaks and
+`nxrt-session/src/executor/bindings.rs` collects workspace peaks and
 `executor/dispatch.rs` passes `WorkspaceView`. Keep this single execution seam.
 An EP describes checked size/alignment/layout and consumes borrowed regions;
 the common resource layer owns admission, pooling, concurrency and release.
@@ -1345,7 +1345,7 @@ validation; no CUDA runtime or throughput claim follows from this design.
 
 ### Implemented foundation: managed Host execution workspace
 
-`onnx-runtime-memory-governor::HostWorkspacePool` now borrows and returns whole
+`nxrt-memory-governor::HostWorkspacePool` now borrows and returns whole
 managed Host workspace owners. Clones share idle execution lanes. A warm fit
 retains the original backing, authority and grant; capacity/alignment upgrades
 retain their joint high-water marks and release the replaced idle backing
@@ -4466,7 +4466,7 @@ allocation; it does not add per-node preferred allocation or swallow failures.
 ### Shared immutable expert-route snapshot
 
 The production CPU QMoE and BlockQuantizedMoE route arena now publishes
-`onnx_runtime_ep_api::routed_experts::ExpertRoutes` instead of a CPU-private
+`nxrt_ep_api::routed_experts::ExpertRoutes` instead of a CPU-private
 representation. Operator-specific selection remains in its existing routing
 code. Shared grouping takes completed decisions and operation-borrowed scratch,
 validates the complete geometry and expert IDs, and exposes immutable ascending

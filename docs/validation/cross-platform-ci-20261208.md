@@ -51,7 +51,7 @@ passed; no exception-handling performance claim is made.
 Strict lint passed for the changed crates and their tests:
 
 ```text
-cargo clippy --no-deps -p onnx-runtime-ep-cpu -p onnx-runtime-loader -p onnx-genai-engine --no-default-features --features onnx-genai-engine/native-backend --lib --tests --offline -- -D warnings
+cargo clippy --no-deps -p nxrt-ep-cpu -p nxrt-loader -p nxrt-engine --no-default-features --features nxrt-engine/native-backend --lib --tests --offline -- -D warnings
 ```
 
 An initial command without `--no-deps` failed on the maintained regex fork's

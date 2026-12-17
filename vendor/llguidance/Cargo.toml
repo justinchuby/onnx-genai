@@ -1,7 +1,7 @@
 # Repository-maintained fork of the audited llguidance source snapshot.
 # Published packages must resolve this package, not unpatched llguidance.
 [package]
-name = "onnx-genai-llguidance"
+name = "nxrt-llguidance"
 version.workspace = true
 edition = "2021"
 rust-version = "1.87"
@@ -17,7 +17,7 @@ autotests = false
 autobenches = false
 
 [lib]
-name = "onnx_genai_llguidance"
+name = "nxrt_llguidance"
 crate-type = ["staticlib", "rlib", "cdylib"]
 path = "src/lib.rs"
 
