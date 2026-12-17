@@ -394,6 +394,70 @@ impl BlockMatmulArchConfig {
     }
 }
 
+/// Weight-decode family of a block-quantized format, as it affects the best
+/// `M == 1` tiling. Formats in one family share the fast kernel's per-warp
+/// block traversal and therefore its latency/occupancy trade-off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeBlockFamily {
+    /// One wide block per warp step: 256-element K-quants, IQ4_XS, MXFP4.
+    WideBlock,
+    /// Byte-coded 32-element blocks (Q8_0), several blocks per warp step.
+    ByteCode,
+    /// Packed 4/5-bit 32-element blocks traversed half-warp per block
+    /// (Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL).
+    HalfWarpNibble,
+}
+
+/// `M == 1` decode tiling: one warp per output column with `ColumnsPerWarp`
+/// adjacent columns, or `WarpsPerColumn` warps splitting one column's K.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeM1Tiling {
+    ColumnsPerWarp(u32),
+    WarpsPerColumn(u32),
+}
+
+impl BlockMatmulArchConfig {
+    /// Projections at least this wide (vocabulary heads) keep the generic
+    /// multi-column policy: their tiling measurements on Ada were mixed, while
+    /// every per-layer projection shape agreed. A fixed width, rather than an
+    /// SM-scaled wave count, keeps one head on one policy across Ada parts.
+    const VOCAB_SCALE_COLUMNS: usize = 32_768;
+
+    /// `M == 1` decode tiling for one projection.
+    ///
+    /// Narrow projections that cannot fill half a warp wave always split K
+    /// across warps ([`Self::decode_warps_per_col`]). Otherwise, for per-layer
+    /// projections, Ada (`sm_89`) uses a per-family table measured with cold
+    /// (DRAM-streamed) weights on an RTX 4060 Laptop GPU: multi-column warps
+    /// were never the best choice for wide-block formats (up to 1.5x slower
+    /// than one column per warp), and Q8_0 was fastest with two warps per
+    /// column (up to 1.9x). Vocabulary-scale projections, half-warp nibble
+    /// formats, and every other tier keep the generic occupancy/L2 policy until
+    /// measured.
+    #[must_use]
+    pub fn decode_m1_tiling(
+        self,
+        family: DecodeBlockFamily,
+        n: usize,
+        blocks: usize,
+        row_bytes: usize,
+    ) -> DecodeM1Tiling {
+        let warps = self.decode_warps_per_col(n, blocks);
+        if warps > 1 {
+            return DecodeM1Tiling::WarpsPerColumn(warps);
+        }
+        let per_layer = n < Self::VOCAB_SCALE_COLUMNS;
+        if self.tier == ArchTier::Ada && per_layer {
+            match family {
+                DecodeBlockFamily::WideBlock => return DecodeM1Tiling::ColumnsPerWarp(1),
+                DecodeBlockFamily::ByteCode => return DecodeM1Tiling::WarpsPerColumn(2),
+                DecodeBlockFamily::HalfWarpNibble => {}
+            }
+        }
+        DecodeM1Tiling::ColumnsPerWarp(self.decode_cols_per_warp(n, row_bytes))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -654,6 +718,87 @@ mod tests {
         let tiny =
             DecodeTilingProfile::for_capabilities(CudaDeviceCapabilities::for_test((8, 9), 0, 0));
         assert_eq!(tiny.one_wave_ctas(256), 6);
+    }
+
+    #[test]
+    fn decode_m1_tiling_uses_the_measured_ada_table_and_keeps_other_tiers_generic() {
+        let rtx4060 = BlockMatmulArchConfig::for_capabilities(CudaDeviceCapabilities::for_test(
+            (8, 9),
+            24,
+            32 * 1024 * 1024,
+        ));
+        // Wide-block formats: one column per warp even where the generic policy packs 4.
+        assert_eq!(rtx4060.decode_cols_per_warp(6144, 1152), 4);
+        assert_eq!(
+            rtx4060.decode_m1_tiling(DecodeBlockFamily::WideBlock, 6144, 8, 1152),
+            DecodeM1Tiling::ColumnsPerWarp(1)
+        );
+        // Q8_0 splits each column across two warps.
+        assert_eq!(
+            rtx4060.decode_m1_tiling(DecodeBlockFamily::ByteCode, 6144, 64, 2176),
+            DecodeM1Tiling::WarpsPerColumn(2)
+        );
+        // Half-warp nibble formats keep the generic policy.
+        assert_eq!(
+            rtx4060.decode_m1_tiling(DecodeBlockFamily::HalfWarpNibble, 6144, 64, 1152),
+            DecodeM1Tiling::ColumnsPerWarp(rtx4060.decode_cols_per_warp(6144, 1152))
+        );
+        // Vocabulary-scale heads (>= 32_768 columns) keep the generic policy on
+        // every family, on every Ada part.
+        for family in [DecodeBlockFamily::WideBlock, DecodeBlockFamily::ByteCode] {
+            assert_eq!(
+                rtx4060.decode_m1_tiling(family, 151_936, 8, 1152),
+                DecodeM1Tiling::ColumnsPerWarp(rtx4060.decode_cols_per_warp(151_936, 1152))
+            );
+        }
+        assert_eq!(
+            rtx4060.decode_m1_tiling(DecodeBlockFamily::WideBlock, 32_767, 8, 1152),
+            DecodeM1Tiling::ColumnsPerWarp(1)
+        );
+        let rtx4090 = BlockMatmulArchConfig::for_capabilities(CudaDeviceCapabilities::for_test(
+            (8, 9),
+            128,
+            72 * 1024 * 1024,
+        ));
+        assert_eq!(
+            rtx4090.decode_m1_tiling(DecodeBlockFamily::WideBlock, 151_936, 8, 1680),
+            DecodeM1Tiling::ColumnsPerWarp(rtx4090.decode_cols_per_warp(151_936, 1680))
+        );
+        // Narrow projections still split K across warps on every family.
+        assert_eq!(
+            rtx4060.decode_m1_tiling(DecodeBlockFamily::WideBlock, 128, 8, 1152),
+            DecodeM1Tiling::WarpsPerColumn(4)
+        );
+
+        // Unmeasured tiers keep the generic policy exactly.
+        for (cc, sms, l2) in [((9, 0), 132, 50u32), ((8, 0), 108, 40), ((12, 0), 170, 96)] {
+            let config = BlockMatmulArchConfig::for_capabilities(CudaDeviceCapabilities::for_test(
+                cc,
+                sms,
+                l2 * 1024 * 1024,
+            ));
+            for family in [
+                DecodeBlockFamily::WideBlock,
+                DecodeBlockFamily::ByteCode,
+                DecodeBlockFamily::HalfWarpNibble,
+            ] {
+                for (n, blocks, row_bytes) in
+                    [(1024, 8, 1152), (6144, 8, 1152), (151_936, 64, 2176)]
+                {
+                    let expected = match config.decode_warps_per_col(n, blocks) {
+                        1 => DecodeM1Tiling::ColumnsPerWarp(
+                            config.decode_cols_per_warp(n, row_bytes),
+                        ),
+                        warps => DecodeM1Tiling::WarpsPerColumn(warps),
+                    };
+                    assert_eq!(
+                        config.decode_m1_tiling(family, n, blocks, row_bytes),
+                        expected,
+                        "{cc:?} {family:?} n={n}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
