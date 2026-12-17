@@ -14,7 +14,7 @@ use onnx_runtime_ir::{
     dequantize_packed::{Format, Metadata},
 };
 
-use crate::dtype::{to_dense, to_dense_f32_widen, write_dense};
+use crate::dtype::{to_dense_borrowed, to_dense_f32_widen, validate_host_output, write_dense};
 
 pub(super) struct Factory;
 
@@ -39,10 +39,15 @@ impl KernelFactory for Factory {
 }
 
 impl Kernel for PackedAdd {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let ([packed, rhs], [out]) = (inputs, outputs) else {
             return Err(invalid("bind packed A, FLOAT B and one packed output"));
         };
+        validate_host_output(PACKED_ADD, out)?;
         let meta = &self.metadata;
         meta.validate_input(packed.dtype, packed.shape)
             .map_err(invalid)?;
@@ -57,38 +62,42 @@ impl Kernel for PackedAdd {
         // Stage packed output so errors and overlapping output bindings cannot
         // overwrite an input or leave a partially encoded tensor.
         crate::strided::validate_host_storage::<u8>(PACKED_ADD, "A", packed)?;
-        let packed = to_dense::<u8>(packed)?;
-        let rhs = to_dense_f32_widen(PACKED_ADD, rhs)?;
         let mut encoded = Vec::new();
-        encoded
-            .try_reserve_exact(meta.packed_bytes())
-            .map_err(|_| invalid("cannot allocate packed output staging; reduce tensor size"))?;
-        encoded.resize(meta.packed_bytes(), 0);
-        let format = meta.format();
-        if format == Format::F8E4M3 {
-            for ((&code, &b), out) in packed.iter().zip(rhs.iter()).zip(&mut encoded) {
-                *out = encode_e4m3fn(decode_e4m3fn(code) + b);
-            }
-            return write_dense(out, &encoded);
-        }
-        let (width, bytes) = format.block();
-        let decode = decoder(format);
-        let mut scratch = [0.0; 256];
-        let values = &mut scratch[..width];
-        for (index, ((src, addend), dst)) in packed
-            .chunks_exact(bytes)
-            .zip(rhs.chunks_exact(width))
-            .zip(encoded.chunks_exact_mut(bytes))
-            .enumerate()
         {
-            decode(src, values);
-            for (value, addend) in values.iter_mut().zip(addend) {
-                *value += addend;
-            }
-            if !encode_block(format, values, dst) {
-                return Err(invalid(format!(
-                    "cannot encode block {index}; bind finite inputs with representable block normalization"
-                )));
+            let packed = to_dense_borrowed::<u8>(PACKED_ADD, packed)?;
+            let rhs = to_dense_f32_widen(PACKED_ADD, rhs)?;
+            encoded
+                .try_reserve_exact(meta.packed_bytes())
+                .map_err(|_| {
+                    invalid("cannot allocate packed output staging; reduce tensor size")
+                })?;
+            encoded.resize(meta.packed_bytes(), 0);
+            let format = meta.format();
+            if format == Format::F8E4M3 {
+                for ((&code, &b), out) in packed.iter().zip(rhs.iter()).zip(&mut encoded) {
+                    *out = encode_e4m3fn(decode_e4m3fn(code) + b);
+                }
+            } else {
+                let (width, bytes) = format.block();
+                let decode = decoder(format);
+                let mut scratch = [0.0; 256];
+                let values = &mut scratch[..width];
+                for (index, ((src, addend), dst)) in packed
+                    .chunks_exact(bytes)
+                    .zip(rhs.chunks_exact(width))
+                    .zip(encoded.chunks_exact_mut(bytes))
+                    .enumerate()
+                {
+                    decode(src, values);
+                    for (value, addend) in values.iter_mut().zip(addend) {
+                        *value += addend;
+                    }
+                    if !encode_block(format, values, dst) {
+                        return Err(invalid(format!(
+                            "cannot encode block {index}; bind finite inputs with representable block normalization"
+                        )));
+                    }
+                }
             }
         }
         write_dense(out, &encoded)
@@ -115,10 +124,15 @@ impl KernelFactory for CopyFactory {
 }
 
 impl Kernel for PackedCopy {
+    fn uses_workspace(&self) -> bool {
+        false
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let ([source], [out]) = (inputs, outputs) else {
             return Err(copy_error("bind one dense source and one packed output"));
         };
+        validate_host_output(PACKED_CPY, out)?;
         let meta = &self.0;
         meta.validate_input(out.dtype, out.shape)
             .map_err(copy_error)?;
