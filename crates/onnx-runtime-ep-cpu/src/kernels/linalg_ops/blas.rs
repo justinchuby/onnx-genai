@@ -35,6 +35,7 @@ pub(crate) trait LinalgFloat:
     const NEG_ONE: Self;
     const EPSILON: Self;
     const MIN_POSITIVE: Self;
+    const MAX: Self;
     const SAFE_SCALE_MAX: Self;
     const SAFE_SCALE_MIN: Self;
     const BLOCK_SIZE: usize;
@@ -67,6 +68,7 @@ impl LinalgFloat for f32 {
     const NEG_ONE: Self = -1.0;
     const EPSILON: Self = f32::EPSILON;
     const MIN_POSITIVE: Self = f32::MIN_POSITIVE;
+    const MAX: Self = f32::MAX;
     const SAFE_SCALE_MAX: Self = 1e15;
     const SAFE_SCALE_MIN: Self = 1e-15;
     const BLOCK_SIZE: usize = 64;
@@ -153,6 +155,7 @@ impl LinalgFloat for f64 {
     const NEG_ONE: Self = -1.0;
     const EPSILON: Self = f64::EPSILON;
     const MIN_POSITIVE: Self = f64::MIN_POSITIVE;
+    const MAX: Self = f64::MAX;
     const SAFE_SCALE_MAX: Self = 1e140;
     const SAFE_SCALE_MIN: Self = 1e-140;
     const BLOCK_SIZE: usize = 64;

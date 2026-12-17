@@ -160,14 +160,21 @@ pub(crate) fn pack_parts(builder: &mut IrBuilder<'_>, re: ValueId, im: ValueId) 
     out
 }
 
-/// Promote a real tensor `r` into packed complex `[r, 0]` with float component dtype `comp_dt`.
+/// Promote a real tensor `r` into packed complex `[r, 0]` with float component dtype `comp_dt`,
+/// preserving known shape metadata (`original_shape + [2]`) so downstream shape-dependent ops
+/// (such as `linalg_solve` vector-vs-matrix RHS detection) observe exact shapes immediately.
 pub(crate) fn lift_real(
     builder: &mut IrBuilder<'_>,
     r: ValueId,
     comp_dt: DataType,
 ) -> Result<ValueId> {
+    let lifted_shape = builder.known_shape(r).map(|sh| {
+        let mut s = sh.to_vec();
+        s.push(onnx_runtime_ir::Dim::Static(2));
+        s
+    });
     let r_c = builder.cast(r, comp_dt);
-    let zeros = if let Some(sh) = builder.known_shape(r_c)
+    let zeros = if let Some(sh) = builder.known_shape(r)
         && let Some(dims) = sh
             .iter()
             .map(|d| d.as_static().map(|v| v as i64))
@@ -179,7 +186,11 @@ pub(crate) fn lift_real(
         let sh_t = builder.shape(r_c, None, None);
         builder.constant_of_shape(sh_t, 0.0, comp_dt)?
     };
-    Ok(pack_parts(builder, r_c, zeros))
+    let out = pack_parts(builder, r_c, zeros);
+    if let Some(sh) = lifted_shape {
+        builder.set_value_meta(out, comp_dt, sh);
+    }
+    Ok(out)
 }
 
 /// Inspect exported FX output `TensorMeta` (slot 0) for a complex storage component dtype
@@ -1326,6 +1337,31 @@ fn lower_div(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {
         }
         (None, None) => Ok(vec![ctx.builder.div(ar, br)]),
     }
+}
+
+/// Overflow-safe complex magnitude `sqrt(re^2 + im^2)` of packed `[..., 2]` tensor `z`.
+pub(crate) fn emit_complex_abs(builder: &mut IrBuilder<'_>, z: ValueId) -> Result<ValueId> {
+    let (re, im) = split_parts(builder, z);
+    emit_hypot(builder, re, im)
+}
+
+/// Complex matrix multiplication `A @ B` for packed `[..., M, K, 2]` and `[..., K, N, 2]`
+/// matrices using the 2-MatMul block-concat formulation:
+/// `[ar, ai] @ [br; -bi] = ar@br - ai@bi`, `[ar, ai] @ [bi; br] = ar@bi + ai@br`.
+pub(crate) fn complex_matmul_matrices(
+    builder: &mut IrBuilder<'_>,
+    ac: ValueId,
+    bc: ValueId,
+) -> ValueId {
+    let (ar, ai) = split_parts(builder, ac);
+    let (br, bi) = split_parts(builder, bc);
+    let lhs = builder.concat(&[ar, ai], -1);
+    let neg_bi = builder.neg(bi);
+    let rhs_re = builder.concat(&[br, neg_bi], -2);
+    let rhs_im = builder.concat(&[bi, br], -2);
+    let re = builder.matmul(lhs, rhs_re);
+    let im = builder.matmul(lhs, rhs_im);
+    pack_parts(builder, re, im)
 }
 
 fn lower_matmul(ctx: &mut LoweringCtx<'_, '_>) -> Result<Vec<ValueId>> {

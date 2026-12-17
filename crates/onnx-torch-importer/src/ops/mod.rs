@@ -913,6 +913,16 @@ pub(crate) fn dispatch_node(ctx: &mut LoweringCtx<'_, '_>) -> DispatchOutcome {
         {
             return out;
         }
+        if let Some(out) = linalg::try_lower(ctx, &target) {
+            return out;
+        }
+        if matches!(
+            target.as_str(),
+            "aten.linalg_matrix_norm.default" | "aten.linalg_matrix_norm.str_ord"
+        ) && let Some(out) = linalg_std::try_lower(ctx, &target)
+        {
+            return out;
+        }
         if let Some(out) = complex::try_lower(ctx, &target, true) {
             return out;
         }

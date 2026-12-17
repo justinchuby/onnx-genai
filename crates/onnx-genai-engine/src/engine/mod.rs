@@ -87,6 +87,8 @@ mod prepared_audio_workflow;
 #[cfg(feature = "native-backend")]
 mod prepared_decision;
 #[cfg(feature = "native-backend")]
+mod prepared_embedding;
+#[cfg(feature = "native-backend")]
 mod prepared_image;
 pub(crate) mod prepared_import;
 pub use prepared_import::{ImageInputContract, PreparedModel};

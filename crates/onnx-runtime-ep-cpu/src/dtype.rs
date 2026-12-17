@@ -1065,6 +1065,54 @@ pub(crate) fn can_borrow_dense<T: NumericElem>(view: &TensorView<'_>) -> bool {
     view.dtype == T::DTYPE && view.is_contiguous() && view.data_ptr::<T>().is_aligned()
 }
 
+/// Borrow a contiguous host view of element type `T` zero-copy, or materialize a
+/// strided/unaligned view into a dense `Vec<T>`.
+pub(crate) fn to_dense_borrowed<'a, T: NumericElem>(
+    op: &str,
+    view: &'a TensorView<'_>,
+) -> Result<Cow<'a, [T]>> {
+    view.validate()?;
+    if !view.device.is_host_accessible() {
+        return Err(EpError::KernelFailed(format!(
+            "{op}: cannot read {:?} on {:?} through a CPU pointer; explicitly transfer the tensor to host-accessible storage",
+            view.dtype, view.device
+        )));
+    }
+    if view.dtype != T::DTYPE {
+        return Err(EpError::KernelFailed(format!(
+            "{op}: expected {:?} input, got {:?}",
+            T::DTYPE,
+            view.dtype
+        )));
+    }
+    let len = view.numel();
+    if can_borrow_dense::<T>(view) {
+        if len == 0 {
+            return Ok(Cow::Borrowed(&[]));
+        }
+        let byte_len = std::alloc::Layout::array::<T>(len)
+            .map(|layout| layout.size())
+            .map_err(|_| {
+                EpError::KernelFailed(format!(
+                    "{op}: {:?} input shape {:?} exceeds addressable slice byte limit (isize::MAX); reduce tensor dimensions",
+                    view.dtype, view.shape
+                ))
+            })?;
+        let ptr = view.data_ptr::<T>();
+        if (ptr as usize).checked_add(byte_len).is_none() {
+            return Err(EpError::KernelFailed(format!(
+                "{op}: {:?} input storage address wraps address space for shape {:?}",
+                view.dtype, view.shape
+            )));
+        }
+        // SAFETY: validated, aligned, contiguous host `T` storage whose byte size
+        // fits `isize::MAX` without wrapping the address space lives for this borrow.
+        let data = unsafe { std::slice::from_raw_parts(ptr, len) };
+        return Ok(Cow::Borrowed(data));
+    }
+    Ok(Cow::Owned(to_dense::<T>(view)?))
+}
+
 /// Borrow a contiguous f32 view zero-copy, or materialize/widen any other
 /// supported float view (`f16`/`bf16`/`f64` or strided f32) into dense f32.
 /// Rejects non-float dtypes with a RULE #1 error.
@@ -1405,12 +1453,14 @@ pub fn byte_ranges_overlap(a: &core::ops::Range<usize>, b: &core::ops::Range<usi
 /// common disjoint case keeps the direct-write speed. `len` is used verbatim by
 /// the caller's `unsafe` slice, so the element-count match here is what makes
 /// that slice in-bounds. No hardcoded dimensions — usable by any kernel.
-pub fn output_direct_write_eligible(
+/// Typed general in-place-aliasing guard for kernels writing `T` directly into
+/// an executor output buffer without an intermediate allocation.
+pub(crate) fn output_direct_write_eligible_typed<T: NumericElem>(
     output: &TensorMut,
     len: usize,
     read_ranges: &[core::ops::Range<usize>],
 ) -> bool {
-    if output.dtype != DataType::Float32
+    if output.dtype != T::DTYPE
         || !output.is_contiguous()
         || !output.device.is_host_accessible()
         || output.numel() != len
@@ -1422,21 +1472,29 @@ pub fn output_direct_write_eligible(
         .0
         .cast::<u8>()
         .wrapping_add(output.byte_offset)
-        .cast::<f32>();
+        .cast::<T>();
     if pointer.is_null() || !pointer.is_aligned() {
         return false;
     }
+    let Ok(layout) = std::alloc::Layout::array::<T>(len) else {
+        return false;
+    };
     let start = pointer as usize;
-    let Some(end) = len
-        .checked_mul(size_of::<f32>())
-        .and_then(|bytes| start.checked_add(bytes))
-    else {
+    let Some(end) = start.checked_add(layout.size()) else {
         return false;
     };
     let out_range = start..end;
     read_ranges
         .iter()
         .all(|r| !byte_ranges_overlap(&out_range, r))
+}
+
+pub fn output_direct_write_eligible(
+    output: &TensorMut,
+    len: usize,
+    read_ranges: &[core::ops::Range<usize>],
+) -> bool {
+    output_direct_write_eligible_typed::<f32>(output, len, read_ranges)
 }
 
 // ─── NEON bulk f16↔f32 conversion (aarch64) ─────────────────────────────

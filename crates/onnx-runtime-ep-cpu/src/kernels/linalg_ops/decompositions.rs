@@ -1452,8 +1452,39 @@ fn eigh_connected<T: LinalgFloat>(
     };
 
     // 3. Implicit symmetric tridiagonal QL with Wilkinson shift, scaling and
-    //    deflating each independent unreduced block separately so a large
-    //    eigenvalue in one block never erases small off-diagonals in another.
+    //    deflating each independent unreduced block separately.
+    tridiag_ql_solve(&mut d, &mut e, n, |r0, r1, c, s| {
+        if let Some(qt_mat) = qt.as_deref_mut() {
+            apply_givens_rows(qt_mat, n, r0, r1, c, s);
+        }
+    })?;
+
+    // 4. Sort eigenvalues ascending, rescale, and transpose Qt back to column eigenvectors V.
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a_i, &b_i| d[a_i].total_cmp_val(&d[b_i]));
+    for (out_idx, &src_idx) in order.iter().enumerate() {
+        w_out[out_idx] = d[src_idx] * scale;
+    }
+    if let (Some(v_out), Some(qt_mat)) = (v_out, qt) {
+        for (col_idx, &src_idx) in order.iter().enumerate() {
+            let src_row = &qt_mat[src_idx * n..(src_idx + 1) * n];
+            for (row_idx, &val) in src_row.iter().enumerate() {
+                v_out[row_idx * n + col_idx] = val;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Shared real symmetric tridiagonal implicit QL eigensolver with independent
+/// block scaling and Wilkinson shifts. Calls `rot_rows(r0, r1, c, s)` for each
+/// Givens rotation applied to rows `(r0, r1)` of the transposed eigenvector matrix.
+pub(super) fn tridiag_ql_solve<T: LinalgFloat, F: FnMut(usize, usize, T, T)>(
+    d: &mut [T],
+    e: &mut [T],
+    n: usize,
+    mut rot_rows: F,
+) -> Result<(), DecompError> {
     let mut b_start = 0usize;
     while b_start < n {
         let mut b_end = b_start;
@@ -1531,10 +1562,7 @@ fn eigh_connected<T: LinalgFloat>(
                     p = s * r2;
                     d[i + 1] = g + p;
                     g = c * r2 - b;
-                    if let Some(qt_mat) = qt.as_deref_mut() {
-                        // Q_new = Q @ [[c, s], [-s, c]]  =>  q_i' = c q_i - s q_{i+1}, q_{i+1}' = s q_i + c q_{i+1}.
-                        apply_givens_rows(qt_mat, n, i, i + 1, c, -s);
-                    }
+                    rot_rows(i, i + 1, c, -s);
                 }
                 if !broke_zero {
                     d[l] -= p;
@@ -1556,20 +1584,183 @@ fn eigh_connected<T: LinalgFloat>(
         }
         b_start = b_end + 1;
     }
+    Ok(())
+}
 
-    // 4. Sort eigenvalues ascending, rescale, and transpose Qt back to column eigenvectors V.
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a_i, &b_i| d[a_i].total_cmp_val(&d[b_i]));
-    for (out_idx, &src_idx) in order.iter().enumerate() {
-        w_out[out_idx] = d[src_idx] * scale;
+/// Shared real upper-bidiagonal Demmel-Kahan / Golub-Kahan implicit QR SVD solver.
+/// Calls `rot_left(r0, r1, c, s)` on rows of `U^T` and `rot_right(r0, r1, c, s)`
+/// on rows of `Vh`.
+pub(super) fn bidiag_svd_qr_solve<
+    T: LinalgFloat,
+    FL: FnMut(usize, usize, T, T),
+    FR: FnMut(usize, usize, T, T),
+>(
+    d: &mut [T],
+    e: &mut [T],
+    n: usize,
+    mut rot_left: FL,
+    mut rot_right: FR,
+) -> Result<(), DecompError> {
+    if n <= 1 {
+        return Ok(());
     }
-    if let (Some(v_out), Some(qt_mat)) = (v_out, qt) {
-        for (col_idx, &src_idx) in order.iter().enumerate() {
-            let src_row = &qt_mat[src_idx * n..(src_idx + 1) * n];
-            for (row_idx, &val) in src_row.iter().enumerate() {
-                v_out[row_idx * n + col_idx] = val;
+    let eps = T::EPSILON;
+    let max_total_iters = 60 * n;
+    let mut total_iters = 0usize;
+    let mut k = n - 1;
+
+    loop {
+        while k > 0 && e[k - 1] == T::ZERO {
+            k -= 1;
+        }
+        if k == 0 {
+            break;
+        }
+
+        let mut l = k;
+        while l > 0 && e[l - 1] != T::ZERO {
+            l -= 1;
+        }
+
+        let mut split = false;
+        {
+            let mut mu = d[l].abs();
+            for i in l..k {
+                if e[i].abs() <= eps * mu {
+                    e[i] = T::ZERO;
+                    split = true;
+                    mu = d[i + 1].abs();
+                } else {
+                    mu = d[i + 1].abs() * (mu / (mu + e[i].abs()));
+                }
+            }
+            let mut lam = d[k].abs();
+            for i in (l..k).rev() {
+                if e[i].abs() <= eps * lam {
+                    e[i] = T::ZERO;
+                    split = true;
+                    lam = d[i].abs();
+                } else {
+                    lam = d[i].abs() * (lam / (lam + e[i].abs()));
+                }
             }
         }
+        if split {
+            continue;
+        }
+
+        if total_iters >= max_total_iters {
+            return Err(DecompError::DidNotConverge {
+                block_start: l,
+                block_end: k,
+                max_iters: max_total_iters,
+            });
+        }
+
+        let mut zero_diag: Option<usize> = None;
+        for (i, &d_i) in d.iter().enumerate().take(k + 1).skip(l) {
+            if d_i == T::ZERO {
+                zero_diag = Some(i);
+                break;
+            }
+        }
+
+        if let Some(zi) = zero_diag {
+            if zi < k {
+                let mut f = e[zi];
+                e[zi] = T::ZERO;
+                for jj in zi + 1..=k {
+                    let (c, s, r) = givens(d[jj], f);
+                    d[jj] = r;
+                    if jj < k {
+                        f = -s * e[jj];
+                        e[jj] = c * e[jj];
+                    }
+                    rot_left(jj, zi, c, s);
+                }
+            } else {
+                let mut f = e[k - 1];
+                e[k - 1] = T::ZERO;
+                for jj in (l..k).rev() {
+                    let (c, s, r) = givens(d[jj], f);
+                    d[jj] = r;
+                    if jj > l {
+                        f = -s * e[jj - 1];
+                        e[jj - 1] = c * e[jj - 1];
+                    }
+                    rot_right(jj, k, c, s);
+                }
+            }
+            total_iters += 1;
+            continue;
+        }
+
+        let mut block_scale = T::ZERO;
+        for i in l..=k {
+            block_scale = block_scale.max(d[i].abs());
+            if i < k {
+                block_scale = block_scale.max(e[i].abs());
+            }
+        }
+        let dkm1_s = d[k - 1] / block_scale;
+        let ekm1_s = e[k - 1] / block_scale;
+        let dk_s = d[k] / block_scale;
+        let sll = las2_min(dkm1_s, ekm1_s, dk_s);
+        let dl_s = d[l] / block_scale;
+        let el_s = e[l] / block_scale;
+
+        let use_zero_shift = sll == T::ZERO
+            || sll <= T::from_f64(1e-3)
+            || dl_s.abs() < T::from_f64(1e-3)
+            || total_iters % 15 == 14;
+
+        if use_zero_shift {
+            let mut old_cs = T::ONE;
+            let mut old_sn = T::ZERO;
+            let mut cs = T::ONE;
+            for jj in l..k {
+                let (c1, s1, r1) = givens(d[jj] * cs, e[jj]);
+                cs = c1;
+                if jj > l {
+                    e[jj - 1] = old_sn * r1;
+                }
+                rot_right(jj, jj + 1, c1, s1);
+                let (c2, s2, r2) = givens(old_cs * r1, d[jj + 1] * s1);
+                old_cs = c2;
+                old_sn = s2;
+                d[jj] = r2;
+                rot_left(jj, jj + 1, c2, s2);
+            }
+            let h = d[k] * cs;
+            e[k - 1] = h * old_sn;
+            d[k] = h * old_cs;
+        } else {
+            let mut f = dl_s * dl_s - sll * sll;
+            let mut g = dl_s * el_s;
+            for jj in l..k {
+                let (cr, sr, rr) = givens(f, g);
+                if jj > l {
+                    e[jj - 1] = rr;
+                }
+                f = cr * d[jj] + sr * e[jj];
+                e[jj] = -sr * d[jj] + cr * e[jj];
+                g = sr * d[jj + 1];
+                d[jj + 1] = cr * d[jj + 1];
+                rot_right(jj, jj + 1, cr, sr);
+
+                let (cl, sl, rl) = givens(f, g);
+                d[jj] = rl;
+                f = cl * e[jj] + sl * d[jj + 1];
+                d[jj + 1] = -sl * e[jj] + cl * d[jj + 1];
+                if jj + 1 < k {
+                    g = sl * e[jj + 1];
+                    e[jj + 1] = cl * e[jj + 1];
+                }
+                rot_left(jj, jj + 1, cl, sl);
+            }
+            e[k - 1] = f;
+        }
+        total_iters += 1;
     }
     Ok(())
 }
@@ -2329,193 +2520,22 @@ fn svd_tall_direct<T: LinalgFloat>(
     };
 
     // 3. Relative-accuracy Demmel-Kahan / Golub-Kahan implicit QR iteration on
-    //    the upper bidiagonal (d, e), scaling shifts per active block so neither
-    //    tiny independent blocks nor small nonzero diagonals lose accuracy.
-    let eps = T::EPSILON;
-    let max_total_iters = 60 * n;
-    let mut total_iters = 0usize;
-    let mut k = n - 1;
-
-    loop {
-        while k > 0 && e[k - 1] == T::ZERO {
-            k -= 1;
-        }
-        if k == 0 {
-            break;
-        }
-
-        // Find start `l` of the active block [l..=k] bounded by exact zeros.
-        let mut l = k;
-        while l > 0 && e[l - 1] != T::ZERO {
-            l -= 1;
-        }
-
-        // Demmel-Kahan forward & backward relative splitting criterion (Lemma 1):
-        // sets e[i] = 0 only when doing so perturbs every singular value by O(eps)
-        // *relatively*, preserving tiny singular values like 1e-20 alongside 1.0.
-        let mut split = false;
-        {
-            let mut mu = d[l].abs();
-            for i in l..k {
-                if e[i].abs() <= eps * mu {
-                    e[i] = T::ZERO;
-                    split = true;
-                    mu = d[i + 1].abs();
-                } else {
-                    mu = d[i + 1].abs() * (mu / (mu + e[i].abs()));
-                }
+    //    the upper bidiagonal (d, e).
+    bidiag_svd_qr_solve(
+        &mut d,
+        &mut e,
+        n,
+        |r0, r1, c, s| {
+            if let Some(ut_mat) = ut.as_deref_mut() {
+                apply_givens_rows(ut_mat, m, r0, r1, c, s);
             }
-            let mut lam = d[k].abs();
-            for i in (l..k).rev() {
-                if e[i].abs() <= eps * lam {
-                    e[i] = T::ZERO;
-                    split = true;
-                    lam = d[i].abs();
-                } else {
-                    lam = d[i].abs() * (lam / (lam + e[i].abs()));
-                }
+        },
+        |r0, r1, c, s| {
+            if let Some(vh_mat) = vh.as_deref_mut() {
+                apply_givens_rows(vh_mat, n, r0, r1, c, s);
             }
-        }
-        if split {
-            continue;
-        }
-
-        if total_iters >= max_total_iters {
-            return Err(DecompError::DidNotConverge {
-                block_start: l,
-                block_end: k,
-                max_iters: max_total_iters,
-            });
-        }
-
-        // Check only for an exact zero diagonal inside [l..=k]; never zero a
-        // small nonzero diagonal (including subnormals), which Demmel-Kahan
-        // zero-shift QR resolves to full relative accuracy.
-        let mut zero_diag: Option<usize> = None;
-        for (i, &d_i) in d.iter().enumerate().take(k + 1).skip(l) {
-            if d_i == T::ZERO {
-                zero_diag = Some(i);
-                break;
-            }
-        }
-
-        if let Some(zi) = zero_diag {
-            if zi < k {
-                // Chase e[zi] to the right across row zi using left Givens rotations.
-                let mut f = e[zi];
-                e[zi] = T::ZERO;
-                for jj in zi + 1..=k {
-                    let (c, s, r) = givens(d[jj], f);
-                    d[jj] = r;
-                    if jj < k {
-                        f = -s * e[jj];
-                        e[jj] = c * e[jj];
-                    }
-                    if let Some(ut_mat) = ut.as_deref_mut() {
-                        apply_givens_rows(ut_mat, m, jj, zi, c, s);
-                    }
-                }
-            } else {
-                // zi == k: chase e[k-1] up column k using right Givens rotations.
-                let mut f = e[k - 1];
-                e[k - 1] = T::ZERO;
-                for jj in (l..k).rev() {
-                    let (c, s, r) = givens(d[jj], f);
-                    d[jj] = r;
-                    if jj > l {
-                        f = -s * e[jj - 1];
-                        e[jj - 1] = c * e[jj - 1];
-                    }
-                    if let Some(vh_mat) = vh.as_deref_mut() {
-                        apply_givens_rows(vh_mat, n, jj, k, c, s);
-                    }
-                }
-            }
-            total_iters += 1;
-            continue;
-        }
-
-        // Scale the active block [l..=k] for shift computation so blocks at
-        // 1e-200 never underflow shift squares.
-        let mut block_scale = T::ZERO;
-        for i in l..=k {
-            block_scale = block_scale.max(d[i].abs());
-            if i < k {
-                block_scale = block_scale.max(e[i].abs());
-            }
-        }
-        let dkm1_s = d[k - 1] / block_scale;
-        let ekm1_s = e[k - 1] / block_scale;
-        let dk_s = d[k] / block_scale;
-        let sll = las2_min(dkm1_s, ekm1_s, dk_s);
-        let dl_s = d[l] / block_scale;
-        let el_s = e[l] / block_scale;
-
-        // Use Demmel-Kahan zero-shift QR when the trailing singular value or
-        // leading diagonal is tiny relative to the block scale (or periodically
-        // to break stagnation), preserving full relative accuracy.
-        let use_zero_shift = sll == T::ZERO
-            || sll <= T::from_f64(1e-3)
-            || dl_s.abs() < T::from_f64(1e-3)
-            || total_iters % 15 == 14;
-
-        if use_zero_shift {
-            let mut old_cs = T::ONE;
-            let mut old_sn = T::ZERO;
-            let mut cs = T::ONE;
-            for jj in l..k {
-                let (c1, s1, r1) = givens(d[jj] * cs, e[jj]);
-                cs = c1;
-                if jj > l {
-                    e[jj - 1] = old_sn * r1;
-                }
-                if let Some(vh_mat) = vh.as_deref_mut() {
-                    apply_givens_rows(vh_mat, n, jj, jj + 1, c1, s1);
-                }
-                let (c2, s2, r2) = givens(old_cs * r1, d[jj + 1] * s1);
-                old_cs = c2;
-                old_sn = s2;
-                d[jj] = r2;
-                if let Some(ut_mat) = ut.as_deref_mut() {
-                    apply_givens_rows(ut_mat, m, jj, jj + 1, c2, s2);
-                }
-            }
-            let h = d[k] * cs;
-            e[k - 1] = h * old_sn;
-            d[k] = h * old_cs;
-        } else {
-            // Shifted Golub-Kahan bulge chase using O(1)-scaled initial rotation.
-            let mut f = dl_s * dl_s - sll * sll;
-            let mut g = dl_s * el_s;
-            for jj in l..k {
-                let (cr, sr, rr) = givens(f, g);
-                if jj > l {
-                    e[jj - 1] = rr;
-                }
-                f = cr * d[jj] + sr * e[jj];
-                e[jj] = -sr * d[jj] + cr * e[jj];
-                g = sr * d[jj + 1];
-                d[jj + 1] = cr * d[jj + 1];
-                if let Some(vh_mat) = vh.as_deref_mut() {
-                    apply_givens_rows(vh_mat, n, jj, jj + 1, cr, sr);
-                }
-
-                let (cl, sl, rl) = givens(f, g);
-                d[jj] = rl;
-                f = cl * e[jj] + sl * d[jj + 1];
-                d[jj + 1] = -sl * e[jj] + cl * d[jj + 1];
-                if jj + 1 < k {
-                    g = sl * e[jj + 1];
-                    e[jj + 1] = cl * e[jj + 1];
-                }
-                if let Some(ut_mat) = ut.as_deref_mut() {
-                    apply_givens_rows(ut_mat, m, jj, jj + 1, cl, sl);
-                }
-            }
-            e[k - 1] = f;
-        }
-        total_iters += 1;
-    }
+        },
+    )?;
 
     // 4. Make singular values non-negative, rescale, and sort descending.
     for i in 0..n {

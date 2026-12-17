@@ -25,20 +25,20 @@ use onnx_runtime_ep_api::{
 };
 use onnx_runtime_ir::{
     DataType, Node, Shape, broadcast_shapes,
-    linalg_ops::{LinalgOp, OPSET, QrMode, TORCH_ATEN_DOMAIN, Triangle, is_supported_float},
+    linalg_ops::{LinalgOp, OPSET, QrMode, TORCH_ATEN_DOMAIN, Triangle, is_supported_dtype},
 };
 
 use crate::error::driver_err;
 use crate::runtime::{CudaRuntime, cuptr};
 
-const MODULE_KEY: &str = "linalg_ops_v1";
+const MODULE_KEY: &str = "linalg_ops_v2";
 const SOURCE: &str = include_str!("linalg_ops.cu");
 const MAX_BLOCKS: usize = 128;
 const BLOCK_THREADS: u32 = 256;
 const MAX_BATCH_DIMS: usize = 16;
 const STATUS_WORDS_PER_BLOCK: usize = 4;
 const STATUS_BYTES_PER_BLOCK: usize = STATUS_WORDS_PER_BLOCK * size_of::<u64>();
-const SCRATCH_ALIGN: usize = align_of::<f64>();
+const SCRATCH_ALIGN: usize = 2 * align_of::<f64>();
 
 const ERR_OK: u64 = 0;
 const ERR_NON_FINITE: u64 = 1;
@@ -94,18 +94,66 @@ fn failure(op: &str, reason: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("CUDA {op}: {reason}"))
 }
 
-fn dtype_suffix(op: &str, dtype: DataType) -> Result<&'static str> {
-    match dtype {
-        DataType::Float32 => Ok("f32"),
-        DataType::Float64 => Ok("f64"),
-        DataType::Float16 => Ok("f16"),
-        DataType::BFloat16 => Ok("bf16"),
-        other => Err(failure(
-            op,
-            format_args!(
-                "unsupported dtype {other:?}; expected FLOAT16, BFLOAT16, FLOAT32, or FLOAT64"
-            ),
-        )),
+fn dtype_suffix(op: &str, dtype: DataType, complex: bool) -> Result<&'static str> {
+    if complex {
+        match dtype {
+            DataType::Float32 => Ok("c32"),
+            DataType::Float64 => Ok("c64"),
+            other => Err(failure(
+                op,
+                format_args!(
+                    "complex=1 requires FLOAT32 (complex64) or FLOAT64 (complex128), got {other:?}"
+                ),
+            )),
+        }
+    } else {
+        match dtype {
+            DataType::Float32 => Ok("f32"),
+            DataType::Float64 => Ok("f64"),
+            DataType::Float16 => Ok("f16"),
+            DataType::BFloat16 => Ok("bf16"),
+            other => Err(failure(
+                op,
+                format_args!(
+                    "unsupported dtype {other:?}; expected FLOAT16, BFLOAT16, FLOAT32, or FLOAT64"
+                ),
+            )),
+        }
+    }
+}
+
+fn split_matrix_shape<'a>(
+    op: &str,
+    name: &str,
+    shape: &'a [usize],
+    complex: bool,
+) -> Result<(&'a [usize], usize, usize)> {
+    if complex {
+        let [batch @ .., m, n, lane] = shape else {
+            return Err(failure(
+                op,
+                format_args!(
+                    "complex input {name} must have rank >= 3 with shape [..., M, N, 2], got {shape:?}"
+                ),
+            ));
+        };
+        if *lane != 2 {
+            return Err(failure(
+                op,
+                format_args!(
+                    "complex input {name} must have trailing real/imag lane dimension 2, got {shape:?}"
+                ),
+            ));
+        }
+        Ok((batch, *m, *n))
+    } else {
+        let [batch @ .., m, n] = shape else {
+            return Err(failure(
+                op,
+                format_args!("input {name} must have rank >= 2, got {shape:?}"),
+            ));
+        };
+        Ok((batch, *m, *n))
     }
 }
 
@@ -234,16 +282,29 @@ fn validate_device_tensors(
     Ok(())
 }
 
-fn compute_scalar_size(op: &str, dtype: DataType) -> Result<usize> {
-    match dtype {
-        DataType::Float64 => Ok(size_of::<f64>()),
-        DataType::Float32 | DataType::Float16 | DataType::BFloat16 => Ok(size_of::<f32>()),
-        other => Err(failure(
-            op,
-            format_args!(
-                "unsupported dtype {other:?}; expected FLOAT16, BFLOAT16, FLOAT32, or FLOAT64"
-            ),
-        )),
+fn compute_scalar_size(op: &str, dtype: DataType, complex: bool) -> Result<usize> {
+    if complex {
+        match dtype {
+            DataType::Float64 => Ok(2 * size_of::<f64>()),
+            DataType::Float32 => Ok(2 * size_of::<f32>()),
+            other => Err(failure(
+                op,
+                format_args!(
+                    "complex=1 requires FLOAT32 (complex64) or FLOAT64 (complex128), got {other:?}"
+                ),
+            )),
+        }
+    } else {
+        match dtype {
+            DataType::Float64 => Ok(size_of::<f64>()),
+            DataType::Float32 | DataType::Float16 | DataType::BFloat16 => Ok(size_of::<f32>()),
+            other => Err(failure(
+                op,
+                format_args!(
+                    "unsupported dtype {other:?}; expected FLOAT16, BFLOAT16, FLOAT32, or FLOAT64"
+                ),
+            )),
+        }
     }
 }
 
@@ -459,7 +520,7 @@ impl OutputBindings {
                 has_vh: false,
                 has_v: false,
             },
-            LinalgOp::Qr { mode } => Self {
+            LinalgOp::Qr { mode, .. } => Self {
                 has_info: false,
                 has_q: mode != QrMode::R && outputs.first().is_some_and(Option::is_some),
                 has_u: false,
@@ -487,13 +548,15 @@ impl OutputBindings {
                 has_vh: false,
                 has_v: outputs.get(1).is_some_and(Option::is_some),
             },
-            LinalgOp::Inv | LinalgOp::TriangularSolve { .. } | LinalgOp::LuSolve { .. } => Self {
-                has_info: false,
-                has_q: false,
-                has_u: false,
-                has_vh: false,
-                has_v: false,
-            },
+            LinalgOp::Inv { .. } | LinalgOp::TriangularSolve { .. } | LinalgOp::LuSolve { .. } => {
+                Self {
+                    has_info: false,
+                    has_q: false,
+                    has_u: false,
+                    has_vh: false,
+                    has_v: false,
+                }
+            }
         }
     }
 
@@ -515,7 +578,7 @@ impl OutputBindings {
                 has_info: present(2),
                 ..self
             },
-            LinalgOp::Qr { mode } => Self {
+            LinalgOp::Qr { mode, .. } => Self {
                 has_q: mode != QrMode::R && present(0),
                 ..self
             },
@@ -615,35 +678,30 @@ fn plan_workspace(
     dtypes: &[DataType],
 ) -> Result<WorkspacePlan> {
     let op_name = op.name();
+    let complex = op.is_complex();
     let mut b = ScratchBuilder::new(op_name);
     let mut plan = WorkspacePlan::EMPTY;
 
     match op {
-        LinalgOp::Inv => {
+        LinalgOp::Inv { .. } => {
             let [a_shape] = shapes else {
                 return Err(failure(
                     op_name,
                     "expected 1 input shape for workspace planning",
                 ));
             };
-            let [batch_dims @ .., m, n] = a_shape else {
-                return Err(failure(
-                    op_name,
-                    format_args!("input A must have rank >= 2, got {a_shape:?}"),
-                ));
-            };
+            let (batch_dims, m, n) = split_matrix_shape(op_name, "A", a_shape, complex)?;
             if m != n {
                 return Err(failure(
                     op_name,
                     format_args!("input A must be square, got {a_shape:?}"),
                 ));
             }
-            let n = *n;
             let batch_count = checked_product(op_name, batch_dims)?;
             if batch_count == 0 || n == 0 {
                 return Ok(WorkspacePlan::EMPTY);
             }
-            let scalar = compute_scalar_size(op_name, dtypes[0])?;
+            let scalar = compute_scalar_size(op_name, dtypes[0], complex)?;
             let slots = batch_count.min(MAX_BLOCKS);
             plan.slots = slots;
             plan.status_offset = Some(b.alloc_bytes(slots * STATUS_BYTES_PER_BLOCK)?);
@@ -665,24 +723,18 @@ fn plan_workspace(
                     "expected 1 input shape for workspace planning",
                 ));
             };
-            let [batch_dims @ .., m, n] = a_shape else {
-                return Err(failure(
-                    op_name,
-                    format_args!("input A must have rank >= 2, got {a_shape:?}"),
-                ));
-            };
+            let (batch_dims, m, n) = split_matrix_shape(op_name, "A", a_shape, complex)?;
             if m != n {
                 return Err(failure(
                     op_name,
                     format_args!("input A must be square, got {a_shape:?}"),
                 ));
             }
-            let n = *n;
             let batch_count = checked_product(op_name, batch_dims)?;
             if batch_count == 0 || n == 0 {
                 return Ok(WorkspacePlan::EMPTY);
             }
-            let scalar = compute_scalar_size(op_name, dtypes[0])?;
+            let scalar = compute_scalar_size(op_name, dtypes[0], complex)?;
             let slots = batch_count.min(MAX_BLOCKS);
             plan.slots = slots;
             if !bindings.has_info {
@@ -701,26 +753,16 @@ fn plan_workspace(
                     "expected 2 input shapes for workspace planning",
                 ));
             };
-            let [a_batch @ .., am, an] = a_shape else {
-                return Err(failure(
-                    op_name,
-                    format_args!("A must have rank >= 2, got {a_shape:?}"),
-                ));
-            };
-            let [b_batch @ .., bm, bn] = b_shape else {
-                return Err(failure(
-                    op_name,
-                    format_args!("B must have rank >= 2, got {b_shape:?}"),
-                ));
-            };
+            let (a_batch, am, an) = split_matrix_shape(op_name, "A", a_shape, complex)?;
+            let (b_batch, bm, bn) = split_matrix_shape(op_name, "B", b_shape, complex)?;
             if am != an {
                 return Err(failure(
                     op_name,
                     format_args!("A must be square, got {a_shape:?}"),
                 ));
             }
-            let n = *an;
-            let (b_match, rhs) = if left { (*bm, *bn) } else { (*bn, *bm) };
+            let n = an;
+            let (b_match, rhs) = if left { (bm, bn) } else { (bn, bm) };
             if b_match != n {
                 return Err(failure(
                     op_name,
@@ -739,7 +781,7 @@ fn plan_workspace(
             if batch_count == 0 || n == 0 || rhs == 0 {
                 return Ok(WorkspacePlan::EMPTY);
             }
-            let scalar = compute_scalar_size(op_name, dtypes[0])?;
+            let scalar = compute_scalar_size(op_name, dtypes[0], complex)?;
             let slots = batch_count.min(MAX_BLOCKS);
             plan.slots = slots;
             let b_len = n
@@ -748,27 +790,21 @@ fn plan_workspace(
             plan.pool_offsets[0] = b.alloc_elems(slots, b_len, scalar)?; // x_pool
             plan.total_bytes = b.cursor;
         }
-        LinalgOp::LuFactor { pivot } => {
+        LinalgOp::LuFactor { pivot, .. } => {
             let [a_shape] = shapes else {
                 return Err(failure(
                     op_name,
                     "expected 1 input shape for workspace planning",
                 ));
             };
-            let [batch_dims @ .., m, n] = a_shape else {
-                return Err(failure(
-                    op_name,
-                    format_args!("input A must have rank >= 2, got {a_shape:?}"),
-                ));
-            };
-            let (m, n) = (*m, *n);
+            let (batch_dims, m, n) = split_matrix_shape(op_name, "A", a_shape, complex)?;
             let k = m.min(n);
             let batch_count = checked_product(op_name, batch_dims)?;
             if batch_count == 0 || k == 0 {
                 return Ok(WorkspacePlan::EMPTY);
             }
             check_lu_pivot_i32_bounds(op_name, m, n, pivot)?;
-            let scalar = compute_scalar_size(op_name, dtypes[0])?;
+            let scalar = compute_scalar_size(op_name, dtypes[0], complex)?;
             let slots = batch_count.min(MAX_BLOCKS);
             plan.slots = slots;
             if !bindings.has_info {
@@ -787,38 +823,28 @@ fn plan_workspace(
                     "expected 3 input shapes for workspace planning",
                 ));
             };
-            let [lu_batch @ .., lu_m, lu_n] = lu_shape else {
-                return Err(failure(
-                    op_name,
-                    format_args!("LU must have rank >= 2, got {lu_shape:?}"),
-                ));
-            };
+            let (lu_batch, lu_m, lu_n) = split_matrix_shape(op_name, "LU", lu_shape, complex)?;
             let [piv_batch @ .., piv_n] = piv_shape else {
                 return Err(failure(
                     op_name,
                     format_args!("pivots must have rank >= 1, got {piv_shape:?}"),
                 ));
             };
-            let [b_batch @ .., bm, bn] = b_shape else {
-                return Err(failure(
-                    op_name,
-                    format_args!("B must have rank >= 2, got {b_shape:?}"),
-                ));
-            };
+            let (b_batch, bm, bn) = split_matrix_shape(op_name, "B", b_shape, complex)?;
             if lu_m != lu_n {
                 return Err(failure(
                     op_name,
                     format_args!("LU must be square, got {lu_shape:?}"),
                 ));
             }
-            let n = *lu_n;
+            let n = lu_n;
             if *piv_n != n {
                 return Err(failure(
                     op_name,
                     format_args!("pivots trailing dim {piv_n} must match LU order {n}"),
                 ));
             }
-            let (b_match, rhs) = if left { (*bm, *bn) } else { (*bn, *bm) };
+            let (b_match, rhs) = if left { (bm, bn) } else { (bn, bm) };
             if b_match != n {
                 return Err(failure(
                     op_name,
@@ -845,7 +871,7 @@ fn plan_workspace(
             if batch_count == 0 || n == 0 || rhs == 0 {
                 return Ok(WorkspacePlan::EMPTY);
             }
-            let scalar = compute_scalar_size(op_name, dtypes[0])?;
+            let scalar = compute_scalar_size(op_name, dtypes[0], complex)?;
             let slots = batch_count.min(MAX_BLOCKS);
             plan.slots = slots;
             plan.status_offset = Some(b.alloc_bytes(slots * STATUS_BYTES_PER_BLOCK)?);
@@ -855,26 +881,20 @@ fn plan_workspace(
             plan.pool_offsets[0] = b.alloc_elems(slots, b_len, scalar)?; // x_pool
             plan.total_bytes = b.cursor;
         }
-        LinalgOp::Qr { mode } => {
+        LinalgOp::Qr { mode, .. } => {
             let [a_shape] = shapes else {
                 return Err(failure(
                     op_name,
                     "expected 1 input shape for workspace planning",
                 ));
             };
-            let [batch_dims @ .., m, n] = a_shape else {
-                return Err(failure(
-                    op_name,
-                    format_args!("input A must have rank >= 2, got {a_shape:?}"),
-                ));
-            };
-            let (m, n) = (*m, *n);
+            let (batch_dims, m, n) = split_matrix_shape(op_name, "A", a_shape, complex)?;
             let k = m.min(n);
             let batch_count = checked_product(op_name, batch_dims)?;
             if batch_count == 0 || k == 0 {
                 return Ok(WorkspacePlan::EMPTY);
             }
-            let scalar = compute_scalar_size(op_name, dtypes[0])?;
+            let scalar = compute_scalar_size(op_name, dtypes[0], complex)?;
             let slots = batch_count.min(MAX_BLOCKS);
             plan.slots = slots;
             let a_len = m
@@ -903,19 +923,13 @@ fn plan_workspace(
                     "expected 1 input shape for workspace planning",
                 ));
             };
-            let [batch_dims @ .., m_orig, n_orig] = a_shape else {
-                return Err(failure(
-                    op_name,
-                    format_args!("input A must have rank >= 2, got {a_shape:?}"),
-                ));
-            };
-            let (m_orig, n_orig) = (*m_orig, *n_orig);
+            let (batch_dims, m_orig, n_orig) = split_matrix_shape(op_name, "A", a_shape, complex)?;
             let k = m_orig.min(n_orig);
             let batch_count = checked_product(op_name, batch_dims)?;
             if batch_count == 0 || k == 0 {
                 return Ok(WorkspacePlan::EMPTY);
             }
-            let scalar = compute_scalar_size(op_name, dtypes[0])?;
+            let scalar = compute_scalar_size(op_name, dtypes[0], complex)?;
             let slots = batch_count.min(MAX_BLOCKS);
             plan.slots = slots;
             plan.status_offset = Some(b.alloc_bytes(slots * STATUS_BYTES_PER_BLOCK)?);
@@ -969,24 +983,18 @@ fn plan_workspace(
                     "expected 1 input shape for workspace planning",
                 ));
             };
-            let [batch_dims @ .., m, n] = a_shape else {
-                return Err(failure(
-                    op_name,
-                    format_args!("input A must have rank >= 2, got {a_shape:?}"),
-                ));
-            };
+            let (batch_dims, m, n) = split_matrix_shape(op_name, "A", a_shape, complex)?;
             if m != n {
                 return Err(failure(
                     op_name,
                     format_args!("input A must be square, got {a_shape:?}"),
                 ));
             }
-            let n = *n;
             let batch_count = checked_product(op_name, batch_dims)?;
             if batch_count == 0 || n == 0 {
                 return Ok(WorkspacePlan::EMPTY);
             }
-            let scalar = compute_scalar_size(op_name, dtypes[0])?;
+            let scalar = compute_scalar_size(op_name, dtypes[0], complex)?;
             let slots = batch_count.min(MAX_BLOCKS);
             plan.slots = slots;
             plan.status_offset = Some(b.alloc_bytes(slots * STATUS_BYTES_PER_BLOCK)?);
@@ -1031,26 +1039,59 @@ pub(crate) fn unsupported_reason(
         Err(reason) => return Some(failure(&node.op_type, reason).to_string()),
     };
 
-    let float_ok = |dt: DataType| dt == DataType::Undefined || is_supported_float(dt);
-    let matches_extent = |a: &onnx_runtime_ir::Dim, b: &onnx_runtime_ir::Dim| !matches!((a.as_static(), b.as_static()), (Some(x), Some(y)) if x != y);
+    let complex = op.is_complex();
+    let float_ok = |dt: DataType| dt == DataType::Undefined || is_supported_dtype(dt, complex);
+    let float_desc = if complex {
+        "FLOAT32 or FLOAT64 (packed complex64/complex128)"
+    } else {
+        "FLOAT16, BFLOAT16, FLOAT32, or FLOAT64"
+    };
+    let matches_extent = |a: onnx_runtime_ir::Dim, b: onnx_runtime_ir::Dim| !matches!((a.as_static(), b.as_static()), (Some(x), Some(y)) if x != y);
+    fn split_shape_dims(
+        s: &Shape,
+        complex: bool,
+    ) -> Option<(
+        &[onnx_runtime_ir::Dim],
+        onnx_runtime_ir::Dim,
+        onnx_runtime_ir::Dim,
+    )> {
+        if complex {
+            match s.as_slice() {
+                [batch @ .., m, n, lane] if !matches!(lane.as_static(), Some(d) if d != 2) => {
+                    Some((batch, *m, *n))
+                }
+                _ => None,
+            }
+        } else {
+            match s.as_slice() {
+                [batch @ .., m, n] => Some((batch, *m, *n)),
+                _ => None,
+            }
+        }
+    }
 
     match op {
-        LinalgOp::Inv | LinalgOp::Cholesky { .. } | LinalgOp::Eigh { .. } => {
+        LinalgOp::Inv { .. } | LinalgOp::Cholesky { .. } | LinalgOp::Eigh { .. } => {
             if let Some(&dt) = dtypes.first()
                 && !float_ok(dt)
             {
                 return Some(format!(
-                    "CUDA {} requires FLOAT16, BFLOAT16, FLOAT32, or FLOAT64 input, got {dt:?}",
+                    "CUDA {} requires {float_desc} input, got {dt:?}",
                     op.name()
                 ));
             }
             if let [x] = shapes
                 && !x.is_empty()
-                && !matches!(x.as_slice(), [.., m, n] if matches_extent(m, n))
+                && !matches!(split_shape_dims(x, complex), Some((_, m, n)) if matches_extent(m, n))
             {
                 return Some(format!(
-                    "CUDA {} requires square input [..., N, N]",
-                    op.name()
+                    "CUDA {} requires square input {}",
+                    op.name(),
+                    if complex {
+                        "[..., N, N, 2]"
+                    } else {
+                        "[..., N, N]"
+                    }
                 ));
             }
         }
@@ -1059,19 +1100,27 @@ pub(crate) fn unsupported_reason(
                 && !float_ok(dt)
             {
                 return Some(format!(
-                    "CUDA {} requires FLOAT16, BFLOAT16, FLOAT32, or FLOAT64 input, got {dt:?}",
+                    "CUDA {} requires {float_desc} input, got {dt:?}",
                     op.name()
                 ));
             }
             if let [x] = shapes
                 && !x.is_empty()
-                && x.len() < 2
+                && split_shape_dims(x, complex).is_none()
             {
-                return Some(format!("CUDA {} requires input with rank >= 2", op.name()));
+                return Some(format!(
+                    "CUDA {} requires input {}",
+                    op.name(),
+                    if complex {
+                        "[..., M, N, 2] with rank >= 3"
+                    } else {
+                        "with rank >= 2"
+                    }
+                ));
             }
-            if let LinalgOp::LuFactor { pivot } = op
+            if let LinalgOp::LuFactor { pivot, .. } = op
                 && let [x] = shapes
-                && let [batch @ .., m_dim, n_dim] = x.as_slice()
+                && let Some((batch, m_dim, n_dim)) = split_shape_dims(x, complex)
                 && !batch.iter().any(|d| d.as_static() == Some(0))
                 && m_dim.as_static() != Some(0)
                 && n_dim.as_static() != Some(0)
@@ -1091,10 +1140,9 @@ pub(crate) fn unsupported_reason(
         }
         LinalgOp::TriangularSolve { left, .. } => {
             if dtypes.iter().any(|&dt| !float_ok(dt)) {
-                return Some(
-                    "CUDA linalg_solve_triangular requires FLOAT16, BFLOAT16, FLOAT32, or FLOAT64 inputs"
-                        .into(),
-                );
+                return Some(format!(
+                    "CUDA linalg_solve_triangular requires {float_desc} inputs"
+                ));
             }
             if let [a, b] = dtypes
                 && *a != DataType::Undefined
@@ -1106,16 +1154,30 @@ pub(crate) fn unsupported_reason(
                 ));
             }
             if let [a, b] = shapes {
-                if !a.is_empty() && !matches!(a.as_slice(), [.., m, n] if matches_extent(m, n)) {
-                    return Some(
-                        "CUDA linalg_solve_triangular requires square A[..., N, N]".into(),
-                    );
+                if !a.is_empty()
+                    && !matches!(split_shape_dims(a, complex), Some((_, m, n)) if matches_extent(m, n))
+                {
+                    return Some(format!(
+                        "CUDA linalg_solve_triangular requires square A{}",
+                        if complex {
+                            "[..., N, N, 2]"
+                        } else {
+                            "[..., N, N]"
+                        }
+                    ));
                 }
-                if !b.is_empty() && b.len() < 2 {
-                    return Some("CUDA linalg_solve_triangular requires B with rank >= 2".into());
+                if !b.is_empty() && split_shape_dims(b, complex).is_none() {
+                    return Some(format!(
+                        "CUDA linalg_solve_triangular requires B {}",
+                        if complex {
+                            "[..., M, K, 2] with rank >= 3"
+                        } else {
+                            "with rank >= 2"
+                        }
+                    ));
                 }
-                if let ([a_batch @ .., am, an], [b_batch @ .., bm, bn]) =
-                    (a.as_slice(), b.as_slice())
+                if let (Some((a_batch, am, an)), Some((b_batch, bm, bn))) =
+                    (split_shape_dims(a, complex), split_shape_dims(b, complex))
                 {
                     let b_dim = if left { bm } else { bn };
                     if !matches_extent(am, b_dim) || !matches_extent(an, b_dim) {
@@ -1152,10 +1214,9 @@ pub(crate) fn unsupported_reason(
         LinalgOp::LuSolve { left, .. } => {
             if let [lu_dt, piv_dt, b_dt] = dtypes {
                 if !float_ok(*lu_dt) || !float_ok(*b_dt) {
-                    return Some(
-                        "CUDA linalg_lu_solve requires FLOAT16, BFLOAT16, FLOAT32, or FLOAT64 for LU and B"
-                            .into(),
-                    );
+                    return Some(format!(
+                        "CUDA linalg_lu_solve requires {float_desc} for LU and B"
+                    ));
                 }
                 if *piv_dt != DataType::Undefined && *piv_dt != DataType::Int32 {
                     return Some(format!(
@@ -1169,18 +1230,36 @@ pub(crate) fn unsupported_reason(
                 }
             }
             if let [lu, piv, b] = shapes {
-                if !lu.is_empty() && !matches!(lu.as_slice(), [.., m, n] if matches_extent(m, n)) {
-                    return Some("CUDA linalg_lu_solve requires square LU[..., N, N]".into());
-                }
-                if !b.is_empty() && b.len() < 2 {
-                    return Some("CUDA linalg_lu_solve requires B with rank >= 2".into());
-                }
-                if let ([lu_batch @ .., lm, ln], [piv_batch @ .., pn], [b_batch @ .., bm, bn]) =
-                    (lu.as_slice(), piv.as_slice(), b.as_slice())
+                if !lu.is_empty()
+                    && !matches!(split_shape_dims(lu, complex), Some((_, m, n)) if matches_extent(m, n))
                 {
+                    return Some(format!(
+                        "CUDA linalg_lu_solve requires square LU{}",
+                        if complex {
+                            "[..., N, N, 2]"
+                        } else {
+                            "[..., N, N]"
+                        }
+                    ));
+                }
+                if !b.is_empty() && split_shape_dims(b, complex).is_none() {
+                    return Some(format!(
+                        "CUDA linalg_lu_solve requires B {}",
+                        if complex {
+                            "[..., M, K, 2] with rank >= 3"
+                        } else {
+                            "with rank >= 2"
+                        }
+                    ));
+                }
+                if let (Some((lu_batch, lm, ln)), [piv_batch @ .., pn], Some((b_batch, bm, bn))) = (
+                    split_shape_dims(lu, complex),
+                    piv.as_slice(),
+                    split_shape_dims(b, complex),
+                ) {
                     let b_dim = if left { bm } else { bn };
-                    if !matches_extent(lm, pn)
-                        || !matches_extent(ln, pn)
+                    if !matches_extent(lm, *pn)
+                        || !matches_extent(ln, *pn)
                         || !matches_extent(lm, b_dim)
                         || !matches_extent(ln, b_dim)
                     {
@@ -1270,9 +1349,10 @@ struct LinalgKernel {
 
 fn needs_host_error_check(op: LinalgOp, bindings: OutputBindings) -> bool {
     match op {
-        LinalgOp::Inv | LinalgOp::LuSolve { .. } | LinalgOp::Svd { .. } | LinalgOp::Eigh { .. } => {
-            true
-        }
+        LinalgOp::Inv { .. }
+        | LinalgOp::LuSolve { .. }
+        | LinalgOp::Svd { .. }
+        | LinalgOp::Eigh { .. } => true,
         LinalgOp::Cholesky { .. } | LinalgOp::LuFactor { .. } => !bindings.has_info,
         LinalgOp::TriangularSolve { .. } | LinalgOp::Qr { .. } => false,
     }
@@ -1283,7 +1363,7 @@ fn capture_support_for(op: LinalgOp, bindings: OutputBindings) -> CaptureSupport
         return CaptureSupport::Supported;
     }
     match op {
-        LinalgOp::Inv => CaptureSupport::unsupported(
+        LinalgOp::Inv { .. } => CaptureSupport::unsupported(
             "CUDA linalg_inv reads device status to report non-finite or singular matrices",
         ),
         LinalgOp::Cholesky { .. } => CaptureSupport::unsupported(
@@ -1327,7 +1407,7 @@ fn format_status_error(
             ),
         )),
         ERR_SINGULAR => match op {
-            LinalgOp::Inv => Err(failure(
+            LinalgOp::Inv { .. } => Err(failure(
                 op_name,
                 format_args!(
                     "matrix {batch} is singular at pivot {aux0}; provide an invertible matrix"
@@ -1468,13 +1548,14 @@ impl LinalgKernel {
         order: usize,
     ) -> Result<()> {
         let op = self.op.name();
+        let complex = self.op.is_complex();
         if batch_count == 0 || order == 0 {
             return Ok(());
         }
         if matches!(out.dtype, DataType::Float16 | DataType::BFloat16) {
             self.runtime.require_nvrtc_half_headers(op)?;
         }
-        let suffix = dtype_suffix(op, out.dtype)?;
+        let suffix = dtype_suffix(op, out.dtype, complex)?;
         let entry = format!("batched_identity_{suffix}");
         let func = self.runtime.nvrtc_function(MODULE_KEY, SOURCE, &entry)?;
         let out_ptr = cuptr(out.data_ptr_mut::<u8>().cast_const().cast());
@@ -1507,13 +1588,14 @@ impl LinalgKernel {
         workspace: Option<WorkspaceView>,
     ) -> Result<()> {
         let op = self.op.name();
+        let complex = self.op.is_complex();
         let [a] = inputs else {
             return Err(failure(op, "expected 1 input A[..., N, N]"));
         };
         let [x] = outputs else {
             return Err(failure(op, "expected 1 output X[..., N, N]"));
         };
-        let suffix = dtype_suffix(op, a.dtype)?;
+        let suffix = dtype_suffix(op, a.dtype, complex)?;
         if x.dtype != a.dtype {
             return Err(failure(
                 op,
@@ -1523,12 +1605,7 @@ impl LinalgKernel {
                 ),
             ));
         }
-        let [batch_dims @ .., m, n] = a.shape else {
-            return Err(failure(
-                op,
-                format_args!("input A must have rank >= 2, got {:?}", a.shape),
-            ));
-        };
+        let (batch_dims, m, n) = split_matrix_shape(op, "A", a.shape, complex)?;
         if m != n || x.shape != a.shape {
             return Err(failure(
                 op,
@@ -1538,7 +1615,6 @@ impl LinalgKernel {
                 ),
             ));
         }
-        let n = *n;
         let batch_count = checked_product(op, batch_dims)?;
         if batch_count == 0 || n == 0 {
             return Ok(());
@@ -1614,6 +1690,7 @@ impl LinalgKernel {
         upper: bool,
     ) -> Result<()> {
         let op = self.op.name();
+        let complex = self.op.is_complex();
         let [a] = inputs else {
             return Err(failure(op, "expected 1 input A[..., N, N]"));
         };
@@ -1623,7 +1700,7 @@ impl LinalgKernel {
                 "expected output L[..., N, N] and optional output info[...]",
             ));
         }
-        let suffix = dtype_suffix(op, a.dtype)?;
+        let suffix = dtype_suffix(op, a.dtype, complex)?;
         let (l_slice, info_slice) = outputs.split_at_mut(1);
         let l_out = &mut l_slice[0];
         let info_out = info_slice.first_mut().filter(|o| !o.is_absent());
@@ -1637,17 +1714,12 @@ impl LinalgKernel {
                 ),
             ));
         }
-        let [batch_dims @ .., m, n] = a.shape else {
-            return Err(failure(
-                op,
-                format_args!("input A must have rank >= 2, got {:?}", a.shape),
-            ));
-        };
+        let (batch_dims, m, n) = split_matrix_shape(op, "A", a.shape, complex)?;
         if m != n || l_out.shape != a.shape {
             return Err(failure(
                 op,
                 format_args!(
-                    "input A must be square [..., N, N] and output L must match; got A {:?}, L {:?}",
+                    "input A must be square and output L must match; got A {:?}, L {:?}",
                     a.shape, l_out.shape
                 ),
             ));
@@ -1669,7 +1741,6 @@ impl LinalgKernel {
                 ));
             }
         }
-        let n = *n;
         let batch_count = checked_product(op, batch_dims)?;
         if batch_count == 0 {
             return Ok(());
@@ -1758,13 +1829,14 @@ impl LinalgKernel {
         unitriangular: bool,
     ) -> Result<()> {
         let op = self.op.name();
+        let complex = self.op.is_complex();
         let [a, b] = inputs else {
             return Err(failure(op, "expected 2 inputs A and B"));
         };
         let [x_out] = outputs else {
             return Err(failure(op, "expected 1 output X"));
         };
-        let suffix = dtype_suffix(op, a.dtype)?;
+        let suffix = dtype_suffix(op, a.dtype, complex)?;
         if b.dtype != a.dtype || x_out.dtype != a.dtype {
             return Err(failure(
                 op,
@@ -1774,29 +1846,16 @@ impl LinalgKernel {
                 ),
             ));
         }
-        let [a_batch @ .., am, an] = a.shape else {
-            return Err(failure(
-                op,
-                format_args!("A must have rank >= 2, got {:?}", a.shape),
-            ));
-        };
-        let [b_batch @ .., bm, bn] = b.shape else {
-            return Err(failure(
-                op,
-                format_args!("B must have rank >= 2, got {:?}", b.shape),
-            ));
-        };
+        let (a_batch, am, an) = split_matrix_shape(op, "A", a.shape, complex)?;
+        let (b_batch, bm, bn) = split_matrix_shape(op, "B", b.shape, complex)?;
         if am != an {
             return Err(failure(
                 op,
-                format_args!(
-                    "A trailing dimensions must be square [..., N, N], got {:?}",
-                    a.shape
-                ),
+                format_args!("A trailing dimensions must be square, got {:?}", a.shape),
             ));
         }
-        let n = *an;
-        let (b_match, rhs) = if left { (*bm, *bn) } else { (*bn, *bm) };
+        let n = an;
+        let (b_match, rhs) = if left { (bm, bn) } else { (bn, bm) };
         if b_match != n {
             return Err(failure(
                 op,
@@ -1813,8 +1872,11 @@ impl LinalgKernel {
             )
         })?;
         let mut expected_out = out_batch.clone();
-        expected_out.push(*bm);
-        expected_out.push(*bn);
+        expected_out.push(bm);
+        expected_out.push(bn);
+        if complex {
+            expected_out.push(2);
+        }
         if x_out.shape != expected_out.as_slice() {
             return Err(failure(
                 op,
@@ -1887,6 +1949,7 @@ impl LinalgKernel {
         pivot: bool,
     ) -> Result<()> {
         let op = self.op.name();
+        let complex = self.op.is_complex();
         let [a] = inputs else {
             return Err(failure(op, "expected 1 input A[..., M, N]"));
         };
@@ -1900,20 +1963,14 @@ impl LinalgKernel {
                 "expected outputs (LU, pivots) and optional third output info",
             ));
         }
-        let suffix = dtype_suffix(op, a.dtype)?;
+        let suffix = dtype_suffix(op, a.dtype, complex)?;
         let (lu_slice, rest) = outputs.split_at_mut(1);
         let (piv_slice, info_slice) = rest.split_at_mut(1);
         let lu_out = &mut lu_slice[0];
         let piv_out = &mut piv_slice[0];
         let info_out = info_slice.first_mut().filter(|o| !o.is_absent());
 
-        let [batch_dims @ .., m, n] = a.shape else {
-            return Err(failure(
-                op,
-                format_args!("input A must have rank >= 2, got {:?}", a.shape),
-            ));
-        };
-        let (m, n) = (*m, *n);
+        let (batch_dims, m, n) = split_matrix_shape(op, "A", a.shape, complex)?;
         let k = m.min(n);
 
         if lu_out.dtype != a.dtype || lu_out.shape != a.shape {
@@ -2040,13 +2097,14 @@ impl LinalgKernel {
         adjoint: bool,
     ) -> Result<()> {
         let op = self.op.name();
+        let complex = self.op.is_complex();
         let [lu, pivots, b] = inputs else {
             return Err(failure(op, "expected 3 inputs (LU, pivots, B)"));
         };
         let [x_out] = outputs else {
             return Err(failure(op, "expected 1 output X"));
         };
-        let suffix = dtype_suffix(op, lu.dtype)?;
+        let suffix = dtype_suffix(op, lu.dtype, complex)?;
         if b.dtype != lu.dtype || x_out.dtype != lu.dtype {
             return Err(failure(
                 op,
@@ -2062,38 +2120,28 @@ impl LinalgKernel {
                 format_args!("pivots must have INT32 dtype, got {:?}", pivots.dtype),
             ));
         }
-        let [lu_batch @ .., lu_m, lu_n] = lu.shape else {
-            return Err(failure(
-                op,
-                format_args!("LU must have rank >= 2, got {:?}", lu.shape),
-            ));
-        };
+        let (lu_batch, lu_m, lu_n) = split_matrix_shape(op, "LU", lu.shape, complex)?;
         let [piv_batch @ .., piv_n] = pivots.shape else {
             return Err(failure(
                 op,
                 format_args!("pivots must have rank >= 1, got {:?}", pivots.shape),
             ));
         };
-        let [b_batch @ .., bm, bn] = b.shape else {
-            return Err(failure(
-                op,
-                format_args!("B must have rank >= 2, got {:?}", b.shape),
-            ));
-        };
+        let (b_batch, bm, bn) = split_matrix_shape(op, "B", b.shape, complex)?;
         if lu_m != lu_n {
             return Err(failure(
                 op,
                 format_args!("LU trailing dimensions must be square, got {:?}", lu.shape),
             ));
         }
-        let n = *lu_n;
+        let n = lu_n;
         if *piv_n != n {
             return Err(failure(
                 op,
                 format_args!("pivots trailing dimension {piv_n} must match LU order {n}"),
             ));
         }
-        let (b_match, rhs) = if left { (*bm, *bn) } else { (*bn, *bm) };
+        let (b_match, rhs) = if left { (bm, bn) } else { (bn, bm) };
         if b_match != n {
             return Err(failure(
                 op,
@@ -2118,8 +2166,11 @@ impl LinalgKernel {
             )
         })?;
         let mut expected_out = out_batch.clone();
-        expected_out.push(*bm);
-        expected_out.push(*bn);
+        expected_out.push(bm);
+        expected_out.push(bn);
+        if complex {
+            expected_out.push(2);
+        }
         if x_out.shape != expected_out.as_slice() {
             return Err(failure(
                 op,
@@ -2199,20 +2250,15 @@ impl LinalgKernel {
         mode: QrMode,
     ) -> Result<()> {
         let op = self.op.name();
+        let complex = self.op.is_complex();
         let [a] = inputs else {
             return Err(failure(op, "expected 1 input A[..., M, N]"));
         };
         if outputs.len() != 2 {
             return Err(failure(op, "expected 2 output slots (Q, R)"));
         }
-        let suffix = dtype_suffix(op, a.dtype)?;
-        let [batch_dims @ .., m, n] = a.shape else {
-            return Err(failure(
-                op,
-                format_args!("input A must have rank >= 2, got {:?}", a.shape),
-            ));
-        };
-        let (m, n) = (*m, *n);
+        let suffix = dtype_suffix(op, a.dtype, complex)?;
+        let (batch_dims, m, n) = split_matrix_shape(op, "A", a.shape, complex)?;
         let k = m.min(n);
 
         let (q_slice, r_slice) = outputs.split_at_mut(1);
@@ -2249,6 +2295,9 @@ impl LinalgKernel {
                 let mut expected_q = batch_dims.to_vec();
                 expected_q.push(m);
                 expected_q.push(q_cols);
+                if complex {
+                    expected_q.push(2);
+                }
                 if q.shape != expected_q.as_slice() {
                     return Err(failure(
                         op,
@@ -2270,6 +2319,9 @@ impl LinalgKernel {
             let mut expected_r = batch_dims.to_vec();
             expected_r.push(r_rows);
             expected_r.push(n);
+            if complex {
+                expected_r.push(2);
+            }
             if r.shape != expected_r.as_slice() {
                 return Err(failure(
                     op,
@@ -2364,17 +2416,12 @@ impl LinalgKernel {
         compute_uv: bool,
     ) -> Result<()> {
         let op = self.op.name();
+        let complex = self.op.is_complex();
         let [a] = inputs else {
             return Err(failure(op, "expected 1 input A[..., M, N]"));
         };
-        let suffix = dtype_suffix(op, a.dtype)?;
-        let [batch_dims @ .., m, n] = a.shape else {
-            return Err(failure(
-                op,
-                format_args!("input A must have rank >= 2, got {:?}", a.shape),
-            ));
-        };
-        let (m, n) = (*m, *n);
+        let suffix = dtype_suffix(op, a.dtype, complex)?;
+        let (batch_dims, m, n) = split_matrix_shape(op, "A", a.shape, complex)?;
         let k = m.min(n);
 
         let (mut u_out, s_out, mut vh_out): (
@@ -2429,6 +2476,9 @@ impl LinalgKernel {
                 let mut expected = batch_dims.to_vec();
                 expected.push(m);
                 expected.push(u_cols);
+                if complex {
+                    expected.push(2);
+                }
                 if u.shape != expected.as_slice() {
                     return Err(failure(
                         op,
@@ -2480,6 +2530,9 @@ impl LinalgKernel {
                 let mut expected = batch_dims.to_vec();
                 expected.push(vh_rows);
                 expected.push(n);
+                if complex {
+                    expected.push(2);
+                }
                 if vh.shape != expected.as_slice() {
                     return Err(failure(
                         op,
@@ -2604,6 +2657,7 @@ impl LinalgKernel {
         uplo: Triangle,
     ) -> Result<()> {
         let op = self.op.name();
+        let complex = self.op.is_complex();
         let [a] = inputs else {
             return Err(failure(op, "expected 1 input A[..., N, N]"));
         };
@@ -2613,20 +2667,14 @@ impl LinalgKernel {
                 "expected output eigenvalues[..., N] and optional eigenvectors[..., N, N]",
             ));
         }
-        let suffix = dtype_suffix(op, a.dtype)?;
-        let [batch_dims @ .., m, n] = a.shape else {
-            return Err(failure(
-                op,
-                format_args!("input A must have rank >= 2, got {:?}", a.shape),
-            ));
-        };
+        let suffix = dtype_suffix(op, a.dtype, complex)?;
+        let (batch_dims, m, n) = split_matrix_shape(op, "A", a.shape, complex)?;
         if m != n {
             return Err(failure(
                 op,
-                format_args!("input A must be square [..., N, N], got {:?}", a.shape),
+                format_args!("input A must be square, got {:?}", a.shape),
             ));
         }
-        let n = *n;
 
         let (w_slice, v_slice) = outputs.split_at_mut(1);
         let w_out = &mut w_slice[0];
@@ -2777,23 +2825,29 @@ impl Kernel for LinalgKernel {
         self.check_device_and_contiguous(inputs, outputs)?;
         let workspace = kernel_execution_context.workspace();
         match self.op {
-            LinalgOp::Inv => self.exec_inv(inputs, outputs, workspace),
-            LinalgOp::Cholesky { upper } => self.exec_cholesky(inputs, outputs, workspace, upper),
+            LinalgOp::Inv { .. } => self.exec_inv(inputs, outputs, workspace),
+            LinalgOp::Cholesky { upper, .. } => {
+                self.exec_cholesky(inputs, outputs, workspace, upper)
+            }
             LinalgOp::TriangularSolve {
                 upper,
                 left,
                 unitriangular,
+                ..
             } => self.exec_triangular_solve(inputs, outputs, workspace, upper, left, unitriangular),
-            LinalgOp::LuFactor { pivot } => self.exec_lu_factor(inputs, outputs, workspace, pivot),
-            LinalgOp::LuSolve { left, adjoint } => {
+            LinalgOp::LuFactor { pivot, .. } => {
+                self.exec_lu_factor(inputs, outputs, workspace, pivot)
+            }
+            LinalgOp::LuSolve { left, adjoint, .. } => {
                 self.exec_lu_solve(inputs, outputs, workspace, left, adjoint)
             }
-            LinalgOp::Qr { mode } => self.exec_qr(inputs, outputs, workspace, mode),
+            LinalgOp::Qr { mode, .. } => self.exec_qr(inputs, outputs, workspace, mode),
             LinalgOp::Svd {
                 full_matrices,
                 compute_uv,
+                ..
             } => self.exec_svd(inputs, outputs, workspace, full_matrices, compute_uv),
-            LinalgOp::Eigh { uplo } => self.exec_eigh(inputs, outputs, workspace, uplo),
+            LinalgOp::Eigh { uplo, .. } => self.exec_eigh(inputs, outputs, workspace, uplo),
         }
     }
 
@@ -3043,12 +3097,14 @@ mod tests {
                     upper: false,
                     left: true,
                     unitriangular: false,
+                    complex: false,
                 },
                 linalg_node("linalg_solve_triangular", 2, vec![Some(ValueId(10))]),
             ),
             (
                 LinalgOp::Qr {
                     mode: QrMode::Reduced,
+                    complex: false,
                 },
                 linalg_node("linalg_qr", 1, vec![Some(ValueId(10)), Some(ValueId(11))]),
             ),
@@ -3058,13 +3114,14 @@ mod tests {
 
         for (op, node) in [
             (
-                LinalgOp::Inv,
+                LinalgOp::Inv { complex: false },
                 linalg_node("linalg_inv", 1, vec![Some(ValueId(10))]),
             ),
             (
                 LinalgOp::LuSolve {
                     left: true,
                     adjoint: false,
+                    complex: false,
                 },
                 linalg_node("linalg_lu_solve", 3, vec![Some(ValueId(10))]),
             ),
@@ -3072,6 +3129,7 @@ mod tests {
                 LinalgOp::Svd {
                     full_matrices: false,
                     compute_uv: true,
+                    complex: false,
                 },
                 linalg_node(
                     "linalg_svd",
@@ -3082,6 +3140,7 @@ mod tests {
             (
                 LinalgOp::Eigh {
                     uplo: Triangle::Lower,
+                    complex: false,
                 },
                 linalg_node("linalg_eigh", 1, vec![Some(ValueId(10)), Some(ValueId(11))]),
             ),
@@ -3103,7 +3162,7 @@ mod tests {
         // Empty batch and zero-area matrices require zero workspace.
         assert_eq!(
             plan_workspace(
-                LinalgOp::Inv,
+                LinalgOp::Inv { complex: false },
                 empty_bindings,
                 &[&[0, 4, 4]],
                 &[DataType::Float32]
@@ -3114,7 +3173,7 @@ mod tests {
         );
         assert_eq!(
             plan_workspace(
-                LinalgOp::Inv,
+                LinalgOp::Inv { complex: false },
                 empty_bindings,
                 &[&[3, 0, 0]],
                 &[DataType::Float64]
@@ -3126,7 +3185,8 @@ mod tests {
         assert_eq!(
             plan_workspace(
                 LinalgOp::Qr {
-                    mode: QrMode::Complete
+                    mode: QrMode::Complete,
+                    complex: false,
                 },
                 empty_bindings,
                 &[&[2, 4, 0]],
@@ -3141,6 +3201,7 @@ mod tests {
                 LinalgOp::Svd {
                     full_matrices: true,
                     compute_uv: true,
+                    complex: false,
                 },
                 empty_bindings,
                 &[&[2, 0, 5]],
@@ -3156,6 +3217,7 @@ mod tests {
                     upper: false,
                     left: true,
                     unitriangular: false,
+                    complex: false,
                 },
                 empty_bindings,
                 &[&[2, 4, 4], &[2, 4, 0]],
@@ -3168,14 +3230,14 @@ mod tests {
 
         // Batch count > MAX_BLOCKS caps scratch slots at MAX_BLOCKS.
         let p_cap = plan_workspace(
-            LinalgOp::Inv,
+            LinalgOp::Inv { complex: false },
             empty_bindings,
             &[&[MAX_BLOCKS, 4, 4]],
             &[DataType::Float32],
         )
         .unwrap();
         let p_huge = plan_workspace(
-            LinalgOp::Inv,
+            LinalgOp::Inv { complex: false },
             empty_bindings,
             &[&[MAX_BLOCKS * 4, 4, 4]],
             &[DataType::Float32],
@@ -3189,6 +3251,7 @@ mod tests {
         let p_f16 = plan_workspace(
             LinalgOp::Qr {
                 mode: QrMode::Reduced,
+                complex: false,
             },
             empty_bindings,
             &[&[2, 8, 6]],
@@ -3198,6 +3261,7 @@ mod tests {
         let p_f32 = plan_workspace(
             LinalgOp::Qr {
                 mode: QrMode::Reduced,
+                complex: false,
             },
             empty_bindings,
             &[&[2, 8, 6]],
@@ -3207,6 +3271,7 @@ mod tests {
         let p_f64 = plan_workspace(
             LinalgOp::Qr {
                 mode: QrMode::Reduced,
+                complex: false,
             },
             empty_bindings,
             &[&[2, 8, 6]],
@@ -3221,6 +3286,7 @@ mod tests {
             LinalgOp::Svd {
                 full_matrices: true,
                 compute_uv: true,
+                complex: false,
             },
             OutputBindings {
                 has_u: true,
@@ -3235,6 +3301,7 @@ mod tests {
             LinalgOp::Svd {
                 full_matrices: true,
                 compute_uv: false,
+                complex: false,
             },
             OutputBindings {
                 has_u: false,
@@ -3247,10 +3314,11 @@ mod tests {
         .unwrap();
         assert!(svd_s_only.total_bytes < svd_full.total_bytes);
 
-        // All allocated sub-pool offsets are 8-byte aligned.
+        // All allocated sub-pool offsets are 16-byte aligned.
         let eigh_plan = plan_workspace(
             LinalgOp::Eigh {
                 uplo: Triangle::Lower,
+                complex: false,
             },
             empty_bindings,
             &[&[3, 5, 5]],
@@ -3297,7 +3365,7 @@ mod tests {
             [ERR_SINGULAR, 5, 2, 0],
             [ERR_NON_FINITE, 1, 3, 4],
         ];
-        let err = format_status_error(LinalgOp::Inv, &slots, 6).unwrap_err();
+        let err = format_status_error(LinalgOp::Inv { complex: false }, &slots, 6).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("matrix 1") && msg.contains("row 3") && msg.contains("column 4"),
@@ -3309,6 +3377,7 @@ mod tests {
             LinalgOp::LuSolve {
                 left: true,
                 adjoint: false,
+                complex: false,
             },
             &bad_piv,
             4,
@@ -3321,8 +3390,15 @@ mod tests {
         );
 
         let not_spd = [[ERR_NOT_SPD, 2, 3, 0]];
-        let err =
-            format_status_error(LinalgOp::Cholesky { upper: false }, &not_spd, 4).unwrap_err();
+        let err = format_status_error(
+            LinalgOp::Cholesky {
+                upper: false,
+                complex: false,
+            },
+            &not_spd,
+            4,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("leading minor 3"));
 
         let no_conv = [[ERR_NO_CONVERGE, 0, 1, 4]];
@@ -3330,6 +3406,7 @@ mod tests {
             LinalgOp::Svd {
                 full_matrices: false,
                 compute_uv: true,
+                complex: false,
             },
             &no_conv,
             5,
@@ -3359,6 +3436,10 @@ mod tests {
         assert!(SOURCE.contains("DEFINE_LINALG_KERNELS(double, double, f64)"));
         assert!(SOURCE.contains("DEFINE_LINALG_KERNELS(__half, float, f16)"));
         assert!(SOURCE.contains("DEFINE_LINALG_KERNELS(__nv_bfloat16, float, bf16)"));
+        assert!(SOURCE.contains("DEFINE_COMPLEX_LINALG_KERNELS(float, c32)"));
+        assert!(SOURCE.contains("DEFINE_COMPLEX_LINALG_KERNELS(double, c64)"));
+        assert!(SOURCE.contains("c_div("));
+        assert!(SOURCE.contains("c_householder_vec_block"));
         assert!(SOURCE.contains("__fsub_rn(acc, __fmul_rn(a, b))"));
         assert!(SOURCE.contains("__dsub_rn(acc, __dmul_rn(a, b))"));
         assert!(SOURCE.contains("apply_householder_vec_scaled"));
@@ -3476,7 +3557,10 @@ mod tests {
         assert!(reason.contains("i32::MAX"), "{reason}");
 
         let err = plan_workspace(
-            LinalgOp::LuFactor { pivot: true },
+            LinalgOp::LuFactor {
+                pivot: true,
+                complex: false,
+            },
             bindings,
             &[&[too_big, 2]],
             &[DataType::Float32],
@@ -3496,7 +3580,10 @@ mod tests {
         );
         assert_eq!(
             plan_workspace(
-                LinalgOp::LuFactor { pivot: true },
+                LinalgOp::LuFactor {
+                    pivot: true,
+                    complex: false,
+                },
                 bindings,
                 &[&[0, too_big, 2]],
                 &[DataType::Float32],
@@ -3534,12 +3621,123 @@ mod tests {
         assert!(reason.contains("i32::MAX"), "{reason}");
 
         let err = plan_workspace(
-            LinalgOp::LuFactor { pivot: false },
+            LinalgOp::LuFactor {
+                pivot: false,
+                complex: false,
+            },
             bindings,
             &[&[too_big, too_big]],
             &[DataType::Float32],
         )
         .unwrap_err();
         assert!(err.to_string().contains("i32::MAX"), "{err}");
+    }
+
+    #[test]
+    fn complex_linalg_contracts_and_workspace_sizing() {
+        let mut inv_c = linalg_node("linalg_inv", 1, vec![Some(ValueId(10))]);
+        inv_c.attributes.insert("complex".into(), Attribute::Int(1));
+
+        // Accepts Float32 and Float64 with trailing lane 2; rejects Float16, lane != 2, rank < 3.
+        assert_eq!(
+            unsupported_reason(
+                &inv_c,
+                1,
+                &[static_shape([2, 4, 4, 2])],
+                &[DataType::Float32]
+            ),
+            None
+        );
+        assert_eq!(
+            unsupported_reason(&inv_c, 1, &[static_shape([4, 4, 2])], &[DataType::Float64]),
+            None
+        );
+        assert!(
+            unsupported_reason(&inv_c, 1, &[static_shape([4, 4, 2])], &[DataType::Float16])
+                .is_some()
+        );
+        assert!(
+            unsupported_reason(&inv_c, 1, &[static_shape([4, 4, 3])], &[DataType::Float32])
+                .is_some()
+        );
+        assert!(
+            unsupported_reason(&inv_c, 1, &[static_shape([4, 4])], &[DataType::Float32]).is_some()
+        );
+
+        // Complex workspace uses 2x element bytes (8 for c32, 16 for c64) with 16-byte alignment.
+        let bindings = OutputBindings {
+            has_info: false,
+            has_q: true,
+            has_u: true,
+            has_vh: true,
+            has_v: true,
+        };
+        let p_real = plan_workspace(
+            LinalgOp::Eigh {
+                uplo: Triangle::Lower,
+                complex: false,
+            },
+            bindings,
+            &[&[2, 8, 8]],
+            &[DataType::Float64],
+        )
+        .unwrap();
+        let p_cplx = plan_workspace(
+            LinalgOp::Eigh {
+                uplo: Triangle::Lower,
+                complex: true,
+            },
+            bindings,
+            &[&[2, 8, 8, 2]],
+            &[DataType::Float64],
+        )
+        .unwrap();
+        assert!(p_cplx.total_bytes > p_real.total_bytes);
+        for off in p_cplx.pool_offsets {
+            assert_eq!(off % SCRATCH_ALIGN, 0);
+        }
+
+        // Complex empty shape [2, 0, 0, 2] requires zero workspace.
+        assert_eq!(
+            plan_workspace(
+                LinalgOp::Inv { complex: true },
+                bindings,
+                &[&[2, 0, 0, 2]],
+                &[DataType::Float32],
+            )
+            .unwrap()
+            .requirement(),
+            WorkspaceRequirement::NONE
+        );
+
+        // Complex LuSolve checks square LU[..., N, N, 2], pivots[..., N], B[..., N, K, 2].
+        let mut lus_c = linalg_node("linalg_lu_solve", 3, vec![Some(ValueId(10))]);
+        lus_c.attributes.insert("complex".into(), Attribute::Int(1));
+        assert_eq!(
+            unsupported_reason(
+                &lus_c,
+                1,
+                &[
+                    static_shape([2, 4, 4, 2]),
+                    static_shape([2, 4]),
+                    static_shape([2, 4, 3, 2]),
+                ],
+                &[DataType::Float32, DataType::Int32, DataType::Float32],
+            ),
+            None
+        );
+        assert!(
+            unsupported_reason(
+                &lus_c,
+                1,
+                &[
+                    static_shape([2, 4, 4, 2]),
+                    static_shape([2, 5]),
+                    static_shape([2, 4, 3, 2]),
+                ],
+                &[DataType::Float32, DataType::Int32, DataType::Float32],
+            )
+            .is_some()
+        );
     }
 }

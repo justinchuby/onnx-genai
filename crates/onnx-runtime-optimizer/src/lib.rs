@@ -42,6 +42,7 @@ pub mod dequantize_packed_gather;
 mod fusion;
 pub mod grouped_matmul;
 pub mod linear_attention_readout;
+pub mod microsoft_lowering;
 pub mod packed_matmul;
 mod pass;
 pub mod quantized_grouped;
@@ -56,21 +57,24 @@ pub use constant_folding::ConstantFolding;
 pub use dead_node::DeadNodeElimination;
 pub use fusion::{CONTRIB_DOMAIN, FusionPattern, OpFusion, PatternMatch, default_fusion_patterns};
 pub use grouped_matmul::GroupedMatMulTransposeFusion;
+pub use microsoft_lowering::{MicrosoftDomainLowering, MicrosoftDomainLoweringConfig};
 use onnx_runtime_ir::graph_rewrite::{OptimizationPass, OptimizerError, PassContext, Result};
 pub use pass::run_passes;
 pub use recognition::RecognitionRule;
 pub use standard_fusion::{StandardOpFusion, StandardOpFusionConfig};
 
-/// Device-independent optimization pipeline including portable standard `ai.onnx`
-/// opset 17–29 operator fusion:
+/// Device-independent optimization pipeline including pre-EP
+/// `com.microsoft` lowering and portable standard `ai.onnx` opset 17–29
+/// operator fusion:
 ///
 /// ```text
-/// GroupedMatMulTransposeFusion → ConstantFolding → DeadNodeElimination → StandardOpFusion → ConstantFolding → DeadNodeElimination
+/// GroupedMatMulTransposeFusion → ConstantFolding → DeadNodeElimination → MicrosoftDomainLowering → StandardOpFusion → ConstantFolding → DeadNodeElimination
 /// ```
 ///
 /// Suitable for both loaded ONNX models and freshly imported graphs (e.g.
-/// `onnx-torch-importer`), emitting only standard `ai.onnx` operators supported
-/// across execution providers.
+/// `onnx-torch-importer`), emitting only standard `ai.onnx` (and
+/// `pkg.torch.aten` for non-standard linear algebra) operators supported across
+/// execution providers.
 pub fn standard_fusion_passes() -> Vec<Box<dyn OptimizationPass>> {
     standard_fusion_passes_with_config(StandardOpFusionConfig::default())
 }
@@ -81,10 +85,15 @@ pub fn standard_fusion_passes() -> Vec<Box<dyn OptimizationPass>> {
 pub fn standard_fusion_passes_with_config(
     config: StandardOpFusionConfig,
 ) -> Vec<Box<dyn OptimizationPass>> {
+    let lowering_config = MicrosoftDomainLoweringConfig {
+        allow_opset_bump: config.allow_opset_bump,
+        max_opset: config.max_opset,
+    };
     vec![
         Box::new(GroupedMatMulTransposeFusion),
         Box::new(ConstantFolding),
         Box::new(DeadNodeElimination),
+        Box::new(MicrosoftDomainLowering::with_config(lowering_config)),
         Box::new(StandardOpFusion::with_config(config)),
         Box::new(ConstantFolding),
         Box::new(DeadNodeElimination),
