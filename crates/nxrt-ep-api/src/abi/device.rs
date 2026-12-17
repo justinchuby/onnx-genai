@@ -957,12 +957,10 @@ impl PartitionTemplate {
         for id in order {
             let node = graph.node(id);
             if node.has_runtime_artifact()
-                || node.inputs().iter().any(|input| {
-                    input.is_none_or(|value| {
-                        !inputs.contains(&value)
-                            && !constants.contains(&value)
-                            && !producers.contains_key(&value)
-                    })
+                || node.inputs().iter().flatten().any(|value| {
+                    !inputs.contains(value)
+                        && !constants.contains(value)
+                        && !producers.contains_key(value)
                 })
             {
                 return Err(kernel_error(format!(
@@ -970,17 +968,16 @@ impl PartitionTemplate {
                     node.name
                 )));
             }
-            for value in node.outputs() {
-                let Some(value) = value.filter(|value| {
-                    graph.values().contains(*value)
-                        && !inputs.contains(value)
-                        && !constants.contains(value)
-                }) else {
+            for &value in node.outputs().iter().flatten() {
+                if !graph.values().contains(value)
+                    || inputs.contains(&value)
+                    || constants.contains(&value)
+                {
                     return Err(kernel_error(format!(
-                        "node {:?} has an absent, unknown, or aliased output; use distinct explicit Device bindings",
+                        "node {:?} has an unknown or aliased output; use distinct explicit Device bindings",
                         node.name
                     )));
-                };
+                }
                 if producers.insert(value, id).is_some() {
                     return Err(kernel_error(
                         "Device partition has multiple producers for one value; supply an SSA graph",
@@ -3820,6 +3817,25 @@ mod tests {
                 Err(error) if error.to_string().contains("empty or oversized")
             ));
         }
+    }
+
+    #[test]
+    fn device_partition_accepts_omitted_slots_without_allocating_boundary_values() {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 13);
+        let input = graph.create_named_value("x", DataType::Float32, nxrt_ir::static_shape([4]));
+        let output = graph.create_named_value("y", DataType::Float32, nxrt_ir::static_shape([4]));
+        graph.add_input(input);
+        graph.add_output(output);
+        graph.insert_node(nxrt_ir::Node::new_with_output_slots(
+            nxrt_ir::NodeId(0),
+            "Dropout",
+            vec![Some(input), None, None],
+            vec![Some(output), None],
+        ));
+        let contract = Partition::new(&graph).unwrap();
+        assert_eq!((contract.input_count(), contract.output_count()), (1, 1));
+        assert_eq!((contract.inputs[0].len, contract.outputs[0].len), (16, 16));
     }
 
     #[test]

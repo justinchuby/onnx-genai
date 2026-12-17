@@ -33,6 +33,10 @@ Native Device invocations can consume a typed allocation from their own configur
 
 `CAP_DEVICE_COMPUTE_CAPTURE_V1` admits the actual warmed plan. The fixed invocation owns its state, I/O, and exact scratch sequence through graph retirement; ordinary calls to the same plan are refused while it is captured. Replay queues small input changes on the graph stream without allocating Device storage, checks the completion latch, and leaves outputs resident until an explicit readback or handoff. Stable in-place allocations may grow backing without rebinding. Failed completion never publishes an output or releases potentially live storage.
 
+`StrictDevicePluginSpec::from_cuda_factory` attaches a Session (or an Engine trusted Device model) to an already configured CUDA factory. Compilation uses the pinned image and retains the registered device even if the file at its former path is replaced. The Session can prepare exactly the aliases admitted by the compiled partition; the Engine's named-turn path still requires rollback-safe replacement state.
+
+The strict Device boundary includes only actual graph values. An omitted ONNX input or output slot remains absent inside the compiled partition; it does not add an invocation port or waive schema and kernel admission.
+
 ### Runtime Discovery for First-Party CUDA Plugin (`ONNX_GENAI_CUDA_EP_LIB`)
 
 `nxrt-ep-api::abi::cuda_plugin::discover_cuda_plugin_library()` locates `libnxrt_ep_cuda_plugin.so` / `nxrt_ep_cuda_plugin.dll` in deterministic order:

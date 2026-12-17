@@ -373,8 +373,17 @@ fn configured_cuda_factory_updates_fixed_kv_in_its_growable_backing()
         )
         .with_domain(nxrt_ir::RUNTIME_DOMAIN),
     );
-    let (_, kernel) = factory.compile_device_graph(&graph, None, cpu)?;
-    let plan = kernel.prepare_device_invocation_with_aliases(
+    let spec =
+        StrictDevicePluginSpec::from_cuda_factory(factory.clone(), PluginDeviceGeometry::Static)?;
+    let provider = Arc::new(PluginExecutionProvider::new(spec, cpu.clone())?);
+    let session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(provider.clone())
+        .cpu_fallback_provider(cpu)
+        .option("optimization", "none")
+        .build()?;
+    let plan = provider.prepare_resident_invocation_with_aliases(
+        &session,
         &[PluginOutputDisposition::Resident],
         &[PluginDeviceAlias {
             input: 0,
@@ -449,10 +458,30 @@ fn configured_cuda_factory_shares_resident_tensors_between_plans()
         kernel.prepare_device_invocation(&[output])
     };
     let producer = compile(&factory, PluginOutputDisposition::Resident)?;
-    let consumer = compile(&factory, PluginOutputDisposition::Host)?;
+    let spec =
+        StrictDevicePluginSpec::from_cuda_factory(factory.clone(), PluginDeviceGeometry::Static)?;
+    let provider = Arc::new(PluginExecutionProvider::new(spec, cpu.clone())?);
+    let mut consumer_graph = graph.clone();
+    let prior = consumer_graph.outputs()[0];
+    let output = consumer_graph.create_named_value("out", DataType::Float32, static_shape([4]));
+    consumer_graph.insert_node(Node::new_with_output_slots(
+        NodeId(1),
+        "Dropout",
+        vec![Some(prior), None, None],
+        vec![Some(output), None],
+    ));
+    consumer_graph.set_outputs(vec![output]);
+    let session = InferenceSession::builder()
+        .model_graph(consumer_graph, Default::default())
+        .execution_provider(provider.clone())
+        .cpu_fallback_provider(cpu.clone())
+        .option("optimization", "none")
+        .build()?;
+    let consumer =
+        provider.prepare_resident_invocation(&session, &[PluginOutputDisposition::Host])?;
     let unrelated_factory = CudaPluginFactoryHandle::open(0, None, None)?;
     let unrelated_consumer = compile(&unrelated_factory, PluginOutputDisposition::Host)?;
-    drop((factory, unrelated_factory));
+    drop((factory, unrelated_factory, session, provider));
 
     let input = [-3_f32, 2., -1., 5.].map(f32::to_ne_bytes).concat();
     let outputs = producer.run(vec![PluginDeviceInput::Host(&input)], None)?;

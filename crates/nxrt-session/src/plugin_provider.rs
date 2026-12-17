@@ -2,8 +2,8 @@ use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
 use nxrt_ep_api::abi::{
-    NativePluginProfile, NativePluginSpec, PluginLibrary, PluginOutputDisposition,
-    PreparedDeviceInvocation, shared_tensor::PluginSharedTensorAllocator,
+    NativePluginProfile, NativePluginSpec, PluginDeviceAlias, PluginLibrary,
+    PluginOutputDisposition, PreparedDeviceInvocation, shared_tensor::PluginSharedTensorAllocator,
 };
 use nxrt_ep_api::{
     CaptureRegionShapeStatus, DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence,
@@ -273,6 +273,18 @@ impl PluginExecutionProvider {
         session: &crate::InferenceSession,
         dispositions: &[PluginOutputDisposition],
     ) -> nxrt_ep_api::Result<PreparedDeviceInvocation> {
+        self.prepare_resident_invocation_with_aliases(session, dispositions, &[])
+    }
+
+    /// Prepare the Session's complete Device partition with exact in-place
+    /// aliases. Alias indices follow `session.inputs()` and `session.outputs()`;
+    /// the actual compiled plan must certify every requested pair.
+    pub fn prepare_resident_invocation_with_aliases(
+        &self,
+        session: &crate::InferenceSession,
+        dispositions: &[PluginOutputDisposition],
+        aliases: &[PluginDeviceAlias],
+    ) -> nxrt_ep_api::Result<PreparedDeviceInvocation> {
         let artifact = self.resident_partition_artifact(session)?;
         let compiled = &artifact.shape_graph;
         let names_match = |values: &[nxrt_ir::ValueId], ports: &[crate::IoMeta]| {
@@ -288,7 +300,9 @@ impl PluginExecutionProvider {
                 "resident invocation requires Session ports in compiled partition order; rebuild the Session without remapping the compiled boundary".into(),
             ));
         }
-        artifact.kernel.prepare_device_invocation(dispositions)
+        artifact
+            .kernel
+            .prepare_device_invocation_with_aliases(dispositions, aliases)
     }
 
     fn resident_partition_artifact<'a>(
@@ -406,6 +420,9 @@ impl PluginExecutionProvider {
     pub fn shared_tensor_allocator(
         &self,
     ) -> nxrt_ep_api::Result<Option<Arc<PluginSharedTensorAllocator>>> {
+        if self.spec().cuda_factory().is_some() {
+            return Ok(None);
+        }
         self.identity
             .library()?
             .shared_tensor_allocator(self.identity.spec.registration())

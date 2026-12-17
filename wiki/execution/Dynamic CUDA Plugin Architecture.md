@@ -203,7 +203,7 @@ C 调用方完全可能把 `malloc` 出来的未初始化内存传给 `rt_copy_t
 | `CudaPluginFactoryHandle::compile_device_graph` | 复用已配置的 factory 和设备描述符执行完整、已声明无隐式状态的图。来自同一 factory 和分配器的已完成只读张量可在计划间直接传递；不同 factory 即使使用同一设备编号也不能共享。 |
 | `CAP_DEVICE_BACKING_V1` | 已提供稳定虚拟地址的部分映射和成批扩容。初始映射及后续扩容使用同一 factory、分配记录和预算；不支持按需映射或预算授予时明确拒绝。 |
 | `CAP_DEVICE_COMPUTE_CAPTURE_V1` | 固定形状的 Device 调用可复用预热后的输入、输出和工作区录制整步；回放在同一流更新小输入并检查设备错误。固定容量状态可扩容而不更换地址。 |
-| 原生 Session / GenAI decode 使用 CUDA 插件设备执行 | 未切换（[#3505](https://github.com/justinchuby/nxrt/issues/3505)）：`nxrt-session/cuda` 和 `nxrt-engine/native-cuda` 仍静态链接 `nxrt-ep-cuda`。还需接通设备缓冲区、VMM 和捕获生命周期，并在物理 CUDA 设备验证。 |
+| 原生 Session / GenAI decode 使用 CUDA 插件设备执行 | `StrictDevicePluginSpec::from_cuda_factory` 可把现有 factory 接入 Session 和可信 Device 的命名会话。默认 CUDA 路径未切换（[#3505](https://github.com/justinchuby/nxrt/issues/3505)）：`nxrt-session/cuda` 和 `nxrt-engine/native-cuda` 仍静态链接 `nxrt-ep-cuda`。 |
 
 CUDA 插件根据实际编译内核的节点状态绑定生成语义清单；持有隐式状态或无法确认状态的计划
 不会通过严格 Device 的无状态检查。编译计划先释放其 `OrtEp`，最后一个持有者才释放
@@ -211,7 +211,8 @@ factory。计划共用提交事务，前一次提交无法确认完成时会隔�
 授权任意设备指针的凭证。严格 Device 调用可显式配对固定容量状态输入和输出：实际编译的
 写入内核必须允许完整别名，且路由中不得有后续使用旧输入的内核。宿主消耗独占输入的所有权，
 验证形状与类型一致，完成前不发布输出；失败后不得重用旧的逻辑状态。捕获计划退役时才能
-交出设备输出所有权。原生 decode 尚未使用这条路径。
+交出设备输出所有权。Session 可为完整的已编译分区请求别名与捕获。Engine 的可信 Device
+命名会话仍使用可回滚的替换式状态，不会把该路径误当成原生 CUDA 快速 decode 的替代品。
 
 ## 正式来源
 

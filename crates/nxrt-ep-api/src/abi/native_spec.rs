@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use nxrt_ir::DeviceType;
 
+use super::cuda_plugin::CudaPluginFactoryHandle;
 use super::{GovernedDeviceMemory, PluginLibrary, PluginSessionOptions};
 use crate::{EpError, Result};
 
@@ -68,9 +69,10 @@ impl NativePluginProfile {
     }
 }
 
-/// Immutable configuration for one Native plugin provider. It does not load the
-/// image or bind a CPU allocator; providers created from clones have separate
-/// execution identities.
+/// Immutable configuration for one Native plugin provider. A spec does not
+/// open an image or bind a CPU allocator; it may retain an already-open
+/// configured factory. Providers created from clones have separate execution
+/// identities even when they share that factory.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NativePluginSpec {
     library: PathBuf,
@@ -80,6 +82,7 @@ pub struct NativePluginSpec {
     device_type: DeviceType,
     options: PluginSessionOptions,
     profile: NativePluginProfile,
+    attached_cuda_factory: Option<CudaPluginFactoryHandle>,
 }
 
 impl NativePluginSpec {
@@ -186,6 +189,7 @@ impl NativePluginSpec {
             device_type,
             options,
             profile,
+            attached_cuda_factory: None,
         })
     }
 
@@ -211,6 +215,11 @@ impl NativePluginSpec {
 
     pub fn profile(&self) -> &NativePluginProfile {
         &self.profile
+    }
+
+    /// The live CUDA factory already bound to this configuration, if any.
+    pub fn cuda_factory(&self) -> Option<&CudaPluginFactoryHandle> {
+        self.attached_cuda_factory.as_ref()
     }
 
     pub fn options(&self) -> &PluginSessionOptions {
@@ -249,6 +258,33 @@ impl NativePluginSpec {
 pub struct StrictDevicePluginSpec(NativePluginSpec);
 
 impl StrictDevicePluginSpec {
+    /// Compile on a live configured CUDA factory, reusing its device
+    /// registration, allocator ownership, stream and capture lifecycle.
+    /// The image stays pinned; subsequent loads never reopen its path.
+    pub fn from_cuda_factory(
+        factory: CudaPluginFactoryHandle,
+        geometry: PluginDeviceGeometry,
+    ) -> Result<Self> {
+        let library = factory.attached_library();
+        let device_factory = library.governed_device.clone().map_or(
+            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+            PluginDeviceFactory::Governed,
+        );
+        let mut spec = NativePluginSpec::device(
+            library.path,
+            None,
+            "cuda_ep".into(),
+            DeviceType::Cuda,
+            library.session_options,
+            NativePluginProfile::StrictDevice {
+                factory: device_factory,
+                geometry,
+            },
+        )?;
+        spec.attached_cuda_factory = Some(factory);
+        Ok(Self(spec))
+    }
+
     /// Configure one complete stateless Device partition with no CPU fallback.
     ///
     /// `device_type` describes placement; the registered hardware supplies the
@@ -298,6 +334,11 @@ impl PluginLibrary {
     /// # Safety
     /// The native image and dependencies must satisfy [`Self::open`].
     pub unsafe fn open_native(spec: &NativePluginSpec) -> Result<Self> {
+        if let Some(factory) = spec.cuda_factory() {
+            return Ok(factory
+                .attached_library()
+                .with_session_config(spec.options.clone()));
+        }
         // SAFETY: the caller chooses and trusts the native image. Only the
         // unsafe spec constructors can select the Device contracts below.
         let library =

@@ -483,6 +483,23 @@ pub struct CudaPluginFactoryHandle {
     inner: Arc<CudaPluginFactoryInner>,
 }
 
+impl std::fmt::Debug for CudaPluginFactoryHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CudaPluginFactoryHandle")
+            .field("device", &self.device_id())
+            .field("path", &self.plugin_path())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for CudaPluginFactoryHandle {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
+impl Eq for CudaPluginFactoryHandle {}
+
 fn validate_runtime_api_table(path: &Path, api: &NxrtDeviceRuntimeApiV1) -> Result<()> {
     let expected_size = std::mem::size_of::<NxrtDeviceRuntimeApiV1>() as u32;
     if api.version != super::extensions::EP_EXTENSIONS_VERSION
@@ -550,8 +567,23 @@ impl CudaPluginFactoryHandle {
         governed: Option<GovernedDeviceMemory>,
     ) -> Result<Self> {
         let path = discover_cuda_plugin_library()?;
+        // SAFETY: first-party CUDA discovery or an explicit trusted override.
+        unsafe { Self::open_path(&path, ordinal, offload_policy, governed) }
+    }
+
+    /// Open one explicitly selected CUDA plugin image as a configured factory.
+    ///
+    /// # Safety
+    /// The image and its dependencies must be trusted and implement the
+    /// configured CUDA factory, Device runtime, and strict Device ABI contracts.
+    pub unsafe fn open_path(
+        path: &Path,
+        ordinal: u32,
+        offload_policy: Option<DeviceOffloadPolicy>,
+        governed: Option<GovernedDeviceMemory>,
+    ) -> Result<Self> {
         let fail = |reason| EpError::EpLoadFailed {
-            path: path.clone(),
+            path: path.to_path_buf(),
             reason,
         };
         if let Some(memory) = &governed
@@ -574,10 +606,8 @@ impl CudaPluginFactoryHandle {
                 .map(|(key, value)| (format!("nxrt.pre_factory.{key}"), value)),
         )?
         .with_entry("session.disable_cpu_ep_fallback", "1")?;
-        // SAFETY: this is the first-party CUDA discovery path or the caller's
-        // explicit trusted library override. The device path uses owned ORT
-        // allocator, transfer and stream callbacks from this very factory.
-        let mut library = unsafe { PluginLibrary::open(&path)?.with_device_execution() }
+        // SAFETY: the caller trusts the image for strict Device execution.
+        let mut library = unsafe { PluginLibrary::open(path)?.with_device_execution() }
             .with_empty_device_enumeration()
             .with_session_config(options);
         if let Some(memory) = governed {
@@ -596,11 +626,11 @@ impl CudaPluginFactoryHandle {
         let mut runtime_api = NxrtDeviceRuntimeApiV1::default();
         if unsafe { query_runtime(&mut runtime_api) } != 0 {
             return Err(EpError::EpLoadFailed {
-                path: path.clone(),
+                path: path.to_path_buf(),
                 reason: "CUDA plugin query_device_runtime_api failed".into(),
             });
         }
-        validate_runtime_api_table(&path, &runtime_api)?;
+        validate_runtime_api_table(path, &runtime_api)?;
 
         let backing_api = extensions.query_device_backing_api.map(|query| {
             let mut api = NxrtDeviceBackingApiV1::default();
@@ -646,6 +676,14 @@ impl CudaPluginFactoryHandle {
 
     pub(super) fn factory_parts(&self) -> (&PluginRuntime, &PluginLibrary) {
         (&self.inner.factory_runtime, &self.inner.library)
+    }
+
+    pub(super) fn attached_library(&self) -> PluginLibrary {
+        let mut library = self.inner.library.clone();
+        library.attached_cuda_factory = Some(self.clone());
+        // Pre-factory options were consumed during the configured open.
+        library.session_options.pre_factory = Default::default();
+        library
     }
 
     pub(super) fn device_transaction(&self) -> Arc<Mutex<DeviceTransaction>> {
@@ -1519,6 +1557,7 @@ mod tests {
                 session_options: PluginSessionOptions::default(),
                 empty_device_enumeration: true,
                 governed_device: None,
+                attached_cuda_factory: None,
             };
             let mut factory_runtime = PluginRuntime {
                 initializer_owners: Vec::new(),
@@ -1556,8 +1595,7 @@ mod tests {
         };
 
         let error = make_handle(factory, 8)
-            .err()
-            .expect("reject an unexpected ordinal before creating an EP");
+            .expect_err("reject an unexpected ordinal before creating an EP");
         assert!(
             error
                 .to_string()
@@ -1583,8 +1621,24 @@ mod tests {
             .unwrap();
         assert_eq!(handle.allocation_committed_bytes(&buffer).unwrap(), 48);
         assert_eq!(buffer.as_ptr(), factory.cast());
-        let runtime = Arc::new(PluginRuntime::load_from_cuda_factory(&handle).unwrap());
-        let sibling = PluginRuntime::load_from_cuda_factory(&handle).unwrap();
+        let runtime =
+            Arc::new(PluginRuntime::load_from_library(&handle.attached_library(), None).unwrap());
+        let spec = super::super::StrictDevicePluginSpec::from_cuda_factory(
+            handle.clone(),
+            super::super::PluginDeviceGeometry::Static,
+        )
+        .unwrap();
+        assert_eq!(spec, spec.clone());
+        let library = unsafe { PluginLibrary::open_native(spec.spec()) }.unwrap();
+        // 'mock-cuda' has no on-disk image. The spec must use the pinned image
+        // and the exact existing factory instead of reopening its pathname.
+        let sibling =
+            PluginRuntime::load_from_library(&library, spec.spec().registration()).unwrap();
+        let err = PluginRuntime::load_from_library(&library, Some(c"another-registry"))
+            .err()
+            .expect("attached factories cannot be reconfigured as a new registration");
+        assert!(err.to_string().contains("original Device profile"), "{err}");
+        drop((library, spec));
         assert_eq!(runtime.factory, factory);
         assert_eq!(
             runtime

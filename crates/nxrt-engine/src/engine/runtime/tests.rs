@@ -287,9 +287,22 @@ fn check_resident_named_turn(growing: bool) -> anyhow::Result<()> {
     any(target_os = "linux", target_os = "macos")
 ))]
 #[test]
+fn resident_named_turn_reuses_the_configured_cuda_factory() -> anyhow::Result<()> {
+    let mut engine = tiny_native_cold_engine()?;
+    let (_directory, decoder) =
+        crate::native_decode::resident::configured_cuda_fixture_decoder(engine.governor())?;
+    engine.native_session = Some(decoder);
+    exercise_resident_named_turn(&mut engine, false)
+}
+
+#[cfg(all(
+    feature = "native-backend",
+    any(target_os = "linux", target_os = "macos")
+))]
+#[test]
 #[ignore = "requires NVIDIA CUDA device 0 and a trusted CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn resident_named_growing_governed_cuda_shared_image() -> anyhow::Result<()> {
-    use nxrt_session::{plugin_interop::PluginDeviceFactory, plugin_interop::PluginDeviceGeometry};
+    use nxrt_session::plugin_interop::{CudaPluginFactoryHandle, PluginDeviceGeometry};
     let path = std::env::var_os("NXRT_CUDA_PLUGIN_PATH")
         .context("set NXRT_CUDA_PLUGIN_PATH to the separately built CUDA-enabled plugin cdylib")?;
     let library = std::path::PathBuf::from(path)
@@ -300,17 +313,9 @@ fn resident_named_growing_governed_cuda_shared_image() -> anyhow::Result<()> {
     let memory = nxrt_ep_api::abi::GovernedDeviceMemory::new(0, Arc::new(authority.clone()))?;
     // SAFETY: the runner supplies the trusted CUDA plugin. Its Cast/Concat
     // path checks concrete output geometry and fences work before readback.
-    let trusted = unsafe {
-        crate::StrictDevicePluginSpec::new(
-            library,
-            None,
-            "cuda_ep",
-            nxrt_ir::DeviceType::Cuda,
-            Default::default(),
-            PluginDeviceFactory::Governed(memory),
-            PluginDeviceGeometry::Symbolic,
-        )?
-    };
+    let factory = unsafe { CudaPluginFactoryHandle::open_path(&library, 0, None, Some(memory)) }?;
+    let trusted =
+        crate::StrictDevicePluginSpec::from_cuda_factory(factory, PluginDeviceGeometry::Symbolic)?;
     let directory = tempfile::tempdir()?;
     let mut engine = tiny_native_cold_engine()?;
     engine.native_session = Some(crate::native_decode::resident::load_resident_fixture(

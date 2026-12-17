@@ -185,7 +185,7 @@ pub(crate) fn validate_native_decode_device(
         crate::native_decode::NativeDecodeDevice::Cpu => Ok(device),
         crate::native_decode::NativeDecodeDevice::TrustedDevicePlugin(ref plugin) => {
             anyhow::ensure!(
-                plugin.spec().library().is_file(),
+                plugin.spec().cuda_factory().is_some() || plugin.spec().library().is_file(),
                 "trusted Device plugin library '{}' is missing; configure the path to the trusted plugin image",
                 plugin.spec().library().display()
             );

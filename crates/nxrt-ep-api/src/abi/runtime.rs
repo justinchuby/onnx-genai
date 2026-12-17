@@ -45,6 +45,20 @@ impl PluginRuntime {
         library: &super::PluginLibrary,
         registration_name: Option<&CStr>,
     ) -> Result<Self> {
+        if let Some(factory) = &library.attached_cuda_factory {
+            let (_, original) = factory.factory_parts();
+            if library.execution != super::PluginExecution::StrictDevice
+                || registration_name.is_some()
+                || !library.session_options.pre_factory.is_empty()
+                || library.governed_device != original.governed_device
+            {
+                return Err(EpError::EpLoadFailed {
+                    path: library.path.clone(),
+                    reason: "attached CUDA factory requires its original Device profile, registration, and authority; pass pre-factory options when opening the factory".into(),
+                });
+            }
+            return Self::load_from_cuda_factory(factory, library);
+        }
         let mut runtime = Self::create_factory(library, registration_name)?;
         if library.execution != super::PluginExecution::Host {
             runtime.register_device(
@@ -58,10 +72,11 @@ impl PluginRuntime {
         Self::initialize_ep(runtime, library)
     }
 
-    pub(super) fn load_from_cuda_factory(
+    fn load_from_cuda_factory(
         handle: &super::cuda_plugin::CudaPluginFactoryHandle,
+        library: &super::PluginLibrary,
     ) -> Result<Self> {
-        let (factory, library) = handle.factory_parts();
+        let (factory, _) = handle.factory_parts();
         debug_assert!(factory.ep.is_null());
         let runtime = Self {
             initializer_owners: Vec::new(),
@@ -241,6 +256,12 @@ impl PluginRuntime {
         library: &super::PluginLibrary,
         registration_name: Option<&CStr>,
     ) -> Result<Self> {
+        if library.attached_cuda_factory.is_some() {
+            return Err(EpError::EpLoadFailed {
+                path: library.path.clone(),
+                reason: "plugin already has a live configured CUDA factory; compile using the retained Device factory instead of opening a second factory".into(),
+            });
+        }
         let library_path = &library.path;
         let lib = Arc::clone(&library.image);
         type CreateEpFactories = unsafe extern "C" fn(

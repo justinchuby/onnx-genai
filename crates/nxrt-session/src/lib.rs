@@ -84,7 +84,7 @@ pub use nxrt_loader::{
 };
 pub use plugin_provider::PluginExecutionProvider;
 pub mod plugin_interop {
-    //! Low-level native execution-provider plugin ABI and host-staging interop.
+    //! Low-level native execution-provider plugin ABI and Device I/O interop.
     pub use crate::plugin_provider::{
         ExternalDeviceInvocation, is_plugin_fused_node, plugin_host_kv_tail_rows,
         plugin_host_retained_kv_tail_rows, plugin_shape_graph, plugin_supports_host_alias,
@@ -93,11 +93,12 @@ pub mod plugin_interop {
     pub use crate::plugin_provider::{
         plugin_staged_caller_sized_kv_tail_rows_for_test, plugin_uses_kernel_sized_outputs_for_test,
     };
+    pub use nxrt_ep_api::abi::cuda_plugin::{CudaPluginBuffer, CudaPluginFactoryHandle};
     pub use nxrt_ep_api::abi::{
-        HostPluginPlacement, NativePluginProfile, NativePluginSpec, PluginDeviceEnumeration,
-        PluginDeviceFactory, PluginDeviceGeometry, PluginDeviceInput, PluginDeviceOutput,
-        PluginDeviceTensor, PluginOutputDisposition, PreparedDeviceInvocation,
-        StrictDevicePluginSpec,
+        CapturedDeviceInvocation, HostPluginPlacement, NativePluginProfile, NativePluginSpec,
+        PluginDeviceAlias, PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
+        PluginDeviceInput, PluginDeviceOutput, PluginDeviceTensor, PluginOutputDisposition,
+        PreparedDeviceInvocation, StrictDevicePluginSpec,
     };
 }
 pub use tensor::{

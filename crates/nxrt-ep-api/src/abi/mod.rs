@@ -428,11 +428,6 @@ pub struct PluginExecutionPlan {
     compatibility_info: Option<String>,
 }
 
-enum PluginPlanFactory<'a> {
-    Library(&'a PluginLibrary, Option<&'a CStr>),
-    Cuda(&'a cuda_plugin::CudaPluginFactoryHandle),
-}
-
 /// A pinned native plugin image shared by one provider's compile and allocation paths.
 #[derive(Clone)]
 pub struct PluginLibrary {
@@ -442,6 +437,7 @@ pub struct PluginLibrary {
     execution: PluginExecution,
     empty_device_enumeration: bool,
     governed_device: Option<GovernedDeviceMemory>,
+    attached_cuda_factory: Option<cuda_plugin::CudaPluginFactoryHandle>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -506,6 +502,7 @@ impl PluginLibrary {
             execution: PluginExecution::Host,
             empty_device_enumeration: false,
             governed_device: None,
+            attached_cuda_factory: None,
         })
     }
 
@@ -540,7 +537,8 @@ impl PluginLibrary {
 
     /// Opt in to opaque device I/O for a complete, stateless partition.
     /// Ordinary compilation requires static shapes.
-    /// Host I/O is staged synchronously; there is no CPU fallback or device aliasing.
+    /// Ordinary Host I/O is staged synchronously without CPU fallback. The
+    /// resident API requires a separate compiled-plan proof for Device aliases.
     /// Immutable dense initializers are available in Compile, not Compute.
     ///
     /// # Safety
@@ -896,7 +894,8 @@ impl PluginExecutionPlan {
         Self::compile_checked(
             graph,
             initializer_resolver,
-            PluginPlanFactory::Library(library, registration_name),
+            library,
+            registration_name,
             device_label.into(),
             host_provider,
             requirement,
@@ -982,7 +981,8 @@ impl PluginExecutionPlan {
         Self::compile_checked(
             graph,
             initializer_resolver,
-            PluginPlanFactory::Library(library, registration_name),
+            library,
+            registration_name,
             device_label.into(),
             host_provider,
             requirement,
@@ -1005,7 +1005,8 @@ impl PluginExecutionPlan {
         let (mut claims, plan) = Self::compile_checked(
             graph,
             initializer_resolver,
-            PluginPlanFactory::Library(library, registration_name),
+            library,
+            registration_name,
             device_label.into(),
             host_provider,
             PluginClaimRequirement::CompleteTensorBody,
@@ -1032,10 +1033,12 @@ impl PluginExecutionPlan {
                         .any(|dim| matches!(dim, nxrt_ir::Dim::Symbolic(_)))
                 })
         });
+        let library = factory.attached_library();
         let (mut claims, plan) = Self::compile_checked(
             graph,
             initializer_resolver,
-            PluginPlanFactory::Cuda(factory),
+            &library,
+            None,
             format!("cuda:{}", factory.device_id().index),
             cpu,
             PluginClaimRequirement::CompleteTensorBody,
@@ -1054,7 +1057,8 @@ impl PluginExecutionPlan {
     fn compile_checked(
         graph: &Graph,
         initializer_resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
-        factory: PluginPlanFactory<'_>,
+        library: &PluginLibrary,
+        registration_name: Option<&CStr>,
         device_label: String,
         host_provider: Arc<dyn ExecutionProvider>,
         requirement: PluginClaimRequirement,
@@ -1069,22 +1073,13 @@ impl PluginExecutionPlan {
         }
         let device_label: Arc<str> = Arc::from(device_label);
         let mut support = HostSupportInfo::default();
-        let library = match &factory {
-            PluginPlanFactory::Library(library, _) => *library,
-            PluginPlanFactory::Cuda(handle) => handle.factory_parts().1,
-        };
         let library_path = &library.path;
         if explicit_extents && library.execution != PluginExecution::StrictDevice {
             return Err(device::kernel_error(
                 "explicit extents require strict Device execution; opt in with with_device_execution, not staged Device execution",
             ));
         }
-        let mut runtime = match factory {
-            PluginPlanFactory::Library(_, registration) => {
-                PluginRuntime::load_from_library(library, registration)?
-            }
-            PluginPlanFactory::Cuda(handle) => PluginRuntime::load_from_cuda_factory(handle)?,
-        };
+        let mut runtime = PluginRuntime::load_from_library(library, registration_name)?;
         let device_contract = match (library.execution, explicit_extents) {
             (PluginExecution::StrictDevice, true) => Some(device::DeviceContract::Explicit(
                 device::PartitionTemplate::new(graph)?,

@@ -385,6 +385,26 @@ pub(crate) fn fixture_decoder(
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn configured_cuda_fixture_decoder(
+    governor: &crate::EngineResourceGovernor,
+) -> anyhow::Result<(tempfile::TempDir, NativeDecodeSession)> {
+    use nxrt_session::plugin_interop::{CudaPluginFactoryHandle, PluginDeviceGeometry};
+
+    let (directory, library) = tests::fixture_library_with_flags(&["-DFIXTURE_CONFIGURED_CUDA"])?;
+    // SAFETY: the first-party fixture emulates completed Device storage and
+    // refuses a second factory for its image.
+    let factory = unsafe { CudaPluginFactoryHandle::open_path(&library, 7, None, None) }?;
+    let spec =
+        crate::StrictDevicePluginSpec::from_cuda_factory(factory, PluginDeviceGeometry::Static)?;
+    std::fs::rename(&library, directory.path().join("pinned-fixture.so"))?;
+    crate::engine::validate_native_decode_device(crate::NativeDecodeDevice::TrustedDevicePlugin(
+        spec.clone(),
+    ))?;
+    let decoder = load_resident_fixture(governor, directory.path(), false, spec)?;
+    Ok((directory, decoder))
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn load_resident_fixture(
     governor: &crate::EngineResourceGovernor,
     directory: &std::path::Path,
@@ -524,11 +544,19 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn fixture_library() -> anyhow::Result<(tempfile::TempDir, std::path::PathBuf)> {
+        fixture_library_with_flags(&[])
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn fixture_library_with_flags(
+        flags: &[&str],
+    ) -> anyhow::Result<(tempfile::TempDir, std::path::PathBuf)> {
         let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let directory = tempfile::tempdir()?;
         let library = directory.path().join("fixture.so");
         ensure!(
             std::process::Command::new("cc")
+                .args(flags)
                 .args(["-shared", "-fPIC", "-I"])
                 .arg(crates.join("nxrt-ort-sys/third_party/onnxruntime/include"))
                 .arg(crates.join("nxrt-session/tests/fixtures/plugin_device_profile.c"))
