@@ -631,6 +631,138 @@ impl FastBlockFormat {
     }
 }
 
+/// Warps per CTA baked into the `bqmm_fast_routed_*` entries in
+/// `block_quantized_matmul_fast.cu`; the launch must use the same value.
+const ROUTED_WARPS_PER_CTA: u32 = 4;
+
+/// Device pointers and geometry for one expert-indexed (`MulMatId`-style)
+/// projection `y[r, :] = W[indices[r]] @ x[r / selections, :]`.
+pub(super) struct RoutedProjection {
+    pub activation: cudarc::driver::sys::CUdeviceptr,
+    pub packed: cudarc::driver::sys::CUdeviceptr,
+    pub indices: cudarc::driver::sys::CUdeviceptr,
+    pub indices_i64: bool,
+    pub output: cudarc::driver::sys::CUdeviceptr,
+    /// Device word that receives `status_bit` for an out-of-range expert id.
+    pub status: cudarc::driver::sys::CUdeviceptr,
+    pub status_bit: u32,
+    pub routes: usize,
+    pub groups: usize,
+    pub selections: usize,
+    pub k: usize,
+    pub n: usize,
+}
+
+/// Whether [`launch_routed_projection`] has a fast decode kernel for this
+/// packed weight format and geometry (block-aligned depth and dimensions the
+/// kernel's 32-bit column/depth arithmetic can address).
+pub(super) fn routed_projection_supported(format_name: &str, k: usize, n: usize) -> bool {
+    BlockFormat::parse_projection(format_name)
+        .ok()
+        .filter(|format| FastBlockFormat::from_block_format(*format).is_some())
+        .is_some_and(|format| {
+            k > 0
+                && k.is_multiple_of(format.qk())
+                && i32::try_from(k).is_ok()
+                && i32::try_from(n).is_ok()
+                && n.checked_mul(k / format.qk())
+                    .and_then(|units| units.checked_mul(format.block_bytes()))
+                    .is_some()
+        })
+}
+
+/// Byte alignment the routed fast kernel requires of the activation base
+/// (vectorized `float4` loads) and of the packed bank base (row-aligned
+/// block loads, matching the dense path's allocator-aligned weights).
+pub(super) const ROUTED_ACTIVATION_ALIGN: usize = 16;
+pub(super) const ROUTED_PACKED_ALIGN: usize = 16;
+
+/// Launch the routed projection through the same per-format fast decode body
+/// as dense `BlockQuantizedMatMul`, so routed experts read packed weights at
+/// the dense GEMV's bandwidth. Column tiling follows the device's wave and L2
+/// policy for the combined `routes * n` output width.
+pub(super) fn launch_routed_projection(
+    runtime: &CudaRuntime,
+    format_name: &str,
+    p: &RoutedProjection,
+) -> Result<()> {
+    let format = BlockFormat::parse_projection(format_name)?;
+    let fast = FastBlockFormat::from_block_format(format).ok_or_else(|| {
+        error(format!(
+            "routed projection has no fast decode kernel for format {format_name}"
+        ))
+    })?;
+    if p.k == 0 || !p.k.is_multiple_of(format.qk()) {
+        return Err(error(format!(
+            "routed projection depth K={} must be a positive multiple of the {format_name} block width {}",
+            p.k,
+            format.qk()
+        )));
+    }
+    if p.routes == 0 || p.n == 0 {
+        return Ok(());
+    }
+    let blocks = p.k / format.qk();
+    let row_bytes = blocks.saturating_mul(format.block_bytes());
+    let arch = BlockMatmulArchConfig::for_capabilities(runtime.capabilities());
+    let cols_per_warp = arch.decode_cols_per_warp(p.routes.saturating_mul(p.n), row_bytes);
+    let entry = match (cols_per_warp, p.indices_i64) {
+        (4, false) => "bqmm_fast_routed_c4_i32",
+        (2, false) => "bqmm_fast_routed_c2_i32",
+        (_, false) => "bqmm_fast_routed_c1_i32",
+        (4, true) => "bqmm_fast_routed_c4_i64",
+        (2, true) => "bqmm_fast_routed_c2_i64",
+        (_, true) => "bqmm_fast_routed_c1_i64",
+    };
+    let cols_per_warp = match cols_per_warp {
+        4 | 2 => cols_per_warp as usize,
+        _ => 1,
+    };
+    let cols_per_cta = ROUTED_WARPS_PER_CTA as usize * cols_per_warp;
+    let grid_x = u32::try_from(p.n.div_ceil(cols_per_cta))
+        .map_err(|_| error(format!("N={} exceeds CUDA gridDim.x limits", p.n)))?;
+    let grid_y =
+        u32::try_from(p.routes.min(CUDA_MAX_GRID_DIM_Y as usize)).expect("clamped grid_y fits u32");
+    let source = fast.source();
+    let function = runtime.nvrtc_function(fast.module_key(), &source, entry)?;
+    let (routes, groups, selections) = (
+        as_u64("routes", p.routes)?,
+        as_u64("groups", p.groups)?,
+        as_u64("selections", p.selections.max(1))?,
+    );
+    let (k, n, blocks) = (
+        as_i32("K", p.k)?,
+        as_i32("N", p.n)?,
+        as_i32("blocks", blocks)?,
+    );
+    let mut builder = runtime.stream().launch_builder(&function);
+    builder
+        .arg(&p.activation)
+        .arg(&p.packed)
+        .arg(&p.indices)
+        .arg(&p.output)
+        .arg(&p.status)
+        .arg(&p.status_bit)
+        .arg(&routes)
+        .arg(&groups)
+        .arg(&selections)
+        .arg(&k)
+        .arg(&n)
+        .arg(&blocks);
+    // SAFETY: callers pass dense, shape-checked tensors covering every route,
+    // expert bank, and output row, and the scalar ABI matches
+    // `bqmm_fast_routed_*`.
+    unsafe {
+        builder.launch(LaunchConfig {
+            grid_dim: (grid_x, grid_y, 1),
+            block_dim: (ROUTED_WARPS_PER_CTA * 32, 1, 1),
+            shared_mem_bytes: 0,
+        })
+    }
+    .map_err(|err| driver_err(&format!("launch {entry}"), err))?;
+    Ok(())
+}
+
 fn dequant_generic_module(onnx: bool) -> (&'static str, &'static str) {
     static LEGACY: OnceLock<String> = OnceLock::new();
     static ONNX: OnceLock<String> = OnceLock::new();

@@ -253,20 +253,151 @@ impl KernelFactory for PackedFactory {
         Ok(Box::new(Packed {
             metadata,
             runtime: self.0.clone(),
+            warmed_signature: std::sync::Mutex::new(None),
         }))
     }
+}
+
+/// Latch code for an out-of-range expert id in a captured or sync-deferred
+/// routed projection; eager runs report the same violation synchronously.
+pub const PACKED_GROUPED_CAPTURE_ERROR_ROUTE: u32 = 32_768;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PackedSignature {
+    activation: Vec<usize>,
+    indices: Vec<usize>,
+    indices_dtype: DataType,
+    output: Vec<usize>,
 }
 
 struct Packed {
     metadata: Metadata,
     runtime: Arc<CudaRuntime>,
+    /// Exact shape signature of the last eager fast-path launch. Capture is
+    /// admitted only for that signature, so a graph never records a launch
+    /// whose geometry was not first validated eagerly.
+    warmed_signature: std::sync::Mutex<Option<PackedSignature>>,
+}
+
+impl Packed {
+    fn fast_path(
+        &self,
+        l: &nxrt_ep_api::packed_routed::GroupLayout,
+        x: &[TensorView],
+        output_address: usize,
+    ) -> bool {
+        use super::block_quantized_matmul::{ROUTED_ACTIVATION_ALIGN, ROUTED_PACKED_ALIGN};
+        let aligned = |address: usize, align: usize| address.is_multiple_of(align);
+        let index_align = if x[2].dtype == DataType::Int64 { 8 } else { 4 };
+        l.n > 0
+            && super::block_quantized_matmul::routed_projection_supported(
+                self.metadata.format().name(),
+                l.k,
+                l.n,
+            )
+            && aligned(x[0].data_ptr::<u8>() as usize, ROUTED_ACTIVATION_ALIGN)
+            && aligned(x[1].data_ptr::<u8>() as usize, ROUTED_PACKED_ALIGN)
+            && aligned(x[2].data_ptr::<u8>() as usize, index_align)
+            && aligned(output_address, std::mem::align_of::<f32>())
+    }
+
+    fn execute_fast(
+        &self,
+        x: &[TensorView],
+        y: &mut [TensorMut],
+        l: &nxrt_ep_api::packed_routed::GroupLayout,
+        workspace: Option<nxrt_ep_api::WorkspaceView>,
+        capturing: bool,
+    ) -> Result<()> {
+        let signature = PackedSignature {
+            activation: x[0].shape.to_vec(),
+            indices: x[2].shape.to_vec(),
+            indices_dtype: x[2].dtype,
+            output: y[0].shape.to_vec(),
+        };
+        let mut warmed = self
+            .warmed_signature
+            .lock()
+            .expect("cuda_ep PackedGroupedMatMul capture signature poisoned");
+        if capturing && warmed.as_ref() != Some(&signature) {
+            return Err(EpError::KernelFailed(
+                "cuda_ep PackedGroupedMatMul: shape changed during CUDA graph capture; warm the exact decode signature before capture".into(),
+            ));
+        }
+        // The lane-owned status word is part of this kernel's declared
+        // workspace contract on every path. Eager runs validate expert ids
+        // through it synchronously; captured and sync-deferred runs latch the
+        // violation into the runtime's capture-error word instead.
+        let lane_status = super::packed_validation::status(workspace, "PackedGroupedMatMul")?;
+        let latch = self.runtime.capture_error_ptr();
+        if capturing && latch == 0 {
+            return Err(EpError::KernelFailed(
+                "cuda_ep PackedGroupedMatMul: CUDA graph capture needs the runtime capture-error latch to validate expert ids; run this projection eagerly on runtimes without one".into(),
+            ));
+        }
+        let deferred = latch != 0 && (capturing || self.runtime.eager_sync_deferred());
+        let (status, status_bit) = if deferred {
+            (latch, PACKED_GROUPED_CAPTURE_ERROR_ROUTE)
+        } else {
+            // SAFETY: the checked caller-owned status region covers four bytes.
+            unsafe { self.runtime.htod(&[0; 4], lane_status)? };
+            (lane_status, 1)
+        };
+        let ptr = |tensor: &TensorView| cuptr(tensor.data_ptr::<u8>() as *const c_void);
+        super::block_quantized_matmul::launch_routed_projection(
+            &self.runtime,
+            self.metadata.format().name(),
+            &super::block_quantized_matmul::RoutedProjection {
+                activation: ptr(&x[0]),
+                packed: ptr(&x[1]),
+                indices: ptr(&x[2]),
+                indices_i64: x[2].dtype == DataType::Int64,
+                output: cuptr(y[0].data_ptr_mut::<u8>() as *const c_void),
+                status,
+                status_bit,
+                routes: l.routes,
+                groups: l.groups,
+                selections: l.selections,
+                k: l.k,
+                n: l.n,
+            },
+        )?;
+        if !deferred {
+            let mut bytes = [0; 4];
+            // SAFETY: the live flag covers exactly four bytes.
+            unsafe { self.runtime.dtoh(&mut bytes, status)? };
+            if u32::from_ne_bytes(bytes) != 0 {
+                return Err(fail(
+                    Op::GroupedMatMul { transposed: true },
+                    format!(
+                        "group_indices contains a value outside [0, {}); provide valid expert IDs",
+                        l.groups
+                    ),
+                ));
+            }
+        }
+        if !capturing {
+            *warmed = Some(signature);
+        }
+        Ok(())
+    }
 }
 
 impl Kernel for Packed {
     fn capture_support(&self) -> CaptureSupport {
-        CaptureSupport::unsupported(
-            "packed grouped projection reads route validation status on the host",
-        )
+        if self.runtime.capture_error_ptr() != 0
+            && self
+                .warmed_signature
+                .lock()
+                .expect("cuda_ep PackedGroupedMatMul capture signature poisoned")
+                .is_some()
+        {
+            CaptureSupport::Supported
+        } else {
+            CaptureSupport::unsupported(
+                "packed grouped projection captures only a warmed fast-path signature; other formats read route validation status on the host",
+            )
+        }
     }
 
     fn workspace_requirement(
@@ -317,6 +448,16 @@ impl Kernel for Packed {
         }
         if !super::packed_validation::routing_needed(Some(x[2].shape), None) {
             return Ok(());
+        }
+        let capturing = self.runtime.is_capturing()?;
+        let output_address = y[0].data_ptr_mut::<u8>() as usize;
+        if self.fast_path(&l, x, output_address) {
+            return self.execute_fast(x, y, &l, workspace, capturing);
+        }
+        if capturing {
+            return Err(EpError::KernelFailed(
+                "cuda_ep PackedGroupedMatMul: this format or shape has no capture-safe routed kernel; run it eagerly".into(),
+            ));
         }
         let status = super::packed_validation::status(workspace, "PackedGroupedMatMul")?;
         // SAFETY: the checked caller-owned status region covers four bytes.
