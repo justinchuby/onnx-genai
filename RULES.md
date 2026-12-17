@@ -130,3 +130,13 @@ See [`.github/skills/design-discipline`](.github/skills/design-discipline/SKILL.
 - Validate observable behavior: reject oversized inputs early, stop pathological operations, preserve valid output and permit healthy requests after failure. Do not require exact ledger equality after every error or restore removed accounting just to satisfy such tests.
 
 See [`docs/architecture/RESOURCE_LIMITS.md`](docs/architecture/RESOURCE_LIMITS.md).
+
+## 12. Enforce separation of responsibility
+
+**Every layer and crate owns one clear responsibility; keep formats, surfaces, policies, and backends on their own side of the boundary.**
+
+- **Format-free execution:** Source-container parsing, header inspection, shard validation, and format-specific decoding stop at ingress (loaders, importers, and model-I/O). Once lowered into IR, keyed weights, and metadata, downstream planning, pipelines, engines, sessions, optimizers, and EPs operate only on uniform runtime representations—never branching on source file format.
+- **Surfaces stay thin:** HTTP servers, CLIs, C ABIs, and language bindings handle transport, auth, and request/response mapping. Media codecs, model-hub caching, tool/reasoning protocol parsing, and inference policy live in shared core crates so every surface behaves identically.
+- **Runtime stays product-agnostic:** General runtime crates express graph semantics, tensor layouts, state aliasing, and hardware capabilities—never GenAI product policies or upward production dependencies on application crates.
+- **Move shared logic down, never sideways or up:** Production dependencies flow strictly downward (`surfaces → engine → genai policy → session → ep-* → ep-api → graph/IR → foundations`). Never add sideways dependencies between peer EPs or upward dependencies from EPs or importers back into `session`; extract shared contracts and codecs into a common lower crate instead. (Test harnesses under `[dev-dependencies]` are outside this restriction.)
+- **Localize crate boundaries:** Each crate under `crates/<name>/` keeps a local `AGENTS.md` recording its ownership, non-goals, and production dependency boundary so `RULES.md` stays concise and crate changes stay self-contained. Update `crates/<name>/AGENTS.md` whenever a crate's scope changes, and do not expand a crate past its stated scope.
