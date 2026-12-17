@@ -516,3 +516,158 @@ fn one_retained_snapshot_has_no_warm_issuer_callbacks_and_trims_exactly() {
     assert_eq!(books.used(Tier::Host), 0);
     assert_eq!(manager.process_used(Tier::Host), 0);
 }
+
+#[test]
+fn simd_and_parallel_planes_match_scalar_bit_exact_across_all_float_dtypes() {
+    let (batch, channels, spatial) = (3usize, 7usize, 3203usize);
+    let total = batch * channels * spatial;
+    assert!(total >= MIN_PARALLEL_ELEMENTS);
+    let epsilon = 1e-5f32;
+    let raw_x: Vec<f64> = (0..total)
+        .map(|i| (((i * 37 + 13) % 1009) as f64 - 504.0) * 0.03125)
+        .collect();
+    let raw_scale: Vec<f64> = (0..channels).map(|c| 0.5 + (c as f64) * 0.375).collect();
+    let raw_bias: Vec<f64> = (0..channels).map(|c| -0.75 + (c as f64) * 0.25).collect();
+    let raw_mean: Vec<f64> = (0..channels).map(|c| (c as f64 - 3.0) * 0.5).collect();
+    let raw_var: Vec<f64> = (0..channels).map(|c| 0.25 + (c as f64) * 0.75).collect();
+
+    for dtype in [
+        DataType::Float32,
+        DataType::Float64,
+        DataType::Float16,
+        DataType::BFloat16,
+    ] {
+        let x = owned(dtype, &[batch, channels, spatial], &raw_x);
+        let scale = owned(dtype, &[channels], &raw_scale);
+        let bias = owned(dtype, &[channels], &raw_bias);
+        let mean = owned(dtype, &[channels], &raw_mean);
+        let var = owned(dtype, &[channels], &raw_var);
+        let logical_x = decode(&x);
+        let s = decode(&scale);
+        let b = decode(&bias);
+        let m = decode(&mean);
+        let v = decode(&var);
+        let expected: Vec<u64> = logical_x
+            .iter()
+            .enumerate()
+            .map(|(idx, &val)| {
+                let c = (idx / spatial) % channels;
+                oracle(dtype, val, s[c], b[c], m[c], v[c], epsilon).to_bits()
+            })
+            .collect();
+
+        // Default task_runtime parallel fan-out.
+        let mut y_task = owned(dtype, &[batch, channels, spatial], &vec![0.0; total]);
+        BatchNormalization { epsilon }
+            .execute_prepared(
+                &[x.view(), scale.view(), bias.view(), mean.view(), var.view()],
+                &mut [y_task.view_mut()],
+            )
+            .unwrap();
+        let got_task: Vec<u64> = decode(&y_task).into_iter().map(f64::to_bits).collect();
+        assert_eq!(got_task, expected, "{dtype:?} task_runtime mismatch");
+
+        // Explicit Rayon pool fan-out.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let mut y_rayon = owned(dtype, &[batch, channels, spatial], &vec![0.0; total]);
+        pool.install(|| {
+            BatchNormalization { epsilon }
+                .execute_prepared(
+                    &[x.view(), scale.view(), bias.view(), mean.view(), var.view()],
+                    &mut [y_rayon.view_mut()],
+                )
+                .unwrap();
+        });
+        let got_rayon: Vec<u64> = decode(&y_rayon).into_iter().map(f64::to_bits).collect();
+        assert_eq!(got_rayon, expected, "{dtype:?} rayon mismatch");
+    }
+}
+
+#[test]
+fn simd_planes_preserve_nonfinite_zero_variance_and_signed_zero_edges() {
+    let spatial = 37usize; // exercises 32-lane, 8/4-lane, and scalar tails
+    let channels = 4usize;
+    let special = [
+        0.0f64,
+        -0.0,
+        1.0,
+        -1.0,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        1e-20,
+        -1e20,
+    ];
+    let raw_x: Vec<f64> = (0..channels * spatial)
+        .map(|i| special[i % special.len()])
+        .collect();
+    let raw_scale = [1.0f64, -2.0, 0.0, f64::INFINITY];
+    let raw_bias = [-0.0f64, 0.0, 1.5, -1.5];
+    let raw_mean = [0.0f64, -0.0, 1.0, f64::NAN];
+    let raw_var = [0.0f64, 1.0, f64::INFINITY, -1.0];
+
+    for dtype in [
+        DataType::Float32,
+        DataType::Float64,
+        DataType::Float16,
+        DataType::BFloat16,
+    ] {
+        if cfg!(all(target_arch = "aarch64", miri)) && dtype == DataType::Float16 {
+            continue;
+        }
+        let x = owned(dtype, &[1, channels, spatial], &raw_x);
+        let scale = owned(dtype, &[channels], &raw_scale);
+        let bias = owned(dtype, &[channels], &raw_bias);
+        let mean = owned(dtype, &[channels], &raw_mean);
+        let var = owned(dtype, &[channels], &raw_var);
+        let logical_x = decode(&x);
+        let s = decode(&scale);
+        let b = decode(&bias);
+        let m = decode(&mean);
+        let v = decode(&var);
+
+        let mut y = owned(dtype, &[1, channels, spatial], &vec![0.0; channels * spatial]);
+        BatchNormalization { epsilon: 0.0 }
+            .execute_prepared(
+                &[x.view(), scale.view(), bias.view(), mean.view(), var.view()],
+                &mut [y.view_mut()],
+            )
+            .unwrap();
+        let got = decode(&y);
+        for (idx, (&g, &xv)) in got.iter().zip(&logical_x).enumerate() {
+            let c = idx / spatial;
+            let want = oracle(dtype, xv, s[c], b[c], m[c], v[c], 0.0);
+            assert!(
+                (g.is_nan() && want.is_nan()) || g.to_bits() == want.to_bits(),
+                "{dtype:?} idx={idx} c={c}: got={g:?} ({:#x}), want={want:?} ({:#x})",
+                g.to_bits(),
+                want.to_bits()
+            );
+        }
+    }
+
+    // Distinct NaN payloads on both X and scale must produce identical raw bits
+    // across SIMD lanes and odd scalar tail lanes.
+    let nan_x = f32::from_bits(0x7fc0_0011);
+    let nan_scale = f32::from_bits(0x7fc0_0022);
+    let x = Owned::f32(&[1, 1, 37], &[nan_x; 37]);
+    let scale = Owned::f32(&[1], &[nan_scale]);
+    let bias = Owned::f32(&[1], &[0.0]);
+    let mean = Owned::f32(&[1], &[0.0]);
+    let var = Owned::f32(&[1], &[1.0]);
+    let mut y = Owned::zeros_f32(&[1, 1, 37]);
+    BatchNormalization { epsilon: 0.0 }
+        .execute_prepared(
+            &[x.view(), scale.view(), bias.view(), mean.view(), var.view()],
+            &mut [y.view_mut()],
+        )
+        .unwrap();
+    let got_bits: Vec<u32> = y.to_f32().into_iter().map(f32::to_bits).collect();
+    assert!(
+        got_bits.iter().all(|&b| b == got_bits[0]),
+        "NaN payload diverged between SIMD and scalar tail lanes: {got_bits:#x?}"
+    );
+}
