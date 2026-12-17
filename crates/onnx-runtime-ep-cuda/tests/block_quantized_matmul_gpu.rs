@@ -233,21 +233,26 @@ fn random_u32(state: &mut u64) -> u32 {
 
 fn format_info(format: &str) -> (usize, usize) {
     match format {
-        "mxfp4" => (32, 17),
-        "iq4_nl" => (32, 18),
-        "iq4_xs" => (256, 136),
-        "iq2_xxs" => (256, 66),
-        "iq3_xxs" => (256, 98),
-        "iq2_xs" => (256, 74),
-        "iq2_s" => (256, 82),
-        "iq3_s" => (256, 110),
-        "iq1_s" => (256, 50),
-        "iq1_m" => (256, 56),
-        "q2_k" => (256, 84),
-        "q3_k" => (256, 110),
-        "q5_k" => (256, 176),
-        "q6_k" => (256, 210),
-        "q8_0" => (32, 34),
+        "mxfp4" | "gguf:mxfp4" => (32, 17),
+        "iq4_nl" | "gguf:iq4_nl" => (32, 18),
+        "iq4_xs" | "gguf:iq4_xs" => (256, 136),
+        "iq2_xxs" | "gguf:iq2_xxs" => (256, 66),
+        "iq3_xxs" | "gguf:iq3_xxs" => (256, 98),
+        "iq2_xs" | "gguf:iq2_xs" => (256, 74),
+        "iq2_s" | "gguf:iq2_s" => (256, 82),
+        "iq3_s" | "gguf:iq3_s" => (256, 110),
+        "iq1_s" | "gguf:iq1_s" => (256, 50),
+        "iq1_m" | "gguf:iq1_m" => (256, 56),
+        "q2_k" | "gguf:q2_k" => (256, 84),
+        "q3_k" | "gguf:q3_k" => (256, 110),
+        "gguf:q4_k" => (256, 144),
+        "q5_k" | "gguf:q5_k" => (256, 176),
+        "q6_k" | "gguf:q6_k" => (256, 210),
+        "q8_0" | "gguf:q8_0" => (32, 34),
+        "gguf:q4_0" => (32, 18),
+        "gguf:q4_1" => (32, 20),
+        "gguf:q5_0" => (32, 22),
+        "gguf:q5_1" => (32, 24),
         other => panic!("unknown test format {other}"),
     }
 }
@@ -264,12 +269,12 @@ fn random_case(format: &str, k: usize, n: usize) -> (Vec<f32>, Vec<u8>, Vec<f32>
     let blocks = k.div_ceil(qk);
     let mut packed = vec![0u8; n * blocks * block_bytes];
     for block in packed.chunks_exact_mut(block_bytes) {
-        if format == "mxfp4" {
+        if format == "mxfp4" || format == "gguf:mxfp4" {
             block[0] = 120 + (random_u32(&mut state) % 16) as u8;
             for byte in &mut block[1..] {
                 *byte = random_u32(&mut state) as u8;
             }
-        } else if format == "iq1_m" {
+        } else if format == "iq1_m" || format == "gguf:iq1_m" {
             for byte in &mut *block {
                 *byte = random_u32(&mut state) as u8;
             }
@@ -282,29 +287,35 @@ fn random_case(format: &str, k: usize, n: usize) -> (Vec<f32>, Vec<u8>, Vec<f32>
                 block[offset..offset + 2]
                     .copy_from_slice(&((packed & 0x0fff) | (scale_nibble << 12)).to_le_bytes());
             }
-        } else if format == "q2_k" {
+        } else if format == "q2_k" || format == "gguf:q2_k" {
             for byte in &mut block[..80] {
                 *byte = random_u32(&mut state) as u8;
             }
             block[80..82].copy_from_slice(&half::f16::from_f32(0.01).to_le_bytes());
             block[82..84].copy_from_slice(&half::f16::from_f32(0.005).to_le_bytes());
-        } else if format == "q3_k" {
+        } else if format == "q3_k" || format == "gguf:q3_k" {
             for byte in &mut block[..108] {
                 *byte = random_u32(&mut state) as u8;
             }
             block[108..110].copy_from_slice(&half::f16::from_f32(0.01).to_le_bytes());
-        } else if format == "q5_k" {
+        } else if format == "gguf:q4_k" || format == "q5_k" || format == "gguf:q5_k" {
             block[..2].copy_from_slice(&half::f16::from_f32(0.002).to_le_bytes());
             block[2..4].copy_from_slice(&half::f16::from_f32(0.001).to_le_bytes());
             for byte in &mut block[4..] {
                 *byte = random_u32(&mut state) as u8;
             }
-        } else if format == "q6_k" {
+        } else if format == "q6_k" || format == "gguf:q6_k" {
             for byte in &mut block[..208] {
                 *byte = random_u32(&mut state) as u8;
             }
             block[208..210].copy_from_slice(&half::f16::from_f32(0.002).to_le_bytes());
-        } else if format == "q8_0" {
+        } else if format == "gguf:q4_1" || format == "gguf:q5_1" {
+            block[..2].copy_from_slice(&half::f16::from_f32(0.015).to_le_bytes());
+            block[2..4].copy_from_slice(&half::f16::from_f32(-0.007).to_le_bytes());
+            for byte in &mut block[4..] {
+                *byte = random_u32(&mut state) as u8;
+            }
+        } else if format == "q8_0" || format == "gguf:q8_0" {
             block[..2].copy_from_slice(&half::f16::from_f32(0.01).to_le_bytes());
             for byte in &mut block[2..] {
                 *byte = random_u32(&mut state) as u8;
@@ -676,6 +687,396 @@ fn supported_formats_and_prefill_route_to_cuda() {
         ),
         KernelMatch::Supported { .. }
     ));
+}
+
+fn run_gpu_with_workspace(
+    ep: &CudaExecutionProvider,
+    graph: &Graph,
+    node: NodeId,
+    inputs: &[HostTensor],
+    output_shape: &[usize],
+) -> onnx_runtime_ep_api::Result<Vec<f32>> {
+    let model = Model::new(graph);
+    let concrete_shapes: Vec<Vec<usize>> = inputs.iter().map(|input| input.shape.clone()).collect();
+    let kernel = ep.get_kernel(model.graph.node(node), &concrete_shapes, 1)?;
+    let runtime = ep.runtime();
+    let mut buffers = Vec::<DeviceBuffer>::new();
+    for input in inputs {
+        let buffer = ep.allocate(input.bytes.len(), 256)?;
+        // SAFETY: each allocation exactly covers its source tensor.
+        unsafe { runtime.htod(&input.bytes, cuptr(buffer.as_ptr()))? };
+        buffers.push(buffer);
+    }
+    let strides: Vec<_> = inputs
+        .iter()
+        .map(|input| {
+            compute_contiguous_strides(&input.shape)
+                .expect("fixture shape has representable contiguous strides")
+        })
+        .collect();
+    let views: Vec<_> = inputs
+        .iter()
+        .zip(&buffers)
+        .zip(&strides)
+        .map(|((input, buffer), strides)| {
+            TensorView::new(
+                DevicePtr(buffer.as_ptr()),
+                input.dtype,
+                &input.shape,
+                strides,
+                ep.device_id(),
+            )
+        })
+        .collect();
+    let output_len = output_shape.iter().product::<usize>();
+    let mut output_buffer = ep.allocate(output_len * 4, 256)?;
+    let nan_poison: Vec<u8> = std::iter::repeat_n(f32::NAN.to_ne_bytes(), output_len)
+        .flatten()
+        .collect();
+    // SAFETY: nan_poison has exact length output_len * 4 matching output_buffer.
+    unsafe { runtime.htod(&nan_poison, cuptr(output_buffer.as_ptr()))? };
+    let output_strides = compute_contiguous_strides(output_shape)
+        .expect("fixture shape has representable contiguous strides");
+    let output_view = TensorMut::new(
+        DevicePtrMut(output_buffer.as_mut_ptr()),
+        DataType::Float32,
+        output_shape,
+        &output_strides,
+        ep.device_id(),
+    );
+    let mut workspace = None;
+    common::execute_kernel(
+        ep,
+        kernel.as_ref(),
+        &views,
+        &mut [output_view],
+        &mut workspace,
+    )?;
+    let mut output = vec![0u8; output_len * 4];
+    // SAFETY: the destination exactly covers the f32 output allocation.
+    unsafe { runtime.dtoh(&mut output, cuptr(output_buffer.as_ptr()))? };
+    drop(views);
+    if let Some(workspace) = workspace {
+        ep.deallocate_workspace(workspace)?;
+    }
+    for buffer in buffers {
+        ep.deallocate(buffer)?;
+    }
+    ep.deallocate(output_buffer)?;
+    Ok(output
+        .chunks_exact(4)
+        .map(|bytes| f32::from_ne_bytes(bytes.try_into().unwrap()))
+        .collect())
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
+fn block_quantized_gguf_q4_q5_formats_are_bit_exact_and_match_cpu() {
+    let ep = require_cuda();
+    for format in [
+        "gguf:q4_k",
+        "gguf:q4_0",
+        "gguf:q4_1",
+        "gguf:q5_0",
+        "gguf:q5_1",
+        "gguf:mxfp4",
+    ] {
+        let (qk, block_bytes) = format_info(format);
+        // 1) Bit-exact one-hot dequant across an entire block.
+        let n_onehot = 2usize;
+        let packed_shape = [n_onehot, 1, block_bytes];
+        let (_, mut packed, _) = random_case(format, qk, n_onehot);
+        if format == "gguf:mxfp4" {
+            // Verify ONNX/GGUF finite e==255 half-scale semantics with non-overflowing nibbles (e2m1 = 1).
+            packed[0] = 255;
+            packed[1..block_bytes].fill(0x11);
+        }
+        let (graph, node) = model_node(
+            format,
+            &[1, qk],
+            &packed_shape,
+            &[1, n_onehot],
+            qk,
+            n_onehot,
+            false,
+        );
+        for depth in 0..qk {
+            let mut activation = vec![0.0f32; qk];
+            activation[depth] = 1.0;
+            let inputs = [
+                HostTensor::f32(&[1, qk], &activation),
+                HostTensor::u8(&packed_shape, &packed),
+            ];
+            let expected = run_cpu(&graph, node, &inputs, &[1, n_onehot]);
+            let actual =
+                run_gpu_with_workspace(&ep, &graph, node, &inputs, &[1, n_onehot]).unwrap();
+            for (column, (&actual, &expected)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
+                    "{format} depth {depth}, column {column}: {actual} != {expected}"
+                );
+            }
+        }
+        // 2) Random non-block-aligned tail K GEMV with bias.
+        let (k, n) = (515usize, 37usize);
+        let packed_shape = [n, k.div_ceil(qk), block_bytes];
+        let (activations, packed, bias) = random_case(format, k, n);
+        let inputs = [
+            HostTensor::f32(&[1, k], &activations),
+            HostTensor::u8(&packed_shape, &packed),
+            HostTensor::f32(&[n], &bias),
+        ];
+        let (graph, node) = model_node(format, &[1, k], &packed_shape, &[1, n], k, n, true);
+        let expected = run_cpu(&graph, node, &inputs, &[1, n]);
+        let actual = run_gpu_with_workspace(&ep, &graph, node, &inputs, &[1, n]).unwrap();
+        assert_close(&actual, &expected);
+    }
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
+fn block_quantized_fast_dispatch_branches_and_chunked_cublaslt_prefill() {
+    let ep = require_cuda();
+
+    // Verify workspace_requirement contract: M <= 8 requires 0 bytes; M >= 9 uses StepScoped.
+    {
+        let (k, n) = (512usize, 128usize);
+        let (qk, block_bytes) = format_info("gguf:q4_k");
+        let packed_shape = [n, k.div_ceil(qk), block_bytes];
+        for (m, expect_workspace) in [
+            (1usize, false),
+            (4, false),
+            (8, false),
+            (9, true),
+            (64, true),
+        ] {
+            let (graph, node) =
+                model_node("gguf:q4_k", &[m, k], &packed_shape, &[m, n], k, n, false);
+            let model = Model::new(&graph);
+            let kernel = ep
+                .get_kernel(
+                    model.graph.node(node),
+                    &[vec![m, k], packed_shape.to_vec()],
+                    1,
+                )
+                .unwrap();
+            let prep = kernel
+                .workspace_requirement(
+                    &[
+                        onnx_runtime_ep_api::TensorMetadata::new(DataType::Float32, &[m, k], true),
+                        onnx_runtime_ep_api::TensorMetadata::new(
+                            DataType::Uint8,
+                            &packed_shape,
+                            true,
+                        ),
+                    ],
+                    &[onnx_runtime_ep_api::OutputMetadata::tensor(
+                        DataType::Float32,
+                        &[m, n],
+                    )],
+                )
+                .unwrap();
+            let onnx_runtime_ep_api::WorkspacePreparation::Ready(req) = prep else {
+                panic!("expected WorkspacePreparation::Ready for BlockQuantizedMatMul");
+            };
+            if expect_workspace {
+                assert!(
+                    req.capacity.minimum() > 0,
+                    "M={m} prefill must request StepScoped workspace"
+                );
+                assert_eq!(
+                    req.lifetime,
+                    onnx_runtime_ep_api::WorkspaceLifetime::StepScoped
+                );
+            } else {
+                assert_eq!(
+                    req.capacity.minimum(),
+                    0,
+                    "M={m} decode/small-M must require zero workspace for capture safety"
+                );
+            }
+        }
+    }
+
+    // Exercise every dispatch branch with f32::NAN-poisoned outputs via execute_in_context:
+    // - M=1 narrow-N cooperative multi-warp (K=1024 -> 4 blocks, K=2048 -> 8 blocks) & wide-N (w1)
+    // - M=2, 4 (m4_w1), M=8 (m8_w1)
+    // - M=9, 17, 64 (L2-chunked fast dequant + cuBLASLt GemmEx, with & without bias)
+    // - Generic dequant fallback into cuBLASLt (iq2_xxs, M=17)
+    // - Guaranteed multi-chunk + non-divisible tail chunk across all GPU L2 sizes (K=4096, N=1537 -> 25.2 MiB > 16 MiB cap)
+    let arch = onnx_runtime_ep_cuda::arch::BlockMatmulArchConfig::for_capabilities(
+        ep.runtime().capabilities(),
+    );
+    assert!(
+        arch.decode_warps_per_col(37, 4) > 1 && arch.decode_warps_per_col(37, 8) > 1,
+        "expected cooperative multi-warp Q4_K decode for narrow N=37 on {} SMs",
+        ep.runtime().capabilities().multiprocessor_count()
+    );
+    let cases = [
+        ("gguf:q4_k", 1usize, 512usize, 37usize, true),
+        ("gguf:q4_k", 1, 1024, 37, true),
+        ("gguf:q4_k", 1, 2048, 37, false),
+        ("gguf:q4_k", 1, 256, 1024, false),
+        ("gguf:q4_k", 2, 512, 64, true),
+        ("gguf:q4_k", 4, 512, 64, false),
+        ("gguf:q4_k", 8, 512, 64, true),
+        ("gguf:q4_k", 9, 512, 128, true),
+        ("gguf:q4_k", 17, 515, 73, false),
+        ("gguf:q6_k", 64, 512, 96, true),
+        ("gguf:q8_0", 33, 256, 65, true),
+        ("gguf:iq4_xs", 17, 512, 64, false),
+        ("iq2_xxs", 17, 512, 48, true),
+        ("gguf:q4_k", 9, 4096, 1537, true),
+    ];
+    for (format, m, k, n, with_bias) in cases {
+        let (qk, block_bytes) = format_info(format);
+        let packed_shape = [n, k.div_ceil(qk), block_bytes];
+        let (activations, packed, bias) = random_gemm_case(format, m, k, n);
+        let mut inputs = vec![
+            HostTensor::f32(&[m, k], &activations),
+            HostTensor::u8(&packed_shape, &packed),
+        ];
+        if with_bias {
+            inputs.push(HostTensor::f32(&[n], &bias));
+        }
+        let (graph, node) = model_node(format, &[m, k], &packed_shape, &[m, n], k, n, with_bias);
+        let expected = run_cpu(&graph, node, &inputs, &[m, n]);
+        let actual = run_gpu_with_workspace(&ep, &graph, node, &inputs, &[m, n]).unwrap();
+        assert_close(&actual, &expected);
+    }
+}
+
+#[cfg_attr(
+    not(feature = "gpu-tests"),
+    ignore = "requires CUDA device; enable the gpu-tests feature on a CUDA runner"
+)]
+#[test]
+fn block_quantized_generic_prefill_warms_capture_route_on_fresh_runtime() {
+    // A fresh runtime running eager M >= 9 on a generic format (iq2_xxs) takes
+    // the cuBLASLt prefill path, while CUDA graph capture falls back to the
+    // generic GEMM module. Eager execution must pre-warm that capture route so
+    // capturing the same shape succeeds without cold NVRTC compilation.
+    let ep = require_cuda();
+    let runtime = ep.runtime();
+    let format = "iq2_xxs";
+    let (m, k, n) = (16usize, 512usize, 32usize);
+    let (qk, block_bytes) = format_info(format);
+    let packed_shape = [n, k.div_ceil(qk), block_bytes];
+    let (activations, packed, bias) = random_gemm_case(format, m, k, n);
+    let host_inputs = [
+        HostTensor::f32(&[m, k], &activations),
+        HostTensor::u8(&packed_shape, &packed),
+        HostTensor::f32(&[n], &bias),
+    ];
+    let (graph, node) = model_node(format, &[m, k], &packed_shape, &[m, n], k, n, true);
+    let expected = run_cpu(&graph, node, &host_inputs, &[m, n]);
+
+    let model = Model::new(&graph);
+    let concrete_shapes: Vec<Vec<usize>> = host_inputs.iter().map(|i| i.shape.clone()).collect();
+    let kernel = ep
+        .get_kernel(model.graph.node(node), &concrete_shapes, 1)
+        .unwrap();
+    let mut dev_inputs = Vec::<DeviceBuffer>::with_capacity(host_inputs.len());
+    for input in &host_inputs {
+        let buf = ep.allocate(input.bytes.len(), 256).unwrap();
+        // SAFETY: allocation covers the exact host tensor bytes.
+        unsafe { runtime.htod(&input.bytes, cuptr(buf.as_ptr())).unwrap() };
+        dev_inputs.push(buf);
+    }
+    let output_len = m * n;
+    let output_bytes = output_len * std::mem::size_of::<f32>();
+    let nan_bytes: Vec<u8> = vec![f32::NAN; output_len]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let mut dev_output = ep.allocate(output_bytes, 256).unwrap();
+    // SAFETY: allocation covers the exact output tensor bytes.
+    unsafe {
+        runtime
+            .htod(&nan_bytes, cuptr(dev_output.as_ptr()))
+            .unwrap()
+    };
+
+    let input_strides: Vec<_> = host_inputs
+        .iter()
+        .map(|i| compute_contiguous_strides(&i.shape).unwrap())
+        .collect();
+    let output_strides = compute_contiguous_strides(&[m, n]).unwrap();
+    let views: Vec<TensorView> = host_inputs
+        .iter()
+        .zip(dev_inputs.iter())
+        .zip(input_strides.iter())
+        .map(|((h, buf), strides)| {
+            TensorView::new(
+                DevicePtr(buf.as_ptr()),
+                h.dtype,
+                &h.shape,
+                strides,
+                DeviceId::cuda(0),
+            )
+        })
+        .collect();
+    let out_shape = [m, n];
+    let mut out_mut = [TensorMut::new(
+        DevicePtrMut(dev_output.as_mut_ptr()),
+        DataType::Float32,
+        &out_shape,
+        &output_strides,
+        DeviceId::cuda(0),
+    )];
+
+    // 1) Eager warmup with StepScoped workspace (uses cuBLASLt prefill + pre-warms GEMM_MODULE).
+    let mut workspace = None;
+    common::execute_kernel(&ep, kernel.as_ref(), &views, &mut out_mut, &mut workspace).unwrap();
+    runtime.synchronize().unwrap();
+
+    let mut eager_bytes = vec![0u8; output_bytes];
+    // SAFETY: output allocation covers `eager_bytes`.
+    unsafe {
+        runtime
+            .dtoh(&mut eager_bytes, cuptr(dev_output.as_ptr()))
+            .unwrap();
+    }
+    let eager_out: Vec<f32> = eager_bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_close(&eager_out, &expected);
+
+    // 2) Poison output with NaN, capture on the same fresh runtime, and replay.
+    // SAFETY: output allocation covers `nan_bytes`.
+    unsafe {
+        runtime
+            .htod(&nan_bytes, cuptr(dev_output.as_ptr()))
+            .unwrap()
+    };
+    runtime.synchronize().unwrap();
+    let kernels: [&dyn onnx_runtime_ep_api::Kernel; 1] = [kernel.as_ref()];
+    runtime.begin_graph_capture(&kernels).unwrap();
+    common::execute_kernel(&ep, kernel.as_ref(), &views, &mut out_mut, &mut workspace).unwrap();
+    runtime.end_graph_capture().unwrap();
+    runtime.replay_graph().unwrap();
+    runtime.synchronize().unwrap();
+
+    let mut replay_bytes = vec![0u8; output_bytes];
+    // SAFETY: output allocation covers `replay_bytes`.
+    unsafe {
+        runtime
+            .dtoh(&mut replay_bytes, cuptr(dev_output.as_ptr()))
+            .unwrap();
+    }
+    let replay_out: Vec<f32> = replay_bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_close(&replay_out, &expected);
 }
 
 #[test]

@@ -130,11 +130,7 @@ impl Kernel for PackedKernel {
         // SAFETY: arguments match the device signature; validated buffers cover
         // the grid-stride loop's complete packed input and typed output ranges.
         unsafe { args.launch(cfg) }.map_err(|e| driver_err("launch DequantizePacked", e))?;
-        if self.runtime.is_capturing()? {
-            Ok(())
-        } else {
-            self.runtime.synchronize()
-        }
+        Ok(())
     }
 
     fn capture_support(&self) -> CaptureSupport {
