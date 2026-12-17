@@ -5380,6 +5380,7 @@ mod tests {
 
     #[test]
     fn leaves_cast_of_non_constant() {
+        let _env = EnvVarGuard::without_var(CONST_CAST_FOLD_DISABLE_ENV);
         // A Cast whose input is a graph input (not an initializer) is left alone.
         let mut graph = Graph::new();
         graph.set_opset_import(String::new(), 17);
@@ -5411,6 +5412,7 @@ mod tests {
 
     #[test]
     fn leaves_sub_byte_constant_cast() {
+        let _env = EnvVarGuard::without_var(CONST_CAST_FOLD_DISABLE_ENV);
         // An int4-packed constant must not be folded by the byte-wise path.
         let mut graph = Graph::new();
         graph.set_opset_import(String::new(), 17);
@@ -8992,12 +8994,15 @@ mod tests {
         graph.add_output(y);
 
         // Off by default so capturable 2-D MatMul chains keep CUDA graph capture.
+        // Hold the process-global env lock while checking the default-off path so
+        // concurrent tests enabling `FUSED_GEMM_FUSION_ENABLE_ENV` cannot race.
+        let mut guard = EnvVarGuard::without_var(FUSED_GEMM_FUSION_ENABLE_ENV);
         CudaFusedGemmFusion
             .run(&mut graph, &PassContext::new())
             .unwrap();
         assert_eq!(graph.num_nodes(), 7, "CudaFusedGemmFusion must be opt-in");
 
-        let _guard = EnvVarGuard::with_var(FUSED_GEMM_FUSION_ENABLE_ENV, "1");
+        guard.set(FUSED_GEMM_FUSION_ENABLE_ENV, "1");
         CudaFusedGemmFusion
             .run(&mut graph, &PassContext::new())
             .unwrap();
