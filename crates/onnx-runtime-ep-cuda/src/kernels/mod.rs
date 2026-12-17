@@ -1382,19 +1382,27 @@ pub(crate) fn build_cuda_registry_for_contract(
             onnx_runtime_ep_api::WorkspacePlanning::None,
             Box::new(window::WindowFactory {
                 kind,
+                since_version: 17,
                 runtime: runtime.clone(),
             }),
         );
     }
-    // CUDA's HammingWindow kernel currently implements opset 17–28 coefficients
-    // (25/46, 21/46) without opset-29 alpha/beta attributes; cap at 28 so opset-29
-    // nodes never silently compute with legacy coefficients.
     reg.register_through(
         OpKey::new("HammingWindow", "", 17),
         28,
         onnx_runtime_ep_api::WorkspacePlanning::None,
         Box::new(window::WindowFactory {
             kind: window::WindowKind::Hamming,
+            since_version: 17,
+            runtime: runtime.clone(),
+        }),
+    );
+    reg.register_native_only(
+        OpKey::new("HammingWindow", "", 29),
+        onnx_runtime_ep_api::WorkspacePlanning::None,
+        Box::new(window::WindowFactory {
+            kind: window::WindowKind::Hamming,
+            since_version: 29,
             runtime: runtime.clone(),
         }),
     );

@@ -17504,7 +17504,7 @@ fn check_signal_windows(
                     .zip(expected[0].to_vec_f32())
                 {
                     assert!(
-                        (actual.is_nan() && expected.is_nan()) || (actual - expected).abs() <= 2e-6,
+                        actual.is_finite() && (actual - expected).abs() <= 2e-6,
                         "{op} periodic={periodic} size={count}: got {actual}, expected {expected}"
                     );
                 }
@@ -17512,7 +17512,100 @@ fn check_signal_windows(
             println!("PASS: strict FP32 {op} periodic={periodic}, runtime sizes and CPU parity");
         }
     }
+    for (label, periodic, alpha, beta) in [
+        ("opset29_default_periodic", true, None, None),
+        ("opset29_default_symmetric", false, None, None),
+        (
+            "opset29_custom_hann_like",
+            true,
+            Some(0.5_f32),
+            Some(0.5_f32),
+        ),
+        (
+            "opset29_custom_symmetric",
+            false,
+            Some(0.6_f32),
+            Some(0.25_f32),
+        ),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import(String::new(), 29);
+        let size = graph.create_named_value("size", DataType::Int64, vec![]);
+        let length = graph.intern_symbol("window_length");
+        let output = graph.create_named_value(
+            "output",
+            DataType::Float32,
+            vec![onnx_runtime_ir::Dim::Symbolic(length)],
+        );
+        graph.add_input(size);
+        graph.add_output(output);
+        let mut node = Node::new(NodeId(0), "HammingWindow", vec![Some(size)], vec![output]);
+        node.attributes
+            .insert("periodic".into(), Attribute::Int(i64::from(periodic)));
+        if let Some(a) = alpha {
+            node.attributes.insert("alpha".into(), Attribute::Float(a));
+        }
+        if let Some(b) = beta {
+            node.attributes.insert("beta".into(), Attribute::Float(b));
+        }
+        graph.insert_node(node);
+        let mut reference = InferenceSession::from_graph(graph.clone())?;
+        let mut session = build(graph)?;
+        for count in [0_i64, 1, 5, 17, 257] {
+            let size = Tensor::from_i64(&[], &[count])?;
+            let inputs = [("size", &size)];
+            let expected = reference.run(&inputs)?;
+            let actual = session.run(&inputs)?;
+            assert_eq!(actual[0].shape, [count as usize]);
+            assert_eq!(actual[0].shape, expected[0].shape);
+            for (actual, expected) in actual[0]
+                .to_vec_f32()
+                .into_iter()
+                .zip(expected[0].to_vec_f32())
+            {
+                assert!(
+                    actual.is_finite() && (actual - expected).abs() <= 2e-6,
+                    "HammingWindow {label} size={count}: got {actual}, expected {expected}"
+                );
+            }
+        }
+        println!("PASS: strict FP32 HammingWindow {label} runtime sizes and CPU parity");
+    }
     Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_signal_windows() -> anyhow::Result<()> {
+    anyhow::ensure!(
+        std::env::var_os("NXRT_ML_DRIFT_BACKEND_LIBRARY").is_some(),
+        "Set NXRT_ML_DRIFT_BACKEND_LIBRARY to the native Drift backend library"
+    );
+    let path = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").ok_or_else(|| {
+            anyhow::anyhow!("Set NXRT_ML_DRIFT_TEST_PLUGIN to the nxrt Drift EP plugin library")
+        })?,
+    );
+    let device = std::env::var("NXRT_ML_DRIFT_TEST_DEVICE").unwrap_or_else(|_| "metal".into());
+    let cpu = Arc::new(CpuExecutionProvider::new()?);
+    let provider = Arc::new(PluginExecutionProvider::new(
+        onnx_runtime_session::plugin_interop::NativePluginSpec::host(
+            path,
+            Some(format!("ml_drift:{device}")),
+            "ml_drift",
+            &device,
+            Default::default(),
+            onnx_runtime_session::plugin_interop::HostPluginPlacement::Exclusive,
+        )?,
+        cpu,
+    )?);
+    check_signal_windows(|graph| {
+        InferenceSession::builder()
+            .model_graph(graph, Arc::new(Default::default()))
+            .execution_provider(provider.clone())
+            .build()
+            .map_err(anyhow::Error::from)
+    })
 }
 
 fn check_one_hot(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
